@@ -25,6 +25,7 @@ La idea en una línea: un sistema operativo con compilador JIT. El LLM es el int
 
 ## Estado
 
-E0-S1 hecha (2026-10-05): workspace, `justfile`, CI, pre-commit, `lint-arch` y CODEOWNERS. Repo git local, sin remoto. Siguientes: E0-S2 (Postgres y migraciones) y E0-S3 (dominio).
+E0-S1 hecha (2026-10-05): workspace, `justfile`, CI, pre-commit, `lint-arch` y CODEOWNERS. Repo git local, sin remoto.
+E0-S2 hecha (2026-10-05): Postgres 16 en `infra/docker-compose.yml`, migraciones en `migrations/`, `just dev`, `just migrate` y `/health`.
 
-Primer uso de un clon: `just install-hooks`, luego `just lint`, `just test` y `just lint-arch`.
+Primer uso de un clon (requiere Docker en marcha): `just install-hooks`, luego `just lint`, `just test` y `just lint-arch`. `just dev` levanta Postgres, server y worker; `curl localhost:8080/health` responde 200.

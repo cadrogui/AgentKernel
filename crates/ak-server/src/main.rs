@@ -1,5 +1,92 @@
 #![forbid(unsafe_code)]
+//! Binario del plano de control. Por ahora (E0-S2) solo `migrate` y un `/health` mínimo;
+//! la API real llega en E9-S1.
 
-fn main() {
-    eprintln!("ak-server: sin implementar; el arranque real llega en E0-S2/E0-S4");
+use std::error::Error;
+use std::process::ExitCode;
+
+use ak_store::{DbConfig, PgPool};
+use axum::Router;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::routing::get;
+
+const DEFAULT_HTTP_ADDR: &str = "127.0.0.1:8080";
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("ak-server: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), Box<dyn Error>> {
+    let command = std::env::args().nth(1);
+    if !matches!(command.as_deref(), None | Some("serve") | Some("migrate")) {
+        return Err(format!(
+            "subcomando desconocido {command:?}; uso: ak-server [serve | migrate]"
+        )
+        .into());
+    }
+
+    let pool = ak_store::connect(&DbConfig::from_env()?).await?;
+    if command.as_deref() == Some("migrate") {
+        let applied = ak_store::migrate(&pool).await?;
+        println!("ak-server migrate: {applied} migración(es) aplicada(s)");
+        return Ok(());
+    }
+
+    let addr = std::env::var("AK_HTTP_ADDR").unwrap_or_else(|_| DEFAULT_HTTP_ADDR.to_string());
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .map_err(|err| format!("no se pudo escuchar en {addr}: {err}"))?;
+    eprintln!("ak-server: escuchando en {addr}");
+    axum::serve(listener, router(pool))
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}
+
+fn router(pool: PgPool) -> Router {
+    Router::new().route("/health", get(health)).with_state(pool)
+}
+
+async fn health(State(pool): State<PgPool>) -> StatusCode {
+    match ak_store::ping(&pool).await {
+        Ok(()) => StatusCode::OK,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[sqlx::test(migrations = false)]
+    async fn health_is_ok_with_database(pool: PgPool) {
+        let response = router(pool)
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn health_is_unavailable_without_database(pool: PgPool) {
+        pool.close().await;
+        let response = router(pool)
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
 }

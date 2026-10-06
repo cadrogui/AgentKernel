@@ -32,8 +32,15 @@ jobs:
         run: cargo build --workspace --all-targets --locked
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # `just test` levanta el Postgres 16 de infra/docker-compose.yml: en CI el contenedor es
+      # efímero (nace con el runner) y `#[sqlx::test]` aísla cada test en su propia base.
       - name: test
         run: just test
+      - name: migrate idempotente
+        run: |
+          just migrate
+          just migrate | tee second.log
+          grep -q "ak-server migrate: 0 migración(es) aplicada(s)" second.log
 
   lint-arch:
     name: lint-arch (sin LLM en el plano de control)
