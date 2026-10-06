@@ -1,0 +1,31 @@
+{
+  "correlation_id": "01920000-0000-7000-8000-000000000002",
+  "dedupe_key": "github:delivery:delivery-check_run.completed_failure",
+  "id": "01920000-0000-7000-8000-000000000001",
+  "kind": "check_run.completed",
+  "occurred_at": "2026-10-06T13:52:05Z",
+  "payload": {
+    "action": "completed",
+    "check_run_id": 32000000001,
+    "check_suite_id": 31000000001,
+    "conclusion": "failure",
+    "details_url": "https://github.com/acme/api/actions/runs/33000000001/job/32000000001",
+    "failed": true,
+    "head_sha": "9c3f1a7e2b4d5c6e7f8091a2b3c4d5e6f7a8b9c0",
+    "html_url": "https://github.com/acme/api/actions/runs/33000000001/job/32000000001",
+    "name": "test (ubuntu-latest)",
+    "output_title": "1 test falló",
+    "pull_requests": [
+      42
+    ],
+    "sender": "agentkernel[bot]",
+    "status": "completed"
+  },
+  "raw_ref": "sha256:6851dedebab6eb244870b13d55745ed7c112f7b4c16c3b35e6994f775637f11e",
+  "source": "github",
+  "subject": {
+    "pr": 42,
+    "repo": "acme/api"
+  },
+  "tenant_id": "00000000-0000-0000-0000-000000000001"
+}

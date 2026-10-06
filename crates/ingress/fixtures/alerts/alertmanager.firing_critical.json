@@ -1,0 +1,42 @@
+{
+  "receiver": "agentkernel",
+  "status": "firing",
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": {
+        "alertname": "HighLatency",
+        "env": "production",
+        "instance": "api-7d9f8c6b5-x2x4q:9090",
+        "job": "api",
+        "service": "payments-api",
+        "severity": "critical"
+      },
+      "annotations": {
+        "description": "p99 de /charge por encima de 2 s durante 5 minutos.",
+        "runbook_url": "https://runbooks.acme.dev/high-latency",
+        "summary": "Latencia crítica en payments-api"
+      },
+      "startsAt": "2026-10-06T14:20:00.000Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "http://prometheus.acme.internal/graph?g0.expr=histogram_quantile%280.99%29&g0.tab=1",
+      "fingerprint": "f9e8d7c6b5a40312"
+    }
+  ],
+  "groupLabels": {
+    "alertname": "HighLatency"
+  },
+  "commonLabels": {
+    "alertname": "HighLatency",
+    "env": "production",
+    "service": "payments-api",
+    "severity": "critical"
+  },
+  "commonAnnotations": {
+    "summary": "Latencia crítica en payments-api"
+  },
+  "externalURL": "http://alertmanager.acme.internal:9093",
+  "version": "4",
+  "groupKey": "{}:{alertname=\"HighLatency\"}",
+  "truncatedAlerts": 0
+}

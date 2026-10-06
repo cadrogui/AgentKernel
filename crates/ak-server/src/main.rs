@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
-//! Binario del plano de control. Por ahora solo `migrate`, un `/health` mínimo (E0-S2) y
-//! `/metrics` (E0-S4); la API real llega en E9-S1.
+//! Binario del plano de control. Por ahora `migrate`, un `/health` mínimo (E0-S2),
+//! `/metrics` (E0-S4) y los webhooks de ingress bajo `/hooks` (E1-S2..S4, ADR-0023); la API
+//! real llega en E9-S1.
 
 use std::error::Error;
 use std::process::ExitCode;
 
+use ak_ingress::{IngressConfig, IngressState};
 use ak_store::{DbConfig, PgPool};
 use axum::Router;
 use axum::extract::State;
@@ -43,6 +45,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
     }
     let pool = ak_store::connect(&DbConfig::app_from_env()?).await?;
     ak_store::verify_app_privileges(&pool).await?;
+    // Configuración inválida (secreto ambiguo, schema roto, GitHub sin identidad propia)
+    // impide arrancar; una fuente sin secreto responde 401.
+    let ingress = IngressConfig::from_env()?;
+    tracing::info!(config = %ingress.summary(), "ingress configurado");
 
     let addr = std::env::var("AK_HTTP_ADDR").unwrap_or_else(|_| DEFAULT_HTTP_ADDR.to_string());
     let listener = tokio::net::TcpListener::bind(&addr)
@@ -52,7 +58,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let metrics = ak_telemetry::Metrics::new()?;
     axum::serve(
         listener,
-        ak_telemetry::with_observability(router(pool), metrics),
+        ak_telemetry::with_observability(router(pool, ingress), metrics),
     )
     .with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;
@@ -61,8 +67,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn router(pool: PgPool) -> Router {
-    Router::new().route("/health", get(health)).with_state(pool)
+fn router(pool: PgPool, ingress: IngressConfig) -> Router {
+    let hooks = ak_ingress::router(IngressState::new(pool.clone(), ingress));
+    Router::new()
+        .route("/health", get(health))
+        .with_state(pool)
+        .nest("/hooks", hooks)
 }
 
 async fn health(State(pool): State<PgPool>) -> StatusCode {
@@ -79,9 +89,33 @@ mod tests {
     use axum::http::Request;
     use tower::ServiceExt;
 
+    fn empty_ingress() -> IngressConfig {
+        IngressConfig::from_vars([(
+            "AK_HOOK_SCHEMAS_DIR".to_string(),
+            "/nonexistent".to_string(),
+        )])
+        .unwrap()
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn hooks_without_configuration_answer_401_not_404(pool: PgPool) {
+        for path in [
+            "/hooks/github",
+            "/hooks/generic/x",
+            "/hooks/alertmanager",
+            "/hooks/grafana",
+        ] {
+            let response = router(pool.clone(), empty_ingress())
+                .oneshot(Request::post(path).body(Body::from("{}")).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
+    }
+
     #[sqlx::test(migrations = false)]
     async fn health_is_ok_with_database(pool: PgPool) {
-        let response = router(pool)
+        let response = router(pool, empty_ingress())
             .oneshot(Request::get("/health").body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -91,7 +125,7 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn health_is_unavailable_without_database(pool: PgPool) {
         pool.close().await;
-        let response = router(pool)
+        let response = router(pool, empty_ingress())
             .oneshot(Request::get("/health").body(Body::empty()).unwrap())
             .await
             .unwrap();

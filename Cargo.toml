@@ -10,12 +10,20 @@ rust-version = "1.92"
 [workspace.dependencies]
 ak-cli = { path = "crates/cli" }
 ak-domain = { path = "crates/domain" }
+ak-ingress = { path = "crates/ingress" }
 ak-drivers = { path = "crates/drivers" }
 ak-ledger = { path = "crates/ledger" }
 ak-scheduler = { path = "crates/scheduler" }
 ak-store = { path = "crates/store" }
 ak-telemetry = { path = "crates/telemetry" }
 axum = "0.8.9"
+# Ingress (E1-S2..S4): firmas HMAC-SHA256 en tiempo constante y JSON Schema por `kind` de hook.
+# jsonschema sin features por defecto: nada de resolver `$ref` por red ni por archivo.
+hex = "0.4"
+hmac = "0.12"
+jsonschema = { version = "0.58", default-features = false }
+sha2 = "0.10"
+subtle = "2"
 # chrono sin `clock`: el dominio no lee la hora del sistema.
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
 proptest = "1"
