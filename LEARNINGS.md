@@ -463,6 +463,20 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: agregar reqwest 0.13 o un "no method named …" en su `RequestBuilder`.
 - Aplicaciones: 1
 
+### L-133 · Lo que la app puede leer no prueba identidad · 2026-10-07 · estado: ACTIVA
+- Síntoma: QA de E9-S2: la app podía llamar a `reopen_issue(issue, 'ana', key_id_de_ana)` sin conocer el secreto de Ana (tiene SELECT sobre `api_keys`) y el evento quedaba idéntico al legítimo; la firma de dos argumentos aceptaba cualquier humano.
+- Causa raíz: la "prueba" de autoría era un dato (id, prefijo, owner, incluso el hash) que la app ya tiene; la base validaba coherencia, no posesión.
+- Regla: una acción humana registrada por la app en nombre de una credencial recibe el SECRETO de esa credencial y la base lo verifica (hash + comparación de tiempo constante) y deriva la identidad de la credencial, nunca de un parámetro. Nunca aceptar el hash como prueba si la app puede leerlo. Las firmas con "humano a elección" quedan solo para el dueño. Test como la app con id ajeno, secreto ajeno, hash leído y firma vieja, más mutación que quite la comparación.
+- Trigger: una función SECURITY DEFINER concedida a la app con un parámetro `human`, `key_id`, `owner` o `approver`.
+- Aplicaciones: 1 (E9-S2 `reopen_issue_with_key`; E6-S3 lo hereda como criterio)
+
+### L-134 · Borrar una función SQL no avisa si otra función SQL la llamaba · 2026-10-07 · estado: ACTIVA
+- Síntoma: tras `DROP FUNCTION reopen_issue(uuid, text, uuid)`, la de dos argumentos (LANGUAGE sql que delegaba en ella) siguió existiendo y falló recién al ejecutarse con 42883.
+- Causa raíz: Postgres no registra dependencias entre cuerpos de funciones; el DROP no da error.
+- Regla: antes de borrar o cambiar la firma de una función, `grep` de su nombre en `migrations/` y redefinir en la misma migración a quien la llamaba; un test que ejecute cada firma que queda.
+- Trigger: `DROP FUNCTION` o cambio de firma en una migración.
+- Aplicaciones: 1
+
 ### L-080 · El reloj de macOS repite instantes entre tests en paralelo · 2026-10-06 · estado: ACTIVA
 - Síntoma: dos tests de Docker en paralelo fallaban a veces: uno con `docker run` "Conflict. The container name ... is already in use" y el otro muerto con 137, porque el `finish` del primero eliminó el contenedor del segundo por nombre.
 - Causa raíz: los ids de prueba salían de `SystemTime::now().as_nanos()`; en macOS el reloj tiene resolución de microsegundos y dos hilos leyeron el mismo valor. Además `finish` borraba por nombre sin verificar de quién era el contenedor.

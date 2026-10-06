@@ -55,7 +55,7 @@ akctl key create --owner <humano> --scopes <read,operate,approve> [--label <text
 akctl key revoke <prefijo> --by <humano>
 ```
 
-Pendientes (existen y salen con código 7 nombrando su historia): `budget` (E5-S2), `breaker reset` (E5-S3), `pause`/`resume` (E5-S3), `policy check` (E6-S2). `key create` imprime solo la key en stdout (el aviso va a stderr).
+Pendientes (existen y salen con código 7 nombrando su historia): `budget` (E5-S2), `breaker reset` (E5-S3), `pause`/`resume` (E5-S3), `policy check` (E6-S2). `key create` imprime la key en texto plano a propósito, solo en stdout (con `--json`, `{id, prefix, token}`; el aviso va a stderr): es la única vez que se muestra.
 
 Códigos de salida: 0 ok, 1 falla (red, base, 5xx), 2 uso o configuración (también 400/422), 3 sin autenticar (401), 4 sin scope (403), 5 no existe (404 o key a revocar inexistente), 6 conflicto (409), 7 pendiente (subcomando sin historia o 501).
 
@@ -63,7 +63,7 @@ Códigos de salida: 0 ok, 1 falla (red, base, 5xx), 2 uso o configuración (tamb
 
 ## API HTTP v1 (E9-S1, ADR-0021)
 
-`ak-server serve` monta la API en `/v1` (contrato: `docs/openapi.json`, también en `GET /openapi.json`). Auth con `Authorization: Bearer <key>` (el esquema no distingue mayúsculas; dos headers `Authorization` dan 401); la key la crea `akctl key create` (rol administrativo) y se muestra **una sola vez** (en la base queda solo su SHA-256). Scopes: `read` lee; `operate` crea issues y reabre los `blocked` (quedan el `owner` como humano y `key_id`/`key_prefix` en `issue.reopened`); `approve` decide aprobaciones R3 (hasta E6-S3 responde 501). `operate` y `approve` implican `read`. Sin key válida, 401 (también en `/v1/` y rutas inexistentes); sin el scope, 403; recurso inexistente o de otro tenant, 404.
+`ak-server serve` monta la API en `/v1` (contrato: `docs/openapi.json`, también en `GET /openapi.json`). Auth con `Authorization: Bearer <key>` (el esquema no distingue mayúsculas; dos headers `Authorization` dan 401); la key la crea `akctl key create` (rol administrativo) y se muestra **una sola vez** (en la base queda solo su SHA-256). Scopes: `read` lee; `operate` crea issues y reabre los `blocked` (la base verifica el secreto de la key y registra su `owner` como humano, con `key_id`/`key_prefix`, en `issue.reopened`); `approve` decide aprobaciones R3 (hasta E6-S3 responde 501). `operate` y `approve` implican `read`. Sin key válida, 401 (también en `/v1/` y rutas inexistentes); sin el scope, 403; recurso inexistente o de otro tenant, 404.
 
 ```bash
 key=$(AK_ADMIN_DATABASE_URL=postgres://agentkernel_admin:agentkernel_admin@127.0.0.1:5433/agentkernel \

@@ -201,7 +201,7 @@ pub async fn reopen_issue(
     let current = reports::issue_row(&mut tx, who.tenant, id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("el issue {id}")))?;
-    match issues::reopen_with_key(&mut tx, id, &who.owner, who.key_id).await {
+    match issues::reopen_with_key(&mut tx, id, &who.prefix, who.proof.expose()).await {
         Ok(_) => {}
         Err(StoreError::IssueTransition(_)) => {
             return Err(ApiError::Conflict(format!(

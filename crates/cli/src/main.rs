@@ -36,12 +36,12 @@ async fn run() -> Result<(), CliError> {
                 run_api(&api, &invocation.command, invocation.json).await?
             );
         }
-        Transport::AdminDatabase => admin(invocation.command).await?,
+        Transport::AdminDatabase => admin(invocation.command, invocation.json).await?,
     }
     Ok(())
 }
 
-async fn admin(command: Command) -> Result<(), CliError> {
+async fn admin(command: Command, json: bool) -> Result<(), CliError> {
     let tenant = match std::env::var("AK_TENANT_ID") {
         Ok(value) if !value.trim().is_empty() => TenantId::from_uuid(
             value
@@ -55,12 +55,26 @@ async fn admin(command: Command) -> Result<(), CliError> {
     let pool = ak_store::connect(&config).await?;
     ak_store::verify_admin_privileges(&pool).await?;
     let result = match command {
+        // La key completa sale en texto plano A PROPÓSITO, también con `--json`: es la única vez
+        // que existe fuera del cliente y quien la pidió tiene que poder guardarla (ADR-0024).
+        // Solo a stdout, nunca a stderr ni a logs.
         Command::CreateKey(request) => create_key(&pool, tenant, &request).await.map(|key| {
             eprintln!(
                 "key {} creada (prefijo {}). Guardala ahora: no se vuelve a mostrar.",
                 key.id, key.prefix
             );
-            println!("{}", key.token.expose());
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "id": key.id,
+                        "prefix": key.prefix,
+                        "token": key.token.expose(),
+                    })
+                );
+            } else {
+                println!("{}", key.token.expose());
+            }
         }),
         Command::RevokeKey { prefix, by } => revoke_key(&pool, &prefix, &by)
             .await

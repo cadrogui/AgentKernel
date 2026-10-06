@@ -92,6 +92,11 @@ fn split_token(token: &str) -> Option<(&str, &str)> {
 #[derive(Debug, Clone)]
 pub struct Principal {
     pub key_id: Uuid,
+    pub prefix: String,
+    /// Secreto de la key de este request. Solo se usa para que la base verifique la autoría de
+    /// una acción humana (`reopen_issue_with_key`; E6-S3 hará lo mismo al aprobar): la app puede
+    /// leer `api_keys`, así que un id o un hash no prueban nada (ADR-0024).
+    pub proof: Secret<String>,
     pub tenant: TenantId,
     pub owner: HumanId,
     pub scopes: BTreeSet<Scope>,
@@ -171,6 +176,8 @@ async fn resolve(pool: &PgPool, token: &Secret<String>) -> Result<Principal, Api
         .collect::<Result<_, _>>()?;
     Ok(Principal {
         key_id: key.id,
+        prefix: key.prefix,
+        proof: Secret::new(secret.to_owned()),
         tenant: key.tenant_id,
         owner: HumanId::new(key.owner),
         scopes,
@@ -266,6 +273,8 @@ mod tests {
     fn operate_and_approve_imply_read_but_not_each_other() {
         let with = |scopes: &[Scope]| Principal {
             key_id: Uuid::nil(),
+            prefix: "0".repeat(16),
+            proof: Secret::new(String::new()),
             tenant: TenantId::INTERNAL,
             owner: HumanId::new("ana"),
             scopes: scopes.iter().copied().collect(),

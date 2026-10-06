@@ -757,8 +757,9 @@ async fn authorization_header_edge_cases(pool: PgPool) {
     }
 }
 
-/// `issue.reopened` registra la key (id y prefijo) además del dueño, y la base no acepta una key
-/// que no corresponda al humano, al tenant o al scope.
+/// `issue.reopened` registra la key (id y prefijo) y el humano sale de su `owner`. QA de E9-S2:
+/// la autoría no se puede falsificar con lo que la app puede leer de `api_keys` (id, prefijo,
+/// owner, hash): la base exige el secreto de la key.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn reopen_records_the_key_and_the_database_checks_it(pool: PgPool) {
     let api = Api::new(&pool).await;
@@ -785,39 +786,83 @@ async fn reopen_records_the_key_and_the_database_checks_it(pool: PgPool) {
     assert_eq!(payload["human"], "carla");
     assert_eq!(payload["key_id"], key.id.to_string());
     assert_eq!(payload["key_prefix"], key.prefix);
-    assert!(!payload.to_string().contains(&operate[20..]));
+    let text = payload.to_string();
+    assert!(!text.contains(&operate[20..]) && !text.contains(&key.secret_sha256));
 
-    // Directo a la base como la aplicación: key de otro dueño, de otro tenant, sin `operate`
-    // o revocada → 42501, y el issue sigue como estaba.
+    // Directo a la base como la aplicación, sobre otro issue bloqueado.
     let other = blocked_issue(&pool, api.tenant).await;
+    let read_only = api.key(api.tenant, "carla", &[Scope::Read]).await;
+    let revoked = api.key(api.tenant, "carla", &[Scope::Operate]).await;
+    let foreign = api
+        .key(
+            TenantId::from_uuid(Uuid::now_v7()),
+            "carla",
+            &[Scope::Operate],
+        )
+        .await;
     let mut admin = api.admin.acquire().await.unwrap();
-    let read_only = new_key(api.tenant, "carla", &["read"]);
-    let foreign = new_key(TenantId::from_uuid(Uuid::now_v7()), "carla", &["operate"]);
-    let revoked = new_key(api.tenant, "carla", &["operate"]);
-    let mut ids = Vec::new();
-    for k in [&read_only, &foreign, &revoked] {
-        ids.push(api_keys::create(&mut admin, k).await.unwrap());
-    }
-    api_keys::revoke(&mut admin, &revoked.prefix, "beto")
+    api_keys::revoke(&mut admin, &revoked[3..19], "beto")
         .await
         .unwrap();
     let mut conn = api.app.acquire().await.unwrap();
-    for (human, key_id) in [
-        ("dora", key.id),
-        ("carla", ids[0]),
-        ("carla", ids[1]),
-        ("carla", ids[2]),
-        ("carla", Uuid::now_v7()),
-    ] {
-        let err =
-            issues::reopen_with_key(&mut conn, other.id, &ak_domain::HumanId::new(human), key_id)
-                .await
-                .unwrap_err();
+    // Lo que la app sí puede leer: el hash. No sirve como prueba.
+    let stored_hash: String =
+        sqlx::query_scalar("SELECT secret_sha256 FROM api_keys WHERE id = $1")
+            .bind(key.id)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    let cases: [(&str, &str, &str, &str); 7] = [
+        ("key de carla sin secreto", &operate[3..19], "", "42501"),
+        (
+            "secreto de otra key",
+            &operate[3..19],
+            &read_only[20..],
+            "42501",
+        ),
+        (
+            "hash leído de api_keys",
+            &operate[3..19],
+            &stored_hash,
+            "42501",
+        ),
+        (
+            "key sin operate",
+            &read_only[3..19],
+            &read_only[20..],
+            "42501",
+        ),
+        ("key revocada", &revoked[3..19], &revoked[20..], "42501"),
+        (
+            "prefijo inexistente",
+            "0123456789abcdef",
+            &operate[20..],
+            "42501",
+        ),
+        (
+            "key de otro tenant",
+            &foreign[3..19],
+            &foreign[20..],
+            "P0002",
+        ),
+    ];
+    for (case, prefix, secret, code) in cases {
+        let err = issues::reopen_with_key(&mut conn, other.id, prefix, secret)
+            .await
+            .unwrap_err();
         let ak_store::StoreError::Db(err) = err else {
-            panic!("{err}")
+            panic!("{case}: {err}")
         };
-        assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{human} {key_id}");
+        assert_eq!(sqlstate(&err).as_deref(), Some(code), "{case}: {err}");
     }
+    // La firma vieja, con un humano a elección, ya no es de la app.
+    let err = issues::reopen(&mut conn, other.id, &ak_domain::HumanId::new("carla"))
+        .await
+        .unwrap_err();
+    let ak_store::StoreError::Db(err) = err else {
+        panic!("{err}")
+    };
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
     assert_eq!(
         issues::get(&mut conn, other.id)
             .await
@@ -825,6 +870,19 @@ async fn reopen_records_the_key_and_the_database_checks_it(pool: PgPool) {
             .unwrap()
             .state,
         IssueState::Blocked
+    );
+
+    // Con el secreto correcto, la app sí reabre (es el camino de la API).
+    issues::reopen_with_key(&mut conn, other.id, &operate[3..19], &operate[20..])
+        .await
+        .unwrap();
+    assert_eq!(
+        issues::get(&mut conn, other.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        IssueState::Queued
     );
 }
 

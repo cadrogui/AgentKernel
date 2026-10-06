@@ -592,6 +592,25 @@ async fn key_create_and_revoke_need_the_admin_role(pool: PgPool) {
     );
     env.api(Some(&token), &["status"]).await.expect(EXIT_OK);
 
+    // `--json` también trae la key en texto plano, a propósito (única vez que se muestra).
+    let json = akctl(
+        &admin_env(&env.admin_url),
+        &[
+            "key", "create", "--owner", "ana", "--scopes", "read", "--json",
+        ],
+    )
+    .await;
+    let json = json.expect(EXIT_OK).json();
+    let second = json["token"].as_str().unwrap().to_owned();
+    assert_eq!(json["prefix"], &second[3..19]);
+    env.api(Some(&second), &["status"]).await.expect(EXIT_OK);
+    akctl(
+        &admin_env(&env.admin_url),
+        &["key", "revoke", &second[3..19], "--by", "ana"],
+    )
+    .await
+    .expect(EXIT_OK);
+
     let prefix = &token[3..19];
     akctl(
         &admin_env(&env.admin_url),
@@ -639,5 +658,5 @@ async fn key_create_and_revoke_need_the_admin_role(pool: PgPool) {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(keys, 1, "solo la key del rol administrativo");
+    assert_eq!(keys, 2, "solo las keys del rol administrativo");
 }

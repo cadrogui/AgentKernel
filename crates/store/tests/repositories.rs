@@ -537,19 +537,33 @@ async fn app_user_cannot_disable_its_own_caps(pool: PgPool) {
     .await
     .unwrap_err();
     assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
-    let err = sqlx::query("SELECT reopen_issue($1, '')")
-        .bind(issue.id.as_uuid())
-        .execute(&mut *conn)
-        .await
-        .unwrap_err();
-    assert_eq!(sqlstate(&err).as_deref(), Some("22023"), "{err}");
+    // La firma con un humano a elección es solo del dueño (ADR-0024): la app reabre probando
+    // una key con `reopen_issue_with_key`.
+    for statement in [
+        "SELECT reopen_issue($1, '')",
+        "SELECT reopen_issue($1, 'ana')",
+    ] {
+        let err = sqlx::query(statement)
+            .bind(issue.id.as_uuid())
+            .execute(&mut *conn)
+            .await
+            .unwrap_err();
+        assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
+    }
 
     let after = issues::get(&mut conn, issue.id).await.unwrap().unwrap();
     assert_eq!((after.max_attempts, after.max_pending_reentries), (3, 3));
     assert_eq!((after.attempts, after.pending_reentries), (1, 3));
 
-    // La reapertura humana sí pasa, y queda en el log.
-    issues::reopen(&mut conn, issue.id, &HumanId::new("ana"))
+    // La reapertura humana (aquí, la del dueño) sí pasa, y queda en el log.
+    let mut owner = pool.acquire().await.unwrap();
+    let err = sqlx::query("SELECT reopen_issue($1, '')")
+        .bind(issue.id.as_uuid())
+        .execute(&mut *owner)
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(&err).as_deref(), Some("22023"), "{err}");
+    issues::reopen(&mut owner, issue.id, &HumanId::new("ana"))
         .await
         .unwrap();
     let human: String =
