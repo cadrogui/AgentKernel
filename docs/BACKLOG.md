@@ -462,6 +462,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado una aprobación vigente y un plan cuyo hash cambió, cuando el agente intenta aplicar, entonces el PEP bloquea y la aprobación pasa a `superseded`.
   - Dado una solicitud sin respuesta tras el timeout, cuando vence, entonces pasa a `expired` (equivale a rechazo; ver `docs/ARCHITECTURE.md §6`) y el issue a `blocked`.
   - Dado un intento de aprobación desde una identidad no autorizada o desde un agente, cuando llega, entonces se rechaza y queda auditado.
+  - Dado el usuario de base de datos de la app, cuando intenta crear o revocar una API key (en particular con scope `approve`), entonces Postgres lo rechaza: las keys se gestionan solo desde un rol administrativo propio (QA de E9-S1, ADR-0021).
 - Fuera de alcance: aprobaciones multi-firma.
 
 ### E6-S4 · Broker de credenciales

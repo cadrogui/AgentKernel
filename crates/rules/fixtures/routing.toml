@@ -185,6 +185,13 @@ action = "ignore"
 reason = "ciclo de vida de issues (bloqueo, reapertura): lo resuelve un humano o el scheduler"
 
 [[rule]]
+name = "api-keys"
+kind = "api_key.*"
+source = "internal"
+action = "ignore"
+reason = "auditoría de credenciales de la API (E9-S1)"
+
+[[rule]]
 name = "job-failed"
 kind = "job.failed"
 source = "internal"

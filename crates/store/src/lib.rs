@@ -6,6 +6,7 @@
 //! Los repositorios reciben `&mut PgConnection` para que quien llama arme la transacción
 //! (`&mut *tx`). Toda transición de estado la valida `ak-domain`; el store solo la persiste.
 
+pub mod api_keys;
 pub mod bus;
 mod codec;
 pub mod events;

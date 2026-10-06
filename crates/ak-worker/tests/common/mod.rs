@@ -124,15 +124,10 @@ pub async fn new_issue(
         max_attempts,
         priority: 0,
     };
-    create_issue(
-        &app_pool(pool).await,
-        TenantId::INTERNAL,
-        &request,
-        &router(),
-    )
-    .await
-    .unwrap()
-    .id
+    create_issue(&app_pool(pool).await, TenantId::INTERNAL, &request)
+        .await
+        .unwrap()
+        .id
 }
 
 pub async fn issue(pool: &PgPool, id: IssueId) -> issues::IssueRecord {

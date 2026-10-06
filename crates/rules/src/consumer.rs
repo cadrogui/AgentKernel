@@ -81,6 +81,12 @@ pub async fn apply(
             draft,
             summary,
         } => {
+            // `akctl` y la API crean el issue junto con su `issue.requested`
+            // (`issues::request`): el router no lo duplica ni le agrega trabajo.
+            if let Some(issue) = issues::find_by_origin_event(conn, event.id).await? {
+                return Ok(json!({"decision": name, "rule": rule, "issue_id": issue.id,
+                    "already_created": true}));
+            }
             let existing = match &draft.fingerprint {
                 Some(fp) => issues::find_active_by_fingerprint(conn, event.tenant_id, fp).await?,
                 None => None,

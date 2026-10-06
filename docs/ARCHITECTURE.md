@@ -274,6 +274,7 @@ Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fas
 | `ledger_entries` | id, tenant_id, run_id (FK a `runs`), role, profile, provider, model, input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens, weighted_tokens, cost_micros, price_version, recorded_at. La aplicación solo tiene SELECT e INSERT |
 | `budgets` | scope_kind (tenant/objective/role/procedure), scope_id, period, limit_weighted, limit_cost_micros, soft_pct, hard_pct |
 | `approvals` | id, run_id, action_class, artifact_hash, summary jsonb, state, requested_at, decided_by, decided_at, expires_at, channel_ref |
+| `api_keys` | id, tenant_id, prefix (16 hex, público, único), secret_sha256 (nunca el secreto), owner (humano dueño), label, scopes (`read`/`operate`/`approve`), created_at, revoked_at, revoked_by. La aplicación solo tiene SELECT; crear y revocar van por `create_api_key`/`revoke_api_key` (SECURITY DEFINER, eventos `api_key.created`/`api_key.revoked`); un trigger exige nacer vigente y que lo único que cambie sea la revocación, sin vuelta atrás (ADR-0021) |
 | `credentials_issued` | id, run_id, approval_id, kind, scope jsonb, issued_at, expires_at. Nunca el secreto |
 | `roles` | name, charter_ref, tools jsonb, skills jsonb, model_defaults, ttl_policy, budget_defaults, capabilities |
 | `policy_versions` | id, git_sha, loaded_at |
@@ -370,7 +371,27 @@ verificador: corrida fallida → falla · comando (issue > rol): sh -c en el cwd
 
 Heartbeat `Lost` aborta la corrida y no cierra el job. El comando del issue viaja en `payload.verify_cmd` del evento de origen `issue.requested`. Salvaguardas: `AK_CLAUDE_BIN` obligatorio y absoluto, y `AK_MAX_RUNS_PER_DAY` (por defecto 5, máximo 1000; contado bajo advisory lock en la transacción del checkout; evento `worker.daily_cap_reached`). El `verify_cmd` solo se acepta de eventos internos. Las pasadas del scheduler dentro del worker son provisionales hasta que `ak-server` tenga su loop.
 
-### 8.7 Bus interno y router (E1-S5, E2-S1, E2-S2; ADR-0020)
+### 8.7 API HTTP v1 (E9-S1, ADR-0021)
+
+Contrato completo en `docs/openapi.json` (generado por utoipa desde `crates/api`; un test falla si difiere). DTOs propios, separados de `ak-domain`.
+
+```text
+auth:      Authorization: Bearer ak_<prefix 16 hex>_<secreto 64 hex>  → api_keys (prefix, sha256)
+orden:     key ausente/inválida/revocada → 401 (también en rutas inexistentes de /v1)
+           → scope faltante → 403 → id mal formado/paginación → 400 → cuerpo → 422
+           → recurso inexistente u otro tenant → 404 → estado → 409
+scopes:    read ⊂ operate, read ⊂ approve; operate ⊄ approve y approve ⊄ operate
+GET  /v1/issues[?state&role&limit&cursor]   GET /v1/issues/{id}          (read)
+POST /v1/issues                             POST /v1/issues/{id}/reopen  (operate; human = owner de la key)
+GET  /v1/runs[?issue_id]  /v1/runs/{id}  /v1/ledger[?run_id]  /v1/events[?kind]  /v1/events/{id}
+GET  /v1/roles  /v1/roles/{name}            (AK_ROLES_DIR; vacío sin la variable)
+POST /v1/approvals/{id}/approve|reject      (approve; 501 hasta E6-S3)
+GET  /openapi.json                          (sin auth)
+página:    { items, next_cursor|null }; limit 1..200 (50); keyset (momento, id) desc, events por seq
+```
+
+Fuera de v1 hasta sus historias: `objectives`, `key_results` (E8-S3), `policies` (E6-S1), lectura de `approvals` (E6-S3) y pause/resume de rol (la pausa vive en memoria del worker; E5-S3/E9-S2).
+### 8.8 Bus interno y router (E1-S5, E2-S1, E2-S2; ADR-0020)
 
 ```text
 append_event ─(misma tx)→ outbox ─ relay publish_outbox(n): NOTIFY ak_events {event_id, seq} + published_at (una tx)
@@ -386,7 +407,7 @@ scheduler: job cubre lo pendiente, not_before = received_at + ventana del primer
            lease vencido con job en espera → Supersede (el que vuelve a la cola lo absorbe)
 ```
 
-Tabla de reglas: TOML compilado al arrancar (una regla inválida impide arrancar), en `AK_ROUTING_FILE`. La de referencia es `crates/rules/fixtures/routing.toml`; la de producción irá en `policies/routing.toml` por PR humano (invariante 7). Corre en `ak-server serve` (LISTEN) y, provisional, en cada vuelta del worker. `akctl issue create` agrega `issue.requested` y lo enruta en la misma transacción.
+Tabla de reglas: TOML compilado al arrancar (una regla inválida impide arrancar), en `AK_ROUTING_FILE`. La de referencia es `crates/rules/fixtures/routing.toml`; la de producción irá en `policies/routing.toml` por PR humano (invariante 7). Corre en `ak-server serve` (LISTEN) y, provisional, en cada vuelta del worker. `akctl issue create` y `POST /v1/issues` crean el issue directamente (`issues::request`); el router reconoce el `issue.requested` que ya creó su issue (`created_from_event`) y no lo duplica.
 
 ## 9. Políticas de tokens
 

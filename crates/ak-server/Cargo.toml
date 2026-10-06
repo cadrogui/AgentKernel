@@ -9,6 +9,7 @@ publish = false
 workspace = true
 
 [dependencies]
+ak-api = { workspace = true }
 ak-rules = { workspace = true }
 ak-store = { workspace = true }
 ak-telemetry = { workspace = true }

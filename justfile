@@ -33,7 +33,7 @@ dev: migrate
     echo "just dev: ak-server o ak-worker terminó; apagando el otro" >&2
     exit 1
 
-# Esqueleto de punta a punta con el `claude` FALSO: pide un issue (evento → router → issue), lo corre el worker hasta terminar y muestra el estado
+# Esqueleto de punta a punta con el `claude` FALSO: crea un issue, lo corre el worker hasta terminar y muestra el estado
 demo: migrate
     #!/usr/bin/env bash
     set -euo pipefail
@@ -41,7 +41,7 @@ demo: migrate
     bin="${CARGO_TARGET_DIR:-target}/debug"
     workspaces="$(mktemp -d "${TMPDIR:-/tmp}/ak-demo.XXXXXX")"
     trap 'rm -rf "$workspaces"' EXIT
-    # Tabla de ruteo de referencia (E2-S1): `akctl` crea el issue enrutando `issue.requested`.
+    # Tabla de ruteo de referencia (E2-S1) para el router del worker.
     export AK_ROUTING_FILE="${AK_ROUTING_FILE:-$PWD/crates/rules/fixtures/routing.toml}"
     "$bin/akctl" issue create --role dev \
         --title "Demo: actualizar el título del README" \
@@ -89,6 +89,10 @@ lint-arch-selftest:
 # Aplica las migraciones pendientes de migrations/ (idempotente)
 migrate: db-up
     cargo run --quiet -p ak-server -- migrate
+
+# Regenera docs/openapi.json desde las anotaciones de crates/api (un test falla si quedó desactualizado)
+openapi:
+    cargo run --quiet -p ak-server -- openapi > docs/openapi.json
 
 # Corre el harness de evals con un perfil (pendiente: E13-S1)
 evals profile:

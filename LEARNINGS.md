@@ -51,7 +51,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: APIs que ocultan recursos cuando falta auth. Vino de la experiencia con el control plane de Paperclip.
 - Regla: nuestra API distingue 401, 403 y 404 explícitamente (E9-S1); al integrar APIs externas, probar primero con auth antes de concluir que el recurso no existe.
 - Trigger: 404 inesperado en una escritura.
-- Aplicaciones: 0
+- Aplicaciones: 1 (E9-S1: el middleware de auth de `/v1` corre antes del ruteo, así una ruta o un id inexistente sin key responde 401; test `writes_without_authorization_are_401_never_404`)
 
 ### L-006 · El benchmark no mide lo que importa · 2026-10-05 · estado: ACTIVA
 - Síntoma: una herramienta promete "90% de ahorro" y el ledger no lo refleja.
@@ -201,12 +201,13 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: merge a main; selftests que comparan salidas con posiciones.
 - Aplicaciones: 1
 
-### L-045 · `SET ROLE` no es una frontera si la sesión es del dueño · 2026-10-06 · estado: ACTIVA
+### L-045 · `SET ROLE` no es una frontera si la sesión es del dueño · 2026-10-06 · estado: PROMOVIDA
 - Síntoma: QA, con el rol `agentkernel_app` aplicado por `SET ROLE`, hizo `RESET ROLE`, desactivó el trigger y reescribió `events`.
 - Causa raíz: la conexión se abría con el usuario dueño de las tablas; el rol restringido era opcional.
 - Regla: la aplicación se conecta con un usuario LOGIN sin privilegios propios (URL separada); las escrituras sensibles pasan por funciones `SECURITY DEFINER` con `search_path` fijo; los permisos se prueban conectando como ese usuario, no con `SET ROLE`.
 - Trigger: cualquier criterio "el rol de la aplicación no puede…".
-- Aplicaciones: 2 (E1-S1: usuario LOGIN `agentkernel_app` con `AK_APP_DATABASE_URL`, `append_event` SECURITY DEFINER, test que inicia sesión como la app e intenta RESET ROLE, DISABLE TRIGGER, INSERT directo y UPDATE del contador)
+- Aplicaciones: 3 (E9-S1: la app solo lee `api_keys`; crear y revocar por funciones SECURITY DEFINER. E1-S1: usuario LOGIN `agentkernel_app` con `AK_APP_DATABASE_URL`, `append_event` SECURITY DEFINER, test que inicia sesión como la app e intenta RESET ROLE, DISABLE TRIGGER, INSERT directo y UPDATE del contador)
+- Promovida: CLAUDE.md, "Tests de integración" (los de permisos inician sesión como la aplicación, nunca `SET ROLE`).
 
 ### L-046 · Una métrica que el código no puede incrementar siempre vale 0 · 2026-10-06 · estado: ACTIVA
 - Síntoma: `wakes_idle_total` contaba jobs con `trigger` NULL, que el código no puede crear; 50 vueltas verifying→queued sin eventos nuevos dieron idle = 0.
@@ -354,7 +355,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: se protegieron las transiciones (UPDATE) y no el estado inicial (INSERT); un registro nuevo con historia fabricada equivale a una transición prohibida.
 - Regla: toda guarda de estado tiene dos caras: BEFORE UPDATE (aristas y contadores monótonos) y BEFORE INSERT (estado inicial y contadores en cero). Los tests de privilegios prueban INSERT, UPDATE, DELETE, TRUNCATE y `ON CONFLICT`.
 - Trigger: crear o revisar un trigger o grant que proteja una máquina de estados.
-- Aplicaciones: 1
+- Aplicaciones: 2 (E9-S1: `api_keys` con un trigger BEFORE INSERT OR UPDATE —nace vigente, solo se revoca y no vuelve— y tests como la app de INSERT, `ON CONFLICT`, UPDATE, DELETE, TRUNCATE y DISABLE TRIGGER)
 
 ### L-068 · Un contador que se reinicia cuando llega un evento se rompe con la latencia de los webhooks · 2026-10-06 · estado: ACTIVA
 - Síntoma: el tope de reentradas por eco se reiniciaba si el evento llegaba con el issue fuera de una corrida; con un eco tardío, el bucle siguió 50 vueltas.
@@ -448,3 +449,23 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: cualquier espera entre crear un job y arrendarlo (ventanas, `not_before`, backoff).
 - Aplicaciones: 1
 
+### L-100 · Un test que captura logs con `set_default` falla si comparte binario con otros tests · 2026-10-07 · estado: ACTIVA
+- Síntoma: `api_keys_never_reach_the_logs` pasó una vez y falló la siguiente: el log "issue creado por la API" no estaba en la captura, aunque el handler corrió.
+- Causa raíz: `tracing::subscriber::set_default` es por hilo, pero el caché de interés de cada callsite es global. Con otros tests del mismo binario corriendo en paralelo sin ese subscriber, un callsite puede quedar marcado como "nunca" y el evento no llega al subscriber del test.
+- Regla: los tests que afirman sobre logs capturados van en su propio archivo de `tests/` (un binario, un test); y siempre afirmar que la captura contiene un log esperado, para que un "no aparece el secreto" no pase vacío.
+- Trigger: un test con `set_default` y un `MakeWriter` en memoria dentro de un archivo con más tests.
+- Aplicaciones: 1 (E9-S1: `crates/api/tests/logs.rs`)
+
+### L-101 · Crear la credencial de un test también escribe en el log de eventos · 2026-10-07 · estado: ACTIVA
+- Síntoma: el test de paginación de `/v1/events` esperaba 5 eventos y recibió 6.
+- Causa raíz: `create_api_key` deja `api_key.created` en el log del mismo tenant; el armado del test (crear la key) cambió los datos que el test cuenta.
+- Regla: un test que cuenta eventos filtra por `kind` (o crea las credenciales en otro tenant). Toda función de auditoría nueva se revisa contra los tests que cuentan filas de `events`.
+- Trigger: un test que compara `count` o largo de `/v1/events` y crea keys, aprobaciones u otra cosa auditada en el setup.
+- Aplicaciones: 1
+
+### L-077 · Una función SECURITY DEFINER concedida a la app sigue siendo poder de la app · 2026-10-06 · estado: ACTIVA
+- Síntoma: QA, con las credenciales de `agentkernel_app`, llamó a `create_api_key` y creó una key `approve` para cualquier tenant, con un owner arbitrario y un hash elegido (secreto conocido). Así podría suplantar al humano auditado.
+- Causa raíz: se usó `SECURITY DEFINER` para restringir el CÓMO (validaciones, evento) y no el QUIÉN: concederla a la app le da a la app ese poder entero.
+- Regla: toda operación que otorga poder humano (crear credenciales, aprobar, cambiar límites) vive en un rol administrativo distinto, con su propia URL, que la app nunca tiene. Antes de conceder una función privilegiada a la app, preguntarse qué puede hacer un agente comprometido con ella.
+- Trigger: `GRANT EXECUTE … TO agentkernel_app` sobre una función que crea o eleva identidades o permisos.
+- Aplicaciones: 1

@@ -1,1 +1,126 @@
 #![forbid(unsafe_code)]
+//! API HTTP v1 (E9-S1, ADR-0021): puerto primario del plano de control para UI, canales, CLI y
+//! el adaptador de Teams. Plano de control: sin LLM ni prompts (invariante 1, `lint-arch`).
+//!
+//! `router` monta `/v1/*` (auth por API key con scopes) y `/openapi.json` (sin auth). El
+//! documento OpenAPI sale de las anotaciones de `handlers` (`ApiDoc`); `docs/openapi.json` es su
+//! copia versionada y un test falla si difieren.
+
+pub mod auth;
+pub mod dto;
+pub mod error;
+pub mod handlers;
+pub mod pagination;
+pub mod roles;
+
+use std::sync::Arc;
+
+use ak_store::PgPool;
+use axum::Router;
+use axum::http::header::CONTENT_TYPE;
+use axum::middleware;
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityScheme};
+use utoipa::{Modify, OpenApi};
+
+pub use auth::{GeneratedKey, Scope, generate_key};
+pub use roles::{RolesError, load_dir as load_roles_dir};
+
+/// Estado compartido por los handlers.
+#[derive(Clone)]
+pub struct ApiState {
+    pub pool: PgPool,
+    /// Roles de `AK_ROLES_DIR`, leídos al arrancar.
+    pub roles: Arc<[dto::Role]>,
+}
+
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "AgentKernel API",
+        version = "1.0.0",
+        description = "Plano de control de AgentKernel (E9-S1, ADR-0021). Auth: `Authorization: \
+            Bearer ak_<prefix>_<secreto>` con scopes `read`, `operate`, `approve`. Sin key válida \
+            responde 401; sin el scope, 403; recurso inexistente, 404. Paginación por cursor: \
+            `limit` y `cursor` (el `next_cursor` de la página anterior)."
+    ),
+    paths(
+        handlers::list_issues,
+        handlers::create_issue,
+        handlers::get_issue,
+        handlers::reopen_issue,
+        handlers::list_runs,
+        handlers::get_run,
+        handlers::list_ledger,
+        handlers::list_events,
+        handlers::get_event,
+        handlers::list_roles,
+        handlers::get_role,
+        handlers::approve,
+        handlers::reject,
+    ),
+    modifiers(&BearerAuth),
+    tags(
+        (name = "issues", description = "Trabajo de los agentes"),
+        (name = "runs", description = "Corridas"),
+        (name = "ledger", description = "Asientos de uso (invariante 3)"),
+        (name = "events", description = "Event log canónico"),
+        (name = "roles", description = "Roles declarados"),
+        (name = "approvals", description = "Decisiones R3 (E6-S3)"),
+    )
+)]
+pub struct ApiDoc;
+
+struct BearerAuth;
+
+impl Modify for BearerAuth {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        let components = openapi.components.get_or_insert_with(Default::default);
+        let mut http = Http::new(HttpAuthScheme::Bearer);
+        http.bearer_format = Some("ak_<prefix>_<secreto>".to_owned());
+        components.add_security_scheme("api_key", SecurityScheme::Http(http));
+    }
+}
+
+/// El documento OpenAPI en JSON con formato estable (es lo que se versiona en
+/// `docs/openapi.json`, con salto de línea final).
+pub fn openapi_json() -> String {
+    let mut json = ApiDoc::openapi()
+        .to_pretty_json()
+        .unwrap_or_else(|err| unreachable!("el OpenAPI siempre serializa: {err}"));
+    json.push('\n');
+    json
+}
+
+pub fn router(state: ApiState) -> Router {
+    let v1 = Router::new()
+        .route(
+            "/issues",
+            get(handlers::list_issues).post(handlers::create_issue),
+        )
+        .route("/issues/{id}", get(handlers::get_issue))
+        .route("/issues/{id}/reopen", post(handlers::reopen_issue))
+        .route("/runs", get(handlers::list_runs))
+        .route("/runs/{id}", get(handlers::get_run))
+        .route("/ledger", get(handlers::list_ledger))
+        .route("/events", get(handlers::list_events))
+        .route("/events/{id}", get(handlers::get_event))
+        .route("/roles", get(handlers::list_roles))
+        .route("/roles/{name}", get(handlers::get_role))
+        .route("/approvals/{id}/approve", post(handlers::approve))
+        .route("/approvals/{id}/reject", post(handlers::reject))
+        .fallback(handlers::unknown_route)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::authenticate,
+        ))
+        .with_state(state);
+    Router::new()
+        .nest("/v1", v1)
+        .route("/openapi.json", get(serve_openapi))
+}
+
+async fn serve_openapi() -> impl IntoResponse {
+    ([(CONTENT_TYPE, "application/json")], openapi_json())
+}

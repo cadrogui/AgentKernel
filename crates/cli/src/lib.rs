@@ -1,22 +1,21 @@
 #![forbid(unsafe_code)]
 //! `akctl`: CLI mínima de operador (esqueleto vertical, ADR-0018). Se conecta como el usuario
-//! de la aplicación (`AK_APP_DATABASE_URL`). La API HTTP (E9-S1) la reemplaza como frontera.
+//! de la aplicación (`AK_APP_DATABASE_URL`). También administra las API keys de la API HTTP
+//! (E9-S1, ADR-0021): la key completa se muestra una sola vez, al crearla.
 
 use std::fmt::Write as _;
 
-use ak_domain::{
-    CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, RawRef, Subject,
-    TenantId,
-};
+use ak_api::Scope;
+use ak_domain::{CorrelationId, EventId, TenantId};
 use ak_ledger::{LedgerError, LedgerRepository};
-use ak_rules::{RouterConsumer, RulesError, issue_from_outcome};
 use ak_store::issues::IssueRecord;
-use ak_store::{PgPool, StoreError, bus, events, issues, reports};
+use ak_store::{PgPool, StoreError, api_keys, issues, reports};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use uuid::Uuid;
 
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+pub const DEFAULT_MAX_PENDING_REENTRIES: u32 = 3;
 const RECENT: i64 = 10;
 
 #[derive(Debug, thiserror::Error)]
@@ -27,20 +26,20 @@ pub enum CliError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Ledger(#[from] LedgerError),
-    #[error(transparent)]
-    Rules(#[from] RulesError),
-    #[error("la tabla de ruteo no creó un issue para el pedido (decisión {0})")]
-    NotRouted(String),
     #[error("postgres: {0}")]
     Db(#[from] sqlx::Error),
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("no se pudo generar la key: {0}")]
+    Random(String),
 }
 
 pub const USAGE: &str = "uso:
   akctl issue create --role <rol> --title <título> --body <cuerpo> [--verify-cmd <cmd>]
                      [--max-attempts <n>] [--priority <n>]
-  akctl status [--json]";
+  akctl status [--json]
+  akctl key create --owner <humano> --scopes <read,operate,approve> [--label <texto>]
+  akctl key revoke <prefijo> --by <humano>";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssueRequest {
@@ -54,15 +53,68 @@ pub struct IssueRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyRequest {
+    /// Humano dueño de la key: su identidad queda en lo que la key haga (p. ej. reabrir).
+    pub owner: String,
+    pub scopes: Vec<Scope>,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     CreateIssue(IssueRequest),
     Status { json: bool },
+    CreateKey(KeyRequest),
+    RevokeKey { prefix: String, by: String },
 }
 
-/// Parser a mano: dos subcomandos no justifican una dependencia.
+/// Parser a mano: cuatro subcomandos no justifican una dependencia.
 pub fn parse_args(args: &[String]) -> Result<Command, CliError> {
     let usage = |msg: &str| CliError::Usage(format!("{msg}\n{USAGE}"));
     match args.first().map(String::as_str) {
+        Some("key") if args.get(1).map(String::as_str) == Some("create") => {
+            let mut owner = None;
+            let mut scopes = None;
+            let mut label = String::new();
+            let mut rest = args[2..].iter();
+            while let Some(flag) = rest.next() {
+                let value = rest
+                    .next()
+                    .ok_or_else(|| usage(&format!("falta el valor de {flag}")))?
+                    .clone();
+                match flag.as_str() {
+                    "--owner" => owner = Some(value),
+                    "--scopes" => {
+                        let parsed = value
+                            .split(',')
+                            .map(|s| Scope::parse(s.trim()))
+                            .collect::<Option<Vec<_>>>()
+                            .ok_or_else(|| usage("--scopes acepta read, operate y approve"))?;
+                        scopes = Some(parsed);
+                    }
+                    "--label" => label = value,
+                    other => return Err(usage(&format!("opción desconocida {other}"))),
+                }
+            }
+            Ok(Command::CreateKey(KeyRequest {
+                owner: owner
+                    .filter(|o| !o.trim().is_empty())
+                    .ok_or_else(|| usage("falta --owner"))?,
+                scopes: scopes
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| usage("falta --scopes"))?,
+                label,
+            }))
+        }
+        Some("key") if args.get(1).map(String::as_str) == Some("revoke") => match &args[2..] {
+            [prefix, flag, by] if flag == "--by" && !by.trim().is_empty() => {
+                Ok(Command::RevokeKey {
+                    prefix: prefix.clone(),
+                    by: by.clone(),
+                })
+            }
+            _ => Err(usage("uso: akctl key revoke <prefijo> --by <humano>")),
+        },
         Some("status") => match &args[1..] {
             [] => Ok(Command::Status { json: false }),
             [flag] if flag == "--json" => Ok(Command::Status { json: true }),
@@ -116,72 +168,77 @@ pub fn parse_args(args: &[String]) -> Result<Command, CliError> {
     }
 }
 
-/// Agrega el evento de origen (`issue.requested`) y lo enruta en la misma transacción: el
-/// issue lo crea el router (regla `create_issue` para `issue.requested` interno, E2-S1), igual
-/// que para cualquier otro evento. El reclamo del consumidor `router` queda en esa transacción,
-/// así que el router del worker no lo vuelve a procesar. Si la tabla no crea un issue, no queda
-/// nada escrito. El issue nace `open` con un evento nuevo: es accionable (ADR-0003).
+/// Crea el issue por el camino compartido con la API (`issues::request`): evento de origen
+/// `issue.requested` e issue `open` en una transacción, accionable para el scheduler (ADR-0003).
 pub async fn create_issue(
     pool: &PgPool,
     tenant: TenantId,
     request: &IssueRequest,
-    router: &RouterConsumer,
 ) -> Result<IssueRecord, CliError> {
     let mut tx = pool.begin().await?;
-    let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
-        .fetch_one(&mut *tx)
-        .await?;
-    let event_id = Uuid::now_v7();
-    let correlation_id = CorrelationId::from_uuid(Uuid::now_v7());
-    let mut payload = serde_json::json!({
-        "role": request.role,
-        "title": request.title,
-        "body": request.body,
-        "priority": request.priority,
-        "max_attempts": request.max_attempts,
-        "requested_by": "akctl",
-    });
-    if let Some(cmd) = &request.verify_cmd {
-        payload["verify_cmd"] = serde_json::Value::String(cmd.clone());
-    }
-    let event = CanonicalEvent {
-        id: EventId::from_uuid(event_id),
-        tenant_id: tenant,
-        source: EventSource::Internal,
-        kind: EventKind::new("issue.requested"),
-        dedupe_key: DedupeKey::new(format!("akctl:issue:{event_id}")),
-        correlation_id,
-        occurred_at: now,
-        subject: Subject::default(),
-        payload,
-        raw_ref: RawRef::new(format!("internal:akctl/{event_id}")),
-    };
-    let appended = events::append(&mut tx, &event).await?;
-    let stored = events::get(&mut tx, appended.id())
-        .await?
-        .ok_or(StoreError::NotFound {
-            entity: "event",
-            id: event_id,
-        })?;
-    let outcome = bus::process_in(&mut tx, router, &stored)
-        .await?
-        .unwrap_or_default();
-    let created = (outcome["decision"] == "create_issue")
-        .then(|| issue_from_outcome(&outcome))
-        .flatten();
-    let Some(issue_id) = created else {
-        let decision = outcome["decision"].as_str().unwrap_or("ninguna").to_owned();
-        tx.rollback().await?;
-        return Err(CliError::NotRouted(decision));
-    };
-    let issue = issues::get(&mut tx, issue_id)
-        .await?
-        .ok_or(StoreError::NotFound {
-            entity: "issue",
-            id: issue_id.as_uuid(),
-        })?;
+    let issue = issues::request(
+        &mut tx,
+        &issues::IssueRequest {
+            tenant_id: tenant,
+            role: request.role.clone(),
+            title: request.title.clone(),
+            body: request.body.clone(),
+            verify_cmd: request.verify_cmd.clone(),
+            max_attempts: request.max_attempts,
+            max_pending_reentries: DEFAULT_MAX_PENDING_REENTRIES,
+            priority: request.priority,
+            channel: "akctl",
+            requested_by: "akctl".to_owned(),
+            event_id: EventId::from_uuid(Uuid::now_v7()),
+            correlation_id: CorrelationId::from_uuid(Uuid::now_v7()),
+        },
+    )
+    .await?;
     tx.commit().await?;
     Ok(issue)
+}
+
+/// Key creada: el prefijo (público, para revocar) y la key completa, que no se vuelve a mostrar.
+pub struct CreatedKey {
+    pub id: Uuid,
+    pub prefix: String,
+    pub token: ak_telemetry::Secret<String>,
+}
+
+pub async fn create_key(
+    pool: &PgPool,
+    tenant: TenantId,
+    request: &KeyRequest,
+) -> Result<CreatedKey, CliError> {
+    let generated = ak_api::generate_key().map_err(|e| CliError::Random(e.to_string()))?;
+    let mut conn = pool.acquire().await?;
+    let id = api_keys::create(
+        &mut conn,
+        &api_keys::NewApiKey {
+            tenant_id: tenant,
+            prefix: generated.prefix.clone(),
+            secret_sha256: generated.secret_sha256,
+            owner: request.owner.trim().to_owned(),
+            label: request.label.clone(),
+            scopes: request
+                .scopes
+                .iter()
+                .map(|s| s.as_str().to_owned())
+                .collect(),
+        },
+    )
+    .await?;
+    Ok(CreatedKey {
+        id,
+        prefix: generated.prefix,
+        token: generated.token,
+    })
+}
+
+/// `false` si no había una key vigente con ese prefijo.
+pub async fn revoke_key(pool: &PgPool, prefix: &str, by: &str) -> Result<bool, CliError> {
+    let mut conn = pool.acquire().await?;
+    Ok(api_keys::revoke(&mut conn, prefix, by).await?)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -377,10 +434,47 @@ mod tests {
     }
 
     #[test]
+    fn parses_key_create_and_revoke() {
+        assert_eq!(
+            parse_args(&args(&[
+                "key",
+                "create",
+                "--owner",
+                "ana",
+                "--scopes",
+                "read,operate",
+                "--label",
+                "ui",
+            ]))
+            .unwrap(),
+            Command::CreateKey(KeyRequest {
+                owner: "ana".into(),
+                scopes: vec![Scope::Read, Scope::Operate],
+                label: "ui".into(),
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&["key", "revoke", "0123456789abcdef", "--by", "ana"])).unwrap(),
+            Command::RevokeKey {
+                prefix: "0123456789abcdef".into(),
+                by: "ana".into(),
+            }
+        );
+    }
+
+    #[test]
     fn rejects_missing_role_and_unknown_flags() {
         assert!(parse_args(&args(&["issue", "create", "--title", "x"])).is_err());
         assert!(parse_args(&args(&["issue", "create", "--role", "d", "--bogus", "1"])).is_err());
         assert!(parse_args(&args(&["status", "--yaml"])).is_err());
+        assert!(parse_args(&args(&["key", "create", "--owner", "ana"])).is_err());
+        assert!(
+            parse_args(&args(&[
+                "key", "create", "--owner", "ana", "--scopes", "root"
+            ]))
+            .is_err()
+        );
+        assert!(parse_args(&args(&["key", "revoke", "abc"])).is_err());
         assert_eq!(
             parse_args(&args(&["status", "--json"])).unwrap(),
             Command::Status { json: true }
