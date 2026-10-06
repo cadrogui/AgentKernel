@@ -164,3 +164,7 @@ Ordenadas por urgencia. "P" = pregunta que necesita decisión humana; "R" = ries
 ### 2026-10-05 (decisiones diferidas por el usuario, "para el final")
 - **D1 · Terraform:** queda para el final del plan todo lo relativo a Terraform: el filtro de RTK de E0-S6 (rtk 0.46.0 no combina `keep_lines_matching` con `tail_lines`; el filtro actual conserva destroy/replace y el resumen, ver L-010 en la rama de E0-S6), si E3-S3 lo acepta y la elección Terraform vs OpenTofu (R15). Mientras tanto, E0-S6 se mergea con el filtro tal como está.
 - **D2 · `infra/versions.toml`:** queda para el final la revisión humana (invariante 7) de los campos nuevos `[sandbox] base-image` (digest) y `[sha256.*]`, y la confirmación de las versiones provisionales. Se mergea marcado PROVISIONAL.
+
+### 2026-10-05 (QA de E0-S6)
+- QA devolvió E0-S6. Pasan los tres criterios (reproducibilidad, sin secretos, filtro de Terraform), pero hay defectos. Se devuelven al coder: D1 (el agente puede reemplazar el filtro de RTK y desactivarlo), D5 (falsos descartes de gitleaks), D6 (frontend del Dockerfile sin digest) y D7 (cabos sueltos).
+- Se suman a las diferidas: kubectl fuera de la imagen (va con D2, versiones); docs de `tail_lines` en `BACKLOG.md:287`/R14 y variantes `terraform -chdir`/`terraform show` sin filtro (van con D1, Terraform).
