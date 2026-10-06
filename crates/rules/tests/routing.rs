@@ -27,19 +27,16 @@ async fn failed_check_suite_updates_the_pr_issue(pool: PgPool) {
 
     let outcome = route(&app, &router, &ci_failure(1)).await;
     assert_eq!(outcome["decision"], "update_issue");
-    assert_eq!(outcome["rule"], "ci-failed-on-pr");
+    assert_eq!(outcome["rule"], "check-run-failed");
     assert_eq!(issue_from_outcome(&outcome), Some(issue_id));
 
     let rows = issue_events::for_issue(&mut conn, issue_id).await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].action, Action::Update);
     assert_eq!(rows[0].window_secs, 300);
+    assert_eq!(rows[0].coalesce_key.as_deref(), Some("ci:suite:1"));
     assert_eq!(
-        rows[0].coalesce_key.as_deref(),
-        Some("ci:github:pr:acme/api#12")
-    );
-    assert_eq!(
-        rows[0].summary["fields"]["payload.failed_checks"][0]["url"],
+        rows[0].summary["fields"]["payload.html_url"],
         "https://ci/1"
     );
     assert!(issues::is_actionable(&mut conn, issue_id).await.unwrap());

@@ -454,7 +454,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: el scratchpad es por sesión del coordinador, no por agente; nombres genéricos (`ak.sh`, `mutate.py`, `commit-msg.txt`) chocan entre agentes en paralelo.
 - Regla: los scripts de un agente van en un subdirectorio del scratchpad con el nombre de su rama o worktree (`scratchpad/e1s5-a878145a/`), y todo script de entorno empieza con `cd <ruta literal del worktree>`. Antes de un `db-up` o un `down -v`, mirar en `docker ps` qué proyecto se va a tocar.
 - Trigger: agentes en paralelo con el mismo scratchpad; un comando que "no hizo nada" o un contenedor con nombre ajeno.
-- Aplicaciones: 1
+- Aplicaciones: 1 (misma lección que L-083 y L-120, registradas en paralelo por otras ramas: ya son 3; candidata a CLAUDE.md, que ya la cita)
 
 ### L-095 · Buscar antes de insertar no es una barrera contra duplicados · 2026-10-07 · estado: ACTIVA
 - Síntoma: QA enrutó 20 alertas con la misma huella nueva en paralelo y obtuvo 20 issues activos (3 de 3 veces): cada transacción buscó por huella, no vio nada y creó el suyo.
@@ -468,6 +468,13 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: el router confiaba en un campo que escribe el emisor externo, sin mirar quién podía verificarlo.
 - Regla: una marca que quita trabajo o permisos la escribe solo el componente que verificó la identidad (ingress, en el `subject` canónico) y el consumidor la acepta solo de fuentes que pueden verificarla (lista explícita). Test con la marca falsificada en cada lugar posible.
 - Trigger: cualquier `if evento.dice_que_es_propio { no hacer nada }`.
+- Aplicaciones: 1 (misma lección que L-122, del lado del ingress)
+
+### L-097 · Una regla escrita contra payloads inventados no ve los eventos reales · 2026-10-07 · estado: ACTIVA
+- Síntoma: al mergear el ingress real, las reglas de CI miraban `payload.conclusion = "failure"` y `payload.failed_checks`, y los resúmenes `payload.url`; el ingress produce `failed` (true también para `timed_out`, `action_required`, `startup_failure`), `checks_url`, `html_url` y `output_title`, y los comentarios en un PR llegan como `pr_comment.*`, no `issue_comment.*`.
+- Causa raíz: la tabla y sus tests se escribieron con eventos armados a mano antes de que existiera el normalizador.
+- Regla: las reglas del router se prueban con los snapshots del ingress (`crates/rules/tests/ingress_fixtures.rs` recorre todos) y al menos un test pasa un webhook crudo por `normalize_github` y por el router. Al cambiar el ingress, correr esos tests.
+- Trigger: una regla nueva o un cambio en `crates/ingress/src/*`.
 - Aplicaciones: 1
 
 ### L-100 · Un test que captura logs con `set_default` falla si comparte binario con otros tests · 2026-10-07 · estado: ACTIVA

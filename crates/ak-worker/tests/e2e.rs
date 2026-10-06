@@ -425,9 +425,9 @@ async fn run_task_includes_the_coalesced_updates(pool: PgPool) {
     };
     for n in 0..3 {
         let mut e = internal_event(
-            "check_suite.completed",
-            serde_json::json!({"conclusion": "failure",
-                "failed_checks": [{"name": format!("check-{n}"), "url": format!("https://ci/{n}")}]}),
+            "check_run.completed",
+            serde_json::json!({"conclusion": "failure", "failed": true, "check_suite_id": 1,
+                "name": format!("check-{n}"), "html_url": format!("https://ci/{n}")}),
         );
         e.source = ak_domain::EventSource::Github;
         e.subject = ak_domain::Subject {

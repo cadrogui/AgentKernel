@@ -62,7 +62,8 @@ max_attempts = "{payload.max_attempts}"
 name = "ci-failed-on-pr"
 kind = "check_suite.completed"
 source = "github"
-when = { "payload.conclusion" = "failure" }
+# `failed` lo calcula ingress (failure, timed_out, action_required, startup_failure).
+when = { "payload.failed" = "true" }
 action = "update_issue"
 role = "dev"
 priority = 50
@@ -70,7 +71,7 @@ risk = "R1"
 class = "ci"
 fingerprint = "github:pr:{subject.repo}#{subject.pr}"
 coalesce_key = "ci:suite:{payload.check_suite_id}"
-summary = ["payload.conclusion", "payload.head_sha", "payload.failed_checks"]
+summary = ["payload.conclusion", "payload.head_sha", "payload.head_branch", "payload.checks_url"]
 
 # check_suite.completed fallido no trae los logs: cada check fallido llega como
 # check_run.completed con el mismo check_suite_id. Van al mismo job (misma ventana de CI y misma
@@ -79,7 +80,7 @@ summary = ["payload.conclusion", "payload.head_sha", "payload.failed_checks"]
 name = "check-run-failed"
 kind = "check_run.completed"
 source = "github"
-when = { "payload.conclusion" = "failure" }
+when = { "payload.failed" = "true" }
 action = "update_issue"
 role = "dev"
 priority = 50
@@ -87,7 +88,7 @@ risk = "R1"
 class = "ci"
 fingerprint = "github:pr:{subject.repo}#{subject.pr}"
 coalesce_key = "ci:suite:{payload.check_suite_id}"
-summary = ["payload.name", "payload.conclusion", "payload.url", "payload.output"]
+summary = ["payload.name", "payload.conclusion", "payload.output_title", "payload.html_url"]
 
 [[rule]]
 name = "ci-not-failed"
@@ -117,7 +118,7 @@ priority = 40
 risk = "R1"
 class = "review"
 fingerprint = "github:pr:{subject.repo}#{subject.pr}"
-summary = ["payload.author", "payload.body", "payload.url"]
+summary = ["payload.author", "payload.body", "payload.html_url"]
 
 [[rule]]
 name = "pr-review-comment"
@@ -129,7 +130,7 @@ priority = 40
 risk = "R1"
 class = "review"
 fingerprint = "github:pr:{subject.repo}#{subject.pr}"
-summary = ["payload.author", "payload.body", "payload.url"]
+summary = ["payload.author", "payload.body", "payload.html_url"]
 
 [[rule]]
 name = "pr-review"
@@ -141,7 +142,7 @@ priority = 40
 risk = "R1"
 class = "review"
 fingerprint = "github:pr:{subject.repo}#{subject.pr}"
-summary = ["payload.author", "payload.state", "payload.body", "payload.url"]
+summary = ["payload.author", "payload.state", "payload.body", "payload.html_url"]
 
 [[rule]]
 name = "comments-other"

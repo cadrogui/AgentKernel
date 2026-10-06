@@ -48,16 +48,13 @@ async fn ci_storm_produces_one_job_with_the_aggregated_summary(pool: PgPool) {
     assert_eq!(covered.len(), 10);
     let urls: Vec<_> = covered
         .iter()
-        .map(|r| r.summary["fields"]["payload.failed_checks"][0]["url"].clone())
+        .map(|r| r.summary["fields"]["payload.html_url"].clone())
         .collect();
     for n in 0..10 {
         assert!(urls.contains(&serde_json::json!(format!("https://ci/{n}"))));
     }
     let job = jobs::get(&mut conn, lease.job_id).await.unwrap().unwrap();
-    assert_eq!(
-        job.coalesce_key.as_deref(),
-        Some("ci:github:pr:acme/api#12")
-    );
+    assert_eq!(job.coalesce_key.as_deref(), Some("ci:suite:1"));
     assert_eq!(job.covered_events, 10);
     drop(conn);
 

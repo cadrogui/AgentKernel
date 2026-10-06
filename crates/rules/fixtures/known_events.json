@@ -11,7 +11,7 @@
   {"source": "github", "kind": "push", "subject": {"repo": "acme/api"}, "payload": {"ref": "refs/heads/main"}},
   {"source": "github", "kind": "pr.opened", "subject": {"repo": "acme/api", "pr": 12}, "payload": {"author": "bot"}},
   {"source": "github", "kind": "pr.closed", "subject": {"repo": "acme/api", "pr": 12}, "payload": {"merged": true}},
-  {"source": "github", "kind": "check_suite.completed", "subject": {"repo": "acme/api", "pr": 12}, "payload": {"conclusion": "failure", "head_sha": "abc", "failed_checks": [{"name": "test", "url": "https://ci/1"}]}},
+  {"source": "github", "kind": "check_suite.completed", "subject": {"repo": "acme/api", "pr": 12}, "payload": {"conclusion": "failure", "failed": true, "head_sha": "abc", "failed_checks": [{"name": "test", "url": "https://ci/1"}]}},
   {"source": "github", "kind": "check_suite.completed", "subject": {"repo": "acme/api", "pr": 12}, "payload": {"conclusion": "success", "head_sha": "abc"}},
   {"source": "github", "kind": "check_run.completed", "subject": {"repo": "acme/api", "pr": 12}, "payload": {"conclusion": "failure", "check_suite_id": 9}},
   {"source": "github", "kind": "issue_comment.created", "subject": {"repo": "acme/api", "pr": 12}, "payload": {"author": "ana", "body": "falta un test", "url": "https://gh/c/1"}},

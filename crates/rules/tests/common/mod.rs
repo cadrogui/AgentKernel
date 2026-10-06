@@ -76,15 +76,19 @@ pub fn pr_subject() -> Subject {
     }
 }
 
+/// Check fallido con la forma que produce ingress (`check_run.completed`, misma suite).
 pub fn ci_failure(n: usize) -> CanonicalEvent {
     event(
         EventSource::Github,
-        "check_suite.completed",
+        "check_run.completed",
         pr_subject(),
         serde_json::json!({
             "conclusion": "failure",
+            "failed": true,
+            "check_suite_id": 1,
             "head_sha": format!("sha{n}"),
-            "failed_checks": [{"name": format!("test-{n}"), "url": format!("https://ci/{n}")}],
+            "name": format!("test-{n}"),
+            "html_url": format!("https://ci/{n}"),
         }),
     )
 }

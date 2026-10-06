@@ -99,8 +99,10 @@ fn failed_check_suite_updates_the_pr_issue_with_failed_checks() {
         pr_subject(),
         serde_json::json!({
             "conclusion": "failure",
+            "failed": true,
+            "check_suite_id": 5,
             "head_sha": "abc",
-            "failed_checks": [{"name": "test", "url": "https://ci/1"}],
+            "checks_url": "https://ci/1",
             "noise": "no debería viajar",
         }),
     );
@@ -119,10 +121,7 @@ fn failed_check_suite_updates_the_pr_issue_with_failed_checks() {
     assert_eq!(fingerprint, "github:pr:acme/api#12");
     assert_eq!((role.as_str(), class.as_str()), ("dev", "ci"));
     assert_eq!(summary["seq"], 7);
-    assert_eq!(
-        summary["fields"]["payload.failed_checks"][0]["url"],
-        "https://ci/1"
-    );
+    assert_eq!(summary["fields"]["payload.checks_url"], "https://ci/1");
     assert!(summary["fields"].get("payload.noise").is_none());
     assert!(!summary.to_string().contains("no debería viajar"));
 
@@ -251,13 +250,13 @@ fn failed_check_runs_share_the_suite_coalesce_key() {
         EventSource::Github,
         "check_run.completed",
         pr_subject(),
-        serde_json::json!({"conclusion": "failure", "check_suite_id": 77, "name": "test", "url": "u"}),
+        serde_json::json!({"conclusion": "failure", "failed": true, "check_suite_id": 77, "name": "test"}),
     );
     let suite = event(
         EventSource::Github,
         "check_suite.completed",
         pr_subject(),
-        serde_json::json!({"conclusion": "failure", "check_suite_id": 77}),
+        serde_json::json!({"conclusion": "failure", "failed": true, "check_suite_id": 77}),
     );
     for e in [run, suite] {
         let Decision::UpdateIssue { coalesce_key, .. } = router.route(&e, 1) else {
