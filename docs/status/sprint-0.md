@@ -168,3 +168,7 @@ Ordenadas por urgencia. "P" = pregunta que necesita decisión humana; "R" = ries
 ### 2026-10-05 (QA de E0-S6)
 - QA devolvió E0-S6. Pasan los tres criterios (reproducibilidad, sin secretos, filtro de Terraform), pero hay defectos. Se devuelven al coder: D1 (el agente puede reemplazar el filtro de RTK y desactivarlo), D5 (falsos descartes de gitleaks), D6 (frontend del Dockerfile sin digest) y D7 (cabos sueltos).
 - Se suman a las diferidas: kubectl fuera de la imagen (va con D2, versiones); docs de `tail_lines` en `BACKLOG.md:287`/R14 y variantes `terraform -chdir`/`terraform show` sin filtro (van con D1, Terraform).
+
+### 2026-10-05 (E0-S6 cerrada)
+- E0-S6 **cerrada** y mergeada a main. Pendientes diferidos por el usuario: kubectl (D2) y la doc de `tail_lines` en `BACKLOG.md:287` (D1).
+- **Riesgo para E3-S3 (de QA):** con `HOME=`, `XDG_CONFIG_HOME=`, `XDG_DATA_HOME=`, `RTK_NO_TOML` o `RTK_TRUST_PROJECT_FILTERS` en el propio comando, RTK vuelve a su filtro de serie y pierde destroy/replace. El hook de E3-S3 tiene que rechazar esas asignaciones, o la seguridad R3 no debe depender de RTK (que la política lea `terraform show -json`).
