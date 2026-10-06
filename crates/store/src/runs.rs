@@ -439,11 +439,12 @@ async fn lock_state(conn: &mut PgConnection, id: RunId) -> Result<RunState, Stor
     codec::parse_run_state(&state)
 }
 
-const COLUMNS: &str = "id, tenant_id, job_id, issue_id, role, worker_id, state::text AS state,
+pub(crate) const COLUMNS: &str =
+    "id, tenant_id, job_id, issue_id, role, worker_id, state::text AS state,
     issue_state_at_start::text AS issue_state_at_start, progressed, started_at, ended_at,
     outcome::text AS outcome";
 
-fn decode(row: &sqlx::postgres::PgRow) -> Result<RunRecord, StoreError> {
+pub(crate) fn decode(row: &sqlx::postgres::PgRow) -> Result<RunRecord, StoreError> {
     let state: String = row.try_get("state")?;
     let at_start: String = row.try_get("issue_state_at_start")?;
     let outcome: Option<String> = row.try_get("outcome")?;

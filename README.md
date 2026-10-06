@@ -27,7 +27,7 @@ La idea en una línea: un sistema operativo con compilador JIT. El LLM es el int
 
 E0-S1, E0-S2, E0-S3 y E0-S6 hechas (2026-10-06): workspace, CI, `lint-arch` y CODEOWNERS; Postgres 16 (`infra/docker-compose.yml`, `migrations/`, `just dev`, `just migrate`, `/health`); dominio y máquinas de estado en `ak-domain`; imagen del sandbox (`just sandbox-build`, `just sandbox-verify`; requiere Docker y gitleaks). Repo git local, sin remoto.
 
-E1-S1, E2-S3 y E2-S5: event log append-only con idempotencia y repositorios de issues, jobs y runs en `ak-store`; cola con leases, heartbeat, reaper y planificación por `issue_is_actionable` en `ak-scheduler`.
+E9-S1: API HTTP v1 con OpenAPI y API keys (ver abajo). E1-S1, E2-S3 y E2-S5: event log append-only con idempotencia y repositorios de issues, jobs y runs en `ak-store`; cola con leases, heartbeat, reaper y planificación por `issue_is_actionable` en `ak-scheduler`.
 
 Primer uso de un clon (requiere Docker en marcha): `just install-hooks`, luego `just lint`, `just test` y `just lint-arch`. `just dev` levanta Postgres y server, y el worker solo si `AK_CLAUDE_BIN` está definido; `curl localhost:8080/health` responde 200 y `curl localhost:8080/metrics` expone las métricas base (E0-S4, `crates/telemetry`). Para exportar trazas, definir `OTEL_EXPORTER_OTLP_ENDPOINT` apuntando a un collector OTLP/HTTP.
 
@@ -44,9 +44,24 @@ akctl budget [--json]
 akctl budget set --scope <tenant|objective:<uuid>|role:<rol>|procedure:<nombre>> --period <day|month> \
                  --limit <tokens ponderados> --actor <humano> [--cost-limit <µUSD>] [--soft <pct>] [--hard <pct>]
 akctl breaker reset (--issue <id> | --role <rol>) --actor <humano>
+akctl key create --owner <humano> --scopes <read,operate,approve> [--label <texto>]
+akctl key revoke <prefijo> --by <humano>
 ```
 
 Presupuestos y breaker (E5-S2, E5-S3, ADR-0022): el scheduler no despacha un alcance (tenant, objetivo o rol) con el presupuesto del período agotado; el issue queda `paused` (`budget_hard`) y vuelve solo cuando el presupuesto alcanza. Avisos únicos por período: `budget.soft_threshold` (80%) y `budget.exhausted`. `akctl budget set` no usa la conexión de la aplicación (que no puede subir sus límites): exige `AK_OPERATOR_DATABASE_URL`, un usuario miembro de `agentkernel_operator` (en dev sirve la URL del dueño). El breaker pausa un issue tras 3 corridas sin progreso o 3 fallidas, y un rol ante un pico de tokens (> 3 × p95) o 5 fallos seguidos; solo un humano lo resetea (`breaker.reset` con el actor). Umbrales por rol en `[breaker]` del `roles/<rol>.toml` (`no_progress_runs`, `consecutive_failures`, `role_consecutive_failures`, `token_spike_factor`, `p95_window`, `p95_min_samples`; `0` desactiva). `akctl status` lista los roles en pausa (breaker o cuota de suscripción, persistidas).
+
+## API HTTP v1 (E9-S1, ADR-0021)
+
+`ak-server serve` monta la API en `/v1` (contrato: `docs/openapi.json`, también en `GET /openapi.json`). Auth con `Authorization: Bearer <key>`; la key la crea `akctl key create` y se muestra **una sola vez** (en la base queda solo su SHA-256). Scopes: `read` lee; `operate` crea issues y reabre los `blocked` (queda el `owner` de la key como humano en `issue.reopened`); `approve` decide aprobaciones R3 (hasta E6-S3 responde 501). `operate` y `approve` implican `read`. Sin key válida, 401; sin el scope, 403; recurso inexistente o de otro tenant, 404.
+
+```bash
+key=$(target/debug/akctl key create --owner yo@example.com --scopes read,operate | tail -1)
+curl -s -H "Authorization: Bearer $key" localhost:8080/v1/issues?limit=10
+curl -s -H "Authorization: Bearer $key" -H 'content-type: application/json' \
+  -d '{"role":"dev","title":"Arreglar CI"}' localhost:8080/v1/issues
+```
+
+Recursos: `issues` (listar con `state`/`role`, ver, crear, `reopen`), `runs`, `ledger`, `events`, `roles` (los `*.toml` de `AK_ROLES_DIR`; sin la variable la lista es vacía) y `approvals/{id}/approve|reject`. Paginación: `limit` (1..200) y `cursor` = `next_cursor` de la página anterior. Tras cambiar `crates/api`, `just openapi` regenera `docs/openapi.json` (un test falla si quedó viejo).
 
 Variables del worker: `AK_CLAUDE_BIN` (obligatoria, sin default), `AK_ROLES_DIR` (obligatoria; carga `*.toml`), `AK_PRICE_VERSION` (obligatoria; `git_sha` de la tabla), `AK_PRICES_FILE` (`policies/prices.toml`), `AK_WORKSPACES_DIR` (temporal del sistema), `AK_MAX_RUNS_PER_DAY` (5), `AK_RUN_TIMEOUT_SECS` (1800, si el rol no fija `run_timeout_secs`), `AK_VERIFY_TIMEOUT_SECS` (300), `AK_LEASE_TTL_SECS` (60), `AK_LEASE_GRACE_SECS` (10), `AK_POLL_INTERVAL_MS` (1000), `AK_LEDGER_RETRIES` (5) y `AK_LEDGER_RETRY_BASE_MS` (500), `AK_AGENT_ENV` (nombres que pasan al agente además de `PATH`), `AK_WORKER_ID` (fijarlo estable: al reiniciar, el worker reconoce y cierra sus corridas huérfanas), `AK_TENANT_ID`. `AK_CLAUDE_BIN` tiene que ser una ruta absoluta y `AK_MAX_RUNS_PER_DAY` va de 0 a 1000.
 

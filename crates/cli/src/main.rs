@@ -6,8 +6,8 @@ use std::error::Error;
 use std::process::ExitCode;
 
 use ak_cli::{
-    Command, budget_report, create_issue, parse_args, render_budgets, render_text, reset_breaker,
-    set_budget, status,
+    Command, budget_report, create_issue, create_key, parse_args, render_budgets, render_text,
+    reset_breaker, revoke_key, set_budget, status,
 };
 use ak_domain::TenantId;
 use ak_store::DbConfig;
@@ -32,28 +32,44 @@ async fn run() -> Result<(), Box<dyn Error>> {
         }
         _ => TenantId::INTERNAL,
     };
-    if let Command::SetBudget(request) = &command {
-        // Los límites los fija un operador humano, nunca la aplicación (E5-S2).
+    if matches!(
+        command,
+        Command::SetBudget(_) | Command::ResetBreaker { .. }
+    ) {
+        // Fijar límites y resetear el breaker son poder humano: rol de operador, nunca la
+        // conexión de la aplicación (ADR-0022, L-077).
         let url = std::env::var("AK_OPERATOR_DATABASE_URL")
             .ok()
             .filter(|v| !v.is_empty())
-            .ok_or(
-                "akctl budget set necesita AK_OPERATOR_DATABASE_URL (rol agentkernel_operator)",
-            )?;
+            .ok_or("este comando necesita AK_OPERATOR_DATABASE_URL (rol agentkernel_operator)")?;
         let pool = ak_store::connect(&DbConfig {
             url,
             max_connections: 1,
         })
         .await?;
-        let id = set_budget(&pool, tenant, request).await?;
-        println!("presupuesto {id} fijado por {}", request.actor);
+        match &command {
+            Command::SetBudget(request) => {
+                let id = set_budget(&pool, tenant, request).await?;
+                println!("presupuesto {id} fijado por {}", request.actor);
+            }
+            Command::ResetBreaker { target, actor } => {
+                println!("{}", reset_breaker(&pool, tenant, target, actor).await?);
+            }
+            Command::CreateIssue(_)
+            | Command::Status { .. }
+            | Command::CreateKey(_)
+            | Command::RevokeKey { .. }
+            | Command::Budgets { .. } => {}
+        }
         pool.close().await;
         return Ok(());
     }
     let pool = ak_store::connect(&DbConfig::app_from_env()?).await?;
     ak_store::verify_app_privileges(&pool).await?;
     match command {
-        Command::SetBudget(_) => unreachable!("se atiende antes con la conexión de operador"),
+        Command::SetBudget(_) | Command::ResetBreaker { .. } => {
+            unreachable!("se atienden antes con la conexión de operador")
+        }
         Command::Budgets { json } => {
             let budgets = budget_report(&pool, tenant).await?;
             if json {
@@ -62,15 +78,27 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 print!("{}", render_budgets(&budgets));
             }
         }
-        Command::ResetBreaker { target, actor } => {
-            println!("{}", reset_breaker(&pool, tenant, &target, &actor).await?);
-        }
+
         Command::CreateIssue(request) => {
             let issue = create_issue(&pool, tenant, &request).await?;
             println!(
                 "issue {} creado (rol {}, estado open, intentos máx. {})",
                 issue.id, issue.role, issue.max_attempts
             );
+        }
+        Command::CreateKey(request) => {
+            let key = create_key(&pool, tenant, &request).await?;
+            println!(
+                "key {} creada (prefijo {}). Guardala ahora: no se vuelve a mostrar.",
+                key.id, key.prefix
+            );
+            println!("{}", key.token.expose());
+        }
+        Command::RevokeKey { prefix, by } => {
+            if !revoke_key(&pool, &prefix, &by).await? {
+                return Err(format!("no hay una key vigente con prefijo {prefix}").into());
+            }
+            println!("key {prefix} revocada");
         }
         Command::Status { json } => {
             let report = status(&pool, tenant).await?;

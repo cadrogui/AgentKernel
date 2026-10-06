@@ -658,17 +658,93 @@ pub(crate) async fn set_state(
     Ok(())
 }
 
+/// Pedido de un issue desde un operador (`akctl issue create` o `POST /v1/issues`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueRequest {
+    pub tenant_id: TenantId,
+    pub role: String,
+    pub title: String,
+    pub body: String,
+    /// Verificador mínimo del issue (manda sobre el del rol). Viaja en el evento de origen.
+    pub verify_cmd: Option<String>,
+    pub max_attempts: u32,
+    pub max_pending_reentries: u32,
+    pub priority: i32,
+    /// Canal de entrada (`akctl`, `api`): prefijo de `dedupe_key` y `raw_ref`.
+    pub channel: &'static str,
+    /// Quién lo pidió; queda en `payload.requested_by` del evento.
+    pub requested_by: String,
+    /// Ids generados en el borde (v7: ordenables por tiempo).
+    pub event_id: EventId,
+    pub correlation_id: CorrelationId,
+}
+
+/// Camino único para crear un issue a pedido de un operador: agrega el evento interno de origen
+/// (`issue.requested`) y crea el issue. El issue nace `open` con un evento nuevo, así que es
+/// accionable para el scheduler (ADR-0003). Llamarlo dentro de una transacción.
+pub async fn request(
+    conn: &mut PgConnection,
+    request: &IssueRequest,
+) -> Result<IssueRecord, StoreError> {
+    let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+        .fetch_one(&mut *conn)
+        .await?;
+    let mut payload = serde_json::json!({
+        "role": request.role,
+        "title": request.title,
+        "body": request.body,
+        "requested_by": request.requested_by,
+    });
+    if let Some(cmd) = &request.verify_cmd {
+        payload["verify_cmd"] = serde_json::Value::String(cmd.clone());
+    }
+    let channel = request.channel;
+    let event_id = request.event_id;
+    let event = CanonicalEvent {
+        id: event_id,
+        tenant_id: request.tenant_id,
+        source: EventSource::Internal,
+        kind: EventKind::new("issue.requested"),
+        dedupe_key: DedupeKey::new(format!("{channel}:issue:{event_id}")),
+        correlation_id: request.correlation_id,
+        occurred_at: now,
+        subject: Subject::default(),
+        payload,
+        raw_ref: RawRef::new(format!("internal:{channel}/{event_id}")),
+    };
+    let appended = events::append(conn, &event).await?;
+    create(
+        conn,
+        &NewIssue {
+            tenant_id: request.tenant_id,
+            objective_id: None,
+            title: request.title.clone(),
+            body: request.body.clone(),
+            priority: request.priority,
+            risk_class: RiskClass::R1,
+            fingerprint: None,
+            role: request.role.clone(),
+            correlation_id: request.correlation_id,
+            created_from_event: Some(appended.id()),
+            max_attempts: request.max_attempts,
+            max_pending_reentries: request.max_pending_reentries,
+        },
+    )
+    .await
+}
+
 fn to_db(value: u32) -> Result<i32, StoreError> {
     i32::try_from(value).map_err(|_| StoreError::Invalid("tope fuera de rango para integer"))
 }
 
-const COLUMNS: &str = "id, tenant_id, objective_id, title, body, state::text AS state, priority,
+pub(crate) const COLUMNS: &str =
+    "id, tenant_id, objective_id, title, body, state::text AS state, priority,
     risk_class::text AS risk_class, fingerprint, role, attempts, created_from_event,
     correlation_id, last_event_seq, handled_seq, requeue_reason::text AS requeue_reason,
     max_attempts, pending_reentries, max_pending_reentries, block_reason::text AS block_reason,
     pause_reason::text AS pause_reason, breaker_reset_at";
 
-fn decode(row: &sqlx::postgres::PgRow) -> Result<IssueRecord, StoreError> {
+pub(crate) fn decode(row: &sqlx::postgres::PgRow) -> Result<IssueRecord, StoreError> {
     let state: String = row.try_get("state")?;
     let risk: String = row.try_get("risk_class")?;
     Ok(IssueRecord {

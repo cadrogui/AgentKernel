@@ -277,6 +277,7 @@ Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fas
 | `budgets` | tenant_id, scope_kind (tenant/objective/role/procedure), scope_id, period (day/month UTC), limit_weighted, limit_cost_micros, soft_pct (80), hard_pct (100), updated_by. Consumo y nivel por SQL desde el ledger (`budget_spent`, `budget_level`). La aplicación solo lee; escribe `set_budget` (rol `agentkernel_operator`, con humano) |
 | `role_pauses` | tenant_id, role, reason (token_spike/consecutive_failures/subscription_quota), paused_at, resets_at (solo cuota), run_id, details, cleared_at, cleared_by. La aplicación solo inserta; levanta `reset_role_breaker` (humano) o vence `resets_at` |
 | `approvals` | id, run_id, action_class, artifact_hash, summary jsonb, state, requested_at, decided_by, decided_at, expires_at, channel_ref |
+| `api_keys` | id, tenant_id, prefix (16 hex, público, único), secret_sha256 (nunca el secreto), owner (humano dueño), label, scopes (`read`/`operate`/`approve`), created_at, revoked_at, revoked_by. La aplicación solo tiene SELECT; crear y revocar van por `create_api_key`/`revoke_api_key` (SECURITY DEFINER, eventos `api_key.created`/`api_key.revoked`); un trigger exige nacer vigente y que lo único que cambie sea la revocación, sin vuelta atrás (ADR-0021) |
 | `credentials_issued` | id, run_id, approval_id, kind, scope jsonb, issued_at, expires_at. Nunca el secreto |
 | `roles` | name, charter_ref, tools jsonb, skills jsonb, model_defaults, ttl_policy, budget_defaults, capabilities |
 | `policy_versions` | id, git_sha, loaded_at |
@@ -373,7 +374,28 @@ Pausa por cuota (`Pause{SubscriptionQuota}`): fila en `role_pauses` hasta `reset
 
 Heartbeat `Lost` aborta la corrida y no cierra el job. El comando del issue viaja en `payload.verify_cmd` del evento de origen `issue.requested`. Salvaguardas: `AK_CLAUDE_BIN` obligatorio y absoluto, y `AK_MAX_RUNS_PER_DAY` (por defecto 5, máximo 1000; contado bajo advisory lock en la transacción del checkout; evento `worker.daily_cap_reached`). El `verify_cmd` solo se acepta de eventos internos. Las pasadas del scheduler dentro del worker son provisionales hasta que `ak-server` tenga su loop.
 
-### 8.7 Presupuestos y circuit breaker (E5-S2, E5-S3, ADR-0022)
+### 8.7 API HTTP v1 (E9-S1, ADR-0021)
+
+Contrato completo en `docs/openapi.json` (generado por utoipa desde `crates/api`; un test falla si difiere). DTOs propios, separados de `ak-domain`.
+
+```text
+auth:      Authorization: Bearer ak_<prefix 16 hex>_<secreto 64 hex>  → api_keys (prefix, sha256)
+orden:     key ausente/inválida/revocada → 401 (también en rutas inexistentes de /v1)
+           → scope faltante → 403 → id mal formado/paginación → 400 → cuerpo → 422
+           → recurso inexistente u otro tenant → 404 → estado → 409
+scopes:    read ⊂ operate, read ⊂ approve; operate ⊄ approve y approve ⊄ operate
+GET  /v1/issues[?state&role&limit&cursor]   GET /v1/issues/{id}          (read)
+POST /v1/issues                             POST /v1/issues/{id}/reopen  (operate; human = owner de la key)
+GET  /v1/runs[?issue_id]  /v1/runs/{id}  /v1/ledger[?run_id]  /v1/events[?kind]  /v1/events/{id}
+GET  /v1/roles  /v1/roles/{name}            (AK_ROLES_DIR; vacío sin la variable)
+POST /v1/approvals/{id}/approve|reject      (approve; 501 hasta E6-S3)
+GET  /openapi.json                          (sin auth)
+página:    { items, next_cursor|null }; limit 1..200 (50); keyset (momento, id) desc, events por seq
+```
+
+Fuera de v1 hasta sus historias: `objectives`, `key_results` (E8-S3), `policies` (E6-S1), lectura de `approvals` (E6-S3) y pause/resume de rol (la pausa ya se persiste en `role_pauses`, ADR-0022; su API llega con E9-S2).
+
+### 8.8 Presupuestos y circuit breaker (E5-S2, E5-S3, ADR-0022)
 
 ```text
 schedule_actionable: enforce_budgets

@@ -1,0 +1,482 @@
+//! Handlers de `/v1`. Orden de chequeo, siempre: key (middleware, 401) → scope (extractor,
+//! 403) → parámetros (400/422) → recurso (404) → estado (409).
+
+use ak_domain::{CorrelationId, EventId, IssueId, RunId};
+use ak_ledger::LedgerRepository;
+use ak_store::StoreError;
+use ak_store::issues::{self, IssueRequest};
+use ak_store::reports::{self, IssueFilter};
+use axum::Json;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::StatusCode;
+use uuid::Uuid;
+
+use crate::ApiState;
+use crate::auth::{CanApprove, CanOperate, CanRead};
+use crate::dto::{
+    ApprovalDecision, CreateIssue, Event, EventFilterParams, EventPage, Issue, IssueFilterParams,
+    IssuePage, LedgerEntryDto, LedgerFilterParams, LedgerPage, PageParams, Role, RoleList, Run,
+    RunFilterParams, RunPage,
+};
+use crate::error::{ApiError, ErrorBody};
+use crate::pagination;
+
+/// Valores por defecto de un issue pedido por la API (los mismos que `akctl`).
+pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+pub const DEFAULT_MAX_PENDING_REENTRIES: u32 = 3;
+const MAX_ATTEMPTS_LIMIT: u32 = 20;
+const MAX_TITLE_LEN: usize = 500;
+
+fn query<T>(q: Result<Query<T>, QueryRejection>) -> Result<T, ApiError> {
+    q.map(|Query(v)| v)
+        .map_err(|e| ApiError::BadRequest(e.body_text()))
+}
+
+fn body<T>(b: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
+    b.map(|Json(v)| v)
+        .map_err(|e| ApiError::Unprocessable(e.body_text()))
+}
+
+fn uuid(raw: &str, what: &str) -> Result<Uuid, ApiError> {
+    raw.parse()
+        .map_err(|_| ApiError::BadRequest(format!("{what} inválido: no es un uuid")))
+}
+
+#[utoipa::path(
+    get, path = "/v1/issues", tag = "issues",
+    params(IssueFilterParams, PageParams),
+    responses(
+        (status = 200, body = IssuePage),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+    ),
+    security(("api_key" = ["read"]))
+)]
+pub async fn list_issues(
+    CanRead(who): CanRead,
+    State(state): State<ApiState>,
+    filter: Result<Query<IssueFilterParams>, QueryRejection>,
+    page: Result<Query<PageParams>, QueryRejection>,
+) -> Result<Json<IssuePage>, ApiError> {
+    let filter = query(filter)?;
+    let page = query(page)?;
+    let limit = pagination::limit(&page)?;
+    let after = pagination::decode_keyset(&page)?;
+    let mut conn = state.pool.acquire().await?;
+    let result = reports::issues_page(
+        &mut conn,
+        who.tenant,
+        &IssueFilter {
+            state: filter.state.map(Into::into),
+            role: filter.role,
+        },
+        after,
+        limit,
+    )
+    .await?;
+    Ok(Json(IssuePage {
+        items: result.items.into_iter().map(Issue::from).collect(),
+        next_cursor: result.next.map(pagination::encode_keyset),
+    }))
+}
+
+#[utoipa::path(
+    get, path = "/v1/issues/{id}", tag = "issues",
+    params(("id" = Uuid, Path, description = "Id del issue")),
+    responses(
+        (status = 200, body = Issue),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+    ),
+    security(("api_key" = ["read"]))
+)]
+pub async fn get_issue(
+    CanRead(who): CanRead,
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<Issue>, ApiError> {
+    let id = IssueId::from_uuid(uuid(&id, "id")?);
+    let mut conn = state.pool.acquire().await?;
+    reports::issue_row(&mut conn, who.tenant, id)
+        .await?
+        .map(|row| Json(row.into()))
+        .ok_or_else(|| ApiError::NotFound(format!("el issue {id}")))
+}
+
+/// Crea un issue por el mismo camino que `akctl issue create`: evento interno `issue.requested`
+/// (con `requested_by = api:<dueño de la key>`) e issue `open`, accionable para el scheduler.
+#[utoipa::path(
+    post, path = "/v1/issues", tag = "issues",
+    request_body = CreateIssue,
+    responses(
+        (status = 201, body = Issue),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 422, body = ErrorBody),
+    ),
+    security(("api_key" = ["operate"]))
+)]
+pub async fn create_issue(
+    CanOperate(who): CanOperate,
+    State(state): State<ApiState>,
+    correlation: Option<Extension<ak_telemetry::CorrelationId>>,
+    request: Result<Json<CreateIssue>, JsonRejection>,
+) -> Result<(StatusCode, Json<Issue>), ApiError> {
+    let request = body(request)?;
+    let role = request.role.trim().to_owned();
+    let title = request.title.trim().to_owned();
+    if role.is_empty() || title.is_empty() {
+        return Err(ApiError::Unprocessable(
+            "role y title son obligatorios".to_owned(),
+        ));
+    }
+    if title.chars().count() > MAX_TITLE_LEN {
+        return Err(ApiError::Unprocessable(format!(
+            "title admite hasta {MAX_TITLE_LEN} caracteres"
+        )));
+    }
+    let max_attempts = request.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS);
+    if !(1..=MAX_ATTEMPTS_LIMIT).contains(&max_attempts) {
+        return Err(ApiError::Unprocessable(format!(
+            "max_attempts debe estar entre 1 y {MAX_ATTEMPTS_LIMIT}"
+        )));
+    }
+    // El correlation_id del request se reusa si es un uuid; si no, el issue estrena uno.
+    let correlation_id = correlation
+        .and_then(|Extension(c)| c.as_str().parse::<Uuid>().ok())
+        .unwrap_or_else(Uuid::now_v7);
+    let mut tx = state.pool.begin().await?;
+    let issue = issues::request(
+        &mut tx,
+        &IssueRequest {
+            tenant_id: who.tenant,
+            role,
+            title,
+            body: request.body,
+            verify_cmd: request.verify_cmd.filter(|c| !c.trim().is_empty()),
+            max_attempts,
+            max_pending_reentries: DEFAULT_MAX_PENDING_REENTRIES,
+            priority: request.priority.unwrap_or(0),
+            channel: "api",
+            requested_by: format!("api:{}", who.owner.as_str()),
+            event_id: EventId::from_uuid(Uuid::now_v7()),
+            correlation_id: CorrelationId::from_uuid(correlation_id),
+        },
+    )
+    .await?;
+    let row = reports::issue_row(&mut tx, who.tenant, issue.id)
+        .await?
+        .ok_or_else(|| ApiError::internal("el issue recién creado no aparece"))?;
+    tx.commit().await?;
+    tracing::info!(issue_id = %issue.id, key_id = %who.key_id, "issue creado por la API");
+    Ok((StatusCode::CREATED, Json(row.into())))
+}
+
+/// Reapertura humana (`blocked → queued`). Exige `operate` (ADR-0021) y registra al dueño de la
+/// key como `human` en el evento `issue.reopened`.
+#[utoipa::path(
+    post, path = "/v1/issues/{id}/reopen", tag = "issues",
+    params(("id" = Uuid, Path, description = "Id del issue")),
+    responses(
+        (status = 200, body = Issue),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody, description = "El issue no está blocked"),
+    ),
+    security(("api_key" = ["operate"]))
+)]
+pub async fn reopen_issue(
+    CanOperate(who): CanOperate,
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<Issue>, ApiError> {
+    let id = IssueId::from_uuid(uuid(&id, "id")?);
+    let mut tx = state.pool.begin().await?;
+    let current = reports::issue_row(&mut tx, who.tenant, id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("el issue {id}")))?;
+    match issues::reopen(&mut tx, id, &who.owner).await {
+        Ok(_) => {}
+        Err(StoreError::IssueTransition(_)) => {
+            return Err(ApiError::Conflict(format!(
+                "solo se reabre un issue blocked; está {:?}",
+                current.issue.state
+            )));
+        }
+        Err(err) => return Err(err.into()),
+    }
+    let row = reports::issue_row(&mut tx, who.tenant, id)
+        .await?
+        .ok_or_else(|| ApiError::internal("el issue reabierto no aparece"))?;
+    tx.commit().await?;
+    tracing::info!(issue_id = %id, key_id = %who.key_id, "issue reabierto por la API");
+    Ok(Json(row.into()))
+}
+
+#[utoipa::path(
+    get, path = "/v1/runs", tag = "runs",
+    params(RunFilterParams, PageParams),
+    responses(
+        (status = 200, body = RunPage),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+    ),
+    security(("api_key" = ["read"]))
+)]
+pub async fn list_runs(
+    CanRead(who): CanRead,
+    State(state): State<ApiState>,
+    filter: Result<Query<RunFilterParams>, QueryRejection>,
+    page: Result<Query<PageParams>, QueryRejection>,
+) -> Result<Json<RunPage>, ApiError> {
+    let filter = query(filter)?;
+    let page = query(page)?;
+    let limit = pagination::limit(&page)?;
+    let after = pagination::decode_keyset(&page)?;
+    let mut conn = state.pool.acquire().await?;
+    let result = reports::runs_page(
+        &mut conn,
+        who.tenant,
+        filter.issue_id.map(IssueId::from_uuid),
+        after,
+        limit,
+    )
+    .await?;
+    Ok(Json(RunPage {
+        items: result.items.into_iter().map(Run::from).collect(),
+        next_cursor: result.next.map(pagination::encode_keyset),
+    }))
+}
+
+#[utoipa::path(
+    get, path = "/v1/runs/{id}", tag = "runs",
+    params(("id" = Uuid, Path, description = "Id de la corrida")),
+    responses(
+        (status = 200, body = Run),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+    ),
+    security(("api_key" = ["read"]))
+)]
+pub async fn get_run(
+    CanRead(who): CanRead,
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<Run>, ApiError> {
+    let id = RunId::from_uuid(uuid(&id, "id")?);
+    let mut conn = state.pool.acquire().await?;
+    reports::run(&mut conn, who.tenant, id)
+        .await?
+        .map(|r| Json(r.into()))
+        .ok_or_else(|| ApiError::NotFound(format!("la corrida {id}")))
+}
+
+#[utoipa::path(
+    get, path = "/v1/ledger", tag = "ledger",
+    params(LedgerFilterParams, PageParams),
+    responses(
+        (status = 200, body = LedgerPage),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+    ),
+    security(("api_key" = ["read"]))
+)]
+pub async fn list_ledger(
+    CanRead(who): CanRead,
+    State(state): State<ApiState>,
+    filter: Result<Query<LedgerFilterParams>, QueryRejection>,
+    page: Result<Query<PageParams>, QueryRejection>,
+) -> Result<Json<LedgerPage>, ApiError> {
+    let filter = query(filter)?;
+    let page = query(page)?;
+    let limit = pagination::limit(&page)?;
+    let after = pagination::decode_keyset(&page)?.map(|k| (k.at, k.id));
+    let result = LedgerRepository::new(state.pool.clone())
+        .page(
+            who.tenant,
+            filter.run_id.map(RunId::from_uuid),
+            after,
+            limit,
+        )
+        .await?;
+    Ok(Json(LedgerPage {
+        items: result
+            .entries
+            .into_iter()
+            .map(LedgerEntryDto::from)
+            .collect(),
+        next_cursor: result
+            .next
+            .map(|(at, id)| pagination::encode_keyset(ak_store::reports::Keyset { at, id })),
+    }))
+}
+
+#[utoipa::path(
+    get, path = "/v1/events", tag = "events",
+    params(EventFilterParams, PageParams),
+    responses(
+        (status = 200, body = EventPage, description = "En orden de `seq`"),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+    ),
+    security(("api_key" = ["read"]))
+)]
+pub async fn list_events(
+    CanRead(who): CanRead,
+    State(state): State<ApiState>,
+    filter: Result<Query<EventFilterParams>, QueryRejection>,
+    page: Result<Query<PageParams>, QueryRejection>,
+) -> Result<Json<EventPage>, ApiError> {
+    let filter = query(filter)?;
+    let page = query(page)?;
+    let limit = pagination::limit(&page)?;
+    let after = pagination::decode_seq(&page)?;
+    let mut conn = state.pool.acquire().await?;
+    let result =
+        reports::events_page(&mut conn, who.tenant, filter.kind.as_deref(), after, limit).await?;
+    Ok(Json(EventPage {
+        items: result
+            .items
+            .into_iter()
+            .map(Event::from_stored)
+            .collect::<Result<_, _>>()
+            .map_err(ApiError::internal)?,
+        next_cursor: result.next.map(|seq| seq.to_string()),
+    }))
+}
+
+#[utoipa::path(
+    get, path = "/v1/events/{id}", tag = "events",
+    params(("id" = Uuid, Path, description = "Id del evento")),
+    responses(
+        (status = 200, body = Event),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+    ),
+    security(("api_key" = ["read"]))
+)]
+pub async fn get_event(
+    CanRead(who): CanRead,
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<Event>, ApiError> {
+    let id = uuid(&id, "id")?;
+    let mut conn = state.pool.acquire().await?;
+    let stored = reports::event(&mut conn, who.tenant, id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("el evento {id}")))?;
+    Ok(Json(
+        Event::from_stored(stored).map_err(ApiError::internal)?,
+    ))
+}
+
+#[utoipa::path(
+    get, path = "/v1/roles", tag = "roles",
+    responses(
+        (status = 200, body = RoleList, description = "Roles de AK_ROLES_DIR; vacío sin la variable"),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+    ),
+    security(("api_key" = ["read"]))
+)]
+pub async fn list_roles(CanRead(_): CanRead, State(state): State<ApiState>) -> Json<RoleList> {
+    Json(RoleList {
+        items: state.roles.to_vec(),
+    })
+}
+
+#[utoipa::path(
+    get, path = "/v1/roles/{name}", tag = "roles",
+    params(("name" = String, Path, description = "Nombre del rol")),
+    responses(
+        (status = 200, body = Role),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+    ),
+    security(("api_key" = ["read"]))
+)]
+pub async fn get_role(
+    CanRead(_): CanRead,
+    State(state): State<ApiState>,
+    Path(name): Path<String>,
+) -> Result<Json<Role>, ApiError> {
+    state
+        .roles
+        .iter()
+        .find(|r| r.name == name)
+        .cloned()
+        .map(Json)
+        .ok_or_else(|| ApiError::NotFound(format!("el rol {name:?}")))
+}
+
+/// Aprobar una solicitud R3. Hasta E6-S3 no hay aprobaciones persistidas: con scope `approve`
+/// responde 501; sin él, 403 (ADR-0021).
+#[utoipa::path(
+    post, path = "/v1/approvals/{id}/approve", tag = "approvals",
+    params(("id" = Uuid, Path, description = "Id de la aprobación")),
+    request_body = ApprovalDecision,
+    responses(
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 422, body = ErrorBody),
+        (status = 501, body = ErrorBody, description = "Pendiente de E6-S3"),
+    ),
+    security(("api_key" = ["approve"]))
+)]
+pub async fn approve(
+    CanApprove(_): CanApprove,
+    Path(id): Path<String>,
+    decision: Result<Json<ApprovalDecision>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    uuid(&id, "id")?;
+    body(decision)?;
+    Err(ApiError::NotImplemented(
+        "las aprobaciones llegan con E6-S3 (saga de aprobación)",
+    ))
+}
+
+/// Rechazar una solicitud R3. Mismo contrato y mismo estado que `approve`.
+#[utoipa::path(
+    post, path = "/v1/approvals/{id}/reject", tag = "approvals",
+    params(("id" = Uuid, Path, description = "Id de la aprobación")),
+    request_body = ApprovalDecision,
+    responses(
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 422, body = ErrorBody),
+        (status = 501, body = ErrorBody, description = "Pendiente de E6-S3"),
+    ),
+    security(("api_key" = ["approve"]))
+)]
+pub async fn reject(
+    CanApprove(_): CanApprove,
+    Path(id): Path<String>,
+    decision: Result<Json<ApprovalDecision>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    uuid(&id, "id")?;
+    body(decision)?;
+    Err(ApiError::NotImplemented(
+        "las aprobaciones llegan con E6-S3 (saga de aprobación)",
+    ))
+}
+
+/// Ruta inexistente bajo `/v1`. Llega acá solo con una key válida (el middleware va antes).
+pub async fn unknown_route() -> ApiError {
+    ApiError::NotFound("la ruta".to_owned())
+}

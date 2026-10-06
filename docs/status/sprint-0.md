@@ -287,3 +287,24 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 - Números: 182 tests en verde, 16 rondas de QA en 8 entregas, ADR-0014 a ADR-0018.
 - Resumen para el usuario en `docs/status/2026-10-06-resumen.md`.
 - Pendientes de decisión humana, por urgencia: primera corrida real, E0-S5 (arranque el 2026-10-08), D3, rol real, Haiku 4.5 (2026-10-15), D2, D1.
+
+### 2026-10-06 (tanda 3, trabajo continuo)
+- El usuario corrigió al coordinador por dejar la tanda ociosa (L-076). Se lanzan 4 coders en paralelo sobre historias con dependencias en main:
+  - (A) E3-S1 sandbox Docker + E3-S5 trazas + deuda R2 (pgid y contenedor en `runs`) · ADR-0019 · L-080+ · migraciones 2026100710xxxx.
+  - (B) E1-S5 outbox + E2-S1 router (+ E2-S2 coalescing) · ADR-0020 · L-090+ · migraciones 2026100711xxxx.
+  - (C) E9-S1 API OpenAPI con API keys · ADR-0021 · L-100+ · migraciones 2026100712xxxx.
+  - (D) E5-S2 presupuestos + E5-S3 breaker (+ E6-S1 riesgo) · ADR-0022 · L-110+ · migraciones 2026100713xxxx.
+- Los dos QA reciben cada rama al terminar; merge a main cuando aprueban. Sin modelo real hasta que lo apruebe el usuario.
+- Próxima tanda prevista: E9-S2 akctl completo (tras E9-S1), E2-S4 prioridad y bulkheads, E1-S2 ingress de GitHub, E6-S2 Cedar (tras E6-S1), E4-S3 decoradores.
+
+### 2026-10-06 (E9-S1 mergeada)
+- E9-S1 mergeada (QA ok): 200 tests, las 5 recetas y el demo en verde. Defecto medio de diseño: la app puede crear API keys `approve` arbitrarias con `create_api_key`. Queda como criterio de aceptación de E6-S3 (BACKLOG) y se arregla ya en E9-S2 (rol administrativo). Los bajos (Authorization duplicado, `/v1/` con barra final, esquema `bearer` en minúsculas, `key_id` en `issue.reopened`) también pasan a E9-S2.
+
+### 2026-10-06 (tanda 3, segunda parte)
+- **Entregadas, en QA:** E5-S2/E5-S3/E6-S1 (presupuestos, breaker y riesgo; QA-2) y E1-S5/E2-S1/E2-S2 (outbox, router y coalescing; QA). Las dos tocan las guardas de `issues`, `jobs` y el scheduler: la segunda en mergear hace `git merge main` en su rama.
+- **Coordinación:**
+  - un solo rol humano en la base, `agentkernel_operator` + `AK_OPERATOR_DATABASE_URL`, para presupuestos, breaker y API keys (E9-S2 lo adopta);
+  - contrato del actor propio: `payload.actor = "self"` (lo marca E1-S2);
+  - E1-S2 no cambia la firma de `append_event`.
+- **Decisiones humanas nuevas (invariante 7):** `policies/routing.toml` (la tabla está en `crates/rules/fixtures/routing.toml` hasta el PR humano) y `policies/risk.toml` + `risk_cases.toml` (borradores).
+- **En curso:** E3-S1 sandbox, E1-S2/E1-S4 ingress, E9-S2 akctl + rol operador, E10-S1 compilador por capas (ADR-0025, L-140+, 2026100716xxxx) y E8-S3 objetivos/KRs (ADR-0026, L-150+, 2026100717xxxx).

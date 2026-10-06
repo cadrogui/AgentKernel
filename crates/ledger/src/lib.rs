@@ -14,7 +14,7 @@ mod weighted;
 pub use budgets::{BudgetLevel, BudgetPeriod, BudgetScope, BudgetSpec, BudgetStatus};
 pub use entry::{EntryDraft, LedgerEntry, PricedEntry, price};
 pub use prices::{ModelPrice, PriceTable, PriceVersion};
-pub use repo::{LedgerRepository, LedgerTotals};
+pub use repo::{LedgerPage, LedgerRepository, LedgerTotals};
 pub use weighted::{cost_micros, weighted_tokens};
 
 #[derive(Debug, thiserror::Error)]

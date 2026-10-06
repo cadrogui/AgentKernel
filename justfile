@@ -88,6 +88,10 @@ lint-arch-selftest:
 migrate: db-up
     cargo run --quiet -p ak-server -- migrate
 
+# Regenera docs/openapi.json desde las anotaciones de crates/api (un test falla si quedó desactualizado)
+openapi:
+    cargo run --quiet -p ak-server -- openapi > docs/openapi.json
+
 # Corre el harness de evals con un perfil (pendiente: E13-S1)
 evals profile:
     @echo "just evals {{profile}}: pendiente; lo completa E13-S1 (harness de evals)" >&2
