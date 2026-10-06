@@ -462,7 +462,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: varios procesos `--until-idle` contra la misma cola.
 - Aplicaciones: 1
 
-### L-083 · El scratchpad es compartido entre sesiones en paralelo · 2026-10-06 · estado: ACTIVA
+### L-083 · El scratchpad es compartido entre sesiones en paralelo · 2026-10-06 · estado: PROMOVIDA (CLAUDE.md, 2026-10-06; reincidencias L-094, L-110, L-120)
 - Síntoma: el `env.sh` que fijaba mi Postgres (puerto 5447) y el `cd` a mi worktree apareció reescrito por otro agente (puerto 5461, otro worktree) a mitad de la validación; un `just test-sandbox` corrió en el worktree ajeno.
 - Causa raíz: todos los agentes del coordinador escriben en el mismo directorio de scratchpad y usaron nombres genéricos (`env.sh`, `run.sh`, `test.log`).
 - Regla: los archivos propios del scratchpad llevan prefijo de historia y worktree (`e3s1-a39a-run.sh`); los scripts que fijan entorno hacen `cd` con `|| exit 1` y se verifican antes de cada corrida de validación final. Nunca leer ni reutilizar archivos del scratchpad que no se escribieron en esta sesión.

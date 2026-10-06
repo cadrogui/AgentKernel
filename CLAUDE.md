@@ -129,6 +129,11 @@ Convenciones del workspace:
 - **Tipos fuertes en todos los lados:** tipos exhaustivos en Rust (enums con `match` sin `_` comodín en máquinas de estado), Pydantic en Python, TypeScript estricto en `ui/`.
 - **Rust:** `#![forbid(unsafe_code)]` en todos los crates salvo `supervisor`; clippy con `-D warnings`; errores con `thiserror` en librerías y `anyhow` solo en binarios.
 
+### Agentes en paralelo (promovido desde L-083, L-094, L-110 y L-120)
+- Cada agente usa un subdirectorio propio del scratchpad (`<historia>-<id corto>/`), nunca archivos sueltos con nombres genéricos (`env.sh`, `ak.sh`, `run.sh`). Los scripts que fijan entorno hacen `cd <worktree> || exit 1` y verifican el worktree antes de cada corrida.
+- Cada agente usa su propio Postgres (`COMPOSE_PROJECT_NAME` y `AK_PG_PORT` propios) y lo baja con `down -v` al terminar. Nunca se tocan contenedores ajenos (`valenthir-*`, `agentkernel-postgres-1` ni `ak.owner` de otro).
+- El coordinador preasigna a cada agente su número de ADR, su rango de LEARNINGS y su rango de timestamps de migración.
+
 ## 4. Workflow operativo de cada tarea
 
 Para cualquier tarea no trivial, seguir este flujo:
