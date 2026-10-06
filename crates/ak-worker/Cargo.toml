@@ -10,4 +10,6 @@ workspace = true
 
 [dependencies]
 ak-store = { workspace = true }
+ak-telemetry = { workspace = true }
 tokio = { workspace = true }
+tracing = { workspace = true }

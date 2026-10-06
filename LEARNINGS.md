@@ -129,7 +129,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: la guarda no puede probar que un comando compuesto, o con globs que podrían resolver a git, se queda dentro del worktree; además RTK reescribe los comandos.
 - Regla: en un worktree aislado, usar `git -C <worktree> ...` como comando simple, escribir archivos con Write/Edit y no con heredocs, y evitar globs en comandos que incluyan git.
 - Trigger: agente lanzado con `isolation: worktree`.
-- Aplicaciones: 2
+- Aplicaciones: 3 (E0-S4: también rechaza un heredoc a `python3` y argumentos con `[[[`; candidata a promover)
 
 ### L-017 · thiserror formatea campos con `Display` · 2026-10-05 · estado: ACTIVA
 - Síntoma: `#[error("... {decided}")]` no compiló porque el newtype `ArtifactHash` no implementa `Display`; luego un `sed` para arreglarlo dejó el atributo roto.
@@ -164,4 +164,32 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: el guardia del worktree solo acepta `git -C <wt> ...` en comandos simples; el hook de RTK reescribe los comandos (`rtk just dev`) y filtra su salida.
 - Regla: usar `git -C "<worktree>" <subcomando>` sin encadenar; crear archivos con Write en vez de heredocs. Para ver la salida cruda de un proceso largo, `rtk proxy <cmd>`, o validar el efecto (curl, psql) en vez de leer logs.
 - Trigger: agente en worktree aislado o salida de un comando que parece incompleta.
+- Aplicaciones: 1
+
+### L-040 · `AK_PG_PORT` solo no aísla el Postgres de los tests · 2026-10-06 · estado: ACTIVA
+- Síntoma: riesgo detectado en E0-S4, con otro agente usando el compose en 5433: cambiar solo `AK_PG_PORT` habría reutilizado el proyecto `agentkernel` (lo fija `name:` en el compose) y `just test` habría seguido apuntando a 5433, porque el `DATABASE_URL` por defecto del justfile no lee `AK_PG_PORT`.
+- Causa raíz: tres valores independientes definen "qué Postgres": nombre de proyecto de compose, puerto publicado y URL de conexión.
+- Regla: para un Postgres paralelo, exportar los tres juntos (`COMPOSE_PROJECT_NAME=ak-<historia>`, `AK_PG_PORT`, `DATABASE_URL` con ese puerto), verificar con `lsof` que el puerto está libre y cerrar con `docker compose ... down -v` usando el mismo `COMPOSE_PROJECT_NAME`.
+- Trigger: `lsof -iTCP:5433` muestra un listener o `docker ps` lista `agentkernel-postgres-1` que no levantaste vos.
+- Aplicaciones: 1
+
+### L-041 · `pkill -f` sobre una tarea en background mata también su shell · 2026-10-06 · estado: ACTIVA
+- Síntoma: al cortar `ak-server serve` con `pkill -INT -f "target/debug/ak-server serve"`, la tarea en background terminó con código 1 aunque el server hizo un apagado limpio.
+- Causa raíz: el patrón también coincide con la línea de comando del shell que lanzó la tarea.
+- Regla: para medir el apagado, lanzar el proceso desde un script que guarda `$!`, mandar la señal a ese PID y reportar el `wait`; no leer el código de salida de la tarea si se usó `pkill -f`.
+- Trigger: validar apagado ordenado o códigos de salida de un proceso en background.
+- Aplicaciones: 1
+
+### L-042 · `prometheus-client` renombra los contadores · 2026-10-06 · estado: ACTIVA
+- Síntoma: riesgo de diseño en E0-S4: el backlog nombra un contador sin `_total` (`runs_without_progress{role}`) y `prometheus-client` agrega `_total` a todo contador al codificar.
+- Causa raíz: `prometheus-client` sigue OpenMetrics al pie de la letra; los nombres del backlog y de §12 no.
+- Regla: los nombres de `ARCHITECTURE.md §12` son contrato; se usa el crate `prometheus` (tikv), que expone el nombre tal cual. Cada métrica nueva se agrega a `Metrics` y a la lista del test `metrics_endpoint_exposes_base_metrics_from_startup`.
+- Trigger: agregar una métrica o cambiar de crate de métricas.
+- Aplicaciones: 1
+
+### L-043 · Una familia etiquetada no aparece en `/metrics` hasta tener serie · 2026-10-06 · estado: ACTIVA
+- Síntoma: R11: `cache_hit_ratio{role}` registrado pero ausente del scrape mientras ningún rol lo usa.
+- Causa raíz: las familias `*Vec` de Prometheus solo exponen las combinaciones de etiquetas creadas.
+- Regla: toda familia etiquetada nace con una serie `role="none"` (`ak_telemetry::NO_ROLE`) en `Metrics::new`; el test compara la línea exacta del scrape, no solo el `# TYPE`.
+- Trigger: métrica con etiquetas que debe verse "aunque valga 0".
 - Aplicaciones: 1
