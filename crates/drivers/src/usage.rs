@@ -1,0 +1,248 @@
+use std::collections::BTreeMap;
+use std::ops::Add;
+
+use ak_domain::{CacheTtl, RunId, TenantId, Usage};
+use ak_ledger::EntryDraft;
+
+/// Conteo de tokens con la escritura de cache separada por TTL. Un turno puede escribir en
+/// los dos TTL a la vez; el `Usage` canónico tiene uno solo, por eso la separación vive acá.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TokenCounts {
+    pub input: u64,
+    pub cache_write_5m: u64,
+    pub cache_write_1h: u64,
+    pub cache_read: u64,
+    pub output: u64,
+}
+
+impl TokenCounts {
+    pub fn cache_write(&self) -> u64 {
+        self.cache_write_5m + self.cache_write_1h
+    }
+
+    pub fn is_zero(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Tokens del prefijo que entraron sin cache en el turno: `input + cache_creation`.
+    pub fn uncached_prefix(&self) -> u64 {
+        self.input + self.cache_write()
+    }
+
+    /// Lo que `other` informa por encima de `self`, campo a campo. La escritura de cache sin
+    /// TTL conocido se asigna a 5m (el TTL por defecto de la CLI).
+    fn excess_of(&self, other: &Self) -> Self {
+        Self {
+            input: other.input.saturating_sub(self.input),
+            cache_write_5m: other.cache_write().saturating_sub(self.cache_write()),
+            cache_write_1h: 0,
+            cache_read: other.cache_read.saturating_sub(self.cache_read),
+            output: other.output.saturating_sub(self.output),
+        }
+    }
+}
+
+impl Add for TokenCounts {
+    type Output = Self;
+
+    fn add(self, o: Self) -> Self {
+        Self {
+            input: self.input + o.input,
+            cache_write_5m: self.cache_write_5m + o.cache_write_5m,
+            cache_write_1h: self.cache_write_1h + o.cache_write_1h,
+            cache_read: self.cache_read + o.cache_read,
+            output: self.output + o.output,
+        }
+    }
+}
+
+/// Uso de un turno (un mensaje de la API) del loop principal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnUsage {
+    pub message_id: String,
+    pub model: String,
+    pub counts: TokenCounts,
+}
+
+/// Uso de una corrida: por turno, y lo que informó el arnés al cerrar.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RunUsage {
+    pub turns: Vec<TurnUsage>,
+    /// Totales del loop principal según el arnés (`result.usage` en la CLI).
+    pub reported_main_loop: Option<TokenCounts>,
+    /// Totales por modelo según el arnés, incluidas llamadas auxiliares y subagentes
+    /// (`result.modelUsage` en la CLI). Sin separación de TTL.
+    pub reported_by_model: BTreeMap<String, TokenCounts>,
+}
+
+impl RunUsage {
+    pub fn turn_total(&self) -> TokenCounts {
+        self.turns
+            .iter()
+            .fold(TokenCounts::default(), |acc, t| acc + t.counts)
+    }
+
+    /// `true` si la suma por turno coincide con el total informado; `None` si no hubo
+    /// total (corrida cortada).
+    pub fn matches_reported(&self) -> Option<bool> {
+        let reported = self.reported_main_loop?;
+        let sum = self.turn_total();
+        // La escritura se compara agregada: el total puede no traer la separación por TTL.
+        Some(
+            reported.input == sum.input
+                && reported.cache_write() == sum.cache_write()
+                && reported.cache_read == sum.cache_read
+                && reported.output == sum.output,
+        )
+    }
+
+    pub fn first_turn(&self) -> Option<&TurnUsage> {
+        self.turns.first()
+    }
+
+    /// Uso a facturar por modelo: los turnos medidos más lo que el total por modelo informe
+    /// por encima de ellos (llamadas auxiliares de la CLI). Nada informado se pierde.
+    pub fn billable_by_model(&self) -> BTreeMap<String, TokenCounts> {
+        let mut by_model: BTreeMap<String, TokenCounts> = BTreeMap::new();
+        for t in &self.turns {
+            let e = by_model.entry(t.model.clone()).or_default();
+            *e = *e + t.counts;
+        }
+        for (model, reported) in &self.reported_by_model {
+            let measured = by_model.get(model).copied().unwrap_or_default();
+            let extra = measured.excess_of(reported);
+            if !extra.is_zero() {
+                by_model.insert(model.clone(), measured + extra);
+            }
+        }
+        by_model.retain(|_, c| !c.is_zero());
+        by_model
+    }
+}
+
+/// Datos del asiento que no salen del uso.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerContext {
+    pub tenant_id: TenantId,
+    pub run_id: RunId,
+    pub role: String,
+    pub profile: String,
+    pub provider: String,
+    /// Modelo del perfil: se usa para el asiento en cero de una corrida sin uso medido.
+    pub default_model: String,
+    pub provider_cost_micros: Option<u64>,
+}
+
+/// Convierte el uso de una corrida en asientos (invariante 3). Un asiento por modelo y TTL
+/// de escritura; una corrida sin uso medido produce igual un asiento en cero.
+pub fn ledger_drafts(ctx: &LedgerContext, usage: &RunUsage) -> Vec<EntryDraft> {
+    let draft = |model: &str, u: Usage| EntryDraft {
+        tenant_id: ctx.tenant_id,
+        run_id: ctx.run_id,
+        role: ctx.role.clone(),
+        profile: ctx.profile.clone(),
+        provider: ctx.provider.clone(),
+        model: model.to_owned(),
+        usage: u,
+    };
+    let canonical = |c: &TokenCounts, cache_write_tokens: u64, ttl: CacheTtl| Usage {
+        input_tokens: c.input,
+        cache_write_tokens,
+        cache_write_ttl: ttl,
+        cache_read_tokens: c.cache_read,
+        output_tokens: c.output,
+        provider_cost_micros: ctx.provider_cost_micros,
+    };
+
+    let mut drafts = Vec::new();
+    for (model, c) in usage.billable_by_model() {
+        match (c.cache_write_5m, c.cache_write_1h) {
+            (0, 0) => drafts.push(draft(&model, canonical(&c, 0, CacheTtl::None))),
+            (w, 0) => drafts.push(draft(&model, canonical(&c, w, CacheTtl::FiveMinutes))),
+            (0, w) => drafts.push(draft(&model, canonical(&c, w, CacheTtl::OneHour))),
+            (w5, w1h) => {
+                drafts.push(draft(&model, canonical(&c, w5, CacheTtl::FiveMinutes)));
+                let only_1h = TokenCounts::default();
+                drafts.push(draft(&model, canonical(&only_1h, w1h, CacheTtl::OneHour)));
+            }
+        }
+    }
+    if drafts.is_empty() {
+        let zero = TokenCounts::default();
+        drafts.push(draft(
+            &ctx.default_model,
+            canonical(&zero, 0, CacheTtl::None),
+        ));
+    }
+    drafts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn counts(input: u64, w5: u64, w1h: u64, read: u64, output: u64) -> TokenCounts {
+        TokenCounts {
+            input,
+            cache_write_5m: w5,
+            cache_write_1h: w1h,
+            cache_read: read,
+            output,
+        }
+    }
+
+    fn ctx() -> LedgerContext {
+        LedgerContext {
+            tenant_id: TenantId::from_uuid(Default::default()),
+            run_id: RunId::from_uuid(Default::default()),
+            role: "dev".into(),
+            profile: "p".into(),
+            provider: "subscription".into(),
+            default_model: "m".into(),
+            provider_cost_micros: Some(0),
+        }
+    }
+
+    #[test]
+    fn mixed_ttl_turn_splits_into_two_entries_without_double_counting() {
+        let usage = RunUsage {
+            turns: vec![TurnUsage {
+                message_id: "a".into(),
+                model: "m".into(),
+                counts: counts(10, 100, 200, 5, 7),
+            }],
+            ..Default::default()
+        };
+        let drafts = ledger_drafts(&ctx(), &usage);
+        assert_eq!(drafts.len(), 2);
+        let total_input: u64 = drafts.iter().map(|d| d.usage.input_tokens).sum();
+        let total_write: u64 = drafts.iter().map(|d| d.usage.cache_write_tokens).sum();
+        let total_output: u64 = drafts.iter().map(|d| d.usage.output_tokens).sum();
+        assert_eq!((total_input, total_write, total_output), (10, 300, 7));
+        assert_eq!(drafts[1].usage.cache_write_ttl, CacheTtl::OneHour);
+    }
+
+    #[test]
+    fn empty_run_still_produces_one_zero_entry() {
+        let drafts = ledger_drafts(&ctx(), &RunUsage::default());
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].model, "m");
+        assert_eq!(drafts[0].usage.input_tokens, 0);
+    }
+
+    #[test]
+    fn reported_excess_is_billed_once() {
+        let mut by_model = BTreeMap::new();
+        by_model.insert("m".to_owned(), counts(15, 100, 0, 5, 9));
+        let usage = RunUsage {
+            turns: vec![TurnUsage {
+                message_id: "a".into(),
+                model: "m".into(),
+                counts: counts(10, 100, 0, 5, 7),
+            }],
+            reported_main_loop: None,
+            reported_by_model: by_model,
+        };
+        assert_eq!(usage.billable_by_model()["m"], counts(15, 100, 0, 5, 9));
+    }
+}

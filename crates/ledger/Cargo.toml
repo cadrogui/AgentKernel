@@ -7,3 +7,16 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+ak-domain = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+sqlx = { workspace = true, features = ["uuid", "chrono"] }
+thiserror = { workspace = true }
+toml = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+ak-store = { workspace = true }
+tokio = { workspace = true }

@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# `claude` FALSO para tests: nunca llama a un modelo. Emite stream-json grabado a mano
+# con el formato de Claude Code 2.1.285 (docs/reference/claude-code-headless.md).
+#
+# Variables (las pone el test en el entorno de la corrida):
+#   FAKE_CLAUDE_SCENARIO  success | max_turns | usage_limit | corrupt | not_logged_in
+#   FAKE_CLAUDE_AUTH      subscription | api_key | none   (para `auth status`)
+#   FAKE_CLAUDE_RECORD    directorio donde dejar argv, claves del entorno, stdin y cwd
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [ "${1:-}" = "--version" ]; then
+    echo "2.1.285 (Claude Code)"
+    exit 0
+fi
+
+if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
+    case "${FAKE_CLAUDE_AUTH:-subscription}" in
+        subscription)
+            printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"fake@example.com","subscriptionType":"max"}\n'
+            exit 0
+            ;;
+        api_key)
+            printf '{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty","apiKeySource":"ANTHROPIC_API_KEY"}\n'
+            exit 0
+            ;;
+        none)
+            printf '{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}\n'
+            exit 1
+            ;;
+    esac
+fi
+
+if [ -n "${FAKE_CLAUDE_RECORD:-}" ]; then
+    printf '%s\n' "$@" > "$FAKE_CLAUDE_RECORD/argv"
+    # Solo las claves: el archivo no debe tener valores.
+    env | cut -d= -f1 | sort > "$FAKE_CLAUDE_RECORD/env_keys"
+    cat > "$FAKE_CLAUDE_RECORD/stdin"
+    pwd > "$FAKE_CLAUDE_RECORD/cwd"
+else
+    cat > /dev/null
+fi
+
+scenario="${FAKE_CLAUDE_SCENARIO:-success}"
+cat "$here/stream/$scenario.jsonl"
+
+case "$scenario" in
+    success) exit 0 ;;
+    *) exit 1 ;;
+esac

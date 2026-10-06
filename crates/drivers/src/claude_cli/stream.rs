@@ -1,0 +1,448 @@
+//! Capa anticorrupción: eventos stream-json de Claude Code → `RunUsage` y `RunOutcome`.
+//! Formato asumido y verificado en `docs/reference/claude-code-headless.md`.
+
+use std::collections::{BTreeMap, HashMap};
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::port::{FailureKind, RunOutcome};
+use crate::usage::{RunUsage, TokenCounts, TurnUsage};
+
+/// Modelo de los mensajes que la CLI fabrica para mostrar un error de API (sin llamada real).
+const SYNTHETIC_MODEL: &str = "<synthetic>";
+const EXCERPT_LEN: usize = 120;
+
+#[derive(Deserialize, Default)]
+struct ApiUsage {
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    cache_creation_input_tokens: u64,
+    #[serde(default)]
+    cache_read_input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
+    cache_creation: Option<CacheCreation>,
+}
+
+/// Desglose por TTL. `ephemeral_5m_input_tokens` no se lee: 5m es el resto del total.
+#[derive(Deserialize, Default)]
+struct CacheCreation {
+    #[serde(default)]
+    ephemeral_1h_input_tokens: u64,
+}
+
+impl ApiUsage {
+    fn counts(&self) -> TokenCounts {
+        let total = self.cache_creation_input_tokens;
+        // Sin desglose, la escritura se toma como 5m (el TTL por defecto de la CLI).
+        let w1h = self
+            .cache_creation
+            .as_ref()
+            .map_or(0, |c| c.ephemeral_1h_input_tokens.min(total));
+        TokenCounts {
+            input: self.input_tokens,
+            cache_write_5m: total - w1h,
+            cache_write_1h: w1h,
+            cache_read: self.cache_read_input_tokens,
+            output: self.output_tokens,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelUsageJson {
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
+    cache_read_input_tokens: u64,
+    #[serde(default)]
+    cache_creation_input_tokens: u64,
+}
+
+#[derive(Deserialize)]
+struct AssistantEvent {
+    message: AssistantMessage,
+    #[serde(default)]
+    parent_tool_use_id: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AssistantMessage {
+    id: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    usage: Option<ApiUsage>,
+    #[serde(default)]
+    content: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+struct ResultEvent {
+    subtype: String,
+    #[serde(default)]
+    is_error: bool,
+    #[serde(default)]
+    num_turns: Option<u32>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    result: Option<String>,
+    #[serde(default)]
+    usage: Option<ApiUsage>,
+    #[serde(default, rename = "modelUsage")]
+    model_usage: Option<BTreeMap<String, ModelUsageJson>>,
+    #[serde(default)]
+    errors: Option<Vec<String>>,
+    #[serde(default)]
+    api_error_status: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct RateLimitEvent {
+    rate_limit_info: RateLimitInfo,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RateLimitInfo {
+    status: String,
+    #[serde(default)]
+    resets_at: Option<i64>,
+    #[serde(default)]
+    rate_limit_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SystemEvent {
+    #[serde(default)]
+    subtype: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+struct LimitSignal {
+    resets_at: Option<i64>,
+    limit_type: Option<String>,
+}
+
+struct ApiErrorSignal {
+    code: String,
+    text: String,
+}
+
+#[derive(Default)]
+pub(crate) struct StreamParser {
+    turns: Vec<TurnUsage>,
+    by_message: HashMap<String, usize>,
+    session_id: Option<String>,
+    result: Option<ResultEvent>,
+    limit: Option<LimitSignal>,
+    api_error: Option<ApiErrorSignal>,
+    corrupt: Option<(usize, String)>,
+}
+
+pub(crate) struct Parsed {
+    pub outcome: RunOutcome,
+    pub session_id: Option<String>,
+    pub num_turns: Option<u32>,
+    pub usage: RunUsage,
+}
+
+impl StreamParser {
+    /// Procesa una línea de stdout (numerada desde 1). Una línea inválida marca la corrida
+    /// como corrupta pero no detiene el parseo: el uso posterior también se cuenta.
+    pub fn feed(&mut self, line_no: usize, line: &str) {
+        let line = line.trim();
+        if line.is_empty() {
+            return;
+        }
+        let value: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => return self.mark_corrupt(line_no, line),
+        };
+        let kind = value.get("type").and_then(Value::as_str).map(str::to_owned);
+        let ok = match kind.as_deref() {
+            Some("assistant") => self.on_assistant(value),
+            Some("result") => self.on_result(value),
+            Some("rate_limit_event") => self.on_rate_limit(value),
+            Some("system") => self.on_system(value),
+            // user (tool_result), stream_event y tipos nuevos no aportan uso.
+            Some(_) => true,
+            None => false,
+        };
+        if !ok {
+            self.mark_corrupt(line_no, line);
+        }
+    }
+
+    fn mark_corrupt(&mut self, line_no: usize, line: &str) {
+        if self.corrupt.is_none() {
+            let excerpt: String = line.chars().take(EXCERPT_LEN).collect();
+            self.corrupt = Some((line_no, excerpt));
+        }
+    }
+
+    fn on_system(&mut self, value: Value) -> bool {
+        let Ok(ev) = serde_json::from_value::<SystemEvent>(value) else {
+            return false;
+        };
+        if ev.subtype.as_deref() == Some("init") && self.session_id.is_none() {
+            self.session_id = ev.session_id;
+        }
+        true
+    }
+
+    fn on_assistant(&mut self, value: Value) -> bool {
+        let Ok(ev) = serde_json::from_value::<AssistantEvent>(value) else {
+            return false;
+        };
+        if self.session_id.is_none() {
+            self.session_id = ev.session_id.clone();
+        }
+        if let Some(code) = ev.error {
+            self.api_error = Some(ApiErrorSignal {
+                code,
+                text: message_text(&ev.message.content),
+            });
+        }
+        // Los subagentes no entran en el total del loop principal; los cubre modelUsage.
+        if ev.parent_tool_use_id.is_some() || ev.message.model == SYNTHETIC_MODEL {
+            return true;
+        }
+        let counts = ev.message.usage.as_ref().map(ApiUsage::counts);
+        let Some(counts) = counts else { return true };
+        // La CLI emite un evento por bloque de contenido con el mismo id y el uso repetido:
+        // se queda el último de cada mensaje, nunca la suma.
+        match self.by_message.get(&ev.message.id) {
+            Some(&i) => self.turns[i].counts = counts,
+            None => {
+                self.by_message
+                    .insert(ev.message.id.clone(), self.turns.len());
+                self.turns.push(TurnUsage {
+                    message_id: ev.message.id,
+                    model: ev.message.model,
+                    counts,
+                });
+            }
+        }
+        true
+    }
+
+    fn on_rate_limit(&mut self, value: Value) -> bool {
+        let Ok(ev) = serde_json::from_value::<RateLimitEvent>(value) else {
+            return false;
+        };
+        if ev.rate_limit_info.status == "rejected" {
+            self.limit = Some(LimitSignal {
+                resets_at: ev.rate_limit_info.resets_at,
+                limit_type: ev.rate_limit_info.rate_limit_type,
+            });
+        }
+        true
+    }
+
+    fn on_result(&mut self, value: Value) -> bool {
+        let Ok(ev) = serde_json::from_value::<ResultEvent>(value) else {
+            return false;
+        };
+        if ev.session_id.is_some() {
+            self.session_id = ev.session_id.clone();
+        }
+        self.result = Some(ev);
+        true
+    }
+
+    pub fn finish(self, exit_code: Option<i32>, stderr_tail: String) -> Parsed {
+        let reported_main_loop = self
+            .result
+            .as_ref()
+            .and_then(|r| r.usage.as_ref())
+            .map(ApiUsage::counts);
+        let reported_by_model = self
+            .result
+            .as_ref()
+            .and_then(|r| r.model_usage.as_ref())
+            .map(|m| {
+                m.iter()
+                    .map(|(model, u)| {
+                        let counts = TokenCounts {
+                            input: u.input_tokens,
+                            cache_write_5m: u.cache_creation_input_tokens,
+                            cache_write_1h: 0,
+                            cache_read: u.cache_read_input_tokens,
+                            output: u.output_tokens,
+                        };
+                        (model.clone(), counts)
+                    })
+                    .filter(|(model, c)| model != SYNTHETIC_MODEL && !c.is_zero())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let outcome = self.outcome(exit_code, stderr_tail);
+        Parsed {
+            outcome,
+            session_id: self.session_id,
+            num_turns: self.result.as_ref().and_then(|r| r.num_turns),
+            usage: RunUsage {
+                turns: self.turns,
+                reported_main_loop,
+                reported_by_model,
+            },
+        }
+    }
+
+    fn outcome(&self, exit_code: Option<i32>, stderr_tail: String) -> RunOutcome {
+        // El texto del resultado solo se interpreta si es un error: una respuesta normal del
+        // agente puede mencionar "/login" o "usage limit" sin que haya pasado nada.
+        let result_text = self
+            .result
+            .as_ref()
+            .filter(|r| r.is_error)
+            .and_then(|r| r.result.clone())
+            .unwrap_or_default();
+        let api_code = self.api_error.as_ref().map(|e| e.code.as_str());
+        let api_text = self.api_error.as_ref().map_or("", |e| e.text.as_str());
+
+        if api_code == Some("authentication_failed")
+            || is_login_text(&result_text)
+            || is_login_text(api_text)
+        {
+            let message = first_non_empty(&[api_text, &result_text, "sin login"]);
+            return RunOutcome::Failed(FailureKind::NotLoggedIn { message });
+        }
+
+        let status_429 = self.result.as_ref().and_then(|r| r.api_error_status) == Some(429);
+        if self.limit.is_some()
+            || api_code == Some("rate_limit")
+            || status_429
+            || is_limit_text(&result_text)
+            || is_limit_text(api_text)
+        {
+            return RunOutcome::Failed(FailureKind::UsageLimit {
+                resets_at: self.limit.as_ref().and_then(|l| l.resets_at),
+                limit_type: self.limit.as_ref().and_then(|l| l.limit_type.clone()),
+                message: first_non_empty(&[api_text, &result_text, "límite de uso"]),
+            });
+        }
+
+        if let Some((line, excerpt)) = &self.corrupt {
+            return RunOutcome::Failed(FailureKind::CorruptOutput {
+                line: *line,
+                excerpt: excerpt.clone(),
+            });
+        }
+
+        let Some(result) = &self.result else {
+            return RunOutcome::Failed(FailureKind::MissingResult {
+                exit_code,
+                stderr_tail,
+            });
+        };
+
+        match result.subtype.as_str() {
+            "success" if !result.is_error => RunOutcome::Completed,
+            "error_max_turns" => RunOutcome::MaxTurns,
+            _ => match &self.api_error {
+                Some(e) => RunOutcome::Failed(FailureKind::Api {
+                    code: e.code.clone(),
+                    message: e.text.clone(),
+                }),
+                None => RunOutcome::Failed(FailureKind::Execution {
+                    subtype: result.subtype.clone(),
+                    errors: match &result.errors {
+                        Some(errors) => errors.clone(),
+                        None => vec![result_text],
+                    },
+                }),
+            },
+        }
+    }
+}
+
+fn message_text(content: &[Value]) -> String {
+    content
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|b| b.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn is_login_text(s: &str) -> bool {
+    s.contains("Not logged in") || s.contains("Invalid API key") || s.contains("Please run /login")
+}
+
+fn is_limit_text(s: &str) -> bool {
+    let lower = s.to_lowercase();
+    lower.contains("usage limit") || (lower.contains("hit your") && lower.contains("limit"))
+}
+
+fn first_non_empty(candidates: &[&str]) -> String {
+    candidates
+        .iter()
+        .find(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(lines: &[&str]) -> Parsed {
+        let mut p = StreamParser::default();
+        for (i, l) in lines.iter().enumerate() {
+            p.feed(i + 1, l);
+        }
+        p.finish(Some(0), String::new())
+    }
+
+    #[test]
+    fn repeated_message_id_keeps_last_usage() {
+        let parsed = parse(&[
+            r#"{"type":"assistant","message":{"id":"m1","model":"x","content":[],"usage":{"input_tokens":5,"output_tokens":1}}}"#,
+            r#"{"type":"assistant","message":{"id":"m1","model":"x","content":[],"usage":{"input_tokens":5,"output_tokens":9}}}"#,
+        ]);
+        assert_eq!(parsed.usage.turns.len(), 1);
+        assert_eq!(parsed.usage.turn_total().output, 9);
+        assert_eq!(parsed.usage.turn_total().input, 5);
+    }
+
+    #[test]
+    fn json_without_type_is_corrupt() {
+        let parsed = parse(&[r#"{"hello":1}"#]);
+        assert!(matches!(
+            parsed.outcome,
+            RunOutcome::Failed(FailureKind::CorruptOutput { line: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn unknown_event_types_are_ignored() {
+        let parsed = parse(&[
+            r#"{"type":"stream_event","event":{}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"num_turns":0,"session_id":"s"}"#,
+        ]);
+        assert_eq!(parsed.outcome, RunOutcome::Completed);
+    }
+
+    #[test]
+    fn split_cache_creation_is_respected() {
+        let parsed = parse(&[
+            r#"{"type":"assistant","message":{"id":"m1","model":"x","content":[],"usage":{"cache_creation_input_tokens":30,"cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":20}}}}"#,
+        ]);
+        let t = parsed.usage.turn_total();
+        assert_eq!((t.cache_write_5m, t.cache_write_1h), (10, 20));
+    }
+}

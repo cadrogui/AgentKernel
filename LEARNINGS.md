@@ -129,7 +129,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: la guarda no puede probar que un comando compuesto, o con globs que podrían resolver a git, se queda dentro del worktree; además RTK reescribe los comandos.
 - Regla: en un worktree aislado, usar `git -C <worktree> ...` como comando simple, escribir archivos con Write/Edit y no con heredocs, y evitar globs en comandos que incluyan git.
 - Trigger: agente lanzado con `isolation: worktree`.
-- Aplicaciones: 2
+- Aplicaciones: 3 (E5-S1/E4: rechazados `cd ... && ls` con `for` sobre variable y `git log` encadenado; candidata a promover)
 
 ### L-017 · thiserror formatea campos con `Display` · 2026-10-05 · estado: ACTIVA
 - Síntoma: `#[error("... {decided}")]` no compiló porque el newtype `ArtifactHash` no implementa `Display`; luego un `sed` para arreglarlo dejó el atributo roto.
@@ -164,4 +164,39 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: el guardia del worktree solo acepta `git -C <wt> ...` en comandos simples; el hook de RTK reescribe los comandos (`rtk just dev`) y filtra su salida.
 - Regla: usar `git -C "<worktree>" <subcomando>` sin encadenar; crear archivos con Write en vez de heredocs. Para ver la salida cruda de un proceso largo, `rtk proxy <cmd>`, o validar el efecto (curl, psql) en vez de leer logs.
 - Trigger: agente en worktree aislado o salida de un comando que parece incompleta.
+- Aplicaciones: 1
+
+### L-030 · stream-json de Claude Code repite el uso por bloque · 2026-10-06 · estado: ACTIVA
+- Síntoma: riesgo detectado al escribir el parser de E4-S2: sumar el `usage` de cada evento `assistant` duplica input y cache (un mensaje con thinking + tool_use llega en dos eventos con el mismo uso).
+- Causa raíz: la CLI emite un evento por bloque de contenido, con el mismo `message.id` y el uso del mensaje repetido (el schema del SDK lo dice: "content typically holds the single block this message delivers").
+- Regla: deduplicar por `message.id` y quedarse con el último uso; el fixture `success.jsonl` tiene un mensaje partido en dos eventos para que un parser que sume falle el test. Ignorar mensajes `model: "<synthetic>"` (errores fabricados por la CLI, uso en cero).
+- Trigger: tocar `crates/drivers/src/claude_cli/stream.rs` o cualquier consumidor de stream-json.
+- Aplicaciones: 1
+
+### L-031 · `result.usage` de la CLI es solo el loop principal · 2026-10-06 · estado: ACTIVA
+- Síntoma: riesgo: asentar `result.usage` pierde subagentes y llamadas auxiliares (p. ej. un modelo chico para tareas internas); asentar `modelUsage` pierde la separación por TTL.
+- Causa raíz: el schema 2.1.285 documenta `usage` como "MAIN AGENT LOOP ONLY" y `modelUsage` como total por modelo sin desglose de cache.
+- Regla: la suma por turno se compara contra `result.usage`; se asienta lo medido por turno más el exceso que `modelUsage` informe por modelo (escritura asignada a 5m). Nunca asentar ambos sin restar.
+- Trigger: cambios en `ledger_drafts`, `RunUsage::billable_by_model` o bump de la CLI.
+- Aplicaciones: 1
+
+### L-032 · Flags ocultas y búsquedas lentas en el binario de la CLI · 2026-10-06 · estado: ACTIVA
+- Síntoma: `--max-turns`, `--system-prompt-file` y `--append-system-prompt-file` no salen en `claude --help` de 2.1.285, pero existen. Dos `grep -oE '.{0,200}patrón'` sobre `strings` del binario (~50 MB) pasaron el timeout de 2 y 5 minutos.
+- Causa raíz: la CLI declara esas opciones con `hideHelp()`. Los prefijos `.{0,N}` con `-o` hacen que grep pruebe cada posición; ugrep (el `grep` del PATH) además los rechaza por complejidad.
+- Regla: verificar flags con `--help` y, si faltan, con las declaraciones del binario (`new Option("--flag <x>"`) sin ejecutar nada que llame al modelo. Volcar `strings -n 6 <bin>` una vez al scratchpad y buscar con `grep -F` o con Python (`s.find`), no con prefijos `.{0,N}`.
+- Trigger: bump de Claude Code o verificar cualquier flag del arnés.
+- Aplicaciones: 1
+
+### L-033 · El Postgres de compose puede estar tomado por otro agente · 2026-10-06 · estado: ACTIVA
+- Síntoma: `127.0.0.1:5433` ya lo usaba `agentkernel-postgres-1`, de otra sesión en paralelo.
+- Causa raíz: todas las ramas usan el mismo nombre de proyecto de compose y el mismo puerto.
+- Regla: con agentes en paralelo, levantar uno propio y correr todo con las tres variables: `COMPOSE_PROJECT_NAME=<proyecto> AK_PG_PORT=<puerto> DATABASE_URL=postgres://agentkernel:agentkernel@127.0.0.1:<puerto>/agentkernel just test` (`just db-up` respeta las dos primeras). Al terminar, `COMPOSE_PROJECT_NAME=<proyecto> docker compose -f infra/docker-compose.yml down -v`.
+- Trigger: `lsof -nP -iTCP:5433 -sTCP:LISTEN` muestra un contenedor que no es tuyo.
+- Aplicaciones: 1
+
+### L-034 · Tests que necesitan variables de entorno, sin `set_var` · 2026-10-06 · estado: ACTIVA
+- Síntoma: riesgo: en edición 2024 `std::env::set_var` es `unsafe` y el workspace tiene `forbid(unsafe_code)`; además el entorno del proceso de test es compartido entre hilos.
+- Causa raíz: modificar el entorno global no es seguro con hilos.
+- Regla: todo lo que un proceso hijo necesita (escenario del `claude` falso, credenciales de prueba) va en el `SandboxEnv` del pedido; el arnés hace `env_clear()` y el test verifica que no se filtró nada del proceso padre (`CARGO_*`).
+- Trigger: un test que quiera cambiar el entorno.
 - Aplicaciones: 1

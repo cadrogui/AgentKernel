@@ -1,0 +1,17 @@
+# Rol FIXTURE inválido: la suscripción solo va con la CLI (E4-S1).
+name = "ops"
+tools = ["Bash", "Read"]
+
+[[profiles]]
+name = "ops-cli"
+harness = "claude_code_cli"
+provider = "subscription"
+model = "claude-sonnet-5-5"
+max_turns = 20
+
+[[profiles]]
+name = "ops-loop-sub"
+harness = "own_loop"
+provider = "subscription"
+model = "claude-sonnet-5-5"
+max_turns = 20

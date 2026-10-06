@@ -1,44 +1,109 @@
 # Referencia: Claude Code headless como arnés
 
-Cómo la plataforma usa la CLI de Claude Code sin heredar su contexto por defecto. Las flags cambian entre versiones: antes de implementar E4-S2, verificar cada una contra `claude --help` de la versión fijada en `infra/versions.toml` y registrar diferencias aquí.
+Cómo la plataforma usa la CLI de Claude Code sin heredar su contexto por defecto. Las flags cambian entre versiones: antes de tocar el arnés (`crates/drivers/src/claude_cli/`), verificar cada una contra `claude --help` de la versión fijada en `infra/versions.toml` y registrar diferencias aquí.
 
-## Invocación de referencia
+## Invocación implementada (E4-S2, verificada contra 2.1.285 el 2026-10-06)
 
 ```text
-claude -p \
-  --output-format stream-json --verbose \
-  --system-prompt-file /ak/prompt/l0_l1.txt \
-  --append-system-prompt-file /ak/prompt/l2.txt \
-  --setting-sources "" \
-  --settings /ak/settings.json \
-  --allowedTools "Bash,Read,Edit,Write,Grep,Glob" \
-  --mcp-config /ak/mcp.json --strict-mcp-config \
+claude -p --output-format stream-json --verbose \
+  --setting-sources= \
+  --permission-mode dontAsk \
+  --strict-mcp-config \
   --model <modelo del perfil> \
   --max-turns <según rol> \
-  [--resume <session_id>] \
-  "<instrucción de la tarea>"
+  --tools <tools del rol, separadas por coma> \
+  --allowedTools <las mismas> \
+  --system-prompt-file /ak/prompt/l0_l1.txt \
+  [--append-system-prompt-file /ak/prompt/l2.txt] \
+  --settings /ak/settings.json \
+  [--mcp-config /ak/mcp.json] \
+  [--resume <session_id>]
+  < instrucción de la tarea por stdin
 ```
 
-Notas:
-- `--setting-sources ""` evita cargar settings de usuario y de proyecto (ahí viven CLAUDE.md, skills y MCP ajenos). Los settings que sí queremos (hooks de RTK y del PEP) van por `--settings` explícito. Verificar que ambas flags conviven en la versión fijada; si no, generar un `HOME` aislado en el sandbox con solo nuestros settings.
-- El modo de permisos debe evitar prompts interactivos dentro del sandbox; el control real es el hook PreToolUse que llama a `akctl policy check` (E6-S5).
-- `--max-turns` es el último freno; el presupuesto del ledger actúa antes.
+Reglas del arnés:
+- La instrucción de la tarea va por **stdin**, no como argumento (no aparece en la lista de procesos ni choca con `ARG_MAX`).
+- El proceso arranca con `env_clear()`: solo recibe el `SandboxEnv` del pedido. Nada del entorno del worker (`DATABASE_URL`, `CARGO_*`...) llega al agente. Las credenciales viajan solo ahí (invariante 5); `SandboxEnv` imprime solo claves en `Debug` y redacta valores en stderr y mensajes de error.
+- El proveedor ajusta el entorno antes de lanzar (`ProviderAdapter::prepare_env`). La suscripción quita `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` y `CLAUDE_CODE_USE_{BEDROCK,VERTEX,FOUNDRY}` para que la CLI use el login de claude.ai y no facture por token.
+- Sin sandbox todavía (E3-S1): el arnés recibe binario, `cwd` y entorno; quién lo ejecuta y dónde lo decide el runner. Tampoco hay timeout propio: lo pone el runner.
 
-## Uso por turno (stream-json)
+## Flags verificadas en 2.1.285
 
-- Eventos `assistant`: `message.usage` con `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, `output_tokens`.
-- Evento `result`: totales, `total_cost_usd` (orientativo), `num_turns`, `duration_ms`, `session_id`.
-- El `Usage` canónico suma los turnos; el test de E4-S2 verifica que coincide con el `result`.
+Fuente: `claude --help`, `claude auth --help`, `claude auth status --help` y, para las ocultas, las declaraciones del propio binario (`strings` sobre `/opt/homebrew/Caskroom/claude-code/2.1.285/claude`). No se ejecutó nada que llame a un modelo.
+
+| Flag | Estado en 2.1.285 | Nota |
+|---|---|---|
+| `-p`, `--output-format stream-json`, `--verbose` | en `--help` | |
+| `--setting-sources <sources>` | en `--help` | Lista separada por comas de `user, project, local`. El parser hace `if (e === "") return []`: la cadena vacía es válida y no carga ninguna fuente. Usamos `--setting-sources=` (la misma forma que la CLI usa internamente). |
+| `--settings <file-or-json>` | en `--help` | Convive con `--setting-sources` vacío; es el único canal de hooks (RTK, PEP). |
+| `--system-prompt-file <file>`, `--append-system-prompt-file <file>` | **ocultas** (no salen en `--help`) | Declaradas en el binario y citadas en la ayuda de `--bare`. Existen `--system-prompt` y `--append-system-prompt` con texto inline. |
+| `--max-turns <turns>` | **oculta** (`hideHelp`) | "Maximum number of agentic turns in non-interactive mode". Al alcanzarlo, `result.subtype = "error_max_turns"`. |
+| `--model`, `--resume`, `--mcp-config`, `--strict-mcp-config` | en `--help` | |
+| `--allowedTools` / `--allowed-tools` | en `--help` | |
+| `--tools <tools...>` | en `--help` | Fija qué herramientas *existen* (y entran al prompt); `""` desactiva todas. La referencia original no la usaba. |
+| `--permission-mode <mode>` | en `--help` | Opciones: `acceptEdits, auto, bypassPermissions, manual, dontAsk, plan`. `dontAsk` niega sin preguntar lo que no está permitido. |
+
+Diferencias con la invocación de referencia anterior:
+- `--setting-sources ""` → `--setting-sources=` (equivalente; confirmado que `""` es válido).
+- Se agregó `--tools` (L0 mínimo: solo las definiciones del rol) además de `--allowedTools`.
+- Modo de permisos concreto: `--permission-mode dontAsk`. Existe además `--permission-prompts none` (nadie responde prompts); no hace falta con `dontAsk`.
+- `--system-prompt-file`, `--append-system-prompt-file` y `--max-turns` funcionan pero están ocultas: un bump de versión puede quitarlas sin aviso en `--help`. Revisarlas con `strings` en cada bump (L-001).
+
+Flags que se evaluaron y **no** se usan:
+- `--bare`: salta los hooks de settings (perderíamos RTK y el PEP) y solo acepta `ANTHROPIC_API_KEY`, no el login de la suscripción.
+- `--restricted`: ignora settings de usuario/proyecto/local como queremos, pero quita Bash salvo que `--tools` lo nombre, rechaza `bypassPermissions` y exige aprobación humana para escribir archivos de git y de configuración. Puede servir para roles de solo lectura; evaluarlo con E6-S5.
+- `--exclude-dynamic-system-prompt-sections`: solo aplica con el system prompt por defecto; con `--system-prompt-file` se ignora.
+- `--system-prompt-snapshot` (por defecto `on`): la CLI graba el system prompt la primera vez y lo reutiliza tal cual en cada resume. Relevante para L-002: un `--resume` no puede cambiar L0/L1.
+- `--no-session-persistence`: rompería `--resume`.
+
+## Formato stream-json asumido
+
+Cada línea de stdout es un objeto JSON con `type`. Tipos que lee el parser (`crates/drivers/src/claude_cli/stream.rs`); cualquier otro tipo (`user`, `stream_event`, `system/api_retry`, ...) se ignora:
+
+- `system` / `subtype: "init"`: `session_id`, `model`, `tools`, `apiKeySource`, `claude_code_version`.
+- `assistant`: `message.{id, model, content[], usage}`, `parent_tool_use_id`, `error?`, `session_id`.
+  - `usage`: `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, `output_tokens`, y `cache_creation.{ephemeral_5m_input_tokens, ephemeral_1h_input_tokens}`.
+  - **Trampa:** la CLI emite **un evento por bloque de contenido** (thinking, tool_use, text) con el **mismo `message.id` y el uso repetido**. Sumar eventos duplica el uso. El parser se queda con el último uso de cada `message.id`.
+  - `error` (en el mensaje sintético que la CLI fabrica ante un error de API, `model: "<synthetic>"`, uso en cero): `authentication_failed, oauth_org_not_allowed, account_on_hold, verification_required, billing_error, rate_limit, overloaded, invalid_request, model_not_found, server_error, unknown, max_output_tokens, cloud_credential_error`.
+  - Mensajes con `parent_tool_use_id` (subagentes) no entran en el total del loop principal.
+- `rate_limit_event`: `rate_limit_info.{status: allowed|allowed_warning|rejected, resetsAt (epoch s), rateLimitType: five_hour|seven_day|seven_day_opus|seven_day_sonnet|...}`.
+- `result`: `subtype` (`success`, `error_during_execution`, `error_max_turns`, `error_max_budget_usd`, `error_max_structured_output_retries`), `is_error`, `num_turns`, `session_id`, `result` (texto), `usage`, `modelUsage`, `total_cost_usd` (orientativo), `errors[]` (en los subtipos de error), `api_error_status`.
+  - `result.usage` es **solo el loop principal** (el schema del SDK lo dice: "MAIN AGENT LOOP ONLY — excludes Task subagent, sidechain, and auxiliary model calls"). La suma por turno se compara contra este total (`RunUsage::matches_reported`).
+  - `result.modelUsage` (por modelo, camelCase: `inputTokens`, `outputTokens`, `cacheReadInputTokens`, `cacheCreationInputTokens`, `costUSD`) incluye subagentes y llamadas auxiliares, pero **sin separar TTL**. Lo que informe por encima de lo medido por turno se asienta como uso extra del modelo, con la escritura asignada a 5m.
+
+Cada corrida termina en un `RunOutcome`:
+
+| Señal (en orden de prioridad) | Resultado | Estado de la corrida |
+|---|---|---|
+| no se pudo lanzar el binario | `Failed(Spawn)` | `failed` |
+| `error: authentication_failed`, o texto de error "Not logged in" / "Invalid API key" / "Please run /login" | `Failed(NotLoggedIn)` | `failed` |
+| `rate_limit_event` con `status: rejected`, `error: rate_limit`, `api_error_status: 429` o texto "You've hit your … limit" / "usage limit" | `Failed(UsageLimit { resets_at, limit_type })` | `failed` |
+| una línea que no es JSON u objeto sin `type` | `Failed(CorruptOutput { line })` | `failed` |
+| sin evento `result` | `Failed(MissingResult)` | `failed` |
+| `result.subtype = success` y `!is_error` | `Completed` | `finished` (`completed`) |
+| `result.subtype = error_max_turns` | `MaxTurns` | `finished` (`max_turns`) |
+| otro error | `Failed(Api)` o `Failed(Execution)` | `failed` |
+
+El texto de `result` solo se interpreta si `is_error`: una respuesta normal puede mencionar "/login". En todos los casos se conserva el uso medido hasta el corte: la corrida produce asiento (invariante 3; una corrida sin uso produce un asiento en cero).
+
+Los casos están grabados en `crates/drivers/tests/fixtures/stream/*.jsonl` y los emite el `claude` falso (`tests/fixtures/fake-claude`). Si una versión nueva cambia el formato, actualizar primero los fixtures con una salida real revisada a mano.
+
+## Asientos en el ledger
+
+`ak_drivers::ledger_drafts(ctx, usage)` convierte el uso de una corrida en `EntryDraft` de `ak-ledger`: un asiento por modelo y por TTL de escritura de cache (si un turno escribe en 5m y 1h, el segundo asiento lleva solo la escritura de 1h, sin repetir input ni output). La suscripción informa `provider_cost_micros = 0` (tarifa plana); los tokens ponderados se calculan igual con la tabla de precios.
+
+## Suscripción: login y límite (E4-S5)
+
+- **Login:** `claude auth status --json` (verificado con `claude auth status --help`: `--json` es el formato por defecto). En 2.1.285 imprime `{loggedIn, authMethod, apiProvider, analyticsDisabled, projectsDirectory, configDirectory, apiKeySource?, email?, orgId?, orgName?, subscriptionType?}` y sale con 0 si hay login y 1 si no (leído del binario, no ejecutado). El health check exige `loggedIn: true`, salida 0 y `authMethod: "claude.ai"`; con otra credencial (p. ej. `api_key`) falla con `NotSubscription`. Solo se leen esos dos campos: el email y la organización no se guardan ni se loguean.
+- **Límite agotado:** se clasifica como `UsageLimit` con `resets_at` y `limit_type` del `rate_limit_event`. El adaptador devuelve `RoleDirective::Pause { reason: subscription_quota, resets_at, notification }`. Quién persiste la pausa del rol y emite la notificación (scheduler y canal, E5-S2/E7-S3) queda para el integrador.
+- **Uso interno solamente:** Anthropic no permite ofrecer el login de claude.ai ni sus límites a terceros. La fábrica rechaza el perfil `subscription` fuera del tenant interno (E4-S1).
+- `claude -p` y el Agent SDK cuentan contra el plan de suscripción mientras Anthropic no cambie la política (en junio de 2026 pausó un cambio anunciado y avisará antes de retomarlo).
 
 ## Qué no controla la plataforma con este arnés
 
-- Breakpoints de cache y TTL: los decide la CLI. Por eso aquí solo ayuda la agrupación por rol (ADR-0005).
+- Breakpoints de cache y TTL: los decide la CLI. Por eso las capacidades del arnés CLI son todas `false` y el compilador de contexto recibe el Null Object (no marca breakpoints). Aquí solo ayuda la agrupación por rol (ADR-0005).
 - Un hash por conversación en el system prompt de la CLI, reportado por una auditoría independiente, rompería el cache compartido entre agentes del mismo rol. Medir el ratio real (E10-S4); si se confirma, el loop propio (E11-S1) es el camino para los roles de alto volumen.
-
-## Suscripción
-
-- `claude -p` y el Agent SDK cuentan contra el plan de suscripción mientras Anthropic no cambie la política (en junio de 2026 pausó un cambio anunciado y avisará antes de retomarlo).
-- Uso interno solamente: Anthropic no permite ofrecer el login de claude.ai ni sus límites a terceros. El perfil `subscription` está restringido al tenant interno en la fábrica (E4-S1).
+- `--setting-sources=` evita settings de usuario/proyecto/local, pero las skills de `~/.claude/skills` y los plugins instalados dependen del `HOME`. El sandbox (E3-S1) debe darle a la CLI un `HOME` aislado; hasta entonces, el criterio "primer turno ≤ 15k" solo se prueba con el falso.
 
 ## Skills
 

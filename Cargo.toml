@@ -8,6 +8,8 @@ edition = "2024"
 rust-version = "1.92"
 
 [workspace.dependencies]
+ak-domain = { path = "crates/domain" }
+ak-ledger = { path = "crates/ledger" }
 ak-store = { path = "crates/store" }
 axum = "0.8.9"
 # chrono sin `clock`: el dominio no lee la hora del sistema.
@@ -16,8 +18,10 @@ proptest = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros"] }
+tempfile = "3"
 thiserror = "2.0.21"
 tokio = { version = "1.53.2", features = ["macros", "rt-multi-thread", "signal", "net"] }
+toml = "0.8"
 # uuid sin generadores (v4/v7): los ids se crean fuera del dominio.
 uuid = { version = "1", default-features = false, features = ["serde", "std"] }
 

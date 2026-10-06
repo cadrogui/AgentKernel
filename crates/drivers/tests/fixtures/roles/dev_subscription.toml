@@ -1,0 +1,10 @@
+# Rol FIXTURE para tests (los roles reales viven en roles/ bajo CODEOWNERS).
+name = "dev"
+tools = ["Bash", "Read", "Edit", "Write", "Grep", "Glob"]
+
+[[profiles]]
+name = "dev-subscription"
+harness = "claude_code_cli"
+provider = "subscription"
+model = "claude-sonnet-5-5"
+max_turns = 30
