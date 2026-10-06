@@ -299,3 +299,12 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 
 ### 2026-10-06 (E9-S1 mergeada)
 - E9-S1 mergeada (QA ok): 200 tests, las 5 recetas y el demo en verde. Defecto medio de diseño: la app puede crear API keys `approve` arbitrarias con `create_api_key`. Queda como criterio de aceptación de E6-S3 (BACKLOG) y se arregla ya en E9-S2 (rol administrativo). Los bajos (Authorization duplicado, `/v1/` con barra final, esquema `bearer` en minúsculas, `key_id` en `issue.reopened`) también pasan a E9-S2.
+
+### 2026-10-06 (tanda 3, segunda parte)
+- **Entregadas, en QA:** E5-S2/E5-S3/E6-S1 (presupuestos, breaker y riesgo; QA-2) y E1-S5/E2-S1/E2-S2 (outbox, router y coalescing; QA). Las dos tocan las guardas de `issues`, `jobs` y el scheduler: la segunda en mergear hace `git merge main` en su rama.
+- **Coordinación:**
+  - un solo rol humano en la base, `agentkernel_operator` + `AK_OPERATOR_DATABASE_URL`, para presupuestos, breaker y API keys (E9-S2 lo adopta);
+  - contrato del actor propio: `payload.actor = "self"` (lo marca E1-S2);
+  - E1-S2 no cambia la firma de `append_event`.
+- **Decisiones humanas nuevas (invariante 7):** `policies/routing.toml` (la tabla está en `crates/rules/fixtures/routing.toml` hasta el PR humano) y `policies/risk.toml` + `risk_cases.toml` (borradores).
+- **En curso:** E3-S1 sandbox, E1-S2/E1-S4 ingress, E9-S2 akctl + rol operador, E10-S1 compilador por capas (ADR-0025, L-140+, 2026100716xxxx) y E8-S3 objetivos/KRs (ADR-0026, L-150+, 2026100717xxxx).
