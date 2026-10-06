@@ -177,3 +177,9 @@ Ordenadas por urgencia. "P" = pregunta que necesita decisión humana; "R" = ries
 - E0-S1: QA la devolvió por un defecto (lint-arch daba OK si `cargo tree` fallaba). Lo corrigió el coordinador: la guarda ahora falla si `cargo tree` falla, compara hosts sin distinguir mayúsculas, y CODEOWNERS cubre lint-arch, `.github/workflows/` y `justfile`. Pendientes no bloqueantes: confirmar el handle de GitHub (el email de los commits es `cadrogui@gmail.com`) y decidir si `ak-server`/`gateway` cuentan como plano de control en lint-arch. **Cerrada.**
 - E0-S3: **cerrada**. Deuda de tests: `authorizes(otro_hash)` desde `approved` sin `evaluate` (la mutación sobrevive) y serde sin fijar en `Usage`, `Approval` y `Job`. Preguntas abiertas para E2-S3, anotadas en ADR-0014: cancelación humana → `blocked` en vez de `queued`; `aborted_budget` → `paused`; falla de infraestructura = lease vencido.
 - E0-S2: **cerrada**. `/health` responde en 17–63 s desde un clon limpio (63 s con el pull de la imagen y la máquina cargada). Bajos: el compose tiene `name` fijo, `postgres:16-alpine` sin digest, y un rechazo de conexión aparece como "pool timed out".
+
+### 2026-10-06 (merges y siguiente tanda)
+- En main: E0-S1 (con el fix de lint-arch), E0-S3, E0-S2 y E0-S6. ADR de compose renumerado a 0016; entradas de LEARNINGS renumeradas (S3 → L-016..018, S2 → L-019..021). 35 tests en verde.
+- Coders en curso, cada uno en su worktree: (a) E1-S1 + E2-S3 + E2-S5 (store/scheduler); (b) E5-S1 + E4-S1 + E4-S2 + E4-S5 (ledger/drivers, `claude` falso, sin llamar al modelo); (c) E0-S4.
+- Siguiente: integración del worker (lease → corrida → asiento → transición) y CLI mínima para crear issues; test de punta a punta con `claude` falso.
+- **Decisión del usuario pendiente para la primera corrida real:** dónde corre la CLI (host aislado o sandbox Docker con credenciales de suscripción). El clasificador de permisos bloqueó ejecutarla sin supervisión en el host.
