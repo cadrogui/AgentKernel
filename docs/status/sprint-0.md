@@ -196,3 +196,14 @@ Ordenadas por urgencia. "P" = pregunta que necesita decisión humana; "R" = ries
 - El coder entregó E5-S1, E4-S1, E4-S2 y E4-S5 (rama `worktree-agent-a4cdc91c5ec34efbc`). Está en QA. No se invocó el modelo real; todo se probó con el `claude` falso.
 - Pendientes de integración: las dos ramas del esqueleto crean una migración con el mismo timestamp `20261006120000` (sqlx usa el timestamp como versión); al mergear se renombra la de ledger. Falta además la FK `ledger_entries.run_id → runs.id`, que entra en una migración posterior.
 - **D3 (revisión humana, invariante 7):** `policies/prices.toml` entra como BORRADOR, con los precios oficiales consultados el 2026-10-06. Lo revisa el usuario.
+
+### 2026-10-06 (QA de ledger/drivers)
+- QA devolvió E5-S1/E4-S1/E4-S2/E4-S5. Los criterios verificables pasan y los precios coinciden con la página oficial. Defectos devueltos al coder:
+  - D1: la suscripción deja pasar variables de otros proveedores (podría facturar por token con `cost_micros = 0` en el ledger). Se cambia a lista blanca.
+  - D2: un modelo sin precio no deja asiento (invariante 3). Se agrega un asiento de respaldo `unpriced`.
+  - D3: `run()` sin timeout.
+  - D4: textos de stdout sin redactar.
+  - D5: el deduplicado puede contar de menos.
+  - D6: clasificación de límites.
+- **No verificables sin el modelo real:** prefijo del primer turno ≤ 15k tokens; que `--setting-sources=` vacío funcione en 2.1.285. Se verifican en la primera corrida real.
+- **Riesgo:** Claude Haiku 4.5 se retira "not sooner than 2026-10-15". La CLI lo usa en llamadas auxiliares y está en la tabla de precios. Revisar antes de esa fecha.
