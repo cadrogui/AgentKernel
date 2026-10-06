@@ -293,11 +293,13 @@ CanonicalEvent {
   id, tenant_id, source: github|gitlab|alertmanager|grafana|hook|slack|teams|internal,
   kind: "pr.opened" | "check_suite.completed" | "alert.firing" | ...,
   dedupe_key, correlation_id, occurred_at,
-  subject: { repo?, pr?, service?, env?, fingerprint? },
+  subject: { repo?, pr?, issue?, service?, env?, fingerprint?, self_actor? },
   payload: jsonb (normalizado, sin el payload crudo),
   raw_ref: puntero al payload crudo en object store
 }
 ```
+
+Implementación del ingress (E1-S2..S4, ADR-0023): `ak-server` monta `crates/ingress` bajo `/hooks` (`github`, `generic/{source}`, `alertmanager`, `grafana`). GitHub usa HMAC `X-Hub-Signature-256` en tiempo constante y `dedupe_key = github:delivery:<X-GitHub-Delivery>`. Los hooks genéricos usan HMAC sobre `timestamp.nonce.cuerpo`, una ventana de ±5 min, el nonce como `dedupe_key` (409 si se reusa) y JSON Schema por `kind`; los rechazos de un emisor autenticado quedan como `hook.rejected`. Las alertas se autentican con Bearer, llevan `subject.fingerprint` estable (etiquetas sin `severity`) y producen `alert.firing`, `alert.repeated` y `alert.resolved` con `escalated`. `subject.self_actor = true` marca el eco de la identidad de la plataforma: solo GitHub lo pone, después de verificar la firma, a partir de `sender.login` o del id de la app (`AK_GITHUB_SELF_LOGINS`/`_APP_IDS`), y nunca lo copia de un campo del payload. Hooks genéricos y alertas no lo ponen. El router no asocia esos eventos a issues. Respuestas: 401 sin autenticación (nunca 404), 400 mal formado, 413 cuerpo grande, 202 nuevo, 200 duplicado. `raw_ref` es `sha256:<hex>` del cuerpo mientras no haya object store.
 
 ### 8.2 Uso canónico
 

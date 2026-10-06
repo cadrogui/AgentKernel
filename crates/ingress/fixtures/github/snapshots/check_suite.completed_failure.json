@@ -1,0 +1,29 @@
+{
+  "correlation_id": "01920000-0000-7000-8000-000000000002",
+  "dedupe_key": "github:delivery:delivery-check_suite.completed_failure",
+  "id": "01920000-0000-7000-8000-000000000001",
+  "kind": "check_suite.completed",
+  "occurred_at": "2026-10-06T13:52:10Z",
+  "payload": {
+    "action": "completed",
+    "app": "github-actions",
+    "check_suite_id": 31000000001,
+    "checks_url": "https://github.com/acme/api/commit/9c3f1a7e2b4d5c6e7f8091a2b3c4d5e6f7a8b9c0/checks",
+    "conclusion": "failure",
+    "failed": true,
+    "head_branch": "fix/payments-timeout",
+    "head_sha": "9c3f1a7e2b4d5c6e7f8091a2b3c4d5e6f7a8b9c0",
+    "pull_requests": [
+      42
+    ],
+    "sender": "agentkernel[bot]",
+    "status": "completed"
+  },
+  "raw_ref": "sha256:998726bcd2c5015037b571072b26aa5e29c9532ee415860ce3f797885bc1ace4",
+  "source": "github",
+  "subject": {
+    "pr": 42,
+    "repo": "acme/api"
+  },
+  "tenant_id": "00000000-0000-0000-0000-000000000001"
+}

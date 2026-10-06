@@ -29,6 +29,8 @@ E0-S1, E0-S2, E0-S3 y E0-S6 hechas (2026-10-06): workspace, CI, `lint-arch` y CO
 
 E9-S1: API HTTP v1 con OpenAPI y API keys (ver abajo). E1-S1, E2-S3 y E2-S5: event log append-only con idempotencia y repositorios de issues, jobs y runs en `ak-store`; cola con leases, heartbeat, reaper y planificación por `issue_is_actionable` en `ak-scheduler`.
 
+E1-S2, E1-S3 y E1-S4: ingress de webhooks en `crates/ingress` (ADR-0023), montado por `ak-server` bajo `/hooks`: GitHub (`/hooks/github`, HMAC y `X-GitHub-Delivery`), hooks genéricos firmados (`/hooks/generic/<fuente>`, timestamp, nonce y JSON Schema por `kind`) y Alertmanager/Grafana (`/hooks/alertmanager`, `/hooks/grafana`, Bearer). Variables: `AK_GITHUB_WEBHOOK_SECRET[_FILE]` con `AK_GITHUB_SELF_LOGINS`/`AK_GITHUB_SELF_APP_IDS`, `AK_HOOK_SECRET_<FUENTE>[_FILE]`, `AK_HOOK_SCHEMAS_DIR` (`policies/hooks`), `AK_ALERTMANAGER_TOKEN[_FILE]`, `AK_GRAFANA_TOKEN[_FILE]` y `AK_INGRESS_MAX_BODY_BYTES` (1 MiB). Contrato del emisor de hooks en `crates/ingress/src/hooks.rs`.
+
 Primer uso de un clon (requiere Docker en marcha): `just install-hooks`, luego `just lint`, `just test` y `just lint-arch`. `just dev` levanta Postgres y server, y el worker solo si `AK_CLAUDE_BIN` está definido; `curl localhost:8080/health` responde 200 y `curl localhost:8080/metrics` expone las métricas base (E0-S4, `crates/telemetry`). Para exportar trazas, definir `OTEL_EXPORTER_OTLP_ENDPOINT` apuntando a un collector OTLP/HTTP.
 
 ## Esqueleto de punta a punta (ADR-0018)

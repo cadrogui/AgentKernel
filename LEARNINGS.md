@@ -468,3 +468,25 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: los archivos propios del scratchpad llevan prefijo de historia y worktree (`e3s1-a39a-run.sh`); los scripts que fijan entorno hacen `cd` con `|| exit 1` y se verifican antes de cada corrida de validación final. Nunca leer ni reutilizar archivos del scratchpad que no se escribieron en esta sesión.
 - Trigger: crear un archivo en el scratchpad con un nombre corto o genérico mientras otros agentes trabajan en paralelo.
 - Aplicaciones: 1
+
+### L-120 · El scratchpad es compartido entre agentes paralelos · 2026-10-06 · estado: ACTIVA
+- Síntoma: un `env.sh` del scratchpad, con el puerto de Postgres y el `cd` al worktree, apareció reescrito por otro agente a mitad de la sesión. `just lint-arch` corrió en el worktree del otro agente ("9 crates") y lo di por bueno hasta que vi el número.
+- Causa raíz: los agentes paralelos de una misma sesión comparten el directorio scratchpad, y un nombre genérico (`env.sh`, `t.sh`) choca.
+- Regla: los scripts del scratchpad llevan el id de la historia en el nombre (`e1s2-run.sh`) y escriben `pwd` y el puerto al principio de su salida. Antes de dar por buena una validación, comprobar que la salida corresponde a mi worktree.
+- Trigger: crear un script auxiliar en el scratchpad con agentes corriendo en paralelo.
+- Aplicaciones: 1
+
+### L-121 · Un test que captura logs de `tracing` falla si comparte binario con tests en paralelo · 2026-10-06 · estado: ACTIVA
+- Síntoma: el test del span `ingress` capturaba los logs con `set_default` y pasaba solo, pero con los otros 16 tests del mismo binario el writer quedaba vacío.
+- Causa raíz: `tracing` guarda en caché el interés de cada callsite por proceso. Los tests que corren en paralelo en otros hilos, sin subscriber, registran esos callsites como sin interés, y el subscriber local del hilo no los ve.
+- Regla: los tests que capturan logs o spans con un subscriber por hilo van en su propio binario (`tests/<nombre>.rs`, un solo test o todos con subscriber), como `crates/telemetry/tests/observability.rs` y `crates/ingress/tests/ingress_span.rs`.
+- Trigger: `tracing::subscriber::set_default` en un test de integración.
+- Aplicaciones: 1
+
+### L-122 · Una marca de confianza dentro del payload externo se puede falsificar · 2026-10-06 · estado: ACTIVA
+- Síntoma: el primer contrato de procedencia fue `payload.actor = "self"`. QA mostró que cualquier emisor externo podía mandar ese campo, y el router lo habría tomado como eco propio, con lo que el evento no despertaba a nadie.
+- Causa raíz: se mezcló en el mismo espacio de nombres lo que dice la fuente (payload) con lo que decide la plataforma después de autenticar.
+- Regla: toda marca que la plataforma decide (confianza, procedencia, verificación) va en un campo que el emisor no controla (`subject.self_actor`), se calcula solo después de verificar la firma y a partir de campos tipados, y lleva un test que manda el campo falsificado en el cuerpo. Las fuentes que no pueden probar identidad (hooks genéricos, alertas) nunca la ponen.
+- Trigger: un campo booleano o enum de "confianza", "propio" o "verificado" que viaje junto a datos externos.
+- Aplicaciones: 1
+
