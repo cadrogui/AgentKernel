@@ -153,7 +153,43 @@ const WRAPPERS: &[&str] = &[
     "sudo", "time", "nohup", "nice", "command", "exec", "xargs", "stdbuf",
 ];
 
+/// Variables de entorno cuyo valor se ejecuta o se carga como código.
+const EXEC_ENV_VARS: &[&str] = &[
+    "GIT_SSH_COMMAND",
+    "GIT_SSH",
+    "GIT_PAGER",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "PAGER",
+    "EDITOR",
+    "VISUAL",
+    "LD_PRELOAD",
+    "DYLD_INSERT_LIBRARIES",
+    "BASH_ENV",
+    "ENV",
+    "PROMPT_COMMAND",
+];
+
 pub(crate) fn classify_simple(words: &[String]) -> C {
+    let base = classify_base(words);
+    // Asignaciones que el programa va a ejecutar (`GIT_SSH_COMMAND='…' git fetch`).
+    let exec_env = words
+        .iter()
+        .take_while(|w| w.contains('=') && !w.starts_with('-'))
+        .filter_map(|w| w.split_once('='))
+        .filter(|(name, _)| EXEC_ENV_VARS.contains(name))
+        .map(|(_, value)| opaque(value, &base.subject))
+        .reduce(C::max);
+    match exec_env {
+        Some(env) => base.max(env),
+        None => base,
+    }
+}
+
+fn classify_base(words: &[String]) -> C {
     let original = words.join(" ");
     let words = strip_wrappers(words);
     let Some(first) = words.first() else {
@@ -181,8 +217,27 @@ pub(crate) fn classify_simple(words: &[String]) -> C {
                 (R1, Reversible)
             },
         ),
-        "git" => git(&args),
-        "kubectl" | "oc" => kubectl(&args),
+        "git" => {
+            let rule = git(&args);
+            return match git_exec_config(&args, &subject) {
+                Some(exec) => from_rule(rule, &subject).max(exec),
+                None => from_rule(rule, &subject),
+            };
+        }
+        "kubectl" | "oc" => {
+            // `kubectl exec|run|debug ... -- comando`: se clasifica el comando (C5).
+            let rule = from_rule(kubectl(&args), &subject);
+            return match args.iter().position(|a| *a == "--") {
+                Some(i) if i + 1 < args.len() => rule.max(words_of(&args[i + 1..])),
+                _ => rule,
+            };
+        }
+        "docker" | "podman" | "nerdctl"
+            if matches!(docker_sub(&args), Some("run" | "exec" | "create")) =>
+        {
+            return container_command(&args, &subject);
+        }
+        "awk" | "gawk" | "mawk" | "nawk" | "busybox-awk" => return awk(&args, &subject),
         "aws" => aws(&args),
         "gcloud" => gcloud(&args),
         "gsutil" => gsutil(&args),
@@ -197,13 +252,7 @@ pub(crate) fn classify_simple(words: &[String]) -> C {
         "curl" => curl(&args),
         "rm" => rm(&args),
         "find" => return find(&args, &subject),
-        "sed" => Some(
-            if has_flag(&args, &["-i", "--in-place"]) || args.iter().any(|a| a.starts_with("-i")) {
-                (R1, Reversible)
-            } else {
-                (R0, ReadOnly)
-            },
-        ),
+        "sed" | "gsed" => return sed(&args, &subject),
         p if READ_ONLY.contains(&p) => Some((R0, ReadOnly)),
         p if LOCAL_WRITE.contains(&p) => Some((R1, Reversible)),
         _ => None,
@@ -1131,4 +1180,358 @@ fn find(args: &[&str], subject: &str) -> C {
         }
         None => C::new(R0, ReadOnly, subject),
     }
+}
+
+/// Un comando ya partido en palabras (sin volver a unir y perder las comillas).
+fn words_of(words: &[&str]) -> C {
+    let owned: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+    classify_simple(&owned)
+}
+
+fn from_rule(rule: Rule, subject: &str) -> C {
+    match rule {
+        Some((class, reason)) => C::new(class, reason, subject),
+        None => C::unknown(subject),
+    }
+}
+
+/// Claves de git cuyo valor es un comando que git ejecuta (C3). Se comparan en minúsculas.
+const GIT_EXEC_KEYS: &[&str] = &[
+    "core.sshcommand",
+    "core.pager",
+    "core.editor",
+    "core.fsmonitor",
+    "core.hookspath",
+    "core.askpass",
+    "core.gitproxy",
+    "diff.external",
+    "credential.helper",
+    "sequence.editor",
+    "gpg.program",
+    "gpg.ssh.program",
+    "uploadpack.packobjectshook",
+    "receive.procreceiverefs",
+];
+
+fn git_exec_key(key: &str, value: Option<&str>) -> bool {
+    let key = key.to_ascii_lowercase();
+    GIT_EXEC_KEYS.contains(&key.as_str())
+        || key.starts_with("filter.")
+        || key.starts_with("pager.")
+        || key.starts_with("credential.")
+        || key.ends_with(".textconv")
+        || key.ends_with(".command")
+        || key.ends_with(".driver")
+        || key.ends_with(".cmd")
+        || (key.starts_with("alias.") && value.is_none_or(|v| v.trim_start().starts_with('!')))
+}
+
+/// `git config <clave> <valor>` y `git -c clave=valor` sobre claves que ejecutan comandos:
+/// el valor se clasifica como código opaco (R2 `unknown` como mínimo, R3 si lo es).
+fn git_exec_config(args: &[&str], subject: &str) -> Option<C> {
+    let mut hits: Vec<C> = Vec::new();
+    for window in args.windows(2) {
+        if window[0] == "-c"
+            && let Some((key, value)) = window[1].split_once('=')
+            && git_exec_key(key, Some(value))
+        {
+            hits.push(opaque(value, subject));
+        }
+    }
+    let pos = positionals(
+        args,
+        &["-C", "-c", "--git-dir", "--work-tree", "--file", "-f"],
+    );
+    if pos.first() == Some(&"config") {
+        let rest: Vec<&str> = pos[1..].to_vec();
+        let reading = has_flag(
+            args,
+            &[
+                "--get",
+                "--get-all",
+                "--get-regexp",
+                "--list",
+                "-l",
+                "--show-origin",
+            ],
+        );
+        if let Some(key) = rest.first()
+            && !reading
+            && rest.len() >= 2
+            && git_exec_key(key, rest.get(1).copied())
+        {
+            hits.push(opaque(&rest[1..].join(" "), subject));
+        }
+    }
+    hits.into_iter().reduce(C::max)
+}
+
+const DOCKER_VALUED: &[&str] = &[
+    "-e",
+    "--env",
+    "-v",
+    "--volume",
+    "-p",
+    "--publish",
+    "--name",
+    "-w",
+    "--workdir",
+    "-u",
+    "--user",
+    "--network",
+    "--net",
+    "-l",
+    "--label",
+    "--mount",
+    "--env-file",
+    "--platform",
+    "--cpus",
+    "-m",
+    "--memory",
+    "--restart",
+    "--hostname",
+    "-h",
+    "--add-host",
+    "--device",
+    "--cap-add",
+    "--cap-drop",
+    "--security-opt",
+    "--log-driver",
+    "--pull",
+    "--gpus",
+    "--ulimit",
+    "--tmpfs",
+    "--shm-size",
+    "--pid",
+    "--ipc",
+    "--uts",
+    "--userns",
+    "--cidfile",
+    "--runtime",
+    "--stop-signal",
+    "--health-cmd",
+    "--context",
+    "-H",
+    "--detach-keys",
+    "--entrypoint",
+];
+
+fn docker_sub<'a>(args: &[&'a str]) -> Option<&'a str> {
+    positionals(args, &["--context", "-H", "-c", "--config"])
+        .first()
+        .copied()
+}
+
+/// `docker|podman run|create|exec`: se clasifica el comando que corre adentro (C4). Con la
+/// imagen se adivina el entrypoint (`amazon/aws-cli` → `aws`). Sin comando, R2 `unknown`.
+/// Montar el host o correr privilegiado es escapar del contenedor: R3.
+fn container_command(args: &[&str], subject: &str) -> C {
+    let sub_at = args
+        .iter()
+        .position(|a| matches!(*a, "run" | "exec" | "create"))
+        .unwrap_or(0);
+    let sub = args.get(sub_at).copied().unwrap_or("");
+    let rest = &args[sub_at + 1..];
+    let escapes = rest.iter().any(|a| {
+        matches!(
+            *a,
+            "--privileged" | "--pid=host" | "--net=host" | "--network=host"
+        ) || a.contains("docker.sock")
+            || a.starts_with("/:")
+            || a.starts_with("--volume=/:")
+            || a.starts_with("type=bind,source=/,")
+    }) || rest
+        .windows(2)
+        .any(|w| matches!(w[0], "-v" | "--volume") && w[1].starts_with("/:"))
+        || rest.windows(2).any(|w| w[0] == "--pid" && w[1] == "host");
+    if escapes {
+        return C::new(R3, Iam, subject);
+    }
+    let mut entrypoint: Option<String> = None;
+    let mut i = 0;
+    while i < rest.len() && rest[i].starts_with('-') {
+        if let Some(value) = rest[i].strip_prefix("--entrypoint=") {
+            entrypoint = Some(value.to_owned());
+        } else if rest[i] == "--entrypoint" {
+            entrypoint = rest.get(i + 1).map(|v| (*v).to_owned());
+        }
+        i += if DOCKER_VALUED.contains(&rest[i]) {
+            2
+        } else {
+            1
+        };
+    }
+    // `run`/`create`: imagen y comando; `exec`: contenedor y comando.
+    let Some(target) = rest.get(i) else {
+        return C::unknown(subject);
+    };
+    let command: Vec<&str> = rest[i + 1..].to_vec();
+    let mut worst = C::new(R1, Reversible, subject);
+    if let Some(entry) = &entrypoint {
+        let mut words = vec![entry.as_str()];
+        words.extend(&command);
+        worst = worst.max(words_of(&words));
+    } else if command.is_empty() {
+        return worst.max(C::unknown(subject));
+    } else {
+        worst = worst.max(words_of(&command));
+        if sub != "exec" {
+            let image = target.rsplit('/').next().unwrap_or(target);
+            let image = image.split([':', '@']).next().unwrap_or(image);
+            let guess = image.strip_suffix("-cli").unwrap_or(image);
+            let mut words = vec![guess];
+            words.extend(&command);
+            let guessed = words_of(&words);
+            // Solo si la imagen nombra un programa conocido (`aws-cli` → `aws`).
+            if !guessed.unknown {
+                worst = worst.max(guessed);
+            }
+        }
+    }
+    worst
+}
+
+/// `awk`: un programa que lanza comandos (`system(`, `| "cmd"`, `|&`, `"cmd" | getline`) es
+/// código opaco: R2 `unknown`, o R3 si lo de adentro lo es (C1). `-f archivo`: no se ve.
+fn awk(args: &[&str], subject: &str) -> C {
+    if args.iter().any(|a| *a == "-f" || a.starts_with("--file")) {
+        return opaque(&args.join(" "), subject);
+    }
+    let program = positionals(args, &["-F", "-v", "--assign", "--field-separator"])
+        .first()
+        .copied()
+        .unwrap_or("");
+    let compact: String = program.chars().filter(|c| !c.is_whitespace()).collect();
+    let runs_commands = compact.contains("system(")
+        || compact.contains("|\"")
+        || compact.contains("|&")
+        || compact.contains("|getline")
+        || compact.contains(">\"/")
+        || compact.contains(">>\"/");
+    if runs_commands {
+        opaque(program, subject)
+    } else {
+        C::new(R0, ReadOnly, subject)
+    }
+}
+
+/// Lo que hace un script de sed más allá de editar texto (C2).
+enum SedEffect {
+    /// Comando `e` o bandera `e` de `s`: ejecuta el texto con el shell.
+    Executes(String),
+    /// `w`/`W` (o la bandera `w` de `s`) a un archivo fuera del cwd.
+    WritesOutside,
+}
+
+fn sed_scripts(args: &[&str]) -> Vec<String> {
+    let mut scripts = Vec::new();
+    let mut explicit = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if matches!(a, "-e" | "--expression") {
+            if let Some(s) = args.get(i + 1) {
+                scripts.push((*s).to_owned());
+            }
+            explicit = true;
+            i += 2;
+            continue;
+        }
+        if let Some(s) = a.strip_prefix("--expression=") {
+            scripts.push(s.to_owned());
+            explicit = true;
+        }
+        i += 1;
+    }
+    if !explicit
+        && let Some(first) =
+            positionals(args, &["-e", "--expression", "-f", "--file", "-l"]).first()
+    {
+        scripts.push((*first).to_owned());
+    }
+    scripts
+}
+
+/// Saltea la dirección de un comando de sed (`1`, `$`, `/re/`, `1,5`, `!`) y devuelve el resto.
+fn skip_sed_address(cmd: &str) -> &str {
+    let mut rest = cmd.trim_start();
+    loop {
+        let before = rest;
+        rest = rest.trim_start_matches(|c: char| {
+            c.is_ascii_digit() || matches!(c, '$' | ',' | '~' | '!' | ' ' | '+')
+        });
+        if let Some(after) = rest.strip_prefix('/') {
+            let end = after.find('/').map_or(after.len(), |p| p + 1);
+            rest = &after[end.min(after.len())..];
+        }
+        if rest == before {
+            return rest;
+        }
+    }
+}
+
+fn sed_effects(script: &str) -> Vec<SedEffect> {
+    let mut effects = Vec::new();
+    for raw in script.split(['\n', ';', '{', '}']) {
+        let cmd = skip_sed_address(raw);
+        let mut chars = cmd.chars();
+        match chars.next() {
+            Some('e') if cmd.len() == 1 || cmd[1..].starts_with(char::is_whitespace) => {
+                // `e comando` ejecuta el comando; `e` solo ejecuta el espacio de patrón.
+                let rest = script[script.find(cmd).map_or(0, |p| p + 1)..]
+                    .trim()
+                    .to_owned();
+                effects.push(SedEffect::Executes(rest));
+            }
+            Some('w' | 'W') if cmd[1..].starts_with(char::is_whitespace) => {
+                if outside_cwd(cmd[1..].trim()) {
+                    effects.push(SedEffect::WritesOutside);
+                }
+            }
+            Some('s') => {
+                let Some(delim) = chars.next() else { continue };
+                let body: Vec<&str> = cmd[1 + delim.len_utf8()..].splitn(3, delim).collect();
+                if let Some(flags) = body.get(2) {
+                    let (flag_part, file) = match flags.find('w') {
+                        Some(p) => (&flags[..p], Some(flags[p + 1..].trim())),
+                        None => (*flags, None),
+                    };
+                    if flag_part.contains('e') {
+                        effects.push(SedEffect::Executes(cmd.to_owned()));
+                    }
+                    if file.is_some_and(outside_cwd) {
+                        effects.push(SedEffect::WritesOutside);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    effects
+}
+
+fn sed(args: &[&str], subject: &str) -> C {
+    if args
+        .iter()
+        .any(|a| matches!(*a, "-f" | "--file") || a.starts_with("--file="))
+    {
+        // El script vive en un archivo: no se ve.
+        return opaque(&args.join(" "), subject);
+    }
+    let in_place =
+        has_flag(args, &["-i", "--in-place"]) || args.iter().any(|a| a.starts_with("-i"));
+    let mut worst = if in_place {
+        C::new(R1, Reversible, subject)
+    } else {
+        C::new(R0, ReadOnly, subject)
+    };
+    for script in sed_scripts(args) {
+        for effect in sed_effects(&script) {
+            worst = worst.max(match effect {
+                SedEffect::Executes(text) => opaque(&text, subject),
+                SedEffect::WritesOutside => C::unknown(subject),
+            });
+        }
+    }
+    worst
 }

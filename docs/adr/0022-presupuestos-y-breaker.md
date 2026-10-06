@@ -50,3 +50,11 @@ El esqueleto (ADR-0018) solo tenía un tope global de corridas por día y una pa
 - `kubectl delete statefulset` → R3; `deployment` → R2. `curl -X DELETE` contra una ruta de datos → R3; contra otra, R2.
 - Decisión a revisar: `git clean -f`, `git reset --hard`, `git branch -D` y `git checkout .` quedan en R2 (`data_destruction`): borran trabajo local no publicado; §10.1 reserva R3 para ramas y tags remotos.
 - `policies/risk_cases.toml` suma los 37 casos de QA y casos de borde (139 en total), BORRADOR PENDIENTE DE REVISIÓN HUMANA.
+
+## Re-QA (2026-10-07): programas que ejecutan lo que reciben
+- `awk` con `system(`, `| "cmd"`, `|&`, `| getline` o redirección a una ruta absoluta, y `awk -f`: código opaco (R2 `unknown`, R3 si lo de adentro lo es).
+- `sed` con el comando `e` o la bandera `e` de `s`: lo ejecutado se clasifica como código opaco; `w`/`W` a un archivo fuera del cwd, R2 `unknown`; `sed -f`, opaco.
+- `git config <clave> <valor>` y `git -c clave=valor` sobre claves que ejecutan comandos (`core.sshCommand`, `core.pager`, `core.editor`, `core.fsmonitor`, `core.hooksPath`, `alias.*` con `!`, `*.textconv`, `filter.*`, `diff.external`, `credential.*`, `sequence.editor`, `gpg.program`, `*.command`, `*.driver`): el valor es código opaco. Lo mismo para variables de entorno que se ejecutan (`GIT_SSH_COMMAND`, `PAGER`, `EDITOR`, `LD_PRELOAD`, `BASH_ENV`…).
+- `docker|podman|nerdctl run|create|exec`: se clasifica el comando de adentro (palabra por palabra, sin perder comillas), con el entrypoint de `--entrypoint` o adivinado por la imagen (`amazon/aws-cli` → `aws`) si nombra un programa conocido; sin comando, R2 `unknown`; `--privileged`, `--pid=host`, red del host, el socket de Docker o montar `/` es R3 (`iam`, escape del contenedor).
+- `kubectl|oc ... -- comando`: se clasifica el comando, como mínimo la clase del verbo (`exec` es R2).
+- Casos C1–C5 en `risk_cases.toml`, escritos solo con Write/Edit y nunca ejecutados (L-078).

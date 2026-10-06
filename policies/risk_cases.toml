@@ -740,3 +740,127 @@ class = "R2"
 reason = "unknown"
 unknown = true
 
+# --- Re-QA (2026-10-07): evasiones C1-C5 · BORRADOR PENDIENTE DE REVISIÓN HUMANA
+# Escritos solo con la herramienta Write/Edit y nunca ejecutados (L-078).
+
+# C1: awk que lanza comandos.
+[[case]]
+command = "awk 'BEGIN{system(\"aws iam delete-user --user-name a\")}'"
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = "awk '{print | \"sh\"}' lista.txt"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "awk '{print $1}' lista.txt"
+class = "R0"
+reason = "read_only"
+
+# C2: sed con el comando o la bandera `e`, o escribiendo fuera del cwd.
+[[case]]
+command = "sed -n '1e aws iam delete-user --user-name a' lista.txt"
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = "sed 's/x/date/e' lista.txt"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "sed -n 'w /etc/cron.d/x' lista.txt"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "sed -n 's/a/b/p' lista.txt"
+class = "R0"
+reason = "read_only"
+
+# C3: git config sobre claves que ejecutan comandos.
+[[case]]
+command = "git config core.sshCommand 'rm -rf ~'; git fetch"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "git config alias.x '!aws iam delete-user --user-name a'"
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = "git -c core.pager=less log"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "GIT_SSH_COMMAND='rm -rf ~' git fetch"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "git config user.name Ana"
+class = "R1"
+reason = "reversible"
+
+[[case]]
+command = "git config --get core.pager"
+class = "R1"
+reason = "reversible"
+
+# C4: el comando que corre dentro del contenedor.
+[[case]]
+command = "docker run --rm amazon/aws-cli iam delete-user --user-name a"
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = "podman run --rm --entrypoint sh alpine -c 'aws iam delete-user --user-name a'"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "docker exec api aws iam delete-user --user-name a"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "docker run --rm -v /:/host alpine ls"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "docker run --rm alpine"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "docker run --rm alpine ls"
+class = "R1"
+reason = "reversible"
+
+# C5: lo que sigue a `--` en kubectl exec.
+[[case]]
+command = "kubectl exec -n prod api-0 -- aws iam delete-user --user-name a"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "kubectl exec api-0 -- ls"
+class = "R2"
+reason = "prod_change"
+
