@@ -37,6 +37,14 @@ evals profile:
     @echo "just evals {{profile}}: pendiente; lo completa E13-S1 (harness de evals)" >&2
     @exit 1
 
+# Construye la imagen del sandbox con las versiones de infra/versions.toml (E0-S6)
+sandbox-build tag="ak-sandbox:dev":
+    scripts/sandbox-build.sh {{tag}}
+
+# Verifica la imagen del sandbox: reproducibilidad, secretos y filtro de Terraform (E0-S6)
+sandbox-verify:
+    scripts/sandbox-verify.sh
+
 # Activa los hooks de git versionados en .githooks/
 install-hooks:
     git config core.hooksPath .githooks
