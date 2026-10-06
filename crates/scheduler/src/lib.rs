@@ -5,6 +5,7 @@
 //! La vivacidad es del worker (lease + heartbeat), nunca del modelo.
 
 mod clock;
+pub mod objectives;
 
 use std::collections::BTreeMap;
 use std::time::Duration;

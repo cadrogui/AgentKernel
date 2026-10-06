@@ -6,8 +6,8 @@ use std::fmt::Debug;
 
 use ak_domain::{
     ApprovalEvent as AE, ApprovalState as A, InvalidTransition, IssueEvent as IE, IssueState as I,
-    JobEvent as JE, JobState as J, ProcedureEvent as PE, ProcedureState as P, RunEvent as RE,
-    RunState as R, StateMachine,
+    JobEvent as JE, JobState as J, ObjectiveEvent as OE, ObjectiveStatus as O,
+    ProcedureEvent as PE, ProcedureState as P, RunEvent as RE, RunState as R, StateMachine,
 };
 use proptest::prelude::*;
 use proptest::sample::select;
@@ -152,6 +152,14 @@ const PROCEDURE_EDGES: &[(P, PE, P)] = &[
 ];
 const PROCEDURE_TERMINALS: &[P] = &[P::Retired];
 
+const OBJECTIVE_STATES: [O; 3] = [O::Active, O::Done, O::Closed];
+const OBJECTIVE_EVENTS: [OE; 2] = [OE::AllKeyResultsMet, OE::Close];
+const OBJECTIVE_EDGES: &[(O, OE, O)] = &[
+    (O::Active, OE::AllKeyResultsMet, O::Done),
+    (O::Active, OE::Close, O::Closed),
+];
+const OBJECTIVE_TERMINALS: &[O] = &[O::Done, O::Closed];
+
 fn expected<S: StateMachine>(edges: &[(S, S::Event, S)], from: S, event: S::Event) -> Option<S>
 where
     S::Event: PartialEq,
@@ -274,6 +282,16 @@ fn procedure_transitions_match_diagram() {
         &PROCEDURE_EVENTS,
         PROCEDURE_EDGES,
         PROCEDURE_TERMINALS,
+    );
+}
+
+#[test]
+fn objective_transitions_match_contract() {
+    check_exhaustive(
+        &OBJECTIVE_STATES,
+        &OBJECTIVE_EVENTS,
+        OBJECTIVE_EDGES,
+        OBJECTIVE_TERMINALS,
     );
 }
 

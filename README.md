@@ -27,7 +27,7 @@ La idea en una línea: un sistema operativo con compilador JIT. El LLM es el int
 
 E0-S1, E0-S2, E0-S3 y E0-S6 hechas (2026-10-06): workspace, CI, `lint-arch` y CODEOWNERS; Postgres 16 (`infra/docker-compose.yml`, `migrations/`, `just dev`, `just migrate`, `/health`); dominio y máquinas de estado en `ak-domain`; imagen del sandbox (`just sandbox-build`, `just sandbox-verify`; requiere Docker y gitleaks). Repo git local, sin remoto.
 
-E9-S1: API HTTP v1 con OpenAPI y API keys (ver abajo). E1-S1, E2-S3 y E2-S5: event log append-only con idempotencia y repositorios de issues, jobs y runs en `ak-store`; cola con leases, heartbeat, reaper y planificación por `issue_is_actionable` en `ak-scheduler`.
+E9-S1: API HTTP v1 con OpenAPI y API keys (ver abajo). E8-S3: objetivos y key results medidos en código (ver "Objetivos y key results"). E1-S1, E2-S3 y E2-S5: event log append-only con idempotencia y repositorios de issues, jobs y runs en `ak-store`; cola con leases, heartbeat, reaper y planificación por `issue_is_actionable` en `ak-scheduler`.
 
 Primer uso de un clon (requiere Docker en marcha): `just install-hooks`, luego `just lint`, `just test` y `just lint-arch`. `just dev` levanta Postgres y server, y el worker solo si `AK_CLAUDE_BIN` está definido; `curl localhost:8080/health` responde 200 y `curl localhost:8080/metrics` expone las métricas base (E0-S4, `crates/telemetry`). Para exportar trazas, definir `OTEL_EXPORTER_OTLP_ENDPOINT` apuntando a un collector OTLP/HTTP.
 
@@ -39,10 +39,26 @@ Primer uso de un clon (requiere Docker en marcha): `just install-hooks`, luego `
 
 ```text
 akctl issue create --role <rol> --title <título> --body <cuerpo> [--verify-cmd <cmd>] [--max-attempts <n>]
+                   [--objective <id>]
 akctl status [--json]
 akctl key create --owner <humano> --scopes <read,operate,approve> [--label <texto>]
 akctl key revoke <prefijo> --by <humano>
 ```
+
+## Objetivos y key results (E8-S3, ADR-0026)
+
+Un objetivo lo define un humano y su progreso lo calcula código. Definir, agregar KR y cerrar son funciones de la base que la aplicación **no** puede ejecutar: van por la conexión de operador `AK_OPERATOR_DATABASE_URL` (provisional hasta el rol `agentkernel_operator`; en dev puede ser la del dueño). Sin ella, la API responde 503 en esos endpoints y `akctl` falla con un mensaje claro.
+
+```text
+akctl objective create --title <título> --owner-role <rol> --by <humano> [--description <texto>]
+                       [--deadline <RFC 3339>] [--stall-after-runs <n>] [--stall-after-days <n>]
+akctl objective kr add <objetivo> --metric <nombre> --op '<' --target 300 \
+                       --source verifier|prometheus|forge --query <consulta> --by <humano>
+akctl objective close <objetivo> --by <humano>
+akctl objective list [--json] | show <objetivo> [--json] | recompute <objetivo>
+```
+
+Fuentes: `verifier` (`issues_done` o `issues_done_pct` de los issues vinculados, que llegan a `done` solo verificados), `prometheus` (consulta instantánea a `AK_PROMETHEUS_URL`) y `forge` (sin conector todavía: el KR queda con `last_error`). El worker recomputa el objetivo tras cada corrida de un issue vinculado y todos los activos cada `AK_OBJECTIVES_RECOMPUTE_SECS`. Sin progreso en `stall_after_runs` corridas (5) o `stall_after_days` días (7) emite `objective.stalled` una vez, con la notificación; con todos los KR cumplidos el objetivo pasa a `done` y emite `objective.done`. Cada cambio de un KR emite `key_result.changed`. Ninguno de estos eventos crea corridas.
 
 ## API HTTP v1 (E9-S1, ADR-0021)
 
@@ -55,9 +71,9 @@ curl -s -H "Authorization: Bearer $key" -H 'content-type: application/json' \
   -d '{"role":"dev","title":"Arreglar CI"}' localhost:8080/v1/issues
 ```
 
-Recursos: `issues` (listar con `state`/`role`, ver, crear, `reopen`), `runs`, `ledger`, `events`, `roles` (los `*.toml` de `AK_ROLES_DIR`; sin la variable la lista es vacía) y `approvals/{id}/approve|reject`. Paginación: `limit` (1..200) y `cursor` = `next_cursor` de la página anterior. Tras cambiar `crates/api`, `just openapi` regenera `docs/openapi.json` (un test falla si quedó viejo).
+Recursos: `issues` (listar con `state`/`role`/`objective_id`, ver, crear con `objective_id` opcional, `reopen`), `runs`, `ledger`, `events`, `roles` (los `*.toml` de `AK_ROLES_DIR`; sin la variable la lista es vacía), `approvals/{id}/approve|reject`, `objectives` (listar con `status`, ver, crear con sus KR, agregar KR, cerrar) y `key_results/{id}`. Paginación: `limit` (1..200) y `cursor` = `next_cursor` de la página anterior. Tras cambiar `crates/api`, `just openapi` regenera `docs/openapi.json` (un test falla si quedó viejo).
 
-Variables del worker: `AK_CLAUDE_BIN` (obligatoria, sin default), `AK_ROLES_DIR` (obligatoria; carga `*.toml`), `AK_PRICE_VERSION` (obligatoria; `git_sha` de la tabla), `AK_PRICES_FILE` (`policies/prices.toml`), `AK_WORKSPACES_DIR` (temporal del sistema), `AK_MAX_RUNS_PER_DAY` (5), `AK_RUN_TIMEOUT_SECS` (1800, si el rol no fija `run_timeout_secs`), `AK_VERIFY_TIMEOUT_SECS` (300), `AK_LEASE_TTL_SECS` (60), `AK_LEASE_GRACE_SECS` (10), `AK_POLL_INTERVAL_MS` (1000), `AK_LEDGER_RETRIES` (5) y `AK_LEDGER_RETRY_BASE_MS` (500), `AK_AGENT_ENV` (nombres que pasan al agente además de `PATH`), `AK_WORKER_ID` (fijarlo estable: al reiniciar, el worker reconoce y cierra sus corridas huérfanas), `AK_TENANT_ID`. `AK_CLAUDE_BIN` tiene que ser una ruta absoluta y `AK_MAX_RUNS_PER_DAY` va de 0 a 1000.
+Variables del worker: `AK_CLAUDE_BIN` (obligatoria, sin default), `AK_ROLES_DIR` (obligatoria; carga `*.toml`), `AK_PRICE_VERSION` (obligatoria; `git_sha` de la tabla), `AK_PRICES_FILE` (`policies/prices.toml`), `AK_WORKSPACES_DIR` (temporal del sistema), `AK_MAX_RUNS_PER_DAY` (5), `AK_RUN_TIMEOUT_SECS` (1800, si el rol no fija `run_timeout_secs`), `AK_VERIFY_TIMEOUT_SECS` (300), `AK_LEASE_TTL_SECS` (60), `AK_LEASE_GRACE_SECS` (10), `AK_POLL_INTERVAL_MS` (1000), `AK_LEDGER_RETRIES` (5) y `AK_LEDGER_RETRY_BASE_MS` (500), `AK_AGENT_ENV` (nombres que pasan al agente además de `PATH`), `AK_WORKER_ID` (fijarlo estable: al reiniciar, el worker reconoce y cierra sus corridas huérfanas), `AK_TENANT_ID`, `AK_PROMETHEUS_URL` (fuente de los KR `prometheus`; opcional) y `AK_OBJECTIVES_RECOMPUTE_SECS` (3600). `AK_CLAUDE_BIN` tiene que ser una ruta absoluta y `AK_MAX_RUNS_PER_DAY` va de 0 a 1000.
 
 Cada corrida trabaja en `AK_WORKSPACES_DIR/<run_id>/` con un `HOME` vacío propio (`.home/`); su spool (`pgid`, `stream.jsonl`, `usage.json`) vive aparte, en `AK_WORKSPACES_DIR/.spool/<run_id>/` (0700), y es local a ese host. Si el ledger falla o el worker muere, el asiento se reconstruye desde el spool y los procesos huérfanos se matan al reiniciar (ADR-0018).
 

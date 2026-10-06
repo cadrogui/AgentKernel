@@ -10,6 +10,7 @@ mod codec;
 pub mod events;
 pub mod issues;
 pub mod jobs;
+pub mod objectives;
 pub mod reports;
 pub mod runs;
 

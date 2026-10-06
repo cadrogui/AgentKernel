@@ -3,12 +3,16 @@
 //! de la aplicación (`AK_APP_DATABASE_URL`). También administra las API keys de la API HTTP
 //! (E9-S1, ADR-0021): la key completa se muestra una sola vez, al crearla.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use ak_api::Scope;
-use ak_domain::{CorrelationId, EventId, TenantId};
+use ak_api::objectives::{KeyResult, Objective};
+use ak_domain::{Comparator, CorrelationId, EventId, MetricSource, TenantId, VerifierMetric};
 use ak_ledger::{LedgerError, LedgerRepository};
+use ak_scheduler::objectives::{MetricSources, ObjectiveTracker, RecomputeReport};
 use ak_store::issues::IssueRecord;
+use ak_store::objectives::{self, NewKeyResult, NewObjective};
 use ak_store::{PgPool, StoreError, api_keys, issues, reports};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -32,12 +36,25 @@ pub enum CliError {
     Json(#[from] serde_json::Error),
     #[error("no se pudo generar la key: {0}")]
     Random(String),
+    #[error(transparent)]
+    Objectives(#[from] ak_scheduler::objectives::ObjectiveError),
+    #[error("no existe el objetivo {0} en este tenant")]
+    ObjectiveNotFound(Uuid),
 }
 
 pub const USAGE: &str = "uso:
   akctl issue create --role <rol> --title <título> --body <cuerpo> [--verify-cmd <cmd>]
-                     [--max-attempts <n>] [--priority <n>]
+                     [--max-attempts <n>] [--priority <n>] [--objective <id>]
   akctl status [--json]
+  akctl objective create --title <título> --owner-role <rol> --by <humano> [--description <texto>]
+                         [--deadline <RFC 3339>] [--stall-after-runs <n>] [--stall-after-days <n>]
+  akctl objective kr add <objetivo> --metric <nombre> --op <comparador> --target <número>
+                         --source verifier|prometheus|forge --query <consulta> --by <humano>
+                         (comparador: <, <=, >, >= o ==)
+  akctl objective close <objetivo> --by <humano>
+  akctl objective list [--json]
+  akctl objective show <objetivo> [--json]
+  akctl objective recompute <objetivo>
   akctl key create --owner <humano> --scopes <read,operate,approve> [--label <texto>]
   akctl key revoke <prefijo> --by <humano>";
 
@@ -50,6 +67,31 @@ pub struct IssueRequest {
     pub verify_cmd: Option<String>,
     pub max_attempts: u32,
     pub priority: i32,
+    /// Objetivo al que contribuye el issue (E8-S3).
+    pub objective_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectiveRequest {
+    pub title: String,
+    pub description: String,
+    pub owner_role: String,
+    pub deadline: Option<DateTime<Utc>>,
+    pub stall_after_runs: u32,
+    pub stall_after_days: u32,
+    /// Humano que lo define.
+    pub by: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyResultRequest {
+    pub objective_id: Uuid,
+    pub metric: String,
+    pub comparator: Comparator,
+    pub target: f64,
+    pub source: MetricSource,
+    pub query: String,
+    pub by: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,18 +102,176 @@ pub struct KeyRequest {
     pub label: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     CreateIssue(IssueRequest),
     Status { json: bool },
     CreateKey(KeyRequest),
     RevokeKey { prefix: String, by: String },
+    CreateObjective(ObjectiveRequest),
+    AddKeyResult(KeyResultRequest),
+    CloseObjective { id: Uuid, by: String },
+    ListObjectives { json: bool },
+    ShowObjective { id: Uuid, json: bool },
+    RecomputeObjective { id: Uuid },
 }
 
-/// Parser a mano: cuatro subcomandos no justifican una dependencia.
+impl Command {
+    /// Definir y cerrar objetivos es humano: va por la conexión de operador
+    /// (`AK_OPERATOR_DATABASE_URL`), no por la de la aplicación (ADR-0026).
+    pub const fn needs_operator(&self) -> bool {
+        match self {
+            Self::CreateObjective(_) | Self::AddKeyResult(_) | Self::CloseObjective { .. } => true,
+            Self::CreateIssue(_)
+            | Self::Status { .. }
+            | Self::CreateKey(_)
+            | Self::RevokeKey { .. }
+            | Self::ListObjectives { .. }
+            | Self::ShowObjective { .. }
+            | Self::RecomputeObjective { .. } => false,
+        }
+    }
+}
+
+/// Pares `--flag valor`; falla con una flag fuera de `allowed` o sin valor.
+fn flags<'a>(
+    args: &'a [String],
+    allowed: &[&str],
+    usage: &dyn Fn(&str) -> CliError,
+) -> Result<BTreeMap<&'a str, &'a str>, CliError> {
+    let mut out = BTreeMap::new();
+    let mut rest = args.iter();
+    while let Some(flag) = rest.next() {
+        if !allowed.contains(&flag.as_str()) {
+            return Err(usage(&format!("opción desconocida {flag}")));
+        }
+        let value = rest
+            .next()
+            .ok_or_else(|| usage(&format!("falta el valor de {flag}")))?;
+        out.insert(flag.as_str(), value.as_str());
+    }
+    Ok(out)
+}
+
+fn parse_objective(args: &[String], usage: &dyn Fn(&str) -> CliError) -> Result<Command, CliError> {
+    let id = |raw: Option<&String>| {
+        raw.and_then(|r| r.parse::<Uuid>().ok())
+            .ok_or_else(|| usage("falta el id del objetivo (uuid)"))
+    };
+    let json_flag = |rest: &[String]| match rest {
+        [] => Ok(false),
+        [flag] if flag == "--json" => Ok(true),
+        _ => Err(usage("argumentos inválidos")),
+    };
+    let required = |map: &BTreeMap<&str, &str>, name: &str| {
+        map.get(name)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| usage(&format!("falta {name}")))
+    };
+    let number = |map: &BTreeMap<&str, &str>, name: &str, default: u32| match map.get(name) {
+        None => Ok(default),
+        Some(v) => v
+            .parse::<u32>()
+            .map_err(|_| usage(&format!("{name} debe ser un entero positivo"))),
+    };
+    let rest = |from: usize| args.get(from..).unwrap_or_default();
+    match args.first().map(String::as_str) {
+        Some("create") => {
+            let map = flags(
+                rest(1),
+                &[
+                    "--title",
+                    "--owner-role",
+                    "--by",
+                    "--description",
+                    "--deadline",
+                    "--stall-after-runs",
+                    "--stall-after-days",
+                ],
+                usage,
+            )?;
+            let deadline = map
+                .get("--deadline")
+                .map(|d| {
+                    DateTime::parse_from_rfc3339(d)
+                        .map(|d| d.with_timezone(&Utc))
+                        .map_err(|_| usage("--deadline va en RFC 3339 (2026-12-31T00:00:00Z)"))
+                })
+                .transpose()?;
+            Ok(Command::CreateObjective(ObjectiveRequest {
+                title: required(&map, "--title")?,
+                description: map.get("--description").copied().unwrap_or("").to_owned(),
+                owner_role: required(&map, "--owner-role")?,
+                deadline,
+                stall_after_runs: number(&map, "--stall-after-runs", 5)?,
+                stall_after_days: number(&map, "--stall-after-days", 7)?,
+                by: required(&map, "--by")?,
+            }))
+        }
+        Some("kr") if args.get(1).map(String::as_str) == Some("add") => {
+            let objective_id = id(args.get(2))?;
+            let map = flags(
+                rest(3),
+                &[
+                    "--metric", "--op", "--target", "--source", "--query", "--by",
+                ],
+                usage,
+            )?;
+            let comparator = Comparator::parse(&required(&map, "--op")?)
+                .ok_or_else(|| usage("--op acepta <, <=, >, >= y =="))?;
+            let target = required(&map, "--target")?
+                .parse::<f64>()
+                .ok()
+                .filter(|t| t.is_finite())
+                .ok_or_else(|| usage("--target debe ser un número finito"))?;
+            let source = MetricSource::parse(&required(&map, "--source")?)
+                .ok_or_else(|| usage("--source acepta verifier, prometheus y forge"))?;
+            let query = required(&map, "--query")?;
+            if source == MetricSource::Verifier && VerifierMetric::parse(&query).is_none() {
+                return Err(usage(
+                    "con --source verifier, --query es issues_done o issues_done_pct",
+                ));
+            }
+            Ok(Command::AddKeyResult(KeyResultRequest {
+                objective_id,
+                metric: required(&map, "--metric")?,
+                comparator,
+                target,
+                source,
+                query,
+                by: required(&map, "--by")?,
+            }))
+        }
+        Some("close") => {
+            let objective = id(args.get(1))?;
+            let map = flags(rest(2), &["--by"], usage)?;
+            Ok(Command::CloseObjective {
+                id: objective,
+                by: required(&map, "--by")?,
+            })
+        }
+        Some("list") => Ok(Command::ListObjectives {
+            json: json_flag(rest(1))?,
+        }),
+        Some("show") => Ok(Command::ShowObjective {
+            id: id(args.get(1))?,
+            json: json_flag(rest(2))?,
+        }),
+        Some("recompute") => match rest(1) {
+            [raw] => Ok(Command::RecomputeObjective { id: id(Some(raw))? }),
+            _ => Err(usage("uso: akctl objective recompute <objetivo>")),
+        },
+        _ => Err(usage("subcomando de objective desconocido")),
+    }
+}
+
+/// Parser a mano: pocos subcomandos no justifican una dependencia.
 pub fn parse_args(args: &[String]) -> Result<Command, CliError> {
     let usage = |msg: &str| CliError::Usage(format!("{msg}\n{USAGE}"));
     match args.first().map(String::as_str) {
+        Some("objective") => parse_objective(&args[1..], &usage),
+
         Some("key") if args.get(1).map(String::as_str) == Some("create") => {
             let mut owner = None;
             let mut scopes = None;
@@ -127,6 +327,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, CliError> {
             let mut verify_cmd = None;
             let mut max_attempts = DEFAULT_MAX_ATTEMPTS;
             let mut priority = 0;
+            let mut objective_id = None;
             let mut rest = args[2..].iter();
             while let Some(flag) = rest.next() {
                 let value = rest
@@ -148,6 +349,13 @@ pub fn parse_args(args: &[String]) -> Result<Command, CliError> {
                             .parse()
                             .map_err(|_| usage("--priority debe ser un entero"))?;
                     }
+                    "--objective" => {
+                        objective_id = Some(
+                            value
+                                .parse::<Uuid>()
+                                .map_err(|_| usage("--objective debe ser un uuid"))?,
+                        );
+                    }
                     other => return Err(usage(&format!("opción desconocida {other}"))),
                 }
             }
@@ -162,6 +370,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, CliError> {
                 verify_cmd: verify_cmd.filter(|c| !c.trim().is_empty()),
                 max_attempts,
                 priority,
+                objective_id,
             }))
         }
         _ => Err(usage("subcomando desconocido")),
@@ -187,6 +396,7 @@ pub async fn create_issue(
             max_attempts: request.max_attempts,
             max_pending_reentries: DEFAULT_MAX_PENDING_REENTRIES,
             priority: request.priority,
+            objective_id: request.objective_id,
             channel: "akctl",
             requested_by: "akctl".to_owned(),
             event_id: EventId::from_uuid(Uuid::now_v7()),
@@ -239,6 +449,159 @@ pub async fn create_key(
 pub async fn revoke_key(pool: &PgPool, prefix: &str, by: &str) -> Result<bool, CliError> {
     let mut conn = pool.acquire().await?;
     Ok(api_keys::revoke(&mut conn, prefix, by).await?)
+}
+
+/// Operador: define el objetivo (sin KR; se agregan con `objective kr add`).
+pub async fn create_objective(
+    operator: &PgPool,
+    tenant: TenantId,
+    request: &ObjectiveRequest,
+) -> Result<Uuid, CliError> {
+    let mut conn = operator.acquire().await?;
+    Ok(objectives::create(
+        &mut conn,
+        &NewObjective {
+            tenant_id: tenant,
+            title: request.title.clone(),
+            description: request.description.clone(),
+            owner_role: request.owner_role.clone(),
+            deadline: request.deadline,
+            stall_after_runs: request.stall_after_runs,
+            stall_after_days: request.stall_after_days,
+            created_by: request.by.clone(),
+        },
+    )
+    .await?)
+}
+
+/// Operador: agrega un KR a un objetivo activo del tenant.
+pub async fn add_key_result(
+    operator: &PgPool,
+    tenant: TenantId,
+    request: &KeyResultRequest,
+) -> Result<Uuid, CliError> {
+    let mut conn = operator.acquire().await?;
+    if objectives::get(&mut conn, tenant, request.objective_id)
+        .await?
+        .is_none()
+    {
+        return Err(CliError::ObjectiveNotFound(request.objective_id));
+    }
+    Ok(objectives::add_key_result(
+        &mut conn,
+        &NewKeyResult {
+            objective_id: request.objective_id,
+            metric: request.metric.clone(),
+            comparator: request.comparator,
+            target: request.target,
+            source: request.source,
+            query: request.query.clone(),
+            added_by: request.by.clone(),
+        },
+    )
+    .await?)
+}
+
+/// Operador: cierre humano. `false` si el objetivo ya no estaba activo.
+pub async fn close_objective(
+    operator: &PgPool,
+    tenant: TenantId,
+    id: Uuid,
+    by: &str,
+) -> Result<bool, CliError> {
+    let mut conn = operator.acquire().await?;
+    if objectives::get(&mut conn, tenant, id).await?.is_none() {
+        return Err(CliError::ObjectiveNotFound(id));
+    }
+    Ok(objectives::close(&mut conn, id, by).await?)
+}
+
+pub async fn show_objective(
+    pool: &PgPool,
+    tenant: TenantId,
+    id: Uuid,
+) -> Result<Objective, CliError> {
+    let mut conn = pool.acquire().await?;
+    let o = objectives::get(&mut conn, tenant, id)
+        .await?
+        .ok_or(CliError::ObjectiveNotFound(id))?;
+    let krs = objectives::key_results(&mut conn, id).await?;
+    Ok(Objective::from_records(
+        o,
+        krs.into_iter().map(KeyResult::from).collect(),
+    ))
+}
+
+/// Los objetivos del tenant, del más nuevo al más viejo (hasta 200).
+pub async fn list_objectives(pool: &PgPool, tenant: TenantId) -> Result<Vec<Objective>, CliError> {
+    let mut conn = pool.acquire().await?;
+    let page = objectives::page(&mut conn, tenant, None, None, 200).await?;
+    let mut out = Vec::with_capacity(page.items.len());
+    for o in page.items {
+        let krs = objectives::key_results(&mut conn, o.id).await?;
+        out.push(Objective::from_records(
+            o,
+            krs.into_iter().map(KeyResult::from).collect(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Recomputación manual (la misma que corre el worker cada hora): no cuenta como corrida.
+pub async fn recompute_objective(
+    pool: &PgPool,
+    tenant: TenantId,
+    id: Uuid,
+    prometheus_url: Option<&str>,
+) -> Result<RecomputeReport, CliError> {
+    let mut conn = pool.acquire().await?;
+    if objectives::get(&mut conn, tenant, id).await?.is_none() {
+        return Err(CliError::ObjectiveNotFound(id));
+    }
+    drop(conn);
+    let tracker = ObjectiveTracker::new(pool.clone(), MetricSources::from_url(prometheus_url)?);
+    Ok(tracker
+        .recompute(id, ak_domain::RecomputeTrigger::Periodic)
+        .await?)
+}
+
+pub fn render_objective(o: &Objective) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{}  {:?}  rol {}  «{}»",
+        o.id, o.status, o.owner_role, o.title
+    );
+    let stalled = o
+        .stalled_at
+        .map(|t| format!(", estancado desde {t}"))
+        .unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "  corridas sin progreso {}/{}{stalled}",
+        o.runs_without_progress, o.stall_after_runs
+    );
+    for k in &o.key_results {
+        let current = k
+            .current
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "-".to_owned());
+        let comparator = Comparator::from(k.comparator).as_str();
+        let error = k
+            .last_error
+            .as_deref()
+            .map(|e| format!("  error: {e}"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "  KR {} {comparator} {}  actual {current}  {}  [{}]{error}",
+            k.metric,
+            k.target,
+            if k.met { "cumplido" } else { "pendiente" },
+            MetricSource::from(k.source).as_str()
+        );
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -429,8 +792,159 @@ mod tests {
                 verify_cmd: Some("test -f x".into()),
                 max_attempts: DEFAULT_MAX_ATTEMPTS,
                 priority: 0,
+                objective_id: None,
             })
         );
+    }
+
+    #[test]
+    fn parses_objective_subcommands() {
+        let id = "0190b4c2-7c4e-7000-8000-000000000001";
+        let uuid: Uuid = id.parse().unwrap();
+        assert_eq!(
+            parse_args(&args(&[
+                "objective",
+                "create",
+                "--title",
+                "API rápida",
+                "--owner-role",
+                "dev",
+                "--by",
+                "ana",
+                "--stall-after-runs",
+                "3",
+            ]))
+            .unwrap(),
+            Command::CreateObjective(ObjectiveRequest {
+                title: "API rápida".into(),
+                description: String::new(),
+                owner_role: "dev".into(),
+                deadline: None,
+                stall_after_runs: 3,
+                stall_after_days: 7,
+                by: "ana".into(),
+            })
+        );
+        let cmd = parse_args(&args(&[
+            "objective",
+            "kr",
+            "add",
+            id,
+            "--metric",
+            "p95_latency_ms",
+            "--op",
+            "<",
+            "--target",
+            "300",
+            "--source",
+            "prometheus",
+            "--query",
+            "histogram_quantile(0.95, x)",
+            "--by",
+            "ana",
+        ]))
+        .unwrap();
+        assert_eq!(
+            cmd,
+            Command::AddKeyResult(KeyResultRequest {
+                objective_id: uuid,
+                metric: "p95_latency_ms".into(),
+                comparator: Comparator::Lt,
+                target: 300.0,
+                source: MetricSource::Prometheus,
+                query: "histogram_quantile(0.95, x)".into(),
+                by: "ana".into(),
+            })
+        );
+        assert!(cmd.needs_operator());
+        assert_eq!(
+            parse_args(&args(&["objective", "close", id, "--by", "ana"])).unwrap(),
+            Command::CloseObjective {
+                id: uuid,
+                by: "ana".into()
+            }
+        );
+        let show = parse_args(&args(&["objective", "show", id, "--json"])).unwrap();
+        assert_eq!(
+            show,
+            Command::ShowObjective {
+                id: uuid,
+                json: true
+            }
+        );
+        assert!(!show.needs_operator());
+        assert_eq!(
+            parse_args(&args(&["objective", "recompute", id])).unwrap(),
+            Command::RecomputeObjective { id: uuid }
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "issue",
+                "create",
+                "--role",
+                "dev",
+                "--title",
+                "t",
+                "--objective",
+                id
+            ]))
+            .unwrap(),
+            Command::CreateIssue(IssueRequest {
+                role: "dev".into(),
+                title: "t".into(),
+                body: String::new(),
+                verify_cmd: None,
+                max_attempts: DEFAULT_MAX_ATTEMPTS,
+                priority: 0,
+                objective_id: Some(uuid),
+            })
+        );
+        let kr =
+            |op: &'static str, target: &'static str, source: &'static str, query: &'static str| {
+                vec![
+                    "objective",
+                    "kr",
+                    "add",
+                    id,
+                    "--metric",
+                    "m",
+                    "--op",
+                    op,
+                    "--target",
+                    target,
+                    "--source",
+                    source,
+                    "--query",
+                    query,
+                    "--by",
+                    "ana",
+                ]
+            };
+        let bad: Vec<Vec<&str>> = vec![
+            vec!["objective", "close", id],
+            vec!["objective", "show", "no-uuid"],
+            vec!["objective", "create", "--title", "t", "--owner-role", "dev"],
+            vec![
+                "objective",
+                "create",
+                "--title",
+                "t",
+                "--owner-role",
+                "dev",
+                "--by",
+                "a",
+                "--deadline",
+                "mañana",
+            ],
+            kr("=>", "1", "forge", "q"),
+            kr("<", "inf", "forge", "q"),
+            kr("<", "1", "verifier", "otra"),
+            kr("<", "1", "jira", "q"),
+        ];
+        for b in &bad {
+            assert!(parse_args(&args(b)).is_err(), "{b:?}");
+        }
+        assert!(parse_args(&args(&kr("<", "1", "verifier", "issues_done"))).is_ok());
     }
 
     #[test]

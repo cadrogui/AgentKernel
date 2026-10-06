@@ -13,7 +13,7 @@ pub mod verify;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ak_domain::{
     CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, IssueId, IssueState,
@@ -25,6 +25,7 @@ use ak_drivers::{
     RunUsage, SandboxEnv, ledger_drafts, usage_from_stream,
 };
 use ak_ledger::{EntryDraft, LedgerError, LedgerRepository, PriceTable, PriceVersion, price};
+use ak_scheduler::objectives::{MetricSources, ObjectiveTracker};
 use ak_scheduler::{
     Checkout, Heartbeat, JobOutcome, Lease, LeaseConfig, Metrics, Scheduler, SchedulerConfig,
     SchedulerError, WorkerId,
@@ -72,6 +73,8 @@ pub enum WorkerError {
     Workspace { path: String, message: String },
     #[error("la tarea del driver terminó mal: {0}")]
     Join(#[from] tokio::task::JoinError),
+    #[error(transparent)]
+    Objectives(#[from] ak_scheduler::objectives::ObjectiveError),
 }
 
 /// Qué pasó con una corrida tomada por el worker.
@@ -129,6 +132,9 @@ pub struct Worker {
     startup_recovery: RecoveryReport,
     /// `<host>:<AK_WORKSPACES_DIR>`: dónde viven los spools de este worker (N3).
     spool_ref: String,
+    /// Recomputación de objetivos (E8-S3): tras cada corrida y cada `objectives_interval`.
+    objectives: ObjectiveTracker,
+    objectives_due: Instant,
 }
 
 impl Worker {
@@ -188,7 +194,13 @@ impl Worker {
             grace: config.lease_grace,
         });
         let scheduler = Scheduler::new(pool.clone(), scheduler_config, metrics);
+        let objectives = ObjectiveTracker::new(
+            pool.clone(),
+            MetricSources::from_url(config.prometheus_url.as_deref())?,
+        );
         let mut worker = Self {
+            objectives,
+            objectives_due: Instant::now(),
             worker_id: WorkerId::new(config.worker_id.clone()),
             ledger: LedgerRepository::new(pool.clone()),
             scheduler,
@@ -245,6 +257,7 @@ impl Worker {
                 "leases vencidos reencolados"
             );
         }
+        self.recompute_objectives_if_due().await;
         report.scheduled = self.scheduler.schedule_actionable().await?.len();
         loop {
             let paused = self.paused_roles();
@@ -268,6 +281,7 @@ impl Worker {
                 }
             };
             let run = self.run_job(lease).await?;
+            self.recompute_objective_after(run.issue_id).await;
             // Una falla de infraestructura no se reintenta en la misma vuelta (L-071).
             let backoff = run.job_outcome == Some(JobOutcome::InfraFailure);
             report.runs.push(run);
@@ -276,6 +290,25 @@ impl Worker {
             }
         }
         Ok(report)
+    }
+
+    /// Recomputa el objetivo del issue tras su corrida (E8-S3). Un error se registra y no corta
+    /// la vuelta: medir no es parte de la corrida ni de su asiento.
+    async fn recompute_objective_after(&self, issue: IssueId) {
+        if let Err(err) = self.objectives.after_run(issue).await {
+            tracing::error!(issue_id = %issue, error = %err, "recomputación del objetivo fallida");
+        }
+    }
+
+    /// Pasada periódica sobre todos los objetivos activos (por defecto cada hora).
+    async fn recompute_objectives_if_due(&mut self) {
+        if Instant::now() < self.objectives_due {
+            return;
+        }
+        self.objectives_due = Instant::now() + self.config.objectives_interval;
+        if let Err(err) = self.objectives.recompute_active().await {
+            tracing::error!(error = %err, "recomputación periódica de objetivos fallida");
+        }
     }
 
     /// Vueltas hasta que una no cree jobs ni corra nada (`ak-worker --until-idle`, demo).

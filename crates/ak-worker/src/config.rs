@@ -19,6 +19,7 @@ const DEFAULT_LEASE_TTL_SECS: u64 = 60;
 const DEFAULT_LEASE_GRACE_SECS: u64 = 10;
 const DEFAULT_POLL_INTERVAL_MS: u64 = 1000;
 const DEFAULT_PRICES_FILE: &str = "policies/prices.toml";
+const DEFAULT_OBJECTIVES_RECOMPUTE_SECS: u64 = 3600;
 
 /// Variable que siempre pasa del worker al agente. `HOME` no: cada corrida tiene el suyo,
 /// vacío (`<run>/.home`), y el login llega por `CLAUDE_CODE_OAUTH_TOKEN` en `AK_AGENT_ENV`.
@@ -67,6 +68,12 @@ pub struct WorkerConfig {
     pub agent_env: SandboxEnv,
     /// Nombres extra de la lista blanca del proveedor (los de `AK_AGENT_ENV`).
     pub allowed_env: Vec<String>,
+    /// Fuente Prometheus de los KR (`AK_PROMETHEUS_URL`, E8-S3); sin ella esos KR quedan con
+    /// error.
+    pub prometheus_url: Option<String>,
+    /// Cada cuánto se recomputan todos los objetivos activos (`AK_OBJECTIVES_RECOMPUTE_SECS`,
+    /// por defecto una hora). Además, cada corrida recomputa el objetivo de su issue.
+    pub objectives_interval: Duration,
 }
 
 impl WorkerConfig {
@@ -195,6 +202,11 @@ impl WorkerConfig {
             )?),
             agent_env,
             allowed_env: passthrough,
+            prometheus_url: get("AK_PROMETHEUS_URL"),
+            objectives_interval: Duration::from_secs(positive(
+                "AK_OBJECTIVES_RECOMPUTE_SECS",
+                DEFAULT_OBJECTIVES_RECOMPUTE_SECS,
+            )?),
         })
     }
 }

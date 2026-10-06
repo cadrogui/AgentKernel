@@ -57,6 +57,18 @@ async fn run() -> Result<(), Box<dyn Error>> {
     };
     let pool = ak_store::connect(&DbConfig::app_from_env()?).await?;
     ak_store::verify_app_privileges(&pool).await?;
+    // Operador humano (E8-S3, ADR-0026): definir y cerrar objetivos. Opcional; sin ella esos
+    // endpoints responden 503. Provisional hasta el rol `agentkernel_operator`.
+    let operator = match std::env::var("AK_OPERATOR_DATABASE_URL") {
+        Ok(url) if !url.trim().is_empty() => Some(
+            ak_store::connect(&DbConfig {
+                url,
+                max_connections: 2,
+            })
+            .await?,
+        ),
+        _ => None,
+    };
 
     let addr = std::env::var("AK_HTTP_ADDR").unwrap_or_else(|_| DEFAULT_HTTP_ADDR.to_string());
     let listener = tokio::net::TcpListener::bind(&addr)
@@ -66,7 +78,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let metrics = ak_telemetry::Metrics::new()?;
     axum::serve(
         listener,
-        ak_telemetry::with_observability(app(pool, roles), metrics),
+        ak_telemetry::with_observability(app(pool, operator, roles), metrics),
     )
     .with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;
@@ -75,10 +87,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn app(pool: PgPool, roles: Vec<ak_api::dto::Role>) -> Router {
+fn app(pool: PgPool, operator: Option<PgPool>, roles: Vec<ak_api::dto::Role>) -> Router {
     let api = ak_api::router(ak_api::ApiState {
         pool: pool.clone(),
         roles: Arc::from(roles),
+        operator,
     });
     router(pool).merge(api)
 }

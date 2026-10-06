@@ -355,7 +355,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: se protegieron las transiciones (UPDATE) y no el estado inicial (INSERT); un registro nuevo con historia fabricada equivale a una transición prohibida.
 - Regla: toda guarda de estado tiene dos caras: BEFORE UPDATE (aristas y contadores monótonos) y BEFORE INSERT (estado inicial y contadores en cero). Los tests de privilegios prueban INSERT, UPDATE, DELETE, TRUNCATE y `ON CONFLICT`.
 - Trigger: crear o revisar un trigger o grant que proteja una máquina de estados.
-- Aplicaciones: 2 (E9-S1: `api_keys` con un trigger BEFORE INSERT OR UPDATE —nace vigente, solo se revoca y no vuelve— y tests como la app de INSERT, `ON CONFLICT`, UPDATE, DELETE, TRUNCATE y DISABLE TRIGGER)
+- Aplicaciones: 3 (E9-S1: `api_keys` con un trigger BEFORE INSERT OR UPDATE —nace vigente, solo se revoca y no vuelve— y tests como la app de INSERT, `ON CONFLICT`, UPDATE, DELETE, TRUNCATE y DISABLE TRIGGER. E8-S3: `objectives_guard` y `key_results_guard` BEFORE INSERT OR UPDATE —nacen sin historia, definición inmutable, terminal congelado— más el trigger BEFORE INSERT de `issues.objective_id`; tests en `crates/store/tests/objectives.rs`, también como dueño para el INSERT)
 
 ### L-068 · Un contador que se reinicia cuando llega un evento se rompe con la latencia de los webhooks · 2026-10-06 · estado: ACTIVA
 - Síntoma: el tope de reentradas por eco se reiniciaba si el evento llegaba con el issue fuera de una corrida; con un eco tardío, el bucle siguió 50 vueltas.
@@ -440,4 +440,25 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: se usó `SECURITY DEFINER` para restringir el CÓMO (validaciones, evento) y no el QUIÉN: concederla a la app le da a la app ese poder entero.
 - Regla: toda operación que otorga poder humano (crear credenciales, aprobar, cambiar límites) vive en un rol administrativo distinto, con su propia URL, que la app nunca tiene. Antes de conceder una función privilegiada a la app, preguntarse qué puede hacer un agente comprometido con ella.
 - Trigger: `GRANT EXECUTE … TO agentkernel_app` sobre una función que crea o eleva identidades o permisos.
+- Aplicaciones: 2 (E8-S3: `create_objective`, `add_key_result` y `close_objective` sin GRANT a la app desde el primer día; la API y `akctl` las llaman por `AK_OPERATOR_DATABASE_URL`, y un test como la app verifica el 42501)
+
+### L-150 · Filas creadas en la misma transacción comparten `now()` · 2026-10-07 · estado: ACTIVA
+- Síntoma: el test de la API de objetivos falló una vez de cada tantas: `key_results[0]` era a veces el segundo KR del pedido.
+- Causa raíz: los KR se insertan en una transacción y `created_at DEFAULT now()` vale lo mismo para todos (`now()` es el inicio de la transacción); el desempate por `id` aleatorio hace el orden azaroso.
+- Regla: si el orden de alta importa, una columna `GENERATED ALWAYS AS IDENTITY` (`key_results.position`) y `ORDER BY` por ella; nunca por `created_at` con filas de una misma transacción. Un test que lee "el primero" de una lista creada en lote tiene que fijar el orden.
+- Trigger: `ORDER BY created_at` sobre filas que se crean juntas, o un test que indexa `[0]` en una lista creada en la misma transacción.
+- Aplicaciones: 1
+
+### L-151 · La guarda del worktree rechaza un heredoc de python con mucho texto · 2026-10-07 · estado: ACTIVA
+- Síntoma: un `cd <ruta> && python3 - <<'EOF' ... EOF` largo (con `|`, `<`, `>` dentro de strings de Rust) fue rechazado por "demasiado complejo para verificar".
+- Causa raíz: la guarda analiza el comando completo; los operadores de shell dentro del heredoc la confunden aunque estén entre comillas.
+- Regla: para ediciones con mucho texto, escribir el script y los fragmentos en el scratchpad (Write) y correr `python3 <script>` con un `os.chdir` a la ruta literal adentro; los heredocs, solo para parches cortos sin operadores de shell.
+- Trigger: un parche mecánico que contiene `|`, `<`, `>` o `&&` dentro del texto que se inserta.
+- Aplicaciones: 1
+
+### L-152 · reqwest 0.13 separó `query` y `form` en features · 2026-10-07 · estado: ACTIVA
+- Síntoma: riesgo detectado al diseñar el adapter de Prometheus: `RequestBuilder::query` no existe con `default-features = false` en 0.13.
+- Causa raíz: en 0.13 `query` y `form` son features opcionales (en 0.12 eran siempre parte de la API) y `default-tls` pasó a rustls.
+- Regla: con reqwest 0.13, declarar las features usadas (`query`, `json`, `form`) y TLS explícito; revisar `[features]` del `Cargo.toml` del registro antes de asumir la API de 0.12.
+- Trigger: agregar o actualizar reqwest, o un `no method named query` sobre `RequestBuilder`.
 - Aplicaciones: 1

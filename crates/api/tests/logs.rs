@@ -62,6 +62,7 @@ async fn api_keys_never_reach_the_logs(pool: PgPool) {
     let api_router = ak_api::router(ApiState {
         pool: app.clone(),
         roles: Arc::from(Vec::new()),
+        operator: None,
     });
     let logs = Captured::default();
     let subscriber = ak_telemetry::subscriber(EnvFilter::new("trace"), logs.clone(), None);

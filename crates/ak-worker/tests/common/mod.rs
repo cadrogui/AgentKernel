@@ -83,6 +83,8 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         ledger_retry_base: Duration::from_millis(50),
         agent_env,
         allowed_env: vec!["FAKE_CLAUDE_SCENARIO".into(), "FAKE_CLAUDE_RECORD".into()],
+        prometheus_url: None,
+        objectives_interval: Duration::from_secs(3600),
     };
     Setup {
         config,
@@ -111,6 +113,7 @@ pub async fn new_issue(
         verify_cmd: verify_cmd.map(str::to_owned),
         max_attempts,
         priority: 0,
+        objective_id: None,
     };
     create_issue(&app_pool(pool).await, TenantId::INTERNAL, &request)
         .await
