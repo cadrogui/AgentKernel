@@ -9,6 +9,7 @@ rust-version = "1.92"
 
 [workspace.dependencies]
 ak-store = { path = "crates/store" }
+ak-telemetry = { path = "crates/telemetry" }
 axum = "0.8.9"
 # chrono sin `clock`: el dominio no lee la hora del sistema.
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
@@ -18,6 +19,16 @@ serde_json = "1"
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros"] }
 thiserror = "2.0.21"
 tokio = { version = "1.53.2", features = ["macros", "rt-multi-thread", "signal", "net"] }
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
+# Observabilidad (E0-S4, ADR-0017). OTLP solo por HTTP/protobuf y sin TLS: en dev el
+# collector es local; si un entorno exige https, se agrega la feature de rustls ahí.
+opentelemetry = "0.33.0"
+opentelemetry-otlp = { version = "0.33.0", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client"] }
+opentelemetry_sdk = "0.33.0"
+prometheus = { version = "0.14.0", default-features = false }
+tracing = "0.1.44"
+tracing-opentelemetry = "0.34.0"
+tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
 # uuid sin generadores (v4/v7): los ids se crean fuera del dominio.
 uuid = { version = "1", default-features = false, features = ["serde", "std"] }
 

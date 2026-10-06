@@ -12,7 +12,7 @@ La idea en una línea: un sistema operativo con compilador JIT. El LLM es el int
 
 ## Estructura
 
-- `crates/`: todo el código Rust (plano de control y de ejecución). Workspace Cargo con 22 crates (`ak-<nombre>`); por ahora solo esqueletos.
+- `crates/`: todo el código Rust (plano de control y de ejecución). Workspace Cargo con 23 crates (`ak-<nombre>`, incluido `ak-telemetry`); la mayoría todavía son esqueletos.
 - `scripts/`: `lint-arch.sh` (guarda del invariante 1) y su prueba negativa; `sandbox-build.sh`, `sandbox-build-args.sh` y `sandbox-verify.sh` (imagen del sandbox).
 - `.githooks/`: pre-commit con fmt y clippy (`just install-hooks`).
 - `.github/`: CI (`workflows/ci.yml`) y `CODEOWNERS`.
@@ -27,4 +27,4 @@ La idea en una línea: un sistema operativo con compilador JIT. El LLM es el int
 
 E0-S1, E0-S2, E0-S3 y E0-S6 hechas (2026-10-06): workspace, CI, `lint-arch` y CODEOWNERS; Postgres 16 (`infra/docker-compose.yml`, `migrations/`, `just dev`, `just migrate`, `/health`); dominio y máquinas de estado en `ak-domain`; imagen del sandbox (`just sandbox-build`, `just sandbox-verify`; requiere Docker y gitleaks). Repo git local, sin remoto.
 
-Primer uso de un clon (requiere Docker en marcha): `just install-hooks`, luego `just lint`, `just test` y `just lint-arch`. `just dev` levanta Postgres, server y worker; `curl localhost:8080/health` responde 200.
+Primer uso de un clon (requiere Docker en marcha): `just install-hooks`, luego `just lint`, `just test` y `just lint-arch`. `just dev` levanta Postgres, server y worker; `curl localhost:8080/health` responde 200 y `curl localhost:8080/metrics` expone las métricas base (E0-S4, `crates/telemetry`). Para exportar trazas, definir `OTEL_EXPORTER_OTLP_ENDPOINT` apuntando a un collector OTLP/HTTP.
