@@ -358,3 +358,12 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 - **Presupuestos/clasificador:** clasificador OK (ninguna evasión real en R0/R1). Devuelto por D1: `akctl budget` falla con el rol operador.
 - **En QA:** E3-S5/E3-S3 (QA-4) y E4-S3 decoradores (QA-3).
 - **En curso:** E2-S4 + reconciliador, E12-S4 hooks salientes.
+
+### 2026-10-06 (Slack y E10-S1 mergeadas)
+- **Mergeadas:** E7-S1/E7-S3 (Slack) y E10-S1 (compilador de contexto). Main: 389 tests y las 5 recetas en verde.
+- **E5-S2/E5-S3/E6-S1:** QA cierra. El merge se abortó por conflictos de código; el coder integra main. Cambio de comportamiento: una pausa `budget_hard` se reanuda sola solo si existe un presupuesto que la cubre y no está agotado; si no, la levanta un humano con `reset_issue_breaker`.
+- **E3-S5/E3-S3:** QA devolvió con dos defectos altos:
+  - D1: un `rtk_bytes_saved` enorme impide el asiento para siempre (invariante 3);
+  - D3: el agente puede inyectar líneas de uso en el stream escribiendo en `/proc/1/fd/1` del contenedor.
+- **En QA:** E2-S4 + reconciliador (QA-1).
+- **En curso:** E4-S3 (backoff tras 529 + merge de main) y E12-S4 (hooks salientes).
