@@ -437,8 +437,9 @@ fn cancel_flag_kills_the_group_and_keeps_partial_usage() {
     let mut s = common::scenario("hang");
     s.request.timeout = Duration::from_secs(30);
     let cancel = s.request.cancel.clone();
+    // 3 s y no 1 s: con la máquina cargada, el falso puede tardar en emitir su turno (L-062).
     let canceller = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_secs(3));
         cancel.cancel();
     });
     let started = Instant::now();
