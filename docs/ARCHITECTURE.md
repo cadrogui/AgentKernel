@@ -253,6 +253,7 @@ Un estado es **terminal** si ninguna transición sale de él. La propiedad que s
 | Job | `queued → leased`; `leased → completed \| failed \| cancelled`; `leased → queued` (lease vencido, `attempts + 1`); `leased → failed` (lease agotado); `leased → cancelled` (cancelación humana o presupuesto); `queued → cancelled` (`Supersede`: absorbido por otro job del issue, sin cambiar el issue; ADR-0020) | `completed`, `failed`, `cancelled` |
 | Run | `starting → running`; `running ⇄ awaiting_tool`; `running → finished`; `starting \| running \| awaiting_tool → failed \| aborted_budget` | `finished`, `failed`, `aborted_budget` |
 | Approval | `requested → approved \| rejected \| expired \| superseded`; `approved → superseded` | `rejected`, `expired`, `superseded` |
+| Objective | `active → done` (todos los KR cumplidos, lo decide el código); `active → closed` (humano) | `done`, `closed` |
 | Procedure | segundo diagrama | `retired` |
 
 Evento del job → evento del issue: `lease` → `lease`; `completed` → `run terminó` (o `R3 solicitado` si la corrida salió pidiendo aprobación); `failed` → `run terminó` (los verificadores cuentan el intento y deciden entre `queued` y `failed`); lease vencido o falla de infraestructura → `leased → queued`; lease agotado (`attempts == max_attempts`) y cancelación humana → `leased → blocked`; presupuesto agotado → `leased → paused` (ADR-0014, decisiones de E2-S3).
@@ -270,6 +271,9 @@ Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fas
 | `objectives` | id, tenant_id, title, description, owner_role, status, deadline |
 | `key_results` | id, objective_id, metric, target, current, source (verifier / prometheus / forge), updated_at |
 | `jobs` | id, tenant_id, issue_id, role, state, priority, lease_until, worker_id, attempts, max_attempts, not_before, coalesce_key, trigger (`event` \| `requeued`), trigger_seq, requeue_reason, handled_seq_before. A lo sumo un job `queued` y uno `leased` por issue (índices únicos parciales): el que está en cola espera a que termine el arrendado (E2-S2). `not_before` es el cierre de la ventana de coalescing de lo que cubre |
+| `objectives` | id, tenant_id, title, description, owner_role, status (`active`/`done`/`closed`), deadline, stall_after_runs (5), stall_after_days (7), runs_without_progress, last_progress_at, stalled_at, created_by, closed_by, ended_at. Crear, agregar KR y cerrar solo por `create_objective`/`add_key_result`/`close_objective` (SECURITY DEFINER, solo `agentkernel_operator`, nunca la aplicación: humano). La app actualiza solo progreso y estado; un trigger exige nacer activo, definición inmutable, `done` con todos los KR cumplidos, `closed` solo humano, contadores que no se reinician sin progreso y fechas que no van al futuro (ADR-0026) |
+| `key_results` | id, tenant_id, objective_id, position (orden de alta), metric, comparator (`<`,`<=`,`>`,`>=`,`==`), target, source (verifier / prometheus / forge), query (métrica local, PromQL o consulta a la forja), current, met (lo calcula el código; un CHECK verifica que coincida), measured_at, last_error. La app actualiza solo la medición |
+| `jobs` | id, tenant_id, issue_id, role, state, priority, lease_until, worker_id, attempts, max_attempts, not_before, coalesce_key, trigger (`event` \| `requeued`), trigger_seq, requeue_reason, handled_seq_before. A lo sumo un job activo (`queued` o `leased`) por issue (índice único parcial) |
 | `runs` | id, tenant_id, job_id, issue_id, role, worker_id, profile (harness, provider, model), state, session_ref, l0_hash, handoff jsonb, trace_ref, issue_state_at_start, progressed, started_at, ended_at, outcome, spool_ref, driver_outcome (motivo fino: `completed`, `oom`, `timeout`...), sandbox (`host`/`docker`), sandbox_pgid, sandbox_container, sandbox_released_at (ADR-0019: qué matar de la corrida vive acá, no en el spool) |
 | `ledger_entries` | id, tenant_id, run_id (FK a `runs`), role, profile, provider, model, input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens, weighted_tokens, cost_micros, price_version, recorded_at. La aplicación solo tiene SELECT e INSERT |
 | `budgets` | scope_kind (tenant/objective/role/procedure), scope_id, period, limit_weighted, limit_cost_micros, soft_pct, hard_pct |
@@ -285,6 +289,9 @@ Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fas
 | `issue_events` | issue_id, event_id, tenant_id, seq, action (`create` \| `update` \| `annotate`), rule, coalesce_key, window_secs, summary jsonb, job_id (job que lo cubre). Relación explícita evento ↔ issue ↔ job (E2-S1/E2-S2, ADR-0020): un `create`/`update` sin job es trabajo pendiente aunque su `seq` sea viejo. La aplicación: SELECT, INSERT, UPDATE(job_id), con guardas de coherencia |
 
 `issue_is_actionable(issues)` es la función SQL de E2-S5 (ADR-0003): sin job activo y con evento nuevo (`open` o `queued`; por contador o por una fila de `issue_events` sin job) o con `requeue_reason` (`queued`). El scheduler crea jobs a partir de ella y, para un issue `leased` con eventos sin job, el job que espera detrás (E2-S2).
+`issues.objective_id` referencia `objectives`; al crear el issue, el objetivo debe ser del tenant y estar activo, y la app no puede cambiar el vínculo después (E8-S3).
+
+`issue_is_actionable(issues)` es la función SQL de E2-S5 (ADR-0003): sin job activo y con evento nuevo (`open` o `queued`) o con `requeue_reason` (`queued`). El scheduler crea jobs a partir de ella.
 
 ## 8. Contratos
 
@@ -387,12 +394,15 @@ orden:     key ausente/inválida/revocada → 401 (también en rutas inexistente
            → scope faltante → 403 → id mal formado/paginación → 400 → cuerpo → 422
            → recurso inexistente u otro tenant → 404 → estado → 409
 scopes:    read ⊂ operate, read ⊂ approve; operate ⊄ approve y approve ⊄ operate
-GET  /v1/issues[?state&role&limit&cursor]   GET /v1/issues/{id}          (read)
+GET  /v1/issues[?state&role&objective_id&limit&cursor]   GET /v1/issues/{id}          (read)
 POST /v1/issues                             POST /v1/issues/{id}/reopen  (operate; human = owner, + key_id/key_prefix)
 GET  /v1/runs[?issue_id]  /v1/runs/{id}  /v1/ledger[?run_id]  /v1/events[?kind]  /v1/events/{id}
 GET  /v1/stats[?period=day|month|all]       (read; akctl status y stats)
 GET  /v1/roles  /v1/roles/{name}            (AK_ROLES_DIR; vacío sin la variable)
 POST /v1/approvals/{id}/approve|reject      (approve; 501 hasta E6-S3)
+GET  /v1/objectives[?status]  /v1/objectives/{id}  /v1/key_results/{id}          (read)
+POST /v1/objectives  /v1/objectives/{id}/key_results  /v1/objectives/{id}/close (operate;
+                                            conexión de operador; 503 sin ella; ADR-0026)
 GET  /openapi.json                          (sin auth)
 página:    { items, next_cursor|null }; limit 1..200 (50); keyset (momento, id) desc, events por seq
 ```
@@ -417,6 +427,17 @@ scheduler: job cubre lo pendiente, not_before = received_at + ventana del primer
 ```
 
 Tabla de reglas: TOML compilado al arrancar (una regla inválida impide arrancar), en `AK_ROUTING_FILE`. La de referencia es `crates/rules/fixtures/routing.toml`; la de producción irá en `policies/routing.toml` por PR humano (invariante 7). Corre en `ak-server serve` (LISTEN) y, provisional, en cada vuelta del worker. `akctl issue create` y `POST /v1/issues` crean el issue directamente (`issues::request`); el router reconoce el `issue.requested` que ya creó su issue (`created_from_event`) y no lo duplica.
+Fuera de v1 hasta sus historias: `policies` (E6-S1), lectura de `approvals` (E6-S3) y pause/resume de rol (la pausa vive en memoria del worker; E5-S3/E9-S2).
+### 8.8 Objetivos y key results (E8-S3, ADR-0026)
+definir:   humano (operador) → create_objective / add_key_result / close_objective
+medir:     ObjectiveTracker (ak-scheduler) tras cada corrida de un issue vinculado y cada hora
+           fuentes: verifier (issues_done, issues_done_pct) | prometheus (/api/v1/query)
+                    | forge (error claro hasta E1-S2 + E3)
+decidir:   ak-domain: met = comparator(current, target); progreso = algún KR se acercó
+           (la primera medición es línea de base); corridas sin progreso ≥ K o días ≥ T
+           → objective.stalled (una vez, con notification); todos met → done + objective.done
+eventos:   key_result.changed (cada cambio de valor), objective.stalled, objective.done;
+           correlation_id = id del objetivo; no se asocian a issues (no crean corridas)
 
 ## 9. Políticas de tokens
 

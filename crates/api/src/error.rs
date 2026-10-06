@@ -32,6 +32,8 @@ pub enum ApiError {
     Conflict(String),
     #[error("{0}")]
     NotImplemented(&'static str),
+    #[error("{0}")]
+    Unavailable(&'static str),
     #[error("error interno")]
     Internal,
 }
@@ -47,6 +49,7 @@ impl ApiError {
             Self::Unprocessable(_) => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_body"),
             Self::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             Self::NotImplemented(_) => (StatusCode::NOT_IMPLEMENTED, "not_implemented"),
+            Self::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         }
     }

@@ -94,6 +94,8 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         ledger_retry_base: Duration::from_millis(50),
         agent_env,
         allowed_env: vec!["FAKE_CLAUDE_SCENARIO".into(), "FAKE_CLAUDE_RECORD".into()],
+        prometheus_url: None,
+        objectives_interval: Duration::from_secs(3600),
         sandbox: SandboxMode::Host,
         docker_bin: "docker".into(),
         docker_env: SandboxEnv::new(),
@@ -118,6 +120,17 @@ pub async fn new_issue(
     verify_cmd: Option<&str>,
     max_attempts: u32,
 ) -> IssueId {
+    new_issue_for(pool, title, verify_cmd, max_attempts, None).await
+}
+
+/// Como [`new_issue`], vinculado a un objetivo (E8-S3).
+pub async fn new_issue_for(
+    pool: &PgPool,
+    title: &str,
+    verify_cmd: Option<&str>,
+    max_attempts: u32,
+    objective_id: Option<uuid::Uuid>,
+) -> IssueId {
     // El mismo camino que la API (y por ella, `akctl issue create`): `issues::request`.
     let request = issues::IssueRequest {
         tenant_id: TenantId::INTERNAL,
@@ -128,6 +141,7 @@ pub async fn new_issue(
         max_attempts,
         max_pending_reentries: 3,
         priority: 0,
+        objective_id,
         channel: "akctl",
         requested_by: "test".to_owned(),
         event_id: EventId::from_uuid(uuid::Uuid::now_v7()),
