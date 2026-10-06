@@ -213,6 +213,7 @@ stateDiagram-v2
   [*] --> open
   open --> queued: accionable
   queued --> leased: lease
+  leased --> queued: lease vencido o job cancelado
   leased --> verifying: run terminó
   leased --> waiting_approval: R3 solicitado
   waiting_approval --> queued: aprobado
@@ -238,6 +239,22 @@ stateDiagram-v2
 ```
 
 Estados de `run`: `starting`, `running`, `awaiting_tool` (herramienta larga en background), `finished`, `failed`, `aborted_budget`. Estados de `approval`: `requested`, `approved`, `rejected`, `expired`, `superseded` (cambió el hash).
+
+El primer diagrama es el del **Issue**; el **Job** tiene solo el ciclo del lease (ADR-0014). Implementación en `crates/domain` (E0-S3); los tests comparan cada máquina contra estas tablas.
+
+Un estado es **terminal** si ninguna transición sale de él. La propiedad que se prueba (riesgo R8) es esa: desde un terminal, todo evento devuelve `InvalidTransition` y el estado no cambia.
+
+| Entidad | Transiciones | Terminales |
+|---|---|---|
+| Issue | diagrama de arriba | `done`, `failed` (`blocked` y `paused` vuelven a `queued`) |
+| Job | `queued → leased`; `leased → completed \| failed \| cancelled`; `leased → queued` (lease vencido, `attempts + 1`) | `completed`, `failed`, `cancelled` |
+| Run | `starting → running`; `running ⇄ awaiting_tool`; `running → finished`; `starting \| running \| awaiting_tool → failed \| aborted_budget` | `finished`, `failed`, `aborted_budget` |
+| Approval | `requested → approved \| rejected \| expired \| superseded`; `approved → superseded` | `rejected`, `expired`, `superseded` |
+| Procedure | segundo diagrama | `retired` |
+
+Evento del job → evento del issue: `lease` → `lease`; `completed` → `run terminó` (o `R3 solicitado` si la corrida salió pidiendo aprobación); `failed` → `run terminó` (los verificadores cuentan el intento y deciden entre `queued` y `failed`); `cancelled` y lease vencido → `leased → queued`.
+
+Aprobaciones (riesgo R9): `approved` no es terminal. Si el hash del artefacto cambia, una aprobación `requested` o `approved` pasa a `superseded` y deja de autorizar credenciales; en un terminal el cambio de hash no hace nada. `expired` es el resultado del timeout y equivale a un rechazo: produce el mismo evento sobre el issue (`waiting_approval → blocked`) y nunca se aprueba después. Se distingue de `rejected` solo para auditar si decidió un humano o el reloj. Aprobar exige identidad humana y el mismo hash que se pidió aprobar.
 
 ## 7. Modelo de datos
 

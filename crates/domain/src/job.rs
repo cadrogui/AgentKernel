@@ -1,0 +1,139 @@
+use serde::{Deserialize, Serialize};
+
+use crate::ids::{IssueId, JobId};
+use crate::issue::IssueEvent;
+use crate::machine::{InvalidTransition, StateMachine, step};
+
+/// Ciclo técnico del lease (ADR-0014). Terminales: `completed`, `failed`, `cancelled`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobState {
+    Queued,
+    Leased,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JobEvent {
+    /// queued → leased.
+    Lease,
+    /// leased → completed: la corrida terminó normalmente.
+    Complete,
+    /// leased → completed: la corrida terminó pidiendo una acción R3 (L-004: sale y espera en frío).
+    CompleteAwaitingApproval,
+    /// leased → failed.
+    Fail,
+    /// leased → cancelled.
+    Cancel,
+    /// leased → queued con `attempts + 1`.
+    ExpireLease,
+}
+
+impl StateMachine for JobState {
+    type Event = JobEvent;
+
+    const INITIAL: Self = Self::Queued;
+
+    fn apply(self, event: JobEvent) -> Result<Self, InvalidTransition<Self, JobEvent>> {
+        use JobState::{Cancelled, Completed, Failed, Leased, Queued};
+        let next = match event {
+            JobEvent::Lease => match self {
+                Queued => Some(Leased),
+                Leased | Completed | Failed | Cancelled => None,
+            },
+            JobEvent::Complete | JobEvent::CompleteAwaitingApproval => match self {
+                Leased => Some(Completed),
+                Queued | Completed | Failed | Cancelled => None,
+            },
+            JobEvent::Fail => match self {
+                Leased => Some(Failed),
+                Queued | Completed | Failed | Cancelled => None,
+            },
+            JobEvent::Cancel => match self {
+                Leased => Some(Cancelled),
+                Queued | Completed | Failed | Cancelled => None,
+            },
+            JobEvent::ExpireLease => match self {
+                Leased => Some(Queued),
+                Queued | Completed | Failed | Cancelled => None,
+            },
+        };
+        step(self, event, next)
+    }
+
+    fn is_terminal(self) -> bool {
+        match self {
+            Self::Completed | Self::Failed | Self::Cancelled => true,
+            Self::Queued | Self::Leased => false,
+        }
+    }
+}
+
+/// Derivación del estado del issue a partir del evento del job (ADR-0014), sin estado compartido.
+impl From<JobEvent> for IssueEvent {
+    fn from(event: JobEvent) -> Self {
+        match event {
+            JobEvent::Lease => Self::Lease,
+            // Un job fallido también pasa por verificación: ahí se cuenta el intento y se
+            // decide entre `queued` (falla recuperable) y `failed` (intentos agotados).
+            JobEvent::Complete | JobEvent::Fail => Self::RunFinished,
+            JobEvent::CompleteAwaitingApproval => Self::RequestApproval,
+            JobEvent::Cancel | JobEvent::ExpireLease => Self::ReleaseLease,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Job {
+    id: JobId,
+    issue_id: IssueId,
+    state: JobState,
+    attempts: u32,
+}
+
+impl Job {
+    pub const fn new(id: JobId, issue_id: IssueId) -> Self {
+        Self {
+            id,
+            issue_id,
+            state: JobState::INITIAL,
+            attempts: 0,
+        }
+    }
+
+    pub const fn id(&self) -> JobId {
+        self.id
+    }
+
+    pub const fn issue_id(&self) -> IssueId {
+        self.issue_id
+    }
+
+    pub const fn state(&self) -> JobState {
+        self.state
+    }
+
+    /// Leases vencidos. No confundir con `issues.attempts`, que cuenta corridas verificadas.
+    pub const fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    /// Si la transición es inválida, ni el estado ni `attempts` cambian.
+    pub fn apply(
+        &mut self,
+        event: JobEvent,
+    ) -> Result<JobState, InvalidTransition<JobState, JobEvent>> {
+        self.state = self.state.apply(event)?;
+        match event {
+            JobEvent::ExpireLease => self.attempts = self.attempts.saturating_add(1),
+            JobEvent::Lease
+            | JobEvent::Complete
+            | JobEvent::CompleteAwaitingApproval
+            | JobEvent::Fail
+            | JobEvent::Cancel => {}
+        }
+        Ok(self.state)
+    }
+}
