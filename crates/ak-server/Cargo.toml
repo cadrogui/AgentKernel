@@ -11,10 +11,11 @@ workspace = true
 [dependencies]
 ak-api = { workspace = true }
 ak-ingress = { workspace = true }
+ak-rules = { workspace = true }
 ak-store = { workspace = true }
 ak-telemetry = { workspace = true }
 axum = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time"] }
 tracing = { workspace = true }
 
 [dev-dependencies]

@@ -217,7 +217,7 @@ pub struct WakeContext {
     pub requeue_reason: Option<String>,
     /// Handoff de la corrida anterior (E10-S5 lo persiste; hoy suele venir vacío).
     pub handoff: Option<String>,
-    /// Eventos que cubre el job, en orden de `seq` (sin el evento que creó el issue).
+    /// Eventos que cubre el job (`issue_events` con acción `update`), en orden de `seq`.
     pub events: Vec<EventInput>,
     /// Campos del proyecto rechazados para L1 (ver [`ProjectContext::from_untrusted`]).
     pub rejected_project_fields: Vec<RejectedField>,
@@ -230,8 +230,8 @@ pub struct EventInput {
     pub source: String,
     /// RFC 3339; lo formatea quien llama.
     pub occurred_at: String,
-    pub subject: serde_json::Value,
-    pub payload: serde_json::Value,
+    /// Resumen que dejó el router al asociar el evento al issue (`issue_events.summary`).
+    pub summary: serde_json::Value,
 }
 
 #[cfg(test)]

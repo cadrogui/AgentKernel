@@ -43,8 +43,7 @@ fn wake(title: &str, events: usize) -> WakeContext {
                 kind: "github.push".into(),
                 source: "github".into(),
                 occurred_at: format!("2026-10-07T10:{:02}:00Z", i % 60),
-                subject: serde_json::json!({ "repo": "org/a" }),
-                payload: serde_json::json!({ "commit": format!("{i:040x}"), "msg": "x".repeat(400) }),
+                summary: serde_json::json!({ "commit": format!("{i:040x}"), "msg": "x".repeat(400) }),
             })
             .collect(),
         rejected_project_fields: Vec::new(),

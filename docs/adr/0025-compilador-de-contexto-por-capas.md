@@ -41,7 +41,7 @@ Ese margen no está medido contra el tokenizador de Claude. La verdad es el `inp
 
 **Entradas de L1 y L2 en el worker.**
 - Proyecto: el `subject` (repo, servicio, entorno) del evento que originó el issue. **Provisional**: no hay fuente de briefs (`brief: None`); llega con el modelo del mundo o con un directorio de briefs por proyecto.
-- Eventos cubiertos: los del tenant con el `correlation_id` del issue y `seq` en `(jobs.handled_seq_before, jobs.trigger_seq]`, como máximo los 50 más recientes (`events::correlated_in_range`). Se excluyen el de origen, que ya es la tarea, y los propios del worker (`role.*`, `worker.*`). **Provisional**: la relación evento ↔ issue es por `correlation_id` hasta que las reglas (E2-S1) la registren.
+- Eventos cubiertos: la relación real del router (E2-S1/E2-S2), `issue_events::for_job(job)`, solo las asociaciones `update` (la de `create` ya es la tarea y `annotate` no despierta), como máximo las 50 más recientes. Cada una entra con su `summary` (más `kind`, `source` y `occurred_at` del evento) en su bloque cercado. Reemplaza la heurística inicial por `correlation_id` y rango de `seq`, y el `task_text` del router: la tarea de la corrida es L2.
 - Intento: `issues.attempts` y `max_attempts`, más el `requeue_reason` del job en castellano.
 - Handoff: **pendiente** (E10-S5). El proveedor existe y hoy recibe `None`.
 

@@ -342,3 +342,8 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 - **Incidente:** QA-2 ejecutó por accidente casos de ataque en el host, porque un here-doc se cerró antes de tiempo. Sin daño verificado. Regla nueva en CLAUDE.md (L-078) y aviso a todos los agentes. Queda en `revision-humana.md` (H0).
 - **Clasificador E6-S1:** devuelto por C1–C5 (`awk system`, `sed e`, `git config core.sshCommand`, `docker run`, `kubectl exec --`). D4/D6/D7 corregidos.
 - **E8-S3:** QA cierra con defectos menores (timestamps adelantables por la app, tope del cuerpo de Prometheus, redirects, 500 por largo de descripción). El coder los corrige junto con el merge de main.
+
+### 2026-10-06 (router mergeado)
+- **Mergeadas** E1-S5, E2-S1 y E2-S2 (outbox, router y coalescing), tras 2 rondas de QA. Main: 316 tests, las 5 recetas y el demo en verde. Riesgo 3a (la app puede declarar un consumo falso) aceptado en ADR-0020, con el reconciliador como deuda.
+- **Lanzado:** E2-S4 (prioridad y bulkheads) + reconciliador del router (ADR-0031, L-190+, migraciones 2026100721xxxx).
+- **En curso:** E10-S1 (correcciones), Slack (correcciones), E3-S5/E3-S3, E4-S3, E6-S1 (C1–C5) y E8-S3 (merge con main y defectos menores).

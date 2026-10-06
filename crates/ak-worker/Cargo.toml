@@ -21,6 +21,7 @@ ak-context = { workspace = true }
 ak-domain = { workspace = true }
 ak-drivers = { workspace = true }
 ak-ledger = { workspace = true }
+ak-rules = { workspace = true }
 ak-scheduler = { workspace = true }
 ak-store = { workspace = true }
 ak-supervisor = { workspace = true }

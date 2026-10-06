@@ -266,9 +266,6 @@ fn render_event(event: &EventInput) -> String {
         "seq {} · {} ({}, {})",
         event.seq, event.kind, event.source, event.occurred_at
     );
-    if event.subject.as_object().is_some_and(|o| !o.is_empty()) {
-        text.push_str(&format!("\nsubject: {}", event.subject));
-    }
-    text.push_str(&format!("\npayload: {}", event.payload));
+    text.push_str(&format!("\nresumen: {}", event.summary));
     text
 }

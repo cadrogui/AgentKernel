@@ -355,7 +355,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: se protegieron las transiciones (UPDATE) y no el estado inicial (INSERT); un registro nuevo con historia fabricada equivale a una transición prohibida.
 - Regla: toda guarda de estado tiene dos caras: BEFORE UPDATE (aristas y contadores monótonos) y BEFORE INSERT (estado inicial y contadores en cero). Los tests de privilegios prueban INSERT, UPDATE, DELETE, TRUNCATE y `ON CONFLICT`.
 - Trigger: crear o revisar un trigger o grant que proteja una máquina de estados.
-- Aplicaciones: 2 (E9-S1: `api_keys` con un trigger BEFORE INSERT OR UPDATE —nace vigente, solo se revoca y no vuelve— y tests como la app de INSERT, `ON CONFLICT`, UPDATE, DELETE, TRUNCATE y DISABLE TRIGGER)
+- Aplicaciones: 3 (E9-S1: `api_keys` con un trigger BEFORE INSERT OR UPDATE —nace vigente, solo se revoca y no vuelve— y tests como la app de INSERT, `ON CONFLICT`, UPDATE, DELETE, TRUNCATE y DISABLE TRIGGER. E8-S3: `objectives_guard` y `key_results_guard` BEFORE INSERT OR UPDATE —nacen sin historia, definición inmutable, terminal congelado— más el trigger BEFORE INSERT de `issues.objective_id`; tests en `crates/store/tests/objectives.rs`, también como dueño para el INSERT)
 
 ### L-068 · Un contador que se reinicia cuando llega un evento se rompe con la latencia de los webhooks · 2026-10-06 · estado: ACTIVA
 - Síntoma: el tope de reentradas por eco se reiniciaba si el evento llegaba con el issue fuera de una corrida; con un eco tardío, el bucle siguió 50 vueltas.
@@ -421,6 +421,62 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: mergear la última rama en curso, o redactar un resumen "esperando al usuario".
 - Aplicaciones: 1
 
+### L-090 · `LEAST`/`GREATEST` ignoran NULL: un NULL que significa "ya" se pierde · 2026-10-07 · estado: ACTIVA
+- Síntoma: riesgo detectado antes de fallar en E2-S2: `not_before = LEAST(not_before, received_at + ventana)` sobre un job con `not_before` NULL (sale ya) devolvía la fecha futura: un evento con ventana retrasaba un job que debía salir de inmediato.
+- Causa raíz: en Postgres `LEAST`/`GREATEST` descartan los NULL; en `jobs.not_before`, NULL no es "desconocido" sino "sin espera".
+- Regla: cuando NULL tiene significado de dominio ("ya", "sin tope"), escribir el caso explícito con `CASE WHEN col IS NULL THEN NULL ...` y cubrirlo con un test; no confiar en `LEAST`/`GREATEST`/`min` para combinar con NULL.
+- Trigger: `LEAST`, `GREATEST`, `min`, `max` o `COALESCE` sobre una columna nullable con semántica propia.
+- Aplicaciones: 1
+
+### L-091 · Una mutación que no rompe nada puede delatar una barrera redundante, no un test flojo · 2026-10-07 · estado: ACTIVA
+- Síntoma: al quitar de `issues::has_pending_work` la condición sobre `issue_events`, el test del evento tardío siguió en verde: otra rama (el job en espera creado por el scheduler) también lo cubría.
+- Causa raíz: la condición tiene varias ramas que protegen escenarios distintos (issue `leased` frente a `verifying`); el test ejercitaba solo uno.
+- Regla: por cada rama de una condición de seguridad, un test que la necesite sola (aquí: evento tardío con el issue en `verifying`, sin job en espera) y una mutación por rama en `mutate.py` del scratchpad o equivalente. Si una rama no tiene escenario propio, sobra.
+- Trigger: una condición con `OR` en una guarda, un `has_pending`/`is_actionable` o cualquier barrera con más de un camino.
+- Aplicaciones: 1
+
+### L-092 · Postgres valida los literales antes que los permisos · 2026-10-07 · estado: ACTIVA
+- Síntoma: un test de privilegios esperaba 42501 para `ON CONFLICT DO UPDATE SET summary = '{{}}'` y recibió 22P02 (JSON inválido): el `format!` duplicó las llaves.
+- Causa raíz: el análisis de tipos y literales ocurre antes del chequeo de permisos; un literal mal escrito tapa el error que el test quería ver.
+- Regla: en tests de permisos, cada sentencia tiene que ser válida en todo salvo el privilegio (probarla una vez como dueño si hace falta), y el assert compara el SQLSTATE exacto. Cuidado con `format!` y las llaves de JSON.
+- Trigger: tests que esperan 42501 con SQL armado por `format!` o con literales `jsonb`.
+- Aplicaciones: 1
+
+### L-093 · Un lease que no cubre lo llegado con el job en cola fabrica reentradas · 2026-10-07 · estado: ACTIVA
+- Síntoma: al diseñar el coalescing (E2-S2), los eventos que llegaban mientras el job esperaba su ventana subían `last_event_seq` por encima de `handled_seq`; al terminar la corrida (que arrancó después y los vio), la verificación los tomaba como nuevos y reencolaba: una reentrada por cada evento de la ventana.
+- Causa raíz: "atendido" se marcaba al crear el job, no al arrendarlo; con ventanas, entre ambos momentos pasan minutos.
+- Regla: lo que una corrida cubre se fija en el momento en que arranca (lease), no cuando se encola el trabajo. El checkout asigna los eventos pendientes al job y consume los contadores en la misma transacción.
+- Trigger: cualquier espera entre crear un job y arrendarlo (ventanas, `not_before`, backoff).
+- Aplicaciones: 1
+
+### L-094 · El scratchpad lo comparten varios agentes: un script de entorno común se pisa · 2026-10-07 · estado: ACTIVA
+- Síntoma: después de un `git merge main`, `ak.sh` del scratchpad (que fijaba worktree, proyecto de compose y puerto) había sido reescrito por el agente de E9-S2: los comandos corrieron en otro worktree (`cargo fmt --all` sobre su árbol, tests contra su base) y `just db-up` volvió a crear su contenedor `ak-e9s2` después de que él lo había bajado. Lo delató el pre-commit, que veía un formato distinto del que "acababa de aplicar".
+- Causa raíz: el scratchpad es por sesión del coordinador, no por agente; nombres genéricos (`ak.sh`, `mutate.py`, `commit-msg.txt`) chocan entre agentes en paralelo.
+- Regla: los scripts de un agente van en un subdirectorio del scratchpad con el nombre de su rama o worktree (`scratchpad/e1s5-a878145a/`), y todo script de entorno empieza con `cd <ruta literal del worktree>`. Antes de un `db-up` o un `down -v`, mirar en `docker ps` qué proyecto se va a tocar.
+- Trigger: agentes en paralelo con el mismo scratchpad; un comando que "no hizo nada" o un contenedor con nombre ajeno.
+- Aplicaciones: 1 (misma lección que L-083 y L-120, registradas en paralelo por otras ramas: ya son 3; candidata a CLAUDE.md, que ya la cita)
+
+### L-095 · Buscar antes de insertar no es una barrera contra duplicados · 2026-10-07 · estado: ACTIVA
+- Síntoma: QA enrutó 20 alertas con la misma huella nueva en paralelo y obtuvo 20 issues activos (3 de 3 veces): cada transacción buscó por huella, no vio nada y creó el suyo.
+- Causa raíz: check-then-act sin barrera en la base (L-048, L-073); el test de idempotencia era por `event_id`, no por huella.
+- Regla: toda unicidad de negocio ("un issue activo por huella") es un índice único (parcial si depende del estado) y el insert usa `ON CONFLICT DO NOTHING` + relectura. Test de concurrencia con barrera de arranque y mutación que quite el índice.
+- Trigger: un `find_*` seguido de `create` sobre una clave que no tiene índice único.
+- Aplicaciones: 1
+
+### L-096 · Una marca de confianza en el payload se puede falsificar · 2026-10-07 · estado: ACTIVA
+- Síntoma: QA silenció una alerta critical agregando `payload.actor = "self"`: el router la anotó en vez de crear el issue.
+- Causa raíz: el router confiaba en un campo que escribe el emisor externo, sin mirar quién podía verificarlo.
+- Regla: una marca que quita trabajo o permisos la escribe solo el componente que verificó la identidad (ingress, en el `subject` canónico) y el consumidor la acepta solo de fuentes que pueden verificarla (lista explícita). Test con la marca falsificada en cada lugar posible.
+- Trigger: cualquier `if evento.dice_que_es_propio { no hacer nada }`.
+- Aplicaciones: 1 (misma lección que L-122, del lado del ingress)
+
+### L-097 · Una regla escrita contra payloads inventados no ve los eventos reales · 2026-10-07 · estado: ACTIVA
+- Síntoma: al mergear el ingress real, las reglas de CI miraban `payload.conclusion = "failure"` y `payload.failed_checks`, y los resúmenes `payload.url`; el ingress produce `failed` (true también para `timed_out`, `action_required`, `startup_failure`), `checks_url`, `html_url` y `output_title`, y los comentarios en un PR llegan como `pr_comment.*`, no `issue_comment.*`.
+- Causa raíz: la tabla y sus tests se escribieron con eventos armados a mano antes de que existiera el normalizador.
+- Regla: las reglas del router se prueban con los snapshots del ingress (`crates/rules/tests/ingress_fixtures.rs` recorre todos) y al menos un test pasa un webhook crudo por `normalize_github` y por el router. Al cambiar el ingress, correr esos tests.
+- Trigger: una regla nueva o un cambio en `crates/ingress/src/*`.
+- Aplicaciones: 1
+
 ### L-100 · Un test que captura logs con `set_default` falla si comparte binario con otros tests · 2026-10-07 · estado: ACTIVA
 - Síntoma: `api_keys_never_reach_the_logs` pasó una vez y falló la siguiente: el log "issue creado por la API" no estaba en la captura, aunque el handler corrió.
 - Causa raíz: `tracing::subscriber::set_default` es por hilo, pero el caché de interés de cada callsite es global. Con otros tests del mismo binario corriendo en paralelo sin ese subscriber, un callsite puede quedar marcado como "nunca" y el evento no llega al subscriber del test.
@@ -440,7 +496,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: se usó `SECURITY DEFINER` para restringir el CÓMO (validaciones, evento) y no el QUIÉN: concederla a la app le da a la app ese poder entero.
 - Regla: toda operación que otorga poder humano (crear credenciales, aprobar, cambiar límites) vive en un rol administrativo distinto, con su propia URL, que la app nunca tiene. Antes de conceder una función privilegiada a la app, preguntarse qué puede hacer un agente comprometido con ella.
 - Trigger: `GRANT EXECUTE … TO agentkernel_app` sobre una función que crea o eleva identidades o permisos.
-- Aplicaciones: 2 (E9-S2: rol `agentkernel_admin` con EXECUTE solo sobre `create_api_key`/`revoke_api_key`, REVOKE a la app, server y worker abortan con la URL en su entorno o si su usuario puede crear keys; tests como la app (42501) y como admin (funciona, y nada más), ADR-0024)
+- Aplicaciones: 3 (E9-S2: rol `agentkernel_admin` con EXECUTE solo sobre `create_api_key`/`revoke_api_key`, REVOKE a la app, server y worker abortan con la URL en su entorno o si su usuario puede crear keys; tests como la app (42501) y como admin (funciona, y nada más), ADR-0024; E8-S3: `create_objective`, `add_key_result` y `close_objective` sin GRANT a la app, solo al rol `agentkernel_operator`; test como la app verifica el 42501)
 
 ### L-130 · `nest("/v1")` no cubre `/v1/` y el 404 de afuera saltea la auth · 2026-10-07 · estado: ACTIVA
 - Síntoma: QA de E9-S1: `GET /v1/` sin auth daba 404 en vez de 401 (L-005). El primer arreglo, `route_service("/v1/", v1.clone())`, compiló pero hizo panic al armar el router: axum 0.8 no acepta un `Router` en `route_service`.
@@ -461,7 +517,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: en 0.13 la serialización de query string es la feature `query` (antes venía por defecto).
 - Regla: con `default-features = false`, declarar explícitamente `json` y `query`; sin TLS mientras la API sea local (agregar rustls en el entorno que exija https).
 - Trigger: agregar reqwest 0.13 o un "no method named …" en su `RequestBuilder`.
-- Aplicaciones: 1
+- Aplicaciones: 2 (E8-S3: el cliente de Prometheus del tracker; lo había anotado aparte como L-152, retirado por duplicado)
 
 ### L-133 · Lo que la app puede leer no prueba identidad · 2026-10-07 · estado: ACTIVA
 - Síntoma: QA de E9-S2: la app podía llamar a `reopen_issue(issue, 'ana', key_id_de_ana)` sin conocer el secreto de Ana (tiene SELECT sobre `api_keys`) y el evento quedaba idéntico al legítimo; la firma de dos argumentos aceptaba cualquier humano.
@@ -587,4 +643,24 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: se trató texto que es código hostil como si fuera inerte y se lo pasó por una shell; el delimitador del here-doc aparecía dentro del propio contenido.
 - Regla: los comandos peligrosos (casos de riesgo, payloads de ataque) se escriben con la herramienta Write y solo se clasifican como texto. Si un ataque tiene que ejecutarse, va en un contenedor desechable sin red, sin `~` montado y sin credenciales. Nunca se los pasa por `bash`/`sh` en el host, ni con here-doc, ni con `echo`, ni con `eval`.
 - Trigger: cualquier archivo, test o comando que contenga `rm -rf`, `aws iam`, `DROP`, `| sh`, `curl … | bash` u otros patrones R3.
+
+### L-150 · Filas creadas en la misma transacción comparten `now()` · 2026-10-07 · estado: ACTIVA
+- Síntoma: el test de la API de objetivos falló una vez de cada tantas: `key_results[0]` era a veces el segundo KR del pedido.
+- Causa raíz: los KR se insertan en una transacción y `created_at DEFAULT now()` vale lo mismo para todos (`now()` es el inicio de la transacción); el desempate por `id` aleatorio hace el orden azaroso.
+- Regla: si el orden de alta importa, una columna `GENERATED ALWAYS AS IDENTITY` (`key_results.position`) y `ORDER BY` por ella; nunca por `created_at` con filas de una misma transacción. Un test que lee "el primero" de una lista creada en lote tiene que fijar el orden.
+- Trigger: `ORDER BY created_at` sobre filas que se crean juntas, o un test que indexa `[0]` en una lista creada en la misma transacción.
+- Aplicaciones: 1
+
+### L-151 · La guarda del worktree rechaza un heredoc de python con mucho texto · 2026-10-07 · estado: ACTIVA
+- Síntoma: un `cd <ruta> && python3 - <<'EOF' ... EOF` largo (con `|`, `<`, `>` dentro de strings de Rust) fue rechazado por "demasiado complejo para verificar".
+- Causa raíz: la guarda analiza el comando completo; los operadores de shell dentro del heredoc la confunden aunque estén entre comillas.
+- Regla: para ediciones con mucho texto, escribir el script y los fragmentos en el scratchpad (Write) y correr `python3 <script>` con un `os.chdir` a la ruta literal adentro; los heredocs, solo para parches cortos sin operadores de shell.
+- Trigger: un parche mecánico que contiene `|`, `<`, `>` o `&&` dentro del texto que se inserta.
+- Aplicaciones: 1
+
+### L-153 · Un reloj simulado en el futuro choca con una guarda de "no al futuro" · 2026-10-07 · estado: ACTIVA
+- Síntoma: al acotar `last_progress_at` y `measured_at` a `now()` + 5 s (QA D1 de E8-S3), el test de estancamiento por días dejó de servir: avanzaba un `ManualClock` 6 y 7 días y escribía esas fechas.
+- Causa raíz: simular el paso del tiempo moviendo el "ahora" hacia adelante es justo lo que la guarda prohíbe; el reloj simulado y la base no comparten la misma hora.
+- Regla: cuando la base acota fechas al presente, simular el tiempo envejeciendo los datos (el dueño mueve las fechas al pasado con la guarda apagada en la transacción del test), no adelantando el reloj de la aplicación.
+- Trigger: un test con `Clock::Manual` adelantado contra una tabla con guarda de fechas futuras.
 - Aplicaciones: 1

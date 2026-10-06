@@ -14,8 +14,11 @@ chrono = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }
 thiserror = { workspace = true }
+# Relay y loop de consumidores del bus (E1-S5): espera entre pasadas y apagado.
+tokio = { workspace = true, features = ["time"] }
+tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time"] }
 uuid = { workspace = true, features = ["v4"] }

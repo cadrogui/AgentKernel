@@ -14,14 +14,13 @@ fn role() -> RoleContext {
     RoleContext::parse("name = \"dev\"\ntools = [\"Bash\"]\n", "test").unwrap()
 }
 
-fn event(seq: i64, payload: serde_json::Value) -> EventInput {
+fn event(seq: i64, summary: serde_json::Value) -> EventInput {
     EventInput {
         seq,
         kind: "issue_comment.created".into(),
         source: "github".into(),
         occurred_at: "2026-10-07T10:00:00+00:00".into(),
-        subject: serde_json::json!({}),
-        payload,
+        summary,
     }
 }
 
