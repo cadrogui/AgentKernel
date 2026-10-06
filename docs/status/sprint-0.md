@@ -207,3 +207,14 @@ Ordenadas por urgencia. "P" = pregunta que necesita decisión humana; "R" = ries
   - D6: clasificación de límites.
 - **No verificables sin el modelo real:** prefijo del primer turno ≤ 15k tokens; que `--setting-sources=` vacío funcione en 2.1.285. Se verifican en la primera corrida real.
 - **Riesgo:** Claude Haiku 4.5 se retira "not sooner than 2026-10-15". La CLI lo usa en llamadas auxiliares y está en la tabla de precios. Revisar antes de esa fecha.
+
+### 2026-10-06 (ledger/drivers mergeado; store en tercera ronda)
+- **Mergeado a main:** E5-S1, E4-S1, E4-S2 y E4-S5 (ledger y drivers), aprobados por QA después de dos rondas. Main en verde: lint, lint-arch, selftest y 112 tests.
+- **Riesgos que quedan:**
+  - un nieto que escapa del grupo de procesos (`setpgrp`) sobrevive al timeout y lo tiene que cubrir el sandbox (E3-S1);
+  - en el contenedor, el login de la suscripción tendrá que llegar por `CLAUDE_CODE_OAUTH_TOKEN` o por el archivo de credenciales;
+  - la migración del ledger se renombró a `20261006130000`, así que una base local que ya había aplicado `20261006120000` necesita `down -v`.
+- **Store/scheduler, tercera ronda (devuelto):**
+  - un eco que llega tarde reinicia el contador de reentradas y el bucle no termina (bloquea el cierre);
+  - la app puede bajar sus propios topes, así que hacen falta grants por columna;
+  - se le suma la integración con el ledger: FK `run_id` y GRANT de solo SELECT/INSERT.
