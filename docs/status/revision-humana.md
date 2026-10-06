@@ -8,6 +8,7 @@ Lista viva de lo que necesita una decisión o revisión de Mikel. La mantiene el
 
 | # | Qué | Por qué urge | Recomendación |
 |---|---|---|---|
+| H0 | **Incidente del 2026-10-06: un agente de QA ejecutó casos de ataque en tu Mac** | Un here-doc se cerró antes de tiempo y corrieron unas 750 invocaciones de `aws iam delete-user` y un `curl … \| sh` contra un dominio que no resuelve. Todas fallaron: el perfil AWS por defecto no tiene claves y no hay variables `AWS_*`. El coordinador verificó que `~` está intacto, que `core.sshCommand` no está definido y que no quedaron procesos | Revisar si `~/.aws/credentials` tiene perfiles con nombre con permisos de IAM y, si te deja más tranquilo, mirar CloudTrail por `DeleteUser` del 2026-10-06 (no debería haber nada: la CLI no llegó a autenticarse). Regla nueva en CLAUDE.md (L-078) |
 | H1 | **E0-S5 · baseline con Paperclip + RTK** | La corrida tenía que arrancar el 2026-10-08 para cerrar S0. Sin baseline no hay gate del MVP | Elegir y sanitizar 20–30 issues, montar Paperclip, correr una semana. Definiciones ya aprobadas en `docs/evals/README.md` |
 | H2 | **Retiro de Claude Haiku 4.5** (anunciado para no antes del 2026-10-15) | La CLI lo usa para llamadas auxiliares y está en `policies/prices.toml` | Revisar en la primera corrida real qué modelo auxiliar usa la CLI; actualizar precios y versión |
 
