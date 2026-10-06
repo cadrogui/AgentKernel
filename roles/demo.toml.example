@@ -23,6 +23,25 @@ run_timeout_secs = 900
 # este. Sin ninguno de los dos, pasa solo una corrida `completed`.
 verify_command = "test -n \"$(ls -A)\""
 
+# Contexto del rol (E10-S1, ADR-0025). PENDIENTE DE REVISIÓN HUMANA: formato nuevo.
+# Todo es opcional. El charter va en L0, que es idéntica byte a byte para todos
+# los agentes del rol (invariante 4): nada de fechas, ids, nombres de proyecto ni
+# otros datos que cambien entre corridas.
+[context]
+charter = """
+Mantenés el repositorio de la corrida en buen estado: cambios chicos, con tests
+cuando el proyecto los tiene, y un resumen claro de lo que cambiaste.
+"""
+
+# Presupuestos de tokens por capa, estimados sin llamar a ningún modelo
+# (heurística de ADR-0025). l0 + l1 no puede pasar de 15000. Si una capa no
+# alcanza, sus secciones se recortan u omiten por prioridad y queda registrado
+# en `context.json` del spool y en los logs. Los valores son los por defecto.
+[context.budgets]
+l0 = 4000
+l1 = 11000
+l2 = 24000
+
 # Perfiles arnés × proveedor (ADR-0006). El esqueleto usa solo el primero.
 # La suscripción solo va con la CLI y solo para el tenant interno.
 [[profiles]]

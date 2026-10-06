@@ -15,14 +15,18 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ak_context::{
+    BreakpointPolicy, CompiledPrompt, ContextCompiler, ContextError, EventInput, Layer, PinnedL0,
+    ProjectContext, RoleContext, WakeContext,
+};
 use ak_domain::{
-    CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, IssueId, IssueState,
-    RawRef, RunId, Subject, TenantId,
+    CacheTtl, CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, IssueId,
+    IssueState, RawRef, RunId, Subject, TenantId,
 };
 use ak_drivers::{
-    CancelFlag, ExecutionPort, FactoryConfig, FactoryError, FailureKind, HealthError,
-    LedgerContext, Profile, ProfileFactory, Role, RoleDirective, RunOutcome, RunRequest, RunResult,
-    RunUsage, SandboxEnv, ledger_drafts, usage_from_stream,
+    CacheBreakpoints, CancelFlag, ExecutionPort, FactoryConfig, FactoryError, FailureKind,
+    HealthError, LedgerContext, Profile, ProfileFactory, PromptLayer, Role, RoleDirective,
+    RunOutcome, RunRequest, RunResult, RunUsage, SandboxEnv, ledger_drafts, usage_from_stream,
 };
 use ak_ledger::{EntryDraft, LedgerError, LedgerRepository, PriceTable, PriceVersion, price};
 use ak_scheduler::{
@@ -30,7 +34,7 @@ use ak_scheduler::{
     SchedulerError, WorkerId,
 };
 use ak_store::runs::RecoveryCandidate;
-use ak_store::{PgPool, StoreError, events, issues, runs};
+use ak_store::{PgPool, StoreError, events, issues, jobs, runs};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
@@ -47,6 +51,8 @@ fn run_profile(profile: &Profile, request: &RunRequest) -> RunResult {
 }
 
 const RECOVERY_BATCH: i64 = 100;
+/// Tope de eventos cubiertos que se leen para L2 (los más recientes).
+const COVERED_EVENTS_LIMIT: i64 = 50;
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerError {
@@ -60,6 +66,8 @@ pub enum WorkerError {
     Role(#[from] FactoryError),
     #[error(transparent)]
     Health(#[from] HealthError),
+    #[error(transparent)]
+    Context(#[from] ContextError),
     #[error(transparent)]
     Scheduler(#[from] SchedulerError),
     #[error(transparent)]
@@ -121,6 +129,9 @@ pub struct Worker {
     prices: PriceTable,
     worker_id: WorkerId,
     roles: BTreeMap<String, Arc<Role>>,
+    /// Entrada de L0 y L0 fijada por rol (E10-S1): se compila una vez al cargar el rol.
+    contexts: BTreeMap<String, (RoleContext, PinnedL0)>,
+    compiler: ContextCompiler,
     /// Roles en pausa por cuota (en memoria, ADR-0018): `resets_at` en segundos epoch, o
     /// `None` si el proveedor no informó reinicio (pausa hasta reiniciar el worker).
     paused: BTreeMap<String, Option<i64>>,
@@ -162,9 +173,20 @@ impl Worker {
             probe_env,
             allowed_env: config.allowed_env.clone(),
         });
+        let compiler = ContextCompiler::standard();
         let mut roles = BTreeMap::new();
+        let mut contexts = BTreeMap::new();
         for path in role_files(&config.roles_dir)? {
             let role = factory.load_role_file(&path)?;
+            let context = RoleContext::load_file(&path)?;
+            let pinned = compiler.pin_l0(&context);
+            tracing::info!(
+                role = %role.name,
+                l0_hash = %pinned.hash,
+                l0_tokens = pinned.layer.tokens,
+                "L0 del rol compilada"
+            );
+            contexts.insert(role.name.clone(), (context, pinned));
             if role.profiles.len() > 1 {
                 tracing::warn!(
                     role = %role.name,
@@ -194,6 +216,8 @@ impl Worker {
             scheduler,
             prices,
             roles,
+            contexts,
+            compiler,
             paused: BTreeMap::new(),
             cap_logged_since: None,
             driver: run_profile,
@@ -460,6 +484,11 @@ impl Worker {
                     id: lease.issue_id.as_uuid(),
                 })?
         };
+        let prompt = self.compile_context(&lease, &issue).await?;
+        if let Ok(prompt) = &prompt {
+            let mut conn = self.pool.acquire().await?;
+            runs::set_l0_hash(&mut conn, lease.run_id, prompt.l0_hash.as_str()).await?;
+        }
         let verify_command = self
             .issue_verify_command(&issue)
             .await?
@@ -482,7 +511,10 @@ impl Worker {
             cancel.clone(),
         ));
         let mut driver_panicked = false;
-        let mut result = match self.prepare_request(&role, &lease, &issue, &paths, cancel.clone()) {
+        let prepared = prompt.map_err(WorkerError::from).and_then(|prompt| {
+            self.prepare_request(&role, &lease, &prompt, &paths, cancel.clone())
+        });
+        let mut result = match prepared {
             Ok(request) => {
                 let runner = Arc::clone(&role);
                 let driver = self.driver;
@@ -654,12 +686,108 @@ impl Worker {
         env
     }
 
-    /// Directorio de trabajo nuevo con `HOME` y spool propios.
+    /// Entradas de L1 y L2 de la corrida y compilación de las tres capas. Un error de contexto
+    /// (deriva de L0) no corta la vuelta: la corrida falla al prepararse.
+    async fn compile_context(
+        &self,
+        lease: &Lease,
+        issue: &issues::IssueRecord,
+    ) -> Result<Result<CompiledPrompt, ContextError>, WorkerError> {
+        let (role, pinned) = self
+            .contexts
+            .get(&lease.role)
+            .expect("cada rol cargado tiene su contexto");
+        let mut conn = self.pool.acquire().await?;
+        let job = jobs::get(&mut conn, lease.job_id)
+            .await?
+            .ok_or(StoreError::NotFound {
+                entity: "job",
+                id: lease.job_id.as_uuid(),
+            })?;
+        let origin = match issue.created_from_event {
+            Some(id) => events::get(&mut conn, id).await?,
+            None => None,
+        };
+        // Eventos que cubre el job: los nuevos desde lo ya atendido, del mismo issue
+        // (`correlation_id`), sin el de origen (ya es la tarea) ni los propios del worker.
+        let covered = match job.trigger_seq {
+            Some(up_to) => {
+                events::correlated_in_range(
+                    &mut conn,
+                    issue.tenant_id,
+                    issue.correlation_id,
+                    job.handled_seq_before,
+                    up_to,
+                    COVERED_EVENTS_LIMIT,
+                )
+                .await?
+            }
+            None => Vec::new(),
+        };
+        let events = covered
+            .into_iter()
+            .filter(|e| Some(e.event.id) != issue.created_from_event)
+            .filter(|e| {
+                let kind = e.event.kind.as_str();
+                !(kind.starts_with("role.") || kind.starts_with("worker."))
+            })
+            .map(|e| EventInput {
+                seq: e.seq,
+                kind: e.event.kind.as_str().to_owned(),
+                source: serde_json::to_value(e.event.source)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default(),
+                occurred_at: e.event.occurred_at.to_rfc3339(),
+                subject: serde_json::to_value(&e.event.subject).unwrap_or_default(),
+                payload: e.event.payload,
+            })
+            .collect();
+        // Proyecto: el `subject` del evento de origen. Sin fuente de briefs todavía (ADR-0025).
+        let subject = origin.map(|o| o.event.subject).unwrap_or_default();
+        let project = ProjectContext {
+            repo: subject.repo,
+            service: subject.service,
+            env: subject.env,
+            brief: None,
+        };
+        let wake = WakeContext {
+            title: issue.title.clone(),
+            body: issue.body.clone(),
+            attempts: u32::try_from(issue.attempts).unwrap_or(0),
+            max_attempts: u32::try_from(issue.max_attempts).unwrap_or(0),
+            requeue_reason: job.requeue_reason.map(requeue_text),
+            handoff: None,
+            events,
+        };
+        let compiled = self.compiler.compile(role, pinned, &project, &wake);
+        match &compiled {
+            Ok(prompt) => {
+                for (layer, section) in prompt.cut() {
+                    tracing::warn!(
+                        run_id = %lease.run_id,
+                        layer = ?layer,
+                        section = %section.id,
+                        status = ?section.status,
+                        "sección recortada u omitida por presupuesto de contexto"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo compilar el contexto");
+            }
+        }
+        Ok(compiled)
+    }
+
+    /// Directorio de trabajo nuevo con `HOME` y spool propios. L0+L1 van como system prompt
+    /// (`l0_l1.txt`) y L2 por stdin (copia en `l2.txt`); `context.json` es el reporte de la
+    /// compilación (ids y tokens, sin contenido).
     fn prepare_request(
         &self,
         role: &Role,
         lease: &Lease,
-        issue: &issues::IssueRecord,
+        prompt: &CompiledPrompt,
         paths: &RunPaths,
         cancel: CancelFlag,
     ) -> Result<RunRequest, WorkerError> {
@@ -669,9 +797,18 @@ impl Worker {
         };
         // `cwd` nuevo (falla si existe), `.home` y spool 0700 fuera del `cwd`.
         paths.create().map_err(|e| io(&paths.workdir, e))?;
+        let rendered = prompt.render(&ProfileBreakpoints(
+            first_profile(role).capabilities().cache_breakpoints(),
+        ));
         let system_prompt_file = paths.spool.join("l0_l1.txt");
-        std::fs::write(&system_prompt_file, l0_prompt(role))
+        std::fs::write(&system_prompt_file, rendered.system_prompt())
             .map_err(|e| io(&system_prompt_file, e))?;
+        let task = rendered.wake_message();
+        let l2_file = paths.spool.join("l2.txt");
+        std::fs::write(&l2_file, &task).map_err(|e| io(&l2_file, e))?;
+        let report_file = paths.spool.join("context.json");
+        std::fs::write(&report_file, prompt.report_json().to_string())
+            .map_err(|e| io(&report_file, e))?;
         // Sin hooks todavía: RTK y el PEP llegan con el sandbox (E3).
         let settings_file = paths.spool.join("settings.json");
         std::fs::write(&settings_file, "{}\n").map_err(|e| io(&settings_file, e))?;
@@ -682,7 +819,7 @@ impl Worker {
             append_system_prompt_file: None,
             settings_file,
             mcp_config: None,
-            task: format!("{}\n\n{}", issue.title, issue.body),
+            task,
             resume_session: None,
             env: self.run_env(paths),
             timeout: role.run_timeout.unwrap_or(self.config.default_run_timeout),
@@ -831,18 +968,28 @@ pub fn job_outcome_for(outcome: &RunOutcome) -> JobOutcome {
     }
 }
 
-/// L0 del rol: solo datos del rol, nada de la corrida (invariante 4, idéntico byte a byte).
-/// Provisional hasta el compilador de contexto (E10).
-pub fn l0_prompt(role: &Role) -> String {
-    let tools = first_profile(role).spec().tools.join(", ");
-    format!(
-        "Sos un agente autónomo del rol `{name}` de AgentKernel.\n\
-         Trabajás solo dentro del directorio actual, que es propio de esta corrida.\n\
-         Herramientas disponibles: {tools}.\n\
-         La tarea llega por la entrada estándar. Cumplila sin pedir confirmación y terminá con \
-         un resumen breve de lo que hiciste.\n",
-        name = role.name,
-    )
+/// Breakpoints de cache del perfil (ADR-0006) como política del compilador de contexto. La CLI
+/// devuelve el Null Object: prefijo plano, sin marcas.
+struct ProfileBreakpoints(&'static dyn CacheBreakpoints);
+
+impl BreakpointPolicy for ProfileBreakpoints {
+    fn breakpoint(&self, layer: Layer) -> Option<CacheTtl> {
+        self.0.breakpoint(match layer {
+            Layer::L0 => PromptLayer::L0,
+            Layer::L1 => PromptLayer::L1,
+            Layer::L2 => PromptLayer::L2,
+        })
+    }
+}
+
+fn requeue_text(reason: issues::RequeueReason) -> String {
+    match reason {
+        issues::RequeueReason::ApprovalGranted => "aprobación concedida",
+        issues::RequeueReason::RecoverableFailure => "falla recuperable del intento anterior",
+        issues::RequeueReason::Reset => "reinicio del issue",
+        issues::RequeueReason::Reopen => "reapertura por un humano",
+    }
+    .to_owned()
 }
 
 fn first_profile(role: &Role) -> &Profile {

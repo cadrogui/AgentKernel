@@ -9,6 +9,9 @@ cd "$ROOT"
 
 # `api` (E9-S1, ADR-0021) es el puerto primario del plano de control: también sin LLM.
 CONTROL_PLANE=(domain store ingress rules scheduler policy broker ledger api)
+# `context` (E10-S1, ADR-0025) es del plano de ejecución, pero arma prompts sin llamar modelos:
+# la misma guarda le prohíbe endpoints, `ak-drivers`, `ak-gateway` y clientes de LLM.
+PROMPT_ONLY=(context)
 FORBIDDEN_STRINGS=(api.anthropic.com api.openai.com bedrock-runtime /v1/messages)
 # Crates internos que hablan con modelos más un patrón para clientes externos de LLM.
 FORBIDDEN_INTERNAL_CRATES=(ak-drivers ak-gateway)
@@ -21,7 +24,7 @@ report() {
     failures=$((failures + 1))
 }
 
-for crate in "${CONTROL_PLANE[@]}"; do
+for crate in "${CONTROL_PLANE[@]}" "${PROMPT_ONLY[@]}"; do
     dir="crates/$crate"
     if [[ ! -d "$dir" ]]; then
         report "$crate: falta el directorio $dir"
@@ -69,4 +72,4 @@ if ((failures > 0)); then
     echo "lint-arch: $failures violación(es) del invariante 1 (sin LLM en el plano de control)" >&2
     exit 1
 fi
-echo "lint-arch: OK (${#CONTROL_PLANE[@]} crates del plano de control revisados)"
+echo "lint-arch: OK (${#CONTROL_PLANE[@]} crates del plano de control y ${#PROMPT_ONLY[@]} de armado de prompts revisados)"

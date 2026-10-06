@@ -356,6 +356,7 @@ Máximo 4.000 tokens; se construye en menos de 10 segundos.
 ```text
 vuelta: reap_expired → schedule_actionable → [tope diario] → checkout_for_roles(roles cargados − pausados)
 corrida: start_run → cwd AK_WORKSPACES_DIR/<run_id> (.home aislado) + spool AK_WORKSPACES_DIR/.spool/<run_id> (0700)
+         → contexto (E10-S1): compilar L0/L1/L2, runs.l0_hash, l0_l1.txt + L2 por stdin
          → heartbeat ttl/3 ∥ Profile::run (spawn_blocking, timeout del rol; el arnés escribe pgid y stream.jsonl)
          → ledger_drafts → usage.json → append_run_once con reintentos (siempre) → [Pause → role.paused]
          → finish(JobOutcome) → verificar
@@ -400,6 +401,24 @@ Fuera de v1 hasta sus historias: `objectives`, `key_results` (E8-S3), `policies`
 | L1 | Brief del proyecto (sustituye a CLAUDE.md) | 1 h | proyecto |
 | L2 | Tarea, handoff, subgrafo de código con presupuesto, paquete de incidente | sin cache | wake |
 | Bajo demanda | Cuerpos de skills, memoria, archivos, tools diferidas | — | — |
+
+Implementación (E10-S1, ADR-0025): `crates/context` (`ak-context`) arma texto y hashes y nunca llama a un modelo (`lint-arch` lo revisa como `PROMPT_ONLY`).
+
+```text
+proveedores (en orden de render; prioridad entre paréntesis, más alta = se conserva primero)
+  L0  RoleIdentity: identity(255) rules(240) · RoleTools: tools(230) · RoleCharter: charter(200, recortable)
+      entrada: solo RoleContext (name, tools, [context].charter, [context.budgets])
+  L1  ProjectIdentity: project(200) · ProjectBrief: brief(100, recortable)
+  L2  IssueTask: task(255, recortable) attempt(210) · PreviousHandoff: handoff(150) · CoveredEvents: event:<seq>(120 el último, −1 por antigüedad, mín. 20)
+presupuesto por capa ([context.budgets], por defecto l0 4000 · l1 11000 · l2 24000; l0+l1 ≤ 15000)
+  por prioridad: entra entera → si es recortable, se corta al resto (+ marca) → si no, se omite; todo queda en el reporte
+tokens: HeuristicEstimator = ceil(bytes ASCII / 3) + caracteres no ASCII (determinista, subaditivo; margen en ADR-0025)
+L0: pin_l0 al cargar el rol → l0_hash = sha256(bytes de L0); cada compilación se verifica contra ese hash (L0Drift si difiere)
+render: NoBreakpoints (plano) | PrefixBreakpoints(ttl) (marca al final de L0 y L1); mismo texto y orden
+worker: runs.l0_hash (escritura única) · spool l0_l1.txt = L0 + "\n\n" + L1 · L2 por stdin (copia l2.txt) · context.json (ids y tokens)
+```
+
+L1 sale del `subject` del evento de origen (sin briefs todavía) y L2 de título y cuerpo del issue, el intento y los eventos con el mismo `correlation_id` y `seq` en `(handled_seq_before, trigger_seq]` del job, como máximo 50 (sin el de origen ni `role.*`/`worker.*`).
 
 ### 9.2 TTL y agrupación
 
@@ -510,4 +529,4 @@ Un contenedor por corrida desde la imagen base (`infra/sandbox/`), con límites 
 
 ## 14. Decisiones
 
-Ver `docs/adr/`. Las que condicionan todo lo anterior: ADR-0001 (lenguajes), ADR-0003 (cero wakes sin trabajo), ADR-0004 (prefijo propio), ADR-0007 (autonomía salvo R3), ADR-0010 (tokens ponderados). ADR-0018 fija el esqueleto vertical (worker integrado, verificador mínimo, `akctl`) y sus partes provisionales.
+Ver `docs/adr/`. Las que condicionan todo lo anterior: ADR-0001 (lenguajes), ADR-0003 (cero wakes sin trabajo), ADR-0004 (prefijo propio), ADR-0007 (autonomía salvo R3), ADR-0010 (tokens ponderados). ADR-0018 fija el esqueleto vertical (worker integrado, verificador mínimo, `akctl`) y sus partes provisionales. ADR-0025 fija el compilador de contexto por capas (presupuestos, hash de L0, heurística de tokens y render por proveedor).

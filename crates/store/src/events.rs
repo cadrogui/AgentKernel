@@ -93,6 +93,31 @@ pub async fn read_after(
     rows.iter().map(decode).collect()
 }
 
+/// Eventos de un tenant con `correlation_id` y `seq` en `(after_seq, up_to_seq]`, en orden de
+/// `seq`; si hay más de `limit`, los más recientes. Son los eventos que cubre un job (E10-S1, L2
+/// del compilador de contexto).
+pub async fn correlated_in_range(
+    conn: &mut PgConnection,
+    tenant_id: TenantId,
+    correlation_id: CorrelationId,
+    after_seq: i64,
+    up_to_seq: i64,
+    limit: i64,
+) -> Result<Vec<StoredEvent>, StoreError> {
+    let rows = sqlx::query(&format!(
+        "SELECT * FROM ({SELECT_EVENT} WHERE tenant_id = $1 AND correlation_id = $2
+            AND seq > $3 AND seq <= $4 ORDER BY seq DESC LIMIT $5) e ORDER BY seq"
+    ))
+    .bind(tenant_id.as_uuid())
+    .bind(correlation_id.as_uuid())
+    .bind(after_seq)
+    .bind(up_to_seq)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(decode).collect()
+}
+
 pub async fn get(conn: &mut PgConnection, id: EventId) -> Result<Option<StoredEvent>, StoreError> {
     let row = sqlx::query(&format!("{SELECT_EVENT} WHERE id = $1"))
         .bind(id.as_uuid())

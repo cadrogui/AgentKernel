@@ -27,7 +27,7 @@ La idea en una línea: un sistema operativo con compilador JIT. El LLM es el int
 
 E0-S1, E0-S2, E0-S3 y E0-S6 hechas (2026-10-06): workspace, CI, `lint-arch` y CODEOWNERS; Postgres 16 (`infra/docker-compose.yml`, `migrations/`, `just dev`, `just migrate`, `/health`); dominio y máquinas de estado en `ak-domain`; imagen del sandbox (`just sandbox-build`, `just sandbox-verify`; requiere Docker y gitleaks). Repo git local, sin remoto.
 
-E9-S1: API HTTP v1 con OpenAPI y API keys (ver abajo). E1-S1, E2-S3 y E2-S5: event log append-only con idempotencia y repositorios de issues, jobs y runs en `ak-store`; cola con leases, heartbeat, reaper y planificación por `issue_is_actionable` en `ak-scheduler`.
+E9-S1: API HTTP v1 con OpenAPI y API keys (ver abajo). E10-S1: compilador de contexto por capas (ver abajo). E1-S1, E2-S3 y E2-S5: event log append-only con idempotencia y repositorios de issues, jobs y runs en `ak-store`; cola con leases, heartbeat, reaper y planificación por `issue_is_actionable` en `ak-scheduler`.
 
 Primer uso de un clon (requiere Docker en marcha): `just install-hooks`, luego `just lint`, `just test` y `just lint-arch`. `just dev` levanta Postgres y server, y el worker solo si `AK_CLAUDE_BIN` está definido; `curl localhost:8080/health` responde 200 y `curl localhost:8080/metrics` expone las métricas base (E0-S4, `crates/telemetry`). Para exportar trazas, definir `OTEL_EXPORTER_OTLP_ENDPOINT` apuntando a un collector OTLP/HTTP.
 
@@ -60,6 +60,10 @@ Recursos: `issues` (listar con `state`/`role`, ver, crear, `reopen`), `runs`, `l
 Variables del worker: `AK_CLAUDE_BIN` (obligatoria, sin default), `AK_ROLES_DIR` (obligatoria; carga `*.toml`), `AK_PRICE_VERSION` (obligatoria; `git_sha` de la tabla), `AK_PRICES_FILE` (`policies/prices.toml`), `AK_WORKSPACES_DIR` (temporal del sistema), `AK_MAX_RUNS_PER_DAY` (5), `AK_RUN_TIMEOUT_SECS` (1800, si el rol no fija `run_timeout_secs`), `AK_VERIFY_TIMEOUT_SECS` (300), `AK_LEASE_TTL_SECS` (60), `AK_LEASE_GRACE_SECS` (10), `AK_POLL_INTERVAL_MS` (1000), `AK_LEDGER_RETRIES` (5) y `AK_LEDGER_RETRY_BASE_MS` (500), `AK_AGENT_ENV` (nombres que pasan al agente además de `PATH`), `AK_WORKER_ID` (fijarlo estable: al reiniciar, el worker reconoce y cierra sus corridas huérfanas), `AK_TENANT_ID`. `AK_CLAUDE_BIN` tiene que ser una ruta absoluta y `AK_MAX_RUNS_PER_DAY` va de 0 a 1000.
 
 Cada corrida trabaja en `AK_WORKSPACES_DIR/<run_id>/` con un `HOME` vacío propio (`.home/`); su spool (`pgid`, `stream.jsonl`, `usage.json`) vive aparte, en `AK_WORKSPACES_DIR/.spool/<run_id>/` (0700), y es local a ese host. Si el ledger falla o el worker muere, el asiento se reconstruye desde el spool y los procesos huérfanos se matan al reiniciar (ADR-0018).
+
+## Compilador de contexto (E10-S1, ADR-0025)
+
+`crates/context` (`ak-context`) arma el prompt en tres capas: L0 (rol: identidad, reglas, herramientas, charter), L1 (proyecto) y L2 (tarea, intento, eventos cubiertos). No llama a ningún modelo. L0 depende solo del rol: el worker la compila al cargar cada rol, registra su SHA-256 en `runs.l0_hash` (de escritura única) y rechaza la corrida si una compilación posterior no da los mismos bytes. Cada capa tiene un presupuesto de tokens en `[context.budgets]` del rol (por defecto 4000, 11000 y 24000; `l0 + l1 ≤ 15000`). Los tokens se estiman con una heurística, sin API (margen en el ADR). Lo que no entra se recorta u omite por prioridad. En el spool quedan `l0_l1.txt` (system prompt), `l2.txt` (lo que va por stdin) y `context.json` (tokens y secciones recortadas, sin contenido). Formato del rol: `roles/demo.toml.example`.
 
 ### Correr el worker con la CLI real (no se ejecutó nunca; leer antes)
 

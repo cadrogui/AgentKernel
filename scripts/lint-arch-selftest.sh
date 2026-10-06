@@ -53,6 +53,11 @@ printf '\n[dependencies.ak-gateway]\npath = "../gateway"\n' >> "$TMP/ws/crates/w
 printf '\n[dependencies.ak-worldmodel]\npath = "../worldmodel"\n' >> "$TMP/ws/crates/scheduler/Cargo.toml"
 expect_fail "dependencia transitiva" "scheduler:crates/scheduler/Cargo.toml: depende transitivamente de 'ak-gateway'"
 
+# El compilador de contexto arma prompts pero no llama modelos (ADR-0025).
+fresh_copy
+printf '\n[dependencies.ak-drivers]\npath = "../drivers"\n' >> "$TMP/ws/crates/context/Cargo.toml"
+expect_fail "context depende de drivers" "context:crates/context/Cargo.toml:[0-9]+: depende de 'ak-drivers'"
+
 fresh_copy
 mkdir -p "$TMP/ws/crates/fake-openai/src"
 printf '[package]\nname = "async-openai"\nversion = "0.0.0"\nedition = "2024"\n' > "$TMP/ws/crates/fake-openai/Cargo.toml"

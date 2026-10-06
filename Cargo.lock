@@ -83,6 +83,16 @@ dependencies = [
 [[package]]
 name = "ak-context"
 version = "0.0.0"
+dependencies = [
+ "ak-domain",
+ "hex",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "toml",
+]
 
 [[package]]
 name = "ak-domain"
@@ -231,6 +241,7 @@ name = "ak-worker"
 version = "0.0.0"
 dependencies = [
  "ak-cli",
+ "ak-context",
  "ak-domain",
  "ak-drivers",
  "ak-ledger",

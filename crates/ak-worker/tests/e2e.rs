@@ -8,12 +8,16 @@ mod common;
 use std::time::{Duration, Instant};
 
 use ak_cli::status;
-use ak_domain::IssueState;
+use ak_domain::{
+    CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, IssueId, IssueState,
+    RawRef, RiskClass, Subject, TenantId,
+};
 use ak_ledger::LedgerRepository;
 use ak_scheduler::JobOutcome;
-use ak_store::PgPool;
+use ak_store::{PgPool, events, issues};
 use ak_worker::Verdict;
 use common::{ROLE, USER_HOME, app_pool, count, issue, new_issue, setup, worker};
+use uuid::Uuid;
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn happy_path_create_run_verify_close(pool: PgPool) {
@@ -75,6 +79,8 @@ async fn happy_path_create_run_verify_close(pool: PgPool) {
             "stream.jsonl",
             "usage.json",
             "l0_l1.txt",
+            "l2.txt",
+            "context.json",
             "settings.json",
         ] {
             assert!(spool.join(file).is_file(), "{file}");
@@ -90,9 +96,40 @@ async fn happy_path_create_run_verify_close(pool: PgPool) {
         .unwrap()
     };
     assert_eq!(l0(&reports[0]), l0(&reports[1]));
+    // E10-S1: cada corrida registra `runs.l0_hash`; el mismo rol da el mismo hash, que es el
+    // SHA-256 de los bytes de L0 compilados desde el rol (prefijo exacto del system prompt).
+    let role = ak_context::RoleContext::load_file(&s.roles.path().join("dev.toml")).unwrap();
+    let pinned = ak_context::ContextCompiler::standard().pin_l0(&role);
+    let mut conn = pool.acquire().await.unwrap();
+    for report in &reports {
+        let hash = ak_store::runs::l0_hash(&mut conn, report.run_id)
+            .await
+            .unwrap()
+            .expect("la corrida registró l0_hash");
+        assert_eq!(hash, pinned.hash.as_str());
+        assert!(l0(report).starts_with(pinned.layer.text.as_bytes()));
+        let spool = ak_worker::RunPaths::new(s.workspaces.path(), report.run_id).spool;
+        let context: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(spool.join("context.json")).unwrap())
+                .unwrap();
+        assert_eq!(context["l0_hash"], hash.as_str());
+        assert!(
+            context["l0"]["tokens"].as_u64().unwrap() <= context["l0"]["budget"].as_u64().unwrap()
+        );
+    }
+    // Escritura única: el hash de una corrida no se puede cambiar después.
+    let other = "0".repeat(64);
+    assert!(
+        ak_store::runs::set_l0_hash(&mut conn, reports[0].run_id, &other)
+            .await
+            .is_err()
+    );
+    drop(conn);
     // La tarea viaja por stdin y el agente corre en el directorio de la corrida.
     let stdin = std::fs::read_to_string(s.record.path().join("stdin")).unwrap();
     assert!(stdin.contains("Actualizar el título del README"), "{stdin}");
+    // L2 por stdin: empieza con la tarea compilada.
+    assert!(stdin.starts_with("# Tarea\n\n"), "{stdin}");
     // D3: el agente recibió el `HOME` aislado de su corrida, nunca el del usuario.
     let home = std::fs::read_to_string(s.record.path().join("home")).unwrap();
     let last = &reports[1];
@@ -112,6 +149,123 @@ async fn happy_path_create_run_verify_close(pool: PgPool) {
     assert_eq!(report.runs.len(), 2);
     assert!(report.ledger.weighted_tokens > 0);
     assert_eq!(report.ledger.unpriced_entries, 0);
+}
+
+/// Issue con evento de origen de GitHub sobre `repo` (L1) y, si se pide, un comentario posterior
+/// del mismo issue (`correlation_id`) que el job cubre (L2).
+async fn issue_in_project(pool: &PgPool, repo: &str, comment: Option<&str>) -> IssueId {
+    let app = app_pool(pool).await;
+    let mut tx = app.begin().await.unwrap();
+    let correlation_id = CorrelationId::from_uuid(Uuid::now_v7());
+    let event = |kind: &str, payload: serde_json::Value| {
+        let id = Uuid::now_v7();
+        CanonicalEvent {
+            id: EventId::from_uuid(id),
+            tenant_id: TenantId::INTERNAL,
+            source: EventSource::Github,
+            kind: EventKind::new(kind),
+            dedupe_key: DedupeKey::new(format!("test:{id}")),
+            correlation_id,
+            occurred_at: chrono::DateTime::from_timestamp(1_791_000_000, 0).unwrap(),
+            subject: Subject {
+                repo: Some(repo.to_owned()),
+                ..Subject::default()
+            },
+            payload,
+            raw_ref: RawRef::new(format!("test:{id}")),
+        }
+    };
+    let origin = events::append(
+        &mut tx,
+        &event("issues.opened", serde_json::json!({ "number": 7 })),
+    )
+    .await
+    .unwrap();
+    let issue = issues::create(
+        &mut tx,
+        &issues::NewIssue {
+            tenant_id: TenantId::INTERNAL,
+            objective_id: None,
+            title: format!("Arreglar {repo}"),
+            body: "Actualizar el título del README".into(),
+            priority: 0,
+            risk_class: RiskClass::R1,
+            fingerprint: None,
+            role: ROLE.into(),
+            correlation_id,
+            created_from_event: Some(origin.id()),
+            max_attempts: 3,
+            max_pending_reentries: 3,
+        },
+    )
+    .await
+    .unwrap();
+    if let Some(text) = comment {
+        let seq = events::append(
+            &mut tx,
+            &event(
+                "issue_comment.created",
+                serde_json::json!({ "comment": text }),
+            ),
+        )
+        .await
+        .unwrap()
+        .seq();
+        issues::attach_event(&mut tx, issue.id, seq).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    issue.id
+}
+
+/// E10-S1: dos agentes del mismo rol en proyectos distintos comparten L0 byte a byte (mismo
+/// `runs.l0_hash`); L1 lleva el proyecto y L2 los eventos que cubre el job.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn same_role_in_different_projects_shares_l0_hash(pool: PgPool) {
+    let s = setup("success", None);
+    issue_in_project(&pool, "org/alfa", None).await;
+    issue_in_project(&pool, "org/beta", Some("También el CHANGELOG, por favor")).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+
+    let reports = w.run_until_idle().await.unwrap();
+
+    assert_eq!(reports.len(), 2, "{reports:?}");
+    let spool =
+        |r: &ak_worker::RunReport| ak_worker::RunPaths::new(s.workspaces.path(), r.run_id).spool;
+    let read =
+        |r: &ak_worker::RunReport, f: &str| std::fs::read_to_string(spool(r).join(f)).unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    let mut hashes = Vec::new();
+    for report in &reports {
+        hashes.push(
+            ak_store::runs::l0_hash(&mut conn, report.run_id)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    assert_eq!(hashes[0], hashes[1]);
+    let systems: Vec<String> = reports.iter().map(|r| read(r, "l0_l1.txt")).collect();
+    assert_ne!(systems[0], systems[1], "L1 cambia con el proyecto");
+    let role = ak_context::RoleContext::load_file(&s.roles.path().join("dev.toml")).unwrap();
+    let l0 = ak_context::ContextCompiler::standard()
+        .pin_l0(&role)
+        .layer
+        .text;
+    for system in &systems {
+        assert!(system.starts_with(&l0));
+        assert!(!l0.contains("org/"));
+    }
+    let all_systems = systems.join("\n");
+    assert!(all_systems.contains("Repositorio: org/alfa"));
+    assert!(all_systems.contains("Repositorio: org/beta"));
+    // L2: el comentario cubierto por el job entra; el evento de origen no se repite.
+    let l2: Vec<String> = reports.iter().map(|r| read(r, "l2.txt")).collect();
+    let beta = l2.iter().find(|t| t.contains("Arreglar org/beta")).unwrap();
+    let alfa = l2.iter().find(|t| t.contains("Arreglar org/alfa")).unwrap();
+    assert!(beta.contains("También el CHANGELOG"), "{beta}");
+    assert!(beta.contains("issue_comment.created"));
+    assert!(!beta.contains("issues.opened"));
+    assert!(!alfa.contains("# Eventos nuevos"), "{alfa}");
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]

@@ -1,1 +1,47 @@
 #![forbid(unsafe_code)]
+//! Compilador de contexto por capas (E10-S1, ADR-0025; `docs/ARCHITECTURE.md §9.1`).
+//!
+//! - **L0** (rol): identidad, reglas, herramientas y charter. Su única entrada es
+//!   [`RoleContext`]: idéntica byte a byte para todos los agentes del rol (invariante 4). Se
+//!   compila una vez al cargar el rol ([`ContextCompiler::pin_l0`]) y cada compilación se
+//!   verifica contra ese hash ([`L0Hash`], que el worker registra en `runs.l0_hash`).
+//! - **L1** (proyecto): identidad y brief del proyecto.
+//! - **L2** (wake): tarea, intento, handoff y eventos que cubre el job.
+//!
+//! Cada capa tiene presupuesto (`[context.budgets]` del rol); las secciones compiten por él según
+//! su prioridad declarada y lo que no entra se recorta u omite y queda en el reporte.
+//!
+//! Este crate arma texto y calcula hashes. No construye llamadas al modelo ni las ejecuta, y no
+//! depende de `ak-drivers` (lo verifica `scripts/lint-arch.sh`).
+
+mod compiler;
+mod providers;
+mod render;
+mod role;
+mod section;
+mod tokens;
+
+pub use compiler::{
+    CompiledLayer, CompiledPrompt, ContextCompiler, ContextCompilerBuilder, L0Hash, PinnedL0,
+    SEPARATOR, SectionReport, SectionStatus, TRUNCATION_MARK,
+};
+pub use providers::{
+    CoveredEvents, IssueTask, L0Provider, L1Provider, L2Provider, PreviousHandoff, ProjectBrief,
+    ProjectIdentity, RoleCharter, RoleIdentity, RoleTools,
+};
+pub use render::{BreakpointPolicy, NoBreakpoints, PrefixBreakpoints, PromptBlock, RenderedPrompt};
+pub use role::{LayerBudgets, PREFIX_CEILING_TOKENS, RoleContext};
+pub use section::{EventInput, Layer, ProjectContext, Section, WakeContext};
+pub use tokens::{HeuristicEstimator, TokenEstimator};
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ContextError {
+    #[error("{origin}: rol inválido para el compilador de contexto: {message}")]
+    Role { origin: String, message: String },
+    #[error("L0 del rol {role} cambió: esperado {expected}, compilado {actual} (invariante 4)")]
+    L0Drift {
+        role: String,
+        expected: String,
+        actual: String,
+    },
+}

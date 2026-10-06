@@ -30,7 +30,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: cualquier byte distinto al inicio (timestamp, id de sesión, orden de tools, hash por conversación que inyecta Claude Code en su system prompt) invalida el prefijo compartido.
 - Regla: L0 se construye desde plantillas sin datos variables y se verifica por hash (E10-S1); con el driver CLI, medir el ratio real y no asumirlo.
 - Trigger: ratio de cache < umbral del rol o dos agentes del mismo rol con hashes de L0 distintos.
-- Aplicaciones: 0
+- Aplicaciones: 1 (E10-S1: L0 solo ve `RoleContext`, se fija por hash al cargar el rol y `runs.l0_hash` lo registra; el ratio real con la CLI sigue sin medir, E10-S4)
 
 ### L-003 · El filtro de Terraform de RTK corta el final del plan · 2026-10-05 · estado: ACTIVA
 - Síntoma: el agente no ve el resumen final del plan ni algunos cambios destructivos.
@@ -441,3 +441,18 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: toda operación que otorga poder humano (crear credenciales, aprobar, cambiar límites) vive en un rol administrativo distinto, con su propia URL, que la app nunca tiene. Antes de conceder una función privilegiada a la app, preguntarse qué puede hacer un agente comprometido con ella.
 - Trigger: `GRANT EXECUTE … TO agentkernel_app` sobre una función que crea o eleva identidades o permisos.
 - Aplicaciones: 1
+
+### L-140 · Un empate de prioridad en el presupuesto conservaba los eventos más viejos · 2026-10-07 · estado: ACTIVA
+- Síntoma: en E10-S1, con 30 eventos cubiertos y un L2 chico, el compilador se quedaba con los primeros eventos (los más viejos) y perdía los recientes. El test `events_over_budget_keep_the_task_and_the_latest_event` lo detectó.
+- Causa raíz: todos los eventos menos el último tenían la misma prioridad, y el empate se resuelve por orden de declaración, que es cronológico.
+- Regla: cuando varias secciones de un mismo proveedor compiten por presupuesto, la prioridad tiene que codificar el orden de preferencia (acá, la recencia) y no depender del desempate. Cada vez que se agrega un proveedor de secciones repetidas, un test con presupuesto chico verifica cuáles sobreviven.
+- Trigger: un proveedor que emite N secciones con la misma prioridad.
+- Aplicaciones: 1 (E10-S1: `CoveredEvents`, 120 − antigüedad, mínimo 20)
+
+### L-141 · Un comentario en `Cargo.toml` con el nombre de un crate prohibido engaña el reporte de lint-arch · 2026-10-07 · estado: ACTIVA
+- Síntoma: el selftest de E10-S1 que inyecta `ak-drivers` en `crates/context/Cargo.toml` pasó, pero lint-arch informaba la línea 11: un comentario que decía "nunca depende de `ak-drivers`", no la dependencia inyectada.
+- Causa raíz: `lint-arch.sh` busca la línea con un `grep` del nombre del crate en el manifiesto y se queda con la primera coincidencia, aunque esté en un comentario.
+- Regla: en los `Cargo.toml` que revisa lint-arch, no nombrar crates prohibidos en comentarios ("los drivers", "el gateway"). Al agregar un caso al selftest, comprobar que la línea informada es la inyectada.
+- Trigger: escribir un comentario sobre dependencias prohibidas en un manifiesto de un crate revisado por lint-arch.
+- Aplicaciones: 1
+

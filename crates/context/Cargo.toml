@@ -7,3 +7,17 @@ publish = false
 
 [lints]
 workspace = true
+
+# Solo arma texto y calcula hashes (ADR-0025): nunca depende de los drivers, del gateway ni de
+# clientes de LLM. `scripts/lint-arch.sh` lo verifica.
+[dependencies]
+ak-domain = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
