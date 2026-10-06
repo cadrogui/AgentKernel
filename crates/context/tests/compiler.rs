@@ -244,7 +244,7 @@ fn events_over_budget_keep_the_task_and_the_latest_event() {
         prompt
             .l2
             .text
-            .starts_with("# Tarea\n\n~~~ dato:tarea\nTítulo")
+            .starts_with("# Tarea\n\n~~~~ dato:tarea\nTítulo")
     );
     assert!(
         prompt.l2.text.contains("seq 129 ·"),

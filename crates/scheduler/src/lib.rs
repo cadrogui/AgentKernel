@@ -13,6 +13,7 @@ use ak_domain::{
     CanonicalEvent, DedupeKey, EventId, EventKind, EventSource, IssueEvent, IssueId, IssueState,
     JobEvent, JobId, JobState, RawRef, RunEvent, RunId, Subject, TenantId,
 };
+use ak_store::issues::BlockReason;
 use ak_store::jobs::{JobRecord, NewJob};
 use ak_store::runs::{NewRun, RunEnd, RunOutcome};
 use ak_store::{PgConnection, PgPool, StoreError, events, issues, jobs, runs};
@@ -147,6 +148,9 @@ pub enum JobOutcome {
     AbortedBudget,
     /// Sandbox caído, worker sin recursos: se trata como lease vencido (ADR-0014).
     InfraFailure,
+    /// No se pudo compilar el contexto (E10-S1): no reintentable. Job → `failed`, issue →
+    /// `blocked` con `context_error`.
+    ContextError,
 }
 
 /// Resultado de un checkout con tope diario de corridas.
@@ -460,6 +464,22 @@ impl Scheduler {
                 RunEvent::AbortBudget,
                 RunOutcome::AbortedBudget,
             ),
+            JobOutcome::ContextError => {
+                let transition =
+                    jobs::release_unrecoverable(&mut tx, job.id, BlockReason::ContextError).await?;
+                let finished = end_run(
+                    &mut tx,
+                    &job,
+                    transition,
+                    RunEvent::Fail,
+                    RunOutcome::Failed,
+                    now,
+                )
+                .await?;
+                tx.commit().await?;
+                self.record_end(&job.role, finished.progressed);
+                return Ok(finished);
+            }
             JobOutcome::InfraFailure => {
                 let finished = self
                     .expire_locked(&mut tx, &job, now, ExpiryCause::InfraFailure)
@@ -576,6 +596,18 @@ async fn end_job(
     now: DateTime<Utc>,
 ) -> Result<Finished, SchedulerError> {
     let transition = jobs::release(conn, job.id, job_event).await?;
+    end_run(conn, job, transition, run_event, outcome, now).await
+}
+
+/// Cierra la corrida activa del job después de su transición.
+async fn end_run(
+    conn: &mut PgConnection,
+    job: &JobRecord,
+    transition: jobs::JobTransition,
+    run_event: RunEvent,
+    outcome: RunOutcome,
+    now: DateTime<Utc>,
+) -> Result<Finished, SchedulerError> {
     let progressed = match runs::active_for_job(conn, job.id).await? {
         Some(run) => {
             let end = RunEnd {

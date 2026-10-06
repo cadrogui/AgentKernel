@@ -203,7 +203,14 @@ pub async fn lease(
     worker_id: &str,
     lease_until: DateTime<Utc>,
 ) -> Result<JobTransition, StoreError> {
-    transition(conn, id, JobEvent::Lease, Some((worker_id, lease_until))).await
+    transition(
+        conn,
+        id,
+        JobEvent::Lease,
+        Some((worker_id, lease_until)),
+        None,
+    )
+    .await
 }
 
 /// Cualquier otro evento del job: libera el lease (worker y vencimiento quedan en NULL).
@@ -222,8 +229,18 @@ pub async fn release(
         | JobEvent::Cancel
         | JobEvent::ExpireLease
         | JobEvent::ExhaustLease
-        | JobEvent::AbortBudget => transition(conn, id, event, None).await,
+        | JobEvent::AbortBudget => transition(conn, id, event, None, None).await,
     }
+}
+
+/// Falla no reintentable (E10-S1, p. ej. el contexto no compila): job `failed` e issue
+/// `blocked` con `reason`, por la misma transición que un lease agotado.
+pub async fn release_unrecoverable(
+    conn: &mut PgConnection,
+    id: JobId,
+    reason: BlockReason,
+) -> Result<JobTransition, StoreError> {
+    transition(conn, id, JobEvent::ExhaustLease, None, Some(reason)).await
 }
 
 /// Heartbeat: extiende el lease solo si sigue siendo de `worker_id`. Devuelve el nuevo
@@ -252,6 +269,7 @@ async fn transition(
     id: JobId,
     event: JobEvent,
     lease: Option<(&str, DateTime<Utc>)>,
+    block_override: Option<BlockReason>,
 ) -> Result<JobTransition, StoreError> {
     // Orden de locks fijo en todo el crate y el scheduler: job y después issue.
     let row = sqlx::query(
@@ -293,7 +311,7 @@ async fn transition(
     .bind(lease_until)
     .execute(&mut *conn)
     .await?;
-    let block_reason = match event {
+    let block_reason = block_override.or(match event {
         JobEvent::Cancel => Some(BlockReason::HumanCancel),
         JobEvent::ExhaustLease => Some(BlockReason::LeaseExhausted),
         JobEvent::Lease
@@ -302,7 +320,7 @@ async fn transition(
         | JobEvent::Fail
         | JobEvent::ExpireLease
         | JobEvent::AbortBudget => None,
-    };
+    });
     issues::set_state(conn, issue_id, issue, block_reason).await?;
 
     Ok(JobTransition {

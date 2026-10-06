@@ -512,3 +512,74 @@ fn worker_binary_refuses_to_start_without_claude_bin() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("AK_CLAUDE_BIN"), "{stderr}");
 }
+
+/// Re-QA de E10-S1: un contexto que no compila no se reintenta. Rol con un L2 que alcanza para
+/// una tarea vacía (pasa `check_role` al cargar) pero no para recortar una tarea larga.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn context_error_blocks_the_issue_without_retrying(pool: PgPool) {
+    let s = setup("success", None);
+    let role_file = s.roles.path().join("dev.toml");
+    let base = std::fs::read_to_string(&role_file).unwrap();
+    let title = "Título largo ".repeat(200);
+    let compiler = ak_context::ContextCompiler::standard();
+    let l2 = (1..500)
+        .find(|l2| {
+            let src = format!("{base}\n[context.budgets]\nl2 = {l2}\n");
+            let role = ak_context::RoleContext::parse(&src, "t").unwrap();
+            compiler.check_role(&role).is_ok()
+        })
+        .unwrap();
+    let src = format!("{base}\n[context.budgets]\nl2 = {l2}\n");
+    let role = ak_context::RoleContext::parse(&src, "t").unwrap();
+    let pinned = compiler.pin_l0(&role).unwrap();
+    let long_wake = ak_context::WakeContext {
+        title: title.clone(),
+        ..ak_context::WakeContext::default()
+    };
+    assert!(
+        compiler
+            .compile(
+                &role,
+                &pinned,
+                &ak_context::ProjectContext::default(),
+                &long_wake
+            )
+            .is_err(),
+        "el escenario necesita que la tarea larga no compile con l2 = {l2}"
+    );
+    std::fs::write(&role_file, src).unwrap();
+    let id = new_issue(&pool, &title, None, 3).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+
+    let reports = w.run_until_idle().await.unwrap();
+
+    assert_eq!(
+        reports.len(),
+        1,
+        "una sola corrida, sin reintentos: {reports:?}"
+    );
+    assert_eq!(reports[0].job_outcome, Some(JobOutcome::ContextError));
+    let issue = issue(&pool, id).await;
+    assert_eq!(issue.state, IssueState::Blocked);
+    assert_eq!(
+        issue.block_reason,
+        Some(ak_store::issues::BlockReason::ContextError)
+    );
+    let job: (String, i32) =
+        sqlx::query_as("SELECT state::text, attempts FROM jobs WHERE issue_id = $1")
+            .bind(id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(job, ("failed".into(), 0));
+    // El agente no llegó a correr y la corrida queda asentada (en cero) y cerrada como fallida.
+    assert!(!s.record.path().join("stdin").exists());
+    let run: (String, Option<String>) =
+        sqlx::query_as("SELECT state::text, outcome::text FROM runs WHERE id = $1")
+            .bind(reports[0].run_id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(run.1.as_deref(), Some("failed"));
+    assert_eq!(w.scheduler().metrics().wakes_idle_total.get(), 0);
+}

@@ -568,6 +568,20 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un merge de main que agrega variables `*_DATABASE_URL` al justfile.
 - Aplicaciones: 1
 
+### L-146 · Un delimitador derivado del contenido le da al tercero el control del costo · 2026-10-07 · estado: ACTIVA
+- Síntoma: re-QA de E10-S1. La cerca de los bloques de datos crecía con la racha de `~` más larga del contenido: con 10.000 tildes en el cuerpo de un issue de GitHub, la cerca se comía L2; con 1.000.000, `task` no entraba y la compilación fallaba.
+- Causa raíz: para que el contenido no pudiera cerrar el bloque se eligió una cerca más larga que el contenido (como en CommonMark). Eso le pasa al autor del contenido el control del tamaño del delimitador, y con él del costo y de la disponibilidad.
+- Regla: un delimitador derivado del contenido de un tercero le da a ese tercero el control del costo; fijá el delimitador y escapá el contenido. Acá: cerca fija `~~~~ dato:<tipo>` / `~~~~ fin:<tipo>`, y toda racha de 3 o más `~` del contenido se corta con `\` (`~~\~`). Test con 10.000 y 1.000.000 caracteres del delimitador.
+- Trigger: un delimitador, cerca, boundary o separador cuyo largo o forma se calcula a partir del contenido.
+- Aplicaciones: 1
+
+### L-147 · Un error determinista tratado como falla de infraestructura se reintenta en vano · 2026-10-07 · estado: ACTIVA
+- Síntoma: un contexto que no compilaba terminaba en `InfraFailure`: el job volvía a la cola, fallaba igual en cada intento y el issue llegaba a `lease_exhausted` después de N corridas inútiles.
+- Causa raíz: "no se pudo preparar la corrida" se mapeó entero a infraestructura, sin separar lo transitorio (disco, spawn) de lo determinista (presupuesto, deriva de L0).
+- Regla: cada falla nueva del worker se clasifica: si reintentar puede arreglarla, va por infraestructura; si no, es un `JobOutcome` no reintentable que bloquea el issue con un `block_reason` propio (`context_error`). Test que cuenta las corridas (una sola).
+- Trigger: un `Err` nuevo antes de lanzar al agente, o un mapeo a `InfraFailure`.
+- Aplicaciones: 1
+
 ### L-078 · Un here-doc con casos de ataque ejecutó comandos peligrosos en el host · 2026-10-06 · estado: PROMOVIDA (CLAUDE.md, de inmediato por gravedad)
 - Síntoma: QA, al agregar evasiones del clasificador a un archivo de casos con un here-doc de shell, incluyó un caso `bash <<EOF … EOF`; esa línea `EOF` cerró el here-doc y el resto de los casos se ejecutó en la Mac del usuario: unas 750 invocaciones de `aws iam delete-user` (fallaron por falta de credenciales en el perfil por defecto), `curl … | sh` contra un dominio que no resuelve, `vim -c ':!…'`. No llegaron a correr `git config core.sshCommand 'rm -rf ~'`, `sudo` ni `docker run aws-cli`. Sin daño verificado.
 - Causa raíz: se trató texto que es código hostil como si fuera inerte y se lo pasó por una shell; el delimitador del here-doc aparecía dentro del propio contenido.

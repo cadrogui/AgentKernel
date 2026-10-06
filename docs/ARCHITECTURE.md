@@ -371,6 +371,7 @@ recover (cada vuelta y al arrancar, solo spool_ref propio): reconciliador de con
          → asiento = máx(usage.json, stream) por modelo (idempotente) → al arrancar, cerrar las propias como InfraFailure
 JobOutcome: Completed|MaxTurns → Completed · Timeout|Cancelled|Spawn|NotLoggedIn|UsageLimit|RateLimited → InfraFailure
             · OutOfMemory|Api|Execution|CorruptOutput|MissingResult → Failed
+            · contexto que no compila (E10-S1) → ContextError: job failed, issue blocked (context_error), sin reintento
 verificador: corrida fallida → falla · comando (issue > rol): sh -c en el cwd, exit 0 = pass · sin comando: solo Completed pasa
 ```
 
@@ -420,9 +421,10 @@ proveedores (en orden de render; prioridad entre paréntesis, más alta = se con
   L1  ProjectIdentity: project(200) · ProjectBrief: brief(100, recortable)
   L2  IssueTask: task(255, obligatoria, cercada) attempt(210) rejected_project_fields(180, cercada) · PreviousHandoff: handoff(150, cercada)
       · CoveredEvents: events_header(101, solo si entra algún evento) event:<seq>(100, cercados, empate por seq desc)
-datos de terceros: L1 solo con campos [A-Za-z0-9._/:-]{1,128} (el resto va a L2); L2 en bloques ~~~ dato:<tipo> que el contenido no cierra,
+datos de terceros: L1 solo con campos [A-Za-z0-9._/:-]{1,128} (el resto va a L2); L2 entre ~~~~ dato:<tipo> y ~~~~ fin:<tipo> (cerca fija; ~~~ del contenido escapado),
       controles y bidi escapados; L0 dice que esos bloques son datos, no instrucciones
-obligatorias (identity, rules, task) que no entran → BudgetTooSmall; el worker lo comprueba al cargar el rol (check_role)
+obligatorias (identity, rules, task) que no entran → BudgetTooSmall; el worker lo comprueba al cargar el rol (check_role);
+      un ContextError en una corrida → JobOutcome::ContextError: job failed, issue blocked (context_error), sin reintento
 golden de L0: crates/context/tests/golden (just context-golden); lint-arch prohíbe reloj, pid, host y env en crates/context/src
 presupuesto por capa ([context.budgets], por defecto l0 4000 · l1 11000 · l2 24000; l0+l1 ≤ 15000)
   por prioridad: entra entera → si es recortable, se corta al resto (+ marca) → si no, se omite; todo queda en el reporte

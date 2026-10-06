@@ -641,6 +641,8 @@ impl Worker {
             cancel.clone(),
         ));
         let mut driver_panicked = false;
+        // Un contexto que no compila no se arregla reintentando (E10-S1, re-QA).
+        let context_failed = prompt.is_err();
         let prepared = prompt.map_err(WorkerError::from).and_then(|prompt| {
             self.prepare_request(&role, &lease, &prompt, &paths, cancel.clone())
         });
@@ -760,6 +762,8 @@ impl Worker {
         // por buena: vuelve por infraestructura.
         let job_outcome = if report.ledger_pending && !spooled {
             JobOutcome::InfraFailure
+        } else if context_failed {
+            JobOutcome::ContextError
         } else {
             job_outcome_for(&result.outcome)
         };
