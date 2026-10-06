@@ -121,7 +121,7 @@ Para el MVP, `ak-server` y `ak-worker` son dos binarios de un monolito modular (
 | Modelo del mundo | `crates/worldmodel` | Rust | Grafo tipado (servicio, repo, entorno, deploy, incidente, decisión) proyectado desde el event log | CQRS read model | 2 |
 | API | `crates/api` | Rust (axum, utoipa) | Contrato OpenAPI para UI, canales y CLI; auth | Hexagonal (puerto primario) | 1 |
 | CLI | `crates/cli` (`akctl`) | Rust | Operación por la API v1 con una key, aprobaciones autenticadas, administración de keys con el rol administrativo, `policy check` para el PEP del sandbox (ADR-0024) | Command | 1 |
-| Canal Slack | `crates/channels-slack` | Rust (slack-morphism, Socket Mode) | Tarjetas R3, comandos, digest, mapeo hilo↔issue | Adapter, Command | 1 |
+| Canal Slack | `crates/channels-slack` (binario `ak-slack`) | Rust (reqwest + tokio-tungstenite, Socket Mode; ADR-0027) | Tarjetas R3, comandos, digest, mapeo hilo↔issue; cliente de la API, sin base ni LLM | Adapter, Anti-corruption layer, Aggregator, Command | 1 |
 | Canal Teams | `python/teams-adapter` | Python (M365 Agents SDK, pydantic) | Lo mismo que Slack vía Adaptive Cards; habla con la API Rust | Adapter | 2 |
 | Supervisor | `crates/supervisor` | Rust (bollard) | Sandbox por corrida, límites, egress allowlist, inyección de credenciales, RTK, trazas | Bulkhead, Supervision tree | 1 |
 | Drivers | `crates/drivers` | Rust | `ExecutionPort`; arneses (Claude Code CLI, loop propio) × proveedores; decoradores de medición, presupuesto, reintento | Bridge, Adapter (anticorrupción), Decorator, Factory, Template Method, Null Object | 1–2 |
@@ -403,6 +403,7 @@ POST /v1/approvals/{id}/approve|reject      (approve; 501 hasta E6-S3)
 GET  /v1/objectives[?status]  /v1/objectives/{id}  /v1/key_results/{id}          (read)
 POST /v1/objectives  /v1/objectives/{id}/key_results  /v1/objectives/{id}/close (operate;
                                             conexión de operador; 503 sin ella; ADR-0026)
+GET|PUT /v1/issues/{id}/threads/{slack|teams}  (read | operate; allowlist del tenant, 422 fuera; ADR-0027)
 GET  /openapi.json                          (sin auth)
 página:    { items, next_cursor|null }; limit 1..200 (50); keyset (momento, id) desc, events por seq
 ```
@@ -438,6 +439,24 @@ decidir:   ak-domain: met = comparator(current, target); progreso = algún KR se
            → objective.stalled (una vez, con notification); todos met → done + objective.done
 eventos:   key_result.changed (cada cambio de valor), objective.stalled, objective.done;
            correlation_id = id del objetivo; no se asocian a issues (no crean corridas)
+
+### 8.8 Canal Slack (E7-S1, E7-S3, ADR-0027)
+
+```text
+proceso:   ak-slack, cliente de /v1 con key read+operate; sin base, sin LLM, sin puerto de escucha
+entrada:   apps.connections.open (xapp-) → wss → frame con envelope_id → ack inmediato
+           → dedupe (envelope_id, event_id) → mpsc → interacciones
+           disconnect / cierre tras hello → reconexión inmediata; error → backoff 1 s·2ⁿ (tope 60 s)
+identidad: (team_id, user_id) → humano en policies/approvers.toml; fuera de la lista → efímero
+           "no autorizado" y nada cambia. Decidir aprobaciones: E7-S2/E6-S3 (diseño en el ADR)
+salida:    GET /v1/events?cursor=<seq> cada AK_SLACK_POLL_MS (hasta el bus, E1-S5)
+           issue con hilo → al hilo │ incident.*|approval.*|breaker.* → al canal (abre hilo)
+           resto → digest, un mensaje por ventana AK_SLACK_DIGEST_SECS
+hilos:     channel_threads (tenant, issue, canal) → (conversation, thread); inmutable; alta solo por
+           bind_channel_thread: conversación en channel_allowlist (rol admin) + channel.thread_bound
+mensajes:  titular mrkdwn de tabla fija + datos en plain_text saneados; parse none, sin link_names
+           ni unfurls; tiempo real de un issue con hilo → al hilo con reply_broadcast
+```
 
 ## 9. Políticas de tokens
 

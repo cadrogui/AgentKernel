@@ -8,6 +8,7 @@
 
 pub mod api_keys;
 pub mod bus;
+pub mod channel_threads;
 mod codec;
 pub mod events;
 pub mod issue_events;

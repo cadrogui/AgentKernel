@@ -608,6 +608,19 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: simular el paso del tiempo moviendo el "ahora" hacia adelante es justo lo que la guarda prohíbe; el reloj simulado y la base no comparten la misma hora.
 - Regla: cuando la base acota fechas al presente, simular el tiempo envejeciendo los datos (el dueño mueve las fechas al pasado con la guarda apagada en la transacción del test), no adelantando el reloj de la aplicación.
 - Trigger: un test con `Clock::Manual` adelantado contra una tabla con guarda de fechas futuras.
+
+### L-160 · reqwest 0.13 sin `default-features` no trae `.query()` · 2026-10-07 · estado: ACTIVA
+- Síntoma: `RequestBuilder::query` no existía al compilar `ak-channels-slack`.
+- Causa raíz: en reqwest 0.13, `query` (y `form`) pasaron a ser features opcionales; con `default-features = false, features = ["json", …]` no están.
+- Regla: con reqwest 0.13, armar la query a mano si los valores son números o ids validados, o agregar la feature `query` explícitamente; no asumir la API de 0.11/0.12.
+- Trigger: agregar o cambiar features de `reqwest` en `[workspace.dependencies]`.
+- Aplicaciones: 1
+
+### L-161 · Un worktree aislado no acepta `source` ni `env -i`: las variables van en línea · 2026-10-07 · estado: ACTIVA
+- Síntoma: la guarda del worktree rechazó `source <scratchpad>/env.sh && just db-up` y `env -i PATH=… binario`.
+- Causa raíz: la guarda no puede verificar qué ejecuta un script sourceado ni lo que viene después de `env -i`, y lo trata como posible git fuera del worktree.
+- Regla: en un worktree aislado, pasar las variables del Postgres paralelo en línea en cada comando (`COMPOSE_PROJECT_NAME=… AK_PG_PORT=… DATABASE_URL=… AK_APP_DATABASE_URL=… just test`) y probar "sin variable" con `VAR= binario`.
+- Trigger: querer reutilizar un archivo de variables o limpiar el entorno dentro de un worktree aislado.
 - Aplicaciones: 1
 
 ### L-079 · Resolver conflictos de código ajeno "por unión" rompe el build · 2026-10-06 · estado: ACTIVA

@@ -1,1 +1,177 @@
 #![forbid(unsafe_code)]
+//! Adaptador de Slack (E7-S1, E7-S3; ADR-0027). Proceso del plano de control: sin LLM ni
+//! prompts (`just lint-arch`). Habla con Slack por Socket Mode (sin endpoint público) y con
+//! AgentKernel solo por la API HTTP v1 (ADR-0021), nunca con la base.
+//!
+//! Tres tareas:
+//! - `socket::run`: conexión de Socket Mode, ack inmediato, idempotencia por `envelope_id` y
+//!   reconexión con backoff.
+//! - interacciones: autoriza contra `approvers.toml` y contesta (`interactions`).
+//! - eventos: lee `GET /v1/events` por cursor y notifica en tiempo real, en el hilo del issue o
+//!   en el digest (`notify`). Cuando exista el bus (E1-S5), esta lectura se reemplaza por una
+//!   suscripción; el resto no cambia.
+
+pub mod api;
+pub mod approvers;
+pub mod config;
+pub mod interactions;
+pub mod notify;
+pub mod socket;
+pub mod web;
+
+use std::path::Path;
+
+use tokio::sync::mpsc;
+use tokio::time::{MissedTickBehavior, interval, interval_at};
+
+pub use config::{Config, ConfigError, Start};
+
+use crate::api::AkApi;
+use crate::notify::Notifier;
+use crate::web::SlackWeb;
+
+const ENVELOPE_QUEUE: usize = 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    #[error(transparent)]
+    Slack(#[from] web::SlackError),
+    #[error(transparent)]
+    Api(#[from] api::ApiError),
+    #[error("cursor en {path}: {reason}")]
+    Cursor { path: String, reason: String },
+}
+
+fn read_cursor(path: &Path) -> Result<Option<i64>, RunError> {
+    let err = |reason: String| RunError::Cursor {
+        path: path.display().to_string(),
+        reason,
+    };
+    match std::fs::read_to_string(path) {
+        Ok(raw) => raw
+            .trim()
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| err("no es un seq".to_owned())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(err(e.to_string())),
+    }
+}
+
+/// Escritura atómica (archivo temporal + rename): un corte no deja un cursor a medias.
+fn write_cursor(path: &Path, seq: i64) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, format!("{seq}\n"))?;
+    std::fs::rename(tmp, path)
+}
+
+/// Corre el adaptador hasta que termine `shutdown`.
+pub async fn run(
+    config: Config,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<(), RunError> {
+    let web = SlackWeb::new(
+        &config.slack_api,
+        config.app_token.clone(),
+        config.bot_token.clone(),
+    )?;
+    let api = AkApi::new(&config.api_url, config.api_key.clone())?;
+
+    let mut cursor = match &config.cursor_file {
+        Some(path) => read_cursor(path)?,
+        None => None,
+    };
+    if cursor.is_none() {
+        cursor = Some(match config.start {
+            Start::After(seq) => seq,
+            Start::Tail => api.tail_seq().await?,
+        });
+    }
+    tracing::info!(
+        cursor,
+        approvers = config.approvers.len(),
+        "adaptador de slack arrancando"
+    );
+
+    let (tx, mut rx) = mpsc::channel(ENVELOPE_QUEUE);
+    let socket = tokio::spawn(socket::run(web.clone(), config.backoff, tx));
+    let interactions = {
+        let web = web.clone();
+        let approvers = config.approvers.clone();
+        tokio::spawn(async move {
+            while let Some(envelope) = rx.recv().await {
+                interactions::handle(&envelope, &approvers, &web).await;
+            }
+        })
+    };
+
+    let mut notifier = Notifier::new(
+        api.clone(),
+        web,
+        config.channel.clone(),
+        config.realtime_prefixes.clone(),
+    );
+    let mut poll = interval(config.poll_interval);
+    poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut digest = interval_at(
+        tokio::time::Instant::now() + config.digest_interval,
+        config.digest_interval,
+    );
+    digest.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            () = &mut shutdown => break,
+            _ = poll.tick() => {
+                let before = cursor;
+                poll_events(&api, &mut notifier, &mut cursor).await;
+                if cursor != before
+                    && let (Some(path), Some(seq)) = (&config.cursor_file, cursor)
+                    && let Err(err) = write_cursor(path, seq)
+                {
+                    tracing::error!(error = %err, "no se pudo guardar el cursor de eventos");
+                }
+            }
+            _ = digest.tick() => {
+                if let Err(err) = notifier.flush_digest().await {
+                    // El digest que no salió se pierde; la próxima ventana arranca vacía.
+                    tracing::error!(error = %err, "no se pudo mandar el digest");
+                }
+            }
+        }
+    }
+    socket.abort();
+    interactions.abort();
+    Ok(())
+}
+
+/// Lee y notifica todos los eventos nuevos. El cursor avanza evento por evento: si una
+/// notificación falla de forma transitoria, la vuelta termina y ese evento se reintenta.
+async fn poll_events(api: &AkApi, notifier: &mut Notifier, cursor: &mut Option<i64>) {
+    loop {
+        let (items, more) = match api.events_after(*cursor).await {
+            Ok(page) => page,
+            Err(err) => {
+                tracing::warn!(error = %err, "no se pudieron leer eventos; reintento en la próxima vuelta");
+                return;
+            }
+        };
+        for event in &items {
+            match notifier.handle(event).await {
+                Ok(()) => {}
+                Err(err) if err.is_transient() => {
+                    tracing::warn!(error = %err, seq = event.seq, "notificación fallida; se reintenta");
+                    return;
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, seq = event.seq, kind = %event.kind, "notificación descartada");
+                }
+            }
+            *cursor = Some(event.seq);
+        }
+        if !more {
+            return;
+        }
+    }
+}

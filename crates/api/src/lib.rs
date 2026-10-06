@@ -13,6 +13,7 @@ pub mod handlers;
 pub mod objectives;
 pub mod pagination;
 pub mod roles;
+pub mod threads;
 
 use std::sync::Arc;
 
@@ -55,6 +56,8 @@ pub struct ApiState {
         handlers::create_issue,
         handlers::get_issue,
         handlers::reopen_issue,
+        threads::get_thread,
+        threads::bind_thread,
         handlers::list_runs,
         handlers::get_run,
         handlers::list_ledger,
@@ -74,7 +77,7 @@ pub struct ApiState {
     ),
     modifiers(&BearerAuth),
     tags(
-        (name = "issues", description = "Trabajo de los agentes"),
+        (name = "issues", description = "Trabajo de los agentes y sus hilos en los canales"),
         (name = "runs", description = "Corridas"),
         (name = "ledger", description = "Asientos de uso (invariante 3)"),
         (name = "events", description = "Event log canónico"),
@@ -115,6 +118,10 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/issues/{id}", get(handlers::get_issue))
         .route("/issues/{id}/reopen", post(handlers::reopen_issue))
+        .route(
+            "/issues/{id}/threads/{channel}",
+            get(threads::get_thread).put(threads::bind_thread),
+        )
         .route("/runs", get(handlers::list_runs))
         .route("/runs/{id}", get(handlers::get_run))
         .route("/ledger", get(handlers::list_ledger))

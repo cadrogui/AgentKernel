@@ -8,7 +8,9 @@ ROOT="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$ROOT"
 
 # `api` (E9-S1, ADR-0021) es el puerto primario del plano de control: también sin LLM.
-CONTROL_PLANE=(domain store ingress rules scheduler policy broker ledger api)
+# `channels-slack` (E7-S1, ADR-0027) es un proceso del plano de control: tarjetas, digest y
+# comandos salen de plantillas, nunca de un modelo.
+CONTROL_PLANE=(domain store ingress rules scheduler policy broker ledger api channels-slack)
 FORBIDDEN_STRINGS=(api.anthropic.com api.openai.com bedrock-runtime /v1/messages)
 # Crates internos que hablan con modelos más un patrón para clientes externos de LLM.
 FORBIDDEN_INTERNAL_CRATES=(ak-drivers ak-gateway)
