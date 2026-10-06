@@ -18,9 +18,10 @@ Lista viva de lo que necesita una decisión o revisión de Mikel. La mantiene el
 | D2 | `infra/versions.toml` | PROVISIONAL | Versiones (claude 2.1.285, rtk 0.46.0, gh 2.100.0, terraform 1.5.7), digest de la imagen base y sha256; falta kubectl. **Diferido por el usuario al final** |
 | D3 | `policies/prices.toml` | BORRADOR | Precios oficiales consultados el 2026-10-06; QA los contrastó con la página oficial y coinciden. Recomiendo aprobar |
 | D4 | `policies/routing.toml` | No existe; la tabla vive en `crates/rules/fixtures/routing.toml` | Reglas del router (E2-S1): qué evento crea, actualiza o anota un issue, y con qué ventana de coalescing. Al aprobar, se mueve a `policies/` |
-| D5 | `policies/risk.toml` y `policies/risk_cases.toml` | BORRADOR (rama E5-S2/E6-S1, en QA) | Clasificación R0–R3 de comandos y planes de Terraform. Revisar sobre todo qué cuenta como R3 |
+| D5 | `policies/risk.toml` y `policies/risk_cases.toml` | BORRADOR (rama E5-S2/E6-S1, devuelta por QA) | Clasificación R0–R3 de comandos y planes de Terraform. QA encontró 37 comandos R3 clasificados por debajo; se agregan como casos de regresión. Revisar sobre todo qué cuenta como R3 y la regla "ante la duda, hacia arriba" |
 | D6 | `roles/` (rol real) | Solo existe `roles/demo.toml.example` | Crear `roles/dev.toml` (u otro) para la primera corrida real: modelo, herramientas permitidas, max_turns, timeout, verify_command, breaker |
 | D7 | `.github/CODEOWNERS` | Handle supuesto `@mikelcarozzi` | Confirmar el usuario de GitHub cuando haya remoto (los commits salen con `cadrogui@gmail.com`) |
+| D8 | `infra/egress/` (allowlist del proxy del sandbox) | Rama E3-S1, en QA | Allowlist de egress del sandbox (hoy solo `api.anthropic.com`) e imagen Alpine del proxy fijada. Decidir si se muda a `policies/` o a `infra/versions.toml` |
 
 ## Decisiones de diseño
 
