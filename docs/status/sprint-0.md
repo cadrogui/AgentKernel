@@ -287,3 +287,12 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 - Números: 182 tests en verde, 16 rondas de QA en 8 entregas, ADR-0014 a ADR-0018.
 - Resumen para el usuario en `docs/status/2026-10-06-resumen.md`.
 - Pendientes de decisión humana, por urgencia: primera corrida real, E0-S5 (arranque el 2026-10-08), D3, rol real, Haiku 4.5 (2026-10-15), D2, D1.
+
+### 2026-10-06 (tanda 3, trabajo continuo)
+- El usuario corrigió al coordinador por dejar la tanda ociosa (L-076). Se lanzan 4 coders en paralelo sobre historias con dependencias en main:
+  - (A) E3-S1 sandbox Docker + E3-S5 trazas + deuda R2 (pgid y contenedor en `runs`) · ADR-0019 · L-080+ · migraciones 2026100710xxxx.
+  - (B) E1-S5 outbox + E2-S1 router (+ E2-S2 coalescing) · ADR-0020 · L-090+ · migraciones 2026100711xxxx.
+  - (C) E9-S1 API OpenAPI con API keys · ADR-0021 · L-100+ · migraciones 2026100712xxxx.
+  - (D) E5-S2 presupuestos + E5-S3 breaker (+ E6-S1 riesgo) · ADR-0022 · L-110+ · migraciones 2026100713xxxx.
+- Los dos QA reciben cada rama al terminar; merge a main cuando aprueban. Sin modelo real hasta que lo apruebe el usuario.
+- Próxima tanda prevista: E9-S2 akctl completo (tras E9-S1), E2-S4 prioridad y bulkheads, E1-S2 ingress de GitHub, E6-S2 Cedar (tras E6-S1), E4-S3 decoradores.
