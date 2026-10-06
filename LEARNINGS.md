@@ -412,3 +412,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: cualquier archivo que lea el worker y que el proceso del agente pueda alcanzar; cualquier "si ya existe, no hago nada" sobre datos de costo.
 - Aplicaciones: 1
 
+
+### L-076 · El coordinador se detuvo con backlog disponible · 2026-10-06 · estado: ACTIVA
+- Síntoma: al mergear el esqueleto, el coordinador cerró con un resumen y dejó a todos los agentes ociosos esperando decisiones del usuario, aunque el backlog tenía muchas historias con sus dependencias cumplidas. El usuario lo corrigió: "quedamos en que sería autónomo y trabajo continuo".
+- Causa raíz: se trató "esperar la decisión X del usuario" como bloqueo global, cuando solo bloquea las historias que dependen de X.
+- Regla: en modo autónomo, nunca terminar un turno con cero agentes trabajando si hay historias desbloqueadas. Al cerrar una tanda, lanzar en el mismo turno la siguiente (historias cuyas dependencias están en main), con números de ADR, LEARNINGS y migraciones preasignados por agente. Las decisiones pendientes del usuario se listan, pero no frenan el resto.
+- Trigger: mergear la última rama en curso, o redactar un resumen "esperando al usuario".
+- Aplicaciones: 1
