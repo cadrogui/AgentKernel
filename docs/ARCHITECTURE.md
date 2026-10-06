@@ -120,6 +120,7 @@ Para el MVP, `ak-server` y `ak-worker` son dos binarios de un monolito modular (
 | Ledger | `crates/ledger` | Rust | Uso canónico, tokens ponderados, precios versionados, presupuestos, circuit breaker | Append-only ledger, Token Bucket, Circuit Breaker | 1 |
 | Modelo del mundo | `crates/worldmodel` | Rust | Grafo tipado (servicio, repo, entorno, deploy, incidente, decisión) proyectado desde el event log | CQRS read model | 2 |
 | API | `crates/api` | Rust (axum, utoipa) | Contrato OpenAPI para UI, canales y CLI; auth | Hexagonal (puerto primario) | 1 |
+| Hooks salientes | `crates/hooks` | Rust (reqwest + rustls) | Entregar eventos `issue.*`, `run.*`, `approval.*`, `objective.*` a webhooks que registró un humano: firma HMAC, orden por suscripción, reintentos con backoff, DLQ, guarda SSRF (ADR-0032) | Transactional Outbox, Retry con DLQ | 2 |
 | CLI | `crates/cli` (`akctl`) | Rust | Operación por la API v1 con una key, aprobaciones autenticadas, administración de keys con el rol administrativo, `policy check` para el PEP del sandbox (ADR-0024) | Command | 1 |
 | Canal Slack | `crates/channels-slack` | Rust (slack-morphism, Socket Mode) | Tarjetas R3, comandos, digest, mapeo hilo↔issue | Adapter, Command | 1 |
 | Canal Teams | `python/teams-adapter` | Python (M365 Agents SDK, pydantic) | Lo mismo que Slack vía Adaptive Cards; habla con la API Rust | Adapter | 2 |
@@ -282,6 +283,8 @@ Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fas
 | `wm_nodes`, `wm_edges` | grafo tipado, reconstruible desde `events` |
 | `outbox` | event_id, tenant_id, seq, created_at, published_at, publish_count. Lo escribe `append_event()` en la transacción del evento; el relay `publish_outbox(n)` (SECURITY DEFINER) hace `NOTIFY ak_events` y marca `published_at` en una transacción. La aplicación solo lee; nadie despublica ni borra (trigger) |
 | `event_consumptions` | consumer, event_id, consumed_at (lo pone la base), outcome (obligatorio, una sola vez). Idempotencia de los consumidores del bus por `(consumer, event_id)`; el router guarda su decisión en `outcome`. La aplicación solo lee; consume con `consume_event(consumer, event_id, outcome)` (SECURITY DEFINER) |
+| `hook_subscriptions` | id, tenant_id, name (único; da la variable del secreto `AK_OUTHOOK_SECRET_<NOMBRE>`), url (http/https sin credenciales ni fragmento), kinds (exactos o `familia.*` de issue/run/approval/objective), from_seq (solo eventos posteriores al alta), created_by, created_at, disabled_at, disabled_by. La aplicación solo lee; crear y deshabilitar van por `create_hook_subscription`/`disable_hook_subscription` (SECURITY DEFINER, eventos `hook_subscription.created|disabled` sin la URL), ejecutables solo por `agentkernel_admin` (ADR-0032). Nace habilitada y solo se deshabilita, sin vuelta atrás |
+| `hook_deliveries` | id, subscription_id, event_id (único por suscripción), tenant_id, seq, state (`pending` \| `delivered` \| `dead`), attempts, next_attempt_at, leased_until, last_status, last_error (≤ 500, sin URL), created_at, finished_at. La crea el consumidor `hooks.outbound`; la guarda de INSERT exige que el evento sea del tenant, coincida con los kinds, sea posterior a `from_seq` y nazca pendiente; la de UPDATE, intentos de a uno y `delivered`/`dead` finales. La aplicación: SELECT, INSERT y UPDATE por columna, nunca DELETE |
 | `issue_events` | issue_id, event_id, tenant_id, seq, action (`create` \| `update` \| `annotate`), rule, coalesce_key, window_secs, summary jsonb, job_id (job que lo cubre). Relación explícita evento ↔ issue ↔ job (E2-S1/E2-S2, ADR-0020): un `create`/`update` sin job es trabajo pendiente aunque su `seq` sea viejo. La aplicación: SELECT, INSERT, UPDATE(job_id), con guardas de coherencia |
 
 `issue_is_actionable(issues)` es la función SQL de E2-S5 (ADR-0003): sin job activo y con evento nuevo (`open` o `queued`; por contador o por una fila de `issue_events` sin job) o con `requeue_reason` (`queued`). El scheduler crea jobs a partir de ella y, para un issue `leased` con eventos sin job, el job que espera detrás (E2-S2).
@@ -418,6 +421,20 @@ scheduler: job cubre lo pendiente, not_before = received_at + ventana del primer
 
 Tabla de reglas: TOML compilado al arrancar (una regla inválida impide arrancar), en `AK_ROUTING_FILE`. La de referencia es `crates/rules/fixtures/routing.toml`; la de producción irá en `policies/routing.toml` por PR humano (invariante 7). Corre en `ak-server serve` (LISTEN) y, provisional, en cada vuelta del worker. `akctl issue create` y `POST /v1/issues` crean el issue directamente (`issues::request`); el router reconoce el `issue.requested` que ya creó su issue (`created_from_event`) y no lo duplica.
 
+### 8.9 Hooks salientes (E12-S4, ADR-0032)
+
+```text
+akctl hooks add (rol administrativo) → hook_subscriptions (+ hook_subscription.created)
+consumidor del bus "hooks.outbound": evento issue|run|approval|objective.* → hook_deliveries por suscripción que coincide
+                                     (misma tx del reclamo; UNIQUE (subscription_id, event_id))
+despachador (ak-server): por suscripción con secreto, la cabeza (menor seq pendiente) si venció su backoff y no está arrendada
+  → guarda SSRF (resolver, toda IP pública o en AK_HOOKS_ALLOW_CIDRS, conexión fijada a esas IPs) → POST sin redirects, timeout, respuesta acotada
+  2xx → delivered · otro / sin respuesta → attempts+1, next_attempt_at = now + base·2^(n-1) (tope) · n = max (10) o falla permanente → dead (DLQ)
+DLQ: GET /v1/hooks/dead-letters (read) · akctl hooks dlq
+```
+
+Cuerpo: `{event_id, seq, tenant_id, kind, source, occurred_at, correlation_id, subject, payload}` con claves y valores con forma de secreto redactados. Headers: `X-AK-Signature: sha256=<hex>` = HMAC-SHA256(secreto, `<X-AK-Timestamp>.<cuerpo>`), `X-AK-Timestamp` (unix), `X-AK-Event-Id`, `X-AK-Delivery-Id`, `X-AK-Event-Kind`. Entrega al menos una vez: el receptor deduplica por `X-AK-Event-Id` y rechaza timestamps viejos. Ni la URL, ni el cuerpo, ni el secreto, ni la firma van a logs.
+
 ## 9. Políticas de tokens
 
 ### 9.1 Capas del prompt
@@ -501,7 +518,8 @@ Implementación (E3-S1, ADR-0019): `AK_SANDBOX=docker` usa `ak_supervisor::Docke
 │   ├── worldmodel/ api/ cli/ channels-slack/ supervisor/ drivers/ context/   # cli: binario akctl
 │   ├── verifiers/ evals/ procedures/ gateway/ wasm-host/
 │   ├── telemetry/            # logs JSON, OTLP, correlation_id, /metrics (ADR-0017)
-│   ├── ak-server/            # binario: api + ingress + rules + scheduler + policy
+│   ├── hooks/                # hooks salientes: consumidor, despachador, firma, guarda SSRF (ADR-0032)
+│   ├── ak-server/            # binario: api + ingress + rules + hooks + scheduler + policy
 │   └── ak-worker/            # binario: supervisor + drivers + context + verifiers
 ├── python/
 │   └── teams-adapter/

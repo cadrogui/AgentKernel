@@ -8,6 +8,8 @@
   {"source": "internal", "kind": "rules.unmatched", "payload": {"reason": "no_rule"}},
   {"source": "internal", "kind": "api_key.created", "payload": {"owner": "ana"}},
   {"source": "internal", "kind": "api_key.revoked", "payload": {"by": "ana"}},
+  {"source": "internal", "kind": "hook_subscription.created", "payload": {"name": "crm", "by": "ana"}},
+  {"source": "internal", "kind": "hook_subscription.disabled", "payload": {"name": "crm", "by": "ana"}},
   {"source": "github", "kind": "push", "subject": {"repo": "acme/api"}, "payload": {"ref": "refs/heads/main"}},
   {"source": "github", "kind": "pr.opened", "subject": {"repo": "acme/api", "pr": 12}, "payload": {"author": "bot"}},
   {"source": "github", "kind": "pr.closed", "subject": {"repo": "acme/api", "pr": 12}, "payload": {"merged": true}},

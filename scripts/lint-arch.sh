@@ -7,8 +7,9 @@ set -euo pipefail
 ROOT="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$ROOT"
 
-# `api` (E9-S1, ADR-0021) es el puerto primario del plano de control: también sin LLM.
-CONTROL_PLANE=(domain store ingress rules scheduler policy broker ledger api)
+# `api` (E9-S1, ADR-0021) es el puerto primario del plano de control y `hooks` (E12-S4,
+# ADR-0032) su salida hacia webhooks externos: también sin LLM.
+CONTROL_PLANE=(domain store ingress rules scheduler policy broker ledger api hooks)
 FORBIDDEN_STRINGS=(api.anthropic.com api.openai.com bedrock-runtime /v1/messages)
 # Crates internos que hablan con modelos más un patrón para clientes externos de LLM.
 FORBIDDEN_INTERNAL_CRATES=(ak-drivers ak-gateway)

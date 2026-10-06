@@ -12,7 +12,7 @@ La idea en una línea: un sistema operativo con compilador JIT. El LLM es el int
 
 ## Estructura
 
-- `crates/`: todo el código Rust (plano de control y de ejecución). Workspace Cargo con 23 crates (`ak-<nombre>`, incluido `ak-telemetry`); la mayoría todavía son esqueletos.
+- `crates/`: todo el código Rust (plano de control y de ejecución). Workspace Cargo con 24 crates (`ak-<nombre>`, incluido `ak-telemetry`); la mayoría todavía son esqueletos.
 - `scripts/`: `lint-arch.sh` (guarda del invariante 1) y su prueba negativa; `sandbox-build.sh`, `sandbox-build-args.sh` y `sandbox-verify.sh` (imagen del sandbox).
 - `.githooks/`: pre-commit con fmt y clippy (`just install-hooks`).
 - `.github/`: CI (`workflows/ci.yml`) y `CODEOWNERS`.
@@ -32,6 +32,8 @@ E9-S1: API HTTP v1 con OpenAPI y API keys; E9-S2: `akctl` por la API y rol admin
 E1-S2, E1-S3 y E1-S4: ingress de webhooks en `crates/ingress` (ADR-0023), montado por `ak-server` bajo `/hooks`: GitHub (`/hooks/github`, HMAC y `X-GitHub-Delivery`), hooks genéricos firmados (`/hooks/generic/<fuente>`, timestamp, nonce y JSON Schema por `kind`) y Alertmanager/Grafana (`/hooks/alertmanager`, `/hooks/grafana`, Bearer). Variables: `AK_GITHUB_WEBHOOK_SECRET[_FILE]` con `AK_GITHUB_SELF_LOGINS`/`AK_GITHUB_SELF_APP_IDS`, `AK_HOOK_SECRET_<FUENTE>[_FILE]`, `AK_HOOK_SCHEMAS_DIR` (`policies/hooks`), `AK_ALERTMANAGER_TOKEN[_FILE]`, `AK_GRAFANA_TOKEN[_FILE]` y `AK_INGRESS_MAX_BODY_BYTES` (1 MiB). Contrato del emisor de hooks en `crates/ingress/src/hooks.rs`.
 
 E1-S5, E2-S1 y E2-S2 (ADR-0020): outbox transaccional y bus `LISTEN/NOTIFY` con consumidores idempotentes (`ak_store::bus`); router por contenido con reglas en TOML (`ak-rules`, tabla de referencia `crates/rules/fixtures/routing.toml`, en `AK_ROUTING_FILE`); relación evento ↔ issue ↔ job (`issue_events`) y coalescing por ventanas por rol y clase. `ak-server serve` corre el relay y, con `AK_ROUTING_FILE`, el router.
+
+E12-S4 (ADR-0032): hooks salientes en `crates/hooks` (`ak-hooks`). Un humano registra el destino con el rol administrativo (`akctl hooks add|disable`); `ak-server serve` encola una entrega por suscripción con el consumidor del bus `hooks.outbound` y las despacha en orden por suscripción, firmadas (`X-AK-Signature: sha256=<hex>` = HMAC-SHA256 de `<X-AK-Timestamp>.<cuerpo>`, más `X-AK-Event-Id`, `X-AK-Delivery-Id`, `X-AK-Event-Kind`), con backoff exponencial y DLQ (`akctl hooks dlq`, `GET /v1/hooks/dead-letters`). Variables de `ak-server`: `AK_OUTHOOK_SECRET_<NOMBRE>[_FILE]` (secreto de firma por suscripción; sin él la suscripción no se despacha), `AK_HOOKS_ALLOW_CIDRS` (allowlist de la guarda SSRF; por defecto solo IPs públicas), `AK_HOOKS_ALLOW_HTTP` (`false`: solo https), `AK_HOOKS_MAX_ATTEMPTS` (10), `AK_HOOKS_BACKOFF_BASE_MS` (5000), `AK_HOOKS_BACKOFF_MAX_MS` (3600000), `AK_HOOKS_TIMEOUT_MS` (10000), `AK_HOOKS_MAX_RESPONSE_BYTES` (65536) y `AK_HOOKS_INTERVAL_MS` (1000). Sin redirects. El receptor verifica con `ak_hooks::verify_signature` (o el mismo HMAC) y deduplica por `X-AK-Event-Id` (la entrega es al menos una vez).
 
 Primer uso de un clon (requiere Docker en marcha): `just install-hooks`, luego `just lint`, `just test` y `just lint-arch`. `just dev` levanta Postgres y server, y el worker solo si `AK_CLAUDE_BIN` está definido; `curl localhost:8080/health` responde 200 y `curl localhost:8080/metrics` expone las métricas base (E0-S4, `crates/telemetry`). Para exportar trazas, definir `OTEL_EXPORTER_OTLP_ENDPOINT` apuntando a un collector OTLP/HTTP.
 
@@ -57,11 +59,16 @@ akctl issue create --role <rol> --title <título> --body <cuerpo> [--verify-cmd 
 akctl status [--json]
 akctl key create --owner <humano> --scopes <read,operate,approve> [--label <texto>]
 akctl key revoke <prefijo> --by <humano>
+akctl hooks add --name <n> --url <https://...> --kinds <issue.*,run.finished> --by <humano>   rol administrativo
+akctl hooks disable <nombre> --by <humano>                                                   rol administrativo
+akctl hooks dlq [--limit <n>]                        entregas de hooks salientes que agotaron sus intentos (read)
 ```
 
 Pendientes (existen y salen con código 7 nombrando su historia): `budget` (E5-S2), `breaker reset` (E5-S3), `pause`/`resume` (E5-S3), `policy check` (E6-S2). `key create` imprime la key en texto plano a propósito, solo en stdout (con `--json`, `{id, prefix, token}`; el aviso va a stderr): es la única vez que se muestra.
 
-Códigos de salida: 0 ok, 1 falla (red, base, 5xx), 2 uso o configuración (también 400/422), 3 sin autenticar (401), 4 sin scope (403), 5 no existe (404 o key a revocar inexistente), 6 conflicto (409), 7 pendiente (subcomando sin historia o 501).
+`hooks add` valida la URL como el despachador (https salvo `AK_HOOKS_ALLOW_HTTP=true`, sin credenciales ni fragmento, y una IP literal interna se rechaza salvo `AK_HOOKS_ALLOW_CIDRS`) e imprime la variable donde `ak-server` espera el secreto (`AK_OUTHOOK_SECRET_<NOMBRE>`); los kinds son exactos o `familia.*` de `issue`, `run`, `approval` y `objective`.
+
+Códigos de salida: 0 ok, 1 falla (red, base, 5xx), 2 uso o configuración (también 400/422), 3 sin autenticar (401), 4 sin scope (403), 5 no existe (404, key a revocar o hook a deshabilitar inexistente), 6 conflicto (409), 7 pendiente (subcomando sin historia o 501).
 
 `ak-server` y `ak-worker` nunca reciben `AK_ADMIN_DATABASE_URL`: abortan si está en su entorno y si su URL de aplicación puede crear keys (`just dev` y `just demo` la quitan con `env -u`).
 

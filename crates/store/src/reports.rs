@@ -422,7 +422,7 @@ pub async fn stats(
 }
 
 /// Recorta a `limit` (se pidió uno de más para saber si hay otra página) y arma el cursor.
-fn paginate<T, C>(mut items: Vec<T>, limit: i64, key: impl Fn(&T) -> C) -> Page<T, C> {
+pub(crate) fn paginate<T, C>(mut items: Vec<T>, limit: i64, key: impl Fn(&T) -> C) -> Page<T, C> {
     let limit = usize::try_from(limit).unwrap_or(0);
     let next = if items.len() > limit {
         items.truncate(limit);

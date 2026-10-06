@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Acceso a Postgres: configuración del pool, migraciones versionadas de `migrations/` y
-//! repositorios del event log (E1-S1), outbox y bus interno (E1-S5), issues, relación
-//! evento ↔ issue (E2-S1/E2-S2), jobs y runs (`docs/ARCHITECTURE.md §7`).
+//! repositorios del event log (E1-S1), outbox y bus interno (E1-S5), hooks salientes (E12-S4),
+//! issues, relación evento ↔ issue (E2-S1/E2-S2), jobs y runs (`docs/ARCHITECTURE.md §7`).
 //!
 //! Los repositorios reciben `&mut PgConnection` para que quien llama arme la transacción
 //! (`&mut *tx`). Toda transición de estado la valida `ak-domain`; el store solo la persiste.
@@ -10,6 +10,7 @@ pub mod api_keys;
 pub mod bus;
 mod codec;
 pub mod events;
+pub mod hooks;
 pub mod issue_events;
 pub mod issues;
 pub mod jobs;
@@ -198,12 +199,15 @@ const PRIVILEGES_SQL: &str = "SELECT current_user::text,
         has_function_privilege(current_user,
             'public.create_api_key(uuid, text, text, text, text, text[])', 'EXECUTE')
         OR has_function_privilege(current_user, 'public.revoke_api_key(text, text)', 'EXECUTE')
+        OR has_function_privilege(current_user,
+            'public.create_hook_subscription(uuid, text, text, text[], text)', 'EXECUTE')
      FROM pg_roles r, pg_class c
      WHERE r.rolname = current_user AND c.oid = 'public.events'::regclass";
 
 /// La aplicación no debe poder actuar como dueño de las tablas ni administrar API keys: falla si
 /// el usuario conectado es superusuario, puede asumir el rol dueño de `events` (el `SET ROLE` no
-/// es una frontera) o puede crear o revocar keys (rol administrativo, ADR-0024).
+/// es una frontera) o puede crear o revocar keys o registrar destinos de hooks salientes (rol
+/// administrativo, ADR-0024 y ADR-0032).
 pub async fn verify_app_privileges(pool: &PgPool) -> Result<(), StoreError> {
     let (user, privileged, admin): (String, bool, bool) =
         sqlx::query_as(PRIVILEGES_SQL).fetch_one(pool).await?;

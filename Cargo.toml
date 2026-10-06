@@ -11,6 +11,7 @@ rust-version = "1.92"
 ak-api = { path = "crates/api" }
 ak-cli = { path = "crates/cli" }
 ak-domain = { path = "crates/domain" }
+ak-hooks = { path = "crates/hooks" }
 ak-ingress = { path = "crates/ingress" }
 ak-drivers = { path = "crates/drivers" }
 ak-ledger = { path = "crates/ledger" }
@@ -31,6 +32,8 @@ utoipa = { version = "5.5.0", features = ["uuid", "chrono", "preserve_order"] }
 jsonschema = { version = "0.58.5", default-features = false }
 # Ingress (E1-S2..S4): HMAC-SHA256 de firmas de webhooks (hex, sha2, subtle y jsonschema ya están arriba).
 hmac = "0.12"
+# Hooks salientes (E12-S4, ADR-0032): allowlist de CIDRs de la guarda SSRF.
+ipnet = "2.12"
 # chrono sin `clock`: el dominio no lee la hora del sistema.
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
 proptest = "1"

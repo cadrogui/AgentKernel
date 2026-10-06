@@ -354,6 +354,84 @@
         ]
       }
     },
+    "/v1/hooks/dead-letters": {
+      "get": {
+        "tags": [
+          "hooks"
+        ],
+        "operationId": "list_dead_letters",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 200,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "De la más reciente a la más vieja",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeadLetterPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "read"
+            ]
+          }
+        ]
+      }
+    },
     "/v1/issues": {
       "get": {
         "tags": [
@@ -1212,6 +1290,91 @@
         },
         "additionalProperties": false
       },
+      "DeadLetter": {
+        "type": "object",
+        "description": "Entrega de un hook saliente que agotó sus intentos (DLQ, E12-S4). Sin la URL del destino.",
+        "required": [
+          "delivery_id",
+          "subscription_id",
+          "subscription",
+          "event_id",
+          "seq",
+          "kind",
+          "attempts",
+          "created_at",
+          "dead_at"
+        ],
+        "properties": {
+          "delivery_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "subscription_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "subscription": {
+            "type": "string"
+          },
+          "event_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "attempts": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "last_status": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Último estado HTTP; `null` si no hubo respuesta (timeout, conexión, destino bloqueado)."
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "dead_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "DeadLetterPage": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DeadLetter"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "ErrorBody": {
         "type": "object",
         "description": "Cuerpo de todo error de la API. `error` es un código estable; `message`, texto para humanos.",
@@ -1907,6 +2070,10 @@
     {
       "name": "stats",
       "description": "Cifras del tenant (akctl status y stats)"
+    },
+    {
+      "name": "hooks",
+      "description": "Hooks salientes: DLQ (E12-S4)"
     },
     {
       "name": "roles",

@@ -660,3 +660,151 @@ async fn key_create_and_revoke_need_the_admin_role(pool: PgPool) {
         .unwrap();
     assert_eq!(keys, 2, "solo las keys del rol administrativo");
 }
+
+/// E12-S4 (ADR-0032): `hooks add|disable` con el rol administrativo y `hooks dlq` por la API.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn hooks_add_disable_and_dlq(pool: PgPool) {
+    let env = Env::new(&pool).await;
+    let admin_env = |url: &str, extra: &[(&'static str, &str)]| {
+        let mut vars = vec![
+            ("AK_ADMIN_DATABASE_URL", url.to_owned()),
+            ("AK_TENANT_ID", env.tenant.as_uuid().to_string()),
+        ];
+        vars.extend(extra.iter().map(|(k, v)| (*k, (*v).to_owned())));
+        vars
+    };
+    let add = |name: &'static str, url: &'static str| {
+        vec![
+            "hooks", "add", "--name", name, "--url", url, "--kinds", "issue.*", "--by", "ana",
+        ]
+    };
+
+    let out = akctl(
+        &admin_env(&env.admin_url, &[]),
+        &add("crm", "https://hooks.example.com/crm"),
+    )
+    .await;
+    out.expect(EXIT_OK);
+    assert!(
+        out.stdout.contains("AK_OUTHOOK_SECRET_CRM"),
+        "{}",
+        out.stdout
+    );
+    let mut json_args = add("erp", "https://hooks.example.com/erp");
+    json_args.push("--json");
+    let created = akctl(&admin_env(&env.admin_url, &[]), &json_args).await;
+    let created = created.expect(EXIT_OK).json();
+    assert_eq!(created["secret_var"], "AK_OUTHOOK_SECRET_ERP");
+
+    // Guarda SSRF al registrar: IP interna literal, http sin permiso explícito.
+    for (url, extra) in [
+        ("https://169.254.169.254/latest", &[][..]),
+        ("https://10.0.0.8/x", &[][..]),
+        ("http://hooks.example.com/x", &[][..]),
+        (
+            "https://127.0.0.2/x",
+            &[("AK_HOOKS_ALLOW_CIDRS", "127.0.0.1/32")][..],
+        ),
+    ] {
+        let out = akctl(&admin_env(&env.admin_url, extra), &add("mala", url)).await;
+        out.expect(EXIT_USAGE);
+        assert!(out.stderr.contains("--url"), "{}", out.stderr);
+    }
+    akctl(
+        &admin_env(
+            &env.admin_url,
+            &[
+                ("AK_HOOKS_ALLOW_HTTP", "true"),
+                ("AK_HOOKS_ALLOW_CIDRS", "127.0.0.1"),
+            ],
+        ),
+        &add("local", "http://127.0.0.1:9/x"),
+    )
+    .await
+    .expect(EXIT_OK);
+    // Con la URL de la aplicación no se registra nada (L-077).
+    let out = akctl(
+        &admin_env(&env.app_url, &[]),
+        &add("agente", "https://evil.example.com/"),
+    )
+    .await;
+    out.expect(EXIT_FAILURE);
+    assert!(out.stderr.contains("agentkernel_admin"), "{}", out.stderr);
+
+    akctl(
+        &admin_env(&env.admin_url, &[]),
+        &["hooks", "disable", "erp", "--by", "ana"],
+    )
+    .await
+    .expect(EXIT_OK);
+    akctl(
+        &admin_env(&env.admin_url, &[]),
+        &["hooks", "disable", "erp", "--by", "ana"],
+    )
+    .await
+    .expect(EXIT_NOT_FOUND);
+
+    // Una entrega del hook `crm` que agotó sus intentos.
+    let app_options = ak_store::app_options_for(&pool.connect_options()).unwrap();
+    let app = ak_store::connect_with(app_options, 2).await.unwrap();
+    new_issue(&pool, env.tenant, "para la DLQ").await;
+    let event_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM events WHERE tenant_id = $1 AND kind = 'issue.requested'
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(env.tenant.as_uuid())
+    .fetch_one(&app)
+    .await
+    .unwrap();
+    let mut conn = app.acquire().await.unwrap();
+    let event = ak_store::events::get(&mut conn, EventId::from_uuid(event_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ak_store::hooks::enqueue(&mut conn, &event).await.unwrap(),
+        2
+    );
+    let crm: Uuid = sqlx::query_scalar(
+        "SELECT d.id FROM hook_deliveries d JOIN hook_subscriptions s ON s.id = d.subscription_id
+         WHERE s.name = 'crm'",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    ak_store::hooks::mark_failed(
+        &mut conn,
+        crm,
+        Some(500),
+        "HTTP 500",
+        1,
+        false,
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    drop(conn);
+
+    let read = env.key("ana", &[Scope::Read]).await;
+    let out = env.api(Some(&read), &["hooks", "dlq"]).await;
+    out.expect(EXIT_OK);
+    assert!(out.stdout.contains("crm"), "{}", out.stdout);
+    assert!(out.stdout.contains("issue.requested"), "{}", out.stdout);
+    assert!(out.stdout.contains("HTTP 500"), "{}", out.stdout);
+    assert!(
+        !out.stdout.contains("hooks.example.com"),
+        "la URL no se muestra"
+    );
+    let items = env
+        .api(Some(&read), &["hooks", "dlq", "--json"])
+        .await
+        .expect(EXIT_OK)
+        .json();
+    assert_eq!(items.as_array().unwrap().len(), 1);
+    assert_eq!(items[0]["subscription"], "crm");
+    assert_eq!(items[0]["attempts"], 1);
+    env.api(None, &["hooks", "dlq"]).await.expect(EXIT_USAGE);
+    env.api(Some("ak_0000000000000000_x"), &["hooks", "dlq"])
+        .await
+        .expect(EXIT_UNAUTHENTICATED);
+}

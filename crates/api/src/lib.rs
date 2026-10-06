@@ -56,6 +56,7 @@ pub struct ApiState {
         handlers::list_events,
         handlers::get_event,
         handlers::get_stats,
+        handlers::list_dead_letters,
         handlers::list_roles,
         handlers::get_role,
         handlers::approve,
@@ -68,6 +69,7 @@ pub struct ApiState {
         (name = "ledger", description = "Asientos de uso (invariante 3)"),
         (name = "events", description = "Event log canónico"),
         (name = "stats", description = "Cifras del tenant (akctl status y stats)"),
+        (name = "hooks", description = "Hooks salientes: DLQ (E12-S4)"),
         (name = "roles", description = "Roles declarados"),
         (name = "approvals", description = "Decisiones R3 (E6-S3)"),
     )
@@ -109,6 +111,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/events", get(handlers::list_events))
         .route("/events/{id}", get(handlers::get_event))
         .route("/stats", get(handlers::get_stats))
+        .route("/hooks/dead-letters", get(handlers::list_dead_letters))
         .route("/roles", get(handlers::list_roles))
         .route("/roles/{name}", get(handlers::get_role))
         .route("/approvals/{id}/approve", post(handlers::approve))
