@@ -26,6 +26,18 @@ version = "0.0.0"
 [[package]]
 name = "ak-cli"
 version = "0.0.0"
+dependencies = [
+ "ak-domain",
+ "ak-ledger",
+ "ak-store",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
 
 [[package]]
 name = "ak-context"
@@ -176,10 +188,23 @@ version = "0.0.0"
 name = "ak-worker"
 version = "0.0.0"
 dependencies = [
+ "ak-cli",
+ "ak-domain",
+ "ak-drivers",
+ "ak-ledger",
+ "ak-scheduler",
  "ak-store",
  "ak-telemetry",
+ "chrono",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

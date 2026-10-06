@@ -124,12 +124,12 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: la guarda resuelve el grafo sin `--locked` y falla si no puede resolverlo; el `--locked` es responsabilidad del build del CI.
 - Trigger: agregar flags de cargo a una guarda con selftest.
 
-### L-016 · Agente en worktree: comandos compuestos rechazados · 2026-10-05 · estado: ACTIVA
+### L-016 · Agente en worktree: comandos compuestos rechazados · 2026-10-05 · estado: PROMOVIDA
 - Síntoma: la guarda del worktree rechazó `cd ... && git status`, globs y heredocs (`cat >> archivo <<EOF`); se perdieron varias vueltas.
 - Causa raíz: la guarda no puede probar que un comando compuesto, o con globs que podrían resolver a git, se queda dentro del worktree; además RTK reescribe los comandos.
 - Regla: en un worktree aislado, usar `git -C <worktree> ...` como comando simple, escribir archivos con Write/Edit y no con heredocs, y evitar globs en comandos que incluyan git.
 - Trigger: agente lanzado con `isolation: worktree`.
-- Aplicaciones: 4 (E0-S4: también rechaza un heredoc a `python3` y argumentos con `[[[`; E5-S1/E4: rechazados `cd ... && ls` con `for` sobre variable y `git log` encadenado; candidata a promover)
+- Aplicaciones: 5 (E0-S4: también rechaza un heredoc a `python3` y argumentos con `[[[`; E5-S1/E4: rechazados `cd ... && ls` con `for` sobre variable y `git log` encadenado; esqueleto: rechazados `cd ... ; git ...`, una variable con la ruta, un `ls` con glob y `cat >> archivo <<EOF`; sí pasó `cd <ruta literal> && python3 - <<'EOF'` sin git. Promovida a CLAUDE.md §Convenciones el 2026-10-06)
 
 ### L-017 · thiserror formatea campos con `Display` · 2026-10-05 · estado: ACTIVA
 - Síntoma: `#[error("... {decided}")]` no compiló porque el newtype `ArtifactHash` no implementa `Display`; luego un `sed` para arreglarlo dejó el atributo roto.
@@ -362,3 +362,53 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: los topes anti-bucle se reinician solo por transiciones explícitas (cierre, reapertura humana), nunca por la llegada de eventos. La procedencia de un evento (actor propio o externo) se decide en ingress por su contenido, no por el tiempo.
 - Trigger: cualquier contador, tope o ventana que se reinicie por la llegada de datos.
 - Aplicaciones: 1
+
+### L-069 · Un escenario del `claude` falso puede depender de una variable que el test no pone · 2026-10-06 · estado: ACTIVA
+- Síntoma: riesgo detectado al escribir el e2e del timeout: el escenario `hang` hace `echo $! > "$record/grandchild_pid"`; sin `FAKE_CLAUDE_RECORD`, `record` queda vacío, la escritura a `/grandchild_pid` falla y `set -e` termina el script al instante: el "cuelgue" nunca ocurre y el test de timeout mide otra cosa.
+- Causa raíz: el falso se escribió para los tests de drivers, que siempre ponen `FAKE_CLAUDE_RECORD`; el contrato implícito no está en ningún lado salvo el script.
+- Regla: todo consumidor nuevo del falso lee el script entero antes de elegir escenario; los tests del worker ponen siempre `FAKE_CLAUDE_RECORD` en `agent_env` (y en `allowed_env`) y verifican el efecto esperado (duración, uso parcial), no solo el resultado.
+- Trigger: usar `fake-claude` desde otro crate o con un entorno armado a mano.
+- Aplicaciones: 1
+
+### L-070 · Un fixture con fecha absoluta caduca · 2026-10-06 · estado: ACTIVA
+- Síntoma: `usage_limit.jsonl` trae `resetsAt: 1791306000` (6-oct-2026, el día de la tarea). Un test de "el rol queda en pausa hasta `resets_at`" habría pasado hoy por la mañana y fallado por la tarde, o al revés según la zona.
+- Causa raíz: el fixture grabado congela un instante; para el parser es un dato, para la lógica de pausa es "el futuro" y deja de serlo.
+- Regla: cuando la lógica compara con el reloj, el fixture se genera relativo a ahora (escenario `usage_limit_future`, que reescribe `resetsAt` a ahora + 1 h) o el reloj se inyecta. Los fixtures absolutos quedan solo para tests del parser.
+- Trigger: un epoch o fecha literal en un fixture usado por código que compara con la hora actual.
+- Aplicaciones: 1
+
+### L-071 · Reencolar por infraestructura y retomar en la misma vuelta es un bucle caliente · 2026-10-06 · estado: ACTIVA
+- Síntoma: en el diseño del loop del worker, un timeout devuelve el mismo job a `queued` (camino de lease vencido) y el `while checkout` de la vuelta lo volvía a tomar enseguida: tres corridas colgadas seguidas hasta agotar el lease, cada una gastando.
+- Causa raíz: el camino de infraestructura no fija `not_before`; la cola lo ve listo al instante y el worker no distingue "nuevo" de "recién fallado".
+- Regla: después de una `InfraFailure` el worker no toma más trabajo en esa vuelta (backoff hasta la próxima). Si hace falta más, `not_before` con backoff en el scheduler. Todo camino que vuelve a la cola dentro de un loop necesita una pausa además del tope (L-064).
+- Trigger: un loop que toma trabajo hasta vaciar la cola y un resultado que devuelve el mismo trabajo a la cola.
+- Aplicaciones: 1
+
+### L-072 · El asiento después del hecho necesita una copia durable antes de la escritura remota · 2026-10-06 · estado: ACTIVA
+- Síntoma: QA (D1) rompió el INSERT del ledger después de correr: la corrida quedó `running`, el reaper la reencoló y se volvió a correr; el uso de la primera se perdió y el gasto se pagó dos veces. Con `kill -9` del worker (D2) pasaba lo mismo y además la CLI quedaba huérfana gastando.
+- Causa raíz: el uso medido vivía solo en la memoria del worker entre el fin de la corrida y el INSERT; y la CLI corre en su propio grupo de procesos (L-059), así que nadie la mata si muere el padre.
+- Regla: lo que cuesta plata se escribe primero a un spool local durable (stream a medida que llega y resumen final con escritura atómica) y recién después a la base, con reintentos; la escritura a la base es idempotente por corrida (lock + "ya existe"); la recuperación corre al arrancar y en cada vuelta, y mata los grupos de procesos de corridas cuyo worker murió (pgid en el spool). Test con la base rota a propósito y con `kill -9` real del binario, más una mutación que quite el kill.
+- Trigger: cualquier efecto externo pagado cuyo registro va a una base remota, o un proceso hijo con grupo propio.
+- Aplicaciones: 1
+
+### L-073 · Contar y después abrir en otra transacción no es un tope · 2026-10-06 · estado: ACTIVA
+- Síntoma: QA (D5) con 8 workers y tope diario 6 abrió 8 corridas: cada worker contó 5 y abrió la suya.
+- Causa raíz: la cuenta (`count(*)`) y el INSERT de la corrida iban en transacciones separadas; es el mismo patrón check-then-act de L-048.
+- Regla: un tope global se impone en la misma transacción que crea lo que cuenta, serializado con `pg_advisory_xact_lock` tomado ANTES de leer (en READ COMMITTED la cuenta posterior ve lo que confirmó el anterior). Test con N escritores concurrentes y mutación que quite el lock (con el lock fuera dio 7 > 6).
+- Trigger: "no más de N por día/hora/rol" decidido con un `SELECT count(*)`.
+- Aplicaciones: 1
+
+### L-074 · El `HOME` del usuario es contexto y credencial a la vez · 2026-10-06 · estado: ACTIVA
+- Síntoma: QA (D3) vio que la CLI corría con `HOME=/Users/<usuario>`: cargaba su `CLAUDE.md`, skills y plugins (rompe L0, invariante 4) y usaba su login.
+- Causa raíz: se pasó `HOME` para que la CLI encontrara el login, sin separar "dónde está la credencial" de "dónde está la configuración".
+- Regla: cada corrida tiene un `HOME` vacío propio; la credencial entra como variable explícita (`CLAUDE_CODE_OAUTH_TOKEN` por `AK_AGENT_ENV`), y el health check se hace con el mismo aislamiento. Test que lee el `HOME` que recibió el falso.
+- Trigger: lanzar cualquier herramienta que lee `~/.config`, `~/.claude` o similares en nombre de un agente.
+- Aplicaciones: 1
+
+### L-075 · Lo que el agente puede escribir no es evidencia de su propio gasto · 2026-10-06 · estado: ACTIVA
+- Síntoma: re-QA (N1) con el escenario `tamper`: el agente escribió un `usage.json` en cero en el spool durante la corrida; un segundo worker lo recuperó (la corrida estaba viva) y después `append_run_once` del worker real vio "ya hay asientos" y descartó el uso real. Además (N2) el reaper cerraba la corrida antes de que `recover` matara la CLI, y `recover` solo mataba corridas abiertas: el huérfano seguía gastando.
+- Causa raíz: el spool vivía dentro del `cwd` del agente y la recuperación confiaba en él para corridas vivas; la idempotencia "primero que llega gana" convirtió una escritura del agente en verdad. Y el orden reaper → recover dejaba una ventana sin dueño.
+- Regla: la recuperación solo toca lo muerto (terminado o lease vencido, con el grupo de procesos confirmado muerto); los datos que el agente pudo escribir se combinan con una fuente que él no controla tomando el máximo (nunca pueden bajar el gasto); el spool vive fuera del `cwd` (0700, aunque sin sandbox no alcanza). Matar huérfanos va antes de cerrar corridas. Test con un agente tramposo y un segundo worker recuperando en paralelo, y mutación que deje recuperar corridas vivas.
+- Trigger: cualquier archivo que lea el worker y que el proceso del agente pueda alcanzar; cualquier "si ya existe, no hago nada" sobre datos de costo.
+- Aplicaciones: 1
+

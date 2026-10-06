@@ -131,15 +131,27 @@ pub async fn lock_next_ready(
     conn: &mut PgConnection,
     now: DateTime<Utc>,
 ) -> Result<Option<JobRecord>, StoreError> {
+    lock_next_ready_for_roles(conn, now, None).await
+}
+
+/// Como [`lock_next_ready`], limitado a los roles que el worker sabe correr y que no tiene en
+/// pausa. `None`: cualquier rol; `Some(&[])`: ninguno.
+pub async fn lock_next_ready_for_roles(
+    conn: &mut PgConnection,
+    now: DateTime<Utc>,
+    roles: Option<&[String]>,
+) -> Result<Option<JobRecord>, StoreError> {
     let row = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM jobs j JOIN issues i ON i.id = j.issue_id
          WHERE j.state = 'queued' AND i.state = 'queued'
            AND (j.not_before IS NULL OR j.not_before <= $1)
+           AND ($2::text[] IS NULL OR j.role = ANY($2))
          ORDER BY j.priority DESC, j.created_at, j.id
          LIMIT 1
          FOR UPDATE OF j, i SKIP LOCKED"
     ))
     .bind(now)
+    .bind(roles)
     .fetch_optional(conn)
     .await?;
     row.as_ref().map(decode).transpose()

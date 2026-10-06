@@ -274,6 +274,35 @@ fn health_check_passes_with_subscription_login() {
 }
 
 #[test]
+fn health_check_accepts_the_setup_token_login() {
+    let role = factory_for(internal_tenant(), "oauth_token")
+        .load_role_file(&fixtures().join("roles/dev_subscription.toml"))
+        .unwrap();
+    role.health_check().unwrap();
+}
+
+#[test]
+fn spool_records_pgid_and_redacted_stream_that_replays_to_the_same_usage() {
+    let mut s = common::scenario("success");
+    let spool = tempfile::tempdir().unwrap();
+    s.request.spool_dir = Some(spool.path().to_path_buf());
+    let result = dev_profile().run(&s.request);
+    let pgid: i32 = common::read(&spool, "pgid").trim().parse().unwrap();
+    assert!(pgid > 1);
+    let stream = common::read(&spool, "stream.jsonl");
+    let replayed = ak_drivers::usage_from_stream(&stream, &SandboxEnv::new());
+    assert_eq!(replayed, result.usage);
+
+    let mut leaky = common::scenario("leaky_ids");
+    let spool = tempfile::tempdir().unwrap();
+    leaky.request.spool_dir = Some(spool.path().to_path_buf());
+    dev_profile().run(&leaky.request);
+    let stream = common::read(&spool, "stream.jsonl");
+    assert!(!stream.is_empty());
+    assert!(!stream.contains(SECRET), "{stream}");
+}
+
+#[test]
 fn health_check_fails_without_login_with_clear_reason() {
     let role = factory_for(internal_tenant(), "none")
         .load_role_file(&fixtures().join("roles/dev_subscription.toml"))
@@ -396,6 +425,36 @@ fn session_id_and_model_are_redacted() {
     assert_eq!(leaks_fragment(&shown), None, "{shown}");
     assert_eq!(result.session_id.as_deref(), Some("***"));
     assert_eq!(result.usage.turns[0].model, "m-***");
+}
+
+#[test]
+fn cancel_flag_kills_the_group_and_keeps_partial_usage() {
+    let mut s = common::scenario("hang");
+    s.request.timeout = Duration::from_secs(30);
+    let cancel = s.request.cancel.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        cancel.cancel();
+    });
+    let started = Instant::now();
+    let result = dev_profile().run(&s.request);
+    canceller.join().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(
+            result.outcome,
+            RunOutcome::Failed(FailureKind::Cancelled { .. })
+        ),
+        "{:?}",
+        result.outcome
+    );
+    assert_eq!(result.terminal_state(), (RunState::Failed, "cancelled"));
+    assert_eq!(result.usage.turns.len(), 1);
+    assert!(!pid_alive(&common::read(&s.record, "grandchild_pid")));
 }
 
 #[test]

@@ -9,6 +9,7 @@ mod codec;
 pub mod events;
 pub mod issues;
 pub mod jobs;
+pub mod reports;
 pub mod runs;
 
 use std::time::Duration;

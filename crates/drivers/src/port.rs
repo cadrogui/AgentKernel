@@ -1,5 +1,7 @@
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ak_domain::{RunId, RunState};
@@ -69,6 +71,31 @@ pub struct RunRequest {
     /// Tope de tiempo de la corrida. Al vencer se mata el grupo de procesos completo y la
     /// corrida termina `Failed(Timeout)` con el uso medido hasta ese momento.
     pub timeout: Duration,
+    /// Aborto externo: el worker la activa si pierde el lease. El arnés mata el grupo de
+    /// procesos y la corrida termina `Failed(Cancelled)` con el uso medido hasta ahí.
+    pub cancel: CancelFlag,
+    /// Spool local de la corrida (ADR-0018): el arnés deja `pgid` (grupo de procesos) y
+    /// `stream.jsonl` (stdout redactado, línea a línea, a medida que llega) para poder
+    /// reconstruir el uso y matar huérfanos si el worker muere.
+    pub spool_dir: Option<PathBuf>,
+}
+
+/// Bandera de aborto compartida entre el worker (async) y el arnés (síncrono).
+#[derive(Debug, Clone, Default)]
+pub struct CancelFlag(Arc<AtomicBool>);
+
+impl CancelFlag {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +124,8 @@ pub enum FailureKind {
     RateLimited { message: String },
     /// Venció `RunRequest::timeout`; se mató el grupo de procesos.
     Timeout { after_ms: u64 },
+    /// Abortada desde afuera (`RunRequest::cancel`, p. ej. lease perdido); se mató el grupo.
+    Cancelled { after_ms: u64 },
     /// Error de API distinto de límite o login (`overloaded`, `server_error`, ...).
     Api { code: String, message: String },
     /// Resultado de error de la CLI (`error_during_execution`, `error_max_budget_usd`, ...).
@@ -121,6 +150,7 @@ impl FailureKind {
             Self::UsageLimit { .. } => "usage_limit",
             Self::RateLimited { .. } => "rate_limited",
             Self::Timeout { .. } => "timeout",
+            Self::Cancelled { .. } => "cancelled",
             Self::Api { .. } => "api_error",
             Self::Execution { .. } => "execution_error",
             Self::CorruptOutput { .. } => "corrupt_output",
@@ -151,6 +181,7 @@ impl FailureKind {
                 message: r(message),
             },
             Self::Timeout { after_ms } => Self::Timeout { after_ms },
+            Self::Cancelled { after_ms } => Self::Cancelled { after_ms },
             Self::Api { code, message } => Self::Api {
                 code: r(code),
                 message: r(message),

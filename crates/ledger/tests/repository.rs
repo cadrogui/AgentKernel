@@ -182,3 +182,34 @@ async fn unpriced_model_still_lands_in_ledger(pool: PgPool) {
     .unwrap_err();
     assert!(err.to_string().contains("check"), "{err}");
 }
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn append_run_once_is_idempotent_under_concurrency(pool: PgPool) {
+    let table = PriceTable::parse(V1, PriceVersion::new("sha-v1").unwrap()).unwrap();
+    let run = RunId::from_uuid(Uuid::from_u128(30));
+    seed_run(&pool, run).await;
+    let entries = vec![
+        price(&table, draft(run, "test-medium")),
+        price(&table, draft(run, "test-small")),
+    ];
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let repo = LedgerRepository::new(pool.clone());
+        let entries = entries.clone();
+        tasks.push(tokio::spawn(async move {
+            repo.append_run_once(run, &entries).await.unwrap().is_some()
+        }));
+    }
+    let mut inserted = 0;
+    for t in tasks {
+        if t.await.unwrap() {
+            inserted += 1;
+        }
+    }
+    assert_eq!(inserted, 1);
+    let stored = LedgerRepository::new(pool.clone())
+        .entries_for_run(run)
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 2);
+}

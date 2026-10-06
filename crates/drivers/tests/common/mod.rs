@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ak_domain::{RunId, TenantId};
-use ak_drivers::{FactoryConfig, Profile, ProfileFactory, RunRequest, SandboxEnv};
+use ak_drivers::{CancelFlag, FactoryConfig, Profile, ProfileFactory, RunRequest, SandboxEnv};
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -110,6 +110,8 @@ pub fn scenario(name: &str) -> Scenario {
         resume_session: None,
         env,
         timeout: Duration::from_secs(30),
+        cancel: CancelFlag::new(),
+        spool_dir: None,
     };
     Scenario {
         request,

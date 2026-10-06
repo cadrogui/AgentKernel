@@ -16,13 +16,13 @@ mod subscription;
 mod usage;
 
 pub use capabilities::{CacheBreakpoints, Capabilities, PromptLayer};
-pub use claude_cli::ClaudeCodeCli;
+pub use claude_cli::{ClaudeCodeCli, usage_from_stream};
 pub use env::SandboxEnv;
 pub use factory::{FactoryConfig, FactoryError, Profile, ProfileFactory, ProfileSpec, Role};
 pub use kinds::{HarnessKind, ProviderKind};
 pub use port::{
-    ExecutionPort, FailureKind, Harness, HealthError, Notification, PauseReason, ProviderAdapter,
-    RoleDirective, RunOutcome, RunRequest, RunResult,
+    CancelFlag, ExecutionPort, FailureKind, Harness, HealthError, Notification, PauseReason,
+    ProviderAdapter, RoleDirective, RunOutcome, RunRequest, RunResult,
 };
 pub use subscription::SubscriptionAdapter;
 pub use usage::{LedgerContext, RunUsage, TokenCounts, TurnUsage, ledger_drafts};

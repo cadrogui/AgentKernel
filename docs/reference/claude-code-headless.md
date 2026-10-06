@@ -82,6 +82,7 @@ Cada corrida termina en un `RunOutcome`:
 | `rate_limit_event` con `status: rejected`, texto "You've hit your … limit" / "usage limit", o el formato heredado `"Claude AI usage limit reached\|<epoch>"` (de ahí sale `resets_at`) | `Failed(UsageLimit { resets_at, limit_type })` | `failed` |
 | `error: rate_limit` o `api_error_status: 429` sin las señales anteriores | `Failed(RateLimited)`; **solo la suscripción** lo reclasifica como `UsageLimit` (`ProviderAdapter::refine_outcome`) | `failed` |
 | venció `RunRequest::timeout` | `Failed(Timeout)` | `failed` |
+| `RunRequest::cancel` activada (el worker perdió el lease) | `Failed(Cancelled)` | `failed` |
 | una línea que no es JSON u objeto sin `type` | `Failed(CorruptOutput { line })` | `failed` |
 | sin evento `result` | `Failed(MissingResult)` | `failed` |
 | `result.subtype = success` y `!is_error` | `Completed` | `finished` (`completed`) |
@@ -100,8 +101,9 @@ Un modelo que no está en la tabla (p. ej. `claude-opus-5-5[1m]`, que la CLI inf
 
 ## Suscripción: login y límite (E4-S5)
 
-- **Login:** `claude auth status --json` (verificado con `claude auth status --help`: `--json` es el formato por defecto). En 2.1.285 imprime `{loggedIn, authMethod, apiProvider, analyticsDisabled, projectsDirectory, configDirectory, apiKeySource?, email?, orgId?, orgName?, subscriptionType?}` y sale con 0 si hay login y 1 si no (leído del binario, no ejecutado). El health check exige `loggedIn: true`, salida 0 y `authMethod: "claude.ai"`; con otra credencial (p. ej. `api_key`) falla con `NotSubscription`. Solo se leen esos dos campos: el email y la organización no se guardan ni se loguean.
-- **Límite agotado:** se clasifica como `UsageLimit` con `resets_at` y `limit_type` del `rate_limit_event`. El adaptador devuelve `RoleDirective::Pause { reason: subscription_quota, resets_at, notification }`. Quién persiste la pausa del rol y emite la notificación (scheduler y canal, E5-S2/E7-S3) queda para el integrador.
+- **Login sin `HOME` del usuario (ADR-0018):** el worker le da a cada corrida un `HOME` vacío propio; la credencial es `CLAUDE_CODE_OAUTH_TOKEN` (generado con `claude setup-token`) pasado por `AK_AGENT_ENV`. Con el token, `auth status --json` informa `authMethod: "oauth_token"` (verificado por QA con la CLI real, sin llamar al modelo).
+- **Login:** `claude auth status --json` (verificado con `claude auth status --help`: `--json` es el formato por defecto). En 2.1.285 imprime `{loggedIn, authMethod, apiProvider, analyticsDisabled, projectsDirectory, configDirectory, apiKeySource?, email?, orgId?, orgName?, subscriptionType?}` y sale con 0 si hay login y 1 si no (leído del binario, no ejecutado). El health check exige `loggedIn: true`, salida 0 y `authMethod` `"claude.ai"` u `"oauth_token"`; con otra credencial (p. ej. `api_key`) falla con `NotSubscription`. Solo se leen esos dos campos: el email y la organización no se guardan ni se loguean.
+- **Límite agotado:** se clasifica como `UsageLimit` con `resets_at` y `limit_type` del `rate_limit_event`. El adaptador devuelve `RoleDirective::Pause { reason: subscription_quota, resets_at, notification }`. El worker (ADR-0018) deja de tomar jobs del rol hasta `resets_at` (estado en memoria) y agrega el evento `role.paused` con la notificación; la pausa persistida y el envío por canal siguen pendientes (E5-S2/E7-S3).
 - **Uso interno solamente:** Anthropic no permite ofrecer el login de claude.ai ni sus límites a terceros. La fábrica rechaza el perfil `subscription` fuera del tenant interno (E4-S1).
 - `claude -p` y el Agent SDK cuentan contra el plan de suscripción mientras Anthropic no cambie la política (en junio de 2026 pausó un cambio anunciado y avisará antes de retomarlo).
 

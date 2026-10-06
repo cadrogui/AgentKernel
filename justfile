@@ -19,6 +19,12 @@ dev: migrate
     set -euo pipefail
     cargo build --quiet -p ak-server -p ak-worker
     bin="${CARGO_TARGET_DIR:-target}/debug"
+    # El worker no arranca sin AK_CLAUDE_BIN explícito (ADR-0018): sin él, solo el server.
+    if [[ -z "${AK_CLAUDE_BIN:-}" ]]; then
+        echo "just dev: AK_CLAUDE_BIN no definido; corre solo ak-server (ver README, 'Correr el worker')" >&2
+        "$bin/ak-server" serve
+        exit $?
+    fi
     "$bin/ak-server" serve & server=$!
     "$bin/ak-worker" & worker=$!
     trap 'kill "$server" "$worker" 2>/dev/null || true' INT TERM EXIT
@@ -26,6 +32,31 @@ dev: migrate
     while kill -0 "$server" 2>/dev/null && kill -0 "$worker" 2>/dev/null; do sleep 1; done
     echo "just dev: ak-server o ak-worker terminó; apagando el otro" >&2
     exit 1
+
+# Esqueleto de punta a punta con el `claude` FALSO: crea un issue, lo corre el worker hasta terminar y muestra el estado
+demo: migrate
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --quiet -p ak-worker -p ak-cli
+    bin="${CARGO_TARGET_DIR:-target}/debug"
+    workspaces="$(mktemp -d "${TMPDIR:-/tmp}/ak-demo.XXXXXX")"
+    trap 'rm -rf "$workspaces"' EXIT
+    "$bin/akctl" issue create --role dev \
+        --title "Demo: actualizar el título del README" \
+        --body "Cambiar '# Proyecto' por '# Proyecto X' en README.md." \
+        --verify-cmd "test -d ."
+    # Nunca la CLI real: el binario es el falso de los tests y el escenario va por AK_AGENT_ENV.
+    AK_CLAUDE_BIN="$PWD/crates/drivers/tests/fixtures/fake-claude" \
+    AK_ROLES_DIR="$PWD/crates/ak-worker/tests/fixtures/roles" \
+    AK_WORKSPACES_DIR="$workspaces" \
+    AK_PRICES_FILE="$PWD/policies/prices.toml" \
+    AK_PRICE_VERSION="$(git log -1 --format=%h -- policies/prices.toml 2>/dev/null || echo sin-git)" \
+    AK_MAX_RUNS_PER_DAY="${AK_DEMO_MAX_RUNS:-20}" \
+    AK_AGENT_ENV=FAKE_CLAUDE_SCENARIO \
+    FAKE_CLAUDE_SCENARIO=success \
+    RUST_LOG="${RUST_LOG:-warn}" \
+        "$bin/ak-worker" --until-idle
+    "$bin/akctl" status
 
 # Levanta el Postgres 16 de desarrollo, espera a que esté sano y crea el usuario de la aplicación
 db-up:
