@@ -561,6 +561,13 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un recorte por presupuesto donde una capa puede quedar vacía.
 - Aplicaciones: 1
 
+### L-145 · Con E9-S2 el Postgres paralelo necesita también `AK_ADMIN_DATABASE_URL` · 2026-10-07 · estado: ACTIVA
+- Síntoma: con `DATABASE_URL` y `AK_APP_DATABASE_URL` apuntando a mi Postgres (5473), `just test` falló en `ak-api` con "database _sqlx_test_… does not exist" y `just demo` intentó crear la key contra el Postgres compartido de 5433 ("relation public.events does not exist").
+- Causa raíz: E9-S2 agregó el rol administrativo, y `AK_ADMIN_DATABASE_URL` tiene en el justfile un valor por defecto en 5433, que no sigue a `AK_PG_PORT`.
+- Regla: en un Postgres paralelo, exportar las cuatro (`COMPOSE_PROJECT_NAME`, `AK_PG_PORT`, `DATABASE_URL`, `AK_APP_DATABASE_URL`) más `AK_ADMIN_DATABASE_URL`, todas con el mismo puerto. Antes de validar, `grep -n 5433 justfile` para ver si apareció otra URL con default.
+- Trigger: un merge de main que agrega variables `*_DATABASE_URL` al justfile.
+- Aplicaciones: 1
+
 ### L-078 · Un here-doc con casos de ataque ejecutó comandos peligrosos en el host · 2026-10-06 · estado: PROMOVIDA (CLAUDE.md, de inmediato por gravedad)
 - Síntoma: QA, al agregar evasiones del clasificador a un archivo de casos con un here-doc de shell, incluyó un caso `bash <<EOF … EOF`; esa línea `EOF` cerró el here-doc y el resto de los casos se ejecutó en la Mac del usuario: unas 750 invocaciones de `aws iam delete-user` (fallaron por falta de credenciales en el perfil por defecto), `curl … | sh` contra un dominio que no resuelve, `vim -c ':!…'`. No llegaron a correr `git config core.sshCommand 'rm -rf ~'`, `sudo` ni `docker run aws-cli`. Sin daño verificado.
 - Causa raíz: se trató texto que es código hostil como si fuera inerte y se lo pasó por una shell; el delimitador del here-doc aparecía dentro del propio contenido.
