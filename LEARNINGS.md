@@ -609,3 +609,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: cuando la base acota fechas al presente, simular el tiempo envejeciendo los datos (el dueño mueve las fechas al pasado con la guarda apagada en la transacción del test), no adelantando el reloj de la aplicación.
 - Trigger: un test con `Clock::Manual` adelantado contra una tabla con guarda de fechas futuras.
 - Aplicaciones: 1
+
+### L-079 · Resolver conflictos de código ajeno "por unión" rompe el build · 2026-10-06 · estado: ACTIVA
+- Síntoma: al mergear Slack y E10-S1, la resolución automática del coordinador (concatenar los dos lados) dejó un delimitador sin cerrar en `http.rs` y no podía resolver choques de diseño: la tarea de L2 con `issue_events` del router frente a `correlation_id` del compilador.
+- Causa raíz: la unión sirve para docs y listas aditivas, no para código con cambios semánticos de las dos ramas.
+- Regla: el coordinador resuelve por unión solo docs (CLAUDE.md, README, ARCHITECTURE, LEARNINGS) y listas aditivas triviales. Si el conflicto es de código no trivial, `git merge --abort` y pedirle al coder de la rama que haga `git merge main` y resuelva con conocimiento del diseño. Antes de lanzar QA, pedirle a la rama que integre el main vigente.
+- Trigger: conflicto en `src/` o en `tests/` con hunks de más de unas pocas líneas por lado.
+- Aplicaciones: 1
