@@ -1,0 +1,119 @@
+# CLAUDE.md — AgentKernel
+
+Control plane para agentes de IA 100% autónomos, con el ahorro de tokens como requisito de diseño. Los agentes reciben objetivos medibles y deben cumplirlos; la plataforma decide cuándo despiertan, con qué contexto, con qué credenciales y cuánto pueden gastar. Nombre de trabajo: AgentKernel (renombrable).
+
+## Stack
+
+- Rust, edición 2024: plano de control y plano de ejecución completos. Workspace Cargo en `crates/`.
+- Python 3.12: solo `python/teams-adapter` (Microsoft 365 Agents SDK) y, si se necesita, `python/agent-sdk-harness`. Nada más vive en Python.
+- TypeScript estricto: solo `ui/` (fase 3).
+- Postgres 16: única base (event log, jobs, ledger, políticas, modelo del mundo).
+- Git: repo local (`main`), sin remoto por decisión del usuario (2026-10-05).
+- Herramientas externas, versiones fijadas en `infra/versions.toml`: Claude Code CLI (headless), RTK, Graphify, Limceron.
+
+## Invariantes (no se negocian en código ni en PRs)
+
+1. Ningún crate del plano de control (`domain`, `store`, `ingress`, `rules`, `scheduler`, `policy`, `broker`, `ledger`) importa clientes de LLM ni construye prompts. CI lo verifica (E0-S1).
+2. Ningún agente despierta sin trabajo accionable. La decisión es SQL. La métrica `wakes_idle_total` debe ser 0.
+3. Toda llamada a un modelo pasa por un driver o por el gateway y deja un asiento en el ledger. Sin asiento, no existió.
+4. La capa L0 del prompt es idéntica byte a byte para todos los agentes de un rol.
+5. Las credenciales son efímeras, las emite el broker y se inyectan en el sandbox. Nunca van en prompts, logs ni trazas.
+6. Autonomía total salvo la clase R3 (destrucción de datos, IAM, secretos). R3 exige aprobación humana atada al hash del artefacto y nunca se autoaprueba; el timeout rechaza.
+7. Cambios de política (`policies/*.cedar`), promoción de procedimientos y tabla de precios entran por PR revisado por humano.
+8. La salida de herramientas pasa por RTK dentro del sandbox. Las salidas largas se recortan en origen, no en el prompt.
+
+## Mapa de documentos
+
+- `docs/ARCHITECTURE.md`: componentes, lenguajes, responsabilidades, patrones y contratos.
+- `docs/BACKLOG.md`: doc canónico de epics, historias y criterios de aceptación.
+- `docs/ROADMAP.md`: roadmap vivo por sprint.
+- `docs/adr/`: decisiones de arquitectura. Toda decisión nueva es un ADR antes de implementar.
+- `docs/reference/`: notas sobre Paperclip, Claude Code headless y herramientas externas.
+- `docs/evals/`: baseline y resultados de experimentos.
+- `LEARNINGS.md`: errores y reglas (ver §2).
+
+Correspondencia con las reglas de abajo: el "doc canónico" es `docs/BACKLOG.md` y el roadmap vivo es `docs/ROADMAP.md`. No hay copias en la raíz: se borraron los duplicados el 2026-10-05.
+
+## Comandos
+
+Completar en E0-S1. `just --list` es la fuente de verdad.
+
+- `just dev`: levanta Postgres, server y worker.
+- `just test`, `just lint` (clippy con `-D warnings`), `just migrate`.
+- `just evals <perfil>`: corre el harness de evals.
+
+## 1. REGLA DE ORO — Persistencia post-tarea (NO NEGOCIABLE)
+
+> **Después de terminar CUALQUIER tarea, antes de cerrar la respuesta al usuario, actualizar SIEMPRE — en este orden:**
+>
+> 1. **Memoria persistente** (`/Users/mikelcarozzi/.claude/projects/-Users-mikelcarozzi-Documents-Desarrollo-IA-plataforma-agentes/memory/`) — agregar/actualizar entradas tipo `user`, `feedback`, `project`, `reference`.
+> 2. **`LEARNINGS.md`** — registrar errores cometidos y resoluciones (bucle de mejora automática, ver §2).
+> 3. **`CLAUDE.md`** — si la tarea reveló una nueva regla operativa, convención del proyecto, comando frecuente o decisión arquitectónica, agregarla acá.
+> 4. **`docs/ROADMAP.md`** — actualizar siempre que se cierre un sprint, se planifique uno nuevo, o se reordenen sprints futuros. Es el roadmap vivo.
+> 5. **Documentación / ADRs** — si la tarea cambió arquitectura, schemas, contratos o decisiones técnicas, actualizar `docs/adr/` o el `.md` canónico correspondiente.
+> 6. **Artefactos del repo** — README de paquete tocado, OpenAPI specs, schemas, etc.
+
+**Motivo (no olvidar):** Mikel ya perdió contexto valioso por sesiones cerradas sin persistir. Cada tarea sin actualización es deuda técnica que vuelve a aparecer la próxima sesión y obliga a re-explicar todo. La regla existe para que la próxima sesión arranque con TODO el conocimiento de la anterior.
+
+**Cómo aplicar:**
+- No depender solo del contexto de la conversación. Asumir que la sesión puede cortarse en cualquier momento.
+- Si una decisión cuesta más de 5 minutos de discusión, capturarla en el archivo que corresponda **antes** de implementar.
+- Al terminar una tarea, decir explícitamente al usuario qué se actualizó (1 línea: "Actualicé memoria + LEARNINGS + CLAUDE.md").
+
+---
+
+## 2. Bucle de mejora automática (patrón Boris Cherny)
+
+> **Cada vez que cometas un error — y cada vez que el usuario te corrija — documentarlo en `LEARNINGS.md` con:**
+>
+> 1. **Síntoma** — qué hice mal o qué falló.
+> 2. **Causa raíz** — por qué pasó (no superficial: la causa real).
+> 3. **Regla** — qué haré distinto la próxima vez, en forma de instrucción ejecutable.
+> 4. **Trigger** — cómo reconocer la situación en el futuro para aplicar la regla.
+
+**Reglas del bucle:**
+
+- **Documentar todo error**, incluso si parece menor. La acumulación es la que da el valor.
+- **Si una regla en `LEARNINGS.md` se aplica más de 3 veces y es estable, promoverla a `CLAUDE.md`** como convención del proyecto. `LEARNINGS.md` es el laboratorio; `CLAUDE.md` es la doctrina.
+- **Antes de empezar tareas no triviales, leer `LEARNINGS.md`**. Esto previene repetir errores ya documentados.
+- **Si una regla resulta equivocada con nueva evidencia, marcarla `DEPRECATED`** y registrar por qué — no borrar, el histórico tiene valor.
+
+**Formato de entrada en `LEARNINGS.md`:** ver template en cabecera de ese archivo.
+
+---
+
+## 3. Reglas de código
+- **Idioma:** Comentarios y documentación interna en **español**. Identificadores (variables, funciones, tipos, crates) en **inglés**. Mensajes de la UI y de la CLI en español por defecto.
+- **Comentarios:** por default, ninguno. Solo cuando el "porqué" no es obvio (constraint regulatorio, workaround, invariante sutil).
+- **Sin features especulativos.** No agregar abstracciones para "futuros casos". Tres líneas similares > abstracción prematura.
+- **Tipos fuertes en todos los lados:** tipos exhaustivos en Rust (enums con `match` sin `_` comodín en máquinas de estado), Pydantic en Python, TypeScript estricto en `ui/`.
+- **Rust:** `#![forbid(unsafe_code)]` en todos los crates salvo `supervisor`; clippy con `-D warnings`; errores con `thiserror` en librerías y `anyhow` solo en binarios.
+
+## 4. Workflow operativo de cada tarea
+
+Para cualquier tarea no trivial, seguir este flujo:
+
+1. **Leer LEARNINGS.md** (prevenir repetir errores documentados).
+2. **Leer el doc canónico relevante** (`docs/BACKLOG.md` define alcance y criterios de aceptación por historia; `docs/ARCHITECTURE.md` los contratos).
+3. **Confirmar scope con el usuario** si la tarea es ambigua o destructiva. No asumir.
+4. **Implementar** la unidad mínima útil — no inflar.
+5. **Validar acceptance criteria** de la historia (el agente `qa` corre `just test` y `just lint`).
+6. **Aplicar §1 — REGLA DE ORO**: actualizar memoria, LEARNINGS, CLAUDE.md, docs/artefactos. **Antes** de declarar la tarea terminada.
+7. **Reportar al usuario** en 1-2 líneas: qué se hizo + qué se persistió.
+
+---
+
+## 5. Acciones destructivas / sensibles
+
+**Siempre pedir confirmación antes de:**
+- `git push --force`, `git reset --hard`, `git rebase` interactivo
+- Borrar branches/tags
+- `git push` a cualquier remoto (por ahora el historial git es solo local)
+- Editar una migración ya aplicada (las migraciones son versionadas y append-only)
+- Cambios en `policies/`, `roles/` o `infra/versions.toml` (invariante 7: PR revisado por humano)
+- Downgrade de dependencias en `Cargo.toml`, `pyproject.toml` o `package.json`
+
+**Nunca, sin permiso explícito:**
+- `--no-verify` en commits
+- Skip de pre-commit hooks
+

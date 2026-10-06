@@ -1,0 +1,445 @@
+# Arquitectura de AgentKernel
+
+Control plane para agentes de IA 100% autónomos que reciben objetivos medibles y deben cumplirlos, con el costo en tokens como función objetivo. La metáfora no es una empresa con organigrama, sino un sistema operativo con compilador JIT: el LLM es el intérprete lento para trabajo nuevo; todo lo recurrente se cristaliza en procedimientos deterministas.
+
+## 1. Alcance
+
+Dentro del alcance:
+- Ingesta de eventos (GitHub, GitLab, Alertmanager/Grafana, hooks firmados, Slack, Teams).
+- Decisión determinista de cuándo despertar a un agente, con qué contexto y con qué credenciales.
+- Ejecución de agentes en sandbox con dos arneses (Claude Code headless y loop propio) y varios proveedores.
+- Ledger de tokens, presupuestos y circuit breakers.
+- Objetivos con key results medibles, verificadores y cierre autónomo.
+- Aprobación humana solo para acciones irreversibles (R3).
+- Cristalización de trabajo recurrente en procedimientos Limceron (fase 3).
+
+Fuera del alcance (por ahora): billing para terceros, SSO, UI colaborativa, agentes conversacionales de propósito general.
+
+## 2. Invariantes
+
+Las ocho reglas están en `CLAUDE.md`. Resumen operativo:
+
+| # | Invariante | Dónde se verifica |
+|---|---|---|
+| 1 | El plano de control nunca llama a un LLM ni construye prompts | CI (grep de dependencias y endpoints por crate) |
+| 2 | Cero wakes sin trabajo accionable | `wakes_idle_total == 0`, soak test |
+| 3 | Toda llamada a modelo deja asiento en el ledger | Decorador de medición obligatorio en `ExecutionPort` |
+| 4 | L0 idéntica por rol | Hash de L0 en cada corrida |
+| 5 | Credenciales efímeras y fuera del prompt | Broker + redacción + grep de trazas |
+| 6 | Autonomía total salvo R3 | Cedar + PEP en sandbox |
+| 7 | Políticas, procedimientos y precios por PR | CODEOWNERS + CI |
+| 8 | RTK en sandbox | Telemetría de RTK por corrida |
+
+## 3. Vista de componentes
+
+```mermaid
+flowchart TB
+  subgraph EXT["Fuentes externas"]
+    GH[GitHub / GitLab]
+    MON[Alertmanager / Grafana]
+    HK[Hooks firmados]
+    SL[Slack]
+    TM[Teams]
+  end
+
+  subgraph CP["Plano de control · Rust · ak-server"]
+    ING[ingress]
+    LOG[(event log)]
+    RUL[rules]
+    SCH[scheduler]
+    POL[policy + broker]
+    LED[ledger]
+    WM[worldmodel]
+    API[api]
+    GWY[gateway LLM]
+  end
+
+  subgraph EP["Plano de ejecución · Rust · ak-worker"]
+    SUP[supervisor]
+    CTX[context]
+    DRV[drivers]
+    VER[verifiers]
+    PRC[procedures]
+  end
+
+  subgraph PYT["Python"]
+    TA[teams-adapter]
+  end
+
+  subgraph LC["Limceron"]
+    BIN[binarios cristalizados]
+  end
+
+  subgraph UI["TypeScript"]
+    DASH[ui]
+  end
+
+  subgraph PROV["Proveedores"]
+    CLA[Claude: suscripción y API]
+    CLD[Bedrock, Vertex, Foundry]
+    OAI[OpenAI-compatible y local]
+  end
+
+  GH --> ING
+  MON --> ING
+  HK --> ING
+  SL --> API
+  TM --> TA --> API
+  DASH --> API
+  ING --> LOG --> RUL --> SCH
+  WM --> SCH
+  SCH --> SUP
+  POL --> SUP
+  POL -- tarjetas R3 --> API
+  SUP --> DRV
+  SUP --> PRC --> BIN
+  WM --> CTX --> DRV
+  DRV --> CLA
+  DRV --> CLD
+  DRV --> OAI
+  BIN --> GWY
+  GWY --> CLA
+  GWY --> OAI
+  DRV --> VER --> LOG
+  DRV --> LED
+  GWY --> LED
+```
+
+Para el MVP, `ak-server` y `ak-worker` son dos binarios de un monolito modular (ADR-0013). Los crates no se comunican por red entre sí; comparten Postgres y la cola de jobs.
+
+## 4. Componentes, lenguajes y responsabilidades
+
+| Componente | Crate / paquete | Lenguaje | Responsabilidad | Patrones | Fase |
+|---|---|---|---|---|---|
+| Dominio | `crates/domain` | Rust | Tipos, eventos canónicos, máquinas de estado (issue, run, approval, procedure), clases de riesgo | Tipos exhaustivos, State | 0 |
+| Store | `crates/store` | Rust | sqlx, migraciones, repositorios, outbox transaccional, proyecciones | Repository, Outbox | 0 |
+| Ingress | `crates/ingress` | Rust | Verificar firmas, normalizar payloads, idempotencia | Pipes & Filters, Message Translator, Idempotent Receiver | 1 |
+| Reglas | `crates/rules` | Rust | Enrutar eventos, agrupar en ventanas, enriquecer incidentes en código | Content-Based Router, Aggregator, Content Enricher | 1–2 |
+| Scheduler | `crates/scheduler` | Rust | Cola con leases, prioridad, bulkheads, agrupación por TTL de rol, "cero wakes sin trabajo" | Competing Consumers, Strategy (TTL) | 1–2 |
+| Políticas y broker | `crates/policy`, `crates/broker` | Rust | Clasificar riesgo R0–R3, decidir con Cedar, saga de aprobación, credenciales efímeras | PDP/PEP, Specification, Process Manager, Object-capability | 1 |
+| Ledger | `crates/ledger` | Rust | Uso canónico, tokens ponderados, precios versionados, presupuestos, circuit breaker | Append-only ledger, Token Bucket, Circuit Breaker | 1 |
+| Modelo del mundo | `crates/worldmodel` | Rust | Grafo tipado (servicio, repo, entorno, deploy, incidente, decisión) proyectado desde el event log | CQRS read model | 2 |
+| API | `crates/api` | Rust (axum, utoipa) | Contrato OpenAPI para UI, canales y CLI; auth | Hexagonal (puerto primario) | 1 |
+| CLI | `crates/cli` (`akctl`) | Rust | Operación, aprobaciones autenticadas, `policy check` para el PEP del sandbox | Command | 1 |
+| Canal Slack | `crates/channels-slack` | Rust (slack-morphism, Socket Mode) | Tarjetas R3, comandos, digest, mapeo hilo↔issue | Adapter, Command | 1 |
+| Canal Teams | `python/teams-adapter` | Python (M365 Agents SDK, pydantic) | Lo mismo que Slack vía Adaptive Cards; habla con la API Rust | Adapter | 2 |
+| Supervisor | `crates/supervisor` | Rust (bollard) | Sandbox por corrida, límites, egress allowlist, inyección de credenciales, RTK, trazas | Bulkhead, Supervision tree | 1 |
+| Drivers | `crates/drivers` | Rust | `ExecutionPort`; arneses (Claude Code CLI, loop propio) × proveedores; decoradores de medición, presupuesto, reintento | Bridge, Adapter (anticorrupción), Decorator, Factory, Template Method, Null Object | 1–2 |
+| Compilador de contexto | `crates/context` | Rust | Capas L0/L1/L2, presupuestos por capa, breakpoints de cache, skills por divulgación progresiva, handoff, Graphify | Builder, Chain of Responsibility, Memento, Strategy (render por proveedor) | 2 |
+| Verificadores | `crates/verifiers` | Rust | CI, tests en sandbox, políticas de diff, aserciones sobre plan de Terraform, canary y rollback | Composite, Specification | 1–2 |
+| Evals | `crates/evals` | Rust | Harness reproducible, matriz de perfiles, reportes | — | 0, 2 |
+| Procedimientos | `crates/procedures` | Rust | Runner de binarios Limceron, pipeline de promoción, replay, detección de candidatos | State machine, Shadow/Canary | 3 |
+| Gateway LLM | `crates/gateway` | Rust | Proxy OpenAI-compatible y Anthropic-compatible para procedimientos y plugins; medición, rate limit, breaker | Proxy, Rate Limiter | 3 |
+| Host de plugins | `crates/wasm-host` | Rust (wasmtime) | Plugins de terceros con capacidades y límites | Microkernel, Capability | 4 |
+| UI | `ui/` | TypeScript (React) | Dashboard, cola de aprobaciones, biblioteca de procedimientos | — | 3 |
+| Arnés Agent SDK | `python/agent-sdk-harness` | Python | Solo si hacen falta tools o hooks en proceso | Bridge (implementación) | 4, opcional |
+
+El gateway vive en el plano de control pero no viola el invariante 1: reenvía llamadas que inician los procedimientos y las mide; no construye prompts ni decide con un modelo.
+
+## 5. Flujos clave
+
+### 5.1 Evento → corrida → verificación
+
+```mermaid
+sequenceDiagram
+  participant S as Fuente
+  participant I as ingress
+  participant L as event log
+  participant R as rules
+  participant Q as scheduler
+  participant W as ak-worker
+  participant D as driver
+  participant V as verifiers
+  participant G as ledger
+
+  S->>I: webhook firmado
+  I->>I: verificar firma, normalizar, dedupe_key
+  I->>L: append(evento)
+  L-->>R: notify (outbox)
+  R->>R: enrutar, agrupar en ventana, enriquecer
+  R->>Q: upsert issue + job (prioridad, rol, riesgo)
+  Q->>Q: ¿accionable? ¿rol caliente? ¿cupo?
+  Q-->>W: lease(job)
+  W->>W: sandbox + credenciales efímeras
+  W->>D: run(contexto L0+L1+L2, perfil)
+  D-->>G: uso normalizado por turno
+  D-->>W: resultado + handoff
+  W->>V: verificar (tests, diff, CI, plan)
+  V-->>L: append(run.finished, verdict)
+  L-->>Q: cerrar issue o reprogramar
+```
+
+### 5.2 Acción R3 → aprobación → credencial
+
+```mermaid
+sequenceDiagram
+  participant A as agente (sandbox)
+  participant P as PEP (hook / interceptor)
+  participant C as policy (Cedar)
+  participant K as broker
+  participant H as humano (Slack/Teams)
+  participant Q as scheduler
+
+  A->>P: tool call (p. ej. aws iam create-policy)
+  P->>C: clasificar riesgo + autorizar
+  C-->>P: R3: requiere aprobación
+  P-->>A: bloqueado, emitir solicitud estructurada
+  A->>Q: run termina con approval_request(hash del artefacto)
+  Q->>H: tarjeta determinista (plan, diff, rollback, riesgo)
+  H-->>Q: aprobar / rechazar / cambios (o timeout = rechazo)
+  Q->>K: emitir credencial atada a approval_id (si aprobado)
+  Q->>A: wake en frío con handoff + credencial efímera
+```
+
+La corrida nunca espera abierta. Esperar a un humano cuesta cero tokens.
+
+### 5.3 Cristalización (fase 3)
+
+```mermaid
+flowchart LR
+  T[≥3 trazas exitosas del mismo fingerprint] --> C[rol cristalizador escribe .lceron.md + tests]
+  C --> B[limceron build + audit]
+  B --> RP[replay contra event log]
+  RP --> SH[shadow: en paralelo, sin efectos]
+  SH --> CN[canary: X% de eventos reales]
+  CN --> PR[promovido]
+  PR -- entropy halt o verificador falla --> DE[desoptimizado: vuelve al agente]
+```
+
+## 6. Máquinas de estado
+
+```mermaid
+stateDiagram-v2
+  [*] --> open
+  open --> queued: accionable
+  queued --> leased: lease
+  leased --> verifying: run terminó
+  leased --> waiting_approval: R3 solicitado
+  waiting_approval --> queued: aprobado
+  waiting_approval --> blocked: rechazado o timeout
+  verifying --> done: verificadores ok
+  verifying --> queued: falla recuperable
+  verifying --> failed: intentos agotados
+  queued --> paused: breaker o presupuesto
+  paused --> queued: reset
+  blocked --> queued: humano reabre
+```
+
+```mermaid
+stateDiagram-v2
+  [*] --> candidate
+  candidate --> shadow: build + audit + replay ok
+  shadow --> canary: paridad en N eventos
+  canary --> promoted: verificadores ok en ventana
+  shadow --> retired: paridad insuficiente
+  canary --> candidate: falla (deopt)
+  promoted --> candidate: entropy halt o falla (deopt)
+  promoted --> retired: reemplazado
+```
+
+Estados de `run`: `starting`, `running`, `awaiting_tool` (herramienta larga en background), `finished`, `failed`, `aborted_budget`. Estados de `approval`: `requested`, `approved`, `rejected`, `expired`, `superseded` (cambió el hash).
+
+## 7. Modelo de datos
+
+Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fase 4).
+
+| Tabla | Campos clave |
+|---|---|
+| `events` | id, tenant_id, seq, source, kind, dedupe_key (único por tenant), payload jsonb, correlation_id, occurred_at, received_at. Append-only: sin UPDATE ni DELETE |
+| `issues` | id, tenant_id, objective_id, title, body, state, priority, risk_class, fingerprint, role, attempts, created_from_event |
+| `objectives` | id, tenant_id, title, description, owner_role, status, deadline |
+| `key_results` | id, objective_id, metric, target, current, source (verifier / prometheus / forge), updated_at |
+| `jobs` | id, issue_id, role, state, priority, lease_until, worker_id, attempts, not_before, coalesce_key |
+| `runs` | id, job_id, issue_id, role, profile (harness, provider, model), state, session_ref, l0_hash, handoff jsonb, trace_ref, started_at, ended_at, outcome |
+| `ledger_entries` | id, tenant_id, run_id, role, profile, provider, model, input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens, weighted_tokens, cost_micros, price_version, recorded_at |
+| `budgets` | scope_kind (tenant/objective/role/procedure), scope_id, period, limit_weighted, limit_cost_micros, soft_pct, hard_pct |
+| `approvals` | id, run_id, action_class, artifact_hash, summary jsonb, state, requested_at, decided_by, decided_at, expires_at, channel_ref |
+| `credentials_issued` | id, run_id, approval_id, kind, scope jsonb, issued_at, expires_at. Nunca el secreto |
+| `roles` | name, charter_ref, tools jsonb, skills jsonb, model_defaults, ttl_policy, budget_defaults, capabilities |
+| `policy_versions` | id, git_sha, loaded_at |
+| `procedures` | id, name, fingerprint, source_ref, binary_ref, state, capabilities jsonb, stats jsonb |
+| `wm_nodes`, `wm_edges` | grafo tipado, reconstruible desde `events` |
+| `outbox` | id, event_id, published_at |
+
+## 8. Contratos
+
+### 8.1 Evento canónico
+
+```text
+CanonicalEvent {
+  id, tenant_id, source: github|gitlab|alertmanager|grafana|hook|slack|teams|internal,
+  kind: "pr.opened" | "check_suite.completed" | "alert.firing" | ...,
+  dedupe_key, correlation_id, occurred_at,
+  subject: { repo?, pr?, service?, env?, fingerprint? },
+  payload: jsonb (normalizado, sin el payload crudo),
+  raw_ref: puntero al payload crudo en object store
+}
+```
+
+### 8.2 Uso canónico
+
+```text
+Usage {
+  input_tokens, cache_write_tokens, cache_write_ttl: 5m|1h|none,
+  cache_read_tokens, output_tokens, provider_cost_micros?: Option
+}
+weighted = input + 1.25·cache_write_5m + 2.0·cache_write_1h + 0.1·cache_read + r_out·output
+r_out = precio_output / precio_input del modelo (tabla versionada)
+```
+
+Los tokens ponderados son la métrica canónica (ADR-0010). El costo en dinero se deriva y depende del proveedor; en local es cero pero los tokens se miden igual.
+
+### 8.3 Puerto de ejecución
+
+```text
+trait ExecutionPort {
+  fn capabilities(&self) -> Capabilities;      // cache_ttl_1h, tool_search, context_editing, memory_tool, logprobs...
+  fn run(&self, job: RunRequest) -> RunResult;  // RunResult incluye Usage por turno, handoff, artefactos, intents bloqueados
+}
+```
+
+Bridge: `Harness { ClaudeCodeCli, OwnLoop }` × `ProviderAdapter { Subscription, AnthropicApi, Bedrock, Vertex, Foundry, OpenAICompat, Local }`. La fábrica rechaza combinaciones inválidas (suscripción solo con la CLI y solo para el tenant interno).
+
+### 8.4 Handoff (Memento)
+
+```text
+Handoff {
+  issue_id, run_id, done: [..], pending: [..], decisions: [..],
+  files_touched: [..], next_step, blockers: [..], budget_used
+}
+```
+
+Máximo 2.000 tokens. Se escribe al terminar cada corrida y se inyecta en L2 del siguiente wake.
+
+### 8.5 Paquete de incidente (Content Enricher, sin LLM)
+
+```text
+IncidentPackage {
+  alert: { name, severity, fingerprint, labels, since },
+  recent_deploys: [..], commits_since_last_healthy: [..],
+  metrics_snapshot: {..}, log_errors_deduped: [..] (≤ 50),
+  runbook_ref?, related_incidents: [..]
+}
+```
+
+Máximo 4.000 tokens; se construye en menos de 10 segundos.
+
+## 9. Políticas de tokens
+
+### 9.1 Capas del prompt
+
+| Capa | Contenido | Cache | Varía por |
+|---|---|---|---|
+| L0 | Charter del rol, tools mínimas, metadatos de skills (nombre y descripción) | 1 h compartida | rol |
+| L1 | Brief del proyecto (sustituye a CLAUDE.md) | 1 h | proyecto |
+| L2 | Tarea, handoff, subgrafo de código con presupuesto, paquete de incidente | sin cache | wake |
+| Bajo demanda | Cuerpos de skills, memoria, archivos, tools diferidas | — | — |
+
+### 9.2 TTL y agrupación
+
+- La unidad es el rol. Cualquier wake renueva el prefijo compartido.
+- Si la separación media entre wakes del rol es menor a 60 minutos, TTL de 1 hora; si no, 5 minutos.
+- Trabajo no urgente espera en ventana para salir en ráfaga con el rol caliente. Incidentes y menciones humanas pasan directo.
+- Resume solo si el agente vuelve a la misma tarea dentro del TTL; si no, sesión nueva con handoff.
+- Herramientas largas (tests, `terraform apply`) corren en background; la corrida termina y un evento la despierta.
+- Sin pings para mantener el cache tibio.
+
+### 9.3 Router de modelos
+
+| Trabajo | Modelo |
+|---|---|
+| Triage, resúmenes, handoff, relleno de parámetros de procedimientos | pequeño |
+| Desarrollo y operación | medio |
+| Escalación tras N fallos, riesgo alto o planificación de objetivo | grande |
+
+Failover solo entre wakes: el cache no viaja entre proveedores.
+
+### 9.4 Herramientas externas
+
+- RTK en el sandbox, con hook PreToolUse y filtros propios (Terraform).
+- Graphify como CLI, solo para roles que navegan código, con presupuesto por consulta.
+- Limceron como destino de cristalización; `ask()` apunta al gateway.
+
+## 10. Seguridad y autonomía
+
+### 10.1 Clases de riesgo
+
+| Clase | Definición | Ejemplos | Control |
+|---|---|---|---|
+| R0 | Lectura | get/list/describe, `terraform plan`, `kubectl get/logs`, SELECT | ninguno |
+| R1 | Cambio reversible o versionado en no-prod | commit, PR, deploy a dev/staging, config en git | verificadores |
+| R2 | Cambio en prod con rollback automatizado | rollout, scale, feature flag, merge a main, `terraform apply` sin destruir estado | verificadores + canary + breaker |
+| R3 | Irreversible | borrar datos (tablas, buckets, volúmenes, snapshots, PVC), `terraform destroy` de recursos con estado, `git push --force`, borrar ramas o tags remotos, IAM (usuarios, roles, políticas, RBAC cluster-wide), secretos (crear, rotar, leer en claro, KMS) | aprobación humana atada al hash |
+
+Desconocido → R2, nunca R0. La lista vive en `policies/risk.toml` y los casos en tests table-driven.
+
+### 10.2 PDP y PEP
+
+- PDP: `cedar-policy` evalúa (principal=rol, action, resource=recurso+entorno, context=riesgo, approval_id).
+- PEP en el loop propio: interceptor de tool calls antes de ejecutar.
+- PEP en Claude Code CLI: hook PreToolUse que llama a `akctl policy check` (local, determinista) y bloquea con mensaje.
+- Las políticas se versionan en `policies/*.cedar` con fixtures de autorización en CI.
+
+### 10.3 Broker de credenciales
+
+- GitHub App: tokens de instalación (1 h) con permisos por repo.
+- AWS: `AssumeRole` con session policy por corrida, 15–60 min.
+- Kubernetes: `TokenRequest` sobre una ServiceAccount por rol con RBAC mínimo.
+- Credenciales R3 solo se emiten con `approval_id` aprobado y vigente.
+- Se inyectan como archivos o variables en el sandbox; la salida se redacta.
+
+### 10.4 Sandbox
+
+Un contenedor por corrida desde la imagen base (`infra/sandbox/`), con límites de CPU, memoria y pids, egress por allowlist y timeout. Un reconciliador limpia contenedores huérfanos.
+
+## 11. Layout del repositorio
+
+```text
+.
+├── CLAUDE.md
+├── LEARNINGS.md
+├── Cargo.toml                # workspace
+├── justfile
+├── crates/
+│   ├── domain/ store/ ingress/ rules/ scheduler/ policy/ broker/ ledger/
+│   ├── worldmodel/ api/ cli/ channels-slack/ supervisor/ drivers/ context/
+│   ├── verifiers/ evals/ procedures/ gateway/ wasm-host/
+│   ├── ak-server/            # binario: api + ingress + rules + scheduler + policy
+│   └── ak-worker/            # binario: supervisor + drivers + context + verifiers
+├── python/
+│   └── teams-adapter/
+├── ui/                       # fase 3
+├── policies/                 # *.cedar, risk.toml, fixtures
+├── roles/                    # charter y configuración por rol
+├── infra/
+│   ├── docker-compose.yml
+│   ├── sandbox/Dockerfile    # claude CLI, rtk, gh, git, kubectl, terraform (versiones fijas)
+│   └── versions.toml
+├── migrations/
+├── evals/                    # set de issues y fixtures
+└── docs/
+    ├── ARCHITECTURE.md  BACKLOG.md  ROADMAP.md
+    ├── adr/  reference/  evals/
+```
+
+## 12. Observabilidad
+
+- `tracing` + OpenTelemetry con `correlation_id` de punta a punta: evento → job → run → asientos → aprobación.
+- Métricas Prometheus: `weighted_tokens_per_delivered_issue`, `cache_hit_ratio{role}`, `wakes_idle_total` (debe ser 0), `rtk_bytes_saved_total`, `approvals_pending_age_seconds`, `crystallization_rate`, `breaker_trips_total`.
+- Trazas completas en object store con retención y redacción.
+
+## 13. Estrategia de pruebas
+
+| Nivel | Herramienta | Qué cubre |
+|---|---|---|
+| Unitarias | `cargo test` | máquinas de estado, clasificador de riesgo, fórmula de tokens, parsers |
+| Propiedad | `proptest` | scheduler (exactly-once por lease), coalescing, presupuestos |
+| Integración | `testcontainers` (Postgres) | repositorios, outbox, leases concurrentes, RLS |
+| Contrato | fixtures grabadas | webhooks de GitHub/GitLab/Alertmanager, stream-json de Claude Code, respuestas de proveedores |
+| Políticas | fixtures Cedar en CI | cada regla R0–R3 con casos positivos y negativos |
+| Evals | `crates/evals` | tokens ponderados por issue, tasa de éxito, por perfil |
+| Soak | entorno dev 24 h | cero wakes ociosos, sin contenedores huérfanos |
+
+## 14. Decisiones
+
+Ver `docs/adr/`. Las que condicionan todo lo anterior: ADR-0001 (lenguajes), ADR-0003 (cero wakes sin trabajo), ADR-0004 (prefijo propio), ADR-0007 (autonomía salvo R3), ADR-0010 (tokens ponderados).
