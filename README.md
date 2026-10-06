@@ -13,18 +13,18 @@ La idea en una línea: un sistema operativo con compilador JIT. El LLM es el int
 ## Estructura
 
 - `crates/`: todo el código Rust (plano de control y de ejecución). Workspace Cargo con 22 crates (`ak-<nombre>`); por ahora solo esqueletos.
-- `scripts/`: `lint-arch.sh` (guarda del invariante 1) y su prueba negativa.
+- `scripts/`: `lint-arch.sh` (guarda del invariante 1) y su prueba negativa; `sandbox-build.sh`, `sandbox-build-args.sh` y `sandbox-verify.sh` (imagen del sandbox).
 - `.githooks/`: pre-commit con fmt y clippy (`just install-hooks`).
 - `.github/`: CI (`workflows/ci.yml`) y `CODEOWNERS`.
 - `python/`: solo el adaptador de Teams y, si hace falta, el arnés del Agent SDK.
 - `ui/`: dashboard en TypeScript (fase 3).
 - `policies/`: Cedar, clases de riesgo, ruteo, precios.
 - `roles/`: charter y configuración por rol.
-- `infra/`: docker-compose, imagen del sandbox, versiones fijadas.
+- `infra/`: `versions.toml` (versiones y sha256 fijados), `sandbox/` (Dockerfile de la imagen del sandbox, filtro de RTK para Terraform y fixture de prueba).
 - `docs/`: arquitectura, backlog, roadmap, ADRs, referencias y evals.
 
 ## Estado
 
-E0-S1 hecha (2026-10-05): workspace, `justfile`, CI, pre-commit, `lint-arch` y CODEOWNERS. Repo git local, sin remoto. Siguientes: E0-S2 (Postgres y migraciones) y E0-S3 (dominio).
+E0-S1 hecha (2026-10-05): workspace, `justfile`, CI, pre-commit, `lint-arch` y CODEOWNERS. Repo git local, sin remoto. Siguientes: E0-S2 (Postgres y migraciones) y E0-S3 (dominio). E0-S6 en QA: imagen del sandbox (`just sandbox-build`, `just sandbox-verify`; requiere Docker y gitleaks).
 
 Primer uso de un clon: `just install-hooks`, luego `just lint`, `just test` y `just lint-arch`.

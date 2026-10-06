@@ -82,3 +82,31 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: los scripts de `scripts/` y `.githooks/` se limitan a bash 3.2 (sin `mapfile`, `declare -A`, `${var,,}`) y a flags de grep/sed comunes a BSD y GNU; se prueban localmente antes de subir a CI.
 - Trigger: escribir o editar un script de shell del repo.
 - Aplicaciones: 1
+
+### L-010 · En RTK, `tail_lines` recorta lo que dejó `keep_lines_matching` · 2026-10-05 · estado: ACTIVA
+- Síntoma: el plan acordado para el filtro de Terraform ("conservar destroy/replace y las últimas 15 líneas", R14) no se puede expresar en rtk 0.46.0. Con `keep_lines_matching` + `tail_lines = 4` y 50 líneas `destroy`, la salida fue `... (46 lines omitted)` y las últimas 4.
+- Causa raíz: el pipeline de filtros TOML es secuencial (keep/strip → head/tail → max_lines), no una unión. Además, si la salida filtrada es corta, RTK entrega la cruda.
+- Regla: en filtros que no pueden perder líneas (R3), usar solo `keep_lines_matching`, sin `tail_lines` ni `max_lines`, y conservar el resumen final por patrón (`^Plan: `, `^Changes to Outputs:`, `^Note: `...). Probar el filtro con una salida mayor que cualquier límite configurado.
+- Trigger: escribir o tocar un filtro en `infra/sandbox/rtk/`, o un bump de RTK (verificar si cambió el orden).
+- Aplicaciones: 1
+
+### L-011 · Filtros globales de RTK: confianza, `~/.claude` y ruta por SO · 2026-10-05 · estado: ACTIVA
+- Síntoma: un `filters.toml` global válido no se aplicaba; `rtk init -g` falló con "Failed to create temp file in ~/.claude".
+- Causa raíz: (1) RTK ignora en silencio los filtros globales no confiados; la confianza es un sha256 en `trusted_filters.json`. (2) `rtk init -g` no crea `~/.claude`. (3) En Linux el filtro va en `~/.config/rtk/filters.toml`; en macOS `rtk init` busca en `~/Library/Application Support/rtk/` y la ejecución en `~/.config/rtk/`.
+- Regla: crear `~/.claude` antes de `rtk init -g ... --trust-filters`; dejar `filters.toml` de solo lectura (si cambia, pierde la confianza y vuelve el filtro incluido); experimentar con filtros en Linux (contenedor), no en macOS.
+- Trigger: instalar o cambiar filtros de RTK en la imagen o en un HOME aislado.
+- Aplicaciones: 1
+
+### L-012 · El guard del worktree bloquea comandos con `git` o nombres calculados · 2026-10-05 · estado: ACTIVA
+- Síntoma: comandos de Bash rechazados en un worktree aislado: `git` precedido de `cd`, variables con la ruta, `docker run ... bash -c '... git ...'`, o un script ejecutado por ruta absoluta con espacios.
+- Causa raíz: el hook reescribe `git` a `rtk git` y el guard no puede probar que el comando se queda en el worktree.
+- Regla: usar `git -C "<ruta literal del worktree>" ...` en un comando solo; rutas relativas desde el cwd (que ya es el worktree); poner lo complejo en un script y correrlo con `bash <script>`.
+- Trigger: trabajar como agente en `.claude/worktrees/`.
+- Aplicaciones: 1
+
+### L-013 · Un archivo de root en un directorio del agente no está protegido · 2026-10-05 · estado: ACTIVA
+- Síntoma: QA borró y recreó `~/.config/rtk/filters.toml` como `agent` (el directorio y `trusted_filters.json` eran de `agent`); RTK volvió en silencio al filtro incluido y se perdieron 0/61 líneas destroy/replace. El comentario del Dockerfile decía que ya estaba protegido.
+- Causa raíz: se protegió el archivo (root, 0444) y no la cadena de directorios. Quien puede escribir el directorio padre puede borrar o renombrar la entrada, sea de quien sea; además no hubo prueba negativa.
+- Regla: para algo inmutable dentro de `$HOME` del agente, el archivo y su directorio son de root, y cada ancestro hasta `$HOME` es `root:agent` con sticky bit (1775). Redirigir las escrituras de la herramienta fuera de esos directorios (en RTK, `RTK_DB_PATH` y `RTK_TEE_DIR`). Toda protección lleva prueba negativa ejecutada como el usuario restringido, y una prueba de mutación que demuestre que la negativa falla con el layout anterior.
+- Trigger: cualquier archivo de la imagen que el agente no deba poder cambiar (filtros, confianza, hooks, settings).
+- Aplicaciones: 1

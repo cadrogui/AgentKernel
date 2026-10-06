@@ -1,0 +1,41 @@
+# Filtro propio de RTK para `terraform plan` (E0-S6, L-003). Se instala como
+# ~/.config/rtk/filters.toml del usuario del contenedor y reemplaza al filtro
+# incluido en RTK, que corta a 80 líneas conservando el inicio.
+#
+# En rtk 0.46.0, keep_lines_matching se aplica antes que tail_lines: tail_lines
+# recorta las líneas ya conservadas y descartaría líneas destroy/replace en un
+# plan con muchos cambios. Por eso no se usan tail_lines ni max_lines; el resumen
+# final se conserva por patrón. Medido en E0-S6, ver LEARNINGS.md (L-010).
+schema_version = 1
+
+[filters.terraform-plan]
+description = "terraform plan: cambios por recurso, destroy/replace completos y resumen final"
+match_command = "^terraform\\s+plan"
+strip_ansi = true
+keep_lines_matching = [
+  # Destrucción y reemplazo: nunca se pierden (R3).
+  "(?i)destroy",
+  "(?i)replace",
+  "^\\s*-/\\+ ",
+  "^\\s*\\+/- ",
+  "^\\s*- resource ",
+  "(?i)tainted",
+  "deposed object",
+  # Una línea por recurso con su acción.
+  "^\\s*# \\S+ (will|must) be ",
+  "^\\s*# \\S+ has (changed|been deleted)",
+  "^\\s*# \\(\\d+ resources? .*(will|has|have)",
+  # Resumen final y cierre del plan.
+  "^Terraform will perform the following actions",
+  "^Plan: \\d+ to add",
+  "^No changes\\.",
+  "^Changes to Outputs:",
+  # Valores de Outputs: sangría de 2 espacios (los atributos de recursos van con 6+).
+  "^  [-+~] \\S+\\s+= ",
+  "^Note: ",
+  "^Saved the plan to",
+  "terraform apply",
+  "^(Error|Warning): ",
+  "^│ ",
+]
+on_empty = "terraform plan: sin salida"

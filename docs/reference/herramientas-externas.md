@@ -6,11 +6,12 @@ Versiones fijadas en `infra/versions.toml`. Las tres se usan como CLIs externos;
 
 - Qué hace: intercepta comandos de shell del agente (hook PreToolUse) y comprime la salida antes de que llegue al contexto. Comandos nativos para git, tests, kubectl, AWS, Docker; más de 60 filtros TOML (incluidos Terraform y Helm).
 - Qué resuelve: la salida de Bash, que se acumula en el historial y se relee en cada turno. No toca prefijo, wakes ociosos ni ruteo.
-- Cómo se usa aquí: instalado en la imagen del sandbox con `rtk init` para el usuario del contenedor; el hook se pasa por settings explícitos (E3-S3); `rtk gain` al ledger.
+- Cómo se usa aquí: instalado en la imagen del sandbox (ADR-0015) con `rtk init -g --hook-only --auto-patch --trust-filters` para el usuario `agent`: hook en `~/.claude/settings.json`, sin `RTK.md`. El arnés ignora esos settings (`--setting-sources ""`) y pasa el hook por settings explícitos (E3-S3); `rtk gain` al ledger.
 - Cuidados:
   - Solo actúa sobre Bash. Read, Grep y Glob lo esquivan. Para roles que exploran, la exploración va por Bash.
   - `cat` se reescribe a `rtk read`, que por defecto entrega el contenido completo.
-  - El filtro de Terraform incluido corta a 80 líneas conservando el inicio: usar el propio (`infra/sandbox/rtk/terraform-plan.toml`) con `keep_lines_matching` y `tail_lines`.
+  - El filtro de Terraform incluido corta a 80 líneas conservando el inicio: usar el propio (`infra/sandbox/rtk/terraform-plan.toml`). En 0.46.0 `tail_lines` se aplica después de `keep_lines_matching` y recorta lo conservado, así que el filtro propio usa solo `keep_lines_matching` (destroy/replace, una línea por recurso y el resumen final por patrón). Ver L-010.
+  - Los filtros globales (`~/.config/rtk/filters.toml`) solo se aplican si están confiados (`--trust-filters` o `rtk trust`); si el archivo cambia, pierde la confianza. Ver L-011.
   - Guarda salidas crudas para `rtk recall`: pueden contener secretos, así que viven en el sandbox de la corrida.
   - Su cifra de "90%" es reducción de bytes de salida de bash (bytes/4), no de la factura. El ahorro real se mide con el harness (E13).
   - Antes de 1.0 y con mucho churn: fijar versión.
