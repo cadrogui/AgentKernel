@@ -2,6 +2,7 @@
 //! `roles/*.toml` y rechaza en el arranque las combinaciones inválidas.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use ak_domain::{RunId, TenantId};
@@ -11,6 +12,7 @@ use crate::capabilities::Capabilities;
 use crate::claude_cli::ClaudeCodeCli;
 use crate::env::SandboxEnv;
 use crate::kinds::{HarnessKind, ProviderKind};
+use crate::launcher::Launcher;
 use crate::port::{ExecutionPort, Harness, HealthError, ProviderAdapter, RunRequest, RunResult};
 use crate::subscription::SubscriptionAdapter;
 use crate::usage::LedgerContext;
@@ -71,8 +73,10 @@ pub struct FactoryConfig {
     pub tenant: TenantId,
     /// Único tenant autorizado a usar la suscripción.
     pub internal_tenant: TenantId,
-    /// Binario `claude` (fijado en `infra/versions.toml`).
+    /// Binario `claude` (fijado en `infra/versions.toml`), como lo ve el sandbox.
     pub claude_bin: PathBuf,
+    /// Dónde corren la CLI y sus sondas: host o contenedor por corrida (ADR-0019).
+    pub launcher: Arc<dyn Launcher>,
     /// Entorno para verificar el login de la CLI (HOME, PATH).
     pub probe_env: SandboxEnv,
     /// Variables que se suman a la lista blanca del entorno de la CLI con suscripción
@@ -266,7 +270,10 @@ impl ProfileFactory {
             profile: spec.name.clone(),
             what,
         };
-        let claude = ClaudeCodeCli::new(self.config.claude_bin.clone());
+        let claude = ClaudeCodeCli::with_launcher(
+            self.config.claude_bin.clone(),
+            Arc::clone(&self.config.launcher),
+        );
         let harness: Box<dyn Harness> = match spec.harness {
             HarnessKind::ClaudeCodeCli => Box::new(claude.clone()),
             HarnessKind::OwnLoop => {

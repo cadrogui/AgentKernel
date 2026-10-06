@@ -1,0 +1,558 @@
+//! Runner con Docker. Se usa la CLI `docker` y no la API (bollard): el arnés es síncrono, la
+//! CLI ya resuelve contextos y sockets de Docker Desktop, y `docker run -i` entrega stdin,
+//! stdout y stderr como pipes del proceso hijo, igual que en modo host (ADR-0019).
+
+use std::ffi::OsString;
+use std::io;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+
+use ak_domain::RunId;
+use ak_drivers::{Invocation, Launcher, SandboxEnv, SandboxExit, SandboxHandle, kill_group};
+
+/// `cwd` del agente dentro del contenedor: el directorio de la corrida del host, montado.
+pub const CONTAINER_WORKDIR: &str = "/workspace";
+/// Prompt y settings de la corrida, montados de solo lectura.
+pub const CONTAINER_INPUT: &str = "/ak";
+
+/// Variables del worker que necesita el cliente `docker` (contexto, socket, config). Nunca
+/// llegan al contenedor: una variable del agente con estos nombres se descarta.
+pub const CLIENT_ENV: [&str; 8] = [
+    "HOME",
+    "PATH",
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "DOCKER_CONFIG",
+    "DOCKER_CERT_PATH",
+    "DOCKER_TLS_VERIFY",
+    "XDG_RUNTIME_DIR",
+];
+
+const LABEL_RUN: &str = "ak.run_id";
+const LABEL_OWNER: &str = "ak.owner";
+
+pub fn container_name(run_id: RunId) -> String {
+    format!("ak-run-{run_id}")
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DockerError {
+    #[error("no se pudo ejecutar {bin}: {message}")]
+    Exec { bin: String, message: String },
+    #[error("docker {command} falló: {stderr}")]
+    Failed { command: String, stderr: String },
+}
+
+/// Cliente `docker` con un entorno propio (solo [`CLIENT_ENV`] del worker).
+#[derive(Debug, Clone)]
+pub struct DockerClient {
+    bin: PathBuf,
+    env: SandboxEnv,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    /// Existía y se eliminó (si corría, se mató).
+    Removed,
+    /// No existía.
+    Absent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedContainer {
+    pub name: String,
+    /// Etiqueta `ak.run_id` (vacía en una sonda).
+    pub run_id: Option<String>,
+}
+
+impl DockerClient {
+    /// `env` debería traer solo nombres de [`CLIENT_ENV`]; el resto se ignora.
+    pub fn new(bin: impl Into<PathBuf>, env: &SandboxEnv) -> Self {
+        let mut env = env.clone();
+        env.retain(|name| CLIENT_ENV.contains(&name));
+        Self {
+            bin: bin.into(),
+            env,
+        }
+    }
+
+    pub fn bin(&self) -> &Path {
+        &self.bin
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(&self.bin);
+        cmd.env_clear();
+        for (k, v) in self.env.iter() {
+            cmd.env(k, v);
+        }
+        cmd.stdin(Stdio::null());
+        cmd
+    }
+
+    fn output(&self, args: &[&str]) -> Result<Output, DockerError> {
+        self.command()
+            .args(args)
+            .output()
+            .map_err(|e| DockerError::Exec {
+                bin: self.bin.display().to_string(),
+                message: e.to_string(),
+            })
+    }
+
+    fn checked(&self, args: &[&str]) -> Result<String, DockerError> {
+        let out = self.output(args)?;
+        if !out.status.success() {
+            return Err(DockerError::Failed {
+                command: args.first().copied().unwrap_or_default().to_owned(),
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            });
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// La imagen existe localmente (el runner usa `--pull never`).
+    pub fn check_image(&self, image: &str) -> Result<(), DockerError> {
+        self.checked(&["image", "inspect", "--format", "{{.Id}}", image])
+            .map(drop)
+    }
+
+    /// La red existe y es interna (sin gateway): la única salida es el proxy.
+    pub fn check_network(&self, network: &str) -> Result<(), DockerError> {
+        let internal =
+            self.checked(&["network", "inspect", "--format", "{{.Internal}}", network])?;
+        if internal.trim() != "true" {
+            return Err(DockerError::Failed {
+                command: "network inspect".to_owned(),
+                stderr: format!(
+                    "la red {network} no es interna (--internal): el sandbox tendría salida libre"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn exists(&self, name: &str) -> Result<bool, DockerError> {
+        let out = self.output(&["container", "inspect", "--format", "{{.Id}}", name])?;
+        if out.status.success() {
+            return Ok(true);
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("No such") {
+            return Ok(false);
+        }
+        Err(DockerError::Failed {
+            command: "container inspect".to_owned(),
+            stderr: stderr.trim().to_owned(),
+        })
+    }
+
+    /// Dueño (etiqueta `ak.owner`) y si el kernel mató algo del contenedor por memoria.
+    /// `None` si no existe o no se pudo leer.
+    pub fn inspect(&self, name: &str) -> Option<(String, bool)> {
+        let format =
+            format!("{{{{index .Config.Labels \"{LABEL_OWNER}\"}}}}\t{{{{.State.OOMKilled}}}}");
+        let text = self
+            .checked(&["container", "inspect", "--format", &format, name])
+            .ok()?;
+        let (owner, oom) = text.trim_end().rsplit_once('\t')?;
+        Some((owner.to_owned(), oom == "true"))
+    }
+
+    pub fn kill(&self, name: &str) {
+        // Si ya terminó, `docker kill` falla: no hay nada que matar.
+        let _ = self.output(&["kill", name]);
+    }
+
+    /// Mata y elimina el contenedor, y confirma que ya no existe.
+    pub fn remove(&self, name: &str) -> Result<Removal, DockerError> {
+        if !self.exists(name)? {
+            return Ok(Removal::Absent);
+        }
+        let out = self.output(&["rm", "-f", name])?;
+        if self.exists(name)? {
+            return Err(DockerError::Failed {
+                command: "rm -f".to_owned(),
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            });
+        }
+        Ok(Removal::Removed)
+    }
+
+    /// Contenedores (en cualquier estado) con la etiqueta `ak.owner = owner`.
+    pub fn owned(&self, owner: &str) -> Result<Vec<OwnedContainer>, DockerError> {
+        let filter = format!("label={LABEL_OWNER}={owner}");
+        let format = format!("{{{{.Names}}}}\t{{{{.Label \"{LABEL_RUN}\"}}}}");
+        let text = self.checked(&["ps", "-a", "--filter", &filter, "--format", &format])?;
+        Ok(text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|line| {
+                let (name, run) = line.split_once('\t').unwrap_or((line, ""));
+                OwnedContainer {
+                    name: name.trim().to_owned(),
+                    run_id: Some(run.trim().to_owned()).filter(|r| !r.is_empty()),
+                }
+            })
+            .collect())
+    }
+}
+
+/// Límites y red de cada contenedor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockerSettings {
+    /// Imagen local del sandbox (E0-S6), p. ej. `ak-sandbox:dev`.
+    pub image: String,
+    /// `--cpus`.
+    pub cpus: String,
+    /// `--memory` y `--memory-swap` (sin swap).
+    pub memory: String,
+    /// `--pids-limit`.
+    pub pids_limit: u32,
+    /// `none` (sin red) o una red interna sin gateway cuya única salida es el proxy.
+    pub network: String,
+    /// Proxy de egress con lista blanca (`http://<red>-egress:3128`). URL sin credenciales:
+    /// va en los argumentos de `docker run`.
+    pub proxy: Option<String>,
+}
+
+/// Un contenedor por corrida (modo `docker`).
+#[derive(Debug, Clone)]
+pub struct DockerLauncher {
+    client: DockerClient,
+    settings: DockerSettings,
+    owner: String,
+}
+
+impl DockerLauncher {
+    /// `owner` va en la etiqueta `ak.owner` de cada contenedor: el reconciliador solo toca
+    /// los suyos (el `spool_ref` del worker).
+    pub fn new(client: DockerClient, settings: DockerSettings, owner: impl Into<String>) -> Self {
+        Self {
+            client,
+            settings,
+            owner: owner.into(),
+        }
+    }
+
+    fn is_mine(&self, name: &str) -> bool {
+        self.client
+            .inspect(name)
+            .is_some_and(|(owner, _)| owner == self.owner)
+    }
+
+    pub fn client(&self) -> &DockerClient {
+        &self.client
+    }
+
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    /// Verificación al arrancar el worker: imagen local y red existentes.
+    pub fn check(&self) -> Result<(), DockerError> {
+        self.client.check_image(&self.settings.image)?;
+        if self.settings.network != "none" {
+            self.client.check_network(&self.settings.network)?;
+        }
+        Ok(())
+    }
+
+    /// Argumentos de `docker run` (sin el entorno: los valores del agente viajan en el entorno
+    /// del cliente y aquí solo van sus nombres).
+    fn run_args(&self, invocation: &Invocation<'_>) -> io::Result<(Vec<OsString>, SandboxEnv)> {
+        let s = &self.settings;
+        let mut args: Vec<OsString> = Vec::new();
+        let mut push = |a: &str| args.push(a.into());
+        push("run");
+        push("-i");
+        push("--init");
+        push("--pull");
+        push("never");
+        // La salida del agente no queda copiada en el daemon (puede traer secretos).
+        push("--log-driver");
+        push("none");
+        push("--user");
+        push("agent");
+        push("--cap-drop");
+        push("ALL");
+        push("--security-opt");
+        push("no-new-privileges");
+        push("--cpus");
+        push(&s.cpus);
+        push("--memory");
+        push(&s.memory);
+        push("--memory-swap");
+        push(&s.memory);
+        push("--pids-limit");
+        push(&s.pids_limit.to_string());
+        push("--network");
+        push(&s.network);
+        push("--label");
+        push(&format!("{LABEL_OWNER}={}", self.owner));
+        match invocation.run_id {
+            Some(run_id) => {
+                push("--name");
+                push(&container_name(run_id));
+                push("--label");
+                push(&format!("{LABEL_RUN}={run_id}"));
+            }
+            None => push("--rm"),
+        }
+        if let Some(cwd) = invocation.cwd {
+            args.push("-w".into());
+            args.push(cwd.into());
+        }
+        for m in invocation.mounts {
+            let host = m.host.to_str().filter(|p| !p.contains(','));
+            let target = m.target.to_str().filter(|p| !p.contains(','));
+            let (Some(host), Some(target)) = (host, target) else {
+                return Err(io::Error::other(format!(
+                    "ruta de montaje no soportada (no UTF-8 o con coma): {}",
+                    m.host.display()
+                )));
+            };
+            let mut spec = format!("type=bind,source={host},target={target}");
+            if m.read_only {
+                spec.push_str(",readonly");
+            }
+            args.push("--mount".into());
+            args.push(spec.into());
+        }
+        if let Some(proxy) = &s.proxy {
+            for name in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
+                args.push("-e".into());
+                args.push(format!("{name}={proxy}").into());
+            }
+            args.push("-e".into());
+            args.push("NO_PROXY=localhost,127.0.0.1".into());
+        }
+        // `-e NOMBRE` sin valor: docker toma el valor del entorno del cliente. Así los secretos
+        // no aparecen en argv ni en un archivo (sí en `docker inspect` mientras el contenedor
+        // existe; se elimina al terminar la corrida, ADR-0019).
+        let mut passed = SandboxEnv::new();
+        for (name, value) in invocation.env.iter() {
+            if CLIENT_ENV.contains(&name) || name.starts_with("DOCKER_") {
+                continue;
+            }
+            args.push("-e".into());
+            args.push(name.into());
+            passed.set(name, value);
+        }
+        args.push(s.image.clone().into());
+        args.push(invocation.program.into());
+        args.extend(invocation.args.iter().cloned());
+        Ok((args, passed))
+    }
+}
+
+impl Launcher for DockerLauncher {
+    fn command(&self, invocation: &Invocation<'_>) -> io::Result<Command> {
+        let (args, passed) = self.run_args(invocation)?;
+        let mut cmd = self.client.command();
+        for (k, v) in passed.iter() {
+            cmd.env(k, v);
+        }
+        cmd.args(args);
+        // El cliente en su propio grupo: matar al worker no lo mata, y matarlo no mata el
+        // contenedor; por eso `kill` y la recuperación usan `docker kill`/`rm` por nombre.
+        cmd.process_group(0);
+        Ok(cmd)
+    }
+
+    fn handle(&self, invocation: &Invocation<'_>, child: &Child) -> SandboxHandle {
+        let client_group = i32::try_from(child.id()).unwrap_or(0);
+        match invocation.run_id {
+            Some(run_id) => SandboxHandle::Container {
+                name: container_name(run_id),
+                client_group,
+            },
+            None => SandboxHandle::ProcessGroup(client_group),
+        }
+    }
+
+    fn kill(&self, handle: &SandboxHandle) {
+        match handle {
+            SandboxHandle::Container { name, client_group } => {
+                // Solo un contenedor propio: si `docker run` falló por nombre repetido, el que
+                // existe con ese nombre es de otro.
+                if self.is_mine(name) {
+                    self.client.kill(name);
+                }
+                kill_group(*client_group);
+            }
+            SandboxHandle::ProcessGroup(pgid) => kill_group(*pgid),
+        }
+    }
+
+    fn finish(&self, handle: &SandboxHandle) -> SandboxExit {
+        match handle {
+            SandboxHandle::Container { name, client_group } => {
+                let exit = match self.client.inspect(name) {
+                    Some((owner, oom_killed)) if owner == self.owner => {
+                        // Si falla, el reconciliador lo elimina en la próxima vuelta.
+                        let _ = self.client.remove(name);
+                        SandboxExit { oom_killed }
+                    }
+                    _ => SandboxExit::default(),
+                };
+                kill_group(*client_group);
+                exit
+            }
+            SandboxHandle::ProcessGroup(pgid) => {
+                kill_group(*pgid);
+                SandboxExit::default()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ak_drivers::Mount;
+    use uuid::Uuid;
+
+    fn launcher(proxy: Option<&str>) -> DockerLauncher {
+        let client_env = SandboxEnv::new()
+            .with("HOME", "/Users/worker")
+            .with("PATH", "/usr/bin")
+            .with("DATABASE_URL", "postgres://no-va");
+        DockerLauncher::new(
+            DockerClient::new("docker", &client_env),
+            DockerSettings {
+                image: "ak-sandbox:dev".into(),
+                cpus: "1.5".into(),
+                memory: "512m".into(),
+                pids_limit: 128,
+                network: "none".into(),
+                proxy: proxy.map(str::to_owned),
+            },
+            "host:/ws",
+        )
+    }
+
+    const TOKEN: &str = "sk-ant-oat01-secreto-de-prueba";
+
+    fn args_of(cmd: &Command) -> Vec<String> {
+        cmd.get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn secrets_travel_by_name_only_and_client_env_never_reaches_the_container() {
+        let env = SandboxEnv::new()
+            .with("CLAUDE_CODE_OAUTH_TOKEN", TOKEN)
+            .with("HOME", "/run/.home")
+            .with("PATH", "/usr/local/bin")
+            .with("DOCKER_HOST", "tcp://evil:2375");
+        let mounts = [
+            Mount {
+                host: "/tmp/ws/run".into(),
+                target: CONTAINER_WORKDIR.into(),
+                read_only: false,
+            },
+            Mount {
+                host: "/tmp/ws/.spool/run/input".into(),
+                target: CONTAINER_INPUT.into(),
+                read_only: true,
+            },
+        ];
+        let run_id = RunId::from_uuid(Uuid::from_u128(5));
+        let inv = Invocation {
+            program: Path::new("/usr/local/bin/claude"),
+            args: vec!["-p".into()],
+            env: &env,
+            cwd: Some(Path::new(CONTAINER_WORKDIR)),
+            mounts: &mounts,
+            run_id: Some(run_id),
+        };
+        let cmd = launcher(None).command(&inv).unwrap();
+        let args = args_of(&cmd);
+        let joined = args.join(" ");
+        assert!(!joined.contains(TOKEN), "{joined}");
+        assert!(joined.contains("-e CLAUDE_CODE_OAUTH_TOKEN "), "{joined}");
+        for word in ["/run/.home", "/usr/local/bin ", "evil", "DATABASE_URL"] {
+            assert!(!joined.contains(word), "{word}: {joined}");
+        }
+        for expected in [
+            "--cpus 1.5",
+            "--memory 512m --memory-swap 512m",
+            "--pids-limit 128",
+            "--network none",
+            "--user agent",
+            "--cap-drop ALL",
+            "--log-driver none",
+            "--pull never",
+            "-w /workspace",
+            "type=bind,source=/tmp/ws/.spool/run/input,target=/ak,readonly",
+            "type=bind,source=/tmp/ws/run,target=/workspace ",
+            "--label ak.owner=host:/ws",
+        ] {
+            assert!(joined.contains(expected), "{expected}: {joined}");
+        }
+        assert!(joined.contains(&format!("--name {}", container_name(run_id))));
+        assert!(
+            joined.ends_with("ak-sandbox:dev /usr/local/bin/claude -p"),
+            "{joined}"
+        );
+        // El valor viaja en el entorno del cliente, junto con el del worker para docker.
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(envs.contains(&("CLAUDE_CODE_OAUTH_TOKEN".into(), Some(TOKEN.into()))));
+        assert!(envs.contains(&("HOME".into(), Some("/Users/worker".into()))));
+        assert!(
+            !envs
+                .iter()
+                .any(|(k, _)| k == "DATABASE_URL" || k == "DOCKER_HOST")
+        );
+    }
+
+    #[test]
+    fn probes_are_removed_on_exit_and_the_proxy_goes_to_the_container() {
+        let env = SandboxEnv::new();
+        let inv = Invocation {
+            program: Path::new("/usr/local/bin/claude"),
+            args: vec!["--version".into()],
+            env: &env,
+            cwd: None,
+            mounts: &[],
+            run_id: None,
+        };
+        let cmd = launcher(Some("http://ak-sandbox-egress:3128"))
+            .command(&inv)
+            .unwrap();
+        let joined = args_of(&cmd).join(" ");
+        assert!(joined.contains("--rm"), "{joined}");
+        assert!(!joined.contains("--name"), "{joined}");
+        assert!(joined.contains("-e HTTPS_PROXY=http://ak-sandbox-egress:3128"));
+    }
+
+    #[test]
+    fn a_mount_with_a_comma_is_refused() {
+        let env = SandboxEnv::new();
+        let mounts = [Mount {
+            host: "/tmp/a,b".into(),
+            target: CONTAINER_WORKDIR.into(),
+            read_only: false,
+        }];
+        let inv = Invocation {
+            program: Path::new("/x"),
+            args: vec![],
+            env: &env,
+            cwd: None,
+            mounts: &mounts,
+            run_id: None,
+        };
+        assert!(launcher(None).command(&inv).is_err());
+    }
+}

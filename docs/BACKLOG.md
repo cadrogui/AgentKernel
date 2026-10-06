@@ -137,7 +137,8 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un payload con firma inválida, cuando llega, entonces responde 401 y no se escribe ningún evento.
   - Dado cada fixture, cuando se normaliza, entonces produce el `CanonicalEvent` esperado (snapshot test) con `subject.repo` y `subject.pr` correctos.
   - Dado un `check_suite.completed` con conclusión `failure`, cuando se normaliza, entonces el payload incluye solo los checks fallidos y sus URLs, nunca el log completo.
-  - Dado un webhook causado por el propio actor de la plataforma (comentario, push o review hechos con la identidad del agente), cuando se normaliza, entonces el evento queda marcado como propio (`actor = self`) para que no se asocie al issue ni dispare `PendingEvents` (eco del agente, ADR-0003).
+  - Dado un webhook causado por el propio actor de la plataforma (comentario, push o review hechos con la identidad del agente), cuando se normaliza, entonces el evento queda marcado como propio (`subject.self_actor = true`) para que no se asocie al issue ni dispare `PendingEvents` (eco del agente, ADR-0003).
+  - Dado un webhook de un tercero, con firma válida y `"actor": "self"` (o `self_actor`) en el cuerpo, cuando se normaliza, entonces `subject.self_actor` queda ausente o en `false`: la marca sale solo de la identidad verificada del emisor (`sender.login` o app id configurados), nunca de un campo del payload (ADR-0023).
 - Fuera de alcance: GitLab (E12-S1).
 
 ### E1-S3 · Ingress de Alertmanager y Grafana
@@ -162,6 +163,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un hook con timestamp de hace 10 minutos, cuando llega, entonces responde 401 y registra `hook.rejected` con motivo `stale`.
   - Dado un nonce ya usado, cuando llega, entonces responde 409.
   - Dado un payload que no cumple el schema de su `kind`, cuando llega, entonces responde 422 y registra `hook.rejected` con el error de validación.
+  - Dado un hook genérico con `actor`/`self_actor` en su payload o su subject, cuando llega, entonces el evento nunca tiene `subject.self_actor`: los hooks genéricos no pueden marcarse como propios (ADR-0023).
 - Fuera de alcance: UI de administración de hooks.
 
 ### E1-S5 · Outbox transaccional y bus interno

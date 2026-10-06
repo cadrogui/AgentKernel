@@ -75,13 +75,12 @@ async fn happy_path_create_run_verify_close(pool: PgPool) {
         let mode = std::fs::metadata(&spool).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
         for file in [
-            "pgid.dead",
             "stream.jsonl",
             "usage.json",
-            "l0_l1.txt",
+            "input/l0_l1.txt",
+            "input/settings.json",
             "l2.txt",
             "context.json",
-            "settings.json",
         ] {
             assert!(spool.join(file).is_file(), "{file}");
         }
@@ -90,7 +89,7 @@ async fn happy_path_create_run_verify_close(pool: PgPool) {
     let l0 = |run: &ak_worker::RunReport| {
         std::fs::read(
             ak_worker::RunPaths::new(s.workspaces.path(), run.run_id)
-                .spool
+                .input
                 .join("l0_l1.txt"),
         )
         .unwrap()
@@ -244,7 +243,7 @@ async fn same_role_in_different_projects_shares_l0_hash(pool: PgPool) {
         );
     }
     assert_eq!(hashes[0], hashes[1]);
-    let systems: Vec<String> = reports.iter().map(|r| read(r, "l0_l1.txt")).collect();
+    let systems: Vec<String> = reports.iter().map(|r| read(r, "input/l0_l1.txt")).collect();
     assert_ne!(systems[0], systems[1], "L1 cambia con el proyecto");
     let role = ak_context::RoleContext::load_file(&s.roles.path().join("dev.toml")).unwrap();
     let l0 = ak_context::ContextCompiler::standard()

@@ -11,6 +11,7 @@ mod claude_cli;
 mod env;
 mod factory;
 mod kinds;
+mod launcher;
 mod port;
 mod subscription;
 mod usage;
@@ -20,6 +21,9 @@ pub use claude_cli::{ClaudeCodeCli, usage_from_stream};
 pub use env::SandboxEnv;
 pub use factory::{FactoryConfig, FactoryError, Profile, ProfileFactory, ProfileSpec, Role};
 pub use kinds::{HarnessKind, ProviderKind};
+pub use launcher::{
+    HostLauncher, Invocation, Launcher, Mount, SandboxExit, SandboxHandle, kill_group,
+};
 pub use port::{
     CancelFlag, ExecutionPort, FailureKind, Harness, HealthError, Notification, PauseReason,
     ProviderAdapter, RoleDirective, RunOutcome, RunRequest, RunResult,

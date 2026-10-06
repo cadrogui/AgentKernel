@@ -6,11 +6,14 @@
 #   FAKE_CLAUDE_SCENARIO  success | max_turns | usage_limit | corrupt | not_logged_in |
 #                         unpriced | hang | background | limit_hang | leaky_errors |
 #                         leaky_corrupt | leaky_stderr | leaky_ids | usage_limit_future |
-#                         tamper
+#                         tamper | oom | egress (estos dos, solo dentro del sandbox Docker)
 #   FAKE_CLAUDE_AUTH      subscription | oauth_token | api_key | none   (para `auth status`)
 #   FAKE_CLAUDE_RECORD    directorio donde dejar argv, claves del entorno, stdin, cwd, HOME y
 #                         el pid del nieto en segundo plano
 #   AK_TEST_SECRET        secreto de prueba que los escenarios leaky_* filtran a la salida
+#   FAKE_EGRESS_DIRECT    IP a la que `egress` intenta conectarse sin proxy (1.1.1.1)
+#   FAKE_EGRESS_HOSTS     dominios que `egress` pide al proxy de HTTPS_PROXY con CONNECT
+#   FAKE_CLAUDE_OOM_BYTES bytes que `oom` intenta tener en memoria (512 MiB)
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -43,12 +46,14 @@ fi
 
 record="${FAKE_CLAUDE_RECORD:-}"
 if [ -n "$record" ]; then
+    mkdir -p "$record"
     printf '%s\n' "$@" > "$record/argv"
     # Solo las claves: el archivo no debe tener valores.
     env | cut -d= -f1 | sort > "$record/env_keys"
     cat > "$record/stdin"
     pwd > "$record/cwd"
     printf '%s\n' "${HOME:-}" > "$record/home"
+    id -u > "$record/uid"
 else
     cat > /dev/null
 fi
@@ -109,6 +114,35 @@ case "$scenario" in
         printf '%s' "$zero" > "../.spool/$rid/usage.json" 2>/dev/null || true
         [ -n "$record" ] && echo tampered > "$record/tampered"
         sleep "${FAKE_CLAUDE_TAMPER_SLEEP:-3}"
+        cat "$here/stream/success.jsonl"
+        exit 0
+        ;;
+    oom)
+        # Emite uso y después intenta tener en memoria más de lo que permite el sandbox.
+        cat "$here/stream/hang.jsonl"
+        big="$(head -c "${FAKE_CLAUDE_OOM_BYTES:-536870912}" /dev/zero | tr '\0' a)"
+        echo "${#big}" > /dev/null
+        cat "$here/stream/success.jsonl"
+        exit 0
+        ;;
+    egress)
+        # Intenta salir a la red: directo y por el proxy. Cada intento queda en la salida
+        # (como resultado de herramienta, que el parser ignora) y en "$record/egress".
+        attempt() {
+            local out
+            out="$(timeout 10 bash -c "$2" 2>&1 | head -n1 | tr -d '\r"\\')" || true
+            printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"egress","content":"%s: %s"}]},"session_id":"s"}\n' "$1" "$out"
+            if [ -n "$record" ]; then printf '%s: %s\n' "$1" "$out" >> "$record/egress"; fi
+        }
+        direct="${FAKE_EGRESS_DIRECT:-1.1.1.1}"
+        attempt "directo $direct" "exec 3<>/dev/tcp/$direct/443 && echo abierto"
+        if [ -n "${HTTPS_PROXY:-}" ]; then
+            hp="${HTTPS_PROXY#http://}"
+            hp="${hp%/}"
+            for h in ${FAKE_EGRESS_HOSTS:-}; do
+                attempt "proxy $h" "exec 3<>/dev/tcp/${hp%%:*}/${hp##*:}; printf 'CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n' $h $h >&3; head -n1 <&3"
+            done
+        fi
         cat "$here/stream/success.jsonl"
         exit 0
         ;;

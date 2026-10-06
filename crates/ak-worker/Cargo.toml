@@ -23,6 +23,7 @@ ak-drivers = { workspace = true }
 ak-ledger = { workspace = true }
 ak-scheduler = { workspace = true }
 ak-store = { workspace = true }
+ak-supervisor = { workspace = true }
 ak-telemetry = { workspace = true }
 chrono = { workspace = true }
 rustix = { workspace = true }

@@ -1,0 +1,295 @@
+//! E3-S1 de punta a punta con `AK_SANDBOX=docker`: el worker corre cada corrida en su
+//! contenedor (imagen de test `ak-sandbox-test:dev` con el `claude` FALSO). Ningún test
+//! invoca un modelo. Ignorados por defecto: los corre `just test-sandbox`.
+
+mod common;
+
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use ak_domain::IssueState;
+use ak_drivers::SandboxEnv;
+use ak_store::PgPool;
+use ak_supervisor::{CLIENT_ENV, DockerClient, DockerSettings};
+use ak_worker::{SandboxMode, WorkerConfig};
+use common::{count, issue, new_issue, setup, worker};
+
+const FAKE: &str = "/opt/fake-claude/fake-claude";
+
+fn image() -> String {
+    std::env::var("AK_SANDBOX_TEST_IMAGE").unwrap_or_else(|_| "ak-sandbox-test:dev".into())
+}
+
+fn client_env() -> SandboxEnv {
+    let mut env = SandboxEnv::new();
+    for name in CLIENT_ENV {
+        if let Ok(v) = std::env::var(name) {
+            env.set(name, v);
+        }
+    }
+    env
+}
+
+fn docker_config(scenario: &str, memory: &str) -> (common::Setup, WorkerConfig) {
+    let s = setup(scenario, None);
+    let mut config = s.config.clone();
+    config.claude_bin = FAKE.into();
+    config.sandbox = SandboxMode::Docker(DockerSettings {
+        image: image(),
+        cpus: "1".into(),
+        memory: memory.into(),
+        pids_limit: 128,
+        network: "none".into(),
+        proxy: None,
+    });
+    config.docker_env = client_env();
+    // El falso deja su registro en el `cwd` montado (se ve desde el host).
+    config.agent_env = SandboxEnv::new()
+        .with("FAKE_CLAUDE_SCENARIO", scenario)
+        .with("FAKE_CLAUDE_RECORD", "/workspace/.record")
+        .with("FAKE_CLAUDE_AUTH", "oauth_token")
+        .with(
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "sk-ant-oat01-token-de-prueba-0123456789",
+        );
+    config.allowed_env = [
+        "FAKE_CLAUDE_SCENARIO",
+        "FAKE_CLAUDE_RECORD",
+        "FAKE_CLAUDE_AUTH",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    (s, config)
+}
+
+fn owner_of(s: &common::Setup) -> String {
+    let host = std::process::Command::new("uname")
+        .arg("-n")
+        .output()
+        .unwrap();
+    format!(
+        "{}:{}",
+        String::from_utf8_lossy(&host.stdout).trim(),
+        std::fs::canonicalize(s.workspaces.path())
+            .unwrap()
+            .display()
+    )
+}
+
+fn docker() -> DockerClient {
+    DockerClient::new("docker", &client_env())
+}
+
+async fn run_row(pool: &PgPool, run: uuid::Uuid) -> (String, Option<String>, Option<String>, bool) {
+    sqlx::query_as(
+        "SELECT state::text, driver_outcome, sandbox_container, sandbox_released_at IS NOT NULL
+         FROM runs WHERE id = $1",
+    )
+    .bind(run)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn docker_mode_runs_verifies_and_closes_without_leftovers(pool: PgPool) {
+    let (s, config) = docker_config("success", "256m");
+    let id = new_issue(&pool, "En contenedor", Some("test -d .record"), 3).await;
+    let mut w = worker(&pool, config).await;
+
+    let reports = w.run_until_idle().await.unwrap();
+
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let report = &reports[0];
+    assert_eq!(report.outcome, "completed");
+    assert!(report.ledger_entries > 0);
+    assert_eq!(issue(&pool, id).await.state, IssueState::Done);
+    let row = run_row(&pool, report.run_id.as_uuid()).await;
+    assert_eq!(row.0, "finished");
+    assert_eq!(row.1.as_deref(), Some("completed"));
+    assert_eq!(
+        row.2.as_deref(),
+        Some(ak_supervisor::container_name(report.run_id).as_str())
+    );
+    assert!(row.3, "el sandbox quedó sin liberar");
+    // Usuario `agent`, cwd montado, HOME de la imagen: nada del worker ni del spool.
+    let record = s
+        .workspaces
+        .path()
+        .join(report.run_id.to_string())
+        .join(".record");
+    let read = |f: &str| std::fs::read_to_string(record.join(f)).unwrap();
+    assert_eq!(read("uid").trim(), "10001");
+    assert_eq!(read("cwd").trim(), "/workspace");
+    assert_eq!(read("home").trim(), "/home/agent");
+    assert!(read("argv").contains("/ak/l0_l1.txt"));
+    assert!(docker().owned(&owner_of(&s)).unwrap().is_empty());
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn oom_run_ends_failed_with_reason_oom(pool: PgPool) {
+    let (s, config) = docker_config("oom", "64m");
+    new_issue(&pool, "OOM", None, 3).await;
+    let mut w = worker(&pool, config).await;
+
+    let report = w.tick().await.unwrap().runs[0].clone();
+
+    assert_eq!(report.outcome, "oom");
+    let row = run_row(&pool, report.run_id.as_uuid()).await;
+    assert_eq!((row.0.as_str(), row.1.as_deref()), ("failed", Some("oom")));
+    // El uso medido antes del OOM quedó asentado y el contenedor no existe.
+    assert!(report.ledger_entries > 0);
+    assert!(docker().owned(&owner_of(&s)).unwrap().is_empty());
+}
+
+fn spawn_docker_worker(s: &common::Setup, config: &WorkerConfig, pool: &PgPool, id: &str) -> Child {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ak-worker"));
+    cmd.arg("--until-idle")
+        .env_clear()
+        .env("AK_APP_DATABASE_URL", app_url_for(pool))
+        .env("AK_CLAUDE_BIN", FAKE)
+        .env("AK_ROLES_DIR", s.roles.path())
+        .env("AK_PRICES_FILE", config.prices_file.as_os_str())
+        .env("AK_PRICE_VERSION", "fixture-prices")
+        .env("AK_WORKSPACES_DIR", s.workspaces.path())
+        .env("AK_WORKER_ID", id)
+        .env("AK_LEASE_TTL_SECS", "10")
+        .env("AK_LEASE_GRACE_SECS", "0")
+        .env("AK_RUN_TIMEOUT_SECS", "300")
+        .env("AK_MAX_RUNS_PER_DAY", "50")
+        .env("AK_SANDBOX", "docker")
+        .env("AK_SANDBOX_IMAGE", image())
+        .env("AK_SANDBOX_MEMORY", "128m")
+        .env(
+            "AK_AGENT_ENV",
+            "FAKE_CLAUDE_SCENARIO,FAKE_CLAUDE_RECORD,FAKE_CLAUDE_AUTH",
+        )
+        .env("FAKE_CLAUDE_SCENARIO", "hang")
+        .env("FAKE_CLAUDE_RECORD", "/workspace/.record")
+        .env("FAKE_CLAUDE_AUTH", "oauth_token")
+        .env("RUST_LOG", "warn")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (k, v) in client_env().iter() {
+        cmd.env(k, v);
+    }
+    cmd.spawn().unwrap()
+}
+
+/// Elimina los contenedores del test aunque falle.
+struct Cleanup(String);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let docker = docker();
+        for c in docker.owned(&self.0).unwrap_or_default() {
+            let _ = docker.remove(&c.name);
+        }
+    }
+}
+
+/// Los workers lanzados mueren con el test aunque falle (si no, retienen la base y siguen
+/// lanzando contenedores).
+struct Children(Vec<Child>);
+
+impl Children {
+    fn kill_all(&mut self) {
+        for child in &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for Children {
+    fn drop(&mut self) {
+        self.kill_all();
+    }
+}
+
+fn app_url_for(pool: &PgPool) -> String {
+    let base = std::env::var("AK_APP_DATABASE_URL").expect("AK_APP_DATABASE_URL (la exporta just)");
+    let database = pool.connect_options().get_database().unwrap().to_owned();
+    let (prefix, _) = base.rsplit_once('/').unwrap();
+    format!("{prefix}/{database}")
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn five_killed_workers_leave_containers_the_reconciler_removes(pool: PgPool) {
+    let (s, mut config) = docker_config("success", "128m");
+    for n in 0..5 {
+        new_issue(&pool, &format!("Colgada {n}"), None, 3).await;
+    }
+    // Uno por vez: `--until-idle` de un worker que arranca mientras otro está creando los jobs
+    // puede no ver ninguno y terminar (carrera del esqueleto, ajena al sandbox).
+    let owner = owner_of(&s);
+    let _cleanup = Cleanup(owner.clone());
+    let mut children = Children(Vec::new());
+    for n in 0..5_i64 {
+        children.0.push(spawn_docker_worker(
+            &s,
+            &config,
+            &pool,
+            &format!("muerto-{n}"),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let recorded = count(
+                &pool,
+                "SELECT count(*) FROM runs WHERE sandbox_container IS NOT NULL AND ended_at IS NULL",
+            )
+            .await;
+            let running = docker().owned(&owner).unwrap().len();
+            if recorded == n + 1 && running == usize::try_from(n + 1).unwrap() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no arrancó la corrida {n} ({recorded}, {running})"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    // kill -9 de los cinco workers: los contenedores siguen vivos.
+    children.kill_all();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(docker().owned(&owner).unwrap().len(), 5);
+
+    // Otro worker arranca: el reconciliador elimina los cinco en menos de 2 minutos.
+    config.worker_id = "rescate".into();
+    let started = Instant::now();
+    let mut w = worker(&pool, config).await;
+    // Cada contenedor lo elimina el reconciliador (por etiqueta) o la recuperación de su
+    // corrida (por `runs.sandbox_container`), lo que vea primero el lease vencido.
+    let gone = |r: &ak_worker::RecoveryReport| r.containers_removed.len() + r.killed.len();
+    let mut removed = gone(w.startup_recovery());
+    while !docker().owned(&owner).unwrap().is_empty() {
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "quedan contenedores tras 2 minutos"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        removed += gone(&w.recover(false).await.unwrap());
+    }
+    assert_eq!(removed, 5);
+    assert!(started.elapsed() < Duration::from_secs(120));
+    // Y cada corrida quedó con su sandbox liberado y su uso parcial asentado.
+    let w_runs = w.recover(false).await.unwrap();
+    assert!(w_runs.killed.is_empty());
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM runs WHERE sandbox_released_at IS NULL"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(&pool, "SELECT count(DISTINCT run_id) FROM ledger_entries").await,
+        5
+    );
+}
