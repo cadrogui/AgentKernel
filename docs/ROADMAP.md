@@ -8,7 +8,7 @@ Estado: `pendiente` · `en curso` · `cerrado` · `descartado`.
 
 | Sprint | Historias | Puntos | Estado | Notas |
 |---|---|---|---|---|
-| S0 | E0-S1, E0-S2, E0-S3, E0-S4, E0-S5, E0-S6 | 22 | pendiente | E0-S5 corre en paralelo (manual, una semana) |
+| S0 | E0-S1, E0-S2, E0-S3, E0-S4, E0-S5, E0-S6 | 22 | en curso | 2026-10-05 → 2026-10-16. E0-S5 corre en paralelo (manual, una semana). Tablero en `docs/status/sprint-0.md` |
 
 Salida de fase: baseline documentado en `docs/evals/baseline.md`.
 
@@ -68,3 +68,4 @@ Salida de fase: `crystallization_rate` medida sobre alertas y fallos de CI; al m
 | Fecha | Cambio |
 |---|---|
 | 2026-10-05 | Roadmap inicial a partir del backlog v1 |
+| 2026-10-05 | S0 pasa a en curso; E0-S1 asignada al agente coder |
