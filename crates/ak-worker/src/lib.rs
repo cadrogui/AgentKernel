@@ -25,12 +25,14 @@ use ak_drivers::{
     RunUsage, SandboxEnv, ledger_drafts, usage_from_stream,
 };
 use ak_ledger::{EntryDraft, LedgerError, LedgerRepository, PriceTable, PriceVersion, price};
+use ak_rules::{ConfigError as RoutingError, Router, RouterConsumer};
 use ak_scheduler::{
     Checkout, Heartbeat, JobOutcome, Lease, LeaseConfig, Metrics, Scheduler, SchedulerConfig,
     SchedulerError, WorkerId,
 };
+use ak_store::issue_events::IssueEventRecord;
 use ak_store::runs::RecoveryCandidate;
-use ak_store::{PgPool, StoreError, events, issues, runs};
+use ak_store::{PgPool, StoreError, bus, events, issue_events, issues, runs};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
@@ -47,6 +49,8 @@ fn run_profile(profile: &Profile, request: &RunRequest) -> RunResult {
 }
 
 const RECOVERY_BATCH: i64 = 100;
+/// Lote del relay del outbox y del router por vuelta (E1-S5, E2-S1).
+const BUS_BATCH: i32 = 500;
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerError {
@@ -58,6 +62,8 @@ pub enum WorkerError {
     Roles { path: String, message: String },
     #[error(transparent)]
     Role(#[from] FactoryError),
+    #[error(transparent)]
+    Routing(#[from] RoutingError),
     #[error(transparent)]
     Health(#[from] HealthError),
     #[error(transparent)]
@@ -97,6 +103,8 @@ pub struct RunReport {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TickReport {
+    /// Eventos que el router consumió en esta vuelta.
+    pub routed: usize,
     pub scheduled: usize,
     pub runs: Vec<RunReport>,
     pub daily_cap_reached: bool,
@@ -126,6 +134,8 @@ pub struct Worker {
     paused: BTreeMap<String, Option<i64>>,
     cap_logged_since: Option<DateTime<Utc>>,
     driver: DriverFn,
+    /// Router de eventos (E2-S1), si hay `AK_ROUTING_FILE`.
+    router: Option<RouterConsumer>,
     startup_recovery: RecoveryReport,
     /// `<host>:<AK_WORKSPACES_DIR>`: dónde viven los spools de este worker (N3).
     spool_ref: String,
@@ -141,6 +151,14 @@ impl Worker {
         metrics: Metrics,
     ) -> Result<Self, WorkerError> {
         let prices = load_prices(&config.prices_file, &config.price_version)?;
+        // Una regla inválida impide arrancar (E2-S1).
+        let router = match &config.routing_file {
+            Some(path) => Some(RouterConsumer::new(Arc::new(Router::load(path)?))),
+            None => {
+                tracing::warn!("sin AK_ROUTING_FILE: el worker no enruta eventos");
+                None
+            }
+        };
         let probe_home = config.workspaces_dir.join(".probe-home");
         std::fs::create_dir_all(&probe_home).map_err(|e| WorkerError::Workspace {
             path: probe_home.display().to_string(),
@@ -197,6 +215,7 @@ impl Worker {
             paused: BTreeMap::new(),
             cap_logged_since: None,
             driver: run_profile,
+            router,
             startup_recovery: RecoveryReport::default(),
             spool_ref,
             config,
@@ -237,6 +256,7 @@ impl Worker {
             recovery: self.recover(false).await?,
             ..TickReport::default()
         };
+        report.routed = self.route_pending().await?;
         let reaped = self.scheduler.reap_expired().await?;
         if !reaped.requeued.is_empty() || !reaped.failed.is_empty() {
             tracing::warn!(
@@ -276,6 +296,21 @@ impl Worker {
             }
         }
         Ok(report)
+    }
+
+    /// Relay del outbox y router (provisional en el worker, como las pasadas del scheduler,
+    /// ADR-0020): publica lo pendiente y enruta lo que el router no consumió. Un evento que
+    /// falla al enrutarse no frena a los demás; se reintenta en la próxima vuelta.
+    async fn route_pending(&self) -> Result<usize, WorkerError> {
+        bus::publish_all_pending(&self.pool, BUS_BATCH).await?;
+        let Some(router) = &self.router else {
+            return Ok(0);
+        };
+        let report = bus::catch_up(&self.pool, router, i64::from(BUS_BATCH)).await?;
+        for (event_id, error) in &report.failed {
+            tracing::error!(%event_id, %error, "no se pudo enrutar el evento");
+        }
+        Ok(report.processed)
     }
 
     /// Vueltas hasta que una no cree jobs ni corra nada (`ak-worker --until-idle`, demo).
@@ -464,6 +499,11 @@ impl Worker {
             .issue_verify_command(&issue)
             .await?
             .or_else(|| role.verify_command.clone());
+        // Contenido agregado de la ventana de coalescing que cubre este job (E2-S2).
+        let updates = {
+            let mut conn = self.pool.acquire().await?;
+            issue_events::for_job(&mut conn, lease.job_id).await?
+        };
         tracing::info!(
             run_id = %lease.run_id,
             issue_id = %lease.issue_id,
@@ -482,7 +522,14 @@ impl Worker {
             cancel.clone(),
         ));
         let mut driver_panicked = false;
-        let mut result = match self.prepare_request(&role, &lease, &issue, &paths, cancel.clone()) {
+        let mut result = match self.prepare_request(
+            &role,
+            &lease,
+            &issue,
+            &updates,
+            &paths,
+            cancel.clone(),
+        ) {
             Ok(request) => {
                 let runner = Arc::clone(&role);
                 let driver = self.driver;
@@ -660,6 +707,7 @@ impl Worker {
         role: &Role,
         lease: &Lease,
         issue: &issues::IssueRecord,
+        updates: &[IssueEventRecord],
         paths: &RunPaths,
         cancel: CancelFlag,
     ) -> Result<RunRequest, WorkerError> {
@@ -682,7 +730,7 @@ impl Worker {
             append_system_prompt_file: None,
             settings_file,
             mcp_config: None,
-            task: format!("{}\n\n{}", issue.title, issue.body),
+            task: task_text(issue, updates),
             resume_session: None,
             env: self.run_env(paths),
             timeout: role.run_timeout.unwrap_or(self.config.default_run_timeout),
@@ -813,6 +861,24 @@ async fn heartbeat_loop(
 /// Cómo cierra el job según el resultado del driver (ADR-0018). Lo que no es culpa del
 /// agente (tope de tiempo, cuota, login, lanzamiento) vuelve por el camino de
 /// infraestructura, sin pasar por verificadores ni contar intento del issue.
+/// Tarea de la corrida (stdin): título y cuerpo del issue y, si el job cubre eventos que
+/// actualizan el issue, sus resúmenes en orden. El evento que creó el issue ya está en el
+/// título y el cuerpo. Es L2 (por corrida), nunca L0.
+pub fn task_text(issue: &issues::IssueRecord, updates: &[IssueEventRecord]) -> String {
+    let mut task = format!("{}\n\n{}", issue.title, issue.body);
+    let updates: Vec<_> = updates
+        .iter()
+        .filter(|u| u.action == issue_events::Action::Update)
+        .collect();
+    if !updates.is_empty() {
+        task.push_str("\n\nEventos nuevos para este issue:\n");
+        for u in updates {
+            task.push_str(&format!("- {}\n", u.summary));
+        }
+    }
+    task
+}
+
 pub fn job_outcome_for(outcome: &RunOutcome) -> JobOutcome {
     match outcome {
         RunOutcome::Completed | RunOutcome::MaxTurns => JobOutcome::Completed,

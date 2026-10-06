@@ -5,18 +5,18 @@
 use std::fmt::Write as _;
 
 use ak_domain::{
-    CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, RawRef, RiskClass,
-    Subject, TenantId,
+    CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, RawRef, Subject,
+    TenantId,
 };
 use ak_ledger::{LedgerError, LedgerRepository};
-use ak_store::issues::{IssueRecord, NewIssue};
-use ak_store::{PgPool, StoreError, events, issues, reports};
+use ak_rules::{RouterConsumer, RulesError, issue_from_outcome};
+use ak_store::issues::IssueRecord;
+use ak_store::{PgPool, StoreError, bus, events, issues, reports};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use uuid::Uuid;
 
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
-pub const DEFAULT_MAX_PENDING_REENTRIES: u32 = 3;
 const RECENT: i64 = 10;
 
 #[derive(Debug, thiserror::Error)]
@@ -27,6 +27,10 @@ pub enum CliError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Ledger(#[from] LedgerError),
+    #[error(transparent)]
+    Rules(#[from] RulesError),
+    #[error("la tabla de ruteo no creó un issue para el pedido (decisión {0})")]
+    NotRouted(String),
     #[error("postgres: {0}")]
     Db(#[from] sqlx::Error),
     #[error("json: {0}")]
@@ -112,12 +116,16 @@ pub fn parse_args(args: &[String]) -> Result<Command, CliError> {
     }
 }
 
-/// Agrega el evento de origen (`issue.requested`) y crea el issue en una transacción. El
-/// issue nace `open` con un evento nuevo: es accionable para el scheduler (ADR-0003).
+/// Agrega el evento de origen (`issue.requested`) y lo enruta en la misma transacción: el
+/// issue lo crea el router (regla `create_issue` para `issue.requested` interno, E2-S1), igual
+/// que para cualquier otro evento. El reclamo del consumidor `router` queda en esa transacción,
+/// así que el router del worker no lo vuelve a procesar. Si la tabla no crea un issue, no queda
+/// nada escrito. El issue nace `open` con un evento nuevo: es accionable (ADR-0003).
 pub async fn create_issue(
     pool: &PgPool,
     tenant: TenantId,
     request: &IssueRequest,
+    router: &RouterConsumer,
 ) -> Result<IssueRecord, CliError> {
     let mut tx = pool.begin().await?;
     let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
@@ -129,6 +137,8 @@ pub async fn create_issue(
         "role": request.role,
         "title": request.title,
         "body": request.body,
+        "priority": request.priority,
+        "max_attempts": request.max_attempts,
         "requested_by": "akctl",
     });
     if let Some(cmd) = &request.verify_cmd {
@@ -147,24 +157,29 @@ pub async fn create_issue(
         raw_ref: RawRef::new(format!("internal:akctl/{event_id}")),
     };
     let appended = events::append(&mut tx, &event).await?;
-    let issue = issues::create(
-        &mut tx,
-        &NewIssue {
-            tenant_id: tenant,
-            objective_id: None,
-            title: request.title.clone(),
-            body: request.body.clone(),
-            priority: request.priority,
-            risk_class: RiskClass::R1,
-            fingerprint: None,
-            role: request.role.clone(),
-            correlation_id,
-            created_from_event: Some(appended.id()),
-            max_attempts: request.max_attempts,
-            max_pending_reentries: DEFAULT_MAX_PENDING_REENTRIES,
-        },
-    )
-    .await?;
+    let stored = events::get(&mut tx, appended.id())
+        .await?
+        .ok_or(StoreError::NotFound {
+            entity: "event",
+            id: event_id,
+        })?;
+    let outcome = bus::process_in(&mut tx, router, &stored)
+        .await?
+        .unwrap_or_default();
+    let created = (outcome["decision"] == "create_issue")
+        .then(|| issue_from_outcome(&outcome))
+        .flatten();
+    let Some(issue_id) = created else {
+        let decision = outcome["decision"].as_str().unwrap_or("ninguna").to_owned();
+        tx.rollback().await?;
+        return Err(CliError::NotRouted(decision));
+    };
+    let issue = issues::get(&mut tx, issue_id)
+        .await?
+        .ok_or(StoreError::NotFound {
+            entity: "issue",
+            id: issue_id.as_uuid(),
+        })?;
     tx.commit().await?;
     Ok(issue)
 }

@@ -1,10 +1,16 @@
 #![forbid(unsafe_code)]
-//! Binario del plano de control. Por ahora solo `migrate`, un `/health` mínimo (E0-S2) y
-//! `/metrics` (E0-S4); la API real llega en E9-S1.
+//! Binario del plano de control. Por ahora `migrate`, un `/health` mínimo (E0-S2), `/metrics`
+//! (E0-S4) y, en `serve`, el relay del outbox y el router como consumidor del bus (E1-S5,
+//! E2-S1); la API real llega en E9-S1.
 
 use std::error::Error;
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
 
+use ak_rules::{Router as RoutingTable, RouterConsumer};
+use ak_store::bus;
 use ak_store::{DbConfig, PgPool};
 use axum::Router;
 use axum::extract::State;
@@ -12,6 +18,9 @@ use axum::http::StatusCode;
 use axum::routing::get;
 
 const DEFAULT_HTTP_ADDR: &str = "127.0.0.1:8080";
+const BUS_BATCH: i32 = 500;
+const RELAY_INTERVAL: Duration = Duration::from_millis(500);
+const ROUTER_CATCH_UP: Duration = Duration::from_secs(30);
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -41,8 +50,17 @@ async fn run() -> Result<(), Box<dyn Error>> {
         println!("ak-server migrate: {applied} migración(es) aplicada(s)");
         return Ok(());
     }
+    // Una regla inválida impide arrancar (E2-S1). Sin tabla, el server no enruta.
+    let routing = match std::env::var("AK_ROUTING_FILE") {
+        Ok(path) if !path.trim().is_empty() => Some(RouterConsumer::new(Arc::new(
+            RoutingTable::load(&PathBuf::from(path))?,
+        ))),
+        _ => None,
+    };
     let pool = ak_store::connect(&DbConfig::app_from_env()?).await?;
     ak_store::verify_app_privileges(&pool).await?;
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let bus_tasks = spawn_bus(&pool, routing, &stopped);
 
     let addr = std::env::var("AK_HTTP_ADDR").unwrap_or_else(|_| DEFAULT_HTTP_ADDR.to_string());
     let listener = tokio::net::TcpListener::bind(&addr)
@@ -58,7 +76,48 @@ async fn run() -> Result<(), Box<dyn Error>> {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await?;
+    let _ = stop.send(true);
+    for task in bus_tasks {
+        task.await??;
+    }
     Ok(())
+}
+
+/// Relay del outbox (al arrancar publica lo que quedó pendiente) y, con `AK_ROUTING_FILE`, el
+/// router escuchando `ak_events` (E1-S5). El worker corre las mismas pasadas en cada vuelta;
+/// los consumidores son idempotentes, así que pueden convivir.
+fn spawn_bus(
+    pool: &PgPool,
+    router: Option<RouterConsumer>,
+    stopped: &tokio::sync::watch::Receiver<bool>,
+) -> Vec<tokio::task::JoinHandle<Result<(), ak_store::StoreError>>> {
+    let until_stopped = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
+        let _ = rx.wait_for(|stop| *stop).await;
+    };
+    let mut tasks = Vec::new();
+    let relay_pool = pool.clone();
+    let rx = stopped.clone();
+    tasks.push(tokio::spawn(async move {
+        bus::run_relay(&relay_pool, BUS_BATCH, RELAY_INTERVAL, until_stopped(rx)).await
+    }));
+    match router {
+        Some(router) => {
+            let router_pool = pool.clone();
+            let rx = stopped.clone();
+            tasks.push(tokio::spawn(async move {
+                bus::run_consumer(
+                    &router_pool,
+                    &router,
+                    i64::from(BUS_BATCH),
+                    ROUTER_CATCH_UP,
+                    until_stopped(rx),
+                )
+                .await
+            }));
+        }
+        None => tracing::warn!("sin AK_ROUTING_FILE: ak-server no enruta eventos"),
+    }
+    tasks
 }
 
 fn router(pool: PgPool) -> Router {

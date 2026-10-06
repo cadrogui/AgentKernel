@@ -1,12 +1,15 @@
 #![forbid(unsafe_code)]
 //! Acceso a Postgres: configuración del pool, migraciones versionadas de `migrations/` y
-//! repositorios del event log (E1-S1), issues, jobs y runs (`docs/ARCHITECTURE.md §7`).
+//! repositorios del event log (E1-S1), outbox y bus interno (E1-S5), issues, relación
+//! evento ↔ issue (E2-S1/E2-S2), jobs y runs (`docs/ARCHITECTURE.md §7`).
 //!
 //! Los repositorios reciben `&mut PgConnection` para que quien llama arme la transacción
 //! (`&mut *tx`). Toda transición de estado la valida `ak-domain`; el store solo la persiste.
 
+pub mod bus;
 mod codec;
 pub mod events;
+pub mod issue_events;
 pub mod issues;
 pub mod jobs;
 pub mod reports;

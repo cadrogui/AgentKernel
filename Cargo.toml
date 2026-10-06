@@ -12,6 +12,7 @@ ak-cli = { path = "crates/cli" }
 ak-domain = { path = "crates/domain" }
 ak-drivers = { path = "crates/drivers" }
 ak-ledger = { path = "crates/ledger" }
+ak-rules = { path = "crates/rules" }
 ak-scheduler = { path = "crates/scheduler" }
 ak-store = { path = "crates/store" }
 ak-telemetry = { path = "crates/telemetry" }

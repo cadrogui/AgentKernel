@@ -19,6 +19,7 @@ path = "src/main.rs"
 [dependencies]
 ak-domain = { workspace = true }
 ak-ledger = { workspace = true }
+ak-rules = { workspace = true }
 ak-store = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true }

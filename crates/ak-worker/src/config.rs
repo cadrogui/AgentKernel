@@ -49,6 +49,9 @@ pub struct WorkerConfig {
     /// Cada corrida trabaja en `<workspaces_dir>/<run_id>`, que se crea vacío.
     pub workspaces_dir: PathBuf,
     pub prices_file: PathBuf,
+    /// Tabla de ruteo (`AK_ROUTING_FILE`, E2-S1). Sin ella el worker no enruta eventos: solo
+    /// corre lo que ya es un issue (provisional, como las pasadas del scheduler).
+    pub routing_file: Option<PathBuf>,
     /// `git_sha` de la tabla de precios que se congela en cada asiento (ADR-0010).
     pub price_version: String,
     /// Tope de corridas por día UTC (todas las de la base, de cualquier worker).
@@ -95,6 +98,7 @@ impl WorkerConfig {
             .unwrap_or_else(|| std::env::temp_dir().join("ak-workspaces"));
         let prices_file =
             PathBuf::from(get("AK_PRICES_FILE").unwrap_or_else(|| DEFAULT_PRICES_FILE.to_owned()));
+        let routing_file = get("AK_ROUTING_FILE").map(PathBuf::from);
         let tenant = match get("AK_TENANT_ID") {
             None => TenantId::INTERNAL,
             Some(value) => Uuid::parse_str(&value)
@@ -169,6 +173,7 @@ impl WorkerConfig {
             roles_dir,
             workspaces_dir,
             prices_file,
+            routing_file,
             price_version,
             max_runs_per_day,
             default_run_timeout: Duration::from_secs(positive(

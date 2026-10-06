@@ -33,7 +33,7 @@ dev: migrate
     echo "just dev: ak-server o ak-worker terminó; apagando el otro" >&2
     exit 1
 
-# Esqueleto de punta a punta con el `claude` FALSO: crea un issue, lo corre el worker hasta terminar y muestra el estado
+# Esqueleto de punta a punta con el `claude` FALSO: pide un issue (evento → router → issue), lo corre el worker hasta terminar y muestra el estado
 demo: migrate
     #!/usr/bin/env bash
     set -euo pipefail
@@ -41,6 +41,8 @@ demo: migrate
     bin="${CARGO_TARGET_DIR:-target}/debug"
     workspaces="$(mktemp -d "${TMPDIR:-/tmp}/ak-demo.XXXXXX")"
     trap 'rm -rf "$workspaces"' EXIT
+    # Tabla de ruteo de referencia (E2-S1): `akctl` crea el issue enrutando `issue.requested`.
+    export AK_ROUTING_FILE="${AK_ROUTING_FILE:-$PWD/crates/rules/fixtures/routing.toml}"
     "$bin/akctl" issue create --role dev \
         --title "Demo: actualizar el título del README" \
         --body "Cambiar '# Proyecto' por '# Proyecto X' en README.md." \

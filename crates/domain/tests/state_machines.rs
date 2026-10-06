@@ -63,7 +63,7 @@ const ISSUE_EDGES: &[(I, IE, I)] = &[
 const ISSUE_TERMINALS: &[I] = &[I::Done, I::Failed];
 
 const JOB_STATES: [J; 5] = [J::Queued, J::Leased, J::Completed, J::Failed, J::Cancelled];
-const JOB_EVENTS: [JE; 8] = [
+const JOB_EVENTS: [JE; 9] = [
     JE::Lease,
     JE::Complete,
     JE::CompleteAwaitingApproval,
@@ -72,6 +72,7 @@ const JOB_EVENTS: [JE; 8] = [
     JE::ExpireLease,
     JE::ExhaustLease,
     JE::AbortBudget,
+    JE::Supersede,
 ];
 const JOB_EDGES: &[(J, JE, J)] = &[
     (J::Queued, JE::Lease, J::Leased),
@@ -82,6 +83,7 @@ const JOB_EDGES: &[(J, JE, J)] = &[
     (J::Leased, JE::ExpireLease, J::Queued),
     (J::Leased, JE::ExhaustLease, J::Failed),
     (J::Leased, JE::AbortBudget, J::Cancelled),
+    (J::Queued, JE::Supersede, J::Cancelled),
 ];
 const JOB_TERMINALS: &[J] = &[J::Completed, J::Failed, J::Cancelled];
 
@@ -314,9 +316,11 @@ proptest! {
             if let Ok(next_job) = job.apply(event) {
                 job = next_job;
                 last = Some(event);
-                let next_issue = issue.apply(event.into());
-                prop_assert!(next_issue.is_ok(), "{issue:?} rechazó {event:?}");
-                issue = next_issue.unwrap();
+                if let Some(issue_event) = event.issue_event() {
+                    let next_issue = issue.apply(issue_event);
+                    prop_assert!(next_issue.is_ok(), "{issue:?} rechazó {event:?}");
+                    issue = next_issue.unwrap();
+                }
             }
         }
         let expected_issue = match job {
@@ -329,6 +333,7 @@ proptest! {
             },
             J::Cancelled => match last {
                 Some(JE::AbortBudget) => I::Paused,
+                Some(JE::Supersede) => I::Queued,
                 _ => I::Blocked,
             },
         };

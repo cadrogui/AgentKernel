@@ -1,0 +1,213 @@
+# Tabla de ruteo de referencia (E2-S1/E2-S2, ADR-0020). La usan los tests y `just demo`
+# (AK_ROUTING_FILE). La tabla de producción va en `policies/routing.toml` y entra por PR revisado
+# por humano (invariante 7): PENDIENTE DE REVISIÓN HUMANA.
+#
+# Formato:
+#   [[rule]]  se evalúan en orden; gana la primera que aplica y cuyas plantillas se pueden
+#             evaluar (si falta un campo, sigue con la próxima). Campos:
+#     name    único.
+#     kind    exacto ("check_suite.completed") o prefijo ("alert.*").
+#     source  opcional: github | gitlab | alertmanager | grafana | hook | slack | teams | internal.
+#     when    opcional: { "<ruta>" = "<valor>" }, todas deben coincidir (comparación de texto).
+#     action  create_issue | update_issue | annotate | ignore | direct_action.
+#     role, priority, risk, class   obligatorios salvo en ignore (class no aplica a
+#             direct_action). role y priority aceptan plantillas.
+#     title, body, max_attempts     create_issue (title obligatorio).
+#     fingerprint  obligatoria en update_issue y annotate (busca el issue activo con esa huella);
+#             opcional en create_issue (si ya hay un issue activo con ella, el evento se le suma).
+#     summary lista de rutas que pasan al resumen del evento (por defecto, el payload completo).
+#     procedure  direct_action.   reason  ignore (obligatorio: es la exclusión explícita).
+#   Rutas: kind, source, subject.{repo,pr,service,env,fingerprint}, payload.<a>.<b>.
+#   Plantillas: texto con {ruta}.
+#
+#   [[window]] ventana de coalescing por rol y clase, en segundos (0..86400). Sin ventana
+#             configurada, 0. La clase "urgent" es siempre 0.
+#
+# Un evento con payload.actor = "self" (causado por la identidad del agente, E1-S2) siempre se
+# anota: nunca crea trabajo ni dispara PendingEvents.
+
+[[window]]
+role = "dev"
+class = "ci"
+secs = 300
+
+[[window]]
+role = "dev"
+class = "review"
+secs = 120
+
+[[window]]
+role = "sre"
+class = "incident"
+secs = 60
+
+# Pedido de un operador (akctl). Sus campos son de confianza: solo los escribe akctl.
+[[rule]]
+name = "operator-request"
+kind = "issue.requested"
+source = "internal"
+action = "create_issue"
+role = "{payload.role}"
+priority = "{payload.priority}"
+risk = "R1"
+class = "operator"
+title = "{payload.title}"
+body = "{payload.body}"
+max_attempts = "{payload.max_attempts}"
+
+[[rule]]
+name = "ci-failed-on-pr"
+kind = "check_suite.completed"
+source = "github"
+when = { "payload.conclusion" = "failure" }
+action = "update_issue"
+role = "dev"
+priority = 50
+risk = "R1"
+class = "ci"
+fingerprint = "github:pr:{subject.repo}#{subject.pr}"
+summary = ["payload.conclusion", "payload.head_sha", "payload.failed_checks"]
+
+[[rule]]
+name = "ci-not-failed"
+kind = "check_suite.completed"
+action = "ignore"
+reason = "solo un check suite fallido crea trabajo"
+
+[[rule]]
+name = "check-run"
+kind = "check_run.completed"
+action = "ignore"
+reason = "el resumen llega agregado en check_suite.completed"
+
+[[rule]]
+name = "pr-comment"
+kind = "issue_comment.created"
+source = "github"
+action = "update_issue"
+role = "dev"
+priority = 40
+risk = "R1"
+class = "review"
+fingerprint = "github:pr:{subject.repo}#{subject.pr}"
+summary = ["payload.author", "payload.body", "payload.url"]
+
+[[rule]]
+name = "pr-review"
+kind = "pull_request_review.submitted"
+source = "github"
+action = "update_issue"
+role = "dev"
+priority = 40
+risk = "R1"
+class = "review"
+fingerprint = "github:pr:{subject.repo}#{subject.pr}"
+summary = ["payload.author", "payload.state", "payload.body", "payload.url"]
+
+[[rule]]
+name = "pr-lifecycle"
+kind = "pr.*"
+action = "ignore"
+reason = "abrir, cerrar o actualizar un PR no es trabajo por sí mismo; llega por checks y revisiones"
+
+[[rule]]
+name = "push"
+kind = "push"
+action = "ignore"
+reason = "un push se ve por los checks que dispara"
+
+[[rule]]
+name = "deployment-status"
+kind = "deployment_status.created"
+action = "ignore"
+reason = "pendiente de E12-S2 (enriquecimiento de incidentes)"
+
+[[rule]]
+name = "incident-critical"
+kind = "alert.firing"
+when = { "payload.severity" = "critical" }
+action = "create_issue"
+role = "sre"
+priority = 100
+risk = "R2"
+class = "urgent"
+title = "Incidente crítico: {payload.alertname} en {subject.service}"
+body = "{payload.summary}"
+fingerprint = "alert:{subject.fingerprint}"
+summary = ["payload.alertname", "payload.severity", "payload.summary"]
+
+[[rule]]
+name = "incident"
+kind = "alert.firing"
+action = "create_issue"
+role = "sre"
+priority = 60
+risk = "R2"
+class = "incident"
+title = "Alerta {payload.alertname} en {subject.service}"
+body = "{payload.summary}"
+fingerprint = "alert:{subject.fingerprint}"
+summary = ["payload.alertname", "payload.severity", "payload.summary"]
+
+[[rule]]
+name = "incident-repeated"
+kind = "alert.repeated"
+action = "annotate"
+role = "sre"
+priority = 60
+risk = "R2"
+class = "incident"
+fingerprint = "alert:{subject.fingerprint}"
+
+[[rule]]
+name = "incident-resolved"
+kind = "alert.resolved"
+action = "update_issue"
+role = "sre"
+priority = 60
+risk = "R2"
+class = "incident"
+fingerprint = "alert:{subject.fingerprint}"
+summary = ["payload.alertname", "payload.summary"]
+
+[[rule]]
+name = "hook-rejected"
+kind = "hook.rejected"
+action = "ignore"
+reason = "auditoría de ingress; no es trabajo"
+
+# Eventos internos de la plataforma: quedan en el log, no crean trabajo.
+[[rule]]
+name = "issue-lifecycle"
+kind = "issue.*"
+source = "internal"
+action = "ignore"
+reason = "ciclo de vida de issues (bloqueo, reapertura): lo resuelve un humano o el scheduler"
+
+[[rule]]
+name = "job-failed"
+kind = "job.failed"
+source = "internal"
+action = "ignore"
+reason = "el issue ya quedó bloqueado; lo reabre un humano"
+
+[[rule]]
+name = "worker-signals"
+kind = "worker.*"
+source = "internal"
+action = "ignore"
+reason = "señales operativas del worker (tope diario)"
+
+[[rule]]
+name = "role-paused"
+kind = "role.paused"
+source = "internal"
+action = "ignore"
+reason = "pausa por cuota; la notificación es del canal (E7)"
+
+[[rule]]
+name = "router-own"
+kind = "rules.*"
+source = "internal"
+action = "ignore"
+reason = "eventos del propio router"

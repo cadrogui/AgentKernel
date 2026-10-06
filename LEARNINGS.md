@@ -419,3 +419,32 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: en modo autónomo, nunca terminar un turno con cero agentes trabajando si hay historias desbloqueadas. Al cerrar una tanda, lanzar en el mismo turno la siguiente (historias cuyas dependencias están en main), con números de ADR, LEARNINGS y migraciones preasignados por agente. Las decisiones pendientes del usuario se listan, pero no frenan el resto.
 - Trigger: mergear la última rama en curso, o redactar un resumen "esperando al usuario".
 - Aplicaciones: 1
+
+### L-090 · `LEAST`/`GREATEST` ignoran NULL: un NULL que significa "ya" se pierde · 2026-10-07 · estado: ACTIVA
+- Síntoma: riesgo detectado antes de fallar en E2-S2: `not_before = LEAST(not_before, received_at + ventana)` sobre un job con `not_before` NULL (sale ya) devolvía la fecha futura: un evento con ventana retrasaba un job que debía salir de inmediato.
+- Causa raíz: en Postgres `LEAST`/`GREATEST` descartan los NULL; en `jobs.not_before`, NULL no es "desconocido" sino "sin espera".
+- Regla: cuando NULL tiene significado de dominio ("ya", "sin tope"), escribir el caso explícito con `CASE WHEN col IS NULL THEN NULL ...` y cubrirlo con un test; no confiar en `LEAST`/`GREATEST`/`min` para combinar con NULL.
+- Trigger: `LEAST`, `GREATEST`, `min`, `max` o `COALESCE` sobre una columna nullable con semántica propia.
+- Aplicaciones: 1
+
+### L-091 · Una mutación que no rompe nada puede delatar una barrera redundante, no un test flojo · 2026-10-07 · estado: ACTIVA
+- Síntoma: al quitar de `issues::has_pending_work` la condición sobre `issue_events`, el test del evento tardío siguió en verde: otra rama (el job en espera creado por el scheduler) también lo cubría.
+- Causa raíz: la condición tiene varias ramas que protegen escenarios distintos (issue `leased` frente a `verifying`); el test ejercitaba solo uno.
+- Regla: por cada rama de una condición de seguridad, un test que la necesite sola (aquí: evento tardío con el issue en `verifying`, sin job en espera) y una mutación por rama en `mutate.py` del scratchpad o equivalente. Si una rama no tiene escenario propio, sobra.
+- Trigger: una condición con `OR` en una guarda, un `has_pending`/`is_actionable` o cualquier barrera con más de un camino.
+- Aplicaciones: 1
+
+### L-092 · Postgres valida los literales antes que los permisos · 2026-10-07 · estado: ACTIVA
+- Síntoma: un test de privilegios esperaba 42501 para `ON CONFLICT DO UPDATE SET summary = '{{}}'` y recibió 22P02 (JSON inválido): el `format!` duplicó las llaves.
+- Causa raíz: el análisis de tipos y literales ocurre antes del chequeo de permisos; un literal mal escrito tapa el error que el test quería ver.
+- Regla: en tests de permisos, cada sentencia tiene que ser válida en todo salvo el privilegio (probarla una vez como dueño si hace falta), y el assert compara el SQLSTATE exacto. Cuidado con `format!` y las llaves de JSON.
+- Trigger: tests que esperan 42501 con SQL armado por `format!` o con literales `jsonb`.
+- Aplicaciones: 1
+
+### L-093 · Un lease que no cubre lo llegado con el job en cola fabrica reentradas · 2026-10-07 · estado: ACTIVA
+- Síntoma: al diseñar el coalescing (E2-S2), los eventos que llegaban mientras el job esperaba su ventana subían `last_event_seq` por encima de `handled_seq`; al terminar la corrida (que arrancó después y los vio), la verificación los tomaba como nuevos y reencolaba: una reentrada por cada evento de la ventana.
+- Causa raíz: "atendido" se marcaba al crear el job, no al arrendarlo; con ventanas, entre ambos momentos pasan minutos.
+- Regla: lo que una corrida cubre se fija en el momento en que arranca (lease), no cuando se encola el trabajo. El checkout asigna los eventos pendientes al job y consume los contadores en la misma transacción.
+- Trigger: cualquier espera entre crear un job y arrendarlo (ventanas, `not_before`, backoff).
+- Aplicaciones: 1
+

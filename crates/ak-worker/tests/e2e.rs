@@ -329,3 +329,131 @@ fn worker_binary_refuses_to_start_without_claude_bin() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("AK_CLAUDE_BIN"), "{stderr}");
 }
+
+fn internal_event(kind: &str, payload: serde_json::Value) -> ak_domain::CanonicalEvent {
+    let id = uuid::Uuid::now_v7();
+    ak_domain::CanonicalEvent {
+        id: ak_domain::EventId::from_uuid(id),
+        tenant_id: ak_domain::TenantId::INTERNAL,
+        source: ak_domain::EventSource::Internal,
+        kind: ak_domain::EventKind::new(kind),
+        dedupe_key: ak_domain::DedupeKey::new(format!("test:{id}")),
+        correlation_id: ak_domain::CorrelationId::from_uuid(uuid::Uuid::now_v7()),
+        occurred_at: chrono::DateTime::from_timestamp(1_790_000_000, 0).unwrap(),
+        subject: ak_domain::Subject::default(),
+        payload,
+        raw_ref: ak_domain::RawRef::new("internal:test"),
+    }
+}
+
+/// E1-S5 + E2-S1 en el worker: un evento que otro escritor dejó en el log (no `akctl`) lo
+/// publica el relay y lo enruta el router en la vuelta; el issue se crea y se corre. Un evento
+/// sin regla queda como `rules.unmatched` y no crea trabajo.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn worker_routes_events_from_the_log(pool: PgPool) {
+    let s = setup("success", None);
+    let app = app_pool(&pool).await;
+    let request = internal_event(
+        "issue.requested",
+        serde_json::json!({"role": ROLE, "title": "Desde el log", "body": "b",
+            "priority": 0, "max_attempts": 3}),
+    );
+    let unknown = internal_event("inventado.algo", serde_json::json!({}));
+    {
+        let mut conn = app.acquire().await.unwrap();
+        ak_store::events::append(&mut conn, &request).await.unwrap();
+        ak_store::events::append(&mut conn, &unknown).await.unwrap();
+    }
+    let mut w = worker(&pool, s.config.clone()).await;
+    let reports = w.run_until_idle().await.unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(
+        issue(&pool, reports[0].issue_id).await.state,
+        IssueState::Done
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM outbox WHERE published_at IS NULL"
+        )
+        .await,
+        0
+    );
+    let decisions: Vec<String> = sqlx::query_scalar(
+        "SELECT outcome->>'decision' FROM event_consumptions c JOIN events e ON e.id = c.event_id
+         WHERE c.consumer = 'router' ORDER BY e.seq",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    // pedido, desconocido, y el `rules.unmatched` del desconocido (ignorado).
+    assert_eq!(decisions, ["create_issue", "unmatched", "ignore"]);
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM issues").await,
+        1,
+        "el pedido no se enrutó dos veces"
+    );
+}
+
+/// E2-S2 en el worker: la corrida recibe en su tarea el resumen de los eventos que cubre el job
+/// (el contenido agregado de la ventana).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn run_task_includes_the_coalesced_updates(pool: PgPool) {
+    let s = setup("success", None);
+    let app = app_pool(&pool).await;
+    let issue_id = {
+        let mut conn = app.acquire().await.unwrap();
+        ak_store::issues::create(
+            &mut conn,
+            &ak_store::issues::NewIssue {
+                tenant_id: ak_domain::TenantId::INTERNAL,
+                objective_id: None,
+                title: "PR del agente".into(),
+                body: "cuerpo".into(),
+                priority: 0,
+                risk_class: ak_domain::RiskClass::R1,
+                fingerprint: Some("github:pr:acme/api#12".into()),
+                role: ROLE.into(),
+                correlation_id: ak_domain::CorrelationId::from_uuid(uuid::Uuid::now_v7()),
+                created_from_event: None,
+                max_attempts: 3,
+                max_pending_reentries: 3,
+            },
+        )
+        .await
+        .unwrap()
+        .id
+    };
+    for n in 0..3 {
+        let mut e = internal_event(
+            "check_suite.completed",
+            serde_json::json!({"conclusion": "failure",
+                "failed_checks": [{"name": format!("check-{n}"), "url": format!("https://ci/{n}")}]}),
+        );
+        e.source = ak_domain::EventSource::Github;
+        e.subject = ak_domain::Subject {
+            repo: Some("acme/api".into()),
+            pr: Some(12),
+            ..ak_domain::Subject::default()
+        };
+        let mut conn = app.acquire().await.unwrap();
+        ak_store::events::append(&mut conn, &e).await.unwrap();
+    }
+    let mut w = worker(&pool, s.config.clone()).await;
+    let first = w.tick().await.unwrap();
+    assert_eq!((first.routed, first.scheduled, first.runs.len()), (3, 1, 0));
+    // La ventana de CI (5 min) se cierra a mano: el reloj del worker es el de la base.
+    sqlx::query("UPDATE jobs SET not_before = now() - interval '1 second'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let reports = w.run_until_idle().await.unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(issue(&pool, issue_id).await.state, IssueState::Done);
+    let stdin = std::fs::read_to_string(s.record.path().join("stdin")).unwrap();
+    assert!(stdin.starts_with("PR del agente\n\ncuerpo"), "{stdin}");
+    assert!(stdin.contains("Eventos nuevos para este issue:"), "{stdin}");
+    for n in 0..3 {
+        assert!(stdin.contains(&format!("https://ci/{n}")), "{stdin}");
+    }
+}

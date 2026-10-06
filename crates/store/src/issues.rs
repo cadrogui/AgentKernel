@@ -424,6 +424,68 @@ pub async fn lock_actionable(
     rows.iter().map(decode).collect()
 }
 
+/// Issue no terminal (ni `done` ni `failed`) con esa huella, bloqueado; el más antiguo si hay
+/// varios. Es el destino de `update_issue` y `annotate` del router (E2-S1).
+pub async fn find_active_by_fingerprint(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    fingerprint: &str,
+) -> Result<Option<IssueRecord>, StoreError> {
+    let row = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM issues
+         WHERE tenant_id = $1 AND fingerprint = $2 AND state NOT IN ('done', 'failed')
+         ORDER BY created_at, id
+         LIMIT 1
+         FOR UPDATE"
+    ))
+    .bind(tenant.as_uuid())
+    .bind(fingerprint)
+    .fetch_optional(conn)
+    .await?;
+    row.as_ref().map(decode).transpose()
+}
+
+/// Issues `leased` con eventos sin job y sin job en cola: el scheduler les crea el job que
+/// espera a que termine la corrida actual (E2-S2).
+pub async fn lock_leased_with_pending(
+    conn: &mut PgConnection,
+    limit: i64,
+) -> Result<Vec<IssueRecord>, StoreError> {
+    let rows = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM issues i
+         WHERE i.state = 'leased'
+           AND EXISTS (SELECT 1 FROM issue_events ie
+                       WHERE ie.issue_id = i.id AND ie.job_id IS NULL AND ie.action <> 'annotate')
+           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.issue_id = i.id AND j.state = 'queued')
+         ORDER BY i.priority DESC, i.created_at, i.id
+         LIMIT $1
+         FOR UPDATE SKIP LOCKED"
+    ))
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(decode).collect()
+}
+
+/// Trabajo que llegó durante la corrida y que todavía nadie atendió: evento nuevo por contador,
+/// evento asociado sin job, o un job en cola esperando detrás del arrendado (E2-S2).
+pub async fn has_pending_work(conn: &mut PgConnection, id: IssueId) -> Result<bool, StoreError> {
+    sqlx::query_scalar(
+        "SELECT i.last_event_seq > i.handled_seq
+            OR EXISTS (SELECT 1 FROM issue_events ie
+                       WHERE ie.issue_id = i.id AND ie.job_id IS NULL AND ie.action <> 'annotate')
+            OR EXISTS (SELECT 1 FROM jobs j WHERE j.issue_id = i.id AND j.state = 'queued')
+         FROM issues i WHERE i.id = $1",
+    )
+    .bind(id.as_uuid())
+    .fetch_optional(conn)
+    .await?
+    .ok_or(StoreError::NotFound {
+        entity: "issue",
+        id: id.as_uuid(),
+    })
+}
+
 /// Asocia un evento al issue: si su `seq` es nuevo, el issue vuelve a ser accionable (E2-S5).
 /// La llegada de un evento nunca reinicia `pending_reentries`: un eco tardío del propio agente
 /// llega con el issue ya en `queued` y no se distingue de uno externo (re-QA). Solo lo reinician

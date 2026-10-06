@@ -20,6 +20,7 @@ path = "src/main.rs"
 ak-domain = { workspace = true }
 ak-drivers = { workspace = true }
 ak-ledger = { workspace = true }
+ak-rules = { workspace = true }
 ak-scheduler = { workspace = true }
 ak-store = { workspace = true }
 ak-telemetry = { workspace = true }
