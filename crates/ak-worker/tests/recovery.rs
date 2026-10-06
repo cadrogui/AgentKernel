@@ -5,7 +5,7 @@
 
 mod common;
 
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use ak_domain::{
@@ -335,4 +335,144 @@ async fn failed_preparation_still_records_a_zero_entry(pool: PgPool) {
     assert_eq!(stored.len(), 1);
     assert_eq!(sums(&stored, "claude-sonnet-5-5"), (0, 0, 0, 0));
     std::fs::remove_file(s.workspaces.path()).unwrap();
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn tampered_spool_never_lowers_the_recorded_usage(pool: PgPool) {
+    // El agente (escenario `tamper`) escribe un `usage.json` en cero en el spool real mientras
+    // corre; un segundo worker recupera sin parar durante toda la corrida (re-QA N1).
+    let s = setup("tamper", None);
+    let id = new_issue(&pool, "Agente tramposo", None, 3).await;
+    let mut a = worker(&pool, s.config.clone()).await;
+    let mut other = s.config.clone();
+    other.worker_id = "worker-b".into();
+    let mut b = worker(&pool, other).await;
+
+    let runner = tokio::spawn(async move { a.tick().await.unwrap() });
+    // B entra recién cuando A ya tiene el lease: si no, B tomaría el job.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while count(&pool, "SELECT count(*) FROM runs").await == 0 {
+        assert!(Instant::now() < deadline, "A no tomó el job");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut recorded_by_b = Vec::new();
+    while !runner.is_finished() {
+        let tick = b.tick().await.unwrap();
+        assert!(tick.runs.is_empty(), "{tick:?}");
+        recorded_by_b.extend(tick.recovery.recorded);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let report = runner.await.unwrap();
+
+    assert!(
+        s.record.path().join("tampered").is_file(),
+        "el agente no llegó a adulterar el spool"
+    );
+    assert!(recorded_by_b.is_empty(), "B tocó una corrida viva");
+    let run = &report.runs[0];
+    assert!(!run.ledger_pending);
+    let stored = entries(&pool, run.run_id).await;
+    assert_eq!(sums(&stored, "claude-sonnet-5-5"), (58, 9_300, 18_300, 285));
+    assert_eq!(issue(&pool, id).await.state, IssueState::Done);
+    // Y B, ya con la corrida terminada, no agrega nada.
+    b.tick().await.unwrap();
+    assert_eq!(entries(&pool, run.run_id).await.len(), stored.len());
+}
+
+fn spawn_worker_binary(s: &common::Setup, pool: &PgPool, worker_id: &str, ttl_secs: u64) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_ak-worker"))
+        .arg("--until-idle")
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("AK_APP_DATABASE_URL", app_url_for(pool))
+        .env("AK_CLAUDE_BIN", s.config.claude_bin.as_os_str())
+        .env("AK_ROLES_DIR", s.roles.path())
+        .env("AK_PRICES_FILE", s.config.prices_file.as_os_str())
+        .env("AK_PRICE_VERSION", "fixture-prices")
+        .env("AK_WORKSPACES_DIR", s.workspaces.path())
+        .env("AK_WORKER_ID", worker_id)
+        .env("AK_LEASE_TTL_SECS", ttl_secs.to_string())
+        .env("AK_AGENT_ENV", "FAKE_CLAUDE_SCENARIO,FAKE_CLAUDE_RECORD")
+        .env("FAKE_CLAUDE_SCENARIO", "hang")
+        .env("FAKE_CLAUDE_RECORD", s.record.path())
+        .env("RUST_LOG", "warn")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn orphan_dies_even_if_the_reaper_closes_the_run_first(pool: PgPool) {
+    // Re-QA N2: un worker que solo hace reaper y recuperación, con gracia 0.
+    let s = setup("hang", Some(120));
+    let mut reaper_config = s.config.clone();
+    reaper_config.worker_id = "solo-reaper".into();
+    reaper_config.lease_grace = Duration::ZERO;
+    let mut reaper = worker(&pool, reaper_config).await;
+    new_issue(&pool, "Huérfano tras el reaper", None, 3).await;
+
+    let mut child = spawn_worker_binary(&s, &pool, "worker-muerto", 2);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let run_id = loop {
+        let row: Option<Uuid> = sqlx::query_scalar("SELECT id FROM runs")
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+        if let Some(run) = row {
+            let paths = RunPaths::new(s.workspaces.path(), RunId::from_uuid(run));
+            let streamed =
+                std::fs::read_to_string(paths.stream_file()).is_ok_and(|t| t.lines().count() >= 2);
+            if streamed && paths.pgid_file().is_file() {
+                break RunId::from_uuid(run);
+            }
+        }
+        assert!(Instant::now() < deadline, "la corrida no arrancó");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let paths = RunPaths::new(s.workspaces.path(), run_id);
+    let pgid: i32 = std::fs::read_to_string(paths.pgid_file())
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    // El reaper cierra la corrida primero (lease vencido): la CLI sigue viva.
+    let mut reaped = false;
+    while !reaped {
+        assert!(Instant::now() < deadline, "el lease no venció");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        reaped = !reaper
+            .scheduler()
+            .reap_expired()
+            .await
+            .unwrap()
+            .requeued
+            .is_empty();
+    }
+    let outcome: Option<String> =
+        sqlx::query_scalar("SELECT outcome::text FROM runs WHERE id = $1")
+            .bind(run_id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(outcome.as_deref(), Some("lease_expired"));
+    assert!(
+        group_alive(pgid),
+        "la CLI debería seguir viva tras el reaper"
+    );
+
+    // La recuperación igual la mata y asienta el uso parcial desde el stream.
+    let recovery = reaper.recover(false).await.unwrap();
+    assert_eq!(recovery.killed, [run_id]);
+    assert_eq!(recovery.recorded, [run_id]);
+    wait_until("el huérfano muere", || !group_alive(pgid)).await;
+    let stored = entries(&pool, run_id).await;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].usage.cache_write_tokens, 8_600);
+    // `pgid.dead`: la vuelta siguiente no vuelve a matar ese pid.
+    assert!(!paths.pgid_file().exists());
+    assert!(reaper.recover(false).await.unwrap().killed.is_empty());
 }

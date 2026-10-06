@@ -21,8 +21,8 @@ chrono = { version = "0.4", default-features = false, features = ["serde", "std"
 proptest = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Solo para matar el grupo de procesos de la CLI al vencer el tope (E4-S2).
-rustix = { version = "1", default-features = false, features = ["std", "process"] }
+# Grupos de procesos de la CLI (E4-S2, huérfanos del worker) y el nombre del host del spool.
+rustix = { version = "1", default-features = false, features = ["std", "process", "system"] }
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros", "uuid", "chrono", "json"] }
 tempfile = "3"
 thiserror = "2.0.21"

@@ -405,3 +405,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: lanzar cualquier herramienta que lee `~/.config`, `~/.claude` o similares en nombre de un agente.
 - Aplicaciones: 1
 
+### L-075 · Lo que el agente puede escribir no es evidencia de su propio gasto · 2026-10-06 · estado: ACTIVA
+- Síntoma: re-QA (N1) con el escenario `tamper`: el agente escribió un `usage.json` en cero en el spool durante la corrida; un segundo worker lo recuperó (la corrida estaba viva) y después `append_run_once` del worker real vio "ya hay asientos" y descartó el uso real. Además (N2) el reaper cerraba la corrida antes de que `recover` matara la CLI, y `recover` solo mataba corridas abiertas: el huérfano seguía gastando.
+- Causa raíz: el spool vivía dentro del `cwd` del agente y la recuperación confiaba en él para corridas vivas; la idempotencia "primero que llega gana" convirtió una escritura del agente en verdad. Y el orden reaper → recover dejaba una ventana sin dueño.
+- Regla: la recuperación solo toca lo muerto (terminado o lease vencido, con el grupo de procesos confirmado muerto); los datos que el agente pudo escribir se combinan con una fuente que él no controla tomando el máximo (nunca pueden bajar el gasto); el spool vive fuera del `cwd` (0700, aunque sin sandbox no alcanza). Matar huérfanos va antes de cerrar corridas. Test con un agente tramposo y un segundo worker recuperando en paralelo, y mutación que deje recuperar corridas vivas.
+- Trigger: cualquier archivo que lea el worker y que el proceso del agente pueda alcanzar; cualquier "si ya existe, no hago nada" sobre datos de costo.
+- Aplicaciones: 1
+

@@ -354,12 +354,13 @@ Máximo 4.000 tokens; se construye en menos de 10 segundos.
 
 ```text
 vuelta: reap_expired → schedule_actionable → [tope diario] → checkout_for_roles(roles cargados − pausados)
-corrida: start_run → cwd AK_WORKSPACES_DIR/<run_id> (.home aislado, .ak spool) → heartbeat ttl/3 ∥ Profile::run
-         (spawn_blocking, timeout del rol; el arnés escribe .ak/pgid y .ak/stream.jsonl)
-         → ledger_drafts → .ak/usage.json → append_run_once con reintentos (siempre) → [Pause → role.paused]
+corrida: start_run → cwd AK_WORKSPACES_DIR/<run_id> (.home aislado) + spool AK_WORKSPACES_DIR/.spool/<run_id> (0700)
+         → heartbeat ttl/3 ∥ Profile::run (spawn_blocking, timeout del rol; el arnés escribe pgid y stream.jsonl)
+         → ledger_drafts → usage.json → append_run_once con reintentos (siempre) → [Pause → role.paused]
          → finish(JobOutcome) → verificar
-recuperación (cada vuelta y al arrancar): corridas abiertas o sin asiento → matar pgid si murió su worker
-         → asentar desde usage.json o stream.jsonl (idempotente) → al arrancar, cerrar las propias como InfraFailure
+vuelta: recover → reap_expired → schedule_actionable → checkout_capped …
+recover (cada vuelta y al arrancar, solo spool_ref propio): nunca corridas vivas · grupo muerto confirmado (kill si vive)
+         → asiento = máx(usage.json, stream) por modelo (idempotente) → al arrancar, cerrar las propias como InfraFailure
 JobOutcome: Completed|MaxTurns → Completed · Timeout|Cancelled|Spawn|NotLoggedIn|UsageLimit|RateLimited → InfraFailure
             · Api|Execution|CorruptOutput|MissingResult → Failed
 verificador: corrida fallida → falla · comando (issue > rol): sh -c en el cwd, exit 0 = pass · sin comando: solo Completed pasa

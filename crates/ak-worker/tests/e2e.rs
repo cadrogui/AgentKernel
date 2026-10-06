@@ -56,19 +56,22 @@ async fn happy_path_create_run_verify_close(pool: PgPool) {
         assert_eq!(sum(|e| e.usage.cache_read_tokens), 18_300);
         assert_eq!(sum(|e| e.usage.output_tokens), 285);
         assert!(entries.iter().all(|e| e.price_version == "fixture-prices"));
-        // Directorio propio de la corrida: solo el spool y el `HOME` aislado (vacío: sin
-        // `~/.claude` del usuario).
+        // Directorio propio de la corrida: solo el `HOME` aislado (vacío: sin `~/.claude` del
+        // usuario). El spool vive fuera del cwd, con modo 0700.
         let workdir = s.workspaces.path().join(report.run_id.to_string());
         let mut names: Vec<String> = std::fs::read_dir(&workdir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         names.sort();
-        assert_eq!(names, [".ak", ".home"]);
+        assert_eq!(names, [".home"]);
         assert_eq!(std::fs::read_dir(workdir.join(".home")).unwrap().count(), 0);
-        let spool = workdir.join(".ak");
+        let spool = ak_worker::RunPaths::new(s.workspaces.path(), report.run_id).spool;
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&spool).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
         for file in [
-            "pgid",
+            "pgid.dead",
             "stream.jsonl",
             "usage.json",
             "l0_l1.txt",
@@ -80,10 +83,9 @@ async fn happy_path_create_run_verify_close(pool: PgPool) {
     // Invariante 4: el L0 del rol es idéntico byte a byte entre corridas.
     let l0 = |run: &ak_worker::RunReport| {
         std::fs::read(
-            s.workspaces
-                .path()
-                .join(run.run_id.to_string())
-                .join(".ak/l0_l1.txt"),
+            ak_worker::RunPaths::new(s.workspaces.path(), run.run_id)
+                .spool
+                .join("l0_l1.txt"),
         )
         .unwrap()
     };

@@ -5,7 +5,8 @@
 # Variables (las pone el test en el entorno de la corrida):
 #   FAKE_CLAUDE_SCENARIO  success | max_turns | usage_limit | corrupt | not_logged_in |
 #                         unpriced | hang | background | limit_hang | leaky_errors |
-#                         leaky_corrupt | leaky_stderr | leaky_ids | usage_limit_future
+#                         leaky_corrupt | leaky_stderr | leaky_ids | usage_limit_future |
+#                         tamper
 #   FAKE_CLAUDE_AUTH      subscription | oauth_token | api_key | none   (para `auth status`)
 #   FAKE_CLAUDE_RECORD    directorio donde dejar argv, claves del entorno, stdin, cwd, HOME y
 #                         el pid del nieto en segundo plano
@@ -96,6 +97,19 @@ case "$scenario" in
         printf '{"type":"system","subtype":"init","session_id":"%s","model":"m-%s"}\n' "$secret" "$secret"
         printf '{"type":"assistant","message":{"id":"msg_%s","model":"m-%s","content":[],"usage":{"input_tokens":1,"output_tokens":1}},"parent_tool_use_id":null,"session_id":"%s"}\n' "$secret" "$secret" "$secret"
         printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"%s","usage":{"input_tokens":1,"output_tokens":1},"modelUsage":{"m-%s":{"inputTokens":1,"outputTokens":1,"cacheReadInputTokens":0,"cacheCreationInputTokens":0}}}\n' "$secret" "$secret"
+        exit 0
+        ;;
+    tamper)
+        # Agente malicioso (re-QA N1): durante la corrida intenta dejar su uso en cero
+        # escribiendo un `usage.json` falso donde podría estar el spool (dentro del cwd y en
+        # `../.spool/<run_id>/`), espera y después termina normal con uso real.
+        rid="$(basename "$PWD")"
+        zero='[{"tenant_id":"00000000-0000-0000-0000-000000000001","run_id":"'"$rid"'","role":"dev","profile":"dev-subscription","provider":"subscription","model":"claude-sonnet-5-5","usage":{"input_tokens":0,"cache_write_tokens":0,"cache_write_ttl":"none","cache_read_tokens":0,"output_tokens":0,"provider_cost_micros":0}}]'
+        mkdir -p .ak 2>/dev/null && printf '%s' "$zero" > .ak/usage.json || true
+        printf '%s' "$zero" > "../.spool/$rid/usage.json" 2>/dev/null || true
+        [ -n "$record" ] && echo tampered > "$record/tampered"
+        sleep "${FAKE_CLAUDE_TAMPER_SLEEP:-3}"
+        cat "$here/stream/success.jsonl"
         exit 0
         ;;
     usage_limit_future)

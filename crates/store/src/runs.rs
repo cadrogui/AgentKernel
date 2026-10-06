@@ -159,10 +159,27 @@ pub struct RecoveryCandidate {
     pub lease_expired: bool,
 }
 
-/// Corridas abiertas y corridas de la última semana sin ningún asiento, de la más vieja a la
-/// más nueva. Insumo de la recuperación del worker (spool, huérfanos).
+/// Registra dónde quedó el spool local de la corrida (`<host>:<directorio>`, ADR-0018).
+pub async fn set_spool_ref(
+    conn: &mut PgConnection,
+    id: RunId,
+    spool_ref: &str,
+) -> Result<(), StoreError> {
+    sqlx::query("UPDATE runs SET spool_ref = $2 WHERE id = $1")
+        .bind(id.as_uuid())
+        .bind(spool_ref)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Corridas con spool en `spool_ref` que pueden necesitar recuperación, de la más vieja a la
+/// más nueva: abiertas, de la última semana sin ningún asiento, o cerradas por lease vencido
+/// en la última hora (su CLI puede seguir viva). Solo las de este host y directorio: las de
+/// otros no ocupan el lote.
 pub async fn recovery_candidates(
     conn: &mut PgConnection,
+    spool_ref: &str,
     limit: i64,
 ) -> Result<Vec<RecoveryCandidate>, StoreError> {
     let rows = sqlx::query(
@@ -172,12 +189,15 @@ pub async fn recovery_candidates(
             j.state = 'leased' AS job_leased, j.worker_id, j.lease_until,
             COALESCE(j.lease_until < now(), false) AS lease_expired
          FROM runs r JOIN jobs j ON j.id = r.job_id
-         WHERE r.ended_at IS NULL
-            OR (r.started_at > now() - interval '7 days'
-                AND NOT EXISTS (SELECT 1 FROM ledger_entries l WHERE l.run_id = r.id))
+         WHERE r.spool_ref = $1
+           AND (r.ended_at IS NULL
+                OR (r.started_at > now() - interval '7 days'
+                    AND NOT EXISTS (SELECT 1 FROM ledger_entries l WHERE l.run_id = r.id))
+                OR (r.outcome = 'lease_expired' AND r.ended_at > now() - interval '1 hour'))
          ORDER BY r.started_at, r.id
-         LIMIT $1",
+         LIMIT $2",
     )
+    .bind(spool_ref)
     .bind(limit)
     .fetch_all(conn)
     .await?;

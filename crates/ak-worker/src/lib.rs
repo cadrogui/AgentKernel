@@ -127,6 +127,8 @@ pub struct Worker {
     cap_logged_since: Option<DateTime<Utc>>,
     driver: DriverFn,
     startup_recovery: RecoveryReport,
+    /// `<host>:<AK_WORKSPACES_DIR>`: dónde viven los spools de este worker (N3).
+    spool_ref: String,
 }
 
 impl Worker {
@@ -144,6 +146,13 @@ impl Worker {
             path: probe_home.display().to_string(),
             message: e.to_string(),
         })?;
+        let spool_ref = format!(
+            "{}:{}",
+            rustix::system::uname().nodename().to_string_lossy(),
+            std::fs::canonicalize(&config.workspaces_dir)
+                .unwrap_or_else(|_| config.workspaces_dir.clone())
+                .display()
+        );
         let mut probe_env = config.agent_env.clone();
         probe_env.set("HOME", probe_home.display().to_string());
         let factory = ProfileFactory::new(FactoryConfig {
@@ -189,6 +198,7 @@ impl Worker {
             cap_logged_since: None,
             driver: run_profile,
             startup_recovery: RecoveryReport::default(),
+            spool_ref,
             config,
             pool,
         };
@@ -218,11 +228,15 @@ impl Worker {
         self.paused.keys().cloned().collect()
     }
 
-    /// Una vuelta: reencola leases vencidos, recupera asientos desde el spool, crea jobs para
-    /// issues accionables y corre los jobs listos de los roles cargados y no pausados, hasta
-    /// el tope diario.
+    /// Una vuelta: recupera (mata huérfanos y asienta desde el spool) ANTES de reencolar
+    /// leases vencidos, para que el reaper nunca cierre una corrida con la CLI todavía viva
+    /// (re-QA N2); después crea jobs para issues accionables y corre los jobs listos de los
+    /// roles cargados y no pausados, hasta el tope diario.
     pub async fn tick(&mut self) -> Result<TickReport, WorkerError> {
-        let mut report = TickReport::default();
+        let mut report = TickReport {
+            recovery: self.recover(false).await?,
+            ..TickReport::default()
+        };
         let reaped = self.scheduler.reap_expired().await?;
         if !reaped.requeued.is_empty() || !reaped.failed.is_empty() {
             tracing::warn!(
@@ -231,7 +245,6 @@ impl Worker {
                 "leases vencidos reencolados"
             );
         }
-        report.recovery = self.recover(false).await?;
         report.scheduled = self.scheduler.schedule_actionable().await?.len();
         loop {
             let paused = self.paused_roles();
@@ -296,17 +309,18 @@ impl Worker {
         }
     }
 
-    /// Recuperación desde el spool (ADR-0018, D1/D2 de QA). Una corrida está "muerta" si
-    /// terminó, si su lease venció, o (al arrancar) si es una corrida abierta de este mismo
-    /// worker. De una corrida muerta y abierta se mata el grupo de procesos. Toda corrida sin
-    /// asiento se asienta desde `usage.json` (final, aunque la corrida siga viva) o, si está
-    /// muerta, desde `stream.jsonl`. Al arrancar, las corridas propias abiertas se cierran
-    /// como falla de infraestructura. `append_run_once` hace que todo sea idempotente.
+    /// Recuperación desde el spool (ADR-0018). Nunca toca una corrida viva (re-QA N1): solo
+    /// corridas terminadas, con lease vencido, o (al arrancar) abiertas de este mismo
+    /// `AK_WORKER_ID`, y siempre después de confirmar que su grupo de procesos está muerto
+    /// (si vive, se mata y se espera; también en corridas ya cerradas por el reaper, N2).
+    /// A una corrida sin asiento la asienta con el máximo campo a campo entre `usage.json` y
+    /// lo reconstruido de `stream.jsonl`. Al arrancar cierra las propias como falla de
+    /// infraestructura. `append_run_once` hace que todo sea idempotente.
     pub async fn recover(&mut self, startup: bool) -> Result<RecoveryReport, WorkerError> {
         let mut report = RecoveryReport::default();
         let candidates = {
             let mut conn = self.pool.acquire().await?;
-            runs::recovery_candidates(&mut conn, RECOVERY_BATCH).await?
+            runs::recovery_candidates(&mut conn, &self.spool_ref, RECOVERY_BATCH).await?
         };
         for c in candidates {
             let paths = RunPaths::new(&self.config.workspaces_dir, c.run_id);
@@ -317,32 +331,38 @@ impl Worker {
                 && !c.ended
                 && c.job_leased
                 && c.job_worker_id.as_deref() == Some(self.worker_id.as_str());
-            let dead = c.ended || c.lease_expired || !c.job_leased || own_orphan;
-            if !c.ended && dead && spool::kill_run_group(&paths) {
-                tracing::warn!(run_id = %c.run_id, "grupo de procesos huérfano de la corrida: muerto");
-                report.killed.push(c.run_id);
+            let live = !c.ended && c.job_leased && !c.lease_expired && !own_orphan;
+            if live {
+                continue;
+            }
+            match spool::ensure_group_dead(&paths).await {
+                spool::GroupState::NotRunning => {}
+                spool::GroupState::Killed => {
+                    tracing::warn!(run_id = %c.run_id, "grupo de procesos huérfano de la corrida: muerto");
+                    report.killed.push(c.run_id);
+                }
+                spool::GroupState::StillAlive => {
+                    tracing::error!(run_id = %c.run_id, "el grupo de procesos sigue vivo después de matarlo; se reintenta en la próxima vuelta");
+                    continue;
+                }
             }
             if !c.has_ledger {
-                let drafts = match spool::read_usage(&paths) {
-                    Some(drafts) => Some(drafts),
-                    None if dead => {
-                        let usage = spool::read_stream(&paths)
-                            .map(|text| usage_from_stream(&text, &self.config.agent_env))
-                            .unwrap_or_default();
-                        Some(ledger_drafts(&self.recovery_context(&c), &usage))
+                let from_file = spool::read_usage(&paths);
+                let from_stream = spool::read_stream(&paths)
+                    .map(|text| usage_from_stream(&text, &self.config.agent_env));
+                let drafts = spool::recovered_drafts(
+                    &self.recovery_context(&c),
+                    from_file.as_deref(),
+                    from_stream.as_ref(),
+                );
+                match self.append_once(c.run_id, &drafts).await {
+                    Ok(true) => {
+                        tracing::warn!(run_id = %c.run_id, "asiento recuperado desde el spool");
+                        report.recorded.push(c.run_id);
                     }
-                    None => None,
-                };
-                if let Some(drafts) = drafts {
-                    match self.append_once(c.run_id, &drafts).await {
-                        Ok(true) => {
-                            tracing::warn!(run_id = %c.run_id, "asiento recuperado desde el spool");
-                            report.recorded.push(c.run_id);
-                        }
-                        Ok(false) => {}
-                        Err(err) => {
-                            tracing::error!(run_id = %c.run_id, error = %err, "no se pudo asentar desde el spool; se reintenta en la próxima vuelta");
-                        }
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::error!(run_id = %c.run_id, error = %err, "no se pudo asentar desde el spool; se reintenta en la próxima vuelta");
                     }
                 }
             }
@@ -427,6 +447,10 @@ impl Worker {
                 .expect("checkout solo devuelve roles cargados"),
         );
         self.scheduler.start_run(&lease).await?;
+        {
+            let mut conn = self.pool.acquire().await?;
+            runs::set_spool_ref(&mut conn, lease.run_id, &self.spool_ref).await?;
+        }
         let issue = {
             let mut conn = self.pool.acquire().await?;
             issues::get(&mut conn, lease.issue_id)
@@ -465,13 +489,17 @@ impl Worker {
                 match tokio::task::spawn_blocking(move || driver(first_profile(&runner), &request))
                     .await
                 {
-                    Ok(result) => result,
+                    Ok(result) => {
+                        // El arnés mató el grupo al terminar: el pgid ya no se toca.
+                        spool::retire_pgid(&paths);
+                        result
+                    }
                     Err(err) => {
                         // Pánico del hilo del driver: el proceso puede seguir vivo y el uso
                         // medido hasta ahí está en el spool.
                         driver_panicked = true;
                         tracing::error!(run_id = %lease.run_id, error = %err, "el hilo del driver terminó mal");
-                        spool::kill_run_group(&paths);
+                        spool::ensure_group_dead(&paths).await;
                         let usage = spool::read_stream(&paths)
                             .map(|text| usage_from_stream(&text, &self.config.agent_env))
                             .unwrap_or_default();
@@ -639,11 +667,8 @@ impl Worker {
             path: path.display().to_string(),
             message: e.to_string(),
         };
-        let base = &self.config.workspaces_dir;
-        std::fs::create_dir_all(base).map_err(|e| io(base, e))?;
-        std::fs::create_dir(&paths.workdir).map_err(|e| io(&paths.workdir, e))?;
-        std::fs::create_dir(&paths.spool).map_err(|e| io(&paths.spool, e))?;
-        std::fs::create_dir(&paths.home).map_err(|e| io(&paths.home, e))?;
+        // `cwd` nuevo (falla si existe), `.home` y spool 0700 fuera del `cwd`.
+        paths.create().map_err(|e| io(&paths.workdir, e))?;
         let system_prompt_file = paths.spool.join("l0_l1.txt");
         std::fs::write(&system_prompt_file, l0_prompt(role))
             .map_err(|e| io(&system_prompt_file, e))?;
