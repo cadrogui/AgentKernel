@@ -394,6 +394,28 @@ pub async fn reopen(
     Ok(stored)
 }
 
+/// Reapertura humana hecha con una API key: `issue.reopened` registra también `key_id` y
+/// `key_prefix`. La base exige que la key esté vigente, sea del tenant del issue, tenga `operate`
+/// y que su dueño sea `human` (si no, 42501).
+pub async fn reopen_with_key(
+    conn: &mut PgConnection,
+    id: IssueId,
+    human: &HumanId,
+    key_id: Uuid,
+) -> Result<IssueState, StoreError> {
+    let issue = get_for_update(conn, id).await?;
+    let next = issue.state.apply(IssueEvent::Reopen)?;
+    let state: String = sqlx::query_scalar("SELECT reopen_issue($1, $2, $3)::text")
+        .bind(id.as_uuid())
+        .bind(human.as_str())
+        .bind(key_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    let stored = codec::parse_issue_state(&state)?;
+    debug_assert_eq!(stored, next);
+    Ok(stored)
+}
+
 /// `issue_is_actionable` (E2-S5, ADR-0003) para un issue.
 pub async fn is_actionable(conn: &mut PgConnection, id: IssueId) -> Result<bool, StoreError> {
     sqlx::query_scalar("SELECT issue_is_actionable(i) FROM issues i WHERE i.id = $1")

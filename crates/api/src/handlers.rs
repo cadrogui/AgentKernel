@@ -17,7 +17,7 @@ use crate::auth::{CanApprove, CanOperate, CanRead};
 use crate::dto::{
     ApprovalDecision, CreateIssue, Event, EventFilterParams, EventPage, Issue, IssueFilterParams,
     IssuePage, LedgerEntryDto, LedgerFilterParams, LedgerPage, PageParams, Role, RoleList, Run,
-    RunFilterParams, RunPage,
+    RunFilterParams, RunPage, Stats, StatsParams,
 };
 use crate::error::{ApiError, ErrorBody};
 use crate::pagination;
@@ -177,7 +177,7 @@ pub async fn create_issue(
 }
 
 /// Reapertura humana (`blocked → queued`). Exige `operate` (ADR-0021) y registra al dueño de la
-/// key como `human` en el evento `issue.reopened`.
+/// key como `human`, y la key (`key_id`, `key_prefix`), en el evento `issue.reopened`.
 #[utoipa::path(
     post, path = "/v1/issues/{id}/reopen", tag = "issues",
     params(("id" = Uuid, Path, description = "Id del issue")),
@@ -201,7 +201,7 @@ pub async fn reopen_issue(
     let current = reports::issue_row(&mut tx, who.tenant, id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("el issue {id}")))?;
-    match issues::reopen(&mut tx, id, &who.owner).await {
+    match issues::reopen_with_key(&mut tx, id, &who.owner, who.key_id).await {
         Ok(_) => {}
         Err(StoreError::IssueTransition(_)) => {
             return Err(ApiError::Conflict(format!(
@@ -381,6 +381,30 @@ pub async fn get_event(
     Ok(Json(
         Event::from_stored(stored).map_err(ApiError::internal)?,
     ))
+}
+
+/// Cifras del tenant (`akctl status` y `akctl stats`): issues por estado, corridas por resultado,
+/// issues entregados, ledger y tokens ponderados por issue entregado en la ventana.
+#[utoipa::path(
+    get, path = "/v1/stats", tag = "stats",
+    params(StatsParams),
+    responses(
+        (status = 200, body = Stats),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+    ),
+    security(("api_key" = ["read"]))
+)]
+pub async fn get_stats(
+    CanRead(who): CanRead,
+    State(state): State<ApiState>,
+    params: Result<Query<StatsParams>, QueryRejection>,
+) -> Result<Json<Stats>, ApiError> {
+    let period = query(params)?.period.unwrap_or_default();
+    let mut conn = state.pool.acquire().await?;
+    let stats = reports::stats(&mut conn, who.tenant, period.into()).await?;
+    Ok(Json(Stats::from_store(period, stats)))
 }
 
 #[utoipa::path(

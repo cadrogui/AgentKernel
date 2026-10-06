@@ -122,10 +122,13 @@ pub async fn authenticate(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let token = match request.headers().get(AUTHORIZATION) {
-        None => return ApiError::MissingCredentials.into_response(),
-        Some(value) => match value.to_str().ok().and_then(|v| v.strip_prefix("Bearer ")) {
-            Some(token) => Secret::new(token.trim().to_owned()),
+    let mut values = request.headers().get_all(AUTHORIZATION).iter();
+    let token = match (values.next(), values.next()) {
+        (None, _) => return ApiError::MissingCredentials.into_response(),
+        // Dos headers: no se elige uno (un proxy y el cliente podrían no coincidir en cuál vale).
+        (Some(_), Some(_)) => return ApiError::InvalidCredentials.into_response(),
+        (Some(value), None) => match value.to_str().ok().and_then(bearer_token) {
+            Some(token) => Secret::new(token.to_owned()),
             None => return ApiError::InvalidCredentials.into_response(),
         },
     };
@@ -137,6 +140,15 @@ pub async fn authenticate(
         }
         Err(err) => err.into_response(),
     }
+}
+
+/// Credencial de `Bearer <token>`. El esquema no distingue mayúsculas (RFC 7235 §2.1).
+fn bearer_token(value: &str) -> Option<&str> {
+    let (scheme, token) = value.trim().split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then(|| token.trim())
+        .filter(|t| !t.is_empty())
 }
 
 async fn resolve(pool: &PgPool, token: &Secret<String>) -> Result<Principal, ApiError> {
@@ -231,6 +243,22 @@ mod tests {
             &format!("ak_{}_{}x", "a".repeat(16), "b".repeat(64)),
         ] {
             assert!(split_token(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive() {
+        for value in [
+            "Bearer t",
+            "bearer t",
+            "BEARER t",
+            "BeArEr   t ",
+            " Bearer t",
+        ] {
+            assert_eq!(bearer_token(value), Some("t"), "{value:?}");
+        }
+        for value in ["Basic t", "Bearer", "Bearer ", "Bearert", "Token t", ""] {
+            assert_eq!(bearer_token(value), None, "{value:?}");
         }
     }
 

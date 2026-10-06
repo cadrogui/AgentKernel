@@ -29,6 +29,9 @@ jsonschema = { version = "0.58.5", default-features = false }
 # chrono sin `clock`: el dominio no lee la hora del sistema.
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
 proptest = "1"
+# Cliente HTTP de `akctl` contra la API v1 (E9-S2, ADR-0024). Sin TLS: en dev la API es local; si
+# un entorno exige https, se agrega la feature de rustls ahí (igual que OTLP).
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "query"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Grupos de procesos de la CLI (E4-S2, huérfanos del worker) y el nombre del host del spool.

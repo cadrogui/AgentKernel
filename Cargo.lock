@@ -71,10 +71,13 @@ dependencies = [
  "ak-ledger",
  "ak-store",
  "ak-telemetry",
+ "axum",
  "chrono",
+ "reqwest",
  "serde",
  "serde_json",
  "sqlx",
+ "tempfile",
  "thiserror",
  "tokio",
  "uuid",
@@ -230,7 +233,6 @@ version = "0.0.0"
 name = "ak-worker"
 version = "0.0.0"
 dependencies = [
- "ak-cli",
  "ak-domain",
  "ak-drivers",
  "ak-ledger",
@@ -1908,6 +1910,9 @@ dependencies = [
  "log",
  "percent-encoding",
  "pin-project-lite",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tower",

@@ -5,7 +5,7 @@ use ak_domain::{EventSource, IssueState, RiskClass, RunState};
 use ak_ledger::LedgerEntry;
 use ak_store::events::StoredEvent;
 use ak_store::issues::{BlockReason, RequeueReason};
-use ak_store::reports::IssueRow;
+use ak_store::reports::{IssueRow, StateCount, StatsPeriod, TenantStats};
 use ak_store::runs::{RunOutcome, RunRecord};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -487,4 +487,87 @@ pub struct LedgerFilterParams {
 #[into_params(parameter_in = Query)]
 pub struct EventFilterParams {
     pub kind: Option<String>,
+}
+
+/// Ventana de `GET /v1/stats`: `day` y `month` son calendario UTC; `all`, todo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = StatsPeriod)]
+pub enum StatsPeriodDto {
+    #[default]
+    Day,
+    Month,
+    All,
+}
+
+impl From<StatsPeriodDto> for StatsPeriod {
+    fn from(p: StatsPeriodDto) -> Self {
+        match p {
+            StatsPeriodDto::Day => Self::Day,
+            StatsPeriodDto::Month => Self::Month,
+            StatsPeriodDto::All => Self::All,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct StatsParams {
+    /// Por defecto `day`.
+    pub period: Option<StatsPeriodDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Count {
+    pub key: String,
+    pub count: u64,
+}
+
+/// Cifras del tenant de la key. `issues_by_state` es la foto actual; el resto, la ventana.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Stats {
+    pub period: StatsPeriodDto,
+    /// Comienzo de la ventana; `null` con `all`.
+    pub since: Option<DateTime<Utc>>,
+    pub until: DateTime<Utc>,
+    pub issues_by_state: Vec<Count>,
+    /// Corridas empezadas en la ventana, por resultado (`running` si no terminó).
+    pub runs_by_outcome: Vec<Count>,
+    /// Issues `done` cuya última corrida terminó en la ventana.
+    pub delivered_issues: u64,
+    pub ledger_entries: u64,
+    pub weighted_tokens: u64,
+    pub unpriced_entries: u64,
+    pub cost_micros: u64,
+    /// `weighted_tokens / delivered_issues` (división entera); `null` sin issues entregados.
+    pub weighted_tokens_per_delivered_issue: Option<u64>,
+}
+
+impl Stats {
+    pub fn from_store(period: StatsPeriodDto, s: TenantStats) -> Self {
+        let n = |v: i64| u64::try_from(v).unwrap_or(0);
+        let counts = |v: Vec<StateCount>| {
+            v.into_iter()
+                .map(|c| Count {
+                    key: c.state,
+                    count: n(c.count),
+                })
+                .collect()
+        };
+        let delivered = n(s.delivered_issues);
+        let weighted = n(s.weighted_tokens);
+        Self {
+            period,
+            since: s.since,
+            until: s.until,
+            issues_by_state: counts(s.issues_by_state),
+            runs_by_outcome: counts(s.runs_by_outcome),
+            delivered_issues: delivered,
+            ledger_entries: n(s.ledger_entries),
+            weighted_tokens: weighted,
+            unpriced_entries: n(s.unpriced_entries),
+            cost_micros: n(s.cost_micros),
+            weighted_tokens_per_delivered_issue: weighted.checked_div(delivered),
+        }
+    }
 }

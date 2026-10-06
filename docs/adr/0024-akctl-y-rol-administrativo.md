@@ -1,0 +1,23 @@
+# ADR-0024 · `akctl` por la API y rol administrativo para las API keys
+
+Estado: aceptada · Fecha: 2026-10-07
+
+## Contexto
+QA de E9-S1 (L-077): `create_api_key` y `revoke_api_key` estaban concedidas a `agentkernel_app`. Con las credenciales de la aplicación (que tienen `ak-server`, `ak-worker` y, en la práctica, cualquier agente que las filtre) se podía crear una key `approve` de cualquier tenant con cualquier owner y un secreto elegido: suplantar al humano auditado. Además E9-S2 pide "operar todo desde la terminal" con `akctl`, y hay que decidir si la CLI habla con la API o con la base.
+
+## Decisión
+- **Rol administrativo `agentkernel_admin`** (LOGIN propio, URL `AK_ADMIN_DATABASE_URL`). Es el único con EXECUTE sobre `create_api_key` y `revoke_api_key`; a la aplicación se le revoca. No tiene ningún otro privilegio: ni tablas (ni siquiera SELECT de `api_keys`) ni otras funciones (`append_event`, `reopen_issue`). Las funciones siguen siendo SECURITY DEFINER: el rol controla el QUIÉN, la función el CÓMO y la auditoría. La migración crea el rol NOLOGIN de forma idempotente; `scripts/db-app-user.sh` (en `just db-up`) lo vuelve LOGIN con la contraseña de su URL, distinta de la de la app.
+- **Separación de procesos.** `ak-server` y `ak-worker` nunca reciben la URL administrativa: abortan al arrancar si `AK_ADMIN_DATABASE_URL` está en su entorno (`ak_store::forbid_admin_url_in_env`), y `verify_app_privileges` además rechaza una URL de aplicación cuyo usuario pueda ejecutar `create_api_key`/`revoke_api_key`. El justfile no exporta la URL administrativa a todas las recetas (solo a `db-up`, `test` y la parte de keys de `demo`), y `dev`/`demo` lanzan server y worker con `env -u`. `akctl key` exige lo contrario (`verify_admin_privileges`): ni el dueño ni un superusuario ni la aplicación.
+- **Transporte de `akctl`.** Lecturas y operaciones (`status`, `issues`, `issue create|show|reopen`, `runs`, `stats`, `events replay`, `approve`/`reject`) van por la API v1 con una key (`AK_API_URL`, `AK_API_KEY`): un solo camino de auth, scopes, tenant y auditoría (el humano y la key quedan en los eventos). La administración de keys va por la base con el rol administrativo, porque es lo que da origen a las keys y no puede depender de una. `policy check` será local y sin red (E6-S2). La CLI ya no se conecta como la aplicación.
+- **`GET /v1/stats`** (nuevo, scope `read`): issues por estado (foto), corridas por resultado, issues entregados (estado `done` y última corrida terminada en la ventana), totales del ledger y ponderados por issue entregado, con `period=day|month|all` (calendario UTC). Lo usan `akctl status` y `akctl stats`.
+- **`issue.reopened` con la key.** `reopen_issue(issue, human, key_id)` registra `key_id` y `key_prefix`; si viene una key, la base exige que esté vigente, sea del tenant del issue, tenga `operate` y que su dueño sea el humano declarado (si no, 42501). La firma de dos argumentos se mantiene y delega con `NULL`.
+- **Auth de la API (defectos bajos de E9-S1):** dos headers `Authorization` → 401; el esquema `Bearer` no distingue mayúsculas (RFC 7235); `/v1/` con barra final pasa por la auth (401 sin key, 404 con key).
+- **Subcomandos sin historia en main** (`budget` E5-S2, `breaker reset` y `pause`/`resume` E5-S3, `policy check` E6-S2) existen, no tocan red ni base y salen con código 7 nombrando la historia. `approve`/`reject` sí llaman a la API, que responde 501 hasta E6-S3 (también código 7).
+- **Códigos de salida:** 0 ok, 1 falla (red, base, 5xx), 2 uso o configuración (400/422), 3 401, 4 403, 5 404, 6 409, 7 pendiente. Son contrato para scripts y para el PEP.
+- Cliente HTTP: `reqwest` sin TLS por defecto (la API de dev es local); si un entorno exige https, se agrega la feature de rustls.
+
+## Consecuencias
+- Crear o revocar keys requiere una credencial que ningún proceso de la plataforma tiene; un agente comprometido con la URL de la app ya no se fabrica identidades humanas.
+- `akctl status` deja de ver todos los tenants: ve el de su key. `just demo` arranca un server propio en un puerto libre y crea (y revoca al salir) una key de la demo.
+- `reopen_issue` sigue concedida a la app (la API la necesita); el humano que registra lo declara la app. Con `key_id` la base al menos verifica que ese humano tiene una key `operate` vigente del tenant.
+- Coordinación pendiente: otra rama (E5-S2/E5-S3) creó `agentkernel_operator` (NOLOGIN, `AK_OPERATOR_DATABASE_URL`) para presupuestos y breakers. El coordinador pidió usar ese rol para las keys en lugar de `agentkernel_admin`; el cambio de nombre no se pudo aplicar en esta rama (lo bloqueó el control de permisos) y queda para el merge: o unificar en un rol, o mantener dos roles humanos separados.
