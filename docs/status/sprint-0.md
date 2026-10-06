@@ -234,3 +234,13 @@ Ordenadas por urgencia. "P" = pregunta que necesita decisión humana; "R" = ries
   - D7: menores.
 - Arreglos pedidos: spool local del stream y del uso, recuperación al arrancar, pgid y kill de huérfanos, `HOME` aislado por corrida con `CLAUDE_CODE_OAUTH_TOKEN` y tope diario con lock transaccional.
 - **Requisito confirmado para la corrida real:** el login va por `claude setup-token` → `CLAUDE_CODE_OAUTH_TOKEN` (`authMethod` = `oauth_token`) con un `HOME` aislado.
+
+### 2026-10-06 (esqueleto vertical mergeado)
+- **Mergeado:** esqueleto vertical integrado (worker, verificador mínimo, `akctl` y `just demo`), tras 3 rondas de QA. Main en verde: 182 tests, las 5 recetas y el demo (issue `done`, 2 asientos, 15.533 tokens ponderados, todo con el `claude` falso).
+- **Riesgos aceptados hasta E3** (el agente corre con el mismo uid que el worker): puede vaciar su spool y asentar 0, y puede escribir un `pgid` falso. Deuda R2 (barata): guardar el pgid en `runs` y no leerlo del archivo; guardar en la base el uso medido en vivo.
+- **Para la primera corrida real** (decisión del usuario):
+  1. Rol real en `roles/` (formato en `roles/demo.toml.example`).
+  2. `claude setup-token` → `CLAUDE_CODE_OAUTH_TOKEN` en `AK_AGENT_ENV`.
+  3. Revisar `policies/prices.toml` (D3).
+  4. Decidir host con HOME aislado (ya implementado) o sandbox E3.
+  5. `AK_CLAUDE_BIN=<ruta absoluta>`, `AK_MAX_RUNS_PER_DAY=1`, `ak-worker --until-idle`.

@@ -70,3 +70,4 @@ Salida de fase: `crystallization_rate` medida sobre alertas y fallos de CI; al m
 | 2026-10-05 | Roadmap inicial a partir del backlog v1 |
 | 2026-10-05 | S0 pasa a en curso; E0-S1 asignada al agente coder |
 | 2026-10-06 | S0: E0-S1, E0-S2, E0-S3 y E0-S6 cerradas y mergeadas (QA ok). E0-S4 en curso; E0-S5 pendiente (usuario). A pedido del usuario se adelanta el código del esqueleto vertical (E1-S1, E2-S3, E2-S5, E4-S1, E4-S2, E4-S5, E5-S1), probado con un `claude` falso y sin ejecutar el modelo real; la primera corrida real espera la decisión del usuario sobre dónde ejecutar |
+| 2026-10-06 | Esqueleto vertical en main: E1-S1, E2-S3, E2-S5, E4-S1, E4-S2, E4-S5 y E5-S1, más la integración (worker, verificador mínimo provisional, `akctl`), con ADR-0018. Fuera del esqueleto siguen pendientes las partes de esas historias que no se cubrieron (soak real de 24 h, handoff de max_turns E4-S4, hook RTK E3-S3). La primera corrida real espera la decisión del usuario |
