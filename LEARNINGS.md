@@ -193,3 +193,24 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: toda familia etiquetada nace con una serie `role="none"` (`ak_telemetry::NO_ROLE`) en `Metrics::new`; el test compara la línea exacta del scrape, no solo el `# TYPE`.
 - Trigger: métrica con etiquetas que debe verse "aunque valga 0".
 - Aplicaciones: 1
+
+### L-044 · Un selftest que fija números de línea se rompe cuando el código crece · 2026-10-06 · estado: ACTIVA
+- Síntoma: `lint-arch-selftest` quedó en rojo en main tras mergear E0-S3: esperaba la violación en `domain/src/lib.rs:2` y `lib.rs` pasó a tener 26 líneas. Lo detectó QA, no el coordinador, que no corrió el selftest después del merge.
+- Causa raíz: el selftest inyectaba en archivos reales y comparaba la línea exacta; el coordinador validó el merge solo con `lint`, `lint-arch` y `test`.
+- Regla: las pruebas negativas inyectan en archivos nuevos propios o comparan con patrones (`:[0-9]+:`). Después de cada merge a main correr TODAS las recetas del CI, incluido `lint-arch-selftest`.
+- Trigger: merge a main; selftests que comparan salidas con posiciones.
+- Aplicaciones: 1
+
+### L-045 · `SET ROLE` no es una frontera si la sesión es del dueño · 2026-10-06 · estado: ACTIVA
+- Síntoma: QA, con el rol `agentkernel_app` aplicado por `SET ROLE`, hizo `RESET ROLE`, desactivó el trigger y reescribió `events`.
+- Causa raíz: la conexión se abría con el usuario dueño de las tablas; el rol restringido era opcional.
+- Regla: la aplicación se conecta con un usuario LOGIN sin privilegios propios (URL separada); las escrituras sensibles pasan por funciones `SECURITY DEFINER` con `search_path` fijo; los permisos se prueban conectando como ese usuario, no con `SET ROLE`.
+- Trigger: cualquier criterio "el rol de la aplicación no puede…".
+- Aplicaciones: 1
+
+### L-046 · Una métrica que el código no puede incrementar siempre vale 0 · 2026-10-06 · estado: ACTIVA
+- Síntoma: `wakes_idle_total` contaba jobs con `trigger` NULL, que el código no puede crear; 50 vueltas verifying→queued sin eventos nuevos dieron idle = 0.
+- Causa raíz: la métrica se definió sobre una condición imposible por construcción, en vez de medir el hecho (corrida sin trabajo accionable nuevo) contra los datos.
+- Regla: toda métrica de invariante se define sobre el hecho observable y lleva un test que la hace subir por un camino real del código, no por SQL crudo.
+- Trigger: una métrica de invariante que "da 0 por construcción".
+- Aplicaciones: 1
