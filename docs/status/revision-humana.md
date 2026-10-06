@@ -22,6 +22,7 @@ Lista viva de lo que necesita una decisión o revisión de Mikel. La mantiene el
 | D6 | `roles/` (rol real) | Solo existe `roles/demo.toml.example` | Crear `roles/dev.toml` (u otro) para la primera corrida real: modelo, herramientas permitidas, max_turns, timeout, verify_command, breaker |
 | D7 | `.github/CODEOWNERS` | Handle supuesto `@mikelcarozzi` | Confirmar el usuario de GitHub cuando haya remoto (los commits salen con `cadrogui@gmail.com`) |
 | D8 | `infra/egress/` (allowlist del proxy del sandbox) | Rama E3-S1, en QA | Allowlist de egress del sandbox (hoy solo `api.anthropic.com`) e imagen Alpine del proxy fijada. Decidir si se muda a `policies/` o a `infra/versions.toml` |
+| D9 | `policies/hooks/` (schemas de hooks genéricos) | No existe; los tests usan `crates/ingress/fixtures/hooks/` | Mientras no haya un schema aprobado, todo hook genérico responde 422. Definir qué fuentes genéricas se aceptan y sus schemas |
 
 ## Decisiones de diseño
 
@@ -31,6 +32,7 @@ Lista viva de lo que necesita una decisión o revisión de Mikel. La mantiene el
 | D1 | **Terraform** | Filtro RTK sin `tail_lines`; Terraform 1.5.7 (MPL) vs OpenTofu; variantes `-chdir`/`show` sin filtro | **Diferido por el usuario al final**. Seguir con 1.5.7 hasta E3-S3 |
 | H4 | **Criterios reformulados por los agentes** | E0-S3 (propiedad de proptest), E6 (timeout → `expired`), E1-S2/E2-S1 (eventos propios), E6-S3 (keys solo desde el rol operador) | Ratificar o corregir; están en `docs/BACKLOG.md` |
 | H5 | **Riesgos aceptados hasta E3** | El agente corre con el mismo uid: puede vaciar su spool (asiento en 0), escribir un pgid falso o leer fuera de su directorio | Aceptar solo con repos descartables hasta que E3-S1 esté en main |
+| H6 | **Configuración de GitHub para el ingress** | Secreto del webhook, `AK_GITHUB_SELF_LOGINS` / `AK_GITHUB_SELF_APP_IDS` (identidad del propio agente) | Necesario para recibir webhooks reales; sin identidad propia configurada, el server no arranca con el secreto puesto. Requiere también remoto o una GitHub App |
 
 ## Resueltos
 
