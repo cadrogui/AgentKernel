@@ -333,3 +333,11 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: por cada transición que vuelve a la cola, definir el contador, su tope, qué lo reinicia y a qué estado lleva al agotarse; imponerlo en `issues::apply` (y un CHECK como red), con un test por la API pública y uno por el camino real del scheduler. Verificar con una mutación que quite el tope.
 - Trigger: una arista nueva hacia `queued` o cualquier lógica de "reintentar" en el plano de control.
 - Aplicaciones: 1
+
+### L-065 · Un tope que la aplicación puede reiniciar o editar no es un tope · 2026-10-06 · estado: ACTIVA
+- Síntoma: re-QA cortó dos veces el tope de reentradas: (1) `attach_event` reiniciaba `pending_reentries` si el evento llegaba con el issue en `queued`, y el eco tardío del agente llegaba justo ahí (50 corridas sin corte); (2) `agentkernel_app` tenía UPDATE sobre toda la tabla y podía subir `max_attempts` o poner `attempts = 0`.
+- Causa raíz: el reinicio dependía de una heurística ("evento fuera de la corrida = externo") que el propio bucle puede satisfacer, y los permisos eran por tabla.
+- Regla: un contador de tope solo lo reinicia una acción que el bucle no puede producir (cierre verificado o un humano por una función SECURITY DEFINER). La base lo defiende: grants por columna (sin UPDATE de los topes), trigger que impide bajar contadores y validar aristas, y tests conectados como la app. Mutación: reintroducir el reinicio debe romper el test del eco tardío.
+- Trigger: cualquier `= 0` sobre un contador de intentos o reentradas, o un GRANT UPDATE de tabla completa.
+- Aplicaciones: 1
+

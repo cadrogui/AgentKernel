@@ -1,8 +1,8 @@
 //! Repositorio de issues. El estado solo cambia con `apply`, que valida con `ak-domain`.
 
 use ak_domain::{
-    CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, IssueEvent, IssueId,
-    IssueState, RawRef, RiskClass, StateMachine, Subject, TenantId,
+    CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, HumanId, IssueEvent,
+    IssueId, IssueState, RawRef, RiskClass, StateMachine, Subject, TenantId,
 };
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Row};
@@ -253,18 +253,23 @@ pub async fn get_for_update(
 ///   `PendingEventsExhausted` (`blocked`, motivo `pending_events_limit`) y emite `issue.blocked`.
 ///
 /// Además registra el motivo de reencolado, cuenta corridas verificadas fallidas en `attempts` y
-/// reinicia `pending_reentries` al cerrar o reabrir.
+/// reinicia `pending_reentries` al cerrar. `Reopen` no va por acá: es humano, ver [`reopen`].
 pub async fn apply(
     conn: &mut PgConnection,
     id: IssueId,
     event: IssueEvent,
 ) -> Result<IssueState, StoreError> {
+    if event == IssueEvent::Reopen {
+        return Err(StoreError::Invalid(
+            "reabrir un issue es una acción humana: issues::reopen",
+        ));
+    }
     let issue = get_for_update(conn, id).await?;
     let event = enforce_caps(&issue, event);
     let next = issue.state.apply(event)?;
     let reentries = match event {
         IssueEvent::PendingEvents => issue.pending_reentries + 1,
-        IssueEvent::VerificationPassed | IssueEvent::Reopen => 0,
+        IssueEvent::VerificationPassed => 0,
         IssueEvent::MarkActionable
         | IssueEvent::Lease
         | IssueEvent::RunFinished
@@ -277,6 +282,7 @@ pub async fn apply(
         | IssueEvent::PendingEventsExhausted
         | IssueEvent::Pause
         | IssueEvent::Reset
+        | IssueEvent::Reopen
         | IssueEvent::Block => issue.pending_reentries,
     };
     let block_reason = match next {
@@ -368,6 +374,26 @@ async fn emit_blocked(
     Ok(())
 }
 
+/// Reapertura humana de un issue `blocked` (`blocked → queued`): reinicia `pending_reentries`,
+/// deja el motivo `reopen` y registra `issue.reopened` con `human`. Va por la función SQL
+/// `reopen_issue` (SECURITY DEFINER): la aplicación no puede hacer esa transición con un UPDATE.
+pub async fn reopen(
+    conn: &mut PgConnection,
+    id: IssueId,
+    human: &HumanId,
+) -> Result<IssueState, StoreError> {
+    let issue = get_for_update(conn, id).await?;
+    let next = issue.state.apply(IssueEvent::Reopen)?;
+    let state: String = sqlx::query_scalar("SELECT reopen_issue($1, $2)::text")
+        .bind(id.as_uuid())
+        .bind(human.as_str())
+        .fetch_one(&mut *conn)
+        .await?;
+    let stored = codec::parse_issue_state(&state)?;
+    debug_assert_eq!(stored, next);
+    Ok(stored)
+}
+
 /// `issue_is_actionable` (E2-S5, ADR-0003) para un issue.
 pub async fn is_actionable(conn: &mut PgConnection, id: IssueId) -> Result<bool, StoreError> {
     sqlx::query_scalar("SELECT issue_is_actionable(i) FROM issues i WHERE i.id = $1")
@@ -399,19 +425,16 @@ pub async fn lock_actionable(
 }
 
 /// Asocia un evento al issue: si su `seq` es nuevo, el issue vuelve a ser accionable (E2-S5).
-/// Un evento que llega fuera de una corrida (issue ni `leased` ni `verifying`) cuenta como
-/// externo y reinicia `pending_reentries`; los que llegan durante la corrida pueden ser eco del
-/// propio agente y no lo reinician.
+/// La llegada de un evento nunca reinicia `pending_reentries`: un eco tardío del propio agente
+/// llega con el issue ya en `queued` y no se distingue de uno externo (re-QA). Solo lo reinician
+/// cerrar (`VerificationPassed`) y la reapertura humana (`reopen`).
 pub async fn attach_event(
     conn: &mut PgConnection,
     id: IssueId,
     seq: i64,
 ) -> Result<(), StoreError> {
     let updated = sqlx::query(
-        "UPDATE issues SET last_event_seq = GREATEST(last_event_seq, $2),
-            pending_reentries = CASE WHEN state IN ('leased', 'verifying')
-                THEN pending_reentries ELSE 0 END,
-            updated_at = now()
+        "UPDATE issues SET last_event_seq = GREATEST(last_event_seq, $2), updated_at = now()
          WHERE id = $1",
     )
     .bind(id.as_uuid())

@@ -2,7 +2,7 @@
 //! Repositorios de issues, jobs y runs: el dominio valida, el store persiste.
 
 use ak_domain::{
-    CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, IssueEvent,
+    CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, HumanId, IssueEvent,
     IssueState, JobEvent, JobState, RawRef, RiskClass, RunEvent, RunState, Subject, TenantId,
 };
 use ak_store::issues::BlockReason;
@@ -433,7 +433,11 @@ async fn repository_caps_pending_event_reentries(pool: PgPool) {
     assert_eq!(blocked, 1);
 
     // Un humano reabre: el contador y el motivo se reinician.
-    issues::apply(&mut conn, issue.id, IssueEvent::Reopen)
+    let err = issues::apply(&mut conn, issue.id, IssueEvent::Reopen)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Invalid(_)), "{err}");
+    issues::reopen(&mut conn, issue.id, &HumanId::new("ana"))
         .await
         .unwrap();
     let reopened = issues::get(&mut conn, issue.id).await.unwrap().unwrap();
@@ -441,4 +445,273 @@ async fn repository_caps_pending_event_reentries(pool: PgPool) {
         (reopened.pending_reentries, reopened.block_reason),
         (0, None)
     );
+}
+
+fn sqlstate(err: &sqlx::Error) -> Option<String> {
+    err.as_database_error()
+        .and_then(|e| e.code())
+        .map(|c| c.into_owned())
+}
+
+async fn app_pool(pool: &PgPool, max: u32) -> PgPool {
+    let options = ak_store::app_options_for(&pool.connect_options()).unwrap();
+    ak_store::connect_with(options, max).await.unwrap()
+}
+
+/// Re-QA (b): conectada como `agentkernel_app`, la aplicación no puede desactivar sus topes
+/// ni sacar un issue de `blocked` sin pasar por la reapertura humana.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn app_user_cannot_disable_its_own_caps(pool: PgPool) {
+    let app = app_pool(&pool, 1).await;
+    let mut conn = app.acquire().await.unwrap();
+    let issue = new_issue(&mut conn, TenantId::from_uuid(Uuid::new_v4())).await;
+    for event in [
+        IssueEvent::MarkActionable,
+        IssueEvent::Lease,
+        IssueEvent::RunFinished,
+        IssueEvent::RecoverableFailure,
+        IssueEvent::Lease,
+        IssueEvent::RunFinished,
+        IssueEvent::PendingEvents,
+    ] {
+        issues::apply(&mut conn, issue.id, event).await.unwrap();
+    }
+    let before = issues::get(&mut conn, issue.id).await.unwrap().unwrap();
+    assert_eq!((before.attempts, before.pending_reentries), (1, 1));
+
+    let cases = [
+        ("UPDATE issues SET max_attempts = 20 WHERE id = $1", "42501"),
+        (
+            "UPDATE issues SET max_pending_reentries = 20 WHERE id = $1",
+            "42501",
+        ),
+        ("UPDATE issues SET title = 'otro' WHERE id = $1", "42501"),
+        ("UPDATE issues SET attempts = 0 WHERE id = $1", "23514"),
+        (
+            "UPDATE issues SET pending_reentries = 0 WHERE id = $1",
+            "23514",
+        ),
+        (
+            "UPDATE issues SET last_event_seq = 0 WHERE id = $1",
+            "23514",
+        ),
+        ("UPDATE issues SET state = 'done' WHERE id = $1", "23514"),
+    ];
+    for (statement, code) in cases {
+        let err = sqlx::query(statement)
+            .bind(issue.id.as_uuid())
+            .execute(&mut *conn)
+            .await
+            .unwrap_err();
+        assert_eq!(sqlstate(&err).as_deref(), Some(code), "{statement}: {err}");
+    }
+
+    // Bloqueado por el tope de reentradas: ni un UPDATE ni `apply(Reopen)` lo reabren.
+    for event in [
+        IssueEvent::Lease,
+        IssueEvent::RunFinished,
+        IssueEvent::PendingEvents,
+        IssueEvent::Lease,
+        IssueEvent::RunFinished,
+        IssueEvent::PendingEvents,
+        IssueEvent::Lease,
+        IssueEvent::RunFinished,
+        IssueEvent::PendingEvents,
+    ] {
+        issues::apply(&mut conn, issue.id, event).await.unwrap();
+    }
+    assert_eq!(
+        issues::get(&mut conn, issue.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        IssueState::Blocked
+    );
+    let err = sqlx::query(
+        "UPDATE issues SET state = 'queued', block_reason = NULL, pending_reentries = 0
+         WHERE id = $1",
+    )
+    .bind(issue.id.as_uuid())
+    .execute(&mut *conn)
+    .await
+    .unwrap_err();
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
+    let err = sqlx::query("SELECT reopen_issue($1, '')")
+        .bind(issue.id.as_uuid())
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(&err).as_deref(), Some("22023"), "{err}");
+
+    let after = issues::get(&mut conn, issue.id).await.unwrap().unwrap();
+    assert_eq!((after.max_attempts, after.max_pending_reentries), (3, 3));
+    assert_eq!((after.attempts, after.pending_reentries), (1, 3));
+
+    // La reapertura humana sí pasa, y queda en el log.
+    issues::reopen(&mut conn, issue.id, &HumanId::new("ana"))
+        .await
+        .unwrap();
+    let human: String =
+        sqlx::query_scalar("SELECT payload->>'human' FROM events WHERE kind = 'issue.reopened'")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(human, "ana");
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn unreasonable_caps_are_rejected_at_creation(pool: PgPool) {
+    let app = app_pool(&pool, 1).await;
+    let mut conn = app.acquire().await.unwrap();
+    for (max_attempts, max_pending_reentries) in [(21, 3), (3, 21), (0, 3)] {
+        let err = issues::create(
+            &mut conn,
+            &NewIssue {
+                tenant_id: TenantId::from_uuid(Uuid::new_v4()),
+                objective_id: None,
+                title: "x".into(),
+                body: String::new(),
+                priority: 0,
+                risk_class: RiskClass::R0,
+                fingerprint: None,
+                role: "coder".into(),
+                correlation_id: CorrelationId::from_uuid(Uuid::new_v4()),
+                created_from_event: None,
+                max_attempts,
+                max_pending_reentries,
+            },
+        )
+        .await
+        .unwrap_err();
+        let StoreError::Db(db) = &err else {
+            panic!("{err}");
+        };
+        assert_eq!(sqlstate(db).as_deref(), Some("23514"), "{err}");
+    }
+}
+
+/// La lista de aristas del trigger (`issue_state_edge_allowed`) coincide con `ak-domain`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn sql_issue_edges_match_the_domain(pool: PgPool) {
+    use ak_domain::StateMachine;
+    const STATES: [IssueState; 9] = [
+        IssueState::Open,
+        IssueState::Queued,
+        IssueState::Leased,
+        IssueState::Verifying,
+        IssueState::WaitingApproval,
+        IssueState::Blocked,
+        IssueState::Paused,
+        IssueState::Done,
+        IssueState::Failed,
+    ];
+    const EVENTS: [IssueEvent; 16] = [
+        IssueEvent::MarkActionable,
+        IssueEvent::Lease,
+        IssueEvent::RunFinished,
+        IssueEvent::ReleaseLease,
+        IssueEvent::RequestApproval,
+        IssueEvent::ApprovalGranted,
+        IssueEvent::ApprovalDenied,
+        IssueEvent::VerificationPassed,
+        IssueEvent::RecoverableFailure,
+        IssueEvent::AttemptsExhausted,
+        IssueEvent::PendingEvents,
+        IssueEvent::PendingEventsExhausted,
+        IssueEvent::Pause,
+        IssueEvent::Reset,
+        IssueEvent::Reopen,
+        IssueEvent::Block,
+    ];
+    let name = |s: IssueState| {
+        serde_json::to_value(s)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    for from in STATES {
+        for to in STATES {
+            let domain = EVENTS.iter().any(|&e| from.apply(e) == Ok(to));
+            let sql: bool = sqlx::query_scalar(
+                "SELECT issue_state_edge_allowed($1::issue_state, $2::issue_state)",
+            )
+            .bind(name(from))
+            .bind(name(to))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(sql, domain, "{from:?} -> {to:?}");
+        }
+    }
+}
+
+/// Re-QA (c): `ledger_entries` enlazado a `runs`; la aplicación solo lee e inserta.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn app_user_can_only_append_ledger_entries_for_real_runs(pool: PgPool) {
+    let app = app_pool(&pool, 1).await;
+    let mut conn = app.acquire().await.unwrap();
+    let issue = new_issue(&mut conn, TenantId::from_uuid(Uuid::new_v4())).await;
+    issues::apply(&mut conn, issue.id, IssueEvent::MarkActionable)
+        .await
+        .unwrap();
+    let job = jobs::insert(&mut conn, &new_job(&issue))
+        .await
+        .unwrap()
+        .unwrap();
+    let run = runs::insert(
+        &mut conn,
+        &NewRun {
+            tenant_id: issue.tenant_id,
+            job_id: job.id,
+            issue_id: issue.id,
+            role: "coder".into(),
+            worker_id: "w1".into(),
+            issue_state_at_start: IssueState::Queued,
+            started_at: at(0),
+        },
+    )
+    .await
+    .unwrap();
+
+    let insert = "INSERT INTO ledger_entries (tenant_id, run_id, role, profile, provider, model,
+            input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens,
+            weighted_tokens, cost_micros, price_version)
+         VALUES ($1, $2, 'coder', 'cli', 'anthropic', 'm', 10, 0, 'none', 0, 5, 20, 7, 'v1')";
+    sqlx::query(insert)
+        .bind(issue.tenant_id.as_uuid())
+        .bind(run.id.as_uuid())
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+
+    let err = sqlx::query(insert)
+        .bind(issue.tenant_id.as_uuid())
+        .bind(Uuid::new_v4())
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(&err).as_deref(), Some("23503"), "{err}");
+
+    for statement in [
+        "UPDATE ledger_entries SET output_tokens = 0",
+        "DELETE FROM ledger_entries",
+        "TRUNCATE ledger_entries",
+    ] {
+        let err = sqlx::query(statement)
+            .execute(&mut *conn)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            sqlstate(&err).as_deref(),
+            Some("42501"),
+            "{statement}: {err}"
+        );
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM ledger_entries")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
 }

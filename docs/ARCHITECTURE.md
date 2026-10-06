@@ -271,7 +271,7 @@ Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fas
 | `key_results` | id, objective_id, metric, target, current, source (verifier / prometheus / forge), updated_at |
 | `jobs` | id, tenant_id, issue_id, role, state, priority, lease_until, worker_id, attempts, max_attempts, not_before, coalesce_key, trigger (`event` \| `requeued`), trigger_seq, requeue_reason, handled_seq_before. A lo sumo un job activo (`queued` o `leased`) por issue (índice único parcial) |
 | `runs` | id, tenant_id, job_id, issue_id, role, worker_id, profile (harness, provider, model), state, session_ref, l0_hash, handoff jsonb, trace_ref, issue_state_at_start, progressed, started_at, ended_at, outcome |
-| `ledger_entries` | id, tenant_id, run_id, role, profile, provider, model, input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens, weighted_tokens, cost_micros, price_version, recorded_at |
+| `ledger_entries` | id, tenant_id, run_id (FK a `runs`), role, profile, provider, model, input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens, weighted_tokens, cost_micros, price_version, recorded_at. La aplicación solo tiene SELECT e INSERT |
 | `budgets` | scope_kind (tenant/objective/role/procedure), scope_id, period, limit_weighted, limit_cost_micros, soft_pct, hard_pct |
 | `approvals` | id, run_id, action_class, artifact_hash, summary jsonb, state, requested_at, decided_by, decided_at, expires_at, channel_ref |
 | `credentials_issued` | id, run_id, approval_id, kind, scope jsonb, issued_at, expires_at. Nunca el secreto |

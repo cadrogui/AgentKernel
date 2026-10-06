@@ -7,7 +7,7 @@ mod common;
 use std::collections::HashMap;
 use std::time::Duration;
 
-use ak_domain::{CorrelationId, IssueEvent, IssueId, IssueState, RiskClass};
+use ak_domain::{CorrelationId, HumanId, IssueEvent, IssueId, IssueState, RiskClass};
 use ak_scheduler::{Clock, JobOutcome, ManualClock, Scheduler, WorkerId};
 use ak_store::issues::{self, BlockReason, NewIssue, RequeueReason};
 use ak_store::jobs::{self, JobTrigger, NewJob};
@@ -327,34 +327,55 @@ async fn self_echo_events_stop_at_the_reentry_cap(pool: PgPool) {
     assert!(scheduler.schedule_actionable().await.unwrap().is_empty());
 }
 
-/// Un evento que llega fuera de una corrida (externo) reinicia el contador de reentradas.
+/// Re-QA (a): eco tardío. El eco de la corrida N llega con el issue ya en `queued` (después de
+/// `schedule_actionable` y antes del checkout de N+1). La llegada no reinicia el contador, así
+/// que el bucle corta en el tope igual que con el eco durante la corrida.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn external_event_outside_a_run_resets_reentries(pool: PgPool) {
+async fn late_self_echo_also_stops_at_the_reentry_cap(pool: PgPool) {
     let app = app_pool(&pool, 4).await;
     let (scheduler, _clock) = manual(app.clone());
     let issue_id = issue_from_event(&app, tenant()).await;
-    scheduler.schedule_actionable().await.unwrap();
     let worker = WorkerId::new("w");
-    let lease = scheduler.checkout(&worker).await.unwrap().unwrap();
-    scheduler.start_run(&lease).await.unwrap();
-    attach_new_event(&app, issue_id).await;
-    scheduler
-        .finish(&lease, JobOutcome::Completed)
+
+    let mut runs = 0;
+    let mut last = IssueState::Queued;
+    for _ in 0..50 {
+        if scheduler.schedule_actionable().await.unwrap().is_empty() {
+            break;
+        }
+        assert_eq!(issue_state(&app, issue_id).await, IssueState::Queued);
+        attach_new_event(&app, issue_id).await; // eco tardío de la corrida anterior
+        let lease = scheduler.checkout(&worker).await.unwrap().unwrap();
+        scheduler.start_run(&lease).await.unwrap();
+        scheduler
+            .finish(&lease, JobOutcome::Completed)
+            .await
+            .unwrap();
+        runs += 1;
+        last = scheduler.verification_passed(issue_id).await.unwrap();
+        if last == IssueState::Blocked {
+            break;
+        }
+    }
+
+    assert_eq!(last, IssueState::Blocked);
+    assert_eq!(runs, 4, "corrida inicial + 3 reentradas");
+    let mut conn = app.acquire().await.unwrap();
+    let issue = issues::get(&mut conn, issue_id).await.unwrap().unwrap();
+    assert_eq!(issue.block_reason, Some(BlockReason::PendingEventsLimit));
+    assert_eq!(issue.pending_reentries, 3);
+    drop(conn);
+    assert_eq!(scheduler.metrics().pending_events_reentries_total.get(), 3);
+    assert!(scheduler.schedule_actionable().await.unwrap().is_empty());
+
+    // Solo un humano lo saca de `blocked`, y eso reinicia el contador.
+    let mut conn = app.acquire().await.unwrap();
+    let reopened = issues::reopen(&mut conn, issue_id, &HumanId::new("ana"))
         .await
         .unwrap();
-    assert_eq!(
-        scheduler.verification_passed(issue_id).await.unwrap(),
-        IssueState::Queued
-    );
-    let mut conn = app.acquire().await.unwrap();
-    let before = issues::get(&mut conn, issue_id).await.unwrap().unwrap();
-    assert_eq!(before.pending_reentries, 1);
-    drop(conn);
-
-    attach_new_event(&app, issue_id).await; // issue en `queued`: evento externo
-    let mut conn = app.acquire().await.unwrap();
-    let after = issues::get(&mut conn, issue_id).await.unwrap().unwrap();
-    assert_eq!(after.pending_reentries, 0);
+    assert_eq!(reopened, IssueState::Queued);
+    let issue = issues::get(&mut conn, issue_id).await.unwrap().unwrap();
+    assert_eq!((issue.pending_reentries, issue.block_reason), (0, None));
 }
 
 /// Defecto 6 de QA: un evento que llega durante el lease no se pierde si la corrida pasa la

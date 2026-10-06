@@ -8,6 +8,29 @@ use uuid::Uuid;
 const V1: &str = include_str!("fixtures/prices_v1.toml");
 const V2: &str = include_str!("fixtures/prices_v2.toml");
 
+/// Crea issue → job → run con `run` para cumplir la FK `ledger_entries.run_id → runs.id`.
+async fn seed_run(pool: &PgPool, run: RunId) {
+    sqlx::query(
+        "WITH i AS (
+            INSERT INTO issues (tenant_id, title, risk_class, role, correlation_id)
+            VALUES ($2, 'fixture de ledger', 'R1', 'dev', gen_random_uuid())
+            RETURNING id, tenant_id
+         ), j AS (
+            INSERT INTO jobs (tenant_id, issue_id, role, max_attempts)
+            SELECT tenant_id, id, 'dev', 3 FROM i
+            RETURNING id, issue_id, tenant_id
+         )
+         INSERT INTO runs (id, tenant_id, job_id, issue_id, role, worker_id,
+            issue_state_at_start, started_at)
+         SELECT $1, tenant_id, id, issue_id, 'dev', 'fixture', 'queued', now() FROM j",
+    )
+    .bind(run.as_uuid())
+    .bind(Uuid::from_u128(1))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 fn draft(run: RunId, model: &str) -> EntryDraft {
     EntryDraft {
         tenant_id: TenantId::from_uuid(Uuid::from_u128(1)),
@@ -29,9 +52,10 @@ fn draft(run: RunId, model: &str) -> EntryDraft {
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn append_round_trips(pool: PgPool) {
-    let repo = LedgerRepository::new(pool);
+    let repo = LedgerRepository::new(pool.clone());
     let table = PriceTable::parse(V1, PriceVersion::new("sha-v1").unwrap()).unwrap();
     let run = RunId::from_uuid(Uuid::from_u128(10));
+    seed_run(&pool, run).await;
     let priced = price(&table, draft(run, "test-medium"));
 
     let stored = repo.append(&priced).await.unwrap();
@@ -47,8 +71,9 @@ async fn append_round_trips(pool: PgPool) {
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn price_change_does_not_rewrite_history(pool: PgPool) {
-    let repo = LedgerRepository::new(pool);
+    let repo = LedgerRepository::new(pool.clone());
     let run = RunId::from_uuid(Uuid::from_u128(11));
+    seed_run(&pool, run).await;
     let v1 = PriceTable::parse(V1, PriceVersion::new("sha-v1").unwrap()).unwrap();
     let before = repo
         .append(&price(&v1, draft(run, "test-medium")))
@@ -73,9 +98,10 @@ async fn price_change_does_not_rewrite_history(pool: PgPool) {
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn local_provider_entry_costs_zero(pool: PgPool) {
-    let repo = LedgerRepository::new(pool);
+    let repo = LedgerRepository::new(pool.clone());
     let table = PriceTable::parse(V1, PriceVersion::new("sha-v1").unwrap()).unwrap();
     let run = RunId::from_uuid(Uuid::from_u128(12));
+    seed_run(&pool, run).await;
     let mut d = draft(run, "test-local");
     d.provider = "local".into();
     let stored = repo.append(&price(&table, d)).await.unwrap();
@@ -88,6 +114,7 @@ async fn database_rejects_update_delete_and_truncate(pool: PgPool) {
     let repo = LedgerRepository::new(pool.clone());
     let table = PriceTable::parse(V1, PriceVersion::new("sha-v1").unwrap()).unwrap();
     let run = RunId::from_uuid(Uuid::from_u128(13));
+    seed_run(&pool, run).await;
     let stored = repo
         .append(&price(&table, draft(run, "test-medium")))
         .await
@@ -132,6 +159,7 @@ async fn unpriced_model_still_lands_in_ledger(pool: PgPool) {
     let repo = LedgerRepository::new(pool.clone());
     let table = PriceTable::parse(V1, PriceVersion::new("sha-v1").unwrap()).unwrap();
     let run = RunId::from_uuid(Uuid::from_u128(14));
+    seed_run(&pool, run).await;
     let stored = repo
         .append(&price(&table, draft(run, "claude-opus-5-5[1m]")))
         .await
