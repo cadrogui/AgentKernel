@@ -421,6 +421,62 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: mergear la última rama en curso, o redactar un resumen "esperando al usuario".
 - Aplicaciones: 1
 
+### L-090 · `LEAST`/`GREATEST` ignoran NULL: un NULL que significa "ya" se pierde · 2026-10-07 · estado: ACTIVA
+- Síntoma: riesgo detectado antes de fallar en E2-S2: `not_before = LEAST(not_before, received_at + ventana)` sobre un job con `not_before` NULL (sale ya) devolvía la fecha futura: un evento con ventana retrasaba un job que debía salir de inmediato.
+- Causa raíz: en Postgres `LEAST`/`GREATEST` descartan los NULL; en `jobs.not_before`, NULL no es "desconocido" sino "sin espera".
+- Regla: cuando NULL tiene significado de dominio ("ya", "sin tope"), escribir el caso explícito con `CASE WHEN col IS NULL THEN NULL ...` y cubrirlo con un test; no confiar en `LEAST`/`GREATEST`/`min` para combinar con NULL.
+- Trigger: `LEAST`, `GREATEST`, `min`, `max` o `COALESCE` sobre una columna nullable con semántica propia.
+- Aplicaciones: 1
+
+### L-091 · Una mutación que no rompe nada puede delatar una barrera redundante, no un test flojo · 2026-10-07 · estado: ACTIVA
+- Síntoma: al quitar de `issues::has_pending_work` la condición sobre `issue_events`, el test del evento tardío siguió en verde: otra rama (el job en espera creado por el scheduler) también lo cubría.
+- Causa raíz: la condición tiene varias ramas que protegen escenarios distintos (issue `leased` frente a `verifying`); el test ejercitaba solo uno.
+- Regla: por cada rama de una condición de seguridad, un test que la necesite sola (aquí: evento tardío con el issue en `verifying`, sin job en espera) y una mutación por rama en `mutate.py` del scratchpad o equivalente. Si una rama no tiene escenario propio, sobra.
+- Trigger: una condición con `OR` en una guarda, un `has_pending`/`is_actionable` o cualquier barrera con más de un camino.
+- Aplicaciones: 1
+
+### L-092 · Postgres valida los literales antes que los permisos · 2026-10-07 · estado: ACTIVA
+- Síntoma: un test de privilegios esperaba 42501 para `ON CONFLICT DO UPDATE SET summary = '{{}}'` y recibió 22P02 (JSON inválido): el `format!` duplicó las llaves.
+- Causa raíz: el análisis de tipos y literales ocurre antes del chequeo de permisos; un literal mal escrito tapa el error que el test quería ver.
+- Regla: en tests de permisos, cada sentencia tiene que ser válida en todo salvo el privilegio (probarla una vez como dueño si hace falta), y el assert compara el SQLSTATE exacto. Cuidado con `format!` y las llaves de JSON.
+- Trigger: tests que esperan 42501 con SQL armado por `format!` o con literales `jsonb`.
+- Aplicaciones: 1
+
+### L-093 · Un lease que no cubre lo llegado con el job en cola fabrica reentradas · 2026-10-07 · estado: ACTIVA
+- Síntoma: al diseñar el coalescing (E2-S2), los eventos que llegaban mientras el job esperaba su ventana subían `last_event_seq` por encima de `handled_seq`; al terminar la corrida (que arrancó después y los vio), la verificación los tomaba como nuevos y reencolaba: una reentrada por cada evento de la ventana.
+- Causa raíz: "atendido" se marcaba al crear el job, no al arrendarlo; con ventanas, entre ambos momentos pasan minutos.
+- Regla: lo que una corrida cubre se fija en el momento en que arranca (lease), no cuando se encola el trabajo. El checkout asigna los eventos pendientes al job y consume los contadores en la misma transacción.
+- Trigger: cualquier espera entre crear un job y arrendarlo (ventanas, `not_before`, backoff).
+- Aplicaciones: 1
+
+### L-094 · El scratchpad lo comparten varios agentes: un script de entorno común se pisa · 2026-10-07 · estado: ACTIVA
+- Síntoma: después de un `git merge main`, `ak.sh` del scratchpad (que fijaba worktree, proyecto de compose y puerto) había sido reescrito por el agente de E9-S2: los comandos corrieron en otro worktree (`cargo fmt --all` sobre su árbol, tests contra su base) y `just db-up` volvió a crear su contenedor `ak-e9s2` después de que él lo había bajado. Lo delató el pre-commit, que veía un formato distinto del que "acababa de aplicar".
+- Causa raíz: el scratchpad es por sesión del coordinador, no por agente; nombres genéricos (`ak.sh`, `mutate.py`, `commit-msg.txt`) chocan entre agentes en paralelo.
+- Regla: los scripts de un agente van en un subdirectorio del scratchpad con el nombre de su rama o worktree (`scratchpad/e1s5-a878145a/`), y todo script de entorno empieza con `cd <ruta literal del worktree>`. Antes de un `db-up` o un `down -v`, mirar en `docker ps` qué proyecto se va a tocar.
+- Trigger: agentes en paralelo con el mismo scratchpad; un comando que "no hizo nada" o un contenedor con nombre ajeno.
+- Aplicaciones: 1 (misma lección que L-083 y L-120, registradas en paralelo por otras ramas: ya son 3; candidata a CLAUDE.md, que ya la cita)
+
+### L-095 · Buscar antes de insertar no es una barrera contra duplicados · 2026-10-07 · estado: ACTIVA
+- Síntoma: QA enrutó 20 alertas con la misma huella nueva en paralelo y obtuvo 20 issues activos (3 de 3 veces): cada transacción buscó por huella, no vio nada y creó el suyo.
+- Causa raíz: check-then-act sin barrera en la base (L-048, L-073); el test de idempotencia era por `event_id`, no por huella.
+- Regla: toda unicidad de negocio ("un issue activo por huella") es un índice único (parcial si depende del estado) y el insert usa `ON CONFLICT DO NOTHING` + relectura. Test de concurrencia con barrera de arranque y mutación que quite el índice.
+- Trigger: un `find_*` seguido de `create` sobre una clave que no tiene índice único.
+- Aplicaciones: 1
+
+### L-096 · Una marca de confianza en el payload se puede falsificar · 2026-10-07 · estado: ACTIVA
+- Síntoma: QA silenció una alerta critical agregando `payload.actor = "self"`: el router la anotó en vez de crear el issue.
+- Causa raíz: el router confiaba en un campo que escribe el emisor externo, sin mirar quién podía verificarlo.
+- Regla: una marca que quita trabajo o permisos la escribe solo el componente que verificó la identidad (ingress, en el `subject` canónico) y el consumidor la acepta solo de fuentes que pueden verificarla (lista explícita). Test con la marca falsificada en cada lugar posible.
+- Trigger: cualquier `if evento.dice_que_es_propio { no hacer nada }`.
+- Aplicaciones: 1 (misma lección que L-122, del lado del ingress)
+
+### L-097 · Una regla escrita contra payloads inventados no ve los eventos reales · 2026-10-07 · estado: ACTIVA
+- Síntoma: al mergear el ingress real, las reglas de CI miraban `payload.conclusion = "failure"` y `payload.failed_checks`, y los resúmenes `payload.url`; el ingress produce `failed` (true también para `timed_out`, `action_required`, `startup_failure`), `checks_url`, `html_url` y `output_title`, y los comentarios en un PR llegan como `pr_comment.*`, no `issue_comment.*`.
+- Causa raíz: la tabla y sus tests se escribieron con eventos armados a mano antes de que existiera el normalizador.
+- Regla: las reglas del router se prueban con los snapshots del ingress (`crates/rules/tests/ingress_fixtures.rs` recorre todos) y al menos un test pasa un webhook crudo por `normalize_github` y por el router. Al cambiar el ingress, correr esos tests.
+- Trigger: una regla nueva o un cambio en `crates/ingress/src/*`.
+- Aplicaciones: 1
+
 ### L-100 · Un test que captura logs con `set_default` falla si comparte binario con otros tests · 2026-10-07 · estado: ACTIVA
 - Síntoma: `api_keys_never_reach_the_logs` pasó una vez y falló la siguiente: el log "issue creado por la API" no estaba en la captura, aunque el handler corrió.
 - Causa raíz: `tracing::subscriber::set_default` es por hilo, pero el caché de interés de cada callsite es global. Con otros tests del mismo binario corriendo en paralelo sin ese subscriber, un callsite puede quedar marcado como "nunca" y el evento no llega al subscriber del test.

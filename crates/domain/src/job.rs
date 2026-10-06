@@ -34,6 +34,9 @@ pub enum JobEvent {
     ExhaustLease,
     /// leased → cancelled: la corrida se abortó por presupuesto. El issue pasa a `paused`.
     AbortBudget,
+    /// queued → cancelled: un job en cola absorbido por otro del mismo issue (E2-S2, p. ej. el
+    /// job en espera cuando el arrendado vuelve a la cola). No cambia el issue.
+    Supersede,
 }
 
 impl StateMachine for JobState {
@@ -46,6 +49,10 @@ impl StateMachine for JobState {
         let next = match event {
             JobEvent::Lease => match self {
                 Queued => Some(Leased),
+                Leased | Completed | Failed | Cancelled => None,
+            },
+            JobEvent::Supersede => match self {
+                Queued => Some(Cancelled),
                 Leased | Completed | Failed | Cancelled => None,
             },
             JobEvent::Complete | JobEvent::CompleteAwaitingApproval => match self {
@@ -76,18 +83,20 @@ impl StateMachine for JobState {
     }
 }
 
-/// Derivación del estado del issue a partir del evento del job (ADR-0014), sin estado compartido.
-impl From<JobEvent> for IssueEvent {
-    fn from(event: JobEvent) -> Self {
-        match event {
-            JobEvent::Lease => Self::Lease,
+impl JobEvent {
+    /// Derivación del estado del issue a partir del evento del job (ADR-0014), sin estado
+    /// compartido. `None`: el evento no cambia el issue (`Supersede`).
+    pub const fn issue_event(self) -> Option<IssueEvent> {
+        match self {
+            Self::Lease => Some(IssueEvent::Lease),
             // Un job fallido también pasa por verificación: ahí se cuenta el intento y se
             // decide entre `queued` (falla recuperable) y `failed` (intentos agotados).
-            JobEvent::Complete | JobEvent::Fail => Self::RunFinished,
-            JobEvent::CompleteAwaitingApproval => Self::RequestApproval,
-            JobEvent::ExpireLease => Self::ReleaseLease,
-            JobEvent::Cancel | JobEvent::ExhaustLease => Self::Block,
-            JobEvent::AbortBudget => Self::Pause,
+            Self::Complete | Self::Fail => Some(IssueEvent::RunFinished),
+            Self::CompleteAwaitingApproval => Some(IssueEvent::RequestApproval),
+            Self::ExpireLease => Some(IssueEvent::ReleaseLease),
+            Self::Cancel | Self::ExhaustLease => Some(IssueEvent::Block),
+            Self::AbortBudget => Some(IssueEvent::Pause),
+            Self::Supersede => None,
         }
     }
 }
@@ -151,7 +160,8 @@ impl Job {
             | JobEvent::Fail
             | JobEvent::Cancel
             | JobEvent::ExhaustLease
-            | JobEvent::AbortBudget => {}
+            | JobEvent::AbortBudget
+            | JobEvent::Supersede => {}
         }
         Ok(self.state)
     }

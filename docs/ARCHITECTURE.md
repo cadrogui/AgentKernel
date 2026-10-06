@@ -250,7 +250,7 @@ Un estado es **terminal** si ninguna transición sale de él. La propiedad que s
 | Entidad | Transiciones | Terminales |
 |---|---|---|
 | Issue | diagrama de arriba | `done`, `failed` (`blocked` y `paused` vuelven a `queued`) |
-| Job | `queued → leased`; `leased → completed \| failed \| cancelled`; `leased → queued` (lease vencido, `attempts + 1`); `leased → failed` (lease agotado); `leased → cancelled` (cancelación humana o presupuesto) | `completed`, `failed`, `cancelled` |
+| Job | `queued → leased`; `leased → completed \| failed \| cancelled`; `leased → queued` (lease vencido, `attempts + 1`); `leased → failed` (lease agotado); `leased → cancelled` (cancelación humana o presupuesto); `queued → cancelled` (`Supersede`: absorbido por otro job del issue, sin cambiar el issue; ADR-0020) | `completed`, `failed`, `cancelled` |
 | Run | `starting → running`; `running ⇄ awaiting_tool`; `running → finished`; `starting \| running \| awaiting_tool → failed \| aborted_budget` | `finished`, `failed`, `aborted_budget` |
 | Approval | `requested → approved \| rejected \| expired \| superseded`; `approved → superseded` | `rejected`, `expired`, `superseded` |
 | Procedure | segundo diagrama | `retired` |
@@ -265,11 +265,11 @@ Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fas
 
 | Tabla | Campos clave |
 |---|---|
-| `events` | id, tenant_id, seq (global, sin huecos: lo asigna `append_event()` bajo el lock de `event_seq`), source, kind, dedupe_key (único por tenant), subject jsonb, payload jsonb, raw_ref, correlation_id, occurred_at, received_at. Append-only: la aplicación entra como el usuario LOGIN `agentkernel_app`, sin INSERT, UPDATE, DELETE ni TRUNCATE sobre `events` ni UPDATE sobre `event_seq`; escribe solo con `append_event()` (SECURITY DEFINER, `search_path` fijo). Un trigger impide UPDATE/DELETE/TRUNCATE también al dueño |
+| `events` | id, tenant_id, seq (global, sin huecos: lo asigna `append_event()` bajo el lock de `event_seq`), source, kind, dedupe_key (único por tenant), subject jsonb, payload jsonb, raw_ref, correlation_id, occurred_at, received_at. Append-only: la aplicación entra como el usuario LOGIN `agentkernel_app`, sin INSERT, UPDATE, DELETE ni TRUNCATE sobre `events` ni UPDATE sobre `event_seq`; escribe solo con `append_event()` (SECURITY DEFINER, `search_path` fijo). Un trigger impide UPDATE/DELETE/TRUNCATE también al dueño. `append_event()` escribe también la fila de `outbox` en la misma transacción |
 | `issues` | id, tenant_id, objective_id, title, body, state, priority, risk_class, fingerprint, role, attempts, created_from_event, correlation_id, last_event_seq, handled_seq (E2-S5: hay evento nuevo si `last_event_seq > handled_seq`), requeue_reason (motivo de la última vuelta a `queued`; se consume al crear el job), max_attempts, pending_reentries, max_pending_reentries (topes que impone el repositorio), block_reason (si y solo si `blocked`) |
 | `objectives` | id, tenant_id, title, description, owner_role, status, deadline |
 | `key_results` | id, objective_id, metric, target, current, source (verifier / prometheus / forge), updated_at |
-| `jobs` | id, tenant_id, issue_id, role, state, priority, lease_until, worker_id, attempts, max_attempts, not_before, coalesce_key, trigger (`event` \| `requeued`), trigger_seq, requeue_reason, handled_seq_before. A lo sumo un job activo (`queued` o `leased`) por issue (índice único parcial) |
+| `jobs` | id, tenant_id, issue_id, role, state, priority, lease_until, worker_id, attempts, max_attempts, not_before, coalesce_key, trigger (`event` \| `requeued`), trigger_seq, requeue_reason, handled_seq_before. A lo sumo un job `queued` y uno `leased` por issue (índices únicos parciales): el que está en cola espera a que termine el arrendado (E2-S2). `not_before` es el cierre de la ventana de coalescing de lo que cubre |
 | `runs` | id, tenant_id, job_id, issue_id, role, worker_id, profile (harness, provider, model), state, session_ref, l0_hash, handoff jsonb, trace_ref, issue_state_at_start, progressed, started_at, ended_at, outcome, spool_ref, driver_outcome (motivo fino: `completed`, `oom`, `timeout`...), sandbox (`host`/`docker`), sandbox_pgid, sandbox_container, sandbox_released_at (ADR-0019: qué matar de la corrida vive acá, no en el spool) |
 | `ledger_entries` | id, tenant_id, run_id (FK a `runs`), role, profile, provider, model, input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens, weighted_tokens, cost_micros, price_version, recorded_at. La aplicación solo tiene SELECT e INSERT |
 | `budgets` | scope_kind (tenant/objective/role/procedure), scope_id, period, limit_weighted, limit_cost_micros, soft_pct, hard_pct |
@@ -280,9 +280,11 @@ Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fas
 | `policy_versions` | id, git_sha, loaded_at |
 | `procedures` | id, name, fingerprint, source_ref, binary_ref, state, capabilities jsonb, stats jsonb |
 | `wm_nodes`, `wm_edges` | grafo tipado, reconstruible desde `events` |
-| `outbox` | id, event_id, published_at |
+| `outbox` | event_id, tenant_id, seq, created_at, published_at, publish_count. Lo escribe `append_event()` en la transacción del evento; el relay `publish_outbox(n)` (SECURITY DEFINER) hace `NOTIFY ak_events` y marca `published_at` en una transacción. La aplicación solo lee; nadie despublica ni borra (trigger) |
+| `event_consumptions` | consumer, event_id, consumed_at (lo pone la base), outcome (obligatorio, una sola vez). Idempotencia de los consumidores del bus por `(consumer, event_id)`; el router guarda su decisión en `outcome`. La aplicación solo lee; consume con `consume_event(consumer, event_id, outcome)` (SECURITY DEFINER) |
+| `issue_events` | issue_id, event_id, tenant_id, seq, action (`create` \| `update` \| `annotate`), rule, coalesce_key, window_secs, summary jsonb, job_id (job que lo cubre). Relación explícita evento ↔ issue ↔ job (E2-S1/E2-S2, ADR-0020): un `create`/`update` sin job es trabajo pendiente aunque su `seq` sea viejo. La aplicación: SELECT, INSERT, UPDATE(job_id), con guardas de coherencia |
 
-`issue_is_actionable(issues)` es la función SQL de E2-S5 (ADR-0003): sin job activo y con evento nuevo (`open` o `queued`) o con `requeue_reason` (`queued`). El scheduler crea jobs a partir de ella.
+`issue_is_actionable(issues)` es la función SQL de E2-S5 (ADR-0003): sin job activo y con evento nuevo (`open` o `queued`; por contador o por una fila de `issue_events` sin job) o con `requeue_reason` (`queued`). El scheduler crea jobs a partir de ella y, para un issue `leased` con eventos sin job, el job que espera detrás (E2-S2).
 
 ## 8. Contratos
 
@@ -364,7 +366,7 @@ corrida: start_run → cwd AK_WORKSPACES_DIR/<run_id> (.home aislado) + spool AK
            el arnés escribe stream.jsonl) → runs.driver_outcome
          → ledger_drafts → usage.json → append_run_once con reintentos (siempre) → [Pause → role.paused]
          → finish(JobOutcome) → verificar
-vuelta: recover → reap_expired → schedule_actionable → checkout_capped …
+vuelta: recover → relay del outbox + router (catch_up, si hay AK_ROUTING_FILE) → reap_expired → schedule_actionable → checkout_capped …
 recover (cada vuelta y al arrancar, solo spool_ref propio): reconciliador de contenedores ak.owner sin corrida viva
          · nunca corridas vivas · sandbox de runs (pgid o contenedor) muerto confirmado (kill/rm si vive) → sandbox_released_at
          → asiento = máx(usage.json, stream) por modelo (idempotente) → al arrancar, cerrar las propias como InfraFailure
@@ -398,6 +400,23 @@ página:    { items, next_cursor|null }; limit 1..200 (50); keyset (momento, id)
 Auth: `Bearer` sin distinguir mayúsculas; dos headers `Authorization` → 401; `/v1/` con barra final pasa por la auth. Las keys las crea y revoca solo el rol administrativo `agentkernel_admin` (`akctl key`, ADR-0024); `akctl` opera todo lo demás por esta API con una key.
 
 Fuera de v1 hasta sus historias: `objectives`, `key_results` (E8-S3), `policies` (E6-S1), lectura de `approvals` (E6-S3) y pause/resume de rol (la pausa vive en memoria del worker; E5-S3/E9-S2).
+### 8.8 Bus interno y router (E1-S5, E2-S1, E2-S2; ADR-0020)
+
+```text
+append_event ─(misma tx)→ outbox ─ relay publish_outbox(n): NOTIFY ak_events {event_id, seq} + published_at (una tx)
+consumidor: catch_up (al arrancar, al reconectar, periódico) + avisos → deliver(event_id):
+            tx { advisory lock (consumer, event_id) → ¿consumido? → handle → consume_event(outcome) } ; ya consumido = no actúa
+router (consumidor "router"): Router::route(evento) → decisión pura → aplicar en la tx del reclamo
+  create_issue (huella activa → se suma) · update_issue (huella → issue activo; sin destino → rules.unmatched; un issue activo por (tenant, huella), índice único)
+  annotate · ignore (exclusión explícita) · direct_action (solo se registra; ejecutor en fase 3)
+  sin regla → rules.unmatched · subject.self_actor (solo github/internal) → siempre annotate (no toca contadores ni jobs)
+issue_events: create/update sin job = pendiente; ventana por rol y clase (urgent = 0)
+scheduler: job cubre lo pendiente, not_before = received_at + ventana del primero (ya si hay urgente)
+           issue leased con pendientes → job queued en espera · al arrendar, el job cubre todo lo asociado
+           lease vencido con job en espera → Supersede (el que vuelve a la cola lo absorbe)
+```
+
+Tabla de reglas: TOML compilado al arrancar (una regla inválida impide arrancar), en `AK_ROUTING_FILE`. La de referencia es `crates/rules/fixtures/routing.toml`; la de producción irá en `policies/routing.toml` por PR humano (invariante 7). Corre en `ak-server serve` (LISTEN) y, provisional, en cada vuelta del worker. `akctl issue create` y `POST /v1/issues` crean el issue directamente (`issues::request`); el router reconoce el `issue.requested` que ya creó su issue (`created_from_event`) y no lo duplica.
 
 ## 9. Políticas de tokens
 

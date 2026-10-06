@@ -2,10 +2,12 @@
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use ak_domain::{CorrelationId, EventId, IssueId, TenantId};
 use ak_drivers::SandboxEnv;
+use ak_rules::{Router, RouterConsumer};
 use ak_scheduler::Metrics;
 use ak_store::{PgPool, issues};
 use ak_worker::{SandboxMode, Worker, WorkerConfig};
@@ -16,6 +18,15 @@ pub const USER_HOME: &str = "/Users/usuario-real";
 
 pub fn drivers_fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../drivers/tests/fixtures")
+}
+
+/// Tabla de ruteo de referencia (la misma de `just demo`).
+pub fn routing_file() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../rules/fixtures/routing.toml")
+}
+
+pub fn router() -> RouterConsumer {
+    RouterConsumer::new(Arc::new(Router::load(&routing_file()).unwrap()))
 }
 
 pub async fn app_pool(pool: &PgPool) -> PgPool {
@@ -71,6 +82,7 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         roles_dir: roles.path().to_path_buf(),
         workspaces_dir: workspaces.path().to_path_buf(),
         prices_file: drivers_fixtures().join("prices.toml"),
+        routing_file: Some(routing_file()),
         price_version: "fixture-prices".into(),
         max_runs_per_day: 50,
         default_run_timeout: Duration::from_secs(30),

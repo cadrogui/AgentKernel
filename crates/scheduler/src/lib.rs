@@ -15,7 +15,7 @@ use ak_domain::{
 };
 use ak_store::jobs::{JobRecord, NewJob};
 use ak_store::runs::{NewRun, RunEnd, RunOutcome};
-use ak_store::{PgConnection, PgPool, StoreError, events, issues, jobs, runs};
+use ak_store::{PgConnection, PgPool, StoreError, events, issue_events, issues, jobs, runs};
 use chrono::{DateTime, TimeDelta, Utc};
 
 pub use ak_telemetry::Metrics;
@@ -230,8 +230,11 @@ impl Scheduler {
         Ok(issues::is_actionable(&mut conn, issue_id).await?)
     }
 
-    /// Crea un job por cada issue accionable (E2-S5) y registra su motivo. Varios schedulers
-    /// pueden correr a la vez: el índice `jobs_one_active_per_issue` descarta duplicados.
+    /// Crea un job por cada issue accionable (E2-S5) y registra su motivo. El job cubre los
+    /// eventos pendientes del issue y no sale antes de que cierre su ventana de coalescing
+    /// (`not_before`; urgente = ya, E2-S2). A un issue `leased` con eventos nuevos le crea un job
+    /// que espera a que termine la corrida actual. Varios schedulers pueden correr a la vez: el
+    /// índice `jobs_one_queued_per_issue` descarta duplicados.
     pub async fn schedule_actionable(&self) -> Result<Vec<JobId>, SchedulerError> {
         let mut tx = self.pool.begin().await?;
         let mut created = Vec::new();
@@ -251,35 +254,56 @@ impl Scheduler {
                     });
                 }
             }
-            // El motivo del job (evento nuevo o reencolado) lo deriva el insert del issue.
-            let inserted = jobs::insert(
-                &mut tx,
-                &NewJob {
-                    tenant_id: issue.tenant_id,
-                    issue_id: issue.id,
-                    max_attempts: self.config.max_attempts(&issue.role),
-                    role: issue.role.clone(),
-                    priority: issue.priority,
-                    not_before: None,
-                    coalesce_key: None,
-                },
-            )
-            .await?;
-            let Some(job) = inserted else {
+            let Some(job) = self.insert_covering_job(&mut tx, &issue).await? else {
                 continue;
             };
-            issues::consume_triggers(&mut tx, issue.id, issue.last_event_seq).await?;
             if issue.state == IssueState::Open {
                 issues::apply(&mut tx, issue.id, IssueEvent::MarkActionable).await?;
             }
-            created.push(job.id);
+            created.push(job);
+        }
+        for issue in issues::lock_leased_with_pending(&mut tx, self.config.batch_size).await? {
+            if let Some(job) = self.insert_covering_job(&mut tx, &issue).await? {
+                created.push(job);
+            }
         }
         tx.commit().await?;
         Ok(created)
     }
 
-    /// Los verificadores aprobaron la corrida. Si llegaron eventos durante ella, el issue no se
-    /// cierra: vuelve a `queued` para atenderlos (`PendingEvents`). El store corta el bucle: al
+    /// Job que cubre lo pendiente del issue (bloqueado por quien llama). El motivo (evento nuevo
+    /// o reencolado) lo deriva el insert del issue; la ventana, los eventos pendientes.
+    async fn insert_covering_job(
+        &self,
+        conn: &mut PgConnection,
+        issue: &issues::IssueRecord,
+    ) -> Result<Option<JobId>, SchedulerError> {
+        let window = issue_events::pending_window(conn, issue.id).await?;
+        let inserted = jobs::insert(
+            conn,
+            &NewJob {
+                tenant_id: issue.tenant_id,
+                issue_id: issue.id,
+                max_attempts: self.config.max_attempts(&issue.role),
+                role: issue.role.clone(),
+                priority: issue.priority,
+                not_before: window.not_before,
+                coalesce_key: window.coalesce_key,
+            },
+        )
+        .await?;
+        let Some(job) = inserted else {
+            return Ok(None);
+        };
+        issue_events::assign_pending(conn, issue.id, job.id).await?;
+        issues::consume_triggers(conn, issue.id, issue.last_event_seq).await?;
+        Ok(Some(job.id))
+    }
+
+    /// Los verificadores aprobaron la corrida. Si llegaron eventos durante ella (o hay un job
+    /// esperando detrás), el issue no se cierra: vuelve a `queued` para atenderlos
+    /// (`PendingEvents`). Las anotaciones no cuentan (eco del propio agente, E2-S1). El store
+    /// corta el bucle: al
     /// pasar `max_pending_reentries` el issue queda `blocked` (motivo `pending_events_limit`) y se
     /// emite `issue.blocked`.
     pub async fn verification_passed(
@@ -287,8 +311,8 @@ impl Scheduler {
         issue_id: IssueId,
     ) -> Result<IssueState, SchedulerError> {
         let mut tx = self.pool.begin().await?;
-        let issue = issues::get_for_update(&mut tx, issue_id).await?;
-        let event = if issue.last_event_seq > issue.handled_seq {
+        issues::get_for_update(&mut tx, issue_id).await?;
+        let event = if issues::has_pending_work(&mut tx, issue_id).await? {
             IssueEvent::PendingEvents
         } else {
             IssueEvent::VerificationPassed
@@ -302,13 +326,19 @@ impl Scheduler {
     }
 
     /// Los verificadores rechazaron la corrida: cuenta un intento del issue. El tope
-    /// (`issues.max_attempts`) lo impone `issues::apply`: al llegar, el issue pasa a `failed`.
+    /// (`issues.max_attempts`) lo impone `issues::apply`: al llegar, el issue pasa a `failed` y
+    /// el job que esperaba detrás se cancela (un issue terminal no despierta a nadie).
     pub async fn verification_failed(
         &self,
         issue_id: IssueId,
     ) -> Result<IssueState, SchedulerError> {
-        let mut conn = self.pool.acquire().await?;
-        Ok(issues::apply(&mut conn, issue_id, IssueEvent::RecoverableFailure).await?)
+        let mut tx = self.pool.begin().await?;
+        let state = issues::apply(&mut tx, issue_id, IssueEvent::RecoverableFailure).await?;
+        if state == IssueState::Failed {
+            jobs::supersede_queued(&mut tx, issue_id, None).await?;
+        }
+        tx.commit().await?;
+        Ok(state)
     }
 
     /// Toma el próximo job listo, lo arrienda a `worker` por `ttl` y abre su corrida.
@@ -382,6 +412,16 @@ impl Scheduler {
         };
         let lease_until = now + self.delta(self.config.lease.ttl)?;
         let transition = jobs::lease(&mut tx, job.id, worker.as_str(), lease_until).await?;
+        // La corrida ve todo lo asociado hasta ahora: lo que llegó con el job en cola (ventana
+        // abierta) queda cubierto por este job y no provoca una reentrada al terminar.
+        let issue = issues::get(&mut tx, job.issue_id)
+            .await?
+            .ok_or(StoreError::NotFound {
+                entity: "issue",
+                id: job.issue_id.as_uuid(),
+            })?;
+        issue_events::assign_pending(&mut tx, issue.id, job.id).await?;
+        issues::consume_triggers(&mut tx, issue.id, issue.last_event_seq).await?;
         let run = runs::insert(
             &mut tx,
             &NewRun {
@@ -535,6 +575,9 @@ impl Scheduler {
         let event = if exhausted {
             JobEvent::ExhaustLease
         } else {
+            // El job vuelve a la cola y absorbe al que esperaba detrás (con sus eventos): a lo
+            // sumo un job en cola por issue.
+            jobs::supersede_queued(conn, job.issue_id, Some(job.id)).await?;
             JobEvent::ExpireLease
         };
         let finished = end_job(conn, job, event, RunEvent::Fail, cause.run_outcome(), now).await?;
