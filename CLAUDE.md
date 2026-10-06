@@ -44,7 +44,7 @@ Correspondencia con las reglas de abajo: el "doc canónico" es `docs/BACKLOG.md`
 - `just lint-arch-selftest`: prueba negativa de lint-arch sobre una copia temporal; corre en CI. Si se toca `scripts/lint-arch.sh`, correrlo.
 - `just install-hooks`: activa `.githooks/pre-commit` (fmt --check + clippy). Correrlo una vez por clon.
 - `just sandbox-build [tag]`: construye `infra/sandbox/Dockerfile` (default `ak-sandbox:dev`, arquitectura del daemon; `AK_SANDBOX_ARCH=amd64|arm64` la fuerza). Versiones, sha256 y digest de la base salen de `infra/versions.toml` vía `scripts/sandbox-build-args.sh`; nunca escribir números en el Dockerfile.
-- `just sandbox-verify`: criterios de E0-S6. Dos builds (el segundo `--no-cache`) con sha256 y `--version` idénticos, gitleaks sobre el filesystem exportado y el filtro de Terraform contra `infra/sandbox/testdata/terraform-plan-300.txt`. Requiere Docker y gitleaks. Correrlo tras cualquier cambio en `infra/sandbox/` o `versions.toml`.
+- `just sandbox-verify`: criterios de E0-S6. Dos builds (el segundo `--no-cache`) con sha256 y `--version` idénticos, gitleaks sobre el filesystem exportado, el filtro de Terraform contra `infra/sandbox/testdata/terraform-plan-300.txt` (40 destroy, 10 replace) y la prueba negativa de inmutabilidad del filtro como `agent`; al final borra `verify-a/b`. Requiere Docker y gitleaks. Correrlo tras cualquier cambio en `infra/sandbox/` o `versions.toml`.
 - Pendientes, fallan con mensaje: `just dev` y `just migrate` (E0-S2), `just evals <perfil>` (E13-S1).
 
 Convenciones del workspace:

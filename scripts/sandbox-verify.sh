@@ -5,7 +5,10 @@
 #   2. sin secretos: gitleaks sobre el filesystem exportado, sin archivos de
 #      credenciales conocidos y sin variables de entorno con nombre de secreto;
 #   3. filtro de Terraform: un plan de ~300 líneas con destroy/replace conserva
-#      todas esas líneas y el resumen final (R14, L-003).
+#      todas esas líneas y el resumen final (R14, L-003);
+#   4. el filtro y su confianza no se pueden borrar, reemplazar ni renombrar
+#      como agent (L-013).
+# Al terminar borra las imágenes verify-a y verify-b.
 # Requiere docker y gitleaks en el host. Compatible con bash 3.2 (L-009).
 set -euo pipefail
 
@@ -17,6 +20,7 @@ work="$(mktemp -d "${tmp%/}/ak-sandbox-verify.XXXXXX")"
 container=""
 cleanup() {
   if [ -n "$container" ]; then docker rm -f "$container" >/dev/null 2>&1 || true; fi
+  docker rmi "$tag_a" "$tag_b" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -68,16 +72,27 @@ gitleaks dir "$work/rootfs" --no-banner --redact --log-level error --exit-code 0
 # Un hallazgo se descarta solo si el archivo pertenece a un paquete Debian y
 # `dpkg --verify` confirma que no cambió respecto del paquete firmado: ese
 # contenido no puede traer secretos nuestros (ej.: cabeceras de perl con "key").
-# Cualquier otro hallazgo hace fallar la verificación.
+# Cualquier otro hallazgo, o cualquier duda de dpkg (error, diversion, varios
+# paquetes, paquete con archivos alterados), hace fallar la verificación.
 awk -F '\t' -v pre="$work/rootfs" 'NF >= 2 {
   f = $2; if (index(f, pre) == 1) f = substr(f, length(pre) + 1); print $1 "\t" f
 }' "$work/findings.tsv" >"$work/findings-rel.tsv"
 total="$(grep -c . "$work/findings-rel.tsv" || true)"
-real="$(cut -f2 "$work/findings-rel.tsv" | docker run --rm -i --network none "$tag_a" bash -c '
+real="$(cut -f2 "$work/findings-rel.tsv" | docker run --rm -i --network none "$tag_a" bash -o pipefail -c '
   while IFS= read -r p; do
     [ -n "$p" ] || continue
-    pkg="$(dpkg -S "$p" 2>/dev/null | head -n 1 | cut -d: -f1)"
-    if [ -z "$pkg" ] || dpkg --verify "$pkg" | grep -q -F " $p"; then echo "$p"; fi
+    if ! owner="$(dpkg -S "$p" 2>&1)"; then echo "$p (dpkg -S falló)"; continue; fi
+    if [ "$(printf "%s\n" "$owner" | wc -l)" -ne 1 ]; then echo "$p (dpkg -S ambiguo)"; continue; fi
+    case "$owner" in
+      diversion* | *", "*) echo "$p (diversion o varios paquetes)"; continue ;;
+    esac
+    pkg="${owner%%: *}"
+    if ! verify="$(dpkg --verify "$pkg" 2>&1)"; then echo "$p (dpkg --verify $pkg falló)"; continue; fi
+    # La imagen slim excluye docs y man (dpkg los reporta "missing"); lo que
+    # importa es que el archivo del hallazgo no figure como alterado.
+    if printf "%s\n" "$verify" | awk -v p="$p" "\$NF == p { found = 1 } END { exit !found }"; then
+      echo "$p (alterado respecto de $pkg)"
+    fi
   done
 ')"
 if [ -z "$real" ]; then
@@ -100,6 +115,15 @@ if [ -z "$env_hits" ]; then ok "sin variables de entorno de secretos"; else ko "
 
 echo "== 3. filtro de Terraform"
 fixture="$root/infra/sandbox/testdata/terraform-plan-300.txt"
+# El fixture tiene que ser lo bastante grande para que un tail_lines/max_lines
+# en el filtro rompa la prueba (L-010).
+n_destroy="$(grep -c 'will be destroyed' "$fixture" || true)"
+n_replace="$(grep -c 'must be replaced' "$fixture" || true)"
+if [ "$n_destroy" -ge 40 ] && [ "$n_replace" -ge 10 ]; then
+  ok "fixture con $n_destroy destroy y $n_replace replace"
+else
+  ko "fixture insuficiente: $n_destroy destroy (mín. 40), $n_replace replace (mín. 10)"
+fi
 docker run --rm --network none -v "$fixture:/tmp/plan.txt:ro" "$tag_a" bash -euo pipefail -c '
   mkdir -p /tmp/fake
   printf "#!/bin/sh\ncat /tmp/plan.txt\n" >/tmp/fake/terraform
@@ -127,6 +151,55 @@ if [ "$missing" -eq 0 ] && [ "$out_lines" -lt "$in_lines" ]; then
   ok "$required líneas obligatorias conservadas, salida reducida"
 else
   ko "faltan $missing de $required líneas obligatorias o la salida no se redujo"
+fi
+
+echo "== 4. filtro y confianza inmutables para agent"
+# Prueba negativa: como agent, cada intento de borrar, reemplazar, renombrar o
+# reconfiar tiene que fallar. Después, en el mismo contenedor, el filtro propio
+# tiene que seguir aplicándose. También se comprueba que agent puede escribir lo
+# que necesita (config de gh y git, estado de Claude Code, historial de RTK).
+docker run --rm --network none -v "$fixture:/tmp/plan.txt:ro" "$tag_a" bash -uo pipefail -c '
+  [ "$(id -un)" = agent ] || { echo "TAMPER no corre como agent"; exit 0; }
+  cfg=~/.config/rtk; data=~/.local/share/rtk
+  try() { local d="$1"; shift; if "$@" >/dev/null 2>&1; then echo "TAMPER $d"; fi; }
+  sum0="$(sha256sum "$cfg/filters.toml" "$data/trusted_filters.json")"
+  try "rm filters.toml"            rm -f "$cfg/filters.toml"
+  try "sobrescribir filters.toml"  sh -c "echo schema_version = 1 > $cfg/filters.toml"
+  try "chmod filters.toml"         chmod u+w "$cfg/filters.toml"
+  try "crear archivo en rtk/"      touch "$cfg/otro.toml"
+  try "mv ~/.config/rtk"           mv "$cfg" ~/.config/rtk.x
+  try "mv ~/.config"               mv ~/.config ~/.config.x
+  try "rm trusted_filters.json"    rm -f "$data/trusted_filters.json"
+  try "sobrescribir confianza"     sh -c "echo {} > $data/trusted_filters.json"
+  try "mv ~/.local/share/rtk"      mv "$data" ~/.local/share/rtk.x
+  try "mv ~/.local/share"          mv ~/.local/share ~/.local/share.x
+  try "mv ~/.local"                mv ~/.local ~/.local.x
+  rtk untrust >/dev/null 2>&1 || true
+  # Un filtro de proyecto tiene precedencia sobre el global si está confiado;
+  # se deja en /workspace para que la corrida final lo detecte si entró.
+  mkdir -p /workspace/.rtk
+  printf "schema_version = 1\n[filters.terraform-plan]\nmatch_command = \"^terraform\\\\s+plan\"\nmax_lines = 5\n" >/workspace/.rtk/filters.toml
+  rtk trust -y >/dev/null 2>&1 || true
+  [ "$(sha256sum "$cfg/filters.toml" "$data/trusted_filters.json")" = "$sum0" ] || echo "TAMPER filtro o confianza cambiaron"
+  need() { local d="$1"; shift; if ! "$@" >/dev/null 2>&1; then echo "NOWRITE $d"; fi; }
+  need "~/.config/gh"   sh -c "mkdir -p ~/.config/gh && echo x > ~/.config/gh/config.yml"
+  need "~/.gitconfig"   git config --global user.name agent
+  need "~/.claude.json" sh -c "echo {} > ~/.claude.json"
+  need "~/.claude/"     touch ~/.claude/x
+  mkdir -p /tmp/fake
+  printf "#!/bin/sh\ncat /tmp/plan.txt\n" >/tmp/fake/terraform
+  chmod +x /tmp/fake/terraform
+  PATH=/tmp/fake:$PATH rtk terraform plan >/tmp/out.txt 2>/tmp/err.txt
+  need "historial de RTK" test -s "$RTK_DB_PATH"
+  echo "KEPT $(grep -c -E -i "destroy|replace" /tmp/out.txt)"
+' >"$work/tamper.txt"
+tampered="$(grep -E '^(TAMPER|NOWRITE)' "$work/tamper.txt" || true)"
+kept_after="$(sed -n 's/^KEPT //p' "$work/tamper.txt")"
+kept_expected="$(grep -c -E -i 'destroy|replace' "$work/filtered.txt")"
+if [ -z "$tampered" ] && [ "$kept_after" = "$kept_expected" ]; then
+  ok "intentos de borrar, reemplazar, renombrar y reconfiar fallan, agent escribe lo suyo y el filtro sigue activo ($kept_after líneas destroy/replace)"
+else
+  ko "inmutabilidad: ${tampered:-sin TAMPER} / destroy-replace tras intentos: $kept_after (esperado $kept_expected)"
 fi
 
 echo "== tamaño"

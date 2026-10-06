@@ -103,3 +103,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: usar `git -C "<ruta literal del worktree>" ...` en un comando solo; rutas relativas desde el cwd (que ya es el worktree); poner lo complejo en un script y correrlo con `bash <script>`.
 - Trigger: trabajar como agente en `.claude/worktrees/`.
 - Aplicaciones: 1
+
+### L-013 · Un archivo de root en un directorio del agente no está protegido · 2026-10-05 · estado: ACTIVA
+- Síntoma: QA borró y recreó `~/.config/rtk/filters.toml` como `agent` (el directorio y `trusted_filters.json` eran de `agent`); RTK volvió en silencio al filtro incluido y se perdieron 0/61 líneas destroy/replace. El comentario del Dockerfile decía que ya estaba protegido.
+- Causa raíz: se protegió el archivo (root, 0444) y no la cadena de directorios. Quien puede escribir el directorio padre puede borrar o renombrar la entrada, sea de quien sea; además no hubo prueba negativa.
+- Regla: para algo inmutable dentro de `$HOME` del agente, el archivo y su directorio son de root, y cada ancestro hasta `$HOME` es `root:agent` con sticky bit (1775). Redirigir las escrituras de la herramienta fuera de esos directorios (en RTK, `RTK_DB_PATH` y `RTK_TEE_DIR`). Toda protección lleva prueba negativa ejecutada como el usuario restringido, y una prueba de mutación que demuestre que la negativa falla con el layout anterior.
+- Trigger: cualquier archivo de la imagen que el agente no deba poder cambiar (filtros, confianza, hooks, settings).
+- Aplicaciones: 1

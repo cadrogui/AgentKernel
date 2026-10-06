@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
 # check=skip=InvalidDefaultArgInFrom
 #
 # Imagen base del sandbox (E0-S6, ADR-0015). Las versiones y los sha256 vienen de
@@ -45,8 +45,8 @@ RUN : "${CLAUDE_CODE_VERSION:?}" "${CLAUDE_CODE_SHA256:?}" "${RTK_VERSION:?}" "$
     fetch terraform.zip "https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}/terraform_${TERRAFORM_VERSION}_linux_${TARGETARCH}.zip" "$TERRAFORM_SHA256"; \
     mkdir out; \
     install -m 0755 claude out/claude; \
-    tar -xzf rtk.tar.gz -C out rtk; \
-    tar -xzf gh.tar.gz -C out --strip-components=2 "gh_${GH_VERSION}_linux_${TARGETARCH}/bin/gh"; \
+    tar --no-same-owner -xzf rtk.tar.gz -C out rtk; \
+    tar --no-same-owner -xzf gh.tar.gz -C out --strip-components=2 "gh_${GH_VERSION}_linux_${TARGETARCH}/bin/gh"; \
     unzip -q terraform.zip terraform -d out; \
     chmod 0755 out/*
 
@@ -55,28 +55,43 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates git \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --create-home --uid 10001 --user-group --shell /bin/bash agent \
- && install -d -o agent -g agent /workspace /home/agent/.config /home/agent/.config/rtk
+ && install -d -o agent -g agent /workspace
 COPY --from=fetch /dl/out/ /usr/local/bin/
-# El filtro queda de root y de solo lectura: si el agente lo editara, RTK lo
-# trataría como no confiado y volvería al filtro incluido, que corta el plan.
 COPY --chmod=0444 rtk/terraform-plan.toml /home/agent/.config/rtk/filters.toml
 
 # Sin autoupdate (la versión la fija versions.toml) ni tráfico no esencial: el
-# sandbox sale por allowlist (E3-S1).
+# sandbox sale por allowlist (E3-S1). Lo que RTK escribe en ejecución (historial
+# y tee) va a ~/.cache; su directorio de datos queda solo para la confianza.
 ENV DISABLE_AUTOUPDATER=1 \
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
     RTK_TELEMETRY_DISABLED=1 \
+    RTK_DB_PATH=/home/agent/.cache/rtk/history.db \
+    RTK_TEE_DIR=/home/agent/.cache/rtk/tee \
     CHECKPOINT_DISABLE=1
+
+# `rtk init` en modo hook-only: registra el hook en ~/.claude/settings.json sin
+# escribir RTK.md ni tocar CLAUDE.md, para no agrandar L0 (L-001). El arnés corre
+# con --setting-sources "" y pasa el hook por --settings explícito (E3-S3).
+# --trust-filters habilita el filtro propio: RTK ignora filtros globales sin confiar.
+#
+# El filtro y su confianza son inmutables para `agent`: si pudiera borrar o
+# reemplazar el filtro, RTK volvería en silencio al filtro incluido, que corta el
+# plan. Los archivos y sus directorios son de root, y cada ancestro hasta $HOME
+# es de root con sticky bit (1775, grupo agent): `agent` puede crear entradas
+# nuevas (~/.claude.json, ~/.config/gh, ~/.gitconfig) pero no renombrar ni borrar
+# las de root. `sandbox-verify` lo prueba.
+RUN mkdir -p /home/agent/.claude /home/agent/.local/share/rtk \
+ && HOME=/home/agent rtk init -g --hook-only --auto-patch --trust-filters \
+ && rm -f /home/agent/.local/share/rtk/history.db /home/agent/.local/share/rtk/.hook_warn_last \
+ && test -f /home/agent/.local/share/rtk/trusted_filters.json \
+ && chown -R root:root /home/agent/.config/rtk /home/agent/.local/share/rtk \
+ && chmod 0755 /home/agent/.config/rtk /home/agent/.local/share/rtk \
+ && chmod 0444 /home/agent/.config/rtk/filters.toml /home/agent/.local/share/rtk/trusted_filters.json \
+ && chown root:agent /home/agent /home/agent/.config /home/agent/.local /home/agent/.local/share \
+ && chmod 1775 /home/agent /home/agent/.config /home/agent/.local /home/agent/.local/share \
+ && chown -R agent:agent /home/agent/.claude \
+ && install -d -o agent -g agent /home/agent/.cache /home/agent/.cache/rtk
 
 USER agent
 WORKDIR /workspace
-# `rtk init` en modo hook-only: registra el hook en ~/.claude/settings.json sin
-# escribir RTK.md ni tocar CLAUDE.md, para no agrandar L0 (L-001). El arnés corre
-# con --setting-sources "" y pasa el hook por --settings explícito (E3-S3); esto
-# deja el binario y los filtros listos y confiados. --trust-filters habilita el
-# filtro propio: RTK ignora filtros globales sin confiar.
-RUN mkdir -p /home/agent/.claude \
- && rtk init -g --hook-only --auto-patch --trust-filters \
- && rm -rf /home/agent/.local/share/rtk/history.db /home/agent/.local/share/rtk/.hook_warn_last
-
 CMD ["bash"]
