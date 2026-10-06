@@ -313,3 +313,10 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 - E3-S1 (sandbox Docker por corrida + deuda R2) entregada; en QA-3. E3-S5 (trazas) no se hizo y queda para la próxima tanda.
 - QA devolvió E5-S2/E5-S3/E6-S1: el clasificador deja 37 comandos R3 por debajo (código en línea, `rm` fuera del cwd, `bash -lc`, alias/funciones, ssh, SQL por archivo o pipe), y el reset del breaker está concedido a la app. Devuelto con la regla "ante la duda, hacia arriba".
 - Lanzado E7-S1/E7-S3 (Slack con Socket Mode contra un servidor falso; ADR-0027, L-160+, 2026100718xxxx).
+
+### 2026-10-06 (QA de outbox/router)
+- QA devolvió E1-S5/E2-S1/E2-S2. Pasan los criterios y el estrés del invariante 2, pero hay defectos:
+  - (1) alto: issues duplicados por huella cuando se enruta en paralelo; se corrige con un índice único parcial y ON CONFLICT merge;
+  - (2) el actor propio se podía falsificar con `payload.actor`;
+  - (3) la app puede silenciar eventos vía `event_consumptions`/`issue_events`.
+- **Contrato nuevo del actor propio:** `subject.self_actor = true`, puesto solo por el ingress tras verificar al emisor, y respetado solo para fuentes `github` e `internal`. Comunicado a los agentes de router y de E1-S2.
