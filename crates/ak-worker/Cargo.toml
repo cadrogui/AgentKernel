@@ -17,6 +17,7 @@ name = "ak-worker"
 path = "src/main.rs"
 
 [dependencies]
+ak-context = { workspace = true }
 ak-domain = { workspace = true }
 ak-drivers = { workspace = true }
 ak-ledger = { workspace = true }

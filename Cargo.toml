@@ -11,6 +11,7 @@ rust-version = "1.92"
 ak-api = { path = "crates/api" }
 ak-channels-slack = { path = "crates/channels-slack" }
 ak-cli = { path = "crates/cli" }
+ak-context = { path = "crates/context" }
 ak-domain = { path = "crates/domain" }
 ak-ingress = { path = "crates/ingress" }
 ak-drivers = { path = "crates/drivers" }
@@ -52,6 +53,8 @@ tempfile = "3"
 thiserror = "2.0.21"
 tokio = { version = "1.53.2", features = ["macros", "rt-multi-thread", "signal", "net"] }
 toml = "0.8"
+# NFC del charter de L0 (E10-S1): la normalización Unicode no cambia el hash.
+unicode-normalization = "0.1.25"
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
 # Observabilidad (E0-S4, ADR-0017). OTLP solo por HTTP/protobuf y sin TLS: en dev el
 # collector es local; si un entorno exige https, se agrega la feature de rustls ahí.

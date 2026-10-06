@@ -11,10 +11,17 @@ cd "$ROOT"
 # `channels-slack` (E7-S1, ADR-0027) es un proceso del plano de control: tarjetas, digest y
 # comandos salen de plantillas, nunca de un modelo.
 CONTROL_PLANE=(domain store ingress rules scheduler policy broker ledger api channels-slack)
+# `context` (E10-S1, ADR-0025) es del plano de ejecución, pero arma prompts sin llamar modelos:
+# la misma guarda le prohíbe endpoints, `ak-drivers`, `ak-gateway` y clientes de LLM.
+PROMPT_ONLY=(context)
 FORBIDDEN_STRINGS=(api.anthropic.com api.openai.com bedrock-runtime /v1/messages)
 # Crates internos que hablan con modelos más un patrón para clientes externos de LLM.
 FORBIDDEN_INTERNAL_CRATES=(ak-drivers ak-gateway)
 FORBIDDEN_EXTERNAL_RE='anthropic|openai|bedrock|genai|ollama|langchain|mistral|^llm($|-)|^rig-core$'
+
+# L0 tiene que ser idéntica byte a byte por rol (invariante 4): el código de `PROMPT_ONLY` no lee
+# reloj, pid, host ni variables de entorno.
+NONDETERMINISTIC_RE='SystemTime|Utc::now|Local::now|Instant::now|process::id|env::var|hostname'
 
 failures=0
 
@@ -23,7 +30,7 @@ report() {
     failures=$((failures + 1))
 }
 
-for crate in "${CONTROL_PLANE[@]}"; do
+for crate in "${CONTROL_PLANE[@]}" "${PROMPT_ONLY[@]}"; do
     dir="crates/$crate"
     if [[ ! -d "$dir" ]]; then
         report "$crate: falta el directorio $dir"
@@ -38,6 +45,15 @@ for crate in "${CONTROL_PLANE[@]}"; do
             report "$crate:$file:$line: contiene '$needle'"
         done < <(grep -rniF --exclude-dir=target -e "$needle" "$dir" || true)
     done
+
+    if [[ " ${PROMPT_ONLY[*]} " == *" $crate "* && -d "$dir/src" ]]; then
+        while IFS= read -r hit; do
+            file="${hit%%:*}"
+            rest="${hit#*:}"
+            line="${rest%%:*}"
+            report "$crate:$file:$line: fuente no determinista en el armado de prompts (${NONDETERMINISTIC_RE})"
+        done < <(grep -rnE --exclude-dir=target -e "$NONDETERMINISTIC_RE" "$dir/src" || true)
+    fi
 
     # cargo tree resuelve el grafo real, incluidas dependencias heredadas del
     # workspace, renombradas (`package = ...`) y transitivas.
@@ -71,4 +87,4 @@ if ((failures > 0)); then
     echo "lint-arch: $failures violación(es) del invariante 1 (sin LLM en el plano de control)" >&2
     exit 1
 fi
-echo "lint-arch: OK (${#CONTROL_PLANE[@]} crates del plano de control revisados)"
+echo "lint-arch: OK (${#CONTROL_PLANE[@]} crates del plano de control y ${#PROMPT_ONLY[@]} de armado de prompts revisados)"

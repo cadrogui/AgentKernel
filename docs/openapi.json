@@ -1928,7 +1928,8 @@
           "approval_denied",
           "human_cancel",
           "lease_exhausted",
-          "pending_events_limit"
+          "pending_events_limit",
+          "context_error"
         ]
       },
       "Channel": {

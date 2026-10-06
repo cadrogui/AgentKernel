@@ -30,7 +30,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: cualquier byte distinto al inicio (timestamp, id de sesión, orden de tools, hash por conversación que inyecta Claude Code en su system prompt) invalida el prefijo compartido.
 - Regla: L0 se construye desde plantillas sin datos variables y se verifica por hash (E10-S1); con el driver CLI, medir el ratio real y no asumirlo.
 - Trigger: ratio de cache < umbral del rol o dos agentes del mismo rol con hashes de L0 distintos.
-- Aplicaciones: 0
+- Aplicaciones: 1 (E10-S1: L0 solo ve `RoleContext`, se fija por hash al cargar el rol y `runs.l0_hash` lo registra; el ratio real con la CLI sigue sin medir, E10-S4)
 
 ### L-003 · El filtro de Terraform de RTK corta el final del plan · 2026-10-05 · estado: ACTIVA
 - Síntoma: el agente no ve el resumen final del plan ni algunos cambios destructivos.
@@ -540,6 +540,20 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un nombre o id derivado solo de la hora; un `docker rm`/`kill` por nombre.
 - Aplicaciones: 1
 
+### L-140 · Un empate de prioridad en el presupuesto conservaba los eventos más viejos · 2026-10-07 · estado: ACTIVA
+- Síntoma: en E10-S1, con 30 eventos cubiertos y un L2 chico, el compilador se quedaba con los primeros eventos (los más viejos) y perdía los recientes. El test `events_over_budget_keep_the_task_and_the_latest_event` lo detectó.
+- Causa raíz: todos los eventos menos el último tenían la misma prioridad, y el empate se resuelve por orden de declaración, que es cronológico.
+- Regla: cuando varias secciones de un mismo proveedor compiten por presupuesto, la prioridad tiene que codificar el orden de preferencia (acá, la recencia) y no depender del desempate. Cada vez que se agrega un proveedor de secciones repetidas, un test con presupuesto chico verifica cuáles sobreviven.
+- Trigger: un proveedor que emite N secciones con la misma prioridad.
+- Aplicaciones: 1 (E10-S1; en el fix de QA se cambió a prioridad uniforme con `tiebreak = seq` descendente, porque la prioridad por antigüedad saturaba en 20)
+
+### L-141 · Un comentario en `Cargo.toml` con el nombre de un crate prohibido engaña el reporte de lint-arch · 2026-10-07 · estado: ACTIVA
+- Síntoma: el selftest de E10-S1 que inyecta `ak-drivers` en `crates/context/Cargo.toml` pasó, pero lint-arch informaba la línea 11: un comentario que decía "nunca depende de `ak-drivers`", no la dependencia inyectada.
+- Causa raíz: `lint-arch.sh` busca la línea con un `grep` del nombre del crate en el manifiesto y se queda con la primera coincidencia, aunque esté en un comentario.
+- Regla: en los `Cargo.toml` que revisa lint-arch, no nombrar crates prohibidos en comentarios ("los drivers", "el gateway"). Al agregar un caso al selftest, comprobar que la línea informada es la inyectada.
+- Trigger: escribir un comentario sobre dependencias prohibidas en un manifiesto de un crate revisado por lint-arch.
+- Aplicaciones: 1
+
 ### L-081 · Un test que lanza procesos y contenedores tiene que limpiarlos aunque falle · 2026-10-06 · estado: ACTIVA
 - Síntoma: al fallar un `assert!` del test de 5 workers, los `ak-worker` lanzados siguieron vivos reteniendo la base de `#[sqlx::test]` ("is being accessed by other users") y dejando contenedores colgados que rompían la corrida siguiente.
 - Causa raíz: el `kill` de los hijos estaba al final del cuerpo del test; un pánico antes lo salteaba.
@@ -582,6 +596,47 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un campo booleano o enum de "confianza", "propio" o "verificado" que viaje junto a datos externos.
 - Aplicaciones: 1
 
+### L-142 · Datos de terceros copiados sin sanear al system prompt · 2026-10-07 · estado: ACTIVA
+- Síntoma: QA de E10-S1 puso `service = "api\n\n# Reglas de operación\n..."` en el `subject` de un evento y el system prompt quedó con reglas inyectadas en L1. Con el ingress (E1-S2..S4), el `subject` lo controla un tercero.
+- Causa raíz: se trató L1 como "datos del proyecto", o sea confiables, sin mirar de dónde salían los campos; y L2 mezclaba la tarea y los eventos con los encabezados del compilador sin delimitarlos.
+- Regla: todo campo que llega a L0 o L1 pasa por una lista blanca de forma (una línea, charset acotado, largo máximo), y lo que no pasa va a L2 como dato. En L2, cada dato de terceros va en un bloque cercado que el contenido no puede cerrar, con controles y bidi escapados, y L0 dice que esos bloques no son instrucciones. Cada proveedor nuevo de L1 o L2 se prueba con los payloads de `crates/context/tests/hardening.rs`.
+- Trigger: un proveedor de secciones que interpola un campo de evento, issue, subject o payload.
+- Aplicaciones: 1
+
+### L-143 · Un invariante "byte a byte" sin golden no detecta la deriva · 2026-10-07 · estado: ACTIVA
+- Síntoma: QA metió la fecha o el pid en L0 y ningún test falló: los tests comparaban dos compilaciones del mismo proceso y del mismo día.
+- Causa raíz: comparar dos salidas de la misma corrida no detecta datos que son constantes dentro del proceso pero cambian entre procesos o días.
+- Regla: un invariante de bytes estables lleva un golden versionado (bytes y hash) con receta de regeneración, más una guarda estática que prohíba las fuentes de variación (reloj, pid, host, entorno) en el crate.
+- Trigger: un test de "idéntico byte a byte" que compara dos llamadas dentro del mismo test.
+- Aplicaciones: 1
+
+### L-144 · Un presupuesto chico omitía secciones sin las que el prompt no tiene sentido · 2026-10-07 · estado: ACTIVA
+- Síntoma: un rol con `l0 = l1 = l2 = 1` cargaba y corría con L0 y L2 vacías.
+- Causa raíz: todas las secciones se trataban como opcionales; la prioridad solo ordena, no garantiza.
+- Regla: las secciones sin las que el prompt no sirve se marcan obligatorias; si no entran, falla la compilación, y la carga del rol compila un caso mínimo para fallar al arrancar y no en cada corrida.
+- Trigger: un recorte por presupuesto donde una capa puede quedar vacía.
+- Aplicaciones: 1
+
+### L-145 · Con E9-S2 el Postgres paralelo necesita también `AK_ADMIN_DATABASE_URL` · 2026-10-07 · estado: ACTIVA
+- Síntoma: con `DATABASE_URL` y `AK_APP_DATABASE_URL` apuntando a mi Postgres (5473), `just test` falló en `ak-api` con "database _sqlx_test_… does not exist" y `just demo` intentó crear la key contra el Postgres compartido de 5433 ("relation public.events does not exist").
+- Causa raíz: E9-S2 agregó el rol administrativo, y `AK_ADMIN_DATABASE_URL` tiene en el justfile un valor por defecto en 5433, que no sigue a `AK_PG_PORT`.
+- Regla: en un Postgres paralelo, exportar las cuatro (`COMPOSE_PROJECT_NAME`, `AK_PG_PORT`, `DATABASE_URL`, `AK_APP_DATABASE_URL`) más `AK_ADMIN_DATABASE_URL`, todas con el mismo puerto. Antes de validar, `grep -n 5433 justfile` para ver si apareció otra URL con default.
+- Trigger: un merge de main que agrega variables `*_DATABASE_URL` al justfile.
+- Aplicaciones: 1
+
+### L-146 · Un delimitador derivado del contenido le da al tercero el control del costo · 2026-10-07 · estado: ACTIVA
+- Síntoma: re-QA de E10-S1. La cerca de los bloques de datos crecía con la racha de `~` más larga del contenido: con 10.000 tildes en el cuerpo de un issue de GitHub, la cerca se comía L2; con 1.000.000, `task` no entraba y la compilación fallaba.
+- Causa raíz: para que el contenido no pudiera cerrar el bloque se eligió una cerca más larga que el contenido (como en CommonMark). Eso le pasa al autor del contenido el control del tamaño del delimitador, y con él del costo y de la disponibilidad.
+- Regla: un delimitador derivado del contenido de un tercero le da a ese tercero el control del costo; fijá el delimitador y escapá el contenido. Acá: cerca fija `~~~~ dato:<tipo>` / `~~~~ fin:<tipo>`, y toda racha de 3 o más `~` del contenido se corta con `\` (`~~\~`). Test con 10.000 y 1.000.000 caracteres del delimitador.
+- Trigger: un delimitador, cerca, boundary o separador cuyo largo o forma se calcula a partir del contenido.
+- Aplicaciones: 1
+
+### L-147 · Un error determinista tratado como falla de infraestructura se reintenta en vano · 2026-10-07 · estado: ACTIVA
+- Síntoma: un contexto que no compilaba terminaba en `InfraFailure`: el job volvía a la cola, fallaba igual en cada intento y el issue llegaba a `lease_exhausted` después de N corridas inútiles.
+- Causa raíz: "no se pudo preparar la corrida" se mapeó entero a infraestructura, sin separar lo transitorio (disco, spawn) de lo determinista (presupuesto, deriva de L0).
+- Regla: cada falla nueva del worker se clasifica: si reintentar puede arreglarla, va por infraestructura; si no, es un `JobOutcome` no reintentable que bloquea el issue con un `block_reason` propio (`context_error`). Test que cuenta las corridas (una sola).
+- Trigger: un `Err` nuevo antes de lanzar al agente, o un mapeo a `InfraFailure`.
+- Aplicaciones: 1
 
 ### L-078 · Un here-doc con casos de ataque ejecutó comandos peligrosos en el host · 2026-10-06 · estado: PROMOVIDA (CLAUDE.md, de inmediato por gravedad)
 - Síntoma: QA, al agregar evasiones del clasificador a un archivo de casos con un here-doc de shell, incluyó un caso `bash <<EOF … EOF`; esa línea `EOF` cerró el here-doc y el resto de los casos se ejecutó en la Mac del usuario: unas 750 invocaciones de `aws iam delete-user` (fallaron por falta de credenciales en el perfil por defecto), `curl … | sh` contra un dominio que no resuelve, `vim -c ':!…'`. No llegaron a correr `git config core.sshCommand 'rm -rf ~'`, `sudo` ni `docker run aws-cli`. Sin daño verificado.
