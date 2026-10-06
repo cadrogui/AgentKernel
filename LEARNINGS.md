@@ -81,7 +81,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: macOS no actualiza bash por la licencia GPLv3.
 - Regla: los scripts de `scripts/` y `.githooks/` se limitan a bash 3.2 (sin `mapfile`, `declare -A`, `${var,,}`) y a flags de grep/sed comunes a BSD y GNU; se prueban localmente antes de subir a CI.
 - Trigger: escribir o editar un script de shell del repo.
-- Aplicaciones: 1
+- Aplicaciones: 2 (receta `just dev`: sondeo con `kill -0` en vez de `wait -n`)
 
 ### L-010 · En RTK, `tail_lines` recorta lo que dejó `keep_lines_matching` · 2026-10-05 · estado: ACTIVA
 - Síntoma: el plan acordado para el filtro de Terraform ("conservar destroy/replace y las últimas 15 líneas", R14) no se puede expresar en rtk 0.46.0. Con `keep_lines_matching` + `tail_lines = 4` y 50 líneas `destroy`, la salida fue `... (46 lines omitted)` y las últimas 4.
@@ -143,4 +143,25 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: la regla de `match` sin comodín aplica a los enums de estado, no a `Result`/`Option`; clippy pide `if let` en ese caso.
 - Regla: `match` exhaustivo sin `_` sobre enums del dominio; `if let` para un `Result`/`Option` con un solo brazo útil.
 - Trigger: `match` sobre `Result` u `Option` con un brazo vacío.
+- Aplicaciones: 1
+
+### L-019 · Los puertos por defecto ya están ocupados en la máquina de desarrollo · 2026-10-05 · estado: ACTIVA
+- Síntoma: en E0-S2, `5432` lo usa un Postgres local (Homebrew) y `8080` otro proyecto del usuario (`api-bin` de valenthir).
+- Causa raíz: la máquina de desarrollo corre otros servicios; los puertos "de libro" no son nuestros.
+- Regla: el Postgres de compose publica en `127.0.0.1:5433` (`AK_PG_PORT`) y el server lee `AK_HTTP_ADDR`. Antes de validar, `lsof -nP -iTCP:<puerto> -sTCP:LISTEN`; si `8080` está tomado, validar con `AK_HTTP_ADDR=127.0.0.1:18080 just dev`. Nunca matar procesos ajenos para liberar un puerto.
+- Trigger: levantar cualquier servicio local o un `curl localhost:<puerto>` que responde algo inesperado.
+- Aplicaciones: 1
+
+### L-020 · Docker Desktop puede no estar corriendo · 2026-10-05 · estado: ACTIVA
+- Síntoma: `docker compose` falla con `connect: no such file or directory` en `~/.docker/run/docker.sock`.
+- Causa raíz: el daemon de Docker Desktop no arranca solo; no es un problema del sandbox. Al abrirlo, también arranca contenedores de otros proyectos con restart policy.
+- Regla: chequear con `docker info --format json` antes de `just db-up`; si no responde, `open -a Docker` y esperar. Avisar al usuario que se abrió Docker Desktop.
+- Trigger: cualquier receta que dependa de `db-up` (`test`, `migrate`, `dev`).
+- Aplicaciones: 1
+
+### L-021 · Hooks del agente: `cd ... && git` y salida de procesos en background · 2026-10-05 · estado: ACTIVA
+- Síntoma: en un worktree aislado, `cd <wt> && git status` se rechaza; un `heredoc` con `cd` también. Y la salida de `just dev` en background perdió la línea de `ak-server migrate`.
+- Causa raíz: el guardia del worktree solo acepta `git -C <wt> ...` en comandos simples; el hook de RTK reescribe los comandos (`rtk just dev`) y filtra su salida.
+- Regla: usar `git -C "<worktree>" <subcomando>` sin encadenar; crear archivos con Write en vez de heredocs. Para ver la salida cruda de un proceso largo, `rtk proxy <cmd>`, o validar el efecto (curl, psql) en vez de leer logs.
+- Trigger: agente en worktree aislado o salida de un comando que parece incompleta.
 - Aplicaciones: 1

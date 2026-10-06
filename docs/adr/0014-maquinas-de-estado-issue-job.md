@@ -24,3 +24,8 @@ Decisiones tomadas al implementar `crates/domain`. Las tablas completas están e
 - **Terminal = sin transiciones salientes** (riesgo R8). Issue: `done`, `failed`. Job: `completed`, `failed`, `cancelled`. Run: `finished`, `failed`, `aborted_budget`. Approval: `rejected`, `expired`, `superseded`. Procedure: `retired`. La propiedad de E0-S3 se prueba como "ninguna transición sale de un terminal", y los tests verifican además que los terminales declarados coinciden con los estados sin aristas.
 - **Approval** (riesgo R9): `approved → superseded` está permitido cuando cambia el hash (invariante 6), por eso `approved` no es terminal. `expired` es el resultado del timeout y equivale a un rechazo: lleva al issue a `blocked` igual que `rejected`. Aprobar exige `HumanId` y el mismo hash pedido; con otro hash no cambia nada.
 - **Run**: `failed` y `aborted_budget` se alcanzan desde `starting`, `running` y `awaiting_tool`; `finished` solo desde `running`.
+
+## Preguntas abiertas para E2-S3 (de QA, 2026-10-06)
+- La cancelación humana de un job debería llevar el issue a `blocked`, no a `queued`; si no, re-encolar vuelve a despertar a un agente.
+- `aborted_budget` hoy pasa por `verifying → queued`; debería ir a `paused`, o el scheduler tiene que pausar antes de re-arrendar (invariante 2).
+- Una falla de infraestructura (worker muerto, sandbox caído) debería tratarse como lease vencido y no pasar por verificadores sin artefacto.

@@ -1,0 +1,23 @@
+# Postgres de desarrollo y de tests (E0-S2). Credenciales solo locales; no se usan fuera de dev/CI.
+# Puerto 5433 en el host para no chocar con un Postgres local en 5432.
+name: agentkernel
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: agentkernel
+      POSTGRES_PASSWORD: agentkernel
+      POSTGRES_DB: agentkernel
+    ports:
+      - "127.0.0.1:${AK_PG_PORT:-5433}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agentkernel -d agentkernel"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  pgdata:

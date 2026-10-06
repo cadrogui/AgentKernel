@@ -7,3 +7,12 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+ak-store = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+sqlx = { workspace = true }
+tower = { version = "0.5.3", default-features = false, features = ["util"] }

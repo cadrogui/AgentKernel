@@ -451,7 +451,7 @@ Un contenedor por corrida desde la imagen base (`infra/sandbox/`), con límites 
 |---|---|---|
 | Unitarias | `cargo test` | máquinas de estado, clasificador de riesgo, fórmula de tokens, parsers |
 | Propiedad | `proptest` | scheduler (exactly-once por lease), coalescing, presupuestos |
-| Integración | `testcontainers` (Postgres) | repositorios, outbox, leases concurrentes, RLS |
+| Integración | `#[sqlx::test]` sobre el Postgres de `infra/docker-compose.yml` (ADR-0016) | repositorios, outbox, leases concurrentes, RLS |
 | Contrato | fixtures grabadas | webhooks de GitHub/GitLab/Alertmanager, stream-json de Claude Code, respuestas de proveedores |
 | Políticas | fixtures Cedar en CI | cada regla R0–R3 con casos positivos y negativos |
 | Evals | `crates/evals` | tokens ponderados por issue, tasa de éxito, por perfil |

@@ -1,5 +1,28 @@
 #![forbid(unsafe_code)]
+//! Binario del plano de ejecución. En E0-S2 solo verifica la base y espera la señal de
+//! parada; el supervisor y los drivers llegan con sus historias.
 
-fn main() {
-    eprintln!("ak-worker: sin implementar; el arranque real llega en E0-S2/E0-S4");
+use std::error::Error;
+use std::process::ExitCode;
+
+use ak_store::DbConfig;
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("ak-worker: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), Box<dyn Error>> {
+    let pool = ak_store::connect(&DbConfig::from_env()?).await?;
+    ak_store::ping(&pool).await?;
+    eprintln!("ak-worker: conectado a Postgres; sin trabajo que tomar todavía");
+    tokio::signal::ctrl_c().await?;
+    pool.close().await;
+    Ok(())
 }

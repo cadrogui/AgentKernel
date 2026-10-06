@@ -38,14 +38,19 @@ Correspondencia con las reglas de abajo: el "doc canónico" es `docs/BACKLOG.md`
 
 `just --list` es la fuente de verdad.
 
-- `just test`: `cargo test --workspace --all-targets`.
+- `just db-up` / `just db-down`: Postgres 16 de `infra/docker-compose.yml` en `127.0.0.1:5433` (puerto del host cambiable con `AK_PG_PORT`). `down` conserva el volumen; `docker compose -f infra/docker-compose.yml down -v` lo borra.
+- `just dev`: `db-up` + `migrate` y corre `ak-server serve` y `ak-worker` en primer plano; Ctrl-C apaga ambos. `GET /health` responde 200 si la base contesta y 503 si no. El server escucha en `AK_HTTP_ADDR` (por defecto `127.0.0.1:8080`).
+- `just migrate`: `db-up` + `ak-server migrate` (migraciones embebidas con `sqlx::migrate!` desde `migrations/`); imprime cuántas aplicó y es idempotente.
+- `just test`: `db-up` + `cargo test --workspace --all-targets`. Los tests de integración son `#[sqlx::test]` (una base por test sobre el Postgres de compose; ADR-0016); `cargo test` sin base levantada los hace fallar.
+- `DATABASE_URL` toma por defecto la base de compose (`postgres://agentkernel:agentkernel@127.0.0.1:5433/agentkernel`) y se puede sobrescribir por entorno; `DATABASE_MAX_CONNECTIONS` (por defecto 10).
 - `just lint`: `cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets -- -D warnings`.
 - `just lint-arch`: invariante 1 (`scripts/lint-arch.sh`). Revisa fuentes y `Cargo.toml` de los 8 crates del plano de control buscando endpoints de LLM, y el grafo real de dependencias (`cargo tree`, incluye transitivas y renombradas) buscando `ak-drivers`, `ak-gateway` o clientes externos de LLM. Falla con `crate:archivo:línea`.
 - `just lint-arch-selftest`: prueba negativa de lint-arch sobre una copia temporal; corre en CI. Si se toca `scripts/lint-arch.sh`, correrlo.
 - `just install-hooks`: activa `.githooks/pre-commit` (fmt --check + clippy). Correrlo una vez por clon.
 - `just sandbox-build [tag]`: construye `infra/sandbox/Dockerfile` (default `ak-sandbox:dev`, arquitectura del daemon; `AK_SANDBOX_ARCH=amd64|arm64` la fuerza). Versiones, sha256 y digest de la base salen de `infra/versions.toml` vía `scripts/sandbox-build-args.sh`; nunca escribir números en el Dockerfile.
 - `just sandbox-verify`: criterios de E0-S6. Dos builds (el segundo `--no-cache`) con sha256 y `--version` idénticos, gitleaks sobre el filesystem exportado, el filtro de Terraform contra `infra/sandbox/testdata/terraform-plan-300.txt` (40 destroy, 10 replace) y la prueba negativa de inmutabilidad del filtro como `agent`; al final borra `verify-a/b`. Requiere Docker y gitleaks. Correrlo tras cualquier cambio en `infra/sandbox/` o `versions.toml`.
-- Pendientes, fallan con mensaje: `just dev` y `just migrate` (E0-S2), `just evals <perfil>` (E13-S1).
+- Pendiente, falla con mensaje: `just evals <perfil>` (E13-S1).
+- Migraciones: `migrations/<AAAAMMDDhhmmss>_<nombre>.sql` (timestamp, para que ramas paralelas no choquen de número). Append-only: nunca editar una ya aplicada.
 
 Convenciones del workspace:
 - Los paquetes se llaman `ak-<directorio>` (`crates/domain` → `ak-domain`); los binarios son `ak-server` y `ak-worker`.
