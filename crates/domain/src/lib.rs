@@ -9,6 +9,7 @@ mod ids;
 mod issue;
 mod job;
 mod machine;
+mod objective;
 mod procedure;
 mod risk;
 mod run;
@@ -20,6 +21,11 @@ pub use ids::{ApprovalId, CorrelationId, EventId, IssueId, JobId, ProcedureId, R
 pub use issue::{Issue, IssueEvent, IssueState};
 pub use job::{Job, JobEvent, JobState};
 pub use machine::{InvalidTransition, StateMachine};
+pub use objective::{
+    Comparator, KeyResultAssessment, MetricSource, ObjectiveDecision, ObjectiveEvent,
+    ObjectiveProgress, ObjectiveStatus, RecomputeTrigger, StallCause, StallPolicy, VerifierMetric,
+    assess_key_result, decide as decide_objective,
+};
 pub use procedure::{Procedure, ProcedureEvent, ProcedureState};
 pub use risk::RiskClass;
 pub use run::{Run, RunEvent, RunState};

@@ -114,7 +114,8 @@ impl SlackWeb {
 
     /// `chat.postMessage`. Con `thread_ts` responde en el hilo; con `broadcast` además lo
     /// muestra en el canal (`reply_broadcast`). Sin parseo de menciones ni enlaces: `parse` en
-    /// `none`, `link_names` y los unfurls apagados; los datos van en un bloque `plain_text`.
+    /// `none`, `link_names` y los unfurls apagados; los datos van en un bloque `plain_text`. Si
+    /// Slack responde `invalid_blocks*`, reintenta una vez solo con el titular.
     pub async fn post_message(
         &self,
         channel: &str,
@@ -137,9 +138,19 @@ impl SlackWeb {
                 body["reply_broadcast"] = json!(true);
             }
         }
-        let value = self
-            .call("chat.postMessage", &self.bot_token, &body)
-            .await?;
+        let value = match self.call("chat.postMessage", &self.bot_token, &body).await {
+            // Un cuerpo que Slack rechaza (datos de un tercero que rompen los bloques) no puede
+            // silenciar el aviso: se reintenta solo con el titular, que es texto nuestro.
+            Err(SlackError::Api(code)) if code.starts_with("chat.postMessage: invalid_blocks") => {
+                tracing::warn!(%code, "slack rechazó los bloques; se manda solo el titular");
+                if let Some(fields) = body.as_object_mut() {
+                    fields.remove("blocks");
+                }
+                self.call("chat.postMessage", &self.bot_token, &body)
+                    .await?
+            }
+            other => other?,
+        };
         match (value["channel"].as_str(), value["ts"].as_str()) {
             (Some(channel), Some(ts)) => Ok(Posted {
                 channel: channel.to_owned(),

@@ -58,6 +58,9 @@ struct Fake {
     ephemerals: Mutex<Vec<Value>>,
     ephemeral_delay: Mutex<Duration>,
     ts: AtomicUsize,
+    /// Si está prendido, todo `chat.postMessage` con bloques responde `invalid_blocks`.
+    reject_blocks: std::sync::atomic::AtomicBool,
+    rejected: AtomicUsize,
 }
 
 fn bearer(headers: &HeaderMap) -> String {
@@ -93,6 +96,10 @@ async fn post_message(
     if bearer(&headers) != format!("Bearer {BOT_TOKEN}") {
         fake.bad_auth.fetch_add(1, Ordering::SeqCst);
         return Json(json!({ "ok": false, "error": "invalid_auth" }));
+    }
+    if fake.reject_blocks.load(Ordering::SeqCst) && body.get("blocks").is_some() {
+        fake.rejected.fetch_add(1, Ordering::SeqCst);
+        return Json(json!({ "ok": false, "error": "invalid_blocks" }));
     }
     let n = fake.ts.fetch_add(1, Ordering::SeqCst);
     let ts = format!("1700000000.{n:06}");
@@ -222,7 +229,8 @@ fn content(post: &Value) -> String {
         out.push('\n');
         out.push_str(block["text"]["text"].as_str().unwrap_or_default());
     }
-    out
+    // Sin los espacios de ancho cero con que se cortan los dominios (R1).
+    out.replace('\u{200B}', "")
 }
 
 fn interactive(envelope_id: &str, user: &str, action: &str) -> Value {
@@ -290,6 +298,8 @@ impl Api {
         let router = ak_api::router(ApiState {
             pool: app.clone(),
             roles: Arc::from(Vec::new()),
+            // El adaptador no define objetivos (E8-S3): sin conexión de operador.
+            operator: None,
         })
         .layer(axum::middleware::from_fn(
             move |request: Request, next: Next| {
@@ -813,5 +823,38 @@ async fn event_data_reaches_slack_inert(pool: PgPool) {
     for needle in ["*", "<!channel>", "https://"] {
         assert!(!body.contains(needle), "{needle} en {body}");
     }
+    adapter.abort();
+}
+
+/// R2 de QA: si Slack rechaza los bloques (p. ej. datos de un tercero que los rompen), el aviso
+/// sale igual, solo con el titular: un aviso de aprobación R3 no se puede silenciar así.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn rejected_blocks_still_deliver_the_headline(pool: PgPool) {
+    let fake = Fake::start().await;
+    fake.reject_blocks.store(true, Ordering::SeqCst);
+    let api = Api::start(&pool).await;
+    let before = api.max_seq().await;
+    let adapter = spawn(api.config(&fake, Start::After(before), approvers()));
+    api.append(
+        "approval.requested",
+        json!({ "approval_id": "a-r3", "title": "\u{1F525}".repeat(5000) }),
+    )
+    .await;
+    wait_until(
+        "el aviso con solo el titular",
+        Duration::from_secs(5),
+        || !fake.posts().is_empty(),
+    )
+    .await;
+    assert_eq!(fake.rejected.load(Ordering::SeqCst), 1);
+    let post = fake.posts()[0].clone();
+    assert!(post.get("blocks").is_none(), "{post}");
+    assert_eq!(post["channel"], CHANNEL);
+    assert!(
+        post["text"].as_str().unwrap().contains("Aprobación"),
+        "{post}"
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(fake.posts().len(), 1, "una sola vez");
     adapter.abort();
 }

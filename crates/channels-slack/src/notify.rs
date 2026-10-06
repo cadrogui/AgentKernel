@@ -62,7 +62,7 @@ pub struct Message {
     pub body: String,
 }
 
-/// Tope de un texto `plain_text` de Block Kit (3000), con margen.
+/// Tope de un texto `plain_text` de Block Kit (3000 unidades UTF-16), con margen.
 const MAX_BODY: usize = 2900;
 
 impl Message {
@@ -89,7 +89,7 @@ impl Message {
 /// Sanea un dato del evento para mostrarlo: los saltos de línea y demás caracteres de control
 /// pasan a espacios (un dato no puede abrir una línea propia y forjar, p. ej., "Aprobado por…"),
 /// el marcado de mrkdwn (`*_~` y backtick) se reemplaza por equivalentes visuales inertes, y
-/// los esquemas de URL se cortan con un espacio de ancho cero para que Slack no los enlace.
+/// las URLs, `mailto:` y dominios sueltos se cortan (`defang`) para que Slack no los enlace.
 pub fn sanitize(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars().take(MAX_FIELD) {
@@ -111,8 +111,35 @@ pub fn sanitize(text: &str) -> String {
         };
         out.push(c);
     }
-    out.replace("://", ":/\u{200B}/")
-        .replace("www.", "www\u{200B}.")
+    defang(&out)
+}
+
+const ZWSP: char = '\u{200B}';
+
+/// Corta todo lo que Slack enlaza solo, sin distinguir mayúsculas: `esquema://`, `mailto:` y
+/// los dominios sueltos (`evil.example`, `WWW.X.COM`, `a@b.io`), metiendo un espacio de ancho
+/// cero después de cada `:` de esquema y de cada `.` seguido de letra o dígito.
+fn defang(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len() + 8);
+    for (i, &c) in chars.iter().enumerate() {
+        out.push(c);
+        let next = chars.get(i + 1).copied();
+        let scheme_colon = c == ':'
+            && (next == Some('/')
+                || chars[..i]
+                    .iter()
+                    .rev()
+                    .take(6)
+                    .rev()
+                    .collect::<String>()
+                    .eq_ignore_ascii_case("mailto"));
+        let domain_dot = c == '.' && next.is_some_and(char::is_alphanumeric);
+        if scheme_colon || domain_dot {
+            out.push(ZWSP);
+        }
+    }
+    out
 }
 
 fn field(value: &Value) -> String {
@@ -123,11 +150,21 @@ fn field(value: &Value) -> String {
 }
 
 fn body(lines: Vec<String>) -> String {
-    let mut body = lines.join("\n");
-    if body.chars().count() > MAX_BODY {
-        body = body.chars().take(MAX_BODY).collect::<String>() + " …";
+    // El tope de Slack cuenta unidades UTF-16 (un emoji fuera del BMP vale 2), no `char`s.
+    let body = lines.join("\n");
+    if body.encode_utf16().count() <= MAX_BODY {
+        return body;
     }
-    body
+    let mut cut = String::new();
+    let mut units = 0;
+    for c in body.chars() {
+        units += c.len_utf16();
+        if units > MAX_BODY {
+            break;
+        }
+        cut.push(c);
+    }
+    cut + " …"
 }
 
 fn headline(kind: &str) -> &'static str {
@@ -381,7 +418,8 @@ mod tests {
         }
         let message = digest.take().unwrap();
         assert!(message.headline.contains("40 eventos"), "{message:?}");
-        let body = &message.body;
+        // Los kinds también se cortan (un kind de un hook puede ser un dominio).
+        let body = &message.body.replace(ZWSP, "");
         assert!(body.contains("• issue.requested: 20") && body.contains("• job.failed: 20"));
         assert!(body.contains("… y 30 más"), "{body}");
         assert!(
@@ -451,5 +489,54 @@ mod tests {
                 .lines()
                 .all(|l| !l.contains('*') && !l.starts_with(":white"))
         );
+    }
+
+    /// R1 de QA: el corte de enlaces no distingue mayúsculas y cubre `mailto:` y dominios sueltos.
+    #[test]
+    fn links_are_cut_regardless_of_case_scheme_or_bare_domain() {
+        for raw in [
+            "HTTPS://Evil.Example/x",
+            "hXXp://a.b",
+            "MailTo:ceo@corp.io",
+            "WWW.EVIL.COM",
+            "evil.example",
+            "ver Docs.Corp.Net/pago ya",
+            "ftp://10.0.0.1/a",
+        ] {
+            let out = sanitize(raw);
+            assert!(!out.contains("://"), "{raw} → {out:?}");
+            let lower = out.to_lowercase();
+            assert!(!lower.contains("mailto:c"), "{raw} → {out:?}");
+            let chars: Vec<char> = out.chars().collect();
+            for (i, c) in chars.iter().enumerate() {
+                if *c == '.' {
+                    assert!(
+                        !chars.get(i + 1).is_some_and(|n| n.is_alphanumeric()),
+                        "{raw} → {out:?}: dominio sin cortar"
+                    );
+                }
+            }
+            assert_eq!(
+                out.replace(ZWSP, ""),
+                raw,
+                "solo se agregan espacios de ancho cero"
+            );
+        }
+        assert_eq!(sanitize("fin. Otra"), "fin. Otra");
+    }
+
+    /// R2 de QA: el cuerpo nunca pasa el tope de Slack contado en UTF-16.
+    #[test]
+    fn body_is_capped_in_utf16_units() {
+        let emoji = "\u{1F525}".repeat(150);
+        let lines: Vec<String> = (0..40).map(|n| format!("• campo{n}: {emoji}")).collect();
+        let text = body(lines);
+        assert!(text.chars().count() < MAX_BODY, "por chars entraría");
+        assert!(
+            text.encode_utf16().count() <= 3000,
+            "{}",
+            text.encode_utf16().count()
+        );
+        assert!(text.ends_with(" …"));
     }
 }

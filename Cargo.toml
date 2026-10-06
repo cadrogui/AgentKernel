@@ -15,6 +15,7 @@ ak-domain = { path = "crates/domain" }
 ak-ingress = { path = "crates/ingress" }
 ak-drivers = { path = "crates/drivers" }
 ak-ledger = { path = "crates/ledger" }
+ak-rules = { path = "crates/rules" }
 ak-scheduler = { path = "crates/scheduler" }
 ak-store = { path = "crates/store" }
 ak-supervisor = { path = "crates/supervisor" }
