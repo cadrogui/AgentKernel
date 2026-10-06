@@ -683,6 +683,221 @@
         ]
       }
     },
+    "/v1/issues/{id}/threads/{channel}": {
+      "get": {
+        "tags": [
+          "issues"
+        ],
+        "operationId": "get_thread",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Id del issue",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "channel",
+            "in": "path",
+            "description": "Canal",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Channel"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelThread"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "read"
+            ]
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Asocia un hilo a un issue. Idempotente: el mismo mapeo responde 200; otro hilo para el\nmismo issue y canal (o el mismo hilo para otro issue) responde 409 sin pisar nada.",
+        "operationId": "bind_thread",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Id del issue",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "channel",
+            "in": "path",
+            "description": "Canal",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Channel"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BindThread"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelThread"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelThread"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "operate"
+            ]
+          }
+        ]
+      }
+    },
     "/v1/ledger": {
       "get": {
         "tags": [
@@ -1073,6 +1288,22 @@
         },
         "additionalProperties": false
       },
+      "BindThread": {
+        "type": "object",
+        "required": [
+          "conversation",
+          "thread"
+        ],
+        "properties": {
+          "conversation": {
+            "type": "string"
+          },
+          "thread": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "BlockReason": {
         "type": "string",
         "enum": [
@@ -1081,6 +1312,43 @@
           "lease_exhausted",
           "pending_events_limit"
         ]
+      },
+      "Channel": {
+        "type": "string",
+        "enum": [
+          "slack",
+          "teams"
+        ]
+      },
+      "ChannelThread": {
+        "type": "object",
+        "description": "Hilo de un issue en un canal. En Slack, `conversation` es el id del canal y `thread` el `ts`\ndel mensaje raíz.",
+        "required": [
+          "issue_id",
+          "channel",
+          "conversation",
+          "thread",
+          "created_at"
+        ],
+        "properties": {
+          "issue_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "channel": {
+            "$ref": "#/components/schemas/Channel"
+          },
+          "conversation": {
+            "type": "string"
+          },
+          "thread": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
       },
       "CreateIssue": {
         "type": "object",
@@ -1715,7 +1983,7 @@
   "tags": [
     {
       "name": "issues",
-      "description": "Trabajo de los agentes"
+      "description": "Trabajo de los agentes y sus hilos en los canales"
     },
     {
       "name": "runs",

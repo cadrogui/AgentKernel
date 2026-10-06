@@ -626,6 +626,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
     let missing = Uuid::now_v7();
     let decision = json!({ "artifact_hash": "sha256:abc" });
     let new_issue = json!({ "role": "dev", "title": "por contrato" });
+    let thread = json!({ "conversation": "C0CANAL", "thread": "1712345678.000100" });
 
     // (método, plantilla del OpenAPI, uri real, key, cuerpo, estado esperado)
     let cases: Vec<Case> = vec![
@@ -740,6 +741,78 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Some(&read),
             None,
             403,
+        ),
+        (
+            Method::GET,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/slack", issue.id),
+            Some(&read),
+            None,
+            404,
+        ),
+        (
+            Method::PUT,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/slack", issue.id),
+            Some(&read),
+            Some(thread.clone()),
+            403,
+        ),
+        (
+            Method::PUT,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/slack", issue.id),
+            Some(&operate),
+            Some(thread.clone()),
+            201,
+        ),
+        (
+            Method::PUT,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/slack", issue.id),
+            Some(&operate),
+            Some(thread.clone()),
+            200,
+        ),
+        (
+            Method::PUT,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/slack", issue.id),
+            Some(&operate),
+            Some(json!({ "conversation": "C0OTRO", "thread": "1.2" })),
+            409,
+        ),
+        (
+            Method::PUT,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{missing}/threads/slack"),
+            Some(&operate),
+            Some(json!({ "conversation": "C0OTRO", "thread": "3.4" })),
+            404,
+        ),
+        (
+            Method::PUT,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/slack", issue.id),
+            Some(&operate),
+            Some(json!({ "conversation": "<!channel>", "thread": "1.2" })),
+            422,
+        ),
+        (
+            Method::GET,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/slack", issue.id),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/irc", issue.id),
+            Some(&read),
+            None,
+            400,
         ),
         (
             Method::GET,
