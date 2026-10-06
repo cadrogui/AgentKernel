@@ -1,0 +1,121 @@
+//! E4-S1: fábrica de perfiles, matriz arnés × proveedor y capacidades.
+
+mod common;
+
+use ak_domain::TenantId;
+use ak_drivers::{
+    ExecutionPort, FactoryError, HarnessKind, ProfileSpec, PromptLayer, ProviderKind,
+};
+use common::{factory_for, fixtures, internal_tenant};
+use uuid::Uuid;
+
+fn spec(name: &str, harness: HarnessKind, provider: ProviderKind) -> ProfileSpec {
+    ProfileSpec {
+        name: name.to_owned(),
+        role: "dev".to_owned(),
+        harness,
+        provider,
+        model: "claude-sonnet-5-5".to_owned(),
+        max_turns: 10,
+        tools: vec!["Read".to_owned()],
+    }
+}
+
+#[test]
+fn subscription_with_own_loop_fails_at_load_naming_the_profile() {
+    let path = fixtures().join("roles/subscription_own_loop.toml");
+    let err = factory_for(internal_tenant(), "subscription")
+        .load_role_file(&path)
+        .unwrap_err();
+    assert!(
+        matches!(&err, FactoryError::InvalidCombination { profile, .. } if profile == "ops-loop-sub"),
+        "{err:?}"
+    );
+    let msg = err.to_string();
+    assert!(msg.contains("ops-loop-sub"), "{msg}");
+    assert!(msg.contains("subscription_own_loop.toml"), "{msg}");
+}
+
+#[test]
+fn subscription_outside_internal_tenant_is_rejected() {
+    let external = TenantId::from_uuid(Uuid::from_u128(0xBEEF));
+    let err = factory_for(external, "subscription")
+        .load_role_file(&fixtures().join("roles/dev_subscription.toml"))
+        .unwrap_err();
+    assert!(
+        matches!(&err, FactoryError::SubscriptionOutsideInternalTenant { profile, .. } if profile == "dev-subscription"),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn subscription_in_internal_tenant_loads() {
+    let role = factory_for(internal_tenant(), "subscription")
+        .load_role_file(&fixtures().join("roles/dev_subscription.toml"))
+        .unwrap();
+    assert_eq!(role.name, "dev");
+    let profile = &role.profiles[0];
+    assert_eq!(profile.spec().name, "dev-subscription");
+    assert_eq!(profile.spec().tools.len(), 6);
+}
+
+#[test]
+fn cli_with_non_claude_providers_is_invalid() {
+    let factory = factory_for(internal_tenant(), "subscription");
+    for provider in [ProviderKind::Local, ProviderKind::OpenaiCompat] {
+        let err = factory
+            .build(spec("p", HarnessKind::ClaudeCodeCli, provider), "test")
+            .unwrap_err();
+        assert!(
+            matches!(err, FactoryError::InvalidCombination { .. }),
+            "{err:?}"
+        );
+    }
+}
+
+#[test]
+fn valid_but_unimplemented_combinations_fail_explicitly() {
+    let factory = factory_for(internal_tenant(), "subscription");
+    let err = factory
+        .build(
+            spec("p", HarnessKind::ClaudeCodeCli, ProviderKind::AnthropicApi),
+            "test",
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, FactoryError::NotImplemented { .. }),
+        "{err:?}"
+    );
+    let err = factory
+        .build(spec("p", HarnessKind::OwnLoop, ProviderKind::Local), "test")
+        .unwrap_err();
+    assert!(
+        matches!(err, FactoryError::NotImplemented { .. }),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn unknown_fields_and_bad_values_are_rejected() {
+    let factory = factory_for(internal_tenant(), "subscription");
+    let typo = "name = \"x\"\ntools = []\n[[profiles]]\nname = \"p\"\nharness = \"claude_code_cli\"\nprovider = \"subscription\"\nmodel = \"m\"\nmax_turns = 1\nmax_turn = 2\n";
+    assert!(matches!(
+        factory.load_role_str(typo, "typo.toml"),
+        Err(FactoryError::Parse { .. })
+    ));
+    let zero = "name = \"x\"\ntools = []\n[[profiles]]\nname = \"p\"\nharness = \"claude_code_cli\"\nprovider = \"subscription\"\nmodel = \"m\"\nmax_turns = 0\n";
+    assert!(matches!(
+        factory.load_role_str(zero, "zero.toml"),
+        Err(FactoryError::InvalidProfile { .. })
+    ));
+}
+
+#[test]
+fn provider_without_1h_ttl_reports_false_and_marks_no_breakpoints() {
+    let profile = common::dev_profile();
+    let caps = profile.capabilities();
+    assert!(!caps.cache_ttl_1h);
+    for layer in [PromptLayer::L0, PromptLayer::L1, PromptLayer::L2] {
+        assert_eq!(caps.cache_breakpoints().breakpoint(layer), None);
+    }
+}

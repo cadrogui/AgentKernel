@@ -9,6 +9,7 @@ rust-version = "1.92"
 
 [workspace.dependencies]
 ak-domain = { path = "crates/domain" }
+ak-ledger = { path = "crates/ledger" }
 ak-store = { path = "crates/store" }
 ak-telemetry = { path = "crates/telemetry" }
 axum = "0.8.9"
@@ -17,9 +18,13 @@ chrono = { version = "0.4", default-features = false, features = ["serde", "std"
 proptest = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Solo para matar el grupo de procesos de la CLI al vencer el tope (E4-S2).
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros", "uuid", "chrono", "json"] }
+tempfile = "3"
 thiserror = "2.0.21"
 tokio = { version = "1.53.2", features = ["macros", "rt-multi-thread", "signal", "net"] }
+toml = "0.8"
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
 # Observabilidad (E0-S4, ADR-0017). OTLP solo por HTTP/protobuf y sin TLS: en dev el
 # collector es local; si un entorno exige https, se agrega la feature de rustls ahí.

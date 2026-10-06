@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# `claude` FALSO para tests: nunca llama a un modelo. Emite stream-json grabado a mano
+# con el formato de Claude Code 2.1.285 (docs/reference/claude-code-headless.md).
+#
+# Variables (las pone el test en el entorno de la corrida):
+#   FAKE_CLAUDE_SCENARIO  success | max_turns | usage_limit | corrupt | not_logged_in |
+#                         unpriced | hang | background | limit_hang | leaky_errors |
+#                         leaky_corrupt | leaky_stderr | leaky_ids
+#   FAKE_CLAUDE_AUTH      subscription | api_key | none   (para `auth status`)
+#   FAKE_CLAUDE_RECORD    directorio donde dejar argv, claves del entorno, stdin, cwd y
+#                         el pid del nieto en segundo plano
+#   AK_TEST_SECRET        secreto de prueba que los escenarios leaky_* filtran a la salida
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [ "${1:-}" = "--version" ]; then
+    echo "2.1.285 (Claude Code)"
+    exit 0
+fi
+
+if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
+    case "${FAKE_CLAUDE_AUTH:-subscription}" in
+        subscription)
+            printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"fake@example.com","subscriptionType":"max"}\n'
+            exit 0
+            ;;
+        api_key)
+            printf '{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty","apiKeySource":"ANTHROPIC_API_KEY"}\n'
+            exit 0
+            ;;
+        none)
+            printf '{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}\n'
+            exit 1
+            ;;
+    esac
+fi
+
+record="${FAKE_CLAUDE_RECORD:-}"
+if [ -n "$record" ]; then
+    printf '%s\n' "$@" > "$record/argv"
+    # Solo las claves: el archivo no debe tener valores.
+    env | cut -d= -f1 | sort > "$record/env_keys"
+    cat > "$record/stdin"
+    pwd > "$record/cwd"
+else
+    cat > /dev/null
+fi
+
+secret="${AK_TEST_SECRET:-}"
+scenario="${FAKE_CLAUDE_SCENARIO:-success}"
+case "$scenario" in
+    success)
+        cat "$here/stream/success.jsonl"
+        exit 0
+        ;;
+    unpriced)
+        cat "$here/stream/unpriced.jsonl"
+        exit 0
+        ;;
+    hang)
+        # Emite uso y se cuelga, con un nieto que también retiene stdout.
+        cat "$here/stream/hang.jsonl"
+        (sleep 60) &
+        echo $! > "$record/grandchild_pid"
+        sleep 60
+        ;;
+    background)
+        # Termina bien, pero deja un nieto en segundo plano con stdout heredado.
+        cat "$here/stream/success.jsonl"
+        (sleep 60; echo tarde) &
+        echo $! > "$record/grandchild_pid"
+        exit 0
+        ;;
+    leaky_errors)
+        printf '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"session_id":"s","errors":["fallo con token %s"]}\n' "$secret"
+        exit 1
+        ;;
+    leaky_corrupt)
+        # El secreto queda partido por el recorte de 120 caracteres del extracto.
+        printf '%0110d%s\n' 0 "$secret"
+        exit 1
+        ;;
+    leaky_stderr)
+        # El secreto queda partido por el recorte de 2048 bytes de la cola de stderr.
+        printf 'linea %s' "$secret" >&2
+        head -c 2040 /dev/zero | tr '\0' 'y' >&2
+        exit 1
+        ;;
+    leaky_ids)
+        printf '{"type":"system","subtype":"init","session_id":"%s","model":"m-%s"}\n' "$secret" "$secret"
+        printf '{"type":"assistant","message":{"id":"msg_%s","model":"m-%s","content":[],"usage":{"input_tokens":1,"output_tokens":1}},"parent_tool_use_id":null,"session_id":"%s"}\n' "$secret" "$secret" "$secret"
+        printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"%s","usage":{"input_tokens":1,"output_tokens":1},"modelUsage":{"m-%s":{"inputTokens":1,"outputTokens":1,"cacheReadInputTokens":0,"cacheCreationInputTokens":0}}}\n' "$secret" "$secret"
+        exit 0
+        ;;
+    limit_hang)
+        # Señal de cuota y después se cuelga: tiene que ganar el límite, no el timeout.
+        cat "$here/stream/hang.jsonl"
+        printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1791306000,"rateLimitType":"five_hour"},"session_id":"s"}\n'
+        sleep 60
+        ;;
+    *)
+        cat "$here/stream/$scenario.jsonl"
+        exit 1
+        ;;
+esac

@@ -129,7 +129,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: la guarda no puede probar que un comando compuesto, o con globs que podrían resolver a git, se queda dentro del worktree; además RTK reescribe los comandos.
 - Regla: en un worktree aislado, usar `git -C <worktree> ...` como comando simple, escribir archivos con Write/Edit y no con heredocs, y evitar globs en comandos que incluyan git.
 - Trigger: agente lanzado con `isolation: worktree`.
-- Aplicaciones: 3 (E0-S4: también rechaza un heredoc a `python3` y argumentos con `[[[`; candidata a promover)
+- Aplicaciones: 4 (E0-S4: también rechaza un heredoc a `python3` y argumentos con `[[[`; E5-S1/E4: rechazados `cd ... && ls` con `for` sobre variable y `git log` encadenado; candidata a promover)
 
 ### L-017 · thiserror formatea campos con `Display` · 2026-10-05 · estado: ACTIVA
 - Síntoma: `#[error("... {decided}")]` no compiló porque el newtype `ArtifactHash` no implementa `Display`; luego un `sed` para arreglarlo dejó el atributo roto.
@@ -220,7 +220,6 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: sqlx nombra la base de cada test con un hash de la ruta del test (`_sqlx_test_<sha512(path)>`) y al arrancar hace `DROP DATABASE IF EXISTS` de ese nombre. Mismo test en dos worktrees = misma base: uno borra la del otro a mitad de corrida. Además los roles son globales al servidor.
 - Regla: con agentes en paralelo, cada worktree levanta su propio Postgres: `COMPOSE_PROJECT_NAME=<n> AK_PG_PORT=<p> DATABASE_URL=...:<p>/agentkernel just test`, y al terminar `COMPOSE_PROJECT_NAME=<n> docker compose -f infra/docker-compose.yml down -v`. Las migraciones que crean roles toleran que ya existan (`EXCEPTION WHEN duplicate_object OR unique_violation`).
 - Trigger: `docker ps` muestra `agentkernel-postgres-1` levantado por otro y vas a correr `just test`; o una migración con `CREATE ROLE`.
-- Aplicaciones: 1
 
 ### L-048 · `FOR UPDATE SKIP LOCKED` no re-evalúa subconsultas con datos nuevos · 2026-10-06 · estado: ACTIVA
 - Síntoma: al diseñar `schedule_actionable`, el filtro `issue_is_actionable(i)` (con `NOT EXISTS` sobre `jobs`) podía crear dos jobs para el mismo issue con dos schedulers en paralelo.
@@ -243,24 +242,94 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: `Arc<Mutex<_>>` compartido con tareas de tokio en un test.
 - Aplicaciones: 1
 
-### L-051 · Un test de concurrencia en la capa de arriba no prueba la barrera de abajo · 2026-10-06 · estado: ACTIVA
+### L-052 · stream-json de Claude Code repite el uso por bloque · 2026-10-06 · estado: ACTIVA
+- Síntoma: riesgo detectado al escribir el parser de E4-S2: sumar el `usage` de cada evento `assistant` duplica input y cache (un mensaje con thinking + tool_use llega en dos eventos con el mismo uso).
+- Causa raíz: la CLI emite un evento por bloque de contenido, con el mismo `message.id` y el uso del mensaje repetido (el schema del SDK lo dice: "content typically holds the single block this message delivers").
+- Regla: deduplicar por `message.id` y quedarse con el último uso; el fixture `success.jsonl` tiene un mensaje partido en dos eventos para que un parser que sume falle el test. Ignorar mensajes `model: "<synthetic>"` (errores fabricados por la CLI, uso en cero).
+- Trigger: tocar `crates/drivers/src/claude_cli/stream.rs` o cualquier consumidor de stream-json.
+- Aplicaciones: 1
+
+### L-053 · `result.usage` de la CLI es solo el loop principal · 2026-10-06 · estado: ACTIVA
+- Síntoma: riesgo: asentar `result.usage` pierde subagentes y llamadas auxiliares (p. ej. un modelo chico para tareas internas); asentar `modelUsage` pierde la separación por TTL.
+- Causa raíz: el schema 2.1.285 documenta `usage` como "MAIN AGENT LOOP ONLY" y `modelUsage` como total por modelo sin desglose de cache.
+- Regla: la suma por turno se compara contra `result.usage`; se asienta lo medido por turno más el exceso que `modelUsage` informe por modelo (escritura asignada a 5m). Nunca asentar ambos sin restar.
+- Trigger: cambios en `ledger_drafts`, `RunUsage::billable_by_model` o bump de la CLI.
+- Aplicaciones: 1
+
+### L-054 · Flags ocultas y búsquedas lentas en el binario de la CLI · 2026-10-06 · estado: ACTIVA
+- Síntoma: `--max-turns`, `--system-prompt-file` y `--append-system-prompt-file` no salen en `claude --help` de 2.1.285, pero existen. Dos `grep -oE '.{0,200}patrón'` sobre `strings` del binario (~50 MB) pasaron el timeout de 2 y 5 minutos.
+- Causa raíz: la CLI declara esas opciones con `hideHelp()`. Los prefijos `.{0,N}` con `-o` hacen que grep pruebe cada posición; ugrep (el `grep` del PATH) además los rechaza por complejidad.
+- Regla: verificar flags con `--help` y, si faltan, con las declaraciones del binario (`new Option("--flag <x>"`) sin ejecutar nada que llame al modelo. Volcar `strings -n 6 <bin>` una vez al scratchpad y buscar con `grep -F` o con Python (`s.find`), no con prefijos `.{0,N}`.
+- Trigger: bump de Claude Code o verificar cualquier flag del arnés.
+- Aplicaciones: 1
+
+### L-055 · El Postgres de compose puede estar tomado por otro agente · 2026-10-06 · estado: ACTIVA
+- Síntoma: `127.0.0.1:5433` ya lo usaba `agentkernel-postgres-1`, de otra sesión en paralelo.
+- Causa raíz: todas las ramas usan el mismo nombre de proyecto de compose y el mismo puerto.
+- Regla: con agentes en paralelo, levantar uno propio y correr todo con las tres variables: `COMPOSE_PROJECT_NAME=<proyecto> AK_PG_PORT=<puerto> DATABASE_URL=postgres://agentkernel:agentkernel@127.0.0.1:<puerto>/agentkernel just test` (`just db-up` respeta las dos primeras). Al terminar, `COMPOSE_PROJECT_NAME=<proyecto> docker compose -f infra/docker-compose.yml down -v`.
+- Trigger: `lsof -nP -iTCP:5433 -sTCP:LISTEN` muestra un contenedor que no es tuyo.
+- Aplicaciones: 1
+
+### L-056 · Tests que necesitan variables de entorno, sin `set_var` · 2026-10-06 · estado: ACTIVA
+- Síntoma: riesgo: en edición 2024 `std::env::set_var` es `unsafe` y el workspace tiene `forbid(unsafe_code)`; además el entorno del proceso de test es compartido entre hilos.
+- Causa raíz: modificar el entorno global no es seguro con hilos.
+- Regla: todo lo que un proceso hijo necesita (escenario del `claude` falso, credenciales de prueba) va en el `SandboxEnv` del pedido; el arnés hace `env_clear()` y el test verifica que no se filtró nada del proceso padre (`CARGO_*`).
+- Trigger: un test que quiera cambiar el entorno.
+- Aplicaciones: 1
+
+### L-057 · Lista negra de variables de entorno siempre se queda corta · 2026-10-06 · estado: ACTIVA
+- Síntoma: QA encontró 11 variables que cambian de proveedor o credencial (`CLAUDE_CODE_USE_ANTHROPIC_AWS`, `ANTHROPIC_UNIX_SOCKET`, `AWS_BEARER_TOKEN_BEDROCK`, ...) que la suscripción dejaba pasar a la CLI.
+- Causa raíz: se quitó una lista fija de nombres conocidos; la CLI suma variables en cada versión.
+- Regla: el entorno de un proceso externo se arma con lista blanca, y además se bloquean por prefijo las familias peligrosas (`ANTHROPIC_`, `CLAUDE_CODE_USE_`, `AWS_`) aunque alguien las agregue a la lista. Test con cada variable conocida.
+- Trigger: cualquier `Command` que lance una herramienta con credenciales o elección de proveedor.
+- Aplicaciones: 1
+
+### L-058 · Un `Result` en la valorización pierde asientos · 2026-10-06 · estado: ACTIVA
+- Síntoma: `price()` devolvía `UnknownModel` y el borrador se descartaba: una llamada al modelo quedaba sin asiento (invariante 3).
+- Causa raíz: se modeló "sin precio" como error en vez de como un estado del asiento.
+- Regla: lo que registra uso nunca falla por datos de valorización: asiento de respaldo marcado (`unpriced`, `r_out` conservador, costo NULL). Los errores quedan para la persistencia.
+- Trigger: una función del camino uso → ledger que devuelve `Result` por algo distinto de la base.
+- Aplicaciones: 1
+
+### L-059 · Matar al hijo no cierra el pipe si un nieto lo heredó · 2026-10-06 · estado: ACTIVA
+- Síntoma: QA pidió timeout; un nieto en segundo plano con stdout heredado mantiene abierto el pipe y el lector espera para siempre aunque la CLI haya terminado.
+- Causa raíz: EOF llega cuando se cierran todos los extremos de escritura, no cuando sale el hijo.
+- Regla: lanzar con `process_group(0)` y matar el grupo (`rustix::process::kill_process_group`) al vencer el tope y también cuando el hijo sale. El parser va en `Arc<Mutex<_>>` para no perder el uso si el lector no termina. Prueba de mutación: sin `process_group(0)` los dos tests (cuelgue y nieto) fallan por tiempo.
+- Trigger: cualquier `Command` con stdout en pipe y un proceso que puede lanzar hijos.
+- Aplicaciones: 1
+
+### L-060 · Texto del proceso sin redactar en tipos de error · 2026-10-06 · estado: ACTIVA
+- Síntoma: `errors`, el extracto de línea corrupta y los mensajes de API/login/límite pasaban tal cual al `RunResult`; solo stderr y el error de spawn se redactaban.
+- Causa raíz: la redacción se aplicó por campo, donde alguien se acordó, y no en un único punto de salida.
+- Regla: un solo punto de redacción (`RunOutcome::redacted`) aplicado en `Harness::run` con el entorno completo del pedido, y un test que mete el secreto en cada canal y revisa `format!("{:?}")`.
+- Trigger: agregar una variante de error con texto que viene de un proceso externo.
+- Aplicaciones: 1
+
+
+### L-061 · El selftest de lint-arch asumía crates sin `[dependencies]` · 2026-10-06 · estado: ACTIVA
+- Síntoma: tras mergear main, `just lint-arch-selftest` falló con "duplicate key `[dependencies]`" en `crates/ledger/Cargo.toml`: el selftest agrega una sección nueva y ledger ya tiene la suya. Además `ak-drivers` depende de `ak-ledger`, así que inyectar ledger → drivers es un ciclo.
+- Causa raíz: la inyección se escribió cuando los crates del plano de control estaban vacíos.
+- Regla: inyectar con tablas con punto (`[dependencies.ak-x]` + `path = ...`), válidas con o sin sección previa; el caso "dependencia directa" usa un crate que nadie importa (broker) y el ciclo ledger → drivers se prueba aparte esperando "cargo tree falló".
+- Trigger: un crate del plano de control gana su primera dependencia, o falla el selftest con "duplicate key".
+- Aplicaciones: 1
+
+### L-062 · Redactar después de recortar deja fragmentos del secreto · 2026-10-06 · estado: ACTIVA
+- Síntoma: Re-QA vio `sk-test-SE` en el extracto de línea corrupta (recorte a 120) y `23456789` en la cola de stderr (recorte a 2048); además, con un valor del entorno que es prefijo del secreto, quedaba la cola del secreto, y `session_id`/`model` no se redactaban. Y un timeout de 0,8 s en tests en paralelo cortó antes de que el falso emitiera el turno (test inestable).
+- Causa raíz: el recorte partía el secreto antes de buscarlo; los valores se reemplazaban en orden de clave, no de longitud; la redacción cubría solo los campos de error.
+- Regla: redactar siempre sobre el texto completo y recortar después; si el recorte empieza a mitad de línea, descartar esa línea. Reemplazar valores de más largo a más corto. Todo string que viene del proceso (ids, modelos, errores) pasa por el redactor. Los tests de timeout usan topes de segundos, no de cientos de ms.
+- Trigger: cualquier `take(n)`, `drain` o cola de texto de un proceso externo; cualquier timeout corto en un test con procesos.
+- Aplicaciones: 1
+
+### L-063 · Un test de concurrencia en la capa de arriba no prueba la barrera de abajo · 2026-10-06 · estado: ACTIVA
 - Síntoma: al mutar el índice único `jobs_one_active_per_issue` para que no proteja nada, el test de 8 schedulers en paralelo siguió en verde; solo falló el test del store con 20 inserts concurrentes.
 - Causa raíz: `FOR UPDATE SKIP LOCKED` en el scheduler evita casi siempre la carrera; la ventana que deja (EvalPlanQual, L-048) es estrecha y no se reproduce a voluntad.
 - Regla: la prueba de una barrera va en la capa de la barrera (concurrencia directa contra el índice o la constraint), y se confirma con una mutación que la quite. El test de la capa de arriba documenta el uso, no prueba la garantía.
 - Trigger: criterio "no hay duplicados" o "exactamente una vez" que depende de una constraint de la base.
 - Aplicaciones: 1
 
-### L-052 · Inyectar `[dependencies]` en un manifiesto que ya lo tiene rompe el selftest · 2026-10-06 · estado: ACTIVA
-- Síntoma: `just lint-arch-selftest` falló con `duplicate key [dependencies]` en `crates/scheduler/Cargo.toml` cuando el scheduler pasó a tener dependencias reales; el test quedó en rojo por la prueba y no por la guarda.
-- Causa raíz: la prueba agregaba una tabla `[dependencies]` completa, válida solo si el crate no tenía ninguna.
-- Regla: las inyecciones de dependencias en pruebas usan tablas con punto (`[dependencies.<crate>]` con `path`/`package` en líneas propias), válidas haya o no `[dependencies]`. Correr `just lint-arch-selftest` en toda rama que agregue dependencias a un crate del plano de control.
-- Trigger: agregar la primera dependencia a un crate que el selftest usa como blanco (`ledger`, `worldmodel`, `scheduler`, `policy`).
-- Aplicaciones: 1
-
-### L-053 · Toda vuelta a la cola necesita un tope en la capa que persiste · 2026-10-06 · estado: ACTIVA
+### L-064 · Toda vuelta a la cola necesita un tope en la capa que persiste · 2026-10-06 · estado: ACTIVA
 - Síntoma: re-QA encontró dos bucles sin fin: `verifying → queued` por `PendingEvents` (el agente comenta, vuelve el webhook, reentra; 50 corridas con attempts, idle y no-progress en 0) y `issues::apply(RecoverableFailure)` por la API pública, que salteaba el tope que solo imponía `Scheduler::verification_failed`.
 - Causa raíz: cada arista de vuelta a `queued` se diseñó con su motivo, pero sin preguntar "¿qué la corta si se repite?"; y el tope vivía en un llamador, no en el repositorio que es la única puerta a la tabla.
 - Regla: por cada transición que vuelve a la cola, definir el contador, su tope, qué lo reinicia y a qué estado lleva al agotarse; imponerlo en `issues::apply` (y un CHECK como red), con un test por la API pública y uno por el camino real del scheduler. Verificar con una mutación que quite el tope.
 - Trigger: una arista nueva hacia `queued` o cualquier lógica de "reintentar" en el plano de control.
 - Aplicaciones: 1
-

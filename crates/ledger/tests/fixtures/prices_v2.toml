@@ -1,0 +1,16 @@
+# Tabla de precios FIXTURE v2: test-medium sube el output (r_out pasa de 5 a 8).
+
+[models."test-medium"]
+input = 3.00
+cache_write_5m = 3.75
+cache_write_1h = 6.00
+cache_read = 0.30
+output = 24.00
+
+[models."test-local"]
+input = 0
+cache_write_5m = 0
+cache_write_1h = 0
+cache_read = 0
+output = 0
+r_out = 4

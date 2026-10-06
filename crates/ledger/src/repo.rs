@@ -1,0 +1,129 @@
+use ak_domain::{CacheTtl, RunId, TenantId, Usage};
+use chrono::{DateTime, Utc};
+use sqlx::PgPool;
+use sqlx::Row;
+use sqlx::postgres::PgRow;
+use uuid::Uuid;
+
+use crate::LedgerError;
+use crate::entry::{LedgerEntry, PricedEntry};
+
+/// Repositorio append-only de `ledger_entries`. A propósito no tiene `update` ni `delete`.
+#[derive(Clone)]
+pub struct LedgerRepository {
+    pool: PgPool,
+}
+
+const COLUMNS: &str = "id, tenant_id, run_id, role, profile, provider, model, input_tokens, \
+    cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens, weighted_tokens, \
+    cost_micros, unpriced, price_version, recorded_at";
+
+impl LedgerRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    pub async fn append(&self, entry: &PricedEntry) -> Result<LedgerEntry, LedgerError> {
+        let d = entry.draft();
+        let sql = format!(
+            "INSERT INTO ledger_entries (tenant_id, run_id, role, profile, provider, model, \
+             input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens, \
+             weighted_tokens, cost_micros, unpriced, price_version) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
+             RETURNING {COLUMNS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(d.tenant_id.as_uuid())
+            .bind(d.run_id.as_uuid())
+            .bind(&d.role)
+            .bind(&d.profile)
+            .bind(&d.provider)
+            .bind(&d.model)
+            .bind(to_i64(d.usage.input_tokens, "input_tokens")?)
+            .bind(to_i64(d.usage.cache_write_tokens, "cache_write_tokens")?)
+            .bind(ttl_to_sql(d.usage.cache_write_ttl))
+            .bind(to_i64(d.usage.cache_read_tokens, "cache_read_tokens")?)
+            .bind(to_i64(d.usage.output_tokens, "output_tokens")?)
+            .bind(to_i64(entry.weighted_tokens(), "weighted_tokens")?)
+            .bind(
+                entry
+                    .cost_micros()
+                    .map(|c| to_i64(c, "cost_micros"))
+                    .transpose()?,
+            )
+            .bind(entry.unpriced())
+            .bind(entry.price_version().as_str())
+            .fetch_one(&self.pool)
+            .await?;
+        from_row(&row)
+    }
+
+    /// Asientos de una corrida en orden de registro.
+    pub async fn entries_for_run(&self, run_id: RunId) -> Result<Vec<LedgerEntry>, LedgerError> {
+        let sql = format!(
+            "SELECT {COLUMNS} FROM ledger_entries WHERE run_id = $1 ORDER BY recorded_at, id"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(run_id.as_uuid())
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(from_row).collect()
+    }
+}
+
+fn to_i64(v: u64, field: &'static str) -> Result<i64, LedgerError> {
+    i64::try_from(v).map_err(|_| LedgerError::OutOfRange(field))
+}
+
+fn to_u64(v: i64, field: &'static str) -> Result<u64, LedgerError> {
+    u64::try_from(v).map_err(|_| LedgerError::OutOfRange(field))
+}
+
+fn ttl_to_sql(ttl: CacheTtl) -> &'static str {
+    match ttl {
+        CacheTtl::FiveMinutes => "5m",
+        CacheTtl::OneHour => "1h",
+        CacheTtl::None => "none",
+    }
+}
+
+fn ttl_from_sql(s: &str) -> Result<CacheTtl, LedgerError> {
+    match s {
+        "5m" => Ok(CacheTtl::FiveMinutes),
+        "1h" => Ok(CacheTtl::OneHour),
+        "none" => Ok(CacheTtl::None),
+        _ => Err(LedgerError::OutOfRange("cache_write_ttl")),
+    }
+}
+
+fn from_row(row: &PgRow) -> Result<LedgerEntry, LedgerError> {
+    let ttl: String = row.try_get("cache_write_ttl")?;
+    let recorded_at: DateTime<Utc> = row.try_get("recorded_at")?;
+    let tenant: Uuid = row.try_get("tenant_id")?;
+    let run: Uuid = row.try_get("run_id")?;
+    Ok(LedgerEntry {
+        id: row.try_get("id")?,
+        tenant_id: TenantId::from_uuid(tenant),
+        run_id: RunId::from_uuid(run),
+        role: row.try_get("role")?,
+        profile: row.try_get("profile")?,
+        provider: row.try_get("provider")?,
+        model: row.try_get("model")?,
+        usage: Usage {
+            input_tokens: to_u64(row.try_get("input_tokens")?, "input_tokens")?,
+            cache_write_tokens: to_u64(row.try_get("cache_write_tokens")?, "cache_write_tokens")?,
+            cache_write_ttl: ttl_from_sql(&ttl)?,
+            cache_read_tokens: to_u64(row.try_get("cache_read_tokens")?, "cache_read_tokens")?,
+            output_tokens: to_u64(row.try_get("output_tokens")?, "output_tokens")?,
+            provider_cost_micros: None,
+        },
+        weighted_tokens: to_u64(row.try_get("weighted_tokens")?, "weighted_tokens")?,
+        cost_micros: row
+            .try_get::<Option<i64>, _>("cost_micros")?
+            .map(|c| to_u64(c, "cost_micros"))
+            .transpose()?,
+        unpriced: row.try_get("unpriced")?,
+        price_version: row.try_get("price_version")?,
+        recorded_at,
+    })
+}

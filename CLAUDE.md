@@ -65,6 +65,8 @@ Convenciones del workspace:
 - Persistencia: el SQL vive en `ak-store` (repositorios con `&mut PgConnection`, quien llama arma la transacción); `ak-scheduler` y demás orquestan. Los estados son enums de Postgres que espejan los de `ak-domain`; la conversión está en `crates/store/src/codec.rs` con `match` exhaustivo, y toda transición pasa por `apply` del dominio antes del `UPDATE`. Orden de locks: job → issue → run → contador `event_seq` (siempre último; ADR-0014).
 - Tests de integración: `#[sqlx::test(migrator = "ak_store::MIGRATOR")]` (las migraciones están en la raíz, no en el crate). Los que prueban permisos o concurrencia inician sesión como la aplicación: `ak_store::connect_with(ak_store::app_options_for(&pool.connect_options())?, n)` (nunca `SET ROLE`: no es una frontera, L-045). Tiempo simulado con `ak_scheduler::Clock::Manual`. Métricas del scheduler: el `ak_telemetry::Metrics` que se le pasa a `Scheduler::new`.
 - Pruebas negativas de `lint-arch-selftest`: las dependencias se inyectan como tablas con punto (`[dependencies.<crate>]`), que no chocan con un `[dependencies]` existente.
+- Tests de `ak-drivers`: siempre con el `claude` falso (`crates/drivers/tests/fixtures/fake-claude` + `stream/*.jsonl`). Nunca ejecutar `claude -p` real en tests ni al verificar flags: solo `--version` y `--help` (ver `docs/reference/claude-code-headless.md`).
+- Precios: `policies/prices.toml` (USD/MTok, invariante 7). Los tests de `ak-ledger` usan sus fixtures de `crates/ledger/tests/fixtures/`, no la tabla real.
 
 ## 1. REGLA DE ORO — Persistencia post-tarea (NO NEGOCIABLE)
 

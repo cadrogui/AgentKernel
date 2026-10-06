@@ -187,3 +187,23 @@ Ordenadas por urgencia. "P" = pregunta que necesita decisión humana; "R" = ries
 ### 2026-10-06 (E0-S4 cerrada)
 - E0-S4 **cerrada** y mergeada (QA ok). Deuda baja: `runs_without_progress` sin sufijo `_total` (promtool lo marca; conviene renombrarlo en BACKLOG/ARCHITECTURE antes de que haya dashboards); un `OTEL_EXPORTER_OTLP_ENDPOINT` mal escrito impide arrancar; el shutdown espera 5 s con un collector colgado; `https://` falla sin mensaje claro (no hay TLS); la serie `role="none"` queda para siempre. La propagación del `correlation_id` a columnas de la base se difiere a E1-S2 (ADR-0017).
 - **S0: todas las historias de código cerradas.** Solo falta E0-S5 (baseline manual, usuario).
+
+### 2026-10-06 (QA de store/scheduler)
+- QA devolvió E1-S1/E2-S3/E2-S5. Los criterios pasan en la letra, pero hay dos defectos altos: (1) el rol de la app se aplica con SET ROLE sobre una sesión del dueño, así que se pueden reescribir `events` y crear huecos en `seq`; (2) `wakes_idle_total` no puede subir nunca (cuenta un caso imposible), y verifying→queued no tiene tope. Además, medios: falta el índice único de jobs activos por issue, falta el test de la rama `queued` y se pierden eventos que llegan durante un lease. Devuelto al coder.
+- El selftest de lint-arch estaba en rojo en main desde el merge de E0-S3 (esperaba un número de línea fijo). Lo corrigió el coordinador (48b438f, L-044).
+
+### 2026-10-06 (ledger/drivers entregado)
+- El coder entregó E5-S1, E4-S1, E4-S2 y E4-S5 (rama `worktree-agent-a4cdc91c5ec34efbc`). Está en QA. No se invocó el modelo real; todo se probó con el `claude` falso.
+- Pendientes de integración: las dos ramas del esqueleto crean una migración con el mismo timestamp `20261006120000` (sqlx usa el timestamp como versión); al mergear se renombra la de ledger. Falta además la FK `ledger_entries.run_id → runs.id`, que entra en una migración posterior.
+- **D3 (revisión humana, invariante 7):** `policies/prices.toml` entra como BORRADOR, con los precios oficiales consultados el 2026-10-06. Lo revisa el usuario.
+
+### 2026-10-06 (QA de ledger/drivers)
+- QA devolvió E5-S1/E4-S1/E4-S2/E4-S5. Los criterios verificables pasan y los precios coinciden con la página oficial. Defectos devueltos al coder:
+  - D1: la suscripción deja pasar variables de otros proveedores (podría facturar por token con `cost_micros = 0` en el ledger). Se cambia a lista blanca.
+  - D2: un modelo sin precio no deja asiento (invariante 3). Se agrega un asiento de respaldo `unpriced`.
+  - D3: `run()` sin timeout.
+  - D4: textos de stdout sin redactar.
+  - D5: el deduplicado puede contar de menos.
+  - D6: clasificación de límites.
+- **No verificables sin el modelo real:** prefijo del primer turno ≤ 15k tokens; que `--setting-sources=` vacío funcione en 2.1.285. Se verifican en la primera corrida real.
+- **Riesgo:** Claude Haiku 4.5 se retira "not sooner than 2026-10-15". La CLI lo usa en llamadas auxiliares y está en la tabla de precios. Revisar antes de esa fecha.

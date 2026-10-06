@@ -36,10 +36,17 @@ fresh_copy
 printf '// relleno\npub const URL: &str = "https://api.anthropic.com/v1/messages";\n' > "$TMP/ws/crates/domain/src/injected.rs"
 expect_fail "string en fuente" "domain:crates/domain/src/injected\\.rs:2: contiene 'api\\.anthropic\\.com'"
 
+# Las inyecciones usan tablas con punto (`[dependencies.x]`): válidas aunque el crate ya
+# tenga una sección `[dependencies]`.
 fresh_copy
-# Tablas con punto (`[dependencies.<crate>]`): válidas aunque el crate ya tenga `[dependencies]`.
+printf '\n[dependencies.ak-drivers]\npath = "../drivers"\n' >> "$TMP/ws/crates/broker/Cargo.toml"
+expect_fail "dependencia directa" "broker:crates/broker/Cargo.toml:[0-9]+: depende de 'ak-drivers'"
+
+# ak-drivers depende de ak-ledger: la dependencia inversa es un ciclo que cargo no
+# resuelve, y la guarda tiene que fallar igual (L-014).
+fresh_copy
 printf '\n[dependencies.ak-drivers]\npath = "../drivers"\n' >> "$TMP/ws/crates/ledger/Cargo.toml"
-expect_fail "dependencia directa" "ledger:crates/ledger/Cargo.toml:[0-9]+: depende de 'ak-drivers'"
+expect_fail "dependencia en ciclo" "ledger: cargo tree falló"
 
 fresh_copy
 printf '\n[dependencies.ak-gateway]\npath = "../gateway"\n' >> "$TMP/ws/crates/worldmodel/Cargo.toml"

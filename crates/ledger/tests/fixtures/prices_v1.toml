@@ -1,0 +1,29 @@
+# Tabla de precios FIXTURE para tests. No son precios reales: los reales viven en
+# policies/prices.toml (invariante 7). USD por millón de tokens.
+
+[meta]
+note = "fixture de tests, v1"
+
+# r_out = 15 / 3 = 5 (criterio de aceptación de E5-S1).
+[models."test-medium"]
+input = 3.00
+cache_write_5m = 3.75
+cache_write_1h = 6.00
+cache_read = 0.30
+output = 15.00
+
+[models."test-small"]
+input = 0.80
+cache_write_5m = 1.00
+cache_write_1h = 1.60
+cache_read = 0.08
+output = 4.00
+
+# Proveedor local: no cuesta dinero, pero los tokens se ponderan igual.
+[models."test-local"]
+input = 0
+cache_write_5m = 0
+cache_write_1h = 0
+cache_read = 0
+output = 0
+r_out = 4
