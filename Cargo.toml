@@ -15,6 +15,7 @@ ak-drivers = { path = "crates/drivers" }
 ak-ledger = { path = "crates/ledger" }
 ak-scheduler = { path = "crates/scheduler" }
 ak-store = { path = "crates/store" }
+ak-supervisor = { path = "crates/supervisor" }
 ak-telemetry = { path = "crates/telemetry" }
 axum = "0.8.9"
 # API keys (E9-S1, ADR-0021): secreto de getrandom, SHA-256 en hex y comparación en tiempo constante.

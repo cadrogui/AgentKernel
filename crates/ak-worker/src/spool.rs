@@ -1,17 +1,17 @@
 //! Spool local de cada corrida (ADR-0018): lo que hace falta para no perder el uso ni dejar
 //! procesos vivos si el worker o la base fallan.
 //!
-//! - `AK_WORKSPACES_DIR/<run_id>/`: `cwd` del agente, con `.home/` (su `HOME` aislado). Es lo
-//!   único que el agente recibe.
+//! - `AK_WORKSPACES_DIR/<run_id>/`: `cwd` del agente, con `.home/` (su `HOME` aislado en modo
+//!   host). Es lo único que el agente puede escribir (en Docker, montado en `/workspace`).
 //! - `AK_WORKSPACES_DIR/.spool/<run_id>/` (0700, fuera del `cwd`):
-//!   - `l0_l1.txt` y `settings.json`: prompt y settings;
-//!   - `pgid`: grupo de procesos de la CLI (lo escribe el arnés; `pgid.dead` cuando se
-//!     confirmó muerto, para no volver a matar un pid que pudo reutilizarse);
+//!   - `input/`: `l0_l1.txt` y `settings.json` (en Docker, montado de solo lectura en `/ak`);
 //!   - `stream.jsonl`: stdout redactado a medida que llega (lo escribe el arnés);
 //!   - `usage.json`: borradores de asiento finales (lo escribe el worker antes del ledger).
 //!
-//! Sin sandbox (E3) el agente corre con el mismo uid y podría escribir el spool igual: por eso
-//! la recuperación nunca toca corridas vivas y toma el máximo entre `usage.json` y el stream.
+//! Qué matar de cada corrida (grupo de procesos o contenedor) no está acá sino en `runs`
+//! (ADR-0019, deuda R2). En modo host el agente corre con el mismo uid y podría escribir el
+//! spool: por eso la recuperación nunca toca corridas vivas y toma el máximo entre
+//! `usage.json` y el stream. En Docker el spool no está montado en el contenedor.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::DirBuilderExt;
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use ak_domain::{CacheTtl, RunId, TenantId, Usage};
 use ak_drivers::{LedgerContext, RunUsage, TokenCounts, TurnUsage, ledger_drafts};
 use ak_ledger::EntryDraft;
-use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
+use rustix::process::{Pid, test_kill_process_group};
 use serde::{Deserialize, Serialize};
 
 const KILL_CONFIRM: Duration = Duration::from_secs(3);
@@ -31,19 +31,24 @@ pub struct RunPaths {
     pub workdir: PathBuf,
     pub home: PathBuf,
     pub spool: PathBuf,
+    /// Prompt y settings de la corrida (lo único del spool que ve el agente).
+    pub input: PathBuf,
 }
 
 impl RunPaths {
     pub fn new(workspaces: &Path, run_id: RunId) -> Self {
         let workdir = workspaces.join(run_id.to_string());
+        let spool = workspaces.join(".spool").join(run_id.to_string());
         Self {
             home: workdir.join(".home"),
-            spool: workspaces.join(".spool").join(run_id.to_string()),
+            input: spool.join("input"),
+            spool,
             workdir,
         }
     }
 
-    /// Crea `cwd` (nuevo), `.home` y el spool con modo 0700.
+    /// Crea `cwd` (nuevo), `.home`, el spool con modo 0700 y su `input/` legible (0755: en
+    /// Docker lo lee el usuario `agent` por el montaje).
     pub fn create(&self) -> std::io::Result<()> {
         let mut private = std::fs::DirBuilder::new();
         private.mode(0o700);
@@ -51,6 +56,7 @@ impl RunPaths {
             private.recursive(true).create(root)?;
         }
         private.recursive(false).create(&self.spool)?;
+        std::fs::DirBuilder::new().mode(0o755).create(&self.input)?;
         std::fs::create_dir(&self.workdir)?;
         private.create(&self.home)
     }
@@ -61,10 +67,6 @@ impl RunPaths {
 
     pub fn stream_file(&self) -> PathBuf {
         self.spool.join("stream.jsonl")
-    }
-
-    pub fn pgid_file(&self) -> PathBuf {
-        self.spool.join("pgid")
     }
 }
 
@@ -168,21 +170,8 @@ pub fn recovered_drafts(
     ledger_drafts(ctx, &usage)
 }
 
-fn read_pgid(paths: &RunPaths) -> Option<Pid> {
-    std::fs::read_to_string(paths.pgid_file())
-        .ok()
-        .and_then(|s| s.trim().parse::<i32>().ok())
-        .filter(|pid| *pid > 1)
-        .and_then(Pid::from_raw)
-}
-
 fn group_alive(pgid: Pid) -> bool {
     test_kill_process_group(pgid).is_ok()
-}
-
-/// Marca el grupo como terminado: después nadie vuelve a matar ese pid (podría reutilizarse).
-pub fn retire_pgid(paths: &RunPaths) {
-    let _ = std::fs::rename(paths.pgid_file(), paths.spool.join("pgid.dead"));
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,26 +184,25 @@ pub enum GroupState {
     StillAlive,
 }
 
-/// Se asegura de que el grupo de procesos de la corrida esté muerto: si vive, lo mata y espera
-/// a confirmarlo. Riesgo aceptado: si el pid se reutilizó antes de llegar acá, se mataría otro
-/// grupo; se acota con `pgid.dead` y llamando solo para corridas muertas.
-pub async fn ensure_group_dead(paths: &RunPaths) -> GroupState {
-    let Some(pgid) = read_pgid(paths) else {
+/// Se asegura de que el grupo de procesos (de `runs.sandbox_pgid`) esté muerto: si vive, lo
+/// mata y espera a confirmarlo. Riesgo aceptado: si el pid se reutilizó antes de llegar acá,
+/// se mataría otro grupo; se acota con `runs.sandbox_released_at` y llamando solo para
+/// corridas muertas.
+pub async fn ensure_group_dead(pgid: i32) -> GroupState {
+    let Some(pid) = Pid::from_raw(pgid).filter(|_| pgid > 1) else {
         return GroupState::NotRunning;
     };
-    if !group_alive(pgid) {
-        retire_pgid(paths);
+    if !group_alive(pid) {
         return GroupState::NotRunning;
     }
-    let _ = kill_process_group(pgid, Signal::KILL);
+    ak_drivers::kill_group(pgid);
     let deadline = Instant::now() + KILL_CONFIRM;
-    while group_alive(pgid) {
+    while group_alive(pid) {
         if Instant::now() >= deadline {
             return GroupState::StillAlive;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    retire_pgid(paths);
     GroupState::Killed
 }
 

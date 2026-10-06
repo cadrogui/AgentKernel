@@ -57,9 +57,18 @@ curl -s -H "Authorization: Bearer $key" -H 'content-type: application/json' \
 
 Recursos: `issues` (listar con `state`/`role`, ver, crear, `reopen`), `runs`, `ledger`, `events`, `roles` (los `*.toml` de `AK_ROLES_DIR`; sin la variable la lista es vacía) y `approvals/{id}/approve|reject`. Paginación: `limit` (1..200) y `cursor` = `next_cursor` de la página anterior. Tras cambiar `crates/api`, `just openapi` regenera `docs/openapi.json` (un test falla si quedó viejo).
 
-Variables del worker: `AK_CLAUDE_BIN` (obligatoria, sin default), `AK_ROLES_DIR` (obligatoria; carga `*.toml`), `AK_PRICE_VERSION` (obligatoria; `git_sha` de la tabla), `AK_PRICES_FILE` (`policies/prices.toml`), `AK_WORKSPACES_DIR` (temporal del sistema), `AK_MAX_RUNS_PER_DAY` (5), `AK_RUN_TIMEOUT_SECS` (1800, si el rol no fija `run_timeout_secs`), `AK_VERIFY_TIMEOUT_SECS` (300), `AK_LEASE_TTL_SECS` (60), `AK_LEASE_GRACE_SECS` (10), `AK_POLL_INTERVAL_MS` (1000), `AK_LEDGER_RETRIES` (5) y `AK_LEDGER_RETRY_BASE_MS` (500), `AK_AGENT_ENV` (nombres que pasan al agente además de `PATH`), `AK_WORKER_ID` (fijarlo estable: al reiniciar, el worker reconoce y cierra sus corridas huérfanas), `AK_TENANT_ID`. `AK_CLAUDE_BIN` tiene que ser una ruta absoluta y `AK_MAX_RUNS_PER_DAY` va de 0 a 1000.
+Variables del worker: `AK_CLAUDE_BIN` (obligatoria, sin default), `AK_ROLES_DIR` (obligatoria; carga `*.toml`), `AK_PRICE_VERSION` (obligatoria; `git_sha` de la tabla), `AK_PRICES_FILE` (`policies/prices.toml`), `AK_WORKSPACES_DIR` (temporal del sistema), `AK_MAX_RUNS_PER_DAY` (5), `AK_RUN_TIMEOUT_SECS` (1800, si el rol no fija `run_timeout_secs`), `AK_VERIFY_TIMEOUT_SECS` (300), `AK_LEASE_TTL_SECS` (60), `AK_LEASE_GRACE_SECS` (10), `AK_POLL_INTERVAL_MS` (1000), `AK_LEDGER_RETRIES` (5) y `AK_LEDGER_RETRY_BASE_MS` (500), `AK_AGENT_ENV` (nombres que pasan al agente además de `PATH`), `AK_WORKER_ID` (fijarlo estable: al reiniciar, el worker reconoce y cierra sus corridas huérfanas), `AK_TENANT_ID`. Sandbox (E3-S1, ADR-0019): `AK_SANDBOX` (`host` por defecto, o `docker`), y en modo docker `AK_SANDBOX_IMAGE` (`ak-sandbox:dev`), `AK_SANDBOX_CPUS` (2), `AK_SANDBOX_MEMORY` (`2g`, sin swap), `AK_SANDBOX_PIDS` (512), `AK_SANDBOX_NETWORK` (`none`; si no, una red interna) y `AK_SANDBOX_PROXY` (proxy de egress con lista blanca), más `AK_DOCKER_BIN` (`docker`). `AK_CLAUDE_BIN` tiene que ser una ruta absoluta y `AK_MAX_RUNS_PER_DAY` va de 0 a 1000.
 
-Cada corrida trabaja en `AK_WORKSPACES_DIR/<run_id>/` con un `HOME` vacío propio (`.home/`); su spool (`pgid`, `stream.jsonl`, `usage.json`) vive aparte, en `AK_WORKSPACES_DIR/.spool/<run_id>/` (0700), y es local a ese host. Si el ledger falla o el worker muere, el asiento se reconstruye desde el spool y los procesos huérfanos se matan al reiniciar (ADR-0018).
+Cada corrida trabaja en `AK_WORKSPACES_DIR/<run_id>/` con un `HOME` vacío propio (`.home/`); su spool (`input/` con prompt y settings, `stream.jsonl`, `usage.json`) vive aparte, en `AK_WORKSPACES_DIR/.spool/<run_id>/` (0700), y es local a ese host. Qué matar de cada corrida (grupo de procesos o contenedor) se guarda en `runs`, no en el spool. Si el ledger falla o el worker muere, el asiento se reconstruye desde el spool y los procesos o contenedores huérfanos se eliminan (ADR-0018, ADR-0019).
+
+### Sandbox Docker (E3-S1, ADR-0019)
+
+Con `AK_SANDBOX=docker` cada corrida es un contenedor `ak-run-<run_id>` de la imagen de E0-S6, como usuario `agent` (uid 10001), con `--cpus`, `--memory` (sin swap), `--pids-limit`, `--cap-drop ALL`, `no-new-privileges` y sin red (`--network none`) o en una red interna cuya única salida es un proxy con lista blanca. Solo el `cwd` de la corrida (en `/workspace`) y su `input/` (en `/ak`, de solo lectura) están montados; el spool y el `HOME` del worker quedan fuera. `AK_CLAUDE_BIN` es la ruta dentro de la imagen (`/usr/local/bin/claude`). El tope de tiempo y la cancelación hacen `docker kill`; un OOM termina la corrida `failed` con motivo `oom` (`runs.driver_outcome`). El reconciliador elimina los contenedores propios (etiqueta `ak.owner`) sin corrida viva.
+
+- `just sandbox-test-image`: imagen de test `ak-sandbox-test:dev` (la base más el `claude` FALSO en `/opt/fake-claude`).
+- `just demo-docker`: el demo con cada corrida en su contenedor (claude FALSO, sin red).
+- `just test-sandbox`: tests con Docker real (contenedor, OOM, timeout, red, proxy, reconciliador con 5 workers muertos).
+- `just sandbox-net [up|down] [red]`: red interna `ak-sandbox` y proxy `ak-sandbox-egress` (tinyproxy, `infra/egress/allowlist`). Usarla con `AK_SANDBOX_NETWORK=ak-sandbox AK_SANDBOX_PROXY=http://ak-sandbox-egress:3128`.
 
 ### Correr el worker con la CLI real (no se ejecutó nunca; leer antes)
 
@@ -73,7 +82,8 @@ Gasta la suscripción del usuario. Pasos, en orden:
 ```bash
 # El token se carga desde el gestor de secretos, sin escribirlo en la terminal ni en el historial.
 export CLAUDE_CODE_OAUTH_TOKEN="$(security find-generic-password -s ak-claude-token -w)"
-AK_CLAUDE_BIN=/opt/homebrew/bin/claude \
+AK_SANDBOX=docker AK_SANDBOX_NETWORK=ak-sandbox AK_SANDBOX_PROXY=http://ak-sandbox-egress:3128 \
+AK_CLAUDE_BIN=/usr/local/bin/claude \
 AK_AGENT_ENV=CLAUDE_CODE_OAUTH_TOKEN \
 AK_WORKER_ID=worker-local \
 AK_ROLES_DIR=roles \
@@ -83,4 +93,4 @@ AK_WORKSPACES_DIR="$HOME/ak-workspaces" \
   target/debug/ak-worker --until-idle
 ```
 
-Riesgos conocidos hasta E3 (sandbox): el directorio y el `HOME` de la corrida no son una frontera de seguridad (el agente puede leer fuera de ellos), el verificador corre en el host y no hay hooks de RTK ni del PEP (`settings.json` vacío).
+Antes: `just sandbox-build` y `just sandbox-net up`. En modo docker el token no aparece en argv ni en archivos (`-e CLAUDE_CODE_OAUTH_TOKEN` sin valor), pero sí en `docker inspect` mientras el contenedor existe (ADR-0019). Con `AK_SANDBOX=host` (por defecto) el directorio y el `HOME` de la corrida no son una frontera de seguridad. En los dos modos el verificador corre en el host y no hay hooks de RTK ni del PEP (`settings.json` vacío).

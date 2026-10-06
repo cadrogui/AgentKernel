@@ -270,7 +270,7 @@ Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fas
 | `objectives` | id, tenant_id, title, description, owner_role, status, deadline |
 | `key_results` | id, objective_id, metric, target, current, source (verifier / prometheus / forge), updated_at |
 | `jobs` | id, tenant_id, issue_id, role, state, priority, lease_until, worker_id, attempts, max_attempts, not_before, coalesce_key, trigger (`event` \| `requeued`), trigger_seq, requeue_reason, handled_seq_before. A lo sumo un job activo (`queued` o `leased`) por issue (índice único parcial) |
-| `runs` | id, tenant_id, job_id, issue_id, role, worker_id, profile (harness, provider, model), state, session_ref, l0_hash, handoff jsonb, trace_ref, issue_state_at_start, progressed, started_at, ended_at, outcome |
+| `runs` | id, tenant_id, job_id, issue_id, role, worker_id, profile (harness, provider, model), state, session_ref, l0_hash, handoff jsonb, trace_ref, issue_state_at_start, progressed, started_at, ended_at, outcome, spool_ref, driver_outcome (motivo fino: `completed`, `oom`, `timeout`...), sandbox (`host`/`docker`), sandbox_pgid, sandbox_container, sandbox_released_at (ADR-0019: qué matar de la corrida vive acá, no en el spool) |
 | `ledger_entries` | id, tenant_id, run_id (FK a `runs`), role, profile, provider, model, input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens, weighted_tokens, cost_micros, price_version, recorded_at. La aplicación solo tiene SELECT e INSERT |
 | `budgets` | scope_kind (tenant/objective/role/procedure), scope_id, period, limit_weighted, limit_cost_micros, soft_pct, hard_pct |
 | `approvals` | id, run_id, action_class, artifact_hash, summary jsonb, state, requested_at, decided_by, decided_at, expires_at, channel_ref |
@@ -323,7 +323,9 @@ trait ExecutionPort {
 }
 ```
 
-`RunRequest` lleva el tope de tiempo, un `spool_dir` opcional (el arnés deja `pgid` y `stream.jsonl` redactado; `ak_drivers::usage_from_stream` reconstruye el uso) y una `CancelFlag`: si el worker pierde el lease, la activa y el arnés mata el grupo de procesos; la corrida termina `Failed(Cancelled)` con el uso medido (ADR-0018).
+`RunRequest` lleva el tope de tiempo, un `spool_dir` opcional (el arnés deja `stream.jsonl` redactado; `ak_drivers::usage_from_stream` reconstruye el uso), una `CancelFlag` (si el worker pierde el lease, la activa y el arnés mata el sandbox; la corrida termina `Failed(Cancelled)` con el uso medido, ADR-0018), los `mounts` del sandbox y `on_spawn`, por donde el arnés avisa qué matar (`SandboxHandle`) apenas lanza.
+
+Dónde corre la CLI lo decide un `Launcher` (ADR-0019): `HostLauncher` (grupo de procesos del host) o `ak_supervisor::DockerLauncher` (contenedor por corrida). `finish` informa `oom_killed` → `Failed(OutOfMemory)`, motivo `oom`.
 
 Bridge: `Harness { ClaudeCodeCli, OwnLoop }` × `ProviderAdapter { Subscription, AnthropicApi, Bedrock, Vertex, Foundry, OpenAICompat, Local }`. La fábrica rechaza combinaciones inválidas (suscripción solo con la CLI y solo para el tenant interno).
 
@@ -355,15 +357,17 @@ Máximo 4.000 tokens; se construye en menos de 10 segundos.
 
 ```text
 vuelta: reap_expired → schedule_actionable → [tope diario] → checkout_for_roles(roles cargados − pausados)
-corrida: start_run → cwd AK_WORKSPACES_DIR/<run_id> (.home aislado) + spool AK_WORKSPACES_DIR/.spool/<run_id> (0700)
-         → heartbeat ttl/3 ∥ Profile::run (spawn_blocking, timeout del rol; el arnés escribe pgid y stream.jsonl)
+corrida: start_run → cwd AK_WORKSPACES_DIR/<run_id> (.home aislado) + spool AK_WORKSPACES_DIR/.spool/<run_id> (0700, input/ con prompt)
+         → heartbeat ttl/3 ∥ Profile::run (spawn_blocking, timeout del rol; launcher host o docker; on_spawn → runs.sandbox_*;
+           el arnés escribe stream.jsonl) → runs.driver_outcome
          → ledger_drafts → usage.json → append_run_once con reintentos (siempre) → [Pause → role.paused]
          → finish(JobOutcome) → verificar
 vuelta: recover → reap_expired → schedule_actionable → checkout_capped …
-recover (cada vuelta y al arrancar, solo spool_ref propio): nunca corridas vivas · grupo muerto confirmado (kill si vive)
+recover (cada vuelta y al arrancar, solo spool_ref propio): reconciliador de contenedores ak.owner sin corrida viva
+         · nunca corridas vivas · sandbox de runs (pgid o contenedor) muerto confirmado (kill/rm si vive) → sandbox_released_at
          → asiento = máx(usage.json, stream) por modelo (idempotente) → al arrancar, cerrar las propias como InfraFailure
 JobOutcome: Completed|MaxTurns → Completed · Timeout|Cancelled|Spawn|NotLoggedIn|UsageLimit|RateLimited → InfraFailure
-            · Api|Execution|CorruptOutput|MissingResult → Failed
+            · OutOfMemory|Api|Execution|CorruptOutput|MissingResult → Failed
 verificador: corrida fallida → falla · comando (issue > rol): sh -c en el cwd, exit 0 = pass · sin comando: solo Completed pasa
 ```
 
@@ -457,6 +461,8 @@ Desconocido → R2, nunca R0. La lista vive en `policies/risk.toml` y los casos 
 ### 10.4 Sandbox
 
 Un contenedor por corrida desde la imagen base (`infra/sandbox/`), con límites de CPU, memoria y pids, egress por allowlist y timeout. Un reconciliador limpia contenedores huérfanos.
+
+Implementación (E3-S1, ADR-0019): `AK_SANDBOX=docker` usa `ak_supervisor::DockerLauncher` (CLI `docker`): `ak-run-<run_id>` como `agent`, `--cap-drop ALL`, `no-new-privileges`, `--cpus`/`--memory` sin swap/`--pids-limit`, `--log-driver none`, solo `/workspace` (cwd) y `/ak` (prompt, solo lectura) montados; el spool y el `HOME` del worker quedan fuera. Red: `--network none` o una red `--internal` cuya única salida es el proxy tinyproxy con lista blanca (`infra/egress/`, `just sandbox-net`). Secretos por `-e NOMBRE` (sin valor en argv; visibles en `docker inspect` mientras vive el contenedor). Pendientes de producción en ADR-0019.
 
 ## 11. Layout del repositorio
 

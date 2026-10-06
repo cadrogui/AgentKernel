@@ -40,7 +40,8 @@ impl SandboxEnv {
         self.0.keys().map(String::as_str)
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+    /// Pares nombre-valor. Solo para armar el entorno del proceso; nunca para loguear.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.0.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
 

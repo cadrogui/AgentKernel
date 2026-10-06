@@ -20,21 +20,22 @@ use ak_domain::{
     RawRef, RunId, Subject, TenantId,
 };
 use ak_drivers::{
-    CancelFlag, ExecutionPort, FactoryConfig, FactoryError, FailureKind, HealthError,
-    LedgerContext, Profile, ProfileFactory, Role, RoleDirective, RunOutcome, RunRequest, RunResult,
-    RunUsage, SandboxEnv, ledger_drafts, usage_from_stream,
+    CancelFlag, ExecutionPort, FactoryConfig, FactoryError, FailureKind, HealthError, HostLauncher,
+    Launcher, LedgerContext, Mount, Profile, ProfileFactory, Role, RoleDirective, RunOutcome,
+    RunRequest, RunResult, RunUsage, SandboxEnv, SandboxHandle, ledger_drafts, usage_from_stream,
 };
 use ak_ledger::{EntryDraft, LedgerError, LedgerRepository, PriceTable, PriceVersion, price};
 use ak_scheduler::{
     Checkout, Heartbeat, JobOutcome, Lease, LeaseConfig, Metrics, Scheduler, SchedulerConfig,
     SchedulerError, WorkerId,
 };
-use ak_store::runs::RecoveryCandidate;
+use ak_store::runs::{RecoveryCandidate, SandboxRef};
 use ak_store::{PgPool, StoreError, events, issues, runs};
+use ak_supervisor::{CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerLauncher, Removal};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-pub use config::{ConfigError, WorkerConfig};
+pub use config::{ConfigError, SandboxMode, WorkerConfig};
 pub use spool::RunPaths;
 pub use verify::Verdict;
 
@@ -72,6 +73,8 @@ pub enum WorkerError {
     Workspace { path: String, message: String },
     #[error("la tarea del driver terminó mal: {0}")]
     Join(#[from] tokio::task::JoinError),
+    #[error("sandbox docker: {0}")]
+    Sandbox(#[from] ak_supervisor::DockerError),
 }
 
 /// Qué pasó con una corrida tomada por el worker.
@@ -107,8 +110,11 @@ pub struct TickReport {
 pub struct RecoveryReport {
     /// Corridas asentadas desde el spool.
     pub recorded: Vec<RunId>,
-    /// Corridas con un grupo de procesos vivo que se mató.
+    /// Corridas con un grupo de procesos vivo o un contenedor que se mató.
     pub killed: Vec<RunId>,
+    /// Contenedores propios (etiqueta `ak.owner`) sin corrida viva que el reconciliador
+    /// eliminó.
+    pub containers_removed: Vec<String>,
     /// Corridas propias abiertas que se cerraron como falla de infraestructura (arranque).
     pub closed: Vec<RunId>,
 }
@@ -127,8 +133,13 @@ pub struct Worker {
     cap_logged_since: Option<DateTime<Utc>>,
     driver: DriverFn,
     startup_recovery: RecoveryReport,
-    /// `<host>:<AK_WORKSPACES_DIR>`: dónde viven los spools de este worker (N3).
+    /// `<host>:<AK_WORKSPACES_DIR>`: dónde viven los spools de este worker (N3). También es la
+    /// etiqueta `ak.owner` de sus contenedores.
     spool_ref: String,
+    /// Para eliminar contenedores en la recuperación (en cualquier modo).
+    docker: DockerClient,
+    /// Solo en modo docker: el reconciliador lista los contenedores con su etiqueta.
+    docker_owner: Option<String>,
 }
 
 impl Worker {
@@ -153,12 +164,36 @@ impl Worker {
                 .unwrap_or_else(|_| config.workspaces_dir.clone())
                 .display()
         );
+        let docker = DockerClient::new(config.docker_bin.clone(), &config.docker_env);
+        let (launcher, docker_owner): (Arc<dyn Launcher>, Option<String>) = match &config.sandbox {
+            SandboxMode::Host => {
+                tracing::warn!(
+                    "AK_SANDBOX=host: la CLI corre con el uid del worker; el aislamiento es solo de HOME y entorno (ADR-0018)"
+                );
+                (Arc::new(HostLauncher), None)
+            }
+            SandboxMode::Docker(settings) => {
+                let launcher = DockerLauncher::new(docker.clone(), settings.clone(), &spool_ref);
+                let check = launcher.clone();
+                tokio::task::spawn_blocking(move || check.check()).await??;
+                (Arc::new(launcher), Some(spool_ref.clone()))
+            }
+        };
         let mut probe_env = config.agent_env.clone();
-        probe_env.set("HOME", probe_home.display().to_string());
+        match config.sandbox {
+            SandboxMode::Host => {
+                probe_env.set("HOME", probe_home.display().to_string());
+            }
+            // En el contenedor, `HOME` y `PATH` son los de la imagen.
+            SandboxMode::Docker(_) => {
+                probe_env.remove("PATH");
+            }
+        }
         let factory = ProfileFactory::new(FactoryConfig {
             tenant: config.tenant,
             internal_tenant: TenantId::INTERNAL,
             claude_bin: config.claude_bin.clone(),
+            launcher: Arc::clone(&launcher),
             probe_env,
             allowed_env: config.allowed_env.clone(),
         });
@@ -199,6 +234,8 @@ impl Worker {
             driver: run_profile,
             startup_recovery: RecoveryReport::default(),
             spool_ref,
+            docker,
+            docker_owner,
             config,
             pool,
         };
@@ -309,24 +346,22 @@ impl Worker {
         }
     }
 
-    /// Recuperación desde el spool (ADR-0018). Nunca toca una corrida viva (re-QA N1): solo
+    /// Recuperación (ADR-0018, ADR-0019). Nunca toca una corrida viva (re-QA N1): solo
     /// corridas terminadas, con lease vencido, o (al arrancar) abiertas de este mismo
-    /// `AK_WORKER_ID`, y siempre después de confirmar que su grupo de procesos está muerto
-    /// (si vive, se mata y se espera; también en corridas ya cerradas por el reaper, N2).
-    /// A una corrida sin asiento la asienta con el máximo campo a campo entre `usage.json` y
-    /// lo reconstruido de `stream.jsonl`. Al arrancar cierra las propias como falla de
-    /// infraestructura. `append_run_once` hace que todo sea idempotente.
+    /// `AK_WORKER_ID`. Primero el reconciliador elimina los contenedores propios (etiqueta
+    /// `ak.owner`) sin corrida viva. Después, para cada corrida muerta, confirma que su sandbox
+    /// (grupo de procesos o contenedor, leído de `runs`, nunca del spool) está muerto: si vive,
+    /// lo mata y espera (también en corridas ya cerradas por el reaper, N2). A una corrida sin
+    /// asiento la asienta con el máximo campo a campo entre `usage.json` y `stream.jsonl`. Al
+    /// arrancar cierra las propias como falla de infraestructura. Todo es idempotente.
     pub async fn recover(&mut self, startup: bool) -> Result<RecoveryReport, WorkerError> {
         let mut report = RecoveryReport::default();
+        self.reconcile_containers(startup, &mut report).await;
         let candidates = {
             let mut conn = self.pool.acquire().await?;
             runs::recovery_candidates(&mut conn, &self.spool_ref, RECOVERY_BATCH).await?
         };
         for c in candidates {
-            let paths = RunPaths::new(&self.config.workspaces_dir, c.run_id);
-            if !paths.spool.is_dir() {
-                continue;
-            }
             let own_orphan = startup
                 && !c.ended
                 && c.job_leased
@@ -335,18 +370,23 @@ impl Worker {
             if live {
                 continue;
             }
-            match spool::ensure_group_dead(&paths).await {
-                spool::GroupState::NotRunning => {}
-                spool::GroupState::Killed => {
-                    tracing::warn!(run_id = %c.run_id, "grupo de procesos huérfano de la corrida: muerto");
-                    report.killed.push(c.run_id);
+            if let Some(sandbox) = c.sandbox.as_ref().filter(|_| !c.sandbox_released) {
+                match self.ensure_sandbox_dead(sandbox).await {
+                    spool::GroupState::NotRunning => {}
+                    spool::GroupState::Killed => {
+                        tracing::warn!(run_id = %c.run_id, sandbox = ?sandbox, "sandbox huérfano de la corrida: muerto");
+                        report.killed.push(c.run_id);
+                    }
+                    spool::GroupState::StillAlive => {
+                        tracing::error!(run_id = %c.run_id, sandbox = ?sandbox, "el sandbox sigue vivo después de matarlo; se reintenta en la próxima vuelta");
+                        continue;
+                    }
                 }
-                spool::GroupState::StillAlive => {
-                    tracing::error!(run_id = %c.run_id, "el grupo de procesos sigue vivo después de matarlo; se reintenta en la próxima vuelta");
-                    continue;
-                }
+                let mut conn = self.pool.acquire().await?;
+                runs::release_sandbox(&mut conn, c.run_id).await?;
             }
-            if !c.has_ledger {
+            let paths = RunPaths::new(&self.config.workspaces_dir, c.run_id);
+            if !c.has_ledger && paths.spool.is_dir() {
                 let from_file = spool::read_usage(&paths);
                 let from_stream = spool::read_stream(&paths)
                     .map(|text| usage_from_stream(&text, &self.config.agent_env));
@@ -389,6 +429,94 @@ impl Worker {
             }
         }
         Ok(report)
+    }
+
+    /// Reconciliador (E3-S1): elimina los contenedores con la etiqueta `ak.owner` de este
+    /// worker cuya corrida no está viva (terminada, con lease vencido, propia al arrancar o
+    /// inexistente en la base). Solo en modo docker. Un error de Docker se registra y la vuelta
+    /// sigue.
+    async fn reconcile_containers(&self, startup: bool, report: &mut RecoveryReport) {
+        let Some(owner) = self.docker_owner.clone() else {
+            return;
+        };
+        let docker = self.docker.clone();
+        let owned = match tokio::task::spawn_blocking(move || docker.owned(&owner)).await {
+            Ok(Ok(owned)) => owned,
+            Ok(Err(err)) => {
+                tracing::error!(error = %err, "reconciliador: no se pudieron listar los contenedores");
+                return;
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "reconciliador: la tarea terminó mal");
+                return;
+            }
+        };
+        for container in owned {
+            let run_id = container
+                .run_id
+                .as_deref()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .map(RunId::from_uuid);
+            let live = match run_id {
+                // Sin `ak.run_id` es una sonda (`--rm`): se borra sola.
+                None => true,
+                Some(run_id) => {
+                    let liveness = match self.pool.acquire().await {
+                        Ok(mut conn) => runs::liveness(&mut conn, run_id).await,
+                        Err(err) => Err(err.into()),
+                    };
+                    match liveness {
+                        Ok(Some(l)) => {
+                            let own = startup
+                                && l.job_worker_id.as_deref() == Some(self.worker_id.as_str());
+                            !l.ended && l.job_leased && !l.lease_expired && !own
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            tracing::error!(error = %err, "reconciliador: no se pudo leer la corrida");
+                            true
+                        }
+                    }
+                }
+            };
+            if live {
+                continue;
+            }
+            let docker = self.docker.clone();
+            let name = container.name.clone();
+            match tokio::task::spawn_blocking(move || docker.remove(&name)).await {
+                Ok(Ok(Removal::Removed)) => {
+                    tracing::warn!(container = %container.name, "reconciliador: contenedor huérfano eliminado");
+                    report.containers_removed.push(container.name);
+                }
+                Ok(Ok(Removal::Absent)) => {}
+                Ok(Err(err)) => {
+                    tracing::error!(container = %container.name, error = %err, "reconciliador: no se pudo eliminar");
+                }
+                Err(err) => tracing::error!(error = %err, "reconciliador: la tarea terminó mal"),
+            }
+        }
+    }
+
+    /// Mata el sandbox de una corrida muerta y lo confirma. El contenedor se elimina aunque
+    /// el worker esté ahora en modo host.
+    async fn ensure_sandbox_dead(&self, sandbox: &SandboxRef) -> spool::GroupState {
+        match sandbox {
+            SandboxRef::Host { pgid } => spool::ensure_group_dead(*pgid).await,
+            SandboxRef::Docker { container } => {
+                let docker = self.docker.clone();
+                let name = container.clone();
+                match tokio::task::spawn_blocking(move || docker.remove(&name)).await {
+                    Ok(Ok(Removal::Removed)) => spool::GroupState::Killed,
+                    Ok(Ok(Removal::Absent)) => spool::GroupState::NotRunning,
+                    Ok(Err(err)) => {
+                        tracing::error!(container = %container, error = %err, "no se pudo eliminar el contenedor");
+                        spool::GroupState::StillAlive
+                    }
+                    Err(_) => spool::GroupState::StillAlive,
+                }
+            }
+        }
     }
 
     fn recovery_context(&self, c: &RecoveryCandidate) -> LedgerContext {
@@ -483,15 +611,26 @@ impl Worker {
         ));
         let mut driver_panicked = false;
         let mut result = match self.prepare_request(&role, &lease, &issue, &paths, cancel.clone()) {
-            Ok(request) => {
+            Ok(mut request) => {
+                // Qué matar llega apenas se lanza y va a `runs` (deuda R2): si el worker muere,
+                // la recuperación lo lee de la base.
+                let (spawned_tx, spawned_rx) = std::sync::mpsc::channel();
+                request.on_spawn = Some(spawned_tx);
+                let recorder =
+                    tokio::spawn(record_sandbox(self.pool.clone(), lease.run_id, spawned_rx));
                 let runner = Arc::clone(&role);
                 let driver = self.driver;
-                match tokio::task::spawn_blocking(move || driver(first_profile(&runner), &request))
-                    .await
-                {
+                let outcome =
+                    tokio::task::spawn_blocking(move || driver(first_profile(&runner), &request))
+                        .await;
+                // El pedido (y con él el aviso) se soltó al terminar el driver.
+                let sandbox = recorder.await.ok().flatten();
+                match outcome {
                     Ok(result) => {
-                        // El arnés mató el grupo al terminar: el pgid ya no se toca.
-                        spool::retire_pgid(&paths);
+                        // El arnés destruyó el sandbox al terminar: ya no se toca.
+                        if sandbox.is_some() {
+                            self.release_sandbox(lease.run_id).await;
+                        }
                         result
                     }
                     Err(err) => {
@@ -499,7 +638,12 @@ impl Worker {
                         // medido hasta ahí está en el spool.
                         driver_panicked = true;
                         tracing::error!(run_id = %lease.run_id, error = %err, "el hilo del driver terminó mal");
-                        spool::ensure_group_dead(&paths).await;
+                        if let Some(handle) = &sandbox
+                            && self.ensure_sandbox_dead(&sandbox_ref(handle)).await
+                                != spool::GroupState::StillAlive
+                        {
+                            self.release_sandbox(lease.run_id).await;
+                        }
                         let usage = spool::read_stream(&paths)
                             .map(|text| usage_from_stream(&text, &self.config.agent_env))
                             .unwrap_or_default();
@@ -532,15 +676,28 @@ impl Worker {
             self.apply_directive(directive, &lease, issue.correlation_id)
                 .await?;
         }
+        let driver_outcome = if driver_panicked {
+            "driver_panic".to_owned()
+        } else {
+            result.outcome.to_string()
+        };
+        match self.pool.acquire().await {
+            Ok(mut conn) => {
+                if let Err(err) =
+                    runs::set_driver_outcome(&mut conn, lease.run_id, &driver_outcome).await
+                {
+                    tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo guardar el resultado del driver");
+                }
+            }
+            Err(err) => {
+                tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo guardar el resultado del driver");
+            }
+        }
         let mut report = RunReport {
             run_id: lease.run_id,
             issue_id: lease.issue_id,
             role: lease.role.clone(),
-            outcome: if driver_panicked {
-                "driver_panic".to_owned()
-            } else {
-                result.outcome.to_string()
-            },
+            outcome: driver_outcome,
             job_outcome: None,
             issue_state: None,
             verdict: None,
@@ -593,7 +750,7 @@ impl Worker {
                 &result.outcome,
                 verify_command.as_deref(),
                 &cwd,
-                &self.run_env(&paths),
+                &self.host_env(&paths),
                 self.config.verify_timeout,
             )
             .await;
@@ -646,15 +803,28 @@ impl Worker {
         Ok(cmd)
     }
 
-    /// Entorno del agente para esta corrida: el `HOME` es el aislado de la corrida, nunca
-    /// el del usuario (las credenciales llegan por `AK_AGENT_ENV`).
-    fn run_env(&self, paths: &RunPaths) -> SandboxEnv {
+    /// Entorno en el host (agente en modo host y verificador): el `HOME` es el aislado de la
+    /// corrida, nunca el del usuario (las credenciales llegan por `AK_AGENT_ENV`).
+    fn host_env(&self, paths: &RunPaths) -> SandboxEnv {
         let mut env = self.config.agent_env.clone();
         env.set("HOME", paths.home.display().to_string());
         env
     }
 
-    /// Directorio de trabajo nuevo con `HOME` y spool propios.
+    async fn release_sandbox(&self, run_id: RunId) {
+        let released = match self.pool.acquire().await {
+            Ok(mut conn) => runs::release_sandbox(&mut conn, run_id).await,
+            Err(err) => Err(err.into()),
+        };
+        if let Err(err) = released {
+            // La recuperación lo vuelve a confirmar muerto en la próxima vuelta.
+            tracing::warn!(run_id = %run_id, error = %err, "no se pudo marcar el sandbox como liberado");
+        }
+    }
+
+    /// Directorio de trabajo nuevo con `HOME` y spool propios. En modo docker el `cwd` se
+    /// monta en `/workspace` y `input/` del spool, de solo lectura, en `/ak`; el resto del
+    /// spool y el `HOME` del worker quedan fuera del contenedor.
     fn prepare_request(
         &self,
         role: &Role,
@@ -669,25 +839,66 @@ impl Worker {
         };
         // `cwd` nuevo (falla si existe), `.home` y spool 0700 fuera del `cwd`.
         paths.create().map_err(|e| io(&paths.workdir, e))?;
-        let system_prompt_file = paths.spool.join("l0_l1.txt");
-        std::fs::write(&system_prompt_file, l0_prompt(role))
-            .map_err(|e| io(&system_prompt_file, e))?;
-        // Sin hooks todavía: RTK y el PEP llegan con el sandbox (E3).
-        let settings_file = paths.spool.join("settings.json");
-        std::fs::write(&settings_file, "{}\n").map_err(|e| io(&settings_file, e))?;
+        let prompt = paths.input.join("l0_l1.txt");
+        std::fs::write(&prompt, l0_prompt(role)).map_err(|e| io(&prompt, e))?;
+        // Sin hooks todavía: RTK (E3-S3) y el PEP llegan después.
+        let settings = paths.input.join("settings.json");
+        std::fs::write(&settings, "{}\n").map_err(|e| io(&settings, e))?;
+        let (cwd, input, env, mounts) = match &self.config.sandbox {
+            SandboxMode::Host => (
+                paths.workdir.clone(),
+                paths.input.clone(),
+                self.host_env(paths),
+                Vec::new(),
+            ),
+            SandboxMode::Docker(_) => {
+                // En Linux el usuario `agent` (uid 10001) del contenedor no es el del worker:
+                // el `cwd` tiene que ser escribible por él (AK_WORKSPACES_DIR no debería ser
+                // accesible para otros usuarios del host).
+                std::fs::set_permissions(
+                    &paths.workdir,
+                    std::os::unix::fs::PermissionsExt::from_mode(0o777),
+                )
+                .map_err(|e| io(&paths.workdir, e))?;
+                // `HOME` y `PATH` son los de la imagen.
+                let mut env = self.config.agent_env.clone();
+                env.remove("PATH");
+                env.remove("HOME");
+                let mounts = vec![
+                    Mount {
+                        host: paths.workdir.clone(),
+                        target: CONTAINER_WORKDIR.into(),
+                        read_only: false,
+                    },
+                    Mount {
+                        host: paths.input.clone(),
+                        target: CONTAINER_INPUT.into(),
+                        read_only: true,
+                    },
+                ];
+                (
+                    CONTAINER_WORKDIR.into(),
+                    CONTAINER_INPUT.into(),
+                    env,
+                    mounts,
+                )
+            }
+        };
         Ok(RunRequest {
             run_id: lease.run_id,
-            cwd: paths.workdir.clone(),
-            system_prompt_file,
+            cwd,
+            system_prompt_file: input.join("l0_l1.txt"),
             append_system_prompt_file: None,
-            settings_file,
+            settings_file: input.join("settings.json"),
             mcp_config: None,
             task: format!("{}\n\n{}", issue.title, issue.body),
             resume_session: None,
-            env: self.run_env(paths),
+            env,
             timeout: role.run_timeout.unwrap_or(self.config.default_run_timeout),
             cancel,
             spool_dir: Some(paths.spool.clone()),
+            mounts,
+            on_spawn: None,
         })
     }
 
@@ -776,6 +987,37 @@ impl Worker {
     }
 }
 
+/// Espera el aviso del arnés y guarda en `runs` qué matar de la corrida (deuda R2).
+async fn record_sandbox(
+    pool: PgPool,
+    run_id: RunId,
+    spawned: std::sync::mpsc::Receiver<SandboxHandle>,
+) -> Option<SandboxHandle> {
+    let handle = tokio::task::spawn_blocking(move || spawned.recv().ok())
+        .await
+        .ok()
+        .flatten()?;
+    let stored = match pool.acquire().await {
+        Ok(mut conn) => runs::set_sandbox(&mut conn, run_id, &sandbox_ref(&handle)).await,
+        Err(err) => Err(err.into()),
+    };
+    if let Err(err) = stored {
+        // Sin el registro, la recuperación de Docker sigue por la etiqueta del contenedor; en
+        // modo host el grupo quedaría sin dueño si además muere el worker.
+        tracing::error!(run_id = %run_id, error = %err, "no se pudo guardar el sandbox de la corrida");
+    }
+    Some(handle)
+}
+
+fn sandbox_ref(handle: &SandboxHandle) -> SandboxRef {
+    match handle {
+        SandboxHandle::ProcessGroup(pgid) => SandboxRef::Host { pgid: *pgid },
+        SandboxHandle::Container { name, .. } => SandboxRef::Docker {
+            container: name.clone(),
+        },
+    }
+}
+
 fn failed_result(message: String, usage: RunUsage) -> RunResult {
     RunResult {
         outcome: RunOutcome::Failed(FailureKind::Spawn { message }),
@@ -823,7 +1065,9 @@ pub fn job_outcome_for(outcome: &RunOutcome) -> JobOutcome {
             | FailureKind::NotLoggedIn { .. }
             | FailureKind::UsageLimit { .. }
             | FailureKind::RateLimited { .. } => JobOutcome::InfraFailure,
-            FailureKind::Api { .. }
+            // El agente excedió la memoria del sandbox: cuenta intento (no se reintenta gratis).
+            FailureKind::OutOfMemory { .. }
+            | FailureKind::Api { .. }
             | FailureKind::Execution { .. }
             | FailureKind::CorruptOutput { .. }
             | FailureKind::MissingResult { .. } => JobOutcome::Failed,

@@ -440,4 +440,31 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: se usó `SECURITY DEFINER` para restringir el CÓMO (validaciones, evento) y no el QUIÉN: concederla a la app le da a la app ese poder entero.
 - Regla: toda operación que otorga poder humano (crear credenciales, aprobar, cambiar límites) vive en un rol administrativo distinto, con su propia URL, que la app nunca tiene. Antes de conceder una función privilegiada a la app, preguntarse qué puede hacer un agente comprometido con ella.
 - Trigger: `GRANT EXECUTE … TO agentkernel_app` sobre una función que crea o eleva identidades o permisos.
+
+### L-080 · El reloj de macOS repite instantes entre tests en paralelo · 2026-10-06 · estado: ACTIVA
+- Síntoma: dos tests de Docker en paralelo fallaban a veces: uno con `docker run` "Conflict. The container name ... is already in use" y el otro muerto con 137, porque el `finish` del primero eliminó el contenedor del segundo por nombre.
+- Causa raíz: los ids de prueba salían de `SystemTime::now().as_nanos()`; en macOS el reloj tiene resolución de microsegundos y dos hilos leyeron el mismo valor. Además `finish` borraba por nombre sin verificar de quién era el contenedor.
+- Regla: los ids únicos de tests combinan reloj y un contador atómico (o un generador de UUID). Toda operación destructiva por nombre sobre un recurso compartido (contenedor, red) verifica primero la etiqueta de dueño (`ak.owner`).
+- Trigger: un nombre o id derivado solo de la hora; un `docker rm`/`kill` por nombre.
+- Aplicaciones: 1
+
+### L-081 · Un test que lanza procesos y contenedores tiene que limpiarlos aunque falle · 2026-10-06 · estado: ACTIVA
+- Síntoma: al fallar un `assert!` del test de 5 workers, los `ak-worker` lanzados siguieron vivos reteniendo la base de `#[sqlx::test]` ("is being accessed by other users") y dejando contenedores colgados que rompían la corrida siguiente.
+- Causa raíz: el `kill` de los hijos estaba al final del cuerpo del test; un pánico antes lo salteaba.
+- Regla: procesos hijos y contenedores de un test van en guardas con `Drop` (matar y esperar; `docker rm -f` por etiqueta propia) creadas apenas se lanzan.
+- Trigger: `Command::spawn` o `docker run` dentro de un test.
+- Aplicaciones: 1
+
+### L-082 · `--until-idle` con varios workers arrancando a la vez no reparte el trabajo · 2026-10-06 · estado: ACTIVA
+- Síntoma: con 5 issues y 5 `ak-worker --until-idle` lanzados juntos, uno terminaba sin tomar nada ("sin trabajo") y solo había 4 corridas.
+- Causa raíz: un worker hizo su vuelta mientras otro estaba creando los jobs (`schedule_actionable` en otra transacción): no vio ninguno y `--until-idle` lo dio por ocioso.
+- Regla: en tests con varios workers, lanzarlos de a uno y esperar a que cada uno tome su corrida; no usar `--until-idle` como "reparto" entre procesos. Si hace falta en producción, el worker de larga vida (`run_forever`) lo resuelve en la vuelta siguiente.
+- Trigger: varios procesos `--until-idle` contra la misma cola.
+- Aplicaciones: 1
+
+### L-083 · El scratchpad es compartido entre sesiones en paralelo · 2026-10-06 · estado: ACTIVA
+- Síntoma: el `env.sh` que fijaba mi Postgres (puerto 5447) y el `cd` a mi worktree apareció reescrito por otro agente (puerto 5461, otro worktree) a mitad de la validación; un `just test-sandbox` corrió en el worktree ajeno.
+- Causa raíz: todos los agentes del coordinador escriben en el mismo directorio de scratchpad y usaron nombres genéricos (`env.sh`, `run.sh`, `test.log`).
+- Regla: los archivos propios del scratchpad llevan prefijo de historia y worktree (`e3s1-a39a-run.sh`); los scripts que fijan entorno hacen `cd` con `|| exit 1` y se verifican antes de cada corrida de validación final. Nunca leer ni reutilizar archivos del scratchpad que no se escribieron en esta sesión.
+- Trigger: crear un archivo en el scratchpad con un nombre corto o genérico mientras otros agentes trabajan en paralelo.
 - Aplicaciones: 1
