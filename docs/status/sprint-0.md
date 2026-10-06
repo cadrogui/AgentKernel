@@ -191,3 +191,8 @@ Ordenadas por urgencia. "P" = pregunta que necesita decisión humana; "R" = ries
 ### 2026-10-06 (QA de store/scheduler)
 - QA devolvió E1-S1/E2-S3/E2-S5. Los criterios pasan en la letra, pero hay dos defectos altos: (1) el rol de la app se aplica con SET ROLE sobre una sesión del dueño, así que se pueden reescribir `events` y crear huecos en `seq`; (2) `wakes_idle_total` no puede subir nunca (cuenta un caso imposible), y verifying→queued no tiene tope. Además, medios: falta el índice único de jobs activos por issue, falta el test de la rama `queued` y se pierden eventos que llegan durante un lease. Devuelto al coder.
 - El selftest de lint-arch estaba en rojo en main desde el merge de E0-S3 (esperaba un número de línea fijo). Lo corrigió el coordinador (48b438f, L-044).
+
+### 2026-10-06 (ledger/drivers entregado)
+- El coder entregó E5-S1, E4-S1, E4-S2 y E4-S5 (rama `worktree-agent-a4cdc91c5ec34efbc`). Está en QA. No se invocó el modelo real; todo se probó con el `claude` falso.
+- Pendientes de integración: las dos ramas del esqueleto crean una migración con el mismo timestamp `20261006120000` (sqlx usa el timestamp como versión); al mergear se renombra la de ledger. Falta además la FK `ledger_entries.run_id → runs.id`, que entra en una migración posterior.
+- **D3 (revisión humana, invariante 7):** `policies/prices.toml` entra como BORRADOR, con los precios oficiales consultados el 2026-10-06. Lo revisa el usuario.
