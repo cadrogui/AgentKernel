@@ -56,6 +56,8 @@ _demo sandbox:
     key="$(AK_ADMIN_DATABASE_URL="{{admin_url}}" "$bin/akctl" key create --owner demo \
         --scopes read,operate --label "just demo")"
     prefix="${key:3:16}"
+    # Server y worker comparten el object store de trazas (E3-S5).
+    export AK_TRACES_DIR="$workspaces/.traces"
     env -u AK_ADMIN_DATABASE_URL AK_HTTP_ADDR="127.0.0.1:$port" RUST_LOG="${RUST_LOG:-warn}" \
         "$bin/ak-server" serve & server=$!
     cleanup() {
@@ -76,11 +78,14 @@ _demo sandbox:
         --verify-cmd "test -d ."
     # Nunca la CLI real: el binario es el falso de los tests (en docker, dentro de la imagen de
     # test y sin red) y el escenario va por AK_AGENT_ENV.
+    # En docker, el falso corre un bash por el hook de RTK de --settings (E3-S3).
     if [[ "{{sandbox}}" == docker ]]; then
         export AK_SANDBOX=docker AK_SANDBOX_IMAGE=ak-sandbox-test:dev AK_SANDBOX_NETWORK=none
         export AK_CLAUDE_BIN=/opt/fake-claude/fake-claude
+        scenario=rtk_bash
     else
         export AK_CLAUDE_BIN="$PWD/crates/drivers/tests/fixtures/fake-claude"
+        scenario=success
     fi
     AK_ROLES_DIR="$PWD/crates/ak-worker/tests/fixtures/roles" \
     AK_WORKSPACES_DIR="$workspaces" \
@@ -88,10 +93,18 @@ _demo sandbox:
     AK_PRICE_VERSION="$(git log -1 --format=%h -- policies/prices.toml 2>/dev/null || echo sin-git)" \
     AK_MAX_RUNS_PER_DAY="${AK_DEMO_MAX_RUNS:-20}" \
     AK_AGENT_ENV=FAKE_CLAUDE_SCENARIO \
-    FAKE_CLAUDE_SCENARIO=success \
+    FAKE_CLAUDE_SCENARIO="$scenario" \
     RUST_LOG="${RUST_LOG:-warn}" \
         env -u AK_ADMIN_DATABASE_URL "$bin/ak-worker" --until-idle
     AK_API_URL="$api_url" AK_API_KEY="$key" "$bin/akctl" status
+    # Traza y ahorro de RTK de la última corrida, por la API (E3-S5, E3-S3).
+    auth="Authorization: Bearer $key"
+    run="$(curl -fsS -H "$auth" "$api_url/v1/runs?limit=1" \
+        | python3 -c 'import json, sys; print(json.load(sys.stdin)["items"][0]["id"])')"
+    lines="$(curl -fsS -H "$auth" "$api_url/v1/runs/$run/trace" | wc -l | tr -d ' ')"
+    saved="$(curl -fsS -H "$auth" "$api_url/v1/ledger?run_id=$run" \
+        | python3 -c 'import json, sys; print(sum(e["rtk_bytes_saved"] or 0 for e in json.load(sys.stdin)["items"]))')"
+    echo "traza de la corrida $run: $lines líneas (GET /v1/runs/$run/trace); RTK ahorró ~$saved bytes"
 
 # Levanta el Postgres 16 de desarrollo, espera a que esté sano y crea el usuario de la aplicación
 db-up:

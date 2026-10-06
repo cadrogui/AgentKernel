@@ -57,6 +57,7 @@ impl Env {
         let router = ak_api::router(ApiState {
             pool: app,
             roles: Arc::from(Vec::new()),
+            traces: None,
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -225,6 +226,7 @@ async fn leased_with_run(pool: &PgPool, tenant: TenantId, title: &str) -> (Issue
                 output_tokens: 50,
                 provider_cost_micros: None,
             },
+            rtk_bytes_saved: None,
         },
     );
     LedgerRepository::new(pool.clone())

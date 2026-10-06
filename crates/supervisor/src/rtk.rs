@@ -43,7 +43,7 @@ rc=$?
 if command -v rtk >/dev/null 2>&1; then
     esc() {
         tr -d '\000-\010\013-\037' | tr '\t' ' ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' |
-            while IFS= read -r line || [ -n "$line" ]; do printf '%s\\n' "$line"; done
+            { sep=''; while IFS= read -r line || [ -n "$line" ]; do printf '%s%s' "$sep" "$line"; sep='\n'; done; }
     }
     raw="$(rtk gain --format json 2>/dev/null | esc)"
     history="$(rtk gain --history 2>/dev/null | esc)"

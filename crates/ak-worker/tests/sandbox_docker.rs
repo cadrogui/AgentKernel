@@ -128,6 +128,99 @@ async fn docker_mode_runs_verifies_and_closes_without_leftovers(pool: PgPool) {
     assert!(docker().owned(&owner_of(&s)).unwrap().is_empty());
 }
 
+/// Corrida `rtk_bash` en docker con `FAKE_BASH_COMMAND`: devuelve el reporte, el registro del
+/// falso y la traza guardada.
+async fn rtk_run(pool: &PgPool, command: &str) -> (ak_worker::RunReport, String, String, u64) {
+    let (s, mut config) = docker_config("rtk_bash", "256m");
+    config.agent_env.set("FAKE_BASH_COMMAND", command);
+    config.allowed_env.push("FAKE_BASH_COMMAND".into());
+    new_issue(pool, "Bash por RTK", None, 3).await;
+    let mut w = worker(pool, config.clone()).await;
+    let report = w.tick().await.unwrap().runs[0].clone();
+    assert_eq!(report.outcome, "completed", "{report:?}");
+    let metric = w.scheduler().metrics().rtk_bytes_saved_total.get();
+    let ran = std::fs::read_to_string(
+        s.workspaces
+            .path()
+            .join(report.run_id.to_string())
+            .join(".record/bash_ran"),
+    )
+    .unwrap();
+    let store = ak_store::objects::FsObjectStore::open(&config.traces_dir).unwrap();
+    let key = ak_store::objects::ObjectKey::parse(report.trace_ref.as_deref().unwrap()).unwrap();
+    let trace = String::from_utf8(
+        ak_store::objects::ObjectStore::get(&store, &key)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    // El hook vino por los settings explícitos, en /ak (solo lectura).
+    let input = ak_worker::RunPaths::new(s.workspaces.path(), report.run_id).input;
+    let settings = std::fs::read_to_string(input.join("settings.json")).unwrap();
+    assert!(
+        settings.contains("/bin/bash '/ak/rtk-hook.sh'"),
+        "{settings}"
+    );
+    assert!(input.join("rtk-hook.sh").is_file());
+    (report, ran, trace, metric)
+}
+
+/// E3-S3 con el RTK real de la imagen: el comando del agente pasa por el hook de `--settings`,
+/// se reescribe (`git status` → `rtk git status`), la salida llega comprimida, `rtk gain` queda
+/// en la traza y su ahorro en `ledger_entries.rtk_bytes_saved`. El `claude` falso emula el
+/// ciclo PreToolUse (ADR-0029: qué no emula).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn bash_goes_through_rtk_and_its_savings_reach_the_ledger(pool: PgPool) {
+    let (report, ran, trace, metric) =
+        rtk_run(&pool, "git init -q . && git status && ls -la /usr/bin").await;
+    assert!(ran.contains("rtk git status"), "{ran}");
+    assert!(ran.contains("rtk ls -la /usr/bin"), "{ran}");
+    let lines: Vec<serde_json::Value> = trace
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let gain = lines
+        .iter()
+        .find(|v| v["type"] == "ak_rtk_gain")
+        .expect("línea ak_rtk_gain en la traza");
+    let history = gain["history"].as_str().unwrap();
+    assert!(history.contains("rtk git status"), "{history}");
+    // La salida de `ls -la /usr/bin` llegó comprimida: menos bytes que la cruda.
+    let tool = lines
+        .iter()
+        .find(|v| v.get("ak_fake_output_bytes").is_some())
+        .unwrap();
+    let raw: u64 = std::process::Command::new("docker")
+        .args(["run", "--rm", "--entrypoint", "bash", &image(), "-c"])
+        .arg("ls -la /usr/bin | wc -c")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().parse().unwrap())
+        .unwrap();
+    let got = tool["ak_fake_output_bytes"].as_u64().unwrap();
+    assert!(got < raw, "salida sin comprimir: {got} >= {raw}");
+    let saved: Option<i64> = sqlx::query_scalar(
+        "SELECT sum(rtk_bytes_saved)::bigint FROM ledger_entries WHERE run_id = $1",
+    )
+    .bind(report.run_id.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(saved.unwrap_or(0) > 0, "{saved:?}");
+    assert_eq!(metric, u64::try_from(saved.unwrap()).unwrap());
+}
+
+/// E3-S3: con bash 5 y el grep de la imagen, el hook rechaza `HOME=` y `RTK_*` en el comando.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn the_hook_in_the_container_refuses_filter_overrides(pool: PgPool) {
+    for command in ["HOME=/tmp terraform plan", "RTK_NO_TOML=1 terraform plan"] {
+        let (_, ran, trace, _) = rtk_run(&pool, command).await;
+        assert_eq!(ran.trim(), "(denegado por el hook)", "{command}");
+        assert!(trace.contains("AgentKernel: el comando no puede tocar HOME"));
+    }
+}
+
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 #[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
 async fn oom_run_ends_failed_with_reason_oom(pool: PgPool) {

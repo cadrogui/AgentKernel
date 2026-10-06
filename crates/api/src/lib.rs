@@ -33,6 +33,9 @@ pub struct ApiState {
     pub pool: PgPool,
     /// Roles de `AK_ROLES_DIR`, leídos al arrancar.
     pub roles: Arc<[dto::Role]>,
+    /// Object store de trazas (`AK_TRACES_DIR`, E3-S5). `None`: `GET /v1/runs/{id}/trace`
+    /// responde 501.
+    pub traces: Option<Arc<dyn ak_store::objects::ObjectStore>>,
 }
 
 #[derive(OpenApi)]
@@ -52,6 +55,7 @@ pub struct ApiState {
         handlers::reopen_issue,
         handlers::list_runs,
         handlers::get_run,
+        handlers::get_run_trace,
         handlers::list_ledger,
         handlers::list_events,
         handlers::get_event,
@@ -105,6 +109,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/issues/{id}/reopen", post(handlers::reopen_issue))
         .route("/runs", get(handlers::list_runs))
         .route("/runs/{id}", get(handlers::get_run))
+        .route("/runs/{id}/trace", get(handlers::get_run_trace))
         .route("/ledger", get(handlers::list_ledger))
         .route("/events", get(handlers::list_events))
         .route("/events/{id}", get(handlers::get_event))

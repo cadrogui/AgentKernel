@@ -729,7 +729,15 @@ impl Worker {
                 .await,
         };
         match ledger {
-            Ok(_) => report.ledger_entries = drafts.len(),
+            Ok(_) => {
+                report.ledger_entries = drafts.len();
+                if let Some(gain) = result.usage.rtk {
+                    self.scheduler
+                        .metrics()
+                        .rtk_bytes_saved_total
+                        .inc_by(gain.bytes_saved());
+                }
+            }
             Err(err) => {
                 report.ledger_pending = true;
                 tracing::error!(

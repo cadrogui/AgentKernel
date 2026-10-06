@@ -6,7 +6,7 @@ Versiones fijadas en `infra/versions.toml`. Las tres se usan como CLIs externos;
 
 - Qué hace: intercepta comandos de shell del agente (hook PreToolUse) y comprime la salida antes de que llegue al contexto. Comandos nativos para git, tests, kubectl, AWS, Docker; más de 60 filtros TOML (incluidos Terraform y Helm).
 - Qué resuelve: la salida de Bash, que se acumula en el historial y se relee en cada turno. No toca prefijo, wakes ociosos ni ruteo.
-- Cómo se usa aquí: instalado en la imagen del sandbox (ADR-0015) con `rtk init -g --hook-only --auto-patch --trust-filters` para el usuario `agent`: hook en `~/.claude/settings.json`, sin `RTK.md`. El arnés ignora esos settings (`--setting-sources ""`) y pasa el hook por settings explícitos (E3-S3); `rtk gain` al ledger.
+- Cómo se usa aquí: instalado en la imagen del sandbox (ADR-0015) con `rtk init -g --hook-only --auto-patch --trust-filters` para el usuario `agent`: hook en `~/.claude/settings.json`, sin `RTK.md`. El arnés ignora esos settings (`--setting-sources ""`) y pasa el hook por settings explícitos (E3-S3, ADR-0029): `/ak/rtk-hook.sh` (de `infra/sandbox/rtk/ak-rtk-hook.sh`), que rechaza `HOME=`, `XDG_*`, `RTK_*` y `env -i` y delega en `rtk hook claude`. `rtk gain --format json` (tokens estimados como caracteres/4, en `summary.total_*`) lo emite el epílogo del contenedor al terminar la CLI y va a `ledger_entries.rtk_bytes_saved` (× 4).
 - Cuidados:
   - Solo actúa sobre Bash. Read, Grep y Glob lo esquivan. Para roles que exploran, la exploración va por Bash.
   - `cat` se reescribe a `rtk read`, que por defecto entrega el contenido completo.

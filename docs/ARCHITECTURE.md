@@ -271,7 +271,7 @@ Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fas
 | `key_results` | id, objective_id, metric, target, current, source (verifier / prometheus / forge), updated_at |
 | `jobs` | id, tenant_id, issue_id, role, state, priority, lease_until, worker_id, attempts, max_attempts, not_before, coalesce_key, trigger (`event` \| `requeued`), trigger_seq, requeue_reason, handled_seq_before. A lo sumo un job activo (`queued` o `leased`) por issue (índice único parcial) |
 | `runs` | id, tenant_id, job_id, issue_id, role, worker_id, profile (harness, provider, model), state, session_ref, l0_hash, handoff jsonb, trace_ref, issue_state_at_start, progressed, started_at, ended_at, outcome, spool_ref, driver_outcome (motivo fino: `completed`, `oom`, `timeout`...), sandbox (`host`/`docker`), sandbox_pgid, sandbox_container, sandbox_released_at (ADR-0019: qué matar de la corrida vive acá, no en el spool) |
-| `ledger_entries` | id, tenant_id, run_id (FK a `runs`), role, profile, provider, model, input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens, weighted_tokens, cost_micros, price_version, recorded_at. La aplicación solo tiene SELECT e INSERT |
+| `ledger_entries` | id, tenant_id, run_id (FK a `runs`), role, profile, provider, model, input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens, weighted_tokens, cost_micros, price_version, rtk_bytes_saved (E3-S3, ADR-0029: solo en el primer asiento de la corrida; bytes ≈ tokens de RTK × 4), recorded_at. La aplicación solo tiene SELECT e INSERT |
 | `budgets` | scope_kind (tenant/objective/role/procedure), scope_id, period, limit_weighted, limit_cost_micros, soft_pct, hard_pct |
 | `approvals` | id, run_id, action_class, artifact_hash, summary jsonb, state, requested_at, decided_by, decided_at, expires_at, channel_ref |
 | `api_keys` | id, tenant_id, prefix (16 hex, público, único), secret_sha256 (nunca el secreto), owner (humano dueño), label, scopes (`read`/`operate`/`approve`), created_at, revoked_at, revoked_by. La aplicación solo tiene SELECT; crear y revocar van por `create_api_key`/`revoke_api_key` (SECURITY DEFINER, eventos `api_key.created`/`api_key.revoked`), ejecutables solo por el rol administrativo `agentkernel_admin`, que no tiene ningún otro privilegio (ADR-0024); un trigger exige nacer vigente y que lo único que cambie sea la revocación, sin vuelta atrás (ADR-0021) |
@@ -431,7 +431,7 @@ Failover solo entre wakes: el cache no viaja entre proveedores.
 
 ### 9.4 Herramientas externas
 
-- RTK en el sandbox, con hook PreToolUse y filtros propios (Terraform).
+- RTK en el sandbox, con hook PreToolUse y filtros propios (Terraform). Implementado (E3-S3, ADR-0029): el hook va por el `--settings` explícito de cada corrida desde `/ak` (solo lectura), con una guarda que rechaza `HOME=`, `XDG_*`, `RTK_*` y `env -i` en el comando y falla cerrado sin RTK; un epílogo del contenedor emite `rtk gain` al terminar (línea `ak_rtk_gain` del stream) y el worker lo asienta en `ledger_entries.rtk_bytes_saved` y en `rtk_bytes_saved_total`. Solo en `AK_SANDBOX=docker`. La seguridad R3 no depende de RTK.
 - Graphify como CLI, solo para roles que navegan código, con presupuesto por consulta.
 - Limceron como destino de cristalización; `ask()` apunta al gateway.
 
@@ -505,7 +505,7 @@ Implementación (E3-S1, ADR-0019): `AK_SANDBOX=docker` usa `ak_supervisor::Docke
 - `tracing` + OpenTelemetry con `correlation_id` de punta a punta: evento → job → run → asientos → aprobación. Todo vive en `ak-telemetry` (ADR-0017): logs JSON a stdout, OTLP/HTTP solo si `OTEL_EXPORTER_OTLP_ENDPOINT` está definido, header `x-correlation-id` (se acepta o se genera un UUIDv7 y se devuelve). Cada span de etapa (`ingress`, `rules`, `scheduler`, …) lleva el campo `correlation_id`.
 - Los secretos se registran solo envueltos en `ak_telemetry::Secret`, que imprime `[REDACTED]` en logs y atributos de trazas (invariante 5).
 - Métricas Prometheus en `GET /metrics` de `ak-server`, registradas desde el arranque: `weighted_tokens_per_delivered_issue`, `cache_hit_ratio{role}`, `wakes_idle_total` (debe ser 0), `rtk_bytes_saved_total`, `approvals_pending_age_seconds`, `crystallization_rate`, `breaker_trips_total`, `runs_without_progress{role}`, `pending_events_reentries_total`. Las familias con `role` arrancan con la serie `role="none"`.
-- Trazas completas en object store con retención y redacción.
+- Trazas completas en object store con retención y redacción (E3-S5, ADR-0028): puerto `ak_store::objects::ObjectStore` (semántica S3/R2) con `FsObjectStore` en `AK_TRACES_DIR`; clave `traces/<tenant>/<día>/<run_id>.jsonl` en `runs.trace_ref`; el arnés redacta y recorta cada línea antes de escribir el spool (topes por línea y total, marcadores `ak_truncated` con el tamaño original); retención `AK_TRACE_RETENTION_DAYS`; lectura por `GET /v1/runs/{id}/trace` (410 si venció).
 
 ## 13. Estrategia de pruebas
 

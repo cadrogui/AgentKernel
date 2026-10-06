@@ -526,3 +526,31 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un campo booleano o enum de "confianza", "propio" o "verificado" que viaje junto a datos externos.
 - Aplicaciones: 1
 
+
+### L-170 · Un comando rechazado por la guarda del worktree no aplica nada, aunque parezca un detalle · 2026-10-06 · estado: ACTIVA
+- Síntoma: dos ediciones con `python3 - <<'EOF'` encadenadas con `grep`/`cargo` fueron rechazadas por la guarda ("too complex"); seguí como si se hubieran aplicado y perdí dos vueltas de tests con un fallo que no correspondía al código que creía tener.
+- Causa raíz: el rechazo devuelve error sin salida de la edición, y lo leí como un fallo del comando que venía después.
+- Regla: una edición mecánica va sola en su comando (sin `&&` ni pipes adicionales); si la guarda rechaza, repetirla sola o con Edit antes de seguir. Después de un rechazo, no asumir ningún efecto del comando.
+- Trigger: un resultado "Refusing to run it" en un comando que incluía una edición.
+- Aplicaciones: 1
+
+### L-171 · Parsear JSON con `sed` codicioso depende del orden de las claves · 2026-10-06 · estado: ACTIVA
+- Síntoma: el `claude` falso no encontró el hook en un `settings.json` compacto: `"command": *"\(.*\)"` capturó también `","type":"command`.
+- Causa raíz: `serde_json` ordena las claves (`command` < `type`) salvo con `preserve_order`, que el workspace activa por utoipa: el orden cambia según el build y el `.*` codicioso se come el resto de la línea.
+- Regla: en shell sin `jq`, extraer valores JSON con clases negadas (`"\([^"]*\)"`) y nunca suponer el orden de las claves ni el formato (compacto o indentado). Probar el script con las dos formas.
+- Trigger: `sed`/`grep -o` sobre JSON en un script del sandbox o del falso.
+- Aplicaciones: 1
+
+### L-172 · Un `while read` que escapa a JSON agrega un `\n` final que cambia el valor · 2026-10-06 · estado: ACTIVA
+- Síntoma: el comando `git status` llegó al hook como `git status\n`; RTK no lo reescribió igual y el test esperaba otra cosa.
+- Causa raíz: el escape línea por línea imprimía `\n` después de cada línea, también de la última.
+- Regla: al unir líneas con un separador, emitirlo antes de cada línea salvo la primera (`sep=''; ...; sep='\n'`). Probar el escape con un valor de una sola línea y comparar por igualdad, no por `contains`.
+- Trigger: escapar texto a JSON en bash (sin `jq`) dentro de la imagen o del falso.
+- Aplicaciones: 1
+
+### L-173 · Lo que hay que medir dentro del contenedor después de la CLI no se puede pedir con `docker exec` · 2026-10-06 · estado: ACTIVA
+- Síntoma: para `rtk gain` al final de la corrida, `docker exec` no sirve: la CLI es el proceso del contenedor y al salir el contenedor se detiene.
+- Causa raíz: el ciclo de vida del contenedor es el del proceso principal (`--init` + CLI).
+- Regla: lo que se mide al terminar va en un epílogo del propio contenedor (`bash -c '"$@"; rc=$?; ...; exit $rc'`) que escribe una línea JSON válida en stdout, se parsea sin volver corrupta la corrida y conserva el código de salida. Las sondas (`--rm`) no llevan epílogo.
+- Trigger: necesitar datos del sandbox (métricas, archivos) después de que terminó la CLI.
+- Aplicaciones: 1 (E3-S3: `ak_supervisor::rtk::EPILOGUE`)

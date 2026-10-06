@@ -40,6 +40,8 @@ pub fn test_allowed_env() -> Vec<String> {
         "FAKE_CLAUDE_SCENARIO",
         "FAKE_CLAUDE_RECORD",
         "FAKE_CLAUDE_AUTH",
+        "FAKE_BASH_COMMAND",
+        "FAKE_HUGE_BYTES",
         "AK_TEST_SECRET",
     ]
     .iter()

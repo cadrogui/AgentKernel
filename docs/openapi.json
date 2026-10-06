@@ -1051,6 +1051,106 @@
         ]
       }
     },
+    "/v1/runs/{id}/trace": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "description": "Traza completa de la corrida (E3-S5, ADR-0028): el stream-json de la CLI (turnos, tool calls y salidas), una línea JSON por evento, redactado y con tope de tamaño (marcadores `ak_truncated` con el tamaño original). 404 si la corrida no existe o no tiene traza; 410 si la borró la retención; 501 si el server no tiene `AK_TRACES_DIR`.",
+        "operationId": "get_run_trace",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Id de la corrida",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "read"
+            ]
+          }
+        ]
+      }
+    },
     "/v1/stats": {
       "get": {
         "tags": [
@@ -1551,6 +1651,15 @@
           },
           "price_version": {
             "type": "string"
+          },
+          "rtk_bytes_saved": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bytes de salida de bash que RTK ahorró en la corrida (E3-S3). Solo en el primer\nasiento de la corrida; `null` en el resto o si el sandbox no lo informó.",
+            "minimum": 0
           },
           "recorded_at": {
             "type": "string",

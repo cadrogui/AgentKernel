@@ -313,6 +313,9 @@ pub struct LedgerEntryDto {
     pub cost_micros: Option<u64>,
     pub unpriced: bool,
     pub price_version: String,
+    /// Bytes de salida de bash que RTK ahorró en la corrida (E3-S3). Solo en el primer
+    /// asiento de la corrida; `null` en el resto o si el sandbox no lo informó.
+    pub rtk_bytes_saved: Option<u64>,
     pub recorded_at: DateTime<Utc>,
 }
 
@@ -339,6 +342,7 @@ impl From<LedgerEntry> for LedgerEntryDto {
             cost_micros: e.cost_micros,
             unpriced: e.unpriced,
             price_version: e.price_version,
+            rtk_bytes_saved: e.rtk_bytes_saved,
             recorded_at: e.recorded_at,
         }
     }

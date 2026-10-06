@@ -320,6 +320,57 @@ async fn without_events_the_worker_creates_no_runs(pool: PgPool) {
     assert_eq!(w.scheduler().metrics().wakes_idle_total.get(), 0);
 }
 
+/// E3-S5: al terminar la corrida, la traza (stream redactado) queda en el object store y su
+/// clave en `runs.trace_ref`. El escenario filtra el secreto en ids y modelo: no llega a la
+/// traza guardada. En modo host los settings no llevan hooks (RTK solo en docker).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn trace_is_stored_redacted_and_referenced_from_the_run(pool: PgPool) {
+    use ak_store::objects::{FsObjectStore, ObjectKey, ObjectStore};
+    const SECRET: &str = "sk-test-SECRETO-de-traza-0123456789";
+    let mut s = setup("leaky_ids", None);
+    s.config.agent_env.set("AK_TEST_SECRET", SECRET);
+    s.config.allowed_env.push("AK_TEST_SECRET".into());
+    new_issue(&pool, "Con traza", None, 3).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+
+    let report = w.tick().await.unwrap().runs[0].clone();
+
+    let trace_ref = report.trace_ref.clone().expect("trace_ref");
+    let stored: Option<String> = sqlx::query_scalar("SELECT trace_ref FROM runs WHERE id = $1")
+        .bind(report.run_id.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stored.as_deref(), Some(trace_ref.as_str()));
+    assert!(trace_ref.starts_with("traces/"), "{trace_ref}");
+    assert!(trace_ref.ends_with(&format!("{}.jsonl", report.run_id)));
+    let store = FsObjectStore::open(&s.config.traces_dir).unwrap();
+    let bytes = store
+        .get(&ObjectKey::parse(&trace_ref).unwrap())
+        .unwrap()
+        .expect("traza en el object store");
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.contains("\"type\":\"result\""), "{text}");
+    assert!(!text.contains(SECRET), "{text}");
+    assert!(text.contains("***"));
+    let settings = std::fs::read_to_string(
+        ak_worker::RunPaths::new(s.workspaces.path(), report.run_id)
+            .input
+            .join("settings.json"),
+    )
+    .unwrap();
+    assert_eq!(settings.trim(), "{}");
+    // Sin `rtk gain` (modo host): el asiento no lleva ahorro.
+    let saved: Option<i64> = sqlx::query_scalar(
+        "SELECT sum(rtk_bytes_saved)::bigint FROM ledger_entries WHERE run_id = $1",
+    )
+    .bind(report.run_id.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(saved, None);
+}
+
 /// ADR-0024: el worker nunca recibe la URL administrativa (crear keys es poder humano).
 #[test]
 fn worker_binary_refuses_the_admin_url_in_its_environment() {

@@ -37,7 +37,7 @@ Fuente: `claude --help`, `claude auth --help`, `claude auth status --help` y, pa
 |---|---|---|
 | `-p`, `--output-format stream-json`, `--verbose` | en `--help` | |
 | `--setting-sources <sources>` | en `--help` | Lista separada por comas de `user, project, local`. El parser hace `if (e === "") return []`: la cadena vacía es válida y no carga ninguna fuente. Usamos `--setting-sources=` (la misma forma que la CLI usa internamente). |
-| `--settings <file-or-json>` | en `--help` | Convive con `--setting-sources` vacío; es el único canal de hooks (RTK, PEP). |
+| `--settings <file-or-json>` | en `--help` | Convive con `--setting-sources` vacío; es el único canal de hooks (RTK, PEP). En docker lleva el hook `PreToolUse` de Bash de RTK (E3-S3, ADR-0029); que la CLI lo ejecute y respete `updatedInput`/`deny` solo está probado con el falso: verificarlo en la primera corrida real. |
 | `--system-prompt-file <file>`, `--append-system-prompt-file <file>` | **ocultas** (no salen en `--help`) | Declaradas en el binario y citadas en la ayuda de `--bare`. Existen `--system-prompt` y `--append-system-prompt` con texto inline. |
 | `--max-turns <turns>` | **oculta** (`hideHelp`) | "Maximum number of agentic turns in non-interactive mode". Al alcanzarlo, `result.subtype = "error_max_turns"`. |
 | `--model`, `--resume`, `--mcp-config`, `--strict-mcp-config` | en `--help` | |

@@ -9,6 +9,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use ak_ingress::{IngressConfig, IngressState};
+use ak_store::objects::{FsObjectStore, ObjectStore};
 use ak_store::{DbConfig, PgPool};
 use axum::Router;
 use axum::extract::State;
@@ -59,6 +60,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
         Ok(dir) if !dir.trim().is_empty() => ak_api::load_roles_dir(&PathBuf::from(dir))?,
         _ => Vec::new(),
     };
+    // Trazas de corridas (E3-S5): el mismo directorio que AK_TRACES_DIR del worker.
+    let traces: Option<Arc<dyn ObjectStore>> = match std::env::var("AK_TRACES_DIR") {
+        Ok(dir) if !dir.trim().is_empty() => Some(Arc::new(FsObjectStore::open(dir)?)),
+        _ => None,
+    };
     let pool = ak_store::connect(&DbConfig::app_from_env()?).await?;
     ak_store::verify_app_privileges(&pool).await?;
     // Configuración inválida (secreto ambiguo, schema roto, GitHub sin identidad propia)
@@ -74,7 +80,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let metrics = ak_telemetry::Metrics::new()?;
     axum::serve(
         listener,
-        ak_telemetry::with_observability(app(pool, roles, ingress), metrics),
+        ak_telemetry::with_observability(app(pool, roles, ingress, traces), metrics),
     )
     .with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;
@@ -83,10 +89,16 @@ async fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn app(pool: PgPool, roles: Vec<ak_api::dto::Role>, ingress: IngressConfig) -> Router {
+fn app(
+    pool: PgPool,
+    roles: Vec<ak_api::dto::Role>,
+    ingress: IngressConfig,
+    traces: Option<Arc<dyn ObjectStore>>,
+) -> Router {
     let api = ak_api::router(ak_api::ApiState {
         pool: pool.clone(),
         roles: Arc::from(roles),
+        traces,
     });
     router(pool, ingress).merge(api)
 }
