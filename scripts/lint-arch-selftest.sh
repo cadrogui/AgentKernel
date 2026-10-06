@@ -58,6 +58,13 @@ fresh_copy
 printf '\n[dependencies.ak-drivers]\npath = "../drivers"\n' >> "$TMP/ws/crates/context/Cargo.toml"
 expect_fail "context depende de drivers" "context:crates/context/Cargo.toml:[0-9]+: depende de 'ak-drivers'"
 
+# Ni reloj, ni pid, ni entorno en el armado de prompts (invariante 4).
+for needle in 'std::time::SystemTime::now()' 'chrono::Utc::now()' 'std::process::id()' 'std::env::var("X")'; do
+    fresh_copy
+    printf '// relleno\npub fn f() { let _ = %s; }\n' "$needle" > "$TMP/ws/crates/context/src/injected.rs"
+    expect_fail "no determinista: $needle" "context:crates/context/src/injected\\.rs:2: fuente no determinista"
+done
+
 fresh_copy
 mkdir -p "$TMP/ws/crates/fake-openai/src"
 printf '[package]\nname = "async-openai"\nversion = "0.0.0"\nedition = "2024"\n' > "$TMP/ws/crates/fake-openai/Cargo.toml"

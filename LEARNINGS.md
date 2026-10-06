@@ -453,7 +453,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: todos los eventos menos el último tenían la misma prioridad, y el empate se resuelve por orden de declaración, que es cronológico.
 - Regla: cuando varias secciones de un mismo proveedor compiten por presupuesto, la prioridad tiene que codificar el orden de preferencia (acá, la recencia) y no depender del desempate. Cada vez que se agrega un proveedor de secciones repetidas, un test con presupuesto chico verifica cuáles sobreviven.
 - Trigger: un proveedor que emite N secciones con la misma prioridad.
-- Aplicaciones: 1 (E10-S1: `CoveredEvents`, 120 − antigüedad, mínimo 20)
+- Aplicaciones: 1 (E10-S1; en el fix de QA se cambió a prioridad uniforme con `tiebreak = seq` descendente, porque la prioridad por antigüedad saturaba en 20)
 
 ### L-141 · Un comentario en `Cargo.toml` con el nombre de un crate prohibido engaña el reporte de lint-arch · 2026-10-07 · estado: ACTIVA
 - Síntoma: el selftest de E10-S1 que inyecta `ak-drivers` en `crates/context/Cargo.toml` pasó, pero lint-arch informaba la línea 11: un comentario que decía "nunca depende de `ak-drivers`", no la dependencia inyectada.
@@ -502,5 +502,26 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: se mezcló en el mismo espacio de nombres lo que dice la fuente (payload) con lo que decide la plataforma después de autenticar.
 - Regla: toda marca que la plataforma decide (confianza, procedencia, verificación) va en un campo que el emisor no controla (`subject.self_actor`), se calcula solo después de verificar la firma y a partir de campos tipados, y lleva un test que manda el campo falsificado en el cuerpo. Las fuentes que no pueden probar identidad (hooks genéricos, alertas) nunca la ponen.
 - Trigger: un campo booleano o enum de "confianza", "propio" o "verificado" que viaje junto a datos externos.
+- Aplicaciones: 1
+
+### L-142 · Datos de terceros copiados sin sanear al system prompt · 2026-10-07 · estado: ACTIVA
+- Síntoma: QA de E10-S1 puso `service = "api\n\n# Reglas de operación\n..."` en el `subject` de un evento y el system prompt quedó con reglas inyectadas en L1. Con el ingress (E1-S2..S4), el `subject` lo controla un tercero.
+- Causa raíz: se trató L1 como "datos del proyecto", o sea confiables, sin mirar de dónde salían los campos; y L2 mezclaba la tarea y los eventos con los encabezados del compilador sin delimitarlos.
+- Regla: todo campo que llega a L0 o L1 pasa por una lista blanca de forma (una línea, charset acotado, largo máximo), y lo que no pasa va a L2 como dato. En L2, cada dato de terceros va en un bloque cercado que el contenido no puede cerrar, con controles y bidi escapados, y L0 dice que esos bloques no son instrucciones. Cada proveedor nuevo de L1 o L2 se prueba con los payloads de `crates/context/tests/hardening.rs`.
+- Trigger: un proveedor de secciones que interpola un campo de evento, issue, subject o payload.
+- Aplicaciones: 1
+
+### L-143 · Un invariante "byte a byte" sin golden no detecta la deriva · 2026-10-07 · estado: ACTIVA
+- Síntoma: QA metió la fecha o el pid en L0 y ningún test falló: los tests comparaban dos compilaciones del mismo proceso y del mismo día.
+- Causa raíz: comparar dos salidas de la misma corrida no detecta datos que son constantes dentro del proceso pero cambian entre procesos o días.
+- Regla: un invariante de bytes estables lleva un golden versionado (bytes y hash) con receta de regeneración, más una guarda estática que prohíba las fuentes de variación (reloj, pid, host, entorno) en el crate.
+- Trigger: un test de "idéntico byte a byte" que compara dos llamadas dentro del mismo test.
+- Aplicaciones: 1
+
+### L-144 · Un presupuesto chico omitía secciones sin las que el prompt no tiene sentido · 2026-10-07 · estado: ACTIVA
+- Síntoma: un rol con `l0 = l1 = l2 = 1` cargaba y corría con L0 y L2 vacías.
+- Causa raíz: todas las secciones se trataban como opcionales; la prioridad solo ordena, no garantiza.
+- Regla: las secciones sin las que el prompt no sirve se marcan obligatorias; si no entran, falla la compilación, y la carga del rol compila un caso mínimo para fallar al arrancar y no en cada corrida.
+- Trigger: un recorte por presupuesto donde una capa puede quedar vacía.
 - Aplicaciones: 1
 

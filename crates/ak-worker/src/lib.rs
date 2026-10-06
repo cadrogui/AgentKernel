@@ -215,7 +215,8 @@ impl Worker {
         for path in role_files(&config.roles_dir)? {
             let role = factory.load_role_file(&path)?;
             let context = RoleContext::load_file(&path)?;
-            let pinned = compiler.pin_l0(&context);
+            // Presupuestos absurdos o deriva fallan acá, al arrancar (E10-S1).
+            let pinned = compiler.check_role(&context)?;
             tracing::info!(
                 role = %role.name,
                 l0_hash = %pinned.hash,
@@ -903,12 +904,18 @@ impl Worker {
             .collect();
         // Proyecto: el `subject` del evento de origen. Sin fuente de briefs todavía (ADR-0025).
         let subject = origin.map(|o| o.event.subject).unwrap_or_default();
-        let project = ProjectContext {
-            repo: subject.repo,
-            service: subject.service,
-            env: subject.env,
-            brief: None,
-        };
+        // El `subject` lo controla un tercero: lo que no es una línea segura no entra en L1
+        // (system prompt) y va a L2 como dato cercado.
+        let (project, rejected) =
+            ProjectContext::from_untrusted(subject.repo, subject.service, subject.env);
+        for field in &rejected {
+            tracing::warn!(
+                run_id = %lease.run_id,
+                field = field.name,
+                value = ?field.value,
+                "campo del proyecto inválido: fuera de L1, va a L2 como dato"
+            );
+        }
         let wake = WakeContext {
             title: issue.title.clone(),
             body: issue.body.clone(),
@@ -917,6 +924,7 @@ impl Worker {
             requeue_reason: job.requeue_reason.map(requeue_text),
             handoff: None,
             events,
+            rejected_project_fields: rejected,
         };
         let compiled = self.compiler.compile(role, pinned, &project, &wake);
         match &compiled {

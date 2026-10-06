@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use serde::Deserialize;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::ContextError;
 
@@ -104,14 +105,18 @@ impl RoleContext {
                 budgets.l0.saturating_add(budgets.l1)
             )));
         }
+        // El hash de L0 no depende del orden de las tools ni de la forma Unicode del charter.
         let charter = file
             .context
             .charter
-            .map(|c| c.trim().to_owned())
+            .map(|c| c.trim().nfc().collect::<String>())
             .filter(|c| !c.is_empty());
+        let mut tools = file.tools;
+        tools.sort();
+        tools.dedup();
         Ok(Self {
             name: file.name,
-            tools: file.tools,
+            tools,
             charter,
             budgets,
         })
@@ -132,6 +137,11 @@ mod tests {
         assert!(role.budgets.l0 + role.budgets.l1 <= PREFIX_CEILING_TOKENS);
         assert_eq!(role.charter, None);
         assert_eq!(role.tools, ["Bash", "Read"]);
+        let shuffled = BASE.replace("[\"Bash\", \"Read\"]", "[\"Read\", \"Bash\", \"Read\"]");
+        assert_eq!(
+            RoleContext::parse(&shuffled, "t").unwrap().tools,
+            ["Bash", "Read"]
+        );
     }
 
     #[test]
@@ -140,6 +150,9 @@ mod tests {
                    [context.budgets]\nl0 = 1000\nl2 = 500\n";
         let role = RoleContext::parse(src, "t").unwrap();
         assert_eq!(role.charter.as_deref(), Some("Hacé X."));
+        // NFD (e + tilde combinante) y NFC dan el mismo charter.
+        let nfd = src.replace("é", "e\u{301}");
+        assert_eq!(RoleContext::parse(&nfd, "t").unwrap().charter, role.charter);
         assert_eq!(role.budgets.l0, 1000);
         assert_eq!(role.budgets.l1, LayerBudgets::default().l1);
         assert_eq!(role.budgets.l2, 500);

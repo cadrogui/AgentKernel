@@ -17,6 +17,10 @@ FORBIDDEN_STRINGS=(api.anthropic.com api.openai.com bedrock-runtime /v1/messages
 FORBIDDEN_INTERNAL_CRATES=(ak-drivers ak-gateway)
 FORBIDDEN_EXTERNAL_RE='anthropic|openai|bedrock|genai|ollama|langchain|mistral|^llm($|-)|^rig-core$'
 
+# L0 tiene que ser idéntica byte a byte por rol (invariante 4): el código de `PROMPT_ONLY` no lee
+# reloj, pid, host ni variables de entorno.
+NONDETERMINISTIC_RE='SystemTime|Utc::now|Local::now|Instant::now|process::id|env::var|hostname'
+
 failures=0
 
 report() {
@@ -39,6 +43,15 @@ for crate in "${CONTROL_PLANE[@]}" "${PROMPT_ONLY[@]}"; do
             report "$crate:$file:$line: contiene '$needle'"
         done < <(grep -rniF --exclude-dir=target -e "$needle" "$dir" || true)
     done
+
+    if [[ " ${PROMPT_ONLY[*]} " == *" $crate "* && -d "$dir/src" ]]; then
+        while IFS= read -r hit; do
+            file="${hit%%:*}"
+            rest="${hit#*:}"
+            line="${rest%%:*}"
+            report "$crate:$file:$line: fuente no determinista en el armado de prompts (${NONDETERMINISTIC_RE})"
+        done < <(grep -rnE --exclude-dir=target -e "$NONDETERMINISTIC_RE" "$dir/src" || true)
+    fi
 
     # cargo tree resuelve el grafo real, incluidas dependencias heredadas del
     # workspace, renombradas (`package = ...`) y transitivas.

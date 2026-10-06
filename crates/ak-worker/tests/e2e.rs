@@ -98,7 +98,9 @@ async fn happy_path_create_run_verify_close(pool: PgPool) {
     // E10-S1: cada corrida registra `runs.l0_hash`; el mismo rol da el mismo hash, que es el
     // SHA-256 de los bytes de L0 compilados desde el rol (prefijo exacto del system prompt).
     let role = ak_context::RoleContext::load_file(&s.roles.path().join("dev.toml")).unwrap();
-    let pinned = ak_context::ContextCompiler::standard().pin_l0(&role);
+    let pinned = ak_context::ContextCompiler::standard()
+        .pin_l0(&role)
+        .unwrap();
     let mut conn = pool.acquire().await.unwrap();
     for report in &reports {
         let hash = ak_store::runs::l0_hash(&mut conn, report.run_id)
@@ -248,6 +250,7 @@ async fn same_role_in_different_projects_shares_l0_hash(pool: PgPool) {
     let role = ak_context::RoleContext::load_file(&s.roles.path().join("dev.toml")).unwrap();
     let l0 = ak_context::ContextCompiler::standard()
         .pin_l0(&role)
+        .unwrap()
         .layer
         .text;
     for system in &systems {

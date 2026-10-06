@@ -31,7 +31,10 @@ pub use providers::{
 };
 pub use render::{BreakpointPolicy, NoBreakpoints, PrefixBreakpoints, PromptBlock, RenderedPrompt};
 pub use role::{LayerBudgets, PREFIX_CEILING_TOKENS, RoleContext};
-pub use section::{EventInput, Layer, ProjectContext, Section, WakeContext};
+pub use section::{
+    EventInput, Layer, PROJECT_FIELD_MAX_LEN, ProjectContext, RejectedField, Section, WakeContext,
+    is_safe_project_field, neutralize,
+};
 pub use tokens::{HeuristicEstimator, TokenEstimator};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -43,5 +46,14 @@ pub enum ContextError {
         role: String,
         expected: String,
         actual: String,
+    },
+    #[error(
+        "presupuesto de {layer:?} insuficiente: la sección obligatoria `{section}` necesita {needed} tokens y la capa tiene {budget} (subir [context.budgets])"
+    )]
+    BudgetTooSmall {
+        layer: Layer,
+        section: String,
+        needed: u32,
+        budget: u32,
     },
 }

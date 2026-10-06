@@ -204,12 +204,27 @@ impl ContextCompiler {
         self.estimator.estimate(text)
     }
 
-    /// Compila L0 del rol y fija su hash. Solo depende del rol.
-    pub fn pin_l0(&self, role: &RoleContext) -> PinnedL0 {
+    /// Compila L0 del rol y fija su hash. Solo depende del rol. Falla si una sección
+    /// obligatoria no entra en el presupuesto de L0.
+    pub fn pin_l0(&self, role: &RoleContext) -> Result<PinnedL0, ContextError> {
         let sections = self.l0.iter().flat_map(|p| p.sections(role)).collect();
-        let layer = self.fit(Layer::L0, sections, role.budgets.l0);
+        let layer = self.fit(Layer::L0, sections, role.budgets.l0)?;
         let hash = L0Hash::of(&layer.text);
-        PinnedL0 { layer, hash }
+        Ok(PinnedL0 { layer, hash })
+    }
+
+    /// Verificación al cargar un rol: fija L0 y comprueba que un wake mínimo (sin proyecto, con
+    /// tarea vacía) compila, para que un presupuesto absurdo falle al arrancar y no en cada
+    /// corrida.
+    pub fn check_role(&self, role: &RoleContext) -> Result<PinnedL0, ContextError> {
+        let pinned = self.pin_l0(role)?;
+        self.compile(
+            role,
+            &pinned,
+            &ProjectContext::default(),
+            &WakeContext::default(),
+        )?;
+        Ok(pinned)
     }
 
     /// Compila las tres capas. L0 se recompila y tiene que coincidir byte a byte con la fijada
@@ -221,7 +236,7 @@ impl ContextCompiler {
         project: &ProjectContext,
         wake: &WakeContext,
     ) -> Result<CompiledPrompt, ContextError> {
-        let l0 = self.pin_l0(role);
+        let l0 = self.pin_l0(role)?;
         if l0.hash != pinned.hash {
             return Err(ContextError::L0Drift {
                 role: role.name.clone(),
@@ -234,34 +249,51 @@ impl ContextCompiler {
         Ok(CompiledPrompt {
             l0_hash: l0.hash,
             l0: l0.layer,
-            l1: self.fit(Layer::L1, l1_sections, role.budgets.l1),
-            l2: self.fit(Layer::L2, l2_sections, role.budgets.l2),
+            l1: self.fit(Layer::L1, l1_sections, role.budgets.l1)?,
+            l2: self.fit(Layer::L2, l2_sections, role.budgets.l2)?,
         })
     }
 
-    /// Cuánto ocupa una sección dentro de la capa (con su separador). Como el estimador es
+    /// Cuánto ocupa un texto dentro de la capa (con su separador). Como el estimador es
     /// subaditivo, la suma de costos acota el total de la capa.
     fn cost(&self, text: &str) -> u32 {
         self.estimator.estimate(&format!("{text}{SEPARATOR}"))
     }
 
-    /// Aplica el presupuesto: se recorre por prioridad (desc, empate por orden de declaración);
-    /// lo que entra queda, lo recortable se recorta al espacio que queda y el resto se omite.
-    /// El texto final respeta el orden de declaración.
-    fn fit(&self, layer: Layer, sections: Vec<Section>, budget: u32) -> CompiledLayer {
+    /// Aplica el presupuesto. Orden de decisión: obligatorias primero, después prioridad
+    /// (desc), `tiebreak` (desc) y orden de declaración. Lo que entra queda; lo recortable se
+    /// recorta al espacio que queda; una obligatoria que no entra hace fallar la capa; el resto
+    /// se omite. Un encabezado de grupo sin ninguna sección del grupo se omite. El texto final
+    /// respeta el orden de declaración.
+    fn fit(
+        &self,
+        layer: Layer,
+        sections: Vec<Section>,
+        budget: u32,
+    ) -> Result<CompiledLayer, ContextError> {
+        use std::cmp::Reverse;
         let mut order: Vec<usize> = (0..sections.len()).collect();
-        order.sort_by_key(|&i| (std::cmp::Reverse(sections[i].priority), i));
+        order.sort_by_key(|&i| {
+            let s = &sections[i];
+            (
+                Reverse(s.required),
+                Reverse(s.priority),
+                Reverse(s.tiebreak),
+                i,
+            )
+        });
         let mut remaining = budget;
         let mut kept: Vec<Option<String>> = vec![None; sections.len()];
         let mut reports: Vec<Option<SectionReport>> = vec![None; sections.len()];
         for i in order {
             let section = &sections[i];
-            let full = self.cost(&section.text);
+            let full_text = section.text();
+            let full = self.cost(&full_text);
             let (text, status, tokens) = if full <= remaining {
-                (Some(section.text.clone()), SectionStatus::Included, full)
+                (Some(full_text), SectionStatus::Included, full)
             } else if let Some(cut) = section
                 .truncatable
-                .then(|| self.truncate(&section.text, remaining))
+                .then(|| self.truncate(section, remaining))
                 .flatten()
             {
                 let tokens = self.cost(&cut);
@@ -269,6 +301,13 @@ impl ContextCompiler {
                     original_tokens: full,
                 };
                 (Some(cut), status, tokens)
+            } else if section.required {
+                return Err(ContextError::BudgetTooSmall {
+                    layer,
+                    section: section.id.clone(),
+                    needed: full,
+                    budget,
+                });
             } else {
                 let status = SectionStatus::Omitted {
                     original_tokens: full,
@@ -284,30 +323,57 @@ impl ContextCompiler {
                 status,
             });
         }
+        // Encabezados de grupos que quedaron vacíos.
+        for (i, section) in sections.iter().enumerate() {
+            let Some(group) = &section.header_of else {
+                continue;
+            };
+            let any_member = sections
+                .iter()
+                .zip(&kept)
+                .any(|(s, k)| s.group.as_ref() == Some(group) && k.is_some());
+            if kept[i].is_some() && !any_member {
+                kept[i] = None;
+                if let Some(report) = reports[i].as_mut() {
+                    report.status = SectionStatus::Omitted {
+                        original_tokens: report.tokens,
+                    };
+                    report.tokens = 0;
+                }
+            }
+        }
         let text = kept
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
             .join(SEPARATOR);
-        CompiledLayer {
+        Ok(CompiledLayer {
             layer,
             tokens: self.estimator.estimate(&text),
             text,
             budget,
             sections: reports.into_iter().flatten().collect(),
-        }
+        })
     }
 
-    /// El prefijo más largo (en caracteres) que con la marca de recorte cabe en `room`, o `None`
-    /// si queda menos de [`MIN_TRUNCATED_TOKENS`] para el contenido.
-    fn truncate(&self, text: &str, room: u32) -> Option<String> {
-        if room < self.cost(TRUNCATION_MARK) + MIN_TRUNCATED_TOKENS {
+    /// El prefijo más largo (en caracteres) de `body` que, con la marca de recorte y el
+    /// `prefix`/`suffix` de la sección, cabe en `room`; `None` si queda menos de
+    /// [`MIN_TRUNCATED_TOKENS`] para el contenido.
+    fn truncate(&self, section: &Section, room: u32) -> Option<String> {
+        let frame = format!("{}{TRUNCATION_MARK}{}", section.prefix, section.suffix);
+        if room < self.cost(&frame) + MIN_TRUNCATED_TOKENS {
             return None;
         }
-        let bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+        let body = &section.body;
+        let bounds: Vec<usize> = body.char_indices().map(|(i, _)| i).collect();
         let candidate = |n: usize| {
-            let end = bounds.get(n).copied().unwrap_or(text.len());
-            format!("{}{TRUNCATION_MARK}", text[..end].trim_end())
+            let end = bounds.get(n).copied().unwrap_or(body.len());
+            format!(
+                "{}{}{TRUNCATION_MARK}{}",
+                section.prefix,
+                body[..end].trim_end(),
+                section.suffix
+            )
         };
         // Búsqueda binaria del mayor n con cost(candidate(n)) ≤ room (monótono en n).
         let (mut lo, mut hi) = (0usize, bounds.len());

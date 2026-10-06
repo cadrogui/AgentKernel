@@ -47,6 +47,7 @@ fn wake(title: &str, events: usize) -> WakeContext {
                 payload: serde_json::json!({ "commit": format!("{i:040x}"), "msg": "x".repeat(400) }),
             })
             .collect(),
+        rejected_project_fields: Vec::new(),
     }
 }
 
@@ -54,7 +55,7 @@ fn wake(title: &str, events: usize) -> WakeContext {
 fn same_role_in_different_projects_compiles_identical_l0() {
     let compiler = ContextCompiler::standard();
     let role = role();
-    let pinned = compiler.pin_l0(&role);
+    let pinned = compiler.pin_l0(&role).unwrap();
     let a = compiler
         .compile(
             &role,
@@ -87,7 +88,10 @@ fn same_role_in_different_projects_compiles_identical_l0() {
         assert!(!a.l0.text.contains(leak), "{leak} en L0");
     }
     // Una compilación nueva (otro proceso) da el mismo hash.
-    assert_eq!(ContextCompiler::standard().pin_l0(&role).hash, pinned.hash);
+    assert_eq!(
+        ContextCompiler::standard().pin_l0(&role).unwrap().hash,
+        pinned.hash
+    );
 }
 
 #[test]
@@ -103,7 +107,7 @@ fn default_roles_compile_l0_plus_l1_within_15k() {
     for path in roles {
         let role = RoleContext::load_file(&path).unwrap();
         assert_eq!(role.budgets, LayerBudgets::default(), "{}", path.display());
-        let pinned = compiler.pin_l0(&role);
+        let pinned = compiler.pin_l0(&role).unwrap();
         let prompt = compiler
             .compile(&role, &pinned, &huge, &wake("t", 0))
             .unwrap();
@@ -127,7 +131,7 @@ fn default_roles_compile_l0_plus_l1_within_15k() {
 fn provider_without_breakpoints_emits_no_marks_and_keeps_order() {
     let compiler = ContextCompiler::standard();
     let role = role();
-    let pinned = compiler.pin_l0(&role);
+    let pinned = compiler.pin_l0(&role).unwrap();
     let prompt = compiler
         .compile(&role, &pinned, &project("org/a", "Brief"), &wake("t", 2))
         .unwrap();
@@ -178,7 +182,7 @@ fn provider_over_budget_is_cut_by_declared_priority_and_recorded() {
         .build();
     let mut role = role();
     role.budgets.l2 = 1_000;
-    let pinned = compiler.pin_l0(&role);
+    let pinned = compiler.pin_l0(&role).unwrap();
     let prompt = compiler
         .compile(&role, &pinned, &ProjectContext::default(), &wake("t", 0))
         .unwrap();
@@ -226,7 +230,7 @@ fn events_over_budget_keep_the_task_and_the_latest_event() {
     let compiler = ContextCompiler::standard();
     let mut role = role();
     role.budgets.l2 = 600;
-    let pinned = compiler.pin_l0(&role);
+    let pinned = compiler.pin_l0(&role).unwrap();
     let prompt = compiler
         .compile(
             &role,
@@ -236,9 +240,14 @@ fn events_over_budget_keep_the_task_and_the_latest_event() {
         )
         .unwrap();
     assert!(prompt.l2.tokens <= 600);
-    assert!(prompt.l2.text.starts_with("# Tarea\n\nTítulo"));
     assert!(
-        prompt.l2.text.contains("[seq 129]"),
+        prompt
+            .l2
+            .text
+            .starts_with("# Tarea\n\n~~~ dato:tarea\nTítulo")
+    );
+    assert!(
+        prompt.l2.text.contains("seq 129 ·"),
         "el último evento tiene prioridad"
     );
     assert!(prompt.cut().iter().any(|(_, s)| s.id == "event:100"));
@@ -260,7 +269,7 @@ fn variable_bytes_in_l0_are_rejected_as_drift() {
         .l0(Drifting(AtomicU32::new(0)))
         .build();
     let role = role();
-    let pinned = compiler.pin_l0(&role);
+    let pinned = compiler.pin_l0(&role).unwrap();
     let err = compiler
         .compile(&role, &pinned, &ProjectContext::default(), &wake("t", 0))
         .unwrap_err();
@@ -270,9 +279,9 @@ fn variable_bytes_in_l0_are_rejected_as_drift() {
 proptest! {
     #[test]
     fn every_layer_stays_within_its_budget(
-        l0 in 50u32..3_000,
-        l1 in 50u32..3_000,
-        l2 in 50u32..3_000,
+        l0 in 300u32..3_000,
+        l1 in 300u32..3_000,
+        l2 in 300u32..3_000,
         brief in ".{0,4000}",
         body in ".{0,4000}",
         events in 0usize..20,
@@ -280,7 +289,7 @@ proptest! {
         let compiler = ContextCompiler::standard();
         let mut role = role();
         role.budgets = LayerBudgets { l0, l1, l2 };
-        let pinned = compiler.pin_l0(&role);
+        let pinned = compiler.pin_l0(&role).unwrap();
         let mut w = wake("t", events);
         w.body = body;
         let prompt = compiler.compile(&role, &pinned, &project("org/a", &brief), &w).unwrap();

@@ -415,7 +415,12 @@ proveedores (en orden de render; prioridad entre paréntesis, más alta = se con
   L0  RoleIdentity: identity(255) rules(240) · RoleTools: tools(230) · RoleCharter: charter(200, recortable)
       entrada: solo RoleContext (name, tools, [context].charter, [context.budgets])
   L1  ProjectIdentity: project(200) · ProjectBrief: brief(100, recortable)
-  L2  IssueTask: task(255, recortable) attempt(210) · PreviousHandoff: handoff(150) · CoveredEvents: event:<seq>(120 el último, −1 por antigüedad, mín. 20)
+  L2  IssueTask: task(255, obligatoria, cercada) attempt(210) rejected_project_fields(180, cercada) · PreviousHandoff: handoff(150, cercada)
+      · CoveredEvents: events_header(101, solo si entra algún evento) event:<seq>(100, cercados, empate por seq desc)
+datos de terceros: L1 solo con campos [A-Za-z0-9._/:-]{1,128} (el resto va a L2); L2 en bloques ~~~ dato:<tipo> que el contenido no cierra,
+      controles y bidi escapados; L0 dice que esos bloques son datos, no instrucciones
+obligatorias (identity, rules, task) que no entran → BudgetTooSmall; el worker lo comprueba al cargar el rol (check_role)
+golden de L0: crates/context/tests/golden (just context-golden); lint-arch prohíbe reloj, pid, host y env en crates/context/src
 presupuesto por capa ([context.budgets], por defecto l0 4000 · l1 11000 · l2 24000; l0+l1 ≤ 15000)
   por prioridad: entra entera → si es recortable, se corta al resto (+ marca) → si no, se omite; todo queda en el reporte
 tokens: HeuristicEstimator = ceil(bytes ASCII / 3) + caracteres no ASCII (determinista, subaditivo; margen en ADR-0025)
