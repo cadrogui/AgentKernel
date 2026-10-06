@@ -24,7 +24,7 @@ async fn run_usage_lands_in_ledger_and_matches_result(pool: PgPool) {
     let table = table();
     let ctx = profile.ledger_context(internal_tenant(), s.request.run_id);
     for draft in ledger_drafts(&ctx, &result.usage) {
-        repo.append(&price(&table, draft).unwrap()).await.unwrap();
+        repo.append(&price(&table, draft)).await.unwrap();
     }
 
     let entries = repo.entries_for_run(s.request.run_id).await.unwrap();
@@ -45,7 +45,53 @@ async fn run_usage_lands_in_ledger_and_matches_result(pool: PgPool) {
             .any(|e| e.model == "claude-haiku-4-5-20251001")
     );
     // Suscripción: costo 0, tokens ponderados > 0, versión de precios congelada.
-    assert!(entries.iter().all(|e| e.cost_micros == 0));
+    assert!(
+        entries
+            .iter()
+            .all(|e| e.cost_micros == Some(0) && !e.unpriced)
+    );
     assert!(entries.iter().all(|e| e.weighted_tokens > 0));
     assert!(entries.iter().all(|e| e.price_version == "fixture-sha"));
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn unpriced_models_are_still_asentados(pool: PgPool) {
+    let s = common::scenario("unpriced");
+    let profile = dev_profile();
+    let result = profile.run(&s.request);
+
+    let repo = LedgerRepository::new(pool);
+    let table = table();
+    let ctx = profile.ledger_context(internal_tenant(), s.request.run_id);
+    let drafts = ledger_drafts(&ctx, &result.usage);
+    assert_eq!(drafts.len(), 2);
+    for draft in drafts {
+        repo.append(&price(&table, draft)).await.unwrap();
+    }
+
+    let entries = repo.entries_for_run(s.request.run_id).await.unwrap();
+    let models: Vec<&str> = entries.iter().map(|e| e.model.as_str()).collect();
+    assert!(models.contains(&"claude-opus-5-5[1m]"), "{models:?}");
+    assert!(models.contains(&"claude-mystery-9"), "{models:?}");
+    for e in &entries {
+        assert!(e.unpriced, "{}", e.model);
+        assert!(e.weighted_tokens > 0);
+        assert_eq!(e.price_version, "fixture-sha");
+        // Suscripción: el proveedor informa costo 0 aunque el modelo no tenga precio.
+        assert_eq!(e.cost_micros, Some(0));
+    }
+    let opus = entries
+        .iter()
+        .find(|e| e.model == "claude-opus-5-5[1m]")
+        .unwrap();
+    assert_eq!(
+        (
+            opus.usage.input_tokens,
+            opus.usage.cache_write_tokens,
+            opus.usage.output_tokens
+        ),
+        (20, 9_100, 75)
+    );
+    // r_out conservador = máximo de la tabla fixture (5): 20 + 1.25·9100 + 5·75.
+    assert_eq!(opus.weighted_tokens, 20 + 11_375 + 375);
 }

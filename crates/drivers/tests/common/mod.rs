@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ak_domain::{RunId, TenantId};
 use ak_drivers::{FactoryConfig, Profile, ProfileFactory, RunRequest, SandboxEnv};
@@ -11,6 +12,40 @@ use uuid::Uuid;
 
 pub const SECRET: &str = "sk-test-SECRETVALUE-0123456789";
 pub const API_KEY: &str = "sk-ant-api-must-not-reach-the-agent";
+
+/// Variables que cambian de proveedor o credencial (QA, D1). Ninguna debe llegar a la CLI.
+pub const PROVIDER_SWITCHES: [&str; 17] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_API_HOST",
+    "ANTHROPIC_UNIX_SOCKET",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_GOOGLE_CLOUD",
+    "CLAUDE_CODE_USE_GATEWAY",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+];
+
+/// Lo que los tests necesitan que llegue al `claude` falso.
+pub fn test_allowed_env() -> Vec<String> {
+    [
+        "FAKE_CLAUDE_SCENARIO",
+        "FAKE_CLAUDE_RECORD",
+        "FAKE_CLAUDE_AUTH",
+        "AK_TEST_SECRET",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect()
+}
 
 pub fn internal_tenant() -> TenantId {
     TenantId::from_uuid(Uuid::from_u128(0xA1))
@@ -34,6 +69,7 @@ pub fn factory_for(tenant: TenantId, auth: &str) -> ProfileFactory {
         internal_tenant: internal_tenant(),
         claude_bin: fake_claude(),
         probe_env: base_env().with("FAKE_CLAUDE_AUTH", auth),
+        allowed_env: test_allowed_env(),
     })
 }
 
@@ -55,11 +91,14 @@ pub struct Scenario {
 pub fn scenario(name: &str) -> Scenario {
     let record = tempfile::tempdir().unwrap();
     let workdir = tempfile::tempdir().unwrap();
-    let env = base_env()
+    let mut env = base_env()
         .with("FAKE_CLAUDE_SCENARIO", name)
         .with("FAKE_CLAUDE_RECORD", record.path().to_str().unwrap())
         .with("AK_TEST_SECRET", SECRET)
-        .with("ANTHROPIC_API_KEY", API_KEY);
+        .with("DATABASE_URL", "postgres://worker:secreto@db/ak");
+    for var in PROVIDER_SWITCHES {
+        env.set(var, API_KEY);
+    }
     let request = RunRequest {
         run_id: RunId::from_uuid(Uuid::from_u128(0x77)),
         cwd: workdir.path().to_path_buf(),
@@ -70,6 +109,7 @@ pub fn scenario(name: &str) -> Scenario {
         task: "Actualizar el título del README".to_owned(),
         resume_session: None,
         env,
+        timeout: Duration::from_secs(30),
     };
     Scenario {
         request,

@@ -248,3 +248,39 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: todo lo que un proceso hijo necesita (escenario del `claude` falso, credenciales de prueba) va en el `SandboxEnv` del pedido; el arnés hace `env_clear()` y el test verifica que no se filtró nada del proceso padre (`CARGO_*`).
 - Trigger: un test que quiera cambiar el entorno.
 - Aplicaciones: 1
+
+### L-057 · Lista negra de variables de entorno siempre se queda corta · 2026-10-06 · estado: ACTIVA
+- Síntoma: QA encontró 11 variables que cambian de proveedor o credencial (`CLAUDE_CODE_USE_ANTHROPIC_AWS`, `ANTHROPIC_UNIX_SOCKET`, `AWS_BEARER_TOKEN_BEDROCK`, ...) que la suscripción dejaba pasar a la CLI.
+- Causa raíz: se quitó una lista fija de nombres conocidos; la CLI suma variables en cada versión.
+- Regla: el entorno de un proceso externo se arma con lista blanca, y además se bloquean por prefijo las familias peligrosas (`ANTHROPIC_`, `CLAUDE_CODE_USE_`, `AWS_`) aunque alguien las agregue a la lista. Test con cada variable conocida.
+- Trigger: cualquier `Command` que lance una herramienta con credenciales o elección de proveedor.
+- Aplicaciones: 1
+
+### L-058 · Un `Result` en la valorización pierde asientos · 2026-10-06 · estado: ACTIVA
+- Síntoma: `price()` devolvía `UnknownModel` y el borrador se descartaba: una llamada al modelo quedaba sin asiento (invariante 3).
+- Causa raíz: se modeló "sin precio" como error en vez de como un estado del asiento.
+- Regla: lo que registra uso nunca falla por datos de valorización: asiento de respaldo marcado (`unpriced`, `r_out` conservador, costo NULL). Los errores quedan para la persistencia.
+- Trigger: una función del camino uso → ledger que devuelve `Result` por algo distinto de la base.
+- Aplicaciones: 1
+
+### L-059 · Matar al hijo no cierra el pipe si un nieto lo heredó · 2026-10-06 · estado: ACTIVA
+- Síntoma: QA pidió timeout; un nieto en segundo plano con stdout heredado mantiene abierto el pipe y el lector espera para siempre aunque la CLI haya terminado.
+- Causa raíz: EOF llega cuando se cierran todos los extremos de escritura, no cuando sale el hijo.
+- Regla: lanzar con `process_group(0)` y matar el grupo (`rustix::process::kill_process_group`) al vencer el tope y también cuando el hijo sale. El parser va en `Arc<Mutex<_>>` para no perder el uso si el lector no termina. Prueba de mutación: sin `process_group(0)` los dos tests (cuelgue y nieto) fallan por tiempo.
+- Trigger: cualquier `Command` con stdout en pipe y un proceso que puede lanzar hijos.
+- Aplicaciones: 1
+
+### L-060 · Texto del proceso sin redactar en tipos de error · 2026-10-06 · estado: ACTIVA
+- Síntoma: `errors`, el extracto de línea corrupta y los mensajes de API/login/límite pasaban tal cual al `RunResult`; solo stderr y el error de spawn se redactaban.
+- Causa raíz: la redacción se aplicó por campo, donde alguien se acordó, y no en un único punto de salida.
+- Regla: un solo punto de redacción (`RunOutcome::redacted`) aplicado en `Harness::run` con el entorno completo del pedido, y un test que mete el secreto en cada canal y revisa `format!("{:?}")`.
+- Trigger: agregar una variante de error con texto que viene de un proceso externo.
+- Aplicaciones: 1
+
+
+### L-061 · El selftest de lint-arch asumía crates sin `[dependencies]` · 2026-10-06 · estado: ACTIVA
+- Síntoma: tras mergear main, `just lint-arch-selftest` falló con "duplicate key `[dependencies]`" en `crates/ledger/Cargo.toml`: el selftest agrega una sección nueva y ledger ya tiene la suya. Además `ak-drivers` depende de `ak-ledger`, así que inyectar ledger → drivers es un ciclo.
+- Causa raíz: la inyección se escribió cuando los crates del plano de control estaban vacíos.
+- Regla: inyectar con tablas con punto (`[dependencies.ak-x]` + `path = ...`), válidas con o sin sección previa; el caso "dependencia directa" usa un crate que nadie importa (broker) y el ciclo ledger → drivers se prueba aparte esperando "cargo tree falló".
+- Trigger: un crate del plano de control gana su primera dependencia, o falla el selftest con "duplicate key".
+- Aplicaciones: 1

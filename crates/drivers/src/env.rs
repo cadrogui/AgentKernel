@@ -27,6 +27,11 @@ impl SandboxEnv {
         self.0.remove(key)
     }
 
+    /// Deja solo las variables cuyo nombre cumple `keep`.
+    pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.0.retain(|k, _| keep(k));
+    }
+
     pub fn get(&self, key: &str) -> Option<&str> {
         self.0.get(key).map(String::as_str)
     }

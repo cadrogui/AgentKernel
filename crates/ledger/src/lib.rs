@@ -21,8 +21,6 @@ pub enum LedgerError {
     InvalidPriceTable(String),
     #[error("modelo sin precio en la tabla: {0}")]
     UnknownModel(String),
-    #[error("uso inconsistente: {0}")]
-    InconsistentUsage(String),
     #[error("valor fuera de rango para la base: {0}")]
     OutOfRange(&'static str),
     #[error("postgres: {0}")]

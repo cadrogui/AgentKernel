@@ -223,9 +223,13 @@ impl StreamParser {
         let counts = ev.message.usage.as_ref().map(ApiUsage::counts);
         let Some(counts) = counts else { return true };
         // La CLI emite un evento por bloque de contenido con el mismo id y el uso repetido:
-        // se queda el último de cada mensaje, nunca la suma.
+        // se queda el máximo campo a campo de cada mensaje, nunca la suma ni el último (un
+        // evento tardío con menos salida no puede achicar lo ya medido).
         match self.by_message.get(&ev.message.id) {
-            Some(&i) => self.turns[i].counts = counts,
+            Some(&i) => {
+                let prev = self.turns[i].counts;
+                self.turns[i].counts = prev.max_each(&counts);
+            }
             None => {
                 self.by_message
                     .insert(ev.message.id.clone(), self.turns.len());
@@ -322,17 +326,25 @@ impl StreamParser {
             return RunOutcome::Failed(FailureKind::NotLoggedIn { message });
         }
 
-        let status_429 = self.result.as_ref().and_then(|r| r.api_error_status) == Some(429);
+        // Señal explícita de cuota: evento `rejected` o el texto de límite de la CLI.
+        let text_reset = limit_reset_epoch(api_text).or_else(|| limit_reset_epoch(&result_text));
         if self.limit.is_some()
-            || api_code == Some("rate_limit")
-            || status_429
+            || text_reset.is_some()
             || is_limit_text(&result_text)
             || is_limit_text(api_text)
         {
             return RunOutcome::Failed(FailureKind::UsageLimit {
-                resets_at: self.limit.as_ref().and_then(|l| l.resets_at),
+                resets_at: self.limit.as_ref().and_then(|l| l.resets_at).or(text_reset),
                 limit_type: self.limit.as_ref().and_then(|l| l.limit_type.clone()),
                 message: first_non_empty(&[api_text, &result_text, "límite de uso"]),
+            });
+        }
+
+        // 429 sin señal de cuota: el proveedor decide (`refine_outcome`).
+        let status_429 = self.result.as_ref().and_then(|r| r.api_error_status) == Some(429);
+        if api_code == Some("rate_limit") || status_429 {
+            return RunOutcome::Failed(FailureKind::RateLimited {
+                message: first_non_empty(&[api_text, &result_text, "rate limit (429)"]),
             });
         }
 
@@ -383,6 +395,20 @@ fn is_login_text(s: &str) -> bool {
     s.contains("Not logged in") || s.contains("Invalid API key") || s.contains("Please run /login")
 }
 
+/// Formato heredado de la CLI: `"Claude AI usage limit reached|<epoch>"`.
+pub(crate) fn limit_reset_epoch(s: &str) -> Option<i64> {
+    let (head, tail) = s.split_once('|')?;
+    if !head.to_lowercase().contains("usage limit reached") {
+        return None;
+    }
+    let digits: String = tail
+        .trim()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
 fn is_limit_text(s: &str) -> bool {
     let lower = s.to_lowercase();
     lower.contains("usage limit") || (lower.contains("hit your") && lower.contains("limit"))
@@ -409,7 +435,59 @@ mod tests {
     }
 
     #[test]
-    fn repeated_message_id_keeps_last_usage() {
+    fn repeated_message_id_keeps_max_per_field_without_result() {
+        let parsed = parse(&[
+            r#"{"type":"assistant","message":{"id":"m1","model":"x","content":[],"usage":{"input_tokens":5,"output_tokens":500}}}"#,
+            r#"{"type":"assistant","message":{"id":"m1","model":"x","content":[],"usage":{"input_tokens":5,"output_tokens":3}}}"#,
+        ]);
+        assert_eq!(parsed.usage.reported_main_loop, None);
+        assert_eq!(parsed.usage.turn_total().output, 500);
+        let ctx = crate::usage::LedgerContext {
+            tenant_id: ak_domain::TenantId::from_uuid(Default::default()),
+            run_id: ak_domain::RunId::from_uuid(Default::default()),
+            role: "r".into(),
+            profile: "p".into(),
+            provider: "subscription".into(),
+            default_model: "x".into(),
+            provider_cost_micros: None,
+        };
+        let drafts = crate::usage::ledger_drafts(&ctx, &parsed.usage);
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].usage.output_tokens, 500);
+    }
+
+    #[test]
+    fn legacy_limit_text_carries_reset_epoch() {
+        assert_eq!(
+            limit_reset_epoch("Claude AI usage limit reached|1791306000"),
+            Some(1_791_306_000)
+        );
+        assert_eq!(limit_reset_epoch("otra cosa|123"), None);
+        let parsed = parse(&[
+            r#"{"type":"result","subtype":"success","is_error":true,"num_turns":1,"result":"Claude AI usage limit reached|1791306000"}"#,
+        ]);
+        assert!(matches!(
+            parsed.outcome,
+            RunOutcome::Failed(FailureKind::UsageLimit {
+                resets_at: Some(1_791_306_000),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn bare_429_is_rate_limited_not_quota() {
+        let parsed = parse(&[
+            r#"{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"num_turns":1,"result":"API Error: 429 rate_limit_error"}"#,
+        ]);
+        assert!(matches!(
+            parsed.outcome,
+            RunOutcome::Failed(FailureKind::RateLimited { .. })
+        ));
+    }
+
+    #[test]
+    fn repeated_message_id_counts_once() {
         let parsed = parse(&[
             r#"{"type":"assistant","message":{"id":"m1","model":"x","content":[],"usage":{"input_tokens":5,"output_tokens":1}}}"#,
             r#"{"type":"assistant","message":{"id":"m1","model":"x","content":[],"usage":{"input_tokens":5,"output_tokens":9}}}"#,

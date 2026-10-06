@@ -59,6 +59,7 @@ impl ModelPrice {
 pub struct PriceTable {
     version: PriceVersion,
     models: BTreeMap<String, ModelPrice>,
+    max_r_out: Ratio,
 }
 
 #[derive(Deserialize)]
@@ -126,7 +127,19 @@ impl PriceTable {
                 "la tabla no tiene modelos".to_owned(),
             ));
         }
-        Ok(Self { version, models })
+        let max_r_out = models
+            .values()
+            .map(|m| m.r_out)
+            .max_by(|a, b| {
+                (u128::from(a.num) * u128::from(b.den))
+                    .cmp(&(u128::from(b.num) * u128::from(a.den)))
+            })
+            .expect("tabla no vacía");
+        Ok(Self {
+            version,
+            models,
+            max_r_out,
+        })
     }
 
     pub fn version(&self) -> &PriceVersion {
@@ -137,6 +150,16 @@ impl PriceTable {
         self.models
             .get(model)
             .ok_or_else(|| LedgerError::UnknownModel(model.to_owned()))
+    }
+
+    /// `r_out` conservador para modelos sin precio: el máximo de la tabla, así un modelo
+    /// desconocido nunca pondera menos de lo que ponderaría el más caro en output.
+    pub(crate) fn max_r_out(&self) -> Ratio {
+        self.max_r_out
+    }
+
+    pub fn max_r_out_f64(&self) -> f64 {
+        self.max_r_out.num as f64 / self.max_r_out.den as f64
     }
 
     pub fn models(&self) -> impl Iterator<Item = &str> {

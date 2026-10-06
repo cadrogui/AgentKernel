@@ -24,8 +24,10 @@ claude -p --output-format stream-json --verbose \
 Reglas del arnés:
 - La instrucción de la tarea va por **stdin**, no como argumento (no aparece en la lista de procesos ni choca con `ARG_MAX`).
 - El proceso arranca con `env_clear()`: solo recibe el `SandboxEnv` del pedido. Nada del entorno del worker (`DATABASE_URL`, `CARGO_*`...) llega al agente. Las credenciales viajan solo ahí (invariante 5); `SandboxEnv` imprime solo claves en `Debug` y redacta valores en stderr y mensajes de error.
-- El proveedor ajusta el entorno antes de lanzar (`ProviderAdapter::prepare_env`). La suscripción quita `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` y `CLAUDE_CODE_USE_{BEDROCK,VERTEX,FOUNDRY}` para que la CLI use el login de claude.ai y no facture por token.
-- Sin sandbox todavía (E3-S1): el arnés recibe binario, `cwd` y entorno; quién lo ejecuta y dónde lo decide el runner. Tampoco hay timeout propio: lo pone el runner.
+- El proveedor ajusta el entorno antes de lanzar (`ProviderAdapter::prepare_env`). La suscripción aplica una **lista blanca** (`DEFAULT_ALLOWED_ENV`: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM`, `TMPDIR`, `TZ`, `NO_COLOR`, `RTK_DB_PATH`, `RTK_TEE_DIR`, más `FactoryConfig::allowed_env`) y bloquea siempre, aunque estén en la lista, los prefijos `ANTHROPIC_`, `CLAUDE_CODE_USE_` y `AWS_` y `CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR`: cambian de proveedor, de credencial o de endpoint (`CLAUDE_CODE_USE_{BEDROCK,VERTEX,FOUNDRY,ANTHROPIC_AWS,GOOGLE_CLOUD,GATEWAY,MANTLE}`, `ANTHROPIC_{API_KEY,AUTH_TOKEN,BASE_URL,API_HOST,UNIX_SOCKET,BEDROCK_BASE_URL,FOUNDRY_API_KEY,CUSTOM_HEADERS}`, `AWS_BEARER_TOKEN_BEDROCK`) y harían facturar por token o desviar el tráfico.
+- Tope de tiempo obligatorio (`RunRequest::timeout`). La CLI corre en un grupo de procesos propio; al vencer se mata el grupo entero (`killpg`), así caen también los nietos que heredaron stdout. Resultado `Failed(Timeout)` con el uso medido hasta ese momento. Si la CLI termina y algo de su grupo sigue vivo en segundo plano, también se mata: nada sobrevive a la corrida ni retiene el pipe.
+- Todo texto que viene del proceso (`errors`, extracto de línea corrupta, mensajes de API, login y límite, cola de stderr) se redacta con el entorno completo del pedido antes de quedar en el `RunResult`.
+- Sin sandbox todavía (E3-S1): el arnés recibe binario, `cwd` y entorno; quién lo ejecuta y dónde lo decide el runner.
 
 ## Flags verificadas en 2.1.285
 
@@ -63,7 +65,7 @@ Cada línea de stdout es un objeto JSON con `type`. Tipos que lee el parser (`cr
 - `system` / `subtype: "init"`: `session_id`, `model`, `tools`, `apiKeySource`, `claude_code_version`.
 - `assistant`: `message.{id, model, content[], usage}`, `parent_tool_use_id`, `error?`, `session_id`.
   - `usage`: `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, `output_tokens`, y `cache_creation.{ephemeral_5m_input_tokens, ephemeral_1h_input_tokens}`.
-  - **Trampa:** la CLI emite **un evento por bloque de contenido** (thinking, tool_use, text) con el **mismo `message.id` y el uso repetido**. Sumar eventos duplica el uso. El parser se queda con el último uso de cada `message.id`.
+  - **Trampa:** la CLI emite **un evento por bloque de contenido** (thinking, tool_use, text) con el **mismo `message.id` y el uso repetido**. Sumar eventos duplica el uso. El parser toma el **máximo campo a campo** de cada `message.id` (un evento tardío con menos salida no achica lo medido, aun sin `result`).
   - `error` (en el mensaje sintético que la CLI fabrica ante un error de API, `model: "<synthetic>"`, uso en cero): `authentication_failed, oauth_org_not_allowed, account_on_hold, verification_required, billing_error, rate_limit, overloaded, invalid_request, model_not_found, server_error, unknown, max_output_tokens, cloud_credential_error`.
   - Mensajes con `parent_tool_use_id` (subagentes) no entran en el total del loop principal.
 - `rate_limit_event`: `rate_limit_info.{status: allowed|allowed_warning|rejected, resetsAt (epoch s), rateLimitType: five_hour|seven_day|seven_day_opus|seven_day_sonnet|...}`.
@@ -77,7 +79,9 @@ Cada corrida termina en un `RunOutcome`:
 |---|---|---|
 | no se pudo lanzar el binario | `Failed(Spawn)` | `failed` |
 | `error: authentication_failed`, o texto de error "Not logged in" / "Invalid API key" / "Please run /login" | `Failed(NotLoggedIn)` | `failed` |
-| `rate_limit_event` con `status: rejected`, `error: rate_limit`, `api_error_status: 429` o texto "You've hit your … limit" / "usage limit" | `Failed(UsageLimit { resets_at, limit_type })` | `failed` |
+| `rate_limit_event` con `status: rejected`, texto "You've hit your … limit" / "usage limit", o el formato heredado `"Claude AI usage limit reached\|<epoch>"` (de ahí sale `resets_at`) | `Failed(UsageLimit { resets_at, limit_type })` | `failed` |
+| `error: rate_limit` o `api_error_status: 429` sin las señales anteriores | `Failed(RateLimited)`; **solo la suscripción** lo reclasifica como `UsageLimit` (`ProviderAdapter::refine_outcome`) | `failed` |
+| venció `RunRequest::timeout` | `Failed(Timeout)` | `failed` |
 | una línea que no es JSON u objeto sin `type` | `Failed(CorruptOutput { line })` | `failed` |
 | sin evento `result` | `Failed(MissingResult)` | `failed` |
 | `result.subtype = success` y `!is_error` | `Completed` | `finished` (`completed`) |
@@ -91,6 +95,8 @@ Los casos están grabados en `crates/drivers/tests/fixtures/stream/*.jsonl` y lo
 ## Asientos en el ledger
 
 `ak_drivers::ledger_drafts(ctx, usage)` convierte el uso de una corrida en `EntryDraft` de `ak-ledger`: un asiento por modelo y por TTL de escritura de cache (si un turno escribe en 5m y 1h, el segundo asiento lleva solo la escritura de 1h, sin repetir input ni output). La suscripción informa `provider_cost_micros = 0` (tarifa plana); los tokens ponderados se calculan igual con la tabla de precios.
+
+Un modelo que no está en la tabla (p. ej. `claude-opus-5-5[1m]`, que la CLI informa para el contexto de 1M, o un id auxiliar nuevo en `modelUsage`) **no se descarta**: `ak_ledger::price` lo asienta marcado `unpriced`, con los tokens crudos completos, `weighted_tokens` con el `r_out` máximo de la tabla (conservador), `cost_micros` NULL salvo que el proveedor informe costo, y la `price_version` vigente.
 
 ## Suscripción: login y límite (E4-S5)
 

@@ -5,9 +5,14 @@ mod stream;
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, Signal, kill_process_group};
 
 use crate::capabilities::Capabilities;
 use crate::env::SandboxEnv;
@@ -17,6 +22,8 @@ use crate::port::{FailureKind, Harness, ProviderAdapter, RunOutcome, RunRequest,
 use crate::usage::RunUsage;
 
 use stream::StreamParser;
+
+pub(crate) use stream::limit_reset_epoch;
 
 const STDERR_TAIL_BYTES: usize = 2048;
 
@@ -125,10 +132,20 @@ impl ClaudeCodeCli {
     }
 
     fn execute(&self, spec: &ProfileSpec, request: &RunRequest, env: &SandboxEnv) -> RunResult {
+        let failed = |kind: FailureKind| RunResult {
+            outcome: RunOutcome::Failed(kind),
+            session_id: None,
+            num_turns: None,
+            usage: RunUsage::default(),
+            directive: None,
+        };
+        // Grupo de procesos propio: al vencer el tope se mata el grupo entero, incluidos los
+        // nietos que heredaron stdout y mantendrían el pipe abierto.
         let spawned = self
             .command(env)
             .args(self.args(spec, request))
             .current_dir(&request.cwd)
+            .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -136,20 +153,19 @@ impl ClaudeCodeCli {
         let mut child = match spawned {
             Ok(child) => child,
             Err(e) => {
-                return RunResult {
-                    outcome: RunOutcome::Failed(FailureKind::Spawn {
-                        message: env.redact(&e.to_string()),
-                    }),
-                    session_id: None,
-                    num_turns: None,
-                    usage: RunUsage::default(),
-                    directive: None,
-                };
+                return failed(FailureKind::Spawn {
+                    message: e.to_string(),
+                });
+            }
+        };
+        let group = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
+        let kill_group = || {
+            if let Some(pgid) = group {
+                // ESRCH: el grupo ya no existe; no hay nada que matar.
+                let _ = kill_process_group(pgid, Signal::KILL);
             }
         };
 
-        // stdin y stderr en hilos propios: si el proceso llena un pipe mientras leemos otro,
-        // no hay deadlock.
         let task = request.task.clone();
         let stdin = child.stdin.take();
         let writer = thread::spawn(move || {
@@ -158,38 +174,104 @@ impl ClaudeCodeCli {
                 let _ = stdin.write_all(task.as_bytes());
             }
         });
+
+        let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
         let stderr = child.stderr.take();
+        let stderr_sink = Arc::clone(&stderr_buf);
         let stderr_reader = thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut stderr) = stderr {
-                let _ = stderr.read_to_end(&mut buf);
+            let Some(stderr) = stderr else { return };
+            let mut chunk = [0u8; 4096];
+            let mut reader = BufReader::new(stderr);
+            while let Ok(n) = reader.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let mut buf = stderr_sink.lock().unwrap_or_else(|e| e.into_inner());
+                buf.extend_from_slice(&chunk[..n]);
+                let excess = buf.len().saturating_sub(STDERR_TAIL_BYTES);
+                buf.drain(..excess);
             }
-            buf
         });
 
-        let mut parser = StreamParser::default();
-        if let Some(stdout) = child.stdout.take() {
+        // El parser es compartido para conservar el uso medido aunque el lector no termine
+        // (un proceso fuera del grupo que retenga el pipe).
+        let parser = Arc::new(Mutex::new(StreamParser::default()));
+        let stdout = child.stdout.take();
+        let parser_sink = Arc::clone(&parser);
+        let stdout_reader = thread::spawn(move || {
+            let Some(stdout) = stdout else { return };
             for (i, line) in BufReader::new(stdout).split(b'\n').enumerate() {
-                match line {
-                    Ok(bytes) => parser.feed(i + 1, &String::from_utf8_lossy(&bytes)),
-                    Err(_) => break,
-                }
+                let Ok(bytes) = line else { break };
+                parser_sink
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .feed(i + 1, &String::from_utf8_lossy(&bytes));
             }
-        }
-        let _ = writer.join();
-        let stderr_bytes = stderr_reader.join().unwrap_or_default();
-        let exit_code = child.wait().ok().and_then(|s| s.code());
+        });
 
-        let tail_start = stderr_bytes.len().saturating_sub(STDERR_TAIL_BYTES);
-        let stderr_tail = env.redact(&String::from_utf8_lossy(&stderr_bytes[tail_start..]));
+        let started = Instant::now();
+        let deadline = started + request.timeout;
+        let mut timed_out = false;
+        let mut cleaned_after_exit = false;
+        while !stdout_reader.is_finished() {
+            if Instant::now() >= deadline {
+                timed_out = true;
+                kill_group();
+                break;
+            }
+            // La CLI terminó pero algo de su grupo sigue con stdout abierto: se limpia.
+            if !cleaned_after_exit && matches!(child.try_wait(), Ok(Some(_))) {
+                cleaned_after_exit = true;
+                kill_group();
+            }
+            thread::sleep(POLL);
+        }
+        if !timed_out {
+            // Restos del grupo (procesos en segundo plano) no sobreviven a la corrida.
+            kill_group();
+        }
+        let exit_code = child.wait().ok().and_then(|s| s.code());
+        wait_finished(&stdout_reader, DRAIN_GRACE);
+        wait_finished(&stderr_reader, DRAIN_GRACE);
+        if writer.is_finished() {
+            let _ = writer.join();
+        }
+        if stdout_reader.is_finished() {
+            let _ = stdout_reader.join();
+        }
+        if stderr_reader.is_finished() {
+            let _ = stderr_reader.join();
+        }
+
+        let stderr_tail = {
+            let buf = stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+        let parser = std::mem::take(&mut *parser.lock().unwrap_or_else(|e| e.into_inner()));
         let parsed = parser.finish(exit_code, stderr_tail);
+        let outcome = if timed_out {
+            let after_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            RunOutcome::Failed(FailureKind::Timeout { after_ms })
+        } else {
+            parsed.outcome
+        };
         RunResult {
-            outcome: parsed.outcome,
+            outcome,
             session_id: parsed.session_id,
             num_turns: parsed.num_turns,
             usage: parsed.usage,
             directive: None,
         }
+    }
+}
+
+const POLL: Duration = Duration::from_millis(20);
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+fn wait_finished<T>(handle: &thread::JoinHandle<T>, grace: Duration) {
+    let until = Instant::now() + grace;
+    while !handle.is_finished() && Instant::now() < until {
+        thread::sleep(POLL);
     }
 }
 
@@ -213,6 +295,11 @@ impl Harness for ClaudeCodeCli {
         let mut env = request.env.clone();
         provider.prepare_env(&mut env);
         let mut result = self.execute(spec, request, &env);
+        // Se redacta con el entorno completo del pedido, también lo que el proveedor quitó:
+        // todo texto del proceso pasa por aquí antes de quedar en el resultado (invariante 5).
+        result.outcome = provider
+            .refine_outcome(result.outcome)
+            .redacted(&request.env);
         result.directive = provider.directive_for(&spec.role, &result.outcome);
         result
     }

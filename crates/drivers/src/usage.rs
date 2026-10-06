@@ -24,6 +24,17 @@ impl TokenCounts {
         *self == Self::default()
     }
 
+    /// Máximo campo a campo.
+    pub fn max_each(&self, o: &Self) -> Self {
+        Self {
+            input: self.input.max(o.input),
+            cache_write_5m: self.cache_write_5m.max(o.cache_write_5m),
+            cache_write_1h: self.cache_write_1h.max(o.cache_write_1h),
+            cache_read: self.cache_read.max(o.cache_read),
+            output: self.output.max(o.output),
+        }
+    }
+
     /// Tokens del prefijo que entraron sin cache en el turno: `input + cache_creation`.
     pub fn uncached_prefix(&self) -> u64 {
         self.input + self.cache_write()

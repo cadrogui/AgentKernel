@@ -1,5 +1,6 @@
 use std::fmt;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use ak_domain::{RunId, RunState};
 
@@ -38,6 +39,11 @@ pub trait ProviderAdapter: Send + Sync {
     /// Costo que informa el proveedor y que manda sobre la tabla de precios (0 en tarifa
     /// plana). `None`: se valoriza con la tabla.
     fn provider_cost_micros(&self) -> Option<u64>;
+    /// Reclasifica el resultado con lo que solo sabe el proveedor. P. ej. un 429 sin señal
+    /// de cuota es cuota agotada solo en la suscripción.
+    fn refine_outcome(&self, outcome: RunOutcome) -> RunOutcome {
+        outcome
+    }
     /// Qué hacer con el rol después de una corrida (p. ej. pausarlo si se agotó la cuota).
     fn directive_for(&self, role: &str, outcome: &RunOutcome) -> Option<RoleDirective>;
     /// Verificación al arrancar el worker.
@@ -60,6 +66,9 @@ pub struct RunRequest {
     pub task: String,
     pub resume_session: Option<String>,
     pub env: SandboxEnv,
+    /// Tope de tiempo de la corrida. Al vencer se mata el grupo de procesos completo y la
+    /// corrida termina `Failed(Timeout)` con el uso medido hasta ese momento.
+    pub timeout: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +92,11 @@ pub enum FailureKind {
         limit_type: Option<String>,
         message: String,
     },
+    /// 429 o `error: rate_limit` sin señal explícita de cuota. El proveedor decide si es
+    /// cuota agotada (`ProviderAdapter::refine_outcome`).
+    RateLimited { message: String },
+    /// Venció `RunRequest::timeout`; se mató el grupo de procesos.
+    Timeout { after_ms: u64 },
     /// Error de API distinto de límite o login (`overloaded`, `server_error`, ...).
     Api { code: String, message: String },
     /// Resultado de error de la CLI (`error_during_execution`, `error_max_budget_usd`, ...).
@@ -105,10 +119,67 @@ impl FailureKind {
             Self::Spawn { .. } => "spawn_failed",
             Self::NotLoggedIn { .. } => "not_logged_in",
             Self::UsageLimit { .. } => "usage_limit",
+            Self::RateLimited { .. } => "rate_limited",
+            Self::Timeout { .. } => "timeout",
             Self::Api { .. } => "api_error",
             Self::Execution { .. } => "execution_error",
             Self::CorruptOutput { .. } => "corrupt_output",
             Self::MissingResult { .. } => "missing_result",
+        }
+    }
+
+    /// Redacta con `env` todo texto que vino del proceso (invariante 5).
+    pub fn redacted(self, env: &SandboxEnv) -> Self {
+        let r = |s: String| env.redact(&s);
+        match self {
+            Self::Spawn { message } => Self::Spawn {
+                message: r(message),
+            },
+            Self::NotLoggedIn { message } => Self::NotLoggedIn {
+                message: r(message),
+            },
+            Self::UsageLimit {
+                resets_at,
+                limit_type,
+                message,
+            } => Self::UsageLimit {
+                resets_at,
+                limit_type: limit_type.map(r),
+                message: r(message),
+            },
+            Self::RateLimited { message } => Self::RateLimited {
+                message: r(message),
+            },
+            Self::Timeout { after_ms } => Self::Timeout { after_ms },
+            Self::Api { code, message } => Self::Api {
+                code: r(code),
+                message: r(message),
+            },
+            Self::Execution { subtype, errors } => Self::Execution {
+                subtype: r(subtype),
+                errors: errors.into_iter().map(r).collect(),
+            },
+            Self::CorruptOutput { line, excerpt } => Self::CorruptOutput {
+                line,
+                excerpt: r(excerpt),
+            },
+            Self::MissingResult {
+                exit_code,
+                stderr_tail,
+            } => Self::MissingResult {
+                exit_code,
+                stderr_tail: r(stderr_tail),
+            },
+        }
+    }
+}
+
+impl RunOutcome {
+    pub fn redacted(self, env: &SandboxEnv) -> Self {
+        match self {
+            Self::Completed => Self::Completed,
+            Self::MaxTurns => Self::MaxTurns,
+            Self::Failed(kind) => Self::Failed(kind.redacted(env)),
         }
     }
 }

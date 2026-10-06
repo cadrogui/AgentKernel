@@ -16,7 +16,7 @@ pub struct LedgerRepository {
 
 const COLUMNS: &str = "id, tenant_id, run_id, role, profile, provider, model, input_tokens, \
     cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens, weighted_tokens, \
-    cost_micros, price_version, recorded_at";
+    cost_micros, unpriced, price_version, recorded_at";
 
 impl LedgerRepository {
     pub fn new(pool: PgPool) -> Self {
@@ -28,8 +28,8 @@ impl LedgerRepository {
         let sql = format!(
             "INSERT INTO ledger_entries (tenant_id, run_id, role, profile, provider, model, \
              input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens, \
-             weighted_tokens, cost_micros, price_version) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+             weighted_tokens, cost_micros, unpriced, price_version) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
              RETURNING {COLUMNS}"
         );
         let row = sqlx::query(&sql)
@@ -45,7 +45,13 @@ impl LedgerRepository {
             .bind(to_i64(d.usage.cache_read_tokens, "cache_read_tokens")?)
             .bind(to_i64(d.usage.output_tokens, "output_tokens")?)
             .bind(to_i64(entry.weighted_tokens(), "weighted_tokens")?)
-            .bind(to_i64(entry.cost_micros(), "cost_micros")?)
+            .bind(
+                entry
+                    .cost_micros()
+                    .map(|c| to_i64(c, "cost_micros"))
+                    .transpose()?,
+            )
+            .bind(entry.unpriced())
             .bind(entry.price_version().as_str())
             .fetch_one(&self.pool)
             .await?;
@@ -112,7 +118,11 @@ fn from_row(row: &PgRow) -> Result<LedgerEntry, LedgerError> {
             provider_cost_micros: None,
         },
         weighted_tokens: to_u64(row.try_get("weighted_tokens")?, "weighted_tokens")?,
-        cost_micros: to_u64(row.try_get("cost_micros")?, "cost_micros")?,
+        cost_micros: row
+            .try_get::<Option<i64>, _>("cost_micros")?
+            .map(|c| to_u64(c, "cost_micros"))
+            .transpose()?,
+        unpriced: row.try_get("unpriced")?,
         price_version: row.try_get("price_version")?,
         recorded_at,
     })

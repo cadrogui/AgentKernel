@@ -74,6 +74,10 @@ pub struct FactoryConfig {
     pub claude_bin: PathBuf,
     /// Entorno para verificar el login de la CLI (HOME, PATH).
     pub probe_env: SandboxEnv,
+    /// Variables que se suman a la lista blanca del entorno de la CLI con suscripción
+    /// (`subscription::DEFAULT_ALLOWED_ENV`). Los prefijos `ANTHROPIC_`, `CLAUDE_CODE_USE_` y
+    /// `AWS_` se bloquean igual.
+    pub allowed_env: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -250,6 +254,7 @@ impl ProfileFactory {
             ProviderKind::Subscription => Box::new(SubscriptionAdapter::new(
                 claude,
                 self.config.probe_env.clone(),
+                &self.config.allowed_env,
             )),
             ProviderKind::AnthropicApi
             | ProviderKind::Bedrock

@@ -50,6 +50,7 @@ dependencies = [
  "ak-domain",
  "ak-ledger",
  "ak-store",
+ "rustix",
  "serde",
  "serde_json",
  "sqlx",

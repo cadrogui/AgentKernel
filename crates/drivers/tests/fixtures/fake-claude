@@ -3,9 +3,12 @@
 # con el formato de Claude Code 2.1.285 (docs/reference/claude-code-headless.md).
 #
 # Variables (las pone el test en el entorno de la corrida):
-#   FAKE_CLAUDE_SCENARIO  success | max_turns | usage_limit | corrupt | not_logged_in
+#   FAKE_CLAUDE_SCENARIO  success | max_turns | usage_limit | corrupt | not_logged_in |
+#                         unpriced | hang | background | leaky_errors | leaky_corrupt
 #   FAKE_CLAUDE_AUTH      subscription | api_key | none   (para `auth status`)
-#   FAKE_CLAUDE_RECORD    directorio donde dejar argv, claves del entorno, stdin y cwd
+#   FAKE_CLAUDE_RECORD    directorio donde dejar argv, claves del entorno, stdin, cwd y
+#                         el pid del nieto en segundo plano
+#   AK_TEST_SECRET        secreto de prueba que los escenarios leaky_* filtran a la salida
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -32,20 +35,52 @@ if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
     esac
 fi
 
-if [ -n "${FAKE_CLAUDE_RECORD:-}" ]; then
-    printf '%s\n' "$@" > "$FAKE_CLAUDE_RECORD/argv"
+record="${FAKE_CLAUDE_RECORD:-}"
+if [ -n "$record" ]; then
+    printf '%s\n' "$@" > "$record/argv"
     # Solo las claves: el archivo no debe tener valores.
-    env | cut -d= -f1 | sort > "$FAKE_CLAUDE_RECORD/env_keys"
-    cat > "$FAKE_CLAUDE_RECORD/stdin"
-    pwd > "$FAKE_CLAUDE_RECORD/cwd"
+    env | cut -d= -f1 | sort > "$record/env_keys"
+    cat > "$record/stdin"
+    pwd > "$record/cwd"
 else
     cat > /dev/null
 fi
 
+secret="${AK_TEST_SECRET:-}"
 scenario="${FAKE_CLAUDE_SCENARIO:-success}"
-cat "$here/stream/$scenario.jsonl"
-
 case "$scenario" in
-    success) exit 0 ;;
-    *) exit 1 ;;
+    success)
+        cat "$here/stream/success.jsonl"
+        exit 0
+        ;;
+    unpriced)
+        cat "$here/stream/unpriced.jsonl"
+        exit 0
+        ;;
+    hang)
+        # Emite uso y se cuelga, con un nieto que también retiene stdout.
+        cat "$here/stream/hang.jsonl"
+        (sleep 60) &
+        echo $! > "$record/grandchild_pid"
+        sleep 60
+        ;;
+    background)
+        # Termina bien, pero deja un nieto en segundo plano con stdout heredado.
+        cat "$here/stream/success.jsonl"
+        (sleep 60; echo tarde) &
+        echo $! > "$record/grandchild_pid"
+        exit 0
+        ;;
+    leaky_errors)
+        printf '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"session_id":"s","errors":["fallo con token %s"]}\n' "$secret"
+        exit 1
+        ;;
+    leaky_corrupt)
+        printf 'basura con %s\n' "$secret"
+        exit 1
+        ;;
+    *)
+        cat "$here/stream/$scenario.jsonl"
+        exit 1
+        ;;
 esac

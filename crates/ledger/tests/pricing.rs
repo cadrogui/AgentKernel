@@ -39,7 +39,7 @@ fn acceptance_example_weighs_40000() {
     let model = table.model("test-medium").unwrap();
     assert_eq!(model.r_out_f64(), 5.0);
     let u = usage(10_000, 5_000, CacheTtl::OneHour, 100_000, 2_000);
-    assert_eq!(weighted_tokens(&u, model).unwrap(), 40_000);
+    assert_eq!(weighted_tokens(&u, model), 40_000);
 }
 
 #[test]
@@ -47,7 +47,7 @@ fn five_minute_writes_weigh_1_25() {
     let table = table_v1();
     let model = table.model("test-medium").unwrap();
     let u = usage(0, 4_000, CacheTtl::FiveMinutes, 0, 0);
-    assert_eq!(weighted_tokens(&u, model).unwrap(), 5_000);
+    assert_eq!(weighted_tokens(&u, model), 5_000);
 }
 
 #[test]
@@ -56,12 +56,12 @@ fn rounding_is_half_up() {
     let model = table.model("test-medium").unwrap();
     // 0.1 × 15 = 1.5 → 2.
     assert_eq!(
-        weighted_tokens(&usage(0, 0, CacheTtl::None, 15, 0), model).unwrap(),
+        weighted_tokens(&usage(0, 0, CacheTtl::None, 15, 0), model),
         2
     );
     // 1.25 × 1 = 1.25 → 1.
     assert_eq!(
-        weighted_tokens(&usage(0, 1, CacheTtl::FiveMinutes, 0, 0), model).unwrap(),
+        weighted_tokens(&usage(0, 1, CacheTtl::FiveMinutes, 0, 0), model),
         1
     );
 }
@@ -75,11 +75,11 @@ fn priced_entry_freezes_version_and_cost() {
             "test-medium",
             usage(10_000, 5_000, CacheTtl::OneHour, 100_000, 2_000),
         ),
-    )
-    .unwrap();
+    );
     assert_eq!(entry.weighted_tokens(), 40_000);
     // 10k×3 + 5k×6 + 100k×0.3 + 2k×15 micro-USD.
-    assert_eq!(entry.cost_micros(), 120_000);
+    assert_eq!(entry.cost_micros(), Some(120_000));
+    assert!(!entry.unpriced());
     assert_eq!(entry.price_version().as_str(), "sha-v1");
 }
 
@@ -89,9 +89,8 @@ fn local_provider_costs_zero_but_weighs() {
     let entry = price(
         &table,
         draft("test-local", usage(1_000, 0, CacheTtl::None, 0, 100)),
-    )
-    .unwrap();
-    assert_eq!(entry.cost_micros(), 0);
+    );
+    assert_eq!(entry.cost_micros(), Some(0));
     assert_eq!(entry.weighted_tokens(), 1_400);
 }
 
@@ -100,29 +99,44 @@ fn provider_reported_cost_wins_over_table() {
     let table = table_v1();
     let mut u = usage(1_000, 0, CacheTtl::None, 0, 100);
     u.provider_cost_micros = Some(0);
-    let entry = price(&table, draft("test-medium", u)).unwrap();
-    assert_eq!(entry.cost_micros(), 0);
+    let entry = price(&table, draft("test-medium", u));
+    assert_eq!(entry.cost_micros(), Some(0));
     assert!(entry.weighted_tokens() > 0);
 }
 
 #[test]
-fn unknown_model_is_an_error() {
-    let err = price(
-        &table_v1(),
-        draft("no-existe", usage(1, 0, CacheTtl::None, 0, 1)),
-    )
-    .unwrap_err();
-    assert!(matches!(err, LedgerError::UnknownModel(m) if m == "no-existe"));
+fn unknown_model_gets_conservative_unpriced_entry() {
+    let table = table_v1();
+    // r_out máximo de la tabla v1: test-medium (5), test-small (5), test-local (4).
+    assert_eq!(table.max_r_out_f64(), 5.0);
+    for model in ["claude-opus-5-5[1m]", "no-existe"] {
+        let u = usage(10_000, 5_000, CacheTtl::OneHour, 100_000, 2_000);
+        let entry = price(&table, draft(model, u));
+        assert!(entry.unpriced(), "{model}");
+        assert_eq!(entry.cost_micros(), None);
+        assert_eq!(entry.weighted_tokens(), 40_000);
+        assert_eq!(entry.draft().usage, u, "tokens crudos completos");
+        assert_eq!(entry.price_version().as_str(), "sha-v1");
+    }
 }
 
 #[test]
-fn cache_write_without_ttl_is_rejected() {
-    let err = price(
+fn unpriced_keeps_provider_cost() {
+    let mut u = usage(1, 0, CacheTtl::None, 0, 1);
+    u.provider_cost_micros = Some(0);
+    let entry = price(&table_v1(), draft("no-existe", u));
+    assert!(entry.unpriced());
+    assert_eq!(entry.cost_micros(), Some(0));
+}
+
+#[test]
+fn cache_write_without_ttl_is_kept_as_5m() {
+    let entry = price(
         &table_v1(),
-        draft("test-medium", usage(0, 10, CacheTtl::None, 0, 0)),
-    )
-    .unwrap_err();
-    assert!(matches!(err, LedgerError::InconsistentUsage(_)));
+        draft("test-medium", usage(0, 4_000, CacheTtl::None, 0, 0)),
+    );
+    assert_eq!(entry.draft().usage.cache_write_ttl, CacheTtl::FiveMinutes);
+    assert_eq!(entry.weighted_tokens(), 5_000);
 }
 
 #[test]

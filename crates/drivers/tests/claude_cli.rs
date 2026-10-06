@@ -9,6 +9,7 @@ use ak_drivers::{
     SandboxEnv, ledger_drafts,
 };
 use common::{API_KEY, SECRET, base_env, dev_profile, factory_for, fixtures, internal_tenant};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const PREFIX_TARGET: u64 = 15_000;
@@ -137,8 +138,11 @@ fn credentials_never_in_args_and_env_is_isolated() {
     let keys: Vec<&str> = keys.lines().collect();
     // Llega lo que el pedido declara...
     assert!(keys.contains(&"AK_TEST_SECRET"));
-    // ...menos lo que el proveedor suscripción quita...
-    assert!(!keys.contains(&"ANTHROPIC_API_KEY"));
+    // ...menos lo que el proveedor suscripción quita (lista blanca + prefijos bloqueados)...
+    for var in common::PROVIDER_SWITCHES {
+        assert!(!keys.contains(&var), "{var} llegó a la CLI");
+    }
+    assert!(!keys.contains(&"DATABASE_URL"));
     // ...y nada heredado del proceso del worker (cargo exporta CARGO_* a los tests).
     assert!(!keys.iter().any(|k| k.starts_with("CARGO")), "{keys:?}");
 
@@ -243,6 +247,7 @@ fn missing_binary_is_a_failed_run_not_a_panic() {
         internal_tenant: internal_tenant(),
         claude_bin: fixtures().join("no-existe"),
         probe_env: base_env(),
+        allowed_env: common::test_allowed_env(),
     });
     let role = factory
         .load_role_file(&fixtures().join("roles/dev_subscription.toml"))
@@ -302,4 +307,85 @@ fn version_matches_pinned() {
     let cli = ClaudeCodeCli::new(common::fake_claude());
     let env: SandboxEnv = base_env();
     assert_eq!(cli.version(&env).unwrap(), "2.1.285");
+}
+
+fn pid_alive(pid_file: &str) -> bool {
+    let pid: i32 = pid_file.trim().parse().unwrap();
+    let pid = rustix::process::Pid::from_raw(pid).unwrap();
+    // El nieto queda huérfano y lo recoge init; se le da un momento.
+    for _ in 0..100 {
+        if rustix::process::test_kill_process(pid).is_err() {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+#[test]
+fn hung_cli_times_out_kills_group_and_keeps_partial_usage() {
+    let mut s = common::scenario("hang");
+    s.request.timeout = Duration::from_millis(800);
+    let started = Instant::now();
+    let result = dev_profile().run(&s.request);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(
+            result.outcome,
+            RunOutcome::Failed(FailureKind::Timeout { .. })
+        ),
+        "{:?}",
+        result.outcome
+    );
+    assert_eq!(result.terminal_state(), (RunState::Failed, "timeout"));
+    assert_eq!(result.usage.turns.len(), 1);
+    assert_eq!(result.usage.turn_total().output, 44);
+    let profile = dev_profile();
+    let drafts = ledger_drafts(
+        &profile.ledger_context(internal_tenant(), s.request.run_id),
+        &result.usage,
+    );
+    assert_eq!(drafts[0].usage.cache_write_tokens, 8_600);
+    assert!(!pid_alive(&common::read(&s.record, "grandchild_pid")));
+}
+
+#[test]
+fn background_grandchild_with_inherited_stdout_does_not_hold_the_run() {
+    let mut s = common::scenario("background");
+    s.request.timeout = Duration::from_secs(30);
+    let started = Instant::now();
+    let result = dev_profile().run(&s.request);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(result.outcome, RunOutcome::Completed);
+    assert_eq!(result.usage.matches_reported(), Some(true));
+    assert!(!pid_alive(&common::read(&s.record, "grandchild_pid")));
+}
+
+#[test]
+fn process_text_is_redacted_before_it_reaches_the_result() {
+    for scenario in ["leaky_errors", "leaky_corrupt"] {
+        let s = common::scenario(scenario);
+        let result = dev_profile().run(&s.request);
+        assert!(
+            matches!(
+                result.outcome,
+                RunOutcome::Failed(
+                    FailureKind::Execution { .. } | FailureKind::CorruptOutput { .. }
+                )
+            ),
+            "{scenario}: {:?}",
+            result.outcome
+        );
+        let shown = format!("{result:?}");
+        assert!(!shown.contains(SECRET), "{scenario}: {shown}");
+        assert!(shown.contains("***"), "{scenario}: {shown}");
+    }
 }
