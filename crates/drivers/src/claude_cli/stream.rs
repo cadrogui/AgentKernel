@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::env::SandboxEnv;
 use crate::port::{FailureKind, RunOutcome};
 use crate::usage::{RunUsage, TokenCounts, TurnUsage};
 
@@ -150,6 +151,9 @@ pub(crate) struct StreamParser {
     limit: Option<LimitSignal>,
     api_error: Option<ApiErrorSignal>,
     corrupt: Option<(usize, String)>,
+    /// Entorno con el que se redacta la línea corrupta antes de recortarla: recortar
+    /// primero podría partir un secreto y dejar un fragmento que ya no coincide.
+    redactor: SandboxEnv,
 }
 
 pub(crate) struct Parsed {
@@ -160,6 +164,13 @@ pub(crate) struct Parsed {
 }
 
 impl StreamParser {
+    pub fn new(redactor: SandboxEnv) -> Self {
+        Self {
+            redactor,
+            ..Self::default()
+        }
+    }
+
     /// Procesa una línea de stdout (numerada desde 1). Una línea inválida marca la corrida
     /// como corrupta pero no detiene el parseo: el uso posterior también se cuenta.
     pub fn feed(&mut self, line_no: usize, line: &str) {
@@ -188,7 +199,12 @@ impl StreamParser {
 
     fn mark_corrupt(&mut self, line_no: usize, line: &str) {
         if self.corrupt.is_none() {
-            let excerpt: String = line.chars().take(EXCERPT_LEN).collect();
+            let excerpt: String = self
+                .redactor
+                .redact(line)
+                .chars()
+                .take(EXCERPT_LEN)
+                .collect();
             self.corrupt = Some((line_no, excerpt));
         }
     }

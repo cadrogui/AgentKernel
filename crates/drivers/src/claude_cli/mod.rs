@@ -26,6 +26,9 @@ use stream::StreamParser;
 pub(crate) use stream::limit_reset_epoch;
 
 const STDERR_TAIL_BYTES: usize = 2048;
+/// Lo que se retiene de stderr mientras corre: más que la cola final para poder redactar
+/// antes de recortar.
+const STDERR_WINDOW_BYTES: usize = 16 * 1024;
 
 /// Lanza `claude -p` con nuestro prompt y nada del usuario. Quién lo ejecuta y dónde (el
 /// sandbox de E3-S1) se decide afuera: el arnés recibe binario, `cwd` y entorno.
@@ -131,7 +134,15 @@ impl ClaudeCodeCli {
         ))
     }
 
-    fn execute(&self, spec: &ProfileSpec, request: &RunRequest, env: &SandboxEnv) -> RunResult {
+    /// `env` es el entorno del proceso; `redactor`, el del pedido completo (incluye lo que
+    /// el proveedor quitó), con el que se redacta todo texto antes de recortarlo.
+    fn execute(
+        &self,
+        spec: &ProfileSpec,
+        request: &RunRequest,
+        env: &SandboxEnv,
+        redactor: &SandboxEnv,
+    ) -> RunResult {
         let failed = |kind: FailureKind| RunResult {
             outcome: RunOutcome::Failed(kind),
             session_id: None,
@@ -188,14 +199,14 @@ impl ClaudeCodeCli {
                 }
                 let mut buf = stderr_sink.lock().unwrap_or_else(|e| e.into_inner());
                 buf.extend_from_slice(&chunk[..n]);
-                let excess = buf.len().saturating_sub(STDERR_TAIL_BYTES);
+                let excess = buf.len().saturating_sub(STDERR_WINDOW_BYTES);
                 buf.drain(..excess);
             }
         });
 
         // El parser es compartido para conservar el uso medido aunque el lector no termine
         // (un proceso fuera del grupo que retenga el pipe).
-        let parser = Arc::new(Mutex::new(StreamParser::default()));
+        let parser = Arc::new(Mutex::new(StreamParser::new(redactor.clone())));
         let stdout = child.stdout.take();
         let parser_sink = Arc::clone(&parser);
         let stdout_reader = thread::spawn(move || {
@@ -245,11 +256,16 @@ impl ClaudeCodeCli {
 
         let stderr_tail = {
             let buf = stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
-            String::from_utf8_lossy(&buf).into_owned()
+            stderr_tail(&buf, redactor)
         };
         let parser = std::mem::take(&mut *parser.lock().unwrap_or_else(|e| e.into_inner()));
         let parsed = parser.finish(exit_code, stderr_tail);
-        let outcome = if timed_out {
+        // Una señal de límite gana sobre el timeout: la causa es la cuota y el rol se pausa.
+        let limit_seen = matches!(
+            parsed.outcome,
+            RunOutcome::Failed(FailureKind::UsageLimit { .. } | FailureKind::RateLimited { .. })
+        );
+        let outcome = if timed_out && !limit_seen {
             let after_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             RunOutcome::Failed(FailureKind::Timeout { after_ms })
         } else {
@@ -267,6 +283,26 @@ impl ClaudeCodeCli {
 
 const POLL: Duration = Duration::from_millis(20);
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+/// Redacta la ventana de stderr y después se queda con la cola. Si la ventana o la cola
+/// empiezan a mitad de línea, esa primera línea se descarta: podría empezar con la cola de
+/// un secreto partido que ya no coincide con nada.
+fn stderr_tail(window: &[u8], redactor: &SandboxEnv) -> String {
+    let redacted = redactor.redact(&String::from_utf8_lossy(window));
+    let window_cut = window.len() >= STDERR_WINDOW_BYTES;
+    let mut start = redacted.len().saturating_sub(STDERR_TAIL_BYTES);
+    while !redacted.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = &redacted[start..];
+    if start == 0 && !window_cut {
+        return tail.to_owned();
+    }
+    match tail.split_once('\n') {
+        Some((_, rest)) => rest.to_owned(),
+        None => "[stderr recortado]".to_owned(),
+    }
+}
 
 fn wait_finished<T>(handle: &thread::JoinHandle<T>, grace: Duration) {
     let until = Instant::now() + grace;
@@ -294,12 +330,14 @@ impl Harness for ClaudeCodeCli {
     ) -> RunResult {
         let mut env = request.env.clone();
         provider.prepare_env(&mut env);
-        let mut result = self.execute(spec, request, &env);
+        let mut result = self.execute(spec, request, &env, &request.env);
         // Se redacta con el entorno completo del pedido, también lo que el proveedor quitó:
         // todo texto del proceso pasa por aquí antes de quedar en el resultado (invariante 5).
         result.outcome = provider
             .refine_outcome(result.outcome)
             .redacted(&request.env);
+        result.session_id = result.session_id.map(|s| request.env.redact(&s));
+        result.usage = result.usage.redacted(&request.env);
         result.directive = provider.directive_for(&spec.role, &result.outcome);
         result
     }

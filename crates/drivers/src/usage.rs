@@ -4,6 +4,8 @@ use std::ops::Add;
 use ak_domain::{CacheTtl, RunId, TenantId, Usage};
 use ak_ledger::EntryDraft;
 
+use crate::env::SandboxEnv;
+
 /// Conteo de tokens con la escritura de cache separada por TTL. Un turno puede escribir en
 /// los dos TTL a la vez; el `Usage` canónico tiene uno solo, por eso la separación vive acá.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -105,6 +107,27 @@ impl RunUsage {
                 && reported.cache_read == sum.cache_read
                 && reported.output == sum.output,
         )
+    }
+
+    /// Redacta los nombres de modelo (vienen del proceso).
+    pub fn redacted(self, env: &SandboxEnv) -> Self {
+        Self {
+            turns: self
+                .turns
+                .into_iter()
+                .map(|t| TurnUsage {
+                    message_id: env.redact(&t.message_id),
+                    model: env.redact(&t.model),
+                    counts: t.counts,
+                })
+                .collect(),
+            reported_main_loop: self.reported_main_loop,
+            reported_by_model: self
+                .reported_by_model
+                .into_iter()
+                .map(|(m, c)| (env.redact(&m), c))
+                .collect(),
+        }
     }
 
     pub fn first_turn(&self) -> Option<&TurnUsage> {

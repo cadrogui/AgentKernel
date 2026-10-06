@@ -284,3 +284,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: inyectar con tablas con punto (`[dependencies.ak-x]` + `path = ...`), válidas con o sin sección previa; el caso "dependencia directa" usa un crate que nadie importa (broker) y el ciclo ledger → drivers se prueba aparte esperando "cargo tree falló".
 - Trigger: un crate del plano de control gana su primera dependencia, o falla el selftest con "duplicate key".
 - Aplicaciones: 1
+
+### L-062 · Redactar después de recortar deja fragmentos del secreto · 2026-10-06 · estado: ACTIVA
+- Síntoma: Re-QA vio `sk-test-SE` en el extracto de línea corrupta (recorte a 120) y `23456789` en la cola de stderr (recorte a 2048); además, con un valor del entorno que es prefijo del secreto, quedaba la cola del secreto, y `session_id`/`model` no se redactaban. Y un timeout de 0,8 s en tests en paralelo cortó antes de que el falso emitiera el turno (test inestable).
+- Causa raíz: el recorte partía el secreto antes de buscarlo; los valores se reemplazaban en orden de clave, no de longitud; la redacción cubría solo los campos de error.
+- Regla: redactar siempre sobre el texto completo y recortar después; si el recorte empieza a mitad de línea, descartar esa línea. Reemplazar valores de más largo a más corto. Todo string que viene del proceso (ids, modelos, errores) pasa por el redactor. Los tests de timeout usan topes de segundos, no de cientos de ms.
+- Trigger: cualquier `take(n)`, `drain` o cola de texto de un proceso externo; cualquier timeout corto en un test con procesos.
+- Aplicaciones: 1

@@ -325,7 +325,7 @@ fn pid_alive(pid_file: &str) -> bool {
 #[test]
 fn hung_cli_times_out_kills_group_and_keeps_partial_usage() {
     let mut s = common::scenario("hang");
-    s.request.timeout = Duration::from_millis(800);
+    s.request.timeout = Duration::from_secs(3);
     let started = Instant::now();
     let result = dev_profile().run(&s.request);
     assert!(
@@ -367,6 +367,61 @@ fn background_grandchild_with_inherited_stdout_does_not_hold_the_run() {
     assert_eq!(result.outcome, RunOutcome::Completed);
     assert_eq!(result.usage.matches_reported(), Some(true));
     assert!(!pid_alive(&common::read(&s.record, "grandchild_pid")));
+}
+
+/// Ningún fragmento de 6 o más caracteres del secreto aparece en `shown`.
+fn leaks_fragment(shown: &str) -> Option<String> {
+    let chars: Vec<char> = SECRET.chars().collect();
+    (0..=chars.len() - 6)
+        .map(|i| chars[i..i + 6].iter().collect::<String>())
+        .find(|frag| shown.contains(frag.as_str()))
+}
+
+#[test]
+fn truncation_never_leaves_secret_fragments() {
+    for scenario in ["leaky_corrupt", "leaky_stderr"] {
+        let s = common::scenario(scenario);
+        let result = dev_profile().run(&s.request);
+        let shown = format!("{result:?}");
+        assert_eq!(leaks_fragment(&shown), None, "{scenario}: {shown}");
+    }
+}
+
+#[test]
+fn session_id_and_model_are_redacted() {
+    let s = common::scenario("leaky_ids");
+    let result = dev_profile().run(&s.request);
+    assert_eq!(result.outcome, RunOutcome::Completed);
+    let shown = format!("{result:?}");
+    assert_eq!(leaks_fragment(&shown), None, "{shown}");
+    assert_eq!(result.session_id.as_deref(), Some("***"));
+    assert_eq!(result.usage.turns[0].model, "m-***");
+}
+
+#[test]
+fn usage_limit_before_timeout_keeps_quota_and_pause() {
+    let mut s = common::scenario("limit_hang");
+    s.request.timeout = Duration::from_secs(3);
+    let result = dev_profile().run(&s.request);
+    assert!(
+        matches!(
+            result.outcome,
+            RunOutcome::Failed(FailureKind::UsageLimit {
+                resets_at: Some(1_791_306_000),
+                ..
+            })
+        ),
+        "{:?}",
+        result.outcome
+    );
+    assert!(matches!(
+        result.directive,
+        Some(RoleDirective::Pause {
+            reason: PauseReason::SubscriptionQuota,
+            ..
+        })
+    ));
+    assert_eq!(result.usage.turns.len(), 1);
 }
 
 #[test]

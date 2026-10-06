@@ -45,15 +45,20 @@ impl SandboxEnv {
     }
 
     /// Reemplaza en `text` cualquier valor del entorno de 8 o más caracteres. Se aplica a
-    /// todo texto del proceso que se guarde (stderr, mensajes de error).
+    /// todo texto del proceso que se guarde (stderr, mensajes de error, ids). Los valores se
+    /// reemplazan de más largo a más corto: si uno es prefijo de otro, reemplazar primero el
+    /// corto dejaría a la vista la cola del largo.
     pub fn redact(&self, text: &str) -> String {
-        let mut out = text.to_owned();
-        for value in self.0.values() {
-            if value.len() >= 8 {
-                out = out.replace(value.as_str(), "***");
-            }
-        }
-        out
+        let mut values: Vec<&str> = self
+            .0
+            .values()
+            .map(String::as_str)
+            .filter(|v| v.len() >= 8)
+            .collect();
+        values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+        values
+            .into_iter()
+            .fold(text.to_owned(), |out, v| out.replace(v, "***"))
     }
 }
 
@@ -73,6 +78,16 @@ mod tests {
         let shown = format!("{env:?}");
         assert!(shown.contains("GITHUB_TOKEN"));
         assert!(!shown.contains("supersecret"));
+    }
+
+    #[test]
+    fn redact_handles_values_that_prefix_others() {
+        // "AAA_PREFIX" ordena antes que "SECRET" y su valor es prefijo del secreto.
+        let env = SandboxEnv::new()
+            .with("AAA_PREFIX", "sk-test-SECRET")
+            .with("SECRET", "sk-test-SECRETVALUE-0123456789");
+        let out = env.redact("token=sk-test-SECRETVALUE-0123456789 y sk-test-SECRET");
+        assert_eq!(out, "token=*** y ***");
     }
 
     #[test]
