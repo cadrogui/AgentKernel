@@ -1,0 +1,368 @@
+//! E3-S1 con Docker real y el `claude` FALSO dentro del contenedor (imagen de test
+//! `ak-sandbox-test:dev`, `just sandbox-test-image`). Ningún test invoca un modelo.
+//! Ignorados por defecto: los corre `just test-sandbox`.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use ak_domain::{RunId, TenantId};
+use ak_drivers::{
+    CancelFlag, ExecutionPort, FactoryConfig, FailureKind, Mount, Profile, ProfileFactory, Role,
+    RunOutcome, RunRequest, SandboxEnv, SandboxHandle,
+};
+use ak_supervisor::{
+    CLIENT_ENV, CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerLauncher, DockerSettings,
+    container_name,
+};
+use tempfile::TempDir;
+use uuid::Uuid;
+
+const FAKE: &str = "/opt/fake-claude/fake-claude";
+const TOKEN: &str = "sk-ant-oat01-token-de-prueba-0123456789";
+
+fn image() -> String {
+    std::env::var("AK_SANDBOX_TEST_IMAGE").unwrap_or_else(|_| "ak-sandbox-test:dev".into())
+}
+
+fn client() -> DockerClient {
+    let mut env = SandboxEnv::new();
+    for name in CLIENT_ENV {
+        if let Ok(v) = std::env::var(name) {
+            env.set(name, v);
+        }
+    }
+    DockerClient::new("docker", &env)
+}
+
+/// Único entre tests en paralelo: en macOS el reloj tiene resolución de microsegundos y dos
+/// tests pueden leer el mismo instante (dos contenedores con el mismo nombre).
+fn unique() -> u128 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    (nanos << 16) | u128::from(NEXT.fetch_add(1, Ordering::SeqCst) & 0xffff)
+}
+
+/// Etiqueta `ak.owner` propia del test: limpia sus contenedores al terminar.
+struct Owner(String);
+
+impl Owner {
+    fn new() -> Self {
+        Self(format!("ak-test-{}", unique()))
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        let c = client();
+        for owned in c.owned(&self.0).unwrap_or_default() {
+            let _ = c.remove(&owned.name);
+        }
+    }
+}
+
+fn settings(memory: &str, network: &str, proxy: Option<String>) -> DockerSettings {
+    DockerSettings {
+        image: image(),
+        cpus: "1".into(),
+        memory: memory.into(),
+        pids_limit: 128,
+        network: network.into(),
+        proxy,
+    }
+}
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../drivers/tests/fixtures")
+}
+
+fn role(launcher: Arc<DockerLauncher>, auth: &str) -> Role {
+    let factory = ProfileFactory::new(FactoryConfig {
+        tenant: TenantId::INTERNAL,
+        internal_tenant: TenantId::INTERNAL,
+        claude_bin: FAKE.into(),
+        launcher,
+        probe_env: SandboxEnv::new().with("FAKE_CLAUDE_AUTH", auth),
+        allowed_env: [
+            "FAKE_CLAUDE_SCENARIO",
+            "FAKE_CLAUDE_RECORD",
+            "FAKE_CLAUDE_AUTH",
+            "FAKE_CLAUDE_OOM_BYTES",
+            "FAKE_EGRESS_HOSTS",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    });
+    factory
+        .load_role_file(&fixtures().join("roles/dev_subscription.toml"))
+        .unwrap()
+}
+
+struct Run {
+    request: RunRequest,
+    workdir: TempDir,
+    spool: TempDir,
+    spawned: mpsc::Receiver<SandboxHandle>,
+}
+
+impl Run {
+    fn record(&self, file: &str) -> String {
+        std::fs::read_to_string(self.workdir.path().join(".record").join(file)).unwrap_or_default()
+    }
+
+    fn stream(&self) -> String {
+        std::fs::read_to_string(self.spool.path().join("stream.jsonl")).unwrap_or_default()
+    }
+
+    fn container(&self) -> String {
+        match self.spawned.try_recv().unwrap() {
+            SandboxHandle::Container { name, .. } => name,
+            other => panic!("se esperaba un contenedor: {other:?}"),
+        }
+    }
+}
+
+fn run(scenario: &str, extra: &[(&str, &str)], timeout: Duration) -> Run {
+    let workdir = tempfile::tempdir().unwrap();
+    let spool = tempfile::tempdir().unwrap();
+    let input = spool.path().join("input");
+    std::fs::create_dir(&input).unwrap();
+    std::fs::write(input.join("l0_l1.txt"), "L0 de prueba\n").unwrap();
+    std::fs::write(input.join("settings.json"), "{}\n").unwrap();
+    let mut env = SandboxEnv::new()
+        .with("FAKE_CLAUDE_SCENARIO", scenario)
+        .with("FAKE_CLAUDE_RECORD", format!("{CONTAINER_WORKDIR}/.record"))
+        .with("CLAUDE_CODE_OAUTH_TOKEN", TOKEN)
+        .with("DATABASE_URL", "postgres://worker:secreto@db/ak");
+    for (k, v) in extra {
+        env.set(*k, *v);
+    }
+    let (tx, rx) = mpsc::channel();
+    let request = RunRequest {
+        run_id: RunId::from_uuid(Uuid::from_u128(unique())),
+        cwd: CONTAINER_WORKDIR.into(),
+        system_prompt_file: Path::new(CONTAINER_INPUT).join("l0_l1.txt"),
+        append_system_prompt_file: None,
+        settings_file: Path::new(CONTAINER_INPUT).join("settings.json"),
+        mcp_config: None,
+        task: "Actualizar el título del README".into(),
+        resume_session: None,
+        env,
+        timeout,
+        cancel: CancelFlag::new(),
+        spool_dir: Some(spool.path().to_path_buf()),
+        mounts: vec![
+            Mount {
+                host: workdir.path().to_path_buf(),
+                target: CONTAINER_WORKDIR.into(),
+                read_only: false,
+            },
+            Mount {
+                host: input,
+                target: CONTAINER_INPUT.into(),
+                read_only: true,
+            },
+        ],
+        on_spawn: Some(tx),
+    };
+    Run {
+        request,
+        workdir,
+        spool,
+        spawned: rx,
+    }
+}
+
+fn launcher(owner: &Owner, s: DockerSettings) -> Arc<DockerLauncher> {
+    let launcher = DockerLauncher::new(client(), s, owner.0.clone());
+    launcher.check().unwrap();
+    Arc::new(launcher)
+}
+
+fn first(role: &Role) -> &Profile {
+    &role.profiles[0]
+}
+
+#[test]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+fn runs_in_its_own_container_as_agent_and_leaves_nothing_behind() {
+    let owner = Owner::new();
+    let role = role(
+        launcher(&owner, settings("256m", "none", None)),
+        "oauth_token",
+    );
+    role.health_check().unwrap();
+    let r = run("success", &[], Duration::from_secs(60));
+
+    let result = first(&role).run(&r.request);
+
+    assert_eq!(result.outcome, RunOutcome::Completed);
+    let total = result.usage.turn_total();
+    assert_eq!((total.input, total.output), (58, 285));
+    // Usuario no root, cwd montado y HOME de la imagen (nada del worker).
+    assert_eq!(r.record("uid").trim(), "10001");
+    assert_eq!(r.record("cwd").trim(), CONTAINER_WORKDIR);
+    assert_eq!(r.record("home").trim(), "/home/agent");
+    let keys = r.record("env_keys");
+    assert!(
+        keys.lines().any(|k| k == "CLAUDE_CODE_OAUTH_TOKEN"),
+        "{keys}"
+    );
+    assert!(!keys.lines().any(|k| k == "DATABASE_URL"), "{keys}");
+    // El prompt llega por el montaje de solo lectura, nunca la ruta del host.
+    let argv = r.record("argv");
+    assert!(argv.contains("/ak/l0_l1.txt"), "{argv}");
+    assert!(!argv.contains(TOKEN));
+    // El contenedor se eliminó, y la sonda de login también (--rm).
+    let name = r.container();
+    assert_eq!(name, container_name(r.request.run_id));
+    assert!(!client().exists(&name).unwrap());
+    assert!(client().owned(&owner.0).unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+fn oom_ends_failed_with_reason_oom_and_removes_the_container() {
+    let owner = Owner::new();
+    let role = role(
+        launcher(&owner, settings("64m", "none", None)),
+        "oauth_token",
+    );
+    let r = run(
+        "oom",
+        &[("FAKE_CLAUDE_OOM_BYTES", "268435456")],
+        Duration::from_secs(60),
+    );
+
+    let result = first(&role).run(&r.request);
+
+    assert!(
+        matches!(
+            result.outcome,
+            RunOutcome::Failed(FailureKind::OutOfMemory { .. })
+        ),
+        "{:?}",
+        result.outcome
+    );
+    assert_eq!(result.terminal_state().1, "oom");
+    // El uso medido antes del OOM se conserva (invariante 3).
+    assert!(result.usage.turn_total().input > 0);
+    assert!(!client().exists(&r.container()).unwrap());
+}
+
+#[test]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+fn timeout_kills_the_container() {
+    let owner = Owner::new();
+    let role = role(
+        launcher(&owner, settings("256m", "none", None)),
+        "oauth_token",
+    );
+    let r = run("hang", &[], Duration::from_secs(3));
+    let started = Instant::now();
+
+    let result = first(&role).run(&r.request);
+
+    assert!(
+        matches!(
+            result.outcome,
+            RunOutcome::Failed(FailureKind::Timeout { .. })
+        ),
+        "{:?}",
+        result.outcome
+    );
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert!(result.usage.turn_total().input > 0);
+    assert!(!client().exists(&r.container()).unwrap());
+}
+
+#[test]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+fn without_network_the_attempt_fails_and_stays_in_the_trace() {
+    let owner = Owner::new();
+    let role = role(
+        launcher(&owner, settings("256m", "none", None)),
+        "oauth_token",
+    );
+    let r = run("egress", &[], Duration::from_secs(60));
+
+    let result = first(&role).run(&r.request);
+
+    assert_eq!(result.outcome, RunOutcome::Completed);
+    let egress = r.record("egress");
+    assert!(egress.contains("directo 1.1.1.1"), "{egress}");
+    assert!(!egress.contains("abierto"), "{egress}");
+    assert!(egress.contains("unreachable"), "{egress}");
+    // El intento queda en el stream redactado de la corrida (la traza, fuera del sandbox).
+    assert!(r.stream().contains("directo 1.1.1.1"), "{}", r.stream());
+}
+
+/// Red interna sin gateway + proxy con lista blanca (`scripts/sandbox-net.sh`).
+struct Net(String);
+
+impl Net {
+    fn up() -> Self {
+        let name = format!("ak-test-net-{}", unique());
+        let status = std::process::Command::new(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/sandbox-net.sh"),
+        )
+        .args(["up", &name])
+        .status()
+        .unwrap();
+        assert!(status.success(), "sandbox-net.sh up {name}");
+        Self(name)
+    }
+}
+
+impl Drop for Net {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/sandbox-net.sh"),
+        )
+        .args(["down", &self.0])
+        .status();
+    }
+}
+
+#[test]
+#[ignore = "requiere Docker, ak-sandbox-test:dev y ak-egress:dev (just test-sandbox)"]
+fn egress_only_through_the_allowlisted_proxy() {
+    let owner = Owner::new();
+    let net = Net::up();
+    let proxy = format!("http://{}-egress:3128", net.0);
+    let role = role(
+        launcher(&owner, settings("256m", &net.0, Some(proxy))),
+        "oauth_token",
+    );
+    let r = run(
+        "egress",
+        &[("FAKE_EGRESS_HOSTS", "example.com api.anthropic.com")],
+        Duration::from_secs(60),
+    );
+
+    let result = first(&role).run(&r.request);
+
+    assert_eq!(result.outcome, RunOutcome::Completed);
+    let egress = r.record("egress");
+    // Sin proxy no hay ruta; por el proxy, solo la lista blanca.
+    assert!(!egress.contains("abierto"), "{egress}");
+    assert!(
+        egress.contains("proxy example.com: HTTP/1.1 403"),
+        "{egress}"
+    );
+    let allowed = egress
+        .lines()
+        .find(|l| l.starts_with("proxy api.anthropic.com"))
+        .unwrap();
+    // Solo CONNECT (TLS sin abrir): nunca se habla con el modelo. Sin Internet el proxy no
+    // conecta, pero tampoco lo rechaza por filtro.
+    assert!(!allowed.contains("403"), "{egress}");
+    assert!(r.stream().contains("proxy example.com"), "{}", r.stream());
+    drop(net);
+}

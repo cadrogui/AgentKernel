@@ -1,0 +1,31 @@
+{
+  "correlation_id": "01920000-0000-7000-8000-000000000002",
+  "dedupe_key": "github:delivery:delivery-workflow_run.completed_failure",
+  "id": "01920000-0000-7000-8000-000000000001",
+  "kind": "workflow_run.completed",
+  "occurred_at": "2026-10-06T13:52:12Z",
+  "payload": {
+    "action": "completed",
+    "conclusion": "failure",
+    "failed": true,
+    "head_branch": "fix/payments-timeout",
+    "head_sha": "9c3f1a7e2b4d5c6e7f8091a2b3c4d5e6f7a8b9c0",
+    "html_url": "https://github.com/acme/api/actions/runs/33000000001",
+    "name": "CI",
+    "pull_requests": [
+      42
+    ],
+    "run_attempt": 1,
+    "sender": "agentkernel[bot]",
+    "status": "completed",
+    "trigger": "pull_request",
+    "workflow_run_id": 33000000001
+  },
+  "raw_ref": "sha256:0fc8644d6186d7f772f0c752f016dcf12d267c68a4a41e8f45287b032ee09ed4",
+  "source": "github",
+  "subject": {
+    "pr": 42,
+    "repo": "acme/api"
+  },
+  "tenant_id": "00000000-0000-0000-0000-000000000001"
+}

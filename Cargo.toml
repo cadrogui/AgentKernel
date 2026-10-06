@@ -11,10 +11,12 @@ rust-version = "1.92"
 ak-api = { path = "crates/api" }
 ak-cli = { path = "crates/cli" }
 ak-domain = { path = "crates/domain" }
+ak-ingress = { path = "crates/ingress" }
 ak-drivers = { path = "crates/drivers" }
 ak-ledger = { path = "crates/ledger" }
 ak-scheduler = { path = "crates/scheduler" }
 ak-store = { path = "crates/store" }
+ak-supervisor = { path = "crates/supervisor" }
 ak-telemetry = { path = "crates/telemetry" }
 axum = "0.8.9"
 # API keys (E9-S1, ADR-0021): secreto de getrandom, SHA-256 en hex y comparación en tiempo constante.
@@ -26,6 +28,8 @@ subtle = "2.6.1"
 utoipa = { version = "5.5.0", features = ["uuid", "chrono", "preserve_order"] }
 # Test de contrato de la API: valida respuestas contra los schemas del OpenAPI.
 jsonschema = { version = "0.58.5", default-features = false }
+# Ingress (E1-S2..S4): HMAC-SHA256 de firmas de webhooks (hex, sha2, subtle y jsonschema ya están arriba).
+hmac = "0.12"
 # chrono sin `clock`: el dominio no lee la hora del sistema.
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
 proptest = "1"

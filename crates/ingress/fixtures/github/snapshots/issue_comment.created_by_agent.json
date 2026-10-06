@@ -1,0 +1,26 @@
+{
+  "correlation_id": "01920000-0000-7000-8000-000000000002",
+  "dedupe_key": "github:delivery:delivery-issue_comment.created_by_agent",
+  "id": "01920000-0000-7000-8000-000000000001",
+  "kind": "pr_comment.created",
+  "occurred_at": "2026-10-06T13:45:00Z",
+  "payload": {
+    "action": "created",
+    "author": "agentkernel[bot]",
+    "body": "Agregué el test `retry_exhausted` en 4e5f6a7.",
+    "body_truncated": false,
+    "comment_id": 5000000002,
+    "html_url": "https://github.com/acme/api/pull/42#issuecomment-5000000002",
+    "issue_url": "https://github.com/acme/api/pull/42",
+    "sender": "agentkernel[bot]",
+    "title": "fix: timeout del cliente de pagos"
+  },
+  "raw_ref": "sha256:696544c6c204ad93246cac3ec910107895e8b83fd62cb8df90f6c33dde18928e",
+  "source": "github",
+  "subject": {
+    "pr": 42,
+    "repo": "acme/api",
+    "self_actor": true
+  },
+  "tenant_id": "00000000-0000-0000-0000-000000000001"
+}

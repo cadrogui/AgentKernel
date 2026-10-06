@@ -71,11 +71,10 @@ async fn happy_path_create_run_verify_close(pool: PgPool) {
         let mode = std::fs::metadata(&spool).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
         for file in [
-            "pgid.dead",
             "stream.jsonl",
             "usage.json",
-            "l0_l1.txt",
-            "settings.json",
+            "input/l0_l1.txt",
+            "input/settings.json",
         ] {
             assert!(spool.join(file).is_file(), "{file}");
         }
@@ -84,7 +83,7 @@ async fn happy_path_create_run_verify_close(pool: PgPool) {
     let l0 = |run: &ak_worker::RunReport| {
         std::fs::read(
             ak_worker::RunPaths::new(s.workspaces.path(), run.run_id)
-                .spool
+                .input
                 .join("l0_l1.txt"),
         )
         .unwrap()

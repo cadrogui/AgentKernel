@@ -1,0 +1,31 @@
+{
+  "correlation_id": "01920000-0000-7000-8000-000000000002",
+  "dedupe_key": "github:delivery:delivery-push.by_agent",
+  "id": "01920000-0000-7000-8000-000000000001",
+  "kind": "push",
+  "occurred_at": "2026-10-06T13:44:00Z",
+  "payload": {
+    "after": "9c3f1a7e2b4d5c6e7f8091a2b3c4d5e6f7a8b9c0",
+    "before": "1111111111111111111111111111111111111111",
+    "commit_count": 1,
+    "compare": "https://github.com/acme/api/compare/111111111111...9c3f1a7e2b4d",
+    "created": false,
+    "deleted": false,
+    "forced": false,
+    "head_commit": {
+      "id": "9c3f1a7e2b4d5c6e7f8091a2b3c4d5e6f7a8b9c0",
+      "message": "test: cubrir reintento agotado",
+      "url": "https://github.com/acme/api/commit/9c3f1a7e2b4d5c6e7f8091a2b3c4d5e6f7a8b9c0"
+    },
+    "pusher": "agentkernel[bot]",
+    "ref": "refs/heads/fix/payments-timeout",
+    "sender": "agentkernel[bot]"
+  },
+  "raw_ref": "sha256:9c1c21dafbe176536d681cf5a012e004f04ac81180e51eba4cef5737020f2165",
+  "source": "github",
+  "subject": {
+    "repo": "acme/api",
+    "self_actor": true
+  },
+  "tenant_id": "00000000-0000-0000-0000-000000000001"
+}

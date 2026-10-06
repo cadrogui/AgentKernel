@@ -1,0 +1,46 @@
+{
+  "receiver": "agentkernel",
+  "status": "firing",
+  "orgId": 1,
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": {
+        "alertname": "DiskAlmostFull",
+        "grafana_folder": "infra",
+        "environment": "staging",
+        "service": "postgres",
+        "severity": "critical"
+      },
+      "annotations": {
+        "summary": "Disco de postgres-0 al 93%"
+      },
+      "startsAt": "2026-10-06T09:15:00-03:00",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "https://grafana.acme.dev/alerting/grafana/ddx1/view?orgId=1",
+      "fingerprint": "0a1b2c3d4e5f6071",
+      "silenceURL": "https://grafana.acme.dev/alerting/silence/new?alertmanager=grafana",
+      "dashboardURL": "https://grafana.acme.dev/d/pg01?orgId=1",
+      "panelURL": "https://grafana.acme.dev/d/pg01?orgId=1&viewPanel=4",
+      "values": {
+        "B": 93.1,
+        "C": 1
+      },
+      "valueString": "[ var='B' labels={} value=93.1 ], [ var='C' labels={} value=1 ]"
+    }
+  ],
+  "groupLabels": {
+    "alertname": "DiskAlmostFull"
+  },
+  "commonLabels": {
+    "alertname": "DiskAlmostFull"
+  },
+  "commonAnnotations": {},
+  "externalURL": "https://grafana.acme.dev/",
+  "version": "1",
+  "groupKey": "{}/{}:{alertname=\"DiskAlmostFull\"}",
+  "truncatedAlerts": 0,
+  "title": "[FIRING:1] DiskAlmostFull (infra)",
+  "state": "alerting",
+  "message": "**Firing**\n\nValue: B=93.1\nLabels:\n - alertname = DiskAlmostFull\n"
+}

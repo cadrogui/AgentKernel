@@ -299,3 +299,24 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 
 ### 2026-10-06 (E9-S1 mergeada)
 - E9-S1 mergeada (QA ok): 200 tests, las 5 recetas y el demo en verde. Defecto medio de diseño: la app puede crear API keys `approve` arbitrarias con `create_api_key`. Queda como criterio de aceptación de E6-S3 (BACKLOG) y se arregla ya en E9-S2 (rol administrativo). Los bajos (Authorization duplicado, `/v1/` con barra final, esquema `bearer` en minúsculas, `key_id` en `issue.reopened`) también pasan a E9-S2.
+
+### 2026-10-06 (tanda 3, segunda parte)
+- **Entregadas, en QA:** E5-S2/E5-S3/E6-S1 (presupuestos, breaker y riesgo; QA-2) y E1-S5/E2-S1/E2-S2 (outbox, router y coalescing; QA). Las dos tocan las guardas de `issues`, `jobs` y el scheduler: la segunda en mergear hace `git merge main` en su rama.
+- **Coordinación:**
+  - un solo rol humano en la base, `agentkernel_operator` + `AK_OPERATOR_DATABASE_URL`, para presupuestos, breaker y API keys (E9-S2 lo adopta);
+  - contrato del actor propio: `payload.actor = "self"` (lo marca E1-S2);
+  - E1-S2 no cambia la firma de `append_event`.
+- **Decisiones humanas nuevas (invariante 7):** `policies/routing.toml` (la tabla está en `crates/rules/fixtures/routing.toml` hasta el PR humano) y `policies/risk.toml` + `risk_cases.toml` (borradores).
+- **En curso:** E3-S1 sandbox, E1-S2/E1-S4 ingress, E9-S2 akctl + rol operador, E10-S1 compilador por capas (ADR-0025, L-140+, 2026100716xxxx) y E8-S3 objetivos/KRs (ADR-0026, L-150+, 2026100717xxxx).
+
+### 2026-10-06 (E3-S1 entregada; QA de presupuestos)
+- E3-S1 (sandbox Docker por corrida + deuda R2) entregada; en QA-3. E3-S5 (trazas) no se hizo y queda para la próxima tanda.
+- QA devolvió E5-S2/E5-S3/E6-S1: el clasificador deja 37 comandos R3 por debajo (código en línea, `rm` fuera del cwd, `bash -lc`, alias/funciones, ssh, SQL por archivo o pipe), y el reset del breaker está concedido a la app. Devuelto con la regla "ante la duda, hacia arriba".
+- Lanzado E7-S1/E7-S3 (Slack con Socket Mode contra un servidor falso; ADR-0027, L-160+, 2026100718xxxx).
+
+### 2026-10-06 (QA de outbox/router)
+- QA devolvió E1-S5/E2-S1/E2-S2. Pasan los criterios y el estrés del invariante 2, pero hay defectos:
+  - (1) alto: issues duplicados por huella cuando se enruta en paralelo; se corrige con un índice único parcial y ON CONFLICT merge;
+  - (2) el actor propio se podía falsificar con `payload.actor`;
+  - (3) la app puede silenciar eventos vía `event_consumptions`/`issue_events`.
+- **Contrato nuevo del actor propio:** `subject.self_actor = true`, puesto solo por el ingress tras verificar al emisor, y respetado solo para fuentes `github` e `internal`. Comunicado a los agentes de router y de E1-S2.
