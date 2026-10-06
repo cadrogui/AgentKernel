@@ -306,6 +306,8 @@ r_out = precio_output / precio_input del modelo (tabla versionada)
 
 Los tokens ponderados son la métrica canónica (ADR-0010). El costo en dinero se deriva y depende del proveedor; en local es cero pero los tokens se miden igual.
 
+Implementación (E5-S1, E4-S2): `ak-ledger` calcula con aritmética entera (precios en micro-USD por MTok, `r_out` como fracción exacta, redondeo a la mitad hacia arriba) y el asiento congela `price_version` (el `git_sha` de `policies/prices.toml`). Si el `Usage` trae `provider_cost_micros` (la suscripción informa 0 por ser tarifa plana), ese costo manda sobre la tabla. Como `Usage` tiene un solo TTL, una corrida se asienta como un registro por modelo y TTL de escritura (`ak_drivers::ledger_drafts`); una corrida sin uso medido produce igual un asiento en cero. Un modelo sin precio en la tabla se asienta igual, marcado `unpriced` (tokens crudos, `r_out` máximo de la tabla, `cost_micros` NULL salvo costo del proveedor): `price` nunca descarta un borrador.
+
 ### 8.3 Puerto de ejecución
 
 ```text

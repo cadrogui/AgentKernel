@@ -1,0 +1,344 @@
+//! Arnés Claude Code CLI headless (E4-S2). Flags verificadas contra la 2.1.285
+//! (`docs/reference/claude-code-headless.md`).
+
+mod stream;
+
+use std::ffi::OsString;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, Signal, kill_process_group};
+
+use crate::capabilities::Capabilities;
+use crate::env::SandboxEnv;
+use crate::factory::ProfileSpec;
+use crate::kinds::HarnessKind;
+use crate::port::{FailureKind, Harness, ProviderAdapter, RunOutcome, RunRequest, RunResult};
+use crate::usage::RunUsage;
+
+use stream::StreamParser;
+
+pub(crate) use stream::limit_reset_epoch;
+
+const STDERR_TAIL_BYTES: usize = 2048;
+/// Lo que se retiene de stderr mientras corre: más que la cola final para poder redactar
+/// antes de recortar.
+const STDERR_WINDOW_BYTES: usize = 16 * 1024;
+
+/// Lanza `claude -p` con nuestro prompt y nada del usuario. Quién lo ejecuta y dónde (el
+/// sandbox de E3-S1) se decide afuera: el arnés recibe binario, `cwd` y entorno.
+#[derive(Debug, Clone)]
+pub struct ClaudeCodeCli {
+    bin: PathBuf,
+}
+
+impl ClaudeCodeCli {
+    pub fn new(bin: impl Into<PathBuf>) -> Self {
+        Self { bin: bin.into() }
+    }
+
+    pub fn bin(&self) -> &Path {
+        &self.bin
+    }
+
+    /// Argumentos de la corrida. Nunca llevan credenciales ni la instrucción (va por stdin).
+    pub fn args(&self, spec: &ProfileSpec, request: &RunRequest) -> Vec<OsString> {
+        let mut args: Vec<OsString> = Vec::new();
+        let mut push = |a: &str| args.push(a.into());
+        push("-p");
+        push("--output-format");
+        push("stream-json");
+        // stream-json en modo -p exige --verbose.
+        push("--verbose");
+        // Sin settings de usuario, proyecto ni local: la CLI acepta la lista vacía.
+        push("--setting-sources=");
+        push("--permission-mode");
+        push("dontAsk");
+        push("--strict-mcp-config");
+        push("--model");
+        push(&spec.model);
+        push("--max-turns");
+        push(&spec.max_turns.to_string());
+        let tools = spec.tools.join(",");
+        // --tools fija qué definiciones entran al prompt (L0 mínimo); --allowedTools las
+        // aprueba sin preguntar. En dontAsk, lo que no está permitido se niega.
+        push("--tools");
+        push(&tools);
+        push("--allowedTools");
+        push(&tools);
+
+        args.push("--system-prompt-file".into());
+        args.push(request.system_prompt_file.clone().into());
+        if let Some(l2) = &request.append_system_prompt_file {
+            args.push("--append-system-prompt-file".into());
+            args.push(l2.clone().into());
+        }
+        args.push("--settings".into());
+        args.push(request.settings_file.clone().into());
+        if let Some(mcp) = &request.mcp_config {
+            args.push("--mcp-config".into());
+            args.push(mcp.clone().into());
+        }
+        if let Some(session) = &request.resume_session {
+            args.push("--resume".into());
+            args.push(session.into());
+        }
+        args
+    }
+
+    fn command(&self, env: &SandboxEnv) -> Command {
+        let mut cmd = Command::new(&self.bin);
+        cmd.env_clear();
+        for (k, v) in env.iter() {
+            cmd.env(k, v);
+        }
+        cmd
+    }
+
+    /// `claude --version`, para comparar con `infra/versions.toml` (L-001).
+    pub fn version(&self, env: &SandboxEnv) -> Result<String, String> {
+        let out = self
+            .command(env)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| env.redact(&e.to_string()))?;
+        if !out.status.success() {
+            return Err(format!("claude --version salió con {}", out.status));
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        Ok(text
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_owned())
+    }
+
+    /// `claude auth status --json`: devuelve (exit ok, stdout). Lo usa la verificación de
+    /// login del proveedor suscripción. stdout incluye el email: no se guarda ni se loguea.
+    pub(crate) fn auth_status(&self, env: &SandboxEnv) -> Result<(bool, String), String> {
+        let out = self
+            .command(env)
+            .args(["auth", "status", "--json"])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| env.redact(&e.to_string()))?;
+        Ok((
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        ))
+    }
+
+    /// `env` es el entorno del proceso; `redactor`, el del pedido completo (incluye lo que
+    /// el proveedor quitó), con el que se redacta todo texto antes de recortarlo.
+    fn execute(
+        &self,
+        spec: &ProfileSpec,
+        request: &RunRequest,
+        env: &SandboxEnv,
+        redactor: &SandboxEnv,
+    ) -> RunResult {
+        let failed = |kind: FailureKind| RunResult {
+            outcome: RunOutcome::Failed(kind),
+            session_id: None,
+            num_turns: None,
+            usage: RunUsage::default(),
+            directive: None,
+        };
+        // Grupo de procesos propio: al vencer el tope se mata el grupo entero, incluidos los
+        // nietos que heredaron stdout y mantendrían el pipe abierto.
+        let spawned = self
+            .command(env)
+            .args(self.args(spec, request))
+            .current_dir(&request.cwd)
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(e) => {
+                return failed(FailureKind::Spawn {
+                    message: e.to_string(),
+                });
+            }
+        };
+        let group = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
+        let kill_group = || {
+            if let Some(pgid) = group {
+                // ESRCH: el grupo ya no existe; no hay nada que matar.
+                let _ = kill_process_group(pgid, Signal::KILL);
+            }
+        };
+
+        let task = request.task.clone();
+        let stdin = child.stdin.take();
+        let writer = thread::spawn(move || {
+            if let Some(mut stdin) = stdin {
+                // Si el proceso cerró stdin antes, el error se ve en el resultado.
+                let _ = stdin.write_all(task.as_bytes());
+            }
+        });
+
+        let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let stderr = child.stderr.take();
+        let stderr_sink = Arc::clone(&stderr_buf);
+        let stderr_reader = thread::spawn(move || {
+            let Some(stderr) = stderr else { return };
+            let mut chunk = [0u8; 4096];
+            let mut reader = BufReader::new(stderr);
+            while let Ok(n) = reader.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let mut buf = stderr_sink.lock().unwrap_or_else(|e| e.into_inner());
+                buf.extend_from_slice(&chunk[..n]);
+                let excess = buf.len().saturating_sub(STDERR_WINDOW_BYTES);
+                buf.drain(..excess);
+            }
+        });
+
+        // El parser es compartido para conservar el uso medido aunque el lector no termine
+        // (un proceso fuera del grupo que retenga el pipe).
+        let parser = Arc::new(Mutex::new(StreamParser::new(redactor.clone())));
+        let stdout = child.stdout.take();
+        let parser_sink = Arc::clone(&parser);
+        let stdout_reader = thread::spawn(move || {
+            let Some(stdout) = stdout else { return };
+            for (i, line) in BufReader::new(stdout).split(b'\n').enumerate() {
+                let Ok(bytes) = line else { break };
+                parser_sink
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .feed(i + 1, &String::from_utf8_lossy(&bytes));
+            }
+        });
+
+        let started = Instant::now();
+        let deadline = started + request.timeout;
+        let mut timed_out = false;
+        let mut cleaned_after_exit = false;
+        while !stdout_reader.is_finished() {
+            if Instant::now() >= deadline {
+                timed_out = true;
+                kill_group();
+                break;
+            }
+            // La CLI terminó pero algo de su grupo sigue con stdout abierto: se limpia.
+            if !cleaned_after_exit && matches!(child.try_wait(), Ok(Some(_))) {
+                cleaned_after_exit = true;
+                kill_group();
+            }
+            thread::sleep(POLL);
+        }
+        if !timed_out {
+            // Restos del grupo (procesos en segundo plano) no sobreviven a la corrida.
+            kill_group();
+        }
+        let exit_code = child.wait().ok().and_then(|s| s.code());
+        wait_finished(&stdout_reader, DRAIN_GRACE);
+        wait_finished(&stderr_reader, DRAIN_GRACE);
+        if writer.is_finished() {
+            let _ = writer.join();
+        }
+        if stdout_reader.is_finished() {
+            let _ = stdout_reader.join();
+        }
+        if stderr_reader.is_finished() {
+            let _ = stderr_reader.join();
+        }
+
+        let stderr_tail = {
+            let buf = stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
+            stderr_tail(&buf, redactor)
+        };
+        let parser = std::mem::take(&mut *parser.lock().unwrap_or_else(|e| e.into_inner()));
+        let parsed = parser.finish(exit_code, stderr_tail);
+        // Una señal de límite gana sobre el timeout: la causa es la cuota y el rol se pausa.
+        let limit_seen = matches!(
+            parsed.outcome,
+            RunOutcome::Failed(FailureKind::UsageLimit { .. } | FailureKind::RateLimited { .. })
+        );
+        let outcome = if timed_out && !limit_seen {
+            let after_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            RunOutcome::Failed(FailureKind::Timeout { after_ms })
+        } else {
+            parsed.outcome
+        };
+        RunResult {
+            outcome,
+            session_id: parsed.session_id,
+            num_turns: parsed.num_turns,
+            usage: parsed.usage,
+            directive: None,
+        }
+    }
+}
+
+const POLL: Duration = Duration::from_millis(20);
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+/// Redacta la ventana de stderr y después se queda con la cola. Si la ventana o la cola
+/// empiezan a mitad de línea, esa primera línea se descarta: podría empezar con la cola de
+/// un secreto partido que ya no coincide con nada.
+fn stderr_tail(window: &[u8], redactor: &SandboxEnv) -> String {
+    let redacted = redactor.redact(&String::from_utf8_lossy(window));
+    let window_cut = window.len() >= STDERR_WINDOW_BYTES;
+    let mut start = redacted.len().saturating_sub(STDERR_TAIL_BYTES);
+    while !redacted.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = &redacted[start..];
+    if start == 0 && !window_cut {
+        return tail.to_owned();
+    }
+    match tail.split_once('\n') {
+        Some((_, rest)) => rest.to_owned(),
+        None => "[stderr recortado]".to_owned(),
+    }
+}
+
+fn wait_finished<T>(handle: &thread::JoinHandle<T>, grace: Duration) {
+    let until = Instant::now() + grace;
+    while !handle.is_finished() && Instant::now() < until {
+        thread::sleep(POLL);
+    }
+}
+
+impl Harness for ClaudeCodeCli {
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::ClaudeCodeCli
+    }
+
+    /// Con la CLI la plataforma no controla breakpoints ni TTL de cache, ni las herramientas
+    /// de contexto de la API: todo en falso (los decide la CLI).
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::NONE
+    }
+
+    fn run(
+        &self,
+        spec: &ProfileSpec,
+        provider: &dyn ProviderAdapter,
+        request: &RunRequest,
+    ) -> RunResult {
+        let mut env = request.env.clone();
+        provider.prepare_env(&mut env);
+        let mut result = self.execute(spec, request, &env, &request.env);
+        // Se redacta con el entorno completo del pedido, también lo que el proveedor quitó:
+        // todo texto del proceso pasa por aquí antes de quedar en el resultado (invariante 5).
+        result.outcome = provider
+            .refine_outcome(result.outcome)
+            .redacted(&request.env);
+        result.session_id = result.session_id.map(|s| request.env.redact(&s));
+        result.usage = result.usage.redacted(&request.env);
+        result.directive = provider.directive_for(&spec.role, &result.outcome);
+        result
+    }
+}

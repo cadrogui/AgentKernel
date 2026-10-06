@@ -1,0 +1,311 @@
+//! Fábrica de perfiles (E4-S1): construye `Profile` (arnés × proveedor) desde
+//! `roles/*.toml` y rechaza en el arranque las combinaciones inválidas.
+
+use std::path::{Path, PathBuf};
+
+use ak_domain::{RunId, TenantId};
+use serde::Deserialize;
+
+use crate::capabilities::Capabilities;
+use crate::claude_cli::ClaudeCodeCli;
+use crate::env::SandboxEnv;
+use crate::kinds::{HarnessKind, ProviderKind};
+use crate::port::{ExecutionPort, Harness, HealthError, ProviderAdapter, RunRequest, RunResult};
+use crate::subscription::SubscriptionAdapter;
+use crate::usage::LedgerContext;
+
+/// Perfil declarado en un rol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileSpec {
+    pub name: String,
+    pub role: String,
+    pub harness: HarnessKind,
+    pub provider: ProviderKind,
+    pub model: String,
+    pub max_turns: u32,
+    /// Herramientas mínimas del rol (`--tools` y `--allowedTools`).
+    pub tools: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FactoryError {
+    #[error("no se pudo leer {path}: {message}")]
+    Read { path: String, message: String },
+    #[error("{origin}: rol inválido: {message}")]
+    Parse { origin: String, message: String },
+    #[error("{origin}: perfil {profile:?}: combinación inválida {harness} + {provider}: {reason}")]
+    InvalidCombination {
+        origin: String,
+        profile: String,
+        harness: HarnessKind,
+        provider: ProviderKind,
+        reason: &'static str,
+    },
+    #[error(
+        "{origin}: perfil {profile:?}: el proveedor subscription es solo para el tenant interno (tenant {tenant})"
+    )]
+    SubscriptionOutsideInternalTenant {
+        origin: String,
+        profile: String,
+        tenant: TenantId,
+    },
+    #[error("{origin}: perfil {profile:?}: {what} todavía no está implementado")]
+    NotImplemented {
+        origin: String,
+        profile: String,
+        what: String,
+    },
+    #[error("{origin}: perfil {profile:?}: {message}")]
+    InvalidProfile {
+        origin: String,
+        profile: String,
+        message: String,
+    },
+}
+
+/// Configuración del worker que necesita la fábrica.
+#[derive(Debug, Clone)]
+pub struct FactoryConfig {
+    /// Tenant para el que se cargan los roles.
+    pub tenant: TenantId,
+    /// Único tenant autorizado a usar la suscripción.
+    pub internal_tenant: TenantId,
+    /// Binario `claude` (fijado en `infra/versions.toml`).
+    pub claude_bin: PathBuf,
+    /// Entorno para verificar el login de la CLI (HOME, PATH).
+    pub probe_env: SandboxEnv,
+    /// Variables que se suman a la lista blanca del entorno de la CLI con suscripción
+    /// (`subscription::DEFAULT_ALLOWED_ENV`). Los prefijos `ANTHROPIC_`, `CLAUDE_CODE_USE_` y
+    /// `AWS_` se bloquean igual.
+    pub allowed_env: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoleFile {
+    name: String,
+    tools: Vec<String>,
+    profiles: Vec<ProfileEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileEntry {
+    name: String,
+    harness: HarnessKind,
+    provider: ProviderKind,
+    model: String,
+    max_turns: u32,
+}
+
+/// Rol cargado con sus perfiles listos para correr.
+#[derive(Debug)]
+pub struct Role {
+    pub name: String,
+    pub profiles: Vec<Profile>,
+}
+
+impl Role {
+    /// Verificación al arrancar: falla con el primer perfil que no está sano.
+    pub fn health_check(&self) -> Result<(), HealthError> {
+        self.profiles.iter().try_for_each(Profile::health_check)
+    }
+}
+
+/// Perfil construido: arnés × proveedor (Bridge). Implementa el puerto de ejecución.
+pub struct Profile {
+    spec: ProfileSpec,
+    harness: Box<dyn Harness>,
+    provider: Box<dyn ProviderAdapter>,
+}
+
+impl std::fmt::Debug for Profile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Profile").field("spec", &self.spec).finish()
+    }
+}
+
+impl Profile {
+    pub fn spec(&self) -> &ProfileSpec {
+        &self.spec
+    }
+
+    pub fn health_check(&self) -> Result<(), HealthError> {
+        self.provider.health_check(&self.spec.name)
+    }
+
+    /// Contexto para convertir el uso de una corrida de este perfil en asientos.
+    pub fn ledger_context(&self, tenant_id: TenantId, run_id: RunId) -> LedgerContext {
+        LedgerContext {
+            tenant_id,
+            run_id,
+            role: self.spec.role.clone(),
+            profile: self.spec.name.clone(),
+            provider: self.spec.provider.as_str().to_owned(),
+            default_model: self.spec.model.clone(),
+            provider_cost_micros: self.provider.provider_cost_micros(),
+        }
+    }
+}
+
+impl ExecutionPort for Profile {
+    fn capabilities(&self) -> Capabilities {
+        self.harness
+            .capabilities()
+            .intersect(self.provider.capabilities())
+    }
+
+    fn run(&self, request: &RunRequest) -> RunResult {
+        self.harness
+            .run(&self.spec, self.provider.as_ref(), request)
+    }
+}
+
+pub struct ProfileFactory {
+    config: FactoryConfig,
+}
+
+impl ProfileFactory {
+    pub fn new(config: FactoryConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn load_role_file(&self, path: &Path) -> Result<Role, FactoryError> {
+        let origin = path.display().to_string();
+        let src = std::fs::read_to_string(path).map_err(|e| FactoryError::Read {
+            path: origin.clone(),
+            message: e.to_string(),
+        })?;
+        self.load_role_str(&src, &origin)
+    }
+
+    /// Carga un rol completo; el primer perfil inválido hace fallar todo el rol.
+    pub fn load_role_str(&self, src: &str, origin: &str) -> Result<Role, FactoryError> {
+        let file: RoleFile = toml::from_str(src).map_err(|e| FactoryError::Parse {
+            origin: origin.to_owned(),
+            message: e.to_string(),
+        })?;
+        if file.profiles.is_empty() {
+            return Err(FactoryError::Parse {
+                origin: origin.to_owned(),
+                message: format!("el rol {:?} no declara perfiles", file.name),
+            });
+        }
+        let profiles = file
+            .profiles
+            .into_iter()
+            .map(|p| {
+                let spec = ProfileSpec {
+                    name: p.name,
+                    role: file.name.clone(),
+                    harness: p.harness,
+                    provider: p.provider,
+                    model: p.model,
+                    max_turns: p.max_turns,
+                    tools: file.tools.clone(),
+                };
+                self.build(spec, origin)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Role {
+            name: file.name,
+            profiles,
+        })
+    }
+
+    pub fn build(&self, spec: ProfileSpec, origin: &str) -> Result<Profile, FactoryError> {
+        validate_combination(&spec, origin)?;
+        if spec.provider == ProviderKind::Subscription
+            && self.config.tenant != self.config.internal_tenant
+        {
+            return Err(FactoryError::SubscriptionOutsideInternalTenant {
+                origin: origin.to_owned(),
+                profile: spec.name,
+                tenant: self.config.tenant,
+            });
+        }
+        if spec.max_turns == 0 {
+            return Err(FactoryError::InvalidProfile {
+                origin: origin.to_owned(),
+                profile: spec.name,
+                message: "max_turns debe ser > 0".to_owned(),
+            });
+        }
+        if spec.model.trim().is_empty() {
+            return Err(FactoryError::InvalidProfile {
+                origin: origin.to_owned(),
+                profile: spec.name,
+                message: "falta el modelo".to_owned(),
+            });
+        }
+        let not_implemented = |what: String| FactoryError::NotImplemented {
+            origin: origin.to_owned(),
+            profile: spec.name.clone(),
+            what,
+        };
+        let claude = ClaudeCodeCli::new(self.config.claude_bin.clone());
+        let harness: Box<dyn Harness> = match spec.harness {
+            HarnessKind::ClaudeCodeCli => Box::new(claude.clone()),
+            HarnessKind::OwnLoop => {
+                return Err(not_implemented("el arnés own_loop (E11-S1)".into()));
+            }
+        };
+        let provider: Box<dyn ProviderAdapter> = match spec.provider {
+            ProviderKind::Subscription => Box::new(SubscriptionAdapter::new(
+                claude,
+                self.config.probe_env.clone(),
+                &self.config.allowed_env,
+            )),
+            ProviderKind::AnthropicApi
+            | ProviderKind::Bedrock
+            | ProviderKind::Vertex
+            | ProviderKind::Foundry
+            | ProviderKind::OpenaiCompat
+            | ProviderKind::Local => {
+                return Err(not_implemented(format!("el proveedor {}", spec.provider)));
+            }
+        };
+        Ok(Profile {
+            spec,
+            harness,
+            provider,
+        })
+    }
+}
+
+/// Matriz arnés × proveedor (`docs/ARCHITECTURE.md §8.3`). Exhaustiva a propósito: un
+/// arnés o proveedor nuevo no compila hasta decidir sus combinaciones.
+fn validate_combination(spec: &ProfileSpec, origin: &str) -> Result<(), FactoryError> {
+    let invalid = |reason: &'static str| FactoryError::InvalidCombination {
+        origin: origin.to_owned(),
+        profile: spec.name.clone(),
+        harness: spec.harness,
+        provider: spec.provider,
+        reason,
+    };
+    match (spec.harness, spec.provider) {
+        (HarnessKind::OwnLoop, ProviderKind::Subscription) => Err(invalid(
+            "la suscripción solo se usa a través de la CLI de Claude Code",
+        )),
+        (HarnessKind::ClaudeCodeCli, ProviderKind::OpenaiCompat | ProviderKind::Local) => Err(
+            invalid("la CLI de Claude Code solo habla con proveedores de modelos Claude"),
+        ),
+        (
+            HarnessKind::ClaudeCodeCli,
+            ProviderKind::Subscription
+            | ProviderKind::AnthropicApi
+            | ProviderKind::Bedrock
+            | ProviderKind::Vertex
+            | ProviderKind::Foundry,
+        )
+        | (
+            HarnessKind::OwnLoop,
+            ProviderKind::AnthropicApi
+            | ProviderKind::Bedrock
+            | ProviderKind::Vertex
+            | ProviderKind::Foundry
+            | ProviderKind::OpenaiCompat
+            | ProviderKind::Local,
+        ) => Ok(()),
+    }
+}

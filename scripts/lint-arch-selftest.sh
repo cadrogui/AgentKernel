@@ -36,20 +36,28 @@ fresh_copy
 printf '// relleno\npub const URL: &str = "https://api.anthropic.com/v1/messages";\n' > "$TMP/ws/crates/domain/src/injected.rs"
 expect_fail "string en fuente" "domain:crates/domain/src/injected\\.rs:2: contiene 'api\\.anthropic\\.com'"
 
+# Las inyecciones usan tablas con punto (`[dependencies.x]`): válidas aunque el crate ya
+# tenga una sección `[dependencies]`.
 fresh_copy
-printf '\n[dependencies]\nak-drivers = { path = "../drivers" }\n' >> "$TMP/ws/crates/ledger/Cargo.toml"
-expect_fail "dependencia directa" "ledger:crates/ledger/Cargo.toml:[0-9]+: depende de 'ak-drivers'"
+printf '\n[dependencies.ak-drivers]\npath = "../drivers"\n' >> "$TMP/ws/crates/broker/Cargo.toml"
+expect_fail "dependencia directa" "broker:crates/broker/Cargo.toml:[0-9]+: depende de 'ak-drivers'"
+
+# ak-drivers depende de ak-ledger: la dependencia inversa es un ciclo que cargo no
+# resuelve, y la guarda tiene que fallar igual (L-014).
+fresh_copy
+printf '\n[dependencies.ak-drivers]\npath = "../drivers"\n' >> "$TMP/ws/crates/ledger/Cargo.toml"
+expect_fail "dependencia en ciclo" "ledger: cargo tree falló"
 
 fresh_copy
-printf '\n[dependencies]\nak-gateway = { path = "../gateway" }\n' >> "$TMP/ws/crates/worldmodel/Cargo.toml"
-printf '\n[dependencies]\nak-worldmodel = { path = "../worldmodel" }\n' >> "$TMP/ws/crates/scheduler/Cargo.toml"
+printf '\n[dependencies.ak-gateway]\npath = "../gateway"\n' >> "$TMP/ws/crates/worldmodel/Cargo.toml"
+printf '\n[dependencies.ak-worldmodel]\npath = "../worldmodel"\n' >> "$TMP/ws/crates/scheduler/Cargo.toml"
 expect_fail "dependencia transitiva" "scheduler:crates/scheduler/Cargo.toml: depende transitivamente de 'ak-gateway'"
 
 fresh_copy
 mkdir -p "$TMP/ws/crates/fake-openai/src"
 printf '[package]\nname = "async-openai"\nversion = "0.0.0"\nedition = "2024"\n' > "$TMP/ws/crates/fake-openai/Cargo.toml"
 touch "$TMP/ws/crates/fake-openai/src/lib.rs"
-printf '\n[dependencies]\nllm = { package = "async-openai", path = "../fake-openai" }\n' >> "$TMP/ws/crates/policy/Cargo.toml"
+printf '\n[dependencies.llm]\npackage = "async-openai"\npath = "../fake-openai"\n' >> "$TMP/ws/crates/policy/Cargo.toml"
 expect_fail "crate externo de LLM renombrado" "policy:crates/policy/Cargo.toml:[0-9]+: depende de 'async-openai'"
 
 echo "lint-arch selftest: OK"

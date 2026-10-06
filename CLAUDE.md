@@ -61,6 +61,8 @@ Convenciones del workspace:
 - Dependencias externas declaradas una vez en `[workspace.dependencies]`; cada crate usa `dep.workspace = true`. `ak-domain` no lee reloj ni genera ids (chrono sin `clock`, uuid sin `v4`/`v7`).
 - Máquinas de estado en `ak-domain`: `impl StateMachine` con `apply` total (`match` por evento, listando todos los estados, sin `_`); los tests comparan contra tablas escritas a mano de `ARCHITECTURE.md §6`. Un cambio de transición toca código, tabla del test y §6 a la vez.
 - Toolchain: Rust 1.92 (`rust-version` en el workspace; CI la fija con `dtolnay/rust-toolchain`).
+- Tests de `ak-drivers`: siempre con el `claude` falso (`crates/drivers/tests/fixtures/fake-claude` + `stream/*.jsonl`). Nunca ejecutar `claude -p` real en tests ni al verificar flags: solo `--version` y `--help` (ver `docs/reference/claude-code-headless.md`).
+- Precios: `policies/prices.toml` (USD/MTok, invariante 7). Los tests de `ak-ledger` usan sus fixtures de `crates/ledger/tests/fixtures/`, no la tabla real.
 
 ## 1. REGLA DE ORO — Persistencia post-tarea (NO NEGOCIABLE)
 
