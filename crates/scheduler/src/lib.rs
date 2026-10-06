@@ -1,1 +1,526 @@
 #![forbid(unsafe_code)]
+//! Cola de trabajo con leases (E2-S3) y cero wakes sin trabajo (E2-S5, ADR-0003).
+//!
+//! El scheduler decide; `ak-store` tiene el SQL y `ak-domain` valida cada transición.
+//! La vivacidad es del worker (lease + heartbeat), nunca del modelo.
+
+mod clock;
+mod metrics;
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use ak_domain::{
+    CanonicalEvent, DedupeKey, EventId, EventKind, EventSource, IssueId, IssueState, JobEvent,
+    JobId, JobState, RawRef, RunEvent, RunId, Subject, TenantId,
+};
+use ak_store::jobs::{JobRecord, JobTrigger, NewJob};
+use ak_store::runs::{NewRun, RunEnd, RunOutcome};
+use ak_store::{PgConnection, PgPool, StoreError, events, issues, jobs, runs};
+use chrono::{DateTime, TimeDelta, Utc};
+
+pub use clock::{Clock, ManualClock};
+pub use metrics::{Metrics, MetricsSnapshot};
+
+/// Clave del advisory lock que serializa `schedule_actionable` entre procesos.
+const SCHEDULE_LOCK_KEY: i64 = 0x616b_5f73_6368_6564;
+
+#[derive(Debug, thiserror::Error)]
+pub enum SchedulerError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("postgres: {0}")]
+    Db(#[from] sqlx::Error),
+    #[error("json: {0}")]
+    Json(#[from] serde_json::Error),
+    /// El lease ya no es de este worker: venció y lo reencoló el reaper, o el job terminó.
+    #[error("el lease del job {job_id} ya no pertenece a este worker")]
+    LeaseLost { job_id: JobId },
+    #[error("el job {job_id} no está arrendado")]
+    NotLeased { job_id: JobId },
+    #[error("el issue {issue_id} no se puede encolar desde {state:?}")]
+    NotSchedulable {
+        issue_id: IssueId,
+        state: IssueState,
+    },
+    #[error("duración fuera de rango: {0:?}")]
+    DurationOutOfRange(Duration),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct WorkerId(String);
+
+impl WorkerId {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseConfig {
+    pub ttl: Duration,
+    /// Margen después del vencimiento antes de reencolar (latencia de red, pausas del GC).
+    pub grace: Duration,
+}
+
+impl LeaseConfig {
+    /// Cada cuánto debe latir un worker sano: un tercio del TTL (E2-S3).
+    pub fn heartbeat_interval(&self) -> Duration {
+        self.ttl / 3
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchedulerConfig {
+    pub lease: LeaseConfig,
+    /// Leases vencidos tolerados por job, por rol; el resto usa `default_max_attempts`.
+    pub max_attempts_by_role: BTreeMap<String, u32>,
+    pub default_max_attempts: u32,
+    /// Tope de issues o jobs por pasada de `schedule_actionable` y `reap_expired`.
+    pub batch_size: i64,
+}
+
+impl SchedulerConfig {
+    pub fn new(lease: LeaseConfig) -> Self {
+        Self {
+            lease,
+            max_attempts_by_role: BTreeMap::new(),
+            default_max_attempts: 3,
+            batch_size: 100,
+        }
+    }
+
+    pub fn max_attempts(&self, role: &str) -> u32 {
+        self.max_attempts_by_role
+            .get(role)
+            .copied()
+            .unwrap_or(self.default_max_attempts)
+    }
+}
+
+/// Lo que recibe un worker al tomar un job. Lo devuelve en `heartbeat` y `finish`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lease {
+    pub job_id: JobId,
+    pub issue_id: IssueId,
+    pub run_id: RunId,
+    pub tenant_id: TenantId,
+    pub role: String,
+    pub worker_id: WorkerId,
+    pub lease_until: DateTime<Utc>,
+    pub attempts: u32,
+}
+
+/// Por qué se da por perdido un lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpiryCause {
+    LeaseExpired,
+    InfraFailure,
+}
+
+impl ExpiryCause {
+    const fn run_outcome(self) -> RunOutcome {
+        match self {
+            Self::LeaseExpired => RunOutcome::LeaseExpired,
+            Self::InfraFailure => RunOutcome::InfraFailure,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::LeaseExpired => "lease_expired",
+            Self::InfraFailure => "infra_failure",
+        }
+    }
+}
+
+/// Cómo terminó la corrida, según el worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobOutcome {
+    /// Issue → `verifying`.
+    Completed,
+    /// Salió pidiendo una acción R3. Issue → `waiting_approval`.
+    AwaitingApproval,
+    /// La corrida del agente falló con artefacto. Issue → `verifying` (cuentan los verificadores).
+    Failed,
+    /// Presupuesto agotado. Job → `cancelled`, issue → `paused` (no se re-arrienda solo).
+    AbortedBudget,
+    /// Sandbox caído, worker sin recursos: se trata como lease vencido (ADR-0014).
+    InfraFailure,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Heartbeat {
+    Extended {
+        lease_until: DateTime<Utc>,
+    },
+    /// El lease ya no es de este worker: hay que abandonar la corrida.
+    Lost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Finished {
+    pub job: JobState,
+    pub issue: IssueState,
+    /// `false` si el issue terminó la corrida en el mismo estado en que la empezó.
+    pub progressed: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReapReport {
+    /// Vencidos con intentos disponibles: volvieron a `queued` con `attempts + 1`.
+    pub requeued: Vec<JobId>,
+    /// Vencidos con `attempts == max_attempts`: `failed` y evento `job.failed`.
+    pub failed: Vec<JobId>,
+}
+
+#[derive(Clone)]
+pub struct Scheduler {
+    pool: PgPool,
+    config: SchedulerConfig,
+    clock: Clock,
+    metrics: std::sync::Arc<Metrics>,
+}
+
+impl Scheduler {
+    pub fn new(pool: PgPool, config: SchedulerConfig) -> Self {
+        Self {
+            pool,
+            config,
+            clock: Clock::Database,
+            metrics: std::sync::Arc::default(),
+        }
+    }
+
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub fn config(&self) -> &SchedulerConfig {
+        &self.config
+    }
+
+    pub fn metrics(&self) -> &Metrics {
+        &self.metrics
+    }
+
+    /// `issue_is_actionable` (SQL) para un issue.
+    pub async fn is_actionable(&self, issue_id: IssueId) -> Result<bool, SchedulerError> {
+        let mut conn = self.pool.acquire().await?;
+        Ok(issues::is_actionable(&mut conn, issue_id).await?)
+    }
+
+    /// Crea un job por cada issue accionable (E2-S5). Es el único camino que despierta trabajo:
+    /// sin evento nuevo ni vuelta a la cola, no hay job. Un solo scheduler a la vez (advisory
+    /// lock); si otro está en curso, devuelve vacío.
+    pub async fn schedule_actionable(&self) -> Result<Vec<JobId>, SchedulerError> {
+        let mut tx = self.pool.begin().await?;
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+            .bind(SCHEDULE_LOCK_KEY)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !locked {
+            return Ok(Vec::new());
+        }
+        let mut created = Vec::new();
+        for issue in issues::lock_actionable(&mut tx, self.config.batch_size).await? {
+            let (trigger, trigger_seq) = match issue.state {
+                IssueState::Open => {
+                    issues::apply(&mut tx, issue.id, ak_domain::IssueEvent::MarkActionable).await?;
+                    (JobTrigger::Event, Some(issue.last_event_seq))
+                }
+                IssueState::Queued => (JobTrigger::Requeued, None),
+                IssueState::Leased
+                | IssueState::Verifying
+                | IssueState::WaitingApproval
+                | IssueState::Blocked
+                | IssueState::Paused
+                | IssueState::Done
+                | IssueState::Failed => {
+                    return Err(SchedulerError::NotSchedulable {
+                        issue_id: issue.id,
+                        state: issue.state,
+                    });
+                }
+            };
+            issues::mark_handled(&mut tx, issue.id, issue.last_event_seq).await?;
+            let job = jobs::insert(
+                &mut tx,
+                &NewJob {
+                    tenant_id: issue.tenant_id,
+                    issue_id: issue.id,
+                    max_attempts: self.config.max_attempts(&issue.role),
+                    role: issue.role,
+                    priority: issue.priority,
+                    not_before: None,
+                    coalesce_key: None,
+                    trigger,
+                    trigger_seq,
+                },
+            )
+            .await?;
+            created.push(job.id);
+        }
+        tx.commit().await?;
+        Ok(created)
+    }
+
+    /// Toma el próximo job listo, lo arrienda a `worker` por `ttl` y abre su corrida.
+    pub async fn checkout(&self, worker: &WorkerId) -> Result<Option<Lease>, SchedulerError> {
+        let mut tx = self.pool.begin().await?;
+        let now = self.now(&mut tx).await?;
+        let Some(job) = jobs::lock_next_ready(&mut tx, now).await? else {
+            return Ok(None);
+        };
+        let lease_until = now + self.delta(self.config.lease.ttl)?;
+        let transition = jobs::lease(&mut tx, job.id, worker.as_str(), lease_until).await?;
+        let run = runs::insert(
+            &mut tx,
+            &NewRun {
+                tenant_id: job.tenant_id,
+                job_id: job.id,
+                issue_id: job.issue_id,
+                role: job.role.clone(),
+                worker_id: worker.as_str().to_string(),
+                issue_state_at_start: transition.issue_before,
+                started_at: now,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        self.metrics.record_wake(job.trigger.is_none());
+        Ok(Some(Lease {
+            job_id: job.id,
+            issue_id: job.issue_id,
+            run_id: run.id,
+            tenant_id: job.tenant_id,
+            role: job.role,
+            worker_id: worker.clone(),
+            lease_until,
+            attempts: transition.attempts,
+        }))
+    }
+
+    /// La corrida arrancó (run `starting → running`).
+    pub async fn start_run(&self, lease: &Lease) -> Result<(), SchedulerError> {
+        let mut conn = self.pool.acquire().await?;
+        runs::apply(&mut conn, lease.run_id, RunEvent::Start).await?;
+        Ok(())
+    }
+
+    /// Extiende el lease `ttl` desde ahora. Llamar cada `heartbeat_interval()`.
+    pub async fn heartbeat(&self, lease: &Lease) -> Result<Heartbeat, SchedulerError> {
+        let mut conn = self.pool.acquire().await?;
+        let until = self.now(&mut conn).await? + self.delta(self.config.lease.ttl)?;
+        Ok(
+            match jobs::extend_lease(&mut conn, lease.job_id, lease.worker_id.as_str(), until)
+                .await?
+            {
+                Some(lease_until) => Heartbeat::Extended { lease_until },
+                None => Heartbeat::Lost,
+            },
+        )
+    }
+
+    /// Cierra la corrida del lease. Falla con `LeaseLost` si el lease ya no es de este worker.
+    pub async fn finish(
+        &self,
+        lease: &Lease,
+        outcome: JobOutcome,
+    ) -> Result<Finished, SchedulerError> {
+        let mut tx = self.pool.begin().await?;
+        let now = self.now(&mut tx).await?;
+        let Some(job) =
+            jobs::lock_leased(&mut tx, lease.job_id, Some(lease.worker_id.as_str())).await?
+        else {
+            return Err(SchedulerError::LeaseLost {
+                job_id: lease.job_id,
+            });
+        };
+        let (job_event, run_event, run_outcome) = match outcome {
+            JobOutcome::Completed => (JobEvent::Complete, RunEvent::Finish, RunOutcome::Completed),
+            JobOutcome::AwaitingApproval => (
+                JobEvent::CompleteAwaitingApproval,
+                RunEvent::Finish,
+                RunOutcome::AwaitingApproval,
+            ),
+            JobOutcome::Failed => (JobEvent::Fail, RunEvent::Fail, RunOutcome::Failed),
+            JobOutcome::AbortedBudget => (
+                JobEvent::AbortBudget,
+                RunEvent::AbortBudget,
+                RunOutcome::AbortedBudget,
+            ),
+            JobOutcome::InfraFailure => {
+                let finished = self
+                    .expire_locked(&mut tx, &job, now, ExpiryCause::InfraFailure)
+                    .await?;
+                tx.commit().await?;
+                self.record_end(&job.role, finished.progressed);
+                return Ok(finished);
+            }
+        };
+        let finished = end_job(&mut tx, &job, job_event, run_event, run_outcome, now).await?;
+        tx.commit().await?;
+        self.record_end(&job.role, finished.progressed);
+        Ok(finished)
+    }
+
+    /// Cancelación humana de un job arrendado: job `cancelled`, issue `blocked` (ADR-0014).
+    pub async fn cancel_by_human(&self, job_id: JobId) -> Result<Finished, SchedulerError> {
+        let mut tx = self.pool.begin().await?;
+        let now = self.now(&mut tx).await?;
+        let Some(job) = jobs::lock_leased(&mut tx, job_id, None).await? else {
+            return Err(SchedulerError::NotLeased { job_id });
+        };
+        let finished = end_job(
+            &mut tx,
+            &job,
+            JobEvent::Cancel,
+            RunEvent::Fail,
+            RunOutcome::Cancelled,
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        self.record_end(&job.role, finished.progressed);
+        Ok(finished)
+    }
+
+    /// Reencola los leases vencidos hace más de `grace` (worker muerto). Con
+    /// `attempts == max_attempts`, el job pasa a `failed`, el issue a `blocked` y se emite
+    /// `job.failed` en el event log.
+    pub async fn reap_expired(&self) -> Result<ReapReport, SchedulerError> {
+        let mut tx = self.pool.begin().await?;
+        let now = self.now(&mut tx).await?;
+        let cutoff = now - self.delta(self.config.lease.grace)?;
+        let mut report = ReapReport::default();
+        let mut ends = Vec::new();
+        for job in jobs::lock_expired(&mut tx, cutoff, self.config.batch_size).await? {
+            let finished = self
+                .expire_locked(&mut tx, &job, now, ExpiryCause::LeaseExpired)
+                .await?;
+            match finished.job {
+                JobState::Failed => report.failed.push(job.id),
+                JobState::Queued | JobState::Leased | JobState::Completed | JobState::Cancelled => {
+                    report.requeued.push(job.id)
+                }
+            }
+            ends.push((job.role, finished.progressed));
+        }
+        tx.commit().await?;
+        for (role, progressed) in ends {
+            self.record_end(&role, progressed);
+        }
+        Ok(report)
+    }
+
+    async fn expire_locked(
+        &self,
+        conn: &mut PgConnection,
+        job: &JobRecord,
+        now: DateTime<Utc>,
+        cause: ExpiryCause,
+    ) -> Result<Finished, SchedulerError> {
+        let exhausted = job.attempts >= job.max_attempts;
+        let event = if exhausted {
+            JobEvent::ExhaustLease
+        } else {
+            JobEvent::ExpireLease
+        };
+        let finished = end_job(conn, job, event, RunEvent::Fail, cause.run_outcome(), now).await?;
+        if exhausted {
+            emit_job_failed(conn, job, cause, now).await?;
+        }
+        Ok(finished)
+    }
+
+    fn record_end(&self, role: &str, progressed: Option<bool>) {
+        if progressed == Some(false) {
+            self.metrics.record_run_without_progress(role);
+        }
+    }
+
+    async fn now(&self, conn: &mut PgConnection) -> Result<DateTime<Utc>, SchedulerError> {
+        match &self.clock {
+            Clock::Database => Ok(sqlx::query_scalar("SELECT now()").fetch_one(conn).await?),
+            Clock::Manual(clock) => Ok(clock.now()),
+        }
+    }
+
+    fn delta(&self, duration: Duration) -> Result<TimeDelta, SchedulerError> {
+        TimeDelta::from_std(duration).map_err(|_| SchedulerError::DurationOutOfRange(duration))
+    }
+}
+
+/// Transición del job (y de su issue) más el cierre de la corrida activa, en la transacción
+/// de quien llama.
+async fn end_job(
+    conn: &mut PgConnection,
+    job: &JobRecord,
+    job_event: JobEvent,
+    run_event: RunEvent,
+    outcome: RunOutcome,
+    now: DateTime<Utc>,
+) -> Result<Finished, SchedulerError> {
+    let transition = jobs::release(conn, job.id, job_event).await?;
+    let progressed = match runs::active_for_job(conn, job.id).await? {
+        Some(run) => {
+            let end = RunEnd {
+                outcome,
+                ended_at: now,
+                issue_state: transition.issue,
+            };
+            runs::end(conn, run.id, run_event, end).await?.progressed
+        }
+        None => None,
+    };
+    Ok(Finished {
+        job: transition.job,
+        issue: transition.issue,
+        progressed,
+    })
+}
+
+async fn emit_job_failed(
+    conn: &mut PgConnection,
+    job: &JobRecord,
+    cause: ExpiryCause,
+    now: DateTime<Utc>,
+) -> Result<(), SchedulerError> {
+    let issue = issues::get(conn, job.issue_id)
+        .await?
+        .ok_or(StoreError::NotFound {
+            entity: "issue",
+            id: job.issue_id.as_uuid(),
+        })?;
+    // El dominio no genera ids; el del evento interno lo da Postgres.
+    let id: uuid::Uuid = sqlx::query_scalar("SELECT gen_random_uuid()")
+        .fetch_one(&mut *conn)
+        .await?;
+    let event = CanonicalEvent {
+        id: EventId::from_uuid(id),
+        tenant_id: job.tenant_id,
+        source: EventSource::Internal,
+        kind: EventKind::new("job.failed"),
+        dedupe_key: DedupeKey::new(format!("job.failed:{}", job.id)),
+        correlation_id: issue.correlation_id,
+        occurred_at: now,
+        subject: Subject::default(),
+        payload: serde_json::json!({
+            "job_id": job.id,
+            "issue_id": job.issue_id,
+            "role": job.role,
+            "attempts": job.attempts,
+            "max_attempts": job.max_attempts,
+            "reason": cause.as_str(),
+        }),
+        raw_ref: RawRef::new(format!("internal:jobs/{}", job.id)),
+    };
+    events::append(conn, &event).await?;
+    Ok(())
+}

@@ -1,6 +1,6 @@
 # ADR-0014 · El Issue tiene la máquina de estados de negocio; el Job, solo el ciclo del lease
 
-Estado: aceptada (provisional) · Fecha: 2026-10-05
+Estado: aceptada · Fecha: 2026-10-05 · Revisada en E2-S3 (2026-10-06)
 
 ## Contexto
 El diagrama de `ARCHITECTURE.md §6` incluye `queued` y `leased`, pero no dice a qué entidad pertenece. `BACKLOG.md:73` llama `lease()` sobre `Issue`, mientras que el modelo de datos (§7) pone `lease_until` y `worker_id` en `jobs`. `Job` no tiene máquina de estados definida (riesgo R7 en `docs/status/sprint-0.md`).
@@ -29,3 +29,14 @@ Decisiones tomadas al implementar `crates/domain`. Las tablas completas están e
 - La cancelación humana de un job debería llevar el issue a `blocked`, no a `queued`; si no, re-encolar vuelve a despertar a un agente.
 - `aborted_budget` hoy pasa por `verifying → queued`; debería ir a `paused`, o el scheduler tiene que pausar antes de re-arrendar (invariante 2).
 - Una falla de infraestructura (worker muerto, sandbox caído) debería tratarse como lease vencido y no pasar por verificadores sin artefacto.
+
+## Decisiones de E2-S3 (2026-10-06)
+Las tres preguntas abiertas se resolvieron al implementar la cola con leases (`crates/scheduler`). Las tablas de `ARCHITECTURE.md §6` y los tests de `ak-domain` ya las reflejan.
+
+- **Cancelación humana → `blocked`.** `JobEvent::Cancel` deriva `IssueEvent::Block` (nueva arista `leased → blocked`), ya no `ReleaseLease`. Re-encolar despertaría a un agente sin trabajo nuevo; un humano reabre con `Reopen`.
+- **`aborted_budget` → `paused`.** Nuevo `JobEvent::AbortBudget` (`leased → cancelled`) que deriva `IssueEvent::Pause`, ahora válido también desde `leased`. El issue no pasa por `verifying` ni vuelve a la cola: queda en `paused` hasta un `Reset` (breaker o presupuesto). La corrida termina `aborted_budget`.
+- **Falla de infraestructura = lease vencido.** El worker la informa con `JobOutcome::InfraFailure` y el scheduler aplica el mismo camino que el reaper: `ExpireLease` (`leased → queued`, `attempts + 1`, issue a `queued`), sin verificadores. La corrida termina `failed` con outcome `infra_failure`.
+- **Lease agotado.** Nuevo `JobEvent::ExhaustLease` (`leased → failed`): si vence un lease con `attempts == max_attempts`, el job falla, el issue pasa a `blocked` (no a `verifying`: no hay artefacto) y se emite `job.failed` en el event log (`source = internal`, `dedupe_key = job.failed:<job_id>`). `max_attempts` es por rol (`SchedulerConfig`) y se copia al job al crearlo.
+- **`issues.attempts` sigue contando corridas verificadas**; `jobs.attempts` cuenta leases vencidos. Ninguno de los dos caminos nuevos toca `issues.attempts`.
+- **Orden de locks:** job y después issue, en todo el código (`FOR UPDATE OF j, i`). El checkout y el reaper usan `SKIP LOCKED`; `schedule_actionable` se serializa con un advisory lock por transacción.
+- **Corridas:** el checkout abre la corrida (`starting`) en la misma transacción que el lease; el worker la pasa a `running` con `start_run`. Cancelación humana cierra la corrida como `failed` con outcome `cancelled` (Run no tiene estado `cancelled`).

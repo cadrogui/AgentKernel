@@ -213,7 +213,9 @@ stateDiagram-v2
   [*] --> open
   open --> queued: accionable
   queued --> leased: lease
-  leased --> queued: lease vencido o job cancelado
+  leased --> queued: lease vencido o falla de infraestructura
+  leased --> blocked: cancelación humana o lease agotado
+  leased --> paused: presupuesto agotado en la corrida
   leased --> verifying: run terminó
   leased --> waiting_approval: R3 solicitado
   waiting_approval --> queued: aprobado
@@ -247,12 +249,12 @@ Un estado es **terminal** si ninguna transición sale de él. La propiedad que s
 | Entidad | Transiciones | Terminales |
 |---|---|---|
 | Issue | diagrama de arriba | `done`, `failed` (`blocked` y `paused` vuelven a `queued`) |
-| Job | `queued → leased`; `leased → completed \| failed \| cancelled`; `leased → queued` (lease vencido, `attempts + 1`) | `completed`, `failed`, `cancelled` |
+| Job | `queued → leased`; `leased → completed \| failed \| cancelled`; `leased → queued` (lease vencido, `attempts + 1`); `leased → failed` (lease agotado); `leased → cancelled` (cancelación humana o presupuesto) | `completed`, `failed`, `cancelled` |
 | Run | `starting → running`; `running ⇄ awaiting_tool`; `running → finished`; `starting \| running \| awaiting_tool → failed \| aborted_budget` | `finished`, `failed`, `aborted_budget` |
 | Approval | `requested → approved \| rejected \| expired \| superseded`; `approved → superseded` | `rejected`, `expired`, `superseded` |
 | Procedure | segundo diagrama | `retired` |
 
-Evento del job → evento del issue: `lease` → `lease`; `completed` → `run terminó` (o `R3 solicitado` si la corrida salió pidiendo aprobación); `failed` → `run terminó` (los verificadores cuentan el intento y deciden entre `queued` y `failed`); `cancelled` y lease vencido → `leased → queued`.
+Evento del job → evento del issue: `lease` → `lease`; `completed` → `run terminó` (o `R3 solicitado` si la corrida salió pidiendo aprobación); `failed` → `run terminó` (los verificadores cuentan el intento y deciden entre `queued` y `failed`); lease vencido o falla de infraestructura → `leased → queued`; lease agotado (`attempts == max_attempts`) y cancelación humana → `leased → blocked`; presupuesto agotado → `leased → paused` (ADR-0014, decisiones de E2-S3).
 
 Aprobaciones (riesgo R9): `approved` no es terminal. Si el hash del artefacto cambia, una aprobación `requested` o `approved` pasa a `superseded` y deja de autorizar credenciales; en un terminal el cambio de hash no hace nada. `expired` es el resultado del timeout y equivale a un rechazo: produce el mismo evento sobre el issue (`waiting_approval → blocked`) y nunca se aprueba después. Se distingue de `rejected` solo para auditar si decidió un humano o el reloj. Aprobar exige identidad humana y el mismo hash que se pidió aprobar.
 
@@ -262,12 +264,12 @@ Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fas
 
 | Tabla | Campos clave |
 |---|---|
-| `events` | id, tenant_id, seq, source, kind, dedupe_key (único por tenant), payload jsonb, correlation_id, occurred_at, received_at. Append-only: sin UPDATE ni DELETE |
-| `issues` | id, tenant_id, objective_id, title, body, state, priority, risk_class, fingerprint, role, attempts, created_from_event |
+| `events` | id, tenant_id, seq (global, sin huecos: lo asigna `append_event()` bajo el lock de `event_seq`), source, kind, dedupe_key (único por tenant), subject jsonb, payload jsonb, raw_ref, correlation_id, occurred_at, received_at. Append-only: el rol `agentkernel_app` no tiene UPDATE, DELETE ni TRUNCATE, y un trigger lo impide también al dueño |
+| `issues` | id, tenant_id, objective_id, title, body, state, priority, risk_class, fingerprint, role, attempts, created_from_event, correlation_id, last_event_seq, handled_seq (E2-S5: hay evento nuevo si `last_event_seq > handled_seq`) |
 | `objectives` | id, tenant_id, title, description, owner_role, status, deadline |
 | `key_results` | id, objective_id, metric, target, current, source (verifier / prometheus / forge), updated_at |
-| `jobs` | id, issue_id, role, state, priority, lease_until, worker_id, attempts, not_before, coalesce_key |
-| `runs` | id, job_id, issue_id, role, profile (harness, provider, model), state, session_ref, l0_hash, handoff jsonb, trace_ref, started_at, ended_at, outcome |
+| `jobs` | id, tenant_id, issue_id, role, state, priority, lease_until, worker_id, attempts, max_attempts, not_before, coalesce_key, trigger (`event` \| `requeued`), trigger_seq. A lo sumo un job `leased` por issue (índice único parcial) |
+| `runs` | id, tenant_id, job_id, issue_id, role, worker_id, profile (harness, provider, model), state, session_ref, l0_hash, handoff jsonb, trace_ref, issue_state_at_start, progressed, started_at, ended_at, outcome |
 | `ledger_entries` | id, tenant_id, run_id, role, profile, provider, model, input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens, weighted_tokens, cost_micros, price_version, recorded_at |
 | `budgets` | scope_kind (tenant/objective/role/procedure), scope_id, period, limit_weighted, limit_cost_micros, soft_pct, hard_pct |
 | `approvals` | id, run_id, action_class, artifact_hash, summary jsonb, state, requested_at, decided_by, decided_at, expires_at, channel_ref |
@@ -277,6 +279,8 @@ Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fas
 | `procedures` | id, name, fingerprint, source_ref, binary_ref, state, capabilities jsonb, stats jsonb |
 | `wm_nodes`, `wm_edges` | grafo tipado, reconstruible desde `events` |
 | `outbox` | id, event_id, published_at |
+
+`issue_is_actionable(issues)` es la función SQL de E2-S5 (ADR-0003): sin job activo y, o bien `open` con evento nuevo, o bien `queued`. El scheduler solo crea jobs a través de ella.
 
 ## 8. Contratos
 

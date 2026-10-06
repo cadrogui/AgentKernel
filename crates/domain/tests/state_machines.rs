@@ -23,7 +23,7 @@ const ISSUE_STATES: [I; 9] = [
     I::Done,
     I::Failed,
 ];
-const ISSUE_EVENTS: [IE; 13] = [
+const ISSUE_EVENTS: [IE; 14] = [
     IE::MarkActionable,
     IE::Lease,
     IE::RunFinished,
@@ -37,6 +37,7 @@ const ISSUE_EVENTS: [IE; 13] = [
     IE::Pause,
     IE::Reset,
     IE::Reopen,
+    IE::Block,
 ];
 const ISSUE_EDGES: &[(I, IE, I)] = &[
     (I::Open, IE::MarkActionable, I::Queued),
@@ -50,19 +51,23 @@ const ISSUE_EDGES: &[(I, IE, I)] = &[
     (I::Verifying, IE::RecoverableFailure, I::Queued),
     (I::Verifying, IE::AttemptsExhausted, I::Failed),
     (I::Queued, IE::Pause, I::Paused),
+    (I::Leased, IE::Pause, I::Paused),
+    (I::Leased, IE::Block, I::Blocked),
     (I::Paused, IE::Reset, I::Queued),
     (I::Blocked, IE::Reopen, I::Queued),
 ];
 const ISSUE_TERMINALS: &[I] = &[I::Done, I::Failed];
 
 const JOB_STATES: [J; 5] = [J::Queued, J::Leased, J::Completed, J::Failed, J::Cancelled];
-const JOB_EVENTS: [JE; 6] = [
+const JOB_EVENTS: [JE; 8] = [
     JE::Lease,
     JE::Complete,
     JE::CompleteAwaitingApproval,
     JE::Fail,
     JE::Cancel,
     JE::ExpireLease,
+    JE::ExhaustLease,
+    JE::AbortBudget,
 ];
 const JOB_EDGES: &[(J, JE, J)] = &[
     (J::Queued, JE::Lease, J::Leased),
@@ -71,6 +76,8 @@ const JOB_EDGES: &[(J, JE, J)] = &[
     (J::Leased, JE::Fail, J::Failed),
     (J::Leased, JE::Cancel, J::Cancelled),
     (J::Leased, JE::ExpireLease, J::Queued),
+    (J::Leased, JE::ExhaustLease, J::Failed),
+    (J::Leased, JE::AbortBudget, J::Cancelled),
 ];
 const JOB_TERMINALS: &[J] = &[J::Completed, J::Failed, J::Cancelled];
 
@@ -297,10 +304,12 @@ proptest! {
     #[test]
     fn job_events_drive_issue_consistently(events in prop::collection::vec(select(JOB_EVENTS.to_vec()), 0..64)) {
         let mut job = J::INITIAL;
+        let mut last = None;
         let mut issue = I::INITIAL.apply(IE::MarkActionable).unwrap();
         for event in events {
             if let Ok(next_job) = job.apply(event) {
                 job = next_job;
+                last = Some(event);
                 let next_issue = issue.apply(event.into());
                 prop_assert!(next_issue.is_ok(), "{issue:?} rechazó {event:?}");
                 issue = next_issue.unwrap();
@@ -310,8 +319,14 @@ proptest! {
             J::Queued => I::Queued,
             J::Leased => I::Leased,
             J::Completed => issue_after_completed_job(issue),
-            J::Failed => I::Verifying,
-            J::Cancelled => I::Queued,
+            J::Failed => match last {
+                Some(JE::ExhaustLease) => I::Blocked,
+                _ => I::Verifying,
+            },
+            J::Cancelled => match last {
+                Some(JE::AbortBudget) => I::Paused,
+                _ => I::Blocked,
+            },
         };
         prop_assert_eq!(issue, expected_issue);
     }

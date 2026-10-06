@@ -42,12 +42,16 @@ pub enum IssueEvent {
     RecoverableFailure,
     /// verifying → failed.
     AttemptsExhausted,
-    /// queued → paused: breaker o presupuesto.
+    /// queued | leased → paused: breaker o presupuesto. Desde `leased`, la corrida se abortó por
+    /// presupuesto y el issue no vuelve a la cola hasta un `reset` (ADR-0014, E2-S3).
     Pause,
     /// paused → queued.
     Reset,
     /// blocked → queued: un humano reabre.
     Reopen,
+    /// leased → blocked: cancelación humana o lease agotado; hace falta un humano para seguir
+    /// (ADR-0014, E2-S3). Re-encolar despertaría a un agente sin trabajo nuevo.
+    Block,
 }
 
 impl StateMachine for IssueState {
@@ -110,10 +114,8 @@ impl StateMachine for IssueState {
                 Open | Queued | Leased | WaitingApproval | Blocked | Paused | Done | Failed => None,
             },
             IssueEvent::Pause => match self {
-                Queued => Some(Paused),
-                Open | Leased | Verifying | WaitingApproval | Blocked | Paused | Done | Failed => {
-                    None
-                }
+                Queued | Leased => Some(Paused),
+                Open | Verifying | WaitingApproval | Blocked | Paused | Done | Failed => None,
             },
             IssueEvent::Reset => match self {
                 Paused => Some(Queued),
@@ -124,6 +126,12 @@ impl StateMachine for IssueState {
             IssueEvent::Reopen => match self {
                 Blocked => Some(Queued),
                 Open | Queued | Leased | Verifying | WaitingApproval | Paused | Done | Failed => {
+                    None
+                }
+            },
+            IssueEvent::Block => match self {
+                Leased => Some(Blocked),
+                Open | Queued | Verifying | WaitingApproval | Blocked | Paused | Done | Failed => {
                     None
                 }
             },

@@ -164,4 +164,32 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: el guardia del worktree solo acepta `git -C <wt> ...` en comandos simples; el hook de RTK reescribe los comandos (`rtk just dev`) y filtra su salida.
 - Regla: usar `git -C "<worktree>" <subcomando>` sin encadenar; crear archivos con Write en vez de heredocs. Para ver la salida cruda de un proceso largo, `rtk proxy <cmd>`, o validar el efecto (curl, psql) en vez de leer logs.
 - Trigger: agente en worktree aislado o salida de un comando que parece incompleta.
+- Aplicaciones: 2 (E1-S1/E2-S3: también rechaza `cd x && python3 - <<EOF`, globs en `cat`/`find` y `sed` con una variable calculada como ruta; se resolvió escribiendo el script con Write y corriéndolo con `python3 <ruta-del-scratchpad>`)
+
+### L-022 · `#[sqlx::test]` de dos worktrees sobre el mismo servidor se pisan · 2026-10-06 · estado: ACTIVA
+- Síntoma: riesgo detectado antes de fallar: el Postgres de compose en 5433 ya lo usaba otro worktree mientras otro agente corría tests en paralelo.
+- Causa raíz: sqlx nombra la base de cada test con un hash de la ruta del test (`_sqlx_test_<sha512(path)>`) y al arrancar hace `DROP DATABASE IF EXISTS` de ese nombre. Mismo test en dos worktrees = misma base: uno borra la del otro a mitad de corrida. Además los roles son globales al servidor.
+- Regla: con agentes en paralelo, cada worktree levanta su propio Postgres: `COMPOSE_PROJECT_NAME=<n> AK_PG_PORT=<p> DATABASE_URL=...:<p>/agentkernel just test`, y al terminar `COMPOSE_PROJECT_NAME=<n> docker compose -f infra/docker-compose.yml down -v`. Las migraciones que crean roles toleran que ya existan (`EXCEPTION WHEN duplicate_object OR unique_violation`).
+- Trigger: `docker ps` muestra `agentkernel-postgres-1` levantado por otro y vas a correr `just test`; o una migración con `CREATE ROLE`.
+- Aplicaciones: 1
+
+### L-023 · `FOR UPDATE SKIP LOCKED` no re-evalúa subconsultas con datos nuevos · 2026-10-06 · estado: ACTIVA
+- Síntoma: al diseñar `schedule_actionable`, el filtro `issue_is_actionable(i)` (con `NOT EXISTS` sobre `jobs`) podía crear dos jobs para el mismo issue con dos schedulers en paralelo.
+- Causa raíz: en READ COMMITTED, si la fila bloqueada cambió después del snapshot, Postgres re-evalúa el `WHERE` sobre la versión nueva de esa fila (EvalPlanQual), pero las subconsultas sobre otras tablas siguen viendo el snapshot viejo: el job que insertó el otro scheduler no se ve.
+- Regla: si la condición de un `FOR UPDATE` depende de otras tablas, serializar a los escritores (advisory lock por transacción, `pg_try_advisory_xact_lock`) o bloquear también esas filas (`FOR UPDATE OF j, i`). En el checkout se bloquean job e issue en la misma sentencia, siempre en ese orden.
+- Trigger: `FOR UPDATE [SKIP LOCKED]` con `EXISTS`/`NOT EXISTS` o una función que lee otra tabla en el `WHERE`.
+- Aplicaciones: 1
+
+### L-024 · Un `seq` de event log sin huecos no sale de una secuencia · 2026-10-06 · estado: ACTIVA
+- Síntoma: riesgo de diseño en E1-S1: con `bigserial`, un lector que avanza por `seq` puede ver N+2 antes que N+1 (orden de commit ≠ orden de `nextval`) y saltearse N+1 para siempre; los rollbacks dejan huecos reales.
+- Causa raíz: `nextval` no es transaccional y se asigna al insertar, no al confirmar.
+- Regla: asignar `seq` bajo el lock de una fila contador (`event_seq`) tomado en la misma transacción del insert (`append_event()`); el lock dura hasta el commit, así que orden de commit = orden de `seq`. Mantener cortas las transacciones que agregan eventos. Probarlo con escritores concurrentes y un lector que exige contigüidad.
+- Trigger: cualquier tabla que se consuma "desde el último id/seq visto" (event log, outbox, proyecciones).
+- Aplicaciones: 1
+
+### L-025 · Clippy `await_holding_lock` también en tests · 2026-10-06 · estado: ACTIVA
+- Síntoma: `just lint` falló porque un test tomaba un `std::sync::MutexGuard` y después hacía `.await` (consultas de verificación).
+- Causa raíz: `--all-targets` aplica clippy a los tests con `-D warnings`.
+- Regla: en tests async, copiar lo que se necesita del mutex (`lock().unwrap().clone()`) antes del primer `.await`, o soltar el guard en un bloque.
+- Trigger: `Arc<Mutex<_>>` compartido con tareas de tokio en un test.
 - Aplicaciones: 1

@@ -42,7 +42,8 @@ Correspondencia con las reglas de abajo: el "doc canónico" es `docs/BACKLOG.md`
 - `just dev`: `db-up` + `migrate` y corre `ak-server serve` y `ak-worker` en primer plano; Ctrl-C apaga ambos. `GET /health` responde 200 si la base contesta y 503 si no. El server escucha en `AK_HTTP_ADDR` (por defecto `127.0.0.1:8080`).
 - `just migrate`: `db-up` + `ak-server migrate` (migraciones embebidas con `sqlx::migrate!` desde `migrations/`); imprime cuántas aplicó y es idempotente.
 - `just test`: `db-up` + `cargo test --workspace --all-targets`. Los tests de integración son `#[sqlx::test]` (una base por test sobre el Postgres de compose; ADR-0016); `cargo test` sin base levantada los hace fallar.
-- `DATABASE_URL` toma por defecto la base de compose (`postgres://agentkernel:agentkernel@127.0.0.1:5433/agentkernel`) y se puede sobrescribir por entorno; `DATABASE_MAX_CONNECTIONS` (por defecto 10).
+- `DATABASE_URL` toma por defecto la base de compose (`postgres://agentkernel:agentkernel@127.0.0.1:5433/agentkernel`) y se puede sobrescribir por entorno; `DATABASE_MAX_CONNECTIONS` (por defecto 10); `DATABASE_ROLE` (opcional) hace `SET ROLE` en cada conexión: la aplicación corre como `agentkernel_app` (sin UPDATE/DELETE/TRUNCATE sobre `events`), las migraciones como dueño.
+- Postgres propio para un worktree en paralelo: `COMPOSE_PROJECT_NAME=<nombre> AK_PG_PORT=<puerto> DATABASE_URL=postgres://agentkernel:agentkernel@127.0.0.1:<puerto>/agentkernel just test`; al terminar, `COMPOSE_PROJECT_NAME=<nombre> docker compose -f infra/docker-compose.yml down -v`. `#[sqlx::test]` nombra la base con un hash de la ruta del test, así que dos worktrees que corren el mismo test contra el mismo servidor se borran la base uno al otro.
 - `just lint`: `cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets -- -D warnings`.
 - `just lint-arch`: invariante 1 (`scripts/lint-arch.sh`). Revisa fuentes y `Cargo.toml` de los 8 crates del plano de control buscando endpoints de LLM, y el grafo real de dependencias (`cargo tree`, incluye transitivas y renombradas) buscando `ak-drivers`, `ak-gateway` o clientes externos de LLM. Falla con `crate:archivo:línea`.
 - `just lint-arch-selftest`: prueba negativa de lint-arch sobre una copia temporal; corre en CI. Si se toca `scripts/lint-arch.sh`, correrlo.
@@ -59,6 +60,8 @@ Convenciones del workspace:
 - Dependencias externas declaradas una vez en `[workspace.dependencies]`; cada crate usa `dep.workspace = true`. `ak-domain` no lee reloj ni genera ids (chrono sin `clock`, uuid sin `v4`/`v7`).
 - Máquinas de estado en `ak-domain`: `impl StateMachine` con `apply` total (`match` por evento, listando todos los estados, sin `_`); los tests comparan contra tablas escritas a mano de `ARCHITECTURE.md §6`. Un cambio de transición toca código, tabla del test y §6 a la vez.
 - Toolchain: Rust 1.92 (`rust-version` en el workspace; CI la fija con `dtolnay/rust-toolchain`).
+- Persistencia: el SQL vive en `ak-store` (repositorios con `&mut PgConnection`, quien llama arma la transacción); `ak-scheduler` y demás orquestan. Los estados son enums de Postgres que espejan los de `ak-domain`; la conversión está en `crates/store/src/codec.rs` con `match` exhaustivo, y toda transición pasa por `apply` del dominio antes del `UPDATE`. Orden de locks: job y después issue.
+- Tests de integración: `#[sqlx::test(migrator = "ak_store::MIGRATOR")]` (las migraciones están en la raíz, no en el crate). Los que prueban permisos o concurrencia usan un pool como `agentkernel_app` (`ak_store::connect_with(pool.connect_options()..., Some(APP_ROLE))`). Tiempo simulado con `ak_scheduler::Clock::Manual`.
 
 ## 1. REGLA DE ORO — Persistencia post-tarea (NO NEGOCIABLE)
 
