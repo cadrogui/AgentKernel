@@ -1,12 +1,16 @@
 # Versiones fijadas de herramientas externas. Cambios solo por PR revisado por
-# humano (CODEOWNERS). Las fija E0-S6 (imagen base del sandbox); hasta entonces
-# ninguna versión está decidida y nada debe leer este archivo.
+# humano (CODEOWNERS).
+#
+# PROVISIONALES: versiones observadas en la máquina de desarrollo el 2026-10-05,
+# aprobadas por el usuario para avanzar. E0-S6 las fija de forma definitiva en la
+# imagen del sandbox (con digest/sha256) y quita este aviso.
 
 [tools]
-# TODO(E0-S6): claude-code = "<versión de la CLI headless>"
-# TODO(E0-S6): rtk = "<versión>"
-# TODO(E0-S6): gh = "<versión>"
-# TODO(E0-S6): kubectl = "<versión>"
-# TODO(E0-S6): terraform = "<versión>"
+claude-code = "2.1.285"
+rtk = "0.46.0"
+gh = "2.100.0"
+# 1.5.7 es la última versión de Terraform con licencia MPL. Terraform vs OpenTofu sigue abierto (R15).
+terraform = "1.5.7"
+# TODO(E0-S6): kubectl = "<versión>" (no está instalado en la máquina de desarrollo)
 # TODO(E10-S6): graphify = "<versión>"
 # TODO(E14-S4): limceron = "<versión>"

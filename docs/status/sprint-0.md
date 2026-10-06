@@ -151,3 +151,12 @@ Ordenadas por urgencia. "P" = pregunta que necesita decisión humana; "R" = ries
 - E0-S5 tiene que arrancar la corrida a más tardar el 2026-10-08 para cerrar dentro del sprint. Antes, el usuario tiene que responder P3 (qué es "entregado") y P4 (tabla de precios del baseline).
 - Riesgo principal del sprint: sin remoto (P1) ni `infra/versions.toml` (P2), E0-S1 y E0-S6 no pueden cerrar todos sus criterios.
 - Se registraron 4 preguntas para el humano y 16 riesgos o ambigüedades con cita a archivo y línea. `docs/ROADMAP.md` sigue marcando S0 como `pendiente`; el coordinador debería pasarlo a `en curso`.
+
+### 2026-10-05 (decisiones del usuario)
+- E0-S1 en QA (commit `8fad199`).
+- P3 resuelta: "issue entregado" = PR mergeado + CI verde + sin revert en 48 h (`docs/evals/README.md`).
+- P4 resuelta: tabla de precios congelada en `evals/baseline/prices.toml`.
+- P2 resuelta en forma provisional: `infra/versions.toml` con las versiones observadas (claude 2.1.285, rtk 0.46.0, gh 2.100.0, terraform 1.5.7). kubectl sigue pendiente. E0-S6 las fija con digest.
+- R7 resuelta: ADR-0014 (el Issue tiene la máquina de §6; el Job, el ciclo del lease).
+- P1 (remoto): repo solo local por decisión del usuario. CI y CODEOWNERS se verifican estáticamente; la verificación en vivo queda pendiente hasta que haya remoto.
+- R15 (Terraform vs OpenTofu) sigue abierta; no bloquea porque terraform 1.5.7 es MPL.

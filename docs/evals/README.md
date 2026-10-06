@@ -25,3 +25,8 @@ Aquí viven el baseline y los resultados de cada experimento. La métrica canón
 - Mismo set, misma semilla, mismos verificadores para todos los perfiles.
 - Una palanca sin mejora medible queda apagada por defecto (L-006).
 - Los datos crudos no se editan; los reportes se regeneran con `just evals`.
+
+## Definiciones del baseline (aprobadas 2026-10-05)
+
+- **Issue entregado:** PR mergeado con CI en verde y sin revert en las 48 h siguientes. La misma definición vale para los verificadores (E8) y para el gate del MVP (E9-S3).
+- **Tabla de precios:** se congela una tabla en `evals/baseline/prices.toml`, que entra por PR revisado, y el baseline se calcula con ella aunque después cambie `policies/prices.toml` (E5-S1). Si Paperclip no exporta por separado el cache write de 5 min y el de 1 h, se registra como limitación en `docs/evals/baseline.md`.
