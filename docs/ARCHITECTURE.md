@@ -329,6 +329,8 @@ trait ExecutionPort {
 
 Dónde corre la CLI lo decide un `Launcher` (ADR-0019): `HostLauncher` (grupo de procesos del host) o `ak_supervisor::DockerLauncher` (contenedor por corrida). `finish` informa `oom_killed` → `Failed(OutOfMemory)`, motivo `oom`.
 
+Decoradores (E4-S3, ADR-0030): el worker no llama al perfil directo sino a `ExecutionStack`, cadena fija `MeteringDecorator` (asiento siempre por un `LedgerSink`; único productor de `MeteredRun`, el tipo que acepta el worker) → `TelemetryDecorator` → `BudgetGuardDecorator` (`BudgetGate::remaining`, chequeo previo y corte al cerrar el turno que agota el presupuesto: `RunOutcome::AbortedBudget` con handoff) → `RetryDecorator` (`Api{overloaded|server_error}` → `RunResult::retry` + handoff; nunca reintenta dentro de la corrida) → `RedactionDecorator` → perfil. `RunRequest::on_turn` recibe cada turno del loop principal al cerrar (tool_result siguiente, mensaje nuevo o `result`).
+
 Bridge: `Harness { ClaudeCodeCli, OwnLoop }` × `ProviderAdapter { Subscription, AnthropicApi, Bedrock, Vertex, Foundry, OpenAICompat, Local }`. La fábrica rechaza combinaciones inválidas (suscripción solo con la CLI y solo para el tenant interno).
 
 ### 8.4 Handoff (Memento)
@@ -340,7 +342,7 @@ Handoff {
 }
 ```
 
-Máximo 2.000 tokens. Se escribe al terminar cada corrida y se inyecta en L2 del siguiente wake.
+Máximo 2.000 tokens. Se escribe al terminar cada corrida y se inyecta en L2 del siguiente wake. Hoy (E4-S3) solo lo escriben las capas que cortan la corrida (presupuesto, reintento), con `blockers`, `next_step`, `budget_used` (tokens ponderados) y `retry {reason, profile}`, en `runs.handoff`; las listas que salen del transcript y la inyección en L2 son E4-S4.
 
 ### 8.5 Paquete de incidente (Content Enricher, sin LLM)
 
@@ -360,15 +362,17 @@ Máximo 4.000 tokens; se construye en menos de 10 segundos.
 ```text
 vuelta: reap_expired → schedule_actionable → [tope diario] → checkout_for_roles(roles cargados − pausados)
 corrida: start_run → cwd AK_WORKSPACES_DIR/<run_id> (.home aislado) + spool AK_WORKSPACES_DIR/.spool/<run_id> (0700, input/ con prompt)
-         → heartbeat ttl/3 ∥ Profile::run (spawn_blocking, timeout del rol; launcher host o docker; on_spawn → runs.sandbox_*;
-           el arnés escribe stream.jsonl) → runs.driver_outcome
-         → ledger_drafts → usage.json → append_run_once con reintentos (siempre) → [Pause → role.paused]
-         → finish(JobOutcome) → verificar
+         → perfil (plan de reintento de la corrida anterior o el primero; runs.profile)
+         → heartbeat ttl/3 ∥ ExecutionStack::run en spawn_blocking (medición → telemetría → presupuesto → reintento → redacción
+           → Profile::run, timeout del rol; launcher host o docker; on_spawn → runs.sandbox_*; el arnés escribe stream.jsonl;
+           la medición: ledger_drafts → usage.json → append_run_once con reintentos, siempre) → runs.handoff, runs.driver_outcome
+         → [Pause → role.paused] → finish(JobOutcome) → verificar
 vuelta: recover → reap_expired → schedule_actionable → checkout_capped …
 recover (cada vuelta y al arrancar, solo spool_ref propio): reconciliador de contenedores ak.owner sin corrida viva
          · nunca corridas vivas · sandbox de runs (pgid o contenedor) muerto confirmado (kill/rm si vive) → sandbox_released_at
          → asiento = máx(usage.json, stream) por modelo (idempotente) → al arrancar, cerrar las propias como InfraFailure
-JobOutcome: Completed|MaxTurns → Completed · Timeout|Cancelled|Spawn|NotLoggedIn|UsageLimit|RateLimited → InfraFailure
+JobOutcome: Completed|MaxTurns → Completed · AbortedBudget → AbortedBudget · retry (529, 5xx) → InfraFailure
+            · Timeout|Cancelled|Spawn|DriverPanic|NotLoggedIn|UsageLimit|RateLimited → InfraFailure
             · OutOfMemory|Api|Execution|CorruptOutput|MissingResult → Failed
 verificador: corrida fallida → falla · comando (issue > rol): sh -c en el cwd, exit 0 = pass · sin comando: solo Completed pasa
 ```

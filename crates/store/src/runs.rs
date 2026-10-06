@@ -149,6 +149,8 @@ pub struct RecoveryCandidate {
     pub job_id: JobId,
     pub issue_id: IssueId,
     pub role: String,
+    /// Perfil con el que corrió (`runs.profile->>'name'`), si se registró (ADR-0030).
+    pub profile: Option<String>,
     pub ended: bool,
     pub has_ledger: bool,
     /// El job sigue `leased` (para una corrida abierta, el lease es el de esta corrida).
@@ -269,6 +271,51 @@ fn decode_sandbox(row: &sqlx::postgres::PgRow) -> Result<Option<SandboxRef>, Sto
     }
 }
 
+/// Perfil con el que corre la corrida (`{"name": ...}`, ADR-0030).
+pub async fn set_profile(
+    conn: &mut PgConnection,
+    id: RunId,
+    profile: &str,
+) -> Result<(), StoreError> {
+    sqlx::query("UPDATE runs SET profile = jsonb_build_object('name', $2::text) WHERE id = $1")
+        .bind(id.as_uuid())
+        .bind(profile)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Handoff de la corrida (`ARCHITECTURE.md §8.4`).
+pub async fn set_handoff(
+    conn: &mut PgConnection,
+    id: RunId,
+    handoff: &serde_json::Value,
+) -> Result<(), StoreError> {
+    sqlx::query("UPDATE runs SET handoff = $2 WHERE id = $1")
+        .bind(id.as_uuid())
+        .bind(handoff)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Perfil que pidió el plan de reintento de la última corrida terminada del issue, si lo
+/// hubo (`handoff.retry.profile`, ADR-0030).
+pub async fn retry_profile_for_issue(
+    conn: &mut PgConnection,
+    issue_id: IssueId,
+) -> Result<Option<String>, StoreError> {
+    Ok(sqlx::query_scalar(
+        "SELECT handoff->'retry'->>'profile' FROM runs
+         WHERE issue_id = $1 AND ended_at IS NOT NULL
+         ORDER BY started_at DESC, id DESC LIMIT 1",
+    )
+    .bind(issue_id.as_uuid())
+    .fetch_optional(conn)
+    .await?
+    .flatten())
+}
+
 /// Registra dónde quedó el spool local de la corrida (`<host>:<directorio>`, ADR-0018).
 pub async fn set_spool_ref(
     conn: &mut PgConnection,
@@ -293,7 +340,7 @@ pub async fn recovery_candidates(
     limit: i64,
 ) -> Result<Vec<RecoveryCandidate>, StoreError> {
     let rows = sqlx::query(
-        "SELECT r.id, r.tenant_id, r.job_id, r.issue_id, r.role,
+        "SELECT r.id, r.tenant_id, r.job_id, r.issue_id, r.role, r.profile->>'name' AS profile,
             r.ended_at IS NOT NULL AS ended,
             EXISTS (SELECT 1 FROM ledger_entries l WHERE l.run_id = r.id) AS has_ledger,
             j.state = 'leased' AS job_leased, j.worker_id, j.lease_until,
@@ -323,6 +370,7 @@ pub async fn recovery_candidates(
                 job_id: JobId::from_uuid(row.try_get("job_id")?),
                 issue_id: IssueId::from_uuid(row.try_get("issue_id")?),
                 role: row.try_get("role")?,
+                profile: row.try_get("profile")?,
                 ended: row.try_get("ended")?,
                 has_ledger: row.try_get("has_ledger")?,
                 job_leased: row.try_get("job_leased")?,
