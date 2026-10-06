@@ -4,12 +4,11 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ak_cli::{IssueRequest, create_issue};
-use ak_domain::{IssueId, TenantId};
+use ak_domain::{CorrelationId, EventId, IssueId, TenantId};
 use ak_drivers::SandboxEnv;
 use ak_scheduler::Metrics;
 use ak_store::{PgPool, issues};
-use ak_worker::{Worker, WorkerConfig};
+use ak_worker::{SandboxMode, Worker, WorkerConfig};
 use tempfile::TempDir;
 
 pub const ROLE: &str = "dev";
@@ -83,6 +82,9 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         ledger_retry_base: Duration::from_millis(50),
         agent_env,
         allowed_env: vec!["FAKE_CLAUDE_SCENARIO".into(), "FAKE_CLAUDE_RECORD".into()],
+        sandbox: SandboxMode::Host,
+        docker_bin: "docker".into(),
+        docker_env: SandboxEnv::new(),
     };
     Setup {
         config,
@@ -104,18 +106,26 @@ pub async fn new_issue(
     verify_cmd: Option<&str>,
     max_attempts: u32,
 ) -> IssueId {
-    let request = IssueRequest {
+    // El mismo camino que la API (y por ella, `akctl issue create`): `issues::request`.
+    let request = issues::IssueRequest {
+        tenant_id: TenantId::INTERNAL,
         role: ROLE.into(),
         title: title.into(),
         body: "Actualizar el título del README".into(),
         verify_cmd: verify_cmd.map(str::to_owned),
         max_attempts,
+        max_pending_reentries: 3,
         priority: 0,
+        channel: "akctl",
+        requested_by: "test".to_owned(),
+        event_id: EventId::from_uuid(uuid::Uuid::now_v7()),
+        correlation_id: CorrelationId::from_uuid(uuid::Uuid::now_v7()),
     };
-    create_issue(&app_pool(pool).await, TenantId::INTERNAL, &request)
-        .await
-        .unwrap()
-        .id
+    let app = app_pool(pool).await;
+    let mut tx = app.begin().await.unwrap();
+    let issue = issues::request(&mut tx, &request).await.unwrap();
+    tx.commit().await.unwrap();
+    issue.id
 }
 
 pub async fn issue(pool: &PgPool, id: IssueId) -> issues::IssueRecord {

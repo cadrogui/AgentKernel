@@ -1,0 +1,25 @@
+{
+  "correlation_id": "01920000-0000-7000-8000-000000000002",
+  "dedupe_key": "github:delivery:delivery-pull_request_review.submitted",
+  "id": "01920000-0000-7000-8000-000000000001",
+  "kind": "pr_review.submitted",
+  "occurred_at": "2026-10-06T13:00:00Z",
+  "payload": {
+    "action": "submitted",
+    "author": "hubot-reviewer",
+    "body": "Falta cubrir el caso de reintento agotado.",
+    "body_truncated": false,
+    "html_url": "https://github.com/acme/api/pull/42#pullrequestreview-80000001",
+    "pr_url": "https://github.com/acme/api/pull/42",
+    "review_id": 80000001,
+    "sender": "hubot-reviewer",
+    "state": "changes_requested"
+  },
+  "raw_ref": "sha256:e94c497cfb39a8186f6e8f0a4e1ee8c0c7dc50c1b75dfa428071c510dd5ce486",
+  "source": "github",
+  "subject": {
+    "pr": 42,
+    "repo": "acme/api"
+  },
+  "tenant_id": "00000000-0000-0000-0000-000000000001"
+}

@@ -1,0 +1,659 @@
+#![forbid(unsafe_code)]
+//! Criterio de E9-S2: cada subcomando de `akctl`, por el binario real, con su camino feliz, su
+//! camino de error y el código de salida. La API corre en proceso sobre un puerto efímero,
+//! conectada como la aplicación (L-045); las keys las crea el rol administrativo (ADR-0024).
+
+use std::process::Output;
+use std::sync::Arc;
+
+use ak_api::{ApiState, Scope};
+use ak_cli::{
+    EXIT_CONFLICT, EXIT_FAILURE, EXIT_FORBIDDEN, EXIT_NOT_FOUND, EXIT_OK, EXIT_PENDING,
+    EXIT_UNAUTHENTICATED, EXIT_USAGE,
+};
+use ak_domain::{
+    CacheTtl, CorrelationId, EventId, IssueEvent, IssueState, JobEvent, TenantId, Usage,
+};
+use ak_ledger::{EntryDraft, LedgerRepository, PriceTable, PriceVersion};
+use ak_store::issues::{self, IssueRecord, IssueRequest};
+use ak_store::jobs::{self, NewJob};
+use ak_store::runs::{self, NewRun};
+use ak_store::{PgPool, api_keys};
+use serde_json::Value;
+use tokio::process::Command;
+use uuid::Uuid;
+
+const PRICES: &str = r#"
+[models."test-medium"]
+input = 3.00
+cache_write_5m = 3.75
+cache_write_1h = 6.00
+cache_read = 0.30
+output = 15.00
+"#;
+
+/// URL de `var` apuntando a la base del test.
+fn url_for(var: &str, pool: &PgPool) -> String {
+    let base = std::env::var(var).unwrap_or_else(|_| panic!("{var} (la exporta just)"));
+    let database = pool.connect_options().get_database().unwrap().to_owned();
+    let (prefix, _) = base.rsplit_once('/').unwrap();
+    format!("{prefix}/{database}")
+}
+
+struct Env {
+    api_url: String,
+    admin_url: String,
+    app_url: String,
+    tenant: TenantId,
+    admin: PgPool,
+}
+
+impl Env {
+    async fn new(pool: &PgPool) -> Self {
+        let app_options = ak_store::app_options_for(&pool.connect_options()).unwrap();
+        let app = ak_store::connect_with(app_options, 4).await.unwrap();
+        let admin_options = ak_store::admin_options_for(&pool.connect_options()).unwrap();
+        let admin = ak_store::connect_with(admin_options, 1).await.unwrap();
+        let router = ak_api::router(ApiState {
+            pool: app,
+            roles: Arc::from(Vec::new()),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        Self {
+            api_url: format!("http://{addr}"),
+            admin_url: url_for("AK_ADMIN_DATABASE_URL", pool),
+            app_url: url_for("AK_APP_DATABASE_URL", pool),
+            tenant: TenantId::from_uuid(Uuid::now_v7()),
+            admin,
+        }
+    }
+
+    async fn key(&self, owner: &str, scopes: &[Scope]) -> String {
+        let generated = ak_api::generate_key().unwrap();
+        let mut conn = self.admin.acquire().await.unwrap();
+        api_keys::create(
+            &mut conn,
+            &api_keys::NewApiKey {
+                tenant_id: self.tenant,
+                prefix: generated.prefix,
+                secret_sha256: generated.secret_sha256,
+                owner: owner.to_owned(),
+                label: "test".to_owned(),
+                scopes: scopes.iter().map(|s| s.as_str().to_owned()).collect(),
+            },
+        )
+        .await
+        .unwrap();
+        generated.token.expose().clone()
+    }
+
+    /// `akctl` contra la API con `key` (o sin `AK_API_KEY`).
+    async fn api(&self, key: Option<&str>, args: &[&str]) -> Run {
+        let mut env = vec![("AK_API_URL", self.api_url.clone())];
+        if let Some(key) = key {
+            env.push(("AK_API_KEY", key.to_owned()));
+        }
+        akctl(&env, args).await
+    }
+}
+
+struct Run {
+    code: u8,
+    stdout: String,
+    stderr: String,
+}
+
+impl Run {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.stdout)
+            .unwrap_or_else(|e| panic!("stdout no es JSON ({e}): {}", self.stdout))
+    }
+
+    #[track_caller]
+    fn expect(&self, code: u8) -> &Self {
+        assert_eq!(
+            self.code, code,
+            "código {} (esperado {code})\nstdout: {}\nstderr: {}",
+            self.code, self.stdout, self.stderr
+        );
+        self
+    }
+}
+
+/// El binario con un entorno limpio: solo `PATH` y lo que pasa el test.
+async fn akctl(env: &[(&str, String)], args: &[&str]) -> Run {
+    let out: Output = Command::new(env!("CARGO_BIN_EXE_akctl"))
+        .args(args)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
+        .output()
+        .await
+        .unwrap();
+    Run {
+        code: u8::try_from(out.status.code().expect("terminó por señal")).unwrap(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+async fn new_issue(pool: &PgPool, tenant: TenantId, title: &str) -> IssueRecord {
+    let mut tx = pool.begin().await.unwrap();
+    let issue = issues::request(
+        &mut tx,
+        &IssueRequest {
+            tenant_id: tenant,
+            role: "dev".into(),
+            title: title.into(),
+            body: String::new(),
+            verify_cmd: None,
+            max_attempts: 3,
+            max_pending_reentries: 3,
+            priority: 0,
+            channel: "test",
+            requested_by: "test".into(),
+            event_id: EventId::from_uuid(Uuid::now_v7()),
+            correlation_id: CorrelationId::from_uuid(Uuid::now_v7()),
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    issue
+}
+
+/// Issue arrendado con su corrida abierta y un asiento en el ledger. Devuelve issue y corrida.
+async fn leased_with_run(pool: &PgPool, tenant: TenantId, title: &str) -> (IssueRecord, Uuid) {
+    let issue = new_issue(pool, tenant, title).await;
+    let mut conn = pool.acquire().await.unwrap();
+    issues::apply(&mut conn, issue.id, IssueEvent::MarkActionable)
+        .await
+        .unwrap();
+    let job = jobs::insert(
+        &mut conn,
+        &NewJob {
+            tenant_id: tenant,
+            issue_id: issue.id,
+            role: "dev".into(),
+            priority: 0,
+            max_attempts: 3,
+            not_before: None,
+            coalesce_key: None,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT now()")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    jobs::lease(&mut conn, job.id, "w1", now + chrono::Duration::minutes(5))
+        .await
+        .unwrap();
+    let run = runs::insert(
+        &mut conn,
+        &NewRun {
+            tenant_id: tenant,
+            job_id: job.id,
+            issue_id: issue.id,
+            role: "dev".into(),
+            worker_id: "w1".into(),
+            issue_state_at_start: IssueState::Leased,
+            started_at: now,
+        },
+    )
+    .await
+    .unwrap();
+    let table = PriceTable::parse(PRICES, PriceVersion::new("abc1234").unwrap()).unwrap();
+    let entry = ak_ledger::price(
+        &table,
+        EntryDraft {
+            tenant_id: tenant,
+            run_id: run.id,
+            role: "dev".into(),
+            profile: "dev-subscription".into(),
+            provider: "subscription".into(),
+            model: "test-medium".into(),
+            usage: Usage {
+                input_tokens: 100,
+                cache_write_tokens: 10,
+                cache_write_ttl: CacheTtl::OneHour,
+                cache_read_tokens: 1000,
+                output_tokens: 50,
+                provider_cost_micros: None,
+            },
+        },
+    );
+    LedgerRepository::new(pool.clone())
+        .append(&entry)
+        .await
+        .unwrap();
+    (issue, run.id.as_uuid())
+}
+
+async fn blocked_issue(pool: &PgPool, tenant: TenantId) -> IssueRecord {
+    let (issue, _) = leased_with_run(pool, tenant, "bloqueado").await;
+    let mut conn = pool.acquire().await.unwrap();
+    let job: Uuid = sqlx::query_scalar("SELECT id FROM jobs WHERE issue_id = $1")
+        .bind(issue.id.as_uuid())
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    jobs::release(
+        &mut conn,
+        ak_domain::JobId::from_uuid(job),
+        JobEvent::Cancel,
+    )
+    .await
+    .unwrap();
+    issues::get(&mut conn, issue.id).await.unwrap().unwrap()
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn status_and_stats(pool: PgPool) {
+    let env = Env::new(&pool).await;
+    let (_, run) = leased_with_run(&pool, env.tenant, "con corrida").await;
+    let read = env.key("ana", &[Scope::Read]).await;
+
+    let out = env.api(Some(&read), &["status"]).await;
+    out.expect(EXIT_OK);
+    assert!(out.stdout.contains("Issues por estado"), "{}", out.stdout);
+    assert!(out.stdout.contains("leased"), "{}", out.stdout);
+    assert!(out.stdout.contains(&run.to_string()), "{}", out.stdout);
+    let json = env.api(Some(&read), &["status", "--json"]).await;
+    let json = json.expect(EXIT_OK).json();
+    assert_eq!(json["runs"][0]["id"], run.to_string());
+    assert_eq!(json["runs"][0]["ledger_entries"], 1);
+    assert!(json["stats"]["weighted_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(
+        json["runs"][0]["weighted_tokens"],
+        json["stats"]["weighted_tokens"]
+    );
+
+    let stats = env
+        .api(Some(&read), &["stats", "--period", "all", "--json"])
+        .await;
+    let stats = stats.expect(EXIT_OK).json();
+    assert_eq!(stats["period"], "all");
+    assert_eq!(stats["delivered_issues"], 0);
+    assert_eq!(stats["weighted_tokens_per_delivered_issue"], Value::Null);
+    assert_eq!(stats["runs_by_outcome"][0]["key"], "running");
+    let text = env.api(Some(&read), &["stats"]).await;
+    assert!(text.expect(EXIT_OK).stdout.contains("Período day"));
+
+    // Errores: sin key (configuración), key inválida, período inválido, API caída.
+    env.api(None, &["status"]).await.expect(EXIT_USAGE);
+    let fake = format!("ak_{}_{}", "a".repeat(16), "b".repeat(64));
+    let out = env.api(Some(&fake), &["status"]).await;
+    out.expect(EXIT_UNAUTHENTICATED);
+    assert!(
+        !out.stderr.contains(&"b".repeat(64)),
+        "la key no se imprime"
+    );
+    env.api(Some(&read), &["stats", "--period", "year"])
+        .await
+        .expect(EXIT_USAGE);
+    let down = akctl(
+        &[
+            ("AK_API_URL", "http://127.0.0.1:9".to_owned()),
+            ("AK_API_KEY", read.clone()),
+        ],
+        &["stats"],
+    )
+    .await;
+    down.expect(EXIT_FAILURE);
+    assert!(
+        down.stderr.contains("no se pudo hablar con la API"),
+        "{}",
+        down.stderr
+    );
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn issues_create_show_and_list(pool: PgPool) {
+    let env = Env::new(&pool).await;
+    let operate = env.key("ana", &[Scope::Operate]).await;
+    let read = env.key("ana", &[Scope::Read]).await;
+
+    let created = env
+        .api(
+            Some(&operate),
+            &[
+                "issue",
+                "create",
+                "--role",
+                "dev",
+                "--title",
+                "Desde akctl",
+                "--verify-cmd",
+                "test -d .",
+                "--json",
+            ],
+        )
+        .await;
+    let created = created.expect(EXIT_OK).json();
+    assert_eq!(created["state"], "open");
+    let id = created["id"].as_str().unwrap().to_owned();
+    // Mismo camino que la API: el evento de origen lleva la key humana y el verificador.
+    let payload: Value = sqlx::query_scalar(
+        "SELECT e.payload FROM events e JOIN issues i ON i.created_from_event = e.id
+         WHERE i.id = $1::uuid",
+    )
+    .bind(&id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(payload["requested_by"], "api:ana");
+    assert_eq!(payload["verify_cmd"], "test -d .");
+
+    let show = env.api(Some(&read), &["issue", "show", &id]).await;
+    assert!(show.expect(EXIT_OK).stdout.contains("Desde akctl"));
+    let list = env.api(Some(&read), &["issues", "--json"]).await;
+    let list = list.expect(EXIT_OK).json();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    let filtered = env
+        .api(Some(&read), &["issues", "--state", "done", "--json"])
+        .await;
+    assert_eq!(filtered.expect(EXIT_OK).json(), Value::Array(vec![]));
+    // Más issues que el tamaño de página pedido: `--limit` corta y recorre páginas.
+    for n in 0..4 {
+        new_issue(&pool, env.tenant, &format!("extra {n}")).await;
+    }
+    let limited = env
+        .api(Some(&read), &["issues", "--limit", "3", "--json"])
+        .await;
+    assert_eq!(limited.expect(EXIT_OK).json().as_array().unwrap().len(), 3);
+
+    // Errores: `read` no crea (403), issue inexistente (404), argumentos (2).
+    env.api(
+        Some(&read),
+        &["issue", "create", "--role", "dev", "--title", "x"],
+    )
+    .await
+    .expect(EXIT_FORBIDDEN);
+    env.api(Some(&read), &["issue", "show", &Uuid::now_v7().to_string()])
+        .await
+        .expect(EXIT_NOT_FOUND);
+    env.api(Some(&read), &["issues", "--state", "dormido"])
+        .await
+        .expect(EXIT_USAGE);
+    env.api(Some(&operate), &["issue", "create", "--title", "sin rol"])
+        .await
+        .expect(EXIT_USAGE);
+    env.api(
+        Some(&operate),
+        &[
+            "issue",
+            "create",
+            "--role",
+            "dev",
+            "--title",
+            "x",
+            "--max-attempts",
+            "50",
+        ],
+    )
+    .await
+    .expect(EXIT_USAGE);
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn issue_reopen_records_the_key(pool: PgPool) {
+    let env = Env::new(&pool).await;
+    let blocked = blocked_issue(&pool, env.tenant).await;
+    let operate = env.key("carla", &[Scope::Operate]).await;
+    let read = env.key("carla", &[Scope::Read]).await;
+    let id = blocked.id.to_string();
+
+    env.api(Some(&read), &["issue", "reopen", &id])
+        .await
+        .expect(EXIT_FORBIDDEN);
+    let out = env.api(Some(&operate), &["issue", "reopen", &id]).await;
+    assert!(out.expect(EXIT_OK).stdout.contains("queued"));
+    let payload: Value =
+        sqlx::query_scalar("SELECT payload FROM events WHERE kind = 'issue.reopened'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(payload["human"], "carla");
+    assert_eq!(payload["key_prefix"], &operate[3..19]);
+    env.api(Some(&operate), &["issue", "reopen", &id])
+        .await
+        .expect(EXIT_CONFLICT);
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn runs_lists_and_filters(pool: PgPool) {
+    let env = Env::new(&pool).await;
+    let (issue, run) = leased_with_run(&pool, env.tenant, "a").await;
+    leased_with_run(&pool, env.tenant, "b").await;
+    let read = env.key("ana", &[Scope::Read]).await;
+
+    let all = env.api(Some(&read), &["runs", "--json"]).await;
+    assert_eq!(all.expect(EXIT_OK).json().as_array().unwrap().len(), 2);
+    let one = env
+        .api(
+            Some(&read),
+            &["runs", "--issue", &issue.id.to_string(), "--json"],
+        )
+        .await;
+    let one = one.expect(EXIT_OK).json();
+    assert_eq!(one.as_array().unwrap().len(), 1);
+    assert_eq!(one[0]["id"], run.to_string());
+    let text = env.api(Some(&read), &["runs"]).await;
+    assert!(text.expect(EXIT_OK).stdout.contains(&run.to_string()));
+
+    env.api(Some(&read), &["runs", "--issue", "x"])
+        .await
+        .expect(EXIT_USAGE);
+    env.api(None, &["runs"]).await.expect(EXIT_USAGE);
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn events_replay_walks_the_log_in_order(pool: PgPool) {
+    let env = Env::new(&pool).await;
+    for n in 0..5 {
+        new_issue(&pool, env.tenant, &format!("evento {n}")).await;
+    }
+    // Otro tenant: no aparece.
+    new_issue(&pool, TenantId::from_uuid(Uuid::now_v7()), "ajeno").await;
+    let read = env.key("ana", &[Scope::Read]).await;
+
+    let out = env
+        .api(
+            Some(&read),
+            &["events", "replay", "--kind", "issue.requested", "--json"],
+        )
+        .await;
+    out.expect(EXIT_OK);
+    let events: Vec<Value> = out
+        .stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(events.len(), 5);
+    let seqs: Vec<i64> = events.iter().map(|e| e["seq"].as_i64().unwrap()).collect();
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+
+    let after = env
+        .api(
+            Some(&read),
+            &[
+                "events",
+                "replay",
+                "--kind",
+                "issue.requested",
+                "--after",
+                &seqs[1].to_string(),
+                "--limit",
+                "2",
+                "--json",
+            ],
+        )
+        .await;
+    let after: Vec<i64> = after
+        .expect(EXIT_OK)
+        .stdout
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["seq"]
+                .as_i64()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(after, seqs[2..4].to_vec());
+    let text = env.api(Some(&read), &["events", "replay"]).await;
+    assert!(text.expect(EXIT_OK).stdout.contains("issue.requested"));
+
+    env.api(Some(&read), &["events", "replay", "--limit", "0"])
+        .await
+        .expect(EXIT_USAGE);
+    env.api(Some("ak_basura"), &["events", "replay"])
+        .await
+        .expect(EXIT_UNAUTHENTICATED);
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn approve_and_reject_go_through_the_api(pool: PgPool) {
+    let env = Env::new(&pool).await;
+    let approve = env.key("ana", &[Scope::Approve]).await;
+    let read = env.key("ana", &[Scope::Read]).await;
+    let id = Uuid::now_v7().to_string();
+    for verb in ["approve", "reject"] {
+        // Con `approve`, la API responde 501 hasta E6-S3: pendiente.
+        let out = env
+            .api(Some(&approve), &[verb, &id, "--hash", "sha256:abc"])
+            .await;
+        out.expect(EXIT_PENDING);
+        assert!(out.stderr.contains("E6-S3"), "{}", out.stderr);
+        env.api(Some(&read), &[verb, &id, "--hash", "sha256:abc"])
+            .await
+            .expect(EXIT_FORBIDDEN);
+        env.api(Some(&approve), &[verb, &id])
+            .await
+            .expect(EXIT_USAGE);
+    }
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn pending_commands_fail_with_their_story_and_no_network(pool: PgPool) {
+    // Sin AK_API_URL ni AK_API_KEY ni base: no tocan nada.
+    let _ = pool;
+    for (args, story) in [
+        (&["pause", "rol:dev"][..], "E9"),
+        (&["resume", "rol:dev"], "E9"),
+        (
+            &[
+                "policy",
+                "check",
+                "--tool",
+                "Bash",
+                "--input",
+                r#"{"command":"aws iam create-policy"}"#,
+            ],
+            "E6-S2",
+        ),
+    ] {
+        let out = akctl(&[], args).await;
+        out.expect(EXIT_PENDING);
+        assert!(out.stderr.contains(story), "{args:?}: {}", out.stderr);
+    }
+    akctl(&[], &["nada"]).await.expect(EXIT_USAGE);
+    akctl(&[], &[]).await.expect(EXIT_USAGE);
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn key_create_and_revoke_need_the_admin_role(pool: PgPool) {
+    let env = Env::new(&pool).await;
+    let admin_env = |url: &str| {
+        vec![
+            ("AK_ADMIN_DATABASE_URL", url.to_owned()),
+            ("AK_TENANT_ID", env.tenant.as_uuid().to_string()),
+        ]
+    };
+
+    let out = akctl(
+        &admin_env(&env.admin_url),
+        &["key", "create", "--owner", "ana", "--scopes", "read"],
+    )
+    .await;
+    out.expect(EXIT_OK);
+    let token = out.stdout.trim().to_owned();
+    assert!(token.starts_with("ak_"), "{token}");
+    assert!(
+        !out.stderr.contains(&token[20..]),
+        "el secreto va solo a stdout"
+    );
+    env.api(Some(&token), &["status"]).await.expect(EXIT_OK);
+
+    // `--json` también trae la key en texto plano, a propósito (única vez que se muestra).
+    let json = akctl(
+        &admin_env(&env.admin_url),
+        &[
+            "key", "create", "--owner", "ana", "--scopes", "read", "--json",
+        ],
+    )
+    .await;
+    let json = json.expect(EXIT_OK).json();
+    let second = json["token"].as_str().unwrap().to_owned();
+    assert_eq!(json["prefix"], &second[3..19]);
+    env.api(Some(&second), &["status"]).await.expect(EXIT_OK);
+    akctl(
+        &admin_env(&env.admin_url),
+        &["key", "revoke", &second[3..19], "--by", "ana"],
+    )
+    .await
+    .expect(EXIT_OK);
+
+    let prefix = &token[3..19];
+    akctl(
+        &admin_env(&env.admin_url),
+        &["key", "revoke", prefix, "--by", "beto"],
+    )
+    .await
+    .expect(EXIT_OK);
+    env.api(Some(&token), &["status"])
+        .await
+        .expect(EXIT_UNAUTHENTICATED);
+    akctl(
+        &admin_env(&env.admin_url),
+        &["key", "revoke", prefix, "--by", "beto"],
+    )
+    .await
+    .expect(EXIT_NOT_FOUND);
+
+    // Con la URL de la aplicación (o del dueño) en lugar de la administrativa: se niega.
+    let owner_url = std::env::var("DATABASE_URL")
+        .map(|u| u.rsplit_once('/').unwrap().0.to_owned())
+        .map(|p| format!("{p}/{}", pool.connect_options().get_database().unwrap()))
+        .unwrap();
+    for wrong in [&env.app_url, &owner_url] {
+        let out = akctl(
+            &admin_env(wrong),
+            &["key", "create", "--owner", "ana", "--scopes", "approve"],
+        )
+        .await;
+        out.expect(EXIT_FAILURE);
+        assert!(out.stderr.contains("agentkernel_admin"), "{}", out.stderr);
+    }
+    akctl(
+        &[],
+        &["key", "create", "--owner", "ana", "--scopes", "read"],
+    )
+    .await
+    .expect(EXIT_USAGE);
+    akctl(
+        &admin_env(&env.admin_url),
+        &["key", "create", "--owner", "ana", "--scopes", "root"],
+    )
+    .await
+    .expect(EXIT_USAGE);
+    let keys: i64 = sqlx::query_scalar("SELECT count(*) FROM api_keys")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(keys, 2, "solo las keys del rol administrativo");
+}

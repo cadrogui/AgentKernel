@@ -2,6 +2,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use ak_domain::{RunId, RunState};
@@ -10,6 +11,7 @@ use crate::capabilities::Capabilities;
 use crate::env::SandboxEnv;
 use crate::factory::ProfileSpec;
 use crate::kinds::{HarnessKind, ProviderKind};
+use crate::launcher::{Mount, SandboxHandle};
 use crate::usage::RunUsage;
 
 /// Puerto de ejecución (`docs/ARCHITECTURE.md §8.3`). Lo implementa [`crate::Profile`].
@@ -52,7 +54,8 @@ pub trait ProviderAdapter: Send + Sync {
     fn health_check(&self, profile: &str) -> Result<(), HealthError>;
 }
 
-/// Pedido de una corrida. Rutas absolutas dentro del sandbox.
+/// Pedido de una corrida. `cwd` y los archivos son rutas absolutas tal como las ve el proceso
+/// (en Docker, del contenedor); `mounts` dice de dónde salen en el host.
 #[derive(Debug, Clone)]
 pub struct RunRequest {
     pub run_id: RunId,
@@ -74,10 +77,15 @@ pub struct RunRequest {
     /// Aborto externo: el worker la activa si pierde el lease. El arnés mata el grupo de
     /// procesos y la corrida termina `Failed(Cancelled)` con el uso medido hasta ahí.
     pub cancel: CancelFlag,
-    /// Spool local de la corrida (ADR-0018): el arnés deja `pgid` (grupo de procesos) y
+    /// Spool local de la corrida (ADR-0018), en el host y fuera del sandbox: el arnés deja
     /// `stream.jsonl` (stdout redactado, línea a línea, a medida que llega) para poder
-    /// reconstruir el uso y matar huérfanos si el worker muere.
+    /// reconstruir el uso si el worker muere.
     pub spool_dir: Option<PathBuf>,
+    /// Directorios del host visibles en el sandbox (vacío en modo host).
+    pub mounts: Vec<Mount>,
+    /// Aviso con lo que hay que matar, apenas se lanza el proceso: el worker lo guarda en
+    /// `runs` para que la recuperación lo lea de la base (ADR-0019, deuda R2).
+    pub on_spawn: Option<Sender<SandboxHandle>>,
 }
 
 /// Bandera de aborto compartida entre el worker (async) y el arnés (síncrono).
@@ -126,6 +134,8 @@ pub enum FailureKind {
     Timeout { after_ms: u64 },
     /// Abortada desde afuera (`RunRequest::cancel`, p. ej. lease perdido); se mató el grupo.
     Cancelled { after_ms: u64 },
+    /// El kernel mató un proceso del sandbox por exceder el tope de memoria (ADR-0019).
+    OutOfMemory { after_ms: u64 },
     /// Error de API distinto de límite o login (`overloaded`, `server_error`, ...).
     Api { code: String, message: String },
     /// Resultado de error de la CLI (`error_during_execution`, `error_max_budget_usd`, ...).
@@ -151,6 +161,7 @@ impl FailureKind {
             Self::RateLimited { .. } => "rate_limited",
             Self::Timeout { .. } => "timeout",
             Self::Cancelled { .. } => "cancelled",
+            Self::OutOfMemory { .. } => "oom",
             Self::Api { .. } => "api_error",
             Self::Execution { .. } => "execution_error",
             Self::CorruptOutput { .. } => "corrupt_output",
@@ -182,6 +193,7 @@ impl FailureKind {
             },
             Self::Timeout { after_ms } => Self::Timeout { after_ms },
             Self::Cancelled { after_ms } => Self::Cancelled { after_ms },
+            Self::OutOfMemory { after_ms } => Self::OutOfMemory { after_ms },
             Self::Api { code, message } => Self::Api {
                 code: r(code),
                 message: r(message),

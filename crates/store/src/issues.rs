@@ -441,7 +441,8 @@ async fn emit_blocked(
 
 /// Reapertura humana de un issue `blocked` (`blocked → queued`): reinicia `pending_reentries`,
 /// deja el motivo `reopen` y registra `issue.reopened` con `human`. Va por la función SQL
-/// `reopen_issue` (SECURITY DEFINER): la aplicación no puede hacer esa transición con un UPDATE.
+/// `reopen_issue` (SECURITY DEFINER), que solo puede ejecutar el dueño (tests, operación manual):
+/// la aplicación reabre únicamente con [`reopen_with_key`], probando la key (ADR-0024).
 pub async fn reopen(
     conn: &mut PgConnection,
     id: IssueId,
@@ -558,6 +559,30 @@ pub async fn exhausted_budget(
         .bind(now)
         .fetch_one(conn)
         .await?)
+}
+
+/// Reapertura humana hecha con una API key (la única que puede la aplicación). La base recibe el
+/// secreto de la key del request y lo verifica contra `secret_sha256`: sin el secreto no hay
+/// reapertura (42501), aunque la app pueda leer id, prefijo y owner de cualquier key. El humano
+/// que queda en `issue.reopened` es el `owner` de la key, junto con `key_id` y `key_prefix`.
+pub async fn reopen_with_key(
+    conn: &mut PgConnection,
+    id: IssueId,
+    prefix: &str,
+    // El secreto viaja solo como parámetro ligado; quien llama lo guarda en un `Secret`.
+    secret: &str,
+) -> Result<IssueState, StoreError> {
+    let issue = get_for_update(conn, id).await?;
+    let next = issue.state.apply(IssueEvent::Reopen)?;
+    let state: String = sqlx::query_scalar("SELECT reopen_issue_with_key($1, $2, $3)::text")
+        .bind(id.as_uuid())
+        .bind(prefix)
+        .bind(secret)
+        .fetch_one(&mut *conn)
+        .await?;
+    let stored = codec::parse_issue_state(&state)?;
+    debug_assert_eq!(stored, next);
+    Ok(stored)
 }
 
 /// `issue_is_actionable` (E2-S5, ADR-0003) para un issue.

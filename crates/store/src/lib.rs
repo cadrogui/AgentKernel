@@ -29,6 +29,14 @@ pub use sqlx::{PgConnection, PgPool};
 /// con el dueño (`DATABASE_URL`); la aplicación, con su propia URL (`AK_APP_DATABASE_URL`).
 pub const APP_USER: &str = "agentkernel_app";
 
+/// Usuario LOGIN administrativo (ADR-0024): el único con EXECUTE sobre `create_api_key` y
+/// `revoke_api_key`. Solo lo usa `akctl key ...` con `AK_ADMIN_DATABASE_URL`; `ak-server` y
+/// `ak-worker` nunca reciben esa URL.
+pub const ADMIN_USER: &str = "agentkernel_admin";
+
+/// Variable con la URL del rol administrativo.
+pub const ADMIN_URL_VAR: &str = "AK_ADMIN_DATABASE_URL";
+
 pub static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
 
 const DEFAULT_MAX_CONNECTIONS: u32 = 10;
@@ -63,6 +71,20 @@ pub enum StoreError {
     RunTransition(#[from] InvalidTransition<RunState, RunEvent>),
     #[error("la aplicación se conectó como {0:?}, que puede actuar como dueño de las tablas")]
     PrivilegedAppUser(String),
+    #[error(
+        "la aplicación se conectó como {0:?}, que administra API keys: ak-server y ak-worker no \
+         usan nunca la URL administrativa"
+    )]
+    AdminAppUser(String),
+    #[error(
+        "{ADMIN_URL_VAR} está en el entorno: ak-server y ak-worker no deben recibir la URL \
+         administrativa (solo la usa `akctl key`)"
+    )]
+    AdminUrlInEnv,
+    #[error(
+        "la URL administrativa se conectó como {0:?}, que no es {ADMIN_USER} o tiene más privilegios"
+    )]
+    NotAdminUser(String),
 }
 
 // Sin `Debug` a propósito: la URL lleva la contraseña y no puede terminar en logs (invariante 5).
@@ -83,6 +105,12 @@ impl DbConfig {
     /// `DATABASE_MAX_CONNECTIONS`. Al conectar, verificar con [`verify_app_privileges`].
     pub fn app_from_env() -> Result<Self, StoreError> {
         Self::from_lookup("AK_APP_DATABASE_URL", |name| std::env::var(name).ok())
+    }
+
+    /// Conexión administrativa (`akctl key ...`): `AK_ADMIN_DATABASE_URL` (obligatoria). Al
+    /// conectar, verificar con [`verify_admin_privileges`].
+    pub fn admin_from_env() -> Result<Self, StoreError> {
+        Self::from_lookup(ADMIN_URL_VAR, |name| std::env::var(name).ok())
     }
 
     fn from_lookup(
@@ -138,19 +166,61 @@ pub fn app_options_for(owner: &PgConnectOptions) -> Result<PgConnectOptions, Sto
     })
 }
 
-/// La aplicación no debe poder actuar como dueño de las tablas: falla si el usuario conectado es
-/// superusuario o puede asumir el rol dueño de `events` (el `SET ROLE` no es una frontera).
+/// Opciones para entrar como el rol administrativo a la misma base que `owner` (tests), con las
+/// credenciales de `AK_ADMIN_DATABASE_URL`.
+pub fn admin_options_for(owner: &PgConnectOptions) -> Result<PgConnectOptions, StoreError> {
+    let admin = DbConfig::admin_from_env()?
+        .url
+        .parse::<PgConnectOptions>()?;
+    Ok(match owner.get_database() {
+        Some(database) => admin.database(database),
+        None => admin,
+    })
+}
+
+/// Guarda de arranque de `ak-server` y `ak-worker`: la URL administrativa no puede estar en su
+/// entorno. Va antes de conectar.
+pub fn forbid_admin_url_in_env() -> Result<(), StoreError> {
+    forbid_admin_url_in(|name| std::env::var_os(name).is_some())
+}
+
+fn forbid_admin_url_in(present: impl Fn(&str) -> bool) -> Result<(), StoreError> {
+    if present(ADMIN_URL_VAR) {
+        return Err(StoreError::AdminUrlInEnv);
+    }
+    Ok(())
+}
+
+const PRIVILEGES_SQL: &str = "SELECT current_user::text,
+        r.rolsuper OR pg_has_role(current_user, c.relowner, 'USAGE'),
+        has_function_privilege(current_user,
+            'public.create_api_key(uuid, text, text, text, text, text[])', 'EXECUTE')
+        OR has_function_privilege(current_user, 'public.revoke_api_key(text, text)', 'EXECUTE')
+     FROM pg_roles r, pg_class c
+     WHERE r.rolname = current_user AND c.oid = 'public.events'::regclass";
+
+/// La aplicación no debe poder actuar como dueño de las tablas ni administrar API keys: falla si
+/// el usuario conectado es superusuario, puede asumir el rol dueño de `events` (el `SET ROLE` no
+/// es una frontera) o puede crear o revocar keys (rol administrativo, ADR-0024).
 pub async fn verify_app_privileges(pool: &PgPool) -> Result<(), StoreError> {
-    let (user, privileged): (String, bool) = sqlx::query_as(
-        "SELECT current_user::text,
-                r.rolsuper OR pg_has_role(current_user, c.relowner, 'USAGE')
-         FROM pg_roles r, pg_class c
-         WHERE r.rolname = current_user AND c.oid = 'public.events'::regclass",
-    )
-    .fetch_one(pool)
-    .await?;
+    let (user, privileged, admin): (String, bool, bool) =
+        sqlx::query_as(PRIVILEGES_SQL).fetch_one(pool).await?;
     if privileged {
         return Err(StoreError::PrivilegedAppUser(user));
+    }
+    if admin {
+        return Err(StoreError::AdminAppUser(user));
+    }
+    Ok(())
+}
+
+/// `akctl key ...` entra solo como el rol administrativo: ni el dueño ni un superusuario (que
+/// también podrían crear keys, pero no es su trabajo) ni la aplicación (que no puede).
+pub async fn verify_admin_privileges(pool: &PgPool) -> Result<(), StoreError> {
+    let (user, privileged, admin): (String, bool, bool) =
+        sqlx::query_as(PRIVILEGES_SQL).fetch_one(pool).await?;
+    if privileged || !admin || user != ADMIN_USER {
+        return Err(StoreError::NotAdminUser(user));
     }
     Ok(())
 }
@@ -226,5 +296,14 @@ mod tests {
                 .unwrap();
             assert!(matches!(err, StoreError::InvalidEnv { .. }), "{bad}");
         }
+    }
+
+    #[test]
+    fn admin_url_in_env_is_refused() {
+        assert!(matches!(
+            forbid_admin_url_in(|name| name == ADMIN_URL_VAR),
+            Err(StoreError::AdminUrlInEnv)
+        ));
+        assert!(forbid_admin_url_in(|_| false).is_ok());
     }
 }

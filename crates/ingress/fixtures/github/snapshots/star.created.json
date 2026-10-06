@@ -1,0 +1,17 @@
+{
+  "correlation_id": "01920000-0000-7000-8000-000000000002",
+  "dedupe_key": "github:delivery:delivery-star.created",
+  "id": "01920000-0000-7000-8000-000000000001",
+  "kind": "star.created",
+  "occurred_at": "2026-10-08T12:00:00Z",
+  "payload": {
+    "action": "created",
+    "sender": "octocat"
+  },
+  "raw_ref": "sha256:372d2ac67cc87b120f49dcc85be014e3ed3be7e9a3bfac8bc626ff3c4baafce0",
+  "source": "github",
+  "subject": {
+    "repo": "acme/api"
+  },
+  "tenant_id": "00000000-0000-0000-0000-000000000001"
+}

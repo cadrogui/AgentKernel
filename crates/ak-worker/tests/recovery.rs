@@ -104,6 +104,23 @@ fn app_url_for(pool: &PgPool) -> String {
     format!("{prefix}/{database}")
 }
 
+/// Grupo de procesos de la corrida, de `runs` (deuda R2: ya no hay `pgid` en el spool).
+async fn db_pgid(pool: &PgPool, run: Uuid) -> Option<i32> {
+    sqlx::query_scalar("SELECT sandbox_pgid FROM runs WHERE id = $1")
+        .bind(run)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn sandbox_released(pool: &PgPool, run: RunId) -> bool {
+    sqlx::query_scalar("SELECT sandbox_released_at IS NOT NULL FROM runs WHERE id = $1")
+        .bind(run.as_uuid())
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 fn group_alive(pgid: i32) -> bool {
     test_kill_process_group(Pid::from_raw(pgid).unwrap()).is_ok()
 }
@@ -144,7 +161,7 @@ async fn killed_worker_leaves_no_orphan_and_restart_records_the_run(pool: PgPool
             let streamed =
                 std::fs::read_to_string(paths.stream_file()).is_ok_and(|t| t.lines().count() >= 2);
             if streamed
-                && paths.pgid_file().is_file()
+                && db_pgid(&pool, run).await.is_some()
                 && s.record.path().join("grandchild_pid").is_file()
             {
                 break RunId::from_uuid(run);
@@ -156,12 +173,10 @@ async fn killed_worker_leaves_no_orphan_and_restart_records_the_run(pool: PgPool
     // kill -9 del worker: la CLI (grupo de procesos propio) queda huérfana y viva.
     child.kill().unwrap();
     child.wait().unwrap();
+    let pgid = db_pgid(&pool, run_id.as_uuid()).await.unwrap();
+    // Aunque el agente escriba un `pgid` falso en el spool, la recuperación no lo lee.
     let paths = RunPaths::new(s.workspaces.path(), run_id);
-    let pgid: i32 = std::fs::read_to_string(paths.pgid_file())
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    std::fs::write(paths.spool.join("pgid"), "1\n").unwrap();
     let grandchild: i32 = std::fs::read_to_string(s.record.path().join("grandchild_pid"))
         .unwrap()
         .trim()
@@ -423,7 +438,7 @@ async fn orphan_dies_even_if_the_reaper_closes_the_run_first(pool: PgPool) {
             let paths = RunPaths::new(s.workspaces.path(), RunId::from_uuid(run));
             let streamed =
                 std::fs::read_to_string(paths.stream_file()).is_ok_and(|t| t.lines().count() >= 2);
-            if streamed && paths.pgid_file().is_file() {
+            if streamed && db_pgid(&pool, run).await.is_some() {
                 break RunId::from_uuid(run);
             }
         }
@@ -432,12 +447,7 @@ async fn orphan_dies_even_if_the_reaper_closes_the_run_first(pool: PgPool) {
     };
     child.kill().unwrap();
     child.wait().unwrap();
-    let paths = RunPaths::new(s.workspaces.path(), run_id);
-    let pgid: i32 = std::fs::read_to_string(paths.pgid_file())
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let pgid = db_pgid(&pool, run_id.as_uuid()).await.unwrap();
 
     // El reaper cierra la corrida primero (lease vencido): la CLI sigue viva.
     let mut reaped = false;
@@ -472,7 +482,7 @@ async fn orphan_dies_even_if_the_reaper_closes_the_run_first(pool: PgPool) {
     let stored = entries(&pool, run_id).await;
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].usage.cache_write_tokens, 8_600);
-    // `pgid.dead`: la vuelta siguiente no vuelve a matar ese pid.
-    assert!(!paths.pgid_file().exists());
+    // `sandbox_released_at`: la vuelta siguiente no vuelve a matar ese pid.
+    assert!(sandbox_released(&pool, run_id).await);
     assert!(reaper.recover(false).await.unwrap().killed.is_empty());
 }

@@ -50,6 +50,12 @@ async fn app_pool(pool: &PgPool) -> PgPool {
     ak_store::connect_with(options, 4).await.unwrap()
 }
 
+/// Rol administrativo (ADR-0024): el único que crea y revoca keys.
+async fn admin_pool(pool: &PgPool) -> PgPool {
+    let options = ak_store::admin_options_for(&pool.connect_options()).unwrap();
+    ak_store::connect_with(options, 2).await.unwrap()
+}
+
 fn sqlstate(err: &sqlx::Error) -> Option<String> {
     err.as_database_error()
         .and_then(|e| e.code())
@@ -59,6 +65,7 @@ fn sqlstate(err: &sqlx::Error) -> Option<String> {
 struct Api {
     router: Router,
     app: PgPool,
+    admin: PgPool,
     tenant: TenantId,
     _roles: tempfile::TempDir,
 }
@@ -77,15 +84,16 @@ impl Api {
         Self {
             router,
             app,
+            admin: admin_pool(pool).await,
             tenant: TenantId::from_uuid(Uuid::now_v7()),
             _roles: roles_dir,
         }
     }
 
-    /// Crea una key como lo hace `akctl key create` y devuelve el token completo.
+    /// Crea una key como lo hace `akctl key create` (rol administrativo) y devuelve el token.
     async fn key(&self, tenant: TenantId, owner: &str, scopes: &[Scope]) -> String {
         let generated = ak_api::generate_key().unwrap();
-        let mut conn = self.app.acquire().await.unwrap();
+        let mut conn = self.admin.acquire().await.unwrap();
         api_keys::create(
             &mut conn,
             &api_keys::NewApiKey {
@@ -354,7 +362,7 @@ async fn revoked_key_is_rejected_and_revocation_is_audited(pool: PgPool) {
     assert_eq!(status, StatusCode::OK);
 
     let prefix = &key[3..19];
-    let mut conn = api.app.acquire().await.unwrap();
+    let mut conn = api.admin.acquire().await.unwrap();
     assert!(api_keys::revoke(&mut conn, prefix, "beto").await.unwrap());
     assert!(!api_keys::revoke(&mut conn, prefix, "beto").await.unwrap());
     let (status, _) = api.call(Method::GET, "/v1/issues", Some(&key), None).await;
@@ -556,10 +564,11 @@ async fn app_user_only_reads_api_keys(pool: PgPool) {
     }
 
     // Scope desconocido o key sin scopes: el CHECK lo rechaza también por la función.
+    let mut admin = api.admin.acquire().await.unwrap();
     for scopes in [vec!["root".to_owned()], vec![]] {
         let generated = ak_api::generate_key().unwrap();
         let err = api_keys::create(
-            &mut conn,
+            &mut admin,
             &api_keys::NewApiKey {
                 tenant_id: api.tenant,
                 prefix: generated.prefix,
@@ -573,6 +582,308 @@ async fn app_user_only_reads_api_keys(pool: PgPool) {
         .unwrap_err();
         assert!(err.to_string().contains("api_keys"), "{err}");
     }
+}
+
+fn new_key(tenant: TenantId, owner: &str, scopes: &[&str]) -> api_keys::NewApiKey {
+    let generated = ak_api::generate_key().unwrap();
+    api_keys::NewApiKey {
+        tenant_id: tenant,
+        prefix: generated.prefix,
+        secret_sha256: generated.secret_sha256,
+        owner: owner.into(),
+        label: String::new(),
+        scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+    }
+}
+
+/// QA de E9-S1 (L-077): con las credenciales de la aplicación no se crean ni revocan keys.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn app_user_cannot_create_or_revoke_keys(pool: PgPool) {
+    let api = Api::new(&pool).await;
+    let token = api.key(api.tenant, "ana", &[Scope::Read]).await;
+    let prefix = &token[3..19];
+    let mut conn = api.app.acquire().await.unwrap();
+
+    let err = api_keys::create(
+        &mut conn,
+        &new_key(api.tenant, "intruso", &["read", "operate", "approve"]),
+    )
+    .await
+    .unwrap_err();
+    let ak_store::StoreError::Db(err) = err else {
+        panic!("{err}")
+    };
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
+    let err = api_keys::revoke(&mut conn, prefix, "intruso")
+        .await
+        .unwrap_err();
+    let ak_store::StoreError::Db(err) = err else {
+        panic!("{err}")
+    };
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
+    for statement in [
+        "SELECT create_api_key(gen_random_uuid(), '0123456789abcdef', repeat('a', 64), 'x', '',
+            '{approve}')",
+        "SELECT revoke_api_key('0123456789abcdef', 'x')",
+    ] {
+        let err = sqlx::query(statement)
+            .execute(&mut *conn)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            sqlstate(&err).as_deref(),
+            Some("42501"),
+            "{statement}: {err}"
+        );
+    }
+    let (status, _) = api
+        .call(Method::GET, "/v1/issues", Some(&token), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "la key sigue vigente");
+}
+
+/// El rol administrativo crea y revoca keys y nada más: ni toca tablas ni otras funciones.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn admin_user_manages_keys_and_nothing_else(pool: PgPool) {
+    let api = Api::new(&pool).await;
+    let blocked = blocked_issue(&pool, api.tenant).await;
+    let mut admin = api.admin.acquire().await.unwrap();
+    let key = new_key(api.tenant, "ana", &["read"]);
+    api_keys::create(&mut admin, &key).await.unwrap();
+    assert!(
+        api_keys::revoke(&mut admin, &key.prefix, "beto")
+            .await
+            .unwrap()
+    );
+
+    let reopen = format!("SELECT reopen_issue('{}', 'ana')", blocked.id);
+    let attacks = [
+        "SELECT count(*) FROM api_keys",
+        "INSERT INTO api_keys (tenant_id, prefix, secret_sha256, owner, scopes)
+         VALUES (gen_random_uuid(), '0123456789abcdef', repeat('a', 64), 'x', '{read}')",
+        "UPDATE api_keys SET revoked_at = NULL",
+        "DELETE FROM api_keys",
+        "SELECT count(*) FROM issues",
+        "SELECT count(*) FROM events",
+        "UPDATE issues SET state = 'queued'",
+        "SELECT append_event(gen_random_uuid(), gen_random_uuid(), 'internal', 'x', 'x',
+            gen_random_uuid(), now(), '{}', '{}', 'x')",
+        &reopen,
+    ];
+    for statement in attacks {
+        let err = sqlx::query(statement)
+            .execute(&mut *admin)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            sqlstate(&err).as_deref(),
+            Some("42501"),
+            "{statement}: {err}"
+        );
+    }
+}
+
+/// Guardas de arranque: server y worker rechazan la URL administrativa; `akctl key` acepta solo
+/// el rol administrativo.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn startup_guards_separate_app_and_admin(pool: PgPool) {
+    let app = app_pool(&pool).await;
+    let admin = admin_pool(&pool).await;
+    let err = ak_store::verify_app_privileges(&admin).await.unwrap_err();
+    assert!(
+        matches!(err, ak_store::StoreError::AdminAppUser(_)),
+        "{err}"
+    );
+    ak_store::verify_app_privileges(&app).await.unwrap();
+
+    ak_store::verify_admin_privileges(&admin).await.unwrap();
+    for wrong in [&app, &pool] {
+        let err = ak_store::verify_admin_privileges(wrong).await.unwrap_err();
+        assert!(
+            matches!(err, ak_store::StoreError::NotAdminUser(_)),
+            "{err}"
+        );
+    }
+}
+
+/// Defectos bajos de E9-S1: header duplicado, `/v1/` con barra final y esquema sin distinguir
+/// mayúsculas.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn authorization_header_edge_cases(pool: PgPool) {
+    let api = Api::new(&pool).await;
+    let key = api.key(api.tenant, "ana", &[Scope::Read]).await;
+    let send = |headers: Vec<String>, uri: &'static str| {
+        let router = api.router.clone();
+        async move {
+            let mut request = Request::builder().method(Method::GET).uri(uri);
+            for h in headers {
+                request = request.header("authorization", h);
+            }
+            router
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+
+    let ok = format!("Bearer {key}");
+    assert_eq!(send(vec![ok.clone()], "/v1/issues").await, StatusCode::OK);
+    for scheme in ["bearer", "BEARER", "BeArEr"] {
+        assert_eq!(
+            send(vec![format!("{scheme} {key}")], "/v1/issues").await,
+            StatusCode::OK,
+            "{scheme}"
+        );
+    }
+    // Dos headers, aunque los dos sean válidos (o uno inválido): 401.
+    for pair in [
+        vec![ok.clone(), ok.clone()],
+        vec![ok.clone(), "Bearer ak_x".to_owned()],
+        vec!["Bearer ak_x".to_owned(), ok.clone()],
+    ] {
+        assert_eq!(send(pair, "/v1/issues").await, StatusCode::UNAUTHORIZED);
+    }
+    // `/v1/` y `/v1`: sin auth 401 (nunca 404); con key válida, 404 de ruta.
+    for uri in ["/v1/", "/v1", "/v1/nada", "/v1/issues/"] {
+        assert_eq!(send(vec![], uri).await, StatusCode::UNAUTHORIZED, "{uri}");
+    }
+    for uri in ["/v1/", "/v1/nada"] {
+        assert_eq!(
+            send(vec![ok.clone()], uri).await,
+            StatusCode::NOT_FOUND,
+            "{uri}"
+        );
+    }
+}
+
+/// `issue.reopened` registra la key (id y prefijo) y el humano sale de su `owner`. QA de E9-S2:
+/// la autoría no se puede falsificar con lo que la app puede leer de `api_keys` (id, prefijo,
+/// owner, hash): la base exige el secreto de la key.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn reopen_records_the_key_and_the_database_checks_it(pool: PgPool) {
+    let api = Api::new(&pool).await;
+    let blocked = blocked_issue(&pool, api.tenant).await;
+    let operate = api.key(api.tenant, "carla", &[Scope::Operate]).await;
+    let (status, body) = api
+        .call(
+            Method::POST,
+            &format!("/v1/issues/{}/reopen", blocked.id),
+            Some(&operate),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let payload: Value =
+        sqlx::query_scalar("SELECT payload FROM events WHERE kind = 'issue.reopened'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let key = api_keys::find_by_prefix(&mut pool.acquire().await.unwrap(), &operate[3..19])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(payload["human"], "carla");
+    assert_eq!(payload["key_id"], key.id.to_string());
+    assert_eq!(payload["key_prefix"], key.prefix);
+    let text = payload.to_string();
+    assert!(!text.contains(&operate[20..]) && !text.contains(&key.secret_sha256));
+
+    // Directo a la base como la aplicación, sobre otro issue bloqueado.
+    let other = blocked_issue(&pool, api.tenant).await;
+    let read_only = api.key(api.tenant, "carla", &[Scope::Read]).await;
+    let revoked = api.key(api.tenant, "carla", &[Scope::Operate]).await;
+    let foreign = api
+        .key(
+            TenantId::from_uuid(Uuid::now_v7()),
+            "carla",
+            &[Scope::Operate],
+        )
+        .await;
+    let mut admin = api.admin.acquire().await.unwrap();
+    api_keys::revoke(&mut admin, &revoked[3..19], "beto")
+        .await
+        .unwrap();
+    let mut conn = api.app.acquire().await.unwrap();
+    // Lo que la app sí puede leer: el hash. No sirve como prueba.
+    let stored_hash: String =
+        sqlx::query_scalar("SELECT secret_sha256 FROM api_keys WHERE id = $1")
+            .bind(key.id)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    let cases: [(&str, &str, &str, &str); 7] = [
+        ("key de carla sin secreto", &operate[3..19], "", "42501"),
+        (
+            "secreto de otra key",
+            &operate[3..19],
+            &read_only[20..],
+            "42501",
+        ),
+        (
+            "hash leído de api_keys",
+            &operate[3..19],
+            &stored_hash,
+            "42501",
+        ),
+        (
+            "key sin operate",
+            &read_only[3..19],
+            &read_only[20..],
+            "42501",
+        ),
+        ("key revocada", &revoked[3..19], &revoked[20..], "42501"),
+        (
+            "prefijo inexistente",
+            "0123456789abcdef",
+            &operate[20..],
+            "42501",
+        ),
+        (
+            "key de otro tenant",
+            &foreign[3..19],
+            &foreign[20..],
+            "P0002",
+        ),
+    ];
+    for (case, prefix, secret, code) in cases {
+        let err = issues::reopen_with_key(&mut conn, other.id, prefix, secret)
+            .await
+            .unwrap_err();
+        let ak_store::StoreError::Db(err) = err else {
+            panic!("{case}: {err}")
+        };
+        assert_eq!(sqlstate(&err).as_deref(), Some(code), "{case}: {err}");
+    }
+    // La firma vieja, con un humano a elección, ya no es de la app.
+    let err = issues::reopen(&mut conn, other.id, &ak_domain::HumanId::new("carla"))
+        .await
+        .unwrap_err();
+    let ak_store::StoreError::Db(err) = err else {
+        panic!("{err}")
+    };
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
+    assert_eq!(
+        issues::get(&mut conn, other.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        IssueState::Blocked
+    );
+
+    // Con el secreto correcto, la app sí reabre (es el camino de la API).
+    issues::reopen_with_key(&mut conn, other.id, &operate[3..19], &operate[20..])
+        .await
+        .unwrap();
+    assert_eq!(
+        issues::get(&mut conn, other.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        IssueState::Queued
+    );
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
@@ -820,6 +1131,38 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Some(&read),
             None,
             404,
+        ),
+        (
+            Method::GET,
+            "/v1/stats",
+            "/v1/stats".into(),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/stats",
+            "/v1/stats?period=all".into(),
+            Some(&approve),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/stats",
+            "/v1/stats?period=year".into(),
+            Some(&read),
+            None,
+            400,
+        ),
+        (
+            Method::GET,
+            "/v1/stats",
+            "/v1/stats".into(),
+            None,
+            None,
+            401,
         ),
         (
             Method::GET,

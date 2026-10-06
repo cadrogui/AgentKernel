@@ -27,45 +27,75 @@ La idea en una línea: un sistema operativo con compilador JIT. El LLM es el int
 
 E0-S1, E0-S2, E0-S3 y E0-S6 hechas (2026-10-06): workspace, CI, `lint-arch` y CODEOWNERS; Postgres 16 (`infra/docker-compose.yml`, `migrations/`, `just dev`, `just migrate`, `/health`); dominio y máquinas de estado en `ak-domain`; imagen del sandbox (`just sandbox-build`, `just sandbox-verify`; requiere Docker y gitleaks). Repo git local, sin remoto.
 
-E9-S1: API HTTP v1 con OpenAPI y API keys (ver abajo). E1-S1, E2-S3 y E2-S5: event log append-only con idempotencia y repositorios de issues, jobs y runs en `ak-store`; cola con leases, heartbeat, reaper y planificación por `issue_is_actionable` en `ak-scheduler`.
+E9-S1: API HTTP v1 con OpenAPI y API keys; E9-S2: `akctl` por la API y rol administrativo para las keys (ver abajo). E1-S1, E2-S3 y E2-S5: event log append-only con idempotencia y repositorios de issues, jobs y runs en `ak-store`; cola con leases, heartbeat, reaper y planificación por `issue_is_actionable` en `ak-scheduler`.
+
+E1-S2, E1-S3 y E1-S4: ingress de webhooks en `crates/ingress` (ADR-0023), montado por `ak-server` bajo `/hooks`: GitHub (`/hooks/github`, HMAC y `X-GitHub-Delivery`), hooks genéricos firmados (`/hooks/generic/<fuente>`, timestamp, nonce y JSON Schema por `kind`) y Alertmanager/Grafana (`/hooks/alertmanager`, `/hooks/grafana`, Bearer). Variables: `AK_GITHUB_WEBHOOK_SECRET[_FILE]` con `AK_GITHUB_SELF_LOGINS`/`AK_GITHUB_SELF_APP_IDS`, `AK_HOOK_SECRET_<FUENTE>[_FILE]`, `AK_HOOK_SCHEMAS_DIR` (`policies/hooks`), `AK_ALERTMANAGER_TOKEN[_FILE]`, `AK_GRAFANA_TOKEN[_FILE]` y `AK_INGRESS_MAX_BODY_BYTES` (1 MiB). Contrato del emisor de hooks en `crates/ingress/src/hooks.rs`.
 
 Primer uso de un clon (requiere Docker en marcha): `just install-hooks`, luego `just lint`, `just test` y `just lint-arch`. `just dev` levanta Postgres y server, y el worker solo si `AK_CLAUDE_BIN` está definido; `curl localhost:8080/health` responde 200 y `curl localhost:8080/metrics` expone las métricas base (E0-S4, `crates/telemetry`). Para exportar trazas, definir `OTEL_EXPORTER_OTLP_ENDPOINT` apuntando a un collector OTLP/HTTP.
 
 ## Esqueleto de punta a punta (ADR-0018)
 
-`just demo` levanta la base, migra, crea un issue con `akctl`, corre `ak-worker --until-idle` con el `claude` **falso** (`crates/drivers/tests/fixtures/fake-claude`, rol fixture de `crates/ak-worker/tests/fixtures/roles/`) y muestra `akctl status`: el issue queda `done`, la corrida `finished` y el ledger con sus asientos. No llama a ningún modelo.
+`just demo` levanta la base, migra, crea una key de la demo con el rol administrativo, arranca `ak-server` en un puerto libre, crea un issue con `akctl` (por la API), corre `ak-worker --until-idle` con el `claude` **falso** (`crates/drivers/tests/fixtures/fake-claude`, rol fixture de `crates/ak-worker/tests/fixtures/roles/`) y muestra `akctl status`: el issue queda `done`, la corrida `finished` y el ledger con sus asientos. Al salir apaga el server y revoca la key. No llama a ningún modelo.
 
-`akctl` (usuario de la aplicación, `AK_APP_DATABASE_URL`):
+## `akctl` (E9-S2, ADR-0024)
+
+Lecturas y operaciones van por la API con una key (`AK_API_URL`, por defecto `http://127.0.0.1:8080`, y `AK_API_KEY`): misma auth, scopes, tenant y auditoría que cualquier cliente. La administración de keys va directo a la base con el rol administrativo `agentkernel_admin` (`AK_ADMIN_DATABASE_URL`; tenant `AK_TENANT_ID`, por defecto el interno), el único que puede crear o revocar keys. `--json` en cualquier posición (en `events replay`, una línea JSON por evento).
 
 ```text
-akctl issue create --role <rol> --title <título> --body <cuerpo> [--verify-cmd <cmd>] [--max-attempts <n>]
-akctl status [--json]
-akctl budget [--json]
-akctl budget set --scope <tenant|objective:<uuid>|role:<rol>|procedure:<nombre>> --period <day|month> \
-                 --limit <tokens ponderados> --actor <humano> [--cost-limit <µUSD>] [--soft <pct>] [--hard <pct>]
-akctl breaker reset (--issue <id> | --role <rol>) --actor <humano>
+akctl status                                         resumen del tenant de la key
+akctl issues [--state <s>] [--role <r>] [--limit <n>]
+akctl issue create --role <rol> --title <t> [--body <b>] [--verify-cmd <cmd>] [--max-attempts <n>] [--priority <n>]
+akctl issue show <id>
+akctl issue reopen <id>                              reapertura humana de un blocked (operate)
+akctl runs [--issue <id>] [--limit <n>]
+akctl stats [--period day|month|all]                 day y month: calendario UTC
+akctl events replay [--after <seq>] [--kind <k>] [--limit <n>]
+akctl approve|reject <id> --hash <sha256> [--comment <c>]   la API responde 501 hasta E6-S3
 akctl key create --owner <humano> --scopes <read,operate,approve> [--label <texto>]
 akctl key revoke <prefijo> --by <humano>
 ```
 
 Presupuestos y breaker (E5-S2, E5-S3, ADR-0022): el scheduler no despacha un alcance (tenant, objetivo o rol) con el presupuesto del período agotado; el issue queda `paused` (`budget_hard`) y vuelve solo cuando el presupuesto alcanza. Avisos únicos por período: `budget.soft_threshold` (80%) y `budget.exhausted`. `akctl budget set` no usa la conexión de la aplicación (que no puede subir sus límites): exige `AK_OPERATOR_DATABASE_URL`, un usuario miembro de `agentkernel_operator` (en dev sirve la URL del dueño). El breaker pausa un issue tras 3 corridas sin progreso o 3 fallidas, y un rol ante un pico de tokens (> 3 × p95) o 5 fallos seguidos; solo un humano lo resetea, con `AK_OPERATOR_DATABASE_URL` (`breaker.reset` con el actor; la app no tiene permiso). Umbrales por rol en `[breaker]` del `roles/<rol>.toml` (`no_progress_runs`, `consecutive_failures`, `role_consecutive_failures`, `token_spike_factor`, `p95_window`, `p95_min_samples`; `0` desactiva). `akctl status` lista los roles en pausa (breaker o cuota de suscripción, persistidas).
 
+```text
+akctl budget [--json]
+akctl budget set --scope <tenant|objective:<uuid>|role:<rol>|procedure:<nombre>> --period <day|month> \
+                 --limit <tokens ponderados> --actor <humano> [--cost-limit <µUSD>] [--soft <pct>] [--hard <pct>]
+akctl breaker reset (--issue <id> | --role <rol>) --actor <humano>
+```
+
+Pendientes (existen y salen con código 7 nombrando su historia): `pause`/`resume` (E9), `policy check` (E6-S2). `key create` imprime la key en texto plano a propósito, solo en stdout (con `--json`, `{id, prefix, token}`; el aviso va a stderr): es la única vez que se muestra.
+
+Códigos de salida: 0 ok, 1 falla (red, base, 5xx), 2 uso o configuración (también 400/422), 3 sin autenticar (401), 4 sin scope (403), 5 no existe (404 o key a revocar inexistente), 6 conflicto (409), 7 pendiente (subcomando sin historia o 501).
+
+`ak-server` y `ak-worker` nunca reciben `AK_ADMIN_DATABASE_URL`: abortan si está en su entorno y si su URL de aplicación puede crear keys (`just dev` y `just demo` la quitan con `env -u`).
+
 ## API HTTP v1 (E9-S1, ADR-0021)
 
-`ak-server serve` monta la API en `/v1` (contrato: `docs/openapi.json`, también en `GET /openapi.json`). Auth con `Authorization: Bearer <key>`; la key la crea `akctl key create` y se muestra **una sola vez** (en la base queda solo su SHA-256). Scopes: `read` lee; `operate` crea issues y reabre los `blocked` (queda el `owner` de la key como humano en `issue.reopened`); `approve` decide aprobaciones R3 (hasta E6-S3 responde 501). `operate` y `approve` implican `read`. Sin key válida, 401; sin el scope, 403; recurso inexistente o de otro tenant, 404.
+`ak-server serve` monta la API en `/v1` (contrato: `docs/openapi.json`, también en `GET /openapi.json`). Auth con `Authorization: Bearer <key>` (el esquema no distingue mayúsculas; dos headers `Authorization` dan 401); la key la crea `akctl key create` (rol administrativo) y se muestra **una sola vez** (en la base queda solo su SHA-256). Scopes: `read` lee; `operate` crea issues y reabre los `blocked` (la base verifica el secreto de la key y registra su `owner` como humano, con `key_id`/`key_prefix`, en `issue.reopened`); `approve` decide aprobaciones R3 (hasta E6-S3 responde 501). `operate` y `approve` implican `read`. Sin key válida, 401 (también en `/v1/` y rutas inexistentes); sin el scope, 403; recurso inexistente o de otro tenant, 404.
 
 ```bash
-key=$(target/debug/akctl key create --owner yo@example.com --scopes read,operate | tail -1)
+key=$(AK_ADMIN_DATABASE_URL=postgres://agentkernel_admin:agentkernel_admin@127.0.0.1:5433/agentkernel \
+  target/debug/akctl key create --owner yo@example.com --scopes read,operate)
 curl -s -H "Authorization: Bearer $key" localhost:8080/v1/issues?limit=10
 curl -s -H "Authorization: Bearer $key" -H 'content-type: application/json' \
   -d '{"role":"dev","title":"Arreglar CI"}' localhost:8080/v1/issues
 ```
 
-Recursos: `issues` (listar con `state`/`role`, ver, crear, `reopen`), `runs`, `ledger`, `events`, `roles` (los `*.toml` de `AK_ROLES_DIR`; sin la variable la lista es vacía) y `approvals/{id}/approve|reject`. Paginación: `limit` (1..200) y `cursor` = `next_cursor` de la página anterior. Tras cambiar `crates/api`, `just openapi` regenera `docs/openapi.json` (un test falla si quedó viejo).
+Recursos: `issues` (listar con `state`/`role`, ver, crear, `reopen`), `runs`, `ledger`, `events`, `stats` (`?period=day|month|all`: issues por estado, corridas por resultado, issues entregados, ledger y ponderados por issue entregado), `roles` (los `*.toml` de `AK_ROLES_DIR`; sin la variable la lista es vacía) y `approvals/{id}/approve|reject`. Paginación: `limit` (1..200) y `cursor` = `next_cursor` de la página anterior. Tras cambiar `crates/api`, `just openapi` regenera `docs/openapi.json` (un test falla si quedó viejo).
 
-Variables del worker: `AK_CLAUDE_BIN` (obligatoria, sin default), `AK_ROLES_DIR` (obligatoria; carga `*.toml`), `AK_PRICE_VERSION` (obligatoria; `git_sha` de la tabla), `AK_PRICES_FILE` (`policies/prices.toml`), `AK_WORKSPACES_DIR` (temporal del sistema), `AK_MAX_RUNS_PER_DAY` (5), `AK_RUN_TIMEOUT_SECS` (1800, si el rol no fija `run_timeout_secs`), `AK_VERIFY_TIMEOUT_SECS` (300), `AK_LEASE_TTL_SECS` (60), `AK_LEASE_GRACE_SECS` (10), `AK_POLL_INTERVAL_MS` (1000), `AK_LEDGER_RETRIES` (5) y `AK_LEDGER_RETRY_BASE_MS` (500), `AK_AGENT_ENV` (nombres que pasan al agente además de `PATH`), `AK_WORKER_ID` (fijarlo estable: al reiniciar, el worker reconoce y cierra sus corridas huérfanas), `AK_TENANT_ID`. `AK_CLAUDE_BIN` tiene que ser una ruta absoluta y `AK_MAX_RUNS_PER_DAY` va de 0 a 1000.
+Variables del worker: `AK_CLAUDE_BIN` (obligatoria, sin default), `AK_ROLES_DIR` (obligatoria; carga `*.toml`), `AK_PRICE_VERSION` (obligatoria; `git_sha` de la tabla), `AK_PRICES_FILE` (`policies/prices.toml`), `AK_WORKSPACES_DIR` (temporal del sistema), `AK_MAX_RUNS_PER_DAY` (5), `AK_RUN_TIMEOUT_SECS` (1800, si el rol no fija `run_timeout_secs`), `AK_VERIFY_TIMEOUT_SECS` (300), `AK_LEASE_TTL_SECS` (60), `AK_LEASE_GRACE_SECS` (10), `AK_POLL_INTERVAL_MS` (1000), `AK_LEDGER_RETRIES` (5) y `AK_LEDGER_RETRY_BASE_MS` (500), `AK_AGENT_ENV` (nombres que pasan al agente además de `PATH`), `AK_WORKER_ID` (fijarlo estable: al reiniciar, el worker reconoce y cierra sus corridas huérfanas), `AK_TENANT_ID`. Sandbox (E3-S1, ADR-0019): `AK_SANDBOX` (`host` por defecto, o `docker`), y en modo docker `AK_SANDBOX_IMAGE` (`ak-sandbox:dev`), `AK_SANDBOX_CPUS` (2), `AK_SANDBOX_MEMORY` (`2g`, sin swap), `AK_SANDBOX_PIDS` (512), `AK_SANDBOX_NETWORK` (`none`; si no, una red interna) y `AK_SANDBOX_PROXY` (proxy de egress con lista blanca), más `AK_DOCKER_BIN` (`docker`). `AK_CLAUDE_BIN` tiene que ser una ruta absoluta y `AK_MAX_RUNS_PER_DAY` va de 0 a 1000.
 
-Cada corrida trabaja en `AK_WORKSPACES_DIR/<run_id>/` con un `HOME` vacío propio (`.home/`); su spool (`pgid`, `stream.jsonl`, `usage.json`) vive aparte, en `AK_WORKSPACES_DIR/.spool/<run_id>/` (0700), y es local a ese host. Si el ledger falla o el worker muere, el asiento se reconstruye desde el spool y los procesos huérfanos se matan al reiniciar (ADR-0018).
+Cada corrida trabaja en `AK_WORKSPACES_DIR/<run_id>/` con un `HOME` vacío propio (`.home/`); su spool (`input/` con prompt y settings, `stream.jsonl`, `usage.json`) vive aparte, en `AK_WORKSPACES_DIR/.spool/<run_id>/` (0700), y es local a ese host. Qué matar de cada corrida (grupo de procesos o contenedor) se guarda en `runs`, no en el spool. Si el ledger falla o el worker muere, el asiento se reconstruye desde el spool y los procesos o contenedores huérfanos se eliminan (ADR-0018, ADR-0019).
+
+### Sandbox Docker (E3-S1, ADR-0019)
+
+Con `AK_SANDBOX=docker` cada corrida es un contenedor `ak-run-<run_id>` de la imagen de E0-S6, como usuario `agent` (uid 10001), con `--cpus`, `--memory` (sin swap), `--pids-limit`, `--cap-drop ALL`, `no-new-privileges` y sin red (`--network none`) o en una red interna cuya única salida es un proxy con lista blanca. Solo el `cwd` de la corrida (en `/workspace`) y su `input/` (en `/ak`, de solo lectura) están montados; el spool y el `HOME` del worker quedan fuera. `AK_CLAUDE_BIN` es la ruta dentro de la imagen (`/usr/local/bin/claude`). El tope de tiempo y la cancelación hacen `docker kill`; un OOM termina la corrida `failed` con motivo `oom` (`runs.driver_outcome`). El reconciliador elimina los contenedores propios (etiqueta `ak.owner`) sin corrida viva.
+
+- `just sandbox-test-image`: imagen de test `ak-sandbox-test:dev` (la base más el `claude` FALSO en `/opt/fake-claude`).
+- `just demo-docker`: el demo con cada corrida en su contenedor (claude FALSO, sin red).
+- `just test-sandbox`: tests con Docker real (contenedor, OOM, timeout, red, proxy, reconciliador con 5 workers muertos).
+- `just sandbox-net [up|down] [red]`: red interna `ak-sandbox` y proxy `ak-sandbox-egress` (tinyproxy, `infra/egress/allowlist`). Usarla con `AK_SANDBOX_NETWORK=ak-sandbox AK_SANDBOX_PROXY=http://ak-sandbox-egress:3128`.
 
 ### Correr el worker con la CLI real (no se ejecutó nunca; leer antes)
 
@@ -79,7 +109,8 @@ Gasta la suscripción del usuario. Pasos, en orden:
 ```bash
 # El token se carga desde el gestor de secretos, sin escribirlo en la terminal ni en el historial.
 export CLAUDE_CODE_OAUTH_TOKEN="$(security find-generic-password -s ak-claude-token -w)"
-AK_CLAUDE_BIN=/opt/homebrew/bin/claude \
+AK_SANDBOX=docker AK_SANDBOX_NETWORK=ak-sandbox AK_SANDBOX_PROXY=http://ak-sandbox-egress:3128 \
+AK_CLAUDE_BIN=/usr/local/bin/claude \
 AK_AGENT_ENV=CLAUDE_CODE_OAUTH_TOKEN \
 AK_WORKER_ID=worker-local \
 AK_ROLES_DIR=roles \
@@ -89,4 +120,4 @@ AK_WORKSPACES_DIR="$HOME/ak-workspaces" \
   target/debug/ak-worker --until-idle
 ```
 
-Riesgos conocidos hasta E3 (sandbox): el directorio y el `HOME` de la corrida no son una frontera de seguridad (el agente puede leer fuera de ellos), el verificador corre en el host y no hay hooks de RTK ni del PEP (`settings.json` vacío).
+Antes: `just sandbox-build` y `just sandbox-net up`. En modo docker el token no aparece en argv ni en archivos (`-e CLAUDE_CODE_OAUTH_TOKEN` sin valor), pero sí en `docker inspect` mientras el contenedor existe (ADR-0019). Con `AK_SANDBOX=host` (por defecto) el directorio y el `HOME` de la corrida no son una frontera de seguridad. En los dos modos el verificador corre en el host y no hay hooks de RTK ni del PEP (`settings.json` vacío).

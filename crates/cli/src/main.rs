@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
-//! `akctl`: crear issues y ver el estado del sistema. Usuario de la aplicación
-//! (`AK_APP_DATABASE_URL`); tenant `AK_TENANT_ID` (por defecto el interno).
+//! `akctl`: ver `ak_cli` y ADR-0024. Lecturas y operaciones por la API (`AK_API_URL`,
+//! `AK_API_KEY`); administración de keys con el rol administrativo (`AK_ADMIN_DATABASE_URL`,
+//! tenant `AK_TENANT_ID`, por defecto el interno). Códigos de salida en `ak_cli::EXIT_*`.
 
-use std::error::Error;
 use std::process::ExitCode;
 
 use ak_cli::{
-    Command, budget_report, create_issue, create_key, parse_args, render_budgets, render_text,
-    reset_breaker, revoke_key, set_budget, status,
+    ApiClient, CliError, Command, EXIT_OK, OPERATOR_URL_VAR, Transport, budget_report, create_key,
+    parse_args, render_budgets, reset_breaker, revoke_key, run_api, set_budget,
 };
 use ak_domain::TenantId;
 use ak_store::DbConfig;
@@ -15,100 +15,127 @@ use ak_store::DbConfig;
 #[tokio::main]
 async fn main() -> ExitCode {
     match run().await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => ExitCode::from(EXIT_OK),
         Err(err) => {
             eprintln!("akctl: {err}");
-            ExitCode::FAILURE
+            ExitCode::from(err.exit_code())
         }
     }
 }
 
-async fn run() -> Result<(), Box<dyn Error>> {
+async fn run() -> Result<(), CliError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let command = parse_args(&args)?;
-    let tenant = match std::env::var("AK_TENANT_ID") {
-        Ok(value) if !value.trim().is_empty() => {
-            TenantId::from_uuid(value.trim().parse().map_err(|_| "AK_TENANT_ID inválido")?)
-        }
-        _ => TenantId::INTERNAL,
-    };
-    if matches!(
-        command,
-        Command::SetBudget(_) | Command::ResetBreaker { .. }
-    ) {
-        // Fijar límites y resetear el breaker son poder humano: rol de operador, nunca la
-        // conexión de la aplicación (ADR-0022, L-077).
-        let url = std::env::var("AK_OPERATOR_DATABASE_URL")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .ok_or("este comando necesita AK_OPERATOR_DATABASE_URL (rol agentkernel_operator)")?;
-        let pool = ak_store::connect(&DbConfig {
-            url,
-            max_connections: 1,
-        })
-        .await?;
-        match &command {
-            Command::SetBudget(request) => {
-                let id = set_budget(&pool, tenant, request).await?;
-                println!("presupuesto {id} fijado por {}", request.actor);
+    let invocation = parse_args(&args)?;
+    match invocation.command.transport() {
+        Transport::None | Transport::Api => {
+            if let Command::Pending { command, story } = invocation.command {
+                return Err(CliError::Pending { command, story });
             }
-            Command::ResetBreaker { target, actor } => {
-                println!("{}", reset_breaker(&pool, tenant, target, actor).await?);
-            }
-            Command::CreateIssue(_)
-            | Command::Status { .. }
-            | Command::CreateKey(_)
-            | Command::RevokeKey { .. }
-            | Command::Budgets { .. } => {}
-        }
-        pool.close().await;
-        return Ok(());
-    }
-    let pool = ak_store::connect(&DbConfig::app_from_env()?).await?;
-    ak_store::verify_app_privileges(&pool).await?;
-    match command {
-        Command::SetBudget(_) | Command::ResetBreaker { .. } => {
-            unreachable!("se atienden antes con la conexión de operador")
-        }
-        Command::Budgets { json } => {
-            let budgets = budget_report(&pool, tenant).await?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&budgets)?);
-            } else {
-                print!("{}", render_budgets(&budgets));
-            }
-        }
-
-        Command::CreateIssue(request) => {
-            let issue = create_issue(&pool, tenant, &request).await?;
-            println!(
-                "issue {} creado (rol {}, estado open, intentos máx. {})",
-                issue.id, issue.role, issue.max_attempts
+            let api = ApiClient::from_env()?;
+            print!(
+                "{}",
+                run_api(&api, &invocation.command, invocation.json).await?
             );
         }
-        Command::CreateKey(request) => {
-            let key = create_key(&pool, tenant, &request).await?;
-            println!(
+        Transport::AdminDatabase => admin(invocation.command, invocation.json).await?,
+        Transport::OperatorDatabase => operator(invocation.command, invocation.json).await?,
+    }
+    Ok(())
+}
+
+fn tenant_from_env() -> Result<TenantId, CliError> {
+    match std::env::var("AK_TENANT_ID") {
+        Ok(value) if !value.trim().is_empty() => {
+            Ok(TenantId::from_uuid(value.trim().parse().map_err(|_| {
+                CliError::Config("AK_TENANT_ID inválido".to_owned())
+            })?))
+        }
+        _ => Ok(TenantId::INTERNAL),
+    }
+}
+
+/// Presupuestos y breaker: rol `agentkernel_operator`, nunca la conexión de la aplicación
+/// (ADR-0022, L-077). La app no tiene permiso: con su URL, la base responde 42501.
+async fn operator(command: Command, json: bool) -> Result<(), CliError> {
+    let tenant = tenant_from_env()?;
+    let url = std::env::var(OPERATOR_URL_VAR)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            CliError::Config(format!(
+                "falta {OPERATOR_URL_VAR} (usuario del rol agentkernel_operator)"
+            ))
+        })?;
+    let pool = ak_store::connect(&DbConfig {
+        url,
+        max_connections: 1,
+    })
+    .await?;
+    let result = match command {
+        Command::Budgets => budget_report(&pool, tenant).await.and_then(|b| {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&b)?);
+            } else {
+                print!("{}", render_budgets(&b));
+            }
+            Ok(())
+        }),
+        Command::SetBudget(request) => set_budget(&pool, tenant, &request)
+            .await
+            .map(|id| println!("presupuesto {id} fijado por {}", request.actor)),
+        Command::ResetBreaker { target, actor } => reset_breaker(&pool, tenant, &target, &actor)
+            .await
+            .map(|text| println!("{text}")),
+        other => Err(CliError::Usage(format!(
+            "{other:?} no es un comando de operador"
+        ))),
+    };
+    pool.close().await;
+    result
+}
+
+async fn admin(command: Command, json: bool) -> Result<(), CliError> {
+    let tenant = match std::env::var("AK_TENANT_ID") {
+        Ok(value) if !value.trim().is_empty() => TenantId::from_uuid(
+            value
+                .trim()
+                .parse()
+                .map_err(|_| CliError::Config("AK_TENANT_ID inválido".to_owned()))?,
+        ),
+        _ => TenantId::INTERNAL,
+    };
+    let config = DbConfig::admin_from_env().map_err(|e| CliError::Config(e.to_string()))?;
+    let pool = ak_store::connect(&config).await?;
+    ak_store::verify_admin_privileges(&pool).await?;
+    let result = match command {
+        // La key completa sale en texto plano A PROPÓSITO, también con `--json`: es la única vez
+        // que existe fuera del cliente y quien la pidió tiene que poder guardarla (ADR-0024).
+        // Solo a stdout, nunca a stderr ni a logs.
+        Command::CreateKey(request) => create_key(&pool, tenant, &request).await.map(|key| {
+            eprintln!(
                 "key {} creada (prefijo {}). Guardala ahora: no se vuelve a mostrar.",
                 key.id, key.prefix
             );
-            println!("{}", key.token.expose());
-        }
-        Command::RevokeKey { prefix, by } => {
-            if !revoke_key(&pool, &prefix, &by).await? {
-                return Err(format!("no hay una key vigente con prefijo {prefix}").into());
-            }
-            println!("key {prefix} revocada");
-        }
-        Command::Status { json } => {
-            let report = status(&pool, tenant).await?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "id": key.id,
+                        "prefix": key.prefix,
+                        "token": key.token.expose(),
+                    })
+                );
             } else {
-                print!("{}", render_text(&report));
+                println!("{}", key.token.expose());
             }
-        }
-    }
+        }),
+        Command::RevokeKey { prefix, by } => revoke_key(&pool, &prefix, &by)
+            .await
+            .map(|()| println!("key {prefix} revocada")),
+        other => Err(CliError::Usage(format!(
+            "{other:?} no es un comando de administración"
+        ))),
+    };
     pool.close().await;
-    Ok(())
+    result
 }

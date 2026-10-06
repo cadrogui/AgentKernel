@@ -1,0 +1,25 @@
+{
+  "correlation_id": "01920000-0000-7000-8000-000000000002",
+  "dedupe_key": "github:delivery:delivery-issue_comment.created_on_pr",
+  "id": "01920000-0000-7000-8000-000000000001",
+  "kind": "pr_comment.created",
+  "occurred_at": "2026-10-06T13:30:00Z",
+  "payload": {
+    "action": "created",
+    "author": "octocat",
+    "body": "¿Podés agregar un test para el reintento agotado?",
+    "body_truncated": false,
+    "comment_id": 5000000001,
+    "html_url": "https://github.com/acme/api/pull/42#issuecomment-5000000001",
+    "issue_url": "https://github.com/acme/api/pull/42",
+    "sender": "octocat",
+    "title": "fix: timeout del cliente de pagos"
+  },
+  "raw_ref": "sha256:d555abd269e6554f1b1b726b82da50cfd25bb0e1b43dd22504f403cf70646777",
+  "source": "github",
+  "subject": {
+    "pr": 42,
+    "repo": "acme/api"
+  },
+  "tenant_id": "00000000-0000-0000-0000-000000000001"
+}

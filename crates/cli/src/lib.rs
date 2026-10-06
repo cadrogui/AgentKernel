@@ -1,53 +1,141 @@
 #![forbid(unsafe_code)]
-//! `akctl`: CLI mínima de operador (esqueleto vertical, ADR-0018). Se conecta como el usuario
-//! de la aplicación (`AK_APP_DATABASE_URL`). También administra las API keys de la API HTTP
-//! (E9-S1, ADR-0021): la key completa se muestra una sola vez, al crearla.
+//! `akctl` (E9-S2, ADR-0024): operar AgentKernel desde la terminal.
+//!
+//! Transporte por tipo de operación:
+//! - lecturas y operaciones (`status`, `issues`, `issue`, `runs`, `stats`, `events replay`,
+//!   `approve`/`reject`) van por la API v1 con una API key (`AK_API_URL`, `AK_API_KEY`): misma
+//!   auth, scopes, tenant y auditoría que cualquier otro cliente;
+//! - la administración de keys (`key create|revoke`) va directo a la base con el rol
+//!   administrativo (`AK_ADMIN_DATABASE_URL`): es lo que da origen a las keys, así que no puede
+//!   depender de una;
+//! - presupuestos y reset del breaker (`budget`, `budget set`, `breaker reset`) van a la base con
+//!   el rol de operador (`AK_OPERATOR_DATABASE_URL`, ADR-0022): son poder humano;
+//! - `policy check` será local y sin red (E6-S2).
+//!
+//! Los subcomandos cuyas historias no están en main (`pause`, `resume`, `policy check`) existen
+//! y fallan con [`EXIT_PENDING`] y la historia que los completa.
+
+mod operator;
+
+pub use operator::{
+    BreakerTarget, BudgetRequest, BudgetView, OPERATOR_URL_VAR, budget_report, render_budgets,
+    reset_breaker, set_budget,
+};
 
 use std::fmt::Write as _;
 
 use ak_api::Scope;
-use ak_domain::{CorrelationId, EventId, HumanId, IssueId, IssueState, TenantId};
-use ak_ledger::budgets::{self, BudgetPeriod, BudgetScope, BudgetSpec, BudgetStatus};
-use ak_ledger::{LedgerError, LedgerRepository};
-use ak_store::issues::IssueRecord;
-use ak_store::{PgPool, StoreError, api_keys, issues, pauses, reports};
-use chrono::{DateTime, Utc};
+use ak_api::dto::{
+    ApprovalDecision, CreateIssue, Event, EventPage, Issue, IssuePage, IssueStateDto, LedgerPage,
+    Run, RunPage, Stats, StatsPeriodDto,
+};
+use ak_api::error::ErrorBody;
+use ak_domain::TenantId;
+use ak_store::{PgPool, StoreError, api_keys};
+use ak_telemetry::Secret;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
+pub const DEFAULT_API_URL: &str = "http://127.0.0.1:8080";
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
-pub const DEFAULT_MAX_PENDING_REENTRIES: u32 = 3;
-const RECENT: i64 = 10;
+const DEFAULT_LIST_LIMIT: u32 = 20;
+const MAX_LIST_LIMIT: u32 = 1000;
+const API_PAGE: u32 = 200;
+const RECENT: u32 = 10;
+const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Códigos de salida (contrato de scripts y del PEP; README).
+pub const EXIT_OK: u8 = 0;
+pub const EXIT_FAILURE: u8 = 1;
+pub const EXIT_USAGE: u8 = 2;
+pub const EXIT_UNAUTHENTICATED: u8 = 3;
+pub const EXIT_FORBIDDEN: u8 = 4;
+pub const EXIT_NOT_FOUND: u8 = 5;
+pub const EXIT_CONFLICT: u8 = 6;
+pub const EXIT_PENDING: u8 = 7;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CliError {
     #[error("{0}")]
     Usage(String),
+    #[error("configuración: {0}")]
+    Config(String),
+    #[error("{command}: pendiente de {story}; todavía no hay estado que operar")]
+    Pending {
+        command: &'static str,
+        story: &'static str,
+    },
+    #[error("la API respondió {status} {code}: {message}")]
+    Api {
+        status: u16,
+        code: String,
+        message: String,
+    },
+    #[error("no se pudo hablar con la API: {0}")]
+    Http(#[from] reqwest::Error),
     #[error(transparent)]
     Store(#[from] StoreError),
-    #[error(transparent)]
-    Ledger(#[from] LedgerError),
     #[error("postgres: {0}")]
     Db(#[from] sqlx::Error),
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
     #[error("no se pudo generar la key: {0}")]
     Random(String),
+    #[error("no hay una key vigente con prefijo {0}")]
+    KeyNotFound(String),
+    #[error("ledger: {0}")]
+    Ledger(String),
 }
 
-pub const USAGE: &str = "uso:
-  akctl issue create --role <rol> --title <título> --body <cuerpo> [--verify-cmd <cmd>]
-                     [--max-attempts <n>] [--priority <n>]
-  akctl status [--json]
-  akctl key create --owner <humano> --scopes <read,operate,approve> [--label <texto>]
-  akctl key revoke <prefijo> --by <humano>
-  akctl budget [--json]
-  akctl budget set --scope <tenant|objective:<uuid>|role:<rol>|procedure:<nombre>>
-                   --period <day|month> --limit <tokens ponderados> --actor <humano>
-                   [--cost-limit <µUSD>] [--soft <pct>] [--hard <pct>]
-                   (conexión de operador: AK_OPERATOR_DATABASE_URL)
-  akctl breaker reset (--issue <id> | --role <rol>) --actor <humano>
-                   (conexión de operador: AK_OPERATOR_DATABASE_URL)";
+impl CliError {
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::Usage(_) | Self::Config(_) => EXIT_USAGE,
+            Self::Pending { .. } => EXIT_PENDING,
+            Self::KeyNotFound(_) => EXIT_NOT_FOUND,
+            Self::Api { status, .. } => match status {
+                400 | 422 => EXIT_USAGE,
+                401 => EXIT_UNAUTHENTICATED,
+                403 => EXIT_FORBIDDEN,
+                404 => EXIT_NOT_FOUND,
+                409 => EXIT_CONFLICT,
+                501 => EXIT_PENDING,
+                _ => EXIT_FAILURE,
+            },
+            Self::Http(_)
+            | Self::Store(_)
+            | Self::Db(_)
+            | Self::Json(_)
+            | Self::Random(_)
+            | Self::Ledger(_) => EXIT_FAILURE,
+        }
+    }
+}
+
+pub const USAGE: &str = "uso: akctl <subcomando> [--json]
+  status                                   resumen del tenant de la key
+  issues [--state <s>] [--role <r>] [--limit <n>]
+  issue create --role <rol> --title <t> [--body <b>] [--verify-cmd <cmd>]
+               [--max-attempts <n>] [--priority <n>]
+  issue show <id>
+  issue reopen <id>                        reapertura humana de un issue blocked (operate)
+  runs [--issue <id>] [--limit <n>]
+  stats [--period day|month|all]
+  events replay [--after <seq>] [--kind <k>] [--limit <n>]
+  approve <id> --hash <sha256> [--comment <c>]
+  reject <id> --hash <sha256> [--comment <c>]
+  budget                                   presupuestos con consumo y remanente
+  budget set --scope <tenant|objective:<uuid>|role:<rol>|procedure:<n>> --period <day|month>
+             --limit <tokens ponderados> --actor <humano> [--cost-limit <µUSD>] [--soft <%>] [--hard <%>]
+  breaker reset (--issue <id> | --role <rol>) --actor <humano>
+  pause ... | resume ...                   pendiente de E5-S3
+  policy check --tool <t> --input <json>   pendiente de E6-S2
+  key create --owner <humano> --scopes <read,operate,approve> [--label <texto>]
+  key revoke <prefijo> --by <humano>
+API: AK_API_URL (por defecto http://127.0.0.1:8080) y AK_API_KEY. Keys: AK_ADMIN_DATABASE_URL.
+Presupuestos y breaker: AK_OPERATOR_DATABASE_URL.
+Salida: 0 ok, 1 falla, 2 uso, 3 sin auth, 4 sin scope, 5 no existe, 6 conflicto, 7 pendiente.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssueRequest {
@@ -68,40 +156,42 @@ pub struct KeyRequest {
     pub label: String,
 }
 
-/// `akctl budget set`: lo fija un operador humano (`set_budget`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BudgetRequest {
-    pub scope: BudgetScope,
-    /// Vacío para `tenant` (se completa con el tenant de la sesión).
-    pub scope_id: String,
-    pub period: BudgetPeriod,
-    pub limit_weighted: u64,
-    pub limit_cost_micros: Option<u64>,
-    pub soft_pct: u8,
-    pub hard_pct: u8,
-    pub actor: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BreakerTarget {
-    Issue(Uuid),
-    Role(String),
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+    Status,
+    Issues {
+        state: Option<IssueStateDto>,
+        role: Option<String>,
+        limit: u32,
+    },
+    IssueShow(Uuid),
     CreateIssue(IssueRequest),
-    Status {
-        json: bool,
+    ReopenIssue(Uuid),
+    Runs {
+        issue: Option<Uuid>,
+        limit: u32,
+    },
+    Stats(StatsPeriodDto),
+    EventsReplay {
+        after: Option<i64>,
+        kind: Option<String>,
+        limit: Option<u32>,
+    },
+    Decide {
+        approve: bool,
+        id: Uuid,
+        decision: ApprovalDecision,
+    },
+    Pending {
+        command: &'static str,
+        story: &'static str,
     },
     CreateKey(KeyRequest),
     RevokeKey {
         prefix: String,
         by: String,
     },
-    Budgets {
-        json: bool,
-    },
+    Budgets,
     SetBudget(BudgetRequest),
     ResetBreaker {
         target: BreakerTarget,
@@ -109,297 +199,765 @@ pub enum Command {
     },
 }
 
-/// Pares `--opción valor` de `args`, en orden; falla con una opción sin valor.
-fn flags(args: &[String]) -> Result<Vec<(String, String)>, String> {
+impl Command {
+    /// Transporte que necesita el comando (decide qué variables de entorno se leen).
+    pub fn transport(&self) -> Transport {
+        match self {
+            Self::CreateKey(_) | Self::RevokeKey { .. } => Transport::AdminDatabase,
+            Self::Budgets | Self::SetBudget(_) | Self::ResetBreaker { .. } => {
+                Transport::OperatorDatabase
+            }
+            Self::Pending { .. } => Transport::None,
+            Self::Status
+            | Self::Issues { .. }
+            | Self::IssueShow(_)
+            | Self::CreateIssue(_)
+            | Self::ReopenIssue(_)
+            | Self::Runs { .. }
+            | Self::Stats(_)
+            | Self::EventsReplay { .. }
+            | Self::Decide { .. } => Transport::Api,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    Api,
+    AdminDatabase,
+    /// Rol `agentkernel_operator`: presupuestos y reset del breaker (ADR-0022).
+    OperatorDatabase,
+    None,
+}
+
+/// Comando y si la salida va en JSON (`--json` en cualquier posición).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invocation {
+    pub command: Command,
+    pub json: bool,
+}
+
+fn usage(msg: &str) -> CliError {
+    CliError::Usage(format!("{msg}\n{USAGE}"))
+}
+
+/// Opciones `--flag valor` de `rest`; toda opción lleva valor y solo se aceptan las de `allowed`.
+fn flags<'a>(rest: &'a [String], allowed: &[&str]) -> Result<Vec<(&'a str, &'a str)>, CliError> {
     let mut out = Vec::new();
-    let mut rest = args.iter();
-    while let Some(flag) = rest.next() {
-        let value = rest
+    let mut it = rest.iter();
+    while let Some(flag) = it.next() {
+        if !allowed.contains(&flag.as_str()) {
+            return Err(usage(&format!("opción desconocida {flag}")));
+        }
+        let value = it
             .next()
-            .ok_or_else(|| format!("falta el valor de {flag}"))?
-            .clone();
-        out.push((flag.clone(), value));
+            .ok_or_else(|| usage(&format!("falta el valor de {flag}")))?;
+        out.push((flag.as_str(), value.as_str()));
     }
     Ok(out)
 }
 
-fn parse_scope(value: &str) -> Result<(BudgetScope, String), String> {
-    let (kind, id) = value.split_once(':').unwrap_or((value, ""));
-    let scope = match kind {
-        "tenant" => BudgetScope::Tenant,
-        "objective" => BudgetScope::Objective,
-        "role" => BudgetScope::Role,
-        "procedure" => BudgetScope::Procedure,
-        _ => return Err(format!("alcance desconocido {kind:?}")),
-    };
-    match scope {
-        BudgetScope::Tenant if !id.is_empty() => {
-            Err("--scope tenant no lleva id (es el tenant de la sesión)".to_owned())
-        }
-        BudgetScope::Objective if id.parse::<Uuid>().is_err() => {
-            Err("--scope objective:<uuid> exige un uuid".to_owned())
-        }
-        BudgetScope::Role | BudgetScope::Procedure if id.trim().is_empty() => {
-            Err(format!("--scope {kind}:<nombre> exige un nombre"))
-        }
-        BudgetScope::Tenant
-        | BudgetScope::Objective
-        | BudgetScope::Role
-        | BudgetScope::Procedure => Ok((scope, id.to_owned())),
-    }
+fn one(found: &[(&str, &str)], name: &str) -> Option<String> {
+    found
+        .iter()
+        .rev()
+        .find(|(f, _)| *f == name)
+        .map(|(_, v)| (*v).to_owned())
 }
 
-fn parse_budget_set(args: &[String]) -> Result<BudgetRequest, String> {
-    let mut scope = None;
-    let mut period = None;
-    let mut limit = None;
-    let mut cost = None;
-    let mut soft = 80u8;
-    let mut hard = 100u8;
-    let mut actor = None;
-    let pct = |v: &str, name: &str| {
-        v.parse::<u8>()
+fn parse_uuid(raw: &str, what: &str) -> Result<Uuid, CliError> {
+    raw.parse()
+        .map_err(|_| usage(&format!("{what} inválido: no es un uuid")))
+}
+
+fn parse_limit(raw: Option<String>) -> Result<Option<u32>, CliError> {
+    raw.map(|v| match v.parse::<u32>() {
+        Ok(n) if (1..=MAX_LIST_LIMIT).contains(&n) => Ok(n),
+        _ => Err(usage(&format!(
+            "--limit debe ser un entero de 1 a {MAX_LIST_LIMIT}"
+        ))),
+    })
+    .transpose()
+}
+
+fn parse_enum<T: DeserializeOwned>(raw: &str, flag: &str, valid: &str) -> Result<T, CliError> {
+    serde_json::from_value(serde_json::Value::String(raw.to_owned()))
+        .map_err(|_| usage(&format!("{flag} acepta {valid}")))
+}
+
+/// Parser a mano: los subcomandos son pocos y planos; no justifican una dependencia.
+pub fn parse_args(args: &[String]) -> Result<Invocation, CliError> {
+    let json = args.iter().any(|a| a == "--json");
+    let args: Vec<String> = args.iter().filter(|a| *a != "--json").cloned().collect();
+    let word = |i: usize| args.get(i).map(String::as_str);
+    let command = match (word(0), word(1)) {
+        (Some("status"), _) => match &args[1..] {
+            [] => Command::Status,
+            _ => return Err(usage("status no lleva argumentos")),
+        },
+        (Some("issues"), _) => {
+            let f = flags(&args[1..], &["--state", "--role", "--limit"])?;
+            Command::Issues {
+                state: one(&f, "--state")
+                    .map(|s| {
+                        parse_enum(
+                            &s,
+                            "--state",
+                            "open, queued, leased, verifying, waiting_approval, blocked, \
+                             paused, done y failed",
+                        )
+                    })
+                    .transpose()?,
+                role: one(&f, "--role"),
+                limit: parse_limit(one(&f, "--limit"))?.unwrap_or(DEFAULT_LIST_LIMIT),
+            }
+        }
+        (Some("issue"), Some("create")) => Command::CreateIssue(parse_issue_create(&args[2..])?),
+        (Some("issue"), Some("show")) => match &args[2..] {
+            [id] => Command::IssueShow(parse_uuid(id, "id")?),
+            _ => return Err(usage("uso: akctl issue show <id>")),
+        },
+        (Some("issue"), Some("reopen")) => match &args[2..] {
+            [id] => Command::ReopenIssue(parse_uuid(id, "id")?),
+            _ => return Err(usage("uso: akctl issue reopen <id>")),
+        },
+        (Some("runs"), _) => {
+            let f = flags(&args[1..], &["--issue", "--limit"])?;
+            Command::Runs {
+                issue: one(&f, "--issue")
+                    .map(|v| parse_uuid(&v, "--issue"))
+                    .transpose()?,
+                limit: parse_limit(one(&f, "--limit"))?.unwrap_or(DEFAULT_LIST_LIMIT),
+            }
+        }
+        (Some("stats"), _) => {
+            let f = flags(&args[1..], &["--period"])?;
+            Command::Stats(
+                one(&f, "--period")
+                    .map(|p| parse_enum(&p, "--period", "day, month y all"))
+                    .transpose()?
+                    .unwrap_or_default(),
+            )
+        }
+        (Some("events"), Some("replay")) => {
+            let f = flags(&args[2..], &["--after", "--kind", "--limit"])?;
+            Command::EventsReplay {
+                after: one(&f, "--after")
+                    .map(|v| match v.parse::<i64>() {
+                        Ok(n) if n >= 0 => Ok(n),
+                        _ => Err(usage("--after debe ser un seq (entero ≥ 0)")),
+                    })
+                    .transpose()?,
+                kind: one(&f, "--kind"),
+                limit: parse_limit(one(&f, "--limit"))?,
+            }
+        }
+        (Some(verb @ ("approve" | "reject")), Some(id)) => {
+            let id = parse_uuid(id, "id")?;
+            let f = flags(&args[2..], &["--hash", "--comment"])?;
+            Command::Decide {
+                approve: verb == "approve",
+                id,
+                decision: ApprovalDecision {
+                    artifact_hash: one(&f, "--hash")
+                        .filter(|h| !h.trim().is_empty())
+                        .ok_or_else(|| usage("falta --hash (el hash del artefacto)"))?,
+                    comment: one(&f, "--comment"),
+                },
+            }
+        }
+        (Some("budget"), Some("set")) => {
+            Command::SetBudget(operator::parse_budget_set(&args[2..]).map_err(|m| usage(&m))?)
+        }
+        (Some("budget"), None) => Command::Budgets,
+        (Some("budget"), _) => return Err(usage("uso: akctl budget [set ...]")),
+        (Some("breaker"), Some("reset")) => {
+            let (target, actor) =
+                operator::parse_breaker_reset(&args[2..]).map_err(|m| usage(&m))?;
+            Command::ResetBreaker { target, actor }
+        }
+        (Some(verb @ ("pause" | "resume")), _) => Command::Pending {
+            command: if verb == "pause" {
+                "akctl pause"
+            } else {
+                "akctl resume"
+            },
+            story: "E9 (pausa manual de un rol; la del breaker y la cuota ya se persisten, ADR-0022)",
+        },
+        (Some("policy"), Some("check")) => Command::Pending {
+            command: "akctl policy check",
+            story: "E6-S2 (PEP y políticas Cedar)",
+        },
+        (Some("key"), Some("create")) => Command::CreateKey(parse_key_create(&args[2..])?),
+        (Some("key"), Some("revoke")) => match &args[2..] {
+            [prefix, flag, by] if flag == "--by" && !by.trim().is_empty() => Command::RevokeKey {
+                prefix: prefix.clone(),
+                by: by.clone(),
+            },
+            _ => return Err(usage("uso: akctl key revoke <prefijo> --by <humano>")),
+        },
+        _ => return Err(usage("subcomando desconocido")),
+    };
+    Ok(Invocation { command, json })
+}
+
+fn parse_issue_create(rest: &[String]) -> Result<IssueRequest, CliError> {
+    let f = flags(
+        rest,
+        &[
+            "--role",
+            "--title",
+            "--body",
+            "--verify-cmd",
+            "--max-attempts",
+            "--priority",
+        ],
+    )?;
+    let required = |name: &str| {
+        one(&f, name)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| usage(&format!("falta {name}")))
+    };
+    Ok(IssueRequest {
+        role: required("--role")?,
+        title: required("--title")?,
+        body: one(&f, "--body").unwrap_or_default(),
+        verify_cmd: one(&f, "--verify-cmd").filter(|c| !c.trim().is_empty()),
+        max_attempts: one(&f, "--max-attempts")
+            .map(|v| {
+                v.parse()
+                    .map_err(|_| usage("--max-attempts debe ser un entero de 1 a 20"))
+            })
+            .transpose()?
+            .unwrap_or(DEFAULT_MAX_ATTEMPTS),
+        priority: one(&f, "--priority")
+            .map(|v| {
+                v.parse()
+                    .map_err(|_| usage("--priority debe ser un entero"))
+            })
+            .transpose()?
+            .unwrap_or(0),
+    })
+}
+
+fn parse_key_create(rest: &[String]) -> Result<KeyRequest, CliError> {
+    let f = flags(rest, &["--owner", "--scopes", "--label"])?;
+    let scopes = one(&f, "--scopes")
+        .map(|value| {
+            value
+                .split(',')
+                .map(|s| Scope::parse(s.trim()))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| usage("--scopes acepta read, operate y approve"))
+        })
+        .transpose()?;
+    Ok(KeyRequest {
+        owner: one(&f, "--owner")
+            .filter(|o| !o.trim().is_empty())
+            .ok_or_else(|| usage("falta --owner"))?,
+        scopes: scopes
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| usage("falta --scopes"))?,
+        label: one(&f, "--label").unwrap_or_default(),
+    })
+}
+
+/// Cliente de la API v1. La key viaja solo en el header `Authorization`.
+pub struct ApiClient {
+    base: String,
+    key: Secret<String>,
+    http: reqwest::Client,
+}
+
+impl ApiClient {
+    pub fn new(base: &str, key: Secret<String>) -> Result<Self, CliError> {
+        let base = base.trim().trim_end_matches('/').to_owned();
+        if !base.starts_with("http://") && !base.starts_with("https://") {
+            return Err(CliError::Config(format!(
+                "AK_API_URL debe empezar con http:// o https:// (es {base:?})"
+            )));
+        }
+        if key.expose().trim().is_empty() {
+            return Err(CliError::Config("AK_API_KEY está vacía".to_owned()));
+        }
+        let http = reqwest::Client::builder().timeout(HTTP_TIMEOUT).build()?;
+        Ok(Self { base, key, http })
+    }
+
+    /// `AK_API_URL` (por defecto [`DEFAULT_API_URL`]) y `AK_API_KEY` (obligatoria).
+    pub fn from_env() -> Result<Self, CliError> {
+        let base = std::env::var("AK_API_URL")
             .ok()
-            .filter(|p| (1..=100).contains(p))
-            .ok_or_else(|| format!("{name} debe ser un entero de 1 a 100"))
-    };
-    for (flag, value) in flags(args)? {
-        match flag.as_str() {
-            "--scope" => scope = Some(parse_scope(&value)?),
-            "--period" => {
-                period = Some(match value.as_str() {
-                    "day" => BudgetPeriod::Day,
-                    "month" => BudgetPeriod::Month,
-                    _ => return Err("--period debe ser day o month".to_owned()),
-                });
-            }
-            "--limit" => {
-                limit = Some(
-                    value
-                        .parse::<u64>()
-                        .ok()
-                        .filter(|&n| n > 0)
-                        .ok_or("--limit debe ser un entero positivo")?,
-                );
-            }
-            "--cost-limit" => {
-                cost = Some(
-                    value
-                        .parse::<u64>()
-                        .ok()
-                        .filter(|&n| n > 0)
-                        .ok_or("--cost-limit debe ser un entero positivo")?,
-                );
-            }
-            "--soft" => soft = pct(&value, "--soft")?,
-            "--hard" => hard = pct(&value, "--hard")?,
-            "--actor" => actor = Some(value),
-            other => return Err(format!("opción desconocida {other}")),
-        }
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_API_URL.to_owned());
+        let key = std::env::var("AK_API_KEY").map_err(|_| {
+            CliError::Config(
+                "falta AK_API_KEY (crear una con `akctl key create`, rol administrativo)"
+                    .to_owned(),
+            )
+        })?;
+        Self::new(&base, Secret::new(key))
     }
-    if soft > hard {
-        return Err("--soft no puede superar a --hard".to_owned());
-    }
-    let (scope, scope_id) = scope.ok_or("falta --scope")?;
-    Ok(BudgetRequest {
-        scope,
-        scope_id,
-        period: period.ok_or("falta --period")?,
-        limit_weighted: limit.ok_or("falta --limit")?,
-        limit_cost_micros: cost,
-        soft_pct: soft,
-        hard_pct: hard,
-        actor: actor
-            .filter(|a| !a.trim().is_empty())
-            .ok_or("falta --actor (identidad del humano)")?,
-    })
-}
 
-fn parse_breaker_reset(args: &[String]) -> Result<Command, String> {
-    let mut target = None;
-    let mut actor = None;
-    for (flag, value) in flags(args)? {
-        let next = match flag.as_str() {
-            "--issue" => Some(BreakerTarget::Issue(
-                value.parse().map_err(|_| "--issue exige un uuid")?,
-            )),
-            "--role" if !value.trim().is_empty() => Some(BreakerTarget::Role(value)),
-            "--actor" => {
-                actor = Some(value);
-                None
-            }
-            other => return Err(format!("opción inválida {other}")),
+    async fn send<T: DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<T, CliError> {
+        let response = request.bearer_auth(self.key.expose()).send().await?;
+        let status = response.status();
+        let bytes = response.bytes().await?;
+        if status.is_success() {
+            // 204 o cuerpo vacío: `null` (solo lo aceptan los `T` que admiten nulo).
+            let body: &[u8] = if bytes.is_empty() { b"null" } else { &bytes };
+            return Ok(serde_json::from_slice(body)?);
+        }
+        let (code, message) = match serde_json::from_slice::<ErrorBody>(&bytes) {
+            Ok(body) => (body.error, body.message),
+            Err(_) => (
+                "unknown".to_owned(),
+                String::from_utf8_lossy(&bytes).chars().take(500).collect(),
+            ),
         };
-        if next.is_some() {
-            if target.is_some() {
-                return Err("usar --issue o --role, no ambos".to_owned());
-            }
-            target = next;
+        Err(CliError::Api {
+            status: status.as_u16(),
+            code,
+            message,
+        })
+    }
+
+    pub async fn get<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<T, CliError> {
+        self.send(self.http.get(format!("{}{path}", self.base)).query(query))
+            .await
+    }
+
+    pub async fn post<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, CliError> {
+        self.send(self.http.post(format!("{}{path}", self.base)).json(body))
+            .await
+    }
+
+    /// `POST` sin cuerpo (p. ej. reabrir).
+    pub async fn post_empty<T: DeserializeOwned>(&self, path: &str) -> Result<T, CliError> {
+        self.send(self.http.post(format!("{}{path}", self.base)))
+            .await
+    }
+}
+
+/// Recorre páginas de una lista de la API hasta juntar `limit` elementos.
+async fn collect_pages<P, T>(
+    api: &ApiClient,
+    path: &str,
+    mut query: Vec<(&str, String)>,
+    limit: u32,
+    split: impl Fn(P) -> (Vec<T>, Option<String>),
+) -> Result<Vec<T>, CliError>
+where
+    P: DeserializeOwned,
+{
+    let mut items = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let missing = limit.saturating_sub(u32::try_from(items.len()).unwrap_or(u32::MAX));
+        if missing == 0 {
+            break;
+        }
+        query.retain(|(k, _)| *k != "cursor" && *k != "limit");
+        query.push(("limit", missing.min(API_PAGE).to_string()));
+        if let Some(c) = &cursor {
+            query.push(("cursor", c.clone()));
+        }
+        let (page, next) = split(api.get::<P>(path, &query).await?);
+        items.extend(page);
+        match next {
+            Some(next) => cursor = Some(next),
+            None => break,
         }
     }
-    Ok(Command::ResetBreaker {
-        target: target.ok_or("falta --issue o --role")?,
-        actor: actor
-            .filter(|a| !a.trim().is_empty())
-            .ok_or("falta --actor (identidad del humano)")?,
+    Ok(items)
+}
+
+/// Corrida con lo que asentó en el ledger (para `status`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RunWithLedger {
+    #[serde(flatten)]
+    pub run: Run,
+    pub ledger_entries: usize,
+    pub weighted_tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StatusReport {
+    pub stats: Stats,
+    pub issues: Vec<Issue>,
+    pub runs: Vec<RunWithLedger>,
+}
+
+pub async fn status(api: &ApiClient) -> Result<StatusReport, CliError> {
+    let stats: Stats = api
+        .get("/v1/stats", &[("period", "all".to_owned())])
+        .await?;
+    let issues: IssuePage = api
+        .get("/v1/issues", &[("limit", RECENT.to_string())])
+        .await?;
+    let runs: RunPage = api
+        .get("/v1/runs", &[("limit", RECENT.to_string())])
+        .await?;
+    let mut with_ledger = Vec::new();
+    for run in runs.items {
+        let entries = collect_pages(
+            api,
+            "/v1/ledger",
+            vec![("run_id", run.id.to_string())],
+            MAX_LIST_LIMIT,
+            |p: LedgerPage| (p.items, p.next_cursor),
+        )
+        .await?;
+        with_ledger.push(RunWithLedger {
+            ledger_entries: entries.len(),
+            weighted_tokens: entries.iter().map(|e| e.weighted_tokens).sum(),
+            run,
+        });
+    }
+    Ok(StatusReport {
+        stats,
+        issues: issues.items,
+        runs: with_ledger,
     })
 }
 
-/// Parser a mano: cuatro subcomandos no justifican una dependencia.
-pub fn parse_args(args: &[String]) -> Result<Command, CliError> {
-    let usage = |msg: &str| CliError::Usage(format!("{msg}\n{USAGE}"));
-    match args.first().map(String::as_str) {
-        Some("key") if args.get(1).map(String::as_str) == Some("create") => {
-            let mut owner = None;
-            let mut scopes = None;
-            let mut label = String::new();
-            let mut rest = args[2..].iter();
-            while let Some(flag) = rest.next() {
-                let value = rest
-                    .next()
-                    .ok_or_else(|| usage(&format!("falta el valor de {flag}")))?
-                    .clone();
-                match flag.as_str() {
-                    "--owner" => owner = Some(value),
-                    "--scopes" => {
-                        let parsed = value
-                            .split(',')
-                            .map(|s| Scope::parse(s.trim()))
-                            .collect::<Option<Vec<_>>>()
-                            .ok_or_else(|| usage("--scopes acepta read, operate y approve"))?;
-                        scopes = Some(parsed);
-                    }
-                    "--label" => label = value,
-                    other => return Err(usage(&format!("opción desconocida {other}"))),
-                }
-            }
-            Ok(Command::CreateKey(KeyRequest {
-                owner: owner
-                    .filter(|o| !o.trim().is_empty())
-                    .ok_or_else(|| usage("falta --owner"))?,
-                scopes: scopes
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| usage("falta --scopes"))?,
-                label,
-            }))
-        }
-        Some("key") if args.get(1).map(String::as_str) == Some("revoke") => match &args[2..] {
-            [prefix, flag, by] if flag == "--by" && !by.trim().is_empty() => {
-                Ok(Command::RevokeKey {
-                    prefix: prefix.clone(),
-                    by: by.clone(),
-                })
-            }
-            _ => Err(usage("uso: akctl key revoke <prefijo> --by <humano>")),
-        },
-        Some("status") => match &args[1..] {
-            [] => Ok(Command::Status { json: false }),
-            [flag] if flag == "--json" => Ok(Command::Status { json: true }),
-            _ => Err(usage("argumentos de status inválidos")),
-        },
-        Some("budget") => match &args[1..] {
-            [] => Ok(Command::Budgets { json: false }),
-            [flag] if flag == "--json" => Ok(Command::Budgets { json: true }),
-            [sub, rest @ ..] if sub == "set" => parse_budget_set(rest)
-                .map(Command::SetBudget)
-                .map_err(|m| usage(&m)),
-            _ => Err(usage("argumentos de budget inválidos")),
-        },
-        Some("breaker") if args.get(1).map(String::as_str) == Some("reset") => {
-            parse_breaker_reset(&args[2..]).map_err(|m| usage(&m))
-        }
-        Some("issue") if args.get(1).map(String::as_str) == Some("create") => {
-            let mut role = None;
-            let mut title = None;
-            let mut body = None;
-            let mut verify_cmd = None;
-            let mut max_attempts = DEFAULT_MAX_ATTEMPTS;
-            let mut priority = 0;
-            let mut rest = args[2..].iter();
-            while let Some(flag) = rest.next() {
-                let value = rest
-                    .next()
-                    .ok_or_else(|| usage(&format!("falta el valor de {flag}")))?
-                    .clone();
-                match flag.as_str() {
-                    "--role" => role = Some(value),
-                    "--title" => title = Some(value),
-                    "--body" => body = Some(value),
-                    "--verify-cmd" => verify_cmd = Some(value),
-                    "--max-attempts" => {
-                        max_attempts = value
-                            .parse()
-                            .map_err(|_| usage("--max-attempts debe ser un entero de 1 a 20"))?;
-                    }
-                    "--priority" => {
-                        priority = value
-                            .parse()
-                            .map_err(|_| usage("--priority debe ser un entero"))?;
-                    }
-                    other => return Err(usage(&format!("opción desconocida {other}"))),
-                }
-            }
-            let required = |v: Option<String>, name: &str| {
-                v.filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| usage(&format!("falta {name}")))
-            };
-            Ok(Command::CreateIssue(IssueRequest {
-                role: required(role, "--role")?,
-                title: required(title, "--title")?,
-                body: body.unwrap_or_default(),
-                verify_cmd: verify_cmd.filter(|c| !c.trim().is_empty()),
-                max_attempts,
-                priority,
-            }))
-        }
-        _ => Err(usage("subcomando desconocido")),
+/// Texto de un enum serializado como string (`IssueStateDto::Done` → `done`).
+fn label<T: Serialize>(value: &T) -> String {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(s)) => s,
+        Ok(other) => other.to_string(),
+        Err(_) => "?".to_owned(),
     }
 }
 
-/// Crea el issue por el camino compartido con la API (`issues::request`): evento de origen
-/// `issue.requested` e issue `open` en una transacción, accionable para el scheduler (ADR-0003).
-pub async fn create_issue(
-    pool: &PgPool,
-    tenant: TenantId,
-    request: &IssueRequest,
-) -> Result<IssueRecord, CliError> {
-    let mut tx = pool.begin().await?;
-    let issue = issues::request(
-        &mut tx,
-        &issues::IssueRequest {
-            tenant_id: tenant,
-            role: request.role.clone(),
-            title: request.title.clone(),
-            body: request.body.clone(),
-            verify_cmd: request.verify_cmd.clone(),
-            max_attempts: request.max_attempts,
-            max_pending_reentries: DEFAULT_MAX_PENDING_REENTRIES,
-            priority: request.priority,
-            channel: "akctl",
-            requested_by: "akctl".to_owned(),
-            event_id: EventId::from_uuid(Uuid::now_v7()),
-            correlation_id: CorrelationId::from_uuid(Uuid::now_v7()),
-        },
+fn short(id: Uuid) -> String {
+    id.to_string()[..8].to_owned()
+}
+
+fn issue_line(out: &mut String, i: &Issue) {
+    let blocked = i
+        .block_reason
+        .as_ref()
+        .map(|r| format!(" ({})", label(r)))
+        .unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "  {}  {:<16} {:<9} intentos {}/{}  {}{blocked}",
+        i.id,
+        label(&i.state),
+        i.role,
+        i.attempts,
+        i.max_attempts,
+        i.title
+    );
+}
+
+fn run_line(r: &Run) -> String {
+    format!(
+        "  {}  issue {}  {:<9} {:<9} {:<14}",
+        r.id,
+        short(r.issue_id),
+        r.role,
+        label(&r.state),
+        r.outcome
+            .as_ref()
+            .map(label)
+            .unwrap_or_else(|| "-".to_owned()),
     )
-    .await?;
-    tx.commit().await?;
-    Ok(issue)
+}
+
+pub fn render_status(report: &StatusReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Issues por estado:");
+    if report.stats.issues_by_state.is_empty() {
+        let _ = writeln!(out, "  (ninguno)");
+    }
+    for c in &report.stats.issues_by_state {
+        let _ = writeln!(out, "  {:<17} {}", c.key, c.count);
+    }
+    let _ = writeln!(out, "\nÚltimos issues:");
+    for i in &report.issues {
+        issue_line(&mut out, i);
+    }
+    let _ = writeln!(out, "\nÚltimas corridas:");
+    if report.runs.is_empty() {
+        let _ = writeln!(out, "  (ninguna)");
+    }
+    for r in &report.runs {
+        let line = run_line(&r.run);
+        let _ = writeln!(
+            out,
+            "{line} asientos {}  ponderados {}",
+            r.ledger_entries, r.weighted_tokens
+        );
+    }
+    let s = &report.stats;
+    let _ = writeln!(
+        out,
+        "\nLedger: {} asientos, {} tokens ponderados, {} unpriced, costo {} µUSD",
+        s.ledger_entries, s.weighted_tokens, s.unpriced_entries, s.cost_micros
+    );
+    out
+}
+
+pub fn render_stats(s: &Stats) -> String {
+    let mut out = String::new();
+    let since = s
+        .since
+        .map(|t| t.to_rfc3339())
+        .unwrap_or_else(|| "el principio".to_owned());
+    let _ = writeln!(out, "Período {} (desde {since})", label(&s.period));
+    let _ = writeln!(out, "Issues entregados: {}", s.delivered_issues);
+    let _ = writeln!(
+        out,
+        "Tokens ponderados: {} ({} asientos, {} unpriced, costo {} µUSD)",
+        s.weighted_tokens, s.ledger_entries, s.unpriced_entries, s.cost_micros
+    );
+    let _ = writeln!(
+        out,
+        "Ponderados por issue entregado: {}",
+        s.weighted_tokens_per_delivered_issue
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "-".to_owned())
+    );
+    let _ = writeln!(out, "Corridas por resultado:");
+    if s.runs_by_outcome.is_empty() {
+        let _ = writeln!(out, "  (ninguna)");
+    }
+    for c in &s.runs_by_outcome {
+        let _ = writeln!(out, "  {:<17} {}", c.key, c.count);
+    }
+    out
+}
+
+fn to_json<T: Serialize>(value: &T) -> Result<String, CliError> {
+    Ok(format!("{}\n", serde_json::to_string_pretty(value)?))
+}
+
+fn render_issue(i: &Issue) -> String {
+    let mut out = String::new();
+    issue_line(&mut out, i);
+    out
+}
+
+/// Ejecuta un comando de la API y devuelve lo que se imprime en stdout.
+pub async fn run_api(api: &ApiClient, command: &Command, json: bool) -> Result<String, CliError> {
+    match command {
+        Command::Status => {
+            let report = status(api).await?;
+            if json {
+                to_json(&report)
+            } else {
+                Ok(render_status(&report))
+            }
+        }
+        Command::Issues { state, role, limit } => {
+            let mut query = Vec::new();
+            if let Some(s) = state {
+                query.push(("state", label(s)));
+            }
+            if let Some(r) = role {
+                query.push(("role", r.clone()));
+            }
+            let items = collect_pages(api, "/v1/issues", query, *limit, |p: IssuePage| {
+                (p.items, p.next_cursor)
+            })
+            .await?;
+            if json {
+                return to_json(&items);
+            }
+            let mut out = String::new();
+            if items.is_empty() {
+                let _ = writeln!(out, "(ningún issue)");
+            }
+            for i in &items {
+                issue_line(&mut out, i);
+            }
+            Ok(out)
+        }
+        Command::IssueShow(id) => {
+            let issue: Issue = api.get(&format!("/v1/issues/{id}"), &[]).await?;
+            if json {
+                return to_json(&issue);
+            }
+            let mut out = render_issue(&issue);
+            let _ = writeln!(out, "\n{}", issue.body);
+            Ok(out)
+        }
+        Command::CreateIssue(request) => {
+            let issue: Issue = api
+                .post(
+                    "/v1/issues",
+                    &CreateIssue {
+                        role: request.role.clone(),
+                        title: request.title.clone(),
+                        body: request.body.clone(),
+                        verify_cmd: request.verify_cmd.clone(),
+                        max_attempts: Some(request.max_attempts),
+                        priority: Some(request.priority),
+                    },
+                )
+                .await?;
+            if json {
+                return to_json(&issue);
+            }
+            Ok(format!(
+                "issue {} creado (rol {}, estado {}, intentos máx. {})\n",
+                issue.id,
+                issue.role,
+                label(&issue.state),
+                issue.max_attempts
+            ))
+        }
+        Command::ReopenIssue(id) => {
+            let issue: Issue = api.post_empty(&format!("/v1/issues/{id}/reopen")).await?;
+            if json {
+                return to_json(&issue);
+            }
+            Ok(format!(
+                "issue {} reabierto (estado {})\n",
+                issue.id,
+                label(&issue.state)
+            ))
+        }
+        Command::Runs { issue, limit } => {
+            let query = issue
+                .map(|i| vec![("issue_id", i.to_string())])
+                .unwrap_or_default();
+            let items = collect_pages(api, "/v1/runs", query, *limit, |p: RunPage| {
+                (p.items, p.next_cursor)
+            })
+            .await?;
+            if json {
+                return to_json(&items);
+            }
+            let mut out = String::new();
+            if items.is_empty() {
+                let _ = writeln!(out, "(ninguna corrida)");
+            }
+            for r in &items {
+                let line = run_line(r);
+                let _ = writeln!(out, "{line} {}", r.started_at.to_rfc3339());
+            }
+            Ok(out)
+        }
+        Command::Stats(period) => {
+            let stats: Stats = api.get("/v1/stats", &[("period", label(period))]).await?;
+            if json {
+                to_json(&stats)
+            } else {
+                Ok(render_stats(&stats))
+            }
+        }
+        Command::EventsReplay { after, kind, limit } => {
+            events_replay(api, *after, kind.as_deref(), *limit, json).await
+        }
+        Command::Decide {
+            approve,
+            id,
+            decision,
+        } => {
+            let action = if *approve { "approve" } else { "reject" };
+            let _: serde_json::Value = api
+                .post(&format!("/v1/approvals/{id}/{action}"), decision)
+                .await?;
+            Ok(format!("aprobación {id}: {action} registrado\n"))
+        }
+        Command::Pending { command, story } => Err(CliError::Pending { command, story }),
+        Command::CreateKey(_) | Command::RevokeKey { .. } => Err(CliError::Usage(
+            "la administración de keys va por la base, no por la API".to_owned(),
+        )),
+        Command::Budgets | Command::SetBudget(_) | Command::ResetBreaker { .. } => {
+            Err(CliError::Usage(
+                "presupuestos y breaker van por la base con el rol de operador".to_owned(),
+            ))
+        }
+    }
+}
+
+/// Recorre el event log del tenant en orden de `seq`, desde `after` (exclusive). En JSON, una
+/// línea por evento (JSON Lines), para poder encadenarlo con otras herramientas.
+async fn events_replay(
+    api: &ApiClient,
+    after: Option<i64>,
+    kind: Option<&str>,
+    limit: Option<u32>,
+    json: bool,
+) -> Result<String, CliError> {
+    let mut out = String::new();
+    let mut cursor = after.map(|s| s.to_string());
+    let mut seen: u32 = 0;
+    loop {
+        let missing = limit.map_or(API_PAGE, |l| l.saturating_sub(seen).min(API_PAGE));
+        if missing == 0 {
+            break;
+        }
+        let mut query = vec![("limit", missing.to_string())];
+        if let Some(k) = kind {
+            query.push(("kind", k.to_owned()));
+        }
+        if let Some(c) = &cursor {
+            query.push(("cursor", c.clone()));
+        }
+        let page: EventPage = api.get("/v1/events", &query).await?;
+        for event in &page.items {
+            seen += 1;
+            if json {
+                let _ = writeln!(out, "{}", serde_json::to_string(event)?);
+            } else {
+                event_line(&mut out, event);
+            }
+        }
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    if !json && seen == 0 {
+        let _ = writeln!(out, "(ningún evento)");
+    }
+    Ok(out)
+}
+
+fn event_line(out: &mut String, e: &Event) {
+    let _ = writeln!(
+        out,
+        "{:>6}  {}  {:<9} {:<22} {}",
+        e.seq,
+        e.occurred_at.to_rfc3339(),
+        label(&e.source),
+        e.kind,
+        e.payload
+    );
 }
 
 /// Key creada: el prefijo (público, para revocar) y la key completa, que no se vuelve a mostrar.
 pub struct CreatedKey {
     pub id: Uuid,
     pub prefix: String,
-    pub token: ak_telemetry::Secret<String>,
+    pub token: Secret<String>,
 }
 
+/// Crea la key con el rol administrativo (`create_api_key`, SECURITY DEFINER; la aplicación no
+/// tiene EXECUTE, ADR-0024).
 pub async fn create_key(
-    pool: &PgPool,
+    admin: &PgPool,
     tenant: TenantId,
     request: &KeyRequest,
 ) -> Result<CreatedKey, CliError> {
     let generated = ak_api::generate_key().map_err(|e| CliError::Random(e.to_string()))?;
-    let mut conn = pool.acquire().await?;
+    let mut conn = admin.acquire().await?;
     let id = api_keys::create(
         &mut conn,
         &api_keys::NewApiKey {
@@ -423,330 +981,14 @@ pub async fn create_key(
     })
 }
 
-/// `false` si no había una key vigente con ese prefijo.
-pub async fn revoke_key(pool: &PgPool, prefix: &str, by: &str) -> Result<bool, CliError> {
-    let mut conn = pool.acquire().await?;
-    Ok(api_keys::revoke(&mut conn, prefix, by).await?)
-}
-
-/// Crea o reemplaza un presupuesto. `pool` debe entrar como operador
-/// (`AK_OPERATOR_DATABASE_URL`, miembro de `agentkernel_operator`): la aplicación no puede.
-pub async fn set_budget(
-    pool: &PgPool,
-    tenant: TenantId,
-    request: &BudgetRequest,
-) -> Result<Uuid, CliError> {
-    let scope_id = match request.scope {
-        BudgetScope::Tenant => tenant.as_uuid().to_string(),
-        BudgetScope::Objective | BudgetScope::Role | BudgetScope::Procedure => {
-            request.scope_id.clone()
-        }
-    };
-    let spec = BudgetSpec {
-        tenant_id: tenant,
-        scope: request.scope,
-        scope_id,
-        period: request.period,
-        limit_weighted: request.limit_weighted,
-        limit_cost_micros: request.limit_cost_micros,
-        soft_pct: request.soft_pct,
-        hard_pct: request.hard_pct,
-    };
-    let mut conn = pool.acquire().await?;
-    Ok(budgets::set(&mut conn, &spec, &HumanId::new(request.actor.clone())).await?)
-}
-
-/// Presupuestos del tenant con consumo y remanente del período en curso (`akctl budget`).
-pub async fn budget_report(pool: &PgPool, tenant: TenantId) -> Result<Vec<BudgetView>, CliError> {
-    let mut conn = pool.acquire().await?;
-    let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
-        .fetch_one(&mut *conn)
-        .await?;
-    Ok(budgets::statuses(&mut conn, Some(tenant), now)
-        .await?
-        .iter()
-        .map(BudgetView::from)
-        .collect())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct BudgetView {
-    pub id: Uuid,
-    pub scope: String,
-    pub scope_id: String,
-    pub period: String,
-    pub period_start: DateTime<Utc>,
-    pub limit_weighted: u64,
-    pub spent_weighted: u64,
-    pub remaining_weighted: u64,
-    pub limit_cost_micros: Option<u64>,
-    pub spent_cost_micros: u64,
-    pub soft_pct: u8,
-    pub hard_pct: u8,
-    pub level: String,
-    pub updated_by: String,
-}
-
-impl From<&BudgetStatus> for BudgetView {
-    fn from(b: &BudgetStatus) -> Self {
-        Self {
-            id: b.id,
-            scope: b.scope.as_str().to_owned(),
-            scope_id: b.scope_id.clone(),
-            period: b.period.as_str().to_owned(),
-            period_start: b.period_start,
-            limit_weighted: b.limit_weighted,
-            spent_weighted: b.spent_weighted,
-            remaining_weighted: b.remaining_weighted(),
-            limit_cost_micros: b.limit_cost_micros,
-            spent_cost_micros: b.spent_cost_micros,
-            soft_pct: b.soft_pct,
-            hard_pct: b.hard_pct,
-            level: b.level.as_str().to_owned(),
-            updated_by: b.updated_by.clone(),
-        }
+/// Revoca con el rol administrativo; error [`CliError::KeyNotFound`] si no había una vigente.
+pub async fn revoke_key(admin: &PgPool, prefix: &str, by: &str) -> Result<(), CliError> {
+    let mut conn = admin.acquire().await?;
+    if api_keys::revoke(&mut conn, prefix, by).await? {
+        Ok(())
+    } else {
+        Err(CliError::KeyNotFound(prefix.to_owned()))
     }
-}
-
-pub fn render_budgets(budgets: &[BudgetView]) -> String {
-    let mut out = String::new();
-    if budgets.is_empty() {
-        let _ = writeln!(out, "Sin presupuestos (akctl budget set ...).");
-        return out;
-    }
-    let _ = writeln!(out, "Presupuestos (período en curso, UTC):");
-    for b in budgets {
-        let scope = if b.scope == "tenant" {
-            "tenant".to_owned()
-        } else {
-            format!("{}:{}", b.scope, b.scope_id)
-        };
-        let _ = writeln!(
-            out,
-            "  {scope:<24} {:<5} consumo {}/{} ponderados, remanente {}  [{}; aviso {}%, corte {}%]",
-            b.period,
-            b.spent_weighted,
-            b.limit_weighted,
-            b.remaining_weighted,
-            b.level,
-            b.soft_pct,
-            b.hard_pct
-        );
-    }
-    out
-}
-
-/// Reset manual del breaker con la identidad del humano (`breaker.reset` en el log).
-/// Devuelve un texto para el operador.
-pub async fn reset_breaker(
-    pool: &PgPool,
-    tenant: TenantId,
-    target: &BreakerTarget,
-    actor: &str,
-) -> Result<String, CliError> {
-    let human = HumanId::new(actor.to_owned());
-    let mut conn = pool.acquire().await?;
-    Ok(match target {
-        BreakerTarget::Issue(id) => {
-            let state = issues::reset_breaker(&mut conn, IssueId::from_uuid(*id), &human).await?;
-            debug_assert_eq!(state, IssueState::Queued);
-            format!("issue {id}: breaker reseteado por {actor}; vuelve a queued")
-        }
-        BreakerTarget::Role(role) => {
-            let cleared = pauses::reset_breaker(&mut conn, tenant, role, &human).await?;
-            format!("rol {role}: {cleared} pausa(s) del breaker levantadas por {actor}")
-        }
-    })
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct StatusReport {
-    pub issues_by_state: Vec<StateCountView>,
-    pub issues: Vec<IssueView>,
-    pub runs: Vec<RunView>,
-    pub ledger: LedgerView,
-    pub paused_roles: Vec<PausedRoleView>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PausedRoleView {
-    pub role: String,
-    pub reason: String,
-    pub resets_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct StateCountView {
-    pub state: String,
-    pub count: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct IssueView {
-    pub id: Uuid,
-    pub title: String,
-    pub role: String,
-    pub state: String,
-    pub attempts: i32,
-    pub max_attempts: i32,
-    pub block_reason: Option<String>,
-    pub pause_reason: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct RunView {
-    pub id: Uuid,
-    pub issue_id: Uuid,
-    pub role: String,
-    pub state: String,
-    pub outcome: Option<String>,
-    pub started_at: DateTime<Utc>,
-    pub ended_at: Option<DateTime<Utc>>,
-    pub ledger_entries: usize,
-    pub weighted_tokens: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct LedgerView {
-    pub entries: u64,
-    pub weighted_tokens: u64,
-    pub unpriced_entries: u64,
-    pub cost_micros: u64,
-}
-
-pub async fn status(pool: &PgPool, tenant: TenantId) -> Result<StatusReport, CliError> {
-    let mut conn = pool.acquire().await?;
-    let ledger = LedgerRepository::new(pool.clone());
-    let issues_by_state = reports::issue_counts(&mut conn)
-        .await?
-        .into_iter()
-        .map(|c| StateCountView {
-            state: c.state,
-            count: c.count,
-        })
-        .collect();
-    let issues = reports::recent_issues(&mut conn, RECENT)
-        .await?
-        .into_iter()
-        .map(|i| IssueView {
-            id: i.id.as_uuid(),
-            title: i.title,
-            role: i.role,
-            state: i.state,
-            attempts: i.attempts,
-            max_attempts: i.max_attempts,
-            block_reason: i.block_reason,
-            pause_reason: i.pause_reason,
-        })
-        .collect();
-    let mut runs = Vec::new();
-    for r in reports::recent_runs(&mut conn, RECENT).await? {
-        let entries = ledger.entries_for_run(r.id).await?;
-        runs.push(RunView {
-            id: r.id.as_uuid(),
-            issue_id: r.issue_id.as_uuid(),
-            role: r.role,
-            state: r.state,
-            outcome: r.outcome,
-            started_at: r.started_at,
-            ended_at: r.ended_at,
-            ledger_entries: entries.len(),
-            weighted_tokens: entries.iter().map(|e| e.weighted_tokens).sum(),
-        });
-    }
-    let totals = ledger.totals().await?;
-    let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
-        .fetch_one(&mut *conn)
-        .await?;
-    let paused_roles = pauses::active(&mut conn, tenant, now)
-        .await?
-        .into_iter()
-        .map(|p| PausedRoleView {
-            role: p.role,
-            reason: p.reason.as_db().to_owned(),
-            resets_at: p.resets_at,
-        })
-        .collect();
-    Ok(StatusReport {
-        paused_roles,
-        issues_by_state,
-        issues,
-        runs,
-        ledger: LedgerView {
-            entries: totals.entries,
-            weighted_tokens: totals.weighted_tokens,
-            unpriced_entries: totals.unpriced_entries,
-            cost_micros: totals.cost_micros,
-        },
-    })
-}
-
-pub fn render_text(report: &StatusReport) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "Issues por estado:");
-    if report.issues_by_state.is_empty() {
-        let _ = writeln!(out, "  (ninguno)");
-    }
-    for c in &report.issues_by_state {
-        let _ = writeln!(out, "  {:<17} {}", c.state, c.count);
-    }
-    let _ = writeln!(out, "\nÚltimos issues:");
-    for i in &report.issues {
-        let blocked = i
-            .block_reason
-            .as_deref()
-            .or(i.pause_reason.as_deref())
-            .map(|r| format!(" ({r})"))
-            .unwrap_or_default();
-        let _ = writeln!(
-            out,
-            "  {}  {:<10} {:<9} intentos {}/{}  {}{blocked}",
-            short(i.id),
-            i.state,
-            i.role,
-            i.attempts,
-            i.max_attempts,
-            i.title
-        );
-    }
-    let _ = writeln!(out, "\nÚltimas corridas:");
-    if report.runs.is_empty() {
-        let _ = writeln!(out, "  (ninguna)");
-    }
-    for r in &report.runs {
-        let _ = writeln!(
-            out,
-            "  {}  issue {}  {:<9} {:<9} {:<14} asientos {}  ponderados {}",
-            short(r.id),
-            short(r.issue_id),
-            r.role,
-            r.state,
-            r.outcome.as_deref().unwrap_or("-"),
-            r.ledger_entries,
-            r.weighted_tokens
-        );
-    }
-    if !report.paused_roles.is_empty() {
-        let _ = writeln!(out, "\nRoles en pausa:");
-        for p in &report.paused_roles {
-            let until = p
-                .resets_at
-                .map(|t| format!("hasta {t}"))
-                .unwrap_or_else(|| "hasta reset humano".to_owned());
-            let _ = writeln!(out, "  {:<9} {:<20} {until}", p.role, p.reason);
-        }
-    }
-    let l = &report.ledger;
-    let _ = writeln!(
-        out,
-        "\nLedger: {} asientos, {} tokens ponderados, {} unpriced, costo {} µUSD",
-        l.entries, l.weighted_tokens, l.unpriced_entries, l.cost_micros
-    );
-    out
-}
-
-fn short(id: Uuid) -> String {
-    id.to_string()[..8].to_owned()
 }
 
 #[cfg(test)]
@@ -757,9 +999,13 @@ mod tests {
         list.iter().map(|s| (*s).to_owned()).collect()
     }
 
+    fn parse(list: &[&str]) -> Result<Command, CliError> {
+        parse_args(&args(list)).map(|i| i.command)
+    }
+
     #[test]
     fn parses_issue_create_with_verify_cmd() {
-        let cmd = parse_args(&args(&[
+        let cmd = parse(&[
             "issue",
             "create",
             "--role",
@@ -770,7 +1016,7 @@ mod tests {
             "Detalle",
             "--verify-cmd",
             "test -f x",
-        ]))
+        ])
         .unwrap();
         assert_eq!(
             cmd,
@@ -786,9 +1032,31 @@ mod tests {
     }
 
     #[test]
+    fn json_flag_goes_anywhere() {
+        let inv = parse_args(&args(&["--json", "stats", "--period", "month"])).unwrap();
+        assert_eq!(
+            inv,
+            Invocation {
+                command: Command::Stats(StatsPeriodDto::Month),
+                json: true
+            }
+        );
+        let inv = parse_args(&args(&["issues", "--state", "blocked", "--json"])).unwrap();
+        assert!(inv.json);
+        assert_eq!(
+            inv.command,
+            Command::Issues {
+                state: Some(IssueStateDto::Blocked),
+                role: None,
+                limit: DEFAULT_LIST_LIMIT
+            }
+        );
+    }
+
+    #[test]
     fn parses_key_create_and_revoke() {
         assert_eq!(
-            parse_args(&args(&[
+            parse(&[
                 "key",
                 "create",
                 "--owner",
@@ -797,7 +1065,7 @@ mod tests {
                 "read,operate",
                 "--label",
                 "ui",
-            ]))
+            ])
             .unwrap(),
             Command::CreateKey(KeyRequest {
                 owner: "ana".into(),
@@ -806,7 +1074,7 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_args(&args(&["key", "revoke", "0123456789abcdef", "--by", "ana"])).unwrap(),
+            parse(&["key", "revoke", "0123456789abcdef", "--by", "ana"]).unwrap(),
             Command::RevokeKey {
                 prefix: "0123456789abcdef".into(),
                 by: "ana".into(),
@@ -815,22 +1083,81 @@ mod tests {
     }
 
     #[test]
-    fn parses_budget_commands() {
-        assert_eq!(
-            parse_args(&args(&["budget", "--json"])).unwrap(),
-            Command::Budgets { json: true }
-        );
-        let cmd = parse_args(&args(&[
+    fn pending_commands_need_no_transport() {
+        for list in [
+            &["pause", "dev"][..],
+            &["resume", "dev"],
+            &["policy", "check", "--tool", "Bash", "--input", "{}"],
+        ] {
+            let cmd = parse(list).unwrap();
+            assert!(matches!(cmd, Command::Pending { .. }), "{list:?}");
+            assert_eq!(cmd.transport(), Transport::None);
+        }
+    }
+
+    #[test]
+    fn rejects_bad_arguments_as_usage_errors() {
+        for list in [
+            &["issue", "create", "--title", "x"][..],
+            &["issue", "create", "--role", "d", "--bogus", "1"],
+            &["status", "--yaml"],
+            &["issues", "--state", "dormido"],
+            &["issues", "--limit", "0"],
+            &["issues", "--limit"],
+            &["issue", "show", "no-uuid"],
+            &["runs", "--issue", "x"],
+            &["stats", "--period", "year"],
+            &["events", "replay", "--after", "-1"],
+            &["events"],
+            &["approve", "6f1a0000-0000-7000-8000-000000000000"],
+            &["reject", "x", "--hash", "h"],
+            &["key", "create", "--owner", "ana"],
+            &["key", "create", "--owner", "ana", "--scopes", "root"],
+            &["key", "revoke", "abc"],
+            &["nada"],
+            &[],
+        ] {
+            let err = parse(list).unwrap_err();
+            assert_eq!(err.exit_code(), EXIT_USAGE, "{list:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn exit_codes_follow_the_http_status() {
+        let api = |status| CliError::Api {
+            status,
+            code: String::new(),
+            message: String::new(),
+        };
+        for (status, code) in [
+            (400, EXIT_USAGE),
+            (401, EXIT_UNAUTHENTICATED),
+            (403, EXIT_FORBIDDEN),
+            (404, EXIT_NOT_FOUND),
+            (409, EXIT_CONFLICT),
+            (422, EXIT_USAGE),
+            (500, EXIT_FAILURE),
+            (501, EXIT_PENDING),
+        ] {
+            assert_eq!(api(status).exit_code(), code, "{status}");
+        }
+    }
+
+    #[test]
+    fn budget_and_breaker_go_to_the_operator_database() {
+        assert_eq!(parse(&["budget"]).unwrap(), Command::Budgets);
+        let cmd = parse(&[
             "budget", "set", "--scope", "role:dev", "--period", "day", "--limit", "500000",
             "--soft", "70", "--actor", "mikel",
-        ]))
+        ])
         .unwrap();
+        assert_eq!(cmd.transport(), Transport::OperatorDatabase);
         assert_eq!(
             cmd,
             Command::SetBudget(BudgetRequest {
-                scope: BudgetScope::Role,
+                scope: ak_ledger::budgets::BudgetScope::Role,
                 scope_id: "dev".into(),
-                period: BudgetPeriod::Day,
+                period: ak_ledger::budgets::BudgetPeriod::Day,
                 limit_weighted: 500_000,
                 limit_cost_micros: None,
                 soft_pct: 70,
@@ -838,57 +1165,19 @@ mod tests {
                 actor: "mikel".into(),
             })
         );
+        let reset = parse(&["breaker", "reset", "--role", "dev", "--actor", "mikel"]).unwrap();
+        assert_eq!(reset.transport(), Transport::OperatorDatabase);
         // Sin humano no hay presupuesto ni reset.
-        assert!(
-            parse_args(&args(&[
-                "budget", "set", "--scope", "tenant", "--period", "day", "--limit", "1"
-            ]))
-            .is_err()
-        );
-        assert!(
-            parse_args(&args(&[
-                "budget",
-                "set",
-                "--scope",
-                "objective:x",
-                "--period",
-                "day",
-                "--limit",
-                "1",
-                "--actor",
-                "m"
-            ]))
-            .is_err()
-        );
-        assert!(parse_args(&args(&["breaker", "reset", "--role", "dev"])).is_err());
-        assert_eq!(
-            parse_args(&args(&[
-                "breaker", "reset", "--role", "dev", "--actor", "mikel"
-            ]))
-            .unwrap(),
-            Command::ResetBreaker {
-                target: BreakerTarget::Role("dev".into()),
-                actor: "mikel".into(),
-            }
-        );
-    }
-
-    #[test]
-    fn rejects_missing_role_and_unknown_flags() {
-        assert!(parse_args(&args(&["issue", "create", "--title", "x"])).is_err());
-        assert!(parse_args(&args(&["issue", "create", "--role", "d", "--bogus", "1"])).is_err());
-        assert!(parse_args(&args(&["status", "--yaml"])).is_err());
-        assert!(parse_args(&args(&["key", "create", "--owner", "ana"])).is_err());
-        assert!(
-            parse_args(&args(&[
-                "key", "create", "--owner", "ana", "--scopes", "root"
-            ]))
-            .is_err()
-        );
-        assert!(parse_args(&args(&["key", "revoke", "abc"])).is_err());
-        assert_eq!(
-            parse_args(&args(&["status", "--json"])).unwrap(),
-            Command::Status { json: true }
-        );
+        for list in [
+            &[
+                "budget", "set", "--scope", "tenant", "--period", "day", "--limit", "1",
+            ][..],
+            &["breaker", "reset", "--role", "dev"],
+            &["breaker", "reset", "--issue", "x", "--actor", "a"],
+            &["budget", "show"],
+        ] {
+            let err = parse(list).unwrap_err();
+            assert_eq!(err.exit_code(), EXIT_USAGE, "{list:?}");
+        }
     }
 }

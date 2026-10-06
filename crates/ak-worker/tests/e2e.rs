@@ -7,13 +7,13 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use ak_cli::{budget_report, status};
 use ak_domain::{HumanId, IssueState, TenantId};
 use ak_ledger::LedgerRepository;
 use ak_ledger::budgets::{self, BudgetPeriod, BudgetScope, BudgetSpec};
 use ak_scheduler::JobOutcome;
 use ak_store::PgPool;
 use ak_store::issues::PauseReason;
+use ak_store::reports::StatsPeriod;
 use ak_worker::Verdict;
 use common::{ROLE, USER_HOME, app_pool, count, issue, new_issue, setup, worker};
 
@@ -73,11 +73,10 @@ async fn happy_path_create_run_verify_close(pool: PgPool) {
         let mode = std::fs::metadata(&spool).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
         for file in [
-            "pgid.dead",
             "stream.jsonl",
             "usage.json",
-            "l0_l1.txt",
-            "settings.json",
+            "input/l0_l1.txt",
+            "input/settings.json",
         ] {
             assert!(spool.join(file).is_file(), "{file}");
         }
@@ -86,7 +85,7 @@ async fn happy_path_create_run_verify_close(pool: PgPool) {
     let l0 = |run: &ak_worker::RunReport| {
         std::fs::read(
             ak_worker::RunPaths::new(s.workspaces.path(), run.run_id)
-                .spool
+                .input
                 .join("l0_l1.txt"),
         )
         .unwrap()
@@ -107,15 +106,22 @@ async fn happy_path_create_run_verify_close(pool: PgPool) {
     assert_ne!(home.trim(), USER_HOME);
     assert_eq!(w.scheduler().metrics().wakes_idle_total.get(), 0);
 
-    let report = status(&app_pool(&pool).await, TenantId::INTERNAL)
+    // Lo que muestra `akctl status` (vía `GET /v1/stats`), leído como la aplicación.
+    let app = app_pool(&pool).await;
+    let mut conn = app.acquire().await.unwrap();
+    let report = ak_store::reports::stats(&mut conn, TenantId::INTERNAL, StatsPeriod::All)
         .await
         .unwrap();
     assert_eq!(report.issues_by_state.len(), 1);
     assert_eq!(report.issues_by_state[0].state, "done");
     assert_eq!(report.issues_by_state[0].count, 2);
-    assert_eq!(report.runs.len(), 2);
-    assert!(report.ledger.weighted_tokens > 0);
-    assert_eq!(report.ledger.unpriced_entries, 0);
+    assert_eq!(report.delivered_issues, 2);
+    assert_eq!(
+        report.runs_by_outcome.iter().map(|c| c.count).sum::<i64>(),
+        2
+    );
+    assert!(report.weighted_tokens > 0);
+    assert_eq!(report.unpriced_entries, 0);
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
@@ -245,13 +251,20 @@ async fn exhausted_budget_stops_the_worker_without_idle_wakes(pool: PgPool) {
     }
     assert_eq!(count(&pool, "SELECT count(*) FROM runs").await, 1);
     assert_eq!(w.scheduler().metrics().wakes_idle_total.get(), 0);
-    let report = budget_report(&app_pool(&pool).await, TenantId::INTERNAL)
+    // Lo que muestra `akctl budget`, leído como la aplicación (solo SELECT sobre `budgets`).
+    let app = app_pool(&pool).await;
+    let mut conn = app.acquire().await.unwrap();
+    let now = sqlx::query_scalar("SELECT now()")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    let report = budgets::statuses(&mut conn, Some(TenantId::INTERNAL), now)
         .await
         .unwrap();
     assert_eq!(report.len(), 1);
     assert_eq!(
-        (report[0].level.as_str(), report[0].remaining_weighted),
-        ("hard", 0)
+        (report[0].level, report[0].remaining_weighted()),
+        (ak_ledger::BudgetLevel::Hard, 0)
     );
     assert!(report[0].spent_weighted >= 1);
 }
@@ -393,6 +406,24 @@ async fn without_events_the_worker_creates_no_runs(pool: PgPool) {
     }
     assert_eq!(count(&pool, "SELECT count(*) FROM runs").await, 1);
     assert_eq!(w.scheduler().metrics().wakes_idle_total.get(), 0);
+}
+
+/// ADR-0024: el worker nunca recibe la URL administrativa (crear keys es poder humano).
+#[test]
+fn worker_binary_refuses_the_admin_url_in_its_environment() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ak-worker"))
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env(
+            "AK_ADMIN_DATABASE_URL",
+            "postgres://agentkernel_admin:x@127.0.0.1:1/nada",
+        )
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("AK_ADMIN_DATABASE_URL"), "{stderr}");
+    assert!(!stderr.contains("agentkernel_admin:x"), "{stderr}");
 }
 
 #[test]

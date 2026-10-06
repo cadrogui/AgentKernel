@@ -1,7 +1,8 @@
 //! Event log append-only con idempotencia (E1-S1, ADR-0002).
 
 use ak_domain::{
-    CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, RawRef, Subject, TenantId,
+    CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, RawRef, Subject,
+    TenantId,
 };
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Row};
@@ -124,4 +125,26 @@ pub(crate) fn decode(row: &sqlx::postgres::PgRow) -> Result<StoredEvent, StoreEr
             raw_ref: RawRef::new(row.try_get::<String, _>("raw_ref")?),
         },
     })
+}
+
+/// Último evento de `source` con `subject.fingerprint = fingerprint` (E1-S3): ingress lo
+/// compara con la alerta que llega para marcar repeticiones y escaladas. Usa el índice
+/// parcial `events_subject_fingerprint`.
+pub async fn latest_by_fingerprint(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    source: EventSource,
+    fingerprint: &str,
+) -> Result<Option<StoredEvent>, StoreError> {
+    let row = sqlx::query(&format!(
+        "{SELECT_EVENT} WHERE tenant_id = $1 AND source = $2::event_source
+            AND subject ? 'fingerprint' AND subject->>'fingerprint' = $3
+         ORDER BY seq DESC LIMIT 1"
+    ))
+    .bind(tenant.as_uuid())
+    .bind(codec::event_source(source))
+    .bind(fingerprint)
+    .fetch_optional(conn)
+    .await?;
+    row.as_ref().map(decode).transpose()
 }

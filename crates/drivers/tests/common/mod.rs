@@ -68,6 +68,7 @@ pub fn factory_for(tenant: TenantId, auth: &str) -> ProfileFactory {
         tenant,
         internal_tenant: internal_tenant(),
         claude_bin: fake_claude(),
+        launcher: std::sync::Arc::new(ak_drivers::HostLauncher),
         probe_env: base_env().with("FAKE_CLAUDE_AUTH", auth),
         allowed_env: test_allowed_env(),
     })
@@ -112,6 +113,8 @@ pub fn scenario(name: &str) -> Scenario {
         timeout: Duration::from_secs(30),
         cancel: CancelFlag::new(),
         spool_dir: None,
+        mounts: Vec::new(),
+        on_spawn: None,
     };
     Scenario {
         request,

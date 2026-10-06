@@ -89,4 +89,12 @@ pub struct Subject {
     pub env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
+    /// Issue de la fuente (por ejemplo, el número de un issue de GitHub que no es un PR).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<u64>,
+    /// `true` solo si ingress verificó la firma y el emisor es la identidad de la plataforma
+    /// (eco del agente, ADR-0023). Nunca se copia del payload externo; los hooks genéricos y
+    /// las alertas no lo ponen. El router no asocia estos eventos a issues (E2-S1).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub self_actor: bool,
 }

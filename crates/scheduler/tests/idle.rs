@@ -398,8 +398,9 @@ async fn late_self_echo_also_stops_at_the_reentry_cap(pool: PgPool) {
     assert_eq!(scheduler.metrics().pending_events_reentries_total.get(), 3);
     assert!(scheduler.schedule_actionable().await.unwrap().is_empty());
 
-    // Solo un humano lo saca de `blocked`, y eso reinicia el contador.
-    let mut conn = app.acquire().await.unwrap();
+    // Solo un humano lo saca de `blocked`, y eso reinicia el contador. La app solo reabre
+    // probando una key (`reopen_with_key`, ADR-0024); acá, la firma directa del dueño.
+    let mut conn = pool.acquire().await.unwrap();
     let reopened = issues::reopen(&mut conn, issue_id, &HumanId::new("ana"))
         .await
         .unwrap();
