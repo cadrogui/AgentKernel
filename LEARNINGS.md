@@ -526,3 +526,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un campo booleano o enum de "confianza", "propio" o "verificado" que viaje junto a datos externos.
 - Aplicaciones: 1
 
+
+### L-078 · Un here-doc con casos de ataque ejecutó comandos peligrosos en el host · 2026-10-06 · estado: PROMOVIDA (CLAUDE.md, de inmediato por gravedad)
+- Síntoma: QA, al agregar evasiones del clasificador a un archivo de casos con un here-doc de shell, incluyó un caso `bash <<EOF … EOF`; esa línea `EOF` cerró el here-doc y el resto de los casos se ejecutó en la Mac del usuario: unas 750 invocaciones de `aws iam delete-user` (fallaron por falta de credenciales en el perfil por defecto), `curl … | sh` contra un dominio que no resuelve, `vim -c ':!…'`. No llegaron a correr `git config core.sshCommand 'rm -rf ~'`, `sudo` ni `docker run aws-cli`. Sin daño verificado.
+- Causa raíz: se trató texto que es código hostil como si fuera inerte y se lo pasó por una shell; el delimitador del here-doc aparecía dentro del propio contenido.
+- Regla: los comandos peligrosos (casos de riesgo, payloads de ataque) se escriben con la herramienta Write y solo se clasifican como texto. Si un ataque tiene que ejecutarse, va en un contenedor desechable sin red, sin `~` montado y sin credenciales. Nunca se los pasa por `bash`/`sh` en el host, ni con here-doc, ni con `echo`, ni con `eval`.
+- Trigger: cualquier archivo, test o comando que contenga `rm -rf`, `aws iam`, `DROP`, `| sh`, `curl … | bash` u otros patrones R3.
+- Aplicaciones: 1
