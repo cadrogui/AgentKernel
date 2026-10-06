@@ -33,7 +33,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
             );
         }
     };
-    // Antes que nada: sin binario explícito no se toca la base ni se lanza nada.
+    // El worker nunca administra API keys (ADR-0024): ni la URL del rol en el entorno.
+    ak_store::forbid_admin_url_in_env()?;
+    // Sin binario explícito no se toca la base ni se lanza nada.
     let config = WorkerConfig::from_env()?;
     let _telemetry = ak_telemetry::init("ak-worker")?;
     let pool = ak_store::connect(&DbConfig::app_from_env()?).await?;

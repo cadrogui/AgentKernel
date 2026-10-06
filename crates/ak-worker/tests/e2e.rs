@@ -7,13 +7,13 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use ak_cli::status;
 use ak_domain::{
     CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, IssueId, IssueState,
     RawRef, RiskClass, Subject, TenantId,
 };
 use ak_ledger::LedgerRepository;
 use ak_scheduler::JobOutcome;
+use ak_store::reports::StatsPeriod;
 use ak_store::{PgPool, events, issues};
 use ak_worker::Verdict;
 use common::{ROLE, USER_HOME, app_pool, count, issue, new_issue, setup, worker};
@@ -143,13 +143,22 @@ async fn happy_path_create_run_verify_close(pool: PgPool) {
     assert_ne!(home.trim(), USER_HOME);
     assert_eq!(w.scheduler().metrics().wakes_idle_total.get(), 0);
 
-    let report = status(&app_pool(&pool).await).await.unwrap();
+    // Lo que muestra `akctl status` (vía `GET /v1/stats`), leído como la aplicación.
+    let app = app_pool(&pool).await;
+    let mut conn = app.acquire().await.unwrap();
+    let report = ak_store::reports::stats(&mut conn, TenantId::INTERNAL, StatsPeriod::All)
+        .await
+        .unwrap();
     assert_eq!(report.issues_by_state.len(), 1);
     assert_eq!(report.issues_by_state[0].state, "done");
     assert_eq!(report.issues_by_state[0].count, 2);
-    assert_eq!(report.runs.len(), 2);
-    assert!(report.ledger.weighted_tokens > 0);
-    assert_eq!(report.ledger.unpriced_entries, 0);
+    assert_eq!(report.delivered_issues, 2);
+    assert_eq!(
+        report.runs_by_outcome.iter().map(|c| c.count).sum::<i64>(),
+        2
+    );
+    assert!(report.weighted_tokens > 0);
+    assert_eq!(report.unpriced_entries, 0);
 }
 
 /// Issue con evento de origen de GitHub sobre `repo` (L1) y, si se pide, un comentario posterior
@@ -466,6 +475,24 @@ async fn without_events_the_worker_creates_no_runs(pool: PgPool) {
     }
     assert_eq!(count(&pool, "SELECT count(*) FROM runs").await, 1);
     assert_eq!(w.scheduler().metrics().wakes_idle_total.get(), 0);
+}
+
+/// ADR-0024: el worker nunca recibe la URL administrativa (crear keys es poder humano).
+#[test]
+fn worker_binary_refuses_the_admin_url_in_its_environment() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ak-worker"))
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env(
+            "AK_ADMIN_DATABASE_URL",
+            "postgres://agentkernel_admin:x@127.0.0.1:1/nada",
+        )
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("AK_ADMIN_DATABASE_URL"), "{stderr}");
+    assert!(!stderr.contains("agentkernel_admin:x"), "{stderr}");
 }
 
 #[test]

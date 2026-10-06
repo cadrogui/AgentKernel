@@ -52,6 +52,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
         println!("ak-server migrate: {applied} migración(es) aplicada(s)");
         return Ok(());
     }
+    // El server nunca administra API keys (ADR-0024): ni la URL del rol en el entorno.
+    ak_store::forbid_admin_url_in_env()?;
     // Roles que expone GET /v1/roles: los mismos archivos que carga el worker.
     let roles = match std::env::var("AK_ROLES_DIR") {
         Ok(dir) if !dir.trim().is_empty() => ak_api::load_roles_dir(&PathBuf::from(dir))?,

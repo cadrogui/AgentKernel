@@ -329,3 +329,16 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 - **E9-S2:** QA cierra con un defecto medio. La app puede fabricar reaperturas a nombre de otro usando un `key_id` sin el secreto. Se arregla en el mismo PR verificando el secreto en la base.
 - **Presupuestos/clasificador:** corregidos, en re-QA. 34 de 37 casos dan R3; 3 de git local quedan en R2 para decisión humana (D5).
 - **E10-S1, compilador de contexto:** entregado, en QA.
+
+### 2026-10-06 (corte por límite de uso)
+- Se cortó la sesión por el límite de uso. Estado de las ramas abiertas en la memoria del proyecto (`project_estado_sprint0.md`). Retomar con re-QA del router y de presupuestos, el fix de E9-S2 y las correcciones de E10-S1.
+
+### 2026-10-06 (retomado tras el límite de uso)
+- E9-S2 mergeada: `akctl` completo, rol `agentkernel_admin` para las keys y `reopen_issue_with_key`, que verifica el secreto en la base. Main: 276 tests y las 5 recetas en verde. `just demo-docker` quedó unificado por el coder, pero sin correr: se verifica en la próxima QA del sandbox.
+- QA devolvió Slack (D1: inyección de mrkdwn y links; D2: bind de threads sin validar el canal; D3: `reply_broadcast`).
+- Se reanudaron los 7 agentes cortados por el límite: E10-S1, Slack, E3-S5/E3-S3, E4-S3, re-QA del router, re-QA de presupuestos y QA de E8-S3.
+
+### 2026-10-06 (incidente de QA y estado)
+- **Incidente:** QA-2 ejecutó por accidente casos de ataque en el host, porque un here-doc se cerró antes de tiempo. Sin daño verificado. Regla nueva en CLAUDE.md (L-078) y aviso a todos los agentes. Queda en `revision-humana.md` (H0).
+- **Clasificador E6-S1:** devuelto por C1–C5 (`awk system`, `sed e`, `git config core.sshCommand`, `docker run`, `kubectl exec --`). D4/D6/D7 corregidos.
+- **E8-S3:** QA cierra con defectos menores (timestamps adelantables por la app, tope del cuerpo de Prometheus, redirects, 500 por largo de descripción). El coder los corrige junto con el merge de main.
