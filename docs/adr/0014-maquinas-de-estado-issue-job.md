@@ -46,3 +46,8 @@ Las tres preguntas abiertas se resolvieron al implementar la cola con leases (`c
 - **`issues.attempts`** se incrementa con `RecoverableFailure` y `AttemptsExhausted` (en `issues::apply`). `Scheduler::verification_failed` elige entre ambos según `max_issue_attempts` del rol.
 - **Motivo de reencolado:** `ApprovalGranted`, `RecoverableFailure`, `Reset` y `Reopen` dejan `issues.requeue_reason`; crear el job lo consume.
 - **Sin advisory lock en `schedule_actionable`:** la barrera contra jobs duplicados es el índice único parcial `jobs_one_active_per_issue` (`queued` o `leased`) más `ON CONFLICT DO NOTHING`; varios schedulers pueden correr a la vez. Reemplaza al índice anterior de un solo `leased` por issue. Si E2-S2 necesita un job en espera detrás del arrendado, tiene que cambiar este índice.
+
+## Re-QA (2026-10-06)
+- **Nueva arista `verifying → blocked`** (`IssueEvent::PendingEventsExhausted`): se agotaron las reentradas por eventos pendientes. Ver ADR-0003.
+- **Los topes los impone el repositorio:** `issues::apply` convierte `RecoverableFailure` en `AttemptsExhausted` al llegar a `issues.max_attempts`, y `PendingEvents` en `PendingEventsExhausted` al pasar `issues.max_pending_reentries`. CHECKs `attempts <= max_attempts` y `pending_reentries <= max_pending_reentries` como red.
+- **`issues.block_reason`** (`approval_denied`, `human_cancel`, `lease_exhausted`, `pending_events_limit`) existe si y solo si el issue está `blocked` (CHECK). Lo fija la transición: `ApprovalDenied`, `JobEvent::Cancel`, `JobEvent::ExhaustLease`, `PendingEventsExhausted`; `Reopen` lo borra.

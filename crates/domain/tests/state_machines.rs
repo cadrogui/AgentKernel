@@ -23,7 +23,7 @@ const ISSUE_STATES: [I; 9] = [
     I::Done,
     I::Failed,
 ];
-const ISSUE_EVENTS: [IE; 15] = [
+const ISSUE_EVENTS: [IE; 16] = [
     IE::MarkActionable,
     IE::Lease,
     IE::RunFinished,
@@ -35,6 +35,7 @@ const ISSUE_EVENTS: [IE; 15] = [
     IE::RecoverableFailure,
     IE::AttemptsExhausted,
     IE::PendingEvents,
+    IE::PendingEventsExhausted,
     IE::Pause,
     IE::Reset,
     IE::Reopen,
@@ -52,6 +53,7 @@ const ISSUE_EDGES: &[(I, IE, I)] = &[
     (I::Verifying, IE::RecoverableFailure, I::Queued),
     (I::Verifying, IE::AttemptsExhausted, I::Failed),
     (I::Verifying, IE::PendingEvents, I::Queued),
+    (I::Verifying, IE::PendingEventsExhausted, I::Blocked),
     (I::Queued, IE::Pause, I::Paused),
     (I::Leased, IE::Pause, I::Paused),
     (I::Leased, IE::Block, I::Blocked),

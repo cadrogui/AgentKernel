@@ -256,3 +256,11 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: las inyecciones de dependencias en pruebas usan tablas con punto (`[dependencies.<crate>]` con `path`/`package` en líneas propias), válidas haya o no `[dependencies]`. Correr `just lint-arch-selftest` en toda rama que agregue dependencias a un crate del plano de control.
 - Trigger: agregar la primera dependencia a un crate que el selftest usa como blanco (`ledger`, `worldmodel`, `scheduler`, `policy`).
 - Aplicaciones: 1
+
+### L-053 · Toda vuelta a la cola necesita un tope en la capa que persiste · 2026-10-06 · estado: ACTIVA
+- Síntoma: re-QA encontró dos bucles sin fin: `verifying → queued` por `PendingEvents` (el agente comenta, vuelve el webhook, reentra; 50 corridas con attempts, idle y no-progress en 0) y `issues::apply(RecoverableFailure)` por la API pública, que salteaba el tope que solo imponía `Scheduler::verification_failed`.
+- Causa raíz: cada arista de vuelta a `queued` se diseñó con su motivo, pero sin preguntar "¿qué la corta si se repite?"; y el tope vivía en un llamador, no en el repositorio que es la única puerta a la tabla.
+- Regla: por cada transición que vuelve a la cola, definir el contador, su tope, qué lo reinicia y a qué estado lleva al agotarse; imponerlo en `issues::apply` (y un CHECK como red), con un test por la API pública y uno por el camino real del scheduler. Verificar con una mutación que quite el tope.
+- Trigger: una arista nueva hacia `queued` o cualquier lógica de "reintentar" en el plano de control.
+- Aplicaciones: 1
+

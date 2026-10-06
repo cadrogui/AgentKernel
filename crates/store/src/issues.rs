@@ -1,12 +1,72 @@
 //! Repositorio de issues. El estado solo cambia con `apply`, que valida con `ak-domain`.
 
 use ak_domain::{
-    CorrelationId, EventId, IssueEvent, IssueId, IssueState, RiskClass, StateMachine, TenantId,
+    CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, IssueEvent, IssueId,
+    IssueState, RawRef, RiskClass, StateMachine, Subject, TenantId,
 };
+use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use crate::{StoreError, codec};
+use crate::{StoreError, codec, events};
+
+/// Por qué un issue está `blocked`. Existe si y solo si el estado es `blocked` (CHECK).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockReason {
+    ApprovalDenied,
+    HumanCancel,
+    LeaseExhausted,
+    /// Se agotaron las reentradas por eventos pendientes (eco del propio agente o tormenta).
+    PendingEventsLimit,
+}
+
+impl BlockReason {
+    pub(crate) const fn as_db(self) -> &'static str {
+        match self {
+            Self::ApprovalDenied => "approval_denied",
+            Self::HumanCancel => "human_cancel",
+            Self::LeaseExhausted => "lease_exhausted",
+            Self::PendingEventsLimit => "pending_events_limit",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, StoreError> {
+        Ok(match value {
+            "approval_denied" => Self::ApprovalDenied,
+            "human_cancel" => Self::HumanCancel,
+            "lease_exhausted" => Self::LeaseExhausted,
+            "pending_events_limit" => Self::PendingEventsLimit,
+            _ => {
+                return Err(StoreError::Corrupt {
+                    column: "block_reason",
+                    value: value.to_string(),
+                });
+            }
+        })
+    }
+
+    /// Motivo que deja un evento del issue que lleva a `blocked` por `issues::apply`.
+    const fn from_issue_event(event: IssueEvent) -> Option<Self> {
+        match event {
+            IssueEvent::ApprovalDenied => Some(Self::ApprovalDenied),
+            IssueEvent::PendingEventsExhausted => Some(Self::PendingEventsLimit),
+            IssueEvent::Block => Some(Self::HumanCancel),
+            IssueEvent::MarkActionable
+            | IssueEvent::Lease
+            | IssueEvent::RunFinished
+            | IssueEvent::ReleaseLease
+            | IssueEvent::RequestApproval
+            | IssueEvent::ApprovalGranted
+            | IssueEvent::VerificationPassed
+            | IssueEvent::RecoverableFailure
+            | IssueEvent::AttemptsExhausted
+            | IssueEvent::PendingEvents
+            | IssueEvent::Pause
+            | IssueEvent::Reset
+            | IssueEvent::Reopen => None,
+        }
+    }
+}
 
 /// Por qué un issue volvió a `queued` sin evento nuevo (E2-S5). Se registra en la transición y
 /// se consume al crear el job; sin motivo ni evento nuevo, un issue `queued` no despierta a nadie.
@@ -59,6 +119,7 @@ impl RequeueReason {
             | IssueEvent::VerificationPassed
             | IssueEvent::AttemptsExhausted
             | IssueEvent::PendingEvents
+            | IssueEvent::PendingEventsExhausted
             | IssueEvent::Pause
             | IssueEvent::Block => None,
         }
@@ -77,6 +138,7 @@ impl RequeueReason {
             | IssueEvent::ApprovalDenied
             | IssueEvent::VerificationPassed
             | IssueEvent::PendingEvents
+            | IssueEvent::PendingEventsExhausted
             | IssueEvent::Pause
             | IssueEvent::Reset
             | IssueEvent::Reopen
@@ -98,6 +160,10 @@ pub struct NewIssue {
     pub correlation_id: CorrelationId,
     /// Evento que originó el issue; cuenta como evento nuevo para `issue_is_actionable`.
     pub created_from_event: Option<EventId>,
+    /// Tope de corridas verificadas fallidas (por rol, lo decide quien crea el issue).
+    pub max_attempts: u32,
+    /// Tope de reentradas verifying → queued por eventos pendientes.
+    pub max_pending_reentries: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,14 +186,19 @@ pub struct IssueRecord {
     /// `seq` del último evento que ya generó un job.
     pub handled_seq: i64,
     pub requeue_reason: Option<RequeueReason>,
+    pub max_attempts: i32,
+    pub pending_reentries: i32,
+    pub max_pending_reentries: i32,
+    pub block_reason: Option<BlockReason>,
 }
 
 pub async fn create(conn: &mut PgConnection, issue: &NewIssue) -> Result<IssueRecord, StoreError> {
     let row = sqlx::query(&format!(
         "INSERT INTO issues (tenant_id, objective_id, title, body, priority, risk_class,
-            fingerprint, role, correlation_id, created_from_event, last_event_seq)
+            fingerprint, role, correlation_id, created_from_event, last_event_seq,
+            max_attempts, max_pending_reentries)
          VALUES ($1, $2, $3, $4, $5, $6::risk_class, $7, $8, $9, $10,
-            COALESCE((SELECT seq FROM events WHERE id = $10), 0))
+            COALESCE((SELECT seq FROM events WHERE id = $10), 0), $11, $12)
          RETURNING {COLUMNS}"
     ))
     .bind(issue.tenant_id.as_uuid())
@@ -140,6 +211,8 @@ pub async fn create(conn: &mut PgConnection, issue: &NewIssue) -> Result<IssueRe
     .bind(&issue.role)
     .bind(issue.correlation_id.as_uuid())
     .bind(issue.created_from_event.map(|id| id.as_uuid()))
+    .bind(to_db(issue.max_attempts)?)
+    .bind(to_db(issue.max_pending_reentries)?)
     .fetch_one(conn)
     .await?;
     decode(&row)
@@ -172,36 +245,127 @@ pub async fn get_for_update(
 }
 
 /// Aplica un evento del issue: bloquea la fila, valida con el dominio y persiste. Si la
-/// transición es inválida devuelve el error del dominio y la fila no cambia. Registra el motivo
-/// de reencolado y cuenta las corridas verificadas fallidas en `attempts`.
+/// transición es inválida devuelve el error del dominio y la fila no cambia.
+///
+/// Los topes del issue los impone acá el repositorio, para todo llamador:
+/// - `RecoverableFailure` que llega a `max_attempts` se aplica como `AttemptsExhausted` (`failed`);
+/// - `PendingEvents` con `pending_reentries == max_pending_reentries` se aplica como
+///   `PendingEventsExhausted` (`blocked`, motivo `pending_events_limit`) y emite `issue.blocked`.
+///
+/// Además registra el motivo de reencolado, cuenta corridas verificadas fallidas en `attempts` y
+/// reinicia `pending_reentries` al cerrar o reabrir.
 pub async fn apply(
     conn: &mut PgConnection,
     id: IssueId,
     event: IssueEvent,
 ) -> Result<IssueState, StoreError> {
-    let current: String =
-        sqlx::query_scalar("SELECT state::text FROM issues WHERE id = $1 FOR UPDATE")
-            .bind(id.as_uuid())
-            .fetch_optional(&mut *conn)
-            .await?
-            .ok_or(StoreError::NotFound {
-                entity: "issue",
-                id: id.as_uuid(),
-            })?;
-    let next = codec::parse_issue_state(&current)?.apply(event)?;
+    let issue = get_for_update(conn, id).await?;
+    let event = enforce_caps(&issue, event);
+    let next = issue.state.apply(event)?;
+    let reentries = match event {
+        IssueEvent::PendingEvents => issue.pending_reentries + 1,
+        IssueEvent::VerificationPassed | IssueEvent::Reopen => 0,
+        IssueEvent::MarkActionable
+        | IssueEvent::Lease
+        | IssueEvent::RunFinished
+        | IssueEvent::ReleaseLease
+        | IssueEvent::RequestApproval
+        | IssueEvent::ApprovalGranted
+        | IssueEvent::ApprovalDenied
+        | IssueEvent::RecoverableFailure
+        | IssueEvent::AttemptsExhausted
+        | IssueEvent::PendingEventsExhausted
+        | IssueEvent::Pause
+        | IssueEvent::Reset
+        | IssueEvent::Block => issue.pending_reentries,
+    };
+    let block_reason = match next {
+        IssueState::Blocked => BlockReason::from_issue_event(event),
+        IssueState::Open
+        | IssueState::Queued
+        | IssueState::Leased
+        | IssueState::Verifying
+        | IssueState::WaitingApproval
+        | IssueState::Paused
+        | IssueState::Done
+        | IssueState::Failed => None,
+    };
     sqlx::query(
         "UPDATE issues SET state = $2::issue_state,
             requeue_reason = COALESCE($3::requeue_reason, requeue_reason),
-            attempts = attempts + $4, updated_at = now()
+            attempts = attempts + $4, pending_reentries = $5,
+            block_reason = $6::block_reason, updated_at = now()
          WHERE id = $1",
     )
     .bind(id.as_uuid())
     .bind(codec::issue_state(next))
     .bind(RequeueReason::from_event(event).map(RequeueReason::as_db))
     .bind(i32::from(RequeueReason::counts_attempt(event)))
-    .execute(conn)
+    .bind(reentries)
+    .bind(block_reason.map(BlockReason::as_db))
+    .execute(&mut *conn)
     .await?;
+    if event == IssueEvent::PendingEventsExhausted {
+        emit_blocked(conn, &issue, BlockReason::PendingEventsLimit).await?;
+    }
     Ok(next)
+}
+
+fn enforce_caps(issue: &IssueRecord, event: IssueEvent) -> IssueEvent {
+    match event {
+        IssueEvent::RecoverableFailure if issue.attempts + 1 >= issue.max_attempts => {
+            IssueEvent::AttemptsExhausted
+        }
+        IssueEvent::PendingEvents if issue.pending_reentries >= issue.max_pending_reentries => {
+            IssueEvent::PendingEventsExhausted
+        }
+        IssueEvent::MarkActionable
+        | IssueEvent::Lease
+        | IssueEvent::RunFinished
+        | IssueEvent::ReleaseLease
+        | IssueEvent::RequestApproval
+        | IssueEvent::ApprovalGranted
+        | IssueEvent::ApprovalDenied
+        | IssueEvent::VerificationPassed
+        | IssueEvent::RecoverableFailure
+        | IssueEvent::AttemptsExhausted
+        | IssueEvent::PendingEvents
+        | IssueEvent::PendingEventsExhausted
+        | IssueEvent::Pause
+        | IssueEvent::Reset
+        | IssueEvent::Reopen
+        | IssueEvent::Block => event,
+    }
+}
+
+async fn emit_blocked(
+    conn: &mut PgConnection,
+    issue: &IssueRecord,
+    reason: BlockReason,
+) -> Result<(), StoreError> {
+    let (id, now): (Uuid, DateTime<Utc>) = sqlx::query_as("SELECT gen_random_uuid(), now()")
+        .fetch_one(&mut *conn)
+        .await?;
+    let event = CanonicalEvent {
+        id: EventId::from_uuid(id),
+        tenant_id: issue.tenant_id,
+        source: EventSource::Internal,
+        kind: EventKind::new("issue.blocked"),
+        dedupe_key: DedupeKey::new(format!("issue.blocked:{}:{id}", issue.id)),
+        correlation_id: issue.correlation_id,
+        occurred_at: now,
+        subject: Subject::default(),
+        payload: serde_json::json!({
+            "issue_id": issue.id,
+            "role": issue.role,
+            "reason": reason.as_db(),
+            "pending_reentries": issue.pending_reentries,
+            "attempts": issue.attempts,
+        }),
+        raw_ref: RawRef::new(format!("internal:issues/{}", issue.id)),
+    };
+    events::append(conn, &event).await?;
+    Ok(())
 }
 
 /// `issue_is_actionable` (E2-S5, ADR-0003) para un issue.
@@ -235,13 +399,19 @@ pub async fn lock_actionable(
 }
 
 /// Asocia un evento al issue: si su `seq` es nuevo, el issue vuelve a ser accionable (E2-S5).
+/// Un evento que llega fuera de una corrida (issue ni `leased` ni `verifying`) cuenta como
+/// externo y reinicia `pending_reentries`; los que llegan durante la corrida pueden ser eco del
+/// propio agente y no lo reinician.
 pub async fn attach_event(
     conn: &mut PgConnection,
     id: IssueId,
     seq: i64,
 ) -> Result<(), StoreError> {
     let updated = sqlx::query(
-        "UPDATE issues SET last_event_seq = GREATEST(last_event_seq, $2), updated_at = now()
+        "UPDATE issues SET last_event_seq = GREATEST(last_event_seq, $2),
+            pending_reentries = CASE WHEN state IN ('leased', 'verifying')
+                THEN pending_reentries ELSE 0 END,
+            updated_at = now()
          WHERE id = $1",
     )
     .bind(id.as_uuid())
@@ -276,22 +446,34 @@ pub async fn consume_triggers(
     Ok(())
 }
 
+/// Estado derivado de un evento del job (ADR-0014). `block_reason` solo con `blocked`.
 pub(crate) async fn set_state(
     conn: &mut PgConnection,
     id: IssueId,
     state: IssueState,
+    block_reason: Option<BlockReason>,
 ) -> Result<(), StoreError> {
-    sqlx::query("UPDATE issues SET state = $2::issue_state, updated_at = now() WHERE id = $1")
-        .bind(id.as_uuid())
-        .bind(codec::issue_state(state))
-        .execute(conn)
-        .await?;
+    sqlx::query(
+        "UPDATE issues SET state = $2::issue_state, block_reason = $3::block_reason,
+            updated_at = now()
+         WHERE id = $1",
+    )
+    .bind(id.as_uuid())
+    .bind(codec::issue_state(state))
+    .bind(block_reason.map(BlockReason::as_db))
+    .execute(conn)
+    .await?;
     Ok(())
+}
+
+fn to_db(value: u32) -> Result<i32, StoreError> {
+    i32::try_from(value).map_err(|_| StoreError::Invalid("tope fuera de rango para integer"))
 }
 
 const COLUMNS: &str = "id, tenant_id, objective_id, title, body, state::text AS state, priority,
     risk_class::text AS risk_class, fingerprint, role, attempts, created_from_event,
-    correlation_id, last_event_seq, handled_seq, requeue_reason::text AS requeue_reason";
+    correlation_id, last_event_seq, handled_seq, requeue_reason::text AS requeue_reason,
+    max_attempts, pending_reentries, max_pending_reentries, block_reason::text AS block_reason";
 
 fn decode(row: &sqlx::postgres::PgRow) -> Result<IssueRecord, StoreError> {
     let state: String = row.try_get("state")?;
@@ -318,6 +500,14 @@ fn decode(row: &sqlx::postgres::PgRow) -> Result<IssueRecord, StoreError> {
             .try_get::<Option<String>, _>("requeue_reason")?
             .as_deref()
             .map(RequeueReason::parse)
+            .transpose()?,
+        max_attempts: row.try_get("max_attempts")?,
+        pending_reentries: row.try_get("pending_reentries")?,
+        max_pending_reentries: row.try_get("max_pending_reentries")?,
+        block_reason: row
+            .try_get::<Option<String>, _>("block_reason")?
+            .as_deref()
+            .map(BlockReason::parse)
             .transpose()?,
     })
 }

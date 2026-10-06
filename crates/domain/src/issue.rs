@@ -45,6 +45,9 @@ pub enum IssueEvent {
     /// verifying → queued: la corrida pasó verificación pero llegaron eventos nuevos durante
     /// ella; el issue no se cierra hasta atenderlos (E2-S5, defecto 6 de QA).
     PendingEvents,
+    /// verifying → blocked: se agotaron las reentradas por eventos pendientes (eco del propio
+    /// agente o tormenta); hace falta un humano.
+    PendingEventsExhausted,
     /// queued | leased → paused: breaker o presupuesto. Desde `leased`, la corrida se abortó por
     /// presupuesto y el issue no vuelve a la cola hasta un `reset` (ADR-0014, E2-S3).
     Pause,
@@ -131,6 +134,10 @@ impl StateMachine for IssueState {
                 Open | Queued | Leased | Verifying | WaitingApproval | Paused | Done | Failed => {
                     None
                 }
+            },
+            IssueEvent::PendingEventsExhausted => match self {
+                Verifying => Some(Blocked),
+                Open | Queued | Leased | WaitingApproval | Blocked | Paused | Done | Failed => None,
             },
             IssueEvent::Block => match self {
                 Leased => Some(Blocked),

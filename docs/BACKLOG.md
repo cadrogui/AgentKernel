@@ -137,6 +137,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un payload con firma inválida, cuando llega, entonces responde 401 y no se escribe ningún evento.
   - Dado cada fixture, cuando se normaliza, entonces produce el `CanonicalEvent` esperado (snapshot test) con `subject.repo` y `subject.pr` correctos.
   - Dado un `check_suite.completed` con conclusión `failure`, cuando se normaliza, entonces el payload incluye solo los checks fallidos y sus URLs, nunca el log completo.
+  - Dado un webhook causado por el propio actor de la plataforma (comentario, push o review hechos con la identidad del agente), cuando se normaliza, entonces el evento queda marcado como propio (`actor = self`) para que no se asocie al issue ni dispare `PendingEvents` (eco del agente, ADR-0003).
 - Fuera de alcance: GitLab (E12-S1).
 
 ### E1-S3 · Ingress de Alertmanager y Grafana
@@ -186,6 +187,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado `check_suite.completed` fallido sobre un PR abierto por un agente, cuando se enruta, entonces produce `update_issue` sobre el issue del PR con el resumen de checks fallidos.
   - Dado un evento sin regla, cuando se enruta, entonces se registra `rules.unmatched` y no se crea trabajo.
   - Dado el set de fixtures de ingress, cuando corre el test de cobertura de reglas, entonces cada `kind` conocido tiene al menos una regla o una exclusión explícita.
+  - Dado un evento marcado como propio del actor de la plataforma (E1-S2), cuando se enruta, entonces no se asocia al issue (`attach_event`) ni crea trabajo: se registra como anotación y no dispara `PendingEvents`.
 - Fuera de alcance: recarga en caliente de reglas.
 
 ### E2-S2 · Coalescing por ventanas

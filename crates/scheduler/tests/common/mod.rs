@@ -69,6 +69,8 @@ pub async fn issue_from_event(pool: &PgPool, tenant: TenantId) -> IssueId {
             role: ROLE.into(),
             correlation_id: event.correlation_id,
             created_from_event: Some(appended.id()),
+            max_attempts: 3,
+            max_pending_reentries: 3,
         },
     )
     .await

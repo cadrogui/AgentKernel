@@ -7,9 +7,9 @@ mod common;
 use std::collections::HashMap;
 use std::time::Duration;
 
-use ak_domain::{CorrelationId, IssueId, IssueState, RiskClass};
+use ak_domain::{CorrelationId, IssueEvent, IssueId, IssueState, RiskClass};
 use ak_scheduler::{Clock, JobOutcome, ManualClock, Scheduler, WorkerId};
-use ak_store::issues::{self, NewIssue, RequeueReason};
+use ak_store::issues::{self, BlockReason, NewIssue, RequeueReason};
 use ak_store::jobs::{self, JobTrigger, NewJob};
 use ak_store::{PgPool, events, runs};
 use common::{ROLE, app_pool, config, count, event, issue_from_event, start, tenant};
@@ -40,6 +40,8 @@ async fn issue_without_event(pool: &PgPool) -> IssueId {
             role: ROLE.into(),
             correlation_id: CorrelationId::from_uuid(Uuid::new_v4()),
             created_from_event: None,
+            max_attempts: 3,
+            max_pending_reentries: 3,
         },
     )
     .await
@@ -227,41 +229,36 @@ async fn verification_failures_requeue_with_reason_until_the_issue_cap(pool: PgP
     assert_eq!(scheduler.metrics().wakes_idle_total.get(), 0);
 }
 
-/// Defecto 2 de QA: la métrica sube por un camino real. Un job duplicado creado con la API
-/// pública del store para un evento ya atendido se arrienda sin trabajo nuevo: wake ocioso.
+/// Defecto 2 de QA: la métrica sube por un camino real. Alguien marca accionable con la API
+/// pública un issue sin eventos nuevos (salteando `issue_is_actionable`) y crea el job: el insert
+/// deriva el motivo del issue, no hay ninguno, y el lease cuenta como wake ocioso.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn job_for_an_already_handled_event_is_an_idle_wake(pool: PgPool) {
+async fn job_without_a_reason_in_the_data_is_an_idle_wake(pool: PgPool) {
     let app = app_pool(&pool, 4).await;
     let (scheduler, _clock) = manual(app.clone());
-    let issue_id = issue_from_event(&app, tenant()).await;
-    let created = scheduler.schedule_actionable().await.unwrap();
-    run_to_verifying(&scheduler).await;
-
+    let issue_id = issue_without_event(&app).await;
     let mut conn = app.acquire().await.unwrap();
-    let original = jobs::get(&mut conn, created[0]).await.unwrap().unwrap();
-    assert_eq!(
-        scheduler.verification_failed(issue_id).await.unwrap(),
-        IssueState::Queued
-    );
-    let duplicate = jobs::insert(
+    issues::apply(&mut conn, issue_id, IssueEvent::MarkActionable)
+        .await
+        .unwrap();
+    let issue = issues::get(&mut conn, issue_id).await.unwrap().unwrap();
+    let job = jobs::insert(
         &mut conn,
         &NewJob {
-            tenant_id: original.tenant_id,
+            tenant_id: issue.tenant_id,
             issue_id,
             role: ROLE.into(),
             priority: 0,
             max_attempts: 3,
             not_before: None,
             coalesce_key: None,
-            trigger: JobTrigger::Event,
-            trigger_seq: original.trigger_seq,
-            requeue_reason: None,
         },
     )
     .await
     .unwrap()
     .expect("no hay job activo: el insert pasa");
-    assert!(!duplicate.has_actionable_reason());
+    assert_eq!((job.trigger_seq, job.requeue_reason), (None, None));
+    assert!(!job.has_actionable_reason());
     drop(conn);
 
     let lease = scheduler
@@ -269,10 +266,95 @@ async fn job_for_an_already_handled_event_is_an_idle_wake(pool: PgPool) {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(lease.job_id, duplicate.id);
+    assert_eq!(lease.job_id, job.id);
     assert_eq!(scheduler.metrics().wakes_idle_total.get(), 1);
     let scrape = scheduler.metrics().render().unwrap();
     assert!(scrape.contains("wakes_idle_total 1"), "{scrape}");
+}
+
+/// Re-QA (a): eco del propio agente. Cada corrida comenta en su issue y el webhook vuelve como
+/// evento durante el lease. Antes: bucle sin fin con attempts, idle y no-progress en 0. Ahora:
+/// tras `max_pending_reentries` (3) reentradas el issue queda `blocked` con motivo, se emite
+/// `issue.blocked` y `pending_events_reentries_total` cuenta las 3.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn self_echo_events_stop_at_the_reentry_cap(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let (scheduler, _clock) = manual(app.clone());
+    let issue_id = issue_from_event(&app, tenant()).await;
+    let worker = WorkerId::new("w");
+
+    let mut runs = 0;
+    let mut last = IssueState::Queued;
+    for _ in 0..50 {
+        if scheduler.schedule_actionable().await.unwrap().is_empty() {
+            break;
+        }
+        let lease = scheduler.checkout(&worker).await.unwrap().unwrap();
+        scheduler.start_run(&lease).await.unwrap();
+        attach_new_event(&app, issue_id).await; // eco del comentario del agente
+        scheduler
+            .finish(&lease, JobOutcome::Completed)
+            .await
+            .unwrap();
+        runs += 1;
+        last = scheduler.verification_passed(issue_id).await.unwrap();
+        if last == IssueState::Blocked {
+            break;
+        }
+    }
+
+    assert_eq!(last, IssueState::Blocked);
+    assert_eq!(runs, 4, "corrida inicial + 3 reentradas");
+    let mut conn = app.acquire().await.unwrap();
+    let issue = issues::get(&mut conn, issue_id).await.unwrap().unwrap();
+    assert_eq!(issue.block_reason, Some(BlockReason::PendingEventsLimit));
+    let blocked: Vec<_> = events::read_after(&mut conn, 0, 1_000)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.event.kind.as_str() == "issue.blocked")
+        .collect();
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].event.payload["reason"], "pending_events_limit");
+    assert_eq!(blocked[0].event.correlation_id, issue.correlation_id);
+    assert_eq!(scheduler.metrics().pending_events_reentries_total.get(), 3);
+    let scrape = scheduler.metrics().render().unwrap();
+    assert!(
+        scrape.contains("pending_events_reentries_total 3"),
+        "{scrape}"
+    );
+    drop(conn);
+    assert!(scheduler.schedule_actionable().await.unwrap().is_empty());
+}
+
+/// Un evento que llega fuera de una corrida (externo) reinicia el contador de reentradas.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn external_event_outside_a_run_resets_reentries(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let (scheduler, _clock) = manual(app.clone());
+    let issue_id = issue_from_event(&app, tenant()).await;
+    scheduler.schedule_actionable().await.unwrap();
+    let worker = WorkerId::new("w");
+    let lease = scheduler.checkout(&worker).await.unwrap().unwrap();
+    scheduler.start_run(&lease).await.unwrap();
+    attach_new_event(&app, issue_id).await;
+    scheduler
+        .finish(&lease, JobOutcome::Completed)
+        .await
+        .unwrap();
+    assert_eq!(
+        scheduler.verification_passed(issue_id).await.unwrap(),
+        IssueState::Queued
+    );
+    let mut conn = app.acquire().await.unwrap();
+    let before = issues::get(&mut conn, issue_id).await.unwrap().unwrap();
+    assert_eq!(before.pending_reentries, 1);
+    drop(conn);
+
+    attach_new_event(&app, issue_id).await; // issue en `queued`: evento externo
+    let mut conn = app.acquire().await.unwrap();
+    let after = issues::get(&mut conn, issue_id).await.unwrap().unwrap();
+    assert_eq!(after.pending_reentries, 0);
 }
 
 /// Defecto 6 de QA: un evento que llega durante el lease no se pierde si la corrida pasa la

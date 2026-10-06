@@ -223,6 +223,7 @@ stateDiagram-v2
   verifying --> done: verificadores ok
   verifying --> queued: falla recuperable o eventos nuevos durante la corrida
   verifying --> failed: intentos agotados
+  verifying --> blocked: reentradas por eventos pendientes agotadas
   queued --> paused: breaker o presupuesto
   paused --> queued: reset
   blocked --> queued: humano reabre
@@ -265,7 +266,7 @@ Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fas
 | Tabla | Campos clave |
 |---|---|
 | `events` | id, tenant_id, seq (global, sin huecos: lo asigna `append_event()` bajo el lock de `event_seq`), source, kind, dedupe_key (único por tenant), subject jsonb, payload jsonb, raw_ref, correlation_id, occurred_at, received_at. Append-only: la aplicación entra como el usuario LOGIN `agentkernel_app`, sin INSERT, UPDATE, DELETE ni TRUNCATE sobre `events` ni UPDATE sobre `event_seq`; escribe solo con `append_event()` (SECURITY DEFINER, `search_path` fijo). Un trigger impide UPDATE/DELETE/TRUNCATE también al dueño |
-| `issues` | id, tenant_id, objective_id, title, body, state, priority, risk_class, fingerprint, role, attempts, created_from_event, correlation_id, last_event_seq, handled_seq (E2-S5: hay evento nuevo si `last_event_seq > handled_seq`), requeue_reason (motivo de la última vuelta a `queued`; se consume al crear el job) |
+| `issues` | id, tenant_id, objective_id, title, body, state, priority, risk_class, fingerprint, role, attempts, created_from_event, correlation_id, last_event_seq, handled_seq (E2-S5: hay evento nuevo si `last_event_seq > handled_seq`), requeue_reason (motivo de la última vuelta a `queued`; se consume al crear el job), max_attempts, pending_reentries, max_pending_reentries (topes que impone el repositorio), block_reason (si y solo si `blocked`) |
 | `objectives` | id, tenant_id, title, description, owner_role, status, deadline |
 | `key_results` | id, objective_id, metric, target, current, source (verifier / prometheus / forge), updated_at |
 | `jobs` | id, tenant_id, issue_id, role, state, priority, lease_until, worker_id, attempts, max_attempts, not_before, coalesce_key, trigger (`event` \| `requeued`), trigger_seq, requeue_reason, handled_seq_before. A lo sumo un job activo (`queued` o `leased`) por issue (índice único parcial) |
@@ -448,7 +449,7 @@ Un contenedor por corrida desde la imagen base (`infra/sandbox/`), con límites 
 
 - `tracing` + OpenTelemetry con `correlation_id` de punta a punta: evento → job → run → asientos → aprobación. Todo vive en `ak-telemetry` (ADR-0017): logs JSON a stdout, OTLP/HTTP solo si `OTEL_EXPORTER_OTLP_ENDPOINT` está definido, header `x-correlation-id` (se acepta o se genera un UUIDv7 y se devuelve). Cada span de etapa (`ingress`, `rules`, `scheduler`, …) lleva el campo `correlation_id`.
 - Los secretos se registran solo envueltos en `ak_telemetry::Secret`, que imprime `[REDACTED]` en logs y atributos de trazas (invariante 5).
-- Métricas Prometheus en `GET /metrics` de `ak-server`, registradas desde el arranque: `weighted_tokens_per_delivered_issue`, `cache_hit_ratio{role}`, `wakes_idle_total` (debe ser 0), `rtk_bytes_saved_total`, `approvals_pending_age_seconds`, `crystallization_rate`, `breaker_trips_total`, `runs_without_progress{role}`. Las familias con `role` arrancan con la serie `role="none"`.
+- Métricas Prometheus en `GET /metrics` de `ak-server`, registradas desde el arranque: `weighted_tokens_per_delivered_issue`, `cache_hit_ratio{role}`, `wakes_idle_total` (debe ser 0), `rtk_bytes_saved_total`, `approvals_pending_age_seconds`, `crystallization_rate`, `breaker_trips_total`, `runs_without_progress{role}`, `pending_events_reentries_total`. Las familias con `role` arrancan con la serie `role="none"`.
 - Trazas completas en object store con retención y redacción.
 
 ## 13. Estrategia de pruebas

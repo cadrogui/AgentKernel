@@ -25,7 +25,6 @@ pub use sqlx::{PgConnection, PgPool};
 /// `events`; escribe el log solo con `append_event` (SECURITY DEFINER). Las migraciones corren
 /// con el dueño (`DATABASE_URL`); la aplicación, con su propia URL (`AK_APP_DATABASE_URL`).
 pub const APP_USER: &str = "agentkernel_app";
-const DEV_APP_PASSWORD: &str = "agentkernel_app";
 
 pub static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
 
@@ -127,13 +126,9 @@ pub async fn connect_with(
 
 /// Opciones para entrar como la aplicación a la misma base que `owner` (tests: cada
 /// `#[sqlx::test]` crea su base con el dueño). Servidor y credenciales salen de
-/// `AK_APP_DATABASE_URL` si está definida; si no, [`APP_USER`] con la contraseña de desarrollo
-/// sobre el servidor de `owner`.
+/// `AK_APP_DATABASE_URL` (obligatoria; `just` la exporta): ninguna contraseña vive en el código.
 pub fn app_options_for(owner: &PgConnectOptions) -> Result<PgConnectOptions, StoreError> {
-    let app = match std::env::var("AK_APP_DATABASE_URL") {
-        Ok(url) if !url.is_empty() => url.parse::<PgConnectOptions>()?,
-        _ => owner.clone().username(APP_USER).password(DEV_APP_PASSWORD),
-    };
+    let app = DbConfig::app_from_env()?.url.parse::<PgConnectOptions>()?;
     Ok(match owner.get_database() {
         Some(database) => app.database(database),
         None => app,

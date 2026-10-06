@@ -13,7 +13,7 @@ use ak_domain::{
     CanonicalEvent, DedupeKey, EventId, EventKind, EventSource, IssueEvent, IssueId, IssueState,
     JobEvent, JobId, JobState, RawRef, RunEvent, RunId, Subject, TenantId,
 };
-use ak_store::jobs::{JobRecord, JobTrigger, NewJob};
+use ak_store::jobs::{JobRecord, NewJob};
 use ak_store::runs::{NewRun, RunEnd, RunOutcome};
 use ak_store::{PgConnection, PgPool, StoreError, events, issues, jobs, runs};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -76,10 +76,6 @@ pub struct SchedulerConfig {
     /// Leases vencidos tolerados por job, por rol; el resto usa `default_max_attempts`.
     pub max_attempts_by_role: BTreeMap<String, u32>,
     pub default_max_attempts: u32,
-    /// Corridas verificadas fallidas toleradas por issue (`issues.attempts`), por rol; al
-    /// llegar al tope el issue pasa a `failed`.
-    pub max_issue_attempts_by_role: BTreeMap<String, u32>,
-    pub default_max_issue_attempts: u32,
     /// Tope de issues o jobs por pasada de `schedule_actionable` y `reap_expired`.
     pub batch_size: i64,
 }
@@ -90,8 +86,6 @@ impl SchedulerConfig {
             lease,
             max_attempts_by_role: BTreeMap::new(),
             default_max_attempts: 3,
-            max_issue_attempts_by_role: BTreeMap::new(),
-            default_max_issue_attempts: 3,
             batch_size: 100,
         }
     }
@@ -101,13 +95,6 @@ impl SchedulerConfig {
             .get(role)
             .copied()
             .unwrap_or(self.default_max_attempts)
-    }
-
-    pub fn max_issue_attempts(&self, role: &str) -> u32 {
-        self.max_issue_attempts_by_role
-            .get(role)
-            .copied()
-            .unwrap_or(self.default_max_issue_attempts)
     }
 }
 
@@ -232,26 +219,22 @@ impl Scheduler {
         let mut tx = self.pool.begin().await?;
         let mut created = Vec::new();
         for issue in issues::lock_actionable(&mut tx, self.config.batch_size).await? {
-            let new_event = issue.last_event_seq > issue.handled_seq;
-            let trigger = match (issue.state, issue.requeue_reason) {
-                (IssueState::Open, _) | (IssueState::Queued, None) => JobTrigger::Event,
-                (IssueState::Queued, Some(_)) => JobTrigger::Requeued,
-                (
-                    IssueState::Leased
-                    | IssueState::Verifying
-                    | IssueState::WaitingApproval
-                    | IssueState::Blocked
-                    | IssueState::Paused
-                    | IssueState::Done
-                    | IssueState::Failed,
-                    _,
-                ) => {
+            match issue.state {
+                IssueState::Open | IssueState::Queued => {}
+                IssueState::Leased
+                | IssueState::Verifying
+                | IssueState::WaitingApproval
+                | IssueState::Blocked
+                | IssueState::Paused
+                | IssueState::Done
+                | IssueState::Failed => {
                     return Err(SchedulerError::NotSchedulable {
                         issue_id: issue.id,
                         state: issue.state,
                     });
                 }
-            };
+            }
+            // El motivo del job (evento nuevo o reencolado) lo deriva el insert del issue.
             let inserted = jobs::insert(
                 &mut tx,
                 &NewJob {
@@ -262,9 +245,6 @@ impl Scheduler {
                     priority: issue.priority,
                     not_before: None,
                     coalesce_key: None,
-                    trigger,
-                    trigger_seq: new_event.then_some(issue.last_event_seq),
-                    requeue_reason: issue.requeue_reason,
                 },
             )
             .await?;
@@ -282,7 +262,9 @@ impl Scheduler {
     }
 
     /// Los verificadores aprobaron la corrida. Si llegaron eventos durante ella, el issue no se
-    /// cierra: vuelve a `queued` para atenderlos (`PendingEvents`).
+    /// cierra: vuelve a `queued` para atenderlos (`PendingEvents`). El store corta el bucle: al
+    /// pasar `max_pending_reentries` el issue queda `blocked` (motivo `pending_events_limit`) y se
+    /// emite `issue.blocked`.
     pub async fn verification_passed(
         &self,
         issue_id: IssueId,
@@ -296,27 +278,20 @@ impl Scheduler {
         };
         let state = issues::apply(&mut tx, issue_id, event).await?;
         tx.commit().await?;
+        if event == IssueEvent::PendingEvents && state == IssueState::Queued {
+            self.metrics.pending_events_reentries_total.inc();
+        }
         Ok(state)
     }
 
-    /// Los verificadores rechazaron la corrida: cuenta un intento del issue. Con intentos
-    /// disponibles vuelve a `queued` (motivo `recoverable_failure`); al llegar al tope del rol,
-    /// `failed`. Así un bucle verifying → queued sin eventos nuevos tiene fin.
+    /// Los verificadores rechazaron la corrida: cuenta un intento del issue. El tope
+    /// (`issues.max_attempts`) lo impone `issues::apply`: al llegar, el issue pasa a `failed`.
     pub async fn verification_failed(
         &self,
         issue_id: IssueId,
     ) -> Result<IssueState, SchedulerError> {
-        let mut tx = self.pool.begin().await?;
-        let issue = issues::get_for_update(&mut tx, issue_id).await?;
-        let used = u32::try_from(issue.attempts).unwrap_or(u32::MAX);
-        let event = if used.saturating_add(1) >= self.config.max_issue_attempts(&issue.role) {
-            IssueEvent::AttemptsExhausted
-        } else {
-            IssueEvent::RecoverableFailure
-        };
-        let state = issues::apply(&mut tx, issue_id, event).await?;
-        tx.commit().await?;
-        Ok(state)
+        let mut conn = self.pool.acquire().await?;
+        Ok(issues::apply(&mut conn, issue_id, IssueEvent::RecoverableFailure).await?)
     }
 
     /// Toma el próximo job listo, lo arrienda a `worker` por `ttl` y abre su corrida.

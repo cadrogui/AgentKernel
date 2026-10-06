@@ -5,7 +5,7 @@ use ak_domain::{IssueId, IssueState, Job, JobEvent, JobId, JobState, StateMachin
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Row};
 
-use crate::issues::RequeueReason;
+use crate::issues::{BlockReason, RequeueReason};
 use crate::{StoreError, codec, issues};
 
 /// Motivo por el que existe el job (E2-S5).
@@ -18,13 +18,6 @@ pub enum JobTrigger {
 }
 
 impl JobTrigger {
-    const fn as_db(self) -> &'static str {
-        match self {
-            Self::Event => "event",
-            Self::Requeued => "requeued",
-        }
-    }
-
     fn parse(value: &str) -> Result<Self, StoreError> {
         match value {
             "event" => Ok(Self::Event),
@@ -46,9 +39,6 @@ pub struct NewJob {
     pub max_attempts: u32,
     pub not_before: Option<DateTime<Utc>>,
     pub coalesce_key: Option<String>,
-    pub trigger: JobTrigger,
-    pub trigger_seq: Option<i64>,
-    pub requeue_reason: Option<RequeueReason>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,8 +85,10 @@ pub struct JobTransition {
     pub issue: IssueState,
 }
 
-/// Inserta el job. Devuelve `None` si el issue ya tiene un job activo (`queued` o `leased`):
-/// el índice único `jobs_one_active_per_issue` es la barrera contra duplicados, no el llamador.
+/// Inserta el job. El motivo (`trigger`, `trigger_seq`, `requeue_reason`, `handled_seq_before`)
+/// lo deriva el SQL del issue en ese momento, no quien llama. Devuelve `None` si el issue ya
+/// tiene un job activo (`queued` o `leased`): el índice único `jobs_one_active_per_issue` es la
+/// barrera contra duplicados.
 pub async fn insert(
     conn: &mut PgConnection,
     job: &NewJob,
@@ -104,8 +96,10 @@ pub async fn insert(
     let row = sqlx::query(&format!(
         "INSERT INTO jobs AS j (tenant_id, issue_id, role, priority, max_attempts, not_before,
             coalesce_key, trigger, trigger_seq, requeue_reason, handled_seq_before)
-         SELECT $1, $2, $3, $4, $5, $6, $7, $8::job_trigger, $9, $10::requeue_reason,
-            i.handled_seq
+         SELECT $1, $2, $3, $4, $5, $6, $7,
+            CASE WHEN i.requeue_reason IS NULL THEN 'event' ELSE 'requeued' END::job_trigger,
+            CASE WHEN i.last_event_seq > i.handled_seq THEN i.last_event_seq END,
+            i.requeue_reason, i.handled_seq
          FROM issues i WHERE i.id = $2
          ON CONFLICT (issue_id) WHERE state IN ('queued', 'leased') DO NOTHING
          RETURNING {COLUMNS}"
@@ -117,9 +111,6 @@ pub async fn insert(
     .bind(to_db_count(job.max_attempts)?)
     .bind(job.not_before)
     .bind(&job.coalesce_key)
-    .bind(job.trigger.as_db())
-    .bind(job.trigger_seq)
-    .bind(job.requeue_reason.map(RequeueReason::as_db))
     .fetch_optional(conn)
     .await?;
     row.as_ref().map(decode).transpose()
@@ -290,7 +281,17 @@ async fn transition(
     .bind(lease_until)
     .execute(&mut *conn)
     .await?;
-    issues::set_state(conn, issue_id, issue).await?;
+    let block_reason = match event {
+        JobEvent::Cancel => Some(BlockReason::HumanCancel),
+        JobEvent::ExhaustLease => Some(BlockReason::LeaseExhausted),
+        JobEvent::Lease
+        | JobEvent::Complete
+        | JobEvent::CompleteAwaitingApproval
+        | JobEvent::Fail
+        | JobEvent::ExpireLease
+        | JobEvent::AbortBudget => None,
+    };
+    issues::set_state(conn, issue_id, issue, block_reason).await?;
 
     Ok(JobTransition {
         job: job.state(),

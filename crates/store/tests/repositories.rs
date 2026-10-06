@@ -5,8 +5,9 @@ use ak_domain::{
     CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, IssueEvent,
     IssueState, JobEvent, JobState, RawRef, RiskClass, RunEvent, RunState, Subject, TenantId,
 };
+use ak_store::issues::BlockReason;
 use ak_store::issues::{self, NewIssue, RequeueReason};
-use ak_store::jobs::{self, JobTrigger, NewJob};
+use ak_store::jobs::{self, NewJob};
 use ak_store::runs::{self, NewRun, RunEnd, RunOutcome};
 use ak_store::{PgConnection, PgPool, StoreError, events};
 use chrono::{DateTime, Utc};
@@ -43,6 +44,8 @@ async fn new_issue(conn: &mut PgConnection, tenant: TenantId) -> issues::IssueRe
             role: "coder".into(),
             correlation_id: event.correlation_id,
             created_from_event: Some(appended.id()),
+            max_attempts: 3,
+            max_pending_reentries: 3,
         },
     )
     .await
@@ -58,9 +61,6 @@ fn new_job(issue: &issues::IssueRecord) -> NewJob {
         max_attempts: 3,
         not_before: None,
         coalesce_key: None,
-        trigger: JobTrigger::Event,
-        trigger_seq: Some(issue.last_event_seq),
-        requeue_reason: None,
     }
 }
 
@@ -345,5 +345,100 @@ async fn requeue_reason_and_attempts_are_recorded_by_transitions(pool: PgPool) {
     assert!(
         !issues::is_actionable(&mut conn, issue.id).await.unwrap(),
         "queued sin motivo ni evento nuevo no es accionable"
+    );
+}
+
+/// Re-QA (b): el tope de `issues.attempts` lo impone el repositorio. 50 vueltas de
+/// `RecoverableFailure` por la API pública terminan en `failed` al llegar a `max_attempts`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn repository_caps_attempts_for_any_caller(pool: PgPool) {
+    let mut conn = pool.acquire().await.unwrap();
+    let issue = new_issue(&mut conn, TenantId::from_uuid(Uuid::new_v4())).await;
+    issues::apply(&mut conn, issue.id, IssueEvent::MarkActionable)
+        .await
+        .unwrap();
+    let mut loops = 0;
+    for _ in 0..50 {
+        issues::apply(&mut conn, issue.id, IssueEvent::Lease)
+            .await
+            .unwrap();
+        issues::apply(&mut conn, issue.id, IssueEvent::RunFinished)
+            .await
+            .unwrap();
+        loops += 1;
+        let state = issues::apply(&mut conn, issue.id, IssueEvent::RecoverableFailure)
+            .await
+            .unwrap();
+        if state == IssueState::Failed {
+            break;
+        }
+        assert_eq!(state, IssueState::Queued);
+    }
+    let stored = issues::get(&mut conn, issue.id).await.unwrap().unwrap();
+    assert_eq!(loops, 3);
+    assert_eq!((stored.state, stored.attempts), (IssueState::Failed, 3));
+
+    // Red de la base: ni un UPDATE directo pasa el tope.
+    let err = sqlx::query("UPDATE issues SET attempts = max_attempts + 1 WHERE id = $1")
+        .bind(issue.id.as_uuid())
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+    let code = err.as_database_error().and_then(|e| e.code());
+    assert_eq!(code.as_deref(), Some("23514"), "{err}");
+}
+
+/// Re-QA (a), capa del store: `PendingEvents` pasado el tope se aplica como
+/// `PendingEventsExhausted`: `blocked` con motivo explícito y un evento `issue.blocked`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn repository_caps_pending_event_reentries(pool: PgPool) {
+    let mut conn = pool.acquire().await.unwrap();
+    let issue = new_issue(&mut conn, TenantId::from_uuid(Uuid::new_v4())).await;
+    issues::apply(&mut conn, issue.id, IssueEvent::MarkActionable)
+        .await
+        .unwrap();
+    let mut states = Vec::new();
+    for _ in 0..10 {
+        issues::apply(&mut conn, issue.id, IssueEvent::Lease)
+            .await
+            .unwrap();
+        issues::apply(&mut conn, issue.id, IssueEvent::RunFinished)
+            .await
+            .unwrap();
+        let state = issues::apply(&mut conn, issue.id, IssueEvent::PendingEvents)
+            .await
+            .unwrap();
+        states.push(state);
+        if state == IssueState::Blocked {
+            break;
+        }
+    }
+    assert_eq!(
+        states,
+        [
+            IssueState::Queued,
+            IssueState::Queued,
+            IssueState::Queued,
+            IssueState::Blocked
+        ]
+    );
+    let stored = issues::get(&mut conn, issue.id).await.unwrap().unwrap();
+    assert_eq!(stored.block_reason, Some(BlockReason::PendingEventsLimit));
+    assert_eq!(stored.pending_reentries, 3);
+    let blocked: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE kind = 'issue.blocked'")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(blocked, 1);
+
+    // Un humano reabre: el contador y el motivo se reinician.
+    issues::apply(&mut conn, issue.id, IssueEvent::Reopen)
+        .await
+        .unwrap();
+    let reopened = issues::get(&mut conn, issue.id).await.unwrap().unwrap();
+    assert_eq!(
+        (reopened.pending_reentries, reopened.block_reason),
+        (0, None)
     );
 }
