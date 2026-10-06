@@ -141,6 +141,65 @@ pub async fn count_started_since(
     )
 }
 
+/// Corrida que puede necesitar recuperación (ADR-0018): abierta, o reciente y sin asiento.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryCandidate {
+    pub run_id: RunId,
+    pub tenant_id: TenantId,
+    pub job_id: JobId,
+    pub issue_id: IssueId,
+    pub role: String,
+    pub ended: bool,
+    pub has_ledger: bool,
+    /// El job sigue `leased` (para una corrida abierta, el lease es el de esta corrida).
+    pub job_leased: bool,
+    pub job_worker_id: Option<String>,
+    pub lease_until: Option<DateTime<Utc>>,
+    /// `lease_until` ya pasó según el reloj de la base.
+    pub lease_expired: bool,
+}
+
+/// Corridas abiertas y corridas de la última semana sin ningún asiento, de la más vieja a la
+/// más nueva. Insumo de la recuperación del worker (spool, huérfanos).
+pub async fn recovery_candidates(
+    conn: &mut PgConnection,
+    limit: i64,
+) -> Result<Vec<RecoveryCandidate>, StoreError> {
+    let rows = sqlx::query(
+        "SELECT r.id, r.tenant_id, r.job_id, r.issue_id, r.role,
+            r.ended_at IS NOT NULL AS ended,
+            EXISTS (SELECT 1 FROM ledger_entries l WHERE l.run_id = r.id) AS has_ledger,
+            j.state = 'leased' AS job_leased, j.worker_id, j.lease_until,
+            COALESCE(j.lease_until < now(), false) AS lease_expired
+         FROM runs r JOIN jobs j ON j.id = r.job_id
+         WHERE r.ended_at IS NULL
+            OR (r.started_at > now() - interval '7 days'
+                AND NOT EXISTS (SELECT 1 FROM ledger_entries l WHERE l.run_id = r.id))
+         ORDER BY r.started_at, r.id
+         LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(RecoveryCandidate {
+                run_id: RunId::from_uuid(row.try_get("id")?),
+                tenant_id: TenantId::from_uuid(row.try_get("tenant_id")?),
+                job_id: JobId::from_uuid(row.try_get("job_id")?),
+                issue_id: IssueId::from_uuid(row.try_get("issue_id")?),
+                role: row.try_get("role")?,
+                ended: row.try_get("ended")?,
+                has_ledger: row.try_get("has_ledger")?,
+                job_leased: row.try_get("job_leased")?,
+                job_worker_id: row.try_get("worker_id")?,
+                lease_until: row.try_get("lease_until")?,
+                lease_expired: row.try_get("lease_expired")?,
+            })
+        })
+        .collect()
+}
+
 /// Transición no terminal (`start`, `await_tool`, `tool_returned`). Las terminales van por `end`.
 pub async fn apply(
     conn: &mut PgConnection,

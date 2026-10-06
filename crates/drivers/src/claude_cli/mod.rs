@@ -25,6 +25,18 @@ use stream::StreamParser;
 
 pub(crate) use stream::limit_reset_epoch;
 
+/// Uso reconstruido desde un `stream.jsonl` del spool (recuperación tras una caída del
+/// worker). Mismo parser que la corrida en vivo: dedupe por `message.id` incluido.
+pub fn usage_from_stream(text: &str, redactor: &SandboxEnv) -> RunUsage {
+    let mut parser = StreamParser::new(redactor.clone());
+    for (i, line) in text.lines().enumerate() {
+        if !line.trim().is_empty() {
+            parser.feed(i + 1, line);
+        }
+    }
+    parser.finish(None, String::new()).usage
+}
+
 const STDERR_TAIL_BYTES: usize = 2048;
 /// Lo que se retiene de stderr mientras corre: más que la cola final para poder redactar
 /// antes de recortar.
@@ -170,6 +182,16 @@ impl ClaudeCodeCli {
             }
         };
         let group = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
+        let spool = request.spool_dir.as_deref().and_then(|dir| {
+            // Sin spool la corrida sigue: es una red para recuperar, no una condición.
+            let _ = std::fs::write(dir.join("pgid"), format!("{}\n", child.id()));
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("stream.jsonl"))
+                .ok()
+        });
+        let spool_redactor = redactor.clone();
         let kill_group = || {
             if let Some(pgid) = group {
                 // ESRCH: el grupo ya no existe; no hay nada que matar.
@@ -211,8 +233,14 @@ impl ClaudeCodeCli {
         let parser_sink = Arc::clone(&parser);
         let stdout_reader = thread::spawn(move || {
             let Some(stdout) = stdout else { return };
+            let mut spool = spool;
             for (i, line) in BufReader::new(stdout).split(b'\n').enumerate() {
                 let Ok(bytes) = line else { break };
+                if let Some(file) = spool.as_mut() {
+                    // Línea completa redactada antes de escribir (L-062, invariante 5).
+                    let text = spool_redactor.redact(&String::from_utf8_lossy(&bytes));
+                    let _ = writeln!(file, "{text}").and_then(|()| file.flush());
+                }
                 parser_sink
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())

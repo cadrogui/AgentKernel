@@ -322,7 +322,7 @@ trait ExecutionPort {
 }
 ```
 
-`RunRequest` lleva el tope de tiempo y una `CancelFlag`: si el worker pierde el lease, la activa y el arnés mata el grupo de procesos; la corrida termina `Failed(Cancelled)` con el uso medido (ADR-0018).
+`RunRequest` lleva el tope de tiempo, un `spool_dir` opcional (el arnés deja `pgid` y `stream.jsonl` redactado; `ak_drivers::usage_from_stream` reconstruye el uso) y una `CancelFlag`: si el worker pierde el lease, la activa y el arnés mata el grupo de procesos; la corrida termina `Failed(Cancelled)` con el uso medido (ADR-0018).
 
 Bridge: `Harness { ClaudeCodeCli, OwnLoop }` × `ProviderAdapter { Subscription, AnthropicApi, Bedrock, Vertex, Foundry, OpenAICompat, Local }`. La fábrica rechaza combinaciones inválidas (suscripción solo con la CLI y solo para el tenant interno).
 
@@ -354,14 +354,18 @@ Máximo 4.000 tokens; se construye en menos de 10 segundos.
 
 ```text
 vuelta: reap_expired → schedule_actionable → [tope diario] → checkout_for_roles(roles cargados − pausados)
-corrida: start_run → cwd AK_WORKSPACES_DIR/<run_id> (vacío) → heartbeat ttl/3 ∥ Profile::run (spawn_blocking, timeout del rol)
-         → ledger_drafts → price → append (siempre) → [Pause → role.paused] → finish(JobOutcome) → verificar
+corrida: start_run → cwd AK_WORKSPACES_DIR/<run_id> (.home aislado, .ak spool) → heartbeat ttl/3 ∥ Profile::run
+         (spawn_blocking, timeout del rol; el arnés escribe .ak/pgid y .ak/stream.jsonl)
+         → ledger_drafts → .ak/usage.json → append_run_once con reintentos (siempre) → [Pause → role.paused]
+         → finish(JobOutcome) → verificar
+recuperación (cada vuelta y al arrancar): corridas abiertas o sin asiento → matar pgid si murió su worker
+         → asentar desde usage.json o stream.jsonl (idempotente) → al arrancar, cerrar las propias como InfraFailure
 JobOutcome: Completed|MaxTurns → Completed · Timeout|Cancelled|Spawn|NotLoggedIn|UsageLimit|RateLimited → InfraFailure
             · Api|Execution|CorruptOutput|MissingResult → Failed
 verificador: corrida fallida → falla · comando (issue > rol): sh -c en el cwd, exit 0 = pass · sin comando: solo Completed pasa
 ```
 
-Heartbeat `Lost` aborta la corrida y no cierra el job. El comando del issue viaja en `payload.verify_cmd` del evento de origen `issue.requested`. Salvaguardas: `AK_CLAUDE_BIN` obligatorio y `AK_MAX_RUNS_PER_DAY` (por defecto 5; evento `worker.daily_cap_reached`). Las pasadas del scheduler dentro del worker son provisionales hasta que `ak-server` tenga su loop.
+Heartbeat `Lost` aborta la corrida y no cierra el job. El comando del issue viaja en `payload.verify_cmd` del evento de origen `issue.requested`. Salvaguardas: `AK_CLAUDE_BIN` obligatorio y absoluto, y `AK_MAX_RUNS_PER_DAY` (por defecto 5, máximo 1000; contado bajo advisory lock en la transacción del checkout; evento `worker.daily_cap_reached`). El `verify_cmd` solo se acepta de eventos internos. Las pasadas del scheduler dentro del worker son provisionales hasta que `ak-server` tenga su loop.
 
 ## 9. Políticas de tokens
 

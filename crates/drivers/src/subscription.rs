@@ -43,7 +43,10 @@ fn is_blocked(name: &str) -> bool {
     BLOCKED_PREFIXES.iter().any(|p| name.starts_with(p)) || BLOCKED_NAMES.contains(&name)
 }
 
-const SUBSCRIPTION_AUTH_METHOD: &str = "claude.ai";
+/// Métodos de login que son la suscripción: el login interactivo (`claude.ai`) y el token de
+/// `claude setup-token` en `CLAUDE_CODE_OAUTH_TOKEN` (`oauth_token`, verificado por QA con
+/// `auth status --json` real).
+const SUBSCRIPTION_AUTH_METHODS: [&str; 2] = ["claude.ai", "oauth_token"];
 
 /// Salida de `claude auth status --json` (2.1.285). Solo los campos que se usan: el resto
 /// (email, organización) no se lee para que no termine en logs.
@@ -173,7 +176,7 @@ impl ProviderAdapter for SubscriptionAdapter {
             });
         }
         match status.auth_method.as_deref() {
-            Some(SUBSCRIPTION_AUTH_METHOD) => Ok(()),
+            Some(method) if SUBSCRIPTION_AUTH_METHODS.contains(&method) => Ok(()),
             other => Err(HealthError::NotSubscription {
                 profile: profile.to_owned(),
                 auth_method: other.unwrap_or("desconocido").to_owned(),

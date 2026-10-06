@@ -1,8 +1,8 @@
 use ak_domain::{CacheTtl, RunId, TenantId, Usage};
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
 use sqlx::Row;
 use sqlx::postgres::PgRow;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::LedgerError;
@@ -33,40 +33,80 @@ impl LedgerRepository {
     }
 
     pub async fn append(&self, entry: &PricedEntry) -> Result<LedgerEntry, LedgerError> {
-        let d = entry.draft();
-        let sql = format!(
-            "INSERT INTO ledger_entries (tenant_id, run_id, role, profile, provider, model, \
+        let mut conn = self.pool.acquire().await?;
+        insert(&mut conn, entry).await
+    }
+
+    /// Asienta todos los borradores de una corrida **una sola vez** (ADR-0018): bajo un lock
+    /// por corrida, si la corrida ya tiene asientos no inserta nada y devuelve `None`. Como
+    /// los borradores de una corrida entran juntos en la transacción, "alguno" equivale a
+    /// "todos". Lo usan el worker y la recuperación desde el spool, que pueden competir.
+    pub async fn append_run_once(
+        &self,
+        run_id: RunId,
+        entries: &[PricedEntry],
+    ) -> Result<Option<Vec<LedgerEntry>>, LedgerError> {
+        if entries.iter().any(|e| e.draft().run_id != run_id) {
+            return Err(LedgerError::OutOfRange("asiento de otra corrida"));
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 7))")
+            .bind(run_id.as_uuid())
+            .execute(&mut *tx)
+            .await?;
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM ledger_entries WHERE run_id = $1)")
+                .bind(run_id.as_uuid())
+                .fetch_one(&mut *tx)
+                .await?;
+        if exists {
+            return Ok(None);
+        }
+        let mut stored = Vec::with_capacity(entries.len());
+        for entry in entries {
+            stored.push(insert(&mut tx, entry).await?);
+        }
+        tx.commit().await?;
+        Ok(Some(stored))
+    }
+}
+
+async fn insert(conn: &mut PgConnection, entry: &PricedEntry) -> Result<LedgerEntry, LedgerError> {
+    let d = entry.draft();
+    let sql = format!(
+        "INSERT INTO ledger_entries (tenant_id, run_id, role, profile, provider, model, \
              input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens, \
              weighted_tokens, cost_micros, unpriced, price_version) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
              RETURNING {COLUMNS}"
-        );
-        let row = sqlx::query(&sql)
-            .bind(d.tenant_id.as_uuid())
-            .bind(d.run_id.as_uuid())
-            .bind(&d.role)
-            .bind(&d.profile)
-            .bind(&d.provider)
-            .bind(&d.model)
-            .bind(to_i64(d.usage.input_tokens, "input_tokens")?)
-            .bind(to_i64(d.usage.cache_write_tokens, "cache_write_tokens")?)
-            .bind(ttl_to_sql(d.usage.cache_write_ttl))
-            .bind(to_i64(d.usage.cache_read_tokens, "cache_read_tokens")?)
-            .bind(to_i64(d.usage.output_tokens, "output_tokens")?)
-            .bind(to_i64(entry.weighted_tokens(), "weighted_tokens")?)
-            .bind(
-                entry
-                    .cost_micros()
-                    .map(|c| to_i64(c, "cost_micros"))
-                    .transpose()?,
-            )
-            .bind(entry.unpriced())
-            .bind(entry.price_version().as_str())
-            .fetch_one(&self.pool)
-            .await?;
-        from_row(&row)
-    }
+    );
+    let row = sqlx::query(&sql)
+        .bind(d.tenant_id.as_uuid())
+        .bind(d.run_id.as_uuid())
+        .bind(&d.role)
+        .bind(&d.profile)
+        .bind(&d.provider)
+        .bind(&d.model)
+        .bind(to_i64(d.usage.input_tokens, "input_tokens")?)
+        .bind(to_i64(d.usage.cache_write_tokens, "cache_write_tokens")?)
+        .bind(ttl_to_sql(d.usage.cache_write_ttl))
+        .bind(to_i64(d.usage.cache_read_tokens, "cache_read_tokens")?)
+        .bind(to_i64(d.usage.output_tokens, "output_tokens")?)
+        .bind(to_i64(entry.weighted_tokens(), "weighted_tokens")?)
+        .bind(
+            entry
+                .cost_micros()
+                .map(|c| to_i64(c, "cost_micros"))
+                .transpose()?,
+        )
+        .bind(entry.unpriced())
+        .bind(entry.price_version().as_str())
+        .fetch_one(conn)
+        .await?;
+    from_row(&row)
+}
 
+impl LedgerRepository {
     /// Totales de todos los asientos (`akctl status`).
     pub async fn totals(&self) -> Result<LedgerTotals, LedgerError> {
         let row = sqlx::query(

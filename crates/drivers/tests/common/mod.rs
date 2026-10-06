@@ -111,6 +111,7 @@ pub fn scenario(name: &str) -> Scenario {
         env,
         timeout: Duration::from_secs(30),
         cancel: CancelFlag::new(),
+        spool_dir: None,
     };
     Scenario {
         request,

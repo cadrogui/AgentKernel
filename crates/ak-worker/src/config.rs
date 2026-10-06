@@ -9,6 +9,10 @@ use ak_drivers::SandboxEnv;
 use uuid::Uuid;
 
 pub const DEFAULT_MAX_RUNS_PER_DAY: u32 = 5;
+/// Techo de `AK_MAX_RUNS_PER_DAY`: un valor mayor es casi seguro un error de tipeo.
+pub const MAX_RUNS_PER_DAY_LIMIT: u32 = 1000;
+const DEFAULT_LEDGER_RETRIES: u64 = 5;
+const DEFAULT_LEDGER_RETRY_BASE_MS: u64 = 500;
 const DEFAULT_RUN_TIMEOUT_SECS: u64 = 1800;
 const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_LEASE_TTL_SECS: u64 = 60;
@@ -16,8 +20,9 @@ const DEFAULT_LEASE_GRACE_SECS: u64 = 10;
 const DEFAULT_POLL_INTERVAL_MS: u64 = 1000;
 const DEFAULT_PRICES_FILE: &str = "policies/prices.toml";
 
-/// Variables que siempre pasan del worker al agente: la CLI guarda y busca el login en `HOME`.
-const BASE_AGENT_ENV: [&str; 2] = ["PATH", "HOME"];
+/// Variable que siempre pasa del worker al agente. `HOME` no: cada corrida tiene el suyo,
+/// vacío (`<run>/.home`), y el login llega por `CLAUDE_CODE_OAUTH_TOKEN` en `AK_AGENT_ENV`.
+const BASE_AGENT_ENV: [&str; 1] = ["PATH"];
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ConfigError {
@@ -26,6 +31,8 @@ pub enum ConfigError {
          del binario a propósito (el falso de los tests o la CLI real)"
     )]
     MissingClaudeBin,
+    #[error("AK_CLAUDE_BIN debe ser una ruta absoluta: {0:?}")]
+    RelativeClaudeBin(String),
     #[error("falta la variable de entorno {0}")]
     Missing(&'static str),
     #[error("valor inválido en {name}: {value:?}")]
@@ -52,7 +59,11 @@ pub struct WorkerConfig {
     pub lease_ttl: Duration,
     pub lease_grace: Duration,
     pub poll_interval: Duration,
-    /// Entorno del agente: `PATH`, `HOME` y las variables de `AK_AGENT_ENV`.
+    /// Reintentos del asiento antes de dejarlo en el spool, con espera `base × 2ⁿ`.
+    pub ledger_retries: u32,
+    pub ledger_retry_base: Duration,
+    /// Entorno del agente: `PATH` y las variables de `AK_AGENT_ENV` (`HOME` lo pone cada
+    /// corrida).
     pub agent_env: SandboxEnv,
     /// Nombres extra de la lista blanca del proveedor (los de `AK_AGENT_ENV`).
     pub allowed_env: Vec<String>,
@@ -69,6 +80,11 @@ impl WorkerConfig {
         let claude_bin = get("AK_CLAUDE_BIN")
             .map(PathBuf::from)
             .ok_or(ConfigError::MissingClaudeBin)?;
+        if !claude_bin.is_absolute() {
+            return Err(ConfigError::RelativeClaudeBin(
+                claude_bin.display().to_string(),
+            ));
+        }
         let roles_dir = get("AK_ROLES_DIR")
             .map(PathBuf::from)
             .ok_or(ConfigError::Missing("AK_ROLES_DIR"))?;
@@ -111,10 +127,19 @@ impl WorkerConfig {
             "AK_MAX_RUNS_PER_DAY",
             u64::from(DEFAULT_MAX_RUNS_PER_DAY),
         )?)
-        .map_err(|_| ConfigError::Invalid {
+        .ok()
+        .filter(|n| *n <= MAX_RUNS_PER_DAY_LIMIT)
+        .ok_or_else(|| ConfigError::Invalid {
             name: "AK_MAX_RUNS_PER_DAY",
             value: get("AK_MAX_RUNS_PER_DAY").unwrap_or_default(),
         })?;
+        let ledger_retries = u32::try_from(number("AK_LEDGER_RETRIES", DEFAULT_LEDGER_RETRIES)?)
+            .ok()
+            .filter(|n| *n <= 20)
+            .ok_or_else(|| ConfigError::Invalid {
+                name: "AK_LEDGER_RETRIES",
+                value: get("AK_LEDGER_RETRIES").unwrap_or_default(),
+            })?;
 
         let passthrough: Vec<String> = get("AK_AGENT_ENV")
             .map(|list| {
@@ -163,6 +188,11 @@ impl WorkerConfig {
                 "AK_POLL_INTERVAL_MS",
                 DEFAULT_POLL_INTERVAL_MS,
             )?),
+            ledger_retries,
+            ledger_retry_base: Duration::from_millis(positive(
+                "AK_LEDGER_RETRY_BASE_MS",
+                DEFAULT_LEDGER_RETRY_BASE_MS,
+            )?),
             agent_env,
             allowed_env: passthrough,
         })
@@ -192,6 +222,14 @@ mod tests {
         let vars = [("AK_ROLES_DIR", "/tmp/roles"), ("AK_PRICE_VERSION", "abc")];
         let err = WorkerConfig::from_lookup(lookup(&vars)).err().unwrap();
         assert_eq!(err, ConfigError::MissingClaudeBin);
+        // Una ruta relativa se resolvería contra el PATH o el cwd: también se rechaza.
+        let vars = [
+            ("AK_CLAUDE_BIN", "claude"),
+            ("AK_ROLES_DIR", "/tmp/roles"),
+            ("AK_PRICE_VERSION", "abc"),
+        ];
+        let err = WorkerConfig::from_lookup(lookup(&vars)).err().unwrap();
+        assert_eq!(err, ConfigError::RelativeClaudeBin("claude".into()));
         // Vacía cuenta como ausente: nada de caer al `claude` del PATH.
         let vars = [
             ("AK_CLAUDE_BIN", " "),
@@ -208,20 +246,33 @@ mod tests {
         let config = WorkerConfig::from_lookup(lookup(&MINIMAL)).unwrap();
         assert_eq!(config.max_runs_per_day, 5);
         assert_eq!(config.tenant, TenantId::INTERNAL);
+        for bad in ["muchas", "1001", "-1"] {
+            let mut vars = MINIMAL.to_vec();
+            vars.push(("AK_MAX_RUNS_PER_DAY", bad));
+            let err = WorkerConfig::from_lookup(lookup(&vars)).err().unwrap();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Invalid {
+                        name: "AK_MAX_RUNS_PER_DAY",
+                        ..
+                    }
+                ),
+                "{bad}"
+            );
+        }
         let mut vars = MINIMAL.to_vec();
-        vars.push(("AK_MAX_RUNS_PER_DAY", "muchas"));
-        let err = WorkerConfig::from_lookup(lookup(&vars)).err().unwrap();
-        assert!(matches!(
-            err,
-            ConfigError::Invalid {
-                name: "AK_MAX_RUNS_PER_DAY",
-                ..
-            }
-        ));
+        vars.push(("AK_MAX_RUNS_PER_DAY", "1000"));
+        assert_eq!(
+            WorkerConfig::from_lookup(lookup(&vars))
+                .unwrap()
+                .max_runs_per_day,
+            1000
+        );
     }
 
     #[test]
-    fn agent_env_is_path_home_and_the_declared_passthrough_only() {
+    fn agent_env_is_path_and_the_declared_passthrough_only() {
         let mut vars = MINIMAL.to_vec();
         vars.extend([
             ("PATH", "/usr/bin"),
@@ -232,7 +283,8 @@ mod tests {
         ]);
         let config = WorkerConfig::from_lookup(lookup(&vars)).unwrap();
         let keys: Vec<&str> = config.agent_env.keys().collect();
-        assert_eq!(keys, ["FAKE_CLAUDE_SCENARIO", "HOME", "PATH"]);
+        // `HOME` del usuario nunca: cada corrida pone el suyo.
+        assert_eq!(keys, ["FAKE_CLAUDE_SCENARIO", "PATH"]);
         assert_eq!(config.allowed_env, ["FAKE_CLAUDE_SCENARIO", "GH_TOKEN"]);
     }
 }

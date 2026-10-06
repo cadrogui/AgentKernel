@@ -7,10 +7,11 @@
 //! scheduler, el worker solo hará checkout.
 
 pub mod config;
+pub mod spool;
 pub mod verify;
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,20 +20,33 @@ use ak_domain::{
     RawRef, RunId, Subject, TenantId,
 };
 use ak_drivers::{
-    CancelFlag, ExecutionPort, FactoryConfig, FactoryError, FailureKind, HealthError, Profile,
-    ProfileFactory, Role, RoleDirective, RunOutcome, RunRequest, RunResult, ledger_drafts,
+    CancelFlag, ExecutionPort, FactoryConfig, FactoryError, FailureKind, HealthError,
+    LedgerContext, Profile, ProfileFactory, Role, RoleDirective, RunOutcome, RunRequest, RunResult,
+    RunUsage, SandboxEnv, ledger_drafts, usage_from_stream,
 };
-use ak_ledger::{LedgerError, LedgerRepository, PriceTable, PriceVersion, price};
+use ak_ledger::{EntryDraft, LedgerError, LedgerRepository, PriceTable, PriceVersion, price};
 use ak_scheduler::{
-    Heartbeat, JobOutcome, Lease, LeaseConfig, Metrics, Scheduler, SchedulerConfig, SchedulerError,
-    WorkerId,
+    Checkout, Heartbeat, JobOutcome, Lease, LeaseConfig, Metrics, Scheduler, SchedulerConfig,
+    SchedulerError, WorkerId,
 };
+use ak_store::runs::RecoveryCandidate;
 use ak_store::{PgPool, StoreError, events, issues, runs};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 pub use config::{ConfigError, WorkerConfig};
+pub use spool::RunPaths;
 pub use verify::Verdict;
+
+/// Cómo se invoca el driver. Seam para tests (p. ej. simular un pánico del hilo del
+/// driver); en producción es `Profile::run`.
+pub type DriverFn = fn(&Profile, &RunRequest) -> RunResult;
+
+fn run_profile(profile: &Profile, request: &RunRequest) -> RunResult {
+    profile.run(request)
+}
+
+const RECOVERY_BATCH: i64 = 100;
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerError {
@@ -66,14 +80,18 @@ pub struct RunReport {
     pub run_id: RunId,
     pub issue_id: IssueId,
     pub role: String,
-    /// `completed`, `max_turns` o el motivo de falla del driver.
+    /// `completed`, `max_turns`, `driver_panic` o el motivo de falla del driver.
     pub outcome: String,
     /// `None` si el lease se perdió antes de cerrar el job.
     pub job_outcome: Option<JobOutcome>,
     /// Estado del issue al terminar (después de verificar, si correspondía).
     pub issue_state: Option<IssueState>,
     pub verdict: Option<Verdict>,
+    /// Asientos escritos por esta corrida (0 si quedaron pendientes en el spool).
     pub ledger_entries: usize,
+    /// El ledger no aceptó el asiento después de los reintentos: queda en `.ak/usage.json`
+    /// y lo escribe la recuperación de una vuelta siguiente.
+    pub ledger_pending: bool,
     pub lease_lost: bool,
 }
 
@@ -82,6 +100,17 @@ pub struct TickReport {
     pub scheduled: usize,
     pub runs: Vec<RunReport>,
     pub daily_cap_reached: bool,
+    pub recovery: RecoveryReport,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecoveryReport {
+    /// Corridas asentadas desde el spool.
+    pub recorded: Vec<RunId>,
+    /// Corridas con un grupo de procesos vivo que se mató.
+    pub killed: Vec<RunId>,
+    /// Corridas propias abiertas que se cerraron como falla de infraestructura (arranque).
+    pub closed: Vec<RunId>,
 }
 
 pub struct Worker {
@@ -96,22 +125,32 @@ pub struct Worker {
     /// `None` si el proveedor no informó reinicio (pausa hasta reiniciar el worker).
     paused: BTreeMap<String, Option<i64>>,
     cap_logged_since: Option<DateTime<Utc>>,
+    driver: DriverFn,
+    startup_recovery: RecoveryReport,
 }
 
 impl Worker {
-    /// Carga precios y roles (`*.toml` de `roles_dir`, nunca `*.example`) y verifica el login
-    /// de cada perfil. Falla si no hay ningún rol: un worker sin roles no puede tomar nada.
+    /// Carga precios y roles (`*.toml` de `roles_dir`, nunca `*.example`), verifica el login
+    /// de cada perfil con un `HOME` aislado y recupera lo que haya dejado un worker caído:
+    /// mata grupos de procesos huérfanos, asienta desde el spool y cierra sus corridas.
     pub async fn new(
         config: WorkerConfig,
         pool: PgPool,
         metrics: Metrics,
     ) -> Result<Self, WorkerError> {
         let prices = load_prices(&config.prices_file, &config.price_version)?;
+        let probe_home = config.workspaces_dir.join(".probe-home");
+        std::fs::create_dir_all(&probe_home).map_err(|e| WorkerError::Workspace {
+            path: probe_home.display().to_string(),
+            message: e.to_string(),
+        })?;
+        let mut probe_env = config.agent_env.clone();
+        probe_env.set("HOME", probe_home.display().to_string());
         let factory = ProfileFactory::new(FactoryConfig {
             tenant: config.tenant,
             internal_tenant: TenantId::INTERNAL,
             claude_bin: config.claude_bin.clone(),
-            probe_env: config.agent_env.clone(),
+            probe_env,
             allowed_env: config.allowed_env.clone(),
         });
         let mut roles = BTreeMap::new();
@@ -135,13 +174,12 @@ impl Worker {
                 message: "no hay ningún rol (*.toml)".to_owned(),
             });
         }
-        let mut scheduler_config = SchedulerConfig::new(LeaseConfig {
+        let scheduler_config = SchedulerConfig::new(LeaseConfig {
             ttl: config.lease_ttl,
             grace: config.lease_grace,
         });
-        scheduler_config.batch_size = 100;
         let scheduler = Scheduler::new(pool.clone(), scheduler_config, metrics);
-        Ok(Self {
+        let mut worker = Self {
             worker_id: WorkerId::new(config.worker_id.clone()),
             ledger: LedgerRepository::new(pool.clone()),
             scheduler,
@@ -149,13 +187,27 @@ impl Worker {
             roles,
             paused: BTreeMap::new(),
             cap_logged_since: None,
+            driver: run_profile,
+            startup_recovery: RecoveryReport::default(),
             config,
             pool,
-        })
+        };
+        worker.startup_recovery = worker.recover(true).await?;
+        Ok(worker)
     }
 
     pub fn scheduler(&self) -> &Scheduler {
         &self.scheduler
+    }
+
+    /// Lo que recuperó el arranque (huérfanos, asientos del spool, corridas cerradas).
+    pub fn startup_recovery(&self) -> &RecoveryReport {
+        &self.startup_recovery
+    }
+
+    /// Reemplaza la invocación del driver (solo tests).
+    pub fn set_driver(&mut self, driver: DriverFn) {
+        self.driver = driver;
     }
 
     /// Roles en pausa ahora (las pausas vencidas se levantan al consultar).
@@ -166,8 +218,9 @@ impl Worker {
         self.paused.keys().cloned().collect()
     }
 
-    /// Una vuelta: reencola leases vencidos, crea jobs para issues accionables y corre los
-    /// jobs listos de los roles cargados y no pausados, hasta el tope diario.
+    /// Una vuelta: reencola leases vencidos, recupera asientos desde el spool, crea jobs para
+    /// issues accionables y corre los jobs listos de los roles cargados y no pausados, hasta
+    /// el tope diario.
     pub async fn tick(&mut self) -> Result<TickReport, WorkerError> {
         let mut report = TickReport::default();
         let reaped = self.scheduler.reap_expired().await?;
@@ -178,12 +231,9 @@ impl Worker {
                 "leases vencidos reencolados"
             );
         }
+        report.recovery = self.recover(false).await?;
         report.scheduled = self.scheduler.schedule_actionable().await?.len();
         loop {
-            if self.daily_cap_reached().await? {
-                report.daily_cap_reached = true;
-                break;
-            }
             let paused = self.paused_roles();
             let active: Vec<String> = self
                 .roles
@@ -191,16 +241,21 @@ impl Worker {
                 .filter(|name| !paused.contains(name))
                 .cloned()
                 .collect();
-            let Some(lease) = self
+            let lease = match self
                 .scheduler
-                .checkout_for_roles(&self.worker_id, &active)
+                .checkout_capped(&self.worker_id, &active, self.config.max_runs_per_day)
                 .await?
-            else {
-                break;
+            {
+                Checkout::Leased(lease) => lease,
+                Checkout::Empty => break,
+                Checkout::DailyCapReached { started, day_start } => {
+                    self.note_daily_cap(started, day_start).await?;
+                    report.daily_cap_reached = true;
+                    break;
+                }
             };
             let run = self.run_job(lease).await?;
-            // Una falla de infraestructura no se reintenta en la misma vuelta: sin esto, un
-            // tope de tiempo encadena corridas hasta agotar el lease.
+            // Una falla de infraestructura no se reintenta en la misma vuelta (L-071).
             let backoff = run.job_outcome == Some(JobOutcome::InfraFailure);
             report.runs.push(run);
             if backoff {
@@ -241,49 +296,135 @@ impl Worker {
         }
     }
 
-    async fn daily_cap_reached(&mut self) -> Result<bool, WorkerError> {
+    /// Recuperación desde el spool (ADR-0018, D1/D2 de QA). Una corrida está "muerta" si
+    /// terminó, si su lease venció, o (al arrancar) si es una corrida abierta de este mismo
+    /// worker. De una corrida muerta y abierta se mata el grupo de procesos. Toda corrida sin
+    /// asiento se asienta desde `usage.json` (final, aunque la corrida siga viva) o, si está
+    /// muerta, desde `stream.jsonl`. Al arrancar, las corridas propias abiertas se cierran
+    /// como falla de infraestructura. `append_run_once` hace que todo sea idempotente.
+    pub async fn recover(&mut self, startup: bool) -> Result<RecoveryReport, WorkerError> {
+        let mut report = RecoveryReport::default();
+        let candidates = {
+            let mut conn = self.pool.acquire().await?;
+            runs::recovery_candidates(&mut conn, RECOVERY_BATCH).await?
+        };
+        for c in candidates {
+            let paths = RunPaths::new(&self.config.workspaces_dir, c.run_id);
+            if !paths.spool.is_dir() {
+                continue;
+            }
+            let own_orphan = startup
+                && !c.ended
+                && c.job_leased
+                && c.job_worker_id.as_deref() == Some(self.worker_id.as_str());
+            let dead = c.ended || c.lease_expired || !c.job_leased || own_orphan;
+            if !c.ended && dead && spool::kill_run_group(&paths) {
+                tracing::warn!(run_id = %c.run_id, "grupo de procesos huérfano de la corrida: muerto");
+                report.killed.push(c.run_id);
+            }
+            if !c.has_ledger {
+                let drafts = match spool::read_usage(&paths) {
+                    Some(drafts) => Some(drafts),
+                    None if dead => {
+                        let usage = spool::read_stream(&paths)
+                            .map(|text| usage_from_stream(&text, &self.config.agent_env))
+                            .unwrap_or_default();
+                        Some(ledger_drafts(&self.recovery_context(&c), &usage))
+                    }
+                    None => None,
+                };
+                if let Some(drafts) = drafts {
+                    match self.append_once(c.run_id, &drafts).await {
+                        Ok(true) => {
+                            tracing::warn!(run_id = %c.run_id, "asiento recuperado desde el spool");
+                            report.recorded.push(c.run_id);
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            tracing::error!(run_id = %c.run_id, error = %err, "no se pudo asentar desde el spool; se reintenta en la próxima vuelta");
+                        }
+                    }
+                }
+            }
+            if own_orphan {
+                let lease = Lease {
+                    job_id: c.job_id,
+                    issue_id: c.issue_id,
+                    run_id: c.run_id,
+                    tenant_id: c.tenant_id,
+                    role: c.role.clone(),
+                    worker_id: self.worker_id.clone(),
+                    lease_until: c.lease_until.unwrap_or_default(),
+                    attempts: 0,
+                };
+                match self
+                    .scheduler
+                    .finish(&lease, JobOutcome::InfraFailure)
+                    .await
+                {
+                    Ok(_) => report.closed.push(c.run_id),
+                    Err(SchedulerError::LeaseLost { .. }) => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    fn recovery_context(&self, c: &RecoveryCandidate) -> LedgerContext {
+        match self.roles.get(&c.role) {
+            Some(role) => first_profile(role).ledger_context(c.tenant_id, c.run_id),
+            None => LedgerContext {
+                tenant_id: c.tenant_id,
+                run_id: c.run_id,
+                role: c.role.clone(),
+                profile: "desconocido".to_owned(),
+                provider: "desconocido".to_owned(),
+                default_model: "desconocido".to_owned(),
+                provider_cost_micros: None,
+            },
+        }
+    }
+
+    async fn note_daily_cap(
+        &mut self,
+        started: i64,
+        since: DateTime<Utc>,
+    ) -> Result<(), WorkerError> {
+        if self.cap_logged_since == Some(since) {
+            return Ok(());
+        }
+        self.cap_logged_since = Some(since);
+        tracing::warn!(
+            started,
+            max_runs_per_day = self.config.max_runs_per_day,
+            "tope diario de corridas alcanzado: el worker deja de tomar jobs hasta mañana (UTC)"
+        );
+        let day = since.format("%Y-%m-%d").to_string();
         let mut conn = self.pool.acquire().await?;
-        let since: DateTime<Utc> = sqlx::query_scalar(
-            "SELECT date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'",
+        let event = internal_event(
+            &mut conn,
+            self.config.tenant,
+            "worker.daily_cap_reached",
+            format!("worker.daily_cap_reached:{}:{day}", self.worker_id.as_str()),
+            CorrelationId::from_uuid(Uuid::now_v7()),
+            serde_json::json!({
+                "worker_id": self.worker_id.as_str(),
+                "day": day,
+                "runs_started": started,
+                "max_runs_per_day": self.config.max_runs_per_day,
+            }),
         )
-        .fetch_one(&mut *conn)
         .await?;
-        let started = runs::count_started_since(&mut conn, since).await?;
-        if started < i64::from(self.config.max_runs_per_day) {
-            return Ok(false);
-        }
-        if self.cap_logged_since != Some(since) {
-            self.cap_logged_since = Some(since);
-            tracing::warn!(
-                started,
-                max_runs_per_day = self.config.max_runs_per_day,
-                "tope diario de corridas alcanzado: el worker deja de tomar jobs hasta mañana (UTC)"
-            );
-            let day = since.format("%Y-%m-%d").to_string();
-            let event = internal_event(
-                &mut conn,
-                self.config.tenant,
-                "worker.daily_cap_reached",
-                format!("worker.daily_cap_reached:{}:{day}", self.worker_id.as_str()),
-                CorrelationId::from_uuid(Uuid::now_v7()),
-                serde_json::json!({
-                    "worker_id": self.worker_id.as_str(),
-                    "day": day,
-                    "runs_started": started,
-                    "max_runs_per_day": self.config.max_runs_per_day,
-                }),
-            )
-            .await?;
-            events::append(&mut conn, &event).await?;
-        }
-        Ok(true)
+        events::append(&mut conn, &event).await?;
+        Ok(())
     }
 
     async fn run_job(&mut self, lease: Lease) -> Result<RunReport, WorkerError> {
         let role = Arc::clone(
             self.roles
                 .get(&lease.role)
-                .expect("checkout_for_roles solo devuelve roles cargados"),
+                .expect("checkout solo devuelve roles cargados"),
         );
         self.scheduler.start_run(&lease).await?;
         let issue = {
@@ -307,64 +448,102 @@ impl Worker {
             "corrida tomada"
         );
 
+        let paths = RunPaths::new(&self.config.workspaces_dir, lease.run_id);
         let cancel = CancelFlag::new();
-        let prepared = self.prepare_request(&role, &lease, &issue, cancel.clone());
-        let (result, workdir) = match prepared {
-            Ok((request, workdir)) => {
-                let heartbeat = tokio::spawn(heartbeat_loop(
-                    self.scheduler.clone(),
-                    lease.clone(),
-                    self.scheduler.config().lease.heartbeat_interval(),
-                    cancel.clone(),
-                ));
+        // El heartbeat sostiene el lease durante la corrida y los reintentos del asiento.
+        let heartbeat = tokio::spawn(heartbeat_loop(
+            self.scheduler.clone(),
+            lease.clone(),
+            self.scheduler.config().lease.heartbeat_interval(),
+            cancel.clone(),
+        ));
+        let mut driver_panicked = false;
+        let mut result = match self.prepare_request(&role, &lease, &issue, &paths, cancel.clone()) {
+            Ok(request) => {
                 let runner = Arc::clone(&role);
-                let result =
-                    tokio::task::spawn_blocking(move || first_profile(&runner).run(&request)).await;
-                heartbeat.abort();
-                (result?, Some(workdir))
+                let driver = self.driver;
+                match tokio::task::spawn_blocking(move || driver(first_profile(&runner), &request))
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(err) => {
+                        // Pánico del hilo del driver: el proceso puede seguir vivo y el uso
+                        // medido hasta ahí está en el spool.
+                        driver_panicked = true;
+                        tracing::error!(run_id = %lease.run_id, error = %err, "el hilo del driver terminó mal");
+                        spool::kill_run_group(&paths);
+                        let usage = spool::read_stream(&paths)
+                            .map(|text| usage_from_stream(&text, &self.config.agent_env))
+                            .unwrap_or_default();
+                        failed_result(format!("pánico del hilo del driver: {err}"), usage)
+                    }
+                }
             }
             Err(err) => {
                 tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo preparar la corrida");
-                (
-                    RunResult {
-                        outcome: RunOutcome::Failed(FailureKind::Spawn {
-                            message: err.to_string(),
-                        }),
-                        session_id: None,
-                        num_turns: None,
-                        usage: Default::default(),
-                        directive: None,
-                    },
-                    None,
-                )
+                failed_result(err.to_string(), RunUsage::default())
             }
         };
+        result.outcome = result.outcome.redacted(&self.config.agent_env);
+
+        // Invariante 3: el asiento va siempre, termine como termine la corrida. Primero al
+        // spool (`usage.json`) y después al ledger con reintentos.
+        let drafts = ledger_drafts(
+            &first_profile(&role).ledger_context(lease.tenant_id, lease.run_id),
+            &result.usage,
+        );
+        if result.usage.matches_reported() == Some(false) {
+            tracing::warn!(run_id = %lease.run_id, "la suma por turno no coincide con el total informado por la CLI");
+        }
+        let spooled = paths.spool.is_dir() && spool::write_usage(&paths, &drafts).is_ok();
+        let ledger = self.append_with_retry(lease.run_id, &drafts).await;
+        heartbeat.abort();
         let lease_lost = cancel.is_cancelled();
 
-        // Invariante 3: el asiento va siempre, termine como termine la corrida.
-        let ledger_entries = self.record_usage(&role, &lease, &result).await?;
         if let Some(directive) = &result.directive {
             self.apply_directive(directive, &lease, issue.correlation_id)
                 .await?;
         }
-        let outcome = result.outcome.to_string();
         let mut report = RunReport {
             run_id: lease.run_id,
             issue_id: lease.issue_id,
             role: lease.role.clone(),
-            outcome,
+            outcome: if driver_panicked {
+                "driver_panic".to_owned()
+            } else {
+                result.outcome.to_string()
+            },
             job_outcome: None,
             issue_state: None,
             verdict: None,
-            ledger_entries,
+            ledger_entries: 0,
+            ledger_pending: false,
             lease_lost,
         };
+        match ledger {
+            Ok(_) => report.ledger_entries = drafts.len(),
+            Err(err) => {
+                report.ledger_pending = true;
+                tracing::error!(
+                    run_id = %lease.run_id,
+                    error = %err,
+                    spooled,
+                    "el ledger no aceptó el asiento; queda en el spool para la recuperación"
+                );
+            }
+        }
         if lease_lost {
             tracing::warn!(run_id = %lease.run_id, "lease perdido: corrida abortada, el job queda para el reaper");
             return Ok(report);
         }
 
-        let job_outcome = job_outcome_for(&result.outcome);
+        // Si el asiento quedó pendiente y ni siquiera está en el spool, la corrida no se da
+        // por buena: vuelve por infraestructura.
+        let job_outcome = if report.ledger_pending && !spooled {
+            JobOutcome::InfraFailure
+        } else {
+            job_outcome_for(&result.outcome)
+        };
         report.job_outcome = Some(job_outcome);
         let finished = match self.scheduler.finish(&lease, job_outcome).await {
             Ok(finished) => finished,
@@ -377,12 +556,16 @@ impl Worker {
         };
         report.issue_state = Some(finished.issue);
         if finished.issue == IssueState::Verifying {
-            let cwd = workdir.unwrap_or_else(|| self.config.workspaces_dir.clone());
+            let cwd = if paths.workdir.is_dir() {
+                paths.workdir.clone()
+            } else {
+                self.config.workspaces_dir.clone()
+            };
             let verdict = verify::verify(
                 &result.outcome,
                 verify_command.as_deref(),
                 &cwd,
-                &self.config.agent_env,
+                &self.run_env(&paths),
                 self.config.verify_timeout,
             )
             .await;
@@ -404,8 +587,8 @@ impl Worker {
         Ok(report)
     }
 
-    /// Comando de verificación del issue: `verify_cmd` del evento que lo originó (`akctl issue
-    /// create --verify-cmd`). Sin tabla nueva: el evento es la fuente (ADR-0018).
+    /// Comando de verificación del issue: `verify_cmd` del evento que lo originó, solo si el
+    /// evento es interno (lo creó `akctl`). De cualquier otra fuente se ignora (ADR-0018).
     async fn issue_verify_command(
         &self,
         issue: &issues::IssueRecord,
@@ -414,80 +597,114 @@ impl Worker {
             return Ok(None);
         };
         let mut conn = self.pool.acquire().await?;
-        let event = events::get(&mut conn, event_id).await?;
-        Ok(event
-            .and_then(|e| {
-                e.event
-                    .payload
-                    .get("verify_cmd")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned)
-            })
-            .filter(|cmd| !cmd.trim().is_empty()))
+        let Some(stored) = events::get(&mut conn, event_id).await? else {
+            return Ok(None);
+        };
+        let cmd = stored
+            .event
+            .payload
+            .get("verify_cmd")
+            .and_then(|v| v.as_str())
+            .filter(|cmd| !cmd.trim().is_empty())
+            .map(str::to_owned);
+        if cmd.is_some() && stored.event.source != EventSource::Internal {
+            tracing::warn!(
+                issue_id = %issue.id,
+                source = ?stored.event.source,
+                "verify_cmd ignorado: solo se acepta de eventos internos (akctl)"
+            );
+            return Ok(None);
+        }
+        Ok(cmd)
     }
 
-    /// Directorio de trabajo vacío propio de la corrida y archivos del prompt fuera de él.
+    /// Entorno del agente para esta corrida: el `HOME` es el aislado de la corrida, nunca
+    /// el del usuario (las credenciales llegan por `AK_AGENT_ENV`).
+    fn run_env(&self, paths: &RunPaths) -> SandboxEnv {
+        let mut env = self.config.agent_env.clone();
+        env.set("HOME", paths.home.display().to_string());
+        env
+    }
+
+    /// Directorio de trabajo nuevo con `HOME` y spool propios.
     fn prepare_request(
         &self,
         role: &Role,
         lease: &Lease,
         issue: &issues::IssueRecord,
+        paths: &RunPaths,
         cancel: CancelFlag,
-    ) -> Result<(RunRequest, PathBuf), WorkerError> {
-        let base = &self.config.workspaces_dir;
-        let workdir = base.join(lease.run_id.to_string());
-        let prompt_dir = base.join(".ak").join(lease.run_id.to_string());
+    ) -> Result<RunRequest, WorkerError> {
         let io = |path: &Path, e: std::io::Error| WorkerError::Workspace {
             path: path.display().to_string(),
             message: e.to_string(),
         };
+        let base = &self.config.workspaces_dir;
         std::fs::create_dir_all(base).map_err(|e| io(base, e))?;
-        std::fs::create_dir(&workdir).map_err(|e| io(&workdir, e))?;
-        std::fs::create_dir_all(&prompt_dir).map_err(|e| io(&prompt_dir, e))?;
-        let system_prompt_file = prompt_dir.join("l0_l1.txt");
+        std::fs::create_dir(&paths.workdir).map_err(|e| io(&paths.workdir, e))?;
+        std::fs::create_dir(&paths.spool).map_err(|e| io(&paths.spool, e))?;
+        std::fs::create_dir(&paths.home).map_err(|e| io(&paths.home, e))?;
+        let system_prompt_file = paths.spool.join("l0_l1.txt");
         std::fs::write(&system_prompt_file, l0_prompt(role))
             .map_err(|e| io(&system_prompt_file, e))?;
         // Sin hooks todavía: RTK y el PEP llegan con el sandbox (E3).
-        let settings_file = prompt_dir.join("settings.json");
+        let settings_file = paths.spool.join("settings.json");
         std::fs::write(&settings_file, "{}\n").map_err(|e| io(&settings_file, e))?;
-        let request = RunRequest {
+        Ok(RunRequest {
             run_id: lease.run_id,
-            cwd: workdir.clone(),
+            cwd: paths.workdir.clone(),
             system_prompt_file,
             append_system_prompt_file: None,
             settings_file,
             mcp_config: None,
             task: format!("{}\n\n{}", issue.title, issue.body),
             resume_session: None,
-            env: self.config.agent_env.clone(),
+            env: self.run_env(paths),
             timeout: role.run_timeout.unwrap_or(self.config.default_run_timeout),
             cancel,
-        };
-        Ok((request, workdir))
+            spool_dir: Some(paths.spool.clone()),
+        })
     }
 
-    async fn record_usage(
+    async fn append_once(&self, run_id: RunId, drafts: &[EntryDraft]) -> Result<bool, LedgerError> {
+        let priced: Vec<_> = drafts
+            .iter()
+            .map(|d| {
+                let entry = price(&self.prices, d.clone());
+                if entry.unpriced() {
+                    tracing::warn!(run_id = %run_id, model = %d.model, "asiento sin precio (unpriced)");
+                }
+                entry
+            })
+            .collect();
+        Ok(self
+            .ledger
+            .append_run_once(run_id, &priced)
+            .await?
+            .is_some())
+    }
+
+    /// Reintenta con espera creciente (`ledger_retry_base` × 2ⁿ). "Ya asentada" (por la
+    /// recuperación de otro worker) cuenta como éxito.
+    async fn append_with_retry(
         &self,
-        role: &Role,
-        lease: &Lease,
-        result: &RunResult,
-    ) -> Result<usize, WorkerError> {
-        if result.usage.matches_reported() == Some(false) {
-            tracing::warn!(
-                run_id = %lease.run_id,
-                "la suma por turno no coincide con el total informado por la CLI"
-            );
-        }
-        let ctx = first_profile(role).ledger_context(lease.tenant_id, lease.run_id);
-        let drafts = ledger_drafts(&ctx, &result.usage);
-        for draft in &drafts {
-            let entry = price(&self.prices, draft.clone());
-            if entry.unpriced() {
-                tracing::warn!(run_id = %lease.run_id, model = %draft.model, "asiento sin precio (unpriced)");
+        run_id: RunId,
+        drafts: &[EntryDraft],
+    ) -> Result<(), LedgerError> {
+        let mut delay = self.config.ledger_retry_base;
+        let mut attempt = 0;
+        loop {
+            match self.append_once(run_id, drafts).await {
+                Ok(_) => return Ok(()),
+                Err(err) if attempt < self.config.ledger_retries => {
+                    attempt += 1;
+                    tracing::warn!(run_id = %run_id, attempt, error = %err, "asiento rechazado; se reintenta");
+                    tokio::time::sleep(delay).await;
+                    delay = delay.saturating_mul(2);
+                }
+                Err(err) => return Err(err),
             }
-            self.ledger.append(&entry).await?;
         }
-        Ok(drafts.len())
     }
 
     async fn apply_directive(
@@ -531,6 +748,16 @@ impl Worker {
             }
         }
         Ok(())
+    }
+}
+
+fn failed_result(message: String, usage: RunUsage) -> RunResult {
+    RunResult {
+        outcome: RunOutcome::Failed(FailureKind::Spawn { message }),
+        session_id: None,
+        num_turns: None,
+        usage,
+        directive: None,
     }
 }
 
@@ -599,12 +826,12 @@ fn first_profile(role: &Role) -> &Profile {
         .expect("la fábrica rechaza roles sin perfiles")
 }
 
-fn role_files(dir: &Path) -> Result<Vec<PathBuf>, WorkerError> {
+fn role_files(dir: &Path) -> Result<Vec<std::path::PathBuf>, WorkerError> {
     let err = |message: String| WorkerError::Roles {
         path: dir.display().to_string(),
         message,
     };
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+    let mut files: Vec<_> = std::fs::read_dir(dir)
         .map_err(|e| err(e.to_string()))?
         .filter_map(|entry| entry.ok().map(|e| e.path()))
         .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "toml"))

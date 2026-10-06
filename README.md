@@ -42,19 +42,25 @@ akctl issue create --role <rol> --title <título> --body <cuerpo> [--verify-cmd 
 akctl status [--json]
 ```
 
-Variables del worker: `AK_CLAUDE_BIN` (obligatoria, sin default), `AK_ROLES_DIR` (obligatoria; carga `*.toml`), `AK_PRICE_VERSION` (obligatoria; `git_sha` de la tabla), `AK_PRICES_FILE` (`policies/prices.toml`), `AK_WORKSPACES_DIR` (temporal del sistema), `AK_MAX_RUNS_PER_DAY` (5), `AK_RUN_TIMEOUT_SECS` (1800, si el rol no fija `run_timeout_secs`), `AK_VERIFY_TIMEOUT_SECS` (300), `AK_LEASE_TTL_SECS` (60), `AK_LEASE_GRACE_SECS` (10), `AK_POLL_INTERVAL_MS` (1000), `AK_AGENT_ENV` (nombres que pasan al agente además de `PATH` y `HOME`), `AK_WORKER_ID`, `AK_TENANT_ID`.
+Variables del worker: `AK_CLAUDE_BIN` (obligatoria, sin default), `AK_ROLES_DIR` (obligatoria; carga `*.toml`), `AK_PRICE_VERSION` (obligatoria; `git_sha` de la tabla), `AK_PRICES_FILE` (`policies/prices.toml`), `AK_WORKSPACES_DIR` (temporal del sistema), `AK_MAX_RUNS_PER_DAY` (5), `AK_RUN_TIMEOUT_SECS` (1800, si el rol no fija `run_timeout_secs`), `AK_VERIFY_TIMEOUT_SECS` (300), `AK_LEASE_TTL_SECS` (60), `AK_LEASE_GRACE_SECS` (10), `AK_POLL_INTERVAL_MS` (1000), `AK_LEDGER_RETRIES` (5) y `AK_LEDGER_RETRY_BASE_MS` (500), `AK_AGENT_ENV` (nombres que pasan al agente además de `PATH`), `AK_WORKER_ID` (fijarlo estable: al reiniciar, el worker reconoce y cierra sus corridas huérfanas), `AK_TENANT_ID`. `AK_CLAUDE_BIN` tiene que ser una ruta absoluta y `AK_MAX_RUNS_PER_DAY` va de 0 a 1000.
+
+Cada corrida trabaja en `AK_WORKSPACES_DIR/<run_id>/` con un `HOME` vacío propio (`.home/`) y un spool (`.ak/`: `pgid`, `stream.jsonl`, `usage.json`). Si el ledger falla o el worker muere, el asiento se reconstruye desde el spool y los procesos huérfanos se matan al reiniciar (ADR-0018).
 
 ### Correr el worker con la CLI real (no se ejecutó nunca; leer antes)
 
 Gasta la suscripción del usuario. Pasos, en orden:
 
 1. Un rol real revisado por un humano en `roles/<rol>.toml` (copiar `roles/demo.toml.example`; invariante 7, CODEOWNERS). Sin roles el worker no arranca.
-2. Login de la suscripción en la máquina del worker: `claude auth status --json` debe decir `loggedIn: true` y `authMethod: "claude.ai"` (el worker lo verifica al arrancar y aborta si no).
+2. Token de la suscripción: correr una vez `claude setup-token` y guardar el token como secreto (gestor de secretos o un archivo `0600` fuera del repo). **Es una credencial (invariante 5): nunca en argv, logs, issues ni commits.** El worker no usa el `HOME` del usuario: cada corrida tiene uno vacío, así que el login llega solo por `CLAUDE_CODE_OAUTH_TOKEN` declarado en `AK_AGENT_ENV`. Al arrancar, el worker corre `claude auth status --json` con un `HOME` aislado y exige `authMethod` `oauth_token` (o `claude.ai`); si no, aborta.
 3. Tabla de precios revisada (`policies/prices.toml` sigue en borrador).
 4. Lanzar con un tope bajo y la ruta explícita del binario fijado en `infra/versions.toml`:
 
 ```bash
+# El token se carga desde el gestor de secretos, sin escribirlo en la terminal ni en el historial.
+export CLAUDE_CODE_OAUTH_TOKEN="$(security find-generic-password -s ak-claude-token -w)"
 AK_CLAUDE_BIN=/opt/homebrew/bin/claude \
+AK_AGENT_ENV=CLAUDE_CODE_OAUTH_TOKEN \
+AK_WORKER_ID=worker-local \
 AK_ROLES_DIR=roles \
 AK_PRICE_VERSION="$(git log -1 --format=%h -- policies/prices.toml)" \
 AK_MAX_RUNS_PER_DAY=1 \
@@ -62,4 +68,4 @@ AK_WORKSPACES_DIR="$HOME/ak-workspaces" \
   target/debug/ak-worker --until-idle
 ```
 
-Riesgos conocidos hasta E3 (sandbox): la CLI corre con el `HOME` del worker (ve sus skills y plugins) y el directorio de la corrida no es una frontera de seguridad; no hay hooks de RTK ni del PEP (`settings.json` vacío).
+Riesgos conocidos hasta E3 (sandbox): el directorio y el `HOME` de la corrida no son una frontera de seguridad (el agente puede leer fuera de ellos), el verificador corre en el host y no hay hooks de RTK ni del PEP (`settings.json` vacío).

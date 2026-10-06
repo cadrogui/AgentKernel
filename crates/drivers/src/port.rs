@@ -74,6 +74,10 @@ pub struct RunRequest {
     /// Aborto externo: el worker la activa si pierde el lease. El arnés mata el grupo de
     /// procesos y la corrida termina `Failed(Cancelled)` con el uso medido hasta ahí.
     pub cancel: CancelFlag,
+    /// Spool local de la corrida (ADR-0018): el arnés deja `pgid` (grupo de procesos) y
+    /// `stream.jsonl` (stdout redactado, línea a línea, a medida que llega) para poder
+    /// reconstruir el uso y matar huérfanos si el worker muere.
+    pub spool_dir: Option<PathBuf>,
 }
 
 /// Bandera de aborto compartida entre el worker (async) y el arnés (síncrono).

@@ -197,6 +197,7 @@ dependencies = [
  "ak-telemetry",
  "chrono",
  "rustix",
+ "serde",
  "serde_json",
  "sqlx",
  "tempfile",

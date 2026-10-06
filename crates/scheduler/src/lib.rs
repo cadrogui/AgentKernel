@@ -149,6 +149,23 @@ pub enum JobOutcome {
     InfraFailure,
 }
 
+/// Resultado de un checkout con tope diario de corridas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Checkout {
+    Leased(Lease),
+    /// No hay job listo para esos roles.
+    Empty,
+    /// Ya se abrieron `started` corridas desde `day_start` (00:00 UTC): no se abre otra.
+    DailyCapReached {
+        started: i64,
+        day_start: DateTime<Utc>,
+    },
+}
+
+/// Clave del advisory lock que serializa la cuenta del tope diario con la apertura de la
+/// corrida (cualquier valor fijo; solo tiene que ser el mismo en todos los procesos).
+const DAILY_CAP_LOCK: i64 = 0x616b_5f63_6170_0001;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Heartbeat {
     Extended {
@@ -296,7 +313,23 @@ impl Scheduler {
 
     /// Toma el próximo job listo, lo arrienda a `worker` por `ttl` y abre su corrida.
     pub async fn checkout(&self, worker: &WorkerId) -> Result<Option<Lease>, SchedulerError> {
-        self.checkout_where(worker, None).await
+        Ok(match self.checkout_where(worker, None, None).await? {
+            Checkout::Leased(lease) => Some(lease),
+            Checkout::Empty | Checkout::DailyCapReached { .. } => None,
+        })
+    }
+
+    /// Checkout entre `roles` que además respeta un tope de corridas por día UTC (todas las
+    /// de la base). La cuenta y la apertura de la corrida van en la misma transacción bajo un
+    /// advisory lock: N workers en paralelo nunca abren más de `max_runs_per_day`.
+    pub async fn checkout_capped(
+        &self,
+        worker: &WorkerId,
+        roles: &[String],
+        max_runs_per_day: u32,
+    ) -> Result<Checkout, SchedulerError> {
+        self.checkout_where(worker, Some(roles), Some(max_runs_per_day))
+            .await
     }
 
     /// Como [`Scheduler::checkout`], solo entre jobs de `roles` (los que el worker carga y no
@@ -306,21 +339,46 @@ impl Scheduler {
         worker: &WorkerId,
         roles: &[String],
     ) -> Result<Option<Lease>, SchedulerError> {
-        self.checkout_where(worker, Some(roles)).await
+        Ok(
+            match self.checkout_where(worker, Some(roles), None).await? {
+                Checkout::Leased(lease) => Some(lease),
+                Checkout::Empty | Checkout::DailyCapReached { .. } => None,
+            },
+        )
     }
 
     async fn checkout_where(
         &self,
         worker: &WorkerId,
         roles: Option<&[String]>,
-    ) -> Result<Option<Lease>, SchedulerError> {
+        max_runs_per_day: Option<u32>,
+    ) -> Result<Checkout, SchedulerError> {
         if roles.is_some_and(<[String]>::is_empty) {
-            return Ok(None);
+            return Ok(Checkout::Empty);
         }
         let mut tx = self.pool.begin().await?;
+        if let Some(max) = max_runs_per_day {
+            // El lock va antes de leer el reloj y contar: la cuenta ve las corridas que
+            // confirmó quien tuvo el lock antes (READ COMMITTED, snapshot por sentencia).
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(DAILY_CAP_LOCK)
+                .execute(&mut *tx)
+                .await?;
+            let now = self.now(&mut tx).await?;
+            let day_start: DateTime<Utc> = sqlx::query_scalar(
+                "SELECT date_trunc('day', $1::timestamptz AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'",
+            )
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?;
+            let started = runs::count_started_since(&mut tx, day_start).await?;
+            if started >= i64::from(max) {
+                return Ok(Checkout::DailyCapReached { started, day_start });
+            }
+        }
         let now = self.now(&mut tx).await?;
         let Some(job) = jobs::lock_next_ready_for_roles(&mut tx, now, roles).await? else {
-            return Ok(None);
+            return Ok(Checkout::Empty);
         };
         let lease_until = now + self.delta(self.config.lease.ttl)?;
         let transition = jobs::lease(&mut tx, job.id, worker.as_str(), lease_until).await?;
@@ -341,7 +399,7 @@ impl Scheduler {
         if !job.has_actionable_reason() {
             self.metrics.wakes_idle_total.inc();
         }
-        Ok(Some(Lease {
+        Ok(Checkout::Leased(Lease {
             job_id: job.id,
             issue_id: job.issue_id,
             run_id: run.id,

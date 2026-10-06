@@ -3,127 +3,17 @@
 //! (`#[sqlx::test]`); el worker y `akctl` entran como el usuario de la aplicación.
 //! Ningún test invoca un modelo real.
 
-use std::path::{Path, PathBuf};
+mod common;
+
 use std::time::{Duration, Instant};
 
-use ak_cli::{IssueRequest, create_issue, status};
-use ak_domain::{IssueId, IssueState, TenantId};
-use ak_drivers::SandboxEnv;
+use ak_cli::status;
+use ak_domain::IssueState;
 use ak_ledger::LedgerRepository;
-use ak_scheduler::{JobOutcome, Metrics};
-use ak_store::{PgPool, issues};
-use ak_worker::{Verdict, Worker, WorkerConfig};
-use tempfile::TempDir;
-
-const ROLE: &str = "dev";
-
-fn drivers_fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../drivers/tests/fixtures")
-}
-
-async fn app_pool(pool: &PgPool) -> PgPool {
-    let options = ak_store::app_options_for(&pool.connect_options()).unwrap();
-    ak_store::connect_with(options, 5).await.unwrap()
-}
-
-/// Directorio de roles de prueba (los reales viven en `roles/`, bajo CODEOWNERS).
-fn roles_dir(run_timeout_secs: Option<u64>) -> TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    let timeout = run_timeout_secs
-        .map(|s| format!("run_timeout_secs = {s}\n"))
-        .unwrap_or_default();
-    let role = format!(
-        "# Rol FIXTURE de los tests del worker.\n\
-         name = \"{ROLE}\"\n\
-         tools = [\"Bash\", \"Read\", \"Edit\"]\n\
-         {timeout}\n\
-         [[profiles]]\n\
-         name = \"dev-subscription\"\n\
-         harness = \"claude_code_cli\"\n\
-         provider = \"subscription\"\n\
-         model = \"claude-sonnet-5-5\"\n\
-         max_turns = 30\n"
-    );
-    std::fs::write(dir.path().join("dev.toml"), role).unwrap();
-    // Un `.example` no se carga nunca.
-    std::fs::write(dir.path().join("otro.toml.example"), "no = \"es un rol\"\n").unwrap();
-    dir
-}
-
-struct Setup {
-    config: WorkerConfig,
-    _roles: TempDir,
-    workspaces: TempDir,
-    record: TempDir,
-}
-
-fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
-    let roles = roles_dir(run_timeout_secs);
-    let workspaces = tempfile::tempdir().unwrap();
-    let record = tempfile::tempdir().unwrap();
-    let agent_env = SandboxEnv::new()
-        .with("PATH", std::env::var("PATH").unwrap_or_default())
-        .with("FAKE_CLAUDE_SCENARIO", scenario)
-        .with("FAKE_CLAUDE_RECORD", record.path().to_str().unwrap());
-    let config = WorkerConfig {
-        worker_id: "worker-e2e".into(),
-        tenant: TenantId::INTERNAL,
-        claude_bin: drivers_fixtures().join("fake-claude"),
-        roles_dir: roles.path().to_path_buf(),
-        workspaces_dir: workspaces.path().to_path_buf(),
-        prices_file: drivers_fixtures().join("prices.toml"),
-        price_version: "fixture-prices".into(),
-        max_runs_per_day: 50,
-        default_run_timeout: Duration::from_secs(30),
-        verify_timeout: Duration::from_secs(10),
-        lease_ttl: Duration::from_secs(30),
-        lease_grace: Duration::from_secs(1),
-        poll_interval: Duration::from_millis(100),
-        agent_env,
-        allowed_env: vec!["FAKE_CLAUDE_SCENARIO".into(), "FAKE_CLAUDE_RECORD".into()],
-    };
-    Setup {
-        config,
-        _roles: roles,
-        workspaces,
-        record,
-    }
-}
-
-async fn worker(pool: &PgPool, config: WorkerConfig) -> Worker {
-    Worker::new(config, app_pool(pool).await, Metrics::new().unwrap())
-        .await
-        .unwrap()
-}
-
-async fn new_issue(
-    pool: &PgPool,
-    title: &str,
-    verify_cmd: Option<&str>,
-    max_attempts: u32,
-) -> IssueId {
-    let request = IssueRequest {
-        role: ROLE.into(),
-        title: title.into(),
-        body: "Actualizar el título del README".into(),
-        verify_cmd: verify_cmd.map(str::to_owned),
-        max_attempts,
-        priority: 0,
-    };
-    create_issue(&app_pool(pool).await, TenantId::INTERNAL, &request)
-        .await
-        .unwrap()
-        .id
-}
-
-async fn issue(pool: &PgPool, id: IssueId) -> issues::IssueRecord {
-    let mut conn = pool.acquire().await.unwrap();
-    issues::get(&mut conn, id).await.unwrap().unwrap()
-}
-
-async fn count(pool: &PgPool, sql: &str) -> i64 {
-    sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
-}
+use ak_scheduler::JobOutcome;
+use ak_store::PgPool;
+use ak_worker::Verdict;
+use common::{ROLE, USER_HOME, app_pool, count, issue, new_issue, setup, worker};
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn happy_path_create_run_verify_close(pool: PgPool) {
@@ -166,18 +56,34 @@ async fn happy_path_create_run_verify_close(pool: PgPool) {
         assert_eq!(sum(|e| e.usage.cache_read_tokens), 18_300);
         assert_eq!(sum(|e| e.usage.output_tokens), 285);
         assert!(entries.iter().all(|e| e.price_version == "fixture-prices"));
-        // Directorio propio de la corrida, creado vacío (el falso no escribe nada).
+        // Directorio propio de la corrida: solo el spool y el `HOME` aislado (vacío: sin
+        // `~/.claude` del usuario).
         let workdir = s.workspaces.path().join(report.run_id.to_string());
-        assert_eq!(std::fs::read_dir(&workdir).unwrap().count(), 0);
+        let mut names: Vec<String> = std::fs::read_dir(&workdir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, [".ak", ".home"]);
+        assert_eq!(std::fs::read_dir(workdir.join(".home")).unwrap().count(), 0);
+        let spool = workdir.join(".ak");
+        for file in [
+            "pgid",
+            "stream.jsonl",
+            "usage.json",
+            "l0_l1.txt",
+            "settings.json",
+        ] {
+            assert!(spool.join(file).is_file(), "{file}");
+        }
     }
     // Invariante 4: el L0 del rol es idéntico byte a byte entre corridas.
     let l0 = |run: &ak_worker::RunReport| {
         std::fs::read(
             s.workspaces
                 .path()
-                .join(".ak")
                 .join(run.run_id.to_string())
-                .join("l0_l1.txt"),
+                .join(".ak/l0_l1.txt"),
         )
         .unwrap()
     };
@@ -185,6 +91,16 @@ async fn happy_path_create_run_verify_close(pool: PgPool) {
     // La tarea viaja por stdin y el agente corre en el directorio de la corrida.
     let stdin = std::fs::read_to_string(s.record.path().join("stdin")).unwrap();
     assert!(stdin.contains("Actualizar el título del README"), "{stdin}");
+    // D3: el agente recibió el `HOME` aislado de su corrida, nunca el del usuario.
+    let home = std::fs::read_to_string(s.record.path().join("home")).unwrap();
+    let last = &reports[1];
+    let expected = s
+        .workspaces
+        .path()
+        .join(last.run_id.to_string())
+        .join(".home");
+    assert_eq!(home.trim(), expected.to_str().unwrap());
+    assert_ne!(home.trim(), USER_HOME);
     assert_eq!(w.scheduler().metrics().wakes_idle_total.get(), 0);
 
     let report = status(&app_pool(&pool).await).await.unwrap();

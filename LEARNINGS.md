@@ -384,3 +384,24 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un loop que toma trabajo hasta vaciar la cola y un resultado que devuelve el mismo trabajo a la cola.
 - Aplicaciones: 1
 
+### L-072 · El asiento después del hecho necesita una copia durable antes de la escritura remota · 2026-10-06 · estado: ACTIVA
+- Síntoma: QA (D1) rompió el INSERT del ledger después de correr: la corrida quedó `running`, el reaper la reencoló y se volvió a correr; el uso de la primera se perdió y el gasto se pagó dos veces. Con `kill -9` del worker (D2) pasaba lo mismo y además la CLI quedaba huérfana gastando.
+- Causa raíz: el uso medido vivía solo en la memoria del worker entre el fin de la corrida y el INSERT; y la CLI corre en su propio grupo de procesos (L-059), así que nadie la mata si muere el padre.
+- Regla: lo que cuesta plata se escribe primero a un spool local durable (stream a medida que llega y resumen final con escritura atómica) y recién después a la base, con reintentos; la escritura a la base es idempotente por corrida (lock + "ya existe"); la recuperación corre al arrancar y en cada vuelta, y mata los grupos de procesos de corridas cuyo worker murió (pgid en el spool). Test con la base rota a propósito y con `kill -9` real del binario, más una mutación que quite el kill.
+- Trigger: cualquier efecto externo pagado cuyo registro va a una base remota, o un proceso hijo con grupo propio.
+- Aplicaciones: 1
+
+### L-073 · Contar y después abrir en otra transacción no es un tope · 2026-10-06 · estado: ACTIVA
+- Síntoma: QA (D5) con 8 workers y tope diario 6 abrió 8 corridas: cada worker contó 5 y abrió la suya.
+- Causa raíz: la cuenta (`count(*)`) y el INSERT de la corrida iban en transacciones separadas; es el mismo patrón check-then-act de L-048.
+- Regla: un tope global se impone en la misma transacción que crea lo que cuenta, serializado con `pg_advisory_xact_lock` tomado ANTES de leer (en READ COMMITTED la cuenta posterior ve lo que confirmó el anterior). Test con N escritores concurrentes y mutación que quite el lock (con el lock fuera dio 7 > 6).
+- Trigger: "no más de N por día/hora/rol" decidido con un `SELECT count(*)`.
+- Aplicaciones: 1
+
+### L-074 · El `HOME` del usuario es contexto y credencial a la vez · 2026-10-06 · estado: ACTIVA
+- Síntoma: QA (D3) vio que la CLI corría con `HOME=/Users/<usuario>`: cargaba su `CLAUDE.md`, skills y plugins (rompe L0, invariante 4) y usaba su login.
+- Causa raíz: se pasó `HOME` para que la CLI encontrara el login, sin separar "dónde está la credencial" de "dónde está la configuración".
+- Regla: cada corrida tiene un `HOME` vacío propio; la credencial entra como variable explícita (`CLAUDE_CODE_OAUTH_TOKEN` por `AK_AGENT_ENV`), y el health check se hace con el mismo aislamiento. Test que lee el `HOME` que recibió el falso.
+- Trigger: lanzar cualquier herramienta que lee `~/.config`, `~/.claude` o similares en nombre de un agente.
+- Aplicaciones: 1
+

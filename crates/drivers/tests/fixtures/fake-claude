@@ -6,8 +6,8 @@
 #   FAKE_CLAUDE_SCENARIO  success | max_turns | usage_limit | corrupt | not_logged_in |
 #                         unpriced | hang | background | limit_hang | leaky_errors |
 #                         leaky_corrupt | leaky_stderr | leaky_ids | usage_limit_future
-#   FAKE_CLAUDE_AUTH      subscription | api_key | none   (para `auth status`)
-#   FAKE_CLAUDE_RECORD    directorio donde dejar argv, claves del entorno, stdin, cwd y
+#   FAKE_CLAUDE_AUTH      subscription | oauth_token | api_key | none   (para `auth status`)
+#   FAKE_CLAUDE_RECORD    directorio donde dejar argv, claves del entorno, stdin, cwd, HOME y
 #                         el pid del nieto en segundo plano
 #   AK_TEST_SECRET        secreto de prueba que los escenarios leaky_* filtran a la salida
 set -euo pipefail
@@ -23,6 +23,10 @@ if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
     case "${FAKE_CLAUDE_AUTH:-subscription}" in
         subscription)
             printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"fake@example.com","subscriptionType":"max"}\n'
+            exit 0
+            ;;
+        oauth_token)
+            printf '{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"firstParty"}\n'
             exit 0
             ;;
         api_key)
@@ -43,6 +47,7 @@ if [ -n "$record" ]; then
     env | cut -d= -f1 | sort > "$record/env_keys"
     cat > "$record/stdin"
     pwd > "$record/cwd"
+    printf '%s\n' "${HOME:-}" > "$record/home"
 else
     cat > /dev/null
 fi
