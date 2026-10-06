@@ -183,3 +183,7 @@ Ordenadas por urgencia. "P" = pregunta que necesita decisión humana; "R" = ries
 - Coders en curso, cada uno en su worktree: (a) E1-S1 + E2-S3 + E2-S5 (store/scheduler); (b) E5-S1 + E4-S1 + E4-S2 + E4-S5 (ledger/drivers, `claude` falso, sin llamar al modelo); (c) E0-S4.
 - Siguiente: integración del worker (lease → corrida → asiento → transición) y CLI mínima para crear issues; test de punta a punta con `claude` falso.
 - **Decisión del usuario pendiente para la primera corrida real:** dónde corre la CLI (host aislado o sandbox Docker con credenciales de suscripción). El clasificador de permisos bloqueó ejecutarla sin supervisión en el host.
+
+### 2026-10-06 (E0-S4 cerrada)
+- E0-S4 **cerrada** y mergeada (QA ok). Deuda baja: `runs_without_progress` sin sufijo `_total` (promtool lo marca; conviene renombrarlo en BACKLOG/ARCHITECTURE antes de que haya dashboards); un `OTEL_EXPORTER_OTLP_ENDPOINT` mal escrito impide arrancar; el shutdown espera 5 s con un collector colgado; `https://` falla sin mensaje claro (no hay TLS); la serie `role="none"` queda para siempre. La propagación del `correlation_id` a columnas de la base se difiere a E1-S2 (ADR-0017).
+- **S0: todas las historias de código cerradas.** Solo falta E0-S5 (baseline manual, usuario).
