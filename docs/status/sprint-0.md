@@ -222,3 +222,15 @@ Ordenadas por urgencia. "P" = pregunta que necesita decisión humana; "R" = ries
 ### 2026-10-06 (store/scheduler mergeado; esqueleto completo en piezas)
 - Mergeado E1-S1, E2-S3 y E2-S5, tras 4 rondas de QA: usuario de la app con LOGIN, event log solo por `append_event` SECURITY DEFINER, `wakes_idle_total` medido sobre los datos, tope de attempts y de reentradas impuesto en la base, guardas de INSERT y UPDATE en `issues`, y ledger con FK y append-only para la app. Main en verde: 151 tests y las 4 recetas.
 - Siguiente: integración del worker (lease → corrida del driver con timeout → asiento → transición del issue → verificación simple) y una CLI mínima para crear issues; e2e con el `claude` falso.
+
+### 2026-10-06 (QA de la integración del esqueleto)
+- QA devolvió la integración del worker. Funcionan el circuito, `just demo`, los 169 tests y las salvaguardas de arranque. Defectos:
+  - D1: un INSERT del ledger que falla pierde el uso y el gasto se paga dos veces.
+  - D2: con `kill -9` del worker, la CLI huérfana sigue gastando y la corrida queda sin asiento.
+  - D3: la CLI recibe el `HOME` del usuario, y el health check rechazaría el login por `oauth_token`.
+  - D4: un pánico del hilo del driver no deja asiento.
+  - D5: carrera en el tope diario.
+  - D6: `verify_cmd` se acepta de cualquier origen.
+  - D7: menores.
+- Arreglos pedidos: spool local del stream y del uso, recuperación al arrancar, pgid y kill de huérfanos, `HOME` aislado por corrida con `CLAUDE_CODE_OAUTH_TOKEN` y tope diario con lock transaccional.
+- **Requisito confirmado para la corrida real:** el login va por `claude setup-token` → `CLAUDE_CODE_OAUTH_TOKEN` (`authMethod` = `oauth_token`) con un `HOME` aislado.
