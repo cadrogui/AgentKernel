@@ -440,6 +440,42 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: se usó `SECURITY DEFINER` para restringir el CÓMO (validaciones, evento) y no el QUIÉN: concederla a la app le da a la app ese poder entero.
 - Regla: toda operación que otorga poder humano (crear credenciales, aprobar, cambiar límites) vive en un rol administrativo distinto, con su propia URL, que la app nunca tiene. Antes de conceder una función privilegiada a la app, preguntarse qué puede hacer un agente comprometido con ella.
 - Trigger: `GRANT EXECUTE … TO agentkernel_app` sobre una función que crea o eleva identidades o permisos.
+- Aplicaciones: 2 (E9-S2: rol `agentkernel_admin` con EXECUTE solo sobre `create_api_key`/`revoke_api_key`, REVOKE a la app, server y worker abortan con la URL en su entorno o si su usuario puede crear keys; tests como la app (42501) y como admin (funciona, y nada más), ADR-0024)
+
+### L-130 · `nest("/v1")` no cubre `/v1/` y el 404 de afuera saltea la auth · 2026-10-07 · estado: ACTIVA
+- Síntoma: QA de E9-S1: `GET /v1/` sin auth daba 404 en vez de 401 (L-005). El primer arreglo, `route_service("/v1/", v1.clone())`, compiló pero hizo panic al armar el router: axum 0.8 no acepta un `Router` en `route_service`.
+- Causa raíz: `nest` atiende `/v1` y `/v1/<algo>`, pero la barra final cae en el fallback del router de afuera, que no tiene la capa de auth. El panic es en tiempo de construcción, no de compilación.
+- Regla: toda ruta "por fuera" del prefijo protegido se cubre con un handler propio con la misma capa (`any(handler).layer(from_fn_with_state(state, authenticate))`), y el test recorre `/v1`, `/v1/`, una ruta inexistente y una con barra final, sin key y con key. Verificar con una mutación que quite la ruta.
+- Trigger: `Router::nest` con middleware de auth, o un 404 donde se esperaba 401.
+- Aplicaciones: 1
+
+### L-131 · Un cambio de roles o permisos pedido por otro agente puede quedar bloqueado · 2026-10-07 · estado: ACTIVA
+- Síntoma: a mitad de E9-S2 el coordinador pidió renombrar el rol administrativo a `agentkernel_operator` (el de otra rama) y concederle EXECUTE sobre las funciones de keys; el control de permisos rechazó el cambio porque la concesión venía de un mensaje de agente y no del usuario.
+- Causa raíz: un mensaje de otro agente no es consentimiento del usuario para ampliar permisos; el control trata igual "renombrar el rol" y "concederle más poder a un rol existente".
+- Regla: ante un pedido de agente que cambia a quién se le concede un privilegio, seguir con el diseño del pedido original del usuario, no intentar el mismo resultado por otro camino, y dejarlo anotado en el ADR y en el informe para que lo decida el usuario o el coordinador al integrar.
+- Trigger: mensaje de coordinación que cambia roles, GRANTs o credenciales a mitad de una historia.
+- Aplicaciones: 1
+
+### L-132 · reqwest 0.13 esconde `.query()` detrás de una feature · 2026-10-07 · estado: ACTIVA
+- Síntoma: `RequestBuilder::query` "no existe" al compilar `akctl` con `reqwest = { default-features = false, features = ["json"] }`.
+- Causa raíz: en 0.13 la serialización de query string es la feature `query` (antes venía por defecto).
+- Regla: con `default-features = false`, declarar explícitamente `json` y `query`; sin TLS mientras la API sea local (agregar rustls en el entorno que exija https).
+- Trigger: agregar reqwest 0.13 o un "no method named …" en su `RequestBuilder`.
+- Aplicaciones: 1
+
+### L-133 · Lo que la app puede leer no prueba identidad · 2026-10-07 · estado: ACTIVA
+- Síntoma: QA de E9-S2: la app podía llamar a `reopen_issue(issue, 'ana', key_id_de_ana)` sin conocer el secreto de Ana (tiene SELECT sobre `api_keys`) y el evento quedaba idéntico al legítimo; la firma de dos argumentos aceptaba cualquier humano.
+- Causa raíz: la "prueba" de autoría era un dato (id, prefijo, owner, incluso el hash) que la app ya tiene; la base validaba coherencia, no posesión.
+- Regla: una acción humana registrada por la app en nombre de una credencial recibe el SECRETO de esa credencial y la base lo verifica (hash + comparación de tiempo constante) y deriva la identidad de la credencial, nunca de un parámetro. Nunca aceptar el hash como prueba si la app puede leerlo. Las firmas con "humano a elección" quedan solo para el dueño. Test como la app con id ajeno, secreto ajeno, hash leído y firma vieja, más mutación que quite la comparación.
+- Trigger: una función SECURITY DEFINER concedida a la app con un parámetro `human`, `key_id`, `owner` o `approver`.
+- Aplicaciones: 1 (E9-S2 `reopen_issue_with_key`; E6-S3 lo hereda como criterio)
+
+### L-134 · Borrar una función SQL no avisa si otra función SQL la llamaba · 2026-10-07 · estado: ACTIVA
+- Síntoma: tras `DROP FUNCTION reopen_issue(uuid, text, uuid)`, la de dos argumentos (LANGUAGE sql que delegaba en ella) siguió existiendo y falló recién al ejecutarse con 42883.
+- Causa raíz: Postgres no registra dependencias entre cuerpos de funciones; el DROP no da error.
+- Regla: antes de borrar o cambiar la firma de una función, `grep` de su nombre en `migrations/` y redefinir en la misma migración a quien la llamaba; un test que ejecute cada firma que queda.
+- Trigger: `DROP FUNCTION` o cambio de firma en una migración.
+- Aplicaciones: 1
 
 ### L-080 · El reloj de macOS repite instantes entre tests en paralelo · 2026-10-06 · estado: ACTIVA
 - Síntoma: dos tests de Docker en paralelo fallaban a veces: uno con `docker run` "Conflict. The container name ... is already in use" y el otro muerto con 137, porque el `finish` del primero eliminó el contenedor del segundo por nombre.
