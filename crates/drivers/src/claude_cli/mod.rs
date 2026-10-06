@@ -5,19 +5,17 @@ mod stream;
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-
-use rustix::process::{Pid, Signal, kill_process_group};
 
 use crate::capabilities::Capabilities;
 use crate::env::SandboxEnv;
 use crate::factory::ProfileSpec;
 use crate::kinds::HarnessKind;
+use crate::launcher::{HostLauncher, Invocation, Launcher};
 use crate::port::{FailureKind, Harness, ProviderAdapter, RunOutcome, RunRequest, RunResult};
 use crate::usage::RunUsage;
 
@@ -42,16 +40,25 @@ const STDERR_TAIL_BYTES: usize = 2048;
 /// antes de recortar.
 const STDERR_WINDOW_BYTES: usize = 16 * 1024;
 
-/// Lanza `claude -p` con nuestro prompt y nada del usuario. Quién lo ejecuta y dónde (el
-/// sandbox de E3-S1) se decide afuera: el arnés recibe binario, `cwd` y entorno.
+/// Lanza `claude -p` con nuestro prompt y nada del usuario. Dónde corre (host o contenedor
+/// por corrida, E3-S1) lo decide el [`Launcher`]; `bin` es la ruta tal como la ve el proceso.
 #[derive(Debug, Clone)]
 pub struct ClaudeCodeCli {
     bin: PathBuf,
+    launcher: Arc<dyn Launcher>,
 }
 
 impl ClaudeCodeCli {
+    /// Modo host ([`HostLauncher`]).
     pub fn new(bin: impl Into<PathBuf>) -> Self {
-        Self { bin: bin.into() }
+        Self::with_launcher(bin, Arc::new(HostLauncher))
+    }
+
+    pub fn with_launcher(bin: impl Into<PathBuf>, launcher: Arc<dyn Launcher>) -> Self {
+        Self {
+            bin: bin.into(),
+            launcher,
+        }
     }
 
     pub fn bin(&self) -> &Path {
@@ -103,23 +110,25 @@ impl ClaudeCodeCli {
         args
     }
 
-    fn command(&self, env: &SandboxEnv) -> Command {
-        let mut cmd = Command::new(&self.bin);
-        cmd.env_clear();
-        for (k, v) in env.iter() {
-            cmd.env(k, v);
-        }
-        cmd
+    /// Sonda sin corrida (`--version`, `auth status`), en el mismo sandbox que las corridas.
+    fn probe(&self, env: &SandboxEnv, args: &[&str]) -> Result<Output, String> {
+        let invocation = Invocation {
+            program: &self.bin,
+            args: args.iter().map(OsString::from).collect(),
+            env,
+            cwd: None,
+            mounts: &[],
+            run_id: None,
+        };
+        self.launcher
+            .command(&invocation)
+            .and_then(|mut cmd| cmd.stdin(Stdio::null()).output())
+            .map_err(|e| env.redact(&e.to_string()))
     }
 
     /// `claude --version`, para comparar con `infra/versions.toml` (L-001).
     pub fn version(&self, env: &SandboxEnv) -> Result<String, String> {
-        let out = self
-            .command(env)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| env.redact(&e.to_string()))?;
+        let out = self.probe(env, &["--version"])?;
         if !out.status.success() {
             return Err(format!("claude --version salió con {}", out.status));
         }
@@ -134,12 +143,7 @@ impl ClaudeCodeCli {
     /// `claude auth status --json`: devuelve (exit ok, stdout). Lo usa la verificación de
     /// login del proveedor suscripción. stdout incluye el email: no se guarda ni se loguea.
     pub(crate) fn auth_status(&self, env: &SandboxEnv) -> Result<(bool, String), String> {
-        let out = self
-            .command(env)
-            .args(["auth", "status", "--json"])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| env.redact(&e.to_string()))?;
+        let out = self.probe(env, &["auth", "status", "--json"])?;
         Ok((
             out.status.success(),
             String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -162,17 +166,22 @@ impl ClaudeCodeCli {
             usage: RunUsage::default(),
             directive: None,
         };
-        // Grupo de procesos propio: al vencer el tope se mata el grupo entero, incluidos los
-        // nietos que heredaron stdout y mantendrían el pipe abierto.
-        let spawned = self
-            .command(env)
-            .args(self.args(spec, request))
-            .current_dir(&request.cwd)
-            .process_group(0)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
+        let invocation = Invocation {
+            program: &self.bin,
+            args: self.args(spec, request),
+            env,
+            cwd: Some(&request.cwd),
+            mounts: &request.mounts,
+            run_id: Some(request.run_id),
+        };
+        // El launcher da grupo de procesos propio (host) o contenedor propio (Docker): al
+        // vencer el tope se mata todo, incluidos los nietos que retendrían el pipe.
+        let spawned = self.launcher.command(&invocation).and_then(|mut cmd| {
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+        });
         let mut child = match spawned {
             Ok(child) => child,
             Err(e) => {
@@ -181,10 +190,13 @@ impl ClaudeCodeCli {
                 });
             }
         };
-        let group = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
+        let handle = self.launcher.handle(&invocation, &child);
+        if let Some(notice) = &request.on_spawn {
+            // Si el worker ya no escucha, la corrida sigue igual.
+            let _ = notice.send(handle.clone());
+        }
         let spool = request.spool_dir.as_deref().and_then(|dir| {
             // Sin spool la corrida sigue: es una red para recuperar, no una condición.
-            let _ = std::fs::write(dir.join("pgid"), format!("{}\n", child.id()));
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -192,12 +204,7 @@ impl ClaudeCodeCli {
                 .ok()
         });
         let spool_redactor = redactor.clone();
-        let kill_group = || {
-            if let Some(pgid) = group {
-                // ESRCH: el grupo ya no existe; no hay nada que matar.
-                let _ = kill_process_group(pgid, Signal::KILL);
-            }
-        };
+        let kill_group = || self.launcher.kill(&handle);
 
         let task = request.task.clone();
         let stdin = child.stdin.take();
@@ -276,6 +283,8 @@ impl ClaudeCodeCli {
             kill_group();
         }
         let exit_code = child.wait().ok().and_then(|s| s.code());
+        // Lee cómo terminó el sandbox (OOM) y lo destruye: después de esto no queda nada vivo.
+        let sandbox_exit = self.launcher.finish(&handle);
         wait_finished(&stdout_reader, DRAIN_GRACE);
         wait_finished(&stderr_reader, DRAIN_GRACE);
         if writer.is_finished() {
@@ -300,7 +309,9 @@ impl ClaudeCodeCli {
             RunOutcome::Failed(FailureKind::UsageLimit { .. } | FailureKind::RateLimited { .. })
         );
         let after_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let outcome = if timed_out && !limit_seen {
+        let outcome = if sandbox_exit.oom_killed && !limit_seen {
+            RunOutcome::Failed(FailureKind::OutOfMemory { after_ms })
+        } else if timed_out && !limit_seen {
             RunOutcome::Failed(FailureKind::Timeout { after_ms })
         } else if cancelled && !limit_seen {
             RunOutcome::Failed(FailureKind::Cancelled { after_ms })

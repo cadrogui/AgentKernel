@@ -157,6 +157,116 @@ pub struct RecoveryCandidate {
     pub lease_until: Option<DateTime<Utc>>,
     /// `lease_until` ya pasó según el reloj de la base.
     pub lease_expired: bool,
+    /// Lo que hay que matar de la corrida, si ya se lanzó (ADR-0019).
+    pub sandbox: Option<SandboxRef>,
+    /// Ya se confirmó muerto: no se vuelve a matar (el pid pudo reutilizarse).
+    pub sandbox_released: bool,
+}
+
+/// Qué matar de una corrida (deuda R2: vive en la base, no en el spool).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SandboxRef {
+    Host { pgid: i32 },
+    Docker { container: String },
+}
+
+/// Registra qué matar de la corrida apenas se lanzó el proceso.
+pub async fn set_sandbox(
+    conn: &mut PgConnection,
+    id: RunId,
+    sandbox: &SandboxRef,
+) -> Result<(), StoreError> {
+    let (kind, pgid, container) = match sandbox {
+        SandboxRef::Host { pgid } => ("host", Some(*pgid), None),
+        SandboxRef::Docker { container } => ("docker", None, Some(container.as_str())),
+    };
+    sqlx::query(
+        "UPDATE runs SET sandbox = $2, sandbox_pgid = $3, sandbox_container = $4,
+            sandbox_released_at = NULL
+         WHERE id = $1",
+    )
+    .bind(id.as_uuid())
+    .bind(kind)
+    .bind(pgid)
+    .bind(container)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// El sandbox de la corrida se confirmó muerto o destruido.
+pub async fn release_sandbox(conn: &mut PgConnection, id: RunId) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE runs SET sandbox_released_at = now()
+         WHERE id = $1 AND sandbox IS NOT NULL AND sandbox_released_at IS NULL",
+    )
+    .bind(id.as_uuid())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Resultado del driver con su motivo (`completed`, `oom`, `timeout`, ...).
+pub async fn set_driver_outcome(
+    conn: &mut PgConnection,
+    id: RunId,
+    outcome: &str,
+) -> Result<(), StoreError> {
+    sqlx::query("UPDATE runs SET driver_outcome = $2 WHERE id = $1")
+        .bind(id.as_uuid())
+        .bind(outcome)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Estado de una corrida para el reconciliador de contenedores (ADR-0019).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunLiveness {
+    pub ended: bool,
+    pub job_leased: bool,
+    pub job_worker_id: Option<String>,
+    pub lease_expired: bool,
+}
+
+/// `None` si la corrida no existe (p. ej. el contenedor es de otra base).
+pub async fn liveness(
+    conn: &mut PgConnection,
+    id: RunId,
+) -> Result<Option<RunLiveness>, StoreError> {
+    let row = sqlx::query(
+        "SELECT r.ended_at IS NOT NULL AS ended, j.state = 'leased' AS job_leased, j.worker_id,
+            COALESCE(j.lease_until < now(), false) AS lease_expired
+         FROM runs r JOIN jobs j ON j.id = r.job_id
+         WHERE r.id = $1",
+    )
+    .bind(id.as_uuid())
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| {
+        Ok(RunLiveness {
+            ended: row.try_get("ended")?,
+            job_leased: row.try_get("job_leased")?,
+            job_worker_id: row.try_get("worker_id")?,
+            lease_expired: row.try_get("lease_expired")?,
+        })
+    })
+    .transpose()
+}
+
+fn decode_sandbox(row: &sqlx::postgres::PgRow) -> Result<Option<SandboxRef>, StoreError> {
+    let kind: Option<String> = row.try_get("sandbox")?;
+    let pgid: Option<i32> = row.try_get("sandbox_pgid")?;
+    let container: Option<String> = row.try_get("sandbox_container")?;
+    match (kind.as_deref(), pgid, container) {
+        (None, _, _) => Ok(None),
+        (Some("host"), Some(pgid), _) => Ok(Some(SandboxRef::Host { pgid })),
+        (Some("docker"), _, Some(container)) => Ok(Some(SandboxRef::Docker { container })),
+        (Some(other), _, _) => Err(StoreError::Corrupt {
+            column: "sandbox",
+            value: other.to_string(),
+        }),
+    }
 }
 
 /// Registra dónde quedó el spool local de la corrida (`<host>:<directorio>`, ADR-0018).
@@ -174,9 +284,9 @@ pub async fn set_spool_ref(
 }
 
 /// Corridas con spool en `spool_ref` que pueden necesitar recuperación, de la más vieja a la
-/// más nueva: abiertas, de la última semana sin ningún asiento, o cerradas por lease vencido
-/// en la última hora (su CLI puede seguir viva). Solo las de este host y directorio: las de
-/// otros no ocupan el lote.
+/// más nueva: abiertas, de la última semana sin ningún asiento, cerradas por lease vencido en
+/// la última hora (su CLI puede seguir viva) o del último día con un sandbox sin confirmar
+/// muerto. Solo las de este host y directorio: las de otros no ocupan el lote.
 pub async fn recovery_candidates(
     conn: &mut PgConnection,
     spool_ref: &str,
@@ -187,13 +297,17 @@ pub async fn recovery_candidates(
             r.ended_at IS NOT NULL AS ended,
             EXISTS (SELECT 1 FROM ledger_entries l WHERE l.run_id = r.id) AS has_ledger,
             j.state = 'leased' AS job_leased, j.worker_id, j.lease_until,
-            COALESCE(j.lease_until < now(), false) AS lease_expired
+            COALESCE(j.lease_until < now(), false) AS lease_expired,
+            r.sandbox, r.sandbox_pgid, r.sandbox_container,
+            r.sandbox_released_at IS NOT NULL AS sandbox_released
          FROM runs r JOIN jobs j ON j.id = r.job_id
          WHERE r.spool_ref = $1
            AND (r.ended_at IS NULL
                 OR (r.started_at > now() - interval '7 days'
                     AND NOT EXISTS (SELECT 1 FROM ledger_entries l WHERE l.run_id = r.id))
-                OR (r.outcome = 'lease_expired' AND r.ended_at > now() - interval '1 hour'))
+                OR (r.outcome = 'lease_expired' AND r.ended_at > now() - interval '1 hour')
+                OR (r.sandbox IS NOT NULL AND r.sandbox_released_at IS NULL
+                    AND r.started_at > now() - interval '1 day'))
          ORDER BY r.started_at, r.id
          LIMIT $2",
     )
@@ -215,6 +329,8 @@ pub async fn recovery_candidates(
                 job_worker_id: row.try_get("worker_id")?,
                 lease_until: row.try_get("lease_until")?,
                 lease_expired: row.try_get("lease_expired")?,
+                sandbox: decode_sandbox(row)?,
+                sandbox_released: row.try_get("sandbox_released")?,
             })
         })
         .collect()

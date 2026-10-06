@@ -246,6 +246,7 @@ fn missing_binary_is_a_failed_run_not_a_panic() {
         tenant: internal_tenant(),
         internal_tenant: internal_tenant(),
         claude_bin: fixtures().join("no-existe"),
+        launcher: std::sync::Arc::new(ak_drivers::HostLauncher),
         probe_env: base_env(),
         allowed_env: common::test_allowed_env(),
     });
@@ -282,13 +283,17 @@ fn health_check_accepts_the_setup_token_login() {
 }
 
 #[test]
-fn spool_records_pgid_and_redacted_stream_that_replays_to_the_same_usage() {
+fn spawn_notice_and_redacted_stream_that_replays_to_the_same_usage() {
     let mut s = common::scenario("success");
     let spool = tempfile::tempdir().unwrap();
     s.request.spool_dir = Some(spool.path().to_path_buf());
+    let (tx, rx) = std::sync::mpsc::channel();
+    s.request.on_spawn = Some(tx);
     let result = dev_profile().run(&s.request);
-    let pgid: i32 = common::read(&spool, "pgid").trim().parse().unwrap();
-    assert!(pgid > 1);
+    // El grupo de procesos llega por el aviso (va a `runs`), no a un archivo del spool.
+    let handle = rx.try_recv().unwrap();
+    assert!(matches!(handle, ak_drivers::SandboxHandle::ProcessGroup(pgid) if pgid > 1));
+    assert!(!spool.path().join("pgid").exists());
     let stream = common::read(&spool, "stream.jsonl");
     let replayed = ak_drivers::usage_from_stream(&stream, &SandboxEnv::new());
     assert_eq!(replayed, result.usage);

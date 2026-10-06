@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use ak_domain::TenantId;
 use ak_drivers::SandboxEnv;
+use ak_supervisor::{CLIENT_ENV, DockerSettings};
 use uuid::Uuid;
 
 pub const DEFAULT_MAX_RUNS_PER_DAY: u32 = 5;
@@ -19,6 +20,10 @@ const DEFAULT_LEASE_TTL_SECS: u64 = 60;
 const DEFAULT_LEASE_GRACE_SECS: u64 = 10;
 const DEFAULT_POLL_INTERVAL_MS: u64 = 1000;
 const DEFAULT_PRICES_FILE: &str = "policies/prices.toml";
+const DEFAULT_SANDBOX_IMAGE: &str = "ak-sandbox:dev";
+const DEFAULT_SANDBOX_CPUS: &str = "2";
+const DEFAULT_SANDBOX_MEMORY: &str = "2g";
+const DEFAULT_SANDBOX_PIDS: u64 = 512;
 
 /// Variable que siempre pasa del worker al agente. `HOME` no: cada corrida tiene el suyo,
 /// vacío (`<run>/.home`), y el login llega por `CLAUDE_CODE_OAUTH_TOKEN` en `AK_AGENT_ENV`.
@@ -37,6 +42,16 @@ pub enum ConfigError {
     Missing(&'static str),
     #[error("valor inválido en {name}: {value:?}")]
     Invalid { name: &'static str, value: String },
+}
+
+/// Dónde corre la CLI de cada corrida (ADR-0019, `AK_SANDBOX`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SandboxMode {
+    /// Proceso del host con `HOME` y entorno aislados (ADR-0018). No es una frontera de
+    /// seguridad: mismo uid que el worker.
+    Host,
+    /// Un contenedor por corrida (E3-S1).
+    Docker(DockerSettings),
 }
 
 /// Configuración completa del worker. Sin `Debug`: `agent_env` puede llevar credenciales.
@@ -67,6 +82,12 @@ pub struct WorkerConfig {
     pub agent_env: SandboxEnv,
     /// Nombres extra de la lista blanca del proveedor (los de `AK_AGENT_ENV`).
     pub allowed_env: Vec<String>,
+    pub sandbox: SandboxMode,
+    /// Cliente `docker` (`AK_DOCKER_BIN`, por defecto `docker` del `PATH`) y su entorno
+    /// (`HOME`, `PATH`, `DOCKER_*` del worker). También en modo host: la recuperación puede
+    /// tener que eliminar contenedores de una corrida anterior en modo docker.
+    pub docker_bin: PathBuf,
+    pub docker_env: SandboxEnv,
 }
 
 impl WorkerConfig {
@@ -161,6 +182,69 @@ impl WorkerConfig {
             }
         }
 
+        let sandbox = match get("AK_SANDBOX").as_deref().map(str::trim) {
+            None | Some("host") => SandboxMode::Host,
+            Some("docker") => {
+                let cpus =
+                    get("AK_SANDBOX_CPUS").unwrap_or_else(|| DEFAULT_SANDBOX_CPUS.to_owned());
+                if !cpus.trim().parse::<f64>().is_ok_and(|n| n > 0.0) {
+                    return Err(ConfigError::Invalid {
+                        name: "AK_SANDBOX_CPUS",
+                        value: cpus,
+                    });
+                }
+                let memory =
+                    get("AK_SANDBOX_MEMORY").unwrap_or_else(|| DEFAULT_SANDBOX_MEMORY.to_owned());
+                if !valid_memory(&memory) {
+                    return Err(ConfigError::Invalid {
+                        name: "AK_SANDBOX_MEMORY",
+                        value: memory,
+                    });
+                }
+                let pids_limit = u32::try_from(positive("AK_SANDBOX_PIDS", DEFAULT_SANDBOX_PIDS)?)
+                    .map_err(|_| ConfigError::Invalid {
+                        name: "AK_SANDBOX_PIDS",
+                        value: get("AK_SANDBOX_PIDS").unwrap_or_default(),
+                    })?;
+                let network = get("AK_SANDBOX_NETWORK").unwrap_or_else(|| "none".to_owned());
+                // Redes con salida libre: nunca. Otra red se verifica interna al arrancar.
+                if ["host", "bridge", "default"].contains(&network.trim()) {
+                    return Err(ConfigError::Invalid {
+                        name: "AK_SANDBOX_NETWORK",
+                        value: network,
+                    });
+                }
+                let proxy = get("AK_SANDBOX_PROXY");
+                if proxy.is_some() && network == "none" {
+                    return Err(ConfigError::Invalid {
+                        name: "AK_SANDBOX_PROXY",
+                        value: "con AK_SANDBOX_NETWORK=none el proxy es inalcanzable".to_owned(),
+                    });
+                }
+                SandboxMode::Docker(DockerSettings {
+                    image: get("AK_SANDBOX_IMAGE")
+                        .unwrap_or_else(|| DEFAULT_SANDBOX_IMAGE.to_owned()),
+                    cpus: cpus.trim().to_owned(),
+                    memory: memory.trim().to_owned(),
+                    pids_limit,
+                    network: network.trim().to_owned(),
+                    proxy,
+                })
+            }
+            Some(other) => {
+                return Err(ConfigError::Invalid {
+                    name: "AK_SANDBOX",
+                    value: other.to_owned(),
+                });
+            }
+        };
+        let mut docker_env = SandboxEnv::new();
+        for name in CLIENT_ENV {
+            if let Some(value) = lookup(name) {
+                docker_env.set(name, value);
+            }
+        }
+
         Ok(Self {
             worker_id: get("AK_WORKER_ID")
                 .unwrap_or_else(|| format!("ak-worker-{}", std::process::id())),
@@ -195,8 +279,32 @@ impl WorkerConfig {
             )?),
             agent_env,
             allowed_env: passthrough,
+            sandbox,
+            docker_bin: PathBuf::from(get("AK_DOCKER_BIN").unwrap_or_else(|| "docker".to_owned())),
+            docker_env,
         })
     }
+}
+
+/// `<n>[b|k|m|g]`, como `docker run --memory`, y al menos 6 MiB (el mínimo de Docker).
+fn valid_memory(value: &str) -> bool {
+    let v = value.trim().to_ascii_lowercase();
+    let (digits, unit) = match v.char_indices().last() {
+        Some((i, c)) if c.is_ascii_alphabetic() => (&v[..i], &v[i..]),
+        _ => (v.as_str(), "b"),
+    };
+    let factor: u64 = match unit {
+        "b" => 1,
+        "k" => 1 << 10,
+        "m" => 1 << 20,
+        "g" => 1 << 30,
+        _ => return false,
+    };
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(factor))
+        .is_some_and(|bytes| bytes >= 6 << 20)
 }
 
 #[cfg(test)]
@@ -269,6 +377,49 @@ mod tests {
                 .max_runs_per_day,
             1000
         );
+    }
+
+    #[test]
+    fn sandbox_defaults_to_host_and_docker_is_validated() {
+        let config = WorkerConfig::from_lookup(lookup(&MINIMAL)).unwrap();
+        assert_eq!(config.sandbox, SandboxMode::Host);
+        let mut vars = MINIMAL.to_vec();
+        vars.extend([
+            ("AK_SANDBOX", "docker"),
+            ("HOME", "/Users/w"),
+            ("DOCKER_HOST", "unix:///x"),
+        ]);
+        let config = WorkerConfig::from_lookup(lookup(&vars)).unwrap();
+        let SandboxMode::Docker(docker) = &config.sandbox else {
+            panic!("se esperaba docker");
+        };
+        assert_eq!(docker.image, "ak-sandbox:dev");
+        assert_eq!(docker.network, "none");
+        assert_eq!((docker.cpus.as_str(), docker.memory.as_str()), ("2", "2g"));
+        assert_eq!(docker.pids_limit, 512);
+        let keys: Vec<&str> = config.docker_env.keys().collect();
+        assert_eq!(keys, ["DOCKER_HOST", "HOME"]);
+        for (name, bad) in [
+            ("AK_SANDBOX", "vm"),
+            ("AK_SANDBOX_NETWORK", "bridge"),
+            ("AK_SANDBOX_NETWORK", "host"),
+            ("AK_SANDBOX_MEMORY", "1k"),
+            ("AK_SANDBOX_MEMORY", "mucho"),
+            ("AK_SANDBOX_CPUS", "0"),
+            ("AK_SANDBOX_PIDS", "0"),
+            ("AK_SANDBOX_PROXY", "http://p:3128"),
+        ] {
+            let mut vars = MINIMAL.to_vec();
+            vars.extend([("AK_SANDBOX", "docker"), (name, bad)]);
+            if name == "AK_SANDBOX" {
+                vars.retain(|(k, v)| *k != "AK_SANDBOX" || *v == bad);
+            }
+            let err = WorkerConfig::from_lookup(lookup(&vars)).err();
+            assert!(
+                matches!(err, Some(ConfigError::Invalid { name: n, .. }) if n == name),
+                "{name}={bad}: {err:?}"
+            );
+        }
     }
 
     #[test]

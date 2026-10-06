@@ -156,6 +156,13 @@ dependencies = [
 [[package]]
 name = "ak-supervisor"
 version = "0.0.0"
+dependencies = [
+ "ak-domain",
+ "ak-drivers",
+ "tempfile",
+ "thiserror",
+ "uuid",
+]
 
 [[package]]
 name = "ak-telemetry"
@@ -194,6 +201,7 @@ dependencies = [
  "ak-ledger",
  "ak-scheduler",
  "ak-store",
+ "ak-supervisor",
  "ak-telemetry",
  "chrono",
  "rustix",
