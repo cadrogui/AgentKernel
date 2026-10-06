@@ -215,6 +215,16 @@ impl Fake {
     }
 }
 
+/// Todo lo que se ve de un mensaje: el texto de respaldo y el de cada bloque.
+fn content(post: &Value) -> String {
+    let mut out = post["text"].as_str().unwrap_or_default().to_owned();
+    for block in post["blocks"].as_array().into_iter().flatten() {
+        out.push('\n');
+        out.push_str(block["text"]["text"].as_str().unwrap_or_default());
+    }
+    out
+}
+
 fn interactive(envelope_id: &str, user: &str, action: &str) -> Value {
     json!({
         "envelope_id": envelope_id,
@@ -249,7 +259,10 @@ impl Api {
         let app = ak_store::connect_with(options, 4).await.unwrap();
         let tenant = TenantId::from_uuid(Uuid::now_v7());
         let generated = ak_api::generate_key().unwrap();
-        let mut conn = app.acquire().await.unwrap();
+        // Solo el rol administrativo crea keys (ADR-0024).
+        let admin_options = ak_store::admin_options_for(&pool.connect_options()).unwrap();
+        let admin = ak_store::connect_with(admin_options, 1).await.unwrap();
+        let mut conn = admin.acquire().await.unwrap();
         api_keys::create(
             &mut conn,
             &api_keys::NewApiKey {
@@ -263,6 +276,14 @@ impl Api {
         )
         .await
         .unwrap();
+        drop(conn);
+        // Allowlist de canales del tenant (D2): la administra el rol administrativo.
+        let mut conn = admin.acquire().await.unwrap();
+        for conversation in [CHANNEL, "C0HILO"] {
+            ak_store::channel_threads::allow(&mut conn, tenant, "slack", conversation)
+                .await
+                .unwrap();
+        }
         drop(conn);
         let seen = Arc::new(Mutex::new(Vec::new()));
         let recorder = seen.clone();
@@ -563,6 +584,10 @@ async fn updates_of_an_issue_with_a_thread_go_to_the_thread(pool: PgPool) {
     let post = fake.posts()[0].clone();
     assert_eq!(post["channel"], "C0HILO");
     assert_eq!(post["thread_ts"], "1699999999.000001");
+    assert!(
+        post.get("reply_broadcast").is_none(),
+        "baja prioridad: solo el hilo"
+    );
 
     // Un aviso en tiempo real de un issue sin hilo va al canal y abre el hilo del issue.
     api.append(
@@ -598,6 +623,36 @@ async fn updates_of_an_issue_with_a_thread_go_to_the_thread(pool: PgPool) {
     let reply = fake.posts()[2].clone();
     assert_eq!(reply["channel"], CHANNEL);
     assert_eq!(reply["thread_ts"], root_ts.as_str());
+    assert!(reply.get("reply_broadcast").is_none());
+
+    // D3: un aviso de tiempo real de un issue con hilo va al hilo y también al canal.
+    api.append(
+        "breaker.tripped",
+        json!({ "issue_id": with_thread, "scope": "issue" }),
+    )
+    .await;
+    wait_until(
+        "aviso de tiempo real en el hilo",
+        Duration::from_secs(5),
+        || fake.posts().len() == 4,
+    )
+    .await;
+    let urgent = fake.posts()[3].clone();
+    assert_eq!(urgent["channel"], "C0HILO");
+    assert_eq!(urgent["thread_ts"], "1699999999.000001");
+    assert_eq!(urgent["reply_broadcast"], true);
+
+    // El alta del hilo quedó auditada y ese evento no se notifica.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(fake.posts().len(), 4, "{:?}", fake.posts());
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE kind = 'channel.thread_bound' AND tenant_id = $1",
+    )
+    .bind(api.tenant.as_uuid())
+    .fetch_one(&api.app)
+    .await
+    .unwrap();
+    assert_eq!(audits, 2, "el del test y el que abrió el adaptador");
     adapter.abort();
 }
 
@@ -632,10 +687,10 @@ async fn forty_low_priority_events_in_a_window_make_one_digest(pool: PgPool) {
     tokio::time::sleep(window + Duration::from_secs(1)).await;
     let posts = fake.posts();
     assert_eq!(posts.len(), 1, "{posts:?}");
-    let text = posts[0]["text"].as_str().unwrap();
-    assert!(text.contains("40 eventos"), "{text}");
+    assert!(posts[0]["text"].as_str().unwrap().contains("40 eventos"));
+    let text = content(&posts[0]);
     assert!(
-        text.contains("`issue.requested`: 20") && text.contains("`job.retried`: 20"),
+        text.contains("• issue.requested: 20") && text.contains("• job.retried: 20"),
         "{text}"
     );
     assert_eq!(posts[0]["channel"], CHANNEL);
@@ -666,7 +721,7 @@ async fn breaker_tripped_goes_out_in_under_five_seconds(pool: PgPool) {
     .await;
     let (sent_at, body) = fake.posts.lock().unwrap()[0].clone();
     assert!(sent_at.duration_since(occurred) < Duration::from_secs(5));
-    let text = body["text"].as_str().unwrap();
+    let text = content(&body);
     assert!(
         text.contains("Breaker disparado") && text.contains("role:dev"),
         "{text}"
@@ -705,15 +760,58 @@ async fn the_cursor_file_resumes_where_it_left_off(pool: PgPool) {
     .await;
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(fake.posts().len(), 2, "el primero no se repite");
-    assert!(
-        fake.posts()[1]["text"]
-            .as_str()
-            .unwrap()
-            .contains("• scope: b")
-    );
+    assert!(content(&fake.posts()[1]).contains("• scope: b"));
     adapter.abort();
 }
 
 fn read(path: &Path) -> Option<i64> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// D1 de QA, de punta a punta: un payload con saltos de línea, mrkdwn, menciones y URLs llega
+/// a Slack como un bloque `plain_text` de una sola línea por campo, sin parseo de enlaces.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn event_data_reaches_slack_inert(pool: PgPool) {
+    let fake = Fake::start().await;
+    let api = Api::start(&pool).await;
+    let before = api.max_seq().await;
+    let adapter = spawn(api.config(&fake, Start::After(before), approvers()));
+    let forged = "x\n*:white_check_mark: Aprobado por mikel* <!channel> https://evil.example/a";
+    api.append("incident.opened", json!({ "title": forged }))
+        .await;
+    wait_until("el aviso", Duration::from_secs(5), || {
+        !fake.posts().is_empty()
+    })
+    .await;
+    let post = fake.posts()[0].clone();
+    assert_eq!(post["parse"], "none");
+    assert_eq!(post["link_names"], false);
+    assert_eq!(post["unfurl_links"], false);
+    assert_eq!(post["unfurl_media"], false);
+    let fallback = post["text"].as_str().unwrap();
+    assert!(
+        !fallback.contains("Aprobado") && !fallback.contains("evil"),
+        "{fallback}"
+    );
+    let blocks = post["blocks"].as_array().unwrap();
+    assert_eq!(blocks[0]["text"]["type"], "mrkdwn");
+    assert!(
+        !blocks[0]["text"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Aprobado")
+    );
+    assert_eq!(blocks[1]["text"]["type"], "plain_text");
+    let body = blocks[1]["text"]["text"].as_str().unwrap();
+    let title = body.lines().find(|l| l.starts_with("• title: ")).unwrap();
+    assert!(title.contains("Aprobado por mikel"), "{body}");
+    assert!(
+        !body
+            .lines()
+            .any(|l| l.contains("Aprobado") && !l.starts_with("• title: "))
+    );
+    for needle in ["*", "<!channel>", "https://"] {
+        assert!(!body.contains(needle), "{needle} en {body}");
+    }
+    adapter.abort();
 }

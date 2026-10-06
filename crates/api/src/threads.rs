@@ -115,8 +115,10 @@ pub async fn get_thread(
         })
 }
 
-/// Asocia un hilo a un issue. Idempotente: el mismo mapeo responde 200; otro hilo para el
-/// mismo issue y canal (o el mismo hilo para otro issue) responde 409 sin pisar nada.
+/// Asocia un hilo a un issue. La conversación tiene que estar en la allowlist del tenant (si no,
+/// 422) y el alta deja `channel.thread_bound` en el log. Idempotente: el mismo mapeo responde
+/// 200; otro hilo para el mismo issue y canal (o el mismo hilo para otro issue) responde 409 sin
+/// pisar nada.
 #[utoipa::path(
     put, path = "/v1/issues/{id}/threads/{channel}", tag = "issues",
     params(
@@ -158,6 +160,7 @@ pub async fn bind_thread(
         channel.as_db(),
         &request.conversation,
         &request.thread,
+        &format!("api:{} (key {})", who.owner.as_str(), who.prefix),
     )
     .await?
     {
@@ -168,5 +171,10 @@ pub async fn bind_thread(
             channel.as_db()
         ))),
         Bind::IssueNotFound => Err(ApiError::NotFound(format!("el issue {id}"))),
+        Bind::NotAllowed => Err(ApiError::Unprocessable(format!(
+            "la conversación {} no está en la allowlist de {} del tenant",
+            request.conversation,
+            channel.as_db()
+        ))),
     }
 }

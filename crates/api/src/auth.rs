@@ -92,6 +92,11 @@ fn split_token(token: &str) -> Option<(&str, &str)> {
 #[derive(Debug, Clone)]
 pub struct Principal {
     pub key_id: Uuid,
+    pub prefix: String,
+    /// Secreto de la key de este request. Solo se usa para que la base verifique la autoría de
+    /// una acción humana (`reopen_issue_with_key`; E6-S3 hará lo mismo al aprobar): la app puede
+    /// leer `api_keys`, así que un id o un hash no prueban nada (ADR-0024).
+    pub proof: Secret<String>,
     pub tenant: TenantId,
     pub owner: HumanId,
     pub scopes: BTreeSet<Scope>,
@@ -122,10 +127,13 @@ pub async fn authenticate(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let token = match request.headers().get(AUTHORIZATION) {
-        None => return ApiError::MissingCredentials.into_response(),
-        Some(value) => match value.to_str().ok().and_then(|v| v.strip_prefix("Bearer ")) {
-            Some(token) => Secret::new(token.trim().to_owned()),
+    let mut values = request.headers().get_all(AUTHORIZATION).iter();
+    let token = match (values.next(), values.next()) {
+        (None, _) => return ApiError::MissingCredentials.into_response(),
+        // Dos headers: no se elige uno (un proxy y el cliente podrían no coincidir en cuál vale).
+        (Some(_), Some(_)) => return ApiError::InvalidCredentials.into_response(),
+        (Some(value), None) => match value.to_str().ok().and_then(bearer_token) {
+            Some(token) => Secret::new(token.to_owned()),
             None => return ApiError::InvalidCredentials.into_response(),
         },
     };
@@ -137,6 +145,15 @@ pub async fn authenticate(
         }
         Err(err) => err.into_response(),
     }
+}
+
+/// Credencial de `Bearer <token>`. El esquema no distingue mayúsculas (RFC 7235 §2.1).
+fn bearer_token(value: &str) -> Option<&str> {
+    let (scheme, token) = value.trim().split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then(|| token.trim())
+        .filter(|t| !t.is_empty())
 }
 
 async fn resolve(pool: &PgPool, token: &Secret<String>) -> Result<Principal, ApiError> {
@@ -159,6 +176,8 @@ async fn resolve(pool: &PgPool, token: &Secret<String>) -> Result<Principal, Api
         .collect::<Result<_, _>>()?;
     Ok(Principal {
         key_id: key.id,
+        prefix: key.prefix,
+        proof: Secret::new(secret.to_owned()),
         tenant: key.tenant_id,
         owner: HumanId::new(key.owner),
         scopes,
@@ -235,9 +254,27 @@ mod tests {
     }
 
     #[test]
+    fn bearer_scheme_is_case_insensitive() {
+        for value in [
+            "Bearer t",
+            "bearer t",
+            "BEARER t",
+            "BeArEr   t ",
+            " Bearer t",
+        ] {
+            assert_eq!(bearer_token(value), Some("t"), "{value:?}");
+        }
+        for value in ["Basic t", "Bearer", "Bearer ", "Bearert", "Token t", ""] {
+            assert_eq!(bearer_token(value), None, "{value:?}");
+        }
+    }
+
+    #[test]
     fn operate_and_approve_imply_read_but_not_each_other() {
         let with = |scopes: &[Scope]| Principal {
             key_id: Uuid::nil(),
+            prefix: "0".repeat(16),
+            proof: Secret::new(String::new()),
             tenant: TenantId::INTERNAL,
             owner: HumanId::new("ana"),
             scopes: scopes.iter().copied().collect(),

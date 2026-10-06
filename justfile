@@ -9,6 +9,9 @@ compose := "docker compose -f infra/docker-compose.yml"
 # AK_APP_DATABASE_URL es el usuario de la aplicación (server, worker y pools de los tests).
 export DATABASE_URL := env_var_or_default("DATABASE_URL", "postgres://agentkernel:agentkernel@127.0.0.1:5433/agentkernel")
 export AK_APP_DATABASE_URL := env_var_or_default("AK_APP_DATABASE_URL", "postgres://agentkernel_app:agentkernel_app@127.0.0.1:5433/agentkernel")
+# Rol administrativo (ADR-0024): solo `akctl key ...`, `db-up` y los tests. NO se exporta a
+# todas las recetas: ak-server y ak-worker nunca deben recibirlo (y abortan si lo ven).
+admin_url := env_var_or_default("AK_ADMIN_DATABASE_URL", "postgres://agentkernel_admin:agentkernel_admin@127.0.0.1:5433/agentkernel")
 
 default:
     @just --list
@@ -22,11 +25,11 @@ dev: migrate
     # El worker no arranca sin AK_CLAUDE_BIN explícito (ADR-0018): sin él, solo el server.
     if [[ -z "${AK_CLAUDE_BIN:-}" ]]; then
         echo "just dev: AK_CLAUDE_BIN no definido; corre solo ak-server (ver README, 'Correr el worker')" >&2
-        "$bin/ak-server" serve
+        env -u AK_ADMIN_DATABASE_URL "$bin/ak-server" serve
         exit $?
     fi
-    "$bin/ak-server" serve & server=$!
-    "$bin/ak-worker" & worker=$!
+    env -u AK_ADMIN_DATABASE_URL "$bin/ak-server" serve & server=$!
+    env -u AK_ADMIN_DATABASE_URL "$bin/ak-worker" & worker=$!
     trap 'kill "$server" "$worker" 2>/dev/null || true' INT TERM EXIT
     # bash 3.2 (macOS) no tiene `wait -n`: se sondea hasta que caiga cualquiera de los dos.
     while kill -0 "$server" 2>/dev/null && kill -0 "$worker" 2>/dev/null; do sleep 1; done
@@ -34,47 +37,51 @@ dev: migrate
     exit 1
 
 # Esqueleto de punta a punta con el `claude` FALSO: crea un issue, lo corre el worker hasta terminar y muestra el estado
-demo: migrate
-    #!/usr/bin/env bash
-    set -euo pipefail
-    cargo build --quiet -p ak-worker -p ak-cli
-    bin="${CARGO_TARGET_DIR:-target}/debug"
-    workspaces="$(mktemp -d "${TMPDIR:-/tmp}/ak-demo.XXXXXX")"
-    trap 'rm -rf "$workspaces"' EXIT
-    "$bin/akctl" issue create --role dev \
-        --title "Demo: actualizar el título del README" \
-        --body "Cambiar '# Proyecto' por '# Proyecto X' en README.md." \
-        --verify-cmd "test -d ."
-    # Nunca la CLI real: el binario es el falso de los tests y el escenario va por AK_AGENT_ENV.
-    AK_CLAUDE_BIN="$PWD/crates/drivers/tests/fixtures/fake-claude" \
-    AK_ROLES_DIR="$PWD/crates/ak-worker/tests/fixtures/roles" \
-    AK_WORKSPACES_DIR="$workspaces" \
-    AK_PRICES_FILE="$PWD/policies/prices.toml" \
-    AK_PRICE_VERSION="$(git log -1 --format=%h -- policies/prices.toml 2>/dev/null || echo sin-git)" \
-    AK_MAX_RUNS_PER_DAY="${AK_DEMO_MAX_RUNS:-20}" \
-    AK_AGENT_ENV=FAKE_CLAUDE_SCENARIO \
-    FAKE_CLAUDE_SCENARIO=success \
-    RUST_LOG="${RUST_LOG:-warn}" \
-        "$bin/ak-worker" --until-idle
-    "$bin/akctl" status
+demo: migrate (_demo "host")
 
 # Como `demo`, pero cada corrida en su contenedor (AK_SANDBOX=docker) con la imagen de TEST (claude FALSO)
-demo-docker: migrate sandbox-test-image
+demo-docker: migrate sandbox-test-image (_demo "docker")
+
+[private]
+_demo sandbox:
     #!/usr/bin/env bash
     set -euo pipefail
-    cargo build --quiet -p ak-worker -p ak-cli
+    cargo build --quiet -p ak-server -p ak-worker -p ak-cli
     bin="${CARGO_TARGET_DIR:-target}/debug"
     workspaces="$(mktemp -d "${TMPDIR:-/tmp}/ak-demo.XXXXXX")"
-    trap 'rm -rf "$workspaces"' EXIT
-    "$bin/akctl" issue create --role dev \
-        --title "Demo en contenedor: actualizar el título del README" \
+    # akctl opera por la API (ADR-0024): server propio en un puerto libre (8080 suele estar
+    # tomado) y una key de la demo creada con el rol administrativo, revocada al salir.
+    port="${AK_DEMO_PORT:-$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')}"
+    api_url="http://127.0.0.1:$port"
+    key="$(AK_ADMIN_DATABASE_URL="{{admin_url}}" "$bin/akctl" key create --owner demo \
+        --scopes read,operate --label "just demo")"
+    prefix="${key:3:16}"
+    env -u AK_ADMIN_DATABASE_URL AK_HTTP_ADDR="127.0.0.1:$port" RUST_LOG="${RUST_LOG:-warn}" \
+        "$bin/ak-server" serve & server=$!
+    cleanup() {
+        kill -INT "$server" 2>/dev/null && wait "$server" 2>/dev/null || true
+        AK_ADMIN_DATABASE_URL="{{admin_url}}" "$bin/akctl" key revoke "$prefix" --by demo \
+            >/dev/null || true
+        rm -rf "$workspaces"
+    }
+    trap cleanup EXIT
+    for _ in $(seq 1 100); do
+        curl -fsS "$api_url/health" >/dev/null 2>&1 && break
+        kill -0 "$server" 2>/dev/null || { echo "just demo: ak-server no arrancó" >&2; exit 1; }
+        sleep 0.1
+    done
+    AK_API_URL="$api_url" AK_API_KEY="$key" "$bin/akctl" issue create --role dev \
+        --title "Demo ({{sandbox}}): actualizar el título del README" \
         --body "Cambiar '# Proyecto' por '# Proyecto X' en README.md." \
         --verify-cmd "test -d ."
-    # Nunca la CLI real: el binario es el falso, dentro de la imagen de test y sin red.
-    AK_SANDBOX=docker \
-    AK_SANDBOX_IMAGE=ak-sandbox-test:dev \
-    AK_SANDBOX_NETWORK=none \
-    AK_CLAUDE_BIN=/opt/fake-claude/fake-claude \
+    # Nunca la CLI real: el binario es el falso de los tests (en docker, dentro de la imagen de
+    # test y sin red) y el escenario va por AK_AGENT_ENV.
+    if [[ "{{sandbox}}" == docker ]]; then
+        export AK_SANDBOX=docker AK_SANDBOX_IMAGE=ak-sandbox-test:dev AK_SANDBOX_NETWORK=none
+        export AK_CLAUDE_BIN=/opt/fake-claude/fake-claude
+    else
+        export AK_CLAUDE_BIN="$PWD/crates/drivers/tests/fixtures/fake-claude"
+    fi
     AK_ROLES_DIR="$PWD/crates/ak-worker/tests/fixtures/roles" \
     AK_WORKSPACES_DIR="$workspaces" \
     AK_PRICES_FILE="$PWD/policies/prices.toml" \
@@ -83,13 +90,13 @@ demo-docker: migrate sandbox-test-image
     AK_AGENT_ENV=FAKE_CLAUDE_SCENARIO \
     FAKE_CLAUDE_SCENARIO=success \
     RUST_LOG="${RUST_LOG:-warn}" \
-        "$bin/ak-worker" --until-idle
-    "$bin/akctl" status
+        env -u AK_ADMIN_DATABASE_URL "$bin/ak-worker" --until-idle
+    AK_API_URL="$api_url" AK_API_KEY="$key" "$bin/akctl" status
 
 # Levanta el Postgres 16 de desarrollo, espera a que esté sano y crea el usuario de la aplicación
 db-up:
     {{compose}} up -d --wait postgres
-    scripts/db-app-user.sh
+    @AK_ADMIN_DATABASE_URL="{{admin_url}}" scripts/db-app-user.sh
 
 # Apaga los contenedores de desarrollo (los datos quedan en el volumen)
 db-down:
@@ -97,7 +104,7 @@ db-down:
 
 # Compila y corre todos los tests del workspace (los de integración usan el Postgres de db-up)
 test: db-up
-    cargo test --workspace --all-targets
+    @AK_ADMIN_DATABASE_URL="{{admin_url}}" cargo test --workspace --all-targets
 
 # clippy con -D warnings y formato verificado
 lint:

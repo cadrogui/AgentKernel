@@ -21,7 +21,7 @@ use axum::Router;
 use axum::http::header::CONTENT_TYPE;
 use axum::middleware;
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityScheme};
 use utoipa::{Modify, OpenApi};
 
@@ -58,6 +58,7 @@ pub struct ApiState {
         handlers::list_ledger,
         handlers::list_events,
         handlers::get_event,
+        handlers::get_stats,
         handlers::list_roles,
         handlers::get_role,
         handlers::approve,
@@ -69,6 +70,7 @@ pub struct ApiState {
         (name = "runs", description = "Corridas"),
         (name = "ledger", description = "Asientos de uso (invariante 3)"),
         (name = "events", description = "Event log canónico"),
+        (name = "stats", description = "Cifras del tenant (akctl status y stats)"),
         (name = "roles", description = "Roles declarados"),
         (name = "approvals", description = "Decisiones R3 (E6-S3)"),
     )
@@ -113,6 +115,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/ledger", get(handlers::list_ledger))
         .route("/events", get(handlers::list_events))
         .route("/events/{id}", get(handlers::get_event))
+        .route("/stats", get(handlers::get_stats))
         .route("/roles", get(handlers::list_roles))
         .route("/roles/{name}", get(handlers::get_role))
         .route("/approvals/{id}/approve", post(handlers::approve))
@@ -122,8 +125,13 @@ pub fn router(state: ApiState) -> Router {
             state.clone(),
             auth::authenticate,
         ))
-        .with_state(state);
+        .with_state(state.clone());
+    // `nest` no cubre `/v1/` (barra final): sin esta ruta caía en el 404 del router de afuera
+    // sin pasar por la auth (L-005). Misma auth y mismo 404 que una ruta inexistente de `/v1`.
+    let v1_root = any(handlers::unknown_route)
+        .layer(middleware::from_fn_with_state(state, auth::authenticate));
     Router::new()
+        .route("/v1/", v1_root)
         .nest("/v1", v1)
         .route("/openapi.json", get(serve_openapi))
 }

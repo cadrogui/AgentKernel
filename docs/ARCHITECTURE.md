@@ -120,7 +120,7 @@ Para el MVP, `ak-server` y `ak-worker` son dos binarios de un monolito modular (
 | Ledger | `crates/ledger` | Rust | Uso canónico, tokens ponderados, precios versionados, presupuestos, circuit breaker | Append-only ledger, Token Bucket, Circuit Breaker | 1 |
 | Modelo del mundo | `crates/worldmodel` | Rust | Grafo tipado (servicio, repo, entorno, deploy, incidente, decisión) proyectado desde el event log | CQRS read model | 2 |
 | API | `crates/api` | Rust (axum, utoipa) | Contrato OpenAPI para UI, canales y CLI; auth | Hexagonal (puerto primario) | 1 |
-| CLI | `crates/cli` (`akctl`) | Rust | Operación, aprobaciones autenticadas, `policy check` para el PEP del sandbox | Command | 1 |
+| CLI | `crates/cli` (`akctl`) | Rust | Operación por la API v1 con una key, aprobaciones autenticadas, administración de keys con el rol administrativo, `policy check` para el PEP del sandbox (ADR-0024) | Command | 1 |
 | Canal Slack | `crates/channels-slack` (binario `ak-slack`) | Rust (reqwest + tokio-tungstenite, Socket Mode; ADR-0027) | Tarjetas R3, comandos, digest, mapeo hilo↔issue; cliente de la API, sin base ni LLM | Adapter, Anti-corruption layer, Aggregator, Command | 1 |
 | Canal Teams | `python/teams-adapter` | Python (M365 Agents SDK, pydantic) | Lo mismo que Slack vía Adaptive Cards; habla con la API Rust | Adapter | 2 |
 | Supervisor | `crates/supervisor` | Rust (bollard) | Sandbox por corrida, límites, egress allowlist, inyección de credenciales, RTK, trazas | Bulkhead, Supervision tree | 1 |
@@ -274,7 +274,7 @@ Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fas
 | `ledger_entries` | id, tenant_id, run_id (FK a `runs`), role, profile, provider, model, input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens, weighted_tokens, cost_micros, price_version, recorded_at. La aplicación solo tiene SELECT e INSERT |
 | `budgets` | scope_kind (tenant/objective/role/procedure), scope_id, period, limit_weighted, limit_cost_micros, soft_pct, hard_pct |
 | `approvals` | id, run_id, action_class, artifact_hash, summary jsonb, state, requested_at, decided_by, decided_at, expires_at, channel_ref |
-| `api_keys` | id, tenant_id, prefix (16 hex, público, único), secret_sha256 (nunca el secreto), owner (humano dueño), label, scopes (`read`/`operate`/`approve`), created_at, revoked_at, revoked_by. La aplicación solo tiene SELECT; crear y revocar van por `create_api_key`/`revoke_api_key` (SECURITY DEFINER, eventos `api_key.created`/`api_key.revoked`); un trigger exige nacer vigente y que lo único que cambie sea la revocación, sin vuelta atrás (ADR-0021) |
+| `api_keys` | id, tenant_id, prefix (16 hex, público, único), secret_sha256 (nunca el secreto), owner (humano dueño), label, scopes (`read`/`operate`/`approve`), created_at, revoked_at, revoked_by. La aplicación solo tiene SELECT; crear y revocar van por `create_api_key`/`revoke_api_key` (SECURITY DEFINER, eventos `api_key.created`/`api_key.revoked`), ejecutables solo por el rol administrativo `agentkernel_admin`, que no tiene ningún otro privilegio (ADR-0024); un trigger exige nacer vigente y que lo único que cambie sea la revocación, sin vuelta atrás (ADR-0021) |
 | `credentials_issued` | id, run_id, approval_id, kind, scope jsonb, issued_at, expires_at. Nunca el secreto |
 | `roles` | name, charter_ref, tools jsonb, skills jsonb, model_defaults, ttl_policy, budget_defaults, capabilities |
 | `policy_versions` | id, git_sha, loaded_at |
@@ -386,14 +386,17 @@ orden:     key ausente/inválida/revocada → 401 (también en rutas inexistente
            → recurso inexistente u otro tenant → 404 → estado → 409
 scopes:    read ⊂ operate, read ⊂ approve; operate ⊄ approve y approve ⊄ operate
 GET  /v1/issues[?state&role&limit&cursor]   GET /v1/issues/{id}          (read)
-POST /v1/issues                             POST /v1/issues/{id}/reopen  (operate; human = owner de la key)
+POST /v1/issues                             POST /v1/issues/{id}/reopen  (operate; human = owner, + key_id/key_prefix)
 GET  /v1/runs[?issue_id]  /v1/runs/{id}  /v1/ledger[?run_id]  /v1/events[?kind]  /v1/events/{id}
+GET  /v1/stats[?period=day|month|all]       (read; akctl status y stats)
 GET  /v1/roles  /v1/roles/{name}            (AK_ROLES_DIR; vacío sin la variable)
 POST /v1/approvals/{id}/approve|reject      (approve; 501 hasta E6-S3)
-GET|PUT /v1/issues/{id}/threads/{slack|teams}  (read | operate; mapeo hilo↔issue, ADR-0027)
+GET|PUT /v1/issues/{id}/threads/{slack|teams}  (read | operate; allowlist del tenant, 422 fuera; ADR-0027)
 GET  /openapi.json                          (sin auth)
 página:    { items, next_cursor|null }; limit 1..200 (50); keyset (momento, id) desc, events por seq
 ```
+
+Auth: `Bearer` sin distinguir mayúsculas; dos headers `Authorization` → 401; `/v1/` con barra final pasa por la auth. Las keys las crea y revoca solo el rol administrativo `agentkernel_admin` (`akctl key`, ADR-0024); `akctl` opera todo lo demás por esta API con una key.
 
 Fuera de v1 hasta sus historias: `objectives`, `key_results` (E8-S3), `policies` (E6-S1), lectura de `approvals` (E6-S3) y pause/resume de rol (la pausa vive en memoria del worker; E5-S3/E9-S2).
 
@@ -409,7 +412,10 @@ identidad: (team_id, user_id) → humano en policies/approvers.toml; fuera de la
 salida:    GET /v1/events?cursor=<seq> cada AK_SLACK_POLL_MS (hasta el bus, E1-S5)
            issue con hilo → al hilo │ incident.*|approval.*|breaker.* → al canal (abre hilo)
            resto → digest, un mensaje por ventana AK_SLACK_DIGEST_SECS
-hilos:     channel_threads (tenant, issue, canal) → (conversation, thread); inmutable
+hilos:     channel_threads (tenant, issue, canal) → (conversation, thread); inmutable; alta solo por
+           bind_channel_thread: conversación en channel_allowlist (rol admin) + channel.thread_bound
+mensajes:  titular mrkdwn de tabla fija + datos en plain_text saneados; parse none, sin link_names
+           ni unfurls; tiempo real de un issue con hilo → al hilo con reply_broadcast
 ```
 
 ## 9. Políticas de tokens

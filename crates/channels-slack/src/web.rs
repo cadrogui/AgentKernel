@@ -6,6 +6,8 @@ use std::time::Duration;
 use ak_telemetry::Secret;
 use serde_json::{Value, json};
 
+use crate::notify::Message;
+
 #[derive(Debug, thiserror::Error)]
 pub enum SlackError {
     /// Red, timeout o 5xx: vale la pena reintentar.
@@ -110,21 +112,30 @@ impl SlackWeb {
             .ok_or_else(|| SlackError::Api("apps.connections.open: sin url".to_owned()))
     }
 
-    /// `chat.postMessage`. Con `thread_ts` responde en el hilo sin avisar al canal.
+    /// `chat.postMessage`. Con `thread_ts` responde en el hilo; con `broadcast` además lo
+    /// muestra en el canal (`reply_broadcast`). Sin parseo de menciones ni enlaces: `parse` en
+    /// `none`, `link_names` y los unfurls apagados; los datos van en un bloque `plain_text`.
     pub async fn post_message(
         &self,
         channel: &str,
         thread_ts: Option<&str>,
-        text: &str,
+        message: &Message,
+        broadcast: bool,
     ) -> Result<Posted, SlackError> {
         let mut body = json!({
             "channel": channel,
-            "text": text,
+            "text": message.fallback(),
+            "blocks": message.blocks(),
+            "parse": "none",
+            "link_names": false,
             "unfurl_links": false,
             "unfurl_media": false,
         });
         if let Some(ts) = thread_ts {
             body["thread_ts"] = json!(ts);
+            if broadcast {
+                body["reply_broadcast"] = json!(true);
+            }
         }
         let value = self
             .call("chat.postMessage", &self.bot_token, &body)

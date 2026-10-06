@@ -91,10 +91,13 @@ dependencies = [
  "ak-ledger",
  "ak-store",
  "ak-telemetry",
+ "axum",
  "chrono",
+ "reqwest",
  "serde",
  "serde_json",
  "sqlx",
+ "tempfile",
  "thiserror",
  "tokio",
  "uuid",
@@ -280,7 +283,6 @@ version = "0.0.0"
 name = "ak-worker"
 version = "0.0.0"
 dependencies = [
- "ak-cli",
  "ak-domain",
  "ak-drivers",
  "ak-ledger",
@@ -1048,9 +1050,9 @@ dependencies = [
 
 [[package]]
 name = "h2"
-version = "0.4.19"
+version = "0.4.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef8e5e5a340588f4452631496976cf8636d4a7ecf600239fdc27615d2530bc16"
+checksum = "7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c18c05b8ab635fc118"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -2328,6 +2330,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",

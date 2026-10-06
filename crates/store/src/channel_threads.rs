@@ -1,5 +1,5 @@
-//! Mapeo hilo↔issue de los canales (E7-S1, ADR-0027). Inmutable: se crea una vez y se lee;
-//! la aplicación no tiene UPDATE ni DELETE sobre `channel_threads`.
+//! Mapeo hilo↔issue de los canales (E7-S1, ADR-0027). Inmutable: se crea una vez, solo por
+//! `bind_channel_thread` (allowlist del tenant + evento de auditoría), y se lee.
 
 use ak_domain::{IssueId, TenantId};
 use chrono::{DateTime, Utc};
@@ -27,6 +27,8 @@ pub enum Bind {
     Conflict,
     /// El issue no existe en el tenant.
     IssueNotFound,
+    /// La conversación no está en la allowlist del tenant.
+    NotAllowed,
 }
 
 fn decode(row: &sqlx::postgres::PgRow) -> Result<ThreadRecord, StoreError> {
@@ -59,8 +61,9 @@ pub async fn get(
     row.as_ref().map(decode).transpose()
 }
 
-/// Asocia el hilo al issue. El issue tiene que ser del tenant; si ya hay un mapeo igual devuelve
-/// `Existing`, y si choca con otro, `Conflict` (sin pisar nada).
+/// Asocia el hilo al issue por `bind_channel_thread`: el issue tiene que ser del tenant y la
+/// conversación estar en su allowlist; el alta deja `channel.thread_bound` con `by`. Un mapeo
+/// igual devuelve `Existing`, y uno que choca, `Conflict` (sin pisar nada).
 pub async fn bind(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -68,36 +71,52 @@ pub async fn bind(
     channel: &str,
     conversation: &str,
     thread: &str,
+    by: &str,
 ) -> Result<Bind, StoreError> {
-    let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM issues WHERE id = $1 AND tenant_id = $2)")
-            .bind(issue.as_uuid())
-            .bind(tenant.as_uuid())
-            .fetch_one(&mut *conn)
-            .await?;
-    if !exists {
-        return Ok(Bind::IssueNotFound);
-    }
-    let inserted = sqlx::query(
-        "INSERT INTO channel_threads (tenant_id, issue_id, channel, conversation, thread)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT DO NOTHING
-         RETURNING issue_id, channel, conversation, thread, created_at",
+    let outcome: String = sqlx::query_scalar("SELECT bind_channel_thread($1, $2, $3, $4, $5, $6)")
+        .bind(tenant.as_uuid())
+        .bind(issue.as_uuid())
+        .bind(channel)
+        .bind(conversation)
+        .bind(thread)
+        .bind(by)
+        .fetch_one(&mut *conn)
+        .await?;
+    let wrap: fn(ThreadRecord) -> Bind = match outcome.as_str() {
+        "created" => Bind::Created,
+        "existing" => Bind::Existing,
+        "conflict" => return Ok(Bind::Conflict),
+        "issue_not_found" => return Ok(Bind::IssueNotFound),
+        "not_allowed" => return Ok(Bind::NotAllowed),
+        other => {
+            return Err(StoreError::Corrupt {
+                column: "bind_channel_thread",
+                value: other.to_owned(),
+            });
+        }
+    };
+    get(conn, tenant, issue, channel)
+        .await?
+        .map(wrap)
+        .ok_or(StoreError::Invalid("bind_channel_thread sin fila"))
+}
+
+/// Agrega una conversación a la allowlist del tenant. Solo con el rol administrativo
+/// (ADR-0024); la app recibe 42501.
+pub async fn allow(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    channel: &str,
+    conversation: &str,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO channel_allowlist (tenant_id, channel, conversation) VALUES ($1, $2, $3)
+         ON CONFLICT DO NOTHING",
     )
     .bind(tenant.as_uuid())
-    .bind(issue.as_uuid())
     .bind(channel)
     .bind(conversation)
-    .bind(thread)
-    .fetch_optional(&mut *conn)
+    .execute(conn)
     .await?;
-    if let Some(row) = inserted {
-        return Ok(Bind::Created(decode(&row)?));
-    }
-    match get(conn, tenant, issue, channel).await? {
-        Some(record) if record.conversation == conversation && record.thread == thread => {
-            Ok(Bind::Existing(record))
-        }
-        _ => Ok(Bind::Conflict),
-    }
+    Ok(())
 }

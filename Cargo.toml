@@ -21,9 +21,9 @@ ak-supervisor = { path = "crates/supervisor" }
 ak-telemetry = { path = "crates/telemetry" }
 axum = "0.8.9"
 # Adaptador de Slack (E7-S1, ADR-0027): cliente HTTP de la Web API y de la API propia, y el
-# WebSocket de Socket Mode. TLS con rustls en los dos; en los tests todo va a falsos locales.
+# WebSocket de Socket Mode. TLS con rustls en los dos (el crate agrega `rustls` a `reqwest`); en
+# los tests todo va a falsos locales.
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "http2", "charset"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 # API keys (E9-S1, ADR-0021): secreto de getrandom, SHA-256 en hex y comparación en tiempo constante.
 getrandom = "0.3.4"
@@ -39,6 +39,9 @@ hmac = "0.12"
 # chrono sin `clock`: el dominio no lee la hora del sistema.
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
 proptest = "1"
+# Cliente HTTP de `akctl` contra la API v1 (E9-S2, ADR-0024). Sin TLS: en dev la API es local; si
+# un entorno exige https, se agrega la feature de rustls ahí (igual que OTLP).
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "query"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Grupos de procesos de la CLI (E4-S2, huérfanos del worker) y el nombre del host del spool.
