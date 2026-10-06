@@ -296,3 +296,6 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - (D) E5-S2 presupuestos + E5-S3 breaker (+ E6-S1 riesgo) · ADR-0022 · L-110+ · migraciones 2026100713xxxx.
 - Los dos QA reciben cada rama al terminar; merge a main cuando aprueban. Sin modelo real hasta que lo apruebe el usuario.
 - Próxima tanda prevista: E9-S2 akctl completo (tras E9-S1), E2-S4 prioridad y bulkheads, E1-S2 ingress de GitHub, E6-S2 Cedar (tras E6-S1), E4-S3 decoradores.
+
+### 2026-10-06 (E9-S1 mergeada)
+- E9-S1 mergeada (QA ok): 200 tests, las 5 recetas y el demo en verde. Defecto medio de diseño: la app puede crear API keys `approve` arbitrarias con `create_api_key`. Queda como criterio de aceptación de E6-S3 (BACKLOG) y se arregla ya en E9-S2 (rol administrativo). Los bajos (Authorization duplicado, `/v1/` con barra final, esquema `bearer` en minúsculas, `key_id` en `issue.reopened`) también pasan a E9-S2.

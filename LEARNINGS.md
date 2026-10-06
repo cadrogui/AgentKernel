@@ -434,3 +434,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: un test que cuenta eventos filtra por `kind` (o crea las credenciales en otro tenant). Toda función de auditoría nueva se revisa contra los tests que cuentan filas de `events`.
 - Trigger: un test que compara `count` o largo de `/v1/events` y crea keys, aprobaciones u otra cosa auditada en el setup.
 - Aplicaciones: 1
+
+### L-077 · Una función SECURITY DEFINER concedida a la app sigue siendo poder de la app · 2026-10-06 · estado: ACTIVA
+- Síntoma: QA, con las credenciales de `agentkernel_app`, llamó a `create_api_key` y creó una key `approve` para cualquier tenant, con un owner arbitrario y un hash elegido (secreto conocido). Así podría suplantar al humano auditado.
+- Causa raíz: se usó `SECURITY DEFINER` para restringir el CÓMO (validaciones, evento) y no el QUIÉN: concederla a la app le da a la app ese poder entero.
+- Regla: toda operación que otorga poder humano (crear credenciales, aprobar, cambiar límites) vive en un rol administrativo distinto, con su propia URL, que la app nunca tiene. Antes de conceder una función privilegiada a la app, preguntarse qué puede hacer un agente comprometido con ella.
+- Trigger: `GRANT EXECUTE … TO agentkernel_app` sobre una función que crea o eleva identidades o permisos.
+- Aplicaciones: 1
