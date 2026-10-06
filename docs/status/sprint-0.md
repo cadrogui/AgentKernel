@@ -329,3 +329,6 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 - **E9-S2:** QA cierra con un defecto medio. La app puede fabricar reaperturas a nombre de otro usando un `key_id` sin el secreto. Se arregla en el mismo PR verificando el secreto en la base.
 - **Presupuestos/clasificador:** corregidos, en re-QA. 34 de 37 casos dan R3; 3 de git local quedan en R2 para decisión humana (D5).
 - **E10-S1, compilador de contexto:** entregado, en QA.
+
+### 2026-10-06 (corte por límite de uso)
+- Se cortó la sesión por el límite de uso. Estado de las ramas abiertas en la memoria del proyecto (`project_estado_sprint0.md`). Retomar con re-QA del router y de presupuestos, el fix de E9-S2 y las correcciones de E10-S1.
