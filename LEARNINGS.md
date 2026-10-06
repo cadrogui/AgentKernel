@@ -348,3 +348,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: agregar o cambiar un archivo en `migrations/` sin cambiar código de `ak-store`.
 - Aplicaciones: 1
 
+
+### L-067 · Un trigger BEFORE UPDATE no protege contra INSERT · 2026-10-06 · estado: ACTIVA
+- Síntoma: QA, como `agentkernel_app`, insertó issues nuevos ya en `queued` con `requeue_reason='reopen'` y en `leased` con `attempts=5`, saltándose `issues_guard` y la reapertura humana.
+- Causa raíz: se protegieron las transiciones (UPDATE) y no el estado inicial (INSERT); un registro nuevo con historia fabricada equivale a una transición prohibida.
+- Regla: toda guarda de estado tiene dos caras: BEFORE UPDATE (aristas y contadores monótonos) y BEFORE INSERT (estado inicial y contadores en cero). Los tests de privilegios prueban INSERT, UPDATE, DELETE, TRUNCATE y `ON CONFLICT`.
+- Trigger: crear o revisar un trigger o grant que proteja una máquina de estados.
+- Aplicaciones: 1
+
+### L-068 · Un contador que se reinicia cuando llega un evento se rompe con la latencia de los webhooks · 2026-10-06 · estado: ACTIVA
+- Síntoma: el tope de reentradas por eco se reiniciaba si el evento llegaba con el issue fuera de una corrida; con un eco tardío, el bucle siguió 50 vueltas.
+- Causa raíz: se usó el momento de llegada como proxy de "evento externo"; la latencia es arbitraria, así que el proxy no distingue nada.
+- Regla: los topes anti-bucle se reinician solo por transiciones explícitas (cierre, reapertura humana), nunca por la llegada de eventos. La procedencia de un evento (actor propio o externo) se decide en ingress por su contenido, no por el tiempo.
+- Trigger: cualquier contador, tope o ventana que se reinicie por la llegada de datos.
+- Aplicaciones: 1

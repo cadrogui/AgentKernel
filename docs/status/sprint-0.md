@@ -218,3 +218,7 @@ Ordenadas por urgencia. "P" = pregunta que necesita decisión humana; "R" = ries
   - un eco que llega tarde reinicia el contador de reentradas y el bucle no termina (bloquea el cierre);
   - la app puede bajar sus propios topes, así que hacen falta grants por columna;
   - se le suma la integración con el ledger: FK `run_id` y GRANT de solo SELECT/INSERT.
+
+### 2026-10-06 (store/scheduler mergeado; esqueleto completo en piezas)
+- Mergeado E1-S1, E2-S3 y E2-S5, tras 4 rondas de QA: usuario de la app con LOGIN, event log solo por `append_event` SECURITY DEFINER, `wakes_idle_total` medido sobre los datos, tope de attempts y de reentradas impuesto en la base, guardas de INSERT y UPDATE en `issues`, y ledger con FK y append-only para la app. Main en verde: 151 tests y las 4 recetas.
+- Siguiente: integración del worker (lease → corrida del driver con timeout → asiento → transición del issue → verificación simple) y una CLI mínima para crear issues; e2e con el `claude` falso.
