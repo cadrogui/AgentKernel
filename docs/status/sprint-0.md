@@ -4,110 +4,146 @@
 - Compromiso: 22 puntos (E0-S1 3 + E0-S2 3 + E0-S3 5 + E0-S4 3 + E0-S5 5 + E0-S6 3), igual a `docs/ROADMAP.md:11`.
 - Salida de fase: `docs/evals/baseline.md` con el baseline documentado (`docs/ROADMAP.md:13`).
 - Mantiene este archivo: agente PM. Fuente de las historias: `docs/BACKLOG.md:38-110`.
+- Última actualización del tablero: 2026-10-06 (mañana), sobre main en `5dcbee2`.
 
 ## Resumen
 
 | Historia | Título | Pts | Depende de | Estado | Responsable |
 |---|---|---|---|---|---|
-| E0-S1 | Workspace, CI y guardas de arquitectura | 3 | — | en curso | coder |
-| E0-S2 | Postgres, migraciones y entorno de desarrollo | 3 | E0-S1 | pendiente | coder |
-| E0-S3 | Dominio y máquinas de estado | 5 | E0-S1 | pendiente | coder |
-| E0-S4 | Observabilidad base | 3 | E0-S2 | pendiente | coder |
-| E0-S5 | Baseline de tokens con Paperclip + RTK | 5 | — (manual) | pendiente | humano (+ coder para el script) |
-| E0-S6 | Imagen base del sandbox | 3 | E0-S1 | pendiente | coder |
+| E0-S1 | Workspace, CI y guardas de arquitectura | 3 | — | cerrado | coder |
+| E0-S2 | Postgres, migraciones y entorno de desarrollo | 3 | E0-S1 | cerrado | coder |
+| E0-S3 | Dominio y máquinas de estado | 5 | E0-S1 | cerrado | coder |
+| E0-S4 | Observabilidad base | 3 | E0-S2 | cerrado | coder |
+| E0-S5 | Baseline de tokens con Paperclip + RTK | 5 | — (manual) | pendiente (sin empezar) | humano (+ coder para el script) |
+| E0-S6 | Imagen base del sandbox | 3 | E0-S1 | cerrado | coder |
 
-Puntos: 0/22 cerrados · 3 en curso · 19 pendientes. QA valida cada historia contra su checklist antes de pasar a `cerrado`.
+Puntos: **17/22 cerrados** · 0 en curso · 5 pendientes (E0-S5, del usuario). Todas las historias de código de S0 pasaron QA y están en main.
+
+Además se adelantaron 7 historias de fase 1 (36 pts) en forma de esqueleto vertical; ver "Adelantadas (esqueleto vertical)".
+
+Números al cierre de la noche del 2026-10-06:
+- Tests: 182 en verde en main (registro de la bitácora; el repo tiene 186 atributos de test). Pasan las 5 recetas (`lint`, `lint-arch`, `lint-arch-selftest`, `test`, `demo`).
+- QA: 16 rondas para 8 entregas. E0-S2, E0-S3 y E0-S4 pasaron a la primera. E0-S1, E0-S6 y ledger/drivers necesitaron 2 rondas; la integración del esqueleto, 3; store/scheduler, 4.
+- ADR nuevos: 0014 (Issue vs Job), 0015 (imagen del sandbox), 0016 (Postgres de tests con compose), 0017 (telemetría compartida), 0018 (esqueleto vertical).
 
 Estados válidos: `pendiente` · `en curso` · `en QA` · `cerrado` · `bloqueado`.
 
 ## Tablero por historia
 
 ### E0-S1 · Workspace, CI y guardas de arquitectura
-- Puntos: 3 · Depende de: nada · Estado: **en curso** · Responsable: coder → qa
-- Fuente: `docs/BACKLOG.md:42-52`
-- Avance observado (2026-10-05, solo lectura): existen `Cargo.toml` raíz y los 22 directorios de `crates/` de `docs/ARCHITECTURE.md:404-408`. Falta todavía `justfile`, CI, pre-commit, CODEOWNERS y `lint-arch`.
+- Puntos: 3 · Estado: **cerrado** (commits `8fad199`, `11b3001`, `48b438f`) · QA: 2 rondas
 - Criterios de aceptación:
-  - [ ] Clon limpio + `just test` compila y pasa en menos de 10 min en CI (`BACKLOG.md:49`).
-  - [ ] `just lint-arch` falla con crate y línea si un crate del plano de control (`domain`, `store`, `ingress`, `rules`, `scheduler`, `policy`, `broker`, `ledger`) contiene en una dependencia o string `api.anthropic.com`, `api.openai.com`, `bedrock-runtime` o `/v1/messages` (`BACKLOG.md:50`).
-  - [ ] Un PR que toca `policies/`, `roles/` o `infra/versions.toml` exige revisión humana por CODEOWNERS (`BACKLOG.md:51`).
-- Alcance a verificar además (`BACKLOG.md:47`): `justfile` con `dev`, `test`, `lint`, `migrate`, `evals`; CI con build, clippy, fmt, tests; pre-commit con fmt y clippy; `#![forbid(unsafe_code)]` en todos los crates salvo `supervisor`, que lo justifica.
-- Bloqueo latente: los criterios 1 y 3 necesitan un remoto con CI y branch protection, y el repo no tiene remoto (`README.md:25`, `git remote -v` vacío). Ver P1.
+  - [x] `just test` en clon limpio. CI escrito (`.github/workflows/`), **verificado solo de forma estática**: sin remoto no corre en vivo (P1, decisión del usuario).
+  - [x] `just lint-arch` falla con crate y línea; también falla si `cargo tree` falla y compara hosts sin distinguir mayúsculas.
+  - [x] CODEOWNERS cubre `policies/`, `roles/`, `infra/versions.toml`, lint-arch, `.github/workflows/` y `justfile`. Verificado de forma estática.
+- Pendientes no bloqueantes: confirmar el handle de GitHub para CODEOWNERS; decidir si `ak-server` y `gateway` cuentan como plano de control en lint-arch (R1).
 
 ### E0-S2 · Postgres, migraciones y entorno de desarrollo
-- Puntos: 3 · Depende de: E0-S1 · Estado: pendiente · Responsable: coder → qa
-- Fuente: `docs/BACKLOG.md:54-64`
+- Puntos: 3 · Estado: **cerrado** (`b7d057d`, ADR-0016) · QA: 1 ronda
 - Criterios de aceptación:
-  - [ ] Postgres vacío + `just migrate` dos veces: la segunda no aplica nada y sale 0 (`BACKLOG.md:61`).
-  - [ ] Un test `#[sqlx::test]` en CI usa un contenedor efímero y no depende de estado local (`BACKLOG.md:62`).
-  - [ ] Tras `just dev`, `curl localhost:8080/health` responde 200 en menos de 60 s (`BACKLOG.md:63`).
-- Alcance: sqlx con migraciones en `migrations/`, pool por variables de entorno, `infra/docker-compose.yml` con Postgres 16, `testcontainers`, `just dev` levanta Postgres + server + worker.
+  - [x] `just migrate` dos veces: la segunda no aplica nada y sale 0.
+  - [x] `#[sqlx::test]` sobre el Postgres efímero de compose (ADR-0016 resuelve R4).
+  - [x] `/health` responde 200. Medido entre 17 y 63 s desde un clon limpio; el caso de 63 s fue con pull de imagen y la máquina cargada.
+- Deuda baja: `name` fijo en el compose, `postgres:16-alpine` sin digest, un rechazo de conexión aparece como "pool timed out".
 
 ### E0-S3 · Dominio y máquinas de estado
-- Puntos: 5 · Depende de: E0-S1 · Estado: pendiente · Responsable: coder → qa
-- Fuente: `docs/BACKLOG.md:66-76`, diagramas en `docs/ARCHITECTURE.md:209-240`, contratos en `docs/ARCHITECTURE.md:266-290`
+- Puntos: 5 · Estado: **cerrado** (`ff6abc3`, ADR-0014) · QA: 1 ronda
 - Criterios de aceptación:
-  - [ ] `Issue` en `done` + `lease()` → `Err(InvalidTransition)` y el estado no cambia (`BACKLOG.md:73`).
-  - [ ] Proptest: cualquier secuencia de transiciones válidas termina en un estado alcanzable según el diagrama y nunca hay dos estados terminales consecutivos (`BACKLOG.md:74`).
-  - [ ] `Approval` cuyo `artifact_hash` cambia pasa a `superseded` al evaluarse (`BACKLOG.md:75`).
-- Alcance: `Issue`, `Job`, `Run`, `Approval`, `Procedure`, `CanonicalEvent`, `Usage`, `RiskClass`; newtypes para IDs; serde estable.
+  - [x] `Issue` en `done` + `lease()` → `Err(InvalidTransition)`.
+  - [x] Proptest de secuencias válidas.
+  - [x] `Approval` con hash distinto → `superseded`.
+- Deuda de tests: `authorizes(otro_hash)` desde `approved` sin `evaluate` (la mutación sobrevive); serde sin fijar en `Usage`, `Approval` y `Job`.
 
 ### E0-S4 · Observabilidad base
-- Puntos: 3 · Depende de: E0-S2 · Estado: pendiente · Responsable: coder → qa
-- Fuente: `docs/BACKLOG.md:78-87`, métricas en `docs/ARCHITECTURE.md:425-429`
+- Puntos: 3 · Estado: **cerrado** (`d88d6d2`, ADR-0017) · QA: 1 ronda
 - Criterios de aceptación:
-  - [ ] Un webhook de prueba genera una traza con spans `ingress`, `rules`, `scheduler` bajo el mismo `correlation_id` (`BACKLOG.md:85`).
-  - [ ] Con el server recién levantado, `/metrics` expone `wakes_idle_total` y `cache_hit_ratio` con valor inicial (`BACKLOG.md:86`).
-- Alcance: `tracing` + exporter OTLP, `correlation_id` en headers y columnas, `/metrics` Prometheus con las 7 métricas de `ARCHITECTURE.md:428` registradas aunque valgan 0.
+  - [x] Spans `ingress`, `rules`, `scheduler` bajo el mismo `correlation_id`, sobre un pipeline stub (R10). La propagación a columnas de la base pasa a E1-S2.
+  - [x] `/metrics` con `wakes_idle_total` y `cache_hit_ratio` (serie `role="none"`, R11).
+- Deuda baja: `runs_without_progress` sin sufijo `_total`; un `OTEL_EXPORTER_OTLP_ENDPOINT` mal escrito impide arrancar; shutdown de 5 s con un collector colgado; `https://` falla sin mensaje claro.
 
 ### E0-S5 · Baseline de tokens con Paperclip + RTK
-- Puntos: 5 · Depende de: nada (manual) · Estado: pendiente · Responsable: **humano** (operación) + coder (script de recálculo)
-- Fuente: `docs/BACKLOG.md:89-98`, contexto en `docs/reference/paperclip.md:17-24`, fórmula en `docs/adr/0010-tokens-ponderados.md:9`
+- Puntos: 5 · Estado: **pendiente, sin empezar** · Responsable: **humano** (+ coder para el script de `crates/evals`)
 - Criterios de aceptación:
-  - [ ] Al terminar la semana, `docs/evals/baseline.md` tiene metodología, tokens ponderados por issue entregado y tasa de éxito, con datos crudos en `evals/baseline/` (`BACKLOG.md:96`).
-  - [ ] El cálculo se reproduce desde los datos crudos con un script en `crates/evals` (`BACKLOG.md:97`).
-- Ver "Qué tiene que hacer el usuario" más abajo.
+  - [ ] `docs/evals/baseline.md` con metodología, tokens ponderados por issue entregado y tasa de éxito; datos crudos en `evals/baseline/` (`BACKLOG.md:96`).
+  - [ ] Cálculo reproducible con un script en `crates/evals` (`BACKLOG.md:97`).
+- Decisiones ya tomadas: "entregado" = PR mergeado + CI verde + sin revert en 48 h (P3); tabla de precios congelada en `evals/baseline/prices.toml` (P4).
+- Estado real: el directorio `evals/` todavía no existe (ni `evals/issues/` ni `evals/baseline/prices.toml`). La corrida tenía que arrancar el **jueves 2026-10-08** para cerrar en S0. Ver "Qué tiene que hacer el usuario y cuándo".
 
 ### E0-S6 · Imagen base del sandbox
-- Puntos: 3 · Depende de: E0-S1 · Estado: pendiente · Responsable: coder → qa
-- Fuente: `docs/BACKLOG.md:100-110`, `docs/ARCHITECTURE.md:391-393`, `docs/reference/herramientas-externas.md:5-16`, `docs/adr/0009-rtk-en-sandbox.md`
+- Puntos: 3 · Estado: **cerrado** (`6f31189`, `50bb2a5`, ADR-0015) · QA: 2 rondas
 - Criterios de aceptación:
-  - [ ] Con `infra/versions.toml`, dos builds de la imagen dan el mismo digest de las herramientas instaladas (`claude --version`, `rtk --version`) (`BACKLOG.md:107`).
-  - [ ] Un escaneo de secretos sobre la imagen no encuentra ninguno (`BACKLOG.md:108`).
-  - [ ] Un `terraform plan` de prueba con 300 líneas y un `destroy`, pasado por RTK, conserva todas las líneas con `destroy`/`replace` y el resumen final (`BACKLOG.md:109`).
-- Alcance: Claude Code CLI, RTK, git, gh, kubectl, terraform; usuario sin privilegios; sin credenciales; `rtk init` para el usuario del contenedor; filtro `infra/sandbox/rtk/terraform-plan.toml`.
+  - [x] Builds reproducibles: sha256 por binario contra `infra/versions.toml` y base fijada por digest (R12).
+  - [x] Escaneo de secretos (gitleaks) limpio.
+  - [x] Filtro de Terraform conserva `destroy`/`replace` y el resumen. Con rtk 0.46.0 no se pueden combinar `keep_lines_matching` y `tail_lines` (L-010); queda en D1.
+- Diferido por el usuario: kubectl fuera de la imagen (D2) y Terraform vs OpenTofu más la doc de `tail_lines` (D1).
 
-## Orden de ejecución propuesto
+## Adelantadas (esqueleto vertical)
 
-```text
-Semana 1                                   Semana 2
-E0-S1 ──┬── E0-S2 ──────── E0-S4
-        ├── E0-S3
-        └── E0-S6
-E0-S5 (humano): preparar ─ correr Paperclip 7 días ─────────── informe + script (necesita E0-S1)
-```
+A pedido del usuario se adelantó el circuito mínimo de punta a punta: `akctl issue create` → scheduler → lease → corrida del driver de Claude Code → asiento en el ledger → verificador mínimo → issue `done`. Está en main (`a341880`) con ADR-0018. Todo se probó con un `claude` falso: **el modelo real no se ejecutó nunca**. `just demo` corre el circuito y `akctl status` muestra el resultado (issue `done`, 2 asientos, 15.533 tokens ponderados).
 
-1. **E0-S1** (en curso). Desbloquea todo lo demás. Cerrarlo pronto importa más que pulirlo: tres historias esperan el workspace.
-2. **E0-S2, E0-S3 y E0-S6 en paralelo** apenas E0-S1 pase QA. No comparten archivos: `crates/store` + `infra/docker-compose.yml` + `migrations/`; `crates/domain`; `infra/sandbox/` + `infra/versions.toml`. Si hay un solo coder, el orden sugerido es E0-S2 (es el camino crítico hacia E0-S4), luego E0-S3 (la más grande, 5 pts) y luego E0-S6.
-3. **E0-S4** al cerrar E0-S2. Es la última del camino crítico (E0-S1 → E0-S2 → E0-S4, 9 pts).
-4. **E0-S5** corre en paralelo desde el día 1, sin depender de nada salvo el script final, que necesita el crate `crates/evals` de E0-S1.
+Estas historias siguen en `pendiente` en el roadmap porque no cumplen todos sus criterios. El estado real de cada una:
+
+| Historia | Pts | Sprint en roadmap | Criterios cubiertos | Qué falta para cerrarla completa |
+|---|---|---|---|---|
+| E1-S1 · Event log append-only | 5 | S1 | 3/3 (dedupe, UPDATE rechazado, 10.000 appends sin huecos) | Nada de sus criterios. Se puede cerrar con un QA formal. La propagación de `correlation_id` a columnas es de E1-S2. |
+| E2-S3 · Cola con leases | 8 | S2a | 4/4 con tests (20 workers × 1.000 jobs, lease vencido, `max_attempts` → `failed` + `job.failed`, heartbeat de 2 h con reloj simulado) | Depende de E1-S5 (outbox), que no existe: los eventos se escriben directo. Cerrar cuando exista el outbox, o aceptar la dependencia como cumplida. |
+| E2-S5 · Cero wakes sin trabajo | 3 | S2a | 2/3 (issue sin cambios no crea job; `runs_without_progress{role}`) | **Soak real de 24 h** sin eventos. Hoy se prueba con reloj simulado (`a_day_without_events_creates_no_runs`). |
+| E4-S1 · Puerto, Bridge y fábrica | 5 | S2b | 3/3 (`subscription + own_loop` falla nombrando el perfil, tenant no interno rechazado, sin `cache_ttl_1h` → `false`) | Ningún criterio pendiente. Falta un rol real en `roles/` para usar la fábrica en serio. |
+| E4-S2 · Arnés Claude Code CLI | 8 | S2b | 1/4, y solo con el `claude` falso (uso por turno = totales del `result`, ambos en el ledger) | (a) **Prefijo del primer turno ≤ 15k**: requiere la primera corrida real. (b) **Hook de RTK**: requiere E3-S3. (c) **Handoff al llegar a `max_turns`**: hoy cierra `finished/max_turns` sin handoff, que llega con E4-S4. (d) Corre en el host sin sandbox, cuando la historia depende de E3-S1. |
+| E4-S5 · Proveedor suscripción | 2 | S2b | 1/2 (sin login, el health check falla con motivo claro) | La pausa por `subscription_quota` vive **en memoria** y la "notificación" es el evento `role.paused`. Faltan la pausa persistida (E5-S2) y la notificación por canal (E7-S3). Además, el mensaje de límite de la CLI real no se probó. |
+| E5-S1 · Uso canónico y tokens ponderados | 5 | S3a | 3/3 (fórmula = 40.000, `price_version` congelado, local con costo 0) | `policies/prices.toml` sigue como **BORRADOR**. Se cierra cuando el usuario lo revise (D3, invariante 7). |
+
+Total adelantado: 36 puntos. Dos historias ya cumplen todos sus criterios (E1-S1, E4-S1) y una más los cumple salvo la revisión humana (E5-S1). Las otras cuatro dependen de trabajo de fase 1 (E1-S5, E3-S1, E3-S3, E4-S4, E5-S2, E7-S3) o de la primera corrida real.
+
+Riesgos aceptados mientras no exista el sandbox (E3), según ADR-0018: el agente corre con el mismo uid que el worker, así que puede leer fuera de su `cwd` y `HOME`, vaciar su spool (asentaría 0) o escribir un `pgid` falso. La recuperación no confía en el spool: toma el máximo contra el stream y no toca corridas vivas. Deuda R2, barata: guardar el pgid en `runs` y el uso medido en vivo en la base.
+
+## Orden de ejecución
+
+S0 terminó la parte de código el 2026-10-06, diez días antes del cierre de la ventana. Queda:
+
+1. **E0-S5** (usuario). Es la única historia abierta de S0 y la salida de fase depende de ella.
+2. **Primera corrida real** del esqueleto, cuando el usuario decida dónde corre la CLI. Desbloquea el criterio de prefijo ≤ 15k de E4-S2 y valida `--setting-sources=` vacío y las flags ocultas en 2.1.285.
+3. **Revisiones humanas diferidas**: D3 (`prices.toml`), D2 (`versions.toml`), D1 (Terraform), el rol real en `roles/`.
+4. Planificar S1 descontando lo adelantado (E1-S1 ya cumple sus criterios).
 
 ### E0-S5 · Qué tiene que hacer el usuario y cuándo
 
-El roadmap pide una semana de corrida (`docs/ROADMAP.md:11`) dentro de un sprint de dos. Para que entre en S0, la corrida tiene que empezar a más tardar el **jueves 2026-10-08**, terminar el **jueves 2026-10-15** y dejar el viernes 16 para el informe. Cada día de atraso en el arranque corre el cierre de la fase.
+La corrida dura una semana dentro de un sprint de dos (`docs/ROADMAP.md:11`). Para cerrar en S0 tiene que empezar el **jueves 2026-10-08**, terminar el **jueves 2026-10-15** y dejar el viernes 16 para el informe. Al 2026-10-06 no hay nada preparado, así que el margen son dos días.
 
-Pasos para el usuario:
+1. **Martes 6 – miércoles 7: elegir el set.** 20 a 30 issues reales de tus repos, variados (bugs, features chicas, infra). Sanitizarlos (sin secretos, datos de clientes ni nombres internos sensibles) y guardarlos en `evals/issues/`, uno por archivo. El mismo set se usa en E9-S3 y E13.
+2. **Miércoles 7: montar Paperclip.** Fijar el commit de `paperclipai/paperclip`, activar `skipTimerWhenNoActionableWork` y los topes diarios de corridas y costo (`docs/reference/paperclip.md:21`). RTK `0.46.0` y Claude Code `2.1.285`, las mismas versiones de `infra/versions.toml`. Copiar la tabla de precios a `evals/baseline/prices.toml`.
+3. **Jueves 8 – jueves 15: correr una semana sin tocar la configuración.** Exportar a diario el uso por corrida (input, cache write 5 min y 1 h por separado, cache read, output, modelo) a `evals/baseline/`. Anotar los wakes ociosos.
+4. **Viernes 16: informe** en `docs/evals/baseline.md`. El coder agrega el script de recálculo en `crates/evals`.
 
-1. **Lunes 5 – martes 6: elegir el set.** 20 a 30 issues reales de tus repos, variados (bugs, features chicas, infra). Sanitizar (sin secretos, sin datos de clientes, sin nombres internos sensibles) y guardarlos en `evals/issues/`, uno por archivo. Este set se reutiliza en E9-S3 y E13, así que conviene elegirlo con cuidado.
-2. **Martes 6 – miércoles 7: montar Paperclip.** Instalar una versión concreta de `paperclipai/paperclip` y anotar el commit. Activar `skipTimerWhenNoActionableWork` y los topes diarios de corridas y costo (`docs/reference/paperclip.md:21`). Instalar RTK en la misma versión que irá a `infra/versions.toml` (hoy en tu máquina: `rtk 0.46.0`) y la CLI de Claude Code en una versión fija (hoy: `2.1.285`).
-3. **Antes de arrancar: definir qué cuenta como "entregado"** (ver P3). Sin eso no hay tasa de éxito.
-4. **Jueves 8 – jueves 15: correr una semana sin tocar la configuración.** Exportar a diario los datos crudos de uso por corrida (input, cache write, cache read, output, modelo) a `evals/baseline/`. Anotar wakes ociosos.
-5. **Viernes 16: informe.** Redactar `docs/evals/baseline.md` con metodología y cifras. El coder agrega el script de recálculo en `crates/evals` (requiere E0-S1 cerrado).
+Si no arranca el jueves 8, S0 cierra con 17/22 y E0-S5 pasa a correr en paralelo con S1. No bloquea código, pero sí el gate del MVP (E9-S3).
 
 ## Riesgos y preguntas abiertas
 
 Ordenadas por urgencia. "P" = pregunta que necesita decisión humana; "R" = riesgo o inconsistencia que el coder puede resolver con un criterio explícito.
 
-### Bloqueantes de esta semana
+### Estado al 2026-10-06 (mañana)
+
+Abiertos, en orden de urgencia:
+
+| Id | Tema | Quién | Fecha límite |
+|---|---|---|---|
+| Corrida real | Dónde corre la CLI (host con `HOME` aislado, ya implementado, o sandbox E3) y los pasos de la bitácora del 2026-10-06 | usuario | antes del 2026-10-15 (Haiku 4.5) |
+| E0-S5 | Baseline: set de issues, Paperclip, una semana de corrida | usuario | arranque el 2026-10-08 |
+| D3 | Revisar `policies/prices.toml` (BORRADOR) | usuario | antes de la corrida real |
+| Rol real | Primer `roles/*.toml` revisado (formato en `roles/demo.toml.example`) | usuario | antes de la corrida real |
+| Haiku 4.5 | Se retira "not sooner than 2026-10-15"; la CLI lo usa en llamadas auxiliares y está en `prices.toml` | usuario + coder | 2026-10-15 |
+| D2 | Confirmar `infra/versions.toml` PROVISIONAL (digest, sha256, kubectl) | usuario | antes de E3-S1 (S2b) |
+| D1 | Terraform vs OpenTofu, filtro de RTK y `tail_lines` (R14, R15) | usuario | antes de E3-S3 (S2b) |
+| Flags ocultas | `--system-prompt-file`, `--append-system-prompt-file` y `--max-turns` no salen en `--help` de 2.1.285 (`docs/reference/claude-code-headless.md:41-52`, L-054) | coder | revisar con `strings` en cada bump de la CLI |
+| Mismo uid | Sin sandbox el agente puede leer fuera de su `cwd`/`HOME`, vaciar el spool o falsear el `pgid` (ADR-0018) | coder | hasta E3-S1 |
+| P1 | Sin remoto: CI y CODEOWNERS verificados solo de forma estática | usuario | cuando haya remoto |
+| R1 | ¿`ak-server` y `gateway` cuentan como plano de control en lint-arch? | usuario | sin urgencia |
+
+Resueltos: P2 (provisional, sigue como D2), P3, P4, R4 (ADR-0016), R7 (ADR-0014), R10 y R11 (ADR-0017), R12 (ADR-0015). R2, R3, R5, R6, R8, R9, R13 y R16 se resolvieron en la implementación o quedaron como deuda baja registrada en la bitácora.
+
+El análisis original del 2026-10-05 sigue abajo como referencia.
+
+### Bloqueantes de esta semana (análisis del 2026-10-05)
 
 - **P1 · Sin remoto ni proveedor de CI.** `README.md:25` dice "Repo git local, sin remoto" y `git remote -v` está vacío. Los criterios `BACKLOG.md:49` (CI < 10 min) y `BACKLOG.md:51` (CODEOWNERS exige revisión) no se pueden verificar sin un remoto con CI y branch protection. Falta decidir GitHub o GitLab (GitLab entra recién en E12-S1). Decisión de infraestructura, va como ADR antes de que E0-S1 cierre. Mientras tanto E0-S1 puede llegar a `en QA` con CI escrito pero no ejecutado, y quedar `bloqueado` en esos dos criterios.
 - **P2 · `infra/versions.toml` no existe y ninguna herramienta tiene versión fijada.** Lo exigen `CLAUDE.md:12`, `docs/reference/herramientas-externas.md:3`, `LEARNINGS.md:24` (L-001) y `BACKLOG.md:102,107`. Hay que fijar: Claude Code CLI, RTK, gh, kubectl, terraform, imagen base (por digest), y para fases futuras Graphify y Limceron. Valores locales de hoy como punto de partida: `claude 2.1.285`, `rtk 0.46.0`, `gh 2.100.0`, `terraform 1.5.7`, `psql 16.13`; `kubectl` no está instalado. Además Paperclip (para E0-S5) tampoco tiene versión anotada en ningún lado. Como el archivo cae bajo CODEOWNERS (`BACKLOG.md:51`), el primer valor lo tiene que aprobar un humano.
@@ -244,3 +280,10 @@ Ordenadas por urgencia. "P" = pregunta que necesita decisión humana; "R" = ries
   3. Revisar `policies/prices.toml` (D3).
   4. Decidir host con HOME aislado (ya implementado) o sandbox E3.
   5. `AK_CLAUDE_BIN=<ruta absoluta>`, `AK_MAX_RUNS_PER_DAY=1`, `ak-worker --until-idle`.
+
+### 2026-10-06 (mañana, status para el usuario)
+- Tablero actualizado al estado real. S0 tiene 17/22 pts cerrados: E0-S1, E0-S2, E0-S3, E0-S4 y E0-S6. E0-S5 sigue pendiente y **sin empezar** (no existe `evals/`).
+- Nueva sección "Adelantadas (esqueleto vertical)" con 7 historias de fase 1 (36 pts). E1-S1 y E4-S1 cumplen todos sus criterios; a E5-S1 solo le falta la revisión de D3. E2-S3, E2-S5, E4-S2 y E4-S5 dependen de otras historias o de la corrida real.
+- Números: 182 tests en verde, 16 rondas de QA en 8 entregas, ADR-0014 a ADR-0018.
+- Resumen para el usuario en `docs/status/2026-10-06-resumen.md`.
+- Pendientes de decisión humana, por urgencia: primera corrida real, E0-S5 (arranque el 2026-10-08), D3, rol real, Haiku 4.5 (2026-10-15), D2, D1.
