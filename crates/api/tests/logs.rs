@@ -43,8 +43,10 @@ impl<'a> MakeWriter<'a> for Captured {
 async fn api_keys_never_reach_the_logs(pool: PgPool) {
     let options = ak_store::app_options_for(&pool.connect_options()).unwrap();
     let app = ak_store::connect_with(options, 2).await.unwrap();
+    let admin_options = ak_store::admin_options_for(&pool.connect_options()).unwrap();
+    let admin = ak_store::connect_with(admin_options, 1).await.unwrap();
     let generated = ak_api::generate_key().unwrap();
-    let mut conn = app.acquire().await.unwrap();
+    let mut conn = admin.acquire().await.unwrap();
     api_keys::create(
         &mut conn,
         &api_keys::NewApiKey {

@@ -465,6 +465,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado una solicitud sin respuesta tras el timeout, cuando vence, entonces pasa a `expired` (equivale a rechazo; ver `docs/ARCHITECTURE.md §6`) y el issue a `blocked`.
   - Dado un intento de aprobación desde una identidad no autorizada o desde un agente, cuando llega, entonces se rechaza y queda auditado.
   - Dado el usuario de base de datos de la app, cuando intenta crear o revocar una API key (en particular con scope `approve`), entonces Postgres lo rechaza: las keys se gestionan solo desde un rol administrativo propio (QA de E9-S1, ADR-0021).
+  - Dado el usuario de base de datos de la app, cuando registra una aprobación o un rechazo con el `key_id` (o el prefijo, el owner o el `secret_sha256`) de la key de un humano pero sin el secreto de esa key, entonces Postgres lo rechaza (42501): la función de decisión recibe el secreto del request, lo verifica en la base con comparación de tiempo constante y toma al humano del `owner` de la key, nunca de un parámetro (misma garantía que `reopen_issue_with_key`, QA de E9-S2, ADR-0024).
 - Fuera de alcance: aprobaciones multi-firma.
 
 ### E6-S4 · Broker de credenciales
