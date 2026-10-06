@@ -715,3 +715,57 @@ async fn app_user_can_only_append_ledger_entries_for_real_runs(pool: PgPool) {
         .unwrap();
     assert_eq!(count, 1);
 }
+
+/// Re-QA ronda 4: conectada como `agentkernel_app`, la aplicación no puede insertar un issue
+/// con historia (clonar uno bloqueado como ya reencolado, o con intentos gastados).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn app_user_cannot_insert_an_issue_with_history(pool: PgPool) {
+    let app = app_pool(&pool, 1).await;
+    let mut conn = app.acquire().await.unwrap();
+    let base = "INSERT INTO issues (tenant_id, title, risk_class, role, correlation_id";
+    let cases = [
+        ", state) VALUES (gen_random_uuid(), 'x', 'R1', 'coder', gen_random_uuid(), 'queued')",
+        ", state) VALUES (gen_random_uuid(), 'x', 'R1', 'coder', gen_random_uuid(), 'leased')",
+        ", state, block_reason) VALUES (gen_random_uuid(), 'x', 'R1', 'coder', \
+            gen_random_uuid(), 'blocked', 'human_cancel')",
+        ", attempts) VALUES (gen_random_uuid(), 'x', 'R1', 'coder', gen_random_uuid(), 2)",
+        ", pending_reentries) VALUES (gen_random_uuid(), 'x', 'R1', 'coder', gen_random_uuid(), 1)",
+        ", last_event_seq, handled_seq) VALUES (gen_random_uuid(), 'x', 'R1', 'coder', \
+            gen_random_uuid(), 3, 3)",
+        ", last_event_seq) VALUES (gen_random_uuid(), 'x', 'R1', 'coder', gen_random_uuid(), 9)",
+        ", requeue_reason) VALUES (gen_random_uuid(), 'x', 'R1', 'coder', gen_random_uuid(), \
+            'reopen')",
+        ", max_attempts) VALUES (gen_random_uuid(), 'x', 'R1', 'coder', gen_random_uuid(), 21)",
+        ", max_pending_reentries) VALUES (gen_random_uuid(), 'x', 'R1', 'coder', \
+            gen_random_uuid(), 21)",
+    ];
+    for tail in cases {
+        let statement = format!("{base}{tail}");
+        let err = sqlx::query(&statement)
+            .execute(&mut *conn)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            sqlstate(&err).as_deref(),
+            Some("23514"),
+            "{statement}: {err}"
+        );
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM issues")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+
+    // El camino normal sigue andando: nace `open` con el seq del evento de origen.
+    let issue = new_issue(&mut conn, TenantId::from_uuid(Uuid::new_v4())).await;
+    assert_eq!(
+        (
+            issue.state,
+            issue.attempts,
+            issue.last_event_seq,
+            issue.handled_seq
+        ),
+        (IssueState::Open, 0, 1, 0)
+    );
+}

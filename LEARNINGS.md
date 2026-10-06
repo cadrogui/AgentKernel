@@ -341,3 +341,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: cualquier `= 0` sobre un contador de intentos o reentradas, o un GRANT UPDATE de tabla completa.
 - Aplicaciones: 1
 
+### L-066 · `sqlx::migrate!` no se recompila al agregar una migración · 2026-10-06 · estado: ACTIVA
+- Síntoma: con la migración nueva `20261006230000` agregada sin tocar `ak-store`, el test del trigger de INSERT falló: el INSERT pasaba porque el `MIGRATOR` embebido seguía siendo el viejo y la migración nunca se aplicó.
+- Causa raíz: el macro lee `migrations/` en tiempo de compilación y cargo no sabe que ese directorio es una entrada del crate; en rondas anteriores pasó desapercibido porque siempre se tocaba código de `ak-store` a la vez.
+- Regla: `crates/store/build.rs` declara `cargo:rerun-if-changed=../../migrations` (agregado). Si un test que depende de una migración nueva pasa o falla "raro", verificar primero que la migración esté en `_sqlx_migrations` de la base del test.
+- Trigger: agregar o cambiar un archivo en `migrations/` sin cambiar código de `ak-store`.
+- Aplicaciones: 1
+
