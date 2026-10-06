@@ -129,7 +129,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: la guarda no puede probar que un comando compuesto, o con globs que podrían resolver a git, se queda dentro del worktree; además RTK reescribe los comandos.
 - Regla: en un worktree aislado, usar `git -C <worktree> ...` como comando simple, escribir archivos con Write/Edit y no con heredocs, y evitar globs en comandos que incluyan git.
 - Trigger: agente lanzado con `isolation: worktree`.
-- Aplicaciones: 2
+- Aplicaciones: 3 (E0-S4: también rechaza un heredoc a `python3` y argumentos con `[[[`; candidata a promover)
 
 ### L-017 · thiserror formatea campos con `Display` · 2026-10-05 · estado: ACTIVA
 - Síntoma: `#[error("... {decided}")]` no compiló porque el newtype `ArtifactHash` no implementa `Display`; luego un `sed` para arreglarlo dejó el atributo roto.
@@ -166,28 +166,77 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: agente en worktree aislado o salida de un comando que parece incompleta.
 - Aplicaciones: 2 (E1-S1/E2-S3: también rechaza `cd x && python3 - <<EOF`, globs en `cat`/`find` y `sed` con una variable calculada como ruta; se resolvió escribiendo el script con Write y corriéndolo con `python3 <ruta-del-scratchpad>`)
 
-### L-022 · `#[sqlx::test]` de dos worktrees sobre el mismo servidor se pisan · 2026-10-06 · estado: ACTIVA
+### L-040 · `AK_PG_PORT` solo no aísla el Postgres de los tests · 2026-10-06 · estado: ACTIVA
+- Síntoma: riesgo detectado en E0-S4, con otro agente usando el compose en 5433: cambiar solo `AK_PG_PORT` habría reutilizado el proyecto `agentkernel` (lo fija `name:` en el compose) y `just test` habría seguido apuntando a 5433, porque el `DATABASE_URL` por defecto del justfile no lee `AK_PG_PORT`.
+- Causa raíz: tres valores independientes definen "qué Postgres": nombre de proyecto de compose, puerto publicado y URL de conexión.
+- Regla: para un Postgres paralelo, exportar los tres juntos (`COMPOSE_PROJECT_NAME=ak-<historia>`, `AK_PG_PORT`, `DATABASE_URL` con ese puerto), verificar con `lsof` que el puerto está libre y cerrar con `docker compose ... down -v` usando el mismo `COMPOSE_PROJECT_NAME`.
+- Trigger: `lsof -iTCP:5433` muestra un listener o `docker ps` lista `agentkernel-postgres-1` que no levantaste vos.
+- Aplicaciones: 1
+
+### L-041 · `pkill -f` sobre una tarea en background mata también su shell · 2026-10-06 · estado: ACTIVA
+- Síntoma: al cortar `ak-server serve` con `pkill -INT -f "target/debug/ak-server serve"`, la tarea en background terminó con código 1 aunque el server hizo un apagado limpio.
+- Causa raíz: el patrón también coincide con la línea de comando del shell que lanzó la tarea.
+- Regla: para medir el apagado, lanzar el proceso desde un script que guarda `$!`, mandar la señal a ese PID y reportar el `wait`; no leer el código de salida de la tarea si se usó `pkill -f`.
+- Trigger: validar apagado ordenado o códigos de salida de un proceso en background.
+- Aplicaciones: 1
+
+### L-042 · `prometheus-client` renombra los contadores · 2026-10-06 · estado: ACTIVA
+- Síntoma: riesgo de diseño en E0-S4: el backlog nombra un contador sin `_total` (`runs_without_progress{role}`) y `prometheus-client` agrega `_total` a todo contador al codificar.
+- Causa raíz: `prometheus-client` sigue OpenMetrics al pie de la letra; los nombres del backlog y de §12 no.
+- Regla: los nombres de `ARCHITECTURE.md §12` son contrato; se usa el crate `prometheus` (tikv), que expone el nombre tal cual. Cada métrica nueva se agrega a `Metrics` y a la lista del test `metrics_endpoint_exposes_base_metrics_from_startup`.
+- Trigger: agregar una métrica o cambiar de crate de métricas.
+- Aplicaciones: 1
+
+### L-043 · Una familia etiquetada no aparece en `/metrics` hasta tener serie · 2026-10-06 · estado: ACTIVA
+- Síntoma: R11: `cache_hit_ratio{role}` registrado pero ausente del scrape mientras ningún rol lo usa.
+- Causa raíz: las familias `*Vec` de Prometheus solo exponen las combinaciones de etiquetas creadas.
+- Regla: toda familia etiquetada nace con una serie `role="none"` (`ak_telemetry::NO_ROLE`) en `Metrics::new`; el test compara la línea exacta del scrape, no solo el `# TYPE`.
+- Trigger: métrica con etiquetas que debe verse "aunque valga 0".
+- Aplicaciones: 1
+
+### L-044 · Un selftest que fija números de línea se rompe cuando el código crece · 2026-10-06 · estado: ACTIVA
+- Síntoma: `lint-arch-selftest` quedó en rojo en main tras mergear E0-S3: esperaba la violación en `domain/src/lib.rs:2` y `lib.rs` pasó a tener 26 líneas. Lo detectó QA, no el coordinador, que no corrió el selftest después del merge.
+- Causa raíz: el selftest inyectaba en archivos reales y comparaba la línea exacta; el coordinador validó el merge solo con `lint`, `lint-arch` y `test`.
+- Regla: las pruebas negativas inyectan en archivos nuevos propios o comparan con patrones (`:[0-9]+:`). Después de cada merge a main correr TODAS las recetas del CI, incluido `lint-arch-selftest`.
+- Trigger: merge a main; selftests que comparan salidas con posiciones.
+- Aplicaciones: 1
+
+### L-045 · `SET ROLE` no es una frontera si la sesión es del dueño · 2026-10-06 · estado: ACTIVA
+- Síntoma: QA, con el rol `agentkernel_app` aplicado por `SET ROLE`, hizo `RESET ROLE`, desactivó el trigger y reescribió `events`.
+- Causa raíz: la conexión se abría con el usuario dueño de las tablas; el rol restringido era opcional.
+- Regla: la aplicación se conecta con un usuario LOGIN sin privilegios propios (URL separada); las escrituras sensibles pasan por funciones `SECURITY DEFINER` con `search_path` fijo; los permisos se prueban conectando como ese usuario, no con `SET ROLE`.
+- Trigger: cualquier criterio "el rol de la aplicación no puede…".
+- Aplicaciones: 1
+
+### L-046 · Una métrica que el código no puede incrementar siempre vale 0 · 2026-10-06 · estado: ACTIVA
+- Síntoma: `wakes_idle_total` contaba jobs con `trigger` NULL, que el código no puede crear; 50 vueltas verifying→queued sin eventos nuevos dieron idle = 0.
+- Causa raíz: la métrica se definió sobre una condición imposible por construcción, en vez de medir el hecho (corrida sin trabajo accionable nuevo) contra los datos.
+- Regla: toda métrica de invariante se define sobre el hecho observable y lleva un test que la hace subir por un camino real del código, no por SQL crudo.
+- Trigger: una métrica de invariante que "da 0 por construcción".
+- Aplicaciones: 1
+
+### L-047 · `#[sqlx::test]` de dos worktrees sobre el mismo servidor se pisan · 2026-10-06 · estado: ACTIVA
 - Síntoma: riesgo detectado antes de fallar: el Postgres de compose en 5433 ya lo usaba otro worktree mientras otro agente corría tests en paralelo.
 - Causa raíz: sqlx nombra la base de cada test con un hash de la ruta del test (`_sqlx_test_<sha512(path)>`) y al arrancar hace `DROP DATABASE IF EXISTS` de ese nombre. Mismo test en dos worktrees = misma base: uno borra la del otro a mitad de corrida. Además los roles son globales al servidor.
 - Regla: con agentes en paralelo, cada worktree levanta su propio Postgres: `COMPOSE_PROJECT_NAME=<n> AK_PG_PORT=<p> DATABASE_URL=...:<p>/agentkernel just test`, y al terminar `COMPOSE_PROJECT_NAME=<n> docker compose -f infra/docker-compose.yml down -v`. Las migraciones que crean roles toleran que ya existan (`EXCEPTION WHEN duplicate_object OR unique_violation`).
 - Trigger: `docker ps` muestra `agentkernel-postgres-1` levantado por otro y vas a correr `just test`; o una migración con `CREATE ROLE`.
 - Aplicaciones: 1
 
-### L-023 · `FOR UPDATE SKIP LOCKED` no re-evalúa subconsultas con datos nuevos · 2026-10-06 · estado: ACTIVA
+### L-048 · `FOR UPDATE SKIP LOCKED` no re-evalúa subconsultas con datos nuevos · 2026-10-06 · estado: ACTIVA
 - Síntoma: al diseñar `schedule_actionable`, el filtro `issue_is_actionable(i)` (con `NOT EXISTS` sobre `jobs`) podía crear dos jobs para el mismo issue con dos schedulers en paralelo.
 - Causa raíz: en READ COMMITTED, si la fila bloqueada cambió después del snapshot, Postgres re-evalúa el `WHERE` sobre la versión nueva de esa fila (EvalPlanQual), pero las subconsultas sobre otras tablas siguen viendo el snapshot viejo: el job que insertó el otro scheduler no se ve.
 - Regla: si la condición de un `FOR UPDATE` depende de otras tablas, serializar a los escritores (advisory lock por transacción, `pg_try_advisory_xact_lock`) o bloquear también esas filas (`FOR UPDATE OF j, i`). En el checkout se bloquean job e issue en la misma sentencia, siempre en ese orden.
 - Trigger: `FOR UPDATE [SKIP LOCKED]` con `EXISTS`/`NOT EXISTS` o una función que lee otra tabla en el `WHERE`.
 - Aplicaciones: 1
 
-### L-024 · Un `seq` de event log sin huecos no sale de una secuencia · 2026-10-06 · estado: ACTIVA
+### L-049 · Un `seq` de event log sin huecos no sale de una secuencia · 2026-10-06 · estado: ACTIVA
 - Síntoma: riesgo de diseño en E1-S1: con `bigserial`, un lector que avanza por `seq` puede ver N+2 antes que N+1 (orden de commit ≠ orden de `nextval`) y saltearse N+1 para siempre; los rollbacks dejan huecos reales.
 - Causa raíz: `nextval` no es transaccional y se asigna al insertar, no al confirmar.
 - Regla: asignar `seq` bajo el lock de una fila contador (`event_seq`) tomado en la misma transacción del insert (`append_event()`); el lock dura hasta el commit, así que orden de commit = orden de `seq`. Mantener cortas las transacciones que agregan eventos. Probarlo con escritores concurrentes y un lector que exige contigüidad.
 - Trigger: cualquier tabla que se consuma "desde el último id/seq visto" (event log, outbox, proyecciones).
 - Aplicaciones: 1
 
-### L-025 · Clippy `await_holding_lock` también en tests · 2026-10-06 · estado: ACTIVA
+### L-050 · Clippy `await_holding_lock` también en tests · 2026-10-06 · estado: ACTIVA
 - Síntoma: `just lint` falló porque un test tomaba un `std::sync::MutexGuard` y después hacía `.await` (consultas de verificación).
 - Causa raíz: `--all-targets` aplica clippy a los tests con `-D warnings`.
 - Regla: en tests async, copiar lo que se necesita del mutex (`lock().unwrap().clone()`) antes del primer `.await`, o soltar el guard en un bloque.

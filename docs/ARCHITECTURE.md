@@ -425,6 +425,7 @@ Un contenedor por corrida desde la imagen base (`infra/sandbox/`), con límites 
 │   ├── domain/ store/ ingress/ rules/ scheduler/ policy/ broker/ ledger/
 │   ├── worldmodel/ api/ cli/ channels-slack/ supervisor/ drivers/ context/
 │   ├── verifiers/ evals/ procedures/ gateway/ wasm-host/
+│   ├── telemetry/            # logs JSON, OTLP, correlation_id, /metrics (ADR-0017)
 │   ├── ak-server/            # binario: api + ingress + rules + scheduler + policy
 │   └── ak-worker/            # binario: supervisor + drivers + context + verifiers
 ├── python/
@@ -445,8 +446,9 @@ Un contenedor por corrida desde la imagen base (`infra/sandbox/`), con límites 
 
 ## 12. Observabilidad
 
-- `tracing` + OpenTelemetry con `correlation_id` de punta a punta: evento → job → run → asientos → aprobación.
-- Métricas Prometheus: `weighted_tokens_per_delivered_issue`, `cache_hit_ratio{role}`, `wakes_idle_total` (debe ser 0), `rtk_bytes_saved_total`, `approvals_pending_age_seconds`, `crystallization_rate`, `breaker_trips_total`.
+- `tracing` + OpenTelemetry con `correlation_id` de punta a punta: evento → job → run → asientos → aprobación. Todo vive en `ak-telemetry` (ADR-0017): logs JSON a stdout, OTLP/HTTP solo si `OTEL_EXPORTER_OTLP_ENDPOINT` está definido, header `x-correlation-id` (se acepta o se genera un UUIDv7 y se devuelve). Cada span de etapa (`ingress`, `rules`, `scheduler`, …) lleva el campo `correlation_id`.
+- Los secretos se registran solo envueltos en `ak_telemetry::Secret`, que imprime `[REDACTED]` en logs y atributos de trazas (invariante 5).
+- Métricas Prometheus en `GET /metrics` de `ak-server`, registradas desde el arranque: `weighted_tokens_per_delivered_issue`, `cache_hit_ratio{role}`, `wakes_idle_total` (debe ser 0), `rtk_bytes_saved_total`, `approvals_pending_age_seconds`, `crystallization_rate`, `breaker_trips_total`, `runs_without_progress{role}`. Las familias con `role` arrancan con la serie `role="none"`.
 - Trazas completas en object store con retención y redacción.
 
 ## 13. Estrategia de pruebas

@@ -1,0 +1,119 @@
+use axum::Router;
+use axum::http::StatusCode;
+use axum::http::header::CONTENT_TYPE;
+use axum::middleware;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use prometheus::{
+    Encoder, Gauge, GaugeVec, IntCounter, IntCounterVec, Opts, Registry, TextEncoder,
+};
+
+use crate::TelemetryError;
+use crate::correlation::propagate_correlation_id;
+
+/// Valor de `role` de la serie inicial: sin ella, una familia etiquetada no aparece en
+/// `/metrics` hasta el primer uso (R11).
+pub const NO_ROLE: &str = "none";
+
+/// Métricas base de `ARCHITECTURE.md §12` más `runs_without_progress{role}` (BACKLOG E5).
+/// Clonar es barato: comparte los contadores y el registro.
+#[derive(Clone)]
+pub struct Metrics {
+    registry: Registry,
+    pub wakes_idle_total: IntCounter,
+    pub runs_without_progress: IntCounterVec,
+    pub cache_hit_ratio: GaugeVec,
+    pub weighted_tokens_per_delivered_issue: Gauge,
+    pub rtk_bytes_saved_total: IntCounter,
+    pub approvals_pending_age_seconds: Gauge,
+    pub crystallization_rate: Gauge,
+    pub breaker_trips_total: IntCounter,
+}
+
+impl Metrics {
+    pub fn new() -> Result<Self, TelemetryError> {
+        let registry = Registry::new();
+        let metrics = Self {
+            wakes_idle_total: IntCounter::new(
+                "wakes_idle_total",
+                "Despertares sin trabajo accionable; debe ser 0 (invariante 2).",
+            )?,
+            runs_without_progress: IntCounterVec::new(
+                Opts::new(
+                    "runs_without_progress",
+                    "Corridas que terminaron sin cambiar el estado del issue.",
+                ),
+                &["role"],
+            )?,
+            cache_hit_ratio: GaugeVec::new(
+                Opts::new(
+                    "cache_hit_ratio",
+                    "Tokens leídos de cache sobre tokens de entrada, por rol.",
+                ),
+                &["role"],
+            )?,
+            weighted_tokens_per_delivered_issue: Gauge::new(
+                "weighted_tokens_per_delivered_issue",
+                "Tokens ponderados por issue entregado (ADR-0010).",
+            )?,
+            rtk_bytes_saved_total: IntCounter::new(
+                "rtk_bytes_saved_total",
+                "Bytes de salida de herramientas recortados por RTK.",
+            )?,
+            approvals_pending_age_seconds: Gauge::new(
+                "approvals_pending_age_seconds",
+                "Edad de la aprobación R3 pendiente más vieja.",
+            )?,
+            crystallization_rate: Gauge::new(
+                "crystallization_rate",
+                "Fracción de trabajo resuelto por procedimientos cristalizados.",
+            )?,
+            breaker_trips_total: IntCounter::new(
+                "breaker_trips_total",
+                "Disparos del circuit breaker de presupuesto o progreso.",
+            )?,
+            registry,
+        };
+        metrics.register_all()?;
+        metrics.runs_without_progress.with_label_values(&[NO_ROLE]);
+        metrics.cache_hit_ratio.with_label_values(&[NO_ROLE]);
+        Ok(metrics)
+    }
+
+    fn register_all(&self) -> Result<(), TelemetryError> {
+        let r = &self.registry;
+        r.register(Box::new(self.wakes_idle_total.clone()))?;
+        r.register(Box::new(self.runs_without_progress.clone()))?;
+        r.register(Box::new(self.cache_hit_ratio.clone()))?;
+        r.register(Box::new(self.weighted_tokens_per_delivered_issue.clone()))?;
+        r.register(Box::new(self.rtk_bytes_saved_total.clone()))?;
+        r.register(Box::new(self.approvals_pending_age_seconds.clone()))?;
+        r.register(Box::new(self.crystallization_rate.clone()))?;
+        r.register(Box::new(self.breaker_trips_total.clone()))?;
+        Ok(())
+    }
+
+    /// Exposición en formato de texto de Prometheus 0.0.4.
+    pub fn render(&self) -> Result<String, prometheus::Error> {
+        let mut buf = Vec::new();
+        TextEncoder::new().encode(&self.registry.gather(), &mut buf)?;
+        String::from_utf8(buf).map_err(|err| prometheus::Error::Msg(err.to_string()))
+    }
+}
+
+/// Monta `GET /metrics` y el middleware de `correlation_id` sobre un router ya con estado.
+pub fn with_observability(router: Router, metrics: Metrics) -> Router {
+    router
+        .route("/metrics", get(move || serve_metrics(metrics.clone())))
+        .layer(middleware::from_fn(propagate_correlation_id))
+}
+
+async fn serve_metrics(metrics: Metrics) -> Response {
+    match metrics.render() {
+        Ok(body) => ([(CONTENT_TYPE, prometheus::TEXT_FORMAT)], body).into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "no se pudieron serializar las métricas");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}

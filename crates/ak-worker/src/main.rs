@@ -19,9 +19,10 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
+    let _telemetry = ak_telemetry::init("ak-worker")?;
     let pool = ak_store::connect(&DbConfig::from_env()?).await?;
     ak_store::ping(&pool).await?;
-    eprintln!("ak-worker: conectado a Postgres; sin trabajo que tomar todavía");
+    tracing::info!("ak-worker conectado a Postgres; sin trabajo que tomar todavía");
     tokio::signal::ctrl_c().await?;
     pool.close().await;
     Ok(())
