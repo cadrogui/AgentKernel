@@ -33,6 +33,7 @@ Lista viva de lo que necesita una decisión o revisión de Mikel. La mantiene el
 | H4 | **Criterios reformulados por los agentes** | E0-S3 (propiedad de proptest), E6 (timeout → `expired`), E1-S2/E2-S1 (eventos propios), E6-S3 (keys solo desde el rol operador) | Ratificar o corregir; están en `docs/BACKLOG.md` |
 | H5 | **Riesgos aceptados hasta E3** | El agente corre con el mismo uid: puede vaciar su spool (asiento en 0), escribir un pgid falso o leer fuera de su directorio | Aceptar solo con repos descartables hasta que E3-S1 esté en main |
 | H6 | **Configuración de GitHub para el ingress** | Secreto del webhook, `AK_GITHUB_SELF_LOGINS` / `AK_GITHUB_SELF_APP_IDS` (identidad del propio agente) | Necesario para recibir webhooks reales; sin identidad propia configurada, el server no arranca con el secreto puesto. Requiere también remoto o una GitHub App |
+| H7 | **Roles humanos en la base: uno o dos** | `agentkernel_admin` (API keys, rama E9-S2) y `agentkernel_operator` (presupuestos y breaker, rama E5-S2/E5-S3) | Recomiendo mantenerlos separados (separación de funciones: quien emite credenciales no toca límites de gasto). El control de permisos no dejó a un agente unificarlos sin una instrucción tuya |
 
 ## Resueltos
 
