@@ -20,24 +20,25 @@ expect_fail() {
         echo "selftest FALLÓ [$name]: lint-arch pasó y debía fallar" >&2
         exit 1
     fi
-    if ! grep -qF "$pattern" <<< "$out"; then
+    if ! grep -qE "$pattern" <<< "$out"; then
         echo "selftest FALLÓ [$name]: falta '$pattern' en la salida:" >&2
         echo "$out" >&2
         exit 1
     fi
-    echo "selftest ok [$name]: $(grep -F "$pattern" <<< "$out" | head -1)"
+    echo "selftest ok [$name]: $(grep -E "$pattern" <<< "$out" | head -1)"
 }
 
 fresh_copy
 "$REPO/scripts/lint-arch.sh" "$TMP/ws" > /dev/null
 
 fresh_copy
-printf 'pub const URL: &str = "https://api.anthropic.com/v1/messages";\n' >> "$TMP/ws/crates/domain/src/lib.rs"
-expect_fail "string en fuente" "domain:crates/domain/src/lib.rs:2: contiene 'api.anthropic.com'"
+# Archivo nuevo para que la línea esperada no dependa del tamaño de lib.rs.
+printf '// relleno\npub const URL: &str = "https://api.anthropic.com/v1/messages";\n' > "$TMP/ws/crates/domain/src/injected.rs"
+expect_fail "string en fuente" "domain:crates/domain/src/injected\\.rs:2: contiene 'api\\.anthropic\\.com'"
 
 fresh_copy
 printf '\n[dependencies]\nak-drivers = { path = "../drivers" }\n' >> "$TMP/ws/crates/ledger/Cargo.toml"
-expect_fail "dependencia directa" "ledger:crates/ledger/Cargo.toml:12: depende de 'ak-drivers'"
+expect_fail "dependencia directa" "ledger:crates/ledger/Cargo.toml:[0-9]+: depende de 'ak-drivers'"
 
 fresh_copy
 printf '\n[dependencies]\nak-gateway = { path = "../gateway" }\n' >> "$TMP/ws/crates/worldmodel/Cargo.toml"
@@ -49,6 +50,6 @@ mkdir -p "$TMP/ws/crates/fake-openai/src"
 printf '[package]\nname = "async-openai"\nversion = "0.0.0"\nedition = "2024"\n' > "$TMP/ws/crates/fake-openai/Cargo.toml"
 touch "$TMP/ws/crates/fake-openai/src/lib.rs"
 printf '\n[dependencies]\nllm = { package = "async-openai", path = "../fake-openai" }\n' >> "$TMP/ws/crates/policy/Cargo.toml"
-expect_fail "crate externo de LLM renombrado" "policy:crates/policy/Cargo.toml:12: depende de 'async-openai'"
+expect_fail "crate externo de LLM renombrado" "policy:crates/policy/Cargo.toml:[0-9]+: depende de 'async-openai'"
 
 echo "lint-arch selftest: OK"

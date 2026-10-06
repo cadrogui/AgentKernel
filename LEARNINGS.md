@@ -129,7 +129,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: la guarda no puede probar que un comando compuesto, o con globs que podrían resolver a git, se queda dentro del worktree; además RTK reescribe los comandos.
 - Regla: en un worktree aislado, usar `git -C <worktree> ...` como comando simple, escribir archivos con Write/Edit y no con heredocs, y evitar globs en comandos que incluyan git.
 - Trigger: agente lanzado con `isolation: worktree`.
-- Aplicaciones: 3 (E5-S1/E4: rechazados `cd ... && ls` con `for` sobre variable y `git log` encadenado; candidata a promover)
+- Aplicaciones: 4 (E0-S4: también rechaza un heredoc a `python3` y argumentos con `[[[`; E5-S1/E4: rechazados `cd ... && ls` con `for` sobre variable y `git log` encadenado; candidata a promover)
 
 ### L-017 · thiserror formatea campos con `Display` · 2026-10-05 · estado: ACTIVA
 - Síntoma: `#[error("... {decided}")]` no compiló porque el newtype `ArtifactHash` no implementa `Display`; luego un `sed` para arreglarlo dejó el atributo roto.
@@ -166,35 +166,83 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: agente en worktree aislado o salida de un comando que parece incompleta.
 - Aplicaciones: 1
 
-### L-030 · stream-json de Claude Code repite el uso por bloque · 2026-10-06 · estado: ACTIVA
+### L-040 · `AK_PG_PORT` solo no aísla el Postgres de los tests · 2026-10-06 · estado: ACTIVA
+- Síntoma: riesgo detectado en E0-S4, con otro agente usando el compose en 5433: cambiar solo `AK_PG_PORT` habría reutilizado el proyecto `agentkernel` (lo fija `name:` en el compose) y `just test` habría seguido apuntando a 5433, porque el `DATABASE_URL` por defecto del justfile no lee `AK_PG_PORT`.
+- Causa raíz: tres valores independientes definen "qué Postgres": nombre de proyecto de compose, puerto publicado y URL de conexión.
+- Regla: para un Postgres paralelo, exportar los tres juntos (`COMPOSE_PROJECT_NAME=ak-<historia>`, `AK_PG_PORT`, `DATABASE_URL` con ese puerto), verificar con `lsof` que el puerto está libre y cerrar con `docker compose ... down -v` usando el mismo `COMPOSE_PROJECT_NAME`.
+- Trigger: `lsof -iTCP:5433` muestra un listener o `docker ps` lista `agentkernel-postgres-1` que no levantaste vos.
+- Aplicaciones: 1
+
+### L-041 · `pkill -f` sobre una tarea en background mata también su shell · 2026-10-06 · estado: ACTIVA
+- Síntoma: al cortar `ak-server serve` con `pkill -INT -f "target/debug/ak-server serve"`, la tarea en background terminó con código 1 aunque el server hizo un apagado limpio.
+- Causa raíz: el patrón también coincide con la línea de comando del shell que lanzó la tarea.
+- Regla: para medir el apagado, lanzar el proceso desde un script que guarda `$!`, mandar la señal a ese PID y reportar el `wait`; no leer el código de salida de la tarea si se usó `pkill -f`.
+- Trigger: validar apagado ordenado o códigos de salida de un proceso en background.
+- Aplicaciones: 1
+
+### L-042 · `prometheus-client` renombra los contadores · 2026-10-06 · estado: ACTIVA
+- Síntoma: riesgo de diseño en E0-S4: el backlog nombra un contador sin `_total` (`runs_without_progress{role}`) y `prometheus-client` agrega `_total` a todo contador al codificar.
+- Causa raíz: `prometheus-client` sigue OpenMetrics al pie de la letra; los nombres del backlog y de §12 no.
+- Regla: los nombres de `ARCHITECTURE.md §12` son contrato; se usa el crate `prometheus` (tikv), que expone el nombre tal cual. Cada métrica nueva se agrega a `Metrics` y a la lista del test `metrics_endpoint_exposes_base_metrics_from_startup`.
+- Trigger: agregar una métrica o cambiar de crate de métricas.
+- Aplicaciones: 1
+
+### L-043 · Una familia etiquetada no aparece en `/metrics` hasta tener serie · 2026-10-06 · estado: ACTIVA
+- Síntoma: R11: `cache_hit_ratio{role}` registrado pero ausente del scrape mientras ningún rol lo usa.
+- Causa raíz: las familias `*Vec` de Prometheus solo exponen las combinaciones de etiquetas creadas.
+- Regla: toda familia etiquetada nace con una serie `role="none"` (`ak_telemetry::NO_ROLE`) en `Metrics::new`; el test compara la línea exacta del scrape, no solo el `# TYPE`.
+- Trigger: métrica con etiquetas que debe verse "aunque valga 0".
+- Aplicaciones: 1
+
+### L-044 · Un selftest que fija números de línea se rompe cuando el código crece · 2026-10-06 · estado: ACTIVA
+- Síntoma: `lint-arch-selftest` quedó en rojo en main tras mergear E0-S3: esperaba la violación en `domain/src/lib.rs:2` y `lib.rs` pasó a tener 26 líneas. Lo detectó QA, no el coordinador, que no corrió el selftest después del merge.
+- Causa raíz: el selftest inyectaba en archivos reales y comparaba la línea exacta; el coordinador validó el merge solo con `lint`, `lint-arch` y `test`.
+- Regla: las pruebas negativas inyectan en archivos nuevos propios o comparan con patrones (`:[0-9]+:`). Después de cada merge a main correr TODAS las recetas del CI, incluido `lint-arch-selftest`.
+- Trigger: merge a main; selftests que comparan salidas con posiciones.
+- Aplicaciones: 1
+
+### L-045 · `SET ROLE` no es una frontera si la sesión es del dueño · 2026-10-06 · estado: ACTIVA
+- Síntoma: QA, con el rol `agentkernel_app` aplicado por `SET ROLE`, hizo `RESET ROLE`, desactivó el trigger y reescribió `events`.
+- Causa raíz: la conexión se abría con el usuario dueño de las tablas; el rol restringido era opcional.
+- Regla: la aplicación se conecta con un usuario LOGIN sin privilegios propios (URL separada); las escrituras sensibles pasan por funciones `SECURITY DEFINER` con `search_path` fijo; los permisos se prueban conectando como ese usuario, no con `SET ROLE`.
+- Trigger: cualquier criterio "el rol de la aplicación no puede…".
+- Aplicaciones: 1
+
+### L-046 · Una métrica que el código no puede incrementar siempre vale 0 · 2026-10-06 · estado: ACTIVA
+- Síntoma: `wakes_idle_total` contaba jobs con `trigger` NULL, que el código no puede crear; 50 vueltas verifying→queued sin eventos nuevos dieron idle = 0.
+- Causa raíz: la métrica se definió sobre una condición imposible por construcción, en vez de medir el hecho (corrida sin trabajo accionable nuevo) contra los datos.
+- Regla: toda métrica de invariante se define sobre el hecho observable y lleva un test que la hace subir por un camino real del código, no por SQL crudo.
+- Trigger: una métrica de invariante que "da 0 por construcción".
+
+### L-052 · stream-json de Claude Code repite el uso por bloque · 2026-10-06 · estado: ACTIVA
 - Síntoma: riesgo detectado al escribir el parser de E4-S2: sumar el `usage` de cada evento `assistant` duplica input y cache (un mensaje con thinking + tool_use llega en dos eventos con el mismo uso).
 - Causa raíz: la CLI emite un evento por bloque de contenido, con el mismo `message.id` y el uso del mensaje repetido (el schema del SDK lo dice: "content typically holds the single block this message delivers").
 - Regla: deduplicar por `message.id` y quedarse con el último uso; el fixture `success.jsonl` tiene un mensaje partido en dos eventos para que un parser que sume falle el test. Ignorar mensajes `model: "<synthetic>"` (errores fabricados por la CLI, uso en cero).
 - Trigger: tocar `crates/drivers/src/claude_cli/stream.rs` o cualquier consumidor de stream-json.
 - Aplicaciones: 1
 
-### L-031 · `result.usage` de la CLI es solo el loop principal · 2026-10-06 · estado: ACTIVA
+### L-053 · `result.usage` de la CLI es solo el loop principal · 2026-10-06 · estado: ACTIVA
 - Síntoma: riesgo: asentar `result.usage` pierde subagentes y llamadas auxiliares (p. ej. un modelo chico para tareas internas); asentar `modelUsage` pierde la separación por TTL.
 - Causa raíz: el schema 2.1.285 documenta `usage` como "MAIN AGENT LOOP ONLY" y `modelUsage` como total por modelo sin desglose de cache.
 - Regla: la suma por turno se compara contra `result.usage`; se asienta lo medido por turno más el exceso que `modelUsage` informe por modelo (escritura asignada a 5m). Nunca asentar ambos sin restar.
 - Trigger: cambios en `ledger_drafts`, `RunUsage::billable_by_model` o bump de la CLI.
 - Aplicaciones: 1
 
-### L-032 · Flags ocultas y búsquedas lentas en el binario de la CLI · 2026-10-06 · estado: ACTIVA
+### L-054 · Flags ocultas y búsquedas lentas en el binario de la CLI · 2026-10-06 · estado: ACTIVA
 - Síntoma: `--max-turns`, `--system-prompt-file` y `--append-system-prompt-file` no salen en `claude --help` de 2.1.285, pero existen. Dos `grep -oE '.{0,200}patrón'` sobre `strings` del binario (~50 MB) pasaron el timeout de 2 y 5 minutos.
 - Causa raíz: la CLI declara esas opciones con `hideHelp()`. Los prefijos `.{0,N}` con `-o` hacen que grep pruebe cada posición; ugrep (el `grep` del PATH) además los rechaza por complejidad.
 - Regla: verificar flags con `--help` y, si faltan, con las declaraciones del binario (`new Option("--flag <x>"`) sin ejecutar nada que llame al modelo. Volcar `strings -n 6 <bin>` una vez al scratchpad y buscar con `grep -F` o con Python (`s.find`), no con prefijos `.{0,N}`.
 - Trigger: bump de Claude Code o verificar cualquier flag del arnés.
 - Aplicaciones: 1
 
-### L-033 · El Postgres de compose puede estar tomado por otro agente · 2026-10-06 · estado: ACTIVA
+### L-055 · El Postgres de compose puede estar tomado por otro agente · 2026-10-06 · estado: ACTIVA
 - Síntoma: `127.0.0.1:5433` ya lo usaba `agentkernel-postgres-1`, de otra sesión en paralelo.
 - Causa raíz: todas las ramas usan el mismo nombre de proyecto de compose y el mismo puerto.
 - Regla: con agentes en paralelo, levantar uno propio y correr todo con las tres variables: `COMPOSE_PROJECT_NAME=<proyecto> AK_PG_PORT=<puerto> DATABASE_URL=postgres://agentkernel:agentkernel@127.0.0.1:<puerto>/agentkernel just test` (`just db-up` respeta las dos primeras). Al terminar, `COMPOSE_PROJECT_NAME=<proyecto> docker compose -f infra/docker-compose.yml down -v`.
 - Trigger: `lsof -nP -iTCP:5433 -sTCP:LISTEN` muestra un contenedor que no es tuyo.
 - Aplicaciones: 1
 
-### L-034 · Tests que necesitan variables de entorno, sin `set_var` · 2026-10-06 · estado: ACTIVA
+### L-056 · Tests que necesitan variables de entorno, sin `set_var` · 2026-10-06 · estado: ACTIVA
 - Síntoma: riesgo: en edición 2024 `std::env::set_var` es `unsafe` y el workspace tiene `forbid(unsafe_code)`; además el entorno del proceso de test es compartido entre hilos.
 - Causa raíz: modificar el entorno global no es seguro con hilos.
 - Regla: todo lo que un proceso hijo necesita (escenario del `claude` falso, credenciales de prueba) va en el `SandboxEnv` del pedido; el arnés hace `env_clear()` y el test verifica que no se filtró nada del proceso padre (`CARGO_*`).

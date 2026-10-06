@@ -177,3 +177,22 @@ Ordenadas por urgencia. "P" = pregunta que necesita decisión humana; "R" = ries
 - E0-S1: QA la devolvió por un defecto (lint-arch daba OK si `cargo tree` fallaba). Lo corrigió el coordinador: la guarda ahora falla si `cargo tree` falla, compara hosts sin distinguir mayúsculas, y CODEOWNERS cubre lint-arch, `.github/workflows/` y `justfile`. Pendientes no bloqueantes: confirmar el handle de GitHub (el email de los commits es `cadrogui@gmail.com`) y decidir si `ak-server`/`gateway` cuentan como plano de control en lint-arch. **Cerrada.**
 - E0-S3: **cerrada**. Deuda de tests: `authorizes(otro_hash)` desde `approved` sin `evaluate` (la mutación sobrevive) y serde sin fijar en `Usage`, `Approval` y `Job`. Preguntas abiertas para E2-S3, anotadas en ADR-0014: cancelación humana → `blocked` en vez de `queued`; `aborted_budget` → `paused`; falla de infraestructura = lease vencido.
 - E0-S2: **cerrada**. `/health` responde en 17–63 s desde un clon limpio (63 s con el pull de la imagen y la máquina cargada). Bajos: el compose tiene `name` fijo, `postgres:16-alpine` sin digest, y un rechazo de conexión aparece como "pool timed out".
+
+### 2026-10-06 (merges y siguiente tanda)
+- En main: E0-S1 (con el fix de lint-arch), E0-S3, E0-S2 y E0-S6. ADR de compose renumerado a 0016; entradas de LEARNINGS renumeradas (S3 → L-016..018, S2 → L-019..021). 35 tests en verde.
+- Coders en curso, cada uno en su worktree: (a) E1-S1 + E2-S3 + E2-S5 (store/scheduler); (b) E5-S1 + E4-S1 + E4-S2 + E4-S5 (ledger/drivers, `claude` falso, sin llamar al modelo); (c) E0-S4.
+- Siguiente: integración del worker (lease → corrida → asiento → transición) y CLI mínima para crear issues; test de punta a punta con `claude` falso.
+- **Decisión del usuario pendiente para la primera corrida real:** dónde corre la CLI (host aislado o sandbox Docker con credenciales de suscripción). El clasificador de permisos bloqueó ejecutarla sin supervisión en el host.
+
+### 2026-10-06 (E0-S4 cerrada)
+- E0-S4 **cerrada** y mergeada (QA ok). Deuda baja: `runs_without_progress` sin sufijo `_total` (promtool lo marca; conviene renombrarlo en BACKLOG/ARCHITECTURE antes de que haya dashboards); un `OTEL_EXPORTER_OTLP_ENDPOINT` mal escrito impide arrancar; el shutdown espera 5 s con un collector colgado; `https://` falla sin mensaje claro (no hay TLS); la serie `role="none"` queda para siempre. La propagación del `correlation_id` a columnas de la base se difiere a E1-S2 (ADR-0017).
+- **S0: todas las historias de código cerradas.** Solo falta E0-S5 (baseline manual, usuario).
+
+### 2026-10-06 (QA de store/scheduler)
+- QA devolvió E1-S1/E2-S3/E2-S5. Los criterios pasan en la letra, pero hay dos defectos altos: (1) el rol de la app se aplica con SET ROLE sobre una sesión del dueño, así que se pueden reescribir `events` y crear huecos en `seq`; (2) `wakes_idle_total` no puede subir nunca (cuenta un caso imposible), y verifying→queued no tiene tope. Además, medios: falta el índice único de jobs activos por issue, falta el test de la rama `queued` y se pierden eventos que llegan durante un lease. Devuelto al coder.
+- El selftest de lint-arch estaba en rojo en main desde el merge de E0-S3 (esperaba un número de línea fijo). Lo corrigió el coordinador (48b438f, L-044).
+
+### 2026-10-06 (ledger/drivers entregado)
+- El coder entregó E5-S1, E4-S1, E4-S2 y E4-S5 (rama `worktree-agent-a4cdc91c5ec34efbc`). Está en QA. No se invocó el modelo real; todo se probó con el `claude` falso.
+- Pendientes de integración: las dos ramas del esqueleto crean una migración con el mismo timestamp `20261006120000` (sqlx usa el timestamp como versión); al mergear se renombra la de ledger. Falta además la FK `ledger_entries.run_id → runs.id`, que entra en una migración posterior.
+- **D3 (revisión humana, invariante 7):** `policies/prices.toml` entra como BORRADOR, con los precios oficiales consultados el 2026-10-06. Lo revisa el usuario.

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-//! Binario del plano de control. Por ahora (E0-S2) solo `migrate` y un `/health` mínimo;
-//! la API real llega en E9-S1.
+//! Binario del plano de control. Por ahora solo `migrate`, un `/health` mínimo (E0-S2) y
+//! `/metrics` (E0-S4); la API real llega en E9-S1.
 
 use std::error::Error;
 use std::process::ExitCode;
@@ -32,6 +32,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
+    let _telemetry = ak_telemetry::init("ak-server")?;
 
     let pool = ak_store::connect(&DbConfig::from_env()?).await?;
     if command.as_deref() == Some("migrate") {
@@ -44,12 +45,16 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .map_err(|err| format!("no se pudo escuchar en {addr}: {err}"))?;
-    eprintln!("ak-server: escuchando en {addr}");
-    axum::serve(listener, router(pool))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    tracing::info!(%addr, "ak-server escuchando");
+    let metrics = ak_telemetry::Metrics::new()?;
+    axum::serve(
+        listener,
+        ak_telemetry::with_observability(router(pool), metrics),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await?;
     Ok(())
 }
 

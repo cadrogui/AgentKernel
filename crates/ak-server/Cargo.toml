@@ -10,8 +10,10 @@ workspace = true
 
 [dependencies]
 ak-store = { workspace = true }
+ak-telemetry = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 sqlx = { workspace = true }
