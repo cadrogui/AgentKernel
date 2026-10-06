@@ -44,3 +44,10 @@ ADR-0002 decidió un outbox transaccional con `LISTEN/NOTIFY`; ADR-0003 dejó do
 - Hooks genéricos (E1-S4): cada kind registrado necesita su regla; sin ella queda como `rules.unmatched` (registrado, sin trabajo). `hook.rejected` se ignora.
 - Correcciones de QA en la migración `20261007112000_router_qa_fixes.sql`.
 - Vincular el PR de un agente con su issue (huella `github:pr:<repo>#<n>`) es de E1-S2/E7; los tests crean el issue con la huella puesta.
+
+## Riesgo aceptado 3a (QA, 2026-10-06)
+La app es el router: con `consume_event('router', evento, '{"decision":"ignore"}')` puede silenciar un evento, y hoy nada distingue un resultado falso de uno real. Una variante equivalente es insertar antes que el router una fila `annotate` en `issue_events`. Se acepta como riesgo de la misma clase que el resto de la confianza en la app.
+
+**Deuda con dueño (próxima tanda):**
+- `consume_event` deja un evento de auditoría `bus.consumed` con la decisión;
+- un reconciliador periódico re-enruta en seco una muestra de lo consumido con el router determinista y alerta si la decisión no coincide.
