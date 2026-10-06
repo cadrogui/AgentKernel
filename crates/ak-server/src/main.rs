@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
-//! Binario del plano de control. Por ahora solo `migrate`, un `/health` mínimo (E0-S2) y
-//! `/metrics` (E0-S4); la API real llega en E9-S1.
+//! Binario del plano de control: `migrate`, `openapi` (imprime el documento OpenAPI) y `serve`
+//! con `/health` (E0-S2), `/metrics` (E0-S4) y la API v1 (E9-S1, ADR-0021).
 
 use std::error::Error;
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use ak_store::{DbConfig, PgPool};
 use axum::Router;
@@ -26,11 +28,18 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<(), Box<dyn Error>> {
     let command = std::env::args().nth(1);
-    if !matches!(command.as_deref(), None | Some("serve") | Some("migrate")) {
+    if !matches!(
+        command.as_deref(),
+        None | Some("serve") | Some("migrate") | Some("openapi")
+    ) {
         return Err(format!(
-            "subcomando desconocido {command:?}; uso: ak-server [serve | migrate]"
+            "subcomando desconocido {command:?}; uso: ak-server [serve | migrate | openapi]"
         )
         .into());
+    }
+    if command.as_deref() == Some("openapi") {
+        print!("{}", ak_api::openapi_json());
+        return Ok(());
     }
     let _telemetry = ak_telemetry::init("ak-server")?;
 
@@ -41,6 +50,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
         println!("ak-server migrate: {applied} migración(es) aplicada(s)");
         return Ok(());
     }
+    // Roles que expone GET /v1/roles: los mismos archivos que carga el worker.
+    let roles = match std::env::var("AK_ROLES_DIR") {
+        Ok(dir) if !dir.trim().is_empty() => ak_api::load_roles_dir(&PathBuf::from(dir))?,
+        _ => Vec::new(),
+    };
     let pool = ak_store::connect(&DbConfig::app_from_env()?).await?;
     ak_store::verify_app_privileges(&pool).await?;
 
@@ -52,13 +66,21 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let metrics = ak_telemetry::Metrics::new()?;
     axum::serve(
         listener,
-        ak_telemetry::with_observability(router(pool), metrics),
+        ak_telemetry::with_observability(app(pool, roles), metrics),
     )
     .with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await?;
     Ok(())
+}
+
+fn app(pool: PgPool, roles: Vec<ak_api::dto::Role>) -> Router {
+    let api = ak_api::router(ak_api::ApiState {
+        pool: pool.clone(),
+        roles: Arc::from(roles),
+    });
+    router(pool).merge(api)
 }
 
 fn router(pool: PgPool) -> Router {

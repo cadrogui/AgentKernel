@@ -101,10 +101,11 @@ pub async fn get(conn: &mut PgConnection, id: EventId) -> Result<Option<StoredEv
     row.as_ref().map(decode).transpose()
 }
 
-const SELECT_EVENT: &str = "SELECT id, tenant_id, seq, source::text AS source, kind, dedupe_key,
+pub(crate) const SELECT_EVENT: &str =
+    "SELECT id, tenant_id, seq, source::text AS source, kind, dedupe_key,
     correlation_id, occurred_at, received_at, subject, payload, raw_ref FROM events";
 
-fn decode(row: &sqlx::postgres::PgRow) -> Result<StoredEvent, StoreError> {
+pub(crate) fn decode(row: &sqlx::postgres::PgRow) -> Result<StoredEvent, StoreError> {
     let source: String = row.try_get("source")?;
     let subject: Subject = serde_json::from_value(row.try_get("subject")?)?;
     Ok(StoredEvent {

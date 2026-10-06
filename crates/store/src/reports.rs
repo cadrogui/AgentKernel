@@ -1,11 +1,16 @@
-//! Lecturas de solo consulta para operadores (`akctl status`). No cambian estado: los
-//! estados salen como texto de Postgres, sin pasar por las máquinas del dominio.
+//! Lecturas de solo consulta para operadores (`akctl status`) y páginas por cursor de la API
+//! (E9-S1). No cambian estado. Las páginas filtran siempre por tenant y usan keyset: el cursor
+//! es la clave de orden del último elemento, nunca un offset.
 
-use ak_domain::{IssueId, RunId};
+use ak_domain::{IssueId, IssueState, RunId, TenantId};
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Row};
+use uuid::Uuid;
 
-use crate::StoreError;
+use crate::events::StoredEvent;
+use crate::issues::IssueRecord;
+use crate::runs::RunRecord;
+use crate::{StoreError, codec, events, issues, runs};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateCount {
@@ -108,4 +113,204 @@ pub async fn recent_runs(
             })
         })
         .collect()
+}
+
+/// Clave de orden de las páginas de issues y runs: (momento, id), de la más nueva a la más vieja.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keyset {
+    pub at: DateTime<Utc>,
+    pub id: Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Page<T, C> {
+    pub items: Vec<T>,
+    /// Cursor para la página siguiente; `None` si esta es la última.
+    pub next: Option<C>,
+}
+
+/// Issue con su momento de creación (la clave de orden de la página).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueRow {
+    pub issue: IssueRecord,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct IssueFilter {
+    pub state: Option<IssueState>,
+    pub role: Option<String>,
+}
+
+/// Issues del tenant, de la más nueva a la más vieja.
+pub async fn issues_page(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    filter: &IssueFilter,
+    after: Option<Keyset>,
+    limit: i64,
+) -> Result<Page<IssueRow, Keyset>, StoreError> {
+    let rows = sqlx::query(&format!(
+        "SELECT {cols}, created_at, updated_at FROM issues
+         WHERE tenant_id = $1
+           AND ($2::issue_state IS NULL OR state = $2::issue_state)
+           AND ($3::text IS NULL OR role = $3)
+           AND ($4::timestamptz IS NULL OR (created_at, id) < ($4, $5))
+         ORDER BY created_at DESC, id DESC
+         LIMIT $6",
+        cols = issues::COLUMNS
+    ))
+    .bind(tenant.as_uuid())
+    .bind(filter.state.map(codec::issue_state))
+    .bind(&filter.role)
+    .bind(after.map(|k| k.at))
+    .bind(after.map(|k| k.id))
+    .bind(limit + 1)
+    .fetch_all(conn)
+    .await?;
+    let items = rows
+        .iter()
+        .map(|row| {
+            Ok(IssueRow {
+                issue: issues::decode(row)?,
+                created_at: row.try_get("created_at")?,
+                updated_at: row.try_get("updated_at")?,
+            })
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    Ok(paginate(items, limit, |r| Keyset {
+        at: r.created_at,
+        id: r.issue.id.as_uuid(),
+    }))
+}
+
+/// Un issue del tenant con sus momentos; `None` si no existe o es de otro tenant.
+pub async fn issue_row(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    id: IssueId,
+) -> Result<Option<IssueRow>, StoreError> {
+    let row = sqlx::query(&format!(
+        "SELECT {cols}, created_at, updated_at FROM issues WHERE id = $1 AND tenant_id = $2",
+        cols = issues::COLUMNS
+    ))
+    .bind(id.as_uuid())
+    .bind(tenant.as_uuid())
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| {
+        Ok(IssueRow {
+            issue: issues::decode(&row)?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+        })
+    })
+    .transpose()
+}
+
+/// Corridas del tenant (opcionalmente de un issue), de la más nueva a la más vieja.
+pub async fn runs_page(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    issue: Option<IssueId>,
+    after: Option<Keyset>,
+    limit: i64,
+) -> Result<Page<RunRecord, Keyset>, StoreError> {
+    let rows = sqlx::query(&format!(
+        "SELECT {cols} FROM runs
+         WHERE tenant_id = $1
+           AND ($2::uuid IS NULL OR issue_id = $2)
+           AND ($3::timestamptz IS NULL OR (started_at, id) < ($3, $4))
+         ORDER BY started_at DESC, id DESC
+         LIMIT $5",
+        cols = runs::COLUMNS
+    ))
+    .bind(tenant.as_uuid())
+    .bind(issue.map(|i| i.as_uuid()))
+    .bind(after.map(|k| k.at))
+    .bind(after.map(|k| k.id))
+    .bind(limit + 1)
+    .fetch_all(conn)
+    .await?;
+    let items = rows
+        .iter()
+        .map(runs::decode)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(paginate(items, limit, |r| Keyset {
+        at: r.started_at,
+        id: r.id.as_uuid(),
+    }))
+}
+
+/// Una corrida del tenant; `None` si no existe o es de otro tenant.
+pub async fn run(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    id: RunId,
+) -> Result<Option<RunRecord>, StoreError> {
+    let row = sqlx::query(&format!(
+        "SELECT {cols} FROM runs WHERE id = $1 AND tenant_id = $2",
+        cols = runs::COLUMNS
+    ))
+    .bind(id.as_uuid())
+    .bind(tenant.as_uuid())
+    .fetch_optional(conn)
+    .await?;
+    row.as_ref().map(runs::decode).transpose()
+}
+
+/// Eventos del tenant en orden de `seq` (el orden del log), desde `after_seq` exclusive.
+pub async fn events_page(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    kind: Option<&str>,
+    after_seq: Option<i64>,
+    limit: i64,
+) -> Result<Page<StoredEvent, i64>, StoreError> {
+    let rows = sqlx::query(&format!(
+        "{select} WHERE tenant_id = $1 AND ($2::text IS NULL OR kind = $2) AND seq > $3
+         ORDER BY seq LIMIT $4",
+        select = events::SELECT_EVENT
+    ))
+    .bind(tenant.as_uuid())
+    .bind(kind)
+    .bind(after_seq.unwrap_or(0))
+    .bind(limit + 1)
+    .fetch_all(conn)
+    .await?;
+    let items = rows
+        .iter()
+        .map(events::decode)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(paginate(items, limit, |e| e.seq))
+}
+
+/// Un evento del tenant por id; `None` si no existe o es de otro tenant.
+pub async fn event(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    id: Uuid,
+) -> Result<Option<StoredEvent>, StoreError> {
+    let row = sqlx::query(&format!(
+        "{select} WHERE id = $1 AND tenant_id = $2",
+        select = events::SELECT_EVENT
+    ))
+    .bind(id)
+    .bind(tenant.as_uuid())
+    .fetch_optional(conn)
+    .await?;
+    row.as_ref().map(events::decode).transpose()
+}
+
+/// Recorta a `limit` (se pidió uno de más para saber si hay otra página) y arma el cursor.
+fn paginate<T, C>(mut items: Vec<T>, limit: i64, key: impl Fn(&T) -> C) -> Page<T, C> {
+    let limit = usize::try_from(limit).unwrap_or(0);
+    let next = if items.len() > limit {
+        items.truncate(limit);
+        items.last().map(key)
+    } else {
+        None
+    };
+    Page { items, next }
 }

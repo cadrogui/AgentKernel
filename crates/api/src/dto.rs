@@ -1,0 +1,490 @@
+//! DTOs del contrato HTTP, separados del dominio: un cambio interno no cambia el OpenAPI sin
+//! pasar por acá. Las conversiones son `match` exhaustivos.
+
+use ak_domain::{EventSource, IssueState, RiskClass, RunState};
+use ak_ledger::LedgerEntry;
+use ak_store::events::StoredEvent;
+use ak_store::issues::{BlockReason, RequeueReason};
+use ak_store::reports::IssueRow;
+use ak_store::runs::{RunOutcome, RunRecord};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use utoipa::{IntoParams, ToSchema};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = IssueState)]
+pub enum IssueStateDto {
+    Open,
+    Queued,
+    Leased,
+    Verifying,
+    WaitingApproval,
+    Blocked,
+    Paused,
+    Done,
+    Failed,
+}
+
+impl From<IssueState> for IssueStateDto {
+    fn from(state: IssueState) -> Self {
+        match state {
+            IssueState::Open => Self::Open,
+            IssueState::Queued => Self::Queued,
+            IssueState::Leased => Self::Leased,
+            IssueState::Verifying => Self::Verifying,
+            IssueState::WaitingApproval => Self::WaitingApproval,
+            IssueState::Blocked => Self::Blocked,
+            IssueState::Paused => Self::Paused,
+            IssueState::Done => Self::Done,
+            IssueState::Failed => Self::Failed,
+        }
+    }
+}
+
+impl From<IssueStateDto> for IssueState {
+    fn from(state: IssueStateDto) -> Self {
+        match state {
+            IssueStateDto::Open => Self::Open,
+            IssueStateDto::Queued => Self::Queued,
+            IssueStateDto::Leased => Self::Leased,
+            IssueStateDto::Verifying => Self::Verifying,
+            IssueStateDto::WaitingApproval => Self::WaitingApproval,
+            IssueStateDto::Blocked => Self::Blocked,
+            IssueStateDto::Paused => Self::Paused,
+            IssueStateDto::Done => Self::Done,
+            IssueStateDto::Failed => Self::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[schema(as = RiskClass)]
+pub enum RiskClassDto {
+    R0,
+    R1,
+    R2,
+    R3,
+}
+
+impl From<RiskClass> for RiskClassDto {
+    fn from(risk: RiskClass) -> Self {
+        match risk {
+            RiskClass::R0 => Self::R0,
+            RiskClass::R1 => Self::R1,
+            RiskClass::R2 => Self::R2,
+            RiskClass::R3 => Self::R3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = BlockReason)]
+pub enum BlockReasonDto {
+    ApprovalDenied,
+    HumanCancel,
+    LeaseExhausted,
+    PendingEventsLimit,
+}
+
+impl From<BlockReason> for BlockReasonDto {
+    fn from(reason: BlockReason) -> Self {
+        match reason {
+            BlockReason::ApprovalDenied => Self::ApprovalDenied,
+            BlockReason::HumanCancel => Self::HumanCancel,
+            BlockReason::LeaseExhausted => Self::LeaseExhausted,
+            BlockReason::PendingEventsLimit => Self::PendingEventsLimit,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = RequeueReason)]
+pub enum RequeueReasonDto {
+    ApprovalGranted,
+    RecoverableFailure,
+    Reset,
+    Reopen,
+}
+
+impl From<RequeueReason> for RequeueReasonDto {
+    fn from(reason: RequeueReason) -> Self {
+        match reason {
+            RequeueReason::ApprovalGranted => Self::ApprovalGranted,
+            RequeueReason::RecoverableFailure => Self::RecoverableFailure,
+            RequeueReason::Reset => Self::Reset,
+            RequeueReason::Reopen => Self::Reopen,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Issue {
+    pub id: Uuid,
+    pub title: String,
+    pub body: String,
+    pub role: String,
+    pub state: IssueStateDto,
+    pub priority: i32,
+    pub risk_class: RiskClassDto,
+    pub objective_id: Option<Uuid>,
+    pub fingerprint: Option<String>,
+    pub attempts: i32,
+    pub max_attempts: i32,
+    pub pending_reentries: i32,
+    pub max_pending_reentries: i32,
+    /// Solo con `state = blocked`.
+    pub block_reason: Option<BlockReasonDto>,
+    /// Motivo de la última vuelta a `queued` todavía no consumido por un job.
+    pub requeue_reason: Option<RequeueReasonDto>,
+    pub correlation_id: Uuid,
+    pub created_from_event: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<IssueRow> for Issue {
+    fn from(row: IssueRow) -> Self {
+        let i = row.issue;
+        Self {
+            id: i.id.as_uuid(),
+            title: i.title,
+            body: i.body,
+            role: i.role,
+            state: i.state.into(),
+            priority: i.priority,
+            risk_class: i.risk_class.into(),
+            objective_id: i.objective_id,
+            fingerprint: i.fingerprint,
+            attempts: i.attempts,
+            max_attempts: i.max_attempts,
+            pending_reentries: i.pending_reentries,
+            max_pending_reentries: i.max_pending_reentries,
+            block_reason: i.block_reason.map(Into::into),
+            requeue_reason: i.requeue_reason.map(Into::into),
+            correlation_id: i.correlation_id.as_uuid(),
+            created_from_event: i.created_from_event.map(|e| e.as_uuid()),
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct IssuePage {
+    pub items: Vec<Issue>,
+    /// Cursor de la página siguiente; `null` si esta es la última.
+    pub next_cursor: Option<String>,
+}
+
+/// Pedido de un issue. Mismo camino que `akctl issue create` (evento `issue.requested`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateIssue {
+    pub role: String,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    /// Verificador mínimo del issue: comando de shell en el directorio de la corrida, exit 0 es
+    /// pass. Manda sobre el del rol.
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
+    /// Tope de corridas verificadas fallidas, 1..=20 (por defecto 3).
+    #[serde(default)]
+    #[schema(minimum = 1, maximum = 20)]
+    pub max_attempts: Option<u32>,
+    #[serde(default)]
+    pub priority: Option<i32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = RunState)]
+pub enum RunStateDto {
+    Starting,
+    Running,
+    AwaitingTool,
+    Finished,
+    Failed,
+    AbortedBudget,
+}
+
+impl From<RunState> for RunStateDto {
+    fn from(state: RunState) -> Self {
+        match state {
+            RunState::Starting => Self::Starting,
+            RunState::Running => Self::Running,
+            RunState::AwaitingTool => Self::AwaitingTool,
+            RunState::Finished => Self::Finished,
+            RunState::Failed => Self::Failed,
+            RunState::AbortedBudget => Self::AbortedBudget,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = RunOutcome)]
+pub enum RunOutcomeDto {
+    Completed,
+    AwaitingApproval,
+    Failed,
+    AbortedBudget,
+    InfraFailure,
+    LeaseExpired,
+    Cancelled,
+}
+
+impl From<RunOutcome> for RunOutcomeDto {
+    fn from(outcome: RunOutcome) -> Self {
+        match outcome {
+            RunOutcome::Completed => Self::Completed,
+            RunOutcome::AwaitingApproval => Self::AwaitingApproval,
+            RunOutcome::Failed => Self::Failed,
+            RunOutcome::AbortedBudget => Self::AbortedBudget,
+            RunOutcome::InfraFailure => Self::InfraFailure,
+            RunOutcome::LeaseExpired => Self::LeaseExpired,
+            RunOutcome::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Run {
+    pub id: Uuid,
+    pub issue_id: Uuid,
+    pub job_id: Uuid,
+    pub role: String,
+    pub worker_id: String,
+    pub state: RunStateDto,
+    pub issue_state_at_start: IssueStateDto,
+    /// `null` mientras la corrida no terminó.
+    pub progressed: Option<bool>,
+    pub outcome: Option<RunOutcomeDto>,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+impl From<RunRecord> for Run {
+    fn from(r: RunRecord) -> Self {
+        Self {
+            id: r.id.as_uuid(),
+            issue_id: r.issue_id.as_uuid(),
+            job_id: r.job_id.as_uuid(),
+            role: r.role,
+            worker_id: r.worker_id,
+            state: r.state.into(),
+            issue_state_at_start: r.issue_state_at_start.into(),
+            progressed: r.progressed,
+            outcome: r.outcome.map(Into::into),
+            started_at: r.started_at,
+            ended_at: r.ended_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RunPage {
+    pub items: Vec<Run>,
+    pub next_cursor: Option<String>,
+}
+
+/// Asiento del ledger (invariante 3). Inmutable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[schema(as = LedgerEntry)]
+pub struct LedgerEntryDto {
+    pub id: Uuid,
+    pub run_id: Uuid,
+    pub role: String,
+    pub profile: String,
+    pub provider: String,
+    pub model: String,
+    pub input_tokens: u64,
+    pub cache_write_tokens: u64,
+    /// `5m`, `1h` o `none`.
+    pub cache_write_ttl: String,
+    pub cache_read_tokens: u64,
+    pub output_tokens: u64,
+    pub weighted_tokens: u64,
+    /// Micro-USD; `null` en un asiento `unpriced` sin costo del proveedor.
+    pub cost_micros: Option<u64>,
+    pub unpriced: bool,
+    pub price_version: String,
+    pub recorded_at: DateTime<Utc>,
+}
+
+impl From<LedgerEntry> for LedgerEntryDto {
+    fn from(e: LedgerEntry) -> Self {
+        let ttl = match e.usage.cache_write_ttl {
+            ak_domain::CacheTtl::FiveMinutes => "5m",
+            ak_domain::CacheTtl::OneHour => "1h",
+            ak_domain::CacheTtl::None => "none",
+        };
+        Self {
+            id: e.id,
+            run_id: e.run_id.as_uuid(),
+            role: e.role,
+            profile: e.profile,
+            provider: e.provider,
+            model: e.model,
+            input_tokens: e.usage.input_tokens,
+            cache_write_tokens: e.usage.cache_write_tokens,
+            cache_write_ttl: ttl.to_owned(),
+            cache_read_tokens: e.usage.cache_read_tokens,
+            output_tokens: e.usage.output_tokens,
+            weighted_tokens: e.weighted_tokens,
+            cost_micros: e.cost_micros,
+            unpriced: e.unpriced,
+            price_version: e.price_version,
+            recorded_at: e.recorded_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct LedgerPage {
+    pub items: Vec<LedgerEntryDto>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = EventSource)]
+pub enum EventSourceDto {
+    Github,
+    Gitlab,
+    Alertmanager,
+    Grafana,
+    Hook,
+    Slack,
+    Teams,
+    Internal,
+}
+
+impl From<EventSource> for EventSourceDto {
+    fn from(source: EventSource) -> Self {
+        match source {
+            EventSource::Github => Self::Github,
+            EventSource::Gitlab => Self::Gitlab,
+            EventSource::Alertmanager => Self::Alertmanager,
+            EventSource::Grafana => Self::Grafana,
+            EventSource::Hook => Self::Hook,
+            EventSource::Slack => Self::Slack,
+            EventSource::Teams => Self::Teams,
+            EventSource::Internal => Self::Internal,
+        }
+    }
+}
+
+/// Evento canónico del log (ARCHITECTURE §8.1), con su `seq`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct Event {
+    pub id: Uuid,
+    pub seq: i64,
+    pub source: EventSourceDto,
+    pub kind: String,
+    pub dedupe_key: String,
+    pub correlation_id: Uuid,
+    pub occurred_at: DateTime<Utc>,
+    pub received_at: DateTime<Utc>,
+    #[schema(value_type = Object)]
+    pub subject: serde_json::Value,
+    #[schema(value_type = Object)]
+    pub payload: serde_json::Value,
+    pub raw_ref: String,
+}
+
+impl Event {
+    pub fn from_stored(stored: StoredEvent) -> Result<Self, serde_json::Error> {
+        let e = stored.event;
+        Ok(Self {
+            id: e.id.as_uuid(),
+            seq: stored.seq,
+            source: e.source.into(),
+            kind: e.kind.as_str().to_owned(),
+            dedupe_key: e.dedupe_key.as_str().to_owned(),
+            correlation_id: e.correlation_id.as_uuid(),
+            occurred_at: e.occurred_at,
+            received_at: stored.received_at,
+            subject: serde_json::to_value(&e.subject)?,
+            payload: e.payload,
+            raw_ref: e.raw_ref.as_str().to_owned(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct EventPage {
+    pub items: Vec<Event>,
+    pub next_cursor: Option<String>,
+}
+
+/// Rol declarado en `AK_ROLES_DIR` (los mismos `*.toml` que carga el worker).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Role {
+    pub name: String,
+    pub tools: Vec<String>,
+    pub run_timeout_secs: Option<u64>,
+    pub verify_command: Option<String>,
+    pub profiles: Vec<RoleProfile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RoleProfile {
+    pub name: String,
+    pub harness: String,
+    pub provider: String,
+    pub model: String,
+    pub max_turns: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RoleList {
+    pub items: Vec<Role>,
+}
+
+/// Decisión sobre una aprobación R3 (E6-S3). Aprobar exige el mismo hash que se pidió aprobar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalDecision {
+    pub artifact_hash: String,
+    #[serde(default)]
+    pub comment: Option<String>,
+}
+
+/// Paginación: `limit` 1..=200 (por defecto 50) y el `next_cursor` de la página anterior.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct PageParams {
+    #[param(minimum = 1, maximum = 200)]
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct IssueFilterParams {
+    pub state: Option<IssueStateDto>,
+    pub role: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct RunFilterParams {
+    pub issue_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct LedgerFilterParams {
+    pub run_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct EventFilterParams {
+    pub kind: Option<String>,
+}
