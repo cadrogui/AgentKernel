@@ -110,3 +110,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: para algo inmutable dentro de `$HOME` del agente, el archivo y su directorio son de root, y cada ancestro hasta `$HOME` es `root:agent` con sticky bit (1775). Redirigir las escrituras de la herramienta fuera de esos directorios (en RTK, `RTK_DB_PATH` y `RTK_TEE_DIR`). Toda protección lleva prueba negativa ejecutada como el usuario restringido, y una prueba de mutación que demuestre que la negativa falla con el layout anterior.
 - Trigger: cualquier archivo de la imagen que el agente no deba poder cambiar (filtros, confianza, hooks, settings).
 - Aplicaciones: 1
+
+### L-014 · Una guarda que se traga errores da falsos OK · 2026-10-06 · estado: ACTIVA
+- Síntoma: QA metió en `ledger` una dependencia a `ak-drivers` junto con otra irresoluble; `cargo tree … || true` falló, la lista de dependencias quedó vacía y `lint-arch` imprimió OK.
+- Causa raíz: el `|| true` que hacía falta por `grep -vx` (rc 1 sin coincidencias) se puso sobre toda la tubería, incluido `cargo tree`.
+- Regla: en scripts de verificación, cada comando que aporta datos se chequea por separado y su fallo hace fallar la guarda; `|| true` solo sobre el comando cuyo rc ≠ 0 es esperable (grep sin coincidencias). Además, una prueba negativa con el error de la herramienta inyectado. Comparar strings sin distinguir mayúsculas (`grep -i`) cuando lo que se busca son hosts.
+- Trigger: `|| true`, `2>/dev/null` o `set +e` en un script que decide si algo pasa o falla.
+- Aplicaciones: 1
+
+### L-015 · `--locked` en una guarda rompe su propio selftest · 2026-10-06 · estado: ACTIVA
+- Síntoma: al agregar `--locked` a `cargo tree` en `lint-arch`, el selftest dejó de ver las violaciones inyectadas: el lock desactualizado hacía fallar todos los crates con "cargo tree falló" en vez de "depende de …".
+- Causa raíz: el selftest inyecta dependencias de path, que cambian el lock; `--locked` convierte cualquier cambio de grafo en error genérico.
+- Regla: la guarda resuelve el grafo sin `--locked` y falla si no puede resolverlo; el `--locked` es responsabilidad del build del CI.
+- Trigger: agregar flags de cargo a una guarda con selftest.
+- Aplicaciones: 1

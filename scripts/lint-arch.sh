@@ -33,13 +33,17 @@ for crate in "${CONTROL_PLANE[@]}"; do
             rest="${hit#*:}"
             line="${rest%%:*}"
             report "$crate:$file:$line: contiene '$needle'"
-        done < <(grep -rnF --exclude-dir=target -e "$needle" "$dir" || true)
+        done < <(grep -rniF --exclude-dir=target -e "$needle" "$dir" || true)
     done
 
     # cargo tree resuelve el grafo real, incluidas dependencias heredadas del
     # workspace, renombradas (`package = ...`) y transitivas.
-    deps=$(cargo tree --quiet -p "ak-$crate" -e normal,build,dev --prefix none --format '{p}' \
-        | awk '{print $1}' | sort -u | grep -vx "ak-$crate" || true)
+    # Si cargo tree falla, la guarda falla: un grafo que no resuelve no se puede dar por limpio.
+    if ! tree=$(cargo tree --quiet -p "ak-$crate" -e normal,build,dev --prefix none --format '{p}'); then
+        report "$crate: cargo tree falló; no se puede verificar el grafo de dependencias"
+        continue
+    fi
+    deps=$(awk '{print $1}' <<< "$tree" | sort -u | grep -vx "ak-$crate" || true)
 
     while IFS= read -r dep; do
         [[ -z "$dep" ]] && continue

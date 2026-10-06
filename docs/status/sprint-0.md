@@ -172,3 +172,8 @@ Ordenadas por urgencia. "P" = pregunta que necesita decisión humana; "R" = ries
 ### 2026-10-05 (E0-S6 cerrada)
 - E0-S6 **cerrada** y mergeada a main. Pendientes diferidos por el usuario: kubectl (D2) y la doc de `tail_lines` en `BACKLOG.md:287` (D1).
 - **Riesgo para E3-S3 (de QA):** con `HOME=`, `XDG_CONFIG_HOME=`, `XDG_DATA_HOME=`, `RTK_NO_TOML` o `RTK_TRUST_PROJECT_FILTERS` en el propio comando, RTK vuelve a su filtro de serie y pierde destroy/replace. El hook de E3-S3 tiene que rechazar esas asignaciones, o la seguridad R3 no debe depender de RTK (que la política lea `terraform show -json`).
+
+### 2026-10-06 (QA de E0-S1, E0-S2 y E0-S3)
+- E0-S1: QA la devolvió por un defecto (lint-arch daba OK si `cargo tree` fallaba). Lo corrigió el coordinador: la guarda ahora falla si `cargo tree` falla, compara hosts sin distinguir mayúsculas, y CODEOWNERS cubre lint-arch, `.github/workflows/` y `justfile`. Pendientes no bloqueantes: confirmar el handle de GitHub (el email de los commits es `cadrogui@gmail.com`) y decidir si `ak-server`/`gateway` cuentan como plano de control en lint-arch. **Cerrada.**
+- E0-S3: **cerrada**. Deuda de tests: `authorizes(otro_hash)` desde `approved` sin `evaluate` (la mutación sobrevive) y serde sin fijar en `Usage`, `Approval` y `Job`. Preguntas abiertas para E2-S3, anotadas en ADR-0014: cancelación humana → `blocked` en vez de `queued`; `aborted_budget` → `paused`; falla de infraestructura = lease vencido.
+- E0-S2: **cerrada**. `/health` responde en 17–63 s desde un clon limpio (63 s con el pull de la imagen y la máquina cargada). Bajos: el compose tiene `name` fijo, `postgres:16-alpine` sin digest, y un rechazo de conexión aparece como "pool timed out".
