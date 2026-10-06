@@ -1,11 +1,13 @@
 //! Configuración del worker desde el entorno. Las salvaguardas de gasto (ADR-0018) se
 //! validan acá, antes de tocar la base: sin `AK_CLAUDE_BIN` explícito el worker no arranca.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use ak_domain::TenantId;
 use ak_drivers::SandboxEnv;
+use ak_scheduler::{Bulkheads, DEFAULT_AGING_PER_MINUTE};
 use ak_supervisor::{CLIENT_ENV, DockerSettings};
 use uuid::Uuid;
 
@@ -24,6 +26,8 @@ const DEFAULT_SANDBOX_IMAGE: &str = "ak-sandbox:dev";
 const DEFAULT_SANDBOX_CPUS: &str = "2";
 const DEFAULT_SANDBOX_MEMORY: &str = "2g";
 const DEFAULT_SANDBOX_PIDS: u64 = 512;
+/// Techo de `AK_PRIORITY_AGING_PER_MIN` (con 1000 un minuto de espera vale una severidad).
+const MAX_AGING_PER_MINUTE: u64 = 1000;
 
 /// Variable que siempre pasa del worker al agente. `HOME` no: cada corrida tiene el suyo,
 /// vacío (`<run>/.home`), y el login llega por `CLAUDE_CODE_OAUTH_TOKEN` en `AK_AGENT_ENV`.
@@ -91,6 +95,12 @@ pub struct WorkerConfig {
     /// tener que eliminar contenedores de una corrida anterior en modo docker.
     pub docker_bin: PathBuf,
     pub docker_env: SandboxEnv,
+    /// Puntos de prioridad por minuto de espera (`AK_PRIORITY_AGING_PER_MIN`, E2-S4).
+    pub aging_per_minute: u32,
+    /// Topes de corridas simultáneas (`AK_ROLE_MAX_CONCURRENCY`,
+    /// `AK_DEFAULT_ROLE_MAX_CONCURRENCY`, `AK_TENANT_MAX_CONCURRENCY`; E2-S4). Los cuenta la
+    /// base sobre todos los workers; conviene que todos tengan los mismos valores.
+    pub bulkheads: Bulkheads,
 }
 
 impl WorkerConfig {
@@ -158,6 +168,41 @@ impl WorkerConfig {
             name: "AK_MAX_RUNS_PER_DAY",
             value: get("AK_MAX_RUNS_PER_DAY").unwrap_or_default(),
         })?;
+        let aging_per_minute = u32::try_from(number(
+            "AK_PRIORITY_AGING_PER_MIN",
+            u64::from(DEFAULT_AGING_PER_MINUTE),
+        )?)
+        .ok()
+        .filter(|n| u64::from(*n) <= MAX_AGING_PER_MINUTE)
+        .ok_or_else(|| ConfigError::Invalid {
+            name: "AK_PRIORITY_AGING_PER_MIN",
+            value: get("AK_PRIORITY_AGING_PER_MIN").unwrap_or_default(),
+        })?;
+        let cap = |name: &'static str| -> Result<Option<u32>, ConfigError> {
+            get(name)
+                .map(|value| parse_cap(&value).ok_or(ConfigError::Invalid { name, value }))
+                .transpose()
+        };
+        let mut per_role = BTreeMap::new();
+        if let Some(list) = get("AK_ROLE_MAX_CONCURRENCY") {
+            for item in list.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+                let invalid = || ConfigError::Invalid {
+                    name: "AK_ROLE_MAX_CONCURRENCY",
+                    value: item.to_owned(),
+                };
+                let (role, value) = item.split_once('=').ok_or_else(invalid)?;
+                let role = role.trim();
+                let value = parse_cap(value).ok_or_else(invalid)?;
+                if role.is_empty() || per_role.insert(role.to_owned(), value).is_some() {
+                    return Err(invalid());
+                }
+            }
+        }
+        let bulkheads = Bulkheads {
+            per_role,
+            default_per_role: cap("AK_DEFAULT_ROLE_MAX_CONCURRENCY")?,
+            per_tenant: cap("AK_TENANT_MAX_CONCURRENCY")?,
+        };
         let ledger_retries = u32::try_from(number("AK_LEDGER_RETRIES", DEFAULT_LEDGER_RETRIES)?)
             .ok()
             .filter(|n| *n <= 20)
@@ -287,8 +332,20 @@ impl WorkerConfig {
             sandbox,
             docker_bin: PathBuf::from(get("AK_DOCKER_BIN").unwrap_or_else(|| "docker".to_owned())),
             docker_env,
+            aging_per_minute,
+            bulkheads,
         })
     }
+}
+
+/// Tope de concurrencia: entero de 1 a 1000 (0 dejaría al rol sin despachar nunca; para eso
+/// está la pausa).
+fn parse_cap(value: &str) -> Option<u32> {
+    value
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|n| (1..=1000).contains(n))
 }
 
 /// `<n>[b|k|m|g]`, como `docker run --memory`, y al menos 6 MiB (el mínimo de Docker).
@@ -382,6 +439,48 @@ mod tests {
                 .max_runs_per_day,
             1000
         );
+    }
+
+    #[test]
+    fn priority_and_bulkheads_come_from_the_environment() {
+        let config = WorkerConfig::from_lookup(lookup(&MINIMAL)).unwrap();
+        assert_eq!(config.aging_per_minute, DEFAULT_AGING_PER_MINUTE);
+        assert!(config.bulkheads.is_unlimited());
+
+        let mut vars = MINIMAL.to_vec();
+        vars.extend([
+            ("AK_PRIORITY_AGING_PER_MIN", "25"),
+            ("AK_ROLE_MAX_CONCURRENCY", "dev=3, sre = 2"),
+            ("AK_DEFAULT_ROLE_MAX_CONCURRENCY", "5"),
+            ("AK_TENANT_MAX_CONCURRENCY", "8"),
+        ]);
+        let config = WorkerConfig::from_lookup(lookup(&vars)).unwrap();
+        assert_eq!(config.aging_per_minute, 25);
+        assert_eq!(
+            config.bulkheads.per_role,
+            BTreeMap::from([("dev".to_owned(), 3), ("sre".to_owned(), 2)])
+        );
+        assert_eq!(config.bulkheads.default_per_role, Some(5));
+        assert_eq!(config.bulkheads.per_tenant, Some(8));
+
+        for (name, bad) in [
+            ("AK_PRIORITY_AGING_PER_MIN", "1001"),
+            ("AK_PRIORITY_AGING_PER_MIN", "-1"),
+            ("AK_ROLE_MAX_CONCURRENCY", "dev"),
+            ("AK_ROLE_MAX_CONCURRENCY", "dev=0"),
+            ("AK_ROLE_MAX_CONCURRENCY", "=3"),
+            ("AK_ROLE_MAX_CONCURRENCY", "dev=3,dev=4"),
+            ("AK_DEFAULT_ROLE_MAX_CONCURRENCY", "0"),
+            ("AK_TENANT_MAX_CONCURRENCY", "muchos"),
+        ] {
+            let mut vars = MINIMAL.to_vec();
+            vars.push((name, bad));
+            let err = WorkerConfig::from_lookup(lookup(&vars)).err();
+            assert!(
+                matches!(err, Some(ConfigError::Invalid { name: n, .. }) if n == name),
+                "{name}={bad}: {err:?}"
+            );
+        }
     }
 
     #[test]

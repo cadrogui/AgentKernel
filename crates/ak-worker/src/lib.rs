@@ -236,10 +236,12 @@ impl Worker {
                 message: "no hay ningún rol (*.toml)".to_owned(),
             });
         }
-        let scheduler_config = SchedulerConfig::new(LeaseConfig {
+        let mut scheduler_config = SchedulerConfig::new(LeaseConfig {
             ttl: config.lease_ttl,
             grace: config.lease_grace,
         });
+        scheduler_config.aging_per_minute = config.aging_per_minute;
+        scheduler_config.bulkheads = config.bulkheads.clone();
         let scheduler = Scheduler::new(pool.clone(), scheduler_config, metrics);
         let mut worker = Self {
             worker_id: WorkerId::new(config.worker_id.clone()),

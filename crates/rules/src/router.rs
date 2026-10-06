@@ -6,8 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path as FsPath;
 
 use ak_domain::{CanonicalEvent, EventSource, RiskClass};
+use ak_store::issue_events::Severity;
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::template::{Path, Template, source_name};
 
@@ -89,6 +91,8 @@ struct RawRule {
     coalesce_key: Option<String>,
     procedure: Option<String>,
     reason: Option<String>,
+    severity: Option<String>,
+    human_mention: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +157,8 @@ struct Target {
     risk: RiskClass,
     class: String,
     fingerprint: Template,
+    severity: Severity,
+    human_mention: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +172,8 @@ enum RuleAction {
         body: Option<Template>,
         fingerprint: Option<Template>,
         max_attempts: IntSpec,
+        severity: Severity,
+        human_mention: bool,
     },
     UpdateIssue(Target),
     Annotate(Target),
@@ -246,6 +254,9 @@ pub struct IssueDraft {
     /// Con huella, si ya hay un issue activo con ella el evento se le suma en vez de crear otro.
     pub fingerprint: Option<String>,
     pub max_attempts: u32,
+    /// Severidad y mención humana del evento: entran en la prioridad del job (E2-S4).
+    pub severity: Severity,
+    pub human_mention: bool,
 }
 
 /// Qué hacer con un evento. Puro: no toca la base.
@@ -264,6 +275,8 @@ pub enum Decision {
         class: String,
         coalesce_key: Option<String>,
         summary: Value,
+        severity: Severity,
+        human_mention: bool,
     },
     /// Se registra en el issue (si se encuentra) sin crear trabajo. `own_actor`: el evento lo
     /// causó el propio actor de la plataforma ([`is_own_actor`]), y por eso se anota aunque la
@@ -300,6 +313,18 @@ impl Decision {
             Self::Unmatched => "unmatched",
         }
     }
+
+    /// Regla que decidió (ninguna para `unmatched` y para el eco propio sin regla).
+    pub fn rule(&self) -> Option<&str> {
+        match self {
+            Self::CreateIssue { rule, .. }
+            | Self::UpdateIssue { rule, .. }
+            | Self::Ignore { rule, .. }
+            | Self::DirectAction { rule, .. } => Some(rule),
+            Self::Annotate { rule, .. } => rule.as_deref(),
+            Self::Unmatched => None,
+        }
+    }
 }
 
 /// Fuentes cuyo ingress puede verificar la identidad del emisor (login de la GitHub App o del
@@ -318,6 +343,9 @@ pub fn is_own_actor(event: &CanonicalEvent) -> bool {
 pub struct Router {
     rules: Vec<Rule>,
     windows: BTreeMap<(String, String), u32>,
+    /// Huella del texto de la tabla (SHA-256, 16 hex): queda en cada resultado del router y el
+    /// reconciliador distingue un cambio de tabla de una decisión falsa (ADR-0031).
+    table_hash: String,
 }
 
 impl Router {
@@ -373,7 +401,16 @@ impl Router {
                 return Err(err("ventana repetida"));
             }
         }
-        Ok(Self { rules, windows })
+        let table_hash = hex::encode(Sha256::digest(text.as_bytes()))[..16].to_owned();
+        Ok(Self {
+            rules,
+            windows,
+            table_hash,
+        })
+    }
+
+    pub fn table_hash(&self) -> &str {
+        &self.table_hash
     }
 
     /// Ventana de coalescing del rol y la clase (0 si no está configurada o es urgente).
@@ -447,6 +484,8 @@ fn decide(rule: &Rule, event: &CanonicalEvent, seq: i64) -> Option<Decision> {
             body,
             fingerprint,
             max_attempts,
+            severity,
+            human_mention,
         } => {
             let max_attempts = max_attempts.eval(event)?.clamp(1, MAX_ISSUE_ATTEMPTS);
             let draft = IssueDraft {
@@ -464,6 +503,8 @@ fn decide(rule: &Rule, event: &CanonicalEvent, seq: i64) -> Option<Decision> {
                     None => None,
                 },
                 max_attempts: u32::try_from(max_attempts).ok()?,
+                severity: *severity,
+                human_mention: *human_mention,
             };
             Decision::CreateIssue {
                 rule: rule_name,
@@ -481,6 +522,8 @@ fn decide(rule: &Rule, event: &CanonicalEvent, seq: i64) -> Option<Decision> {
                 class: target.class.clone(),
                 coalesce_key: rule.coalesce_key(event),
                 summary: rule.summary(event, seq),
+                severity: target.severity,
+                human_mention: target.human_mention,
             }
         }
         RuleAction::Annotate(target) => Decision::Annotate {
@@ -568,6 +611,26 @@ fn compile_rule(raw: RawRule) -> Result<Rule, String> {
             some => IntSpec::compile(some, 0),
         }
     };
+    let severity = match raw.severity.as_deref() {
+        None => Severity::Normal,
+        Some(text) => Severity::parse(text).ok_or_else(|| {
+            format!("severity inválida {text:?} (low | normal | high | critical)")
+        })?,
+    };
+    let human_mention = raw.human_mention.unwrap_or(false);
+    let issue_fields_only = |action: RawAction| -> Result<(), String> {
+        match action {
+            RawAction::CreateIssue | RawAction::UpdateIssue => Ok(()),
+            RawAction::Annotate | RawAction::Ignore | RawAction::DirectAction => {
+                if raw.severity.is_some() || raw.human_mention.is_some() {
+                    Err(format!("severity y human_mention no aplican a {action:?}"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    };
+    issue_fields_only(raw.action)?;
     let class = |value: &Option<String>| -> Result<String, String> {
         let class = required(value, "class")?;
         if class.contains(char::is_whitespace) {
@@ -596,6 +659,8 @@ fn compile_rule(raw: RawRule) -> Result<Rule, String> {
                     raw.max_attempts,
                     i64::from(DEFAULT_ISSUE_ATTEMPTS),
                 )?,
+                severity,
+                human_mention,
             }
         }
         RawAction::UpdateIssue | RawAction::Annotate => {
@@ -614,6 +679,8 @@ fn compile_rule(raw: RawRule) -> Result<Rule, String> {
                 risk: declared_risk()?,
                 class: class(&raw.class)?,
                 fingerprint: Template::parse(&required(&raw.fingerprint, "fingerprint")?)?,
+                severity,
+                human_mention,
             };
             if raw.action == RawAction::UpdateIssue {
                 RuleAction::UpdateIssue(target)

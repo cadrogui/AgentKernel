@@ -8,14 +8,22 @@
 //! El router es un consumidor del bus (`ak_store::bus`): idempotente por `event_id`. La relación
 //! evento ↔ issue queda en `issue_events`, con su ventana de coalescing; el scheduler crea el
 //! job que cubre lo pendiente cuando cierra la ventana.
+//!
+//! El reconciliador (ADR-0031) re-enruta en seco una muestra de lo consumido y alerta si la
+//! decisión registrada no es la de la tabla (riesgo 3a de ADR-0020).
 
 mod consumer;
+mod reconcile;
 mod router;
 mod template;
 
 pub use consumer::{
     DEFAULT_MAX_PENDING_REENTRIES, ROUTER_CONSUMER, RouterConsumer, RulesError, apply,
     issue_from_outcome,
+};
+pub use reconcile::{
+    MISMATCH_KIND, Mismatch, ReconcileConfig, ReconcileReport, RouteKey, reconcile_once,
+    run_reconciler,
 };
 pub use router::{
     ConfigError, Decision, IssueDraft, MAX_WINDOW_SECS, Router, URGENT_CLASS, is_own_actor,

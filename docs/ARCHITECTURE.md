@@ -269,7 +269,7 @@ Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fas
 | `issues` | id, tenant_id, objective_id, title, body, state, priority, risk_class, fingerprint, role, attempts, created_from_event, correlation_id, last_event_seq, handled_seq (E2-S5: hay evento nuevo si `last_event_seq > handled_seq`), requeue_reason (motivo de la última vuelta a `queued`; se consume al crear el job), max_attempts, pending_reentries, max_pending_reentries (topes que impone el repositorio), block_reason (si y solo si `blocked`) |
 | `objectives` | id, tenant_id, title, description, owner_role, status, deadline |
 | `key_results` | id, objective_id, metric, target, current, source (verifier / prometheus / forge), updated_at |
-| `jobs` | id, tenant_id, issue_id, role, state, priority, lease_until, worker_id, attempts, max_attempts, not_before, coalesce_key, trigger (`event` \| `requeued`), trigger_seq, requeue_reason, handled_seq_before. A lo sumo un job `queued` y uno `leased` por issue (índices únicos parciales): el que está en cola espera a que termine el arrendado (E2-S2). `not_before` es el cierre de la ventana de coalescing de lo que cubre |
+| `jobs` | id, tenant_id, issue_id, role, state, priority, lease_until, worker_id, attempts, max_attempts, not_before, coalesce_key, trigger (`event` \| `requeued`), trigger_seq, requeue_reason, handled_seq_before. A lo sumo un job `queued` y uno `leased` por issue (índices únicos parciales): el que está en cola espera a que termine el arrendado (E2-S2). `not_before` es el cierre de la ventana de coalescing de lo que cubre. `priority` es la prioridad del issue/objetivo; la prioridad efectiva la calcula SQL en el checkout (`job_effective_priority`, E2-S4, ADR-0031) |
 | `runs` | id, tenant_id, job_id, issue_id, role, worker_id, profile (harness, provider, model), state, session_ref, l0_hash, handoff jsonb, trace_ref, issue_state_at_start, progressed, started_at, ended_at, outcome, spool_ref, driver_outcome (motivo fino: `completed`, `oom`, `timeout`...), sandbox (`host`/`docker`), sandbox_pgid, sandbox_container, sandbox_released_at (ADR-0019: qué matar de la corrida vive acá, no en el spool) |
 | `ledger_entries` | id, tenant_id, run_id (FK a `runs`), role, profile, provider, model, input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens, weighted_tokens, cost_micros, price_version, recorded_at. La aplicación solo tiene SELECT e INSERT |
 | `budgets` | scope_kind (tenant/objective/role/procedure), scope_id, period, limit_weighted, limit_cost_micros, soft_pct, hard_pct |
@@ -281,8 +281,8 @@ Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fas
 | `procedures` | id, name, fingerprint, source_ref, binary_ref, state, capabilities jsonb, stats jsonb |
 | `wm_nodes`, `wm_edges` | grafo tipado, reconstruible desde `events` |
 | `outbox` | event_id, tenant_id, seq, created_at, published_at, publish_count. Lo escribe `append_event()` en la transacción del evento; el relay `publish_outbox(n)` (SECURITY DEFINER) hace `NOTIFY ak_events` y marca `published_at` en una transacción. La aplicación solo lee; nadie despublica ni borra (trigger) |
-| `event_consumptions` | consumer, event_id, consumed_at (lo pone la base), outcome (obligatorio, una sola vez). Idempotencia de los consumidores del bus por `(consumer, event_id)`; el router guarda su decisión en `outcome`. La aplicación solo lee; consume con `consume_event(consumer, event_id, outcome)` (SECURITY DEFINER) |
-| `issue_events` | issue_id, event_id, tenant_id, seq, action (`create` \| `update` \| `annotate`), rule, coalesce_key, window_secs, summary jsonb, job_id (job que lo cubre). Relación explícita evento ↔ issue ↔ job (E2-S1/E2-S2, ADR-0020): un `create`/`update` sin job es trabajo pendiente aunque su `seq` sea viejo. La aplicación: SELECT, INSERT, UPDATE(job_id), con guardas de coherencia |
+| `event_consumptions` | consumer, event_id, consumed_at (lo pone la base), outcome (obligatorio, una sola vez). Idempotencia de los consumidores del bus por `(consumer, event_id)`; el router guarda su decisión en `outcome` (con `table`, la huella de su tabla). La aplicación solo lee; consume con `consume_event(consumer, event_id, outcome)` (SECURITY DEFINER), que además deja el evento de auditoría `bus.consumed` en el log, sin outbox (ADR-0031) |
+| `issue_events` | issue_id, event_id, tenant_id, seq, action (`create` \| `update` \| `annotate`), rule, coalesce_key, window_secs, summary jsonb, job_id (job que lo cubre), severity (0..3) y human_mention (los decide el router; entran en la prioridad del job, E2-S4). Relación explícita evento ↔ issue ↔ job (E2-S1/E2-S2, ADR-0020): un `create`/`update` sin job es trabajo pendiente aunque su `seq` sea viejo. La aplicación: SELECT, INSERT, UPDATE(job_id), con guardas de coherencia |
 
 `issue_is_actionable(issues)` es la función SQL de E2-S5 (ADR-0003): sin job activo y con evento nuevo (`open` o `queued`; por contador o por una fila de `issue_events` sin job) o con `requeue_reason` (`queued`). El scheduler crea jobs a partir de ella y, para un issue `leased` con eventos sin job, el job que espera detrás (E2-S2).
 
@@ -414,6 +414,10 @@ issue_events: create/update sin job = pendiente; ventana por rol y clase (urgent
 scheduler: job cubre lo pendiente, not_before = received_at + ventana del primero (ya si hay urgente)
            issue leased con pendientes → job queued en espera · al arrendar, el job cubre todo lo asociado
            lease vencido con job en espera → Supersede (el que vuelve a la cola lo absorbe)
+checkout (E2-S4, ADR-0031): listo (not_before) ∧ rol del worker ∧ job_dispatchable(j, ahora) ∧ cupo de rol y tenant
+           ORDER BY severidad×1000 + mención×500 + objetivo(0..100) + aging/min DESC (todo en SQL)
+consume_event → bus.consumed (auditoría, sin outbox)
+reconciliador (ak-server): muestra de consumos del router → Router::route en seco → distinto → router.decision_mismatch + métrica
 ```
 
 Tabla de reglas: TOML compilado al arrancar (una regla inválida impide arrancar), en `AK_ROUTING_FILE`. La de referencia es `crates/rules/fixtures/routing.toml`; la de producción irá en `policies/routing.toml` por PR humano (invariante 7). Corre en `ak-server serve` (LISTEN) y, provisional, en cada vuelta del worker. `akctl issue create` y `POST /v1/issues` crean el issue directamente (`issues::request`); el router reconoce el `issue.requested` que ya creó su issue (`created_from_event`) y no lo duplica.
@@ -523,7 +527,7 @@ Implementación (E3-S1, ADR-0019): `AK_SANDBOX=docker` usa `ak_supervisor::Docke
 
 - `tracing` + OpenTelemetry con `correlation_id` de punta a punta: evento → job → run → asientos → aprobación. Todo vive en `ak-telemetry` (ADR-0017): logs JSON a stdout, OTLP/HTTP solo si `OTEL_EXPORTER_OTLP_ENDPOINT` está definido, header `x-correlation-id` (se acepta o se genera un UUIDv7 y se devuelve). Cada span de etapa (`ingress`, `rules`, `scheduler`, …) lleva el campo `correlation_id`.
 - Los secretos se registran solo envueltos en `ak_telemetry::Secret`, que imprime `[REDACTED]` en logs y atributos de trazas (invariante 5).
-- Métricas Prometheus en `GET /metrics` de `ak-server`, registradas desde el arranque: `weighted_tokens_per_delivered_issue`, `cache_hit_ratio{role}`, `wakes_idle_total` (debe ser 0), `rtk_bytes_saved_total`, `approvals_pending_age_seconds`, `crystallization_rate`, `breaker_trips_total`, `runs_without_progress{role}`, `pending_events_reentries_total`. Las familias con `role` arrancan con la serie `role="none"`.
+- Métricas Prometheus en `GET /metrics` de `ak-server`, registradas desde el arranque: `weighted_tokens_per_delivered_issue`, `cache_hit_ratio{role}`, `wakes_idle_total` (debe ser 0), `rtk_bytes_saved_total`, `approvals_pending_age_seconds`, `crystallization_rate`, `breaker_trips_total`, `runs_without_progress{role}`, `pending_events_reentries_total`, `jobs_queued{role}` y `jobs_leased{role}` (cola por rol, E2-S4), `router_reconcile_checked_total` y `router_reconcile_mismatches_total` (debe ser 0; ADR-0031). Las familias con `role` arrancan con la serie `role="none"`.
 - Trazas completas en object store con retención y redacción.
 
 ## 13. Estrategia de pruebas
@@ -540,4 +544,4 @@ Implementación (E3-S1, ADR-0019): `AK_SANDBOX=docker` usa `ak_supervisor::Docke
 
 ## 14. Decisiones
 
-Ver `docs/adr/`. Las que condicionan todo lo anterior: ADR-0001 (lenguajes), ADR-0003 (cero wakes sin trabajo), ADR-0004 (prefijo propio), ADR-0007 (autonomía salvo R3), ADR-0010 (tokens ponderados). ADR-0018 fija el esqueleto vertical (worker integrado, verificador mínimo, `akctl`) y sus partes provisionales.
+Ver `docs/adr/`. Las que condicionan todo lo anterior: ADR-0001 (lenguajes), ADR-0003 (cero wakes sin trabajo), ADR-0004 (prefijo propio), ADR-0007 (autonomía salvo R3), ADR-0010 (tokens ponderados). ADR-0018 fija el esqueleto vertical (worker integrado, verificador mínimo, `akctl`) y sus partes provisionales. ADR-0031 fija la prioridad efectiva, los bulkheads, el punto de composición `job_dispatchable` y el reconciliador del router.

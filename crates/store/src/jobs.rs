@@ -1,6 +1,8 @@
 //! Repositorio de jobs (ADR-0014). Cada transición del job deriva la del issue en la misma
 //! llamada (`From<JobEvent> for IssueEvent`), así que ambos cambian juntos o ninguno.
 
+use std::collections::BTreeMap;
+
 use ak_domain::{IssueId, IssueState, Job, JobEvent, JobId, JobState, StateMachine, TenantId};
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Row};
@@ -129,37 +131,152 @@ pub async fn get(conn: &mut PgConnection, id: JobId) -> Result<Option<JobRecord>
     row.as_ref().map(decode).transpose()
 }
 
-/// Checkout (Competing Consumers): bloquea el próximo job listo y su issue con
-/// `FOR UPDATE SKIP LOCKED`, así N workers no se esperan entre sí ni toman el mismo job.
-/// Listo = job e issue en `queued` y `not_before` cumplido.
-pub async fn lock_next_ready(
-    conn: &mut PgConnection,
-    now: DateTime<Utc>,
-) -> Result<Option<JobRecord>, StoreError> {
-    lock_next_ready_for_roles(conn, now, None).await
+/// Topes de concurrencia (Bulkhead, E2-S4): corridas simultáneas (jobs `leased`) por rol y por
+/// tenant. Sin tope configurado, no hay límite.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Bulkheads {
+    pub per_role: BTreeMap<String, u32>,
+    /// Tope de los roles que no están en `per_role`.
+    pub default_per_role: Option<u32>,
+    /// Tope de cada tenant (el mismo para todos; cuotas justas entre tenants son de la fase 4).
+    pub per_tenant: Option<u32>,
 }
 
-/// Como [`lock_next_ready`], limitado a los roles que el worker sabe correr y que no tiene en
-/// pausa. `None`: cualquier rol; `Some(&[])`: ninguno.
-pub async fn lock_next_ready_for_roles(
+impl Bulkheads {
+    pub fn is_unlimited(&self) -> bool {
+        self.per_role.is_empty() && self.default_per_role.is_none() && self.per_tenant.is_none()
+    }
+}
+
+/// Qué job puede salir en un checkout (E2-S3, E2-S4).
+#[derive(Debug, Clone, Copy)]
+pub struct ReadyFilter<'a> {
+    pub now: DateTime<Utc>,
+    /// Roles que el worker sabe correr y no tiene en pausa. `None`: cualquiera; `Some(&[])`:
+    /// ninguno.
+    pub roles: Option<&'a [String]>,
+    /// Puntos de prioridad que gana un job por minuto de espera (aging).
+    pub aging_per_minute: u32,
+    /// Con topes, quien llama serializa los checkouts (advisory lock) para que la cuenta de
+    /// corridas sea exacta.
+    pub bulkheads: &'a Bulkheads,
+}
+
+/// Checkout (Competing Consumers + Priority Queue + Bulkhead): bloquea el job listo de mayor
+/// prioridad efectiva y su issue con `FOR UPDATE SKIP LOCKED`, así N workers no se esperan
+/// entre sí ni toman el mismo job. Listo = job e issue en `queued`, `not_before` cumplido,
+/// `job_dispatchable` (punto de composición en SQL) y el rol y el tenant con cupo. La prioridad
+/// es `job_effective_priority` (severidad, mención humana, prioridad del objetivo y aging).
+pub async fn lock_next_ready(
     conn: &mut PgConnection,
-    now: DateTime<Utc>,
-    roles: Option<&[String]>,
+    filter: &ReadyFilter<'_>,
 ) -> Result<Option<JobRecord>, StoreError> {
+    let (cap_roles, cap_values): (Vec<&str>, Vec<i64>) = filter
+        .bulkheads
+        .per_role
+        .iter()
+        .map(|(role, cap)| (role.as_str(), i64::from(*cap)))
+        .unzip();
     let row = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM jobs j JOIN issues i ON i.id = j.issue_id
          WHERE j.state = 'queued' AND i.state = 'queued'
            AND (j.not_before IS NULL OR j.not_before <= $1)
            AND ($2::text[] IS NULL OR j.role = ANY($2))
-         ORDER BY j.priority DESC, j.created_at, j.id
+           AND job_dispatchable(j, $1)
+           AND COALESCE(
+               (SELECT count(*) FROM jobs l WHERE l.state = 'leased' AND l.role = j.role)
+               < COALESCE(
+                   (SELECT c.cap FROM unnest($4::text[], $5::bigint[]) AS c(role, cap)
+                    WHERE c.role = j.role),
+                   $6::bigint),
+               true)
+           AND ($7::bigint IS NULL
+                OR (SELECT count(*) FROM jobs l
+                    WHERE l.state = 'leased' AND l.tenant_id = j.tenant_id) < $7)
+         ORDER BY job_effective_priority(j, $1, $3) DESC, j.created_at, i.created_at, j.id
          LIMIT 1
          FOR UPDATE OF j, i SKIP LOCKED"
     ))
-    .bind(now)
-    .bind(roles)
+    .bind(filter.now)
+    .bind(filter.roles)
+    .bind(i32::try_from(filter.aging_per_minute).unwrap_or(i32::MAX))
+    .bind(&cap_roles)
+    .bind(&cap_values)
+    .bind(filter.bulkheads.default_per_role.map(i64::from))
+    .bind(filter.bulkheads.per_tenant.map(i64::from))
     .fetch_optional(conn)
     .await?;
     row.as_ref().map(decode).transpose()
+}
+
+/// Componentes de la prioridad efectiva de un job en `now` (los calcula la base).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobPriority {
+    /// 0 baja, 1 normal, 2 alta, 3 crítica.
+    pub severity: i32,
+    pub human_mention: bool,
+    /// Prioridad del issue/objetivo (`jobs.priority`), sin acotar.
+    pub objective: i32,
+    pub base: i32,
+    pub effective: i64,
+}
+
+pub async fn priority(
+    conn: &mut PgConnection,
+    id: JobId,
+    now: DateTime<Utc>,
+    aging_per_minute: u32,
+) -> Result<JobPriority, StoreError> {
+    let row = sqlx::query(
+        "SELECT job_severity(j) AS severity, job_human_mention(j) AS human_mention,
+            j.priority, job_base_priority(j) AS base,
+            job_effective_priority(j, $2, $3) AS effective
+         FROM jobs j WHERE j.id = $1",
+    )
+    .bind(id.as_uuid())
+    .bind(now)
+    .bind(i32::try_from(aging_per_minute).unwrap_or(i32::MAX))
+    .fetch_optional(conn)
+    .await?
+    .ok_or(StoreError::NotFound {
+        entity: "job",
+        id: id.as_uuid(),
+    })?;
+    Ok(JobPriority {
+        severity: row.try_get("severity")?,
+        human_mention: row.try_get("human_mention")?,
+        objective: row.try_get("priority")?,
+        base: row.try_get("base")?,
+        effective: row.try_get("effective")?,
+    })
+}
+
+/// Cola por rol: jobs en cola y corridas en curso de cada rol con alguno de los dos.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleQueue {
+    pub role: String,
+    pub queued: i64,
+    pub leased: i64,
+}
+
+pub async fn queues_by_role(conn: &mut PgConnection) -> Result<Vec<RoleQueue>, StoreError> {
+    let rows = sqlx::query(
+        "SELECT role, count(*) FILTER (WHERE state = 'queued') AS queued,
+            count(*) FILTER (WHERE state = 'leased') AS leased
+         FROM jobs WHERE state IN ('queued', 'leased')
+         GROUP BY role ORDER BY role",
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(RoleQueue {
+                role: row.try_get("role")?,
+                queued: row.try_get("queued")?,
+                leased: row.try_get("leased")?,
+            })
+        })
+        .collect()
 }
 
 /// Jobs arrendados cuyo lease venció antes de `cutoff` (vencimiento + gracia), bloqueados con

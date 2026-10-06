@@ -11,11 +11,16 @@ workspace = true
 [dependencies]
 ak-domain = { workspace = true }
 ak-store = { workspace = true }
+ak-telemetry = { workspace = true }
 chrono = { workspace = true }
+# Huella de la tabla de ruteo en cada resultado del router (reconciliador, ADR-0031).
+hex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 sqlx = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
 toml = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }

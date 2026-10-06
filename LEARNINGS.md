@@ -589,3 +589,32 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: los comandos peligrosos (casos de riesgo, payloads de ataque) se escriben con la herramienta Write y solo se clasifican como texto. Si un ataque tiene que ejecutarse, va en un contenedor desechable sin red, sin `~` montado y sin credenciales. Nunca se los pasa por `bash`/`sh` en el host, ni con here-doc, ni con `echo`, ni con `eval`.
 - Trigger: cualquier archivo, test o comando que contenga `rm -rf`, `aws iam`, `DROP`, `| sh`, `curl … | bash` u otros patrones R3.
 - Aplicaciones: 1
+
+
+### L-190 · Un `Transaction` de sqlx descartado retiene el advisory lock · 2026-10-07 · estado: ACTIVA
+- Síntoma: con bulkheads, 10 workers y 10 jobs de un rol con tope 3, nunca hubo más de 2 corridas a la vez y el test tardó 10 s; con rollback explícito, 3 corridas y 2 s.
+- Causa raíz: el checkout volvía `Empty` (o `DailyCapReached`) haciendo `return` con la transacción viva. sqlx encola el rollback al descartar el `Transaction` y lo ejecuta cuando el pool reusa la conexión, así que el `pg_advisory_xact_lock` del checkout quedaba tomado hasta entonces y serializaba a todos los workers. El camino del tope diario ya tenía el mismo defecto.
+- Regla: toda transacción que tomó un advisory lock (o cualquier lock) termina con `commit` o `rollback().await` explícito en cada salida, incluidas las tempranas. Nunca depender del `Drop` para soltar locks.
+- Trigger: un `return` o `?` dentro de un bloque con `pool.begin()` y `pg_advisory_xact_lock` o `FOR UPDATE`.
+- Aplicaciones: 1
+
+### L-191 · El aging no se puede probar con el reloj manual si la llegada la fecha la base · 2026-10-07 · estado: ACTIVA
+- Síntoma: el primer diseño del test de inanición avanzaba `ManualClock` 10 minutos por vuelta; todos los jobs tenían `created_at` de `now()` de la base (casi el mismo instante real), así que todos envejecían igual y el job bajo nunca alcanzaba a los altos.
+- Causa raíz: la prioridad efectiva compara dos relojes: el del scheduler (manual) y el de la base (`jobs.created_at`). Avanzar uno solo no simula el paso del tiempo para los jobs que llegan después.
+- Regla: un cálculo que resta una marca de la base a la hora del scheduler se prueba con un solo reloj: o el de la base corriendo las marcas hacia atrás (como dueño, solo en el test), o un reloj manual que también fije las marcas. Documentar en el test cuál se usa.
+- Trigger: tests de aging, vencimientos o ventanas que mezclan `Clock::Manual` con columnas `DEFAULT now()`.
+- Aplicaciones: 1
+
+### L-192 · Los jobs de una misma transacción empatan en `created_at` · 2026-10-07 · estado: ACTIVA
+- Síntoma: dos jobs de igual prioridad creados en la misma pasada de `schedule_actionable` salían en orden aleatorio en vez de "el más antiguo primero".
+- Causa raíz: `now()` es la hora de inicio de la transacción; todos los jobs de la pasada tienen el mismo `created_at` y el desempate caía en `j.id` (uuid v4).
+- Regla: un ORDER BY que promete antigüedad desempata también por una marca anterior que sí distingue (aquí `issues.created_at`) antes del id.
+- Trigger: `ORDER BY ... created_at, id` sobre filas que se insertan en lote en una transacción.
+- Aplicaciones: 1
+
+### L-193 · Un evento de auditoría por consumo no puede volver al bus · 2026-10-07 · estado: ACTIVA
+- Síntoma: el diseño inicial de `bus.consumed` pasaba por `append_event`; cada consumo habría generado un evento publicado que cada consumidor consume, que genera otra auditoría (bucle) y duplica el trabajo de los consumidores genéricos (el test de 1.000 eventos habría visto 3.000).
+- Causa raíz: se aplicó la regla "todo evento nace con su outbox" a un evento cuyo propósito es registrar al bus, no alimentarlo.
+- Regla: la auditoría de un mecanismo no viaja por ese mecanismo. `bus.consumed` se escribe en el log sin outbox, desde la misma función que registra el consumo, y consumir una auditoría no audita.
+- Trigger: emitir un evento desde un consumidor o desde la función que registra un consumo.
+- Aplicaciones: 1
