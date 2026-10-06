@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ak_domain::TenantId;
-use ak_drivers::SandboxEnv;
+use ak_drivers::{SandboxEnv, TraceLimits};
 use ak_supervisor::{CLIENT_ENV, DockerSettings};
 use uuid::Uuid;
 
@@ -24,6 +24,9 @@ const DEFAULT_SANDBOX_IMAGE: &str = "ak-sandbox:dev";
 const DEFAULT_SANDBOX_CPUS: &str = "2";
 const DEFAULT_SANDBOX_MEMORY: &str = "2g";
 const DEFAULT_SANDBOX_PIDS: u64 = 512;
+const DEFAULT_TRACE_RETENTION_DAYS: u64 = 30;
+/// Piso del tope por línea: el marcador de recorte necesita lugar para el comienzo de la línea.
+const MIN_TRACE_LINE_BYTES: u64 = 4096;
 
 /// Variable que siempre pasa del worker al agente. `HOME` no: cada corrida tiene el suyo,
 /// vacío (`<run>/.home`), y el login llega por `CLAUDE_CODE_OAUTH_TOKEN` en `AK_AGENT_ENV`.
@@ -88,6 +91,13 @@ pub struct WorkerConfig {
     /// tener que eliminar contenedores de una corrida anterior en modo docker.
     pub docker_bin: PathBuf,
     pub docker_env: SandboxEnv,
+    /// Raíz del object store local de trazas (`AK_TRACES_DIR`, por defecto
+    /// `<workspaces_dir>/.traces`). `ak-server` tiene que apuntar al mismo directorio.
+    pub traces_dir: PathBuf,
+    /// Antigüedad a partir de la cual la retención borra una traza (`AK_TRACE_RETENTION_DAYS`).
+    pub trace_retention: Duration,
+    /// `AK_TRACE_MAX_BYTES` y `AK_TRACE_MAX_LINE_BYTES` (ADR-0028).
+    pub trace_limits: TraceLimits,
 }
 
 impl WorkerConfig {
@@ -238,6 +248,35 @@ impl WorkerConfig {
                 });
             }
         };
+        let max_total = positive("AK_TRACE_MAX_BYTES", TraceLimits::DEFAULT_MAX_TOTAL_BYTES)?;
+        let max_line = number(
+            "AK_TRACE_MAX_LINE_BYTES",
+            TraceLimits::DEFAULT_MAX_LINE_BYTES as u64,
+        )?;
+        if max_line < MIN_TRACE_LINE_BYTES || max_line > max_total {
+            return Err(ConfigError::Invalid {
+                name: "AK_TRACE_MAX_LINE_BYTES",
+                value: max_line.to_string(),
+            });
+        }
+        let trace_limits = TraceLimits {
+            max_line_bytes: usize::try_from(max_line).map_err(|_| ConfigError::Invalid {
+                name: "AK_TRACE_MAX_LINE_BYTES",
+                value: max_line.to_string(),
+            })?,
+            max_total_bytes: max_total,
+        };
+        let retention_days = positive("AK_TRACE_RETENTION_DAYS", DEFAULT_TRACE_RETENTION_DAYS)?;
+        if retention_days > 3650 {
+            return Err(ConfigError::Invalid {
+                name: "AK_TRACE_RETENTION_DAYS",
+                value: retention_days.to_string(),
+            });
+        }
+        let traces_dir = get("AK_TRACES_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| workspaces_dir.join(".traces"));
+
         let mut docker_env = SandboxEnv::new();
         for name in CLIENT_ENV {
             if let Some(value) = lookup(name) {
@@ -282,6 +321,9 @@ impl WorkerConfig {
             sandbox,
             docker_bin: PathBuf::from(get("AK_DOCKER_BIN").unwrap_or_else(|| "docker".to_owned())),
             docker_env,
+            traces_dir,
+            trace_retention: Duration::from_secs(retention_days * 24 * 3600),
+            trace_limits,
         })
     }
 }
@@ -377,6 +419,40 @@ mod tests {
                 .max_runs_per_day,
             1000
         );
+    }
+
+    #[test]
+    fn trace_settings_default_and_are_validated() {
+        let config = WorkerConfig::from_lookup(lookup(&MINIMAL)).unwrap();
+        assert_eq!(config.trace_limits, TraceLimits::default());
+        assert_eq!(config.trace_retention, Duration::from_secs(30 * 86_400));
+        assert_eq!(config.traces_dir, config.workspaces_dir.join(".traces"));
+        for (name, bad) in [
+            ("AK_TRACE_MAX_LINE_BYTES", "100"),
+            ("AK_TRACE_MAX_BYTES", "0"),
+            ("AK_TRACE_RETENTION_DAYS", "0"),
+            ("AK_TRACE_RETENTION_DAYS", "9999"),
+        ] {
+            let mut vars = MINIMAL.to_vec();
+            vars.push((name, bad));
+            assert!(
+                WorkerConfig::from_lookup(lookup(&vars)).is_err(),
+                "{name}={bad}"
+            );
+        }
+        // Un tope por línea mayor que el total no tiene sentido.
+        let mut vars = MINIMAL.to_vec();
+        vars.push(("AK_TRACE_MAX_BYTES", "8192"));
+        vars.push(("AK_TRACE_MAX_LINE_BYTES", "16384"));
+        assert!(WorkerConfig::from_lookup(lookup(&vars)).is_err());
+        let mut vars = MINIMAL.to_vec();
+        vars.push(("AK_TRACES_DIR", "/srv/traces"));
+        vars.push(("AK_TRACE_MAX_BYTES", "1048576"));
+        vars.push(("AK_TRACE_MAX_LINE_BYTES", "65536"));
+        let config = WorkerConfig::from_lookup(lookup(&vars)).unwrap();
+        assert_eq!(config.traces_dir, PathBuf::from("/srv/traces"));
+        assert_eq!(config.trace_limits.max_total_bytes, 1_048_576);
+        assert_eq!(config.trace_limits.max_line_bytes, 65_536);
     }
 
     #[test]

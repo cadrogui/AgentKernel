@@ -30,6 +30,7 @@ fn draft(model: &str, usage: Usage) -> EntryDraft {
         provider: "anthropic_api".into(),
         model: model.into(),
         usage,
+        rtk_bytes_saved: None,
     }
 }
 

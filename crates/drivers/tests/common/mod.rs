@@ -113,6 +113,7 @@ pub fn scenario(name: &str) -> Scenario {
         timeout: Duration::from_secs(30),
         cancel: CancelFlag::new(),
         spool_dir: None,
+        trace_limits: ak_drivers::TraceLimits::default(),
         mounts: Vec::new(),
         on_spawn: None,
     };

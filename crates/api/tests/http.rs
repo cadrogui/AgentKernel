@@ -230,6 +230,7 @@ async fn leased_with_run(
                 output_tokens: 50,
                 provider_cost_micros: None,
             },
+            rtk_bytes_saved: Some(4096),
         },
     );
     let stored = LedgerRepository::new(pool.clone())

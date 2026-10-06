@@ -14,6 +14,7 @@ mod kinds;
 mod launcher;
 mod port;
 mod subscription;
+mod trace;
 mod usage;
 
 pub use capabilities::{CacheBreakpoints, Capabilities, PromptLayer};
@@ -29,4 +30,5 @@ pub use port::{
     ProviderAdapter, RoleDirective, RunOutcome, RunRequest, RunResult,
 };
 pub use subscription::SubscriptionAdapter;
-pub use usage::{LedgerContext, RunUsage, TokenCounts, TurnUsage, ledger_drafts};
+pub use trace::{TRUNCATED_TYPE, TraceLimits};
+pub use usage::{LedgerContext, RtkGain, RunUsage, TokenCounts, TurnUsage, ledger_drafts};

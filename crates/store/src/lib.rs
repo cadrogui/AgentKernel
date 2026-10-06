@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Acceso a Postgres: configuración del pool, migraciones versionadas de `migrations/` y
-//! repositorios del event log (E1-S1), issues, jobs y runs (`docs/ARCHITECTURE.md §7`).
+//! repositorios del event log (E1-S1), issues, jobs y runs (`docs/ARCHITECTURE.md §7`), y el
+//! object store de las trazas de corridas (E3-S5, ADR-0028).
 //!
 //! Los repositorios reciben `&mut PgConnection` para que quien llama arme la transacción
 //! (`&mut *tx`). Toda transición de estado la valida `ak-domain`; el store solo la persiste.
@@ -10,8 +11,10 @@ mod codec;
 pub mod events;
 pub mod issues;
 pub mod jobs;
+pub mod objects;
 pub mod reports;
 pub mod runs;
+pub mod traces;
 
 use std::time::Duration;
 

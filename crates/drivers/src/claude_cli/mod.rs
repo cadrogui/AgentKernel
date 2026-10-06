@@ -17,6 +17,7 @@ use crate::factory::ProfileSpec;
 use crate::kinds::HarnessKind;
 use crate::launcher::{HostLauncher, Invocation, Launcher};
 use crate::port::{FailureKind, Harness, ProviderAdapter, RunOutcome, RunRequest, RunResult};
+use crate::trace::TraceWriter;
 use crate::usage::RunUsage;
 
 use stream::StreamParser;
@@ -203,7 +204,9 @@ impl ClaudeCodeCli {
                 .open(dir.join("stream.jsonl"))
                 .ok()
         });
-        let spool_redactor = redactor.clone();
+        // Traza: cada línea redactada antes de recortarla, con topes (E3-S5, ADR-0028).
+        let trace =
+            spool.map(|file| TraceWriter::new(file, redactor.clone(), request.trace_limits));
         let kill_group = || self.launcher.kill(&handle);
 
         let task = request.task.clone();
@@ -240,18 +243,20 @@ impl ClaudeCodeCli {
         let parser_sink = Arc::clone(&parser);
         let stdout_reader = thread::spawn(move || {
             let Some(stdout) = stdout else { return };
-            let mut spool = spool;
+            let mut trace = trace;
             for (i, line) in BufReader::new(stdout).split(b'\n').enumerate() {
                 let Ok(bytes) = line else { break };
-                if let Some(file) = spool.as_mut() {
-                    // Línea completa redactada antes de escribir (L-062, invariante 5).
-                    let text = spool_redactor.redact(&String::from_utf8_lossy(&bytes));
-                    let _ = writeln!(file, "{text}").and_then(|()| file.flush());
+                if let Some(trace) = trace.as_mut() {
+                    // Línea completa redactada antes de recortar y escribir (L-062, inv. 5).
+                    trace.line(&bytes);
                 }
                 parser_sink
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .feed(i + 1, &String::from_utf8_lossy(&bytes));
+            }
+            if let Some(trace) = trace {
+                trace.finish();
             }
         });
 

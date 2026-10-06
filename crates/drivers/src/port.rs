@@ -79,8 +79,10 @@ pub struct RunRequest {
     pub cancel: CancelFlag,
     /// Spool local de la corrida (ADR-0018), en el host y fuera del sandbox: el arnés deja
     /// `stream.jsonl` (stdout redactado, línea a línea, a medida que llega) para poder
-    /// reconstruir el uso si el worker muere.
+    /// reconstruir el uso si el worker muere. Es también la traza de la corrida (E3-S5).
     pub spool_dir: Option<PathBuf>,
+    /// Topes de tamaño de la traza del spool (por línea y total, ADR-0028).
+    pub trace_limits: crate::trace::TraceLimits,
     /// Directorios del host visibles en el sandbox (vacío en modo host).
     pub mounts: Vec<Mount>,
     /// Aviso con lo que hay que matar, apenas se lanza el proceso: el worker lo guarda en

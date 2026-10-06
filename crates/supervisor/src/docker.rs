@@ -341,6 +341,13 @@ impl DockerLauncher {
             passed.set(name, value);
         }
         args.push(s.image.clone().into());
+        if invocation.run_id.is_some() {
+            // Corrida: la CLI bajo el epílogo que informa `rtk gain` al terminar (E3-S3).
+            args.push("/bin/bash".into());
+            args.push("-c".into());
+            args.push(crate::rtk::EPILOGUE.into());
+            args.push("ak-sandbox".into());
+        }
         args.push(invocation.program.into());
         args.extend(invocation.args.iter().cloned());
         Ok((args, passed))
@@ -495,7 +502,10 @@ mod tests {
         }
         assert!(joined.contains(&format!("--name {}", container_name(run_id))));
         assert!(
-            joined.ends_with("ak-sandbox:dev /usr/local/bin/claude -p"),
+            joined.ends_with(&format!(
+                "ak-sandbox:dev /bin/bash -c {} ak-sandbox /usr/local/bin/claude -p",
+                crate::rtk::EPILOGUE
+            )),
             "{joined}"
         );
         // El valor viaja en el entorno del cliente, junto con el del worker para docker.
@@ -533,6 +543,11 @@ mod tests {
             .unwrap();
         let joined = args_of(&cmd).join(" ");
         assert!(joined.contains("--rm"), "{joined}");
+        // Las sondas no llevan el epílogo de RTK.
+        assert!(
+            joined.ends_with("ak-sandbox:dev /usr/local/bin/claude --version"),
+            "{joined}"
+        );
         assert!(!joined.contains("--name"), "{joined}");
         assert!(joined.contains("-e HTTPS_PROXY=http://ak-sandbox-egress:3128"));
     }

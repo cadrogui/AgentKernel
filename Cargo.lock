@@ -213,6 +213,7 @@ dependencies = [
  "chrono",
  "serde_json",
  "sqlx",
+ "tempfile",
  "thiserror",
  "tokio",
  "uuid",
@@ -224,6 +225,7 @@ version = "0.0.0"
 dependencies = [
  "ak-domain",
  "ak-drivers",
+ "serde_json",
  "tempfile",
  "thiserror",
  "uuid",

@@ -80,6 +80,8 @@ struct SpoolDraft {
     provider: String,
     model: String,
     usage: Usage,
+    #[serde(default)]
+    rtk_bytes_saved: Option<u64>,
 }
 
 pub fn write_usage(paths: &RunPaths, drafts: &[EntryDraft]) -> std::io::Result<()> {
@@ -93,6 +95,7 @@ pub fn write_usage(paths: &RunPaths, drafts: &[EntryDraft]) -> std::io::Result<(
             provider: d.provider.clone(),
             model: d.model.clone(),
             usage: d.usage,
+            rtk_bytes_saved: d.rtk_bytes_saved,
         })
         .collect();
     let json = serde_json::to_vec_pretty(&drafts).map_err(std::io::Error::other)?;
@@ -116,6 +119,7 @@ pub fn read_usage(paths: &RunPaths) -> Option<Vec<EntryDraft>> {
                 provider: d.provider,
                 model: d.model,
                 usage: d.usage,
+                rtk_bytes_saved: d.rtk_bytes_saved,
             })
             .collect(),
     )
@@ -128,7 +132,8 @@ pub fn read_stream(paths: &RunPaths) -> Option<String> {
 /// Borradores para recuperar una corrida: por modelo, el **máximo campo a campo** entre lo que
 /// dice `usage.json` y lo reconstruido desde el stream. Un `usage.json` adulterado (p. ej. en
 /// cero) no puede bajar lo que el stream muestra. Metadatos (rol, perfil, costo del
-/// proveedor) del contexto, nunca del archivo.
+/// proveedor) del contexto, nunca del archivo. El ahorro de RTK sale del stream (la línea
+/// `ak_rtk_gain`); si no está, del archivo.
 pub fn recovered_drafts(
     ctx: &LedgerContext,
     from_file: Option<&[EntryDraft]>,
@@ -156,7 +161,18 @@ pub fn recovered_drafts(
             *e = e.max_each(&counts);
         }
     }
+    let rtk = from_stream.and_then(|u| u.rtk).or_else(|| {
+        from_file
+            .unwrap_or_default()
+            .iter()
+            .find_map(|d| d.rtk_bytes_saved)
+            .map(|bytes| ak_drivers::RtkGain {
+                saved_tokens: bytes / 4,
+                ..ak_drivers::RtkGain::default()
+            })
+    });
     let usage = RunUsage {
+        rtk,
         turns: by_model
             .into_iter()
             .map(|(model, counts)| TurnUsage {
