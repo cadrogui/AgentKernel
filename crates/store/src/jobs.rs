@@ -208,7 +208,14 @@ pub async fn lease(
     worker_id: &str,
     lease_until: DateTime<Utc>,
 ) -> Result<JobTransition, StoreError> {
-    transition(conn, id, JobEvent::Lease, Some((worker_id, lease_until))).await
+    transition(
+        conn,
+        id,
+        JobEvent::Lease,
+        Some((worker_id, lease_until)),
+        None,
+    )
+    .await
 }
 
 /// Cualquier otro evento del job: libera el lease (worker y vencimiento quedan en NULL).
@@ -228,8 +235,32 @@ pub async fn release(
         | JobEvent::ExpireLease
         | JobEvent::ExhaustLease
         | JobEvent::AbortBudget
-        | JobEvent::Supersede => transition(conn, id, event, None).await,
+        | JobEvent::Supersede => transition(conn, id, event, None, None).await,
     }
+}
+
+/// leased → failed por intentos agotados, con el motivo de bloqueo del issue que corresponda
+/// a la causa (`lease_exhausted` o `provider_unavailable`, ADR-0030).
+pub async fn exhaust(
+    conn: &mut PgConnection,
+    id: JobId,
+    reason: BlockReason,
+) -> Result<JobTransition, StoreError> {
+    transition(conn, id, JobEvent::ExhaustLease, None, Some(reason)).await
+}
+
+/// No se vuelve a arrendar antes de `at` (backoff tras una falla del proveedor, ADR-0030).
+pub async fn set_not_before(
+    conn: &mut PgConnection,
+    id: JobId,
+    at: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    sqlx::query("UPDATE jobs SET not_before = $2, updated_at = now() WHERE id = $1")
+        .bind(id.as_uuid())
+        .bind(at)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// El job en cola del issue (a lo sumo uno), bloqueado.
@@ -257,7 +288,7 @@ pub async fn supersede_queued(
     let Some(waiting) = lock_queued_for_issue(conn, issue_id).await? else {
         return Ok(None);
     };
-    transition(conn, waiting.id, JobEvent::Supersede, None).await?;
+    transition(conn, waiting.id, JobEvent::Supersede, None, None).await?;
     if let Some(into) = into {
         sqlx::query("UPDATE issue_events SET job_id = $2 WHERE job_id = $1")
             .bind(waiting.id.as_uuid())
@@ -294,6 +325,7 @@ async fn transition(
     id: JobId,
     event: JobEvent,
     lease: Option<(&str, DateTime<Utc>)>,
+    exhausted_reason: Option<BlockReason>,
 ) -> Result<JobTransition, StoreError> {
     // Orden de locks fijo en todo el crate y el scheduler: job y después issue.
     let row = sqlx::query(
@@ -340,7 +372,7 @@ async fn transition(
     .await?;
     let block_reason = match event {
         JobEvent::Cancel => Some(BlockReason::HumanCancel),
-        JobEvent::ExhaustLease => Some(BlockReason::LeaseExhausted),
+        JobEvent::ExhaustLease => Some(exhausted_reason.unwrap_or(BlockReason::LeaseExhausted)),
         JobEvent::Lease
         | JobEvent::Complete
         | JobEvent::CompleteAwaitingApproval

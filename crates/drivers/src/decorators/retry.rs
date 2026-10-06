@@ -57,6 +57,7 @@ impl<P: ExecutionPort> ExecutionPort for RetryDecorator<P> {
                 .fallback_profile
                 .clone()
                 .unwrap_or_else(|| self.ctx.profile.clone()),
+            retry_after_secs: None,
         };
         tracing::warn!(
             run_id = %request.run_id,

@@ -27,6 +27,7 @@ pub use retry::RetryDecorator;
 pub use telemetry::TelemetryDecorator;
 
 use crate::capabilities::Capabilities;
+use crate::launcher::Launcher;
 use crate::port::{ExecutionPort, RunRequest};
 use crate::usage::{LedgerContext, RunUsage, ledger_drafts};
 
@@ -41,6 +42,9 @@ pub struct StackDeps {
     pub prices: Arc<PriceTable>,
     /// `cache_hit_ratio{role}` de `ak_telemetry::Metrics`, si se exporta.
     pub cache_hit_ratio: Option<prometheus::GaugeVec>,
+    /// El mismo que usa el arnés: la medición mata el sandbox tras un pánico del driver antes
+    /// de leer su `stream.jsonl`.
+    pub launcher: Arc<dyn Launcher>,
 }
 
 /// Capas debajo de la medición, en el orden fijo de ADR-0030.
@@ -77,7 +81,12 @@ impl<P: ExecutionPort> ExecutionStack<P> {
         );
         let telemetry = TelemetryDecorator::new(budget, ctx.clone(), deps.cache_hit_ratio.clone());
         Self {
-            metering: MeteringDecorator::new(telemetry, ctx, Arc::clone(&deps.ledger)),
+            metering: MeteringDecorator::new(
+                telemetry,
+                ctx,
+                Arc::clone(&deps.ledger),
+                Arc::clone(&deps.launcher),
+            ),
         }
     }
 

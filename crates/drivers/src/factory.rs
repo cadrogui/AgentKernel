@@ -223,6 +223,17 @@ impl ProfileFactory {
         }
         let verify_command = file.verify_command.filter(|cmd| !cmd.trim().is_empty());
         if let Some(fallback) = &file.fallback_profile
+            && file.profiles.first().is_some_and(|p| &p.name == fallback)
+        {
+            return Err(FactoryError::Parse {
+                origin: origin.to_owned(),
+                message: format!(
+                    "el rol {:?} declara fallback_profile = {fallback:?}, que es su perfil principal; sin fallback el reintento ya usa el mismo perfil",
+                    file.name
+                ),
+            });
+        }
+        if let Some(fallback) = &file.fallback_profile
             && !file.profiles.iter().any(|p| &p.name == fallback)
         {
             return Err(FactoryError::Parse {

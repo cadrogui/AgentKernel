@@ -380,7 +380,8 @@ vuelta: recover → relay del outbox + router (catch_up, si hay AK_ROUTING_FILE)
 recover (cada vuelta y al arrancar, solo spool_ref propio): reconciliador de contenedores ak.owner sin corrida viva
          · nunca corridas vivas · sandbox de runs (pgid o contenedor) muerto confirmado (kill/rm si vive) → sandbox_released_at
          → asiento = máx(usage.json, stream) por modelo (idempotente) → al arrancar, cerrar las propias como InfraFailure
-JobOutcome: Completed|MaxTurns → Completed · AbortedBudget → AbortedBudget · retry (529, 5xx) → InfraFailure
+JobOutcome: Completed|MaxTurns → Completed · AbortedBudget → AbortedBudget · retry (529, 5xx) → ProviderUnavailable
+            (= InfraFailure + jobs.not_before con backoff; agotado → blocked/provider_unavailable)
             · Timeout|Cancelled|Spawn|DriverPanic|NotLoggedIn|UsageLimit|RateLimited → InfraFailure
             · OutOfMemory|Api|Execution|CorruptOutput|MissingResult → Failed
 verificador: corrida fallida → falla · comando (issue > rol): sh -c en el cwd, exit 0 = pass · sin comando: solo Completed pasa

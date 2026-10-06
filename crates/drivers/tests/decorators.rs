@@ -51,6 +51,7 @@ fn deps(sink: &Arc<MemorySink>, budget: Arc<dyn BudgetGate>) -> StackDeps {
         budget,
         prices: prices(),
         cache_hit_ratio: None,
+        launcher: Arc::new(ak_drivers::HostLauncher),
     }
 }
 
@@ -303,5 +304,74 @@ fn record_unlaunched_leaves_a_zero_entry() {
 
     assert_eq!(metered.result().terminal_state().1, "spawn_failed");
     assert_eq!(metered.drafts().len(), 1);
+    assert_eq!(sink.0.lock().unwrap().len(), 1);
+}
+
+/// Lanza un grupo de procesos, avisa qué matar y entra en pánico con el proceso vivo.
+struct PanicsWithLiveSandbox {
+    child: Mutex<Option<std::process::Child>>,
+}
+
+impl ExecutionPort for PanicsWithLiveSandbox {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::NONE
+    }
+
+    fn run(&self, request: &RunRequest) -> RunResult {
+        use std::os::unix::process::CommandExt;
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = i32::try_from(child.id()).unwrap();
+        *self.child.lock().unwrap() = Some(child);
+        if let Some(tx) = &request.on_spawn {
+            tx.send(ak_drivers::SandboxHandle::ProcessGroup(pgid))
+                .unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        panic!("pánico con el sandbox vivo");
+    }
+}
+
+#[test]
+fn a_driver_panic_kills_the_sandbox_before_metering() {
+    let s = scenario("success");
+    let profile = dev_profile();
+    let sink = Arc::new(MemorySink::default());
+    let ctx = profile.ledger_context(internal_tenant(), s.request.run_id);
+    let inner = PanicsWithLiveSandbox {
+        child: Mutex::new(None),
+    };
+    let stack = ExecutionStack::new(&inner, ctx, None, &deps(&sink, Arc::new(Unlimited)));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut request = s.request.clone();
+    request.on_spawn = Some(tx);
+
+    let metered = stack.run(&request);
+
+    assert_eq!(metered.result().terminal_state().1, "driver_panic");
+    // El worker recibió igual el aviso de qué matar.
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(ak_drivers::SandboxHandle::ProcessGroup(_))
+    ));
+    let mut child = inner.child.lock().unwrap().take().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        status.is_some(),
+        "el sandbox seguía vivo después del pánico"
+    );
     assert_eq!(sink.0.lock().unwrap().len(), 1);
 }

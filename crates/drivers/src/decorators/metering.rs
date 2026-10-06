@@ -1,12 +1,16 @@
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use ak_domain::RunId;
 use ak_ledger::EntryDraft;
 
 use crate::capabilities::Capabilities;
 use crate::claude_cli::usage_from_stream;
+use crate::launcher::{Launcher, SandboxHandle};
 use crate::port::{ExecutionPort, FailureKind, RunOutcome, RunRequest, RunResult};
 use crate::usage::{LedgerContext, RunUsage, ledger_drafts};
 
@@ -82,16 +86,25 @@ pub struct MeteringDecorator<P> {
     inner: P,
     ctx: LedgerContext,
     sink: Arc<dyn LedgerSink>,
+    launcher: Arc<dyn Launcher>,
     #[cfg(feature = "mutation-testing")]
     unmetered: bool,
 }
 
+const SPAWN_POLL: Duration = Duration::from_millis(20);
+
 impl<P: ExecutionPort> MeteringDecorator<P> {
-    pub fn new(inner: P, ctx: LedgerContext, sink: Arc<dyn LedgerSink>) -> Self {
+    pub fn new(
+        inner: P,
+        ctx: LedgerContext,
+        sink: Arc<dyn LedgerSink>,
+        launcher: Arc<dyn Launcher>,
+    ) -> Self {
         Self {
             inner,
             ctx,
             sink,
+            launcher,
             #[cfg(feature = "mutation-testing")]
             unmetered: false,
         }
@@ -102,13 +115,49 @@ impl<P: ExecutionPort> MeteringDecorator<P> {
     }
 
     /// Un pánico de las capas de abajo no se lleva el asiento: la corrida termina
-    /// `Failed(DriverPanic)` con el uso que dejó el arnés en `stream.jsonl`, o en cero.
+    /// `Failed(DriverPanic)` con el uso que dejó el arnés en `stream.jsonl`, o en cero. Antes
+    /// de leerlo se mata el sandbox, para que nada siga escribiendo (ni gastando) después.
     pub fn run(&self, request: &RunRequest) -> MeteredRun {
-        let result = match catch_unwind(AssertUnwindSafe(|| self.inner.run(request))) {
+        // Se interpone en el aviso de lanzamiento para saber qué matar si hay pánico; el
+        // worker lo sigue recibiendo igual.
+        let (tx, rx) = mpsc::channel::<SandboxHandle>();
+        let mut watched = request.clone();
+        watched.on_spawn = Some(tx);
+        let downstream = request.on_spawn.clone();
+        let spawned: Mutex<Option<SandboxHandle>> = Mutex::new(None);
+        let done = AtomicBool::new(false);
+        let outcome = std::thread::scope(|s| {
+            let (spawned, done) = (&spawned, &done);
+            s.spawn(move || {
+                loop {
+                    match rx.recv_timeout(SPAWN_POLL) {
+                        Ok(handle) => {
+                            if let Some(tx) = &downstream {
+                                let _ = tx.send(handle.clone());
+                            }
+                            *spawned.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+                        }
+                        Err(RecvTimeoutError::Timeout) if done.load(Ordering::SeqCst) => break,
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            });
+            let outcome = catch_unwind(AssertUnwindSafe(|| self.inner.run(&watched)));
+            drop(watched);
+            done.store(true, Ordering::SeqCst);
+            outcome
+        });
+        let result = match outcome {
             Ok(result) => result,
             Err(payload) => {
                 let message = request.env.redact(&panic_message(payload.as_ref()));
                 tracing::error!(run_id = %request.run_id, error = %message, "el driver entró en pánico");
+                let handle = spawned.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(handle) = handle {
+                    self.launcher.kill(&handle);
+                    let _ = self.launcher.finish(&handle);
+                }
                 let usage = request
                     .spool_dir
                     .as_ref()

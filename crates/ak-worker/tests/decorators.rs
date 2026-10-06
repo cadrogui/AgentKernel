@@ -100,7 +100,11 @@ async fn overloaded_mid_run_retries_in_a_new_wake_with_the_declared_fallback(poo
 
     assert_eq!(first.outcome, "api_error");
     // Wake nuevo: el job vuelve a la cola por infraestructura, sin pasar por verificadores.
-    assert_eq!(first.job_outcome, Some(JobOutcome::InfraFailure));
+    assert!(
+        matches!(first.job_outcome, Some(JobOutcome::ProviderUnavailable { retry_after }) if retry_after.as_secs() >= 30),
+        "{:?}",
+        first.job_outcome
+    );
     assert_eq!(first.verdict, None);
     assert_eq!(issue(&pool, id).await.state, IssueState::Queued);
     let (_, _, handoff, profile) = run_row(&pool, first.run_id).await;
@@ -112,7 +116,20 @@ async fn overloaded_mid_run_retries_in_a_new_wake_with_the_declared_fallback(poo
         .await
         .unwrap();
 
-    // El wake siguiente es otra corrida, con el perfil del plan.
+    // Backoff: el job no se vuelve a tomar antes de `not_before` (30 s + jitter).
+    let wait: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM not_before - now())::float8 FROM jobs WHERE issue_id = $1",
+    )
+    .bind(id.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!((25.0..=37.0).contains(&wait), "{wait}");
+    let early = w.tick().await.unwrap();
+    assert!(early.runs.is_empty(), "{:?}", early.runs);
+
+    // Vencido el backoff, el wake siguiente es otra corrida, con el perfil del plan.
+    make_due(&pool).await;
     let second = w.tick().await.unwrap().runs[0].clone();
     assert_ne!(second.run_id, first.run_id);
     let (_, _, _, profile) = run_row(&pool, second.run_id).await;
@@ -123,4 +140,44 @@ async fn overloaded_mid_run_retries_in_a_new_wake_with_the_declared_fallback(poo
         .await
         .unwrap();
     assert_eq!(attempts, 2);
+}
+
+async fn make_due(pool: &PgPool) {
+    sqlx::query("UPDATE jobs SET not_before = now() - interval '1 second' WHERE state = 'queued'")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// D2: agotados los intentos por 529, el issue queda `blocked` con `provider_unavailable`.
+/// ADR-0014: `max_attempts` cuenta reintentos, así que hay `max_attempts + 1` corridas.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn provider_failures_exhaust_into_provider_unavailable(pool: PgPool) {
+    let s = setup("api_529", None);
+    let id = new_issue(&pool, "Sobrecarga persistente", None, 3).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+
+    let mut runs = 0;
+    while issue(&pool, id).await.state != IssueState::Blocked {
+        runs += w.tick().await.unwrap().runs.len();
+        make_due(&pool).await;
+        assert!(runs <= 10, "no se agotó");
+    }
+
+    let max_attempts: i32 = sqlx::query_scalar("SELECT max_attempts FROM jobs WHERE issue_id = $1")
+        .bind(id.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(runs, usize::try_from(max_attempts).unwrap() + 1);
+    assert_eq!(
+        issue(&pool, id).await.block_reason,
+        Some(ak_store::issues::BlockReason::ProviderUnavailable)
+    );
+    let reason: String =
+        sqlx::query_scalar("SELECT payload->>'reason' FROM events WHERE kind = 'job.failed'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(reason, "provider_unavailable");
 }

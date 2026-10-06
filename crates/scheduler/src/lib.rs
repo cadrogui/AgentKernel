@@ -117,13 +117,18 @@ pub struct Lease {
 enum ExpiryCause {
     LeaseExpired,
     InfraFailure,
+    /// Falla transitoria del proveedor (ADR-0030): vuelve con backoff y, al agotar, bloquea
+    /// con `provider_unavailable`.
+    ProviderUnavailable {
+        retry_after: Duration,
+    },
 }
 
 impl ExpiryCause {
     const fn run_outcome(self) -> RunOutcome {
         match self {
             Self::LeaseExpired => RunOutcome::LeaseExpired,
-            Self::InfraFailure => RunOutcome::InfraFailure,
+            Self::InfraFailure | Self::ProviderUnavailable { .. } => RunOutcome::InfraFailure,
         }
     }
 
@@ -131,6 +136,7 @@ impl ExpiryCause {
         match self {
             Self::LeaseExpired => "lease_expired",
             Self::InfraFailure => "infra_failure",
+            Self::ProviderUnavailable { .. } => "provider_unavailable",
         }
     }
 }
@@ -148,6 +154,10 @@ pub enum JobOutcome {
     AbortedBudget,
     /// Sandbox caído, worker sin recursos: se trata como lease vencido (ADR-0014).
     InfraFailure,
+    /// Falla transitoria del proveedor (529, 5xx; ADR-0030): como `InfraFailure`, pero el job
+    /// no se vuelve a arrendar antes de `retry_after` y, con los intentos agotados, el issue
+    /// queda `blocked` con `provider_unavailable`.
+    ProviderUnavailable { retry_after: Duration },
 }
 
 /// Resultado de un checkout con tope diario de corridas.
@@ -501,10 +511,14 @@ impl Scheduler {
                 RunEvent::AbortBudget,
                 RunOutcome::AbortedBudget,
             ),
-            JobOutcome::InfraFailure => {
-                let finished = self
-                    .expire_locked(&mut tx, &job, now, ExpiryCause::InfraFailure)
-                    .await?;
+            JobOutcome::InfraFailure | JobOutcome::ProviderUnavailable { .. } => {
+                let cause = match outcome {
+                    JobOutcome::ProviderUnavailable { retry_after } => {
+                        ExpiryCause::ProviderUnavailable { retry_after }
+                    }
+                    _ => ExpiryCause::InfraFailure,
+                };
+                let finished = self.expire_locked(&mut tx, &job, now, cause).await?;
                 tx.commit().await?;
                 self.record_end(&job.role, finished.progressed);
                 return Ok(finished);
@@ -572,6 +586,9 @@ impl Scheduler {
         now: DateTime<Utc>,
         cause: ExpiryCause,
     ) -> Result<Finished, SchedulerError> {
+        // ADR-0014: `attempts` cuenta leases vencidos y el lease que vence con
+        // `attempts == max_attempts` agota el job. Hay `max_attempts` reintentos además de la
+        // primera corrida: con `max_attempts = 3`, cuatro corridas.
         let exhausted = job.attempts >= job.max_attempts;
         let event = if exhausted {
             JobEvent::ExhaustLease
@@ -581,9 +598,28 @@ impl Scheduler {
             jobs::supersede_queued(conn, job.issue_id, Some(job.id)).await?;
             JobEvent::ExpireLease
         };
-        let finished = end_job(conn, job, event, RunEvent::Fail, cause.run_outcome(), now).await?;
+        let block = match cause {
+            ExpiryCause::ProviderUnavailable { .. } if exhausted => {
+                Some(issues::BlockReason::ProviderUnavailable)
+            }
+            ExpiryCause::LeaseExpired
+            | ExpiryCause::InfraFailure
+            | ExpiryCause::ProviderUnavailable { .. } => None,
+        };
+        let finished = end_job_with(
+            conn,
+            job,
+            event,
+            RunEvent::Fail,
+            cause.run_outcome(),
+            now,
+            block,
+        )
+        .await?;
         if exhausted {
             emit_job_failed(conn, job, cause, now).await?;
+        } else if let ExpiryCause::ProviderUnavailable { retry_after } = cause {
+            jobs::set_not_before(conn, job.id, now + self.delta(retry_after)?).await?;
         }
         Ok(finished)
     }
@@ -619,7 +655,23 @@ async fn end_job(
     outcome: RunOutcome,
     now: DateTime<Utc>,
 ) -> Result<Finished, SchedulerError> {
-    let transition = jobs::release(conn, job.id, job_event).await?;
+    end_job_with(conn, job, job_event, run_event, outcome, now, None).await
+}
+
+/// `end_job` con el motivo de bloqueo de un job agotado (`None`: el del evento).
+async fn end_job_with(
+    conn: &mut PgConnection,
+    job: &JobRecord,
+    job_event: JobEvent,
+    run_event: RunEvent,
+    outcome: RunOutcome,
+    now: DateTime<Utc>,
+    exhausted_reason: Option<issues::BlockReason>,
+) -> Result<Finished, SchedulerError> {
+    let transition = match exhausted_reason {
+        Some(reason) => jobs::exhaust(conn, job.id, reason).await?,
+        None => jobs::release(conn, job.id, job_event).await?,
+    };
     let progressed = match runs::active_for_job(conn, job.id).await? {
         Some(run) => {
             let end = RunEnd {

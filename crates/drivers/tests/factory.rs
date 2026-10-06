@@ -146,3 +146,21 @@ fn role_without_worker_fields_keeps_defaults_and_zero_timeout_is_rejected() {
         .unwrap_err();
     assert!(matches!(err, FactoryError::Parse { .. }), "{err:?}");
 }
+
+#[test]
+fn fallback_profile_must_be_another_declared_profile() {
+    let role = |fallback: &str| {
+        format!(
+            "name = \"dev\"\ntools = []\nfallback_profile = \"{fallback}\"\n\
+             [[profiles]]\nname = \"main\"\nharness = \"claude_code_cli\"\nprovider = \"subscription\"\nmodel = \"m\"\nmax_turns = 1\n\
+             [[profiles]]\nname = \"alt\"\nharness = \"claude_code_cli\"\nprovider = \"subscription\"\nmodel = \"m2\"\nmax_turns = 1\n"
+        )
+    };
+    let factory = factory_for(internal_tenant(), "subscription");
+    let ok = factory.load_role_str(&role("alt"), "inline").unwrap();
+    assert_eq!(ok.fallback_profile.as_deref(), Some("alt"));
+    for bad in ["main", "missing"] {
+        let err = factory.load_role_str(&role(bad), "inline").unwrap_err();
+        assert!(matches!(err, FactoryError::Parse { .. }), "{bad}: {err:?}");
+    }
+}

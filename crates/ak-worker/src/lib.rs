@@ -285,6 +285,8 @@ pub struct Worker {
     docker: DockerClient,
     /// Solo en modo docker: el reconciliador lista los contenedores con su etiqueta.
     docker_owner: Option<String>,
+    /// Dónde corren las corridas: la medición lo usa para matar el sandbox tras un pánico.
+    launcher: Arc<dyn Launcher>,
     #[cfg(feature = "mutation-testing")]
     unmetered: bool,
 }
@@ -403,6 +405,7 @@ impl Worker {
             spool_ref,
             docker,
             docker_owner,
+            launcher,
             config,
             pool,
             #[cfg(feature = "mutation-testing")]
@@ -875,6 +878,7 @@ impl Worker {
             budget: Arc::clone(&self.budget),
             prices: Arc::clone(&self.writer.prices),
             cache_hit_ratio: Some(self.scheduler.metrics().cache_hit_ratio.clone()),
+            launcher: Arc::clone(&self.launcher),
         };
         // Qué matar llega apenas se lanza y va a `runs` (deuda R2): si el worker muere, la
         // recuperación lo lee de la base.
@@ -995,9 +999,14 @@ impl Worker {
 
         // Si el asiento quedó pendiente y ni siquiera está en el spool, la corrida no se da
         // por buena: vuelve por infraestructura.
-        let job_outcome = if (report.ledger_pending && !spooled) || result.retry.is_some() {
-            // Sin copia del asiento, o falla transitoria del proveedor: wake nuevo (ADR-0030).
+        let job_outcome = if report.ledger_pending && !spooled {
             JobOutcome::InfraFailure
+        } else if let Some(plan) = &result.retry {
+            // Falla transitoria del proveedor: wake nuevo con backoff (ADR-0030).
+            let jitter = f64::from(Uuid::now_v7().as_u128() as u16) / f64::from(u16::MAX);
+            let retry_after = plan.backoff(lease.attempts, jitter);
+            tracing::warn!(run_id = %lease.run_id, retry_after_secs = retry_after.as_secs(), "reintento del proveedor programado");
+            JobOutcome::ProviderUnavailable { retry_after }
         } else {
             job_outcome_for(&result.outcome)
         };
