@@ -23,6 +23,7 @@ Lista viva de lo que necesita una decisión o revisión de Mikel. La mantiene el
 | D7 | `.github/CODEOWNERS` | Handle supuesto `@mikelcarozzi` | Confirmar el usuario de GitHub cuando haya remoto (los commits salen con `cadrogui@gmail.com`) |
 | D8 | `infra/egress/` (allowlist del proxy del sandbox) | En main (E3-S1) | Allowlist de egress del sandbox (hoy solo `api.anthropic.com`) e imagen Alpine del proxy fijada. Decidir si se muda a `policies/` o a `infra/versions.toml` |
 | D9 | `policies/hooks/` (schemas de hooks genéricos) | No existe; los tests usan `crates/ingress/fixtures/hooks/` | Mientras no haya un schema aprobado, todo hook genérico responde 422. Definir qué fuentes genéricas se aceptan y sus schemas |
+| D10 | `policies/approvers.toml` (quién aprueba desde Slack) | No existe; si falta, nadie aprueba desde Slack | Lista `[[approvers]]` con `slack_team_id`, `slack_user_id` y `human`. Imprescindible antes de E7-S2/E6-S3 |
 
 ## Decisiones de diseño
 
@@ -35,6 +36,7 @@ Lista viva de lo que necesita una decisión o revisión de Mikel. La mantiene el
 | H6 | **Configuración de GitHub para el ingress** | Secreto del webhook, `AK_GITHUB_SELF_LOGINS` / `AK_GITHUB_SELF_APP_IDS` (identidad del propio agente) | Necesario para recibir webhooks reales; sin identidad propia configurada, el server no arranca con el secreto puesto. Requiere también remoto o una GitHub App |
 | H7 | **Roles humanos en la base: uno o dos** | `agentkernel_admin` (API keys, rama E9-S2) y `agentkernel_operator` (presupuestos y breaker, rama E5-S2/E5-S3) | Recomiendo mantenerlos separados (separación de funciones: quien emite credenciales no toca límites de gasto). El control de permisos no dejó a un agente unificarlos sin una instrucción tuya |
 | H8 | **GitHub App: instalaciones permitidas** | Hoy el ingress acepta cualquier instalación que firme con el secreto | Antes de usar una GitHub App pública, configurar una lista de instalaciones o repos permitidos (riesgo D1 de QA de E1-S2) |
+| H9 | **Configurar Slack de verdad** (E7-S1/E7-S3, en QA) | App con Socket Mode e Interactivity, app token `xapp-` con `connections:write`, bot `xoxb-` con `chat:write`, bot invitado al canal, key `read,operate` (nunca `approve`) | Variables: `AK_SLACK_APP_TOKEN`, `AK_SLACK_BOT_TOKEN`, `AK_API_KEY`, `AK_API_URL`, `AK_SLACK_CHANNEL`, `AK_SLACK_CURSOR_FILE`. Revisar las dependencias nuevas (reqwest 0.13 con rustls, tokio-tungstenite 0.30) |
 
 ## Resueltos
 
