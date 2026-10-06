@@ -86,6 +86,7 @@ struct RawRule {
     fingerprint: Option<String>,
     max_attempts: Option<RawInt>,
     summary: Option<Vec<String>>,
+    coalesce_key: Option<String>,
     procedure: Option<String>,
     reason: Option<String>,
 }
@@ -186,6 +187,8 @@ struct Rule {
     source: Option<EventSource>,
     when: Vec<(Path, String)>,
     summary: Option<Vec<(String, Path)>>,
+    /// Clave de agrupación propia (p. ej. el `check_suite_id`); sin ella, `<clase>:<huella>`.
+    coalesce_key: Option<Template>,
     action: RuleAction,
 }
 
@@ -197,6 +200,13 @@ impl Rule {
                 .when
                 .iter()
                 .all(|(path, expected)| path.scalar(event).as_deref() == Some(expected.as_str()))
+    }
+
+    fn coalesce_key(&self, event: &CanonicalEvent) -> Option<String> {
+        self.coalesce_key
+            .as_ref()
+            .and_then(|t| t.render(event))
+            .and_then(non_empty)
     }
 
     fn summary(&self, event: &CanonicalEvent, seq: i64) -> Value {
@@ -244,6 +254,7 @@ pub enum Decision {
     CreateIssue {
         rule: String,
         draft: IssueDraft,
+        coalesce_key: Option<String>,
         summary: Value,
     },
     UpdateIssue {
@@ -251,11 +262,12 @@ pub enum Decision {
         fingerprint: String,
         role: String,
         class: String,
+        coalesce_key: Option<String>,
         summary: Value,
     },
     /// Se registra en el issue (si se encuentra) sin crear trabajo. `own_actor`: el evento lo
-    /// causó el propio actor de la plataforma (`payload.actor = "self"`, E1-S2), y por eso se
-    /// anota aunque la regla pida otra cosa: nunca se asocia ni dispara `PendingEvents`.
+    /// causó el propio actor de la plataforma ([`is_own_actor`]), y por eso se anota aunque la
+    /// regla pida otra cosa: nunca se asocia ni dispara `PendingEvents`.
     Annotate {
         rule: Option<String>,
         fingerprint: Option<String>,
@@ -290,10 +302,16 @@ impl Decision {
     }
 }
 
-/// `payload.actor = "self"`: contrato con ingress (E1-S2) para los eventos que causó la
-/// identidad del propio agente (comentario, push o review). Ver ADR-0020.
+/// Fuentes cuyo ingress puede verificar la identidad del emisor (login de la GitHub App o del
+/// bot configurado; los internos los escribe la plataforma). Para las demás la marca se ignora.
+pub const SELF_ACTOR_SOURCES: [EventSource; 2] = [EventSource::Github, EventSource::Internal];
+
+/// El evento lo causó la identidad del propio agente (comentario, push o review): contrato con
+/// ingress (E1-S2), `subject.self_actor = true` escrito después de verificar al emisor, y solo
+/// para [`SELF_ACTOR_SOURCES`]. `payload.actor` no tiene efecto: el payload no se verifica.
+/// Ver ADR-0020.
 pub fn is_own_actor(event: &CanonicalEvent) -> bool {
-    event.payload.get("actor").and_then(Value::as_str) == Some("self")
+    event.subject.self_actor && SELF_ACTOR_SOURCES.contains(&event.source)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -450,6 +468,7 @@ fn decide(rule: &Rule, event: &CanonicalEvent, seq: i64) -> Option<Decision> {
             Decision::CreateIssue {
                 rule: rule_name,
                 draft,
+                coalesce_key: rule.coalesce_key(event),
                 summary: rule.summary(event, seq),
             }
         }
@@ -460,6 +479,7 @@ fn decide(rule: &Rule, event: &CanonicalEvent, seq: i64) -> Option<Decision> {
                 fingerprint: non_empty(target.fingerprint.render(event)?)?,
                 role: non_empty(target.role.render(event)?)?,
                 class: target.class.clone(),
+                coalesce_key: rule.coalesce_key(event),
                 summary: rule.summary(event, seq),
             }
         }
@@ -511,6 +531,19 @@ fn compile_rule(raw: RawRule) -> Result<Rule, String> {
                 .collect::<Result<Vec<_>, String>>()
         })
         .transpose()?;
+    let coalesce_key = match raw.action {
+        RawAction::CreateIssue | RawAction::UpdateIssue => raw
+            .coalesce_key
+            .as_deref()
+            .map(Template::parse)
+            .transpose()?,
+        RawAction::Annotate | RawAction::Ignore | RawAction::DirectAction => {
+            if raw.coalesce_key.is_some() {
+                return Err(format!("coalesce_key no aplica a {:?}", raw.action));
+            }
+            None
+        }
+    };
 
     let required = |value: &Option<String>, field: &str| -> Result<String, String> {
         value
@@ -632,6 +665,7 @@ fn compile_rule(raw: RawRule) -> Result<Rule, String> {
         source: raw.source,
         when,
         summary,
+        coalesce_key,
         action,
     })
 }

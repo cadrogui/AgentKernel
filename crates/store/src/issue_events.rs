@@ -191,7 +191,9 @@ pub async fn pending_window(
     })
 }
 
-/// El job cubre todo lo pendiente del issue. Devuelve cuántos eventos asignó.
+/// El job cubre todo lo pendiente del issue, y también lo que cubría un job cancelado (abortado
+/// por presupuesto o por un humano): tras un `Reset` o un `Reopen`, la corrida siguiente lo ve.
+/// Devuelve cuántos eventos asignó.
 pub async fn assign_pending(
     conn: &mut PgConnection,
     issue_id: IssueId,
@@ -199,7 +201,9 @@ pub async fn assign_pending(
 ) -> Result<u64, StoreError> {
     Ok(sqlx::query(
         "UPDATE issue_events SET job_id = $2
-         WHERE issue_id = $1 AND job_id IS NULL AND action <> 'annotate'",
+         WHERE issue_id = $1 AND action <> 'annotate'
+           AND (job_id IS NULL OR job_id IN (
+               SELECT j.id FROM jobs j WHERE j.issue_id = $1 AND j.state = 'cancelled'))",
     )
     .bind(issue_id.as_uuid())
     .bind(job_id.as_uuid())

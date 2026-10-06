@@ -212,7 +212,7 @@ async fn failed_consumption_is_retried(pool: PgPool) {
                 return Err(StoreError::Invalid("falla simulada"));
             }
             *self.acts.lock().unwrap() += 1;
-            Ok(serde_json::Value::Null)
+            Ok(serde_json::json!({}))
         }
     }
     let app = app_pool(&pool, 2).await;
@@ -378,65 +378,66 @@ async fn app_user_cannot_tamper_with_outbox_or_consumptions(pool: PgPool) {
         .unwrap_err();
     assert_eq!(sqlstate(&err).as_deref(), Some("22023"), "{err}");
 
-    // Reclamo con fecha fabricada: la pone la base.
-    sqlx::query(
-        "INSERT INTO event_consumptions (consumer, event_id, consumed_at)
-         VALUES ('router', $1, '2000-01-01')",
-    )
-    .bind(id)
-    .execute(&mut *conn)
-    .await
-    .unwrap();
-    let old: bool = sqlx::query_scalar(
-        "SELECT consumed_at < '2020-01-01' FROM event_consumptions WHERE event_id = $1",
-    )
-    .bind(id)
-    .fetch_one(&mut *conn)
-    .await
-    .unwrap();
-    assert!(!old);
-    bus::record_outcome(
-        &mut conn,
-        "router",
-        appended.id(),
-        &serde_json::json!({"a": 1}),
-    )
-    .await
-    .unwrap();
-    let cases = [
+    // Consumir exige el resultado en la misma llamada; no hay INSERT ni UPDATE directos.
+    for (statement, code) in [
         (
-            "UPDATE event_consumptions SET outcome = '{}' WHERE event_id = $1",
-            "23514",
-        ),
-        (
-            "UPDATE event_consumptions SET consumer = 'otro' WHERE event_id = $1",
+            "INSERT INTO event_consumptions (consumer, event_id) VALUES ('router', $1)",
             "42501",
         ),
         (
-            "UPDATE event_consumptions SET consumed_at = now() WHERE event_id = $1",
+            "INSERT INTO event_consumptions (consumer, event_id, outcome)
+             VALUES ('router', $1, '{}') ON CONFLICT DO NOTHING",
             "42501",
         ),
-        (
-            "DELETE FROM event_consumptions WHERE event_id = $1",
-            "42501",
-        ),
-        (
-            "INSERT INTO event_consumptions (consumer, event_id) VALUES ('router', $1)
-             ON CONFLICT (consumer, event_id) DO UPDATE SET outcome = NULL",
-            "23514",
-        ),
-        (
-            "INSERT INTO event_consumptions (consumer, event_id) VALUES ('Mal Nombre', $1)",
-            "23514",
-        ),
-    ];
-    for (statement, code) in cases {
+        ("SELECT consume_event('router', $1, NULL)", "22023"),
+        ("SELECT consume_event('router', $1, 'null'::jsonb)", "22023"),
+        ("SELECT consume_event('Mal Nombre', $1, '{}')", "23514"),
+    ] {
         let err = sqlx::query(statement)
             .bind(id)
             .execute(&mut *conn)
             .await
             .unwrap_err();
         assert_eq!(sqlstate(&err).as_deref(), Some(code), "{statement}: {err}");
+    }
+    let outcome = serde_json::json!({"a": 1});
+    assert!(
+        bus::consume(&mut conn, "router", appended.id(), &outcome)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !bus::consume(
+            &mut conn,
+            "router",
+            appended.id(),
+            &serde_json::json!({"b": 2})
+        )
+        .await
+        .unwrap(),
+        "un segundo consumo no reescribe el primero"
+    );
+    assert_eq!(
+        bus::outcome(&mut conn, "router", appended.id())
+            .await
+            .unwrap(),
+        Some(outcome)
+    );
+    for statement in [
+        "UPDATE event_consumptions SET outcome = '{}' WHERE event_id = $1",
+        "UPDATE event_consumptions SET consumer = 'otro' WHERE event_id = $1",
+        "DELETE FROM event_consumptions WHERE event_id = $1",
+    ] {
+        let err = sqlx::query(statement)
+            .bind(id)
+            .execute(&mut *conn)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            sqlstate(&err).as_deref(),
+            Some("42501"),
+            "{statement}: {err}"
+        );
     }
     let err = sqlx::query("TRUNCATE event_consumptions")
         .execute(&mut *conn)

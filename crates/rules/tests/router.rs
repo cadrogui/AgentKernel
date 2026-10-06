@@ -110,6 +110,7 @@ fn failed_check_suite_updates_the_pr_issue_with_failed_checks() {
         role,
         class,
         summary,
+        ..
     } = table().route(&e, 7)
     else {
         panic!("se esperaba update_issue");
@@ -145,16 +146,20 @@ fn unknown_kind_is_unmatched() {
     assert_eq!(table().route(&e, 1), Decision::Unmatched);
 }
 
-/// Criterio 4 de E2-S1 (parte pura): un evento del propio actor se anota aunque la regla que
-/// aplica pida `update_issue` o `create_issue`.
+/// Criterio 4 de E2-S1 (parte pura): un evento de GitHub marcado por ingress como del propio
+/// actor (`subject.self_actor`) se anota aunque la regla pida `update_issue`. La marca no se
+/// puede falsificar: `payload.actor` no tiene efecto y `subject.self_actor` solo vale para
+/// fuentes que verifican al emisor (QA, ADR-0020).
 #[test]
 fn own_actor_events_are_always_annotations() {
     let router = table();
+    let mut own = pr_subject();
+    own.self_actor = true;
     let comment = event(
         EventSource::Github,
         "issue_comment.created",
-        pr_subject(),
-        serde_json::json!({"actor": "self", "author": "agentkernel-bot", "body": "listo"}),
+        own,
+        serde_json::json!({"author": "agentkernel-bot", "body": "listo"}),
     );
     let Decision::Annotate {
         rule,
@@ -169,28 +174,15 @@ fn own_actor_events_are_always_annotations() {
     assert_eq!(rule.as_deref(), Some("pr-comment"));
     assert_eq!(fingerprint.as_deref(), Some("github:pr:acme/api#12"));
 
-    let alert = event(
-        EventSource::Alertmanager,
-        "alert.firing",
-        Subject {
-            service: Some("api".into()),
-            fingerprint: Some("f".into()),
-            ..Subject::default()
-        },
-        serde_json::json!({"actor": "self", "alertname": "x", "severity": "critical", "summary": ""}),
-    );
-    assert!(matches!(
-        router.route(&alert, 4),
-        Decision::Annotate {
-            own_actor: true,
-            ..
-        }
-    ));
+    let internal_own = Subject {
+        self_actor: true,
+        ..Subject::default()
+    };
     let unknown = event(
-        EventSource::Hook,
+        EventSource::Internal,
         "inventado",
-        Subject::default(),
-        serde_json::json!({"actor": "self"}),
+        internal_own,
+        serde_json::json!({}),
     );
     assert!(matches!(
         router.route(&unknown, 5),
@@ -200,6 +192,79 @@ fn own_actor_events_are_always_annotations() {
             ..
         }
     ));
+}
+
+#[test]
+fn own_actor_mark_cannot_be_forged() {
+    let router = table();
+    let alert_subject = |self_actor| Subject {
+        service: Some("api".into()),
+        fingerprint: Some("f".into()),
+        self_actor,
+        ..Subject::default()
+    };
+    // Una alerta critical con `payload.actor = "self"` crea su issue igual.
+    let by_payload = event(
+        EventSource::Alertmanager,
+        "alert.firing",
+        alert_subject(false),
+        serde_json::json!({"actor": "self", "alertname": "x", "severity": "critical", "summary": ""}),
+    );
+    assert!(
+        matches!(router.route(&by_payload, 4), Decision::CreateIssue { ref rule, .. } if rule == "incident-critical")
+    );
+    // Y con `subject.self_actor = true` desde alertmanager, también: esa fuente no verifica.
+    let by_subject = event(
+        EventSource::Alertmanager,
+        "alert.firing",
+        alert_subject(true),
+        serde_json::json!({"alertname": "x", "severity": "critical", "summary": ""}),
+    );
+    assert!(matches!(
+        router.route(&by_subject, 5),
+        Decision::CreateIssue { .. }
+    ));
+    for source in [EventSource::Grafana, EventSource::Hook] {
+        let mut e = by_subject.clone();
+        e.source = source;
+        assert!(!ak_rules::is_own_actor(&e), "{source:?}");
+    }
+    // Un comentario de GitHub con `payload.actor = "self"` pero sin la marca de ingress es trabajo.
+    let forged = event(
+        EventSource::Github,
+        "issue_comment.created",
+        pr_subject(),
+        serde_json::json!({"actor": "self", "author": "x", "body": "y"}),
+    );
+    assert!(matches!(
+        router.route(&forged, 6),
+        Decision::UpdateIssue { .. }
+    ));
+}
+
+/// Los `check_run.completed` fallidos y su `check_suite.completed` comparten clave de
+/// agrupación (`check_suite_id`): salen en un solo job.
+#[test]
+fn failed_check_runs_share_the_suite_coalesce_key() {
+    let router = table();
+    let run = event(
+        EventSource::Github,
+        "check_run.completed",
+        pr_subject(),
+        serde_json::json!({"conclusion": "failure", "check_suite_id": 77, "name": "test", "url": "u"}),
+    );
+    let suite = event(
+        EventSource::Github,
+        "check_suite.completed",
+        pr_subject(),
+        serde_json::json!({"conclusion": "failure", "check_suite_id": 77}),
+    );
+    for e in [run, suite] {
+        let Decision::UpdateIssue { coalesce_key, .. } = router.route(&e, 1) else {
+            panic!("{}", e.kind.as_str());
+        };
+        assert_eq!(coalesce_key.as_deref(), Some("ci:suite:77"));
+    }
 }
 
 #[test]

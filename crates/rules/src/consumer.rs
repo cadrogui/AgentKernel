@@ -79,6 +79,7 @@ pub async fn apply(
         Decision::CreateIssue {
             rule,
             draft,
+            coalesce_key,
             summary,
         } => {
             // `akctl` y la API crean el issue junto con su `issue.requested`
@@ -87,10 +88,30 @@ pub async fn apply(
                 return Ok(json!({"decision": name, "rule": rule, "issue_id": issue.id,
                     "already_created": true}));
             }
-            let existing = match &draft.fingerprint {
+            let mut existing = match &draft.fingerprint {
                 Some(fp) => issues::find_active_by_fingerprint(conn, event.tenant_id, fp).await?,
                 None => None,
             };
+            let mut created = None;
+            if existing.is_none() {
+                // El índice `issues_one_active_per_fingerprint` es la barrera: si otra
+                // transacción creó el issue de esta huella en paralelo, el insert espera, no crea
+                // nada y el evento se suma al que ganó.
+                match create_issue(conn, event, &draft).await? {
+                    Some(issue) => created = Some(issue),
+                    None => {
+                        let fp = draft.fingerprint.as_deref().unwrap_or_default();
+                        existing =
+                            issues::find_active_by_fingerprint(conn, event.tenant_id, fp).await?;
+                        if existing.is_none() {
+                            return Err(StoreError::Invalid(
+                                "huella activa en conflicto y sin issue visible",
+                            )
+                            .into());
+                        }
+                    }
+                }
+            }
             match existing {
                 Some(issue) => {
                     let attached = attach(
@@ -102,6 +123,7 @@ pub async fn apply(
                         &rule,
                         &draft.class,
                         draft.fingerprint.as_deref(),
+                        coalesce_key.as_deref(),
                         summary,
                     )
                     .await?;
@@ -109,7 +131,7 @@ pub async fn apply(
                         "merged": true, "attached": attached_name(attached)})
                 }
                 None => {
-                    let issue = create_issue(conn, event, &draft).await?;
+                    let issue = created.expect("sin issue existente, se creó uno");
                     let attached = attach(
                         conn,
                         router,
@@ -119,6 +141,7 @@ pub async fn apply(
                         &rule,
                         &draft.class,
                         draft.fingerprint.as_deref(),
+                        coalesce_key.as_deref(),
                         summary,
                     )
                     .await?;
@@ -132,6 +155,7 @@ pub async fn apply(
             fingerprint,
             role,
             class,
+            coalesce_key,
             summary,
         } => match issues::find_active_by_fingerprint(conn, event.tenant_id, &fingerprint).await? {
             Some(issue) => {
@@ -144,6 +168,7 @@ pub async fn apply(
                     &rule,
                     &class,
                     Some(&fingerprint),
+                    coalesce_key.as_deref(),
                     summary,
                 )
                 .await?;
@@ -178,6 +203,7 @@ pub async fn apply(
                         &rule_name,
                         "annotation",
                         fingerprint.as_deref(),
+                        None,
                         summary,
                     )
                     .await?;
@@ -224,11 +250,13 @@ async fn attach(
     rule: &str,
     class: &str,
     fingerprint: Option<&str>,
+    coalesce_key: Option<&str>,
     summary: Value,
 ) -> Result<Attached, RulesError> {
-    let key = match fingerprint {
-        Some(fp) => format!("{class}:{fp}"),
-        None => format!("{class}:{}", issue.id),
+    let key = match (coalesce_key, fingerprint) {
+        (Some(key), _) => key.to_owned(),
+        (None, Some(fp)) => format!("{class}:{fp}"),
+        (None, None) => format!("{class}:{}", issue.id),
     };
     let window_secs = match action {
         Action::Annotate => 0,
@@ -262,8 +290,8 @@ async fn create_issue(
     conn: &mut PgConnection,
     event: &CanonicalEvent,
     draft: &IssueDraft,
-) -> Result<IssueRecord, RulesError> {
-    Ok(issues::create(
+) -> Result<Option<IssueRecord>, RulesError> {
+    Ok(issues::create_unless_fingerprint_active(
         conn,
         &NewIssue {
             tenant_id: event.tenant_id,

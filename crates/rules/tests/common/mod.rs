@@ -89,12 +89,15 @@ pub fn ci_failure(n: usize) -> CanonicalEvent {
     )
 }
 
+/// Comentario del propio agente: ingress verificó el emisor y marcó `subject.self_actor`.
 pub fn own_comment() -> CanonicalEvent {
+    let mut subject = pr_subject();
+    subject.self_actor = true;
     event(
         EventSource::Github,
         "issue_comment.created",
-        pr_subject(),
-        serde_json::json!({"actor": "self", "author": "agentkernel-bot", "body": "listo", "url": "u"}),
+        subject,
+        serde_json::json!({"author": "agentkernel-bot", "body": "listo", "url": "u"}),
     )
 }
 
@@ -114,6 +117,10 @@ pub fn alert(fingerprint: &str, severity: &str) -> CanonicalEvent {
 /// Issue del PR que abrió un agente: su huella es la del PR. Vincular el PR con el issue al
 /// abrirlo es de E1-S2/E7; acá se crea con la huella puesta.
 pub async fn pr_issue(pool: &PgPool) -> IssueId {
+    issue_with_fingerprint(pool, PR_FINGERPRINT).await
+}
+
+pub async fn issue_with_fingerprint(pool: &PgPool, fingerprint: &str) -> IssueId {
     let mut conn = pool.acquire().await.unwrap();
     issues::create(
         &mut conn,
@@ -124,7 +131,7 @@ pub async fn pr_issue(pool: &PgPool) -> IssueId {
             body: String::new(),
             priority: 0,
             risk_class: RiskClass::R1,
-            fingerprint: Some(PR_FINGERPRINT.into()),
+            fingerprint: Some(fingerprint.into()),
             role: "dev".into(),
             correlation_id: CorrelationId::from_uuid(Uuid::new_v4()),
             created_from_event: None,

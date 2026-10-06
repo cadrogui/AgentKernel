@@ -281,7 +281,7 @@ Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fas
 | `procedures` | id, name, fingerprint, source_ref, binary_ref, state, capabilities jsonb, stats jsonb |
 | `wm_nodes`, `wm_edges` | grafo tipado, reconstruible desde `events` |
 | `outbox` | event_id, tenant_id, seq, created_at, published_at, publish_count. Lo escribe `append_event()` en la transacción del evento; el relay `publish_outbox(n)` (SECURITY DEFINER) hace `NOTIFY ak_events` y marca `published_at` en una transacción. La aplicación solo lee; nadie despublica ni borra (trigger) |
-| `event_consumptions` | consumer, event_id, consumed_at (lo pone la base), outcome (una sola vez). Idempotencia de los consumidores del bus por `(consumer, event_id)`; el router guarda su decisión en `outcome`. La aplicación: SELECT, INSERT, UPDATE(outcome) |
+| `event_consumptions` | consumer, event_id, consumed_at (lo pone la base), outcome (obligatorio, una sola vez). Idempotencia de los consumidores del bus por `(consumer, event_id)`; el router guarda su decisión en `outcome`. La aplicación solo lee; consume con `consume_event(consumer, event_id, outcome)` (SECURITY DEFINER) |
 | `issue_events` | issue_id, event_id, tenant_id, seq, action (`create` \| `update` \| `annotate`), rule, coalesce_key, window_secs, summary jsonb, job_id (job que lo cubre). Relación explícita evento ↔ issue ↔ job (E2-S1/E2-S2, ADR-0020): un `create`/`update` sin job es trabajo pendiente aunque su `seq` sea viejo. La aplicación: SELECT, INSERT, UPDATE(job_id), con guardas de coherencia |
 
 `issue_is_actionable(issues)` es la función SQL de E2-S5 (ADR-0003): sin job activo y con evento nuevo (`open` o `queued`; por contador o por una fila de `issue_events` sin job) o con `requeue_reason` (`queued`). El scheduler crea jobs a partir de ella y, para un issue `leased` con eventos sin job, el job que espera detrás (E2-S2).
@@ -396,11 +396,11 @@ Fuera de v1 hasta sus historias: `objectives`, `key_results` (E8-S3), `policies`
 ```text
 append_event ─(misma tx)→ outbox ─ relay publish_outbox(n): NOTIFY ak_events {event_id, seq} + published_at (una tx)
 consumidor: catch_up (al arrancar, al reconectar, periódico) + avisos → deliver(event_id):
-            tx { claim(consumer, event_id) → handle → outcome } ; ya reclamado = no actúa
+            tx { advisory lock (consumer, event_id) → ¿consumido? → handle → consume_event(outcome) } ; ya consumido = no actúa
 router (consumidor "router"): Router::route(evento) → decisión pura → aplicar en la tx del reclamo
-  create_issue (huella activa → se suma) · update_issue (huella → issue activo; sin destino → rules.unmatched)
+  create_issue (huella activa → se suma) · update_issue (huella → issue activo; sin destino → rules.unmatched; un issue activo por (tenant, huella), índice único)
   annotate · ignore (exclusión explícita) · direct_action (solo se registra; ejecutor en fase 3)
-  sin regla → rules.unmatched · payload.actor = "self" → siempre annotate (no toca contadores ni jobs)
+  sin regla → rules.unmatched · subject.self_actor (solo github/internal) → siempre annotate (no toca contadores ni jobs)
 issue_events: create/update sin job = pendiente; ventana por rol y clase (urgent = 0)
 scheduler: job cubre lo pendiente, not_before = received_at + ventana del primero (ya si hay urgente)
            issue leased con pendientes → job queued en espera · al arrendar, el job cubre todo lo asociado

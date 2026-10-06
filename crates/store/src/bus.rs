@@ -6,8 +6,9 @@
 //!   muere antes del commit, no queda nada marcado ni notificado y lo publica el próximo arranque.
 //! - Entrega al menos una vez: `NOTIFY` es solo un aviso. Un consumidor que no estaba escuchando
 //!   recupera lo que le falta con [`catch_up`], que lee los eventos del outbox que todavía no
-//!   consumió. Por eso todo consumidor es idempotente por `event_id` ([`deliver`]): reclama el
-//!   evento en la misma transacción en la que actúa, y una segunda entrega no hace nada.
+//!   consumió. Por eso todo consumidor es idempotente por `event_id` ([`deliver`]): en la misma
+//!   transacción toma un advisory lock por (consumidor, evento), actúa y registra el consumo
+//!   con su resultado (`consume_event`); una segunda entrega no hace nada.
 
 use std::future::Future;
 use std::time::Duration;
@@ -73,40 +74,43 @@ pub async fn unpublished_count(conn: &mut PgConnection) -> Result<i64, StoreErro
     )
 }
 
-/// Reclama `event_id` para `consumer` en la transacción de quien llama. `false` si ya lo
-/// consumió (esta u otra instancia del mismo consumidor): no hay que actuar. Si otra
-/// transacción lo reclamó y todavía no confirmó, espera a que termine.
-pub async fn claim(
+/// Serializa a las instancias de `consumer` sobre `event_id` hasta el fin de la transacción
+/// (advisory lock) y dice si ya lo consumió alguna: entonces no hay que actuar. Va antes de
+/// cualquier otro lock de la transacción.
+pub async fn lock_and_check(
     conn: &mut PgConnection,
     consumer: &str,
     event_id: EventId,
 ) -> Result<bool, StoreError> {
-    let claimed = sqlx::query(
-        "INSERT INTO event_consumptions (consumer, event_id) VALUES ($1, $2)
-         ON CONFLICT (consumer, event_id) DO NOTHING",
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2::uuid::text))")
+        .bind(consumer)
+        .bind(event_id.as_uuid())
+        .execute(&mut *conn)
+        .await?;
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM event_consumptions WHERE consumer = $1 AND event_id = $2)",
     )
     .bind(consumer)
     .bind(event_id.as_uuid())
-    .execute(conn)
-    .await?
-    .rows_affected();
-    Ok(claimed == 1)
+    .fetch_one(conn)
+    .await?)
 }
 
-/// Registra qué hizo el consumidor con el evento. Una sola vez por consumo (lo impone la base).
-pub async fn record_outcome(
+/// Registra el consumo con su resultado, en una sola llamada (`consume_event`, SECURITY
+/// DEFINER): la aplicación no puede reclamar un evento sin decir qué hizo con él. `false` si ya
+/// estaba consumido. El resultado no puede ser `null`.
+pub async fn consume(
     conn: &mut PgConnection,
     consumer: &str,
     event_id: EventId,
     outcome: &serde_json::Value,
-) -> Result<(), StoreError> {
-    sqlx::query("UPDATE event_consumptions SET outcome = $3 WHERE consumer = $1 AND event_id = $2")
+) -> Result<bool, StoreError> {
+    Ok(sqlx::query_scalar("SELECT consume_event($1, $2, $3)")
         .bind(consumer)
         .bind(event_id.as_uuid())
         .bind(outcome)
-        .execute(conn)
-        .await?;
-    Ok(())
+        .fetch_one(conn)
+        .await?)
 }
 
 /// Lo que registró `consumer` al consumir `event_id` (`None` si no lo consumió).
@@ -174,17 +178,21 @@ pub enum Delivery {
     Unknown,
 }
 
-/// Reclama y procesa `event` en la transacción de quien llama. `None` si ya estaba consumido.
+/// Procesa `event` en la transacción de quien llama y registra el consumo con su resultado.
+/// `None` si ya estaba consumido.
 pub async fn process_in<C: Consumer>(
     conn: &mut PgConnection,
     consumer: &C,
     event: &StoredEvent,
 ) -> Result<Option<serde_json::Value>, C::Error> {
-    if !claim(conn, consumer.name(), event.event.id).await? {
+    if lock_and_check(conn, consumer.name(), event.event.id).await? {
         return Ok(None);
     }
     let outcome = consumer.handle(conn, event).await?;
-    record_outcome(conn, consumer.name(), event.event.id, &outcome).await?;
+    if !consume(conn, consumer.name(), event.event.id, &outcome).await? {
+        // Alguien lo consumió sin el lock: lo hecho en esta transacción se descarta.
+        return Err(StoreError::Invalid("evento consumido en paralelo sin lock").into());
+    }
     Ok(Some(outcome))
 }
 

@@ -258,7 +258,7 @@ async fn app_user_cannot_tamper_with_issue_events(pool: PgPool) {
     let router = consumer();
     let (scheduler, _clock) = scheduler(&app).await;
     let issue_id = pr_issue(&app).await;
-    let other_issue = pr_issue(&app).await;
+    let other_issue = issue_with_fingerprint(&app, "github:pr:acme/api#13").await;
     route(&app, &router, &ci_failure(1)).await;
     let job = scheduler.schedule_actionable().await.unwrap()[0];
     let mut conn = app.acquire().await.unwrap();
@@ -365,4 +365,128 @@ async fn app_user_cannot_tamper_with_issue_events(pool: PgPool) {
     let after = issue_events::for_issue(&mut conn, issue_id).await.unwrap();
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].job_id, Some(job));
+}
+
+/// QA (alto): 20 alertas con la misma huella nueva, enrutadas en paralelo, crean un solo issue
+/// activo; las otras 19 se le suman. La barrera es el índice único
+/// `issues_one_active_per_fingerprint` (mutación: sin él, nacen varios issues).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn concurrent_alerts_with_the_same_fingerprint_create_one_issue(pool: PgPool) {
+    const ALERTS: usize = 20;
+    let app = app_pool(&pool, 25).await;
+    let router = consumer();
+    let mut ids = Vec::new();
+    {
+        let mut conn = app.acquire().await.unwrap();
+        for _ in 0..ALERTS {
+            ids.push(
+                events::append(&mut conn, &alert("nueva", "warning"))
+                    .await
+                    .unwrap()
+                    .id(),
+            );
+        }
+    }
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(ALERTS));
+    let tasks: Vec<_> = ids
+        .into_iter()
+        .map(|id| {
+            let app = app.clone();
+            let router = router.clone();
+            let barrier = barrier.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                bus::deliver(&app, &router, id).await.unwrap()
+            })
+        })
+        .collect();
+    let mut merged = 0;
+    for t in tasks {
+        let Delivery::Processed(outcome) = t.await.unwrap() else {
+            panic!("cada alerta se procesa una vez");
+        };
+        merged += usize::from(outcome["merged"] == true);
+    }
+    assert_eq!(merged, ALERTS - 1);
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM issues WHERE fingerprint = 'alert:nueva'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM issue_events").await,
+        i64::try_from(ALERTS).unwrap()
+    );
+}
+
+/// QA (medio-alto), con la base: una alerta con `payload.actor = "self"` y otra con
+/// `subject.self_actor = true` desde alertmanager crean su issue igual (la fuente no verifica al
+/// emisor). Un comentario de GitHub marcado por ingress se anota.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn forged_own_actor_marks_do_not_silence_alerts(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let router = consumer();
+    let mut by_payload = alert("f-payload", "critical");
+    by_payload.payload["actor"] = serde_json::json!("self");
+    let mut by_subject = alert("f-subject", "critical");
+    by_subject.subject.self_actor = true;
+    for e in [by_payload, by_subject] {
+        let outcome = route(&app, &router, &e).await;
+        assert_eq!(outcome["decision"], "create_issue", "{outcome}");
+        assert_eq!(outcome["rule"], "incident-critical");
+    }
+    assert_eq!(count(&app, "SELECT count(*) FROM issues").await, 2);
+
+    pr_issue(&app).await;
+    let outcome = route(&app, &router, &own_comment()).await;
+    assert_eq!(outcome["decision"], "annotate");
+    assert_eq!(outcome["own_actor"], true);
+}
+
+/// QA (medio): ni un INSERT ni un UPDATE atan un evento a un job terminado (lo silenciarían).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn issue_events_cannot_point_to_a_finished_job(pool: PgPool) {
+    let app = app_pool(&pool, 2).await;
+    let router = consumer();
+    let issue_id = pr_issue(&app).await;
+    let mut conn = app.acquire().await.unwrap();
+    let finished: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO jobs (tenant_id, issue_id, role, max_attempts, state)
+         SELECT tenant_id, id, role, 3, 'completed' FROM issues WHERE id = $1 RETURNING id",
+    )
+    .bind(issue_id.as_uuid())
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    drop(conn);
+    route(&app, &router, &ci_failure(1)).await;
+    let mut conn = app.acquire().await.unwrap();
+    let row = issue_events::for_issue(&mut conn, issue_id).await.unwrap()[0].clone();
+    assert_eq!(row.job_id, None);
+
+    let err = sqlx::query("UPDATE issue_events SET job_id = $1 WHERE event_id = $2")
+        .bind(finished)
+        .bind(row.event_id.as_uuid())
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(&err).as_deref(), Some("23514"), "{err}");
+
+    let late = ci_failure(2);
+    events::append(&mut conn, &late).await.unwrap();
+    let err = sqlx::query(
+        "INSERT INTO issue_events (issue_id, event_id, tenant_id, seq, action, rule, window_secs, job_id)
+         SELECT $1, e.id, e.tenant_id, e.seq, 'update', 'r', 0, $2 FROM events e WHERE e.id = $3",
+    )
+    .bind(issue_id.as_uuid())
+    .bind(finished)
+    .bind(late.id.as_uuid())
+    .execute(&mut *conn)
+    .await
+    .unwrap_err();
+    assert_eq!(sqlstate(&err).as_deref(), Some("23514"), "{err}");
+    assert!(issues::is_actionable(&mut conn, issue_id).await.unwrap());
 }

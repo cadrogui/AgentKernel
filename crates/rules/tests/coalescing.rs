@@ -348,3 +348,41 @@ async fn failed_issue_cancels_the_waiting_job(pool: PgPool) {
         0
     );
 }
+
+/// QA (bajo): los eventos que cubría un job cancelado por presupuesto pasan al job siguiente
+/// después del `Reset`, así la corrida siguiente los ve.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn events_of_an_aborted_job_move_to_the_next_one(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let router = consumer();
+    let (scheduler, clock) = scheduler(&app).await;
+    let issue_id = pr_issue(&app).await;
+    let worker = WorkerId::new("w");
+    route(&app, &router, &ci_failure(0)).await;
+    scheduler.schedule_actionable().await.unwrap();
+    clock.advance(Duration::from_secs(301));
+    let lease = scheduler.checkout(&worker).await.unwrap().unwrap();
+    scheduler
+        .finish(&lease, JobOutcome::AbortedBudget)
+        .await
+        .unwrap();
+    let mut conn = app.acquire().await.unwrap();
+    assert_eq!(
+        issues::apply(&mut conn, issue_id, ak_domain::IssueEvent::Reset)
+            .await
+            .unwrap(),
+        IssueState::Queued
+    );
+    drop(conn);
+    let next = scheduler.schedule_actionable().await.unwrap();
+    assert_eq!(next.len(), 1);
+    let mut conn = app.acquire().await.unwrap();
+    let covered = issue_events::for_job(&mut conn, next[0]).await.unwrap();
+    assert_eq!(covered.len(), 1, "el evento pasó del job abortado al nuevo");
+    assert!(
+        issue_events::for_job(&mut conn, lease.job_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

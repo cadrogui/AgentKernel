@@ -193,12 +193,39 @@ pub struct IssueRecord {
 }
 
 pub async fn create(conn: &mut PgConnection, issue: &NewIssue) -> Result<IssueRecord, StoreError> {
+    insert(conn, issue, "")
+        .await?
+        .ok_or(StoreError::Invalid("el insert de issues no devolvió fila"))
+}
+
+/// Como [`create`], salvo que ya haya un issue activo con la misma huella (índice único
+/// `issues_one_active_per_fingerprint`): entonces no crea nada y devuelve `None`. Con dos
+/// transacciones en paralelo, la segunda espera a la primera y no duplica (E2-S1, QA).
+pub async fn create_unless_fingerprint_active(
+    conn: &mut PgConnection,
+    issue: &NewIssue,
+) -> Result<Option<IssueRecord>, StoreError> {
+    insert(
+        conn,
+        issue,
+        "ON CONFLICT (tenant_id, fingerprint)
+            WHERE fingerprint IS NOT NULL AND state NOT IN ('done', 'failed') DO NOTHING",
+    )
+    .await
+}
+
+async fn insert(
+    conn: &mut PgConnection,
+    issue: &NewIssue,
+    on_conflict: &str,
+) -> Result<Option<IssueRecord>, StoreError> {
     let row = sqlx::query(&format!(
         "INSERT INTO issues (tenant_id, objective_id, title, body, priority, risk_class,
             fingerprint, role, correlation_id, created_from_event, last_event_seq,
             max_attempts, max_pending_reentries)
          VALUES ($1, $2, $3, $4, $5, $6::risk_class, $7, $8, $9, $10,
             COALESCE((SELECT seq FROM events WHERE id = $10), 0), $11, $12)
+         {on_conflict}
          RETURNING {COLUMNS}"
     ))
     .bind(issue.tenant_id.as_uuid())
@@ -213,9 +240,9 @@ pub async fn create(conn: &mut PgConnection, issue: &NewIssue) -> Result<IssueRe
     .bind(issue.created_from_event.map(|id| id.as_uuid()))
     .bind(to_db(issue.max_attempts)?)
     .bind(to_db(issue.max_pending_reentries)?)
-    .fetch_one(conn)
+    .fetch_optional(conn)
     .await?;
-    decode(&row)
+    row.as_ref().map(decode).transpose()
 }
 
 pub async fn get(conn: &mut PgConnection, id: IssueId) -> Result<Option<IssueRecord>, StoreError> {

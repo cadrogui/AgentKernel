@@ -16,6 +16,8 @@
 #     fingerprint  obligatoria en update_issue y annotate (busca el issue activo con esa huella);
 #             opcional en create_issue (si ya hay un issue activo con ella, el evento se le suma).
 #     summary lista de rutas que pasan al resumen del evento (por defecto, el payload completo).
+#     coalesce_key  opcional en create_issue y update_issue: plantilla de la clave de agrupación
+#             (por defecto "<class>:<fingerprint>").
 #     procedure  direct_action.   reason  ignore (obligatorio: es la exclusión explícita).
 #   Rutas: kind, source, subject.{repo,pr,service,env,fingerprint}, payload.<a>.<b>.
 #   Plantillas: texto con {ruta}.
@@ -23,8 +25,9 @@
 #   [[window]] ventana de coalescing por rol y clase, en segundos (0..86400). Sin ventana
 #             configurada, 0. La clase "urgent" es siempre 0.
 #
-# Un evento con payload.actor = "self" (causado por la identidad del agente, E1-S2) siempre se
-# anota: nunca crea trabajo ni dispara PendingEvents.
+# Un evento con subject.self_actor = true (causado por la identidad del agente; lo marca ingress
+# tras verificar al emisor, E1-S2) siempre se anota: nunca crea trabajo ni dispara
+# PendingEvents. Solo vale para source github o internal; en las demás fuentes se ignora la marca.
 
 [[window]]
 role = "dev"
@@ -66,19 +69,43 @@ priority = 50
 risk = "R1"
 class = "ci"
 fingerprint = "github:pr:{subject.repo}#{subject.pr}"
+coalesce_key = "ci:suite:{payload.check_suite_id}"
 summary = ["payload.conclusion", "payload.head_sha", "payload.failed_checks"]
+
+# check_suite.completed fallido no trae los logs: cada check fallido llega como
+# check_run.completed con el mismo check_suite_id. Van al mismo job (misma ventana de CI y misma
+# coalesce_key) para que salga un solo resumen.
+[[rule]]
+name = "check-run-failed"
+kind = "check_run.completed"
+source = "github"
+when = { "payload.conclusion" = "failure" }
+action = "update_issue"
+role = "dev"
+priority = 50
+risk = "R1"
+class = "ci"
+fingerprint = "github:pr:{subject.repo}#{subject.pr}"
+coalesce_key = "ci:suite:{payload.check_suite_id}"
+summary = ["payload.name", "payload.conclusion", "payload.url", "payload.output"]
 
 [[rule]]
 name = "ci-not-failed"
-kind = "check_suite.completed"
+kind = "check_suite.*"
 action = "ignore"
 reason = "solo un check suite fallido crea trabajo"
 
 [[rule]]
-name = "check-run"
-kind = "check_run.completed"
+name = "check-run-not-failed"
+kind = "check_run.*"
 action = "ignore"
-reason = "el resumen llega agregado en check_suite.completed"
+reason = "solo un check run fallido suma al resumen del check suite"
+
+[[rule]]
+name = "workflow-run"
+kind = "workflow_run.*"
+action = "ignore"
+reason = "el resultado llega por check_suite/check_run"
 
 [[rule]]
 name = "pr-comment"
@@ -93,8 +120,20 @@ fingerprint = "github:pr:{subject.repo}#{subject.pr}"
 summary = ["payload.author", "payload.body", "payload.url"]
 
 [[rule]]
+name = "pr-review-comment"
+kind = "pr_comment.created"
+source = "github"
+action = "update_issue"
+role = "dev"
+priority = 40
+risk = "R1"
+class = "review"
+fingerprint = "github:pr:{subject.repo}#{subject.pr}"
+summary = ["payload.author", "payload.body", "payload.url"]
+
+[[rule]]
 name = "pr-review"
-kind = "pull_request_review.submitted"
+kind = "pr_review.submitted"
 source = "github"
 action = "update_issue"
 role = "dev"
@@ -103,6 +142,38 @@ risk = "R1"
 class = "review"
 fingerprint = "github:pr:{subject.repo}#{subject.pr}"
 summary = ["payload.author", "payload.state", "payload.body", "payload.url"]
+
+[[rule]]
+name = "comments-other"
+kind = "issue_comment.*"
+action = "ignore"
+reason = "editar o borrar un comentario no es trabajo nuevo"
+
+[[rule]]
+name = "pr-comments-other"
+kind = "pr_comment.*"
+action = "ignore"
+reason = "editar o borrar un comentario no es trabajo nuevo"
+
+[[rule]]
+name = "pr-reviews-other"
+kind = "pr_review.*"
+action = "ignore"
+reason = "editar o descartar una revisión no es trabajo nuevo"
+
+[[rule]]
+name = "github-issues"
+kind = "issue.*"
+source = "github"
+action = "ignore"
+reason = "los issues de GitHub no son trabajo de la plataforma hasta E7 (canales)"
+
+[[rule]]
+name = "github-stars"
+kind = "star.*"
+source = "github"
+action = "ignore"
+reason = "no es trabajo"
 
 [[rule]]
 name = "pr-lifecycle"
@@ -118,7 +189,7 @@ reason = "un push se ve por los checks que dispara"
 
 [[rule]]
 name = "deployment-status"
-kind = "deployment_status.created"
+kind = "deployment_status.*"
 action = "ignore"
 reason = "pendiente de E12-S2 (enriquecimiento de incidentes)"
 
@@ -174,7 +245,9 @@ summary = ["payload.alertname", "payload.summary"]
 name = "hook-rejected"
 kind = "hook.rejected"
 action = "ignore"
-reason = "auditoría de ingress; no es trabajo"
+reason = "auditoría de ingress; nunca crea trabajo"
+# Los hooks genéricos (E1-S4) llegan con el kind registrado de cada hook: cada uno necesita su
+# regla. Sin ella quedan como rules.unmatched (registrados, sin trabajo).
 
 # Eventos internos de la plataforma: quedan en el log, no crean trabajo.
 [[rule]]

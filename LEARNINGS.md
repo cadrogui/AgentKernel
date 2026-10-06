@@ -449,6 +449,27 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: cualquier espera entre crear un job y arrendarlo (ventanas, `not_before`, backoff).
 - Aplicaciones: 1
 
+### L-094 · El scratchpad lo comparten varios agentes: un script de entorno común se pisa · 2026-10-07 · estado: ACTIVA
+- Síntoma: después de un `git merge main`, `ak.sh` del scratchpad (que fijaba worktree, proyecto de compose y puerto) había sido reescrito por el agente de E9-S2: los comandos corrieron en otro worktree (`cargo fmt --all` sobre su árbol, tests contra su base) y `just db-up` volvió a crear su contenedor `ak-e9s2` después de que él lo había bajado. Lo delató el pre-commit, que veía un formato distinto del que "acababa de aplicar".
+- Causa raíz: el scratchpad es por sesión del coordinador, no por agente; nombres genéricos (`ak.sh`, `mutate.py`, `commit-msg.txt`) chocan entre agentes en paralelo.
+- Regla: los scripts de un agente van en un subdirectorio del scratchpad con el nombre de su rama o worktree (`scratchpad/e1s5-a878145a/`), y todo script de entorno empieza con `cd <ruta literal del worktree>`. Antes de un `db-up` o un `down -v`, mirar en `docker ps` qué proyecto se va a tocar.
+- Trigger: agentes en paralelo con el mismo scratchpad; un comando que "no hizo nada" o un contenedor con nombre ajeno.
+- Aplicaciones: 1
+
+### L-095 · Buscar antes de insertar no es una barrera contra duplicados · 2026-10-07 · estado: ACTIVA
+- Síntoma: QA enrutó 20 alertas con la misma huella nueva en paralelo y obtuvo 20 issues activos (3 de 3 veces): cada transacción buscó por huella, no vio nada y creó el suyo.
+- Causa raíz: check-then-act sin barrera en la base (L-048, L-073); el test de idempotencia era por `event_id`, no por huella.
+- Regla: toda unicidad de negocio ("un issue activo por huella") es un índice único (parcial si depende del estado) y el insert usa `ON CONFLICT DO NOTHING` + relectura. Test de concurrencia con barrera de arranque y mutación que quite el índice.
+- Trigger: un `find_*` seguido de `create` sobre una clave que no tiene índice único.
+- Aplicaciones: 1
+
+### L-096 · Una marca de confianza en el payload se puede falsificar · 2026-10-07 · estado: ACTIVA
+- Síntoma: QA silenció una alerta critical agregando `payload.actor = "self"`: el router la anotó en vez de crear el issue.
+- Causa raíz: el router confiaba en un campo que escribe el emisor externo, sin mirar quién podía verificarlo.
+- Regla: una marca que quita trabajo o permisos la escribe solo el componente que verificó la identidad (ingress, en el `subject` canónico) y el consumidor la acepta solo de fuentes que pueden verificarla (lista explícita). Test con la marca falsificada en cada lugar posible.
+- Trigger: cualquier `if evento.dice_que_es_propio { no hacer nada }`.
+- Aplicaciones: 1
+
 ### L-100 · Un test que captura logs con `set_default` falla si comparte binario con otros tests · 2026-10-07 · estado: ACTIVA
 - Síntoma: `api_keys_never_reach_the_logs` pasó una vez y falló la siguiente: el log "issue creado por la API" no estaba en la captura, aunque el handler corrió.
 - Causa raíz: `tracing::subscriber::set_default` es por hilo, pero el caché de interés de cada callsite es global. Con otros tests del mismo binario corriendo en paralelo sin ese subscriber, un callsite puede quedar marcado como "nunca" y el evento no llega al subscriber del test.

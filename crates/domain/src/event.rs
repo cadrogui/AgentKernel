@@ -89,4 +89,9 @@ pub struct Subject {
     pub env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
+    /// El evento lo causó la identidad de la propia plataforma (el agente). Solo lo escribe
+    /// ingress después de verificar al emisor; el router lo respeta únicamente para fuentes que
+    /// pueden verificarlo (ADR-0020). Se omite si es `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub self_actor: bool,
 }
