@@ -160,3 +160,7 @@ Ordenadas por urgencia. "P" = pregunta que necesita decisión humana; "R" = ries
 - R7 resuelta: ADR-0014 (el Issue tiene la máquina de §6; el Job, el ciclo del lease).
 - P1 (remoto): repo solo local por decisión del usuario. CI y CODEOWNERS se verifican estáticamente; la verificación en vivo queda pendiente hasta que haya remoto.
 - R15 (Terraform vs OpenTofu) sigue abierta; no bloquea porque terraform 1.5.7 es MPL.
+
+### 2026-10-05 (decisiones diferidas por el usuario, "para el final")
+- **D1 · Terraform:** queda para el final del plan todo lo relativo a Terraform: el filtro de RTK de E0-S6 (rtk 0.46.0 no combina `keep_lines_matching` con `tail_lines`; el filtro actual conserva destroy/replace y el resumen, ver L-010 en la rama de E0-S6), si E3-S3 lo acepta y la elección Terraform vs OpenTofu (R15). Mientras tanto, E0-S6 se mergea con el filtro tal como está.
+- **D2 · `infra/versions.toml`:** queda para el final la revisión humana (invariante 7) de los campos nuevos `[sandbox] base-image` (digest) y `[sha256.*]`, y la confirmación de las versiones provisionales. Se mergea marcado PROVISIONAL.
