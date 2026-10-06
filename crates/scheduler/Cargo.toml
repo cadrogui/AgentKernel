@@ -14,6 +14,8 @@ ak-ledger = { workspace = true }
 ak-store = { workspace = true }
 ak-telemetry = { workspace = true }
 chrono = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }
 thiserror = { workspace = true }
@@ -21,5 +23,7 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+# Prometheus falso de los tests (E8-S3): un servidor HTTP local, sin servicios externos.
+axum = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }

@@ -30,9 +30,14 @@ use ak_api::dto::{
     Run, RunPage, Stats, StatsPeriodDto,
 };
 use ak_api::error::ErrorBody;
+use ak_api::objectives::{
+    ComparatorDto, CreateKeyResult, CreateObjective, KeyResult, MetricSourceDto, Objective,
+    ObjectivePage, ObjectiveStatusDto,
+};
 use ak_domain::TenantId;
 use ak_store::{PgPool, StoreError, api_keys};
 use ak_telemetry::Secret;
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
@@ -117,8 +122,16 @@ pub const USAGE: &str = "uso: akctl <subcomando> [--json]
   status                                   resumen del tenant de la key
   issues [--state <s>] [--role <r>] [--limit <n>]
   issue create --role <rol> --title <t> [--body <b>] [--verify-cmd <cmd>]
-               [--max-attempts <n>] [--priority <n>]
+               [--max-attempts <n>] [--priority <n>] [--objective <id>]
   issue show <id>
+  objectives [--status active|done|closed] [--limit <n>]
+  objective show <id>
+  objective create --title <t> --owner-role <rol> --kr '<métrica> <op> <target> <fuente> <consulta>'
+                   [--kr ...] [--description <d>] [--deadline <RFC 3339>]
+                   [--stall-after-runs <n>] [--stall-after-days <n>]
+  objective kr add <id> --metric <m> --op <op> --target <n> --source <fuente> --query <q>
+  objective close <id>                     cierre humano (operate)
+                   op: <, <=, >, >=, ==; fuente: verifier, prometheus, forge
   issue reopen <id>                        reapertura humana de un issue blocked (operate)
   runs [--issue <id>] [--limit <n>]
   stats [--period day|month|all]
@@ -146,6 +159,8 @@ pub struct IssueRequest {
     pub verify_cmd: Option<String>,
     pub max_attempts: u32,
     pub priority: i32,
+    /// Objetivo al que contribuye el issue (E8-S3).
+    pub objective_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,7 +171,7 @@ pub struct KeyRequest {
     pub label: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     Status,
     Issues {
@@ -191,6 +206,17 @@ pub enum Command {
         prefix: String,
         by: String,
     },
+    Objectives {
+        status: Option<ObjectiveStatusDto>,
+        limit: u32,
+    },
+    ObjectiveShow(Uuid),
+    CreateObjective(CreateObjective),
+    AddKeyResult {
+        objective: Uuid,
+        key_result: CreateKeyResult,
+    },
+    CloseObjective(Uuid),
     Budgets,
     SetBudget(BudgetRequest),
     ResetBreaker {
@@ -216,7 +242,12 @@ impl Command {
             | Self::Runs { .. }
             | Self::Stats(_)
             | Self::EventsReplay { .. }
-            | Self::Decide { .. } => Transport::Api,
+            | Self::Decide { .. }
+            | Self::Objectives { .. }
+            | Self::ObjectiveShow(_)
+            | Self::CreateObjective(_)
+            | Self::AddKeyResult { .. }
+            | Self::CloseObjective(_) => Transport::Api,
         }
     }
 }
@@ -231,7 +262,7 @@ pub enum Transport {
 }
 
 /// Comando y si la salida va en JSON (`--json` en cualquier posición).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Invocation {
     pub command: Command,
     pub json: bool,
@@ -317,6 +348,37 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, CliError> {
             [id] => Command::IssueShow(parse_uuid(id, "id")?),
             _ => return Err(usage("uso: akctl issue show <id>")),
         },
+        (Some("objectives"), _) => {
+            let f = flags(&args[1..], &["--status", "--limit"])?;
+            Command::Objectives {
+                status: one(&f, "--status")
+                    .map(|s| parse_enum(&s, "--status", "active, done y closed"))
+                    .transpose()?,
+                limit: parse_limit(one(&f, "--limit"))?.unwrap_or(DEFAULT_LIST_LIMIT),
+            }
+        }
+        (Some("objective"), Some("show")) => match &args[2..] {
+            [id] => Command::ObjectiveShow(parse_uuid(id, "id")?),
+            _ => return Err(usage("uso: akctl objective show <id>")),
+        },
+        (Some("objective"), Some("close")) => match &args[2..] {
+            [id] => Command::CloseObjective(parse_uuid(id, "id")?),
+            _ => return Err(usage("uso: akctl objective close <id>")),
+        },
+        (Some("objective"), Some("create")) => {
+            Command::CreateObjective(parse_objective_create(&args[2..])?)
+        }
+        (Some("objective"), Some("kr")) if word(2) == Some("add") => {
+            let objective = parse_uuid(
+                args.get(3)
+                    .ok_or_else(|| usage("uso: akctl objective kr add <id> ..."))?,
+                "id",
+            )?;
+            Command::AddKeyResult {
+                objective,
+                key_result: parse_kr_flags(&args[4..])?,
+            }
+        }
         (Some("issue"), Some("reopen")) => match &args[2..] {
             [id] => Command::ReopenIssue(parse_uuid(id, "id")?),
             _ => return Err(usage("uso: akctl issue reopen <id>")),
@@ -411,6 +473,7 @@ fn parse_issue_create(rest: &[String]) -> Result<IssueRequest, CliError> {
             "--verify-cmd",
             "--max-attempts",
             "--priority",
+            "--objective",
         ],
     )?;
     let required = |name: &str| {
@@ -437,6 +500,128 @@ fn parse_issue_create(rest: &[String]) -> Result<IssueRequest, CliError> {
             })
             .transpose()?
             .unwrap_or(0),
+        objective_id: one(&f, "--objective")
+            .map(|v| parse_uuid(&v, "--objective"))
+            .transpose()?,
+    })
+}
+
+fn parse_comparator(raw: &str) -> Result<ComparatorDto, CliError> {
+    parse_enum(raw, "el comparador", "<, <=, >, >= y ==")
+}
+
+fn parse_source(raw: &str) -> Result<MetricSourceDto, CliError> {
+    parse_enum(raw, "la fuente", "verifier, prometheus y forge")
+}
+
+fn parse_target(raw: &str) -> Result<f64, CliError> {
+    raw.parse::<f64>()
+        .ok()
+        .filter(|t| t.is_finite())
+        .ok_or_else(|| usage("el target debe ser un número finito"))
+}
+
+/// `--kr '<métrica> <op> <target> <fuente> <consulta>'`: la consulta es el resto (puede tener
+/// espacios).
+fn parse_kr_spec(spec: &str) -> Result<CreateKeyResult, CliError> {
+    let mut rest = spec;
+    let mut next = |what: &str| {
+        let trimmed = rest.trim_start();
+        let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        let (word, tail) = trimmed.split_at(end);
+        rest = tail;
+        if word.is_empty() {
+            Err(usage(&format!(
+                "--kr: falta {what} ('<métrica> <op> <target> <fuente> <consulta>')"
+            )))
+        } else {
+            Ok(word)
+        }
+    };
+    let metric = next("la métrica")?.to_owned();
+    let comparator = parse_comparator(next("el comparador")?)?;
+    let target = parse_target(next("el target")?)?;
+    let source = parse_source(next("la fuente")?)?;
+    let query = rest.trim().to_owned();
+    if query.is_empty() {
+        return Err(usage("--kr: falta la consulta"));
+    }
+    Ok(CreateKeyResult {
+        metric,
+        comparator,
+        target,
+        source,
+        query,
+    })
+}
+
+fn parse_kr_flags(rest: &[String]) -> Result<CreateKeyResult, CliError> {
+    let f = flags(
+        rest,
+        &["--metric", "--op", "--target", "--source", "--query"],
+    )?;
+    let required = |name: &str| {
+        one(&f, name)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| usage(&format!("falta {name}")))
+    };
+    Ok(CreateKeyResult {
+        metric: required("--metric")?,
+        comparator: parse_comparator(&required("--op")?)?,
+        target: parse_target(&required("--target")?)?,
+        source: parse_source(&required("--source")?)?,
+        query: required("--query")?,
+    })
+}
+
+fn parse_objective_create(rest: &[String]) -> Result<CreateObjective, CliError> {
+    let f = flags(
+        rest,
+        &[
+            "--title",
+            "--owner-role",
+            "--description",
+            "--deadline",
+            "--stall-after-runs",
+            "--stall-after-days",
+            "--kr",
+        ],
+    )?;
+    let required = |name: &str| {
+        one(&f, name)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| usage(&format!("falta {name}")))
+    };
+    let number = |name: &str| {
+        one(&f, name)
+            .map(|v| {
+                v.parse::<u32>()
+                    .map_err(|_| usage(&format!("{name} debe ser un entero positivo")))
+            })
+            .transpose()
+    };
+    let key_results = f
+        .iter()
+        .filter(|(flag, _)| *flag == "--kr")
+        .map(|(_, spec)| parse_kr_spec(spec))
+        .collect::<Result<Vec<_>, _>>()?;
+    if key_results.is_empty() {
+        return Err(usage("un objetivo lleva al menos un --kr"));
+    }
+    Ok(CreateObjective {
+        title: required("--title")?,
+        description: one(&f, "--description").unwrap_or_default(),
+        owner_role: required("--owner-role")?,
+        deadline: one(&f, "--deadline")
+            .map(|d| {
+                DateTime::parse_from_rfc3339(&d)
+                    .map(|d| d.with_timezone(&Utc))
+                    .map_err(|_| usage("--deadline va en RFC 3339 (2026-12-31T00:00:00Z)"))
+            })
+            .transpose()?,
+        stall_after_runs: number("--stall-after-runs")?,
+        stall_after_days: number("--stall-after-days")?,
+        key_results,
     })
 }
 
@@ -745,6 +930,48 @@ fn to_json<T: Serialize>(value: &T) -> Result<String, CliError> {
     Ok(format!("{}\n", serde_json::to_string_pretty(value)?))
 }
 
+fn render_objective(o: &Objective) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "  {}  {:<7} rol {:<9} «{}»",
+        o.id,
+        label(&o.status),
+        o.owner_role,
+        o.title
+    );
+    let stalled = o
+        .stalled_at
+        .map(|t| format!(", estancado desde {}", t.to_rfc3339()))
+        .unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "      corridas sin progreso {}/{}{stalled}",
+        o.runs_without_progress, o.stall_after_runs
+    );
+    for k in &o.key_results {
+        let current = k
+            .current
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "-".to_owned());
+        let error = k
+            .last_error
+            .as_deref()
+            .map(|e| format!("  error: {e}"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "      KR {} {} {}  actual {current}  {}  [{}]{error}",
+            k.metric,
+            label(&k.comparator),
+            k.target,
+            if k.met { "cumplido" } else { "pendiente" },
+            label(&k.source)
+        );
+    }
+    out
+}
+
 fn render_issue(i: &Issue) -> String {
     let mut out = String::new();
     issue_line(&mut out, i);
@@ -806,6 +1033,7 @@ pub async fn run_api(api: &ApiClient, command: &Command, json: bool) -> Result<S
                         verify_cmd: request.verify_cmd.clone(),
                         max_attempts: Some(request.max_attempts),
                         priority: Some(request.priority),
+                        objective_id: request.objective_id,
                     },
                 )
                 .await?;
@@ -873,6 +1101,72 @@ pub async fn run_api(api: &ApiClient, command: &Command, json: bool) -> Result<S
                 .post(&format!("/v1/approvals/{id}/{action}"), decision)
                 .await?;
             Ok(format!("aprobación {id}: {action} registrado\n"))
+        }
+        Command::Objectives { status, limit } => {
+            let query = status
+                .map(|s| vec![("status", label(&s))])
+                .unwrap_or_default();
+            let items = collect_pages(api, "/v1/objectives", query, *limit, |p: ObjectivePage| {
+                (p.items, p.next_cursor)
+            })
+            .await?;
+            if json {
+                return to_json(&items);
+            }
+            let mut out = String::new();
+            if items.is_empty() {
+                let _ = writeln!(out, "(ningún objetivo)");
+            }
+            for o in &items {
+                out.push_str(&render_objective(o));
+            }
+            Ok(out)
+        }
+        Command::ObjectiveShow(id) => {
+            let o: Objective = api.get(&format!("/v1/objectives/{id}"), &[]).await?;
+            if json {
+                to_json(&o)
+            } else {
+                Ok(render_objective(&o))
+            }
+        }
+        Command::CreateObjective(request) => {
+            let o: Objective = api.post("/v1/objectives", request).await?;
+            if json {
+                to_json(&o)
+            } else {
+                Ok(format!("objetivo creado\n{}", render_objective(&o)))
+            }
+        }
+        Command::AddKeyResult {
+            objective,
+            key_result,
+        } => {
+            let kr: KeyResult = api
+                .post(
+                    &format!("/v1/objectives/{objective}/key_results"),
+                    key_result,
+                )
+                .await?;
+            if json {
+                to_json(&kr)
+            } else {
+                Ok(format!("KR {} agregado al objetivo {objective}\n", kr.id))
+            }
+        }
+        Command::CloseObjective(id) => {
+            let o: Objective = api
+                .post_empty(&format!("/v1/objectives/{id}/close"))
+                .await?;
+            if json {
+                to_json(&o)
+            } else {
+                Ok(format!(
+                    "objetivo {} cerrado (estado {})\n",
+                    o.id,
+                    label(&o.status)
+                ))
+            }
         }
         Command::Pending { command, story } => Err(CliError::Pending { command, story }),
         Command::CreateKey(_) | Command::RevokeKey { .. } => Err(CliError::Usage(
@@ -1027,6 +1321,7 @@ mod tests {
                 verify_cmd: Some("test -f x".into()),
                 max_attempts: DEFAULT_MAX_ATTEMPTS,
                 priority: 0,
+                objective_id: None,
             })
         );
     }
@@ -1080,6 +1375,134 @@ mod tests {
                 by: "ana".into(),
             }
         );
+    }
+
+    #[test]
+    fn parses_objective_commands() {
+        let id = "6f1a0000-0000-7000-8000-000000000000";
+        let uuid: Uuid = id.parse().unwrap();
+        let cmd = parse(&[
+            "objective",
+            "create",
+            "--title",
+            "API rápida",
+            "--owner-role",
+            "dev",
+            "--kr",
+            "p95_latency_ms < 300 prometheus histogram_quantile(0.95, sum(rate(x[5m])) by (le))",
+            "--kr",
+            "issues >= 2 verifier issues_done",
+            "--stall-after-runs",
+            "3",
+        ])
+        .unwrap();
+        let Command::CreateObjective(o) = &cmd else {
+            panic!("{cmd:?}");
+        };
+        assert_eq!(o.stall_after_runs, Some(3));
+        assert_eq!(o.key_results.len(), 2);
+        assert_eq!(o.key_results[0].comparator, ComparatorDto::Lt);
+        assert_eq!(o.key_results[0].target, 300.0);
+        assert_eq!(o.key_results[0].source, MetricSourceDto::Prometheus);
+        assert_eq!(
+            o.key_results[0].query,
+            "histogram_quantile(0.95, sum(rate(x[5m])) by (le))"
+        );
+        assert_eq!(o.key_results[1].query, "issues_done");
+        assert_eq!(cmd.transport(), Transport::Api);
+        assert_eq!(
+            parse(&["objective", "close", id]).unwrap(),
+            Command::CloseObjective(uuid)
+        );
+        assert_eq!(
+            parse(&["objectives", "--status", "done"]).unwrap(),
+            Command::Objectives {
+                status: Some(ObjectiveStatusDto::Done),
+                limit: DEFAULT_LIST_LIMIT
+            }
+        );
+        assert!(matches!(
+            parse(&[
+                "objective", "kr", "add", id, "--metric", "m", "--op", ">=", "--target", "1",
+                "--source", "forge", "--query", "repo:x is:merged"
+            ])
+            .unwrap(),
+            Command::AddKeyResult { objective, .. } if objective == uuid
+        ));
+        let issue = parse(&[
+            "issue",
+            "create",
+            "--role",
+            "dev",
+            "--title",
+            "t",
+            "--objective",
+            id,
+        ]);
+        assert!(matches!(
+            issue.unwrap(),
+            Command::CreateIssue(IssueRequest { objective_id: Some(o), .. }) if o == uuid
+        ));
+        for bad in [
+            &["objective", "create", "--title", "t", "--owner-role", "dev"][..],
+            &[
+                "objective",
+                "create",
+                "--title",
+                "t",
+                "--owner-role",
+                "dev",
+                "--kr",
+                "m < 1",
+            ],
+            &[
+                "objective",
+                "create",
+                "--title",
+                "t",
+                "--owner-role",
+                "dev",
+                "--kr",
+                "m => 1 forge q",
+            ],
+            &[
+                "objective",
+                "create",
+                "--title",
+                "t",
+                "--owner-role",
+                "dev",
+                "--kr",
+                "m < inf forge q",
+            ],
+            &[
+                "objective",
+                "create",
+                "--title",
+                "t",
+                "--owner-role",
+                "dev",
+                "--kr",
+                "m < 1 jira q",
+            ],
+            &["objective", "show", "no-uuid"],
+            &["objective", "close"],
+            &["objective", "kr", "add", id, "--metric", "m"],
+            &["objectives", "--status", "dormido"],
+            &[
+                "issue",
+                "create",
+                "--role",
+                "d",
+                "--title",
+                "t",
+                "--objective",
+                "x",
+            ],
+        ] {
+            let err = parse(bad).unwrap_err();
+            assert_eq!(err.exit_code(), EXIT_USAGE, "{bad:?}: {err}");
+        }
     }
 
     #[test]

@@ -223,7 +223,15 @@ async fn crossing_the_soft_threshold_notifies_once_per_period(pool: PgPool) {
 async fn objective_budget_smaller_than_the_role_one_wins(pool: PgPool) {
     let app = app_pool(&pool, 4).await;
     let t = tenant();
-    let objective = Uuid::from_u128(77);
+    // Objetivo real y activo (E8-S3 lo exige al crear el issue); lo crea el operador.
+    let objective: Uuid = sqlx::query_scalar(
+        "SELECT create_objective($1, 'Bajar el gasto', '', $2, NULL, 5, 7, 'operadora')",
+    )
+    .bind(t.as_uuid())
+    .bind(ROLE)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     let scheduler = scheduler(&app);
     set_budget(
         &pool,
@@ -483,4 +491,59 @@ async fn app_cannot_raise_its_limits_or_lift_a_pause(pool: PgPool) {
         .await
         .unwrap();
     assert!(recorded > now - TimeDelta::hours(1), "{recorded}");
+}
+
+/// Re-QA D1: `akctl budget` entra como un usuario LOGIN del rol `agentkernel_operator`, que no
+/// tiene SELECT sobre el ledger. El reporte va por `budget_report` (SECURITY DEFINER, solo
+/// lectura) y funciona; leer el ledger directo sigue prohibido, y la app no tiene el reporte.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn operator_login_reads_the_budget_report_but_not_the_ledger(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let t = tenant();
+    let scheduler = scheduler(&app);
+    set_budget(&pool, t, BudgetScope::Role, ROLE, BudgetPeriod::Day, 1_000).await;
+    new_issue(&app, t, None).await;
+    run_spending(&scheduler, &app, t, 900).await;
+
+    // Usuario LOGIN propio del test, miembro del rol de operador (los roles son globales).
+    let user = format!("ak_operator_test_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!(
+        "CREATE ROLE {user} LOGIN PASSWORD 'operador-test' IN ROLE agentkernel_operator"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let options = (*pool.connect_options())
+        .clone()
+        .username(&user)
+        .password("operador-test");
+    let operator = ak_store::connect_with(options, 1).await.unwrap();
+
+    let mut conn = operator.acquire().await.unwrap();
+    let report = budgets::operator_report(&mut conn, t).await.unwrap();
+    assert_eq!(report.len(), 1);
+    assert_eq!(
+        (report[0].spent_weighted, report[0].remaining_weighted()),
+        (900, 100)
+    );
+    assert_eq!(report[0].level, ak_ledger::BudgetLevel::Soft);
+    let denied = sqlx::query("SELECT count(*) FROM ledger_entries")
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(&denied).as_deref(), Some("42501"));
+    drop(conn);
+    operator.close().await;
+
+    let mut app_conn = app.acquire().await.unwrap();
+    let err = budgets::operator_report(&mut app_conn, t)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("permission denied"), "{err}");
+    drop(app_conn);
+
+    sqlx::query(&format!("DROP ROLE {user}"))
+        .execute(&pool)
+        .await
+        .unwrap();
 }

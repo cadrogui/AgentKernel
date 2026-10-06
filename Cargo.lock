@@ -184,6 +184,21 @@ version = "0.0.0"
 [[package]]
 name = "ak-rules"
 version = "0.0.0"
+dependencies = [
+ "ak-domain",
+ "ak-ingress",
+ "ak-scheduler",
+ "ak-store",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "toml",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "ak-scheduler"
@@ -193,7 +208,10 @@ dependencies = [
  "ak-ledger",
  "ak-store",
  "ak-telemetry",
+ "axum",
  "chrono",
+ "reqwest",
+ "serde",
  "serde_json",
  "sqlx",
  "thiserror",
@@ -208,6 +226,7 @@ version = "0.0.0"
 dependencies = [
  "ak-api",
  "ak-ingress",
+ "ak-rules",
  "ak-store",
  "ak-telemetry",
  "axum",
@@ -227,6 +246,7 @@ dependencies = [
  "sqlx",
  "thiserror",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -275,6 +295,7 @@ dependencies = [
  "ak-domain",
  "ak-drivers",
  "ak-ledger",
+ "ak-rules",
  "ak-scheduler",
  "ak-store",
  "ak-supervisor",

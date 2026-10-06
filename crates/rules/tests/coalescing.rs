@@ -1,0 +1,399 @@
+#![forbid(unsafe_code)]
+//! Coalescing por ventanas (E2-S2) y relación evento ↔ issue/job (deuda de ADR-0003), con el
+//! router, el scheduler y el reloj manual. Todo como el usuario de la aplicación.
+
+mod common;
+
+use std::time::Duration;
+
+use ak_domain::{IssueState, JobState};
+use ak_rules::issue_from_outcome;
+use ak_scheduler::{JobOutcome, WorkerId};
+use ak_store::{PgPool, events, issue_events, issues, jobs};
+use common::*;
+
+/// Criterio 1: 10 fallos de CI del mismo PR en 2 minutos con una ventana de 5. Hasta que cierra
+/// la ventana no sale nada; al cerrar hay un solo job con el resumen agregado de los 10.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn ci_storm_produces_one_job_with_the_aggregated_summary(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let router = consumer();
+    let (scheduler, clock) = scheduler(&app).await;
+    let issue_id = pr_issue(&app).await;
+    let worker = WorkerId::new("w");
+
+    let mut created = Vec::new();
+    for n in 0..10 {
+        let outcome = route(&app, &router, &ci_failure(n)).await;
+        assert_eq!(issue_from_outcome(&outcome), Some(issue_id));
+        // El scheduler corre entre eventos: crea el job con el primero y suma el resto.
+        created.extend(scheduler.schedule_actionable().await.unwrap());
+        clock.advance(Duration::from_secs(12));
+        assert!(
+            scheduler.checkout(&worker).await.unwrap().is_none(),
+            "la ventana sigue abierta (evento {n})"
+        );
+    }
+    assert_eq!(created.len(), 1);
+    assert_eq!(count(&app, "SELECT count(*) FROM jobs").await, 1);
+
+    // 2 minutos de tormenta; la ventana de 5 cierra a los 300 s del primer evento.
+    clock.advance(Duration::from_secs(300 - 120 + 1));
+    let lease = scheduler.checkout(&worker).await.unwrap().expect("cerró");
+    assert_eq!(lease.job_id, created[0]);
+    let mut conn = app.acquire().await.unwrap();
+    let covered = issue_events::for_job(&mut conn, lease.job_id)
+        .await
+        .unwrap();
+    assert_eq!(covered.len(), 10);
+    let urls: Vec<_> = covered
+        .iter()
+        .map(|r| r.summary["fields"]["payload.html_url"].clone())
+        .collect();
+    for n in 0..10 {
+        assert!(urls.contains(&serde_json::json!(format!("https://ci/{n}"))));
+    }
+    let job = jobs::get(&mut conn, lease.job_id).await.unwrap().unwrap();
+    assert_eq!(job.coalesce_key.as_deref(), Some("ci:suite:1"));
+    assert_eq!(job.covered_events, 10);
+    drop(conn);
+
+    complete(&scheduler, &lease).await;
+    assert_eq!(
+        scheduler.verification_passed(issue_id).await.unwrap(),
+        IssueState::Done,
+        "los 10 eventos los cubrió la misma corrida"
+    );
+    assert_eq!(scheduler.metrics().wakes_idle_total.get(), 0);
+}
+
+/// Criterio 2: un incidente `critical` que llega con una ventana abierta del mismo rol sale de
+/// inmediato, sea un issue nuevo o el mismo issue de la ventana.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn critical_incident_is_dispatched_without_waiting(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let router = consumer();
+    let (scheduler, _clock) = scheduler(&app).await;
+    let worker = WorkerId::new("w");
+
+    // Ventana abierta del rol sre (incident, 60 s).
+    let warning = route(&app, &router, &alert("f1", "warning")).await;
+    let windowed = issue_from_outcome(&warning).unwrap();
+    assert_eq!(scheduler.schedule_actionable().await.unwrap().len(), 1);
+    assert!(scheduler.checkout(&worker).await.unwrap().is_none());
+
+    // Otro incidente, crítico: issue nuevo que sale ya, sin esperar la ventana del otro.
+    let critical = route(&app, &router, &alert("f2", "critical")).await;
+    assert_eq!(critical["rule"], "incident-critical");
+    let urgent = issue_from_outcome(&critical).unwrap();
+    assert_eq!(scheduler.schedule_actionable().await.unwrap().len(), 1);
+    let lease = scheduler.checkout(&worker).await.unwrap().expect("urgente");
+    assert_eq!(lease.issue_id, urgent);
+    assert!(scheduler.checkout(&worker).await.unwrap().is_none());
+
+    // El mismo incidente de la ventana se vuelve crítico: el job en espera sale ya.
+    let escalated = route(&app, &router, &alert("f1", "critical")).await;
+    assert_eq!(escalated["merged"], true);
+    assert_eq!(escalated["attached"], "coalesced");
+    assert_eq!(issue_from_outcome(&escalated), Some(windowed));
+    let lease = scheduler
+        .checkout(&worker)
+        .await
+        .unwrap()
+        .expect("escalado");
+    assert_eq!(lease.issue_id, windowed);
+    let mut conn = app.acquire().await.unwrap();
+    assert_eq!(
+        issue_events::for_job(&mut conn, lease.job_id)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+/// Criterio 3: con un job ya `leased`, los eventos nuevos del mismo `coalesce_key` se anotan en
+/// el issue y se crea un job nuevo que espera a que termine el actual; después corre él.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn events_during_a_lease_wait_in_a_new_job(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let router = consumer();
+    let (scheduler, clock) = scheduler(&app).await;
+    let issue_id = pr_issue(&app).await;
+    let worker = WorkerId::new("w");
+    route(&app, &router, &ci_failure(0)).await;
+    scheduler.schedule_actionable().await.unwrap();
+    clock.advance(Duration::from_secs(301));
+    let first = scheduler.checkout(&worker).await.unwrap().unwrap();
+
+    for n in 1..=3 {
+        route(&app, &router, &ci_failure(n)).await;
+    }
+    let waiting = scheduler.schedule_actionable().await.unwrap();
+    assert_eq!(waiting.len(), 1, "un job en espera, no tres");
+    assert!(scheduler.schedule_actionable().await.unwrap().is_empty());
+    let mut conn = app.acquire().await.unwrap();
+    let rows = issue_events::for_issue(&mut conn, issue_id).await.unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(rows[1..].iter().all(|r| r.job_id == Some(waiting[0])));
+    let job = jobs::get(&mut conn, waiting[0]).await.unwrap().unwrap();
+    assert_eq!(job.state, JobState::Queued);
+    drop(conn);
+    // Espera aunque su ventana ya cerró: el issue está arrendado.
+    clock.advance(Duration::from_secs(301));
+    assert!(scheduler.checkout(&worker).await.unwrap().is_none());
+
+    complete(&scheduler, &first).await;
+    assert_eq!(
+        scheduler.verification_passed(issue_id).await.unwrap(),
+        IssueState::Queued
+    );
+    let second = scheduler.checkout(&worker).await.unwrap().unwrap();
+    assert_eq!(second.job_id, waiting[0]);
+    complete(&scheduler, &second).await;
+    assert_eq!(
+        scheduler.verification_passed(issue_id).await.unwrap(),
+        IssueState::Done
+    );
+    assert_eq!(scheduler.metrics().wakes_idle_total.get(), 0);
+}
+
+/// Si el lease del job actual vence con un job esperando detrás, el que vuelve a la cola
+/// absorbe al que esperaba (a lo sumo un job en cola por issue) con sus eventos.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn expired_lease_absorbs_the_waiting_job(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let router = consumer();
+    let (scheduler, clock) = scheduler(&app).await;
+    let issue_id = pr_issue(&app).await;
+    route(&app, &router, &ci_failure(0)).await;
+    scheduler.schedule_actionable().await.unwrap();
+    clock.advance(Duration::from_secs(301));
+    let first = scheduler
+        .checkout(&WorkerId::new("muerto"))
+        .await
+        .unwrap()
+        .unwrap();
+    route(&app, &router, &ci_failure(1)).await;
+    let waiting = scheduler.schedule_actionable().await.unwrap()[0];
+
+    clock.advance(Duration::from_secs(3600 + 11));
+    let reaped = scheduler.reap_expired().await.unwrap();
+    assert_eq!(reaped.requeued, vec![first.job_id]);
+    let mut conn = app.acquire().await.unwrap();
+    let superseded = jobs::get(&mut conn, waiting).await.unwrap().unwrap();
+    assert_eq!(superseded.state, JobState::Cancelled);
+    assert_eq!(
+        issue_events::for_job(&mut conn, first.job_id)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    drop(conn);
+    let retry = scheduler
+        .checkout(&WorkerId::new("w"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.job_id, first.job_id);
+    complete(&scheduler, &retry).await;
+    assert_eq!(
+        scheduler.verification_passed(issue_id).await.unwrap(),
+        IssueState::Done
+    );
+}
+
+/// Deuda de ADR-0003: un evento asociado fuera de orden (su `seq` es menor que lo ya atendido)
+/// no se da por atendido. Con solo los contadores, el `GREATEST` lo perdía y el issue se
+/// cerraba sin que ningún job lo viera.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn late_association_is_not_lost(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let router = consumer();
+    let (scheduler, clock) = scheduler(&app).await;
+    let issue_id = pr_issue(&app).await;
+    let worker = WorkerId::new("w");
+
+    // El evento 5 entra al log, pero el router lo enruta tarde (reintento, otro router).
+    let late = ci_failure(5);
+    let late_seq = {
+        let mut conn = app.acquire().await.unwrap();
+        events::append(&mut conn, &late).await.unwrap().seq()
+    };
+    route(&app, &router, &ci_failure(6)).await;
+    route(&app, &router, &ci_failure(7)).await;
+    scheduler.schedule_actionable().await.unwrap();
+    clock.advance(Duration::from_secs(301));
+    let lease = scheduler.checkout(&worker).await.unwrap().unwrap();
+    let handled = {
+        let mut conn = app.acquire().await.unwrap();
+        issues::get(&mut conn, issue_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .handled_seq
+    };
+    assert!(late_seq < handled);
+
+    // Llega tarde, con la corrida en curso.
+    let delivered = ak_store::bus::catch_up(&app, &router, 10).await.unwrap();
+    assert_eq!(delivered.processed, 1);
+    let waiting = scheduler.schedule_actionable().await.unwrap();
+    assert_eq!(waiting.len(), 1, "el evento tardío tiene su job");
+    complete(&scheduler, &lease).await;
+    assert_eq!(
+        scheduler.verification_passed(issue_id).await.unwrap(),
+        IssueState::Queued,
+        "no se cierra con un evento sin atender"
+    );
+    clock.advance(Duration::from_secs(301));
+    let second = scheduler.checkout(&worker).await.unwrap().unwrap();
+    let mut conn = app.acquire().await.unwrap();
+    let covered = issue_events::for_job(&mut conn, second.job_id)
+        .await
+        .unwrap();
+    assert_eq!(covered.len(), 1);
+    assert_eq!(covered[0].seq, late_seq);
+    assert_eq!(
+        scheduler.metrics().wakes_idle_total.get(),
+        0,
+        "cubrir un evento tardío no es un wake ocioso"
+    );
+}
+
+/// Variante: el evento tardío llega con el issue en verificación (sin job en espera). La
+/// verificación no lo cierra y el scheduler le crea un job aunque los contadores digan que no
+/// hay nada nuevo.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn late_association_while_verifying_is_not_lost(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let router = consumer();
+    let (scheduler, clock) = scheduler(&app).await;
+    let issue_id = pr_issue(&app).await;
+    let worker = WorkerId::new("w");
+    let late = ci_failure(5);
+    let late_seq = {
+        let mut conn = app.acquire().await.unwrap();
+        events::append(&mut conn, &late).await.unwrap().seq()
+    };
+    route(&app, &router, &ci_failure(6)).await;
+    scheduler.schedule_actionable().await.unwrap();
+    clock.advance(Duration::from_secs(301));
+    let lease = scheduler.checkout(&worker).await.unwrap().unwrap();
+    complete(&scheduler, &lease).await;
+
+    assert_eq!(
+        ak_store::bus::catch_up(&app, &router, 10)
+            .await
+            .unwrap()
+            .processed,
+        1
+    );
+    let issue = {
+        let mut conn = app.acquire().await.unwrap();
+        issues::get(&mut conn, issue_id).await.unwrap().unwrap()
+    };
+    assert_eq!(issue.state, IssueState::Verifying);
+    assert_eq!(
+        issue.last_event_seq, issue.handled_seq,
+        "los contadores no lo ven"
+    );
+    assert_eq!(
+        scheduler.verification_passed(issue_id).await.unwrap(),
+        IssueState::Queued
+    );
+    let jobs = scheduler.schedule_actionable().await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    let mut conn = app.acquire().await.unwrap();
+    let covered = issue_events::for_job(&mut conn, jobs[0]).await.unwrap();
+    assert_eq!(
+        covered.iter().map(|r| r.seq).collect::<Vec<_>>(),
+        vec![late_seq]
+    );
+}
+
+/// Un issue que agota sus intentos con un job esperando detrás no deja ese job vivo.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn failed_issue_cancels_the_waiting_job(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let router = consumer();
+    let (scheduler, clock) = scheduler(&app).await;
+    let issue_id = pr_issue(&app).await;
+    let worker = WorkerId::new("w");
+    route(&app, &router, &ci_failure(0)).await;
+    scheduler.schedule_actionable().await.unwrap();
+    for attempt in 1..=3 {
+        clock.advance(Duration::from_secs(301));
+        let lease = scheduler.checkout(&worker).await.unwrap().unwrap();
+        route(&app, &router, &ci_failure(attempt)).await;
+        scheduler.schedule_actionable().await.unwrap();
+        scheduler.finish(&lease, JobOutcome::Failed).await.unwrap();
+        let state = scheduler.verification_failed(issue_id).await.unwrap();
+        if attempt < 3 {
+            assert_eq!(state, IssueState::Queued);
+        } else {
+            assert_eq!(state, IssueState::Failed);
+        }
+    }
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM jobs WHERE state IN ('queued', 'leased')"
+        )
+        .await,
+        0
+    );
+}
+
+/// QA (bajo): los eventos que cubría un job cancelado por presupuesto pasan al job siguiente
+/// después del `Reset`, así la corrida siguiente los ve.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn events_of_an_aborted_job_move_to_the_next_one(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let router = consumer();
+    let (scheduler, clock) = scheduler(&app).await;
+    let issue_id = pr_issue(&app).await;
+    let worker = WorkerId::new("w");
+    route(&app, &router, &ci_failure(0)).await;
+    scheduler.schedule_actionable().await.unwrap();
+    clock.advance(Duration::from_secs(301));
+    let lease = scheduler.checkout(&worker).await.unwrap().unwrap();
+    scheduler
+        .finish(&lease, JobOutcome::AbortedBudget)
+        .await
+        .unwrap();
+    let mut conn = app.acquire().await.unwrap();
+    // Sin presupuesto en la base que lo alcance, la pausa del driver no se reanuda sola: la
+    // levanta un humano con el rol de operador (en los tests, el dueño), nunca la app (ADR-0022).
+    assert!(
+        !issues::resume_budget_paused(&mut conn, issue_id)
+            .await
+            .unwrap()
+    );
+    let mut operator = pool.acquire().await.unwrap();
+    issues::reset_breaker(&mut operator, issue_id, &ak_domain::HumanId::new("ana"))
+        .await
+        .unwrap();
+    drop(operator);
+    assert_eq!(
+        issues::get(&mut conn, issue_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        IssueState::Queued
+    );
+    drop(conn);
+    let next = scheduler.schedule_actionable().await.unwrap();
+    assert_eq!(next.len(), 1);
+    let mut conn = app.acquire().await.unwrap();
+    let covered = issue_events::for_job(&mut conn, next[0]).await.unwrap();
+    assert_eq!(covered.len(), 1, "el evento pasó del job abortado al nuevo");
+    assert!(
+        issue_events::for_job(&mut conn, lease.job_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

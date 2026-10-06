@@ -7,7 +7,7 @@ mod common;
 use std::collections::HashMap;
 use std::time::Duration;
 
-use ak_domain::{CorrelationId, HumanId, IssueEvent, IssueId, IssueState, RiskClass};
+use ak_domain::{CorrelationId, IssueEvent, IssueId, IssueState, RiskClass};
 use ak_scheduler::{BreakerConfig, Clock, JobOutcome, ManualClock, Scheduler, WorkerId};
 use ak_store::issues::{self, BlockReason, NewIssue, RequeueReason};
 use ak_store::jobs::{self, JobTrigger, NewJob};
@@ -357,11 +357,13 @@ async fn self_echo_events_stop_at_the_reentry_cap(pool: PgPool) {
     assert!(scheduler.schedule_actionable().await.unwrap().is_empty());
 }
 
-/// Re-QA (a): eco tardío. El eco de la corrida N llega con el issue ya en `queued` (después de
-/// `schedule_actionable` y antes del checkout de N+1). La llegada no reinicia el contador, así
-/// que el bucle corta en el tope igual que con el eco durante la corrida.
+/// Re-QA (a), revisado en E2-S2: eco tardío. El eco de la corrida N llega con el issue ya en
+/// `queued` (después de `schedule_actionable` y antes del checkout de N+1). Desde E2-S2 el lease
+/// cubre todo lo asociado hasta ese momento (la corrida N+1 arranca después del eco y lo ve), así
+/// que el eco no provoca otra reentrada: el bucle no arranca. El tope sigue cortando el eco que
+/// llega DURANTE la corrida (test anterior).
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn late_self_echo_also_stops_at_the_reentry_cap(pool: PgPool) {
+async fn late_echo_before_the_lease_is_covered_by_that_run(pool: PgPool) {
     let app = app_pool(&pool, 4).await;
     let (scheduler, _clock) = manual_with(app.clone(), BreakerConfig::disabled());
     let issue_id = issue_from_event(&app, tenant()).await;
@@ -374,7 +376,7 @@ async fn late_self_echo_also_stops_at_the_reentry_cap(pool: PgPool) {
             break;
         }
         assert_eq!(issue_state(&app, issue_id).await, IssueState::Queued);
-        attach_new_event(&app, issue_id).await; // eco tardío de la corrida anterior
+        attach_new_event(&app, issue_id).await; // eco tardío, antes del checkout
         let lease = scheduler.checkout(&worker).await.unwrap().unwrap();
         scheduler.start_run(&lease).await.unwrap();
         scheduler
@@ -383,30 +385,20 @@ async fn late_self_echo_also_stops_at_the_reentry_cap(pool: PgPool) {
             .unwrap();
         runs += 1;
         last = scheduler.verification_passed(issue_id).await.unwrap();
-        if last == IssueState::Blocked {
+        if last != IssueState::Queued {
             break;
         }
     }
 
-    assert_eq!(last, IssueState::Blocked);
-    assert_eq!(runs, 4, "corrida inicial + 3 reentradas");
+    assert_eq!((last, runs), (IssueState::Done, 1));
     let mut conn = app.acquire().await.unwrap();
     let issue = issues::get(&mut conn, issue_id).await.unwrap().unwrap();
-    assert_eq!(issue.block_reason, Some(BlockReason::PendingEventsLimit));
-    assert_eq!(issue.pending_reentries, 3);
+    assert_eq!(issue.pending_reentries, 0);
+    assert_eq!(issue.handled_seq, issue.last_event_seq);
     drop(conn);
-    assert_eq!(scheduler.metrics().pending_events_reentries_total.get(), 3);
+    assert_eq!(scheduler.metrics().pending_events_reentries_total.get(), 0);
+    assert_eq!(scheduler.metrics().wakes_idle_total.get(), 0);
     assert!(scheduler.schedule_actionable().await.unwrap().is_empty());
-
-    // Solo un humano lo saca de `blocked`, y eso reinicia el contador. La app solo reabre
-    // probando una key (`reopen_with_key`, ADR-0024); acá, la firma directa del dueño.
-    let mut conn = pool.acquire().await.unwrap();
-    let reopened = issues::reopen(&mut conn, issue_id, &HumanId::new("ana"))
-        .await
-        .unwrap();
-    assert_eq!(reopened, IssueState::Queued);
-    let issue = issues::get(&mut conn, issue_id).await.unwrap().unwrap();
-    assert_eq!((issue.pending_reentries, issue.block_reason), (0, None));
 }
 
 /// Defecto 6 de QA: un evento que llega durante el lease no se pierde si la corrida pasa la

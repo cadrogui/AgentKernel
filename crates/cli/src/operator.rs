@@ -192,10 +192,7 @@ pub async fn set_budget(
 /// Presupuestos del tenant con consumo y remanente del período en curso (`akctl budget`).
 pub async fn budget_report(pool: &PgPool, tenant: TenantId) -> Result<Vec<BudgetView>, CliError> {
     let mut conn = pool.acquire().await?;
-    let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
-        .fetch_one(&mut *conn)
-        .await?;
-    Ok(budgets::statuses(&mut conn, Some(tenant), now)
+    Ok(budgets::operator_report(&mut conn, tenant)
         .await
         .map_err(|e| CliError::Ledger(e.to_string()))?
         .iter()

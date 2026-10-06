@@ -154,6 +154,23 @@ pub async fn statuses(
     rows.iter().map(decode).collect()
 }
 
+/// Reporte del tenant para el operador (`akctl budget`), por `budget_report` (SECURITY DEFINER,
+/// solo lectura): el rol `agentkernel_operator` no tiene SELECT sobre el ledger.
+pub async fn operator_report(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+) -> Result<Vec<BudgetStatus>, LedgerError> {
+    let rows = sqlx::query(
+        "SELECT id, tenant_id, scope_kind, scope_id, period, period_start, limit_weighted,
+            limit_cost_micros, soft_pct, hard_pct, updated_by, spent_weighted, spent_cost, level
+         FROM budget_report($1)",
+    )
+    .bind(tenant.as_uuid())
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(decode).collect()
+}
+
 /// Presupuestos que cruzaron al menos el umbral blando a `now`.
 pub async fn over_soft(
     conn: &mut PgConnection,
