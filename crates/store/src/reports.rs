@@ -22,6 +22,7 @@ pub struct IssueSummary {
     pub attempts: i32,
     pub max_attempts: i32,
     pub block_reason: Option<String>,
+    pub pause_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +61,7 @@ pub async fn recent_issues(
 ) -> Result<Vec<IssueSummary>, StoreError> {
     let rows = sqlx::query(
         "SELECT id, title, role, state::text AS state, attempts, max_attempts,
-            block_reason::text AS block_reason
+            block_reason::text AS block_reason, pause_reason::text AS pause_reason
          FROM issues ORDER BY created_at DESC, id LIMIT $1",
     )
     .bind(limit)
@@ -76,6 +77,7 @@ pub async fn recent_issues(
                 attempts: row.try_get("attempts")?,
                 max_attempts: row.try_get("max_attempts")?,
                 block_reason: row.try_get("block_reason")?,
+                pause_reason: row.try_get("pause_reason")?,
             })
         })
         .collect()

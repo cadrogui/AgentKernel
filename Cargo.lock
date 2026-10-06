@@ -103,6 +103,13 @@ dependencies = [
 [[package]]
 name = "ak-policy"
 version = "0.0.0"
+dependencies = [
+ "ak-domain",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "toml",
+]
 
 [[package]]
 name = "ak-procedures"
@@ -117,6 +124,7 @@ name = "ak-scheduler"
 version = "0.0.0"
 dependencies = [
  "ak-domain",
+ "ak-ledger",
  "ak-store",
  "ak-telemetry",
  "chrono",
@@ -124,6 +132,7 @@ dependencies = [
  "sqlx",
  "thiserror",
  "tokio",
+ "tracing",
  "uuid",
 ]
 

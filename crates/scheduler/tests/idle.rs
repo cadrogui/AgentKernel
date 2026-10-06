@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use ak_domain::{CorrelationId, HumanId, IssueEvent, IssueId, IssueState, RiskClass};
-use ak_scheduler::{Clock, JobOutcome, ManualClock, Scheduler, WorkerId};
+use ak_scheduler::{BreakerConfig, Clock, JobOutcome, ManualClock, Scheduler, WorkerId};
 use ak_store::issues::{self, BlockReason, NewIssue, RequeueReason};
 use ak_store::jobs::{self, JobTrigger, NewJob};
 use ak_store::{PgPool, events, runs};
@@ -16,12 +16,15 @@ use common::{ROLE, app_pool, config, count, event, issue_from_event, start, tena
 use uuid::Uuid;
 
 fn manual(pool: PgPool) -> (Scheduler, ManualClock) {
+    manual_with(pool, BreakerConfig::default())
+}
+
+/// Sin breaker: para probar los topes propios del issue (el breaker cortaría antes, E5-S3).
+fn manual_with(pool: PgPool, breaker: BreakerConfig) -> (Scheduler, ManualClock) {
     let clock = ManualClock::new(start());
-    let scheduler = common::scheduler(
-        pool,
-        config(Duration::from_secs(60), Duration::from_secs(10), 3),
-    )
-    .with_clock(Clock::Manual(clock.clone()));
+    let mut config = config(Duration::from_secs(60), Duration::from_secs(10), 3);
+    config.default_breaker = breaker;
+    let scheduler = common::scheduler(pool, config).with_clock(Clock::Manual(clock.clone()));
     (scheduler, clock)
 }
 
@@ -164,20 +167,47 @@ async fn run_ending_without_issue_change_counts_as_no_progress(pool: PgPool) {
     assert_eq!(run.progressed, Some(false));
     assert_eq!(no_progress(), 1);
 
-    // Corrida que lleva el issue a verificación: hubo progreso, el contador no cambia.
+    // Corrida que lleva el issue a verificación: el progreso se decide al verificar (E5-S3).
     let lease = scheduler.checkout(&worker).await.unwrap().unwrap();
     scheduler.start_run(&lease).await.unwrap();
     let finished = scheduler
         .finish(&lease, JobOutcome::Completed)
         .await
         .unwrap();
-    assert_eq!(finished.progressed, Some(true));
+    assert_eq!(
+        (finished.issue, finished.progressed),
+        (IssueState::Verifying, None)
+    );
     assert_eq!(no_progress(), 1);
+    // La verificación falla y el issue vuelve a `queued`: la corrida no avanzó.
+    assert_eq!(
+        scheduler.verification_failed(lease.issue_id).await.unwrap(),
+        IssueState::Queued
+    );
+    let run = runs::get(&mut conn, lease.run_id).await.unwrap().unwrap();
+    assert_eq!(run.progressed, Some(false));
+    assert_eq!(no_progress(), 2);
+
+    // La tercera pasa la verificación: hubo progreso, el contador no cambia.
+    scheduler.schedule_actionable().await.unwrap();
+    let lease = scheduler.checkout(&worker).await.unwrap().unwrap();
+    scheduler.start_run(&lease).await.unwrap();
+    scheduler
+        .finish(&lease, JobOutcome::Completed)
+        .await
+        .unwrap();
+    assert_eq!(
+        scheduler.verification_passed(lease.issue_id).await.unwrap(),
+        IssueState::Done
+    );
+    let run = runs::get(&mut conn, lease.run_id).await.unwrap().unwrap();
+    assert_eq!(run.progressed, Some(true));
+    assert_eq!(no_progress(), 2);
 
     // La métrica es la del registro de ak-telemetry: sale en `/metrics`.
     let scrape = scheduler.metrics().render().unwrap();
     assert!(
-        scrape.contains(&format!("runs_without_progress{{role=\"{ROLE}\"}} 1")),
+        scrape.contains(&format!("runs_without_progress{{role=\"{ROLE}\"}} 2")),
         "{scrape}"
     );
 }
@@ -279,7 +309,7 @@ async fn job_without_a_reason_in_the_data_is_an_idle_wake(pool: PgPool) {
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn self_echo_events_stop_at_the_reentry_cap(pool: PgPool) {
     let app = app_pool(&pool, 4).await;
-    let (scheduler, _clock) = manual(app.clone());
+    let (scheduler, _clock) = manual_with(app.clone(), BreakerConfig::disabled());
     let issue_id = issue_from_event(&app, tenant()).await;
     let worker = WorkerId::new("w");
 
@@ -333,7 +363,7 @@ async fn self_echo_events_stop_at_the_reentry_cap(pool: PgPool) {
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn late_self_echo_also_stops_at_the_reentry_cap(pool: PgPool) {
     let app = app_pool(&pool, 4).await;
-    let (scheduler, _clock) = manual(app.clone());
+    let (scheduler, _clock) = manual_with(app.clone(), BreakerConfig::disabled());
     let issue_id = issue_from_event(&app, tenant()).await;
     let worker = WorkerId::new("w");
 

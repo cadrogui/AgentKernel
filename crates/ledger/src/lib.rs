@@ -5,11 +5,13 @@
 //! Plano de control: no conoce modelos ni clientes de LLM. Recibe `Usage` ya medido por un
 //! driver o el gateway (invariante 3) y lo convierte en un asiento inmutable.
 
+pub mod budgets;
 mod entry;
 mod prices;
 mod repo;
 mod weighted;
 
+pub use budgets::{BudgetLevel, BudgetPeriod, BudgetScope, BudgetSpec, BudgetStatus};
 pub use entry::{EntryDraft, LedgerEntry, PricedEntry, price};
 pub use prices::{ModelPrice, PriceTable, PriceVersion};
 pub use repo::{LedgerRepository, LedgerTotals};

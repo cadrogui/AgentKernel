@@ -164,7 +164,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: el guardia del worktree solo acepta `git -C <wt> ...` en comandos simples; el hook de RTK reescribe los comandos (`rtk just dev`) y filtra su salida.
 - Regla: usar `git -C "<worktree>" <subcomando>` sin encadenar; crear archivos con Write en vez de heredocs. Para ver la salida cruda de un proceso largo, `rtk proxy <cmd>`, o validar el efecto (curl, psql) en vez de leer logs.
 - Trigger: agente en worktree aislado o salida de un comando que parece incompleta.
-- Aplicaciones: 2 (E1-S1/E2-S3: también rechaza `cd x && python3 - <<EOF`, globs en `cat`/`find` y `sed` con una variable calculada como ruta; se resolvió escribiendo el script con Write y corriéndolo con `python3 <ruta-del-scratchpad>`)
+- Aplicaciones: 3 (E1-S1/E2-S3: también rechaza `cd x && python3 - <<EOF`, globs en `cat`/`find` y `sed` con una variable calculada como ruta; se resolvió escribiendo el script con Write y corriéndolo con `python3 <ruta-del-scratchpad>`. E5-S2: un heredoc de Python largo también se rechazó como "demasiado complejo" aunque no tenía `git`; los parches largos van siempre a un archivo del scratchpad)
 
 ### L-040 · `AK_PG_PORT` solo no aísla el Postgres de los tests · 2026-10-06 · estado: ACTIVA
 - Síntoma: riesgo detectado en E0-S4, con otro agente usando el compose en 5433: cambiar solo `AK_PG_PORT` habría reutilizado el proyecto `agentkernel` (lo fija `name:` en el compose) y `just test` habría seguido apuntando a 5433, porque el `DATABASE_URL` por defecto del justfile no lee `AK_PG_PORT`.
@@ -418,4 +418,25 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: se trató "esperar la decisión X del usuario" como bloqueo global, cuando solo bloquea las historias que dependen de X.
 - Regla: en modo autónomo, nunca terminar un turno con cero agentes trabajando si hay historias desbloqueadas. Al cerrar una tanda, lanzar en el mismo turno la siguiente (historias cuyas dependencias están en main), con números de ADR, LEARNINGS y migraciones preasignados por agente. Las decisiones pendientes del usuario se listan, pero no frenan el resto.
 - Trigger: mergear la última rama en curso, o redactar un resumen "esperando al usuario".
+- Aplicaciones: 1
+
+### L-110 · El scratchpad de la sesión es compartido entre agentes · 2026-10-07 · estado: ACTIVA
+- Síntoma: al crear `scratchpad/ak.sh` (envoltorio con el Postgres propio de E5-S2), Write avisó "has been updated": el archivo ya existía, de otro agente de la misma sesión. Se pisó su contenido; si ese agente lo seguía usando, sus tests habrían ido contra la base de otro.
+- Causa raíz: todos los agentes lanzados en una sesión reciben el mismo directorio de scratchpad, y los nombres genéricos (`ak.sh`, `p1.py`) chocan.
+- Regla: cada agente trabaja en un subdirectorio propio del scratchpad con el id de su historia (`scratchpad/e5s2/`). Antes de escribir en la raíz del scratchpad, listar; si un Write dice "updated" sobre un archivo que no creaste, borrarlo (mejor que falle a que apunte a tu base) y avisar en el reporte.
+- Trigger: crear un archivo en el scratchpad con un nombre genérico, o ver archivos ajenos al listarlo.
+- Aplicaciones: 1
+
+### L-111 · El progreso medido al cerrar el job no ve el bucle de verificaciones · 2026-10-07 · estado: ACTIVA
+- Síntoma: al diseñar el breaker `no_progress` de E5-S3, `runs.progressed` se fijaba en `finish` comparando con el estado del issue en ese momento: toda corrida que terminaba iba a `verifying` y contaba como progreso. Una corrida que la verificación devolvía a `queued` (el giro típico del agente) nunca sumaba a `runs_without_progress` ni podía disparar el breaker.
+- Causa raíz: se midió en el primer punto donde la corrida "termina" para la base, no donde termina su ciclo de negocio (después de verificar).
+- Regla: una métrica o tope de progreso se fija cuando el issue sale del ciclo de la corrida. Si hay un estado intermedio (`verifying`), el dato queda NULL y lo completa quien cierra el ciclo (`runs::settle_progress`), con un trigger que impide reescribirlo. Test con el camino completo: corrida → verificación fallida → `queued` cuenta como sin progreso.
+- Trigger: medir "avanzó o no" sobre una entidad con estados intermedios.
+- Aplicaciones: 1
+
+### L-112 · Un tope calculado sobre datos de la aplicación hereda la confianza en esos datos · 2026-10-07 · estado: ACTIVA
+- Síntoma: riesgo detectado al diseñar los presupuestos de E5-S2: el consumo sale del ledger por rol y período, y la aplicación inserta los asientos con `role` y `recorded_at` libres. Un asiento con otro rol o con fecha del mes pasado no contaba para el presupuesto.
+- Causa raíz: el tope (L-065) se protegió en su tabla (`budgets` solo lectura), pero no en las columnas de los datos que deciden a qué alcance y período pertenece cada consumo.
+- Regla: si un tope se calcula sobre filas que escribe la app, las columnas que definen alcance y ventana las fija la base (trigger: rol y tenant heredados de la corrida, `recorded_at = now()`). Mismo criterio para la marca de reset del breaker (`breaker_reset_at`, sin grant) y para el motivo de una pausa (no cambia mientras dura). Test conectado como la app que intenta cada atajo.
+- Trigger: un tope, presupuesto o ventana que se calcula con `sum`/`count` sobre una tabla con INSERT de la aplicación.
 - Aplicaciones: 1

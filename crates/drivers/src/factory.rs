@@ -94,7 +94,30 @@ struct RoleFile {
     /// directorio de la corrida; exit 0 es pass. El del issue manda sobre este.
     #[serde(default)]
     verify_command: Option<String>,
+    /// Umbrales del circuit breaker del rol (E5-S3). Si falta, los del scheduler.
+    #[serde(default)]
+    breaker: Option<RoleBreaker>,
     profiles: Vec<ProfileEntry>,
+}
+
+/// `[breaker]` de un rol (E5-S3, ADR-0022). Cada campo que falta usa el valor por defecto
+/// del scheduler; `0` desactiva ese disparador. Este crate solo lo lee: el breaker vive en
+/// `ak-scheduler` (plano de control).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleBreaker {
+    /// Corridas seguidas de un issue sin cambio de estado que lo pausan (`no_progress`).
+    pub no_progress_runs: Option<u32>,
+    /// Corridas seguidas de un issue que fallan (`consecutive_failures`).
+    pub consecutive_failures: Option<u32>,
+    /// Corridas seguidas del rol que fallan: pausan el rol.
+    pub role_consecutive_failures: Option<u32>,
+    /// Una corrida con más de `factor × p95` tokens ponderados pausa el rol (`token_spike`).
+    pub token_spike_factor: Option<u32>,
+    /// Corridas del rol para el p95 móvil.
+    pub p95_window: Option<u32>,
+    /// Mínimo de corridas previas para evaluar el pico.
+    pub p95_min_samples: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -113,6 +136,7 @@ pub struct Role {
     pub name: String,
     pub run_timeout: Option<Duration>,
     pub verify_command: Option<String>,
+    pub breaker: RoleBreaker,
     pub profiles: Vec<Profile>,
 }
 
@@ -229,6 +253,7 @@ impl ProfileFactory {
             name: file.name,
             run_timeout: file.run_timeout_secs.map(Duration::from_secs),
             verify_command,
+            breaker: file.breaker.unwrap_or_default(),
             profiles,
         })
     }

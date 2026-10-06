@@ -5,7 +5,10 @@
 use std::error::Error;
 use std::process::ExitCode;
 
-use ak_cli::{Command, create_issue, parse_args, render_text, status};
+use ak_cli::{
+    Command, budget_report, create_issue, parse_args, render_budgets, render_text, reset_breaker,
+    set_budget, status,
+};
 use ak_domain::TenantId;
 use ak_store::DbConfig;
 
@@ -29,9 +32,39 @@ async fn run() -> Result<(), Box<dyn Error>> {
         }
         _ => TenantId::INTERNAL,
     };
+    if let Command::SetBudget(request) = &command {
+        // Los límites los fija un operador humano, nunca la aplicación (E5-S2).
+        let url = std::env::var("AK_OPERATOR_DATABASE_URL")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .ok_or(
+                "akctl budget set necesita AK_OPERATOR_DATABASE_URL (rol agentkernel_operator)",
+            )?;
+        let pool = ak_store::connect(&DbConfig {
+            url,
+            max_connections: 1,
+        })
+        .await?;
+        let id = set_budget(&pool, tenant, request).await?;
+        println!("presupuesto {id} fijado por {}", request.actor);
+        pool.close().await;
+        return Ok(());
+    }
     let pool = ak_store::connect(&DbConfig::app_from_env()?).await?;
     ak_store::verify_app_privileges(&pool).await?;
     match command {
+        Command::SetBudget(_) => unreachable!("se atiende antes con la conexión de operador"),
+        Command::Budgets { json } => {
+            let budgets = budget_report(&pool, tenant).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&budgets)?);
+            } else {
+                print!("{}", render_budgets(&budgets));
+            }
+        }
+        Command::ResetBreaker { target, actor } => {
+            println!("{}", reset_breaker(&pool, tenant, &target, &actor).await?);
+        }
         Command::CreateIssue(request) => {
             let issue = create_issue(&pool, tenant, &request).await?;
             println!(
@@ -40,7 +73,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             );
         }
         Command::Status { json } => {
-            let report = status(&pool).await?;
+            let report = status(&pool, tenant).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {

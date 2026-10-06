@@ -40,7 +40,13 @@ Primer uso de un clon (requiere Docker en marcha): `just install-hooks`, luego `
 ```text
 akctl issue create --role <rol> --title <título> --body <cuerpo> [--verify-cmd <cmd>] [--max-attempts <n>]
 akctl status [--json]
+akctl budget [--json]
+akctl budget set --scope <tenant|objective:<uuid>|role:<rol>|procedure:<nombre>> --period <day|month> \
+                 --limit <tokens ponderados> --actor <humano> [--cost-limit <µUSD>] [--soft <pct>] [--hard <pct>]
+akctl breaker reset (--issue <id> | --role <rol>) --actor <humano>
 ```
+
+Presupuestos y breaker (E5-S2, E5-S3, ADR-0022): el scheduler no despacha un alcance (tenant, objetivo o rol) con el presupuesto del período agotado; el issue queda `paused` (`budget_hard`) y vuelve solo cuando el presupuesto alcanza. Avisos únicos por período: `budget.soft_threshold` (80%) y `budget.exhausted`. `akctl budget set` no usa la conexión de la aplicación (que no puede subir sus límites): exige `AK_OPERATOR_DATABASE_URL`, un usuario miembro de `agentkernel_operator` (en dev sirve la URL del dueño). El breaker pausa un issue tras 3 corridas sin progreso o 3 fallidas, y un rol ante un pico de tokens (> 3 × p95) o 5 fallos seguidos; solo un humano lo resetea (`breaker.reset` con el actor). Umbrales por rol en `[breaker]` del `roles/<rol>.toml` (`no_progress_runs`, `consecutive_failures`, `role_consecutive_failures`, `token_spike_factor`, `p95_window`, `p95_min_samples`; `0` desactiva). `akctl status` lista los roles en pausa (breaker o cuota de suscripción, persistidas).
 
 Variables del worker: `AK_CLAUDE_BIN` (obligatoria, sin default), `AK_ROLES_DIR` (obligatoria; carga `*.toml`), `AK_PRICE_VERSION` (obligatoria; `git_sha` de la tabla), `AK_PRICES_FILE` (`policies/prices.toml`), `AK_WORKSPACES_DIR` (temporal del sistema), `AK_MAX_RUNS_PER_DAY` (5), `AK_RUN_TIMEOUT_SECS` (1800, si el rol no fija `run_timeout_secs`), `AK_VERIFY_TIMEOUT_SECS` (300), `AK_LEASE_TTL_SECS` (60), `AK_LEASE_GRACE_SECS` (10), `AK_POLL_INTERVAL_MS` (1000), `AK_LEDGER_RETRIES` (5) y `AK_LEDGER_RETRY_BASE_MS` (500), `AK_AGENT_ENV` (nombres que pasan al agente además de `PATH`), `AK_WORKER_ID` (fijarlo estable: al reiniciar, el worker reconoce y cierra sus corridas huérfanas), `AK_TENANT_ID`. `AK_CLAUDE_BIN` tiene que ser una ruta absoluta y `AK_MAX_RUNS_PER_DAY` va de 0 a 1000.
 

@@ -5,7 +5,7 @@ use ak_domain::{IssueId, IssueState, Job, JobEvent, JobId, JobState, StateMachin
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Row};
 
-use crate::issues::{BlockReason, RequeueReason};
+use crate::issues::{BlockReason, PauseReason, RequeueReason};
 use crate::{StoreError, codec, issues};
 
 /// Motivo por el que existe el job (E2-S5).
@@ -126,7 +126,9 @@ pub async fn get(conn: &mut PgConnection, id: JobId) -> Result<Option<JobRecord>
 
 /// Checkout (Competing Consumers): bloquea el próximo job listo y su issue con
 /// `FOR UPDATE SKIP LOCKED`, así N workers no se esperan entre sí ni toman el mismo job.
-/// Listo = job e issue en `queued` y `not_before` cumplido.
+/// Listo = job e issue en `queued`, `not_before` cumplido, rol sin pausa (`role_is_paused`) y
+/// ningún presupuesto agotado que alcance al issue (`issue_exhausted_budget`, E5-S2): la
+/// decisión de no despachar es SQL y no abre corrida, así que no es un wake.
 pub async fn lock_next_ready(
     conn: &mut PgConnection,
     now: DateTime<Utc>,
@@ -146,6 +148,8 @@ pub async fn lock_next_ready_for_roles(
          WHERE j.state = 'queued' AND i.state = 'queued'
            AND (j.not_before IS NULL OR j.not_before <= $1)
            AND ($2::text[] IS NULL OR j.role = ANY($2))
+           AND NOT role_is_paused(j.tenant_id, j.role, $1)
+           AND issue_exhausted_budget(i.id, $1) IS NULL
          ORDER BY j.priority DESC, j.created_at, j.id
          LIMIT 1
          FOR UPDATE OF j, i SKIP LOCKED"
@@ -303,7 +307,17 @@ async fn transition(
         | JobEvent::ExpireLease
         | JobEvent::AbortBudget => None,
     };
-    issues::set_state(conn, issue_id, issue, block_reason).await?;
+    let pause_reason = match event {
+        JobEvent::AbortBudget => Some(PauseReason::BudgetHard),
+        JobEvent::Lease
+        | JobEvent::Complete
+        | JobEvent::CompleteAwaitingApproval
+        | JobEvent::Fail
+        | JobEvent::Cancel
+        | JobEvent::ExpireLease
+        | JobEvent::ExhaustLease => None,
+    };
+    issues::set_state(conn, issue_id, issue, block_reason, pause_reason).await?;
 
     Ok(JobTransition {
         job: job.state(),
