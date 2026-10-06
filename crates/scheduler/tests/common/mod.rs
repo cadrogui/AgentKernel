@@ -7,9 +7,9 @@ use ak_domain::{
     CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, IssueId, RawRef,
     RiskClass, Subject, TenantId,
 };
-use ak_scheduler::{LeaseConfig, SchedulerConfig};
+use ak_scheduler::{LeaseConfig, Metrics, Scheduler, SchedulerConfig};
 use ak_store::issues::{self, NewIssue};
-use ak_store::{APP_ROLE, PgPool, events};
+use ak_store::{PgPool, events};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
@@ -19,12 +19,15 @@ pub fn start() -> DateTime<Utc> {
     DateTime::<Utc>::from_timestamp(1_790_000_000, 0).unwrap()
 }
 
-/// Pool que opera como el rol de la aplicación: prueba que sus permisos alcanzan.
+/// Pool que inicia sesión como el usuario de la aplicación: prueba que sus permisos alcanzan.
 pub async fn app_pool(pool: &PgPool, max: u32) -> PgPool {
-    let options = pool.connect_options().as_ref().clone();
-    ak_store::connect_with(options, max, Some(APP_ROLE))
-        .await
-        .unwrap()
+    let options = ak_store::app_options_for(&pool.connect_options()).unwrap();
+    ak_store::connect_with(options, max).await.unwrap()
+}
+
+/// Scheduler con un registro de métricas propio (el de `ak-telemetry`).
+pub fn scheduler(pool: PgPool, config: SchedulerConfig) -> Scheduler {
+    Scheduler::new(pool, config, Metrics::new().unwrap())
 }
 
 pub fn config(ttl: Duration, grace: Duration, max_attempts: u32) -> SchedulerConfig {

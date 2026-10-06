@@ -5,6 +5,7 @@ use ak_domain::{IssueId, IssueState, Job, JobEvent, JobId, JobState, StateMachin
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Row};
 
+use crate::issues::RequeueReason;
 use crate::{StoreError, codec, issues};
 
 /// Motivo por el que existe el job (E2-S5).
@@ -47,6 +48,7 @@ pub struct NewJob {
     pub coalesce_key: Option<String>,
     pub trigger: JobTrigger,
     pub trigger_seq: Option<i64>,
+    pub requeue_reason: Option<RequeueReason>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +68,21 @@ pub struct JobRecord {
     /// `None` solo si el job se insertó sin pasar por este repositorio.
     pub trigger: Option<JobTrigger>,
     pub trigger_seq: Option<i64>,
+    pub requeue_reason: Option<RequeueReason>,
+    /// `issues.handled_seq` al crear el job (lo fija el insert, no quien llama).
+    pub handled_seq_before: i64,
+}
+
+impl JobRecord {
+    /// Motivo accionable medido sobre los datos (E2-S5): un evento posterior a lo que ya estaba
+    /// atendido al crear el job, o un reencolado con motivo registrado. Un lease de un job sin
+    /// ninguno de los dos es un wake ocioso.
+    pub fn has_actionable_reason(&self) -> bool {
+        self.requeue_reason.is_some()
+            || self
+                .trigger_seq
+                .is_some_and(|seq| seq > self.handled_seq_before)
+    }
 }
 
 /// Resultado de una transición del job: estado nuevo del job y del issue que lo contiene.
@@ -78,11 +95,19 @@ pub struct JobTransition {
     pub issue: IssueState,
 }
 
-pub async fn insert(conn: &mut PgConnection, job: &NewJob) -> Result<JobRecord, StoreError> {
+/// Inserta el job. Devuelve `None` si el issue ya tiene un job activo (`queued` o `leased`):
+/// el índice único `jobs_one_active_per_issue` es la barrera contra duplicados, no el llamador.
+pub async fn insert(
+    conn: &mut PgConnection,
+    job: &NewJob,
+) -> Result<Option<JobRecord>, StoreError> {
     let row = sqlx::query(&format!(
         "INSERT INTO jobs AS j (tenant_id, issue_id, role, priority, max_attempts, not_before,
-            coalesce_key, trigger, trigger_seq)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::job_trigger, $9)
+            coalesce_key, trigger, trigger_seq, requeue_reason, handled_seq_before)
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8::job_trigger, $9, $10::requeue_reason,
+            i.handled_seq
+         FROM issues i WHERE i.id = $2
+         ON CONFLICT (issue_id) WHERE state IN ('queued', 'leased') DO NOTHING
          RETURNING {COLUMNS}"
     ))
     .bind(job.tenant_id.as_uuid())
@@ -94,9 +119,10 @@ pub async fn insert(conn: &mut PgConnection, job: &NewJob) -> Result<JobRecord, 
     .bind(&job.coalesce_key)
     .bind(job.trigger.as_db())
     .bind(job.trigger_seq)
-    .fetch_one(conn)
+    .bind(job.requeue_reason.map(RequeueReason::as_db))
+    .fetch_optional(conn)
     .await?;
-    decode(&row)
+    row.as_ref().map(decode).transpose()
 }
 
 pub async fn get(conn: &mut PgConnection, id: JobId) -> Result<Option<JobRecord>, StoreError> {
@@ -278,7 +304,8 @@ async fn transition(
 // Con alias `j`: las consultas de checkout hacen join con issues.
 const COLUMNS: &str = "j.id, j.tenant_id, j.issue_id, j.role, j.state::text AS state, j.priority,
     j.lease_until, j.worker_id, j.attempts, j.max_attempts, j.not_before, j.coalesce_key,
-    j.trigger::text AS trigger, j.trigger_seq";
+    j.trigger::text AS trigger, j.trigger_seq, j.requeue_reason::text AS requeue_reason,
+    j.handled_seq_before";
 
 fn decode(row: &sqlx::postgres::PgRow) -> Result<JobRecord, StoreError> {
     let state: String = row.try_get("state")?;
@@ -298,6 +325,12 @@ fn decode(row: &sqlx::postgres::PgRow) -> Result<JobRecord, StoreError> {
         coalesce_key: row.try_get("coalesce_key")?,
         trigger: trigger.as_deref().map(JobTrigger::parse).transpose()?,
         trigger_seq: row.try_get("trigger_seq")?,
+        requeue_reason: row
+            .try_get::<Option<String>, _>("requeue_reason")?
+            .as_deref()
+            .map(RequeueReason::parse)
+            .transpose()?,
+        handled_seq_before: row.try_get("handled_seq_before")?,
     })
 }
 

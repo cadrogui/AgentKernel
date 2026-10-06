@@ -221,7 +221,7 @@ stateDiagram-v2
   waiting_approval --> queued: aprobado
   waiting_approval --> blocked: rechazado o timeout
   verifying --> done: verificadores ok
-  verifying --> queued: falla recuperable
+  verifying --> queued: falla recuperable o eventos nuevos durante la corrida
   verifying --> failed: intentos agotados
   queued --> paused: breaker o presupuesto
   paused --> queued: reset
@@ -264,11 +264,11 @@ Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fas
 
 | Tabla | Campos clave |
 |---|---|
-| `events` | id, tenant_id, seq (global, sin huecos: lo asigna `append_event()` bajo el lock de `event_seq`), source, kind, dedupe_key (único por tenant), subject jsonb, payload jsonb, raw_ref, correlation_id, occurred_at, received_at. Append-only: el rol `agentkernel_app` no tiene UPDATE, DELETE ni TRUNCATE, y un trigger lo impide también al dueño |
-| `issues` | id, tenant_id, objective_id, title, body, state, priority, risk_class, fingerprint, role, attempts, created_from_event, correlation_id, last_event_seq, handled_seq (E2-S5: hay evento nuevo si `last_event_seq > handled_seq`) |
+| `events` | id, tenant_id, seq (global, sin huecos: lo asigna `append_event()` bajo el lock de `event_seq`), source, kind, dedupe_key (único por tenant), subject jsonb, payload jsonb, raw_ref, correlation_id, occurred_at, received_at. Append-only: la aplicación entra como el usuario LOGIN `agentkernel_app`, sin INSERT, UPDATE, DELETE ni TRUNCATE sobre `events` ni UPDATE sobre `event_seq`; escribe solo con `append_event()` (SECURITY DEFINER, `search_path` fijo). Un trigger impide UPDATE/DELETE/TRUNCATE también al dueño |
+| `issues` | id, tenant_id, objective_id, title, body, state, priority, risk_class, fingerprint, role, attempts, created_from_event, correlation_id, last_event_seq, handled_seq (E2-S5: hay evento nuevo si `last_event_seq > handled_seq`), requeue_reason (motivo de la última vuelta a `queued`; se consume al crear el job) |
 | `objectives` | id, tenant_id, title, description, owner_role, status, deadline |
 | `key_results` | id, objective_id, metric, target, current, source (verifier / prometheus / forge), updated_at |
-| `jobs` | id, tenant_id, issue_id, role, state, priority, lease_until, worker_id, attempts, max_attempts, not_before, coalesce_key, trigger (`event` \| `requeued`), trigger_seq. A lo sumo un job `leased` por issue (índice único parcial) |
+| `jobs` | id, tenant_id, issue_id, role, state, priority, lease_until, worker_id, attempts, max_attempts, not_before, coalesce_key, trigger (`event` \| `requeued`), trigger_seq, requeue_reason, handled_seq_before. A lo sumo un job activo (`queued` o `leased`) por issue (índice único parcial) |
 | `runs` | id, tenant_id, job_id, issue_id, role, worker_id, profile (harness, provider, model), state, session_ref, l0_hash, handoff jsonb, trace_ref, issue_state_at_start, progressed, started_at, ended_at, outcome |
 | `ledger_entries` | id, tenant_id, run_id, role, profile, provider, model, input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens, weighted_tokens, cost_micros, price_version, recorded_at |
 | `budgets` | scope_kind (tenant/objective/role/procedure), scope_id, period, limit_weighted, limit_cost_micros, soft_pct, hard_pct |
@@ -280,7 +280,7 @@ Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fas
 | `wm_nodes`, `wm_edges` | grafo tipado, reconstruible desde `events` |
 | `outbox` | id, event_id, published_at |
 
-`issue_is_actionable(issues)` es la función SQL de E2-S5 (ADR-0003): sin job activo y, o bien `open` con evento nuevo, o bien `queued`. El scheduler solo crea jobs a través de ella.
+`issue_is_actionable(issues)` es la función SQL de E2-S5 (ADR-0003): sin job activo y con evento nuevo (`open` o `queued`) o con `requeue_reason` (`queued`). El scheduler crea jobs a partir de ella.
 
 ## 8. Contratos
 

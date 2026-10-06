@@ -5,25 +5,21 @@
 //! La vivacidad es del worker (lease + heartbeat), nunca del modelo.
 
 mod clock;
-mod metrics;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 use ak_domain::{
-    CanonicalEvent, DedupeKey, EventId, EventKind, EventSource, IssueId, IssueState, JobEvent,
-    JobId, JobState, RawRef, RunEvent, RunId, Subject, TenantId,
+    CanonicalEvent, DedupeKey, EventId, EventKind, EventSource, IssueEvent, IssueId, IssueState,
+    JobEvent, JobId, JobState, RawRef, RunEvent, RunId, Subject, TenantId,
 };
 use ak_store::jobs::{JobRecord, JobTrigger, NewJob};
 use ak_store::runs::{NewRun, RunEnd, RunOutcome};
 use ak_store::{PgConnection, PgPool, StoreError, events, issues, jobs, runs};
 use chrono::{DateTime, TimeDelta, Utc};
 
+pub use ak_telemetry::Metrics;
 pub use clock::{Clock, ManualClock};
-pub use metrics::{Metrics, MetricsSnapshot};
-
-/// Clave del advisory lock que serializa `schedule_actionable` entre procesos.
-const SCHEDULE_LOCK_KEY: i64 = 0x616b_5f73_6368_6564;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SchedulerError {
@@ -80,6 +76,10 @@ pub struct SchedulerConfig {
     /// Leases vencidos tolerados por job, por rol; el resto usa `default_max_attempts`.
     pub max_attempts_by_role: BTreeMap<String, u32>,
     pub default_max_attempts: u32,
+    /// Corridas verificadas fallidas toleradas por issue (`issues.attempts`), por rol; al
+    /// llegar al tope el issue pasa a `failed`.
+    pub max_issue_attempts_by_role: BTreeMap<String, u32>,
+    pub default_max_issue_attempts: u32,
     /// Tope de issues o jobs por pasada de `schedule_actionable` y `reap_expired`.
     pub batch_size: i64,
 }
@@ -90,6 +90,8 @@ impl SchedulerConfig {
             lease,
             max_attempts_by_role: BTreeMap::new(),
             default_max_attempts: 3,
+            max_issue_attempts_by_role: BTreeMap::new(),
+            default_max_issue_attempts: 3,
             batch_size: 100,
         }
     }
@@ -99,6 +101,13 @@ impl SchedulerConfig {
             .get(role)
             .copied()
             .unwrap_or(self.default_max_attempts)
+    }
+
+    pub fn max_issue_attempts(&self, role: &str) -> u32 {
+        self.max_issue_attempts_by_role
+            .get(role)
+            .copied()
+            .unwrap_or(self.default_max_issue_attempts)
     }
 }
 
@@ -183,16 +192,18 @@ pub struct Scheduler {
     pool: PgPool,
     config: SchedulerConfig,
     clock: Clock,
-    metrics: std::sync::Arc<Metrics>,
+    metrics: Metrics,
 }
 
 impl Scheduler {
-    pub fn new(pool: PgPool, config: SchedulerConfig) -> Self {
+    /// `metrics` es el registro de `ak-telemetry` que expone `/metrics`; el scheduler
+    /// incrementa `wakes_idle_total` y `runs_without_progress{role}`.
+    pub fn new(pool: PgPool, config: SchedulerConfig, metrics: Metrics) -> Self {
         Self {
             pool,
             config,
             clock: Clock::Database,
-            metrics: std::sync::Arc::default(),
+            metrics,
         }
     }
 
@@ -215,59 +226,97 @@ impl Scheduler {
         Ok(issues::is_actionable(&mut conn, issue_id).await?)
     }
 
-    /// Crea un job por cada issue accionable (E2-S5). Es el único camino que despierta trabajo:
-    /// sin evento nuevo ni vuelta a la cola, no hay job. Un solo scheduler a la vez (advisory
-    /// lock); si otro está en curso, devuelve vacío.
+    /// Crea un job por cada issue accionable (E2-S5) y registra su motivo. Varios schedulers
+    /// pueden correr a la vez: el índice `jobs_one_active_per_issue` descarta duplicados.
     pub async fn schedule_actionable(&self) -> Result<Vec<JobId>, SchedulerError> {
         let mut tx = self.pool.begin().await?;
-        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-            .bind(SCHEDULE_LOCK_KEY)
-            .fetch_one(&mut *tx)
-            .await?;
-        if !locked {
-            return Ok(Vec::new());
-        }
         let mut created = Vec::new();
         for issue in issues::lock_actionable(&mut tx, self.config.batch_size).await? {
-            let (trigger, trigger_seq) = match issue.state {
-                IssueState::Open => {
-                    issues::apply(&mut tx, issue.id, ak_domain::IssueEvent::MarkActionable).await?;
-                    (JobTrigger::Event, Some(issue.last_event_seq))
-                }
-                IssueState::Queued => (JobTrigger::Requeued, None),
-                IssueState::Leased
-                | IssueState::Verifying
-                | IssueState::WaitingApproval
-                | IssueState::Blocked
-                | IssueState::Paused
-                | IssueState::Done
-                | IssueState::Failed => {
+            let new_event = issue.last_event_seq > issue.handled_seq;
+            let trigger = match (issue.state, issue.requeue_reason) {
+                (IssueState::Open, _) | (IssueState::Queued, None) => JobTrigger::Event,
+                (IssueState::Queued, Some(_)) => JobTrigger::Requeued,
+                (
+                    IssueState::Leased
+                    | IssueState::Verifying
+                    | IssueState::WaitingApproval
+                    | IssueState::Blocked
+                    | IssueState::Paused
+                    | IssueState::Done
+                    | IssueState::Failed,
+                    _,
+                ) => {
                     return Err(SchedulerError::NotSchedulable {
                         issue_id: issue.id,
                         state: issue.state,
                     });
                 }
             };
-            issues::mark_handled(&mut tx, issue.id, issue.last_event_seq).await?;
-            let job = jobs::insert(
+            let inserted = jobs::insert(
                 &mut tx,
                 &NewJob {
                     tenant_id: issue.tenant_id,
                     issue_id: issue.id,
                     max_attempts: self.config.max_attempts(&issue.role),
-                    role: issue.role,
+                    role: issue.role.clone(),
                     priority: issue.priority,
                     not_before: None,
                     coalesce_key: None,
                     trigger,
-                    trigger_seq,
+                    trigger_seq: new_event.then_some(issue.last_event_seq),
+                    requeue_reason: issue.requeue_reason,
                 },
             )
             .await?;
+            let Some(job) = inserted else {
+                continue;
+            };
+            issues::consume_triggers(&mut tx, issue.id, issue.last_event_seq).await?;
+            if issue.state == IssueState::Open {
+                issues::apply(&mut tx, issue.id, IssueEvent::MarkActionable).await?;
+            }
             created.push(job.id);
         }
         tx.commit().await?;
         Ok(created)
+    }
+
+    /// Los verificadores aprobaron la corrida. Si llegaron eventos durante ella, el issue no se
+    /// cierra: vuelve a `queued` para atenderlos (`PendingEvents`).
+    pub async fn verification_passed(
+        &self,
+        issue_id: IssueId,
+    ) -> Result<IssueState, SchedulerError> {
+        let mut tx = self.pool.begin().await?;
+        let issue = issues::get_for_update(&mut tx, issue_id).await?;
+        let event = if issue.last_event_seq > issue.handled_seq {
+            IssueEvent::PendingEvents
+        } else {
+            IssueEvent::VerificationPassed
+        };
+        let state = issues::apply(&mut tx, issue_id, event).await?;
+        tx.commit().await?;
+        Ok(state)
+    }
+
+    /// Los verificadores rechazaron la corrida: cuenta un intento del issue. Con intentos
+    /// disponibles vuelve a `queued` (motivo `recoverable_failure`); al llegar al tope del rol,
+    /// `failed`. Así un bucle verifying → queued sin eventos nuevos tiene fin.
+    pub async fn verification_failed(
+        &self,
+        issue_id: IssueId,
+    ) -> Result<IssueState, SchedulerError> {
+        let mut tx = self.pool.begin().await?;
+        let issue = issues::get_for_update(&mut tx, issue_id).await?;
+        let used = u32::try_from(issue.attempts).unwrap_or(u32::MAX);
+        let event = if used.saturating_add(1) >= self.config.max_issue_attempts(&issue.role) {
+            IssueEvent::AttemptsExhausted
+        } else {
+            IssueEvent::RecoverableFailure
+        };
+        let state = issues::apply(&mut tx, issue_id, event).await?;
+        tx.commit().await?;
+        Ok(state)
     }
 
     /// Toma el próximo job listo, lo arrienda a `worker` por `ttl` y abre su corrida.
@@ -293,7 +342,9 @@ impl Scheduler {
         )
         .await?;
         tx.commit().await?;
-        self.metrics.record_wake(job.trigger.is_none());
+        if !job.has_actionable_reason() {
+            self.metrics.wakes_idle_total.inc();
+        }
         Ok(Some(Lease {
             job_id: job.id,
             issue_id: job.issue_id,
@@ -441,7 +492,10 @@ impl Scheduler {
 
     fn record_end(&self, role: &str, progressed: Option<bool>) {
         if progressed == Some(false) {
-            self.metrics.record_run_without_progress(role);
+            self.metrics
+                .runs_without_progress
+                .with_label_values(&[role])
+                .inc();
         }
     }
 

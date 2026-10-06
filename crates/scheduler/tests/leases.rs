@@ -14,15 +14,15 @@ use ak_scheduler::{
 };
 use ak_store::runs::RunOutcome;
 use ak_store::{PgPool, events, issues, jobs, runs};
-use common::{app_pool, config, issue_from_event, start, tenant};
+use common::{app_pool, config, issue_from_event, scheduler, start, tenant};
 
 const TTL: Duration = Duration::from_secs(60);
 const GRACE: Duration = Duration::from_secs(10);
 
 fn manual_scheduler(pool: PgPool, max_attempts: u32) -> (Scheduler, ManualClock) {
     let clock = ManualClock::new(start());
-    let scheduler = Scheduler::new(pool, config(TTL, GRACE, max_attempts))
-        .with_clock(Clock::Manual(clock.clone()));
+    let scheduler =
+        scheduler(pool, config(TTL, GRACE, max_attempts)).with_clock(Clock::Manual(clock.clone()));
     (scheduler, clock)
 }
 
@@ -36,7 +36,7 @@ async fn twenty_workers_execute_each_of_a_thousand_jobs_exactly_once(pool: PgPoo
     let app = app_pool(&pool, WORKERS as u32 + 2).await;
     let mut cfg = config(TTL, GRACE, 3);
     cfg.batch_size = JOBS as i64;
-    let scheduler = Scheduler::new(app.clone(), cfg);
+    let scheduler = scheduler(app.clone(), cfg);
 
     let tenant = tenant();
     for _ in 0..JOBS {
@@ -103,9 +103,7 @@ async fn twenty_workers_execute_each_of_a_thousand_jobs_exactly_once(pool: PgPoo
             .unwrap();
     assert_eq!(verifying, JOBS as i64);
 
-    let metrics = scheduler.metrics().snapshot();
-    assert_eq!(metrics.wakes_total, JOBS as u64);
-    assert_eq!(metrics.wakes_idle_total, 0);
+    assert_eq!(scheduler.metrics().wakes_idle_total.get(), 0);
 }
 
 /// Un worker muere con el lease activo: pasado `ttl + grace`, el job vuelve a `queued` con

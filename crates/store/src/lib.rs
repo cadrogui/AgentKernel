@@ -21,8 +21,11 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 pub use sqlx::{PgConnection, PgPool};
 
-/// Rol de la aplicación creado por migración: sin UPDATE, DELETE ni TRUNCATE sobre `events`.
-pub const APP_ROLE: &str = "agentkernel_app";
+/// Usuario LOGIN de la aplicación: sin UPDATE, DELETE, TRUNCATE ni INSERT directo sobre
+/// `events`; escribe el log solo con `append_event` (SECURITY DEFINER). Las migraciones corren
+/// con el dueño (`DATABASE_URL`); la aplicación, con su propia URL (`AK_APP_DATABASE_URL`).
+pub const APP_USER: &str = "agentkernel_app";
+const DEV_APP_PASSWORD: &str = "agentkernel_app";
 
 pub static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
 
@@ -56,6 +59,8 @@ pub enum StoreError {
     JobTransition(#[from] InvalidTransition<JobState, JobEvent>),
     #[error(transparent)]
     RunTransition(#[from] InvalidTransition<RunState, RunEvent>),
+    #[error("la aplicación se conectó como {0:?}, que puede actuar como dueño de las tablas")]
+    PrivilegedAppUser(String),
 }
 
 // Sin `Debug` a propósito: la URL lleva la contraseña y no puede terminar en logs (invariante 5).
@@ -63,22 +68,28 @@ pub enum StoreError {
 pub struct DbConfig {
     pub url: String,
     pub max_connections: u32,
-    /// Rol con el que opera cada conexión (`SET ROLE`). Las migraciones necesitan al dueño, así
-    /// que `ak-server migrate` no lo usa.
-    pub role: Option<String>,
 }
 
 impl DbConfig {
-    /// Lee `DATABASE_URL` (obligatoria), `DATABASE_MAX_CONNECTIONS` (por defecto 10) y
-    /// `DATABASE_ROLE` (opcional; en producción, [`APP_ROLE`]).
-    pub fn from_env() -> Result<Self, StoreError> {
-        Self::from_lookup(|name| std::env::var(name).ok())
+    /// Conexión del dueño, para migrar: `DATABASE_URL` (obligatoria) y
+    /// `DATABASE_MAX_CONNECTIONS` (por defecto 10).
+    pub fn owner_from_env() -> Result<Self, StoreError> {
+        Self::from_lookup("DATABASE_URL", |name| std::env::var(name).ok())
     }
 
-    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, StoreError> {
-        let url = lookup("DATABASE_URL")
+    /// Conexión de la aplicación (server, worker): `AK_APP_DATABASE_URL` (obligatoria) y
+    /// `DATABASE_MAX_CONNECTIONS`. Al conectar, verificar con [`verify_app_privileges`].
+    pub fn app_from_env() -> Result<Self, StoreError> {
+        Self::from_lookup("AK_APP_DATABASE_URL", |name| std::env::var(name).ok())
+    }
+
+    fn from_lookup(
+        url_var: &'static str,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, StoreError> {
+        let url = lookup(url_var)
             .filter(|v| !v.is_empty())
-            .ok_or(StoreError::MissingEnv("DATABASE_URL"))?;
+            .ok_or(StoreError::MissingEnv(url_var))?;
         let max_connections = match lookup("DATABASE_MAX_CONNECTIONS") {
             None => DEFAULT_MAX_CONNECTIONS,
             Some(value) => match value.parse::<u32>() {
@@ -91,62 +102,59 @@ impl DbConfig {
                 }
             },
         };
-        let role = match lookup("DATABASE_ROLE").filter(|v| !v.is_empty()) {
-            None => None,
-            Some(value) if is_plain_identifier(&value) => Some(value),
-            Some(value) => {
-                return Err(StoreError::InvalidEnv {
-                    name: "DATABASE_ROLE",
-                    value,
-                });
-            }
-        };
         Ok(Self {
             url,
             max_connections,
-            role,
         })
     }
 }
 
 pub async fn connect(config: &DbConfig) -> Result<PgPool, StoreError> {
     let options: PgConnectOptions = config.url.parse()?;
-    connect_with(options, config.max_connections, config.role.as_deref()).await
+    connect_with(options, config.max_connections).await
 }
 
-/// Pool sobre `options`; con `role`, cada conexión nueva hace `SET ROLE` antes de usarse.
 pub async fn connect_with(
     options: PgConnectOptions,
     max_connections: u32,
-    role: Option<&str>,
 ) -> Result<PgPool, StoreError> {
-    let mut pool = PgPoolOptions::new()
+    Ok(PgPoolOptions::new()
         .max_connections(max_connections)
-        .acquire_timeout(ACQUIRE_TIMEOUT);
-    if let Some(role) = role {
-        if !is_plain_identifier(role) {
-            return Err(StoreError::Invalid(
-                "el rol de base de datos no es un identificador simple",
-            ));
-        }
-        // Validado arriba (solo [a-z0-9_]), así que interpolarlo no abre inyección.
-        let statement = format!("SET ROLE \"{role}\"");
-        pool = pool.after_connect(move |conn, _| {
-            let statement = statement.clone();
-            Box::pin(async move {
-                sqlx::query(&statement).execute(conn).await?;
-                Ok(())
-            })
-        });
-    }
-    Ok(pool.connect_with(options).await?)
+        .acquire_timeout(ACQUIRE_TIMEOUT)
+        .connect_with(options)
+        .await?)
 }
 
-fn is_plain_identifier(value: &str) -> bool {
-    let mut chars = value.chars();
-    value.len() <= 63
-        && matches!(chars.next(), Some('a'..='z' | '_'))
-        && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_'))
+/// Opciones para entrar como la aplicación a la misma base que `owner` (tests: cada
+/// `#[sqlx::test]` crea su base con el dueño). Servidor y credenciales salen de
+/// `AK_APP_DATABASE_URL` si está definida; si no, [`APP_USER`] con la contraseña de desarrollo
+/// sobre el servidor de `owner`.
+pub fn app_options_for(owner: &PgConnectOptions) -> Result<PgConnectOptions, StoreError> {
+    let app = match std::env::var("AK_APP_DATABASE_URL") {
+        Ok(url) if !url.is_empty() => url.parse::<PgConnectOptions>()?,
+        _ => owner.clone().username(APP_USER).password(DEV_APP_PASSWORD),
+    };
+    Ok(match owner.get_database() {
+        Some(database) => app.database(database),
+        None => app,
+    })
+}
+
+/// La aplicación no debe poder actuar como dueño de las tablas: falla si el usuario conectado es
+/// superusuario o puede asumir el rol dueño de `events` (el `SET ROLE` no es una frontera).
+pub async fn verify_app_privileges(pool: &PgPool) -> Result<(), StoreError> {
+    let (user, privileged): (String, bool) = sqlx::query_as(
+        "SELECT current_user::text,
+                r.rolsuper OR pg_has_role(current_user, c.relowner, 'USAGE')
+         FROM pg_roles r, pg_class c
+         WHERE r.rolname = current_user AND c.oid = 'public.events'::regclass",
+    )
+    .fetch_one(pool)
+    .await?;
+    if privileged {
+        return Err(StoreError::PrivilegedAppUser(user));
+    }
+    Ok(())
 }
 
 /// Aplica las migraciones pendientes y devuelve cuántas aplicó (0 si la base ya estaba al día).
@@ -188,30 +196,24 @@ mod tests {
     }
 
     #[test]
-    fn config_requires_database_url() {
-        let err = DbConfig::from_lookup(lookup(&[])).err().unwrap();
+    fn config_requires_its_url_variable() {
+        let err = DbConfig::from_lookup("DATABASE_URL", lookup(&[]))
+            .err()
+            .unwrap();
         assert!(matches!(err, StoreError::MissingEnv("DATABASE_URL")));
+        let owner_only = [("DATABASE_URL", "postgres://owner")];
+        let err = DbConfig::from_lookup("AK_APP_DATABASE_URL", lookup(&owner_only))
+            .err()
+            .unwrap();
+        assert!(matches!(err, StoreError::MissingEnv("AK_APP_DATABASE_URL")));
     }
 
     #[test]
     fn config_defaults_max_connections() {
-        let config = DbConfig::from_lookup(lookup(&[("DATABASE_URL", "postgres://x")])).unwrap();
+        let config =
+            DbConfig::from_lookup("DATABASE_URL", lookup(&[("DATABASE_URL", "postgres://x")]))
+                .unwrap();
         assert_eq!(config.max_connections, DEFAULT_MAX_CONNECTIONS);
-    }
-
-    #[test]
-    fn config_reads_role_and_rejects_unsafe_names() {
-        let ok = [
-            ("DATABASE_URL", "postgres://x"),
-            ("DATABASE_ROLE", APP_ROLE),
-        ];
-        let config = DbConfig::from_lookup(lookup(&ok)).unwrap();
-        assert_eq!(config.role.as_deref(), Some(APP_ROLE));
-        for bad in ["App", "x; DROP TABLE events", "a\"b", "1abc"] {
-            let vars = [("DATABASE_URL", "postgres://x"), ("DATABASE_ROLE", bad)];
-            let err = DbConfig::from_lookup(lookup(&vars)).err().unwrap();
-            assert!(matches!(err, StoreError::InvalidEnv { .. }), "{bad}");
-        }
     }
 
     #[test]
@@ -221,7 +223,9 @@ mod tests {
                 ("DATABASE_URL", "postgres://x"),
                 ("DATABASE_MAX_CONNECTIONS", bad),
             ];
-            let err = DbConfig::from_lookup(lookup(&vars)).err().unwrap();
+            let err = DbConfig::from_lookup("DATABASE_URL", lookup(&vars))
+                .err()
+                .unwrap();
             assert!(matches!(err, StoreError::InvalidEnv { .. }), "{bad}");
         }
     }

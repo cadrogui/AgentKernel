@@ -34,12 +34,15 @@ async fn run() -> Result<(), Box<dyn Error>> {
     }
     let _telemetry = ak_telemetry::init("ak-server")?;
 
-    let pool = ak_store::connect(&DbConfig::from_env()?).await?;
     if command.as_deref() == Some("migrate") {
-        let applied = ak_store::migrate(&pool).await?;
+        // Migrar exige al dueño de las tablas; servir, al usuario de la aplicación.
+        let owner = ak_store::connect(&DbConfig::owner_from_env()?).await?;
+        let applied = ak_store::migrate(&owner).await?;
         println!("ak-server migrate: {applied} migración(es) aplicada(s)");
         return Ok(());
     }
+    let pool = ak_store::connect(&DbConfig::app_from_env()?).await?;
+    ak_store::verify_app_privileges(&pool).await?;
 
     let addr = std::env::var("AK_HTTP_ADDR").unwrap_or_else(|_| DEFAULT_HTTP_ADDR.to_string());
     let listener = tokio::net::TcpListener::bind(&addr)

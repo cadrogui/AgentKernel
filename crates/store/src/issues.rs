@@ -8,6 +8,83 @@ use uuid::Uuid;
 
 use crate::{StoreError, codec};
 
+/// Por qué un issue volvió a `queued` sin evento nuevo (E2-S5). Se registra en la transición y
+/// se consume al crear el job; sin motivo ni evento nuevo, un issue `queued` no despierta a nadie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequeueReason {
+    ApprovalGranted,
+    RecoverableFailure,
+    Reset,
+    Reopen,
+}
+
+impl RequeueReason {
+    pub(crate) const fn as_db(self) -> &'static str {
+        match self {
+            Self::ApprovalGranted => "approval_granted",
+            Self::RecoverableFailure => "recoverable_failure",
+            Self::Reset => "reset",
+            Self::Reopen => "reopen",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Result<Self, StoreError> {
+        Ok(match value {
+            "approval_granted" => Self::ApprovalGranted,
+            "recoverable_failure" => Self::RecoverableFailure,
+            "reset" => Self::Reset,
+            "reopen" => Self::Reopen,
+            _ => {
+                return Err(StoreError::Corrupt {
+                    column: "requeue_reason",
+                    value: value.to_string(),
+                });
+            }
+        })
+    }
+
+    /// Motivo que deja el evento al entrar a `queued`, si deja alguno.
+    const fn from_event(event: IssueEvent) -> Option<Self> {
+        match event {
+            IssueEvent::ApprovalGranted => Some(Self::ApprovalGranted),
+            IssueEvent::RecoverableFailure => Some(Self::RecoverableFailure),
+            IssueEvent::Reset => Some(Self::Reset),
+            IssueEvent::Reopen => Some(Self::Reopen),
+            IssueEvent::MarkActionable
+            | IssueEvent::Lease
+            | IssueEvent::RunFinished
+            | IssueEvent::ReleaseLease
+            | IssueEvent::RequestApproval
+            | IssueEvent::ApprovalDenied
+            | IssueEvent::VerificationPassed
+            | IssueEvent::AttemptsExhausted
+            | IssueEvent::PendingEvents
+            | IssueEvent::Pause
+            | IssueEvent::Block => None,
+        }
+    }
+
+    /// Cuenta como corrida verificada (`issues.attempts + 1`, ADR-0014).
+    const fn counts_attempt(event: IssueEvent) -> bool {
+        match event {
+            IssueEvent::RecoverableFailure | IssueEvent::AttemptsExhausted => true,
+            IssueEvent::MarkActionable
+            | IssueEvent::Lease
+            | IssueEvent::RunFinished
+            | IssueEvent::ReleaseLease
+            | IssueEvent::RequestApproval
+            | IssueEvent::ApprovalGranted
+            | IssueEvent::ApprovalDenied
+            | IssueEvent::VerificationPassed
+            | IssueEvent::PendingEvents
+            | IssueEvent::Pause
+            | IssueEvent::Reset
+            | IssueEvent::Reopen
+            | IssueEvent::Block => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewIssue {
     pub tenant_id: TenantId,
@@ -42,6 +119,7 @@ pub struct IssueRecord {
     pub last_event_seq: i64,
     /// `seq` del último evento que ya generó un job.
     pub handled_seq: i64,
+    pub requeue_reason: Option<RequeueReason>,
 }
 
 pub async fn create(conn: &mut PgConnection, issue: &NewIssue) -> Result<IssueRecord, StoreError> {
@@ -75,8 +153,27 @@ pub async fn get(conn: &mut PgConnection, id: IssueId) -> Result<Option<IssueRec
     row.as_ref().map(decode).transpose()
 }
 
+/// El issue con su fila bloqueada hasta el fin de la transacción.
+pub async fn get_for_update(
+    conn: &mut PgConnection,
+    id: IssueId,
+) -> Result<IssueRecord, StoreError> {
+    let row = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM issues WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(id.as_uuid())
+    .fetch_optional(conn)
+    .await?
+    .ok_or(StoreError::NotFound {
+        entity: "issue",
+        id: id.as_uuid(),
+    })?;
+    decode(&row)
+}
+
 /// Aplica un evento del issue: bloquea la fila, valida con el dominio y persiste. Si la
-/// transición es inválida devuelve el error del dominio y la fila no cambia.
+/// transición es inválida devuelve el error del dominio y la fila no cambia. Registra el motivo
+/// de reencolado y cuenta las corridas verificadas fallidas en `attempts`.
 pub async fn apply(
     conn: &mut PgConnection,
     id: IssueId,
@@ -92,7 +189,18 @@ pub async fn apply(
                 id: id.as_uuid(),
             })?;
     let next = codec::parse_issue_state(&current)?.apply(event)?;
-    set_state(conn, id, next).await?;
+    sqlx::query(
+        "UPDATE issues SET state = $2::issue_state,
+            requeue_reason = COALESCE($3::requeue_reason, requeue_reason),
+            attempts = attempts + $4, updated_at = now()
+         WHERE id = $1",
+    )
+    .bind(id.as_uuid())
+    .bind(codec::issue_state(next))
+    .bind(RequeueReason::from_event(event).map(RequeueReason::as_db))
+    .bind(i32::from(RequeueReason::counts_attempt(event)))
+    .execute(conn)
+    .await?;
     Ok(next)
 }
 
@@ -150,17 +258,21 @@ pub async fn attach_event(
     Ok(())
 }
 
-/// Marca como atendidos los eventos hasta `seq` (el scheduler creó el job que los cubre).
-pub async fn mark_handled(
+/// El scheduler creó el job que cubre los eventos hasta `seq` y el motivo de reencolado:
+/// ambos quedan consumidos.
+pub async fn consume_triggers(
     conn: &mut PgConnection,
     id: IssueId,
     seq: i64,
 ) -> Result<(), StoreError> {
-    sqlx::query("UPDATE issues SET handled_seq = GREATEST(handled_seq, $2) WHERE id = $1")
-        .bind(id.as_uuid())
-        .bind(seq)
-        .execute(conn)
-        .await?;
+    sqlx::query(
+        "UPDATE issues SET handled_seq = GREATEST(handled_seq, $2), requeue_reason = NULL
+         WHERE id = $1",
+    )
+    .bind(id.as_uuid())
+    .bind(seq)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
@@ -179,7 +291,7 @@ pub(crate) async fn set_state(
 
 const COLUMNS: &str = "id, tenant_id, objective_id, title, body, state::text AS state, priority,
     risk_class::text AS risk_class, fingerprint, role, attempts, created_from_event,
-    correlation_id, last_event_seq, handled_seq";
+    correlation_id, last_event_seq, handled_seq, requeue_reason::text AS requeue_reason";
 
 fn decode(row: &sqlx::postgres::PgRow) -> Result<IssueRecord, StoreError> {
     let state: String = row.try_get("state")?;
@@ -202,5 +314,10 @@ fn decode(row: &sqlx::postgres::PgRow) -> Result<IssueRecord, StoreError> {
         correlation_id: CorrelationId::from_uuid(row.try_get("correlation_id")?),
         last_event_seq: row.try_get("last_event_seq")?,
         handled_seq: row.try_get("handled_seq")?,
+        requeue_reason: row
+            .try_get::<Option<String>, _>("requeue_reason")?
+            .as_deref()
+            .map(RequeueReason::parse)
+            .transpose()?,
     })
 }

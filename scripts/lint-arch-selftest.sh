@@ -37,19 +37,20 @@ printf '// relleno\npub const URL: &str = "https://api.anthropic.com/v1/messages
 expect_fail "string en fuente" "domain:crates/domain/src/injected\\.rs:2: contiene 'api\\.anthropic\\.com'"
 
 fresh_copy
-printf '\n[dependencies]\nak-drivers = { path = "../drivers" }\n' >> "$TMP/ws/crates/ledger/Cargo.toml"
+# Tablas con punto (`[dependencies.<crate>]`): válidas aunque el crate ya tenga `[dependencies]`.
+printf '\n[dependencies.ak-drivers]\npath = "../drivers"\n' >> "$TMP/ws/crates/ledger/Cargo.toml"
 expect_fail "dependencia directa" "ledger:crates/ledger/Cargo.toml:[0-9]+: depende de 'ak-drivers'"
 
 fresh_copy
-printf '\n[dependencies]\nak-gateway = { path = "../gateway" }\n' >> "$TMP/ws/crates/worldmodel/Cargo.toml"
-printf '\n[dependencies]\nak-worldmodel = { path = "../worldmodel" }\n' >> "$TMP/ws/crates/scheduler/Cargo.toml"
+printf '\n[dependencies.ak-gateway]\npath = "../gateway"\n' >> "$TMP/ws/crates/worldmodel/Cargo.toml"
+printf '\n[dependencies.ak-worldmodel]\npath = "../worldmodel"\n' >> "$TMP/ws/crates/scheduler/Cargo.toml"
 expect_fail "dependencia transitiva" "scheduler:crates/scheduler/Cargo.toml: depende transitivamente de 'ak-gateway'"
 
 fresh_copy
 mkdir -p "$TMP/ws/crates/fake-openai/src"
 printf '[package]\nname = "async-openai"\nversion = "0.0.0"\nedition = "2024"\n' > "$TMP/ws/crates/fake-openai/Cargo.toml"
 touch "$TMP/ws/crates/fake-openai/src/lib.rs"
-printf '\n[dependencies]\nllm = { package = "async-openai", path = "../fake-openai" }\n' >> "$TMP/ws/crates/policy/Cargo.toml"
+printf '\n[dependencies.llm]\npackage = "async-openai"\npath = "../fake-openai"\n' >> "$TMP/ws/crates/policy/Cargo.toml"
 expect_fail "crate externo de LLM renombrado" "policy:crates/policy/Cargo.toml:[0-9]+: depende de 'async-openai'"
 
 echo "lint-arch selftest: OK"

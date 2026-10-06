@@ -6,7 +6,7 @@ use ak_domain::{
     TenantId,
 };
 use ak_store::events::{self, AppendOutcome};
-use ak_store::{APP_ROLE, PgPool};
+use ak_store::{APP_USER, PgPool, StoreError};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
@@ -33,11 +33,16 @@ fn tenant() -> TenantId {
     TenantId::from_uuid(Uuid::new_v4())
 }
 
+/// Pool que inicia sesión como el usuario de la aplicación (LOGIN propio, no `SET ROLE`).
 async fn app_pool(pool: &PgPool, max: u32) -> PgPool {
-    let options = pool.connect_options().as_ref().clone();
-    ak_store::connect_with(options, max, Some(APP_ROLE))
-        .await
-        .unwrap()
+    let options = ak_store::app_options_for(&pool.connect_options()).unwrap();
+    ak_store::connect_with(options, max).await.unwrap()
+}
+
+fn sqlstate(err: &sqlx::Error) -> Option<String> {
+    err.as_database_error()
+        .and_then(|e| e.code())
+        .map(|c| c.into_owned())
 }
 
 async fn count_events(pool: &PgPool) -> i64 {
@@ -105,32 +110,74 @@ async fn read_after_roundtrips_the_canonical_event(pool: PgPool) {
     assert_eq!(read[1].event, sent[2]);
 }
 
+/// Defecto 1 de QA: con la sesión del usuario de la aplicación no hay forma de volver al dueño
+/// ni de escribir `events` o `event_seq` por fuera de `append_event`.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn app_role_cannot_update_delete_or_truncate_events(pool: PgPool) {
+async fn app_user_cannot_escape_or_write_the_log_directly(pool: PgPool) {
     let app = app_pool(&pool, 1).await;
     let mut conn = app.acquire().await.unwrap();
     events::append(&mut conn, &event(tenant(), "k"))
         .await
         .unwrap();
 
-    for statement in [
+    let (session, current): (String, String) =
+        sqlx::query_as("SELECT session_user::text, current_user::text")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!((session.as_str(), current.as_str()), (APP_USER, APP_USER));
+
+    // RESET ROLE no cambia nada: la sesión ya es del usuario de la aplicación.
+    sqlx::query("RESET ROLE").execute(&mut *conn).await.unwrap();
+    let attacks = [
+        "SET ROLE agentkernel",
+        "SET SESSION AUTHORIZATION agentkernel",
+        "ALTER TABLE events DISABLE TRIGGER USER",
         "UPDATE events SET kind = 'reescrito'",
         "DELETE FROM events",
         "TRUNCATE events",
-    ] {
+        "INSERT INTO events (id, tenant_id, seq, source, kind, dedupe_key, correlation_id,
+            occurred_at, payload, raw_ref)
+         VALUES (gen_random_uuid(), gen_random_uuid(), 502, 'hook', 'x', 'x',
+            gen_random_uuid(), now(), '{}', 'x')",
+        "UPDATE event_seq SET last_seq = 0",
+        "CREATE TABLE public.event_seq_shadow (last_seq bigint)",
+    ];
+    for statement in attacks {
         let err = sqlx::query(statement)
             .execute(&mut *conn)
             .await
             .unwrap_err();
-        let code = err.as_database_error().and_then(|e| e.code());
-        assert_eq!(code.as_deref(), Some("42501"), "{statement}: {err}");
+        assert_eq!(
+            sqlstate(&err).as_deref(),
+            Some("42501"),
+            "{statement}: {err}"
+        );
     }
-    assert_eq!(count_events(&pool).await, 1);
-    let kind: String = sqlx::query_scalar("SELECT kind FROM events")
+
+    let next = events::append(&mut conn, &event(tenant(), "k2"))
+        .await
+        .unwrap();
+    assert_eq!(
+        next,
+        AppendOutcome::Inserted {
+            id: next.id(),
+            seq: 2
+        }
+    );
+    let (count, kind): (i64, String) = sqlx::query_as("SELECT count(*), min(kind) FROM events")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(kind, "pr.opened");
+    assert_eq!((count, kind.as_str()), (2, "pr.opened"));
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn startup_guard_rejects_the_owner_and_accepts_the_app_user(pool: PgPool) {
+    let err = ak_store::verify_app_privileges(&pool).await.unwrap_err();
+    assert!(matches!(err, StoreError::PrivilegedAppUser(_)), "{err}");
+    let app = app_pool(&pool, 1).await;
+    ak_store::verify_app_privileges(&app).await.unwrap();
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]

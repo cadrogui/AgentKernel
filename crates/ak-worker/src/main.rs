@@ -20,7 +20,8 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<(), Box<dyn Error>> {
     let _telemetry = ak_telemetry::init("ak-worker")?;
-    let pool = ak_store::connect(&DbConfig::from_env()?).await?;
+    let pool = ak_store::connect(&DbConfig::app_from_env()?).await?;
+    ak_store::verify_app_privileges(&pool).await?;
     ak_store::ping(&pool).await?;
     tracing::info!("ak-worker conectado a Postgres; sin trabajo que tomar todavía");
     tokio::signal::ctrl_c().await?;

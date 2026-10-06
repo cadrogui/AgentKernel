@@ -206,14 +206,14 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: la conexión se abría con el usuario dueño de las tablas; el rol restringido era opcional.
 - Regla: la aplicación se conecta con un usuario LOGIN sin privilegios propios (URL separada); las escrituras sensibles pasan por funciones `SECURITY DEFINER` con `search_path` fijo; los permisos se prueban conectando como ese usuario, no con `SET ROLE`.
 - Trigger: cualquier criterio "el rol de la aplicación no puede…".
-- Aplicaciones: 1
+- Aplicaciones: 2 (E1-S1: usuario LOGIN `agentkernel_app` con `AK_APP_DATABASE_URL`, `append_event` SECURITY DEFINER, test que inicia sesión como la app e intenta RESET ROLE, DISABLE TRIGGER, INSERT directo y UPDATE del contador)
 
 ### L-046 · Una métrica que el código no puede incrementar siempre vale 0 · 2026-10-06 · estado: ACTIVA
 - Síntoma: `wakes_idle_total` contaba jobs con `trigger` NULL, que el código no puede crear; 50 vueltas verifying→queued sin eventos nuevos dieron idle = 0.
 - Causa raíz: la métrica se definió sobre una condición imposible por construcción, en vez de medir el hecho (corrida sin trabajo accionable nuevo) contra los datos.
 - Regla: toda métrica de invariante se define sobre el hecho observable y lleva un test que la hace subir por un camino real del código, no por SQL crudo.
 - Trigger: una métrica de invariante que "da 0 por construcción".
-- Aplicaciones: 1
+- Aplicaciones: 2 (E2-S5: wake ocioso = lease sin evento posterior a `handled_seq_before` ni `requeue_reason`; el test lo hace subir con `jobs::insert` de un evento ya atendido)
 
 ### L-047 · `#[sqlx::test]` de dos worktrees sobre el mismo servidor se pisan · 2026-10-06 · estado: ACTIVA
 - Síntoma: riesgo detectado antes de fallar: el Postgres de compose en 5433 ya lo usaba otro worktree mientras otro agente corría tests en paralelo.
@@ -241,4 +241,18 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: `--all-targets` aplica clippy a los tests con `-D warnings`.
 - Regla: en tests async, copiar lo que se necesita del mutex (`lock().unwrap().clone()`) antes del primer `.await`, o soltar el guard en un bloque.
 - Trigger: `Arc<Mutex<_>>` compartido con tareas de tokio en un test.
+- Aplicaciones: 1
+
+### L-051 · Un test de concurrencia en la capa de arriba no prueba la barrera de abajo · 2026-10-06 · estado: ACTIVA
+- Síntoma: al mutar el índice único `jobs_one_active_per_issue` para que no proteja nada, el test de 8 schedulers en paralelo siguió en verde; solo falló el test del store con 20 inserts concurrentes.
+- Causa raíz: `FOR UPDATE SKIP LOCKED` en el scheduler evita casi siempre la carrera; la ventana que deja (EvalPlanQual, L-048) es estrecha y no se reproduce a voluntad.
+- Regla: la prueba de una barrera va en la capa de la barrera (concurrencia directa contra el índice o la constraint), y se confirma con una mutación que la quite. El test de la capa de arriba documenta el uso, no prueba la garantía.
+- Trigger: criterio "no hay duplicados" o "exactamente una vez" que depende de una constraint de la base.
+- Aplicaciones: 1
+
+### L-052 · Inyectar `[dependencies]` en un manifiesto que ya lo tiene rompe el selftest · 2026-10-06 · estado: ACTIVA
+- Síntoma: `just lint-arch-selftest` falló con `duplicate key [dependencies]` en `crates/scheduler/Cargo.toml` cuando el scheduler pasó a tener dependencias reales; el test quedó en rojo por la prueba y no por la guarda.
+- Causa raíz: la prueba agregaba una tabla `[dependencies]` completa, válida solo si el crate no tenía ninguna.
+- Regla: las inyecciones de dependencias en pruebas usan tablas con punto (`[dependencies.<crate>]` con `path`/`package` en líneas propias), válidas haya o no `[dependencies]`. Correr `just lint-arch-selftest` en toda rama que agregue dependencias a un crate del plano de control.
+- Trigger: agregar la primera dependencia a un crate que el selftest usa como blanco (`ledger`, `worldmodel`, `scheduler`, `policy`).
 - Aplicaciones: 1

@@ -42,6 +42,9 @@ pub enum IssueEvent {
     RecoverableFailure,
     /// verifying → failed.
     AttemptsExhausted,
+    /// verifying → queued: la corrida pasó verificación pero llegaron eventos nuevos durante
+    /// ella; el issue no se cierra hasta atenderlos (E2-S5, defecto 6 de QA).
+    PendingEvents,
     /// queued | leased → paused: breaker o presupuesto. Desde `leased`, la corrida se abortó por
     /// presupuesto y el issue no vuelve a la cola hasta un `reset` (ADR-0014, E2-S3).
     Pause,
@@ -105,7 +108,7 @@ impl StateMachine for IssueState {
                 Verifying => Some(Done),
                 Open | Queued | Leased | WaitingApproval | Blocked | Paused | Done | Failed => None,
             },
-            IssueEvent::RecoverableFailure => match self {
+            IssueEvent::RecoverableFailure | IssueEvent::PendingEvents => match self {
                 Verifying => Some(Queued),
                 Open | Queued | Leased | WaitingApproval | Blocked | Paused | Done | Failed => None,
             },

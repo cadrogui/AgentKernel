@@ -81,6 +81,7 @@ version = "0.0.0"
 dependencies = [
  "ak-domain",
  "ak-store",
+ "ak-telemetry",
  "chrono",
  "serde_json",
  "sqlx",

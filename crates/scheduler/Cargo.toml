@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 ak-domain = { workspace = true }
 ak-store = { workspace = true }
+ak-telemetry = { workspace = true }
 chrono = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }
