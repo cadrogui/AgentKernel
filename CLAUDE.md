@@ -36,11 +36,20 @@ Correspondencia con las reglas de abajo: el "doc canónico" es `docs/BACKLOG.md`
 
 ## Comandos
 
-Completar en E0-S1. `just --list` es la fuente de verdad.
+`just --list` es la fuente de verdad.
 
-- `just dev`: levanta Postgres, server y worker.
-- `just test`, `just lint` (clippy con `-D warnings`), `just migrate`.
-- `just evals <perfil>`: corre el harness de evals.
+- `just test`: `cargo test --workspace --all-targets`.
+- `just lint`: `cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets -- -D warnings`.
+- `just lint-arch`: invariante 1 (`scripts/lint-arch.sh`). Revisa fuentes y `Cargo.toml` de los 8 crates del plano de control buscando endpoints de LLM, y el grafo real de dependencias (`cargo tree`, incluye transitivas y renombradas) buscando `ak-drivers`, `ak-gateway` o clientes externos de LLM. Falla con `crate:archivo:línea`.
+- `just lint-arch-selftest`: prueba negativa de lint-arch sobre una copia temporal; corre en CI. Si se toca `scripts/lint-arch.sh`, correrlo.
+- `just install-hooks`: activa `.githooks/pre-commit` (fmt --check + clippy). Correrlo una vez por clon.
+- Pendientes, fallan con mensaje: `just dev` y `just migrate` (E0-S2), `just evals <perfil>` (E13-S1).
+
+Convenciones del workspace:
+- Los paquetes se llaman `ak-<directorio>` (`crates/domain` → `ak-domain`); los binarios son `ak-server` y `ak-worker`.
+- Todo crate lleva `#![forbid(unsafe_code)]`, salvo `supervisor`, que usa `#![deny(unsafe_code)]` y habilita cada uso con `#[allow(unsafe_code)]` local más un comentario `SAFETY:`.
+- Lints compartidos en `[workspace.lints]` del `Cargo.toml` raíz; cada crate hereda con `[lints] workspace = true`.
+- Toolchain: Rust 1.92 (`rust-version` en el workspace; CI la fija con `dtolnay/rust-toolchain`).
 
 ## 1. REGLA DE ORO — Persistencia post-tarea (NO NEGOCIABLE)
 

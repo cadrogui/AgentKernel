@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Mismo chequeo que `just lint`, sin depender de just. Se activa con `just install-hooks`.
+set -euo pipefail
+
+cargo fmt --all -- --check || {
+    echo "pre-commit: formato incorrecto; corré 'cargo fmt --all'" >&2
+    exit 1
+}
+cargo clippy --workspace --all-targets --quiet -- -D warnings

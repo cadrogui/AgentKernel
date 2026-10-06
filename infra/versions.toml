@@ -1,0 +1,12 @@
+# Versiones fijadas de herramientas externas. Cambios solo por PR revisado por
+# humano (CODEOWNERS). Las fija E0-S6 (imagen base del sandbox); hasta entonces
+# ninguna versión está decidida y nada debe leer este archivo.
+
+[tools]
+# TODO(E0-S6): claude-code = "<versión de la CLI headless>"
+# TODO(E0-S6): rtk = "<versión>"
+# TODO(E0-S6): gh = "<versión>"
+# TODO(E0-S6): kubectl = "<versión>"
+# TODO(E0-S6): terraform = "<versión>"
+# TODO(E10-S6): graphify = "<versión>"
+# TODO(E14-S4): limceron = "<versión>"

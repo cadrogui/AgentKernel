@@ -1,0 +1,9 @@
+# Invariante 7: políticas, roles y versiones fijadas entran solo por PR revisado
+# por un humano. Requiere activar "Require review from Code Owners" en la
+# protección de `main` al crear el remoto.
+# TODO: confirmar el handle de GitHub al crear el remoto.
+
+/policies/          @mikelcarozzi
+/roles/             @mikelcarozzi
+/infra/versions.toml @mikelcarozzi
+/.github/CODEOWNERS @mikelcarozzi

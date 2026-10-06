@@ -59,3 +59,26 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: toda palanca de ahorro entra con una hipótesis medible en tokens ponderados por issue entregado y se valida con el harness de evals (E13) antes de quedar por defecto.
 - Trigger: propuesta de activar una herramienta "porque ahorra tokens".
 - Aplicaciones: 0
+
+## Errores registrados
+
+### L-007 · zsh no separa palabras en `$VAR` sin comillas · 2026-10-05 · estado: ACTIVA
+- Síntoma: un `for c in $LIBS` creó un único directorio llamado con toda la lista ("domain store ingress ...") en vez de 20 crates.
+- Causa raíz: la shell de la herramienta Bash es zsh, que por defecto no hace word splitting de variables sin comillas (a diferencia de bash).
+- Regla: en comandos ad hoc, escribir la lista literal en el `for` o envolver el bloque en `bash -c '...'`. Los scripts del repo llevan `#!/usr/bin/env bash` y se ejecutan, no se pegan en la shell.
+- Trigger: cualquier loop sobre una variable con espacios en un comando de una sola vez.
+- Aplicaciones: 1
+
+### L-008 · Fijar el toolchain con `rust-toolchain.toml` dispara una descarga · 2026-10-05 · estado: ACTIVA
+- Síntoma: con `channel = "1.92.0"` cargo intentó descargar el toolchain y falló el rename en `~/.rustup/downloads` (sandbox), aunque el `stable` local ya es 1.92.0.
+- Causa raíz: rustup trata `1.92.0` y `stable` como toolchains distintos aunque coincidan en versión.
+- Regla: por ahora la versión se fija con `rust-version = "1.92"` en el workspace y en CI con `dtolnay/rust-toolchain` (`toolchain: "1.92"`). Si se agrega `rust-toolchain.toml`, instalar antes el toolchain explícito fuera del sandbox (`rustup toolchain install 1.92.0 -c rustfmt -c clippy`).
+- Trigger: crear o cambiar `rust-toolchain.toml`, o un bump de Rust.
+- Aplicaciones: 1
+
+### L-009 · bash de macOS es 3.2 · 2026-10-05 · estado: ACTIVA
+- Síntoma: riesgo, no fallo: los scripts corren en macOS (bash 3.2) y en CI (bash 5).
+- Causa raíz: macOS no actualiza bash por la licencia GPLv3.
+- Regla: los scripts de `scripts/` y `.githooks/` se limitan a bash 3.2 (sin `mapfile`, `declare -A`, `${var,,}`) y a flags de grep/sed comunes a BSD y GNU; se prueban localmente antes de subir a CI.
+- Trigger: escribir o editar un script de shell del repo.
+- Aplicaciones: 1

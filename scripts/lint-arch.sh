@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Guarda del invariante 1 de CLAUDE.md: ningún crate del plano de control
+# conoce endpoints de LLM ni depende (directa o transitivamente) de un crate de LLM.
+# Uso: scripts/lint-arch.sh [raíz-del-workspace]
+set -euo pipefail
+
+ROOT="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+cd "$ROOT"
+
+CONTROL_PLANE=(domain store ingress rules scheduler policy broker ledger)
+FORBIDDEN_STRINGS=(api.anthropic.com api.openai.com bedrock-runtime /v1/messages)
+# Crates internos que hablan con modelos más un patrón para clientes externos de LLM.
+FORBIDDEN_INTERNAL_CRATES=(ak-drivers ak-gateway)
+FORBIDDEN_EXTERNAL_RE='anthropic|openai|bedrock|genai|ollama|langchain|mistral|^llm($|-)|^rig-core$'
+
+failures=0
+
+report() {
+    echo "lint-arch: $1" >&2
+    failures=$((failures + 1))
+}
+
+for crate in "${CONTROL_PLANE[@]}"; do
+    dir="crates/$crate"
+    if [[ ! -d "$dir" ]]; then
+        report "$crate: falta el directorio $dir"
+        continue
+    fi
+
+    for needle in "${FORBIDDEN_STRINGS[@]}"; do
+        while IFS= read -r hit; do
+            file="${hit%%:*}"
+            rest="${hit#*:}"
+            line="${rest%%:*}"
+            report "$crate:$file:$line: contiene '$needle'"
+        done < <(grep -rnF --exclude-dir=target -e "$needle" "$dir" || true)
+    done
+
+    # cargo tree resuelve el grafo real, incluidas dependencias heredadas del
+    # workspace, renombradas (`package = ...`) y transitivas.
+    deps=$(cargo tree --quiet -p "ak-$crate" -e normal,build,dev --prefix none --format '{p}' \
+        | awk '{print $1}' | sort -u | grep -vx "ak-$crate" || true)
+
+    while IFS= read -r dep; do
+        [[ -z "$dep" ]] && continue
+        forbidden=false
+        for internal in "${FORBIDDEN_INTERNAL_CRATES[@]}"; do
+            [[ "$dep" == "$internal" ]] && forbidden=true
+        done
+        [[ "$dep" =~ $FORBIDDEN_EXTERNAL_RE ]] && forbidden=true
+        $forbidden || continue
+
+        manifest="$dir/Cargo.toml"
+        line=$(grep -nE "(^|[^A-Za-z0-9_-])${dep}([^A-Za-z0-9_-]|$)" "$manifest" | head -1 | cut -d: -f1 || true)
+        if [[ -n "$line" ]]; then
+            report "$crate:$manifest:$line: depende de '$dep'"
+        else
+            report "$crate:$manifest: depende transitivamente de '$dep' (ver cargo tree -p ak-$crate -i $dep)"
+        fi
+    done <<< "$deps"
+done
+
+if ((failures > 0)); then
+    echo "lint-arch: $failures violación(es) del invariante 1 (sin LLM en el plano de control)" >&2
+    exit 1
+fi
+echo "lint-arch: OK (${#CONTROL_PLANE[@]} crates del plano de control revisados)"

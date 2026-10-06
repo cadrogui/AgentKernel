@@ -12,7 +12,10 @@ La idea en una línea: un sistema operativo con compilador JIT. El LLM es el int
 
 ## Estructura
 
-- `crates/`: todo el código Rust (plano de control y de ejecución).
+- `crates/`: todo el código Rust (plano de control y de ejecución). Workspace Cargo con 22 crates (`ak-<nombre>`); por ahora solo esqueletos.
+- `scripts/`: `lint-arch.sh` (guarda del invariante 1) y su prueba negativa.
+- `.githooks/`: pre-commit con fmt y clippy (`just install-hooks`).
+- `.github/`: CI (`workflows/ci.yml`) y `CODEOWNERS`.
 - `python/`: solo el adaptador de Teams y, si hace falta, el arnés del Agent SDK.
 - `ui/`: dashboard en TypeScript (fase 3).
 - `policies/`: Cedar, clases de riesgo, ruteo, precios.
@@ -22,4 +25,6 @@ La idea en una línea: un sistema operativo con compilador JIT. El LLM es el int
 
 ## Estado
 
-Scaffold inicial (2026-10-05). Repo git local, sin remoto. Sin código todavía; el backlog arranca en E0-S1.
+E0-S1 hecha (2026-10-05): workspace, `justfile`, CI, pre-commit, `lint-arch` y CODEOWNERS. Repo git local, sin remoto. Siguientes: E0-S2 (Postgres y migraciones) y E0-S3 (dominio).
+
+Primer uso de un clon: `just install-hooks`, luego `just lint`, `just test` y `just lint-arch`.
