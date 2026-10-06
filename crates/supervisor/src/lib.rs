@@ -4,3 +4,14 @@
 // uso con `#[allow(unsafe_code)]` local, y `clippy::undocumented_unsafe_blocks`
 // exige el comentario `SAFETY:` correspondiente.
 #![deny(unsafe_code)]
+//! Sandbox de las corridas (E3-S1, ADR-0019): un contenedor Docker por corrida, con límites
+//! de CPU, memoria y pids, sin red libre y como usuario no root. Implementa el
+//! [`ak_drivers::Launcher`] que usa el arnés, y da al worker lo necesario para reconciliar
+//! contenedores huérfanos.
+
+mod docker;
+
+pub use docker::{
+    CLIENT_ENV, CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerError, DockerLauncher,
+    DockerSettings, OwnedContainer, Removal, container_name,
+};

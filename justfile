@@ -58,6 +58,34 @@ demo: migrate
         "$bin/ak-worker" --until-idle
     "$bin/akctl" status
 
+# Como `demo`, pero cada corrida en su contenedor (AK_SANDBOX=docker) con la imagen de TEST (claude FALSO)
+demo-docker: migrate sandbox-test-image
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --quiet -p ak-worker -p ak-cli
+    bin="${CARGO_TARGET_DIR:-target}/debug"
+    workspaces="$(mktemp -d "${TMPDIR:-/tmp}/ak-demo.XXXXXX")"
+    trap 'rm -rf "$workspaces"' EXIT
+    "$bin/akctl" issue create --role dev \
+        --title "Demo en contenedor: actualizar el título del README" \
+        --body "Cambiar '# Proyecto' por '# Proyecto X' en README.md." \
+        --verify-cmd "test -d ."
+    # Nunca la CLI real: el binario es el falso, dentro de la imagen de test y sin red.
+    AK_SANDBOX=docker \
+    AK_SANDBOX_IMAGE=ak-sandbox-test:dev \
+    AK_SANDBOX_NETWORK=none \
+    AK_CLAUDE_BIN=/opt/fake-claude/fake-claude \
+    AK_ROLES_DIR="$PWD/crates/ak-worker/tests/fixtures/roles" \
+    AK_WORKSPACES_DIR="$workspaces" \
+    AK_PRICES_FILE="$PWD/policies/prices.toml" \
+    AK_PRICE_VERSION="$(git log -1 --format=%h -- policies/prices.toml 2>/dev/null || echo sin-git)" \
+    AK_MAX_RUNS_PER_DAY="${AK_DEMO_MAX_RUNS:-20}" \
+    AK_AGENT_ENV=FAKE_CLAUDE_SCENARIO \
+    FAKE_CLAUDE_SCENARIO=success \
+    RUST_LOG="${RUST_LOG:-warn}" \
+        "$bin/ak-worker" --until-idle
+    "$bin/akctl" status
+
 # Levanta el Postgres 16 de desarrollo, espera a que esté sano y crea el usuario de la aplicación
 db-up:
     {{compose}} up -d --wait postgres
@@ -104,6 +132,23 @@ sandbox-build tag="ak-sandbox:dev":
 # Verifica la imagen del sandbox: reproducibilidad, secretos y filtro de Terraform (E0-S6)
 sandbox-verify:
     scripts/sandbox-verify.sh
+
+# Imagen de TEST del sandbox: ak-sandbox:dev + el `claude` FALSO en /opt/fake-claude (E3-S1)
+sandbox-test-image:
+    docker image inspect ak-sandbox:dev >/dev/null 2>&1 || scripts/sandbox-build.sh ak-sandbox:dev
+    docker build -q -f infra/sandbox/test.Dockerfile -t ak-sandbox-test:dev crates/drivers/tests/fixtures
+
+# Imagen del proxy de egress con lista blanca (infra/egress, ADR-0019)
+egress-build:
+    docker build -q -t ak-egress:dev infra/egress
+
+# Red interna del sandbox + proxy de egress (up|down); el worker la usa con AK_SANDBOX_NETWORK y AK_SANDBOX_PROXY
+sandbox-net action="up" name="ak-sandbox": egress-build
+    scripts/sandbox-net.sh {{action}} {{name}}
+
+# Tests con Docker real (contenedor por corrida, OOM, timeout, red, reconciliador); nunca un modelo real
+test-sandbox: db-up sandbox-test-image egress-build
+    cargo test -p ak-supervisor -p ak-worker -- --ignored
 
 # Activa los hooks de git versionados en .githooks/
 install-hooks:

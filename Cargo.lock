@@ -145,6 +145,28 @@ version = "0.0.0"
 [[package]]
 name = "ak-ingress"
 version = "0.0.0"
+dependencies = [
+ "ak-domain",
+ "ak-store",
+ "ak-telemetry",
+ "axum",
+ "chrono",
+ "hex",
+ "hmac",
+ "jsonschema",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
 
 [[package]]
 name = "ak-ledger"
@@ -193,6 +215,7 @@ name = "ak-server"
 version = "0.0.0"
 dependencies = [
  "ak-api",
+ "ak-ingress",
  "ak-store",
  "ak-telemetry",
  "axum",
@@ -218,6 +241,13 @@ dependencies = [
 [[package]]
 name = "ak-supervisor"
 version = "0.0.0"
+dependencies = [
+ "ak-domain",
+ "ak-drivers",
+ "tempfile",
+ "thiserror",
+ "uuid",
+]
 
 [[package]]
 name = "ak-telemetry"
@@ -256,6 +286,7 @@ dependencies = [
  "ak-ledger",
  "ak-scheduler",
  "ak-store",
+ "ak-supervisor",
  "ak-telemetry",
  "chrono",
  "rustix",
@@ -2621,6 +2652,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1_smol"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3476,6 +3513,7 @@ dependencies = [
  "getrandom 0.4.3",
  "js-sys",
  "serde_core",
+ "sha1_smol",
  "wasm-bindgen",
 ]
 
