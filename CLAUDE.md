@@ -30,6 +30,7 @@ Control plane para agentes de IA 100% autónomos, con el ahorro de tokens como r
 - `docs/adr/`: decisiones de arquitectura. Toda decisión nueva es un ADR antes de implementar.
 - `docs/reference/`: notas sobre Paperclip, Claude Code headless y herramientas externas.
 - `docs/evals/`: baseline y resultados de experimentos.
+- `docs/status/revision-humana.md`: lista viva de lo que necesita revisión o decisión humana. El coordinador la actualiza en cada merge que agregue un archivo protegido, un borrador o una decisión.
 - `LEARNINGS.md`: errores y reglas (ver §2).
 
 Correspondencia con las reglas de abajo: el "doc canónico" es `docs/BACKLOG.md` y el roadmap vivo es `docs/ROADMAP.md`. No hay copias en la raíz: se borraron los duplicados el 2026-10-05.
