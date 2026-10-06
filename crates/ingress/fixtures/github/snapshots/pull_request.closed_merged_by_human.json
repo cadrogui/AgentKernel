@@ -1,0 +1,28 @@
+{
+  "correlation_id": "01920000-0000-7000-8000-000000000002",
+  "dedupe_key": "github:delivery:delivery-pull_request.closed_merged_by_human",
+  "id": "01920000-0000-7000-8000-000000000001",
+  "kind": "pr.closed",
+  "occurred_at": "2026-10-06T15:00:00Z",
+  "payload": {
+    "action": "closed",
+    "author": "agentkernel[bot]",
+    "base_ref": "main",
+    "draft": false,
+    "head_ref": "fix/payments-timeout",
+    "head_sha": "9c3f1a7e2b4d5c6e7f8091a2b3c4d5e6f7a8b9c0",
+    "html_url": "https://github.com/acme/api/pull/42",
+    "merged": true,
+    "number": 42,
+    "sender": "octocat",
+    "state": "closed",
+    "title": "fix: timeout del cliente de pagos"
+  },
+  "raw_ref": "sha256:1165cacd7cd93174e5c090df1722857a3e33e10b3265f54f0b8c5f84748fdcb6",
+  "source": "github",
+  "subject": {
+    "pr": 42,
+    "repo": "acme/api"
+  },
+  "tenant_id": "00000000-0000-0000-0000-000000000001"
+}

@@ -11,7 +11,7 @@ use ak_drivers::SandboxEnv;
 use ak_rules::{Router, RouterConsumer};
 use ak_scheduler::Metrics;
 use ak_store::{PgPool, issues};
-use ak_worker::{Worker, WorkerConfig};
+use ak_worker::{SandboxMode, Worker, WorkerConfig};
 use tempfile::TempDir;
 
 pub const ROLE: &str = "dev";
@@ -95,6 +95,9 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         ledger_retry_base: Duration::from_millis(50),
         agent_env,
         allowed_env: vec!["FAKE_CLAUDE_SCENARIO".into(), "FAKE_CLAUDE_RECORD".into()],
+        sandbox: SandboxMode::Host,
+        docker_bin: "docker".into(),
+        docker_env: SandboxEnv::new(),
     };
     Setup {
         config,

@@ -18,10 +18,11 @@ Lista viva de lo que necesita una decisión o revisión de Mikel. La mantiene el
 | D2 | `infra/versions.toml` | PROVISIONAL | Versiones (claude 2.1.285, rtk 0.46.0, gh 2.100.0, terraform 1.5.7), digest de la imagen base y sha256; falta kubectl. **Diferido por el usuario al final** |
 | D3 | `policies/prices.toml` | BORRADOR | Precios oficiales consultados el 2026-10-06; QA los contrastó con la página oficial y coinciden. Recomiendo aprobar |
 | D4 | `policies/routing.toml` | No existe; la tabla vive en `crates/rules/fixtures/routing.toml` | Reglas del router (E2-S1): qué evento crea, actualiza o anota un issue, y con qué ventana de coalescing. Al aprobar, se mueve a `policies/` |
-| D5 | `policies/risk.toml` y `policies/risk_cases.toml` | BORRADOR (rama E5-S2/E6-S1, devuelta por QA) | Clasificación R0–R3 de comandos y planes de Terraform. QA encontró 37 comandos R3 clasificados por debajo; se agregan como casos de regresión. Revisar sobre todo qué cuenta como R3 y la regla "ante la duda, hacia arriba" |
+| D5 | `policies/risk.toml` y `policies/risk_cases.toml` | BORRADOR (rama E5-S2/E6-S1, devuelta por QA) | Clasificación R0–R3 de comandos y planes de Terraform. QA encontró 37 comandos R3 clasificados por debajo; se agregan como casos de regresión. Revisar sobre todo qué cuenta como R3 y la regla "ante la duda, hacia arriba". Decisión abierta: `git clean -fdx`, `git reset --hard` y `git branch -D` locales quedaron en R2 (solo destruyen trabajo local del workspace); pasarlos a R3 es una línea |
 | D6 | `roles/` (rol real) | Solo existe `roles/demo.toml.example` | Crear `roles/dev.toml` (u otro) para la primera corrida real: modelo, herramientas permitidas, max_turns, timeout, verify_command, breaker |
 | D7 | `.github/CODEOWNERS` | Handle supuesto `@mikelcarozzi` | Confirmar el usuario de GitHub cuando haya remoto (los commits salen con `cadrogui@gmail.com`) |
-| D8 | `infra/egress/` (allowlist del proxy del sandbox) | Rama E3-S1, en QA | Allowlist de egress del sandbox (hoy solo `api.anthropic.com`) e imagen Alpine del proxy fijada. Decidir si se muda a `policies/` o a `infra/versions.toml` |
+| D8 | `infra/egress/` (allowlist del proxy del sandbox) | En main (E3-S1) | Allowlist de egress del sandbox (hoy solo `api.anthropic.com`) e imagen Alpine del proxy fijada. Decidir si se muda a `policies/` o a `infra/versions.toml` |
+| D9 | `policies/hooks/` (schemas de hooks genéricos) | No existe; los tests usan `crates/ingress/fixtures/hooks/` | Mientras no haya un schema aprobado, todo hook genérico responde 422. Definir qué fuentes genéricas se aceptan y sus schemas |
 
 ## Decisiones de diseño
 
@@ -31,6 +32,9 @@ Lista viva de lo que necesita una decisión o revisión de Mikel. La mantiene el
 | D1 | **Terraform** | Filtro RTK sin `tail_lines`; Terraform 1.5.7 (MPL) vs OpenTofu; variantes `-chdir`/`show` sin filtro | **Diferido por el usuario al final**. Seguir con 1.5.7 hasta E3-S3 |
 | H4 | **Criterios reformulados por los agentes** | E0-S3 (propiedad de proptest), E6 (timeout → `expired`), E1-S2/E2-S1 (eventos propios), E6-S3 (keys solo desde el rol operador) | Ratificar o corregir; están en `docs/BACKLOG.md` |
 | H5 | **Riesgos aceptados hasta E3** | El agente corre con el mismo uid: puede vaciar su spool (asiento en 0), escribir un pgid falso o leer fuera de su directorio | Aceptar solo con repos descartables hasta que E3-S1 esté en main |
+| H6 | **Configuración de GitHub para el ingress** | Secreto del webhook, `AK_GITHUB_SELF_LOGINS` / `AK_GITHUB_SELF_APP_IDS` (identidad del propio agente) | Necesario para recibir webhooks reales; sin identidad propia configurada, el server no arranca con el secreto puesto. Requiere también remoto o una GitHub App |
+| H7 | **Roles humanos en la base: uno o dos** | `agentkernel_admin` (API keys, rama E9-S2) y `agentkernel_operator` (presupuestos y breaker, rama E5-S2/E5-S3) | Recomiendo mantenerlos separados (separación de funciones: quien emite credenciales no toca límites de gasto). El control de permisos no dejó a un agente unificarlos sin una instrucción tuya |
+| H8 | **GitHub App: instalaciones permitidas** | Hoy el ingress acepta cualquier instalación que firme con el secreto | Antes de usar una GitHub App pública, configurar una lista de instalaciones o repos permitidos (riesgo D1 de QA de E1-S2) |
 
 ## Resueltos
 

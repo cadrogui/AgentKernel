@@ -489,4 +489,53 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: se usó `SECURITY DEFINER` para restringir el CÓMO (validaciones, evento) y no el QUIÉN: concederla a la app le da a la app ese poder entero.
 - Regla: toda operación que otorga poder humano (crear credenciales, aprobar, cambiar límites) vive en un rol administrativo distinto, con su propia URL, que la app nunca tiene. Antes de conceder una función privilegiada a la app, preguntarse qué puede hacer un agente comprometido con ella.
 - Trigger: `GRANT EXECUTE … TO agentkernel_app` sobre una función que crea o eleva identidades o permisos.
+
+### L-080 · El reloj de macOS repite instantes entre tests en paralelo · 2026-10-06 · estado: ACTIVA
+- Síntoma: dos tests de Docker en paralelo fallaban a veces: uno con `docker run` "Conflict. The container name ... is already in use" y el otro muerto con 137, porque el `finish` del primero eliminó el contenedor del segundo por nombre.
+- Causa raíz: los ids de prueba salían de `SystemTime::now().as_nanos()`; en macOS el reloj tiene resolución de microsegundos y dos hilos leyeron el mismo valor. Además `finish` borraba por nombre sin verificar de quién era el contenedor.
+- Regla: los ids únicos de tests combinan reloj y un contador atómico (o un generador de UUID). Toda operación destructiva por nombre sobre un recurso compartido (contenedor, red) verifica primero la etiqueta de dueño (`ak.owner`).
+- Trigger: un nombre o id derivado solo de la hora; un `docker rm`/`kill` por nombre.
 - Aplicaciones: 1
+
+### L-081 · Un test que lanza procesos y contenedores tiene que limpiarlos aunque falle · 2026-10-06 · estado: ACTIVA
+- Síntoma: al fallar un `assert!` del test de 5 workers, los `ak-worker` lanzados siguieron vivos reteniendo la base de `#[sqlx::test]` ("is being accessed by other users") y dejando contenedores colgados que rompían la corrida siguiente.
+- Causa raíz: el `kill` de los hijos estaba al final del cuerpo del test; un pánico antes lo salteaba.
+- Regla: procesos hijos y contenedores de un test van en guardas con `Drop` (matar y esperar; `docker rm -f` por etiqueta propia) creadas apenas se lanzan.
+- Trigger: `Command::spawn` o `docker run` dentro de un test.
+- Aplicaciones: 1
+
+### L-082 · `--until-idle` con varios workers arrancando a la vez no reparte el trabajo · 2026-10-06 · estado: ACTIVA
+- Síntoma: con 5 issues y 5 `ak-worker --until-idle` lanzados juntos, uno terminaba sin tomar nada ("sin trabajo") y solo había 4 corridas.
+- Causa raíz: un worker hizo su vuelta mientras otro estaba creando los jobs (`schedule_actionable` en otra transacción): no vio ninguno y `--until-idle` lo dio por ocioso.
+- Regla: en tests con varios workers, lanzarlos de a uno y esperar a que cada uno tome su corrida; no usar `--until-idle` como "reparto" entre procesos. Si hace falta en producción, el worker de larga vida (`run_forever`) lo resuelve en la vuelta siguiente.
+- Trigger: varios procesos `--until-idle` contra la misma cola.
+- Aplicaciones: 1
+
+### L-083 · El scratchpad es compartido entre sesiones en paralelo · 2026-10-06 · estado: ACTIVA
+- Síntoma: el `env.sh` que fijaba mi Postgres (puerto 5447) y el `cd` a mi worktree apareció reescrito por otro agente (puerto 5461, otro worktree) a mitad de la validación; un `just test-sandbox` corrió en el worktree ajeno.
+- Causa raíz: todos los agentes del coordinador escriben en el mismo directorio de scratchpad y usaron nombres genéricos (`env.sh`, `run.sh`, `test.log`).
+- Regla: los archivos propios del scratchpad llevan prefijo de historia y worktree (`e3s1-a39a-run.sh`); los scripts que fijan entorno hacen `cd` con `|| exit 1` y se verifican antes de cada corrida de validación final. Nunca leer ni reutilizar archivos del scratchpad que no se escribieron en esta sesión.
+- Trigger: crear un archivo en el scratchpad con un nombre corto o genérico mientras otros agentes trabajan en paralelo.
+- Aplicaciones: 1
+
+### L-120 · El scratchpad es compartido entre agentes paralelos · 2026-10-06 · estado: ACTIVA
+- Síntoma: un `env.sh` del scratchpad, con el puerto de Postgres y el `cd` al worktree, apareció reescrito por otro agente a mitad de la sesión. `just lint-arch` corrió en el worktree del otro agente ("9 crates") y lo di por bueno hasta que vi el número.
+- Causa raíz: los agentes paralelos de una misma sesión comparten el directorio scratchpad, y un nombre genérico (`env.sh`, `t.sh`) choca.
+- Regla: los scripts del scratchpad llevan el id de la historia en el nombre (`e1s2-run.sh`) y escriben `pwd` y el puerto al principio de su salida. Antes de dar por buena una validación, comprobar que la salida corresponde a mi worktree.
+- Trigger: crear un script auxiliar en el scratchpad con agentes corriendo en paralelo.
+- Aplicaciones: 1
+
+### L-121 · Un test que captura logs de `tracing` falla si comparte binario con tests en paralelo · 2026-10-06 · estado: ACTIVA
+- Síntoma: el test del span `ingress` capturaba los logs con `set_default` y pasaba solo, pero con los otros 16 tests del mismo binario el writer quedaba vacío.
+- Causa raíz: `tracing` guarda en caché el interés de cada callsite por proceso. Los tests que corren en paralelo en otros hilos, sin subscriber, registran esos callsites como sin interés, y el subscriber local del hilo no los ve.
+- Regla: los tests que capturan logs o spans con un subscriber por hilo van en su propio binario (`tests/<nombre>.rs`, un solo test o todos con subscriber), como `crates/telemetry/tests/observability.rs` y `crates/ingress/tests/ingress_span.rs`.
+- Trigger: `tracing::subscriber::set_default` en un test de integración.
+- Aplicaciones: 1
+
+### L-122 · Una marca de confianza dentro del payload externo se puede falsificar · 2026-10-06 · estado: ACTIVA
+- Síntoma: el primer contrato de procedencia fue `payload.actor = "self"`. QA mostró que cualquier emisor externo podía mandar ese campo, y el router lo habría tomado como eco propio, con lo que el evento no despertaba a nadie.
+- Causa raíz: se mezcló en el mismo espacio de nombres lo que dice la fuente (payload) con lo que decide la plataforma después de autenticar.
+- Regla: toda marca que la plataforma decide (confianza, procedencia, verificación) va en un campo que el emisor no controla (`subject.self_actor`), se calcula solo después de verificar la firma y a partir de campos tipados, y lleva un test que manda el campo falsificado en el cuerpo. Las fuentes que no pueden probar identidad (hooks genéricos, alertas) nunca la ponen.
+- Trigger: un campo booleano o enum de "confianza", "propio" o "verificado" que viaje junto a datos externos.
+- Aplicaciones: 1
+
