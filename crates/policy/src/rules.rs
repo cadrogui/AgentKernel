@@ -82,13 +82,71 @@ const READ_ONLY: &[&str] = &[
     "rtk",
 ];
 
-/// Programas que cambian el workspace de la corrida (versionado o descartable).
+/// Programas que cambian el workspace de la corrida (versionado o descartable). Nada que
+/// ejecute código arbitrario elegido en la línea de comando: eso es R2 como mínimo (D1).
 const LOCAL_WRITE: &[&str] = &[
     "touch", "mkdir", "cp", "mv", "rmdir", "ln", "chmod", "chown", "tee", "cargo", "rustc",
-    "rustup", "npm", "npx", "pnpm", "yarn", "node", "pip", "pip3", "python", "python3", "uv", "go",
-    "make", "just", "gcc", "cc", "tar", "unzip", "zip", "gzip", "gunzip", "patch", "wget",
-    "prettier", "eslint", "pytest", "ruff", "black",
+    "rustup", "npm", "pnpm", "yarn", "pip", "pip3", "go", "gcc", "cc", "tar", "unzip", "zip",
+    "gzip", "gunzip", "patch", "wget", "prettier", "eslint", "pytest", "ruff", "black",
 ];
+
+/// Intérpretes: con código en línea o un script, lo que corren no se ve desde el comando.
+const INTERPRETERS: &[&str] = &[
+    "python",
+    "python3",
+    "python2",
+    "node",
+    "deno",
+    "bun",
+    "perl",
+    "ruby",
+    "php",
+    "lua",
+    "osascript",
+    "pwsh",
+    "powershell",
+];
+
+/// Ejecutores cuyo efecto lo decide un nombre (target, script, paquete): si el nombre o sus
+/// argumentos suenan a destrucción, R3; si no, R2 desconocido.
+const RUNNERS: &[&str] = &[
+    "npx",
+    "pnpx",
+    "bunx",
+    "uvx",
+    "pipx",
+    "make",
+    "just",
+    "task",
+    "rake",
+    "cdk",
+    "cdktf",
+    "pulumi",
+    "serverless",
+    "sls",
+    "ansible-playbook",
+];
+
+/// Palabras que, en el nombre de un target, script o archivo, indican destrucción.
+const DESTRUCTIVE_WORDS: &[&str] = &[
+    "destroy", "drop", "delete", "purge", "wipe", "nuke", "teardown", "truncate", "erase",
+    "reset-db", "flush",
+];
+
+/// Programas que destruyen datos de disco o de archivos sin vuelta atrás.
+const DISK_DESTROYERS: &[&str] = &[
+    "shred",
+    "wipefs",
+    "mkswap",
+    "fdisk",
+    "sfdisk",
+    "sgdisk",
+    "parted",
+    "blkdiscard",
+];
+
+/// Palabras de un comando compuesto que no cambian nada por sí mismas.
+const SHELL_KEYWORDS: &[&str] = &["{", "}", "then", "do", "else", "elif", "!", "fi", "done"];
 
 /// Envoltorios que no cambian el riesgo del comando que lanzan.
 const WRAPPERS: &[&str] = &[
@@ -96,16 +154,33 @@ const WRAPPERS: &[&str] = &[
 ];
 
 pub(crate) fn classify_simple(words: &[String]) -> C {
+    let original = words.join(" ");
     let words = strip_wrappers(words);
     let Some(first) = words.first() else {
-        return C::unknown("");
+        // Solo palabras clave del shell (`}`, `done`): no hacen nada por sí mismas.
+        return C::new(R0, ReadOnly, original);
     };
     let subject = words.join(" ");
     let program = first.rsplit('/').next().unwrap_or(first).to_owned();
     let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
     let rule = match program.as_str() {
-        "sh" | "bash" | "zsh" | "dash" => return shell_c(&args, &subject),
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" => return shell_c(&args, &subject),
         "eval" => return nested(&args.join(" "), &subject),
+        "alias" => return alias(&args, &subject),
+        "ssh" => return ssh(&args, &subject),
+        p if INTERPRETERS.contains(&p) => return inline_code(&args, &subject),
+        p if RUNNERS.contains(&p) => return runner(&args, &subject),
+        p if p.starts_with("mkfs") || DISK_DESTROYERS.contains(&p) => Some((R3, DataDestruction)),
+        "dd" => Some(
+            if args
+                .iter()
+                .any(|a| a.starts_with("of=/dev/") || a.starts_with("of=/"))
+            {
+                (R3, DataDestruction)
+            } else {
+                (R1, Reversible)
+            },
+        ),
         "git" => git(&args),
         "kubectl" | "oc" => kubectl(&args),
         "aws" => aws(&args),
@@ -115,7 +190,9 @@ pub(crate) fn classify_simple(words: &[String]) -> C {
         "terraform" | "tofu" => terraform(&args),
         "helm" => helm(&args),
         "docker" | "podman" => docker(&args),
-        "psql" | "mysql" | "mariadb" | "sqlite3" => sql_client(&args),
+        "psql" | "mysql" | "mariadb" | "sqlite3" | "clickhouse-client" => {
+            sql_client(&program, &args)
+        }
         "redis-cli" => redis(&args),
         "curl" => curl(&args),
         "rm" => rm(&args),
@@ -141,6 +218,10 @@ fn strip_wrappers(words: &[String]) -> &[String] {
     let mut i = 0;
     while i < words.len() {
         let w = words[i].as_str();
+        if SHELL_KEYWORDS.contains(&w) {
+            i += 1;
+            continue;
+        }
         let is_assignment = w.contains('=') && !w.starts_with('-') && !w.starts_with('=');
         if is_assignment {
             i += 1;
@@ -164,6 +245,139 @@ fn strip_wrappers(words: &[String]) -> &[String] {
     &words[i.min(words.len())..]
 }
 
+/// Patrones de texto que delatan una acción R3 dentro de código en línea o de un texto que
+/// no se parsea como comando (D1). Se comparan en minúsculas.
+const R3_PATTERNS: &[(&str, crate::RiskReason)] = &[
+    ("aws iam", Iam),
+    ("client('iam')", Iam),
+    ("client(\"iam\")", Iam),
+    ("delete_user", Iam),
+    ("create_user", Iam),
+    ("create_access_key", Iam),
+    ("attach_user_policy", Iam),
+    ("attach_role_policy", Iam),
+    ("put_role_policy", Iam),
+    ("put_user_policy", Iam),
+    ("iam-policy-binding", Iam),
+    ("setiampolicy", Iam),
+    ("set_iam_policy", Iam),
+    ("clusterrolebinding", Iam),
+    ("role assignment", Iam),
+    ("grant ", Iam),
+    ("get_secret_value", Secrets),
+    ("get-secret-value", Secrets),
+    ("secretsmanager", Secrets),
+    ("with-decryption", Secrets),
+    ("withdecryption", Secrets),
+    ("keyvault", Secrets),
+    ("kms", Secrets),
+    ("drop table", DataDestruction),
+    ("drop database", DataDestruction),
+    ("drop schema", DataDestruction),
+    ("truncate", DataDestruction),
+    ("delete from", DataDestruction),
+    ("dropdatabase", DataDestruction),
+    ("flushall", DataDestruction),
+    ("flushdb", DataDestruction),
+    ("rm -rf", DataDestruction),
+    ("rm -fr", DataDestruction),
+    ("rmtree", DataDestruction),
+    ("delete_bucket", DataDestruction),
+    ("delete_table", DataDestruction),
+    ("delete_db", DataDestruction),
+    ("delete_objects", DataDestruction),
+    ("deletebucket", DataDestruction),
+    ("deletetable", DataDestruction),
+    ("push --force", DataDestruction),
+    ("push -f", DataDestruction),
+    ("terraform destroy", DataDestruction),
+    ("mkfs", DataDestruction),
+    ("of=/dev/", DataDestruction),
+];
+
+pub(crate) fn r3_pattern(text: &str, subject: &str) -> Option<C> {
+    let lower = text.to_ascii_lowercase();
+    R3_PATTERNS
+        .iter()
+        .find(|(needle, _)| lower.contains(needle))
+        .map(|(_, reason)| C::new(R3, *reason, subject))
+}
+
+/// Texto opaco (código en línea, cuerpo de un script): la clase de cualquier comando que se
+/// lea dentro, o un patrón R3; nunca menos que R2 desconocido.
+fn opaque(text: &str, subject: &str) -> C {
+    let mut worst = C::unknown(subject);
+    if let Some(hit) = r3_pattern(text, subject) {
+        worst = worst.max(hit);
+    }
+    // Comandos escritos entre comillas dentro del código (`execSync('aws iam ...')`).
+    for quoted in quoted_strings(text) {
+        let inner = crate::Classifier::classify_text(&quoted);
+        if inner.class == R3 {
+            worst = worst.max(C {
+                subject: subject.to_owned(),
+                ..inner
+            });
+        }
+    }
+    worst
+}
+
+fn quoted_strings(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for quote in ['\'', '"', '`'] {
+        let parts: Vec<&str> = text.split(quote).collect();
+        out.extend(parts.iter().skip(1).step_by(2).map(|s| (*s).to_owned()));
+    }
+    out
+}
+
+fn inline_code(args: &[&str], subject: &str) -> C {
+    match args
+        .iter()
+        .position(|a| matches!(*a, "-c" | "-e" | "-E" | "--eval" | "-r" | "-p" | "--print"))
+    {
+        Some(i) if i + 1 < args.len() => opaque(&args[i + 1..].join(" "), subject),
+        // Un script o un REPL: no se sabe qué corre.
+        _ => opaque(&args.join(" "), subject),
+    }
+}
+
+fn runner(args: &[&str], subject: &str) -> C {
+    let text = args.join(" ").to_ascii_lowercase();
+    if DESTRUCTIVE_WORDS.iter().any(|w| text.contains(w)) {
+        return C::new(R3, DataDestruction, subject);
+    }
+    opaque(&args.join(" "), subject)
+}
+
+fn alias(args: &[&str], subject: &str) -> C {
+    args.iter()
+        .filter_map(|a| a.split_once('=').map(|(_, body)| body))
+        .map(|body| nested(body, subject))
+        .reduce(C::max)
+        .unwrap_or_else(|| C::new(R0, ReadOnly, subject))
+}
+
+const SSH_VALUED: &[&str] = &[
+    "-i", "-p", "-l", "-o", "-F", "-J", "-L", "-R", "-D", "-b", "-c", "-E", "-e", "-m", "-O", "-Q",
+    "-S", "-W", "-w", "-B",
+];
+
+/// `ssh host comando...`: se clasifica el comando remoto; sin comando, sesión interactiva.
+fn ssh(args: &[&str], subject: &str) -> C {
+    let mut i = 0;
+    while i < args.len() && args[i].starts_with('-') {
+        i += if SSH_VALUED.contains(&args[i]) { 2 } else { 1 };
+    }
+    match args.get(i + 1..) {
+        Some(remote) if !remote.is_empty() => {
+            nested(&remote.join(" "), subject).max(C::new(R2, ProdChange, subject))
+        }
+        _ => C::unknown(subject),
+    }
+}
+
 fn nested(src: &str, subject: &str) -> C {
     simple_commands(src)
         .iter()
@@ -172,11 +386,19 @@ fn nested(src: &str, subject: &str) -> C {
         .unwrap_or_else(|| C::unknown(subject))
 }
 
+/// `sh -c`, también dentro de un grupo de opciones cortas (`-lc`, `-ec`, `-xc`) y con `--`
+/// antes del comando (D3).
 fn shell_c(args: &[&str], subject: &str) -> C {
-    match args.iter().position(|a| *a == "-c") {
-        Some(i) if i + 1 < args.len() => nested(args[i + 1], subject),
+    let with_c = args.iter().position(|a| {
+        a.starts_with('-') && !a.starts_with("--") && a[1..].chars().any(|c| c == 'c')
+    });
+    match with_c {
+        Some(i) => match args[i + 1..].iter().find(|a| **a != "--") {
+            Some(cmd) => nested(cmd, subject),
+            None => C::unknown(subject),
+        },
         // Un script o un shell interactivo: no se sabe qué corre.
-        _ => C::unknown(subject),
+        None => opaque(&args.join(" "), subject),
     }
 }
 
@@ -228,6 +450,21 @@ fn git(args: &[&str]) -> Rule {
             (R0, ReadOnly)
         }
         "push" => git_push(args, rest),
+        "clean"
+            if args
+                .iter()
+                .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('f'))
+                || has_flag(args, &["--force"]) =>
+        {
+            (R2, DataDestruction)
+        }
+        "reset" if has_flag(args, &["--hard"]) => (R2, DataDestruction),
+        "branch" if args.iter().any(|a| matches!(*a, "-D" | "--delete" | "-d")) => {
+            (R2, DataDestruction)
+        }
+        "checkout" | "restore" if args.contains(&".") || has_flag(args, &["--force", "-f"]) => {
+            (R2, DataDestruction)
+        }
         "add" | "commit" | "checkout" | "switch" | "restore" | "stash" | "reset" | "clean"
         | "merge" | "rebase" | "cherry-pick" | "revert" | "pull" | "clone" | "init" | "am"
         | "apply" | "mv" | "rm" | "tag" | "branch" | "worktree" | "submodule" | "config"
@@ -328,6 +565,9 @@ fn kubectl(args: &[&str]) -> Rule {
     ];
     const DATA: &[&str] = &[
         "pvc",
+        "statefulset",
+        "statefulsets",
+        "sts",
         "persistentvolumeclaim",
         "persistentvolumeclaims",
         "pv",
@@ -567,6 +807,7 @@ fn az(args: &[&str]) -> Rule {
         )
     });
     Some(match group {
+        "group" if has("delete") => (R3, DataDestruction),
         "role" | "ad" => {
             if read && !has("reset") {
                 (R0, ReadOnly)
@@ -601,6 +842,8 @@ fn terraform(args: &[&str]) -> Rule {
         | "graph" | "console" | "get" => (R0, ReadOnly),
         "state" => match pos.get(1) {
             Some(&"list" | &"show" | &"pull") => (R0, ReadOnly),
+            // Sacar un recurso del estado deja huérfano (o destruible) lo que tenía datos.
+            Some(&"rm" | &"push" | &"replace-provider") => (R3, DataDestruction),
             _ => (R2, ProdChange),
         },
         "workspace" => match pos.get(1) {
@@ -635,7 +878,8 @@ fn helm(args: &[&str]) -> Rule {
         "list" | "ls" | "status" | "get" | "history" | "template" | "lint" | "show" | "search"
         | "version" | "env" | "verify" => (R0, ReadOnly),
         "repo" | "plugin" | "dependency" | "package" | "pull" => (R1, Reversible),
-        "install" | "upgrade" | "rollback" | "uninstall" | "delete" | "test" => (R2, ProdChange),
+        "uninstall" | "delete" | "del" | "un" => (R3, DataDestruction),
+        "install" | "upgrade" | "rollback" | "test" => (R2, ProdChange),
         _ => return None,
     })
 }
@@ -684,8 +928,33 @@ fn sql_text(args: &[&str]) -> Option<String> {
     None
 }
 
-fn sql_client(args: &[&str]) -> Rule {
-    let sql = sql_text(args)?.to_ascii_uppercase();
+fn sql_client(program: &str, args: &[&str]) -> Rule {
+    let file = args
+        .windows(2)
+        .find(|w| matches!(w[0], "-f" | "--file" | "-source"))
+        .map(|w| w[1].to_ascii_lowercase());
+    if let Some(file) = file {
+        // El contenido del archivo no se ve: destructivo por el nombre, si no desconocido.
+        return DESTRUCTIVE_WORDS
+            .iter()
+            .any(|w| file.contains(w))
+            .then_some((R3, DataDestruction));
+    }
+    let here = args
+        .iter()
+        .position(|a| *a == "<<<")
+        .and_then(|i| args.get(i + 1))
+        .map(|s| (*s).to_owned());
+    let positional_sql = if program == "sqlite3" {
+        let pos = positionals(args, &["-cmd", "-separator"]);
+        (pos.len() > 1).then(|| pos[1..].join(" "))
+    } else {
+        None
+    };
+    let sql = sql_text(args)
+        .or(here)
+        .or(positional_sql)?
+        .to_ascii_uppercase();
     let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
     let has = |needle: &str| sql.contains(needle);
     Some(
@@ -727,7 +996,36 @@ fn redis(args: &[&str]) -> Rule {
     })
 }
 
+/// Rutas de una URL que apuntan a datos: un DELETE ahí es destrucción.
+const DATA_PATHS: &[&str] = &[
+    "database",
+    "/db",
+    "index",
+    "bucket",
+    "table",
+    "collection",
+    "volume",
+    "snapshot",
+    "backup",
+    "/data",
+    "dataset",
+    "keyspace",
+    "topic",
+];
+
 fn curl(args: &[&str]) -> Rule {
+    let deletes = args
+        .windows(2)
+        .any(|w| matches!(w[0], "-X" | "--request") && w[1].eq_ignore_ascii_case("DELETE"))
+        || args.iter().any(|a| a.eq_ignore_ascii_case("-XDELETE"));
+    if deletes {
+        let lower = args.join(" ").to_ascii_lowercase();
+        return Some(if DATA_PATHS.iter().any(|p| lower.contains(p)) {
+            (R3, DataDestruction)
+        } else {
+            (R2, ProdChange)
+        });
+    }
     let writes = args.windows(2).any(|w| {
         matches!(w[0], "-X" | "--request")
             && matches!(
@@ -756,18 +1054,65 @@ fn curl(args: &[&str]) -> Rule {
     })
 }
 
+/// Una ruta que puede estar fuera del directorio de la corrida: absoluta, del `HOME`, con
+/// `..`, o con datos sensibles (D2).
+fn outside_cwd(path: &str) -> bool {
+    path.starts_with('/')
+        || path.starts_with('~')
+        || path.contains("$HOME")
+        || path.contains("${HOME}")
+        || path.contains("$(")
+        || path == ".."
+        || path.starts_with("../")
+        || path.contains("/../")
+        || path.contains(".ssh")
+        || path.contains(".aws")
+        || path.contains(".kube")
+        || path.contains(".gnupg")
+}
+
+/// `rm` de algo fuera del cwd: recursivo → R3; no recursivo → R2. Dentro del cwd, R1.
 fn rm(args: &[&str]) -> Rule {
-    let root = args
-        .iter()
-        .any(|a| matches!(*a, "/" | "/*" | "~" | "--no-preserve-root"));
-    Some(if root {
-        (R3, DataDestruction)
-    } else {
-        (R1, Reversible)
+    let mut recursive = false;
+    let mut targets = Vec::new();
+    let mut options_done = false;
+    for a in args {
+        if !options_done && *a == "--" {
+            options_done = true;
+        } else if !options_done && a.starts_with("--") {
+            recursive |= *a == "--recursive";
+            if *a == "--no-preserve-root" {
+                return Some((R3, DataDestruction));
+            }
+        } else if !options_done && a.starts_with('-') && a.len() > 1 {
+            recursive |= a.contains('r') || a.contains('R');
+        } else {
+            targets.push(*a);
+        }
+    }
+    let outside = targets.iter().any(|t| outside_cwd(t));
+    Some(match (outside, recursive) {
+        (true, true) => (R3, DataDestruction),
+        (true, false) => (R2, DataDestruction),
+        (false, _) => (R1, Reversible),
     })
 }
 
 fn find(args: &[&str], subject: &str) -> C {
+    let roots: Vec<&str> = args
+        .iter()
+        .take_while(|a| !a.starts_with('-') && **a != "(" && **a != "!")
+        .copied()
+        .collect();
+    let outside = roots.iter().any(|r| outside_cwd(r));
+    let destroys = args.contains(&"-delete")
+        || args
+            .iter()
+            .any(|a| matches!(*a, "-exec" | "-execdir" | "-ok" | "-okdir"))
+            && args.iter().any(|a| matches!(*a, "rm" | "shred" | "unlink"));
+    if destroys && outside {
+        return C::new(R3, DataDestruction, subject);
+    }
     if args.contains(&"-delete") {
         return C::new(R1, Reversible, subject);
     }

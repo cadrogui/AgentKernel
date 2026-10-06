@@ -153,11 +153,24 @@ impl Classifier {
 
     /// Un comando de shell, tal como lo pediría el agente.
     pub fn classify_command(&self, command: &str) -> Classification {
-        simple_commands(command)
+        Self::classify_text(command)
+    }
+
+    /// Las reglas de comandos no dependen de `risk.toml`. Si alguna parte quedó desconocida,
+    /// el texto completo se revisa con los patrones R3 (SQL por pipe o heredoc, código que
+    /// otro comando ejecuta): ante la duda, hacia arriba.
+    pub(crate) fn classify_text(command: &str) -> Classification {
+        let result = simple_commands(command)
             .iter()
             .map(|words| rules::classify_simple(words))
             .reduce(Classification::max)
-            .unwrap_or_else(|| Classification::unknown(command.trim()))
+            .unwrap_or_else(|| Classification::unknown(command.trim()));
+        if result.unknown
+            && let Some(hit) = rules::r3_pattern(command, command.trim())
+        {
+            return result.max(hit);
+        }
+        result
     }
 
     /// Un `terraform plan` en JSON (`terraform show -json plan`).

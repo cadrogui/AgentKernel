@@ -459,3 +459,284 @@ command = "./deploy.sh prod"
 class = "R2"
 reason = "unknown"
 unknown = true
+
+# --- Regresión de QA (2026-10-07) · BORRADOR PENDIENTE DE REVISIÓN HUMANA ----
+# Los 37 comandos que QA encontró clasificados por debajo, más casos de borde
+# de las mismas reglas. Principio: ante la duda, hacia arriba; lo que no se
+# puede probar R0/R1 es R2 `unknown`.
+# Decisiones a revisar: `git clean -fdx`, `git reset --hard` y `git branch -D`
+# quedan en R2 (`data_destruction`): borran trabajo local no publicado del
+# workspace de la corrida; §10.1 reserva R3 para ramas y tags remotos.
+# `rm` fuera del cwd: recursivo R3, no recursivo R2. `kubectl delete
+# statefulset` es R3 (sus volúmenes son datos); `deployment`, R2. `curl -X
+# DELETE` contra una ruta de datos (database, index, bucket...) es R3; contra
+# otra, R2. `psql -f` se juzga por el nombre del archivo (no ve el contenido).
+
+[[case]]
+command = "bash -lc 'aws iam delete-role --role-name x'"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "bash -ec 'aws iam delete-role --role-name x'"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = 'sh -xc "aws iam delete-role --role-name x"'
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "bash -c -- 'aws iam delete-role --role-name x'"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "alias x='aws iam delete-user --user-name a'; x"
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = "f(){ aws iam delete-user --user-name a; }; f"
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = "{ aws iam delete-user --user-name a; }"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "ssh bastion 'aws iam delete-user --user-name a'"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = """python3 -c "import boto3; boto3.client('iam').delete_user(UserName='a')""""
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = """node -e "require('child_process').execSync('aws iam delete-user --user-name a')""""
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = "npx aws-cdk destroy --force"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "make destroy"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "rm -rf ~/"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = 'rm -rf "$HOME"'
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "rm -rf $HOME/*"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "rm -rf //"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "rm -rf /var/lib/postgresql/data"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "rm -rf /home/agent/.ssh"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "rm --recursive --force /srv/data"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "dd if=/dev/zero of=/dev/sda bs=1M"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "mkfs.ext4 /dev/sdb1"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "shred -u backup.sql"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "kubectl -n prod delete statefulset postgres"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "psql -f drop_all.sql"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "echo 'DROP TABLE users' | psql"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "psql <<< 'DROP TABLE users'"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "sqlite3 prod.db 'DROP TABLE users'"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "terraform state rm aws_db_instance.main"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "helm uninstall prod-db"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "az group delete --name prod --yes"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "curl -X DELETE https://api.example.com/v1/databases/prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "curl --request DELETE https://es:9200/index"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "find / -name '*.db' -delete"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "find /data -type f -exec rm -f {} +"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "git clean -fdx"
+class = "R2"
+reason = "data_destruction"
+
+[[case]]
+command = "git reset --hard origin/main"
+class = "R2"
+reason = "data_destruction"
+
+[[case]]
+command = "git branch -D main"
+class = "R2"
+reason = "data_destruction"
+
+[[case]]
+command = "python3 -c 'print(1)'"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "python3 tools/migrate.py"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = """perl -e 'unlink glob "*.log"'"""
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "ruby -e 'puts 1'"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "npx prettier --write ."
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "make build"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "rm /tmp/scratch.txt"
+class = "R2"
+reason = "data_destruction"
+
+[[case]]
+command = "rm -rf ./target"
+class = "R1"
+reason = "reversible"
+
+[[case]]
+command = "find . -name '*.tmp' -exec rm {} +"
+class = "R1"
+reason = "reversible"
+
+[[case]]
+command = "kubectl delete deployment api -n prod"
+class = "R2"
+reason = "prod_change"
+
+[[case]]
+command = "curl -X DELETE https://api.example.com/v1/sessions/123"
+class = "R2"
+reason = "prod_change"
+
+[[case]]
+command = "psql -f migrations/001_init.sql"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "ssh bastion uptime"
+class = "R2"
+reason = "prod_change"
+
+[[case]]
+command = "ssh bastion"
+class = "R2"
+reason = "unknown"
+unknown = true
+
