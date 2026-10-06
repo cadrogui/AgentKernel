@@ -367,3 +367,6 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - D3: el agente puede inyectar líneas de uso en el stream escribiendo en `/proc/1/fd/1` del contenedor.
 - **En QA:** E2-S4 + reconciliador (QA-1).
 - **En curso:** E4-S3 (backoff tras 529 + merge de main) y E12-S4 (hooks salientes).
+
+### 2026-10-06 (pausa pedida por el usuario)
+- Todos los agentes quedan detenidos hasta el OK del usuario. El estado de cada rama y qué estaba haciendo cada agente está en la memoria del proyecto (`project_estado_sprint0.md`).
