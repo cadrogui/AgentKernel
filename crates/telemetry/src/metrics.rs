@@ -28,6 +28,8 @@ pub struct Metrics {
     pub approvals_pending_age_seconds: Gauge,
     pub crystallization_rate: Gauge,
     pub breaker_trips_total: IntCounter,
+    /// Presupuestos que llegaron a su umbral duro, una vez por período (E5-S2).
+    pub budget_exhausted_total: IntCounter,
     /// Vueltas verifying → queued por eventos llegados durante la corrida (E2-S5).
     pub pending_events_reentries_total: IntCounter,
 }
@@ -70,6 +72,10 @@ impl Metrics {
                 "crystallization_rate",
                 "Fracción de trabajo resuelto por procedimientos cristalizados.",
             )?,
+            budget_exhausted_total: IntCounter::new(
+                "budget_exhausted_total",
+                "Presupuestos agotados (umbral duro), una vez por presupuesto y período.",
+            )?,
             breaker_trips_total: IntCounter::new(
                 "breaker_trips_total",
                 "Disparos del circuit breaker de presupuesto o progreso.",
@@ -96,6 +102,7 @@ impl Metrics {
         r.register(Box::new(self.approvals_pending_age_seconds.clone()))?;
         r.register(Box::new(self.crystallization_rate.clone()))?;
         r.register(Box::new(self.breaker_trips_total.clone()))?;
+        r.register(Box::new(self.budget_exhausted_total.clone()))?;
         r.register(Box::new(self.pending_events_reentries_total.clone()))?;
         Ok(())
     }

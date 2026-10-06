@@ -270,6 +270,7 @@ async fn metrics_endpoint_exposes_base_metrics_from_startup() {
         "approvals_pending_age_seconds 0",
         "crystallization_rate 0",
         "breaker_trips_total 0",
+        "budget_exhausted_total 0",
         "pending_events_reentries_total 0",
     ] {
         assert!(

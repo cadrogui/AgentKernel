@@ -364,7 +364,7 @@ impl Scheduler {
         }
         tx.commit().await?;
         let exhausted = u64::try_from(report.exhausted_notified.len()).unwrap_or(u64::MAX);
-        self.metrics.breaker_trips_total.inc_by(exhausted);
+        self.metrics.budget_exhausted_total.inc_by(exhausted);
 
         let mut tx = self.pool.begin().await?;
         for issue_id in

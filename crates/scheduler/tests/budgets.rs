@@ -159,7 +159,8 @@ async fn role_at_its_daily_limit_pauses_new_work_and_emits_exhausted(pool: PgPoo
     }
     assert_eq!(events_of(&pool, "budget.exhausted").await.len(), 1);
     assert_eq!(scheduler.metrics().wakes_idle_total.get(), 0);
-    assert_eq!(scheduler.metrics().breaker_trips_total.get(), 1);
+    assert_eq!(scheduler.metrics().budget_exhausted_total.get(), 1);
+    assert_eq!(scheduler.metrics().breaker_trips_total.get(), 0);
     let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM runs")
         .fetch_one(&pool)
         .await

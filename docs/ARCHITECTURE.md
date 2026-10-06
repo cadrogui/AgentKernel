@@ -410,11 +410,11 @@ finish / verificación / reap (misma transacción):
                   últimas N fallidas → paused (consecutive_failures)
     rol: weighted(corrida) > factor × p95(últimas 50 del rol) → role_pauses (token_spike)
          últimas N del rol fallidas → role_pauses (consecutive_failures)
-    → breaker.tripped + breaker_trips_total
-reset humano: reset_issue_breaker / reset_role_breaker → breaker.reset con el actor
+    → breaker.tripped + breaker_trips_total (los presupuestos agotados, a budget_exhausted_total)
+reset humano (rol agentkernel_operator): reset_issue_breaker / reset_role_breaker → breaker.reset con el actor
 ```
 
-Más restrictivo gana: basta un presupuesto agotado (tenant, objetivo o rol) para no despachar. Umbrales del breaker en `[breaker]` de `roles/*.toml` (`0` desactiva). `akctl budget [--json]` muestra consumo y remanente; `akctl budget set` exige `AK_OPERATOR_DATABASE_URL`; `akctl breaker reset (--issue|--role) --actor`.
+Más restrictivo gana: basta un presupuesto agotado (tenant, objetivo o rol) para no despachar. Umbrales del breaker en `[breaker]` de `roles/*.toml` (`0` desactiva). `akctl budget [--json]` muestra consumo y remanente; `akctl budget set` exige `AK_OPERATOR_DATABASE_URL`; `akctl breaker reset (--issue|--role) --actor` (también con `AK_OPERATOR_DATABASE_URL`: la app no puede resetear).
 
 ## 9. Políticas de tokens
 
@@ -465,7 +465,7 @@ Failover solo entre wakes: el cache no viaja entre proveedores.
 
 Desconocido → R2, nunca R0. La lista vive en `policies/risk.toml` y los casos en tests table-driven.
 
-Implementación (E6-S1, `ak-policy`, puro): `Classifier::classify_command` parte el comando de shell en comandos simples (comillas, `&&`/`||`/`;`/`|`, `$(...)`, envoltorios como `sudo`, `env`, `bash -c`) y aplica una regla por programa (git, kubectl, aws, gcloud, gsutil, az, terraform, helm, docker, clientes SQL, redis, curl); la clase de un compuesto es la más severa. `classify_terraform_plan` mira `resource_changes[].change.actions`: borrar o reemplazar un tipo de `stateful_resources` es R3 `data_destruction`; tocar prefijos de IAM o secretos es R3; el resto de los cambios, R2; solo `no-op`/`read`, R0. El resultado lleva `unknown = true` si alguna parte no la reconoció ninguna regla: el PEP registra `risk.unknown`. Motivos: `read_only`, `reversible`, `prod_change`, `iam`, `secrets`, `data_destruction`, `unknown`. `policies/risk.toml` y `policies/risk_cases.toml` son borradores pendientes de revisión humana.
+Implementación (E6-S1, `ak-policy`, puro): `Classifier::classify_command` parte el comando de shell en comandos simples (comillas, `&&`/`||`/`;`/`|`, `$(...)`, envoltorios como `sudo`, `env`, `bash -c`) y aplica una regla por programa (git, kubectl, aws, gcloud, gsutil, az, terraform, helm, docker, clientes SQL, redis, curl); la clase de un compuesto es la más severa. `classify_terraform_plan` mira `resource_changes[].change.actions`: borrar o reemplazar un tipo de `stateful_resources` es R3 `data_destruction`; tocar prefijos de IAM o secretos es R3; el resto de los cambios, R2; solo `no-op`/`read`, R0. El resultado lleva `unknown = true` si alguna parte no la reconoció ninguna regla: el PEP registra `risk.unknown`. Ante la duda, hacia arriba: código en línea, scripts y ejecutores (`npx`, `make`) son R2 como mínimo y R3 si contienen un patrón R3; `rm`/`find -delete` fuera del cwd son R3 si son recursivos (ADR-0022, correcciones de QA). Motivos: `read_only`, `reversible`, `prod_change`, `iam`, `secrets`, `data_destruction`, `unknown`. `policies/risk.toml` y `policies/risk_cases.toml` son borradores pendientes de revisión humana.
 
 ### 10.2 PDP y PEP
 
@@ -521,7 +521,7 @@ Un contenedor por corrida desde la imagen base (`infra/sandbox/`), con límites 
 
 - `tracing` + OpenTelemetry con `correlation_id` de punta a punta: evento → job → run → asientos → aprobación. Todo vive en `ak-telemetry` (ADR-0017): logs JSON a stdout, OTLP/HTTP solo si `OTEL_EXPORTER_OTLP_ENDPOINT` está definido, header `x-correlation-id` (se acepta o se genera un UUIDv7 y se devuelve). Cada span de etapa (`ingress`, `rules`, `scheduler`, …) lleva el campo `correlation_id`.
 - Los secretos se registran solo envueltos en `ak_telemetry::Secret`, que imprime `[REDACTED]` en logs y atributos de trazas (invariante 5).
-- Métricas Prometheus en `GET /metrics` de `ak-server`, registradas desde el arranque: `weighted_tokens_per_delivered_issue`, `cache_hit_ratio{role}`, `wakes_idle_total` (debe ser 0), `rtk_bytes_saved_total`, `approvals_pending_age_seconds`, `crystallization_rate`, `breaker_trips_total` (disparos del breaker de issue o rol y presupuestos agotados, una vez por período), `runs_without_progress{role}` (corridas cuyo ciclo, verificación incluida, deja el issue en su estado de arranque), `pending_events_reentries_total`. Las familias con `role` arrancan con la serie `role="none"`.
+- Métricas Prometheus en `GET /metrics` de `ak-server`, registradas desde el arranque: `weighted_tokens_per_delivered_issue`, `cache_hit_ratio{role}`, `wakes_idle_total` (debe ser 0), `rtk_bytes_saved_total`, `approvals_pending_age_seconds`, `crystallization_rate`, `breaker_trips_total` (disparos del breaker de issue o rol), `budget_exhausted_total` (presupuestos agotados, una vez por período), `runs_without_progress{role}` (corridas cuyo ciclo, verificación incluida, deja el issue en su estado de arranque), `pending_events_reentries_total`. Las familias con `role` arrancan con la serie `role="none"`.
 - Trazas completas en object store con retención y redacción.
 
 ## 13. Estrategia de pruebas

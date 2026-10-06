@@ -13,6 +13,16 @@ use ak_store::issues::{self, PauseReason, RequeueReason};
 use ak_store::pauses::{self, RolePauseReason};
 use common::{ROLE, app_pool, config, issue_from_event, tenant};
 
+fn sqlstate(err: &ak_store::StoreError) -> Option<String> {
+    match err {
+        ak_store::StoreError::Db(db) => db
+            .as_database_error()
+            .and_then(|d| d.code())
+            .map(|c| c.into_owned()),
+        _ => None,
+    }
+}
+
 fn scheduler(app: &PgPool, breaker: BreakerConfig) -> Scheduler {
     // Leases holgados: tres vencimientos no agotan el job (el breaker corta antes).
     let mut config = config(Duration::from_secs(60), Duration::from_secs(10), 10);
@@ -188,13 +198,20 @@ async fn manual_reset_records_the_actor_and_requeues_the_issue(pool: PgPool) {
         err.as_database_error().and_then(|d| d.code()).as_deref(),
         Some("42501")
     );
+    // El reset es poder humano: la aplicación no lo tiene, ni con un "humano" inventado (D4).
+    let err = issues::reset_breaker(&mut conn, id, &HumanId::new("bot"))
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
+    // El operador (en los tests, el dueño, que lo tiene) sí, y siempre con un humano.
+    let mut operator = pool.acquire().await.unwrap();
     assert!(
-        issues::reset_breaker(&mut conn, id, &HumanId::new("  "))
+        issues::reset_breaker(&mut operator, id, &HumanId::new("  "))
             .await
             .is_err()
     );
 
-    let state = issues::reset_breaker(&mut conn, id, &HumanId::new("ana"))
+    let state = issues::reset_breaker(&mut operator, id, &HumanId::new("ana"))
         .await
         .unwrap();
 
@@ -215,9 +232,9 @@ async fn manual_reset_records_the_actor_and_requeues_the_issue(pool: PgPool) {
     let finished = run_without_progress(&scheduler).await;
     assert_eq!(finished.issue, IssueState::Queued);
     // Un issue que no está pausado por el breaker no se "resetea".
-    let mut conn = app.acquire().await.unwrap();
+    let mut operator = pool.acquire().await.unwrap();
     assert!(
-        issues::reset_breaker(&mut conn, id, &HumanId::new("ana"))
+        issues::reset_breaker(&mut operator, id, &HumanId::new("ana"))
             .await
             .is_err()
     );
@@ -312,6 +329,11 @@ async fn token_spike_pauses_the_role_until_a_human_resets_it(pool: PgPool) {
     );
 
     let mut conn = app.acquire().await.unwrap();
+    let err = pauses::reset_breaker(&mut conn, t, ROLE, &HumanId::new("bot"))
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
+    let mut conn = pool.acquire().await.unwrap();
     let cleared = pauses::reset_breaker(&mut conn, t, ROLE, &HumanId::new("ana"))
         .await
         .unwrap();

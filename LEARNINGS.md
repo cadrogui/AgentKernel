@@ -440,6 +440,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: se usó `SECURITY DEFINER` para restringir el CÓMO (validaciones, evento) y no el QUIÉN: concederla a la app le da a la app ese poder entero.
 - Regla: toda operación que otorga poder humano (crear credenciales, aprobar, cambiar límites) vive en un rol administrativo distinto, con su propia URL, que la app nunca tiene. Antes de conceder una función privilegiada a la app, preguntarse qué puede hacer un agente comprometido con ella.
 - Trigger: `GRANT EXECUTE … TO agentkernel_app` sobre una función que crea o eleva identidades o permisos.
+- Aplicaciones: 2 (E5-S3: `reset_issue_breaker`/`reset_role_breaker` estaban concedidos a la app y QA reseteó con 'bot' como humano; pasaron a `agentkernel_operator`)
 
 ### L-110 · El scratchpad de la sesión es compartido entre agentes · 2026-10-07 · estado: ACTIVA
 - Síntoma: al crear `scratchpad/ak.sh` (envoltorio con el Postgres propio de E5-S2), Write avisó "has been updated": el archivo ya existía, de otro agente de la misma sesión. Se pisó su contenido; si ese agente lo seguía usando, sus tests habrían ido contra la base de otro.
@@ -460,4 +461,11 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: el tope (L-065) se protegió en su tabla (`budgets` solo lectura), pero no en las columnas de los datos que deciden a qué alcance y período pertenece cada consumo.
 - Regla: si un tope se calcula sobre filas que escribe la app, las columnas que definen alcance y ventana las fija la base (trigger: rol y tenant heredados de la corrida, `recorded_at = now()`). Mismo criterio para la marca de reset del breaker (`breaker_reset_at`, sin grant) y para el motivo de una pausa (no cambia mientras dura). Test conectado como la app que intenta cada atajo.
 - Trigger: un tope, presupuesto o ventana que se calcula con `sum`/`count` sobre una tabla con INSERT de la aplicación.
+- Aplicaciones: 1
+
+### L-113 · Un clasificador de riesgo que asume lo benigno deja pasar R3 · 2026-10-07 · estado: ACTIVA
+- Síntoma: QA encontró 37 comandos R3 clasificados por debajo: `python3 -c` y `node -e` con borrados de IAM eran R1 (el intérprete estaba en la lista de escritura local), `bash -lc`/`-ec`/`-xc` caían en desconocido, `rm -rf "$HOME"` o `/var/lib/...` eran R1 (solo se miraban `/` y `~` exactos), `psql` por pipe o `-f`, `dd of=/dev/sda`, `mkfs`, `shred`, `helm uninstall` y `terraform state rm` eran R2.
+- Causa raíz: las reglas se escribieron como lista de lo peligroso conocido; todo lo demás heredaba la clase del programa (R1 para intérpretes y `make`). El error caro (R3 → R1) quedaba del lado por defecto.
+- Regla: un clasificador de riesgo enumera lo seguro y sube todo lo demás. Lo que ejecuta código elegido en la línea de comando (intérpretes, `npx`, `make`, `sh -c` en cualquier forma) es R2 mínimo y se revisa su texto con patrones R3. Toda ruta que pueda estar fuera del cwd se trata como fuera. Cada hallazgo de QA entra como caso en `risk_cases.toml`.
+- Trigger: agregar un programa a una lista de "R0/R1" o una regla que decide por el nombre del programa sin mirar sus argumentos.
 - Aplicaciones: 1
