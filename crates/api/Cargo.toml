@@ -7,3 +7,31 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+ak-domain = { workspace = true }
+ak-ledger = { workspace = true }
+ak-store = { workspace = true }
+ak-telemetry = { workspace = true }
+axum = { workspace = true }
+chrono = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sqlx = { workspace = true }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+utoipa = { workspace = true }
+# Ids del evento de origen y del correlation_id de un issue creado por la API (borde).
+uuid = { workspace = true, features = ["v7"] }
+
+[dev-dependencies]
+jsonschema = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+tower = { workspace = true }
+tracing-subscriber = { workspace = true }

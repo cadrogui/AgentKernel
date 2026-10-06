@@ -1,0 +1,941 @@
+#![forbid(unsafe_code)]
+//! Criterios de E9-S1 contra el router real, conectado como la aplicación (L-045): 401/403/404
+//! distinguidos, scopes, reapertura humana, paginación por cursor, aislamiento por tenant,
+//! frontera de `api_keys` y el test de contrato contra el OpenAPI generado.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use ak_api::{ApiState, Scope};
+use ak_domain::{
+    CacheTtl, CorrelationId, EventId, IssueEvent, IssueState, JobEvent, TenantId, Usage,
+};
+use ak_ledger::{EntryDraft, LedgerRepository, PriceTable, PriceVersion};
+use ak_store::issues::{self, IssueRecord, IssueRequest};
+use ak_store::jobs::{self, NewJob};
+use ak_store::runs::{self, NewRun};
+use ak_store::{PgPool, api_keys};
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const PRICES: &str = r#"
+[models."test-medium"]
+input = 3.00
+cache_write_5m = 3.75
+cache_write_1h = 6.00
+cache_read = 0.30
+output = 15.00
+"#;
+
+const ROLE: &str = r#"
+name = "dev"
+tools = ["Read", "Edit"]
+run_timeout_secs = 60
+
+[[profiles]]
+name = "dev-subscription"
+harness = "claude_code_cli"
+provider = "subscription"
+model = "claude-sonnet-5-5"
+max_turns = 30
+"#;
+
+async fn app_pool(pool: &PgPool) -> PgPool {
+    let options = ak_store::app_options_for(&pool.connect_options()).unwrap();
+    ak_store::connect_with(options, 4).await.unwrap()
+}
+
+fn sqlstate(err: &sqlx::Error) -> Option<String> {
+    err.as_database_error()
+        .and_then(|e| e.code())
+        .map(|c| c.into_owned())
+}
+
+struct Api {
+    router: Router,
+    app: PgPool,
+    tenant: TenantId,
+    _roles: tempfile::TempDir,
+}
+
+impl Api {
+    async fn new(pool: &PgPool) -> Self {
+        let app = app_pool(pool).await;
+        let roles_dir = tempfile::tempdir().unwrap();
+        std::fs::write(roles_dir.path().join("dev.toml"), ROLE).unwrap();
+        std::fs::write(roles_dir.path().join("ignored.toml.example"), "no es toml").unwrap();
+        let roles = ak_api::load_roles_dir(roles_dir.path()).unwrap();
+        let router = ak_api::router(ApiState {
+            pool: app.clone(),
+            roles: Arc::from(roles),
+        });
+        Self {
+            router,
+            app,
+            tenant: TenantId::from_uuid(Uuid::now_v7()),
+            _roles: roles_dir,
+        }
+    }
+
+    /// Crea una key como lo hace `akctl key create` y devuelve el token completo.
+    async fn key(&self, tenant: TenantId, owner: &str, scopes: &[Scope]) -> String {
+        let generated = ak_api::generate_key().unwrap();
+        let mut conn = self.app.acquire().await.unwrap();
+        api_keys::create(
+            &mut conn,
+            &api_keys::NewApiKey {
+                tenant_id: tenant,
+                prefix: generated.prefix,
+                secret_sha256: generated.secret_sha256,
+                owner: owner.to_owned(),
+                label: "test".to_owned(),
+                scopes: scopes.iter().map(|s| s.as_str().to_owned()).collect(),
+            },
+        )
+        .await
+        .unwrap();
+        generated.token.expose().clone()
+    }
+
+    async fn call(
+        &self,
+        method: Method,
+        uri: &str,
+        key: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder().method(method).uri(uri);
+        if let Some(key) = key {
+            request = request.header("authorization", format!("Bearer {key}"));
+        }
+        let request = match body {
+            Some(body) => request
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string())),
+            None => request.body(Body::empty()),
+        }
+        .unwrap();
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+                panic!("{uri}: cuerpo no JSON: {}", String::from_utf8_lossy(&bytes))
+            })
+        };
+        (status, value)
+    }
+}
+
+async fn db_now(pool: &PgPool) -> DateTime<Utc> {
+    sqlx::query_scalar("SELECT now()")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn new_issue(pool: &PgPool, tenant: TenantId, title: &str) -> IssueRecord {
+    let mut tx = pool.begin().await.unwrap();
+    let issue = issues::request(
+        &mut tx,
+        &IssueRequest {
+            tenant_id: tenant,
+            role: "dev".into(),
+            title: title.into(),
+            body: String::new(),
+            verify_cmd: None,
+            max_attempts: 3,
+            max_pending_reentries: 3,
+            priority: 0,
+            channel: "test",
+            requested_by: "test".into(),
+            event_id: EventId::from_uuid(Uuid::now_v7()),
+            correlation_id: CorrelationId::from_uuid(Uuid::now_v7()),
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    issue
+}
+
+/// Issue arrendado con su job y una corrida abierta con un asiento en el ledger.
+async fn leased_with_run(
+    pool: &PgPool,
+    tenant: TenantId,
+    title: &str,
+) -> (IssueRecord, Uuid, Uuid) {
+    let issue = new_issue(pool, tenant, title).await;
+    let mut conn = pool.acquire().await.unwrap();
+    issues::apply(&mut conn, issue.id, IssueEvent::MarkActionable)
+        .await
+        .unwrap();
+    let job = jobs::insert(
+        &mut conn,
+        &NewJob {
+            tenant_id: tenant,
+            issue_id: issue.id,
+            role: "dev".into(),
+            priority: 0,
+            max_attempts: 3,
+            not_before: None,
+            coalesce_key: None,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let now = db_now(pool).await;
+    jobs::lease(&mut conn, job.id, "w1", now + chrono::Duration::minutes(5))
+        .await
+        .unwrap();
+    let run = runs::insert(
+        &mut conn,
+        &NewRun {
+            tenant_id: tenant,
+            job_id: job.id,
+            issue_id: issue.id,
+            role: "dev".into(),
+            worker_id: "w1".into(),
+            issue_state_at_start: IssueState::Leased,
+            started_at: now,
+        },
+    )
+    .await
+    .unwrap();
+    let table = PriceTable::parse(PRICES, PriceVersion::new("abc1234").unwrap()).unwrap();
+    let entry = ak_ledger::price(
+        &table,
+        EntryDraft {
+            tenant_id: tenant,
+            run_id: run.id,
+            role: "dev".into(),
+            profile: "dev-subscription".into(),
+            provider: "subscription".into(),
+            model: "test-medium".into(),
+            usage: Usage {
+                input_tokens: 100,
+                cache_write_tokens: 10,
+                cache_write_ttl: CacheTtl::OneHour,
+                cache_read_tokens: 1000,
+                output_tokens: 50,
+                provider_cost_micros: None,
+            },
+        },
+    );
+    let stored = LedgerRepository::new(pool.clone())
+        .append(&entry)
+        .await
+        .unwrap();
+    (issue, run.id.as_uuid(), stored.id)
+}
+
+/// Issue `blocked` por cancelación humana (leased → blocked).
+async fn blocked_issue(pool: &PgPool, tenant: TenantId) -> IssueRecord {
+    let (issue, _, _) = leased_with_run(pool, tenant, "bloqueado").await;
+    let mut conn = pool.acquire().await.unwrap();
+    let job: Uuid = sqlx::query_scalar("SELECT id FROM jobs WHERE issue_id = $1")
+        .bind(issue.id.as_uuid())
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    jobs::release(
+        &mut conn,
+        ak_domain::JobId::from_uuid(job),
+        JobEvent::Cancel,
+    )
+    .await
+    .unwrap();
+    let stored = issues::get(&mut conn, issue.id).await.unwrap().unwrap();
+    assert_eq!(stored.state, IssueState::Blocked);
+    stored
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn writes_without_authorization_are_401_never_404(pool: PgPool) {
+    let api = Api::new(&pool).await;
+    let missing = Uuid::now_v7();
+    let cases = [
+        (Method::POST, "/v1/issues".to_owned()),
+        (Method::POST, format!("/v1/issues/{missing}/reopen")),
+        (Method::POST, format!("/v1/approvals/{missing}/approve")),
+        (Method::POST, format!("/v1/approvals/{missing}/reject")),
+        (Method::POST, "/v1/no-existe".to_owned()),
+        (Method::DELETE, "/v1/issues".to_owned()),
+        (Method::GET, format!("/v1/issues/{missing}")),
+    ];
+    for (method, uri) in &cases {
+        let (status, body) = api.call(method.clone(), uri, None, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+        assert_eq!(body["error"], "missing_credentials", "{method} {uri}");
+    }
+
+    let forged = format!("ak_{}_{}", "0".repeat(16), "0".repeat(64));
+    for key in ["basura", forged.as_str()] {
+        let (status, body) = api.call(Method::POST, &cases[1].1, Some(key), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"], "invalid_credentials");
+    }
+
+    // Prefijo real con secreto equivocado.
+    let real = api.key(api.tenant, "ana", &[Scope::Operate]).await;
+    let wrong = format!(
+        "{}{}",
+        &real[..real.len() - 1],
+        if real.ends_with('0') { "1" } else { "0" }
+    );
+    let (status, _) = api
+        .call(Method::POST, &cases[1].1, Some(&wrong), None)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Con key válida, la ruta inexistente sí es 404.
+    let (status, _) = api
+        .call(Method::GET, "/v1/no-existe", Some(&real), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = api.call(Method::POST, &cases[1].1, Some(&real), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn read_key_trying_to_approve_gets_403(pool: PgPool) {
+    let api = Api::new(&pool).await;
+    let read = api.key(api.tenant, "ana", &[Scope::Read]).await;
+    let operate = api
+        .key(api.tenant, "ana", &[Scope::Read, Scope::Operate])
+        .await;
+    let approve = api.key(api.tenant, "ana", &[Scope::Approve]).await;
+    let id = Uuid::now_v7();
+    let decision = json!({ "artifact_hash": "sha256:abc" });
+    for action in ["approve", "reject"] {
+        let uri = format!("/v1/approvals/{id}/{action}");
+        for key in [&read, &operate] {
+            let (status, body) = api
+                .call(Method::POST, &uri, Some(key), Some(decision.clone()))
+                .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{action}");
+            assert_eq!(body["error"], "insufficient_scope");
+        }
+        let (status, _) = api
+            .call(Method::POST, &uri, Some(&approve), Some(decision.clone()))
+            .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{action}");
+    }
+
+    // `read` tampoco opera; `approve` lee pero no opera.
+    let body = json!({ "role": "dev", "title": "x" });
+    for key in [&read, &approve] {
+        let (status, _) = api
+            .call(Method::POST, "/v1/issues", Some(key), Some(body.clone()))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let (status, _) = api
+        .call(Method::GET, "/v1/issues", Some(&approve), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn revoked_key_is_rejected_and_revocation_is_audited(pool: PgPool) {
+    let api = Api::new(&pool).await;
+    let key = api.key(api.tenant, "ana", &[Scope::Read]).await;
+    let (status, _) = api.call(Method::GET, "/v1/issues", Some(&key), None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let prefix = &key[3..19];
+    let mut conn = api.app.acquire().await.unwrap();
+    assert!(api_keys::revoke(&mut conn, prefix, "beto").await.unwrap());
+    assert!(!api_keys::revoke(&mut conn, prefix, "beto").await.unwrap());
+    let (status, _) = api.call(Method::GET, "/v1/issues", Some(&key), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let payloads: Vec<Value> =
+        sqlx::query_scalar("SELECT payload FROM events WHERE kind LIKE 'api_key.%' ORDER BY seq")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(payloads.len(), 2);
+    assert_eq!(payloads[0]["owner"], "ana");
+    assert_eq!(payloads[1]["by"], "beto");
+    let secret = &key[20..];
+    for p in &payloads {
+        let text = p.to_string();
+        assert!(!text.contains(secret) && !text.contains("sha256"), "{text}");
+    }
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn reopen_is_human_records_the_key_owner_and_needs_operate(pool: PgPool) {
+    let api = Api::new(&pool).await;
+    let blocked = blocked_issue(&pool, api.tenant).await;
+    let read = api
+        .key(api.tenant, "ana", &[Scope::Read, Scope::Approve])
+        .await;
+    let operate = api
+        .key(api.tenant, "carla@example.com", &[Scope::Operate])
+        .await;
+    let uri = format!("/v1/issues/{}/reopen", blocked.id);
+
+    let (status, _) = api.call(Method::POST, &uri, Some(&read), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, body) = api.call(Method::POST, &uri, Some(&operate), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "queued");
+    assert_eq!(body["requeue_reason"], "reopen");
+    assert_eq!(body["block_reason"], Value::Null);
+    let human: String =
+        sqlx::query_scalar("SELECT payload->>'human' FROM events WHERE kind = 'issue.reopened'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(human, "carla@example.com");
+
+    let (status, body) = api.call(Method::POST, &uri, Some(&operate), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    // De otro tenant: no existe para esta key.
+    let other = api
+        .key(
+            TenantId::from_uuid(Uuid::now_v7()),
+            "dora",
+            &[Scope::Operate],
+        )
+        .await;
+    let (status, _) = api.call(Method::POST, &uri, Some(&other), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn create_issue_follows_the_akctl_path(pool: PgPool) {
+    let api = Api::new(&pool).await;
+    let operate = api.key(api.tenant, "ana", &[Scope::Operate]).await;
+    let (status, body) = api
+        .call(
+            Method::POST,
+            "/v1/issues",
+            Some(&operate),
+            Some(
+                json!({ "role": "dev", "title": "Arreglar CI", "body": "detalle",
+                "verify_cmd": "test -d .", "max_attempts": 2 }),
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["state"], "open");
+    assert_eq!(body["max_attempts"], 2);
+
+    let id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        issues::is_actionable(&mut conn, ak_domain::IssueId::from_uuid(id))
+            .await
+            .unwrap()
+    );
+    let (source, payload): (String, Value) = sqlx::query_as(
+        "SELECT e.source::text, e.payload FROM events e JOIN issues i
+            ON i.created_from_event = e.id WHERE i.id = $1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(source, "internal");
+    assert_eq!(payload["requested_by"], "api:ana");
+    assert_eq!(payload["verify_cmd"], "test -d .");
+
+    for bad in [
+        json!({ "role": "", "title": "x" }),
+        json!({ "role": "dev", "title": "x", "max_attempts": 21 }),
+        json!({ "role": "dev", "title": "x", "inesperado": 1 }),
+        json!({ "title": "x" }),
+    ] {
+        let (status, _) = api
+            .call(
+                Method::POST,
+                "/v1/issues",
+                Some(&operate),
+                Some(bad.clone()),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn pagination_by_cursor_walks_every_item_once_and_isolates_tenants(pool: PgPool) {
+    let api = Api::new(&pool).await;
+    for n in 0..5 {
+        new_issue(&pool, api.tenant, &format!("issue {n}")).await;
+    }
+    new_issue(&pool, TenantId::from_uuid(Uuid::now_v7()), "ajeno").await;
+    let key = api.key(api.tenant, "ana", &[Scope::Read]).await;
+
+    let mut seen = Vec::new();
+    let mut uri = "/v1/issues?limit=2".to_owned();
+    loop {
+        let (status, body) = api.call(Method::GET, &uri, Some(&key), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for item in body["items"].as_array().unwrap() {
+            seen.push(item["title"].as_str().unwrap().to_owned());
+        }
+        match body["next_cursor"].as_str() {
+            Some(cursor) => uri = format!("/v1/issues?limit=2&cursor={cursor}"),
+            None => break,
+        }
+    }
+    assert_eq!(seen.len(), 5, "{seen:?}");
+    assert_eq!(seen.iter().collect::<BTreeSet<_>>().len(), 5);
+    assert!(!seen.contains(&"ajeno".to_owned()));
+
+    let mut seqs = Vec::new();
+    let mut uri = "/v1/events?kind=issue.requested&limit=2".to_owned();
+    loop {
+        let (_, body) = api.call(Method::GET, &uri, Some(&key), None).await;
+        for item in body["items"].as_array().unwrap() {
+            seqs.push(item["seq"].as_i64().unwrap());
+        }
+        match body["next_cursor"].as_str() {
+            Some(cursor) => {
+                uri = format!("/v1/events?kind=issue.requested&limit=2&cursor={cursor}")
+            }
+            None => break,
+        }
+    }
+    assert_eq!(seqs.len(), 5);
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+
+    for bad in [
+        "/v1/issues?cursor=xyz",
+        "/v1/issues?limit=0",
+        "/v1/events?cursor=-3",
+    ] {
+        let (status, _) = api.call(Method::GET, bad, Some(&key), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn app_user_only_reads_api_keys(pool: PgPool) {
+    let api = Api::new(&pool).await;
+    api.key(api.tenant, "ana", &[Scope::Read]).await;
+    let mut conn = api.app.acquire().await.unwrap();
+    let attacks = [
+        "INSERT INTO api_keys (tenant_id, prefix, secret_sha256, owner, scopes)
+         VALUES (gen_random_uuid(), '0123456789abcdef', repeat('a', 64), 'x', '{read}')",
+        "INSERT INTO api_keys (tenant_id, prefix, secret_sha256, owner, scopes)
+         SELECT tenant_id, prefix, secret_sha256, owner, scopes FROM api_keys
+         ON CONFLICT (prefix) DO UPDATE SET scopes = '{read,operate,approve}'",
+        "UPDATE api_keys SET scopes = '{read,operate,approve}'",
+        "UPDATE api_keys SET revoked_at = NULL",
+        "DELETE FROM api_keys",
+        "TRUNCATE api_keys",
+        "ALTER TABLE api_keys DISABLE TRIGGER USER",
+    ];
+    for statement in attacks {
+        let err = sqlx::query(statement)
+            .execute(&mut *conn)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            sqlstate(&err).as_deref(),
+            Some("42501"),
+            "{statement}: {err}"
+        );
+    }
+
+    // Scope desconocido o key sin scopes: el CHECK lo rechaza también por la función.
+    for scopes in [vec!["root".to_owned()], vec![]] {
+        let generated = ak_api::generate_key().unwrap();
+        let err = api_keys::create(
+            &mut conn,
+            &api_keys::NewApiKey {
+                tenant_id: api.tenant,
+                prefix: generated.prefix,
+                secret_sha256: generated.secret_sha256,
+                owner: "ana".into(),
+                label: String::new(),
+                scopes,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("api_keys"), "{err}");
+    }
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn even_the_owner_can_only_revoke_once(pool: PgPool) {
+    let api = Api::new(&pool).await;
+    api.key(api.tenant, "ana", &[Scope::Read]).await;
+    let insert_revoked = "INSERT INTO api_keys (tenant_id, prefix, secret_sha256, owner, scopes,
+            revoked_at, revoked_by)
+         VALUES (gen_random_uuid(), 'fedcba9876543210', repeat('a', 64), 'x', '{read}', now(), 'x')";
+    for statement in [
+        insert_revoked,
+        "UPDATE api_keys SET scopes = '{read,approve}'",
+        "UPDATE api_keys SET revoked_at = now()",
+    ] {
+        let err = sqlx::query(statement).execute(&pool).await.unwrap_err();
+        assert_eq!(
+            sqlstate(&err).as_deref(),
+            Some("23514"),
+            "{statement}: {err}"
+        );
+    }
+    sqlx::query("UPDATE api_keys SET revoked_at = now(), revoked_by = 'ana'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let err = sqlx::query("UPDATE api_keys SET revoked_at = NULL, revoked_by = NULL")
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(&err).as_deref(), Some("23514"), "{err}");
+}
+
+/// (método, plantilla del OpenAPI, uri real, key, cuerpo, estado esperado)
+type Case<'a> = (Method, &'a str, String, Option<&'a str>, Option<Value>, u16);
+
+/// Test de contrato: recorre cada operación del OpenAPI generado y valida estado y cuerpo de
+/// cada respuesta contra el schema declarado para ese estado.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
+    let api = Api::new(&pool).await;
+    let spec: Value = serde_json::from_str(&ak_api::openapi_json()).unwrap();
+    let (issue, run_id, _) = leased_with_run(&pool, api.tenant, "con corrida").await;
+    let blocked = blocked_issue(&pool, api.tenant).await;
+    let event_id: Uuid = sqlx::query_scalar("SELECT id FROM events ORDER BY seq LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let read = api.key(api.tenant, "ana", &[Scope::Read]).await;
+    let operate = api.key(api.tenant, "ana", &[Scope::Operate]).await;
+    let approve = api.key(api.tenant, "ana", &[Scope::Approve]).await;
+    let missing = Uuid::now_v7();
+    let decision = json!({ "artifact_hash": "sha256:abc" });
+    let new_issue = json!({ "role": "dev", "title": "por contrato" });
+
+    // (método, plantilla del OpenAPI, uri real, key, cuerpo, estado esperado)
+    let cases: Vec<Case> = vec![
+        (
+            Method::GET,
+            "/v1/issues",
+            "/v1/issues".into(),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/issues",
+            "/v1/issues?state=blocked&role=dev&limit=1".into(),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/issues",
+            "/v1/issues?limit=500".into(),
+            Some(&read),
+            None,
+            400,
+        ),
+        (
+            Method::GET,
+            "/v1/issues",
+            "/v1/issues".into(),
+            None,
+            None,
+            401,
+        ),
+        (
+            Method::POST,
+            "/v1/issues",
+            "/v1/issues".into(),
+            Some(&operate),
+            Some(new_issue.clone()),
+            201,
+        ),
+        (
+            Method::POST,
+            "/v1/issues",
+            "/v1/issues".into(),
+            Some(&read),
+            Some(new_issue.clone()),
+            403,
+        ),
+        (
+            Method::POST,
+            "/v1/issues",
+            "/v1/issues".into(),
+            Some(&operate),
+            Some(json!({})),
+            422,
+        ),
+        (
+            Method::GET,
+            "/v1/issues/{id}",
+            format!("/v1/issues/{}", issue.id),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/issues/{id}",
+            format!("/v1/issues/{missing}"),
+            Some(&read),
+            None,
+            404,
+        ),
+        (
+            Method::GET,
+            "/v1/issues/{id}",
+            "/v1/issues/no-uuid".into(),
+            Some(&read),
+            None,
+            400,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/reopen",
+            format!("/v1/issues/{}/reopen", blocked.id),
+            Some(&operate),
+            None,
+            200,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/reopen",
+            format!("/v1/issues/{}/reopen", blocked.id),
+            Some(&operate),
+            None,
+            409,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/reopen",
+            format!("/v1/issues/{missing}/reopen"),
+            Some(&operate),
+            None,
+            404,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/reopen",
+            format!("/v1/issues/{missing}/reopen"),
+            Some(&read),
+            None,
+            403,
+        ),
+        (
+            Method::GET,
+            "/v1/runs",
+            "/v1/runs".into(),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/runs",
+            format!("/v1/runs?issue_id={}", issue.id),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/runs/{id}",
+            format!("/v1/runs/{run_id}"),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/runs/{id}",
+            format!("/v1/runs/{missing}"),
+            Some(&read),
+            None,
+            404,
+        ),
+        (
+            Method::GET,
+            "/v1/ledger",
+            "/v1/ledger".into(),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/ledger",
+            format!("/v1/ledger?run_id={run_id}&limit=1"),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/events",
+            "/v1/events?limit=3".into(),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/events",
+            "/v1/events?kind=issue.requested".into(),
+            Some(&approve),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/events/{id}",
+            format!("/v1/events/{event_id}"),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/events/{id}",
+            format!("/v1/events/{missing}"),
+            Some(&read),
+            None,
+            404,
+        ),
+        (
+            Method::GET,
+            "/v1/roles",
+            "/v1/roles".into(),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/roles/{name}",
+            "/v1/roles/dev".into(),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/roles/{name}",
+            "/v1/roles/nadie".into(),
+            Some(&read),
+            None,
+            404,
+        ),
+        (
+            Method::POST,
+            "/v1/approvals/{id}/approve",
+            format!("/v1/approvals/{missing}/approve"),
+            Some(&read),
+            Some(decision.clone()),
+            403,
+        ),
+        (
+            Method::POST,
+            "/v1/approvals/{id}/approve",
+            format!("/v1/approvals/{missing}/approve"),
+            Some(&approve),
+            Some(decision.clone()),
+            501,
+        ),
+        (
+            Method::POST,
+            "/v1/approvals/{id}/approve",
+            format!("/v1/approvals/{missing}/approve"),
+            Some(&approve),
+            Some(json!({})),
+            422,
+        ),
+        (
+            Method::POST,
+            "/v1/approvals/{id}/reject",
+            format!("/v1/approvals/{missing}/reject"),
+            Some(&operate),
+            Some(decision.clone()),
+            403,
+        ),
+        (
+            Method::POST,
+            "/v1/approvals/{id}/reject",
+            format!("/v1/approvals/{missing}/reject"),
+            Some(&approve),
+            Some(decision.clone()),
+            501,
+        ),
+        (
+            Method::POST,
+            "/v1/approvals/{id}/reject",
+            format!("/v1/approvals/{missing}/reject"),
+            None,
+            Some(decision.clone()),
+            401,
+        ),
+    ];
+
+    let mut exercised = BTreeSet::new();
+    for (method, template, uri, key, body, expected) in cases {
+        let (status, value) = api.call(method.clone(), &uri, key, body).await;
+        assert_eq!(status.as_u16(), expected, "{method} {uri}: {value}");
+        let op = &spec["paths"][template][method.as_str().to_lowercase()];
+        assert!(op.is_object(), "{method} {template} no está en el OpenAPI");
+        let response = &op["responses"][status.as_str()];
+        assert!(
+            response.is_object(),
+            "{method} {template}: {status} no está documentado"
+        );
+        let schema = &response["content"]["application/json"]["schema"];
+        assert!(
+            schema.is_object(),
+            "{method} {template} {status} sin schema"
+        );
+        let root = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "components": spec["components"],
+            "allOf": [schema],
+        });
+        let validator = jsonschema::validator_for(&root).unwrap();
+        let errors: Vec<String> = validator
+            .iter_errors(&value)
+            .map(|e| e.to_string())
+            .collect();
+        assert!(
+            errors.is_empty(),
+            "{method} {uri} ({status}): {errors:?}\n{value}"
+        );
+        // El validador no es vacuo: un cuerpo con otra forma no pasa.
+        assert!(!validator.is_valid(&json!({ "items": 1, "error": 2 })));
+        exercised.insert((method.as_str().to_lowercase(), template.to_owned()));
+    }
+
+    for (path, item) in spec["paths"].as_object().unwrap() {
+        for method in item.as_object().unwrap().keys() {
+            assert!(
+                exercised.contains(&(method.clone(), path.clone())),
+                "el test de contrato no cubre {method} {path}"
+            );
+        }
+    }
+}

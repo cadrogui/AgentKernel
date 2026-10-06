@@ -5,7 +5,7 @@
 use std::error::Error;
 use std::process::ExitCode;
 
-use ak_cli::{Command, create_issue, parse_args, render_text, status};
+use ak_cli::{Command, create_issue, create_key, parse_args, render_text, revoke_key, status};
 use ak_domain::TenantId;
 use ak_store::DbConfig;
 
@@ -38,6 +38,20 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 "issue {} creado (rol {}, estado open, intentos máx. {})",
                 issue.id, issue.role, issue.max_attempts
             );
+        }
+        Command::CreateKey(request) => {
+            let key = create_key(&pool, tenant, &request).await?;
+            println!(
+                "key {} creada (prefijo {}). Guardala ahora: no se vuelve a mostrar.",
+                key.id, key.prefix
+            );
+            println!("{}", key.token.expose());
+        }
+        Command::RevokeKey { prefix, by } => {
+            if !revoke_key(&pool, &prefix, &by).await? {
+                return Err(format!("no hay una key vigente con prefijo {prefix}").into());
+            }
+            println!("key {prefix} revocada");
         }
         Command::Status { json } => {
             let report = status(&pool).await?;

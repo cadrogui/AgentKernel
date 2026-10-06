@@ -139,6 +139,48 @@ impl LedgerRepository {
     }
 }
 
+/// Página de asientos de un tenant, del más nuevo al más viejo (API, E9-S1). El cursor es
+/// `(recorded_at, id)` del último asiento de la página; `None` si no hay más.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerPage {
+    pub entries: Vec<LedgerEntry>,
+    pub next: Option<(DateTime<Utc>, Uuid)>,
+}
+
+impl LedgerRepository {
+    pub async fn page(
+        &self,
+        tenant: TenantId,
+        run_id: Option<RunId>,
+        after: Option<(DateTime<Utc>, Uuid)>,
+        limit: i64,
+    ) -> Result<LedgerPage, LedgerError> {
+        let sql = format!(
+            "SELECT {COLUMNS} FROM ledger_entries \
+             WHERE tenant_id = $1 AND ($2::uuid IS NULL OR run_id = $2) \
+               AND ($3::timestamptz IS NULL OR (recorded_at, id) < ($3, $4)) \
+             ORDER BY recorded_at DESC, id DESC LIMIT $5"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(tenant.as_uuid())
+            .bind(run_id.map(|r| r.as_uuid()))
+            .bind(after.map(|(at, _)| at))
+            .bind(after.map(|(_, id)| id))
+            .bind(limit + 1)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut entries = rows.iter().map(from_row).collect::<Result<Vec<_>, _>>()?;
+        let limit = usize::try_from(limit).unwrap_or(0);
+        let next = if entries.len() > limit {
+            entries.truncate(limit);
+            entries.last().map(|e| (e.recorded_at, e.id))
+        } else {
+            None
+        };
+        Ok(LedgerPage { entries, next })
+    }
+}
+
 fn to_i64(v: u64, field: &'static str) -> Result<i64, LedgerError> {
     i64::try_from(v).map_err(|_| LedgerError::OutOfRange(field))
 }
