@@ -49,6 +49,8 @@ _demo sandbox:
     cargo build --quiet -p ak-server -p ak-worker -p ak-cli
     bin="${CARGO_TARGET_DIR:-target}/debug"
     workspaces="$(mktemp -d "${TMPDIR:-/tmp}/ak-demo.XXXXXX")"
+    # Tabla de ruteo de referencia (E2-S1) para el router del server y del worker.
+    export AK_ROUTING_FILE="${AK_ROUTING_FILE:-$PWD/crates/rules/fixtures/routing.toml}"
     # akctl opera por la API (ADR-0024): server propio en un puerto libre (8080 suele estar
     # tomado) y una key de la demo creada con el rol administrativo, revocada al salir.
     port="${AK_DEMO_PORT:-$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')}"

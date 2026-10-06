@@ -137,7 +137,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un payload con firma inválida, cuando llega, entonces responde 401 y no se escribe ningún evento.
   - Dado cada fixture, cuando se normaliza, entonces produce el `CanonicalEvent` esperado (snapshot test) con `subject.repo` y `subject.pr` correctos.
   - Dado un `check_suite.completed` con conclusión `failure`, cuando se normaliza, entonces el payload incluye solo los checks fallidos y sus URLs, nunca el log completo.
-  - Dado un webhook causado por el propio actor de la plataforma (comentario, push o review hechos con la identidad del agente), cuando se normaliza, entonces el evento queda marcado como propio (`subject.self_actor = true`) para que no se asocie al issue ni dispare `PendingEvents` (eco del agente, ADR-0003).
+  - Dado un webhook causado por el propio actor de la plataforma (comentario, push o review hechos con la identidad del agente), cuando se normaliza, entonces el evento queda marcado como propio (`subject.self_actor = true`, escrito solo después de verificar la identidad del emisor) para que no se asocie al issue ni dispare `PendingEvents` (eco del agente, ADR-0003 y ADR-0020).
   - Dado un webhook de un tercero, con firma válida y `"actor": "self"` (o `self_actor`) en el cuerpo, cuando se normaliza, entonces `subject.self_actor` queda ausente o en `false`: la marca sale solo de la identidad verificada del emisor (`sender.login` o app id configurados), nunca de un campo del payload (ADR-0023).
 - Fuera de alcance: GitLab (E12-S1).
 
@@ -189,7 +189,9 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado `check_suite.completed` fallido sobre un PR abierto por un agente, cuando se enruta, entonces produce `update_issue` sobre el issue del PR con el resumen de checks fallidos.
   - Dado un evento sin regla, cuando se enruta, entonces se registra `rules.unmatched` y no se crea trabajo.
   - Dado el set de fixtures de ingress, cuando corre el test de cobertura de reglas, entonces cada `kind` conocido tiene al menos una regla o una exclusión explícita.
-  - Dado un evento marcado como propio del actor de la plataforma (E1-S2), cuando se enruta, entonces no se asocia al issue (`attach_event`) ni crea trabajo: se registra como anotación y no dispara `PendingEvents`.
+  - Dado un evento marcado como propio del actor de la plataforma (E1-S2: `subject.self_actor = true`) con `source` que puede verificar al emisor (`github`, `internal`), cuando se enruta, entonces no se asocia al issue (`attach_event`) ni crea trabajo: se registra como anotación y no dispara `PendingEvents`.
+  - Dado un evento de una fuente que no verifica al emisor (`alertmanager`, `grafana`, `hook`) con `subject.self_actor = true`, o cualquier evento con `payload.actor = "self"`, cuando se enruta, entonces la marca no tiene efecto (una alerta crea su issue igual).
+  - Dado N eventos con la misma huella nueva enrutados en paralelo, cuando terminan, entonces hay un solo issue activo con esa huella.
 - Fuera de alcance: recarga en caliente de reglas.
 
 ### E2-S2 · Coalescing por ventanas

@@ -378,6 +378,15 @@
             }
           },
           {
+            "name": "objective_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,
@@ -683,6 +692,85 @@
         ]
       }
     },
+    "/v1/key_results/{id}": {
+      "get": {
+        "tags": [
+          "objectives"
+        ],
+        "operationId": "get_key_result",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Id del key result",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeyResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "read"
+            ]
+          }
+        ]
+      }
+    },
     "/v1/ledger": {
       "get": {
         "tags": [
@@ -765,6 +853,467 @@
           {
             "api_key": [
               "read"
+            ]
+          }
+        ]
+      }
+    },
+    "/v1/objectives": {
+      "get": {
+        "tags": [
+          "objectives"
+        ],
+        "operationId": "list_objectives",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ObjectiveStatus"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 200,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ObjectivePage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "read"
+            ]
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "objectives"
+        ],
+        "summary": "Define un objetivo con sus KR en una transacción. Acción humana: el dueño de la key queda\ncomo `created_by` y en `objective.created` / `key_result.added`.",
+        "operationId": "create_objective",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateObjective"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Objective"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Sin conexión de operador",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "operate"
+            ]
+          }
+        ]
+      }
+    },
+    "/v1/objectives/{id}": {
+      "get": {
+        "tags": [
+          "objectives"
+        ],
+        "operationId": "get_objective",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Id del objetivo",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Objective"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "read"
+            ]
+          }
+        ]
+      }
+    },
+    "/v1/objectives/{id}/close": {
+      "post": {
+        "tags": [
+          "objectives"
+        ],
+        "summary": "Cierre humano de un objetivo activo (no cumplido, abandonado o reemplazado). El cierre por\ncumplimiento (`done`) lo hace el plano de control, no este endpoint.",
+        "operationId": "close_objective",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Id del objetivo",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Objective"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "El objetivo ya no está activo",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Sin conexión de operador",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "operate"
+            ]
+          }
+        ]
+      }
+    },
+    "/v1/objectives/{id}/key_results": {
+      "post": {
+        "tags": [
+          "objectives"
+        ],
+        "summary": "Agrega un KR a un objetivo activo. Acción humana, como definir el objetivo.",
+        "operationId": "add_key_result",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Id del objetivo",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateKeyResult"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeyResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "El objetivo no está activo",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Sin conexión de operador",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "operate"
             ]
           }
         ]
@@ -1151,6 +1700,17 @@
           "pending_events_limit"
         ]
       },
+      "Comparator": {
+        "type": "string",
+        "description": "Comparación de `current` contra `target`; `met` la calcula el plano de control.",
+        "enum": [
+          "<",
+          "<=",
+          ">",
+          ">=",
+          "=="
+        ]
+      },
       "Count": {
         "type": "object",
         "required": [
@@ -1208,6 +1768,97 @@
               "null"
             ],
             "format": "int32"
+          },
+          "objective_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Objetivo al que contribuye (E8-S3): activo y del mismo tenant."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CreateKeyResult": {
+        "type": "object",
+        "required": [
+          "metric",
+          "comparator",
+          "target",
+          "source",
+          "query"
+        ],
+        "properties": {
+          "metric": {
+            "type": "string"
+          },
+          "comparator": {
+            "$ref": "#/components/schemas/Comparator"
+          },
+          "target": {
+            "type": "number",
+            "format": "double"
+          },
+          "source": {
+            "$ref": "#/components/schemas/MetricSource"
+          },
+          "query": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "CreateObjective": {
+        "type": "object",
+        "description": "Definición humana de un objetivo con sus KR (al menos uno, hasta 20).",
+        "required": [
+          "title",
+          "owner_role",
+          "key_results"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "owner_role": {
+            "type": "string"
+          },
+          "deadline": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "stall_after_runs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Corridas sin progreso hasta `objective.stalled`, 1..=100 (por defecto 5).",
+            "maximum": 100,
+            "minimum": 1
+          },
+          "stall_after_days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Días sin progreso hasta `objective.stalled`, 1..=365 (por defecto 7).",
+            "maximum": 365,
+            "minimum": 1
+          },
+          "key_results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CreateKeyResult"
+            }
           }
         },
         "additionalProperties": false
@@ -1467,6 +2118,80 @@
           "failed"
         ]
       },
+      "KeyResult": {
+        "type": "object",
+        "required": [
+          "id",
+          "objective_id",
+          "metric",
+          "comparator",
+          "target",
+          "source",
+          "query",
+          "met",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "objective_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "metric": {
+            "type": "string"
+          },
+          "comparator": {
+            "$ref": "#/components/schemas/Comparator"
+          },
+          "target": {
+            "type": "number",
+            "format": "double"
+          },
+          "source": {
+            "$ref": "#/components/schemas/MetricSource"
+          },
+          "query": {
+            "type": "string"
+          },
+          "current": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "`null` hasta la primera medición."
+          },
+          "met": {
+            "type": "boolean"
+          },
+          "measured_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Último error de la fuente; `null` tras una medición buena."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
       "LedgerEntry": {
         "type": "object",
         "description": "Asiento del ledger (invariante 3). Inmutable.",
@@ -1577,6 +2302,140 @@
             ]
           }
         }
+      },
+      "MetricSource": {
+        "type": "string",
+        "description": "`verifier`: métrica local (`issues_done`, `issues_done_pct`); `prometheus`: PromQL;\n`forge`: consulta a la forja (todavía sin conector: el KR queda con `last_error`).",
+        "enum": [
+          "verifier",
+          "prometheus",
+          "forge"
+        ]
+      },
+      "Objective": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "description",
+          "owner_role",
+          "status",
+          "stall_after_runs",
+          "stall_after_days",
+          "runs_without_progress",
+          "last_progress_at",
+          "created_by",
+          "created_at",
+          "updated_at",
+          "key_results"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "title": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "owner_role": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ObjectiveStatus"
+          },
+          "deadline": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "stall_after_runs": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "stall_after_days": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "runs_without_progress": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "last_progress_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "stalled_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Momento en que se emitió `objective.stalled`; se limpia con progreso."
+          },
+          "created_by": {
+            "type": "string"
+          },
+          "closed_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "ended_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "key_results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/KeyResult"
+            }
+          }
+        }
+      },
+      "ObjectivePage": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Objective"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ObjectiveStatus": {
+        "type": "string",
+        "enum": [
+          "active",
+          "done",
+          "closed"
+        ]
       },
       "RequeueReason": {
         "type": "string",
@@ -1915,6 +2774,10 @@
     {
       "name": "approvals",
       "description": "Decisiones R3 (E6-S3)"
+    },
+    {
+      "name": "objectives",
+      "description": "Objetivos y key results (E8-S3)"
     }
   ]
 }
