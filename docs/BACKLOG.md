@@ -71,7 +71,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 - Alcance: tipos `Issue`, `Job`, `Run`, `Approval`, `Procedure`, `CanonicalEvent`, `Usage`, `RiskClass`; transiciones según `docs/ARCHITECTURE.md §6`; serialización serde estable.
 - Criterios de aceptación:
   - Dado un `Issue` en `done`, cuando se intenta `lease()`, entonces devuelve `Err(InvalidTransition)` y el estado no cambia.
-  - Dado cualquier secuencia aleatoria de transiciones válidas (proptest), cuando se aplica, entonces el estado final es alcanzable según el diagrama y nunca hay dos estados terminales consecutivos.
+  - Dado cualquier secuencia aleatoria de transiciones válidas (proptest), cuando se aplica, entonces el estado final es alcanzable según el diagrama y ninguna transición sale de un estado terminal (terminales por entidad en `docs/ARCHITECTURE.md §6`; reformulado por el riesgo R8).
   - Dado un `Approval` cuyo `artifact_hash` cambia, cuando se evalúa, entonces pasa a `superseded`.
 - Fuera de alcance: persistencia (va en `store`).
 
@@ -454,11 +454,11 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 - Rust, `crates/policy`, `crates/scheduler`
 - Patrón: Process Manager / Saga con estado persistido
 - Objetivo: que una acción R3 espere a un humano sin gastar tokens y sin poder saltarse el control.
-- Alcance: `approval_request` emitido por el PEP con `artifact_hash` (hash del plan, del diff o del comando normalizado); la corrida termina con handoff; tarjeta al canal; decisión humana autenticada; timeout configurable → `rejected` (nunca aprobación tácita); `superseded` si cambia el hash; al aprobar, el broker emite credencial atada a `approval_id` y el scheduler programa el wake en frío.
+- Alcance: `approval_request` emitido por el PEP con `artifact_hash` (hash del plan, del diff o del comando normalizado); la corrida termina con handoff; tarjeta al canal; decisión humana autenticada; timeout configurable → `expired`, que equivale a un rechazo (nunca aprobación tácita); `superseded` si cambia el hash; al aprobar, el broker emite credencial atada a `approval_id` y el scheduler programa el wake en frío.
 - Criterios de aceptación:
   - Dado un `approval_request`, cuando se crea, entonces la corrida ya terminó y `runs.state == finished` con `handoff` escrito.
   - Dado una aprobación vigente y un plan cuyo hash cambió, cuando el agente intenta aplicar, entonces el PEP bloquea y la aprobación pasa a `superseded`.
-  - Dado una solicitud sin respuesta tras el timeout, cuando vence, entonces pasa a `rejected` con motivo `expired` y el issue a `blocked`.
+  - Dado una solicitud sin respuesta tras el timeout, cuando vence, entonces pasa a `expired` (equivale a rechazo; ver `docs/ARCHITECTURE.md §6`) y el issue a `blocked`.
   - Dado un intento de aprobación desde una identidad no autorizada o desde un agente, cuando llega, entonces se rechaza y queda auditado.
 - Fuera de alcance: aprobaciones multi-firma.
 

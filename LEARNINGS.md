@@ -123,4 +123,24 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: el selftest inyecta dependencias de path, que cambian el lock; `--locked` convierte cualquier cambio de grafo en error genérico.
 - Regla: la guarda resuelve el grafo sin `--locked` y falla si no puede resolverlo; el `--locked` es responsabilidad del build del CI.
 - Trigger: agregar flags de cargo a una guarda con selftest.
+
+### L-016 · Agente en worktree: comandos compuestos rechazados · 2026-10-05 · estado: ACTIVA
+- Síntoma: la guarda del worktree rechazó `cd ... && git status`, globs y heredocs (`cat >> archivo <<EOF`); se perdieron varias vueltas.
+- Causa raíz: la guarda no puede probar que un comando compuesto, o con globs que podrían resolver a git, se queda dentro del worktree; además RTK reescribe los comandos.
+- Regla: en un worktree aislado, usar `git -C <worktree> ...` como comando simple, escribir archivos con Write/Edit y no con heredocs, y evitar globs en comandos que incluyan git.
+- Trigger: agente lanzado con `isolation: worktree`.
+- Aplicaciones: 2
+
+### L-017 · thiserror formatea campos con `Display` · 2026-10-05 · estado: ACTIVA
+- Síntoma: `#[error("... {decided}")]` no compiló porque el newtype `ArtifactHash` no implementa `Display`; luego un `sed` para arreglarlo dejó el atributo roto.
+- Causa raíz: thiserror usa `Display` para `{campo}` y `Debug` solo con `{campo:?}`. Un `sed` de una línea con comillas y paréntesis es frágil.
+- Regla: en mensajes de error, usar `{campo:?}` o argumentos explícitos (`decided.as_str()`); para ediciones con comillas o de varias líneas usar Edit, no `sed`.
+- Trigger: `#[error(...)]` que interpola un newtype; cualquier `sed -i` con comillas anidadas.
+- Aplicaciones: 1
+
+### L-018 · Clippy `single_match` frente al estilo de match exhaustivo · 2026-10-05 · estado: ACTIVA
+- Síntoma: `match res { Ok(x) => ..., Err(_) => {} }` hizo fallar `just lint` por `clippy::single_match`.
+- Causa raíz: la regla de `match` sin comodín aplica a los enums de estado, no a `Result`/`Option`; clippy pide `if let` en ese caso.
+- Regla: `match` exhaustivo sin `_` sobre enums del dominio; `if let` para un `Result`/`Option` con un solo brazo útil.
+- Trigger: `match` sobre `Result` u `Option` con un brazo vacío.
 - Aplicaciones: 1

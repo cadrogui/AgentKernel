@@ -1,1 +1,26 @@
 #![forbid(unsafe_code)]
+//! Tipos del dominio y máquinas de estado (E0-S3, `docs/ARCHITECTURE.md §6`, ADR-0014).
+//!
+//! Crate puro del plano de control: sin IO, sin reloj, sin generación de ids y sin LLM.
+
+mod approval;
+mod event;
+mod ids;
+mod issue;
+mod job;
+mod machine;
+mod procedure;
+mod risk;
+mod run;
+mod usage;
+
+pub use approval::{Approval, ApprovalError, ApprovalEvent, ApprovalState, ArtifactHash, HumanId};
+pub use event::{CanonicalEvent, DedupeKey, EventKind, EventSource, RawRef, Subject};
+pub use ids::{ApprovalId, CorrelationId, EventId, IssueId, JobId, ProcedureId, RunId, TenantId};
+pub use issue::{Issue, IssueEvent, IssueState};
+pub use job::{Job, JobEvent, JobState};
+pub use machine::{InvalidTransition, StateMachine};
+pub use procedure::{Procedure, ProcedureEvent, ProcedureState};
+pub use risk::RiskClass;
+pub use run::{Run, RunEvent, RunState};
+pub use usage::{CacheTtl, Usage};

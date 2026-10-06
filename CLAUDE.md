@@ -51,6 +51,8 @@ Convenciones del workspace:
 - Los paquetes se llaman `ak-<directorio>` (`crates/domain` → `ak-domain`); los binarios son `ak-server` y `ak-worker`.
 - Todo crate lleva `#![forbid(unsafe_code)]`, salvo `supervisor`, que usa `#![deny(unsafe_code)]` y habilita cada uso con `#[allow(unsafe_code)]` local más un comentario `SAFETY:`.
 - Lints compartidos en `[workspace.lints]` del `Cargo.toml` raíz; cada crate hereda con `[lints] workspace = true`.
+- Dependencias externas declaradas una vez en `[workspace.dependencies]`; cada crate usa `dep.workspace = true`. `ak-domain` no lee reloj ni genera ids (chrono sin `clock`, uuid sin `v4`/`v7`).
+- Máquinas de estado en `ak-domain`: `impl StateMachine` con `apply` total (`match` por evento, listando todos los estados, sin `_`); los tests comparan contra tablas escritas a mano de `ARCHITECTURE.md §6`. Un cambio de transición toca código, tabla del test y §6 a la vez.
 - Toolchain: Rust 1.92 (`rust-version` en el workspace; CI la fija con `dtolnay/rust-toolchain`).
 
 ## 1. REGLA DE ORO — Persistencia post-tarea (NO NEGOCIABLE)
