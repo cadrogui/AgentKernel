@@ -7,3 +7,12 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+ak-domain = { workspace = true }
+ak-drivers = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+uuid = { workspace = true }

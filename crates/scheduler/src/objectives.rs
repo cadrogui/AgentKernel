@@ -23,7 +23,9 @@ use uuid::Uuid;
 
 use crate::Clock;
 
-const PROMETHEUS_TIMEOUT: Duration = Duration::from_secs(10);
+pub const PROMETHEUS_TIMEOUT: Duration = Duration::from_secs(10);
+/// Tope del cuerpo de una respuesta de Prometheus: una consulta de un KR devuelve una serie.
+pub const PROMETHEUS_MAX_BODY: usize = 1024 * 1024;
 /// Objetivos activos por pasada periódica.
 const PERIODIC_BATCH: i64 = 500;
 
@@ -62,6 +64,7 @@ pub enum SourceError {
 pub struct Prometheus {
     base: String,
     client: reqwest::Client,
+    timeout: Duration,
 }
 
 #[derive(Deserialize)]
@@ -89,31 +92,67 @@ struct PromSample {
 
 impl Prometheus {
     pub fn new(base_url: &str) -> Result<Self, ObjectiveError> {
+        Self::with_timeout(base_url, PROMETHEUS_TIMEOUT)
+    }
+
+    /// Sin redirecciones (QA D4): la URL configurada es la única a la que se habla.
+    pub fn with_timeout(base_url: &str, timeout: Duration) -> Result<Self, ObjectiveError> {
         let client = reqwest::Client::builder()
-            .timeout(PROMETHEUS_TIMEOUT)
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| ObjectiveError::Http(e.to_string()))?;
         Ok(Self {
             base: base_url.trim_end_matches('/').to_owned(),
             client,
+            timeout,
         })
+    }
+
+    fn transport_error(&self, what: &str, e: reqwest::Error) -> SourceError {
+        if e.is_timeout() {
+            SourceError::Prometheus(format!(
+                "timeout: sin respuesta en {} s ({what})",
+                self.timeout.as_secs_f64()
+            ))
+        } else {
+            SourceError::Prometheus(format!("{what}: {}", e.without_url()))
+        }
     }
 
     /// Valor de una consulta instantánea. Exige un único resultado escalar o vector de una serie.
     pub async fn query(&self, promql: &str) -> Result<f64, SourceError> {
         let fail = |msg: String| SourceError::Prometheus(msg);
-        let response = self
+        let mut response = self
             .client
             .get(format!("{}/api/v1/query", self.base))
             .query(&[("query", promql)])
             .send()
             .await
-            .map_err(|e| fail(format!("sin respuesta: {}", e.without_url())))?;
+            .map_err(|e| self.transport_error("sin respuesta", e))?;
         let status = response.status();
-        let body = response
-            .bytes()
+        if status.is_redirection() {
+            return Err(fail(format!(
+                "HTTP {status}: las redirecciones no se siguen; configurar la URL final"
+            )));
+        }
+        if response
+            .content_length()
+            .is_some_and(|n| n > PROMETHEUS_MAX_BODY as u64)
+        {
+            return Err(too_big());
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|e| fail(format!("cuerpo ilegible: {}", e.without_url())))?;
+            .map_err(|e| self.transport_error("cuerpo ilegible", e))?
+        {
+            if body.len() + chunk.len() > PROMETHEUS_MAX_BODY {
+                return Err(too_big());
+            }
+            body.extend_from_slice(&chunk);
+        }
         let parsed: PromResponse = serde_json::from_slice(&body)
             .map_err(|e| fail(format!("HTTP {status}, respuesta inválida: {e}")))?;
         if parsed.status != "success" {
@@ -146,6 +185,13 @@ impl Prometheus {
             Err(SourceError::NotFinite)
         }
     }
+}
+
+fn too_big() -> SourceError {
+    SourceError::Prometheus(format!(
+        "la respuesta supera el tope de {} bytes",
+        PROMETHEUS_MAX_BODY
+    ))
 }
 
 /// Fuentes de métricas disponibles. Sin `prometheus`, los KR de esa fuente quedan con error.

@@ -187,6 +187,20 @@ async fn app_cannot_define_close_or_rewrite_objectives(pool: PgPool) {
         .await
         .unwrap_err();
     assert_eq!(store_sqlstate(&err), "42501");
+    // Las tres son del rol de operador y de nadie más.
+    let grants: Vec<(String, bool, bool)> = sqlx::query_as(
+        "SELECT p.oid::regprocedure::text,
+            has_function_privilege('agentkernel_operator', p.oid, 'EXECUTE'),
+            has_function_privilege('agentkernel_app', p.oid, 'EXECUTE')
+         FROM pg_proc p
+         WHERE p.proname IN ('create_objective', 'add_key_result', 'close_objective')
+         ORDER BY 1",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(grants.len(), 3);
+    assert!(grants.iter().all(|(_, op, app)| *op && !*app), "{grants:?}");
 
     let denied = [
         format!(
@@ -265,8 +279,29 @@ async fn app_cannot_define_close_or_rewrite_objectives(pool: PgPool) {
     .await
     .unwrap();
 
+    // D1 de QA: nada de fechas en el futuro (reiniciarían el estancamiento o congelarían el
+    // objetivo); un margen de 5 s tolera relojes desparejos.
+    for sql in [
+        format!(
+            "UPDATE objectives SET runs_without_progress = 0,
+                last_progress_at = now() + interval '1 day' WHERE id = '{id}'"
+        ),
+        format!("UPDATE objectives SET stalled_at = now() + interval '1 hour' WHERE id = '{id}'"),
+        format!(
+            "UPDATE key_results SET current = 350, met = false,
+                measured_at = now() + interval '1 hour' WHERE id = '{kr}'"
+        ),
+    ] {
+        let err = sqlx::query(&sql).execute(&mut *conn).await.unwrap_err();
+        assert_eq!(sqlstate(&err), "23514", "{sql}");
+    }
+
     // La medición sí es de la aplicación; con el KR cumplido, done pasa y después nada cambia.
-    objectives::record_measurement(&mut conn, kr, 250.0, true, fixed_now())
+    let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    objectives::record_measurement(&mut conn, kr, 250.0, true, now)
         .await
         .unwrap();
     sqlx::query("UPDATE objectives SET status = 'done', ended_at = now() WHERE id = $1")
@@ -360,9 +395,4 @@ async fn issues_link_only_to_active_objectives_of_their_tenant(pool: PgPool) {
     objectives::close(&mut owner, id, "ana").await.unwrap();
     let err = linked_issue(&mut conn, tenant, Some(id)).await.unwrap_err();
     assert_eq!(store_sqlstate(&err), "23503", "objetivo cerrado");
-}
-
-/// chrono sin `clock` en el workspace: una hora fija alcanza para `measured_at`.
-fn fixed_now() -> DateTime<Utc> {
-    DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap()
 }

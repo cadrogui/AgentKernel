@@ -607,7 +607,7 @@
         "tags": [
           "issues"
         ],
-        "summary": "Reapertura humana (`blocked → queued`). Exige `operate` (ADR-0021) y registra al dueño de la\nkey como `human` en el evento `issue.reopened`.",
+        "summary": "Reapertura humana (`blocked → queued`). Exige `operate` (ADR-0021) y registra al dueño de la\nkey como `human`, y la key (`key_id`, `key_prefix`), en el evento `issue.reopened`.",
         "operationId": "reopen_issue",
         "parameters": [
           {
@@ -1599,6 +1599,75 @@
           }
         ]
       }
+    },
+    "/v1/stats": {
+      "get": {
+        "tags": [
+          "stats"
+        ],
+        "summary": "Cifras del tenant (`akctl status` y `akctl stats`): issues por estado, corridas por resultado,\nissues entregados, ledger y tokens ponderados por issue entregado en la ventana.",
+        "operationId": "get_stats",
+        "parameters": [
+          {
+            "name": "period",
+            "in": "query",
+            "description": "Por defecto `day`.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/StatsPeriod"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Stats"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "read"
+            ]
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -1641,6 +1710,23 @@
           ">=",
           "=="
         ]
+      },
+      "Count": {
+        "type": "object",
+        "required": [
+          "key",
+          "count"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
       },
       "CreateIssue": {
         "type": "object",
@@ -2561,6 +2647,95 @@
           "failed",
           "aborted_budget"
         ]
+      },
+      "Stats": {
+        "type": "object",
+        "description": "Cifras del tenant de la key. `issues_by_state` es la foto actual; el resto, la ventana.",
+        "required": [
+          "period",
+          "until",
+          "issues_by_state",
+          "runs_by_outcome",
+          "delivered_issues",
+          "ledger_entries",
+          "weighted_tokens",
+          "unpriced_entries",
+          "cost_micros"
+        ],
+        "properties": {
+          "period": {
+            "$ref": "#/components/schemas/StatsPeriod"
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Comienzo de la ventana; `null` con `all`."
+          },
+          "until": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "issues_by_state": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Count"
+            }
+          },
+          "runs_by_outcome": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Count"
+            },
+            "description": "Corridas empezadas en la ventana, por resultado (`running` si no terminó)."
+          },
+          "delivered_issues": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Issues `done` cuya última corrida terminó en la ventana.",
+            "minimum": 0
+          },
+          "ledger_entries": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "weighted_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "unpriced_entries": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "cost_micros": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "weighted_tokens_per_delivered_issue": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`weighted_tokens / delivered_issues` (división entera); `null` sin issues entregados.",
+            "minimum": 0
+          }
+        }
+      },
+      "StatsPeriod": {
+        "type": "string",
+        "description": "Ventana de `GET /v1/stats`: `day` y `month` son calendario UTC; `all`, todo.",
+        "enum": [
+          "day",
+          "month",
+          "all"
+        ]
       }
     },
     "securitySchemes": {
@@ -2587,6 +2762,10 @@
     {
       "name": "events",
       "description": "Event log canónico"
+    },
+    {
+      "name": "stats",
+      "description": "Cifras del tenant (akctl status y stats)"
     },
     {
       "name": "roles",

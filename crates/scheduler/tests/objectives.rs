@@ -13,8 +13,7 @@ use std::time::Duration;
 use ak_domain::{
     Comparator, MetricSource, ObjectiveStatus, RecomputeTrigger, StallCause, TenantId,
 };
-use ak_scheduler::objectives::{MetricSources, ObjectiveTracker, SourceError};
-use ak_scheduler::{Clock, ManualClock};
+use ak_scheduler::objectives::{MetricSources, ObjectiveTracker, Prometheus, SourceError};
 use ak_store::PgPool;
 use ak_store::objectives::{self, NewKeyResult, NewObjective};
 use axum::Json;
@@ -44,9 +43,32 @@ impl FakeProm {
         async fn handler(
             State(fake): State<FakeProm>,
             Query(params): Query<BTreeMap<String, String>>,
-        ) -> Json<Value> {
+        ) -> axum::response::Response {
+            use axum::response::IntoResponse;
             let query = params.get("query").cloned().unwrap_or_default();
             fake.seen.lock().unwrap().push(query.clone());
+            // Respuestas hostiles para el endurecimiento del cliente (QA D2..D4).
+            match query.as_str() {
+                "big" => {
+                    let padding = "x".repeat(2 * 1024 * 1024);
+                    return Json(json!({ "status": "success", "padding": padding }))
+                        .into_response();
+                }
+                "slow" => {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+                "redirect" => {
+                    return (
+                        axum::http::StatusCode::FOUND,
+                        [(
+                            axum::http::header::LOCATION,
+                            "http://169.254.169.254/latest",
+                        )],
+                    )
+                        .into_response();
+                }
+                _ => {}
+            }
             let value = fake.values.lock().unwrap().get(&query).cloned();
             Json(match value {
                 Some(v) => json!({
@@ -60,6 +82,7 @@ impl FakeProm {
                     "status": "error", "errorType": "bad_data", "error": "consulta desconocida"
                 }),
             })
+            .into_response()
         }
         let app = axum::Router::new()
             .route("/api/v1/query", get(handler))
@@ -285,21 +308,39 @@ async fn objective_without_progress_for_t_days_stalls_on_the_hourly_pass(pool: P
         )],
     )
     .await;
-    let created: chrono::DateTime<chrono::Utc> =
-        sqlx::query_scalar("SELECT last_progress_at FROM objectives WHERE id = $1")
+    // La base no deja fechas en el futuro (QA D1): el dueño envejece el objetivo con la guarda
+    // apagada, como si hubieran pasado días.
+    let age = |days: i32| {
+        let pool = pool.clone();
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("ALTER TABLE objectives DISABLE TRIGGER objectives_guard")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE objectives SET created_at = now() - make_interval(days => $2),
+                    last_progress_at = now() - make_interval(days => $2) WHERE id = $1",
+            )
             .bind(id)
-            .fetch_one(&pool)
+            .bind(days)
+            .execute(&mut *tx)
             .await
             .unwrap();
-    let clock = ManualClock::new(created + chrono::TimeDelta::days(6));
-    let tracker = tracker(&pool, Some(&url))
-        .await
-        .with_clock(Clock::Manual(clock.clone()));
+            sqlx::query("ALTER TABLE objectives ENABLE TRIGGER objectives_guard")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+    };
+    let tracker = tracker(&pool, Some(&url)).await;
 
+    age(6).await;
     let reports = tracker.recompute_active().await.unwrap();
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].stalled, None);
-    clock.advance(Duration::from_secs(24 * 3600));
+    age(7).await;
     let reports = tracker.recompute_active().await.unwrap();
     assert_eq!(reports[0].stalled, Some(StallCause::Days));
     let o = objectives::get(&mut pool.acquire().await.unwrap(), tenant, id)
@@ -458,4 +499,29 @@ async fn unavailable_sources_leave_a_clear_error_and_keep_the_last_value(pool: P
         "{:?}",
         krs[1].last_error
     );
+}
+
+/// QA D2..D4: tope del cuerpo, timeout explícito y sin redirecciones. El valor anterior queda.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn hostile_prometheus_answers_are_bounded(pool: PgPool) {
+    let fake = FakeProm::default();
+    let url = fake.serve().await;
+    let prometheus = Prometheus::with_timeout(&url, Duration::from_millis(500)).unwrap();
+    let err = |e: SourceError| e.to_string();
+
+    let big = err(prometheus.query("big").await.unwrap_err());
+    assert!(big.contains("tope de 1048576 bytes"), "{big}");
+    let slow = err(prometheus.query("slow").await.unwrap_err());
+    assert!(slow.contains("timeout"), "{slow}");
+    let redirect = err(prometheus.query("redirect").await.unwrap_err());
+    assert!(
+        redirect.contains("302") && redirect.contains("redirecciones"),
+        "{redirect}"
+    );
+    assert_eq!(
+        fake.seen.lock().unwrap().len(),
+        3,
+        "la redirección no se siguió (ni a otro host ni de vuelta acá)"
+    );
+    let _ = pool;
 }

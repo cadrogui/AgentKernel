@@ -5,11 +5,10 @@
 
 mod common;
 
-use ak_cli::{IssueRequest, create_issue};
 use ak_domain::{Comparator, MetricSource, ObjectiveStatus, TenantId};
 use ak_store::PgPool;
 use ak_store::objectives::{self, NewKeyResult, NewObjective};
-use common::{ROLE, app_pool, count, setup, worker};
+use common::{ROLE, count, new_issue_for, setup, worker};
 use serde_json::Value;
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
@@ -46,23 +45,8 @@ async fn runs_of_linked_issues_recompute_and_close_the_objective(pool: PgPool) {
     )
     .await
     .unwrap();
-    let app = app_pool(&pool).await;
     for title in ["Título del README", "Sección de uso"] {
-        create_issue(
-            &app,
-            TenantId::INTERNAL,
-            &IssueRequest {
-                role: ROLE.into(),
-                title: title.into(),
-                body: "Actualizar el README".into(),
-                verify_cmd: None,
-                max_attempts: 3,
-                priority: 0,
-                objective_id: Some(objective),
-            },
-        )
-        .await
-        .unwrap();
+        new_issue_for(&pool, title, None, 3, Some(objective)).await;
     }
     let mut w = worker(&pool, s.config.clone()).await;
 

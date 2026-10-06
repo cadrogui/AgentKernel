@@ -120,7 +120,7 @@ Para el MVP, `ak-server` y `ak-worker` son dos binarios de un monolito modular (
 | Ledger | `crates/ledger` | Rust | Uso canónico, tokens ponderados, precios versionados, presupuestos, circuit breaker | Append-only ledger, Token Bucket, Circuit Breaker | 1 |
 | Modelo del mundo | `crates/worldmodel` | Rust | Grafo tipado (servicio, repo, entorno, deploy, incidente, decisión) proyectado desde el event log | CQRS read model | 2 |
 | API | `crates/api` | Rust (axum, utoipa) | Contrato OpenAPI para UI, canales y CLI; auth | Hexagonal (puerto primario) | 1 |
-| CLI | `crates/cli` (`akctl`) | Rust | Operación, aprobaciones autenticadas, `policy check` para el PEP del sandbox | Command | 1 |
+| CLI | `crates/cli` (`akctl`) | Rust | Operación por la API v1 con una key, aprobaciones autenticadas, administración de keys con el rol administrativo, `policy check` para el PEP del sandbox (ADR-0024) | Command | 1 |
 | Canal Slack | `crates/channels-slack` | Rust (slack-morphism, Socket Mode) | Tarjetas R3, comandos, digest, mapeo hilo↔issue | Adapter, Command | 1 |
 | Canal Teams | `python/teams-adapter` | Python (M365 Agents SDK, pydantic) | Lo mismo que Slack vía Adaptive Cards; habla con la API Rust | Adapter | 2 |
 | Supervisor | `crates/supervisor` | Rust (bollard) | Sandbox por corrida, límites, egress allowlist, inyección de credenciales, RTK, trazas | Bulkhead, Supervision tree | 1 |
@@ -268,14 +268,14 @@ Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fas
 |---|---|
 | `events` | id, tenant_id, seq (global, sin huecos: lo asigna `append_event()` bajo el lock de `event_seq`), source, kind, dedupe_key (único por tenant), subject jsonb, payload jsonb, raw_ref, correlation_id, occurred_at, received_at. Append-only: la aplicación entra como el usuario LOGIN `agentkernel_app`, sin INSERT, UPDATE, DELETE ni TRUNCATE sobre `events` ni UPDATE sobre `event_seq`; escribe solo con `append_event()` (SECURITY DEFINER, `search_path` fijo). Un trigger impide UPDATE/DELETE/TRUNCATE también al dueño |
 | `issues` | id, tenant_id, objective_id, title, body, state, priority, risk_class, fingerprint, role, attempts, created_from_event, correlation_id, last_event_seq, handled_seq (E2-S5: hay evento nuevo si `last_event_seq > handled_seq`), requeue_reason (motivo de la última vuelta a `queued`; se consume al crear el job), max_attempts, pending_reentries, max_pending_reentries (topes que impone el repositorio), block_reason (si y solo si `blocked`) |
-| `objectives` | id, tenant_id, title, description, owner_role, status (`active`/`done`/`closed`), deadline, stall_after_runs (5), stall_after_days (7), runs_without_progress, last_progress_at, stalled_at, created_by, closed_by, ended_at. Crear, agregar KR y cerrar solo por `create_objective`/`add_key_result`/`close_objective` (SECURITY DEFINER, sin GRANT a la aplicación: humano). La app actualiza solo progreso y estado; un trigger exige nacer activo, definición inmutable, `done` con todos los KR cumplidos, `closed` solo humano y contadores que no se reinician sin progreso (ADR-0026) |
+| `objectives` | id, tenant_id, title, description, owner_role, status (`active`/`done`/`closed`), deadline, stall_after_runs (5), stall_after_days (7), runs_without_progress, last_progress_at, stalled_at, created_by, closed_by, ended_at. Crear, agregar KR y cerrar solo por `create_objective`/`add_key_result`/`close_objective` (SECURITY DEFINER, solo `agentkernel_operator`, nunca la aplicación: humano). La app actualiza solo progreso y estado; un trigger exige nacer activo, definición inmutable, `done` con todos los KR cumplidos, `closed` solo humano, contadores que no se reinician sin progreso y fechas que no van al futuro (ADR-0026) |
 | `key_results` | id, tenant_id, objective_id, position (orden de alta), metric, comparator (`<`,`<=`,`>`,`>=`,`==`), target, source (verifier / prometheus / forge), query (métrica local, PromQL o consulta a la forja), current, met (lo calcula el código; un CHECK verifica que coincida), measured_at, last_error. La app actualiza solo la medición |
 | `jobs` | id, tenant_id, issue_id, role, state, priority, lease_until, worker_id, attempts, max_attempts, not_before, coalesce_key, trigger (`event` \| `requeued`), trigger_seq, requeue_reason, handled_seq_before. A lo sumo un job activo (`queued` o `leased`) por issue (índice único parcial) |
-| `runs` | id, tenant_id, job_id, issue_id, role, worker_id, profile (harness, provider, model), state, session_ref, l0_hash, handoff jsonb, trace_ref, issue_state_at_start, progressed, started_at, ended_at, outcome |
+| `runs` | id, tenant_id, job_id, issue_id, role, worker_id, profile (harness, provider, model), state, session_ref, l0_hash, handoff jsonb, trace_ref, issue_state_at_start, progressed, started_at, ended_at, outcome, spool_ref, driver_outcome (motivo fino: `completed`, `oom`, `timeout`...), sandbox (`host`/`docker`), sandbox_pgid, sandbox_container, sandbox_released_at (ADR-0019: qué matar de la corrida vive acá, no en el spool) |
 | `ledger_entries` | id, tenant_id, run_id (FK a `runs`), role, profile, provider, model, input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens, weighted_tokens, cost_micros, price_version, recorded_at. La aplicación solo tiene SELECT e INSERT |
 | `budgets` | scope_kind (tenant/objective/role/procedure), scope_id, period, limit_weighted, limit_cost_micros, soft_pct, hard_pct |
 | `approvals` | id, run_id, action_class, artifact_hash, summary jsonb, state, requested_at, decided_by, decided_at, expires_at, channel_ref |
-| `api_keys` | id, tenant_id, prefix (16 hex, público, único), secret_sha256 (nunca el secreto), owner (humano dueño), label, scopes (`read`/`operate`/`approve`), created_at, revoked_at, revoked_by. La aplicación solo tiene SELECT; crear y revocar van por `create_api_key`/`revoke_api_key` (SECURITY DEFINER, eventos `api_key.created`/`api_key.revoked`); un trigger exige nacer vigente y que lo único que cambie sea la revocación, sin vuelta atrás (ADR-0021) |
+| `api_keys` | id, tenant_id, prefix (16 hex, público, único), secret_sha256 (nunca el secreto), owner (humano dueño), label, scopes (`read`/`operate`/`approve`), created_at, revoked_at, revoked_by. La aplicación solo tiene SELECT; crear y revocar van por `create_api_key`/`revoke_api_key` (SECURITY DEFINER, eventos `api_key.created`/`api_key.revoked`), ejecutables solo por el rol administrativo `agentkernel_admin`, que no tiene ningún otro privilegio (ADR-0024); un trigger exige nacer vigente y que lo único que cambie sea la revocación, sin vuelta atrás (ADR-0021) |
 | `credentials_issued` | id, run_id, approval_id, kind, scope jsonb, issued_at, expires_at. Nunca el secreto |
 | `roles` | name, charter_ref, tools jsonb, skills jsonb, model_defaults, ttl_policy, budget_defaults, capabilities |
 | `policy_versions` | id, git_sha, loaded_at |
@@ -296,11 +296,13 @@ CanonicalEvent {
   id, tenant_id, source: github|gitlab|alertmanager|grafana|hook|slack|teams|internal,
   kind: "pr.opened" | "check_suite.completed" | "alert.firing" | ...,
   dedupe_key, correlation_id, occurred_at,
-  subject: { repo?, pr?, service?, env?, fingerprint? },
+  subject: { repo?, pr?, issue?, service?, env?, fingerprint?, self_actor? },
   payload: jsonb (normalizado, sin el payload crudo),
   raw_ref: puntero al payload crudo en object store
 }
 ```
+
+Implementación del ingress (E1-S2..S4, ADR-0023): `ak-server` monta `crates/ingress` bajo `/hooks` (`github`, `generic/{source}`, `alertmanager`, `grafana`). GitHub usa HMAC `X-Hub-Signature-256` en tiempo constante y `dedupe_key = github:delivery:<X-GitHub-Delivery>`. Los hooks genéricos usan HMAC sobre `timestamp.nonce.cuerpo`, una ventana de ±5 min, el nonce como `dedupe_key` (409 si se reusa) y JSON Schema por `kind`; los rechazos de un emisor autenticado quedan como `hook.rejected`. Las alertas se autentican con Bearer, llevan `subject.fingerprint` estable (etiquetas sin `severity`) y producen `alert.firing`, `alert.repeated` y `alert.resolved` con `escalated`. `subject.self_actor = true` marca el eco de la identidad de la plataforma: solo GitHub lo pone, después de verificar la firma, a partir de `sender.login` o del id de la app (`AK_GITHUB_SELF_LOGINS`/`_APP_IDS`), y nunca lo copia de un campo del payload. Hooks genéricos y alertas no lo ponen. El router no asocia esos eventos a issues. Respuestas: 401 sin autenticación (nunca 404), 400 mal formado, 413 cuerpo grande, 202 nuevo, 200 duplicado. `raw_ref` es `sha256:<hex>` del cuerpo mientras no haya object store.
 
 ### 8.2 Uso canónico
 
@@ -326,7 +328,9 @@ trait ExecutionPort {
 }
 ```
 
-`RunRequest` lleva el tope de tiempo, un `spool_dir` opcional (el arnés deja `pgid` y `stream.jsonl` redactado; `ak_drivers::usage_from_stream` reconstruye el uso) y una `CancelFlag`: si el worker pierde el lease, la activa y el arnés mata el grupo de procesos; la corrida termina `Failed(Cancelled)` con el uso medido (ADR-0018).
+`RunRequest` lleva el tope de tiempo, un `spool_dir` opcional (el arnés deja `stream.jsonl` redactado; `ak_drivers::usage_from_stream` reconstruye el uso), una `CancelFlag` (si el worker pierde el lease, la activa y el arnés mata el sandbox; la corrida termina `Failed(Cancelled)` con el uso medido, ADR-0018), los `mounts` del sandbox y `on_spawn`, por donde el arnés avisa qué matar (`SandboxHandle`) apenas lanza.
+
+Dónde corre la CLI lo decide un `Launcher` (ADR-0019): `HostLauncher` (grupo de procesos del host) o `ak_supervisor::DockerLauncher` (contenedor por corrida). `finish` informa `oom_killed` → `Failed(OutOfMemory)`, motivo `oom`.
 
 Bridge: `Harness { ClaudeCodeCli, OwnLoop }` × `ProviderAdapter { Subscription, AnthropicApi, Bedrock, Vertex, Foundry, OpenAICompat, Local }`. La fábrica rechaza combinaciones inválidas (suscripción solo con la CLI y solo para el tenant interno).
 
@@ -358,15 +362,17 @@ Máximo 4.000 tokens; se construye en menos de 10 segundos.
 
 ```text
 vuelta: reap_expired → schedule_actionable → [tope diario] → checkout_for_roles(roles cargados − pausados)
-corrida: start_run → cwd AK_WORKSPACES_DIR/<run_id> (.home aislado) + spool AK_WORKSPACES_DIR/.spool/<run_id> (0700)
-         → heartbeat ttl/3 ∥ Profile::run (spawn_blocking, timeout del rol; el arnés escribe pgid y stream.jsonl)
+corrida: start_run → cwd AK_WORKSPACES_DIR/<run_id> (.home aislado) + spool AK_WORKSPACES_DIR/.spool/<run_id> (0700, input/ con prompt)
+         → heartbeat ttl/3 ∥ Profile::run (spawn_blocking, timeout del rol; launcher host o docker; on_spawn → runs.sandbox_*;
+           el arnés escribe stream.jsonl) → runs.driver_outcome
          → ledger_drafts → usage.json → append_run_once con reintentos (siempre) → [Pause → role.paused]
          → finish(JobOutcome) → verificar
 vuelta: recover → reap_expired → schedule_actionable → checkout_capped …
-recover (cada vuelta y al arrancar, solo spool_ref propio): nunca corridas vivas · grupo muerto confirmado (kill si vive)
+recover (cada vuelta y al arrancar, solo spool_ref propio): reconciliador de contenedores ak.owner sin corrida viva
+         · nunca corridas vivas · sandbox de runs (pgid o contenedor) muerto confirmado (kill/rm si vive) → sandbox_released_at
          → asiento = máx(usage.json, stream) por modelo (idempotente) → al arrancar, cerrar las propias como InfraFailure
 JobOutcome: Completed|MaxTurns → Completed · Timeout|Cancelled|Spawn|NotLoggedIn|UsageLimit|RateLimited → InfraFailure
-            · Api|Execution|CorruptOutput|MissingResult → Failed
+            · OutOfMemory|Api|Execution|CorruptOutput|MissingResult → Failed
 verificador: corrida fallida → falla · comando (issue > rol): sh -c en el cwd, exit 0 = pass · sin comando: solo Completed pasa
 ```
 
@@ -383,8 +389,9 @@ orden:     key ausente/inválida/revocada → 401 (también en rutas inexistente
            → recurso inexistente u otro tenant → 404 → estado → 409
 scopes:    read ⊂ operate, read ⊂ approve; operate ⊄ approve y approve ⊄ operate
 GET  /v1/issues[?state&role&objective_id&limit&cursor]   GET /v1/issues/{id}          (read)
-POST /v1/issues                             POST /v1/issues/{id}/reopen  (operate; human = owner de la key)
+POST /v1/issues                             POST /v1/issues/{id}/reopen  (operate; human = owner, + key_id/key_prefix)
 GET  /v1/runs[?issue_id]  /v1/runs/{id}  /v1/ledger[?run_id]  /v1/events[?kind]  /v1/events/{id}
+GET  /v1/stats[?period=day|month|all]       (read; akctl status y stats)
 GET  /v1/roles  /v1/roles/{name}            (AK_ROLES_DIR; vacío sin la variable)
 POST /v1/approvals/{id}/approve|reject      (approve; 501 hasta E6-S3)
 GET  /v1/objectives[?status]  /v1/objectives/{id}  /v1/key_results/{id}          (read)
@@ -393,6 +400,8 @@ POST /v1/objectives  /v1/objectives/{id}/key_results  /v1/objectives/{id}/close 
 GET  /openapi.json                          (sin auth)
 página:    { items, next_cursor|null }; limit 1..200 (50); keyset (momento, id) desc, events por seq
 ```
+
+Auth: `Bearer` sin distinguir mayúsculas; dos headers `Authorization` → 401; `/v1/` con barra final pasa por la auth. Las keys las crea y revoca solo el rol administrativo `agentkernel_admin` (`akctl key`, ADR-0024); `akctl` opera todo lo demás por esta API con una key.
 
 Fuera de v1 hasta sus historias: `policies` (E6-S1), lectura de `approvals` (E6-S3) y pause/resume de rol (la pausa vive en memoria del worker; E5-S3/E9-S2).
 
@@ -477,6 +486,8 @@ Desconocido → R2, nunca R0. La lista vive en `policies/risk.toml` y los casos 
 ### 10.4 Sandbox
 
 Un contenedor por corrida desde la imagen base (`infra/sandbox/`), con límites de CPU, memoria y pids, egress por allowlist y timeout. Un reconciliador limpia contenedores huérfanos.
+
+Implementación (E3-S1, ADR-0019): `AK_SANDBOX=docker` usa `ak_supervisor::DockerLauncher` (CLI `docker`): `ak-run-<run_id>` como `agent`, `--cap-drop ALL`, `no-new-privileges`, `--cpus`/`--memory` sin swap/`--pids-limit`, `--log-driver none`, solo `/workspace` (cwd) y `/ak` (prompt, solo lectura) montados; el spool y el `HOME` del worker quedan fuera. Red: `--network none` o una red `--internal` cuya única salida es el proxy tinyproxy con lista blanca (`infra/egress/`, `just sandbox-net`). Secretos por `-e NOMBRE` (sin valor en argv; visibles en `docker inspect` mientras vive el contenedor). Pendientes de producción en ADR-0019.
 
 ## 11. Layout del repositorio
 

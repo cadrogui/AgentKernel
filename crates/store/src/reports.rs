@@ -306,6 +306,124 @@ pub async fn event(
     row.as_ref().map(events::decode).transpose()
 }
 
+/// Ventana de `stats`. `Day` y `Month` son calendario UTC (el mismo corte que el tope diario
+/// del worker); `All`, desde el principio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatsPeriod {
+    Day,
+    Month,
+    All,
+}
+
+impl StatsPeriod {
+    fn as_sql(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Month => "month",
+            Self::All => "all",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantStats {
+    /// Comienzo de la ventana; `None` con `All`.
+    pub since: Option<DateTime<Utc>>,
+    pub until: DateTime<Utc>,
+    /// Foto actual, sin ventana.
+    pub issues_by_state: Vec<StateCount>,
+    /// Corridas empezadas en la ventana, por resultado (`running` si no terminó).
+    pub runs_by_outcome: Vec<StateCount>,
+    /// Issues `done` cuya última corrida terminó en la ventana.
+    pub delivered_issues: i64,
+    pub ledger_entries: i64,
+    pub weighted_tokens: i64,
+    pub unpriced_entries: i64,
+    pub cost_micros: i64,
+}
+
+fn state_counts(rows: &[sqlx::postgres::PgRow]) -> Result<Vec<StateCount>, StoreError> {
+    rows.iter()
+        .map(|row| {
+            Ok(StateCount {
+                state: row.try_get("state")?,
+                count: row.try_get("n")?,
+            })
+        })
+        .collect()
+}
+
+/// Cifras del tenant en la ventana (`akctl stats`, `GET /v1/stats`).
+pub async fn stats(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    period: StatsPeriod,
+) -> Result<TenantStats, StoreError> {
+    let (since, until): (Option<DateTime<Utc>>, DateTime<Utc>) = sqlx::query_as(
+        "SELECT CASE $1
+                WHEN 'day' THEN date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+                WHEN 'month' THEN date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+            END,
+            now()",
+    )
+    .bind(period.as_sql())
+    .fetch_one(&mut *conn)
+    .await?;
+    let issues_by_state = state_counts(
+        &sqlx::query(
+            "SELECT state::text AS state, count(*) AS n FROM issues WHERE tenant_id = $1
+             GROUP BY state ORDER BY state",
+        )
+        .bind(tenant.as_uuid())
+        .fetch_all(&mut *conn)
+        .await?,
+    )?;
+    let runs_by_outcome = state_counts(
+        &sqlx::query(
+            "SELECT COALESCE(outcome::text, 'running') AS state, count(*) AS n FROM runs
+             WHERE tenant_id = $1 AND ($2::timestamptz IS NULL OR started_at >= $2)
+             GROUP BY 1 ORDER BY 1",
+        )
+        .bind(tenant.as_uuid())
+        .bind(since)
+        .fetch_all(&mut *conn)
+        .await?,
+    )?;
+    let delivered_issues: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM issues i
+         WHERE i.tenant_id = $1 AND i.state = 'done'
+           AND ($2::timestamptz IS NULL
+                OR (SELECT max(r.ended_at) FROM runs r WHERE r.issue_id = i.id) >= $2)",
+    )
+    .bind(tenant.as_uuid())
+    .bind(since)
+    .fetch_one(&mut *conn)
+    .await?;
+    let ledger = sqlx::query(
+        "SELECT count(*) AS entries,
+            COALESCE(sum(weighted_tokens), 0)::bigint AS weighted,
+            count(*) FILTER (WHERE unpriced) AS unpriced,
+            COALESCE(sum(cost_micros), 0)::bigint AS cost
+         FROM ledger_entries
+         WHERE tenant_id = $1 AND ($2::timestamptz IS NULL OR recorded_at >= $2)",
+    )
+    .bind(tenant.as_uuid())
+    .bind(since)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(TenantStats {
+        since,
+        until,
+        issues_by_state,
+        runs_by_outcome,
+        delivered_issues,
+        ledger_entries: ledger.try_get("entries")?,
+        weighted_tokens: ledger.try_get("weighted")?,
+        unpriced_entries: ledger.try_get("unpriced")?,
+        cost_micros: ledger.try_get("cost")?,
+    })
+}
+
 /// Recorta a `limit` (se pidió uno de más para saber si hay otra página) y arma el cursor.
 pub(crate) fn paginate<T, C>(mut items: Vec<T>, limit: i64, key: impl Fn(&T) -> C) -> Page<T, C> {
     let limit = usize::try_from(limit).unwrap_or(0);

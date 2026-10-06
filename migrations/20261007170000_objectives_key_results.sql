@@ -1,8 +1,10 @@
 -- E8-S3 · Objetivos y key results (ADR-0026).
 --
 -- Definir un objetivo es una decisión humana: crear, agregar KR y cerrar van por funciones
--- SECURITY DEFINER que NO se conceden a `agentkernel_app` (L-077). Quedan para el rol de
--- operador humano (`agentkernel_operator`, otra rama): la integración concede EXECUTE a ese rol.
+-- SECURITY DEFINER que NO se conceden a `agentkernel_app` (L-077), solo al rol de operador
+-- humano `agentkernel_operator` (NOLOGIN; su usuario LOGIN lo aprovisiona la infraestructura y
+-- el server lo usa por `AK_OPERATOR_DATABASE_URL`). La creación del rol es idempotente: otra
+-- rama (presupuestos) crea el mismo.
 --
 -- Medir es del plano de control (código, sin LLM): la aplicación solo puede escribir las
 -- columnas de medición y de progreso, y dos guardas (L-067) defienden la tabla:
@@ -10,9 +12,20 @@
 --     objetivo activo del mismo tenant;
 --   - al actualizar: la definición es inmutable, un objetivo terminado no cambia más, `done`
 --     exige todos los KR cumplidos y `closed` es solo del lado del dueño (función humana); los
---     contadores de progreso no se reinician sin progreso.
+--     contadores de progreso no se reinician sin progreso, y `last_progress_at` y
+--     `measured_at` no pueden quedar en el futuro (más de 5 s): adelantarlos reiniciaría el
+--     estancamiento o congelaría el objetivo.
 -- `met` lo calcula el código; un CHECK verifica que coincida con `current`, `comparator` y
 -- `target`.
+
+DO $$
+BEGIN
+    CREATE ROLE agentkernel_operator NOLOGIN;
+EXCEPTION
+    WHEN duplicate_object OR unique_violation THEN NULL;
+END
+$$;
+GRANT USAGE ON SCHEMA public TO agentkernel_operator;
 
 CREATE TYPE objective_status AS ENUM ('active', 'done', 'closed');
 CREATE TYPE kr_source AS ENUM ('verifier', 'prometheus', 'forge');
@@ -111,7 +124,8 @@ DECLARE
 BEGIN
     IF TG_OP = 'INSERT' THEN
         IF NEW.status <> 'active' OR NEW.runs_without_progress <> 0 OR NEW.stalled_at IS NOT NULL
-            OR NEW.closed_by IS NOT NULL OR NEW.ended_at IS NOT NULL THEN
+            OR NEW.closed_by IS NOT NULL OR NEW.ended_at IS NOT NULL
+            OR NEW.last_progress_at > clock_timestamp() + interval '5 seconds' THEN
             RAISE EXCEPTION 'objectives: un objetivo nace activo y sin historia'
                 USING ERRCODE = 'check_violation';
         END IF;
@@ -154,6 +168,12 @@ BEGIN
 
     IF NEW.last_progress_at < OLD.last_progress_at THEN
         RAISE EXCEPTION 'objectives: last_progress_at no retrocede' USING ERRCODE = 'check_violation';
+    END IF;
+    IF NEW.last_progress_at > clock_timestamp() + interval '5 seconds'
+        OR NEW.stalled_at > clock_timestamp() + interval '5 seconds'
+        OR NEW.ended_at > clock_timestamp() + interval '5 seconds' THEN
+        RAISE EXCEPTION 'objectives: last_progress_at, stalled_at y ended_at no van al futuro'
+            USING ERRCODE = 'check_violation';
     END IF;
     v_progress := NEW.last_progress_at > OLD.last_progress_at;
     IF NEW.runs_without_progress < OLD.runs_without_progress
@@ -204,6 +224,9 @@ BEGIN
     IF NEW.measured_at < OLD.measured_at THEN
         RAISE EXCEPTION 'key_results: measured_at no retrocede' USING ERRCODE = 'check_violation';
     END IF;
+    IF NEW.measured_at > clock_timestamp() + interval '5 seconds' THEN
+        RAISE EXCEPTION 'key_results: measured_at no va al futuro' USING ERRCODE = 'check_violation';
+    END IF;
     RETURN NEW;
 END
 $$;
@@ -218,8 +241,8 @@ GRANT UPDATE (
 ) ON objectives TO agentkernel_app;
 GRANT UPDATE (current, met, measured_at, last_error, updated_at) ON key_results TO agentkernel_app;
 
--- Funciones humanas. Sin GRANT a la aplicación (L-077): la integración las concede al rol de
--- operador. Cada una deja su evento de auditoría con quién la pidió.
+-- Funciones humanas. Sin GRANT a la aplicación (L-077), solo a `agentkernel_operator`. Cada una
+-- deja su evento de auditoría con quién la pidió.
 CREATE FUNCTION create_objective(
     p_tenant_id uuid,
     p_title text,
@@ -339,3 +362,10 @@ REVOKE ALL ON FUNCTION add_key_result(
     uuid, text, text, double precision, kr_source, text, text
 ) FROM PUBLIC;
 REVOKE ALL ON FUNCTION close_objective(uuid, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION create_objective(
+    uuid, text, text, text, timestamptz, integer, integer, text
+) TO agentkernel_operator;
+GRANT EXECUTE ON FUNCTION add_key_result(
+    uuid, text, text, double precision, kr_source, text, text
+) TO agentkernel_operator;
+GRANT EXECUTE ON FUNCTION close_objective(uuid, text) TO agentkernel_operator;

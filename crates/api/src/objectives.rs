@@ -22,6 +22,8 @@ use crate::error::{ApiError, ErrorBody};
 use crate::pagination;
 
 const MAX_TITLE_LEN: usize = 500;
+/// El mismo tope que el CHECK de `objectives.description` (si no, sería un 500).
+const MAX_DESCRIPTION_LEN: usize = 20_000;
 const MAX_KEY_RESULTS: usize = 20;
 const DEFAULT_STALL_AFTER_RUNS: u32 = 5;
 const DEFAULT_STALL_AFTER_DAYS: u32 = 7;
@@ -416,6 +418,11 @@ pub async fn create_objective(
             "title es obligatorio (hasta {MAX_TITLE_LEN} caracteres)"
         )));
     }
+    if request.description.chars().count() > MAX_DESCRIPTION_LEN {
+        return Err(unprocessable(format!(
+            "description admite hasta {MAX_DESCRIPTION_LEN} caracteres"
+        )));
+    }
     if owner_role.is_empty() || owner_role.chars().count() > 200 {
         return Err(unprocessable("owner_role es obligatorio"));
     }
@@ -499,6 +506,8 @@ pub async fn add_key_result(
     let pool = operator(&state)?;
     let mut conn = pool.acquire().await?;
     let kr_id = objectives::add_key_result(&mut conn, &new_key_result(id, &request, &who)).await?;
+    drop(conn);
+    let mut conn = state.pool.acquire().await?;
     let kr = objectives::key_result(&mut conn, who.tenant, kr_id)
         .await?
         .ok_or_else(|| ApiError::internal("el KR recién creado no aparece"))?;

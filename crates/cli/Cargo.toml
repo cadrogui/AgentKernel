@@ -19,15 +19,20 @@ path = "src/main.rs"
 [dependencies]
 ak-api = { workspace = true }
 ak-domain = { workspace = true }
-ak-ledger = { workspace = true }
-ak-scheduler = { workspace = true }
 ak-store = { workspace = true }
 ak-telemetry = { workspace = true }
 chrono = { workspace = true }
+reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-# Ids del evento de origen y del correlation_id (borde del sistema, no el dominio).
+uuid = { workspace = true }
+
+[dev-dependencies]
+ak-ledger = { workspace = true }
+axum = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["process"] }
 uuid = { workspace = true, features = ["v7"] }

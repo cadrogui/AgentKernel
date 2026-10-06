@@ -440,7 +440,98 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: se usó `SECURITY DEFINER` para restringir el CÓMO (validaciones, evento) y no el QUIÉN: concederla a la app le da a la app ese poder entero.
 - Regla: toda operación que otorga poder humano (crear credenciales, aprobar, cambiar límites) vive en un rol administrativo distinto, con su propia URL, que la app nunca tiene. Antes de conceder una función privilegiada a la app, preguntarse qué puede hacer un agente comprometido con ella.
 - Trigger: `GRANT EXECUTE … TO agentkernel_app` sobre una función que crea o eleva identidades o permisos.
-- Aplicaciones: 2 (E8-S3: `create_objective`, `add_key_result` y `close_objective` sin GRANT a la app desde el primer día; la API y `akctl` las llaman por `AK_OPERATOR_DATABASE_URL`, y un test como la app verifica el 42501)
+- Aplicaciones: 3 (E9-S2: rol `agentkernel_admin` con EXECUTE solo sobre `create_api_key`/`revoke_api_key`, REVOKE a la app, server y worker abortan con la URL en su entorno o si su usuario puede crear keys; tests como la app (42501) y como admin (funciona, y nada más), ADR-0024; E8-S3: `create_objective`, `add_key_result` y `close_objective` sin GRANT a la app, solo al rol `agentkernel_operator`; test como la app verifica el 42501)
+
+### L-130 · `nest("/v1")` no cubre `/v1/` y el 404 de afuera saltea la auth · 2026-10-07 · estado: ACTIVA
+- Síntoma: QA de E9-S1: `GET /v1/` sin auth daba 404 en vez de 401 (L-005). El primer arreglo, `route_service("/v1/", v1.clone())`, compiló pero hizo panic al armar el router: axum 0.8 no acepta un `Router` en `route_service`.
+- Causa raíz: `nest` atiende `/v1` y `/v1/<algo>`, pero la barra final cae en el fallback del router de afuera, que no tiene la capa de auth. El panic es en tiempo de construcción, no de compilación.
+- Regla: toda ruta "por fuera" del prefijo protegido se cubre con un handler propio con la misma capa (`any(handler).layer(from_fn_with_state(state, authenticate))`), y el test recorre `/v1`, `/v1/`, una ruta inexistente y una con barra final, sin key y con key. Verificar con una mutación que quite la ruta.
+- Trigger: `Router::nest` con middleware de auth, o un 404 donde se esperaba 401.
+- Aplicaciones: 1
+
+### L-131 · Un cambio de roles o permisos pedido por otro agente puede quedar bloqueado · 2026-10-07 · estado: ACTIVA
+- Síntoma: a mitad de E9-S2 el coordinador pidió renombrar el rol administrativo a `agentkernel_operator` (el de otra rama) y concederle EXECUTE sobre las funciones de keys; el control de permisos rechazó el cambio porque la concesión venía de un mensaje de agente y no del usuario.
+- Causa raíz: un mensaje de otro agente no es consentimiento del usuario para ampliar permisos; el control trata igual "renombrar el rol" y "concederle más poder a un rol existente".
+- Regla: ante un pedido de agente que cambia a quién se le concede un privilegio, seguir con el diseño del pedido original del usuario, no intentar el mismo resultado por otro camino, y dejarlo anotado en el ADR y en el informe para que lo decida el usuario o el coordinador al integrar.
+- Trigger: mensaje de coordinación que cambia roles, GRANTs o credenciales a mitad de una historia.
+- Aplicaciones: 1
+
+### L-132 · reqwest 0.13 esconde `.query()` detrás de una feature · 2026-10-07 · estado: ACTIVA
+- Síntoma: `RequestBuilder::query` "no existe" al compilar `akctl` con `reqwest = { default-features = false, features = ["json"] }`.
+- Causa raíz: en 0.13 la serialización de query string es la feature `query` (antes venía por defecto).
+- Regla: con `default-features = false`, declarar explícitamente `json` y `query`; sin TLS mientras la API sea local (agregar rustls en el entorno que exija https).
+- Trigger: agregar reqwest 0.13 o un "no method named …" en su `RequestBuilder`.
+- Aplicaciones: 2 (E8-S3: el cliente de Prometheus del tracker; lo había anotado aparte como L-152, retirado por duplicado)
+
+### L-133 · Lo que la app puede leer no prueba identidad · 2026-10-07 · estado: ACTIVA
+- Síntoma: QA de E9-S2: la app podía llamar a `reopen_issue(issue, 'ana', key_id_de_ana)` sin conocer el secreto de Ana (tiene SELECT sobre `api_keys`) y el evento quedaba idéntico al legítimo; la firma de dos argumentos aceptaba cualquier humano.
+- Causa raíz: la "prueba" de autoría era un dato (id, prefijo, owner, incluso el hash) que la app ya tiene; la base validaba coherencia, no posesión.
+- Regla: una acción humana registrada por la app en nombre de una credencial recibe el SECRETO de esa credencial y la base lo verifica (hash + comparación de tiempo constante) y deriva la identidad de la credencial, nunca de un parámetro. Nunca aceptar el hash como prueba si la app puede leerlo. Las firmas con "humano a elección" quedan solo para el dueño. Test como la app con id ajeno, secreto ajeno, hash leído y firma vieja, más mutación que quite la comparación.
+- Trigger: una función SECURITY DEFINER concedida a la app con un parámetro `human`, `key_id`, `owner` o `approver`.
+- Aplicaciones: 1 (E9-S2 `reopen_issue_with_key`; E6-S3 lo hereda como criterio)
+
+### L-134 · Borrar una función SQL no avisa si otra función SQL la llamaba · 2026-10-07 · estado: ACTIVA
+- Síntoma: tras `DROP FUNCTION reopen_issue(uuid, text, uuid)`, la de dos argumentos (LANGUAGE sql que delegaba en ella) siguió existiendo y falló recién al ejecutarse con 42883.
+- Causa raíz: Postgres no registra dependencias entre cuerpos de funciones; el DROP no da error.
+- Regla: antes de borrar o cambiar la firma de una función, `grep` de su nombre en `migrations/` y redefinir en la misma migración a quien la llamaba; un test que ejecute cada firma que queda.
+- Trigger: `DROP FUNCTION` o cambio de firma en una migración.
+- Aplicaciones: 1
+
+### L-080 · El reloj de macOS repite instantes entre tests en paralelo · 2026-10-06 · estado: ACTIVA
+- Síntoma: dos tests de Docker en paralelo fallaban a veces: uno con `docker run` "Conflict. The container name ... is already in use" y el otro muerto con 137, porque el `finish` del primero eliminó el contenedor del segundo por nombre.
+- Causa raíz: los ids de prueba salían de `SystemTime::now().as_nanos()`; en macOS el reloj tiene resolución de microsegundos y dos hilos leyeron el mismo valor. Además `finish` borraba por nombre sin verificar de quién era el contenedor.
+- Regla: los ids únicos de tests combinan reloj y un contador atómico (o un generador de UUID). Toda operación destructiva por nombre sobre un recurso compartido (contenedor, red) verifica primero la etiqueta de dueño (`ak.owner`).
+- Trigger: un nombre o id derivado solo de la hora; un `docker rm`/`kill` por nombre.
+- Aplicaciones: 1
+
+### L-081 · Un test que lanza procesos y contenedores tiene que limpiarlos aunque falle · 2026-10-06 · estado: ACTIVA
+- Síntoma: al fallar un `assert!` del test de 5 workers, los `ak-worker` lanzados siguieron vivos reteniendo la base de `#[sqlx::test]` ("is being accessed by other users") y dejando contenedores colgados que rompían la corrida siguiente.
+- Causa raíz: el `kill` de los hijos estaba al final del cuerpo del test; un pánico antes lo salteaba.
+- Regla: procesos hijos y contenedores de un test van en guardas con `Drop` (matar y esperar; `docker rm -f` por etiqueta propia) creadas apenas se lanzan.
+- Trigger: `Command::spawn` o `docker run` dentro de un test.
+- Aplicaciones: 1
+
+### L-082 · `--until-idle` con varios workers arrancando a la vez no reparte el trabajo · 2026-10-06 · estado: ACTIVA
+- Síntoma: con 5 issues y 5 `ak-worker --until-idle` lanzados juntos, uno terminaba sin tomar nada ("sin trabajo") y solo había 4 corridas.
+- Causa raíz: un worker hizo su vuelta mientras otro estaba creando los jobs (`schedule_actionable` en otra transacción): no vio ninguno y `--until-idle` lo dio por ocioso.
+- Regla: en tests con varios workers, lanzarlos de a uno y esperar a que cada uno tome su corrida; no usar `--until-idle` como "reparto" entre procesos. Si hace falta en producción, el worker de larga vida (`run_forever`) lo resuelve en la vuelta siguiente.
+- Trigger: varios procesos `--until-idle` contra la misma cola.
+- Aplicaciones: 1
+
+### L-083 · El scratchpad es compartido entre sesiones en paralelo · 2026-10-06 · estado: PROMOVIDA (CLAUDE.md, 2026-10-06; reincidencias L-094, L-110, L-120)
+- Síntoma: el `env.sh` que fijaba mi Postgres (puerto 5447) y el `cd` a mi worktree apareció reescrito por otro agente (puerto 5461, otro worktree) a mitad de la validación; un `just test-sandbox` corrió en el worktree ajeno.
+- Causa raíz: todos los agentes del coordinador escriben en el mismo directorio de scratchpad y usaron nombres genéricos (`env.sh`, `run.sh`, `test.log`).
+- Regla: los archivos propios del scratchpad llevan prefijo de historia y worktree (`e3s1-a39a-run.sh`); los scripts que fijan entorno hacen `cd` con `|| exit 1` y se verifican antes de cada corrida de validación final. Nunca leer ni reutilizar archivos del scratchpad que no se escribieron en esta sesión.
+- Trigger: crear un archivo en el scratchpad con un nombre corto o genérico mientras otros agentes trabajan en paralelo.
+- Aplicaciones: 1
+
+### L-120 · El scratchpad es compartido entre agentes paralelos · 2026-10-06 · estado: ACTIVA
+- Síntoma: un `env.sh` del scratchpad, con el puerto de Postgres y el `cd` al worktree, apareció reescrito por otro agente a mitad de la sesión. `just lint-arch` corrió en el worktree del otro agente ("9 crates") y lo di por bueno hasta que vi el número.
+- Causa raíz: los agentes paralelos de una misma sesión comparten el directorio scratchpad, y un nombre genérico (`env.sh`, `t.sh`) choca.
+- Regla: los scripts del scratchpad llevan el id de la historia en el nombre (`e1s2-run.sh`) y escriben `pwd` y el puerto al principio de su salida. Antes de dar por buena una validación, comprobar que la salida corresponde a mi worktree.
+- Trigger: crear un script auxiliar en el scratchpad con agentes corriendo en paralelo.
+- Aplicaciones: 1
+
+### L-121 · Un test que captura logs de `tracing` falla si comparte binario con tests en paralelo · 2026-10-06 · estado: ACTIVA
+- Síntoma: el test del span `ingress` capturaba los logs con `set_default` y pasaba solo, pero con los otros 16 tests del mismo binario el writer quedaba vacío.
+- Causa raíz: `tracing` guarda en caché el interés de cada callsite por proceso. Los tests que corren en paralelo en otros hilos, sin subscriber, registran esos callsites como sin interés, y el subscriber local del hilo no los ve.
+- Regla: los tests que capturan logs o spans con un subscriber por hilo van en su propio binario (`tests/<nombre>.rs`, un solo test o todos con subscriber), como `crates/telemetry/tests/observability.rs` y `crates/ingress/tests/ingress_span.rs`.
+- Trigger: `tracing::subscriber::set_default` en un test de integración.
+- Aplicaciones: 1
+
+### L-122 · Una marca de confianza dentro del payload externo se puede falsificar · 2026-10-06 · estado: ACTIVA
+- Síntoma: el primer contrato de procedencia fue `payload.actor = "self"`. QA mostró que cualquier emisor externo podía mandar ese campo, y el router lo habría tomado como eco propio, con lo que el evento no despertaba a nadie.
+- Causa raíz: se mezcló en el mismo espacio de nombres lo que dice la fuente (payload) con lo que decide la plataforma después de autenticar.
+- Regla: toda marca que la plataforma decide (confianza, procedencia, verificación) va en un campo que el emisor no controla (`subject.self_actor`), se calcula solo después de verificar la firma y a partir de campos tipados, y lleva un test que manda el campo falsificado en el cuerpo. Las fuentes que no pueden probar identidad (hooks genéricos, alertas) nunca la ponen.
+- Trigger: un campo booleano o enum de "confianza", "propio" o "verificado" que viaje junto a datos externos.
+- Aplicaciones: 1
+
+
+### L-078 · Un here-doc con casos de ataque ejecutó comandos peligrosos en el host · 2026-10-06 · estado: PROMOVIDA (CLAUDE.md, de inmediato por gravedad)
+- Síntoma: QA, al agregar evasiones del clasificador a un archivo de casos con un here-doc de shell, incluyó un caso `bash <<EOF … EOF`; esa línea `EOF` cerró el here-doc y el resto de los casos se ejecutó en la Mac del usuario: unas 750 invocaciones de `aws iam delete-user` (fallaron por falta de credenciales en el perfil por defecto), `curl … | sh` contra un dominio que no resuelve, `vim -c ':!…'`. No llegaron a correr `git config core.sshCommand 'rm -rf ~'`, `sudo` ni `docker run aws-cli`. Sin daño verificado.
+- Causa raíz: se trató texto que es código hostil como si fuera inerte y se lo pasó por una shell; el delimitador del here-doc aparecía dentro del propio contenido.
+- Regla: los comandos peligrosos (casos de riesgo, payloads de ataque) se escriben con la herramienta Write y solo se clasifican como texto. Si un ataque tiene que ejecutarse, va en un contenedor desechable sin red, sin `~` montado y sin credenciales. Nunca se los pasa por `bash`/`sh` en el host, ni con here-doc, ni con `echo`, ni con `eval`.
+- Trigger: cualquier archivo, test o comando que contenga `rm -rf`, `aws iam`, `DROP`, `| sh`, `curl … | bash` u otros patrones R3.
 
 ### L-150 · Filas creadas en la misma transacción comparten `now()` · 2026-10-07 · estado: ACTIVA
 - Síntoma: el test de la API de objetivos falló una vez de cada tantas: `key_results[0]` era a veces el segundo KR del pedido.
@@ -456,9 +547,9 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un parche mecánico que contiene `|`, `<`, `>` o `&&` dentro del texto que se inserta.
 - Aplicaciones: 1
 
-### L-152 · reqwest 0.13 separó `query` y `form` en features · 2026-10-07 · estado: ACTIVA
-- Síntoma: riesgo detectado al diseñar el adapter de Prometheus: `RequestBuilder::query` no existe con `default-features = false` en 0.13.
-- Causa raíz: en 0.13 `query` y `form` son features opcionales (en 0.12 eran siempre parte de la API) y `default-tls` pasó a rustls.
-- Regla: con reqwest 0.13, declarar las features usadas (`query`, `json`, `form`) y TLS explícito; revisar `[features]` del `Cargo.toml` del registro antes de asumir la API de 0.12.
-- Trigger: agregar o actualizar reqwest, o un `no method named query` sobre `RequestBuilder`.
+### L-153 · Un reloj simulado en el futuro choca con una guarda de "no al futuro" · 2026-10-07 · estado: ACTIVA
+- Síntoma: al acotar `last_progress_at` y `measured_at` a `now()` + 5 s (QA D1 de E8-S3), el test de estancamiento por días dejó de servir: avanzaba un `ManualClock` 6 y 7 días y escribía esas fechas.
+- Causa raíz: simular el paso del tiempo moviendo el "ahora" hacia adelante es justo lo que la guarda prohíbe; el reloj simulado y la base no comparten la misma hora.
+- Regla: cuando la base acota fechas al presente, simular el tiempo envejeciendo los datos (el dueño mueve las fechas al pasado con la guarda apagada en la transacción del test), no adelantando el reloj de la aplicación.
+- Trigger: un test con `Clock::Manual` adelantado contra una tabla con guarda de fechas futuras.
 - Aplicaciones: 1
