@@ -1,0 +1,347 @@
+//! Repositorio de jobs (ADR-0014). Cada transición del job deriva la del issue en la misma
+//! llamada (`From<JobEvent> for IssueEvent`), así que ambos cambian juntos o ninguno.
+
+use ak_domain::{IssueId, IssueState, Job, JobEvent, JobId, JobState, StateMachine, TenantId};
+use chrono::{DateTime, Utc};
+use sqlx::{PgConnection, Row};
+
+use crate::issues::{BlockReason, RequeueReason};
+use crate::{StoreError, codec, issues};
+
+/// Motivo por el que existe el job (E2-S5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobTrigger {
+    /// Un evento nuevo asociado al issue (`trigger_seq` es su `seq`).
+    Event,
+    /// El issue volvió a `queued` sin job activo (aprobación, falla recuperable, reset, reapertura).
+    Requeued,
+}
+
+impl JobTrigger {
+    fn parse(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "event" => Ok(Self::Event),
+            "requeued" => Ok(Self::Requeued),
+            _ => Err(StoreError::Corrupt {
+                column: "job_trigger",
+                value: value.to_string(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewJob {
+    pub tenant_id: TenantId,
+    pub issue_id: IssueId,
+    pub role: String,
+    pub priority: i32,
+    pub max_attempts: u32,
+    pub not_before: Option<DateTime<Utc>>,
+    pub coalesce_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobRecord {
+    pub id: JobId,
+    pub tenant_id: TenantId,
+    pub issue_id: IssueId,
+    pub role: String,
+    pub state: JobState,
+    pub priority: i32,
+    pub lease_until: Option<DateTime<Utc>>,
+    pub worker_id: Option<String>,
+    pub attempts: u32,
+    pub max_attempts: u32,
+    pub not_before: Option<DateTime<Utc>>,
+    pub coalesce_key: Option<String>,
+    /// `None` solo si el job se insertó sin pasar por este repositorio.
+    pub trigger: Option<JobTrigger>,
+    pub trigger_seq: Option<i64>,
+    pub requeue_reason: Option<RequeueReason>,
+    /// `issues.handled_seq` al crear el job (lo fija el insert, no quien llama).
+    pub handled_seq_before: i64,
+}
+
+impl JobRecord {
+    /// Motivo accionable medido sobre los datos (E2-S5): un evento posterior a lo que ya estaba
+    /// atendido al crear el job, o un reencolado con motivo registrado. Un lease de un job sin
+    /// ninguno de los dos es un wake ocioso.
+    pub fn has_actionable_reason(&self) -> bool {
+        self.requeue_reason.is_some()
+            || self
+                .trigger_seq
+                .is_some_and(|seq| seq > self.handled_seq_before)
+    }
+}
+
+/// Resultado de una transición del job: estado nuevo del job y del issue que lo contiene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobTransition {
+    pub job: JobState,
+    pub attempts: u32,
+    pub issue_id: IssueId,
+    pub issue_before: IssueState,
+    pub issue: IssueState,
+}
+
+/// Inserta el job. El motivo (`trigger`, `trigger_seq`, `requeue_reason`, `handled_seq_before`)
+/// lo deriva el SQL del issue en ese momento, no quien llama. Devuelve `None` si el issue ya
+/// tiene un job activo (`queued` o `leased`): el índice único `jobs_one_active_per_issue` es la
+/// barrera contra duplicados.
+pub async fn insert(
+    conn: &mut PgConnection,
+    job: &NewJob,
+) -> Result<Option<JobRecord>, StoreError> {
+    let row = sqlx::query(&format!(
+        "INSERT INTO jobs AS j (tenant_id, issue_id, role, priority, max_attempts, not_before,
+            coalesce_key, trigger, trigger_seq, requeue_reason, handled_seq_before)
+         SELECT $1, $2, $3, $4, $5, $6, $7,
+            CASE WHEN i.requeue_reason IS NULL THEN 'event' ELSE 'requeued' END::job_trigger,
+            CASE WHEN i.last_event_seq > i.handled_seq THEN i.last_event_seq END,
+            i.requeue_reason, i.handled_seq
+         FROM issues i WHERE i.id = $2
+         ON CONFLICT (issue_id) WHERE state IN ('queued', 'leased') DO NOTHING
+         RETURNING {COLUMNS}"
+    ))
+    .bind(job.tenant_id.as_uuid())
+    .bind(job.issue_id.as_uuid())
+    .bind(&job.role)
+    .bind(job.priority)
+    .bind(to_db_count(job.max_attempts)?)
+    .bind(job.not_before)
+    .bind(&job.coalesce_key)
+    .fetch_optional(conn)
+    .await?;
+    row.as_ref().map(decode).transpose()
+}
+
+pub async fn get(conn: &mut PgConnection, id: JobId) -> Result<Option<JobRecord>, StoreError> {
+    let row = sqlx::query(&format!("SELECT {COLUMNS} FROM jobs j WHERE j.id = $1"))
+        .bind(id.as_uuid())
+        .fetch_optional(conn)
+        .await?;
+    row.as_ref().map(decode).transpose()
+}
+
+/// Checkout (Competing Consumers): bloquea el próximo job listo y su issue con
+/// `FOR UPDATE SKIP LOCKED`, así N workers no se esperan entre sí ni toman el mismo job.
+/// Listo = job e issue en `queued` y `not_before` cumplido.
+pub async fn lock_next_ready(
+    conn: &mut PgConnection,
+    now: DateTime<Utc>,
+) -> Result<Option<JobRecord>, StoreError> {
+    let row = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM jobs j JOIN issues i ON i.id = j.issue_id
+         WHERE j.state = 'queued' AND i.state = 'queued'
+           AND (j.not_before IS NULL OR j.not_before <= $1)
+         ORDER BY j.priority DESC, j.created_at, j.id
+         LIMIT 1
+         FOR UPDATE OF j, i SKIP LOCKED"
+    ))
+    .bind(now)
+    .fetch_optional(conn)
+    .await?;
+    row.as_ref().map(decode).transpose()
+}
+
+/// Jobs arrendados cuyo lease venció antes de `cutoff` (vencimiento + gracia), bloqueados con
+/// su issue. `SKIP LOCKED`: un job cuyo worker está terminando ahora no se toca.
+pub async fn lock_expired(
+    conn: &mut PgConnection,
+    cutoff: DateTime<Utc>,
+    limit: i64,
+) -> Result<Vec<JobRecord>, StoreError> {
+    let rows = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM jobs j JOIN issues i ON i.id = j.issue_id
+         WHERE j.state = 'leased' AND j.lease_until < $1
+         ORDER BY j.lease_until, j.id
+         LIMIT $2
+         FOR UPDATE OF j, i SKIP LOCKED"
+    ))
+    .bind(cutoff)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(decode).collect()
+}
+
+/// Bloquea el job (y su issue) si está arrendado; con `worker_id`, solo si es de ese worker.
+pub async fn lock_leased(
+    conn: &mut PgConnection,
+    id: JobId,
+    worker_id: Option<&str>,
+) -> Result<Option<JobRecord>, StoreError> {
+    let row = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM jobs j JOIN issues i ON i.id = j.issue_id
+         WHERE j.id = $1 AND j.state = 'leased' AND ($2::text IS NULL OR j.worker_id = $2)
+         FOR UPDATE OF j, i"
+    ))
+    .bind(id.as_uuid())
+    .bind(worker_id)
+    .fetch_optional(conn)
+    .await?;
+    row.as_ref().map(decode).transpose()
+}
+
+/// queued → leased para `worker_id` hasta `lease_until`; el issue pasa a `leased`.
+pub async fn lease(
+    conn: &mut PgConnection,
+    id: JobId,
+    worker_id: &str,
+    lease_until: DateTime<Utc>,
+) -> Result<JobTransition, StoreError> {
+    transition(conn, id, JobEvent::Lease, Some((worker_id, lease_until))).await
+}
+
+/// Cualquier otro evento del job: libera el lease (worker y vencimiento quedan en NULL).
+pub async fn release(
+    conn: &mut PgConnection,
+    id: JobId,
+    event: JobEvent,
+) -> Result<JobTransition, StoreError> {
+    match event {
+        JobEvent::Lease => Err(StoreError::Invalid(
+            "JobEvent::Lease va por jobs::lease, que fija worker y vencimiento",
+        )),
+        JobEvent::Complete
+        | JobEvent::CompleteAwaitingApproval
+        | JobEvent::Fail
+        | JobEvent::Cancel
+        | JobEvent::ExpireLease
+        | JobEvent::ExhaustLease
+        | JobEvent::AbortBudget => transition(conn, id, event, None).await,
+    }
+}
+
+/// Heartbeat: extiende el lease solo si sigue siendo de `worker_id`. Devuelve el nuevo
+/// vencimiento, o `None` si el lease ya no le pertenece (vencido y reasignado, o terminado).
+pub async fn extend_lease(
+    conn: &mut PgConnection,
+    id: JobId,
+    worker_id: &str,
+    lease_until: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, StoreError> {
+    let until = sqlx::query_scalar(
+        "UPDATE jobs SET lease_until = GREATEST(lease_until, $3), updated_at = now()
+         WHERE id = $1 AND state = 'leased' AND worker_id = $2
+         RETURNING lease_until",
+    )
+    .bind(id.as_uuid())
+    .bind(worker_id)
+    .bind(lease_until)
+    .fetch_optional(conn)
+    .await?;
+    Ok(until)
+}
+
+async fn transition(
+    conn: &mut PgConnection,
+    id: JobId,
+    event: JobEvent,
+    lease: Option<(&str, DateTime<Utc>)>,
+) -> Result<JobTransition, StoreError> {
+    // Orden de locks fijo en todo el crate y el scheduler: job y después issue.
+    let row = sqlx::query(
+        "SELECT j.issue_id, j.state::text AS job_state, j.attempts, i.state::text AS issue_state
+         FROM jobs j JOIN issues i ON i.id = j.issue_id
+         WHERE j.id = $1
+         FOR UPDATE OF j, i",
+    )
+    .bind(id.as_uuid())
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(StoreError::NotFound {
+        entity: "job",
+        id: id.as_uuid(),
+    })?;
+
+    let issue_id = IssueId::from_uuid(row.try_get("issue_id")?);
+    let job_state = codec::parse_job_state(row.try_get::<&str, _>("job_state")?)?;
+    let attempts = from_db_count(row.try_get("attempts")?)?;
+    let issue_before = codec::parse_issue_state(row.try_get::<&str, _>("issue_state")?)?;
+
+    let mut job = Job::restore(id, issue_id, job_state, attempts);
+    job.apply(event)?;
+    let issue = issue_before.apply(event.into())?;
+
+    let (worker_id, lease_until) = match lease {
+        Some((worker, until)) => (Some(worker), Some(until)),
+        None => (None, None),
+    };
+    sqlx::query(
+        "UPDATE jobs SET state = $2::job_state, attempts = $3, worker_id = $4,
+            lease_until = $5, updated_at = now()
+         WHERE id = $1",
+    )
+    .bind(id.as_uuid())
+    .bind(codec::job_state(job.state()))
+    .bind(to_db_count(job.attempts())?)
+    .bind(worker_id)
+    .bind(lease_until)
+    .execute(&mut *conn)
+    .await?;
+    let block_reason = match event {
+        JobEvent::Cancel => Some(BlockReason::HumanCancel),
+        JobEvent::ExhaustLease => Some(BlockReason::LeaseExhausted),
+        JobEvent::Lease
+        | JobEvent::Complete
+        | JobEvent::CompleteAwaitingApproval
+        | JobEvent::Fail
+        | JobEvent::ExpireLease
+        | JobEvent::AbortBudget => None,
+    };
+    issues::set_state(conn, issue_id, issue, block_reason).await?;
+
+    Ok(JobTransition {
+        job: job.state(),
+        attempts: job.attempts(),
+        issue_id,
+        issue_before,
+        issue,
+    })
+}
+
+// Con alias `j`: las consultas de checkout hacen join con issues.
+const COLUMNS: &str = "j.id, j.tenant_id, j.issue_id, j.role, j.state::text AS state, j.priority,
+    j.lease_until, j.worker_id, j.attempts, j.max_attempts, j.not_before, j.coalesce_key,
+    j.trigger::text AS trigger, j.trigger_seq, j.requeue_reason::text AS requeue_reason,
+    j.handled_seq_before";
+
+fn decode(row: &sqlx::postgres::PgRow) -> Result<JobRecord, StoreError> {
+    let state: String = row.try_get("state")?;
+    let trigger: Option<String> = row.try_get("trigger")?;
+    Ok(JobRecord {
+        id: JobId::from_uuid(row.try_get("id")?),
+        tenant_id: TenantId::from_uuid(row.try_get("tenant_id")?),
+        issue_id: IssueId::from_uuid(row.try_get("issue_id")?),
+        role: row.try_get("role")?,
+        state: codec::parse_job_state(&state)?,
+        priority: row.try_get("priority")?,
+        lease_until: row.try_get("lease_until")?,
+        worker_id: row.try_get("worker_id")?,
+        attempts: from_db_count(row.try_get("attempts")?)?,
+        max_attempts: from_db_count(row.try_get("max_attempts")?)?,
+        not_before: row.try_get("not_before")?,
+        coalesce_key: row.try_get("coalesce_key")?,
+        trigger: trigger.as_deref().map(JobTrigger::parse).transpose()?,
+        trigger_seq: row.try_get("trigger_seq")?,
+        requeue_reason: row
+            .try_get::<Option<String>, _>("requeue_reason")?
+            .as_deref()
+            .map(RequeueReason::parse)
+            .transpose()?,
+        handled_seq_before: row.try_get("handled_seq_before")?,
+    })
+}
+
+fn to_db_count(value: u32) -> Result<i32, StoreError> {
+    i32::try_from(value).map_err(|_| StoreError::Invalid("contador fuera de rango para integer"))
+}
+
+fn from_db_count(value: i32) -> Result<u32, StoreError> {
+    u32::try_from(value).map_err(|_| StoreError::Corrupt {
+        column: "jobs.attempts",
+        value: value.to_string(),
+    })
+}

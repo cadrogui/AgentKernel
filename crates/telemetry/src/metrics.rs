@@ -28,6 +28,8 @@ pub struct Metrics {
     pub approvals_pending_age_seconds: Gauge,
     pub crystallization_rate: Gauge,
     pub breaker_trips_total: IntCounter,
+    /// Vueltas verifying → queued por eventos llegados durante la corrida (E2-S5).
+    pub pending_events_reentries_total: IntCounter,
 }
 
 impl Metrics {
@@ -72,6 +74,10 @@ impl Metrics {
                 "breaker_trips_total",
                 "Disparos del circuit breaker de presupuesto o progreso.",
             )?,
+            pending_events_reentries_total: IntCounter::new(
+                "pending_events_reentries_total",
+                "Issues que volvieron a la cola por eventos llegados durante su corrida.",
+            )?,
             registry,
         };
         metrics.register_all()?;
@@ -90,6 +96,7 @@ impl Metrics {
         r.register(Box::new(self.approvals_pending_age_seconds.clone()))?;
         r.register(Box::new(self.crystallization_rate.clone()))?;
         r.register(Box::new(self.breaker_trips_total.clone()))?;
+        r.register(Box::new(self.pending_events_reentries_total.clone()))?;
         Ok(())
     }
 

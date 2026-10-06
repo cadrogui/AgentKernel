@@ -20,6 +20,7 @@ async fn run_usage_lands_in_ledger_and_matches_result(pool: PgPool) {
     let result = profile.run(&s.request);
     let reported = result.usage.reported_main_loop.unwrap();
 
+    common::seed_run(&pool, internal_tenant(), s.request.run_id).await;
     let repo = LedgerRepository::new(pool);
     let table = table();
     let ctx = profile.ledger_context(internal_tenant(), s.request.run_id);
@@ -60,6 +61,7 @@ async fn unpriced_models_are_still_asentados(pool: PgPool) {
     let profile = dev_profile();
     let result = profile.run(&s.request);
 
+    common::seed_run(&pool, internal_tenant(), s.request.run_id).await;
     let repo = LedgerRepository::new(pool);
     let table = table();
     let ctx = profile.ledger_context(internal_tenant(), s.request.run_id);

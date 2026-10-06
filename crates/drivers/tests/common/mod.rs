@@ -121,3 +121,27 @@ pub fn scenario(name: &str) -> Scenario {
 pub fn read(dir: &TempDir, file: &str) -> String {
     std::fs::read_to_string(dir.path().join(file)).unwrap()
 }
+
+/// Crea issue → job → run con `run_id` para que los asientos cumplan la FK
+/// `ledger_entries.run_id → runs.id` (migración 20261006220000).
+pub async fn seed_run(pool: &sqlx::PgPool, tenant: TenantId, run_id: RunId) {
+    sqlx::query(
+        "WITH i AS (
+            INSERT INTO issues (tenant_id, title, risk_class, role, correlation_id)
+            VALUES ($2, 'fixture de drivers', 'R1', 'coder', gen_random_uuid())
+            RETURNING id, tenant_id
+         ), j AS (
+            INSERT INTO jobs (tenant_id, issue_id, role, max_attempts)
+            SELECT tenant_id, id, 'coder', 3 FROM i
+            RETURNING id, issue_id, tenant_id
+         )
+         INSERT INTO runs (id, tenant_id, job_id, issue_id, role, worker_id,
+            issue_state_at_start, started_at)
+         SELECT $1, tenant_id, id, issue_id, 'coder', 'fixture', 'queued', now() FROM j",
+    )
+    .bind(run_id.as_uuid())
+    .bind(tenant.as_uuid())
+    .execute(pool)
+    .await
+    .unwrap();
+}

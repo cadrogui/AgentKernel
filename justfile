@@ -5,7 +5,10 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 compose := "docker compose -f infra/docker-compose.yml"
 
 # Postgres de infra/docker-compose.yml salvo que el entorno defina otra base.
+# DATABASE_URL es el dueño (migraciones y `#[sqlx::test]`, que crea una base por test);
+# AK_APP_DATABASE_URL es el usuario de la aplicación (server, worker y pools de los tests).
 export DATABASE_URL := env_var_or_default("DATABASE_URL", "postgres://agentkernel:agentkernel@127.0.0.1:5433/agentkernel")
+export AK_APP_DATABASE_URL := env_var_or_default("AK_APP_DATABASE_URL", "postgres://agentkernel_app:agentkernel_app@127.0.0.1:5433/agentkernel")
 
 default:
     @just --list
@@ -24,9 +27,10 @@ dev: migrate
     echo "just dev: ak-server o ak-worker terminó; apagando el otro" >&2
     exit 1
 
-# Levanta el Postgres 16 de desarrollo y espera a que esté sano
+# Levanta el Postgres 16 de desarrollo, espera a que esté sano y crea el usuario de la aplicación
 db-up:
     {{compose}} up -d --wait postgres
+    scripts/db-app-user.sh
 
 # Apaga los contenedores de desarrollo (los datos quedan en el volumen)
 db-down:

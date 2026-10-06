@@ -1,0 +1,214 @@
+//! Repositorio de corridas. Una corrida termina una sola vez (`end`) y ahí se registra si el
+//! issue avanzó (E2-S5, insumo del breaker E5-S3).
+
+use ak_domain::{IssueId, IssueState, JobId, RunEvent, RunId, RunState, StateMachine, TenantId};
+use chrono::{DateTime, Utc};
+use sqlx::{PgConnection, Row};
+
+use crate::{StoreError, codec};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOutcome {
+    Completed,
+    AwaitingApproval,
+    Failed,
+    AbortedBudget,
+    InfraFailure,
+    LeaseExpired,
+    Cancelled,
+}
+
+impl RunOutcome {
+    const fn as_db(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::AwaitingApproval => "awaiting_approval",
+            Self::Failed => "failed",
+            Self::AbortedBudget => "aborted_budget",
+            Self::InfraFailure => "infra_failure",
+            Self::LeaseExpired => "lease_expired",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, StoreError> {
+        Ok(match value {
+            "completed" => Self::Completed,
+            "awaiting_approval" => Self::AwaitingApproval,
+            "failed" => Self::Failed,
+            "aborted_budget" => Self::AbortedBudget,
+            "infra_failure" => Self::InfraFailure,
+            "lease_expired" => Self::LeaseExpired,
+            "cancelled" => Self::Cancelled,
+            _ => {
+                return Err(StoreError::Corrupt {
+                    column: "run_outcome",
+                    value: value.to_string(),
+                });
+            }
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewRun {
+    pub tenant_id: TenantId,
+    pub job_id: JobId,
+    pub issue_id: IssueId,
+    pub role: String,
+    pub worker_id: String,
+    pub issue_state_at_start: IssueState,
+    pub started_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunRecord {
+    pub id: RunId,
+    pub tenant_id: TenantId,
+    pub job_id: JobId,
+    pub issue_id: IssueId,
+    pub role: String,
+    pub worker_id: String,
+    pub state: RunState,
+    pub issue_state_at_start: IssueState,
+    /// `None` mientras la corrida no terminó.
+    pub progressed: Option<bool>,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
+    pub outcome: Option<RunOutcome>,
+}
+
+/// Cómo terminó una corrida: resultado, momento y estado del issue al cerrarla.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunEnd {
+    pub outcome: RunOutcome,
+    pub ended_at: DateTime<Utc>,
+    pub issue_state: IssueState,
+}
+
+pub async fn insert(conn: &mut PgConnection, run: &NewRun) -> Result<RunRecord, StoreError> {
+    let row = sqlx::query(&format!(
+        "INSERT INTO runs (tenant_id, job_id, issue_id, role, worker_id, issue_state_at_start,
+            started_at)
+         VALUES ($1, $2, $3, $4, $5, $6::issue_state, $7)
+         RETURNING {COLUMNS}"
+    ))
+    .bind(run.tenant_id.as_uuid())
+    .bind(run.job_id.as_uuid())
+    .bind(run.issue_id.as_uuid())
+    .bind(&run.role)
+    .bind(&run.worker_id)
+    .bind(codec::issue_state(run.issue_state_at_start))
+    .bind(run.started_at)
+    .fetch_one(conn)
+    .await?;
+    decode(&row)
+}
+
+pub async fn get(conn: &mut PgConnection, id: RunId) -> Result<Option<RunRecord>, StoreError> {
+    let row = sqlx::query(&format!("SELECT {COLUMNS} FROM runs WHERE id = $1"))
+        .bind(id.as_uuid())
+        .fetch_optional(conn)
+        .await?;
+    row.as_ref().map(decode).transpose()
+}
+
+/// La corrida sin terminar del job, si la hay (a lo sumo una por índice único).
+pub async fn active_for_job(
+    conn: &mut PgConnection,
+    job_id: JobId,
+) -> Result<Option<RunRecord>, StoreError> {
+    let row = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM runs WHERE job_id = $1 AND ended_at IS NULL"
+    ))
+    .bind(job_id.as_uuid())
+    .fetch_optional(conn)
+    .await?;
+    row.as_ref().map(decode).transpose()
+}
+
+/// Transición no terminal (`start`, `await_tool`, `tool_returned`). Las terminales van por `end`.
+pub async fn apply(
+    conn: &mut PgConnection,
+    id: RunId,
+    event: RunEvent,
+) -> Result<RunState, StoreError> {
+    let next = lock_state(conn, id).await?.apply(event)?;
+    if next.is_terminal() {
+        return Err(StoreError::Invalid(
+            "una transición terminal de la corrida va por runs::end",
+        ));
+    }
+    sqlx::query("UPDATE runs SET state = $2::run_state WHERE id = $1")
+        .bind(id.as_uuid())
+        .bind(codec::run_state(next))
+        .execute(conn)
+        .await?;
+    Ok(next)
+}
+
+/// Transición terminal: fija resultado, fin y `progressed` (el issue terminó en otro estado
+/// que el del arranque).
+pub async fn end(
+    conn: &mut PgConnection,
+    id: RunId,
+    event: RunEvent,
+    end: RunEnd,
+) -> Result<RunRecord, StoreError> {
+    let next = lock_state(conn, id).await?.apply(event)?;
+    if !next.is_terminal() {
+        return Err(StoreError::Invalid(
+            "runs::end exige una transición terminal",
+        ));
+    }
+    let row = sqlx::query(&format!(
+        "UPDATE runs SET state = $2::run_state, outcome = $3::run_outcome, ended_at = $4,
+            progressed = issue_state_at_start <> $5::issue_state
+         WHERE id = $1
+         RETURNING {COLUMNS}"
+    ))
+    .bind(id.as_uuid())
+    .bind(codec::run_state(next))
+    .bind(end.outcome.as_db())
+    .bind(end.ended_at)
+    .bind(codec::issue_state(end.issue_state))
+    .fetch_one(conn)
+    .await?;
+    decode(&row)
+}
+
+async fn lock_state(conn: &mut PgConnection, id: RunId) -> Result<RunState, StoreError> {
+    let state: String = sqlx::query_scalar("SELECT state::text FROM runs WHERE id = $1 FOR UPDATE")
+        .bind(id.as_uuid())
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(StoreError::NotFound {
+            entity: "run",
+            id: id.as_uuid(),
+        })?;
+    codec::parse_run_state(&state)
+}
+
+const COLUMNS: &str = "id, tenant_id, job_id, issue_id, role, worker_id, state::text AS state,
+    issue_state_at_start::text AS issue_state_at_start, progressed, started_at, ended_at,
+    outcome::text AS outcome";
+
+fn decode(row: &sqlx::postgres::PgRow) -> Result<RunRecord, StoreError> {
+    let state: String = row.try_get("state")?;
+    let at_start: String = row.try_get("issue_state_at_start")?;
+    let outcome: Option<String> = row.try_get("outcome")?;
+    Ok(RunRecord {
+        id: RunId::from_uuid(row.try_get("id")?),
+        tenant_id: TenantId::from_uuid(row.try_get("tenant_id")?),
+        job_id: JobId::from_uuid(row.try_get("job_id")?),
+        issue_id: IssueId::from_uuid(row.try_get("issue_id")?),
+        role: row.try_get("role")?,
+        worker_id: row.try_get("worker_id")?,
+        state: codec::parse_run_state(&state)?,
+        issue_state_at_start: codec::parse_issue_state(&at_start)?,
+        progressed: row.try_get("progressed")?,
+        started_at: row.try_get("started_at")?,
+        ended_at: row.try_get("ended_at")?,
+        outcome: outcome.as_deref().map(RunOutcome::parse).transpose()?,
+    })
+}

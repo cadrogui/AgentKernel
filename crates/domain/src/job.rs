@@ -25,10 +25,15 @@ pub enum JobEvent {
     CompleteAwaitingApproval,
     /// leased → failed.
     Fail,
-    /// leased → cancelled.
+    /// leased → cancelled: cancelación humana. El issue pasa a `blocked`.
     Cancel,
-    /// leased → queued con `attempts + 1`.
+    /// leased → queued con `attempts + 1`: lease vencido o falla de infraestructura.
     ExpireLease,
+    /// leased → failed: el lease venció con `attempts == max_attempts`. El issue pasa a
+    /// `blocked` sin pasar por verificadores (no hay artefacto que verificar).
+    ExhaustLease,
+    /// leased → cancelled: la corrida se abortó por presupuesto. El issue pasa a `paused`.
+    AbortBudget,
 }
 
 impl StateMachine for JobState {
@@ -47,11 +52,11 @@ impl StateMachine for JobState {
                 Leased => Some(Completed),
                 Queued | Completed | Failed | Cancelled => None,
             },
-            JobEvent::Fail => match self {
+            JobEvent::Fail | JobEvent::ExhaustLease => match self {
                 Leased => Some(Failed),
                 Queued | Completed | Failed | Cancelled => None,
             },
-            JobEvent::Cancel => match self {
+            JobEvent::Cancel | JobEvent::AbortBudget => match self {
                 Leased => Some(Cancelled),
                 Queued | Completed | Failed | Cancelled => None,
             },
@@ -80,7 +85,9 @@ impl From<JobEvent> for IssueEvent {
             // decide entre `queued` (falla recuperable) y `failed` (intentos agotados).
             JobEvent::Complete | JobEvent::Fail => Self::RunFinished,
             JobEvent::CompleteAwaitingApproval => Self::RequestApproval,
-            JobEvent::Cancel | JobEvent::ExpireLease => Self::ReleaseLease,
+            JobEvent::ExpireLease => Self::ReleaseLease,
+            JobEvent::Cancel | JobEvent::ExhaustLease => Self::Block,
+            JobEvent::AbortBudget => Self::Pause,
         }
     }
 }
@@ -100,6 +107,16 @@ impl Job {
             issue_id,
             state: JobState::INITIAL,
             attempts: 0,
+        }
+    }
+
+    /// Rehidrata un job persistido (estado y leases vencidos tal como los guardó el store).
+    pub const fn restore(id: JobId, issue_id: IssueId, state: JobState, attempts: u32) -> Self {
+        Self {
+            id,
+            issue_id,
+            state,
+            attempts,
         }
     }
 
@@ -132,7 +149,9 @@ impl Job {
             | JobEvent::Complete
             | JobEvent::CompleteAwaitingApproval
             | JobEvent::Fail
-            | JobEvent::Cancel => {}
+            | JobEvent::Cancel
+            | JobEvent::ExhaustLease
+            | JobEvent::AbortBudget => {}
         }
         Ok(self.state)
     }

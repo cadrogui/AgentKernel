@@ -164,7 +164,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: el guardia del worktree solo acepta `git -C <wt> ...` en comandos simples; el hook de RTK reescribe los comandos (`rtk just dev`) y filtra su salida.
 - Regla: usar `git -C "<worktree>" <subcomando>` sin encadenar; crear archivos con Write en vez de heredocs. Para ver la salida cruda de un proceso largo, `rtk proxy <cmd>`, o validar el efecto (curl, psql) en vez de leer logs.
 - Trigger: agente en worktree aislado o salida de un comando que parece incompleta.
-- Aplicaciones: 1
+- Aplicaciones: 2 (E1-S1/E2-S3: también rechaza `cd x && python3 - <<EOF`, globs en `cat`/`find` y `sed` con una variable calculada como ruta; se resolvió escribiendo el script con Write y corriéndolo con `python3 <ruta-del-scratchpad>`)
 
 ### L-040 · `AK_PG_PORT` solo no aísla el Postgres de los tests · 2026-10-06 · estado: ACTIVA
 - Síntoma: riesgo detectado en E0-S4, con otro agente usando el compose en 5433: cambiar solo `AK_PG_PORT` habría reutilizado el proyecto `agentkernel` (lo fija `name:` en el compose) y `just test` habría seguido apuntando a 5433, porque el `DATABASE_URL` por defecto del justfile no lee `AK_PG_PORT`.
@@ -206,13 +206,41 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: la conexión se abría con el usuario dueño de las tablas; el rol restringido era opcional.
 - Regla: la aplicación se conecta con un usuario LOGIN sin privilegios propios (URL separada); las escrituras sensibles pasan por funciones `SECURITY DEFINER` con `search_path` fijo; los permisos se prueban conectando como ese usuario, no con `SET ROLE`.
 - Trigger: cualquier criterio "el rol de la aplicación no puede…".
-- Aplicaciones: 1
+- Aplicaciones: 2 (E1-S1: usuario LOGIN `agentkernel_app` con `AK_APP_DATABASE_URL`, `append_event` SECURITY DEFINER, test que inicia sesión como la app e intenta RESET ROLE, DISABLE TRIGGER, INSERT directo y UPDATE del contador)
 
 ### L-046 · Una métrica que el código no puede incrementar siempre vale 0 · 2026-10-06 · estado: ACTIVA
 - Síntoma: `wakes_idle_total` contaba jobs con `trigger` NULL, que el código no puede crear; 50 vueltas verifying→queued sin eventos nuevos dieron idle = 0.
 - Causa raíz: la métrica se definió sobre una condición imposible por construcción, en vez de medir el hecho (corrida sin trabajo accionable nuevo) contra los datos.
 - Regla: toda métrica de invariante se define sobre el hecho observable y lleva un test que la hace subir por un camino real del código, no por SQL crudo.
 - Trigger: una métrica de invariante que "da 0 por construcción".
+- Aplicaciones: 2 (E2-S5: wake ocioso = lease sin evento posterior a `handled_seq_before` ni `requeue_reason`; el test lo hace subir con `jobs::insert` de un evento ya atendido)
+
+### L-047 · `#[sqlx::test]` de dos worktrees sobre el mismo servidor se pisan · 2026-10-06 · estado: ACTIVA
+- Síntoma: riesgo detectado antes de fallar: el Postgres de compose en 5433 ya lo usaba otro worktree mientras otro agente corría tests en paralelo.
+- Causa raíz: sqlx nombra la base de cada test con un hash de la ruta del test (`_sqlx_test_<sha512(path)>`) y al arrancar hace `DROP DATABASE IF EXISTS` de ese nombre. Mismo test en dos worktrees = misma base: uno borra la del otro a mitad de corrida. Además los roles son globales al servidor.
+- Regla: con agentes en paralelo, cada worktree levanta su propio Postgres: `COMPOSE_PROJECT_NAME=<n> AK_PG_PORT=<p> DATABASE_URL=...:<p>/agentkernel just test`, y al terminar `COMPOSE_PROJECT_NAME=<n> docker compose -f infra/docker-compose.yml down -v`. Las migraciones que crean roles toleran que ya existan (`EXCEPTION WHEN duplicate_object OR unique_violation`).
+- Trigger: `docker ps` muestra `agentkernel-postgres-1` levantado por otro y vas a correr `just test`; o una migración con `CREATE ROLE`.
+
+### L-048 · `FOR UPDATE SKIP LOCKED` no re-evalúa subconsultas con datos nuevos · 2026-10-06 · estado: ACTIVA
+- Síntoma: al diseñar `schedule_actionable`, el filtro `issue_is_actionable(i)` (con `NOT EXISTS` sobre `jobs`) podía crear dos jobs para el mismo issue con dos schedulers en paralelo.
+- Causa raíz: en READ COMMITTED, si la fila bloqueada cambió después del snapshot, Postgres re-evalúa el `WHERE` sobre la versión nueva de esa fila (EvalPlanQual), pero las subconsultas sobre otras tablas siguen viendo el snapshot viejo: el job que insertó el otro scheduler no se ve.
+- Regla: si la condición de un `FOR UPDATE` depende de otras tablas, serializar a los escritores (advisory lock por transacción, `pg_try_advisory_xact_lock`) o bloquear también esas filas (`FOR UPDATE OF j, i`). En el checkout se bloquean job e issue en la misma sentencia, siempre en ese orden.
+- Trigger: `FOR UPDATE [SKIP LOCKED]` con `EXISTS`/`NOT EXISTS` o una función que lee otra tabla en el `WHERE`.
+- Aplicaciones: 1
+
+### L-049 · Un `seq` de event log sin huecos no sale de una secuencia · 2026-10-06 · estado: ACTIVA
+- Síntoma: riesgo de diseño en E1-S1: con `bigserial`, un lector que avanza por `seq` puede ver N+2 antes que N+1 (orden de commit ≠ orden de `nextval`) y saltearse N+1 para siempre; los rollbacks dejan huecos reales.
+- Causa raíz: `nextval` no es transaccional y se asigna al insertar, no al confirmar.
+- Regla: asignar `seq` bajo el lock de una fila contador (`event_seq`) tomado en la misma transacción del insert (`append_event()`); el lock dura hasta el commit, así que orden de commit = orden de `seq`. Mantener cortas las transacciones que agregan eventos. Probarlo con escritores concurrentes y un lector que exige contigüidad.
+- Trigger: cualquier tabla que se consuma "desde el último id/seq visto" (event log, outbox, proyecciones).
+- Aplicaciones: 1
+
+### L-050 · Clippy `await_holding_lock` también en tests · 2026-10-06 · estado: ACTIVA
+- Síntoma: `just lint` falló porque un test tomaba un `std::sync::MutexGuard` y después hacía `.await` (consultas de verificación).
+- Causa raíz: `--all-targets` aplica clippy a los tests con `-D warnings`.
+- Regla: en tests async, copiar lo que se necesita del mutex (`lock().unwrap().clone()`) antes del primer `.await`, o soltar el guard en un bloque.
+- Trigger: `Arc<Mutex<_>>` compartido con tareas de tokio en un test.
+- Aplicaciones: 1
 
 ### L-052 · stream-json de Claude Code repite el uso por bloque · 2026-10-06 · estado: ACTIVA
 - Síntoma: riesgo detectado al escribir el parser de E4-S2: sumar el `usage` de cada evento `assistant` duplica input y cache (un mensaje con thinking + tool_use llega en dos eventos con el mismo uso).
@@ -291,3 +319,32 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: redactar siempre sobre el texto completo y recortar después; si el recorte empieza a mitad de línea, descartar esa línea. Reemplazar valores de más largo a más corto. Todo string que viene del proceso (ids, modelos, errores) pasa por el redactor. Los tests de timeout usan topes de segundos, no de cientos de ms.
 - Trigger: cualquier `take(n)`, `drain` o cola de texto de un proceso externo; cualquier timeout corto en un test con procesos.
 - Aplicaciones: 1
+
+### L-063 · Un test de concurrencia en la capa de arriba no prueba la barrera de abajo · 2026-10-06 · estado: ACTIVA
+- Síntoma: al mutar el índice único `jobs_one_active_per_issue` para que no proteja nada, el test de 8 schedulers en paralelo siguió en verde; solo falló el test del store con 20 inserts concurrentes.
+- Causa raíz: `FOR UPDATE SKIP LOCKED` en el scheduler evita casi siempre la carrera; la ventana que deja (EvalPlanQual, L-048) es estrecha y no se reproduce a voluntad.
+- Regla: la prueba de una barrera va en la capa de la barrera (concurrencia directa contra el índice o la constraint), y se confirma con una mutación que la quite. El test de la capa de arriba documenta el uso, no prueba la garantía.
+- Trigger: criterio "no hay duplicados" o "exactamente una vez" que depende de una constraint de la base.
+- Aplicaciones: 1
+
+### L-064 · Toda vuelta a la cola necesita un tope en la capa que persiste · 2026-10-06 · estado: ACTIVA
+- Síntoma: re-QA encontró dos bucles sin fin: `verifying → queued` por `PendingEvents` (el agente comenta, vuelve el webhook, reentra; 50 corridas con attempts, idle y no-progress en 0) y `issues::apply(RecoverableFailure)` por la API pública, que salteaba el tope que solo imponía `Scheduler::verification_failed`.
+- Causa raíz: cada arista de vuelta a `queued` se diseñó con su motivo, pero sin preguntar "¿qué la corta si se repite?"; y el tope vivía en un llamador, no en el repositorio que es la única puerta a la tabla.
+- Regla: por cada transición que vuelve a la cola, definir el contador, su tope, qué lo reinicia y a qué estado lleva al agotarse; imponerlo en `issues::apply` (y un CHECK como red), con un test por la API pública y uno por el camino real del scheduler. Verificar con una mutación que quite el tope.
+- Trigger: una arista nueva hacia `queued` o cualquier lógica de "reintentar" en el plano de control.
+- Aplicaciones: 1
+
+### L-065 · Un tope que la aplicación puede reiniciar o editar no es un tope · 2026-10-06 · estado: ACTIVA
+- Síntoma: re-QA cortó dos veces el tope de reentradas: (1) `attach_event` reiniciaba `pending_reentries` si el evento llegaba con el issue en `queued`, y el eco tardío del agente llegaba justo ahí (50 corridas sin corte); (2) `agentkernel_app` tenía UPDATE sobre toda la tabla y podía subir `max_attempts` o poner `attempts = 0`.
+- Causa raíz: el reinicio dependía de una heurística ("evento fuera de la corrida = externo") que el propio bucle puede satisfacer, y los permisos eran por tabla.
+- Regla: un contador de tope solo lo reinicia una acción que el bucle no puede producir (cierre verificado o un humano por una función SECURITY DEFINER). La base lo defiende: grants por columna (sin UPDATE de los topes), trigger que impide bajar contadores y validar aristas, y tests conectados como la app. Mutación: reintroducir el reinicio debe romper el test del eco tardío.
+- Trigger: cualquier `= 0` sobre un contador de intentos o reentradas, o un GRANT UPDATE de tabla completa.
+- Aplicaciones: 1
+
+### L-066 · `sqlx::migrate!` no se recompila al agregar una migración · 2026-10-06 · estado: ACTIVA
+- Síntoma: con la migración nueva `20261006230000` agregada sin tocar `ak-store`, el test del trigger de INSERT falló: el INSERT pasaba porque el `MIGRATOR` embebido seguía siendo el viejo y la migración nunca se aplicó.
+- Causa raíz: el macro lee `migrations/` en tiempo de compilación y cargo no sabe que ese directorio es una entrada del crate; en rondas anteriores pasó desapercibido porque siempre se tocaba código de `ak-store` a la vez.
+- Regla: `crates/store/build.rs` declara `cargo:rerun-if-changed=../../migrations` (agregado). Si un test que depende de una migración nueva pasa o falla "raro", verificar primero que la migración esté en `_sqlx_migrations` de la base del test.
+- Trigger: agregar o cambiar un archivo en `migrations/` sin cambiar código de `ak-store`.
+- Aplicaciones: 1
+
