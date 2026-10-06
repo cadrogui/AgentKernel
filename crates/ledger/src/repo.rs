@@ -8,6 +8,15 @@ use uuid::Uuid;
 use crate::LedgerError;
 use crate::entry::{LedgerEntry, PricedEntry};
 
+/// Suma de todos los asientos. `cost_micros` ignora los `unpriced` sin costo del proveedor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LedgerTotals {
+    pub entries: u64,
+    pub weighted_tokens: u64,
+    pub unpriced_entries: u64,
+    pub cost_micros: u64,
+}
+
 /// Repositorio append-only de `ledger_entries`. A propósito no tiene `update` ni `delete`.
 #[derive(Clone)]
 pub struct LedgerRepository {
@@ -56,6 +65,25 @@ impl LedgerRepository {
             .fetch_one(&self.pool)
             .await?;
         from_row(&row)
+    }
+
+    /// Totales de todos los asientos (`akctl status`).
+    pub async fn totals(&self) -> Result<LedgerTotals, LedgerError> {
+        let row = sqlx::query(
+            "SELECT count(*) AS entries, \
+                COALESCE(sum(weighted_tokens), 0)::bigint AS weighted, \
+                count(*) FILTER (WHERE unpriced) AS unpriced, \
+                COALESCE(sum(cost_micros), 0)::bigint AS cost \
+             FROM ledger_entries",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(LedgerTotals {
+            entries: to_u64(row.try_get("entries")?, "entries")?,
+            weighted_tokens: to_u64(row.try_get("weighted")?, "weighted_tokens")?,
+            unpriced_entries: to_u64(row.try_get("unpriced")?, "unpriced")?,
+            cost_micros: to_u64(row.try_get("cost")?, "cost_micros")?,
+        })
     }
 
     /// Asientos de una corrida en orden de registro.

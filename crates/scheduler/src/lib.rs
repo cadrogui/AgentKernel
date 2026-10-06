@@ -296,9 +296,30 @@ impl Scheduler {
 
     /// Toma el próximo job listo, lo arrienda a `worker` por `ttl` y abre su corrida.
     pub async fn checkout(&self, worker: &WorkerId) -> Result<Option<Lease>, SchedulerError> {
+        self.checkout_where(worker, None).await
+    }
+
+    /// Como [`Scheduler::checkout`], solo entre jobs de `roles` (los que el worker carga y no
+    /// tiene en pausa). Con la lista vacía no toma nada.
+    pub async fn checkout_for_roles(
+        &self,
+        worker: &WorkerId,
+        roles: &[String],
+    ) -> Result<Option<Lease>, SchedulerError> {
+        self.checkout_where(worker, Some(roles)).await
+    }
+
+    async fn checkout_where(
+        &self,
+        worker: &WorkerId,
+        roles: Option<&[String]>,
+    ) -> Result<Option<Lease>, SchedulerError> {
+        if roles.is_some_and(<[String]>::is_empty) {
+            return Ok(None);
+        }
         let mut tx = self.pool.begin().await?;
         let now = self.now(&mut tx).await?;
-        let Some(job) = jobs::lock_next_ready(&mut tx, now).await? else {
+        let Some(job) = jobs::lock_next_ready_for_roles(&mut tx, now, roles).await? else {
             return Ok(None);
         };
         let lease_until = now + self.delta(self.config.lease.ttl)?;

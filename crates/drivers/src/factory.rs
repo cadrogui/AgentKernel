@@ -2,6 +2,7 @@
 //! `roles/*.toml` y rechaza en el arranque las combinaciones inválidas.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ak_domain::{RunId, TenantId};
 use serde::Deserialize;
@@ -85,6 +86,14 @@ pub struct FactoryConfig {
 struct RoleFile {
     name: String,
     tools: Vec<String>,
+    /// Tope de tiempo de cada corrida del rol, en segundos (el worker usa su valor por
+    /// defecto si falta).
+    #[serde(default)]
+    run_timeout_secs: Option<u64>,
+    /// Verificador mínimo del rol (provisional hasta E8): comando de shell que corre en el
+    /// directorio de la corrida; exit 0 es pass. El del issue manda sobre este.
+    #[serde(default)]
+    verify_command: Option<String>,
     profiles: Vec<ProfileEntry>,
 }
 
@@ -102,6 +111,8 @@ struct ProfileEntry {
 #[derive(Debug)]
 pub struct Role {
     pub name: String,
+    pub run_timeout: Option<Duration>,
+    pub verify_command: Option<String>,
     pub profiles: Vec<Profile>,
 }
 
@@ -191,6 +202,13 @@ impl ProfileFactory {
                 message: format!("el rol {:?} no declara perfiles", file.name),
             });
         }
+        if file.run_timeout_secs == Some(0) {
+            return Err(FactoryError::Parse {
+                origin: origin.to_owned(),
+                message: format!("el rol {:?} declara run_timeout_secs = 0", file.name),
+            });
+        }
+        let verify_command = file.verify_command.filter(|cmd| !cmd.trim().is_empty());
         let profiles = file
             .profiles
             .into_iter()
@@ -209,6 +227,8 @@ impl ProfileFactory {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Role {
             name: file.name,
+            run_timeout: file.run_timeout_secs.map(Duration::from_secs),
+            verify_command,
             profiles,
         })
     }

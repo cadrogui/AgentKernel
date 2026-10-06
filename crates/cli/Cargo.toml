@@ -7,3 +7,24 @@ publish = false
 
 [lints]
 workspace = true
+
+[lib]
+name = "ak_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "akctl"
+path = "src/main.rs"
+
+[dependencies]
+ak-domain = { workspace = true }
+ak-ledger = { workspace = true }
+ak-store = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+# Ids del evento de origen y del correlation_id (borde del sistema, no el dominio).
+uuid = { workspace = true, features = ["v7"] }

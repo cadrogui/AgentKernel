@@ -119,3 +119,30 @@ fn provider_without_1h_ttl_reports_false_and_marks_no_breakpoints() {
         assert_eq!(caps.cache_breakpoints().breakpoint(layer), None);
     }
 }
+
+#[test]
+fn role_example_documents_a_loadable_format() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../roles/demo.toml.example");
+    let role = factory_for(internal_tenant(), "subscription")
+        .load_role_file(&path)
+        .unwrap();
+    assert_eq!(role.name, "demo");
+    assert_eq!(role.run_timeout, Some(std::time::Duration::from_secs(900)));
+    assert!(role.verify_command.is_some());
+    assert_eq!(role.profiles.len(), 1);
+}
+
+#[test]
+fn role_without_worker_fields_keeps_defaults_and_zero_timeout_is_rejected() {
+    let role = factory_for(internal_tenant(), "subscription")
+        .load_role_file(&fixtures().join("roles/dev_subscription.toml"))
+        .unwrap();
+    assert_eq!(role.run_timeout, None);
+    assert_eq!(role.verify_command, None);
+    let src = "name = \"dev\"\ntools = []\nrun_timeout_secs = 0\n[[profiles]]\nname = \"p\"\nharness = \"claude_code_cli\"\nprovider = \"subscription\"\nmodel = \"m\"\nmax_turns = 1\n";
+    let err = factory_for(internal_tenant(), "subscription")
+        .load_role_str(src, "inline")
+        .unwrap_err();
+    assert!(matches!(err, FactoryError::Parse { .. }), "{err:?}");
+}

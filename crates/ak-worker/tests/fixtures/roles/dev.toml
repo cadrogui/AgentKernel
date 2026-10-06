@@ -1,0 +1,12 @@
+# Rol FIXTURE para `just demo` (los roles reales viven en roles/, bajo CODEOWNERS).
+# Solo se usa con el `claude` FALSO de crates/drivers/tests/fixtures/fake-claude.
+name = "dev"
+tools = ["Bash", "Read", "Edit", "Write", "Grep", "Glob"]
+run_timeout_secs = 60
+
+[[profiles]]
+name = "dev-subscription"
+harness = "claude_code_cli"
+provider = "subscription"
+model = "claude-sonnet-5-5"
+max_turns = 30

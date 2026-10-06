@@ -399,6 +399,36 @@ fn session_id_and_model_are_redacted() {
 }
 
 #[test]
+fn cancel_flag_kills_the_group_and_keeps_partial_usage() {
+    let mut s = common::scenario("hang");
+    s.request.timeout = Duration::from_secs(30);
+    let cancel = s.request.cancel.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        cancel.cancel();
+    });
+    let started = Instant::now();
+    let result = dev_profile().run(&s.request);
+    canceller.join().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(
+            result.outcome,
+            RunOutcome::Failed(FailureKind::Cancelled { .. })
+        ),
+        "{:?}",
+        result.outcome
+    );
+    assert_eq!(result.terminal_state(), (RunState::Failed, "cancelled"));
+    assert_eq!(result.usage.turns.len(), 1);
+    assert!(!pid_alive(&common::read(&s.record, "grandchild_pid")));
+}
+
+#[test]
 fn usage_limit_before_timeout_keeps_quota_and_pause() {
     let mut s = common::scenario("limit_hang");
     s.request.timeout = Duration::from_secs(3);

@@ -12,7 +12,7 @@ mod weighted;
 
 pub use entry::{EntryDraft, LedgerEntry, PricedEntry, price};
 pub use prices::{ModelPrice, PriceTable, PriceVersion};
-pub use repo::LedgerRepository;
+pub use repo::{LedgerRepository, LedgerTotals};
 pub use weighted::{cost_micros, weighted_tokens};
 
 #[derive(Debug, thiserror::Error)]

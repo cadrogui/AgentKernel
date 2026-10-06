@@ -25,6 +25,12 @@ macro_rules! uuid_id {
     )+};
 }
 
+impl TenantId {
+    /// Tenant de la propia organización: el único que puede usar la suscripción (E4-S1). Es el
+    /// tenant por defecto de `akctl` y `ak-worker` mientras no haya multi-tenant (fase 4).
+    pub const INTERNAL: Self = Self(Uuid::from_u128(1));
+}
+
 uuid_id!(
     TenantId,
     IssueId,

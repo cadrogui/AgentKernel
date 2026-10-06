@@ -1,0 +1,238 @@
+//! Configuración del worker desde el entorno. Las salvaguardas de gasto (ADR-0018) se
+//! validan acá, antes de tocar la base: sin `AK_CLAUDE_BIN` explícito el worker no arranca.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use ak_domain::TenantId;
+use ak_drivers::SandboxEnv;
+use uuid::Uuid;
+
+pub const DEFAULT_MAX_RUNS_PER_DAY: u32 = 5;
+const DEFAULT_RUN_TIMEOUT_SECS: u64 = 1800;
+const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 300;
+const DEFAULT_LEASE_TTL_SECS: u64 = 60;
+const DEFAULT_LEASE_GRACE_SECS: u64 = 10;
+const DEFAULT_POLL_INTERVAL_MS: u64 = 1000;
+const DEFAULT_PRICES_FILE: &str = "policies/prices.toml";
+
+/// Variables que siempre pasan del worker al agente: la CLI guarda y busca el login en `HOME`.
+const BASE_AGENT_ENV: [&str; 2] = ["PATH", "HOME"];
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ConfigError {
+    #[error(
+        "falta AK_CLAUDE_BIN: el worker no usa el `claude` del PATH por defecto; definir la ruta \
+         del binario a propósito (el falso de los tests o la CLI real)"
+    )]
+    MissingClaudeBin,
+    #[error("falta la variable de entorno {0}")]
+    Missing(&'static str),
+    #[error("valor inválido en {name}: {value:?}")]
+    Invalid { name: &'static str, value: String },
+}
+
+/// Configuración completa del worker. Sin `Debug`: `agent_env` puede llevar credenciales.
+#[derive(Clone)]
+pub struct WorkerConfig {
+    pub worker_id: String,
+    pub tenant: TenantId,
+    pub claude_bin: PathBuf,
+    pub roles_dir: PathBuf,
+    /// Cada corrida trabaja en `<workspaces_dir>/<run_id>`, que se crea vacío.
+    pub workspaces_dir: PathBuf,
+    pub prices_file: PathBuf,
+    /// `git_sha` de la tabla de precios que se congela en cada asiento (ADR-0010).
+    pub price_version: String,
+    /// Tope de corridas por día UTC (todas las de la base, de cualquier worker).
+    pub max_runs_per_day: u32,
+    /// Tope de cada corrida si el rol no declara `run_timeout_secs`.
+    pub default_run_timeout: Duration,
+    pub verify_timeout: Duration,
+    pub lease_ttl: Duration,
+    pub lease_grace: Duration,
+    pub poll_interval: Duration,
+    /// Entorno del agente: `PATH`, `HOME` y las variables de `AK_AGENT_ENV`.
+    pub agent_env: SandboxEnv,
+    /// Nombres extra de la lista blanca del proveedor (los de `AK_AGENT_ENV`).
+    pub allowed_env: Vec<String>,
+}
+
+impl WorkerConfig {
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Lee la configuración con `lookup` (los tests no tocan el entorno del proceso, L-056).
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let get = |name: &str| lookup(name).filter(|v| !v.trim().is_empty());
+        let claude_bin = get("AK_CLAUDE_BIN")
+            .map(PathBuf::from)
+            .ok_or(ConfigError::MissingClaudeBin)?;
+        let roles_dir = get("AK_ROLES_DIR")
+            .map(PathBuf::from)
+            .ok_or(ConfigError::Missing("AK_ROLES_DIR"))?;
+        let price_version =
+            get("AK_PRICE_VERSION").ok_or(ConfigError::Missing("AK_PRICE_VERSION"))?;
+        let workspaces_dir = get("AK_WORKSPACES_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("ak-workspaces"));
+        let prices_file =
+            PathBuf::from(get("AK_PRICES_FILE").unwrap_or_else(|| DEFAULT_PRICES_FILE.to_owned()));
+        let tenant = match get("AK_TENANT_ID") {
+            None => TenantId::INTERNAL,
+            Some(value) => Uuid::parse_str(&value)
+                .map(TenantId::from_uuid)
+                .map_err(|_| ConfigError::Invalid {
+                    name: "AK_TENANT_ID",
+                    value,
+                })?,
+        };
+        let number = |name: &'static str, default: u64| -> Result<u64, ConfigError> {
+            match get(name) {
+                None => Ok(default),
+                Some(value) => value
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| ConfigError::Invalid { name, value }),
+            }
+        };
+        let positive = |name: &'static str, default: u64| -> Result<u64, ConfigError> {
+            let n = number(name, default)?;
+            if n == 0 {
+                return Err(ConfigError::Invalid {
+                    name,
+                    value: "0".to_owned(),
+                });
+            }
+            Ok(n)
+        };
+        let max_runs_per_day = u32::try_from(number(
+            "AK_MAX_RUNS_PER_DAY",
+            u64::from(DEFAULT_MAX_RUNS_PER_DAY),
+        )?)
+        .map_err(|_| ConfigError::Invalid {
+            name: "AK_MAX_RUNS_PER_DAY",
+            value: get("AK_MAX_RUNS_PER_DAY").unwrap_or_default(),
+        })?;
+
+        let passthrough: Vec<String> = get("AK_AGENT_ENV")
+            .map(|list| {
+                list.split(',')
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut agent_env = SandboxEnv::new();
+        for name in BASE_AGENT_ENV
+            .iter()
+            .copied()
+            .chain(passthrough.iter().map(String::as_str))
+        {
+            if let Some(value) = lookup(name) {
+                agent_env.set(name, value);
+            }
+        }
+
+        Ok(Self {
+            worker_id: get("AK_WORKER_ID")
+                .unwrap_or_else(|| format!("ak-worker-{}", std::process::id())),
+            tenant,
+            claude_bin,
+            roles_dir,
+            workspaces_dir,
+            prices_file,
+            price_version,
+            max_runs_per_day,
+            default_run_timeout: Duration::from_secs(positive(
+                "AK_RUN_TIMEOUT_SECS",
+                DEFAULT_RUN_TIMEOUT_SECS,
+            )?),
+            verify_timeout: Duration::from_secs(positive(
+                "AK_VERIFY_TIMEOUT_SECS",
+                DEFAULT_VERIFY_TIMEOUT_SECS,
+            )?),
+            lease_ttl: Duration::from_secs(positive("AK_LEASE_TTL_SECS", DEFAULT_LEASE_TTL_SECS)?),
+            lease_grace: Duration::from_secs(number(
+                "AK_LEASE_GRACE_SECS",
+                DEFAULT_LEASE_GRACE_SECS,
+            )?),
+            poll_interval: Duration::from_millis(positive(
+                "AK_POLL_INTERVAL_MS",
+                DEFAULT_POLL_INTERVAL_MS,
+            )?),
+            agent_env,
+            allowed_env: passthrough,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lookup<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            vars.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| (*v).to_owned())
+        }
+    }
+
+    const MINIMAL: [(&str, &str); 3] = [
+        ("AK_CLAUDE_BIN", "/opt/fake-claude"),
+        ("AK_ROLES_DIR", "/tmp/roles"),
+        ("AK_PRICE_VERSION", "abc123"),
+    ];
+
+    #[test]
+    fn refuses_without_explicit_claude_bin() {
+        let vars = [("AK_ROLES_DIR", "/tmp/roles"), ("AK_PRICE_VERSION", "abc")];
+        let err = WorkerConfig::from_lookup(lookup(&vars)).err().unwrap();
+        assert_eq!(err, ConfigError::MissingClaudeBin);
+        // Vacía cuenta como ausente: nada de caer al `claude` del PATH.
+        let vars = [
+            ("AK_CLAUDE_BIN", " "),
+            ("AK_ROLES_DIR", "/tmp/roles"),
+            ("AK_PRICE_VERSION", "abc"),
+            ("PATH", "/usr/local/bin:/usr/bin"),
+        ];
+        let err = WorkerConfig::from_lookup(lookup(&vars)).err().unwrap();
+        assert_eq!(err, ConfigError::MissingClaudeBin);
+    }
+
+    #[test]
+    fn daily_cap_defaults_to_five_and_is_validated() {
+        let config = WorkerConfig::from_lookup(lookup(&MINIMAL)).unwrap();
+        assert_eq!(config.max_runs_per_day, 5);
+        assert_eq!(config.tenant, TenantId::INTERNAL);
+        let mut vars = MINIMAL.to_vec();
+        vars.push(("AK_MAX_RUNS_PER_DAY", "muchas"));
+        let err = WorkerConfig::from_lookup(lookup(&vars)).err().unwrap();
+        assert!(matches!(
+            err,
+            ConfigError::Invalid {
+                name: "AK_MAX_RUNS_PER_DAY",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn agent_env_is_path_home_and_the_declared_passthrough_only() {
+        let mut vars = MINIMAL.to_vec();
+        vars.extend([
+            ("PATH", "/usr/bin"),
+            ("HOME", "/home/ak"),
+            ("AK_AGENT_ENV", "FAKE_CLAUDE_SCENARIO, GH_TOKEN"),
+            ("FAKE_CLAUDE_SCENARIO", "success"),
+            ("DATABASE_URL", "postgres://dueño:secreto@db/ak"),
+        ]);
+        let config = WorkerConfig::from_lookup(lookup(&vars)).unwrap();
+        let keys: Vec<&str> = config.agent_env.keys().collect();
+        assert_eq!(keys, ["FAKE_CLAUDE_SCENARIO", "HOME", "PATH"]);
+        assert_eq!(config.allowed_env, ["FAKE_CLAUDE_SCENARIO", "GH_TOKEN"]);
+    }
+}

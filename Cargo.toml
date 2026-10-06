@@ -8,8 +8,11 @@ edition = "2024"
 rust-version = "1.92"
 
 [workspace.dependencies]
+ak-cli = { path = "crates/cli" }
 ak-domain = { path = "crates/domain" }
+ak-drivers = { path = "crates/drivers" }
 ak-ledger = { path = "crates/ledger" }
+ak-scheduler = { path = "crates/scheduler" }
 ak-store = { path = "crates/store" }
 ak-telemetry = { path = "crates/telemetry" }
 axum = "0.8.9"

@@ -223,10 +223,16 @@ impl ClaudeCodeCli {
         let started = Instant::now();
         let deadline = started + request.timeout;
         let mut timed_out = false;
+        let mut cancelled = false;
         let mut cleaned_after_exit = false;
         while !stdout_reader.is_finished() {
             if Instant::now() >= deadline {
                 timed_out = true;
+                kill_group();
+                break;
+            }
+            if request.cancel.is_cancelled() {
+                cancelled = true;
                 kill_group();
                 break;
             }
@@ -237,7 +243,7 @@ impl ClaudeCodeCli {
             }
             thread::sleep(POLL);
         }
-        if !timed_out {
+        if !timed_out && !cancelled {
             // Restos del grupo (procesos en segundo plano) no sobreviven a la corrida.
             kill_group();
         }
@@ -265,9 +271,11 @@ impl ClaudeCodeCli {
             parsed.outcome,
             RunOutcome::Failed(FailureKind::UsageLimit { .. } | FailureKind::RateLimited { .. })
         );
+        let after_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let outcome = if timed_out && !limit_seen {
-            let after_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             RunOutcome::Failed(FailureKind::Timeout { after_ms })
+        } else if cancelled && !limit_seen {
+            RunOutcome::Failed(FailureKind::Cancelled { after_ms })
         } else {
             parsed.outcome
         };

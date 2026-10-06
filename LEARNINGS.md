@@ -124,12 +124,12 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: la guarda resuelve el grafo sin `--locked` y falla si no puede resolverlo; el `--locked` es responsabilidad del build del CI.
 - Trigger: agregar flags de cargo a una guarda con selftest.
 
-### L-016 · Agente en worktree: comandos compuestos rechazados · 2026-10-05 · estado: ACTIVA
+### L-016 · Agente en worktree: comandos compuestos rechazados · 2026-10-05 · estado: PROMOVIDA
 - Síntoma: la guarda del worktree rechazó `cd ... && git status`, globs y heredocs (`cat >> archivo <<EOF`); se perdieron varias vueltas.
 - Causa raíz: la guarda no puede probar que un comando compuesto, o con globs que podrían resolver a git, se queda dentro del worktree; además RTK reescribe los comandos.
 - Regla: en un worktree aislado, usar `git -C <worktree> ...` como comando simple, escribir archivos con Write/Edit y no con heredocs, y evitar globs en comandos que incluyan git.
 - Trigger: agente lanzado con `isolation: worktree`.
-- Aplicaciones: 4 (E0-S4: también rechaza un heredoc a `python3` y argumentos con `[[[`; E5-S1/E4: rechazados `cd ... && ls` con `for` sobre variable y `git log` encadenado; candidata a promover)
+- Aplicaciones: 5 (E0-S4: también rechaza un heredoc a `python3` y argumentos con `[[[`; E5-S1/E4: rechazados `cd ... && ls` con `for` sobre variable y `git log` encadenado; esqueleto: rechazados `cd ... ; git ...`, una variable con la ruta, un `ls` con glob y `cat >> archivo <<EOF`; sí pasó `cd <ruta literal> && python3 - <<'EOF'` sin git. Promovida a CLAUDE.md §Convenciones el 2026-10-06)
 
 ### L-017 · thiserror formatea campos con `Display` · 2026-10-05 · estado: ACTIVA
 - Síntoma: `#[error("... {decided}")]` no compiló porque el newtype `ArtifactHash` no implementa `Display`; luego un `sed` para arreglarlo dejó el atributo roto.
@@ -362,3 +362,25 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: los topes anti-bucle se reinician solo por transiciones explícitas (cierre, reapertura humana), nunca por la llegada de eventos. La procedencia de un evento (actor propio o externo) se decide en ingress por su contenido, no por el tiempo.
 - Trigger: cualquier contador, tope o ventana que se reinicie por la llegada de datos.
 - Aplicaciones: 1
+
+### L-069 · Un escenario del `claude` falso puede depender de una variable que el test no pone · 2026-10-06 · estado: ACTIVA
+- Síntoma: riesgo detectado al escribir el e2e del timeout: el escenario `hang` hace `echo $! > "$record/grandchild_pid"`; sin `FAKE_CLAUDE_RECORD`, `record` queda vacío, la escritura a `/grandchild_pid` falla y `set -e` termina el script al instante: el "cuelgue" nunca ocurre y el test de timeout mide otra cosa.
+- Causa raíz: el falso se escribió para los tests de drivers, que siempre ponen `FAKE_CLAUDE_RECORD`; el contrato implícito no está en ningún lado salvo el script.
+- Regla: todo consumidor nuevo del falso lee el script entero antes de elegir escenario; los tests del worker ponen siempre `FAKE_CLAUDE_RECORD` en `agent_env` (y en `allowed_env`) y verifican el efecto esperado (duración, uso parcial), no solo el resultado.
+- Trigger: usar `fake-claude` desde otro crate o con un entorno armado a mano.
+- Aplicaciones: 1
+
+### L-070 · Un fixture con fecha absoluta caduca · 2026-10-06 · estado: ACTIVA
+- Síntoma: `usage_limit.jsonl` trae `resetsAt: 1791306000` (6-oct-2026, el día de la tarea). Un test de "el rol queda en pausa hasta `resets_at`" habría pasado hoy por la mañana y fallado por la tarde, o al revés según la zona.
+- Causa raíz: el fixture grabado congela un instante; para el parser es un dato, para la lógica de pausa es "el futuro" y deja de serlo.
+- Regla: cuando la lógica compara con el reloj, el fixture se genera relativo a ahora (escenario `usage_limit_future`, que reescribe `resetsAt` a ahora + 1 h) o el reloj se inyecta. Los fixtures absolutos quedan solo para tests del parser.
+- Trigger: un epoch o fecha literal en un fixture usado por código que compara con la hora actual.
+- Aplicaciones: 1
+
+### L-071 · Reencolar por infraestructura y retomar en la misma vuelta es un bucle caliente · 2026-10-06 · estado: ACTIVA
+- Síntoma: en el diseño del loop del worker, un timeout devuelve el mismo job a `queued` (camino de lease vencido) y el `while checkout` de la vuelta lo volvía a tomar enseguida: tres corridas colgadas seguidas hasta agotar el lease, cada una gastando.
+- Causa raíz: el camino de infraestructura no fija `not_before`; la cola lo ve listo al instante y el worker no distingue "nuevo" de "recién fallado".
+- Regla: después de una `InfraFailure` el worker no toma más trabajo en esa vuelta (backoff hasta la próxima). Si hace falta más, `not_before` con backoff en el scheduler. Todo camino que vuelve a la cola dentro de un loop necesita una pausa además del tope (L-064).
+- Trigger: un loop que toma trabajo hasta vaciar la cola y un resultado que devuelve el mismo trabajo a la cola.
+- Aplicaciones: 1
+

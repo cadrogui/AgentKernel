@@ -1,0 +1,33 @@
+# ============================================================================
+# EJEMPLO · PENDIENTE DE REVISIÓN HUMANA (invariante 7, CODEOWNERS)
+# La extensión `.example` hace que el worker NO lo cargue (solo lee `*.toml`).
+# Para crear un rol real: copiarlo a `roles/<nombre>.toml` en un PR revisado.
+# ============================================================================
+#
+# Formato de un rol (ProfileFactory::load_role_file, E4-S1 + esqueleto ADR-0018).
+
+# Nombre del rol. Los issues lo referencian (`akctl issue create --role demo`).
+name = "demo"
+
+# Herramientas del agente: `--tools` y `--allowedTools` de la CLI (L0 mínimo).
+tools = ["Bash", "Read", "Edit", "Write", "Grep", "Glob"]
+
+# Tope de tiempo de cada corrida, en segundos. Opcional; si falta, el worker usa
+# AK_RUN_TIMEOUT_SECS (1800). Al vencer, el arnés mata el grupo de procesos, el
+# uso parcial se asienta y el job vuelve por el camino de infraestructura.
+run_timeout_secs = 900
+
+# Verificador mínimo PROVISIONAL (E8 lo reemplaza). Comando de shell que corre en
+# el directorio de la corrida con entorno limpio (PATH, HOME) y tope de
+# AK_VERIFY_TIMEOUT_SECS; exit 0 es pass. El `--verify-cmd` del issue manda sobre
+# este. Sin ninguno de los dos, pasa solo una corrida `completed`.
+verify_command = "test -n \"$(ls -A)\""
+
+# Perfiles arnés × proveedor (ADR-0006). El esqueleto usa solo el primero.
+# La suscripción solo va con la CLI y solo para el tenant interno.
+[[profiles]]
+name = "demo-subscription"
+harness = "claude_code_cli"
+provider = "subscription"
+model = "claude-sonnet-5-5"
+max_turns = 20

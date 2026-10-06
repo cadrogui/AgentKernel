@@ -322,6 +322,8 @@ trait ExecutionPort {
 }
 ```
 
+`RunRequest` lleva el tope de tiempo y una `CancelFlag`: si el worker pierde el lease, la activa y el arnés mata el grupo de procesos; la corrida termina `Failed(Cancelled)` con el uso medido (ADR-0018).
+
 Bridge: `Harness { ClaudeCodeCli, OwnLoop }` × `ProviderAdapter { Subscription, AnthropicApi, Bedrock, Vertex, Foundry, OpenAICompat, Local }`. La fábrica rechaza combinaciones inválidas (suscripción solo con la CLI y solo para el tenant interno).
 
 ### 8.4 Handoff (Memento)
@@ -347,6 +349,19 @@ IncidentPackage {
 ```
 
 Máximo 4.000 tokens; se construye en menos de 10 segundos.
+
+### 8.6 Worker y verificador mínimo (esqueleto, ADR-0018)
+
+```text
+vuelta: reap_expired → schedule_actionable → [tope diario] → checkout_for_roles(roles cargados − pausados)
+corrida: start_run → cwd AK_WORKSPACES_DIR/<run_id> (vacío) → heartbeat ttl/3 ∥ Profile::run (spawn_blocking, timeout del rol)
+         → ledger_drafts → price → append (siempre) → [Pause → role.paused] → finish(JobOutcome) → verificar
+JobOutcome: Completed|MaxTurns → Completed · Timeout|Cancelled|Spawn|NotLoggedIn|UsageLimit|RateLimited → InfraFailure
+            · Api|Execution|CorruptOutput|MissingResult → Failed
+verificador: corrida fallida → falla · comando (issue > rol): sh -c en el cwd, exit 0 = pass · sin comando: solo Completed pasa
+```
+
+Heartbeat `Lost` aborta la corrida y no cierra el job. El comando del issue viaja en `payload.verify_cmd` del evento de origen `issue.requested`. Salvaguardas: `AK_CLAUDE_BIN` obligatorio y `AK_MAX_RUNS_PER_DAY` (por defecto 5; evento `worker.daily_cap_reached`). Las pasadas del scheduler dentro del worker son provisionales hasta que `ak-server` tenga su loop.
 
 ## 9. Políticas de tokens
 
@@ -426,7 +441,7 @@ Un contenedor por corrida desde la imagen base (`infra/sandbox/`), con límites 
 ├── justfile
 ├── crates/
 │   ├── domain/ store/ ingress/ rules/ scheduler/ policy/ broker/ ledger/
-│   ├── worldmodel/ api/ cli/ channels-slack/ supervisor/ drivers/ context/
+│   ├── worldmodel/ api/ cli/ channels-slack/ supervisor/ drivers/ context/   # cli: binario akctl
 │   ├── verifiers/ evals/ procedures/ gateway/ wasm-host/
 │   ├── telemetry/            # logs JSON, OTLP, correlation_id, /metrics (ADR-0017)
 │   ├── ak-server/            # binario: api + ingress + rules + scheduler + policy
@@ -468,4 +483,4 @@ Un contenedor por corrida desde la imagen base (`infra/sandbox/`), con límites 
 
 ## 14. Decisiones
 
-Ver `docs/adr/`. Las que condicionan todo lo anterior: ADR-0001 (lenguajes), ADR-0003 (cero wakes sin trabajo), ADR-0004 (prefijo propio), ADR-0007 (autonomía salvo R3), ADR-0010 (tokens ponderados).
+Ver `docs/adr/`. Las que condicionan todo lo anterior: ADR-0001 (lenguajes), ADR-0003 (cero wakes sin trabajo), ADR-0004 (prefijo propio), ADR-0007 (autonomía salvo R3), ADR-0010 (tokens ponderados). ADR-0018 fija el esqueleto vertical (worker integrado, verificador mínimo, `akctl`) y sus partes provisionales.

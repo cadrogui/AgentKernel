@@ -127,6 +127,20 @@ pub async fn active_for_job(
     row.as_ref().map(decode).transpose()
 }
 
+/// Corridas abiertas desde `since` (todas, de cualquier worker). Base del tope diario del
+/// worker: cuenta lo que ya se gastó aunque el proceso se haya reiniciado.
+pub async fn count_started_since(
+    conn: &mut PgConnection,
+    since: DateTime<Utc>,
+) -> Result<i64, StoreError> {
+    Ok(
+        sqlx::query_scalar("SELECT count(*) FROM runs WHERE started_at >= $1")
+            .bind(since)
+            .fetch_one(conn)
+            .await?,
+    )
+}
+
 /// Transición no terminal (`start`, `await_tool`, `tool_returned`). Las terminales van por `end`.
 pub async fn apply(
     conn: &mut PgConnection,
