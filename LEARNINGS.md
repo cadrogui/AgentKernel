@@ -684,3 +684,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: el coordinador resuelve por unión solo docs (CLAUDE.md, README, ARCHITECTURE, LEARNINGS) y listas aditivas triviales. Si el conflicto es de código no trivial, `git merge --abort` y pedirle al coder de la rama que haga `git merge main` y resuelva con conocimiento del diseño. Antes de lanzar QA, pedirle a la rama que integre el main vigente.
 - Trigger: conflicto en `src/` o en `tests/` con hunks de más de unas pocas líneas por lado.
 - Aplicaciones: 1
+
+### L-210 · Hooks de Claude Code que leen stdin se cuelgan o tardan en entornos recortados · 2026-10-08 · estado: ACTIVA
+- Síntoma (precargada, tomada de Orca `src/main/agent-hooks/hook-stdin-contract.ts`): un hook que lee el payload con `cat` hasta EOF se cuelga si la CLI no cierra stdin; con `PATH` recortado el hook sale con 127 y la CLI ve un broken pipe; en macOS, `python3` con un `HOME` inexistente tarda unos 6,6 s por arranque.
+- Causa raíz: el contrato de stdin de los hooks no garantiza EOF, y el entorno del hook es el del agente (nuestro sandbox recorta `PATH` y usa un `HOME` vacío por corrida).
+- Regla: los hooks del sandbox (RTK, PEP, guarda de `Read`) son binarios estáticos que leen stdin con un timeout para el primer byte, terminan en cuanto parsean un JSON completo, no dependen de `PATH` ni de `HOME` y nunca usan python ni `cat`. Tests con `PATH` vacío y stdin abierto.
+- Trigger: escribir o tocar cualquier hook PreToolUse/PostToolUse del arnés (E3-S3, E3-S6, E6-S2).
+- Aplicaciones: 0
+
+### L-211 · Una falla "de infraestructura" para el job puede ser "falla" para el breaker · 2026-10-08 · estado: ACTIVA
+- Síntoma: en la rama E5-S3, `job_outcome_for` convierte `UsageLimit`/`RateLimited` en `InfraFailure` (que el job reintenta gratis), pero `RunTrace::failed` cuenta `InfraFailure` como falla consecutiva: cinco rechazos por cuota pausaban el rol hasta un reset humano y anulaban la reanudación automática (ADR-0033). QA no lo vio porque cada historia era correcta por separado.
+- Causa raíz: dos consumidores de la misma clasificación (reintentos del job y breaker) con preguntas distintas ("¿se reintenta gratis?" vs. "¿es culpa del agente?"), resueltos con un solo enum agregado (`JobOutcome`).
+- Regla: el breaker y toda métrica de "falla del agente" leen la clase fina (`driver_outcome` / `FailureKind`), nunca el `JobOutcome` agregado. Al agregar o reclasificar una `FailureKind`, revisar con grep a todos sus consumidores (reintentos, breaker, avisos, evals) y dejar un test por consumidor.
+- Trigger: tocar `FailureKind`, `job_outcome_for`, `RunTrace::failed` o cualquier contador de fallas consecutivas.
+- Aplicaciones: 1

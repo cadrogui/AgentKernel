@@ -132,6 +132,7 @@ Convenciones del workspace:
 ## 3. Reglas de código
 - **Idioma:** Comentarios y documentación interna en **español**. Identificadores (variables, funciones, tipos, crates) en **inglés**. Mensajes de la UI y de la CLI en español por defecto.
 - **Comentarios:** por default, ninguno. Solo cuando el "porqué" no es obvio (constraint regulatorio, workaround, invariante sutil).
+- **Topes duros en código, no en el prompt** (ADR-0034 §7): toda capacidad que deje a un agente crear trabajo futuro (issues, tareas periódicas, despertar a otro agente) lleva un intervalo mínimo, un máximo de elementos activos, un tope de profundidad y el disparador registrado en el evento.
 - **Sin features especulativos.** No agregar abstracciones para "futuros casos". Tres líneas similares > abstracción prematura.
 - **Tipos fuertes en todos los lados:** tipos exhaustivos en Rust (enums con `match` sin `_` comodín en máquinas de estado), Pydantic en Python, TypeScript estricto en `ui/`.
 - **Rust:** `#![forbid(unsafe_code)]` en todos los crates salvo `supervisor`; clippy con `-D warnings`; errores con `thiserror` en librerías y `anyhow` solo en binarios.
