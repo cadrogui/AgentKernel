@@ -612,14 +612,27 @@ async fn updates_of_an_issue_with_a_thread_go_to_the_thread(pool: PgPool) {
     let root = fake.posts()[1].clone();
     assert_eq!(root["channel"], CHANNEL);
     assert!(root.get("thread_ts").is_none(), "{root}");
-    let (status, thread) = api
-        .request(
-            reqwest::Method::GET,
-            &format!("/v1/issues/{without_thread}/threads/slack"),
-            None,
-        )
-        .await;
-    assert_eq!(status, 200, "{thread}");
+    // El adaptador asocia el hilo (PUT) después de que Slack aceptó el mensaje raíz: el falso
+    // ya lo registró, pero el mapeo puede llegar un instante más tarde. Se espera la condición.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let thread = loop {
+        let (status, thread) = api
+            .request(
+                reqwest::Method::GET,
+                &format!("/v1/issues/{without_thread}/threads/slack"),
+                None,
+            )
+            .await;
+        if status == 200 {
+            break thread;
+        }
+        assert_eq!(status, 404, "{thread}");
+        assert!(
+            Instant::now() < deadline,
+            "timeout esperando el hilo: {thread}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     assert_eq!(thread["conversation"], CHANNEL);
     let root_ts = thread["thread"].as_str().unwrap().to_owned();
 
