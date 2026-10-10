@@ -26,7 +26,10 @@ Es lo más simple que funciona igual en Docker Desktop y Linux (sin perfiles de 
 - Que el `tool_use` del stream muestre el comando original o el reescrito (el falso emite el original; la reescritura se ve en `history` de `ak_rtk_gain`).
 - El tamaño real de lo que la CLI recorta por su cuenta antes de RTK.
 
-## Riesgo residual de D3 (historia propuesta)
+## Seccomp del sandbox (E3-S6)
+Todo contenedor del sandbox (corridas y sondas) corre con `--security-opt seccomp=<perfil>`: `infra/sandbox/seccomp.json` es el `default.json` de Docker 29.4.2 (`moby/moby`, tag `docker-v29.4.2`, `vendor/github.com/moby/profiles/seccomp/default.json`) sin `ptrace`, `process_vm_readv`, `process_vm_writev` ni `pidfd_getfd` en ninguna regla de permiso, más una regla final que los responde con EPERM. `DockerLauncher` lo embebe (`SECCOMP_PROFILE`) y lo escribe una vez por proceso en `$TMPDIR/ak-seccomp-<uid>/` (0700, verificado del uid del worker). Para subir de versión de Docker: bajar el `default.json` del tag nuevo y repetir el filtrado. Pendiente: el test negativo en `test-sandbox` (un proceso de `agent` intentando esas llamadas sobre la CLI); hoy solo se prueba que el perfil se aplica y que CLI y RTK siguen funcionando.
+
+## Riesgo residual de D3 (antes de E3-S6)
 - El kernel de Docker Desktop no trae Yama: un proceso del agente con el mismo uid que la CLI puede hacer `ptrace` o `pidfd_getfd` sobre la CLI (perl-base permite `syscall`) y escribir en su socket. Cerrarlo pide un perfil de seccomp propio que niegue `ptrace`, `pidfd_getfd`, `process_vm_writev` y `pidfd_open` a los procesos del agente (el perfil por defecto de Docker más esas reglas, versionado en `infra/sandbox/`), o que las herramientas corran con otro uid que la CLI (sandbox de bash de la propia CLI con bubblewrap). Propuesta: historia nueva "E3-S6 · Seccomp del sandbox".
 
 ## Deuda (QA D4–D6)

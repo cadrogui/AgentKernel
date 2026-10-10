@@ -14,5 +14,5 @@ pub mod rtk;
 
 pub use docker::{
     CLIENT_ENV, CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerError, DockerLauncher,
-    DockerSettings, OwnedContainer, Removal, container_name,
+    DockerSettings, OwnedContainer, Removal, SECCOMP_PROFILE, container_name,
 };
