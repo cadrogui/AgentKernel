@@ -103,7 +103,13 @@ while ($sel->count) {
         my $k = fork();
         if (defined $k && !$k) {
             drop();
-            kill "KILL", -1 if $> != 0 && defined $uid && $> == $uid;
+            if ($> != 0 && defined $uid && $> == $uid) {
+                # Segundo barrido (QA): lo que se haya creado durante el primero.
+                for (1 .. 2) {
+                    kill "KILL", -1;
+                    select(undef, undef, undef, 0.05);
+                }
+            }
             POSIX::_exit(0);
         }
         waitpid($k, 0) if $k;

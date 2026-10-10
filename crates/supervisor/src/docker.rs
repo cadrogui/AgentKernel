@@ -199,6 +199,44 @@ impl DockerClient {
     }
 }
 
+/// Perfil seccomp del sandbox (E3-S6, ADR-0029): el `default.json` de Docker 29.4.2 sin
+/// `ptrace`, `process_vm_readv`, `process_vm_writev` ni `pidfd_getfd`, que devuelven EPERM.
+/// Así un proceso del agente no lee ni escribe la memoria o los fds de la CLI.
+pub const SECCOMP_PROFILE: &str = include_str!("../../../infra/sandbox/seccomp.json");
+
+/// Escribe [`SECCOMP_PROFILE`] una vez por proceso en un directorio propio (0700, del uid del
+/// worker) del temporal del sistema: la CLI `docker` lo lee por ruta.
+fn seccomp_profile_path() -> io::Result<PathBuf> {
+    static PATH: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| write_seccomp_profile().map_err(|e| e.to_string()))
+        .clone()
+        .map_err(io::Error::other)
+}
+
+fn write_seccomp_profile() -> io::Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let uid = rustix::process::geteuid().as_raw();
+    let dir = std::env::temp_dir().join(format!("ak-seccomp-{uid}"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    // Un directorio ajeno, abierto o un enlace no se usa: otro usuario podría cambiar el perfil.
+    let meta = std::fs::symlink_metadata(&dir)?;
+    if !meta.is_dir() || meta.uid() != uid || meta.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::other(format!(
+            "{} no es un directorio privado del worker",
+            dir.display()
+        )));
+    }
+    let path = dir.join("seccomp.json");
+    let tmp = dir.join(format!("seccomp.json.{}", std::process::id()));
+    std::fs::write(&tmp, SECCOMP_PROFILE)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
 /// Límites y red de cada contenedor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DockerSettings {
@@ -291,6 +329,10 @@ impl DockerLauncher {
         }
         push("--security-opt");
         push("no-new-privileges");
+        // Perfil propio: el de Docker sin ptrace, process_vm_* ni pidfd_getfd (E3-S6).
+        let seccomp = seccomp_profile_path()?;
+        push("--security-opt");
+        push(&format!("seccomp={}", seccomp.display()));
         push("--cpus");
         push(&s.cpus);
         push("--memory");
@@ -557,6 +599,7 @@ mod tests {
         let joined = args_of(&cmd).join(" ");
         assert!(joined.contains("--rm"), "{joined}");
         assert!(joined.contains("--user agent"), "{joined}");
+        assert!(joined.contains("--security-opt seccomp=/"), "{joined}");
         assert!(!joined.contains("--cap-add"), "{joined}");
         // Las sondas no llevan el relay.
         assert!(

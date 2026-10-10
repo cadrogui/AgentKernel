@@ -15,7 +15,7 @@ admin_url := env_var_or_default("AK_ADMIN_DATABASE_URL", "postgres://agentkernel
 
 # Imagen de TEST del sandbox (claude FALSO). Por worktree, para que agentes en paralelo no se
 # pisen la imagen (QA D8); los tests la leen de AK_SANDBOX_TEST_IMAGE.
-export AK_SANDBOX_TEST_IMAGE := env_var_or_default("AK_SANDBOX_TEST_IMAGE", "ak-sandbox-test:" + replace_regex(lowercase(file_name(justfile_directory())), "[^a-z0-9_.-]", "-"))
+export AK_SANDBOX_TEST_IMAGE := env_var_or_default("AK_SANDBOX_TEST_IMAGE", "ak-sandbox-test:" + replace_regex(lowercase(file_name(justfile_directory())), "[^a-z0-9_.-]", "-") + "-" + replace_regex(sha256(justfile_directory()), "^(.{12}).*$", "$1"))
 
 default:
     @just --list
