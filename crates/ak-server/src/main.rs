@@ -76,8 +76,25 @@ async fn run() -> Result<(), Box<dyn Error>> {
         Ok(dir) if !dir.trim().is_empty() => ak_api::load_roles_dir(&PathBuf::from(dir))?,
         _ => Vec::new(),
     };
+    // Una política inválida impide arrancar (E6-S2, ADR-0038).
+    let policies_dir = PathBuf::from(
+        std::env::var("AK_POLICIES_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "policies".to_owned()),
+    );
+    let policy = ak_policy::PolicyEngine::load_dir(&policies_dir)?;
     let pool = ak_store::connect(&DbConfig::app_from_env()?).await?;
     ak_store::verify_app_privileges(&pool).await?;
+    let git_sha = policies_git_sha(&policies_dir);
+    let version = ak_store::policies::record_version(
+        &mut *pool.acquire().await?,
+        &git_sha,
+        policy.digest(),
+        &policy.policy_ids(),
+    )
+    .await?;
+    tracing::info!(%version, %git_sha, digest = policy.digest(), "políticas cargadas");
     // Operador humano (E8-S3, ADR-0026): definir y cerrar objetivos. Opcional; sin ella esos
     // endpoints responden 503. Usuario LOGIN miembro de `agentkernel_operator` (ADR-0026).
     let operator = match std::env::var("AK_OPERATOR_DATABASE_URL") {
@@ -120,6 +137,27 @@ async fn run() -> Result<(), Box<dyn Error>> {
         task.await??;
     }
     Ok(())
+}
+
+/// `AK_POLICIES_GIT_SHA` si viene (imagen sin `.git`); si no, el HEAD del repo que contiene las
+/// políticas; si tampoco, `unknown` (el digest identifica igual lo cargado).
+fn policies_git_sha(dir: &std::path::Path) -> String {
+    if let Ok(sha) = std::env::var("AK_POLICIES_GIT_SHA")
+        && !sha.trim().is_empty()
+    {
+        return sha.trim().to_owned();
+    }
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(|sha| sha.trim().to_owned())
+        .filter(|sha| !sha.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned())
 }
 
 /// `AK_RECONCILE_INTERVAL_SECS` (300), `AK_RECONCILE_SAMPLE` (200) y

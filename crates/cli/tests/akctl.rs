@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use ak_api::{ApiState, Scope};
 use ak_cli::{
-    EXIT_CONFLICT, EXIT_FAILURE, EXIT_FORBIDDEN, EXIT_NOT_FOUND, EXIT_OK, EXIT_PENDING,
-    EXIT_UNAUTHENTICATED, EXIT_USAGE,
+    EXIT_APPROVAL_REQUIRED, EXIT_CONFLICT, EXIT_FAILURE, EXIT_FORBIDDEN, EXIT_NOT_FOUND, EXIT_OK,
+    EXIT_PENDING, EXIT_UNAUTHENTICATED, EXIT_USAGE,
 };
 use ak_domain::{
     CacheTtl, CorrelationId, EventId, IssueEvent, IssueState, JobEvent, TenantId, Usage,
@@ -548,17 +548,6 @@ async fn pending_commands_fail_with_their_story_and_no_network(pool: PgPool) {
     for (args, story) in [
         (&["pause", "rol:dev"][..], "E9"),
         (&["resume", "rol:dev"], "E9"),
-        (
-            &[
-                "policy",
-                "check",
-                "--tool",
-                "Bash",
-                "--input",
-                r#"{"command":"aws iam create-policy"}"#,
-            ],
-            "E6-S2",
-        ),
     ] {
         let out = akctl(&[], args).await;
         out.expect(EXIT_PENDING);
@@ -566,6 +555,101 @@ async fn pending_commands_fail_with_their_story_and_no_network(pool: PgPool) {
     }
     akctl(&[], &["nada"]).await.expect(EXIT_USAGE);
     akctl(&[], &[]).await.expect(EXIT_USAGE);
+}
+
+/// E6-S2: `policy check` decide sin red ni base, con las políticas reales del repo, en menos
+/// de 100 ms (criterio de E9-S2). Los comandos solo se clasifican (L-078).
+#[tokio::test]
+async fn policy_check_decides_locally_and_fast() {
+    let dir = format!("{}/../../policies", env!("CARGO_MANIFEST_DIR"));
+    let env = [("AK_POLICIES_DIR", dir.clone())];
+    let check = |role: &'static str, env_name: &'static str, input: &'static str| {
+        [
+            "policy", "check", "--role", role, "--env", env_name, "--tool", "Bash", "--input",
+            input, "--json",
+        ]
+    };
+    // Calentar el binario (la primera ejecución paga la carga del ejecutable).
+    akctl(&env, &check("dev", "dev", r#"{"command":"ls -la"}"#)).await;
+    let start = std::time::Instant::now();
+    let out = akctl(&env, &check("dev", "dev", r#"{"command":"ls -la"}"#)).await;
+    let elapsed = start.elapsed();
+    let out = out.expect(EXIT_OK);
+    assert!(elapsed.as_millis() < 100, "{elapsed:?}");
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(
+        (v["decision"].as_str(), v["risk"].as_str()),
+        (Some("allow"), Some("R0"))
+    );
+    assert_eq!(v["policy_digest"].as_str().map(str::len), Some(64));
+
+    let out = akctl(
+        &env,
+        &check("sre", "prod", r#"{"command":"kubectl apply -f d.yaml"}"#),
+    )
+    .await;
+    let v: Value = serde_json::from_str(&out.expect(EXIT_OK).stdout).unwrap();
+    assert_eq!(v["verifiers"], serde_json::json!(["canary"]));
+
+    let out = akctl(
+        &env,
+        &check("dev", "prod", r#"{"command":"kubectl apply -f d.yaml"}"#),
+    )
+    .await;
+    out.expect(EXIT_FORBIDDEN);
+
+    let out = akctl(
+        &env,
+        &check(
+            "dev",
+            "dev",
+            r#"{"command":"git push --force origin main"}"#,
+        ),
+    )
+    .await;
+    let v: Value = serde_json::from_str(&out.expect(EXIT_APPROVAL_REQUIRED).stdout).unwrap();
+    assert_eq!(v["reason"].as_str(), Some("approval_required"));
+
+    // AK_ROLE desde el entorno; sin rol, error de configuración.
+    let with_role = [
+        ("AK_POLICIES_DIR", dir.clone()),
+        ("AK_ROLE", "dev".to_owned()),
+    ];
+    akctl(
+        &with_role,
+        &["policy", "check", "--tool", "Read", "--input", "{}"],
+    )
+    .await
+    .expect(EXIT_OK);
+    akctl(
+        &env,
+        &["policy", "check", "--tool", "Read", "--input", "{}"],
+    )
+    .await
+    .expect(EXIT_USAGE);
+    // Entrada inválida y políticas inexistentes: nunca allow.
+    akctl(
+        &with_role,
+        &["policy", "check", "--tool", "Bash", "--input", "{}"],
+    )
+    .await
+    .expect(EXIT_USAGE);
+    akctl(
+        &with_role,
+        &["policy", "check", "--tool", "Read", "--input", "[]"],
+    )
+    .await
+    .expect(EXIT_USAGE);
+    let missing = [
+        ("AK_POLICIES_DIR", "/nonexistent".to_owned()),
+        ("AK_ROLE", "dev".to_owned()),
+    ];
+    akctl(
+        &missing,
+        &["policy", "check", "--tool", "Read", "--input", "{}"],
+    )
+    .await
+    .expect(EXIT_USAGE);
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]

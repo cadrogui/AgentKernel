@@ -17,12 +17,15 @@ ak-hooks = { path = "crates/hooks" }
 ak-ingress = { path = "crates/ingress" }
 ak-drivers = { path = "crates/drivers" }
 ak-ledger = { path = "crates/ledger" }
+ak-policy = { path = "crates/policy" }
 ak-rules = { path = "crates/rules" }
 ak-scheduler = { path = "crates/scheduler" }
 ak-store = { path = "crates/store" }
 ak-supervisor = { path = "crates/supervisor" }
 ak-telemetry = { path = "crates/telemetry" }
 axum = "0.8.9"
+# PDP de políticas (E6-S2, ADR-0038): crate oficial de Cedar, sin features opcionales.
+cedar-policy = { version = "4.13.0", default-features = false }
 # Adaptador de Slack (E7-S1, ADR-0027): cliente HTTP de la Web API y de la API propia, y el
 # WebSocket de Socket Mode. TLS con rustls en los dos (el crate agrega `rustls` a `reqwest`); en
 # los tests todo va a falsos locales.

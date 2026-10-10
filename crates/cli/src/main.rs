@@ -7,8 +7,8 @@ use std::process::ExitCode;
 
 use ak_cli::{
     ApiClient, CliError, Command, EXIT_OK, OPERATOR_URL_VAR, Transport, add_hook, budget_report,
-    create_key, disable_hook, parse_args, render_budgets, reset_breaker, revoke_key, run_api,
-    set_budget,
+    create_key, disable_hook, parse_args, policy_check, render_budgets, reset_breaker, revoke_key,
+    run_api, set_budget,
 };
 use ak_domain::TenantId;
 use ak_hooks::HooksConfig;
@@ -17,7 +17,7 @@ use ak_store::DbConfig;
 #[tokio::main]
 async fn main() -> ExitCode {
     match run().await {
-        Ok(()) => ExitCode::from(EXIT_OK),
+        Ok(code) => ExitCode::from(code),
         Err(err) => {
             eprintln!("akctl: {err}");
             ExitCode::from(err.exit_code())
@@ -25,9 +25,15 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> Result<(), CliError> {
+async fn run() -> Result<u8, CliError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let invocation = parse_args(&args)?;
+    // Sin red ni base: el PEP del sandbox la llama antes de cada herramienta (E6-S2).
+    if let Command::PolicyCheck(check) = &invocation.command {
+        let (out, code) = policy_check(check, invocation.json, |name| std::env::var(name).ok())?;
+        print!("{out}");
+        return Ok(code);
+    }
     match invocation.command.transport() {
         Transport::None | Transport::Api => {
             if let Command::Pending { command, story } = invocation.command {
@@ -42,7 +48,7 @@ async fn run() -> Result<(), CliError> {
         Transport::AdminDatabase => admin(invocation.command, invocation.json).await?,
         Transport::OperatorDatabase => operator(invocation.command, invocation.json).await?,
     }
-    Ok(())
+    Ok(EXIT_OK)
 }
 
 fn tenant_from_env() -> Result<TenantId, CliError> {

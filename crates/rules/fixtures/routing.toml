@@ -284,6 +284,13 @@ action = "ignore"
 reason = "auditoría de destinos de hooks salientes (E12-S4)"
 
 [[rule]]
+name = "policy-decisions"
+kind = "policy.*"
+source = "internal"
+action = "ignore"
+reason = "auditoría de decisiones del PDP (E6-S2); la aprobación R3 la maneja la saga (E6-S3)"
+
+[[rule]]
 name = "job-failed"
 kind = "job.failed"
 source = "internal"

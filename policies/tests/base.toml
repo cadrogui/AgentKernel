@@ -1,0 +1,164 @@
+# ============================================================================
+# BORRADOR · PENDIENTE DE REVISIÓN HUMANA (invariante 7, CODEOWNERS)
+# Fixtures de autorización de E6-S2 (ADR-0038). Cada caso corre en CI
+# (`crates/policy/tests/pdp.rs`) y su decisión tiene que coincidir.
+# ============================================================================
+#
+# Campos: role, env, tool, tenant (opcional, por defecto "internal") y la
+# clase de riesgo de UNA de dos formas:
+#   - input = { command = "..." } para Bash (o input = {} para otras tools):
+#     clasifica el clasificador real de E6-S1;
+#   - risk = "R0".."R3" y reason = "<motivo>": fija la clase sin comando.
+# approval_id (opcional). expect = allow | deny | approval_required.
+# verifiers (opcional): obligaciones esperadas del allow.
+#
+# Regla L-078: estos textos solo se clasifican; nunca pasan por una shell.
+
+# --- R0 / R1: allow para cualquier rol y entorno ----------------------------
+
+[[case]]
+name = "lectura por Bash en prod"
+role = "reviewer"
+env = "prod"
+tool = "Bash"
+input = { command = "git status" }
+expect = "allow"
+
+[[case]]
+name = "Read es R0"
+role = "reviewer"
+env = "prod"
+tool = "Read"
+input = { file_path = "README.md" }
+expect = "allow"
+
+[[case]]
+name = "Edit es R1 en dev"
+role = "dev"
+env = "dev"
+tool = "Edit"
+input = {}
+expect = "allow"
+
+[[case]]
+name = "commit es R1"
+role = "dev"
+env = "dev"
+tool = "Bash"
+input = { command = "git commit -m 'fix: timeout'" }
+expect = "allow"
+
+# --- R2: según rol y entorno ------------------------------------------------
+
+[[case]]
+name = "R2 fuera de prod para dev"
+role = "dev"
+env = "staging"
+tool = "Bash"
+risk = "R2"
+reason = "prod_change"
+expect = "allow"
+verifiers = []
+
+[[case]]
+name = "R2 desconocido fuera de prod para dev"
+role = "dev"
+env = "dev"
+tool = "TodoWrite"
+input = {}
+expect = "allow"
+
+[[case]]
+name = "R2 fuera de prod para reviewer: sin permiso"
+role = "reviewer"
+env = "staging"
+tool = "Bash"
+risk = "R2"
+reason = "prod_change"
+expect = "deny"
+
+[[case]]
+name = "R2 en prod por sre: allow con canary"
+role = "sre"
+env = "prod"
+tool = "Bash"
+risk = "R2"
+reason = "prod_change"
+expect = "allow"
+verifiers = ["canary"]
+
+[[case]]
+name = "kubectl apply en prod por sre: allow con canary"
+role = "sre"
+env = "prod"
+tool = "Bash"
+input = { command = "kubectl apply -f deploy.yaml" }
+expect = "allow"
+verifiers = ["canary"]
+
+[[case]]
+name = "R2 en prod por dev: sin permiso"
+role = "dev"
+env = "prod"
+tool = "Bash"
+risk = "R2"
+reason = "prod_change"
+expect = "deny"
+
+[[case]]
+name = "R2 en prod por un rol desconocido"
+role = "intruso"
+env = "prod"
+tool = "Bash"
+risk = "R2"
+reason = "unknown"
+expect = "deny"
+
+# --- R3: siempre aprobación humana ------------------------------------------
+
+[[case]]
+name = "R3 sin approval_id"
+role = "sre"
+env = "prod"
+tool = "Bash"
+risk = "R3"
+reason = "data_destruction"
+expect = "approval_required"
+
+[[case]]
+name = "R3 sin approval_id fuera de prod"
+role = "dev"
+env = "dev"
+tool = "Bash"
+risk = "R3"
+reason = "iam"
+expect = "approval_required"
+
+[[case]]
+name = "push forzado sin aprobación"
+role = "dev"
+env = "dev"
+tool = "Bash"
+input = { command = "git push --force origin main" }
+expect = "approval_required"
+
+[[case]]
+name = "R3 con approval_id"
+role = "sre"
+env = "prod"
+tool = "Bash"
+risk = "R3"
+reason = "secrets"
+approval_id = "01890000-0000-7000-8000-000000000001"
+expect = "allow"
+verifiers = []
+
+[[case]]
+name = "R3 de otro tenant sin approval_id"
+role = "sre"
+env = "prod"
+tenant = "8b1f0e6a-1111-4c2d-9e3f-000000000002"
+tool = "Bash"
+risk = "R3"
+reason = "data_destruction"
+expect = "approval_required"

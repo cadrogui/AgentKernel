@@ -17,6 +17,7 @@ pub mod issues;
 pub mod jobs;
 pub mod objectives;
 pub mod pauses;
+pub mod policies;
 pub mod reports;
 pub mod runs;
 

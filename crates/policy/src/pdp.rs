@@ -1,0 +1,344 @@
+//! PDP con Cedar (E6-S2, ADR-0038): `policies/*.cedar` validadas en modo estricto contra
+//! `policies/agentkernel.cedarschema`. Decide `allow`, `deny` o `approval_required` combinando la
+//! clase de riesgo de E6-S1 con el rol, el entorno y el tenant.
+//!
+//! Cedar solo dice permit/forbid; las anotaciones dan el resto: `@reason` en un forbid es el
+//! motivo (y `approval_required` lo convierte en pedido de aprobación), `@verifiers` en un permit
+//! son las obligaciones del allow. Cedar ignora la política que falla al evaluarse, lo que en un
+//! forbid sería abrir la puerta: cualquier error de evaluación es deny (`policy_error`).
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::path::Path;
+use std::str::FromStr;
+
+use ak_domain::RiskClass;
+use cedar_policy::{
+    Authorizer, Context, Decision, Entities, EntityId, EntityTypeName, EntityUid, PolicyId,
+    PolicySet, Request, Schema, ValidationMode, Validator,
+};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::{Classification, Classifier, PolicyError, RiskConfig, RiskReason};
+
+pub const SCHEMA_FILE: &str = "agentkernel.cedarschema";
+pub const RISK_FILE: &str = "risk.toml";
+const NAMESPACE: &str = "AgentKernel";
+
+/// Archivos de entrada del PDP, leídos de un directorio. El orden es estable (por nombre) para
+/// que el digest no dependa del sistema de archivos.
+#[derive(Debug, Clone)]
+pub struct PolicyFiles {
+    pub schema: String,
+    pub risk: String,
+    /// `(nombre, texto)` de cada `*.cedar`.
+    pub policies: Vec<(String, String)>,
+}
+
+impl PolicyFiles {
+    /// Lee `agentkernel.cedarschema`, `risk.toml` y todos los `*.cedar` de `dir`.
+    pub fn read_dir(dir: &Path) -> Result<Self, PolicyError> {
+        let read = |name: &str| {
+            std::fs::read_to_string(dir.join(name))
+                .map_err(|e| PolicyError::Io(format!("{}: {e}", dir.join(name).display())))
+        };
+        let mut policies = Vec::new();
+        let entries = std::fs::read_dir(dir)
+            .map_err(|e| PolicyError::Io(format!("{}: {e}", dir.display())))?;
+        for entry in entries {
+            let path = entry.map_err(|e| PolicyError::Io(e.to_string()))?.path();
+            if path.extension().is_some_and(|ext| ext == "cedar") {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| PolicyError::Io(format!("nombre inválido: {}", path.display())))?
+                    .to_owned();
+                policies.push((name.clone(), read(&name)?));
+            }
+        }
+        policies.sort();
+        Ok(Self {
+            schema: read(SCHEMA_FILE)?,
+            risk: read(RISK_FILE)?,
+            policies,
+        })
+    }
+
+    /// SHA-256 en hex de todos los archivos (nombre y contenido): identifica lo cargado aunque
+    /// el árbol tenga cambios sin commit.
+    pub fn digest(&self) -> String {
+        let mut hasher = Sha256::new();
+        let mut feed = |name: &str, text: &str| {
+            for part in [name.as_bytes(), &[0], text.as_bytes(), &[0]] {
+                hasher.update(part);
+            }
+        };
+        feed(SCHEMA_FILE, &self.schema);
+        feed(RISK_FILE, &self.risk);
+        for (name, text) in &self.policies {
+            feed(name, text);
+        }
+        hex::encode(hasher.finalize())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Allow,
+    Deny,
+    ApprovalRequired,
+}
+
+impl Verdict {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+            Self::ApprovalRequired => "approval_required",
+        }
+    }
+}
+
+impl fmt::Display for Verdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Lo que se evalúa: quién (rol), qué herramienta, dónde (entorno, tenant) y con qué riesgo.
+#[derive(Debug, Clone)]
+pub struct PolicyRequest<'a> {
+    pub role: &'a str,
+    pub env: &'a str,
+    pub tenant: &'a str,
+    pub tool: &'a str,
+    pub risk: RiskClass,
+    pub reason: RiskReason,
+    pub approval_id: Option<&'a str>,
+}
+
+/// Decisión del PDP; es el payload del evento `policy.decided`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PolicyDecision {
+    pub decision: Verdict,
+    /// `allowed` en un allow; en un deny, el `@reason` del forbid, `no_permit` o `policy_error`.
+    pub reason: String,
+    /// Obligaciones del allow (`@verifiers`), p. ej. `canary`.
+    pub verifiers: Vec<String>,
+    /// Políticas que determinaron la decisión (`archivo/@id`).
+    pub policies: Vec<String>,
+}
+
+/// Motor cargado: políticas validadas y clasificador de riesgo con su `risk.toml`.
+#[derive(Debug)]
+pub struct PolicyEngine {
+    schema: Schema,
+    set: PolicySet,
+    classifier: Classifier,
+    digest: String,
+    authorizer: Authorizer,
+}
+
+impl PolicyEngine {
+    pub fn load_dir(dir: &Path) -> Result<Self, PolicyError> {
+        Self::from_files(&PolicyFiles::read_dir(dir)?)
+    }
+
+    /// Parsea y valida en modo estricto. Cualquier error (sintaxis, schema, `@id` faltante o
+    /// repetido, templates, ningún `.cedar`) impide cargar: el binario no arranca.
+    pub fn from_files(files: &PolicyFiles) -> Result<Self, PolicyError> {
+        let invalid =
+            |what: &str, e: &dyn fmt::Display| PolicyError::InvalidPolicy(format!("{what}: {e}"));
+        let (schema, _warnings) =
+            Schema::from_cedarschema_str(&files.schema).map_err(|e| invalid(SCHEMA_FILE, &e))?;
+        if files.policies.is_empty() {
+            return Err(PolicyError::InvalidPolicy(
+                "no hay ningún *.cedar".to_owned(),
+            ));
+        }
+        let mut set = PolicySet::new();
+        for (name, text) in &files.policies {
+            let parsed = PolicySet::from_str(text).map_err(|e| invalid(name, &e))?;
+            if parsed.templates().next().is_some() {
+                return Err(invalid(name, &"los templates no están permitidos"));
+            }
+            let stem = name.trim_end_matches(".cedar");
+            for policy in parsed.policies() {
+                let id = policy
+                    .annotation("id")
+                    .ok_or_else(|| invalid(name, &"toda política lleva @id(\"...\")"))?;
+                let renamed = policy.new_id(PolicyId::new(format!("{stem}/{id}")));
+                set.add(renamed).map_err(|e| invalid(name, &e))?;
+            }
+        }
+        let result = Validator::new(schema.clone()).validate(&set, ValidationMode::Strict);
+        if !result.validation_passed() {
+            let errors: Vec<String> = result.validation_errors().map(|e| e.to_string()).collect();
+            return Err(PolicyError::InvalidPolicy(errors.join("; ")));
+        }
+        let classifier = Classifier::new(RiskConfig::parse(&files.risk)?);
+        Ok(Self {
+            schema,
+            set,
+            classifier,
+            digest: files.digest(),
+            authorizer: Authorizer::new(),
+        })
+    }
+
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    pub fn classifier(&self) -> &Classifier {
+        &self.classifier
+    }
+
+    /// Ids de las políticas cargadas, ordenados.
+    pub fn policy_ids(&self) -> Vec<String> {
+        let ids: BTreeSet<String> = self.set.policies().map(|p| p.id().to_string()).collect();
+        ids.into_iter().collect()
+    }
+
+    pub fn decide(&self, req: &PolicyRequest<'_>) -> PolicyDecision {
+        match self.evaluate(req) {
+            Ok(decision) => decision,
+            Err(err) => PolicyDecision {
+                decision: Verdict::Deny,
+                reason: "policy_error".to_owned(),
+                verifiers: Vec::new(),
+                policies: vec![err],
+            },
+        }
+    }
+
+    fn evaluate(&self, req: &PolicyRequest<'_>) -> Result<PolicyDecision, String> {
+        let uid = |kind: &str, id: &str| -> Result<EntityUid, String> {
+            let name = EntityTypeName::from_str(&format!("{NAMESPACE}::{kind}"))
+                .map_err(|e| e.to_string())?;
+            Ok(EntityUid::from_type_name_and_id(name, EntityId::new(id)))
+        };
+        let resource_id = format!("{}/{}", req.env, req.tool);
+        let principal = uid("Role", req.role)?;
+        let action = uid("Action", "execute")?;
+        let resource = uid("Resource", &resource_id)?;
+        let entities = Entities::from_json_value(
+            serde_json::json!([
+                {"uid": {"type": format!("{NAMESPACE}::Role"), "id": req.role}, "attrs": {}, "parents": []},
+                {"uid": {"type": format!("{NAMESPACE}::Env"), "id": req.env}, "attrs": {}, "parents": []},
+                {
+                    "uid": {"type": format!("{NAMESPACE}::Resource"), "id": resource_id},
+                    "attrs": {
+                        "tool": req.tool,
+                        "env": {"__entity": {"type": format!("{NAMESPACE}::Env"), "id": req.env}},
+                    },
+                    "parents": [],
+                },
+            ]),
+            Some(&self.schema),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut context = serde_json::json!({
+            "risk": risk_level(req.risk),
+            "reason": req.reason.as_str(),
+            "tenant": req.tenant,
+        });
+        if let Some(approval) = req.approval_id {
+            context["approval_id"] = serde_json::Value::from(approval);
+        }
+        let context = Context::from_json_value(context, Some((&self.schema, &action)))
+            .map_err(|e| e.to_string())?;
+        let request = Request::new(principal, action, resource, context, Some(&self.schema))
+            .map_err(|e| e.to_string())?;
+        let response = self
+            .authorizer
+            .is_authorized(&request, &self.set, &entities);
+        let errors: Vec<String> = response
+            .diagnostics()
+            .errors()
+            .map(|e| e.to_string())
+            .collect();
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        let mut policies: Vec<String> = response
+            .diagnostics()
+            .reason()
+            .map(ToString::to_string)
+            .collect();
+        policies.sort();
+        let annotation = |key: &str| -> BTreeSet<String> {
+            response
+                .diagnostics()
+                .reason()
+                .filter_map(|id| self.set.annotation(id, key))
+                .flat_map(|v| v.split(',').map(|s| s.trim().to_owned()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        Ok(match response.decision() {
+            Decision::Allow => PolicyDecision {
+                decision: Verdict::Allow,
+                reason: "allowed".to_owned(),
+                verifiers: annotation("verifiers").into_iter().collect(),
+                policies,
+            },
+            Decision::Deny => {
+                let reasons = annotation("reason");
+                let (decision, reason) = if reasons.contains("approval_required") {
+                    (Verdict::ApprovalRequired, "approval_required".to_owned())
+                } else {
+                    let reason = reasons
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| "no_permit".to_owned());
+                    (Verdict::Deny, reason)
+                };
+                PolicyDecision {
+                    decision,
+                    reason,
+                    verifiers: Vec::new(),
+                    policies,
+                }
+            }
+        })
+    }
+
+    /// Clasifica la llamada a una herramienta de Claude Code: `Bash` por su `command`; lectura
+    /// (R0) y edición del workspace (R1) por nombre; el resto, R2 desconocido.
+    pub fn classify_tool(
+        &self,
+        tool: &str,
+        input: &serde_json::Value,
+    ) -> Result<Classification, PolicyError> {
+        Ok(match tool {
+            "Bash" => {
+                let command = input
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| {
+                        PolicyError::InvalidInput("Bash requiere {\"command\": \"...\"}".to_owned())
+                    })?;
+                self.classifier.classify_command(command)
+            }
+            "Read" | "Glob" | "Grep" | "LS" => {
+                Classification::new(RiskClass::R0, RiskReason::ReadOnly, tool)
+            }
+            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => {
+                Classification::new(RiskClass::R1, RiskReason::Reversible, tool)
+            }
+            _ => Classification::unknown(tool),
+        })
+    }
+}
+
+const fn risk_level(class: RiskClass) -> i64 {
+    match class {
+        RiskClass::R0 => 0,
+        RiskClass::R1 => 1,
+        RiskClass::R2 => 2,
+        RiskClass::R3 => 3,
+    }
+}

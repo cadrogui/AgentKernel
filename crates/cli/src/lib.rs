@@ -11,17 +11,19 @@
 //!   registrar un destino es poder humano (L-077). La DLQ (`hooks dlq`) se lee por la API;
 //! - presupuestos y reset del breaker (`budget`, `budget set`, `breaker reset`) van a la base con
 //!   el rol de operador (`AK_OPERATOR_DATABASE_URL`, ADR-0022): son poder humano;
-//! - `policy check` será local y sin red (E6-S2).
+//! - `policy check` es local y sin red: lee `policies/` y decide con el PDP (E6-S2, ADR-0038).
 //!
-//! Los subcomandos cuyas historias no están en main (`pause`, `resume`, `policy check`) existen
+//! Los subcomandos cuyas historias no están en main (`pause`, `resume`) existen
 //! y fallan con [`EXIT_PENDING`] y la historia que los completa.
 
 mod operator;
+mod policy;
 
 pub use operator::{
     BreakerTarget, BudgetRequest, BudgetView, OPERATOR_URL_VAR, budget_report, render_budgets,
     reset_breaker, set_budget,
 };
+pub use policy::{EXIT_APPROVAL_REQUIRED, PolicyCheck, run as policy_check};
 
 use std::fmt::Write as _;
 
@@ -146,7 +148,10 @@ pub const USAGE: &str = "uso: akctl <subcomando> [--json]
              --limit <tokens ponderados> --actor <humano> [--cost-limit <µUSD>] [--soft <%>] [--hard <%>]
   breaker reset (--issue <id> | --role <rol>) --actor <humano>
   pause ... | resume ...                   pendiente de E5-S3
-  policy check --tool <t> --input <json>   pendiente de E6-S2
+  policy check --tool <t> --input <json> [--role <r>] [--env <e>] [--tenant <t>]
+               [--approval-id <id>] [--policies <dir>]
+                                           PDP local, sin red (AK_ROLE, AK_ENV, AK_POLICIES_DIR);
+                                           sale 0 allow, 4 deny, 8 approval_required
   key create --owner <humano> --scopes <read,operate,approve> [--label <texto>]
   key revoke <prefijo> --by <humano>
   hooks add --name <n> --url <https://...> --kinds <issue.*,run.finished,...> --by <humano>
@@ -247,6 +252,7 @@ pub enum Command {
         target: BreakerTarget,
         actor: String,
     },
+    PolicyCheck(PolicyCheck),
 }
 
 impl Command {
@@ -260,7 +266,7 @@ impl Command {
             Self::Budgets | Self::SetBudget(_) | Self::ResetBreaker { .. } => {
                 Transport::OperatorDatabase
             }
-            Self::Pending { .. } => Transport::None,
+            Self::Pending { .. } | Self::PolicyCheck(_) => Transport::None,
             Self::Status
             | Self::Issues { .. }
             | Self::IssueShow(_)
@@ -474,10 +480,9 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, CliError> {
             },
             story: "E9 (pausa manual de un rol; la del breaker y la cuota ya se persisten, ADR-0022)",
         },
-        (Some("policy"), Some("check")) => Command::Pending {
-            command: "akctl policy check",
-            story: "E6-S2 (PEP y políticas Cedar)",
-        },
+        (Some("policy"), Some("check")) => Command::PolicyCheck(
+            policy::parse(&flags(&args[2..], policy::FLAGS)?).map_err(|m| usage(&m))?,
+        ),
         (Some("key"), Some("create")) => Command::CreateKey(parse_key_create(&args[2..])?),
         (Some("key"), Some("revoke")) => match &args[2..] {
             [prefix, flag, by] if flag == "--by" && !by.trim().is_empty() => Command::RevokeKey {
@@ -1268,6 +1273,9 @@ pub async fn run_api(api: &ApiClient, command: &Command, json: bool) -> Result<S
             }
         }
         Command::Pending { command, story } => Err(CliError::Pending { command, story }),
+        Command::PolicyCheck(_) => Err(CliError::Usage(
+            "policy check es local: no va por la API".to_owned(),
+        )),
         Command::CreateKey(_)
         | Command::RevokeKey { .. }
         | Command::AddHook(_)
@@ -1706,11 +1714,7 @@ mod tests {
 
     #[test]
     fn pending_commands_need_no_transport() {
-        for list in [
-            &["pause", "dev"][..],
-            &["resume", "dev"],
-            &["policy", "check", "--tool", "Bash", "--input", "{}"],
-        ] {
+        for list in [&["pause", "dev"][..], &["resume", "dev"]] {
             let cmd = parse(list).unwrap();
             assert!(matches!(cmd, Command::Pending { .. }), "{list:?}");
             assert_eq!(cmd.transport(), Transport::None);
