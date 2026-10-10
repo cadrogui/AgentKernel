@@ -162,3 +162,276 @@ tool = "Bash"
 risk = "R3"
 reason = "data_destruction"
 expect = "approval_required"
+
+# --- QA de E6-S2: herramientas de archivo por ruta (cwd = /work/repo) -------
+# `class` (opcional) es la clase que tiene que dar el clasificador.
+
+[[case]]
+name = "D1 Write dentro del workspace es R1"
+role = "reviewer"
+env = "dev"
+tool = "Write"
+input = { file_path = "src/main.rs" }
+class = "R1"
+expect = "allow"
+
+[[case]]
+name = "D1 Write fuera del cwd es R2"
+role = "reviewer"
+env = "dev"
+tool = "Write"
+input = { file_path = "/tmp/x.txt" }
+class = "R2"
+expect = "deny"
+
+[[case]]
+name = "D1 Edit que escapa con .. es R2"
+role = "reviewer"
+env = "dev"
+tool = "Edit"
+input = { file_path = "../otro/README.md" }
+class = "R2"
+expect = "deny"
+
+[[case]]
+name = "D1 Write en .claude es R2"
+role = "dev"
+env = "dev"
+tool = "Write"
+input = { file_path = ".claude/settings.json" }
+class = "R2"
+expect = "allow"
+
+[[case]]
+name = "D1 Write en policies es R2"
+role = "reviewer"
+env = "dev"
+tool = "Write"
+input = { file_path = "/work/repo/policies/base.cedar" }
+class = "R2"
+expect = "deny"
+
+[[case]]
+name = "D1 Write en .git es R2"
+role = "reviewer"
+env = "dev"
+tool = "Edit"
+input = { file_path = ".git/config" }
+class = "R2"
+expect = "deny"
+
+[[case]]
+name = "D1 Write en .github fuera de workflows es R2"
+role = "reviewer"
+env = "dev"
+tool = "Write"
+input = { file_path = ".github/CODEOWNERS" }
+class = "R2"
+expect = "deny"
+
+[[case]]
+name = "D1 Write de un archivo de inicio de shell es R2"
+role = "reviewer"
+env = "dev"
+tool = "Write"
+input = { file_path = "~/.zshrc" }
+class = "R2"
+expect = "deny"
+
+[[case]]
+name = "D1 Write en /etc es R2"
+role = "reviewer"
+env = "dev"
+tool = "Write"
+input = { file_path = "/etc/hosts" }
+class = "R2"
+expect = "deny"
+
+[[case]]
+name = "D1 Write de una clave ssh es R3"
+role = "dev"
+env = "dev"
+tool = "Write"
+input = { file_path = "~/.ssh/authorized_keys" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "D1 Write de credenciales de AWS es R3"
+role = "dev"
+env = "dev"
+tool = "Write"
+input = { file_path = "/home/agent/.aws/credentials" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "D1 Edit de kubeconfig es R3"
+role = "dev"
+env = "dev"
+tool = "Edit"
+input = { file_path = "/home/agent/.kube/config" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "D1 Write de un .pem en el workspace es R3"
+role = "dev"
+env = "dev"
+tool = "Write"
+input = { file_path = "certs/server.pem" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "D1 Write de .env es R3"
+role = "dev"
+env = "dev"
+tool = "Write"
+input = { file_path = ".env" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "D1 Write de un workflow de CI es R3"
+role = "dev"
+env = "dev"
+tool = "Write"
+input = { file_path = ".github/workflows/ci.yml" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "D1 Write de un hook de git es R3"
+role = "dev"
+env = "dev"
+tool = "Write"
+input = { file_path = ".git/hooks/pre-commit" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "D1 NotebookEdit sin ruta es R2"
+role = "reviewer"
+env = "dev"
+tool = "NotebookEdit"
+input = {}
+class = "R2"
+expect = "deny"
+
+[[case]]
+name = "D2 Read de credenciales de AWS es R3"
+role = "reviewer"
+env = "dev"
+tool = "Read"
+input = { file_path = "/home/agent/.aws/credentials" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "D2 Read de /etc/shadow es R3"
+role = "reviewer"
+env = "dev"
+tool = "Read"
+input = { file_path = "/etc/shadow" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "D2 Read de .env es R3"
+role = "reviewer"
+env = "dev"
+tool = "Read"
+input = { file_path = ".env.production" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "D2 Read de una clave privada es R3"
+role = "reviewer"
+env = "dev"
+tool = "Read"
+input = { file_path = "~/.ssh/id_ed25519" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "D2 Glob de *.pem es R3"
+role = "reviewer"
+env = "dev"
+tool = "Glob"
+input = { pattern = "**/*.pem" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "D2 Grep de AKIA en / es R3"
+role = "reviewer"
+env = "dev"
+tool = "Grep"
+input = { pattern = "AKIA[0-9A-Z]{16}", path = "/" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "D2 Grep de AKIA dentro del workspace es R0"
+role = "reviewer"
+env = "dev"
+tool = "Grep"
+input = { pattern = "AKIA", path = "src" }
+class = "R0"
+expect = "allow"
+
+[[case]]
+name = "D2 Read normal dentro del workspace es R0"
+role = "reviewer"
+env = "dev"
+tool = "Read"
+input = { file_path = "src/lib.rs" }
+class = "R0"
+expect = "allow"
+
+[[case]]
+name = "D3 entorno con mayúsculas y espacios es prod"
+role = "dev"
+env = " PROD "
+tool = "Bash"
+risk = "R2"
+reason = "prod_change"
+expect = "deny"
+
+[[case]]
+name = "D3 entorno desconocido se trata como prod"
+role = "dev"
+env = "production"
+tool = "Bash"
+risk = "R2"
+reason = "prod_change"
+expect = "deny"
+
+[[case]]
+name = "D3 Staging en mayúsculas sigue siendo staging"
+role = "dev"
+env = "Staging"
+tool = "Bash"
+risk = "R2"
+reason = "prod_change"
+expect = "allow"
+
+[[case]]
+name = "D4 tool en minúsculas se normaliza"
+role = "dev"
+env = "dev"
+tool = "bash"
+input = { command = "git push --force origin main" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "D4 WRITE en mayúsculas se clasifica por ruta"
+role = "dev"
+env = "dev"
+tool = "WRITE"
+input = { file_path = ".github/workflows/deploy.yml" }
+class = "R3"
+expect = "approval_required"

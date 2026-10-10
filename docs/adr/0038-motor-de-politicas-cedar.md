@@ -28,5 +28,12 @@ E6-S1 clasifica cada acción en R0–R3 (ADR-0022, `ak-policy`). Falta decidir, 
 - Los roles con permiso de R2 en prod están escritos en la política. Si crecen, conviene pasar a grupos de entidades (`Role in RoleGroup`) en vez de listas.
 - `approval_id` no se verifica todavía contra la base: hasta E6-S3 un agente podría inventarlo. Por eso el PEP en línea no se habilita antes de la saga.
 
+## Correcciones de QA (fix, 2026-10-10)
+- D1/D2: las tools de archivo se clasifican por la ruta, resuelta contra el cwd del agente (`--cwd`, por defecto el del proceso), en `ak-policy/src/tools.rs`. Escribir fuera del cwd (también con `..` o `~`) o en `.git/`, `.github/`, `.claude/`, `policies/`, `.config/`, `/etc/` o un archivo de inicio de shell es R2 `unknown`. Credenciales (`.ssh/`, `.aws/`, `.kube/`, `.gnupg/`, `*.pem`/`*.key`, `.env*`, `credentials`, `shadow`…), workflows de CI y hooks de git son R3 `secrets`. Las lecturas de esas rutas de credenciales (`Read`, `Glob`, `LS`) y un `Grep` de patrones de credenciales (`AKIA`, `private key`, `password`, `token`…) fuera del cwd también son R3 `secrets`.
+- D3: el entorno se normaliza (trim y minúsculas) contra `dev`, `staging` y `prod`; uno desconocido se trata como `prod`.
+- D4: el nombre de la tool se normaliza sin distinguir mayúsculas (`bash` → `Bash`).
+- D6: un `risk.toml` corrupto da `risk.toml no es válido (...)` en una sola línea.
+- **Deuda (D5)**: las tools MCP y cualquier tool que no esté en la lista son R2 `unknown` sin importar lo que hagan. Falta una lista de tools MCP destructivas, en `policies/`, que las suba a R3.
+
 ## Pendiente de revisión humana
 `policies/agentkernel.cedarschema`, `policies/base.cedar` y `policies/tests/base.toml` (invariante 7).

@@ -23,6 +23,8 @@ pub struct PolicyCheck {
     pub tenant: Option<String>,
     pub approval_id: Option<String>,
     pub policies: Option<PathBuf>,
+    /// Directorio de trabajo del agente; por defecto, el del proceso.
+    pub cwd: Option<String>,
 }
 
 pub(crate) fn parse(found: &[(&str, &str)]) -> Result<PolicyCheck, String> {
@@ -42,6 +44,7 @@ pub(crate) fn parse(found: &[(&str, &str)]) -> Result<PolicyCheck, String> {
         tenant: get("--tenant"),
         approval_id: get("--approval-id"),
         policies: get("--policies").map(PathBuf::from),
+        cwd: get("--cwd"),
     })
 }
 
@@ -53,6 +56,7 @@ pub const FLAGS: &[&str] = &[
     "--tenant",
     "--approval-id",
     "--policies",
+    "--cwd",
 ];
 
 #[derive(Debug, Serialize)]
@@ -83,6 +87,11 @@ pub fn run(
         .ok_or_else(|| CliError::Config("falta --role o AK_ROLE".to_owned()))?;
     let env = pick(&check.env, "AK_ENV").unwrap_or_else(|| "dev".to_owned());
     let tenant = pick(&check.tenant, "AK_TENANT_ID").unwrap_or_else(|| "internal".to_owned());
+    let cwd = check.cwd.clone().or_else(|| {
+        std::env::current_dir()
+            .ok()
+            .and_then(|d| d.to_str().map(str::to_owned))
+    });
     let dir = check
         .policies
         .clone()
@@ -95,7 +104,7 @@ pub fn run(
     let config = |e: ak_policy::PolicyError| CliError::Config(e.to_string());
     let engine = PolicyEngine::load_dir(&dir).map_err(config)?;
     let class = engine
-        .classify_tool(&check.tool, &check.input)
+        .classify_tool(&check.tool, &check.input, cwd.as_deref())
         .map_err(|e| CliError::Usage(e.to_string()))?;
     let decision = engine.decide(&PolicyRequest {
         role: &role,

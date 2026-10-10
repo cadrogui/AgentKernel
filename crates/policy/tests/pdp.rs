@@ -31,12 +31,14 @@ struct Case {
     env: String,
     tool: String,
     tenant: Option<String>,
+    cwd: Option<String>,
     input: Option<serde_json::Value>,
     risk: Option<String>,
     reason: Option<String>,
     approval_id: Option<String>,
     expect: String,
     verifiers: Option<Vec<String>>,
+    class: Option<String>,
 }
 
 fn risk_class(value: &str) -> RiskClass {
@@ -64,7 +66,13 @@ fn every_fixture_in_policies_tests_decides_as_expected() {
         for case in fixture.case {
             let (risk, reason) = match (&case.input, &case.risk) {
                 (Some(input), None) => {
-                    let c = engine.classify_tool(&case.tool, input).unwrap();
+                    let c = engine
+                        .classify_tool(
+                            &case.tool,
+                            input,
+                            Some(case.cwd.as_deref().unwrap_or("/work/repo")),
+                        )
+                        .unwrap();
                     (c.class, c.reason)
                 }
                 (None, Some(risk)) => (
@@ -82,6 +90,9 @@ fn every_fixture_in_policies_tests_decides_as_expected() {
                 reason,
                 approval_id: case.approval_id.as_deref(),
             });
+            if let Some(class) = &case.class {
+                assert_eq!(risk, risk_class(class), "{}: clase", case.name);
+            }
             assert_eq!(
                 decision.decision.as_str(),
                 case.expect,
@@ -134,7 +145,7 @@ fn loading_and_deciding_takes_well_under_100ms() {
     let start = Instant::now();
     let engine = engine();
     let c = engine
-        .classify_tool("Bash", &serde_json::json!({"command": "git status"}))
+        .classify_tool("Bash", &serde_json::json!({"command": "ls"}), None)
         .unwrap();
     let d = engine.decide(&PolicyRequest {
         risk: c.class,
@@ -222,4 +233,17 @@ fn digest_changes_with_any_file() {
     assert_eq!(a.digest().len(), 64);
     assert_ne!(a.digest(), b.digest());
     assert_eq!(engine().digest(), a.digest());
+}
+
+#[test]
+fn corrupt_risk_toml_gives_a_clear_error() {
+    let mut files = PolicyFiles::read_dir(&policies_dir()).unwrap();
+    files.risk = "[terraform\nstateful_resources = [".to_owned();
+    match PolicyEngine::from_files(&files) {
+        Err(PolicyError::InvalidPolicy(msg)) => {
+            assert!(msg.starts_with("risk.toml no es válido"), "{msg}");
+            assert!(!msg.contains('\n'), "{msg}");
+        }
+        other => panic!("debía fallar: {other:?}"),
+    }
 }

@@ -178,7 +178,13 @@ impl PolicyEngine {
             let errors: Vec<String> = result.validation_errors().map(|e| e.to_string()).collect();
             return Err(PolicyError::InvalidPolicy(errors.join("; ")));
         }
-        let classifier = Classifier::new(RiskConfig::parse(&files.risk)?);
+        let risk = RiskConfig::parse(&files.risk).map_err(|e| {
+            let detail = e.to_string().replace('\n', " ");
+            PolicyError::InvalidPolicy(format!(
+                "{RISK_FILE} no es válido ({detail}); el PDP no carga sin la configuración del clasificador"
+            ))
+        })?;
+        let classifier = Classifier::new(risk);
         Ok(Self {
             schema,
             set,
@@ -215,6 +221,13 @@ impl PolicyEngine {
     }
 
     fn evaluate(&self, req: &PolicyRequest<'_>) -> Result<PolicyDecision, String> {
+        let env = crate::tools::canonical_env(req.env);
+        let tool = crate::tools::canonical_tool(req.tool);
+        let req = &PolicyRequest {
+            env,
+            tool: &tool,
+            ..req.clone()
+        };
         let uid = |kind: &str, id: &str| -> Result<EntityUid, String> {
             let name = EntityTypeName::from_str(&format!("{NAMESPACE}::{kind}"))
                 .map_err(|e| e.to_string())?;
@@ -306,14 +319,17 @@ impl PolicyEngine {
         })
     }
 
-    /// Clasifica la llamada a una herramienta de Claude Code: `Bash` por su `command`; lectura
-    /// (R0) y edición del workspace (R1) por nombre; el resto, R2 desconocido.
+    /// Clasifica la llamada a una herramienta de Claude Code: `Bash` por su `command`; lectura y
+    /// escritura de archivos por su ruta respecto de `cwd` (`tools`); el resto, R2 desconocido.
     pub fn classify_tool(
         &self,
         tool: &str,
         input: &serde_json::Value,
+        cwd: Option<&str>,
     ) -> Result<Classification, PolicyError> {
-        Ok(match tool {
+        let tool = crate::tools::canonical_tool(tool);
+        let field = |name: &str| input.get(name).and_then(serde_json::Value::as_str);
+        Ok(match tool.as_str() {
             "Bash" => {
                 let command = input
                     .get("command")
@@ -324,11 +340,28 @@ impl PolicyEngine {
                 self.classifier.classify_command(command)
             }
             "Read" | "Glob" | "Grep" | "LS" => {
-                Classification::new(RiskClass::R0, RiskReason::ReadOnly, tool)
+                let targets: Vec<&str> = ["file_path", "path", "pattern", "glob"]
+                    .iter()
+                    .filter(|k| !(tool == "Grep" && **k == "pattern"))
+                    .filter_map(|k| field(k))
+                    .collect();
+                let targets = if targets.is_empty() {
+                    vec!["."]
+                } else {
+                    targets
+                };
+                let grep = if tool == "Grep" {
+                    field("pattern")
+                } else {
+                    None
+                };
+                crate::tools::classify_read(&targets, grep, cwd)
             }
-            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => {
-                Classification::new(RiskClass::R1, RiskReason::Reversible, tool)
-            }
+            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => crate::tools::classify_write(
+                &tool,
+                field("file_path").or_else(|| field("notebook_path")),
+                cwd,
+            ),
             _ => Classification::unknown(tool),
         })
     }

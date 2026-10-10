@@ -149,7 +149,7 @@ pub const USAGE: &str = "uso: akctl <subcomando> [--json]
   breaker reset (--issue <id> | --role <rol>) --actor <humano>
   pause ... | resume ...                   pendiente de E5-S3
   policy check --tool <t> --input <json> [--role <r>] [--env <e>] [--tenant <t>]
-               [--approval-id <id>] [--policies <dir>]
+               [--approval-id <id>] [--policies <dir>] [--cwd <dir>]
                                            PDP local, sin red (AK_ROLE, AK_ENV, AK_POLICIES_DIR);
                                            sale 0 allow, 4 deny, 8 approval_required
   key create --owner <humano> --scopes <read,operate,approve> [--label <texto>]

@@ -13,6 +13,7 @@ mod pdp;
 mod rules;
 mod shell;
 mod terraform;
+mod tools;
 
 use ak_domain::RiskClass;
 use serde::Deserialize;
@@ -21,6 +22,7 @@ pub use pdp::{
     PolicyDecision, PolicyEngine, PolicyFiles, PolicyRequest, RISK_FILE, SCHEMA_FILE, Verdict,
 };
 pub use shell::simple_commands;
+pub use tools::{canonical_env, canonical_tool};
 
 /// Por qué una acción tiene su clase. Los nombres son contrato (`risk_cases.toml`, eventos).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
