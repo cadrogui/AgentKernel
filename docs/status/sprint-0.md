@@ -400,3 +400,7 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 - **Mergeada** E2-S4 (prioridad y bulkheads) + reconciliador del router, tras 2 rondas de QA. Main: 479 tests y las 5 recetas en verde.
 - **Medición pedida por el usuario:** 60 % → 61 % (coder: merge de main + 3 defectos) → 62 % (re-QA corta + merge). La historia completa costó ~2 puntos del límite semanal, en ~30 min.
 - **Deuda baja:** el filtro de kinds reservados distingue mayúsculas; D6 (`issue_events` con severidad alta insertada por la app) a anotar en ADR-0031.
+
+### 2026-10-10 (uso 63 %)
+- Mergeado el fix del test intermitente de Slack (carrera en el test; el adaptador estaba bien).
+- Lanzado E6-S2 (políticas Cedar; ADR-0033, L-210+, migraciones 2026100810xxxx). En curso: E3-S5/E3-S3 (D1/D3). Al llegar al 70 % no se abren historias nuevas.
