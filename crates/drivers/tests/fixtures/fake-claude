@@ -6,6 +6,7 @@
 #   FAKE_CLAUDE_SCENARIO  success | max_turns | usage_limit | corrupt | not_logged_in |
 #                         unpriced | hang | background | limit_hang | leaky_errors |
 #                         leaky_corrupt | leaky_stderr | leaky_ids | usage_limit_future |
+#                         budget_turns | api_529 |
 #                         tamper | oom | egress (estos dos, solo dentro del sandbox Docker)
 #   FAKE_CLAUDE_AUTH      subscription | oauth_token | api_key | none   (para `auth status`)
 #   FAKE_CLAUDE_RECORD    directorio donde dejar argv, claves del entorno, stdin, cwd, HOME y
@@ -151,6 +152,15 @@ case "$scenario" in
         # la fecha fija del fixture ya pasó y la pausa se levantaría al instante).
         sed "s/1791306000/$(( $(date +%s) + 3600 ))/" "$here/stream/usage_limit.jsonl"
         exit 1
+        ;;
+    budget_turns)
+        # Primer turno (con su tool_result), una pausa y el resto: la guarda de presupuesto
+        # tiene que cortar en la pausa. Si llega a empezar el segundo turno, queda la marca.
+        head -n 4 "$here/stream/success.jsonl"
+        sleep "${FAKE_CLAUDE_TURN_PAUSE:-3}"
+        [ -n "$record" ] && echo started > "$record/second_turn"
+        tail -n +5 "$here/stream/success.jsonl"
+        exit 0
         ;;
     limit_hang)
         # Señal de cuota y después se cuelga: tiene que ganar el límite, no el timeout.

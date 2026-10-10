@@ -1928,6 +1928,7 @@
           "approval_denied",
           "human_cancel",
           "lease_exhausted",
+          "provider_unavailable",
           "pending_events_limit",
           "context_error"
         ]

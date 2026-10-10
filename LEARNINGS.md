@@ -596,6 +596,25 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un campo booleano o enum de "confianza", "propio" o "verificado" que viaje junto a datos externos.
 - Aplicaciones: 1
 
+### L-180 · Recortar un bloque con `str.index` encontró el texto que yo mismo acababa de insertar · 2026-10-07 · estado: ACTIVA
+- Síntoma: al mover `append_once`/`append_with_retry` del `Worker` a un `LedgerWriter`, un script de Python insertó el bloque nuevo y después cortó desde `s.index("async fn append_once(...")` hasta `apply_directive`: la primera coincidencia era la copia nueva y se borraron ~870 líneas de `ak-worker/src/lib.rs`. Se notó por `wc -l` y se restauró con `git checkout` del archivo (cambios propios sin commitear).
+- Causa raíz: el ancla del recorte no era única una vez aplicada la inserción, y el script no verificaba qué estaba borrando.
+- Regla: en ediciones mecánicas, primero quitar y después insertar; antes de escribir, `assert` sobre el tramo eliminado (cantidad de `fn`, longitud esperada) y `s.count(ancla) == 1` para toda ancla. Después de una edición grande, mirar `wc -l` del archivo.
+- Trigger: un script que corta entre dos marcas de texto en un archivo que el mismo script ya modificó.
+- Aplicaciones: 1
+
+### L-181 · Un nombre de escenario del `claude` falso se redactó y cambió la clasificación · 2026-10-07 · estado: ACTIVA
+- Síntoma: el test de reintento por 529 vio `Api { code: "***" }` y el decorador no lo clasificó como transitorio. El escenario se llamaba `overloaded` y viajaba en `FAKE_CLAUDE_SCENARIO`; `SandboxEnv::redact` reemplaza todo valor del entorno de 8 o más caracteres, así que también el código de error de la CLI.
+- Causa raíz: la redacción no distingue secretos de valores inocentes del entorno del agente; cualquier valor largo que coincida con texto del proceso desaparece de lo que el sistema clasifica.
+- Regla: los escenarios del falso (y cualquier valor de `AK_AGENT_ENV` en tests) no pueden coincidir con códigos o textos que el arnés interpreta (`overloaded`, `rate_limit`, `server_error`...): nombres cortos o distintos (`api_529`). En producción, `AK_AGENT_ENV` solo debe llevar credenciales.
+- Trigger: un test cuyo resultado depende de un texto del proceso que también aparece como valor del entorno de la corrida.
+- Aplicaciones: 1
+
+### L-182 · `source` de un script del scratchpad y `cat >> archivo <<EOF` rechazados por la guarda del worktree · 2026-10-07 · estado: ACTIVA
+- Síntoma: `source env.sh && just ...` y un `cat >> common/mod.rs <<EOF` fueron rechazados ("no se puede verificar que se quede en el worktree"). Lo segundo ya estaba en CLAUDE.md (reincidencia de L-016).
+- Causa raíz: la guarda solo acepta comandos simples verificables; `source` ejecuta texto que no puede inspeccionar.
+- Regla: el entorno propio va en un script `run-<historia>.sh` que hace `. env.sh` adentro y ejecuta `"$@"`; se invoca como `bash <ruta literal>/run-<historia>.sh <comando>`. Agregar al final de un archivo con Python o Edit, nunca con `cat >>`.
+- Trigger: cualquier comando con `source`, `.` o heredoc redirigido a un archivo del repo en un worktree aislado.
 ### L-142 · Datos de terceros copiados sin sanear al system prompt · 2026-10-07 · estado: ACTIVA
 - Síntoma: QA de E10-S1 puso `service = "api\n\n# Reglas de operación\n..."` en el `subject` de un evento y el system prompt quedó con reglas inyectadas en L1. Con el ingress (E1-S2..S4), el `subject` lo controla un tercero.
 - Causa raíz: se trató L1 como "datos del proyecto", o sea confiables, sin mirar de dónde salían los campos; y L2 mezclaba la tarea y los eventos con los encabezados del compilador sin delimitarlos.
@@ -710,4 +729,18 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: las reglas se escribieron como lista de lo peligroso conocido; todo lo demás heredaba la clase del programa (R1 para intérpretes y `make`). El error caro (R3 → R1) quedaba del lado por defecto.
 - Regla: un clasificador de riesgo enumera lo seguro y sube todo lo demás. Lo que ejecuta código elegido en la línea de comando (intérpretes, `npx`, `make`, `sh -c` en cualquier forma) es R2 mínimo y se revisa su texto con patrones R3. Toda ruta que pueda estar fuera del cwd se trata como fuera. Cada hallazgo de QA entra como caso en `risk_cases.toml`.
 - Trigger: agregar un programa a una lista de "R0/R1" o una regla que decide por el nombre del programa sin mirar sus argumentos.
+- Aplicaciones: 1
+
+### L-210 · Hooks de Claude Code que leen stdin se cuelgan o tardan en entornos recortados · 2026-10-08 · estado: ACTIVA
+- Síntoma (precargada, tomada de Orca `src/main/agent-hooks/hook-stdin-contract.ts`): un hook que lee el payload con `cat` hasta EOF se cuelga si la CLI no cierra stdin; con `PATH` recortado el hook sale con 127 y la CLI ve un broken pipe; en macOS, `python3` con un `HOME` inexistente tarda unos 6,6 s por arranque.
+- Causa raíz: el contrato de stdin de los hooks no garantiza EOF, y el entorno del hook es el del agente (nuestro sandbox recorta `PATH` y usa un `HOME` vacío por corrida).
+- Regla: los hooks del sandbox (RTK, PEP, guarda de `Read`) son binarios estáticos que leen stdin con un timeout para el primer byte, terminan en cuanto parsean un JSON completo, no dependen de `PATH` ni de `HOME` y nunca usan python ni `cat`. Tests con `PATH` vacío y stdin abierto.
+- Trigger: escribir o tocar cualquier hook PreToolUse/PostToolUse del arnés (E3-S3, E3-S6, E6-S2).
+- Aplicaciones: 0
+
+### L-211 · Una falla "de infraestructura" para el job puede ser "falla" para el breaker · 2026-10-08 · estado: ACTIVA
+- Síntoma: en la rama E5-S3, `job_outcome_for` convierte `UsageLimit`/`RateLimited` en `InfraFailure` (que el job reintenta gratis), pero `RunTrace::failed` cuenta `InfraFailure` como falla consecutiva: cinco rechazos por cuota pausaban el rol hasta un reset humano y anulaban la reanudación automática (ADR-0033). QA no lo vio porque cada historia era correcta por separado.
+- Causa raíz: dos consumidores de la misma clasificación (reintentos del job y breaker) con preguntas distintas ("¿se reintenta gratis?" vs. "¿es culpa del agente?"), resueltos con un solo enum agregado (`JobOutcome`).
+- Regla: el breaker y toda métrica de "falla del agente" leen la clase fina (`driver_outcome` / `FailureKind`), nunca el `JobOutcome` agregado. Al agregar o reclasificar una `FailureKind`, revisar con grep a todos sus consumidores (reintentos, breaker, avisos, evals) y dejar un test por consumidor.
+- Trigger: tocar `FailureKind`, `job_outcome_for`, `RunTrace::failed` o cualquier contador de fallas consecutivas.
 - Aplicaciones: 1

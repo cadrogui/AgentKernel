@@ -171,6 +171,34 @@ pub async fn operator_report(
     rows.iter().map(decode).collect()
 }
 
+/// Tokens ponderados que le quedan a la corrida antes del umbral duro: el mínimo entre los
+/// presupuestos que alcanzan a su issue (tenant, objetivo, rol; gana el más restrictivo).
+/// `None` si ninguno la alcanza. Lo consulta la guarda por turno del driver (E4-S3).
+pub async fn remaining_for_run(
+    conn: &mut PgConnection,
+    run_id: ak_domain::RunId,
+    now: DateTime<Utc>,
+) -> Result<Option<u64>, LedgerError> {
+    let remaining: Option<i64> = sqlx::query_scalar(
+        "SELECT min(GREATEST(b.limit_weighted * b.hard_pct / 100 - s.weighted, 0))::bigint
+         FROM runs r
+         JOIN issues i ON i.id = r.issue_id
+         JOIN budgets b ON b.tenant_id = i.tenant_id
+         CROSS JOIN LATERAL budget_spent(b, $2) s
+         WHERE r.id = $1
+           AND (b.scope_kind = 'tenant'
+                OR (b.scope_kind = 'role' AND b.scope_id = i.role)
+                OR (b.scope_kind = 'objective' AND b.scope_id = i.objective_id::text))",
+    )
+    .bind(run_id.as_uuid())
+    .bind(now)
+    .fetch_one(conn)
+    .await?;
+    remaining
+        .map(|r| u64::try_from(r).map_err(|_| LedgerError::OutOfRange("remaining")))
+        .transpose()
+}
+
 /// Presupuestos que cruzaron al menos el umbral blando a `now`.
 pub async fn over_soft(
     conn: &mut PgConnection,

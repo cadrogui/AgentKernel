@@ -101,6 +101,9 @@ struct RoleFile {
     /// Umbrales del circuit breaker del rol (E5-S3). Si falta, los del scheduler.
     #[serde(default)]
     breaker: Option<RoleBreaker>,
+    /// Perfil para el wake siguiente a una falla transitoria del proveedor (ADR-0030).
+    #[serde(default)]
+    fallback_profile: Option<String>,
     /// `[context]` (charter y presupuestos por capa): lo lee y valida `ak-context` (E10-S1).
     #[serde(default, rename = "context")]
     _context: Option<toml::Table>,
@@ -144,10 +147,16 @@ pub struct Role {
     pub run_timeout: Option<Duration>,
     pub verify_command: Option<String>,
     pub breaker: RoleBreaker,
+    /// Perfil declarado para reintentar en otro wake (ADR-0030). Siempre es uno de `profiles`.
+    pub fallback_profile: Option<String>,
     pub profiles: Vec<Profile>,
 }
 
 impl Role {
+    pub fn profile(&self, name: &str) -> Option<&Profile> {
+        self.profiles.iter().find(|p| p.spec.name == name)
+    }
+
     /// Verificación al arrancar: falla con el primer perfil que no está sano.
     pub fn health_check(&self) -> Result<(), HealthError> {
         self.profiles.iter().try_for_each(Profile::health_check)
@@ -240,6 +249,28 @@ impl ProfileFactory {
             });
         }
         let verify_command = file.verify_command.filter(|cmd| !cmd.trim().is_empty());
+        if let Some(fallback) = &file.fallback_profile
+            && file.profiles.first().is_some_and(|p| &p.name == fallback)
+        {
+            return Err(FactoryError::Parse {
+                origin: origin.to_owned(),
+                message: format!(
+                    "el rol {:?} declara fallback_profile = {fallback:?}, que es su perfil principal; sin fallback el reintento ya usa el mismo perfil",
+                    file.name
+                ),
+            });
+        }
+        if let Some(fallback) = &file.fallback_profile
+            && !file.profiles.iter().any(|p| &p.name == fallback)
+        {
+            return Err(FactoryError::Parse {
+                origin: origin.to_owned(),
+                message: format!(
+                    "el rol {:?} declara fallback_profile = {fallback:?}, que no es uno de sus perfiles",
+                    file.name
+                ),
+            });
+        }
         let profiles = file
             .profiles
             .into_iter()
@@ -261,6 +292,7 @@ impl ProfileFactory {
             run_timeout: file.run_timeout_secs.map(Duration::from_secs),
             verify_command,
             breaker: file.breaker.unwrap_or_default(),
+            fallback_profile: file.fallback_profile,
             profiles,
         })
     }

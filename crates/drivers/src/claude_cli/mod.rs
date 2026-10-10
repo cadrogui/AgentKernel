@@ -17,7 +17,7 @@ use crate::factory::ProfileSpec;
 use crate::kinds::HarnessKind;
 use crate::launcher::{HostLauncher, Invocation, Launcher};
 use crate::port::{FailureKind, Harness, ProviderAdapter, RunOutcome, RunRequest, RunResult};
-use crate::usage::RunUsage;
+use crate::usage::{RunUsage, TurnUsage};
 
 use stream::StreamParser;
 
@@ -165,6 +165,8 @@ impl ClaudeCodeCli {
             num_turns: None,
             usage: RunUsage::default(),
             directive: None,
+            handoff: None,
+            retry: None,
         };
         let invocation = Invocation {
             program: &self.bin,
@@ -238,6 +240,8 @@ impl ClaudeCodeCli {
         let parser = Arc::new(Mutex::new(StreamParser::new(redactor.clone())));
         let stdout = child.stdout.take();
         let parser_sink = Arc::clone(&parser);
+        let on_turn = request.on_turn.clone();
+        let turn_redactor = redactor.clone();
         let stdout_reader = thread::spawn(move || {
             let Some(stdout) = stdout else { return };
             let mut spool = spool;
@@ -248,10 +252,18 @@ impl ClaudeCodeCli {
                     let text = spool_redactor.redact(&String::from_utf8_lossy(&bytes));
                     let _ = writeln!(file, "{text}").and_then(|()| file.flush());
                 }
-                parser_sink
+                let closed = parser_sink
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .feed(i + 1, &String::from_utf8_lossy(&bytes));
+                if let (Some(turn), Some(tx)) = (closed, on_turn.as_ref()) {
+                    // Si nadie escucha, la corrida sigue igual.
+                    let _ = tx.send(TurnUsage {
+                        message_id: turn_redactor.redact(&turn.message_id),
+                        model: turn_redactor.redact(&turn.model),
+                        counts: turn.counts,
+                    });
+                }
             }
         });
 
@@ -324,6 +336,8 @@ impl ClaudeCodeCli {
             num_turns: parsed.num_turns,
             usage: parsed.usage,
             directive: None,
+            handoff: None,
+            retry: None,
         }
     }
 }

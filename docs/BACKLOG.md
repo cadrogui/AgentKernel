@@ -293,6 +293,19 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado `terraform plan` con `destroy`, cuando pasa por el filtro propio, entonces conserva las líneas de `destroy`/`replace` y las últimas 15 líneas.
 - Fuera de alcance: contribuir filtros upstream.
 
+### E3-S6 · Guardas del sandbox: lecturas grandes y aislamiento de red
+- Fase 1 / Sprint 2b · 3 puntos · Depende de: E3-S1, E3-S3, E6-S2 · ADR-0034
+- Rust, `crates/supervisor`, ejecutable de hooks del sandbox (el mismo del PEP)
+- Patrón: Guard (PreToolUse)
+- Objetivo: que el agente no se trague archivos enteros por `Read` y que el sandbox no llegue a la base.
+- Alcance: hook PreToolUse sobre `Read` en los settings explícitos; si el archivo supera `max_read_lines` del rol (400 por defecto) y la llamada no trae `offset`/`limit`, bloquea con un mensaje accionable (tamaño, leer por tramos, `rg -n`); binario estático que lee stdin con timeout y no depende de `PATH` ni de `HOME` (L-210); métrica `read_guard_blocks_total{role}`; al arrancar en `docker`, el worker verifica que la red del sandbox no tenga conectado ningún contenedor salvo el proxy y los `ak-run-*` propios.
+- Criterios de aceptación:
+  - Dado un `Read` sin `offset` de un archivo de 2.000 líneas, cuando corre el hook, entonces la tool no se ejecuta, el agente recibe el tamaño y la sugerencia, y la métrica sube.
+  - Dado un `Read` con `offset` y `limit`, o de un archivo de 100 líneas, cuando corre el hook, entonces pasa en menos de 50 ms.
+  - Dado el hook con `PATH` vacío y un `HOME` inexistente, cuando recibe el payload, entonces decide igual y no cuelga si stdin no se cierra.
+  - Dado un contenedor ajeno conectado a la red del sandbox, cuando arranca el worker en `docker`, entonces no arranca y el error nombra el contenedor.
+- Fuera de alcance: delegar la lectura a otro modelo (E11-S5).
+
 ### E3-S4 · Herramientas largas en background
 - Fase 1 / Sprint 3 · 5 puntos · Depende de: E3-S1, E4-S4
 - Rust, `crates/supervisor`, `crates/scheduler`
@@ -378,6 +391,40 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un error de límite de uso, cuando ocurre, entonces el rol pasa a `paused` con motivo `subscription_quota` y se emite notificación.
 - Fuera de alcance: cualquier uso para terceros.
 
+### E4-S6 · Cuota de suscripción proactiva y reanudación automática
+- Fase 1 / Sprint 2b · 5 puntos · Depende de: E4-S5, E2-S3 · ADR-0033, ADR-0034, ADR-0035
+- Rust, `crates/drivers`, `crates/domain`, `crates/store`, `crates/scheduler`
+- Patrón: Policy (gate puro), Token Bucket observado
+- Objetivo: no agotar la ventana de 5 h (ni la semanal) por sorpresa y, si se agota, volver a trabajar sin intervención humana.
+- Alcance: parsear todas las `rate_limit_event` (con `utilization`); tabla `provider_quota` con la última observación por ventana y la EWMA de costo por corrida del rol; `QuotaGate` puro en `ak-domain` con umbrales de aviso y reserva y una ventana de diferimiento (5 h y semanal; gana la más restrictiva; valores por defecto en código y sobrescribibles en `policies/quota.toml`); `role_holds` persistidos, que la consulta de accionables excluye; reanudación por vencimiento del hold (`resets_at` + margen + jitter, o backoff de 15/30/60 min con tope de 2 h si no hay `resets_at`); las corridas rechazadas por cuota no cuentan intentos ni para el tope diario; eventos `quota.warning`, `role.paused` (con `until`) y `role.resumed`; se elimina la pausa en memoria del worker.
+- Criterios de aceptación:
+  - Dada una observación de la ventana de 5 h al 85% y un issue no urgente, cuando el scheduler decide, entonces no crea job hasta `resets_at` y se emite un solo `quota.warning` para esa ventana.
+  - Dado el mismo 85% y un incidente `critical`, cuando el scheduler decide, entonces el job se crea.
+  - Dada una corrida rechazada con `UsageLimit` y `resets_at` = T, cuando pasa T + margen, entonces el issue vuelve a correr sin intervención, sin intento consumido, y la primera observación `allowed` emite `role.resumed`.
+  - Dado un worker reiniciado durante un hold, cuando arranca, entonces el rol sigue en hold hasta `until` (no hay estado en memoria).
+  - Dado un `UsageLimit` sin `resets_at`, cuando se repite el rechazo, entonces los holds siguen el backoff 15/30/60 min con tope de 2 h.
+  - Dada la ventana semanal al 92% con la de 5 h al 10%, cuando llega trabajo no urgente, entonces espera (gana la ventana más restrictiva).
+  - Dado un rol en hold, cuando corre el scheduler, entonces `wakes_idle_total` no aumenta.
+  - Dado un hold que vence con 12 issues encolados del mismo perfil, cuando el scheduler decide, entonces arrienda un solo job (la sonda) hasta que exista una `rate_limit_event` posterior al vencimiento (ADR-0034 §3).
+  - Dado un perfil sin ninguna observación (`unknown`) o con la última más vieja que la ventana (`unavailable`), cuando llega trabajo, entonces pasa como `healthy`; solo `rejected`/`UsageLimit` cuentan como `exhausted`, y la estimación de costo se expone marcada `estimated` (ADR-0035 §1).
+  - Dado un worker caído durante 3 períodos de una tarea periódica, cuando vuelve, entonces la tarea corre una vez y la siguiente se calcula desde ahora (sin repetir las perdidas).
+- Fuera de alcance: el endpoint no documentado `api/oauth/usage` (decisión del usuario, 2026-10-08) y la rotación entre varias cuentas.
+
+### E4-S7 · Failover a la API para trabajo crítico (apagado por defecto)
+- Fase 1 / Sprint 3a · 3 puntos · Depende de: E4-S6, E5-S2, E4-S1 · ADR-0035
+- Rust, `crates/domain`, `crates/scheduler`, `crates/drivers`
+- Patrón: Strategy (perfil por corrida), Guard
+- Objetivo: que un incidente crítico no espere al reinicio de la ventana de la suscripción, sin abrir una fuga de gasto.
+- Alcance: `[failover] critical_to_api` y `max_runs_per_hold` en `policies/quota.toml` (sin el archivo, apagado); solo trabajo `critical` con la ventana `exhausted` y un hold vigente; perfil API del rol (si no hay, no hay failover); cambio de proveedor solo entre corridas; el presupuesto de E5-S2 manda (sin remanente para la EWMA de costo del perfil API, no hay failover); evento `quota.failover` en tiempo real; `runs.profile = api` con el motivo.
+- Criterios de aceptación:
+  - Dada la configuración por defecto, un hold por cuota y un incidente `critical`, cuando el scheduler decide, entonces el incidente espera el hold (no hay failover).
+  - Dado `critical_to_api = true`, un hold vigente y un incidente `critical` con presupuesto disponible, cuando el scheduler decide, entonces la corrida usa el perfil API, se emite `quota.failover` y el ledger asienta el costo real.
+  - Dado el mismo caso con un issue no crítico, cuando decide, entonces espera el hold.
+  - Dado un rol sin presupuesto suficiente para la estimación, cuando llega el incidente, entonces no hay failover y el aviso lo dice.
+  - Dados 3 incidentes críticos durante el mismo hold con `max_runs_per_hold = 2`, cuando se deciden, entonces solo 2 corren por la API.
+  - Dado un rol sin perfil API, cuando aplica la condición, entonces no hay failover y queda registrado el motivo.
+- Fuera de alcance: cascadas a otros proveedores (barato, gratis), suscripciones compartidas o imitación de clientes oficiales (descartado en ADR-0035).
+
 ### E5 · Ledger y presupuestos
 
 ### E5-S1 · Uso canónico, precios versionados y tokens ponderados
@@ -409,11 +456,14 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 - Rust, `crates/ledger`, `crates/scheduler`
 - Patrón: Circuit Breaker
 - Objetivo: cortar el gasto cuando un agente da vueltas sin avanzar.
-- Alcance: disparadores por issue y por rol: N corridas sin cambio de estado, N fallos consecutivos, `weighted_tokens` de una corrida > 3 × p95 móvil del rol; estado `paused` con motivo; reset manual por `akctl` o Slack con auditoría; umbrales en `roles/*.toml`.
+- Alcance: disparadores por issue y por rol: N corridas sin cambio de estado, N fallos consecutivos **del agente** (clases de ADR-0035 §2: cuota, rate limit, login, spawn, lease vencido, cancelación y timeout sin actividad no cuentan), `weighted_tokens` de una corrida > 3 × p95 móvil del rol; estado `paused` con motivo; reset manual por `akctl` o Slack con auditoría; umbrales en `roles/*.toml`.
 - Criterios de aceptación:
   - Dado 3 corridas seguidas de un issue sin cambio de estado (N=3), cuando termina la tercera, entonces el issue pasa a `paused` con motivo `no_progress` y se notifica.
   - Dado una corrida con tokens 4× el p95 del rol, cuando se registra, entonces el rol pasa a `paused` con motivo `token_spike`.
   - Dado un reset manual, cuando se ejecuta, entonces queda un evento `breaker.reset` con el actor y el issue vuelve a `queued`.
+  - Dadas 6 corridas seguidas rechazadas por `UsageLimit` (con `role_consecutive_failures = 5`), cuando termina la sexta, entonces el breaker no se dispara y el rol solo tiene el hold de cuota, que vence solo (ADR-0035 §2).
+  - Dado un `NotLoggedIn`, cuando ocurre, entonces el perfil queda en hold con motivo `auth` y sale un aviso en tiempo real; el breaker no cuenta la corrida.
+  - Dado un `Timeout` con actividad en el stream hasta el final, cuando se evalúa, entonces cuenta como falla del agente; uno sin actividad, no.
 - Fuera de alcance: breaker adaptativo.
 
 ### E5-S4 · Métricas de eficiencia y digest
@@ -426,6 +476,18 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un día con 10 issues entregados y 4M de tokens ponderados, cuando se consulta `akctl stats --period day`, entonces muestra 400k por issue.
   - Dado el digest diario, cuando se envía, entonces el ledger no registra ningún asiento atribuido al canal.
 - Fuera de alcance: dashboard (E16).
+
+### E5-S5 · Chequeo de retiro de modelos
+- Fase 1 / Sprint 3a · 2 puntos · Depende de: E5-S1, E1-S5 · ADR-0036
+- Rust, `crates/ledger`, `ak-server` (tarea periódica)
+- Patrón: Scheduled check, Observer
+- Objetivo: enterarse con anticipación de que un modelo usado se retira, sin depender de que alguien lo lea en un anuncio.
+- Alcance: tarea semanal sin LLM; compara los modelos de `policies/prices.toml` y de los perfiles en `AK_ROLES_DIR` contra la fuente oficial de deprecaciones (URL y formato fijados en `infra/versions.toml`); `model.retirement_scheduled` (en tiempo real con 30 días o menos, en el digest si falta más) y un issue de mantenimiento para el humano; `model.retirement_check_failed` una vez por episodio si la fuente falla; nunca cambia modelos ni precios.
+- Criterios de aceptación:
+  - Dado un modelo de un rol con retiro en 20 días según la fuente (falsa, local), cuando corre la tarea, entonces se emite un `model.retirement_scheduled` en tiempo real con el modelo, la fecha y los roles que lo usan, y no se repite en la corrida siguiente.
+  - Dada la fuente caída o con formato desconocido, cuando corre la tarea, entonces se emite `model.retirement_check_failed` y no un "sin novedades".
+  - Dado un retiro detectado, cuando se revisa el repo, entonces `policies/` y `roles/` no cambiaron.
+- Fuera de alcance: migrar de modelo automáticamente.
 
 ### E6 · Políticas, aprobaciones y broker
 
@@ -543,6 +605,55 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un texto libre en un hilo asociado, cuando llega, entonces se crea `comment.human` y el wake respeta la ventana del rol salvo que sea mención directa.
   - Dado un texto libre fuera de hilos asociados, cuando llega, entonces se ignora y se registra.
 - Fuera de alcance: chat conversacional con agentes.
+- Insumo de diseño (2026-10-08, sin decidir; idea de Cairn): una "pista" humana asincrónica, es decir texto libre en un hilo asociado que se guarda como dato con procedencia `human` y entra a L2 en el próximo wake del issue **sin despertar al agente por sí sola** (salvo mención directa). Es una alternativa más liviana que `needs_human` (H12): el humano agrega contexto cuando quiere, sin bloquear el issue.
+
+### E7-S5 · Estado visible del agente y notificador común
+- Fase 1 / Sprint 3c · 8 puntos · Depende de: E7-S3, E2-S3, E5-S3 · ADR-0033, ADR-0034
+- Rust, `crates/notify` (nuevo), `crates/store`, `crates/ak-worker`, `crates/api`, `crates/channels-slack`
+- Patrón: Observer, Template, Aggregator
+- Objetivo: que el humano sepa en todo momento si cada agente está trabajando, esperando (y por qué) o terminado, por el canal que elija.
+- Alcance: estado visible derivado de las máquinas de issue, job y run (`queued`, `working`, `waiting{approval|quota|budget|breaker|human|no_worker}`, `done`, `failed`); fatiga de avisos por `(tenant, rol, clase de falla)` persistida; latido del worker y `worker.missing`/`worker.back`; salida `needs_human` detrás de `[agent] allow_needs_human` (ADR-0034); evento `agent.state_changed` emitido en la misma transacción que la transición; `runs.last_activity_at` y `runs.current_tool` (solo el nombre) actualizados desde el stream cada 30 s como máximo; `run.stalled` tras `AK_RUN_STALL_SECS` sin actividad; `GET /v1/runs` los expone; ruteo, digest, plantillas y saneado se extraen de `channels-slack` a `ak-notify` con el trait `Channel { send, edit }`; los checkpoints editan el mensaje de estado.
+- Criterios de aceptación:
+  - Dada una corrida que pasa de `running` a `waiting_approval`, cuando ocurre, entonces existe un solo `agent.state_changed` con `to = waiting` y `reason = approval`, y Slack lo recibe en tiempo real.
+  - Dada una transición revertida (rollback de la transacción), cuando se consulta el log, entonces no hay `agent.state_changed`.
+  - Dada una corrida sin actividad en el stream durante `AK_RUN_STALL_SECS`, cuando vence el plazo, entonces se emite un solo `run.stalled`.
+  - Dados 30 cambios a `working` en una hora, cuando cierra la ventana, entonces van en un solo digest; los `done` y `failed` salen en el momento.
+  - Dado el `current_tool` de una corrida, cuando se audita, entonces nunca contiene la entrada de la herramienta.
+  - Dadas 6 corridas del mismo rol que fallan con la misma clase, cuando se notifican, entonces sale un solo aviso en tiempo real y las otras 5 van al digest como contador; tras un éxito del rol, la siguiente falla vuelve a avisar en tiempo real. El estado sobrevive a un reinicio del adaptador (`notification_fatigue`).
+  - Dado trabajo encolado y ningún latido en `worker_heartbeats` durante `AK_WORKER_STALE_SECS`, cuando corre el loop del server, entonces se emite un solo `worker.missing`, lo encolado se ve como `waiting{no_worker}`, y al volver un latido se emite `worker.back`.
+  - Dado un rol con `allow_needs_human` y una corrida que termina con `AK-NEEDS-HUMAN: <pregunta>`, cuando se procesa, entonces el issue queda `blocked` con motivo `needs_human` y la pregunta, sale un aviso en tiempo real, y al reabrir con `--comment` la respuesta llega a L2 entre cercas; sin la opción, el marcador se ignora y se cuenta.
+  - Dado un issue con dos `needs_human` sin cambio de estado entre ellos, cuando llega el segundo, entonces queda `blocked` y no se reabre solo; ninguna respuesta humana crea ni resuelve un `approval_request`.
+- Fuera de alcance: hooks de Claude Code como fuente de estado (son señal, no autoridad; ADR-0033) y preferencias por usuario.
+
+### E7-S6 · Avisos por Telegram
+- Fase 1 / Sprint 3c · 3 puntos · Depende de: E7-S5 · ADR-0033
+- Rust, `crates/channels-telegram` (binario `ak-telegram`)
+- Patrón: Adapter
+- Objetivo: recibir los mismos avisos que Slack en el teléfono, sin abrir ninguna superficie de control.
+- Alcance: cliente de la API v1 con una key `read`; Bot API con `sendMessage` y `editMessageText`, sin `parse_mode` y sin previsualización de enlaces; destinos solo de `AK_TELEGRAM_CHAT_IDS`; sin `getUpdates` (los mensajes entrantes se ignoran); token como `Secret`; cursor en archivo; backoff ante 429 respetando `retry_after`; tests contra un Telegram falso local.
+- Criterios de aceptación:
+  - Dado un `agent.state_changed` a `waiting`, cuando llega, entonces sale un mensaje de texto plano a cada chat de la allowlist en menos de 5 segundos.
+  - Dado un dato del evento con `*negrita*`, `<a href>` o una URL, cuando se envía, entonces llega como texto inerte (sin `parse_mode`, sin preview).
+  - Dado un 429 con `retry_after: 3`, cuando ocurre, entonces el reintento espera al menos 3 segundos y el aviso no se pierde.
+  - Dado el adaptador, cuando se revisa el grafo de dependencias, entonces `lint-arch` pasa y la key no tiene `operate` ni `approve`.
+- Fuera de alcance: comandos y aprobaciones por Telegram (necesitan otro ADR).
+
+### E7-S7 · Checkpoints y estado final declarado
+- Fase 1 / Sprint 3c · 5 puntos · Depende de: E7-S5, E10-S1 · ADR-0033, ADR-0036
+- Rust, `crates/context`, `crates/drivers`, `crates/store`
+- Patrón: Memento (snapshot de progreso)
+- Objetivo: que el humano vea en una línea qué está haciendo el agente sin leer el stream, y que la próxima corrida tenga ese rastro.
+- Alcance: regla del formato `AK-CHECKPOINT: <qué pasó, dónde, siguiente paso>` en la sección `rules` de L0 (con el golden regenerado); extracción en el driver con un tope de 200 caracteres, uno cada 60 s y 20 por corrida (el resto se descarta y se cuenta); redacción del entorno; tabla `run_checkpoints`; evento `run.checkpoint`; los canales editan el mensaje de estado; el último checkpoint entra en el handoff de E4-S4 como dato de terceros (L2, con cerca).
+- Criterios de aceptación:
+  - Dada una corrida que emite 3 checkpoints separados por más de 60 s, cuando termina, entonces hay 3 filas, 3 eventos y el mensaje de Slack quedó editado con el último.
+  - Dados 2 checkpoints en 10 segundos, cuando se procesan, entonces se conserva uno y el descarte queda contado.
+  - Dado un checkpoint que contiene un valor del entorno del sandbox, cuando se guarda, entonces está redactado.
+  - Dado el L0 del rol, cuando se compara con el golden, entonces la regla está y el hash es idéntico para todos los agentes del rol.
+  - Dada una corrida que termina con `AK-STATUS: blocked — <motivo>`, cuando se procesa, entonces no se corre el verificador, la corrida queda `agent_blocked`, cuenta intento y breaker, y sale un aviso.
+  - Dada `AK-STATUS: done_with_concerns — <motivo>` y un verificador que aprueba, cuando termina, entonces el issue pasa a `done` y además sale `run.concerns` en tiempo real.
+  - Dada `AK-STATUS: done` y un verificador que rechaza, cuando termina, entonces se registra `status_mismatch` en la métrica del rol.
+  - Dada una corrida sin línea `AK-STATUS`, cuando termina, entonces pasa al verificador y sube `missing_status_total{role}`.
+- Fuera de alcance: checkpoints escritos por humanos (son comentarios, E7-S4).
 
 ### E8 · Verificadores y objetivos
 
@@ -593,6 +704,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un objetivo en curso sin eventos de disparo, cuando pasan 7 días, entonces no hay ninguna corrida de planificación (test con reloj simulado).
   - Dado una salida que no cumple el schema, cuando se valida, entonces se reintenta una vez con el error en L2 y luego se marca `planning.failed`.
 - Fuera de alcance: planificación continua.
+- Insumo de diseño (2026-10-08, sin decidir; ideas de Cairn, `oritera/Cairn`, AGPL-3.0, sin tomar código): (1) separar "decidir qué explorar" (tarea de razonamiento barata, con un modelo chico y un estado compacto del objetivo, que emite intenciones) de "explorar" (corridas acotadas que devuelven un hecho tipado); encaja con el router de E11-S2. (2) El avance se mide en hechos estructurados (ver ADR-0037 y `AK-STATUS`), no en texto. (3) Como el planner crea trabajo futuro, aplica la regla de topes duros de ADR-0034 §7. Riesgo a cuidar: leer "el grafo completo" en cada razonamiento crece en tokens; el estado tiene que pasar por el compilador de contexto (E10-S1).
 
 ### E8-S5 · Cierre autónomo y merge
 - Fase 1 / Sprint 4 · 3 puntos · Depende de: E8-S1, E6-S2
@@ -604,6 +716,20 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un PR con verificadores en verde y política de auto-merge, cuando el agente mergea, entonces el issue pasa a `done` solo cuando llega `pull_request.merged` desde GitHub.
   - Dado un PR que toca rutas marcadas `human_review`, cuando se evalúa, entonces el merge queda bloqueado hasta revisión humana (esto es política, no R3).
 - Fuera de alcance: —
+
+### E8-S6 · Revisión cruzada con otro modelo (apagada por defecto)
+- Fase 3 / Sprint 8 · 5 puntos · Depende de: E8-S1, E14-S5, E13-S2 · ADR-0036
+- Rust, `crates/verifiers`, `crates/gateway`
+- Patrón: Specification (verificador más), Proxy
+- Objetivo: encontrar defectos que el modelo autor no ve, sin darle a un modelo poder de aprobar.
+- Alcance: verificador `cross_review` configurable por rol y clase de riesgo; usa un modelo de otro proveedor u otra familia que el autor, por el gateway, con asiento en el ledger de la corrida; recibe diff, issue y veredictos previos; devuelve hallazgos con confianza; solo puede rechazar o pedir cambios; apagado por defecto y activado solo con resultado favorable de E13-S2.
+- Criterios de aceptación:
+  - Dado un rol sin `cross_review`, cuando se verifica, entonces no hay llamada al gateway ni asiento.
+  - Dado `cross_review` activo y los demás verificadores en verde, cuando el revisor cruzado rechaza, entonces el issue vuelve a `queued` con sus hallazgos en L2.
+  - Dado un verificador en rojo y el revisor cruzado que aprueba, cuando se compone el veredicto, entonces sigue en rojo.
+  - Dado un revisor configurado con la misma familia de modelo que el autor, cuando se carga el rol, entonces falla la carga con un motivo claro.
+  - Dada una acción R3, cuando el revisor cruzado aprueba, entonces sigue exigiendo aprobación humana.
+- Fuera de alcance: que el revisor corrija el código.
 
 ### E9 · API y CLI
 
@@ -695,16 +821,22 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un rol con ratio bajo el umbral durante 3 corridas, cuando se evalúa, entonces se emite `cache.degraded{role}`.
 - Fuera de alcance: reparación automática.
 
-### E10-S5 · Memoria y handoff como archivos
-- Fase 2 / Sprint 5 · 3 puntos · Depende de: E4-S4, E3-S1
-- Rust, `crates/context`, `crates/supervisor`
+### E10-S5 · Memoria sin LLM, con procedencia y recuperación en tres capas
+- Fase 2 / Sprint 5 · 5 puntos · Depende de: E4-S4, E3-S1, E7-S7 · ADR-0037
+- Rust, `crates/context`, `crates/store`, `crates/ak-worker`, `crates/api`, `crates/cli`
 - Patrón: Memento, Just-in-time retrieval
-- Objetivo: que la memoria se lea cuando hace falta, no en cada prefijo.
-- Alcance: directorio de memoria por rol y proyecto montado en el sandbox (lectura y escritura); L2 lleva solo un puntero y el índice (≤ 300 tokens); el handoff se persiste como archivo y como columna.
+- Objetivo: que la memoria se lea cuando hace falta, no en cada prefijo, sin gastar tokens en escribirla y sin que un dato de terceros se vuelva una instrucción persistente.
+- Alcance: tabla `memory_entries` (tipada, con procedencia, vencimiento y `tsvector`); escritura sin LLM desde checkpoints, `AK-STATUS`, veredictos, handoffs y `needs_human`, más notas del agente vía `memory/outbox/` validadas al final de la corrida (máximo 5, topes de tamaño, `kind` permitido); redacción del entorno y reglas del escáner de secretos (una entrada con un secreto se rechaza entera); instantánea de solo lectura por `(rol, proyecto)` en el sandbox (`memory/index.md` + `memory/entries/<id>.md`, hasta 200 entradas); puntero en L2 de 300 tokens como máximo, con cerca; `akctl memory list|purge` y `GET /v1/memory`, `POST /v1/memory/purge` (`operate`, evento `memory.purged`); activación por rol con `[context] memory = true` (apagada por defecto).
 - Criterios de aceptación:
-  - Dado una corrida, cuando se inspecciona el prefijo, entonces el contenido de memoria no está en L0 ni L1 y L2 solo contiene el índice.
-  - Dado una escritura de memoria por el agente, cuando termina la corrida, entonces el archivo persiste para el siguiente wake del mismo rol y proyecto.
-- Fuera de alcance: memoria compartida entre roles.
+  - Dado una corrida, cuando se inspecciona el prefijo, entonces el contenido de memoria no está en L0 ni L1 y L2 solo contiene el puntero entre cercas, con 300 tokens como máximo.
+  - Dada una corrida que termina con un checkpoint y `AK-STATUS: done_with_concerns`, cuando el siguiente wake del mismo rol y proyecto arranca, entonces el índice tiene las dos entradas con procedencia `agent` y el detalle se lee solo si el agente abre el archivo.
+  - Dado un agente que intenta modificar `memory/index.md` o una entrada, cuando escribe, entonces falla (solo lectura) y la base no cambia.
+  - Dadas 8 notas en `memory/outbox/` en una corrida, cuando termina, entonces se ingresan 5 y se cuentan 3 descartes; una nota con un token que detecta el escáner se rechaza entera con `memory.rejected`, sin el contenido.
+  - Dado un veredicto en rojo con la salida de un test, cuando se guarda, entonces la entrada tiene los checks y el motivo, no la salida cruda.
+  - Dado `akctl memory purge --id <id>`, cuando se ejecuta con una key `operate`, entonces la entrada no aparece en la próxima instantánea, la fila conserva `purged_at` y existe `memory.purged` con el humano.
+  - Dada una entrada vencida, cuando se arma la instantánea, entonces no está.
+  - Dado un rol sin `memory = true`, cuando corre, entonces no hay directorio de memoria ni puntero en L2.
+- Fuera de alcance: memoria compartida entre roles, búsqueda vectorial, resúmenes con LLM (ADR-0037) y promoción de memoria a skills o procedimientos sin revisión humana.
 
 ### E10-S6 · Integración con Graphify
 - Fase 2 / Sprint 6 · 5 puntos · Depende de: E10-S1, E12-S5
@@ -754,6 +886,18 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un modelo local con ventana de 32k, cuando el prefijo compilado supera el 50%, entonces el perfil se rechaza para esa tarea con motivo `context_too_small`.
   - Dado una corrida local, cuando termina, entonces el ledger muestra `cost_micros = 0` y `weighted_tokens > 0`.
 - Fuera de alcance: persistencia de KV cache.
+
+### E11-S5 · Delegación medida de lecturas masivas
+- Fase 3 / Sprint 8 · 5 puntos · Depende de: E14-S5, E11-S2, E13-S2 · ADR-0034
+- Rust, `crates/gateway`, MCP del sandbox
+- Patrón: Proxy, Strategy
+- Objetivo: gastar menos tokens del modelo principal (y de la ventana de la suscripción) en leer código, solo si se demuestra que no empeora el resultado.
+- Alcance: tool MCP `bulk_read` (archivos → resumen en viñetas con rutas) que llama al gateway con el token de la corrida; el modelo lo elige el router o es local; asiento en el ledger con `run_id`; apagada por defecto; se enciende por rol solo con un resultado favorable de E13-S2; opcionalmente, palanca del `QuotaGate` por encima del umbral de aviso.
+- Criterios de aceptación:
+  - Dado un `bulk_read`, cuando termina, entonces existe un asiento en el ledger con `run_id` y el modelo usado; sin asiento, la tool falla.
+  - Dado el sandbox, cuando se revisa el egress, entonces `bulk_read` solo sale al gateway (ningún proveedor directo).
+  - Dado el experimento de E13-S2, cuando se evalúa, entonces los tokens ponderados incluyen los del modelo delegado.
+- Fuera de alcance: escribir código con un modelo que el agente no ve (el `code-write` de Spotify, descartado).
 
 ### E11-S4 · Compactación en el loop propio
 - Fase 2 / Sprint 6 · 5 puntos · Depende de: E11-S1
@@ -843,9 +987,9 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 - Operación con `crates/evals`; resultados en `docs/evals/`
 - Patrón: Feature flag
 - Objetivo: decidir con datos qué queda activado por defecto.
-- Alcance: experimentos RTK on/off, Graphify on/off, TTL 5m/1h/auto, router estático vs modelo fijo; un documento por experimento con hipótesis, resultado y decisión; la decisión se aplica en `roles/*.toml` por PR.
+- Alcance: experimentos RTK on/off, Graphify on/off, TTL 5m/1h/auto, router estático vs modelo fijo, guarda de lecturas grandes on/off (E3-S6), delegación de lecturas on/off (E11-S5, con los tokens del modelo delegado) salida concisa on/off (regla en L0, ADR-0035 §3; sin reescribir el input) revisión cruzada on/off (E8-S6, defectos encontrados contra costo) y memoria on/off (E10-S5, ADR-0037); un documento por experimento con hipótesis, resultado y decisión; la decisión se aplica en `roles/*.toml` por PR.
 - Criterios de aceptación:
-  - Dado los cuatro experimentos, cuando terminan, entonces cada uno tiene su documento con tokens ponderados por issue, tasa de éxito y la decisión tomada.
+  - Dado los nueve experimentos, cuando terminan, entonces cada uno tiene su documento con tokens ponderados por issue, tasa de éxito y la decisión tomada.
   - Dado una palanca sin mejora medible, cuando se decide, entonces queda apagada por defecto.
 - Fuera de alcance: —
 

@@ -137,6 +137,7 @@ dependencies = [
  "ak-domain",
  "ak-ledger",
  "ak-store",
+ "prometheus",
  "rustix",
  "serde",
  "serde_json",
@@ -145,6 +146,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "toml",
+ "tracing",
  "uuid",
 ]
 

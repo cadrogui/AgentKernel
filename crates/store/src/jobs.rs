@@ -243,6 +243,20 @@ pub async fn release(
     }
 }
 
+/// No se vuelve a arrendar antes de `at` (backoff tras una falla del proveedor, ADR-0030).
+pub async fn set_not_before(
+    conn: &mut PgConnection,
+    id: JobId,
+    at: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    sqlx::query("UPDATE jobs SET not_before = $2, updated_at = now() WHERE id = $1")
+        .bind(id.as_uuid())
+        .bind(at)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// El job en cola del issue (a lo sumo uno), bloqueado.
 pub async fn lock_queued_for_issue(
     conn: &mut PgConnection,
@@ -279,8 +293,9 @@ pub async fn supersede_queued(
     Ok(Some(waiting.id))
 }
 
-/// Falla no reintentable (E10-S1, p. ej. el contexto no compila): job `failed` e issue
-/// `blocked` con `reason`, por la misma transición que un lease agotado.
+/// Falla no reintentable (E10-S1, p. ej. el contexto no compila) o intentos agotados por el
+/// proveedor (ADR-0030): job `failed` e issue `blocked` con `reason`, por la misma transición
+/// que un lease agotado.
 pub async fn release_unrecoverable(
     conn: &mut PgConnection,
     id: JobId,

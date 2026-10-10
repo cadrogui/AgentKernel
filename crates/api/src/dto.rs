@@ -86,6 +86,7 @@ pub enum BlockReasonDto {
     ApprovalDenied,
     HumanCancel,
     LeaseExhausted,
+    ProviderUnavailable,
     PendingEventsLimit,
     ContextError,
 }
@@ -96,6 +97,7 @@ impl From<BlockReason> for BlockReasonDto {
             BlockReason::ApprovalDenied => Self::ApprovalDenied,
             BlockReason::HumanCancel => Self::HumanCancel,
             BlockReason::LeaseExhausted => Self::LeaseExhausted,
+            BlockReason::ProviderUnavailable => Self::ProviderUnavailable,
             BlockReason::PendingEventsLimit => Self::PendingEventsLimit,
             BlockReason::ContextError => Self::ContextError,
         }
