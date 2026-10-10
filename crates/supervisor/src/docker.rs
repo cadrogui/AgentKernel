@@ -273,10 +273,22 @@ impl DockerLauncher {
         // La salida del agente no queda copiada en el daemon (puede traer secretos).
         push("--log-driver");
         push("none");
+        // Corrida: el contenedor arranca como root solo para el relay (que no expone su stdout
+        // al agente) y la CLI baja a `agent` (QA D3, ADR-0029). Sonda: directamente `agent`.
         push("--user");
-        push("agent");
+        push(if invocation.run_id.is_some() {
+            "root"
+        } else {
+            "agent"
+        });
         push("--cap-drop");
         push("ALL");
+        if invocation.run_id.is_some() {
+            push("--cap-add");
+            push("SETUID");
+            push("--cap-add");
+            push("SETGID");
+        }
         push("--security-opt");
         push("no-new-privileges");
         push("--cpus");
@@ -341,6 +353,13 @@ impl DockerLauncher {
             passed.set(name, value);
         }
         args.push(s.image.clone().into());
+        if invocation.run_id.is_some() {
+            // Corrida: la CLI bajo el relay (canal propio, `rtk gain` al terminar).
+            args.push("perl".into());
+            args.push("-e".into());
+            args.push(crate::rtk::RELAY.into());
+            args.push("--".into());
+        }
         args.push(invocation.program.into());
         args.extend(invocation.args.iter().cloned());
         Ok((args, passed))
@@ -482,7 +501,8 @@ mod tests {
             "--memory 512m --memory-swap 512m",
             "--pids-limit 128",
             "--network none",
-            "--user agent",
+            "--user root",
+            "--cap-add SETUID --cap-add SETGID",
             "--cap-drop ALL",
             "--log-driver none",
             "--pull never",
@@ -495,7 +515,10 @@ mod tests {
         }
         assert!(joined.contains(&format!("--name {}", container_name(run_id))));
         assert!(
-            joined.ends_with("ak-sandbox:dev /usr/local/bin/claude -p"),
+            joined.ends_with(&format!(
+                "ak-sandbox:dev perl -e {} -- /usr/local/bin/claude -p",
+                crate::rtk::RELAY
+            )),
             "{joined}"
         );
         // El valor viaja en el entorno del cliente, junto con el del worker para docker.
@@ -533,6 +556,13 @@ mod tests {
             .unwrap();
         let joined = args_of(&cmd).join(" ");
         assert!(joined.contains("--rm"), "{joined}");
+        assert!(joined.contains("--user agent"), "{joined}");
+        assert!(!joined.contains("--cap-add"), "{joined}");
+        // Las sondas no llevan el relay.
+        assert!(
+            joined.ends_with("ak-sandbox:dev /usr/local/bin/claude --version"),
+            "{joined}"
+        );
         assert!(!joined.contains("--name"), "{joined}");
         assert!(joined.contains("-e HTTPS_PROXY=http://ak-sandbox-egress:3128"));
     }

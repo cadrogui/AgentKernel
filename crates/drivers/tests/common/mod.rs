@@ -40,6 +40,8 @@ pub fn test_allowed_env() -> Vec<String> {
         "FAKE_CLAUDE_SCENARIO",
         "FAKE_CLAUDE_RECORD",
         "FAKE_CLAUDE_AUTH",
+        "FAKE_BASH_COMMAND",
+        "FAKE_HUGE_BYTES",
         "AK_TEST_SECRET",
     ]
     .iter()
@@ -113,6 +115,7 @@ pub fn scenario(name: &str) -> Scenario {
         timeout: Duration::from_secs(30),
         cancel: CancelFlag::new(),
         spool_dir: None,
+        trace_limits: ak_drivers::TraceLimits::default(),
         mounts: Vec::new(),
         on_spawn: None,
         on_turn: None,

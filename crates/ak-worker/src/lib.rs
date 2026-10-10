@@ -39,10 +39,13 @@ use ak_scheduler::{
     SchedulerConfig, SchedulerError, WorkerId,
 };
 use ak_store::issue_events::IssueEventRecord;
+use ak_store::objects::{FsObjectStore, ObjectStore, ObjectStoreError};
 use ak_store::pauses::{self, NewRolePause, RolePauseReason};
 use ak_store::runs::{RecoveryCandidate, SandboxRef};
-use ak_store::{PgPool, StoreError, bus, events, issue_events, issues, jobs, runs};
-use ak_supervisor::{CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerLauncher, Removal};
+use ak_store::{PgPool, StoreError, bus, events, issue_events, issues, jobs, runs, traces};
+use ak_supervisor::{
+    CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerLauncher, Removal, rtk,
+};
 use chrono::{DateTime, TimeDelta, Utc};
 use uuid::Uuid;
 
@@ -185,6 +188,8 @@ impl LedgerSink for WorkerLedgerSink {
 }
 
 const RECOVERY_BATCH: i64 = 100;
+/// Cada cuánto barre la retención de trazas (como mucho).
+const TRACE_PURGE_EVERY: Duration = Duration::from_secs(3600);
 /// Tope de eventos cubiertos que entran a L2 (los más recientes).
 const COVERED_EVENTS_LIMIT: usize = 50;
 /// Lote del relay del outbox y del router por vuelta (E1-S5, E2-S1).
@@ -225,6 +230,8 @@ pub enum WorkerError {
     Objectives(#[from] ak_scheduler::objectives::ObjectiveError),
     #[error("sandbox docker: {0}")]
     Sandbox(#[from] ak_supervisor::DockerError),
+    #[error(transparent)]
+    Traces(#[from] ObjectStoreError),
 }
 
 /// Qué pasó con una corrida tomada por el worker.
@@ -246,6 +253,8 @@ pub struct RunReport {
     /// y lo escribe la recuperación de una vuelta siguiente.
     pub ledger_pending: bool,
     pub lease_lost: bool,
+    /// Clave de la traza en el object store (`runs.trace_ref`); `None` si no se pudo guardar.
+    pub trace_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -298,6 +307,9 @@ pub struct Worker {
     docker: DockerClient,
     /// Solo en modo docker: el reconciliador lista los contenedores con su etiqueta.
     docker_owner: Option<String>,
+    /// Object store de trazas (E3-S5, ADR-0028).
+    traces: Arc<dyn ObjectStore>,
+    last_trace_purge: Option<std::time::Instant>,
     /// Dónde corren las corridas: la medición lo usa para matar el sandbox tras un pánico.
     launcher: Arc<dyn Launcher>,
     #[cfg(feature = "mutation-testing")]
@@ -334,11 +346,15 @@ impl Worker {
                 .unwrap_or_else(|_| config.workspaces_dir.clone())
                 .display()
         );
+        let traces: Arc<dyn ObjectStore> = Arc::new(FsObjectStore::open(&config.traces_dir)?);
         let docker = DockerClient::new(config.docker_bin.clone(), &config.docker_env);
         let (launcher, docker_owner): (Arc<dyn Launcher>, Option<String>) = match &config.sandbox {
             SandboxMode::Host => {
                 tracing::warn!(
                     "AK_SANDBOX=host: la CLI corre con el uid del worker; el aislamiento es solo de HOME y entorno (ADR-0018)"
+                );
+                tracing::warn!(
+                    "AK_SANDBOX=host: sin hook de RTK ni `rtk gain`; la salida de bash llega sin comprimir (invariante 8 solo en docker, ADR-0029)"
                 );
                 (Arc::new(HostLauncher), None)
             }
@@ -443,6 +459,8 @@ impl Worker {
             spool_ref,
             docker,
             docker_owner,
+            traces,
+            last_trace_purge: None,
             launcher,
             config,
             pool,
@@ -515,6 +533,7 @@ impl Worker {
             recovery: self.recover(false).await?,
             ..TickReport::default()
         };
+        self.purge_traces().await;
         report.routed = self.route_pending().await?;
         let reaped = self.scheduler.reap_expired().await?;
         if !reaped.requeued.is_empty() || !reaped.failed.is_empty() {
@@ -672,6 +691,7 @@ impl Worker {
                     Ok(true) => {
                         tracing::warn!(run_id = %c.run_id, "asiento recuperado desde el spool");
                         report.recorded.push(c.run_id);
+                        self.capture_trace(c.tenant_id, c.run_id, &paths).await;
                     }
                     Ok(false) => {}
                     Err(err) => {
@@ -1026,7 +1046,16 @@ impl Worker {
             }
         }
         let (ledger_entries, ledger_pending, spooled) = match ledger {
-            LedgerStatus::Recorded { entries } => (entries, false, true),
+            LedgerStatus::Recorded { entries } => {
+                // Acotado por `bytes_saved` (≤ 1 TiB por corrida) y sin desbordar el contador.
+                if let Some(bytes) = result.usage.rtk.and_then(|g| g.bytes_saved()) {
+                    let counter = &self.scheduler.metrics().rtk_bytes_saved_total;
+                    if counter.get().checked_add(bytes).is_some() {
+                        counter.inc_by(bytes);
+                    }
+                }
+                (entries, false, true)
+            }
             LedgerStatus::Pending { spooled } => (0, true, spooled),
         };
         let mut report = RunReport {
@@ -1040,6 +1069,9 @@ impl Worker {
             ledger_entries,
             ledger_pending,
             lease_lost,
+            trace_ref: self
+                .capture_trace(lease.tenant_id, lease.run_id, &paths)
+                .await,
         };
         if lease_lost {
             tracing::warn!(run_id = %lease.run_id, "lease perdido: corrida abortada, el job queda para el reaper");
@@ -1141,6 +1173,83 @@ impl Worker {
         let mut env = self.config.agent_env.clone();
         env.set("HOME", paths.home.display().to_string());
         env
+    }
+
+    /// Sube `stream.jsonl` del spool (ya redactado y con topes, lo escribe el arnés) al object
+    /// store y guarda la clave en `runs.trace_ref` (E3-S5). Se vuelve a redactar con el entorno
+    /// del agente antes de subir (defensa en profundidad, invariante 5). Un fallo no cambia el
+    /// resultado de la corrida: se registra y la traza queda en el spool.
+    async fn capture_trace(
+        &self,
+        tenant: TenantId,
+        run_id: RunId,
+        paths: &RunPaths,
+    ) -> Option<String> {
+        let stream = paths.stream_file();
+        let bytes = match std::fs::read(&stream) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::warn!(run_id = %run_id, error = %err, "sin traza en el spool");
+                return None;
+            }
+        };
+        let text = self
+            .config
+            .agent_env
+            .redact(&String::from_utf8_lossy(&bytes))
+            .into_bytes();
+        let key = traces::key(
+            tenant,
+            run_id,
+            DateTime::<Utc>::from(std::time::SystemTime::now()),
+        );
+        let store = Arc::clone(&self.traces);
+        let put_key = key.clone();
+        match tokio::task::spawn_blocking(move || store.put(&put_key, &text)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::error!(run_id = %run_id, error = %err, "no se pudo guardar la traza");
+                return None;
+            }
+            Err(err) => {
+                tracing::error!(run_id = %run_id, error = %err, "no se pudo guardar la traza");
+                return None;
+            }
+        }
+        let saved = match self.pool.acquire().await {
+            Ok(mut conn) => traces::set_ref(&mut conn, run_id, &key).await,
+            Err(err) => Err(err.into()),
+        };
+        if let Err(err) = saved {
+            tracing::error!(run_id = %run_id, error = %err, "no se pudo guardar trace_ref");
+            return None;
+        }
+        Some(key.to_string())
+    }
+
+    /// Retención de trazas (`AK_TRACE_RETENTION_DAYS`): como mucho una vez por hora.
+    async fn purge_traces(&mut self) {
+        if self
+            .last_trace_purge
+            .is_some_and(|at| at.elapsed() < TRACE_PURGE_EVERY)
+        {
+            return;
+        }
+        self.last_trace_purge = Some(std::time::Instant::now());
+        let store = Arc::clone(&self.traces);
+        let retention = chrono::Duration::from_std(self.config.trace_retention)
+            .unwrap_or(chrono::Duration::days(30));
+        let now = DateTime::<Utc>::from(std::time::SystemTime::now());
+        match tokio::task::spawn_blocking(move || {
+            traces::purge_expired(store.as_ref(), now, retention)
+        })
+        .await
+        {
+            Ok(Ok(0)) => {}
+            Ok(Ok(purged)) => tracing::info!(purged, "trazas vencidas borradas"),
+            Ok(Err(err)) => tracing::error!(error = %err, "retención de trazas"),
+            Err(err) => tracing::error!(error = %err, "retención de trazas"),
+        }
     }
 
     /// Entradas de L1 y L2 de la corrida y compilación de las tres capas. Un error de contexto
@@ -1280,9 +1389,24 @@ impl Worker {
         let report_file = paths.spool.join("context.json");
         std::fs::write(&report_file, prompt.report_json().to_string())
             .map_err(|e| io(&report_file, e))?;
-        // Sin hooks todavía: RTK (E3-S3) y el PEP llegan después.
+        // Settings explícitos (la CLI corre con `--setting-sources=`): en docker, el hook de
+        // RTK (E3-S3, ADR-0029) desde `input/`, que el contenedor ve de solo lectura en /ak.
+        // En host no hay RTK garantizado: sin hooks (lo avisa el arranque). El PEP, después.
         let settings = paths.input.join("settings.json");
-        std::fs::write(&settings, "{}\n").map_err(|e| io(&settings, e))?;
+        let settings_text = match &self.config.sandbox {
+            SandboxMode::Host => "{}\n".to_owned(),
+            SandboxMode::Docker(_) => {
+                let hook = paths.input.join(rtk::HOOK_FILE);
+                std::fs::write(&hook, rtk::HOOK_SCRIPT).map_err(|e| io(&hook, e))?;
+                std::fs::set_permissions(
+                    &hook,
+                    std::os::unix::fs::PermissionsExt::from_mode(0o644),
+                )
+                .map_err(|e| io(&hook, e))?;
+                rtk::settings_json(&format!("{CONTAINER_INPUT}/{}", rtk::HOOK_FILE))
+            }
+        };
+        std::fs::write(&settings, settings_text).map_err(|e| io(&settings, e))?;
         let (cwd, input, env, mounts) = match &self.config.sandbox {
             SandboxMode::Host => (
                 paths.workdir.clone(),
@@ -1336,6 +1460,7 @@ impl Worker {
             timeout: role.run_timeout.unwrap_or(self.config.default_run_timeout),
             cancel,
             spool_dir: Some(paths.spool.clone()),
+            trace_limits: self.config.trace_limits,
             mounts,
             on_spawn: None,
             on_turn: None,

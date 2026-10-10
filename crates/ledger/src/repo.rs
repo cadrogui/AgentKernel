@@ -25,7 +25,7 @@ pub struct LedgerRepository {
 
 const COLUMNS: &str = "id, tenant_id, run_id, role, profile, provider, model, input_tokens, \
     cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens, weighted_tokens, \
-    cost_micros, unpriced, price_version, recorded_at";
+    cost_micros, unpriced, price_version, rtk_bytes_saved, recorded_at";
 
 impl LedgerRepository {
     pub fn new(pool: PgPool) -> Self {
@@ -76,8 +76,8 @@ async fn insert(conn: &mut PgConnection, entry: &PricedEntry) -> Result<LedgerEn
     let sql = format!(
         "INSERT INTO ledger_entries (tenant_id, run_id, role, profile, provider, model, \
              input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens, \
-             weighted_tokens, cost_micros, unpriced, price_version) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
+             weighted_tokens, cost_micros, unpriced, price_version, rtk_bytes_saved) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) \
              RETURNING {COLUMNS}"
     );
     let row = sqlx::query(&sql)
@@ -101,6 +101,13 @@ async fn insert(conn: &mut PgConnection, entry: &PricedEntry) -> Result<LedgerEn
         )
         .bind(entry.unpriced())
         .bind(entry.price_version().as_str())
+        // Campo opcional: un valor fuera de rango se descarta, nunca impide el asiento
+        // (invariante 3, QA D1).
+        .bind(
+            d.rtk_bytes_saved
+                .and_then(|b| i64::try_from(b).ok())
+                .filter(|b| *b >= 0),
+        )
         .fetch_one(conn)
         .await?;
     from_row(&row)
@@ -234,6 +241,10 @@ fn from_row(row: &PgRow) -> Result<LedgerEntry, LedgerError> {
             .transpose()?,
         unpriced: row.try_get("unpriced")?,
         price_version: row.try_get("price_version")?,
+        rtk_bytes_saved: row
+            .try_get::<Option<i64>, _>("rtk_bytes_saved")?
+            .map(|b| to_u64(b, "rtk_bytes_saved"))
+            .transpose()?,
         recorded_at,
     })
 }

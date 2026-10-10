@@ -10,6 +10,8 @@ use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
+use axum::http::header::CONTENT_TYPE;
+use axum::response::IntoResponse;
 use uuid::Uuid;
 
 use crate::ApiState;
@@ -290,6 +292,59 @@ pub async fn get_run(
         .await?
         .map(|r| Json(r.into()))
         .ok_or_else(|| ApiError::NotFound(format!("la corrida {id}")))
+}
+
+#[utoipa::path(
+    get, path = "/v1/runs/{id}/trace", tag = "runs",
+    description = "Traza completa de la corrida (E3-S5, ADR-0028): el stream-json de la CLI \
+        (turnos, tool calls y salidas), una línea JSON por evento, redactado y con tope de \
+        tamaño (marcadores `ak_truncated` con el tamaño original). 404 si la corrida no existe o \
+        no tiene traza; 410 si la borró la retención; 501 si el server no tiene `AK_TRACES_DIR`.",
+    params(("id" = Uuid, Path, description = "Id de la corrida")),
+    responses(
+        (status = 200, content_type = "application/x-ndjson", body = String),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 410, body = ErrorBody),
+        (status = 501, body = ErrorBody),
+    ),
+    security(("api_key" = ["read"]))
+)]
+pub async fn get_run_trace(
+    CanRead(who): CanRead,
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let id = RunId::from_uuid(uuid(&id, "id")?);
+    let mut conn = state.pool.acquire().await?;
+    let trace_ref = ak_store::traces::get_ref(&mut conn, who.tenant, id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("la corrida {id}")))?
+        .ok_or_else(|| ApiError::NotFound(format!("la traza de la corrida {id}")))?;
+    drop(conn);
+    // La referencia tiene que ser la de esta corrida y este tenant (QA D7).
+    let expected_prefix = format!("traces/{}/", who.tenant.as_uuid());
+    let expected_suffix = format!("/{id}.jsonl");
+    if !trace_ref.starts_with(&expected_prefix) || !trace_ref.ends_with(&expected_suffix) {
+        tracing::error!(run_id = %id, "trace_ref no corresponde a la corrida");
+        return Err(ApiError::NotFound(format!("la traza de la corrida {id}")));
+    }
+    let store = state.traces.clone().ok_or(ApiError::NotImplemented(
+        "almacenamiento de trazas no configurado en el server (AK_TRACES_DIR)",
+    ))?;
+    let key = ak_store::objects::ObjectKey::parse(&trace_ref).map_err(ApiError::internal)?;
+    let bytes = tokio::task::spawn_blocking(move || store.get(&key))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| {
+            ApiError::Gone(format!(
+                "la traza de la corrida {id} venció y la borró la retención"
+            ))
+        })?;
+    Ok(([(CONTENT_TYPE, "application/x-ndjson")], bytes))
 }
 
 #[utoipa::path(

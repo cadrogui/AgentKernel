@@ -35,6 +35,9 @@ pub struct ApiState {
     pub pool: PgPool,
     /// Roles de `AK_ROLES_DIR`, leídos al arrancar.
     pub roles: Arc<[dto::Role]>,
+    /// Object store de trazas (`AK_TRACES_DIR`, E3-S5). `None`: `GET /v1/runs/{id}/trace`
+    /// responde 501.
+    pub traces: Option<Arc<dyn ak_store::objects::ObjectStore>>,
     /// Conexión de operador humano (`AK_OPERATOR_DATABASE_URL`) para definir y cerrar
     /// objetivos (E8-S3, ADR-0026): esas funciones no están concedidas a la aplicación. Sin
     /// ella, esos endpoints responden 503.
@@ -60,6 +63,7 @@ pub struct ApiState {
         threads::bind_thread,
         handlers::list_runs,
         handlers::get_run,
+        handlers::get_run_trace,
         handlers::list_ledger,
         handlers::list_events,
         handlers::get_event,
@@ -126,6 +130,7 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/runs", get(handlers::list_runs))
         .route("/runs/{id}", get(handlers::get_run))
+        .route("/runs/{id}/trace", get(handlers::get_run_trace))
         .route("/ledger", get(handlers::list_ledger))
         .route("/events", get(handlers::list_events))
         .route("/events/{id}", get(handlers::get_event))

@@ -77,6 +77,35 @@ pub struct TurnUsage {
     pub counts: TokenCounts,
 }
 
+/// Ahorro de RTK en la corrida (`rtk gain` dentro del sandbox al terminar, E3-S3, ADR-0029).
+/// RTK no guarda bytes: estima tokens como `ceil(caracteres / 4)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RtkGain {
+    pub commands: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub saved_tokens: u64,
+}
+
+/// Techo de `rtk_bytes_saved` por corrida (1 TiB). El valor sale de un archivo que el agente
+/// puede escribir: uno mayor es absurdo y se descarta (QA D1, invariante 3).
+pub const MAX_RTK_BYTES_SAVED: u64 = 1 << 40;
+
+impl RtkGain {
+    /// Bytes de salida de bash que no llegaron al modelo, aproximados desde la estimación de
+    /// tokens de RTK (× 4). Es lo que va a `ledger_entries.rtk_bytes_saved` y a la métrica.
+    /// `None` si es incoherente (ahorro mayor que la entrada) o pasa [`MAX_RTK_BYTES_SAVED`]:
+    /// una métrica nunca puede impedir el asiento.
+    pub fn bytes_saved(&self) -> Option<u64> {
+        if self.saved_tokens > self.input_tokens {
+            return None;
+        }
+        self.saved_tokens
+            .checked_mul(4)
+            .filter(|b| *b <= MAX_RTK_BYTES_SAVED)
+    }
+}
+
 /// Uso de una corrida: por turno, y lo que informó el arnés al cerrar.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RunUsage {
@@ -86,6 +115,8 @@ pub struct RunUsage {
     /// Totales por modelo según el arnés, incluidas llamadas auxiliares y subagentes
     /// (`result.modelUsage` en la CLI). Sin separación de TTL.
     pub reported_by_model: BTreeMap<String, TokenCounts>,
+    /// `None` si el sandbox no informó RTK (modo host, corrida cortada o RTK ausente).
+    pub rtk: Option<RtkGain>,
 }
 
 impl RunUsage {
@@ -127,6 +158,7 @@ impl RunUsage {
                 .into_iter()
                 .map(|(m, c)| (env.redact(&m), c))
                 .collect(),
+            rtk: self.rtk,
         }
     }
 
@@ -178,6 +210,7 @@ pub fn ledger_drafts(ctx: &LedgerContext, usage: &RunUsage) -> Vec<EntryDraft> {
         provider: ctx.provider.clone(),
         model: model.to_owned(),
         usage: u,
+        rtk_bytes_saved: None,
     };
     let canonical = |c: &TokenCounts, cache_write_tokens: u64, ttl: CacheTtl| Usage {
         input_tokens: c.input,
@@ -207,6 +240,11 @@ pub fn ledger_drafts(ctx: &LedgerContext, usage: &RunUsage) -> Vec<EntryDraft> {
             &ctx.default_model,
             canonical(&zero, 0, CacheTtl::None),
         ));
+    }
+    // El ahorro es de la corrida, no de un modelo: va en el primer asiento (sumar la columna
+    // por corrida da el total sin contarlo dos veces).
+    if let Some(first) = drafts.first_mut() {
+        first.rtk_bytes_saved = usage.rtk.and_then(|g| g.bytes_saved());
     }
     drafts
 }
@@ -276,7 +314,61 @@ mod tests {
             }],
             reported_main_loop: None,
             reported_by_model: by_model,
+            rtk: None,
         };
         assert_eq!(usage.billable_by_model()["m"], counts(15, 100, 0, 5, 9));
+    }
+
+    #[test]
+    fn rtk_savings_go_only_in_the_first_entry() {
+        let usage = RunUsage {
+            turns: vec![TurnUsage {
+                message_id: "a".into(),
+                model: "m".into(),
+                counts: counts(10, 100, 200, 5, 7),
+            }],
+            rtk: Some(RtkGain {
+                commands: 2,
+                input_tokens: 4092,
+                output_tokens: 1519,
+                saved_tokens: 2573,
+            }),
+            ..Default::default()
+        };
+        let drafts = ledger_drafts(&ctx(), &usage);
+        assert_eq!(drafts.len(), 2);
+        assert_eq!(drafts[0].rtk_bytes_saved, Some(2573 * 4));
+        assert_eq!(drafts[1].rtk_bytes_saved, None);
+        assert_eq!(
+            ledger_drafts(&ctx(), &RunUsage::default())[0].rtk_bytes_saved,
+            None
+        );
+    }
+
+    #[test]
+    fn absurd_rtk_savings_are_dropped_not_recorded() {
+        let gain = |input: u64, saved: u64| RtkGain {
+            commands: 1,
+            input_tokens: input,
+            output_tokens: 0,
+            saved_tokens: saved,
+        };
+        for g in [
+            gain(u64::MAX, u64::MAX),
+            gain(u64::MAX, 1_000_000_000_000_000_000),
+            gain(10, 11),
+            gain(MAX_RTK_BYTES_SAVED, MAX_RTK_BYTES_SAVED / 4 + 1),
+        ] {
+            assert_eq!(g.bytes_saved(), None, "{g:?}");
+            let usage = RunUsage {
+                rtk: Some(g),
+                ..Default::default()
+            };
+            assert_eq!(ledger_drafts(&ctx(), &usage)[0].rtk_bytes_saved, None);
+        }
+        assert_eq!(
+            gain(MAX_RTK_BYTES_SAVED, MAX_RTK_BYTES_SAVED / 4).bytes_saved(),
+            Some(MAX_RTK_BYTES_SAVED)
+        );
     }
 }
