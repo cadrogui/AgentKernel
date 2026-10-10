@@ -210,6 +210,44 @@ async fn bash_goes_through_rtk_and_its_savings_reach_the_ledger(pool: PgPool) {
     assert_eq!(metric, u64::try_from(saved.unwrap()).unwrap());
 }
 
+/// QA D3: una herramienta del agente intenta escribir líneas de uso en el stdout de cualquier
+/// proceso (`/proc/1/fd/1`, la CLI...). Ninguna se abre: el stdout real es de root y la CLI
+/// escribe por un socket. El asiento y la traza quedan con el uso real.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn the_agent_cannot_inject_lines_into_the_stream(pool: PgPool) {
+    let (s, config) = docker_config("inject", "256m");
+    new_issue(&pool, "Inyección", None, 3).await;
+    let mut w = worker(&pool, config.clone()).await;
+    let report = w.tick().await.unwrap().runs[0].clone();
+    assert_eq!(report.outcome, "completed", "{report:?}");
+    let record = std::fs::read_to_string(
+        s.workspaces
+            .path()
+            .join(report.run_id.to_string())
+            .join(".record/inject"),
+    )
+    .unwrap();
+    assert!(record.contains("negado /proc/1/fd/1"), "{record}");
+    assert!(!record.contains("abierto"), "{record}");
+    assert!(record.contains("CapEff:\t0000000000000000"), "{record}");
+    assert!(record.contains("10001"), "{record}");
+    let input: i64 = sqlx::query_scalar(
+        "SELECT sum(input_tokens)::bigint FROM ledger_entries WHERE run_id = $1",
+    )
+    .bind(report.run_id.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(input < 999_999, "uso inyectado en el ledger: {input}");
+    let store = ak_store::objects::FsObjectStore::open(&config.traces_dir).unwrap();
+    let key = ak_store::objects::ObjectKey::parse(report.trace_ref.as_deref().unwrap()).unwrap();
+    let trace = ak_store::objects::ObjectStore::get(&store, &key)
+        .unwrap()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&trace).contains("msg_forjado"));
+}
+
 /// E3-S3: con bash 5 y el grep de la imagen, el hook rechaza `HOME=` y `RTK_*` en el comando.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 #[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]

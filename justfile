@@ -13,6 +13,10 @@ export AK_APP_DATABASE_URL := env_var_or_default("AK_APP_DATABASE_URL", "postgre
 # todas las recetas: ak-server y ak-worker nunca deben recibirlo (y abortan si lo ven).
 admin_url := env_var_or_default("AK_ADMIN_DATABASE_URL", "postgres://agentkernel_admin:agentkernel_admin@127.0.0.1:5433/agentkernel")
 
+# Imagen de TEST del sandbox (claude FALSO). Por worktree, para que agentes en paralelo no se
+# pisen la imagen (QA D8); los tests la leen de AK_SANDBOX_TEST_IMAGE.
+export AK_SANDBOX_TEST_IMAGE := env_var_or_default("AK_SANDBOX_TEST_IMAGE", "ak-sandbox-test:" + replace_regex(lowercase(file_name(justfile_directory())), "[^a-z0-9_.-]", "-"))
+
 default:
     @just --list
 
@@ -82,7 +86,7 @@ _demo sandbox:
     # test y sin red) y el escenario va por AK_AGENT_ENV.
     # En docker, el falso corre un bash por el hook de RTK de --settings (E3-S3).
     if [[ "{{sandbox}}" == docker ]]; then
-        export AK_SANDBOX=docker AK_SANDBOX_IMAGE=ak-sandbox-test:dev AK_SANDBOX_NETWORK=none
+        export AK_SANDBOX=docker AK_SANDBOX_IMAGE="$AK_SANDBOX_TEST_IMAGE" AK_SANDBOX_NETWORK=none
         export AK_CLAUDE_BIN=/opt/fake-claude/fake-claude
         scenario=rtk_bash
     else
@@ -101,12 +105,18 @@ _demo sandbox:
     AK_API_URL="$api_url" AK_API_KEY="$key" "$bin/akctl" status
     # Traza y ahorro de RTK de la última corrida, por la API (E3-S5, E3-S3).
     auth="Authorization: Bearer $key"
-    run="$(curl -fsS -H "$auth" "$api_url/v1/runs?limit=1" \
-        | python3 -c 'import json, sys; print(json.load(sys.stdin)["items"][0]["id"])')"
+    read -r run issue < <(curl -fsS -H "$auth" "$api_url/v1/runs?limit=1" \
+        | python3 -c 'import json, sys; r = json.load(sys.stdin)["items"][0]; print(r["id"], r["issue_id"])')
+    state="$(curl -fsS -H "$auth" "$api_url/v1/issues/$issue" \
+        | python3 -c 'import json, sys; print(json.load(sys.stdin)["state"])')"
     lines="$(curl -fsS -H "$auth" "$api_url/v1/runs/$run/trace" | wc -l | tr -d ' ')"
     saved="$(curl -fsS -H "$auth" "$api_url/v1/ledger?run_id=$run" \
         | python3 -c 'import json, sys; print(sum(e["rtk_bytes_saved"] or 0 for e in json.load(sys.stdin)["items"]))')"
     echo "traza de la corrida $run: $lines líneas (GET /v1/runs/$run/trace); RTK ahorró ~$saved bytes"
+    if [[ "$state" != done ]]; then
+        echo "just demo: el issue $issue quedó en '$state', no en 'done'" >&2
+        exit 1
+    fi
 
 # Levanta el Postgres 16 de desarrollo, espera a que esté sano y crea el usuario de la aplicación
 db-up:
@@ -120,11 +130,15 @@ db-down:
 # Compila y corre todos los tests del workspace (los de integración usan el Postgres de db-up)
 test: db-up
     @AK_ADMIN_DATABASE_URL="{{admin_url}}" cargo test --workspace --all-targets
+    # E4-S3 (ADR-0030): `compile_fail` de la medición obligatoria y prueba de mutación del e2e
+    cargo test --doc -p ak-drivers
+    cargo test -p ak-worker --features mutation-testing --test mutation
 
 # clippy con -D warnings y formato verificado
 lint:
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy -p ak-worker --features mutation-testing --all-targets -- -D warnings
 
 # Invariante 1: sin LLM en el plano de control
 lint-arch:
@@ -162,7 +176,7 @@ sandbox-verify:
 # Imagen de TEST del sandbox: ak-sandbox:dev + el `claude` FALSO en /opt/fake-claude (E3-S1)
 sandbox-test-image:
     docker image inspect ak-sandbox:dev >/dev/null 2>&1 || scripts/sandbox-build.sh ak-sandbox:dev
-    docker build -q -f infra/sandbox/test.Dockerfile -t ak-sandbox-test:dev crates/drivers/tests/fixtures
+    docker build -q -f infra/sandbox/test.Dockerfile -t "$AK_SANDBOX_TEST_IMAGE" crates/drivers/tests/fixtures
 
 # Imagen del proxy de egress con lista blanca (infra/egress, ADR-0019)
 egress-build:

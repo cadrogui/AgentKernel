@@ -51,3 +51,5 @@ La app es el router: con `consume_event('router', evento, '{"decision":"ignore"}
 **Deuda con dueño (próxima tanda):**
 - `consume_event` deja un evento de auditoría `bus.consumed` con la decisión;
 - un reconciliador periódico re-enruta en seco una muestra de lo consumido con el router determinista y alerta si la decisión no coincide.
+
+**Pagada en ADR-0031 (2026-10-07):** `consume_event` escribe `bus.consumed` (sin outbox: es la única excepción a "todo evento nace con su outbox") y `ak-server` corre el reconciliador (`router.decision_mismatch`, `router_reconcile_mismatches_total`). El consumo falso por SQL como la app queda detectado (`crates/rules/tests/reconcile.rs`). La variante de la fila `annotate` previa sigue como riesgo aceptado.

@@ -6,7 +6,8 @@
 //!   marcador `ak_truncated` con el comienzo de la línea y su tamaño original;
 //! - total (`max_total_bytes`): al pasarlo se dejan de escribir las líneas sin uso (salidas
 //!   de herramientas, etc.); las que llevan uso (`assistant`, `result`, `system`,
-//!   `rate_limit_event`) se siguen escribiendo porque la recuperación reconstruye el asiento
+//!   `rate_limit_event`) se siguen escribiendo, hasta una reserva propia (un octavo del
+//!   total, al menos el tope por línea), porque la recuperación reconstruye el asiento
 //!   desde acá. Al cerrar, un marcador final anota lo omitido y el tamaño original.
 //!
 //! Todas las líneas que se escriben son JSON válido.
@@ -85,8 +86,12 @@ impl<W: Write> TraceWriter<W> {
         } else {
             text
         };
-        let over_total = self.written + text.len() as u64 + 1 > self.limits.max_total_bytes;
-        if over_total && !carries_usage(&text) {
+        let next = self.written + text.len() as u64 + 1;
+        let over_total = next > self.limits.max_total_bytes;
+        // Las líneas con uso también tienen tope (QA D3): reserva sobre el total.
+        let reserve = (self.limits.max_total_bytes / 8).max(self.limits.max_line_bytes as u64);
+        let over_reserve = next > self.limits.max_total_bytes.saturating_add(reserve);
+        if over_reserve || (over_total && !carries_usage(&text)) {
             self.omitted_lines += 1;
             self.omitted_bytes += original_len + 1;
             return;
@@ -223,6 +228,26 @@ mod tests {
             out[2]["original_bytes"],
             (tool.len() * 2 + usage.len() + 3) as u64
         );
+    }
+
+    #[test]
+    fn usage_lines_have_their_own_cap() {
+        let mut buf = Vec::new();
+        let limits = TraceLimits {
+            max_line_bytes: 4096,
+            max_total_bytes: 200,
+        };
+        let mut w = TraceWriter::new(&mut buf, SandboxEnv::new(), limits);
+        let usage = r#"{"type":"assistant","message":{"id":"m","usage":{"input_tokens":1}}}"#;
+        for _ in 0..1000 {
+            w.line(usage.as_bytes());
+        }
+        w.finish();
+        let out = lines(&buf);
+        assert!(buf.len() < 200 + 4096 + 1024, "{}", buf.len());
+        let last = out.last().unwrap();
+        assert_eq!(last["type"], TRUNCATED_TYPE);
+        assert!(last["omitted_lines"].as_u64().unwrap() > 900);
     }
 
     #[test]

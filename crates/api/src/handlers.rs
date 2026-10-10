@@ -3,9 +3,9 @@
 
 use ak_domain::{CorrelationId, EventId, IssueId, RunId};
 use ak_ledger::LedgerRepository;
-use ak_store::StoreError;
 use ak_store::issues::{self, IssueRequest};
 use ak_store::reports::{self, IssueFilter};
+use ak_store::{StoreError, hooks};
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Extension, Path, Query, State};
@@ -17,9 +17,9 @@ use uuid::Uuid;
 use crate::ApiState;
 use crate::auth::{CanApprove, CanOperate, CanRead};
 use crate::dto::{
-    ApprovalDecision, CreateIssue, Event, EventFilterParams, EventPage, Issue, IssueFilterParams,
-    IssuePage, LedgerEntryDto, LedgerFilterParams, LedgerPage, PageParams, Role, RoleList, Run,
-    RunFilterParams, RunPage, Stats, StatsParams,
+    ApprovalDecision, CreateIssue, DeadLetter, DeadLetterPage, Event, EventFilterParams, EventPage,
+    Issue, IssueFilterParams, IssuePage, LedgerEntryDto, LedgerFilterParams, LedgerPage,
+    PageParams, Role, RoleList, Run, RunFilterParams, RunPage, Stats, StatsParams,
 };
 use crate::error::{ApiError, ErrorBody};
 use crate::pagination;
@@ -324,6 +324,13 @@ pub async fn get_run_trace(
         .ok_or_else(|| ApiError::NotFound(format!("la corrida {id}")))?
         .ok_or_else(|| ApiError::NotFound(format!("la traza de la corrida {id}")))?;
     drop(conn);
+    // La referencia tiene que ser la de esta corrida y este tenant (QA D7).
+    let expected_prefix = format!("traces/{}/", who.tenant.as_uuid());
+    let expected_suffix = format!("/{id}.jsonl");
+    if !trace_ref.starts_with(&expected_prefix) || !trace_ref.ends_with(&expected_suffix) {
+        tracing::error!(run_id = %id, "trace_ref no corresponde a la corrida");
+        return Err(ApiError::NotFound(format!("la traza de la corrida {id}")));
+    }
     let store = state.traces.clone().ok_or(ApiError::NotImplemented(
         "almacenamiento de trazas no configurado en el server (AK_TRACES_DIR)",
     ))?;
@@ -378,6 +385,33 @@ pub async fn list_ledger(
         next_cursor: result
             .next
             .map(|(at, id)| pagination::encode_keyset(ak_store::reports::Keyset { at, id })),
+    }))
+}
+
+#[utoipa::path(
+    get, path = "/v1/hooks/dead-letters", tag = "hooks",
+    params(PageParams),
+    responses(
+        (status = 200, body = DeadLetterPage, description = "De la más reciente a la más vieja"),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+    ),
+    security(("api_key" = ["read"]))
+)]
+pub async fn list_dead_letters(
+    CanRead(who): CanRead,
+    State(state): State<ApiState>,
+    page: Result<Query<PageParams>, QueryRejection>,
+) -> Result<Json<DeadLetterPage>, ApiError> {
+    let page = query(page)?;
+    let limit = pagination::limit(&page)?;
+    let after = pagination::decode_keyset(&page)?;
+    let mut conn = state.pool.acquire().await?;
+    let result = hooks::dead_letters(&mut conn, who.tenant, after, limit).await?;
+    Ok(Json(DeadLetterPage {
+        items: result.items.into_iter().map(DeadLetter::from).collect(),
+        next_cursor: result.next.map(pagination::encode_keyset),
     }))
 }
 

@@ -156,6 +156,8 @@ pub(crate) struct StreamParser {
     api_error: Option<ApiErrorSignal>,
     corrupt: Option<(usize, String)>,
     rtk: Option<RtkGain>,
+    /// Turno del loop principal que todavía puede recibir eventos (índice en `turns`).
+    open_turn: Option<usize>,
     /// Entorno con el que se redacta la línea corrupta antes de recortarla: recortar
     /// primero podría partir un secreto y dejar un fragmento que ya no coincide.
     redactor: SandboxEnv,
@@ -178,16 +180,23 @@ impl StreamParser {
 
     /// Procesa una línea de stdout (numerada desde 1). Una línea inválida marca la corrida
     /// como corrupta pero no detiene el parseo: el uso posterior también se cuenta.
-    pub fn feed(&mut self, line_no: usize, line: &str) {
+    ///
+    /// Devuelve el turno del loop principal que cerró con esta línea, si alguno: lo cierra el
+    /// `tool_result` siguiente (`user`), el `result` o un mensaje con otro id (ADR-0030).
+    pub fn feed(&mut self, line_no: usize, line: &str) -> Option<TurnUsage> {
         let line = line.trim();
         if line.is_empty() {
-            return;
+            return None;
         }
         let value: Value = match serde_json::from_str(line) {
             Ok(v) => v,
-            Err(_) => return self.mark_corrupt(line_no, line),
+            Err(_) => {
+                self.mark_corrupt(line_no, line);
+                return None;
+            }
         };
         let kind = value.get("type").and_then(Value::as_str).map(str::to_owned);
+        let before = self.open_turn;
         let ok = match kind.as_deref() {
             Some("assistant") => self.on_assistant(value),
             Some("result") => self.on_result(value),
@@ -203,6 +212,13 @@ impl StreamParser {
         };
         if !ok {
             self.mark_corrupt(line_no, line);
+        }
+        if matches!(kind.as_deref(), Some("user" | "result")) {
+            self.open_turn = None;
+        }
+        match before {
+            Some(i) if self.open_turn != Some(i) => self.turns.get(i).cloned(),
+            _ => None,
         }
     }
 
@@ -281,6 +297,7 @@ impl StreamParser {
                 self.turns[i].counts = prev.max_each(&counts);
             }
             None => {
+                self.open_turn = Some(self.turns.len());
                 self.by_message
                     .insert(ev.message.id.clone(), self.turns.len());
                 self.turns.push(TurnUsage {
@@ -524,6 +541,13 @@ mod tests {
             })
         );
         assert_eq!(parse(&[success, broken]).usage.rtk, None);
+        // QA D1: valores absurdos no rompen nada; `1e18` no es entero y se ignora.
+        let float = r#"{"type":"ak_rtk_gain","raw":"{\"summary\":{\"total_commands\":1,\"total_input\":1e18,\"total_output\":0,\"total_saved\":1e18}}"}"#;
+        assert_eq!(parse(&[success, float]).usage.rtk, None);
+        let max = r#"{"type":"ak_rtk_gain","raw":"{\"summary\":{\"total_commands\":1,\"total_input\":18446744073709551615,\"total_output\":0,\"total_saved\":18446744073709551615}}"}"#;
+        let parsed = parse(&[success, max]);
+        assert_eq!(parsed.outcome, RunOutcome::Completed);
+        assert_eq!(parsed.usage.rtk.and_then(|g| g.bytes_saved()), None);
     }
 
     #[test]
@@ -592,5 +616,41 @@ mod tests {
         ]);
         let t = parsed.usage.turn_total();
         assert_eq!((t.cache_write_5m, t.cache_write_1h), (10, 20));
+    }
+
+    #[test]
+    fn a_turn_closes_with_the_next_tool_result_message_or_result() {
+        let mut p = StreamParser::default();
+        let a = |id: &str, out: u64| {
+            format!(
+                r#"{{"type":"assistant","message":{{"id":"{id}","model":"x","content":[],"usage":{{"input_tokens":5,"output_tokens":{out}}}}}}}"#
+            )
+        };
+        let closed = |t: Option<TurnUsage>| t.map(|t| (t.message_id, t.counts.output));
+        assert_eq!(closed(p.feed(1, &a("m1", 3))), None);
+        assert_eq!(closed(p.feed(2, &a("m1", 9))), None);
+        assert_eq!(
+            closed(p.feed(
+                3,
+                r#"{"type":"user","message":{"role":"user","content":[]}}"#
+            )),
+            Some(("m1".into(), 9))
+        );
+        assert_eq!(closed(p.feed(4, &a("m2", 4))), None);
+        assert_eq!(closed(p.feed(5, &a("m3", 1))), Some(("m2".into(), 4)));
+        assert_eq!(
+            closed(p.feed(
+                6,
+                r#"{"type":"result","subtype":"success","is_error":false}"#
+            )),
+            Some(("m3".into(), 1))
+        );
+        assert_eq!(
+            closed(p.feed(
+                7,
+                r#"{"type":"user","message":{"role":"user","content":[]}}"#
+            )),
+            None
+        );
     }
 }

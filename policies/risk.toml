@@ -1,0 +1,101 @@
+# ============================================================================
+# BORRADOR · PENDIENTE DE REVISIÓN HUMANA (invariante 7, CODEOWNERS)
+# Lo propuso el agente de E6-S1. Hasta que un humano lo revise en un PR, nada
+# del plano de control debe depender de estas listas para autorizar acciones.
+# ============================================================================
+#
+# Clasificador de riesgo (E6-S1, ARCHITECTURE §10.1, crate `ak-policy`).
+# Las reglas por programa (git, kubectl, aws, gcloud, az, terraform, helm, SQL)
+# viven en código; acá van las listas de datos que cambian con la
+# infraestructura. Desconocido → R2, nunca R0.
+
+[terraform]
+# Tipos cuyo borrado o reemplazo (delete, o delete + create) destruye datos: R3
+# `data_destruction`. Un recurso sin estado reemplazado (p. ej. aws_instance)
+# es R2.
+stateful_resources = [
+    # AWS
+    "aws_db_instance",
+    "aws_rds_cluster",
+    "aws_rds_cluster_instance",
+    "aws_s3_bucket",
+    "aws_dynamodb_table",
+    "aws_ebs_volume",
+    "aws_ebs_snapshot",
+    "aws_efs_file_system",
+    "aws_elasticache_cluster",
+    "aws_elasticache_replication_group",
+    "aws_redshift_cluster",
+    "aws_docdb_cluster",
+    "aws_neptune_cluster",
+    "aws_opensearch_domain",
+    "aws_elasticsearch_domain",
+    "aws_kinesis_stream",
+    "aws_ecr_repository",
+    "aws_cloudwatch_log_group",
+    "aws_backup_vault",
+    "aws_fsx_lustre_file_system",
+    "aws_memorydb_cluster",
+    # GCP
+    "google_sql_database_instance",
+    "google_sql_database",
+    "google_storage_bucket",
+    "google_compute_disk",
+    "google_compute_snapshot",
+    "google_bigquery_dataset",
+    "google_bigquery_table",
+    "google_spanner_instance",
+    "google_spanner_database",
+    "google_bigtable_instance",
+    "google_bigtable_table",
+    "google_filestore_instance",
+    "google_redis_instance",
+    "google_firestore_database",
+    "google_alloydb_cluster",
+    # Azure
+    "azurerm_storage_account",
+    "azurerm_storage_container",
+    "azurerm_mssql_server",
+    "azurerm_mssql_database",
+    "azurerm_postgresql_flexible_server",
+    "azurerm_mysql_flexible_server",
+    "azurerm_cosmosdb_account",
+    "azurerm_managed_disk",
+    "azurerm_snapshot",
+    "azurerm_redis_cache",
+    "azurerm_recovery_services_vault",
+    # Kubernetes
+    "kubernetes_persistent_volume_claim",
+    "kubernetes_persistent_volume",
+    "kubernetes_namespace",
+]
+
+# Crear, cambiar o borrar cualquiera de estos tipos es R3 `iam`.
+iam_prefixes = [
+    "aws_iam_",
+    "aws_organizations_",
+    "aws_ssoadmin_",
+    "aws_identitystore_",
+    "google_project_iam_",
+    "google_organization_iam_",
+    "google_folder_iam_",
+    "google_service_account",
+    "google_storage_bucket_iam_",
+    "azurerm_role_assignment",
+    "azurerm_role_definition",
+    "azuread_",
+    "kubernetes_cluster_role",
+    "kubernetes_role",
+    "kubernetes_service_account",
+]
+
+# Crear, cambiar o borrar cualquiera de estos tipos es R3 `secrets`.
+secret_prefixes = [
+    "aws_secretsmanager_",
+    "aws_kms_",
+    "aws_ssm_parameter",
+    "google_secret_manager_",
+    "google_kms_",
+    "azurerm_key_vault",
+    "kubernetes_secret",
+]

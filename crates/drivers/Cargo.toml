@@ -8,14 +8,21 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# Solo tests (ADR-0030): permite sacar la medición de la pila para la prueba de mutación.
+# Un build release con la feature no compila.
+mutation-testing = []
+
 [dependencies]
 ak-domain = { workspace = true }
 ak-ledger = { workspace = true }
+prometheus = { workspace = true }
 rustix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 ak-store = { workspace = true }

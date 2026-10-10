@@ -9,7 +9,7 @@ use ak_domain::{
 };
 use ak_store::bus::Consumer;
 use ak_store::events::StoredEvent;
-use ak_store::issue_events::{self, Action, Attach, Attached};
+use ak_store::issue_events::{self, Action, Attach, Attached, Severity};
 use ak_store::issues::{self, IssueRecord, NewIssue};
 use ak_store::{PgConnection, StoreError, events};
 use chrono::{DateTime, Utc};
@@ -75,7 +75,7 @@ pub async fn apply(
     let event = &stored.event;
     let decision = router.route(event, stored.seq);
     let name = decision.name();
-    let outcome = match decision {
+    let mut outcome = match decision {
         Decision::CreateIssue {
             rule,
             draft,
@@ -86,7 +86,7 @@ pub async fn apply(
             // (`issues::request`): el router no lo duplica ni le agrega trabajo.
             if let Some(issue) = issues::find_by_origin_event(conn, event.id).await? {
                 return Ok(json!({"decision": name, "rule": rule, "issue_id": issue.id,
-                    "already_created": true}));
+                    "already_created": true, "table": router.table_hash()}));
             }
             let mut existing = match &draft.fingerprint {
                 Some(fp) => issues::find_active_by_fingerprint(conn, event.tenant_id, fp).await?,
@@ -125,6 +125,7 @@ pub async fn apply(
                         draft.fingerprint.as_deref(),
                         coalesce_key.as_deref(),
                         summary,
+                        (draft.severity, draft.human_mention),
                     )
                     .await?;
                     json!({"decision": name, "rule": rule, "issue_id": issue.id,
@@ -143,6 +144,7 @@ pub async fn apply(
                         draft.fingerprint.as_deref(),
                         coalesce_key.as_deref(),
                         summary,
+                        (draft.severity, draft.human_mention),
                     )
                     .await?;
                     json!({"decision": name, "rule": rule, "issue_id": issue.id,
@@ -157,6 +159,8 @@ pub async fn apply(
             class,
             coalesce_key,
             summary,
+            severity,
+            human_mention,
         } => match issues::find_active_by_fingerprint(conn, event.tenant_id, &fingerprint).await? {
             Some(issue) => {
                 let attached = attach(
@@ -170,6 +174,7 @@ pub async fn apply(
                     Some(&fingerprint),
                     coalesce_key.as_deref(),
                     summary,
+                    (severity, human_mention),
                 )
                 .await?;
                 json!({"decision": name, "rule": rule, "issue_id": issue.id, "role": role,
@@ -205,6 +210,7 @@ pub async fn apply(
                         fingerprint.as_deref(),
                         None,
                         summary,
+                        (Severity::Normal, false),
                     )
                     .await?;
                     Some(issue.id)
@@ -237,6 +243,9 @@ pub async fn apply(
             json!({"decision": name})
         }
     };
+    if let Some(fields) = outcome.as_object_mut() {
+        fields.insert("table".into(), json!(router.table_hash()));
+    }
     Ok(outcome)
 }
 
@@ -252,6 +261,7 @@ async fn attach(
     fingerprint: Option<&str>,
     coalesce_key: Option<&str>,
     summary: Value,
+    (severity, human_mention): (Severity, bool),
 ) -> Result<Attached, RulesError> {
     let key = match (coalesce_key, fingerprint) {
         (Some(key), _) => key.to_owned(),
@@ -272,6 +282,8 @@ async fn attach(
             coalesce_key: Some(key),
             window_secs,
             summary,
+            severity,
+            human_mention,
         },
     )
     .await?)

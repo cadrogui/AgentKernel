@@ -1,15 +1,22 @@
 #![forbid(unsafe_code)]
 //! Plano de ejecución: puerto de ejecución y Bridge arnés × proveedor (E4-S1, ADR-0006),
-//! arnés Claude Code CLI (E4-S2) y proveedor "suscripción" (E4-S5).
+//! arnés Claude Code CLI (E4-S2), decoradores del puerto (E4-S3, ADR-0030) y proveedor
+//! "suscripción" (E4-S5).
 //!
-//! Toda corrida devuelve un [`RunResult`] con su uso, aunque falle, y [`ledger_drafts`] lo
-//! convierte en asientos (invariante 3). Las credenciales viajan solo en [`SandboxEnv`],
+//! Toda corrida devuelve un [`RunResult`] con su uso, aunque falle. Fuera de los tests, se
+//! corre a través de [`ExecutionStack`], cuyo [`MeteringDecorator`] lo convierte en asientos
+//! con [`ledger_drafts`] y los entrega a un [`LedgerSink`] (invariante 3). Las credenciales viajan solo en [`SandboxEnv`],
 //! nunca en argumentos, prompts ni logs (invariante 5).
+
+#[cfg(all(feature = "mutation-testing", not(debug_assertions)))]
+compile_error!("la feature `mutation-testing` saca la medición de la pila: solo para tests");
 
 mod capabilities;
 mod claude_cli;
+mod decorators;
 mod env;
 mod factory;
+mod handoff;
 mod kinds;
 mod launcher;
 mod port;
@@ -19,8 +26,16 @@ mod usage;
 
 pub use capabilities::{CacheBreakpoints, Capabilities, PromptLayer};
 pub use claude_cli::{ClaudeCodeCli, usage_from_stream};
+pub use decorators::{
+    BudgetGate, BudgetGuardDecorator, BudgetScope, ExecutionStack, Layers, LedgerSink,
+    LedgerStatus, MeteredRun, MeteringDecorator, RedactionDecorator, RetryDecorator, StackDeps,
+    TelemetryDecorator, Unlimited,
+};
 pub use env::SandboxEnv;
-pub use factory::{FactoryConfig, FactoryError, Profile, ProfileFactory, ProfileSpec, Role};
+pub use factory::{
+    FactoryConfig, FactoryError, Profile, ProfileFactory, ProfileSpec, Role, RoleBreaker,
+};
+pub use handoff::{Handoff, RetryPlan};
 pub use kinds::{HarnessKind, ProviderKind};
 pub use launcher::{
     HostLauncher, Invocation, Launcher, Mount, SandboxExit, SandboxHandle, kill_group,

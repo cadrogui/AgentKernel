@@ -101,6 +101,27 @@ async fn rtk_bytes_saved_round_trips_in_the_first_entry(pool: PgPool) {
     assert_eq!(total, Some(10_292));
 }
 
+/// QA D1: un `rtk_bytes_saved` fuera de rango (u64::MAX) nunca impide el asiento.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn an_out_of_range_optional_field_never_blocks_the_entry(pool: PgPool) {
+    let repo = LedgerRepository::new(pool.clone());
+    let table = PriceTable::parse(V1, PriceVersion::new("sha-v1").unwrap()).unwrap();
+    for (n, bytes) in [(31u128, u64::MAX), (32, 1_000_000_000_000_000_000)] {
+        let run = RunId::from_uuid(Uuid::from_u128(n));
+        seed_run(&pool, run).await;
+        let mut d = draft(run, "test-medium");
+        d.rtk_bytes_saved = Some(bytes);
+        let stored = repo
+            .append_run_once(run, &[price(&table, d)])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].usage.input_tokens, 10_000);
+        assert!(stored[0].rtk_bytes_saved.is_none_or(|b| b == bytes));
+    }
+}
+
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn price_change_does_not_rewrite_history(pool: PgPool) {
     let repo = LedgerRepository::new(pool.clone());

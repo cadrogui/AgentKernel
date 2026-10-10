@@ -168,6 +168,7 @@ pub fn recovered_drafts(
             .find_map(|d| d.rtk_bytes_saved)
             .map(|bytes| ak_drivers::RtkGain {
                 saved_tokens: bytes / 4,
+                input_tokens: bytes / 4,
                 ..ak_drivers::RtkGain::default()
             })
     });

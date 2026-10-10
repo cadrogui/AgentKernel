@@ -46,6 +46,9 @@ pub async fn verify(
         (RunOutcome::Failed(kind), _) => Verdict::RunFailed {
             reason: kind.reason().to_owned(),
         },
+        (RunOutcome::AbortedBudget, _) => Verdict::RunFailed {
+            reason: "aborted_budget".to_owned(),
+        },
         (RunOutcome::Completed, None) => Verdict::Passed,
         (RunOutcome::MaxTurns, None) => Verdict::Unverifiable,
         (RunOutcome::Completed | RunOutcome::MaxTurns, Some(cmd)) => {

@@ -102,6 +102,8 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         traces_dir: workspaces.path().join(".traces"),
         trace_retention: Duration::from_secs(30 * 24 * 3600),
         trace_limits: ak_drivers::TraceLimits::default(),
+        aging_per_minute: ak_scheduler::DEFAULT_AGING_PER_MINUTE,
+        bulkheads: ak_scheduler::Bulkheads::default(),
     };
     Setup {
         config,
@@ -164,4 +166,40 @@ pub async fn issue(pool: &PgPool, id: IssueId) -> issues::IssueRecord {
 
 pub async fn count(pool: &PgPool, sql: &str) -> i64 {
     sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+}
+
+/// Reemplaza el rol de prueba (p. ej. para declarar varios perfiles o `fallback_profile`).
+pub fn write_role(roles: &TempDir, toml: &str) {
+    std::fs::write(roles.path().join("dev.toml"), toml).unwrap();
+}
+
+/// Invariante 3 tal como la comprueba el e2e: la corrida dejó sus asientos en el ledger al
+/// terminar (no después, por la recuperación) y la copia en el spool. La prueba de mutación
+/// (`tests/mutation.rs`) verifica que esto falla sin la medición en la pila.
+pub async fn check_metered(
+    pool: &PgPool,
+    workspaces: &Path,
+    report: &ak_worker::RunReport,
+) -> Result<(), String> {
+    let entries = ak_ledger::LedgerRepository::new(pool.clone())
+        .entries_for_run(report.run_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if entries.is_empty() {
+        return Err(format!("la corrida {} no tiene asientos", report.run_id));
+    }
+    if entries.len() != report.ledger_entries {
+        return Err(format!(
+            "la corrida informa {} asientos y el ledger tiene {}",
+            report.ledger_entries,
+            entries.len()
+        ));
+    }
+    let usage = ak_worker::RunPaths::new(workspaces, report.run_id)
+        .spool
+        .join("usage.json");
+    if !usage.is_file() {
+        return Err(format!("falta la copia del asiento en {}", usage.display()));
+    }
+    Ok(())
 }

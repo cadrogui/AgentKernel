@@ -8,15 +8,17 @@ mod common;
 use std::time::{Duration, Instant};
 
 use ak_domain::{
-    CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, IssueId, IssueState,
-    RawRef, RiskClass, Subject, TenantId,
+    CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, HumanId, IssueId,
+    IssueState, RawRef, RiskClass, Subject, TenantId,
 };
 use ak_ledger::LedgerRepository;
+use ak_ledger::budgets::{self, BudgetPeriod, BudgetScope, BudgetSpec};
 use ak_scheduler::JobOutcome;
+use ak_store::issues::PauseReason;
 use ak_store::reports::StatsPeriod;
 use ak_store::{PgPool, events, issues};
 use ak_worker::Verdict;
-use common::{ROLE, USER_HOME, app_pool, count, issue, new_issue, setup, worker};
+use common::{ROLE, USER_HOME, app_pool, check_metered, count, issue, new_issue, setup, worker};
 use uuid::Uuid;
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
@@ -46,10 +48,12 @@ async fn happy_path_create_run_verify_close(pool: PgPool) {
                 .await
                 .unwrap();
         assert_eq!(run, ("finished".into(), Some("completed".into())));
+        // Invariante 3 (la prueba de mutación usa el mismo chequeo).
+        check_metered(&pool, s.workspaces.path(), report)
+            .await
+            .unwrap();
         // La suma de los asientos del modelo principal cuadra con `result.usage` del stream.
         let entries = ledger.entries_for_run(report.run_id).await.unwrap();
-        assert!(!entries.is_empty());
-        assert_eq!(entries.len(), report.ledger_entries);
         let main: Vec<_> = entries
             .iter()
             .filter(|e| e.model == "claude-sonnet-5-5")
@@ -232,6 +236,8 @@ async fn issue_in_project(pool: &PgPool, repo: &str, comment: Option<&str>) -> I
                 coalesce_key: None,
                 window_secs: 0,
                 summary: serde_json::json!({ "comment": text }),
+                severity: ak_store::issue_events::Severity::Normal,
+                human_mention: false,
             },
         )
         .await
@@ -331,7 +337,7 @@ async fn usage_limit_pauses_the_role_and_stops_taking_its_jobs(pool: PgPool) {
     assert_eq!(report.runs[0].outcome, "usage_limit");
     assert_eq!(report.runs[0].job_outcome, Some(JobOutcome::InfraFailure));
     assert!(report.runs[0].ledger_entries >= 1);
-    assert_eq!(w.paused_roles(), [ROLE]);
+    assert_eq!(w.paused_roles().await.unwrap(), [ROLE]);
     let paused: (String, String) = sqlx::query_as(
         "SELECT payload->>'role', payload->>'reason' FROM events WHERE kind = 'role.paused'",
     )
@@ -350,6 +356,92 @@ async fn usage_limit_pauses_the_role_and_stops_taking_its_jobs(pool: PgPool) {
         count(&pool, "SELECT count(*) FROM jobs WHERE state = 'queued'").await,
         2
     );
+
+    // La pausa está en la base (ADR-0022): otro worker, o este reiniciado, tampoco toma jobs
+    // del rol hasta `resets_at`.
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM role_pauses
+             WHERE reason = 'subscription_quota' AND resets_at > now()"
+        )
+        .await,
+        1
+    );
+    let mut other = s.config.clone();
+    other.worker_id = "worker-reiniciado".into();
+    let mut restarted = worker(&pool, other).await;
+    assert_eq!(restarted.paused_roles().await.unwrap(), [ROLE]);
+    assert!(restarted.tick().await.unwrap().runs.is_empty());
+    assert_eq!(count(&pool, "SELECT count(*) FROM runs").await, 1);
+}
+
+/// E5-S2 en el worker: con el presupuesto del rol agotado, el job no se toma (no es un wake)
+/// y el issue queda `paused` con motivo `budget_hard`; `akctl budget` muestra remanente 0.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn exhausted_budget_stops_the_worker_without_idle_wakes(pool: PgPool) {
+    let s = setup("success", None);
+    {
+        let mut owner = pool.acquire().await.unwrap();
+        budgets::set(
+            &mut owner,
+            &BudgetSpec {
+                tenant_id: TenantId::INTERNAL,
+                scope: BudgetScope::Role,
+                scope_id: ROLE.into(),
+                period: BudgetPeriod::Day,
+                limit_weighted: 1,
+                limit_cost_micros: None,
+                soft_pct: 80,
+                hard_pct: 100,
+            },
+            &HumanId::new("operadora"),
+        )
+        .await
+        .unwrap();
+    }
+    let first = new_issue(&pool, "Primero", None, 3).await;
+    let second = new_issue(&pool, "Segundo", None, 3).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+
+    let reports = w.run_until_idle().await.unwrap();
+
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let ran = reports[0].issue_id;
+    let waiting = if ran == first { second } else { first };
+    assert_eq!(issue(&pool, ran).await.state, IssueState::Done);
+    let waiting = issue(&pool, waiting).await;
+    assert_eq!(waiting.state, IssueState::Paused);
+    assert_eq!(waiting.pause_reason, Some(PauseReason::BudgetHard));
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM events WHERE kind = 'budget.exhausted'"
+        )
+        .await,
+        1
+    );
+    for _ in 0..3 {
+        assert!(w.tick().await.unwrap().runs.is_empty());
+    }
+    assert_eq!(count(&pool, "SELECT count(*) FROM runs").await, 1);
+    assert_eq!(w.scheduler().metrics().wakes_idle_total.get(), 0);
+    // Lo que muestra `akctl budget`, leído como la aplicación (solo SELECT sobre `budgets`).
+    let app = app_pool(&pool).await;
+    let mut conn = app.acquire().await.unwrap();
+    let now = sqlx::query_scalar("SELECT now()")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    let report = budgets::statuses(&mut conn, Some(TenantId::INTERNAL), now)
+        .await
+        .unwrap();
+    assert_eq!(report.len(), 1);
+    assert_eq!(
+        (report[0].level, report[0].remaining_weighted()),
+        (ak_ledger::BudgetLevel::Hard, 0)
+    );
+    assert!(report[0].spent_weighted >= 1);
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]

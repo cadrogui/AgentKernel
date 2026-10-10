@@ -87,11 +87,22 @@ pub struct RtkGain {
     pub saved_tokens: u64,
 }
 
+/// Techo de `rtk_bytes_saved` por corrida (1 TiB). El valor sale de un archivo que el agente
+/// puede escribir: uno mayor es absurdo y se descarta (QA D1, invariante 3).
+pub const MAX_RTK_BYTES_SAVED: u64 = 1 << 40;
+
 impl RtkGain {
     /// Bytes de salida de bash que no llegaron al modelo, aproximados desde la estimación de
-    /// tokens de RTK (× 4). Es lo que va a `ledger_entries.rtk_bytes_saved`.
-    pub fn bytes_saved(&self) -> u64 {
-        self.saved_tokens.saturating_mul(4)
+    /// tokens de RTK (× 4). Es lo que va a `ledger_entries.rtk_bytes_saved` y a la métrica.
+    /// `None` si es incoherente (ahorro mayor que la entrada) o pasa [`MAX_RTK_BYTES_SAVED`]:
+    /// una métrica nunca puede impedir el asiento.
+    pub fn bytes_saved(&self) -> Option<u64> {
+        if self.saved_tokens > self.input_tokens {
+            return None;
+        }
+        self.saved_tokens
+            .checked_mul(4)
+            .filter(|b| *b <= MAX_RTK_BYTES_SAVED)
     }
 }
 
@@ -233,7 +244,7 @@ pub fn ledger_drafts(ctx: &LedgerContext, usage: &RunUsage) -> Vec<EntryDraft> {
     // El ahorro es de la corrida, no de un modelo: va en el primer asiento (sumar la columna
     // por corrida da el total sin contarlo dos veces).
     if let Some(first) = drafts.first_mut() {
-        first.rtk_bytes_saved = usage.rtk.map(|g| g.bytes_saved());
+        first.rtk_bytes_saved = usage.rtk.and_then(|g| g.bytes_saved());
     }
     drafts
 }
@@ -331,6 +342,33 @@ mod tests {
         assert_eq!(
             ledger_drafts(&ctx(), &RunUsage::default())[0].rtk_bytes_saved,
             None
+        );
+    }
+
+    #[test]
+    fn absurd_rtk_savings_are_dropped_not_recorded() {
+        let gain = |input: u64, saved: u64| RtkGain {
+            commands: 1,
+            input_tokens: input,
+            output_tokens: 0,
+            saved_tokens: saved,
+        };
+        for g in [
+            gain(u64::MAX, u64::MAX),
+            gain(u64::MAX, 1_000_000_000_000_000_000),
+            gain(10, 11),
+            gain(MAX_RTK_BYTES_SAVED, MAX_RTK_BYTES_SAVED / 4 + 1),
+        ] {
+            assert_eq!(g.bytes_saved(), None, "{g:?}");
+            let usage = RunUsage {
+                rtk: Some(g),
+                ..Default::default()
+            };
+            assert_eq!(ledger_drafts(&ctx(), &usage)[0].rtk_bytes_saved, None);
+        }
+        assert_eq!(
+            gain(MAX_RTK_BYTES_SAVED, MAX_RTK_BYTES_SAVED / 4).bytes_saved(),
+            Some(MAX_RTK_BYTES_SAVED)
         );
     }
 }

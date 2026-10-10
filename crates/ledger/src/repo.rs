@@ -101,10 +101,12 @@ async fn insert(conn: &mut PgConnection, entry: &PricedEntry) -> Result<LedgerEn
         )
         .bind(entry.unpriced())
         .bind(entry.price_version().as_str())
+        // Campo opcional: un valor fuera de rango se descarta, nunca impide el asiento
+        // (invariante 3, QA D1).
         .bind(
             d.rtk_bytes_saved
-                .map(|b| to_i64(b, "rtk_bytes_saved"))
-                .transpose()?,
+                .and_then(|b| i64::try_from(b).ok())
+                .filter(|b| *b >= 0),
         )
         .fetch_one(conn)
         .await?;

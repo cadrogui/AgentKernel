@@ -5,9 +5,10 @@
 //!   imagen (L-001, ADR-0015). El hook es [`HOOK_SCRIPT`] (guarda contra variables que
 //!   desactivan el filtro + `rtk hook claude`), copiado al `input/` del spool, que en Docker
 //!   se monta de solo lectura en `/ak`.
-//! - Al terminar la CLI, el epílogo del contenedor ([`EPILOGUE`]) escribe en stdout una línea
-//!   `ak_rtk_gain` con `rtk gain --format json` y el historial de `rtk gain --history`; el
-//!   arnés la lee como parte del uso (`RunUsage::rtk`) y queda en la traza.
+//! - La corrida corre bajo el relay ([`RELAY`]): la CLI escribe por un socket propio que el
+//!   agente no puede abrir; al terminar, el relay escribe la línea `ak_rtk_gain` con
+//!   `rtk gain --format json` y `rtk gain --history`. El arnés la lee como parte del uso
+//!   (`RunUsage::rtk`) y queda en la traza.
 
 /// Hook de Bash. Fuente: `infra/sandbox/rtk/ak-rtk-hook.sh`.
 pub const HOOK_SCRIPT: &str = include_str!("../../../infra/sandbox/rtk/ak-rtk-hook.sh");
@@ -34,23 +35,11 @@ pub fn settings_json(hook_path: &str) -> String {
     text
 }
 
-/// Envoltorio del proceso de la corrida en el contenedor: corre la CLI (`"$@"`), y después
-/// agrega la línea `ak_rtk_gain` a stdout y sale con el código de la CLI. Los textos de RTK
-/// van escapados como strings JSON (sin `jq` en la imagen), así la línea siempre es JSON
-/// válido aunque RTK cambie su formato.
-pub const EPILOGUE: &str = r#""$@"
-rc=$?
-if command -v rtk >/dev/null 2>&1; then
-    esc() {
-        tr -d '\000-\010\013-\037' | tr '\t' ' ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' |
-            { sep=''; while IFS= read -r line || [ -n "$line" ]; do printf '%s%s' "$sep" "$line"; sep='\n'; done; }
-    }
-    raw="$(rtk gain --format json 2>/dev/null | esc)"
-    history="$(rtk gain --history 2>/dev/null | esc)"
-    printf '{"type":"ak_rtk_gain","raw":"%s","history":"%s"}\n' "$raw" "$history"
-fi
-exit "$rc"
-"#;
+/// Relay de la corrida (fuente: `infra/sandbox/ak-run-relay.pl`). Corre como root en el
+/// contenedor: lanza la CLI como `agent` con stdout/stderr en socketpairs que el agente no puede
+/// reabrir, mata lo que quede de `agent` al terminar la CLI, agrega la línea `ak_rtk_gain` y
+/// sale con el código de la CLI (QA D3, ADR-0029).
+pub const RELAY: &str = include_str!("../../../infra/sandbox/ak-run-relay.pl");
 
 #[cfg(test)]
 mod tests {
@@ -156,7 +145,7 @@ mod tests {
     }
 
     #[test]
-    fn the_epilogue_keeps_the_exit_code_and_emits_valid_json() {
+    fn the_relay_keeps_the_exit_code_and_emits_valid_json() {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
@@ -170,10 +159,10 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&rtk, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .unwrap();
-        let out = Command::new("/bin/bash")
-            .arg("-c")
-            .arg(EPILOGUE)
-            .arg("ak-sandbox")
+        let out = Command::new("perl")
+            .arg("-e")
+            .arg(RELAY)
+            .arg("--")
             .arg("/bin/sh")
             .arg("-c")
             .arg("echo '{\"type\":\"result\"}'; exit 3")

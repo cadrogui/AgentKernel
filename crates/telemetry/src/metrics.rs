@@ -5,7 +5,7 @@ use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use prometheus::{
-    Encoder, Gauge, GaugeVec, IntCounter, IntCounterVec, Opts, Registry, TextEncoder,
+    Encoder, Gauge, GaugeVec, IntCounter, IntCounterVec, IntGaugeVec, Opts, Registry, TextEncoder,
 };
 
 use crate::TelemetryError;
@@ -28,8 +28,17 @@ pub struct Metrics {
     pub approvals_pending_age_seconds: Gauge,
     pub crystallization_rate: Gauge,
     pub breaker_trips_total: IntCounter,
+    /// Presupuestos que llegaron a su umbral duro, una vez por período (E5-S2).
+    pub budget_exhausted_total: IntCounter,
     /// Vueltas verifying → queued por eventos llegados durante la corrida (E2-S5).
     pub pending_events_reentries_total: IntCounter,
+    /// Cola por rol (E2-S4): jobs en cola y corridas en curso.
+    pub jobs_queued: IntGaugeVec,
+    pub jobs_leased: IntGaugeVec,
+    /// Consumos del router re-enrutados en seco por el reconciliador (riesgo 3a, ADR-0031).
+    pub router_reconcile_checked_total: IntCounter,
+    /// Consumos cuya decisión registrada no coincide con la ruta en seco; debe ser 0.
+    pub router_reconcile_mismatches_total: IntCounter,
 }
 
 impl Metrics {
@@ -70,6 +79,10 @@ impl Metrics {
                 "crystallization_rate",
                 "Fracción de trabajo resuelto por procedimientos cristalizados.",
             )?,
+            budget_exhausted_total: IntCounter::new(
+                "budget_exhausted_total",
+                "Presupuestos agotados (umbral duro), una vez por presupuesto y período.",
+            )?,
             breaker_trips_total: IntCounter::new(
                 "breaker_trips_total",
                 "Disparos del circuit breaker de presupuesto o progreso.",
@@ -78,11 +91,32 @@ impl Metrics {
                 "pending_events_reentries_total",
                 "Issues que volvieron a la cola por eventos llegados durante su corrida.",
             )?,
+            jobs_queued: IntGaugeVec::new(
+                Opts::new("jobs_queued", "Jobs en cola por rol (E2-S4)."),
+                &["role"],
+            )?,
+            jobs_leased: IntGaugeVec::new(
+                Opts::new(
+                    "jobs_leased",
+                    "Corridas en curso (jobs arrendados) por rol.",
+                ),
+                &["role"],
+            )?,
+            router_reconcile_checked_total: IntCounter::new(
+                "router_reconcile_checked_total",
+                "Consumos del router re-enrutados en seco por el reconciliador.",
+            )?,
+            router_reconcile_mismatches_total: IntCounter::new(
+                "router_reconcile_mismatches_total",
+                "Consumos del router cuya decisión no coincide con la ruta en seco; debe ser 0.",
+            )?,
             registry,
         };
         metrics.register_all()?;
         metrics.runs_without_progress.with_label_values(&[NO_ROLE]);
         metrics.cache_hit_ratio.with_label_values(&[NO_ROLE]);
+        metrics.jobs_queued.with_label_values(&[NO_ROLE]);
+        metrics.jobs_leased.with_label_values(&[NO_ROLE]);
         Ok(metrics)
     }
 
@@ -96,7 +130,12 @@ impl Metrics {
         r.register(Box::new(self.approvals_pending_age_seconds.clone()))?;
         r.register(Box::new(self.crystallization_rate.clone()))?;
         r.register(Box::new(self.breaker_trips_total.clone()))?;
+        r.register(Box::new(self.budget_exhausted_total.clone()))?;
         r.register(Box::new(self.pending_events_reentries_total.clone()))?;
+        r.register(Box::new(self.jobs_queued.clone()))?;
+        r.register(Box::new(self.jobs_leased.clone()))?;
+        r.register(Box::new(self.router_reconcile_checked_total.clone()))?;
+        r.register(Box::new(self.router_reconcile_mismatches_total.clone()))?;
         Ok(())
     }
 

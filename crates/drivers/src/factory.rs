@@ -98,10 +98,36 @@ struct RoleFile {
     /// directorio de la corrida; exit 0 es pass. El del issue manda sobre este.
     #[serde(default)]
     verify_command: Option<String>,
+    /// Umbrales del circuit breaker del rol (E5-S3). Si falta, los del scheduler.
+    #[serde(default)]
+    breaker: Option<RoleBreaker>,
+    /// Perfil para el wake siguiente a una falla transitoria del proveedor (ADR-0030).
+    #[serde(default)]
+    fallback_profile: Option<String>,
     /// `[context]` (charter y presupuestos por capa): lo lee y valida `ak-context` (E10-S1).
     #[serde(default, rename = "context")]
     _context: Option<toml::Table>,
     profiles: Vec<ProfileEntry>,
+}
+
+/// `[breaker]` de un rol (E5-S3, ADR-0022). Cada campo que falta usa el valor por defecto
+/// del scheduler; `0` desactiva ese disparador. Este crate solo lo lee: el breaker vive en
+/// `ak-scheduler` (plano de control).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleBreaker {
+    /// Corridas seguidas de un issue sin cambio de estado que lo pausan (`no_progress`).
+    pub no_progress_runs: Option<u32>,
+    /// Corridas seguidas de un issue que fallan (`consecutive_failures`).
+    pub consecutive_failures: Option<u32>,
+    /// Corridas seguidas del rol que fallan: pausan el rol.
+    pub role_consecutive_failures: Option<u32>,
+    /// Una corrida con más de `factor × p95` tokens ponderados pausa el rol (`token_spike`).
+    pub token_spike_factor: Option<u32>,
+    /// Corridas del rol para el p95 móvil.
+    pub p95_window: Option<u32>,
+    /// Mínimo de corridas previas para evaluar el pico.
+    pub p95_min_samples: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -120,10 +146,17 @@ pub struct Role {
     pub name: String,
     pub run_timeout: Option<Duration>,
     pub verify_command: Option<String>,
+    pub breaker: RoleBreaker,
+    /// Perfil declarado para reintentar en otro wake (ADR-0030). Siempre es uno de `profiles`.
+    pub fallback_profile: Option<String>,
     pub profiles: Vec<Profile>,
 }
 
 impl Role {
+    pub fn profile(&self, name: &str) -> Option<&Profile> {
+        self.profiles.iter().find(|p| p.spec.name == name)
+    }
+
     /// Verificación al arrancar: falla con el primer perfil que no está sano.
     pub fn health_check(&self) -> Result<(), HealthError> {
         self.profiles.iter().try_for_each(Profile::health_check)
@@ -216,6 +249,28 @@ impl ProfileFactory {
             });
         }
         let verify_command = file.verify_command.filter(|cmd| !cmd.trim().is_empty());
+        if let Some(fallback) = &file.fallback_profile
+            && file.profiles.first().is_some_and(|p| &p.name == fallback)
+        {
+            return Err(FactoryError::Parse {
+                origin: origin.to_owned(),
+                message: format!(
+                    "el rol {:?} declara fallback_profile = {fallback:?}, que es su perfil principal; sin fallback el reintento ya usa el mismo perfil",
+                    file.name
+                ),
+            });
+        }
+        if let Some(fallback) = &file.fallback_profile
+            && !file.profiles.iter().any(|p| &p.name == fallback)
+        {
+            return Err(FactoryError::Parse {
+                origin: origin.to_owned(),
+                message: format!(
+                    "el rol {:?} declara fallback_profile = {fallback:?}, que no es uno de sus perfiles",
+                    file.name
+                ),
+            });
+        }
         let profiles = file
             .profiles
             .into_iter()
@@ -236,6 +291,8 @@ impl ProfileFactory {
             name: file.name,
             run_timeout: file.run_timeout_secs.map(Duration::from_secs),
             verify_command,
+            breaker: file.breaker.unwrap_or_default(),
+            fallback_profile: file.fallback_profile,
             profiles,
         })
     }

@@ -91,6 +91,8 @@ impl FsObjectStore {
             .mode(0o700)
             .create(&root)
             .map_err(|e| io_err(&root, e))?;
+        // Raíz canónica: `get` exige que la ruta resuelta quede debajo (QA D7).
+        let root = std::fs::canonicalize(&root).map_err(|e| io_err(&root, e))?;
         Ok(Self { root })
     }
 
@@ -141,6 +143,16 @@ impl ObjectStore for FsObjectStore {
 
     fn get(&self, key: &ObjectKey) -> Result<Option<Vec<u8>>, ObjectStoreError> {
         let path = self.path(key);
+        // Un enlace simbólico (en el objeto o en un directorio) que saque la ruta de la raíz
+        // no se sigue (QA D7).
+        let resolved = match std::fs::canonicalize(&path) {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_err(&path, e)),
+        };
+        if !resolved.starts_with(&self.root) || resolved != path {
+            return Err(ObjectStoreError::InvalidKey(key.to_string()));
+        }
         match std::fs::read(&path) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -245,6 +257,26 @@ mod tests {
         store.delete(&a).unwrap();
         assert_eq!(store.get(&a).unwrap(), None);
         assert_eq!(store.list("").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn symlinks_are_never_followed() {
+        let (dir, store) = tmp_store();
+        let outside = dir.path().join("secreto");
+        std::fs::write(&outside, b"fuera de la raiz").unwrap();
+        std::fs::create_dir_all(store.root().join("traces/t")).unwrap();
+        std::os::unix::fs::symlink(&outside, store.root().join("traces/t/x.jsonl")).unwrap();
+        std::os::unix::fs::symlink(dir.path(), store.root().join("traces/d")).unwrap();
+        assert!(
+            store
+                .get(&ObjectKey::parse("traces/t/x.jsonl").unwrap())
+                .is_err()
+        );
+        assert!(
+            store
+                .get(&ObjectKey::parse("traces/d/secreto").unwrap())
+                .is_err()
+        );
     }
 
     #[test]

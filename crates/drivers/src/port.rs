@@ -10,9 +10,10 @@ use ak_domain::{RunId, RunState};
 use crate::capabilities::Capabilities;
 use crate::env::SandboxEnv;
 use crate::factory::ProfileSpec;
+use crate::handoff::{Handoff, RetryPlan};
 use crate::kinds::{HarnessKind, ProviderKind};
 use crate::launcher::{Mount, SandboxHandle};
-use crate::usage::RunUsage;
+use crate::usage::{RunUsage, TurnUsage};
 
 /// Puerto de ejecución (`docs/ARCHITECTURE.md §8.3`). Lo implementa [`crate::Profile`].
 pub trait ExecutionPort {
@@ -20,6 +21,16 @@ pub trait ExecutionPort {
     /// Nunca falla sin resultado: los errores son un [`RunOutcome::Failed`] con el uso que
     /// se alcanzó a medir, para que siempre haya asiento (invariante 3).
     fn run(&self, request: &RunRequest) -> RunResult;
+}
+
+impl<P: ExecutionPort + ?Sized> ExecutionPort for &P {
+    fn capabilities(&self) -> Capabilities {
+        (**self).capabilities()
+    }
+
+    fn run(&self, request: &RunRequest) -> RunResult {
+        (**self).run(request)
+    }
 }
 
 /// Lado "abstracción" del Bridge: conduce el loop del agente.
@@ -88,11 +99,17 @@ pub struct RunRequest {
     /// Aviso con lo que hay que matar, apenas se lanza el proceso: el worker lo guarda en
     /// `runs` para que la recuperación lo lea de la base (ADR-0019, deuda R2).
     pub on_spawn: Option<Sender<SandboxHandle>>,
+    /// Aviso de cada turno del loop principal apenas cierra, con su uso redactado. Lo usa la
+    /// guarda de presupuesto para cortar antes del turno siguiente (ADR-0030).
+    pub on_turn: Option<Sender<TurnUsage>>,
 }
 
 /// Bandera de aborto compartida entre el worker (async) y el arnés (síncrono).
 #[derive(Debug, Clone, Default)]
-pub struct CancelFlag(Arc<AtomicBool>);
+pub struct CancelFlag {
+    own: Arc<AtomicBool>,
+    ancestors: Vec<Arc<AtomicBool>>,
+}
 
 impl CancelFlag {
     pub fn new() -> Self {
@@ -100,11 +117,22 @@ impl CancelFlag {
     }
 
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.own.store(true, Ordering::SeqCst);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.own.load(Ordering::SeqCst) || self.ancestors.iter().any(|a| a.load(Ordering::SeqCst))
+    }
+
+    /// Bandera que se activa con esta o por su cuenta, sin activar esta: un decorador corta
+    /// la corrida sin que el worker crea que perdió el lease (ADR-0030).
+    pub fn child(&self) -> Self {
+        let mut ancestors = self.ancestors.clone();
+        ancestors.push(Arc::clone(&self.own));
+        Self {
+            own: Arc::default(),
+            ancestors,
+        }
     }
 }
 
@@ -114,6 +142,9 @@ pub enum RunOutcome {
     /// Se alcanzó `--max-turns`. La corrida termina `finished` y el siguiente wake sigue con
     /// handoff (E4-S4).
     MaxTurns,
+    /// La guarda de presupuesto cortó la corrida al cerrar un turno, o no la dejó empezar
+    /// (ADR-0030). La corrida termina `aborted_budget` y el issue queda `paused`.
+    AbortedBudget,
     Failed(FailureKind),
 }
 
@@ -145,6 +176,8 @@ pub enum FailureKind {
         subtype: String,
         errors: Vec<String>,
     },
+    /// El driver entró en pánico; lo atrapó la medición (ADR-0030).
+    DriverPanic { message: String },
     /// Una línea de stdout no es un evento stream-json válido.
     CorruptOutput { line: usize, excerpt: String },
     /// El proceso terminó sin evento `result`.
@@ -166,6 +199,7 @@ impl FailureKind {
             Self::OutOfMemory { .. } => "oom",
             Self::Api { .. } => "api_error",
             Self::Execution { .. } => "execution_error",
+            Self::DriverPanic { .. } => "driver_panic",
             Self::CorruptOutput { .. } => "corrupt_output",
             Self::MissingResult { .. } => "missing_result",
         }
@@ -204,6 +238,9 @@ impl FailureKind {
                 subtype: r(subtype),
                 errors: errors.into_iter().map(r).collect(),
             },
+            Self::DriverPanic { message } => Self::DriverPanic {
+                message: r(message),
+            },
             Self::CorruptOutput { line, excerpt } => Self::CorruptOutput {
                 line,
                 excerpt: r(excerpt),
@@ -224,6 +261,7 @@ impl RunOutcome {
         match self {
             Self::Completed => Self::Completed,
             Self::MaxTurns => Self::MaxTurns,
+            Self::AbortedBudget => Self::AbortedBudget,
             Self::Failed(kind) => Self::Failed(kind.redacted(env)),
         }
     }
@@ -237,6 +275,11 @@ pub struct RunResult {
     pub usage: RunUsage,
     /// Indicación para el rol que emitió el proveedor (E4-S5).
     pub directive: Option<RoleDirective>,
+    /// Nota de traspaso para el wake siguiente (`ARCHITECTURE.md §8.4`). Hoy la escriben las
+    /// capas que cortan la corrida (presupuesto, reintento); E4-S4 la genera siempre.
+    pub handoff: Option<Handoff>,
+    /// La corrida se reintenta en un wake nuevo (nunca dentro de esta corrida).
+    pub retry: Option<RetryPlan>,
 }
 
 impl RunResult {
@@ -245,6 +288,7 @@ impl RunResult {
         match &self.outcome {
             RunOutcome::Completed => (RunState::Finished, "completed"),
             RunOutcome::MaxTurns => (RunState::Finished, "max_turns"),
+            RunOutcome::AbortedBudget => (RunState::AbortedBudget, "aborted_budget"),
             RunOutcome::Failed(kind) => (RunState::Failed, kind.reason()),
         }
     }
@@ -301,6 +345,7 @@ impl fmt::Display for RunOutcome {
         match self {
             Self::Completed => f.write_str("completed"),
             Self::MaxTurns => f.write_str("max_turns"),
+            Self::AbortedBudget => f.write_str("aborted_budget"),
             Self::Failed(kind) => f.write_str(kind.reason()),
         }
     }

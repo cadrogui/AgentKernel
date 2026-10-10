@@ -20,11 +20,14 @@ Si hubo recortes u omisiones, una línea final `ak_truncated` anota bytes y lín
 
 **Captura.** Al terminar la corrida (y al asentar una corrida recuperada desde el spool) el worker lee `stream.jsonl`, lo vuelve a redactar con `AK_AGENT_ENV` (defensa en profundidad), lo sube y guarda `trace_ref`. Un fallo no cambia el resultado de la corrida: se loguea y la traza queda en el spool. `RunReport::trace_ref` lo expone a los tests.
 
-**Lectura.** `GET /v1/runs/{id}/trace` (scope `read`): `application/x-ndjson`; 404 si la corrida no existe, es de otro tenant o no tiene traza; 410 si la borró la retención; 501 si el server no tiene `AK_TRACES_DIR`. La clave sale de la base, nunca del pedido.
+**Lectura.** La API solo sirve una `trace_ref` con prefijo `traces/<tenant del pedido>/` y sufijo `/<run_id>.jsonl`, y `FsObjectStore::get` resuelve la ruta (`canonicalize`) y rechaza cualquier enlace simbólico o ruta fuera de la raíz (QA D7). `GET /v1/runs/{id}/trace` (scope `read`): `application/x-ndjson`; 404 si la corrida no existe, es de otro tenant o no tiene traza; 410 si la borró la retención; 501 si el server no tiene `AK_TRACES_DIR`. La clave sale de la base, nunca del pedido.
 
 **Retención.** `AK_TRACE_RETENTION_DAYS` (30, 1..3650). El worker barre `traces/` como mucho una vez por hora y borra lo escrito antes del corte (`last_modified`). `trace_ref` queda: la traza vencida responde 410. Con S3/R2 el barrido equivale a una regla de ciclo de vida sobre el prefijo.
 
-**Configuración.** `AK_TRACES_DIR` en el worker (por defecto `<AK_WORKSPACES_DIR>/.traces`) y en `ak-server` (sin default: sin ella el endpoint responde 501). Tienen que apuntar al mismo directorio; con más de un host, ese es el momento del adaptador S3.
+**Configuración.** `AK_TRACES_DIR` en el worker (por defecto `<temporal del sistema>/ak-traces`, fuera de `AK_WORKSPACES_DIR`, donde en Linux escribe el agente; QA D7) y en `ak-server` (sin default: sin ella el endpoint responde 501). Tienen que apuntar al mismo directorio; con más de un host, ese es el momento del adaptador S3.
+
+## Deuda (QA D6)
+- **Redacción por coincidencia exacta:** `SandboxEnv::redact` reemplaza los valores literales (8+ caracteres) del entorno del agente. Un secreto transformado (base64, partido en dos líneas, en minúsculas, URL-encoded) o uno que el agente obtuvo por otro medio queda en la traza. Mitigación futura: variantes codificadas de cada valor y un escáner de patrones (gitleaks) antes de subir.
 
 ## Consecuencias
 - Con un solo host todo funciona sin servicios externos; con varios workers en hosts distintos hace falta el adaptador S3/R2 (o un volumen compartido).

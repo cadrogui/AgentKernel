@@ -324,6 +324,18 @@ fn invalid_tables_fail_at_startup() {
         fingerprint = "f:{subject.repo}"
     "#;
     assert!(Router::from_toml(base).is_ok());
+    for severity in ["low", "normal", "high", "critical"] {
+        let text =
+            format!("{base}\n        severity = \"{severity}\"\n        human_mention = true");
+        assert!(Router::from_toml(&text).is_ok(), "{severity}");
+    }
+    // La huella de la tabla cambia con el texto (el reconciliador distingue un cambio de tabla).
+    let other = Router::from_toml(&base.replace("priority = 1", "priority = 2")).unwrap();
+    assert_ne!(
+        Router::from_toml(base).unwrap().table_hash(),
+        other.table_hash()
+    );
+    assert_eq!(other.table_hash().len(), 16);
     let cases = [
         // falta el rol
         base.replace("role = \"dev\"", ""),
@@ -356,6 +368,14 @@ fn invalid_tables_fail_at_startup() {
         base.replace("action =", "when = { \"nope\" = \"x\" }\n        action ="),
         // fuente desconocida
         base.replace("action =", "source = \"jira\"\n        action ="),
+        // severidad desconocida (E2-S4)
+        format!("{base}\n        severity = \"urgentisima\""),
+        // mención humana que no es booleana
+        format!("{base}\n        human_mention = \"si\""),
+        // severidad en una regla que no crea trabajo
+        "[[rule]]\nname = \"i\"\nkind = \"a\"\naction = \"ignore\"\nreason = \"x\"\nseverity = \"high\""
+            .to_owned(),
+        base.replace("update_issue", "annotate") + "\n        human_mention = true",
     ];
     for (i, text) in cases.iter().enumerate() {
         let err = Router::from_toml(text).err();
