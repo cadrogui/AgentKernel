@@ -378,3 +378,9 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - D3: `bus.consumed` se puede falsificar por adelantado.
   
   Arreglo previsto: verificar el efecto de cada decisión y que `append_event` rechace a la app los kinds y dedupe reservados (`bus.*`, `router.*`). Para ahorrar uso, el arreglo queda **en cola hasta el reinicio semanal** (martes 7:00); la rama no se mergea antes.
+
+### 2026-10-10 (E4-S3 mergeada; uso semanal 58 %)
+- **Mergeada** E4-S3 (decoradores del puerto de ejecución + backoff tras 529, `provider_unavailable`). Main: 411 tests y las 5 recetas en verde.
+- **E12-S4 (hooks salientes):** QA cierra. El merge se abortó por conflictos en `akctl`; el coder integra main y corrige D2/D3.
+- **Presupuestos/breaker/E6-S1:** reanudado para integrar main y conectar `BudgetGate`.
+- **Uso:** 58 %, con aviso de que a este ritmo se agota el lunes por la tarde. Se mantiene la media marcha, sin historias nuevas hasta el reinicio del martes.
