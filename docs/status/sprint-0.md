@@ -384,3 +384,6 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 - **E12-S4 (hooks salientes):** QA cierra. El merge se abortó por conflictos en `akctl`; el coder integra main y corrige D2/D3.
 - **Presupuestos/breaker/E6-S1:** reanudado para integrar main y conectar `BudgetGate`.
 - **Uso:** 58 %, con aviso de que a este ritmo se agota el lunes por la tarde. Se mantiene la media marcha, sin historias nuevas hasta el reinicio del martes.
+
+### 2026-10-10 (E12-S4 mergeada)
+- **Mergeada** E12-S4 (hooks salientes). Main: 437 tests y las 5 recetas en verde. Único agente activo: el coder de presupuestos, que integra main y conecta `BudgetGate`.
