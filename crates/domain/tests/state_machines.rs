@@ -6,8 +6,8 @@ use std::fmt::Debug;
 
 use ak_domain::{
     ApprovalEvent as AE, ApprovalState as A, InvalidTransition, IssueEvent as IE, IssueState as I,
-    JobEvent as JE, JobState as J, ProcedureEvent as PE, ProcedureState as P, RunEvent as RE,
-    RunState as R, StateMachine,
+    JobEvent as JE, JobState as J, ObjectiveEvent as OE, ObjectiveStatus as O,
+    ProcedureEvent as PE, ProcedureState as P, RunEvent as RE, RunState as R, StateMachine,
 };
 use proptest::prelude::*;
 use proptest::sample::select;
@@ -63,7 +63,7 @@ const ISSUE_EDGES: &[(I, IE, I)] = &[
 const ISSUE_TERMINALS: &[I] = &[I::Done, I::Failed];
 
 const JOB_STATES: [J; 5] = [J::Queued, J::Leased, J::Completed, J::Failed, J::Cancelled];
-const JOB_EVENTS: [JE; 8] = [
+const JOB_EVENTS: [JE; 9] = [
     JE::Lease,
     JE::Complete,
     JE::CompleteAwaitingApproval,
@@ -72,6 +72,7 @@ const JOB_EVENTS: [JE; 8] = [
     JE::ExpireLease,
     JE::ExhaustLease,
     JE::AbortBudget,
+    JE::Supersede,
 ];
 const JOB_EDGES: &[(J, JE, J)] = &[
     (J::Queued, JE::Lease, J::Leased),
@@ -82,6 +83,7 @@ const JOB_EDGES: &[(J, JE, J)] = &[
     (J::Leased, JE::ExpireLease, J::Queued),
     (J::Leased, JE::ExhaustLease, J::Failed),
     (J::Leased, JE::AbortBudget, J::Cancelled),
+    (J::Queued, JE::Supersede, J::Cancelled),
 ];
 const JOB_TERMINALS: &[J] = &[J::Completed, J::Failed, J::Cancelled];
 
@@ -151,6 +153,14 @@ const PROCEDURE_EDGES: &[(P, PE, P)] = &[
     (P::Promoted, PE::Replaced, P::Retired),
 ];
 const PROCEDURE_TERMINALS: &[P] = &[P::Retired];
+
+const OBJECTIVE_STATES: [O; 3] = [O::Active, O::Done, O::Closed];
+const OBJECTIVE_EVENTS: [OE; 2] = [OE::AllKeyResultsMet, OE::Close];
+const OBJECTIVE_EDGES: &[(O, OE, O)] = &[
+    (O::Active, OE::AllKeyResultsMet, O::Done),
+    (O::Active, OE::Close, O::Closed),
+];
+const OBJECTIVE_TERMINALS: &[O] = &[O::Done, O::Closed];
 
 fn expected<S: StateMachine>(edges: &[(S, S::Event, S)], from: S, event: S::Event) -> Option<S>
 where
@@ -277,6 +287,16 @@ fn procedure_transitions_match_diagram() {
     );
 }
 
+#[test]
+fn objective_transitions_match_contract() {
+    check_exhaustive(
+        &OBJECTIVE_STATES,
+        &OBJECTIVE_EVENTS,
+        OBJECTIVE_EDGES,
+        OBJECTIVE_TERMINALS,
+    );
+}
+
 proptest! {
     #[test]
     fn issue_random_sequences(events in prop::collection::vec(select(ISSUE_EVENTS.to_vec()), 0..64)) {
@@ -314,9 +334,11 @@ proptest! {
             if let Ok(next_job) = job.apply(event) {
                 job = next_job;
                 last = Some(event);
-                let next_issue = issue.apply(event.into());
-                prop_assert!(next_issue.is_ok(), "{issue:?} rechazó {event:?}");
-                issue = next_issue.unwrap();
+                if let Some(issue_event) = event.issue_event() {
+                    let next_issue = issue.apply(issue_event);
+                    prop_assert!(next_issue.is_ok(), "{issue:?} rechazó {event:?}");
+                    issue = next_issue.unwrap();
+                }
             }
         }
         let expected_issue = match job {
@@ -329,6 +351,7 @@ proptest! {
             },
             J::Cancelled => match last {
                 Some(JE::AbortBudget) => I::Paused,
+                Some(JE::Supersede) => I::Queued,
                 _ => I::Blocked,
             },
         };

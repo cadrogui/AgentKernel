@@ -4,6 +4,10 @@ name = "dev"
 tools = ["Bash", "Read", "Edit", "Write", "Grep", "Glob"]
 run_timeout_secs = 60
 
+# Contexto (E10-S1): charter en L0; presupuestos por defecto (l0 4000, l1 11000, l2 24000).
+[context]
+charter = "Hacés cambios chicos y verificables en el repositorio de la corrida."
+
 [[profiles]]
 name = "dev-subscription"
 harness = "claude_code_cli"

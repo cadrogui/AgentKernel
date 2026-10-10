@@ -73,6 +73,7 @@ pub async fn list_issues(
         &IssueFilter {
             state: filter.state.map(Into::into),
             role: filter.role,
+            objective_id: filter.objective_id,
         },
         after,
         limit,
@@ -152,6 +153,16 @@ pub async fn create_issue(
         .and_then(|Extension(c)| c.as_str().parse::<Uuid>().ok())
         .unwrap_or_else(Uuid::now_v7);
     let mut tx = state.pool.begin().await?;
+    if let Some(objective) = request.objective_id {
+        let active = ak_store::objectives::get(&mut tx, who.tenant, objective)
+            .await?
+            .is_some_and(|o| o.status == ak_domain::ObjectiveStatus::Active);
+        if !active {
+            return Err(ApiError::Unprocessable(format!(
+                "objective_id {objective}: no existe en el tenant o no está activo"
+            )));
+        }
+    }
     let issue = issues::request(
         &mut tx,
         &IssueRequest {
@@ -163,6 +174,7 @@ pub async fn create_issue(
             max_attempts,
             max_pending_reentries: DEFAULT_MAX_PENDING_REENTRIES,
             priority: request.priority.unwrap_or(0),
+            objective_id: request.objective_id,
             channel: "api",
             requested_by: format!("api:{}", who.owner.as_str()),
             event_id: EventId::from_uuid(Uuid::now_v7()),

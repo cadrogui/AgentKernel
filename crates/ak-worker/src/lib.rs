@@ -13,25 +13,33 @@ pub mod verify;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ak_context::{
+    BreakpointPolicy, CompiledPrompt, ContextCompiler, ContextError, EventInput, Layer, PinnedL0,
+    ProjectContext, RoleContext, WakeContext,
+};
 use ak_domain::{
-    CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, IssueId, IssueState,
-    RawRef, RunId, Subject, TenantId,
+    CacheTtl, CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, IssueId,
+    IssueState, RawRef, RunId, Subject, TenantId,
 };
 use ak_drivers::{
-    CancelFlag, ExecutionPort, FactoryConfig, FactoryError, FailureKind, HealthError, HostLauncher,
-    Launcher, LedgerContext, Mount, Profile, ProfileFactory, Role, RoleDirective, RunOutcome,
-    RunRequest, RunResult, RunUsage, SandboxEnv, SandboxHandle, ledger_drafts, usage_from_stream,
+    CacheBreakpoints, CancelFlag, ExecutionPort, FactoryConfig, FactoryError, FailureKind,
+    HealthError, HostLauncher, Launcher, LedgerContext, Mount, Profile, ProfileFactory,
+    PromptLayer, Role, RoleDirective, RunOutcome, RunRequest, RunResult, RunUsage, SandboxEnv,
+    SandboxHandle, ledger_drafts, usage_from_stream,
 };
 use ak_ledger::{EntryDraft, LedgerError, LedgerRepository, PriceTable, PriceVersion, price};
+use ak_rules::{ConfigError as RoutingError, Router, RouterConsumer};
+use ak_scheduler::objectives::{MetricSources, ObjectiveTracker};
 use ak_scheduler::{
     Checkout, Heartbeat, JobOutcome, Lease, LeaseConfig, Metrics, Scheduler, SchedulerConfig,
     SchedulerError, WorkerId,
 };
+use ak_store::issue_events::IssueEventRecord;
 use ak_store::objects::{FsObjectStore, ObjectStore, ObjectStoreError};
 use ak_store::runs::{RecoveryCandidate, SandboxRef};
-use ak_store::{PgPool, StoreError, events, issues, runs, traces};
+use ak_store::{PgPool, StoreError, bus, events, issue_events, issues, jobs, runs, traces};
 use ak_supervisor::{
     CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerLauncher, Removal, rtk,
 };
@@ -53,6 +61,10 @@ fn run_profile(profile: &Profile, request: &RunRequest) -> RunResult {
 const RECOVERY_BATCH: i64 = 100;
 /// Cada cuánto barre la retención de trazas (como mucho).
 const TRACE_PURGE_EVERY: Duration = Duration::from_secs(3600);
+/// Tope de eventos cubiertos que entran a L2 (los más recientes).
+const COVERED_EVENTS_LIMIT: usize = 50;
+/// Lote del relay del outbox y del router por vuelta (E1-S5, E2-S1).
+const BUS_BATCH: i32 = 500;
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerError {
@@ -65,7 +77,11 @@ pub enum WorkerError {
     #[error(transparent)]
     Role(#[from] FactoryError),
     #[error(transparent)]
+    Routing(#[from] RoutingError),
+    #[error(transparent)]
     Health(#[from] HealthError),
+    #[error(transparent)]
+    Context(#[from] ContextError),
     #[error(transparent)]
     Scheduler(#[from] SchedulerError),
     #[error(transparent)]
@@ -78,6 +94,8 @@ pub enum WorkerError {
     Workspace { path: String, message: String },
     #[error("la tarea del driver terminó mal: {0}")]
     Join(#[from] tokio::task::JoinError),
+    #[error(transparent)]
+    Objectives(#[from] ak_scheduler::objectives::ObjectiveError),
     #[error("sandbox docker: {0}")]
     Sandbox(#[from] ak_supervisor::DockerError),
     #[error(transparent)]
@@ -109,6 +127,8 @@ pub struct RunReport {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TickReport {
+    /// Eventos que el router consumió en esta vuelta.
+    pub routed: usize,
     pub scheduled: usize,
     pub runs: Vec<RunReport>,
     pub daily_cap_reached: bool,
@@ -136,15 +156,23 @@ pub struct Worker {
     prices: PriceTable,
     worker_id: WorkerId,
     roles: BTreeMap<String, Arc<Role>>,
+    /// Entrada de L0 y L0 fijada por rol (E10-S1): se compila una vez al cargar el rol.
+    contexts: BTreeMap<String, (RoleContext, PinnedL0)>,
+    compiler: ContextCompiler,
     /// Roles en pausa por cuota (en memoria, ADR-0018): `resets_at` en segundos epoch, o
     /// `None` si el proveedor no informó reinicio (pausa hasta reiniciar el worker).
     paused: BTreeMap<String, Option<i64>>,
     cap_logged_since: Option<DateTime<Utc>>,
     driver: DriverFn,
+    /// Router de eventos (E2-S1), si hay `AK_ROUTING_FILE`.
+    router: Option<RouterConsumer>,
     startup_recovery: RecoveryReport,
     /// `<host>:<AK_WORKSPACES_DIR>`: dónde viven los spools de este worker (N3). También es la
     /// etiqueta `ak.owner` de sus contenedores.
     spool_ref: String,
+    /// Recomputación de objetivos (E8-S3): tras cada corrida y cada `objectives_interval`.
+    objectives: ObjectiveTracker,
+    objectives_due: Instant,
     /// Para eliminar contenedores en la recuperación (en cualquier modo).
     docker: DockerClient,
     /// Solo en modo docker: el reconciliador lista los contenedores con su etiqueta.
@@ -164,6 +192,14 @@ impl Worker {
         metrics: Metrics,
     ) -> Result<Self, WorkerError> {
         let prices = load_prices(&config.prices_file, &config.price_version)?;
+        // Una regla inválida impide arrancar (E2-S1).
+        let router = match &config.routing_file {
+            Some(path) => Some(RouterConsumer::new(Arc::new(Router::load(path)?))),
+            None => {
+                tracing::warn!("sin AK_ROUTING_FILE: el worker no enruta eventos");
+                None
+            }
+        };
         let probe_home = config.workspaces_dir.join(".probe-home");
         std::fs::create_dir_all(&probe_home).map_err(|e| WorkerError::Workspace {
             path: probe_home.display().to_string(),
@@ -213,9 +249,21 @@ impl Worker {
             probe_env,
             allowed_env: config.allowed_env.clone(),
         });
+        let compiler = ContextCompiler::standard();
         let mut roles = BTreeMap::new();
+        let mut contexts = BTreeMap::new();
         for path in role_files(&config.roles_dir)? {
             let role = factory.load_role_file(&path)?;
+            let context = RoleContext::load_file(&path)?;
+            // Presupuestos absurdos o deriva fallan acá, al arrancar (E10-S1).
+            let pinned = compiler.check_role(&context)?;
+            tracing::info!(
+                role = %role.name,
+                l0_hash = %pinned.hash,
+                l0_tokens = pinned.layer.tokens,
+                "L0 del rol compilada"
+            );
+            contexts.insert(role.name.clone(), (context, pinned));
             if role.profiles.len() > 1 {
                 tracing::warn!(
                     role = %role.name,
@@ -239,15 +287,24 @@ impl Worker {
             grace: config.lease_grace,
         });
         let scheduler = Scheduler::new(pool.clone(), scheduler_config, metrics);
+        let objectives = ObjectiveTracker::new(
+            pool.clone(),
+            MetricSources::from_url(config.prometheus_url.as_deref())?,
+        );
         let mut worker = Self {
+            objectives,
+            objectives_due: Instant::now(),
             worker_id: WorkerId::new(config.worker_id.clone()),
             ledger: LedgerRepository::new(pool.clone()),
             scheduler,
             prices,
             roles,
+            contexts,
+            compiler,
             paused: BTreeMap::new(),
             cap_logged_since: None,
             driver: run_profile,
+            router,
             startup_recovery: RecoveryReport::default(),
             spool_ref,
             docker,
@@ -293,6 +350,7 @@ impl Worker {
             ..TickReport::default()
         };
         self.purge_traces().await;
+        report.routed = self.route_pending().await?;
         let reaped = self.scheduler.reap_expired().await?;
         if !reaped.requeued.is_empty() || !reaped.failed.is_empty() {
             tracing::warn!(
@@ -301,6 +359,7 @@ impl Worker {
                 "leases vencidos reencolados"
             );
         }
+        self.recompute_objectives_if_due().await;
         report.scheduled = self.scheduler.schedule_actionable().await?.len();
         loop {
             let paused = self.paused_roles();
@@ -324,6 +383,7 @@ impl Worker {
                 }
             };
             let run = self.run_job(lease).await?;
+            self.recompute_objective_after(run.issue_id).await;
             // Una falla de infraestructura no se reintenta en la misma vuelta (L-071).
             let backoff = run.job_outcome == Some(JobOutcome::InfraFailure);
             report.runs.push(run);
@@ -332,6 +392,40 @@ impl Worker {
             }
         }
         Ok(report)
+    }
+
+    /// Relay del outbox y router (provisional en el worker, como las pasadas del scheduler,
+    /// ADR-0020): publica lo pendiente y enruta lo que el router no consumió. Un evento que
+    /// falla al enrutarse no frena a los demás; se reintenta en la próxima vuelta.
+    async fn route_pending(&self) -> Result<usize, WorkerError> {
+        bus::publish_all_pending(&self.pool, BUS_BATCH).await?;
+        let Some(router) = &self.router else {
+            return Ok(0);
+        };
+        let report = bus::catch_up(&self.pool, router, i64::from(BUS_BATCH)).await?;
+        for (event_id, error) in &report.failed {
+            tracing::error!(%event_id, %error, "no se pudo enrutar el evento");
+        }
+        Ok(report.processed)
+    }
+
+    /// Recomputa el objetivo del issue tras su corrida (E8-S3). Un error se registra y no corta
+    /// la vuelta: medir no es parte de la corrida ni de su asiento.
+    async fn recompute_objective_after(&self, issue: IssueId) {
+        if let Err(err) = self.objectives.after_run(issue).await {
+            tracing::error!(issue_id = %issue, error = %err, "recomputación del objetivo fallida");
+        }
+    }
+
+    /// Pasada periódica sobre todos los objetivos activos (por defecto cada hora).
+    async fn recompute_objectives_if_due(&mut self) {
+        if Instant::now() < self.objectives_due {
+            return;
+        }
+        self.objectives_due = Instant::now() + self.config.objectives_interval;
+        if let Err(err) = self.objectives.recompute_active().await {
+            tracing::error!(error = %err, "recomputación periódica de objetivos fallida");
+        }
     }
 
     /// Vueltas hasta que una no cree jobs ni corra nada (`ak-worker --until-idle`, demo).
@@ -608,6 +702,16 @@ impl Worker {
                     id: lease.issue_id.as_uuid(),
                 })?
         };
+        // Eventos que cubre este job (router y coalescing, E2-S1/E2-S2): van a L2.
+        let updates = {
+            let mut conn = self.pool.acquire().await?;
+            issue_events::for_job(&mut conn, lease.job_id).await?
+        };
+        let prompt = self.compile_context(&lease, &issue, &updates).await?;
+        if let Ok(prompt) = &prompt {
+            let mut conn = self.pool.acquire().await?;
+            runs::set_l0_hash(&mut conn, lease.run_id, prompt.l0_hash.as_str()).await?;
+        }
         let verify_command = self
             .issue_verify_command(&issue)
             .await?
@@ -630,7 +734,12 @@ impl Worker {
             cancel.clone(),
         ));
         let mut driver_panicked = false;
-        let mut result = match self.prepare_request(&role, &lease, &issue, &paths, cancel.clone()) {
+        // Un contexto que no compila no se arregla reintentando (E10-S1, re-QA).
+        let context_failed = prompt.is_err();
+        let prepared = prompt.map_err(WorkerError::from).and_then(|prompt| {
+            self.prepare_request(&role, &lease, &prompt, &paths, cancel.clone())
+        });
+        let mut result = match prepared {
             Ok(mut request) => {
                 // Qué matar llega apenas se lanza y va a `runs` (deuda R2): si el worker muere,
                 // la recuperación lo lee de la base.
@@ -757,6 +866,8 @@ impl Worker {
         // por buena: vuelve por infraestructura.
         let job_outcome = if report.ledger_pending && !spooled {
             JobOutcome::InfraFailure
+        } else if context_failed {
+            JobOutcome::ContextError
         } else {
             job_outcome_for(&result.outcome)
         };
@@ -915,6 +1026,101 @@ impl Worker {
         }
     }
 
+    /// Entradas de L1 y L2 de la corrida y compilación de las tres capas. Un error de contexto
+    /// (deriva de L0) no corta la vuelta: la corrida falla al prepararse.
+    async fn compile_context(
+        &self,
+        lease: &Lease,
+        issue: &issues::IssueRecord,
+        updates: &[IssueEventRecord],
+    ) -> Result<Result<CompiledPrompt, ContextError>, WorkerError> {
+        let (role, pinned) = self
+            .contexts
+            .get(&lease.role)
+            .expect("cada rol cargado tiene su contexto");
+        let mut conn = self.pool.acquire().await?;
+        let job = jobs::get(&mut conn, lease.job_id)
+            .await?
+            .ok_or(StoreError::NotFound {
+                entity: "job",
+                id: lease.job_id.as_uuid(),
+            })?;
+        let origin = match issue.created_from_event {
+            Some(id) => events::get(&mut conn, id).await?,
+            None => None,
+        };
+        // Eventos que cubre el job: las asociaciones `update` de `issue_events` (el router las
+        // pasa al job que absorbe la ventana). `create` ya es la tarea y `annotate` no despierta.
+        let updates: Vec<_> = updates
+            .iter()
+            .filter(|u| u.action == issue_events::Action::Update)
+            .collect();
+        let mut events = Vec::new();
+        for update in &updates[updates.len().saturating_sub(COVERED_EVENTS_LIMIT)..] {
+            let stored = events::get(&mut conn, update.event_id).await?;
+            let (kind, source, occurred_at) = match &stored {
+                Some(e) => (
+                    e.event.kind.as_str().to_owned(),
+                    serde_json::to_value(e.event.source)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default(),
+                    e.event.occurred_at.to_rfc3339(),
+                ),
+                None => (update.rule.clone(), String::new(), String::new()),
+            };
+            events.push(EventInput {
+                seq: update.seq,
+                kind,
+                source,
+                occurred_at,
+                summary: update.summary.clone(),
+            });
+        }
+        // Proyecto: el `subject` del evento de origen. Sin fuente de briefs todavía (ADR-0025).
+        let subject = origin.map(|o| o.event.subject).unwrap_or_default();
+        // El `subject` lo controla un tercero: lo que no es una línea segura no entra en L1
+        // (system prompt) y va a L2 como dato cercado.
+        let (project, rejected) =
+            ProjectContext::from_untrusted(subject.repo, subject.service, subject.env);
+        for field in &rejected {
+            tracing::warn!(
+                run_id = %lease.run_id,
+                field = field.name,
+                value = ?field.value,
+                "campo del proyecto inválido: fuera de L1, va a L2 como dato"
+            );
+        }
+        let wake = WakeContext {
+            title: issue.title.clone(),
+            body: issue.body.clone(),
+            attempts: u32::try_from(issue.attempts).unwrap_or(0),
+            max_attempts: u32::try_from(issue.max_attempts).unwrap_or(0),
+            requeue_reason: job.requeue_reason.map(requeue_text),
+            handoff: None,
+            events,
+            rejected_project_fields: rejected,
+        };
+        let compiled = self.compiler.compile(role, pinned, &project, &wake);
+        match &compiled {
+            Ok(prompt) => {
+                for (layer, section) in prompt.cut() {
+                    tracing::warn!(
+                        run_id = %lease.run_id,
+                        layer = ?layer,
+                        section = %section.id,
+                        status = ?section.status,
+                        "sección recortada u omitida por presupuesto de contexto"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo compilar el contexto");
+            }
+        }
+        Ok(compiled)
+    }
+
     async fn release_sandbox(&self, run_id: RunId) {
         let released = match self.pool.acquire().await {
             Ok(mut conn) => runs::release_sandbox(&mut conn, run_id).await,
@@ -928,12 +1134,14 @@ impl Worker {
 
     /// Directorio de trabajo nuevo con `HOME` y spool propios. En modo docker el `cwd` se
     /// monta en `/workspace` y `input/` del spool, de solo lectura, en `/ak`; el resto del
-    /// spool y el `HOME` del worker quedan fuera del contenedor.
+    /// spool y el `HOME` del worker quedan fuera del contenedor. L0+L1 van como system prompt
+    /// (`input/l0_l1.txt`) y L2 por stdin (copia en `l2.txt` del spool); `context.json` (spool)
+    /// es el reporte de la compilación (ids y tokens, sin contenido).
     fn prepare_request(
         &self,
         role: &Role,
         lease: &Lease,
-        issue: &issues::IssueRecord,
+        prompt: &CompiledPrompt,
         paths: &RunPaths,
         cancel: CancelFlag,
     ) -> Result<RunRequest, WorkerError> {
@@ -943,8 +1151,18 @@ impl Worker {
         };
         // `cwd` nuevo (falla si existe), `.home` y spool 0700 fuera del `cwd`.
         paths.create().map_err(|e| io(&paths.workdir, e))?;
-        let prompt = paths.input.join("l0_l1.txt");
-        std::fs::write(&prompt, l0_prompt(role)).map_err(|e| io(&prompt, e))?;
+        let rendered = prompt.render(&ProfileBreakpoints(
+            first_profile(role).capabilities().cache_breakpoints(),
+        ));
+        let system_prompt_file = paths.input.join("l0_l1.txt");
+        std::fs::write(&system_prompt_file, rendered.system_prompt())
+            .map_err(|e| io(&system_prompt_file, e))?;
+        let task = rendered.wake_message();
+        let l2_file = paths.spool.join("l2.txt");
+        std::fs::write(&l2_file, &task).map_err(|e| io(&l2_file, e))?;
+        let report_file = paths.spool.join("context.json");
+        std::fs::write(&report_file, prompt.report_json().to_string())
+            .map_err(|e| io(&report_file, e))?;
         // Settings explícitos (la CLI corre con `--setting-sources=`): en docker, el hook de
         // RTK (E3-S3, ADR-0029) desde `input/`, que el contenedor ve de solo lectura en /ak.
         // En host no hay RTK garantizado: sin hooks (lo avisa el arranque). El PEP, después.
@@ -1010,7 +1228,7 @@ impl Worker {
             append_system_prompt_file: None,
             settings_file: input.join("settings.json"),
             mcp_config: None,
-            task: format!("{}\n\n{}", issue.title, issue.body),
+            task,
             resume_session: None,
             env,
             timeout: role.run_timeout.unwrap_or(self.config.default_run_timeout),
@@ -1195,18 +1413,28 @@ pub fn job_outcome_for(outcome: &RunOutcome) -> JobOutcome {
     }
 }
 
-/// L0 del rol: solo datos del rol, nada de la corrida (invariante 4, idéntico byte a byte).
-/// Provisional hasta el compilador de contexto (E10).
-pub fn l0_prompt(role: &Role) -> String {
-    let tools = first_profile(role).spec().tools.join(", ");
-    format!(
-        "Sos un agente autónomo del rol `{name}` de AgentKernel.\n\
-         Trabajás solo dentro del directorio actual, que es propio de esta corrida.\n\
-         Herramientas disponibles: {tools}.\n\
-         La tarea llega por la entrada estándar. Cumplila sin pedir confirmación y terminá con \
-         un resumen breve de lo que hiciste.\n",
-        name = role.name,
-    )
+/// Breakpoints de cache del perfil (ADR-0006) como política del compilador de contexto. La CLI
+/// devuelve el Null Object: prefijo plano, sin marcas.
+struct ProfileBreakpoints(&'static dyn CacheBreakpoints);
+
+impl BreakpointPolicy for ProfileBreakpoints {
+    fn breakpoint(&self, layer: Layer) -> Option<CacheTtl> {
+        self.0.breakpoint(match layer {
+            Layer::L0 => PromptLayer::L0,
+            Layer::L1 => PromptLayer::L1,
+            Layer::L2 => PromptLayer::L2,
+        })
+    }
+}
+
+fn requeue_text(reason: issues::RequeueReason) -> String {
+    match reason {
+        issues::RequeueReason::ApprovalGranted => "aprobación concedida",
+        issues::RequeueReason::RecoverableFailure => "falla recuperable del intento anterior",
+        issues::RequeueReason::Reset => "reinicio del issue",
+        issues::RequeueReason::Reopen => "reapertura por un humano",
+    }
+    .to_owned()
 }
 
 fn first_profile(role: &Role) -> &Profile {

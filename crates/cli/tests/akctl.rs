@@ -54,10 +54,12 @@ impl Env {
         let app = ak_store::connect_with(app_options, 4).await.unwrap();
         let admin_options = ak_store::admin_options_for(&pool.connect_options()).unwrap();
         let admin = ak_store::connect_with(admin_options, 1).await.unwrap();
+        // El dueño hace de operador humano (E8-S3, ADR-0026).
         let router = ak_api::router(ApiState {
             pool: app,
             roles: Arc::from(Vec::new()),
             traces: None,
+            operator: Some(pool.clone()),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -153,6 +155,7 @@ async fn new_issue(pool: &PgPool, tenant: TenantId, title: &str) -> IssueRecord 
             max_attempts: 3,
             max_pending_reentries: 3,
             priority: 0,
+            objective_id: None,
             channel: "test",
             requested_by: "test".into(),
             event_id: EventId::from_uuid(Uuid::now_v7()),
@@ -661,4 +664,123 @@ async fn key_create_and_revoke_need_the_admin_role(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(keys, 2, "solo las keys del rol administrativo");
+}
+
+/// E8-S3: `objective create|show|kr add|close`, `objectives` e `issue create --objective`, por el
+/// binario real contra la API.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn objectives_are_defined_listed_and_closed(pool: PgPool) {
+    let env = Env::new(&pool).await;
+    let operate = env.key("ana", &[Scope::Operate]).await;
+    let read = env.key("ana", &[Scope::Read]).await;
+    let create = [
+        "objective",
+        "create",
+        "--title",
+        "API rápida",
+        "--owner-role",
+        "dev",
+        "--kr",
+        "p95_latency_ms < 300 prometheus histogram_quantile(0.95, x) * 1000",
+        "--json",
+    ];
+
+    env.api(Some(&read), &create).await.expect(EXIT_FORBIDDEN);
+    let created = env.api(Some(&operate), &create).await;
+    let created = created.expect(EXIT_OK).json();
+    assert_eq!(created["created_by"], "ana");
+    assert_eq!(
+        created["key_results"][0]["query"],
+        "histogram_quantile(0.95, x) * 1000"
+    );
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    let added = env
+        .api(
+            Some(&operate),
+            &[
+                "objective",
+                "kr",
+                "add",
+                &id,
+                "--metric",
+                "issues",
+                "--op",
+                ">=",
+                "--target",
+                "2",
+                "--source",
+                "verifier",
+                "--query",
+                "issues_done",
+            ],
+        )
+        .await;
+    assert!(added.expect(EXIT_OK).stdout.contains("agregado"));
+    env.api(
+        Some(&operate),
+        &[
+            "objective",
+            "kr",
+            "add",
+            &id,
+            "--metric",
+            "m",
+            "--op",
+            "<",
+            "--target",
+            "1",
+            "--source",
+            "verifier",
+            "--query",
+            "otra",
+        ],
+    )
+    .await
+    .expect(EXIT_USAGE);
+
+    let issue = env
+        .api(
+            Some(&operate),
+            &[
+                "issue",
+                "create",
+                "--role",
+                "dev",
+                "--title",
+                "bajar latencia",
+                "--objective",
+                &id,
+                "--json",
+            ],
+        )
+        .await;
+    assert_eq!(issue.expect(EXIT_OK).json()["objective_id"], id.as_str());
+
+    let shown = env.api(Some(&read), &["objective", "show", &id]).await;
+    let text = &shown.expect(EXIT_OK).stdout;
+    assert!(
+        text.contains("p95_latency_ms < 300") && text.contains("issues >= 2"),
+        "{text}"
+    );
+    let listed = env
+        .api(Some(&read), &["objectives", "--status", "active", "--json"])
+        .await;
+    assert_eq!(listed.expect(EXIT_OK).json().as_array().unwrap().len(), 1);
+    env.api(
+        Some(&read),
+        &["objective", "show", &Uuid::now_v7().to_string()],
+    )
+    .await
+    .expect(EXIT_NOT_FOUND);
+
+    env.api(Some(&read), &["objective", "close", &id])
+        .await
+        .expect(EXIT_FORBIDDEN);
+    let closed = env.api(Some(&operate), &["objective", "close", &id]).await;
+    assert!(closed.expect(EXIT_OK).stdout.contains("closed"));
+    env.api(Some(&operate), &["objective", "close", &id])
+        .await
+        .expect(EXIT_CONFLICT);
+    env.api(None, &["objectives"]).await.expect(EXIT_USAGE);
 }

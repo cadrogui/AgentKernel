@@ -18,6 +18,8 @@ pub enum BlockReason {
     LeaseExhausted,
     /// Se agotaron las reentradas por eventos pendientes (eco del propio agente o tormenta).
     PendingEventsLimit,
+    /// No se pudo compilar el contexto de la corrida (E10-S1): reintentar no lo arregla.
+    ContextError,
 }
 
 impl BlockReason {
@@ -27,6 +29,7 @@ impl BlockReason {
             Self::HumanCancel => "human_cancel",
             Self::LeaseExhausted => "lease_exhausted",
             Self::PendingEventsLimit => "pending_events_limit",
+            Self::ContextError => "context_error",
         }
     }
 
@@ -36,6 +39,7 @@ impl BlockReason {
             "human_cancel" => Self::HumanCancel,
             "lease_exhausted" => Self::LeaseExhausted,
             "pending_events_limit" => Self::PendingEventsLimit,
+            "context_error" => Self::ContextError,
             _ => {
                 return Err(StoreError::Corrupt {
                     column: "block_reason",
@@ -193,12 +197,39 @@ pub struct IssueRecord {
 }
 
 pub async fn create(conn: &mut PgConnection, issue: &NewIssue) -> Result<IssueRecord, StoreError> {
+    insert(conn, issue, "")
+        .await?
+        .ok_or(StoreError::Invalid("el insert de issues no devolvió fila"))
+}
+
+/// Como [`create`], salvo que ya haya un issue activo con la misma huella (índice único
+/// `issues_one_active_per_fingerprint`): entonces no crea nada y devuelve `None`. Con dos
+/// transacciones en paralelo, la segunda espera a la primera y no duplica (E2-S1, QA).
+pub async fn create_unless_fingerprint_active(
+    conn: &mut PgConnection,
+    issue: &NewIssue,
+) -> Result<Option<IssueRecord>, StoreError> {
+    insert(
+        conn,
+        issue,
+        "ON CONFLICT (tenant_id, fingerprint)
+            WHERE fingerprint IS NOT NULL AND state NOT IN ('done', 'failed') DO NOTHING",
+    )
+    .await
+}
+
+async fn insert(
+    conn: &mut PgConnection,
+    issue: &NewIssue,
+    on_conflict: &str,
+) -> Result<Option<IssueRecord>, StoreError> {
     let row = sqlx::query(&format!(
         "INSERT INTO issues (tenant_id, objective_id, title, body, priority, risk_class,
             fingerprint, role, correlation_id, created_from_event, last_event_seq,
             max_attempts, max_pending_reentries)
          VALUES ($1, $2, $3, $4, $5, $6::risk_class, $7, $8, $9, $10,
             COALESCE((SELECT seq FROM events WHERE id = $10), 0), $11, $12)
+         {on_conflict}
          RETURNING {COLUMNS}"
     ))
     .bind(issue.tenant_id.as_uuid())
@@ -213,9 +244,9 @@ pub async fn create(conn: &mut PgConnection, issue: &NewIssue) -> Result<IssueRe
     .bind(issue.created_from_event.map(|id| id.as_uuid()))
     .bind(to_db(issue.max_attempts)?)
     .bind(to_db(issue.max_pending_reentries)?)
-    .fetch_one(conn)
+    .fetch_optional(conn)
     .await?;
-    decode(&row)
+    row.as_ref().map(decode).transpose()
 }
 
 pub async fn get(conn: &mut PgConnection, id: IssueId) -> Result<Option<IssueRecord>, StoreError> {
@@ -449,6 +480,82 @@ pub async fn lock_actionable(
     rows.iter().map(decode).collect()
 }
 
+/// Issue creado a partir de ese evento (`created_from_event`), si existe.
+pub async fn find_by_origin_event(
+    conn: &mut PgConnection,
+    event_id: EventId,
+) -> Result<Option<IssueRecord>, StoreError> {
+    let row = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM issues WHERE created_from_event = $1"
+    ))
+    .bind(event_id.as_uuid())
+    .fetch_optional(conn)
+    .await?;
+    row.as_ref().map(decode).transpose()
+}
+
+/// Issue no terminal (ni `done` ni `failed`) con esa huella, bloqueado; el más antiguo si hay
+/// varios. Es el destino de `update_issue` y `annotate` del router (E2-S1).
+pub async fn find_active_by_fingerprint(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    fingerprint: &str,
+) -> Result<Option<IssueRecord>, StoreError> {
+    let row = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM issues
+         WHERE tenant_id = $1 AND fingerprint = $2 AND state NOT IN ('done', 'failed')
+         ORDER BY created_at, id
+         LIMIT 1
+         FOR UPDATE"
+    ))
+    .bind(tenant.as_uuid())
+    .bind(fingerprint)
+    .fetch_optional(conn)
+    .await?;
+    row.as_ref().map(decode).transpose()
+}
+
+/// Issues `leased` con eventos sin job y sin job en cola: el scheduler les crea el job que
+/// espera a que termine la corrida actual (E2-S2).
+pub async fn lock_leased_with_pending(
+    conn: &mut PgConnection,
+    limit: i64,
+) -> Result<Vec<IssueRecord>, StoreError> {
+    let rows = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM issues i
+         WHERE i.state = 'leased'
+           AND EXISTS (SELECT 1 FROM issue_events ie
+                       WHERE ie.issue_id = i.id AND ie.job_id IS NULL AND ie.action <> 'annotate')
+           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.issue_id = i.id AND j.state = 'queued')
+         ORDER BY i.priority DESC, i.created_at, i.id
+         LIMIT $1
+         FOR UPDATE SKIP LOCKED"
+    ))
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(decode).collect()
+}
+
+/// Trabajo que llegó durante la corrida y que todavía nadie atendió: evento nuevo por contador,
+/// evento asociado sin job, o un job en cola esperando detrás del arrendado (E2-S2).
+pub async fn has_pending_work(conn: &mut PgConnection, id: IssueId) -> Result<bool, StoreError> {
+    sqlx::query_scalar(
+        "SELECT i.last_event_seq > i.handled_seq
+            OR EXISTS (SELECT 1 FROM issue_events ie
+                       WHERE ie.issue_id = i.id AND ie.job_id IS NULL AND ie.action <> 'annotate')
+            OR EXISTS (SELECT 1 FROM jobs j WHERE j.issue_id = i.id AND j.state = 'queued')
+         FROM issues i WHERE i.id = $1",
+    )
+    .bind(id.as_uuid())
+    .fetch_optional(conn)
+    .await?
+    .ok_or(StoreError::NotFound {
+        entity: "issue",
+        id: id.as_uuid(),
+    })
+}
+
 /// Asocia un evento al issue: si su `seq` es nuevo, el issue vuelve a ser accionable (E2-S5).
 /// La llegada de un evento nunca reinicia `pending_reentries`: un eco tardío del propio agente
 /// llega con el issue ya en `queued` y no se distingue de uno externo (re-QA). Solo lo reinician
@@ -526,6 +633,8 @@ pub struct IssueRequest {
     pub max_attempts: u32,
     pub max_pending_reentries: u32,
     pub priority: i32,
+    /// Objetivo al que contribuye (E8-S3). La base exige que esté activo y sea del tenant.
+    pub objective_id: Option<Uuid>,
     /// Canal de entrada (`akctl`, `api`): prefijo de `dedupe_key` y `raw_ref`.
     pub channel: &'static str,
     /// Quién lo pidió; queda en `payload.requested_by` del evento.
@@ -549,10 +658,15 @@ pub async fn request(
         "role": request.role,
         "title": request.title,
         "body": request.body,
+        "priority": request.priority,
+        "max_attempts": request.max_attempts,
         "requested_by": request.requested_by,
     });
     if let Some(cmd) = &request.verify_cmd {
         payload["verify_cmd"] = serde_json::Value::String(cmd.clone());
+    }
+    if let Some(objective) = request.objective_id {
+        payload["objective_id"] = serde_json::Value::String(objective.to_string());
     }
     let channel = request.channel;
     let event_id = request.event_id;
@@ -573,7 +687,7 @@ pub async fn request(
         conn,
         &NewIssue {
             tenant_id: request.tenant_id,
-            objective_id: None,
+            objective_id: request.objective_id,
             title: request.title.clone(),
             body: request.body.clone(),
             priority: request.priority,

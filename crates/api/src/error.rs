@@ -34,6 +34,8 @@ pub enum ApiError {
     NotImplemented(&'static str),
     #[error("{0}")]
     Gone(String),
+    #[error("{0}")]
+    Unavailable(&'static str),
     #[error("error interno")]
     Internal,
 }
@@ -50,6 +52,7 @@ impl ApiError {
             Self::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             Self::NotImplemented(_) => (StatusCode::NOT_IMPLEMENTED, "not_implemented"),
             Self::Gone(_) => (StatusCode::GONE, "gone"),
+            Self::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         }
     }

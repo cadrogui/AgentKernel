@@ -61,14 +61,19 @@ pub struct JobRecord {
     pub requeue_reason: Option<RequeueReason>,
     /// `issues.handled_seq` al crear el job (lo fija el insert, no quien llama).
     pub handled_seq_before: i64,
+    /// Eventos asociados al issue que cubre este job (`issue_events.job_id`, E2-S2).
+    pub covered_events: i64,
 }
 
 impl JobRecord {
     /// Motivo accionable medido sobre los datos (E2-S5): un evento posterior a lo que ya estaba
     /// atendido al crear el job, o un reencolado con motivo registrado. Un lease de un job sin
     /// ninguno de los dos es un wake ocioso.
+    /// También cuenta un evento asociado fuera de orden (`seq` menor que lo atendido): lo cubre
+    /// el job aunque los contadores no lo vean (deuda de ADR-0003).
     pub fn has_actionable_reason(&self) -> bool {
         self.requeue_reason.is_some()
+            || self.covered_events > 0
             || self
                 .trigger_seq
                 .is_some_and(|seq| seq > self.handled_seq_before)
@@ -87,8 +92,8 @@ pub struct JobTransition {
 
 /// Inserta el job. El motivo (`trigger`, `trigger_seq`, `requeue_reason`, `handled_seq_before`)
 /// lo deriva el SQL del issue en ese momento, no quien llama. Devuelve `None` si el issue ya
-/// tiene un job activo (`queued` o `leased`): el índice único `jobs_one_active_per_issue` es la
-/// barrera contra duplicados.
+/// tiene un job en cola: el índice único `jobs_one_queued_per_issue` es la barrera contra
+/// duplicados. Puede haber además uno arrendado (el nuevo espera detrás, E2-S2).
 pub async fn insert(
     conn: &mut PgConnection,
     job: &NewJob,
@@ -101,7 +106,7 @@ pub async fn insert(
             CASE WHEN i.last_event_seq > i.handled_seq THEN i.last_event_seq END,
             i.requeue_reason, i.handled_seq
          FROM issues i WHERE i.id = $2
-         ON CONFLICT (issue_id) WHERE state IN ('queued', 'leased') DO NOTHING
+         ON CONFLICT (issue_id) WHERE state = 'queued' DO NOTHING
          RETURNING {COLUMNS}"
     ))
     .bind(job.tenant_id.as_uuid())
@@ -203,7 +208,14 @@ pub async fn lease(
     worker_id: &str,
     lease_until: DateTime<Utc>,
 ) -> Result<JobTransition, StoreError> {
-    transition(conn, id, JobEvent::Lease, Some((worker_id, lease_until))).await
+    transition(
+        conn,
+        id,
+        JobEvent::Lease,
+        Some((worker_id, lease_until)),
+        None,
+    )
+    .await
 }
 
 /// Cualquier otro evento del job: libera el lease (worker y vencimiento quedan en NULL).
@@ -222,8 +234,55 @@ pub async fn release(
         | JobEvent::Cancel
         | JobEvent::ExpireLease
         | JobEvent::ExhaustLease
-        | JobEvent::AbortBudget => transition(conn, id, event, None).await,
+        | JobEvent::AbortBudget
+        | JobEvent::Supersede => transition(conn, id, event, None, None).await,
     }
+}
+
+/// El job en cola del issue (a lo sumo uno), bloqueado.
+pub async fn lock_queued_for_issue(
+    conn: &mut PgConnection,
+    issue_id: IssueId,
+) -> Result<Option<JobRecord>, StoreError> {
+    let row = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM jobs j WHERE j.issue_id = $1 AND j.state = 'queued' FOR UPDATE"
+    ))
+    .bind(issue_id.as_uuid())
+    .fetch_optional(conn)
+    .await?;
+    row.as_ref().map(decode).transpose()
+}
+
+/// Cancela el job en cola del issue (`Supersede`, queued → cancelled) y pasa los eventos que
+/// cubría a `into` (el job que lo absorbe), si hay uno. Devuelve el job cancelado. Quien llama
+/// tiene bloqueado el issue.
+pub async fn supersede_queued(
+    conn: &mut PgConnection,
+    issue_id: IssueId,
+    into: Option<JobId>,
+) -> Result<Option<JobId>, StoreError> {
+    let Some(waiting) = lock_queued_for_issue(conn, issue_id).await? else {
+        return Ok(None);
+    };
+    transition(conn, waiting.id, JobEvent::Supersede, None, None).await?;
+    if let Some(into) = into {
+        sqlx::query("UPDATE issue_events SET job_id = $2 WHERE job_id = $1")
+            .bind(waiting.id.as_uuid())
+            .bind(into.as_uuid())
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(Some(waiting.id))
+}
+
+/// Falla no reintentable (E10-S1, p. ej. el contexto no compila): job `failed` e issue
+/// `blocked` con `reason`, por la misma transición que un lease agotado.
+pub async fn release_unrecoverable(
+    conn: &mut PgConnection,
+    id: JobId,
+    reason: BlockReason,
+) -> Result<JobTransition, StoreError> {
+    transition(conn, id, JobEvent::ExhaustLease, None, Some(reason)).await
 }
 
 /// Heartbeat: extiende el lease solo si sigue siendo de `worker_id`. Devuelve el nuevo
@@ -252,6 +311,7 @@ async fn transition(
     id: JobId,
     event: JobEvent,
     lease: Option<(&str, DateTime<Utc>)>,
+    block_override: Option<BlockReason>,
 ) -> Result<JobTransition, StoreError> {
     // Orden de locks fijo en todo el crate y el scheduler: job y después issue.
     let row = sqlx::query(
@@ -275,7 +335,10 @@ async fn transition(
 
     let mut job = Job::restore(id, issue_id, job_state, attempts);
     job.apply(event)?;
-    let issue = issue_before.apply(event.into())?;
+    let issue = match event.issue_event() {
+        Some(issue_event) => issue_before.apply(issue_event)?,
+        None => issue_before,
+    };
 
     let (worker_id, lease_until) = match lease {
         Some((worker, until)) => (Some(worker), Some(until)),
@@ -293,7 +356,7 @@ async fn transition(
     .bind(lease_until)
     .execute(&mut *conn)
     .await?;
-    let block_reason = match event {
+    let block_reason = block_override.or(match event {
         JobEvent::Cancel => Some(BlockReason::HumanCancel),
         JobEvent::ExhaustLease => Some(BlockReason::LeaseExhausted),
         JobEvent::Lease
@@ -301,9 +364,12 @@ async fn transition(
         | JobEvent::CompleteAwaitingApproval
         | JobEvent::Fail
         | JobEvent::ExpireLease
-        | JobEvent::AbortBudget => None,
-    };
-    issues::set_state(conn, issue_id, issue, block_reason).await?;
+        | JobEvent::AbortBudget
+        | JobEvent::Supersede => None,
+    });
+    if event.issue_event().is_some() {
+        issues::set_state(conn, issue_id, issue, block_reason).await?;
+    }
 
     Ok(JobTransition {
         job: job.state(),
@@ -318,7 +384,8 @@ async fn transition(
 const COLUMNS: &str = "j.id, j.tenant_id, j.issue_id, j.role, j.state::text AS state, j.priority,
     j.lease_until, j.worker_id, j.attempts, j.max_attempts, j.not_before, j.coalesce_key,
     j.trigger::text AS trigger, j.trigger_seq, j.requeue_reason::text AS requeue_reason,
-    j.handled_seq_before";
+    j.handled_seq_before,
+    (SELECT count(*) FROM issue_events ie WHERE ie.job_id = j.id) AS covered_events";
 
 fn decode(row: &sqlx::postgres::PgRow) -> Result<JobRecord, StoreError> {
     let state: String = row.try_get("state")?;
@@ -344,6 +411,7 @@ fn decode(row: &sqlx::postgres::PgRow) -> Result<JobRecord, StoreError> {
             .map(RequeueReason::parse)
             .transpose()?,
         handled_seq_before: row.try_get("handled_seq_before")?,
+        covered_events: row.try_get("covered_events")?,
     })
 }
 
