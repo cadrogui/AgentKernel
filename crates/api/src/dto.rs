@@ -88,6 +88,7 @@ pub enum BlockReasonDto {
     LeaseExhausted,
     ProviderUnavailable,
     PendingEventsLimit,
+    ContextError,
 }
 
 impl From<BlockReason> for BlockReasonDto {
@@ -98,6 +99,7 @@ impl From<BlockReason> for BlockReasonDto {
             BlockReason::LeaseExhausted => Self::LeaseExhausted,
             BlockReason::ProviderUnavailable => Self::ProviderUnavailable,
             BlockReason::PendingEventsLimit => Self::PendingEventsLimit,
+            BlockReason::ContextError => Self::ContextError,
         }
     }
 }

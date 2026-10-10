@@ -14,6 +14,7 @@ use ak_domain::{
     CanonicalEvent, DedupeKey, EventId, EventKind, EventSource, IssueEvent, IssueId, IssueState,
     JobEvent, JobId, JobState, RawRef, RunEvent, RunId, Subject, TenantId,
 };
+use ak_store::issues::BlockReason;
 use ak_store::jobs::{JobRecord, NewJob};
 use ak_store::runs::{NewRun, RunEnd, RunOutcome};
 use ak_store::{PgConnection, PgPool, StoreError, events, issue_events, issues, jobs, runs};
@@ -158,6 +159,9 @@ pub enum JobOutcome {
     /// no se vuelve a arrendar antes de `retry_after` y, con los intentos agotados, el issue
     /// queda `blocked` con `provider_unavailable`.
     ProviderUnavailable { retry_after: Duration },
+    /// No se pudo compilar el contexto (E10-S1): no reintentable. Job → `failed`, issue →
+    /// `blocked` con `context_error`.
+    ContextError,
 }
 
 /// Resultado de un checkout con tope diario de corridas.
@@ -511,6 +515,22 @@ impl Scheduler {
                 RunEvent::AbortBudget,
                 RunOutcome::AbortedBudget,
             ),
+            JobOutcome::ContextError => {
+                let transition =
+                    jobs::release_unrecoverable(&mut tx, job.id, BlockReason::ContextError).await?;
+                let finished = end_run(
+                    &mut tx,
+                    &job,
+                    transition,
+                    RunEvent::Fail,
+                    RunOutcome::Failed,
+                    now,
+                )
+                .await?;
+                tx.commit().await?;
+                self.record_end(&job.role, finished.progressed);
+                return Ok(finished);
+            }
             JobOutcome::InfraFailure | JobOutcome::ProviderUnavailable { .. } => {
                 let cause = match outcome {
                     JobOutcome::ProviderUnavailable { retry_after } => {
@@ -600,7 +620,7 @@ impl Scheduler {
         };
         let block = match cause {
             ExpiryCause::ProviderUnavailable { .. } if exhausted => {
-                Some(issues::BlockReason::ProviderUnavailable)
+                Some(BlockReason::ProviderUnavailable)
             }
             ExpiryCause::LeaseExpired
             | ExpiryCause::InfraFailure
@@ -666,12 +686,24 @@ async fn end_job_with(
     run_event: RunEvent,
     outcome: RunOutcome,
     now: DateTime<Utc>,
-    exhausted_reason: Option<issues::BlockReason>,
+    exhausted_reason: Option<BlockReason>,
 ) -> Result<Finished, SchedulerError> {
     let transition = match exhausted_reason {
-        Some(reason) => jobs::exhaust(conn, job.id, reason).await?,
+        Some(reason) => jobs::release_unrecoverable(conn, job.id, reason).await?,
         None => jobs::release(conn, job.id, job_event).await?,
     };
+    end_run(conn, job, transition, run_event, outcome, now).await
+}
+
+/// Cierra la corrida activa del job después de su transición.
+async fn end_run(
+    conn: &mut PgConnection,
+    job: &JobRecord,
+    transition: jobs::JobTransition,
+    run_event: RunEvent,
+    outcome: RunOutcome,
+    now: DateTime<Utc>,
+) -> Result<Finished, SchedulerError> {
     let progressed = match runs::active_for_job(conn, job.id).await? {
         Some(run) => {
             let end = RunEnd {

@@ -101,6 +101,9 @@ struct RoleFile {
     /// Perfil para el wake siguiente a una falla transitoria del proveedor (ADR-0030).
     #[serde(default)]
     fallback_profile: Option<String>,
+    /// `[context]` (charter y presupuestos por capa): lo lee y valida `ak-context` (E10-S1).
+    #[serde(default, rename = "context")]
+    _context: Option<toml::Table>,
     profiles: Vec<ProfileEntry>,
 }
 

@@ -239,16 +239,6 @@ pub async fn release(
     }
 }
 
-/// leased → failed por intentos agotados, con el motivo de bloqueo del issue que corresponda
-/// a la causa (`lease_exhausted` o `provider_unavailable`, ADR-0030).
-pub async fn exhaust(
-    conn: &mut PgConnection,
-    id: JobId,
-    reason: BlockReason,
-) -> Result<JobTransition, StoreError> {
-    transition(conn, id, JobEvent::ExhaustLease, None, Some(reason)).await
-}
-
 /// No se vuelve a arrendar antes de `at` (backoff tras una falla del proveedor, ADR-0030).
 pub async fn set_not_before(
     conn: &mut PgConnection,
@@ -299,6 +289,17 @@ pub async fn supersede_queued(
     Ok(Some(waiting.id))
 }
 
+/// Falla no reintentable (E10-S1, p. ej. el contexto no compila) o intentos agotados por el
+/// proveedor (ADR-0030): job `failed` e issue `blocked` con `reason`, por la misma transición
+/// que un lease agotado.
+pub async fn release_unrecoverable(
+    conn: &mut PgConnection,
+    id: JobId,
+    reason: BlockReason,
+) -> Result<JobTransition, StoreError> {
+    transition(conn, id, JobEvent::ExhaustLease, None, Some(reason)).await
+}
+
 /// Heartbeat: extiende el lease solo si sigue siendo de `worker_id`. Devuelve el nuevo
 /// vencimiento, o `None` si el lease ya no le pertenece (vencido y reasignado, o terminado).
 pub async fn extend_lease(
@@ -325,7 +326,7 @@ async fn transition(
     id: JobId,
     event: JobEvent,
     lease: Option<(&str, DateTime<Utc>)>,
-    exhausted_reason: Option<BlockReason>,
+    block_override: Option<BlockReason>,
 ) -> Result<JobTransition, StoreError> {
     // Orden de locks fijo en todo el crate y el scheduler: job y después issue.
     let row = sqlx::query(
@@ -370,9 +371,9 @@ async fn transition(
     .bind(lease_until)
     .execute(&mut *conn)
     .await?;
-    let block_reason = match event {
+    let block_reason = block_override.or(match event {
         JobEvent::Cancel => Some(BlockReason::HumanCancel),
-        JobEvent::ExhaustLease => Some(exhausted_reason.unwrap_or(BlockReason::LeaseExhausted)),
+        JobEvent::ExhaustLease => Some(BlockReason::LeaseExhausted),
         JobEvent::Lease
         | JobEvent::Complete
         | JobEvent::CompleteAwaitingApproval
@@ -380,7 +381,7 @@ async fn transition(
         | JobEvent::ExpireLease
         | JobEvent::AbortBudget
         | JobEvent::Supersede => None,
-    };
+    });
     if event.issue_event().is_some() {
         issues::set_state(conn, issue_id, issue, block_reason).await?;
     }

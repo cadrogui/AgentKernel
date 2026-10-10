@@ -20,6 +20,8 @@ pub enum BlockReason {
     ProviderUnavailable,
     /// Se agotaron las reentradas por eventos pendientes (eco del propio agente o tormenta).
     PendingEventsLimit,
+    /// No se pudo compilar el contexto de la corrida (E10-S1): reintentar no lo arregla.
+    ContextError,
 }
 
 impl BlockReason {
@@ -30,6 +32,7 @@ impl BlockReason {
             Self::LeaseExhausted => "lease_exhausted",
             Self::ProviderUnavailable => "provider_unavailable",
             Self::PendingEventsLimit => "pending_events_limit",
+            Self::ContextError => "context_error",
         }
     }
 
@@ -40,6 +43,7 @@ impl BlockReason {
             "lease_exhausted" => Self::LeaseExhausted,
             "provider_unavailable" => Self::ProviderUnavailable,
             "pending_events_limit" => Self::PendingEventsLimit,
+            "context_error" => Self::ContextError,
             _ => {
                 return Err(StoreError::Corrupt {
                     column: "block_reason",

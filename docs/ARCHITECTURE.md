@@ -121,7 +121,7 @@ Para el MVP, `ak-server` y `ak-worker` son dos binarios de un monolito modular (
 | Modelo del mundo | `crates/worldmodel` | Rust | Grafo tipado (servicio, repo, entorno, deploy, incidente, decisión) proyectado desde el event log | CQRS read model | 2 |
 | API | `crates/api` | Rust (axum, utoipa) | Contrato OpenAPI para UI, canales y CLI; auth | Hexagonal (puerto primario) | 1 |
 | CLI | `crates/cli` (`akctl`) | Rust | Operación por la API v1 con una key, aprobaciones autenticadas, administración de keys con el rol administrativo, `policy check` para el PEP del sandbox (ADR-0024) | Command | 1 |
-| Canal Slack | `crates/channels-slack` | Rust (slack-morphism, Socket Mode) | Tarjetas R3, comandos, digest, mapeo hilo↔issue | Adapter, Command | 1 |
+| Canal Slack | `crates/channels-slack` (binario `ak-slack`) | Rust (reqwest + tokio-tungstenite, Socket Mode; ADR-0027) | Tarjetas R3, comandos, digest, mapeo hilo↔issue; cliente de la API, sin base ni LLM | Adapter, Anti-corruption layer, Aggregator, Command | 1 |
 | Canal Teams | `python/teams-adapter` | Python (M365 Agents SDK, pydantic) | Lo mismo que Slack vía Adaptive Cards; habla con la API Rust | Adapter | 2 |
 | Supervisor | `crates/supervisor` | Rust (bollard) | Sandbox por corrida, límites, egress allowlist, inyección de credenciales, RTK, trazas | Bulkhead, Supervision tree | 1 |
 | Drivers | `crates/drivers` | Rust | `ExecutionPort`; arneses (Claude Code CLI, loop propio) × proveedores; decoradores de medición, presupuesto, reintento | Bridge, Adapter (anticorrupción), Decorator, Factory, Template Method, Null Object | 1–2 |
@@ -371,6 +371,7 @@ Máximo 4.000 tokens; se construye en menos de 10 segundos.
 ```text
 vuelta: reap_expired → schedule_actionable → [tope diario] → checkout_for_roles(roles cargados − pausados)
 corrida: start_run → cwd AK_WORKSPACES_DIR/<run_id> (.home aislado) + spool AK_WORKSPACES_DIR/.spool/<run_id> (0700, input/ con prompt)
+         → contexto (E10-S1): compilar L0/L1/L2, runs.l0_hash, input/l0_l1.txt + L2 por stdin (si no compila: ContextError)
          → perfil (plan de reintento de la corrida anterior o el primero; runs.profile)
          → heartbeat ttl/3 ∥ ExecutionStack::run en spawn_blocking (medición → telemetría → presupuesto → reintento → redacción
            → Profile::run, timeout del rol; launcher host o docker; on_spawn → runs.sandbox_*; el arnés escribe stream.jsonl;
@@ -384,6 +385,7 @@ JobOutcome: Completed|MaxTurns → Completed · AbortedBudget → AbortedBudget 
             (= InfraFailure + jobs.not_before con backoff; agotado → blocked/provider_unavailable)
             · Timeout|Cancelled|Spawn|DriverPanic|NotLoggedIn|UsageLimit|RateLimited → InfraFailure
             · OutOfMemory|Api|Execution|CorruptOutput|MissingResult → Failed
+            · contexto que no compila (E10-S1) → ContextError: job failed, issue blocked (context_error), sin reintento
 verificador: corrida fallida → falla · comando (issue > rol): sh -c en el cwd, exit 0 = pass · sin comando: solo Completed pasa
 ```
 
@@ -408,6 +410,7 @@ POST /v1/approvals/{id}/approve|reject      (approve; 501 hasta E6-S3)
 GET  /v1/objectives[?status]  /v1/objectives/{id}  /v1/key_results/{id}          (read)
 POST /v1/objectives  /v1/objectives/{id}/key_results  /v1/objectives/{id}/close (operate;
                                             conexión de operador; 503 sin ella; ADR-0026)
+GET|PUT /v1/issues/{id}/threads/{slack|teams}  (read | operate; allowlist del tenant, 422 fuera; ADR-0027)
 GET  /openapi.json                          (sin auth)
 página:    { items, next_cursor|null }; limit 1..200 (50); keyset (momento, id) desc, events por seq
 ```
@@ -444,6 +447,24 @@ decidir:   ak-domain: met = comparator(current, target); progreso = algún KR se
 eventos:   key_result.changed (cada cambio de valor), objective.stalled, objective.done;
            correlation_id = id del objetivo; no se asocian a issues (no crean corridas)
 
+### 8.8 Canal Slack (E7-S1, E7-S3, ADR-0027)
+
+```text
+proceso:   ak-slack, cliente de /v1 con key read+operate; sin base, sin LLM, sin puerto de escucha
+entrada:   apps.connections.open (xapp-) → wss → frame con envelope_id → ack inmediato
+           → dedupe (envelope_id, event_id) → mpsc → interacciones
+           disconnect / cierre tras hello → reconexión inmediata; error → backoff 1 s·2ⁿ (tope 60 s)
+identidad: (team_id, user_id) → humano en policies/approvers.toml; fuera de la lista → efímero
+           "no autorizado" y nada cambia. Decidir aprobaciones: E7-S2/E6-S3 (diseño en el ADR)
+salida:    GET /v1/events?cursor=<seq> cada AK_SLACK_POLL_MS (hasta el bus, E1-S5)
+           issue con hilo → al hilo │ incident.*|approval.*|breaker.* → al canal (abre hilo)
+           resto → digest, un mensaje por ventana AK_SLACK_DIGEST_SECS
+hilos:     channel_threads (tenant, issue, canal) → (conversation, thread); inmutable; alta solo por
+           bind_channel_thread: conversación en channel_allowlist (rol admin) + channel.thread_bound
+mensajes:  titular mrkdwn de tabla fija + datos en plain_text saneados; parse none, sin link_names
+           ni unfurls; tiempo real de un issue con hilo → al hilo con reply_broadcast
+```
+
 ## 9. Políticas de tokens
 
 ### 9.1 Capas del prompt
@@ -454,6 +475,30 @@ eventos:   key_result.changed (cada cambio de valor), objective.stalled, objecti
 | L1 | Brief del proyecto (sustituye a CLAUDE.md) | 1 h | proyecto |
 | L2 | Tarea, handoff, subgrafo de código con presupuesto, paquete de incidente | sin cache | wake |
 | Bajo demanda | Cuerpos de skills, memoria, archivos, tools diferidas | — | — |
+
+Implementación (E10-S1, ADR-0025): `crates/context` (`ak-context`) arma texto y hashes y nunca llama a un modelo (`lint-arch` lo revisa como `PROMPT_ONLY`).
+
+```text
+proveedores (en orden de render; prioridad entre paréntesis, más alta = se conserva primero)
+  L0  RoleIdentity: identity(255) rules(240) · RoleTools: tools(230) · RoleCharter: charter(200, recortable)
+      entrada: solo RoleContext (name, tools, [context].charter, [context.budgets])
+  L1  ProjectIdentity: project(200) · ProjectBrief: brief(100, recortable)
+  L2  IssueTask: task(255, obligatoria, cercada) attempt(210) rejected_project_fields(180, cercada) · PreviousHandoff: handoff(150, cercada)
+      · CoveredEvents: events_header(101, solo si entra algún evento) event:<seq>(100, cercados, empate por seq desc)
+datos de terceros: L1 solo con campos [A-Za-z0-9._/:-]{1,128} (el resto va a L2); L2 entre ~~~~ dato:<tipo> y ~~~~ fin:<tipo> (cerca fija; ~~~ del contenido escapado),
+      controles y bidi escapados; L0 dice que esos bloques son datos, no instrucciones
+obligatorias (identity, rules, task) que no entran → BudgetTooSmall; el worker lo comprueba al cargar el rol (check_role);
+      un ContextError en una corrida → JobOutcome::ContextError: job failed, issue blocked (context_error), sin reintento
+golden de L0: crates/context/tests/golden (just context-golden); lint-arch prohíbe reloj, pid, host y env en crates/context/src
+presupuesto por capa ([context.budgets], por defecto l0 4000 · l1 11000 · l2 24000; l0+l1 ≤ 15000)
+  por prioridad: entra entera → si es recortable, se corta al resto (+ marca) → si no, se omite; todo queda en el reporte
+tokens: HeuristicEstimator = ceil(bytes ASCII / 3) + caracteres no ASCII (determinista, subaditivo; margen en ADR-0025)
+L0: pin_l0 al cargar el rol → l0_hash = sha256(bytes de L0); cada compilación se verifica contra ese hash (L0Drift si difiere)
+render: NoBreakpoints (plano) | PrefixBreakpoints(ttl) (marca al final de L0 y L1); mismo texto y orden
+worker: runs.l0_hash (escritura única) · spool input/l0_l1.txt = L0 + "\n\n" + L1 · L2 por stdin (copia l2.txt) · context.json (ids y tokens)
+```
+
+L1 sale del `subject` del evento de origen (sin briefs todavía) y L2 de título y cuerpo del issue, el intento y los eventos que cubre el job según el router (`issue_events::for_job`, acción `update`, con su `summary`), como máximo los 50 más recientes, cada uno en su bloque cercado. La tarea de la corrida (stdin) es L2: ya no hay `task_text`.
 
 ### 9.2 TTL y agrupación
 
@@ -566,4 +611,4 @@ Implementación (E3-S1, ADR-0019): `AK_SANDBOX=docker` usa `ak_supervisor::Docke
 
 ## 14. Decisiones
 
-Ver `docs/adr/`. Las que condicionan todo lo anterior: ADR-0001 (lenguajes), ADR-0003 (cero wakes sin trabajo), ADR-0004 (prefijo propio), ADR-0007 (autonomía salvo R3), ADR-0010 (tokens ponderados). ADR-0018 fija el esqueleto vertical (worker integrado, verificador mínimo, `akctl`) y sus partes provisionales.
+Ver `docs/adr/`. Las que condicionan todo lo anterior: ADR-0001 (lenguajes), ADR-0003 (cero wakes sin trabajo), ADR-0004 (prefijo propio), ADR-0007 (autonomía salvo R3), ADR-0010 (tokens ponderados). ADR-0018 fija el esqueleto vertical (worker integrado, verificador mínimo, `akctl`) y sus partes provisionales. ADR-0025 fija el compilador de contexto por capas (presupuestos, hash de L0, heurística de tokens y render por proveedor).
