@@ -19,6 +19,12 @@
 #     coalesce_key  opcional en create_issue y update_issue: plantilla de la clave de agrupación
 #             (por defecto "<class>:<fingerprint>").
 #     procedure  direct_action.   reason  ignore (obligatorio: es la exclusión explícita).
+#     severity  opcional en create_issue y update_issue: low | normal (por defecto) | high |
+#             critical. Entra en la prioridad del job (E2-S4, ADR-0031): pesa más que todo lo
+#             demás; la severidad de un issue es la mayor que trajo alguno de sus eventos.
+#     human_mention  opcional en create_issue y update_issue (por defecto false): el evento es
+#             una mención humana directa; sube la prioridad del job que lo cubre. Los pedidos de
+#             un operador (issue.requested) cuentan siempre como mención humana.
 #   Rutas: kind, source, subject.{repo,pr,service,env,fingerprint}, payload.<a>.<b>.
 #   Plantillas: texto con {ruta}.
 #
@@ -54,6 +60,7 @@ role = "{payload.role}"
 priority = "{payload.priority}"
 risk = "R1"
 class = "operator"
+human_mention = true
 title = "{payload.title}"
 body = "{payload.body}"
 max_attempts = "{payload.max_attempts}"
@@ -141,6 +148,8 @@ role = "dev"
 priority = 40
 risk = "R1"
 class = "review"
+# Una revisión es un acto humano dirigido al PR del agente (el eco propio ya se anota).
+human_mention = true
 fingerprint = "github:pr:{subject.repo}#{subject.pr}"
 summary = ["payload.author", "payload.state", "payload.body", "payload.html_url"]
 
@@ -203,6 +212,7 @@ role = "sre"
 priority = 100
 risk = "R2"
 class = "urgent"
+severity = "critical"
 title = "Incidente crítico: {payload.alertname} en {subject.service}"
 body = "{payload.summary}"
 fingerprint = "alert:{subject.fingerprint}"
@@ -216,6 +226,7 @@ role = "sre"
 priority = 60
 risk = "R2"
 class = "incident"
+severity = "high"
 title = "Alerta {payload.alertname} en {subject.service}"
 body = "{payload.summary}"
 fingerprint = "alert:{subject.fingerprint}"
@@ -299,3 +310,17 @@ kind = "rules.*"
 source = "internal"
 action = "ignore"
 reason = "eventos del propio router"
+
+[[rule]]
+name = "router-reconcile"
+kind = "router.*"
+source = "internal"
+action = "ignore"
+reason = "alerta del reconciliador del router (ADR-0031): la ven la métrica y el canal (E7)"
+
+[[rule]]
+name = "bus-audit"
+kind = "bus.*"
+source = "internal"
+action = "ignore"
+reason = "auditoría de consumos del bus (ADR-0031); no se publica, la regla es defensa"

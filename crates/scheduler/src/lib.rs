@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
-//! Cola de trabajo con leases (E2-S3) y cero wakes sin trabajo (E2-S5, ADR-0003).
+//! Cola de trabajo con leases (E2-S3), cero wakes sin trabajo (E2-S5, ADR-0003) y prioridad
+//! con aging y bulkheads por rol y por tenant (E2-S4, ADR-0031).
 //!
 //! El scheduler decide; `ak-store` tiene el SQL y `ak-domain` valida cada transición.
 //! La vivacidad es del worker (lease + heartbeat), nunca del modelo.
@@ -23,11 +24,12 @@ use ak_ledger::{BudgetLevel, BudgetStatus, LedgerError, budgets};
 use ak_store::events::AppendOutcome;
 use ak_store::issues::BlockReason;
 use ak_store::issues::PauseReason;
-use ak_store::jobs::{JobRecord, NewJob};
+use ak_store::jobs::{JobRecord, NewJob, ReadyFilter};
 use ak_store::runs::{NewRun, RunEnd, RunOutcome};
 use ak_store::{PgConnection, PgPool, StoreError, events, issue_events, issues, jobs, runs};
 use chrono::{DateTime, TimeDelta, Utc};
 
+pub use ak_store::jobs::Bulkheads;
 pub use ak_telemetry::Metrics;
 pub use breaker::{BreakerConfig, BreakerTrip};
 pub use clock::{Clock, ManualClock};
@@ -83,6 +85,8 @@ impl LeaseConfig {
     }
 }
 
+pub const DEFAULT_AGING_PER_MINUTE: u32 = 10;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchedulerConfig {
     pub lease: LeaseConfig,
@@ -91,6 +95,11 @@ pub struct SchedulerConfig {
     pub default_max_attempts: u32,
     /// Tope de issues o jobs por pasada de `schedule_actionable` y `reap_expired`.
     pub batch_size: i64,
+    /// Puntos de prioridad por minuto de espera (aging, E2-S4). Con el valor por defecto, un
+    /// job de severidad baja alcanza a uno crítico recién llegado en 5 horas.
+    pub aging_per_minute: u32,
+    /// Topes de corridas simultáneas por rol y por tenant (E2-S4).
+    pub bulkheads: Bulkheads,
     /// Umbrales del breaker por rol (`[breaker]` de `roles/*.toml`); el resto usa
     /// `default_breaker`.
     pub breaker_by_role: BTreeMap<String, BreakerConfig>,
@@ -104,6 +113,8 @@ impl SchedulerConfig {
             max_attempts_by_role: BTreeMap::new(),
             default_max_attempts: 3,
             batch_size: 100,
+            aging_per_minute: DEFAULT_AGING_PER_MINUTE,
+            bulkheads: Bulkheads::default(),
             breaker_by_role: BTreeMap::new(),
             default_breaker: BreakerConfig::default(),
         }
@@ -201,9 +212,10 @@ pub enum Checkout {
     },
 }
 
-/// Clave del advisory lock que serializa la cuenta del tope diario con la apertura de la
-/// corrida (cualquier valor fijo; solo tiene que ser el mismo en todos los procesos).
-const DAILY_CAP_LOCK: i64 = 0x616b_5f63_6170_0001;
+/// Clave del advisory lock que serializa los checkouts con topes (diario o bulkheads): la cuenta
+/// de corridas y la apertura de la nueva van juntas (cualquier valor fijo; solo tiene que ser el
+/// mismo en todos los procesos).
+const CHECKOUT_CAP_LOCK: i64 = 0x616b_5f63_6170_0001;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Heartbeat {
@@ -342,6 +354,7 @@ impl Scheduler {
             }
         }
         tx.commit().await?;
+        self.refresh_queue_metrics().await?;
         Ok(created)
     }
 
@@ -473,6 +486,35 @@ impl Scheduler {
         Ok(Some(job.id))
     }
 
+    /// Cola por rol (E2-S4): actualiza `jobs_queued{role}` y `jobs_leased{role}` con lo que hay
+    /// en la base. Lo llama `schedule_actionable` en cada pasada.
+    pub async fn refresh_queue_metrics(&self) -> Result<Vec<jobs::RoleQueue>, SchedulerError> {
+        let mut conn = self.pool.acquire().await?;
+        let queues = jobs::queues_by_role(&mut conn).await?;
+        for gauge in [&self.metrics.jobs_queued, &self.metrics.jobs_leased] {
+            gauge.reset();
+            gauge.with_label_values(&[ak_telemetry::NO_ROLE]).set(0);
+        }
+        for queue in &queues {
+            self.metrics
+                .jobs_queued
+                .with_label_values(&[queue.role.as_str()])
+                .set(queue.queued);
+            self.metrics
+                .jobs_leased
+                .with_label_values(&[queue.role.as_str()])
+                .set(queue.leased);
+        }
+        Ok(queues)
+    }
+
+    /// Prioridad efectiva de un job ahora (con el aging de la configuración).
+    pub async fn priority(&self, job_id: JobId) -> Result<jobs::JobPriority, SchedulerError> {
+        let mut conn = self.pool.acquire().await?;
+        let now = self.now(&mut conn).await?;
+        Ok(jobs::priority(&mut conn, job_id, now, self.config.aging_per_minute).await?)
+    }
+
     /// Los verificadores aprobaron la corrida. Si llegaron eventos durante ella (o hay un job
     /// esperando detrás), el issue no se cierra: vuelve a `queued` para atenderlos
     /// (`PendingEvents`). Las anotaciones no cuentan (eco del propio agente, E2-S1). El store
@@ -587,13 +629,16 @@ impl Scheduler {
             return Ok(Checkout::Empty);
         }
         let mut tx = self.pool.begin().await?;
-        if let Some(max) = max_runs_per_day {
+        if max_runs_per_day.is_some() || !self.config.bulkheads.is_unlimited() {
             // El lock va antes de leer el reloj y contar: la cuenta ve las corridas que
-            // confirmó quien tuvo el lock antes (READ COMMITTED, snapshot por sentencia).
+            // confirmó quien tuvo el lock antes (READ COMMITTED, snapshot por sentencia). Con
+            // bulkheads, dos checkouts en paralelo no ven el mismo cupo libre.
             sqlx::query("SELECT pg_advisory_xact_lock($1)")
-                .bind(DAILY_CAP_LOCK)
+                .bind(CHECKOUT_CAP_LOCK)
                 .execute(&mut *tx)
                 .await?;
+        }
+        if let Some(max) = max_runs_per_day {
             let now = self.now(&mut tx).await?;
             let day_start: DateTime<Utc> = sqlx::query_scalar(
                 "SELECT date_trunc('day', $1::timestamptz AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'",
@@ -603,11 +648,21 @@ impl Scheduler {
             .await?;
             let started = runs::count_started_since(&mut tx, day_start).await?;
             if started >= i64::from(max) {
+                // Rollback explícito: soltar el advisory lock ya, no cuando el pool reuse la
+                // conexión (un `Transaction` que se descarta deja el rollback pendiente).
+                tx.rollback().await?;
                 return Ok(Checkout::DailyCapReached { started, day_start });
             }
         }
         let now = self.now(&mut tx).await?;
-        let Some(job) = jobs::lock_next_ready_for_roles(&mut tx, now, roles).await? else {
+        let filter = ReadyFilter {
+            now,
+            roles,
+            aging_per_minute: self.config.aging_per_minute,
+            bulkheads: &self.config.bulkheads,
+        };
+        let Some(job) = jobs::lock_next_ready(&mut tx, &filter).await? else {
+            tx.rollback().await?;
             return Ok(Checkout::Empty);
         };
         let lease_until = now + self.delta(self.config.lease.ttl)?;

@@ -44,6 +44,53 @@ impl Action {
     }
 }
 
+/// Severidad de un evento para la prioridad del job (E2-S4, ADR-0031). La decide el router.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum Severity {
+    Low,
+    #[default]
+    Normal,
+    High,
+    Critical,
+}
+
+impl Severity {
+    pub const ALL: [Self; 4] = [Self::Low, Self::Normal, Self::High, Self::Critical];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Normal => "normal",
+            Self::High => "high",
+            Self::Critical => "critical",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.as_str() == value)
+    }
+
+    /// Nivel en la base (`issue_events.severity`, 0..3).
+    pub const fn level(self) -> i16 {
+        match self {
+            Self::Low => 0,
+            Self::Normal => 1,
+            Self::High => 2,
+            Self::Critical => 3,
+        }
+    }
+
+    fn from_level(level: i16) -> Result<Self, StoreError> {
+        Self::ALL
+            .into_iter()
+            .find(|s| s.level() == level)
+            .ok_or(StoreError::Corrupt {
+                column: "issue_events.severity",
+                value: level.to_string(),
+            })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attach {
     pub issue_id: IssueId,
@@ -55,6 +102,9 @@ pub struct Attach {
     /// Ventana de coalescing en segundos (0 = urgente: el job sale ya).
     pub window_secs: u32,
     pub summary: serde_json::Value,
+    pub severity: Severity,
+    /// Mención humana directa (sube la prioridad del job que lo cubra).
+    pub human_mention: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +134,8 @@ pub struct IssueEventRecord {
     pub window_secs: i32,
     pub summary: serde_json::Value,
     pub job_id: Option<JobId>,
+    pub severity: Severity,
+    pub human_mention: bool,
 }
 
 /// Asocia el evento al issue. Quien llama tiene la fila del issue bloqueada
@@ -95,8 +147,8 @@ pub async fn attach(conn: &mut PgConnection, attach: &Attach) -> Result<Attached
         .map_err(|_| StoreError::Invalid("ventana fuera de rango"))?;
     let seq: Option<i64> = sqlx::query_scalar(
         "INSERT INTO issue_events (issue_id, event_id, tenant_id, seq, action, rule,
-            coalesce_key, window_secs, summary)
-         SELECT $1, e.id, e.tenant_id, e.seq, $3::issue_event_action, $4, $5, $6, $7
+            coalesce_key, window_secs, summary, severity, human_mention)
+         SELECT $1, e.id, e.tenant_id, e.seq, $3::issue_event_action, $4, $5, $6, $7, $8, $9
          FROM events e WHERE e.id = $2
          ON CONFLICT (issue_id, event_id) DO NOTHING
          RETURNING seq",
@@ -108,6 +160,8 @@ pub async fn attach(conn: &mut PgConnection, attach: &Attach) -> Result<Attached
     .bind(&attach.coalesce_key)
     .bind(window)
     .bind(&attach.summary)
+    .bind(attach.severity.level())
+    .bind(attach.human_mention)
     .fetch_optional(&mut *conn)
     .await?;
     let Some(seq) = seq else {
@@ -252,7 +306,7 @@ pub async fn for_issue(
 }
 
 const COLUMNS: &str = "issue_id, event_id, seq, action::text AS action, rule, coalesce_key,
-    window_secs, summary, job_id";
+    window_secs, summary, job_id, severity, human_mention";
 
 fn decode(row: &sqlx::postgres::PgRow) -> Result<IssueEventRecord, StoreError> {
     Ok(IssueEventRecord {
@@ -267,5 +321,7 @@ fn decode(row: &sqlx::postgres::PgRow) -> Result<IssueEventRecord, StoreError> {
         job_id: row
             .try_get::<Option<Uuid>, _>("job_id")?
             .map(JobId::from_uuid),
+        severity: Severity::from_level(row.try_get("severity")?)?,
+        human_mention: row.try_get("human_mention")?,
     })
 }

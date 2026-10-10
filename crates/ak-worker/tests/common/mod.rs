@@ -99,6 +99,8 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         sandbox: SandboxMode::Host,
         docker_bin: "docker".into(),
         docker_env: SandboxEnv::new(),
+        aging_per_minute: ak_scheduler::DEFAULT_AGING_PER_MINUTE,
+        bulkheads: ak_scheduler::Bulkheads::default(),
     };
     Setup {
         config,

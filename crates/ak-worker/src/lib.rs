@@ -404,6 +404,8 @@ impl Worker {
             ttl: config.lease_ttl,
             grace: config.lease_grace,
         });
+        scheduler_config.aging_per_minute = config.aging_per_minute;
+        scheduler_config.bulkheads = config.bulkheads.clone();
         for (name, role) in &roles {
             let breaker = breaker_config(&role.breaker, scheduler_config.default_breaker);
             scheduler_config

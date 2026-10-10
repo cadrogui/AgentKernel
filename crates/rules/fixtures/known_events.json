@@ -6,6 +6,8 @@
   {"source": "internal", "kind": "worker.daily_cap_reached", "payload": {"started": 5}},
   {"source": "internal", "kind": "role.paused", "payload": {"role": "dev"}},
   {"source": "internal", "kind": "rules.unmatched", "payload": {"reason": "no_rule"}},
+  {"source": "internal", "kind": "router.decision_mismatch", "payload": {"consumer": "router", "same_table": true}},
+  {"source": "internal", "kind": "bus.consumed", "payload": {"consumer": "router", "decision": "ignore"}},
   {"source": "internal", "kind": "api_key.created", "payload": {"owner": "ana"}},
   {"source": "internal", "kind": "api_key.revoked", "payload": {"by": "ana"}},
   {"source": "internal", "kind": "hook_subscription.created", "payload": {"name": "crm", "by": "ana"}},

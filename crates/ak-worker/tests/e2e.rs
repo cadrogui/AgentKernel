@@ -236,6 +236,8 @@ async fn issue_in_project(pool: &PgPool, repo: &str, comment: Option<&str>) -> I
                 coalesce_key: None,
                 window_secs: 0,
                 summary: serde_json::json!({ "comment": text }),
+                severity: ak_store::issue_events::Severity::Normal,
+                human_mention: false,
             },
         )
         .await

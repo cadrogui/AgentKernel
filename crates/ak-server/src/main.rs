@@ -2,8 +2,8 @@
 //! Binario del plano de control: `migrate`, `openapi` (imprime el documento OpenAPI) y `serve`
 //! con `/health` (E0-S2), `/metrics` (E0-S4), la API v1 (E9-S1, ADR-0021), los webhooks de
 //! ingress bajo `/hooks` (E1-S2..S4, ADR-0023) y, en segundo plano, el relay del outbox, el
-//! router como consumidor del bus (E1-S5, E2-S1, ADR-0020) y los hooks salientes (E12-S4,
-//! ADR-0032).
+//! router como consumidor del bus (E1-S5, E2-S1, ADR-0020) con su reconciliador (ADR-0031) y
+//! los hooks salientes (E12-S4, ADR-0032).
 
 use std::error::Error;
 use std::path::PathBuf;
@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use ak_hooks::{HooksConfig, HooksConsumer, HooksError};
 use ak_ingress::{IngressConfig, IngressState};
-use ak_rules::{Router as RoutingTable, RouterConsumer};
+use ak_rules::{ReconcileConfig, Router as RoutingTable, RouterConsumer};
 use ak_store::bus;
 use ak_store::{DbConfig, PgPool, StoreError};
 use axum::Router;
@@ -97,15 +97,16 @@ async fn run() -> Result<(), Box<dyn Error>> {
     // Hooks salientes: un secreto ambiguo o un valor inválido impide arrancar.
     let hooks = HooksConfig::from_env()?;
     tracing::info!(config = %hooks.summary(), "hooks salientes configurados");
+    let reconcile = reconcile_config_from_env()?;
+    let metrics = ak_telemetry::Metrics::new()?;
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    let bus_tasks = spawn_bus(&pool, routing, hooks, &stopped);
+    let bus_tasks = spawn_bus(&pool, routing, hooks, reconcile, &metrics, &stopped);
 
     let addr = std::env::var("AK_HTTP_ADDR").unwrap_or_else(|_| DEFAULT_HTTP_ADDR.to_string());
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .map_err(|err| format!("no se pudo escuchar en {addr}: {err}"))?;
     tracing::info!(%addr, "ak-server escuchando");
-    let metrics = ak_telemetry::Metrics::new()?;
     axum::serve(
         listener,
         ak_telemetry::with_observability(app(pool, roles, ingress, operator), metrics),
@@ -121,14 +122,49 @@ async fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Relay del outbox (al arrancar publica lo que quedó pendiente), con `AK_ROUTING_FILE` el
-/// router escuchando `ak_events` (E1-S5), y los hooks salientes: el consumidor que encola las
-/// entregas y el despachador (E12-S4). El worker corre las pasadas del router en cada vuelta;
-/// los consumidores son idempotentes, así que pueden convivir.
+/// `AK_RECONCILE_INTERVAL_SECS` (300), `AK_RECONCILE_SAMPLE` (200) y
+/// `AK_RECONCILE_LOOKBACK_SECS` (86400): todos enteros positivos.
+fn reconcile_config_from_env() -> Result<ReconcileConfig, Box<dyn Error>> {
+    let defaults = ReconcileConfig::default();
+    let positive = |name: &str, default: u64| -> Result<u64, Box<dyn Error>> {
+        match std::env::var(name) {
+            Ok(value) if !value.trim().is_empty() => value
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| format!("valor inválido en {name}: {value:?}").into()),
+            _ => Ok(default),
+        }
+    };
+    Ok(ReconcileConfig {
+        interval: Duration::from_secs(positive(
+            "AK_RECONCILE_INTERVAL_SECS",
+            defaults.interval.as_secs(),
+        )?),
+        sample: i64::try_from(positive(
+            "AK_RECONCILE_SAMPLE",
+            u64::try_from(defaults.sample)?,
+        )?)?,
+        lookback: Duration::from_secs(positive(
+            "AK_RECONCILE_LOOKBACK_SECS",
+            defaults.lookback.as_secs(),
+        )?),
+    })
+}
+
+/// Relay del outbox (al arrancar publica lo que quedó pendiente) y, con `AK_ROUTING_FILE`, el
+/// router escuchando `ak_events` (E1-S5) con su reconciliador (ADR-0031), y los hooks salientes:
+/// el consumidor que encola las entregas y el despachador (E12-S4). El worker corre las
+/// mismas pasadas del relay y del router en cada vuelta; los consumidores son idempotentes, así
+/// que pueden convivir. El reconciliador corre solo acá: es un lazo del plano de control, no
+/// del worker.
 fn spawn_bus(
     pool: &PgPool,
     router: Option<RouterConsumer>,
     hooks: HooksConfig,
+    reconcile: ReconcileConfig,
+    metrics: &ak_telemetry::Metrics,
     stopped: &tokio::sync::watch::Receiver<bool>,
 ) -> Vec<tokio::task::JoinHandle<Result<(), StoreError>>> {
     let until_stopped = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
@@ -142,6 +178,20 @@ fn spawn_bus(
     }));
     match router {
         Some(router) => {
+            let reconciler = router.clone();
+            let reconcile_pool = pool.clone();
+            let reconcile_metrics = metrics.clone();
+            let rx = stopped.clone();
+            tasks.push(tokio::spawn(async move {
+                ak_rules::run_reconciler(
+                    &reconcile_pool,
+                    reconciler.router(),
+                    reconcile,
+                    &reconcile_metrics,
+                    until_stopped(rx),
+                )
+                .await
+            }));
             let router_pool = pool.clone();
             let rx = stopped.clone();
             tasks.push(tokio::spawn(async move {

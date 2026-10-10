@@ -129,6 +129,43 @@ pub async fn outcome(
     Ok(row.map(|o| o.unwrap_or(serde_json::Value::Null)))
 }
 
+/// Consumo registrado (lo que el reconciliador compara con una ruta en seco, ADR-0031).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Consumption {
+    pub event_id: EventId,
+    pub outcome: serde_json::Value,
+}
+
+/// Muestra al azar de hasta `limit` consumos de `consumer` registrados desde `since`.
+pub async fn sample_consumed(
+    conn: &mut PgConnection,
+    consumer: &str,
+    since: chrono::DateTime<chrono::Utc>,
+    limit: i64,
+) -> Result<Vec<Consumption>, StoreError> {
+    let rows = sqlx::query(
+        "SELECT event_id, outcome FROM event_consumptions
+         WHERE consumer = $1 AND consumed_at >= $2
+         ORDER BY random()
+         LIMIT $3",
+    )
+    .bind(consumer)
+    .bind(since)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(Consumption {
+                event_id: EventId::from_uuid(row.try_get("event_id")?),
+                outcome: row
+                    .try_get::<Option<serde_json::Value>, _>("outcome")?
+                    .unwrap_or(serde_json::Value::Null),
+            })
+        })
+        .collect()
+}
+
 /// Eventos del outbox que `consumer` todavía no consumió, en orden de `seq`. No exige que
 /// estén publicados: el evento ya está confirmado y el aviso es solo para despertar antes.
 pub async fn unconsumed(

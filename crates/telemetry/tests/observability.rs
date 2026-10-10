@@ -272,6 +272,10 @@ async fn metrics_endpoint_exposes_base_metrics_from_startup() {
         "breaker_trips_total 0",
         "budget_exhausted_total 0",
         "pending_events_reentries_total 0",
+        "jobs_queued{role=\"none\"} 0",
+        "jobs_leased{role=\"none\"} 0",
+        "router_reconcile_checked_total 0",
+        "router_reconcile_mismatches_total 0",
     ] {
         assert!(
             body.lines().any(|l| l == line),
