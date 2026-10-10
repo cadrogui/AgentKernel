@@ -412,3 +412,8 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 ### 2026-10-10 (E3-S6 mergeada)
 - **Mergeada** E3-S6: perfil seccomp aplicado a corridas y sondas, segundo barrido de `kill` en el relay y tag de la imagen de test por ruta. Falta el test negativo (un filtro de seguridad cortó al agente que lo escribía). Queda como H11 en revision-humana. Main en verde.
 - **E6-S2 (Cedar):** en QA.
+
+### 2026-10-10 (E6-S2 mergeada; uso 66 %)
+- **Mergeada** E6-S2: motor de políticas Cedar, tras 2 rondas de QA. Main: 515 tests y las 5 recetas en verde. Las políticas siguen en BORRADOR para revisión humana (D5 de revisión).
+- **En curso (última tarea antes del umbral):** residuos R1–R4 del clasificador de tools (symlinks, `/proc/*/environ`, `.git/config`, patrones de secretos), requisito antes de habilitar el PEP (E6-S5).
+- **Tests posiblemente intermitentes, para revisar:** `priority::empty_checkout_releases_the_advisory_lock` y `e2e::exhausted_budget_stops_the_worker_without_idle_wakes` (1 fallo cada uno en corridas de los agentes; no se reprodujeron).
