@@ -417,3 +417,8 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 - **Mergeada** E6-S2: motor de políticas Cedar, tras 2 rondas de QA. Main: 515 tests y las 5 recetas en verde. Las políticas siguen en BORRADOR para revisión humana (D5 de revisión).
 - **En curso (última tarea antes del umbral):** residuos R1–R4 del clasificador de tools (symlinks, `/proc/*/environ`, `.git/config`, patrones de secretos), requisito antes de habilitar el PEP (E6-S5).
 - **Tests posiblemente intermitentes, para revisar:** `priority::empty_checkout_releases_the_advisory_lock` y `e2e::exhausted_budget_stops_the_worker_without_idle_wakes` (1 fallo cada uno en corridas de los agentes; no se reprodujeron).
+
+### 2026-10-10 (cierre de la tanda; uso 67 %)
+- **Mergeados** los residuos de E6-S2 (symlinks con realpath, `/proc/*/environ`, `.git/config`, patrones de secretos). Corregido el test intermitente de `pg_locks` (L-250). Main: 516 tests y las 5 recetas en verde.
+- **Uso:** 67 %. No se lanza nada nuevo: la próxima historia (E2-S6, E8-S1 o E11-S1) pasaría el 70 %. Sin agentes activos.
+- **Próxima tanda, tras el reinicio del martes 7:00:** leer primero los ADR-0033..0037 del usuario y replanificar; candidatos E2-S6 (agrupación por TTL), E8-S1 (verificadores), E11-S1 (loop propio), E4-S4 (handoff).
