@@ -408,3 +408,7 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 ### 2026-10-10 (E3-S5/E3-S3 mergeadas)
 - **Mergeadas** E3-S5 (trazas) y E3-S3 (RTK en el sandbox, sin la parte de Terraform). D1 y D2 cerrados (el asiento no depende de RTK). D3 cerrado para `/proc/1/fd/1`: un relay como root baja a `agent` y la CLI escribe por socketpairs. El residual `ptrace`/`pidfd_getfd` pasa a la historia nueva **E3-S6 · Seccomp del sandbox** (BACKLOG), que QA no pudo probar activamente.
 - Deuda baja: un proceso de `agent` que sobreviva al `kill -1` del relay deja la corrida esperando el timeout; el tag de la imagen de test choca entre clones llamados igual.
+
+### 2026-10-10 (E3-S6 mergeada)
+- **Mergeada** E3-S6: perfil seccomp aplicado a corridas y sondas, segundo barrido de `kill` en el relay y tag de la imagen de test por ruta. Falta el test negativo (un filtro de seguridad cortó al agente que lo escribía). Queda como H11 en revision-humana. Main en verde.
+- **E6-S2 (Cedar):** en QA.
