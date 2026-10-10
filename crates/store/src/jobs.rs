@@ -212,7 +212,14 @@ pub async fn lease(
     worker_id: &str,
     lease_until: DateTime<Utc>,
 ) -> Result<JobTransition, StoreError> {
-    transition(conn, id, JobEvent::Lease, Some((worker_id, lease_until))).await
+    transition(
+        conn,
+        id,
+        JobEvent::Lease,
+        Some((worker_id, lease_until)),
+        None,
+    )
+    .await
 }
 
 /// Cualquier otro evento del job: libera el lease (worker y vencimiento quedan en NULL).
@@ -232,7 +239,7 @@ pub async fn release(
         | JobEvent::ExpireLease
         | JobEvent::ExhaustLease
         | JobEvent::AbortBudget
-        | JobEvent::Supersede => transition(conn, id, event, None).await,
+        | JobEvent::Supersede => transition(conn, id, event, None, None).await,
     }
 }
 
@@ -261,7 +268,7 @@ pub async fn supersede_queued(
     let Some(waiting) = lock_queued_for_issue(conn, issue_id).await? else {
         return Ok(None);
     };
-    transition(conn, waiting.id, JobEvent::Supersede, None).await?;
+    transition(conn, waiting.id, JobEvent::Supersede, None, None).await?;
     if let Some(into) = into {
         sqlx::query("UPDATE issue_events SET job_id = $2 WHERE job_id = $1")
             .bind(waiting.id.as_uuid())
@@ -270,6 +277,16 @@ pub async fn supersede_queued(
             .await?;
     }
     Ok(Some(waiting.id))
+}
+
+/// Falla no reintentable (E10-S1, p. ej. el contexto no compila): job `failed` e issue
+/// `blocked` con `reason`, por la misma transición que un lease agotado.
+pub async fn release_unrecoverable(
+    conn: &mut PgConnection,
+    id: JobId,
+    reason: BlockReason,
+) -> Result<JobTransition, StoreError> {
+    transition(conn, id, JobEvent::ExhaustLease, None, Some(reason)).await
 }
 
 /// Heartbeat: extiende el lease solo si sigue siendo de `worker_id`. Devuelve el nuevo
@@ -298,6 +315,7 @@ async fn transition(
     id: JobId,
     event: JobEvent,
     lease: Option<(&str, DateTime<Utc>)>,
+    block_override: Option<BlockReason>,
 ) -> Result<JobTransition, StoreError> {
     // Orden de locks fijo en todo el crate y el scheduler: job y después issue.
     let row = sqlx::query(
@@ -342,7 +360,7 @@ async fn transition(
     .bind(lease_until)
     .execute(&mut *conn)
     .await?;
-    let block_reason = match event {
+    let block_reason = block_override.or(match event {
         JobEvent::Cancel => Some(BlockReason::HumanCancel),
         JobEvent::ExhaustLease => Some(BlockReason::LeaseExhausted),
         JobEvent::Lease
@@ -352,7 +370,7 @@ async fn transition(
         | JobEvent::ExpireLease
         | JobEvent::AbortBudget
         | JobEvent::Supersede => None,
-    };
+    });
     // El presupuesto agotado en la corrida deja la pausa con su motivo (ADR-0022).
     let pause_reason = matches!(event, JobEvent::AbortBudget).then_some(PauseReason::BudgetHard);
     if event.issue_event().is_some() {

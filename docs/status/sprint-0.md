@@ -347,3 +347,14 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 - **Mergeadas** E1-S5, E2-S1 y E2-S2 (outbox, router y coalescing), tras 2 rondas de QA. Main: 316 tests, las 5 recetas y el demo en verde. Riesgo 3a (la app puede declarar un consumo falso) aceptado en ADR-0020, con el reconciliador como deuda.
 - **Lanzado:** E2-S4 (prioridad y bulkheads) + reconciliador del router (ADR-0031, L-190+, migraciones 2026100721xxxx).
 - **En curso:** E10-S1 (correcciones), Slack (correcciones), E3-S5/E3-S3, E4-S3, E6-S1 (C1–C5) y E8-S3 (merge con main y defectos menores).
+
+### 2026-10-06 (E8-S3 mergeada; integraciones pendientes)
+- **Mergeada** E8-S3 (objetivos y KRs). Main: 337 tests y las 5 recetas en verde.
+- **QA cerró, pendiente del merge:**
+  - Slack: el coder integra main y corrige R1/R2.
+  - E10-S1: el coder integra el router; `CoveredEvents` pasa a usar `issue_events`.
+  
+  Los dos merges se abortaron por conflictos de código (L-079).
+- **Presupuestos/clasificador:** clasificador OK (ninguna evasión real en R0/R1). Devuelto por D1: `akctl budget` falla con el rol operador.
+- **En QA:** E3-S5/E3-S3 (QA-4) y E4-S3 decoradores (QA-3).
+- **En curso:** E2-S4 + reconciliador, E12-S4 hooks salientes.

@@ -940,6 +940,8 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
     let missing = Uuid::now_v7();
     let decision = json!({ "artifact_hash": "sha256:abc" });
     let new_issue = json!({ "role": "dev", "title": "por contrato" });
+    let thread = json!({ "conversation": "C0CANAL", "thread": "1712345678.000100" });
+    allow_channels(&api, api.tenant, &["C0CANAL", "C0OTRO"]).await;
     let new_objective = json!({
         "title": "por contrato",
         "owner_role": "dev",
@@ -1085,6 +1087,86 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Some(&read),
             None,
             403,
+        ),
+        (
+            Method::GET,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/slack", issue.id),
+            Some(&read),
+            None,
+            404,
+        ),
+        (
+            Method::PUT,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/slack", issue.id),
+            Some(&read),
+            Some(thread.clone()),
+            403,
+        ),
+        (
+            Method::PUT,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/slack", issue.id),
+            Some(&operate),
+            Some(thread.clone()),
+            201,
+        ),
+        (
+            Method::PUT,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/slack", issue.id),
+            Some(&operate),
+            Some(thread.clone()),
+            200,
+        ),
+        (
+            Method::PUT,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/slack", issue.id),
+            Some(&operate),
+            Some(json!({ "conversation": "C0OTRO", "thread": "1.2" })),
+            409,
+        ),
+        (
+            Method::PUT,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{missing}/threads/slack"),
+            Some(&operate),
+            Some(json!({ "conversation": "C0OTRO", "thread": "3.4" })),
+            404,
+        ),
+        (
+            Method::PUT,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/slack", issue.id),
+            Some(&operate),
+            Some(json!({ "conversation": "<!channel>", "thread": "1.2" })),
+            422,
+        ),
+        (
+            Method::PUT,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/slack", issue.id),
+            Some(&operate),
+            Some(json!({ "conversation": "C0FUERA", "thread": "5.6" })),
+            422,
+        ),
+        (
+            Method::GET,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/slack", issue.id),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/irc", issue.id),
+            Some(&read),
+            None,
+            400,
         ),
         (
             Method::GET,
@@ -1525,6 +1607,91 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             );
         }
     }
+}
+
+/// La allowlist de canales la administra el rol administrativo (ADR-0024, ADR-0027).
+async fn allow_channels(api: &Api, tenant: TenantId, conversations: &[&str]) {
+    let mut conn = api.admin.acquire().await.unwrap();
+    for conversation in conversations {
+        ak_store::channel_threads::allow(&mut conn, tenant, "slack", conversation)
+            .await
+            .unwrap();
+    }
+}
+
+/// E7-S1, D2 de QA: un hilo solo puede apuntar a una conversación de la allowlist del tenant,
+/// la app no puede ampliar la allowlist ni escribir el mapeo directo, y cada alta queda auditada.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn thread_binding_needs_the_tenant_allowlist_and_is_audited(pool: PgPool) {
+    let api = Api::new(&pool).await;
+    let issue = new_issue(&pool, api.tenant, "con hilo").await;
+    let operate = api.key(api.tenant, "ana", &[Scope::Operate]).await;
+    let uri = format!("/v1/issues/{}/threads/slack", issue.id);
+    let body = json!({ "conversation": "C0ATACANTE", "thread": "1.1" });
+
+    let (status, value) = api
+        .call(Method::PUT, &uri, Some(&operate), Some(body.clone()))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+    assert!(
+        value["message"].as_str().unwrap().contains("allowlist"),
+        "{value}"
+    );
+
+    // Otro tenant con ese canal permitido no lo habilita para este.
+    allow_channels(&api, TenantId::from_uuid(Uuid::now_v7()), &["C0ATACANTE"]).await;
+    let (status, _) = api
+        .call(Method::PUT, &uri, Some(&operate), Some(body.clone()))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // La app no puede ampliar la allowlist ni saltarse la función.
+    let mut conn = api.app.acquire().await.unwrap();
+    let err = ak_store::channel_threads::allow(&mut conn, api.tenant, "slack", "C0ATACANTE")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("permission denied"), "{err}");
+    let err = sqlx::query(
+        "INSERT INTO channel_threads (tenant_id, issue_id, channel, conversation, thread)
+         VALUES ($1, $2, 'slack', 'C0ATACANTE', '1.1')",
+    )
+    .bind(api.tenant.as_uuid())
+    .bind(issue.id.as_uuid())
+    .execute(&mut *conn)
+    .await
+    .unwrap_err();
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"));
+    drop(conn);
+
+    allow_channels(&api, api.tenant, &["C0CANAL"]).await;
+    let ok = json!({ "conversation": "C0CANAL", "thread": "1.1" });
+    let (status, value) = api
+        .call(Method::PUT, &uri, Some(&operate), Some(ok.clone()))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    let (status, _) = api.call(Method::PUT, &uri, Some(&operate), Some(ok)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let audits: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE kind = 'channel.thread_bound' AND tenant_id = $1",
+    )
+    .bind(api.tenant.as_uuid())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audits.len(),
+        1,
+        "un alta, un evento (el reintento no audita): {audits:?}"
+    );
+    let audit = &audits[0];
+    assert_eq!(audit["issue_id"], issue.id.to_string());
+    assert_eq!(audit["conversation"], "C0CANAL");
+    assert_eq!(audit["thread"], "1.1");
+    assert!(
+        audit["by"].as_str().unwrap().starts_with("api:ana (key "),
+        "{audit}"
+    );
 }
 
 /// E8-S3 (ADR-0026): definir y cerrar objetivos exige `operate` y queda auditado con el dueño

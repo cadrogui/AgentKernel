@@ -283,6 +283,39 @@ pub async fn set_spool_ref(
     Ok(())
 }
 
+/// Registra el hash de L0 de la corrida (E10-S1, ADR-0025). Es de escritura única: un trigger
+/// rechaza cambiarlo una vez registrado (repetir el mismo valor es inocuo).
+pub async fn set_l0_hash(
+    conn: &mut PgConnection,
+    id: RunId,
+    l0_hash: &str,
+) -> Result<(), StoreError> {
+    let updated = sqlx::query("UPDATE runs SET l0_hash = $2 WHERE id = $1")
+        .bind(id.as_uuid())
+        .bind(l0_hash)
+        .execute(conn)
+        .await?
+        .rows_affected();
+    if updated == 0 {
+        return Err(StoreError::NotFound {
+            entity: "run",
+            id: id.as_uuid(),
+        });
+    }
+    Ok(())
+}
+
+/// Hash de L0 registrado para la corrida, si lo hay.
+pub async fn l0_hash(conn: &mut PgConnection, id: RunId) -> Result<Option<String>, StoreError> {
+    Ok(
+        sqlx::query_scalar::<_, Option<String>>("SELECT l0_hash FROM runs WHERE id = $1")
+            .bind(id.as_uuid())
+            .fetch_optional(conn)
+            .await?
+            .flatten(),
+    )
+}
+
 /// Corridas con spool en `spool_ref` que pueden necesitar recuperación, de la más vieja a la
 /// más nueva: abiertas, de la última semana sin ningún asiento, cerradas por lease vencido en
 /// la última hora (su CLI puede seguir viva) o del último día con un sandbox sin confirmar

@@ -101,6 +101,9 @@ struct RoleFile {
     /// Umbrales del circuit breaker del rol (E5-S3). Si falta, los del scheduler.
     #[serde(default)]
     breaker: Option<RoleBreaker>,
+    /// `[context]` (charter y presupuestos por capa): lo lee y valida `ak-context` (E10-S1).
+    #[serde(default, rename = "context")]
+    _context: Option<toml::Table>,
     profiles: Vec<ProfileEntry>,
 }
 

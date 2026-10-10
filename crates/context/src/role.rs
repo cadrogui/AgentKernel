@@ -1,0 +1,170 @@
+//! Lo que el compilador lee de un rol (`roles/*.toml`): nombre, herramientas y la tabla
+//! `[context]` (charter y presupuestos por capa). El resto del archivo (perfiles, verificador)
+//! es de `ak-drivers` y se ignora acá.
+
+use std::path::Path;
+
+use serde::Deserialize;
+use unicode_normalization::UnicodeNormalization;
+
+use crate::ContextError;
+
+/// Tope de L0 + L1 en tokens estimados (E10-S1: "los roles por defecto compilan L0+L1 en ≤ 15k").
+/// Un rol que declare presupuestos por encima no carga.
+pub const PREFIX_CEILING_TOKENS: u32 = 15_000;
+
+/// Presupuestos de tokens por capa (estimados con el [`crate::TokenEstimator`] del compilador).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerBudgets {
+    #[serde(default = "LayerBudgets::default_l0")]
+    pub l0: u32,
+    #[serde(default = "LayerBudgets::default_l1")]
+    pub l1: u32,
+    #[serde(default = "LayerBudgets::default_l2")]
+    pub l2: u32,
+}
+
+impl LayerBudgets {
+    const fn default_l0() -> u32 {
+        4_000
+    }
+    const fn default_l1() -> u32 {
+        11_000
+    }
+    const fn default_l2() -> u32 {
+        24_000
+    }
+}
+
+impl Default for LayerBudgets {
+    fn default() -> Self {
+        Self {
+            l0: Self::default_l0(),
+            l1: Self::default_l1(),
+            l2: Self::default_l2(),
+        }
+    }
+}
+
+/// Datos de un rol que ve el compilador. Es la ÚNICA entrada de L0 (invariante 4): no tiene
+/// nada del proyecto, del issue ni de la corrida.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleContext {
+    pub name: String,
+    pub tools: Vec<String>,
+    /// Charter del rol. Sin charter, L0 lleva solo identidad, herramientas y reglas.
+    pub charter: Option<String>,
+    pub budgets: LayerBudgets,
+}
+
+#[derive(Deserialize)]
+struct RoleFile {
+    name: String,
+    tools: Vec<String>,
+    #[serde(default)]
+    context: ContextTable,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextTable {
+    #[serde(default)]
+    charter: Option<String>,
+    #[serde(default)]
+    budgets: Option<LayerBudgets>,
+}
+
+impl RoleContext {
+    pub fn load_file(path: &Path) -> Result<Self, ContextError> {
+        let origin = path.display().to_string();
+        let src = std::fs::read_to_string(path).map_err(|e| ContextError::Role {
+            origin: origin.clone(),
+            message: e.to_string(),
+        })?;
+        Self::parse(&src, &origin)
+    }
+
+    pub fn parse(src: &str, origin: &str) -> Result<Self, ContextError> {
+        let invalid = |message: String| ContextError::Role {
+            origin: origin.to_owned(),
+            message,
+        };
+        let file: RoleFile = toml::from_str(src).map_err(|e| invalid(e.to_string()))?;
+        let budgets = file.context.budgets.unwrap_or_default();
+        if budgets.l0 == 0 || budgets.l1 == 0 || budgets.l2 == 0 {
+            return Err(invalid(format!(
+                "rol {:?}: los presupuestos de [context.budgets] tienen que ser > 0",
+                file.name
+            )));
+        }
+        if budgets.l0.saturating_add(budgets.l1) > PREFIX_CEILING_TOKENS {
+            return Err(invalid(format!(
+                "rol {:?}: l0 + l1 = {} supera el tope del prefijo ({PREFIX_CEILING_TOKENS})",
+                file.name,
+                budgets.l0.saturating_add(budgets.l1)
+            )));
+        }
+        // El hash de L0 no depende del orden de las tools ni de la forma Unicode del charter.
+        let charter = file
+            .context
+            .charter
+            .map(|c| c.trim().nfc().collect::<String>())
+            .filter(|c| !c.is_empty());
+        let mut tools = file.tools;
+        tools.sort();
+        tools.dedup();
+        Ok(Self {
+            name: file.name,
+            tools,
+            charter,
+            budgets,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = "name = \"dev\"\ntools = [\"Bash\", \"Read\"]\n\
+                        [[profiles]]\nname = \"p\"\nharness = \"claude_code_cli\"\n";
+
+    #[test]
+    fn defaults_without_context_table() {
+        let role = RoleContext::parse(BASE, "t").unwrap();
+        assert_eq!(role.budgets, LayerBudgets::default());
+        assert!(role.budgets.l0 + role.budgets.l1 <= PREFIX_CEILING_TOKENS);
+        assert_eq!(role.charter, None);
+        assert_eq!(role.tools, ["Bash", "Read"]);
+        let shuffled = BASE.replace("[\"Bash\", \"Read\"]", "[\"Read\", \"Bash\", \"Read\"]");
+        assert_eq!(
+            RoleContext::parse(&shuffled, "t").unwrap().tools,
+            ["Bash", "Read"]
+        );
+    }
+
+    #[test]
+    fn reads_charter_and_budgets() {
+        let src = "name = \"dev\"\ntools = []\n[context]\ncharter = \"  Hacé X.  \"\n\
+                   [context.budgets]\nl0 = 1000\nl2 = 500\n";
+        let role = RoleContext::parse(src, "t").unwrap();
+        assert_eq!(role.charter.as_deref(), Some("Hacé X."));
+        // NFD (e + tilde combinante) y NFC dan el mismo charter.
+        let nfd = src.replace("é", "e\u{301}");
+        assert_eq!(RoleContext::parse(&nfd, "t").unwrap().charter, role.charter);
+        assert_eq!(role.budgets.l0, 1000);
+        assert_eq!(role.budgets.l1, LayerBudgets::default().l1);
+        assert_eq!(role.budgets.l2, 500);
+    }
+
+    #[test]
+    fn rejects_prefix_over_ceiling_zero_budgets_and_unknown_keys() {
+        let over = "name = \"dev\"\ntools = []\n[context.budgets]\nl0 = 8000\nl1 = 8000\n";
+        assert!(RoleContext::parse(over, "t").is_err());
+        let zero = "name = \"dev\"\ntools = []\n[context.budgets]\nl2 = 0\n";
+        assert!(RoleContext::parse(zero, "t").is_err());
+        let unknown = "name = \"dev\"\ntools = []\n[context]\nmemoria = \"x\"\n";
+        assert!(RoleContext::parse(unknown, "t").is_err());
+    }
+}
