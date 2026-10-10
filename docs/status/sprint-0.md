@@ -395,3 +395,8 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - arreglo del reconciliador y merge de E2-S4;
   - E3-S5/E3-S3 (D1 y D3);
   - siguiente tanda: E6-S2 Cedar, E8-S1 verificadores, E11-S1 loop propio, E2-S6 agrupación por TTL.
+
+### 2026-10-10 (E2-S4 mergeada; medición de consumo)
+- **Mergeada** E2-S4 (prioridad y bulkheads) + reconciliador del router, tras 2 rondas de QA. Main: 479 tests y las 5 recetas en verde.
+- **Medición pedida por el usuario:** 60 % → 61 % (coder: merge de main + 3 defectos) → 62 % (re-QA corta + merge). La historia completa costó ~2 puntos del límite semanal, en ~30 min.
+- **Deuda baja:** el filtro de kinds reservados distingue mayúsculas; D6 (`issue_events` con severidad alta insertada por la app) a anotar en ADR-0031.
