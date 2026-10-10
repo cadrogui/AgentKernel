@@ -16,6 +16,14 @@ path = "src/lib.rs"
 name = "ak-worker"
 path = "src/main.rs"
 
+[features]
+# Solo tests: habilita `Worker::remove_metering_for_mutation_test` (ADR-0030).
+mutation-testing = ["ak-drivers/mutation-testing"]
+
+[[test]]
+name = "mutation"
+required-features = ["mutation-testing"]
+
 [dependencies]
 ak-context = { workspace = true }
 ak-domain = { workspace = true }

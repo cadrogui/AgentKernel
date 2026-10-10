@@ -16,7 +16,7 @@ use ak_scheduler::JobOutcome;
 use ak_store::reports::StatsPeriod;
 use ak_store::{PgPool, events, issues};
 use ak_worker::Verdict;
-use common::{ROLE, USER_HOME, app_pool, count, issue, new_issue, setup, worker};
+use common::{ROLE, USER_HOME, app_pool, check_metered, count, issue, new_issue, setup, worker};
 use uuid::Uuid;
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
@@ -46,10 +46,12 @@ async fn happy_path_create_run_verify_close(pool: PgPool) {
                 .await
                 .unwrap();
         assert_eq!(run, ("finished".into(), Some("completed".into())));
+        // Invariante 3 (la prueba de mutación usa el mismo chequeo).
+        check_metered(&pool, s.workspaces.path(), report)
+            .await
+            .unwrap();
         // La suma de los asientos del modelo principal cuadra con `result.usage` del stream.
         let entries = ledger.entries_for_run(report.run_id).await.unwrap();
-        assert!(!entries.is_empty());
-        assert_eq!(entries.len(), report.ledger_entries);
         let main: Vec<_> = entries
             .iter()
             .filter(|e| e.model == "claude-sonnet-5-5")

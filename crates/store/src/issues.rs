@@ -16,6 +16,8 @@ pub enum BlockReason {
     ApprovalDenied,
     HumanCancel,
     LeaseExhausted,
+    /// Se agotaron los intentos por fallas transitorias del proveedor (529, 5xx; ADR-0030).
+    ProviderUnavailable,
     /// Se agotaron las reentradas por eventos pendientes (eco del propio agente o tormenta).
     PendingEventsLimit,
     /// No se pudo compilar el contexto de la corrida (E10-S1): reintentar no lo arregla.
@@ -28,6 +30,7 @@ impl BlockReason {
             Self::ApprovalDenied => "approval_denied",
             Self::HumanCancel => "human_cancel",
             Self::LeaseExhausted => "lease_exhausted",
+            Self::ProviderUnavailable => "provider_unavailable",
             Self::PendingEventsLimit => "pending_events_limit",
             Self::ContextError => "context_error",
         }
@@ -38,6 +41,7 @@ impl BlockReason {
             "approval_denied" => Self::ApprovalDenied,
             "human_cancel" => Self::HumanCancel,
             "lease_exhausted" => Self::LeaseExhausted,
+            "provider_unavailable" => Self::ProviderUnavailable,
             "pending_events_limit" => Self::PendingEventsLimit,
             "context_error" => Self::ContextError,
             _ => {

@@ -115,6 +115,7 @@ pub fn scenario(name: &str) -> Scenario {
         spool_dir: None,
         mounts: Vec::new(),
         on_spawn: None,
+        on_turn: None,
     };
     Scenario {
         request,
