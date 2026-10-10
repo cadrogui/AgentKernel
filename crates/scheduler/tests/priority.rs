@@ -565,3 +565,31 @@ async fn issue_event_priority_fields_are_immutable(pool: PgPool) {
         .collect();
     assert_eq!(unique, HashSet::from([0]));
 }
+
+/// D5 (QA, regresión de L-190): un checkout que no toma nada (vacío o con el tope diario
+/// alcanzado) suelta el advisory lock al volver, no cuando el pool reusa la conexión.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn empty_checkout_releases_the_advisory_lock(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let mut cfg = cfg();
+    cfg.bulkheads.per_role.insert("dev".into(), 1);
+    let scheduler = common::scheduler(app.clone(), cfg);
+    let advisory = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let roles = ["dev".to_owned()];
+    let worker = WorkerId::new("w");
+    assert_eq!(
+        scheduler.checkout_capped(&worker, &roles, 5).await.unwrap(),
+        Checkout::Empty
+    );
+    assert_eq!(advisory().await, 0, "lock retenido tras un checkout vacío");
+    assert!(matches!(
+        scheduler.checkout_capped(&worker, &roles, 0).await.unwrap(),
+        Checkout::DailyCapReached { .. }
+    ));
+    assert_eq!(advisory().await, 0, "lock retenido tras el tope diario");
+}

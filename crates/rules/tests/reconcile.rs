@@ -6,7 +6,7 @@ mod common;
 
 use std::time::Duration;
 
-use ak_rules::{MISMATCH_KIND, ReconcileConfig, RouteKey, reconcile_once};
+use ak_rules::{MISMATCH_KIND, MismatchReason, ReconcileConfig, RouteKey, reconcile_once};
 use ak_store::issue_events::{self, Severity};
 use ak_store::{PgPool, events};
 use ak_telemetry::Metrics;
@@ -258,4 +258,130 @@ async fn router_records_severity_and_human_mention(pool: PgPool) {
         .map(|r| (r.severity, r.human_mention))
         .collect();
     assert_eq!(flags, [(Severity::Normal, true), (Severity::Normal, false)]);
+}
+
+fn unknown(kind: &str) -> ak_domain::CanonicalEvent {
+    event(
+        ak_domain::EventSource::Hook,
+        kind,
+        Default::default(),
+        serde_json::json!({}),
+    )
+}
+
+/// D1 (QA): un consumo falso que copia la decisión y la regla correctas (y la huella de la
+/// tabla) sin aplicar el efecto se detecta porque falta su efecto en la base.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn forged_consumption_with_the_right_label_but_no_effect_is_detected(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let router = consumer();
+    // Control: un unmatched real deja su `rules.unmatched` y no alerta.
+    let real = route(&app, &router, &unknown("nadie.lo.conoce")).await;
+    assert_eq!(real["decision"], "unmatched");
+
+    let forged_create = append(&app, &alert("f-copy", "critical")).await;
+    sqlx::query("SELECT consume_event('router', $1, $2)")
+        .bind(forged_create.as_uuid())
+        .bind(serde_json::json!({
+            "decision": "create_issue",
+            "rule": "incident-critical",
+            "table": router.router().table_hash(),
+        }))
+        .execute(&app)
+        .await
+        .unwrap();
+    let forged_unmatched = append(&app, &unknown("otro.desconocido")).await;
+    sqlx::query("SELECT consume_event('router', $1, '{\"decision\":\"unmatched\"}')")
+        .bind(forged_unmatched.as_uuid())
+        .execute(&app)
+        .await
+        .unwrap();
+
+    let metrics = Metrics::new().unwrap();
+    let report = reconcile_once(&app, router.router(), &config(), &metrics)
+        .await
+        .unwrap();
+    assert_eq!(report.checked, 3);
+    let mut found: Vec<_> = report
+        .mismatches
+        .iter()
+        .map(|m| (m.event_id == forged_create, m.reason, m.same_table))
+        .collect();
+    found.sort_by_key(|(create, ..)| !create);
+    assert_eq!(
+        found,
+        [
+            (true, MismatchReason::EffectMissing, true),
+            (false, MismatchReason::EffectMissing, false),
+        ]
+    );
+    assert!(
+        report
+            .mismatches
+            .iter()
+            .any(|m| m.event_id == forged_unmatched)
+    );
+    assert_eq!(metrics.router_reconcile_mismatches_total.get(), 2);
+}
+
+/// D2 (QA): la app no escribe kinds ni dedupe reservados (`bus.*`, `router.*`): no fabrica una
+/// auditoría ni ocupa de antemano el dedupe de una alerta.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn app_cannot_append_reserved_kinds_or_dedupe_keys(pool: PgPool) {
+    let app = app_pool(&pool, 2).await;
+    let victim = append(&app, &alert("f-v", "critical")).await;
+    let mut conn = app.acquire().await.unwrap();
+    for (kind, dedupe) in [
+        ("bus.consumed", format!("x:{victim}")),
+        ("router.decision_mismatch", format!("y:{victim}")),
+        ("nada", format!("router.decision_mismatch:{victim}")),
+        ("nada", format!("bus.consumed:router:{victim}")),
+    ] {
+        let mut e = unknown(kind);
+        e.source = ak_domain::EventSource::Internal;
+        e.dedupe_key = ak_domain::DedupeKey::new(dedupe.clone());
+        let err = events::append(&mut conn, &e).await.unwrap_err();
+        assert!(
+            err.to_string().contains("reservado"),
+            "{kind} / {dedupe}: {err}"
+        );
+    }
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM events
+             WHERE kind LIKE 'bus.%' OR kind LIKE 'router.%' OR dedupe_key LIKE 'router.%'"
+        )
+        .await,
+        0
+    );
+}
+
+/// D3 (QA): si el dedupe de la alerta ya lo ocupó una alerta distinta (emitida por la app con
+/// otro detalle), el reconciliador no da el evento por alertado: cuenta en la métrica.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn preexisting_foreign_alert_does_not_hide_the_mismatch(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let router = consumer();
+    let forged_event = append(&app, &alert("f-pre", "critical")).await;
+    let inserted: bool = sqlx::query_scalar("SELECT emit_router_mismatch($1, $2)")
+        .bind(forged_event.as_uuid())
+        .bind(serde_json::json!({"reason": "nada que ver"}))
+        .fetch_one(&app)
+        .await
+        .unwrap();
+    assert!(inserted);
+    sqlx::query("SELECT consume_event('router', $1, '{\"decision\":\"ignore\"}')")
+        .bind(forged_event.as_uuid())
+        .execute(&app)
+        .await
+        .unwrap();
+    let metrics = Metrics::new().unwrap();
+    for pass in 1..=2 {
+        let report = reconcile_once(&app, router.router(), &config(), &metrics)
+            .await
+            .unwrap();
+        assert!(report.mismatches[0].alerted, "pasada {pass}");
+        assert_eq!(metrics.router_reconcile_mismatches_total.get(), pass);
+    }
 }

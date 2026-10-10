@@ -22,8 +22,8 @@ pub use consumer::{
     issue_from_outcome,
 };
 pub use reconcile::{
-    MISMATCH_KIND, Mismatch, ReconcileConfig, ReconcileReport, RouteKey, reconcile_once,
-    run_reconciler,
+    MISMATCH_KIND, Mismatch, MismatchReason, ReconcileConfig, ReconcileReport, RouteKey,
+    reconcile_once, run_reconciler,
 };
 pub use router::{
     ConfigError, Decision, IssueDraft, MAX_WINDOW_SECS, Router, URGENT_CLASS, is_own_actor,

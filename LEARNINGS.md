@@ -787,3 +787,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: la auditoría de un mecanismo no viaja por ese mecanismo. `bus.consumed` se escribe en el log sin outbox, desde la misma función que registra el consumo, y consumir una auditoría no audita.
 - Trigger: emitir un evento desde un consumidor o desde la función que registra un consumo.
 - Aplicaciones: 1
+
+### L-194 · Un reconciliador que compara solo la etiqueta se engaña copiando la etiqueta · 2026-10-10 · estado: ACTIVA
+- Síntoma: QA silenció una alerta con un consumo falso que copiaba la decisión y la regla correctas; el reconciliador comparaba solo la etiqueta y no vio nada. Además, la app podía ocupar de antemano el dedupe de la alerta y el reconciliador lo tomaba como "ya alertado".
+- Causa raíz: se verificó lo que escribe el auditado (el resultado) en vez de lo que el resultado implica (el efecto en la base), y se confió en un dedupe que cualquiera con `append_event` podía ocupar.
+- Regla: un verificador compara el efecto observable, no la declaración. Las marcas de las que depende (kinds y dedupe de auditoría o alerta) son reservadas y solo las emite una función SECURITY DEFINER; un dedupe ocupado se compara con lo que se iba a emitir antes de darlo por bueno.
+- Trigger: diseñar una auditoría o reconciliación sobre datos que escribe el mismo actor auditado.
+- Aplicaciones: 1
