@@ -575,10 +575,13 @@ async fn empty_checkout_releases_the_advisory_lock(pool: PgPool) {
     cfg.bulkheads.per_role.insert("dev".into(), 1);
     let scheduler = common::scheduler(app.clone(), cfg);
     let advisory = || async {
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'")
-            .fetch_one(&pool)
-            .await
-            .unwrap()
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' \
+             AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
     };
     let roles = ["dev".to_owned()];
     let worker = WorkerId::new("w");

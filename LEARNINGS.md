@@ -855,3 +855,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: los campos opcionales de un asiento se acotan en origen y, si no entran, se descartan (`None`), nunca hacen fallar el asiento. Test con `u64::MAX` y `1e18` en cada campo nuevo.
 - Trigger: agregar una columna al ledger o a cualquier registro obligatorio.
 - Aplicaciones: 1
+
+### L-250 · `pg_locks` ve los locks de todo el servidor, no de la base del test · 2026-10-10 · estado: ACTIVA
+- Síntoma: `priority::empty_checkout_releases_the_advisory_lock` fallaba de forma intermitente en `just test` y pasaba aislado.
+- Causa raíz: `#[sqlx::test]` crea una base por test en el mismo servidor; `pg_locks` lista los locks de todas las bases, así que los advisory locks de otros tests en paralelo se contaban como retenidos.
+- Regla: toda consulta a `pg_locks` (o a otras vistas globales como `pg_stat_activity`) en un test filtra por `database = (SELECT oid FROM pg_database WHERE datname = current_database())`.
+- Trigger: un test que mira `pg_locks` o `pg_stat_activity`.
+- Aplicaciones: 1
