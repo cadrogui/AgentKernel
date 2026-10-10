@@ -75,7 +75,9 @@ akctl budget set --scope <tenant|objective:<uuid>|role:<rol>|procedure:<nombre>>
 akctl breaker reset (--issue <id> | --role <rol>) --actor <humano>
 ```
 
-Pendientes (existen y salen con código 7 nombrando su historia): `pause`/`resume` (E9), `policy check` (E6-S2). `key create` imprime la key en texto plano a propósito, solo en stdout (con `--json`, `{id, prefix, token}`; el aviso va a stderr): es la única vez que se muestra.
+Pendientes (existen y salen con código 7 nombrando su historia): `pause`/`resume` (E9).
+
+`akctl policy check --role <rol> --env <entorno> --tool Bash --input '{"command":"..."}' [--approval-id <id>] [--json]` decide localmente, sin red, con las políticas Cedar de `policies/` (`AK_POLICIES_DIR`; rol y entorno también por `AK_ROLE`/`AK_ENV`): sale 0 si es allow, 4 si es deny y 8 si requiere aprobación (E6-S2, ADR-0038). `ak-server` valida las mismas políticas al arrancar y no arranca si alguna es inválida. `key create` imprime la key en texto plano a propósito, solo en stdout (con `--json`, `{id, prefix, token}`; el aviso va a stderr): es la única vez que se muestra.
 
 `hooks add` valida la URL como el despachador (https salvo `AK_HOOKS_ALLOW_HTTP=true`, sin credenciales ni fragmento, y una IP literal interna se rechaza salvo `AK_HOOKS_ALLOW_CIDRS`) e imprime la variable donde `ak-server` espera el secreto (`AK_OUTHOOK_SECRET_<NOMBRE>`); los kinds son exactos o `familia.*` de `issue`, `run`, `approval` y `objective`.
 

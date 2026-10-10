@@ -795,6 +795,25 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: diseñar una auditoría o reconciliación sobre datos que escribe el mismo actor auditado.
 - Aplicaciones: 1
 
+### L-240 · Números asignados por el coordinador que ya estaban ocupados en main · 2026-10-10 · estado: ACTIVA
+- Síntoma: E6-S2 recibió ADR-0033 y LEARNINGS desde L-210, pero `main` ya tenía `0033-cuota-proactiva-...` (y hasta 0037) y L-210/L-211.
+- Causa raíz: la asignación se hizo con una foto vieja de `main`; nadie verificó contra el árbol antes de repartir.
+- Regla: antes de crear el ADR o las entradas, `ls docs/adr` y `grep -o '^### L-[0-9]*' LEARNINGS.md | sort -t- -k2 -n | tail`. Si el número asignado está ocupado, tomar uno libre y holgado (E6-S2 usó ADR-0038 y L-240), anotarlo en el ADR y en el reporte final para que el coordinador lo concilie.
+- Trigger: una consigna con "tu ADR es NNNN" o "tus LEARNINGS empiezan en L-NNN".
+- Aplicaciones: 1
+
+### L-241 · Cedar ignora la política que falla al evaluarse: un forbid roto abre la puerta · 2026-10-10 · estado: ACTIVA
+- Síntoma (precargada al diseñar E6-S2): en Cedar, una política cuya condición lanza un error se saltea y queda en `diagnostics().errors()`; si era un `forbid`, la decisión puede terminar en Allow.
+- Causa raíz: la semántica de Cedar es "skip on error" para que una política rota no tumbe todo; para un PDP de seguridad eso es fallar abierto.
+- Regla: el PDP trata cualquier error de evaluación como deny (`policy_error`), valida en modo estricto contra el schema al cargar (y no arranca si falla) y toda política lleva `@id` para rastrear la decisión.
+- Trigger: tocar `ak_policy::PolicyEngine::decide` o agregar otro motor de reglas con semántica de "ignorar lo que falla".
+- Aplicaciones: 1
+
+### L-242 · La guarda del worktree también rechaza argumentos que solo nombran `git` o `Bash` · 2026-10-10 · estado: ACTIVA
+- Síntoma: en E6-S2 la guarda rechazó `akctl policy check --tool Bash ...`, un `python3 - <<'EOF'` cuyo texto mencionaba `git`, `sh <script>` sin un `cd <worktree> &&` delante y `just test > log`.
+- Causa raíz: la guarda es textual: no puede probar que un argumento que dice `git`/`Bash` o un script opaco no ejecute git fuera del worktree.
+- Regla: las pruebas del binario con `--tool Bash` van en tests de integración (`crates/cli/tests/akctl.rs`), no a mano; las ediciones que contienen la palabra `git` se hacen con Edit; los scripts se corren como `cd "<worktree literal>" && sh <script> ... | grep`, sin redirección a archivo. Complementa L-200.
+- Trigger: un comando de shell cuyo texto contenga `git`, `Bash`, un `sh <script>` o `> archivo`.
 ### L-170 · Un comando rechazado por la guarda del worktree no aplica nada, aunque parezca un detalle · 2026-10-06 · estado: ACTIVA
 - Síntoma: dos ediciones con `python3 - <<'EOF'` encadenadas con `grep`/`cargo` fueron rechazadas por la guarda ("too complex"); seguí como si se hubieran aplicado y perdí dos vueltas de tests con un fallo que no correspondía al código que creía tener.
 - Causa raíz: el rechazo devuelve error sin salida de la edición, y lo leí como un fallo del comando que venía después.

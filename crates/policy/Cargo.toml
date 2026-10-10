@@ -10,6 +10,9 @@ workspace = true
 
 [dependencies]
 ak-domain = { workspace = true }
+cedar-policy = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

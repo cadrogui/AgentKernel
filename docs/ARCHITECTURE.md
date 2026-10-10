@@ -285,7 +285,7 @@ Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fas
 | `api_keys` | id, tenant_id, prefix (16 hex, público, único), secret_sha256 (nunca el secreto), owner (humano dueño), label, scopes (`read`/`operate`/`approve`), created_at, revoked_at, revoked_by. La aplicación solo tiene SELECT; crear y revocar van por `create_api_key`/`revoke_api_key` (SECURITY DEFINER, eventos `api_key.created`/`api_key.revoked`), ejecutables solo por el rol administrativo `agentkernel_admin`, que no tiene ningún otro privilegio (ADR-0024); un trigger exige nacer vigente y que lo único que cambie sea la revocación, sin vuelta atrás (ADR-0021) |
 | `credentials_issued` | id, run_id, approval_id, kind, scope jsonb, issued_at, expires_at. Nunca el secreto |
 | `roles` | name, charter_ref, tools jsonb, skills jsonb, model_defaults, ttl_policy, budget_defaults, capabilities |
-| `policy_versions` | id, git_sha, loaded_at |
+| `policy_versions` | id, git_sha, digest, policies, loaded_at (append-only, E6-S2) |
 | `procedures` | id, name, fingerprint, source_ref, binary_ref, state, capabilities jsonb, stats jsonb |
 | `wm_nodes`, `wm_edges` | grafo tipado, reconstruible desde `events` |
 | `outbox` | event_id, tenant_id, seq, created_at, published_at, publish_count. Lo escribe `append_event()` en la transacción del evento; el relay `publish_outbox(n)` (SECURITY DEFINER) hace `NOTIFY ak_events` y marca `published_at` en una transacción. La aplicación solo lee; nadie despublica ni borra (trigger) |
@@ -588,6 +588,8 @@ Implementación (E6-S1, `ak-policy`, puro): `Classifier::classify_command` parte
 - PEP en el loop propio: interceptor de tool calls antes de ejecutar.
 - PEP en Claude Code CLI: hook PreToolUse que llama a `akctl policy check` (local, determinista) y bloquea con mensaje.
 - Las políticas se versionan en `policies/*.cedar` con fixtures de autorización en CI.
+
+Implementación (E6-S2, ADR-0038, `ak_policy::PolicyEngine`): `principal = AgentKernel::Role`, `action = Action::"execute"`, `resource = Resource::"<env>/<tool>"` (atributos `tool`, `env: Env`), `context = {risk 0..3, reason, tenant, approval_id?}`; schema en `policies/agentkernel.cedarschema`, validación estricta al cargar (inválida → `ak-server` no arranca). Veredictos `allow` (con obligaciones `@verifiers`), `deny` (motivo `@reason`, `no_permit` o `policy_error`: un error de evaluación nunca es allow) y `approval_required` (forbid con `@reason("approval_required")`). Fixtures en `policies/tests/*.toml`. `policy_versions` (git_sha, digest, policies, loaded_at; append-only) se escribe al arrancar; `policy.decided` va al log por `ak_store::policies::record_decision`. `akctl policy check` sale 0/4/8 (allow/deny/approval_required).
 
 ### 10.3 Broker de credenciales
 

@@ -1,0 +1,32 @@
+// ============================================================================
+// BORRADOR · PENDIENTE DE REVISIÓN HUMANA (invariante 7, CODEOWNERS)
+// Lo propuso el agente de E6-S2 (ADR-0038). Un cambio acá entra solo por PR
+// revisado por un humano.
+// ============================================================================
+//
+// Schema del PDP (E6-S2). Toda política de `policies/*.cedar` se valida contra
+// este schema en modo estricto al arrancar: si no valida, ak-server y akctl no
+// arrancan.
+//
+// principal = rol del agente, resource = herramienta en un entorno,
+// context = clase de riesgo de E6-S1 (0..3 = R0..R3), su motivo, el tenant y,
+// si existe, la aprobación humana (E6-S3 la ata al hash del artefacto).
+namespace AgentKernel {
+    entity Role;
+    entity Env;
+    entity Resource = {
+        tool: String,
+        env: Env,
+    };
+
+    action "execute" appliesTo {
+        principal: [Role],
+        resource: [Resource],
+        context: {
+            risk: Long,
+            reason: String,
+            tenant: String,
+            approval_id?: String,
+        },
+    };
+}

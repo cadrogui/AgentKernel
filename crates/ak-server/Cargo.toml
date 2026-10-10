@@ -12,6 +12,7 @@ workspace = true
 ak-api = { workspace = true }
 ak-hooks = { workspace = true }
 ak-ingress = { workspace = true }
+ak-policy = { workspace = true }
 ak-rules = { workspace = true }
 ak-store = { workspace = true }
 ak-telemetry = { workspace = true }

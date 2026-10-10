@@ -21,6 +21,7 @@ ak-api = { workspace = true }
 ak-domain = { workspace = true }
 ak-hooks = { workspace = true }
 ak-ledger = { workspace = true }
+ak-policy = { workspace = true }
 ak-store = { workspace = true }
 ak-telemetry = { workspace = true }
 chrono = { workspace = true }

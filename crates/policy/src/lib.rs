@@ -5,15 +5,24 @@
 //! Puro: sin IO, sin reloj y sin LLM. Quien llama lee `policies/risk.toml` y le pasa el texto
 //! a [`RiskConfig::parse`]; el PEP (E6-S2/E3) registra `risk.unknown` cuando el resultado
 //! viene con `unknown = true`. Lo que ninguna regla reconoce es R2, nunca R0.
+//!
+//! PDP (E6-S2, ADR-0038, módulo `pdp`): `policies/*.cedar` validadas contra el schema; decide
+//! `allow` / `deny` / `approval_required`. Su única IO es leer el directorio de políticas.
 
+mod pdp;
 mod rules;
 mod shell;
 mod terraform;
+mod tools;
 
 use ak_domain::RiskClass;
 use serde::Deserialize;
 
+pub use pdp::{
+    PolicyDecision, PolicyEngine, PolicyFiles, PolicyRequest, RISK_FILE, SCHEMA_FILE, Verdict,
+};
 pub use shell::simple_commands;
+pub use tools::{canonical_env, canonical_tool};
 
 /// Por qué una acción tiene su clase. Los nombres son contrato (`risk_cases.toml`, eventos).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -106,6 +115,12 @@ impl Classification {
 pub enum PolicyError {
     #[error("risk.toml inválido: {0}")]
     InvalidConfig(String),
+    #[error("política inválida: {0}")]
+    InvalidPolicy(String),
+    #[error("no se pudieron leer las políticas: {0}")]
+    Io(String),
+    #[error("entrada inválida: {0}")]
+    InvalidInput(String),
 }
 
 /// `policies/risk.toml`: recursos con estado y prefijos sensibles de Terraform.

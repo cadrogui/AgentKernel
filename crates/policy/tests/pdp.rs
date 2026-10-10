@@ -1,0 +1,249 @@
+#![forbid(unsafe_code)]
+//! E6-S2: PDP con Cedar. Fixtures de `policies/tests/*.toml` contra las políticas reales del
+//! repo, criterios de aceptación y rechazo de políticas inválidas al cargar.
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use ak_domain::RiskClass;
+use ak_policy::{PolicyEngine, PolicyError, PolicyFiles, PolicyRequest, RiskReason, Verdict};
+use serde::Deserialize;
+
+fn policies_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policies")
+}
+
+fn engine() -> PolicyEngine {
+    PolicyEngine::load_dir(&policies_dir()).expect("las políticas del repo cargan")
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fixture {
+    case: Vec<Case>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Case {
+    name: String,
+    role: String,
+    env: String,
+    tool: String,
+    tenant: Option<String>,
+    cwd: Option<String>,
+    input: Option<serde_json::Value>,
+    risk: Option<String>,
+    reason: Option<String>,
+    approval_id: Option<String>,
+    expect: String,
+    verifiers: Option<Vec<String>>,
+    class: Option<String>,
+}
+
+fn risk_class(value: &str) -> RiskClass {
+    match value {
+        "R0" => RiskClass::R0,
+        "R1" => RiskClass::R1,
+        "R2" => RiskClass::R2,
+        "R3" => RiskClass::R3,
+        other => panic!("clase inválida {other}"),
+    }
+}
+
+#[test]
+fn every_fixture_in_policies_tests_decides_as_expected() {
+    let engine = engine();
+    let dir = policies_dir().join("tests");
+    let mut total = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "toml") {
+            continue;
+        }
+        let fixture: Fixture = toml::from_str(&std::fs::read_to_string(&path).unwrap())
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        for case in fixture.case {
+            let (risk, reason) = match (&case.input, &case.risk) {
+                (Some(input), None) => {
+                    let c = engine
+                        .classify_tool(
+                            &case.tool,
+                            input,
+                            Some(case.cwd.as_deref().unwrap_or("/work/repo")),
+                        )
+                        .unwrap();
+                    (c.class, c.reason)
+                }
+                (None, Some(risk)) => (
+                    risk_class(risk),
+                    RiskReason::parse(case.reason.as_deref().expect("reason con risk")).unwrap(),
+                ),
+                _ => panic!("{}: input o risk, uno de los dos", case.name),
+            };
+            let decision = engine.decide(&PolicyRequest {
+                role: &case.role,
+                env: &case.env,
+                tenant: case.tenant.as_deref().unwrap_or("internal"),
+                tool: &case.tool,
+                risk,
+                reason,
+                approval_id: case.approval_id.as_deref(),
+            });
+            if let Some(class) = &case.class {
+                assert_eq!(risk, risk_class(class), "{}: clase", case.name);
+            }
+            assert_eq!(
+                decision.decision.as_str(),
+                case.expect,
+                "{}: {decision:?}",
+                case.name
+            );
+            if let Some(verifiers) = &case.verifiers {
+                assert_eq!(&decision.verifiers, verifiers, "{}", case.name);
+            }
+            total += 1;
+        }
+    }
+    assert!(total >= 10, "muy pocos fixtures: {total}");
+}
+
+fn request(role: &'static str, env: &'static str, risk: RiskClass) -> PolicyRequest<'static> {
+    PolicyRequest {
+        role,
+        env,
+        tenant: "internal",
+        tool: "Bash",
+        risk,
+        reason: RiskReason::Unknown,
+        approval_id: None,
+    }
+}
+
+#[test]
+fn r3_without_approval_is_denied_with_reason_approval_required() {
+    let d = engine().decide(&request("sre", "prod", RiskClass::R3));
+    assert_eq!(d.decision, Verdict::ApprovalRequired);
+    assert_eq!(d.reason, "approval_required");
+    assert_eq!(d.policies, ["base/r3-requires-approval"]);
+}
+
+#[test]
+fn r2_in_prod_by_permitted_role_allows_with_canary() {
+    let d = engine().decide(&request("sre", "prod", RiskClass::R2));
+    assert_eq!(d.decision, Verdict::Allow);
+    assert_eq!(d.verifiers, ["canary"]);
+    let d = engine().decide(&request("dev", "prod", RiskClass::R2));
+    assert_eq!(
+        (d.decision, d.reason.as_str()),
+        (Verdict::Deny, "no_permit")
+    );
+}
+
+#[test]
+fn loading_and_deciding_takes_well_under_100ms() {
+    let start = Instant::now();
+    let engine = engine();
+    let c = engine
+        .classify_tool("Bash", &serde_json::json!({"command": "ls"}), None)
+        .unwrap();
+    let d = engine.decide(&PolicyRequest {
+        risk: c.class,
+        reason: c.reason,
+        ..request("dev", "dev", RiskClass::R0)
+    });
+    assert_eq!(d.decision, Verdict::Allow);
+    // Build de debug: si acá entra holgado, el binario de release también.
+    assert!(start.elapsed().as_millis() < 100, "{:?}", start.elapsed());
+}
+
+fn files_with(extra: &str) -> PolicyFiles {
+    let mut files = PolicyFiles::read_dir(&policies_dir()).unwrap();
+    files
+        .policies
+        .push(("extra.cedar".to_owned(), extra.to_owned()));
+    files
+}
+
+fn load_error(extra: &str) -> String {
+    match PolicyEngine::from_files(&files_with(extra)) {
+        Err(PolicyError::InvalidPolicy(msg)) => msg,
+        other => panic!("debía fallar: {other:?}"),
+    }
+}
+
+#[test]
+fn invalid_policies_do_not_load() {
+    // Sintaxis.
+    load_error("@id(\"x\") permit (principal, action, resource) when { ");
+    // Atributo que el schema no tiene: falla la validación estricta.
+    let msg = load_error(
+        "@id(\"x\") permit (principal, action, resource) when { context.nonexistent == 1 };",
+    );
+    assert!(msg.contains("nonexistent"), "{msg}");
+    // Tipo de entidad desconocido.
+    load_error("@id(\"x\") permit (principal == AgentKernel::User::\"a\", action, resource);");
+    // Sin @id no hay forma de rastrear la decisión.
+    let msg = load_error("permit (principal, action, resource);");
+    assert!(msg.contains("@id"), "{msg}");
+    // @id repetido dentro del mismo archivo.
+    load_error(
+        "@id(\"x\") permit (principal, action, resource);\n@id(\"x\") permit (principal, action, resource);",
+    );
+    // Template.
+    load_error("@id(\"x\") permit (principal == ?principal, action, resource);");
+}
+
+#[test]
+fn invalid_schema_or_no_policies_do_not_load() {
+    let mut files = PolicyFiles::read_dir(&policies_dir()).unwrap();
+    files.policies.clear();
+    assert!(matches!(
+        PolicyEngine::from_files(&files),
+        Err(PolicyError::InvalidPolicy(_))
+    ));
+    let mut files = PolicyFiles::read_dir(&policies_dir()).unwrap();
+    files.schema.push_str("namespace {");
+    assert!(matches!(
+        PolicyEngine::from_files(&files),
+        Err(PolicyError::InvalidPolicy(_))
+    ));
+}
+
+#[test]
+fn forbid_adds_a_named_reason_and_beats_permits() {
+    let files = files_with(
+        "@id(\"no-prod-for-demo\") @reason(\"env_closed\")\n\
+         forbid (principal == AgentKernel::Role::\"demo\", action, resource)\n\
+         when { resource.env == AgentKernel::Env::\"prod\" };",
+    );
+    let engine = PolicyEngine::from_files(&files).unwrap();
+    let d = engine.decide(&request("demo", "prod", RiskClass::R0));
+    assert_eq!(
+        (d.decision, d.reason.as_str()),
+        (Verdict::Deny, "env_closed")
+    );
+    assert_eq!(d.policies, ["extra/no-prod-for-demo"]);
+}
+
+#[test]
+fn digest_changes_with_any_file() {
+    let a = PolicyFiles::read_dir(&policies_dir()).unwrap();
+    let b = files_with("@id(\"y\") permit (principal, action, resource) when { false };");
+    assert_eq!(a.digest().len(), 64);
+    assert_ne!(a.digest(), b.digest());
+    assert_eq!(engine().digest(), a.digest());
+}
+
+#[test]
+fn corrupt_risk_toml_gives_a_clear_error() {
+    let mut files = PolicyFiles::read_dir(&policies_dir()).unwrap();
+    files.risk = "[terraform\nstateful_resources = [".to_owned();
+    match PolicyEngine::from_files(&files) {
+        Err(PolicyError::InvalidPolicy(msg)) => {
+            assert!(msg.starts_with("risk.toml no es válido"), "{msg}");
+            assert!(!msg.contains('\n'), "{msg}");
+        }
+        other => panic!("debía fallar: {other:?}"),
+    }
+}
