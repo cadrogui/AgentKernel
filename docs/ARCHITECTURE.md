@@ -259,6 +259,8 @@ Un estado es **terminal** si ninguna transición sale de él. La propiedad que s
 
 Evento del job → evento del issue: `lease` → `lease`; `completed` → `run terminó` (o `R3 solicitado` si la corrida salió pidiendo aprobación); `failed` → `run terminó` (los verificadores cuentan el intento y deciden entre `queued` y `failed`); lease vencido o falla de infraestructura → `leased → queued`; lease agotado (`attempts == max_attempts`) y cancelación humana → `leased → blocked`; presupuesto agotado → `leased → paused` (ADR-0014, decisiones de E2-S3).
 
+Pausas (ADR-0022): `issues.pause_reason` (`budget_hard`, `no_progress`, `consecutive_failures`) existe si y solo si el issue está `paused`, y no cambia mientras dura. `paused → queued` es del lado del dueño: `resume_budget_paused_issue` (presupuesto, cuando el SQL ve que ya alcanza) o `reset_issue_breaker` (humano, deja `breaker.reset`); la aplicación no lo hace con un UPDATE.
+
 Aprobaciones (riesgo R9): `approved` no es terminal. Si el hash del artefacto cambia, una aprobación `requested` o `approved` pasa a `superseded` y deja de autorizar credenciales; en un terminal el cambio de hash no hace nada. `expired` es el resultado del timeout y equivale a un rechazo: produce el mismo evento sobre el issue (`waiting_approval → blocked`) y nunca se aprueba después. Se distingue de `rejected` solo para auditar si decidió un humano o el reloj. Aprobar exige identidad humana y el mismo hash que se pidió aprobar.
 
 ## 7. Modelo de datos
@@ -268,16 +270,17 @@ Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fas
 | Tabla | Campos clave |
 |---|---|
 | `events` | id, tenant_id, seq (global, sin huecos: lo asigna `append_event()` bajo el lock de `event_seq`), source, kind, dedupe_key (único por tenant), subject jsonb, payload jsonb, raw_ref, correlation_id, occurred_at, received_at. Append-only: la aplicación entra como el usuario LOGIN `agentkernel_app`, sin INSERT, UPDATE, DELETE ni TRUNCATE sobre `events` ni UPDATE sobre `event_seq`; escribe solo con `append_event()` (SECURITY DEFINER, `search_path` fijo). Un trigger impide UPDATE/DELETE/TRUNCATE también al dueño. `append_event()` escribe también la fila de `outbox` en la misma transacción |
-| `issues` | id, tenant_id, objective_id, title, body, state, priority, risk_class, fingerprint, role, attempts, created_from_event, correlation_id, last_event_seq, handled_seq (E2-S5: hay evento nuevo si `last_event_seq > handled_seq`), requeue_reason (motivo de la última vuelta a `queued`; se consume al crear el job), max_attempts, pending_reentries, max_pending_reentries (topes que impone el repositorio), block_reason (si y solo si `blocked`) |
+| `issues` | id, tenant_id, objective_id, title, body, state, priority, risk_class, fingerprint, role, attempts, created_from_event, correlation_id, last_event_seq, handled_seq (E2-S5: hay evento nuevo si `last_event_seq > handled_seq`), requeue_reason (motivo de la última vuelta a `queued`; se consume al crear el job), max_attempts, pending_reentries, max_pending_reentries (topes que impone el repositorio), block_reason (si y solo si `blocked`), pause_reason (si y solo si `paused`), breaker_reset_at (último reset humano del breaker; solo lo fija `reset_issue_breaker`) |
 | `objectives` | id, tenant_id, title, description, owner_role, status, deadline |
 | `key_results` | id, objective_id, metric, target, current, source (verifier / prometheus / forge), updated_at |
 | `jobs` | id, tenant_id, issue_id, role, state, priority, lease_until, worker_id, attempts, max_attempts, not_before, coalesce_key, trigger (`event` \| `requeued`), trigger_seq, requeue_reason, handled_seq_before. A lo sumo un job `queued` y uno `leased` por issue (índices únicos parciales): el que está en cola espera a que termine el arrendado (E2-S2). `not_before` es el cierre de la ventana de coalescing de lo que cubre |
 | `objectives` | id, tenant_id, title, description, owner_role, status (`active`/`done`/`closed`), deadline, stall_after_runs (5), stall_after_days (7), runs_without_progress, last_progress_at, stalled_at, created_by, closed_by, ended_at. Crear, agregar KR y cerrar solo por `create_objective`/`add_key_result`/`close_objective` (SECURITY DEFINER, solo `agentkernel_operator`, nunca la aplicación: humano). La app actualiza solo progreso y estado; un trigger exige nacer activo, definición inmutable, `done` con todos los KR cumplidos, `closed` solo humano, contadores que no se reinician sin progreso y fechas que no van al futuro (ADR-0026) |
 | `key_results` | id, tenant_id, objective_id, position (orden de alta), metric, comparator (`<`,`<=`,`>`,`>=`,`==`), target, source (verifier / prometheus / forge), query (métrica local, PromQL o consulta a la forja), current, met (lo calcula el código; un CHECK verifica que coincida), measured_at, last_error. La app actualiza solo la medición |
 | `jobs` | id, tenant_id, issue_id, role, state, priority, lease_until, worker_id, attempts, max_attempts, not_before, coalesce_key, trigger (`event` \| `requeued`), trigger_seq, requeue_reason, handled_seq_before. A lo sumo un job activo (`queued` o `leased`) por issue (índice único parcial) |
-| `runs` | id, tenant_id, job_id, issue_id, role, worker_id, profile (harness, provider, model), state, session_ref, l0_hash, handoff jsonb, trace_ref, issue_state_at_start, progressed, started_at, ended_at, outcome, spool_ref, driver_outcome (motivo fino: `completed`, `oom`, `timeout`...), sandbox (`host`/`docker`), sandbox_pgid, sandbox_container, sandbox_released_at (ADR-0019: qué matar de la corrida vive acá, no en el spool) |
-| `ledger_entries` | id, tenant_id, run_id (FK a `runs`), role, profile, provider, model, input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens, weighted_tokens, cost_micros, price_version, recorded_at. La aplicación solo tiene SELECT e INSERT |
-| `budgets` | scope_kind (tenant/objective/role/procedure), scope_id, period, limit_weighted, limit_cost_micros, soft_pct, hard_pct |
+| `runs` | id, tenant_id, job_id, issue_id, role, worker_id, profile (harness, provider, model), state, session_ref, l0_hash, handoff jsonb, trace_ref, issue_state_at_start, progressed (NULL mientras el issue está en `verifying`; se fija una vez al cerrar el ciclo, `runs_guard`), started_at, ended_at, outcome, spool_ref, driver_outcome (motivo fino: `completed`, `oom`, `timeout`...), sandbox (`host`/`docker`), sandbox_pgid, sandbox_container, sandbox_released_at (ADR-0019: qué matar de la corrida vive acá, no en el spool) |
+| `ledger_entries` | id, tenant_id, run_id (FK a `runs`), role, profile, provider, model, input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens, weighted_tokens, cost_micros, price_version, recorded_at. La aplicación solo tiene SELECT e INSERT; el asiento hereda rol y tenant de su corrida y `recorded_at` es `now()` de la base (ADR-0022) |
+| `budgets` | tenant_id, scope_kind (tenant/objective/role/procedure), scope_id, period (day/month UTC), limit_weighted, limit_cost_micros, soft_pct (80), hard_pct (100), updated_by. Consumo y nivel por SQL desde el ledger (`budget_spent`, `budget_level`). La aplicación solo lee; escribe `set_budget` (rol `agentkernel_operator`, con humano) |
+| `role_pauses` | tenant_id, role, reason (token_spike/consecutive_failures/subscription_quota), paused_at, resets_at (solo cuota), run_id, details, cleared_at, cleared_by. La aplicación solo inserta; levanta `reset_role_breaker` (humano) o vence `resets_at` |
 | `approvals` | id, run_id, action_class, artifact_hash, summary jsonb, state, requested_at, decided_by, decided_at, expires_at, channel_ref |
 | `api_keys` | id, tenant_id, prefix (16 hex, público, único), secret_sha256 (nunca el secreto), owner (humano dueño), label, scopes (`read`/`operate`/`approve`), created_at, revoked_at, revoked_by. La aplicación solo tiene SELECT; crear y revocar van por `create_api_key`/`revoke_api_key` (SECURITY DEFINER, eventos `api_key.created`/`api_key.revoked`), ejecutables solo por el rol administrativo `agentkernel_admin`, que no tiene ningún otro privilegio (ADR-0024); un trigger exige nacer vigente y que lo único que cambie sea la revocación, sin vuelta atrás (ADR-0021) |
 | `credentials_issued` | id, run_id, approval_id, kind, scope jsonb, issued_at, expires_at. Nunca el secreto |
@@ -392,6 +395,8 @@ JobOutcome: Completed|MaxTurns → Completed · AbortedBudget → AbortedBudget 
 verificador: corrida fallida → falla · comando (issue > rol): sh -c en el cwd, exit 0 = pass · sin comando: solo Completed pasa
 ```
 
+Pausa por cuota (`Pause{SubscriptionQuota}`): fila en `role_pauses` hasta `resets_at` (o 1 h si el proveedor no lo informa); vale para todos los workers y sobrevive a reinicios (ADR-0022). El checkout excluye en SQL roles pausados y presupuestos agotados.
+
 Heartbeat `Lost` aborta la corrida y no cierra el job. El comando del issue viaja en `payload.verify_cmd` del evento de origen `issue.requested`. Salvaguardas: `AK_CLAUDE_BIN` obligatorio y absoluto, y `AK_MAX_RUNS_PER_DAY` (por defecto 5, máximo 1000; contado bajo advisory lock en la transacción del checkout; evento `worker.daily_cap_reached`). El `verify_cmd` solo se acepta de eventos internos. Las pasadas del scheduler dentro del worker son provisionales hasta que `ak-server` tenga su loop.
 
 ### 8.7 API HTTP v1 (E9-S1, ADR-0021)
@@ -420,7 +425,7 @@ página:    { items, next_cursor|null }; limit 1..200 (50); keyset (momento, id)
 
 Auth: `Bearer` sin distinguir mayúsculas; dos headers `Authorization` → 401; `/v1/` con barra final pasa por la auth. Las keys las crea y revoca solo el rol administrativo `agentkernel_admin` (`akctl key`, ADR-0024); `akctl` opera todo lo demás por esta API con una key.
 
-Fuera de v1 hasta sus historias: `objectives`, `key_results` (E8-S3), `policies` (E6-S1), lectura de `approvals` (E6-S3) y pause/resume de rol (la pausa vive en memoria del worker; E5-S3/E9-S2).
+Fuera de v1 hasta sus historias: `objectives`, `key_results` (E8-S3), `policies` (E6-S1), lectura de `approvals` (E6-S3) y pause/resume de rol (la pausa ya se persiste en `role_pauses`, ADR-0022; su API llega con E9-S2).
 ### 8.8 Bus interno y router (E1-S5, E2-S1, E2-S2; ADR-0020)
 
 ```text
@@ -438,8 +443,8 @@ scheduler: job cubre lo pendiente, not_before = received_at + ventana del primer
 ```
 
 Tabla de reglas: TOML compilado al arrancar (una regla inválida impide arrancar), en `AK_ROUTING_FILE`. La de referencia es `crates/rules/fixtures/routing.toml`; la de producción irá en `policies/routing.toml` por PR humano (invariante 7). Corre en `ak-server serve` (LISTEN) y, provisional, en cada vuelta del worker. `akctl issue create` y `POST /v1/issues` crean el issue directamente (`issues::request`); el router reconoce el `issue.requested` que ya creó su issue (`created_from_event`) y no lo duplica.
-Fuera de v1 hasta sus historias: `policies` (E6-S1), lectura de `approvals` (E6-S3) y pause/resume de rol (la pausa vive en memoria del worker; E5-S3/E9-S2).
-### 8.8 Objetivos y key results (E8-S3, ADR-0026)
+Fuera de v1 hasta sus historias: `policies` (E6-S1), lectura de `approvals` (E6-S3) y pause/resume de rol (la pausa ya se persiste en `role_pauses`, ADR-0022; su API llega con E9-S2).
+### 8.9 Objetivos y key results (E8-S3, ADR-0026)
 definir:   humano (operador) → create_objective / add_key_result / close_objective
 medir:     ObjectiveTracker (ak-scheduler) tras cada corrida de un issue vinculado y cada hora
            fuentes: verifier (issues_done, issues_done_pct) | prometheus (/api/v1/query)
@@ -450,7 +455,7 @@ decidir:   ak-domain: met = comparator(current, target); progreso = algún KR se
 eventos:   key_result.changed (cada cambio de valor), objective.stalled, objective.done;
            correlation_id = id del objetivo; no se asocian a issues (no crean corridas)
 
-### 8.8 Canal Slack (E7-S1, E7-S3, ADR-0027)
+### 8.10 Canal Slack (E7-S1, E7-S3, ADR-0027)
 
 ```text
 proceso:   ak-slack, cliente de /v1 con key read+operate; sin base, sin LLM, sin puerto de escucha
@@ -468,7 +473,7 @@ mensajes:  titular mrkdwn de tabla fija + datos en plain_text saneados; parse no
            ni unfurls; tiempo real de un issue con hilo → al hilo con reply_broadcast
 ```
 
-### 8.9 Hooks salientes (E12-S4, ADR-0032)
+### 8.12 Hooks salientes (E12-S4, ADR-0032)
 
 ```text
 akctl hooks add (rol administrativo) → hook_subscriptions (+ hook_subscription.created)
@@ -481,6 +486,22 @@ DLQ: GET /v1/hooks/dead-letters (read) · akctl hooks dlq
 ```
 
 Cuerpo: `{event_id, seq, tenant_id, kind, source, occurred_at, correlation_id, subject, payload}` con claves y valores con forma de secreto redactados. Headers: `X-AK-Signature: sha256=<hex>` = HMAC-SHA256(secreto, `<X-AK-Timestamp>.<cuerpo>`), `X-AK-Timestamp` (unix), `X-AK-Event-Id`, `X-AK-Delivery-Id`, `X-AK-Event-Kind`. Entrega al menos una vez: el receptor deduplica por `X-AK-Event-Id` y rechaza timestamps viejos. Ni la URL, ni el cuerpo, ni el secreto, ni la firma van a logs.
+### 8.11 Presupuestos y circuit breaker (E5-S2, E5-S3, ADR-0022)
+schedule_actionable: enforce_budgets
+    1. budget_level(b, now) ≠ ok → budget.soft_threshold / budget.exhausted (una vez por período: dedupe_key con el inicio)
+    2. issues queued con issue_exhausted_budget(i, now) → paused (budget_hard)
+    3. paused budget_hard sin presupuesto agotado → resume_budget_paused_issue → queued
+  → por issue accionable: presupuesto agotado → paused (budget_hard), sin job y sin consumir el motivo
+checkout: … AND NOT role_is_paused(tenant, role, now) AND issue_exhausted_budget(issue, now) IS NULL
+finish / verificación / reap (misma transacción):
+    progreso de la corrida = estado del issue al cerrar el ciclo ≠ estado al arrancar
+    issue queued: últimas N corridas (desde el último reset) sin progreso → paused (no_progress)
+                  últimas N fallidas → paused (consecutive_failures)
+    rol: weighted(corrida) > factor × p95(últimas 50 del rol) → role_pauses (token_spike)
+         últimas N del rol fallidas → role_pauses (consecutive_failures)
+    → breaker.tripped + breaker_trips_total (los presupuestos agotados, a budget_exhausted_total)
+reset humano (rol agentkernel_operator): reset_issue_breaker / reset_role_breaker → breaker.reset con el actor
+Más restrictivo gana: basta un presupuesto agotado (tenant, objetivo o rol) para no despachar. Umbrales del breaker en `[breaker]` de `roles/*.toml` (`0` desactiva). `akctl budget [--json]` muestra consumo y remanente; `akctl budget set` exige `AK_OPERATOR_DATABASE_URL`; `akctl breaker reset (--issue|--role) --actor` (también con `AK_OPERATOR_DATABASE_URL`: la app no puede resetear).
 
 ## 9. Políticas de tokens
 
@@ -555,6 +576,8 @@ Failover solo entre wakes: el cache no viaja entre proveedores.
 
 Desconocido → R2, nunca R0. La lista vive en `policies/risk.toml` y los casos en tests table-driven.
 
+Implementación (E6-S1, `ak-policy`, puro): `Classifier::classify_command` parte el comando de shell en comandos simples (comillas, `&&`/`||`/`;`/`|`, `$(...)`, envoltorios como `sudo`, `env`, `bash -c`) y aplica una regla por programa (git, kubectl, aws, gcloud, gsutil, az, terraform, helm, docker, clientes SQL, redis, curl); la clase de un compuesto es la más severa. `classify_terraform_plan` mira `resource_changes[].change.actions`: borrar o reemplazar un tipo de `stateful_resources` es R3 `data_destruction`; tocar prefijos de IAM o secretos es R3; el resto de los cambios, R2; solo `no-op`/`read`, R0. El resultado lleva `unknown = true` si alguna parte no la reconoció ninguna regla: el PEP registra `risk.unknown`. Ante la duda, hacia arriba: código en línea, scripts y ejecutores (`npx`, `make`) son R2 como mínimo y R3 si contienen un patrón R3; `rm`/`find -delete` fuera del cwd son R3 si son recursivos (ADR-0022, correcciones de QA). Motivos: `read_only`, `reversible`, `prod_change`, `iam`, `secrets`, `data_destruction`, `unknown`. `policies/risk.toml` y `policies/risk_cases.toml` son borradores pendientes de revisión humana.
+
 ### 10.2 PDP y PEP
 
 - PDP: `cedar-policy` evalúa (principal=rol, action, resource=recurso+entorno, context=riesgo, approval_id).
@@ -612,7 +635,7 @@ Implementación (E3-S1, ADR-0019): `AK_SANDBOX=docker` usa `ak_supervisor::Docke
 
 - `tracing` + OpenTelemetry con `correlation_id` de punta a punta: evento → job → run → asientos → aprobación. Todo vive en `ak-telemetry` (ADR-0017): logs JSON a stdout, OTLP/HTTP solo si `OTEL_EXPORTER_OTLP_ENDPOINT` está definido, header `x-correlation-id` (se acepta o se genera un UUIDv7 y se devuelve). Cada span de etapa (`ingress`, `rules`, `scheduler`, …) lleva el campo `correlation_id`.
 - Los secretos se registran solo envueltos en `ak_telemetry::Secret`, que imprime `[REDACTED]` en logs y atributos de trazas (invariante 5).
-- Métricas Prometheus en `GET /metrics` de `ak-server`, registradas desde el arranque: `weighted_tokens_per_delivered_issue`, `cache_hit_ratio{role}`, `wakes_idle_total` (debe ser 0), `rtk_bytes_saved_total`, `approvals_pending_age_seconds`, `crystallization_rate`, `breaker_trips_total`, `runs_without_progress{role}`, `pending_events_reentries_total`. Las familias con `role` arrancan con la serie `role="none"`.
+- Métricas Prometheus en `GET /metrics` de `ak-server`, registradas desde el arranque: `weighted_tokens_per_delivered_issue`, `cache_hit_ratio{role}`, `wakes_idle_total` (debe ser 0), `rtk_bytes_saved_total`, `approvals_pending_age_seconds`, `crystallization_rate`, `breaker_trips_total` (disparos del breaker de issue o rol), `budget_exhausted_total` (presupuestos agotados, una vez por período), `runs_without_progress{role}` (corridas cuyo ciclo, verificación incluida, deja el issue en su estado de arranque), `pending_events_reentries_total`. Las familias con `role` arrancan con la serie `role="none"`.
 - Trazas completas en object store con retención y redacción.
 
 ## 13. Estrategia de pruebas

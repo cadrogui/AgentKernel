@@ -364,10 +364,24 @@ async fn events_of_an_aborted_job_move_to_the_next_one(pool: PgPool) {
         .await
         .unwrap();
     let mut conn = app.acquire().await.unwrap();
-    assert_eq!(
-        issues::apply(&mut conn, issue_id, ak_domain::IssueEvent::Reset)
+    // Sin presupuesto en la base que lo alcance, la pausa del driver no se reanuda sola: la
+    // levanta un humano con el rol de operador (en los tests, el dueño), nunca la app (ADR-0022).
+    assert!(
+        !issues::resume_budget_paused(&mut conn, issue_id)
             .await
-            .unwrap(),
+            .unwrap()
+    );
+    let mut operator = pool.acquire().await.unwrap();
+    issues::reset_breaker(&mut operator, issue_id, &ak_domain::HumanId::new("ana"))
+        .await
+        .unwrap();
+    drop(operator);
+    assert_eq!(
+        issues::get(&mut conn, issue_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
         IssueState::Queued
     );
     drop(conn);

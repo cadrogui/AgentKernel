@@ -438,7 +438,8 @@ pub async fn apply(
 }
 
 /// Transición terminal: fija resultado, fin y `progressed` (el issue terminó en otro estado
-/// que el del arranque).
+/// que el del arranque). Si el issue queda en `verifying`, el progreso se decide al verificar
+/// ([`settle_progress`]): una corrida cuya verificación devuelve el issue a `queued` no avanzó.
 pub async fn end(
     conn: &mut PgConnection,
     id: RunId,
@@ -453,7 +454,8 @@ pub async fn end(
     }
     let row = sqlx::query(&format!(
         "UPDATE runs SET state = $2::run_state, outcome = $3::run_outcome, ended_at = $4,
-            progressed = issue_state_at_start <> $5::issue_state
+            progressed = CASE WHEN $5::issue_state = 'verifying' THEN NULL
+                              ELSE issue_state_at_start <> $5::issue_state END
          WHERE id = $1
          RETURNING {COLUMNS}"
     ))
@@ -465,6 +467,161 @@ pub async fn end(
     .fetch_one(conn)
     .await?;
     decode(&row)
+}
+
+/// Fija el progreso de la última corrida terminada del issue que lo tiene pendiente (pasó por
+/// `verifying`), con el estado en que quedó el issue al verificar. Devuelve esa corrida.
+pub async fn settle_progress(
+    conn: &mut PgConnection,
+    issue_id: IssueId,
+    issue_state: IssueState,
+) -> Result<Option<RunRecord>, StoreError> {
+    let row = sqlx::query(&format!(
+        "UPDATE runs SET progressed = issue_state_at_start <> $2::issue_state
+         WHERE id = (SELECT id FROM runs
+                     WHERE issue_id = $1 AND ended_at IS NOT NULL AND progressed IS NULL
+                     ORDER BY started_at DESC, id DESC LIMIT 1)
+         RETURNING {COLUMNS}"
+    ))
+    .bind(issue_id.as_uuid())
+    .bind(codec::issue_state(issue_state))
+    .fetch_optional(conn)
+    .await?;
+    row.as_ref().map(decode).transpose()
+}
+
+/// Progreso y resultado de una corrida terminada, para el breaker (E5-S3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunTrace {
+    pub progressed: Option<bool>,
+    pub outcome: RunOutcome,
+}
+
+impl RunTrace {
+    /// La corrida terminó mal: falla del agente, de infraestructura o lease vencido.
+    pub const fn failed(&self) -> bool {
+        match self.outcome {
+            RunOutcome::Failed | RunOutcome::InfraFailure | RunOutcome::LeaseExpired => true,
+            RunOutcome::Completed
+            | RunOutcome::AwaitingApproval
+            | RunOutcome::AbortedBudget
+            | RunOutcome::Cancelled => false,
+        }
+    }
+}
+
+/// Las últimas `limit` corridas terminadas del issue que empezaron después de `since`, de la
+/// más nueva a la más vieja.
+pub async fn recent_for_issue(
+    conn: &mut PgConnection,
+    issue_id: IssueId,
+    since: Option<DateTime<Utc>>,
+    limit: i64,
+) -> Result<Vec<RunTrace>, StoreError> {
+    let rows = sqlx::query(
+        "SELECT progressed, outcome::text AS outcome FROM runs
+         WHERE issue_id = $1 AND ended_at IS NOT NULL AND ($2::timestamptz IS NULL OR started_at > $2)
+         ORDER BY started_at DESC, id DESC
+         LIMIT $3",
+    )
+    .bind(issue_id.as_uuid())
+    .bind(since)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(decode_trace).collect()
+}
+
+/// Las últimas `limit` corridas terminadas del rol (en el tenant) que empezaron después de
+/// `since`, de la más nueva a la más vieja.
+pub async fn recent_for_role(
+    conn: &mut PgConnection,
+    tenant_id: TenantId,
+    role: &str,
+    since: Option<DateTime<Utc>>,
+    limit: i64,
+) -> Result<Vec<RunTrace>, StoreError> {
+    let rows = sqlx::query(
+        "SELECT progressed, outcome::text AS outcome FROM runs
+         WHERE tenant_id = $1 AND role = $2 AND ended_at IS NOT NULL
+           AND ($3::timestamptz IS NULL OR started_at > $3)
+         ORDER BY ended_at DESC, id DESC
+         LIMIT $4",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(role)
+    .bind(since)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(decode_trace).collect()
+}
+
+fn decode_trace(row: &sqlx::postgres::PgRow) -> Result<RunTrace, StoreError> {
+    let outcome: String = row.try_get("outcome")?;
+    Ok(RunTrace {
+        progressed: row.try_get("progressed")?,
+        outcome: RunOutcome::parse(&outcome)?,
+    })
+}
+
+/// Pico de tokens de una corrida frente al p95 móvil de su rol (E5-S3).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TokenSpike {
+    pub run_weighted: i64,
+    pub p95: f64,
+    pub samples: i64,
+}
+
+/// Compara los tokens ponderados de `run_id` con el p95 de las últimas `window` corridas
+/// terminadas del rol con asientos (sin contar esta, y solo las que empezaron después de
+/// `since`). `None` si hay menos de `min_samples` o si no supera `factor × p95`.
+pub async fn token_spike(
+    conn: &mut PgConnection,
+    run_id: RunId,
+    since: Option<DateTime<Utc>>,
+    window: i64,
+    min_samples: i64,
+    factor: i64,
+) -> Result<Option<TokenSpike>, StoreError> {
+    let row = sqlx::query(
+        "WITH me AS (
+             SELECT r.id, r.tenant_id, r.role,
+                 (SELECT COALESCE(sum(l.weighted_tokens), 0)::bigint FROM ledger_entries l
+                  WHERE l.run_id = r.id) AS w
+             FROM runs r WHERE r.id = $1
+         ), sample AS (
+             SELECT (SELECT sum(l.weighted_tokens) FROM ledger_entries l WHERE l.run_id = r.id) AS w
+             FROM runs r, me
+             WHERE r.tenant_id = me.tenant_id AND r.role = me.role AND r.id <> me.id
+               AND r.ended_at IS NOT NULL
+               AND ($2::timestamptz IS NULL OR r.started_at > $2)
+               AND EXISTS (SELECT 1 FROM ledger_entries l WHERE l.run_id = r.id)
+             ORDER BY r.ended_at DESC, r.id DESC
+             LIMIT $3
+         )
+         SELECT me.w AS run_weighted,
+             (SELECT percentile_cont(0.95) WITHIN GROUP (ORDER BY sample.w) FROM sample) AS p95,
+             (SELECT count(*) FROM sample) AS samples
+         FROM me",
+    )
+    .bind(run_id.as_uuid())
+    .bind(since)
+    .bind(window)
+    .fetch_optional(conn)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let spike = TokenSpike {
+        run_weighted: row.try_get("run_weighted")?,
+        p95: row.try_get::<Option<f64>, _>("p95")?.unwrap_or(0.0),
+        samples: row.try_get("samples")?,
+    };
+    // Enteros chicos frente a un p95 en f64: la comparación es exacta para los rangos reales.
+    #[allow(clippy::cast_precision_loss)]
+    let over = spike.p95 > 0.0 && spike.run_weighted as f64 > factor as f64 * spike.p95;
+    Ok((spike.samples >= min_samples && over).then_some(spike))
 }
 
 async fn lock_state(conn: &mut PgConnection, id: RunId) -> Result<RunState, StoreError> {

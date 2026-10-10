@@ -71,6 +71,50 @@ async fn hard_budget_crossed_by_the_current_turn_aborts_with_handoff(pool: PgPoo
         .unwrap();
 }
 
+/// E5-S2 conectado: sin `set_budget_gate`, el worker usa `DbBudgetGate` con los `budgets` de
+/// la base; el presupuesto del rol corta la corrida en `on_turn` y el issue queda `paused`
+/// (`budget_hard`), igual que con la guarda de prueba.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn real_budget_from_the_database_cuts_the_run_on_turn(pool: PgPool) {
+    let s = setup("budget_turns", None);
+    {
+        let mut owner = pool.acquire().await.unwrap();
+        ak_ledger::budgets::set(
+            &mut owner,
+            &ak_ledger::BudgetSpec {
+                tenant_id: ak_domain::TenantId::INTERNAL,
+                scope: ak_ledger::BudgetScope::Role,
+                scope_id: common::ROLE.into(),
+                period: ak_ledger::BudgetPeriod::Day,
+                limit_weighted: 10_000,
+                limit_cost_micros: None,
+                soft_pct: 80,
+                hard_pct: 100,
+            },
+            &ak_domain::HumanId::new("operadora"),
+        )
+        .await
+        .unwrap();
+    }
+    let id = new_issue(&pool, "Presupuesto real", None, 3).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+
+    let report = w.tick().await.unwrap().runs[0].clone();
+
+    assert_eq!(report.outcome, "aborted_budget");
+    assert_eq!(report.job_outcome, Some(JobOutcome::AbortedBudget));
+    let paused = issue(&pool, id).await;
+    assert_eq!(paused.state, IssueState::Paused);
+    assert_eq!(
+        paused.pause_reason,
+        Some(ak_store::issues::PauseReason::BudgetHard)
+    );
+    assert!(!s.record.path().join("second_turn").exists());
+    // Con el presupuesto agotado, la pasada siguiente no la reanuda.
+    assert!(w.tick().await.unwrap().runs.is_empty());
+    assert_eq!(issue(&pool, id).await.state, IssueState::Paused);
+}
+
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn overloaded_mid_run_retries_in_a_new_wake_with_the_declared_fallback(pool: PgPool) {
     let s = setup("api_529", None);

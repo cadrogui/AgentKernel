@@ -6,8 +6,9 @@
 use std::process::ExitCode;
 
 use ak_cli::{
-    ApiClient, CliError, Command, EXIT_OK, Transport, add_hook, create_key, disable_hook,
-    parse_args, revoke_key, run_api,
+    ApiClient, CliError, Command, EXIT_OK, OPERATOR_URL_VAR, Transport, add_hook, budget_report,
+    create_key, disable_hook, parse_args, render_budgets, reset_breaker, revoke_key, run_api,
+    set_budget,
 };
 use ak_domain::TenantId;
 use ak_hooks::HooksConfig;
@@ -39,8 +40,60 @@ async fn run() -> Result<(), CliError> {
             );
         }
         Transport::AdminDatabase => admin(invocation.command, invocation.json).await?,
+        Transport::OperatorDatabase => operator(invocation.command, invocation.json).await?,
     }
     Ok(())
+}
+
+fn tenant_from_env() -> Result<TenantId, CliError> {
+    match std::env::var("AK_TENANT_ID") {
+        Ok(value) if !value.trim().is_empty() => {
+            Ok(TenantId::from_uuid(value.trim().parse().map_err(|_| {
+                CliError::Config("AK_TENANT_ID inválido".to_owned())
+            })?))
+        }
+        _ => Ok(TenantId::INTERNAL),
+    }
+}
+
+/// Presupuestos y breaker: rol `agentkernel_operator`, nunca la conexión de la aplicación
+/// (ADR-0022, L-077). La app no tiene permiso: con su URL, la base responde 42501.
+async fn operator(command: Command, json: bool) -> Result<(), CliError> {
+    let tenant = tenant_from_env()?;
+    let url = std::env::var(OPERATOR_URL_VAR)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            CliError::Config(format!(
+                "falta {OPERATOR_URL_VAR} (usuario del rol agentkernel_operator)"
+            ))
+        })?;
+    let pool = ak_store::connect(&DbConfig {
+        url,
+        max_connections: 1,
+    })
+    .await?;
+    let result = match command {
+        Command::Budgets => budget_report(&pool, tenant).await.and_then(|b| {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&b)?);
+            } else {
+                print!("{}", render_budgets(&b));
+            }
+            Ok(())
+        }),
+        Command::SetBudget(request) => set_budget(&pool, tenant, &request)
+            .await
+            .map(|id| println!("presupuesto {id} fijado por {}", request.actor)),
+        Command::ResetBreaker { target, actor } => reset_breaker(&pool, tenant, &target, &actor)
+            .await
+            .map(|text| println!("{text}")),
+        other => Err(CliError::Usage(format!(
+            "{other:?} no es un comando de operador"
+        ))),
+    };
+    pool.close().await;
+    result
 }
 
 async fn admin(command: Command, json: bool) -> Result<(), CliError> {

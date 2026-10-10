@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 ak-domain = { workspace = true }
+ak-ledger = { workspace = true }
 ak-store = { workspace = true }
 ak-telemetry = { workspace = true }
 chrono = { workspace = true }

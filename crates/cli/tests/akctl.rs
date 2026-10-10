@@ -546,11 +546,8 @@ async fn pending_commands_fail_with_their_story_and_no_network(pool: PgPool) {
     // Sin AK_API_URL ni AK_API_KEY ni base: no tocan nada.
     let _ = pool;
     for (args, story) in [
-        (&["budget"][..], "E5-S2"),
-        (&["budget", "--role", "dev"], "E5-S2"),
-        (&["breaker", "reset", "--issue", "x"], "E5-S3"),
-        (&["pause", "rol:dev"], "E5-S3"),
-        (&["resume", "rol:dev"], "E5-S3"),
+        (&["pause", "rol:dev"][..], "E9"),
+        (&["resume", "rol:dev"], "E9"),
         (
             &[
                 "policy",

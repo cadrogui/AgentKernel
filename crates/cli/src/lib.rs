@@ -9,10 +9,19 @@
 //!   administrativo (`AK_ADMIN_DATABASE_URL`): es lo que da origen a las keys, así que no puede
 //!   depender de una; el alta y la baja de hooks salientes (`hooks add|disable`, ADR-0032) también:
 //!   registrar un destino es poder humano (L-077). La DLQ (`hooks dlq`) se lee por la API;
+//! - presupuestos y reset del breaker (`budget`, `budget set`, `breaker reset`) van a la base con
+//!   el rol de operador (`AK_OPERATOR_DATABASE_URL`, ADR-0022): son poder humano;
 //! - `policy check` será local y sin red (E6-S2).
 //!
-//! Los subcomandos cuyas historias no están en main (`budget`, `breaker reset`, `pause`,
-//! `resume`, `policy check`) existen y fallan con [`EXIT_PENDING`] y la historia que los completa.
+//! Los subcomandos cuyas historias no están en main (`pause`, `resume`, `policy check`) existen
+//! y fallan con [`EXIT_PENDING`] y la historia que los completa.
+
+mod operator;
+
+pub use operator::{
+    BreakerTarget, BudgetRequest, BudgetView, OPERATOR_URL_VAR, budget_report, render_budgets,
+    reset_breaker, set_budget,
+};
 
 use std::fmt::Write as _;
 
@@ -83,6 +92,8 @@ pub enum CliError {
     KeyNotFound(String),
     #[error("no hay una suscripción habilitada con nombre {0}")]
     HookNotFound(String),
+    #[error("ledger: {0}")]
+    Ledger(String),
 }
 
 impl CliError {
@@ -100,9 +111,12 @@ impl CliError {
                 501 => EXIT_PENDING,
                 _ => EXIT_FAILURE,
             },
-            Self::Http(_) | Self::Store(_) | Self::Db(_) | Self::Json(_) | Self::Random(_) => {
-                EXIT_FAILURE
-            }
+            Self::Http(_)
+            | Self::Store(_)
+            | Self::Db(_)
+            | Self::Json(_)
+            | Self::Random(_)
+            | Self::Ledger(_) => EXIT_FAILURE,
         }
     }
 }
@@ -127,8 +141,10 @@ pub const USAGE: &str = "uso: akctl <subcomando> [--json]
   events replay [--after <seq>] [--kind <k>] [--limit <n>]
   approve <id> --hash <sha256> [--comment <c>]
   reject <id> --hash <sha256> [--comment <c>]
-  budget ...                               pendiente de E5-S2
-  breaker reset ...                        pendiente de E5-S3
+  budget                                   presupuestos con consumo y remanente
+  budget set --scope <tenant|objective:<uuid>|role:<rol>|procedure:<n>> --period <day|month>
+             --limit <tokens ponderados> --actor <humano> [--cost-limit <µUSD>] [--soft <%>] [--hard <%>]
+  breaker reset (--issue <id> | --role <rol>) --actor <humano>
   pause ... | resume ...                   pendiente de E5-S3
   policy check --tool <t> --input <json>   pendiente de E6-S2
   key create --owner <humano> --scopes <read,operate,approve> [--label <texto>]
@@ -137,6 +153,7 @@ pub const USAGE: &str = "uso: akctl <subcomando> [--json]
   hooks disable <nombre> --by <humano>
   hooks dlq [--limit <n>]                  entregas de hooks salientes que agotaron los intentos
 API: AK_API_URL (por defecto http://127.0.0.1:8080) y AK_API_KEY. Keys y hooks add|disable: AK_ADMIN_DATABASE_URL.
+Presupuestos y breaker: AK_OPERATOR_DATABASE_URL.
 Salida: 0 ok, 1 falla, 2 uso, 3 sin auth, 4 sin scope, 5 no existe, 6 conflicto, 7 pendiente.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,6 +241,12 @@ pub enum Command {
         key_result: CreateKeyResult,
     },
     CloseObjective(Uuid),
+    Budgets,
+    SetBudget(BudgetRequest),
+    ResetBreaker {
+        target: BreakerTarget,
+        actor: String,
+    },
 }
 
 impl Command {
@@ -234,6 +257,9 @@ impl Command {
             | Self::RevokeKey { .. }
             | Self::AddHook(_)
             | Self::DisableHook { .. } => Transport::AdminDatabase,
+            Self::Budgets | Self::SetBudget(_) | Self::ResetBreaker { .. } => {
+                Transport::OperatorDatabase
+            }
             Self::Pending { .. } => Transport::None,
             Self::Status
             | Self::Issues { .. }
@@ -258,6 +284,8 @@ impl Command {
 pub enum Transport {
     Api,
     AdminDatabase,
+    /// Rol `agentkernel_operator`: presupuestos y reset del breaker (ADR-0022).
+    OperatorDatabase,
     None,
 }
 
@@ -428,21 +456,23 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, CliError> {
                 },
             }
         }
-        (Some("budget"), _) => Command::Pending {
-            command: "akctl budget",
-            story: "E5-S2 (presupuestos)",
-        },
-        (Some("breaker"), Some("reset")) => Command::Pending {
-            command: "akctl breaker reset",
-            story: "E5-S3 (circuit breakers)",
-        },
+        (Some("budget"), Some("set")) => {
+            Command::SetBudget(operator::parse_budget_set(&args[2..]).map_err(|m| usage(&m))?)
+        }
+        (Some("budget"), None) => Command::Budgets,
+        (Some("budget"), _) => return Err(usage("uso: akctl budget [set ...]")),
+        (Some("breaker"), Some("reset")) => {
+            let (target, actor) =
+                operator::parse_breaker_reset(&args[2..]).map_err(|m| usage(&m))?;
+            Command::ResetBreaker { target, actor }
+        }
         (Some(verb @ ("pause" | "resume")), _) => Command::Pending {
             command: if verb == "pause" {
                 "akctl pause"
             } else {
                 "akctl resume"
             },
-            story: "E5-S3 (la pausa de un rol todavía vive en memoria del worker)",
+            story: "E9 (pausa manual de un rol; la del breaker y la cuota ya se persisten, ADR-0022)",
         },
         (Some("policy"), Some("check")) => Command::Pending {
             command: "akctl policy check",
@@ -1244,6 +1274,11 @@ pub async fn run_api(api: &ApiClient, command: &Command, json: bool) -> Result<S
         | Command::DisableHook { .. } => Err(CliError::Usage(
             "la administración de keys y hooks va por la base, no por la API".to_owned(),
         )),
+        Command::Budgets | Command::SetBudget(_) | Command::ResetBreaker { .. } => {
+            Err(CliError::Usage(
+                "presupuestos y breaker van por la base con el rol de operador".to_owned(),
+            ))
+        }
     }
 }
 
@@ -1672,10 +1707,7 @@ mod tests {
     #[test]
     fn pending_commands_need_no_transport() {
         for list in [
-            &["budget"][..],
-            &["budget", "show", "--role", "dev"],
-            &["breaker", "reset", "--issue", "x"],
-            &["pause", "dev"],
+            &["pause", "dev"][..],
             &["resume", "dev"],
             &["policy", "check", "--tool", "Bash", "--input", "{}"],
         ] {
@@ -1767,6 +1799,44 @@ mod tests {
             (501, EXIT_PENDING),
         ] {
             assert_eq!(api(status).exit_code(), code, "{status}");
+        }
+    }
+
+    #[test]
+    fn budget_and_breaker_go_to_the_operator_database() {
+        assert_eq!(parse(&["budget"]).unwrap(), Command::Budgets);
+        let cmd = parse(&[
+            "budget", "set", "--scope", "role:dev", "--period", "day", "--limit", "500000",
+            "--soft", "70", "--actor", "mikel",
+        ])
+        .unwrap();
+        assert_eq!(cmd.transport(), Transport::OperatorDatabase);
+        assert_eq!(
+            cmd,
+            Command::SetBudget(BudgetRequest {
+                scope: ak_ledger::budgets::BudgetScope::Role,
+                scope_id: "dev".into(),
+                period: ak_ledger::budgets::BudgetPeriod::Day,
+                limit_weighted: 500_000,
+                limit_cost_micros: None,
+                soft_pct: 70,
+                hard_pct: 100,
+                actor: "mikel".into(),
+            })
+        );
+        let reset = parse(&["breaker", "reset", "--role", "dev", "--actor", "mikel"]).unwrap();
+        assert_eq!(reset.transport(), Transport::OperatorDatabase);
+        // Sin humano no hay presupuesto ni reset.
+        for list in [
+            &[
+                "budget", "set", "--scope", "tenant", "--period", "day", "--limit", "1",
+            ][..],
+            &["breaker", "reset", "--role", "dev"],
+            &["breaker", "reset", "--issue", "x", "--actor", "a"],
+            &["budget", "show"],
+        ] {
+            let err = parse(list).unwrap_err();
+            assert_eq!(err.exit_code(), EXIT_USAGE, "{list:?}");
         }
     }
 }

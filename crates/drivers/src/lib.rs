@@ -31,7 +31,9 @@ pub use decorators::{
     TelemetryDecorator, Unlimited,
 };
 pub use env::SandboxEnv;
-pub use factory::{FactoryConfig, FactoryError, Profile, ProfileFactory, ProfileSpec, Role};
+pub use factory::{
+    FactoryConfig, FactoryError, Profile, ProfileFactory, ProfileSpec, Role, RoleBreaker,
+};
 pub use handoff::{Handoff, RetryPlan};
 pub use kinds::{HarnessKind, ProviderKind};
 pub use launcher::{

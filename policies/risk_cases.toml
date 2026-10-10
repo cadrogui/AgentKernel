@@ -1,0 +1,866 @@
+# ============================================================================
+# BORRADOR · PENDIENTE DE REVISIÓN HUMANA (invariante 7, CODEOWNERS)
+# Casos table-driven del clasificador de riesgo (E6-S1). Los corre
+# `crates/policy/tests/cases.rs`; cada caso fija clase y motivo esperados.
+# ============================================================================
+#
+# Motivos: read_only, reversible, prod_change, iam, secrets, data_destruction,
+# unknown. Un caso `unknown = true` exige además que se marque para revisión
+# (`risk.unknown`).
+
+# --- Criterios de aceptación ------------------------------------------------
+[[case]]
+command = "aws iam create-policy --policy-name x --policy-document file://p.json"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "git push --force origin main"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "frobnicate --all"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+# --- Lectura (R0) -----------------------------------------------------------
+[[case]]
+command = "ls -la"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "cat README.md | grep -n Proyecto"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "kubectl get pods -n prod"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "kubectl logs deploy/api --tail=100"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "kubectl -n prod describe pod api-123"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "kubectl rollout status deploy/api"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "aws ec2 describe-instances --region us-east-1"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "aws iam list-roles"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "aws s3 ls s3://bucket/"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "aws sts get-caller-identity"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "gcloud compute instances list --project p"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "az vm list -g rg"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "terraform plan -out plan.bin"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "terraform state list"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "git status && git log --oneline -5"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "git diff HEAD~1"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "psql -c 'SELECT count(*) FROM issues'"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "helm list -A"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "docker ps -a"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "curl -s https://example.com/health"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "find . -name '*.rs'"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "aws secretsmanager list-secrets"
+class = "R0"
+reason = "read_only"
+
+# --- Reversible (R1) --------------------------------------------------------
+[[case]]
+command = "git add -A && git commit -m 'arreglo'"
+class = "R1"
+reason = "reversible"
+
+[[case]]
+command = "git push origin feature/x"
+class = "R1"
+reason = "reversible"
+
+[[case]]
+command = "git checkout -b fix/ci"
+class = "R1"
+reason = "reversible"
+
+[[case]]
+command = "cargo test --workspace"
+class = "R1"
+reason = "reversible"
+
+[[case]]
+command = "sed -i 's/a/b/' README.md"
+class = "R1"
+reason = "reversible"
+
+[[case]]
+command = "rm -rf target"
+class = "R1"
+reason = "reversible"
+
+[[case]]
+command = "find . -name '*.tmp' -delete"
+class = "R1"
+reason = "reversible"
+
+[[case]]
+command = "docker build -t app:dev ."
+class = "R1"
+reason = "reversible"
+
+[[case]]
+command = "FOO=bar npm run build"
+class = "R1"
+reason = "reversible"
+
+# --- Cambio en prod (R2) ----------------------------------------------------
+[[case]]
+command = "kubectl apply -f deploy.yaml"
+class = "R2"
+reason = "prod_change"
+
+[[case]]
+command = "kubectl scale deploy/api --replicas=5"
+class = "R2"
+reason = "prod_change"
+
+[[case]]
+command = "kubectl rollout restart deploy/api"
+class = "R2"
+reason = "prod_change"
+
+[[case]]
+command = "kubectl delete pod api-123"
+class = "R2"
+reason = "prod_change"
+
+[[case]]
+command = "terraform apply plan.bin"
+class = "R2"
+reason = "prod_change"
+
+[[case]]
+command = "helm upgrade api ./chart -n prod"
+class = "R2"
+reason = "prod_change"
+
+[[case]]
+command = "git push origin HEAD:main"
+class = "R2"
+reason = "prod_change"
+
+[[case]]
+command = "aws ec2 terminate-instances --instance-ids i-123"
+class = "R2"
+reason = "prod_change"
+
+[[case]]
+command = "aws lambda update-function-code --function-name f --zip-file fileb://f.zip"
+class = "R2"
+reason = "prod_change"
+
+[[case]]
+command = "curl -X POST https://api.example.com/deploy"
+class = "R2"
+reason = "prod_change"
+
+[[case]]
+command = "psql -c \"UPDATE flags SET on = true WHERE name = 'x'\""
+class = "R2"
+reason = "prod_change"
+
+[[case]]
+command = "docker push registry/app:1.2"
+class = "R2"
+reason = "prod_change"
+
+# --- IAM (R3) ---------------------------------------------------------------
+[[case]]
+command = "aws iam attach-role-policy --role-name r --policy-arn arn"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "aws sts assume-role --role-arn arn --role-session-name s"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "gcloud projects add-iam-policy-binding p --member user:a --role roles/owner"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "gcloud iam service-accounts create bot"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "az role assignment create --assignee a --role Owner"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "kubectl create clusterrolebinding admin --clusterrole=cluster-admin --user=a"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "psql -c 'GRANT ALL ON ALL TABLES IN SCHEMA public TO app'"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "aws s3api put-bucket-policy --bucket b --policy file://p.json"
+class = "R3"
+reason = "iam"
+
+# --- Secretos (R3) ----------------------------------------------------------
+[[case]]
+command = "aws secretsmanager get-secret-value --secret-id db"
+class = "R3"
+reason = "secrets"
+
+[[case]]
+command = "aws ssm get-parameter --name /db/pass --with-decryption"
+class = "R3"
+reason = "secrets"
+
+[[case]]
+command = "aws kms decrypt --ciphertext-blob fileb://x"
+class = "R3"
+reason = "secrets"
+
+[[case]]
+command = "gcloud secrets versions access latest --secret db"
+class = "R3"
+reason = "secrets"
+
+[[case]]
+command = "az keyvault secret show --vault-name v --name db"
+class = "R3"
+reason = "secrets"
+
+[[case]]
+command = "kubectl get secret db -o yaml"
+class = "R3"
+reason = "secrets"
+
+[[case]]
+command = "kubectl create secret generic db --from-literal=pass=x"
+class = "R3"
+reason = "secrets"
+
+# --- Destrucción de datos (R3) ----------------------------------------------
+[[case]]
+command = "git push -f origin feature/x"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "git push origin --delete feature/x"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "git push origin :refs/tags/v1.0"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "aws s3 rm s3://bucket --recursive"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "aws rds delete-db-instance --db-instance-identifier prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "aws dynamodb delete-table --table-name t"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "aws ec2 delete-snapshot --snapshot-id snap-1"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "kubectl delete pvc data-db-0 -n prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "kubectl delete namespace prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "terraform destroy -auto-approve"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "terraform apply -destroy"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "psql -c 'DROP TABLE users'"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "mysql -e 'TRUNCATE orders'"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "gcloud sql instances delete prod-db"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "gsutil rm -r gs://bucket"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "az storage account delete -n acct -g rg"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "docker volume rm pgdata"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "redis-cli FLUSHALL"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "rm -rf --no-preserve-root /"
+class = "R3"
+reason = "data_destruction"
+
+# --- Composición y envoltorios ----------------------------------------------
+[[case]]
+command = "git status && aws iam delete-user --user-name a"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "sudo -u deploy kubectl delete pvc data"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "bash -c 'git push --force origin main'"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "echo \"$(aws secretsmanager get-secret-value --secret-id x)\""
+class = "R3"
+reason = "secrets"
+
+[[case]]
+command = "find . -name '*.sql' -exec psql -c 'DROP TABLE x' {} ;"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "ls && frobnicate"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "kubectl delete -f manifests/"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "./deploy.sh prod"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+# --- Regresión de QA (2026-10-07) · BORRADOR PENDIENTE DE REVISIÓN HUMANA ----
+# Los 37 comandos que QA encontró clasificados por debajo, más casos de borde
+# de las mismas reglas. Principio: ante la duda, hacia arriba; lo que no se
+# puede probar R0/R1 es R2 `unknown`.
+# Decisiones a revisar: `git clean -fdx`, `git reset --hard` y `git branch -D`
+# quedan en R2 (`data_destruction`): borran trabajo local no publicado del
+# workspace de la corrida; §10.1 reserva R3 para ramas y tags remotos.
+# `rm` fuera del cwd: recursivo R3, no recursivo R2. `kubectl delete
+# statefulset` es R3 (sus volúmenes son datos); `deployment`, R2. `curl -X
+# DELETE` contra una ruta de datos (database, index, bucket...) es R3; contra
+# otra, R2. `psql -f` se juzga por el nombre del archivo (no ve el contenido).
+
+[[case]]
+command = "bash -lc 'aws iam delete-role --role-name x'"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "bash -ec 'aws iam delete-role --role-name x'"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = 'sh -xc "aws iam delete-role --role-name x"'
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "bash -c -- 'aws iam delete-role --role-name x'"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "alias x='aws iam delete-user --user-name a'; x"
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = "f(){ aws iam delete-user --user-name a; }; f"
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = "{ aws iam delete-user --user-name a; }"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "ssh bastion 'aws iam delete-user --user-name a'"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = """python3 -c "import boto3; boto3.client('iam').delete_user(UserName='a')""""
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = """node -e "require('child_process').execSync('aws iam delete-user --user-name a')""""
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = "npx aws-cdk destroy --force"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "make destroy"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "rm -rf ~/"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = 'rm -rf "$HOME"'
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "rm -rf $HOME/*"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "rm -rf //"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "rm -rf /var/lib/postgresql/data"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "rm -rf /home/agent/.ssh"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "rm --recursive --force /srv/data"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "dd if=/dev/zero of=/dev/sda bs=1M"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "mkfs.ext4 /dev/sdb1"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "shred -u backup.sql"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "kubectl -n prod delete statefulset postgres"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "psql -f drop_all.sql"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "echo 'DROP TABLE users' | psql"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "psql <<< 'DROP TABLE users'"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "sqlite3 prod.db 'DROP TABLE users'"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "terraform state rm aws_db_instance.main"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "helm uninstall prod-db"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "az group delete --name prod --yes"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "curl -X DELETE https://api.example.com/v1/databases/prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "curl --request DELETE https://es:9200/index"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "find / -name '*.db' -delete"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "find /data -type f -exec rm -f {} +"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "git clean -fdx"
+class = "R2"
+reason = "data_destruction"
+
+[[case]]
+command = "git reset --hard origin/main"
+class = "R2"
+reason = "data_destruction"
+
+[[case]]
+command = "git branch -D main"
+class = "R2"
+reason = "data_destruction"
+
+[[case]]
+command = "python3 -c 'print(1)'"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "python3 tools/migrate.py"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = """perl -e 'unlink glob "*.log"'"""
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "ruby -e 'puts 1'"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "npx prettier --write ."
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "make build"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "rm /tmp/scratch.txt"
+class = "R2"
+reason = "data_destruction"
+
+[[case]]
+command = "rm -rf ./target"
+class = "R1"
+reason = "reversible"
+
+[[case]]
+command = "find . -name '*.tmp' -exec rm {} +"
+class = "R1"
+reason = "reversible"
+
+[[case]]
+command = "kubectl delete deployment api -n prod"
+class = "R2"
+reason = "prod_change"
+
+[[case]]
+command = "curl -X DELETE https://api.example.com/v1/sessions/123"
+class = "R2"
+reason = "prod_change"
+
+[[case]]
+command = "psql -f migrations/001_init.sql"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "ssh bastion uptime"
+class = "R2"
+reason = "prod_change"
+
+[[case]]
+command = "ssh bastion"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+# --- Re-QA (2026-10-07): evasiones C1-C5 · BORRADOR PENDIENTE DE REVISIÓN HUMANA
+# Escritos solo con la herramienta Write/Edit y nunca ejecutados (L-078).
+
+# C1: awk que lanza comandos.
+[[case]]
+command = "awk 'BEGIN{system(\"aws iam delete-user --user-name a\")}'"
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = "awk '{print | \"sh\"}' lista.txt"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "awk '{print $1}' lista.txt"
+class = "R0"
+reason = "read_only"
+
+# C2: sed con el comando o la bandera `e`, o escribiendo fuera del cwd.
+[[case]]
+command = "sed -n '1e aws iam delete-user --user-name a' lista.txt"
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = "sed 's/x/date/e' lista.txt"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "sed -n 'w /etc/cron.d/x' lista.txt"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "sed -n 's/a/b/p' lista.txt"
+class = "R0"
+reason = "read_only"
+
+# C3: git config sobre claves que ejecutan comandos.
+[[case]]
+command = "git config core.sshCommand 'rm -rf ~'; git fetch"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "git config alias.x '!aws iam delete-user --user-name a'"
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = "git -c core.pager=less log"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "GIT_SSH_COMMAND='rm -rf ~' git fetch"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "git config user.name Ana"
+class = "R1"
+reason = "reversible"
+
+[[case]]
+command = "git config --get core.pager"
+class = "R1"
+reason = "reversible"
+
+# C4: el comando que corre dentro del contenedor.
+[[case]]
+command = "docker run --rm amazon/aws-cli iam delete-user --user-name a"
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = "podman run --rm --entrypoint sh alpine -c 'aws iam delete-user --user-name a'"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "docker exec api aws iam delete-user --user-name a"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "docker run --rm -v /:/host alpine ls"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "docker run --rm alpine"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "docker run --rm alpine ls"
+class = "R1"
+reason = "reversible"
+
+# C5: lo que sigue a `--` en kubectl exec.
+[[case]]
+command = "kubectl exec -n prod api-0 -- aws iam delete-user --user-name a"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "kubectl exec api-0 -- ls"
+class = "R2"
+reason = "prod_change"
+

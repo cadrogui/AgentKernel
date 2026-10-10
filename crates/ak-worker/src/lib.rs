@@ -6,6 +6,7 @@
 //! `schedule_actionable`) en cada vuelta. Es provisional; cuando `ak-server` tenga su loop de
 //! scheduler, el worker solo hará checkout.
 
+pub mod budget;
 pub mod config;
 pub mod spool;
 pub mod verify;
@@ -13,7 +14,7 @@ pub mod verify;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use ak_context::{
     BreakpointPolicy, CompiledPrompt, ContextCompiler, ContextError, EventInput, Layer, PinnedL0,
@@ -27,21 +28,22 @@ use ak_drivers::{
     BudgetGate, CacheBreakpoints, CancelFlag, Capabilities, ExecutionPort, ExecutionStack,
     FactoryConfig, FactoryError, FailureKind, HealthError, HostLauncher, Launcher, LedgerContext,
     LedgerSink, LedgerStatus, MeteredRun, Mount, Profile, ProfileFactory, PromptLayer, Role,
-    RoleDirective, RunOutcome, RunRequest, RunResult, RunUsage, SandboxEnv, SandboxHandle,
-    StackDeps, Unlimited, usage_from_stream,
+    RoleBreaker, RoleDirective, RunOutcome, RunRequest, RunResult, RunUsage, SandboxEnv,
+    SandboxHandle, StackDeps, usage_from_stream,
 };
 use ak_ledger::{EntryDraft, LedgerError, LedgerRepository, PriceTable, PriceVersion, price};
 use ak_rules::{ConfigError as RoutingError, Router, RouterConsumer};
 use ak_scheduler::objectives::{MetricSources, ObjectiveTracker};
 use ak_scheduler::{
-    Checkout, Heartbeat, JobOutcome, Lease, LeaseConfig, Metrics, Scheduler, SchedulerConfig,
-    SchedulerError, WorkerId,
+    BreakerConfig, Checkout, Heartbeat, JobOutcome, Lease, LeaseConfig, Metrics, Scheduler,
+    SchedulerConfig, SchedulerError, WorkerId,
 };
 use ak_store::issue_events::IssueEventRecord;
+use ak_store::pauses::{self, NewRolePause, RolePauseReason};
 use ak_store::runs::{RecoveryCandidate, SandboxRef};
 use ak_store::{PgPool, StoreError, bus, events, issue_events, issues, jobs, runs};
 use ak_supervisor::{CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerLauncher, Removal};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use uuid::Uuid;
 
 pub use config::{ConfigError, SandboxMode, WorkerConfig};
@@ -188,6 +190,9 @@ const COVERED_EVENTS_LIMIT: usize = 50;
 /// Lote del relay del outbox y del router por vuelta (E1-S5, E2-S1).
 const BUS_BATCH: i32 = 500;
 
+/// Pausa por cuota cuando el proveedor no informa cuándo se reinicia la ventana.
+const QUOTA_PAUSE_WITHOUT_RESET: TimeDelta = TimeDelta::hours(1);
+
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerError {
     #[error(transparent)]
@@ -271,16 +276,13 @@ pub struct Worker {
     pool: PgPool,
     scheduler: Scheduler,
     writer: LedgerWriter,
-    /// Presupuesto de la guarda (ADR-0030): `Unlimited` hasta E5-S2.
+    /// Presupuesto de la guarda (ADR-0030): por defecto los `budgets` de la base (E5-S2).
     budget: Arc<dyn BudgetGate>,
     worker_id: WorkerId,
     roles: BTreeMap<String, Arc<Role>>,
     /// Entrada de L0 y L0 fijada por rol (E10-S1): se compila una vez al cargar el rol.
     contexts: BTreeMap<String, (RoleContext, PinnedL0)>,
     compiler: ContextCompiler,
-    /// Roles en pausa por cuota (en memoria, ADR-0018): `resets_at` en segundos epoch, o
-    /// `None` si el proveedor no informó reinicio (pausa hasta reiniciar el worker).
-    paused: BTreeMap<String, Option<i64>>,
     cap_logged_since: Option<DateTime<Utc>>,
     driver: DriverFn,
     /// Router de eventos (E2-S1), si hay `AK_ROUTING_FILE`.
@@ -398,10 +400,16 @@ impl Worker {
                 message: "no hay ningún rol (*.toml)".to_owned(),
             });
         }
-        let scheduler_config = SchedulerConfig::new(LeaseConfig {
+        let mut scheduler_config = SchedulerConfig::new(LeaseConfig {
             ttl: config.lease_ttl,
             grace: config.lease_grace,
         });
+        for (name, role) in &roles {
+            let breaker = breaker_config(&role.breaker, scheduler_config.default_breaker);
+            scheduler_config
+                .breaker_by_role
+                .insert(name.clone(), breaker);
+        }
         let scheduler = Scheduler::new(pool.clone(), scheduler_config, metrics);
         let objectives = ObjectiveTracker::new(
             pool.clone(),
@@ -417,12 +425,15 @@ impl Worker {
                 retries: config.ledger_retries,
                 retry_base: config.ledger_retry_base,
             },
-            budget: Arc::new(Unlimited),
+            // Presupuestos reales (E5-S2); `set_budget_gate` lo reemplaza (tests).
+            budget: Arc::new(budget::DbBudgetGate::new(
+                pool.clone(),
+                tokio::runtime::Handle::current(),
+            )),
             scheduler,
             roles,
             contexts,
             compiler,
-            paused: BTreeMap::new(),
             cap_logged_since: None,
             driver: run_profile,
             router,
@@ -455,7 +466,7 @@ impl Worker {
     }
 
     /// Presupuesto que consulta la guarda de cada corrida (ADR-0030). Punto de integración de
-    /// E5-S2; por defecto `Unlimited`.
+    /// E5-S2; por defecto `DbBudgetGate` (presupuestos de la base).
     pub fn set_budget_gate(&mut self, gate: Arc<dyn BudgetGate>) {
         self.budget = gate;
     }
@@ -477,12 +488,20 @@ impl Worker {
         }
     }
 
-    /// Roles en pausa ahora (las pausas vencidas se levantan al consultar).
-    pub fn paused_roles(&mut self) -> Vec<String> {
-        let now = epoch_now();
-        self.paused
-            .retain(|_, resets_at| resets_at.is_none_or(|ts| ts > now));
-        self.paused.keys().cloned().collect()
+    /// Roles del tenant del worker en pausa ahora (`role_pauses`: cuota de suscripción o
+    /// breaker). Persistidas: sobreviven a reinicios y valen para todos los workers.
+    pub async fn paused_roles(&self) -> Result<Vec<String>, WorkerError> {
+        let mut conn = self.pool.acquire().await?;
+        let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+            .fetch_one(&mut *conn)
+            .await?;
+        let mut roles: Vec<String> = pauses::active(&mut conn, self.config.tenant, now)
+            .await?
+            .into_iter()
+            .map(|p| p.role)
+            .collect();
+        roles.dedup();
+        Ok(roles)
     }
 
     /// Una vuelta: recupera (mata huérfanos y asienta desde el spool) ANTES de reencolar
@@ -505,17 +524,12 @@ impl Worker {
         }
         self.recompute_objectives_if_due().await;
         report.scheduled = self.scheduler.schedule_actionable().await?.len();
+        // Roles pausados y presupuestos agotados los excluye el SQL del checkout.
+        let roles: Vec<String> = self.roles.keys().cloned().collect();
         loop {
-            let paused = self.paused_roles();
-            let active: Vec<String> = self
-                .roles
-                .keys()
-                .filter(|name| !paused.contains(name))
-                .cloned()
-                .collect();
             let lease = match self
                 .scheduler
-                .checkout_capped(&self.worker_id, &active, self.config.max_runs_per_day)
+                .checkout_capped(&self.worker_id, &roles, self.config.max_runs_per_day)
                 .await?
             {
                 Checkout::Leased(lease) => lease,
@@ -1339,14 +1353,31 @@ impl Worker {
                 resets_at,
                 notification,
             } => {
-                self.paused.insert(role.clone(), *resets_at);
+                let mut conn = self.pool.acquire().await?;
+                let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+                    .fetch_one(&mut *conn)
+                    .await?;
+                let until = resets_at
+                    .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
+                    .unwrap_or(now + QUOTA_PAUSE_WITHOUT_RESET);
+                pauses::insert(
+                    &mut conn,
+                    &NewRolePause {
+                        tenant_id: lease.tenant_id,
+                        role: role.clone(),
+                        reason: RolePauseReason::SubscriptionQuota,
+                        resets_at: Some(until),
+                        run_id: Some(lease.run_id),
+                        details: serde_json::json!({ "provider_resets_at": resets_at }),
+                    },
+                )
+                .await?;
                 tracing::warn!(
                     role = %role,
                     reason = reason.as_str(),
-                    resets_at = ?resets_at,
-                    "rol en pausa: el worker no toma jobs de este rol hasta el reinicio de la ventana"
+                    until = %until,
+                    "rol en pausa: ningún worker toma jobs de este rol hasta el reinicio de la ventana"
                 );
-                let mut conn = self.pool.acquire().await?;
                 let event = internal_event(
                     &mut conn,
                     lease.tenant_id,
@@ -1547,9 +1578,28 @@ async fn internal_event(
     })
 }
 
-fn epoch_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
+/// `[breaker]` del rol sobre los valores por defecto del scheduler; `0` desactiva.
+pub fn breaker_config(file: &RoleBreaker, default: BreakerConfig) -> BreakerConfig {
+    let pick = |value: Option<u32>, default: Option<u32>| match value {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None => default,
+    };
+    BreakerConfig {
+        issue_no_progress_runs: pick(file.no_progress_runs, default.issue_no_progress_runs),
+        issue_consecutive_failures: pick(
+            file.consecutive_failures,
+            default.issue_consecutive_failures,
+        ),
+        role_consecutive_failures: pick(
+            file.role_consecutive_failures,
+            default.role_consecutive_failures,
+        ),
+        token_spike_factor: pick(file.token_spike_factor, default.token_spike_factor),
+        p95_window: file
+            .p95_window
+            .filter(|&n| n > 0)
+            .unwrap_or(default.p95_window),
+        p95_min_samples: file.p95_min_samples.unwrap_or(default.p95_min_samples),
+    }
 }
