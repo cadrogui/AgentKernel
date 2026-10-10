@@ -387,3 +387,11 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 
 ### 2026-10-10 (E12-S4 mergeada)
 - **Mergeada** E12-S4 (hooks salientes). Main: 437 tests y las 5 recetas en verde. Único agente activo: el coder de presupuestos, que integra main y conecta `BudgetGate`.
+
+### 2026-10-10 (presupuestos, breaker y clasificador mergeados)
+- **Mergeadas** E5-S2 (presupuestos), E5-S3 (circuit breaker) y E6-S1 (clasificador de riesgo), tras 4 rondas de QA. `BudgetGate` es real: corta las corridas en vuelo al final del turno. Main en verde: las 5 recetas y el demo.
+- **Test intermitente:** `channels-slack::updates_of_an_issue_with_a_thread_go_to_the_thread` falló 1 de 3 corridas (404 del hilo). Deuda para el coder de Slack.
+- **No hay agentes activos.** En cola hasta el reinicio semanal (martes 7:00):
+  - arreglo del reconciliador y merge de E2-S4;
+  - E3-S5/E3-S3 (D1 y D3);
+  - siguiente tanda: E6-S2 Cedar, E8-S1 verificadores, E11-S1 loop propio, E2-S6 agrupación por TTL.
