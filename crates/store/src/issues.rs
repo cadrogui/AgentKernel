@@ -18,6 +18,8 @@ pub enum BlockReason {
     LeaseExhausted,
     /// Se agotaron las reentradas por eventos pendientes (eco del propio agente o tormenta).
     PendingEventsLimit,
+    /// No se pudo compilar el contexto de la corrida (E10-S1): reintentar no lo arregla.
+    ContextError,
 }
 
 impl BlockReason {
@@ -27,6 +29,7 @@ impl BlockReason {
             Self::HumanCancel => "human_cancel",
             Self::LeaseExhausted => "lease_exhausted",
             Self::PendingEventsLimit => "pending_events_limit",
+            Self::ContextError => "context_error",
         }
     }
 
@@ -36,6 +39,7 @@ impl BlockReason {
             "human_cancel" => Self::HumanCancel,
             "lease_exhausted" => Self::LeaseExhausted,
             "pending_events_limit" => Self::PendingEventsLimit,
+            "context_error" => Self::ContextError,
             _ => {
                 return Err(StoreError::Corrupt {
                     column: "block_reason",
@@ -629,6 +633,8 @@ pub struct IssueRequest {
     pub max_attempts: u32,
     pub max_pending_reentries: u32,
     pub priority: i32,
+    /// Objetivo al que contribuye (E8-S3). La base exige que esté activo y sea del tenant.
+    pub objective_id: Option<Uuid>,
     /// Canal de entrada (`akctl`, `api`): prefijo de `dedupe_key` y `raw_ref`.
     pub channel: &'static str,
     /// Quién lo pidió; queda en `payload.requested_by` del evento.
@@ -659,6 +665,9 @@ pub async fn request(
     if let Some(cmd) = &request.verify_cmd {
         payload["verify_cmd"] = serde_json::Value::String(cmd.clone());
     }
+    if let Some(objective) = request.objective_id {
+        payload["objective_id"] = serde_json::Value::String(objective.to_string());
+    }
     let channel = request.channel;
     let event_id = request.event_id;
     let event = CanonicalEvent {
@@ -678,7 +687,7 @@ pub async fn request(
         conn,
         &NewIssue {
             tenant_id: request.tenant_id,
-            objective_id: None,
+            objective_id: request.objective_id,
             title: request.title.clone(),
             body: request.body.clone(),
             priority: request.priority,

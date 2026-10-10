@@ -123,6 +123,8 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
     !(ip.is_unspecified()
         || ip.is_loopback()
         || ip.is_multicast()
+        // SIIT ::ffff:0:a.b.c.d (::ffff:0:0/96)
+        || (segments[..4].iter().all(|s| *s == 0) && segments[4] == 0xffff && segments[5] == 0)
         // IPv4-compatible (::a.b.c.d, obsoleta)
         || (segments[..6].iter().all(|s| *s == 0))
         // ULA fc00::/7 (incluye la metadata fd00:ec2::254)
@@ -170,6 +172,8 @@ mod tests {
             "::1",
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
+            "::ffff:0:7f00:1",
+            "::ffff:0:808:808",
             "::127.0.0.1",
             "fd00:ec2::254",
             "fc00::1",

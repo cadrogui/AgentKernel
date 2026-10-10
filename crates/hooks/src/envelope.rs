@@ -115,8 +115,29 @@ pub fn sign(secret: &[u8], timestamp: &str, body: &[u8]) -> String {
     )
 }
 
-/// Verificación de referencia para receptores: compara en tiempo constante. El receptor además
-/// debería rechazar timestamps viejos (p. ej. más de 5 minutos).
+/// Tolerancia recomendada contra repeticiones (ADR-0032).
+pub const DEFAULT_TOLERANCE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Verificación completa para receptores: el timestamp (segundos unix) está a lo sumo a
+/// `tolerance` de `now` (en cualquier sentido) y la firma es válida.
+pub fn verify_signature_at(
+    secret: &[u8],
+    timestamp: &str,
+    body: &[u8],
+    header: &str,
+    now: i64,
+    tolerance: std::time::Duration,
+) -> bool {
+    let Ok(ts) = timestamp.trim().parse::<i64>() else {
+        return false;
+    };
+    let tolerance = i64::try_from(tolerance.as_secs()).unwrap_or(i64::MAX);
+    now.checked_sub(ts).is_some_and(|d| d.abs() <= tolerance)
+        && verify_signature(secret, timestamp, body, header)
+}
+
+/// Verificación de la firma sola, en tiempo constante. Un receptor usa [`verify_signature_at`]
+/// para rechazar además timestamps viejos.
 pub fn verify_signature(secret: &[u8], timestamp: &str, body: &[u8], header: &str) -> bool {
     let Some(hex_digest) = header.trim().strip_prefix(SIGNATURE_PREFIX) else {
         return false;
@@ -158,6 +179,25 @@ mod tests {
         assert_eq!(out["note"], REDACTED);
         assert_eq!(out["api_key_id"], REDACTED);
         assert_eq!(out["key_prefix"], "0123456789abcdef");
+    }
+
+    #[test]
+    fn verify_at_rejects_stale_or_future_timestamps() {
+        let sig = sign(b"k", "1700000000", b"{}");
+        let ok = |now| verify_signature_at(b"k", "1700000000", b"{}", &sig, now, DEFAULT_TOLERANCE);
+        assert!(ok(1_700_000_000));
+        assert!(ok(1_700_000_300));
+        assert!(ok(1_699_999_700));
+        assert!(!ok(1_700_000_301));
+        assert!(!ok(1_699_999_699));
+        assert!(!verify_signature_at(
+            b"k",
+            "x",
+            b"{}",
+            &sig,
+            1_700_000_000,
+            DEFAULT_TOLERANCE
+        ));
     }
 
     #[test]

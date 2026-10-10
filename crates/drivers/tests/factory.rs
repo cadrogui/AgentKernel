@@ -134,6 +134,19 @@ fn role_example_documents_a_loadable_format() {
 }
 
 #[test]
+fn role_drafts_from_agency_agents_are_loadable() {
+    let roles = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../roles");
+    for name in ["dev", "sre", "reviewer", "security"] {
+        let role = factory_for(internal_tenant(), "subscription")
+            .load_role_file(&roles.join(format!("{name}.toml.example")))
+            .unwrap();
+        assert_eq!(role.name, name);
+        assert_eq!(role.verify_command, None, "{name}: lo decide el humano");
+        assert_eq!(role.profiles.len(), 1);
+    }
+}
+
+#[test]
 fn role_without_worker_fields_keeps_defaults_and_zero_timeout_is_rejected() {
     let role = factory_for(internal_tenant(), "subscription")
         .load_role_file(&fixtures().join("roles/dev_subscription.toml"))

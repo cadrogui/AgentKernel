@@ -88,6 +88,7 @@ pub enum BlockReasonDto {
     HumanCancel,
     LeaseExhausted,
     PendingEventsLimit,
+    ContextError,
 }
 
 impl From<BlockReason> for BlockReasonDto {
@@ -97,6 +98,7 @@ impl From<BlockReason> for BlockReasonDto {
             BlockReason::HumanCancel => Self::HumanCancel,
             BlockReason::LeaseExhausted => Self::LeaseExhausted,
             BlockReason::PendingEventsLimit => Self::PendingEventsLimit,
+            BlockReason::ContextError => Self::ContextError,
         }
     }
 }
@@ -199,6 +201,9 @@ pub struct CreateIssue {
     pub max_attempts: Option<u32>,
     #[serde(default)]
     pub priority: Option<i32>,
+    /// Objetivo al que contribuye (E8-S3): activo y del mismo tenant.
+    #[serde(default)]
+    pub objective_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -511,6 +516,7 @@ pub struct PageParams {
 pub struct IssueFilterParams {
     pub state: Option<IssueStateDto>,
     pub role: Option<String>,
+    pub objective_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]

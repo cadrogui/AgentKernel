@@ -18,9 +18,10 @@ Salida de fase: baseline documentado en `docs/evals/baseline.md`.
 |---|---|---|---|---|
 | S1 | E1-S1, E1-S2, E1-S3, E1-S4, E1-S5, E2-S1 | 24 | pendiente | |
 | S2a | E2-S2, E2-S3, E2-S4, E2-S5, E2-S6, E9-S1, E9-S2 | 39 | pendiente | Scheduler + API/CLI. Sobrecargado: si no cierra, E2-S6 pasa a S2b |
-| S2b | E3-S1, E3-S3, E3-S5, E4-S1, E4-S2, E4-S5 | 29 | pendiente | Sandbox + driver A |
-| S3a | E5-S1, E5-S2, E5-S3, E6-S1, E6-S2, E4-S3, E4-S4 | 33 | pendiente | Ledger + políticas + decoradores |
+| S2b | E3-S1, E3-S3, E3-S5, E3-S6, E4-S1, E4-S2, E4-S5, E4-S6 | 37 | pendiente | Sandbox + driver A. E4-S6 (cuota proactiva, ADR-0033) es obligatoria antes de la primera corrida real sostenida |
+| S3a | E5-S1, E5-S2, E5-S3, E6-S1, E6-S2, E4-S3, E4-S4, E4-S7, E5-S5 | 38 | pendiente | Ledger + políticas + decoradores. E4-S7 (failover crítico a la API, apagado por defecto, ADR-0035). E5-S5 (retiro de modelos, ADR-0036) |
 | S3b | E6-S3, E6-S4, E6-S5, E3-S2, E3-S4, E7-S1, E7-S2, E7-S3, E5-S4 | 45 | pendiente | Broker + aprobaciones + Slack. Sobrecargado: E3-S4 y E5-S4 son candidatas a S4 |
+| S3c | E7-S5, E7-S6, E7-S7 | 16 | pendiente | Estado visible del agente (con fatiga de avisos, latido del worker y `needs_human`), Telegram (solo avisos) y checkpoints (ADR-0033, ADR-0034). E7-S7 suma el estado final declarado (ADR-0036) |
 | S4 | E7-S4, E8-S1, E8-S2, E8-S3, E8-S4, E8-S5 | 32 | pendiente | Verificadores + objetivos |
 | S4+ | E9-S3 | 5 | pendiente | Dos semanas de dogfooding y gate |
 
@@ -32,19 +33,19 @@ Fase 1 completa: 7 sprints (S1, S2a, S2b, S3a, S3b, S4, dogfooding), unas 14 sem
 
 | Sprint | Historias | Puntos | Estado | Notas |
 |---|---|---|---|---|
-| S5a | E10-S1, E10-S2, E10-S4, E10-S5, E13-S1 | 27 | pendiente | Compilador de contexto + harness de evals |
+| S5a | E10-S1, E10-S2, E10-S4, E10-S5, E13-S1 | 29 | pendiente | Compilador de contexto + harness de evals. E10-S5 rediseñada: memoria sin LLM con procedencia (ADR-0037) |
 | S5b | E11-S1, E10-S3, E12-S5 | 26 | pendiente | Loop propio + tools diferidas + modelo del mundo |
 | S6a | E11-S2, E11-S3, E11-S4, E12-S1, E12-S4 | 21 | pendiente | Router, local, compactación, GitLab, hooks salientes |
 | S6b | E10-S6, E12-S2, E12-S3, E13-S2 | 26 | pendiente | Graphify, enriquecimiento, Teams (Python, en paralelo), A/B |
 
-Salida de fase: cuatro experimentos A/B documentados en `docs/evals/` con decisión aplicada en `roles/`.
+Salida de fase: nueve experimentos A/B documentados en `docs/evals/` con decisión aplicada en `roles/`.
 
 ## Fase 3 · Cristalización, optimizador y UI
 
 | Sprint | Historias | Puntos | Estado | Notas |
 |---|---|---|---|---|
 | S7 | E14-S1, E14-S2, E14-S4, E14-S5 | 26 | pendiente | |
-| S8 | E14-S3, E14-S6 | 13 | pendiente | Sprint corto; absorber deuda de S7 |
+| S8 | E14-S3, E14-S6, E11-S5, E8-S6 | 23 | pendiente | Sprint corto; absorber deuda de S7. E11-S5 (delegación medida, ADR-0034) necesita el gateway de S7. E8-S6 (revisión cruzada, apagada por defecto, ADR-0036) |
 | S9 | E15-S1, E15-S2, E16-S1 (inicio) | 26 | pendiente | |
 | S10 | E16-S1 (cierre) | — | pendiente | |
 
@@ -71,3 +72,8 @@ Salida de fase: `crystallization_rate` medida sobre alertas y fallos de CI; al m
 | 2026-10-05 | S0 pasa a en curso; E0-S1 asignada al agente coder |
 | 2026-10-06 | S0: E0-S1, E0-S2, E0-S3 y E0-S6 cerradas y mergeadas (QA ok). E0-S4 en curso; E0-S5 pendiente (usuario). A pedido del usuario se adelanta el código del esqueleto vertical (E1-S1, E2-S3, E2-S5, E4-S1, E4-S2, E4-S5, E5-S1), probado con un `claude` falso y sin ejecutar el modelo real; la primera corrida real espera la decisión del usuario sobre dónde ejecutar |
 | 2026-10-06 | Esqueleto vertical en main: E1-S1, E2-S3, E2-S5, E4-S1, E4-S2, E4-S5 y E5-S1, más la integración (worker, verificador mínimo provisional, `akctl`), con ADR-0018. Fuera del esqueleto siguen pendientes las partes de esas historias que no se cubrieron (soak real de 24 h, handoff de max_turns E4-S4, hook RTK E3-S3). La primera corrida real espera la decisión del usuario |
+| 2026-10-08 | Requisitos nuevos del usuario (ADR-0033): cuota de 5 h proactiva con reanudación automática (E4-S6, sube a S2b), estado visible del agente con notificador común (E7-S5), avisos por Telegram (E7-S6) y checkpoints de corrida (E7-S7) en un sprint nuevo S3c. Señal: stream de la CLI + reintento, sin el endpoint no documentado de uso |
+| 2026-10-08 | ADR-0034: endurecimientos tomados de Orca, Spotify Portal y OpenBot. E7-S5 sube a 8 puntos (fatiga de avisos, latido del worker, `needs_human`); E4-S6 suma la dosificación tras una pausa; nueva E3-S6 en S2b (guarda de `Read` y aislamiento de red); nueva E11-S5 en fase 2 (delegación medida); E13-S2 suma dos experimentos |
+| 2026-10-08 | ADR-0035 (ideas de OmniRoute, sin usar su código): estados de cuota honestos (`unknown` no es `exhausted`) en E4-S6; el breaker de E5-S3 solo cuenta fallas del agente (la rama actual cuenta `UsageLimit` y bloquearía la reanudación automática: corregir antes del merge); nueva E4-S7 en S3a (failover crítico a la API, apagado por defecto); E13-S2 suma la salida concisa |
+| 2026-10-08 | ADR-0036 (ideas de gstack, sin instalarlo): `AK-STATUS` como estado final declarado (E7-S7 sube a 5), E5-S5 chequeo semanal de retiro de modelos (S3a), E8-S6 revisión cruzada con otro modelo apagada por defecto (S8); los borradores `dev`, `reviewer` y `security` suman escalera de reutilización, deriva de alcance, verificación de hallazgos y STRIDE |
+| 2026-10-08 | ADR-0037 (ideas de claude-mem, sin usarlo): E10-S5 rediseñada (3 → 5 pts) como memoria sin LLM, tipada y con procedencia, instantánea de solo lectura + outbox validado, recuperación en tres capas (índice, timeline, detalle) y purga humana; apagada por defecto y medida en E13-S2 (nueve experimentos) |

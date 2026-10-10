@@ -53,6 +53,18 @@ printf '\n[dependencies.ak-gateway]\npath = "../gateway"\n' >> "$TMP/ws/crates/w
 printf '\n[dependencies.ak-worldmodel]\npath = "../worldmodel"\n' >> "$TMP/ws/crates/scheduler/Cargo.toml"
 expect_fail "dependencia transitiva" "scheduler:crates/scheduler/Cargo.toml: depende transitivamente de 'ak-gateway'"
 
+# El compilador de contexto arma prompts pero no llama modelos (ADR-0025).
+fresh_copy
+printf '\n[dependencies.ak-drivers]\npath = "../drivers"\n' >> "$TMP/ws/crates/context/Cargo.toml"
+expect_fail "context depende de drivers" "context:crates/context/Cargo.toml:[0-9]+: depende de 'ak-drivers'"
+
+# Ni reloj, ni pid, ni entorno en el armado de prompts (invariante 4).
+for needle in 'std::time::SystemTime::now()' 'chrono::Utc::now()' 'std::process::id()' 'std::env::var("X")'; do
+    fresh_copy
+    printf '// relleno\npub fn f() { let _ = %s; }\n' "$needle" > "$TMP/ws/crates/context/src/injected.rs"
+    expect_fail "no determinista: $needle" "context:crates/context/src/injected\\.rs:2: fuente no determinista"
+done
+
 fresh_copy
 mkdir -p "$TMP/ws/crates/fake-openai/src"
 printf '[package]\nname = "async-openai"\nversion = "0.0.0"\nedition = "2024"\n' > "$TMP/ws/crates/fake-openai/Cargo.toml"
@@ -64,5 +76,10 @@ expect_fail "crate externo de LLM renombrado" "policy:crates/policy/Cargo.toml:[
 fresh_copy
 printf '\n[dependencies.ak-drivers]\npath = "../drivers"\n' >> "$TMP/ws/crates/hooks/Cargo.toml"
 expect_fail "hooks salientes" "hooks:crates/hooks/Cargo.toml:[0-9]+: depende de 'ak-drivers'"
+
+# El adaptador de Slack (ADR-0027) también es plano de control: un driver ahí es una violación.
+fresh_copy
+printf '\n[dependencies.ak-drivers]\npath = "../drivers"\n' >> "$TMP/ws/crates/channels-slack/Cargo.toml"
+expect_fail "canal de slack con driver" "channels-slack:crates/channels-slack/Cargo.toml:[0-9]+: depende de 'ak-drivers'"
 
 echo "lint-arch selftest: OK"

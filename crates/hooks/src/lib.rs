@@ -25,7 +25,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 
 pub use config::{ConfigError, HooksConfig};
-pub use envelope::verify_signature;
+pub use envelope::{verify_signature, verify_signature_at};
 pub use sender::Attempt;
 
 /// Nombre del consumidor en `event_consumptions`.

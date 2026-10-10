@@ -347,3 +347,34 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 - **Mergeadas** E1-S5, E2-S1 y E2-S2 (outbox, router y coalescing), tras 2 rondas de QA. Main: 316 tests, las 5 recetas y el demo en verde. Riesgo 3a (la app puede declarar un consumo falso) aceptado en ADR-0020, con el reconciliador como deuda.
 - **Lanzado:** E2-S4 (prioridad y bulkheads) + reconciliador del router (ADR-0031, L-190+, migraciones 2026100721xxxx).
 - **En curso:** E10-S1 (correcciones), Slack (correcciones), E3-S5/E3-S3, E4-S3, E6-S1 (C1–C5) y E8-S3 (merge con main y defectos menores).
+
+### 2026-10-06 (E8-S3 mergeada; integraciones pendientes)
+- **Mergeada** E8-S3 (objetivos y KRs). Main: 337 tests y las 5 recetas en verde.
+- **QA cerró, pendiente del merge:**
+  - Slack: el coder integra main y corrige R1/R2.
+  - E10-S1: el coder integra el router; `CoveredEvents` pasa a usar `issue_events`.
+  
+  Los dos merges se abortaron por conflictos de código (L-079).
+- **Presupuestos/clasificador:** clasificador OK (ninguna evasión real en R0/R1). Devuelto por D1: `akctl budget` falla con el rol operador.
+- **En QA:** E3-S5/E3-S3 (QA-4) y E4-S3 decoradores (QA-3).
+- **En curso:** E2-S4 + reconciliador, E12-S4 hooks salientes.
+
+### 2026-10-06 (Slack y E10-S1 mergeadas)
+- **Mergeadas:** E7-S1/E7-S3 (Slack) y E10-S1 (compilador de contexto). Main: 389 tests y las 5 recetas en verde.
+- **E5-S2/E5-S3/E6-S1:** QA cierra. El merge se abortó por conflictos de código; el coder integra main. Cambio de comportamiento: una pausa `budget_hard` se reanuda sola solo si existe un presupuesto que la cubre y no está agotado; si no, la levanta un humano con `reset_issue_breaker`.
+- **E3-S5/E3-S3:** QA devolvió con dos defectos altos:
+  - D1: un `rtk_bytes_saved` enorme impide el asiento para siempre (invariante 3);
+  - D3: el agente puede inyectar líneas de uso en el stream escribiendo en `/proc/1/fd/1` del contenedor.
+- **En QA:** E2-S4 + reconciliador (QA-1).
+- **En curso:** E4-S3 (backoff tras 529 + merge de main) y E12-S4 (hooks salientes).
+
+### 2026-10-06 (pausa pedida por el usuario)
+- Todos los agentes quedan detenidos hasta el OK del usuario. El estado de cada rama y qué estaba haciendo cada agente está en la memoria del proyecto (`project_estado_sprint0.md`).
+
+### 2026-10-10 (media marcha; uso semanal 57 %)
+- QA de E2-S4 + reconciliador: **E2-S4 pasa**. Se devuelve por el reconciliador:
+  - D1: compara la etiqueta de la decisión y no su efecto; se esquiva copiando la decisión correcta;
+  - D2: la alarma se silencia por adelantado con su dedupe;
+  - D3: `bus.consumed` se puede falsificar por adelantado.
+  
+  Arreglo previsto: verificar el efecto de cada decisión y que `append_event` rechace a la app los kinds y dedupe reservados (`bus.*`, `router.*`). Para ahorrar uso, el arreglo queda **en cola hasta el reinicio semanal** (martes 7:00); la rama no se mergea antes.

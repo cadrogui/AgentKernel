@@ -78,6 +78,18 @@ async fn run() -> Result<(), Box<dyn Error>> {
     };
     let pool = ak_store::connect(&DbConfig::app_from_env()?).await?;
     ak_store::verify_app_privileges(&pool).await?;
+    // Operador humano (E8-S3, ADR-0026): definir y cerrar objetivos. Opcional; sin ella esos
+    // endpoints responden 503. Usuario LOGIN miembro de `agentkernel_operator` (ADR-0026).
+    let operator = match std::env::var("AK_OPERATOR_DATABASE_URL") {
+        Ok(url) if !url.trim().is_empty() => Some(
+            ak_store::connect(&DbConfig {
+                url,
+                max_connections: 2,
+            })
+            .await?,
+        ),
+        _ => None,
+    };
     // Configuración inválida (secreto ambiguo, schema roto, GitHub sin identidad propia)
     // impide arrancar; una fuente sin secreto responde 401.
     let ingress = IngressConfig::from_env()?;
@@ -96,7 +108,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let metrics = ak_telemetry::Metrics::new()?;
     axum::serve(
         listener,
-        ak_telemetry::with_observability(app(pool, roles, ingress), metrics),
+        ak_telemetry::with_observability(app(pool, roles, ingress, operator), metrics),
     )
     .with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;
@@ -170,10 +182,16 @@ fn spawn_bus(
     tasks
 }
 
-fn app(pool: PgPool, roles: Vec<ak_api::dto::Role>, ingress: IngressConfig) -> Router {
+fn app(
+    pool: PgPool,
+    roles: Vec<ak_api::dto::Role>,
+    ingress: IngressConfig,
+    operator: Option<PgPool>,
+) -> Router {
     let api = ak_api::router(ak_api::ApiState {
         pool: pool.clone(),
         roles: Arc::from(roles),
+        operator,
     });
     router(pool, ingress).merge(api)
 }

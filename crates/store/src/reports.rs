@@ -141,6 +141,7 @@ pub struct IssueRow {
 pub struct IssueFilter {
     pub state: Option<IssueState>,
     pub role: Option<String>,
+    pub objective_id: Option<Uuid>,
 }
 
 /// Issues del tenant, de la más nueva a la más vieja.
@@ -157,6 +158,7 @@ pub async fn issues_page(
            AND ($2::issue_state IS NULL OR state = $2::issue_state)
            AND ($3::text IS NULL OR role = $3)
            AND ($4::timestamptz IS NULL OR (created_at, id) < ($4, $5))
+           AND ($7::uuid IS NULL OR objective_id = $7)
          ORDER BY created_at DESC, id DESC
          LIMIT $6",
         cols = issues::COLUMNS
@@ -167,6 +169,7 @@ pub async fn issues_page(
     .bind(after.map(|k| k.at))
     .bind(after.map(|k| k.id))
     .bind(limit + 1)
+    .bind(filter.objective_id)
     .fetch_all(conn)
     .await?;
     let items = rows
