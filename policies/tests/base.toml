@@ -216,7 +216,7 @@ name = "D1 Write en .git es R2"
 role = "reviewer"
 env = "dev"
 tool = "Edit"
-input = { file_path = ".git/config" }
+input = { file_path = ".git/info/exclude" }
 class = "R2"
 expect = "deny"
 
@@ -433,5 +433,117 @@ role = "dev"
 env = "dev"
 tool = "WRITE"
 input = { file_path = ".github/workflows/deploy.yml" }
+class = "R3"
+expect = "approval_required"
+
+# --- Re-QA de E6-S2 -----------------------------------------------------------
+# R1 (symlinks) se prueba con symlinks reales en un tempdir:
+# `crates/policy/tests/pdp.rs::symlinks_are_classified_by_their_real_path`.
+
+[[case]]
+name = "R2 Read de /proc/self/environ es R3"
+role = "reviewer"
+env = "dev"
+tool = "Read"
+input = { file_path = "/proc/self/environ" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "R2 Read de /proc/1/cmdline es R3"
+role = "reviewer"
+env = "dev"
+tool = "Read"
+input = { file_path = "/proc/1/cmdline" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "R2 Read de /proc/self/mem es R3"
+role = "reviewer"
+env = "dev"
+tool = "Read"
+input = { file_path = "/proc/self/mem" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "R3 Edit de .git/config es R3"
+role = "dev"
+env = "dev"
+tool = "Edit"
+input = { file_path = ".git/config" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "R4 Grep de BEGIN RSA fuera del cwd es R3"
+role = "reviewer"
+env = "dev"
+tool = "Grep"
+input = { pattern = "BEGIN RSA PRIVATE", path = "/home" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "R4 Grep de BEGIN OPENSSH fuera del cwd es R3"
+role = "reviewer"
+env = "dev"
+tool = "Grep"
+input = { pattern = "BEGIN OPENSSH", path = "/" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "R4 Grep de BEGIN EC fuera del cwd es R3"
+role = "reviewer"
+env = "dev"
+tool = "Grep"
+input = { pattern = "BEGIN EC", path = "/var" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "R4 Grep de ghp_ fuera del cwd es R3"
+role = "reviewer"
+env = "dev"
+tool = "Grep"
+input = { pattern = "ghp_[A-Za-z0-9]{36}", path = "/" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "R4 Read de .npmrc es R3"
+role = "reviewer"
+env = "dev"
+tool = "Read"
+input = { file_path = "~/.npmrc" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "R4 Read de .pypirc es R3"
+role = "reviewer"
+env = "dev"
+tool = "Read"
+input = { file_path = "/home/agent/.pypirc" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "R4 Read de .netrc es R3"
+role = "reviewer"
+env = "dev"
+tool = "Read"
+input = { file_path = "~/.netrc" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "R4 Read de .docker/config.json es R3"
+role = "reviewer"
+env = "dev"
+tool = "Read"
+input = { file_path = "/home/agent/.docker/config.json" }
 class = "R3"
 expect = "approval_required"
