@@ -6,9 +6,11 @@
 use std::process::ExitCode;
 
 use ak_cli::{
-    ApiClient, CliError, Command, EXIT_OK, Transport, create_key, parse_args, revoke_key, run_api,
+    ApiClient, CliError, Command, EXIT_OK, Transport, add_hook, create_key, disable_hook,
+    parse_args, revoke_key, run_api,
 };
 use ak_domain::TenantId;
+use ak_hooks::HooksConfig;
 use ak_store::DbConfig;
 
 #[tokio::main]
@@ -79,6 +81,37 @@ async fn admin(command: Command, json: bool) -> Result<(), CliError> {
         Command::RevokeKey { prefix, by } => revoke_key(&pool, &prefix, &by)
             .await
             .map(|()| println!("key {prefix} revocada")),
+        Command::AddHook(request) => {
+            // La misma validación de destino que el despachador (ADR-0032).
+            let vars = std::env::vars().filter(|(k, _)| {
+                k == ak_hooks::config::ALLOW_HTTP || k == ak_hooks::config::ALLOW_CIDRS
+            });
+            match HooksConfig::from_vars(vars) {
+                Err(err) => Err(CliError::Config(err.to_string())),
+                Ok(hooks) => add_hook(
+                    &pool,
+                    tenant,
+                    &request,
+                    hooks.allow_http,
+                    &hooks.allow_cidrs,
+                )
+                .await
+                .and_then(|created| {
+                    if json {
+                        println!("{}", serde_json::to_string(&created)?);
+                    } else {
+                        println!(
+                            "hook {} ({}) registrado; el secreto de firma va en {} de ak-server",
+                            created.name, created.id, created.secret_var
+                        );
+                    }
+                    Ok(())
+                }),
+            }
+        }
+        Command::DisableHook { name, by } => disable_hook(&pool, &name, &by)
+            .await
+            .map(|()| println!("hook {name} deshabilitado")),
         other => Err(CliError::Usage(format!(
             "{other:?} no es un comando de administración"
         ))),

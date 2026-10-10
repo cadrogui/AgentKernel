@@ -920,6 +920,57 @@ async fn even_the_owner_can_only_revoke_once(pool: PgPool) {
 }
 
 /// (método, plantilla del OpenAPI, uri real, key, cuerpo, estado esperado)
+/// Una entrega de hook saliente en la DLQ del tenant (E12-S4): suscripción registrada por el rol
+/// administrativo, evento posterior y entrega cerrada como `dead` por la app.
+async fn dead_letter(pool: &PgPool, api: &Api) {
+    let mut admin = api.admin.acquire().await.unwrap();
+    let sub = ak_store::hooks::create_subscription(
+        &mut admin,
+        &ak_store::hooks::NewSubscription {
+            tenant_id: api.tenant,
+            name: "contrato".to_owned(),
+            url: "https://hooks.example.com/contrato".to_owned(),
+            kinds: vec!["issue.*".to_owned()],
+            created_by: "ana".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    drop(admin);
+    new_issue(pool, api.tenant, "para la DLQ").await;
+    let event_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM events WHERE tenant_id = $1 AND kind = 'issue.requested'
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(api.tenant.as_uuid())
+    .fetch_one(&api.app)
+    .await
+    .unwrap();
+    let mut app = api.app.acquire().await.unwrap();
+    let event = ak_store::events::get(&mut app, EventId::from_uuid(event_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ak_store::hooks::enqueue(&mut app, &event).await.unwrap(), 1);
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM hook_deliveries WHERE subscription_id = $1")
+        .bind(sub)
+        .fetch_one(&mut *app)
+        .await
+        .unwrap();
+    let outcome = ak_store::hooks::mark_failed(
+        &mut app,
+        id,
+        Some(503),
+        "HTTP 503",
+        1,
+        false,
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, ak_store::hooks::FailureOutcome::Dead);
+}
+
 type Case<'a> = (Method, &'a str, String, Option<&'a str>, Option<Value>, u16);
 
 /// Test de contrato: recorre cada operación del OpenAPI generado y valida estado y cuerpo de
@@ -938,6 +989,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
     let operate = api.key(api.tenant, "ana", &[Scope::Operate]).await;
     let approve = api.key(api.tenant, "ana", &[Scope::Approve]).await;
     let missing = Uuid::now_v7();
+    dead_letter(&pool, &api).await;
     let decision = json!({ "artifact_hash": "sha256:abc" });
     let new_issue = json!({ "role": "dev", "title": "por contrato" });
     let thread = json!({ "conversation": "C0CANAL", "thread": "1712345678.000100" });
@@ -1276,6 +1328,38 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::GET,
             "/v1/stats",
             "/v1/stats".into(),
+            None,
+            None,
+            401,
+        ),
+        (
+            Method::GET,
+            "/v1/hooks/dead-letters",
+            "/v1/hooks/dead-letters".into(),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/hooks/dead-letters",
+            "/v1/hooks/dead-letters?limit=1".into(),
+            Some(&approve),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/hooks/dead-letters",
+            "/v1/hooks/dead-letters?cursor=x".into(),
+            Some(&read),
+            None,
+            400,
+        ),
+        (
+            Method::GET,
+            "/v1/hooks/dead-letters",
+            "/v1/hooks/dead-letters".into(),
             None,
             None,
             401,

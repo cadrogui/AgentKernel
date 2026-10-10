@@ -72,6 +72,11 @@ touch "$TMP/ws/crates/fake-openai/src/lib.rs"
 printf '\n[dependencies.llm]\npackage = "async-openai"\npath = "../fake-openai"\n' >> "$TMP/ws/crates/policy/Cargo.toml"
 expect_fail "crate externo de LLM renombrado" "policy:crates/policy/Cargo.toml:[0-9]+: depende de 'async-openai'"
 
+# Hooks salientes (E12-S4) también es plano de control.
+fresh_copy
+printf '\n[dependencies.ak-drivers]\npath = "../drivers"\n' >> "$TMP/ws/crates/hooks/Cargo.toml"
+expect_fail "hooks salientes" "hooks:crates/hooks/Cargo.toml:[0-9]+: depende de 'ak-drivers'"
+
 # El adaptador de Slack (ADR-0027) también es plano de control: un driver ahí es una violación.
 fresh_copy
 printf '\n[dependencies.ak-drivers]\npath = "../drivers"\n' >> "$TMP/ws/crates/channels-slack/Cargo.toml"

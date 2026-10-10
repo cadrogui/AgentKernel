@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 //! Binario del plano de control: `migrate`, `openapi` (imprime el documento OpenAPI) y `serve`
 //! con `/health` (E0-S2), `/metrics` (E0-S4), la API v1 (E9-S1, ADR-0021), los webhooks de
-//! ingress bajo `/hooks` (E1-S2..S4, ADR-0023) y, en segundo plano, el relay del outbox y el
-//! router como consumidor del bus (E1-S5, E2-S1, ADR-0020).
+//! ingress bajo `/hooks` (E1-S2..S4, ADR-0023) y, en segundo plano, el relay del outbox, el
+//! router como consumidor del bus (E1-S5, E2-S1, ADR-0020) y los hooks salientes (E12-S4,
+//! ADR-0032).
 
 use std::error::Error;
 use std::path::PathBuf;
@@ -10,10 +11,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ak_hooks::{HooksConfig, HooksConsumer, HooksError};
 use ak_ingress::{IngressConfig, IngressState};
 use ak_rules::{Router as RoutingTable, RouterConsumer};
 use ak_store::bus;
-use ak_store::{DbConfig, PgPool};
+use ak_store::{DbConfig, PgPool, StoreError};
 use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -23,6 +25,7 @@ const DEFAULT_HTTP_ADDR: &str = "127.0.0.1:8080";
 const BUS_BATCH: i32 = 500;
 const RELAY_INTERVAL: Duration = Duration::from_millis(500);
 const ROUTER_CATCH_UP: Duration = Duration::from_secs(30);
+const HOOKS_CATCH_UP: Duration = Duration::from_secs(30);
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -91,8 +94,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
     // impide arrancar; una fuente sin secreto responde 401.
     let ingress = IngressConfig::from_env()?;
     tracing::info!(config = %ingress.summary(), "ingress configurado");
+    // Hooks salientes: un secreto ambiguo o un valor inválido impide arrancar.
+    let hooks = HooksConfig::from_env()?;
+    tracing::info!(config = %hooks.summary(), "hooks salientes configurados");
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    let bus_tasks = spawn_bus(&pool, routing, &stopped);
+    let bus_tasks = spawn_bus(&pool, routing, hooks, &stopped);
 
     let addr = std::env::var("AK_HTTP_ADDR").unwrap_or_else(|_| DEFAULT_HTTP_ADDR.to_string());
     let listener = tokio::net::TcpListener::bind(&addr)
@@ -115,14 +121,16 @@ async fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Relay del outbox (al arrancar publica lo que quedó pendiente) y, con `AK_ROUTING_FILE`, el
-/// router escuchando `ak_events` (E1-S5). El worker corre las mismas pasadas en cada vuelta;
+/// Relay del outbox (al arrancar publica lo que quedó pendiente), con `AK_ROUTING_FILE` el
+/// router escuchando `ak_events` (E1-S5), y los hooks salientes: el consumidor que encola las
+/// entregas y el despachador (E12-S4). El worker corre las pasadas del router en cada vuelta;
 /// los consumidores son idempotentes, así que pueden convivir.
 fn spawn_bus(
     pool: &PgPool,
     router: Option<RouterConsumer>,
+    hooks: HooksConfig,
     stopped: &tokio::sync::watch::Receiver<bool>,
-) -> Vec<tokio::task::JoinHandle<Result<(), ak_store::StoreError>>> {
+) -> Vec<tokio::task::JoinHandle<Result<(), StoreError>>> {
     let until_stopped = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
         let _ = rx.wait_for(|stop| *stop).await;
     };
@@ -149,6 +157,28 @@ fn spawn_bus(
         }
         None => tracing::warn!("sin AK_ROUTING_FILE: ak-server no enruta eventos"),
     }
+    let consumer_pool = pool.clone();
+    let rx = stopped.clone();
+    tasks.push(tokio::spawn(async move {
+        bus::run_consumer(
+            &consumer_pool,
+            &HooksConsumer,
+            i64::from(BUS_BATCH),
+            HOOKS_CATCH_UP,
+            until_stopped(rx),
+        )
+        .await
+    }));
+    let dispatcher_pool = pool.clone();
+    let rx = stopped.clone();
+    tasks.push(tokio::spawn(async move {
+        ak_hooks::run_dispatcher(&dispatcher_pool, &hooks, until_stopped(rx))
+            .await
+            .map_err(|err| match err {
+                HooksError::Store(err) => err,
+                HooksError::Db(err) => StoreError::Db(err),
+            })
+    }));
     tasks
 }
 

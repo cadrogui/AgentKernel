@@ -88,6 +88,7 @@ version = "0.0.0"
 dependencies = [
  "ak-api",
  "ak-domain",
+ "ak-hooks",
  "ak-ledger",
  "ak-store",
  "ak-telemetry",
@@ -157,6 +158,30 @@ version = "0.0.0"
 [[package]]
 name = "ak-gateway"
 version = "0.0.0"
+
+[[package]]
+name = "ak-hooks"
+version = "0.0.0"
+dependencies = [
+ "ak-domain",
+ "ak-store",
+ "ak-telemetry",
+ "axum",
+ "chrono",
+ "hex",
+ "hmac",
+ "ipnet",
+ "reqwest",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
 
 [[package]]
 name = "ak-ingress"
@@ -250,6 +275,7 @@ name = "ak-server"
 version = "0.0.0"
 dependencies = [
  "ak-api",
+ "ak-hooks",
  "ak-ingress",
  "ak-rules",
  "ak-store",

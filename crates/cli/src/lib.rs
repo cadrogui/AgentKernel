@@ -7,7 +7,8 @@
 //!   auth, scopes, tenant y auditoría que cualquier otro cliente;
 //! - la administración de keys (`key create|revoke`) va directo a la base con el rol
 //!   administrativo (`AK_ADMIN_DATABASE_URL`): es lo que da origen a las keys, así que no puede
-//!   depender de una;
+//!   depender de una; el alta y la baja de hooks salientes (`hooks add|disable`, ADR-0032) también:
+//!   registrar un destino es poder humano (L-077). La DLQ (`hooks dlq`) se lee por la API;
 //! - `policy check` será local y sin red (E6-S2).
 //!
 //! Los subcomandos cuyas historias no están en main (`budget`, `breaker reset`, `pause`,
@@ -17,8 +18,8 @@ use std::fmt::Write as _;
 
 use ak_api::Scope;
 use ak_api::dto::{
-    ApprovalDecision, CreateIssue, Event, EventPage, Issue, IssuePage, IssueStateDto, LedgerPage,
-    Run, RunPage, Stats, StatsPeriodDto,
+    ApprovalDecision, CreateIssue, DeadLetter, DeadLetterPage, Event, EventPage, Issue, IssuePage,
+    IssueStateDto, LedgerPage, Run, RunPage, Stats, StatsPeriodDto,
 };
 use ak_api::error::ErrorBody;
 use ak_api::objectives::{
@@ -26,7 +27,7 @@ use ak_api::objectives::{
     ObjectivePage, ObjectiveStatusDto,
 };
 use ak_domain::TenantId;
-use ak_store::{PgPool, StoreError, api_keys};
+use ak_store::{PgPool, StoreError, api_keys, hooks};
 use ak_telemetry::Secret;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -80,6 +81,8 @@ pub enum CliError {
     Random(String),
     #[error("no hay una key vigente con prefijo {0}")]
     KeyNotFound(String),
+    #[error("no hay una suscripción habilitada con nombre {0}")]
+    HookNotFound(String),
 }
 
 impl CliError {
@@ -87,7 +90,7 @@ impl CliError {
         match self {
             Self::Usage(_) | Self::Config(_) => EXIT_USAGE,
             Self::Pending { .. } => EXIT_PENDING,
-            Self::KeyNotFound(_) => EXIT_NOT_FOUND,
+            Self::KeyNotFound(_) | Self::HookNotFound(_) => EXIT_NOT_FOUND,
             Self::Api { status, .. } => match status {
                 400 | 422 => EXIT_USAGE,
                 401 => EXIT_UNAUTHENTICATED,
@@ -130,7 +133,10 @@ pub const USAGE: &str = "uso: akctl <subcomando> [--json]
   policy check --tool <t> --input <json>   pendiente de E6-S2
   key create --owner <humano> --scopes <read,operate,approve> [--label <texto>]
   key revoke <prefijo> --by <humano>
-API: AK_API_URL (por defecto http://127.0.0.1:8080) y AK_API_KEY. Keys: AK_ADMIN_DATABASE_URL.
+  hooks add --name <n> --url <https://...> --kinds <issue.*,run.finished,...> --by <humano>
+  hooks disable <nombre> --by <humano>
+  hooks dlq [--limit <n>]                  entregas de hooks salientes que agotaron los intentos
+API: AK_API_URL (por defecto http://127.0.0.1:8080) y AK_API_KEY. Keys y hooks add|disable: AK_ADMIN_DATABASE_URL.
 Salida: 0 ok, 1 falla, 2 uso, 3 sin auth, 4 sin scope, 5 no existe, 6 conflicto, 7 pendiente.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +158,16 @@ pub struct KeyRequest {
     pub owner: String,
     pub scopes: Vec<Scope>,
     pub label: String,
+}
+
+/// Alta de un hook saliente (rol administrativo, ADR-0032).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookRequest {
+    pub name: String,
+    pub url: String,
+    pub kinds: Vec<String>,
+    /// Humano que la registra (queda en `hook_subscription.created`).
+    pub by: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -189,6 +205,14 @@ pub enum Command {
         prefix: String,
         by: String,
     },
+    AddHook(HookRequest),
+    DisableHook {
+        name: String,
+        by: String,
+    },
+    HooksDlq {
+        limit: u32,
+    },
     Objectives {
         status: Option<ObjectiveStatusDto>,
         limit: u32,
@@ -206,7 +230,10 @@ impl Command {
     /// Transporte que necesita el comando (decide qué variables de entorno se leen).
     pub fn transport(&self) -> Transport {
         match self {
-            Self::CreateKey(_) | Self::RevokeKey { .. } => Transport::AdminDatabase,
+            Self::CreateKey(_)
+            | Self::RevokeKey { .. }
+            | Self::AddHook(_)
+            | Self::DisableHook { .. } => Transport::AdminDatabase,
             Self::Pending { .. } => Transport::None,
             Self::Status
             | Self::Issues { .. }
@@ -217,6 +244,7 @@ impl Command {
             | Self::Stats(_)
             | Self::EventsReplay { .. }
             | Self::Decide { .. }
+            | Self::HooksDlq { .. }
             | Self::Objectives { .. }
             | Self::ObjectiveShow(_)
             | Self::CreateObjective(_)
@@ -428,6 +456,20 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, CliError> {
             },
             _ => return Err(usage("uso: akctl key revoke <prefijo> --by <humano>")),
         },
+        (Some("hooks"), Some("add")) => Command::AddHook(parse_hook_add(&args[2..])?),
+        (Some("hooks"), Some("disable")) => match &args[2..] {
+            [name, flag, by] if flag == "--by" && !by.trim().is_empty() => Command::DisableHook {
+                name: name.clone(),
+                by: by.clone(),
+            },
+            _ => return Err(usage("uso: akctl hooks disable <nombre> --by <humano>")),
+        },
+        (Some("hooks"), Some("dlq")) => {
+            let f = flags(&args[2..], &["--limit"])?;
+            Command::HooksDlq {
+                limit: parse_limit(one(&f, "--limit"))?.unwrap_or(DEFAULT_LIST_LIMIT),
+            }
+        }
         _ => return Err(usage("subcomando desconocido")),
     };
     Ok(Invocation { command, json })
@@ -592,6 +634,42 @@ fn parse_objective_create(rest: &[String]) -> Result<CreateObjective, CliError> 
         stall_after_runs: number("--stall-after-runs")?,
         stall_after_days: number("--stall-after-days")?,
         key_results,
+    })
+}
+
+fn parse_hook_add(rest: &[String]) -> Result<HookRequest, CliError> {
+    let f = flags(rest, &["--name", "--url", "--kinds", "--by"])?;
+    let required = |name: &str| {
+        one(&f, name)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| usage(&format!("falta {name}")))
+    };
+    let name = required("--name")?;
+    if !ak_hooks::config::valid_name(&name) {
+        return Err(usage(
+            "--name: minúsculas, dígitos y guiones, empezando con letra (≤ 63)",
+        ));
+    }
+    let kinds: Vec<String> = required("--kinds")?
+        .split(',')
+        .map(|k| k.trim().to_owned())
+        .filter(|k| !k.is_empty())
+        .collect();
+    if kinds.is_empty()
+        || !kinds
+            .iter()
+            .all(|k| ak_hooks::config::valid_kind_pattern(k))
+    {
+        return Err(usage(
+            "--kinds acepta kinds exactos o `familia.*` de issue, run, approval y objective",
+        ));
+    }
+    Ok(HookRequest {
+        name,
+        url: required("--url")?,
+        kinds,
+        by: required("--by")?,
     })
 }
 
@@ -1072,6 +1150,27 @@ pub async fn run_api(api: &ApiClient, command: &Command, json: bool) -> Result<S
                 .await?;
             Ok(format!("aprobación {id}: {action} registrado\n"))
         }
+        Command::HooksDlq { limit } => {
+            let items = collect_pages(
+                api,
+                "/v1/hooks/dead-letters",
+                Vec::new(),
+                *limit,
+                |p: DeadLetterPage| (p.items, p.next_cursor),
+            )
+            .await?;
+            if json {
+                return to_json(&items);
+            }
+            let mut out = String::new();
+            if items.is_empty() {
+                let _ = writeln!(out, "(DLQ vacía)");
+            }
+            for d in &items {
+                dead_letter_line(&mut out, d);
+            }
+            Ok(out)
+        }
         Command::Objectives { status, limit } => {
             let query = status
                 .map(|s| vec![("status", label(&s))])
@@ -1139,9 +1238,79 @@ pub async fn run_api(api: &ApiClient, command: &Command, json: bool) -> Result<S
             }
         }
         Command::Pending { command, story } => Err(CliError::Pending { command, story }),
-        Command::CreateKey(_) | Command::RevokeKey { .. } => Err(CliError::Usage(
-            "la administración de keys va por la base, no por la API".to_owned(),
+        Command::CreateKey(_)
+        | Command::RevokeKey { .. }
+        | Command::AddHook(_)
+        | Command::DisableHook { .. } => Err(CliError::Usage(
+            "la administración de keys y hooks va por la base, no por la API".to_owned(),
         )),
+    }
+}
+
+fn dead_letter_line(out: &mut String, d: &DeadLetter) {
+    let status = d
+        .last_status
+        .map_or_else(|| "---".to_owned(), |s| s.to_string());
+    let _ = writeln!(
+        out,
+        "{}  {:<16} {:<22} seq={:<6} intentos={:<3} {status} {}  evento {}",
+        d.dead_at.to_rfc3339(),
+        d.subscription,
+        d.kind,
+        d.seq,
+        d.attempts,
+        d.last_error.as_deref().unwrap_or(""),
+        d.event_id,
+    );
+}
+
+/// Suscripción creada.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CreatedHook {
+    pub id: Uuid,
+    pub name: String,
+    /// Variable donde `ak-server` espera el secreto de firma.
+    pub secret_var: String,
+}
+
+/// Registra el hook con el rol administrativo. Antes valida la URL como lo hará el despachador:
+/// `https` (o `http` con `AK_HOOKS_ALLOW_HTTP=true`) y, si el host es una IP literal, la guarda
+/// SSRF con la allowlist de `AK_HOOKS_ALLOW_CIDRS`. Los nombres de host se verifican en cada
+/// entrega.
+pub async fn add_hook(
+    admin: &PgPool,
+    tenant: TenantId,
+    request: &HookRequest,
+    allow_http: bool,
+    allow_cidrs: &[ak_hooks::config::IpNet],
+) -> Result<CreatedHook, CliError> {
+    ak_hooks::guard::check_destination(&request.url, allow_http, allow_cidrs)
+        .map_err(|err| CliError::Usage(format!("--url: {err}")))?;
+    let mut conn = admin.acquire().await?;
+    let id = hooks::create_subscription(
+        &mut conn,
+        &hooks::NewSubscription {
+            tenant_id: tenant,
+            name: request.name.clone(),
+            url: request.url.clone(),
+            kinds: request.kinds.clone(),
+            created_by: request.by.clone(),
+        },
+    )
+    .await?;
+    Ok(CreatedHook {
+        id,
+        name: request.name.clone(),
+        secret_var: ak_hooks::config::secret_var(&request.name),
+    })
+}
+
+pub async fn disable_hook(admin: &PgPool, name: &str, by: &str) -> Result<(), CliError> {
+    let mut conn = admin.acquire().await?;
+    if hooks::disable_subscription(&mut conn, name, by).await? {
+        Ok(())
+    } else {
+        Err(CliError::HookNotFound(name.to_owned()))
     }
 }
 
@@ -1343,6 +1512,36 @@ mod tests {
     }
 
     #[test]
+    fn parses_hooks_commands() {
+        assert_eq!(
+            parse(&[
+                "hooks",
+                "add",
+                "--name",
+                "crm",
+                "--url",
+                "https://x.example.com/h",
+                "--kinds",
+                "issue.*, run.finished",
+                "--by",
+                "ana",
+            ])
+            .unwrap(),
+            Command::AddHook(HookRequest {
+                name: "crm".to_owned(),
+                url: "https://x.example.com/h".to_owned(),
+                kinds: vec!["issue.*".to_owned(), "run.finished".to_owned()],
+                by: "ana".to_owned(),
+            })
+        );
+        let disable = parse(&["hooks", "disable", "crm", "--by", "ana"]).unwrap();
+        assert_eq!(disable.transport(), Transport::AdminDatabase);
+        let dlq = parse(&["hooks", "dlq", "--limit", "5"]).unwrap();
+        assert_eq!(dlq, Command::HooksDlq { limit: 5 });
+        assert_eq!(dlq.transport(), Transport::Api);
+    }
+
+    #[test]
     fn parses_objective_commands() {
         let id = "6f1a0000-0000-7000-8000-000000000000";
         let uuid: Uuid = id.parse().unwrap();
@@ -1505,6 +1704,43 @@ mod tests {
             &["key", "create", "--owner", "ana"],
             &["key", "create", "--owner", "ana", "--scopes", "root"],
             &["key", "revoke", "abc"],
+            &[
+                "hooks",
+                "add",
+                "--name",
+                "crm",
+                "--url",
+                "https://x.example.com/",
+                "--by",
+                "a",
+            ],
+            &[
+                "hooks",
+                "add",
+                "--name",
+                "CRM",
+                "--url",
+                "https://x/",
+                "--kinds",
+                "issue.*",
+                "--by",
+                "a",
+            ],
+            &[
+                "hooks",
+                "add",
+                "--name",
+                "crm",
+                "--url",
+                "https://x/",
+                "--kinds",
+                "api_key.*",
+                "--by",
+                "a",
+            ],
+            &["hooks", "disable", "crm"],
+            &["hooks", "dlq", "--limit", "0"],
+            &["hooks"],
             &["nada"],
             &[],
         ] {

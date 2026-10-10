@@ -717,3 +717,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: el breaker y toda métrica de "falla del agente" leen la clase fina (`driver_outcome` / `FailureKind`), nunca el `JobOutcome` agregado. Al agregar o reclasificar una `FailureKind`, revisar con grep a todos sus consumidores (reintentos, breaker, avisos, evals) y dejar un test por consumidor.
 - Trigger: tocar `FailureKind`, `job_outcome_for`, `RunTrace::failed` o cualquier contador de fallas consecutivas.
 - Aplicaciones: 1
+
+### L-200 · La guarda del worktree rechaza `cd … && git`, `awk` con programa y `bash … > archivo` · 2026-10-07 · estado: ACTIVA
+- Síntoma: en E12-S4 el primer comando (`cd <worktree> && git log …`) fue rechazado por la guarda del worktree aislado, igual que un `awk` con programa para extraer entradas de `LEARNINGS.md` y un `bash env.sh just test > log; grep …` encadenado.
+- Causa raíz: se escribió el comando de reflejo en vez de aplicar la convención ya promovida (CLAUDE.md, "Agente en un worktree aislado"); la guarda no puede probar que `awk`, `bash` con redirección en una cadena o `cd` + git no ejecuten git fuera del worktree.
+- Regla: en un worktree aislado, git siempre como `git -C "<ruta literal>" <subcomando>` solo; para leer secciones de un archivo, `grep -n` + `sed -n a,bp` en comandos simples; un `bash <script> > log` va solo en su llamada y el análisis del log en otra.
+- Trigger: el primer comando de una sesión en `.claude/worktrees/…`, o cualquier línea con `&&`, `;`, `awk '{…}'` o redirecciones alrededor de `bash`.
+- Aplicaciones: 1
+
+### L-201 · Un hook saliente filtra la URL en el error de `reqwest` · 2026-10-07 · estado: ACTIVA
+- Síntoma: (prevenido en diseño, E12-S4) el `Display` de `reqwest::Error` incluye la URL del pedido, y muchos webhooks llevan el token en el path (`/services/<token>`); loguear o guardar `err.to_string()` en `last_error` lo filtraba a logs, a la DLQ y a `akctl hooks dlq`.
+- Causa raíz: se tiende a tratar la URL de destino como dato público; en webhooks es una credencial.
+- Regla: todo error de `reqwest` que se registre pasa por `err.without_url()` y la URL de un destino externo nunca va a logs, eventos ni respuestas de la API; un test captura los logs y la columna de error con una URL que lleva un token y afirma que no aparece (`crates/hooks/tests/logs.rs`).
+- Trigger: código que hace HTTP saliente a una URL configurada por alguien (hooks, integraciones, notificaciones).
+- Aplicaciones: 1
