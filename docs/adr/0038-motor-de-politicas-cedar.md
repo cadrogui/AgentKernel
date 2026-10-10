@@ -33,6 +33,7 @@ E6-S1 clasifica cada acción en R0–R3 (ADR-0022, `ak-policy`). Falta decidir, 
 - D3: el entorno se normaliza (trim y minúsculas) contra `dev`, `staging` y `prod`; uno desconocido se trata como `prod`.
 - D4: el nombre de la tool se normaliza sin distinguir mayúsculas (`bash` → `Bash`).
 - D6: un `risk.toml` corrupto da `risk.toml no es válido (...)` en una sola línea.
+- Re-QA: antes de clasificar, la ruta se resuelve con `realpath` (del archivo o de su directorio padre). Si existe pero no se puede resolver, por ejemplo un symlink roto, se trata como fuera del cwd. `/proc/*/{environ,cmdline,mem}`, `.npmrc`, `.pypirc`, `.netrc` y `.docker/` son secretos (R3). Escribir en `.git/config` es R3. Los patrones `BEGIN RSA|OPENSSH|EC` y `ghp_` en un `Grep` fuera del cwd son R3. El PDP ahora lee metadatos del filesystem además del directorio de políticas.
 - **Deuda (D5)**: las tools MCP y cualquier tool que no esté en la lista son R2 `unknown` sin importar lo que hagan. Falta una lista de tools MCP destructivas, en `policies/`, que las suba a R3.
 
 ## Pendiente de revisión humana

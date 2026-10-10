@@ -7,7 +7,7 @@
 //! viene con `unknown = true`. Lo que ninguna regla reconoce es R2, nunca R0.
 //!
 //! PDP (E6-S2, ADR-0038, módulo `pdp`): `policies/*.cedar` validadas contra el schema; decide
-//! `allow` / `deny` / `approval_required`. Su única IO es leer el directorio de políticas.
+//! `allow` / `deny` / `approval_required`. Su IO: leer el directorio de políticas y resolver rutas con `realpath` (`tools`).
 
 mod pdp;
 mod rules;

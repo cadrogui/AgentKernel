@@ -247,3 +247,37 @@ fn corrupt_risk_toml_gives_a_clear_error() {
         other => panic!("debía fallar: {other:?}"),
     }
 }
+
+/// Re-QA R1: la ruta se clasifica por su `realpath`. Los symlinks se crean en un tempdir.
+#[test]
+fn symlinks_are_classified_by_their_real_path() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let hooks = repo.join(".git").join("hooks");
+    let ssh = tmp.path().join("home").join(".ssh");
+    let other = tmp.path().join("other");
+    for dir in [&hooks, &ssh, &other] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    symlink(&hooks, repo.join("hooklink")).unwrap();
+    symlink(&ssh, repo.join("sshlink")).unwrap();
+    symlink(&other, repo.join("outlink")).unwrap();
+    symlink(tmp.path().join("nada"), repo.join("dangling")).unwrap();
+    std::fs::write(repo.join("ok.txt"), "x").unwrap();
+    let engine = engine();
+    let cwd = repo.to_str().unwrap();
+    let class = |tool: &str, path: &str| {
+        engine
+            .classify_tool(tool, &serde_json::json!({"file_path": path}), Some(cwd))
+            .unwrap()
+            .class
+    };
+    assert_eq!(class("Write", "hooklink/pre-commit"), RiskClass::R3);
+    assert_eq!(class("Write", "sshlink/authorized_keys"), RiskClass::R3);
+    assert_eq!(class("Read", "sshlink/config"), RiskClass::R3);
+    assert_eq!(class("Write", "outlink/x.txt"), RiskClass::R2);
+    assert_eq!(class("Write", "dangling"), RiskClass::R2);
+    assert_eq!(class("Write", "ok.txt"), RiskClass::R1);
+    assert_eq!(class("Write", "nuevo/archivo.txt"), RiskClass::R1);
+}

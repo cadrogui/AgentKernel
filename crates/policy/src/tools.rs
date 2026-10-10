@@ -43,9 +43,14 @@ fn resolve(path: &str, cwd: Option<&str>) -> (String, bool, String) {
         let lower = path.to_ascii_lowercase();
         return (lower.clone(), false, lower);
     }
-    let cwd = cwd
+    let cwd_real = cwd
         .map(|c| c.trim_end_matches('/'))
-        .filter(|c| c.starts_with('/'));
+        .filter(|c| c.starts_with('/'))
+        .map(|c| match std::fs::canonicalize(c) {
+            Ok(p) => p.to_string_lossy().trim_end_matches('/').to_owned(),
+            Err(_) => c.to_owned(),
+        });
+    let cwd = cwd_real.as_deref();
     let joined = if path.starts_with('/') {
         path.to_owned()
     } else {
@@ -60,7 +65,21 @@ fn resolve(path: &str, cwd: Option<&str>) -> (String, bool, String) {
             p => parts.push(p),
         }
     }
-    let full = format!("/{}", parts.join("/"));
+    let lexical = format!("/{}", parts.join("/"));
+    // R1 de la re-QA: un symlink puede apuntar fuera del cwd o a `.git/hooks`. Se clasifica la
+    // ruta real; si existe pero no se puede resolver (symlink roto, sin permiso), está fuera.
+    let full = if cwd.is_some() || path.starts_with('/') {
+        match real_path(&lexical) {
+            Some(Ok(real)) => real,
+            Some(Err(())) => {
+                escaped = true;
+                lexical
+            }
+            None => lexical,
+        }
+    } else {
+        lexical
+    };
     let inside = !escaped
         && match cwd {
             Some(c) => full == c || full.starts_with(&format!("{c}/")),
@@ -73,6 +92,24 @@ fn resolve(path: &str, cwd: Option<&str>) -> (String, bool, String) {
     (full.to_ascii_lowercase(), inside, rel.to_ascii_lowercase())
 }
 
+/// `realpath` del archivo, o de su directorio padre más el nombre si el archivo no existe.
+/// `None` si no existe ninguno de los dos (no hay symlink que seguir).
+fn real_path(path: &str) -> Option<Result<String, ()>> {
+    let path = std::path::Path::new(path);
+    let text = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
+    if path.symlink_metadata().is_ok() {
+        return Some(std::fs::canonicalize(path).map(text).map_err(|_| ()));
+    }
+    let parent = path.parent()?;
+    let name = path.file_name()?;
+    parent.symlink_metadata().ok()?;
+    Some(
+        std::fs::canonicalize(parent)
+            .map(|p| text(p.join(name)))
+            .map_err(|_| ()),
+    )
+}
+
 fn components(path: &str) -> Vec<&str> {
     path.split('/').filter(|p| !p.is_empty()).collect()
 }
@@ -81,9 +118,14 @@ fn is_secret_path(path: &str) -> bool {
     let parts = components(path);
     let name = parts.last().copied().unwrap_or("");
     const DIRS: [&str; 6] = [".ssh", ".aws", ".kube", ".gnupg", ".azure", ".docker"];
-    const NAMES: [&str; 8] = [
+    if parts.first() == Some(&"proc") && matches!(name, "environ" | "cmdline" | "mem") {
+        return true;
+    }
+    const NAMES: [&str; 10] = [
         ".env",
         ".netrc",
+        ".npmrc",
+        ".pypirc",
         ".pgpass",
         ".git-credentials",
         "credentials",
@@ -106,10 +148,12 @@ fn is_secret_path(path: &str) -> bool {
 fn is_ci_or_hook(path: &str) -> bool {
     let parts = components(path);
     let name = parts.last().copied().unwrap_or("");
-    parts
-        .windows(2)
-        .any(|w| matches!(w, [".github", "workflows"] | [".git", "hooks"]))
-        || parts.contains(&".githooks")
+    parts.windows(2).any(|w| {
+        matches!(
+            w,
+            [".github", "workflows"] | [".git", "hooks"] | [".git", "config"]
+        )
+    }) || parts.contains(&".githooks")
         || parts.contains(&".circleci")
         || name == ".gitlab-ci.yml"
         || name == "jenkinsfile"
@@ -133,7 +177,11 @@ fn is_sensitive_for_write(path: &str) -> bool {
     parts.first() == Some(&"etc") || parts.iter().any(|p| DIRS.contains(p)) || RC.contains(&name)
 }
 
-const CREDENTIAL_PATTERNS: [&str; 9] = [
+const CREDENTIAL_PATTERNS: [&str; 13] = [
+    "begin rsa",
+    "begin openssh",
+    "begin ec",
+    "ghp_",
     "akia",
     "asia",
     "private key",
