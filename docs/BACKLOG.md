@@ -331,6 +331,17 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 
 ### E4 · Driver A: Claude Code headless
 
+### E3-S6 · Seccomp del sandbox
+- Fase 1 / Sprint 3 · 3 puntos · Depende de: E3-S1, E3-S3
+- Docker, `infra/sandbox/`
+- Patrón: Defense in depth
+- Objetivo: que un proceso del agente no pueda robar el descriptor del stream de la CLI.
+- Alcance: perfil seccomp propio para los contenedores de corrida que niegue `ptrace`, `process_vm_readv/writev` y `pidfd_getfd` (residual de D3 en ADR-0029; Docker Desktop no trae Yama).
+- Criterios de aceptación:
+  - Dado un proceso del agente que intenta `ptrace` o `pidfd_getfd` sobre la CLI, cuando se ejecuta en el sandbox, entonces la llamada falla con EPERM y el stream no recibe nada inyectado.
+  - Dado el perfil, cuando corre `just test-sandbox`, entonces la CLI y RTK siguen funcionando.
+- Fuera de alcance: AppArmor/SELinux.
+
 ### E4-S1 · Puerto de ejecución, Bridge y fábrica de perfiles
 - Fase 1 / Sprint 2 · 5 puntos · Depende de: E0-S3
 - Rust, `crates/drivers`
