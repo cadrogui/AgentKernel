@@ -300,6 +300,7 @@ impl Api {
             roles: Arc::from(Vec::new()),
             // El adaptador no define objetivos (E8-S3): sin conexión de operador.
             operator: None,
+            traces: None,
         })
         .layer(axum::middleware::from_fn(
             move |request: Request, next: Next| {

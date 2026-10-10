@@ -15,6 +15,9 @@ pub struct EntryDraft {
     pub provider: String,
     pub model: String,
     pub usage: Usage,
+    /// Bytes de salida de bash que RTK ahorró en la corrida (E3-S3). Solo en el primer
+    /// asiento de la corrida; `None` en el resto o si el sandbox no lo informó.
+    pub rtk_bytes_saved: Option<u64>,
 }
 
 /// Asiento valorizado con una versión concreta de la tabla (Value Object). Solo se construye
@@ -104,5 +107,6 @@ pub struct LedgerEntry {
     pub cost_micros: Option<u64>,
     pub unpriced: bool,
     pub price_version: String,
+    pub rtk_bytes_saved: Option<u64>,
     pub recorded_at: DateTime<Utc>,
 }

@@ -400,3 +400,15 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 - **Mergeada** E2-S4 (prioridad y bulkheads) + reconciliador del router, tras 2 rondas de QA. Main: 479 tests y las 5 recetas en verde.
 - **Medición pedida por el usuario:** 60 % → 61 % (coder: merge de main + 3 defectos) → 62 % (re-QA corta + merge). La historia completa costó ~2 puntos del límite semanal, en ~30 min.
 - **Deuda baja:** el filtro de kinds reservados distingue mayúsculas; D6 (`issue_events` con severidad alta insertada por la app) a anotar en ADR-0031.
+
+### 2026-10-10 (uso 63 %)
+- Mergeado el fix del test intermitente de Slack (carrera en el test; el adaptador estaba bien).
+- Lanzado E6-S2 (políticas Cedar; ADR-0033, L-210+, migraciones 2026100810xxxx). En curso: E3-S5/E3-S3 (D1/D3). Al llegar al 70 % no se abren historias nuevas.
+
+### 2026-10-10 (E3-S5/E3-S3 mergeadas)
+- **Mergeadas** E3-S5 (trazas) y E3-S3 (RTK en el sandbox, sin la parte de Terraform). D1 y D2 cerrados (el asiento no depende de RTK). D3 cerrado para `/proc/1/fd/1`: un relay como root baja a `agent` y la CLI escribe por socketpairs. El residual `ptrace`/`pidfd_getfd` pasa a la historia nueva **E3-S6 · Seccomp del sandbox** (BACKLOG), que QA no pudo probar activamente.
+- Deuda baja: un proceso de `agent` que sobreviva al `kill -1` del relay deja la corrida esperando el timeout; el tag de la imagen de test choca entre clones llamados igual.
+
+### 2026-10-10 (E3-S6 mergeada)
+- **Mergeada** E3-S6: perfil seccomp aplicado a corridas y sondas, segundo barrido de `kill` en el relay y tag de la imagen de test por ruta. Falta el test negativo (un filtro de seguridad cortó al agente que lo escribía). Queda como H11 en revision-humana. Main en verde.
+- **E6-S2 (Cedar):** en QA.

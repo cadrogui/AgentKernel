@@ -72,6 +72,13 @@ struct Api {
 
 impl Api {
     async fn new(pool: &PgPool) -> Self {
+        Self::with_traces(pool, None).await
+    }
+
+    async fn with_traces(
+        pool: &PgPool,
+        traces: Option<Arc<dyn ak_store::objects::ObjectStore>>,
+    ) -> Self {
         let app = app_pool(pool).await;
         let roles_dir = tempfile::tempdir().unwrap();
         std::fs::write(roles_dir.path().join("dev.toml"), ROLE).unwrap();
@@ -81,6 +88,7 @@ impl Api {
         let router = ak_api::router(ApiState {
             pool: app.clone(),
             roles: Arc::from(roles),
+            traces,
             operator: Some(pool.clone()),
         });
         Self {
@@ -241,6 +249,7 @@ async fn leased_with_run(
                 output_tokens: 50,
                 provider_cost_micros: None,
             },
+            rtk_bytes_saved: Some(4096),
         },
     );
     let stored = LedgerRepository::new(pool.clone())
@@ -1254,6 +1263,30 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
         ),
         (
             Method::GET,
+            "/v1/runs/{id}/trace",
+            format!("/v1/runs/{missing}/trace"),
+            Some(&read),
+            None,
+            404,
+        ),
+        (
+            Method::GET,
+            "/v1/runs/{id}/trace",
+            format!("/v1/runs/{run_id}/trace"),
+            None,
+            None,
+            401,
+        ),
+        (
+            Method::GET,
+            "/v1/runs/{id}/trace",
+            "/v1/runs/no-uuid/trace".into(),
+            Some(&read),
+            None,
+            400,
+        ),
+        (
+            Method::GET,
             "/v1/ledger",
             "/v1/ledger".into(),
             Some(&read),
@@ -1693,6 +1726,80 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
     }
 }
 
+/// E3-S5: la traza de una corrida se pide por la API, completa y redactada, en menos de 2 s;
+/// sin traza es 404, vencida por retención 410 y sin object store 501 (todo según OpenAPI).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn run_trace_is_served_whole_and_fast_and_expired_is_410(pool: PgPool) {
+    use ak_store::objects::{FsObjectStore, ObjectStore};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsObjectStore::open(dir.path()).unwrap());
+    let api = Api::with_traces(&pool, Some(store.clone())).await;
+    let no_store = Api::new(&pool).await;
+    let read = api.key(api.tenant, "ana", &[Scope::Read]).await;
+    let (_, run_id, _) = leased_with_run(&pool, api.tenant, "con traza").await;
+    let run = ak_domain::RunId::from_uuid(run_id);
+    let uri = format!("/v1/runs/{run_id}/trace");
+
+    // Corrida sin traza capturada.
+    let (status, body) = api.call(Method::GET, &uri, Some(&read), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // Traza de ~20 MB (como la deja el worker): 20 000 líneas de 1 KiB.
+    let line = format!(r#"{{"type":"user","x":"{}"}}"#, "y".repeat(1000));
+    let mut trace = String::new();
+    for _ in 0..20_000 {
+        trace.push_str(&line);
+        trace.push('\n');
+    }
+    let key = ak_store::traces::key(api.tenant, run, db_now(&pool).await);
+    store.put(&key, trace.as_bytes()).unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    ak_store::traces::set_ref(&mut conn, run, &key)
+        .await
+        .unwrap();
+    drop(conn);
+
+    let request = Request::builder()
+        .uri(&uri)
+        .header("authorization", format!("Bearer {read}"))
+        .body(Body::empty())
+        .unwrap();
+    let started = std::time::Instant::now();
+    let response = api.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "application/x-ndjson");
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(bytes.len(), trace.len());
+    assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+
+    // Otro tenant no la ve.
+    let other = api
+        .key(TenantId::from_uuid(Uuid::now_v7()), "eva", &[Scope::Read])
+        .await;
+    let (status, _) = api.call(Method::GET, &uri, Some(&other), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Server sin AK_TRACES_DIR.
+    let (status, body) = no_store.call(Method::GET, &uri, Some(&read), None).await;
+    assert_eq!(status.as_u16(), 501, "{body}");
+
+    // La retención la borró: la referencia queda y la respuesta es 410.
+    store.delete(&key).unwrap();
+    let (status, body) = api.call(Method::GET, &uri, Some(&read), None).await;
+    assert_eq!(status, StatusCode::GONE, "{body}");
+    assert_eq!(body["error"], "gone");
+
+    let spec: Value = serde_json::from_str(&ak_api::openapi_json()).unwrap();
+    let op = &spec["paths"]["/v1/runs/{id}/trace"]["get"]["responses"];
+    for code in ["200", "404", "410", "501"] {
+        assert!(op[code].is_object(), "{code} sin documentar");
+    }
+    assert!(op["200"]["content"]["application/x-ndjson"].is_object());
+}
+
 /// La allowlist de canales la administra el rol administrativo (ADR-0024, ADR-0027).
 async fn allow_channels(api: &Api, tenant: TenantId, conversations: &[&str]) {
     let mut conn = api.admin.acquire().await.unwrap();
@@ -1936,6 +2043,7 @@ async fn objectives_are_human_defined_and_linked_from_issues(pool: PgPool) {
         pool: api.app.clone(),
         roles: Arc::from(Vec::new()),
         operator: None,
+        traces: None,
     });
     let request = Request::post("/v1/objectives")
         .header("authorization", format!("Bearer {operate}"))

@@ -99,6 +99,9 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         sandbox: SandboxMode::Host,
         docker_bin: "docker".into(),
         docker_env: SandboxEnv::new(),
+        traces_dir: workspaces.path().join(".traces"),
+        trace_retention: Duration::from_secs(30 * 24 * 3600),
+        trace_limits: ak_drivers::TraceLimits::default(),
         aging_per_minute: ak_scheduler::DEFAULT_AGING_PER_MINUTE,
         bulkheads: ak_scheduler::Bulkheads::default(),
     };

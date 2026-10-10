@@ -8,7 +8,11 @@ use serde_json::Value;
 
 use crate::env::SandboxEnv;
 use crate::port::{FailureKind, RunOutcome};
-use crate::usage::{RunUsage, TokenCounts, TurnUsage};
+use crate::usage::{RtkGain, RunUsage, TokenCounts, TurnUsage};
+
+/// Línea que el sandbox agrega a stdout al terminar la CLI con `rtk gain --format json`
+/// (E3-S3, ADR-0029). No es de la CLI: la escribe el epílogo del contenedor.
+pub(crate) const RTK_GAIN_TYPE: &str = "ak_rtk_gain";
 
 /// Modelo de los mensajes que la CLI fabrica para mostrar un error de API (sin llamada real).
 const SYNTHETIC_MODEL: &str = "<synthetic>";
@@ -151,6 +155,7 @@ pub(crate) struct StreamParser {
     limit: Option<LimitSignal>,
     api_error: Option<ApiErrorSignal>,
     corrupt: Option<(usize, String)>,
+    rtk: Option<RtkGain>,
     /// Turno del loop principal que todavía puede recibir eventos (índice en `turns`).
     open_turn: Option<usize>,
     /// Entorno con el que se redacta la línea corrupta antes de recortarla: recortar
@@ -197,6 +202,10 @@ impl StreamParser {
             Some("result") => self.on_result(value),
             Some("rate_limit_event") => self.on_rate_limit(value),
             Some("system") => self.on_system(value),
+            Some(RTK_GAIN_TYPE) => {
+                self.on_rtk_gain(&value);
+                true
+            }
             // user (tool_result), stream_event y tipos nuevos no aportan uso.
             Some(_) => true,
             None => false,
@@ -222,6 +231,31 @@ impl StreamParser {
                 .take(EXCERPT_LEN)
                 .collect();
             self.corrupt = Some((line_no, excerpt));
+        }
+    }
+
+    /// `raw` es la salida de `rtk gain --format json` como texto. Si no se entiende se ignora:
+    /// es una métrica, no puede volver corrupta la corrida. Gana la última línea.
+    fn on_rtk_gain(&mut self, value: &Value) {
+        let summary = value
+            .get("raw")
+            .and_then(Value::as_str)
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|v| v.get("summary").cloned());
+        let Some(summary) = summary else { return };
+        let field = |name: &str| summary.get(name).and_then(Value::as_u64);
+        if let (Some(commands), Some(input), Some(output), Some(saved)) = (
+            field("total_commands"),
+            field("total_input"),
+            field("total_output"),
+            field("total_saved"),
+        ) {
+            self.rtk = Some(RtkGain {
+                commands,
+                input_tokens: input,
+                output_tokens: output,
+                saved_tokens: saved,
+            });
         }
     }
 
@@ -335,6 +369,7 @@ impl StreamParser {
                 turns: self.turns,
                 reported_main_loop,
                 reported_by_model,
+                rtk: self.rtk,
             },
         }
     }
@@ -487,6 +522,32 @@ mod tests {
         let drafts = crate::usage::ledger_drafts(&ctx, &parsed.usage);
         assert_eq!(drafts.len(), 1);
         assert_eq!(drafts[0].usage.output_tokens, 500);
+    }
+
+    #[test]
+    fn rtk_gain_line_is_read_and_a_broken_one_is_not_corruption() {
+        let ok = r#"{"type":"ak_rtk_gain","raw":"{\"summary\":{\"total_commands\":2,\"total_input\":4092,\"total_output\":1519,\"total_saved\":2573,\"avg_savings_pct\":62.8}}","history":"rtk git status"}"#;
+        let broken = r#"{"type":"ak_rtk_gain","raw":"no es json"}"#;
+        let success = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1}"#;
+        let parsed = parse(&[success, ok, broken]);
+        assert_eq!(parsed.outcome, RunOutcome::Completed);
+        assert_eq!(
+            parsed.usage.rtk,
+            Some(RtkGain {
+                commands: 2,
+                input_tokens: 4092,
+                output_tokens: 1519,
+                saved_tokens: 2573,
+            })
+        );
+        assert_eq!(parse(&[success, broken]).usage.rtk, None);
+        // QA D1: valores absurdos no rompen nada; `1e18` no es entero y se ignora.
+        let float = r#"{"type":"ak_rtk_gain","raw":"{\"summary\":{\"total_commands\":1,\"total_input\":1e18,\"total_output\":0,\"total_saved\":1e18}}"}"#;
+        assert_eq!(parse(&[success, float]).usage.rtk, None);
+        let max = r#"{"type":"ak_rtk_gain","raw":"{\"summary\":{\"total_commands\":1,\"total_input\":18446744073709551615,\"total_output\":0,\"total_saved\":18446744073709551615}}"}"#;
+        let parsed = parse(&[success, max]);
+        assert_eq!(parsed.outcome, RunOutcome::Completed);
+        assert_eq!(parsed.usage.rtk.and_then(|g| g.bytes_saved()), None);
     }
 
     #[test]

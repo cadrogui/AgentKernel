@@ -157,6 +157,7 @@ fn run(scenario: &str, extra: &[(&str, &str)], timeout: Duration) -> Run {
         timeout,
         cancel: CancelFlag::new(),
         spool_dir: Some(spool.path().to_path_buf()),
+        trace_limits: ak_drivers::TraceLimits::default(),
         mounts: vec![
             Mount {
                 host: workdir.path().to_path_buf(),

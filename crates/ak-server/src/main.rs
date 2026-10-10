@@ -15,6 +15,7 @@ use ak_hooks::{HooksConfig, HooksConsumer, HooksError};
 use ak_ingress::{IngressConfig, IngressState};
 use ak_rules::{ReconcileConfig, Router as RoutingTable, RouterConsumer};
 use ak_store::bus;
+use ak_store::objects::{FsObjectStore, ObjectStore};
 use ak_store::{DbConfig, PgPool, StoreError};
 use axum::Router;
 use axum::extract::State;
@@ -84,6 +85,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
             .unwrap_or_else(|| "policies".to_owned()),
     );
     let policy = ak_policy::PolicyEngine::load_dir(&policies_dir)?;
+    // Trazas de corridas (E3-S5): el mismo directorio que AK_TRACES_DIR del worker.
+    let traces: Option<Arc<dyn ObjectStore>> = match std::env::var("AK_TRACES_DIR") {
+        Ok(dir) if !dir.trim().is_empty() => Some(Arc::new(FsObjectStore::open(dir)?)),
+        _ => None,
+    };
     let pool = ak_store::connect(&DbConfig::app_from_env()?).await?;
     ak_store::verify_app_privileges(&pool).await?;
     let git_sha = policies_git_sha(&policies_dir);
@@ -126,7 +132,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     tracing::info!(%addr, "ak-server escuchando");
     axum::serve(
         listener,
-        ak_telemetry::with_observability(app(pool, roles, ingress, operator), metrics),
+        ak_telemetry::with_observability(app(pool, roles, ingress, traces, operator), metrics),
     )
     .with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;
@@ -274,11 +280,13 @@ fn app(
     pool: PgPool,
     roles: Vec<ak_api::dto::Role>,
     ingress: IngressConfig,
+    traces: Option<Arc<dyn ObjectStore>>,
     operator: Option<PgPool>,
 ) -> Router {
     let api = ak_api::router(ak_api::ApiState {
         pool: pool.clone(),
         roles: Arc::from(roles),
+        traces,
         operator,
     });
     router(pool, ingress).merge(api)

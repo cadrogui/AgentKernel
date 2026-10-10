@@ -47,6 +47,7 @@ fn draft(run: RunId, model: &str) -> EntryDraft {
             output_tokens: 2_000,
             provider_cost_micros: None,
         },
+        rtk_bytes_saved: None,
     }
 }
 
@@ -67,6 +68,58 @@ async fn append_round_trips(pool: PgPool) {
 
     let listed = repo.entries_for_run(run).await.unwrap();
     assert_eq!(listed, vec![stored]);
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn rtk_bytes_saved_round_trips_in_the_first_entry(pool: PgPool) {
+    let repo = LedgerRepository::new(pool.clone());
+    let table = PriceTable::parse(V1, PriceVersion::new("sha-v1").unwrap()).unwrap();
+    let run = RunId::from_uuid(Uuid::from_u128(30));
+    seed_run(&pool, run).await;
+    let mut first = draft(run, "test-medium");
+    first.rtk_bytes_saved = Some(10_292);
+    let stored = repo
+        .append_run_once(
+            run,
+            &[
+                price(&table, first),
+                price(&table, draft(run, "test-small")),
+            ],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored[0].rtk_bytes_saved, Some(10_292));
+    assert_eq!(stored[1].rtk_bytes_saved, None);
+    let total: Option<i64> = sqlx::query_scalar(
+        "SELECT sum(rtk_bytes_saved)::bigint FROM ledger_entries WHERE run_id = $1",
+    )
+    .bind(run.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(total, Some(10_292));
+}
+
+/// QA D1: un `rtk_bytes_saved` fuera de rango (u64::MAX) nunca impide el asiento.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn an_out_of_range_optional_field_never_blocks_the_entry(pool: PgPool) {
+    let repo = LedgerRepository::new(pool.clone());
+    let table = PriceTable::parse(V1, PriceVersion::new("sha-v1").unwrap()).unwrap();
+    for (n, bytes) in [(31u128, u64::MAX), (32, 1_000_000_000_000_000_000)] {
+        let run = RunId::from_uuid(Uuid::from_u128(n));
+        seed_run(&pool, run).await;
+        let mut d = draft(run, "test-medium");
+        d.rtk_bytes_saved = Some(bytes);
+        let stored = repo
+            .append_run_once(run, &[price(&table, d)])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].usage.input_tokens, 10_000);
+        assert!(stored[0].rtk_bytes_saved.is_none_or(|b| b == bytes));
+    }
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]

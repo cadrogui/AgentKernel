@@ -35,7 +35,8 @@ E3-S1 pide un contenedor por corrida desde la imagen de E0-S6, con límites de C
 - El verificador mínimo sigue corriendo en el host, sobre archivos que escribió el agente (riesgo de ADR-0018, acotado a comandos de `akctl`).
 - `docker inspect` muestra el entorno del contenedor (ver Credenciales). La inyección por archivo efímero es E3-S2.
 - Sin `--read-only`: el `HOME` de la imagen tiene que ser escribible (`~/.claude.json`, `~/.cache`); la capa del contenedor se descarta al terminar.
-- Captura de trazas a object store (E3-S5) sin hacer: la "traza" de hoy es el `stream.jsonl` redactado del spool.
+- Captura de trazas a object store (E3-S5): resuelta en ADR-0028.
+- Corrección posterior (QA D3 de E3-S3, ADR-0029): las corridas ya no usan `--user agent` para todo el contenedor. Arrancan como root con solo `SETUID`/`SETGID` bajo un relay que baja la CLI a `agent` con stdout/stderr en socketpairs, para que el agente no pueda escribir en el stream. Las sondas siguen como `agent`.
 
 ## Consecuencias
 - El spool y el `HOME` del worker quedan fuera del alcance del agente en modo docker: se cierran los riesgos de mismo uid de ADR-0018 para ese modo. El modo host los conserva y lo dice en el log.

@@ -814,4 +814,44 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: la guarda es textual: no puede probar que un argumento que dice `git`/`Bash` o un script opaco no ejecute git fuera del worktree.
 - Regla: las pruebas del binario con `--tool Bash` van en tests de integración (`crates/cli/tests/akctl.rs`), no a mano; las ediciones que contienen la palabra `git` se hacen con Edit; los scripts se corren como `cd "<worktree literal>" && sh <script> ... | grep`, sin redirección a archivo. Complementa L-200.
 - Trigger: un comando de shell cuyo texto contenga `git`, `Bash`, un `sh <script>` o `> archivo`.
+### L-170 · Un comando rechazado por la guarda del worktree no aplica nada, aunque parezca un detalle · 2026-10-06 · estado: ACTIVA
+- Síntoma: dos ediciones con `python3 - <<'EOF'` encadenadas con `grep`/`cargo` fueron rechazadas por la guarda ("too complex"); seguí como si se hubieran aplicado y perdí dos vueltas de tests con un fallo que no correspondía al código que creía tener.
+- Causa raíz: el rechazo devuelve error sin salida de la edición, y lo leí como un fallo del comando que venía después.
+- Regla: una edición mecánica va sola en su comando (sin `&&` ni pipes adicionales); si la guarda rechaza, repetirla sola o con Edit antes de seguir. Después de un rechazo, no asumir ningún efecto del comando.
+- Trigger: un resultado "Refusing to run it" en un comando que incluía una edición.
+- Aplicaciones: 1
+
+### L-171 · Parsear JSON con `sed` codicioso depende del orden de las claves · 2026-10-06 · estado: ACTIVA
+- Síntoma: el `claude` falso no encontró el hook en un `settings.json` compacto: `"command": *"\(.*\)"` capturó también `","type":"command`.
+- Causa raíz: `serde_json` ordena las claves (`command` < `type`) salvo con `preserve_order`, que el workspace activa por utoipa: el orden cambia según el build y el `.*` codicioso se come el resto de la línea.
+- Regla: en shell sin `jq`, extraer valores JSON con clases negadas (`"\([^"]*\)"`) y nunca suponer el orden de las claves ni el formato (compacto o indentado). Probar el script con las dos formas.
+- Trigger: `sed`/`grep -o` sobre JSON en un script del sandbox o del falso.
+- Aplicaciones: 1
+
+### L-172 · Un `while read` que escapa a JSON agrega un `\n` final que cambia el valor · 2026-10-06 · estado: ACTIVA
+- Síntoma: el comando `git status` llegó al hook como `git status\n`; RTK no lo reescribió igual y el test esperaba otra cosa.
+- Causa raíz: el escape línea por línea imprimía `\n` después de cada línea, también de la última.
+- Regla: al unir líneas con un separador, emitirlo antes de cada línea salvo la primera (`sep=''; ...; sep='\n'`). Probar el escape con un valor de una sola línea y comparar por igualdad, no por `contains`.
+- Trigger: escapar texto a JSON en bash (sin `jq`) dentro de la imagen o del falso.
+- Aplicaciones: 1
+
+### L-173 · Lo que hay que medir dentro del contenedor después de la CLI no se puede pedir con `docker exec` · 2026-10-06 · estado: ACTIVA
+- Síntoma: para `rtk gain` al final de la corrida, `docker exec` no sirve: la CLI es el proceso del contenedor y al salir el contenedor se detiene.
+- Causa raíz: el ciclo de vida del contenedor es el del proceso principal (`--init` + CLI).
+- Regla: lo que se mide al terminar va en un epílogo del propio contenedor (`bash -c '"$@"; rc=$?; ...; exit $rc'`) que escribe una línea JSON válida en stdout, se parsea sin volver corrupta la corrida y conserva el código de salida. Las sondas (`--rm`) no llevan epílogo.
+- Trigger: necesitar datos del sandbox (métricas, archivos) después de que terminó la CLI.
+- Aplicaciones: 1 (E3-S3: `ak_supervisor::rtk::EPILOGUE`)
+
+### L-174 · Un proceso con el mismo uid puede escribir en el stdout de otro por /proc · 2026-10-10 · estado: ACTIVA
+- Síntoma: QA de E3-S3 inyectó líneas `assistant`/`result`/`ak_rtk_gain` en el stream escribiendo en `/proc/1/fd/1` desde una herramienta del agente: todo el contenedor corría como `agent`.
+- Causa raíz: `/proc/<pid>/fd/N` de un pipe se puede reabrir por cualquier proceso del mismo uid; el canal que el worker parsea era alcanzable por el agente.
+- Regla: el canal que el plano de control parsea no puede estar en manos de un proceso con el uid del agente: stdout real en procesos de root y la CLI escribiendo por un socketpair (que no se reabre por /proc). Probarlo con un escenario que intente escribir en el stdout de todos los procesos. Sin Yama, `ptrace`/`pidfd_getfd` siguen abiertos: eso pide seccomp.
+- Trigger: cualquier dato que el worker lea del sandbox (stdout, archivos, métricas) y que el agente podría escribir.
+- Aplicaciones: 1
+
+### L-175 · Un campo opcional fuera de rango hacía fallar el asiento entero · 2026-10-10 · estado: ACTIVA
+- Síntoma: un `rtk_bytes_saved = u64::MAX` (valor que el agente controla) hacía fallar `to_i64` y el `append` completo: la corrida quedaba sin asiento para siempre (invariante 3).
+- Causa raíz: se trató una métrica auxiliar con la misma validación estricta que los tokens.
+- Regla: los campos opcionales de un asiento se acotan en origen y, si no entran, se descartan (`None`), nunca hacen fallar el asiento. Test con `u64::MAX` y `1e18` en cada campo nuevo.
+- Trigger: agregar una columna al ledger o a cualquier registro obligatorio.
 - Aplicaciones: 1
