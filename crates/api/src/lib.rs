@@ -10,8 +10,10 @@ pub mod auth;
 pub mod dto;
 pub mod error;
 pub mod handlers;
+pub mod objectives;
 pub mod pagination;
 pub mod roles;
+pub mod threads;
 
 use std::sync::Arc;
 
@@ -33,6 +35,10 @@ pub struct ApiState {
     pub pool: PgPool,
     /// Roles de `AK_ROLES_DIR`, leídos al arrancar.
     pub roles: Arc<[dto::Role]>,
+    /// Conexión de operador humano (`AK_OPERATOR_DATABASE_URL`) para definir y cerrar
+    /// objetivos (E8-S3, ADR-0026): esas funciones no están concedidas a la aplicación. Sin
+    /// ella, esos endpoints responden 503.
+    pub operator: Option<PgPool>,
 }
 
 #[derive(OpenApi)]
@@ -50,26 +56,37 @@ pub struct ApiState {
         handlers::create_issue,
         handlers::get_issue,
         handlers::reopen_issue,
+        threads::get_thread,
+        threads::bind_thread,
         handlers::list_runs,
         handlers::get_run,
         handlers::list_ledger,
         handlers::list_events,
         handlers::get_event,
         handlers::get_stats,
+        handlers::list_dead_letters,
         handlers::list_roles,
         handlers::get_role,
         handlers::approve,
         handlers::reject,
+        objectives::list_objectives,
+        objectives::create_objective,
+        objectives::get_objective,
+        objectives::add_key_result,
+        objectives::close_objective,
+        objectives::get_key_result,
     ),
     modifiers(&BearerAuth),
     tags(
-        (name = "issues", description = "Trabajo de los agentes"),
+        (name = "issues", description = "Trabajo de los agentes y sus hilos en los canales"),
         (name = "runs", description = "Corridas"),
         (name = "ledger", description = "Asientos de uso (invariante 3)"),
         (name = "events", description = "Event log canónico"),
         (name = "stats", description = "Cifras del tenant (akctl status y stats)"),
+        (name = "hooks", description = "Hooks salientes: DLQ (E12-S4)"),
         (name = "roles", description = "Roles declarados"),
         (name = "approvals", description = "Decisiones R3 (E6-S3)"),
+        (name = "objectives", description = "Objetivos y key results (E8-S3)"),
     )
 )]
 pub struct ApiDoc;
@@ -103,16 +120,32 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/issues/{id}", get(handlers::get_issue))
         .route("/issues/{id}/reopen", post(handlers::reopen_issue))
+        .route(
+            "/issues/{id}/threads/{channel}",
+            get(threads::get_thread).put(threads::bind_thread),
+        )
         .route("/runs", get(handlers::list_runs))
         .route("/runs/{id}", get(handlers::get_run))
         .route("/ledger", get(handlers::list_ledger))
         .route("/events", get(handlers::list_events))
         .route("/events/{id}", get(handlers::get_event))
         .route("/stats", get(handlers::get_stats))
+        .route("/hooks/dead-letters", get(handlers::list_dead_letters))
         .route("/roles", get(handlers::list_roles))
         .route("/roles/{name}", get(handlers::get_role))
         .route("/approvals/{id}/approve", post(handlers::approve))
         .route("/approvals/{id}/reject", post(handlers::reject))
+        .route(
+            "/objectives",
+            get(objectives::list_objectives).post(objectives::create_objective),
+        )
+        .route("/objectives/{id}", get(objectives::get_objective))
+        .route(
+            "/objectives/{id}/key_results",
+            post(objectives::add_key_result),
+        )
+        .route("/objectives/{id}/close", post(objectives::close_objective))
+        .route("/key_results/{id}", get(objectives::get_key_result))
         .fallback(handlers::unknown_route)
         .layer(middleware::from_fn_with_state(
             state.clone(),

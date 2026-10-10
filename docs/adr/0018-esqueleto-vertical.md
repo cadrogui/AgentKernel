@@ -42,4 +42,4 @@ Con `ak-store`, `ak-scheduler`, `ak-ledger` y `ak-drivers` mergeados faltaba uni
 - `just demo` corre el circuito completo con el `claude` falso. La primera corrida real exige definir `AK_CLAUDE_BIN` a mano y roles reales revisados.
 - El worker depende de `ak-scheduler` (plano de control); la dirección inversa sigue prohibida por `lint-arch`.
 - Riesgo aceptado: sin sandbox (E3) el `cwd` y el `HOME` propios no son una frontera de seguridad (el agente puede leer fuera de ellos), y el spool 0700 no lo protege del agente (mismo uid): por eso la recuperación no confía en él (no toca corridas vivas y toma el máximo con el stream).
-- La pausa en memoria se pierde al reiniciar: el primer job del rol vuelve a chocar con la cuota (una corrida, con asiento) y se pausa otra vez.
+- La pausa en memoria se pierde al reiniciar: el primer job del rol vuelve a chocar con la cuota (una corrida, con asiento) y se pausa otra vez. **Superado por ADR-0022:** la pausa por cuota se persiste en `role_pauses` (hasta `resets_at`, o 1 h si el proveedor no lo informa) y el checkout la excluye en SQL.

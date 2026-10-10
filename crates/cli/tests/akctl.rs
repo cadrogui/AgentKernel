@@ -54,9 +54,11 @@ impl Env {
         let app = ak_store::connect_with(app_options, 4).await.unwrap();
         let admin_options = ak_store::admin_options_for(&pool.connect_options()).unwrap();
         let admin = ak_store::connect_with(admin_options, 1).await.unwrap();
+        // El dueño hace de operador humano (E8-S3, ADR-0026).
         let router = ak_api::router(ApiState {
             pool: app,
             roles: Arc::from(Vec::new()),
+            operator: Some(pool.clone()),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -152,6 +154,7 @@ async fn new_issue(pool: &PgPool, tenant: TenantId, title: &str) -> IssueRecord 
             max_attempts: 3,
             max_pending_reentries: 3,
             priority: 0,
+            objective_id: None,
             channel: "test",
             requested_by: "test".into(),
             event_id: EventId::from_uuid(Uuid::now_v7()),
@@ -543,11 +546,8 @@ async fn pending_commands_fail_with_their_story_and_no_network(pool: PgPool) {
     // Sin AK_API_URL ni AK_API_KEY ni base: no tocan nada.
     let _ = pool;
     for (args, story) in [
-        (&["budget"][..], "E5-S2"),
-        (&["budget", "--role", "dev"], "E5-S2"),
-        (&["breaker", "reset", "--issue", "x"], "E5-S3"),
-        (&["pause", "rol:dev"], "E5-S3"),
-        (&["resume", "rol:dev"], "E5-S3"),
+        (&["pause", "rol:dev"][..], "E9"),
+        (&["resume", "rol:dev"], "E9"),
         (
             &[
                 "policy",
@@ -659,4 +659,271 @@ async fn key_create_and_revoke_need_the_admin_role(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(keys, 2, "solo las keys del rol administrativo");
+}
+
+/// E12-S4 (ADR-0032): `hooks add|disable` con el rol administrativo y `hooks dlq` por la API.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn hooks_add_disable_and_dlq(pool: PgPool) {
+    let env = Env::new(&pool).await;
+    let admin_env = |url: &str, extra: &[(&'static str, &str)]| {
+        let mut vars = vec![
+            ("AK_ADMIN_DATABASE_URL", url.to_owned()),
+            ("AK_TENANT_ID", env.tenant.as_uuid().to_string()),
+        ];
+        vars.extend(extra.iter().map(|(k, v)| (*k, (*v).to_owned())));
+        vars
+    };
+    let add = |name: &'static str, url: &'static str| {
+        vec![
+            "hooks", "add", "--name", name, "--url", url, "--kinds", "issue.*", "--by", "ana",
+        ]
+    };
+
+    let out = akctl(
+        &admin_env(&env.admin_url, &[]),
+        &add("crm", "https://hooks.example.com/crm"),
+    )
+    .await;
+    out.expect(EXIT_OK);
+    assert!(
+        out.stdout.contains("AK_OUTHOOK_SECRET_CRM"),
+        "{}",
+        out.stdout
+    );
+    let mut json_args = add("erp", "https://hooks.example.com/erp");
+    json_args.push("--json");
+    let created = akctl(&admin_env(&env.admin_url, &[]), &json_args).await;
+    let created = created.expect(EXIT_OK).json();
+    assert_eq!(created["secret_var"], "AK_OUTHOOK_SECRET_ERP");
+
+    // Guarda SSRF al registrar: IP interna literal, http sin permiso explícito.
+    for (url, extra) in [
+        ("https://169.254.169.254/latest", &[][..]),
+        ("https://10.0.0.8/x", &[][..]),
+        ("http://hooks.example.com/x", &[][..]),
+        (
+            "https://127.0.0.2/x",
+            &[("AK_HOOKS_ALLOW_CIDRS", "127.0.0.1/32")][..],
+        ),
+    ] {
+        let out = akctl(&admin_env(&env.admin_url, extra), &add("mala", url)).await;
+        out.expect(EXIT_USAGE);
+        assert!(out.stderr.contains("--url"), "{}", out.stderr);
+    }
+    akctl(
+        &admin_env(
+            &env.admin_url,
+            &[
+                ("AK_HOOKS_ALLOW_HTTP", "true"),
+                ("AK_HOOKS_ALLOW_CIDRS", "127.0.0.1"),
+            ],
+        ),
+        &add("local", "http://127.0.0.1:9/x"),
+    )
+    .await
+    .expect(EXIT_OK);
+    // Con la URL de la aplicación no se registra nada (L-077).
+    let out = akctl(
+        &admin_env(&env.app_url, &[]),
+        &add("agente", "https://evil.example.com/"),
+    )
+    .await;
+    out.expect(EXIT_FAILURE);
+    assert!(out.stderr.contains("agentkernel_admin"), "{}", out.stderr);
+
+    akctl(
+        &admin_env(&env.admin_url, &[]),
+        &["hooks", "disable", "erp", "--by", "ana"],
+    )
+    .await
+    .expect(EXIT_OK);
+    akctl(
+        &admin_env(&env.admin_url, &[]),
+        &["hooks", "disable", "erp", "--by", "ana"],
+    )
+    .await
+    .expect(EXIT_NOT_FOUND);
+
+    // Una entrega del hook `crm` que agotó sus intentos.
+    let app_options = ak_store::app_options_for(&pool.connect_options()).unwrap();
+    let app = ak_store::connect_with(app_options, 2).await.unwrap();
+    new_issue(&pool, env.tenant, "para la DLQ").await;
+    let event_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM events WHERE tenant_id = $1 AND kind = 'issue.requested'
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(env.tenant.as_uuid())
+    .fetch_one(&app)
+    .await
+    .unwrap();
+    let mut conn = app.acquire().await.unwrap();
+    let event = ak_store::events::get(&mut conn, EventId::from_uuid(event_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ak_store::hooks::enqueue(&mut conn, &event).await.unwrap(),
+        2
+    );
+    let crm: Uuid = sqlx::query_scalar(
+        "SELECT d.id FROM hook_deliveries d JOIN hook_subscriptions s ON s.id = d.subscription_id
+         WHERE s.name = 'crm'",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    ak_store::hooks::mark_failed(
+        &mut conn,
+        crm,
+        Some(500),
+        "HTTP 500",
+        1,
+        false,
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    drop(conn);
+
+    let read = env.key("ana", &[Scope::Read]).await;
+    let out = env.api(Some(&read), &["hooks", "dlq"]).await;
+    out.expect(EXIT_OK);
+    assert!(out.stdout.contains("crm"), "{}", out.stdout);
+    assert!(out.stdout.contains("issue.requested"), "{}", out.stdout);
+    assert!(out.stdout.contains("HTTP 500"), "{}", out.stdout);
+    assert!(
+        !out.stdout.contains("hooks.example.com"),
+        "la URL no se muestra"
+    );
+    let items = env
+        .api(Some(&read), &["hooks", "dlq", "--json"])
+        .await
+        .expect(EXIT_OK)
+        .json();
+    assert_eq!(items.as_array().unwrap().len(), 1);
+    assert_eq!(items[0]["subscription"], "crm");
+    assert_eq!(items[0]["attempts"], 1);
+    env.api(None, &["hooks", "dlq"]).await.expect(EXIT_USAGE);
+    env.api(Some("ak_0000000000000000_x"), &["hooks", "dlq"])
+        .await
+        .expect(EXIT_UNAUTHENTICATED);
+}
+
+/// E8-S3: `objective create|show|kr add|close`, `objectives` e `issue create --objective`, por el
+/// binario real contra la API.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn objectives_are_defined_listed_and_closed(pool: PgPool) {
+    let env = Env::new(&pool).await;
+    let operate = env.key("ana", &[Scope::Operate]).await;
+    let read = env.key("ana", &[Scope::Read]).await;
+    let create = [
+        "objective",
+        "create",
+        "--title",
+        "API rápida",
+        "--owner-role",
+        "dev",
+        "--kr",
+        "p95_latency_ms < 300 prometheus histogram_quantile(0.95, x) * 1000",
+        "--json",
+    ];
+
+    env.api(Some(&read), &create).await.expect(EXIT_FORBIDDEN);
+    let created = env.api(Some(&operate), &create).await;
+    let created = created.expect(EXIT_OK).json();
+    assert_eq!(created["created_by"], "ana");
+    assert_eq!(
+        created["key_results"][0]["query"],
+        "histogram_quantile(0.95, x) * 1000"
+    );
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    let added = env
+        .api(
+            Some(&operate),
+            &[
+                "objective",
+                "kr",
+                "add",
+                &id,
+                "--metric",
+                "issues",
+                "--op",
+                ">=",
+                "--target",
+                "2",
+                "--source",
+                "verifier",
+                "--query",
+                "issues_done",
+            ],
+        )
+        .await;
+    assert!(added.expect(EXIT_OK).stdout.contains("agregado"));
+    env.api(
+        Some(&operate),
+        &[
+            "objective",
+            "kr",
+            "add",
+            &id,
+            "--metric",
+            "m",
+            "--op",
+            "<",
+            "--target",
+            "1",
+            "--source",
+            "verifier",
+            "--query",
+            "otra",
+        ],
+    )
+    .await
+    .expect(EXIT_USAGE);
+
+    let issue = env
+        .api(
+            Some(&operate),
+            &[
+                "issue",
+                "create",
+                "--role",
+                "dev",
+                "--title",
+                "bajar latencia",
+                "--objective",
+                &id,
+                "--json",
+            ],
+        )
+        .await;
+    assert_eq!(issue.expect(EXIT_OK).json()["objective_id"], id.as_str());
+
+    let shown = env.api(Some(&read), &["objective", "show", &id]).await;
+    let text = &shown.expect(EXIT_OK).stdout;
+    assert!(
+        text.contains("p95_latency_ms < 300") && text.contains("issues >= 2"),
+        "{text}"
+    );
+    let listed = env
+        .api(Some(&read), &["objectives", "--status", "active", "--json"])
+        .await;
+    assert_eq!(listed.expect(EXIT_OK).json().as_array().unwrap().len(), 1);
+    env.api(
+        Some(&read),
+        &["objective", "show", &Uuid::now_v7().to_string()],
+    )
+    .await
+    .expect(EXIT_NOT_FOUND);
+
+    env.api(Some(&read), &["objective", "close", &id])
+        .await
+        .expect(EXIT_FORBIDDEN);
+    let closed = env.api(Some(&operate), &["objective", "close", &id]).await;
+    assert!(closed.expect(EXIT_OK).stdout.contains("closed"));
+    env.api(Some(&operate), &["objective", "close", &id])
+        .await
+        .expect(EXIT_CONFLICT);
+    env.api(None, &["objectives"]).await.expect(EXIT_USAGE);
 }

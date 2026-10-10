@@ -189,6 +189,7 @@ async fn operator_request_counts_as_a_human_mention(pool: PgPool) {
             &mut conn,
             &issues::IssueRequest {
                 tenant_id: tenant,
+                objective_id: None,
                 role: "dev".into(),
                 title: "pedido".into(),
                 body: String::new(),

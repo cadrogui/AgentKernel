@@ -134,6 +134,19 @@ fn role_example_documents_a_loadable_format() {
 }
 
 #[test]
+fn role_drafts_from_agency_agents_are_loadable() {
+    let roles = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../roles");
+    for name in ["dev", "sre", "reviewer", "security"] {
+        let role = factory_for(internal_tenant(), "subscription")
+            .load_role_file(&roles.join(format!("{name}.toml.example")))
+            .unwrap();
+        assert_eq!(role.name, name);
+        assert_eq!(role.verify_command, None, "{name}: lo decide el humano");
+        assert_eq!(role.profiles.len(), 1);
+    }
+}
+
+#[test]
 fn role_without_worker_fields_keeps_defaults_and_zero_timeout_is_rejected() {
     let role = factory_for(internal_tenant(), "subscription")
         .load_role_file(&fixtures().join("roles/dev_subscription.toml"))
@@ -145,4 +158,22 @@ fn role_without_worker_fields_keeps_defaults_and_zero_timeout_is_rejected() {
         .load_role_str(src, "inline")
         .unwrap_err();
     assert!(matches!(err, FactoryError::Parse { .. }), "{err:?}");
+}
+
+#[test]
+fn fallback_profile_must_be_another_declared_profile() {
+    let role = |fallback: &str| {
+        format!(
+            "name = \"dev\"\ntools = []\nfallback_profile = \"{fallback}\"\n\
+             [[profiles]]\nname = \"main\"\nharness = \"claude_code_cli\"\nprovider = \"subscription\"\nmodel = \"m\"\nmax_turns = 1\n\
+             [[profiles]]\nname = \"alt\"\nharness = \"claude_code_cli\"\nprovider = \"subscription\"\nmodel = \"m2\"\nmax_turns = 1\n"
+        )
+    };
+    let factory = factory_for(internal_tenant(), "subscription");
+    let ok = factory.load_role_str(&role("alt"), "inline").unwrap();
+    assert_eq!(ok.fallback_profile.as_deref(), Some("alt"));
+    for bad in ["main", "missing"] {
+        let err = factory.load_role_str(&role(bad), "inline").unwrap_err();
+        assert!(matches!(err, FactoryError::Parse { .. }), "{bad}: {err:?}");
+    }
 }

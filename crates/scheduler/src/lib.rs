@@ -4,16 +4,26 @@
 //!
 //! El scheduler decide; `ak-store` tiene el SQL y `ak-domain` valida cada transición.
 //! La vivacidad es del worker (lease + heartbeat), nunca del modelo.
+//!
+//! Presupuestos (E5-S2) y circuit breaker (E5-S3, ADR-0022): antes de despachar, el SQL
+//! decide si un alcance está agotado o pausado; al terminar una corrida, el breaker decide si
+//! el issue o el rol siguen gastando.
 
+mod breaker;
 mod clock;
+pub mod objectives;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 use ak_domain::{
-    CanonicalEvent, DedupeKey, EventId, EventKind, EventSource, IssueEvent, IssueId, IssueState,
-    JobEvent, JobId, JobState, RawRef, RunEvent, RunId, Subject, TenantId,
+    CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, IssueEvent, IssueId,
+    IssueState, JobEvent, JobId, JobState, RawRef, RunEvent, RunId, Subject, TenantId,
 };
+use ak_ledger::{BudgetLevel, BudgetStatus, LedgerError, budgets};
+use ak_store::events::AppendOutcome;
+use ak_store::issues::BlockReason;
+use ak_store::issues::PauseReason;
 use ak_store::jobs::{JobRecord, NewJob, ReadyFilter};
 use ak_store::runs::{NewRun, RunEnd, RunOutcome};
 use ak_store::{PgConnection, PgPool, StoreError, events, issue_events, issues, jobs, runs};
@@ -21,6 +31,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 
 pub use ak_store::jobs::Bulkheads;
 pub use ak_telemetry::Metrics;
+pub use breaker::{BreakerConfig, BreakerTrip};
 pub use clock::{Clock, ManualClock};
 
 #[derive(Debug, thiserror::Error)]
@@ -31,6 +42,8 @@ pub enum SchedulerError {
     Db(#[from] sqlx::Error),
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Ledger(#[from] LedgerError),
     /// El lease ya no es de este worker: venció y lo reencoló el reaper, o el job terminó.
     #[error("el lease del job {job_id} ya no pertenece a este worker")]
     LeaseLost { job_id: JobId },
@@ -87,6 +100,10 @@ pub struct SchedulerConfig {
     pub aging_per_minute: u32,
     /// Topes de corridas simultáneas por rol y por tenant (E2-S4).
     pub bulkheads: Bulkheads,
+    /// Umbrales del breaker por rol (`[breaker]` de `roles/*.toml`); el resto usa
+    /// `default_breaker`.
+    pub breaker_by_role: BTreeMap<String, BreakerConfig>,
+    pub default_breaker: BreakerConfig,
 }
 
 impl SchedulerConfig {
@@ -98,7 +115,16 @@ impl SchedulerConfig {
             batch_size: 100,
             aging_per_minute: DEFAULT_AGING_PER_MINUTE,
             bulkheads: Bulkheads::default(),
+            breaker_by_role: BTreeMap::new(),
+            default_breaker: BreakerConfig::default(),
         }
+    }
+
+    pub fn breaker(&self, role: &str) -> BreakerConfig {
+        self.breaker_by_role
+            .get(role)
+            .copied()
+            .unwrap_or(self.default_breaker)
     }
 
     pub fn max_attempts(&self, role: &str) -> u32 {
@@ -127,13 +153,18 @@ pub struct Lease {
 enum ExpiryCause {
     LeaseExpired,
     InfraFailure,
+    /// Falla transitoria del proveedor (ADR-0030): vuelve con backoff y, al agotar, bloquea
+    /// con `provider_unavailable`.
+    ProviderUnavailable {
+        retry_after: Duration,
+    },
 }
 
 impl ExpiryCause {
     const fn run_outcome(self) -> RunOutcome {
         match self {
             Self::LeaseExpired => RunOutcome::LeaseExpired,
-            Self::InfraFailure => RunOutcome::InfraFailure,
+            Self::InfraFailure | Self::ProviderUnavailable { .. } => RunOutcome::InfraFailure,
         }
     }
 
@@ -141,6 +172,7 @@ impl ExpiryCause {
         match self {
             Self::LeaseExpired => "lease_expired",
             Self::InfraFailure => "infra_failure",
+            Self::ProviderUnavailable { .. } => "provider_unavailable",
         }
     }
 }
@@ -158,6 +190,13 @@ pub enum JobOutcome {
     AbortedBudget,
     /// Sandbox caído, worker sin recursos: se trata como lease vencido (ADR-0014).
     InfraFailure,
+    /// Falla transitoria del proveedor (529, 5xx; ADR-0030): como `InfraFailure`, pero el job
+    /// no se vuelve a arrendar antes de `retry_after` y, con los intentos agotados, el issue
+    /// queda `blocked` con `provider_unavailable`.
+    ProviderUnavailable { retry_after: Duration },
+    /// No se pudo compilar el contexto (E10-S1): no reintentable. Job → `failed`, issue →
+    /// `blocked` con `context_error`.
+    ContextError,
 }
 
 /// Resultado de un checkout con tope diario de corridas.
@@ -191,8 +230,26 @@ pub enum Heartbeat {
 pub struct Finished {
     pub job: JobState,
     pub issue: IssueState,
-    /// `false` si el issue terminó la corrida en el mismo estado en que la empezó.
+    /// `false` si el issue terminó la corrida en el mismo estado en que la empezó. `None` si
+    /// quedó en `verifying`: el progreso se decide al verificar.
     pub progressed: Option<bool>,
+    /// La corrida que se cerró, si había una abierta.
+    pub run_id: Option<RunId>,
+    /// El breaker pausó el issue al cerrar la corrida (`issue` es entonces `paused`).
+    pub paused_by_breaker: Option<PauseReason>,
+}
+
+/// Lo que hizo una pasada de presupuestos (E5-S2).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BudgetReport {
+    /// Presupuestos que cruzaron el umbral blando y avisaron por primera vez en el período.
+    pub soft_notified: Vec<uuid::Uuid>,
+    /// Presupuestos agotados que avisaron por primera vez en el período (`budget.exhausted`).
+    pub exhausted_notified: Vec<uuid::Uuid>,
+    /// Issues que pasaron a `paused` con motivo `budget_hard`.
+    pub paused: Vec<IssueId>,
+    /// Issues pausados por presupuesto que volvieron a `queued`.
+    pub resumed: Vec<IssueId>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -247,8 +304,17 @@ impl Scheduler {
     /// (`not_before`; urgente = ya, E2-S2). A un issue `leased` con eventos nuevos le crea un job
     /// que espera a que termine la corrida actual. Varios schedulers pueden correr a la vez: el
     /// índice `jobs_one_queued_per_issue` descarta duplicados.
+    ///
+    /// Antes aplica los presupuestos ([`Scheduler::enforce_budgets`]); un issue accionable
+    /// alcanzado por un presupuesto agotado no recibe job: pasa a `paused` (`budget_hard`) sin
+    /// consumir su motivo, que vuelve a valer cuando el presupuesto lo permita.
     pub async fn schedule_actionable(&self) -> Result<Vec<JobId>, SchedulerError> {
+        let report = self.enforce_budgets().await?;
+        if report != BudgetReport::default() {
+            tracing::info!(?report, "pasada de presupuestos");
+        }
         let mut tx = self.pool.begin().await?;
+        let now = self.now(&mut tx).await?;
         let mut created = Vec::new();
         for issue in issues::lock_actionable(&mut tx, self.config.batch_size).await? {
             match issue.state {
@@ -266,6 +332,14 @@ impl Scheduler {
                     });
                 }
             }
+            if let Some(budget) = issues::exhausted_budget(&mut tx, issue.id, now).await? {
+                if issue.state == IssueState::Open {
+                    issues::apply(&mut tx, issue.id, IssueEvent::MarkActionable).await?;
+                }
+                issues::pause(&mut tx, issue.id, PauseReason::BudgetHard).await?;
+                tracing::warn!(issue_id = %issue.id, %budget, "presupuesto agotado: issue en pausa sin job");
+                continue;
+            }
             let Some(job) = self.insert_covering_job(&mut tx, &issue).await? else {
                 continue;
             };
@@ -282,6 +356,105 @@ impl Scheduler {
         tx.commit().await?;
         self.refresh_queue_metrics().await?;
         Ok(created)
+    }
+
+    /// Presupuestos (E5-S2), en tres pasos cortos:
+    /// 1. avisa una vez por período cada presupuesto que cruzó el umbral blando
+    ///    (`budget.soft_threshold`) o el duro (`budget.exhausted`); la unicidad la da la
+    ///    `dedupe_key` del event log, con el inicio del período;
+    /// 2. pausa (`budget_hard`) los issues `queued` alcanzados por un presupuesto agotado;
+    /// 3. reanuda los pausados por presupuesto cuando el SQL ve que ya no hay ninguno agotado.
+    pub async fn enforce_budgets(&self) -> Result<BudgetReport, SchedulerError> {
+        let mut report = BudgetReport::default();
+        let mut tx = self.pool.begin().await?;
+        let now = self.now(&mut tx).await?;
+        for budget in budgets::over_soft(&mut tx, now).await? {
+            if self
+                .notify_budget(&mut tx, &budget, BudgetLevel::Soft, now)
+                .await?
+            {
+                report.soft_notified.push(budget.id);
+            }
+            if budget.level == BudgetLevel::Hard
+                && self
+                    .notify_budget(&mut tx, &budget, BudgetLevel::Hard, now)
+                    .await?
+            {
+                report.exhausted_notified.push(budget.id);
+            }
+        }
+        tx.commit().await?;
+        let exhausted = u64::try_from(report.exhausted_notified.len()).unwrap_or(u64::MAX);
+        self.metrics.budget_exhausted_total.inc_by(exhausted);
+
+        let mut tx = self.pool.begin().await?;
+        for issue_id in
+            issues::lock_queued_over_budget(&mut tx, now, self.config.batch_size).await?
+        {
+            issues::pause(&mut tx, issue_id, PauseReason::BudgetHard).await?;
+            report.paused.push(issue_id);
+        }
+        tx.commit().await?;
+
+        let mut conn = self.pool.acquire().await?;
+        for issue_id in issues::budget_paused(&mut conn, self.config.batch_size).await? {
+            if issues::resume_budget_paused(&mut conn, issue_id).await? {
+                report.resumed.push(issue_id);
+            }
+        }
+        Ok(report)
+    }
+
+    /// Agrega el aviso del nivel si es el primero del período; devuelve si lo agregó.
+    async fn notify_budget(
+        &self,
+        conn: &mut PgConnection,
+        budget: &BudgetStatus,
+        level: BudgetLevel,
+        now: DateTime<Utc>,
+    ) -> Result<bool, SchedulerError> {
+        let kind = match level {
+            BudgetLevel::Soft => "budget.soft_threshold",
+            BudgetLevel::Hard => "budget.exhausted",
+            BudgetLevel::Ok => return Ok(false),
+        };
+        let period_start = budget.period_start.format("%Y-%m-%dT%H:%MZ");
+        let appended = emit_internal(
+            conn,
+            budget.tenant_id,
+            kind,
+            Some(format!("{kind}:{}:{period_start}", budget.id)),
+            None,
+            now,
+            serde_json::json!({
+                "budget_id": budget.id,
+                "scope_kind": budget.scope.as_str(),
+                "scope_id": budget.scope_id,
+                "period": budget.period.as_str(),
+                "period_start": budget.period_start,
+                "limit_weighted": budget.limit_weighted,
+                "limit_cost_micros": budget.limit_cost_micros,
+                "spent_weighted": budget.spent_weighted,
+                "spent_cost_micros": budget.spent_cost_micros,
+                "soft_pct": budget.soft_pct,
+                "hard_pct": budget.hard_pct,
+            }),
+            format!("internal:budgets/{}", budget.id),
+        )
+        .await?;
+        let inserted = matches!(appended, AppendOutcome::Inserted { .. });
+        if inserted {
+            tracing::warn!(
+                budget_id = %budget.id,
+                scope = budget.scope.as_str(),
+                scope_id = %budget.scope_id,
+                level = level.as_str(),
+                spent = budget.spent_weighted,
+                limit = budget.limit_weighted,
+                "presupuesto: umbral cruzado"
+            );
+        }
+        Ok(inserted)
     }
 
     /// Job que cubre lo pendiente del issue (bloqueado por quien llama). El motivo (evento nuevo
@@ -360,8 +533,9 @@ impl Scheduler {
             IssueEvent::VerificationPassed
         };
         let state = issues::apply(&mut tx, issue_id, event).await?;
-        tx.commit().await?;
-        if event == IssueEvent::PendingEvents && state == IssueState::Queued {
+        let reentry = event == IssueEvent::PendingEvents && state == IssueState::Queued;
+        let state = self.after_verification(tx, issue_id, state).await?;
+        if reentry {
             self.metrics.pending_events_reentries_total.inc();
         }
         Ok(state)
@@ -379,8 +553,34 @@ impl Scheduler {
         if state == IssueState::Failed {
             jobs::supersede_queued(&mut tx, issue_id, None).await?;
         }
+        self.after_verification(tx, issue_id, state).await
+    }
+
+    /// Cierra el ciclo de la corrida verificada: fija su progreso con el estado en que quedó el
+    /// issue y, si volvió a `queued`, evalúa el breaker del issue. Confirma `tx`.
+    async fn after_verification(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        issue_id: IssueId,
+        state: IssueState,
+    ) -> Result<IssueState, SchedulerError> {
+        let settled = runs::settle_progress(&mut tx, issue_id, state).await?;
+        let mut trip = None;
+        let mut final_state = state;
+        if let Some(run) = &settled {
+            let now = self.now(&mut tx).await?;
+            trip = breaker::check_issue(&mut tx, issue_id, &self.config.breaker(&run.role), now)
+                .await?;
+            if trip.is_some() {
+                final_state = IssueState::Paused;
+            }
+        }
         tx.commit().await?;
-        Ok(state)
+        if let Some(run) = settled {
+            self.record_end(&run.role, run.progressed);
+        }
+        self.record_trips(trip.as_slice());
+        Ok(final_state)
     }
 
     /// Toma el próximo job listo, lo arrienda a `worker` por `ttl` y abre su corrida.
@@ -555,19 +755,85 @@ impl Scheduler {
                 RunEvent::AbortBudget,
                 RunOutcome::AbortedBudget,
             ),
-            JobOutcome::InfraFailure => {
-                let finished = self
-                    .expire_locked(&mut tx, &job, now, ExpiryCause::InfraFailure)
-                    .await?;
-                tx.commit().await?;
-                self.record_end(&job.role, finished.progressed);
-                return Ok(finished);
+            JobOutcome::ContextError => {
+                let transition =
+                    jobs::release_unrecoverable(&mut tx, job.id, BlockReason::ContextError).await?;
+                let finished = end_run(
+                    &mut tx,
+                    &job,
+                    transition,
+                    RunEvent::Fail,
+                    RunOutcome::Failed,
+                    now,
+                )
+                .await?;
+                // También cuenta para el breaker del rol (fallos seguidos, ADR-0022).
+                return self.close_with_breaker(tx, &job, finished, now).await;
+            }
+            JobOutcome::InfraFailure | JobOutcome::ProviderUnavailable { .. } => {
+                let cause = match outcome {
+                    JobOutcome::ProviderUnavailable { retry_after } => {
+                        ExpiryCause::ProviderUnavailable { retry_after }
+                    }
+                    _ => ExpiryCause::InfraFailure,
+                };
+                let finished = self.expire_locked(&mut tx, &job, now, cause).await?;
+                if matches!(cause, ExpiryCause::ProviderUnavailable { .. }) {
+                    // Falla del proveedor, no del agente: la acota el `RetryPlan` (backoff y
+                    // `provider_unavailable`), no el breaker (ADR-0022, ADR-0030).
+                    tx.commit().await?;
+                    self.record_end(&job.role, finished.progressed);
+                    return Ok(finished);
+                }
+                return self.close_with_breaker(tx, &job, finished, now).await;
             }
         };
         let finished = end_job(&mut tx, &job, job_event, run_event, run_outcome, now).await?;
+        self.close_with_breaker(tx, &job, finished, now).await
+    }
+
+    /// Evalúa el breaker del issue (si quedó `queued`) y del rol con la corrida recién
+    /// cerrada, confirma `tx` y registra métricas.
+    async fn close_with_breaker(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        job: &JobRecord,
+        mut finished: Finished,
+        now: DateTime<Utc>,
+    ) -> Result<Finished, SchedulerError> {
+        let trips = self
+            .check_breakers(&mut tx, job, &mut finished, now)
+            .await?;
         tx.commit().await?;
         self.record_end(&job.role, finished.progressed);
+        self.record_trips(&trips);
         Ok(finished)
+    }
+
+    async fn check_breakers(
+        &self,
+        conn: &mut PgConnection,
+        job: &JobRecord,
+        finished: &mut Finished,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<BreakerTrip>, SchedulerError> {
+        let config = self.config.breaker(&job.role);
+        let mut trips = Vec::new();
+        if finished.issue == IssueState::Queued
+            && let Some(trip) = breaker::check_issue(conn, job.issue_id, &config, now).await?
+        {
+            if let BreakerTrip::Issue { reason, .. } = &trip {
+                finished.paused_by_breaker = Some(*reason);
+            }
+            finished.issue = IssueState::Paused;
+            trips.push(trip);
+        }
+        if let Some(run_id) = finished.run_id {
+            trips.extend(
+                breaker::check_role(conn, job.tenant_id, &job.role, run_id, &config, now).await?,
+            );
+        }
+        Ok(trips)
     }
 
     /// Cancelación humana de un job arrendado: job `cancelled`, issue `blocked` (ADR-0014).
@@ -600,10 +866,15 @@ impl Scheduler {
         let cutoff = now - self.delta(self.config.lease.grace)?;
         let mut report = ReapReport::default();
         let mut ends = Vec::new();
+        let mut trips = Vec::new();
         for job in jobs::lock_expired(&mut tx, cutoff, self.config.batch_size).await? {
-            let finished = self
+            let mut finished = self
                 .expire_locked(&mut tx, &job, now, ExpiryCause::LeaseExpired)
                 .await?;
+            trips.extend(
+                self.check_breakers(&mut tx, &job, &mut finished, now)
+                    .await?,
+            );
             match finished.job {
                 JobState::Failed => report.failed.push(job.id),
                 JobState::Queued | JobState::Leased | JobState::Completed | JobState::Cancelled => {
@@ -616,6 +887,7 @@ impl Scheduler {
         for (role, progressed) in ends {
             self.record_end(&role, progressed);
         }
+        self.record_trips(&trips);
         Ok(report)
     }
 
@@ -626,6 +898,9 @@ impl Scheduler {
         now: DateTime<Utc>,
         cause: ExpiryCause,
     ) -> Result<Finished, SchedulerError> {
+        // ADR-0014: `attempts` cuenta leases vencidos y el lease que vence con
+        // `attempts == max_attempts` agota el job. Hay `max_attempts` reintentos además de la
+        // primera corrida: con `max_attempts = 3`, cuatro corridas.
         let exhausted = job.attempts >= job.max_attempts;
         let event = if exhausted {
             JobEvent::ExhaustLease
@@ -635,11 +910,35 @@ impl Scheduler {
             jobs::supersede_queued(conn, job.issue_id, Some(job.id)).await?;
             JobEvent::ExpireLease
         };
-        let finished = end_job(conn, job, event, RunEvent::Fail, cause.run_outcome(), now).await?;
+        let block = match cause {
+            ExpiryCause::ProviderUnavailable { .. } if exhausted => {
+                Some(BlockReason::ProviderUnavailable)
+            }
+            ExpiryCause::LeaseExpired
+            | ExpiryCause::InfraFailure
+            | ExpiryCause::ProviderUnavailable { .. } => None,
+        };
+        let finished = end_job_with(
+            conn,
+            job,
+            event,
+            RunEvent::Fail,
+            cause.run_outcome(),
+            now,
+            block,
+        )
+        .await?;
         if exhausted {
             emit_job_failed(conn, job, cause, now).await?;
+        } else if let ExpiryCause::ProviderUnavailable { retry_after } = cause {
+            jobs::set_not_before(conn, job.id, now + self.delta(retry_after)?).await?;
         }
         Ok(finished)
+    }
+
+    fn record_trips(&self, trips: &[BreakerTrip]) {
+        let n = u64::try_from(trips.len()).unwrap_or(u64::MAX);
+        self.metrics.breaker_trips_total.inc_by(n);
     }
 
     fn record_end(&self, role: &str, progressed: Option<bool>) {
@@ -673,22 +972,55 @@ async fn end_job(
     outcome: RunOutcome,
     now: DateTime<Utc>,
 ) -> Result<Finished, SchedulerError> {
-    let transition = jobs::release(conn, job.id, job_event).await?;
-    let progressed = match runs::active_for_job(conn, job.id).await? {
+    end_job_with(conn, job, job_event, run_event, outcome, now, None).await
+}
+
+/// `end_job` con el motivo de bloqueo de un job agotado (`None`: el del evento).
+async fn end_job_with(
+    conn: &mut PgConnection,
+    job: &JobRecord,
+    job_event: JobEvent,
+    run_event: RunEvent,
+    outcome: RunOutcome,
+    now: DateTime<Utc>,
+    exhausted_reason: Option<BlockReason>,
+) -> Result<Finished, SchedulerError> {
+    let transition = match exhausted_reason {
+        Some(reason) => jobs::release_unrecoverable(conn, job.id, reason).await?,
+        None => jobs::release(conn, job.id, job_event).await?,
+    };
+    end_run(conn, job, transition, run_event, outcome, now).await
+}
+
+/// Cierra la corrida activa del job después de su transición.
+async fn end_run(
+    conn: &mut PgConnection,
+    job: &JobRecord,
+    transition: jobs::JobTransition,
+    run_event: RunEvent,
+    outcome: RunOutcome,
+    now: DateTime<Utc>,
+) -> Result<Finished, SchedulerError> {
+    let (progressed, run_id) = match runs::active_for_job(conn, job.id).await? {
         Some(run) => {
             let end = RunEnd {
                 outcome,
                 ended_at: now,
                 issue_state: transition.issue,
             };
-            runs::end(conn, run.id, run_event, end).await?.progressed
+            (
+                runs::end(conn, run.id, run_event, end).await?.progressed,
+                Some(run.id),
+            )
         }
-        None => None,
+        None => (None, None),
     };
     Ok(Finished {
         job: transition.job,
         issue: transition.issue,
         progressed,
+        run_id,
+        paused_by_breaker: None,
     })
 }
 
@@ -704,20 +1036,14 @@ async fn emit_job_failed(
             entity: "issue",
             id: job.issue_id.as_uuid(),
         })?;
-    // El dominio no genera ids; el del evento interno lo da Postgres.
-    let id: uuid::Uuid = sqlx::query_scalar("SELECT gen_random_uuid()")
-        .fetch_one(&mut *conn)
-        .await?;
-    let event = CanonicalEvent {
-        id: EventId::from_uuid(id),
-        tenant_id: job.tenant_id,
-        source: EventSource::Internal,
-        kind: EventKind::new("job.failed"),
-        dedupe_key: DedupeKey::new(format!("job.failed:{}", job.id)),
-        correlation_id: issue.correlation_id,
-        occurred_at: now,
-        subject: Subject::default(),
-        payload: serde_json::json!({
+    emit_internal(
+        conn,
+        job.tenant_id,
+        "job.failed",
+        Some(format!("job.failed:{}", job.id)),
+        Some(issue.correlation_id),
+        now,
+        serde_json::json!({
             "job_id": job.id,
             "issue_id": job.issue_id,
             "role": job.role,
@@ -725,8 +1051,40 @@ async fn emit_job_failed(
             "max_attempts": job.max_attempts,
             "reason": cause.as_str(),
         }),
-        raw_ref: RawRef::new(format!("internal:jobs/{}", job.id)),
-    };
-    events::append(conn, &event).await?;
+        format!("internal:jobs/{}", job.id),
+    )
+    .await?;
     Ok(())
+}
+
+/// Agrega un evento interno al log. El dominio no genera ids: el del evento (y el
+/// `correlation_id` si no viene) los da Postgres. Sin `dedupe_key`, una nueva por evento.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn emit_internal(
+    conn: &mut PgConnection,
+    tenant_id: TenantId,
+    kind: &str,
+    dedupe_key: Option<String>,
+    correlation_id: Option<CorrelationId>,
+    now: DateTime<Utc>,
+    payload: serde_json::Value,
+    raw_ref: String,
+) -> Result<AppendOutcome, SchedulerError> {
+    let (id, correlation): (uuid::Uuid, uuid::Uuid) =
+        sqlx::query_as("SELECT gen_random_uuid(), gen_random_uuid()")
+            .fetch_one(&mut *conn)
+            .await?;
+    let event = CanonicalEvent {
+        id: EventId::from_uuid(id),
+        tenant_id,
+        source: EventSource::Internal,
+        kind: EventKind::new(kind),
+        dedupe_key: DedupeKey::new(dedupe_key.unwrap_or_else(|| format!("{kind}:{id}"))),
+        correlation_id: correlation_id.unwrap_or(CorrelationId::from_uuid(correlation)),
+        occurred_at: now,
+        subject: Subject::default(),
+        payload,
+        raw_ref: RawRef::new(raw_ref),
+    };
+    Ok(events::append(conn, &event).await?)
 }

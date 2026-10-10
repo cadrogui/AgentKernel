@@ -7,23 +7,38 @@
 //!   auth, scopes, tenant y auditoría que cualquier otro cliente;
 //! - la administración de keys (`key create|revoke`) va directo a la base con el rol
 //!   administrativo (`AK_ADMIN_DATABASE_URL`): es lo que da origen a las keys, así que no puede
-//!   depender de una;
+//!   depender de una; el alta y la baja de hooks salientes (`hooks add|disable`, ADR-0032) también:
+//!   registrar un destino es poder humano (L-077). La DLQ (`hooks dlq`) se lee por la API;
+//! - presupuestos y reset del breaker (`budget`, `budget set`, `breaker reset`) van a la base con
+//!   el rol de operador (`AK_OPERATOR_DATABASE_URL`, ADR-0022): son poder humano;
 //! - `policy check` será local y sin red (E6-S2).
 //!
-//! Los subcomandos cuyas historias no están en main (`budget`, `breaker reset`, `pause`,
-//! `resume`, `policy check`) existen y fallan con [`EXIT_PENDING`] y la historia que los completa.
+//! Los subcomandos cuyas historias no están en main (`pause`, `resume`, `policy check`) existen
+//! y fallan con [`EXIT_PENDING`] y la historia que los completa.
+
+mod operator;
+
+pub use operator::{
+    BreakerTarget, BudgetRequest, BudgetView, OPERATOR_URL_VAR, budget_report, render_budgets,
+    reset_breaker, set_budget,
+};
 
 use std::fmt::Write as _;
 
 use ak_api::Scope;
 use ak_api::dto::{
-    ApprovalDecision, CreateIssue, Event, EventPage, Issue, IssuePage, IssueStateDto, LedgerPage,
-    Run, RunPage, Stats, StatsPeriodDto,
+    ApprovalDecision, CreateIssue, DeadLetter, DeadLetterPage, Event, EventPage, Issue, IssuePage,
+    IssueStateDto, LedgerPage, Run, RunPage, Stats, StatsPeriodDto,
 };
 use ak_api::error::ErrorBody;
+use ak_api::objectives::{
+    ComparatorDto, CreateKeyResult, CreateObjective, KeyResult, MetricSourceDto, Objective,
+    ObjectivePage, ObjectiveStatusDto,
+};
 use ak_domain::TenantId;
-use ak_store::{PgPool, StoreError, api_keys};
+use ak_store::{PgPool, StoreError, api_keys, hooks};
 use ak_telemetry::Secret;
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
@@ -75,6 +90,10 @@ pub enum CliError {
     Random(String),
     #[error("no hay una key vigente con prefijo {0}")]
     KeyNotFound(String),
+    #[error("no hay una suscripción habilitada con nombre {0}")]
+    HookNotFound(String),
+    #[error("ledger: {0}")]
+    Ledger(String),
 }
 
 impl CliError {
@@ -82,7 +101,7 @@ impl CliError {
         match self {
             Self::Usage(_) | Self::Config(_) => EXIT_USAGE,
             Self::Pending { .. } => EXIT_PENDING,
-            Self::KeyNotFound(_) => EXIT_NOT_FOUND,
+            Self::KeyNotFound(_) | Self::HookNotFound(_) => EXIT_NOT_FOUND,
             Self::Api { status, .. } => match status {
                 400 | 422 => EXIT_USAGE,
                 401 => EXIT_UNAUTHENTICATED,
@@ -92,9 +111,12 @@ impl CliError {
                 501 => EXIT_PENDING,
                 _ => EXIT_FAILURE,
             },
-            Self::Http(_) | Self::Store(_) | Self::Db(_) | Self::Json(_) | Self::Random(_) => {
-                EXIT_FAILURE
-            }
+            Self::Http(_)
+            | Self::Store(_)
+            | Self::Db(_)
+            | Self::Json(_)
+            | Self::Random(_)
+            | Self::Ledger(_) => EXIT_FAILURE,
         }
     }
 }
@@ -103,21 +125,35 @@ pub const USAGE: &str = "uso: akctl <subcomando> [--json]
   status                                   resumen del tenant de la key
   issues [--state <s>] [--role <r>] [--limit <n>]
   issue create --role <rol> --title <t> [--body <b>] [--verify-cmd <cmd>]
-               [--max-attempts <n>] [--priority <n>]
+               [--max-attempts <n>] [--priority <n>] [--objective <id>]
   issue show <id>
+  objectives [--status active|done|closed] [--limit <n>]
+  objective show <id>
+  objective create --title <t> --owner-role <rol> --kr '<métrica> <op> <target> <fuente> <consulta>'
+                   [--kr ...] [--description <d>] [--deadline <RFC 3339>]
+                   [--stall-after-runs <n>] [--stall-after-days <n>]
+  objective kr add <id> --metric <m> --op <op> --target <n> --source <fuente> --query <q>
+  objective close <id>                     cierre humano (operate)
+                   op: <, <=, >, >=, ==; fuente: verifier, prometheus, forge
   issue reopen <id>                        reapertura humana de un issue blocked (operate)
   runs [--issue <id>] [--limit <n>]
   stats [--period day|month|all]
   events replay [--after <seq>] [--kind <k>] [--limit <n>]
   approve <id> --hash <sha256> [--comment <c>]
   reject <id> --hash <sha256> [--comment <c>]
-  budget ...                               pendiente de E5-S2
-  breaker reset ...                        pendiente de E5-S3
+  budget                                   presupuestos con consumo y remanente
+  budget set --scope <tenant|objective:<uuid>|role:<rol>|procedure:<n>> --period <day|month>
+             --limit <tokens ponderados> --actor <humano> [--cost-limit <µUSD>] [--soft <%>] [--hard <%>]
+  breaker reset (--issue <id> | --role <rol>) --actor <humano>
   pause ... | resume ...                   pendiente de E5-S3
   policy check --tool <t> --input <json>   pendiente de E6-S2
   key create --owner <humano> --scopes <read,operate,approve> [--label <texto>]
   key revoke <prefijo> --by <humano>
-API: AK_API_URL (por defecto http://127.0.0.1:8080) y AK_API_KEY. Keys: AK_ADMIN_DATABASE_URL.
+  hooks add --name <n> --url <https://...> --kinds <issue.*,run.finished,...> --by <humano>
+  hooks disable <nombre> --by <humano>
+  hooks dlq [--limit <n>]                  entregas de hooks salientes que agotaron los intentos
+API: AK_API_URL (por defecto http://127.0.0.1:8080) y AK_API_KEY. Keys y hooks add|disable: AK_ADMIN_DATABASE_URL.
+Presupuestos y breaker: AK_OPERATOR_DATABASE_URL.
 Salida: 0 ok, 1 falla, 2 uso, 3 sin auth, 4 sin scope, 5 no existe, 6 conflicto, 7 pendiente.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +165,8 @@ pub struct IssueRequest {
     pub verify_cmd: Option<String>,
     pub max_attempts: u32,
     pub priority: i32,
+    /// Objetivo al que contribuye el issue (E8-S3).
+    pub objective_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,7 +177,17 @@ pub struct KeyRequest {
     pub label: String,
 }
 
+/// Alta de un hook saliente (rol administrativo, ADR-0032).
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookRequest {
+    pub name: String,
+    pub url: String,
+    pub kinds: Vec<String>,
+    /// Humano que la registra (queda en `hook_subscription.created`).
+    pub by: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     Status,
     Issues {
@@ -174,13 +222,44 @@ pub enum Command {
         prefix: String,
         by: String,
     },
+    AddHook(HookRequest),
+    DisableHook {
+        name: String,
+        by: String,
+    },
+    HooksDlq {
+        limit: u32,
+    },
+    Objectives {
+        status: Option<ObjectiveStatusDto>,
+        limit: u32,
+    },
+    ObjectiveShow(Uuid),
+    CreateObjective(CreateObjective),
+    AddKeyResult {
+        objective: Uuid,
+        key_result: CreateKeyResult,
+    },
+    CloseObjective(Uuid),
+    Budgets,
+    SetBudget(BudgetRequest),
+    ResetBreaker {
+        target: BreakerTarget,
+        actor: String,
+    },
 }
 
 impl Command {
     /// Transporte que necesita el comando (decide qué variables de entorno se leen).
     pub fn transport(&self) -> Transport {
         match self {
-            Self::CreateKey(_) | Self::RevokeKey { .. } => Transport::AdminDatabase,
+            Self::CreateKey(_)
+            | Self::RevokeKey { .. }
+            | Self::AddHook(_)
+            | Self::DisableHook { .. } => Transport::AdminDatabase,
+            Self::Budgets | Self::SetBudget(_) | Self::ResetBreaker { .. } => {
+                Transport::OperatorDatabase
+            }
             Self::Pending { .. } => Transport::None,
             Self::Status
             | Self::Issues { .. }
@@ -190,7 +269,13 @@ impl Command {
             | Self::Runs { .. }
             | Self::Stats(_)
             | Self::EventsReplay { .. }
-            | Self::Decide { .. } => Transport::Api,
+            | Self::Decide { .. }
+            | Self::HooksDlq { .. }
+            | Self::Objectives { .. }
+            | Self::ObjectiveShow(_)
+            | Self::CreateObjective(_)
+            | Self::AddKeyResult { .. }
+            | Self::CloseObjective(_) => Transport::Api,
         }
     }
 }
@@ -199,11 +284,13 @@ impl Command {
 pub enum Transport {
     Api,
     AdminDatabase,
+    /// Rol `agentkernel_operator`: presupuestos y reset del breaker (ADR-0022).
+    OperatorDatabase,
     None,
 }
 
 /// Comando y si la salida va en JSON (`--json` en cualquier posición).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Invocation {
     pub command: Command,
     pub json: bool,
@@ -289,6 +376,37 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, CliError> {
             [id] => Command::IssueShow(parse_uuid(id, "id")?),
             _ => return Err(usage("uso: akctl issue show <id>")),
         },
+        (Some("objectives"), _) => {
+            let f = flags(&args[1..], &["--status", "--limit"])?;
+            Command::Objectives {
+                status: one(&f, "--status")
+                    .map(|s| parse_enum(&s, "--status", "active, done y closed"))
+                    .transpose()?,
+                limit: parse_limit(one(&f, "--limit"))?.unwrap_or(DEFAULT_LIST_LIMIT),
+            }
+        }
+        (Some("objective"), Some("show")) => match &args[2..] {
+            [id] => Command::ObjectiveShow(parse_uuid(id, "id")?),
+            _ => return Err(usage("uso: akctl objective show <id>")),
+        },
+        (Some("objective"), Some("close")) => match &args[2..] {
+            [id] => Command::CloseObjective(parse_uuid(id, "id")?),
+            _ => return Err(usage("uso: akctl objective close <id>")),
+        },
+        (Some("objective"), Some("create")) => {
+            Command::CreateObjective(parse_objective_create(&args[2..])?)
+        }
+        (Some("objective"), Some("kr")) if word(2) == Some("add") => {
+            let objective = parse_uuid(
+                args.get(3)
+                    .ok_or_else(|| usage("uso: akctl objective kr add <id> ..."))?,
+                "id",
+            )?;
+            Command::AddKeyResult {
+                objective,
+                key_result: parse_kr_flags(&args[4..])?,
+            }
+        }
         (Some("issue"), Some("reopen")) => match &args[2..] {
             [id] => Command::ReopenIssue(parse_uuid(id, "id")?),
             _ => return Err(usage("uso: akctl issue reopen <id>")),
@@ -338,21 +456,23 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, CliError> {
                 },
             }
         }
-        (Some("budget"), _) => Command::Pending {
-            command: "akctl budget",
-            story: "E5-S2 (presupuestos)",
-        },
-        (Some("breaker"), Some("reset")) => Command::Pending {
-            command: "akctl breaker reset",
-            story: "E5-S3 (circuit breakers)",
-        },
+        (Some("budget"), Some("set")) => {
+            Command::SetBudget(operator::parse_budget_set(&args[2..]).map_err(|m| usage(&m))?)
+        }
+        (Some("budget"), None) => Command::Budgets,
+        (Some("budget"), _) => return Err(usage("uso: akctl budget [set ...]")),
+        (Some("breaker"), Some("reset")) => {
+            let (target, actor) =
+                operator::parse_breaker_reset(&args[2..]).map_err(|m| usage(&m))?;
+            Command::ResetBreaker { target, actor }
+        }
         (Some(verb @ ("pause" | "resume")), _) => Command::Pending {
             command: if verb == "pause" {
                 "akctl pause"
             } else {
                 "akctl resume"
             },
-            story: "E5-S3 (la pausa de un rol todavía vive en memoria del worker)",
+            story: "E9 (pausa manual de un rol; la del breaker y la cuota ya se persisten, ADR-0022)",
         },
         (Some("policy"), Some("check")) => Command::Pending {
             command: "akctl policy check",
@@ -366,6 +486,20 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, CliError> {
             },
             _ => return Err(usage("uso: akctl key revoke <prefijo> --by <humano>")),
         },
+        (Some("hooks"), Some("add")) => Command::AddHook(parse_hook_add(&args[2..])?),
+        (Some("hooks"), Some("disable")) => match &args[2..] {
+            [name, flag, by] if flag == "--by" && !by.trim().is_empty() => Command::DisableHook {
+                name: name.clone(),
+                by: by.clone(),
+            },
+            _ => return Err(usage("uso: akctl hooks disable <nombre> --by <humano>")),
+        },
+        (Some("hooks"), Some("dlq")) => {
+            let f = flags(&args[2..], &["--limit"])?;
+            Command::HooksDlq {
+                limit: parse_limit(one(&f, "--limit"))?.unwrap_or(DEFAULT_LIST_LIMIT),
+            }
+        }
         _ => return Err(usage("subcomando desconocido")),
     };
     Ok(Invocation { command, json })
@@ -381,6 +515,7 @@ fn parse_issue_create(rest: &[String]) -> Result<IssueRequest, CliError> {
             "--verify-cmd",
             "--max-attempts",
             "--priority",
+            "--objective",
         ],
     )?;
     let required = |name: &str| {
@@ -407,6 +542,164 @@ fn parse_issue_create(rest: &[String]) -> Result<IssueRequest, CliError> {
             })
             .transpose()?
             .unwrap_or(0),
+        objective_id: one(&f, "--objective")
+            .map(|v| parse_uuid(&v, "--objective"))
+            .transpose()?,
+    })
+}
+
+fn parse_comparator(raw: &str) -> Result<ComparatorDto, CliError> {
+    parse_enum(raw, "el comparador", "<, <=, >, >= y ==")
+}
+
+fn parse_source(raw: &str) -> Result<MetricSourceDto, CliError> {
+    parse_enum(raw, "la fuente", "verifier, prometheus y forge")
+}
+
+fn parse_target(raw: &str) -> Result<f64, CliError> {
+    raw.parse::<f64>()
+        .ok()
+        .filter(|t| t.is_finite())
+        .ok_or_else(|| usage("el target debe ser un número finito"))
+}
+
+/// `--kr '<métrica> <op> <target> <fuente> <consulta>'`: la consulta es el resto (puede tener
+/// espacios).
+fn parse_kr_spec(spec: &str) -> Result<CreateKeyResult, CliError> {
+    let mut rest = spec;
+    let mut next = |what: &str| {
+        let trimmed = rest.trim_start();
+        let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        let (word, tail) = trimmed.split_at(end);
+        rest = tail;
+        if word.is_empty() {
+            Err(usage(&format!(
+                "--kr: falta {what} ('<métrica> <op> <target> <fuente> <consulta>')"
+            )))
+        } else {
+            Ok(word)
+        }
+    };
+    let metric = next("la métrica")?.to_owned();
+    let comparator = parse_comparator(next("el comparador")?)?;
+    let target = parse_target(next("el target")?)?;
+    let source = parse_source(next("la fuente")?)?;
+    let query = rest.trim().to_owned();
+    if query.is_empty() {
+        return Err(usage("--kr: falta la consulta"));
+    }
+    Ok(CreateKeyResult {
+        metric,
+        comparator,
+        target,
+        source,
+        query,
+    })
+}
+
+fn parse_kr_flags(rest: &[String]) -> Result<CreateKeyResult, CliError> {
+    let f = flags(
+        rest,
+        &["--metric", "--op", "--target", "--source", "--query"],
+    )?;
+    let required = |name: &str| {
+        one(&f, name)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| usage(&format!("falta {name}")))
+    };
+    Ok(CreateKeyResult {
+        metric: required("--metric")?,
+        comparator: parse_comparator(&required("--op")?)?,
+        target: parse_target(&required("--target")?)?,
+        source: parse_source(&required("--source")?)?,
+        query: required("--query")?,
+    })
+}
+
+fn parse_objective_create(rest: &[String]) -> Result<CreateObjective, CliError> {
+    let f = flags(
+        rest,
+        &[
+            "--title",
+            "--owner-role",
+            "--description",
+            "--deadline",
+            "--stall-after-runs",
+            "--stall-after-days",
+            "--kr",
+        ],
+    )?;
+    let required = |name: &str| {
+        one(&f, name)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| usage(&format!("falta {name}")))
+    };
+    let number = |name: &str| {
+        one(&f, name)
+            .map(|v| {
+                v.parse::<u32>()
+                    .map_err(|_| usage(&format!("{name} debe ser un entero positivo")))
+            })
+            .transpose()
+    };
+    let key_results = f
+        .iter()
+        .filter(|(flag, _)| *flag == "--kr")
+        .map(|(_, spec)| parse_kr_spec(spec))
+        .collect::<Result<Vec<_>, _>>()?;
+    if key_results.is_empty() {
+        return Err(usage("un objetivo lleva al menos un --kr"));
+    }
+    Ok(CreateObjective {
+        title: required("--title")?,
+        description: one(&f, "--description").unwrap_or_default(),
+        owner_role: required("--owner-role")?,
+        deadline: one(&f, "--deadline")
+            .map(|d| {
+                DateTime::parse_from_rfc3339(&d)
+                    .map(|d| d.with_timezone(&Utc))
+                    .map_err(|_| usage("--deadline va en RFC 3339 (2026-12-31T00:00:00Z)"))
+            })
+            .transpose()?,
+        stall_after_runs: number("--stall-after-runs")?,
+        stall_after_days: number("--stall-after-days")?,
+        key_results,
+    })
+}
+
+fn parse_hook_add(rest: &[String]) -> Result<HookRequest, CliError> {
+    let f = flags(rest, &["--name", "--url", "--kinds", "--by"])?;
+    let required = |name: &str| {
+        one(&f, name)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| usage(&format!("falta {name}")))
+    };
+    let name = required("--name")?;
+    if !ak_hooks::config::valid_name(&name) {
+        return Err(usage(
+            "--name: minúsculas, dígitos y guiones, empezando con letra (≤ 63)",
+        ));
+    }
+    let kinds: Vec<String> = required("--kinds")?
+        .split(',')
+        .map(|k| k.trim().to_owned())
+        .filter(|k| !k.is_empty())
+        .collect();
+    if kinds.is_empty()
+        || !kinds
+            .iter()
+            .all(|k| ak_hooks::config::valid_kind_pattern(k))
+    {
+        return Err(usage(
+            "--kinds acepta kinds exactos o `familia.*` de issue, run, approval y objective",
+        ));
+    }
+    Ok(HookRequest {
+        name,
+        url: required("--url")?,
+        kinds,
+        by: required("--by")?,
     })
 }
 
@@ -715,6 +1008,48 @@ fn to_json<T: Serialize>(value: &T) -> Result<String, CliError> {
     Ok(format!("{}\n", serde_json::to_string_pretty(value)?))
 }
 
+fn render_objective(o: &Objective) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "  {}  {:<7} rol {:<9} «{}»",
+        o.id,
+        label(&o.status),
+        o.owner_role,
+        o.title
+    );
+    let stalled = o
+        .stalled_at
+        .map(|t| format!(", estancado desde {}", t.to_rfc3339()))
+        .unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "      corridas sin progreso {}/{}{stalled}",
+        o.runs_without_progress, o.stall_after_runs
+    );
+    for k in &o.key_results {
+        let current = k
+            .current
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "-".to_owned());
+        let error = k
+            .last_error
+            .as_deref()
+            .map(|e| format!("  error: {e}"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "      KR {} {} {}  actual {current}  {}  [{}]{error}",
+            k.metric,
+            label(&k.comparator),
+            k.target,
+            if k.met { "cumplido" } else { "pendiente" },
+            label(&k.source)
+        );
+    }
+    out
+}
+
 fn render_issue(i: &Issue) -> String {
     let mut out = String::new();
     issue_line(&mut out, i);
@@ -776,6 +1111,7 @@ pub async fn run_api(api: &ApiClient, command: &Command, json: bool) -> Result<S
                         verify_cmd: request.verify_cmd.clone(),
                         max_attempts: Some(request.max_attempts),
                         priority: Some(request.priority),
+                        objective_id: request.objective_id,
                     },
                 )
                 .await?;
@@ -844,10 +1180,172 @@ pub async fn run_api(api: &ApiClient, command: &Command, json: bool) -> Result<S
                 .await?;
             Ok(format!("aprobación {id}: {action} registrado\n"))
         }
+        Command::HooksDlq { limit } => {
+            let items = collect_pages(
+                api,
+                "/v1/hooks/dead-letters",
+                Vec::new(),
+                *limit,
+                |p: DeadLetterPage| (p.items, p.next_cursor),
+            )
+            .await?;
+            if json {
+                return to_json(&items);
+            }
+            let mut out = String::new();
+            if items.is_empty() {
+                let _ = writeln!(out, "(DLQ vacía)");
+            }
+            for d in &items {
+                dead_letter_line(&mut out, d);
+            }
+            Ok(out)
+        }
+        Command::Objectives { status, limit } => {
+            let query = status
+                .map(|s| vec![("status", label(&s))])
+                .unwrap_or_default();
+            let items = collect_pages(api, "/v1/objectives", query, *limit, |p: ObjectivePage| {
+                (p.items, p.next_cursor)
+            })
+            .await?;
+            if json {
+                return to_json(&items);
+            }
+            let mut out = String::new();
+            if items.is_empty() {
+                let _ = writeln!(out, "(ningún objetivo)");
+            }
+            for o in &items {
+                out.push_str(&render_objective(o));
+            }
+            Ok(out)
+        }
+        Command::ObjectiveShow(id) => {
+            let o: Objective = api.get(&format!("/v1/objectives/{id}"), &[]).await?;
+            if json {
+                to_json(&o)
+            } else {
+                Ok(render_objective(&o))
+            }
+        }
+        Command::CreateObjective(request) => {
+            let o: Objective = api.post("/v1/objectives", request).await?;
+            if json {
+                to_json(&o)
+            } else {
+                Ok(format!("objetivo creado\n{}", render_objective(&o)))
+            }
+        }
+        Command::AddKeyResult {
+            objective,
+            key_result,
+        } => {
+            let kr: KeyResult = api
+                .post(
+                    &format!("/v1/objectives/{objective}/key_results"),
+                    key_result,
+                )
+                .await?;
+            if json {
+                to_json(&kr)
+            } else {
+                Ok(format!("KR {} agregado al objetivo {objective}\n", kr.id))
+            }
+        }
+        Command::CloseObjective(id) => {
+            let o: Objective = api
+                .post_empty(&format!("/v1/objectives/{id}/close"))
+                .await?;
+            if json {
+                to_json(&o)
+            } else {
+                Ok(format!(
+                    "objetivo {} cerrado (estado {})\n",
+                    o.id,
+                    label(&o.status)
+                ))
+            }
+        }
         Command::Pending { command, story } => Err(CliError::Pending { command, story }),
-        Command::CreateKey(_) | Command::RevokeKey { .. } => Err(CliError::Usage(
-            "la administración de keys va por la base, no por la API".to_owned(),
+        Command::CreateKey(_)
+        | Command::RevokeKey { .. }
+        | Command::AddHook(_)
+        | Command::DisableHook { .. } => Err(CliError::Usage(
+            "la administración de keys y hooks va por la base, no por la API".to_owned(),
         )),
+        Command::Budgets | Command::SetBudget(_) | Command::ResetBreaker { .. } => {
+            Err(CliError::Usage(
+                "presupuestos y breaker van por la base con el rol de operador".to_owned(),
+            ))
+        }
+    }
+}
+
+fn dead_letter_line(out: &mut String, d: &DeadLetter) {
+    let status = d
+        .last_status
+        .map_or_else(|| "---".to_owned(), |s| s.to_string());
+    let _ = writeln!(
+        out,
+        "{}  {:<16} {:<22} seq={:<6} intentos={:<3} {status} {}  evento {}",
+        d.dead_at.to_rfc3339(),
+        d.subscription,
+        d.kind,
+        d.seq,
+        d.attempts,
+        d.last_error.as_deref().unwrap_or(""),
+        d.event_id,
+    );
+}
+
+/// Suscripción creada.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CreatedHook {
+    pub id: Uuid,
+    pub name: String,
+    /// Variable donde `ak-server` espera el secreto de firma.
+    pub secret_var: String,
+}
+
+/// Registra el hook con el rol administrativo. Antes valida la URL como lo hará el despachador:
+/// `https` (o `http` con `AK_HOOKS_ALLOW_HTTP=true`) y, si el host es una IP literal, la guarda
+/// SSRF con la allowlist de `AK_HOOKS_ALLOW_CIDRS`. Los nombres de host se verifican en cada
+/// entrega.
+pub async fn add_hook(
+    admin: &PgPool,
+    tenant: TenantId,
+    request: &HookRequest,
+    allow_http: bool,
+    allow_cidrs: &[ak_hooks::config::IpNet],
+) -> Result<CreatedHook, CliError> {
+    ak_hooks::guard::check_destination(&request.url, allow_http, allow_cidrs)
+        .map_err(|err| CliError::Usage(format!("--url: {err}")))?;
+    let mut conn = admin.acquire().await?;
+    let id = hooks::create_subscription(
+        &mut conn,
+        &hooks::NewSubscription {
+            tenant_id: tenant,
+            name: request.name.clone(),
+            url: request.url.clone(),
+            kinds: request.kinds.clone(),
+            created_by: request.by.clone(),
+        },
+    )
+    .await?;
+    Ok(CreatedHook {
+        id,
+        name: request.name.clone(),
+        secret_var: ak_hooks::config::secret_var(&request.name),
+    })
+}
+
+pub async fn disable_hook(admin: &PgPool, name: &str, by: &str) -> Result<(), CliError> {
+    let mut conn = admin.acquire().await?;
+    if hooks::disable_subscription(&mut conn, name, by).await? {
+        Ok(())
+    } else {
+        Err(CliError::HookNotFound(name.to_owned()))
     }
 }
 
@@ -992,6 +1490,7 @@ mod tests {
                 verify_cmd: Some("test -f x".into()),
                 max_attempts: DEFAULT_MAX_ATTEMPTS,
                 priority: 0,
+                objective_id: None,
             })
         );
     }
@@ -1048,12 +1547,167 @@ mod tests {
     }
 
     #[test]
+    fn parses_hooks_commands() {
+        assert_eq!(
+            parse(&[
+                "hooks",
+                "add",
+                "--name",
+                "crm",
+                "--url",
+                "https://x.example.com/h",
+                "--kinds",
+                "issue.*, run.finished",
+                "--by",
+                "ana",
+            ])
+            .unwrap(),
+            Command::AddHook(HookRequest {
+                name: "crm".to_owned(),
+                url: "https://x.example.com/h".to_owned(),
+                kinds: vec!["issue.*".to_owned(), "run.finished".to_owned()],
+                by: "ana".to_owned(),
+            })
+        );
+        let disable = parse(&["hooks", "disable", "crm", "--by", "ana"]).unwrap();
+        assert_eq!(disable.transport(), Transport::AdminDatabase);
+        let dlq = parse(&["hooks", "dlq", "--limit", "5"]).unwrap();
+        assert_eq!(dlq, Command::HooksDlq { limit: 5 });
+        assert_eq!(dlq.transport(), Transport::Api);
+    }
+
+    #[test]
+    fn parses_objective_commands() {
+        let id = "6f1a0000-0000-7000-8000-000000000000";
+        let uuid: Uuid = id.parse().unwrap();
+        let cmd = parse(&[
+            "objective",
+            "create",
+            "--title",
+            "API rápida",
+            "--owner-role",
+            "dev",
+            "--kr",
+            "p95_latency_ms < 300 prometheus histogram_quantile(0.95, sum(rate(x[5m])) by (le))",
+            "--kr",
+            "issues >= 2 verifier issues_done",
+            "--stall-after-runs",
+            "3",
+        ])
+        .unwrap();
+        let Command::CreateObjective(o) = &cmd else {
+            panic!("{cmd:?}");
+        };
+        assert_eq!(o.stall_after_runs, Some(3));
+        assert_eq!(o.key_results.len(), 2);
+        assert_eq!(o.key_results[0].comparator, ComparatorDto::Lt);
+        assert_eq!(o.key_results[0].target, 300.0);
+        assert_eq!(o.key_results[0].source, MetricSourceDto::Prometheus);
+        assert_eq!(
+            o.key_results[0].query,
+            "histogram_quantile(0.95, sum(rate(x[5m])) by (le))"
+        );
+        assert_eq!(o.key_results[1].query, "issues_done");
+        assert_eq!(cmd.transport(), Transport::Api);
+        assert_eq!(
+            parse(&["objective", "close", id]).unwrap(),
+            Command::CloseObjective(uuid)
+        );
+        assert_eq!(
+            parse(&["objectives", "--status", "done"]).unwrap(),
+            Command::Objectives {
+                status: Some(ObjectiveStatusDto::Done),
+                limit: DEFAULT_LIST_LIMIT
+            }
+        );
+        assert!(matches!(
+            parse(&[
+                "objective", "kr", "add", id, "--metric", "m", "--op", ">=", "--target", "1",
+                "--source", "forge", "--query", "repo:x is:merged"
+            ])
+            .unwrap(),
+            Command::AddKeyResult { objective, .. } if objective == uuid
+        ));
+        let issue = parse(&[
+            "issue",
+            "create",
+            "--role",
+            "dev",
+            "--title",
+            "t",
+            "--objective",
+            id,
+        ]);
+        assert!(matches!(
+            issue.unwrap(),
+            Command::CreateIssue(IssueRequest { objective_id: Some(o), .. }) if o == uuid
+        ));
+        for bad in [
+            &["objective", "create", "--title", "t", "--owner-role", "dev"][..],
+            &[
+                "objective",
+                "create",
+                "--title",
+                "t",
+                "--owner-role",
+                "dev",
+                "--kr",
+                "m < 1",
+            ],
+            &[
+                "objective",
+                "create",
+                "--title",
+                "t",
+                "--owner-role",
+                "dev",
+                "--kr",
+                "m => 1 forge q",
+            ],
+            &[
+                "objective",
+                "create",
+                "--title",
+                "t",
+                "--owner-role",
+                "dev",
+                "--kr",
+                "m < inf forge q",
+            ],
+            &[
+                "objective",
+                "create",
+                "--title",
+                "t",
+                "--owner-role",
+                "dev",
+                "--kr",
+                "m < 1 jira q",
+            ],
+            &["objective", "show", "no-uuid"],
+            &["objective", "close"],
+            &["objective", "kr", "add", id, "--metric", "m"],
+            &["objectives", "--status", "dormido"],
+            &[
+                "issue",
+                "create",
+                "--role",
+                "d",
+                "--title",
+                "t",
+                "--objective",
+                "x",
+            ],
+        ] {
+            let err = parse(bad).unwrap_err();
+            assert_eq!(err.exit_code(), EXIT_USAGE, "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
     fn pending_commands_need_no_transport() {
         for list in [
-            &["budget"][..],
-            &["budget", "show", "--role", "dev"],
-            &["breaker", "reset", "--issue", "x"],
-            &["pause", "dev"],
+            &["pause", "dev"][..],
             &["resume", "dev"],
             &["policy", "check", "--tool", "Bash", "--input", "{}"],
         ] {
@@ -1082,6 +1736,43 @@ mod tests {
             &["key", "create", "--owner", "ana"],
             &["key", "create", "--owner", "ana", "--scopes", "root"],
             &["key", "revoke", "abc"],
+            &[
+                "hooks",
+                "add",
+                "--name",
+                "crm",
+                "--url",
+                "https://x.example.com/",
+                "--by",
+                "a",
+            ],
+            &[
+                "hooks",
+                "add",
+                "--name",
+                "CRM",
+                "--url",
+                "https://x/",
+                "--kinds",
+                "issue.*",
+                "--by",
+                "a",
+            ],
+            &[
+                "hooks",
+                "add",
+                "--name",
+                "crm",
+                "--url",
+                "https://x/",
+                "--kinds",
+                "api_key.*",
+                "--by",
+                "a",
+            ],
+            &["hooks", "disable", "crm"],
+            &["hooks", "dlq", "--limit", "0"],
+            &["hooks"],
             &["nada"],
             &[],
         ] {
@@ -1108,6 +1799,44 @@ mod tests {
             (501, EXIT_PENDING),
         ] {
             assert_eq!(api(status).exit_code(), code, "{status}");
+        }
+    }
+
+    #[test]
+    fn budget_and_breaker_go_to_the_operator_database() {
+        assert_eq!(parse(&["budget"]).unwrap(), Command::Budgets);
+        let cmd = parse(&[
+            "budget", "set", "--scope", "role:dev", "--period", "day", "--limit", "500000",
+            "--soft", "70", "--actor", "mikel",
+        ])
+        .unwrap();
+        assert_eq!(cmd.transport(), Transport::OperatorDatabase);
+        assert_eq!(
+            cmd,
+            Command::SetBudget(BudgetRequest {
+                scope: ak_ledger::budgets::BudgetScope::Role,
+                scope_id: "dev".into(),
+                period: ak_ledger::budgets::BudgetPeriod::Day,
+                limit_weighted: 500_000,
+                limit_cost_micros: None,
+                soft_pct: 70,
+                hard_pct: 100,
+                actor: "mikel".into(),
+            })
+        );
+        let reset = parse(&["breaker", "reset", "--role", "dev", "--actor", "mikel"]).unwrap();
+        assert_eq!(reset.transport(), Transport::OperatorDatabase);
+        // Sin humano no hay presupuesto ni reset.
+        for list in [
+            &[
+                "budget", "set", "--scope", "tenant", "--period", "day", "--limit", "1",
+            ][..],
+            &["breaker", "reset", "--role", "dev"],
+            &["breaker", "reset", "--issue", "x", "--actor", "a"],
+            &["budget", "show"],
+        ] {
+            let err = parse(list).unwrap_err();
+            assert_eq!(err.exit_code(), EXIT_USAGE, "{list:?}");
         }
     }
 }

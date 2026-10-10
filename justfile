@@ -107,11 +107,15 @@ db-down:
 # Compila y corre todos los tests del workspace (los de integración usan el Postgres de db-up)
 test: db-up
     @AK_ADMIN_DATABASE_URL="{{admin_url}}" cargo test --workspace --all-targets
+    # E4-S3 (ADR-0030): `compile_fail` de la medición obligatoria y prueba de mutación del e2e
+    cargo test --doc -p ak-drivers
+    cargo test -p ak-worker --features mutation-testing --test mutation
 
 # clippy con -D warnings y formato verificado
 lint:
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy -p ak-worker --features mutation-testing --all-targets -- -D warnings
 
 # Invariante 1: sin LLM en el plano de control
 lint-arch:
@@ -133,6 +137,10 @@ openapi:
 evals profile:
     @echo "just evals {{profile}}: pendiente; lo completa E13-S1 (harness de evals)" >&2
     @exit 1
+
+# Regenera el golden de L0 del rol fixture (crates/context/tests/golden/); revisar el diff antes de commitear
+context-golden:
+    AK_UPDATE_GOLDEN=1 cargo test --quiet -p ak-context --test golden
 
 # Construye la imagen del sandbox con las versiones de infra/versions.toml (E0-S6)
 sandbox-build tag="ak-sandbox:dev":

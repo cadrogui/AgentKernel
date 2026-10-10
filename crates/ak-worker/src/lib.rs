@@ -6,6 +6,7 @@
 //! `schedule_actionable`) en cada vuelta. Es provisional; cuando `ak-server` tenga su loop de
 //! scheduler, el worker solo hará checkout.
 
+pub mod budget;
 pub mod config;
 pub mod spool;
 pub mod verify;
@@ -13,45 +14,184 @@ pub mod verify;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
+use ak_context::{
+    BreakpointPolicy, CompiledPrompt, ContextCompiler, ContextError, EventInput, Layer, PinnedL0,
+    ProjectContext, RoleContext, WakeContext,
+};
 use ak_domain::{
-    CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, IssueId, IssueState,
-    RawRef, RunId, Subject, TenantId,
+    CacheTtl, CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, IssueId,
+    IssueState, RawRef, RunId, Subject, TenantId,
 };
 use ak_drivers::{
-    CancelFlag, ExecutionPort, FactoryConfig, FactoryError, FailureKind, HealthError, HostLauncher,
-    Launcher, LedgerContext, Mount, Profile, ProfileFactory, Role, RoleDirective, RunOutcome,
-    RunRequest, RunResult, RunUsage, SandboxEnv, SandboxHandle, ledger_drafts, usage_from_stream,
+    BudgetGate, CacheBreakpoints, CancelFlag, Capabilities, ExecutionPort, ExecutionStack,
+    FactoryConfig, FactoryError, FailureKind, HealthError, HostLauncher, Launcher, LedgerContext,
+    LedgerSink, LedgerStatus, MeteredRun, Mount, Profile, ProfileFactory, PromptLayer, Role,
+    RoleBreaker, RoleDirective, RunOutcome, RunRequest, RunResult, RunUsage, SandboxEnv,
+    SandboxHandle, StackDeps, usage_from_stream,
 };
 use ak_ledger::{EntryDraft, LedgerError, LedgerRepository, PriceTable, PriceVersion, price};
 use ak_rules::{ConfigError as RoutingError, Router, RouterConsumer};
+use ak_scheduler::objectives::{MetricSources, ObjectiveTracker};
 use ak_scheduler::{
-    Checkout, Heartbeat, JobOutcome, Lease, LeaseConfig, Metrics, Scheduler, SchedulerConfig,
-    SchedulerError, WorkerId,
+    BreakerConfig, Checkout, Heartbeat, JobOutcome, Lease, LeaseConfig, Metrics, Scheduler,
+    SchedulerConfig, SchedulerError, WorkerId,
 };
 use ak_store::issue_events::IssueEventRecord;
+use ak_store::pauses::{self, NewRolePause, RolePauseReason};
 use ak_store::runs::{RecoveryCandidate, SandboxRef};
-use ak_store::{PgPool, StoreError, bus, events, issue_events, issues, runs};
+use ak_store::{PgPool, StoreError, bus, events, issue_events, issues, jobs, runs};
 use ak_supervisor::{CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerLauncher, Removal};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use uuid::Uuid;
 
 pub use config::{ConfigError, SandboxMode, WorkerConfig};
 pub use spool::RunPaths;
 pub use verify::Verdict;
 
-/// Cómo se invoca el driver. Seam para tests (p. ej. simular un pánico del hilo del
-/// driver); en producción es `Profile::run`.
+/// Cómo se invoca el perfil, en el fondo de la pila de decoradores (ADR-0030). Seam para
+/// tests (p. ej. simular un pánico del driver); en producción es `Profile::run`.
 pub type DriverFn = fn(&Profile, &RunRequest) -> RunResult;
 
 fn run_profile(profile: &Profile, request: &RunRequest) -> RunResult {
     profile.run(request)
 }
 
+/// El perfil con la invocación del worker, como fondo de la pila.
+struct DriverPort<'a> {
+    profile: &'a Profile,
+    driver: DriverFn,
+}
+
+impl ExecutionPort for DriverPort<'_> {
+    fn capabilities(&self) -> Capabilities {
+        self.profile.capabilities()
+    }
+
+    fn run(&self, request: &RunRequest) -> RunResult {
+        (self.driver)(self.profile, request)
+    }
+}
+
+/// Pila fija de decoradores de una corrida (ADR-0030) sobre el perfil elegido.
+fn build_stack<'a>(
+    role: &'a Role,
+    profile: &str,
+    driver: DriverFn,
+    tenant_id: TenantId,
+    run_id: RunId,
+    deps: &StackDeps,
+    metering_removed: bool,
+) -> ExecutionStack<DriverPort<'a>> {
+    let profile = role.profile(profile).unwrap_or_else(|| first_profile(role));
+    let stack = ExecutionStack::new(
+        DriverPort { profile, driver },
+        profile.ledger_context(tenant_id, run_id),
+        role.fallback_profile.clone(),
+        deps,
+    );
+    #[cfg(feature = "mutation-testing")]
+    if metering_removed {
+        return stack.without_metering_for_mutation_test();
+    }
+    #[cfg(not(feature = "mutation-testing"))]
+    let _ = metering_removed;
+    stack
+}
+
+/// Escritura en el ledger con valorización y reintentos (corrida y recuperación).
+#[derive(Clone)]
+struct LedgerWriter {
+    ledger: LedgerRepository,
+    prices: Arc<PriceTable>,
+    retries: u32,
+    retry_base: Duration,
+}
+
+impl LedgerWriter {
+    async fn append_once(&self, run_id: RunId, drafts: &[EntryDraft]) -> Result<bool, LedgerError> {
+        let priced: Vec<_> = drafts
+            .iter()
+            .map(|d| {
+                let entry = price(&self.prices, d.clone());
+                if entry.unpriced() {
+                    tracing::warn!(run_id = %run_id, model = %d.model, "asiento sin precio (unpriced)");
+                }
+                entry
+            })
+            .collect();
+        Ok(self
+            .ledger
+            .append_run_once(run_id, &priced)
+            .await?
+            .is_some())
+    }
+
+    /// Reintenta con espera creciente (`ledger_retry_base` × 2ⁿ). "Ya asentada" (por la
+    /// recuperación de otro worker) cuenta como éxito.
+    async fn append_with_retry(
+        &self,
+        run_id: RunId,
+        drafts: &[EntryDraft],
+    ) -> Result<(), LedgerError> {
+        let mut delay = self.retry_base;
+        let mut attempt = 0;
+        loop {
+            match self.append_once(run_id, drafts).await {
+                Ok(_) => return Ok(()),
+                Err(err) if attempt < self.retries => {
+                    attempt += 1;
+                    tracing::warn!(run_id = %run_id, attempt, error = %err, "asiento rechazado; se reintenta");
+                    tokio::time::sleep(delay).await;
+                    delay = delay.saturating_mul(2);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+/// Sumidero del `MeteringDecorator` (ADR-0018, ADR-0030): primero la copia durable en el
+/// spool (`usage.json`) y después el ledger con reintentos. Corre en el hilo del driver.
+struct WorkerLedgerSink {
+    writer: LedgerWriter,
+    workspaces_dir: std::path::PathBuf,
+    runtime: tokio::runtime::Handle,
+}
+
+impl LedgerSink for WorkerLedgerSink {
+    fn record(&self, run_id: RunId, drafts: &[EntryDraft]) -> LedgerStatus {
+        let paths = RunPaths::new(&self.workspaces_dir, run_id);
+        let spooled = paths.spool.is_dir() && spool::write_usage(&paths, drafts).is_ok();
+        match self
+            .runtime
+            .block_on(self.writer.append_with_retry(run_id, drafts))
+        {
+            Ok(()) => LedgerStatus::Recorded {
+                entries: drafts.len(),
+            },
+            Err(err) => {
+                tracing::error!(
+                    run_id = %run_id,
+                    error = %err,
+                    spooled,
+                    "el ledger no aceptó el asiento; queda en el spool para la recuperación"
+                );
+                LedgerStatus::Pending { spooled }
+            }
+        }
+    }
+}
+
 const RECOVERY_BATCH: i64 = 100;
+/// Tope de eventos cubiertos que entran a L2 (los más recientes).
+const COVERED_EVENTS_LIMIT: usize = 50;
 /// Lote del relay del outbox y del router por vuelta (E1-S5, E2-S1).
 const BUS_BATCH: i32 = 500;
+
+/// Pausa por cuota cuando el proveedor no informa cuándo se reinicia la ventana.
+const QUOTA_PAUSE_WITHOUT_RESET: TimeDelta = TimeDelta::hours(1);
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerError {
@@ -68,6 +208,8 @@ pub enum WorkerError {
     #[error(transparent)]
     Health(#[from] HealthError),
     #[error(transparent)]
+    Context(#[from] ContextError),
+    #[error(transparent)]
     Scheduler(#[from] SchedulerError),
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -79,6 +221,8 @@ pub enum WorkerError {
     Workspace { path: String, message: String },
     #[error("la tarea del driver terminó mal: {0}")]
     Join(#[from] tokio::task::JoinError),
+    #[error(transparent)]
+    Objectives(#[from] ak_scheduler::objectives::ObjectiveError),
     #[error("sandbox docker: {0}")]
     Sandbox(#[from] ak_supervisor::DockerError),
 }
@@ -131,13 +275,14 @@ pub struct Worker {
     config: WorkerConfig,
     pool: PgPool,
     scheduler: Scheduler,
-    ledger: LedgerRepository,
-    prices: PriceTable,
+    writer: LedgerWriter,
+    /// Presupuesto de la guarda (ADR-0030): por defecto los `budgets` de la base (E5-S2).
+    budget: Arc<dyn BudgetGate>,
     worker_id: WorkerId,
     roles: BTreeMap<String, Arc<Role>>,
-    /// Roles en pausa por cuota (en memoria, ADR-0018): `resets_at` en segundos epoch, o
-    /// `None` si el proveedor no informó reinicio (pausa hasta reiniciar el worker).
-    paused: BTreeMap<String, Option<i64>>,
+    /// Entrada de L0 y L0 fijada por rol (E10-S1): se compila una vez al cargar el rol.
+    contexts: BTreeMap<String, (RoleContext, PinnedL0)>,
+    compiler: ContextCompiler,
     cap_logged_since: Option<DateTime<Utc>>,
     driver: DriverFn,
     /// Router de eventos (E2-S1), si hay `AK_ROUTING_FILE`.
@@ -146,10 +291,17 @@ pub struct Worker {
     /// `<host>:<AK_WORKSPACES_DIR>`: dónde viven los spools de este worker (N3). También es la
     /// etiqueta `ak.owner` de sus contenedores.
     spool_ref: String,
+    /// Recomputación de objetivos (E8-S3): tras cada corrida y cada `objectives_interval`.
+    objectives: ObjectiveTracker,
+    objectives_due: Instant,
     /// Para eliminar contenedores en la recuperación (en cualquier modo).
     docker: DockerClient,
     /// Solo en modo docker: el reconciliador lista los contenedores con su etiqueta.
     docker_owner: Option<String>,
+    /// Dónde corren las corridas: la medición lo usa para matar el sandbox tras un pánico.
+    launcher: Arc<dyn Launcher>,
+    #[cfg(feature = "mutation-testing")]
+    unmetered: bool,
 }
 
 impl Worker {
@@ -215,9 +367,21 @@ impl Worker {
             probe_env,
             allowed_env: config.allowed_env.clone(),
         });
+        let compiler = ContextCompiler::standard();
         let mut roles = BTreeMap::new();
+        let mut contexts = BTreeMap::new();
         for path in role_files(&config.roles_dir)? {
             let role = factory.load_role_file(&path)?;
+            let context = RoleContext::load_file(&path)?;
+            // Presupuestos absurdos o deriva fallan acá, al arrancar (E10-S1).
+            let pinned = compiler.check_role(&context)?;
+            tracing::info!(
+                role = %role.name,
+                l0_hash = %pinned.hash,
+                l0_tokens = pinned.layer.tokens,
+                "L0 del rol compilada"
+            );
+            contexts.insert(role.name.clone(), (context, pinned));
             if role.profiles.len() > 1 {
                 tracing::warn!(
                     role = %role.name,
@@ -242,14 +406,36 @@ impl Worker {
         });
         scheduler_config.aging_per_minute = config.aging_per_minute;
         scheduler_config.bulkheads = config.bulkheads.clone();
+        for (name, role) in &roles {
+            let breaker = breaker_config(&role.breaker, scheduler_config.default_breaker);
+            scheduler_config
+                .breaker_by_role
+                .insert(name.clone(), breaker);
+        }
         let scheduler = Scheduler::new(pool.clone(), scheduler_config, metrics);
+        let objectives = ObjectiveTracker::new(
+            pool.clone(),
+            MetricSources::from_url(config.prometheus_url.as_deref())?,
+        );
         let mut worker = Self {
+            objectives,
+            objectives_due: Instant::now(),
             worker_id: WorkerId::new(config.worker_id.clone()),
-            ledger: LedgerRepository::new(pool.clone()),
+            writer: LedgerWriter {
+                ledger: LedgerRepository::new(pool.clone()),
+                prices: Arc::new(prices),
+                retries: config.ledger_retries,
+                retry_base: config.ledger_retry_base,
+            },
+            // Presupuestos reales (E5-S2); `set_budget_gate` lo reemplaza (tests).
+            budget: Arc::new(budget::DbBudgetGate::new(
+                pool.clone(),
+                tokio::runtime::Handle::current(),
+            )),
             scheduler,
-            prices,
             roles,
-            paused: BTreeMap::new(),
+            contexts,
+            compiler,
             cap_logged_since: None,
             driver: run_profile,
             router,
@@ -257,8 +443,11 @@ impl Worker {
             spool_ref,
             docker,
             docker_owner,
+            launcher,
             config,
             pool,
+            #[cfg(feature = "mutation-testing")]
+            unmetered: false,
         };
         worker.startup_recovery = worker.recover(true).await?;
         Ok(worker)
@@ -278,12 +467,43 @@ impl Worker {
         self.driver = driver;
     }
 
-    /// Roles en pausa ahora (las pausas vencidas se levantan al consultar).
-    pub fn paused_roles(&mut self) -> Vec<String> {
-        let now = epoch_now();
-        self.paused
-            .retain(|_, resets_at| resets_at.is_none_or(|ts| ts > now));
-        self.paused.keys().cloned().collect()
+    /// Presupuesto que consulta la guarda de cada corrida (ADR-0030). Punto de integración de
+    /// E5-S2; por defecto `DbBudgetGate` (presupuestos de la base).
+    pub fn set_budget_gate(&mut self, gate: Arc<dyn BudgetGate>) {
+        self.budget = gate;
+    }
+
+    /// Prueba de mutación (ADR-0030): las corridas siguientes no pasan por la medición.
+    #[cfg(feature = "mutation-testing")]
+    pub fn remove_metering_for_mutation_test(&mut self) {
+        self.unmetered = true;
+    }
+
+    fn metering_removed(&self) -> bool {
+        #[cfg(feature = "mutation-testing")]
+        {
+            self.unmetered
+        }
+        #[cfg(not(feature = "mutation-testing"))]
+        {
+            false
+        }
+    }
+
+    /// Roles del tenant del worker en pausa ahora (`role_pauses`: cuota de suscripción o
+    /// breaker). Persistidas: sobreviven a reinicios y valen para todos los workers.
+    pub async fn paused_roles(&self) -> Result<Vec<String>, WorkerError> {
+        let mut conn = self.pool.acquire().await?;
+        let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+            .fetch_one(&mut *conn)
+            .await?;
+        let mut roles: Vec<String> = pauses::active(&mut conn, self.config.tenant, now)
+            .await?
+            .into_iter()
+            .map(|p| p.role)
+            .collect();
+        roles.dedup();
+        Ok(roles)
     }
 
     /// Una vuelta: recupera (mata huérfanos y asienta desde el spool) ANTES de reencolar
@@ -304,18 +524,14 @@ impl Worker {
                 "leases vencidos reencolados"
             );
         }
+        self.recompute_objectives_if_due().await;
         report.scheduled = self.scheduler.schedule_actionable().await?.len();
+        // Roles pausados y presupuestos agotados los excluye el SQL del checkout.
+        let roles: Vec<String> = self.roles.keys().cloned().collect();
         loop {
-            let paused = self.paused_roles();
-            let active: Vec<String> = self
-                .roles
-                .keys()
-                .filter(|name| !paused.contains(name))
-                .cloned()
-                .collect();
             let lease = match self
                 .scheduler
-                .checkout_capped(&self.worker_id, &active, self.config.max_runs_per_day)
+                .checkout_capped(&self.worker_id, &roles, self.config.max_runs_per_day)
                 .await?
             {
                 Checkout::Leased(lease) => lease,
@@ -327,6 +543,7 @@ impl Worker {
                 }
             };
             let run = self.run_job(lease).await?;
+            self.recompute_objective_after(run.issue_id).await;
             // Una falla de infraestructura no se reintenta en la misma vuelta (L-071).
             let backoff = run.job_outcome == Some(JobOutcome::InfraFailure);
             report.runs.push(run);
@@ -350,6 +567,25 @@ impl Worker {
             tracing::error!(%event_id, %error, "no se pudo enrutar el evento");
         }
         Ok(report.processed)
+    }
+
+    /// Recomputa el objetivo del issue tras su corrida (E8-S3). Un error se registra y no corta
+    /// la vuelta: medir no es parte de la corrida ni de su asiento.
+    async fn recompute_objective_after(&self, issue: IssueId) {
+        if let Err(err) = self.objectives.after_run(issue).await {
+            tracing::error!(issue_id = %issue, error = %err, "recomputación del objetivo fallida");
+        }
+    }
+
+    /// Pasada periódica sobre todos los objetivos activos (por defecto cada hora).
+    async fn recompute_objectives_if_due(&mut self) {
+        if Instant::now() < self.objectives_due {
+            return;
+        }
+        self.objectives_due = Instant::now() + self.config.objectives_interval;
+        if let Err(err) = self.objectives.recompute_active().await {
+            tracing::error!(error = %err, "recomputación periódica de objetivos fallida");
+        }
     }
 
     /// Vueltas hasta que una no cree jobs ni corra nada (`ak-worker --until-idle`, demo).
@@ -432,7 +668,7 @@ impl Worker {
                     from_file.as_deref(),
                     from_stream.as_ref(),
                 );
-                match self.append_once(c.run_id, &drafts).await {
+                match self.writer.append_once(c.run_id, &drafts).await {
                     Ok(true) => {
                         tracing::warn!(run_id = %c.run_id, "asiento recuperado desde el spool");
                         report.recorded.push(c.run_id);
@@ -558,7 +794,12 @@ impl Worker {
 
     fn recovery_context(&self, c: &RecoveryCandidate) -> LedgerContext {
         match self.roles.get(&c.role) {
-            Some(role) => first_profile(role).ledger_context(c.tenant_id, c.run_id),
+            Some(role) => c
+                .profile
+                .as_deref()
+                .and_then(|name| role.profile(name))
+                .unwrap_or_else(|| first_profile(role))
+                .ledger_context(c.tenant_id, c.run_id),
             None => LedgerContext {
                 tenant_id: c.tenant_id,
                 run_id: c.run_id,
@@ -625,15 +866,20 @@ impl Worker {
                     id: lease.issue_id.as_uuid(),
                 })?
         };
-        let verify_command = self
-            .issue_verify_command(&issue)
-            .await?
-            .or_else(|| role.verify_command.clone());
-        // Contenido agregado de la ventana de coalescing que cubre este job (E2-S2).
+        // Eventos que cubre este job (router y coalescing, E2-S1/E2-S2): van a L2.
         let updates = {
             let mut conn = self.pool.acquire().await?;
             issue_events::for_job(&mut conn, lease.job_id).await?
         };
+        let prompt = self.compile_context(&lease, &issue, &updates).await?;
+        if let Ok(prompt) = &prompt {
+            let mut conn = self.pool.acquire().await?;
+            runs::set_l0_hash(&mut conn, lease.run_id, prompt.l0_hash.as_str()).await?;
+        }
+        let verify_command = self
+            .issue_verify_command(&issue)
+            .await?
+            .or_else(|| role.verify_command.clone());
         tracing::info!(
             run_id = %lease.run_id,
             issue_id = %lease.issue_id,
@@ -641,6 +887,18 @@ impl Worker {
             correlation_id = %issue.correlation_id,
             "corrida tomada"
         );
+
+        // Perfil: el que pidió el plan de reintento de la corrida anterior del issue, si el rol
+        // lo declara; si no, el primero (ADR-0030).
+        let profile_name = {
+            let mut conn = self.pool.acquire().await?;
+            let name = runs::retry_profile_for_issue(&mut conn, lease.issue_id)
+                .await?
+                .filter(|name| role.profile(name).is_some())
+                .unwrap_or_else(|| first_profile(&role).spec().name.clone());
+            runs::set_profile(&mut conn, lease.run_id, &name).await?;
+            name
+        };
 
         let paths = RunPaths::new(&self.config.workspaces_dir, lease.run_id);
         let cancel = CancelFlag::new();
@@ -651,85 +909,110 @@ impl Worker {
             self.scheduler.config().lease.heartbeat_interval(),
             cancel.clone(),
         ));
-        let mut driver_panicked = false;
-        let mut result = match self.prepare_request(
-            &role,
-            &lease,
-            &issue,
-            &updates,
-            &paths,
-            cancel.clone(),
-        ) {
-            Ok(mut request) => {
-                // Qué matar llega apenas se lanza y va a `runs` (deuda R2): si el worker muere,
-                // la recuperación lo lee de la base.
-                let (spawned_tx, spawned_rx) = std::sync::mpsc::channel();
-                request.on_spawn = Some(spawned_tx);
-                let recorder =
-                    tokio::spawn(record_sandbox(self.pool.clone(), lease.run_id, spawned_rx));
-                let runner = Arc::clone(&role);
-                let driver = self.driver;
-                let outcome =
-                    tokio::task::spawn_blocking(move || driver(first_profile(&runner), &request))
-                        .await;
-                // El pedido (y con él el aviso) se soltó al terminar el driver.
-                let sandbox = recorder.await.ok().flatten();
-                match outcome {
-                    Ok(result) => {
-                        // El arnés destruyó el sandbox al terminar: ya no se toca.
-                        if sandbox.is_some() {
-                            self.release_sandbox(lease.run_id).await;
-                        }
-                        result
-                    }
-                    Err(err) => {
-                        // Pánico del hilo del driver: el proceso puede seguir vivo y el uso
-                        // medido hasta ahí está en el spool.
-                        driver_panicked = true;
-                        tracing::error!(run_id = %lease.run_id, error = %err, "el hilo del driver terminó mal");
-                        if let Some(handle) = &sandbox
-                            && self.ensure_sandbox_dead(&sandbox_ref(handle)).await
-                                != spool::GroupState::StillAlive
-                        {
-                            self.release_sandbox(lease.run_id).await;
-                        }
-                        let usage = spool::read_stream(&paths)
-                            .map(|text| usage_from_stream(&text, &self.config.agent_env))
-                            .unwrap_or_default();
-                        failed_result(format!("pánico del hilo del driver: {err}"), usage)
-                    }
+        // Un contexto que no compila no se arregla reintentando (E10-S1, re-QA).
+        let context_failed = prompt.is_err();
+        let prepared = prompt
+            .map_err(WorkerError::from)
+            .and_then(|prompt| self.prepare_request(&role, &lease, &prompt, &paths, cancel.clone()))
+            .map_err(|err| {
+                tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo preparar la corrida");
+                err.to_string()
+            });
+        let deps = StackDeps {
+            ledger: Arc::new(WorkerLedgerSink {
+                writer: self.writer.clone(),
+                workspaces_dir: self.config.workspaces_dir.clone(),
+                runtime: tokio::runtime::Handle::current(),
+            }),
+            budget: Arc::clone(&self.budget),
+            prices: Arc::clone(&self.writer.prices),
+            cache_hit_ratio: Some(self.scheduler.metrics().cache_hit_ratio.clone()),
+            launcher: Arc::clone(&self.launcher),
+        };
+        // Qué matar llega apenas se lanza y va a `runs` (deuda R2): si el worker muere, la
+        // recuperación lo lee de la base.
+        let (spawned_tx, spawned_rx) = std::sync::mpsc::channel();
+        let recorder = tokio::spawn(record_sandbox(self.pool.clone(), lease.run_id, spawned_rx));
+        let runner = Arc::clone(&role);
+        let driver = self.driver;
+        let metering_removed = self.metering_removed();
+        let (tenant_id, run_id, profile) = (lease.tenant_id, lease.run_id, profile_name.clone());
+        // Invariante 3: la medición (capa exterior de la pila) asienta toda corrida, también si
+        // falla, se corta, entra en pánico o no se pudo preparar.
+        let joined = tokio::task::spawn_blocking(move || {
+            let stack = build_stack(
+                &runner,
+                &profile,
+                driver,
+                tenant_id,
+                run_id,
+                &deps,
+                metering_removed,
+            );
+            match prepared {
+                Ok(mut request) => {
+                    request.on_spawn = Some(spawned_tx);
+                    stack.run(&request)
+                }
+                Err(message) => {
+                    drop(spawned_tx);
+                    stack.record_unlaunched(message)
                 }
             }
+        })
+        .await;
+        // El pedido (y con él el aviso) se soltó al terminar el driver.
+        let sandbox = recorder.await.ok().flatten();
+        let (mut result, ledger) = match joined {
+            Ok(metered) => split(metered),
             Err(err) => {
-                tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo preparar la corrida");
-                failed_result(err.to_string(), RunUsage::default())
+                // Pánico de la propia pila: sin asiento ni copia en el spool. La corrida vuelve
+                // por infraestructura y la recuperación asienta desde `stream.jsonl`.
+                tracing::error!(run_id = %lease.run_id, error = %err, "la pila del driver terminó mal");
+                let message = self
+                    .config
+                    .agent_env
+                    .redact(&format!("pánico de la pila: {err}"));
+                (
+                    failed_result(FailureKind::DriverPanic { message }, RunUsage::default()),
+                    LedgerStatus::Pending { spooled: false },
+                )
             }
         };
-        result.outcome = result.outcome.redacted(&self.config.agent_env);
-
-        // Invariante 3: el asiento va siempre, termine como termine la corrida. Primero al
-        // spool (`usage.json`) y después al ledger con reintentos.
-        let drafts = ledger_drafts(
-            &first_profile(&role).ledger_context(lease.tenant_id, lease.run_id),
-            &result.usage,
-        );
-        if result.usage.matches_reported() == Some(false) {
-            tracing::warn!(run_id = %lease.run_id, "la suma por turno no coincide con el total informado por la CLI");
+        if let Some(handle) = &sandbox {
+            let panicked = matches!(
+                result.outcome,
+                RunOutcome::Failed(FailureKind::DriverPanic { .. })
+            );
+            // Tras un pánico el proceso puede seguir vivo; si no, el arnés ya lo destruyó.
+            if !panicked
+                || self.ensure_sandbox_dead(&sandbox_ref(handle)).await
+                    != spool::GroupState::StillAlive
+            {
+                self.release_sandbox(lease.run_id).await;
+            }
         }
-        let spooled = paths.spool.is_dir() && spool::write_usage(&paths, &drafts).is_ok();
-        let ledger = self.append_with_retry(lease.run_id, &drafts).await;
         heartbeat.abort();
         let lease_lost = cancel.is_cancelled();
 
+        if let Some(handoff) = result.handoff.as_mut() {
+            handoff.issue_id = Some(lease.issue_id);
+            let stored = match (serde_json::to_value(&*handoff), self.pool.acquire().await) {
+                (Ok(json), Ok(mut conn)) => runs::set_handoff(&mut conn, lease.run_id, &json)
+                    .await
+                    .map_err(|e| e.to_string()),
+                (Err(e), _) => Err(e.to_string()),
+                (_, Err(e)) => Err(e.to_string()),
+            };
+            if let Err(err) = stored {
+                tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo guardar el handoff");
+            }
+        }
         if let Some(directive) = &result.directive {
             self.apply_directive(directive, &lease, issue.correlation_id)
                 .await?;
         }
-        let driver_outcome = if driver_panicked {
-            "driver_panic".to_owned()
-        } else {
-            result.outcome.to_string()
-        };
+        let driver_outcome = result.outcome.to_string();
         match self.pool.acquire().await {
             Ok(mut conn) => {
                 if let Err(err) =
@@ -742,6 +1025,10 @@ impl Worker {
                 tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo guardar el resultado del driver");
             }
         }
+        let (ledger_entries, ledger_pending, spooled) = match ledger {
+            LedgerStatus::Recorded { entries } => (entries, false, true),
+            LedgerStatus::Pending { spooled } => (0, true, spooled),
+        };
         let mut report = RunReport {
             run_id: lease.run_id,
             issue_id: lease.issue_id,
@@ -750,22 +1037,10 @@ impl Worker {
             job_outcome: None,
             issue_state: None,
             verdict: None,
-            ledger_entries: 0,
-            ledger_pending: false,
+            ledger_entries,
+            ledger_pending,
             lease_lost,
         };
-        match ledger {
-            Ok(_) => report.ledger_entries = drafts.len(),
-            Err(err) => {
-                report.ledger_pending = true;
-                tracing::error!(
-                    run_id = %lease.run_id,
-                    error = %err,
-                    spooled,
-                    "el ledger no aceptó el asiento; queda en el spool para la recuperación"
-                );
-            }
-        }
         if lease_lost {
             tracing::warn!(run_id = %lease.run_id, "lease perdido: corrida abortada, el job queda para el reaper");
             return Ok(report);
@@ -775,6 +1050,14 @@ impl Worker {
         // por buena: vuelve por infraestructura.
         let job_outcome = if report.ledger_pending && !spooled {
             JobOutcome::InfraFailure
+        } else if context_failed {
+            JobOutcome::ContextError
+        } else if let Some(plan) = &result.retry {
+            // Falla transitoria del proveedor: wake nuevo con backoff (ADR-0030).
+            let jitter = f64::from(Uuid::now_v7().as_u128() as u16) / f64::from(u16::MAX);
+            let retry_after = plan.backoff(lease.attempts, jitter);
+            tracing::warn!(run_id = %lease.run_id, retry_after_secs = retry_after.as_secs(), "reintento del proveedor programado");
+            JobOutcome::ProviderUnavailable { retry_after }
         } else {
             job_outcome_for(&result.outcome)
         };
@@ -860,6 +1143,101 @@ impl Worker {
         env
     }
 
+    /// Entradas de L1 y L2 de la corrida y compilación de las tres capas. Un error de contexto
+    /// (deriva de L0) no corta la vuelta: la corrida falla al prepararse.
+    async fn compile_context(
+        &self,
+        lease: &Lease,
+        issue: &issues::IssueRecord,
+        updates: &[IssueEventRecord],
+    ) -> Result<Result<CompiledPrompt, ContextError>, WorkerError> {
+        let (role, pinned) = self
+            .contexts
+            .get(&lease.role)
+            .expect("cada rol cargado tiene su contexto");
+        let mut conn = self.pool.acquire().await?;
+        let job = jobs::get(&mut conn, lease.job_id)
+            .await?
+            .ok_or(StoreError::NotFound {
+                entity: "job",
+                id: lease.job_id.as_uuid(),
+            })?;
+        let origin = match issue.created_from_event {
+            Some(id) => events::get(&mut conn, id).await?,
+            None => None,
+        };
+        // Eventos que cubre el job: las asociaciones `update` de `issue_events` (el router las
+        // pasa al job que absorbe la ventana). `create` ya es la tarea y `annotate` no despierta.
+        let updates: Vec<_> = updates
+            .iter()
+            .filter(|u| u.action == issue_events::Action::Update)
+            .collect();
+        let mut events = Vec::new();
+        for update in &updates[updates.len().saturating_sub(COVERED_EVENTS_LIMIT)..] {
+            let stored = events::get(&mut conn, update.event_id).await?;
+            let (kind, source, occurred_at) = match &stored {
+                Some(e) => (
+                    e.event.kind.as_str().to_owned(),
+                    serde_json::to_value(e.event.source)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default(),
+                    e.event.occurred_at.to_rfc3339(),
+                ),
+                None => (update.rule.clone(), String::new(), String::new()),
+            };
+            events.push(EventInput {
+                seq: update.seq,
+                kind,
+                source,
+                occurred_at,
+                summary: update.summary.clone(),
+            });
+        }
+        // Proyecto: el `subject` del evento de origen. Sin fuente de briefs todavía (ADR-0025).
+        let subject = origin.map(|o| o.event.subject).unwrap_or_default();
+        // El `subject` lo controla un tercero: lo que no es una línea segura no entra en L1
+        // (system prompt) y va a L2 como dato cercado.
+        let (project, rejected) =
+            ProjectContext::from_untrusted(subject.repo, subject.service, subject.env);
+        for field in &rejected {
+            tracing::warn!(
+                run_id = %lease.run_id,
+                field = field.name,
+                value = ?field.value,
+                "campo del proyecto inválido: fuera de L1, va a L2 como dato"
+            );
+        }
+        let wake = WakeContext {
+            title: issue.title.clone(),
+            body: issue.body.clone(),
+            attempts: u32::try_from(issue.attempts).unwrap_or(0),
+            max_attempts: u32::try_from(issue.max_attempts).unwrap_or(0),
+            requeue_reason: job.requeue_reason.map(requeue_text),
+            handoff: None,
+            events,
+            rejected_project_fields: rejected,
+        };
+        let compiled = self.compiler.compile(role, pinned, &project, &wake);
+        match &compiled {
+            Ok(prompt) => {
+                for (layer, section) in prompt.cut() {
+                    tracing::warn!(
+                        run_id = %lease.run_id,
+                        layer = ?layer,
+                        section = %section.id,
+                        status = ?section.status,
+                        "sección recortada u omitida por presupuesto de contexto"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo compilar el contexto");
+            }
+        }
+        Ok(compiled)
+    }
+
     async fn release_sandbox(&self, run_id: RunId) {
         let released = match self.pool.acquire().await {
             Ok(mut conn) => runs::release_sandbox(&mut conn, run_id).await,
@@ -873,13 +1251,14 @@ impl Worker {
 
     /// Directorio de trabajo nuevo con `HOME` y spool propios. En modo docker el `cwd` se
     /// monta en `/workspace` y `input/` del spool, de solo lectura, en `/ak`; el resto del
-    /// spool y el `HOME` del worker quedan fuera del contenedor.
+    /// spool y el `HOME` del worker quedan fuera del contenedor. L0+L1 van como system prompt
+    /// (`input/l0_l1.txt`) y L2 por stdin (copia en `l2.txt` del spool); `context.json` (spool)
+    /// es el reporte de la compilación (ids y tokens, sin contenido).
     fn prepare_request(
         &self,
         role: &Role,
         lease: &Lease,
-        issue: &issues::IssueRecord,
-        updates: &[IssueEventRecord],
+        prompt: &CompiledPrompt,
         paths: &RunPaths,
         cancel: CancelFlag,
     ) -> Result<RunRequest, WorkerError> {
@@ -889,8 +1268,18 @@ impl Worker {
         };
         // `cwd` nuevo (falla si existe), `.home` y spool 0700 fuera del `cwd`.
         paths.create().map_err(|e| io(&paths.workdir, e))?;
-        let prompt = paths.input.join("l0_l1.txt");
-        std::fs::write(&prompt, l0_prompt(role)).map_err(|e| io(&prompt, e))?;
+        let rendered = prompt.render(&ProfileBreakpoints(
+            first_profile(role).capabilities().cache_breakpoints(),
+        ));
+        let system_prompt_file = paths.input.join("l0_l1.txt");
+        std::fs::write(&system_prompt_file, rendered.system_prompt())
+            .map_err(|e| io(&system_prompt_file, e))?;
+        let task = rendered.wake_message();
+        let l2_file = paths.spool.join("l2.txt");
+        std::fs::write(&l2_file, &task).map_err(|e| io(&l2_file, e))?;
+        let report_file = paths.spool.join("context.json");
+        std::fs::write(&report_file, prompt.report_json().to_string())
+            .map_err(|e| io(&report_file, e))?;
         // Sin hooks todavía: RTK (E3-S3) y el PEP llegan después.
         let settings = paths.input.join("settings.json");
         std::fs::write(&settings, "{}\n").map_err(|e| io(&settings, e))?;
@@ -941,7 +1330,7 @@ impl Worker {
             append_system_prompt_file: None,
             settings_file: input.join("settings.json"),
             mcp_config: None,
-            task: task_text(issue, updates),
+            task,
             resume_session: None,
             env,
             timeout: role.run_timeout.unwrap_or(self.config.default_run_timeout),
@@ -949,48 +1338,8 @@ impl Worker {
             spool_dir: Some(paths.spool.clone()),
             mounts,
             on_spawn: None,
+            on_turn: None,
         })
-    }
-
-    async fn append_once(&self, run_id: RunId, drafts: &[EntryDraft]) -> Result<bool, LedgerError> {
-        let priced: Vec<_> = drafts
-            .iter()
-            .map(|d| {
-                let entry = price(&self.prices, d.clone());
-                if entry.unpriced() {
-                    tracing::warn!(run_id = %run_id, model = %d.model, "asiento sin precio (unpriced)");
-                }
-                entry
-            })
-            .collect();
-        Ok(self
-            .ledger
-            .append_run_once(run_id, &priced)
-            .await?
-            .is_some())
-    }
-
-    /// Reintenta con espera creciente (`ledger_retry_base` × 2ⁿ). "Ya asentada" (por la
-    /// recuperación de otro worker) cuenta como éxito.
-    async fn append_with_retry(
-        &self,
-        run_id: RunId,
-        drafts: &[EntryDraft],
-    ) -> Result<(), LedgerError> {
-        let mut delay = self.config.ledger_retry_base;
-        let mut attempt = 0;
-        loop {
-            match self.append_once(run_id, drafts).await {
-                Ok(_) => return Ok(()),
-                Err(err) if attempt < self.config.ledger_retries => {
-                    attempt += 1;
-                    tracing::warn!(run_id = %run_id, attempt, error = %err, "asiento rechazado; se reintenta");
-                    tokio::time::sleep(delay).await;
-                    delay = delay.saturating_mul(2);
-                }
-                Err(err) => return Err(err),
-            }
-        }
     }
 
     async fn apply_directive(
@@ -1006,14 +1355,31 @@ impl Worker {
                 resets_at,
                 notification,
             } => {
-                self.paused.insert(role.clone(), *resets_at);
+                let mut conn = self.pool.acquire().await?;
+                let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+                    .fetch_one(&mut *conn)
+                    .await?;
+                let until = resets_at
+                    .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
+                    .unwrap_or(now + QUOTA_PAUSE_WITHOUT_RESET);
+                pauses::insert(
+                    &mut conn,
+                    &NewRolePause {
+                        tenant_id: lease.tenant_id,
+                        role: role.clone(),
+                        reason: RolePauseReason::SubscriptionQuota,
+                        resets_at: Some(until),
+                        run_id: Some(lease.run_id),
+                        details: serde_json::json!({ "provider_resets_at": resets_at }),
+                    },
+                )
+                .await?;
                 tracing::warn!(
                     role = %role,
                     reason = reason.as_str(),
-                    resets_at = ?resets_at,
-                    "rol en pausa: el worker no toma jobs de este rol hasta el reinicio de la ventana"
+                    until = %until,
+                    "rol en pausa: ningún worker toma jobs de este rol hasta el reinicio de la ventana"
                 );
-                let mut conn = self.pool.acquire().await?;
                 let event = internal_event(
                     &mut conn,
                     lease.tenant_id,
@@ -1068,14 +1434,21 @@ fn sandbox_ref(handle: &SandboxHandle) -> SandboxRef {
     }
 }
 
-fn failed_result(message: String, usage: RunUsage) -> RunResult {
+fn failed_result(kind: FailureKind, usage: RunUsage) -> RunResult {
     RunResult {
-        outcome: RunOutcome::Failed(FailureKind::Spawn { message }),
+        outcome: RunOutcome::Failed(kind),
         session_id: None,
         num_turns: None,
         usage,
         directive: None,
+        handoff: None,
+        retry: None,
     }
+}
+
+fn split(metered: MeteredRun) -> (RunResult, LedgerStatus) {
+    let ledger = metered.ledger();
+    (metered.into_result(), ledger)
 }
 
 /// Late cada `interval`. Si el lease se perdió, aborta la corrida (`cancel`) y no cierra el
@@ -1105,31 +1478,15 @@ async fn heartbeat_loop(
 /// Cómo cierra el job según el resultado del driver (ADR-0018). Lo que no es culpa del
 /// agente (tope de tiempo, cuota, login, lanzamiento) vuelve por el camino de
 /// infraestructura, sin pasar por verificadores ni contar intento del issue.
-/// Tarea de la corrida (stdin): título y cuerpo del issue y, si el job cubre eventos que
-/// actualizan el issue, sus resúmenes en orden. El evento que creó el issue ya está en el
-/// título y el cuerpo. Es L2 (por corrida), nunca L0.
-pub fn task_text(issue: &issues::IssueRecord, updates: &[IssueEventRecord]) -> String {
-    let mut task = format!("{}\n\n{}", issue.title, issue.body);
-    let updates: Vec<_> = updates
-        .iter()
-        .filter(|u| u.action == issue_events::Action::Update)
-        .collect();
-    if !updates.is_empty() {
-        task.push_str("\n\nEventos nuevos para este issue:\n");
-        for u in updates {
-            task.push_str(&format!("- {}\n", u.summary));
-        }
-    }
-    task
-}
-
 pub fn job_outcome_for(outcome: &RunOutcome) -> JobOutcome {
     match outcome {
         RunOutcome::Completed | RunOutcome::MaxTurns => JobOutcome::Completed,
+        RunOutcome::AbortedBudget => JobOutcome::AbortedBudget,
         RunOutcome::Failed(kind) => match kind {
             FailureKind::Timeout { .. }
             | FailureKind::Cancelled { .. }
             | FailureKind::Spawn { .. }
+            | FailureKind::DriverPanic { .. }
             | FailureKind::NotLoggedIn { .. }
             | FailureKind::UsageLimit { .. }
             | FailureKind::RateLimited { .. } => JobOutcome::InfraFailure,
@@ -1143,18 +1500,28 @@ pub fn job_outcome_for(outcome: &RunOutcome) -> JobOutcome {
     }
 }
 
-/// L0 del rol: solo datos del rol, nada de la corrida (invariante 4, idéntico byte a byte).
-/// Provisional hasta el compilador de contexto (E10).
-pub fn l0_prompt(role: &Role) -> String {
-    let tools = first_profile(role).spec().tools.join(", ");
-    format!(
-        "Sos un agente autónomo del rol `{name}` de AgentKernel.\n\
-         Trabajás solo dentro del directorio actual, que es propio de esta corrida.\n\
-         Herramientas disponibles: {tools}.\n\
-         La tarea llega por la entrada estándar. Cumplila sin pedir confirmación y terminá con \
-         un resumen breve de lo que hiciste.\n",
-        name = role.name,
-    )
+/// Breakpoints de cache del perfil (ADR-0006) como política del compilador de contexto. La CLI
+/// devuelve el Null Object: prefijo plano, sin marcas.
+struct ProfileBreakpoints(&'static dyn CacheBreakpoints);
+
+impl BreakpointPolicy for ProfileBreakpoints {
+    fn breakpoint(&self, layer: Layer) -> Option<CacheTtl> {
+        self.0.breakpoint(match layer {
+            Layer::L0 => PromptLayer::L0,
+            Layer::L1 => PromptLayer::L1,
+            Layer::L2 => PromptLayer::L2,
+        })
+    }
+}
+
+fn requeue_text(reason: issues::RequeueReason) -> String {
+    match reason {
+        issues::RequeueReason::ApprovalGranted => "aprobación concedida",
+        issues::RequeueReason::RecoverableFailure => "falla recuperable del intento anterior",
+        issues::RequeueReason::Reset => "reinicio del issue",
+        issues::RequeueReason::Reopen => "reapertura por un humano",
+    }
+    .to_owned()
 }
 
 fn first_profile(role: &Role) -> &Profile {
@@ -1213,9 +1580,28 @@ async fn internal_event(
     })
 }
 
-fn epoch_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
+/// `[breaker]` del rol sobre los valores por defecto del scheduler; `0` desactiva.
+pub fn breaker_config(file: &RoleBreaker, default: BreakerConfig) -> BreakerConfig {
+    let pick = |value: Option<u32>, default: Option<u32>| match value {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None => default,
+    };
+    BreakerConfig {
+        issue_no_progress_runs: pick(file.no_progress_runs, default.issue_no_progress_runs),
+        issue_consecutive_failures: pick(
+            file.consecutive_failures,
+            default.issue_consecutive_failures,
+        ),
+        role_consecutive_failures: pick(
+            file.role_consecutive_failures,
+            default.role_consecutive_failures,
+        ),
+        token_spike_factor: pick(file.token_spike_factor, default.token_spike_factor),
+        p95_window: file
+            .p95_window
+            .filter(|&n| n > 0)
+            .unwrap_or(default.p95_window),
+        p95_min_samples: file.p95_min_samples.unwrap_or(default.p95_min_samples),
+    }
 }

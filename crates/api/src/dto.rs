@@ -4,6 +4,7 @@
 use ak_domain::{EventSource, IssueState, RiskClass, RunState};
 use ak_ledger::LedgerEntry;
 use ak_store::events::StoredEvent;
+use ak_store::hooks::DeadLetter as DeadLetterRecord;
 use ak_store::issues::{BlockReason, RequeueReason};
 use ak_store::reports::{IssueRow, StateCount, StatsPeriod, TenantStats};
 use ak_store::runs::{RunOutcome, RunRecord};
@@ -86,7 +87,9 @@ pub enum BlockReasonDto {
     ApprovalDenied,
     HumanCancel,
     LeaseExhausted,
+    ProviderUnavailable,
     PendingEventsLimit,
+    ContextError,
 }
 
 impl From<BlockReason> for BlockReasonDto {
@@ -95,7 +98,9 @@ impl From<BlockReason> for BlockReasonDto {
             BlockReason::ApprovalDenied => Self::ApprovalDenied,
             BlockReason::HumanCancel => Self::HumanCancel,
             BlockReason::LeaseExhausted => Self::LeaseExhausted,
+            BlockReason::ProviderUnavailable => Self::ProviderUnavailable,
             BlockReason::PendingEventsLimit => Self::PendingEventsLimit,
+            BlockReason::ContextError => Self::ContextError,
         }
     }
 }
@@ -198,6 +203,9 @@ pub struct CreateIssue {
     pub max_attempts: Option<u32>,
     #[serde(default)]
     pub priority: Option<i32>,
+    /// Objetivo al que contribuye (E8-S3): activo y del mismo tenant.
+    #[serde(default)]
+    pub objective_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -289,6 +297,47 @@ impl From<RunRecord> for Run {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct RunPage {
     pub items: Vec<Run>,
+    pub next_cursor: Option<String>,
+}
+
+/// Entrega de un hook saliente que agotó sus intentos (DLQ, E12-S4). Sin la URL del destino.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DeadLetter {
+    pub delivery_id: Uuid,
+    pub subscription_id: Uuid,
+    pub subscription: String,
+    pub event_id: Uuid,
+    pub seq: i64,
+    pub kind: String,
+    pub attempts: i32,
+    /// Último estado HTTP; `null` si no hubo respuesta (timeout, conexión, destino bloqueado).
+    pub last_status: Option<i32>,
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub dead_at: DateTime<Utc>,
+}
+
+impl From<DeadLetterRecord> for DeadLetter {
+    fn from(d: DeadLetterRecord) -> Self {
+        Self {
+            delivery_id: d.delivery_id,
+            subscription_id: d.subscription_id,
+            subscription: d.subscription_name,
+            event_id: d.event_id.as_uuid(),
+            seq: d.seq,
+            kind: d.kind,
+            attempts: d.attempts,
+            last_status: d.last_status,
+            last_error: d.last_error,
+            created_at: d.created_at,
+            dead_at: d.dead_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DeadLetterPage {
+    pub items: Vec<DeadLetter>,
     pub next_cursor: Option<String>,
 }
 
@@ -469,6 +518,7 @@ pub struct PageParams {
 pub struct IssueFilterParams {
     pub state: Option<IssueStateDto>,
     pub role: Option<String>,
+    pub objective_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]

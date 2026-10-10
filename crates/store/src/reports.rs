@@ -27,6 +27,7 @@ pub struct IssueSummary {
     pub attempts: i32,
     pub max_attempts: i32,
     pub block_reason: Option<String>,
+    pub pause_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,7 +66,7 @@ pub async fn recent_issues(
 ) -> Result<Vec<IssueSummary>, StoreError> {
     let rows = sqlx::query(
         "SELECT id, title, role, state::text AS state, attempts, max_attempts,
-            block_reason::text AS block_reason
+            block_reason::text AS block_reason, pause_reason::text AS pause_reason
          FROM issues ORDER BY created_at DESC, id LIMIT $1",
     )
     .bind(limit)
@@ -81,6 +82,7 @@ pub async fn recent_issues(
                 attempts: row.try_get("attempts")?,
                 max_attempts: row.try_get("max_attempts")?,
                 block_reason: row.try_get("block_reason")?,
+                pause_reason: row.try_get("pause_reason")?,
             })
         })
         .collect()
@@ -141,6 +143,7 @@ pub struct IssueRow {
 pub struct IssueFilter {
     pub state: Option<IssueState>,
     pub role: Option<String>,
+    pub objective_id: Option<Uuid>,
 }
 
 /// Issues del tenant, de la más nueva a la más vieja.
@@ -157,6 +160,7 @@ pub async fn issues_page(
            AND ($2::issue_state IS NULL OR state = $2::issue_state)
            AND ($3::text IS NULL OR role = $3)
            AND ($4::timestamptz IS NULL OR (created_at, id) < ($4, $5))
+           AND ($7::uuid IS NULL OR objective_id = $7)
          ORDER BY created_at DESC, id DESC
          LIMIT $6",
         cols = issues::COLUMNS
@@ -167,6 +171,7 @@ pub async fn issues_page(
     .bind(after.map(|k| k.at))
     .bind(after.map(|k| k.id))
     .bind(limit + 1)
+    .bind(filter.objective_id)
     .fetch_all(conn)
     .await?;
     let items = rows
@@ -422,7 +427,7 @@ pub async fn stats(
 }
 
 /// Recorta a `limit` (se pidió uno de más para saber si hay otra página) y arma el cursor.
-fn paginate<T, C>(mut items: Vec<T>, limit: i64, key: impl Fn(&T) -> C) -> Page<T, C> {
+pub(crate) fn paginate<T, C>(mut items: Vec<T>, limit: i64, key: impl Fn(&T) -> C) -> Page<T, C> {
     let limit = usize::try_from(limit).unwrap_or(0);
     let next = if items.len() > limit {
         items.truncate(limit);

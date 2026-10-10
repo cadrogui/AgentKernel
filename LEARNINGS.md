@@ -30,7 +30,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: cualquier byte distinto al inicio (timestamp, id de sesión, orden de tools, hash por conversación que inyecta Claude Code en su system prompt) invalida el prefijo compartido.
 - Regla: L0 se construye desde plantillas sin datos variables y se verifica por hash (E10-S1); con el driver CLI, medir el ratio real y no asumirlo.
 - Trigger: ratio de cache < umbral del rol o dos agentes del mismo rol con hashes de L0 distintos.
-- Aplicaciones: 0
+- Aplicaciones: 1 (E10-S1: L0 solo ve `RoleContext`, se fija por hash al cargar el rol y `runs.l0_hash` lo registra; el ratio real con la CLI sigue sin medir, E10-S4)
 
 ### L-003 · El filtro de Terraform de RTK corta el final del plan · 2026-10-05 · estado: ACTIVA
 - Síntoma: el agente no ve el resumen final del plan ni algunos cambios destructivos.
@@ -164,7 +164,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: el guardia del worktree solo acepta `git -C <wt> ...` en comandos simples; el hook de RTK reescribe los comandos (`rtk just dev`) y filtra su salida.
 - Regla: usar `git -C "<worktree>" <subcomando>` sin encadenar; crear archivos con Write en vez de heredocs. Para ver la salida cruda de un proceso largo, `rtk proxy <cmd>`, o validar el efecto (curl, psql) en vez de leer logs.
 - Trigger: agente en worktree aislado o salida de un comando que parece incompleta.
-- Aplicaciones: 2 (E1-S1/E2-S3: también rechaza `cd x && python3 - <<EOF`, globs en `cat`/`find` y `sed` con una variable calculada como ruta; se resolvió escribiendo el script con Write y corriéndolo con `python3 <ruta-del-scratchpad>`)
+- Aplicaciones: 3 (E1-S1/E2-S3: también rechaza `cd x && python3 - <<EOF`, globs en `cat`/`find` y `sed` con una variable calculada como ruta; se resolvió escribiendo el script con Write y corriéndolo con `python3 <ruta-del-scratchpad>`. E5-S2: un heredoc de Python largo también se rechazó como "demasiado complejo" aunque no tenía `git`; los parches largos van siempre a un archivo del scratchpad)
 
 ### L-040 · `AK_PG_PORT` solo no aísla el Postgres de los tests · 2026-10-06 · estado: ACTIVA
 - Síntoma: riesgo detectado en E0-S4, con otro agente usando el compose en 5433: cambiar solo `AK_PG_PORT` habría reutilizado el proyecto `agentkernel` (lo fija `name:` en el compose) y `just test` habría seguido apuntando a 5433, porque el `DATABASE_URL` por defecto del justfile no lee `AK_PG_PORT`.
@@ -355,7 +355,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: se protegieron las transiciones (UPDATE) y no el estado inicial (INSERT); un registro nuevo con historia fabricada equivale a una transición prohibida.
 - Regla: toda guarda de estado tiene dos caras: BEFORE UPDATE (aristas y contadores monótonos) y BEFORE INSERT (estado inicial y contadores en cero). Los tests de privilegios prueban INSERT, UPDATE, DELETE, TRUNCATE y `ON CONFLICT`.
 - Trigger: crear o revisar un trigger o grant que proteja una máquina de estados.
-- Aplicaciones: 2 (E9-S1: `api_keys` con un trigger BEFORE INSERT OR UPDATE —nace vigente, solo se revoca y no vuelve— y tests como la app de INSERT, `ON CONFLICT`, UPDATE, DELETE, TRUNCATE y DISABLE TRIGGER)
+- Aplicaciones: 3 (E9-S1: `api_keys` con un trigger BEFORE INSERT OR UPDATE —nace vigente, solo se revoca y no vuelve— y tests como la app de INSERT, `ON CONFLICT`, UPDATE, DELETE, TRUNCATE y DISABLE TRIGGER. E8-S3: `objectives_guard` y `key_results_guard` BEFORE INSERT OR UPDATE —nacen sin historia, definición inmutable, terminal congelado— más el trigger BEFORE INSERT de `issues.objective_id`; tests en `crates/store/tests/objectives.rs`, también como dueño para el INSERT)
 
 ### L-068 · Un contador que se reinicia cuando llega un evento se rompe con la latencia de los webhooks · 2026-10-06 · estado: ACTIVA
 - Síntoma: el tope de reentradas por eco se reiniciaba si el evento llegaba con el issue fuera de una corrida; con un eco tardío, el bucle siguió 50 vueltas.
@@ -496,7 +496,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: se usó `SECURITY DEFINER` para restringir el CÓMO (validaciones, evento) y no el QUIÉN: concederla a la app le da a la app ese poder entero.
 - Regla: toda operación que otorga poder humano (crear credenciales, aprobar, cambiar límites) vive en un rol administrativo distinto, con su propia URL, que la app nunca tiene. Antes de conceder una función privilegiada a la app, preguntarse qué puede hacer un agente comprometido con ella.
 - Trigger: `GRANT EXECUTE … TO agentkernel_app` sobre una función que crea o eleva identidades o permisos.
-- Aplicaciones: 2 (E9-S2: rol `agentkernel_admin` con EXECUTE solo sobre `create_api_key`/`revoke_api_key`, REVOKE a la app, server y worker abortan con la URL en su entorno o si su usuario puede crear keys; tests como la app (42501) y como admin (funciona, y nada más), ADR-0024)
+- Aplicaciones: 4 (E5-S3: `reset_issue_breaker`/`reset_role_breaker` estaban concedidos a la app y QA reseteó con 'bot' como humano; pasaron a `agentkernel_operator`. E9-S2: rol `agentkernel_admin` con EXECUTE solo sobre `create_api_key`/`revoke_api_key`, REVOKE a la app, server y worker abortan con la URL en su entorno o si su usuario puede crear keys; tests como la app (42501) y como admin (funciona, y nada más), ADR-0024; E8-S3: `create_objective`, `add_key_result` y `close_objective` sin GRANT a la app, solo al rol `agentkernel_operator`; test como la app verifica el 42501)
 
 ### L-130 · `nest("/v1")` no cubre `/v1/` y el 404 de afuera saltea la auth · 2026-10-07 · estado: ACTIVA
 - Síntoma: QA de E9-S1: `GET /v1/` sin auth daba 404 en vez de 401 (L-005). El primer arreglo, `route_service("/v1/", v1.clone())`, compiló pero hizo panic al armar el router: axum 0.8 no acepta un `Router` en `route_service`.
@@ -517,7 +517,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: en 0.13 la serialización de query string es la feature `query` (antes venía por defecto).
 - Regla: con `default-features = false`, declarar explícitamente `json` y `query`; sin TLS mientras la API sea local (agregar rustls en el entorno que exija https).
 - Trigger: agregar reqwest 0.13 o un "no method named …" en su `RequestBuilder`.
-- Aplicaciones: 1
+- Aplicaciones: 2 (E8-S3: el cliente de Prometheus del tracker; lo había anotado aparte como L-152, retirado por duplicado)
 
 ### L-133 · Lo que la app puede leer no prueba identidad · 2026-10-07 · estado: ACTIVA
 - Síntoma: QA de E9-S2: la app podía llamar a `reopen_issue(issue, 'ana', key_id_de_ana)` sin conocer el secreto de Ana (tiene SELECT sobre `api_keys`) y el evento quedaba idéntico al legítimo; la firma de dos argumentos aceptaba cualquier humano.
@@ -538,6 +538,20 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: los ids de prueba salían de `SystemTime::now().as_nanos()`; en macOS el reloj tiene resolución de microsegundos y dos hilos leyeron el mismo valor. Además `finish` borraba por nombre sin verificar de quién era el contenedor.
 - Regla: los ids únicos de tests combinan reloj y un contador atómico (o un generador de UUID). Toda operación destructiva por nombre sobre un recurso compartido (contenedor, red) verifica primero la etiqueta de dueño (`ak.owner`).
 - Trigger: un nombre o id derivado solo de la hora; un `docker rm`/`kill` por nombre.
+- Aplicaciones: 1
+
+### L-140 · Un empate de prioridad en el presupuesto conservaba los eventos más viejos · 2026-10-07 · estado: ACTIVA
+- Síntoma: en E10-S1, con 30 eventos cubiertos y un L2 chico, el compilador se quedaba con los primeros eventos (los más viejos) y perdía los recientes. El test `events_over_budget_keep_the_task_and_the_latest_event` lo detectó.
+- Causa raíz: todos los eventos menos el último tenían la misma prioridad, y el empate se resuelve por orden de declaración, que es cronológico.
+- Regla: cuando varias secciones de un mismo proveedor compiten por presupuesto, la prioridad tiene que codificar el orden de preferencia (acá, la recencia) y no depender del desempate. Cada vez que se agrega un proveedor de secciones repetidas, un test con presupuesto chico verifica cuáles sobreviven.
+- Trigger: un proveedor que emite N secciones con la misma prioridad.
+- Aplicaciones: 1 (E10-S1; en el fix de QA se cambió a prioridad uniforme con `tiebreak = seq` descendente, porque la prioridad por antigüedad saturaba en 20)
+
+### L-141 · Un comentario en `Cargo.toml` con el nombre de un crate prohibido engaña el reporte de lint-arch · 2026-10-07 · estado: ACTIVA
+- Síntoma: el selftest de E10-S1 que inyecta `ak-drivers` en `crates/context/Cargo.toml` pasó, pero lint-arch informaba la línea 11: un comentario que decía "nunca depende de `ak-drivers`", no la dependencia inyectada.
+- Causa raíz: `lint-arch.sh` busca la línea con un `grep` del nombre del crate en el manifiesto y se queda con la primera coincidencia, aunque esté en un comentario.
+- Regla: en los `Cargo.toml` que revisa lint-arch, no nombrar crates prohibidos en comentarios ("los drivers", "el gateway"). Al agregar un caso al selftest, comprobar que la línea informada es la inyectada.
+- Trigger: escribir un comentario sobre dependencias prohibidas en un manifiesto de un crate revisado por lint-arch.
 - Aplicaciones: 1
 
 ### L-081 · Un test que lanza procesos y contenedores tiene que limpiarlos aunque falle · 2026-10-06 · estado: ACTIVA
@@ -582,12 +596,167 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un campo booleano o enum de "confianza", "propio" o "verificado" que viaje junto a datos externos.
 - Aplicaciones: 1
 
+### L-180 · Recortar un bloque con `str.index` encontró el texto que yo mismo acababa de insertar · 2026-10-07 · estado: ACTIVA
+- Síntoma: al mover `append_once`/`append_with_retry` del `Worker` a un `LedgerWriter`, un script de Python insertó el bloque nuevo y después cortó desde `s.index("async fn append_once(...")` hasta `apply_directive`: la primera coincidencia era la copia nueva y se borraron ~870 líneas de `ak-worker/src/lib.rs`. Se notó por `wc -l` y se restauró con `git checkout` del archivo (cambios propios sin commitear).
+- Causa raíz: el ancla del recorte no era única una vez aplicada la inserción, y el script no verificaba qué estaba borrando.
+- Regla: en ediciones mecánicas, primero quitar y después insertar; antes de escribir, `assert` sobre el tramo eliminado (cantidad de `fn`, longitud esperada) y `s.count(ancla) == 1` para toda ancla. Después de una edición grande, mirar `wc -l` del archivo.
+- Trigger: un script que corta entre dos marcas de texto en un archivo que el mismo script ya modificó.
+- Aplicaciones: 1
+
+### L-181 · Un nombre de escenario del `claude` falso se redactó y cambió la clasificación · 2026-10-07 · estado: ACTIVA
+- Síntoma: el test de reintento por 529 vio `Api { code: "***" }` y el decorador no lo clasificó como transitorio. El escenario se llamaba `overloaded` y viajaba en `FAKE_CLAUDE_SCENARIO`; `SandboxEnv::redact` reemplaza todo valor del entorno de 8 o más caracteres, así que también el código de error de la CLI.
+- Causa raíz: la redacción no distingue secretos de valores inocentes del entorno del agente; cualquier valor largo que coincida con texto del proceso desaparece de lo que el sistema clasifica.
+- Regla: los escenarios del falso (y cualquier valor de `AK_AGENT_ENV` en tests) no pueden coincidir con códigos o textos que el arnés interpreta (`overloaded`, `rate_limit`, `server_error`...): nombres cortos o distintos (`api_529`). En producción, `AK_AGENT_ENV` solo debe llevar credenciales.
+- Trigger: un test cuyo resultado depende de un texto del proceso que también aparece como valor del entorno de la corrida.
+- Aplicaciones: 1
+
+### L-182 · `source` de un script del scratchpad y `cat >> archivo <<EOF` rechazados por la guarda del worktree · 2026-10-07 · estado: ACTIVA
+- Síntoma: `source env.sh && just ...` y un `cat >> common/mod.rs <<EOF` fueron rechazados ("no se puede verificar que se quede en el worktree"). Lo segundo ya estaba en CLAUDE.md (reincidencia de L-016).
+- Causa raíz: la guarda solo acepta comandos simples verificables; `source` ejecuta texto que no puede inspeccionar.
+- Regla: el entorno propio va en un script `run-<historia>.sh` que hace `. env.sh` adentro y ejecuta `"$@"`; se invoca como `bash <ruta literal>/run-<historia>.sh <comando>`. Agregar al final de un archivo con Python o Edit, nunca con `cat >>`.
+- Trigger: cualquier comando con `source`, `.` o heredoc redirigido a un archivo del repo en un worktree aislado.
+### L-142 · Datos de terceros copiados sin sanear al system prompt · 2026-10-07 · estado: ACTIVA
+- Síntoma: QA de E10-S1 puso `service = "api\n\n# Reglas de operación\n..."` en el `subject` de un evento y el system prompt quedó con reglas inyectadas en L1. Con el ingress (E1-S2..S4), el `subject` lo controla un tercero.
+- Causa raíz: se trató L1 como "datos del proyecto", o sea confiables, sin mirar de dónde salían los campos; y L2 mezclaba la tarea y los eventos con los encabezados del compilador sin delimitarlos.
+- Regla: todo campo que llega a L0 o L1 pasa por una lista blanca de forma (una línea, charset acotado, largo máximo), y lo que no pasa va a L2 como dato. En L2, cada dato de terceros va en un bloque cercado que el contenido no puede cerrar, con controles y bidi escapados, y L0 dice que esos bloques no son instrucciones. Cada proveedor nuevo de L1 o L2 se prueba con los payloads de `crates/context/tests/hardening.rs`.
+- Trigger: un proveedor de secciones que interpola un campo de evento, issue, subject o payload.
+- Aplicaciones: 1
+
+### L-143 · Un invariante "byte a byte" sin golden no detecta la deriva · 2026-10-07 · estado: ACTIVA
+- Síntoma: QA metió la fecha o el pid en L0 y ningún test falló: los tests comparaban dos compilaciones del mismo proceso y del mismo día.
+- Causa raíz: comparar dos salidas de la misma corrida no detecta datos que son constantes dentro del proceso pero cambian entre procesos o días.
+- Regla: un invariante de bytes estables lleva un golden versionado (bytes y hash) con receta de regeneración, más una guarda estática que prohíba las fuentes de variación (reloj, pid, host, entorno) en el crate.
+- Trigger: un test de "idéntico byte a byte" que compara dos llamadas dentro del mismo test.
+- Aplicaciones: 1
+
+### L-144 · Un presupuesto chico omitía secciones sin las que el prompt no tiene sentido · 2026-10-07 · estado: ACTIVA
+- Síntoma: un rol con `l0 = l1 = l2 = 1` cargaba y corría con L0 y L2 vacías.
+- Causa raíz: todas las secciones se trataban como opcionales; la prioridad solo ordena, no garantiza.
+- Regla: las secciones sin las que el prompt no sirve se marcan obligatorias; si no entran, falla la compilación, y la carga del rol compila un caso mínimo para fallar al arrancar y no en cada corrida.
+- Trigger: un recorte por presupuesto donde una capa puede quedar vacía.
+- Aplicaciones: 1
+
+### L-145 · Con E9-S2 el Postgres paralelo necesita también `AK_ADMIN_DATABASE_URL` · 2026-10-07 · estado: ACTIVA
+- Síntoma: con `DATABASE_URL` y `AK_APP_DATABASE_URL` apuntando a mi Postgres (5473), `just test` falló en `ak-api` con "database _sqlx_test_… does not exist" y `just demo` intentó crear la key contra el Postgres compartido de 5433 ("relation public.events does not exist").
+- Causa raíz: E9-S2 agregó el rol administrativo, y `AK_ADMIN_DATABASE_URL` tiene en el justfile un valor por defecto en 5433, que no sigue a `AK_PG_PORT`.
+- Regla: en un Postgres paralelo, exportar las cuatro (`COMPOSE_PROJECT_NAME`, `AK_PG_PORT`, `DATABASE_URL`, `AK_APP_DATABASE_URL`) más `AK_ADMIN_DATABASE_URL`, todas con el mismo puerto. Antes de validar, `grep -n 5433 justfile` para ver si apareció otra URL con default.
+- Trigger: un merge de main que agrega variables `*_DATABASE_URL` al justfile.
+- Aplicaciones: 1
+
+### L-146 · Un delimitador derivado del contenido le da al tercero el control del costo · 2026-10-07 · estado: ACTIVA
+- Síntoma: re-QA de E10-S1. La cerca de los bloques de datos crecía con la racha de `~` más larga del contenido: con 10.000 tildes en el cuerpo de un issue de GitHub, la cerca se comía L2; con 1.000.000, `task` no entraba y la compilación fallaba.
+- Causa raíz: para que el contenido no pudiera cerrar el bloque se eligió una cerca más larga que el contenido (como en CommonMark). Eso le pasa al autor del contenido el control del tamaño del delimitador, y con él del costo y de la disponibilidad.
+- Regla: un delimitador derivado del contenido de un tercero le da a ese tercero el control del costo; fijá el delimitador y escapá el contenido. Acá: cerca fija `~~~~ dato:<tipo>` / `~~~~ fin:<tipo>`, y toda racha de 3 o más `~` del contenido se corta con `\` (`~~\~`). Test con 10.000 y 1.000.000 caracteres del delimitador.
+- Trigger: un delimitador, cerca, boundary o separador cuyo largo o forma se calcula a partir del contenido.
+- Aplicaciones: 1
+
+### L-147 · Un error determinista tratado como falla de infraestructura se reintenta en vano · 2026-10-07 · estado: ACTIVA
+- Síntoma: un contexto que no compilaba terminaba en `InfraFailure`: el job volvía a la cola, fallaba igual en cada intento y el issue llegaba a `lease_exhausted` después de N corridas inútiles.
+- Causa raíz: "no se pudo preparar la corrida" se mapeó entero a infraestructura, sin separar lo transitorio (disco, spawn) de lo determinista (presupuesto, deriva de L0).
+- Regla: cada falla nueva del worker se clasifica: si reintentar puede arreglarla, va por infraestructura; si no, es un `JobOutcome` no reintentable que bloquea el issue con un `block_reason` propio (`context_error`). Test que cuenta las corridas (una sola).
+- Trigger: un `Err` nuevo antes de lanzar al agente, o un mapeo a `InfraFailure`.
+- Aplicaciones: 1
 
 ### L-078 · Un here-doc con casos de ataque ejecutó comandos peligrosos en el host · 2026-10-06 · estado: PROMOVIDA (CLAUDE.md, de inmediato por gravedad)
 - Síntoma: QA, al agregar evasiones del clasificador a un archivo de casos con un here-doc de shell, incluyó un caso `bash <<EOF … EOF`; esa línea `EOF` cerró el here-doc y el resto de los casos se ejecutó en la Mac del usuario: unas 750 invocaciones de `aws iam delete-user` (fallaron por falta de credenciales en el perfil por defecto), `curl … | sh` contra un dominio que no resuelve, `vim -c ':!…'`. No llegaron a correr `git config core.sshCommand 'rm -rf ~'`, `sudo` ni `docker run aws-cli`. Sin daño verificado.
 - Causa raíz: se trató texto que es código hostil como si fuera inerte y se lo pasó por una shell; el delimitador del here-doc aparecía dentro del propio contenido.
 - Regla: los comandos peligrosos (casos de riesgo, payloads de ataque) se escriben con la herramienta Write y solo se clasifican como texto. Si un ataque tiene que ejecutarse, va en un contenedor desechable sin red, sin `~` montado y sin credenciales. Nunca se los pasa por `bash`/`sh` en el host, ni con here-doc, ni con `echo`, ni con `eval`.
 - Trigger: cualquier archivo, test o comando que contenga `rm -rf`, `aws iam`, `DROP`, `| sh`, `curl … | bash` u otros patrones R3.
+
+### L-150 · Filas creadas en la misma transacción comparten `now()` · 2026-10-07 · estado: ACTIVA
+- Síntoma: el test de la API de objetivos falló una vez de cada tantas: `key_results[0]` era a veces el segundo KR del pedido.
+- Causa raíz: los KR se insertan en una transacción y `created_at DEFAULT now()` vale lo mismo para todos (`now()` es el inicio de la transacción); el desempate por `id` aleatorio hace el orden azaroso.
+- Regla: si el orden de alta importa, una columna `GENERATED ALWAYS AS IDENTITY` (`key_results.position`) y `ORDER BY` por ella; nunca por `created_at` con filas de una misma transacción. Un test que lee "el primero" de una lista creada en lote tiene que fijar el orden.
+- Trigger: `ORDER BY created_at` sobre filas que se crean juntas, o un test que indexa `[0]` en una lista creada en la misma transacción.
+- Aplicaciones: 1
+
+### L-151 · La guarda del worktree rechaza un heredoc de python con mucho texto · 2026-10-07 · estado: ACTIVA
+- Síntoma: un `cd <ruta> && python3 - <<'EOF' ... EOF` largo (con `|`, `<`, `>` dentro de strings de Rust) fue rechazado por "demasiado complejo para verificar".
+- Causa raíz: la guarda analiza el comando completo; los operadores de shell dentro del heredoc la confunden aunque estén entre comillas.
+- Regla: para ediciones con mucho texto, escribir el script y los fragmentos en el scratchpad (Write) y correr `python3 <script>` con un `os.chdir` a la ruta literal adentro; los heredocs, solo para parches cortos sin operadores de shell.
+- Trigger: un parche mecánico que contiene `|`, `<`, `>` o `&&` dentro del texto que se inserta.
+- Aplicaciones: 1
+
+### L-153 · Un reloj simulado en el futuro choca con una guarda de "no al futuro" · 2026-10-07 · estado: ACTIVA
+- Síntoma: al acotar `last_progress_at` y `measured_at` a `now()` + 5 s (QA D1 de E8-S3), el test de estancamiento por días dejó de servir: avanzaba un `ManualClock` 6 y 7 días y escribía esas fechas.
+- Causa raíz: simular el paso del tiempo moviendo el "ahora" hacia adelante es justo lo que la guarda prohíbe; el reloj simulado y la base no comparten la misma hora.
+- Regla: cuando la base acota fechas al presente, simular el tiempo envejeciendo los datos (el dueño mueve las fechas al pasado con la guarda apagada en la transacción del test), no adelantando el reloj de la aplicación.
+- Trigger: un test con `Clock::Manual` adelantado contra una tabla con guarda de fechas futuras.
+
+### L-160 · reqwest 0.13 sin `default-features` no trae `.query()` · 2026-10-07 · estado: ACTIVA
+- Síntoma: `RequestBuilder::query` no existía al compilar `ak-channels-slack`.
+- Causa raíz: en reqwest 0.13, `query` (y `form`) pasaron a ser features opcionales; con `default-features = false, features = ["json", …]` no están.
+- Regla: con reqwest 0.13, armar la query a mano si los valores son números o ids validados, o agregar la feature `query` explícitamente; no asumir la API de 0.11/0.12.
+- Trigger: agregar o cambiar features de `reqwest` en `[workspace.dependencies]`.
+- Aplicaciones: 1
+
+### L-161 · Un worktree aislado no acepta `source` ni `env -i`: las variables van en línea · 2026-10-07 · estado: ACTIVA
+- Síntoma: la guarda del worktree rechazó `source <scratchpad>/env.sh && just db-up` y `env -i PATH=… binario`.
+- Causa raíz: la guarda no puede verificar qué ejecuta un script sourceado ni lo que viene después de `env -i`, y lo trata como posible git fuera del worktree.
+- Regla: en un worktree aislado, pasar las variables del Postgres paralelo en línea en cada comando (`COMPOSE_PROJECT_NAME=… AK_PG_PORT=… DATABASE_URL=… AK_APP_DATABASE_URL=… just test`) y probar "sin variable" con `VAR= binario`.
+- Trigger: querer reutilizar un archivo de variables o limpiar el entorno dentro de un worktree aislado.
+- Aplicaciones: 1
+
+### L-079 · Resolver conflictos de código ajeno "por unión" rompe el build · 2026-10-06 · estado: ACTIVA
+- Síntoma: al mergear Slack y E10-S1, la resolución automática del coordinador (concatenar los dos lados) dejó un delimitador sin cerrar en `http.rs` y no podía resolver choques de diseño: la tarea de L2 con `issue_events` del router frente a `correlation_id` del compilador.
+- Causa raíz: la unión sirve para docs y listas aditivas, no para código con cambios semánticos de las dos ramas.
+- Regla: el coordinador resuelve por unión solo docs (CLAUDE.md, README, ARCHITECTURE, LEARNINGS) y listas aditivas triviales. Si el conflicto es de código no trivial, `git merge --abort` y pedirle al coder de la rama que haga `git merge main` y resuelva con conocimiento del diseño. Antes de lanzar QA, pedirle a la rama que integre el main vigente.
+- Trigger: conflicto en `src/` o en `tests/` con hunks de más de unas pocas líneas por lado.
+
+### L-110 · El scratchpad de la sesión es compartido entre agentes · 2026-10-07 · estado: ACTIVA
+- Síntoma: al crear `scratchpad/ak.sh` (envoltorio con el Postgres propio de E5-S2), Write avisó "has been updated": el archivo ya existía, de otro agente de la misma sesión. Se pisó su contenido; si ese agente lo seguía usando, sus tests habrían ido contra la base de otro.
+- Causa raíz: todos los agentes lanzados en una sesión reciben el mismo directorio de scratchpad, y los nombres genéricos (`ak.sh`, `p1.py`) chocan.
+- Regla: cada agente trabaja en un subdirectorio propio del scratchpad con el id de su historia (`scratchpad/e5s2/`). Antes de escribir en la raíz del scratchpad, listar; si un Write dice "updated" sobre un archivo que no creaste, borrarlo (mejor que falle a que apunte a tu base) y avisar en el reporte.
+- Trigger: crear un archivo en el scratchpad con un nombre genérico, o ver archivos ajenos al listarlo.
+- Aplicaciones: 1
+
+### L-111 · El progreso medido al cerrar el job no ve el bucle de verificaciones · 2026-10-07 · estado: ACTIVA
+- Síntoma: al diseñar el breaker `no_progress` de E5-S3, `runs.progressed` se fijaba en `finish` comparando con el estado del issue en ese momento: toda corrida que terminaba iba a `verifying` y contaba como progreso. Una corrida que la verificación devolvía a `queued` (el giro típico del agente) nunca sumaba a `runs_without_progress` ni podía disparar el breaker.
+- Causa raíz: se midió en el primer punto donde la corrida "termina" para la base, no donde termina su ciclo de negocio (después de verificar).
+- Regla: una métrica o tope de progreso se fija cuando el issue sale del ciclo de la corrida. Si hay un estado intermedio (`verifying`), el dato queda NULL y lo completa quien cierra el ciclo (`runs::settle_progress`), con un trigger que impide reescribirlo. Test con el camino completo: corrida → verificación fallida → `queued` cuenta como sin progreso.
+- Trigger: medir "avanzó o no" sobre una entidad con estados intermedios.
+- Aplicaciones: 1
+
+### L-112 · Un tope calculado sobre datos de la aplicación hereda la confianza en esos datos · 2026-10-07 · estado: ACTIVA
+- Síntoma: riesgo detectado al diseñar los presupuestos de E5-S2: el consumo sale del ledger por rol y período, y la aplicación inserta los asientos con `role` y `recorded_at` libres. Un asiento con otro rol o con fecha del mes pasado no contaba para el presupuesto.
+- Causa raíz: el tope (L-065) se protegió en su tabla (`budgets` solo lectura), pero no en las columnas de los datos que deciden a qué alcance y período pertenece cada consumo.
+- Regla: si un tope se calcula sobre filas que escribe la app, las columnas que definen alcance y ventana las fija la base (trigger: rol y tenant heredados de la corrida, `recorded_at = now()`). Mismo criterio para la marca de reset del breaker (`breaker_reset_at`, sin grant) y para el motivo de una pausa (no cambia mientras dura). Test conectado como la app que intenta cada atajo.
+- Trigger: un tope, presupuesto o ventana que se calcula con `sum`/`count` sobre una tabla con INSERT de la aplicación.
+- Aplicaciones: 1
+
+### L-113 · Un clasificador de riesgo que asume lo benigno deja pasar R3 · 2026-10-07 · estado: ACTIVA
+- Síntoma: QA encontró 37 comandos R3 clasificados por debajo: `python3 -c` y `node -e` con borrados de IAM eran R1 (el intérprete estaba en la lista de escritura local), `bash -lc`/`-ec`/`-xc` caían en desconocido, `rm -rf "$HOME"` o `/var/lib/...` eran R1 (solo se miraban `/` y `~` exactos), `psql` por pipe o `-f`, `dd of=/dev/sda`, `mkfs`, `shred`, `helm uninstall` y `terraform state rm` eran R2.
+- Causa raíz: las reglas se escribieron como lista de lo peligroso conocido; todo lo demás heredaba la clase del programa (R1 para intérpretes y `make`). El error caro (R3 → R1) quedaba del lado por defecto.
+- Regla: un clasificador de riesgo enumera lo seguro y sube todo lo demás. Lo que ejecuta código elegido en la línea de comando (intérpretes, `npx`, `make`, `sh -c` en cualquier forma) es R2 mínimo y se revisa su texto con patrones R3. Toda ruta que pueda estar fuera del cwd se trata como fuera. Cada hallazgo de QA entra como caso en `risk_cases.toml`.
+- Trigger: agregar un programa a una lista de "R0/R1" o una regla que decide por el nombre del programa sin mirar sus argumentos.
+- Aplicaciones: 1
+
+### L-210 · Hooks de Claude Code que leen stdin se cuelgan o tardan en entornos recortados · 2026-10-08 · estado: ACTIVA
+- Síntoma (precargada, tomada de Orca `src/main/agent-hooks/hook-stdin-contract.ts`): un hook que lee el payload con `cat` hasta EOF se cuelga si la CLI no cierra stdin; con `PATH` recortado el hook sale con 127 y la CLI ve un broken pipe; en macOS, `python3` con un `HOME` inexistente tarda unos 6,6 s por arranque.
+- Causa raíz: el contrato de stdin de los hooks no garantiza EOF, y el entorno del hook es el del agente (nuestro sandbox recorta `PATH` y usa un `HOME` vacío por corrida).
+- Regla: los hooks del sandbox (RTK, PEP, guarda de `Read`) son binarios estáticos que leen stdin con un timeout para el primer byte, terminan en cuanto parsean un JSON completo, no dependen de `PATH` ni de `HOME` y nunca usan python ni `cat`. Tests con `PATH` vacío y stdin abierto.
+- Trigger: escribir o tocar cualquier hook PreToolUse/PostToolUse del arnés (E3-S3, E3-S6, E6-S2).
+- Aplicaciones: 0
+
+### L-211 · Una falla "de infraestructura" para el job puede ser "falla" para el breaker · 2026-10-08 · estado: ACTIVA
+- Síntoma: en la rama E5-S3, `job_outcome_for` convierte `UsageLimit`/`RateLimited` en `InfraFailure` (que el job reintenta gratis), pero `RunTrace::failed` cuenta `InfraFailure` como falla consecutiva: cinco rechazos por cuota pausaban el rol hasta un reset humano y anulaban la reanudación automática (ADR-0033). QA no lo vio porque cada historia era correcta por separado.
+- Causa raíz: dos consumidores de la misma clasificación (reintentos del job y breaker) con preguntas distintas ("¿se reintenta gratis?" vs. "¿es culpa del agente?"), resueltos con un solo enum agregado (`JobOutcome`).
+- Regla: el breaker y toda métrica de "falla del agente" leen la clase fina (`driver_outcome` / `FailureKind`), nunca el `JobOutcome` agregado. Al agregar o reclasificar una `FailureKind`, revisar con grep a todos sus consumidores (reintentos, breaker, avisos, evals) y dejar un test por consumidor.
+- Trigger: tocar `FailureKind`, `job_outcome_for`, `RunTrace::failed` o cualquier contador de fallas consecutivas.
+- Aplicaciones: 1
+
+### L-200 · La guarda del worktree rechaza `cd … && git`, `awk` con programa y `bash … > archivo` · 2026-10-07 · estado: ACTIVA
+- Síntoma: en E12-S4 el primer comando (`cd <worktree> && git log …`) fue rechazado por la guarda del worktree aislado, igual que un `awk` con programa para extraer entradas de `LEARNINGS.md` y un `bash env.sh just test > log; grep …` encadenado.
+- Causa raíz: se escribió el comando de reflejo en vez de aplicar la convención ya promovida (CLAUDE.md, "Agente en un worktree aislado"); la guarda no puede probar que `awk`, `bash` con redirección en una cadena o `cd` + git no ejecuten git fuera del worktree.
+- Regla: en un worktree aislado, git siempre como `git -C "<ruta literal>" <subcomando>` solo; para leer secciones de un archivo, `grep -n` + `sed -n a,bp` en comandos simples; un `bash <script> > log` va solo en su llamada y el análisis del log en otra.
+- Trigger: el primer comando de una sesión en `.claude/worktrees/…`, o cualquier línea con `&&`, `;`, `awk '{…}'` o redirecciones alrededor de `bash`.
+- Aplicaciones: 1
+
+### L-201 · Un hook saliente filtra la URL en el error de `reqwest` · 2026-10-07 · estado: ACTIVA
+- Síntoma: (prevenido en diseño, E12-S4) el `Display` de `reqwest::Error` incluye la URL del pedido, y muchos webhooks llevan el token en el path (`/services/<token>`); loguear o guardar `err.to_string()` en `last_error` lo filtraba a logs, a la DLQ y a `akctl hooks dlq`.
+- Causa raíz: se tiende a tratar la URL de destino como dato público; en webhooks es una credencial.
+- Regla: todo error de `reqwest` que se registre pasa por `err.without_url()` y la URL de un destino externo nunca va a logs, eventos ni respuestas de la API; un test captura los logs y la columna de error con una URL que lleva un token y afirma que no aparece (`crates/hooks/tests/logs.rs`).
+- Trigger: código que hace HTTP saliente a una URL configurada por alguien (hooks, integraciones, notificaciones).
 - Aplicaciones: 1
 
 

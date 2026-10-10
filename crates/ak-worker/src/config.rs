@@ -22,6 +22,7 @@ const DEFAULT_LEASE_TTL_SECS: u64 = 60;
 const DEFAULT_LEASE_GRACE_SECS: u64 = 10;
 const DEFAULT_POLL_INTERVAL_MS: u64 = 1000;
 const DEFAULT_PRICES_FILE: &str = "policies/prices.toml";
+const DEFAULT_OBJECTIVES_RECOMPUTE_SECS: u64 = 3600;
 const DEFAULT_SANDBOX_IMAGE: &str = "ak-sandbox:dev";
 const DEFAULT_SANDBOX_CPUS: &str = "2";
 const DEFAULT_SANDBOX_MEMORY: &str = "2g";
@@ -89,6 +90,12 @@ pub struct WorkerConfig {
     pub agent_env: SandboxEnv,
     /// Nombres extra de la lista blanca del proveedor (los de `AK_AGENT_ENV`).
     pub allowed_env: Vec<String>,
+    /// Fuente Prometheus de los KR (`AK_PROMETHEUS_URL`, E8-S3); sin ella esos KR quedan con
+    /// error.
+    pub prometheus_url: Option<String>,
+    /// Cada cuánto se recomputan todos los objetivos activos (`AK_OBJECTIVES_RECOMPUTE_SECS`,
+    /// por defecto una hora). Además, cada corrida recomputa el objetivo de su issue.
+    pub objectives_interval: Duration,
     pub sandbox: SandboxMode,
     /// Cliente `docker` (`AK_DOCKER_BIN`, por defecto `docker` del `PATH`) y su entorno
     /// (`HOME`, `PATH`, `DOCKER_*` del worker). También en modo host: la recuperación puede
@@ -329,6 +336,11 @@ impl WorkerConfig {
             )?),
             agent_env,
             allowed_env: passthrough,
+            prometheus_url: get("AK_PROMETHEUS_URL"),
+            objectives_interval: Duration::from_secs(positive(
+                "AK_OBJECTIVES_RECOMPUTE_SECS",
+                DEFAULT_OBJECTIVES_RECOMPUTE_SECS,
+            )?),
             sandbox,
             docker_bin: PathBuf::from(get("AK_DOCKER_BIN").unwrap_or_else(|| "docker".to_owned())),
             docker_env,

@@ -94,6 +94,8 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         ledger_retry_base: Duration::from_millis(50),
         agent_env,
         allowed_env: vec!["FAKE_CLAUDE_SCENARIO".into(), "FAKE_CLAUDE_RECORD".into()],
+        prometheus_url: None,
+        objectives_interval: Duration::from_secs(3600),
         sandbox: SandboxMode::Host,
         docker_bin: "docker".into(),
         docker_env: SandboxEnv::new(),
@@ -120,6 +122,17 @@ pub async fn new_issue(
     verify_cmd: Option<&str>,
     max_attempts: u32,
 ) -> IssueId {
+    new_issue_for(pool, title, verify_cmd, max_attempts, None).await
+}
+
+/// Como [`new_issue`], vinculado a un objetivo (E8-S3).
+pub async fn new_issue_for(
+    pool: &PgPool,
+    title: &str,
+    verify_cmd: Option<&str>,
+    max_attempts: u32,
+    objective_id: Option<uuid::Uuid>,
+) -> IssueId {
     // El mismo camino que la API (y por ella, `akctl issue create`): `issues::request`.
     let request = issues::IssueRequest {
         tenant_id: TenantId::INTERNAL,
@@ -130,6 +143,7 @@ pub async fn new_issue(
         max_attempts,
         max_pending_reentries: 3,
         priority: 0,
+        objective_id,
         channel: "akctl",
         requested_by: "test".to_owned(),
         event_id: EventId::from_uuid(uuid::Uuid::now_v7()),
@@ -149,4 +163,40 @@ pub async fn issue(pool: &PgPool, id: IssueId) -> issues::IssueRecord {
 
 pub async fn count(pool: &PgPool, sql: &str) -> i64 {
     sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+}
+
+/// Reemplaza el rol de prueba (p. ej. para declarar varios perfiles o `fallback_profile`).
+pub fn write_role(roles: &TempDir, toml: &str) {
+    std::fs::write(roles.path().join("dev.toml"), toml).unwrap();
+}
+
+/// Invariante 3 tal como la comprueba el e2e: la corrida dejó sus asientos en el ledger al
+/// terminar (no después, por la recuperación) y la copia en el spool. La prueba de mutación
+/// (`tests/mutation.rs`) verifica que esto falla sin la medición en la pila.
+pub async fn check_metered(
+    pool: &PgPool,
+    workspaces: &Path,
+    report: &ak_worker::RunReport,
+) -> Result<(), String> {
+    let entries = ak_ledger::LedgerRepository::new(pool.clone())
+        .entries_for_run(report.run_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if entries.is_empty() {
+        return Err(format!("la corrida {} no tiene asientos", report.run_id));
+    }
+    if entries.len() != report.ledger_entries {
+        return Err(format!(
+            "la corrida informa {} asientos y el ledger tiene {}",
+            report.ledger_entries,
+            entries.len()
+        ));
+    }
+    let usage = ak_worker::RunPaths::new(workspaces, report.run_id)
+        .spool
+        .join("usage.json");
+    if !usage.is_file() {
+        return Err(format!("falta la copia del asiento en {}", usage.display()));
+    }
+    Ok(())
 }

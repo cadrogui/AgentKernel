@@ -16,8 +16,12 @@ pub enum BlockReason {
     ApprovalDenied,
     HumanCancel,
     LeaseExhausted,
+    /// Se agotaron los intentos por fallas transitorias del proveedor (529, 5xx; ADR-0030).
+    ProviderUnavailable,
     /// Se agotaron las reentradas por eventos pendientes (eco del propio agente o tormenta).
     PendingEventsLimit,
+    /// No se pudo compilar el contexto de la corrida (E10-S1): reintentar no lo arregla.
+    ContextError,
 }
 
 impl BlockReason {
@@ -26,7 +30,9 @@ impl BlockReason {
             Self::ApprovalDenied => "approval_denied",
             Self::HumanCancel => "human_cancel",
             Self::LeaseExhausted => "lease_exhausted",
+            Self::ProviderUnavailable => "provider_unavailable",
             Self::PendingEventsLimit => "pending_events_limit",
+            Self::ContextError => "context_error",
         }
     }
 
@@ -35,7 +41,9 @@ impl BlockReason {
             "approval_denied" => Self::ApprovalDenied,
             "human_cancel" => Self::HumanCancel,
             "lease_exhausted" => Self::LeaseExhausted,
+            "provider_unavailable" => Self::ProviderUnavailable,
             "pending_events_limit" => Self::PendingEventsLimit,
+            "context_error" => Self::ContextError,
             _ => {
                 return Err(StoreError::Corrupt {
                     column: "block_reason",
@@ -65,6 +73,43 @@ impl BlockReason {
             | IssueEvent::Reset
             | IssueEvent::Reopen => None,
         }
+    }
+}
+
+/// Por qué un issue está `paused` (E5-S2, E5-S3). Existe si y solo si el estado es `paused`
+/// (CHECK) y no cambia mientras dura la pausa (`issues_guard`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseReason {
+    /// Un presupuesto que alcanza al issue llegó a su umbral duro. Se reanuda solo cuando el
+    /// SQL ve que ningún presupuesto sigue agotado (`resume_budget_paused`).
+    BudgetHard,
+    /// Breaker: N corridas seguidas sin que el issue cambie de estado. Reset humano.
+    NoProgress,
+    /// Breaker: N corridas seguidas que fallaron. Reset humano.
+    ConsecutiveFailures,
+}
+
+impl PauseReason {
+    pub const fn as_db(self) -> &'static str {
+        match self {
+            Self::BudgetHard => "budget_hard",
+            Self::NoProgress => "no_progress",
+            Self::ConsecutiveFailures => "consecutive_failures",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, StoreError> {
+        Ok(match value {
+            "budget_hard" => Self::BudgetHard,
+            "no_progress" => Self::NoProgress,
+            "consecutive_failures" => Self::ConsecutiveFailures,
+            _ => {
+                return Err(StoreError::Corrupt {
+                    column: "pause_reason",
+                    value: value.to_string(),
+                });
+            }
+        })
     }
 }
 
@@ -190,6 +235,9 @@ pub struct IssueRecord {
     pub pending_reentries: i32,
     pub max_pending_reentries: i32,
     pub block_reason: Option<BlockReason>,
+    pub pause_reason: Option<PauseReason>,
+    /// Último reset humano del breaker: las corridas anteriores no cuentan para dispararlo.
+    pub breaker_reset_at: Option<DateTime<Utc>>,
 }
 
 pub async fn create(conn: &mut PgConnection, issue: &NewIssue) -> Result<IssueRecord, StoreError> {
@@ -281,15 +329,40 @@ pub async fn get_for_update(
 ///
 /// Además registra el motivo de reencolado, cuenta corridas verificadas fallidas en `attempts` y
 /// reinicia `pending_reentries` al cerrar. `Reopen` no va por acá: es humano, ver [`reopen`].
+/// Tampoco `Pause` (lleva motivo: [`pause`]) ni `Reset` (es del presupuesto o de un humano:
+/// [`resume_budget_paused`], [`reset_breaker`]).
 pub async fn apply(
     conn: &mut PgConnection,
     id: IssueId,
     event: IssueEvent,
 ) -> Result<IssueState, StoreError> {
-    if event == IssueEvent::Reopen {
-        return Err(StoreError::Invalid(
-            "reabrir un issue es una acción humana: issues::reopen",
-        ));
+    match event {
+        IssueEvent::Reopen => {
+            return Err(StoreError::Invalid(
+                "reabrir un issue es una acción humana: issues::reopen",
+            ));
+        }
+        IssueEvent::Pause => {
+            return Err(StoreError::Invalid("una pausa lleva motivo: issues::pause"));
+        }
+        IssueEvent::Reset => {
+            return Err(StoreError::Invalid(
+                "salir de paused es del presupuesto o de un humano: issues::resume_budget_paused o issues::reset_breaker",
+            ));
+        }
+        IssueEvent::MarkActionable
+        | IssueEvent::Lease
+        | IssueEvent::RunFinished
+        | IssueEvent::ReleaseLease
+        | IssueEvent::RequestApproval
+        | IssueEvent::ApprovalGranted
+        | IssueEvent::ApprovalDenied
+        | IssueEvent::VerificationPassed
+        | IssueEvent::RecoverableFailure
+        | IssueEvent::AttemptsExhausted
+        | IssueEvent::PendingEvents
+        | IssueEvent::PendingEventsExhausted
+        | IssueEvent::Block => {}
     }
     let issue = get_for_update(conn, id).await?;
     let event = enforce_caps(&issue, event);
@@ -420,6 +493,107 @@ pub async fn reopen(
     let stored = codec::parse_issue_state(&state)?;
     debug_assert_eq!(stored, next);
     Ok(stored)
+}
+
+/// `queued → paused` con motivo (presupuesto o breaker). Pausar es la dirección segura: la
+/// aplicación puede hacerlo; salir de la pausa no (ver [`resume_budget_paused`] y
+/// [`reset_breaker`]). No consume el motivo de reencolado ni los eventos pendientes: al
+/// volver a `queued`, el issue sigue accionable por lo mismo que antes.
+pub async fn pause(
+    conn: &mut PgConnection,
+    id: IssueId,
+    reason: PauseReason,
+) -> Result<IssueState, StoreError> {
+    let issue = get_for_update(conn, id).await?;
+    let next = issue.state.apply(IssueEvent::Pause)?;
+    sqlx::query(
+        "UPDATE issues SET state = $2::issue_state, pause_reason = $3::issue_pause_reason,
+            updated_at = now()
+         WHERE id = $1",
+    )
+    .bind(id.as_uuid())
+    .bind(codec::issue_state(next))
+    .bind(reason.as_db())
+    .execute(&mut *conn)
+    .await?;
+    Ok(next)
+}
+
+/// Reanuda un issue pausado por presupuesto si el SQL ve que ningún presupuesto que lo
+/// alcanza sigue agotado (`resume_budget_paused_issue`, SECURITY DEFINER, con la hora de la
+/// base). Devuelve si lo reanudó.
+pub async fn resume_budget_paused(
+    conn: &mut PgConnection,
+    id: IssueId,
+) -> Result<bool, StoreError> {
+    Ok(sqlx::query_scalar("SELECT resume_budget_paused_issue($1)")
+        .bind(id.as_uuid())
+        .fetch_one(conn)
+        .await?)
+}
+
+/// Reset manual del breaker de un issue (`paused → queued`, motivo `reset`): solo con un
+/// humano, por `reset_issue_breaker` (SECURITY DEFINER), que deja `breaker.reset` con el
+/// actor. Las corridas anteriores dejan de contar para el breaker.
+pub async fn reset_breaker(
+    conn: &mut PgConnection,
+    id: IssueId,
+    human: &HumanId,
+) -> Result<IssueState, StoreError> {
+    let state: String = sqlx::query_scalar("SELECT reset_issue_breaker($1, $2)::text")
+        .bind(id.as_uuid())
+        .bind(human.as_str())
+        .fetch_one(conn)
+        .await?;
+    codec::parse_issue_state(&state)
+}
+
+/// Issues `queued` alcanzados por un presupuesto agotado a `now`, bloqueados (`SKIP LOCKED`).
+pub async fn lock_queued_over_budget(
+    conn: &mut PgConnection,
+    now: DateTime<Utc>,
+    limit: i64,
+) -> Result<Vec<IssueId>, StoreError> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT i.id FROM issues i
+         WHERE i.state = 'queued' AND issue_exhausted_budget(i.id, $1) IS NOT NULL
+         ORDER BY i.priority DESC, i.created_at, i.id
+         LIMIT $2
+         FOR UPDATE SKIP LOCKED",
+    )
+    .bind(now)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    Ok(ids.into_iter().map(IssueId::from_uuid).collect())
+}
+
+/// Issues pausados por presupuesto (candidatos a reanudarse).
+pub async fn budget_paused(
+    conn: &mut PgConnection,
+    limit: i64,
+) -> Result<Vec<IssueId>, StoreError> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM issues WHERE state = 'paused' AND pause_reason = 'budget_hard'
+         ORDER BY updated_at, id LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    Ok(ids.into_iter().map(IssueId::from_uuid).collect())
+}
+
+/// Presupuesto agotado que alcanza al issue a `now` (`issue_exhausted_budget`), si hay.
+pub async fn exhausted_budget(
+    conn: &mut PgConnection,
+    id: IssueId,
+    now: DateTime<Utc>,
+) -> Result<Option<Uuid>, StoreError> {
+    Ok(sqlx::query_scalar("SELECT issue_exhausted_budget($1, $2)")
+        .bind(id.as_uuid())
+        .bind(now)
+        .fetch_one(conn)
+        .await?)
 }
 
 /// Reapertura humana hecha con una API key (la única que puede la aplicación). La base recibe el
@@ -597,21 +771,24 @@ pub async fn consume_triggers(
     Ok(())
 }
 
-/// Estado derivado de un evento del job (ADR-0014). `block_reason` solo con `blocked`.
+/// Estado derivado de un evento del job (ADR-0014). `block_reason` solo con `blocked` y
+/// `pause_reason` solo con `paused`.
 pub(crate) async fn set_state(
     conn: &mut PgConnection,
     id: IssueId,
     state: IssueState,
     block_reason: Option<BlockReason>,
+    pause_reason: Option<PauseReason>,
 ) -> Result<(), StoreError> {
     sqlx::query(
         "UPDATE issues SET state = $2::issue_state, block_reason = $3::block_reason,
-            updated_at = now()
+            pause_reason = $4::issue_pause_reason, updated_at = now()
          WHERE id = $1",
     )
     .bind(id.as_uuid())
     .bind(codec::issue_state(state))
     .bind(block_reason.map(BlockReason::as_db))
+    .bind(pause_reason.map(PauseReason::as_db))
     .execute(conn)
     .await?;
     Ok(())
@@ -629,6 +806,8 @@ pub struct IssueRequest {
     pub max_attempts: u32,
     pub max_pending_reentries: u32,
     pub priority: i32,
+    /// Objetivo al que contribuye (E8-S3). La base exige que esté activo y sea del tenant.
+    pub objective_id: Option<Uuid>,
     /// Canal de entrada (`akctl`, `api`): prefijo de `dedupe_key` y `raw_ref`.
     pub channel: &'static str,
     /// Quién lo pidió; queda en `payload.requested_by` del evento.
@@ -659,6 +838,9 @@ pub async fn request(
     if let Some(cmd) = &request.verify_cmd {
         payload["verify_cmd"] = serde_json::Value::String(cmd.clone());
     }
+    if let Some(objective) = request.objective_id {
+        payload["objective_id"] = serde_json::Value::String(objective.to_string());
+    }
     let channel = request.channel;
     let event_id = request.event_id;
     let event = CanonicalEvent {
@@ -678,7 +860,7 @@ pub async fn request(
         conn,
         &NewIssue {
             tenant_id: request.tenant_id,
-            objective_id: None,
+            objective_id: request.objective_id,
             title: request.title.clone(),
             body: request.body.clone(),
             priority: request.priority,
@@ -702,7 +884,8 @@ pub(crate) const COLUMNS: &str =
     "id, tenant_id, objective_id, title, body, state::text AS state, priority,
     risk_class::text AS risk_class, fingerprint, role, attempts, created_from_event,
     correlation_id, last_event_seq, handled_seq, requeue_reason::text AS requeue_reason,
-    max_attempts, pending_reentries, max_pending_reentries, block_reason::text AS block_reason";
+    max_attempts, pending_reentries, max_pending_reentries, block_reason::text AS block_reason,
+    pause_reason::text AS pause_reason, breaker_reset_at";
 
 pub(crate) fn decode(row: &sqlx::postgres::PgRow) -> Result<IssueRecord, StoreError> {
     let state: String = row.try_get("state")?;
@@ -738,5 +921,11 @@ pub(crate) fn decode(row: &sqlx::postgres::PgRow) -> Result<IssueRecord, StoreEr
             .as_deref()
             .map(BlockReason::parse)
             .transpose()?,
+        pause_reason: row
+            .try_get::<Option<String>, _>("pause_reason")?
+            .as_deref()
+            .map(PauseReason::parse)
+            .transpose()?,
+        breaker_reset_at: row.try_get("breaker_reset_at")?,
     })
 }

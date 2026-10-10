@@ -277,6 +277,13 @@ action = "ignore"
 reason = "auditoría de credenciales de la API (E9-S1)"
 
 [[rule]]
+name = "hook-subscriptions"
+kind = "hook_subscription.*"
+source = "internal"
+action = "ignore"
+reason = "auditoría de destinos de hooks salientes (E12-S4)"
+
+[[rule]]
 name = "job-failed"
 kind = "job.failed"
 source = "internal"

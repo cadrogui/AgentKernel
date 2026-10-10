@@ -77,9 +77,11 @@ impl Api {
         std::fs::write(roles_dir.path().join("dev.toml"), ROLE).unwrap();
         std::fs::write(roles_dir.path().join("ignored.toml.example"), "no es toml").unwrap();
         let roles = ak_api::load_roles_dir(roles_dir.path()).unwrap();
+        // El dueño hace de operador humano hasta que exista `agentkernel_operator` (ADR-0026).
         let router = ak_api::router(ApiState {
             pool: app.clone(),
             roles: Arc::from(roles),
+            operator: Some(pool.clone()),
         });
         Self {
             router,
@@ -164,6 +166,7 @@ async fn new_issue(pool: &PgPool, tenant: TenantId, title: &str) -> IssueRecord 
             max_attempts: 3,
             max_pending_reentries: 3,
             priority: 0,
+            objective_id: None,
             channel: "test",
             requested_by: "test".into(),
             event_id: EventId::from_uuid(Uuid::now_v7()),
@@ -917,6 +920,57 @@ async fn even_the_owner_can_only_revoke_once(pool: PgPool) {
 }
 
 /// (método, plantilla del OpenAPI, uri real, key, cuerpo, estado esperado)
+/// Una entrega de hook saliente en la DLQ del tenant (E12-S4): suscripción registrada por el rol
+/// administrativo, evento posterior y entrega cerrada como `dead` por la app.
+async fn dead_letter(pool: &PgPool, api: &Api) {
+    let mut admin = api.admin.acquire().await.unwrap();
+    let sub = ak_store::hooks::create_subscription(
+        &mut admin,
+        &ak_store::hooks::NewSubscription {
+            tenant_id: api.tenant,
+            name: "contrato".to_owned(),
+            url: "https://hooks.example.com/contrato".to_owned(),
+            kinds: vec!["issue.*".to_owned()],
+            created_by: "ana".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    drop(admin);
+    new_issue(pool, api.tenant, "para la DLQ").await;
+    let event_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM events WHERE tenant_id = $1 AND kind = 'issue.requested'
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(api.tenant.as_uuid())
+    .fetch_one(&api.app)
+    .await
+    .unwrap();
+    let mut app = api.app.acquire().await.unwrap();
+    let event = ak_store::events::get(&mut app, EventId::from_uuid(event_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ak_store::hooks::enqueue(&mut app, &event).await.unwrap(), 1);
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM hook_deliveries WHERE subscription_id = $1")
+        .bind(sub)
+        .fetch_one(&mut *app)
+        .await
+        .unwrap();
+    let outcome = ak_store::hooks::mark_failed(
+        &mut app,
+        id,
+        Some(503),
+        "HTTP 503",
+        1,
+        false,
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, ak_store::hooks::FailureOutcome::Dead);
+}
+
 type Case<'a> = (Method, &'a str, String, Option<&'a str>, Option<Value>, u16);
 
 /// Test de contrato: recorre cada operación del OpenAPI generado y valida estado y cuerpo de
@@ -935,8 +989,42 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
     let operate = api.key(api.tenant, "ana", &[Scope::Operate]).await;
     let approve = api.key(api.tenant, "ana", &[Scope::Approve]).await;
     let missing = Uuid::now_v7();
+    dead_letter(&pool, &api).await;
     let decision = json!({ "artifact_hash": "sha256:abc" });
     let new_issue = json!({ "role": "dev", "title": "por contrato" });
+    let thread = json!({ "conversation": "C0CANAL", "thread": "1712345678.000100" });
+    allow_channels(&api, api.tenant, &["C0CANAL", "C0OTRO"]).await;
+    let new_objective = json!({
+        "title": "por contrato",
+        "owner_role": "dev",
+        "key_results": [{
+            "metric": "issues", "comparator": ">=", "target": 1,
+            "source": "verifier", "query": "issues_done"
+        }]
+    });
+    let new_kr = json!({
+        "metric": "p95_latency_ms", "comparator": "<", "target": 300,
+        "source": "prometheus", "query": "histogram_quantile(0.95, x)"
+    });
+    let (_, created) = api
+        .call(
+            Method::POST,
+            "/v1/objectives",
+            Some(&operate),
+            Some(new_objective.clone()),
+        )
+        .await;
+    let objective_id = created["id"].as_str().unwrap().to_owned();
+    let kr_id = created["key_results"][0]["id"].as_str().unwrap().to_owned();
+    let (_, to_close) = api
+        .call(
+            Method::POST,
+            "/v1/objectives",
+            Some(&operate),
+            Some(new_objective.clone()),
+        )
+        .await;
+    let to_close = to_close["id"].as_str().unwrap().to_owned();
 
     // (método, plantilla del OpenAPI, uri real, key, cuerpo, estado esperado)
     let cases: Vec<Case> = vec![
@@ -1054,6 +1142,86 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
         ),
         (
             Method::GET,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/slack", issue.id),
+            Some(&read),
+            None,
+            404,
+        ),
+        (
+            Method::PUT,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/slack", issue.id),
+            Some(&read),
+            Some(thread.clone()),
+            403,
+        ),
+        (
+            Method::PUT,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/slack", issue.id),
+            Some(&operate),
+            Some(thread.clone()),
+            201,
+        ),
+        (
+            Method::PUT,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/slack", issue.id),
+            Some(&operate),
+            Some(thread.clone()),
+            200,
+        ),
+        (
+            Method::PUT,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/slack", issue.id),
+            Some(&operate),
+            Some(json!({ "conversation": "C0OTRO", "thread": "1.2" })),
+            409,
+        ),
+        (
+            Method::PUT,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{missing}/threads/slack"),
+            Some(&operate),
+            Some(json!({ "conversation": "C0OTRO", "thread": "3.4" })),
+            404,
+        ),
+        (
+            Method::PUT,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/slack", issue.id),
+            Some(&operate),
+            Some(json!({ "conversation": "<!channel>", "thread": "1.2" })),
+            422,
+        ),
+        (
+            Method::PUT,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/slack", issue.id),
+            Some(&operate),
+            Some(json!({ "conversation": "C0FUERA", "thread": "5.6" })),
+            422,
+        ),
+        (
+            Method::GET,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/slack", issue.id),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/issues/{id}/threads/{channel}",
+            format!("/v1/issues/{}/threads/irc", issue.id),
+            Some(&read),
+            None,
+            400,
+        ),
+        (
+            Method::GET,
             "/v1/runs",
             "/v1/runs".into(),
             Some(&read),
@@ -1166,6 +1334,38 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
         ),
         (
             Method::GET,
+            "/v1/hooks/dead-letters",
+            "/v1/hooks/dead-letters".into(),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/hooks/dead-letters",
+            "/v1/hooks/dead-letters?limit=1".into(),
+            Some(&approve),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/hooks/dead-letters",
+            "/v1/hooks/dead-letters?cursor=x".into(),
+            Some(&read),
+            None,
+            400,
+        ),
+        (
+            Method::GET,
+            "/v1/hooks/dead-letters",
+            "/v1/hooks/dead-letters".into(),
+            None,
+            None,
+            401,
+        ),
+        (
+            Method::GET,
             "/v1/roles",
             "/v1/roles".into(),
             Some(&read),
@@ -1236,6 +1436,216 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Some(decision.clone()),
             401,
         ),
+        (
+            Method::GET,
+            "/v1/objectives",
+            "/v1/objectives?status=active&limit=1".into(),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/objectives",
+            "/v1/objectives?status=nada".into(),
+            Some(&read),
+            None,
+            400,
+        ),
+        (
+            Method::GET,
+            "/v1/objectives",
+            "/v1/objectives".into(),
+            None,
+            None,
+            401,
+        ),
+        (
+            Method::POST,
+            "/v1/objectives",
+            "/v1/objectives".into(),
+            Some(&operate),
+            Some(new_objective.clone()),
+            201,
+        ),
+        (
+            Method::POST,
+            "/v1/objectives",
+            "/v1/objectives".into(),
+            Some(&read),
+            Some(new_objective.clone()),
+            403,
+        ),
+        (
+            Method::POST,
+            "/v1/objectives",
+            "/v1/objectives".into(),
+            Some(&operate),
+            Some(json!({ "title": "sin KR", "owner_role": "dev", "key_results": [] })),
+            422,
+        ),
+        (
+            Method::POST,
+            "/v1/objectives",
+            "/v1/objectives".into(),
+            Some(&operate),
+            Some(json!({
+                "title": "descripción enorme",
+                "owner_role": "dev",
+                "description": "x".repeat(20_001),
+                "key_results": [{
+                    "metric": "m", "comparator": "<", "target": 1,
+                    "source": "verifier", "query": "issues_done"
+                }]
+            })),
+            422,
+        ),
+        (
+            Method::GET,
+            "/v1/objectives/{id}",
+            format!("/v1/objectives/{objective_id}"),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/objectives/{id}",
+            format!("/v1/objectives/{missing}"),
+            Some(&read),
+            None,
+            404,
+        ),
+        (
+            Method::GET,
+            "/v1/objectives/{id}",
+            "/v1/objectives/no-uuid".into(),
+            Some(&read),
+            None,
+            400,
+        ),
+        (
+            Method::POST,
+            "/v1/objectives/{id}/key_results",
+            format!("/v1/objectives/{objective_id}/key_results"),
+            Some(&operate),
+            Some(new_kr.clone()),
+            201,
+        ),
+        (
+            Method::POST,
+            "/v1/objectives/{id}/key_results",
+            format!("/v1/objectives/{objective_id}/key_results"),
+            Some(&operate),
+            Some(
+                json!({ "metric": "m", "comparator": "<", "target": 1, "source": "verifier", "query": "otra" }),
+            ),
+            422,
+        ),
+        (
+            Method::POST,
+            "/v1/objectives/{id}/key_results",
+            format!("/v1/objectives/{missing}/key_results"),
+            Some(&operate),
+            Some(new_kr.clone()),
+            404,
+        ),
+        (
+            Method::POST,
+            "/v1/objectives/{id}/key_results",
+            format!("/v1/objectives/{objective_id}/key_results"),
+            Some(&read),
+            Some(new_kr.clone()),
+            403,
+        ),
+        (
+            Method::POST,
+            "/v1/objectives/{id}/key_results",
+            "/v1/objectives/no-uuid/key_results".into(),
+            Some(&operate),
+            Some(new_kr.clone()),
+            400,
+        ),
+        (
+            Method::POST,
+            "/v1/objectives/{id}/close",
+            format!("/v1/objectives/{to_close}/close"),
+            Some(&operate),
+            None,
+            200,
+        ),
+        (
+            Method::POST,
+            "/v1/objectives/{id}/close",
+            format!("/v1/objectives/{to_close}/close"),
+            Some(&operate),
+            None,
+            409,
+        ),
+        (
+            Method::POST,
+            "/v1/objectives/{id}/key_results",
+            format!("/v1/objectives/{to_close}/key_results"),
+            Some(&operate),
+            Some(new_kr.clone()),
+            409,
+        ),
+        (
+            Method::POST,
+            "/v1/objectives/{id}/close",
+            format!("/v1/objectives/{missing}/close"),
+            Some(&operate),
+            None,
+            404,
+        ),
+        (
+            Method::POST,
+            "/v1/objectives/{id}/close",
+            format!("/v1/objectives/{objective_id}/close"),
+            Some(&read),
+            None,
+            403,
+        ),
+        (
+            Method::POST,
+            "/v1/objectives/{id}/close",
+            "/v1/objectives/no-uuid/close".into(),
+            Some(&operate),
+            None,
+            400,
+        ),
+        (
+            Method::GET,
+            "/v1/key_results/{id}",
+            format!("/v1/key_results/{kr_id}"),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/key_results/{id}",
+            format!("/v1/key_results/{missing}"),
+            Some(&read),
+            None,
+            404,
+        ),
+        (
+            Method::GET,
+            "/v1/key_results/{id}",
+            "/v1/key_results/no-uuid".into(),
+            Some(&read),
+            None,
+            400,
+        ),
+        (
+            Method::GET,
+            "/v1/key_results/{id}",
+            format!("/v1/key_results/{kr_id}"),
+            None,
+            None,
+            401,
+        ),
     ];
 
     let mut exercised = BTreeSet::new();
@@ -1281,4 +1691,262 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             );
         }
     }
+}
+
+/// La allowlist de canales la administra el rol administrativo (ADR-0024, ADR-0027).
+async fn allow_channels(api: &Api, tenant: TenantId, conversations: &[&str]) {
+    let mut conn = api.admin.acquire().await.unwrap();
+    for conversation in conversations {
+        ak_store::channel_threads::allow(&mut conn, tenant, "slack", conversation)
+            .await
+            .unwrap();
+    }
+}
+
+/// E7-S1, D2 de QA: un hilo solo puede apuntar a una conversación de la allowlist del tenant,
+/// la app no puede ampliar la allowlist ni escribir el mapeo directo, y cada alta queda auditada.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn thread_binding_needs_the_tenant_allowlist_and_is_audited(pool: PgPool) {
+    let api = Api::new(&pool).await;
+    let issue = new_issue(&pool, api.tenant, "con hilo").await;
+    let operate = api.key(api.tenant, "ana", &[Scope::Operate]).await;
+    let uri = format!("/v1/issues/{}/threads/slack", issue.id);
+    let body = json!({ "conversation": "C0ATACANTE", "thread": "1.1" });
+
+    let (status, value) = api
+        .call(Method::PUT, &uri, Some(&operate), Some(body.clone()))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+    assert!(
+        value["message"].as_str().unwrap().contains("allowlist"),
+        "{value}"
+    );
+
+    // Otro tenant con ese canal permitido no lo habilita para este.
+    allow_channels(&api, TenantId::from_uuid(Uuid::now_v7()), &["C0ATACANTE"]).await;
+    let (status, _) = api
+        .call(Method::PUT, &uri, Some(&operate), Some(body.clone()))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // La app no puede ampliar la allowlist ni saltarse la función.
+    let mut conn = api.app.acquire().await.unwrap();
+    let err = ak_store::channel_threads::allow(&mut conn, api.tenant, "slack", "C0ATACANTE")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("permission denied"), "{err}");
+    let err = sqlx::query(
+        "INSERT INTO channel_threads (tenant_id, issue_id, channel, conversation, thread)
+         VALUES ($1, $2, 'slack', 'C0ATACANTE', '1.1')",
+    )
+    .bind(api.tenant.as_uuid())
+    .bind(issue.id.as_uuid())
+    .execute(&mut *conn)
+    .await
+    .unwrap_err();
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"));
+    drop(conn);
+
+    allow_channels(&api, api.tenant, &["C0CANAL"]).await;
+    let ok = json!({ "conversation": "C0CANAL", "thread": "1.1" });
+    let (status, value) = api
+        .call(Method::PUT, &uri, Some(&operate), Some(ok.clone()))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    let (status, _) = api.call(Method::PUT, &uri, Some(&operate), Some(ok)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let audits: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE kind = 'channel.thread_bound' AND tenant_id = $1",
+    )
+    .bind(api.tenant.as_uuid())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audits.len(),
+        1,
+        "un alta, un evento (el reintento no audita): {audits:?}"
+    );
+    let audit = &audits[0];
+    assert_eq!(audit["issue_id"], issue.id.to_string());
+    assert_eq!(audit["conversation"], "C0CANAL");
+    assert_eq!(audit["thread"], "1.1");
+    assert!(
+        audit["by"].as_str().unwrap().starts_with("api:ana (key "),
+        "{audit}"
+    );
+}
+
+/// E8-S3 (ADR-0026): definir y cerrar objetivos exige `operate` y queda auditado con el dueño
+/// de la key; leer exige `read`; otro tenant no los ve; un issue se vincula a un objetivo activo
+/// del tenant; sin conexión de operador, definir responde 503 (nunca usa la de la aplicación).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn objectives_are_human_defined_and_linked_from_issues(pool: PgPool) {
+    let api = Api::new(&pool).await;
+    let read = api.key(api.tenant, "ana", &[Scope::Read]).await;
+    let operate = api.key(api.tenant, "ana", &[Scope::Operate]).await;
+    let body = json!({
+        "title": "Latencia p95 bajo 300 ms",
+        "owner_role": "dev",
+        "stall_after_runs": 3,
+        "key_results": [
+            { "metric": "p95_latency_ms", "comparator": "<", "target": 300,
+              "source": "prometheus", "query": "histogram_quantile(0.95, x) * 1000" },
+            { "metric": "issues_done", "comparator": ">=", "target": 2,
+              "source": "verifier", "query": "issues_done" }
+        ]
+    });
+
+    let (status, _) = api
+        .call(
+            Method::POST,
+            "/v1/objectives",
+            Some(&read),
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, created) = api
+        .call(
+            Method::POST,
+            "/v1/objectives",
+            Some(&operate),
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["status"], "active");
+    assert_eq!(created["created_by"], "ana");
+    assert_eq!(created["stall_after_runs"], 3);
+    assert_eq!(created["key_results"].as_array().unwrap().len(), 2);
+    assert_eq!(created["key_results"][0]["comparator"], "<");
+    assert_eq!(created["key_results"][0]["current"], Value::Null);
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    let (status, listed) = api
+        .call(Method::GET, "/v1/objectives", Some(&read), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["items"][0]["id"], id.as_str());
+    assert_eq!(
+        listed["items"][0]["key_results"].as_array().unwrap().len(),
+        2
+    );
+
+    // Otro tenant: 404, no 403.
+    let other = api
+        .key(
+            TenantId::from_uuid(Uuid::now_v7()),
+            "eve",
+            &[Scope::Operate],
+        )
+        .await;
+    let (status, _) = api
+        .call(
+            Method::GET,
+            &format!("/v1/objectives/{id}"),
+            Some(&other),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = api
+        .call(
+            Method::POST,
+            &format!("/v1/objectives/{id}/close"),
+            Some(&other),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = api
+        .call(
+            Method::POST,
+            "/v1/issues",
+            Some(&other),
+            Some(json!({ "role": "dev", "title": "x", "objective_id": id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Vínculo issue → objetivo.
+    let (status, issue) = api
+        .call(
+            Method::POST,
+            "/v1/issues",
+            Some(&operate),
+            Some(json!({ "role": "dev", "title": "bajar la latencia", "objective_id": id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{issue}");
+    assert_eq!(issue["objective_id"], id.as_str());
+    let (_, linked) = api
+        .call(
+            Method::GET,
+            &format!("/v1/issues?objective_id={id}"),
+            Some(&read),
+            None,
+        )
+        .await;
+    assert_eq!(linked["items"].as_array().unwrap().len(), 1);
+
+    // Cierre humano, auditado con el dueño de la key; después no se vincula nada más.
+    let (status, closed) = api
+        .call(
+            Method::POST,
+            &format!("/v1/objectives/{id}/close"),
+            Some(&operate),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(closed["status"], "closed");
+    assert_eq!(closed["closed_by"], "ana");
+    let (status, _) = api
+        .call(
+            Method::POST,
+            "/v1/issues",
+            Some(&operate),
+            Some(json!({ "role": "dev", "title": "tarde", "objective_id": id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let kinds: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT kind, payload FROM events WHERE correlation_id = $1::uuid ORDER BY seq",
+    )
+    .bind(&id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let names: Vec<&str> = kinds.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "objective.created",
+            "key_result.added",
+            "key_result.added",
+            "objective.closed"
+        ]
+    );
+    assert!(kinds.iter().all(|(_, p)| p["human"] == "ana"));
+
+    // Sin conexión de operador: 503 claro, y nada se crea con la de la aplicación.
+    let without_operator = ak_api::router(ApiState {
+        pool: api.app.clone(),
+        roles: Arc::from(Vec::new()),
+        operator: None,
+    });
+    let request = Request::post("/v1/objectives")
+        .header("authorization", format!("Bearer {operate}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = without_operator.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM objectives")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
 }

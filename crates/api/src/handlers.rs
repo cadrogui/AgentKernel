@@ -3,9 +3,9 @@
 
 use ak_domain::{CorrelationId, EventId, IssueId, RunId};
 use ak_ledger::LedgerRepository;
-use ak_store::StoreError;
 use ak_store::issues::{self, IssueRequest};
 use ak_store::reports::{self, IssueFilter};
+use ak_store::{StoreError, hooks};
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Extension, Path, Query, State};
@@ -15,9 +15,9 @@ use uuid::Uuid;
 use crate::ApiState;
 use crate::auth::{CanApprove, CanOperate, CanRead};
 use crate::dto::{
-    ApprovalDecision, CreateIssue, Event, EventFilterParams, EventPage, Issue, IssueFilterParams,
-    IssuePage, LedgerEntryDto, LedgerFilterParams, LedgerPage, PageParams, Role, RoleList, Run,
-    RunFilterParams, RunPage, Stats, StatsParams,
+    ApprovalDecision, CreateIssue, DeadLetter, DeadLetterPage, Event, EventFilterParams, EventPage,
+    Issue, IssueFilterParams, IssuePage, LedgerEntryDto, LedgerFilterParams, LedgerPage,
+    PageParams, Role, RoleList, Run, RunFilterParams, RunPage, Stats, StatsParams,
 };
 use crate::error::{ApiError, ErrorBody};
 use crate::pagination;
@@ -71,6 +71,7 @@ pub async fn list_issues(
         &IssueFilter {
             state: filter.state.map(Into::into),
             role: filter.role,
+            objective_id: filter.objective_id,
         },
         after,
         limit,
@@ -150,6 +151,16 @@ pub async fn create_issue(
         .and_then(|Extension(c)| c.as_str().parse::<Uuid>().ok())
         .unwrap_or_else(Uuid::now_v7);
     let mut tx = state.pool.begin().await?;
+    if let Some(objective) = request.objective_id {
+        let active = ak_store::objectives::get(&mut tx, who.tenant, objective)
+            .await?
+            .is_some_and(|o| o.status == ak_domain::ObjectiveStatus::Active);
+        if !active {
+            return Err(ApiError::Unprocessable(format!(
+                "objective_id {objective}: no existe en el tenant o no está activo"
+            )));
+        }
+    }
     let issue = issues::request(
         &mut tx,
         &IssueRequest {
@@ -161,6 +172,7 @@ pub async fn create_issue(
             max_attempts,
             max_pending_reentries: DEFAULT_MAX_PENDING_REENTRIES,
             priority: request.priority.unwrap_or(0),
+            objective_id: request.objective_id,
             channel: "api",
             requested_by: format!("api:{}", who.owner.as_str()),
             event_id: EventId::from_uuid(Uuid::now_v7()),
@@ -318,6 +330,33 @@ pub async fn list_ledger(
         next_cursor: result
             .next
             .map(|(at, id)| pagination::encode_keyset(ak_store::reports::Keyset { at, id })),
+    }))
+}
+
+#[utoipa::path(
+    get, path = "/v1/hooks/dead-letters", tag = "hooks",
+    params(PageParams),
+    responses(
+        (status = 200, body = DeadLetterPage, description = "De la más reciente a la más vieja"),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+    ),
+    security(("api_key" = ["read"]))
+)]
+pub async fn list_dead_letters(
+    CanRead(who): CanRead,
+    State(state): State<ApiState>,
+    page: Result<Query<PageParams>, QueryRejection>,
+) -> Result<Json<DeadLetterPage>, ApiError> {
+    let page = query(page)?;
+    let limit = pagination::limit(&page)?;
+    let after = pagination::decode_keyset(&page)?;
+    let mut conn = state.pool.acquire().await?;
+    let result = hooks::dead_letters(&mut conn, who.tenant, after, limit).await?;
+    Ok(Json(DeadLetterPage {
+        items: result.items.into_iter().map(DeadLetter::from).collect(),
+        next_cursor: result.next.map(pagination::encode_keyset),
     }))
 }
 
