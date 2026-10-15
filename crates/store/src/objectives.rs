@@ -357,19 +357,27 @@ pub async fn objective_of_issue(
 }
 
 /// Valor de una métrica de la fuente `verifier`: issues del objetivo cerrados en `done` (solo
-/// llegan ahí si pasaron la verificación).
+/// llegan ahí si pasaron la verificación) o veredictos de sus corridas (`verifications`).
 pub async fn verifier_metric(
     conn: &mut PgConnection,
     objective_id: Uuid,
     metric: VerifierMetric,
 ) -> Result<f64, StoreError> {
-    let (done, total): (i64, i64) = sqlx::query_as(
-        "SELECT count(*) FILTER (WHERE state = 'done'), count(*)
-         FROM issues WHERE objective_id = $1",
-    )
-    .bind(objective_id)
-    .fetch_one(conn)
-    .await?;
+    let sql = match metric {
+        VerifierMetric::IssuesDone | VerifierMetric::IssuesDonePct => {
+            "SELECT count(*) FILTER (WHERE state = 'done'), count(*)
+             FROM issues WHERE objective_id = $1"
+        }
+        VerifierMetric::VerificationsPassedPct => {
+            "SELECT count(*) FILTER (WHERE v.passed), count(*)
+             FROM verifications v JOIN issues i ON i.id = v.issue_id
+             WHERE i.objective_id = $1"
+        }
+    };
+    let (done, total): (i64, i64) = sqlx::query_as(sql)
+        .bind(objective_id)
+        .fetch_one(conn)
+        .await?;
     let count = |n: i64| u64::try_from(n).unwrap_or(0);
     Ok(metric.value(count(done), count(total)))
 }

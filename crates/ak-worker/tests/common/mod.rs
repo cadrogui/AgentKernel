@@ -87,6 +87,10 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         max_runs_per_day: 50,
         default_run_timeout: Duration::from_secs(30),
         verify_timeout: Duration::from_secs(10),
+        // Nunca GitHub real: puerto cerrado salvo que el test levante su falso.
+        github_api_url: "http://127.0.0.1:9".into(),
+        github_token: None,
+        ci_poll_interval: Duration::from_millis(100),
         lease_ttl: Duration::from_secs(30),
         lease_grace: Duration::from_secs(1),
         poll_interval: Duration::from_millis(100),

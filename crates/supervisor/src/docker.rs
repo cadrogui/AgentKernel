@@ -36,6 +36,22 @@ pub fn container_name(run_id: RunId) -> String {
     format!("ak-run-{run_id}")
 }
 
+/// Contenedor de los verificadores de una corrida (E8-S1, ADR-0042). Lleva las mismas
+/// etiquetas: el reconciliador lo elimina si el worker muere a mitad de la verificación.
+pub fn verifier_container_name(run_id: RunId) -> String {
+    format!("ak-verify-{run_id}")
+}
+
+fn named(invocation: &Invocation<'_>) -> Option<String> {
+    invocation.run_id.map(|run_id| {
+        if invocation.verifier {
+            verifier_container_name(run_id)
+        } else {
+            container_name(run_id)
+        }
+    })
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DockerError {
     #[error("no se pudo ejecutar {bin}: {message}")]
@@ -301,6 +317,9 @@ impl DockerLauncher {
     /// del cliente y aquí solo van sus nombres).
     fn run_args(&self, invocation: &Invocation<'_>) -> io::Result<(Vec<OsString>, SandboxEnv)> {
         let s = &self.settings;
+        // Solo la corrida del agente arranca como root bajo el relay; un verificador nunca
+        // tiene más privilegios que el agente (ADR-0042).
+        let agent_run = invocation.run_id.is_some() && !invocation.verifier;
         let mut args: Vec<OsString> = Vec::new();
         let mut push = |a: &str| args.push(a.into());
         push("run");
@@ -314,14 +333,10 @@ impl DockerLauncher {
         // Corrida: el contenedor arranca como root solo para el relay (que no expone su stdout
         // al agente) y la CLI baja a `agent` (QA D3, ADR-0029). Sonda: directamente `agent`.
         push("--user");
-        push(if invocation.run_id.is_some() {
-            "root"
-        } else {
-            "agent"
-        });
+        push(if agent_run { "root" } else { "agent" });
         push("--cap-drop");
         push("ALL");
-        if invocation.run_id.is_some() {
+        if agent_run {
             push("--cap-add");
             push("SETUID");
             push("--cap-add");
@@ -348,7 +363,7 @@ impl DockerLauncher {
         match invocation.run_id {
             Some(run_id) => {
                 push("--name");
-                push(&container_name(run_id));
+                push(&named(invocation).unwrap_or_default());
                 push("--label");
                 push(&format!("{LABEL_RUN}={run_id}"));
             }
@@ -395,7 +410,7 @@ impl DockerLauncher {
             passed.set(name, value);
         }
         args.push(s.image.clone().into());
-        if invocation.run_id.is_some() {
+        if agent_run {
             // Corrida: la CLI bajo el relay (canal propio, `rtk gain` al terminar).
             args.push("perl".into());
             args.push("-e".into());
@@ -424,11 +439,8 @@ impl Launcher for DockerLauncher {
 
     fn handle(&self, invocation: &Invocation<'_>, child: &Child) -> SandboxHandle {
         let client_group = i32::try_from(child.id()).unwrap_or(0);
-        match invocation.run_id {
-            Some(run_id) => SandboxHandle::Container {
-                name: container_name(run_id),
-                client_group,
-            },
+        match named(invocation) {
+            Some(name) => SandboxHandle::Container { name, client_group },
             None => SandboxHandle::ProcessGroup(client_group),
         }
     }
@@ -529,6 +541,7 @@ mod tests {
             cwd: Some(Path::new(CONTAINER_WORKDIR)),
             mounts: &mounts,
             run_id: Some(run_id),
+            verifier: false,
         };
         let cmd = launcher(None).command(&inv).unwrap();
         let args = args_of(&cmd);
@@ -592,6 +605,7 @@ mod tests {
             cwd: None,
             mounts: &[],
             run_id: None,
+            verifier: false,
         };
         let cmd = launcher(Some("http://ak-sandbox-egress:3128"))
             .command(&inv)
@@ -610,6 +624,56 @@ mod tests {
         assert!(joined.contains("-e HTTPS_PROXY=http://ak-sandbox-egress:3128"));
     }
 
+    /// E8-S1 (ADR-0042): el verificador corre en el sandbox con menos privilegios que el agente.
+    #[test]
+    fn verifiers_run_as_agent_without_capabilities_nor_relay() {
+        let env = SandboxEnv::new();
+        let mounts = [Mount {
+            host: "/tmp/ws/run".into(),
+            target: CONTAINER_WORKDIR.into(),
+            read_only: false,
+        }];
+        let run_id = RunId::from_uuid(Uuid::from_u128(9));
+        let inv = Invocation {
+            program: Path::new("/bin/sh"),
+            args: vec!["-c".into(), "cargo test".into()],
+            env: &env,
+            cwd: Some(Path::new(CONTAINER_WORKDIR)),
+            mounts: &mounts,
+            run_id: Some(run_id),
+            verifier: true,
+        };
+        let l = launcher(None);
+        let cmd = l.command(&inv).unwrap();
+        let joined = args_of(&cmd).join(" ");
+        for expected in [
+            "--user agent",
+            "--cap-drop ALL",
+            "--security-opt no-new-privileges",
+            "--network none",
+            "--pids-limit 128",
+            &format!("--name {}", verifier_container_name(run_id)),
+            &format!("--label ak.run_id={run_id}"),
+            "--label ak.owner=host:/ws",
+        ] {
+            assert!(joined.contains(expected), "{expected}: {joined}");
+        }
+        for absent in ["--cap-add", "--user root", "--rm", "perl"] {
+            assert!(!joined.contains(absent), "{absent}: {joined}");
+        }
+        assert!(
+            joined.ends_with("ak-sandbox:dev /bin/sh -c cargo test"),
+            "{joined}"
+        );
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let handle = l.handle(&inv, &child);
+        child.wait().unwrap();
+        assert!(matches!(
+            handle,
+            SandboxHandle::Container { name, .. } if name == verifier_container_name(run_id)
+        ));
+    }
+
     #[test]
     fn a_mount_with_a_comma_is_refused() {
         let env = SandboxEnv::new();
@@ -625,6 +689,7 @@ mod tests {
             cwd: None,
             mounts: &mounts,
             run_id: None,
+            verifier: false,
         };
         assert!(launcher(None).command(&inv).is_err());
     }

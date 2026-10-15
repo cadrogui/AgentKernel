@@ -414,7 +414,36 @@ pub async fn apply(
     if event == IssueEvent::PendingEventsExhausted {
         emit_blocked(conn, &issue, BlockReason::PendingEventsLimit).await?;
     }
+    if next == IssueState::Done && issue.state != IssueState::Done {
+        emit_done(conn, &issue).await?;
+    }
     Ok(next)
+}
+
+/// `issue.done` (E8-S1): el issue se cerró porque pasó la verificación. Misma
+/// transacción que la transición.
+async fn emit_done(conn: &mut PgConnection, issue: &IssueRecord) -> Result<(), StoreError> {
+    let (id, now): (Uuid, DateTime<Utc>) = sqlx::query_as("SELECT gen_random_uuid(), now()")
+        .fetch_one(&mut *conn)
+        .await?;
+    let event = CanonicalEvent {
+        id: EventId::from_uuid(id),
+        tenant_id: issue.tenant_id,
+        source: EventSource::Internal,
+        kind: EventKind::new("issue.done"),
+        dedupe_key: DedupeKey::new(format!("issue.done:{}", issue.id)),
+        correlation_id: issue.correlation_id,
+        occurred_at: now,
+        subject: Subject::default(),
+        payload: serde_json::json!({
+            "issue_id": issue.id,
+            "role": issue.role,
+            "attempts": issue.attempts,
+        }),
+        raw_ref: RawRef::new(format!("internal:issues/{}", issue.id)),
+    };
+    events::append(conn, &event).await?;
+    Ok(())
 }
 
 fn enforce_caps(issue: &IssueRecord, event: IssueEvent) -> IssueEvent {

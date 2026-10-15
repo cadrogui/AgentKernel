@@ -2847,7 +2847,7 @@
       },
       "MetricSource": {
         "type": "string",
-        "description": "`verifier`: métrica local (`issues_done`, `issues_done_pct`); `prometheus`: PromQL;\n`forge`: consulta a la forja (todavía sin conector: el KR queda con `last_error`).",
+        "description": "`verifier`: métrica local (`issues_done`, `issues_done_pct`, `verifications_passed_pct`);\n`prometheus`: PromQL;\n`forge`: consulta a la forja (todavía sin conector: el KR queda con `last_error`).",
         "enum": [
           "verifier",
           "prometheus",

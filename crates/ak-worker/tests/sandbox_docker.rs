@@ -128,6 +128,54 @@ async fn docker_mode_runs_verifies_and_closes_without_leftovers(pool: PgPool) {
     assert!(docker().owned(&owner_of(&s)).unwrap().is_empty());
 }
 
+/// E8-S1 (ADR-0042): los verificadores del rol corren en un contenedor propio, como `agent`, sin
+/// las credenciales del agente ni capacidades; el que no termina se corta y es `fail`; no
+/// queda ningún contenedor.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn verifiers_run_in_their_own_container_with_less_privileges(pool: PgPool) {
+    let (s, config) = docker_config("success", "256m");
+    let owner = owner_of(&s);
+    let _cleanup = Cleanup(owner.clone());
+    common::write_role(
+        &s.roles,
+        "name = \"dev\"\n\
+         tools = [\"Bash\"]\n\
+         [[verifiers]]\n\
+         name = \"privileges\"\n\
+         kind = \"command\"\n\
+         run = \"test \\\"$(id -un)\\\" = agent && test -z \\\"$CLAUDE_CODE_OAUTH_TOKEN\\\" && test \\\"$(pwd)\\\" = /workspace && test -d .record && ! touch /etc/ak-verify && grep -q 'CapEff:.0000000000000000' /proc/self/status\"\n\
+         [[verifiers]]\n\
+         name = \"cuelga\"\n\
+         kind = \"command\"\n\
+         run = \"sleep 120\"\n\
+         timeout_secs = 2\n\
+         [[profiles]]\n\
+         name = \"dev-subscription\"\n\
+         harness = \"claude_code_cli\"\n\
+         provider = \"subscription\"\n\
+         model = \"claude-sonnet-5-5\"\n\
+         max_turns = 30\n",
+    );
+    let id = new_issue(&pool, "Verificar en contenedor", None, 1).await;
+    let mut w = worker(&pool, config).await;
+
+    let started = Instant::now();
+    let reports = w.run_until_idle().await.unwrap();
+
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let verdict = reports[0].verdict.as_ref().unwrap();
+    assert!(verdict.checks[0].passed, "{verdict:?}");
+    assert_eq!(
+        verdict.reasons(),
+        vec![ak_verifiers::FailReason::Timeout],
+        "{verdict:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(60));
+    assert_eq!(issue(&pool, id).await.state, IssueState::Failed);
+    assert!(docker().owned(&owner).unwrap().is_empty());
+}
+
 /// Corrida `rtk_bash` en docker con `FAKE_BASH_COMMAND`: devuelve el reporte, el registro del
 /// falso y la traza guardada.
 async fn rtk_run(pool: &PgPool, command: &str) -> (ak_worker::RunReport, String, String, u64) {

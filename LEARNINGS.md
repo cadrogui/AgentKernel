@@ -862,3 +862,24 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: toda consulta a `pg_locks` (o a otras vistas globales como `pg_stat_activity`) en un test filtra por `database = (SELECT oid FROM pg_database WHERE datname = current_database())`.
 - Trigger: un test que mira `pg_locks` o `pg_stat_activity`.
 - Aplicaciones: 1
+
+### L-290 · Un CHECK que da NULL pasa: una clave JSON ausente burla la validación · 2026-10-15 · estado: ACTIVA
+- Síntoma: el test de guardas de `verifications` (E8-S1) insertó como la app un `verdict` sin `checks`; el CHECK `jsonb_typeof(verdict -> 'checks') = 'array'` no lo rechazó.
+- Causa raíz: en SQL un CHECK solo falla con `false`; con una clave ausente la comparación da `NULL` y la fila entra.
+- Regla: todo CHECK sobre JSON (o sobre columnas que pueden ser NULL dentro de la expresión) va envuelto en `COALESCE(<expr>, false)`, y el test de guardas incluye un caso con la clave ausente.
+- Trigger: escribir un CHECK con `->`, `->>`, `jsonb_typeof` o comparaciones sobre valores opcionales.
+- Aplicaciones: 1
+
+### L-291 · Un evento interno nuevo cambia los conteos de los tests del router · 2026-10-15 · estado: ACTIVA
+- Síntoma: al emitir `issue.done` (E8-S1), `worker_routes_events_from_the_log` falló: esperaba tres decisiones del router y hubo cuatro (`issue.done` ignorado).
+- Causa raíz: además de la tabla de ruteo y `known_events.json`, hay tests de punta a punta que cuentan las decisiones del consumidor `router`.
+- Regla: al agregar un `kind` que el código emite en un camino común (cerrar, fallar, pausar), buscar `consumer = 'router'` en los tests y ajustar los conteos con un comentario que nombre el evento.
+- Trigger: un `events::append` nuevo en `ak-store` o `ak-scheduler`.
+- Aplicaciones: 1
+
+### L-292 · La guarda del worktree rechaza `source`/`.` de un script de entorno · 2026-10-15 · estado: ACTIVA
+- Síntoma: `. <scratchpad>/env.sh; just db-up` y `source ...` fueron rechazados por la guarda del worktree (no puede verificar qué ejecuta el archivo).
+- Causa raíz: la guarda solo acepta comandos que puede leer completos; un archivo cargado con `source` es texto opaco.
+- Regla: en un worktree aislado, exportar las variables inline en cada comando (`export A=… B=…; just …`) y dejar el archivo de entorno solo como referencia.
+- Trigger: preparar el entorno de Postgres o Docker propio de un agente en paralelo.
+- Aplicaciones: 1

@@ -17,7 +17,7 @@ use ak_ledger::{LedgerEntry, LedgerRepository};
 use ak_scheduler::JobOutcome;
 use ak_store::issues::{self, NewIssue};
 use ak_store::{PgPool, events};
-use ak_worker::{RunPaths, Verdict};
+use ak_worker::RunPaths;
 use common::{ROLE, app_pool, count, drivers_fixtures, issue, new_issue, setup, worker};
 use rustix::process::{Pid, test_kill_process, test_kill_process_group};
 use uuid::Uuid;
@@ -326,7 +326,7 @@ async fn verify_cmd_is_only_taken_from_internal_events(pool: PgPool) {
     let reports = w.run_until_idle().await.unwrap();
 
     assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].verdict, Some(Verdict::Passed));
+    assert_eq!(reports[0].verdict.as_ref().map(|v| v.passed), Some(true));
     assert_eq!(issue(&pool, id).await.state, IssueState::Done);
     let workdir = RunPaths::new(s.workspaces.path(), reports[0].run_id).workdir;
     assert!(!workdir.join("pwned").exists());

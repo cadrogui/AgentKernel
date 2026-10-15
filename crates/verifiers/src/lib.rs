@@ -1,1 +1,278 @@
 #![forbid(unsafe_code)]
+//! Framework de verificadores (E8-S1, ADR-0042): "terminado" lo decide código, no el agente.
+//!
+//! Un [`Verifier`] devuelve un [`CheckResult`] (pass/fail, motivo y evidencia recortada en
+//! origen); la [`Suite`] los compone por rol o issue y produce el [`Verdict`]. Los comandos
+//! (tests, lint, diff) corren dentro del mismo sandbox que el agente y con menos privilegios
+//! ([`SandboxExec`]); el estado de CI se consulta a la forja ([`github`]).
+
+mod checks;
+pub mod github;
+mod sandbox;
+mod spec;
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ak_drivers::RunOutcome;
+use serde::{Deserialize, Serialize};
+
+pub use checks::{CommandCheck, DiffCheck};
+pub use github::{CheckRun, ChecksSource, GithubApi, GithubChecks};
+pub use sandbox::{ExecStatus, Execution, SandboxExec};
+pub use spec::{MAX_VERIFIERS, SpecError, VerifierSpec, load_role_file, parse_role};
+
+/// Tope de cada salida (stdout o stderr) que entra en la evidencia: lo demás se descarta al
+/// leer, nunca llega a la base ni a L2.
+pub const EVIDENCE_TAIL_BYTES: usize = 1024;
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Motivo de un `fail`. Es parte del contrato del veredicto (`verifications.verdict`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailReason {
+    /// La corrida del agente no terminó bien: no se corre ningún verificador.
+    RunFailed,
+    /// `max_turns` sin verificadores: no hay con qué comprobar que la tarea quedó hecha.
+    Unverifiable,
+    ExitCode,
+    /// No terminó dentro de su tope: cuenta como `fail`, nunca como `pass`.
+    Timeout,
+    SandboxError,
+    ForbiddenPath,
+    DiffTooLarge,
+    DiffUnavailable,
+    CiFailed,
+    /// No hay commit de un evento de GitHub del issue contra el cual consultar el CI.
+    MissingRef,
+    CiUnavailable,
+    /// Una obligación de la política (`@verifiers` de Cedar) sin verificador que la cubra.
+    UnfulfilledObligation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckResult {
+    pub name: String,
+    pub kind: String,
+    pub passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<FailReason>,
+    pub evidence: serde_json::Value,
+}
+
+impl CheckResult {
+    pub fn pass(name: &str, kind: &str, evidence: serde_json::Value) -> Self {
+        Self {
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+            passed: true,
+            reason: None,
+            evidence,
+        }
+    }
+
+    pub fn fail(name: &str, kind: &str, reason: FailReason, evidence: serde_json::Value) -> Self {
+        Self {
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+            passed: false,
+            reason: Some(reason),
+            evidence,
+        }
+    }
+}
+
+/// Veredicto de una corrida: pasa solo si todos los checks pasan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Verdict {
+    pub passed: bool,
+    pub checks: Vec<CheckResult>,
+}
+
+impl Verdict {
+    fn from_checks(checks: Vec<CheckResult>) -> Self {
+        Self {
+            passed: checks.iter().all(|c| c.passed),
+            checks,
+        }
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::to_value(self)
+            .unwrap_or_else(|_| serde_json::json!({"passed": false, "checks": []}))
+    }
+
+    /// Motivos de los checks fallidos, en orden.
+    pub fn reasons(&self) -> Vec<FailReason> {
+        self.checks.iter().filter_map(|c| c.reason).collect()
+    }
+
+    /// Texto para L2 del wake siguiente: solo los checks fallidos, con su evidencia (dato de la
+    /// corrida, que el compilador de contexto cerca).
+    pub fn failure_summary(&self) -> Option<String> {
+        if self.passed {
+            return None;
+        }
+        let lines: Vec<String> = self
+            .checks
+            .iter()
+            .filter(|c| !c.passed)
+            .map(|c| {
+                let reason = c
+                    .reason
+                    .and_then(|r| serde_json::to_value(r).ok())
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                format!("- {} ({}): {reason} · {}", c.name, c.kind, c.evidence)
+            })
+            .collect();
+        Some(lines.join("\n"))
+    }
+}
+
+/// Lo que un verificador necesita de la corrida.
+pub struct VerifyContext<'a> {
+    pub sandbox: &'a SandboxExec,
+    /// `head_sha` del último evento de GitHub del issue (nunca lo elige el agente).
+    pub head_sha: Option<&'a str>,
+}
+
+pub trait Verifier: Send + Sync {
+    fn name(&self) -> &str;
+    fn kind(&self) -> &'static str;
+    fn verify<'a>(&'a self, ctx: &'a VerifyContext<'a>) -> BoxFuture<'a, CheckResult>;
+}
+
+/// Dependencias de los verificadores que no salen del spec.
+#[derive(Clone)]
+pub struct SuiteDeps {
+    /// Tope de un verificador que no declara `timeout_secs` (`AK_VERIFY_TIMEOUT_SECS`).
+    pub default_timeout: Duration,
+    pub checks: Arc<dyn ChecksSource>,
+    /// Cada cuánto se vuelve a consultar el CI mientras haya checks sin terminar.
+    pub ci_poll_interval: Duration,
+}
+
+/// Composite: los verificadores de un rol (y del issue) más las obligaciones de la política.
+pub struct Suite {
+    verifiers: Vec<Box<dyn Verifier>>,
+    obligations: Vec<String>,
+}
+
+impl Suite {
+    pub fn from_specs(specs: &[VerifierSpec], deps: &SuiteDeps) -> Self {
+        let verifiers = specs
+            .iter()
+            .map(|spec| -> Box<dyn Verifier> {
+                let timeout = spec
+                    .timeout_secs()
+                    .map(Duration::from_secs)
+                    .unwrap_or(deps.default_timeout);
+                match spec {
+                    VerifierSpec::Command { name, run, .. } => {
+                        Box::new(CommandCheck::new(name, run, timeout))
+                    }
+                    VerifierSpec::Diff {
+                        name,
+                        dir,
+                        base,
+                        forbidden_paths,
+                        max_files,
+                        max_changed_lines,
+                        ..
+                    } => Box::new(DiffCheck {
+                        name: name.clone(),
+                        dir: dir.clone(),
+                        base: base.clone(),
+                        forbidden_paths: forbidden_paths.clone(),
+                        max_files: *max_files,
+                        max_changed_lines: *max_changed_lines,
+                        timeout,
+                    }),
+                    VerifierSpec::GithubChecks { name, repo, .. } => Box::new(GithubChecks {
+                        name: name.clone(),
+                        repo: repo.clone(),
+                        source: Arc::clone(&deps.checks),
+                        timeout,
+                        poll_interval: deps.ci_poll_interval,
+                    }),
+                }
+            })
+            .collect();
+        Self {
+            verifiers,
+            obligations: Vec::new(),
+        }
+    }
+
+    /// Obligaciones (`@verifiers` de las decisiones `allow` de la política): cada una tiene que
+    /// coincidir con el nombre o el tipo de un verificador de la suite.
+    pub fn with_obligations(mut self, obligations: Vec<String>) -> Self {
+        self.obligations = obligations;
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.verifiers.is_empty() && self.obligations.is_empty()
+    }
+
+    /// Si la corrida falló no se verifica nada. Sin verificadores, pasa solo `completed`.
+    /// Con verificadores corren todos, en orden, aunque uno falle (la evidencia completa va
+    /// al wake siguiente).
+    pub async fn run(&self, outcome: &RunOutcome, ctx: &VerifyContext<'_>) -> Verdict {
+        let failed_run = match outcome {
+            RunOutcome::Failed(kind) => Some(kind.reason().to_owned()),
+            RunOutcome::AbortedBudget => Some("aborted_budget".to_owned()),
+            RunOutcome::Completed | RunOutcome::MaxTurns => None,
+        };
+        if let Some(reason) = failed_run {
+            return Verdict::from_checks(vec![CheckResult::fail(
+                "run",
+                "run",
+                FailReason::RunFailed,
+                serde_json::json!({ "outcome": reason }),
+            )]);
+        }
+        if self.is_empty() {
+            return match outcome {
+                RunOutcome::MaxTurns => Verdict::from_checks(vec![CheckResult::fail(
+                    "run",
+                    "run",
+                    FailReason::Unverifiable,
+                    serde_json::json!({ "outcome": "max_turns" }),
+                )]),
+                _ => Verdict::from_checks(Vec::new()),
+            };
+        }
+        let mut checks = Vec::with_capacity(self.verifiers.len() + self.obligations.len());
+        for obligation in &self.obligations {
+            let covered = self
+                .verifiers
+                .iter()
+                .any(|v| v.name() == obligation || v.kind() == obligation);
+            if !covered {
+                checks.push(CheckResult::fail(
+                    obligation,
+                    "obligation",
+                    FailReason::UnfulfilledObligation,
+                    serde_json::json!({ "source": "policy" }),
+                ));
+            }
+        }
+        for verifier in &self.verifiers {
+            let result = verifier.verify(ctx).await;
+            tracing::info!(
+                verifier = verifier.name(),
+                kind = verifier.kind(),
+                passed = result.passed,
+                reason = ?result.reason,
+                "verificador"
+            );
+            checks.push(result);
+        }
+        Verdict::from_checks(checks)
+    }
+}

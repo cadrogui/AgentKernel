@@ -9,7 +9,6 @@
 pub mod budget;
 pub mod config;
 pub mod spool;
-pub mod verify;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -42,16 +41,19 @@ use ak_store::issue_events::IssueEventRecord;
 use ak_store::objects::{FsObjectStore, ObjectStore, ObjectStoreError};
 use ak_store::pauses::{self, NewRolePause, RolePauseReason};
 use ak_store::runs::{RecoveryCandidate, SandboxRef};
-use ak_store::{PgPool, StoreError, bus, events, issue_events, issues, jobs, runs, traces};
+use ak_store::{
+    PgPool, StoreError, bus, events, issue_events, issues, jobs, runs, traces, verifications,
+};
 use ak_supervisor::{
     CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerLauncher, Removal, rtk,
 };
+use ak_verifiers::{GithubApi, SandboxExec, Suite, SuiteDeps, VerifierSpec, VerifyContext};
 use chrono::{DateTime, TimeDelta, Utc};
 use uuid::Uuid;
 
+pub use ak_verifiers::Verdict;
 pub use config::{ConfigError, SandboxMode, WorkerConfig};
 pub use spool::RunPaths;
-pub use verify::Verdict;
 
 /// Cómo se invoca el perfil, en el fondo de la pila de decoradores (ADR-0030). Seam para
 /// tests (p. ej. simular un pánico del driver); en producción es `Profile::run`.
@@ -207,6 +209,10 @@ pub enum WorkerError {
     #[error("roles en {path}: {message}")]
     Roles { path: String, message: String },
     #[error(transparent)]
+    Verifiers(#[from] ak_verifiers::SpecError),
+    #[error("cliente de GitHub de los verificadores: {0}")]
+    Github(String),
+    #[error(transparent)]
     Role(#[from] FactoryError),
     #[error(transparent)]
     Routing(#[from] RoutingError),
@@ -291,6 +297,9 @@ pub struct Worker {
     roles: BTreeMap<String, Arc<Role>>,
     /// Entrada de L0 y L0 fijada por rol (E10-S1): se compila una vez al cargar el rol.
     contexts: BTreeMap<String, (RoleContext, PinnedL0)>,
+    /// `[[verifiers]]` de cada rol (E8-S1, ADR-0042), validados al cargar.
+    verifier_specs: BTreeMap<String, Vec<VerifierSpec>>,
+    suite_deps: SuiteDeps,
     compiler: ContextCompiler,
     cap_logged_since: Option<DateTime<Utc>>,
     driver: DriverFn,
@@ -386,9 +395,11 @@ impl Worker {
         let compiler = ContextCompiler::standard();
         let mut roles = BTreeMap::new();
         let mut contexts = BTreeMap::new();
+        let mut verifier_specs = BTreeMap::new();
         for path in role_files(&config.roles_dir)? {
             let role = factory.load_role_file(&path)?;
             let context = RoleContext::load_file(&path)?;
+            verifier_specs.insert(role.name.clone(), ak_verifiers::load_role_file(&path)?);
             // Presupuestos absurdos o deriva fallan acá, al arrancar (E10-S1).
             let pinned = compiler.check_role(&context)?;
             tracing::info!(
@@ -433,7 +444,17 @@ impl Worker {
             pool.clone(),
             MetricSources::from_url(config.prometheus_url.as_deref())?,
         );
+        let suite_deps = SuiteDeps {
+            default_timeout: config.verify_timeout,
+            checks: Arc::new(
+                GithubApi::new(&config.github_api_url, config.github_token.clone())
+                    .map_err(WorkerError::Github)?,
+            ),
+            ci_poll_interval: config.ci_poll_interval,
+        };
         let mut worker = Self {
+            verifier_specs,
+            suite_deps,
             objectives,
             objectives_due: Instant::now(),
             worker_id: WorkerId::new(config.worker_id.clone()),
@@ -1105,24 +1126,18 @@ impl Worker {
         };
         report.issue_state = Some(finished.issue);
         if finished.issue == IssueState::Verifying {
-            let cwd = if paths.workdir.is_dir() {
-                paths.workdir.clone()
-            } else {
-                self.config.workspaces_dir.clone()
-            };
-            let verdict = verify::verify(
-                &result.outcome,
-                verify_command.as_deref(),
-                &cwd,
-                &self.host_env(&paths),
-                self.config.verify_timeout,
-            )
-            .await;
-            let state = if verdict.passed() {
-                self.scheduler.verification_passed(lease.issue_id).await?
-            } else {
-                self.scheduler.verification_failed(lease.issue_id).await?
-            };
+            let verdict = self
+                .verify(&lease, &issue, &result.outcome, verify_command, &paths)
+                .await?;
+            let state = self
+                .scheduler
+                .record_verification(
+                    lease.run_id,
+                    lease.issue_id,
+                    verdict.passed,
+                    &verdict.to_json(),
+                )
+                .await?;
             tracing::info!(
                 run_id = %lease.run_id,
                 issue_id = %lease.issue_id,
@@ -1134,6 +1149,70 @@ impl Worker {
             report.verdict = Some(verdict);
         }
         Ok(report)
+    }
+
+    /// Verificadores de la corrida (E8-S1, ADR-0042): los del rol, el comando del issue (o el
+    /// `verify_command` del rol) y las obligaciones de la política. Corren en el mismo sandbox
+    /// que el agente, con menos privilegios y sin sus credenciales.
+    async fn verify(
+        &self,
+        lease: &Lease,
+        issue: &issues::IssueRecord,
+        outcome: &RunOutcome,
+        verify_command: Option<String>,
+        paths: &RunPaths,
+    ) -> Result<Verdict, WorkerError> {
+        let mut specs = self
+            .verifier_specs
+            .get(&lease.role)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(cmd) = &verify_command {
+            specs.push(VerifierSpec::command("verify_cmd", cmd));
+        }
+        let (obligations, head_sha) = {
+            let mut conn = self.pool.acquire().await?;
+            (
+                verifications::obligations(&mut conn, issue.correlation_id).await?,
+                verifications::head_sha(&mut conn, lease.issue_id).await?,
+            )
+        };
+        let (cwd, mounts, env) = match &self.config.sandbox {
+            SandboxMode::Host => {
+                let full = self.host_env(paths);
+                let mut env = SandboxEnv::new();
+                for key in ["PATH", "HOME"] {
+                    if let Some(value) = full.get(key) {
+                        env.set(key, value);
+                    }
+                }
+                (paths.workdir.clone(), Vec::new(), env)
+            }
+            // `HOME` y `PATH` son los de la imagen; ninguna variable del agente.
+            SandboxMode::Docker(_) => (
+                std::path::PathBuf::from(CONTAINER_WORKDIR),
+                vec![Mount {
+                    host: paths.workdir.clone(),
+                    target: CONTAINER_WORKDIR.into(),
+                    read_only: false,
+                }],
+                SandboxEnv::new(),
+            ),
+        };
+        let exec = SandboxExec::new(
+            Arc::clone(&self.launcher),
+            lease.run_id,
+            cwd,
+            mounts,
+            env,
+            self.config.agent_env.clone(),
+        );
+        let ctx = VerifyContext {
+            sandbox: &exec,
+            head_sha: head_sha.as_deref(),
+        };
+        let suite = Suite::from_specs(&specs, &self.suite_deps).with_obligations(obligations);
+        Ok(suite.run(outcome, &ctx).await)
     }
 
     /// Comando de verificación del issue: `verify_cmd` del evento que lo originó, solo si el
@@ -1317,7 +1396,13 @@ impl Worker {
                 "campo del proyecto inválido: fuera de L1, va a L2 como dato"
             );
         }
+        let last_verdict = verifications::last_for_issue(&mut conn, issue.id)
+            .await?
+            .filter(|v| !v.passed)
+            .and_then(|v| serde_json::from_value::<Verdict>(v.verdict).ok())
+            .and_then(|v| v.failure_summary());
         let wake = WakeContext {
+            last_verdict,
             title: issue.title.clone(),
             body: issue.body.clone(),
             attempts: u32::try_from(issue.attempts).unwrap_or(0),

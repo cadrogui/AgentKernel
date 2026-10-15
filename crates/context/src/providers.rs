@@ -32,6 +32,7 @@ pub const PRIORITY_PROJECT: u8 = 200;
 pub const PRIORITY_BRIEF: u8 = 100;
 pub const PRIORITY_TASK: u8 = 255;
 pub const PRIORITY_ATTEMPT: u8 = 210;
+pub const PRIORITY_VERDICT: u8 = 205;
 pub const PRIORITY_REJECTED_FIELDS: u8 = 180;
 pub const PRIORITY_HANDOFF: u8 = 150;
 /// Encabezado de los eventos: se reserva antes que ellos y se omite si no entra ninguno.
@@ -185,6 +186,18 @@ impl L2Provider for IssueTask {
                 text.push_str(&format!("\nMotivo del reencolado: {reason}."));
             }
             sections.push(Section::new("attempt", PRIORITY_ATTEMPT, text));
+        }
+        if let Some(verdict) = &wake.last_verdict {
+            sections.push(
+                Section::fenced(
+                    "verdict",
+                    PRIORITY_VERDICT,
+                    "# Veredicto de los verificadores\n\n",
+                    "veredicto",
+                    verdict,
+                )
+                .truncatable(),
+            );
         }
         if !wake.rejected_project_fields.is_empty() {
             let content = wake

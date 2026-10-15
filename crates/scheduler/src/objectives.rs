@@ -51,7 +51,9 @@ pub enum SourceError {
          credenciales efímeras del broker (E3, invariante 5)"
     )]
     ForgeUnavailable,
-    #[error("verifier: métrica desconocida {0:?} (válidas: issues_done, issues_done_pct)")]
+    #[error(
+        "verifier: métrica desconocida {0:?} (válidas: issues_done, issues_done_pct, verifications_passed_pct)"
+    )]
     UnknownVerifierMetric(String),
     #[error("la fuente devolvió un valor no finito")]
     NotFinite,

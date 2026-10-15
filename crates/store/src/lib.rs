@@ -23,6 +23,7 @@ pub mod policies;
 pub mod reports;
 pub mod runs;
 pub mod traces;
+pub mod verifications;
 
 use std::time::Duration;
 
