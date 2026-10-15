@@ -863,6 +863,12 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un test que mira `pg_locks` o `pg_stat_activity`.
 - Aplicaciones: 1
 
+### L-280 · Con el reloj manual, `jobs.created_at` sigue siendo la hora real de la base · 2026-10-15 · estado: ACTIVA
+- Síntoma: en E2-S6, jobs creados después de `clock.advance(10 min)` salían de inmediato: su ventana de ráfaga ya parecía cumplida.
+- Causa raíz: `ManualClock` solo cambia el `p_now` que el scheduler pasa a SQL; `created_at` lo pone `now()` de la base (hora real, la del arranque del reloj). Un job creado "más tarde" en el tiempo simulado nace en el pasado.
+- Regla: en tests con `Clock::Manual`, todo lo que mide una espera desde `created_at` (ventanas, aging) se crea antes de avanzar el reloj; si hace falta un job "nuevo" tras avanzar, la ventana del test tiene que ser mayor que lo avanzado.
+- Trigger: un test con `ManualClock::advance` que crea jobs o issues después de avanzar y compara contra `created_at`.
+
 ### L-260 · Repetí comandos con la ruta del worktree en una variable y la guarda los rechazó · 2026-10-15 · estado: ACTIVA
 - Síntoma: cuatro comandos de solo lectura (`W=...; grep "$W/..."`, `sed $F`, `source env.sh`) rechazados por la guarda del worktree; turnos y tokens perdidos.
 - Causa raíz: no apliqué la convención ya promovida ("nada de variables con la ruta"); además `source` de un script del scratchpad tampoco pasa, y en zsh un `echo ====` falla como expansión `=cmd`.
