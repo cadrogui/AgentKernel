@@ -34,19 +34,21 @@ use ak_drivers::{
 use ak_ledger::{EntryDraft, LedgerError, LedgerRepository, PriceTable, PriceVersion, price};
 use ak_rules::{ConfigError as RoutingError, Router, RouterConsumer};
 use ak_scheduler::objectives::{MetricSources, ObjectiveTracker};
+use ak_scheduler::quota::{QuotaRun, UsageLimitSignal};
 use ak_scheduler::{
     BreakerConfig, Checkout, Heartbeat, JobOutcome, Lease, LeaseConfig, Metrics, Scheduler,
     SchedulerConfig, SchedulerError, WorkerId,
 };
 use ak_store::issue_events::IssueEventRecord;
 use ak_store::objects::{FsObjectStore, ObjectStore, ObjectStoreError};
-use ak_store::pauses::{self, NewRolePause, RolePauseReason};
+use ak_store::pauses;
+use ak_store::quota;
 use ak_store::runs::{RecoveryCandidate, SandboxRef};
 use ak_store::{PgPool, StoreError, bus, events, issue_events, issues, jobs, runs, traces};
 use ak_supervisor::{
     CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerLauncher, Removal, rtk,
 };
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 pub use config::{ConfigError, SandboxMode, WorkerConfig};
@@ -196,7 +198,6 @@ const COVERED_EVENTS_LIMIT: usize = 50;
 const BUS_BATCH: i32 = 500;
 
 /// Pausa por cuota cuando el proveedor no informa cuándo se reinicia la ventana.
-const QUOTA_PAUSE_WITHOUT_RESET: TimeDelta = TimeDelta::hours(1);
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerError {
@@ -422,6 +423,7 @@ impl Worker {
         });
         scheduler_config.aging_per_minute = config.aging_per_minute;
         scheduler_config.bulkheads = config.bulkheads.clone();
+        scheduler_config.quota = config.quota_gate;
         for (name, role) in &roles {
             let breaker = breaker_config(&role.breaker, scheduler_config.default_breaker);
             scheduler_config
@@ -524,6 +526,20 @@ impl Worker {
         Ok(roles)
     }
 
+    /// Roles del tenant del worker con un hold de cuota vigente (`role_holds`, E4-S6).
+    /// Persistidos: sobreviven a reinicios y valen para todos los workers.
+    pub async fn held_roles(&self) -> Result<Vec<String>, WorkerError> {
+        let mut conn = self.pool.acquire().await?;
+        let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+            .fetch_one(&mut *conn)
+            .await?;
+        Ok(quota::held_roles(&mut conn, self.config.tenant, now)
+            .await?
+            .into_iter()
+            .map(|h| h.role)
+            .collect())
+    }
+
     /// Una vuelta: recupera (mata huérfanos y asienta desde el spool) ANTES de reencolar
     /// leases vencidos, para que el reaper nunca cierre una corrida con la CLI todavía viva
     /// (re-QA N2); después crea jobs para issues accionables y corre los jobs listos de los
@@ -564,7 +580,10 @@ impl Worker {
             let run = self.run_job(lease).await?;
             self.recompute_objective_after(run.issue_id).await;
             // Una falla de infraestructura no se reintenta en la misma vuelta (L-071).
-            let backoff = run.job_outcome == Some(JobOutcome::InfraFailure);
+            let backoff = matches!(
+                run.job_outcome,
+                Some(JobOutcome::InfraFailure | JobOutcome::QuotaDeferred)
+            );
             report.runs.push(run);
             if backoff {
                 break;
@@ -1028,10 +1047,11 @@ impl Worker {
                 tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo guardar el handoff");
             }
         }
-        if let Some(directive) = &result.directive {
-            self.apply_directive(directive, &lease, issue.correlation_id)
-                .await?;
-        }
+        // Cuota de la suscripción (E4-S6): observaciones, gate y holds antes de cerrar el job,
+        // para que ningún worker vuelva a tomar el trabajo retenido en el medio.
+        let quota_deferred = self
+            .record_quota(&role, &profile_name, &result, &lease, issue.correlation_id)
+            .await?;
         let driver_outcome = result.outcome.to_string();
         match self.pool.acquire().await {
             Ok(mut conn) => {
@@ -1090,6 +1110,8 @@ impl Worker {
             let retry_after = plan.backoff(lease.attempts, jitter);
             tracing::warn!(run_id = %lease.run_id, retry_after_secs = retry_after.as_secs(), "reintento del proveedor programado");
             JobOutcome::ProviderUnavailable { retry_after }
+        } else if quota_deferred {
+            JobOutcome::QuotaDeferred
         } else {
             job_outcome_for(&result.outcome)
         };
@@ -1467,64 +1489,53 @@ impl Worker {
         })
     }
 
-    async fn apply_directive(
-        &mut self,
-        directive: &RoleDirective,
+    /// Registra la cuota de la corrida (E4-S6, ADR-0033 §1) y devuelve si la cortó la cuota:
+    /// entonces el job vuelve a la cola sin consumir intento y lo retiene el hold del rol.
+    async fn record_quota(
+        &self,
+        role: &Role,
+        profile_name: &str,
+        result: &RunResult,
         lease: &Lease,
         correlation_id: CorrelationId,
-    ) -> Result<(), WorkerError> {
-        match directive {
-            RoleDirective::Pause {
-                role,
-                reason,
+    ) -> Result<bool, WorkerError> {
+        let Some(provider) = role.profile(profile_name).map(|p| p.spec().provider) else {
+            return Ok(false);
+        };
+        let usage_limit = match &result.outcome {
+            RunOutcome::Failed(FailureKind::UsageLimit {
                 resets_at,
-                notification,
-            } => {
-                let mut conn = self.pool.acquire().await?;
-                let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
-                    .fetch_one(&mut *conn)
-                    .await?;
-                let until = resets_at
-                    .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
-                    .unwrap_or(now + QUOTA_PAUSE_WITHOUT_RESET);
-                pauses::insert(
-                    &mut conn,
-                    &NewRolePause {
-                        tenant_id: lease.tenant_id,
-                        role: role.clone(),
-                        reason: RolePauseReason::SubscriptionQuota,
-                        resets_at: Some(until),
-                        run_id: Some(lease.run_id),
-                        details: serde_json::json!({ "provider_resets_at": resets_at }),
-                    },
-                )
-                .await?;
-                tracing::warn!(
-                    role = %role,
-                    reason = reason.as_str(),
-                    until = %until,
-                    "rol en pausa: ningún worker toma jobs de este rol hasta el reinicio de la ventana"
-                );
-                let event = internal_event(
-                    &mut conn,
-                    lease.tenant_id,
-                    "role.paused",
-                    format!("role.paused:{role}:{}", lease.run_id),
-                    correlation_id,
-                    serde_json::json!({
-                        "role": role,
-                        "reason": reason.as_str(),
-                        "resets_at": resets_at,
-                        "run_id": lease.run_id,
-                        "worker_id": self.worker_id.as_str(),
-                        "notification": { "kind": notification.kind, "text": notification.text },
-                    }),
-                )
-                .await?;
-                events::append(&mut conn, &event).await?;
-            }
-        }
-        Ok(())
+                limit_type,
+                ..
+            }) => Some(UsageLimitSignal {
+                resets_at: resets_at.and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0)),
+                limit_type: limit_type.clone(),
+                notification: result.directive.as_ref().map(|d| match d {
+                    RoleDirective::Pause { notification, .. } => notification.text.clone(),
+                }),
+            }),
+            _ => None,
+        };
+        let deferred = usage_limit.is_some();
+        // Todos los roles con un perfil del mismo proveedor comparten la cuenta.
+        let roles = self
+            .roles
+            .values()
+            .filter(|r| r.profiles.iter().any(|p| p.spec().provider == provider))
+            .map(|r| r.name.clone())
+            .collect();
+        let run = QuotaRun {
+            tenant_id: lease.tenant_id,
+            role: lease.role.clone(),
+            profile: provider.as_str().to_owned(),
+            run_id: lease.run_id,
+            correlation_id: Some(correlation_id),
+            samples: result.usage.quota.clone(),
+            usage_limit,
+            roles,
+        };
+        self.scheduler.record_quota(&run).await?;
+        Ok(deferred)
     }
 }
 
@@ -1613,8 +1624,9 @@ pub fn job_outcome_for(outcome: &RunOutcome) -> JobOutcome {
             | FailureKind::Spawn { .. }
             | FailureKind::DriverPanic { .. }
             | FailureKind::NotLoggedIn { .. }
-            | FailureKind::UsageLimit { .. }
             | FailureKind::RateLimited { .. } => JobOutcome::InfraFailure,
+            // Sin intento ni breaker: lo retiene el hold de cuota (E4-S6, ADR-0035 §2).
+            FailureKind::UsageLimit { .. } => JobOutcome::QuotaDeferred,
             // El agente excedió la memoria del sandbox: cuenta intento (no se reintenta gratis).
             FailureKind::OutOfMemory { .. }
             | FailureKind::Api { .. }
