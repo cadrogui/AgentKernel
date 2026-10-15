@@ -876,3 +876,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: antes de diseñar sobre un dato del brief, verificarlo en el archivo citado; si no está, seguir al ADR (acá, la fuente oficial) y decirlo en el reporte en vez de inventar el campo.
 - Trigger: un brief que cita "según X" para un dato que guía el diseño.
 - Aplicaciones: 1
+
+### L-251 · Un default del justfile al Postgres compartido deja que los agentes lo contaminen · 2026-10-15 · estado: ACTIVA
+- Síntoma: el `just demo` de main falló con "migration 20261015110000 was previously applied but is missing": un agente aplicó la migración de su rama a la base compartida (5433). Ese mismo día, un QA corrió el demo en main y escribió datos en esa base porque su script de entorno había desaparecido.
+- Causa raíz: el justfile caía por defecto en la base compartida cuando faltaba la URL; el olvido o la pérdida del entorno no hacía ruido.
+- Regla: en un worktree de agente (`.claude/worktrees/`), el justfile exige `DATABASE_URL`, `AK_APP_DATABASE_URL` y `AK_ADMIN_DATABASE_URL` y aborta si faltan. Los scripts de entorno abortan si no encuentran su archivo o su worktree, nunca siguen en el directorio actual.
+- Trigger: un agente corriendo `just` en un worktree; un `source` de un script de entorno.
+- Aplicaciones: 1
