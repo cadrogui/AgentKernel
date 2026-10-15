@@ -875,4 +875,24 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: reincidencia de L-200/L-242: cadena con here-doc y varios programas que la guarda no puede verificar.
 - Regla: los generadores de fixtures van en un script del subdirectorio propio del scratchpad, con `os.chdir` adentro, y se corren solos (`cd "<worktree>" && python3 <script>`); la verificación, en otra llamada.
 - Trigger: querer generar o transformar fixtures con un here-doc más comandos encadenados.
+
+### L-260 · Repetí comandos con la ruta del worktree en una variable y la guarda los rechazó · 2026-10-15 · estado: ACTIVA
+- Síntoma: cuatro comandos de solo lectura (`W=...; grep "$W/..."`, `sed $F`, `source env.sh`) rechazados por la guarda del worktree; turnos y tokens perdidos.
+- Causa raíz: no apliqué la convención ya promovida ("nada de variables con la ruta"); además `source` de un script del scratchpad tampoco pasa, y en zsh un `echo ====` falla como expansión `=cmd`.
+- Regla: el cwd ya es el worktree; usar rutas relativas o la literal, sin variables ni `source`. Las variables de entorno de Postgres van en línea delante del comando (`AK_PG_PORT=... just test`).
+- Trigger: el primer comando de shell de un agente en worktree, o la tentación de "acortar" la ruta con una variable.
+- Aplicaciones: 1
+
+### L-261 · El brief atribuía a la tabla de precios un dato que no tenía · 2026-10-15 · estado: ACTIVA
+- Síntoma: el pedido decía que según `policies/prices.toml` Haiku 4.5 se retira el 2026-10-15; la tabla no tiene fechas de retiro (el dato está en la página oficial de deprecaciones).
+- Causa raíz: el dato venía de memoria (H2 de ADR-0036), no del archivo.
+- Regla: antes de diseñar sobre un dato del brief, verificarlo en el archivo citado; si no está, seguir al ADR (acá, la fuente oficial) y decirlo en el reporte en vez de inventar el campo.
+- Trigger: un brief que cita "según X" para un dato que guía el diseño.
+- Aplicaciones: 1
+
+### L-251 · Un default del justfile al Postgres compartido deja que los agentes lo contaminen · 2026-10-15 · estado: ACTIVA
+- Síntoma: el `just demo` de main falló con "migration 20261015110000 was previously applied but is missing": un agente aplicó la migración de su rama a la base compartida (5433). Ese mismo día, un QA corrió el demo en main y escribió datos en esa base porque su script de entorno había desaparecido.
+- Causa raíz: el justfile caía por defecto en la base compartida cuando faltaba la URL; el olvido o la pérdida del entorno no hacía ruido.
+- Regla: en un worktree de agente (`.claude/worktrees/`), el justfile exige `DATABASE_URL`, `AK_APP_DATABASE_URL` y `AK_ADMIN_DATABASE_URL` y aborta si faltan. Los scripts de entorno abortan si no encuentran su archivo o su worktree, nunca siguen en el directorio actual.
+- Trigger: un agente corriendo `just` en un worktree; un `source` de un script de entorno.
 - Aplicaciones: 1
