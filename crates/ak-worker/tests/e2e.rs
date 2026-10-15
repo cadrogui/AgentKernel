@@ -16,7 +16,7 @@ use ak_ledger::budgets::{self, BudgetPeriod, BudgetScope, BudgetSpec};
 use ak_scheduler::JobOutcome;
 use ak_store::issues::PauseReason;
 use ak_store::reports::StatsPeriod;
-use ak_store::{PgPool, events, issues, runs};
+use ak_store::{PgPool, events, issues};
 use ak_worker::Verdict;
 use common::{ROLE, USER_HOME, app_pool, check_metered, count, issue, new_issue, setup, worker};
 use uuid::Uuid;
@@ -324,12 +324,8 @@ async fn verifier_failing_exhausts_attempts_and_fails_the_issue(pool: PgPool) {
     assert_eq!(w.scheduler().metrics().wakes_idle_total.get(), 0);
 }
 
-/// E4-S6 (ADR-0033 §1): un `UsageLimit` deja un hold persistido del rol (no una pausa en
-/// memoria ni en `role_pauses`), el job vuelve a la cola sin intento, la corrida no cuenta
-/// para el tope diario ni para el breaker, un worker reiniciado respeta el hold y, al vencer,
-/// la sonda corre sola y la primera observación `allowed` emite `role.resumed`.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn usage_limit_holds_the_role_and_resumes_by_itself(pool: PgPool) {
+async fn usage_limit_pauses_the_role_and_stops_taking_its_jobs(pool: PgPool) {
     let s = setup("usage_limit_future", None);
     new_issue(&pool, "Primero", None, 3).await;
     new_issue(&pool, "Segundo", None, 3).await;
@@ -339,109 +335,45 @@ async fn usage_limit_holds_the_role_and_resumes_by_itself(pool: PgPool) {
 
     assert_eq!(report.runs.len(), 1, "{report:?}");
     assert_eq!(report.runs[0].outcome, "usage_limit");
-    assert_eq!(report.runs[0].job_outcome, Some(JobOutcome::QuotaDeferred));
-    assert!(
-        report.runs[0].ledger_entries >= 1,
-        "asiento aunque sea en cero"
-    );
-    assert_eq!(w.held_roles().await.unwrap(), [ROLE]);
-    assert!(
-        w.paused_roles().await.unwrap().is_empty(),
-        "sin role_pauses"
-    );
-    let (role, reason, until): (String, String, Option<String>) = sqlx::query_as(
-        "SELECT payload->>'role', payload->>'reason', payload->>'until' FROM events
-         WHERE kind = 'role.paused'",
+    assert_eq!(report.runs[0].job_outcome, Some(JobOutcome::InfraFailure));
+    assert!(report.runs[0].ledger_entries >= 1);
+    assert_eq!(w.paused_roles().await.unwrap(), [ROLE]);
+    let paused: (String, String) = sqlx::query_as(
+        "SELECT payload->>'role', payload->>'reason' FROM events WHERE kind = 'role.paused'",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(
-        (role.as_str(), reason.as_str()),
-        (ROLE, "subscription_quota")
-    );
-    assert!(until.is_some(), "role.paused lleva until");
-    assert_eq!(
-        count(
-            &pool,
-            "SELECT count(*) FROM jobs WHERE state = 'queued' AND attempts = 0"
-        )
-        .await,
-        2
-    );
-    let day_start: chrono::DateTime<chrono::Utc> =
-        sqlx::query_scalar("SELECT date_trunc('day', now())")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    let mut conn = pool.acquire().await.unwrap();
-    assert_eq!(
-        runs::count_started_since(&mut conn, day_start)
-            .await
-            .unwrap(),
-        0
-    );
-    drop(conn);
+    assert_eq!(paused, (ROLE.into(), "subscription_quota".into()));
 
+    // Más vueltas: el rol sigue en pausa y nadie toma sus jobs.
     for _ in 0..3 {
         let again = w.tick().await.unwrap();
         assert!(again.runs.is_empty(), "{again:?}");
     }
-    let mut other = s.config.clone();
-    other.worker_id = "worker-reiniciado".into();
-    let mut restarted = worker(&pool, other.clone()).await;
-    assert_eq!(restarted.held_roles().await.unwrap(), [ROLE]);
-    assert!(restarted.tick().await.unwrap().runs.is_empty());
     assert_eq!(count(&pool, "SELECT count(*) FROM runs").await, 1);
-    assert_eq!(w.scheduler().metrics().wakes_idle_total.get(), 0);
-
-    // Pasa `resets_at` + margen (el dueño adelanta el vencimiento) y la cuota volvió.
-    sqlx::query(
-        "UPDATE role_holds SET until = (SELECT max(observed_at) FROM provider_quota)
-             + interval '1 microsecond'",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    other.agent_env.set("FAKE_CLAUDE_SCENARIO", "quota_allowed");
-    let mut resumed = worker(&pool, other).await;
-    let reports = resumed.run_until_idle().await.unwrap();
-    assert_eq!(reports.len(), 2, "{reports:?}");
-    assert!(
-        reports.iter().all(|r| r.outcome == "completed"),
-        "{reports:?}"
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM jobs WHERE state = 'queued'").await,
+        2
     );
+
+    // La pausa está en la base (ADR-0022): otro worker, o este reiniciado, tampoco toma jobs
+    // del rol hasta `resets_at`.
     assert_eq!(
         count(
             &pool,
-            "SELECT count(*) FROM events WHERE kind = 'role.resumed'"
+            "SELECT count(*) FROM role_pauses
+             WHERE reason = 'subscription_quota' AND resets_at > now()"
         )
         .await,
         1
     );
-    assert_eq!(
-        count(
-            &pool,
-            "SELECT count(*) FROM issues WHERE state = 'done' AND attempts = 0"
-        )
-        .await,
-        2
-    );
-    assert!(resumed.held_roles().await.unwrap().is_empty());
-    assert_eq!(
-        count(&pool, "SELECT count(*) FROM role_pauses").await,
-        0,
-        "sin breaker"
-    );
-    // La corrida exitosa dejó su delta de utilización como EWMA estimada del rol.
-    let ewma: f64 = sqlx::query_scalar(
-        "SELECT (cost_ewma->>$1)::float8 FROM provider_quota WHERE limit_type = 'five_hour'",
-    )
-    .bind(ROLE)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert!((ewma - 0.02).abs() < 1e-6, "{ewma}");
+    let mut other = s.config.clone();
+    other.worker_id = "worker-reiniciado".into();
+    let mut restarted = worker(&pool, other).await;
+    assert_eq!(restarted.paused_roles().await.unwrap(), [ROLE]);
+    assert!(restarted.tick().await.unwrap().runs.is_empty());
+    assert_eq!(count(&pool, "SELECT count(*) FROM runs").await, 1);
 }
 
 /// E5-S2 en el worker: con el presupuesto del rol agotado, el job no se toma (no es un wake)

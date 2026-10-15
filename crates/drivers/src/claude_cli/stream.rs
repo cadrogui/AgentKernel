@@ -3,8 +3,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use ak_domain::{QuotaSample, QuotaStatus, Utilization};
-use chrono::DateTime;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -128,9 +126,6 @@ struct RateLimitInfo {
     resets_at: Option<i64>,
     #[serde(default)]
     rate_limit_type: Option<String>,
-    /// Fracción usada de la ventana (0..1). Puede no venir (ADR-0033 §1, H3).
-    #[serde(default)]
-    utilization: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -161,7 +156,6 @@ pub(crate) struct StreamParser {
     api_error: Option<ApiErrorSignal>,
     corrupt: Option<(usize, String)>,
     rtk: Option<RtkGain>,
-    quota: Vec<QuotaSample>,
     /// Turno del loop principal que todavía puede recibir eventos (índice en `turns`).
     open_turn: Option<usize>,
     /// Entorno con el que se redacta la línea corrupta antes de recortarla: recortar
@@ -320,26 +314,6 @@ impl StreamParser {
         let Ok(ev) = serde_json::from_value::<RateLimitEvent>(value) else {
             return false;
         };
-        let info = &ev.rate_limit_info;
-        if let Some(status) = QuotaStatus::parse(&info.status) {
-            // Un tipo con caracteres raros no se guarda tal cual: es un dato de terceros.
-            let limit_type = info
-                .rate_limit_type
-                .as_deref()
-                .filter(|t| {
-                    !t.is_empty()
-                        && t.len() <= 64
-                        && t.bytes()
-                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-                })
-                .unwrap_or("unknown");
-            self.quota.push(QuotaSample {
-                limit_type: limit_type.to_owned(),
-                status,
-                utilization: info.utilization.and_then(Utilization::new),
-                resets_at: info.resets_at.and_then(|t| DateTime::from_timestamp(t, 0)),
-            });
-        }
         if ev.rate_limit_info.status == "rejected" {
             self.limit = Some(LimitSignal {
                 resets_at: ev.rate_limit_info.resets_at,
@@ -396,7 +370,6 @@ impl StreamParser {
                 reported_main_loop,
                 reported_by_model,
                 rtk: self.rtk,
-                quota: self.quota,
             },
         }
     }

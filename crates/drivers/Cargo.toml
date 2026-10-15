@@ -16,7 +16,6 @@ mutation-testing = []
 [dependencies]
 ak-domain = { workspace = true }
 ak-ledger = { workspace = true }
-chrono = { workspace = true }
 prometheus = { workspace = true }
 rustix = { workspace = true }
 serde = { workspace = true }

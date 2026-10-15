@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use ak_domain::{QuotaGate, TenantId, WindowThresholds};
+use ak_domain::TenantId;
 use ak_drivers::{SandboxEnv, TraceLimits};
 use ak_scheduler::{Bulkheads, DEFAULT_AGING_PER_MINUTE, RoleCachePolicy, TtlPolicy};
 use ak_supervisor::{CLIENT_ENV, DockerSettings};
@@ -22,7 +22,6 @@ const DEFAULT_LEASE_TTL_SECS: u64 = 60;
 const DEFAULT_LEASE_GRACE_SECS: u64 = 10;
 const DEFAULT_POLL_INTERVAL_MS: u64 = 1000;
 const DEFAULT_PRICES_FILE: &str = "policies/prices.toml";
-const DEFAULT_QUOTA_POLICY_FILE: &str = "policies/quota.toml";
 const DEFAULT_OBJECTIVES_RECOMPUTE_SECS: u64 = 3600;
 const DEFAULT_SANDBOX_IMAGE: &str = "ak-sandbox:dev";
 const DEFAULT_SANDBOX_CPUS: &str = "2";
@@ -127,9 +126,6 @@ pub struct WorkerConfig {
     /// con `AK_TTL_BATCH_WINDOW_SECS` (600, máx. 3600) y `AK_TTL_BATCH_MIN` (3, 1..1000). Un rol
     /// que no está no se agrupa. El worker la publica en la base al arrancar.
     pub cache_by_role: BTreeMap<String, RoleCachePolicy>,
-    /// Umbrales del `QuotaGate` (E4-S6, ADR-0033 §1): los del código, o los de
-    /// `AK_QUOTA_POLICY_FILE` (por defecto `policies/quota.toml`, opcional y protegido).
-    pub quota_gate: QuotaGate,
 }
 
 impl WorkerConfig {
@@ -387,9 +383,7 @@ impl WorkerConfig {
             }
         }
 
-        let quota_gate = load_quota_gate(get("AK_QUOTA_POLICY_FILE"))?;
         Ok(Self {
-            quota_gate,
             worker_id: get("AK_WORKER_ID")
                 .unwrap_or_else(|| format!("ak-worker-{}", std::process::id())),
             tenant,
@@ -725,90 +719,5 @@ mod tests {
         // `HOME` del usuario nunca: cada corrida pone el suyo.
         assert_eq!(keys, ["FAKE_CLAUDE_SCENARIO", "PATH"]);
         assert_eq!(config.allowed_env, ["FAKE_CLAUDE_SCENARIO", "GH_TOKEN"]);
-    }
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct QuotaPolicyFile {
-    five_hour: Option<WindowFile>,
-    weekly: Option<WindowFile>,
-    /// Lo lee E4-S7 (failover a la API); acá solo se acepta.
-    #[serde(rename = "failover")]
-    _failover: Option<toml::Table>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WindowFile {
-    warn: Option<f64>,
-    reserve: Option<f64>,
-    defer_window_secs: Option<u32>,
-}
-
-/// Umbrales del gate. Sin `AK_QUOTA_POLICY_FILE`, el archivo por defecto es opcional; uno
-/// nombrado a propósito tiene que existir. Valores fuera de `0 < warn < reserve ≤ 1` o una
-/// ventana de diferimiento de más de 6 h no arrancan.
-pub fn load_quota_gate(path: Option<String>) -> Result<QuotaGate, ConfigError> {
-    let explicit = path.is_some();
-    let path = path.unwrap_or_else(|| DEFAULT_QUOTA_POLICY_FILE.to_owned());
-    let invalid = |value: String| ConfigError::Invalid {
-        name: "AK_QUOTA_POLICY_FILE",
-        value,
-    };
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !explicit => {
-            return Ok(QuotaGate::default());
-        }
-        Err(e) => return Err(invalid(format!("{path}: {e}"))),
-    };
-    parse_quota_gate(&text).map_err(|e| invalid(format!("{path}: {e}")))
-}
-
-pub fn parse_quota_gate(text: &str) -> Result<QuotaGate, String> {
-    let file: QuotaPolicyFile = toml::from_str(text).map_err(|e| e.to_string())?;
-    let mut gate = QuotaGate::default();
-    for (name, src, dst) in [
-        ("five_hour", file.five_hour, &mut gate.five_hour),
-        ("weekly", file.weekly, &mut gate.weekly),
-    ] {
-        let Some(src) = src else { continue };
-        let warn = src.warn.unwrap_or(dst.warn);
-        let reserve = src.reserve.unwrap_or(dst.reserve);
-        if !(warn > 0.0 && warn < reserve && reserve <= 1.0) {
-            return Err(format!("[{name}]: se exige 0 < warn < reserve <= 1"));
-        }
-        let defer = src.defer_window_secs.map_or(dst.defer_window, |s| {
-            chrono::TimeDelta::seconds(i64::from(s))
-        });
-        if defer > chrono::TimeDelta::hours(6) {
-            return Err(format!("[{name}]: defer_window_secs > 6 h"));
-        }
-        *dst = WindowThresholds {
-            warn,
-            reserve,
-            defer_window: defer,
-        };
-    }
-    Ok(gate)
-}
-
-#[cfg(test)]
-mod quota_policy_tests {
-    use super::*;
-
-    #[test]
-    fn quota_policy_overrides_defaults_and_rejects_nonsense() {
-        let gate = parse_quota_gate("[weekly]\nwarn = 0.6\n").unwrap();
-        assert_eq!(gate.weekly.warn, 0.6);
-        assert_eq!(gate.weekly.reserve, 0.90);
-        assert_eq!(gate.five_hour, QuotaGate::default().five_hour);
-        assert!(parse_quota_gate("[five_hour]\nwarn = 0.97\n").is_err());
-        assert!(parse_quota_gate("[five_hour]\nreserve = 1.5\n").is_err());
-        assert!(parse_quota_gate("[otra]\nwarn = 0.5\n").is_err());
-        assert!(parse_quota_gate("[failover]\ncritical_to_api = true\n").is_ok());
-        assert_eq!(load_quota_gate(None).unwrap(), QuotaGate::default());
-        assert!(load_quota_gate(Some("/no/existe/quota.toml".into())).is_err());
     }
 }

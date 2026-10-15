@@ -63,14 +63,13 @@ const ISSUE_EDGES: &[(I, IE, I)] = &[
 const ISSUE_TERMINALS: &[I] = &[I::Done, I::Failed];
 
 const JOB_STATES: [J; 5] = [J::Queued, J::Leased, J::Completed, J::Failed, J::Cancelled];
-const JOB_EVENTS: [JE; 10] = [
+const JOB_EVENTS: [JE; 9] = [
     JE::Lease,
     JE::Complete,
     JE::CompleteAwaitingApproval,
     JE::Fail,
     JE::Cancel,
     JE::ExpireLease,
-    JE::Defer,
     JE::ExhaustLease,
     JE::AbortBudget,
     JE::Supersede,
@@ -82,7 +81,6 @@ const JOB_EDGES: &[(J, JE, J)] = &[
     (J::Leased, JE::Fail, J::Failed),
     (J::Leased, JE::Cancel, J::Cancelled),
     (J::Leased, JE::ExpireLease, J::Queued),
-    (J::Leased, JE::Defer, J::Queued),
     (J::Leased, JE::ExhaustLease, J::Failed),
     (J::Leased, JE::AbortBudget, J::Cancelled),
     (J::Queued, JE::Supersede, J::Cancelled),

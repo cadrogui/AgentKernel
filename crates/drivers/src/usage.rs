@@ -117,9 +117,6 @@ pub struct RunUsage {
     pub reported_by_model: BTreeMap<String, TokenCounts>,
     /// `None` si el sandbox no informó RTK (modo host, corrida cortada o RTK ausente).
     pub rtk: Option<RtkGain>,
-    /// Todas las `rate_limit_event` de la corrida, en orden (E4-S6, ADR-0033 §1). No es uso
-    /// facturable: alimenta el `QuotaGate`.
-    pub quota: Vec<ak_domain::QuotaSample>,
 }
 
 impl RunUsage {
@@ -162,8 +159,6 @@ impl RunUsage {
                 .map(|(m, c)| (env.redact(&m), c))
                 .collect(),
             rtk: self.rtk,
-            // `limit_type` ya se acotó a `[a-z0-9_]` al parsear: no hay texto libre que redactar.
-            quota: self.quota,
         }
     }
 
@@ -320,7 +315,6 @@ mod tests {
             reported_main_loop: None,
             reported_by_model: by_model,
             rtk: None,
-            quota: Vec::new(),
         };
         assert_eq!(usage.billable_by_model()["m"], counts(15, 100, 0, 5, 9));
     }

@@ -11,7 +11,6 @@ mod job;
 mod machine;
 mod objective;
 mod procedure;
-mod quota;
 mod risk;
 mod run;
 mod usage;
@@ -28,12 +27,6 @@ pub use objective::{
     assess_key_result, decide as decide_objective,
 };
 pub use procedure::{Procedure, ProcedureEvent, ProcedureState};
-pub use quota::{
-    CostEstimates, GateDecision, HOLD_NOTHING_PASSES, HoldSpec, QuotaGate, QuotaObservation,
-    QuotaSample, QuotaState, QuotaStatus, QuotaWindow, RESUME_JITTER_MAX_SECS, RESUME_MARGIN,
-    Utilization, WindowThresholds, WorkPriority, backoff_minutes, ewma, run_deltas,
-    usage_limit_until,
-};
 pub use risk::RiskClass;
 pub use run::{Run, RunEvent, RunState};
 pub use usage::{CacheTtl, Usage};

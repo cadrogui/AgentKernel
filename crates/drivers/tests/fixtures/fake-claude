@@ -6,8 +6,7 @@
 #   FAKE_CLAUDE_SCENARIO  success | max_turns | usage_limit | corrupt | not_logged_in |
 #                         unpriced | hang | background | limit_hang | leaky_errors |
 #                         leaky_corrupt | leaky_stderr | leaky_ids | usage_limit_future |
-#                         budget_turns | api_529 | quota_warning | quota_warning_no_util |
-#                         quota_weekly | quota_allowed | usage_limit_no_reset |
+#                         budget_turns | api_529 |
 #                         tamper | huge_output | oom | egress | rtk_bash | inject (estos cuatro,
 #                         solo dentro del sandbox Docker)
 #   FAKE_CLAUDE_AUTH      subscription | oauth_token | api_key | none   (para `auth status`)
@@ -214,20 +213,6 @@ case "$scenario" in
         # Como usage_limit, con el reinicio de la ventana dentro de una hora (tests del worker:
         # la fecha fija del fixture ya pasó y la pausa se levantaría al instante).
         sed "s/1791306000/$(( $(date +%s) + 3600 ))/" "$here/stream/usage_limit.jsonl"
-        exit 1
-        ;;
-    quota_warning|quota_warning_no_util|quota_weekly|quota_allowed)
-        # Corrida exitosa con `rate_limit_event` (E4-S6): 5 h al 85% (con y sin `utilization`),
-        # semanal al 92% con 5 h al 10%, o 5 h en 10% → 12% (delta para la EWMA). Los reinicios
-        # se calculan desde ahora para que no caduquen (L-070).
-        now="$(date +%s)"
-        sed -e "s/RESET_5H/$(( now + 7200 ))/g" -e "s/RESET_7D/$(( now + 259200 ))/g" \
-            "$here/stream/$scenario.jsonl"
-        exit 0
-        ;;
-    usage_limit_no_reset)
-        # Rechazo sin `resetsAt` ni epoch en el texto: holds por backoff (E4-S6).
-        cat "$here/stream/usage_limit_no_reset.jsonl"
         exit 1
         ;;
     budget_turns)

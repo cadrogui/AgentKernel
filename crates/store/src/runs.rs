@@ -134,14 +134,10 @@ pub async fn count_started_since(
     since: DateTime<Utc>,
 ) -> Result<i64, StoreError> {
     Ok(
-        // Las corridas cortadas por la cuota no cuentan para el tope diario (E4-S6).
-        sqlx::query_scalar(
-            "SELECT count(*) FROM runs
-             WHERE started_at >= $1 AND driver_outcome IS DISTINCT FROM 'usage_limit'",
-        )
-        .bind(since)
-        .fetch_one(conn)
-        .await?,
+        sqlx::query_scalar("SELECT count(*) FROM runs WHERE started_at >= $1")
+            .bind(since)
+            .fetch_one(conn)
+            .await?,
     )
 }
 
@@ -494,8 +490,7 @@ pub async fn settle_progress(
     row.as_ref().map(decode).transpose()
 }
 
-/// Progreso y resultado de una corrida terminada, para el breaker (E5-S3). Las cortadas por la
-/// cuota (`driver_outcome = usage_limit`) no llegan acá: no son culpa del agente (ADR-0035).
+/// Progreso y resultado de una corrida terminada, para el breaker (E5-S3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunTrace {
     pub progressed: Option<bool>,
@@ -526,7 +521,6 @@ pub async fn recent_for_issue(
     let rows = sqlx::query(
         "SELECT progressed, outcome::text AS outcome FROM runs
          WHERE issue_id = $1 AND ended_at IS NOT NULL AND ($2::timestamptz IS NULL OR started_at > $2)
-           AND driver_outcome IS DISTINCT FROM 'usage_limit'
          ORDER BY started_at DESC, id DESC
          LIMIT $3",
     )
@@ -550,7 +544,6 @@ pub async fn recent_for_role(
     let rows = sqlx::query(
         "SELECT progressed, outcome::text AS outcome FROM runs
          WHERE tenant_id = $1 AND role = $2 AND ended_at IS NOT NULL
-           AND driver_outcome IS DISTINCT FROM 'usage_limit'
            AND ($3::timestamptz IS NULL OR started_at > $3)
          ORDER BY ended_at DESC, id DESC
          LIMIT $4",

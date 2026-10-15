@@ -41,7 +41,6 @@ serde_json = { workspace = true }
 sqlx = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["time", "process"] }
-toml = { workspace = true }
 tracing = { workspace = true }
 # Ids de los eventos internos del worker (borde del sistema, no el dominio).
 uuid = { workspace = true, features = ["v7"] }

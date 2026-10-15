@@ -29,9 +29,6 @@ pub enum JobEvent {
     Cancel,
     /// leased → queued con `attempts + 1`: lease vencido o falla de infraestructura.
     ExpireLease,
-    /// leased → queued sin consumir intento: la cuota de la suscripción cortó la corrida, no
-    /// el agente (E4-S6, ADR-0033 §1). Lo retiene el hold del rol, no el contador.
-    Defer,
     /// leased → failed: el lease venció con `attempts == max_attempts`. El issue pasa a
     /// `blocked` sin pasar por verificadores (no hay artefacto que verificar).
     ExhaustLease,
@@ -70,7 +67,7 @@ impl StateMachine for JobState {
                 Leased => Some(Cancelled),
                 Queued | Completed | Failed | Cancelled => None,
             },
-            JobEvent::ExpireLease | JobEvent::Defer => match self {
+            JobEvent::ExpireLease => match self {
                 Leased => Some(Queued),
                 Queued | Completed | Failed | Cancelled => None,
             },
@@ -96,7 +93,7 @@ impl JobEvent {
             // decide entre `queued` (falla recuperable) y `failed` (intentos agotados).
             Self::Complete | Self::Fail => Some(IssueEvent::RunFinished),
             Self::CompleteAwaitingApproval => Some(IssueEvent::RequestApproval),
-            Self::ExpireLease | Self::Defer => Some(IssueEvent::ReleaseLease),
+            Self::ExpireLease => Some(IssueEvent::ReleaseLease),
             Self::Cancel | Self::ExhaustLease => Some(IssueEvent::Block),
             Self::AbortBudget => Some(IssueEvent::Pause),
             Self::Supersede => None,
@@ -162,7 +159,6 @@ impl Job {
             | JobEvent::CompleteAwaitingApproval
             | JobEvent::Fail
             | JobEvent::Cancel
-            | JobEvent::Defer
             | JobEvent::ExhaustLease
             | JobEvent::AbortBudget
             | JobEvent::Supersede => {}
