@@ -117,7 +117,13 @@ pub struct RunUsage {
     pub reported_by_model: BTreeMap<String, TokenCounts>,
     /// `None` si el sandbox no informó RTK (modo host, corrida cortada o RTK ausente).
     pub rtk: Option<RtkGain>,
+    /// Lecturas que bloqueó la guarda de `Read` del sandbox (E3-S6, ADR-0046): `tool_result`
+    /// con error de un `Read` cuyo texto lleva [`READ_GUARD_MARKER`].
+    pub read_guard_blocks: u64,
 }
+
+/// Prefijo del motivo con que la guarda de `Read` deniega (`infra/sandbox/hook`).
+pub const READ_GUARD_MARKER: &str = "ak-read-guard:";
 
 impl RunUsage {
     pub fn turn_total(&self) -> TokenCounts {
@@ -159,6 +165,7 @@ impl RunUsage {
                 .map(|(m, c)| (env.redact(&m), c))
                 .collect(),
             rtk: self.rtk,
+            read_guard_blocks: self.read_guard_blocks,
         }
     }
 
@@ -315,6 +322,7 @@ mod tests {
             reported_main_loop: None,
             reported_by_model: by_model,
             rtk: None,
+            read_guard_blocks: 0,
         };
         assert_eq!(usage.billable_by_model()["m"], counts(15, 100, 0, 5, 9));
     }

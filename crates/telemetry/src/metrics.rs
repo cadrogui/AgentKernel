@@ -25,6 +25,8 @@ pub struct Metrics {
     pub cache_hit_ratio: GaugeVec,
     pub weighted_tokens_per_delivered_issue: Gauge,
     pub rtk_bytes_saved_total: IntCounter,
+    /// Lecturas que bloqueó la guarda de `Read` del sandbox, por rol (E3-S6, ADR-0034 §5).
+    pub read_guard_blocks_total: IntCounterVec,
     pub approvals_pending_age_seconds: Gauge,
     pub crystallization_rate: Gauge,
     pub breaker_trips_total: IntCounter,
@@ -70,6 +72,13 @@ impl Metrics {
             rtk_bytes_saved_total: IntCounter::new(
                 "rtk_bytes_saved_total",
                 "Bytes de salida de herramientas recortados por RTK.",
+            )?,
+            read_guard_blocks_total: IntCounterVec::new(
+                Opts::new(
+                    "read_guard_blocks_total",
+                    "Lecturas sin offset/limit bloqueadas por superar max_read_lines del rol.",
+                ),
+                &["role"],
             )?,
             approvals_pending_age_seconds: Gauge::new(
                 "approvals_pending_age_seconds",
@@ -117,6 +126,9 @@ impl Metrics {
         metrics.cache_hit_ratio.with_label_values(&[NO_ROLE]);
         metrics.jobs_queued.with_label_values(&[NO_ROLE]);
         metrics.jobs_leased.with_label_values(&[NO_ROLE]);
+        metrics
+            .read_guard_blocks_total
+            .with_label_values(&[NO_ROLE]);
         Ok(metrics)
     }
 
@@ -127,6 +139,7 @@ impl Metrics {
         r.register(Box::new(self.cache_hit_ratio.clone()))?;
         r.register(Box::new(self.weighted_tokens_per_delivered_issue.clone()))?;
         r.register(Box::new(self.rtk_bytes_saved_total.clone()))?;
+        r.register(Box::new(self.read_guard_blocks_total.clone()))?;
         r.register(Box::new(self.approvals_pending_age_seconds.clone()))?;
         r.register(Box::new(self.crystallization_rate.clone()))?;
         r.register(Box::new(self.breaker_trips_total.clone()))?;

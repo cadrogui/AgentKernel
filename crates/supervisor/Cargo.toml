@@ -18,3 +18,9 @@ thiserror = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 uuid = { workspace = true }
+
+# Hooks del sandbox (E3-S6, ADR-0046). Solo std: la imagen lo compila con el rustc de Debian.
+[[bin]]
+name = "ak-sandbox-hook"
+path = "../../infra/sandbox/hook/ak-sandbox-hook.rs"
+test = true

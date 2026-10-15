@@ -7,8 +7,8 @@
 #                         unpriced | hang | background | limit_hang | leaky_errors |
 #                         leaky_corrupt | leaky_stderr | leaky_ids | usage_limit_future |
 #                         budget_turns | api_529 |
-#                         tamper | huge_output | oom | egress | rtk_bash | inject (estos cuatro,
-#                         solo dentro del sandbox Docker)
+#                         tamper | huge_output | oom | egress | rtk_bash | inject |
+#                         read_guard (estos, solo dentro del sandbox Docker)
 #   FAKE_CLAUDE_AUTH      subscription | oauth_token | api_key | none   (para `auth status`)
 #   FAKE_CLAUDE_RECORD    directorio donde dejar argv, claves del entorno, stdin, cwd, HOME y
 #                         el pid del nieto en segundo plano
@@ -160,6 +160,39 @@ case "$scenario" in
         [ -n "$record" ] && printf '%s\n' "$ran" > "$record/bash_ran"
         printf '{"type":"assistant","message":{"id":"msg_bash","model":"claude-sonnet-5-5","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"%s"}}],"usage":{"input_tokens":3,"output_tokens":5}},"parent_tool_use_id":null,"session_id":"s"}\n' "$(printf '%s' "$cmd" | esc)"
         printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"%s"}]},"ak_fake_ran":"%s","ak_fake_output_bytes":%s,"session_id":"s"}\n' "$(printf '%s' "$output" | esc)" "$(printf '%s' "$ran" | esc)" "$(printf '%s' "$output" | wc -c | tr -d ' ')"
+        cat "$here/stream/success.jsonl"
+        exit 0
+        ;;
+    read_guard)
+        # E3-S6: emula el ciclo PreToolUse de dos `Read` de un archivo de 2.000 líneas con el
+        # hook de `Read` de los settings explícitos, con el entorno vacío (sin PATH ni HOME):
+        # r1 sin offset/limit (la guarda lo deniega) y r2 con offset y limit (pasa). Emite
+        # tool_use y tool_result como stream-json y deja cada decisión en "$record/read_guard".
+        settings=""
+        prev=""
+        for a in "$@"; do
+            if [ "$prev" = "--settings" ]; then settings="$a"; fi
+            prev="$a"
+        done
+        hook="$(grep -o '"command": *"[^"]*read-guard[^"]*"' "$settings" | sed 's/.*"command": *"\([^"]*\)"/\1/' | head -n1)"
+        file="$PWD/grande.txt"
+        seq 2000 > "$file"
+        n=0
+        for extra in '' ',"offset":1,"limit":400'; do
+            n=$((n + 1))
+            event="$(printf '{"session_id":"s","hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"%s"%s},"cwd":"%s"}' "$file" "$extra" "$PWD")"
+            decision="$(printf '%s' "$event" | env -i /bin/sh -c "$hook" 2>/dev/null || true)"
+            if printf '%s' "$decision" | grep -q '"permissionDecision":"deny"'; then
+                reason="$(printf '%s' "$decision" | sed -n 's/.*"permissionDecisionReason":"\(.*\)"}}$/\1/p')"
+                result="$(printf '{"type":"tool_result","tool_use_id":"r%s","is_error":true,"content":"%s"}' "$n" "$reason")"
+                [ -n "$record" ] && echo "r$n deny" >> "$record/read_guard"
+            else
+                result="$(printf '{"type":"tool_result","tool_use_id":"r%s","content":"1\\t1"}' "$n")"
+                [ -n "$record" ] && echo "r$n allow" >> "$record/read_guard"
+            fi
+            printf '{"type":"assistant","message":{"id":"msg_read%s","model":"claude-sonnet-5-5","content":[{"type":"tool_use","id":"r%s","name":"Read","input":{"file_path":"%s"%s}}],"usage":{"input_tokens":3,"output_tokens":5}},"parent_tool_use_id":null,"session_id":"s"}\n' "$n" "$n" "$file" "$extra"
+            printf '{"type":"user","message":{"role":"user","content":[%s]},"session_id":"s"}\n' "$result"
+        done
         cat "$here/stream/success.jsonl"
         exit 0
         ;;

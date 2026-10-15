@@ -43,7 +43,8 @@ echo "== build A y build B (sin cache)"
 
 fingerprint() {
   docker run --rm --network none "$1" bash -euo pipefail -c '
-    sha256sum /usr/local/bin/claude /usr/local/bin/rtk /usr/local/bin/gh /usr/local/bin/terraform "$(command -v git)"
+    sha256sum /usr/local/bin/claude /usr/local/bin/rtk /usr/local/bin/gh /usr/local/bin/terraform /usr/local/bin/ak-sandbox-hook "$(command -v git)"
+    ak-sandbox-hook version
     claude --version
     rtk --version
     gh --version | head -n 1

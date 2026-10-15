@@ -44,7 +44,7 @@ use ak_store::pauses::{self, NewRolePause, RolePauseReason};
 use ak_store::runs::{RecoveryCandidate, SandboxRef};
 use ak_store::{PgPool, StoreError, bus, events, issue_events, issues, jobs, runs, traces};
 use ak_supervisor::{
-    CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerLauncher, Removal, rtk,
+    CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerLauncher, Removal, read_guard, rtk,
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use uuid::Uuid;
@@ -1045,6 +1045,13 @@ impl Worker {
                 tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo guardar el resultado del driver");
             }
         }
+        if result.usage.read_guard_blocks > 0 {
+            self.scheduler
+                .metrics()
+                .read_guard_blocks_total
+                .with_label_values(&[lease.role.as_str()])
+                .inc_by(result.usage.read_guard_blocks);
+        }
         let (ledger_entries, ledger_pending, spooled) = match ledger {
             LedgerStatus::Recorded { entries } => {
                 // Acotado por `bytes_saved` (≤ 1 TiB por corrida) y sin desbordar el contador.
@@ -1392,6 +1399,7 @@ impl Worker {
         // Settings explícitos (la CLI corre con `--setting-sources=`): en docker, el hook de
         // RTK (E3-S3, ADR-0029) desde `input/`, que el contenedor ve de solo lectura en /ak.
         // En host no hay RTK garantizado: sin hooks (lo avisa el arranque). El PEP, después.
+        // Docker suma la guarda de `Read` del rol (E3-S6).
         let settings = paths.input.join("settings.json");
         let settings_text = match &self.config.sandbox {
             SandboxMode::Host => "{}\n".to_owned(),
@@ -1403,7 +1411,14 @@ impl Worker {
                     std::os::unix::fs::PermissionsExt::from_mode(0o644),
                 )
                 .map_err(|e| io(&hook, e))?;
-                rtk::settings_json(&format!("{CONTAINER_INPUT}/{}", rtk::HOOK_FILE))
+                let base = rtk::settings_json(&format!("{CONTAINER_INPUT}/{}", rtk::HOOK_FILE));
+                // Guarda de lecturas grandes (E3-S6, ADR-0046): el ejecutable viene en la imagen.
+                read_guard::add_to_settings(&base, role.max_read_lines).map_err(|message| {
+                    WorkerError::Workspace {
+                        path: settings.display().to_string(),
+                        message,
+                    }
+                })?
             }
         };
         std::fs::write(&settings, settings_text).map_err(|e| io(&settings, e))?;

@@ -293,7 +293,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado `terraform plan` con `destroy`, cuando pasa por el filtro propio, entonces conserva las líneas de `destroy`/`replace` y las últimas 15 líneas.
 - Fuera de alcance: contribuir filtros upstream.
 
-### E3-S6 · Guardas del sandbox: lecturas grandes y aislamiento de red
+### E3-S6 · Guardas del sandbox: lecturas grandes y aislamiento de red (hecha 2026-10-15, ADR-0046)
 - Fase 1 / Sprint 2b · 3 puntos · Depende de: E3-S1, E3-S3, E6-S2 · ADR-0034
 - Rust, `crates/supervisor`, ejecutable de hooks del sandbox (el mismo del PEP)
 - Patrón: Guard (PreToolUse)
