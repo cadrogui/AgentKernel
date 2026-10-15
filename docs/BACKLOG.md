@@ -331,7 +331,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 
 ### E4 · Driver A: Claude Code headless
 
-### E3-S6 · Seccomp del sandbox
+### E3-S7 · Seccomp del sandbox (hecha 2026-10-10)
 - Fase 1 / Sprint 3 · 3 puntos · Depende de: E3-S1, E3-S3
 - Docker, `infra/sandbox/`
 - Patrón: Defense in depth
