@@ -223,6 +223,9 @@ pub enum Checkout {
 /// mismo en todos los procesos).
 const CHECKOUT_CAP_LOCK: i64 = 0x616b_5f63_6170_0001;
 
+/// Serializa `publish_cache_policies` entre workers que arrancan a la vez (DELETE + INSERT).
+const CACHE_POLICY_LOCK: i64 = 0x616b_5f63_6163_0001;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Heartbeat {
     Extended {
@@ -301,9 +304,25 @@ impl Scheduler {
 
     /// Reemplaza en la base las políticas de TTL por las de la configuración (E2-S6). El
     /// checkout las lee en SQL (`job_dispatchable`); todos los workers deberían publicar las
-    /// mismas.
+    /// mismas. Sin políticas configuradas no publica nada (no borra las de otros workers). Si
+    /// difieren de las vigentes, avisa. Las publicaciones se serializan con un advisory lock.
     pub async fn publish_cache_policies(&self) -> Result<(), SchedulerError> {
+        if self.config.cache_by_role.is_empty() {
+            return Ok(());
+        }
         let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(CACHE_POLICY_LOCK)
+            .execute(&mut *tx)
+            .await?;
+        let current = cache::policies(&mut tx).await?;
+        if !current.is_empty() && current != self.config.cache_by_role {
+            tracing::warn!(
+                ?current,
+                configured = ?self.config.cache_by_role,
+                "políticas de TTL distintas de las vigentes: se reemplazan"
+            );
+        }
         cache::replace_policies(
             &mut tx,
             self.config

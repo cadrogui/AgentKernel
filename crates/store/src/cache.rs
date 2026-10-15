@@ -3,6 +3,7 @@
 //! (`job_batch_released`, dentro de `job_dispatchable`); acá solo se publica la política y se
 //! consulta.
 
+use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -73,6 +74,38 @@ pub struct RoleCachePolicy {
     pub batch_window: Duration,
     /// 1..=1000.
     pub batch_min: u32,
+}
+
+/// Políticas vigentes en la base, por rol.
+pub async fn policies(
+    conn: &mut PgConnection,
+) -> Result<BTreeMap<String, RoleCachePolicy>, StoreError> {
+    let rows = sqlx::query(
+        "SELECT role, ttl_policy, batch_window_secs, batch_min FROM role_cache_policies",
+    )
+    .fetch_all(conn)
+    .await?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let ttl: String = row.try_get("ttl_policy")?;
+        let window: i32 = row.try_get("batch_window_secs")?;
+        let min: i32 = row.try_get("batch_min")?;
+        let corrupt = |column: &'static str, value: i32| StoreError::Corrupt {
+            column,
+            value: value.to_string(),
+        };
+        out.insert(
+            row.try_get("role")?,
+            RoleCachePolicy {
+                ttl_policy: ttl.parse()?,
+                batch_window: Duration::from_secs(
+                    u64::try_from(window).map_err(|_| corrupt("batch_window_secs", window))?,
+                ),
+                batch_min: u32::try_from(min).map_err(|_| corrupt("batch_min", min))?,
+            },
+        );
+    }
+    Ok(out)
 }
 
 /// Reemplaza todas las políticas por `policies` (rol → política). Un rol que no está deja de

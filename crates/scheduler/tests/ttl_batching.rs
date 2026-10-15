@@ -258,7 +258,8 @@ async fn cold_role_holds_until_the_window_or_the_minimum(pool: PgPool) {
     assert!(scheduler.schedule_actionable().await.unwrap().is_empty());
     assert!(take(&scheduler, "dev").await.is_none());
     assert_eq!(count(&app, "runs").await, 3);
-    clock.advance(MINUTE + Duration::from_secs(1));
+    // Margen: el reloj arrancó antes de que la base fijara `created_at` (L-280).
+    clock.advance(2 * MINUTE);
     assert!(scheduler.batch_released(job).await.unwrap());
     assert_eq!(take(&scheduler, "dev").await.unwrap().issue_id, lonely);
     assert_eq!(count(&app, "jobs").await, 4);
@@ -314,4 +315,34 @@ async fn app_cannot_write_wake_stats(pool: PgPool) {
         let code = err.as_database_error().and_then(|e| e.code());
         assert_eq!(code.as_deref(), Some("42501"), "{sql}");
     }
+}
+
+/// QA D1/D2: dos workers que publican a la vez no chocan, y uno sin políticas no borra las
+/// vigentes.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn concurrent_publications_do_not_collide(pool: PgPool) {
+    let app = app_pool(&pool, 8).await;
+    let configured = |window: u64| {
+        let mut cfg: SchedulerConfig = config(TTL, GRACE, 3);
+        for role in ["dev", "ops", "sre"] {
+            cfg.cache_by_role.insert(
+                role.to_owned(),
+                policy(TtlPolicy::Auto, Duration::from_secs(window), 3),
+            );
+        }
+        common::scheduler(app.clone(), cfg)
+    };
+    for _ in 0..10 {
+        let (a, b) = (configured(600), configured(900));
+        let (ra, rb) = tokio::join!(a.publish_cache_policies(), b.publish_cache_policies());
+        ra.unwrap();
+        rb.unwrap();
+    }
+    assert_eq!(count(&app, "role_cache_policies").await, 3);
+
+    common::scheduler(app.clone(), config(TTL, GRACE, 3))
+        .publish_cache_policies()
+        .await
+        .unwrap();
+    assert_eq!(count(&app, "role_cache_policies").await, 3);
 }

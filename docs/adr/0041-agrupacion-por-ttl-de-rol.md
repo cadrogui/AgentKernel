@@ -21,6 +21,10 @@ Un job retenido sigue `queued`, sin corrida: no es un wake. Su issue no es accio
 - Criterios en `crates/scheduler/tests/ttl_batching.rs`, como la app y con reloj manual.
 - Política y EWMA son por rol, para todos los tenants (el prefijo L0 es idéntico por rol).
 - Todos los workers deberían publicar la misma política: el último que arranca la reemplaza (como los bulkheads).
+
+## Correcciones de QA (2026-10-15)
+- **D1.** `publish_cache_policies` toma `pg_advisory_xact_lock` antes del DELETE + INSERT: dos workers que arrancan a la vez ya no chocan con `duplicate key` (test `concurrent_publications_do_not_collide`).
+- **D2.** Un worker sin `AK_ROLE_TTL_POLICY` no publica: no borra las políticas de los demás. Si la configurada difiere de la vigente, el worker avisa (`warn`) y la reemplaza.
 - La ráfaga arranca en paralelo hasta el tope del rol: varias corridas pueden escribir el prefijo a la vez antes de que exista. Serializar la primera queda pendiente si se mide.
 - El TTL del cache no se transmite al arnés CLI (ADR-0005: ahí solo ayuda la agrupación).
 - Orden de locks: el trigger toma la fila de `role_wake_stats` después de la de `runs`.
