@@ -862,3 +862,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: toda consulta a `pg_locks` (o a otras vistas globales como `pg_stat_activity`) en un test filtra por `database = (SELECT oid FROM pg_database WHERE datname = current_database())`.
 - Trigger: un test que mira `pg_locks` o `pg_stat_activity`.
 - Aplicaciones: 1
+
+### L-260 · Repetí comandos con la ruta del worktree en una variable y la guarda los rechazó · 2026-10-15 · estado: ACTIVA
+- Síntoma: cuatro comandos de solo lectura (`W=...; grep "$W/..."`, `sed $F`, `source env.sh`) rechazados por la guarda del worktree; turnos y tokens perdidos.
+- Causa raíz: no apliqué la convención ya promovida ("nada de variables con la ruta"); además `source` de un script del scratchpad tampoco pasa, y en zsh un `echo ====` falla como expansión `=cmd`.
+- Regla: el cwd ya es el worktree; usar rutas relativas o la literal, sin variables ni `source`. Las variables de entorno de Postgres van en línea delante del comando (`AK_PG_PORT=... just test`).
+- Trigger: el primer comando de shell de un agente en worktree, o la tentación de "acortar" la ruta con una variable.
+- Aplicaciones: 1
+
+### L-261 · El brief atribuía a la tabla de precios un dato que no tenía · 2026-10-15 · estado: ACTIVA
+- Síntoma: el pedido decía que según `policies/prices.toml` Haiku 4.5 se retira el 2026-10-15; la tabla no tiene fechas de retiro (el dato está en la página oficial de deprecaciones).
+- Causa raíz: el dato venía de memoria (H2 de ADR-0036), no del archivo.
+- Regla: antes de diseñar sobre un dato del brief, verificarlo en el archivo citado; si no está, seguir al ADR (acá, la fuente oficial) y decirlo en el reporte en vez de inventar el campo.
+- Trigger: un brief que cita "según X" para un dato que guía el diseño.
+- Aplicaciones: 1

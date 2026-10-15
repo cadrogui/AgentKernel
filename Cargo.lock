@@ -291,17 +291,23 @@ name = "ak-server"
 version = "0.0.0"
 dependencies = [
  "ak-api",
+ "ak-domain",
  "ak-hooks",
  "ak-ingress",
+ "ak-ledger",
  "ak-policy",
  "ak-rules",
  "ak-store",
  "ak-telemetry",
  "axum",
+ "chrono",
+ "reqwest",
+ "serde_json",
  "sqlx",
  "tokio",
  "tower",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
