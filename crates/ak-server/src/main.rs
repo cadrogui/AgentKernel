@@ -27,6 +27,11 @@ const BUS_BATCH: i32 = 500;
 const RELAY_INTERVAL: Duration = Duration::from_millis(500);
 const ROUTER_CATCH_UP: Duration = Duration::from_secs(30);
 const HOOKS_CATCH_UP: Duration = Duration::from_secs(30);
+/// Señales de vida (E7-S5): `AK_RUN_STALL_SECS` (600), `AK_WORKER_STALE_SECS` (120) y la pasada
+/// cada `AK_LIVENESS_INTERVAL_SECS` (15).
+const DEFAULT_RUN_STALL: Duration = Duration::from_secs(600);
+const DEFAULT_WORKER_STALE: Duration = Duration::from_secs(120);
+const DEFAULT_LIVENESS_INTERVAL: Duration = Duration::from_secs(15);
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -121,9 +126,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let hooks = HooksConfig::from_env()?;
     tracing::info!(config = %hooks.summary(), "hooks salientes configurados");
     let reconcile = reconcile_config_from_env()?;
+    let liveness = liveness_config_from_env()?;
     let metrics = ak_telemetry::Metrics::new()?;
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    let bus_tasks = spawn_bus(&pool, routing, hooks, reconcile, &metrics, &stopped);
+    let mut bus_tasks = spawn_bus(&pool, routing, hooks, reconcile, &metrics, &stopped);
+    bus_tasks.push(spawn_liveness(&pool, liveness, &metrics, &stopped));
 
     let addr = std::env::var("AK_HTTP_ADDR").unwrap_or_else(|_| DEFAULT_HTTP_ADDR.to_string());
     let listener = tokio::net::TcpListener::bind(&addr)
@@ -164,6 +171,83 @@ fn policies_git_sha(dir: &std::path::Path) -> String {
         .map(|sha| sha.trim().to_owned())
         .filter(|sha| !sha.is_empty())
         .unwrap_or_else(|| "unknown".to_owned())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LivenessConfig {
+    interval: Duration,
+    stall: Duration,
+    stale: Duration,
+}
+
+fn positive_secs(name: &str, default: Duration) -> Result<Duration, Box<dyn Error>> {
+    match std::env::var(name) {
+        Ok(value) if !value.trim().is_empty() => value
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .map(Duration::from_secs)
+            .ok_or_else(|| format!("valor inválido en {name}: {value:?}").into()),
+        _ => Ok(default),
+    }
+}
+
+fn liveness_config_from_env() -> Result<LivenessConfig, Box<dyn Error>> {
+    Ok(LivenessConfig {
+        interval: positive_secs("AK_LIVENESS_INTERVAL_SECS", DEFAULT_LIVENESS_INTERVAL)?,
+        stall: positive_secs("AK_RUN_STALL_SECS", DEFAULT_RUN_STALL)?,
+        stale: positive_secs("AK_WORKER_STALE_SECS", DEFAULT_WORKER_STALE)?,
+    })
+}
+
+/// Loop de señales de vida del plano de control (E7-S5, ADR-0033 §2, ADR-0034 §2): corridas sin
+/// actividad (`run.stalled`) y ausencia de workers (`worker.missing` / `worker.back`). Todo SQL;
+/// no despierta agentes. La próxima pasada se calcula desde ahora: nunca repite las perdidas
+/// mientras el proceso estuvo caído (ADR-0034 §3).
+fn spawn_liveness(
+    pool: &PgPool,
+    config: LivenessConfig,
+    metrics: &ak_telemetry::Metrics,
+    stopped: &tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<Result<(), StoreError>> {
+    let scheduler = ak_scheduler::Scheduler::new(
+        pool.clone(),
+        ak_scheduler::SchedulerConfig::new(ak_scheduler::LeaseConfig {
+            ttl: Duration::from_secs(300),
+            grace: Duration::from_secs(30),
+        }),
+        metrics.clone(),
+    );
+    let mut rx = stopped.clone();
+    tokio::spawn(async move {
+        loop {
+            match scheduler.detect_stalled(config.stall).await {
+                Ok(stalled) if !stalled.is_empty() => {
+                    tracing::warn!(runs = stalled.len(), "corridas sin actividad: run.stalled");
+                }
+                Ok(_) => {}
+                Err(err) => tracing::error!(error = %err, "detección de corridas trabadas fallida"),
+            }
+            match scheduler.check_workers(config.stale).await {
+                Ok(report) if !report.missing.is_empty() => {
+                    tracing::warn!(
+                        tenants = report.missing.len(),
+                        "trabajo en cola sin workers: worker.missing"
+                    );
+                }
+                Ok(report) if !report.back.is_empty() => {
+                    tracing::info!(tenants = report.back.len(), "volvió un worker: worker.back");
+                }
+                Ok(_) => {}
+                Err(err) => tracing::error!(error = %err, "latido de workers fallido"),
+            }
+            tokio::select! {
+                _ = rx.wait_for(|stop| *stop) => return Ok(()),
+                () = tokio::time::sleep(config.interval) => {}
+            }
+        }
+    })
 }
 
 /// `AK_RECONCILE_INTERVAL_SECS` (300), `AK_RECONCILE_SAMPLE` (200) y

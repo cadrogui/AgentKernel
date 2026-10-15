@@ -6,7 +6,7 @@
 #   FAKE_CLAUDE_SCENARIO  success | max_turns | usage_limit | corrupt | not_logged_in |
 #                         unpriced | hang | background | limit_hang | leaky_errors |
 #                         leaky_corrupt | leaky_stderr | leaky_ids | usage_limit_future |
-#                         budget_turns | api_529 |
+#                         budget_turns | api_529 | ask_human |
 #                         tamper | huge_output | oom | egress | rtk_bash | inject (estos cuatro,
 #                         solo dentro del sandbox Docker)
 #   FAKE_CLAUDE_AUTH      subscription | oauth_token | api_key | none   (para `auth status`)
@@ -71,6 +71,11 @@ case "$scenario" in
         ;;
     unpriced)
         cat "$here/stream/unpriced.jsonl"
+        exit 0
+        ;;
+    ask_human)
+        # Termina bien pidiendo criterio humano (AK-NEEDS-HUMAN, E7-S5).
+        cat "$here/stream/ask_human.jsonl"
         exit 0
         ;;
     hang)

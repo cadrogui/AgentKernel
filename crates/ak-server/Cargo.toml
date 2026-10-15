@@ -14,6 +14,7 @@ ak-hooks = { workspace = true }
 ak-ingress = { workspace = true }
 ak-policy = { workspace = true }
 ak-rules = { workspace = true }
+ak-scheduler = { workspace = true }
 ak-store = { workspace = true }
 ak-telemetry = { workspace = true }
 axum = { workspace = true }

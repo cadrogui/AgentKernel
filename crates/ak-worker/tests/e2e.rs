@@ -792,7 +792,7 @@ async fn worker_routes_events_from_the_log(pool: PgPool) {
     );
     let decisions: Vec<String> = sqlx::query_scalar(
         "SELECT outcome->>'decision' FROM event_consumptions c JOIN events e ON e.id = c.event_id
-         WHERE c.consumer = 'router' ORDER BY e.seq",
+         WHERE c.consumer = 'router' AND e.kind NOT LIKE 'agent.%' ORDER BY e.seq",
     )
     .fetch_all(&pool)
     .await

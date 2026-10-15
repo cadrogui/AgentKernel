@@ -6,7 +6,9 @@ use std::time::Duration;
 use ak_telemetry::Secret;
 use serde_json::{Value, json};
 
-use crate::notify::Message;
+use ak_notify::Message;
+
+use crate::notify::{blocks, headline};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SlackError {
@@ -125,8 +127,8 @@ impl SlackWeb {
     ) -> Result<Posted, SlackError> {
         let mut body = json!({
             "channel": channel,
-            "text": message.fallback(),
-            "blocks": message.blocks(),
+            "text": headline(message),
+            "blocks": blocks(message),
             "parse": "none",
             "link_names": false,
             "unfurl_links": false,
@@ -163,6 +165,26 @@ impl SlackWeb {
     }
 
     /// `chat.postEphemeral`: un mensaje que solo ve ese usuario.
+    /// Reemplaza un mensaje ya publicado (checkpoints sobre el mensaje de estado, ADR-0033).
+    pub async fn update_message(
+        &self,
+        channel: &str,
+        ts: &str,
+        message: &Message,
+    ) -> Result<(), SlackError> {
+        let body = json!({
+            "channel": channel,
+            "ts": ts,
+            "text": headline(message),
+            "blocks": blocks(message),
+            "parse": "none",
+            "link_names": false,
+        });
+        self.call("chat.update", &self.bot_token, &body)
+            .await
+            .map(|_| ())
+    }
+
     pub async fn post_ephemeral(
         &self,
         channel: &str,

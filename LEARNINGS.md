@@ -862,3 +862,24 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: toda consulta a `pg_locks` (o a otras vistas globales como `pg_stat_activity`) en un test filtra por `database = (SELECT oid FROM pg_database WHERE datname = current_database())`.
 - Trigger: un test que mira `pg_locks` o `pg_stat_activity`.
 - Aplicaciones: 1
+
+### L-310 · Una columna nueva de `issues` que escribe la app necesita su GRANT por columna · 2026-10-15 · estado: ACTIVA
+- Síntoma: tras sumar `issues.needs_human_question`, medio workspace falló con 42501 `permission denied for table issues`, también en tests que no tocaban la columna.
+- Causa raíz: la app tiene UPDATE por columna sobre `issues` (20261006220000 revoca el de tabla). El `UPDATE` de `issues::set_state` nombraba la columna nueva en un `CASE` que casi siempre la deja igual, y Postgres exige el privilegio de toda columna asignada.
+- Regla: al agregar una columna a `issues` (o a otra tabla con UPDATE por columna) que un `UPDATE` de la app nombra, se suma `GRANT UPDATE (<columna>)` en la misma migración y una guarda que acote cuándo cambia. Si solo la escribe una función SECURITY DEFINER, no hay GRANT y el test de privilegios espera 42501.
+- Trigger: `ALTER TABLE issues ADD COLUMN` o un `SET` nuevo en un `UPDATE issues` de `ak-store`.
+- Aplicaciones: 1 (E7-S5)
+
+### L-311 · Un evento que tiene que nacer con la transición se emite desde un trigger diferido · 2026-10-15 · estado: ACTIVA
+- Síntoma: `agent.state_changed` tenía que existir si y solo si cambiaba el estado visible, y las transiciones de `issues` están repartidas en `jobs::transition`, `issues::apply`, funciones SECURITY DEFINER de reapertura y reset, y el reaper.
+- Causa raíz: emitir desde Rust exigía tocar cada camino (y olvidar uno rompía la garantía). Un trigger AFTER común toma el lock del contador del log en mitad de la transacción y rompe el orden de locks (el contador va último, ADR-0014).
+- Regla: un evento derivado de una transición de estado se emite con `CREATE CONSTRAINT TRIGGER ... DEFERRABLE INITIALLY DEFERRED` (corre al commit, después de todo lo demás) llamando a `append_event_core`, y su kind se reserva en `append_event` para que la app no lo fabrique. La lógica de derivación tiene un espejo en el dominio y un test que compara las dos en todas las combinaciones.
+- Trigger: "un evento por cada cambio de X, en la misma transacción".
+- Aplicaciones: 1 (E7-S5: `issues_agent_state`, `agent_visible_state`)
+
+### L-312 · El daemon de Docker puede caerse en mitad de la corrida de tests · 2026-10-15 · estado: ACTIVA
+- Síntoma: con varios agentes en paralelo, `docker ps` empezó a responder 500 y el Postgres propio dejó de escuchar. Los `#[sqlx::test]` fallaron con `PoolTimedOut`, que parece un error del código.
+- Causa raíz: Docker Desktop compartido por todos los worktrees. Si el daemon se cae, se lleva todos los Postgres de prueba.
+- Regla: ante `PoolTimedOut` en la preparación de `#[sqlx::test]`, primero `nc -z 127.0.0.1 <puerto>` y `docker ps`; si el daemon no responde, no se toca el código. Se espera con un script de reintentos y, si no vuelve, se informa como bloqueo de entorno, sin reiniciar Docker por cuenta propia (afecta a otros agentes).
+- Trigger: `failed to connect to setup test database: PoolTimedOut` o `docker ps` con 500.
+- Aplicaciones: 1 (E7-S5)

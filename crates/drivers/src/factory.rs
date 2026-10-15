@@ -107,7 +107,19 @@ struct RoleFile {
     /// `[context]` (charter y presupuestos por capa): lo lee y valida `ak-context` (E10-S1).
     #[serde(default, rename = "context")]
     _context: Option<toml::Table>,
+    /// `[agent]`: opciones del comportamiento del agente (E7-S5).
+    #[serde(default)]
+    agent: RoleAgent,
     profiles: Vec<ProfileEntry>,
+}
+
+/// `[agent]` de un rol. `allow_needs_human` (ADR-0034 §4, apagado por defecto hasta que H12 lo
+/// ratifique): la corrida puede terminar con `AK-NEEDS-HUMAN: <pregunta>` y bloquear el issue.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleAgent {
+    #[serde(default)]
+    pub allow_needs_human: bool,
 }
 
 /// `[breaker]` de un rol (E5-S3, ADR-0022). Cada campo que falta usa el valor por defecto
@@ -149,6 +161,7 @@ pub struct Role {
     pub breaker: RoleBreaker,
     /// Perfil declarado para reintentar en otro wake (ADR-0030). Siempre es uno de `profiles`.
     pub fallback_profile: Option<String>,
+    pub agent: RoleAgent,
     pub profiles: Vec<Profile>,
 }
 
@@ -293,6 +306,7 @@ impl ProfileFactory {
             verify_command,
             breaker: file.breaker.unwrap_or_default(),
             fallback_profile: file.fallback_profile,
+            agent: file.agent,
             profiles,
         })
     }

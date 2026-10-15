@@ -76,6 +76,10 @@ pub struct RunRecord {
     pub started_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
     pub outcome: Option<RunOutcome>,
+    /// Última actividad vista en el stream (E7-S5); `None` hasta la primera.
+    pub last_activity_at: Option<DateTime<Utc>>,
+    /// Nombre de la última herramienta pedida, nunca su entrada.
+    pub current_tool: Option<String>,
 }
 
 /// Cómo terminó una corrida: resultado, momento y estado del issue al cerrarla.
@@ -639,7 +643,7 @@ async fn lock_state(conn: &mut PgConnection, id: RunId) -> Result<RunState, Stor
 pub(crate) const COLUMNS: &str =
     "id, tenant_id, job_id, issue_id, role, worker_id, state::text AS state,
     issue_state_at_start::text AS issue_state_at_start, progressed, started_at, ended_at,
-    outcome::text AS outcome";
+    outcome::text AS outcome, last_activity_at, current_tool";
 
 pub(crate) fn decode(row: &sqlx::postgres::PgRow) -> Result<RunRecord, StoreError> {
     let state: String = row.try_get("state")?;
@@ -658,5 +662,84 @@ pub(crate) fn decode(row: &sqlx::postgres::PgRow) -> Result<RunRecord, StoreErro
         started_at: row.try_get("started_at")?,
         ended_at: row.try_get("ended_at")?,
         outcome: outcome.as_deref().map(RunOutcome::parse).transpose()?,
+        last_activity_at: row.try_get("last_activity_at")?,
+        current_tool: row.try_get("current_tool")?,
     })
+}
+
+/// Nombre de herramienta que se puede guardar (`runs.current_tool`, CHECK de la base): letras,
+/// dígitos y `_.:-`, hasta 128. Lo demás no se guarda.
+pub fn is_tool_name(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+}
+
+/// Señal de vida de una corrida abierta (E7-S5): la hora la pone la base. `tool` solo cambia
+/// si viene un nombre válido. Devuelve si la corrida seguía abierta.
+pub async fn record_activity(
+    conn: &mut PgConnection,
+    id: RunId,
+    tool: Option<&str>,
+) -> Result<bool, StoreError> {
+    let tool = tool.filter(|t| is_tool_name(t));
+    let updated = sqlx::query(
+        "UPDATE runs SET last_activity_at = now(), current_tool = COALESCE($2, current_tool)
+         WHERE id = $1 AND ended_at IS NULL",
+    )
+    .bind(id.as_uuid())
+    .bind(tool)
+    .execute(conn)
+    .await?
+    .rows_affected();
+    Ok(updated == 1)
+}
+
+/// Corrida abierta sin actividad desde antes del corte: se marca una sola vez.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StalledRun {
+    pub id: RunId,
+    pub tenant_id: TenantId,
+    pub issue_id: IssueId,
+    pub role: String,
+    pub last_activity_at: DateTime<Utc>,
+    pub current_tool: Option<String>,
+}
+
+/// Marca `stalled_at` en las corridas abiertas cuya última actividad (o su arranque) es
+/// anterior a `cutoff`. Cada corrida se marca una vez (`stalled_at IS NULL` + guarda).
+pub async fn mark_stalled(
+    conn: &mut PgConnection,
+    cutoff: DateTime<Utc>,
+    limit: i64,
+) -> Result<Vec<StalledRun>, StoreError> {
+    let rows = sqlx::query(
+        "UPDATE runs SET stalled_at = now()
+         WHERE id IN (
+             SELECT id FROM runs
+             WHERE ended_at IS NULL AND stalled_at IS NULL
+               AND COALESCE(last_activity_at, started_at) < $1
+             ORDER BY COALESCE(last_activity_at, started_at)
+             LIMIT $2
+             FOR UPDATE SKIP LOCKED)
+         RETURNING id, tenant_id, issue_id, role,
+             COALESCE(last_activity_at, started_at) AS last_activity_at, current_tool",
+    )
+    .bind(cutoff)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(StalledRun {
+                id: RunId::from_uuid(row.try_get("id")?),
+                tenant_id: TenantId::from_uuid(row.try_get("tenant_id")?),
+                issue_id: IssueId::from_uuid(row.try_get("issue_id")?),
+                role: row.try_get("role")?,
+                last_activity_at: row.try_get("last_activity_at")?,
+                current_tool: row.try_get("current_tool")?,
+            })
+        })
+        .collect()
 }

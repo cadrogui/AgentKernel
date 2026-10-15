@@ -52,7 +52,7 @@ akctl status                                         resumen del tenant de la ke
 akctl issues [--state <s>] [--role <r>] [--limit <n>]
 akctl issue create --role <rol> --title <t> [--body <b>] [--verify-cmd <cmd>] [--max-attempts <n>] [--priority <n>]
 akctl issue show <id>
-akctl issue reopen <id>                              reapertura humana de un blocked (operate)
+akctl issue reopen <id> [--comment <respuesta>]      reapertura humana de un blocked (operate)
 akctl runs [--issue <id>] [--limit <n>]
 akctl stats [--period day|month|all]                 day y month: calendario UTC
 akctl events replay [--after <seq>] [--kind <k>] [--limit <n>]
@@ -134,7 +134,7 @@ Con `AK_SANDBOX=docker` cada corrida es un contenedor `ak-run-<run_id>` de la im
 
 ## Adaptador de Slack (E7-S1, E7-S3, ADR-0027)
 
-`ak-slack` (crate `crates/channels-slack`) conecta por Socket Mode, así que no hay ninguna URL pública que exponer. Habla con AgentKernel solo por la API (`AK_API_URL` + una key `read,operate`). Manda al canal en el momento los incidentes, las aprobaciones y los breakers; las actualizaciones de un issue que ya tiene hilo van a ese hilo; el resto sale en un digest por ventana. Los botones de aprobación se autorizan contra `policies/approvers.toml`; la decisión en sí llega con E7-S2. Los tests usan un Slack falso local: nunca se conectan a Slack real.
+`ak-slack` (crate `crates/channels-slack`) conecta por Socket Mode, así que no hay ninguna URL pública que exponer. Habla con AgentKernel solo por la API (`AK_API_URL` + una key `read,operate`). Manda al canal en el momento los incidentes, las aprobaciones y los breakers; las actualizaciones de un issue que ya tiene hilo van a ese hilo; el resto sale en un digest por ventana. Los botones de aprobación se autorizan contra `policies/approvers.toml`; la decisión en sí llega con E7-S2. Los tests usan un Slack falso local: nunca se conectan a Slack real. Desde E7-S5, el ruteo, el digest, las plantillas y el saneado están en `crates/notify` (`ak-notify`). Los cambios de estado de cada agente (`agent.state_changed`) salen en el momento si pasa a `waiting`, `done` o `failed`, y al digest si pasa a `queued` o `working`. Las fallas repetidas de un rol con la misma clase van al digest como contador. Los checkpoints editan el mensaje de estado (`chat.update`). El server avisa `run.stalled` y `worker.missing`/`worker.back` (variables `AK_RUN_STALL_SECS`, `AK_WORKER_STALE_SECS` y `AK_LIVENESS_INTERVAL_SECS`).
 
 Variables: `AK_SLACK_APP_TOKEN` (`xapp-…`), `AK_SLACK_BOT_TOKEN` (`xoxb-…`), `AK_API_KEY` (`ak_…`), `AK_SLACK_CHANNEL` (id `C…`) y `AK_API_URL` son obligatorias; si falta una, no arranca. Opcionales: `AK_SLACK_APPROVERS_FILE` (`policies/approvers.toml`; sin el archivo nadie aprueba desde Slack), `AK_SLACK_POLL_MS` (1000), `AK_SLACK_DIGEST_SECS` (3600), `AK_SLACK_CURSOR_FILE` (sin él arranca desde el último evento) y `AK_SLACK_API_URL` (para apuntar a un falso local).
 

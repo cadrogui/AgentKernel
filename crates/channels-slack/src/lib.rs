@@ -27,7 +27,9 @@ use tokio::time::{MissedTickBehavior, interval, interval_at};
 pub use config::{Config, ConfigError, Start};
 
 use crate::api::AkApi;
-use crate::notify::Notifier;
+use ak_notify::Notifier;
+
+use crate::notify::{NotifyError, SlackChannel};
 use crate::web::SlackWeb;
 
 const ENVELOPE_QUEUE: usize = 1024;
@@ -106,9 +108,7 @@ pub async fn run(
     };
 
     let mut notifier = Notifier::new(
-        api.clone(),
-        web,
-        config.channel.clone(),
+        SlackChannel::new(api.clone(), web, config.channel.clone()),
         config.realtime_prefixes.clone(),
     );
     let mut poll = interval(config.poll_interval);
@@ -148,7 +148,7 @@ pub async fn run(
 
 /// Lee y notifica todos los eventos nuevos. El cursor avanza evento por evento: si una
 /// notificación falla de forma transitoria, la vuelta termina y ese evento se reintenta.
-async fn poll_events(api: &AkApi, notifier: &mut Notifier, cursor: &mut Option<i64>) {
+async fn poll_events(api: &AkApi, notifier: &mut Notifier<SlackChannel>, cursor: &mut Option<i64>) {
     loop {
         let (items, more) = match api.events_after(*cursor).await {
             Ok(page) => page,
@@ -160,7 +160,7 @@ async fn poll_events(api: &AkApi, notifier: &mut Notifier, cursor: &mut Option<i
         for event in &items {
             match notifier.handle(event).await {
                 Ok(()) => {}
-                Err(err) if err.is_transient() => {
+                Err(err) if NotifyError::is_transient(&err) => {
                     tracing::warn!(error = %err, seq = event.seq, "notificación fallida; se reintenta");
                     return;
                 }

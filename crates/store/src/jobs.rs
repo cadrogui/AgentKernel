@@ -331,6 +331,7 @@ pub async fn lease(
         JobEvent::Lease,
         Some((worker_id, lease_until)),
         None,
+        None,
     )
     .await
 }
@@ -352,7 +353,7 @@ pub async fn release(
         | JobEvent::ExpireLease
         | JobEvent::ExhaustLease
         | JobEvent::AbortBudget
-        | JobEvent::Supersede => transition(conn, id, event, None, None).await,
+        | JobEvent::Supersede => transition(conn, id, event, None, None, None).await,
     }
 }
 
@@ -395,7 +396,7 @@ pub async fn supersede_queued(
     let Some(waiting) = lock_queued_for_issue(conn, issue_id).await? else {
         return Ok(None);
     };
-    transition(conn, waiting.id, JobEvent::Supersede, None, None).await?;
+    transition(conn, waiting.id, JobEvent::Supersede, None, None, None).await?;
     if let Some(into) = into {
         sqlx::query("UPDATE issue_events SET job_id = $2 WHERE job_id = $1")
             .bind(waiting.id.as_uuid())
@@ -414,7 +415,25 @@ pub async fn release_unrecoverable(
     id: JobId,
     reason: BlockReason,
 ) -> Result<JobTransition, StoreError> {
-    transition(conn, id, JobEvent::ExhaustLease, None, Some(reason)).await
+    transition(conn, id, JobEvent::ExhaustLease, None, Some(reason), None).await
+}
+
+/// La corrida terminó pidiendo criterio humano (ADR-0034 §4): job `cancelled` (no se
+/// reintenta solo) e issue `blocked` con `needs_human` y la pregunta, en un solo UPDATE.
+pub async fn release_needs_human(
+    conn: &mut PgConnection,
+    id: JobId,
+    question: &str,
+) -> Result<JobTransition, StoreError> {
+    transition(
+        conn,
+        id,
+        JobEvent::Cancel,
+        None,
+        Some(BlockReason::NeedsHuman),
+        Some(question),
+    )
+    .await
 }
 
 /// Heartbeat: extiende el lease solo si sigue siendo de `worker_id`. Devuelve el nuevo
@@ -444,6 +463,7 @@ async fn transition(
     event: JobEvent,
     lease: Option<(&str, DateTime<Utc>)>,
     block_override: Option<BlockReason>,
+    question: Option<&str>,
 ) -> Result<JobTransition, StoreError> {
     // Orden de locks fijo en todo el crate y el scheduler: job y después issue.
     let row = sqlx::query(
@@ -502,7 +522,7 @@ async fn transition(
     // El presupuesto agotado en la corrida deja la pausa con su motivo (ADR-0022).
     let pause_reason = matches!(event, JobEvent::AbortBudget).then_some(PauseReason::BudgetHard);
     if event.issue_event().is_some() {
-        issues::set_state(conn, issue_id, issue, block_reason, pause_reason).await?;
+        issues::set_state(conn, issue_id, issue, block_reason, pause_reason, question).await?;
     }
 
     Ok(JobTransition {

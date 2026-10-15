@@ -64,6 +64,7 @@ version = "0.0.0"
 dependencies = [
  "ak-api",
  "ak-domain",
+ "ak-notify",
  "ak-store",
  "ak-telemetry",
  "axum",
@@ -226,6 +227,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ak-notify"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "ak-policy"
 version = "0.0.0"
 dependencies = [
@@ -295,6 +307,7 @@ dependencies = [
  "ak-ingress",
  "ak-policy",
  "ak-rules",
+ "ak-scheduler",
  "ak-store",
  "ak-telemetry",
  "axum",

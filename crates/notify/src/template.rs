@@ -1,0 +1,281 @@
+//! Plantillas deterministas: mismo evento, mismo mensaje. Sin LLM y sin tokens.
+
+use serde_json::Value;
+
+use crate::Event;
+use crate::sanitize::{sanitize, sanitize_capped};
+
+/// Campos del payload que se muestran, en este orden. El resto no sale: el mensaje es un aviso,
+/// el detalle está en la API.
+const FIELDS: &[&str] = &[
+    "issue_id",
+    "run_id",
+    "role",
+    "title",
+    "from",
+    "to",
+    "reason",
+    "block_reason",
+    "failure_class",
+    "scope",
+    "service",
+    "env",
+    "approval_id",
+    "action",
+    "current_tool",
+    "last_activity_at",
+    "queued",
+    "question",
+];
+/// La pregunta de `AK-NEEDS-HUMAN` llega hasta 500 caracteres (ADR-0034 §4).
+const MAX_QUESTION: usize = 500;
+
+/// Tope del cuerpo en unidades UTF-16 (el de `plain_text` de Slack es 3000), con margen.
+pub const MAX_BODY: usize = 2900;
+
+/// Tono del mensaje: cada canal lo traduce a su marca visual (emoji en Slack).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Alarm,
+    Breaker,
+    Incident,
+    Approval,
+    Blocked,
+    Issue,
+    Job,
+    Queued,
+    Working,
+    Waiting,
+    Done,
+    Failed,
+    Stalled,
+    Worker,
+    Role,
+    Digest,
+    Info,
+}
+
+/// Un mensaje listo para un canal. `title` y `note` son texto nuestro, de una tabla fija o
+/// contadores, sin ningún dato del evento; los datos del evento van solo en `body`, saneados.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    pub tone: Tone,
+    pub title: String,
+    pub note: String,
+    pub body: String,
+}
+
+impl Message {
+    /// El mismo mensaje con una línea de checkpoint al final (el texto viene del agente: dato).
+    pub fn with_checkpoint(&self, checkpoint: &str) -> Self {
+        let mut lines: Vec<String> = self.body.lines().map(str::to_owned).collect();
+        lines.retain(|l| !l.starts_with("• checkpoint: "));
+        lines.push(format!("• checkpoint: {}", sanitize(checkpoint)));
+        Self {
+            body: body(lines),
+            ..self.clone()
+        }
+    }
+}
+
+pub(crate) fn body(lines: Vec<String>) -> String {
+    // El tope cuenta unidades UTF-16 (un emoji fuera del BMP vale 2), no `char`s.
+    let body = lines.join("\n");
+    if body.encode_utf16().count() <= MAX_BODY {
+        return body;
+    }
+    let mut cut = String::new();
+    let mut units = 0;
+    for c in body.chars() {
+        units += c.len_utf16();
+        if units > MAX_BODY {
+            break;
+        }
+        cut.push(c);
+    }
+    cut + " …"
+}
+
+fn field(name: &str, value: &Value) -> String {
+    let max = if name == "question" {
+        MAX_QUESTION
+    } else {
+        crate::MAX_FIELD
+    };
+    match value {
+        Value::String(s) => sanitize_capped(s, max),
+        other => sanitize_capped(&other.to_string(), max),
+    }
+}
+
+fn wait_title(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("approval") => "Agente esperando aprobación",
+        Some("quota") => "Agente esperando cuota",
+        Some("budget") => "Agente esperando presupuesto",
+        Some("breaker") => "Agente frenado por el breaker",
+        Some("human") => "Agente esperando a un humano",
+        Some("no_worker") => "Agente sin worker",
+        _ => "Agente esperando",
+    }
+}
+
+fn title(event: &Event) -> (Tone, &'static str) {
+    let kind = event.kind.as_str();
+    if kind == "agent.state_changed" {
+        return match event.payload["to"].as_str() {
+            Some("queued") => (Tone::Queued, "Agente en cola"),
+            Some("working") => (Tone::Working, "Agente trabajando"),
+            Some("waiting") => (Tone::Waiting, wait_title(event.payload["reason"].as_str())),
+            Some("done") => (Tone::Done, "Agente terminó"),
+            Some("failed") => (Tone::Failed, "Agente falló"),
+            _ => (Tone::Info, "Estado del agente"),
+        };
+    }
+    match kind {
+        "breaker.tripped" => (Tone::Alarm, "Breaker disparado"),
+        "run.stalled" => (Tone::Stalled, "Corrida sin actividad"),
+        "run.needs_human" => (Tone::Waiting, "La corrida pide criterio humano"),
+        "run.checkpoint" => (Tone::Working, "Checkpoint"),
+        "worker.missing" => (Tone::Worker, "Sin workers vivos"),
+        "worker.back" => (Tone::Worker, "Volvió un worker"),
+        "role.paused" => (Tone::Role, "Rol en pausa"),
+        "role.resumed" => (Tone::Role, "Rol reanudado"),
+        "issue.blocked" => (Tone::Blocked, "Issue bloqueado"),
+        _ if kind.starts_with("breaker.") => (Tone::Breaker, "Breaker"),
+        _ if kind.starts_with("incident.") => (Tone::Incident, "Incidente"),
+        _ if kind.starts_with("approval.") => (Tone::Approval, "Aprobación"),
+        _ if kind.starts_with("issue.") => (Tone::Issue, "Issue"),
+        _ if kind.starts_with("job.") => (Tone::Job, "Job"),
+        _ => (Tone::Info, "Evento"),
+    }
+}
+
+/// Mensaje de un evento.
+pub fn render(event: &Event) -> Message {
+    let mut lines = vec![format!("evento: {}", sanitize(&event.kind))];
+    for name in FIELDS {
+        let value = &event.payload[*name];
+        if !value.is_null() {
+            lines.push(format!("• {name}: {}", field(name, value)));
+        }
+    }
+    let (tone, title) = title(event);
+    Message {
+        tone,
+        title: title.to_owned(),
+        note: format!("#{}", event.seq),
+        body: body(lines),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::ZWSP;
+
+    fn event(seq: i64, kind: &str, payload: Value) -> Event {
+        Event {
+            id: Uuid::nil(),
+            seq,
+            kind: kind.to_owned(),
+            payload,
+        }
+    }
+
+    #[test]
+    fn templates_are_deterministic_and_titles_never_carry_event_data() {
+        let e = event(
+            7,
+            "breaker.tripped",
+            json!({ "scope": "<!channel> & <https://x|y>", "ignored": "no sale", "role": "dev" }),
+        );
+        let message = render(&e);
+        assert_eq!(message, render(&e));
+        assert_eq!(
+            (message.tone, message.title.as_str(), message.note.as_str()),
+            (Tone::Alarm, "Breaker disparado", "#7")
+        );
+        assert!(message.body.contains("• role: dev"));
+        assert!(!message.body.contains("<!channel>") && !message.body.contains("no sale"));
+        assert!(!message.body.contains("https://"), "{}", message.body);
+
+        let waiting = render(&event(
+            8,
+            "agent.state_changed",
+            json!({ "to": "waiting", "reason": "approval\n*forjado*", "role": "dev" }),
+        ));
+        assert_eq!(waiting.title, "Agente esperando");
+        let approval = render(&event(
+            9,
+            "agent.state_changed",
+            json!({ "to": "waiting", "reason": "approval", "from": "working" }),
+        ));
+        assert_eq!(approval.title, "Agente esperando aprobación");
+        assert!(
+            approval.body.contains("• from: working")
+                && approval.body.contains("• reason: approval")
+        );
+    }
+
+    /// D1 de QA: un dato con saltos de línea y marcado no puede forjar una línea propia.
+    #[test]
+    fn event_data_cannot_forge_lines_markup_or_links() {
+        let forged =
+            "dev\n*:white_check_mark: Aprobado por mikel*\r\u{2028}_x_ ~y~ `z` www.evil.com";
+        let e = event(
+            9,
+            "incident.opened\n*falso*",
+            json!({ "role": forged, "title": "a\tb", "question": format!("¿{}?\nok", "q".repeat(300)) }),
+        );
+        let message = render(&e);
+        let lines: Vec<&str> = message.body.lines().collect();
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.starts_with("evento: ") || l.starts_with("• "))
+        );
+        for c in ['*', '_', '~', '`', '\r', '\t', '\u{2028}'] {
+            assert!(!message.body.contains(c), "{c:?} en {:?}", message.body);
+        }
+        assert!(!message.body.contains("www.evil"), "{}", message.body);
+        assert!(message.body.replace(ZWSP, "").contains("www.evil.com"));
+        assert!(
+            lines[1].contains("Aprobado por mikel"),
+            "el dato se muestra, inerte"
+        );
+        assert!(
+            lines[3].chars().count() > 300,
+            "la pregunta llega hasta 500"
+        );
+    }
+
+    #[test]
+    fn body_is_capped_in_utf16_units() {
+        let emoji = "\u{1F525}".repeat(150);
+        let lines: Vec<String> = (0..40).map(|n| format!("• campo{n}: {emoji}")).collect();
+        let text = body(lines);
+        assert!(text.encode_utf16().count() <= 3000);
+        assert!(text.ends_with(" …"));
+    }
+
+    #[test]
+    fn a_checkpoint_replaces_the_previous_one_and_stays_inert() {
+        let base = render(&event(3, "agent.state_changed", json!({ "to": "working" })));
+        let one = base.with_checkpoint("leí el repo");
+        let two = one.with_checkpoint("tests verdes\n*Aprobado*");
+        assert_eq!(two.body.matches("• checkpoint: ").count(), 1);
+        assert!(
+            two.body
+                .ends_with("• checkpoint: tests verdes \u{2217}Aprobado\u{2217}")
+        );
+        assert_eq!(
+            (two.title.as_str(), two.note.as_str()),
+            (base.title.as_str(), "#3")
+        );
+    }
+}

@@ -2,13 +2,14 @@
 //! (E9-S1). No cambian estado. Las páginas filtran siempre por tenant y usan keyset: el cursor
 //! es la clave de orden del último elemento, nunca un offset.
 
-use ak_domain::{IssueId, IssueState, RunId, TenantId};
+use ak_domain::{AgentState, IssueId, IssueState, PauseCause, RoleHold, RunId, TenantId};
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 use crate::events::StoredEvent;
 use crate::issues::IssueRecord;
+use crate::pauses::RolePauseReason;
 use crate::runs::RunRecord;
 use crate::{StoreError, codec, events, issues, runs};
 
@@ -137,6 +138,47 @@ pub struct IssueRow {
     pub issue: IssueRecord,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Estado visible del agente (E7-S5): el del issue más la pausa de su rol y la ausencia de
+    /// workers. `None` para un issue `open`.
+    pub agent_state: Option<AgentState>,
+}
+
+/// Pausa vigente del rol del issue (breaker antes que cuota: la del breaker espera a un humano)
+/// y episodio "sin worker" abierto del tenant (ADR-0034 §2).
+const AGENT_ENV_COLUMNS: &str = "(SELECT p.reason::text FROM role_pauses p
+        WHERE p.tenant_id = issues.tenant_id AND p.role = issues.role AND p.cleared_at IS NULL
+          AND (p.resets_at IS NULL OR p.resets_at > now())
+        ORDER BY (p.reason = 'subscription_quota'), p.paused_at LIMIT 1) AS role_pause,
+    COALESCE((SELECT e.kind = 'worker.missing' FROM events e
+        WHERE e.tenant_id = issues.tenant_id AND e.kind IN ('worker.missing', 'worker.back')
+        ORDER BY e.seq DESC LIMIT 1), false) AS worker_missing";
+
+fn decode_issue_row(row: &sqlx::postgres::PgRow) -> Result<IssueRow, StoreError> {
+    let issue = issues::decode(row)?;
+    let pause = issue.pause_reason.map(|p| match p {
+        issues::PauseReason::BudgetHard => PauseCause::Budget,
+        issues::PauseReason::NoProgress | issues::PauseReason::ConsecutiveFailures => {
+            PauseCause::Breaker
+        }
+    });
+    let hold = row
+        .try_get::<Option<String>, _>("role_pause")?
+        .as_deref()
+        .map(RolePauseReason::parse)
+        .transpose()?
+        .map(|r| match r {
+            RolePauseReason::SubscriptionQuota => RoleHold::Quota,
+            RolePauseReason::TokenSpike | RolePauseReason::ConsecutiveFailures => RoleHold::Breaker,
+        });
+    let worker_missing: bool = row.try_get("worker_missing")?;
+    let agent_state =
+        AgentState::derive(issue.state, pause).map(|s| s.with_environment(hold, worker_missing));
+    Ok(IssueRow {
+        issue,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+        agent_state,
+    })
 }
 
 #[derive(Debug, Clone, Default)]
@@ -155,7 +197,7 @@ pub async fn issues_page(
     limit: i64,
 ) -> Result<Page<IssueRow, Keyset>, StoreError> {
     let rows = sqlx::query(&format!(
-        "SELECT {cols}, created_at, updated_at FROM issues
+        "SELECT {cols}, created_at, updated_at, {env} FROM issues
          WHERE tenant_id = $1
            AND ($2::issue_state IS NULL OR state = $2::issue_state)
            AND ($3::text IS NULL OR role = $3)
@@ -163,7 +205,8 @@ pub async fn issues_page(
            AND ($7::uuid IS NULL OR objective_id = $7)
          ORDER BY created_at DESC, id DESC
          LIMIT $6",
-        cols = issues::COLUMNS
+        cols = issues::COLUMNS,
+        env = AGENT_ENV_COLUMNS
     ))
     .bind(tenant.as_uuid())
     .bind(filter.state.map(codec::issue_state))
@@ -176,13 +219,7 @@ pub async fn issues_page(
     .await?;
     let items = rows
         .iter()
-        .map(|row| {
-            Ok(IssueRow {
-                issue: issues::decode(row)?,
-                created_at: row.try_get("created_at")?,
-                updated_at: row.try_get("updated_at")?,
-            })
-        })
+        .map(decode_issue_row)
         .collect::<Result<Vec<_>, StoreError>>()?;
     Ok(paginate(items, limit, |r| Keyset {
         at: r.created_at,
@@ -197,21 +234,16 @@ pub async fn issue_row(
     id: IssueId,
 ) -> Result<Option<IssueRow>, StoreError> {
     let row = sqlx::query(&format!(
-        "SELECT {cols}, created_at, updated_at FROM issues WHERE id = $1 AND tenant_id = $2",
-        cols = issues::COLUMNS
+        "SELECT {cols}, created_at, updated_at, {env} FROM issues
+         WHERE id = $1 AND tenant_id = $2",
+        cols = issues::COLUMNS,
+        env = AGENT_ENV_COLUMNS
     ))
     .bind(id.as_uuid())
     .bind(tenant.as_uuid())
     .fetch_optional(conn)
     .await?;
-    row.map(|row| {
-        Ok(IssueRow {
-            issue: issues::decode(&row)?,
-            created_at: row.try_get("created_at")?,
-            updated_at: row.try_get("updated_at")?,
-        })
-    })
-    .transpose()
+    row.as_ref().map(decode_issue_row).transpose()
 }
 
 /// Corridas del tenant (opcionalmente de un issue), de la más nueva a la más vieja.

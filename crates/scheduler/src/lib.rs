@@ -11,6 +11,7 @@
 
 mod breaker;
 mod clock;
+mod liveness;
 pub mod objectives;
 
 use std::collections::BTreeMap;
@@ -30,9 +31,11 @@ use ak_store::{PgConnection, PgPool, StoreError, events, issue_events, issues, j
 use chrono::{DateTime, TimeDelta, Utc};
 
 pub use ak_store::jobs::Bulkheads;
+pub use ak_store::runs::StalledRun;
 pub use ak_telemetry::Metrics;
 pub use breaker::{BreakerConfig, BreakerTrip};
 pub use clock::{Clock, ManualClock};
+pub use liveness::{NEEDS_HUMAN_OUTCOME, WorkerReport};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SchedulerError {
