@@ -148,3 +148,22 @@ pub async fn latest_by_fingerprint(
     .await?;
     row.as_ref().map(decode).transpose()
 }
+
+/// `(seq, occurred_at)` del último evento `kind` del tenant, si hay alguno. Lo usan las tareas
+/// periódicas del server para saber cuándo corrieron por última vez (E5-S5).
+pub async fn latest_of_kind(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    kind: &str,
+) -> Result<Option<(i64, DateTime<Utc>)>, StoreError> {
+    let row = sqlx::query(
+        "SELECT seq, occurred_at FROM events WHERE tenant_id = $1 AND kind = $2
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(tenant.as_uuid())
+    .bind(kind)
+    .fetch_optional(conn)
+    .await?;
+    row.map(|r| Ok((r.try_get("seq")?, r.try_get("occurred_at")?)))
+        .transpose()
+}
