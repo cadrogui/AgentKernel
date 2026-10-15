@@ -41,6 +41,8 @@ pub struct RetirementConfig {
     /// Cada cuánto se mira si toca correr; también es el reintento mientras la fuente falla.
     pub tick: Duration,
     pub tenant: TenantId,
+    /// Acepta una fuente `file://` (tests y demos sin red).
+    pub allow_file_source: bool,
 }
 
 impl RetirementConfig {
@@ -74,6 +76,7 @@ impl RetirementConfig {
             interval: secs("AK_RETIREMENT_INTERVAL_SECS", 7 * 24 * 3600)?,
             tick: secs("AK_RETIREMENT_TICK_SECS", 3600)?,
             tenant: TenantId::INTERNAL,
+            allow_file_source: var("AK_RETIREMENT_ALLOW_FILE").is_some_and(|v| v.trim() == "true"),
         }))
     }
 }
@@ -108,27 +111,53 @@ pub fn used_models(
     Ok(used)
 }
 
-/// Baja la fuente: `https://` o, para tests y demos sin red, `file://`.
-pub async fn fetch(url: &str) -> Result<String, String> {
+/// Baja la fuente: `https://` sin redirecciones y con tope de tamaño; `file://` solo con
+/// `allow_file` (tests y demos sin red, `AK_RETIREMENT_ALLOW_FILE=true`).
+pub async fn fetch(url: &str, allow_file: bool) -> Result<String, String> {
     if let Some(path) = url.strip_prefix("file://") {
-        return std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"));
+        if !allow_file {
+            return Err("file:// exige AK_RETIREMENT_ALLOW_FILE=true".into());
+        }
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        if text.len() > MAX_SOURCE_BYTES {
+            return Err(format!("fuente de {} bytes", text.len()));
+        }
+        return Ok(text);
     }
     if !url.starts_with("https://") {
-        return Err("la fuente debe ser https:// o file://".into());
+        return Err("la fuente debe ser https://".into());
     }
     let client = reqwest::Client::builder()
         .timeout(FETCH_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| e.to_string())?;
-    let response = client.get(url).send().await.map_err(|e| e.to_string())?;
+        .map_err(|e| e.without_url().to_string())?;
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status()));
     }
-    let body = response.bytes().await.map_err(|e| e.to_string())?;
-    if body.len() > MAX_SOURCE_BYTES {
-        return Err(format!("respuesta de {} bytes", body.len()));
+    if response
+        .content_length()
+        .is_some_and(|n| n > MAX_SOURCE_BYTES as u64)
+    {
+        return Err("Content-Length sobre el tope de 2 MiB".into());
     }
-    String::from_utf8(body.to_vec()).map_err(|_| "respuesta no es UTF-8".into())
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| e.without_url().to_string())?
+    {
+        if body.len() + chunk.len() > MAX_SOURCE_BYTES {
+            return Err("respuesta sobre el tope de 2 MiB".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|_| "respuesta no es UTF-8".into())
 }
 
 /// ¿Toca correr? Sí si nunca hubo un `checked` o si el último tiene más de `interval`. Cubre la
@@ -288,7 +317,7 @@ pub async fn check(
         .and_then(|text| SourceConfig::from_versions_toml(&text).map_err(|e| e.to_string()))
     {
         Err(e) => Err(("not_configured", e)),
-        Ok(cfg) => match fetch(&cfg.url).await {
+        Ok(cfg) => match fetch(&cfg.url, config.allow_file_source).await {
             Ok(text) => Ok((cfg, text)),
             Err(e) => Err(("source_unavailable", e)),
         },
@@ -337,6 +366,7 @@ mod tests {
             interval: Duration::from_secs(7 * 24 * 3600),
             tick: Duration::from_secs(3600),
             tenant: TenantId::INTERNAL,
+            allow_file_source: true,
         }
     }
 
@@ -479,6 +509,13 @@ mod tests {
             .unwrap();
         run_once(&app, &config(), used(), down()).await.unwrap();
         assert_eq!(count(&pool, FAILED).await, 2);
+    }
+
+    #[tokio::test]
+    async fn file_sources_need_the_explicit_flag() {
+        let err = fetch("file:///etc/hosts", false).await.unwrap_err();
+        assert!(err.contains("AK_RETIREMENT_ALLOW_FILE"), "{err}");
+        assert!(fetch("http://example.invalid/x", true).await.is_err());
     }
 
     #[sqlx::test(migrator = "ak_store::MIGRATOR")]

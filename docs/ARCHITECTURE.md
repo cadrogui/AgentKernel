@@ -510,9 +510,9 @@ Más restrictivo gana: basta un presupuesto agotado (tenant, objetivo o rol) par
 ### 8.13 Chequeo de retiro de modelos (E5-S5, ADR-0036 §3)
 - Tarea de `ak-server` sin LLM (`crates/ak-server/src/retirement.rs`); la lógica pura (parseo de la fuente y cruce) vive en `ak_ledger::retirement`.
 - Fuente: `[model-deprecations]` de `infra/versions.toml` (`url` https o `file://`, `format = "anthropic-model-status-md-v1"`: tabla "Model status" de `model-deprecations.md`). Modelos en uso: claves de `AK_PRICES_FILE` y perfiles de `AK_ROLES_DIR`; un alias cubre su id con fecha (`claude-haiku-4-5` ↔ `claude-haiku-4-5-20251001`).
-- Corre si el último `model.retirement_checked` tiene más de `AK_RETIREMENT_INTERVAL_SECS` (604800); mira cada `AK_RETIREMENT_TICK_SECS` (3600), lo que cubre la ventana perdida. `AK_RETIREMENT_CHECK=off` la apaga.
+- Corre si el último `model.retirement_checked` tiene más de `AK_RETIREMENT_INTERVAL_SECS` (604800); mira cada `AK_RETIREMENT_TICK_SECS` (3600), lo que cubre la ventana perdida. `AK_RETIREMENT_CHECK=off` la apaga. https sin redirecciones, tope de 2 MiB por `Content-Length` y en streaming; `file://` solo con `AK_RETIREMENT_ALLOW_FILE=true`.
 - Eventos (internos, tenant interno, regla `ignore` en el router; los ve el canal): `model.retirement_scheduled` (dedupe `modelo:fecha:notify`; `notify = realtime` con ≤ 30 días, `digest` si falta más; solo modelos no activos o a ≤ 30 días), `model.retirement_check_failed` (dedupe por episodio = seq del último `checked`; motivos `not_configured`, `source_unavailable`, `unknown_format`, `config`) y `model.retirement_checked` (solo si se leyó la fuente).
-- Slack trata `payload.notify = "realtime"` como tiempo real. Nunca escribe en `policies/` ni `roles/`.
+- Slack trata `payload.notify = "realtime"` como tiempo real solo en eventos `internal` de `model.*`. Nunca escribe en `policies/` ni `roles/`.
 
 ## 9. Políticas de tokens
 

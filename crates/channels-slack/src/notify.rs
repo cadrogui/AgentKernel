@@ -57,9 +57,13 @@ pub fn classify(kind: &str, realtime_prefixes: &[String]) -> Route {
     }
 }
 
-/// Como [`classify`], salvo que el emisor pida tiempo real con `payload.notify = "realtime"`.
+/// Como [`classify`], salvo que la plataforma pida tiempo real con `payload.notify = "realtime"`.
+/// Solo vale en eventos `internal` de `model.*` (E5-S5): un hook externo no se salta el digest.
 pub fn route_of(event: &Event, realtime_prefixes: &[String]) -> Route {
-    if event.payload.get("notify").and_then(Value::as_str) == Some("realtime") {
+    if event.source == "internal"
+        && event.kind.starts_with("model.")
+        && event.payload.get("notify").and_then(Value::as_str) == Some("realtime")
+    {
         Route::Realtime
     } else {
         classify(&event.kind, realtime_prefixes)
@@ -398,6 +402,7 @@ mod tests {
             id: Uuid::nil(),
             seq,
             kind: kind.to_owned(),
+            source: "internal".to_owned(),
             payload,
         }
     }
@@ -422,15 +427,40 @@ mod tests {
 
     #[test]
     fn the_emitter_can_ask_for_real_time() {
-        let event = |notify: &str| Event {
+        let event = |source: &str, kind: &str, notify: &str| Event {
             id: Uuid::nil(),
             seq: 1,
-            kind: "model.retirement_scheduled".into(),
+            kind: kind.into(),
+            source: source.into(),
             payload: json!({"notify": notify, "model": "claude-haiku-4-5"}),
         };
-        assert_eq!(route_of(&event("realtime"), &prefixes()), Route::Realtime);
-        assert_eq!(route_of(&event("digest"), &prefixes()), Route::Digest);
-        assert!(render(&event("realtime")).body.contains("claude-haiku-4-5"));
+        let model = "model.retirement_scheduled";
+        assert_eq!(
+            route_of(&event("internal", model, "realtime"), &prefixes()),
+            Route::Realtime
+        );
+        assert_eq!(
+            route_of(&event("internal", model, "digest"), &prefixes()),
+            Route::Digest
+        );
+        assert!(
+            render(&event("internal", model, "realtime"))
+                .body
+                .contains("claude-haiku-4-5")
+        );
+        // Un hook externo o un kind ajeno no pueden saltarse el digest.
+        assert_eq!(
+            route_of(&event("hook", model, "realtime"), &prefixes()),
+            Route::Digest
+        );
+        assert_eq!(
+            route_of(&event("", model, "realtime"), &prefixes()),
+            Route::Digest
+        );
+        assert_eq!(
+            route_of(&event("internal", "job.failed", "realtime"), &prefixes()),
+            Route::Digest
+        );
     }
 
     #[test]
