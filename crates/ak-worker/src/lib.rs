@@ -44,7 +44,7 @@ use ak_store::pauses::{self, NewRolePause, RolePauseReason};
 use ak_store::runs::{RecoveryCandidate, SandboxRef};
 use ak_store::{PgPool, StoreError, bus, events, issue_events, issues, jobs, runs, traces};
 use ak_supervisor::{
-    CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerLauncher, Removal, rtk,
+    CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerLauncher, Removal, pep, rtk,
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use uuid::Uuid;
@@ -255,6 +255,8 @@ pub struct RunReport {
     pub lease_lost: bool,
     /// Clave de la traza en el object store (`runs.trace_ref`); `None` si no se pudo guardar.
     pub trace_ref: Option<String>,
+    /// Decisiones del PEP registradas como `policy.decided` (E6-S5; 0 en modo host).
+    pub pep_decisions: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1072,7 +1074,19 @@ impl Worker {
             trace_ref: self
                 .capture_trace(lease.tenant_id, lease.run_id, &paths)
                 .await,
+            pep_decisions: 0,
         };
+        if matches!(self.config.sandbox, SandboxMode::Docker(_)) {
+            match self
+                .record_pep_decisions(&lease, issue.correlation_id, &paths)
+                .await
+            {
+                Ok(n) => report.pep_decisions = n,
+                Err(err) => {
+                    tracing::error!(run_id = %lease.run_id, error = %err, "no se pudieron registrar las decisiones del PEP");
+                }
+            }
+        }
         if lease_lost {
             tracing::warn!(run_id = %lease.run_id, "lease perdido: corrida abortada, el job queda para el reaper");
             return Ok(report);
@@ -1390,8 +1404,8 @@ impl Worker {
         std::fs::write(&report_file, prompt.report_json().to_string())
             .map_err(|e| io(&report_file, e))?;
         // Settings explícitos (la CLI corre con `--setting-sources=`): en docker, el hook de
-        // RTK (E3-S3, ADR-0029) desde `input/`, que el contenedor ve de solo lectura en /ak.
-        // En host no hay RTK garantizado: sin hooks (lo avisa el arranque). El PEP, después.
+        // RTK (E3-S3, ADR-0029) y el PEP (E6-S5, ADR-0045) desde `input/`, que el contenedor ve
+        // de solo lectura en /ak. En host no hay RTK ni PEP: sin hooks (lo avisa el arranque).
         let settings = paths.input.join("settings.json");
         let settings_text = match &self.config.sandbox {
             SandboxMode::Host => "{}\n".to_owned(),
@@ -1403,7 +1417,11 @@ impl Worker {
                     std::os::unix::fs::PermissionsExt::from_mode(0o644),
                 )
                 .map_err(|e| io(&hook, e))?;
-                rtk::settings_json(&format!("{CONTAINER_INPUT}/{}", rtk::HOOK_FILE))
+                self.prepare_pep(role, lease, paths)?;
+                pep::settings_json(
+                    &format!("{CONTAINER_INPUT}/{}", rtk::HOOK_FILE),
+                    &format!("{CONTAINER_INPUT}/{}", pep::CONFIG_FILE),
+                )
             }
         };
         std::fs::write(&settings, settings_text).map_err(|e| io(&settings, e))?;
@@ -1438,6 +1456,11 @@ impl Worker {
                         target: CONTAINER_INPUT.into(),
                         read_only: true,
                     },
+                    Mount {
+                        host: paths.spool.join(pep::LOG_DIR),
+                        target: pep::CONTAINER_LOG_DIR.into(),
+                        read_only: false,
+                    },
                 ];
                 (
                     CONTAINER_WORKDIR.into(),
@@ -1465,6 +1488,100 @@ impl Worker {
             on_spawn: None,
             on_turn: None,
         })
+    }
+
+    /// Políticas, configuración y log del PEP de una corrida en docker (E6-S5, ADR-0045). Las
+    /// políticas se validan antes de copiarlas: si no cargan, la corrida no arranca.
+    fn prepare_pep(&self, role: &Role, lease: &Lease, paths: &RunPaths) -> Result<(), WorkerError> {
+        let io = |path: &Path, e: std::io::Error| WorkerError::Workspace {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        };
+        let policy = |e: ak_policy::PolicyError| WorkerError::Workspace {
+            path: self.config.policies_dir.display().to_string(),
+            message: format!("políticas del PEP: {e}"),
+        };
+        let files = ak_policy::PolicyFiles::read_dir(&self.config.policies_dir).map_err(policy)?;
+        ak_policy::PolicyEngine::from_files(&files).map_err(policy)?;
+        let dir = paths.input.join(pep::POLICIES_DIR);
+        std::fs::create_dir(&dir).map_err(|e| io(&dir, e))?;
+        let mut all = vec![
+            (ak_policy::SCHEMA_FILE.to_owned(), files.schema.clone()),
+            (ak_policy::RISK_FILE.to_owned(), files.risk.clone()),
+        ];
+        all.extend(files.policies.iter().cloned());
+        for (name, text) in all {
+            let path = dir.join(name);
+            std::fs::write(&path, text).map_err(|e| io(&path, e))?;
+        }
+        let config = ak_policy::pep::PepConfig {
+            role: role.name.to_string(),
+            env: self.config.policy_env.clone(),
+            tenant: lease.tenant_id.to_string(),
+            policies_dir: format!("{CONTAINER_INPUT}/{}", pep::POLICIES_DIR),
+            cwd: CONTAINER_WORKDIR.to_owned(),
+            log_file: format!("{}/{}", pep::CONTAINER_LOG_DIR, pep::LOG_FILE),
+        };
+        let path = paths.input.join(pep::CONFIG_FILE);
+        let text = serde_json::to_string_pretty(&config).map_err(|e| WorkerError::Workspace {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+        std::fs::write(&path, text).map_err(|e| io(&path, e))?;
+        // `agent` (otro uid en Linux) escribe el log por el montaje.
+        let log = paths.spool.join(pep::LOG_DIR);
+        std::fs::create_dir(&log).map_err(|e| io(&log, e))?;
+        std::fs::set_permissions(&log, std::os::unix::fs::PermissionsExt::from_mode(0o777))
+            .map_err(|e| io(&log, e))?;
+        Ok(())
+    }
+
+    /// Cada decisión del PEP de la corrida queda como `policy.decided` (E6-S5). El log lo escribe
+    /// el uid del agente: es registro, no control (el bloqueo ya ocurrió); ver ADR-0045.
+    async fn record_pep_decisions(
+        &self,
+        lease: &Lease,
+        correlation_id: CorrelationId,
+        paths: &RunPaths,
+    ) -> Result<usize, WorkerError> {
+        let records = pep_records(&paths.spool.join(pep::LOG_DIR).join(pep::LOG_FILE));
+        if records.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.pool.acquire().await?;
+        let mut recorded = 0;
+        for record in records {
+            let Ok(serde_json::Value::Object(mut payload)) = serde_json::to_value(&record) else {
+                continue;
+            };
+            payload.insert("source".into(), "sandbox_pep".into());
+            payload.insert("run_id".into(), lease.run_id.to_string().into());
+            payload.insert("issue_id".into(), lease.issue_id.to_string().into());
+            payload.insert("role".into(), lease.role.to_string().into());
+            payload.insert("env".into(), self.config.policy_env.clone().into());
+            if record.decision == "approval_required" {
+                // Hasta la saga (E6-S3) el pedido queda solo como registro estructurado.
+                payload.insert(
+                    "approval_request".into(),
+                    serde_json::json!({
+                        "tool": record.tool,
+                        "command": record.subject,
+                        "risk_reason": record.risk_reason,
+                        "artifact_hash": record.artifact_hash,
+                        "status": "pending_saga",
+                    }),
+                );
+            }
+            ak_store::policies::record_decision(
+                &mut conn,
+                lease.tenant_id,
+                correlation_id,
+                serde_json::Value::Object(payload),
+            )
+            .await?;
+            recorded += 1;
+        }
+        Ok(recorded)
     }
 
     async fn apply_directive(
@@ -1677,6 +1794,24 @@ fn load_prices(path: &Path, version: &str) -> Result<PriceTable, WorkerError> {
     let source = std::fs::read_to_string(path).map_err(|e| err(e.to_string()))?;
     let version = PriceVersion::new(version).map_err(|e| err(e.to_string()))?;
     PriceTable::parse(&source, version).map_err(|e| err(e.to_string()))
+}
+
+/// Tope de decisiones que se leen del log del PEP por corrida.
+const MAX_PEP_RECORDS: usize = 1000;
+const MAX_PEP_LOG_BYTES: u64 = 4 << 20;
+
+/// Líneas válidas del log del PEP, acotadas; las ilegibles se descartan.
+fn pep_records(path: &Path) -> Vec<ak_policy::pep::PepRecord> {
+    use std::io::{BufRead, Read};
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    std::io::BufReader::new(file.take(MAX_PEP_LOG_BYTES))
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str(&line).ok())
+        .take(MAX_PEP_RECORDS)
+        .collect()
 }
 
 async fn internal_event(

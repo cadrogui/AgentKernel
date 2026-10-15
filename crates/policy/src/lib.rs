@@ -10,6 +10,7 @@
 //! `allow` / `deny` / `approval_required`. Su IO: leer el directorio de políticas y resolver rutas con `realpath` (`tools`).
 
 mod pdp;
+pub mod pep;
 mod rules;
 mod shell;
 mod terraform;

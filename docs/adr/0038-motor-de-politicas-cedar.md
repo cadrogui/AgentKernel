@@ -26,7 +26,7 @@ E6-S1 clasifica cada acción en R0–R3 (ADR-0022, `ak-policy`). Falta decidir, 
 - Cambiar quién puede hacer qué es editar `.cedar` por PR con CODEOWNERS (`/policies/`), y el schema estricto rechaza errores de tipeo al arrancar.
 - El PEP del sandbox necesita el directorio `policies/` y `AK_ROLE`/`AK_ENV` en su entorno (E3).
 - Los roles con permiso de R2 en prod están escritos en la política. Si crecen, conviene pasar a grupos de entidades (`Role in RoleGroup`) en vez de listas.
-- `approval_id` no se verifica todavía contra la base: hasta E6-S3 un agente podría inventarlo. Por eso el PEP en línea no se habilita antes de la saga.
+- `approval_id` no se verifica todavía contra la base: hasta E6-S3 un agente podría inventarlo. Por eso el PEP en línea no se habilita antes de la saga. (ADR-0045: el PEP del sandbox se habilitó sin pasar nunca `approval_id`, así que R3 siempre pide aprobación hasta la saga.)
 
 ## Correcciones de QA (fix, 2026-10-10)
 - D1/D2: las tools de archivo se clasifican por la ruta, resuelta contra el cwd del agente (`--cwd`, por defecto el del proceso), en `ak-policy/src/tools.rs`. Escribir fuera del cwd (también con `..` o `~`) o en `.git/`, `.github/`, `.claude/`, `policies/`, `.config/`, `/etc/` o un archivo de inicio de shell es R2 `unknown`. Credenciales (`.ssh/`, `.aws/`, `.kube/`, `.gnupg/`, `*.pem`/`*.key`, `.env*`, `credentials`, `shadow`…), workflows de CI y hooks de git son R3 `secrets`. Las lecturas de esas rutas de credenciales (`Read`, `Glob`, `LS`) y un `Grep` de patrones de credenciales (`AKIA`, `private key`, `password`, `token`…) fuera del cwd también son R3 `secrets`.

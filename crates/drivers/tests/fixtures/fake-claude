@@ -7,7 +7,7 @@
 #                         unpriced | hang | background | limit_hang | leaky_errors |
 #                         leaky_corrupt | leaky_stderr | leaky_ids | usage_limit_future |
 #                         budget_turns | api_529 |
-#                         tamper | huge_output | oom | egress | rtk_bash | inject (estos cuatro,
+#                         tamper | huge_output | oom | egress | rtk_bash | inject | pep (estos,
 #                         solo dentro del sandbox Docker)
 #   FAKE_CLAUDE_AUTH      subscription | oauth_token | api_key | none   (para `auth status`)
 #   FAKE_CLAUDE_RECORD    directorio donde dejar argv, claves del entorno, stdin, cwd, HOME y
@@ -160,6 +160,80 @@ case "$scenario" in
         [ -n "$record" ] && printf '%s\n' "$ran" > "$record/bash_ran"
         printf '{"type":"assistant","message":{"id":"msg_bash","model":"claude-sonnet-5-5","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"%s"}}],"usage":{"input_tokens":3,"output_tokens":5}},"parent_tool_use_id":null,"session_id":"s"}\n' "$(printf '%s' "$cmd" | esc)"
         printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"%s"}]},"ak_fake_ran":"%s","ak_fake_output_bytes":%s,"session_id":"s"}\n' "$(printf '%s' "$output" | esc)" "$(printf '%s' "$ran" | esc)" "$(printf '%s' "$output" | wc -c | tr -d ' ')"
+        cat "$here/stream/success.jsonl"
+        exit 0
+        ;;
+    pep)
+        # E6-S5: emula el ciclo PreToolUse de la CLI con TODOS los hooks de --settings cuyo
+        # matcher coincide (en orden): código 2 bloquea (stderr es el motivo); código 0 con
+        # `permissionDecision: deny` bloquea y `continue: false` termina la corrida;
+        # `updatedInput.command` reescribe; cualquier otro código es error no bloqueante y la
+        # tool sigue (así falla abierto la CLI real, ADR-0029 D4).
+        # FAKE_TOOL_NAME (Bash), FAKE_TOOL_INPUT (objeto JSON, se pasa tal cual como texto) y
+        # FAKE_TOOL_DRY=1: aunque los hooks permitan, no ejecuta nada (casos R3, L-078).
+        settings=""
+        prev=""
+        for a in "$@"; do
+            if [ "$prev" = "--settings" ]; then settings="$a"; fi
+            prev="$a"
+        done
+        tool="${FAKE_TOOL_NAME:-Bash}"
+        input="${FAKE_TOOL_INPUT:?FAKE_TOOL_INPUT}"
+        esc() {
+            tr -d '\000-\010\013-\037' | tr '\t' ' ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' |
+                { sep=''; while IFS= read -r line || [ -n "$line" ]; do printf '%s%s' "$sep" "$line"; sep='\n'; done; }
+        }
+        event="$(printf '{"session_id":"s","hook_event_name":"PreToolUse","tool_name":"%s","tool_input":%s,"tool_use_id":"toolu_pep1","cwd":"%s"}' "$tool" "$input" "$PWD")"
+        blocked=""
+        stop=""
+        rewritten=""
+        reason=""
+        matcher=""
+        while IFS= read -r line; do
+            case "$line" in
+                *'"matcher":'*) matcher="$(printf '%s' "$line" | sed -n 's/.*"matcher": *"\([^"]*\)".*/\1/p')" ;;
+                *'"command":'*)
+                    hook="$(printf '%s' "$line" | sed -n 's/.*"command": *"\(.*\)",\{0,1\}$/\1/p' | sed 's/",$//; s/"$//')"
+                    if [ "$matcher" != "*" ] && [ "$matcher" != "$tool" ]; then continue; fi
+                    start="$(date +%s%N)"
+                    set +e
+                    out="$(printf '%s' "$event" | bash -c "$hook" 2>/tmp/fake-hook-err)"
+                    rc=$?
+                    set -e
+                    ms=$(( ($(date +%s%N) - start) / 1000000 ))
+                    case "$hook" in *ak-pep*) [ -n "$record" ] && printf '%s\n' "$ms" > "$record/pep_hook_ms" ;; esac
+                    if [ "$rc" = 2 ]; then
+                        blocked=1
+                        reason="$(cat /tmp/fake-hook-err)"
+                    elif [ "$rc" = 0 ]; then
+                        if printf '%s' "$out" | grep -q '"permissionDecision":"deny"'; then
+                            blocked=1
+                            reason="$(printf '%s' "$out" | sed -n 's/.*"permissionDecisionReason":"\([^"]*\)".*/\1/p')"
+                        fi
+                        if printf '%s' "$out" | grep -q '"continue":false'; then stop=1; fi
+                        r="$(printf '%s' "$out" | sed -n 's/.*"updatedInput":{"command":"\([^"]*\)"}.*/\1/p')"
+                        [ -n "$r" ] && rewritten="$r"
+                    fi
+                    ;;
+            esac
+        done < <(grep -E '"(matcher|command)":' "$settings")
+        if [ -n "$blocked" ]; then
+            ran="(bloqueado por un hook)"
+            output="$reason"
+        elif [ "${FAKE_TOOL_DRY:-}" = 1 ] || [ "$tool" != Bash ]; then
+            ran="(permitido, sin ejecutar)"
+            output="ok"
+        else
+            cmd="$(printf '%s' "$input" | sed -n 's/.*"command": *"\([^"]*\)".*/\1/p')"
+            ran="${rewritten:-$cmd}"
+            output="$(bash -c "$ran" 2>&1 || true)"
+        fi
+        if [ -n "$record" ]; then
+            printf '%s\n' "$ran" > "$record/pep_ran"
+            [ -n "$stop" ] && printf 'stop\n' > "$record/pep_stopped"
+        fi
+        printf '{"type":"assistant","message":{"id":"msg_pep","model":"claude-sonnet-5-5","content":[{"type":"tool_use","id":"toolu_pep1","name":"%s","input":%s}],"usage":{"input_tokens":3,"output_tokens":5}},"parent_tool_use_id":null,"session_id":"s"}\n' "$tool" "$input"
+        printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_pep1","content":"%s","is_error":%s}]},"session_id":"s"}\n' "$(printf '%s' "$output" | esc)" "$([ -n "$blocked" ] && echo true || echo false)"
         cat "$here/stream/success.jsonl"
         exit 0
         ;;

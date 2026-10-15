@@ -173,10 +173,10 @@ sandbox-build tag="ak-sandbox:dev":
 sandbox-verify:
     scripts/sandbox-verify.sh
 
-# Imagen de TEST del sandbox: ak-sandbox:dev + el `claude` FALSO en /opt/fake-claude (E3-S1)
+# Imagen de TEST del sandbox: ak-sandbox:dev + el `claude` FALSO en /opt/fake-claude (E3-S1) y el PEP (E6-S5)
 sandbox-test-image:
     docker image inspect ak-sandbox:dev >/dev/null 2>&1 || scripts/sandbox-build.sh ak-sandbox:dev
-    docker build -q -f infra/sandbox/test.Dockerfile -t "$AK_SANDBOX_TEST_IMAGE" crates/drivers/tests/fixtures
+    docker build -q -f infra/sandbox/test.Dockerfile -t "$AK_SANDBOX_TEST_IMAGE" .
 
 # Imagen del proxy de egress con lista blanca (infra/egress, ADR-0019)
 egress-build:

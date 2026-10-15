@@ -367,6 +367,7 @@ dependencies = [
  "ak-domain",
  "ak-drivers",
  "ak-ledger",
+ "ak-policy",
  "ak-rules",
  "ak-scheduler",
  "ak-store",

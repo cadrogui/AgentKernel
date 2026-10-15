@@ -862,3 +862,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: toda consulta a `pg_locks` (o a otras vistas globales como `pg_stat_activity`) en un test filtra por `database = (SELECT oid FROM pg_database WHERE datname = current_database())`.
 - Trigger: un test que mira `pg_locks` o `pg_stat_activity`.
 - Aplicaciones: 1
+
+### L-320 · Un hook de la CLI que no sale con 2 deja pasar la herramienta · 2026-10-15 · estado: ACTIVA
+- Síntoma: al diseñar el PEP (E6-S5), un pánico de Rust (101), un binario ausente (127) o una señal en el hook habrían dejado correr la tool: la CLI trata todo código distinto de 2 como error no bloqueante (ADR-0029 D4).
+- Causa raíz: el contrato de hooks de la CLI falla abierto por defecto; "fallar cerrado" dentro del binario no alcanza si el binario no llega a correr.
+- Regla: todo hook de seguridad se declara como `<binario> ... || exit 2`, el binario instala un hook de pánico que hace `exit(2)`, tiene un plazo interno muy por debajo del `timeout` del hook y solo devuelve 0 con una decisión explícita. El falso de los tests emula la semántica de códigos de la CLI (otros códigos no bloquean) para que el envoltorio quede probado.
+- Trigger: un hook nuevo en los settings de la corrida, o un cambio en `ak_supervisor::pep`.
+- Aplicaciones: 1
+
+### L-321 · El puerto del Postgres paralelo puede estar tomado por otro agente · 2026-10-15 · estado: ACTIVA
+- Síntoma: `just db-up` falló con "port is already allocated" en el puerto elegido para el Postgres propio.
+- Causa raíz: se eligió el puerto sin mirar los que ya publican los contenedores de otros agentes.
+- Regla: antes de `db-up`, listar los puertos publicados (`docker ps --format '{{.Ports}}'`) y elegir uno libre; el script de entorno del agente lo fija en un solo lugar.
+- Trigger: levantar un Postgres propio en un worktree paralelo.
+- Aplicaciones: 1
