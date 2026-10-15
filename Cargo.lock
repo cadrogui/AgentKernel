@@ -57,6 +57,22 @@ dependencies = [
 [[package]]
 name = "ak-broker"
 version = "0.0.0"
+dependencies = [
+ "ak-domain",
+ "ak-policy",
+ "ak-store",
+ "ak-telemetry",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "ak-channels-slack"

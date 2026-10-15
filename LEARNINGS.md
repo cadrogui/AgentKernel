@@ -862,3 +862,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: toda consulta a `pg_locks` (o a otras vistas globales como `pg_stat_activity`) en un test filtra por `database = (SELECT oid FROM pg_database WHERE datname = current_database())`.
 - Trigger: un test que mira `pg_locks` o `pg_stat_activity`.
 - Aplicaciones: 1
+
+### L-300 · Reincidencia de la convención de worktree aislado (L-016) por no leer CLAUDE.md entero · 2026-10-15 · estado: ACTIVA
+- Síntoma: en E6-S4 la guarda del worktree aislado rechazó `cd ... ; git log`, `source env.sh`, un `grep` con glob y un `sed -i "$f"`. Se perdieron cuatro idas y vueltas.
+- Causa raíz: la convención ya estaba promovida en CLAUDE.md ("Agente en un worktree aislado"), pero solo se leyeron las secciones que nombraba el pedido del coordinador.
+- Regla: antes del primer comando en un worktree aislado, leer la lista de "Convenciones del workspace" de CLAUDE.md. El entorno del Postgres propio se exporta en línea en cada comando, nunca con `source`.
+- Trigger: el primer comando de shell de un agente con worktree aislado.
+- Aplicaciones: 1
+
+### L-301 · Un registro de credencial SECURITY DEFINER concedido a la app no le da el secreto · 2026-10-15 · estado: ACTIVA
+- Síntoma: riesgo de diseño en E6-S4. `issue_credential` tiene que estar concedida a la app, porque el broker vive en el worker, y eso choca a primera vista con L-077.
+- Causa raíz: L-077 trata de funciones que otorgan poder por sí mismas. Acá el poder es el secreto, y lo produce el proveedor en Rust, que solo acepta un `Grant` construido después del PDP y del registro.
+- Regla: cuando una función de la base solo registra la emisión de una capacidad que otorga otro componente, se le puede conceder a la app si la guarda de la tabla acota lo peor que la app puede registrar (corrida activa, vencimiento, R3 con aprobación). Hay que documentar en el ADR qué puede hacer un proceso comprometido con ella.
+- Trigger: `GRANT EXECUTE ... TO agentkernel_app` sobre una función que registra credenciales, tokens o aprobaciones.
+- Aplicaciones: 1
