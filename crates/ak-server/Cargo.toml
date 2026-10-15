@@ -10,16 +10,21 @@ workspace = true
 
 [dependencies]
 ak-api = { workspace = true }
+ak-domain = { workspace = true }
 ak-hooks = { workspace = true }
 ak-ingress = { workspace = true }
+ak-ledger = { workspace = true }
 ak-policy = { workspace = true }
 ak-rules = { workspace = true }
 ak-store = { workspace = true }
 ak-telemetry = { workspace = true }
 axum = { workspace = true }
+chrono = { workspace = true }
+# Fuente oficial de deprecaciones de modelos (E5-S5, ADR-0036 §3).
+reqwest = { workspace = true, features = ["rustls"] }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time"] }
 tracing = { workspace = true }
-
-[dev-dependencies]
-sqlx = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
