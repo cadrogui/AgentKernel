@@ -6,6 +6,7 @@
   {"source": "internal", "kind": "worker.daily_cap_reached", "payload": {"started": 5}},
   {"source": "internal", "kind": "role.paused", "payload": {"role": "dev"}},
   {"source": "internal", "kind": "role.resumed", "payload": {"role": "dev", "reason": "usage_limit"}},
+  {"source": "internal", "kind": "quota.escalated", "payload": {"profile": "subscription", "rejections": 5}},
   {"source": "internal", "kind": "quota.warning", "payload": {"profile": "subscription", "limit_type": "five_hour", "threshold": "warn"}},
   {"source": "internal", "kind": "rules.unmatched", "payload": {"reason": "no_rule"}},
   {"source": "internal", "kind": "router.decision_mismatch", "payload": {"consumer": "router", "same_table": true}},

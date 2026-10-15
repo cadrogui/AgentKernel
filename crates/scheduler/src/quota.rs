@@ -37,6 +37,9 @@ pub struct QuotaRun {
     pub roles: Vec<String>,
 }
 
+/// Rechazos seguidos sin `resets_at` tras los que se emite `quota.escalated` (QA D4).
+pub const ESCALATE_AFTER_REJECTIONS: i16 = 5;
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QuotaReport {
     pub holds: Vec<RoleHold>,
@@ -119,7 +122,38 @@ impl Scheduler {
             u32::try_from(step).unwrap_or(1),
             jitter,
         );
+        if limit.resets_at.is_none() && step == ESCALATE_AFTER_REJECTIONS {
+            // QA D4: un rechazo sin reinicio que no cede necesita a un humano (una sola vez).
+            emit_internal(
+                conn,
+                run.tenant_id,
+                "quota.escalated",
+                Some(format!("quota.escalated:{}:{}:{}", run.profile, run.role, run.run_id)),
+                run.correlation_id,
+                now,
+                serde_json::json!({
+                    "profile": run.profile,
+                    "role": run.role,
+                    "rejections": step,
+                    "notification": {
+                        "kind": "quota.escalated",
+                        "text": format!(
+                            "La suscripción rechazó {step} corridas seguidas sin hora de reinicio; revisar la cuenta."
+                        ),
+                    },
+                }),
+                format!("internal:quota/{}", run.profile),
+            )
+            .await?;
+        }
         for role in &run.roles {
+            // Un hold `usage_limit` vigente no se acorta (guarda de la base, QA D1).
+            let until = match quota::latest_hold(conn, run.tenant_id, role).await? {
+                Some(prev) if prev.reason == HoldReason::UsageLimit && prev.until > now => {
+                    until.max(prev.until)
+                }
+                _ => until,
+            };
             let hold = quota::insert_hold(
                 conn,
                 &NewRoleHold {
@@ -245,8 +279,8 @@ impl Scheduler {
             match spec {
                 Some(spec) => {
                     let same = latest.as_ref().is_some_and(|h| {
-                        h.min_priority == spec.min_priority
-                            && h.until == spec.until
+                        (h.min_priority == spec.min_priority && h.until == spec.until
+                            || h.reason == HoldReason::UsageLimit)
                             && h.until > now
                     });
                     if same {
@@ -275,8 +309,8 @@ impl Scheduler {
                     };
                     // Un rechazo real solo lo levanta la sonda, después de vencer: una corrida
                     // vieja que termina tarde no lo acorta.
-                    if !allowed_seen || (prev.reason == HoldReason::UsageLimit && prev.until > now)
-                    {
+                    // Solo un hold ya vencido, con una observación `allowed` posterior (QA D1).
+                    if !allowed_seen || prev.until > now {
                         continue;
                     }
                     quota::insert_hold(

@@ -386,7 +386,7 @@ async fn usage_limit_without_reset_backs_off_up_to_two_hours(pool: PgPool) {
     let (scheduler, clock) = manual(&app).await;
     let run_id = finished_run(&scheduler, &app, tenant).await;
     let mut minutes = Vec::new();
-    for _ in 0..5 {
+    for _ in 0..6 {
         let mut r = run(
             tenant,
             run_id,
@@ -405,7 +405,16 @@ async fn usage_limit_without_reset_backs_off_up_to_two_hours(pool: PgPool) {
         let report = scheduler.record_quota(&r).await.unwrap();
         minutes.push((report.holds[0].until - clock.now()).num_minutes());
     }
-    assert_eq!(minutes, [15, 30, 60, 120, 120]);
+    assert_eq!(minutes, [15, 30, 60, 120, 120, 120]);
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM events WHERE kind = 'quota.escalated'"
+        )
+        .await,
+        1,
+        "aviso escalado una sola vez (QA D4)"
+    );
 }
 
 /// L-067: grants mínimos y guardas de las dos tablas, conectados como la aplicación.
@@ -523,10 +532,43 @@ async fn quota_tables_guard_against_the_app(pool: PgPool) {
             .unwrap(),
         (true, false)
     );
-    assert_eq!(
-        insert("now() + interval '1 day'", "release", 0)
+    // QA D1: la app no levanta ni acorta un hold con una fila nueva.
+    assert!(insert("now()", "release", 0).await.is_err(), "hold vigente");
+    assert!(
+        insert("now() + interval '2 hours'", "usage_limit", 4)
             .await
-            .unwrap(),
-        (true, true)
+            .is_ok()
     );
+    assert!(
+        insert("now() + interval '1 hour'", "quota", 4)
+            .await
+            .is_err(),
+        "acorta"
+    );
+    assert!(
+        insert("now() + interval '3 hours'", "usage_limit", 2)
+            .await
+            .is_err(),
+        "afloja"
+    );
+    assert!(
+        insert("now() + interval '3 hours'", "usage_limit", 4)
+            .await
+            .is_ok()
+    );
+    sqlx::query(
+        "UPDATE role_holds SET until = (SELECT max(observed_at) FROM provider_quota)
+             + interval '1 microsecond'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        insert("now()", "release", 0).await.is_err(),
+        "sin observación posterior"
+    );
+    quota::record(&mut conn, tenant, PROFILE, ROLE, run_id, &s, None)
+        .await
+        .unwrap();
+    assert_eq!(insert("now()", "release", 0).await.unwrap(), (true, true));
 }

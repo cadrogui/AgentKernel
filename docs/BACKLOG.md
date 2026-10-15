@@ -409,8 +409,8 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 - Objetivo: no agotar la ventana de 5 h (ni la semanal) por sorpresa y, si se agota, volver a trabajar sin intervención humana.
 - Alcance: parsear todas las `rate_limit_event` (con `utilization`); tabla `provider_quota` con la última observación por ventana y la EWMA de costo por corrida del rol; `QuotaGate` puro en `ak-domain` con umbrales de aviso y reserva y una ventana de diferimiento (5 h y semanal; gana la más restrictiva; valores por defecto en código y sobrescribibles en `policies/quota.toml`); `role_holds` persistidos, que la consulta de accionables excluye; reanudación por vencimiento del hold (`resets_at` + margen + jitter, o backoff de 15/30/60 min con tope de 2 h si no hay `resets_at`); las corridas rechazadas por cuota no cuentan intentos ni para el tope diario; eventos `quota.warning`, `role.paused` (con `until`) y `role.resumed`; se elimina la pausa en memoria del worker.
 - Criterios de aceptación:
-  - Dada una observación de la ventana de 5 h al 85% y un issue no urgente, cuando el scheduler decide, entonces no crea job hasta `resets_at` y se emite un solo `quota.warning` para esa ventana.
-  - Dado el mismo 85% y un incidente `critical`, cuando el scheduler decide, entonces el job se crea.
+  - Dada una observación de la ventana de 5 h al 85% y un issue no urgente, cuando el scheduler decide, entonces el job queda en cola sin arrendarse (el checkout lo frena) hasta `resets_at` y se emite un solo `quota.warning` para esa ventana.
+  - Dado el mismo 85% y un incidente `critical`, cuando el scheduler decide, entonces el job se arrienda.
   - Dada una corrida rechazada con `UsageLimit` y `resets_at` = T, cuando pasa T + margen, entonces el issue vuelve a correr sin intervención, sin intento consumido, y la primera observación `allowed` emite `role.resumed`.
   - Dado un worker reiniciado durante un hold, cuando arranca, entonces el rol sigue en hold hasta `until` (no hay estado en memoria).
   - Dado un `UsageLimit` sin `resets_at`, cuando se repite el rechazo, entonces los holds siguen el backoff 15/30/60 min con tope de 2 h.
