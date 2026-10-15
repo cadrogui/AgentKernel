@@ -889,3 +889,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: en un worktree de agente (`.claude/worktrees/`), el justfile exige `DATABASE_URL`, `AK_APP_DATABASE_URL` y `AK_ADMIN_DATABASE_URL` y aborta si faltan. Los scripts de entorno abortan si no encuentran su archivo o su worktree, nunca siguen en el directorio actual.
 - Trigger: un agente corriendo `just` en un worktree; un `source` de un script de entorno.
 - Aplicaciones: 1
+
+### L-252 · Los `target/` de los worktrees llenaron el disco y tumbaron Docker · 2026-10-15 · estado: PROMOVIDA (CLAUDE.md, "Agentes en paralelo")
+- Síntoma: "no space left on device"; Docker Desktop no arrancaba ("unable to start", API 500) y varios agentes no pudieron validar ni hacer `down -v`.
+- Causa raíz: cada worktree compila su propio `target/` de Rust (5–25 GB) y ninguno se borraba al terminar; con ~28 worktrees, más el `target/` principal, los clones de QA y Docker, el proyecto llegó a ~600 GB.
+- Regla: al cerrar una historia, borrar el `target/` del worktree y de los clones de QA; el coordinador borra los `target/` de las ramas mergeadas y vigila `df -h` en cada tanda (abortar lanzamientos con menos de 100 GB libres).
+- Trigger: lanzar una tanda nueva; mergear una rama.
+- Aplicaciones: 1

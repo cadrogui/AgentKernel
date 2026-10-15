@@ -149,6 +149,7 @@ Convenciones del workspace:
 - Cada agente usa un subdirectorio propio del scratchpad (`<historia>-<id corto>/`), nunca archivos sueltos con nombres genéricos (`env.sh`, `ak.sh`, `run.sh`). Los scripts que fijan entorno hacen `cd <worktree> || exit 1` y verifican el worktree antes de cada corrida.
 - Cada agente usa su propio Postgres (`COMPOSE_PROJECT_NAME` y `AK_PG_PORT` propios) y lo baja con `down -v` al terminar. Nunca se tocan contenedores ajenos (`valenthir-*`, `agentkernel-postgres-1` ni `ak.owner` de otro).
 - El coordinador preasigna a cada agente su número de ADR, su rango de LEARNINGS y su rango de timestamps de migración.
+- **Disco:** cada worktree compila su propio `target/` (5–25 GB). Al terminar la historia, el agente borra su `target/` y los de sus clones de QA, baja su Postgres con `down -v` y borra sus imágenes de test. El 2026-10-15 los `target/` de ~28 worktrees llenaron el disco de 1 TB y tumbaron Docker Desktop (L-252).
 - **Nunca se escriben ni se manejan comandos peligrosos (casos de prueba de riesgo, payloads de ataque) a través de una shell**: ni here-docs, ni `echo`/`printf`, ni `eval`. Se escriben con la herramienta Write y solo se clasifican como texto. Los ataques que sí se ejecutan van dentro de un contenedor desechable, sin red y sin montar `~` (incidente del 2026-10-06, L-078).
 
 ## 4. Workflow operativo de cada tarea
