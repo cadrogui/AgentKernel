@@ -158,7 +158,7 @@ async fn red_ci_requeues_with_the_failed_checks_and_green_closes_with_issue_done
 
 /// Commit vacío determinista (fechas y autor fijos): su id se conoce antes de la corrida, así
 /// que el rol puede fijarlo como base aunque el repo lo cree el "agente".
-const BASE_COMMIT: &str = "GIT_AUTHOR_DATE=@1700000000 GIT_COMMITTER_DATE=@1700000000 git -c user.name=t -c user.email=t@t.invalid -c commit.gpgsign=false commit -q --allow-empty -m base";
+const BASE_COMMIT: &str = "GIT_AUTHOR_DATE='@1700000000 +0000' GIT_COMMITTER_DATE='@1700000000 +0000' git -c user.name=t -c user.email=t@t.invalid -c commit.gpgsign=false commit -q --allow-empty -m base";
 
 fn base_commit_id() -> String {
     let dir = tempfile::tempdir().unwrap();

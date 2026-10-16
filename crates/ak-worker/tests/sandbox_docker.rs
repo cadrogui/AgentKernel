@@ -182,7 +182,7 @@ async fn verifiers_run_in_their_own_container_with_less_privileges(pool: PgPool)
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 #[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
 async fn the_diff_verifier_sees_hidden_changes_in_the_container(pool: PgPool) {
-    const BASE_COMMIT: &str = "GIT_AUTHOR_DATE=@1700000000 GIT_COMMITTER_DATE=@1700000000 git -c user.name=t -c user.email=t@t.invalid -c commit.gpgsign=false commit -q --allow-empty -m base";
+    const BASE_COMMIT: &str = "GIT_AUTHOR_DATE='@1700000000 +0000' GIT_COMMITTER_DATE='@1700000000 +0000' git -c user.name=t -c user.email=t@t.invalid -c commit.gpgsign=false commit -q --allow-empty -m base";
     let tmp = tempfile::tempdir().unwrap();
     let out = std::process::Command::new("/bin/sh")
         .args([
