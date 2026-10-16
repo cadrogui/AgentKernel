@@ -54,6 +54,18 @@ pub fn check_command(command: &str) -> HostVerdict {
     }
     let mut unknown_text = Vec::new();
     for words in &commands {
+        // `env -S "…"` deja todo el comando en una sola palabra: se revisa como comando.
+        let unwrapped = strip_wrappers(words);
+        if unwrapped
+            .first()
+            .is_some_and(|w| w.contains(char::is_whitespace))
+            && let HostVerdict::Deny(reason) = check_command(&unwrapped.join(" "))
+        {
+            return HostVerdict::Deny(reason);
+        }
+        if let Some(reason) = xargs_recursive_rm(words, unwrapped) {
+            return HostVerdict::Deny(reason);
+        }
         if let Some(Container::Escapes(reason)) = container(words) {
             return HostVerdict::Deny(reason);
         }
@@ -91,6 +103,22 @@ pub fn check_command(command: &str) -> HostVerdict {
         ));
     }
     HostVerdict::Allow
+}
+
+/// `xargs … rm -r`: los destinos llegan por stdin (`echo ~ | xargs rm -rf`) y el clasificador
+/// ve un `rm` sin rutas.
+fn xargs_recursive_rm(words: &[String], unwrapped: &[String]) -> Option<String> {
+    let prefix = &words[..words.len() - unwrapped.len()];
+    let via_xargs = prefix.iter().any(|w| w.rsplit('/').next() == Some("xargs"));
+    let (program, args) = unwrapped.split_first()?;
+    let recursive = args.iter().any(|a| {
+        a == "--recursive" || (a.starts_with('-') && !a.starts_with("--") && a.contains(['r', 'R']))
+    });
+    (via_xargs && program.rsplit('/').next() == Some("rm") && recursive).then(|| {
+        "`xargs rm -r` borra rutas que llegan por stdin y no se pueden revisar; lista los \
+         destinos explícitos"
+            .to_owned()
+    })
 }
 
 /// `aws`/`gcloud`/`az`/`kubectl` en posición de comando (también tras `sudo`, `env`, `xargs`
@@ -158,6 +186,8 @@ fn routine_cleanup(words: &[String]) -> bool {
             !paths.is_empty()
                 && paths.iter().all(|p| {
                     (*p == "target" || p.ends_with("/target"))
+                        && (!p.starts_with('/')
+                            || p.split('/').filter(|c| !c.is_empty()).count() >= 2)
                         && !p
                             .split('/')
                             .any(|c| c == ".." || c == "." || c.starts_with('~'))
@@ -208,9 +238,21 @@ fn compose_down_of_own_project(rest: &[&str], project_env: Option<&str>) -> bool
     }
     subcommand == Some("down")
         && !projects.is_empty()
-        && projects
-            .iter()
-            .all(|p| !p.is_empty() && !p.eq_ignore_ascii_case(SHARED_COMPOSE_PROJECT))
+        && projects.iter().all(|p| {
+            let name = normalized_project(p);
+            !name.is_empty() && name != SHARED_COMPOSE_PROJECT
+        })
+}
+
+/// Como compose: minúsculas, solo `[a-z0-9_-]` y sin `-`/`_` al principio (`AgentKernel.` es
+/// `agentkernel`).
+fn normalized_project(name: &str) -> String {
+    name.to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .collect::<String>()
+        .trim_start_matches(['-', '_'])
+        .to_owned()
 }
 
 /// Proyecto de compose del Postgres compartido (5433): nunca se baja con `down -v`.

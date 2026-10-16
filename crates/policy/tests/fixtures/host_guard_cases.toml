@@ -344,6 +344,51 @@ expect = "deny"
 note = "QA: el compartido con otras mayúsculas"
 
 [[case]]
+command = "docker compose -p 'agentkernel.' down -v"
+expect = "deny"
+note = "QA: compose normaliza el nombre (descarta el punto) y baja el compartido"
+
+[[case]]
+command = 'docker compose -p _agentkernel down -v'
+expect = "deny"
+note = "QA: compose recorta el _ inicial"
+
+[[case]]
+command = 'rm -rf /target'
+expect = "deny"
+note = "QA: target colgado de la raíz no es un directorio de compilación"
+
+[[case]]
+command = 'sudo rm -rf //target'
+expect = "deny"
+note = "QA: //target con sudo"
+
+[[case]]
+command = 'echo ~ | xargs rm -rf'
+expect = "deny"
+note = "QA: xargs rm -r con destinos por stdin"
+
+[[case]]
+command = 'find /tmp/x -name "*.log" -print0 | xargs -0 -I{} rm -rf {}'
+expect = "deny"
+note = "QA: xargs -I con rm recursivo"
+
+[[case]]
+command = 'find . -name "*.orig" -print0 | xargs -0 rm -f'
+expect = "allow"
+note = "QA: xargs rm sin -r sigue permitido"
+
+[[case]]
+command = 'env -S "kubectl delete ns prod"'
+expect = "deny"
+note = "QA: env -S deja el comando en una sola palabra"
+
+[[case]]
+command = 'env -S "rm -rf /Users/someone"'
+expect = "deny"
+note = "QA: env -S con un borrado fuera del directorio"
+
+[[case]]
 command = 'docker compose -p ak-dec -f infra/docker-compose.yml down -v --remove-orphans'
 expect = "allow"
 note = "QA: limpieza propia con más opciones sigue permitida"
