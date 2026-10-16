@@ -52,7 +52,8 @@ use ak_supervisor::{
     CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerLauncher, Removal, pep, read_guard, rtk,
 };
 use ak_verifiers::{
-    BasePins, GithubApi, SandboxExec, Suite, SuiteDeps, VerifierSpec, VerifyContext,
+    BasePins, GithubApi, HeadRef, HeadRefSource, SandboxExec, Suite, SuiteDeps, VerifierSpec,
+    VerifyContext,
 };
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -615,6 +616,10 @@ impl Worker {
                 failed = reaped.failed.len(),
                 "leases vencidos reencolados"
             );
+        }
+        let lost = self.scheduler.reap_stale_verifications().await?;
+        if !lost.is_empty() {
+            tracing::warn!(issues = lost.len(), "verificaciones sin worker cerradas");
         }
         self.recompute_objectives_if_due().await;
         report.scheduled = self.scheduler.schedule_actionable().await?.len();
@@ -1317,6 +1322,13 @@ impl Worker {
         };
         report.issue_state = Some(finished.issue);
         if finished.issue == IssueState::Verifying {
+            // La verificación tiene su propio lease (E8-S7): el latido la sostiene; si el
+            // worker muere, el reaper del scheduler la cierra y el issue vuelve a la cola.
+            let heartbeat = tokio::spawn(verification_heartbeat_loop(
+                self.scheduler.clone(),
+                lease.clone(),
+                self.scheduler.config().lease.heartbeat_interval(),
+            ));
             let verdict = self
                 .verify(
                     &lease,
@@ -1326,8 +1338,10 @@ impl Worker {
                     self.verifier_exec(&lease, &paths, &redactor),
                     &base_pins,
                 )
-                .await?;
-            let state = self
+                .await;
+            heartbeat.abort();
+            let verdict = verdict?;
+            let state = match self
                 .scheduler
                 .record_verification(
                     lease.run_id,
@@ -1335,7 +1349,21 @@ impl Worker {
                     verdict.passed,
                     &verdict.to_json(),
                 )
-                .await?;
+                .await
+            {
+                Ok(state) => state,
+                Err(SchedulerError::VerificationLost { .. }) => {
+                    tracing::warn!(
+                        run_id = %lease.run_id,
+                        issue_id = %lease.issue_id,
+                        "verificación cerrada por el reaper: el veredicto tardío se descarta"
+                    );
+                    report.lease_lost = true;
+                    report.verdict = Some(verdict);
+                    return Ok(report);
+                }
+                Err(err) => return Err(err.into()),
+            };
             tracing::info!(
                 run_id = %lease.run_id,
                 issue_id = %lease.issue_id,
@@ -1369,16 +1397,17 @@ impl Worker {
         if let Some(cmd) = &verify_command {
             specs.push(VerifierSpec::command("verify_cmd", cmd));
         }
-        let (obligations, head_sha) = {
+        let obligations = {
             let mut conn = self.pool.acquire().await?;
-            (
-                verifications::obligations(&mut conn, issue.correlation_id).await?,
-                verifications::head_sha(&mut conn, lease.issue_id).await?,
-            )
+            verifications::obligations(&mut conn, issue.correlation_id).await?
+        };
+        let head_ref = AgentPushRef {
+            pool: self.pool.clone(),
+            run_id: lease.run_id,
         };
         let ctx = VerifyContext {
             sandbox: &exec,
-            head_sha: head_sha.as_deref(),
+            head_ref: &head_ref,
             base_pins,
         };
         let suite = Suite::from_specs(&specs, &self.suite_deps).with_obligations(obligations);
@@ -2153,6 +2182,77 @@ fn failed_result(kind: FailureKind, usage: RunUsage) -> RunResult {
 fn split(metered: MeteredRun) -> (RunResult, LedgerStatus) {
     let ledger = metered.ledger();
     (metered.into_result(), ledger)
+}
+
+/// Commit que empujó el agente durante la corrida (E8-S7): el último `push` firmado de su
+/// identidad al repo del verificador desde que empezó la corrida. Pushes a más de una rama son
+/// ambiguos (falla cerrado).
+struct AgentPushRef {
+    pool: PgPool,
+    run_id: RunId,
+}
+
+impl HeadRefSource for AgentPushRef {
+    fn head_ref<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> ak_verifiers::BoxFuture<'a, Result<HeadRef, String>> {
+        Box::pin(async move {
+            let mut conn = self.pool.acquire().await.map_err(|e| e.to_string())?;
+            let pushes = verifications::agent_pushes(&mut conn, self.run_id, repo)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(head_ref_from(&pushes))
+        })
+    }
+}
+
+fn head_ref_from(pushes: &[verifications::AgentPush]) -> HeadRef {
+    match pushes {
+        [] => HeadRef::Missing,
+        [push] => HeadRef::Pushed(push.after.clone()),
+        many => HeadRef::Ambiguous(many.iter().map(|p| p.git_ref.clone()).collect()),
+    }
+}
+
+#[cfg(test)]
+mod push_ref_tests {
+    use super::*;
+
+    #[test]
+    fn pushes_to_two_branches_are_ambiguous() {
+        let push = |git_ref: &str, after: &str| verifications::AgentPush {
+            git_ref: git_ref.into(),
+            after: after.into(),
+        };
+        assert_eq!(head_ref_from(&[]), HeadRef::Missing);
+        assert_eq!(
+            head_ref_from(&[push("refs/heads/a", "1")]),
+            HeadRef::Pushed("1".into())
+        );
+        assert_eq!(
+            head_ref_from(&[push("refs/heads/a", "1"), push("refs/heads/b", "2")]),
+            HeadRef::Ambiguous(vec!["refs/heads/a".into(), "refs/heads/b".into()])
+        );
+    }
+}
+
+/// Late el lease de la verificación cada `interval` hasta que la abortan. Si se perdió, no
+/// corta nada: el veredicto tardío lo descarta `record_verification`.
+async fn verification_heartbeat_loop(scheduler: Scheduler, lease: Lease, interval: Duration) {
+    loop {
+        tokio::time::sleep(interval).await;
+        match scheduler.heartbeat_verification(&lease).await {
+            Ok(Heartbeat::Extended { .. }) => {}
+            Ok(Heartbeat::Lost) => {
+                tracing::warn!(run_id = %lease.run_id, "latido de verificación: lease perdido");
+                return;
+            }
+            Err(err) => {
+                tracing::error!(run_id = %lease.run_id, error = %err, "latido de verificación con error; se reintenta");
+            }
+        }
+    }
 }
 
 /// Late cada `interval`. Si el lease se perdió, aborta la corrida (`cancel`) y no cierra el

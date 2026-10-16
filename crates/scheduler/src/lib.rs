@@ -58,6 +58,10 @@ pub enum SchedulerError {
     LeaseLost { job_id: JobId },
     #[error("el job {job_id} no está arrendado")]
     NotLeased { job_id: JobId },
+    /// La verificación de la corrida ya no es de este worker: su lease venció y el reaper la
+    /// cerró (E8-S7). El veredicto tardío se descarta.
+    #[error("la verificación de la corrida {run_id} ya fue cerrada por el reaper")]
+    VerificationLost { run_id: RunId },
     #[error("el issue {issue_id} no se puede encolar desde {state:?}")]
     NotSchedulable {
         issue_id: IssueId,
@@ -608,7 +612,8 @@ impl Scheduler {
 
     /// Veredicto de los verificadores de `run_id` (E8-S1, ADR-0042): registra la fila de
     /// `verifications` y aplica `verification_passed` o `verification_failed` en la misma
-    /// transacción. Sin fila no hay transición, y viceversa.
+    /// transacción. Sin fila no hay transición, y viceversa. Consume el lease de la
+    /// verificación; si ya no está, `VerificationLost` (E8-S7).
     pub async fn record_verification(
         &self,
         run_id: RunId,
@@ -618,6 +623,12 @@ impl Scheduler {
     ) -> Result<IssueState, SchedulerError> {
         let mut tx = self.pool.begin().await?;
         issues::get_for_update(&mut tx, issue_id).await?;
+        // Sin lease, el reaper ya cerró esta verificación (y el issue pudo volver a
+        // `verifying` con otra corrida): el veredicto tardío no decide nada.
+        if !verifications::take_lease(&mut tx, run_id).await? {
+            tx.rollback().await?;
+            return Err(SchedulerError::VerificationLost { run_id });
+        }
         verifications::insert(&mut tx, run_id, issue_id, passed, verdict).await?;
         if passed {
             self.passed_in(tx, issue_id).await
@@ -922,7 +933,90 @@ impl Scheduler {
             }
         };
         let finished = end_job(&mut tx, &job, job_event, run_event, run_outcome, now).await?;
+        if finished.issue == IssueState::Verifying
+            && let Some(run_id) = finished.run_id
+        {
+            // La verificación corre con el job ya cerrado: su propio lease, en la misma
+            // transacción que la transición (E8-S7).
+            let until = now + self.delta(self.config.lease.ttl)?;
+            verifications::insert_lease(
+                &mut tx,
+                run_id,
+                job.issue_id,
+                lease.worker_id.as_str(),
+                until,
+            )
+            .await?;
+        }
         self.close_with_breaker(tx, &job, finished, now).await
+    }
+
+    /// Extiende el lease de la verificación de la corrida `ttl` desde ahora. Llamar cada
+    /// `heartbeat_interval()` mientras corren los verificadores.
+    pub async fn heartbeat_verification(&self, lease: &Lease) -> Result<Heartbeat, SchedulerError> {
+        let mut conn = self.pool.acquire().await?;
+        let until = self.now(&mut conn).await? + self.delta(self.config.lease.ttl)?;
+        Ok(
+            match verifications::extend_lease(
+                &mut conn,
+                lease.run_id,
+                lease.worker_id.as_str(),
+                until,
+            )
+            .await?
+            {
+                Some(lease_until) => Heartbeat::Extended { lease_until },
+                None => Heartbeat::Lost,
+            },
+        )
+    }
+
+    /// Cierra las verificaciones trabadas (E8-S7): issues en `verifying` cuyo lease de
+    /// verificación venció hace más de `grace` (el worker murió o perdió la base). Registra un
+    /// veredicto `verification_lost` y aplica `verification_failed` en la misma transacción
+    /// (sin fila no hay transición): el issue vuelve a la cola contando un intento, o pasa a
+    /// `failed` si los agotó. Devuelve los issues cerrados.
+    pub async fn reap_stale_verifications(&self) -> Result<Vec<IssueId>, SchedulerError> {
+        let mut reaped = Vec::new();
+        for _ in 0..self.config.batch_size {
+            let mut tx = self.pool.begin().await?;
+            let now = self.now(&mut tx).await?;
+            let cutoff = now - self.delta(self.config.lease.grace)?;
+            let Some(stale) = verifications::lock_stale(&mut tx, cutoff, 1)
+                .await?
+                .into_iter()
+                .next()
+            else {
+                tx.rollback().await?;
+                break;
+            };
+            verifications::take_lease(&mut tx, stale.run_id).await?;
+            let verdict = serde_json::json!({
+                "passed": false,
+                "checks": [{
+                    "name": "verification",
+                    "kind": "verification",
+                    "passed": false,
+                    "reason": "verification_lost",
+                    "evidence": {
+                        "worker_id": stale.worker_id,
+                        "lease_until": stale.lease_until,
+                    },
+                }],
+            });
+            verifications::insert(&mut tx, stale.run_id, stale.issue_id, false, &verdict).await?;
+            let state = self.failed_in(tx, stale.issue_id).await?;
+            self.metrics.verifications_lost_total.inc();
+            tracing::warn!(
+                issue_id = %stale.issue_id,
+                run_id = %stale.run_id,
+                worker_id = ?stale.worker_id,
+                issue_state = ?state,
+                "verificación sin worker: cerrada como verification_lost"
+            );
+            reaped.push(stale.issue_id);
+        }
+        Ok(reaped)
     }
 
     /// Evalúa el breaker del issue (si quedó `queued`) y del rol con la corrida recién

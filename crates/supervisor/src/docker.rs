@@ -7,6 +7,7 @@ use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use ak_domain::RunId;
 use ak_drivers::{Invocation, Launcher, SandboxEnv, SandboxExit, SandboxHandle, kill_group};
@@ -30,6 +31,10 @@ pub const CLIENT_ENV: [&str; 8] = [
 ];
 
 const LABEL_RUN: &str = "ak.run_id";
+/// Cuánto se espera en `finish` a un contenedor que todavía no existe: si el cliente murió
+/// (tope vencido) con el `create` en vuelo, el daemon lo crea igual un poco después (QA de E8-S7).
+const LATE_CREATE_WAIT: Duration = Duration::from_secs(5);
+const LATE_CREATE_POLL: Duration = Duration::from_millis(100);
 const LABEL_OWNER: &str = "ak.owner";
 
 pub fn container_name(run_id: RunId) -> String {
@@ -566,7 +571,19 @@ impl Launcher for DockerLauncher {
     fn finish(&self, handle: &SandboxHandle) -> SandboxExit {
         match handle {
             SandboxHandle::Container { name, client_group } => {
-                let exit = match self.client.inspect(name) {
+                let mut found = self.client.inspect(name);
+                if found.is_none() {
+                    // Un contenedor con nombre nunca lleva `--rm`: si no está, el `create` no
+                    // terminó. Con el cliente muerto, el daemon igual puede crearlo después y
+                    // quedaría huérfano, con el nombre ocupado para el próximo verificador.
+                    kill_group(*client_group);
+                    let deadline = Instant::now() + LATE_CREATE_WAIT;
+                    while found.is_none() && Instant::now() < deadline {
+                        std::thread::sleep(LATE_CREATE_POLL);
+                        found = self.client.inspect(name);
+                    }
+                }
+                let exit = match found {
                     Some((owner, oom_killed)) if owner == self.owner => {
                         // Si falla, el reconciliador lo elimina en la próxima vuelta.
                         let _ = self.client.remove(name);

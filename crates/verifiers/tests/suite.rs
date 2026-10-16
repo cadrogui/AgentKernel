@@ -41,11 +41,15 @@ fn command(name: &str, run: &str) -> VerifierSpec {
     VerifierSpec::command(name, run)
 }
 
+/// Sin push del agente.
+static NO_REF: Option<String> = None;
+
 async fn verdict(specs: &[VerifierSpec], dir: &Path, sha: Option<&str>) -> ak_verifiers::Verdict {
     let exec = sandbox(dir);
+    let head = sha.map(str::to_owned);
     let ctx = VerifyContext {
         sandbox: &exec,
-        head_sha: sha,
+        head_ref: &head,
         base_pins: &BasePins::new(),
     };
     Suite::from_specs(specs, &deps("http://127.0.0.1:9"))
@@ -112,7 +116,7 @@ async fn failed_runs_never_run_verifiers_and_max_turns_needs_one() {
     let exec = sandbox(dir.path());
     let ctx = VerifyContext {
         sandbox: &exec,
-        head_sha: None,
+        head_ref: &NO_REF,
         base_pins: &BasePins::new(),
     };
     let suite = Suite::from_specs(
@@ -138,7 +142,7 @@ async fn policy_obligations_must_be_covered() {
     let exec = sandbox(dir.path());
     let ctx = VerifyContext {
         sandbox: &exec,
-        head_sha: None,
+        head_ref: &NO_REF,
         base_pins: &BasePins::new(),
     };
     let specs = [command("tests", "true")];
@@ -226,7 +230,7 @@ async fn check_with(
 ) -> ak_verifiers::Verdict {
     let ctx = VerifyContext {
         sandbox: exec,
-        head_sha: None,
+        head_ref: &NO_REF,
         base_pins: pins,
     };
     Suite::from_specs(std::slice::from_ref(spec), &deps("http://127.0.0.1:9"))
@@ -572,7 +576,7 @@ async fn an_oversized_verdict_is_bounded_before_reaching_the_database() {
     let exec = sandbox(repo);
     let ctx = VerifyContext {
         sandbox: &exec,
-        head_sha: None,
+        head_ref: &NO_REF,
         base_pins: &pins,
     };
     let v = Suite::from_specs(&specs, &deps("http://127.0.0.1:9"))
@@ -593,6 +597,160 @@ async fn an_oversized_verdict_is_bounded_before_reaching_the_database() {
         v.checks.iter().any(|c| c.evidence["ak_truncated"] == true),
         "{v:?}"
     );
+}
+
+// --- E8-S7: endurecimiento del diff ------------------------------------------------------
+
+/// El agente commitea el cambio prohibido y después restaura el árbol de trabajo: el diff del
+/// árbol da 0 archivos, pero el de `HEAD` lo ve (unión).
+#[tokio::test]
+async fn a_committed_change_restored_in_the_worktree_still_counts() {
+    let spec = diff_spec("main", &["infra/prod/"], None);
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec, repo).await;
+    let base = git_out(repo, &["rev-parse", "HEAD"]);
+    git(repo, &["checkout", "-q", "-b", "trabajo"]);
+    write(repo, "infra/prod/main.tf", "p\ncambio\n");
+    git(repo, &["commit", "-q", "-am", "x"]);
+    git(repo, &["checkout", "-q", &base, "--", "infra/prod/main.tf"]);
+    let v = check(&spec, repo, &pins).await;
+    assert_eq!(forbidden_paths(&v), vec!["infra/prod/main.tf"]);
+    assert_eq!(
+        v.checks[0].evidence["head_sha"],
+        git_out(repo, &["rev-parse", "HEAD"])
+    );
+
+    // Un HEAD sin commit (rama huérfana) no se puede comparar: falla cerrado.
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec, repo).await;
+    git(repo, &["checkout", "-q", "--orphan", "vacia"]);
+    let v = check(&spec, repo, &pins).await;
+    assert_eq!(v.reasons(), vec![FailReason::DiffUnavailable], "{v:?}");
+}
+
+/// Repo base con un submódulo en `at` (git solo ve su puntero).
+fn base_repo_with_submodule(at: &str) -> (tempfile::TempDir, tempfile::TempDir) {
+    let sub = tempfile::tempdir().unwrap();
+    git(sub.path(), &["init", "-q", "-b", "main"]);
+    write(sub.path(), "secreto.tf", "s\n");
+    git(sub.path(), &["add", "."]);
+    git(sub.path(), &["commit", "-q", "-m", "sub"]);
+    let dir = base_repo();
+    let url = sub.path().display().to_string();
+    git(
+        dir.path(),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &url,
+            at,
+        ],
+    );
+    git(dir.path(), &["commit", "-q", "-m", "submodulo"]);
+    (dir, sub)
+}
+
+/// Un gitlink de la base en (o encima de) una ruta prohibida: el diff no ve lo de adentro, así
+/// que no hay base que fijar (y si se fijó por id, el diff falla cerrado al verificar).
+#[tokio::test]
+async fn a_base_gitlink_covering_a_forbidden_path_fails_closed() {
+    for (at, forbidden) in [
+        ("infra/prod/modulo", "infra/prod/"),
+        ("infra/stage", "infra/stage/"),
+        ("vendor", "vendor/lib/secreto/"),
+    ] {
+        let (dir, _sub) = base_repo_with_submodule(at);
+        let repo = dir.path();
+        let spec = diff_spec("main", &[forbidden], None);
+        let pins = pin(&spec, repo).await;
+        match pins.get("diff") {
+            Some(BasePin::Unpinned(detail)) => assert!(detail.contains("gitlink"), "{detail}"),
+            other => panic!("{at}: tenía que quedar sin fijar: {other:?}"),
+        }
+        // Base por id en el rol y sin repo al empezar: fijada, pero el diff no pasa.
+        let sha = git_out(repo, &["rev-parse", "HEAD"]);
+        let by_id = diff_spec(&sha, &[forbidden], None);
+        let pins = pin(&by_id, tempfile::tempdir().unwrap().path()).await;
+        assert_eq!(pins.get("diff"), Some(&BasePin::Pinned(sha.clone())));
+        write(repo, &format!("{at}/nuevo.tf"), "n\n");
+        let v = check(&by_id, repo, &pins).await;
+        assert_eq!(
+            v.reasons(),
+            vec![FailReason::DiffUnavailable],
+            "{at}: {v:?}"
+        );
+        assert_eq!(v.checks[0].evidence["error"], "forbidden_gitlink");
+    }
+
+    // Un submódulo lejos de las rutas prohibidas no molesta.
+    let (dir, _sub) = base_repo_with_submodule("libs/externa");
+    let spec = diff_spec("main", &["infra/prod/"], Some(100));
+    let pins = pin(&spec, dir.path()).await;
+    assert!(
+        matches!(pins.get("diff"), Some(BasePin::Pinned(_))),
+        "{pins:?}"
+    );
+    assert!(check(&spec, dir.path(), &pins).await.passed);
+}
+
+/// `--numstat` no le cuenta líneas a un binario: cuenta por bytes.
+#[tokio::test]
+async fn a_binary_counts_by_bytes() {
+    let spec = diff_spec("main", &[], Some(1000));
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec, repo).await;
+    let blob: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(repo.join("datos.bin"), &blob).unwrap();
+    let v = check(&spec, repo, &pins).await;
+    assert_eq!(v.reasons(), vec![FailReason::DiffTooLarge], "{v:?}");
+    assert_eq!(v.checks[0].evidence["binary_bytes"], 100_000);
+    // También commiteado.
+    git(repo, &["add", "datos.bin"]);
+    git(repo, &["commit", "-q", "-m", "bin"]);
+    let v = check(&spec, repo, &pins).await;
+    assert_eq!(v.reasons(), vec![FailReason::DiffTooLarge], "{v:?}");
+}
+
+/// Un repo anidado nuevo aparece como una sola entrada: cuentan sus archivos y líneas. En un
+/// directorio que contiene una ruta prohibida, cuenta como tocarla.
+#[tokio::test]
+async fn a_new_nested_repo_counts_its_files() {
+    let spec = |forbidden: &[&str]| VerifierSpec::Diff {
+        name: "diff".into(),
+        dir: ".".into(),
+        base: "main".into(),
+        forbidden_paths: forbidden.iter().map(|s| s.to_string()).collect(),
+        max_files: Some(10),
+        max_changed_lines: None,
+        timeout_secs: None,
+    };
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec(&[]), repo).await;
+    let nested = repo.join("lib/vendor");
+    std::fs::create_dir_all(&nested).unwrap();
+    git(&nested, &["init", "-q", "-b", "main"]);
+    for i in 0..30 {
+        write(&nested, &format!("f{i}.txt"), "x\n");
+    }
+    git(&nested, &["add", "."]);
+    git(&nested, &["commit", "-q", "-m", "anidado"]);
+    let v = check(&spec(&[]), repo, &pins).await;
+    assert_eq!(v.reasons(), vec![FailReason::DiffTooLarge], "{v:?}");
+    assert!(
+        v.checks[0].evidence["files"].as_u64().unwrap() >= 30,
+        "{v:?}"
+    );
+    assert_eq!(v.checks[0].evidence["nested_repos"], 1);
+
+    let v = check(&spec(&["lib/vendor/secreto/"]), repo, &pins).await;
+    assert_eq!(forbidden_paths(&v), vec!["lib/vendor"]);
 }
 
 // --- GitHub falso ------------------------------------------------------------------------
@@ -624,6 +782,13 @@ async fn check_runs(
         ]),
         ("acme", "slow") | ("acme", "stuck") => serde_json::json!([
             {"name": "build", "status": "in_progress", "conclusion": null},
+        ]),
+        ("acme", "skipped") => serde_json::json!([
+            {"name": "docs", "status": "completed", "conclusion": "skipped"},
+            {"name": "deploy", "status": "completed", "conclusion": "neutral"},
+        ]),
+        ("acme", "partial") => serde_json::json!([
+            {"name": "lint", "status": "completed", "conclusion": "success"},
         ]),
         ("acme", "down") => {
             return (
@@ -667,15 +832,17 @@ async fn github_ci_red_green_pending_and_missing_ref() {
     let ci = |repo: &str, timeout| VerifierSpec::GithubChecks {
         name: "ci".into(),
         repo: format!("acme/{repo}"),
+        required_checks: Vec::new(),
         timeout_secs: Some(timeout),
     };
     let run = |spec: VerifierSpec, sha: Option<&'static str>| {
         let exec = exec.clone();
         let url = url.clone();
         async move {
+            let head = sha.map(str::to_owned);
             let ctx = VerifyContext {
                 sandbox: &exec,
-                head_sha: sha,
+                head_ref: &head,
                 base_pins: &BasePins::new(),
             };
             Suite::from_specs(&[spec], &deps(&url))
@@ -712,4 +879,154 @@ async fn github_ci_red_green_pending_and_missing_ref() {
         run(ci("red", 1), Some("../../etc")).await.reasons(),
         vec![FailReason::MissingRef]
     );
+}
+
+/// E8-S7: todo `skipped` no es verde; los requeridos tienen que dar `success`.
+#[tokio::test]
+async fn github_ci_needs_a_success_or_the_required_checks() {
+    let url = fake_github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let exec = sandbox(dir.path());
+    let head = Some(SHA.to_owned());
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &head,
+        base_pins: &BasePins::new(),
+    };
+    let ci = |repo: &str, required: &[&str]| VerifierSpec::GithubChecks {
+        name: "ci".into(),
+        repo: format!("acme/{repo}"),
+        required_checks: required.iter().map(|s| s.to_string()).collect(),
+        timeout_secs: Some(1),
+    };
+    let run = |spec: VerifierSpec| {
+        let url = url.clone();
+        let ctx = &ctx;
+        async move {
+            Suite::from_specs(&[spec], &deps(&url))
+                .run(&RunOutcome::Completed, ctx)
+                .await
+        }
+    };
+    let skipped = run(ci("skipped", &[])).await;
+    assert_eq!(skipped.reasons(), vec![FailReason::CiFailed], "{skipped:?}");
+    assert_eq!(skipped.checks[0].evidence["error"], "no_success");
+
+    // `lint` verde pero `test` (requerido) no aparece: no es verde.
+    let partial = run(ci("partial", &["test"])).await;
+    assert_eq!(partial.reasons(), vec![FailReason::Timeout], "{partial:?}");
+    assert_eq!(
+        partial.checks[0].evidence["pending"],
+        serde_json::json!(["test"])
+    );
+    assert!(run(ci("partial", &["lint"])).await.passed);
+    // Un requerido `skipped` es rojo.
+    let req_skipped = run(ci("skipped", &["docs"])).await;
+    assert_eq!(req_skipped.reasons(), vec![FailReason::CiFailed]);
+}
+
+/// El commit es el del push del agente y puede llegar después de que termina la corrida: se
+/// espera dentro del tope. Pushes a dos ramas: ambiguo, falla cerrado.
+#[tokio::test]
+async fn github_ci_waits_for_the_agent_push_and_rejects_ambiguity() {
+    struct LatePush(AtomicUsize);
+    impl ak_verifiers::HeadRefSource for LatePush {
+        fn head_ref<'a>(
+            &'a self,
+            repo: &'a str,
+        ) -> ak_verifiers::BoxFuture<'a, Result<ak_verifiers::HeadRef, String>> {
+            Box::pin(async move {
+                assert_eq!(repo, "acme/slow");
+                Ok(if self.0.fetch_add(1, Ordering::SeqCst) < 2 {
+                    ak_verifiers::HeadRef::Missing
+                } else {
+                    ak_verifiers::HeadRef::Pushed(SHA.to_owned())
+                })
+            })
+        }
+    }
+    struct TwoBranches;
+    impl ak_verifiers::HeadRefSource for TwoBranches {
+        fn head_ref<'a>(
+            &'a self,
+            _repo: &'a str,
+        ) -> ak_verifiers::BoxFuture<'a, Result<ak_verifiers::HeadRef, String>> {
+            Box::pin(async move {
+                Ok(ak_verifiers::HeadRef::Ambiguous(vec![
+                    "refs/heads/a".into(),
+                    "refs/heads/b".into(),
+                ]))
+            })
+        }
+    }
+    let url = fake_github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let exec = sandbox(dir.path());
+    let spec = |repo: &str| VerifierSpec::GithubChecks {
+        name: "ci".into(),
+        repo: format!("acme/{repo}"),
+        required_checks: Vec::new(),
+        timeout_secs: Some(5),
+    };
+    let late = LatePush(AtomicUsize::new(0));
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &late,
+        base_pins: &BasePins::new(),
+    };
+    let v = Suite::from_specs(&[spec("slow")], &deps(&url))
+        .run(&RunOutcome::Completed, &ctx)
+        .await;
+    assert!(v.passed, "{v:?}");
+    assert!(late.0.load(Ordering::SeqCst) >= 3);
+
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &TwoBranches,
+        base_pins: &BasePins::new(),
+    };
+    let v = Suite::from_specs(&[spec("red")], &deps(&url))
+        .run(&RunOutcome::Completed, &ctx)
+        .await;
+    assert_eq!(v.reasons(), vec![FailReason::MissingRef]);
+    assert_eq!(v.checks[0].evidence["error"], "ambiguous_push");
+}
+
+/// QA de E8-S7: un repo anidado commiteado como gitlink y después reemplazado en el árbol de
+/// trabajo por un enlace simbólico contaba 0 archivos y pasaba `max_files`. Lo que no se puede
+/// contar falla cerrado.
+#[tokio::test]
+async fn a_nested_repo_replaced_by_a_symlink_fails_closed() {
+    let spec = VerifierSpec::Diff {
+        name: "diff".into(),
+        dir: ".".into(),
+        base: "main".into(),
+        forbidden_paths: Vec::new(),
+        max_files: Some(10),
+        max_changed_lines: None,
+        timeout_secs: None,
+    };
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec, repo).await;
+    let nested = repo.join("lib/v");
+    std::fs::create_dir_all(&nested).unwrap();
+    git(&nested, &["init", "-q", "-b", "main"]);
+    for i in 0..30 {
+        write(&nested, &format!("f{i}.txt"), "x\n");
+    }
+    git(&nested, &["add", "."]);
+    git(&nested, &["commit", "-q", "-m", "anidado"]);
+    git(repo, &["add", "lib/v"]);
+    git(repo, &["commit", "-q", "-m", "gitlink"]);
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::rename(&nested, elsewhere.path().join("v")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path().join("v"), &nested).unwrap();
+    let v = check(&spec, repo, &pins).await;
+    assert_eq!(v.reasons(), vec![FailReason::DiffUnavailable], "{v:?}");
+
+    // Sin nada en la ruta (borrado tras commitear el gitlink): tampoco se puede contar.
+    std::fs::remove_file(&nested).unwrap();
+    let v = check(&spec, repo, &pins).await;
+    assert_eq!(v.reasons(), vec![FailReason::DiffUnavailable], "{v:?}");
 }
