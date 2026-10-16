@@ -32,6 +32,7 @@ pub const PRIORITY_PROJECT: u8 = 200;
 pub const PRIORITY_BRIEF: u8 = 100;
 pub const PRIORITY_TASK: u8 = 255;
 pub const PRIORITY_ATTEMPT: u8 = 210;
+pub const PRIORITY_VERDICT: u8 = 205;
 pub const PRIORITY_REJECTED_FIELDS: u8 = 180;
 /// Pregunta al humano y su respuesta: después de la tarea, antes que el handoff.
 pub const PRIORITY_HUMAN_EXCHANGE: u8 = 205;
@@ -202,6 +203,18 @@ impl L2Provider for IssueTask {
                 text.push_str(&format!("\nMotivo del reencolado: {reason}."));
             }
             sections.push(Section::new("attempt", PRIORITY_ATTEMPT, text));
+        }
+        if let Some(verdict) = &wake.last_verdict {
+            sections.push(
+                Section::fenced(
+                    "verdict",
+                    PRIORITY_VERDICT,
+                    "# Veredicto de los verificadores\n\n",
+                    "veredicto",
+                    verdict,
+                )
+                .truncatable(),
+            );
         }
         if let Some(exchange) = &wake.human_exchange {
             sections.push(

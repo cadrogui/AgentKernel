@@ -863,6 +863,27 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un test que mira `pg_locks` o `pg_stat_activity`.
 - Aplicaciones: 1
 
+### L-290 · Un CHECK que da NULL pasa: una clave JSON ausente burla la validación · 2026-10-15 · estado: ACTIVA
+- Síntoma: el test de guardas de `verifications` (E8-S1) insertó como la app un `verdict` sin `checks`; el CHECK `jsonb_typeof(verdict -> 'checks') = 'array'` no lo rechazó.
+- Causa raíz: en SQL un CHECK solo falla con `false`; con una clave ausente la comparación da `NULL` y la fila entra.
+- Regla: todo CHECK sobre JSON (o sobre columnas que pueden ser NULL dentro de la expresión) va envuelto en `COALESCE(<expr>, false)`, y el test de guardas incluye un caso con la clave ausente.
+- Trigger: escribir un CHECK con `->`, `->>`, `jsonb_typeof` o comparaciones sobre valores opcionales.
+- Aplicaciones: 1
+
+### L-291 · Un evento interno nuevo cambia los conteos de los tests del router · 2026-10-15 · estado: ACTIVA
+- Síntoma: al emitir `issue.done` (E8-S1), `worker_routes_events_from_the_log` falló: esperaba tres decisiones del router y hubo cuatro (`issue.done` ignorado).
+- Causa raíz: además de la tabla de ruteo y `known_events.json`, hay tests de punta a punta que cuentan las decisiones del consumidor `router`.
+- Regla: al agregar un `kind` que el código emite en un camino común (cerrar, fallar, pausar), buscar `consumer = 'router'` en los tests y ajustar los conteos con un comentario que nombre el evento.
+- Trigger: un `events::append` nuevo en `ak-store` o `ak-scheduler`.
+- Aplicaciones: 1
+
+### L-292 · La guarda del worktree rechaza `source`/`.` de un script de entorno · 2026-10-15 · estado: ACTIVA
+- Síntoma: `. <scratchpad>/env.sh; just db-up` y `source ...` fueron rechazados por la guarda del worktree (no puede verificar qué ejecuta el archivo).
+- Causa raíz: la guarda solo acepta comandos que puede leer completos; un archivo cargado con `source` es texto opaco.
+- Regla: en un worktree aislado, exportar las variables inline en cada comando (`export A=… B=…; just …`) y dejar el archivo de entorno solo como referencia.
+- Trigger: preparar el entorno de Postgres o Docker propio de un agente en paralelo.
+- Aplicaciones: 1
+
 ### L-300 · Reincidencia de la convención de worktree aislado (L-016) por no leer CLAUDE.md entero · 2026-10-15 · estado: ACTIVA
 - Síntoma: en E6-S4 la guarda del worktree aislado rechazó `cd ... ; git log`, `source env.sh`, un `grep` con glob y un `sed -i "$f"`. Se perdieron cuatro idas y vueltas.
 - Causa raíz: la convención ya estaba promovida en CLAUDE.md ("Agente en un worktree aislado"), pero solo se leyeron las secciones que nombraba el pedido del coordinador.
@@ -965,6 +986,55 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: no verifiqué el resultado con `git log -1` después de un comando de git que tardó; la salida en segundo plano estaba truncada.
 - Regla: después de todo commit (sobre todo de merge) confirmar con `git -C <ruta> log --oneline -1` y que no exista `MERGE_HEAD` antes de editar más. Para no mezclar trabajo con un merge abierto: `git stash`, `git merge main`, `git stash pop`.
 - Trigger: un `git commit` o `git merge` que pasa a segundo plano o cuya salida no muestra el hash nuevo.
+- Aplicaciones: 1
+
+### L-360 · Un verificador que resuelve la base al final le deja la base al agente · 2026-10-16 · estado: ACTIVA
+- Síntoma: QA D1 de E8-S1: el `diff` daba pass con un cambio en `infra/prod/` si el agente commiteaba y movía `main` a su HEAD, lo ocultaba en `.git/info/exclude`, usaba `refs/replace`, un filtro `clean` o un `.gitattributes` `binary`.
+- Causa raíz: el verificador resolvía `base` y leía configuración, excludes, atributos y refs del repo DESPUÉS de la corrida, cuando todo eso ya era del agente. Se protegía contra errores, no contra un adversario.
+- Regla: todo lo que un verificador compara se fija antes de lanzar al agente (o viene de un tercero de confianza: el rol, la forja) y se guarda fuera de su alcance; al verificar, git corre con un `GIT_DIR` propio vacío + alternates de objetos, sin config de sistema/HOME, sin replace, con atributos e ignores de la base. Sin pin, falla cerrado.
+- Trigger: un verificador o guardia que lee estado que el agente pudo escribir (`.git`, archivos de config, ramas, caches).
+- Aplicaciones: 1
+
+### L-361 · `core.excludesFile=/dev/null` no apaga `.git/info/exclude` ni los `.gitignore` · 2026-10-16 · estado: ACTIVA
+- Síntoma: la lista de flags del pedido (`core.excludesFile`, `core.attributesFile`) no cubría las vías de QA: `info/exclude`, `info/attributes` y los `.gitignore`/`.gitattributes` del árbol se siguen leyendo.
+- Causa raíz: esos `-c` solo reemplazan el archivo GLOBAL; los per-repo y per-directorio no tienen interruptor en la config.
+- Regla: para aislar git de un repo hostil, cambiar de `GIT_DIR` (vacío, propio) en vez de apilar flags; atributos con `--attr-source=<tree>` y no rastreados con `ls-files --others --exclude-from=<archivo propio>` (sin `--exclude-standard`). Cada vía con un test que la reproduce y una prueba de mutación manual que lo hace fallar.
+- Trigger: correr git sobre un working tree escrito por un agente o un tercero.
+- Aplicaciones: 1
+
+### L-362 · El directorio de la corrida nace vacío: "fijar antes del agente" no tiene qué fijar · 2026-10-16 · estado: ACTIVA
+- Síntoma: el pedido asumía un repo existente al empezar la corrida; `prepare_request` crea un `cwd` vacío y el agente clona.
+- Causa raíz: la plataforma todavía no provee el repo (hueco funcional repo/PR); el diseño del pin dependía de algo que no existe.
+- Regla: antes de implementar un "fijar al inicio", verificar qué hay en el sandbox al inicio; si nada, aceptar solo fuentes de confianza (id de commit en el rol, evento de la forja) y fallar cerrado con un motivo explícito (`base_unpinned`), y decirlo en el informe.
+- Trigger: un fix que depende del estado del workspace antes de la corrida.
+- Aplicaciones: 1
+
+### L-363 · La evidencia redactaba las salidas de los comandos pero no las rutas del diff · 2026-10-16 · estado: ACTIVA
+- Síntoma: QA de E8-S1: un archivo `infra/prod/<token>.tf` dejaba el token del agente en `verifications.verdict`, en el log `verificación` del worker y en L2 del wake siguiente.
+- Causa raíz: la redacción vivía en `SandboxExec` (stdout/stderr); `DiffCheck::evaluate` y `GithubChecks` arman evidencia con datos que también controla el agente (nombres de archivo, nombres de checks) y no pasaban por ella.
+- Regla: redactar en el punto por donde sale TODO (el JSON completo del resultado en `Suite::run`), no en cada productor de datos. Todo campo con texto que eligió el agente o un tercero es candidato a llevar un secreto.
+- Trigger: un struct de evidencia/reporte que se persiste o se loguea y junta datos de varias fuentes.
+- Aplicaciones: 1
+
+### L-364 · Un CHECK de tamaño en la base más una fila obligatoria para transicionar es un DoS · 2026-10-16 · estado: ACTIVA
+- Síntoma: QA de E8-S1: 3 comandos con salida de bytes de control (6 bytes cada uno en JSON) y rutas largas dieron un veredicto de 76 KB; el CHECK de 64 KiB de `verifications` lo rechazaba, `record_verification` devolvía error y el issue quedaba en `verifying` para siempre.
+- Causa raíz: el tope existía solo en la base. Los topes "por salida" (1 KiB de cola) no acotan el total: el escape JSON multiplica y la cantidad de checks y rutas suma.
+- Regla: si la base acota un campo y sin esa fila no hay transición, el productor acota antes con margen (48 KiB contra 64 KiB) y de forma que nunca falle (reemplazar evidencia por un marcador `ak_truncated`). Probar con el peor caso de escape, no con texto ASCII.
+- Trigger: una migración con `octet_length(...) <=` o un CHECK sobre JSON que escribe el worker con datos de una corrida.
+- Aplicaciones: 1
+
+### L-365 · Dos ramas en paralelo: una agrega un contenedor `ak-verify-*` y la otra una lista blanca por prefijo `ak-run-` · 2026-10-16 · estado: ACTIVA
+- Síntoma: al integrar E3-S6 en E8-S1 compiló todo, pero un `ak-verify-*` propio que dejara un worker caído en la red del sandbox impedía que el worker arrancara (`check_network_members` corre antes de `recover`).
+- Causa raíz: el chequeo de E3-S6 reconoce los contenedores propios por prefijo de nombre; E8-S1 creó un nombre nuevo en paralelo y git no ve el conflicto semántico.
+- Regla: al integrar una rama que crea un nombre de recurso nuevo (contenedor, red, etiqueta), buscar en el árbol integrado los filtros por prefijo del nombre viejo (`grep -rn '"ak-run-'`) y decidir caso por caso.
+- Trigger: merge de main sobre una rama que agrega `*_container_name` o etiquetas Docker.
+- Aplicaciones: 1
+
+### L-366 · Exporté una URL de operador con un usuario que nadie crea y `just demo` no arrancó · 2026-10-16 · estado: ACTIVA
+- Síntoma: QA de E8-S1: `just demo` falló con `password authentication failed for user "agentkernel_operator"`; ese script de entorno exportaba `AK_OPERATOR_DATABASE_URL` con un usuario LOGIN inventado.
+- Causa raíz: apliqué "mismo patrón con el puerto propio" a la URL del operador sin verificar que `db-up` cree ese usuario (solo crea `agentkernel_app` y `agentkernel_admin`); con la variable definida, `ak-server` intenta usarla.
+- Regla: en el entorno de validación exportar solo las URLs cuyos usuarios crea `db-up`; la del operador, solo si se creó el usuario LOGIN a propósito.
+- Trigger: armar `env.sh` para un Postgres paralelo.
 - Aplicaciones: 1
 
 ### L-380 · `docker network inspect` solo lista los contenedores que corren · 2026-10-16 · estado: ACTIVA

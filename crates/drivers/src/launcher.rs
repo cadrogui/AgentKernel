@@ -44,6 +44,9 @@ pub struct Invocation<'a> {
     /// `Some` para una corrida (en Docker, contenedor con nombre y etiquetas que sobrevive
     /// hasta [`Launcher::finish`]); `None` para una sonda (`--version`, `auth status`).
     pub run_id: Option<RunId>,
+    /// Verificador de la corrida `run_id` (E8-S1, ADR-0042): mismo sandbox que el agente pero
+    /// con menos privilegios (en Docker, `agent` sin capacidades ni relay, contenedor propio).
+    pub verifier: bool,
 }
 
 /// Lo que el sandbox sabe del final que el proceso no informa.

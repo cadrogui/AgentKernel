@@ -120,6 +120,7 @@ impl ClaudeCodeCli {
             cwd: None,
             mounts: &[],
             run_id: None,
+            verifier: false,
         };
         self.launcher
             .command(&invocation)
@@ -177,6 +178,7 @@ impl ClaudeCodeCli {
             cwd: Some(&request.cwd),
             mounts: &request.mounts,
             run_id: Some(request.run_id),
+            verifier: false,
         };
         // El launcher da grupo de procesos propio (host) o contenedor propio (Docker): al
         // vencer el tope se mata todo, incluidos los nietos que retendrían el pipe.

@@ -217,6 +217,9 @@ pub struct WakeContext {
     pub requeue_reason: Option<String>,
     /// Handoff de la corrida anterior (E10-S5 lo persiste; hoy suele venir vacío).
     pub handoff: Option<String>,
+    /// Checks fallidos del último veredicto de los verificadores (E8-S1), con su evidencia.
+    /// Es salida de la corrida: va cercado como dato.
+    pub last_verdict: Option<String>,
     /// Eventos que cubre el job (`issue_events` con acción `update`), en orden de `seq`.
     pub events: Vec<EventInput>,
     /// Campos del proyecto rechazados para L1 (ver [`ProjectContext::from_untrusted`]).

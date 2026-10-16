@@ -29,7 +29,10 @@ use ak_store::issues::BlockReason;
 use ak_store::issues::PauseReason;
 use ak_store::jobs::{JobRecord, NewJob, ReadyFilter};
 use ak_store::runs::{NewRun, RunEnd, RunOutcome};
-use ak_store::{PgConnection, PgPool, StoreError, cache, events, issue_events, issues, jobs, runs};
+use ak_store::{
+    PgConnection, PgPool, StoreError, cache, events, issue_events, issues, jobs, runs,
+    verifications,
+};
 use chrono::{DateTime, TimeDelta, Utc};
 
 pub use ak_store::cache::{CacheTtl, RoleCachePolicy, TtlPolicy, WakeStats};
@@ -596,7 +599,35 @@ impl Scheduler {
         &self,
         issue_id: IssueId,
     ) -> Result<IssueState, SchedulerError> {
+        let tx = self.pool.begin().await?;
+        self.passed_in(tx, issue_id).await
+    }
+
+    /// Veredicto de los verificadores de `run_id` (E8-S1, ADR-0042): registra la fila de
+    /// `verifications` y aplica `verification_passed` o `verification_failed` en la misma
+    /// transacción. Sin fila no hay transición, y viceversa.
+    pub async fn record_verification(
+        &self,
+        run_id: RunId,
+        issue_id: IssueId,
+        passed: bool,
+        verdict: &serde_json::Value,
+    ) -> Result<IssueState, SchedulerError> {
         let mut tx = self.pool.begin().await?;
+        issues::get_for_update(&mut tx, issue_id).await?;
+        verifications::insert(&mut tx, run_id, issue_id, passed, verdict).await?;
+        if passed {
+            self.passed_in(tx, issue_id).await
+        } else {
+            self.failed_in(tx, issue_id).await
+        }
+    }
+
+    async fn passed_in(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        issue_id: IssueId,
+    ) -> Result<IssueState, SchedulerError> {
         issues::get_for_update(&mut tx, issue_id).await?;
         let event = if issues::has_pending_work(&mut tx, issue_id).await? {
             IssueEvent::PendingEvents
@@ -619,7 +650,15 @@ impl Scheduler {
         &self,
         issue_id: IssueId,
     ) -> Result<IssueState, SchedulerError> {
-        let mut tx = self.pool.begin().await?;
+        let tx = self.pool.begin().await?;
+        self.failed_in(tx, issue_id).await
+    }
+
+    async fn failed_in(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        issue_id: IssueId,
+    ) -> Result<IssueState, SchedulerError> {
         let state = issues::apply(&mut tx, issue_id, IssueEvent::RecoverableFailure).await?;
         if state == IssueState::Failed {
             jobs::supersede_queued(&mut tx, issue_id, None).await?;

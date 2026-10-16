@@ -34,6 +34,7 @@ ak-scheduler = { workspace = true }
 ak-store = { workspace = true }
 ak-supervisor = { workspace = true }
 ak-telemetry = { workspace = true }
+ak-verifiers = { workspace = true }
 chrono = { workspace = true }
 rustix = { workspace = true }
 serde = { workspace = true }
@@ -48,3 +49,4 @@ uuid = { workspace = true, features = ["v7"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+axum = { workspace = true }

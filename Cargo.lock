@@ -392,6 +392,20 @@ dependencies = [
 [[package]]
 name = "ak-verifiers"
 version = "0.0.0"
+dependencies = [
+ "ak-domain",
+ "ak-drivers",
+ "axum",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "ak-wasm-host"
@@ -410,6 +424,8 @@ dependencies = [
  "ak-store",
  "ak-supervisor",
  "ak-telemetry",
+ "ak-verifiers",
+ "axum",
  "chrono",
  "rustix",
  "serde",
