@@ -21,7 +21,7 @@ use ak_drivers::RunOutcome;
 use serde::{Deserialize, Serialize};
 
 pub use checks::{BasePin, BasePins, CommandCheck, DiffCheck};
-pub use github::{CheckRun, ChecksSource, GithubApi, GithubChecks};
+pub use github::{CheckRun, ChecksSource, GithubApi, GithubChecks, HeadRef, HeadRefSource};
 pub use sandbox::{ExecStatus, Execution, SandboxExec};
 pub use spec::{MAX_VERIFIERS, SpecError, VerifierSpec, load_role_file, parse_role};
 
@@ -57,6 +57,9 @@ pub enum FailReason {
     CiUnavailable,
     /// Una obligación de la política (`@verifiers` de Cedar) sin verificador que la cubra.
     UnfulfilledObligation,
+    /// El worker que verificaba dejó de dar señales (murió o perdió la base): el reaper del
+    /// scheduler cierra la verificación con este motivo y el issue vuelve a la cola (E8-S7).
+    VerificationLost,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,8 +178,9 @@ fn redact_json(value: &mut serde_json::Value, sandbox: &SandboxExec) {
 /// Lo que un verificador necesita de la corrida.
 pub struct VerifyContext<'a> {
     pub sandbox: &'a SandboxExec,
-    /// `head_sha` del último evento de GitHub del issue (nunca lo elige el agente).
-    pub head_sha: Option<&'a str>,
+    /// Commit que empujó el agente durante la corrida, según los webhooks firmados de la forja
+    /// (nunca lo elige el agente). Se vuelve a consultar mientras se espera el CI.
+    pub head_ref: &'a dyn HeadRefSource,
     /// Bases de los `diff` fijadas antes de la corrida ([`Suite::pin_bases`]).
     pub base_pins: &'a BasePins,
 }
@@ -243,9 +247,15 @@ impl Suite {
                         max_changed_lines: *max_changed_lines,
                         timeout,
                     }),
-                    VerifierSpec::GithubChecks { name, repo, .. } => Box::new(GithubChecks {
+                    VerifierSpec::GithubChecks {
+                        name,
+                        repo,
+                        required_checks,
+                        ..
+                    } => Box::new(GithubChecks {
                         name: name.clone(),
                         repo: repo.clone(),
+                        required_checks: required_checks.clone(),
                         source: Arc::clone(&deps.checks),
                         timeout,
                         poll_interval: deps.ci_poll_interval,

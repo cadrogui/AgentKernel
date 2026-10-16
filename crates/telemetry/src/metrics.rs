@@ -34,6 +34,8 @@ pub struct Metrics {
     pub budget_exhausted_total: IntCounter,
     /// Vueltas verifying → queued por eventos llegados durante la corrida (E2-S5).
     pub pending_events_reentries_total: IntCounter,
+    /// Verificaciones cerradas por el reaper porque el worker dejó de renovar su lease (E8-S7).
+    pub verifications_lost_total: IntCounter,
     /// Cola por rol (E2-S4): jobs en cola y corridas en curso.
     pub jobs_queued: IntGaugeVec,
     pub jobs_leased: IntGaugeVec,
@@ -106,6 +108,10 @@ impl Metrics {
                 "pending_events_reentries_total",
                 "Issues que volvieron a la cola por eventos llegados durante su corrida.",
             )?,
+            verifications_lost_total: IntCounter::new(
+                "verifications_lost_total",
+                "Verificaciones cerradas por el reaper con el lease vencido (worker caído).",
+            )?,
             jobs_queued: IntGaugeVec::new(
                 Opts::new("jobs_queued", "Jobs en cola por rol (E2-S4)."),
                 &["role"],
@@ -176,6 +182,7 @@ impl Metrics {
         r.register(Box::new(self.breaker_trips_total.clone()))?;
         r.register(Box::new(self.budget_exhausted_total.clone()))?;
         r.register(Box::new(self.pending_events_reentries_total.clone()))?;
+        r.register(Box::new(self.verifications_lost_total.clone()))?;
         r.register(Box::new(self.jobs_queued.clone()))?;
         r.register(Box::new(self.jobs_leased.clone()))?;
         r.register(Box::new(self.router_reconcile_checked_total.clone()))?;

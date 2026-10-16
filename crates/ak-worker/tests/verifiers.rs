@@ -34,6 +34,38 @@ fn role(verifiers: &str) -> String {
     )
 }
 
+/// Commit del `pr.opened` que abrió el issue: NO es el que se verifica (E8-S7).
+const ORIGIN_SHA: &str = "ffffffffffffffffffffffffffffffffffffffff";
+
+/// El webhook del push del agente (ingress verifica la firma y marca `self_actor`). Llega una y
+/// otra vez mientras dura la prueba, como el push de cada corrida.
+fn agent_pushes(app: PgPool) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let push = CanonicalEvent {
+                id: EventId::from_uuid(uuid::Uuid::now_v7()),
+                tenant_id: TenantId::INTERNAL,
+                source: EventSource::Github,
+                kind: EventKind::new("push"),
+                dedupe_key: DedupeKey::new(uuid::Uuid::now_v7().to_string()),
+                correlation_id: CorrelationId::from_uuid(uuid::Uuid::now_v7()),
+                occurred_at: chrono::DateTime::from_timestamp(1_790_000_000, 0).unwrap(),
+                subject: Subject {
+                    repo: Some("acme/api".into()),
+                    self_actor: true,
+                    ..Subject::default()
+                },
+                payload: json!({ "ref": "refs/heads/fix-7", "after": SHA, "deleted": false }),
+                raw_ref: RawRef::new("github:delivery/push"),
+            };
+            if let Ok(mut conn) = app.acquire().await {
+                let _ = events::append(&mut conn, &push).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+}
+
 /// Issue abierto desde un `pr.opened` de GitHub con `head_sha` (lo que normaliza ingress).
 async fn issue_from_pr(pool: &PgPool, max_attempts: u32) -> (IssueId, CorrelationId) {
     let app = app_pool(pool).await;
@@ -47,7 +79,7 @@ async fn issue_from_pr(pool: &PgPool, max_attempts: u32) -> (IssueId, Correlatio
         correlation_id: CorrelationId::from_uuid(uuid::Uuid::now_v7()),
         occurred_at: chrono::DateTime::from_timestamp(1_790_000_000, 0).unwrap(),
         subject: Subject::default(),
-        payload: json!({ "number": 7, "head_sha": SHA }),
+        payload: json!({ "number": 7, "head_sha": ORIGIN_SHA }),
         raw_ref: RawRef::new("github:delivery/1"),
     };
     let appended = events::append(&mut conn, &event).await.unwrap();
@@ -120,8 +152,10 @@ async fn red_ci_requeues_with_the_failed_checks_and_green_closes_with_issue_done
     config.github_api_url = fake_github(Arc::clone(&calls)).await;
     let (id, _) = issue_from_pr(&pool, 3).await;
     let mut w = worker(&pool, config).await;
+    let pusher = agent_pushes(app_pool(&pool).await);
 
     let reports = w.run_until_idle().await.unwrap();
+    pusher.abort();
 
     assert_eq!(reports.len(), 2, "{reports:?}");
     let red = reports[0].verdict.as_ref().unwrap();
@@ -285,4 +319,70 @@ async fn an_invalid_verifier_spec_keeps_the_worker_from_starting(pool: PgPool) {
     .err()
     .expect("un spec inválido no arranca");
     assert!(err.to_string().contains("base"), "{err}");
+}
+
+/// E8-S7: un worker que murió verificando dejaba el issue en `verifying` para siempre. La
+/// próxima vuelta de cualquier worker cierra la verificación vencida (`verification_lost`), el
+/// issue vuelve a la cola y esa misma vuelta lo corre y lo verifica.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_verification_abandoned_by_a_dead_worker_is_reaped_and_rerun(pool: PgPool) {
+    use ak_scheduler::{
+        Clock, JobOutcome, LeaseConfig, ManualClock, Scheduler, SchedulerConfig, WorkerId,
+    };
+    use std::time::Duration;
+
+    let s = setup("success", None);
+    let id = common::new_issue(&pool, "verificar", Some("true"), 3).await;
+    // El worker muerto: cerró el job (issue en `verifying`) con un reloj de hace una hora y
+    // nunca registró el veredicto.
+    let app = app_pool(&pool).await;
+    let past = chrono::Utc::now() - chrono::TimeDelta::hours(1);
+    let dead = Scheduler::new(
+        app.clone(),
+        SchedulerConfig::new(LeaseConfig {
+            ttl: Duration::from_secs(30),
+            grace: Duration::from_secs(1),
+        }),
+        ak_telemetry::Metrics::new().unwrap(),
+    )
+    .with_clock(Clock::Manual(ManualClock::new(past)));
+    dead.schedule_actionable().await.unwrap();
+    let lease = dead
+        .checkout(&WorkerId::new("muerto"))
+        .await
+        .unwrap()
+        .unwrap();
+    dead.start_run(&lease).await.unwrap();
+    dead.finish(&lease, JobOutcome::Completed).await.unwrap();
+    assert_eq!(issue(&pool, id).await.state, IssueState::Verifying);
+
+    let mut w = worker(&pool, s.config.clone()).await;
+    let reports = w.run_until_idle().await.unwrap();
+
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].issue_state, Some(IssueState::Done));
+    let closed = issue(&pool, id).await;
+    assert_eq!((closed.state, closed.attempts), (IssueState::Done, 1));
+    let lost: String = sqlx::query_scalar(
+        "SELECT verdict -> 'checks' -> 0 ->> 'reason' FROM verifications WHERE run_id = $1",
+    )
+    .bind(lease.run_id.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(lost, "verification_lost");
+    // El JSON que arma el scheduler (que no conoce ak-verifiers) respeta el contrato del
+    // veredicto.
+    let verdict: serde_json::Value =
+        sqlx::query_scalar("SELECT verdict FROM verifications WHERE run_id = $1")
+            .bind(lease.run_id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let parsed: ak_verifiers::Verdict = serde_json::from_value(verdict).unwrap();
+    assert_eq!(parsed.reasons(), vec![FailReason::VerificationLost]);
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM verification_leases").await,
+        0
+    );
 }
