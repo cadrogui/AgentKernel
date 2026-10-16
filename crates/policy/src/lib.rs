@@ -9,6 +9,7 @@
 //! PDP (E6-S2, ADR-0038, módulo `pdp`): `policies/*.cedar` validadas contra el schema; decide
 //! `allow` / `deny` / `approval_required`. Su IO: leer el directorio de políticas y resolver rutas con `realpath` (`tools`).
 
+pub mod approval;
 pub mod guards;
 mod pdp;
 pub mod pep;

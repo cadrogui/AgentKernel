@@ -6,6 +6,7 @@
 //! documento OpenAPI sale de las anotaciones de `handlers` (`ApiDoc`); `docs/openapi.json` es su
 //! copia versionada y un test falla si difieren.
 
+pub mod approvals;
 pub mod auth;
 pub mod dto;
 pub mod error;
@@ -71,8 +72,10 @@ pub struct ApiState {
         handlers::list_dead_letters,
         handlers::list_roles,
         handlers::get_role,
-        handlers::approve,
-        handlers::reject,
+        approvals::list_approvals,
+        approvals::get_approval,
+        approvals::approve,
+        approvals::reject,
         objectives::list_objectives,
         objectives::create_objective,
         objectives::get_objective,
@@ -138,8 +141,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/hooks/dead-letters", get(handlers::list_dead_letters))
         .route("/roles", get(handlers::list_roles))
         .route("/roles/{name}", get(handlers::get_role))
-        .route("/approvals/{id}/approve", post(handlers::approve))
-        .route("/approvals/{id}/reject", post(handlers::reject))
+        .route("/approvals", get(approvals::list_approvals))
+        .route("/approvals/{id}", get(approvals::get_approval))
+        .route("/approvals/{id}/approve", post(approvals::approve))
+        .route("/approvals/{id}/reject", post(approvals::reject))
         .route(
             "/objectives",
             get(objectives::list_objectives).post(objectives::create_objective),

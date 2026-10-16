@@ -21,8 +21,8 @@ use ak_context::{
     Layer, PinnedL0, ProjectContext, RoleContext, WakeContext,
 };
 use ak_domain::{
-    CacheTtl, CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, IssueId,
-    IssueState, RawRef, RunId, Subject, TenantId,
+    ApprovalId, CacheTtl, CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind,
+    EventSource, IssueId, IssueState, RawRef, RunId, Subject, TenantId,
 };
 use ak_drivers::{
     BudgetGate, CacheBreakpoints, CancelFlag, Capabilities, ExecutionPort, ExecutionStack,
@@ -45,8 +45,8 @@ use ak_store::pauses;
 use ak_store::quota;
 use ak_store::runs::{RecoveryCandidate, SandboxRef};
 use ak_store::{
-    PgPool, StoreError, bus, events, issue_events, issues, jobs, runs, traces, verifications,
-    workers,
+    PgPool, StoreError, approvals, bus, events, issue_events, issues, jobs, runs, traces,
+    verifications, workers,
 };
 use ak_supervisor::{
     CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerLauncher, Removal, pep, read_guard, rtk,
@@ -268,6 +268,8 @@ pub struct RunReport {
     pub trace_ref: Option<String>,
     /// Decisiones del PEP registradas como `policy.decided` (E6-S5; 0 en modo host).
     pub pep_decisions: usize,
+    /// Aprobación R3 pedida por esta corrida (E6-S3): el issue quedó en `waiting_approval`.
+    pub approval_id: Option<ApprovalId>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -609,6 +611,18 @@ impl Worker {
                 failed = reaped.failed.len(),
                 "leases vencidos reencolados"
             );
+        }
+        // Saga R3 (E6-S3): lo que nadie decidió a tiempo vence (rechazo). Provisional acá,
+        // como el reaper; `ak-server` también lo corre en su loop de señales de vida.
+        match self.scheduler.expire_approvals().await {
+            Ok(expired) if !expired.is_empty() => {
+                tracing::warn!(
+                    approvals = expired.len(),
+                    "aprobaciones R3 vencidas: rechazadas"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => tracing::error!(error = %err, "no se pudieron vencer aprobaciones"),
         }
         self.recompute_objectives_if_due().await;
         report.scheduled = self.scheduler.schedule_actionable().await?.len();
@@ -1027,11 +1041,25 @@ impl Worker {
             activity::Watcher::new(&paths.stream_file()),
             activity::ACTIVITY_INTERVAL,
         ));
+        // Aprobaciones humanas vigentes del issue (E6-S3): el PEP las acepta solo por su hash.
+        let approved = {
+            let mut conn = self.pool.acquire().await?;
+            approvals::usable_for_issue(&mut conn, lease.issue_id)
+                .await?
+                .into_iter()
+                .map(|a| ak_policy::pep::ApprovedArtifact {
+                    approval_id: a.id.to_string(),
+                    artifact_hash: a.artifact_hash,
+                })
+                .collect::<Vec<_>>()
+        };
         // Un contexto que no compila no se arregla reintentando (E10-S1, re-QA).
         let context_failed = prompt.is_err();
         let prepared = prompt
             .map_err(WorkerError::from)
-            .and_then(|prompt| self.prepare_request(&role, &lease, &prompt, &paths, cancel.clone()))
+            .and_then(|prompt| {
+                self.prepare_request(&role, &lease, &prompt, &paths, cancel.clone(), &approved)
+            })
             .map_err(|err| {
                 tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo preparar la corrida");
                 err.to_string()
@@ -1127,6 +1155,44 @@ impl Worker {
         .await;
         let lease_lost = cancel.is_cancelled();
 
+        // Decisiones del PEP (E6-S5) y pedido de aprobación R3 (E6-S3), antes del handoff: un
+        // pedido necesita uno escrito (la corrida termina acá y se retoma en frío).
+        let pep_outcome = if matches!(self.config.sandbox, SandboxMode::Docker(_)) {
+            match self
+                .record_pep_decisions(&lease, issue.correlation_id, &paths)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    tracing::error!(run_id = %lease.run_id, error = %err, "no se pudieron registrar las decisiones del PEP");
+                    PepOutcome::default()
+                }
+            }
+        } else {
+            PepOutcome::default()
+        };
+        let approval_request = pep_outcome.request.filter(|_| {
+            !lease_lost
+                && !context_failed
+                && result.retry.is_none()
+                && matches!(result.outcome, RunOutcome::Completed | RunOutcome::MaxTurns)
+        });
+        if let Some(request) = &approval_request
+            && result.handoff.is_none()
+        {
+            result.handoff = Some(ak_drivers::Handoff::interrupted(
+                lease.run_id,
+                format!(
+                    "acción R3 pendiente de aprobación humana ({}): {}",
+                    request.risk_reason, request.subject
+                ),
+                "si un humano la aprueba, repetir exactamente la misma acción; cualquier cambio \
+                 vuelve a pedir aprobación"
+                    .to_owned(),
+                0,
+            ));
+        }
+
         if let Some(handoff) = result.handoff.as_mut() {
             handoff.issue_id = Some(lease.issue_id);
             let stored = match (serde_json::to_value(&*handoff), self.pool.acquire().await) {
@@ -1219,19 +1285,9 @@ impl Worker {
             trace_ref: self
                 .capture_trace(lease.tenant_id, lease.run_id, &paths)
                 .await,
-            pep_decisions: 0,
+            pep_decisions: pep_outcome.recorded,
+            approval_id: None,
         };
-        if matches!(self.config.sandbox, SandboxMode::Docker(_)) {
-            match self
-                .record_pep_decisions(&lease, issue.correlation_id, &paths)
-                .await
-            {
-                Ok(n) => report.pep_decisions = n,
-                Err(err) => {
-                    tracing::error!(run_id = %lease.run_id, error = %err, "no se pudieron registrar las decisiones del PEP");
-                }
-            }
-        }
         if lease_lost {
             tracing::warn!(run_id = %lease.run_id, "lease perdido: corrida abortada, el job queda para el reaper");
             return Ok(report);
@@ -1254,6 +1310,31 @@ impl Worker {
         } else {
             job_outcome_for(&result.outcome)
         };
+        // La corrida pidió una acción R3 (E6-S3): termina acá, el issue espera a un humano y
+        // nadie despierta hasta la decisión o el vencimiento.
+        if let Some(request) = &approval_request
+            && job_outcome == JobOutcome::Completed
+        {
+            match self
+                .scheduler
+                .finish_awaiting_approval(&lease, request)
+                .await
+            {
+                Ok((finished, approval_id)) => {
+                    tracing::info!(run_id = %lease.run_id, issue_id = %lease.issue_id, %approval_id, "acción R3: aprobación pedida; issue en waiting_approval");
+                    report.job_outcome = Some(JobOutcome::AwaitingApproval);
+                    report.issue_state = Some(finished.issue);
+                    report.approval_id = Some(approval_id);
+                    return Ok(report);
+                }
+                Err(SchedulerError::LeaseLost { .. }) => {
+                    tracing::warn!(run_id = %lease.run_id, "lease perdido al cerrar el job");
+                    report.lease_lost = true;
+                    return Ok(report);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
         if let Some(question) = &needs_human
             && job_outcome == JobOutcome::Completed
         {
@@ -1598,6 +1679,30 @@ impl Worker {
             .filter(|v| !v.passed)
             .and_then(|v| serde_json::from_value::<Verdict>(v.verdict).ok())
             .and_then(|v| v.failure_summary());
+        // Wake tras una aprobación R3 (E6-S3): qué se aprobó, como dato cercado. Solo si este job
+        // nació de esa aprobación y sigue vigente (L-370); el PEP es quien la hace valer.
+        let approved_handoff = if job.requeue_reason == Some(issues::RequeueReason::ApprovalGranted)
+        {
+            let usable = approvals::usable_for_issue(&mut conn, issue.id).await?;
+            (!usable.is_empty()).then(|| {
+                usable
+                    .iter()
+                    .map(|a| {
+                        format!(
+                            "Aprobación humana {} concedida para la herramienta {} (artefacto {}): {}\n\
+                             Repetí exactamente esa acción; con cualquier cambio el PEP vuelve a pedir aprobación.",
+                            a.id,
+                            a.tool,
+                            &a.artifact_hash[..12],
+                            a.subject
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            })
+        } else {
+            None
+        };
         let wake = WakeContext {
             last_verdict,
             title: issue.title.clone(),
@@ -1605,7 +1710,7 @@ impl Worker {
             attempts: u32::try_from(issue.attempts).unwrap_or(0),
             max_attempts: u32::try_from(issue.max_attempts).unwrap_or(0),
             requeue_reason: job.requeue_reason.map(requeue_text),
-            handoff: None,
+            handoff: approved_handoff,
             events,
             rejected_project_fields: rejected,
             // Solo en el wake que sigue a una reapertura humana (ADR-0034 §4).
@@ -1660,6 +1765,7 @@ impl Worker {
         prompt: &CompiledPrompt,
         paths: &RunPaths,
         cancel: CancelFlag,
+        approved: &[ak_policy::pep::ApprovedArtifact],
     ) -> Result<RunRequest, WorkerError> {
         let io = |path: &Path, e: std::io::Error| WorkerError::Workspace {
             path: path.display().to_string(),
@@ -1702,7 +1808,7 @@ impl Worker {
                 // Guarda de lecturas grandes (E3-S6, ADR-0046): el ejecutable viene en la imagen.
                 let base = read_guard::add_to_settings(&base, role.max_read_lines)
                     .map_err(settings_err)?;
-                self.prepare_pep(role, lease, paths)?;
+                self.prepare_pep(role, lease, paths, approved)?;
                 pep::add_to_settings(&base, &format!("{CONTAINER_INPUT}/{}", pep::CONFIG_FILE))
                     .map_err(settings_err)?
             }
@@ -1775,7 +1881,13 @@ impl Worker {
 
     /// Políticas, configuración y log del PEP de una corrida en docker (E6-S5, ADR-0045). Las
     /// políticas se validan antes de copiarlas: si no cargan, la corrida no arranca.
-    fn prepare_pep(&self, role: &Role, lease: &Lease, paths: &RunPaths) -> Result<(), WorkerError> {
+    fn prepare_pep(
+        &self,
+        role: &Role,
+        lease: &Lease,
+        paths: &RunPaths,
+        approved: &[ak_policy::pep::ApprovedArtifact],
+    ) -> Result<(), WorkerError> {
         let io = |path: &Path, e: std::io::Error| WorkerError::Workspace {
             path: path.display().to_string(),
             message: e.to_string(),
@@ -1804,6 +1916,8 @@ impl Worker {
             policies_dir: format!("{CONTAINER_INPUT}/{}", pep::POLICIES_DIR),
             cwd: CONTAINER_WORKDIR.to_owned(),
             log_file: format!("{}/{}", pep::CONTAINER_LOG_DIR, pep::LOG_FILE),
+            // Las escribe el worker desde `approvals`; `/ak` es de solo lectura para el agente.
+            approvals: approved.to_vec(),
         };
         let path = paths.input.join(pep::CONFIG_FILE);
         let text = serde_json::to_string_pretty(&config).map_err(|e| WorkerError::Workspace {
@@ -1821,29 +1935,62 @@ impl Worker {
 
     /// Cada decisión del PEP de la corrida queda como `policy.decided` (E6-S5). El log lo escribe
     /// el uid del agente: es registro, no control (el bloqueo ya ocurrió); ver ADR-0045.
+    ///
+    /// El primer `approval_required` que el host revalida se convierte en el pedido de
+    /// aprobación (E6-S3, ADR-0047): el hash se recalcula de la entrada y la decisión se repite con
+    /// el mismo PDP; si no coinciden (línea forjada o entrada recortada), el pedido se descarta.
     async fn record_pep_decisions(
         &self,
         lease: &Lease,
         correlation_id: CorrelationId,
         paths: &RunPaths,
-    ) -> Result<usize, WorkerError> {
+    ) -> Result<PepOutcome, WorkerError> {
         let records = pep_records(&paths.spool.join(pep::LOG_DIR).join(pep::LOG_FILE));
+        let mut outcome = PepOutcome::default();
         if records.is_empty() {
-            return Ok(0);
+            return Ok(outcome);
         }
+        let engine = ak_policy::PolicyEngine::load_dir(&self.config.policies_dir);
         let mut conn = self.pool.acquire().await?;
-        let mut recorded = 0;
         for record in records {
             let Ok(serde_json::Value::Object(mut payload)) = serde_json::to_value(&record) else {
                 continue;
             };
+            // La entrada ya no hace falta en el log: queda en `approvals` si se pide.
+            payload.remove("tool_input");
             payload.insert("source".into(), "sandbox_pep".into());
             payload.insert("run_id".into(), lease.run_id.to_string().into());
             payload.insert("issue_id".into(), lease.issue_id.to_string().into());
             payload.insert("role".into(), lease.role.to_string().into());
             payload.insert("env".into(), self.config.policy_env.clone().into());
             if record.decision == "approval_required" {
-                // Hasta la saga (E6-S3) el pedido queda solo como registro estructurado.
+                let status = if outcome.request.is_some() {
+                    "duplicate".to_owned()
+                } else {
+                    match &engine {
+                        Ok(engine) => match approval_request_from(
+                            engine,
+                            &record,
+                            &lease.role,
+                            &self.config.policy_env,
+                            &lease.tenant_id.to_string(),
+                            self.config.approval_timeout,
+                        ) {
+                            Ok(request) => {
+                                outcome.request = Some(request);
+                                "requested".to_owned()
+                            }
+                            Err(why) => {
+                                tracing::warn!(run_id = %lease.run_id, why, "pedido de aprobación del PEP descartado");
+                                format!("discarded:{why}")
+                            }
+                        },
+                        Err(e) => {
+                            tracing::error!(run_id = %lease.run_id, error = %e, "políticas del PEP: no se puede revalidar el pedido");
+                            "discarded:policies".to_owned()
+                        }
+                    }
+                };
                 payload.insert(
                     "approval_request".into(),
                     serde_json::json!({
@@ -1851,7 +1998,7 @@ impl Worker {
                         "command": record.subject,
                         "risk_reason": record.risk_reason,
                         "artifact_hash": record.artifact_hash,
-                        "status": "pending_saga",
+                        "status": status,
                     }),
                 );
             }
@@ -1862,9 +2009,9 @@ impl Worker {
                 serde_json::Value::Object(payload),
             )
             .await?;
-            recorded += 1;
+            outcome.recorded += 1;
         }
-        Ok(recorded)
+        Ok(outcome)
     }
 
     /// Registra la cuota de la corrida (E4-S6, ADR-0033 §1) y devuelve si la cortó la cuota:
@@ -2068,6 +2215,66 @@ fn load_prices(path: &Path, version: &str) -> Result<PriceTable, WorkerError> {
     let source = std::fs::read_to_string(path).map_err(|e| err(e.to_string()))?;
     let version = PriceVersion::new(version).map_err(|e| err(e.to_string()))?;
     PriceTable::parse(&source, version).map_err(|e| err(e.to_string()))
+}
+
+/// Lo que dejó el PEP de una corrida: decisiones registradas y, si hubo, el pedido de
+/// aprobación revalidado en el host.
+#[derive(Debug, Default)]
+struct PepOutcome {
+    recorded: usize,
+    request: Option<ak_scheduler::ApprovalRequest>,
+}
+
+/// Revalida en el host un `approval_required` del log del PEP (que escribe el agente): la
+/// entrada tiene que estar, su hash tiene que ser el del registro y el mismo PDP tiene que pedir
+/// aprobación. El resumen (comando normalizado, motivo, recurso a tipear) sale de esta
+/// evaluación, no del registro.
+pub fn approval_request_from(
+    engine: &ak_policy::PolicyEngine,
+    record: &ak_policy::pep::PepRecord,
+    role: &str,
+    env: &str,
+    tenant: &str,
+    timeout: Duration,
+) -> Result<ak_scheduler::ApprovalRequest, &'static str> {
+    let input = record.tool_input.as_ref().ok_or("sin_entrada")?;
+    if !input.is_object() {
+        return Err("entrada_invalida");
+    }
+    let tool = ak_policy::canonical_tool(&record.tool);
+    let hash = ak_policy::pep::artifact_hash(&tool, input);
+    if record.artifact_hash.as_deref() != Some(hash.as_str()) {
+        return Err("hash_distinto");
+    }
+    let who = ak_policy::ToolCaller {
+        role,
+        env,
+        tenant,
+        approval_id: None,
+    };
+    let (class, decision) = engine
+        .evaluate_tool(&tool, input, Some(CONTAINER_WORKDIR), who)
+        .map_err(|_| "error_de_politica")?;
+    if decision.decision != ak_policy::Verdict::ApprovalRequired {
+        return Err("no_requiere_aprobacion");
+    }
+    let confirm_text = ak_policy::approval::confirmation_target(&tool, input, &class);
+    Ok(ak_scheduler::ApprovalRequest {
+        env: env.to_owned(),
+        tool,
+        input: input.clone(),
+        subject: class.subject.chars().take(2000).collect(),
+        risk_reason: class.reason.as_str().to_owned(),
+        artifact_hash: hash,
+        confirm_text,
+        summary: serde_json::json!({
+            "risk": format!("{:?}", class.class),
+            "policies": decision.policies,
+            "policy_digest": engine.digest(),
+            "tool_use_id": record.tool_use_id,
+        }),
+        timeout,
+    })
 }
 
 /// Tope de decisiones que se leen del log del PEP por corrida.

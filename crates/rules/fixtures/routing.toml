@@ -305,6 +305,13 @@ action = "ignore"
 reason = "auditoría de rechazos del broker de credenciales (E6-S4)"
 
 [[rule]]
+name = "approvals"
+kind = "approval.*"
+source = "internal"
+action = "ignore"
+reason = "saga R3 (E6-S3): la decisión mueve el issue en la base (approval_granted reencola); los canales la leen del log"
+
+[[rule]]
 name = "job-failed"
 kind = "job.failed"
 source = "internal"

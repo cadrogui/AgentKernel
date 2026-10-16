@@ -15,11 +15,11 @@ use axum::response::IntoResponse;
 use uuid::Uuid;
 
 use crate::ApiState;
-use crate::auth::{CanApprove, CanOperate, CanRead};
+use crate::auth::{CanOperate, CanRead};
 use crate::dto::{
-    ApprovalDecision, CreateIssue, DeadLetter, DeadLetterPage, Event, EventFilterParams, EventPage,
-    Issue, IssueFilterParams, IssuePage, LedgerEntryDto, LedgerFilterParams, LedgerPage,
-    PageParams, ReopenRequest, Role, RoleList, Run, RunFilterParams, RunPage, Stats, StatsParams,
+    CreateIssue, DeadLetter, DeadLetterPage, Event, EventFilterParams, EventPage, Issue,
+    IssueFilterParams, IssuePage, LedgerEntryDto, LedgerFilterParams, LedgerPage, PageParams,
+    ReopenRequest, Role, RoleList, Run, RunFilterParams, RunPage, Stats, StatsParams,
 };
 use crate::error::{ApiError, ErrorBody};
 use crate::pagination;
@@ -562,59 +562,6 @@ pub async fn get_role(
         .cloned()
         .map(Json)
         .ok_or_else(|| ApiError::NotFound(format!("el rol {name:?}")))
-}
-
-/// Aprobar una solicitud R3. Hasta E6-S3 no hay aprobaciones persistidas: con scope `approve`
-/// responde 501; sin él, 403 (ADR-0021).
-#[utoipa::path(
-    post, path = "/v1/approvals/{id}/approve", tag = "approvals",
-    params(("id" = Uuid, Path, description = "Id de la aprobación")),
-    request_body = ApprovalDecision,
-    responses(
-        (status = 400, body = ErrorBody),
-        (status = 401, body = ErrorBody),
-        (status = 403, body = ErrorBody),
-        (status = 422, body = ErrorBody),
-        (status = 501, body = ErrorBody, description = "Pendiente de E6-S3"),
-    ),
-    security(("api_key" = ["approve"]))
-)]
-pub async fn approve(
-    CanApprove(_): CanApprove,
-    Path(id): Path<String>,
-    decision: Result<Json<ApprovalDecision>, JsonRejection>,
-) -> Result<StatusCode, ApiError> {
-    uuid(&id, "id")?;
-    body(decision)?;
-    Err(ApiError::NotImplemented(
-        "las aprobaciones llegan con E6-S3 (saga de aprobación)",
-    ))
-}
-
-/// Rechazar una solicitud R3. Mismo contrato y mismo estado que `approve`.
-#[utoipa::path(
-    post, path = "/v1/approvals/{id}/reject", tag = "approvals",
-    params(("id" = Uuid, Path, description = "Id de la aprobación")),
-    request_body = ApprovalDecision,
-    responses(
-        (status = 400, body = ErrorBody),
-        (status = 401, body = ErrorBody),
-        (status = 403, body = ErrorBody),
-        (status = 422, body = ErrorBody),
-        (status = 501, body = ErrorBody, description = "Pendiente de E6-S3"),
-    ),
-    security(("api_key" = ["approve"]))
-)]
-pub async fn reject(
-    CanApprove(_): CanApprove,
-    Path(id): Path<String>,
-    decision: Result<Json<ApprovalDecision>, JsonRejection>,
-) -> Result<StatusCode, ApiError> {
-    uuid(&id, "id")?;
-    body(decision)?;
-    Err(ApiError::NotImplemented(
-        "las aprobaciones llegan con E6-S3 (saga de aprobación)",
-    ))
 }
 
 /// Ruta inexistente bajo `/v1`. Llega acá solo con una key válida (el middleware va antes).

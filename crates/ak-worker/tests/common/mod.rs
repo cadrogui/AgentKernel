@@ -111,6 +111,7 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         bulkheads: ak_scheduler::Bulkheads::default(),
         policies_dir: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policies"),
         policy_env: "dev".into(),
+        approval_timeout: Duration::from_secs(3600),
         cache_by_role: std::collections::BTreeMap::new(),
     };
     Setup {

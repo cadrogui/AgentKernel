@@ -18,6 +18,7 @@ const DEFAULT_LEDGER_RETRIES: u64 = 5;
 const DEFAULT_LEDGER_RETRY_BASE_MS: u64 = 500;
 const DEFAULT_RUN_TIMEOUT_SECS: u64 = 1800;
 const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 300;
+const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 3600;
 const DEFAULT_LEASE_TTL_SECS: u64 = 60;
 const DEFAULT_LEASE_GRACE_SECS: u64 = 10;
 const DEFAULT_POLL_INTERVAL_MS: u64 = 1000;
@@ -135,6 +136,9 @@ pub struct WorkerConfig {
     pub policies_dir: PathBuf,
     /// Entorno de las decisiones del PEP (`AK_ENV`, por defecto `dev`).
     pub policy_env: String,
+    /// Plazo para decidir una aprobación R3 (`AK_APPROVAL_TIMEOUT_SECS`, 3600, 60..604800;
+    /// E6-S3, ADR-0047). Al vencer, la aprobación pasa a `expired`: el timeout rechaza.
+    pub approval_timeout: Duration,
     /// Agrupación por TTL (E2-S6): `AK_ROLE_TTL_POLICY="dev=1h,sre=auto"` (`5m`, `1h`, `auto`)
     /// con `AK_TTL_BATCH_WINDOW_SECS` (600, máx. 3600) y `AK_TTL_BATCH_MIN` (3, 1..1000). Un rol
     /// que no está no se agrupa. El worker la publica en la base al arrancar.
@@ -396,6 +400,14 @@ impl WorkerConfig {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("policies"));
         let policy_env = get("AK_ENV").unwrap_or_else(|| "dev".to_owned());
+        let approval_timeout = number("AK_APPROVAL_TIMEOUT_SECS", DEFAULT_APPROVAL_TIMEOUT_SECS)?;
+        if !(60..=604_800).contains(&approval_timeout) {
+            return Err(ConfigError::Invalid {
+                name: "AK_APPROVAL_TIMEOUT_SECS",
+                value: approval_timeout.to_string(),
+            });
+        }
+        let approval_timeout = Duration::from_secs(approval_timeout);
 
         let mut docker_env = SandboxEnv::new();
         for name in CLIENT_ENV {
@@ -408,6 +420,7 @@ impl WorkerConfig {
         Ok(Self {
             policies_dir,
             policy_env,
+            approval_timeout,
             quota_gate,
             worker_id: get("AK_WORKER_ID")
                 .unwrap_or_else(|| format!("ak-worker-{}", std::process::id())),

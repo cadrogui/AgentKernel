@@ -10,6 +10,7 @@
 //! decide si un alcance está agotado o pausado; al terminar una corrida, el breaker decide si
 //! el issue o el rol siguen gastando.
 
+pub mod approvals;
 mod breaker;
 mod clock;
 mod liveness;
@@ -39,6 +40,7 @@ pub use ak_store::cache::{CacheTtl, RoleCachePolicy, TtlPolicy, WakeStats};
 pub use ak_store::jobs::Bulkheads;
 pub use ak_store::runs::StalledRun;
 pub use ak_telemetry::Metrics;
+pub use approvals::ApprovalRequest;
 pub use breaker::{BreakerConfig, BreakerTrip};
 pub use clock::{Clock, ManualClock};
 pub use liveness::{NEEDS_HUMAN_OUTCOME, WorkerReport};
