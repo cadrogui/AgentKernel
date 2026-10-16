@@ -7,11 +7,14 @@ compose := "docker compose -f infra/docker-compose.yml"
 # Postgres de infra/docker-compose.yml salvo que el entorno defina otra base.
 # DATABASE_URL es el dueño (migraciones y `#[sqlx::test]`, que crea una base por test);
 # AK_APP_DATABASE_URL es el usuario de la aplicación (server, worker y pools de los tests).
-export DATABASE_URL := env_var_or_default("DATABASE_URL", "postgres://agentkernel:agentkernel@127.0.0.1:5433/agentkernel")
-export AK_APP_DATABASE_URL := env_var_or_default("AK_APP_DATABASE_URL", "postgres://agentkernel_app:agentkernel_app@127.0.0.1:5433/agentkernel")
+# En un worktree de agente (`.claude/worktrees/`) las tres URLs son obligatorias: el default es el
+# Postgres compartido (5433) y un agente que se olvida de exportarlas lo contamina (L-251).
+in_worktree := if justfile_directory() =~ '/\.claude/worktrees/' { "true" } else { "false" }
+export DATABASE_URL := if env_var_or_default("DATABASE_URL", "") != "" { env_var("DATABASE_URL") } else if in_worktree == "true" { error("DATABASE_URL es obligatoria en un worktree de agente (L-251): exporta la URL de tu Postgres propio") } else { "postgres://agentkernel:agentkernel@127.0.0.1:5433/agentkernel" }
+export AK_APP_DATABASE_URL := if env_var_or_default("AK_APP_DATABASE_URL", "") != "" { env_var("AK_APP_DATABASE_URL") } else if in_worktree == "true" { error("AK_APP_DATABASE_URL es obligatoria en un worktree de agente (L-251): exporta la URL de tu Postgres propio") } else { "postgres://agentkernel_app:agentkernel_app@127.0.0.1:5433/agentkernel" }
 # Rol administrativo (ADR-0024): solo `akctl key ...`, `db-up` y los tests. NO se exporta a
 # todas las recetas: ak-server y ak-worker nunca deben recibirlo (y abortan si lo ven).
-admin_url := env_var_or_default("AK_ADMIN_DATABASE_URL", "postgres://agentkernel_admin:agentkernel_admin@127.0.0.1:5433/agentkernel")
+admin_url := if env_var_or_default("AK_ADMIN_DATABASE_URL", "") != "" { env_var("AK_ADMIN_DATABASE_URL") } else if in_worktree == "true" { error("AK_ADMIN_DATABASE_URL es obligatoria en un worktree de agente (L-251): exporta la URL de tu Postgres propio") } else { "postgres://agentkernel_admin:agentkernel_admin@127.0.0.1:5433/agentkernel" }
 
 # Imagen de TEST del sandbox (claude FALSO). Por worktree, para que agentes en paralelo no se
 # pisen la imagen (QA D8); los tests la leen de AK_SANDBOX_TEST_IMAGE.

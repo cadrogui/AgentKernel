@@ -51,3 +51,16 @@ Mikel pidió adaptar lo que tuviera sentido. La metodología de revisión entró
 - E7-S7 crece a 5 puntos (estado final). Nacen E8-S6 (5 puntos, depende de E14-S5, fase 3) y E5-S5 (2 puntos, S3a). E13-S2 suma un experimento (revisión cruzada), ocho en total.
 - Eventos nuevos: `run.concerns`, `model.retirement_scheduled` y `model.retirement_check_failed`, con su regla en el router y entrada en `known_events.json`. El `run.status_mismatch` va como métrica, no como evento.
 - `ak-server` gana una salida de red a la fuente oficial de deprecaciones: es plano de control, no llama a ningún LLM y `lint-arch` sigue en verde.
+
+## Nota de implementación de §3 (E5-S5, 2026-10-15)
+- Formato fijado: `anthropic-model-status-md-v1`, la tabla "Model status" de `https://platform.claude.com/docs/en/about-claude/model-deprecations.md` (columnas `API model name | Current state | Deprecated | Tentative retirement date`; fechas `Month D, YYYY`, con o sin "Not sooner than"). Una tabla ausente, vacía o con una fecha ilegible es formato desconocido.
+- La sección queda **pendiente de PR humano** en `infra/versions.toml` (protegido); el agente no la escribió. Propuesta:
+  ```toml
+  [model-deprecations]
+  url = "https://platform.claude.com/docs/en/about-claude/model-deprecations.md"
+  format = "anthropic-model-status-md-v1"
+  ```
+  Mientras falte, cada episodio emite un `model.retirement_check_failed` (`not_configured`).
+- Un modelo activo con un piso "not sooner than" a más de 30 días no es un retiro anunciado y no se avisa; uno no activo con fecha sí (digest si faltan más de 30 días).
+- Se suma `model.retirement_checked` (marca de corrida y cierre del episodio de fallas), que no es un "sin novedades" porque solo existe si la fuente se leyó.
+- El "issue de mantenimiento para el humano" no es un issue de la plataforma: un issue despierta a un agente (invariante 2) y el cambio de modelo es humano (invariante 7). El aviso es el propio evento, con `payload.action` y los roles afectados, por Slack o un hook saliente. Un ticket en el tracker del humano queda para cuando exista ese canal (E7).
