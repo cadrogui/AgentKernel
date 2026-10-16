@@ -1016,3 +1016,9 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: conflicto de merge en un archivo que la rama redujo a reexportaciones.
 - Aplicaciones: 1 (QA de E7-S5)
 
+### L-390 · `append_event` redefinido por dos ramas: la reserva de `agent.*` desaparecía al mergear E6-S4 · 2026-10-16 · estado: ACTIVA
+- Síntoma: en QA de E6-S4, tras integrar E7-S5, la app podía escribir `agent.state_changed` con `append_event`. Todos los tests pasaban: ninguno probaba que la app no escribe `agent.*`.
+- Causa raíz: la misma de L-340 con otra función. E7-S5 (20261015150100) y E6-S4 (20261016110000) hicieron `CREATE OR REPLACE FUNCTION append_event` partiendo de 20261007213000; la de timestamp mayor reemplazó entera a la otra. Git no ve conflicto y cada rama sola pasa.
+- Regla: los prefijos reservados viven en una sola lista, la última migración que redefine `append_event`, y en el test `app_cannot_append_reserved_kinds_or_dedupe_keys` (`crates/rules/tests/reconcile.rs`), que prueba kind y dedupe de cada prefijo. Quien reserve un prefijo nuevo agrega su caso ahí; al integrar main, `grep -n "FUNCTION append_event" migrations/*.sql` y, si otra rama la redefinió, migración nueva que combine (20261016150000).
+- Trigger: una migración con `CREATE OR REPLACE FUNCTION append_event` (o cualquier función ya redefinida por otra rama); reservar un kind nuevo.
+- Aplicaciones: 1
