@@ -267,6 +267,7 @@ async fn metrics_endpoint_exposes_base_metrics_from_startup() {
         "cache_hit_ratio{role=\"none\"} 0",
         "weighted_tokens_per_delivered_issue 0",
         "rtk_bytes_saved_total 0",
+        "read_guard_blocks_total{role=\"none\"} 0",
         "approvals_pending_age_seconds 0",
         "crystallization_rate 0",
         "breaker_trips_total 0",

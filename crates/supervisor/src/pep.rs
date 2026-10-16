@@ -1,5 +1,5 @@
-//! PEP en el sandbox (E6-S5, ADR-0045): el hook `PreToolUse` de todas las herramientas, junto al
-//! de RTK, en los settings explícitos de la corrida.
+//! PEP en el sandbox (E6-S5, ADR-0045): el hook `PreToolUse` de todas las herramientas, después
+//! del de RTK y de la guarda de `Read` (E3-S6, ADR-0046), en los settings explícitos de la corrida.
 //!
 //! El binario `ak-pep` es de la imagen (root, 0755) y su configuración va en `/ak` (solo lectura):
 //! el agente no puede cambiar ni el hook ni la política. `|| exit 2` convierte cualquier salida
@@ -28,32 +28,19 @@ pub fn hook_command(config_path: &str) -> String {
     )
 }
 
-/// Settings explícitos de la corrida: primero el hook de Bash de RTK, después el PEP para toda
-/// herramienta. Con varios hooks la CLI aplica el más restrictivo: un deny del PEP gana.
-pub fn settings_json(rtk_hook_path: &str, pep_config_path: &str) -> String {
-    let rtk = format!("/bin/bash '{}'", rtk_hook_path.replace('\'', r"'\''"));
-    let settings = serde_json::json!({
-        "hooks": {
-            "PreToolUse": [
-                {
-                    "matcher": "Bash",
-                    "hooks": [{ "type": "command", "command": rtk }]
-                },
-                {
-                    "matcher": "*",
-                    "hooks": [{
-                        "type": "command",
-                        "command": hook_command(pep_config_path),
-                        "timeout": HOOK_TIMEOUT_SECS
-                    }]
-                }
-            ]
-        }
+/// Suma el PEP, para toda herramienta (`matcher: "*"`), al final de los settings que ya armaron
+/// RTK (Bash) y la guarda de `Read` (E3-S6). No reemplaza a ninguno: la CLI corre todos los hooks
+/// que coinciden y un bloqueo de cualquiera gana sobre el `allow` de otro (ADR-0045).
+pub fn add_to_settings(settings: &str, config_path: &str) -> Result<String, String> {
+    let entry = serde_json::json!({
+        "matcher": "*",
+        "hooks": [{
+            "type": "command",
+            "command": hook_command(config_path),
+            "timeout": HOOK_TIMEOUT_SECS
+        }]
     });
-    let mut text = serde_json::to_string_pretty(&settings)
-        .unwrap_or_else(|e| unreachable!("un json! siempre serializa: {e}"));
-    text.push('\n');
-    text
+    crate::read_guard::push_pre_tool_use(settings, entry)
 }
 
 #[cfg(test)]
@@ -61,18 +48,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn settings_carry_rtk_first_and_the_pep_for_every_tool() {
+    fn the_pep_goes_last_without_replacing_rtk_or_the_read_guard() {
+        let base = crate::rtk::settings_json("/ak/rtk-hook.sh");
+        let base = crate::read_guard::add_to_settings(&base, 400).unwrap();
         let v: serde_json::Value =
-            serde_json::from_str(&settings_json("/ak/rtk-hook.sh", "/ak/pep.json")).unwrap();
+            serde_json::from_str(&add_to_settings(&base, "/ak/pep.json").unwrap()).unwrap();
         let pre = v["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(pre.len(), 2);
+        assert_eq!(pre.len(), 3);
+        assert_eq!(pre[0]["matcher"], "Bash");
         assert_eq!(pre[0]["hooks"][0]["command"], "/bin/bash '/ak/rtk-hook.sh'");
-        assert_eq!(pre[1]["matcher"], "*");
+        assert_eq!(pre[1]["matcher"], "Read");
+        assert_eq!(pre[2]["matcher"], "*");
         assert_eq!(
-            pre[1]["hooks"][0]["command"],
+            pre[2]["hooks"][0]["command"],
             "/usr/local/bin/ak-pep hook --config '/ak/pep.json' || exit 2"
         );
-        assert_eq!(pre[1]["hooks"][0]["timeout"], 30);
+        assert_eq!(pre[2]["hooks"][0]["timeout"], 30);
+        // Con la guarda apagada por el rol, el PEP sigue.
+        let base = crate::read_guard::add_to_settings("{}", 0).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&add_to_settings(&base, "/ak/pep.json").unwrap()).unwrap();
+        assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], "*");
     }
 
     /// El envoltorio: un binario ausente o un código inesperado terminan en 2 (bloqueo).

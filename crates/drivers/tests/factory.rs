@@ -177,3 +177,18 @@ fn fallback_profile_must_be_another_declared_profile() {
         assert!(matches!(err, FactoryError::Parse { .. }), "{bad}: {err:?}");
     }
 }
+
+#[test]
+fn max_read_lines_defaults_to_400_and_zero_turns_the_guard_off() {
+    let role = |extra: &str| {
+        format!(
+            "name = \"dev\"\ntools = []\n{extra}\
+             [[profiles]]\nname = \"main\"\nharness = \"claude_code_cli\"\nprovider = \"subscription\"\nmodel = \"m\"\nmax_turns = 1\n"
+        )
+    };
+    let factory = factory_for(internal_tenant(), "subscription");
+    let load = |extra: &str| factory.load_role_str(&role(extra), "inline").unwrap();
+    assert_eq!(load("").max_read_lines, ak_drivers::DEFAULT_MAX_READ_LINES);
+    assert_eq!(load("max_read_lines = 120\n").max_read_lines, 120);
+    assert_eq!(load("max_read_lines = 0\n").max_read_lines, 0);
+}

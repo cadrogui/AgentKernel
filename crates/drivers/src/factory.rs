@@ -104,6 +104,9 @@ struct RoleFile {
     /// Perfil para el wake siguiente a una falla transitoria del proveedor (ADR-0030).
     #[serde(default)]
     fallback_profile: Option<String>,
+    /// Tope de líneas por `Read` sin `offset`/`limit` (E3-S6, ADR-0046). `0` apaga la guarda.
+    #[serde(default)]
+    max_read_lines: Option<u32>,
     /// `[context]` (charter y presupuestos por capa): lo lee y valida `ak-context` (E10-S1).
     #[serde(default, rename = "context")]
     _context: Option<toml::Table>,
@@ -149,8 +152,13 @@ pub struct Role {
     pub breaker: RoleBreaker,
     /// Perfil declarado para reintentar en otro wake (ADR-0030). Siempre es uno de `profiles`.
     pub fallback_profile: Option<String>,
+    /// Tope de la guarda de `Read` del sandbox; `0` la apaga (E3-S6, ADR-0046).
+    pub max_read_lines: u32,
     pub profiles: Vec<Profile>,
 }
+
+/// `max_read_lines` de un rol que no lo declara (ADR-0034 §5).
+pub const DEFAULT_MAX_READ_LINES: u32 = 400;
 
 impl Role {
     pub fn profile(&self, name: &str) -> Option<&Profile> {
@@ -293,6 +301,7 @@ impl ProfileFactory {
             verify_command,
             breaker: file.breaker.unwrap_or_default(),
             fallback_profile: file.fallback_profile,
+            max_read_lines: file.max_read_lines.unwrap_or(DEFAULT_MAX_READ_LINES),
             profiles,
         })
     }

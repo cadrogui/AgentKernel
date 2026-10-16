@@ -2,3 +2,4 @@
 !Cargo.toml
 !Cargo.lock
 !crates/
+!infra/sandbox/hook/

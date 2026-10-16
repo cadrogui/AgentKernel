@@ -1,14 +1,16 @@
 //! Capa anticorrupción: eventos stream-json de Claude Code → `RunUsage` y `RunOutcome`.
 //! Formato asumido y verificado en `docs/reference/claude-code-headless.md`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use ak_domain::{QuotaSample, QuotaStatus, Utilization};
+use chrono::DateTime;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::env::SandboxEnv;
 use crate::port::{FailureKind, RunOutcome};
-use crate::usage::{RtkGain, RunUsage, TokenCounts, TurnUsage};
+use crate::usage::{READ_GUARD_MARKER, RtkGain, RunUsage, TokenCounts, TurnUsage};
 
 /// Línea que el sandbox agrega a stdout al terminar la CLI con `rtk gain --format json`
 /// (E3-S3, ADR-0029). No es de la CLI: la escribe el epílogo del contenedor.
@@ -126,6 +128,9 @@ struct RateLimitInfo {
     resets_at: Option<i64>,
     #[serde(default)]
     rate_limit_type: Option<String>,
+    /// Fracción usada de la ventana (0..1). Puede no venir (ADR-0033 §1, H3).
+    #[serde(default)]
+    utilization: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -156,6 +161,10 @@ pub(crate) struct StreamParser {
     api_error: Option<ApiErrorSignal>,
     corrupt: Option<(usize, String)>,
     rtk: Option<RtkGain>,
+    /// `tool_use` de `Read` vistos, para contar los que la guarda bloqueó (E3-S6).
+    read_tool_uses: HashSet<String>,
+    read_guard_blocks: u64,
+    quota: Vec<QuotaSample>,
     /// Turno del loop principal que todavía puede recibir eventos (índice en `turns`).
     open_turn: Option<usize>,
     /// Entorno con el que se redacta la línea corrupta antes de recortarla: recortar
@@ -206,7 +215,11 @@ impl StreamParser {
                 self.on_rtk_gain(&value);
                 true
             }
-            // user (tool_result), stream_event y tipos nuevos no aportan uso.
+            Some("user") => {
+                self.on_user(&value);
+                true
+            }
+            // stream_event y tipos nuevos no aportan uso.
             Some(_) => true,
             None => false,
         };
@@ -219,6 +232,32 @@ impl StreamParser {
         match before {
             Some(i) if self.open_turn != Some(i) => self.turns.get(i).cloned(),
             _ => None,
+        }
+    }
+
+    /// Cuenta los `Read` que denegó la guarda: `tool_result` con error de un `tool_use` de
+    /// `Read` cuyo texto lleva el marcador. Cada `tool_use` cuenta una vez.
+    fn on_user(&mut self, value: &Value) {
+        let Some(blocks) = value.pointer("/message/content").and_then(Value::as_array) else {
+            return;
+        };
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) != Some("tool_result")
+                || block.get("is_error").and_then(Value::as_bool) != Some(true)
+            {
+                continue;
+            }
+            let text = match block.get("content") {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Array(parts)) => message_text(parts),
+                _ => continue,
+            };
+            if text.contains(READ_GUARD_MARKER)
+                && let Some(id) = block.get("tool_use_id").and_then(Value::as_str)
+                && self.read_tool_uses.remove(id)
+            {
+                self.read_guard_blocks += 1;
+            }
         }
     }
 
@@ -276,6 +315,14 @@ impl StreamParser {
         if self.session_id.is_none() {
             self.session_id = ev.session_id.clone();
         }
+        for block in &ev.message.content {
+            if block.get("type").and_then(Value::as_str) == Some("tool_use")
+                && block.get("name").and_then(Value::as_str) == Some("Read")
+                && let Some(id) = block.get("id").and_then(Value::as_str)
+            {
+                self.read_tool_uses.insert(id.to_owned());
+            }
+        }
         if let Some(code) = ev.error {
             self.api_error = Some(ApiErrorSignal {
                 code,
@@ -314,6 +361,26 @@ impl StreamParser {
         let Ok(ev) = serde_json::from_value::<RateLimitEvent>(value) else {
             return false;
         };
+        let info = &ev.rate_limit_info;
+        if let Some(status) = QuotaStatus::parse(&info.status) {
+            // Un tipo con caracteres raros no se guarda tal cual: es un dato de terceros.
+            let limit_type = info
+                .rate_limit_type
+                .as_deref()
+                .filter(|t| {
+                    !t.is_empty()
+                        && t.len() <= 64
+                        && t.bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                })
+                .unwrap_or("unknown");
+            self.quota.push(QuotaSample {
+                limit_type: limit_type.to_owned(),
+                status,
+                utilization: info.utilization.and_then(Utilization::new),
+                resets_at: info.resets_at.and_then(|t| DateTime::from_timestamp(t, 0)),
+            });
+        }
         if ev.rate_limit_info.status == "rejected" {
             self.limit = Some(LimitSignal {
                 resets_at: ev.rate_limit_info.resets_at,
@@ -370,6 +437,8 @@ impl StreamParser {
                 reported_main_loop,
                 reported_by_model,
                 rtk: self.rtk,
+                read_guard_blocks: self.read_guard_blocks,
+                quota: self.quota,
             },
         }
     }
@@ -652,5 +721,19 @@ mod tests {
             )),
             None
         );
+    }
+
+    #[test]
+    fn counts_only_read_tool_uses_denied_by_the_guard() {
+        let mut p = StreamParser::new(SandboxEnv::default());
+        let lines = [
+            r#"{"type":"assistant","message":{"id":"m1","model":"x","content":[{"type":"tool_use","id":"r1","name":"Read","input":{}},{"type":"tool_use","id":"b1","name":"Bash","input":{}},{"type":"tool_use","id":"r2","name":"Read","input":{}},{"type":"tool_use","id":"r3","name":"Read","input":{}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"r1","is_error":true,"content":"ak-read-guard: f tiene 2000 líneas"},{"type":"tool_result","tool_use_id":"b1","is_error":true,"content":"ak-read-guard: falso"},{"type":"tool_result","tool_use_id":"r2","is_error":false,"content":"ak-read-guard: texto del archivo"},{"type":"tool_result","tool_use_id":"r3","is_error":true,"content":[{"type":"text","text":"Hook: ak-read-guard: x"}]}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"r1","is_error":true,"content":"ak-read-guard: repetido"}]}}"#,
+        ];
+        for (i, l) in lines.iter().enumerate() {
+            p.feed(i + 1, l);
+        }
+        assert_eq!(p.finish(Some(0), String::new()).usage.read_guard_blocks, 2);
     }
 }

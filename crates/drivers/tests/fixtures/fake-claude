@@ -6,9 +6,10 @@
 #   FAKE_CLAUDE_SCENARIO  success | max_turns | usage_limit | corrupt | not_logged_in |
 #                         unpriced | hang | background | limit_hang | leaky_errors |
 #                         leaky_corrupt | leaky_stderr | leaky_ids | usage_limit_future |
-#                         budget_turns | api_529 |
-#                         tamper | huge_output | oom | egress | rtk_bash | inject | pep (estos,
-#                         solo dentro del sandbox Docker)
+#                         budget_turns | api_529 | quota_warning | quota_warning_no_util |
+#                         quota_weekly | quota_allowed | usage_limit_no_reset |
+#                         tamper | huge_output | oom | egress | rtk_bash | inject |
+#                         read_guard | pep (estos, solo dentro del sandbox Docker)
 #   FAKE_CLAUDE_AUTH      subscription | oauth_token | api_key | none   (para `auth status`)
 #   FAKE_CLAUDE_RECORD    directorio donde dejar argv, claves del entorno, stdin, cwd, HOME y
 #                         el pid del nieto en segundo plano
@@ -237,6 +238,39 @@ case "$scenario" in
         cat "$here/stream/success.jsonl"
         exit 0
         ;;
+    read_guard)
+        # E3-S6: emula el ciclo PreToolUse de dos `Read` de un archivo de 2.000 líneas con el
+        # hook de `Read` de los settings explícitos, con el entorno vacío (sin PATH ni HOME):
+        # r1 sin offset/limit (la guarda lo deniega) y r2 con offset y limit (pasa). Emite
+        # tool_use y tool_result como stream-json y deja cada decisión en "$record/read_guard".
+        settings=""
+        prev=""
+        for a in "$@"; do
+            if [ "$prev" = "--settings" ]; then settings="$a"; fi
+            prev="$a"
+        done
+        hook="$(grep -o '"command": *"[^"]*read-guard[^"]*"' "$settings" | sed 's/.*"command": *"\([^"]*\)"/\1/' | head -n1)"
+        file="$PWD/grande.txt"
+        seq 2000 > "$file"
+        n=0
+        for extra in '' ',"offset":1,"limit":400'; do
+            n=$((n + 1))
+            event="$(printf '{"session_id":"s","hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"%s"%s},"cwd":"%s"}' "$file" "$extra" "$PWD")"
+            decision="$(printf '%s' "$event" | env -i /bin/sh -c "$hook" 2>/dev/null || true)"
+            if printf '%s' "$decision" | grep -q '"permissionDecision":"deny"'; then
+                reason="$(printf '%s' "$decision" | sed -n 's/.*"permissionDecisionReason":"\(.*\)"}}$/\1/p')"
+                result="$(printf '{"type":"tool_result","tool_use_id":"r%s","is_error":true,"content":"%s"}' "$n" "$reason")"
+                [ -n "$record" ] && echo "r$n deny" >> "$record/read_guard"
+            else
+                result="$(printf '{"type":"tool_result","tool_use_id":"r%s","content":"1\\t1"}' "$n")"
+                [ -n "$record" ] && echo "r$n allow" >> "$record/read_guard"
+            fi
+            printf '{"type":"assistant","message":{"id":"msg_read%s","model":"claude-sonnet-5-5","content":[{"type":"tool_use","id":"r%s","name":"Read","input":{"file_path":"%s"%s}}],"usage":{"input_tokens":3,"output_tokens":5}},"parent_tool_use_id":null,"session_id":"s"}\n' "$n" "$n" "$file" "$extra"
+            printf '{"type":"user","message":{"role":"user","content":[%s]},"session_id":"s"}\n' "$result"
+        done
+        cat "$here/stream/success.jsonl"
+        exit 0
+        ;;
     inject)
         # QA D3: una "herramienta" del agente (stdout propio a un archivo, como lo da la CLI)
         # intenta escribir líneas de uso falsas en el stdout/stderr de cualquier proceso
@@ -287,6 +321,20 @@ case "$scenario" in
         # Como usage_limit, con el reinicio de la ventana dentro de una hora (tests del worker:
         # la fecha fija del fixture ya pasó y la pausa se levantaría al instante).
         sed "s/1791306000/$(( $(date +%s) + 3600 ))/" "$here/stream/usage_limit.jsonl"
+        exit 1
+        ;;
+    quota_warning|quota_warning_no_util|quota_weekly|quota_allowed)
+        # Corrida exitosa con `rate_limit_event` (E4-S6): 5 h al 85% (con y sin `utilization`),
+        # semanal al 92% con 5 h al 10%, o 5 h en 10% → 12% (delta para la EWMA). Los reinicios
+        # se calculan desde ahora para que no caduquen (L-070).
+        now="$(date +%s)"
+        sed -e "s/RESET_5H/$(( now + 7200 ))/g" -e "s/RESET_7D/$(( now + 259200 ))/g" \
+            "$here/stream/$scenario.jsonl"
+        exit 0
+        ;;
+    usage_limit_no_reset)
+        # Rechazo sin `resetsAt` ni epoch en el texto: holds por backoff (E4-S6).
+        cat "$here/stream/usage_limit_no_reset.jsonl"
         exit 1
         ;;
     budget_turns)

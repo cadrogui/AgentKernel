@@ -863,6 +863,94 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un test que mira `pg_locks` o `pg_stat_activity`.
 - Aplicaciones: 1
 
+### L-280 · Con el reloj manual, `jobs.created_at` sigue siendo la hora real de la base · 2026-10-15 · estado: ACTIVA
+- Síntoma: en E2-S6, jobs creados después de `clock.advance(10 min)` salían de inmediato: su ventana de ráfaga ya parecía cumplida.
+- Causa raíz: `ManualClock` solo cambia el `p_now` que el scheduler pasa a SQL; `created_at` lo pone `now()` de la base (hora real, la del arranque del reloj). Un job creado "más tarde" en el tiempo simulado nace en el pasado.
+- Regla: en tests con `Clock::Manual`, todo lo que mide una espera desde `created_at` (ventanas, aging) se crea antes de avanzar el reloj; si hace falta un job "nuevo" tras avanzar, la ventana del test tiene que ser mayor que lo avanzado.
+- Trigger: un test con `ManualClock::advance` que crea jobs o issues después de avanzar y compara contra `created_at`.
+
+### L-270 · Simular el vencimiento de un hold con `now() - 1s` dejó la observación "posterior" · 2026-10-15 · estado: ACTIVA
+- Síntoma: en E4-S6 el test de la sonda (ADR-0034 §3) dejó arrendar dos jobs tras "vencer" el hold con `UPDATE role_holds SET until = now() - interval '1 second'`.
+- Causa raíz: el rechazo se había guardado en `provider_quota` milisegundos antes; con `until` un segundo atrás, esa observación quedó después del vencimiento y apagó la dosificación. El test fabricó un orden temporal que el código nunca produce (el hold siempre vence después del rechazo que lo creó).
+- Regla: al simular el paso del tiempo moviendo una marca, anclarla a los datos que la causaron (`until = max(observed_at) + 1µs`), no a `now()` menos una constante.
+- Trigger: un test que adelanta un vencimiento con `UPDATE ... now() - interval` y otra condición compara contra marcas de la base.
+- Aplicaciones: 1
+
+### L-271 · Un `python3 -` con `cd` a un subdirectorio y `sed`/`grep` encadenados fue rechazado por la guarda · 2026-10-15 · estado: ACTIVA
+- Síntoma: en E4-S6 la guarda del worktree rechazó un comando que generaba fixtures (`cd <worktree>/crates/... && python3 - <<EOF ... ; sed -i ...; grep ...`).
+- Causa raíz: reincidencia de L-200/L-242: cadena con here-doc y varios programas que la guarda no puede verificar.
+- Regla: los generadores de fixtures van en un script del subdirectorio propio del scratchpad, con `os.chdir` adentro, y se corren solos (`cd "<worktree>" && python3 <script>`); la verificación, en otra llamada.
+- Trigger: querer generar o transformar fixtures con un here-doc más comandos encadenados.
+
+### L-260 · Repetí comandos con la ruta del worktree en una variable y la guarda los rechazó · 2026-10-15 · estado: ACTIVA
+- Síntoma: cuatro comandos de solo lectura (`W=...; grep "$W/..."`, `sed $F`, `source env.sh`) rechazados por la guarda del worktree; turnos y tokens perdidos.
+- Causa raíz: no apliqué la convención ya promovida ("nada de variables con la ruta"); además `source` de un script del scratchpad tampoco pasa, y en zsh un `echo ====` falla como expansión `=cmd`.
+- Regla: el cwd ya es el worktree; usar rutas relativas o la literal, sin variables ni `source`. Las variables de entorno de Postgres van en línea delante del comando (`AK_PG_PORT=... just test`).
+- Trigger: el primer comando de shell de un agente en worktree, o la tentación de "acortar" la ruta con una variable.
+- Aplicaciones: 1
+
+### L-261 · El brief atribuía a la tabla de precios un dato que no tenía · 2026-10-15 · estado: ACTIVA
+- Síntoma: el pedido decía que según `policies/prices.toml` Haiku 4.5 se retira el 2026-10-15; la tabla no tiene fechas de retiro (el dato está en la página oficial de deprecaciones).
+- Causa raíz: el dato venía de memoria (H2 de ADR-0036), no del archivo.
+- Regla: antes de diseñar sobre un dato del brief, verificarlo en el archivo citado; si no está, seguir al ADR (acá, la fuente oficial) y decirlo en el reporte en vez de inventar el campo.
+- Trigger: un brief que cita "según X" para un dato que guía el diseño.
+- Aplicaciones: 1
+
+### L-251 · Un default del justfile al Postgres compartido deja que los agentes lo contaminen · 2026-10-15 · estado: ACTIVA
+- Síntoma: el `just demo` de main falló con "migration 20261015110000 was previously applied but is missing": un agente aplicó la migración de su rama a la base compartida (5433). Ese mismo día, un QA corrió el demo en main y escribió datos en esa base porque su script de entorno había desaparecido.
+- Causa raíz: el justfile caía por defecto en la base compartida cuando faltaba la URL; el olvido o la pérdida del entorno no hacía ruido.
+- Regla: en un worktree de agente (`.claude/worktrees/`), el justfile exige `DATABASE_URL`, `AK_APP_DATABASE_URL` y `AK_ADMIN_DATABASE_URL` y aborta si faltan. Los scripts de entorno abortan si no encuentran su archivo o su worktree, nunca siguen en el directorio actual.
+- Trigger: un agente corriendo `just` en un worktree; un `source` de un script de entorno.
+- Aplicaciones: 1
+
+### L-252 · Los `target/` de los worktrees llenaron el disco y tumbaron Docker · 2026-10-15 · estado: PROMOVIDA (CLAUDE.md, "Agentes en paralelo")
+- Síntoma: "no space left on device"; Docker Desktop no arrancaba ("unable to start", API 500) y varios agentes no pudieron validar ni hacer `down -v`.
+- Causa raíz: cada worktree compila su propio `target/` de Rust (5–25 GB) y ninguno se borraba al terminar; con ~28 worktrees, más el `target/` principal, los clones de QA y Docker, el proyecto llegó a ~600 GB.
+- Regla: al cerrar una historia, borrar el `target/` del worktree y de los clones de QA; el coordinador borra los `target/` de las ramas mergeadas y vigila `df -h` en cada tanda (abortar lanzamientos con menos de 100 GB libres).
+- Trigger: lanzar una tanda nueva; mergear una rama.
+- Aplicaciones: 1
+
+### L-340 · Dos ramas redefinieron `job_dispatchable` y la última migración borró los holds de cuota · 2026-10-16 · estado: ACTIVA
+- Síntoma: E4-S6 pasó QA sola, pero mergeada sobre E2-S6 fallaron 3 tests de `crates/scheduler/tests/quota.rs` (el trabajo no urgente ya no esperaba el hold de cuota) y hubo que revertir el merge.
+- Causa raíz: las dos historias hicieron `CREATE OR REPLACE FUNCTION job_dispatchable` partiendo de la versión de E5. Las migraciones se aplican por timestamp, así que en cada base nueva la de E2-S6 (20261015120000) reemplazó entera a la de E4-S6 (20261015110000). Git no ve conflicto: son archivos distintos; y cada rama, probada sola, pasa.
+- Regla: una función SQL redefinida con `CREATE OR REPLACE` es un único punto de contención. Antes de mergear, buscar (`grep -n "FUNCTION <nombre>" migrations/*.sql`) si otra rama ya mergeada la redefinió después del ancestro común; si es así, migración nueva que combine todas las condiciones. `job_dispatchable` tiene un test estructural (`job_dispatchable_keeps_every_condition`, `pg_get_functiondef`) que lista sus condiciones: quien agregue una, la agrega ahí.
+- Trigger: una migración con `CREATE OR REPLACE FUNCTION` sobre una función que ya existe; mergear dos ramas que tocan el checkout o el despacho.
+- Aplicaciones: 1
+
+### L-330 · La CLI trata como no bloqueante un hook que no existe · 2026-10-15 · estado: ACTIVA
+- Síntoma: en E3-S6 la guarda de `Read` declaraba un ejecutable de la imagen. Con una `ak-sandbox:dev` vieja, el hook sale con 127 y la CLI, que solo bloquea con código 2 o con `deny`, deja pasar la lectura.
+- Causa raíz: un hook PreToolUse falla abierto por contrato cuando no se puede ejecutar. Fallar cerrado dentro del hook no alcanza si el hook no llega a correr.
+- Regla: todo hook que declara el worker tiene que estar probado al arrancar: una sonda que lo ejecuta en la imagen, como `DockerLauncher::check_hook`. Sin esa prueba, el worker no arranca.
+- Trigger: agregar o mover un hook de los settings explícitos (RTK, guarda de `Read`, PEP de E6-S5).
+- Aplicaciones: 1
+
+### L-331 · En macOS el primer exec de un binario recién compilado tarda ~1 s · 2026-10-15 · estado: ACTIVA
+- Síntoma: dos tests de tiempo del hook (< 1 s) fallaron con 1,1 s solo en la primera corrida tras compilar. Al repetir, pasaron.
+- Causa raíz: el sistema escanea el binario nuevo en su primer exec. El test medía ese escaneo, no el hook.
+- Regla: los tests que miden la latencia de un binario lo calientan una vez (`Once` con `version`) y toman el mínimo de varias corridas.
+- Trigger: un test con un tope de tiempo sobre `CARGO_BIN_EXE_*` o sobre un proceso recién compilado.
+- Aplicaciones: 1
+
+### L-332 · Con muchos agentes en paralelo el disco se llena y Docker Desktop se cae · 2026-10-15 · estado: ACTIVA
+- Síntoma: `just test` falló al enlazar con `No space left on device`. Después, `db-up` respondía "Docker Desktop is unable to start".
+- Causa raíz: cada worktree tiene su `target/` de ~8 GB, con incremental incluido, más sus imágenes. Con 8 agentes a la vez, el disco de 926 GB quedó en 166 MB libres.
+- Regla: los agentes en paralelo compilan con `CARGO_INCREMENTAL=0`. Al terminar, cada uno borra su `target/debug/incremental` y sus imágenes de test propias. Antes de `just test`, revisar `df -h` y no arrancar con menos de 10 GB libres.
+- Trigger: varios worktrees activos o un error `os error 28`/ENOSPC.
+- Aplicaciones: 1
+
+### L-380 · `docker network inspect` solo lista los contenedores que corren · 2026-10-16 · estado: ACTIVA
+- Síntoma: en QA de E3-S6, un contenedor creado (o detenido) conectado a la red del sandbox no aparecía en `DockerLauncher::check_network_members` y el worker arrancaba; con `--restart` ese contenedor entra a la red después de la verificación.
+- Causa raíz: `.Containers` de `network inspect` son los endpoints activos; un contenedor detenido no tiene endpoint aunque la red esté en su configuración.
+- Regla: para saber qué contenedores pertenecen a una red, `docker ps -a --filter network=<red>` (coincidencia exacta de nombre); `network inspect` solo para lo que está conectado ahora. El test crea un contenedor sin arrancarlo.
+- Trigger: código o test que decide "quién está en esta red" (aislamiento, limpieza, auditoría).
+- Aplicaciones: 1
+
+### L-381 · En zsh, una variable con "comando argumento" no se parte en palabras · 2026-10-16 · estado: ACTIVA
+- Síntoma: `R="bash script.sh"; $R just lint` dio 127 ("no such file or directory: bash script.sh") en los tres pasos de validación y se perdió una vuelta.
+- Causa raíz: zsh no hace word splitting de variables sin comillas (a diferencia de bash).
+- Regla: los pasos de validación van en un script del scratchpad corrido con `bash <script>`, no en una línea de zsh con el comando en una variable.
+- Trigger: guardar un prefijo de comando en una variable en la shell de la herramienta Bash (zsh).
+
 ### L-320 · Un hook de la CLI que no sale con 2 deja pasar la herramienta · 2026-10-15 · estado: ACTIVA
 - Síntoma: al diseñar el PEP (E6-S5), un pánico de Rust (101), un binario ausente (127) o una señal en el hook habrían dejado correr la tool: la CLI trata todo código distinto de 2 como error no bloqueante (ADR-0029 D4).
 - Causa raíz: el contrato de hooks de la CLI falla abierto por defecto; "fallar cerrado" dentro del binario no alcanza si el binario no llega a correr.

@@ -9,6 +9,7 @@
 
 pub mod api_keys;
 pub mod bus;
+pub mod cache;
 pub mod channel_threads;
 mod codec;
 pub mod events;
@@ -20,6 +21,7 @@ pub mod objectives;
 pub mod objects;
 pub mod pauses;
 pub mod policies;
+pub mod quota;
 pub mod reports;
 pub mod runs;
 pub mod traces;

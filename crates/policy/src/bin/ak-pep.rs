@@ -1,4 +1,5 @@
 //! `ak-pep hook --config <pep.json>` (E6-S5, ADR-0045): el hook `PreToolUse` del sandbox.
+//! `ak-pep version`: la sonda con la que el worker comprueba que la imagen lo trae.
 //!
 //! Lee el evento de stdin con tope de tamaño y de tiempo, decide con `ak_policy::pep`, deja la
 //! decisión en el log JSONL y responde a la CLI. No depende de `PATH` ni de `HOME`. Todo lo que
@@ -37,7 +38,12 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let path = match args.as_slice() {
         [cmd, flag, path] if cmd == "hook" && flag == "--config" => path.clone(),
-        _ => return block("uso: ak-pep hook --config <pep.json>"),
+        // Sonda del worker al arrancar (`DockerLauncher::check_hook`, L-330).
+        [cmd] if cmd == "version" => {
+            println!("ak-pep {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        _ => return block("uso: ak-pep hook --config <pep.json> | ak-pep version"),
     };
     let config: PepConfig = match std::fs::read(&path)
         .map_err(|e| e.to_string())
