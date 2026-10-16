@@ -4,6 +4,9 @@
 //!   (la primera falla de su clave de fatiga), `run.stalled`, `role.paused`, `role.resumed`,
 //!   `worker.missing`, `worker.back` y los prefijos de tiempo real del canal (incidentes,
 //!   aprobaciones, breakers).
+//! - Tiempo real también si la plataforma lo pide con `payload.notify = "realtime"`, solo en
+//!   eventos `internal` de `model.*` (retiro de modelos, E5-S5): un hook externo no se salta el
+//!   digest.
 //! - Edición: `run.checkpoint` edita el mensaje de estado de su corrida.
 //! - Digest: `queued`, `working`, `quota.warning`, las fallas repetidas de una clave (como
 //!   contador) y todo lo demás.
@@ -49,6 +52,12 @@ pub fn route(event: &Event, realtime_prefixes: &[String]) -> Route {
     if kind == "run.checkpoint" {
         return Route::Edit;
     }
+    if event.source == "internal"
+        && kind.starts_with("model.")
+        && event.payload["notify"].as_str() == Some("realtime")
+    {
+        return Route::Realtime;
+    }
     if REALTIME_KINDS.contains(&kind)
         || realtime_prefixes
             .iter()
@@ -77,6 +86,7 @@ mod tests {
             id: Uuid::nil(),
             seq: 1,
             kind: kind.to_owned(),
+            source: "internal".to_owned(),
             payload,
         }
     }
@@ -139,5 +149,38 @@ mod tests {
         assert_eq!(state("failed", 0), Route::Realtime);
         assert_eq!(state("failed", 1), Route::Fatigued);
         assert_eq!(state("raro", 0), Route::Digest);
+    }
+
+    #[test]
+    fn the_emitter_can_ask_for_real_time() {
+        let event = |source: &str, kind: &str, notify: &str| Event {
+            id: Uuid::nil(),
+            seq: 1,
+            kind: kind.into(),
+            source: source.into(),
+            payload: json!({"notify": notify, "model": "claude-haiku-4-5"}),
+        };
+        let p = prefixes();
+        let model = "model.retirement_scheduled";
+        assert_eq!(
+            route(&event("internal", model, "realtime"), &p),
+            Route::Realtime
+        );
+        assert_eq!(
+            route(&event("internal", model, "digest"), &p),
+            Route::Digest
+        );
+        assert!(
+            crate::render(&event("internal", model, "realtime"))
+                .body
+                .contains("claude-haiku-4-5")
+        );
+        // Un hook externo o un kind ajeno no pueden saltarse el digest.
+        assert_eq!(route(&event("hook", model, "realtime"), &p), Route::Digest);
+        assert_eq!(route(&event("", model, "realtime"), &p), Route::Digest);
+        assert_eq!(
+            route(&event("internal", "job.failed", "realtime"), &p),
+            Route::Digest
+        );
     }
 }

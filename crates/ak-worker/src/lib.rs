@@ -434,6 +434,7 @@ impl Worker {
         });
         scheduler_config.aging_per_minute = config.aging_per_minute;
         scheduler_config.bulkheads = config.bulkheads.clone();
+        scheduler_config.cache_by_role = config.cache_by_role.clone();
         for (name, role) in &roles {
             let breaker = breaker_config(&role.breaker, scheduler_config.default_breaker);
             scheduler_config
@@ -441,6 +442,7 @@ impl Worker {
                 .insert(name.clone(), breaker);
         }
         let scheduler = Scheduler::new(pool.clone(), scheduler_config, metrics);
+        scheduler.publish_cache_policies().await?;
         let objectives = ObjectiveTracker::new(
             pool.clone(),
             MetricSources::from_url(config.prometheus_url.as_deref())?,

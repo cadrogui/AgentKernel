@@ -3,7 +3,10 @@
 //! con `/health` (E0-S2), `/metrics` (E0-S4), la API v1 (E9-S1, ADR-0021), los webhooks de
 //! ingress bajo `/hooks` (E1-S2..S4, ADR-0023) y, en segundo plano, el relay del outbox, el
 //! router como consumidor del bus (E1-S5, E2-S1, ADR-0020) con su reconciliador (ADR-0031) y
-//! los hooks salientes (E12-S4, ADR-0032).
+//! los hooks salientes (E12-S4, ADR-0032) y el chequeo semanal de retiro de modelos (E5-S5,
+//! ADR-0036 §3).
+
+mod retirement;
 
 use std::error::Error;
 use std::path::PathBuf;
@@ -127,10 +130,20 @@ async fn run() -> Result<(), Box<dyn Error>> {
     tracing::info!(config = %hooks.summary(), "hooks salientes configurados");
     let reconcile = reconcile_config_from_env()?;
     let liveness = liveness_config_from_env()?;
+    let retirement = retirement::RetirementConfig::from_env()?;
     let metrics = ak_telemetry::Metrics::new()?;
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let mut bus_tasks = spawn_bus(&pool, routing, hooks, reconcile, &metrics, &stopped);
     bus_tasks.push(spawn_liveness(&pool, liveness, &metrics, &stopped));
+    match retirement {
+        Some(config) => bus_tasks.push(tokio::spawn(retirement::run(
+            pool.clone(),
+            config,
+            roles.clone(),
+            stopped.clone(),
+        ))),
+        None => tracing::warn!("AK_RETIREMENT_CHECK=off: sin chequeo de retiro de modelos"),
+    }
 
     let addr = std::env::var("AK_HTTP_ADDR").unwrap_or_else(|_| DEFAULT_HTTP_ADDR.to_string());
     let listener = tokio::net::TcpListener::bind(&addr)

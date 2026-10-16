@@ -41,6 +41,7 @@ fn emoji(tone: Tone) -> &'static str {
         Tone::Stalled => ":zzz:",
         Tone::Worker => ":construction_worker:",
         Tone::Role => ":busts_in_silhouette:",
+        Tone::Model => ":hourglass:",
         Tone::Digest => ":newspaper:",
         Tone::Info => ":information_source:",
     }
@@ -196,6 +197,7 @@ mod tests {
             id: Uuid::nil(),
             seq,
             kind: kind.to_owned(),
+            source: String::new(),
             payload,
         }
     }

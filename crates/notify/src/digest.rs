@@ -122,6 +122,7 @@ mod tests {
             id: Uuid::nil(),
             seq,
             kind: kind.to_owned(),
+            source: String::new(),
             payload,
         }
     }

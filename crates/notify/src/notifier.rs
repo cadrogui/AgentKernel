@@ -169,6 +169,7 @@ mod tests {
             id: Uuid::nil(),
             seq,
             kind: "agent.state_changed".to_owned(),
+            source: String::new(),
             payload,
         }
     }
@@ -254,6 +255,7 @@ mod tests {
             id: Uuid::nil(),
             seq,
             kind: "run.checkpoint".to_owned(),
+            source: String::new(),
             payload: json!({ "run_id": run, "text": text }),
         };
         n.handle(&checkpoint(2, run, "plan listo")).await.unwrap();

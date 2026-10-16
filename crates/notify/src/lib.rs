@@ -33,6 +33,9 @@ pub struct Event {
     pub id: Uuid,
     pub seq: i64,
     pub kind: String,
+    /// `internal`, `github`, `hook`... Vacío si la API no lo manda.
+    #[serde(default)]
+    pub source: String,
     #[serde(default)]
     pub payload: Value,
 }

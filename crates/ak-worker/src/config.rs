@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use ak_domain::TenantId;
 use ak_drivers::{SandboxEnv, TraceLimits};
-use ak_scheduler::{Bulkheads, DEFAULT_AGING_PER_MINUTE};
+use ak_scheduler::{Bulkheads, DEFAULT_AGING_PER_MINUTE, RoleCachePolicy, TtlPolicy};
 use ak_supervisor::{CLIENT_ENV, DockerSettings};
 use uuid::Uuid;
 
@@ -32,6 +32,10 @@ const DEFAULT_TRACE_RETENTION_DAYS: u64 = 30;
 const MIN_TRACE_LINE_BYTES: u64 = 4096;
 /// Techo de `AK_PRIORITY_AGING_PER_MIN` (con 1000 un minuto de espera vale una severidad).
 const MAX_AGING_PER_MINUTE: u64 = 1000;
+const DEFAULT_TTL_BATCH_WINDOW_SECS: u64 = 600;
+const MAX_TTL_BATCH_WINDOW_SECS: u64 = 3600;
+const DEFAULT_TTL_BATCH_MIN: u64 = 3;
+const MAX_TTL_BATCH_MIN: u64 = 1000;
 
 /// Variable que siempre pasa del worker al agente. `HOME` no: cada corrida tiene el suyo,
 /// vacío (`<run>/.home`), y el login llega por `CLAUDE_CODE_OAUTH_TOKEN` en `AK_AGENT_ENV`.
@@ -118,6 +122,10 @@ pub struct WorkerConfig {
     /// `AK_DEFAULT_ROLE_MAX_CONCURRENCY`, `AK_TENANT_MAX_CONCURRENCY`; E2-S4). Los cuenta la
     /// base sobre todos los workers; conviene que todos tengan los mismos valores.
     pub bulkheads: Bulkheads,
+    /// Agrupación por TTL (E2-S6): `AK_ROLE_TTL_POLICY="dev=1h,sre=auto"` (`5m`, `1h`, `auto`)
+    /// con `AK_TTL_BATCH_WINDOW_SECS` (600, máx. 3600) y `AK_TTL_BATCH_MIN` (3, 1..1000). Un rol
+    /// que no está no se agrupa. El worker la publica en la base al arrancar.
+    pub cache_by_role: BTreeMap<String, RoleCachePolicy>,
 }
 
 impl WorkerConfig {
@@ -220,6 +228,40 @@ impl WorkerConfig {
             default_per_role: cap("AK_DEFAULT_ROLE_MAX_CONCURRENCY")?,
             per_tenant: cap("AK_TENANT_MAX_CONCURRENCY")?,
         };
+        let batch_window = number("AK_TTL_BATCH_WINDOW_SECS", DEFAULT_TTL_BATCH_WINDOW_SECS)?;
+        if batch_window > MAX_TTL_BATCH_WINDOW_SECS {
+            return Err(ConfigError::Invalid {
+                name: "AK_TTL_BATCH_WINDOW_SECS",
+                value: batch_window.to_string(),
+            });
+        }
+        let batch_min = u32::try_from(number("AK_TTL_BATCH_MIN", DEFAULT_TTL_BATCH_MIN)?)
+            .ok()
+            .filter(|n| (1..=MAX_TTL_BATCH_MIN).contains(&u64::from(*n)))
+            .ok_or_else(|| ConfigError::Invalid {
+                name: "AK_TTL_BATCH_MIN",
+                value: get("AK_TTL_BATCH_MIN").unwrap_or_default(),
+            })?;
+        let mut cache_by_role = BTreeMap::new();
+        if let Some(list) = get("AK_ROLE_TTL_POLICY") {
+            for item in list.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+                let invalid = || ConfigError::Invalid {
+                    name: "AK_ROLE_TTL_POLICY",
+                    value: item.to_owned(),
+                };
+                let (role, policy) = item.split_once('=').ok_or_else(invalid)?;
+                let role = role.trim();
+                let ttl_policy: TtlPolicy = policy.trim().parse().map_err(|_| invalid())?;
+                let policy = RoleCachePolicy {
+                    ttl_policy,
+                    batch_window: Duration::from_secs(batch_window),
+                    batch_min,
+                };
+                if role.is_empty() || cache_by_role.insert(role.to_owned(), policy).is_some() {
+                    return Err(invalid());
+                }
+            }
+        }
         let ledger_retries = u32::try_from(number("AK_LEDGER_RETRIES", DEFAULT_LEDGER_RETRIES)?)
             .ok()
             .filter(|n| *n <= 20)
@@ -389,6 +431,7 @@ impl WorkerConfig {
             trace_limits,
             aging_per_minute,
             bulkheads,
+            cache_by_role,
         })
     }
 }
@@ -562,6 +605,51 @@ mod tests {
             ("AK_ROLE_MAX_CONCURRENCY", "dev=3,dev=4"),
             ("AK_DEFAULT_ROLE_MAX_CONCURRENCY", "0"),
             ("AK_TENANT_MAX_CONCURRENCY", "muchos"),
+        ] {
+            let mut vars = MINIMAL.to_vec();
+            vars.push((name, bad));
+            let err = WorkerConfig::from_lookup(lookup(&vars)).err();
+            assert!(
+                matches!(err, Some(ConfigError::Invalid { name: n, .. }) if n == name),
+                "{name}={bad}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ttl_batching_comes_from_the_environment() {
+        let config = WorkerConfig::from_lookup(lookup(&MINIMAL)).unwrap();
+        assert!(config.cache_by_role.is_empty());
+
+        let mut vars = MINIMAL.to_vec();
+        vars.extend([
+            ("AK_ROLE_TTL_POLICY", "dev=1h, sre = auto,ops=5m"),
+            ("AK_TTL_BATCH_WINDOW_SECS", "900"),
+            ("AK_TTL_BATCH_MIN", "4"),
+        ]);
+        let config = WorkerConfig::from_lookup(lookup(&vars)).unwrap();
+        let policy = |ttl_policy| RoleCachePolicy {
+            ttl_policy,
+            batch_window: Duration::from_secs(900),
+            batch_min: 4,
+        };
+        assert_eq!(
+            config.cache_by_role,
+            BTreeMap::from([
+                ("dev".to_owned(), policy(TtlPolicy::OneHour)),
+                ("ops".to_owned(), policy(TtlPolicy::FiveMinutes)),
+                ("sre".to_owned(), policy(TtlPolicy::Auto)),
+            ])
+        );
+
+        for (name, bad) in [
+            ("AK_ROLE_TTL_POLICY", "dev"),
+            ("AK_ROLE_TTL_POLICY", "dev=2h"),
+            ("AK_ROLE_TTL_POLICY", "=1h"),
+            ("AK_ROLE_TTL_POLICY", "dev=1h,dev=5m"),
+            ("AK_TTL_BATCH_WINDOW_SECS", "3601"),
+            ("AK_TTL_BATCH_MIN", "0"),
+            ("AK_TTL_BATCH_MIN", "1001"),
         ] {
             let mut vars = MINIMAL.to_vec();
             vars.push((name, bad));

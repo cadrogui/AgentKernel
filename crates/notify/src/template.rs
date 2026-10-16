@@ -21,6 +21,10 @@ const FIELDS: &[&str] = &[
     "service",
     "env",
     "approval_id",
+    "model",
+    "retires_on",
+    "days_left",
+    "roles",
     "action",
     "current_tool",
     "last_activity_at",
@@ -51,6 +55,7 @@ pub enum Tone {
     Stalled,
     Worker,
     Role,
+    Model,
     Digest,
     Info,
 }
@@ -147,6 +152,7 @@ fn title(event: &Event) -> (Tone, &'static str) {
         _ if kind.starts_with("approval.") => (Tone::Approval, "Aprobación"),
         _ if kind.starts_with("issue.") => (Tone::Issue, "Issue"),
         _ if kind.starts_with("job.") => (Tone::Job, "Job"),
+        _ if kind.starts_with("model.") => (Tone::Model, "Retiro de modelo"),
         _ => (Tone::Info, "Evento"),
     }
 }
@@ -182,6 +188,7 @@ mod tests {
             id: Uuid::nil(),
             seq,
             kind: kind.to_owned(),
+            source: String::new(),
             payload,
         }
     }
