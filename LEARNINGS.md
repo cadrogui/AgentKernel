@@ -1258,3 +1258,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: en un test que hace volver un issue a la cola por un evento enrutado, comprobar el estado y el job en cola, no la corrida, salvo que la clase no tenga ventana.
 - Trigger: un test que agrega un evento de GitHub y espera `report.runs` en la misma vuelta.
 - Aplicaciones: 1
+
+### L-502 · Un test de latencia con una sola medición falla por la carga del host · 2026-10-17 · estado: ACTIVA
+- Síntoma: en la validación de E8-S5, `loading_and_deciding_takes_well_under_100ms` (`crates/policy/tests/pdp.rs`) dio 103 ms y 263 ms con el host en load ~20 (varios agentes); aislado tarda ~20 ms. `just test` cortó en ese binario y no corrió el resto de la suite.
+- Causa raíz: medía una sola vez el reloj de pared dentro de un binario con tests en paralelo; es la misma trampa que L-331, en otro test.
+- Regla: todo test con tope de tiempo toma el mínimo de varias corridas (5). Y un `just test` que falla en un binario no prueba nada de los que siguen: tras arreglarlo, repetir la suite completa.
+- Trigger: `assert!(...elapsed() < ...)` en un test; validar con otros agentes corriendo.
+- Aplicaciones: 1
