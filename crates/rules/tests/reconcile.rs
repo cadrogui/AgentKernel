@@ -324,7 +324,8 @@ async fn forged_consumption_with_the_right_label_but_no_effect_is_detected(pool:
     assert_eq!(metrics.router_reconcile_mismatches_total.get(), 2);
 }
 
-/// D2 (QA): la app no escribe kinds ni dedupe reservados (`bus.*`, `router.*`): no fabrica una
+/// D2 (QA): la app no escribe kinds ni dedupe reservados (`bus.*`, `router.*`, `agent.*`,
+/// `credential.*`, `broker.*`): no fabrica una
 /// auditoría ni ocupa de antemano el dedupe de una alerta.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn app_cannot_append_reserved_kinds_or_dedupe_keys(pool: PgPool) {
@@ -336,6 +337,13 @@ async fn app_cannot_append_reserved_kinds_or_dedupe_keys(pool: PgPool) {
         ("router.decision_mismatch", format!("y:{victim}")),
         ("nada", format!("router.decision_mismatch:{victim}")),
         ("nada", format!("bus.consumed:router:{victim}")),
+        // E7-S5 y E6-S4: todas las reservas juntas (L-390, una migración posterior no las pisa).
+        ("agent.state_changed", format!("z:{victim}")),
+        ("nada", format!("agent.state_changed:{victim}")),
+        ("credential.issued", format!("c:{victim}")),
+        ("nada", format!("credential.revoked:{victim}")),
+        ("broker.denied", format!("b:{victim}")),
+        ("nada", format!("broker.denied:{victim}")),
     ] {
         let mut e = unknown(kind);
         e.source = ak_domain::EventSource::Internal;
@@ -350,7 +358,10 @@ async fn app_cannot_append_reserved_kinds_or_dedupe_keys(pool: PgPool) {
         count(
             &app,
             "SELECT count(*) FROM events
-             WHERE kind LIKE 'bus.%' OR kind LIKE 'router.%' OR dedupe_key LIKE 'router.%'"
+             WHERE kind LIKE 'bus.%' OR kind LIKE 'router.%' OR kind LIKE 'agent.%'
+                OR kind LIKE 'credential.%' OR kind LIKE 'broker.%'
+                OR dedupe_key LIKE 'router.%' OR dedupe_key LIKE 'agent.%'
+                OR dedupe_key LIKE 'credential.%' OR dedupe_key LIKE 'broker.%'"
         )
         .await,
         0

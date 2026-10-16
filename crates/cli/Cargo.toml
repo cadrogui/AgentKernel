@@ -18,6 +18,7 @@ path = "src/main.rs"
 
 [dependencies]
 ak-api = { workspace = true }
+ak-broker = { workspace = true }
 ak-domain = { workspace = true }
 ak-hooks = { workspace = true }
 ak-ledger = { workspace = true }

@@ -863,6 +863,21 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un test que mira `pg_locks` o `pg_stat_activity`.
 - Aplicaciones: 1
 
+### L-300 · Reincidencia de la convención de worktree aislado (L-016) por no leer CLAUDE.md entero · 2026-10-15 · estado: ACTIVA
+- Síntoma: en E6-S4 la guarda del worktree aislado rechazó `cd ... ; git log`, `source env.sh`, un `grep` con glob y un `sed -i "$f"`. Se perdieron cuatro idas y vueltas.
+- Causa raíz: la convención ya estaba promovida en CLAUDE.md ("Agente en un worktree aislado"), pero solo se leyeron las secciones que nombraba el pedido del coordinador.
+- Regla: antes del primer comando en un worktree aislado, leer la lista de "Convenciones del workspace" de CLAUDE.md. El entorno del Postgres propio se exporta en línea en cada comando, nunca con `source`.
+- Trigger: el primer comando de shell de un agente con worktree aislado.
+- Aplicaciones: 1
+
+### L-301 · Un registro de credencial SECURITY DEFINER concedido a la app no le da el secreto · 2026-10-15 · estado: ACTIVA
+- Síntoma: riesgo de diseño en E6-S4. `issue_credential` tiene que estar concedida a la app, porque el broker vive en el worker, y eso choca a primera vista con L-077.
+- Causa raíz: L-077 trata de funciones que otorgan poder por sí mismas. Acá el poder es el secreto, y lo produce el proveedor en Rust, que solo acepta un `Grant` construido después del PDP y del registro.
+- Regla: cuando una función de la base solo registra la emisión de una capacidad que otorga otro componente, se le puede conceder a la app si la guarda de la tabla acota lo peor que la app puede registrar (corrida activa, vencimiento, R3 con aprobación). Hay que documentar en el ADR qué puede hacer un proceso comprometido con ella.
+- Trigger: `GRANT EXECUTE ... TO agentkernel_app` sobre una función que registra credenciales, tokens o aprobaciones.
+- Corrección (L-350): la guarda solo acota si los datos que evalúa no vienen del llamador.
+- Aplicaciones: 1
+
 ### L-280 · Con el reloj manual, `jobs.created_at` sigue siendo la hora real de la base · 2026-10-15 · estado: ACTIVA
 - Síntoma: en E2-S6, jobs creados después de `clock.advance(10 min)` salían de inmediato: su ventana de ráfaga ya parecía cumplida.
 - Causa raíz: `ManualClock` solo cambia el `p_now` que el scheduler pasa a SQL; `created_at` lo pone `now()` de la base (hora real, la del arranque del reloj). Un job creado "más tarde" en el tiempo simulado nace en el pasado.
@@ -915,7 +930,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: las dos historias hicieron `CREATE OR REPLACE FUNCTION job_dispatchable` partiendo de la versión de E5. Las migraciones se aplican por timestamp, así que en cada base nueva la de E2-S6 (20261015120000) reemplazó entera a la de E4-S6 (20261015110000). Git no ve conflicto: son archivos distintos; y cada rama, probada sola, pasa.
 - Regla: una función SQL redefinida con `CREATE OR REPLACE` es un único punto de contención. Antes de mergear, buscar (`grep -n "FUNCTION <nombre>" migrations/*.sql`) si otra rama ya mergeada la redefinió después del ancestro común; si es así, migración nueva que combine todas las condiciones. `job_dispatchable` tiene un test estructural (`job_dispatchable_keeps_every_condition`, `pg_get_functiondef`) que lista sus condiciones: quien agregue una, la agrega ahí.
 - Trigger: una migración con `CREATE OR REPLACE FUNCTION` sobre una función que ya existe; mergear dos ramas que tocan el checkout o el despacho.
-- Aplicaciones: 1
+- Aplicaciones: 2 (E6-S4 con `append_event`, L-390)
 
 ### L-330 · La CLI trata como no bloqueante un hook que no existe · 2026-10-15 · estado: ACTIVA
 - Síntoma: en E3-S6 la guarda de `Read` declaraba un ejecutable de la imagen. Con una `ak-sandbox:dev` vieja, el hook sale con 127 y la CLI, que solo bloquea con código 2 o con `deny`, deja pasar la lectura.
@@ -936,6 +951,20 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: cada worktree tiene su `target/` de ~8 GB, con incremental incluido, más sus imágenes. Con 8 agentes a la vez, el disco de 926 GB quedó en 166 MB libres.
 - Regla: los agentes en paralelo compilan con `CARGO_INCREMENTAL=0`. Al terminar, cada uno borra su `target/debug/incremental` y sus imágenes de test propias. Antes de `just test`, revisar `df -h` y no arrancar con menos de 10 GB libres.
 - Trigger: varios worktrees activos o un error `os error 28`/ENOSPC.
+- Aplicaciones: 1
+
+### L-350 · Una función SECURITY DEFINER concedida a la app recibía del llamador el riesgo y el alcance que debía acotar · 2026-10-16 · estado: ACTIVA
+- Síntoma: QA D1 de E6-S4. `issue_credential` aceptaba `kind`, `provider`, `scope`, `risk` y `ttl` como parámetros; la guarda de la tabla solo miraba `risk = 3`, así que un proceso con la URL de la app podía registrar una credencial R3 como R0 y con cualquier scope.
+- Causa raíz: apliqué L-301 ("la guarda acota lo peor que la app puede registrar") sin preguntar de dónde salían los datos que la guarda evaluaba: el catálogo vivía en un archivo que solo leía el proceso Rust, no la base. Una guarda que confía en un dato del llamador no acota nada.
+- Regla: todo atributo que decide una guarda de seguridad en la base (riesgo, alcance, TTL, aprobador) sale de una tabla escrita por un rol humano (`agentkernel_admin`/`agentkernel_operator`), nunca de un parámetro de la función concedida a la app. La función recibe solo identificadores (corrida, nombre). Test negativo: la firma vieja da 42883 y la app recibe 42501 al escribir esa tabla.
+- Trigger: `GRANT EXECUTE ... TO agentkernel_app` sobre una función con un parámetro `p_risk`, `p_scope`, `p_ttl` o similar.
+- Aplicaciones: 1
+
+### L-351 · El commit del merge falló en segundo plano y seguí trabajando sobre un merge sin cerrar · 2026-10-16 · estado: ACTIVA
+- Síntoma: el `git commit --no-edit` del merge pasó a segundo plano por el pre-commit (clippy); su salida filtrada mostró "ok 29 files changed" del `git add` y lo di por hecho. `MERGE_HEAD` seguía ahí y los cambios nuevos quedaron mezclados con el índice del merge; al cerrar, el pre-commit rechazó el formato de esos cambios.
+- Causa raíz: no verifiqué el resultado con `git log -1` después de un comando de git que tardó; la salida en segundo plano estaba truncada.
+- Regla: después de todo commit (sobre todo de merge) confirmar con `git -C <ruta> log --oneline -1` y que no exista `MERGE_HEAD` antes de editar más. Para no mezclar trabajo con un merge abierto: `git stash`, `git merge main`, `git stash pop`.
+- Trigger: un `git commit` o `git merge` que pasa a segundo plano o cuya salida no muestra el hash nuevo.
 - Aplicaciones: 1
 
 ### L-380 · `docker network inspect` solo lista los contenedores que corren · 2026-10-16 · estado: ACTIVA
@@ -987,3 +1016,9 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: conflicto de merge en un archivo que la rama redujo a reexportaciones.
 - Aplicaciones: 1 (QA de E7-S5)
 
+### L-390 · `append_event` redefinido por dos ramas: la reserva de `agent.*` desaparecía al mergear E6-S4 · 2026-10-16 · estado: ACTIVA
+- Síntoma: en QA de E6-S4, tras integrar E7-S5, la app podía escribir `agent.state_changed` con `append_event`. Todos los tests pasaban: ninguno probaba que la app no escribe `agent.*`.
+- Causa raíz: la misma de L-340 con otra función. E7-S5 (20261015150100) y E6-S4 (20261016110000) hicieron `CREATE OR REPLACE FUNCTION append_event` partiendo de 20261007213000; la de timestamp mayor reemplazó entera a la otra. Git no ve conflicto y cada rama sola pasa.
+- Regla: los prefijos reservados viven en una sola lista, la última migración que redefine `append_event`, y en el test `app_cannot_append_reserved_kinds_or_dedupe_keys` (`crates/rules/tests/reconcile.rs`), que prueba kind y dedupe de cada prefijo. Quien reserve un prefijo nuevo agrega su caso ahí; al integrar main, `grep -n "FUNCTION append_event" migrations/*.sql` y, si otra rama la redefinió, migración nueva que combine (20261016150000).
+- Trigger: una migración con `CREATE OR REPLACE FUNCTION append_event` (o cualquier función ya redefinida por otra rama); reservar un kind nuevo.
+- Aplicaciones: 1
