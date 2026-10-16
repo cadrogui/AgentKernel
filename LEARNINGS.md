@@ -930,7 +930,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: las dos historias hicieron `CREATE OR REPLACE FUNCTION job_dispatchable` partiendo de la versión de E5. Las migraciones se aplican por timestamp, así que en cada base nueva la de E2-S6 (20261015120000) reemplazó entera a la de E4-S6 (20261015110000). Git no ve conflicto: son archivos distintos; y cada rama, probada sola, pasa.
 - Regla: una función SQL redefinida con `CREATE OR REPLACE` es un único punto de contención. Antes de mergear, buscar (`grep -n "FUNCTION <nombre>" migrations/*.sql`) si otra rama ya mergeada la redefinió después del ancestro común; si es así, migración nueva que combine todas las condiciones. `job_dispatchable` tiene un test estructural (`job_dispatchable_keeps_every_condition`, `pg_get_functiondef`) que lista sus condiciones: quien agregue una, la agrega ahí.
 - Trigger: una migración con `CREATE OR REPLACE FUNCTION` sobre una función que ya existe; mergear dos ramas que tocan el checkout o el despacho.
-- Aplicaciones: 1
+- Aplicaciones: 2 (E6-S4 con `append_event`, L-390)
 
 ### L-330 · La CLI trata como no bloqueante un hook que no existe · 2026-10-15 · estado: ACTIVA
 - Síntoma: en E3-S6 la guarda de `Read` declaraba un ejecutable de la imagen. Con una `ak-sandbox:dev` vieja, el hook sale con 127 y la CLI, que solo bloquea con código 2 o con `deny`, deja pasar la lectura.
