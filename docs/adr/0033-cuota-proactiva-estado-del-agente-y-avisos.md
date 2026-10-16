@@ -29,6 +29,14 @@ Decisiones del usuario (2026-10-08): la señal sale del stream de la CLI más re
 - **Eventos.** `quota.warning`, uno por ventana y umbral cruzado. `role.paused` (existente, ahora con `until`). `role.resumed`. Todos llevan su regla `ignore` en el router y su entrada en `known_events.json`.
 - Reemplaza el `paused: BTreeMap` en memoria del worker (ADR-0018).
 
+#### Notas de implementación (E4-S6, 2026-10-15, tras QA)
+- **Clave de la cuenta.** `provider_quota.profile` es el proveedor del perfil (`subscription`), no el nombre del perfil: los nombres son por rol y todos los perfiles `subscription` del worker usan la misma cuenta. Varias cuentas siguen fuera de alcance.
+- **Sin estimación de costo, no "cabe".** Entre `warn` y `reserve`, lo no urgente sin EWMA del rol espera; con una EWMA que entra bajo `reserve`, pasa.
+- **El job se crea y se frena en el checkout.** `schedule_actionable` crea el job como siempre; el hold lo excluye en `job_dispatchable` (por `job_severity`), así que no hay lease, ni corrida, ni wake. Los criterios de E4-S6 hablan de "no arrienda" en ese sentido.
+- **Holds append-only con guarda.** Vale la fila más nueva del rol, así que la base impide usarla para levantar o acortar: un `release` solo entra con el hold vencido y una observación `allowed` del perfil posterior al vencimiento; un hold nuevo no acorta ni afloja uno `usage_limit` vigente.
+- **Escalado.** Tras 5 rechazos seguidos sin `resets_at` (backoff ya en su tope), se emite `quota.escalated` una sola vez por racha.
+- **Sonda.** Mientras dura la dosificación, cuenta cualquier job arrendado de un rol que haya tenido un hold de la misma cuenta.
+
 ### 2. Estado visible del agente (E7-S5)
 - **La autoridad son las máquinas de estado, no los hooks de la CLI.** El estado visible se deriva de issue, job y run (§6):
   - `working`: run en `starting`, `running` o `awaiting_tool`.
