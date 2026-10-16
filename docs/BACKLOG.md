@@ -692,6 +692,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - El spec rechaza globs (`*?[`) en `forbidden_paths`.
   - Un issue que queda en `verifying` sin worker se recupera: verificación con lease o un reaper que la reencola.
 - Criterios de aceptación: un test por vía de los seis puntos, que falle sin el fix.
+- Estado (2026-10-17): implementada en la rama `e8s6` (ADR-0042 actualizado, migración `20261017120000_verification_leases`); cada vía con su test y prueba de mutación. Nota: el ID E8-S6 está repetido más abajo (revisión cruzada, fase 3); el coordinador debería renumerar una de las dos.
 
 ### E8-S2 · Canary y rollback automático (R2)
 - Fase 1 / Sprint 4 · 8 puntos · Depende de: E8-S1, E6-S2
