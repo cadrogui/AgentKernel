@@ -195,6 +195,71 @@ fn usage_limit_pauses_role_with_notification() {
     // El turno que sí corrió queda medido; el mensaje sintético no.
     assert_eq!(result.usage.turns.len(), 1);
     assert_eq!(result.usage.matches_reported(), Some(true));
+
+    // E4-S6: la observación del rechazo también queda, con su `utilization`.
+    assert_eq!(result.usage.quota.len(), 1);
+    let q = &result.usage.quota[0];
+    assert_eq!(q.status, ak_domain::QuotaStatus::Rejected);
+    assert_eq!(q.utilization.map(ak_domain::Utilization::get), Some(1.0));
+    assert_eq!(q.resets_at.map(|t| t.timestamp()), Some(1_791_306_000));
+}
+
+/// E4-S6 (ADR-0033 §1): el parser conserva todas las `rate_limit_event` de la corrida, con
+/// `utilization` y sin ella, y una corrida exitosa no se vuelve falla por traerlas.
+#[test]
+fn rate_limit_events_are_all_kept_with_and_without_utilization() {
+    use ak_domain::{QuotaStatus, Utilization};
+    let result = dev_profile().run(&common::scenario("quota_allowed").request);
+    assert_eq!(result.outcome, RunOutcome::Completed);
+    let seen: Vec<_> = result
+        .usage
+        .quota
+        .iter()
+        .map(|q| {
+            (
+                q.limit_type.as_str(),
+                q.status,
+                q.utilization.map(Utilization::get),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("five_hour", QuotaStatus::Allowed, Some(0.10)),
+            ("five_hour", QuotaStatus::Allowed, Some(0.12)),
+        ]
+    );
+    assert!(result.usage.quota.iter().all(|q| q.resets_at.is_some()));
+
+    let result = dev_profile().run(&common::scenario("quota_warning_no_util").request);
+    assert_eq!(result.outcome, RunOutcome::Completed);
+    assert_eq!(result.usage.quota.len(), 1);
+    assert_eq!(result.usage.quota[0].status, QuotaStatus::AllowedWarning);
+    assert_eq!(result.usage.quota[0].utilization, None);
+
+    let result = dev_profile().run(&common::scenario("quota_warning").request);
+    assert_eq!(result.outcome, RunOutcome::Completed);
+    assert_eq!(
+        result.usage.quota[0].utilization.map(Utilization::get),
+        Some(0.85)
+    );
+
+    let result = dev_profile().run(&common::scenario("quota_weekly").request);
+    let types: Vec<_> = result
+        .usage
+        .quota
+        .iter()
+        .map(|q| q.limit_type.as_str())
+        .collect();
+    assert_eq!(types, ["five_hour", "seven_day"]);
+
+    let result = dev_profile().run(&common::scenario("usage_limit_no_reset").request);
+    let RunOutcome::Failed(FailureKind::UsageLimit { resets_at, .. }) = &result.outcome else {
+        panic!("{:?}", result.outcome);
+    };
+    assert_eq!(*resets_at, None);
+    assert_eq!(result.usage.quota[0].resets_at, None);
 }
 
 #[test]

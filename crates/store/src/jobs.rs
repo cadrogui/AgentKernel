@@ -351,6 +351,7 @@ pub async fn release(
         | JobEvent::Fail
         | JobEvent::Cancel
         | JobEvent::ExpireLease
+        | JobEvent::Defer
         | JobEvent::ExhaustLease
         | JobEvent::AbortBudget
         | JobEvent::Supersede => transition(conn, id, event, None, None, None).await,
@@ -516,6 +517,7 @@ async fn transition(
         | JobEvent::CompleteAwaitingApproval
         | JobEvent::Fail
         | JobEvent::ExpireLease
+        | JobEvent::Defer
         | JobEvent::AbortBudget
         | JobEvent::Supersede => None,
     });
