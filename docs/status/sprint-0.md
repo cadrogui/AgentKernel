@@ -478,3 +478,11 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 - **Mergeada E6-S5** (`9bd0040`): QA aprobó con un fix. El worker abría el log del PEP aunque el agente lo hubiera cambiado por un FIFO o un symlink: con un FIFO se colgaba y con un symlink leía un archivo del host (L-410). Hay 650 tests y 22 de sandbox en verde, y `sandbox-verify` da ok. Los bypasses que encontró QA pasan a H17. Uso: semana 25 %, sesión 37 %.
 - **Las 6 pendientes de la fase 1 quedaron en main** (E4-S6, E3-S6, E7-S5, E6-S4, E8-S1, E6-S5). Hay que reconstruir `ak-sandbox:dev` (`just sandbox-build`) para que traiga `ak-pep` y el hook de E3-S6.
 - Patrón repetido: dos ramas redefinían la misma función SQL (`job_dispatchable` y `append_event`; L-340 y L-390). La versión nueva siempre parte de la última migración de main, y la lista de condiciones o reservas queda cubierta por un test estructural.
+
+### 2026-10-16 (tanda 6; el usuario pide avanzar hasta el 70 % semanal)
+- El usuario dejó decisiones en revisión humana: H0 guardrails, D2 versiones latest, D3 y D4 aprobados, D5 duda, D6 roles en la base, D1 sacar Terraform de RTK. Su edición había partido de una copia vieja y se restauraron las filas que faltaban, conservando sus decisiones.
+- **Tanda 6 lanzada (4 agentes):**
+  - E6-S3+E7-S2, saga de aprobación R3 y tarjetas en Slack (ADR-0047, L-420+, 2026101710xxxx, 5450);
+  - E3-S2, credenciales en el sandbox, más los riesgos de D12 y `AK_ENV` obligatoria (ADR-0048, L-430+, 5451);
+  - E8-S6, endurecimiento de verificadores (L-440+, 5452);
+  - decisiones D2/D3/D4/D11/D13/H0 (L-450+, 5453).
