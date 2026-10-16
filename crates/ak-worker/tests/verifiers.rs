@@ -156,26 +156,47 @@ async fn red_ci_requeues_with_the_failed_checks_and_green_closes_with_issue_done
     assert!(l2.contains("unit-tests (failure)"), "{l2}");
 }
 
+/// Commit vacío determinista (fechas y autor fijos): su id se conoce antes de la corrida, así
+/// que el rol puede fijarlo como base aunque el repo lo cree el "agente".
+const BASE_COMMIT: &str = "GIT_AUTHOR_DATE=@1700000000 GIT_COMMITTER_DATE=@1700000000 git -c user.name=t -c user.email=t@t.invalid -c commit.gpgsign=false commit -q --allow-empty -m base";
+
+fn base_commit_id() -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            &format!("git init -q -b main && {BASE_COMMIT} && git rev-parse HEAD"),
+        ])
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// El primer verificador arma el repo del "agente" (el falso no escribe archivos): base en
+/// `main` y un cambio sin commit en `infra/prod/`.
+fn diff_role(base: &str) -> String {
+    role(&format!(
+        "[[verifiers]]\n\
+         name = \"fixture\"\n\
+         kind = \"command\"\n\
+         run = \"git init -q -b main && {BASE_COMMIT} && mkdir -p infra/prod && echo x > infra/prod/main.tf\"\n\
+         [[verifiers]]\n\
+         name = \"diff\"\n\
+         kind = \"diff\"\n\
+         base = \"{base}\"\n\
+         forbidden_paths = [\"infra/prod/\"]\n\
+         max_changed_lines = 500\n"
+    ))
+}
+
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn a_diff_touching_a_forbidden_path_fails_with_forbidden_path(pool: PgPool) {
     let s = setup("success", None);
-    // El primer verificador arma el repo del "agente" (el falso no escribe archivos): base en
-    // `main` y un cambio sin commit en `infra/prod/`.
-    write_role(
-        &s.roles,
-        &role(
-            "[[verifiers]]\n\
-             name = \"fixture\"\n\
-             kind = \"command\"\n\
-             run = \"git init -q -b main && git -c user.name=t -c user.email=t@t.invalid commit -q --allow-empty -m base && mkdir -p infra/prod && echo x > infra/prod/main.tf\"\n\
-             [[verifiers]]\n\
-             name = \"diff\"\n\
-             kind = \"diff\"\n\
-             base = \"main\"\n\
-             forbidden_paths = [\"infra/prod/\"]\n\
-             max_changed_lines = 500\n",
-        ),
-    );
+    let base = base_commit_id();
+    write_role(&s.roles, &diff_role(&base));
     let id = common::new_issue(&pool, "Tocar prod", None, 2).await;
     let mut w = worker(&pool, s.config.clone()).await;
 
@@ -192,6 +213,28 @@ async fn a_diff_touching_a_forbidden_path_fails_with_forbidden_path(pool: PgPool
         verdict.checks[1].evidence["paths"],
         json!(["infra/prod/main.tf"])
     );
+    assert_eq!(verdict.checks[1].evidence["base_sha"], base);
+    assert_eq!(issue(&pool, id).await.state, IssueState::Queued);
+}
+
+/// QA D1: una base simbólica se resuelve antes de la corrida; si el repo no existía (lo creó
+/// el agente), ninguna rama suya vale como base y el diff falla cerrado.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_base_branch_created_by_the_agent_is_never_trusted(pool: PgPool) {
+    let s = setup("success", None);
+    write_role(&s.roles, &diff_role("main"));
+    let id = common::new_issue(&pool, "Tocar prod", None, 2).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+
+    let report = w.tick().await.unwrap().runs.remove(0);
+
+    let verdict = report.verdict.as_ref().unwrap();
+    assert_eq!(
+        verdict.reasons(),
+        vec![FailReason::DiffUnavailable],
+        "{verdict:?}"
+    );
+    assert_eq!(verdict.checks[1].evidence["error"], "base_unpinned");
     assert_eq!(issue(&pool, id).await.state, IssueState::Queued);
 }
 

@@ -12,6 +12,7 @@ mod sandbox;
 mod spec;
 
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +20,7 @@ use std::time::Duration;
 use ak_drivers::RunOutcome;
 use serde::{Deserialize, Serialize};
 
-pub use checks::{CommandCheck, DiffCheck};
+pub use checks::{BasePin, BasePins, CommandCheck, DiffCheck};
 pub use github::{CheckRun, ChecksSource, GithubApi, GithubChecks};
 pub use sandbox::{ExecStatus, Execution, SandboxExec};
 pub use spec::{MAX_VERIFIERS, SpecError, VerifierSpec, load_role_file, parse_role};
@@ -138,12 +139,24 @@ pub struct VerifyContext<'a> {
     pub sandbox: &'a SandboxExec,
     /// `head_sha` del último evento de GitHub del issue (nunca lo elige el agente).
     pub head_sha: Option<&'a str>,
+    /// Bases de los `diff` fijadas antes de la corrida ([`Suite::pin_bases`]).
+    pub base_pins: &'a BasePins,
 }
 
 pub trait Verifier: Send + Sync {
     fn name(&self) -> &str;
     fn kind(&self) -> &'static str;
     fn verify<'a>(&'a self, ctx: &'a VerifyContext<'a>) -> BoxFuture<'a, CheckResult>;
+
+    /// Lo que el verificador necesita fijar ANTES de que corra el agente (la base de un
+    /// `diff`). `host_root` es el directorio de la corrida visto desde el worker.
+    fn pin_base<'a>(
+        &'a self,
+        _sandbox: &'a SandboxExec,
+        _host_root: &'a Path,
+    ) -> Option<BoxFuture<'a, BasePin>> {
+        None
+    }
 }
 
 /// Dependencias de los verificadores que no salen del spec.
@@ -213,6 +226,20 @@ impl Suite {
     pub fn with_obligations(mut self, obligations: Vec<String>) -> Self {
         self.obligations = obligations;
         self
+    }
+
+    /// Fija las bases de los `diff` antes de que corra el agente: después, sus ramas, `refs` y
+    /// configuración ya no son de fiar (ADR-0042).
+    pub async fn pin_bases(&self, sandbox: &SandboxExec, host_root: &Path) -> BasePins {
+        let mut pins = BasePins::new();
+        for verifier in &self.verifiers {
+            if let Some(pin) = verifier.pin_base(sandbox, host_root) {
+                let pin = pin.await;
+                tracing::info!(verifier = verifier.name(), pin = ?pin, "base fijada");
+                pins.insert(verifier.name().to_owned(), pin);
+            }
+        }
+        pins
     }
 
     pub fn is_empty(&self) -> bool {

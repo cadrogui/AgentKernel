@@ -936,3 +936,24 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: una función SQL redefinida con `CREATE OR REPLACE` es un único punto de contención. Antes de mergear, buscar (`grep -n "FUNCTION <nombre>" migrations/*.sql`) si otra rama ya mergeada la redefinió después del ancestro común; si es así, migración nueva que combine todas las condiciones. `job_dispatchable` tiene un test estructural (`job_dispatchable_keeps_every_condition`, `pg_get_functiondef`) que lista sus condiciones: quien agregue una, la agrega ahí.
 - Trigger: una migración con `CREATE OR REPLACE FUNCTION` sobre una función que ya existe; mergear dos ramas que tocan el checkout o el despacho.
 - Aplicaciones: 1
+
+### L-360 · Un verificador que resuelve la base al final le deja la base al agente · 2026-10-16 · estado: ACTIVA
+- Síntoma: QA D1 de E8-S1: el `diff` daba pass con un cambio en `infra/prod/` si el agente commiteaba y movía `main` a su HEAD, lo ocultaba en `.git/info/exclude`, usaba `refs/replace`, un filtro `clean` o un `.gitattributes` `binary`.
+- Causa raíz: el verificador resolvía `base` y leía configuración, excludes, atributos y refs del repo DESPUÉS de la corrida, cuando todo eso ya era del agente. Se protegía contra errores, no contra un adversario.
+- Regla: todo lo que un verificador compara se fija antes de lanzar al agente (o viene de un tercero de confianza: el rol, la forja) y se guarda fuera de su alcance; al verificar, git corre con un `GIT_DIR` propio vacío + alternates de objetos, sin config de sistema/HOME, sin replace, con atributos e ignores de la base. Sin pin, falla cerrado.
+- Trigger: un verificador o guardia que lee estado que el agente pudo escribir (`.git`, archivos de config, ramas, caches).
+- Aplicaciones: 1
+
+### L-361 · `core.excludesFile=/dev/null` no apaga `.git/info/exclude` ni los `.gitignore` · 2026-10-16 · estado: ACTIVA
+- Síntoma: la lista de flags del pedido (`core.excludesFile`, `core.attributesFile`) no cubría las vías de QA: `info/exclude`, `info/attributes` y los `.gitignore`/`.gitattributes` del árbol se siguen leyendo.
+- Causa raíz: esos `-c` solo reemplazan el archivo GLOBAL; los per-repo y per-directorio no tienen interruptor en la config.
+- Regla: para aislar git de un repo hostil, cambiar de `GIT_DIR` (vacío, propio) en vez de apilar flags; atributos con `--attr-source=<tree>` y no rastreados con `ls-files --others --exclude-from=<archivo propio>` (sin `--exclude-standard`). Cada vía con un test que la reproduce y una prueba de mutación manual que lo hace fallar.
+- Trigger: correr git sobre un working tree escrito por un agente o un tercero.
+- Aplicaciones: 1
+
+### L-362 · El directorio de la corrida nace vacío: "fijar antes del agente" no tiene qué fijar · 2026-10-16 · estado: ACTIVA
+- Síntoma: el pedido asumía un repo existente al empezar la corrida; `prepare_request` crea un `cwd` vacío y el agente clona.
+- Causa raíz: la plataforma todavía no provee el repo (hueco funcional repo/PR); el diseño del pin dependía de algo que no existe.
+- Regla: antes de implementar un "fijar al inicio", verificar qué hay en el sandbox al inicio; si nada, aceptar solo fuentes de confianza (id de commit en el rol, evento de la forja) y fallar cerrado con un motivo explícito (`base_unpinned`), y decirlo en el informe.
+- Trigger: un fix que depende del estado del workspace antes de la corrida.
+- Aplicaciones: 1

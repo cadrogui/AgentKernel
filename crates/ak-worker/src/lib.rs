@@ -49,7 +49,9 @@ use ak_store::{
 use ak_supervisor::{
     CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerLauncher, Removal, rtk,
 };
-use ak_verifiers::{GithubApi, SandboxExec, Suite, SuiteDeps, VerifierSpec, VerifyContext};
+use ak_verifiers::{
+    BasePins, GithubApi, SandboxExec, Suite, SuiteDeps, VerifierSpec, VerifyContext,
+};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
@@ -980,6 +982,12 @@ impl Worker {
                 tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo preparar la corrida");
                 err.to_string()
             });
+        // La base de los `diff` se fija antes de que el agente toque el repo (ADR-0042).
+        let base_pins = if prepared.is_ok() {
+            self.pin_bases(&lease, &paths).await
+        } else {
+            BasePins::new()
+        };
         let deps = StackDeps {
             ledger: Arc::new(WorkerLedgerSink {
                 writer: self.writer.clone(),
@@ -1151,7 +1159,14 @@ impl Worker {
         report.issue_state = Some(finished.issue);
         if finished.issue == IssueState::Verifying {
             let verdict = self
-                .verify(&lease, &issue, &result.outcome, verify_command, &paths)
+                .verify(
+                    &lease,
+                    &issue,
+                    &result.outcome,
+                    verify_command,
+                    &paths,
+                    &base_pins,
+                )
                 .await?;
             let state = self
                 .scheduler
@@ -1185,6 +1200,7 @@ impl Worker {
         outcome: &RunOutcome,
         verify_command: Option<String>,
         paths: &RunPaths,
+        base_pins: &BasePins,
     ) -> Result<Verdict, WorkerError> {
         let mut specs = self
             .verifier_specs
@@ -1201,6 +1217,19 @@ impl Worker {
                 verifications::head_sha(&mut conn, lease.issue_id).await?,
             )
         };
+        let exec = self.verifier_exec(lease, paths);
+        let ctx = VerifyContext {
+            sandbox: &exec,
+            head_sha: head_sha.as_deref(),
+            base_pins,
+        };
+        let suite = Suite::from_specs(&specs, &self.suite_deps).with_obligations(obligations);
+        Ok(suite.run(outcome, &ctx).await)
+    }
+
+    /// Sandbox de los verificadores: el mismo `Launcher` que el agente con `verifier = true`,
+    /// sin sus credenciales.
+    fn verifier_exec(&self, lease: &Lease, paths: &RunPaths) -> SandboxExec {
         let (cwd, mounts, env) = match &self.config.sandbox {
             SandboxMode::Host => {
                 let full = self.host_env(paths);
@@ -1223,20 +1252,31 @@ impl Worker {
                 SandboxEnv::new(),
             ),
         };
-        let exec = SandboxExec::new(
+        SandboxExec::new(
             Arc::clone(&self.launcher),
             lease.run_id,
             cwd,
             mounts,
             env,
             self.config.agent_env.clone(),
-        );
-        let ctx = VerifyContext {
-            sandbox: &exec,
-            head_sha: head_sha.as_deref(),
-        };
-        let suite = Suite::from_specs(&specs, &self.suite_deps).with_obligations(obligations);
-        Ok(suite.run(outcome, &ctx).await)
+        )
+    }
+
+    /// Bases de los `diff` del rol, fijadas antes de lanzar al agente. Un rol sin `diff` no
+    /// lanza nada.
+    async fn pin_bases(&self, lease: &Lease, paths: &RunPaths) -> BasePins {
+        let specs = self
+            .verifier_specs
+            .get(&lease.role)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if !specs.iter().any(|s| matches!(s, VerifierSpec::Diff { .. })) {
+            return BasePins::new();
+        }
+        let exec = self.verifier_exec(lease, paths);
+        Suite::from_specs(specs, &self.suite_deps)
+            .pin_bases(&exec, &paths.workdir)
+            .await
     }
 
     /// Comando de verificación del issue: `verify_cmd` del evento que lo originó, solo si el

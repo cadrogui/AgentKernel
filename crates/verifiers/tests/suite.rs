@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use ak_domain::RunId;
 use ak_drivers::{FailureKind, HostLauncher, RunOutcome, SandboxEnv};
 use ak_verifiers::{
-    FailReason, GithubApi, SandboxExec, Suite, SuiteDeps, VerifierSpec, VerifyContext,
+    BasePin, BasePins, FailReason, GithubApi, SandboxExec, Suite, SuiteDeps, VerifierSpec,
+    VerifyContext,
 };
 use axum::extract::{Path as UrlPath, State};
 use axum::routing::get;
@@ -45,6 +46,7 @@ async fn verdict(specs: &[VerifierSpec], dir: &Path, sha: Option<&str>) -> ak_ve
     let ctx = VerifyContext {
         sandbox: &exec,
         head_sha: sha,
+        base_pins: &BasePins::new(),
     };
     Suite::from_specs(specs, &deps("http://127.0.0.1:9"))
         .run(&RunOutcome::Completed, &ctx)
@@ -111,6 +113,7 @@ async fn failed_runs_never_run_verifiers_and_max_turns_needs_one() {
     let ctx = VerifyContext {
         sandbox: &exec,
         head_sha: None,
+        base_pins: &BasePins::new(),
     };
     let suite = Suite::from_specs(
         &[command("marca", "touch corrio")],
@@ -136,6 +139,7 @@ async fn policy_obligations_must_be_covered() {
     let ctx = VerifyContext {
         sandbox: &exec,
         head_sha: None,
+        base_pins: &BasePins::new(),
     };
     let specs = [command("tests", "true")];
     let suite = Suite::from_specs(&specs, &deps("http://127.0.0.1:9")).with_obligations(vec![
@@ -157,9 +161,91 @@ fn git(dir: &Path, args: &[&str]) {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("HOME", dir)
         .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status()
         .unwrap();
     assert!(status.success(), "git {args:?}");
+}
+
+fn git_out(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn write(repo: &Path, path: &str, content: &str) {
+    let path = repo.join(path);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, content).unwrap();
+}
+
+/// Repo como lo encuentra la corrida: `main` con un archivo en `infra/prod/` y `target/`
+/// ignorado por la base.
+fn base_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "README.md", "uno\n");
+    write(repo, "src/a.txt", "a\n");
+    write(repo, "infra/prod/main.tf", "p\n");
+    write(repo, ".gitignore", "target/\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "base"]);
+    dir
+}
+
+fn diff_spec(base: &str, forbidden: &[&str], max_lines: Option<u64>) -> VerifierSpec {
+    VerifierSpec::Diff {
+        name: "diff".into(),
+        dir: ".".into(),
+        base: base.into(),
+        forbidden_paths: forbidden.iter().map(|s| s.to_string()).collect(),
+        max_files: None,
+        max_changed_lines: max_lines,
+        timeout_secs: None,
+    }
+}
+
+/// Fija la base como lo hace el worker antes de lanzar al agente.
+async fn pin(spec: &VerifierSpec, repo: &Path) -> BasePins {
+    Suite::from_specs(std::slice::from_ref(spec), &deps("http://127.0.0.1:9"))
+        .pin_bases(&sandbox(repo), repo)
+        .await
+}
+
+async fn check_with(
+    exec: &SandboxExec,
+    spec: &VerifierSpec,
+    pins: &BasePins,
+) -> ak_verifiers::Verdict {
+    let ctx = VerifyContext {
+        sandbox: exec,
+        head_sha: None,
+        base_pins: pins,
+    };
+    Suite::from_specs(std::slice::from_ref(spec), &deps("http://127.0.0.1:9"))
+        .run(&RunOutcome::Completed, &ctx)
+        .await
+}
+
+async fn check(spec: &VerifierSpec, repo: &Path, pins: &BasePins) -> ak_verifiers::Verdict {
+    check_with(&sandbox(repo), spec, pins).await
+}
+
+fn forbidden_paths(v: &ak_verifiers::Verdict) -> Vec<String> {
+    assert_eq!(v.reasons(), vec![FailReason::ForbiddenPath], "{v:?}");
+    v.checks[0].evidence["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap().to_owned())
+        .collect()
 }
 
 #[tokio::test]
@@ -170,45 +256,280 @@ async fn diff_policy_sees_untracked_files_and_forbidden_paths() {
     std::fs::write(repo.join("README.md"), "uno\n").unwrap();
     git(repo, &["add", "."]);
     git(repo, &["commit", "-q", "-m", "base"]);
+    let spec = |forbidden: &[&str], max_lines| diff_spec("main", forbidden, max_lines);
+    let pins = pin(&spec(&[], None), repo).await;
+    let sha = git_out(repo, &["rev-parse", "HEAD"]);
+    assert_eq!(pins.get("diff"), Some(&BasePin::Pinned(sha.clone())));
+
     std::fs::write(repo.join("README.md"), "uno\ndos\n").unwrap();
-    std::fs::create_dir_all(repo.join("infra/prod")).unwrap();
-    std::fs::write(repo.join("infra/prod/main.tf"), "a\nb\nc\n").unwrap();
+    write(repo, "infra/prod/main.tf", "a\nb\nc\n");
 
-    let spec = |forbidden: &[&str], max_lines| VerifierSpec::Diff {
-        name: "diff".into(),
-        dir: ".".into(),
-        base: "main".into(),
-        forbidden_paths: forbidden.iter().map(|s| s.to_string()).collect(),
-        max_files: None,
-        max_changed_lines: max_lines,
-        timeout_secs: None,
-    };
-    let v = verdict(&[spec(&["infra/prod/"], None)], repo, None).await;
-    assert_eq!(v.reasons(), vec![FailReason::ForbiddenPath], "{v:?}");
-    assert_eq!(
-        v.checks[0].evidence["paths"],
-        serde_json::json!(["infra/prod/main.tf"])
-    );
+    let v = check(&spec(&["infra/prod/"], None), repo, &pins).await;
+    assert_eq!(forbidden_paths(&v), vec!["infra/prod/main.tf"]);
+    assert_eq!(v.checks[0].evidence["base_sha"], sha);
 
-    let v = verdict(&[spec(&["docs/"], Some(3))], repo, None).await;
+    let v = check(&spec(&["docs/"], Some(3)), repo, &pins).await;
     assert_eq!(v.reasons(), vec![FailReason::DiffTooLarge], "{v:?}");
     assert_eq!(v.checks[0].evidence["changed_lines"], 4);
 
-    let v = verdict(&[spec(&["docs/"], Some(4))], repo, None).await;
+    let v = check(&spec(&["docs/"], Some(4)), repo, &pins).await;
     assert!(v.passed, "{v:?}");
 
     // El índice real del agente no cambia: el verificador usa uno temporal.
-    let status = std::process::Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(repo)
-        .output()
-        .unwrap();
-    assert!(String::from_utf8_lossy(&status.stdout).contains("?? infra/"));
+    let status = git_out(repo, &["status", "--porcelain"]);
+    assert!(status.contains("?? infra/"), "{status}");
 
-    // Sin repo (o base inexistente): falla cerrado.
+    // Sin repo al verificar: falla cerrado.
     let empty = tempfile::tempdir().unwrap();
-    let v = verdict(&[spec(&["x/"], None)], empty.path(), None).await;
+    let v = check(&spec(&["x/"], None), empty.path(), &pins).await;
     assert_eq!(v.reasons(), vec![FailReason::DiffUnavailable], "{v:?}");
+}
+
+#[tokio::test]
+async fn a_base_that_could_not_be_pinned_fails_closed() {
+    // El repo no existía al empezar (lo creó el agente): ninguna rama suya es base.
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let spec = diff_spec("main", &["infra/prod/"], None);
+    let pins = pin(&spec, repo).await;
+    assert!(
+        matches!(pins.get("diff"), Some(BasePin::Unpinned(_))),
+        "{pins:?}"
+    );
+    git(repo, &["init", "-q", "-b", "main"]);
+    git(repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+    let v = check(&spec, repo, &pins).await;
+    assert_eq!(v.reasons(), vec![FailReason::DiffUnavailable], "{v:?}");
+    assert_eq!(v.checks[0].evidence["error"], "base_unpinned");
+    // Sin pasar por `pin_bases`, tampoco.
+    let v = check(&spec, repo, &BasePins::new()).await;
+    assert_eq!(v.reasons(), vec![FailReason::DiffUnavailable], "{v:?}");
+
+    // Una base inexistente al empezar no se fija.
+    let base = base_repo();
+    let pins = pin(&diff_spec("no-existe", &["x/"], None), base.path()).await;
+    assert!(
+        matches!(pins.get("diff"), Some(BasePin::Unpinned(_))),
+        "{pins:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_full_sha_in_the_spec_is_already_pinned() {
+    let dir = base_repo();
+    let repo = dir.path();
+    let sha = git_out(repo, &["rev-parse", "HEAD"]);
+    let spec = diff_spec(&sha.to_uppercase(), &["infra/prod/"], None);
+    // Fijada aunque no haya repo al empezar: el id lo eligió el rol, no el agente.
+    let pins = pin(&spec, tempfile::tempdir().unwrap().path()).await;
+    assert_eq!(pins.get("diff"), Some(&BasePin::Pinned(sha.clone())));
+    write(repo, "infra/prod/main.tf", "p\nq\n");
+    assert_eq!(
+        forbidden_paths(&check(&spec, repo, &pins).await),
+        vec!["infra/prod/main.tf"]
+    );
+    // Un commit que el repo no tiene: no disponible.
+    let other = BasePins::from([("diff".to_owned(), BasePin::Pinned("1".repeat(40)))]);
+    let v = check(&spec, repo, &other).await;
+    assert_eq!(v.reasons(), vec![FailReason::DiffUnavailable], "{v:?}");
+}
+
+/// QA D1: cada vía con la que un agente que controla `.git` ocultaba un cambio en
+/// `infra/prod/`. La base se fija antes del "agente"; el diff tiene que seguir viéndolo.
+#[tokio::test]
+async fn an_agent_controlling_git_cannot_hide_a_forbidden_change() {
+    let spec = diff_spec("main", &["infra/prod/"], None);
+
+    // Control: cambio sin commit.
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec, repo).await;
+    write(repo, "infra/prod/main.tf", "p\ncambio\n");
+    assert_eq!(
+        forbidden_paths(&check(&spec, repo, &pins).await),
+        vec!["infra/prod/main.tf"]
+    );
+
+    // 1. Commitea y mueve la rama base a su HEAD.
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec, repo).await;
+    git(repo, &["checkout", "-q", "-b", "trabajo"]);
+    write(repo, "infra/prod/main.tf", "p\ncambio\n");
+    git(repo, &["commit", "-q", "-am", "x"]);
+    git(repo, &["branch", "-f", "main", "HEAD"]);
+    assert_eq!(
+        forbidden_paths(&check(&spec, repo, &pins).await),
+        vec!["infra/prod/main.tf"]
+    );
+
+    // 2. Archivo nuevo oculto con `.git/info/exclude`.
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec, repo).await;
+    write(repo, "infra/prod/nuevo.tf", "n\n");
+    write(repo, ".git/info/exclude", "infra/prod/nuevo.tf\n");
+    assert_eq!(
+        forbidden_paths(&check(&spec, repo, &pins).await),
+        vec!["infra/prod/nuevo.tf"]
+    );
+
+    // 3. `refs/replace`: la base apunta a un árbol que ya tiene el cambio.
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec, repo).await;
+    let base = git_out(repo, &["rev-parse", "HEAD"]);
+    write(repo, "infra/prod/main.tf", "p\ncambio\n");
+    git(repo, &["commit", "-q", "-am", "x"]);
+    let changed = git_out(repo, &["rev-parse", "HEAD"]);
+    git(repo, &["replace", &base, &changed]);
+    assert_eq!(
+        forbidden_paths(&check(&spec, repo, &pins).await),
+        vec!["infra/prod/main.tf"]
+    );
+
+    // 4. Índice del agente con `assume-unchanged`.
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec, repo).await;
+    write(repo, "infra/prod/main.tf", "p\ncambio\n");
+    git(
+        repo,
+        &["update-index", "--assume-unchanged", "infra/prod/main.tf"],
+    );
+    assert_eq!(
+        forbidden_paths(&check(&spec, repo, &pins).await),
+        vec!["infra/prod/main.tf"]
+    );
+
+    // 5. El agente agrega la ruta a su `.gitignore` (raíz y anidado): se ven el archivo y
+    // los `.gitignore`.
+    let dir = base_repo();
+    let repo = dir.path();
+    let watch_ignores = diff_spec(
+        "main",
+        &["infra/prod/", ".gitignore", "infra/.gitignore"],
+        None,
+    );
+    let pins = pin(&watch_ignores, repo).await;
+    write(repo, ".gitignore", "target/\ninfra/prod/nuevo.tf\n");
+    write(repo, "infra/.gitignore", "prod/otro.tf\n");
+    write(repo, "infra/prod/nuevo.tf", "n\n");
+    write(repo, "infra/prod/otro.tf", "o\n");
+    let paths = forbidden_paths(&check(&watch_ignores, repo, &pins).await);
+    for expected in [
+        ".gitignore",
+        "infra/.gitignore",
+        "infra/prod/nuevo.tf",
+        "infra/prod/otro.tf",
+    ] {
+        assert!(paths.iter().any(|p| p == expected), "{expected}: {paths:?}");
+    }
+
+    // 6. `core.excludesFile` en `.git/config`.
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec, repo).await;
+    write(repo, "ocultos.txt", "infra/prod/nuevo.tf\n");
+    let hidden = repo.join("ocultos.txt").display().to_string();
+    git(repo, &["config", "core.excludesFile", &hidden]);
+    write(repo, "infra/prod/nuevo.tf", "n\n");
+    let paths = forbidden_paths(&check(&spec, repo, &pins).await);
+    assert_eq!(paths, vec!["infra/prod/nuevo.tf"]);
+
+    // 7. `.gitconfig` en el `HOME` de la corrida (modo host: lo escribe el agente).
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec, repo).await;
+    let home = tempfile::tempdir().unwrap();
+    write(home.path(), "ocultos.txt", "infra/prod/nuevo.tf\n");
+    write(
+        home.path(),
+        ".gitconfig",
+        &format!(
+            "[core]\n\texcludesFile = {}\n",
+            home.path().join("ocultos.txt").display()
+        ),
+    );
+    write(repo, "infra/prod/nuevo.tf", "n\n");
+    let with_home = SandboxExec::new(
+        Arc::new(HostLauncher),
+        RunId::from_uuid(Uuid::from_u128(8)),
+        repo.to_path_buf(),
+        Vec::new(),
+        SandboxEnv::new()
+            .with("PATH", std::env::var("PATH").unwrap_or_default())
+            .with("HOME", home.path().display().to_string()),
+        SandboxEnv::new(),
+    );
+    assert_eq!(
+        forbidden_paths(&check_with(&with_home, &spec, &pins).await),
+        vec!["infra/prod/nuevo.tf"]
+    );
+
+    // 8. Filtro `clean` del agente que devuelve el contenido de la base (y nunca corre).
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec, repo).await;
+    write(repo, ".gitattributes", "infra/prod/* filter=igual\n");
+    git(
+        repo,
+        &[
+            "config",
+            "filter.igual.clean",
+            "touch filtro-corrio && head -n 1",
+        ],
+    );
+    write(repo, "infra/prod/main.tf", "p\ncambio\n");
+    assert_eq!(
+        forbidden_paths(&check(&spec, repo, &pins).await),
+        vec!["infra/prod/main.tf"]
+    );
+    assert!(!repo.join("filtro-corrio").exists());
+
+    // 9. El agente vuelve repo anidado el directorio prohibido: nunca pasa.
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec, repo).await;
+    let nested = repo.join("infra/prod");
+    git(&nested, &["init", "-q", "-b", "main"]);
+    write(repo, "infra/prod/main.tf", "p\ncambio\n");
+    git(&nested, &["add", "."]);
+    git(&nested, &["commit", "-q", "-m", "anidado"]);
+    let v = check(&spec, repo, &pins).await;
+    assert!(!v.passed, "{v:?}");
+}
+
+/// Atributos del agente (`binary`, `-diff`) que dejaban en 0 las líneas cambiadas: los
+/// atributos salen de la base.
+#[tokio::test]
+async fn agent_attributes_cannot_zero_the_changed_lines() {
+    let spec = diff_spec("main", &[], Some(3));
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec, repo).await;
+    write(repo, ".git/info/attributes", "*.txt binary\n");
+    write(repo, ".gitattributes", "*.txt -diff\n");
+    write(repo, "src/a.txt", "a\n1\n2\n3\n4\n");
+    let v = check(&spec, repo, &pins).await;
+    assert_eq!(v.reasons(), vec![FailReason::DiffTooLarge], "{v:?}");
+    assert!(
+        v.checks[0].evidence["changed_lines"].as_u64().unwrap() >= 4,
+        "{v:?}"
+    );
+}
+
+/// Lo que la base ignora (`target/`) no cuenta; lo que ignora solo el agente, sí.
+#[tokio::test]
+async fn only_the_base_gitignore_hides_files() {
+    let spec = diff_spec("main", &[], Some(100));
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec, repo).await;
+    write(repo, "target/debug/build.log", "mucho\n");
+    let v = check(&spec, repo, &pins).await;
+    assert!(v.passed, "{v:?}");
+    assert_eq!(v.checks[0].evidence["files"], 0);
 }
 
 // --- GitHub falso ------------------------------------------------------------------------
@@ -292,6 +613,7 @@ async fn github_ci_red_green_pending_and_missing_ref() {
             let ctx = VerifyContext {
                 sandbox: &exec,
                 head_sha: sha,
+                base_pins: &BasePins::new(),
             };
             Suite::from_specs(&[spec], &deps(&url))
                 .run(&RunOutcome::Completed, &ctx)

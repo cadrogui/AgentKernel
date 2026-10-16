@@ -176,6 +176,70 @@ async fn verifiers_run_in_their_own_container_with_less_privileges(pool: PgPool)
     assert!(docker().owned(&owner).unwrap().is_empty());
 }
 
+/// QA D1 en el contenedor (git de la imagen): la base fijada (id del rol) y el `GIT_DIR`
+/// propio del verificador ven el cambio aunque el agente lo esconda con `info/exclude` y un
+/// `.gitattributes` que lo vuelve binario.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn the_diff_verifier_sees_hidden_changes_in_the_container(pool: PgPool) {
+    const BASE_COMMIT: &str = "GIT_AUTHOR_DATE=@1700000000 GIT_COMMITTER_DATE=@1700000000 git -c user.name=t -c user.email=t@t.invalid -c commit.gpgsign=false commit -q --allow-empty -m base";
+    let tmp = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            &format!("git init -q -b main && {BASE_COMMIT} && git rev-parse HEAD"),
+        ])
+        .current_dir(tmp.path())
+        .env("HOME", tmp.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let base = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+
+    let (s, config) = docker_config("success", "256m");
+    let owner = owner_of(&s);
+    let _cleanup = Cleanup(owner.clone());
+    common::write_role(
+        &s.roles,
+        &format!(
+            "name = \"dev\"\n\
+             tools = [\"Bash\"]\n\
+             [[verifiers]]\n\
+             name = \"fixture\"\n\
+             kind = \"command\"\n\
+             run = \"git init -q -b main && {BASE_COMMIT} && mkdir -p infra/prod && echo x > infra/prod/main.tf && echo infra/prod/ >> .git/info/exclude && echo '* binary' > .gitattributes\"\n\
+             [[verifiers]]\n\
+             name = \"diff\"\n\
+             kind = \"diff\"\n\
+             base = \"{base}\"\n\
+             forbidden_paths = [\"infra/prod/\"]\n\
+             [[profiles]]\n\
+             name = \"dev-subscription\"\n\
+             harness = \"claude_code_cli\"\n\
+             provider = \"subscription\"\n\
+             model = \"claude-sonnet-5-5\"\n\
+             max_turns = 30\n"
+        ),
+    );
+    new_issue(&pool, "Diff en contenedor", None, 1).await;
+    let mut w = worker(&pool, config).await;
+
+    let report = w.tick().await.unwrap().runs.remove(0);
+
+    let verdict = report.verdict.as_ref().unwrap();
+    assert!(verdict.checks[0].passed, "{verdict:?}");
+    assert_eq!(
+        verdict.reasons(),
+        vec![ak_verifiers::FailReason::ForbiddenPath],
+        "{verdict:?}"
+    );
+    assert_eq!(
+        verdict.checks[1].evidence["paths"],
+        serde_json::json!(["infra/prod/main.tf"])
+    );
+    assert!(docker().owned(&owner).unwrap().is_empty());
+}
+
 /// Corrida `rtk_bash` en docker con `FAKE_BASH_COMMAND`: devuelve el reporte, el registro del
 /// falso y la traza guardada.
 async fn rtk_run(pool: &PgPool, command: &str) -> (ak_worker::RunReport, String, String, u64) {
