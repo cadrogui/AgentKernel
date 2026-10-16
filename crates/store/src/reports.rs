@@ -143,12 +143,16 @@ pub struct IssueRow {
     pub agent_state: Option<AgentState>,
 }
 
-/// Pausa vigente del rol del issue (breaker antes que cuota: la del breaker espera a un humano)
-/// y episodio "sin worker" abierto del tenant (ADR-0034 §2).
+/// Pausa vigente del rol del issue (breaker antes que cuota: la del breaker espera a un humano),
+/// hold de cuota vigente que retiene el job en cola del issue (`role_holds`, E4-S6; el mismo
+/// `role_held` que usa `job_dispatchable`) y episodio "sin worker" abierto del tenant
+/// (ADR-0034 §2).
 const AGENT_ENV_COLUMNS: &str = "(SELECT p.reason::text FROM role_pauses p
         WHERE p.tenant_id = issues.tenant_id AND p.role = issues.role AND p.cleared_at IS NULL
           AND (p.resets_at IS NULL OR p.resets_at > now())
         ORDER BY (p.reason = 'subscription_quota'), p.paused_at LIMIT 1) AS role_pause,
+    COALESCE((SELECT bool_or(role_held(j.tenant_id, j.role, job_severity(j), now()))
+        FROM jobs j WHERE j.issue_id = issues.id AND j.state = 'queued'), false) AS quota_held,
     COALESCE((SELECT e.kind = 'worker.missing' FROM events e
         WHERE e.tenant_id = issues.tenant_id AND e.kind IN ('worker.missing', 'worker.back')
         ORDER BY e.seq DESC LIMIT 1), false) AS worker_missing";
@@ -170,6 +174,11 @@ fn decode_issue_row(row: &sqlx::postgres::PgRow) -> Result<IssueRow, StoreError>
             RolePauseReason::SubscriptionQuota => RoleHold::Quota,
             RolePauseReason::TokenSpike | RolePauseReason::ConsecutiveFailures => RoleHold::Breaker,
         });
+    let hold = match hold {
+        Some(hold) => Some(hold),
+        None if row.try_get::<bool, _>("quota_held")? => Some(RoleHold::Quota),
+        None => None,
+    };
     let worker_missing: bool = row.try_get("worker_missing")?;
     let agent_state =
         AgentState::derive(issue.state, pause).map(|s| s.with_environment(hold, worker_missing));

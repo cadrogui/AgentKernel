@@ -24,7 +24,9 @@ los ADR de origen.
    avisos. La app solo lee la tabla.
 3. **Estado visible al leer.** `waiting{quota|breaker}` (pausa del rol) y `waiting{no_worker}`
    (episodio abierto) no son transiciones del issue: se calculan al leer (`reports::issue_row`,
-   `with_environment`) y salen en `GET /v1/issues` como `agent_state`.
+   `with_environment`) y salen en `GET /v1/issues` como `agent_state`. Desde E4-S6, la cuota
+   también se ve si un hold vigente de `role_holds` retiene el job en cola del issue (el mismo
+   `role_held` que usa `job_dispatchable`).
 4. **Episodios de worker en el log.** No hay tabla de episodios: el último `worker.missing` /
    `worker.back` del tenant decide si hay uno abierto. El dedupe incluye el `seq` del último
    evento del episodio, así que dos servers a la vez emiten uno solo.

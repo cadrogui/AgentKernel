@@ -370,3 +370,41 @@ async fn needs_human_blocks_with_the_question_and_never_reopens_alone(pool: PgPo
     assert_eq!(approvals, 0);
     assert_eq!(scheduler.metrics().wakes_idle_total.get(), 0);
 }
+
+/// QA de E7-S5 tras integrar E4-S6: un job en cola retenido por un hold de cuota del rol
+/// (`role_holds`) se ve como `waiting{quota}`, no como `queued`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn queued_work_held_by_a_quota_hold_is_waiting_for_quota(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let tenant = tenant();
+    let scheduler = scheduler(&app);
+    let id = issue(&app, tenant, 3).await;
+    scheduler.schedule_actionable().await.unwrap();
+    assert_eq!(
+        agent_state(&app, tenant, id).await,
+        Some(AgentState::Queued)
+    );
+    {
+        let mut conn = app.acquire().await.unwrap();
+        ak_store::quota::insert_hold(
+            &mut conn,
+            &ak_store::quota::NewRoleHold {
+                tenant_id: tenant,
+                role: ROLE.into(),
+                profile: "dev-subscription".into(),
+                reason: ak_store::quota::HoldReason::Quota,
+                min_priority: 4,
+                until: chrono::Utc::now() + chrono::Duration::hours(1),
+                backoff_step: None,
+                run_id: None,
+                details: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        agent_state(&app, tenant, id).await,
+        Some(AgentState::Waiting(WaitReason::Quota))
+    );
+}
