@@ -430,8 +430,26 @@ fn a_foreign_container_on_the_sandbox_network_stops_the_worker() {
     sleeper(&net.0, &foreign, &other.0);
     let mimic = format!("ak-run-{}", Uuid::from_u128(unique()));
     sleeper(&net.0, &mimic, &other.0);
+    // Detenido (con `--restart` entraría a la red después de la verificación): también cuenta.
+    let stopped = format!("ak-test-stopped-{}", unique());
+    let out = std::process::Command::new("docker")
+        .args(["create", "--name", &stopped, "--network", &net.0])
+        .args([
+            "--label",
+            &format!("ak.owner={}", other.0),
+            &image(),
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let err = launcher.check().unwrap_err().to_string();
     assert!(err.contains(&foreign), "{err}");
+    assert!(err.contains(&stopped), "{err}");
     assert!(
         err.contains(&mimic),
         "un ak-run-* de otro dueño también es ajeno: {err}"

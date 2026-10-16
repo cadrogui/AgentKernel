@@ -133,17 +133,22 @@ impl DockerClient {
         Ok(())
     }
 
-    /// Contenedores conectados a la red (nombres, sin la `/` inicial).
+    /// Contenedores conectados a la red, también los detenidos (nombres, sin la `/` inicial).
+    /// `network inspect` solo lista los que corren: uno detenido con `--restart` entraría a la
+    /// red después de la verificación (QA E3-S6).
     pub fn network_members(&self, network: &str) -> Result<Vec<String>, DockerError> {
         let text = self.checked(&[
-            "network",
-            "inspect",
+            "ps",
+            "-a",
+            "--no-trunc",
+            "--filter",
+            &format!("network={network}"),
             "--format",
-            "{{range .Containers}}{{.Name}}{{println}}{{end}}",
-            network,
+            "{{.Names}}",
         ])?;
         Ok(text
             .lines()
+            .flat_map(|l| l.split(','))
             .map(|l| l.trim().trim_start_matches('/').to_owned())
             .filter(|l| !l.is_empty())
             .collect())
@@ -342,7 +347,7 @@ impl DockerLauncher {
             return Ok(());
         }
         Err(DockerError::Failed {
-            command: "network inspect".to_owned(),
+            command: "ps --filter network".to_owned(),
             stderr: format!(
                 "la red {network} tiene conectados contenedores ajenos al sandbox: {}. Solo puede \
                  estar el proxy y los ak-run-* de este worker; desconectalos con `docker network \

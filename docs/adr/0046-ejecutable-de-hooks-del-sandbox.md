@@ -31,7 +31,7 @@ ADR-0034 §5 pide la guarda de `Read` como "subcomando del mismo ejecutable est�
 - `read_guard_blocks_total{role}` se cuenta desde el stream, no desde el hook: el agente puede escribir en todo lo que el hook puede escribir. Cuenta un `tool_result` con `is_error` de un `tool_use` de `Read` cuyo texto lleva el marcador, una vez por `tool_use` (`RunUsage::read_guard_blocks`).
 
 ### 4. Red del sandbox (ADR-0034 §8)
-`DockerLauncher::check`, con una red distinta de `none`, lista los contenedores conectados (`docker network inspect`). Solo admite dos:
+`DockerLauncher::check`, con una red distinta de `none`, lista los contenedores conectados, también los detenidos (`docker ps -a --filter network=<red>`: `network inspect` solo ve los que corren, y uno detenido con `--restart` entraría después; QA). Solo admite dos:
 - el del host de `AK_SANDBOX_PROXY`;
 - los `ak-run-*` cuya etiqueta `ak.owner` es la del worker.
 
