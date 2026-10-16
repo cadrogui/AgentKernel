@@ -33,7 +33,8 @@ pub use decorators::{
 };
 pub use env::SandboxEnv;
 pub use factory::{
-    FactoryConfig, FactoryError, Profile, ProfileFactory, ProfileSpec, Role, RoleBreaker,
+    DEFAULT_MAX_READ_LINES, FactoryConfig, FactoryError, Profile, ProfileFactory, ProfileSpec,
+    Role, RoleBreaker,
 };
 pub use handoff::{Handoff, RetryPlan};
 pub use kinds::{HarnessKind, ProviderKind};
@@ -46,4 +47,6 @@ pub use port::{
 };
 pub use subscription::SubscriptionAdapter;
 pub use trace::{TRUNCATED_TYPE, TraceLimits};
-pub use usage::{LedgerContext, RtkGain, RunUsage, TokenCounts, TurnUsage, ledger_drafts};
+pub use usage::{
+    LedgerContext, READ_GUARD_MARKER, RtkGain, RunUsage, TokenCounts, TurnUsage, ledger_drafts,
+};

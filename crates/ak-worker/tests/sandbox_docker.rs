@@ -371,6 +371,45 @@ async fn the_hook_in_the_container_refuses_filter_overrides(pool: PgPool) {
     }
 }
 
+/// E3-S6 con el ejecutable de la imagen: el `Read` entero de 2.000 líneas se deniega con el
+/// tamaño y la sugerencia, el acotado pasa, y el bloqueo llega a `read_guard_blocks_total`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn a_whole_read_of_a_big_file_is_blocked_and_counted(pool: PgPool) {
+    let (s, config) = docker_config("read_guard", "256m");
+    new_issue(&pool, "Leer un archivo grande", None, 3).await;
+    let mut w = worker(&pool, config.clone()).await;
+    let report = w.tick().await.unwrap().runs[0].clone();
+    assert_eq!(report.outcome, "completed", "{report:?}");
+    let workdir = s.workspaces.path().join(report.run_id.to_string());
+    let decisions = std::fs::read_to_string(workdir.join(".record/read_guard")).unwrap();
+    assert_eq!(decisions, "r1 deny\nr2 allow\n");
+    let input = ak_worker::RunPaths::new(s.workspaces.path(), report.run_id).input;
+    let settings = std::fs::read_to_string(input.join("settings.json")).unwrap();
+    assert!(
+        settings.contains("/usr/local/bin/ak-sandbox-hook read-guard --max-lines 400"),
+        "{settings}"
+    );
+    let store = ak_store::objects::FsObjectStore::open(&config.traces_dir).unwrap();
+    let key = ak_store::objects::ObjectKey::parse(report.trace_ref.as_deref().unwrap()).unwrap();
+    let stream = String::from_utf8(
+        ak_store::objects::ObjectStore::get(&store, &key)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(stream.contains("ak-read-guard:"), "{stream}");
+    assert!(stream.contains("2000 líneas"), "{stream}");
+    assert!(stream.contains("rg -n"), "{stream}");
+    let blocks = w
+        .scheduler()
+        .metrics()
+        .read_guard_blocks_total
+        .with_label_values(&[report.role.as_str()])
+        .get();
+    assert_eq!(blocks, 1);
+}
+
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 #[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
 async fn oom_run_ends_failed_with_reason_oom(pool: PgPool) {

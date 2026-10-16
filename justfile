@@ -19,6 +19,8 @@ admin_url := if env_var_or_default("AK_ADMIN_DATABASE_URL", "") != "" { env_var(
 # Imagen de TEST del sandbox (claude FALSO). Por worktree, para que agentes en paralelo no se
 # pisen la imagen (QA D8); los tests la leen de AK_SANDBOX_TEST_IMAGE.
 export AK_SANDBOX_TEST_IMAGE := env_var_or_default("AK_SANDBOX_TEST_IMAGE", "ak-sandbox-test:" + replace_regex(lowercase(file_name(justfile_directory())), "[^a-z0-9_.-]", "-") + "-" + replace_regex(sha256(justfile_directory()), "^(.{12}).*$", "$1"))
+# Base de la imagen de test (la del sandbox). Un agente en paralelo que toca infra/sandbox usa la suya.
+export AK_SANDBOX_BASE_IMAGE := env_var_or_default("AK_SANDBOX_BASE_IMAGE", "ak-sandbox:dev")
 
 default:
     @just --list
@@ -178,8 +180,8 @@ sandbox-verify:
 
 # Imagen de TEST del sandbox: ak-sandbox:dev + el `claude` FALSO en /opt/fake-claude (E3-S1)
 sandbox-test-image:
-    docker image inspect ak-sandbox:dev >/dev/null 2>&1 || scripts/sandbox-build.sh ak-sandbox:dev
-    docker build -q -f infra/sandbox/test.Dockerfile -t "$AK_SANDBOX_TEST_IMAGE" crates/drivers/tests/fixtures
+    docker image inspect "$AK_SANDBOX_BASE_IMAGE" >/dev/null 2>&1 || scripts/sandbox-build.sh "$AK_SANDBOX_BASE_IMAGE"
+    docker build -q -f infra/sandbox/test.Dockerfile --build-arg BASE_IMAGE="$AK_SANDBOX_BASE_IMAGE" -t "$AK_SANDBOX_TEST_IMAGE" crates/drivers/tests/fixtures
 
 # Imagen del proxy de egress con lista blanca (infra/egress, ADR-0019)
 egress-build:

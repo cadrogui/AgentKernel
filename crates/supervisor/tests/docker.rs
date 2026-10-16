@@ -368,3 +368,94 @@ fn egress_only_through_the_allowlisted_proxy() {
     assert!(r.stream().contains("proxy example.com"), "{}", r.stream());
     drop(net);
 }
+
+/// Red interna sin proxy, para conectar contenedores a mano.
+struct BareNet(String);
+
+impl Drop for BareNet {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("docker")
+            .args(["network", "rm", &self.0])
+            .output();
+    }
+}
+
+fn sleeper(net: &str, name: &str, owner: &str) {
+    let out = std::process::Command::new("docker")
+        .args(["run", "-d", "--name", name, "--network", net])
+        .args([
+            "--label",
+            &format!("ak.owner={owner}"),
+            &image(),
+            "sleep",
+            "300",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// E3-S6 (ADR-0034 §8): con un contenedor ajeno en la red del sandbox el worker no arranca y el
+/// error lo nombra; el proxy y los `ak-run-*` propios no cuentan.
+#[test]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+fn a_foreign_container_on_the_sandbox_network_stops_the_worker() {
+    let me = Owner::new();
+    let other = Owner::new();
+    let net = BareNet(format!("ak-test-net-{}", unique()));
+    let created = std::process::Command::new("docker")
+        .args(["network", "create", "--internal", &net.0])
+        .output()
+        .unwrap();
+    assert!(created.status.success());
+    let proxy = format!("ak-test-proxy-{}", unique());
+    sleeper(&net.0, &proxy, &other.0);
+    sleeper(
+        &net.0,
+        &format!("ak-run-{}", Uuid::from_u128(unique())),
+        &me.0,
+    );
+    let launcher = DockerLauncher::new(
+        client(),
+        settings("256m", &net.0, Some(format!("http://{proxy}:3128"))),
+        me.0.clone(),
+    );
+    launcher.check().unwrap();
+
+    let foreign = format!("ak-test-postgres-{}", unique());
+    sleeper(&net.0, &foreign, &other.0);
+    let mimic = format!("ak-run-{}", Uuid::from_u128(unique()));
+    sleeper(&net.0, &mimic, &other.0);
+    // Detenido (con `--restart` entraría a la red después de la verificación): también cuenta.
+    let stopped = format!("ak-test-stopped-{}", unique());
+    let out = std::process::Command::new("docker")
+        .args(["create", "--name", &stopped, "--network", &net.0])
+        .args([
+            "--label",
+            &format!("ak.owner={}", other.0),
+            &image(),
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = launcher.check().unwrap_err().to_string();
+    assert!(err.contains(&foreign), "{err}");
+    assert!(err.contains(&stopped), "{err}");
+    assert!(
+        err.contains(&mimic),
+        "un ak-run-* de otro dueño también es ajeno: {err}"
+    );
+    assert!(!err.contains(&proxy), "{err}");
+    // Los contenedores se borran antes que la red (orden de los Drop: al revés de la creación).
+    drop(other);
+    drop(me);
+}
