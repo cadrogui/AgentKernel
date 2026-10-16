@@ -105,6 +105,29 @@ fn without_the_compiled_classifier_the_hook_fails_closed_with_a_clear_message() 
     assert!(stderr.contains("just host-guard-build"), "{stderr}");
 }
 
+/// QA H0: `Monitor` también corre un comando de shell; sin `command` (WebSocket) no hay shell.
+#[test]
+fn monitor_commands_get_the_same_verdict_as_bash() {
+    let bin = env!("CARGO_BIN_EXE_ak-host-guard");
+    for case in cases() {
+        let event = serde_json::to_vec(&serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Monitor",
+            "tool_input": {"command": case.command, "description": "caso", "timeout_ms": 1000},
+        }))
+        .unwrap();
+        let expected = if case.expect == "deny" { 2 } else { 0 };
+        assert_eq!(
+            run_hook(bin, &event).status.code(),
+            Some(expected),
+            "{}",
+            case.note
+        );
+    }
+    let ws = br#"{"tool_name":"Monitor","tool_input":{"ws":{"url":"wss://x.invalid"},"timeout_ms":1000}}"#;
+    assert_eq!(run_hook(bin, ws).status.code(), Some(0));
+}
+
 #[test]
 fn unreadable_events_block_and_other_tools_pass() {
     let bin = env!("CARGO_BIN_EXE_ak-host-guard");

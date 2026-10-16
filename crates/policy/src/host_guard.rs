@@ -10,11 +10,14 @@
 //!   llegan a recursos reales con las credenciales del usuario;
 //! - descargar y ejecutar (`curl … | sh`, `bash <(curl …)`, `sh -c "$(wget …)"`).
 //!
-//! Excepción a R3: la limpieza de rutina (`docker compose … down -v` con proyecto propio
-//! explícito y `rm -rf …/target`), que CLAUDE.md exige a cada agente.
+//! Excepción a R3: la limpieza de rutina (`docker compose … down -v` con subcomando `down` y
+//! todos los proyectos nombrados explícitos y distintos del compartido, y `rm -rf …/target`
+//! sin `/` final, `.` ni `..`), que CLAUDE.md exige a cada agente.
 //!
 //! Se permite sin más análisis un `docker run --rm --network none …` que sea el único comando
-//! y no monte `~`, `/Users`, `/home`, `/root`, `/` ni el socket de Docker, ni pida privilegios.
+//! y no monte `~`, `/Users`, `/home`, `/root`, `/Volumes`, `/`, una ruta con `..` o con una
+//! variable distinta de `$PWD`, ni el socket de Docker, ni pida privilegios.
+//! Decide sobre `Bash` y `Monitor` (los dos corren un comando de shell).
 //! Es una lista negra: reduce el riesgo, no lo elimina (p. ej. `x=aws; $x iam …`).
 
 use crate::rules::{classify_simple, r3_pattern, strip_wrappers};
@@ -143,32 +146,71 @@ fn routine_cleanup(words: &[String]) -> bool {
     let stripped = strip_wrappers(words);
     let args: Vec<&str> = stripped.iter().map(String::as_str).collect();
     match args.as_slice() {
-        ["docker", "compose", rest @ ..] if rest.contains(&"down") => {
-            let project_flag = rest
-                .iter()
-                .position(|a| matches!(*a, "-p" | "--project-name"))
-                .and_then(|i| rest.get(i + 1).copied())
-                .or_else(|| rest.iter().find_map(|a| a.strip_prefix("--project-name=")));
-            project_flag
-                .or(project_env)
-                .is_some_and(|p| !p.is_empty() && p != SHARED_COMPOSE_PROJECT)
-        }
+        ["docker", "compose", rest @ ..] => compose_down_of_own_project(rest, project_env),
         ["rm", rest @ ..] => {
             let paths: Vec<&str> = rest
                 .iter()
                 .copied()
                 .filter(|a| !a.starts_with('-'))
                 .collect();
+            // Sin `/` final ni `.`: `rm -rf x/target/` sigue un enlace simbólico llamado
+            // `target` y borra el directorio al que apunta (QA H0).
             !paths.is_empty()
                 && paths.iter().all(|p| {
-                    let p = p.trim_end_matches('/');
-                    (p == "target" || p.ends_with("/target"))
-                        && !p.split('/').any(|c| c == ".." || c.starts_with('~'))
+                    (*p == "target" || p.ends_with("/target"))
+                        && !p
+                            .split('/')
+                            .any(|c| c == ".." || c == "." || c.starts_with('~'))
                         && !p.contains(['$', '*', '?', '`'])
                 })
         }
         _ => false,
     }
+}
+
+/// `docker compose [opciones globales] down …` cuyo subcomando es `down` (no un argumento de
+/// `exec`/`run`) y con todos los proyectos que se nombran (`-p X`, `-pX`, `-p=X`,
+/// `--project-name[=]X` y el `COMPOSE_PROJECT_NAME=` de prefijo) explícitos y distintos del
+/// compartido. Compose se queda con el último `-p`; acá se exige que ninguno sea el compartido.
+fn compose_down_of_own_project(rest: &[&str], project_env: Option<&str>) -> bool {
+    const VALUE_FLAGS: &[&str] = &[
+        "-f",
+        "--file",
+        "--project-directory",
+        "--env-file",
+        "--profile",
+        "--ansi",
+        "--progress",
+        "--parallel",
+    ];
+    let mut projects: Vec<&str> = project_env.into_iter().collect();
+    let mut subcommand = None;
+    let mut i = 0;
+    // Recorre todo: `-p` es una opción persistente y vale también después de `down`.
+    while let Some(arg) = rest.get(i).copied() {
+        if matches!(arg, "-p" | "--project-name") {
+            projects.push(rest.get(i + 1).copied().unwrap_or(""));
+            i += 2;
+        } else if let Some(p) = arg.strip_prefix("--project-name=") {
+            projects.push(p);
+            i += 1;
+        } else if let Some(p) = arg.strip_prefix("-p") {
+            projects.push(p.strip_prefix('=').unwrap_or(p));
+            i += 1;
+        } else if VALUE_FLAGS.contains(&arg) {
+            i += 2;
+        } else {
+            if !arg.starts_with('-') && subcommand.is_none() {
+                subcommand = Some(arg);
+            }
+            i += 1;
+        }
+    }
+    subcommand == Some("down")
+        && !projects.is_empty()
+        && projects
+            .iter()
+            .all(|p| !p.is_empty() && !p.eq_ignore_ascii_case(SHARED_COMPOSE_PROJECT))
 }
 
 /// Proyecto de compose del Postgres compartido (5433): nunca se baja con `down -v`.
@@ -241,11 +283,15 @@ enum Container {
 /// un falso positivo solo lleva el comando al análisis normal o lo bloquea, nunca lo deja pasar.
 fn container(words: &[String]) -> Option<Container> {
     let words = strip_wrappers(words);
-    let [docker, run, args @ ..] = words else {
-        return None;
+    let (docker, args) = match words {
+        [docker, container, run, args @ ..] if container == "container" && run == "run" => {
+            (docker, args)
+        }
+        [docker, run, args @ ..] if run == "run" => (docker, args),
+        _ => return None,
     };
     let program = docker.rsplit('/').next().unwrap_or(docker);
-    if !matches!(program, "docker" | "podman") || run != "run" {
+    if !matches!(program, "docker" | "podman") {
         return None;
     }
     let escapes = |what: &str| {
@@ -258,8 +304,11 @@ fn container(words: &[String]) -> Option<Container> {
     let mut network_none = false;
     let mut network_other = false;
     for (i, arg) in args.iter().enumerate() {
-        let (flag, inline) = match arg.split_once('=') {
-            Some((f, v)) if f.starts_with("--") => (f, Some(v)),
+        // `--flag=valor`, y para `-v` también `-v=valor`, `-vvalor` e `-itv valor` (pflag
+        // acepta cortos encadenados).
+        let (flag, inline) = match (arg.split_once('='), short_volume(arg)) {
+            (Some((f, v)), _) if f.starts_with("--") => (f, Some(v)),
+            (_, Some(v)) => ("-v", (!v.is_empty()).then_some(v)),
             _ => (arg.as_str(), None),
         };
         let value = || {
@@ -297,6 +346,23 @@ fn container(words: &[String]) -> Option<Container> {
     })
 }
 
+/// Valor de `-v` en un grupo de opciones cortas (`-v`, `-v=x`, `-vx`, `-itv x`, `-itvx`):
+/// `Some("")` si el valor es el argumento siguiente, `None` si el grupo no tiene `-v`.
+fn short_volume(arg: &str) -> Option<&str> {
+    let group = arg.strip_prefix('-').filter(|g| !g.starts_with('-'))?;
+    for (i, c) in group.char_indices() {
+        match c {
+            'i' | 't' | 'd' | 'P' => continue,
+            'v' => {
+                let rest = &group[i + 1..];
+                return Some(rest.strip_prefix('=').unwrap_or(rest));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn sensitive_mount(spec: &str) -> bool {
     let source = spec
         .split(',')
@@ -305,20 +371,32 @@ fn sensitive_mount(spec: &str) -> bool {
                 .or_else(|| part.strip_prefix("src="))
         })
         .unwrap_or_else(|| spec.split(':').next().unwrap_or(spec));
-    let source = source.trim_end_matches('/');
-    source.is_empty()
-        || source.starts_with('~')
-        || source.starts_with("$HOME")
-        || source.starts_with("${HOME}")
-        || source == "/Users"
-        || source.starts_with("/Users/")
-        || source == "/home"
-        || source.starts_with("/home/")
-        || source == "/root"
-        || source.starts_with("/root/")
-        || source.contains("docker.sock")
-        || source == "$PWD/.."
-        || source == ".."
+    if source.is_empty() {
+        return true;
+    }
+    // Una variable o sustitución no se resuelve acá (`-v $D:/h`, `$(pwd)/../..`): solo vale
+    // `$PWD` como prefijo. `~` y `$HOME` caen en la misma regla.
+    let rest = source
+        .strip_prefix("${PWD}")
+        .or_else(|| source.strip_prefix("$PWD"))
+        .unwrap_or(source);
+    if rest.contains(['$', '`', '~']) || source.contains("docker.sock") {
+        return true;
+    }
+    // `..` sale del directorio (`-v ../../..:/h`); `/./` y `//` se normalizan antes de
+    // comparar (`-v /.:/h` es la raíz).
+    let parts: Vec<&str> = source
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect();
+    if parts.contains(&"..") {
+        return true;
+    }
+    source.starts_with('/')
+        && match parts.first() {
+            None => true,
+            Some(top) => matches!(*top, "Users" | "home" | "root" | "Volumes"),
+        }
 }
 
 fn short(text: &str) -> String {
@@ -334,16 +412,21 @@ fn short(text: &str) -> String {
 pub fn decide_event(event: &[u8]) -> Result<(), String> {
     let value: serde_json::Value =
         serde_json::from_slice(event).map_err(|e| format!("evento ilegible ({e})"))?;
-    match value.get("tool_name").and_then(serde_json::Value::as_str) {
-        Some("Bash") => {}
-        Some(_) => return Ok(()),
-        None => return Err("evento sin tool_name".into()),
-    }
     let command = value
         .get("tool_input")
         .and_then(|i| i.get("command"))
-        .and_then(serde_json::Value::as_str)
-        .ok_or("evento de Bash sin tool_input.command")?;
+        .and_then(serde_json::Value::as_str);
+    // `Monitor` también corre un comando de shell (QA H0); sin `command` (WebSocket) no hay
+    // shell.
+    let command = match value.get("tool_name").and_then(serde_json::Value::as_str) {
+        Some("Bash") => command.ok_or("evento de Bash sin tool_input.command")?,
+        Some("Monitor") => match command {
+            Some(command) => command,
+            None => return Ok(()),
+        },
+        Some(_) => return Ok(()),
+        None => return Err("evento sin tool_name".into()),
+    };
     match check_command(command) {
         HostVerdict::Allow => Ok(()),
         HostVerdict::Deny(reason) => Err(reason),

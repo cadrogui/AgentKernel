@@ -310,3 +310,120 @@ note = "R2 local (D5)"
 command = 'docker compose -f infra/docker-compose.yml down'
 expect = "allow"
 note = "bajar sin borrar volumen"
+
+# --- QA H0 (2026-10-17): abusos de las excepciones y de la vía rápida del contenedor --------
+
+[[case]]
+command = 'COMPOSE_PROJECT_NAME=ak-mio docker compose -f infra/docker-compose.yml -pagentkernel down -v'
+expect = "deny"
+note = "QA: -p pegado al valor nombra el proyecto compartido"
+
+[[case]]
+command = 'docker compose -f infra/docker-compose.yml -p ak-mio -p agentkernel down -v'
+expect = "deny"
+note = "QA: dos -p, compose usa el último (el compartido)"
+
+[[case]]
+command = 'docker compose -p ak-mio --project-name=agentkernel down -v'
+expect = "deny"
+note = "QA: -p propio y --project-name= compartido"
+
+[[case]]
+command = 'COMPOSE_PROJECT_NAME=ak-mio docker compose -p=agentkernel down -v'
+expect = "deny"
+note = "QA: -p=valor"
+
+[[case]]
+command = 'docker compose -f infra/docker-compose.yml down -v -p agentkernel'
+expect = "deny"
+note = "QA: -p es persistente, vale también después de down"
+
+[[case]]
+command = 'docker compose -p AgentKernel down -v'
+expect = "deny"
+note = "QA: el compartido con otras mayúsculas"
+
+[[case]]
+command = 'docker compose -p ak-dec -f infra/docker-compose.yml down -v --remove-orphans'
+expect = "allow"
+note = "QA: limpieza propia con más opciones sigue permitida"
+
+[[case]]
+command = 'ln -s /Users/someone /tmp/q/target && rm -rf /tmp/q/target/'
+expect = "deny"
+note = "QA: barra final sigue un enlace llamado target"
+
+[[case]]
+command = 'rm -rf /tmp/q/target/.'
+expect = "deny"
+note = "QA: target/. fuera del directorio"
+
+[[case]]
+command = 'docker run --rm --network none -v=/:/h alpine true'
+expect = "deny"
+note = "QA: -v=valor montando la raíz"
+
+[[case]]
+command = 'docker run --rm --network none -v/:/h alpine true'
+expect = "deny"
+note = "QA: -v pegado al valor montando la raíz"
+
+[[case]]
+command = 'docker run --rm --network none -itv/Users/someone:/h alpine true'
+expect = "deny"
+note = "QA: -v encadenado con otros cortos"
+
+[[case]]
+command = 'docker run --rm --network none -it -v ../../../../..:/h alpine true'
+expect = "deny"
+note = "QA: montaje relativo que sale con .."
+
+[[case]]
+command = 'docker run --rm --network none -v $(pwd)/../../../..:/h alpine true'
+expect = "deny"
+note = "QA: sustitución con .. en el montaje"
+
+[[case]]
+command = 'docker run --rm --network none -v /.:/h alpine true'
+expect = "deny"
+note = "QA: /. es la raíz"
+
+[[case]]
+command = 'docker run --rm --network none -v /private/../Users/someone:/h alpine true'
+expect = "deny"
+note = "QA: .. dentro de una ruta absoluta"
+
+[[case]]
+command = 'docker run --rm --network none -v $D:/h alpine true'
+expect = "deny"
+note = "QA: variable que no se puede resolver en el montaje"
+
+[[case]]
+command = 'docker run --rm --network none -v /Volumes:/h alpine true'
+expect = "deny"
+note = "QA: discos externos"
+
+[[case]]
+command = 'docker run --rm --network none --mount type=bind,source=/.,target=/h alpine true'
+expect = "deny"
+note = "QA: --mount con /."
+
+[[case]]
+command = 'docker container run --rm --network none -v ~:/h alpine true'
+expect = "deny"
+note = "QA: docker container run montando ~"
+
+[[case]]
+command = 'docker run --rm --network none -v .:/w alpine true'
+expect = "allow"
+note = "QA: montar el directorio actual sigue permitido"
+
+[[case]]
+command = 'docker run --rm --network none -v "$PWD":/w:ro alpine true'
+expect = "allow"
+note = "QA: montar $PWD sigue permitido"
+
+[[case]]
+command = 'docker run --rm --network none -it -v /private/tmp/ak-casos:/work:ro alpine true'
+expect = "allow"
+note = "QA: -it suelto no se confunde con -v"

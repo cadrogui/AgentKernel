@@ -1146,3 +1146,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: al convertir una variable opcional en obligatoria (o con default relativo), buscar todos los `CARGO_BIN_EXE_<bin>` y recetas del justfile que lanzan ese binario y fijarla en cada uno antes de la validación completa.
 - Trigger: cambiar el default o la obligatoriedad de una variable de `ak-server`/`ak-worker`.
 - Aplicaciones: 1 (D4)
+
+### L-460 · Las excepciones de una lista negra se abusan por el parser de opciones, no por el texto · 2026-10-17 · estado: ACTIVA
+- Síntoma: QA de H0 encontró que la excepción de limpieza dejaba bajar el Postgres compartido (`-pagentkernel`, dos `-p` con el compartido último, `--project-name=` tras `-p`, `-p` después de `down`, `down` como argumento de `exec`/`run`), que `rm -rf …/target/` borraba lo apuntado por un enlace llamado `target`, y que la vía rápida de `docker run --rm --network none` aceptaba `-v=/:/h`, `-v/:/h`, `-itv…`, `..`, `/.`, variables y `docker container run`.
+- Causa raíz: la excepción miraba la primera aparición de la opción con su forma larga y separada, pero pflag/cobra aceptan valores pegados, `=`, cortos encadenados, opciones persistentes en cualquier posición y se quedan con la última; y la ruta se comparaba como texto, sin normalizar ni pensar en enlaces.
+- Regla: toda excepción o vía rápida de una guarda se escribe contra la gramática real del programa (formas `-xV`, `-x=V`, `--x=V`, encadenados, persistentes, última gana) y exige que TODOS los valores sean seguros; las rutas se normalizan y `..`, `.`, `/` final y variables cuentan como peligrosas. Cada forma va como caso `deny` en el fixture.
+- Trigger: escribir una excepción (`allow`) dentro de una guarda o de un clasificador de comandos.
+- Aplicaciones: 1 (QA H0)
+
+### L-461 · `Monitor` también ejecuta shell: una guarda con matcher `Bash` no lo ve · 2026-10-17 · estado: ACTIVA
+- Síntoma: la guarda del host se registraba con matcher `Bash`; la herramienta `Monitor` de Claude Code corre un `command` de shell igual que Bash y pasaba sin revisión.
+- Causa raíz: se asumió que Bash es la única herramienta que ejecuta comandos.
+- Regla: un hook de seguridad sobre comandos usa matcher `Bash|Monitor` (o `*` y decide por `tool_name`) y la lógica revisa `tool_input.command` de ambas; al subir de versión de la CLI, revisar si hay herramientas nuevas que ejecuten shell.
+- Trigger: escribir o revisar un hook `PreToolUse` que filtre comandos; bump de Claude Code.
+- Aplicaciones: 1 (QA H0)
