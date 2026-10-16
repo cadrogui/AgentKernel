@@ -393,10 +393,12 @@ async fn human_review_paths_block_the_merge_until_a_human_approves(pool: PgPool)
     let mr = merge_request(&pool, id).await;
     assert_eq!(mr.state, MergeState::AwaitingReview);
     assert_eq!(mr.reason.as_deref(), Some("human_review_required"));
+    let decision = mr.decision.as_ref().unwrap();
     assert_eq!(
-        mr.decision.as_ref().unwrap()["review_paths"],
-        json!(["infra/prod/main.tf"])
+        decision["review_patterns"],
+        json!(["infra/prod/**", "infra/**"])
     );
+    assert_eq!(decision["review_files"], 1);
     assert!(c.forge.lock().unwrap().merges.is_empty());
     assert_eq!(issue(&pool, id).await.state, IssueState::Merging);
     // Sin eventos nuevos del PR, no se vuelve a consultar la forja.

@@ -14,9 +14,6 @@ use ak_verifiers::merge::{MergeRules, MergeSpec};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// Rutas marcadas que se listan en la decisión (el resto se cuenta).
-const MAX_LISTED_PATHS: usize = 20;
-
 pub(crate) struct Merger {
     pub(crate) specs: BTreeMap<String, MergeSpec>,
     pub(crate) rules: MergeRules,
@@ -102,27 +99,22 @@ impl Merger {
             return Ok(block(
                 Some(pr),
                 "head_moved",
-                serde_json::json!({"verified": mr.head_sha, "head": current.head.sha}),
+                serde_json::json!({
+                    "verified": mr.head_sha,
+                    "head": current.head.sha.chars().take(64).collect::<String>(),
+                }),
             ));
         }
 
         // Revisión humana: archivos y aprobaciones según la forja, nunca el workspace.
         let files = self.forge.files(&mr.repo, number, token).await?;
-        let (human_review, marked, files_listed) = match &files {
+        let (human_review, marked, files_listed, patterns) = match &files {
             Some(files) => {
-                let marked = self.rules.review_paths(&mr.repo, files);
-                (!marked.is_empty(), marked.len(), Some(files.len()))
+                let marked = self.rules.review_count(&mr.repo, files);
+                let patterns = self.rules.review_patterns(&mr.repo, files);
+                (marked > 0, marked, Some(files.len()), patterns)
             }
-            None => (true, 0, None),
-        };
-        let listed: Vec<&str> = match &files {
-            Some(files) => self
-                .rules
-                .review_paths(&mr.repo, files)
-                .into_iter()
-                .take(MAX_LISTED_PATHS)
-                .collect(),
-            None => Vec::new(),
+            None => (true, 0, None, Vec::new()),
         };
         let human_approved = if human_review {
             self.forge
@@ -157,9 +149,10 @@ impl Merger {
             "policy_digest": engine.digest(),
             "human_review": human_review,
             "human_approved": human_approved,
-            "review_paths": listed,
-            "review_paths_total": marked,
+            "review_patterns": patterns,
+            "review_files": marked,
             "files_listed": files_listed,
+            "merge_rules_digest": self.rules.digest(),
         });
         {
             let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;

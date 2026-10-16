@@ -1188,3 +1188,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: todo texto derivado de la corrida que el worker persiste (events, verifications, spool, L2) se redacta con el `redactor` de `run_job`; los helpers que lo arman (`record_pep_decisions`, `verifier_exec`, `pin_bases`) lo reciben por parámetro. Un test con la credencial tipeada/dejada por el "agente" por cada sumidero.
 - Trigger: un componente nuevo que lee algo producido por el agente (log, archivo, comando) y lo guarda, o un `SandboxExec`/redactor armado desde `config.agent_env`.
 - Aplicaciones: 1 (QA de E3-S2)
+
+### L-500 · Un tope que se cuenta antes del estado tapaba el rechazo por estado · 2026-10-17 · estado: ACTIVA
+- Síntoma: en E8-S5, el test "un pedido de merge bloqueado no emite credenciales" aceptaba 42501 o 54000 porque `issue_merge_credential` contaba las emisiones (tope) antes de mirar si el pedido seguía vivo; con el tope alcanzado, el rechazo por estado nunca se veía y el test no probaba nada.
+- Causa raíz: copié el orden de `issue_credential` (bloquear fila → contar → catálogo) y dejé la validación de estado al trigger del INSERT, que corre después del conteo.
+- Regla: en una función SECURITY DEFINER, validar primero lo que hace inválido el pedido (estado, pertenencia) y después los topes; cada código de error con un test que lo exige exacto (nunca `42501 | 54000`).
+- Trigger: una función con `program_limit_exceeded` y una guarda de estado en el trigger de la tabla.
+- Aplicaciones: 1
+
+### L-501 · Un evento de revisión reencola con la ventana de coalescing de su clase · 2026-10-17 · estado: ACTIVA
+- Síntoma: el test de E8-S5 esperaba que un comentario en el PR, llegado mientras el issue esperaba el merge, despertara al agente en la misma vuelta; el job quedó en cola con `not_before` 120 s después.
+- Causa raíz: la regla `pr-comment` es clase `review` y la tabla le da a `dev/review` una ventana de 120 s (ADR-0020). Lo correcto es el job en cola, no la corrida inmediata.
+- Regla: en un test que hace volver un issue a la cola por un evento enrutado, comprobar el estado y el job en cola, no la corrida, salvo que la clase no tenga ventana.
+- Trigger: un test que agrega un evento de GitHub y espera `report.runs` en la misma vuelta.
+- Aplicaciones: 1

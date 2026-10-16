@@ -747,22 +747,24 @@ impl Worker {
             let step = self.scheduler.merge_step(id, merger.timing).await;
             let result = match step {
                 Ok(MergeStep::Idle) => continue,
-                Ok(MergeStep::Settled(state)) => {
-                    tracing::info!(merge_request = %id, issue_state = ?state, "pedido de merge cerrado");
-                    settled += 1;
-                    continue;
-                }
+                Ok(MergeStep::Settled(issue_id, state)) => Ok((issue_id, state)),
                 Ok(MergeStep::Evaluate(mr)) => {
                     let resolution = merger.evaluate(&self.pool, &mr).await;
                     tracing::info!(merge_request = %id, issue_id = %mr.issue_id, ?resolution, "decisión de merge");
                     self.scheduler
                         .merge_resolve(id, resolution, merger.timing)
                         .await
+                        .map(|state| (mr.issue_id, state))
                 }
                 Err(err) => Err(err),
             };
             match result {
-                Ok(state) if state != IssueState::Merging => settled += 1,
+                Ok((issue_id, state)) if state != IssueState::Merging => {
+                    tracing::info!(merge_request = %id, %issue_id, issue_state = ?state, "pedido de merge cerrado");
+                    settled += 1;
+                    // Un issue `done` por merge cuenta para su objetivo (E8-S3).
+                    self.recompute_objective_after(issue_id).await;
+                }
                 Ok(_) => {}
                 Err(err) => {
                     tracing::error!(merge_request = %id, error = %err, "pedido de merge con error");

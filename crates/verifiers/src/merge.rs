@@ -149,6 +149,8 @@ pub const MERGE_RULES_FILE: &str = "merge.toml";
 pub struct MergeRules {
     default: Vec<String>,
     repos: BTreeMap<String, Vec<String>>,
+    /// sha256 del archivo: va en cada decisión de merge (el digest del PDP no lo incluye).
+    digest: String,
 }
 
 #[derive(Deserialize)]
@@ -194,21 +196,41 @@ impl MergeRules {
                 return Err(format!("repo repetido {:?}", r.name));
             }
         }
-        Ok(Self { default, repos })
+        use sha2::Digest as _;
+        Ok(Self {
+            default,
+            repos,
+            digest: hex::encode(sha2::Sha256::digest(text.as_bytes())),
+        })
     }
 
-    /// Lee `<dir>/merge.toml`. Sin archivo, sin rutas marcadas.
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    /// Lee `<dir>/merge.toml`. Obligatorio si algún rol mergea: sin él no habría rutas
+    /// marcadas y la revisión humana quedaría apagada en silencio (falla cerrado).
     pub fn load_dir(dir: &Path) -> Result<Self, String> {
         let path = dir.join(MERGE_RULES_FILE);
-        match std::fs::read_to_string(&path) {
-            Ok(text) => Self::parse(&text).map_err(|e| format!("{}: {e}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(format!("{}: {e}", path.display())),
-        }
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// Rutas del PR que exigen revisión humana.
-    pub fn review_paths<'a>(&self, repo: &str, files: &'a [String]) -> Vec<&'a str> {
+    /// Patrones de `merge.toml` que tocan los archivos del PR (vacío: nada exige revisión).
+    /// Se devuelven los patrones (texto revisado por humanos) y no las rutas: los nombres de
+    /// archivo los elige el agente y no deben llegar a la base ni a los eventos (L-364, L-471).
+    pub fn review_patterns(&self, repo: &str, files: &[String]) -> Vec<&str> {
+        self.default
+            .iter()
+            .chain(self.repos.get(repo).into_iter().flatten())
+            .filter(|p| files.iter().any(|f| glob_match(p, f)))
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// Cuántos archivos del PR tocan algún patrón.
+    pub fn review_count(&self, repo: &str, files: &[String]) -> usize {
         let patterns: Vec<&String> = self
             .default
             .iter()
@@ -217,8 +239,7 @@ impl MergeRules {
         files
             .iter()
             .filter(|f| patterns.iter().any(|p| glob_match(p, f)))
-            .map(String::as_str)
-            .collect()
+            .count()
     }
 }
 

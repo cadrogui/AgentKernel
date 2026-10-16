@@ -48,7 +48,7 @@ pub enum MergeStep {
     /// Otro worker lo tiene, ya terminó o no hay nada que hacer todavía.
     Idle,
     /// Cerrado en esta vuelta (confirmado, bloqueado o el issue volvió a la cola).
-    Settled(IssueState),
+    Settled(IssueId, IssueState),
     /// Toca decidir: consultar la forja y el PDP, y mergear si corresponde. El pedido quedó
     /// reclamado por [`MERGE_CLAIM`].
     Evaluate(Box<MergeRequest>),
@@ -184,7 +184,7 @@ impl Scheduler {
                 let state = issues::apply(&mut tx, mr.issue_id, IssueEvent::MergeConfirmed).await?;
                 tx.commit().await?;
                 tracing::info!(issue_id = %mr.issue_id, repo = %mr.repo, pr = ?mr.pr_number, "merge confirmado por la forja: issue done");
-                return Ok(MergeStep::Settled(state));
+                return Ok(MergeStep::Settled(mr.issue_id, state));
             }
             let reason = if closure.merged {
                 "merged_other_head"
@@ -193,7 +193,7 @@ impl Scheduler {
             };
             let state = self.block_in(&mut tx, &mr, reason, None, None).await?;
             tx.commit().await?;
-            return Ok(MergeStep::Settled(state));
+            return Ok(MergeStep::Settled(mr.issue_id, state));
         }
         let poll = now + self.delta(timing.poll)?;
         match mr.state {
@@ -205,7 +205,7 @@ impl Scheduler {
                         .block_in(&mut tx, &mr, "merge_unconfirmed", None, None)
                         .await?;
                     tx.commit().await?;
-                    return Ok(MergeStep::Settled(state));
+                    return Ok(MergeStep::Settled(mr.issue_id, state));
                 }
                 self.wait_in(&mut tx, id, poll, None).await?;
                 tx.commit().await?;
@@ -239,7 +239,7 @@ impl Scheduler {
             if state == IssueState::Queued {
                 self.metrics.pending_events_reentries_total.inc();
             }
-            return Ok(MergeStep::Settled(state));
+            return Ok(MergeStep::Settled(mr.issue_id, state));
         }
         let mut cursor = None;
         if mr.state == MergeState::AwaitingReview {
@@ -256,7 +256,7 @@ impl Scheduler {
                 .block_in(&mut tx, &mr, "merge_unavailable", None, None)
                 .await?;
             tx.commit().await?;
-            return Ok(MergeStep::Settled(state));
+            return Ok(MergeStep::Settled(mr.issue_id, state));
         }
         let claimed = merges::update(
             &mut tx,
