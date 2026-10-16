@@ -991,3 +991,42 @@ async fn github_ci_waits_for_the_agent_push_and_rejects_ambiguity() {
     assert_eq!(v.reasons(), vec![FailReason::MissingRef]);
     assert_eq!(v.checks[0].evidence["error"], "ambiguous_push");
 }
+
+/// QA de E8-S7: un repo anidado commiteado como gitlink y después reemplazado en el árbol de
+/// trabajo por un enlace simbólico contaba 0 archivos y pasaba `max_files`. Lo que no se puede
+/// contar falla cerrado.
+#[tokio::test]
+async fn a_nested_repo_replaced_by_a_symlink_fails_closed() {
+    let spec = VerifierSpec::Diff {
+        name: "diff".into(),
+        dir: ".".into(),
+        base: "main".into(),
+        forbidden_paths: Vec::new(),
+        max_files: Some(10),
+        max_changed_lines: None,
+        timeout_secs: None,
+    };
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec, repo).await;
+    let nested = repo.join("lib/v");
+    std::fs::create_dir_all(&nested).unwrap();
+    git(&nested, &["init", "-q", "-b", "main"]);
+    for i in 0..30 {
+        write(&nested, &format!("f{i}.txt"), "x\n");
+    }
+    git(&nested, &["add", "."]);
+    git(&nested, &["commit", "-q", "-m", "anidado"]);
+    git(repo, &["add", "lib/v"]);
+    git(repo, &["commit", "-q", "-m", "gitlink"]);
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::rename(&nested, elsewhere.path().join("v")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path().join("v"), &nested).unwrap();
+    let v = check(&spec, repo, &pins).await;
+    assert_eq!(v.reasons(), vec![FailReason::DiffUnavailable], "{v:?}");
+
+    // Sin nada en la ruta (borrado tras commitear el gitlink): tampoco se puede contar.
+    std::fs::remove_file(&nested).unwrap();
+    let v = check(&spec, repo, &pins).await;
+    assert_eq!(v.reasons(), vec![FailReason::DiffUnavailable], "{v:?}");
+}

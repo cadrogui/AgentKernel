@@ -240,7 +240,10 @@ impl DiffCheck {
     }
 
     /// Cuenta archivos, líneas y bytes de cada repo anidado nuevo (git solo ve su gitlink).
-    /// `find` sin `-L`: no sigue enlaces simbólicos; los `.git` anidados no cuentan.
+    /// `find` sin `-L`: no sigue enlaces simbólicos; los `.git` anidados no cuentan. Un gitlink
+    /// cuya ruta en el árbol de trabajo es un enlace o no existe (commiteado y después
+    /// reemplazado) no se puede contar: `parse_nested` lo rechaza y el diff falla cerrado (QA
+    /// de E8-S7; antes contaba 0).
     fn nested_script(&self, paths: &[&str]) -> String {
         let mut script = format!("set -e\ncd -- '{dir}'\n", dir = self.dir);
         for path in paths {
@@ -250,7 +253,7 @@ impl DiffCheck {
                  f=$(find {p} -name .git -prune -o -type f -print0 | tr -dc '\\0' | wc -c); \
                  l=$(find {p} -name .git -prune -o -type f -exec cat {{}} + | wc -l); \
                  c=$(find {p} -name .git -prune -o -type f -exec cat {{}} + | wc -c); \
-                 echo $f $l $c; else echo 0 0 0; fi\n"
+                 echo $f $l $c; else echo sin-contar; fi\n"
             ));
         }
         script
