@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use ak_domain::{IssueId, QuotaSample, QuotaStatus, RiskClass, RunId, TenantId, Utilization};
 use ak_scheduler::quota::{QuotaRun, UsageLimitSignal};
-use ak_scheduler::{Clock, JobOutcome, Lease, ManualClock, Scheduler, WorkerId};
+use ak_scheduler::{
+    Clock, JobOutcome, Lease, ManualClock, RoleCachePolicy, Scheduler, TtlPolicy, WorkerId,
+};
 use ak_store::issue_events::{self, Action, Attach, Severity};
 use ak_store::issues::{self, NewIssue};
 use ak_store::{PgPool, events, quota};
@@ -571,4 +573,96 @@ async fn quota_tables_guard_against_the_app(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(insert("now()", "release", 0).await.unwrap(), (true, true));
+}
+
+/// L-340: E4-S6 y E2-S6 redefinieron `job_dispatchable` en paralelo y la última migración pisó
+/// a la otra. En la misma base, la agrupación por TTL y un hold de cuota tienen que retener
+/// cada uno lo suyo.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn quota_hold_and_ttl_batching_apply_together(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let tenant = tenant();
+    let mut cfg = config(Duration::from_secs(3600), Duration::from_secs(10), 3);
+    cfg.cache_by_role.insert(
+        ROLE.into(),
+        RoleCachePolicy {
+            ttl_policy: TtlPolicy::FiveMinutes,
+            batch_window: Duration::from_secs(3600),
+            batch_min: 50,
+        },
+    );
+    let clock = ManualClock::new(db_now(&app).await);
+    let scheduler = common::scheduler(app.clone(), cfg).with_clock(Clock::Manual(clock.clone()));
+    scheduler.publish_cache_policies().await.unwrap();
+
+    // Corrida de apoyo crítica (urgente: no espera la ventana) y sin `l0_hash`: el rol queda frío.
+    issue(&app, tenant, Severity::Critical).await;
+    scheduler.schedule_actionable().await.unwrap();
+    let support = lease(&scheduler, "w0").await.expect("lo crítico no espera");
+    done(&scheduler, &support).await;
+
+    // Sin hold, lo no urgente espera la ventana de 1 h (L-280: el job nace antes de avanzar).
+    let normal = issue(&app, tenant, Severity::Normal).await;
+    scheduler.schedule_actionable().await.unwrap();
+    assert!(
+        lease(&scheduler, "w1").await.is_none(),
+        "la agrupación por TTL se perdió"
+    );
+
+    let report = scheduler
+        .record_quota(&run(
+            tenant,
+            support.run_id,
+            vec![sample(
+                "five_hour",
+                QuotaStatus::AllowedWarning,
+                Some(0.85),
+                clock.now() + TimeDelta::hours(2),
+            )],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(report.holds.len(), 1);
+    assert_eq!(report.holds[0].min_priority, 2);
+
+    // Cumplida la ventana, el hold de cuota sigue reteniendo lo no urgente.
+    clock.advance(Duration::from_secs(3600 + 60));
+    assert!(
+        lease(&scheduler, "w1").await.is_none(),
+        "el hold de cuota se perdió"
+    );
+    let critical = issue(&app, tenant, Severity::Critical).await;
+    scheduler.schedule_actionable().await.unwrap();
+    let taken = lease(&scheduler, "w1").await.expect("lo crítico pasa");
+    assert_eq!(taken.issue_id, critical);
+    done(&scheduler, &taken).await;
+
+    // Vencido el hold, lo no urgente corre.
+    clock.advance(Duration::from_secs(3600));
+    assert_eq!(
+        lease(&scheduler, "w1").await.map(|l| l.issue_id),
+        Some(normal)
+    );
+    assert_eq!(scheduler.metrics().wakes_idle_total.get(), 0);
+}
+
+/// L-340: la definición vigente de `job_dispatchable` conserva todas las condiciones (E5, E4-S6,
+/// E2-S6). Quien la redefina parte de la última versión.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn job_dispatchable_keeps_every_condition(pool: PgPool) {
+    let def: String = sqlx::query_scalar(
+        "SELECT pg_get_functiondef('job_dispatchable(jobs, timestamptz)'::regprocedure)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    for part in [
+        "role_is_paused",
+        "issue_exhausted_budget",
+        "role_held",
+        "quota_probe_busy",
+        "job_batch_released",
+    ] {
+        assert!(def.contains(part), "job_dispatchable perdió {part}: {def}");
+    }
 }

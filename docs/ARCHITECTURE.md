@@ -443,6 +443,7 @@ scheduler: job cubre lo pendiente, not_before = received_at + ventana del primer
            issue leased con pendientes → job queued en espera · al arrendar, el job cubre todo lo asociado
            lease vencido con job en espera → Supersede (el que vuelve a la cola lo absorbe)
 checkout (E2-S4, ADR-0031): listo (not_before) ∧ rol del worker ∧ job_dispatchable(j, ahora) ∧ cupo de rol y tenant
+           job_dispatchable = ¬pausa ∧ ¬presupuesto agotado ∧ ¬role_held ∧ ¬quota_probe_busy ∧ job_batch_released
            ORDER BY severidad×1000 + mención×500 + objetivo(0..100) + aging/min DESC (todo en SQL)
 consume_event → bus.consumed (auditoría, sin outbox)
 reconciliador (ak-server): muestra de consumos del router → Router::route en seco → distinto → router.decision_mismatch + métrica

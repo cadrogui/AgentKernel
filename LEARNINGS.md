@@ -909,3 +909,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: al cerrar una historia, borrar el `target/` del worktree y de los clones de QA; el coordinador borra los `target/` de las ramas mergeadas y vigila `df -h` en cada tanda (abortar lanzamientos con menos de 100 GB libres).
 - Trigger: lanzar una tanda nueva; mergear una rama.
 - Aplicaciones: 1
+
+### L-340 · Dos ramas redefinieron `job_dispatchable` y la última migración borró los holds de cuota · 2026-10-16 · estado: ACTIVA
+- Síntoma: E4-S6 pasó QA sola, pero mergeada sobre E2-S6 fallaron 3 tests de `crates/scheduler/tests/quota.rs` (el trabajo no urgente ya no esperaba el hold de cuota) y hubo que revertir el merge.
+- Causa raíz: las dos historias hicieron `CREATE OR REPLACE FUNCTION job_dispatchable` partiendo de la versión de E5. Las migraciones se aplican por timestamp, así que en cada base nueva la de E2-S6 (20261015120000) reemplazó entera a la de E4-S6 (20261015110000). Git no ve conflicto: son archivos distintos; y cada rama, probada sola, pasa.
+- Regla: una función SQL redefinida con `CREATE OR REPLACE` es un único punto de contención. Antes de mergear, buscar (`grep -n "FUNCTION <nombre>" migrations/*.sql`) si otra rama ya mergeada la redefinió después del ancestro común; si es así, migración nueva que combine todas las condiciones. `job_dispatchable` tiene un test estructural (`job_dispatchable_keeps_every_condition`, `pg_get_functiondef`) que lista sus condiciones: quien agregue una, la agrega ahí.
+- Trigger: una migración con `CREATE OR REPLACE FUNCTION` sobre una función que ya existe; mergear dos ramas que tocan el checkout o el despacho.
+- Aplicaciones: 1
