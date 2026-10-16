@@ -15,7 +15,7 @@ use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use crate::ApiState;
-use crate::auth::{CanRead, Principal};
+use crate::auth::{CanRead, Principal, Scope};
 use crate::dto::PageParams;
 use crate::error::{ApiError, ErrorBody};
 use crate::pagination;
@@ -306,8 +306,14 @@ async fn decide(
         None => serde_json::json!({}),
     };
     let mut tx = state.pool.begin().await?;
+    // Primero el scope y después si existe (L-005): sin `approve`, 403 aunque no exista. Si
+    // existe, la base registra el intento (`approval.decision_denied`).
     if approvals::get(&mut tx, who.tenant, id).await?.is_none() {
-        return Err(ApiError::NotFound(format!("la aprobación {id}")));
+        return Err(if who.has(Scope::Approve) {
+            ApiError::NotFound(format!("la aprobación {id}"))
+        } else {
+            ApiError::Forbidden("approve")
+        });
     }
     let outcome = approvals::decide_with_key(
         &mut tx,

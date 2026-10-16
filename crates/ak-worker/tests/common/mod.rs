@@ -212,3 +212,60 @@ pub async fn check_metered(
     }
     Ok(())
 }
+
+/// Decisión humana sobre una aprobación R3 (E6-S3): key `approve` creada por el rol
+/// administrativo y la decisión registrada como la aplicación con su secreto, como hace la API.
+pub async fn decide_as_human(
+    pool: &PgPool,
+    approval: ak_domain::ApprovalId,
+    decision: ak_store::approvals::Decision,
+    hash: &str,
+) -> ak_store::approvals::DecisionOutcome {
+    let admin = ak_store::connect_with(
+        ak_store::admin_options_for(&pool.connect_options()).unwrap(),
+        1,
+    )
+    .await
+    .unwrap();
+    let prefix: String = sqlx::query_scalar("SELECT substr(md5(random()::text), 1, 16)")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let secret = prefix.repeat(4);
+    let sha: String = sqlx::query_scalar("SELECT encode(sha256(convert_to($1, 'UTF8')), 'hex')")
+        .bind(&secret)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let mut conn = admin.acquire().await.unwrap();
+    ak_store::api_keys::create(
+        &mut conn,
+        &ak_store::api_keys::NewApiKey {
+            tenant_id: TenantId::INTERNAL,
+            prefix: prefix.clone(),
+            secret_sha256: sha,
+            owner: "mikel".into(),
+            label: "test".into(),
+            scopes: vec!["approve".into()],
+        },
+    )
+    .await
+    .unwrap();
+    let app = app_pool(pool).await;
+    let mut conn = app.acquire().await.unwrap();
+    ak_store::approvals::decide_with_key(
+        &mut conn,
+        &ak_store::approvals::DecisionInput {
+            approval_id: approval,
+            prefix: &prefix,
+            secret: &secret,
+            decision,
+            artifact_hash: hash,
+            confirmation: None,
+            comment: None,
+            via: &serde_json::json!({ "channel": "test" }),
+        },
+    )
+    .await
+    .unwrap()
+}
