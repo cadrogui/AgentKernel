@@ -26,6 +26,7 @@ use axum::http::StatusCode;
 use axum::routing::get;
 
 const DEFAULT_HTTP_ADDR: &str = "127.0.0.1:8080";
+const DEFAULT_ROUTING_FILE: &str = "policies/routing.toml";
 const BUS_BATCH: i32 = 500;
 const RELAY_INTERVAL: Duration = Duration::from_millis(500);
 const ROUTER_CATCH_UP: Duration = Duration::from_secs(30);
@@ -73,13 +74,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
     }
     // El server nunca administra API keys (ADR-0024): ni la URL del rol en el entorno.
     ak_store::forbid_admin_url_in_env()?;
-    // Una regla inválida impide arrancar (E2-S1). Sin tabla, el server no enruta.
-    let routing = match std::env::var("AK_ROUTING_FILE") {
-        Ok(path) if !path.trim().is_empty() => Some(RouterConsumer::new(Arc::new(
-            RoutingTable::load(&PathBuf::from(path))?,
-        ))),
-        _ => None,
-    };
+    // Una regla inválida o una tabla ausente impiden arrancar (E2-S1). Por defecto, la tabla de
+    // producción `policies/routing.toml` (D4).
+    let routing_file = std::env::var("AK_ROUTING_FILE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_ROUTING_FILE.to_owned());
+    let routing = RouterConsumer::new(Arc::new(RoutingTable::load(&PathBuf::from(routing_file))?));
     // Roles que expone GET /v1/roles: los mismos archivos que carga el worker.
     let roles = match std::env::var("AK_ROLES_DIR") {
         Ok(dir) if !dir.trim().is_empty() => ak_api::load_roles_dir(&PathBuf::from(dir))?,
@@ -294,15 +295,16 @@ fn reconcile_config_from_env() -> Result<ReconcileConfig, Box<dyn Error>> {
     })
 }
 
-/// Relay del outbox (al arrancar publica lo que quedó pendiente) y, con `AK_ROUTING_FILE`, el
-/// router escuchando `ak_events` (E1-S5) con su reconciliador (ADR-0031), y los hooks salientes:
-/// el consumidor que encola las entregas y el despachador (E12-S4). El worker corre las
+/// Relay del outbox (al arrancar publica lo que quedó pendiente), el router de `AK_ROUTING_FILE`
+/// (por defecto `policies/routing.toml`) escuchando `ak_events` (E1-S5) con su reconciliador
+/// (ADR-0031), y los hooks salientes: el consumidor que encola las entregas y el despachador
+/// (E12-S4). El worker corre las
 /// mismas pasadas del relay y del router en cada vuelta; los consumidores son idempotentes, así
 /// que pueden convivir. El reconciliador corre solo acá: es un lazo del plano de control, no
 /// del worker.
 fn spawn_bus(
     pool: &PgPool,
-    router: Option<RouterConsumer>,
+    router: RouterConsumer,
     hooks: HooksConfig,
     reconcile: ReconcileConfig,
     metrics: &ak_telemetry::Metrics,
@@ -317,37 +319,32 @@ fn spawn_bus(
     tasks.push(tokio::spawn(async move {
         bus::run_relay(&relay_pool, BUS_BATCH, RELAY_INTERVAL, until_stopped(rx)).await
     }));
-    match router {
-        Some(router) => {
-            let reconciler = router.clone();
-            let reconcile_pool = pool.clone();
-            let reconcile_metrics = metrics.clone();
-            let rx = stopped.clone();
-            tasks.push(tokio::spawn(async move {
-                ak_rules::run_reconciler(
-                    &reconcile_pool,
-                    reconciler.router(),
-                    reconcile,
-                    &reconcile_metrics,
-                    until_stopped(rx),
-                )
-                .await
-            }));
-            let router_pool = pool.clone();
-            let rx = stopped.clone();
-            tasks.push(tokio::spawn(async move {
-                bus::run_consumer(
-                    &router_pool,
-                    &router,
-                    i64::from(BUS_BATCH),
-                    ROUTER_CATCH_UP,
-                    until_stopped(rx),
-                )
-                .await
-            }));
-        }
-        None => tracing::warn!("sin AK_ROUTING_FILE: ak-server no enruta eventos"),
-    }
+    let reconciler = router.clone();
+    let reconcile_pool = pool.clone();
+    let reconcile_metrics = metrics.clone();
+    let rx = stopped.clone();
+    tasks.push(tokio::spawn(async move {
+        ak_rules::run_reconciler(
+            &reconcile_pool,
+            reconciler.router(),
+            reconcile,
+            &reconcile_metrics,
+            until_stopped(rx),
+        )
+        .await
+    }));
+    let router_pool = pool.clone();
+    let rx = stopped.clone();
+    tasks.push(tokio::spawn(async move {
+        bus::run_consumer(
+            &router_pool,
+            &router,
+            i64::from(BUS_BATCH),
+            ROUTER_CATCH_UP,
+            until_stopped(rx),
+        )
+        .await
+    }));
     let consumer_pool = pool.clone();
     let rx = stopped.clone();
     tasks.push(tokio::spawn(async move {

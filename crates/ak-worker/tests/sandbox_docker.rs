@@ -446,6 +446,7 @@ fn spawn_docker_worker(s: &common::Setup, config: &WorkerConfig, pool: &PgPool, 
         .env("AK_SANDBOX_IMAGE", image())
         .env("AK_SANDBOX_MEMORY", "128m")
         .env("AK_POLICIES_DIR", config.policies_dir.as_os_str())
+        .env("AK_ROUTING_FILE", common::routing_file())
         .env(
             "AK_AGENT_ENV",
             "FAKE_CLAUDE_SCENARIO,FAKE_CLAUDE_RECORD,FAKE_CLAUDE_AUTH",
