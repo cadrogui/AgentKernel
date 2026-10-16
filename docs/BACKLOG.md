@@ -381,7 +381,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un error 529 del proveedor, cuando ocurre a mitad de corrida, entonces la corrida termina con handoff y el reintento se programa como wake nuevo (nunca cambia de proveedor a mitad de corrida).
 - Fuera de alcance: política de cache (E10).
 
-### E4-S4 · Política resume vs handoff
+### E4-S4 · Política resume vs handoff (hecha 2026-10-17, ADR-0051)
 - Fase 1 / Sprint 3 · 3 puntos · Depende de: E4-S2, E2-S6
 - Rust, `crates/drivers`, `crates/context`
 - Patrón: Memento
@@ -392,6 +392,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un wake 2 horas después, cuando se decide, entonces inicia sesión nueva y L2 contiene el handoff.
   - Dado cualquier handoff generado, cuando se cuenta, entonces tiene ≤ 2.000 tokens y cumple el schema.
 - Fuera de alcance: compactación en sesión (E11-S4).
+- Implementación (ADR-0051): handoff por extracción determinista del transcript en toda corrida (la variante con el modelo queda diferida: otra llamada por corrida); además del TTL, la decisión mira perfil, `l0_hash`, el resultado de la corrida anterior, el motivo del wake y el contexto acumulado; reanudar reusa `cwd` y `.home` de la sesión, solo en modo host. `--resume` con la CLI real queda por verificar en la primera corrida real.
 
 ### E4-S5 · Adaptador de proveedor "suscripción" (uso interno)
 - Fase 1 / Sprint 2 · 2 puntos · Depende de: E4-S1

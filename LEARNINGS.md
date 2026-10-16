@@ -1188,3 +1188,32 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: todo texto derivado de la corrida que el worker persiste (events, verifications, spool, L2) se redacta con el `redactor` de `run_job`; los helpers que lo arman (`record_pep_decisions`, `verifier_exec`, `pin_bases`) lo reciben por parámetro. Un test con la credencial tipeada/dejada por el "agente" por cada sumidero.
 - Trigger: un componente nuevo que lee algo producido por el agente (log, archivo, comando) y lo guarda, o un `SandboxExec`/redactor armado desde `config.agent_env`.
 - Aplicaciones: 1 (QA de E3-S2)
+
+### L-490 · El `claude` falso aceptaba `--resume` aunque la sesión no existiera · 2026-10-17 · estado: ACTIVA
+- Síntoma: al diseñar E4-S4, pasar `--resume <id>` en el pedido ya "funcionaba" en los tests, pero cada corrida nace con `cwd` nuevo y `.home` vacío: con la CLI real el resume habría fallado siempre (`missing_result`) y el job se habría reintentado.
+- Causa raíz: la CLI guarda la sesión en `$HOME/.claude/projects/<cwd>/<id>.jsonl` y solo la encuentra con el mismo `HOME` y `cwd`; el falso ignoraba el flag. Un falso que acepta cualquier cosa prueba el cableado, no el contrato.
+- Regla: cuando el falso emula una capacidad con estado de la herramienta real (sesiones, caches, archivos de config), emula también dónde vive ese estado y falla como la real si falta. Y la política que decide usarla verifica antes que el estado esté (`workspace_missing`) y no reintenta tras un fallo (`previous_failed`).
+- Trigger: un flag nuevo de la CLI que depende de algo guardado entre corridas.
+- Aplicaciones: 1
+
+### L-491 · El resumen del handoff reinyectaba la pregunta de `AK-NEEDS-HUMAN` en L2 · 2026-10-17 · estado: ACTIVA
+- Síntoma: el test de E7-S5 que prueba que una reapertura por otro motivo no muestra la pregunta vieja falló: la pregunta venía en `dato:handoff`, dentro del resumen final del agente.
+- Causa raíz: el handoff copia el texto final, y ese texto es también un canal de control (el marcador). L-370 se aplicó a la columna `needs_human_question`, no a todo lo que deriva del mismo texto.
+- Regla: un dato que sale de un canal de control del agente (marcadores `AK-*`) se quita de todo derivado que llegue a L2 por otra vía (handoff, resúmenes); solo entra por su camino atado a la causa.
+- Trigger: un campo nuevo de L2 que copia texto del agente.
+- Aplicaciones: 1
+
+### L-492 · Un `cat > /dev/null` al final de un comando dejó la herramienta esperando stdin · 2026-10-17 · estado: ACTIVA
+- Síntoma: un comando de edición con `python3 - <<'EOF'` terminó en `cat > /dev/null; echo ok` y quedó colgado hasta el timeout de 2 minutos (pasó a segundo plano).
+- Causa raíz: escribí `cat > /dev/null` como relleno; sin here-doc, `cat` lee el stdin de la herramienta, que nunca cierra.
+- Regla: ningún comando de la herramienta Bash lee stdin sin redirección explícita; para "no hacer nada" usar `true`.
+- Trigger: `cat`, `read` o un programa que lee stdin fuera de un here-doc o una tubería.
+- Aplicaciones: 1
+
+### L-493 · Una edición por índice con `str.index("),")` cortó en la primera coincidencia de la línea · 2026-10-17 · estado: ACTIVA
+- Síntoma: al reemplazar una llamada en `run_job` con un script de Python, el fin del bloque se buscó con `s.index("),", i)` y encontró el `Ok(prompt),` de la misma línea: quedó código roto (lo vio `rustc`).
+- Causa raíz: delimitar un bloque de código por un patrón corto en vez de por el texto exacto.
+- Regla: las ediciones mecánicas reemplazan el bloque exacto (con `assert old in s`) o usan Edit; nunca cortan por índice con un patrón de dos caracteres.
+- Trigger: un script de edición con `index(`/`find(` para encontrar el fin de un bloque.
+- Aplicaciones: 1
+

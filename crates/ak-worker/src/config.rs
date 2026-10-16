@@ -813,6 +813,27 @@ mod tests {
     }
 
     #[test]
+    fn resume_context_cap_defaults_and_is_bounded() {
+        let config = WorkerConfig::from_lookup(lookup(&MINIMAL)).unwrap();
+        assert_eq!(config.resume_max_context_tokens, 60_000);
+        let mut vars = MINIMAL.to_vec();
+        vars.push(("AK_RESUME_MAX_CONTEXT_TOKENS", "0"));
+        let config = WorkerConfig::from_lookup(lookup(&vars)).unwrap();
+        assert_eq!(config.resume_max_context_tokens, 0);
+        for bad in ["1000001", "-1", "mucho"] {
+            let mut vars = MINIMAL.to_vec();
+            vars.push(("AK_RESUME_MAX_CONTEXT_TOKENS", bad));
+            assert!(matches!(
+                WorkerConfig::from_lookup(lookup(&vars)).err(),
+                Some(ConfigError::Invalid {
+                    name: "AK_RESUME_MAX_CONTEXT_TOKENS",
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
     fn sandbox_defaults_to_host_and_docker_is_validated() {
         let config = WorkerConfig::from_lookup(lookup(&MINIMAL)).unwrap();
         assert_eq!(config.sandbox, SandboxMode::Host);
