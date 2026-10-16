@@ -109,6 +109,8 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         trace_limits: ak_drivers::TraceLimits::default(),
         aging_per_minute: ak_scheduler::DEFAULT_AGING_PER_MINUTE,
         bulkheads: ak_scheduler::Bulkheads::default(),
+        policies_dir: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policies"),
+        policy_env: "dev".into(),
         cache_by_role: std::collections::BTreeMap::new(),
     };
     Setup {

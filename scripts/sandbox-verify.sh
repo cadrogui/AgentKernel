@@ -8,13 +8,15 @@
 #      todas esas líneas y el resumen final (R14, L-003);
 #   4. el filtro y su confianza no se pueden borrar, reemplazar ni renombrar
 #      como agent (L-013).
-# Al terminar borra las imágenes verify-a y verify-b.
+# Al terminar borra las imágenes <prefijo>-a y <prefijo>-b (AK_SANDBOX_VERIFY_PREFIX).
 # Requiere docker y gitleaks en el host. Compatible con bash 3.2 (L-009).
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-tag_a="ak-sandbox:verify-a"
-tag_b="ak-sandbox:verify-b"
+# AK_SANDBOX_VERIFY_PREFIX separa las imágenes de agentes en paralelo (L-400).
+prefix="${AK_SANDBOX_VERIFY_PREFIX:-ak-sandbox:verify}"
+tag_a="$prefix-a"
+tag_b="$prefix-b"
 tmp="${TMPDIR:-/tmp}"
 work="$(mktemp -d "${tmp%/}/ak-sandbox-verify.XXXXXX")"
 container=""
@@ -43,8 +45,9 @@ echo "== build A y build B (sin cache)"
 
 fingerprint() {
   docker run --rm --network none "$1" bash -euo pipefail -c '
-    sha256sum /usr/local/bin/claude /usr/local/bin/rtk /usr/local/bin/gh /usr/local/bin/terraform /usr/local/bin/ak-sandbox-hook "$(command -v git)"
+    sha256sum /usr/local/bin/claude /usr/local/bin/rtk /usr/local/bin/gh /usr/local/bin/terraform /usr/local/bin/ak-sandbox-hook /usr/local/bin/ak-pep "$(command -v git)"
     ak-sandbox-hook version
+    ak-pep version
     claude --version
     rtk --version
     gh --version | head -n 1

@@ -130,6 +130,11 @@ pub struct WorkerConfig {
     /// `AK_DEFAULT_ROLE_MAX_CONCURRENCY`, `AK_TENANT_MAX_CONCURRENCY`; E2-S4). Los cuenta la
     /// base sobre todos los workers; conviene que todos tengan los mismos valores.
     pub bulkheads: Bulkheads,
+    /// Políticas que el PEP del sandbox evalúa (`AK_POLICIES_DIR`, por defecto `policies`;
+    /// E6-S5, ADR-0045). Se copian a cada corrida en docker; si no cargan, la corrida no arranca.
+    pub policies_dir: PathBuf,
+    /// Entorno de las decisiones del PEP (`AK_ENV`, por defecto `dev`).
+    pub policy_env: String,
     /// Agrupación por TTL (E2-S6): `AK_ROLE_TTL_POLICY="dev=1h,sre=auto"` (`5m`, `1h`, `auto`)
     /// con `AK_TTL_BATCH_WINDOW_SECS` (600, máx. 3600) y `AK_TTL_BATCH_MIN` (3, 1..1000). Un rol
     /// que no está no se agrupa. El worker la publica en la base al arrancar.
@@ -387,6 +392,11 @@ impl WorkerConfig {
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::temp_dir().join("ak-traces"));
 
+        let policies_dir = get("AK_POLICIES_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("policies"));
+        let policy_env = get("AK_ENV").unwrap_or_else(|| "dev".to_owned());
+
         let mut docker_env = SandboxEnv::new();
         for name in CLIENT_ENV {
             if let Some(value) = lookup(name) {
@@ -396,6 +406,8 @@ impl WorkerConfig {
 
         let quota_gate = load_quota_gate(get("AK_QUOTA_POLICY_FILE"))?;
         Ok(Self {
+            policies_dir,
+            policy_env,
             quota_gate,
             worker_id: get("AK_WORKER_ID")
                 .unwrap_or_else(|| format!("ak-worker-{}", std::process::id())),

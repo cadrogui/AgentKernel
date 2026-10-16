@@ -4,11 +4,14 @@
 # Imagen base del sandbox (E0-S6, ADR-0015). Las versiones y los sha256 vienen de
 # infra/versions.toml a través de scripts/sandbox-build-args.sh; no se escriben
 # aquí. Construir con `just sandbox-build`, verificar con `just sandbox-verify`.
+# Contexto: la raíz del repo, filtrada por Dockerfile.dockerignore (la etapa `pep` necesita el
+# workspace de Cargo).
 #
 # TODO(E0-S6): kubectl sin versión aprobada en infra/versions.toml. Se agrega
 # cuando el usuario la fije, con el mismo esquema (versión + sha256 por arch).
 
 ARG BASE_IMAGE
+ARG RUST_IMAGE
 
 FROM ${BASE_IMAGE} AS base
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
@@ -57,13 +60,32 @@ FROM base AS hook
 RUN apt-get update \
  && apt-get install -y --no-install-recommends rustc libc6-dev \
  && rm -rf /var/lib/apt/lists/*
-COPY hook/ak-sandbox-hook.rs /src/ak-sandbox-hook.rs
+COPY infra/sandbox/hook/ak-sandbox-hook.rs /src/ak-sandbox-hook.rs
 RUN mkdir /out \
  && rustc --edition 2021 -C opt-level=2 -C codegen-units=1 -C debuginfo=0 -C strip=symbols \
       -C target-feature=+crt-static --remap-path-prefix=/src=hook \
       -o /out/ak-sandbox-hook /src/ak-sandbox-hook.rs \
  && { ldd /out/ak-sandbox-hook 2>&1 || true; } | grep -Eq 'not a dynamic executable|statically linked' \
  && env -i /out/ak-sandbox-hook version
+
+# PEP del sandbox (E6-S5, ADR-0045): `ak-pep` necesita Cedar (crates.io), así que no entra en el
+# binario solo std de arriba. Lo compila la imagen de Rust fijada en versions.toml
+# (`rust-builder-image`), con Cargo.lock (--locked) y rutas reescritas para que dos builds den el
+# mismo sha256 (sandbox-verify). El glibc de esa imagen es el de trixie, el mismo de la base.
+FROM ${RUST_IMAGE} AS pep
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY infra/sandbox/hook/ak-sandbox-hook.rs ./infra/sandbox/hook/ak-sandbox-hook.rs
+ENV CARGO_PROFILE_RELEASE_STRIP=symbols \
+    CARGO_PROFILE_RELEASE_DEBUG=0 \
+    CARGO_INCREMENTAL=0 \
+    RUSTFLAGS="--remap-path-prefix=/src=ak --remap-path-prefix=/usr/local/cargo=cargo --remap-path-prefix=/usr/local/rustup=rustup"
+RUN --mount=type=cache,id=ak-pep-cargo-registry,target=/usr/local/cargo/registry \
+    cargo build --release --locked -p ak-policy --bin ak-pep \
+ && mkdir /out \
+ && install -m 0755 target/release/ak-pep /out/ak-pep \
+ && /out/ak-pep version
 
 FROM base
 RUN apt-get update \
@@ -73,7 +95,8 @@ RUN apt-get update \
  && install -d -o agent -g agent /workspace
 COPY --from=fetch /dl/out/ /usr/local/bin/
 COPY --from=hook --chmod=0755 /out/ak-sandbox-hook /usr/local/bin/ak-sandbox-hook
-COPY --chmod=0444 rtk/terraform-plan.toml /home/agent/.config/rtk/filters.toml
+COPY --from=pep --chmod=0755 /out/ak-pep /usr/local/bin/ak-pep
+COPY --chmod=0444 infra/sandbox/rtk/terraform-plan.toml /home/agent/.config/rtk/filters.toml
 
 # Sin autoupdate (la versión la fija versions.toml) ni tráfico no esencial: el
 # sandbox sale por allowlist (E3-S1). Lo que RTK escribe en ejecución (historial

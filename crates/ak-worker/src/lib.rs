@@ -49,7 +49,7 @@ use ak_store::{
     workers,
 };
 use ak_supervisor::{
-    CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerLauncher, Removal, read_guard, rtk,
+    CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerLauncher, Removal, pep, read_guard, rtk,
 };
 use ak_verifiers::{
     BasePins, GithubApi, SandboxExec, Suite, SuiteDeps, VerifierSpec, VerifyContext,
@@ -266,6 +266,8 @@ pub struct RunReport {
     pub lease_lost: bool,
     /// Clave de la traza en el object store (`runs.trace_ref`); `None` si no se pudo guardar.
     pub trace_ref: Option<String>,
+    /// Decisiones del PEP registradas como `policy.decided` (E6-S5; 0 en modo host).
+    pub pep_decisions: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -385,6 +387,16 @@ impl Worker {
                 let launcher = DockerLauncher::new(docker.clone(), settings.clone(), &spool_ref);
                 let check = launcher.clone();
                 tokio::task::spawn_blocking(move || check.check()).await??;
+                // Las políticas del PEP (E6-S5) se validan al arrancar: si no cargan, ninguna
+                // corrida en docker podría empezar y el worker no debe quedar vivo sin decirlo.
+                ak_policy::PolicyEngine::load_dir(&config.policies_dir).map_err(|e| {
+                    WorkerError::Workspace {
+                        path: config.policies_dir.display().to_string(),
+                        message: format!(
+                            "políticas del PEP (AK_POLICIES_DIR): {e}; el worker en docker no arranca"
+                        ),
+                    }
+                })?;
                 (Arc::new(launcher), Some(spool_ref.clone()))
             }
         };
@@ -1207,7 +1219,19 @@ impl Worker {
             trace_ref: self
                 .capture_trace(lease.tenant_id, lease.run_id, &paths)
                 .await,
+            pep_decisions: 0,
         };
+        if matches!(self.config.sandbox, SandboxMode::Docker(_)) {
+            match self
+                .record_pep_decisions(&lease, issue.correlation_id, &paths)
+                .await
+            {
+                Ok(n) => report.pep_decisions = n,
+                Err(err) => {
+                    tracing::error!(run_id = %lease.run_id, error = %err, "no se pudieron registrar las decisiones del PEP");
+                }
+            }
+        }
         if lease_lost {
             tracing::warn!(run_id = %lease.run_id, "lease perdido: corrida abortada, el job queda para el reaper");
             return Ok(report);
@@ -1656,9 +1680,9 @@ impl Worker {
         std::fs::write(&report_file, prompt.report_json().to_string())
             .map_err(|e| io(&report_file, e))?;
         // Settings explícitos (la CLI corre con `--setting-sources=`): en docker, el hook de
-        // RTK (E3-S3, ADR-0029) desde `input/`, que el contenedor ve de solo lectura en /ak.
-        // En host no hay RTK garantizado: sin hooks (lo avisa el arranque). El PEP, después.
-        // Docker suma la guarda de `Read` del rol (E3-S6).
+        // RTK (E3-S3, ADR-0029) desde `input/`, que el contenedor ve de solo lectura en /ak, la
+        // guarda de `Read` del rol (E3-S6, ADR-0046) y el PEP para toda herramienta (E6-S5,
+        // ADR-0045), en ese orden. En host no hay hooks (lo avisa el arranque).
         let settings = paths.input.join("settings.json");
         let settings_text = match &self.config.sandbox {
             SandboxMode::Host => "{}\n".to_owned(),
@@ -1671,13 +1695,16 @@ impl Worker {
                 )
                 .map_err(|e| io(&hook, e))?;
                 let base = rtk::settings_json(&format!("{CONTAINER_INPUT}/{}", rtk::HOOK_FILE));
+                let settings_err = |message| WorkerError::Workspace {
+                    path: settings.display().to_string(),
+                    message,
+                };
                 // Guarda de lecturas grandes (E3-S6, ADR-0046): el ejecutable viene en la imagen.
-                read_guard::add_to_settings(&base, role.max_read_lines).map_err(|message| {
-                    WorkerError::Workspace {
-                        path: settings.display().to_string(),
-                        message,
-                    }
-                })?
+                let base = read_guard::add_to_settings(&base, role.max_read_lines)
+                    .map_err(settings_err)?;
+                self.prepare_pep(role, lease, paths)?;
+                pep::add_to_settings(&base, &format!("{CONTAINER_INPUT}/{}", pep::CONFIG_FILE))
+                    .map_err(settings_err)?
             }
         };
         std::fs::write(&settings, settings_text).map_err(|e| io(&settings, e))?;
@@ -1712,6 +1739,11 @@ impl Worker {
                         target: CONTAINER_INPUT.into(),
                         read_only: true,
                     },
+                    Mount {
+                        host: paths.spool.join(pep::LOG_DIR),
+                        target: pep::CONTAINER_LOG_DIR.into(),
+                        read_only: false,
+                    },
                 ];
                 (
                     CONTAINER_WORKDIR.into(),
@@ -1739,6 +1771,100 @@ impl Worker {
             on_spawn: None,
             on_turn: None,
         })
+    }
+
+    /// Políticas, configuración y log del PEP de una corrida en docker (E6-S5, ADR-0045). Las
+    /// políticas se validan antes de copiarlas: si no cargan, la corrida no arranca.
+    fn prepare_pep(&self, role: &Role, lease: &Lease, paths: &RunPaths) -> Result<(), WorkerError> {
+        let io = |path: &Path, e: std::io::Error| WorkerError::Workspace {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        };
+        let policy = |e: ak_policy::PolicyError| WorkerError::Workspace {
+            path: self.config.policies_dir.display().to_string(),
+            message: format!("políticas del PEP: {e}"),
+        };
+        let files = ak_policy::PolicyFiles::read_dir(&self.config.policies_dir).map_err(policy)?;
+        ak_policy::PolicyEngine::from_files(&files).map_err(policy)?;
+        let dir = paths.input.join(pep::POLICIES_DIR);
+        std::fs::create_dir(&dir).map_err(|e| io(&dir, e))?;
+        let mut all = vec![
+            (ak_policy::SCHEMA_FILE.to_owned(), files.schema.clone()),
+            (ak_policy::RISK_FILE.to_owned(), files.risk.clone()),
+        ];
+        all.extend(files.policies.iter().cloned());
+        for (name, text) in all {
+            let path = dir.join(name);
+            std::fs::write(&path, text).map_err(|e| io(&path, e))?;
+        }
+        let config = ak_policy::pep::PepConfig {
+            role: role.name.to_string(),
+            env: self.config.policy_env.clone(),
+            tenant: lease.tenant_id.to_string(),
+            policies_dir: format!("{CONTAINER_INPUT}/{}", pep::POLICIES_DIR),
+            cwd: CONTAINER_WORKDIR.to_owned(),
+            log_file: format!("{}/{}", pep::CONTAINER_LOG_DIR, pep::LOG_FILE),
+        };
+        let path = paths.input.join(pep::CONFIG_FILE);
+        let text = serde_json::to_string_pretty(&config).map_err(|e| WorkerError::Workspace {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+        std::fs::write(&path, text).map_err(|e| io(&path, e))?;
+        // `agent` (otro uid en Linux) escribe el log por el montaje.
+        let log = paths.spool.join(pep::LOG_DIR);
+        std::fs::create_dir(&log).map_err(|e| io(&log, e))?;
+        std::fs::set_permissions(&log, std::os::unix::fs::PermissionsExt::from_mode(0o777))
+            .map_err(|e| io(&log, e))?;
+        Ok(())
+    }
+
+    /// Cada decisión del PEP de la corrida queda como `policy.decided` (E6-S5). El log lo escribe
+    /// el uid del agente: es registro, no control (el bloqueo ya ocurrió); ver ADR-0045.
+    async fn record_pep_decisions(
+        &self,
+        lease: &Lease,
+        correlation_id: CorrelationId,
+        paths: &RunPaths,
+    ) -> Result<usize, WorkerError> {
+        let records = pep_records(&paths.spool.join(pep::LOG_DIR).join(pep::LOG_FILE));
+        if records.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.pool.acquire().await?;
+        let mut recorded = 0;
+        for record in records {
+            let Ok(serde_json::Value::Object(mut payload)) = serde_json::to_value(&record) else {
+                continue;
+            };
+            payload.insert("source".into(), "sandbox_pep".into());
+            payload.insert("run_id".into(), lease.run_id.to_string().into());
+            payload.insert("issue_id".into(), lease.issue_id.to_string().into());
+            payload.insert("role".into(), lease.role.to_string().into());
+            payload.insert("env".into(), self.config.policy_env.clone().into());
+            if record.decision == "approval_required" {
+                // Hasta la saga (E6-S3) el pedido queda solo como registro estructurado.
+                payload.insert(
+                    "approval_request".into(),
+                    serde_json::json!({
+                        "tool": record.tool,
+                        "command": record.subject,
+                        "risk_reason": record.risk_reason,
+                        "artifact_hash": record.artifact_hash,
+                        "status": "pending_saga",
+                    }),
+                );
+            }
+            ak_store::policies::record_decision(
+                &mut conn,
+                lease.tenant_id,
+                correlation_id,
+                serde_json::Value::Object(payload),
+            )
+            .await?;
+            recorded += 1;
+        }
+        Ok(recorded)
     }
 
     /// Registra la cuota de la corrida (E4-S6, ADR-0033 §1) y devuelve si la cortó la cuota:
@@ -1944,6 +2070,36 @@ fn load_prices(path: &Path, version: &str) -> Result<PriceTable, WorkerError> {
     PriceTable::parse(&source, version).map_err(|e| err(e.to_string()))
 }
 
+/// Tope de decisiones que se leen del log del PEP por corrida.
+const MAX_PEP_RECORDS: usize = 1000;
+const MAX_PEP_LOG_BYTES: u64 = 4 << 20;
+
+/// Líneas válidas del log del PEP, acotadas; las ilegibles se descartan.
+///
+/// El directorio es escribible por el agente (QA de E6-S5): un FIFO colgaría el `open` del worker
+/// y un symlink le haría leer un archivo del host. Solo se abre un archivo regular; cuando esto
+/// corre el contenedor ya terminó, así que nadie puede cambiarlo entre el `lstat` y el `open`.
+fn pep_records(path: &Path) -> Vec<ak_policy::pep::PepRecord> {
+    use std::io::{BufRead, Read};
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => {
+            tracing::warn!(path = %path.display(), "el log del PEP no es un archivo regular: se ignora");
+            return Vec::new();
+        }
+        Err(_) => return Vec::new(),
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    std::io::BufReader::new(file.take(MAX_PEP_LOG_BYTES))
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str(&line).ok())
+        .take(MAX_PEP_RECORDS)
+        .collect()
+}
+
 async fn internal_event(
     conn: &mut sqlx::PgConnection,
     tenant_id: TenantId,
@@ -1993,5 +2149,41 @@ pub fn breaker_config(file: &RoleBreaker, default: BreakerConfig) -> BreakerConf
             .filter(|&n| n > 0)
             .unwrap_or(default.p95_window),
         p95_min_samples: file.p95_min_samples.unwrap_or(default.p95_min_samples),
+    }
+}
+
+#[cfg(test)]
+mod pep_log_tests {
+    use super::pep_records;
+
+    const LINE: &str = r#"{"tool":"Bash","decision":"allow","reason":"allowed"}"#;
+
+    /// QA de E6-S5: el agente escribe el directorio del log. Un FIFO no cuelga al worker y un
+    /// symlink no le hace leer otro archivo del host.
+    #[test]
+    fn only_a_regular_file_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.jsonl");
+        std::fs::write(&real, format!("{LINE}\n")).unwrap();
+        assert_eq!(pep_records(&real).len(), 1);
+
+        let link = dir.path().join("link.jsonl");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(pep_records(&link).is_empty());
+
+        let fifo = dir.path().join("fifo.jsonl");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(pep_records(&fifo).len());
+        });
+        let read = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(read, Ok(0), "un FIFO colgó la lectura del log");
+
+        assert!(pep_records(&dir.path().join("no-existe")).is_empty());
     }
 }

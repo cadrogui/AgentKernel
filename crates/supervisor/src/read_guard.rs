@@ -22,11 +22,17 @@ pub fn add_to_settings(settings: &str, max_lines: u32) -> Result<String, String>
     if max_lines == 0 {
         return Ok(settings.to_owned());
     }
-    let mut v: Value = serde_json::from_str(settings).map_err(|e| e.to_string())?;
     let entry = serde_json::json!({
         "matcher": "Read",
         "hooks": [{ "type": "command", "command": command(max_lines) }]
     });
+    push_pre_tool_use(settings, entry)
+}
+
+/// Agrega `entry` al final de `hooks.PreToolUse`, sin tocar los hooks que ya estaban (RTK, la
+/// guarda de `Read`, el PEP): ninguno reemplaza a otro.
+pub(crate) fn push_pre_tool_use(settings: &str, entry: Value) -> Result<String, String> {
+    let mut v: Value = serde_json::from_str(settings).map_err(|e| e.to_string())?;
     let Some(root) = v.as_object_mut() else {
         return Err("los settings no son un objeto JSON".to_owned());
     };

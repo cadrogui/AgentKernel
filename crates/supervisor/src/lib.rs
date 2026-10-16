@@ -8,9 +8,10 @@
 //! de CPU, memoria y pids, sin red libre y como usuario no root. Implementa el
 //! [`ak_drivers::Launcher`] que usa el arnés, y da al worker lo necesario para reconciliar
 //! contenedores huérfanos. RTK en el sandbox (E3-S3): hook de Bash y `rtk gain` ([`rtk`]).
-//! Guarda de lecturas grandes (E3-S6): hook de `Read` ([`read_guard`]).
+//! Guarda de lecturas grandes (E3-S6): hook de `Read` ([`read_guard`]). PEP (E6-S5): [`pep`].
 
 mod docker;
+pub mod pep;
 pub mod read_guard;
 pub mod rtk;
 

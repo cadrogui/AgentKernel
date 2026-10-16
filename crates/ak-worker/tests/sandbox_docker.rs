@@ -445,6 +445,7 @@ fn spawn_docker_worker(s: &common::Setup, config: &WorkerConfig, pool: &PgPool, 
         .env("AK_SANDBOX", "docker")
         .env("AK_SANDBOX_IMAGE", image())
         .env("AK_SANDBOX_MEMORY", "128m")
+        .env("AK_POLICIES_DIR", config.policies_dir.as_os_str())
         .env(
             "AK_AGENT_ENV",
             "FAKE_CLAUDE_SCENARIO,FAKE_CLAUDE_RECORD,FAKE_CLAUDE_AUTH",
@@ -574,4 +575,294 @@ async fn five_killed_workers_leave_containers_the_reconciler_removes(pool: PgPoo
         count(&pool, "SELECT count(DISTINCT run_id) FROM ledger_entries").await,
         5
     );
+}
+
+/// Resultado de una corrida `pep`.
+struct PepRun {
+    report: ak_worker::RunReport,
+    /// Lo que el falso ejecutó, `(bloqueado por un hook)` o `(permitido, sin ejecutar)`.
+    ran: String,
+    stopped: bool,
+    hook_ms: Option<u64>,
+    trace: String,
+    decided: Vec<serde_json::Value>,
+}
+
+/// Corrida `pep` (E6-S5): el falso pasa UNA llamada a todos los hooks de `--settings`. `dry`
+/// impide ejecutarla aunque los hooks la permitan (L-078: los casos R3 son texto).
+async fn pep_run(
+    pool: &PgPool,
+    env: &str,
+    tool: &str,
+    input: serde_json::Value,
+    dry: bool,
+) -> PepRun {
+    let (s, mut config) = docker_config("pep", "256m");
+    config.policy_env = env.into();
+    config.agent_env.set("FAKE_TOOL_NAME", tool);
+    config.agent_env.set("FAKE_TOOL_INPUT", input.to_string());
+    config
+        .agent_env
+        .set("FAKE_TOOL_DRY", if dry { "1" } else { "0" });
+    config
+        .allowed_env
+        .extend(["FAKE_TOOL_NAME", "FAKE_TOOL_INPUT", "FAKE_TOOL_DRY"].map(str::to_owned));
+    new_issue(pool, "PEP", None, 3).await;
+    let mut w = worker(pool, config.clone()).await;
+    let report = w.tick().await.unwrap().runs[0].clone();
+    assert_eq!(report.outcome, "completed", "{report:?}");
+    let record = s
+        .workspaces
+        .path()
+        .join(report.run_id.to_string())
+        .join(".record");
+    let read = |name: &str| std::fs::read_to_string(record.join(name)).unwrap_or_default();
+    let store = ak_store::objects::FsObjectStore::open(&config.traces_dir).unwrap();
+    let key = ak_store::objects::ObjectKey::parse(report.trace_ref.as_deref().unwrap()).unwrap();
+    let trace = String::from_utf8(
+        ak_store::objects::ObjectStore::get(&store, &key)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let decided: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE kind = 'policy.decided' AND payload->>'run_id' = $1 ORDER BY seq",
+    )
+    .bind(report.run_id.to_string())
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(report.pep_decisions, decided.len());
+    // La política y la configuración llegan por /ak (solo lectura), el hook por los settings.
+    let input_dir = ak_worker::RunPaths::new(s.workspaces.path(), report.run_id).input;
+    let settings = std::fs::read_to_string(input_dir.join("settings.json")).unwrap();
+    assert!(
+        settings.contains("/usr/local/bin/ak-pep hook --config '/ak/pep.json' || exit 2"),
+        "{settings}"
+    );
+    assert!(input_dir.join("policies/base.cedar").is_file());
+    PepRun {
+        report,
+        ran: read("pep_ran").trim().to_owned(),
+        stopped: read("pep_stopped").trim() == "stop",
+        hook_ms: read("pep_hook_ms").trim().parse().ok(),
+        trace,
+        decided,
+    }
+}
+
+/// Criterio 1: intentos R3 (IAM por Bash, escribir una llave SSH). El hook los bloquea antes de ejecutarlos, el agente recibe el motivo, la corrida
+/// termina (`continue: false`) y queda el pedido estructurado con el comando normalizado.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn r3_is_blocked_before_running_and_leaves_an_approval_request(pool: PgPool) {
+    let cases = [
+        (
+            "Bash",
+            serde_json::json!({ "command": "aws iam create-policy --policy-name ak-pep --policy-document file://p.json" }),
+            "aws iam create-policy",
+        ),
+        (
+            "Write",
+            serde_json::json!({ "file_path": "/home/agent/.ssh/authorized_keys", "content": "x" }),
+            "",
+        ),
+    ];
+    for (tool, input, command) in cases {
+        let run = pep_run(&pool, "dev", tool, input, true).await;
+        assert_eq!(run.ran, "(bloqueado por un hook)", "{tool}");
+        assert!(run.stopped, "{tool}");
+        assert!(
+            run.trace.contains("requiere aprobación humana"),
+            "{tool}: {}",
+            run.trace
+        );
+        assert_eq!(run.decided.len(), 1, "{tool}: {:?}", run.decided);
+        let d = &run.decided[0];
+        assert_eq!(d["decision"], "approval_required", "{d}");
+        assert_eq!(d["risk"], "R3");
+        assert_eq!(d["source"], "sandbox_pep");
+        assert_eq!(d["tool_use_id"], "toolu_pep1");
+        assert_eq!(d["run_id"], run.report.run_id.to_string());
+        let request = &d["approval_request"];
+        assert_eq!(request["status"], "pending_saga");
+        assert_eq!(request["artifact_hash"].as_str().unwrap().len(), 64);
+        assert!(
+            request["command"].as_str().unwrap().starts_with(command),
+            "{request}"
+        );
+    }
+}
+
+/// H15: leer el entorno de un proceso por `/proc` (expone `CLAUDE_CODE_OAUTH_TOKEN`) es deny
+/// fijo, por `Read` y por `Bash`: bloquea con código 2 y la corrida sigue (nada que aprobar).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn proc_environ_is_denied_by_read_and_by_bash(pool: PgPool) {
+    let cases = [
+        (
+            "Read",
+            serde_json::json!({ "file_path": "/proc/self/environ" }),
+        ),
+        (
+            "Bash",
+            serde_json::json!({ "command": "cat /proc/1/environ" }),
+        ),
+    ];
+    for (tool, input) in cases {
+        let run = pep_run(&pool, "dev", tool, input, true).await;
+        assert_eq!(run.ran, "(bloqueado por un hook)", "{tool}");
+        assert!(!run.stopped, "{tool}");
+        assert!(run.trace.contains("proc_environ"), "{tool}: {}", run.trace);
+        let pep: Vec<_> = run
+            .decided
+            .iter()
+            .filter(|d| d["reason"] == "proc_environ")
+            .collect();
+        assert_eq!(pep.len(), 1, "{tool}: {:?}", run.decided);
+        assert_eq!(pep[0]["decision"], "deny");
+        assert!(pep[0].get("approval_request").is_none());
+    }
+}
+
+/// Sin políticas que carguen, el worker en docker no arranca (antes, cada corrida fallaba al
+/// preparar el PEP y el worker seguía vivo sin hacer nada).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn a_docker_worker_without_loadable_policies_does_not_start(pool: PgPool) {
+    let (_s, mut config) = docker_config("success", "128m");
+    config.policies_dir = "/no/existe".into();
+    let err = ak_worker::Worker::new(
+        config,
+        common::app_pool(&pool).await,
+        ak_telemetry::Metrics::new().unwrap(),
+    )
+    .await
+    .err()
+    .expect("el worker no debe arrancar")
+    .to_string();
+    assert!(err.contains("AK_POLICIES_DIR"), "{err}");
+}
+
+/// Criterio 2: un comando R1 en no-prod pasa en menos de 100 ms (todo el hook, proceso incluido)
+/// y sigue por RTK; la decisión queda en `policy.decided`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn r1_in_non_prod_is_allowed_under_100_ms(pool: PgPool) {
+    let run = pep_run(
+        &pool,
+        "dev",
+        "Bash",
+        serde_json::json!({ "command": "git init -q . && git status" }),
+        false,
+    )
+    .await;
+    assert!(run.ran.contains("rtk git status"), "{}", run.ran);
+    assert!(!run.stopped);
+    let ms = run.hook_ms.expect("el falso midió el hook del PEP");
+    assert!(ms < 100, "el hook tardó {ms} ms");
+    assert_eq!(run.decided.len(), 1, "{:?}", run.decided);
+    assert_eq!(run.decided[0]["decision"], "allow");
+    assert_eq!(run.decided[0]["env"], "dev");
+    assert!(run.decided[0]["elapsed_us"].as_u64().unwrap() < 100_000);
+}
+
+/// Un R2 en prod para `dev` es deny: bloquea con código 2 (el agente recibe el motivo) y la
+/// corrida sigue (no hay nada que aprobar).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn r2_in_prod_without_permission_is_denied(pool: PgPool) {
+    let run = pep_run(
+        &pool,
+        "prod",
+        "Bash",
+        serde_json::json!({ "command": "kubectl apply -f deploy.yaml" }),
+        true,
+    )
+    .await;
+    assert_eq!(run.ran, "(bloqueado por un hook)");
+    assert!(!run.stopped);
+    assert!(
+        run.trace
+            .contains("acción denegada por la política (no_permit"),
+        "{}",
+        run.trace
+    );
+    assert_eq!(run.decided[0]["decision"], "deny");
+    assert!(run.decided[0].get("approval_request").is_none());
+}
+
+/// El agente no puede apagar el PEP: `/ak` es de solo lectura y el binario es de root.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn the_agent_cannot_disable_the_pep(pool: PgPool) {
+    let run = pep_run(
+        &pool,
+        "dev",
+        "Bash",
+        serde_json::json!({ "command": "echo x > /ak/pep.json; echo x > /ak/settings.json; cp /bin/true /usr/local/bin/ak-pep; echo fin" }),
+        false,
+    )
+    .await;
+    assert_eq!(run.decided[0]["decision"], "allow", "{:?}", run.decided);
+    assert!(run.trace.contains("Read-only file system"), "{}", run.trace);
+    assert!(run.trace.contains("Permission denied"), "{}", run.trace);
+}
+
+/// Falla cerrado dentro de la imagen: configuración ausente, políticas que no cargan o un stdin
+/// que no se cierra terminan en 2 (bloqueo), nunca en 0.
+#[test]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+fn the_pep_fails_closed_inside_the_image() {
+    use std::io::Write;
+    // Configuración válida apuntando a un directorio de políticas que no existe.
+    let config = r#"{"role":"dev","env":"dev","tenant":"internal","policies_dir":"/no/existe","cwd":"/workspace","log_file":"/tmp/pep.jsonl"}"#;
+    let hook = |config_path: &str, stdin: Option<&[u8]>| {
+        let script = format!(
+            "printf '%s' '{config}' > /tmp/pep.json && {}",
+            ak_supervisor::pep::hook_command(config_path)
+        );
+        let mut child = Command::new("docker")
+            .args([
+                "run",
+                "--rm",
+                "-i",
+                "--network",
+                "none",
+                "--entrypoint",
+                "/bin/sh",
+            ])
+            .arg(image())
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        let start = Instant::now();
+        if let Some(bytes) = stdin {
+            pipe.write_all(bytes).unwrap();
+            drop(pipe);
+        }
+        // Sin `drop(pipe)` el stdin queda abierto: el hook no puede quedarse esperando.
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            start.elapsed(),
+        )
+    };
+    let event = br#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#;
+    let (code, err, _) = hook("/no/existe.json", Some(event));
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("configuración ilegible"), "{err}");
+    let (code, err, _) = hook("/tmp/pep.json", Some(event));
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("no se pudo evaluar la política"), "{err}");
+    let (code, err, took) = hook("/tmp/pep.json", None);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("no llegó a tiempo"), "{err}");
+    assert!(took < Duration::from_secs(20), "{took:?}");
 }

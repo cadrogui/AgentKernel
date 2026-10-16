@@ -1049,6 +1049,19 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: zsh no hace word splitting de variables sin comillas (a diferencia de bash).
 - Regla: los pasos de validación van en un script del scratchpad corrido con `bash <script>`, no en una línea de zsh con el comando en una variable.
 - Trigger: guardar un prefijo de comando en una variable en la shell de la herramienta Bash (zsh).
+
+### L-320 · Un hook de la CLI que no sale con 2 deja pasar la herramienta · 2026-10-15 · estado: ACTIVA
+- Síntoma: al diseñar el PEP (E6-S5), un pánico de Rust (101), un binario ausente (127) o una señal en el hook habrían dejado correr la tool: la CLI trata todo código distinto de 2 como error no bloqueante (ADR-0029 D4).
+- Causa raíz: el contrato de hooks de la CLI falla abierto por defecto; "fallar cerrado" dentro del binario no alcanza si el binario no llega a correr.
+- Regla: todo hook de seguridad se declara como `<binario> ... || exit 2`, el binario instala un hook de pánico que hace `exit(2)`, tiene un plazo interno muy por debajo del `timeout` del hook y solo devuelve 0 con una decisión explícita. El falso de los tests emula la semántica de códigos de la CLI (otros códigos no bloquean) para que el envoltorio quede probado.
+- Trigger: un hook nuevo en los settings de la corrida, o un cambio en `ak_supervisor::pep`.
+- Aplicaciones: 1
+
+### L-321 · El puerto del Postgres paralelo puede estar tomado por otro agente · 2026-10-15 · estado: ACTIVA
+- Síntoma: `just db-up` falló con "port is already allocated" en el puerto elegido para el Postgres propio.
+- Causa raíz: se eligió el puerto sin mirar los que ya publican los contenedores de otros agentes.
+- Regla: antes de `db-up`, listar los puertos publicados (`docker ps --format '{{.Ports}}'`) y elegir uno libre; el script de entorno del agente lo fija en un solo lugar.
+- Trigger: levantar un Postgres propio en un worktree paralelo.
 - Aplicaciones: 1
 
 ### L-310 · Una columna nueva de `issues` que escribe la app necesita su GRANT por columna · 2026-10-15 · estado: ACTIVA
@@ -1091,4 +1104,24 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: la misma de L-340 con otra función. E7-S5 (20261015150100) y E6-S4 (20261016110000) hicieron `CREATE OR REPLACE FUNCTION append_event` partiendo de 20261007213000; la de timestamp mayor reemplazó entera a la otra. Git no ve conflicto y cada rama sola pasa.
 - Regla: los prefijos reservados viven en una sola lista, la última migración que redefine `append_event`, y en el test `app_cannot_append_reserved_kinds_or_dedupe_keys` (`crates/rules/tests/reconcile.rs`), que prueba kind y dedupe de cada prefijo. Quien reserve un prefijo nuevo agrega su caso ahí; al integrar main, `grep -n "FUNCTION append_event" migrations/*.sql` y, si otra rama la redefinió, migración nueva que combine (20261016150000).
 - Trigger: una migración con `CREATE OR REPLACE FUNCTION append_event` (o cualquier función ya redefinida por otra rama); reservar un kind nuevo.
+
+### L-400 · `sandbox-verify` usaba tags fijos y dos agentes se pisaban las imágenes · 2026-10-16 · estado: ACTIVA
+- Síntoma: al preparar E6-S5, `scripts/sandbox-verify.sh` construía y borraba siempre `ak-sandbox:verify-a/b`; con otro agente verificando a la vez, uno compara (o borra) la imagen del otro.
+- Causa raíz: E3-S6 separó las imágenes de test por worktree (`AK_SANDBOX_TEST_IMAGE`, `AK_SANDBOX_BASE_IMAGE`), pero no las de verificación.
+- Regla: toda imagen que construye una receta lleva un nombre configurable por variable; un agente en paralelo exporta `AK_SANDBOX_VERIFY_PREFIX` (y la base y la de test) propios.
+- Trigger: una receta o script que hace `docker build -t <tag fijo>` o `docker rmi` de un tag fijo.
 - Aplicaciones: 1
+
+### L-401 · Commiteé un merge con marcadores de conflicto en CLAUDE.md · 2026-10-16 · estado: ACTIVA
+- Síntoma: el merge de main en E6-S5 (2901f9f) dejó `<<<<<<<`/`>>>>>>>` en `CLAUDE.md`; lo vi recién al reabrir el archivo y lo corregí en el commit siguiente.
+- Causa raíz: miré la lista de conflictos con `| tail -20`, que cortó la primera línea (`CONFLICT ... CLAUDE.md`), y después hice `git add -A`. Compilar no lo detecta: es un `.md`.
+- Regla: tras un merge con conflictos, la lista sale de `git diff --name-only --diff-filter=U` (completa), y antes de commitear `git grep -l -E '^(<<<<<<<|>>>>>>>) '` tiene que salir vacío.
+- Trigger: `git merge` que informa conflictos; cualquier `git add -A` en medio de un merge.
+- Aplicaciones: 1
+
+### L-410 · Un montaje escribible por el agente es entrada hostil para el host: el worker colgaba con un FIFO · 2026-10-16 · estado: ACTIVA
+- Síntoma: en QA de E6-S5, `mkfifo /ak-pep/decisions.jsonl` dentro del contenedor (uid `agent`, directorio 0777) deja un FIFO real en `spool/pep/` del host (probado con Docker Desktop); `pep_records` hacía `File::open` sin mirar el tipo y el `open` de un FIFO sin escritor bloquea para siempre al worker. Un symlink le hacía leer un archivo cualquiera del host.
+- Causa raíz: se trató el log del PEP como "registro, no control" y se pensó solo en contenido forjado, no en el tipo de archivo. Es el primer directorio del spool que el agente escribe y el worker lee.
+- Regla: todo archivo que el worker lea de un montaje escribible por el agente pasa por `symlink_metadata` + `is_file()` antes del `open` (o `O_NOFOLLOW|O_NONBLOCK` si el contenedor puede seguir vivo), con lectura acotada, y lleva un test con symlink y FIFO (`ak_worker::pep_log_tests`).
+- Trigger: un `Mount { read_only: false }` nuevo, o código del host que abre algo bajo el spool o el workspace después de la corrida.
+- Aplicaciones: 1 (QA de E6-S5)

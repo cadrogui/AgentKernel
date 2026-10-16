@@ -2,6 +2,7 @@
 # Construye la imagen del sandbox (E0-S6) con las versiones de infra/versions.toml.
 # Uso: scripts/sandbox-build.sh <tag> [flags extra de docker build]
 # La arquitectura es la del daemon; AK_SANDBOX_ARCH=amd64|arm64 la fuerza.
+# Contexto: la raíz del repo filtrada por infra/sandbox/Dockerfile.dockerignore (E6-S5).
 set -euo pipefail
 
 tag="${1:?uso: $0 <tag> [flags de docker build]}"
@@ -18,4 +19,4 @@ docker build \
   --file "$root/infra/sandbox/Dockerfile" \
   --tag "$tag" \
   "$@" \
-  "$root/infra/sandbox"
+  "$root"

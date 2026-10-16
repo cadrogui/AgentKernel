@@ -20,6 +20,10 @@ terraform = "1.5.7"
 # digest fija también los paquetes del sistema (git).
 [sandbox]
 base-image = "debian:trixie-slim@sha256:a99cfc517144bc59b1978475ec53b46ecabec7e43635402ee5b77cc54cd1b20a"
+# BORRADOR E6-S5 (ADR-0045), pendiente de revisión humana: imagen con la que la etapa `pep`
+# compila `ak-pep` (Cedar, crates.io con Cargo.lock --locked). Índice multi-arch fijado por
+# digest; la versión de Rust es la del workspace (rust-version = 1.92).
+rust-builder-image = "rust:1.92-slim-trixie@sha256:bf3368a992915f128293ac76917ab6e561e4dda883273c8f5c9f6f8ea37a378e"
 
 # sha256 de los artefactos que descarga el build, por plataforma. Fuentes:
 # manifest.json de Claude Code, checksums.txt de RTK y gh, SHA256SUMS de Terraform.

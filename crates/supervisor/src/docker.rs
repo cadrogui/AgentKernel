@@ -376,12 +376,18 @@ impl DockerLauncher {
         })
     }
 
-    /// La imagen trae el ejecutable de hooks (E3-S6): sin él, la CLI trataría el error del
-    /// hook de `Read` como no bloqueante y la guarda quedaría abierta.
+    /// La imagen trae los ejecutables de hooks: `ak-sandbox-hook` (E3-S6) y `ak-pep` (E6-S5).
+    /// Sin ellos, la CLI trataría el error del hook como no bloqueante: la guarda de `Read`
+    /// quedaría abierta y el PEP bloquearía toda herramienta (`|| exit 2`) sin decir por qué.
     pub fn check_hook(&self) -> Result<(), DockerError> {
+        self.probe(crate::read_guard::HOOK_BIN, "ak-sandbox-hook ")?;
+        self.probe(crate::pep::PEP_BIN, "ak-pep ")
+    }
+
+    fn probe(&self, program: &str, expected: &str) -> Result<(), DockerError> {
         let env = SandboxEnv::new();
         let invocation = Invocation {
-            program: Path::new(crate::read_guard::HOOK_BIN),
+            program: Path::new(program),
             args: vec!["version".into()],
             env: &env,
             cwd: None,
@@ -392,9 +398,8 @@ impl DockerLauncher {
         let failed = |stderr: String| DockerError::Failed {
             command: "run (sonda del hook)".to_owned(),
             stderr: format!(
-                "la imagen {} no trae {} ({stderr}); reconstruila con `just sandbox-build`",
+                "la imagen {} no trae {program} ({stderr}); reconstruila con `just sandbox-build`",
                 self.settings.image,
-                crate::read_guard::HOOK_BIN
             ),
         };
         let out = self
@@ -404,7 +409,7 @@ impl DockerLauncher {
             .output()
             .map_err(|e| failed(e.to_string()))?;
         let stdout = String::from_utf8_lossy(&out.stdout);
-        if out.status.success() && stdout.starts_with("ak-sandbox-hook ") {
+        if out.status.success() && stdout.starts_with(expected) {
             return Ok(());
         }
         Err(failed(
