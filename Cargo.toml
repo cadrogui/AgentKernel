@@ -13,6 +13,7 @@ ak-channels-slack = { path = "crates/channels-slack" }
 ak-cli = { path = "crates/cli" }
 ak-context = { path = "crates/context" }
 ak-domain = { path = "crates/domain" }
+ak-broker = { path = "crates/broker" }
 ak-hooks = { path = "crates/hooks" }
 ak-ingress = { path = "crates/ingress" }
 ak-drivers = { path = "crates/drivers" }

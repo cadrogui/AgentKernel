@@ -1,11 +1,14 @@
-//! Catálogo de credenciales (`policies/credentials.toml`, revisado por humano). El agente pide
-//! por nombre; tipo, proveedor, clase de riesgo, TTL y scope salen de acá, nunca del pedido.
+//! Catálogo de credenciales. La fuente revisada por humano es `policies/credentials.toml`; la
+//! copia que manda es `credential_catalog` en la base, que solo escribe el rol administrativo
+//! (`akctl credentials sync`, QA D1). El broker lee cada entrada de la base al emitir. El agente
+//! pide por nombre; tipo, proveedor, clase de riesgo, TTL y scope nunca salen del pedido.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use ak_domain::RiskClass;
 use ak_policy::RiskReason;
+use ak_store::credentials::CatalogEntry;
 use serde::Deserialize;
 
 use crate::BrokerError;
@@ -28,10 +31,83 @@ pub struct CredentialSpec {
     pub scope: serde_json::Value,
 }
 
+pub(crate) fn risk_level(risk: RiskClass) -> i16 {
+    match risk {
+        RiskClass::R0 => 0,
+        RiskClass::R1 => 1,
+        RiskClass::R2 => 2,
+        RiskClass::R3 => 3,
+    }
+}
+
+fn risk_class(level: i16) -> Option<RiskClass> {
+    match level {
+        0 => Some(RiskClass::R0),
+        1 => Some(RiskClass::R1),
+        2 => Some(RiskClass::R2),
+        3 => Some(RiskClass::R3),
+        _ => None,
+    }
+}
+
 impl CredentialSpec {
     /// Nombre de la herramienta que evalúa el PDP (`resource.tool`).
     pub fn tool(&self) -> String {
         format!("credential:{}", self.name)
+    }
+
+    /// Valida una entrada (del archivo o de la base) con las mismas reglas que la tabla.
+    pub fn validate(e: CatalogEntry) -> Result<Self, BrokerError> {
+        let invalid = |msg: String| BrokerError::Catalog(msg);
+        if !is_slug(&e.name, 63, &['-']) || e.name.starts_with(['-', '_']) {
+            return Err(invalid(format!("nombre inválido {:?}", e.name)));
+        }
+        if !is_slug(&e.kind, 64, &[]) || !is_slug(&e.provider, 64, &[]) {
+            return Err(invalid(format!("{}: kind o provider inválidos", e.name)));
+        }
+        let risk = risk_class(e.risk)
+            .ok_or_else(|| invalid(format!("{}: riesgo fuera de R0..R3", e.name)))?;
+        let reason = RiskReason::parse(&e.reason)
+            .ok_or_else(|| invalid(format!("{}: motivo {:?} desconocido", e.name, e.reason)))?;
+        let ttl_secs = u32::try_from(e.ttl_secs)
+            .ok()
+            .filter(|t| (60..=MAX_TTL_SECS).contains(t))
+            .ok_or_else(|| invalid(format!("{}: ttl_secs fuera de 60..=3600", e.name)))?;
+        let env_ok = e.env_var.len() <= 128
+            && e.env_var.starts_with(|c: char| c.is_ascii_uppercase())
+            && e.env_var
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+        if !env_ok {
+            return Err(invalid(format!("{}: env_var inválida", e.name)));
+        }
+        if !e.scope.is_object() {
+            return Err(invalid(format!("{}: scope debe ser una tabla", e.name)));
+        }
+        Ok(Self {
+            name: e.name,
+            kind: e.kind,
+            provider: e.provider,
+            risk,
+            reason,
+            ttl_secs,
+            env_var: e.env_var,
+            scope: e.scope,
+        })
+    }
+
+    /// Fila para `credential_catalog` (`akctl credentials sync`).
+    pub fn to_entry(&self) -> CatalogEntry {
+        CatalogEntry {
+            name: self.name.clone(),
+            kind: self.kind.clone(),
+            provider: self.provider.clone(),
+            risk: risk_level(self.risk),
+            reason: self.reason.as_str().to_owned(),
+            ttl_secs: i32::try_from(self.ttl_secs).unwrap_or(i32::MAX),
+            env_var: self.env_var.clone(),
+            scope: self.scope.clone(),
+        }
     }
 }
 
@@ -76,47 +152,30 @@ impl Catalog {
     }
 
     pub fn parse(text: &str) -> Result<Self, BrokerError> {
-        let invalid = |msg: String| BrokerError::Catalog(msg);
-        let file: File =
-            toml::from_str(text).map_err(|e| invalid(e.to_string().replace('\n', " ")))?;
+        let file: File = toml::from_str(text)
+            .map_err(|e| BrokerError::Catalog(e.to_string().replace('\n', " ")))?;
         let mut specs = BTreeMap::new();
         for e in file.credential {
-            if !is_slug(&e.name, 63, &['-']) || e.name.starts_with(['-', '_']) {
-                return Err(invalid(format!("nombre inválido {:?}", e.name)));
-            }
-            if !is_slug(&e.kind, 64, &[]) || !is_slug(&e.provider, 64, &[]) {
-                return Err(invalid(format!("{}: kind o provider inválidos", e.name)));
-            }
-            let reason = RiskReason::parse(&e.reason)
-                .ok_or_else(|| invalid(format!("{}: motivo {:?} desconocido", e.name, e.reason)))?;
-            if e.ttl_secs < 60 || e.ttl_secs > MAX_TTL_SECS {
-                return Err(invalid(format!("{}: ttl_secs fuera de 60..=3600", e.name)));
-            }
-            let env_ok = e.env_var.starts_with(|c: char| c.is_ascii_uppercase())
-                && e.env_var
-                    .chars()
-                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-            if !env_ok {
-                return Err(invalid(format!("{}: env_var inválida", e.name)));
-            }
-            if !e.scope.is_object() {
-                return Err(invalid(format!("{}: scope debe ser una tabla", e.name)));
-            }
-            let spec = CredentialSpec {
-                name: e.name.clone(),
+            let spec = CredentialSpec::validate(CatalogEntry {
+                name: e.name,
                 kind: e.kind,
                 provider: e.provider,
-                risk: e.risk,
-                reason,
-                ttl_secs: e.ttl_secs,
+                risk: risk_level(e.risk),
+                reason: e.reason,
+                ttl_secs: i32::try_from(e.ttl_secs).unwrap_or(i32::MAX),
                 env_var: e.env_var,
                 scope: e.scope,
-            };
-            if specs.insert(e.name.clone(), spec).is_some() {
-                return Err(invalid(format!("{}: nombre repetido", e.name)));
+            })?;
+            let name = spec.name.clone();
+            if specs.insert(name.clone(), spec).is_some() {
+                return Err(BrokerError::Catalog(format!("{name}: nombre repetido")));
             }
         }
         Ok(Self { specs })
+    }
+
+    pub fn specs(&self) -> impl Iterator<Item = &CredentialSpec> {
+        self.specs.values()
     }
 
     pub fn get(&self, name: &str) -> Option<&CredentialSpec> {

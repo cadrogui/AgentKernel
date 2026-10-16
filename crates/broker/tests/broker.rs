@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! E6-S4: broker de credenciales contra Postgres, con el catálogo y las políticas reales del
-//! repo y un proveedor falso (sin servicios externos).
+//! repo y un proveedor falso (sin servicios externos). El catálogo lo carga en la base el rol
+//! administrativo, como `akctl credentials sync`; la app solo lo lee.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,7 @@ use ak_broker::{
 use ak_domain::RunId;
 use ak_policy::PolicyEngine;
 use ak_store::PgPool;
+use ak_store::credentials;
 use uuid::Uuid;
 
 fn policies_dir() -> PathBuf {
@@ -76,6 +78,7 @@ impl CredentialProvider for Fake {
 struct Env {
     owner: PgPool,
     app: PgPool,
+    admin: PgPool,
     engine: Arc<PolicyEngine>,
 }
 
@@ -91,17 +94,33 @@ async fn setup(pool: PgPool) -> Env {
     ak_store::policies::record_version(&mut conn, "unknown", engine.digest(), &engine.policy_ids())
         .await
         .unwrap();
+    let admin = ak_store::connect_with(
+        ak_store::admin_options_for(&pool.connect_options()).unwrap(),
+        1,
+    )
+    .await
+    .unwrap();
+    let catalog = Catalog::load_dir(&policies_dir()).unwrap();
+    let mut conn = admin.acquire().await.unwrap();
+    for spec in catalog.specs() {
+        assert!(
+            credentials::catalog_set(&mut conn, &spec.to_entry(), "ana")
+                .await
+                .unwrap()
+        );
+    }
+    drop(conn);
     Env {
         owner: pool,
         app,
+        admin,
         engine,
     }
 }
 
 impl Env {
     fn broker(&self, env: &str, provider: Arc<dyn CredentialProvider>) -> Broker {
-        let catalog = Catalog::load_dir(&policies_dir()).unwrap();
-        Broker::new(self.app.clone(), self.engine.clone(), catalog, env).with_provider(provider)
+        Broker::new(self.app.clone(), self.engine.clone(), env).with_provider(provider)
     }
 
     async fn run(&self, role: &str, started_ago_secs: i64) -> RunId {
@@ -453,34 +472,31 @@ async fn app_cannot_issue_outside_the_flow(pool: PgPool) {
         );
     }
 
-    // Por la función: digest no cargado, R3 sin aprobación válida → 42501.
-    let issue = |digest: &str, risk: i16, approval: Option<Uuid>| {
-        sqlx::query(
-            "SELECT * FROM issue_credential($1, 'x', 'k', 'static', '{}', $2, $3, '{p}', 600, 3600, $4)",
-        )
-        .bind(run.as_uuid())
-        .bind(risk)
-        .bind(digest.to_owned())
-        .bind(approval)
+    // Por la función: digest no cargado, nombre fuera del catálogo y R3 (riesgo del catálogo)
+    // sin aprobación válida → 42501.
+    let issue = |name: &str, digest: &str, approval: Option<Uuid>| {
+        sqlx::query("SELECT * FROM issue_credential($1, $2, $3, '{p}', 3600, $4)")
+            .bind(run.as_uuid())
+            .bind(name.to_owned())
+            .bind(digest.to_owned())
+            .bind(approval)
     };
-    for (d, risk, approval) in [
-        ("b".repeat(64), 1, None),
-        (digest.clone(), 3, None),
-        (digest.clone(), 3, Some(Uuid::new_v4())),
+    for (name, d, approval) in [
+        ("github-dev", "b".repeat(64), None),
+        ("github-prod-admin", digest.clone(), None),
+        ("vault-admin", digest.clone(), None),
+        ("vault-admin", digest.clone(), Some(Uuid::new_v4())),
     ] {
-        let err = issue(&d, risk, approval)
+        let err = issue(name, &d, approval)
             .execute(&env.app)
             .await
             .unwrap_err();
-        assert!(
-            matches!(sqlstate(&err).as_deref(), Some("42501" | "23514")),
-            "{risk}: {err}"
-        );
+        assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{name}: {err}");
     }
-    // TTL desmesurado: la base lo acota a 60 minutos.
+    // Vida de la corrida desmesurada: la base acota al TTL del catálogo (github-dev: 3600 s).
     let ok: bool = sqlx::query_scalar(
         "SELECT out_expires_at <= now() + interval '60 minutes'
-         FROM issue_credential($1, 'x', 'k', 'static', '{}', 1::smallint, $2, '{p}', 2000000000, 2000000000, NULL)",
+         FROM issue_credential($1, 'github-dev', $2, '{p}', 2000000000, NULL)",
     )
     .bind(run.as_uuid())
     .bind(&digest)
@@ -511,4 +527,126 @@ async fn app_cannot_issue_outside_the_flow(pool: PgPool) {
             "{statement}: {err}"
         );
     }
+}
+
+/// QA D1: el que pide no declara riesgo ni scope. La app no escribe el catálogo; la firma vieja
+/// (con kind, scope, riesgo y TTL del llamador) no existe; lo registrado es lo del catálogo.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn catalog_is_human_only_and_decides_risk_and_scope(pool: PgPool) {
+    let env = setup(pool).await;
+    let run = env.run("dev", 0).await;
+    let digest = env.engine.digest().to_owned();
+
+    for statement in [
+        "INSERT INTO credential_catalog (name, kind, provider, risk, reason, ttl_secs, env_var,
+            scope, updated_by)
+         VALUES ('vault-admin2', 'vault_token', 'static', 0, 'read_only', 900, 'VAULT_TOKEN',
+            '{}', 'agente')",
+        "UPDATE credential_catalog SET risk = 0 WHERE name = 'vault-admin'",
+        "UPDATE credential_catalog SET scope = '{\"repositories\": [\"*\"]}'
+         WHERE name = 'github-dev'",
+        "DELETE FROM credential_catalog WHERE name = 'vault-admin'",
+        "TRUNCATE credential_catalog",
+        "SELECT set_credential_spec('vault-admin', 'vault_token', 'static', 0::smallint,
+            'read_only', 900, 'VAULT_TOKEN', '{}', 'agente')",
+        "SELECT remove_credential_spec('vault-admin', 'agente')",
+        "SELECT append_event(gen_random_uuid(), gen_random_uuid(), 'internal',
+            'credential.catalog_set', 'x', gen_random_uuid(), now(), '{}', '{}', 'r')",
+    ] {
+        let err = sqlx::query(statement).execute(&env.app).await.unwrap_err();
+        assert_eq!(
+            sqlstate(&err).as_deref(),
+            Some("42501"),
+            "{statement}: {err}"
+        );
+    }
+    // El servidor y el worker no arrancan con una URL de app que pueda escribir el catálogo.
+    ak_store::verify_app_privileges(&env.app).await.unwrap();
+    ak_store::verify_admin_privileges(&env.admin).await.unwrap();
+
+    // La firma anterior, con riesgo y scope del llamador, ya no existe.
+    let err = sqlx::query(
+        "SELECT * FROM issue_credential($1, 'github-dev', 'github_installation_token', 'static',
+            '{\"repositories\": [\"*\"]}', 0::smallint, $2, '{p}', 600, 3600, NULL)",
+    )
+    .bind(run.as_uuid())
+    .bind(&digest)
+    .execute(&env.app)
+    .await
+    .unwrap_err();
+    assert_eq!(sqlstate(&err).as_deref(), Some("42883"), "{err}");
+
+    // Lo registrado (y lo que recibe el proveedor) es lo del catálogo.
+    let fake = Arc::new(Fake::default());
+    let cred = env
+        .broker("dev", fake.clone())
+        .issue(&request(run, "github-dev", 3600))
+        .await
+        .unwrap();
+    let (risk, scope): (i16, serde_json::Value) =
+        sqlx::query_as("SELECT risk, scope FROM credentials_issued WHERE id = $1")
+            .bind(cred.id())
+            .fetch_one(&env.owner)
+            .await
+            .unwrap();
+    let mut conn = env.app.acquire().await.unwrap();
+    let entry = credentials::catalog_get(&mut conn, "github-dev")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((risk, &scope), (entry.risk, &entry.scope));
+    assert_eq!(fake.minted.lock().unwrap()[0].0.scope(), &entry.scope);
+    assert_eq!(fake.github_write(cred.secret().expose(), "acme/otro"), 403);
+
+    // Un cambio humano del catálogo rige en la próxima emisión, sin reiniciar el broker, y deja
+    // su evento.
+    let mut admin = env.admin.acquire().await.unwrap();
+    let mut stricter = entry.clone();
+    stricter.risk = 3;
+    stricter.reason = "secrets".to_owned();
+    assert!(
+        credentials::catalog_set(&mut admin, &stricter, "ana")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !credentials::catalog_set(&mut admin, &stricter, "ana")
+            .await
+            .unwrap(),
+        "sin cambios no hay evento"
+    );
+    let err =
+        sqlx::query("SELECT * FROM issue_credential($1, 'github-dev', $2, '{p}', 3600, NULL)")
+            .bind(run.as_uuid())
+            .bind(&digest)
+            .execute(&env.app)
+            .await
+            .unwrap_err();
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
+    assert_eq!(
+        denied(
+            env.broker("dev", fake.clone())
+                .issue(&request(run, "github-dev", 3600))
+                .await
+        ),
+        "approval_required"
+    );
+    assert!(
+        credentials::catalog_remove(&mut admin, "github-dev", "ana")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        denied(
+            env.broker("dev", fake)
+                .issue(&request(run, "github-dev", 3600))
+                .await
+        ),
+        "unknown_credential"
+    );
+    let set = env.events("credential.catalog_set").await;
+    assert_eq!(set.len(), 4, "tres altas del setup y un cambio");
+    assert_eq!(set[3]["previous_risk"], 1);
+    assert_eq!(set[3]["risk"], 3);
+    assert_eq!(env.events("credential.catalog_removed").await.len(), 1);
 }

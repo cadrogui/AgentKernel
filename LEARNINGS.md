@@ -875,6 +875,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: L-077 trata de funciones que otorgan poder por sí mismas. Acá el poder es el secreto, y lo produce el proveedor en Rust, que solo acepta un `Grant` construido después del PDP y del registro.
 - Regla: cuando una función de la base solo registra la emisión de una capacidad que otorga otro componente, se le puede conceder a la app si la guarda de la tabla acota lo peor que la app puede registrar (corrida activa, vencimiento, R3 con aprobación). Hay que documentar en el ADR qué puede hacer un proceso comprometido con ella.
 - Trigger: `GRANT EXECUTE ... TO agentkernel_app` sobre una función que registra credenciales, tokens o aprobaciones.
+- Corrección (L-350): la guarda solo acota si los datos que evalúa no vienen del llamador.
 - Aplicaciones: 1
 
 ### L-280 · Con el reloj manual, `jobs.created_at` sigue siendo la hora real de la base · 2026-10-15 · estado: ACTIVA
@@ -929,4 +930,18 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: las dos historias hicieron `CREATE OR REPLACE FUNCTION job_dispatchable` partiendo de la versión de E5. Las migraciones se aplican por timestamp, así que en cada base nueva la de E2-S6 (20261015120000) reemplazó entera a la de E4-S6 (20261015110000). Git no ve conflicto: son archivos distintos; y cada rama, probada sola, pasa.
 - Regla: una función SQL redefinida con `CREATE OR REPLACE` es un único punto de contención. Antes de mergear, buscar (`grep -n "FUNCTION <nombre>" migrations/*.sql`) si otra rama ya mergeada la redefinió después del ancestro común; si es así, migración nueva que combine todas las condiciones. `job_dispatchable` tiene un test estructural (`job_dispatchable_keeps_every_condition`, `pg_get_functiondef`) que lista sus condiciones: quien agregue una, la agrega ahí.
 - Trigger: una migración con `CREATE OR REPLACE FUNCTION` sobre una función que ya existe; mergear dos ramas que tocan el checkout o el despacho.
+- Aplicaciones: 1
+
+### L-350 · Una función SECURITY DEFINER concedida a la app recibía del llamador el riesgo y el alcance que debía acotar · 2026-10-16 · estado: ACTIVA
+- Síntoma: QA D1 de E6-S4. `issue_credential` aceptaba `kind`, `provider`, `scope`, `risk` y `ttl` como parámetros; la guarda de la tabla solo miraba `risk = 3`, así que un proceso con la URL de la app podía registrar una credencial R3 como R0 y con cualquier scope.
+- Causa raíz: apliqué L-301 ("la guarda acota lo peor que la app puede registrar") sin preguntar de dónde salían los datos que la guarda evaluaba: el catálogo vivía en un archivo que solo leía el proceso Rust, no la base. Una guarda que confía en un dato del llamador no acota nada.
+- Regla: todo atributo que decide una guarda de seguridad en la base (riesgo, alcance, TTL, aprobador) sale de una tabla escrita por un rol humano (`agentkernel_admin`/`agentkernel_operator`), nunca de un parámetro de la función concedida a la app. La función recibe solo identificadores (corrida, nombre). Test negativo: la firma vieja da 42883 y la app recibe 42501 al escribir esa tabla.
+- Trigger: `GRANT EXECUTE ... TO agentkernel_app` sobre una función con un parámetro `p_risk`, `p_scope`, `p_ttl` o similar.
+- Aplicaciones: 1
+
+### L-351 · El commit del merge falló en segundo plano y seguí trabajando sobre un merge sin cerrar · 2026-10-16 · estado: ACTIVA
+- Síntoma: el `git commit --no-edit` del merge pasó a segundo plano por el pre-commit (clippy); su salida filtrada mostró "ok 29 files changed" del `git add` y lo di por hecho. `MERGE_HEAD` seguía ahí y los cambios nuevos quedaron mezclados con el índice del merge; al cerrar, el pre-commit rechazó el formato de esos cambios.
+- Causa raíz: no verifiqué el resultado con `git log -1` después de un comando de git que tardó; la salida en segundo plano estaba truncada.
+- Regla: después de todo commit (sobre todo de merge) confirmar con `git -C <ruta> log --oneline -1` y que no exista `MERGE_HEAD` antes de editar más. Para no mezclar trabajo con un merge abierto: `git stash`, `git merge main`, `git stash pop`.
+- Trigger: un `git commit` o `git merge` que pasa a segundo plano o cuya salida no muestra el hash nuevo.
 - Aplicaciones: 1

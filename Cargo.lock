@@ -71,6 +71,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -103,6 +104,7 @@ name = "ak-cli"
 version = "0.0.0"
 dependencies = [
  "ak-api",
+ "ak-broker",
  "ak-domain",
  "ak-hooks",
  "ak-ledger",

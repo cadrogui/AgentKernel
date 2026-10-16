@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 //! Broker de credenciales (E6-S4, ADR-0008, ADR-0043). Plano de control: sin LLM.
 //!
-//! Flujo de [`Broker::issue`]: la corrida (rol y tenant) sale de la base; el catálogo revisado
-//! da tipo, proveedor, riesgo, TTL y scope; el PDP (Cedar) decide con
-//! `resource.tool = "credential:<nombre>"`; la base registra la emisión (`issue_credential`,
-//! que exige corrida activa, política cargada y, para R3, aprobación vigente) y recién entonces
-//! el proveedor produce el secreto, que solo viaja en [`Secret`]. Cualquier rechazo deja
+//! Flujo de [`Broker::issue`]: la corrida (rol y tenant) sale de la base; el catálogo
+//! (`credential_catalog`, escrito solo por el rol administrativo) da tipo, proveedor, riesgo,
+//! TTL y scope; el PDP (Cedar) decide con `resource.tool = "credential:<nombre>"`; la base
+//! registra la emisión (`issue_credential`, que vuelve a tomar riesgo, scope y TTL del catálogo
+//! y exige corrida activa, política cargada y, para R3, aprobación vigente) y recién entonces el
+//! proveedor produce el secreto con lo registrado, que solo viaja en [`Secret`]. Cualquier rechazo deja
 //! `broker.denied`. Al terminar la corrida la base revoca los registros (trigger) y
 //! [`Broker::revoke_run`] revoca en el proveedor.
 //!
@@ -27,6 +28,7 @@ pub use ak_telemetry::Secret;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+use catalog::risk_level;
 pub use catalog::{CATALOG_FILE, Catalog, CredentialSpec, MAX_TTL_SECS};
 pub use provider::{
     CredentialProvider, Grant, ProviderError, ProviderFuture, STATIC_ENV_PREFIX, StaticProvider,
@@ -94,7 +96,6 @@ impl IssuedCredential {
 pub struct Broker {
     pool: PgPool,
     engine: Arc<PolicyEngine>,
-    catalog: Catalog,
     providers: BTreeMap<String, Arc<dyn CredentialProvider>>,
     env: String,
 }
@@ -107,22 +108,13 @@ fn is_privilege_error(err: &StoreError) -> bool {
             == Some(SQLSTATE_INSUFFICIENT_PRIVILEGE))
 }
 
-fn risk_level(risk: RiskClass) -> i16 {
-    match risk {
-        RiskClass::R0 => 0,
-        RiskClass::R1 => 1,
-        RiskClass::R2 => 2,
-        RiskClass::R3 => 3,
-    }
-}
-
 impl Broker {
     /// `env` es el de la plataforma (`AK_ENV`), no el del pedido.
-    pub fn new(pool: PgPool, engine: Arc<PolicyEngine>, catalog: Catalog, env: &str) -> Self {
+    /// El catálogo no se pasa: se lee de la base en cada emisión.
+    pub fn new(pool: PgPool, engine: Arc<PolicyEngine>, env: &str) -> Self {
         Self {
             pool,
             engine,
-            catalog,
             providers: BTreeMap::new(),
             env: ak_policy::canonical_env(env).to_owned(),
         }
@@ -131,10 +123,6 @@ impl Broker {
     pub fn with_provider(mut self, provider: Arc<dyn CredentialProvider>) -> Self {
         self.providers.insert(provider.id().to_owned(), provider);
         self
-    }
-
-    pub fn catalog(&self) -> &Catalog {
-        &self.catalog
     }
 
     async fn deny(
@@ -165,6 +153,7 @@ impl Broker {
                 reason: "unknown_run".to_owned(),
             });
         };
+        let entry = credentials::catalog_get(&mut conn, req.name).await?;
         drop(conn);
         let empty = serde_json::json!({});
         if !run.active {
@@ -172,10 +161,19 @@ impl Broker {
                 .deny(req.run_id, req.name, "run_not_active", empty)
                 .await);
         }
-        let Some(spec) = self.catalog.get(req.name) else {
+        let Some(entry) = entry else {
             return Err(self
                 .deny(req.run_id, req.name, "unknown_credential", empty)
                 .await);
+        };
+        let spec = match CredentialSpec::validate(entry) {
+            Ok(spec) => spec,
+            Err(err) => {
+                tracing::error!(credential = %req.name, error = %err, "catálogo inválido en la base");
+                return Err(self
+                    .deny(req.run_id, req.name, "catalog_invalid", empty)
+                    .await);
+            }
         };
         let Some(provider) = self.providers.get(&spec.provider) else {
             return Err(self
@@ -216,20 +214,14 @@ impl Broker {
         }
 
         let run_max_secs = i32::try_from(req.run_max.as_secs()).unwrap_or(i32::MAX);
-        let ttl_secs = i32::try_from(spec.ttl_secs).unwrap_or(i32::MAX);
         let mut conn = self.pool.acquire().await.map_err(StoreError::from)?;
         let issued = credentials::issue(
             &mut conn,
             &NewCredential {
                 run_id: req.run_id,
                 name: &spec.name,
-                kind: &spec.kind,
-                provider: &spec.provider,
-                scope: &spec.scope,
-                risk: risk_level(spec.risk),
                 policy_digest: self.engine.digest(),
                 policies: &decision.policies,
-                ttl_secs,
                 run_max_secs,
                 approval_id: req.approval_id,
             },
@@ -249,20 +241,31 @@ impl Broker {
             Err(err) => return Err(err.into()),
         };
 
+        // El catálogo pudo cambiar entre la decisión del PDP y el registro: si el riesgo o el
+        // proveedor ya no son los evaluados, se revoca y se niega (la próxima vez decide de nuevo).
+        if issued.risk != risk_level(spec.risk) || issued.provider != spec.provider {
+            let mut conn = self.pool.acquire().await.map_err(StoreError::from)?;
+            credentials::revoke(&mut conn, issued.id, RevokeReason::CatalogChanged).await?;
+            drop(conn);
+            return Err(self
+                .deny(req.run_id, req.name, "catalog_changed", details)
+                .await);
+        }
+
         let grant = Grant {
             id: issued.id,
             run_id: req.run_id,
             name: spec.name.clone(),
-            kind: spec.kind.clone(),
-            scope: spec.scope.clone(),
+            kind: issued.kind.clone(),
+            scope: issued.scope.clone(),
             expires_at: issued.expires_at,
         };
         match provider.mint(&grant).await {
             Ok(secret) => Ok(IssuedCredential {
                 id: issued.id,
                 name: spec.name.clone(),
-                kind: spec.kind.clone(),
-                env_var: spec.env_var.clone(),
+                kind: issued.kind,
+                env_var: issued.env_var,
                 expires_at: issued.expires_at,
                 secret,
             }),

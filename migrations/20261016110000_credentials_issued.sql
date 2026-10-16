@@ -1,6 +1,9 @@
 -- E6-S4 (ADR-0043): registro de credenciales emitidas por el broker. Nunca el secreto: el
 -- secreto lo produce el proveedor en memoria del broker y va directo al sandbox (E3-S2).
 --
+-- El catálogo (`credential_catalog`) lo escribe solo el rol administrativo; la emisión toma de
+-- ahí el riesgo, el scope y el TTL (QA D1: el que pide no se autoclasifica).
+--
 -- La app no inserta ni actualiza la tabla: emite con `issue_credential` y revoca con
 -- `revoke_credential`/`revoke_run_credentials` (SECURITY DEFINER). La guarda vale también para
 -- el dueño (L-067): nace vigente, para una corrida activa, con vencimiento dentro de la vida de
@@ -21,7 +24,7 @@ CREATE TABLE credentials_issued (
     issued_at     timestamptz NOT NULL DEFAULT now(),
     expires_at    timestamptz NOT NULL,
     revoked_at    timestamptz,
-    revoke_reason text CHECK (revoke_reason IN ('run_ended', 'provider_error', 'manual')),
+    revoke_reason text CHECK (revoke_reason IN ('run_ended', 'provider_error', 'catalog_changed', 'manual')),
     CONSTRAINT credentials_issued_ttl CHECK (
         expires_at > issued_at AND expires_at <= issued_at + interval '60 minutes'
     ),
@@ -160,33 +163,147 @@ END
 $$;
 REVOKE ALL ON FUNCTION broker_event(uuid, text, jsonb) FROM PUBLIC;
 
--- Emisión: el broker ya decidió con el PDP (`p_policy_digest`, `p_policies`); la base fija el
--- tenant (el de la corrida), la hora y el vencimiento: el menor entre `p_ttl_secs`, el fin
--- máximo de la corrida (`started_at + p_run_max_secs`) y 60 minutos.
-CREATE FUNCTION issue_credential(
-    p_run_id uuid,
+-- Catálogo de credenciales (QA D1): lo escribe un humano con el rol administrativo, como los
+-- destinos de hooks (ADR-0032, L-077), a partir de `policies/credentials.toml` revisado por PR
+-- (`akctl credentials sync`). La app solo lee. `issue_credential` toma de acá tipo, proveedor,
+-- scope, riesgo y TTL: quien pide una credencial no declara su propio riesgo ni su alcance.
+CREATE TABLE credential_catalog (
+    name       text        PRIMARY KEY CHECK (name ~ '^[a-z0-9][a-z0-9_-]{0,62}$'),
+    kind       text        NOT NULL CHECK (kind ~ '^[a-z0-9_]{1,64}$'),
+    provider   text        NOT NULL CHECK (provider ~ '^[a-z0-9_]{1,64}$'),
+    risk       smallint    NOT NULL CHECK (risk BETWEEN 0 AND 3),
+    reason     text        NOT NULL CHECK (reason ~ '^[a-z0-9_]{1,64}$'),
+    ttl_secs   integer     NOT NULL CHECK (ttl_secs BETWEEN 60 AND 3600),
+    env_var    text        NOT NULL CHECK (env_var ~ '^[A-Z][A-Z0-9_]{0,127}$'),
+    scope      jsonb       NOT NULL CHECK (jsonb_typeof(scope) = 'object'),
+    updated_by text        NOT NULL CHECK (btrim(updated_by) <> ''),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+REVOKE ALL ON credential_catalog FROM PUBLIC;
+GRANT SELECT ON credential_catalog TO agentkernel_app;
+-- El rol administrativo la lee para `credentials sync` (bajas); escribe solo por las funciones.
+GRANT SELECT ON credential_catalog TO agentkernel_admin;
+
+-- Alta o cambio de una entrada. `false` si ya estaba igual (sin evento). El evento
+-- `credential.catalog_set` (reservado: solo lo emite la base) va al tenant interno.
+CREATE FUNCTION set_credential_spec(
     p_name text,
     p_kind text,
     p_provider text,
-    p_scope jsonb,
     p_risk smallint,
+    p_reason text,
+    p_ttl_secs integer,
+    p_env_var text,
+    p_scope jsonb,
+    p_by text
+) RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+DECLARE
+    v_old public.credential_catalog%ROWTYPE;
+    v_id uuid := gen_random_uuid();
+BEGIN
+    IF p_by IS NULL OR btrim(p_by) = '' THEN
+        RAISE EXCEPTION 'set_credential_spec exige quién la registra'
+            USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+    SELECT * INTO v_old FROM public.credential_catalog c WHERE c.name = p_name FOR UPDATE;
+    IF FOUND AND v_old.kind = p_kind AND v_old.provider = p_provider AND v_old.risk = p_risk
+        AND v_old.reason = p_reason AND v_old.ttl_secs = p_ttl_secs
+        AND v_old.env_var = p_env_var AND v_old.scope = p_scope THEN
+        RETURN false;
+    END IF;
+    INSERT INTO public.credential_catalog (
+        name, kind, provider, risk, reason, ttl_secs, env_var, scope, updated_by, updated_at
+    ) VALUES (
+        p_name, p_kind, p_provider, p_risk, p_reason, p_ttl_secs, p_env_var, p_scope, p_by, now()
+    ) ON CONFLICT (name) DO UPDATE SET
+        kind = EXCLUDED.kind, provider = EXCLUDED.provider, risk = EXCLUDED.risk,
+        reason = EXCLUDED.reason, ttl_secs = EXCLUDED.ttl_secs, env_var = EXCLUDED.env_var,
+        scope = EXCLUDED.scope, updated_by = EXCLUDED.updated_by, updated_at = now();
+    PERFORM public.append_event_core(
+        v_id, '00000000-0000-0000-0000-000000000001', 'internal', 'credential.catalog_set',
+        'credential.catalog_set:' || v_id, gen_random_uuid(), now(), '{}'::jsonb,
+        jsonb_build_object('name', p_name, 'kind', p_kind, 'provider', p_provider,
+            'risk', p_risk, 'reason', p_reason, 'ttl_secs', p_ttl_secs, 'scope', p_scope,
+            'previous_risk', v_old.risk, 'by', p_by),
+        'internal:credential_catalog/' || p_name);
+    RETURN true;
+END
+$$;
+
+-- Baja: `false` si no existía.
+CREATE FUNCTION remove_credential_spec(p_name text, p_by text) RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+DECLARE
+    v_id uuid := gen_random_uuid();
+BEGIN
+    IF p_by IS NULL OR btrim(p_by) = '' THEN
+        RAISE EXCEPTION 'remove_credential_spec exige quién la quita'
+            USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+    DELETE FROM public.credential_catalog c WHERE c.name = p_name;
+    IF NOT FOUND THEN
+        RETURN false;
+    END IF;
+    PERFORM public.append_event_core(
+        v_id, '00000000-0000-0000-0000-000000000001', 'internal', 'credential.catalog_removed',
+        'credential.catalog_removed:' || v_id, gen_random_uuid(), now(), '{}'::jsonb,
+        jsonb_build_object('name', p_name, 'by', p_by),
+        'internal:credential_catalog/' || p_name);
+    RETURN true;
+END
+$$;
+
+REVOKE ALL ON FUNCTION set_credential_spec(
+    text, text, text, smallint, text, integer, text, jsonb, text
+) FROM PUBLIC;
+REVOKE ALL ON FUNCTION remove_credential_spec(text, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION set_credential_spec(
+    text, text, text, smallint, text, integer, text, jsonb, text
+) TO agentkernel_admin;
+GRANT EXECUTE ON FUNCTION remove_credential_spec(text, text) TO agentkernel_admin;
+
+-- Emisión: el broker ya decidió con el PDP (`p_policy_digest`, `p_policies`). Tipo, proveedor,
+-- scope, riesgo y TTL salen del catálogo, no del llamador; la base fija además el tenant (el de
+-- la corrida), la hora y el vencimiento: el menor entre el TTL del catálogo, el fin máximo de
+-- la corrida (`started_at + p_run_max_secs`) y 60 minutos. Devuelve lo que registró: el broker
+-- arma el `Grant` con eso y no con su propia lectura del catálogo.
+CREATE FUNCTION issue_credential(
+    p_run_id uuid,
+    p_name text,
     p_policy_digest text,
     p_policies text[],
-    p_ttl_secs integer,
     p_run_max_secs integer,
     p_approval_id uuid
-) RETURNS TABLE (out_id uuid, out_issued_at timestamptz, out_expires_at timestamptz)
+) RETURNS TABLE (
+    out_id uuid,
+    out_issued_at timestamptz,
+    out_expires_at timestamptz,
+    out_kind text,
+    out_provider text,
+    out_scope jsonb,
+    out_risk smallint,
+    out_env_var text
+)
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, public, pg_temp
 AS $$
 DECLARE
     v_run public.runs%ROWTYPE;
+    v_spec public.credential_catalog%ROWTYPE;
     v_row public.credentials_issued%ROWTYPE;
     v_expires timestamptz;
 BEGIN
-    IF p_ttl_secs IS NULL OR p_ttl_secs <= 0 OR p_run_max_secs IS NULL OR p_run_max_secs <= 0 THEN
-        RAISE EXCEPTION 'issue_credential: ttl y vida máxima de la corrida son obligatorios'
+    IF p_run_max_secs IS NULL OR p_run_max_secs <= 0 THEN
+        RAISE EXCEPTION 'issue_credential: la vida máxima de la corrida es obligatoria'
             USING ERRCODE = 'invalid_parameter_value';
     END IF;
     SELECT * INTO v_run FROM public.runs r WHERE r.id = p_run_id;
@@ -194,8 +311,13 @@ BEGIN
         RAISE EXCEPTION 'issue_credential: corrida % inexistente', p_run_id
             USING ERRCODE = 'insufficient_privilege';
     END IF;
+    SELECT * INTO v_spec FROM public.credential_catalog c WHERE c.name = p_name FOR SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'issue_credential: % no está en el catálogo', p_name
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
     v_expires := least(
-        now() + make_interval(secs => p_ttl_secs),
+        now() + make_interval(secs => v_spec.ttl_secs),
         v_run.started_at + make_interval(secs => p_run_max_secs),
         now() + interval '60 minutes');
     IF v_expires <= now() THEN
@@ -206,23 +328,21 @@ BEGIN
         tenant_id, run_id, approval_id, name, kind, provider, scope, risk, policy_digest,
         policies, expires_at
     ) VALUES (
-        v_run.tenant_id, p_run_id, p_approval_id, p_name, p_kind, p_provider, p_scope, p_risk,
-        p_policy_digest, p_policies, v_expires
+        v_run.tenant_id, p_run_id, p_approval_id, v_spec.name, v_spec.kind, v_spec.provider,
+        v_spec.scope, v_spec.risk, p_policy_digest, p_policies, v_expires
     ) RETURNING * INTO v_row;
     PERFORM public.broker_event(p_run_id, 'credential.issued', jsonb_build_object(
         'credential_id', v_row.id, 'name', v_row.name, 'kind', v_row.kind,
         'provider', v_row.provider, 'scope', v_row.scope, 'risk', v_row.risk,
         'approval_id', v_row.approval_id, 'policies', to_jsonb(v_row.policies),
         'policy_digest', v_row.policy_digest, 'expires_at', v_row.expires_at));
-    RETURN QUERY SELECT v_row.id, v_row.issued_at, v_row.expires_at;
+    RETURN QUERY SELECT v_row.id, v_row.issued_at, v_row.expires_at, v_row.kind, v_row.provider,
+        v_row.scope, v_row.risk, v_spec.env_var;
 END
 $$;
-REVOKE ALL ON FUNCTION issue_credential(
-    uuid, text, text, text, jsonb, smallint, text, text[], integer, integer, uuid
-) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION issue_credential(
-    uuid, text, text, text, jsonb, smallint, text, text[], integer, integer, uuid
-) TO agentkernel_app;
+REVOKE ALL ON FUNCTION issue_credential(uuid, text, text, text[], integer, uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION issue_credential(uuid, text, text, text[], integer, uuid)
+    TO agentkernel_app;
 
 -- Rechazo auditado (`broker.denied`). El motivo es un código, no texto libre.
 CREATE FUNCTION deny_credential(p_run_id uuid, p_name text, p_reason text, p_details jsonb)

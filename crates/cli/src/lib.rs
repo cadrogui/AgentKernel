@@ -8,7 +8,9 @@
 //! - la administración de keys (`key create|revoke`) va directo a la base con el rol
 //!   administrativo (`AK_ADMIN_DATABASE_URL`): es lo que da origen a las keys, así que no puede
 //!   depender de una; el alta y la baja de hooks salientes (`hooks add|disable`, ADR-0032) también:
-//!   registrar un destino es poder humano (L-077). La DLQ (`hooks dlq`) se lee por la API;
+//!   registrar un destino es poder humano (L-077). La DLQ (`hooks dlq`) se lee por la API; y
+//!   la carga del catálogo de credenciales (`credentials sync`, ADR-0043): el riesgo y el scope
+//!   de cada credencial los fija un humano, nunca la app;
 //! - presupuestos y reset del breaker (`budget`, `budget set`, `breaker reset`) van a la base con
 //!   el rol de operador (`AK_OPERATOR_DATABASE_URL`, ADR-0022): son poder humano;
 //! - `policy check` es local y sin red: lee `policies/` y decide con el PDP (E6-S2, ADR-0038).
@@ -38,7 +40,7 @@ use ak_api::objectives::{
     ObjectivePage, ObjectiveStatusDto,
 };
 use ak_domain::TenantId;
-use ak_store::{PgPool, StoreError, api_keys, hooks};
+use ak_store::{PgPool, StoreError, api_keys, credentials, hooks};
 use ak_telemetry::Secret;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -157,7 +159,11 @@ pub const USAGE: &str = "uso: akctl <subcomando> [--json]
   hooks add --name <n> --url <https://...> --kinds <issue.*,run.finished,...> --by <humano>
   hooks disable <nombre> --by <humano>
   hooks dlq [--limit <n>]                  entregas de hooks salientes que agotaron los intentos
-API: AK_API_URL (por defecto http://127.0.0.1:8080) y AK_API_KEY. Keys y hooks add|disable: AK_ADMIN_DATABASE_URL.
+  credentials sync --file <credentials.toml> --by <humano>
+                                           carga el catálogo revisado en la base (altas, cambios
+                                           y bajas)
+API: AK_API_URL (por defecto http://127.0.0.1:8080) y AK_API_KEY. Keys, hooks add|disable y
+credentials sync: AK_ADMIN_DATABASE_URL.
 Presupuestos y breaker: AK_OPERATOR_DATABASE_URL.
 Salida: 0 ok, 1 falla, 2 uso, 3 sin auth, 4 sin scope, 5 no existe, 6 conflicto, 7 pendiente.";
 
@@ -235,6 +241,11 @@ pub enum Command {
     HooksDlq {
         limit: u32,
     },
+    /// Carga `policies/credentials.toml` en `credential_catalog` (rol administrativo).
+    SyncCredentials {
+        file: String,
+        by: String,
+    },
     Objectives {
         status: Option<ObjectiveStatusDto>,
         limit: u32,
@@ -262,7 +273,8 @@ impl Command {
             Self::CreateKey(_)
             | Self::RevokeKey { .. }
             | Self::AddHook(_)
-            | Self::DisableHook { .. } => Transport::AdminDatabase,
+            | Self::DisableHook { .. }
+            | Self::SyncCredentials { .. } => Transport::AdminDatabase,
             Self::Budgets | Self::SetBudget(_) | Self::ResetBreaker { .. } => {
                 Transport::OperatorDatabase
             }
@@ -499,6 +511,22 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, CliError> {
             },
             _ => return Err(usage("uso: akctl hooks disable <nombre> --by <humano>")),
         },
+        (Some("credentials"), Some("sync")) => {
+            let f = flags(&args[2..], &["--file", "--by"])?;
+            match (one(&f, "--file"), one(&f, "--by")) {
+                (Some(file), Some(by)) if !file.trim().is_empty() && !by.trim().is_empty() => {
+                    Command::SyncCredentials {
+                        file: file.to_owned(),
+                        by: by.trim().to_owned(),
+                    }
+                }
+                _ => {
+                    return Err(usage(
+                        "uso: akctl credentials sync --file <credentials.toml> --by <humano>",
+                    ));
+                }
+            }
+        }
         (Some("hooks"), Some("dlq")) => {
             let f = flags(&args[2..], &["--limit"])?;
             Command::HooksDlq {
@@ -1279,8 +1307,10 @@ pub async fn run_api(api: &ApiClient, command: &Command, json: bool) -> Result<S
         Command::CreateKey(_)
         | Command::RevokeKey { .. }
         | Command::AddHook(_)
-        | Command::DisableHook { .. } => Err(CliError::Usage(
-            "la administración de keys y hooks va por la base, no por la API".to_owned(),
+        | Command::DisableHook { .. }
+        | Command::SyncCredentials { .. } => Err(CliError::Usage(
+            "la administración de keys, hooks y credenciales va por la base, no por la API"
+                .to_owned(),
         )),
         Command::Budgets | Command::SetBudget(_) | Command::ResetBreaker { .. } => {
             Err(CliError::Usage(
@@ -1346,6 +1376,50 @@ pub async fn add_hook(
         name: request.name.clone(),
         secret_var: ak_hooks::config::secret_var(&request.name),
     })
+}
+
+/// Resultado de `credentials sync`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct CredentialSync {
+    /// Altas y cambios (cada uno dejó `credential.catalog_set`).
+    pub changed: Vec<String>,
+    pub unchanged: Vec<String>,
+    /// Bajas: estaban en la base y no en el archivo (`credential.catalog_removed`).
+    pub removed: Vec<String>,
+}
+
+/// Lee y valida el catálogo revisado (`policies/credentials.toml`). Un archivo inválido es
+/// error de uso: no se toca la base.
+pub fn load_credential_catalog(path: &str) -> Result<ak_broker::Catalog, CliError> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| CliError::Usage(format!("{path}: {e}")))?;
+    ak_broker::Catalog::parse(&text).map_err(|e| CliError::Usage(format!("{path}: {e}")))
+}
+
+/// Deja `credential_catalog` igual al archivo, en una transacción y con el rol administrativo.
+pub async fn sync_credentials(
+    admin: &PgPool,
+    catalog: &ak_broker::Catalog,
+    by: &str,
+) -> Result<CredentialSync, CliError> {
+    let mut tx = admin.begin().await?;
+    let mut report = CredentialSync::default();
+    for spec in catalog.specs() {
+        if credentials::catalog_set(&mut tx, &spec.to_entry(), by).await? {
+            report.changed.push(spec.name.clone());
+        } else {
+            report.unchanged.push(spec.name.clone());
+        }
+    }
+    for entry in credentials::catalog_list(&mut tx).await? {
+        if catalog.get(&entry.name).is_none()
+            && credentials::catalog_remove(&mut tx, &entry.name, by).await?
+        {
+            report.removed.push(entry.name);
+        }
+    }
+    tx.commit().await?;
+    Ok(report)
 }
 
 pub async fn disable_hook(admin: &PgPool, name: &str, by: &str) -> Result<(), CliError> {
