@@ -1030,6 +1030,13 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: merge de main sobre una rama que agrega `*_container_name` o etiquetas Docker.
 - Aplicaciones: 1
 
+### L-366 · Exporté una URL de operador con un usuario que nadie crea y `just demo` no arrancó · 2026-10-16 · estado: ACTIVA
+- Síntoma: QA de E8-S1: `just demo` falló con `password authentication failed for user "agentkernel_operator"`; ese script de entorno exportaba `AK_OPERATOR_DATABASE_URL` con un usuario LOGIN inventado.
+- Causa raíz: apliqué "mismo patrón con el puerto propio" a la URL del operador sin verificar que `db-up` cree ese usuario (solo crea `agentkernel_app` y `agentkernel_admin`); con la variable definida, `ak-server` intenta usarla.
+- Regla: en el entorno de validación exportar solo las URLs cuyos usuarios crea `db-up`; la del operador, solo si se creó el usuario LOGIN a propósito.
+- Trigger: armar `env.sh` para un Postgres paralelo.
+- Aplicaciones: 1
+
 ### L-380 · `docker network inspect` solo lista los contenedores que corren · 2026-10-16 · estado: ACTIVA
 - Síntoma: en QA de E3-S6, un contenedor creado (o detenido) conectado a la red del sandbox no aparecía en `DockerLauncher::check_network_members` y el worker arrancaba; con `--restart` ese contenedor entra a la red después de la verificación.
 - Causa raíz: `.Containers` de `network inspect` son los endpoints activos; un contenedor detenido no tiene endpoint aunque la red esté en su configuración.
