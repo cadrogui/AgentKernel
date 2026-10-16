@@ -61,6 +61,8 @@ struct Fake {
     /// Si está prendido, todo `chat.postMessage` con bloques responde `invalid_blocks`.
     reject_blocks: std::sync::atomic::AtomicBool,
     rejected: AtomicUsize,
+    /// `chat.update` recibidos (checkpoints sobre el mensaje de estado, E7-S5).
+    updates: Mutex<Vec<Value>>,
 }
 
 fn bearer(headers: &HeaderMap) -> String {
@@ -105,6 +107,17 @@ async fn post_message(
     let ts = format!("1700000000.{n:06}");
     let channel = body["channel"].clone();
     fake.posts.lock().unwrap().push((Instant::now(), body));
+    Json(json!({ "ok": true, "channel": channel, "ts": ts }))
+}
+
+async fn update_message(
+    State(fake): State<Arc<Fake>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    assert_eq!(bearer(&headers), format!("Bearer {BOT_TOKEN}"));
+    let (channel, ts) = (body["channel"].clone(), body["ts"].clone());
+    fake.updates.lock().unwrap().push(body);
     Json(json!({ "ok": true, "channel": channel, "ts": ts }))
 }
 
@@ -167,6 +180,7 @@ impl Fake {
             .route("/api/apps.connections.open", post(connections_open))
             .route("/api/chat.postMessage", post(post_message))
             .route("/api/chat.postEphemeral", post(post_ephemeral))
+            .route("/api/chat.update", post(update_message))
             .route("/socket", any(socket))
             .with_state(fake.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -870,5 +884,83 @@ async fn rejected_blocks_still_deliver_the_headline(pool: PgPool) {
     );
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(fake.posts().len(), 1, "una sola vez");
+    adapter.abort();
+}
+
+/// `agent.*` es reservado de la base (E7-S5): el test lo emite como dueño, por la función interna.
+async fn emit_reserved(pool: &PgPool, tenant: TenantId, kind: &str, payload: Value) {
+    sqlx::query(
+        "SELECT * FROM append_event_core(gen_random_uuid(), $1, 'internal', $2,
+             $2 || ':' || gen_random_uuid(), gen_random_uuid(), now(), '{}'::jsonb, $3,
+             'internal:test')",
+    )
+    .bind(tenant.as_uuid())
+    .bind(kind)
+    .bind(payload)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// E7-S5, criterio 1 del lado del canal: un agente que pasa a `waiting{approval}` llega a Slack
+/// en tiempo real; sus checkpoints editan ese mensaje (`chat.update`) en lugar de mandar otro, y
+/// los cambios a `working` esperan al digest.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn agent_state_changes_reach_slack_and_checkpoints_edit_them(pool: PgPool) {
+    let fake = Fake::start().await;
+    let api = Api::start(&pool).await;
+    let issue = api.new_issue("con estado").await;
+    let before = api.max_seq().await;
+    let adapter = spawn(api.config(&fake, Start::After(before), approvers()));
+    let run = Uuid::now_v7();
+
+    emit_reserved(
+        &pool,
+        api.tenant,
+        "agent.state_changed",
+        json!({ "issue_id": issue, "run_id": run, "role": "dev", "from": "queued", "to": "working" }),
+    )
+    .await;
+    emit_reserved(
+        &pool,
+        api.tenant,
+        "agent.state_changed",
+        json!({
+            "issue_id": issue, "run_id": run, "role": "dev", "from": "working", "to": "waiting",
+            "reason": "approval",
+        }),
+    )
+    .await;
+    wait_until("el aviso de espera", Duration::from_secs(5), || {
+        !fake.posts().is_empty()
+    })
+    .await;
+    let post = fake.posts()[0].clone();
+    assert_eq!(post["channel"], CHANNEL);
+    assert!(
+        content(&post).contains("Agente esperando aprobación"),
+        "{post}"
+    );
+    api.append(
+        "run.checkpoint",
+        json!({ "issue_id": issue, "run_id": run, "text": "plan listo\n*Aprobado*" }),
+    )
+    .await;
+    wait_until("la edición del checkpoint", Duration::from_secs(5), || {
+        !fake.updates.lock().unwrap().is_empty()
+    })
+    .await;
+    let update = fake.updates.lock().unwrap()[0].clone();
+    assert_eq!(update["ts"], "1700000000.000000");
+    assert_eq!(update["channel"], CHANNEL);
+    let edited = content(&update);
+    assert!(edited.contains("• checkpoint: plan listo"), "{edited}");
+    assert!(!edited.contains("*Aprobado*"), "{edited}");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        fake.posts().len(),
+        1,
+        "working va al digest; el checkpoint edita"
+    );
     adapter.abort();
 }

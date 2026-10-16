@@ -430,6 +430,32 @@ async fn issue_reopen_records_the_key(pool: PgPool) {
         .expect(EXIT_CONFLICT);
 }
 
+/// E7-S5 (ADR-0034 §4): `--comment` lleva la respuesta humana a la reapertura.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn issue_reopen_with_a_comment_stores_the_answer(pool: PgPool) {
+    let env = Env::new(&pool).await;
+    let blocked = blocked_issue(&pool, env.tenant).await;
+    let operate = env.key("carla", &[Scope::Operate]).await;
+    let id = blocked.id.to_string();
+    env.api(Some(&operate), &["issue", "reopen", &id, "--otra"])
+        .await
+        .expect(EXIT_USAGE);
+    let out = env
+        .api(
+            Some(&operate),
+            &["issue", "reopen", &id, "--comment", "Archivala", "--json"],
+        )
+        .await;
+    assert_eq!(out.expect(EXIT_OK).json()["state"], "queued");
+    let answer: Option<String> =
+        sqlx::query_scalar("SELECT human_answer FROM issues WHERE id = $1")
+            .bind(blocked.id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(answer.as_deref(), Some("Archivala"));
+}
+
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn runs_lists_and_filters(pool: PgPool) {
     let env = Env::new(&pool).await;

@@ -29,6 +29,7 @@ impl<P: ExecutionPort> ExecutionPort for RedactionDecorator<P> {
             directive: result.directive,
             handoff: result.handoff.map(|h| h.redacted(env)),
             retry: result.retry.map(|p| p.redacted(env)),
+            needs_human: result.needs_human.map(|q| env.redact(&q)),
         }
     }
 }

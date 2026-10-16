@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use ak_telemetry::Secret;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use uuid::Uuid;
 
 /// Tamaño de página al leer eventos (el máximo de la API).
@@ -21,25 +21,7 @@ pub enum ApiError {
     Decode(String),
 }
 
-/// Subconjunto del `Event` de la API que necesita el adaptador.
-#[derive(Debug, Clone, Deserialize)]
-pub struct Event {
-    pub id: Uuid,
-    pub seq: i64,
-    pub kind: String,
-    /// `internal`, `github`, `hook`... Vacío si la API no lo manda.
-    #[serde(default)]
-    pub source: String,
-    #[serde(default)]
-    pub payload: Value,
-}
-
-impl Event {
-    /// El issue al que se refiere el evento (`payload.issue_id`), si lo hay.
-    pub fn issue_id(&self) -> Option<Uuid> {
-        self.payload["issue_id"].as_str()?.parse().ok()
-    }
-}
+pub use ak_notify::Event;
 
 #[derive(Debug, Deserialize)]
 struct EventPage {

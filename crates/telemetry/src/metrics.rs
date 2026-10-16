@@ -41,6 +41,10 @@ pub struct Metrics {
     pub router_reconcile_checked_total: IntCounter,
     /// Consumos cuya decisión registrada no coincide con la ruta en seco; debe ser 0.
     pub router_reconcile_mismatches_total: IntCounter,
+    /// Corridas que terminaron con `AK-NEEDS-HUMAN` y bloquearon el issue (ADR-0034 §4).
+    pub needs_human_total: IntCounterVec,
+    /// Marcadores `AK-NEEDS-HUMAN` ignorados porque el rol no tiene `allow_needs_human`.
+    pub needs_human_ignored_total: IntCounterVec,
 }
 
 impl Metrics {
@@ -119,6 +123,20 @@ impl Metrics {
                 "router_reconcile_mismatches_total",
                 "Consumos del router cuya decisión no coincide con la ruta en seco; debe ser 0.",
             )?,
+            needs_human_total: IntCounterVec::new(
+                Opts::new(
+                    "needs_human_total",
+                    "Corridas que pidieron criterio humano (AK-NEEDS-HUMAN), por rol.",
+                ),
+                &["role"],
+            )?,
+            needs_human_ignored_total: IntCounterVec::new(
+                Opts::new(
+                    "needs_human_ignored_total",
+                    "Marcadores AK-NEEDS-HUMAN ignorados (rol sin allow_needs_human).",
+                ),
+                &["role"],
+            )?,
             registry,
         };
         metrics.register_all()?;
@@ -126,6 +144,10 @@ impl Metrics {
         metrics.cache_hit_ratio.with_label_values(&[NO_ROLE]);
         metrics.jobs_queued.with_label_values(&[NO_ROLE]);
         metrics.jobs_leased.with_label_values(&[NO_ROLE]);
+        metrics.needs_human_total.with_label_values(&[NO_ROLE]);
+        metrics
+            .needs_human_ignored_total
+            .with_label_values(&[NO_ROLE]);
         metrics
             .read_guard_blocks_total
             .with_label_values(&[NO_ROLE]);
@@ -149,6 +171,8 @@ impl Metrics {
         r.register(Box::new(self.jobs_leased.clone()))?;
         r.register(Box::new(self.router_reconcile_checked_total.clone()))?;
         r.register(Box::new(self.router_reconcile_mismatches_total.clone()))?;
+        r.register(Box::new(self.needs_human_total.clone()))?;
+        r.register(Box::new(self.needs_human_ignored_total.clone()))?;
         Ok(())
     }
 

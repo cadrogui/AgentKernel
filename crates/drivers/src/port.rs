@@ -280,6 +280,9 @@ pub struct RunResult {
     pub handoff: Option<Handoff>,
     /// La corrida se reintenta en un wake nuevo (nunca dentro de esta corrida).
     pub retry: Option<RetryPlan>,
+    /// Pregunta de `AK-NEEDS-HUMAN: <pregunta>` en el texto final del agente (ADR-0034 §4):
+    /// dato de terceros, redactado y acotado. Si el rol no lo permite, se ignora y se cuenta.
+    pub needs_human: Option<String>,
 }
 
 impl RunResult {

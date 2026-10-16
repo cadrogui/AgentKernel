@@ -7,7 +7,7 @@ mod common;
 use std::time::Duration;
 
 use ak_domain::{IssueState, JobState};
-use ak_rules::issue_from_outcome;
+use ak_rules::{RouterConsumer, issue_from_outcome};
 use ak_scheduler::{JobOutcome, WorkerId};
 use ak_store::{PgPool, events, issue_events, issues, jobs};
 use common::*;
@@ -237,8 +237,7 @@ async fn late_association_is_not_lost(pool: PgPool) {
     assert!(late_seq < handled);
 
     // Llega tarde, con la corrida en curso.
-    let delivered = ak_store::bus::catch_up(&app, &router, 10).await.unwrap();
-    assert_eq!(delivered.processed, 1);
+    assert_eq!(catch_up_work(&app, &router).await, 1);
     let waiting = scheduler.schedule_actionable().await.unwrap();
     assert_eq!(waiting.len(), 1, "el evento tardío tiene su job");
     complete(&scheduler, &lease).await;
@@ -283,13 +282,7 @@ async fn late_association_while_verifying_is_not_lost(pool: PgPool) {
     let lease = scheduler.checkout(&worker).await.unwrap().unwrap();
     complete(&scheduler, &lease).await;
 
-    assert_eq!(
-        ak_store::bus::catch_up(&app, &router, 10)
-            .await
-            .unwrap()
-            .processed,
-        1
-    );
+    assert_eq!(catch_up_work(&app, &router).await, 1);
     let issue = {
         let mut conn = app.acquire().await.unwrap();
         issues::get(&mut conn, issue_id).await.unwrap().unwrap()
@@ -396,4 +389,21 @@ async fn events_of_an_aborted_job_move_to_the_next_one(pool: PgPool) {
             .unwrap()
             .is_empty()
     );
+}
+
+/// Consumos del router de eventos de trabajo en un `catch_up`. Los `agent.state_changed` (E7-S5)
+/// que dejan las transiciones también pasan por el router (se ignoran) y no cuentan acá.
+async fn catch_up_work(app: &PgPool, router: &RouterConsumer) -> i64 {
+    let work = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM event_consumptions c JOIN events e ON e.id = c.event_id
+             WHERE c.consumer = 'router' AND e.kind NOT LIKE 'agent.%'",
+        )
+        .fetch_one(app)
+        .await
+        .unwrap()
+    };
+    let before = work().await;
+    ak_store::bus::catch_up(app, router, 50).await.unwrap();
+    work().await - before
 }

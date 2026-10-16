@@ -168,6 +168,7 @@ impl ClaudeCodeCli {
             directive: None,
             handoff: None,
             retry: None,
+            needs_human: None,
         };
         let invocation = Invocation {
             program: &self.bin,
@@ -343,6 +344,7 @@ impl ClaudeCodeCli {
             directive: None,
             handoff: None,
             retry: None,
+            needs_human: parsed.needs_human,
         }
     }
 }

@@ -15,6 +15,7 @@ ak-context = { path = "crates/context" }
 ak-domain = { path = "crates/domain" }
 ak-broker = { path = "crates/broker" }
 ak-hooks = { path = "crates/hooks" }
+ak-notify = { path = "crates/notify" }
 ak-ingress = { path = "crates/ingress" }
 ak-drivers = { path = "crates/drivers" }
 ak-ledger = { path = "crates/ledger" }

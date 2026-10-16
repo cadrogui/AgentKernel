@@ -139,7 +139,8 @@ pub const USAGE: &str = "uso: akctl <subcomando> [--json]
   objective kr add <id> --metric <m> --op <op> --target <n> --source <fuente> --query <q>
   objective close <id>                     cierre humano (operate)
                    op: <, <=, >, >=, ==; fuente: verifier, prometheus, forge
-  issue reopen <id>                        reapertura humana de un issue blocked (operate)
+  issue reopen <id> [--comment <c>]        reapertura humana de un issue blocked (operate);
+                                           el comentario es la respuesta a un needs_human
   runs [--issue <id>] [--limit <n>]
   stats [--period day|month|all]
   events replay [--after <seq>] [--kind <k>] [--limit <n>]
@@ -208,7 +209,10 @@ pub enum Command {
     },
     IssueShow(Uuid),
     CreateIssue(IssueRequest),
-    ReopenIssue(Uuid),
+    ReopenIssue {
+        id: Uuid,
+        comment: Option<String>,
+    },
     Runs {
         issue: Option<Uuid>,
         limit: u32,
@@ -283,7 +287,7 @@ impl Command {
             | Self::Issues { .. }
             | Self::IssueShow(_)
             | Self::CreateIssue(_)
-            | Self::ReopenIssue(_)
+            | Self::ReopenIssue { .. }
             | Self::Runs { .. }
             | Self::Stats(_)
             | Self::EventsReplay { .. }
@@ -426,8 +430,14 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, CliError> {
             }
         }
         (Some("issue"), Some("reopen")) => match &args[2..] {
-            [id] => Command::ReopenIssue(parse_uuid(id, "id")?),
-            _ => return Err(usage("uso: akctl issue reopen <id>")),
+            [id, rest @ ..] if !id.starts_with("--") => {
+                let f = flags(rest, &["--comment"])?;
+                Command::ReopenIssue {
+                    id: parse_uuid(id, "id")?,
+                    comment: one(&f, "--comment"),
+                }
+            }
+            _ => return Err(usage("uso: akctl issue reopen <id> [--comment <c>]")),
         },
         (Some("runs"), _) => {
             let f = flags(&args[1..], &["--issue", "--limit"])?;
@@ -941,6 +951,17 @@ fn short(id: Uuid) -> String {
     id.to_string()[..8].to_owned()
 }
 
+/// Estado visible del agente (`waiting:approval`), o `-` para un issue `open`.
+fn agent_label(i: &Issue) -> String {
+    match &i.agent_state {
+        Some(a) => match &a.reason {
+            Some(reason) => format!("{}:{}", label(&a.state), label(reason)),
+            None => label(&a.state),
+        },
+        None => "-".to_owned(),
+    }
+}
+
 fn issue_line(out: &mut String, i: &Issue) {
     let blocked = i
         .block_reason
@@ -949,9 +970,10 @@ fn issue_line(out: &mut String, i: &Issue) {
         .unwrap_or_default();
     let _ = writeln!(
         out,
-        "  {}  {:<16} {:<9} intentos {}/{}  {}{blocked}",
+        "  {}  {:<16} {:<18} {:<9} intentos {}/{}  {}{blocked}",
         i.id,
         label(&i.state),
+        agent_label(i),
         i.role,
         i.attempts,
         i.max_attempts,
@@ -960,8 +982,14 @@ fn issue_line(out: &mut String, i: &Issue) {
 }
 
 fn run_line(r: &Run) -> String {
+    let tool = r
+        .current_tool
+        .as_deref()
+        .filter(|_| r.ended_at.is_none())
+        .map(|t| format!(" [{t}]"))
+        .unwrap_or_default();
     format!(
-        "  {}  issue {}  {:<9} {:<9} {:<14}",
+        "  {}  issue {}  {:<9} {:<9}{tool} {:<14}",
         r.id,
         short(r.issue_id),
         r.role,
@@ -996,6 +1024,20 @@ pub fn render_status(report: &StatusReport) -> String {
             out,
             "{line} asientos {}  ponderados {}",
             r.ledger_entries, r.weighted_tokens
+        );
+    }
+    let _ = writeln!(out, "\nWorkers:");
+    if report.stats.workers.is_empty() {
+        let _ = writeln!(out, "  (ninguno)");
+    }
+    for w in &report.stats.workers {
+        let _ = writeln!(
+            out,
+            "  {:<24} {:<16} {:<10} último latido {}",
+            w.worker_id,
+            w.host,
+            w.version,
+            w.last_seen_at.to_rfc3339()
         );
     }
     let s = &report.stats;
@@ -1159,8 +1201,15 @@ pub async fn run_api(api: &ApiClient, command: &Command, json: bool) -> Result<S
                 issue.max_attempts
             ))
         }
-        Command::ReopenIssue(id) => {
-            let issue: Issue = api.post_empty(&format!("/v1/issues/{id}/reopen")).await?;
+        Command::ReopenIssue { id, comment } => {
+            let path = format!("/v1/issues/{id}/reopen");
+            let issue: Issue = match comment {
+                Some(comment) => {
+                    api.post(&path, &serde_json::json!({ "comment": comment }))
+                        .await?
+                }
+                None => api.post_empty(&path).await?,
+            };
             if json {
                 return to_json(&issue);
             }

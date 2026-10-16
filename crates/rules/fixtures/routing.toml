@@ -316,7 +316,21 @@ name = "worker-signals"
 kind = "worker.*"
 source = "internal"
 action = "ignore"
-reason = "señales operativas del worker (tope diario)"
+reason = "señales operativas del worker (tope diario, worker.missing/back de E7-S5)"
+
+[[rule]]
+name = "agent-state"
+kind = "agent.*"
+source = "internal"
+action = "ignore"
+reason = "estado visible del agente (E7-S5): lo consumen los canales, nunca despierta a un agente"
+
+[[rule]]
+name = "run-signals"
+kind = "run.*"
+source = "internal"
+action = "ignore"
+reason = "señales de una corrida (stalled, needs_human; E7-S5): avisos, no trabajo"
 
 [[rule]]
 name = "role-paused"

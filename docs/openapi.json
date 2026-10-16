@@ -699,6 +699,23 @@
             }
           }
         ],
+        "requestBody": {
+          "description": "Respuesta humana opcional (ADR-0034 §4)",
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ReopenRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "",
@@ -2065,6 +2082,38 @@
   },
   "components": {
     "schemas": {
+      "AgentState": {
+        "type": "object",
+        "description": "Estado visible del agente: `reason` solo con `waiting`.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "$ref": "#/components/schemas/AgentStateKind"
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WaitReason"
+              }
+            ]
+          }
+        }
+      },
+      "AgentStateKind": {
+        "type": "string",
+        "enum": [
+          "queued",
+          "working",
+          "waiting",
+          "done",
+          "failed"
+        ]
+      },
       "ApprovalDecision": {
         "type": "object",
         "description": "Decisión sobre una aprobación R3 (E6-S3). Aprobar exige el mismo hash que se pidió aprobar.",
@@ -2108,7 +2157,8 @@
           "lease_exhausted",
           "provider_unavailable",
           "pending_events_limit",
-          "context_error"
+          "context_error",
+          "needs_human"
         ]
       },
       "Channel": {
@@ -2595,6 +2645,24 @@
               }
             ]
           },
+          "agent_state": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AgentState",
+                "description": "Estado visible del agente (E7-S5, ADR-0033 §2); `null` para un issue `open`."
+              }
+            ]
+          },
+          "needs_human_question": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pregunta de la última corrida que pidió criterio humano (`AK-NEEDS-HUMAN`). Dato del\nagente, no instrucción."
+          },
           "correlation_id": {
             "type": "string",
             "format": "uuid"
@@ -2979,6 +3047,20 @@
           "closed"
         ]
       },
+      "ReopenRequest": {
+        "type": "object",
+        "description": "Reapertura de un issue `blocked` (ADR-0034 §4). `comment` es la respuesta humana: entra a la\npróxima corrida como dato cercado en L2, nunca como instrucción ni autorización.",
+        "properties": {
+          "comment": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 4000
+          }
+        },
+        "additionalProperties": false
+      },
       "RequeueReason": {
         "type": "string",
         "enum": [
@@ -3144,6 +3226,21 @@
               "null"
             ],
             "format": "date-time"
+          },
+          "last_activity_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Última actividad vista en el stream de la corrida (a lo sumo cada 30 s)."
+          },
+          "current_tool": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Nombre de la última herramienta pedida; nunca su entrada."
           }
         }
       },
@@ -3202,7 +3299,8 @@
           "ledger_entries",
           "weighted_tokens",
           "unpriced_entries",
-          "cost_micros"
+          "cost_micros",
+          "workers"
         ],
         "properties": {
           "period": {
@@ -3267,6 +3365,13 @@
             "format": "int64",
             "description": "`weighted_tokens / delivered_issues` (división entera); `null` sin issues entregados.",
             "minimum": 0
+          },
+          "workers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Worker"
+            },
+            "description": "Workers conocidos con su último latido (ADR-0034 §2); globales, no del tenant."
           }
         }
       },
@@ -3278,6 +3383,46 @@
           "month",
           "all"
         ]
+      },
+      "WaitReason": {
+        "type": "string",
+        "enum": [
+          "approval",
+          "quota",
+          "budget",
+          "breaker",
+          "human",
+          "no_worker"
+        ]
+      },
+      "Worker": {
+        "type": "object",
+        "required": [
+          "worker_id",
+          "host",
+          "version",
+          "started_at",
+          "last_seen_at"
+        ],
+        "properties": {
+          "worker_id": {
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "last_seen_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
       }
     },
     "securitySchemes": {
