@@ -163,6 +163,35 @@ async fn needs_human_blocks_and_the_answer_reaches_l2_fenced(pool: PgPool) {
         .await,
         0
     );
+
+    // QA de E7-S5: si la corrida anterior no terminó pidiendo criterio humano (el bloqueo fue
+    // por otro motivo), la reapertura no reinyecta la pregunta vieja en L2.
+    sqlx::query(
+        "UPDATE runs SET driver_outcome = 'execution_error'
+         WHERE id = (SELECT id FROM runs WHERE issue_id = $1 ORDER BY started_at DESC LIMIT 1)",
+    )
+    .bind(id.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    {
+        let app = app_pool(&pool).await;
+        let mut tx = app.begin().await.unwrap();
+        issues::reopen_with_key(&mut tx, id, &prefix, &secret, Some("Ya arreglé el entorno"))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let reports = w.run_until_idle().await.unwrap();
+    assert_eq!(reports.len(), 1);
+    let l2 = std::fs::read_to_string(
+        ak_worker::RunPaths::new(s.workspaces.path(), reports[0].run_id)
+            .spool
+            .join("l2.txt"),
+    )
+    .unwrap();
+    assert!(!l2.contains("dato:pregunta"), "{l2}");
+    assert!(!l2.contains(QUESTION), "{l2}");
 }
 
 /// Criterio 8 (sin la opción): el marcador se ignora y se cuenta; la corrida sigue su camino.

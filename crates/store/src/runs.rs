@@ -226,6 +226,25 @@ pub async fn set_driver_outcome(
     Ok(())
 }
 
+/// `driver_outcome` de la última corrida terminada del issue, sin contar `exclude` (la corrida
+/// en curso). `None` si no hay o si no lo registró.
+pub async fn previous_driver_outcome(
+    conn: &mut PgConnection,
+    issue: IssueId,
+    exclude: RunId,
+) -> Result<Option<String>, StoreError> {
+    let previous: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT driver_outcome FROM runs
+         WHERE issue_id = $1 AND id <> $2 AND ended_at IS NOT NULL
+         ORDER BY started_at DESC, id DESC LIMIT 1",
+    )
+    .bind(issue.as_uuid())
+    .bind(exclude.as_uuid())
+    .fetch_optional(conn)
+    .await?;
+    Ok(previous.flatten())
+}
+
 /// Estado de una corrida para el reconciliador de contenedores (ADR-0019).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunLiveness {

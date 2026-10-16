@@ -917,3 +917,18 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: ante `PoolTimedOut` en la preparación de `#[sqlx::test]`, primero `nc -z 127.0.0.1 <puerto>` y `docker ps`; si el daemon no responde, no se toca el código. Se espera con un script de reintentos y, si no vuelve, se informa como bloqueo de entorno, sin reiniciar Docker por cuenta propia (afecta a otros agentes).
 - Trigger: `failed to connect to setup test database: PoolTimedOut` o `docker ps` con 500.
 - Aplicaciones: 1 (E7-S5)
+
+### L-370 · Un dato que "solo vale para el próximo wake" necesita una condición que lo ate a su causa · 2026-10-16 · estado: ACTIVA
+- Síntoma: en E7-S5, `needs_human_question` nunca se borra y el worker la ponía en L2 en todo wake tras una reapertura. Un issue que antes había preguntado algo y después se bloqueó por otro motivo volvía a mostrar la pregunta vieja. Si el humano dejaba un comentario sobre el bloqueo nuevo, el agente lo leía como respuesta a la pregunta vieja.
+- Causa raíz: la condición miraba solo el motivo del reencolado (`Reopen`) y que la columna tuviera algo, no que esa reapertura contestara la pregunta.
+- Regla: un dato de terceros que entra al prompt "solo en el wake que sigue a X" se ata a X de forma comprobable (acá: la corrida anterior terminó con `driver_outcome = needs_human`), y se prueba con un test que pasa por otro camino hacia el mismo motivo de reencolado.
+- Trigger: una columna de escritura única o persistente que alimenta L2 según `requeue_reason`.
+- Aplicaciones: 1 (QA de E7-S5)
+
+### L-371 · Al portar a main un módulo que la rama movió de crate, los cambios de main van al crate nuevo · 2026-10-16 · estado: ACTIVA
+- Síntoma: el merge de main en E7-S5 chocó en `channels-slack/src/notify.rs`, que la rama había vaciado hacia `ak-notify`, mientras main (E5-S5) le había sumado `Event.source`, la ruta en tiempo real de `model.*` y campos nuevos.
+- Causa raíz: git resuelve por archivo; quedarse con "ours" en el conflicto pierde en silencio lo que main sumó.
+- Regla: ante un conflicto en un archivo que la rama movió, se mira `git diff <merge-base> main -- <archivo>` y se porta cada cambio de main al lugar nuevo, con su test.
+- Trigger: conflicto de merge en un archivo que la rama redujo a reexportaciones.
+- Aplicaciones: 1 (QA de E7-S5)
+

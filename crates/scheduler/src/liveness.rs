@@ -171,16 +171,8 @@ async fn previous_run_needed_human(
     conn: &mut ak_store::PgConnection,
     lease: &Lease,
 ) -> Result<bool, SchedulerError> {
-    let previous: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT driver_outcome FROM runs
-         WHERE issue_id = $1 AND id <> $2 AND ended_at IS NOT NULL
-         ORDER BY started_at DESC, id DESC LIMIT 1",
-    )
-    .bind(lease.issue_id.as_uuid())
-    .bind(lease.run_id.as_uuid())
-    .fetch_optional(&mut *conn)
-    .await?;
-    Ok(previous.flatten().as_deref() == Some(NEEDS_HUMAN_OUTCOME))
+    let previous = runs::previous_driver_outcome(conn, lease.issue_id, lease.run_id).await?;
+    Ok(previous.as_deref() == Some(NEEDS_HUMAN_OUTCOME))
 }
 
 /// `runs.driver_outcome` de una corrida que terminó con `AK-NEEDS-HUMAN` aceptado.

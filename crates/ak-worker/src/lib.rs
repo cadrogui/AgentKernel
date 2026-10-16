@@ -1397,6 +1397,14 @@ impl Worker {
                 summary: update.summary.clone(),
             });
         }
+        // La pregunta de `AK-NEEDS-HUMAN` entra solo si esta reapertura la contesta: la corrida
+        // anterior terminó con el marcador. `needs_human_question` no se borra al reabrir, así
+        // que una reapertura por otro bloqueo no puede mostrar una pregunta vieja (QA de E7-S5).
+        let answers_needs_human = job.requeue_reason == Some(issues::RequeueReason::Reopen)
+            && runs::previous_driver_outcome(&mut conn, lease.issue_id, lease.run_id)
+                .await?
+                .as_deref()
+                == Some(ak_scheduler::NEEDS_HUMAN_OUTCOME);
         // Proyecto: el `subject` del evento de origen. Sin fuente de briefs todavía (ADR-0025).
         let subject = origin.map(|o| o.event.subject).unwrap_or_default();
         // El `subject` lo controla un tercero: lo que no es una línea segura no entra en L1
@@ -1421,8 +1429,8 @@ impl Worker {
             events,
             rejected_project_fields: rejected,
             // Solo en el wake que sigue a una reapertura humana (ADR-0034 §4).
-            human_exchange: match (&job.requeue_reason, &issue.needs_human_question) {
-                (Some(issues::RequeueReason::Reopen), Some(question)) => Some(HumanExchange {
+            human_exchange: match &issue.needs_human_question {
+                Some(question) if answers_needs_human => Some(HumanExchange {
                     question: question.clone(),
                     answer: issue.human_answer.clone(),
                 }),
