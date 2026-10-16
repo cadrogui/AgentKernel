@@ -473,7 +473,7 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - el tope de 48 KiB del veredicto evita que un issue quede trabado en `verifying`;
   - el worker ya no se bloquea con sus propios `ak-verify-*` huérfanos.
   
-  641 tests y 15 de sandbox en verde. Los hallazgos de diseño pasan a la historia nueva **E8-S6** (endurecimiento de verificadores, requisito antes de usar `diff` en R2). Uso: semana 24 %, sesión 30 %.
+  641 tests y 15 de sandbox en verde. Los hallazgos de diseño pasan a la historia nueva **E8-S7** (endurecimiento de verificadores, requisito antes de usar `diff` en R2). Uso: semana 24 %, sesión 30 %.
 - **E6-S5:** el coder integró main hasta `795b1e4`, metió `ak-pep` en la imagen real y agregó la guarda `proc_environ` (H15). Hay 649 tests y 22 de sandbox en verde, y `sandbox-verify` da ok. Pasó a QA (L-410+, 5449). Hay un borrador en `versions.toml` (D13).
 - **Mergeada E6-S5** (`9bd0040`): QA aprobó con un fix. El worker abría el log del PEP aunque el agente lo hubiera cambiado por un FIFO o un symlink: con un FIFO se colgaba y con un symlink leía un archivo del host (L-410). Hay 650 tests y 22 de sandbox en verde, y `sandbox-verify` da ok. Los bypasses que encontró QA pasan a H17. Uso: semana 25 %, sesión 37 %.
 - **Las 6 pendientes de la fase 1 quedaron en main** (E4-S6, E3-S6, E7-S5, E6-S4, E8-S1, E6-S5). Hay que reconstruir `ak-sandbox:dev` (`just sandbox-build`) para que traiga `ak-pep` y el hook de E3-S6.
@@ -484,7 +484,7 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 - **Tanda 6 lanzada (4 agentes):**
   - E6-S3+E7-S2, saga de aprobación R3 y tarjetas en Slack (ADR-0047, L-420+, 2026101710xxxx, 5450);
   - E3-S2, credenciales en el sandbox, más los riesgos de D12 y `AK_ENV` obligatoria (ADR-0048, L-430+, 5451);
-  - E8-S6, endurecimiento de verificadores (L-440+, 5452);
+  - E8-S7, endurecimiento de verificadores (L-440+, 5452);
   - decisiones D2/D3/D4/D11/D13/H0 (L-450+, 5453).
 - **Mergeada E3-S2** (`b138b46`): QA aprobó y corrigió 3 fugas de credenciales:
   - un secreto de menos de 8 bytes, o con caracteres escapados, no se redactaba; ahora se niega;
@@ -493,3 +493,9 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   
   666 tests y 24 de sandbox en verde. La renovación en caliente (criterio 2) queda pendiente de la decisión H18. Uso: semana 33 %, sesión 46 %.
 - **Mergeadas las decisiones del usuario** (`eb96ec6`, QA ok): D3, D4, D11, D2/D13 (como borrador) y H0, con la guarda lista pero sin activar. QA cerró varios bypasses de H0 y dejó los huecos de la lista negra en revisión humana. 673 tests y 24 de sandbox en verde, `sandbox-verify` ok. Hay que reconstruir `ak-sandbox:dev`. Uso: semana 35 %, sesión 58 %.
+- **Mergeada E8-S7** (`6e00099`, renumerada desde E8-S6): QA aprobó con 3 fixes:
+  - el contenedor del verificador quedaba huérfano si el tope llegaba antes de crearlo (era la causa del test intermitente);
+  - se aceptaban rutas prohibidas degeneradas;
+  - un gitlink reemplazado por un symlink no se detectaba.
+  
+  25 tests de sandbox en verde. Los hallazgos de diseño pasan a la nueva **E8-S8** (verificar lo publicado). Tests de rendimiento intermitentes bajo carga: `loading_and_deciding_takes_well_under_100ms` y `hostile_prometheus_answers_are_bounded`. Uso: semana 38 %, sesión 76 % (ventana de 5 h); no se lanzan agentes nuevos hasta que baje la sesión.

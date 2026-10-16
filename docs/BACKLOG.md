@@ -695,6 +695,17 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 - Criterios de aceptación: un test por vía de los seis puntos, que falle sin el fix.
 - Estado (2026-10-17): implementada en la rama `e8s6` (ADR-0042 actualizado, migración `20261017120000_verification_leases`); cada vía con su test y prueba de mutación. Se llamó E8-S6 en la rama `e8s6` hasta el QA; se renumeró a E8-S7 porque E8-S6 es la revisión cruzada (fase 3).
 
+### E8-S8 · Verificar lo publicado, no solo el árbol local (hallazgos de QA de E8-S7)
+- Fase 1 / Sprint 4 · 5 puntos · Depende de: E8-S7. Requisito antes de usar `diff` o `github_checks` para un cambio R2.
+- Rust, `crates/verifiers`, `crates/store`
+- Alcance (QA del 2026-10-16, riesgos pendientes en ADR-0042):
+  - D1: el diff también compara la base contra el `after` de cada push propio de la corrida y falla cerrado si ese objeto no está en el repo local. Hoy un `commit --amend` después del push, otra rama, `stash` o un HEAD despegado esconden lo publicado.
+  - D2: tope de bytes cambiados, además del de líneas. Hoy un archivo de 3 MB en una sola línea cuenta como 1 línea.
+  - D3: `agent_pushes` ata el push a la corrida (ventana `[started_at, ended_at]` y la identidad de la corrida), no solo al tenant y al repo.
+  - D4: los checks requeridos se atan al `app.id` que los publica, y `required_checks` es obligatorio para R2.
+  - Menor: si el latido se pierde, se cortan los verificadores en curso.
+- Criterios de aceptación: un test por vía, que falle sin el fix.
+
 ### E8-S2 · Canary y rollback automático (R2)
 - Fase 1 / Sprint 4 · 8 puntos · Depende de: E8-S1, E6-S2
 - Rust, `crates/verifiers`
