@@ -8,6 +8,8 @@ use serde::Deserialize;
 
 /// Tope de verificadores por rol (acota tiempo de verificación y tamaño del veredicto).
 pub const MAX_VERIFIERS: usize = 20;
+const MAX_FORBIDDEN_PATHS: usize = 50;
+const MAX_REQUIRED_CHECKS: usize = 50;
 const MAX_TIMEOUT_SECS: u64 = 3600;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -38,11 +40,16 @@ pub enum VerifierSpec {
         #[serde(default)]
         timeout_secs: Option<u64>,
     },
-    /// Estado de los checks de GitHub del commit del último evento de GitHub del issue.
+    /// Estado de los checks de GitHub del commit que empujó el agente durante la corrida
+    /// (evento `push` firmado de su propia identidad, ADR-0042).
     GithubChecks {
         name: String,
         /// `owner/repo`.
         repo: String,
+        /// Checks que tienen que terminar en `success`. Sin lista, hace falta al menos un
+        /// `success` (todo `skipped` o `neutral` no es verde).
+        #[serde(default)]
+        required_checks: Vec<String>,
         #[serde(default)]
         timeout_secs: Option<u64>,
     },
@@ -153,12 +160,12 @@ pub fn parse_role(src: &str, origin: &str) -> Result<Vec<VerifierSpec>, SpecErro
                         "{name}: base {base:?} no es una referencia válida"
                     )));
                 }
-                if forbidden_paths
-                    .iter()
-                    .any(|p| p.trim().is_empty() || p.starts_with('/'))
+                if forbidden_paths.len() > MAX_FORBIDDEN_PATHS
+                    || !forbidden_paths.iter().all(|p| is_forbidden_path(p))
                 {
                     return Err(invalid(format!(
-                        "{name}: forbidden_paths son rutas relativas a la raíz del repo"
+                        "{name}: forbidden_paths son rutas literales relativas a la raíz del repo \
+                         (sin globs `*?[`, `\\`, `..` ni caracteres de control; hasta {MAX_FORBIDDEN_PATHS})"
                     )));
                 }
                 if forbidden_paths.is_empty() && max_files.is_none() && max_changed_lines.is_none()
@@ -166,9 +173,22 @@ pub fn parse_role(src: &str, origin: &str) -> Result<Vec<VerifierSpec>, SpecErro
                     return Err(invalid(format!("{name}: el diff no declara ninguna regla")));
                 }
             }
-            VerifierSpec::GithubChecks { repo, .. } => {
+            VerifierSpec::GithubChecks {
+                repo,
+                required_checks,
+                ..
+            } => {
                 if !is_repo(repo) {
                     return Err(invalid(format!("{name}: repo {repo:?} no es owner/nombre")));
+                }
+                if required_checks.len() > MAX_REQUIRED_CHECKS
+                    || required_checks.iter().any(|c| {
+                        c.trim().is_empty() || c.len() > 200 || c.chars().any(char::is_control)
+                    })
+                {
+                    return Err(invalid(format!(
+                        "{name}: required_checks son nombres de checks (hasta {MAX_REQUIRED_CHECKS})"
+                    )));
                 }
             }
         }
@@ -199,6 +219,17 @@ pub(crate) fn is_relative_dir(dir: &str) -> bool {
         && !dir.starts_with('-')
         && !dir.split('/').any(|part| part == "..")
         && safe_chars(dir, &[])
+}
+
+/// Las reglas comparan rutas literales (`path_matches`): un glob nunca coincidiría y dejaría la
+/// regla sin efecto, así que se rechaza al cargar.
+pub(crate) fn is_forbidden_path(path: &str) -> bool {
+    let trimmed = path.trim_start_matches("./");
+    !trimmed.trim().is_empty()
+        && path.len() <= 200
+        && !path.starts_with('/')
+        && !path.chars().any(|c| c.is_control() || "*?[\\".contains(c))
+        && !trimmed.split('/').any(|part| part == "..")
 }
 
 pub(crate) fn is_git_ref(base: &str) -> bool {
@@ -273,6 +304,40 @@ name = "p"
         assert!(parse_role("name = \"x\"\n", "x").unwrap().is_empty());
     }
 
+    /// E8-S6: un glob en `forbidden_paths` nunca coincide con `path_matches` (compara rutas
+    /// literales) y la regla quedaba sin efecto en silencio.
+    #[test]
+    fn forbidden_paths_reject_globs_and_odd_paths() {
+        let spec = |path: &str| {
+            format!(
+                "[[verifiers]]\nname = \"d\"\nkind = \"diff\"\nbase = \"main\"\nforbidden_paths = [{}]",
+                toml::Value::String(path.to_owned())
+            )
+        };
+        for bad in [
+            "infra/*",
+            "infra/prod/*.tf",
+            "infra/pro?",
+            "infra/[a-z]rod",
+            "infra\\prod",
+            "infra/../secrets",
+            "./",
+            "a\nb",
+            "/etc",
+            "",
+        ] {
+            assert!(parse_role(&spec(bad), "r").is_err(), "{bad:?}");
+        }
+        for good in [
+            "infra/prod/",
+            "infra/prod",
+            "./infra/prod/",
+            ".github/workflows/",
+        ] {
+            assert!(parse_role(&spec(good), "r").is_ok(), "{good:?}");
+        }
+    }
+
     #[test]
     fn rejects_invalid_specs() {
         for bad in [
@@ -291,6 +356,7 @@ name = "p"
             "[[verifiers]]\nname = \"d\"\nkind = \"diff\"\nbase = \"main\"\nforbidden_paths = [\"/etc\"]",
             "[[verifiers]]\nname = \"c\"\nkind = \"github_checks\"\nrepo = \"acme\"",
             "[[verifiers]]\nname = \"c\"\nkind = \"github_checks\"\nrepo = \"acme/../x\"",
+            "[[verifiers]]\nname = \"c\"\nkind = \"github_checks\"\nrepo = \"a/b\"\nrequired_checks = [\" \"]",
         ] {
             assert!(parse_role(bad, "r").is_err(), "{bad}");
         }
