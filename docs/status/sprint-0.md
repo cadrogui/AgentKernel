@@ -474,3 +474,4 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - el worker ya no se bloquea con sus propios `ak-verify-*` huérfanos.
   
   641 tests y 15 de sandbox en verde. Los hallazgos de diseño pasan a la historia nueva **E8-S6** (endurecimiento de verificadores, requisito antes de usar `diff` en R2). Uso: semana 24 %, sesión 30 %.
+- **E6-S5:** el coder integró main hasta `795b1e4`, metió `ak-pep` en la imagen real y agregó la guarda `proc_environ` (H15). Hay 649 tests y 22 de sandbox en verde, y `sandbox-verify` da ok. Pasó a QA (L-410+, 5449). Hay un borrador en `versions.toml` (D13).
