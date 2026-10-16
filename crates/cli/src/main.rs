@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use ak_cli::{
     ApiClient, CliError, Command, EXIT_OK, OPERATOR_URL_VAR, Transport, add_hook, budget_report,
     create_key, disable_hook, parse_args, policy_check, render_budgets, reset_breaker, revoke_key,
-    run_api, set_budget,
+    run_api, set_budget, sync_credentials,
 };
 use ak_domain::TenantId;
 use ak_hooks::HooksConfig;
@@ -171,6 +171,24 @@ async fn admin(command: Command, json: bool) -> Result<(), CliError> {
         Command::DisableHook { name, by } => disable_hook(&pool, &name, &by)
             .await
             .map(|()| println!("hook {name} deshabilitado")),
+        Command::SyncCredentials { file, by } => match ak_cli::load_credential_catalog(&file) {
+            Err(err) => Err(err),
+            Ok(catalog) => sync_credentials(&pool, &catalog, &by)
+                .await
+                .and_then(|report| {
+                    if json {
+                        println!("{}", serde_json::to_string(&report)?);
+                    } else {
+                        println!(
+                            "catálogo de credenciales: {} con cambios, {} sin cambios, {} quitadas",
+                            report.changed.len(),
+                            report.unchanged.len(),
+                            report.removed.len()
+                        );
+                    }
+                    Ok(())
+                }),
+        },
         other => Err(CliError::Usage(format!(
             "{other:?} no es un comando de administración"
         ))),

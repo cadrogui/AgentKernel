@@ -291,6 +291,20 @@ action = "ignore"
 reason = "auditoría de decisiones del PDP (E6-S2); la aprobación R3 la maneja la saga (E6-S3)"
 
 [[rule]]
+name = "credentials"
+kind = "credential.*"
+source = "internal"
+action = "ignore"
+reason = "auditoría de emisión y revocación de credenciales del broker (E6-S4)"
+
+[[rule]]
+name = "broker-denials"
+kind = "broker.*"
+source = "internal"
+action = "ignore"
+reason = "auditoría de rechazos del broker de credenciales (E6-S4)"
+
+[[rule]]
 name = "job-failed"
 kind = "job.failed"
 source = "internal"
