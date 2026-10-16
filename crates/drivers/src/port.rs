@@ -82,6 +82,10 @@ pub struct RunRequest {
     pub task: String,
     pub resume_session: Option<String>,
     pub env: SandboxEnv,
+    /// Credenciales que emitió el broker para la corrida (E3-S2, ADR-0048): llegan al proceso
+    /// después del filtro del proveedor (su nombre ya pasó la lista negra del catálogo) y
+    /// redactan todo texto igual que `env`. Nunca van a un archivo ni al spool.
+    pub credentials: SandboxEnv,
     /// Tope de tiempo de la corrida. Al vencer se mata el grupo de procesos completo y la
     /// corrida termina `Failed(Timeout)` con el uso medido hasta ese momento.
     pub timeout: Duration,
@@ -102,6 +106,18 @@ pub struct RunRequest {
     /// Aviso de cada turno del loop principal apenas cierra, con su uso redactado. Lo usa la
     /// guarda de presupuesto para cortar antes del turno siguiente (ADR-0030).
     pub on_turn: Option<Sender<TurnUsage>>,
+}
+
+impl RunRequest {
+    /// Entorno con el que se redacta todo texto del proceso: el del pedido más las credenciales
+    /// (invariante 5).
+    pub fn redactor(&self) -> SandboxEnv {
+        let mut all = self.env.clone();
+        for (name, value) in self.credentials.iter() {
+            all.set(name, value);
+        }
+        all
+    }
 }
 
 /// Bandera de aborto compartida entre el worker (async) y el arnés (síncrono).

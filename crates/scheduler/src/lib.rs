@@ -217,6 +217,9 @@ pub enum JobOutcome {
     /// No se pudo compilar el contexto (E10-S1): no reintentable. Job → `failed`, issue →
     /// `blocked` con `context_error`.
     ContextError,
+    /// El broker no entregó una credencial que el rol declara (E3-S2, ADR-0048): no
+    /// reintentable. Job → `failed`, issue → `blocked` con `credential_denied`.
+    CredentialDenied,
     /// La cuota de la suscripción cortó la corrida (E4-S6, ADR-0033 §1): el job vuelve a la
     /// cola sin consumir intento ni contar para el breaker; lo retiene el hold del rol.
     QuotaDeferred,
@@ -876,9 +879,13 @@ impl Scheduler {
                 RunEvent::AbortBudget,
                 RunOutcome::AbortedBudget,
             ),
-            JobOutcome::ContextError => {
-                let transition =
-                    jobs::release_unrecoverable(&mut tx, job.id, BlockReason::ContextError).await?;
+            JobOutcome::ContextError | JobOutcome::CredentialDenied => {
+                let reason = if outcome == JobOutcome::ContextError {
+                    BlockReason::ContextError
+                } else {
+                    BlockReason::CredentialDenied
+                };
+                let transition = jobs::release_unrecoverable(&mut tx, job.id, reason).await?;
                 let finished = end_run(
                     &mut tx,
                     &job,

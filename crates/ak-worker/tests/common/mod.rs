@@ -111,6 +111,8 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         bulkheads: ak_scheduler::Bulkheads::default(),
         policies_dir: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policies"),
         policy_env: "dev".into(),
+        credentials_dir: None,
+        static_credentials: SandboxEnv::new(),
         cache_by_role: std::collections::BTreeMap::new(),
     };
     Setup {
@@ -174,6 +176,48 @@ pub async fn issue(pool: &PgPool, id: IssueId) -> issues::IssueRecord {
 
 pub async fn count(pool: &PgPool, sql: &str) -> i64 {
     sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+}
+
+/// Carga el catálogo de credenciales del repo en la base con el rol administrativo, como
+/// `akctl credentials sync` (la app solo lo lee).
+pub async fn load_credential_catalog(pool: &PgPool) {
+    let admin = ak_store::connect_with(
+        ak_store::admin_options_for(&pool.connect_options()).unwrap(),
+        1,
+    )
+    .await
+    .unwrap();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policies");
+    let catalog = ak_broker::Catalog::load_dir(&dir).unwrap();
+    let mut conn = admin.acquire().await.unwrap();
+    for spec in catalog.specs() {
+        ak_store::credentials::catalog_set(&mut conn, &spec.to_entry(), "test")
+            .await
+            .unwrap();
+    }
+}
+
+/// Rol de prueba que declara credenciales del catálogo (E3-S2).
+pub fn write_role_with_credentials(roles: &TempDir, credentials: &[&str]) {
+    let list = credentials
+        .iter()
+        .map(|c| format!("{c:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    write_role(
+        roles,
+        &format!(
+            "name = \"{ROLE}\"\n\
+             tools = [\"Bash\", \"Read\", \"Edit\"]\n\
+             credentials = [{list}]\n\
+             [[profiles]]\n\
+             name = \"dev-subscription\"\n\
+             harness = \"claude_code_cli\"\n\
+             provider = \"subscription\"\n\
+             model = \"claude-sonnet-5-5\"\n\
+             max_turns = 30\n"
+        ),
+    );
 }
 
 /// Reemplaza el rol de prueba (p. ej. para declarar varios perfiles o `fallback_profile`).
