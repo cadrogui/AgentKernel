@@ -1153,3 +1153,31 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: los patrones de mutación se copian del archivo DESPUÉS de `cargo fmt`, y el script cuenta un patrón ausente como sobreviviente (nunca como pasada) para que el error se vea.
 - Trigger: escribir un `mutate.py` con reemplazos literales sobre código Rust.
 - Aplicaciones: 1
+
+### L-480 · Matar el cliente `docker run` no cancela el `create`: el contenedor aparece después · 2026-10-17 · estado: ACTIVA
+- Síntoma: QA de E8-S7: `verifiers_run_in_their_own_container_with_less_privileges` fallaba a veces con un `ak-verify-*` sobrante. Con un tope de 20–50 ms, el contenedor aparecía DESPUÉS de `finish` y el siguiente verificador de la corrida fallaba con `Conflict` por el nombre.
+- Causa raíz: `finish` miraba una sola vez si el contenedor existía; con carga, el `create` tarda más que el tope de 2 s del verificador `cuelga`, el cliente muere y el daemon lo crea igual.
+- Regla: al cerrar un sandbox con nombre que no aparece, primero matar al cliente y después esperar un rato acotado a que aparezca para borrarlo; probarlo con topes de milisegundos en un test de Docker.
+- Trigger: código que lanza `docker run --name` y lo mata por tope o cancelación.
+- Aplicaciones: 1
+
+### L-481 · Una regla por ruta literal que git nunca escribe queda sin efecto en silencio · 2026-10-17 · estado: ACTIVA
+- Síntoma: QA de E8-S7: tras rechazar los globs, `infra//prod`, `infra/./prod` o `infra/prod/ ` seguían pasando la validación y nunca coincidían con `path_matches`.
+- Causa raíz: el validador listaba lo prohibido (globs, `..`) en vez de exigir la forma que git produce.
+- Regla: un validador de rutas que se comparan con salidas de git exige la forma canónica (segmentos no vacíos, sin `.`/`..`, sin espacios al borde), con un caso de test por forma rechazada.
+- Trigger: un campo de spec con rutas que se comparan por texto contra `ls-files`, `diff` o `ls-tree`.
+- Aplicaciones: 1
+
+### L-482 · "No se pudo medir" no es "cero" · 2026-10-17 · estado: ACTIVA
+- Síntoma: QA de E8-S7: un repo anidado commiteado como gitlink y reemplazado por un symlink contaba `0 0 0` archivos y pasaba `max_files`.
+- Causa raíz: la rama `else` del script de conteo devolvía ceros en vez de un valor que el parser rechace.
+- Regla: en un verificador, toda rama que no puede medir devuelve algo que el parser rechaza (falla cerrado), nunca un valor neutro.
+- Trigger: un script de verificación con `if ... else echo 0`.
+- Aplicaciones: 1
+
+### L-483 · Un lease nuevo se prueba con los dos competidores a la vez, no en secuencia · 2026-10-17 · estado: ACTIVA
+- Síntoma: los tests del lease de verificación probaban reaper y veredicto tardío uno después del otro; no mostraban qué pasa si llegan juntos.
+- Causa raíz: la exclusión depende del lock del issue más el borrado de la fila del lease, y eso solo se ve con transacciones concurrentes.
+- Regla: todo lease con reaper lleva un test con `tokio::join!` de reaper(s) y dueño en varias vueltas, y verifica una sola fila de resultado por corrida (en QA salió 12/0 y 9/3: las dos ramas se ejercen).
+- Trigger: una tabla de lease nueva o un reaper nuevo.
+- Aplicaciones: 1
