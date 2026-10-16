@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use ak_api::{ApiState, Scope};
 use ak_domain::{
-    CacheTtl, CorrelationId, EventId, IssueEvent, IssueState, JobEvent, TenantId, Usage,
+    CacheTtl, CorrelationId, EventId, IssueEvent, IssueState, JobEvent, RunId, TenantId, Usage,
 };
 use ak_ledger::{EntryDraft, LedgerRepository, PriceTable, PriceVersion};
 use ak_store::issues::{self, IssueRecord, IssueRequest};
@@ -393,6 +393,88 @@ async fn revoked_key_is_rejected_and_revocation_is_audited(pool: PgPool) {
         let text = p.to_string();
         assert!(!text.contains(secret) && !text.contains("sha256"), "{text}");
     }
+}
+
+/// E7-S5: el estado visible del agente sale en `GET /v1/issues`, la señal de vida en
+/// `GET /v1/runs`, los workers en `GET /v1/stats`, y la reapertura acepta la respuesta humana.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn agent_state_liveness_and_reopen_with_an_answer(pool: PgPool) {
+    let api = Api::new(&pool).await;
+    let (issue, run, _) = leased_with_run(&pool, api.tenant, "en curso").await;
+    {
+        let mut conn = api.app.acquire().await.unwrap();
+        ak_store::runs::record_activity(&mut conn, RunId::from_uuid(run), Some("Bash"))
+            .await
+            .unwrap();
+        ak_store::workers::beat(&mut conn, "w-api", "host", "0.0.0", Utc::now())
+            .await
+            .unwrap();
+    }
+    let read = api.key(api.tenant, "ana", &[Scope::Read]).await;
+    let (status, body) = api
+        .call(
+            Method::GET,
+            &format!("/v1/issues/{}", issue.id),
+            Some(&read),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["agent_state"],
+        json!({ "state": "working", "reason": null })
+    );
+    let (_, body) = api.call(Method::GET, "/v1/runs", Some(&read), None).await;
+    assert_eq!(body["items"][0]["current_tool"], "Bash");
+    assert!(body["items"][0]["last_activity_at"].is_string(), "{body}");
+    let (_, body) = api.call(Method::GET, "/v1/stats", Some(&read), None).await;
+    assert_eq!(body["workers"][0]["worker_id"], "w-api");
+
+    let blocked = blocked_issue(&pool, api.tenant).await;
+    let operate = api.key(api.tenant, "carla", &[Scope::Operate]).await;
+    let uri = format!("/v1/issues/{}/reopen", blocked.id);
+    let (status, body) = api
+        .call(
+            Method::POST,
+            &uri,
+            Some(&operate),
+            Some(json!({ "comment": "x".repeat(4001) })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = api
+        .call(
+            Method::POST,
+            &uri,
+            Some(&operate),
+            Some(json!({ "comment": "Archivala", "otro": 1 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = api
+        .call(
+            Method::POST,
+            &uri,
+            Some(&operate),
+            Some(json!({ "comment": "Archivala" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["agent_state"]["state"], "queued");
+    let answer: Option<String> =
+        sqlx::query_scalar("SELECT human_answer FROM issues WHERE id = $1")
+            .bind(blocked.id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(answer.as_deref(), Some("Archivala"));
+    let answered: bool = sqlx::query_scalar(
+        "SELECT (payload->>'answered')::boolean FROM events WHERE kind = 'issue.reopened'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(answered);
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
@@ -859,7 +941,7 @@ async fn reopen_records_the_key_and_the_database_checks_it(pool: PgPool) {
         ),
     ];
     for (case, prefix, secret, code) in cases {
-        let err = issues::reopen_with_key(&mut conn, other.id, prefix, secret)
+        let err = issues::reopen_with_key(&mut conn, other.id, prefix, secret, None)
             .await
             .unwrap_err();
         let ak_store::StoreError::Db(err) = err else {
@@ -885,7 +967,7 @@ async fn reopen_records_the_key_and_the_database_checks_it(pool: PgPool) {
     );
 
     // Con el secreto correcto, la app sí reabre (es el camino de la API).
-    issues::reopen_with_key(&mut conn, other.id, &operate[3..19], &operate[20..])
+    issues::reopen_with_key(&mut conn, other.id, &operate[3..19], &operate[20..], None)
         .await
         .unwrap();
     assert_eq!(

@@ -81,6 +81,7 @@ fn result_with(outcome: RunOutcome) -> RunResult {
         directive: None,
         handoff: None,
         retry: None,
+        needs_human: None,
     }
 }
 

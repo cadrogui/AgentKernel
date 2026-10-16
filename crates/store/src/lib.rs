@@ -25,6 +25,7 @@ pub mod quota;
 pub mod reports;
 pub mod runs;
 pub mod traces;
+pub mod workers;
 
 use std::time::Duration;
 

@@ -15,7 +15,7 @@ pub const DEFAULT_APPROVERS_FILE: &str = "policies/approvers.toml";
 pub const DEFAULT_POLL: Duration = Duration::from_secs(1);
 pub const DEFAULT_DIGEST: Duration = Duration::from_secs(3600);
 /// Prefijos de `kind` que salen en tiempo real (E7-S3): incidentes, aprobaciones y breakers.
-pub const DEFAULT_REALTIME: &[&str] = &["incident.", "approval.", "breaker."];
+pub const DEFAULT_REALTIME: &[&str] = ak_notify::DEFAULT_REALTIME;
 
 /// Dónde empieza a leer el log de eventos cuando no hay cursor guardado.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
