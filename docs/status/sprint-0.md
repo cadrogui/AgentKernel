@@ -467,3 +467,4 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 - **E7-S5:** QA aprobó, pero el merge chocó con E3-S6. Se abortó y QA está reintegrando main.
 - **E6-S5:** el coder integra main con E3-S6 y agrega ak-pep a la imagen (L-400+, 5447).
 - **Mergeada E7-S5** (`a05d786`): QA aprobó con D1 (la pregunta needs_human vieja ya no vuelve a L2) y D2 (`waiting{quota}` usa los holds de E4-S6), sobre el árbol integrado con E3-S6. 601 tests en verde. Uso antes del merge: semana 23 %, sesión 24 %.
+- **Mergeada E6-S4** (`2cbdc6d`): QA aprobó con un fix. `append_event` volvía a dejar escribir `agent.*`, porque E6-S4 partía de una versión vieja; la migración `20261016150000` combina las reservas (L-390, el segundo caso del patrón L-340). 613 tests en verde. Los borradores de `policies/credentials.*` quedan en D12 de revisión humana. Uso: semana 24 %, sesión 28 %.
