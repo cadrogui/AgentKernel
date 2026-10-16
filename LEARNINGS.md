@@ -979,6 +979,27 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un fix que depende del estado del workspace antes de la corrida.
 - Aplicaciones: 1
 
+### L-363 · La evidencia redactaba las salidas de los comandos pero no las rutas del diff · 2026-10-16 · estado: ACTIVA
+- Síntoma: QA de E8-S1: un archivo `infra/prod/<token>.tf` dejaba el token del agente en `verifications.verdict`, en el log `verificación` del worker y en L2 del wake siguiente.
+- Causa raíz: la redacción vivía en `SandboxExec` (stdout/stderr); `DiffCheck::evaluate` y `GithubChecks` arman evidencia con datos que también controla el agente (nombres de archivo, nombres de checks) y no pasaban por ella.
+- Regla: redactar en el punto por donde sale TODO (el JSON completo del resultado en `Suite::run`), no en cada productor de datos. Todo campo con texto que eligió el agente o un tercero es candidato a llevar un secreto.
+- Trigger: un struct de evidencia/reporte que se persiste o se loguea y junta datos de varias fuentes.
+- Aplicaciones: 1
+
+### L-364 · Un CHECK de tamaño en la base más una fila obligatoria para transicionar es un DoS · 2026-10-16 · estado: ACTIVA
+- Síntoma: QA de E8-S1: 3 comandos con salida de bytes de control (6 bytes cada uno en JSON) y rutas largas dieron un veredicto de 76 KB; el CHECK de 64 KiB de `verifications` lo rechazaba, `record_verification` devolvía error y el issue quedaba en `verifying` para siempre.
+- Causa raíz: el tope existía solo en la base. Los topes "por salida" (1 KiB de cola) no acotan el total: el escape JSON multiplica y la cantidad de checks y rutas suma.
+- Regla: si la base acota un campo y sin esa fila no hay transición, el productor acota antes con margen (48 KiB contra 64 KiB) y de forma que nunca falle (reemplazar evidencia por un marcador `ak_truncated`). Probar con el peor caso de escape, no con texto ASCII.
+- Trigger: una migración con `octet_length(...) <=` o un CHECK sobre JSON que escribe el worker con datos de una corrida.
+- Aplicaciones: 1
+
+### L-365 · Dos ramas en paralelo: una agrega un contenedor `ak-verify-*` y la otra una lista blanca por prefijo `ak-run-` · 2026-10-16 · estado: ACTIVA
+- Síntoma: al integrar E3-S6 en E8-S1 compiló todo, pero un `ak-verify-*` propio que dejara un worker caído en la red del sandbox impedía que el worker arrancara (`check_network_members` corre antes de `recover`).
+- Causa raíz: el chequeo de E3-S6 reconoce los contenedores propios por prefijo de nombre; E8-S1 creó un nombre nuevo en paralelo y git no ve el conflicto semántico.
+- Regla: al integrar una rama que crea un nombre de recurso nuevo (contenedor, red, etiqueta), buscar en el árbol integrado los filtros por prefijo del nombre viejo (`grep -rn '"ak-run-'`) y decidir caso por caso.
+- Trigger: merge de main sobre una rama que agrega `*_container_name` o etiquetas Docker.
+- Aplicaciones: 1
+
 ### L-380 · `docker network inspect` solo lista los contenedores que corren · 2026-10-16 · estado: ACTIVA
 - Síntoma: en QA de E3-S6, un contenedor creado (o detenido) conectado a la red del sandbox no aparecía en `DockerLauncher::check_network_members` y el worker arrancaba; con `--restart` ese contenedor entra a la red después de la verificación.
 - Causa raíz: `.Containers` de `network inspect` son los endpoints activos; un contenedor detenido no tiene endpoint aunque la red esté en su configuración.
