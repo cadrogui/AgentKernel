@@ -475,3 +475,6 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   
   641 tests y 15 de sandbox en verde. Los hallazgos de diseño pasan a la historia nueva **E8-S6** (endurecimiento de verificadores, requisito antes de usar `diff` en R2). Uso: semana 24 %, sesión 30 %.
 - **E6-S5:** el coder integró main hasta `795b1e4`, metió `ak-pep` en la imagen real y agregó la guarda `proc_environ` (H15). Hay 649 tests y 22 de sandbox en verde, y `sandbox-verify` da ok. Pasó a QA (L-410+, 5449). Hay un borrador en `versions.toml` (D13).
+- **Mergeada E6-S5** (`9bd0040`): QA aprobó con un fix. El worker abría el log del PEP aunque el agente lo hubiera cambiado por un FIFO o un symlink: con un FIFO se colgaba y con un symlink leía un archivo del host (L-410). Hay 650 tests y 22 de sandbox en verde, y `sandbox-verify` da ok. Los bypasses que encontró QA pasan a H17. Uso: semana 25 %, sesión 37 %.
+- **Las 6 pendientes de la fase 1 quedaron en main** (E4-S6, E3-S6, E7-S5, E6-S4, E8-S1, E6-S5). Hay que reconstruir `ak-sandbox:dev` (`just sandbox-build`) para que traiga `ak-pep` y el hook de E3-S6.
+- Patrón repetido: dos ramas redefinían la misma función SQL (`job_dispatchable` y `append_event`; L-340 y L-390). La versión nueva siempre parte de la última migración de main, y la lista de condiciones o reservas queda cubierta por un test estructural.
