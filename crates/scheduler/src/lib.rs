@@ -12,6 +12,7 @@
 
 mod breaker;
 mod clock;
+mod liveness;
 pub mod objectives;
 pub mod quota;
 
@@ -36,9 +37,11 @@ use chrono::{DateTime, TimeDelta, Utc};
 
 pub use ak_store::cache::{CacheTtl, RoleCachePolicy, TtlPolicy, WakeStats};
 pub use ak_store::jobs::Bulkheads;
+pub use ak_store::runs::StalledRun;
 pub use ak_telemetry::Metrics;
 pub use breaker::{BreakerConfig, BreakerTrip};
 pub use clock::{Clock, ManualClock};
+pub use liveness::{NEEDS_HUMAN_OUTCOME, WorkerReport};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SchedulerError {

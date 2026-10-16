@@ -34,7 +34,7 @@ pub use decorators::{
 pub use env::SandboxEnv;
 pub use factory::{
     DEFAULT_MAX_READ_LINES, FactoryConfig, FactoryError, Profile, ProfileFactory, ProfileSpec,
-    Role, RoleBreaker,
+    Role, RoleAgent, RoleBreaker,
 };
 pub use handoff::{Handoff, RetryPlan};
 pub use kinds::{HarnessKind, ProviderKind};

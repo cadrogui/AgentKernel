@@ -19,7 +19,7 @@ use crate::auth::{CanApprove, CanOperate, CanRead};
 use crate::dto::{
     ApprovalDecision, CreateIssue, DeadLetter, DeadLetterPage, Event, EventFilterParams, EventPage,
     Issue, IssueFilterParams, IssuePage, LedgerEntryDto, LedgerFilterParams, LedgerPage,
-    PageParams, Role, RoleList, Run, RunFilterParams, RunPage, Stats, StatsParams,
+    PageParams, ReopenRequest, Role, RoleList, Run, RunFilterParams, RunPage, Stats, StatsParams,
 };
 use crate::error::{ApiError, ErrorBody};
 use crate::pagination;
@@ -29,6 +29,8 @@ pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
 pub const DEFAULT_MAX_PENDING_REENTRIES: u32 = 3;
 const MAX_ATTEMPTS_LIMIT: u32 = 20;
 const MAX_TITLE_LEN: usize = 500;
+/// Workers listados en `GET /v1/stats` (del latido más nuevo al más viejo).
+const MAX_WORKERS_LISTED: i64 = 50;
 
 fn query<T>(q: Result<Query<T>, QueryRejection>) -> Result<T, ApiError> {
     q.map(|Query(v)| v)
@@ -195,6 +197,7 @@ pub async fn create_issue(
 #[utoipa::path(
     post, path = "/v1/issues/{id}/reopen", tag = "issues",
     params(("id" = Uuid, Path, description = "Id del issue")),
+    request_body(content = Option<ReopenRequest>, description = "Respuesta humana opcional (ADR-0034 §4)"),
     responses(
         (status = 200, body = Issue),
         (status = 400, body = ErrorBody),
@@ -209,13 +212,32 @@ pub async fn reopen_issue(
     CanOperate(who): CanOperate,
     State(state): State<ApiState>,
     Path(id): Path<String>,
+    body: Result<Option<Json<ReopenRequest>>, JsonRejection>,
 ) -> Result<Json<Issue>, ApiError> {
     let id = IssueId::from_uuid(uuid(&id, "id")?);
+    let comment = match body {
+        Ok(body) => body.and_then(|Json(b)| b.comment),
+        Err(rejection) => return Err(ApiError::BadRequest(rejection.body_text())),
+    };
+    let comment = comment.filter(|c| !c.trim().is_empty());
+    if comment.as_ref().is_some_and(|c| c.chars().count() > 4000) {
+        return Err(ApiError::BadRequest(
+            "comment supera 4000 caracteres".to_owned(),
+        ));
+    }
     let mut tx = state.pool.begin().await?;
     let current = reports::issue_row(&mut tx, who.tenant, id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("el issue {id}")))?;
-    match issues::reopen_with_key(&mut tx, id, &who.prefix, who.proof.expose()).await {
+    match issues::reopen_with_key(
+        &mut tx,
+        id,
+        &who.prefix,
+        who.proof.expose(),
+        comment.as_deref(),
+    )
+    .await
+    {
         Ok(_) => {}
         Err(StoreError::IssueTransition(_)) => {
             return Err(ApiError::Conflict(format!(
@@ -498,7 +520,8 @@ pub async fn get_stats(
     let period = query(params)?.period.unwrap_or_default();
     let mut conn = state.pool.acquire().await?;
     let stats = reports::stats(&mut conn, who.tenant, period.into()).await?;
-    Ok(Json(Stats::from_store(period, stats)))
+    let workers = ak_store::workers::list(&mut conn, MAX_WORKERS_LISTED).await?;
+    Ok(Json(Stats::from_store(period, stats, workers)))
 }
 
 #[utoipa::path(

@@ -22,6 +22,8 @@ pub enum BlockReason {
     PendingEventsLimit,
     /// No se pudo compilar el contexto de la corrida (E10-S1): reintentar no lo arregla.
     ContextError,
+    /// La corrida pidió criterio humano con `AK-NEEDS-HUMAN` (ADR-0034 §4).
+    NeedsHuman,
 }
 
 impl BlockReason {
@@ -33,6 +35,7 @@ impl BlockReason {
             Self::ProviderUnavailable => "provider_unavailable",
             Self::PendingEventsLimit => "pending_events_limit",
             Self::ContextError => "context_error",
+            Self::NeedsHuman => "needs_human",
         }
     }
 
@@ -44,6 +47,7 @@ impl BlockReason {
             "provider_unavailable" => Self::ProviderUnavailable,
             "pending_events_limit" => Self::PendingEventsLimit,
             "context_error" => Self::ContextError,
+            "needs_human" => Self::NeedsHuman,
             _ => {
                 return Err(StoreError::Corrupt {
                     column: "block_reason",
@@ -238,6 +242,10 @@ pub struct IssueRecord {
     pub pause_reason: Option<PauseReason>,
     /// Último reset humano del breaker: las corridas anteriores no cuentan para dispararlo.
     pub breaker_reset_at: Option<DateTime<Utc>>,
+    /// Última pregunta de `AK-NEEDS-HUMAN` (ADR-0034 §4). Dato de terceros: va cercado.
+    pub needs_human_question: Option<String>,
+    /// Respuesta de la última reapertura humana con comentario.
+    pub human_answer: Option<String>,
 }
 
 pub async fn create(conn: &mut PgConnection, issue: &NewIssue) -> Result<IssueRecord, StoreError> {
@@ -635,15 +643,19 @@ pub async fn reopen_with_key(
     prefix: &str,
     // El secreto viaja solo como parámetro ligado; quien llama lo guarda en un `Secret`.
     secret: &str,
+    // Respuesta humana (ADR-0034 §4): entra a la próxima corrida como dato cercado en L2.
+    comment: Option<&str>,
 ) -> Result<IssueState, StoreError> {
     let issue = get_for_update(conn, id).await?;
     let next = issue.state.apply(IssueEvent::Reopen)?;
-    let state: String = sqlx::query_scalar("SELECT reopen_issue_with_key($1, $2, $3)::text")
-        .bind(id.as_uuid())
-        .bind(prefix)
-        .bind(secret)
-        .fetch_one(&mut *conn)
-        .await?;
+    let state: String =
+        sqlx::query_scalar("SELECT reopen_issue_with_key($1, $2, $3, $4::text)::text")
+            .bind(id.as_uuid())
+            .bind(prefix)
+            .bind(secret)
+            .bind(comment)
+            .fetch_one(&mut *conn)
+            .await?;
     let stored = codec::parse_issue_state(&state)?;
     debug_assert_eq!(stored, next);
     Ok(stored)
@@ -808,16 +820,22 @@ pub(crate) async fn set_state(
     state: IssueState,
     block_reason: Option<BlockReason>,
     pause_reason: Option<PauseReason>,
+    question: Option<&str>,
 ) -> Result<(), StoreError> {
+    // La pregunta solo se escribe con el bloqueo `needs_human` (lo exige `issues_needs_human_guard`).
     sqlx::query(
         "UPDATE issues SET state = $2::issue_state, block_reason = $3::block_reason,
-            pause_reason = $4::issue_pause_reason, updated_at = now()
+            pause_reason = $4::issue_pause_reason,
+            needs_human_question = CASE WHEN $3 = 'needs_human' THEN $5
+                                        ELSE needs_human_question END,
+            updated_at = now()
          WHERE id = $1",
     )
     .bind(id.as_uuid())
     .bind(codec::issue_state(state))
     .bind(block_reason.map(BlockReason::as_db))
     .bind(pause_reason.map(PauseReason::as_db))
+    .bind(question)
     .execute(conn)
     .await?;
     Ok(())
@@ -914,7 +932,7 @@ pub(crate) const COLUMNS: &str =
     risk_class::text AS risk_class, fingerprint, role, attempts, created_from_event,
     correlation_id, last_event_seq, handled_seq, requeue_reason::text AS requeue_reason,
     max_attempts, pending_reentries, max_pending_reentries, block_reason::text AS block_reason,
-    pause_reason::text AS pause_reason, breaker_reset_at";
+    pause_reason::text AS pause_reason, breaker_reset_at, needs_human_question, human_answer";
 
 pub(crate) fn decode(row: &sqlx::postgres::PgRow) -> Result<IssueRecord, StoreError> {
     let state: String = row.try_get("state")?;
@@ -956,5 +974,7 @@ pub(crate) fn decode(row: &sqlx::postgres::PgRow) -> Result<IssueRecord, StoreEr
             .map(PauseReason::parse)
             .transpose()?,
         breaker_reset_at: row.try_get("breaker_reset_at")?,
+        needs_human_question: row.try_get("needs_human_question")?,
+        human_answer: row.try_get("human_answer")?,
     })
 }

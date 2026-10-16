@@ -1,0 +1,186 @@
+//! Ruteo por prioridad (E7-S3, ADR-0033 §2, ADR-0034 §1).
+//!
+//! - Tiempo real: `agent.state_changed` hacia `waiting` (cualquier motivo), `done` o `failed`
+//!   (la primera falla de su clave de fatiga), `run.stalled`, `role.paused`, `role.resumed`,
+//!   `worker.missing`, `worker.back` y los prefijos de tiempo real del canal (incidentes,
+//!   aprobaciones, breakers).
+//! - Tiempo real también si la plataforma lo pide con `payload.notify = "realtime"`, solo en
+//!   eventos `internal` de `model.*` (retiro de modelos, E5-S5): un hook externo no se salta el
+//!   digest.
+//! - Edición: `run.checkpoint` edita el mensaje de estado de su corrida.
+//! - Digest: `queued`, `working`, `quota.warning`, las fallas repetidas de una clave (como
+//!   contador) y todo lo demás.
+//! - Nada: `channel.*` (auditoría del propio mapeo de hilos).
+
+use crate::Event;
+
+/// Prefijos de tiempo real por defecto de un canal.
+pub const DEFAULT_REALTIME: &[&str] = &["incident.", "approval.", "breaker."];
+
+const REALTIME_KINDS: &[&str] = &[
+    "run.stalled",
+    "role.paused",
+    "role.resumed",
+    "worker.missing",
+    "worker.back",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    Realtime,
+    Digest,
+    /// Falla repetida de una clave de fatiga: va al digest como contador.
+    Fatigued,
+    /// Edita el mensaje de estado de la corrida.
+    Edit,
+    Skip,
+}
+
+pub fn route(event: &Event, realtime_prefixes: &[String]) -> Route {
+    let kind = event.kind.as_str();
+    if kind.starts_with("channel.") {
+        return Route::Skip;
+    }
+    if kind == "agent.state_changed" {
+        return match event.payload["to"].as_str() {
+            Some("waiting" | "done") => Route::Realtime,
+            Some("failed") if fatigue_repeats(event) > 0 => Route::Fatigued,
+            Some("failed") => Route::Realtime,
+            _ => Route::Digest,
+        };
+    }
+    if kind == "run.checkpoint" {
+        return Route::Edit;
+    }
+    if event.source == "internal"
+        && kind.starts_with("model.")
+        && event.payload["notify"].as_str() == Some("realtime")
+    {
+        return Route::Realtime;
+    }
+    if REALTIME_KINDS.contains(&kind)
+        || realtime_prefixes
+            .iter()
+            .any(|p| kind.starts_with(p.as_str()))
+    {
+        Route::Realtime
+    } else {
+        Route::Digest
+    }
+}
+
+/// Fallas iguales anteriores de la misma clave (`payload.fatigue.repeats`, lo pone la base).
+pub(crate) fn fatigue_repeats(event: &Event) -> u64 {
+    event.payload["fatigue"]["repeats"].as_u64().unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use uuid::Uuid;
+
+    use super::*;
+
+    fn event(kind: &str, payload: Value) -> Event {
+        Event {
+            id: Uuid::nil(),
+            seq: 1,
+            kind: kind.to_owned(),
+            source: "internal".to_owned(),
+            payload,
+        }
+    }
+
+    fn prefixes() -> Vec<String> {
+        DEFAULT_REALTIME.iter().map(|p| (*p).to_owned()).collect()
+    }
+
+    #[test]
+    fn incidents_approvals_breakers_and_liveness_are_realtime() {
+        let p = prefixes();
+        for kind in [
+            "breaker.tripped",
+            "incident.opened",
+            "approval.requested",
+            "run.stalled",
+            "role.paused",
+            "role.resumed",
+            "worker.missing",
+            "worker.back",
+        ] {
+            assert_eq!(
+                route(&event(kind, json!({})), &p),
+                Route::Realtime,
+                "{kind}"
+            );
+        }
+        for kind in [
+            "issue.requested",
+            "job.failed",
+            "breakers",
+            "quota.warning",
+            "run.needs_human",
+        ] {
+            assert_eq!(route(&event(kind, json!({})), &p), Route::Digest, "{kind}");
+        }
+        assert_eq!(
+            route(&event("channel.thread_bound", json!({})), &p),
+            Route::Skip
+        );
+        assert_eq!(route(&event("run.checkpoint", json!({})), &p), Route::Edit);
+    }
+
+    #[test]
+    fn agent_state_routes_by_target_state_and_fatigue() {
+        let p = prefixes();
+        let state = |to: &str, repeats: u64| {
+            route(
+                &event(
+                    "agent.state_changed",
+                    json!({ "to": to, "fatigue": { "repeats": repeats } }),
+                ),
+                &p,
+            )
+        };
+        assert_eq!(state("queued", 0), Route::Digest);
+        assert_eq!(state("working", 0), Route::Digest);
+        assert_eq!(state("waiting", 0), Route::Realtime);
+        assert_eq!(state("done", 0), Route::Realtime);
+        assert_eq!(state("failed", 0), Route::Realtime);
+        assert_eq!(state("failed", 1), Route::Fatigued);
+        assert_eq!(state("raro", 0), Route::Digest);
+    }
+
+    #[test]
+    fn the_emitter_can_ask_for_real_time() {
+        let event = |source: &str, kind: &str, notify: &str| Event {
+            id: Uuid::nil(),
+            seq: 1,
+            kind: kind.into(),
+            source: source.into(),
+            payload: json!({"notify": notify, "model": "claude-haiku-4-5"}),
+        };
+        let p = prefixes();
+        let model = "model.retirement_scheduled";
+        assert_eq!(
+            route(&event("internal", model, "realtime"), &p),
+            Route::Realtime
+        );
+        assert_eq!(
+            route(&event("internal", model, "digest"), &p),
+            Route::Digest
+        );
+        assert!(
+            crate::render(&event("internal", model, "realtime"))
+                .body
+                .contains("claude-haiku-4-5")
+        );
+        // Un hook externo o un kind ajeno no pueden saltarse el digest.
+        assert_eq!(route(&event("hook", model, "realtime"), &p), Route::Digest);
+        assert_eq!(route(&event("", model, "realtime"), &p), Route::Digest);
+        assert_eq!(
+            route(&event("internal", "job.failed", "realtime"), &p),
+            Route::Digest
+        );
+    }
+}

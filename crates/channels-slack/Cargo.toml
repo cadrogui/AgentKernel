@@ -13,6 +13,7 @@ name = "ak-slack"
 path = "src/main.rs"
 
 [dependencies]
+ak-notify = { workspace = true }
 ak-telemetry = { workspace = true }
 futures-util = { workspace = true }
 reqwest = { workspace = true, features = ["rustls", "http2", "charset"] }

@@ -224,6 +224,15 @@ pub struct WakeContext {
     pub events: Vec<EventInput>,
     /// Campos del proyecto rechazados para L1 (ver [`ProjectContext::from_untrusted`]).
     pub rejected_project_fields: Vec<RejectedField>,
+    /// Pregunta `AK-NEEDS-HUMAN` de la corrida anterior y la respuesta de la reapertura
+    /// (ADR-0034 §4). Las dos son datos: van cercadas, nunca como instrucción.
+    pub human_exchange: Option<HumanExchange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HumanExchange {
+    pub question: String,
+    pub answer: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

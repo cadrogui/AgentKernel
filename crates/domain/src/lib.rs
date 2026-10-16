@@ -3,6 +3,7 @@
 //!
 //! Crate puro del plano de control: sin IO, sin reloj, sin generación de ids y sin LLM.
 
+mod agent_state;
 mod approval;
 mod event;
 mod ids;
@@ -16,6 +17,7 @@ mod risk;
 mod run;
 mod usage;
 
+pub use agent_state::{AgentState, PauseCause, RoleHold, WaitReason};
 pub use approval::{Approval, ApprovalError, ApprovalEvent, ApprovalState, ArtifactHash, HumanId};
 pub use event::{CanonicalEvent, DedupeKey, EventKind, EventSource, RawRef, Subject};
 pub use ids::{ApprovalId, CorrelationId, EventId, IssueId, JobId, ProcedureId, RunId, TenantId};

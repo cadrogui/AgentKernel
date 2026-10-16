@@ -6,6 +6,7 @@
 //! `schedule_actionable`) en cada vuelta. Es provisional; cuando `ak-server` tenga su loop de
 //! scheduler, el worker solo hará checkout.
 
+pub mod activity;
 pub mod budget;
 pub mod config;
 pub mod spool;
@@ -16,8 +17,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ak_context::{
-    BreakpointPolicy, CompiledPrompt, ContextCompiler, ContextError, EventInput, Layer, PinnedL0,
-    ProjectContext, RoleContext, WakeContext,
+    BreakpointPolicy, CompiledPrompt, ContextCompiler, ContextError, EventInput, HumanExchange,
+    Layer, PinnedL0, ProjectContext, RoleContext, WakeContext,
 };
 use ak_domain::{
     CacheTtl, CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, IssueId,
@@ -45,6 +46,7 @@ use ak_store::quota;
 use ak_store::runs::{RecoveryCandidate, SandboxRef};
 use ak_store::{
     PgPool, StoreError, bus, events, issue_events, issues, jobs, runs, traces, verifications,
+    workers,
 };
 use ak_supervisor::{
     CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerLauncher, Removal, read_guard, rtk,
@@ -324,6 +326,9 @@ pub struct Worker {
     last_trace_purge: Option<std::time::Instant>,
     /// Dónde corren las corridas: la medición lo usa para matar el sandbox tras un pánico.
     launcher: Arc<dyn Launcher>,
+    /// Latido (E7-S5, ADR-0034 §2): host y arranque de este proceso.
+    host: String,
+    started_at: DateTime<Utc>,
     #[cfg(feature = "mutation-testing")]
     unmetered: bool,
 }
@@ -351,9 +356,15 @@ impl Worker {
             path: probe_home.display().to_string(),
             message: e.to_string(),
         })?;
+        let host = rustix::system::uname()
+            .nodename()
+            .to_string_lossy()
+            .chars()
+            .take(255)
+            .collect::<String>();
         let spool_ref = format!(
             "{}:{}",
-            rustix::system::uname().nodename().to_string_lossy(),
+            host,
             std::fs::canonicalize(&config.workspaces_dir)
                 .unwrap_or_else(|_| config.workspaces_dir.clone())
                 .display()
@@ -489,6 +500,8 @@ impl Worker {
             traces,
             last_trace_purge: None,
             launcher,
+            host,
+            started_at: Utc::now(),
             config,
             pool,
             #[cfg(feature = "mutation-testing")]
@@ -570,6 +583,7 @@ impl Worker {
     /// (re-QA N2); después crea jobs para issues accionables y corre los jobs listos de los
     /// roles cargados y no pausados, hasta el tope diario.
     pub async fn tick(&mut self) -> Result<TickReport, WorkerError> {
+        self.beat().await;
         let mut report = TickReport {
             recovery: self.recover(false).await?,
             ..TickReport::default()
@@ -615,6 +629,27 @@ impl Worker {
             }
         }
         Ok(report)
+    }
+
+    /// Latido de la vuelta (ADR-0034 §2). Si falla, se loguea: sin latido, el server avisa
+    /// `worker.missing` y eso es lo correcto.
+    async fn beat(&self) {
+        let beat = match self.pool.acquire().await {
+            Ok(mut conn) => {
+                workers::beat(
+                    &mut conn,
+                    self.worker_id.as_str(),
+                    &self.host,
+                    env!("CARGO_PKG_VERSION"),
+                    self.started_at,
+                )
+                .await
+            }
+            Err(err) => Err(err.into()),
+        };
+        if let Err(err) = beat {
+            tracing::error!(error = %err, "no se pudo registrar el latido del worker");
+        }
     }
 
     /// Relay del outbox y router (provisional en el worker, como las pasadas del scheduler,
@@ -973,6 +1008,13 @@ impl Worker {
             self.scheduler.config().lease.heartbeat_interval(),
             cancel.clone(),
         ));
+        // Señal de vida desde el stream del spool (E7-S5): como máximo cada 30 s.
+        let activity = tokio::spawn(activity::activity_loop(
+            self.pool.clone(),
+            lease.run_id,
+            activity::Watcher::new(&paths.stream_file()),
+            activity::ACTIVITY_INTERVAL,
+        ));
         // Un contexto que no compila no se arregla reintentando (E10-S1, re-QA).
         let context_failed = prompt.is_err();
         let prepared = prompt
@@ -1063,6 +1105,14 @@ impl Worker {
             }
         }
         heartbeat.abort();
+        activity.abort();
+        // Último vistazo antes de cerrar la corrida (después, la base ya no lo acepta).
+        activity::record(
+            &self.pool,
+            lease.run_id,
+            &mut activity::Watcher::new(&paths.stream_file()),
+        )
+        .await;
         let lease_lost = cancel.is_cancelled();
 
         if let Some(handoff) = result.handoff.as_mut() {
@@ -1083,7 +1133,34 @@ impl Worker {
         let quota_deferred = self
             .record_quota(&role, &profile_name, &result, &lease, issue.correlation_id)
             .await?;
-        let driver_outcome = result.outcome.to_string();
+        // `AK-NEEDS-HUMAN` (ADR-0034 §4): solo de una corrida que terminó bien, sin reintento del
+        // proveedor ni cuota diferida (esos caminos no bloquean el issue), y solo si el rol lo
+        // permite; si no, se ignora y se cuenta.
+        let needs_human = match result.needs_human.take() {
+            Some(question)
+                if !context_failed
+                    && !quota_deferred
+                    && result.retry.is_none()
+                    && matches!(result.outcome, RunOutcome::Completed | RunOutcome::MaxTurns) =>
+            {
+                if role.agent.allow_needs_human {
+                    Some(question)
+                } else {
+                    self.scheduler
+                        .metrics()
+                        .needs_human_ignored_total
+                        .with_label_values(&[lease.role.as_str()])
+                        .inc();
+                    tracing::warn!(run_id = %lease.run_id, role = %lease.role, "AK-NEEDS-HUMAN ignorado: el rol no tiene allow_needs_human");
+                    None
+                }
+            }
+            _ => None,
+        };
+        let driver_outcome = match &needs_human {
+            Some(_) => ak_scheduler::NEEDS_HUMAN_OUTCOME.to_owned(),
+            None => result.outcome.to_string(),
+        };
         match self.pool.acquire().await {
             Ok(mut conn) => {
                 if let Err(err) =
@@ -1153,6 +1230,23 @@ impl Worker {
         } else {
             job_outcome_for(&result.outcome)
         };
+        if let Some(question) = &needs_human
+            && job_outcome == JobOutcome::Completed
+        {
+            match self.scheduler.finish_needs_human(&lease, question).await {
+                Ok(finished) => {
+                    tracing::info!(run_id = %lease.run_id, issue_id = %lease.issue_id, "la corrida pidió criterio humano; issue bloqueado");
+                    report.issue_state = Some(finished.issue);
+                    return Ok(report);
+                }
+                Err(SchedulerError::LeaseLost { .. }) => {
+                    tracing::warn!(run_id = %lease.run_id, "lease perdido al cerrar el job");
+                    report.lease_lost = true;
+                    return Ok(report);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
         report.job_outcome = Some(job_outcome);
         let finished = match self.scheduler.finish(&lease, job_outcome).await {
             Ok(finished) => finished,
@@ -1453,6 +1547,14 @@ impl Worker {
                 summary: update.summary.clone(),
             });
         }
+        // La pregunta de `AK-NEEDS-HUMAN` entra solo si esta reapertura la contesta: la corrida
+        // anterior terminó con el marcador. `needs_human_question` no se borra al reabrir, así
+        // que una reapertura por otro bloqueo no puede mostrar una pregunta vieja (QA de E7-S5).
+        let answers_needs_human = job.requeue_reason == Some(issues::RequeueReason::Reopen)
+            && runs::previous_driver_outcome(&mut conn, lease.issue_id, lease.run_id)
+                .await?
+                .as_deref()
+                == Some(ak_scheduler::NEEDS_HUMAN_OUTCOME);
         // Proyecto: el `subject` del evento de origen. Sin fuente de briefs todavía (ADR-0025).
         let subject = origin.map(|o| o.event.subject).unwrap_or_default();
         // El `subject` lo controla un tercero: lo que no es una línea segura no entra en L1
@@ -1482,6 +1584,14 @@ impl Worker {
             handoff: None,
             events,
             rejected_project_fields: rejected,
+            // Solo en el wake que sigue a una reapertura humana (ADR-0034 §4).
+            human_exchange: match &issue.needs_human_question {
+                Some(question) if answers_needs_human => Some(HumanExchange {
+                    question: question.clone(),
+                    answer: issue.human_answer.clone(),
+                }),
+                _ => None,
+            },
         };
         let compiled = self.compiler.compile(role, pinned, &project, &wake);
         match &compiled {
@@ -1721,6 +1831,7 @@ fn failed_result(kind: FailureKind, usage: RunUsage) -> RunResult {
         directive: None,
         handoff: None,
         retry: None,
+        needs_human: None,
     }
 }
 
