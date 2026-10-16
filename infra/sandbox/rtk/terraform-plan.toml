@@ -2,7 +2,8 @@
 # ~/.config/rtk/filters.toml del usuario del contenedor y reemplaza al filtro
 # incluido en RTK, que corta a 80 líneas conservando el inicio.
 #
-# En rtk 0.46.0, keep_lines_matching se aplica antes que tail_lines: tail_lines
+# En rtk 0.46.0 (y sigue igual en 1.0.1, verificado con sandbox-verify el 2026-10-16),
+# keep_lines_matching se aplica antes que tail_lines: tail_lines
 # recorta las líneas ya conservadas y descartaría líneas destroy/replace en un
 # plan con muchos cambios. Por eso no se usan tail_lines ni max_lines; el resumen
 # final se conserva por patrón. Medido en E0-S6, ver LEARNINGS.md (L-010).

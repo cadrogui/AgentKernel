@@ -1125,3 +1125,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: todo archivo que el worker lea de un montaje escribible por el agente pasa por `symlink_metadata` + `is_file()` antes del `open` (o `O_NOFOLLOW|O_NONBLOCK` si el contenedor puede seguir vivo), con lectura acotada, y lleva un test con symlink y FIFO (`ak_worker::pep_log_tests`).
 - Trigger: un `Mount { read_only: false }` nuevo, o código del host que abre algo bajo el spool o el workspace después de la corrida.
 - Aplicaciones: 1 (QA de E6-S5)
+
+### L-450 · rtk 1.0 crea su base de historial en `rtk init` y como root: `rtk gain` dejó de funcionar para `agent` · 2026-10-16 · estado: ACTIVA
+- Síntoma: al subir RTK de 0.46.0 a 1.0.1 la imagen construía bien, pero dentro del contenedor `rtk gain --format json` fallaba con `unable to open database file: /home/agent/.cache/rtk/history.db` (el relay habría asentado la corrida sin ahorro de RTK y sin error visible).
+- Causa raíz: `ENV RTK_DB_PATH` se declara antes del `RUN rtk init`; desde 1.0 `rtk init` ya abre la base en esa ruta, así que la creó root con 0600. El `install -d` posterior cambia el dueño del directorio pero no el del archivo. El Dockerfile solo borraba la base de la ruta vieja (`~/.local/share/rtk/history.db`).
+- Regla: en un bump de RTK, probar dentro de la imagen (como `agent`) un comando filtrado + `rtk gain --format json` + `rtk hook claude` antes de correr `sandbox-verify`; todo lo que `rtk init` deje bajo `~/.cache` se borra en el mismo `RUN` y el directorio se recrea como `agent`.
+- Trigger: cambio de versión de RTK o de las variables `RTK_*` del Dockerfile.
+- Aplicaciones: 1 (D2, 2026-10-16)

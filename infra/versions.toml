@@ -1,17 +1,30 @@
 # Versiones fijadas de herramientas externas. Cambios solo por PR revisado por
 # humano (CODEOWNERS).
 #
-# PROVISIONALES: versiones observadas en la máquina de desarrollo el 2026-10-05,
-# aprobadas por el usuario para avanzar. E0-S6 las fija de forma definitiva en la
-# imagen del sandbox (con digest/sha256) y quita este aviso.
+# BORRADOR PENDIENTE DE OK FINAL (D2, D11 y D13 de docs/status/revision-humana.md).
+# Actualizado el 2026-10-16 a la última versión estable de cada herramienta, salvo
+# Terraform (ver abajo). Fuentes oficiales consultadas ese día:
+#   - claude-code: canal `stable` y manifest.json del bucket de releases de Claude Code
+#     (el canal `latest` iba por 2.1.301; se fija `stable`).
+#   - rtk: GitHub releases de rtk-ai/rtk (checksums.txt). Desde 1.0.0 el binario por
+#     defecto enlaza un motor BUSL-1.1; se usa la edición `rtk-oss` (Apache-2.0 solo,
+#     mismo binario `rtk` sin el motor: hook, filtros y `rtk gain` iguales, y un
+#     `pipeline.toml` en disco es inerte).
+#   - gh: GitHub releases de cli/cli (gh_<v>_checksums.txt).
+#   - kubectl: dl.k8s.io/release/stable.txt y kubectl.sha256 de cada binario.
+#   - terraform: checkpoint-api.hashicorp.com y SHA256SUMS.
+#   - imágenes: índices multi-arch de Docker Hub (`docker buildx imagetools inspect`).
 
 [tools]
-claude-code = "2.1.285"
-rtk = "0.46.0"
-gh = "2.100.0"
-# 1.5.7 es la última versión de Terraform con licencia MPL. Terraform vs OpenTofu sigue abierto (R15).
+claude-code = "2.1.292"
+# Edición rtk-oss (Apache-2.0). El Dockerfile baja `rtk-oss-<target>.tar.gz`.
+rtk = "1.0.1"
+gh = "2.102.0"
+# 1.5.7 es la última versión de Terraform con licencia MPL-2.0; desde 1.6 es BUSL-1.1
+# (la última estable el 2026-10-16 es 1.16.6, verificado en el LICENSE de su tag).
+# Terraform vs OpenTofu sigue abierto (R15).
 terraform = "1.5.7"
-# TODO(E0-S6): kubectl = "<versión>" (no está instalado en la máquina de desarrollo)
+kubectl = "1.37.1"
 # TODO(E10-S6): graphify = "<versión>"
 # TODO(E14-S4): limceron = "<versión>"
 
@@ -19,22 +32,31 @@ terraform = "1.5.7"
 # apunta apt al snapshot de Debian que declara la propia imagen, así que el
 # digest fija también los paquetes del sistema (git).
 [sandbox]
-base-image = "debian:trixie-slim@sha256:a99cfc517144bc59b1978475ec53b46ecabec7e43635402ee5b77cc54cd1b20a"
-# BORRADOR E6-S5 (ADR-0045), pendiente de revisión humana: imagen con la que la etapa `pep`
-# compila `ak-pep` (Cedar, crates.io con Cargo.lock --locked). Índice multi-arch fijado por
-# digest; la versión de Rust es la del workspace (rust-version = 1.92).
-rust-builder-image = "rust:1.92-slim-trixie@sha256:bf3368a992915f128293ac76917ab6e561e4dda883273c8f5c9f6f8ea37a378e"
+base-image = "debian:trixie-slim@sha256:a29215f6a35e51e22adffa17f89e9d2ef06214e64a2bad10d765c46aea49f11f"
+# E6-S5 (ADR-0045, D13): imagen con la que la etapa `pep` compila `ak-pep` (Cedar, crates.io con
+# Cargo.lock --locked). Índice multi-arch fijado por digest. Es la última estable (1.99.1); el
+# workspace declara rust-version = 1.92 (mínimo) y el host/CI siguen en 1.92.
+rust-builder-image = "rust:1.99.1-slim-trixie@sha256:4df2ae8cfdfebdfc13a65da7f253b73d68983dc0339f2719bc17a279c913b13d"
 
 # sha256 de los artefactos que descarga el build, por plataforma. Fuentes:
-# manifest.json de Claude Code, checksums.txt de RTK y gh, SHA256SUMS de Terraform.
+# manifest.json de Claude Code, checksums.txt de RTK y gh, SHA256SUMS de Terraform,
+# kubectl.sha256 de dl.k8s.io.
 [sha256.linux-amd64]
-claude-code = "33dad1ec615a2e08cc78b494f05c110e49916de2c79d78ec8799ebf46b233d29"
-rtk = "79aa5b89c69566bbfeceb66c8a27cfbe52237fc7ee3e683115f43745a3262d21"
-gh = "e4d4bb4498e8d007abe545b6568926793ace1b6447da598294a610018cb164be"
+claude-code = "a967e7b1d8b4e47ee421d5433027880347952b0c0857abf880e2c942a4ec93b3"
+rtk = "a44e8ffc43981100b4ddf1710399a1649a6c874591aa6d0c0727fe6cbd983c41"
+gh = "bb766f710eef8ede859c18578c72c327597cd4c8a85b06001b1f3843c6019386"
 terraform = "c0ed7bc32ee52ae255af9982c8c88a7a4c610485cf1d55feeb037eab75fa082c"
+kubectl = "65691ff77eb6fa44c908b77a1082c9f092c3b9733b5cefabec0d1104890e21a8"
 
 [sha256.linux-arm64]
-claude-code = "24fac77749bed3d91365d6b6915aa4b824e14318ecb6bc17adbc192f01c9173d"
-rtk = "e8c2e1787f46017ea7c5a711b2bc6a7f7cf61c7ad69385b4c1e4daff1135dcd1"
-gh = "ea4e7a581a32ccad6cc7923cb1576ac5859ba4b9a16ab22eb8f8a96e78e2e961"
+claude-code = "24caa9e6ff13bf227049a2626f1c816fc895023050f0ec3b12dbf14d897367e0"
+rtk = "ee24a43dac9162de55fea8460b5efcd56d401ec28b5117c921bffa8a57bc136e"
+gh = "7862c86c72f43df3a2d93ddde6f473285b4e2af61b494849846827e513ef6484"
 terraform = "f4b4ad7c6b6088960a667e34495cae490fb072947a9ff266bf5929f5333565e4"
+kubectl = "ff749f4b78d9c4f1ec87307df9b50119ed819e2094aa9810cb9acffc3286c8c7"
+
+# Fuente oficial de deprecaciones y retiros de modelos (E5-S5, ADR-0036 §3, D11). La lee el
+# chequeo semanal de `ak-server` (`ak_ledger::retirement`).
+[model-deprecations]
+url = "https://platform.claude.com/docs/en/about-claude/model-deprecations.md"
+format = "anthropic-model-status-md-v1"

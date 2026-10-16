@@ -60,6 +60,8 @@ _demo sandbox:
     workspaces="$(mktemp -d "${TMPDIR:-/tmp}/ak-demo.XXXXXX")"
     # Tabla de ruteo de producción (E2-S1, D4) para el router del server y del worker.
     export AK_ROUTING_FILE="${AK_ROUTING_FILE:-$PWD/policies/routing.toml}"
+    # La demo no sale a la red: sin el chequeo de retiro de modelos contra la fuente oficial (D11).
+    export AK_RETIREMENT_CHECK="${AK_RETIREMENT_CHECK:-off}"
     # akctl opera por la API (ADR-0024): server propio en un puerto libre (8080 suele estar
     # tomado) y una key de la demo creada con el rol administrativo, revocada al salir.
     port="${AK_DEMO_PORT:-$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')}"
