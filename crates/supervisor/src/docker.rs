@@ -133,6 +133,27 @@ impl DockerClient {
         Ok(())
     }
 
+    /// Contenedores conectados a la red, también los detenidos (nombres, sin la `/` inicial).
+    /// `network inspect` solo lista los que corren: uno detenido con `--restart` entraría a la
+    /// red después de la verificación (QA E3-S6).
+    pub fn network_members(&self, network: &str) -> Result<Vec<String>, DockerError> {
+        let text = self.checked(&[
+            "ps",
+            "-a",
+            "--no-trunc",
+            "--filter",
+            &format!("network={network}"),
+            "--format",
+            "{{.Names}}",
+        ])?;
+        Ok(text
+            .lines()
+            .flat_map(|l| l.split(','))
+            .map(|l| l.trim().trim_start_matches('/').to_owned())
+            .filter(|l| !l.is_empty())
+            .collect())
+    }
+
     pub fn exists(&self, name: &str) -> Result<bool, DockerError> {
         let out = self.output(&["container", "inspect", "--format", "{{.Id}}", name])?;
         if out.status.success() {
@@ -197,6 +218,13 @@ impl DockerClient {
             })
             .collect())
     }
+}
+
+/// Host del proxy (`http://<host>:<puerto>`): el nombre de su contenedor en la red.
+fn proxy_host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let host = rest.split(['/', ':']).next()?;
+    (!host.is_empty()).then_some(host)
 }
 
 /// Perfil seccomp del sandbox (E3-S6, ADR-0029): el `default.json` de Docker 29.4.2 sin
@@ -288,13 +316,80 @@ impl DockerLauncher {
         &self.owner
     }
 
-    /// Verificación al arrancar el worker: imagen local y red existentes.
+    /// Verificación al arrancar el worker: imagen local con el ejecutable de hooks, y red
+    /// interna sin contenedores ajenos.
     pub fn check(&self) -> Result<(), DockerError> {
         self.client.check_image(&self.settings.image)?;
         if self.settings.network != "none" {
             self.client.check_network(&self.settings.network)?;
+            self.check_network_members()?;
         }
-        Ok(())
+        self.check_hook()
+    }
+
+    /// En la red del sandbox solo puede estar el proxy y los `ak-run-*` de este worker
+    /// (ADR-0034 §8): cualquier otro contenedor (una base, otro servicio) sería alcanzable por
+    /// el agente.
+    pub fn check_network_members(&self) -> Result<(), DockerError> {
+        let network = &self.settings.network;
+        let proxy = self.settings.proxy.as_deref().and_then(proxy_host);
+        let foreign: Vec<String> = self
+            .client
+            .network_members(network)?
+            .into_iter()
+            .filter(|name| {
+                let is_proxy = proxy.is_some_and(|p| p == name);
+                let is_own_run = name.starts_with("ak-run-") && self.is_mine(name);
+                !is_proxy && !is_own_run
+            })
+            .collect();
+        if foreign.is_empty() {
+            return Ok(());
+        }
+        Err(DockerError::Failed {
+            command: "ps --filter network".to_owned(),
+            stderr: format!(
+                "la red {network} tiene conectados contenedores ajenos al sandbox: {}. Solo puede \
+                 estar el proxy y los ak-run-* de este worker; desconectalos con `docker network \
+                 disconnect {network} <contenedor>`",
+                foreign.join(", ")
+            ),
+        })
+    }
+
+    /// La imagen trae el ejecutable de hooks (E3-S6): sin él, la CLI trataría el error del
+    /// hook de `Read` como no bloqueante y la guarda quedaría abierta.
+    pub fn check_hook(&self) -> Result<(), DockerError> {
+        let env = SandboxEnv::new();
+        let invocation = Invocation {
+            program: Path::new(crate::read_guard::HOOK_BIN),
+            args: vec!["version".into()],
+            env: &env,
+            cwd: None,
+            mounts: &[],
+            run_id: None,
+        };
+        let failed = |stderr: String| DockerError::Failed {
+            command: "run (sonda del hook)".to_owned(),
+            stderr: format!(
+                "la imagen {} no trae {} ({stderr}); reconstruila con `just sandbox-build`",
+                self.settings.image,
+                crate::read_guard::HOOK_BIN
+            ),
+        };
+        let out = self
+            .command(&invocation)
+            .map_err(|e| failed(e.to_string()))?
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| failed(e.to_string()))?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if out.status.success() && stdout.starts_with("ak-sandbox-hook ") {
+            return Ok(());
+        }
+        Err(failed(
+            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        ))
     }
 
     /// Argumentos de `docker run` (sin el entorno: los valores del agente viajan en el entorno
@@ -608,6 +703,16 @@ mod tests {
         );
         assert!(!joined.contains("--name"), "{joined}");
         assert!(joined.contains("-e HTTPS_PROXY=http://ak-sandbox-egress:3128"));
+    }
+
+    #[test]
+    fn the_proxy_container_is_the_host_of_its_url() {
+        assert_eq!(
+            proxy_host("http://ak-sandbox-egress:3128"),
+            Some("ak-sandbox-egress")
+        );
+        assert_eq!(proxy_host("http://p/"), Some("p"));
+        assert_eq!(proxy_host("http://:3128"), None);
     }
 
     #[test]

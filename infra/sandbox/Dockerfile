@@ -50,6 +50,21 @@ RUN : "${CLAUDE_CODE_VERSION:?}" "${CLAUDE_CODE_SHA256:?}" "${RTK_VERSION:?}" "$
     unzip -q terraform.zip terraform -d out; \
     chmod 0755 out/*
 
+# Ejecutable de hooks del sandbox (E3-S6, ADR-0046): solo std, compilado con el rustc del
+# snapshot de Debian (lo fija el digest de la base, sin crates.io) y enlazado estático, para
+# que no dependa de PATH, HOME ni bibliotecas del contenedor (L-210).
+FROM base AS hook
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends rustc libc6-dev \
+ && rm -rf /var/lib/apt/lists/*
+COPY hook/ak-sandbox-hook.rs /src/ak-sandbox-hook.rs
+RUN mkdir /out \
+ && rustc --edition 2021 -C opt-level=2 -C codegen-units=1 -C debuginfo=0 -C strip=symbols \
+      -C target-feature=+crt-static --remap-path-prefix=/src=hook \
+      -o /out/ak-sandbox-hook /src/ak-sandbox-hook.rs \
+ && { ldd /out/ak-sandbox-hook 2>&1 || true; } | grep -Eq 'not a dynamic executable|statically linked' \
+ && env -i /out/ak-sandbox-hook version
+
 FROM base
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates git \
@@ -57,6 +72,7 @@ RUN apt-get update \
  && useradd --create-home --uid 10001 --user-group --shell /bin/bash agent \
  && install -d -o agent -g agent /workspace
 COPY --from=fetch /dl/out/ /usr/local/bin/
+COPY --from=hook --chmod=0755 /out/ak-sandbox-hook /usr/local/bin/ak-sandbox-hook
 COPY --chmod=0444 rtk/terraform-plan.toml /home/agent/.config/rtk/filters.toml
 
 # Sin autoupdate (la versión la fija versions.toml) ni tráfico no esencial: el

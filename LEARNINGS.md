@@ -932,6 +932,27 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: una migración con `CREATE OR REPLACE FUNCTION` sobre una función que ya existe; mergear dos ramas que tocan el checkout o el despacho.
 - Aplicaciones: 1
 
+### L-330 · La CLI trata como no bloqueante un hook que no existe · 2026-10-15 · estado: ACTIVA
+- Síntoma: en E3-S6 la guarda de `Read` declaraba un ejecutable de la imagen. Con una `ak-sandbox:dev` vieja, el hook sale con 127 y la CLI, que solo bloquea con código 2 o con `deny`, deja pasar la lectura.
+- Causa raíz: un hook PreToolUse falla abierto por contrato cuando no se puede ejecutar. Fallar cerrado dentro del hook no alcanza si el hook no llega a correr.
+- Regla: todo hook que declara el worker tiene que estar probado al arrancar: una sonda que lo ejecuta en la imagen, como `DockerLauncher::check_hook`. Sin esa prueba, el worker no arranca.
+- Trigger: agregar o mover un hook de los settings explícitos (RTK, guarda de `Read`, PEP de E6-S5).
+- Aplicaciones: 1
+
+### L-331 · En macOS el primer exec de un binario recién compilado tarda ~1 s · 2026-10-15 · estado: ACTIVA
+- Síntoma: dos tests de tiempo del hook (< 1 s) fallaron con 1,1 s solo en la primera corrida tras compilar. Al repetir, pasaron.
+- Causa raíz: el sistema escanea el binario nuevo en su primer exec. El test medía ese escaneo, no el hook.
+- Regla: los tests que miden la latencia de un binario lo calientan una vez (`Once` con `version`) y toman el mínimo de varias corridas.
+- Trigger: un test con un tope de tiempo sobre `CARGO_BIN_EXE_*` o sobre un proceso recién compilado.
+- Aplicaciones: 1
+
+### L-332 · Con muchos agentes en paralelo el disco se llena y Docker Desktop se cae · 2026-10-15 · estado: ACTIVA
+- Síntoma: `just test` falló al enlazar con `No space left on device`. Después, `db-up` respondía "Docker Desktop is unable to start".
+- Causa raíz: cada worktree tiene su `target/` de ~8 GB, con incremental incluido, más sus imágenes. Con 8 agentes a la vez, el disco de 926 GB quedó en 166 MB libres.
+- Regla: los agentes en paralelo compilan con `CARGO_INCREMENTAL=0`. Al terminar, cada uno borra su `target/debug/incremental` y sus imágenes de test propias. Antes de `just test`, revisar `df -h` y no arrancar con menos de 10 GB libres.
+- Trigger: varios worktrees activos o un error `os error 28`/ENOSPC.
+- Aplicaciones: 1
+
 ### L-350 · Una función SECURITY DEFINER concedida a la app recibía del llamador el riesgo y el alcance que debía acotar · 2026-10-16 · estado: ACTIVA
 - Síntoma: QA D1 de E6-S4. `issue_credential` aceptaba `kind`, `provider`, `scope`, `risk` y `ttl` como parámetros; la guarda de la tabla solo miraba `risk = 3`, así que un proceso con la URL de la app podía registrar una credencial R3 como R0 y con cualquier scope.
 - Causa raíz: apliqué L-301 ("la guarda acota lo peor que la app puede registrar") sin preguntar de dónde salían los datos que la guarda evaluaba: el catálogo vivía en un archivo que solo leía el proceso Rust, no la base. Una guarda que confía en un dato del llamador no acota nada.
@@ -944,4 +965,18 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: no verifiqué el resultado con `git log -1` después de un comando de git que tardó; la salida en segundo plano estaba truncada.
 - Regla: después de todo commit (sobre todo de merge) confirmar con `git -C <ruta> log --oneline -1` y que no exista `MERGE_HEAD` antes de editar más. Para no mezclar trabajo con un merge abierto: `git stash`, `git merge main`, `git stash pop`.
 - Trigger: un `git commit` o `git merge` que pasa a segundo plano o cuya salida no muestra el hash nuevo.
+- Aplicaciones: 1
+
+### L-380 · `docker network inspect` solo lista los contenedores que corren · 2026-10-16 · estado: ACTIVA
+- Síntoma: en QA de E3-S6, un contenedor creado (o detenido) conectado a la red del sandbox no aparecía en `DockerLauncher::check_network_members` y el worker arrancaba; con `--restart` ese contenedor entra a la red después de la verificación.
+- Causa raíz: `.Containers` de `network inspect` son los endpoints activos; un contenedor detenido no tiene endpoint aunque la red esté en su configuración.
+- Regla: para saber qué contenedores pertenecen a una red, `docker ps -a --filter network=<red>` (coincidencia exacta de nombre); `network inspect` solo para lo que está conectado ahora. El test crea un contenedor sin arrancarlo.
+- Trigger: código o test que decide "quién está en esta red" (aislamiento, limpieza, auditoría).
+- Aplicaciones: 1
+
+### L-381 · En zsh, una variable con "comando argumento" no se parte en palabras · 2026-10-16 · estado: ACTIVA
+- Síntoma: `R="bash script.sh"; $R just lint` dio 127 ("no such file or directory: bash script.sh") en los tres pasos de validación y se perdió una vuelta.
+- Causa raíz: zsh no hace word splitting de variables sin comillas (a diferencia de bash).
+- Regla: los pasos de validación van en un script del scratchpad corrido con `bash <script>`, no en una línea de zsh con el comando en una variable.
+- Trigger: guardar un prefijo de comando en una variable en la shell de la herramienta Bash (zsh).
 - Aplicaciones: 1
