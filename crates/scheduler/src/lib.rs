@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Cola de trabajo con leases (E2-S3), cero wakes sin trabajo (E2-S5, ADR-0003) y prioridad
-//! con aging y bulkheads por rol y por tenant (E2-S4, ADR-0031).
+//! con aging y bulkheads por rol y por tenant (E2-S4, ADR-0031). Agrupación por TTL de rol
+//! (E2-S6, ADR-0041): un rol frío retiene sus jobs no urgentes para despertar en ráfaga.
 //!
 //! El scheduler decide; `ak-store` tiene el SQL y `ak-domain` valida cada transición.
 //! La vivacidad es del worker (lease + heartbeat), nunca del modelo.
@@ -27,10 +28,12 @@ use ak_store::issues::PauseReason;
 use ak_store::jobs::{JobRecord, NewJob, ReadyFilter};
 use ak_store::runs::{NewRun, RunEnd, RunOutcome};
 use ak_store::{
-    PgConnection, PgPool, StoreError, events, issue_events, issues, jobs, runs, verifications,
+    PgConnection, PgPool, StoreError, cache, events, issue_events, issues, jobs, runs,
+    verifications,
 };
 use chrono::{DateTime, TimeDelta, Utc};
 
+pub use ak_store::cache::{CacheTtl, RoleCachePolicy, TtlPolicy, WakeStats};
 pub use ak_store::jobs::Bulkheads;
 pub use ak_telemetry::Metrics;
 pub use breaker::{BreakerConfig, BreakerTrip};
@@ -106,6 +109,9 @@ pub struct SchedulerConfig {
     /// `default_breaker`.
     pub breaker_by_role: BTreeMap<String, BreakerConfig>,
     pub default_breaker: BreakerConfig,
+    /// Política de TTL y ráfaga por rol (E2-S6). Un rol que no está no se agrupa. La publica
+    /// [`Scheduler::publish_cache_policies`].
+    pub cache_by_role: BTreeMap<String, RoleCachePolicy>,
 }
 
 impl SchedulerConfig {
@@ -119,6 +125,7 @@ impl SchedulerConfig {
             bulkheads: Bulkheads::default(),
             breaker_by_role: BTreeMap::new(),
             default_breaker: BreakerConfig::default(),
+            cache_by_role: BTreeMap::new(),
         }
     }
 
@@ -219,6 +226,9 @@ pub enum Checkout {
 /// mismo en todos los procesos).
 const CHECKOUT_CAP_LOCK: i64 = 0x616b_5f63_6170_0001;
 
+/// Serializa `publish_cache_policies` entre workers que arrancan a la vez (DELETE + INSERT).
+const CACHE_POLICY_LOCK: i64 = 0x616b_5f63_6163_0001;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Heartbeat {
     Extended {
@@ -293,6 +303,58 @@ impl Scheduler {
 
     pub fn metrics(&self) -> &Metrics {
         &self.metrics
+    }
+
+    /// Reemplaza en la base las políticas de TTL por las de la configuración (E2-S6). El
+    /// checkout las lee en SQL (`job_dispatchable`); todos los workers deberían publicar las
+    /// mismas. Sin políticas configuradas no publica nada (no borra las de otros workers). Si
+    /// difieren de las vigentes, avisa. Las publicaciones se serializan con un advisory lock.
+    pub async fn publish_cache_policies(&self) -> Result<(), SchedulerError> {
+        if self.config.cache_by_role.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(CACHE_POLICY_LOCK)
+            .execute(&mut *tx)
+            .await?;
+        let current = cache::policies(&mut tx).await?;
+        if !current.is_empty() && current != self.config.cache_by_role {
+            tracing::warn!(
+                ?current,
+                configured = ?self.config.cache_by_role,
+                "políticas de TTL distintas de las vigentes: se reemplazan"
+            );
+        }
+        cache::replace_policies(
+            &mut tx,
+            self.config
+                .cache_by_role
+                .iter()
+                .map(|(role, policy)| (role.as_str(), policy)),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// TTL efectivo del cache del rol: el de su política, o con `auto` (y sin política) 1 h si
+    /// la separación media entre wakes es menor a 60 min.
+    pub async fn cache_ttl(&self, role: &str) -> Result<CacheTtl, SchedulerError> {
+        let mut conn = self.pool.acquire().await?;
+        Ok(cache::ttl(&mut conn, role).await?)
+    }
+
+    pub async fn wake_stats(&self, role: &str) -> Result<Option<WakeStats>, SchedulerError> {
+        let mut conn = self.pool.acquire().await?;
+        Ok(cache::wake_stats(&mut conn, role).await?)
+    }
+
+    /// ¿El job ya no espera la ráfaga de su rol? Un job retenido sigue en cola sin corrida.
+    pub async fn batch_released(&self, job_id: JobId) -> Result<bool, SchedulerError> {
+        let mut conn = self.pool.acquire().await?;
+        let now = self.now(&mut conn).await?;
+        Ok(cache::batch_released(&mut conn, job_id, now).await?)
     }
 
     /// `issue_is_actionable` (SQL) para un issue.

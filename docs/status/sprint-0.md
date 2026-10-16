@@ -422,3 +422,30 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 - **Mergeados** los residuos de E6-S2 (symlinks con realpath, `/proc/*/environ`, `.git/config`, patrones de secretos). Corregido el test intermitente de `pg_locks` (L-250). Main: 516 tests y las 5 recetas en verde.
 - **Uso:** 67 %. No se lanza nada nuevo: la próxima historia (E2-S6, E8-S1 o E11-S1) pasaría el 70 %. Sin agentes activos.
 - **Próxima tanda, tras el reinicio del martes 7:00:** leer primero los ADR-0033..0037 del usuario y replanificar; candidatos E2-S6 (agrupación por TTL), E8-S1 (verificadores), E11-S1 (loop propio), E4-S4 (handoff).
+
+### 2026-10-15 (nueva semana; uso 4 %)
+- El usuario pide avanzar con lo que queda de la fase 1, monitoreando el uso porque tiene otros agentes corriendo (umbral 70 %).
+- **Tanda 4 lanzada:**
+  - E5-S5 retiro de modelos (L-260+, migraciones 2026101510xxxx);
+  - E4-S6 cuota proactiva (ADR-0040 si hace falta, L-270+, 2026101511xxxx);
+  - E2-S6 agrupación por TTL (ADR-0041, L-280+, 2026101512xxxx);
+  - E8-S1 verificadores (ADR-0042, L-290+, 2026101513xxxx).
+- **Siguiente tanda:** E6-S4 broker, E6-S5 PEP, E7-S5 estado visible, E3-S6 guardas del sandbox.
+
+### 2026-10-15 (tanda 4 en curso; uso ~10 %)
+- **Mergeada** E5-S5 (retiro de modelos; QA ok + fixes de notify y fetch). Main: 527 tests y el demo en verde.
+- **Incidente:** la base compartida (5433) quedó contaminada por agentes que corrieron sin su propio Postgres. Se recreó, y el justfile ahora exige las 3 URLs en un worktree (L-251).
+- **QA cerró, falta un fix chico antes del merge:** E2-S6 (D1: publicación de políticas concurrente; D2: un worker sin política borra las de los demás).
+- **En QA:** E4-S6 (QA-2), E8-S1 (QA-3), E6-S4 (QA).
+- **En desarrollo:** E7-S5, E6-S5 y E3-S6.
+
+### 2026-10-15 (pausa por cuota; se retoma a las 16:20 en tandas chicas)
+- **Mergeadas hoy:** E5-S5 y E2-S6. Main en verde (534 tests).
+- **E4-S6:** el merge se revirtió (`e3bd0d9`), porque combinado con E2-S6 fallan 3 tests de cuota (`quota.rs`: `weekly_at_92…`, `five_hour_at_85…`, `usage_limit_hold_expires…`). Probablemente es la interacción con `job_dispatchable` o la retención por TTL. Vuelve al coder para integrar main.
+- **Listas, a falta de QA o validación:**
+  - E7-S5 (estado visible): validado con un Postgres nativo, sin QA;
+  - E3-S6 (guardas del sandbox): validado, sin QA;
+  - E6-S5 (PEP): falta la validación completa y QA;
+  - E8-S1 (verificadores): QA incompleta por la caída de Docker; D1 (diff engañable) pendiente;
+  - E6-S4 (broker): devuelta por D1 (riesgo y atributos declarados por quien llama; mover el catálogo a la base).
+- **Disco:** los `target/` de los worktrees llenaron 1 TB y tumbaron Docker. Se limpió (316 GB libres) y queda la regla L-252.

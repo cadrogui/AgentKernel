@@ -4,8 +4,8 @@
 //! Ruteo de un evento:
 //! 1. Si se refiere a un issue (`payload.issue_id`) que ya tiene hilo, va a ese hilo en el
 //!    momento: un hilo no avisa al canal, así que no es ruido.
-//! 2. Si su `kind` es de tiempo real (incidentes, aprobaciones, breakers), va al canal en el
-//!    momento; si se refiere a un issue, ese mensaje pasa a ser el hilo del issue.
+//! 2. Si su `kind` es de tiempo real (incidentes, aprobaciones, breakers) o el emisor lo marca
+//!    con `payload.notify = "realtime"` (retiro de modelos, E5-S5), va al canal en el momento; si se refiere a un issue, ese mensaje pasa a ser el hilo del issue.
 //! 3. El resto se acumula y sale en un solo mensaje de digest al cerrar la ventana.
 //!
 //! Un aviso de tiempo real de un issue que ya tiene hilo va al hilo con `reply_broadcast`, para
@@ -30,6 +30,10 @@ const FIELDS: &[&str] = &[
     "service",
     "env",
     "approval_id",
+    "model",
+    "retires_on",
+    "days_left",
+    "roles",
     "action",
 ];
 const MAX_FIELD: usize = 200;
@@ -50,6 +54,19 @@ pub fn classify(kind: &str, realtime_prefixes: &[String]) -> Route {
         Route::Realtime
     } else {
         Route::Digest
+    }
+}
+
+/// Como [`classify`], salvo que la plataforma pida tiempo real con `payload.notify = "realtime"`.
+/// Solo vale en eventos `internal` de `model.*` (E5-S5): un hook externo no se salta el digest.
+pub fn route_of(event: &Event, realtime_prefixes: &[String]) -> Route {
+    if event.source == "internal"
+        && event.kind.starts_with("model.")
+        && event.payload.get("notify").and_then(Value::as_str) == Some("realtime")
+    {
+        Route::Realtime
+    } else {
+        classify(&event.kind, realtime_prefixes)
     }
 }
 
@@ -182,6 +199,8 @@ fn headline(kind: &str) -> &'static str {
         ":memo: Issue"
     } else if kind.starts_with("job.") {
         ":gear: Job"
+    } else if kind.starts_with("model.") {
+        ":hourglass: Retiro de modelo"
     } else {
         ":information_source: Evento"
     }
@@ -323,7 +342,7 @@ impl Notifier {
         if event.kind.starts_with("channel.") {
             return Ok(());
         }
-        let route = classify(&event.kind, &self.realtime);
+        let route = route_of(event, &self.realtime);
         let issue = event.issue_id();
         if let Some(issue) = issue
             && let Some((conversation, ts)) = self.thread_for(issue).await?
@@ -383,6 +402,7 @@ mod tests {
             id: Uuid::nil(),
             seq,
             kind: kind.to_owned(),
+            source: "internal".to_owned(),
             payload,
         }
     }
@@ -403,6 +423,44 @@ mod tests {
         assert_eq!(classify("issue.requested", &p), Route::Digest);
         assert_eq!(classify("job.failed", &p), Route::Digest);
         assert_eq!(classify("breakers", &p), Route::Digest);
+    }
+
+    #[test]
+    fn the_emitter_can_ask_for_real_time() {
+        let event = |source: &str, kind: &str, notify: &str| Event {
+            id: Uuid::nil(),
+            seq: 1,
+            kind: kind.into(),
+            source: source.into(),
+            payload: json!({"notify": notify, "model": "claude-haiku-4-5"}),
+        };
+        let model = "model.retirement_scheduled";
+        assert_eq!(
+            route_of(&event("internal", model, "realtime"), &prefixes()),
+            Route::Realtime
+        );
+        assert_eq!(
+            route_of(&event("internal", model, "digest"), &prefixes()),
+            Route::Digest
+        );
+        assert!(
+            render(&event("internal", model, "realtime"))
+                .body
+                .contains("claude-haiku-4-5")
+        );
+        // Un hook externo o un kind ajeno no pueden saltarse el digest.
+        assert_eq!(
+            route_of(&event("hook", model, "realtime"), &prefixes()),
+            Route::Digest
+        );
+        assert_eq!(
+            route_of(&event("", model, "realtime"), &prefixes()),
+            Route::Digest
+        );
+        assert_eq!(
+            route_of(&event("internal", "job.failed", "realtime"), &prefixes()),
+            Route::Digest
+        );
     }
 
     #[test]

@@ -882,4 +882,37 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: la guarda solo acepta comandos que puede leer completos; un archivo cargado con `source` es texto opaco.
 - Regla: en un worktree aislado, exportar las variables inline en cada comando (`export A=… B=…; just …`) y dejar el archivo de entorno solo como referencia.
 - Trigger: preparar el entorno de Postgres o Docker propio de un agente en paralelo.
+
+### L-280 · Con el reloj manual, `jobs.created_at` sigue siendo la hora real de la base · 2026-10-15 · estado: ACTIVA
+- Síntoma: en E2-S6, jobs creados después de `clock.advance(10 min)` salían de inmediato: su ventana de ráfaga ya parecía cumplida.
+- Causa raíz: `ManualClock` solo cambia el `p_now` que el scheduler pasa a SQL; `created_at` lo pone `now()` de la base (hora real, la del arranque del reloj). Un job creado "más tarde" en el tiempo simulado nace en el pasado.
+- Regla: en tests con `Clock::Manual`, todo lo que mide una espera desde `created_at` (ventanas, aging) se crea antes de avanzar el reloj; si hace falta un job "nuevo" tras avanzar, la ventana del test tiene que ser mayor que lo avanzado.
+- Trigger: un test con `ManualClock::advance` que crea jobs o issues después de avanzar y compara contra `created_at`.
+
+### L-260 · Repetí comandos con la ruta del worktree en una variable y la guarda los rechazó · 2026-10-15 · estado: ACTIVA
+- Síntoma: cuatro comandos de solo lectura (`W=...; grep "$W/..."`, `sed $F`, `source env.sh`) rechazados por la guarda del worktree; turnos y tokens perdidos.
+- Causa raíz: no apliqué la convención ya promovida ("nada de variables con la ruta"); además `source` de un script del scratchpad tampoco pasa, y en zsh un `echo ====` falla como expansión `=cmd`.
+- Regla: el cwd ya es el worktree; usar rutas relativas o la literal, sin variables ni `source`. Las variables de entorno de Postgres van en línea delante del comando (`AK_PG_PORT=... just test`).
+- Trigger: el primer comando de shell de un agente en worktree, o la tentación de "acortar" la ruta con una variable.
+- Aplicaciones: 1
+
+### L-261 · El brief atribuía a la tabla de precios un dato que no tenía · 2026-10-15 · estado: ACTIVA
+- Síntoma: el pedido decía que según `policies/prices.toml` Haiku 4.5 se retira el 2026-10-15; la tabla no tiene fechas de retiro (el dato está en la página oficial de deprecaciones).
+- Causa raíz: el dato venía de memoria (H2 de ADR-0036), no del archivo.
+- Regla: antes de diseñar sobre un dato del brief, verificarlo en el archivo citado; si no está, seguir al ADR (acá, la fuente oficial) y decirlo en el reporte en vez de inventar el campo.
+- Trigger: un brief que cita "según X" para un dato que guía el diseño.
+- Aplicaciones: 1
+
+### L-251 · Un default del justfile al Postgres compartido deja que los agentes lo contaminen · 2026-10-15 · estado: ACTIVA
+- Síntoma: el `just demo` de main falló con "migration 20261015110000 was previously applied but is missing": un agente aplicó la migración de su rama a la base compartida (5433). Ese mismo día, un QA corrió el demo en main y escribió datos en esa base porque su script de entorno había desaparecido.
+- Causa raíz: el justfile caía por defecto en la base compartida cuando faltaba la URL; el olvido o la pérdida del entorno no hacía ruido.
+- Regla: en un worktree de agente (`.claude/worktrees/`), el justfile exige `DATABASE_URL`, `AK_APP_DATABASE_URL` y `AK_ADMIN_DATABASE_URL` y aborta si faltan. Los scripts de entorno abortan si no encuentran su archivo o su worktree, nunca siguen en el directorio actual.
+- Trigger: un agente corriendo `just` en un worktree; un `source` de un script de entorno.
+- Aplicaciones: 1
+
+### L-252 · Los `target/` de los worktrees llenaron el disco y tumbaron Docker · 2026-10-15 · estado: PROMOVIDA (CLAUDE.md, "Agentes en paralelo")
+- Síntoma: "no space left on device"; Docker Desktop no arrancaba ("unable to start", API 500) y varios agentes no pudieron validar ni hacer `down -v`.
+- Causa raíz: cada worktree compila su propio `target/` de Rust (5–25 GB) y ninguno se borraba al terminar; con ~28 worktrees, más el `target/` principal, los clones de QA y Docker, el proyecto llegó a ~600 GB.
+- Regla: al cerrar una historia, borrar el `target/` del worktree y de los clones de QA; el coordinador borra los `target/` de las ramas mergeadas y vigila `df -h` en cada tanda (abortar lanzamientos con menos de 100 GB libres).
+- Trigger: lanzar una tanda nueva; mergear una rama.
 - Aplicaciones: 1
