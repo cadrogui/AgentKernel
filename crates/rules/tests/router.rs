@@ -21,6 +21,11 @@ fn table() -> Router {
     Router::load(&fixtures().join("routing.toml")).unwrap()
 }
 
+/// Tabla de producción (D4): `policies/routing.toml`, valor por defecto de `AK_ROUTING_FILE`.
+fn production_table_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../policies/routing.toml")
+}
+
 #[derive(Deserialize)]
 struct Known {
     source: EventSource,
@@ -69,23 +74,33 @@ fn known_events() -> Vec<CanonicalEvent> {
 
 /// Criterio 3 de E2-S1: cada `kind` conocido tiene al menos una regla o una exclusión
 /// explícita (`ignore` con motivo), y ninguno termina en `rules.unmatched`.
+/// Corre sobre la tabla de referencia de los tests y sobre la de producción (D4).
 #[test]
 fn every_known_kind_has_a_rule_or_an_explicit_exclusion() {
-    let router = table();
     let events = known_events();
     assert!(
         events.len() >= 20,
         "catálogo de eventos conocidos incompleto"
     );
-    for (i, e) in events.iter().enumerate() {
-        assert!(
-            router.first_rule_for(e).is_some(),
-            "{} ({:?}) sin regla",
-            e.kind.as_str(),
-            e.source
-        );
-        let decision = router.route(e, i64::try_from(i).unwrap() + 1);
-        assert_ne!(decision, Decision::Unmatched, "{}", e.kind.as_str());
+    for path in [fixtures().join("routing.toml"), production_table_path()] {
+        let router = Router::load(&path).unwrap();
+        for (i, e) in events.iter().enumerate() {
+            assert!(
+                router.first_rule_for(e).is_some(),
+                "{}: {} ({:?}) sin regla",
+                path.display(),
+                e.kind.as_str(),
+                e.source
+            );
+            let decision = router.route(e, i64::try_from(i).unwrap() + 1);
+            assert_ne!(
+                decision,
+                Decision::Unmatched,
+                "{}: {}",
+                path.display(),
+                e.kind.as_str()
+            );
+        }
     }
 }
 

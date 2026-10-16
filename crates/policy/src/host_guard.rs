@@ -1,0 +1,476 @@
+//! Guarda del host (H0, incidente del 2026-10-06, L-078): decide si un comando `Bash` que un
+//! agente que programa quiere correr en la máquina del desarrollador se bloquea. No es el PEP
+//! del sandbox (allí decide Cedar con el rol y el entorno): acá no hay rol ni aprobación, solo
+//! una lista negra que empuja lo peligroso a un contenedor desechable.
+//!
+//! Se bloquea:
+//! - lo que el clasificador marca R3 (también en las líneas de un here-doc: `simple_commands`
+//!   parte por salto de línea);
+//! - `aws`, `gcloud`, `az` y `kubectl` (salvo consultar su versión o su ayuda): en el host
+//!   llegan a recursos reales con las credenciales del usuario;
+//! - descargar y ejecutar (`curl … | sh`, `bash <(curl …)`, `sh -c "$(wget …)"`).
+//!
+//! Excepción a R3: la limpieza de rutina (`docker compose … down -v` con subcomando `down` y
+//! todos los proyectos nombrados explícitos y distintos del compartido, y `rm -rf …/target`
+//! sin `/` final, `.` ni `..`), que CLAUDE.md exige a cada agente.
+//!
+//! Se permite sin más análisis un `docker run --rm --network none …` que sea el único comando
+//! y no monte `~`, `/Users`, `/home`, `/root`, `/Volumes`, `/`, una ruta con `..` o con una
+//! variable distinta de `$PWD`, ni el socket de Docker, ni pida privilegios.
+//! Decide sobre `Bash` y `Monitor` (los dos corren un comando de shell).
+//! Es una lista negra: reduce el riesgo, no lo elimina (p. ej. `x=aws; $x iam …`).
+
+use crate::rules::{classify_simple, r3_pattern, strip_wrappers};
+use crate::shell::simple_commands;
+use ak_domain::RiskClass;
+
+/// Herramientas de nube que en el host usan las credenciales reales del usuario.
+const CLOUD_TOOLS: &[&str] = &["aws", "gcloud", "az", "kubectl"];
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish"];
+/// Lo que ejecuta un texto que recibe por stdin o como argumento.
+const PIPE_EXECUTORS: &[&str] = &[
+    "sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3", "perl", "ruby", "node",
+    "source", ".", "eval",
+];
+const DOWNLOADERS: &[&str] = &["curl", "wget"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostVerdict {
+    Allow,
+    /// Motivo para el agente (va a stderr del hook, que la CLI le muestra).
+    Deny(String),
+}
+
+/// Decide sobre un comando completo, tal como lo pidió el agente.
+pub fn check_command(command: &str) -> HostVerdict {
+    let commands = simple_commands(command);
+    if let [only] = commands.as_slice()
+        && container(only) == Some(Container::Disposable)
+    {
+        return HostVerdict::Allow;
+    }
+    if let Some(reason) = download_and_execute(command) {
+        return HostVerdict::Deny(reason);
+    }
+    let mut unknown_text = Vec::new();
+    for words in &commands {
+        // `env -S "…"` deja todo el comando en una sola palabra: se revisa como comando.
+        let unwrapped = strip_wrappers(words);
+        if unwrapped
+            .first()
+            .is_some_and(|w| w.contains(char::is_whitespace))
+            && let HostVerdict::Deny(reason) = check_command(&unwrapped.join(" "))
+        {
+            return HostVerdict::Deny(reason);
+        }
+        if let Some(reason) = xargs_recursive_rm(words, unwrapped) {
+            return HostVerdict::Deny(reason);
+        }
+        if let Some(Container::Escapes(reason)) = container(words) {
+            return HostVerdict::Deny(reason);
+        }
+        if let Some(reason) = cloud_tool(words) {
+            return HostVerdict::Deny(reason);
+        }
+        // Un script entre comillas (`sh -c "curl … | sh"`, también dentro de un contenedor
+        // con red) se revisa como texto.
+        if let Some(reason) = words
+            .iter()
+            .filter(|w| w.contains(char::is_whitespace))
+            .find_map(|w| download_and_execute(w))
+        {
+            return HostVerdict::Deny(reason);
+        }
+        let class = classify_simple(words);
+        if class.class == RiskClass::R3 && !routine_cleanup(words) {
+            return HostVerdict::Deny(format!(
+                "R3 ({}): {}",
+                class.reason.as_str(),
+                short(&class.subject)
+            ));
+        }
+        if class.unknown {
+            unknown_text.push(words.join(" "));
+        }
+    }
+    // Como el clasificador: lo desconocido se revisa además con los patrones de texto R3.
+    let unknown_text = unknown_text.join("\n");
+    if let Some(hit) = r3_pattern(&unknown_text, unknown_text.trim()) {
+        return HostVerdict::Deny(format!(
+            "R3 ({}): {}",
+            hit.reason.as_str(),
+            short(&hit.subject)
+        ));
+    }
+    HostVerdict::Allow
+}
+
+/// `xargs … rm -r`: los destinos llegan por stdin (`echo ~ | xargs rm -rf`) y el clasificador
+/// ve un `rm` sin rutas.
+fn xargs_recursive_rm(words: &[String], unwrapped: &[String]) -> Option<String> {
+    let prefix = &words[..words.len() - unwrapped.len()];
+    let via_xargs = prefix.iter().any(|w| w.rsplit('/').next() == Some("xargs"));
+    let (program, args) = unwrapped.split_first()?;
+    let recursive = args.iter().any(|a| {
+        a == "--recursive" || (a.starts_with('-') && !a.starts_with("--") && a.contains(['r', 'R']))
+    });
+    (via_xargs && program.rsplit('/').next() == Some("rm") && recursive).then(|| {
+        "`xargs rm -r` borra rutas que llegan por stdin y no se pueden revisar; lista los \
+         destinos explícitos"
+            .to_owned()
+    })
+}
+
+/// `aws`/`gcloud`/`az`/`kubectl` en posición de comando (también tras `sudo`, `env`, `xargs`
+/// o dentro de `bash -c '…'`), salvo `--version`/`version`/`help`/`--help`.
+fn cloud_tool(words: &[String]) -> Option<String> {
+    let words = strip_wrappers(words);
+    let first = words.first()?;
+    let program = first.rsplit('/').next().unwrap_or(first);
+    let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+    if SHELLS.contains(&program) || program == "eval" {
+        let inline = match program {
+            "eval" => Some(args.join(" ")),
+            _ => args
+                .iter()
+                .position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
+                .and_then(|i| args.get(i + 1))
+                .map(|s| (*s).to_owned()),
+        };
+        return inline.and_then(|text| {
+            simple_commands(&text)
+                .iter()
+                .find_map(|inner| cloud_tool(inner))
+        });
+    }
+    if !CLOUD_TOOLS.contains(&program) {
+        return None;
+    }
+    let harmless = match args.as_slice() {
+        ["--version" | "--help" | "help" | "-h"] => true,
+        ["version"] => program != "kubectl",
+        ["version", "--client" | "--client=true"] | ["--client" | "--client=true", "version"] => {
+            program == "kubectl"
+        }
+        _ => false,
+    };
+    if harmless {
+        return None;
+    }
+    Some(format!(
+        "`{program}` en el host usa tus credenciales reales; corre la herramienta en un contenedor \
+         desechable (docker run --rm --network none …) o pídelo a un humano"
+    ))
+}
+
+/// Limpieza que CLAUDE.md exige a cada agente y que el clasificador marca R3 porque borra
+/// datos: bajar SU Postgres con `down -v` (proyecto explícito y distinto del compartido) y
+/// borrar directorios `target` de compilación.
+fn routine_cleanup(words: &[String]) -> bool {
+    let project_env = words
+        .iter()
+        .take_while(|w| w.contains('=') && !w.starts_with('-'))
+        .find_map(|w| w.strip_prefix("COMPOSE_PROJECT_NAME="));
+    let stripped = strip_wrappers(words);
+    let args: Vec<&str> = stripped.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["docker", "compose", rest @ ..] => compose_down_of_own_project(rest, project_env),
+        ["rm", rest @ ..] => {
+            let paths: Vec<&str> = rest
+                .iter()
+                .copied()
+                .filter(|a| !a.starts_with('-'))
+                .collect();
+            // Sin `/` final ni `.`: `rm -rf x/target/` sigue un enlace simbólico llamado
+            // `target` y borra el directorio al que apunta (QA H0).
+            !paths.is_empty()
+                && paths.iter().all(|p| {
+                    (*p == "target" || p.ends_with("/target"))
+                        && (!p.starts_with('/')
+                            || p.split('/').filter(|c| !c.is_empty()).count() >= 2)
+                        && !p
+                            .split('/')
+                            .any(|c| c == ".." || c == "." || c.starts_with('~'))
+                        && !p.contains(['$', '*', '?', '`'])
+                })
+        }
+        _ => false,
+    }
+}
+
+/// `docker compose [opciones globales] down …` cuyo subcomando es `down` (no un argumento de
+/// `exec`/`run`) y con todos los proyectos que se nombran (`-p X`, `-pX`, `-p=X`,
+/// `--project-name[=]X` y el `COMPOSE_PROJECT_NAME=` de prefijo) explícitos y distintos del
+/// compartido. Compose se queda con el último `-p`; acá se exige que ninguno sea el compartido.
+fn compose_down_of_own_project(rest: &[&str], project_env: Option<&str>) -> bool {
+    const VALUE_FLAGS: &[&str] = &[
+        "-f",
+        "--file",
+        "--project-directory",
+        "--env-file",
+        "--profile",
+        "--ansi",
+        "--progress",
+        "--parallel",
+    ];
+    let mut projects: Vec<&str> = project_env.into_iter().collect();
+    let mut subcommand = None;
+    let mut i = 0;
+    // Recorre todo: `-p` es una opción persistente y vale también después de `down`.
+    while let Some(arg) = rest.get(i).copied() {
+        if matches!(arg, "-p" | "--project-name") {
+            projects.push(rest.get(i + 1).copied().unwrap_or(""));
+            i += 2;
+        } else if let Some(p) = arg.strip_prefix("--project-name=") {
+            projects.push(p);
+            i += 1;
+        } else if let Some(p) = arg.strip_prefix("-p") {
+            projects.push(p.strip_prefix('=').unwrap_or(p));
+            i += 1;
+        } else if VALUE_FLAGS.contains(&arg) {
+            i += 2;
+        } else {
+            if !arg.starts_with('-') && subcommand.is_none() {
+                subcommand = Some(arg);
+            }
+            i += 1;
+        }
+    }
+    subcommand == Some("down")
+        && !projects.is_empty()
+        && projects.iter().all(|p| {
+            let name = normalized_project(p);
+            !name.is_empty() && name != SHARED_COMPOSE_PROJECT
+        })
+}
+
+/// Como compose: minúsculas, solo `[a-z0-9_-]` y sin `-`/`_` al principio (`AgentKernel.` es
+/// `agentkernel`).
+fn normalized_project(name: &str) -> String {
+    name.to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .collect::<String>()
+        .trim_start_matches(['-', '_'])
+        .to_owned()
+}
+
+/// Proyecto de compose del Postgres compartido (5433): nunca se baja con `down -v`.
+const SHARED_COMPOSE_PROJECT: &str = "agentkernel";
+
+/// Descargar y ejecutar en un paso: `curl … | sh`, `sh <(curl …)`, `bash -c "$(wget …)"`.
+fn download_and_execute(command: &str) -> Option<String> {
+    let reason = || {
+        Some(
+            "descargar y ejecutar (curl/wget hacia un shell o intérprete) está bloqueado en el \
+             host; baja el archivo, revísalo y córrelo en un contenedor desechable"
+                .to_owned(),
+        )
+    };
+    let lower = command.to_ascii_lowercase();
+    for line in lower.lines() {
+        let stages: Vec<&str> = line.split('|').filter(|s| !s.is_empty()).collect();
+        if let Some(first_download) = stages
+            .iter()
+            .position(|s| first_program(s).is_some_and(|p| DOWNLOADERS.contains(&p.as_str())))
+            && stages[first_download + 1..]
+                .iter()
+                .any(|s| first_program(s).is_some_and(|p| PIPE_EXECUTORS.contains(&p.as_str())))
+        {
+            return reason();
+        }
+    }
+    for downloader in DOWNLOADERS {
+        for opener in ["<(", "$(", "`"] {
+            let needle = format!("{opener}{downloader}");
+            let spaced = format!("{opener} {downloader}");
+            if lower.contains(&needle) || lower.contains(&spaced) {
+                // Una sustitución con la descarga como argumento de algo que ejecuta.
+                let executes = simple_commands(command).iter().any(|words| {
+                    let words = strip_wrappers(words);
+                    words.first().is_some_and(|w| {
+                        let p = w.rsplit('/').next().unwrap_or(w).to_ascii_lowercase();
+                        PIPE_EXECUTORS.contains(&p.as_str())
+                    }) && words.iter().any(|w| w.contains("$(...)"))
+                });
+                if executes || opener == "<(" {
+                    return reason();
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Primer programa de un tramo de tubería, sin envoltorios (`sudo`, `env X=1`, …).
+fn first_program(stage: &str) -> Option<String> {
+    let commands = simple_commands(stage);
+    let words = commands.first()?;
+    let words = strip_wrappers(words);
+    let first = words.first()?;
+    Some(first.rsplit('/').next().unwrap_or(first).to_owned())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Container {
+    /// `--rm`, `--network none`, sin privilegios ni montajes sensibles: se permite tal cual.
+    Disposable,
+    /// Privilegios o un montaje del host sensible: se bloquea aunque no tenga red.
+    Escapes(String),
+    /// Otro `docker run`: sigue el análisis normal.
+    Other,
+}
+
+/// Clasifica un `docker run`. Revisa todas las palabras (también las del comando de adentro):
+/// un falso positivo solo lleva el comando al análisis normal o lo bloquea, nunca lo deja pasar.
+fn container(words: &[String]) -> Option<Container> {
+    let words = strip_wrappers(words);
+    let (docker, args) = match words {
+        [docker, container, run, args @ ..] if container == "container" && run == "run" => {
+            (docker, args)
+        }
+        [docker, run, args @ ..] if run == "run" => (docker, args),
+        _ => return None,
+    };
+    let program = docker.rsplit('/').next().unwrap_or(docker);
+    if !matches!(program, "docker" | "podman") {
+        return None;
+    }
+    let escapes = |what: &str| {
+        Some(Container::Escapes(format!(
+            "un contenedor con {what} no es desechable: alcanza el host; usa --rm --network none \
+             sin privilegios y monta solo un directorio temporal"
+        )))
+    };
+    let mut rm = false;
+    let mut network_none = false;
+    let mut network_other = false;
+    for (i, arg) in args.iter().enumerate() {
+        // `--flag=valor`, y para `-v` también `-v=valor`, `-vvalor` e `-itv valor` (pflag
+        // acepta cortos encadenados).
+        let (flag, inline) = match (arg.split_once('='), short_volume(arg)) {
+            (Some((f, v)), _) if f.starts_with("--") => (f, Some(v)),
+            (_, Some(v)) => ("-v", (!v.is_empty()).then_some(v)),
+            _ => (arg.as_str(), None),
+        };
+        let value = || {
+            inline
+                .map(str::to_owned)
+                .or_else(|| args.get(i + 1).cloned())
+        };
+        match flag {
+            "--rm" => rm = true,
+            "--network" | "--net" => match value().as_deref() {
+                Some("none") => network_none = true,
+                _ => network_other = true,
+            },
+            "--privileged" | "--cap-add" | "--device" | "--volumes-from" => {
+                return escapes(flag);
+            }
+            "--security-opt" if value().is_some_and(|v| v.contains("unconfined")) => {
+                return escapes("--security-opt unconfined");
+            }
+            "--pid" | "--ipc" | "--uts" | "--userns" | "--cgroupns"
+                if value().as_deref() == Some("host") =>
+            {
+                return escapes(&format!("{flag}=host"));
+            }
+            "-v" | "--volume" | "--mount" if value().is_some_and(|v| sensitive_mount(&v)) => {
+                return escapes("un montaje de ~, /Users, /home, /root, / o el socket de Docker");
+            }
+            _ => {}
+        }
+    }
+    Some(if rm && network_none && !network_other {
+        Container::Disposable
+    } else {
+        Container::Other
+    })
+}
+
+/// Valor de `-v` en un grupo de opciones cortas (`-v`, `-v=x`, `-vx`, `-itv x`, `-itvx`):
+/// `Some("")` si el valor es el argumento siguiente, `None` si el grupo no tiene `-v`.
+fn short_volume(arg: &str) -> Option<&str> {
+    let group = arg.strip_prefix('-').filter(|g| !g.starts_with('-'))?;
+    for (i, c) in group.char_indices() {
+        match c {
+            'i' | 't' | 'd' | 'P' => continue,
+            'v' => {
+                let rest = &group[i + 1..];
+                return Some(rest.strip_prefix('=').unwrap_or(rest));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn sensitive_mount(spec: &str) -> bool {
+    let source = spec
+        .split(',')
+        .find_map(|part| {
+            part.strip_prefix("source=")
+                .or_else(|| part.strip_prefix("src="))
+        })
+        .unwrap_or_else(|| spec.split(':').next().unwrap_or(spec));
+    if source.is_empty() {
+        return true;
+    }
+    // Una variable o sustitución no se resuelve acá (`-v $D:/h`, `$(pwd)/../..`): solo vale
+    // `$PWD` como prefijo. `~` y `$HOME` caen en la misma regla.
+    let rest = source
+        .strip_prefix("${PWD}")
+        .or_else(|| source.strip_prefix("$PWD"))
+        .unwrap_or(source);
+    if rest.contains(['$', '`', '~']) || source.contains("docker.sock") {
+        return true;
+    }
+    // `..` sale del directorio (`-v ../../..:/h`); `/./` y `//` se normalizan antes de
+    // comparar (`-v /.:/h` es la raíz).
+    let parts: Vec<&str> = source
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect();
+    if parts.contains(&"..") {
+        return true;
+    }
+    source.starts_with('/')
+        && match parts.first() {
+            None => true,
+            Some(top) => matches!(*top, "Users" | "home" | "root" | "Volumes"),
+        }
+}
+
+fn short(text: &str) -> String {
+    const MAX: usize = 160;
+    match text.char_indices().nth(MAX) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_owned(),
+    }
+}
+
+/// Lo que responde el hook `PreToolUse` a un evento JSON: `Ok(())` deja seguir (código 0),
+/// `Err(motivo)` bloquea (código 2, motivo por stderr). Todo lo que no se entiende bloquea.
+pub fn decide_event(event: &[u8]) -> Result<(), String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(event).map_err(|e| format!("evento ilegible ({e})"))?;
+    let command = value
+        .get("tool_input")
+        .and_then(|i| i.get("command"))
+        .and_then(serde_json::Value::as_str);
+    // `Monitor` también corre un comando de shell (QA H0); sin `command` (WebSocket) no hay
+    // shell.
+    let command = match value.get("tool_name").and_then(serde_json::Value::as_str) {
+        Some("Bash") => command.ok_or("evento de Bash sin tool_input.command")?,
+        Some("Monitor") => match command {
+            Some(command) => command,
+            None => return Ok(()),
+        },
+        Some(_) => return Ok(()),
+        None => return Err("evento sin tool_name".into()),
+    };
+    match check_command(command) {
+        HostVerdict::Allow => Ok(()),
+        HostVerdict::Deny(reason) => Err(reason),
+    }
+}
