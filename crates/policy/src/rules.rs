@@ -263,7 +263,7 @@ fn classify_base(words: &[String]) -> C {
     }
 }
 
-fn strip_wrappers(words: &[String]) -> &[String] {
+pub(crate) fn strip_wrappers(words: &[String]) -> &[String] {
     let mut i = 0;
     while i < words.len() {
         let w = words[i].as_str();

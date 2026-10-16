@@ -23,6 +23,7 @@ const DEFAULT_LEASE_GRACE_SECS: u64 = 10;
 const DEFAULT_POLL_INTERVAL_MS: u64 = 1000;
 const DEFAULT_PRICES_FILE: &str = "policies/prices.toml";
 const DEFAULT_QUOTA_POLICY_FILE: &str = "policies/quota.toml";
+const DEFAULT_ROUTING_FILE: &str = "policies/routing.toml";
 const DEFAULT_OBJECTIVES_RECOMPUTE_SECS: u64 = 3600;
 const DEFAULT_SANDBOX_IMAGE: &str = "ak-sandbox:dev";
 const DEFAULT_SANDBOX_CPUS: &str = "2";
@@ -77,8 +78,9 @@ pub struct WorkerConfig {
     /// Cada corrida trabaja en `<workspaces_dir>/<run_id>`, que se crea vacío.
     pub workspaces_dir: PathBuf,
     pub prices_file: PathBuf,
-    /// Tabla de ruteo (`AK_ROUTING_FILE`, E2-S1). Sin ella el worker no enruta eventos: solo
-    /// corre lo que ya es un issue (provisional, como las pasadas del scheduler).
+    /// Tabla de ruteo (`AK_ROUTING_FILE`, E2-S1; por defecto `policies/routing.toml`, D4). Sin
+    /// ella (solo tests que arman la config a mano) el worker no enruta eventos: solo corre lo
+    /// que ya es un issue (provisional, como las pasadas del scheduler).
     pub routing_file: Option<PathBuf>,
     /// `git_sha` de la tabla de precios que se congela en cada asiento (ADR-0010).
     pub price_version: String,
@@ -183,7 +185,9 @@ impl WorkerConfig {
             .unwrap_or_else(|| std::env::temp_dir().join("ak-workspaces"));
         let prices_file =
             PathBuf::from(get("AK_PRICES_FILE").unwrap_or_else(|| DEFAULT_PRICES_FILE.to_owned()));
-        let routing_file = get("AK_ROUTING_FILE").map(PathBuf::from);
+        let routing_file = Some(PathBuf::from(
+            get("AK_ROUTING_FILE").unwrap_or_else(|| DEFAULT_ROUTING_FILE.to_owned()),
+        ));
         let tenant = match get("AK_TENANT_ID") {
             None => TenantId::INTERNAL,
             Some(value) => Uuid::parse_str(&value)
@@ -621,6 +625,23 @@ mod tests {
         ];
         let err = WorkerConfig::from_lookup(lookup(&vars)).err().unwrap();
         assert_eq!(err, ConfigError::MissingClaudeBin);
+    }
+
+    #[test]
+    fn routing_file_defaults_to_the_production_table() {
+        let config = WorkerConfig::from_lookup(lookup(&MINIMAL)).unwrap();
+        assert_eq!(
+            config.routing_file,
+            Some(PathBuf::from("policies/routing.toml"))
+        );
+        let mut vars = MINIMAL.to_vec();
+        vars.push(("AK_ROUTING_FILE", "/etc/ak/routing.toml"));
+        assert_eq!(
+            WorkerConfig::from_lookup(lookup(&vars))
+                .unwrap()
+                .routing_file,
+            Some(PathBuf::from("/etc/ak/routing.toml"))
+        );
     }
 
     #[test]

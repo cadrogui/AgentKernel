@@ -332,4 +332,16 @@ mod tests {
             .is_err()
         );
     }
+
+    /// D11: el `infra/versions.toml` del repo configura la fuente oficial.
+    #[test]
+    fn the_pinned_versions_file_configures_the_official_source() {
+        let config =
+            SourceConfig::from_versions_toml(include_str!("../../../infra/versions.toml")).unwrap();
+        assert_eq!(config.format, SourceFormat::AnthropicModelStatusMdV1);
+        assert_eq!(
+            config.url,
+            "https://platform.claude.com/docs/en/about-claude/model-deprecations.md"
+        );
+    }
 }
