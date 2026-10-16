@@ -1,1 +1,315 @@
 #![forbid(unsafe_code)]
+//! Broker de credenciales (E6-S4, ADR-0008, ADR-0043). Plano de control: sin LLM.
+//!
+//! Flujo de [`Broker::issue`]: la corrida (rol y tenant) sale de la base; el catálogo
+//! (`credential_catalog`, escrito solo por el rol administrativo) da tipo, proveedor, riesgo,
+//! TTL y scope; el PDP (Cedar) decide con `resource.tool = "credential:<nombre>"`; la base
+//! registra la emisión (`issue_credential`, que vuelve a tomar riesgo, scope y TTL del catálogo
+//! y exige corrida activa, política cargada y, para R3, aprobación vigente) y recién entonces el
+//! proveedor produce el secreto con lo registrado, que solo viaja en [`Secret`]. Cualquier rechazo deja
+//! `broker.denied`. Al terminar la corrida la base revoca los registros (trigger) y
+//! [`Broker::revoke_run`] revoca en el proveedor.
+//!
+//! La inyección en el sandbox es de E3-S2: usa [`IssuedCredential::env_var`] y
+//! [`IssuedCredential::secret`].
+
+mod catalog;
+mod provider;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ak_domain::{RiskClass, RunId};
+use ak_policy::{PolicyEngine, PolicyRequest, Verdict};
+use ak_store::credentials::{self, NewCredential, RevokeReason};
+use ak_store::{PgPool, StoreError};
+pub use ak_telemetry::Secret;
+use chrono::{DateTime, Utc};
+use uuid::Uuid;
+
+use catalog::risk_level;
+pub use catalog::{CATALOG_FILE, Catalog, CredentialSpec, MAX_TTL_SECS};
+pub use provider::{
+    CredentialProvider, Grant, ProviderError, ProviderFuture, STATIC_ENV_PREFIX, StaticProvider,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum BrokerError {
+    /// Rechazo con un código (`unknown_credential`, `approval_required`, `no_permit`…); quedó
+    /// `broker.denied` salvo que la corrida no exista.
+    #[error("credencial denegada: {reason}")]
+    Denied { reason: String },
+    #[error("catálogo de credenciales inválido: {0}")]
+    Catalog(String),
+    #[error(transparent)]
+    Provider(#[from] ProviderError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+/// Pedido de una corrida. Solo el nombre: el alcance no lo elige el agente.
+#[derive(Debug, Clone)]
+pub struct IssueRequest<'a> {
+    pub run_id: RunId,
+    pub name: &'a str,
+    /// Vida máxima de la corrida (la fija el supervisor); la credencial vence antes.
+    pub run_max: Duration,
+    /// Aprobación R3 (E6-S3). Hoy ninguna es válida en la base.
+    pub approval_id: Option<Uuid>,
+}
+
+/// Credencial lista para inyectar. `Debug` no muestra el secreto.
+#[derive(Debug, Clone)]
+pub struct IssuedCredential {
+    id: Uuid,
+    name: String,
+    kind: String,
+    env_var: String,
+    expires_at: DateTime<Utc>,
+    secret: Secret<String>,
+}
+
+impl IssuedCredential {
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+    /// Variable de entorno del sandbox (E3-S2).
+    pub fn env_var(&self) -> &str {
+        &self.env_var
+    }
+    pub fn expires_at(&self) -> DateTime<Utc> {
+        self.expires_at
+    }
+    /// Nunca a un log, evento, prompt ni tabla (invariante 5).
+    pub fn secret(&self) -> &Secret<String> {
+        &self.secret
+    }
+}
+
+pub struct Broker {
+    pool: PgPool,
+    engine: Arc<PolicyEngine>,
+    providers: BTreeMap<String, Arc<dyn CredentialProvider>>,
+    env: String,
+}
+
+const SQLSTATE_INSUFFICIENT_PRIVILEGE: &str = "42501";
+
+fn is_privilege_error(err: &StoreError) -> bool {
+    matches!(err, StoreError::Db(e)
+        if e.as_database_error().and_then(|d| d.code()).as_deref()
+            == Some(SQLSTATE_INSUFFICIENT_PRIVILEGE))
+}
+
+impl Broker {
+    /// `env` es el de la plataforma (`AK_ENV`), no el del pedido.
+    /// El catálogo no se pasa: se lee de la base en cada emisión.
+    pub fn new(pool: PgPool, engine: Arc<PolicyEngine>, env: &str) -> Self {
+        Self {
+            pool,
+            engine,
+            providers: BTreeMap::new(),
+            env: ak_policy::canonical_env(env).to_owned(),
+        }
+    }
+
+    pub fn with_provider(mut self, provider: Arc<dyn CredentialProvider>) -> Self {
+        self.providers.insert(provider.id().to_owned(), provider);
+        self
+    }
+
+    async fn deny(
+        &self,
+        run_id: RunId,
+        name: &str,
+        reason: &str,
+        details: serde_json::Value,
+    ) -> BrokerError {
+        let mut conn = match self.pool.acquire().await {
+            Ok(c) => c,
+            Err(e) => return BrokerError::Store(e.into()),
+        };
+        let name: String = name.chars().take(64).collect();
+        if let Err(e) = credentials::deny(&mut conn, run_id, &name, reason, &details).await {
+            return BrokerError::Store(e);
+        }
+        tracing::warn!(run_id = %run_id.as_uuid(), credential = %name, reason, "broker.denied");
+        BrokerError::Denied {
+            reason: reason.to_owned(),
+        }
+    }
+
+    pub async fn issue(&self, req: &IssueRequest<'_>) -> Result<IssuedCredential, BrokerError> {
+        let mut conn = self.pool.acquire().await.map_err(StoreError::from)?;
+        let Some(run) = credentials::run_context(&mut conn, req.run_id).await? else {
+            return Err(BrokerError::Denied {
+                reason: "unknown_run".to_owned(),
+            });
+        };
+        let entry = credentials::catalog_get(&mut conn, req.name).await?;
+        drop(conn);
+        let empty = serde_json::json!({});
+        if !run.active {
+            return Err(self
+                .deny(req.run_id, req.name, "run_not_active", empty)
+                .await);
+        }
+        let Some(entry) = entry else {
+            return Err(self
+                .deny(req.run_id, req.name, "unknown_credential", empty)
+                .await);
+        };
+        let spec = match CredentialSpec::validate(entry) {
+            Ok(spec) => spec,
+            Err(err) => {
+                tracing::error!(credential = %req.name, error = %err, "catálogo inválido en la base");
+                return Err(self
+                    .deny(req.run_id, req.name, "catalog_invalid", empty)
+                    .await);
+            }
+        };
+        let Some(provider) = self.providers.get(&spec.provider) else {
+            return Err(self
+                .deny(req.run_id, req.name, "provider_unavailable", empty)
+                .await);
+        };
+        if self.env == "prod" && !provider.allowed_in_prod() {
+            return Err(self
+                .deny(req.run_id, req.name, "provider_not_allowed_in_prod", empty)
+                .await);
+        }
+
+        let approval = req.approval_id.map(|a| a.to_string());
+        let tool = spec.tool();
+        let tenant = run.tenant_id.as_uuid().to_string();
+        let decision = self.engine.decide(&PolicyRequest {
+            role: &run.role,
+            env: &self.env,
+            tenant: &tenant,
+            tool: &tool,
+            risk: spec.risk,
+            reason: spec.reason,
+            approval_id: approval.as_deref(),
+        });
+        let details = serde_json::json!({
+            "role": run.role,
+            "env": self.env,
+            "risk": risk_level(spec.risk),
+            "decision": decision.decision.as_str(),
+            "policies": decision.policies,
+            "policy_digest": self.engine.digest(),
+            "approval_id": req.approval_id,
+        });
+        if decision.decision != Verdict::Allow {
+            return Err(self
+                .deny(req.run_id, req.name, &decision.reason, details)
+                .await);
+        }
+
+        let run_max_secs = i32::try_from(req.run_max.as_secs()).unwrap_or(i32::MAX);
+        let mut conn = self.pool.acquire().await.map_err(StoreError::from)?;
+        let issued = credentials::issue(
+            &mut conn,
+            &NewCredential {
+                run_id: req.run_id,
+                name: &spec.name,
+                policy_digest: self.engine.digest(),
+                policies: &decision.policies,
+                run_max_secs,
+                approval_id: req.approval_id,
+            },
+        )
+        .await;
+        drop(conn);
+        let issued = match issued {
+            Ok(issued) => issued,
+            Err(err) if is_privilege_error(&err) => {
+                let reason = if spec.risk == RiskClass::R3 {
+                    "approval_invalid"
+                } else {
+                    "issue_rejected"
+                };
+                return Err(self.deny(req.run_id, req.name, reason, details).await);
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        // El catálogo pudo cambiar entre la decisión del PDP y el registro: si el riesgo o el
+        // proveedor ya no son los evaluados, se revoca y se niega (la próxima vez decide de nuevo).
+        if issued.risk != risk_level(spec.risk) || issued.provider != spec.provider {
+            let mut conn = self.pool.acquire().await.map_err(StoreError::from)?;
+            credentials::revoke(&mut conn, issued.id, RevokeReason::CatalogChanged).await?;
+            drop(conn);
+            return Err(self
+                .deny(req.run_id, req.name, "catalog_changed", details)
+                .await);
+        }
+
+        let grant = Grant {
+            id: issued.id,
+            run_id: req.run_id,
+            name: spec.name.clone(),
+            kind: issued.kind.clone(),
+            scope: issued.scope.clone(),
+            expires_at: issued.expires_at,
+        };
+        match provider.mint(&grant).await {
+            Ok(secret) => Ok(IssuedCredential {
+                id: issued.id,
+                name: spec.name.clone(),
+                kind: issued.kind,
+                env_var: issued.env_var,
+                expires_at: issued.expires_at,
+                secret,
+            }),
+            Err(err) => {
+                let mut conn = self.pool.acquire().await.map_err(StoreError::from)?;
+                credentials::revoke(&mut conn, issued.id, RevokeReason::ProviderError).await?;
+                Err(err.into())
+            }
+        }
+    }
+
+    /// Al terminar la corrida: revoca los registros vigentes (si el trigger de `runs` no lo
+    /// hizo ya) y pide a cada proveedor que invalide lo emitido. Devuelve cuántas credenciales
+    /// pasó por el proveedor.
+    pub async fn revoke_run(&self, run_id: RunId) -> Result<usize, BrokerError> {
+        let mut conn = self.pool.acquire().await.map_err(StoreError::from)?;
+        credentials::revoke_run(&mut conn, run_id, RevokeReason::RunEnded).await?;
+        let records = credentials::for_run(&mut conn, run_id).await?;
+        drop(conn);
+        let mut revoked = 0;
+        let mut first_error = None;
+        for record in records {
+            let Some(provider) = self.providers.get(&record.provider) else {
+                continue;
+            };
+            let grant = Grant {
+                id: record.id,
+                run_id: record.run_id,
+                name: record.name,
+                kind: record.kind,
+                scope: record.scope,
+                expires_at: record.expires_at,
+            };
+            match provider.revoke(&grant).await {
+                Ok(()) => revoked += 1,
+                Err(e) => {
+                    tracing::warn!(credential = %grant.id, error = %e, "revocación en el proveedor");
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        match first_error {
+            Some(e) => Err(e.into()),
+            None => Ok(revoked),
+        }
+    }
+}

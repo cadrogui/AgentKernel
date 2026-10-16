@@ -65,6 +65,7 @@ akctl key create --owner <humano> --scopes <read,operate,approve> [--label <text
 akctl key revoke <prefijo> --by <humano>
 akctl hooks add --name <n> --url <https://...> --kinds <issue.*,run.finished> --by <humano>   rol administrativo
 akctl hooks disable <nombre> --by <humano>                                                   rol administrativo
+akctl credentials sync --file policies/credentials.toml --by <humano>                         rol administrativo
 akctl hooks dlq [--limit <n>]                        entregas de hooks salientes que agotaron sus intentos (read)
 ```
 

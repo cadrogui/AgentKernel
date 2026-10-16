@@ -12,6 +12,7 @@ pub mod bus;
 pub mod cache;
 pub mod channel_threads;
 mod codec;
+pub mod credentials;
 pub mod events;
 pub mod hooks;
 pub mod issue_events;
@@ -211,13 +212,16 @@ const PRIVILEGES_SQL: &str = "SELECT current_user::text,
         OR has_function_privilege(current_user, 'public.revoke_api_key(text, text)', 'EXECUTE')
         OR has_function_privilege(current_user,
             'public.create_hook_subscription(uuid, text, text, text[], text)', 'EXECUTE')
+        OR has_function_privilege(current_user,
+            'public.set_credential_spec(text,text,text,smallint,text,integer,text,jsonb,text)',
+            'EXECUTE')
      FROM pg_roles r, pg_class c
      WHERE r.rolname = current_user AND c.oid = 'public.events'::regclass";
 
 /// La aplicación no debe poder actuar como dueño de las tablas ni administrar API keys: falla si
 /// el usuario conectado es superusuario, puede asumir el rol dueño de `events` (el `SET ROLE` no
-/// es una frontera) o puede crear o revocar keys o registrar destinos de hooks salientes (rol
-/// administrativo, ADR-0024 y ADR-0032).
+/// es una frontera) o puede crear o revocar keys, registrar destinos de hooks salientes o
+/// escribir el catálogo de credenciales (rol administrativo, ADR-0024, ADR-0032 y ADR-0043).
 pub async fn verify_app_privileges(pool: &PgPool) -> Result<(), StoreError> {
     let (user, privileged, admin): (String, bool, bool) =
         sqlx::query_as(PRIVILEGES_SQL).fetch_one(pool).await?;

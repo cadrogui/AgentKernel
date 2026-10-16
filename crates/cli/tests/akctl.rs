@@ -773,6 +773,75 @@ async fn key_create_and_revoke_need_the_admin_role(pool: PgPool) {
     assert_eq!(keys, 2, "solo las keys del rol administrativo");
 }
 
+/// E6-S4 (ADR-0043, QA D1): `credentials sync` carga el catálogo revisado con el rol
+/// administrativo; la app no puede, y un archivo inválido no toca la base.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn credentials_sync_needs_the_admin_role(pool: PgPool) {
+    let env = Env::new(&pool).await;
+    let admin_env = |url: &str| vec![("AK_ADMIN_DATABASE_URL", url.to_owned())];
+    let repo = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../policies/credentials.toml"
+    );
+    let sync = |file: &'static str| vec!["credentials", "sync", "--file", file, "--by", "ana"];
+    let catalog = |pool: PgPool| async move {
+        sqlx::query_as::<_, (String, i16)>(
+            "SELECT name, risk FROM credential_catalog ORDER BY name",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+
+    let out = akctl(&admin_env(&env.admin_url), &sync(repo)).await;
+    out.expect(EXIT_OK);
+    assert!(out.stdout.contains("3 con cambios"), "{}", out.stdout);
+    let mut json_args = sync(repo);
+    json_args.push("--json");
+    let report = akctl(&admin_env(&env.admin_url), &json_args).await;
+    let report = report.expect(EXIT_OK).json();
+    assert_eq!(report["changed"], serde_json::json!([]));
+    assert_eq!(report["unchanged"].as_array().unwrap().len(), 3);
+    let before = catalog(pool.clone()).await;
+
+    // Un archivo con una sola entrada: las otras se quitan.
+    let dir = tempfile::tempdir().unwrap();
+    let text = std::fs::read_to_string(repo).unwrap();
+    let first = text.split("[[credential]]").nth(1).unwrap();
+    let one = dir.path().join("one.toml");
+    std::fs::write(&one, format!("[[credential]]{first}")).unwrap();
+    let one: &'static str = Box::leak(one.to_str().unwrap().to_owned().into_boxed_str());
+    let mut json_args = sync(one);
+    json_args.push("--json");
+    let report = akctl(&admin_env(&env.admin_url), &json_args).await;
+    let report = report.expect(EXIT_OK).json();
+    assert_eq!(report["removed"].as_array().unwrap().len(), 2);
+    assert_eq!(catalog(pool.clone()).await.len(), 1);
+    akctl(&admin_env(&env.admin_url), &sync(repo))
+        .await
+        .expect(EXIT_OK);
+    assert_eq!(catalog(pool.clone()).await, before);
+
+    // Archivo inválido (riesgo fuera de R0..R3): uso, sin tocar la base.
+    let bad = dir.path().join("bad.toml");
+    std::fs::write(&bad, text.replacen("risk = \"R1\"", "risk = \"R9\"", 1)).unwrap();
+    let bad: &'static str = Box::leak(bad.to_str().unwrap().to_owned().into_boxed_str());
+    akctl(&admin_env(&env.admin_url), &sync(bad))
+        .await
+        .expect(EXIT_USAGE);
+    // Con la URL de la aplicación no se escribe el catálogo (QA D1).
+    let out = akctl(&admin_env(&env.app_url), &sync(repo)).await;
+    out.expect(EXIT_FAILURE);
+    assert!(out.stderr.contains("agentkernel_admin"), "{}", out.stderr);
+    akctl(
+        &admin_env(&env.admin_url),
+        &["credentials", "sync", "--file", repo],
+    )
+    .await
+    .expect(EXIT_USAGE);
+    assert_eq!(catalog(pool).await, before);
+}
+
 /// E12-S4 (ADR-0032): `hooks add|disable` con el rol administrativo y `hooks dlq` por la API.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn hooks_add_disable_and_dlq(pool: PgPool) {
