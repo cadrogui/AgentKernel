@@ -2102,17 +2102,20 @@ impl Worker {
                             Ok(mut request) => {
                                 // Lo que ve el humano (y el log) va redactado como todo texto
                                 // de la corrida (invariante 5); el hash ata la entrada real.
-                                match redact_json(redactor, &request.input) {
-                                    Some(input) => {
-                                        request.input = input;
-                                        request.subject = redactor.redact(&request.subject);
-                                        request.confirm_text =
-                                            request.confirm_text.map(|c| redactor.redact(&c));
-                                        outcome.request = Some(request);
-                                        "requested".to_owned()
-                                    }
-                                    None => "discarded:redaccion".to_owned(),
-                                }
+                                // Si un valor redactado cruza la estructura del JSON, la
+                                // entrada se muestra como texto redactado (nunca se descarta).
+                                request.input = redact_json(redactor, &request.input)
+                                    .filter(serde_json::Value::is_object)
+                                    .unwrap_or_else(|| {
+                                        serde_json::json!({
+                                            "ak_redacted": redactor.redact(&request.input.to_string()),
+                                        })
+                                    });
+                                request.subject = redactor.redact(&request.subject);
+                                request.confirm_text =
+                                    request.confirm_text.map(|c| redactor.redact(&c));
+                                outcome.request = Some(request);
+                                "requested".to_owned()
                             }
                             Err(why) => {
                                 tracing::warn!(run_id = %lease.run_id, why, "pedido de aprobación del PEP descartado");

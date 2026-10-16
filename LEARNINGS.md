@@ -1208,3 +1208,11 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: todo texto derivado de la corrida que el worker persiste (events, verifications, spool, L2) se redacta con el `redactor` de `run_job`; los helpers que lo arman (`record_pep_decisions`, `verifier_exec`, `pin_bases`) lo reciben por parámetro. Un test con la credencial tipeada/dejada por el "agente" por cada sumidero.
 - Trigger: un componente nuevo que lee algo producido por el agente (log, archivo, comando) y lo guarda, o un `SandboxExec`/redactor armado desde `config.agent_env`.
 - Aplicaciones: 1 (QA de E3-S2)
+
+### L-423 · Redactar un JSON como texto puede romperlo y el pedido R3 se descartaba · 2026-10-17 · estado: ACTIVA
+- Síntoma: tras integrar E3-S2 (redacción de lo que viene del PEP), `just test-sandbox` mostró los pedidos de aprobación como `discarded:redaccion`: un valor del entorno del agente coincidía con un tramo del JSON de la entrada y `redact_json` devolvía algo que ya no era JSON.
+- Causa raíz: `redact_json` redacta el texto serializado; un secreto que cruza comillas o llaves deja un texto inválido. Lo traté como error y descarté el pedido: un agente podía silenciar su propio pedido R3 (o la plataforma perderlo) con un valor elegido.
+- Regla: un dato que hay que mostrar redactado nunca se descarta por fallar la redacción estructurada: se cae a texto redactado (`{"ak_redacted": ...}`). Solo los tests con Docker real vieron el caso (el falso pasa la entrada por el entorno): correr `just test-sandbox` después de integrar una rama que toca la redacción.
+- Trigger: `redact_json` (o cualquier redacción sobre JSON serializado) con un `None` que corta un flujo.
+- Aplicaciones: 1
+
