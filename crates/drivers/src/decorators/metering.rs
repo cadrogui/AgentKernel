@@ -151,7 +151,8 @@ impl<P: ExecutionPort> MeteringDecorator<P> {
         let result = match outcome {
             Ok(result) => result,
             Err(payload) => {
-                let message = request.env.redact(&panic_message(payload.as_ref()));
+                let redactor = request.redactor();
+                let message = redactor.redact(&panic_message(payload.as_ref()));
                 tracing::error!(run_id = %request.run_id, error = %message, "el driver entró en pánico");
                 let handle = spawned.lock().unwrap_or_else(|e| e.into_inner()).take();
                 if let Some(handle) = handle {
@@ -162,7 +163,7 @@ impl<P: ExecutionPort> MeteringDecorator<P> {
                     .spool_dir
                     .as_ref()
                     .and_then(|dir| std::fs::read_to_string(dir.join("stream.jsonl")).ok())
-                    .map(|text| usage_from_stream(&text, &request.env).redacted(&request.env))
+                    .map(|text| usage_from_stream(&text, &redactor).redacted(&redactor))
                     .unwrap_or_default();
                 failed(FailureKind::DriverPanic { message }, usage)
             }

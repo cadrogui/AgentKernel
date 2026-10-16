@@ -24,6 +24,9 @@ pub enum BlockReason {
     ContextError,
     /// La corrida pidió criterio humano con `AK-NEEDS-HUMAN` (ADR-0034 §4).
     NeedsHuman,
+    /// El broker no entregó una credencial que el rol declara (E3-S2, ADR-0048): es
+    /// configuración (catálogo, Cedar, proveedor); reintentar no lo arregla.
+    CredentialDenied,
 }
 
 impl BlockReason {
@@ -36,6 +39,7 @@ impl BlockReason {
             Self::PendingEventsLimit => "pending_events_limit",
             Self::ContextError => "context_error",
             Self::NeedsHuman => "needs_human",
+            Self::CredentialDenied => "credential_denied",
         }
     }
 
@@ -48,6 +52,7 @@ impl BlockReason {
             "pending_events_limit" => Self::PendingEventsLimit,
             "context_error" => Self::ContextError,
             "needs_human" => Self::NeedsHuman,
+            "credential_denied" => Self::CredentialDenied,
             _ => {
                 return Err(StoreError::Corrupt {
                     column: "block_reason",

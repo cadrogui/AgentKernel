@@ -119,6 +119,7 @@ pub fn scenario(name: &str) -> Scenario {
         mounts: Vec::new(),
         on_spawn: None,
         on_turn: None,
+        credentials: ak_drivers::SandboxEnv::new(),
     };
     Scenario {
         request,

@@ -107,6 +107,10 @@ struct RoleFile {
     /// Tope de líneas por `Read` sin `offset`/`limit` (E3-S6, ADR-0046). `0` apaga la guarda.
     #[serde(default)]
     max_read_lines: Option<u32>,
+    /// Credenciales del catálogo que la corrida pide al broker (E3-S2, ADR-0048). Cedar decide
+    /// si el rol las recibe; una denegada bloquea el issue sin lanzar la corrida.
+    #[serde(default)]
+    credentials: Vec<String>,
     /// `[context]` (charter y presupuestos por capa): lo lee y valida `ak-context` (E10-S1).
     #[serde(default, rename = "context")]
     _context: Option<toml::Table>,
@@ -170,7 +174,23 @@ pub struct Role {
     pub agent: RoleAgent,
     /// Tope de la guarda de `Read` del sandbox; `0` la apaga (E3-S6, ADR-0046).
     pub max_read_lines: u32,
+    /// Nombres del catálogo de credenciales que la corrida pide al broker (E3-S2, ADR-0048).
+    pub credentials: Vec<String>,
     pub profiles: Vec<Profile>,
+}
+
+/// Tope de credenciales que un rol puede declarar (topes duros en código, CLAUDE.md §3).
+pub const MAX_ROLE_CREDENTIALS: usize = 8;
+
+/// Nombre válido del catálogo (`[a-z0-9][a-z0-9_-]{0,62}`, como `credential_catalog.name`).
+fn valid_credential_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 63
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
 }
 
 /// `max_read_lines` de un rol que no lo declara (ADR-0034 §5).
@@ -273,6 +293,28 @@ impl ProfileFactory {
             });
         }
         let verify_command = file.verify_command.filter(|cmd| !cmd.trim().is_empty());
+        if file.credentials.len() > MAX_ROLE_CREDENTIALS {
+            return Err(FactoryError::Parse {
+                origin: origin.to_owned(),
+                message: format!(
+                    "el rol {:?} declara {} credenciales; el tope es {MAX_ROLE_CREDENTIALS}",
+                    file.name,
+                    file.credentials.len()
+                ),
+            });
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for name in &file.credentials {
+            if !valid_credential_name(name) || !seen.insert(name.as_str()) {
+                return Err(FactoryError::Parse {
+                    origin: origin.to_owned(),
+                    message: format!(
+                        "el rol {:?} declara la credencial {name:?} inválida o repetida",
+                        file.name
+                    ),
+                });
+            }
+        }
         if let Some(fallback) = &file.fallback_profile
             && file.profiles.first().is_some_and(|p| &p.name == fallback)
         {
@@ -319,6 +361,7 @@ impl ProfileFactory {
             fallback_profile: file.fallback_profile,
             agent: file.agent,
             max_read_lines: file.max_read_lines.unwrap_or(DEFAULT_MAX_READ_LINES),
+            credentials: file.credentials,
             profiles,
         })
     }

@@ -29,7 +29,15 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use catalog::risk_level;
-pub use catalog::{CATALOG_FILE, Catalog, CredentialSpec, MAX_TTL_SECS};
+pub use catalog::{
+    CATALOG_FILE, Catalog, CredentialSpec, ENV_VAR_DENIED_NAMES, ENV_VAR_DENIED_PREFIXES,
+    ENV_VAR_DENIED_SUBSTRINGS, MAX_TTL_SECS, env_var_allowed,
+};
+
+/// Emisiones por corrida, incluidas las revocadas (D12-2, ADR-0048; topes duros en código). La
+/// base aplica el mismo número en `issue_credential` (SQLSTATE 54000) y el broker lo informa
+/// como `run_cap_exceeded`.
+pub const MAX_ISSUES_PER_RUN: i64 = 16;
 pub use provider::{
     CredentialProvider, Grant, ProviderError, ProviderFuture, STATIC_ENV_PREFIX, StaticProvider,
 };
@@ -101,11 +109,16 @@ pub struct Broker {
 }
 
 const SQLSTATE_INSUFFICIENT_PRIVILEGE: &str = "42501";
+/// `program_limit_exceeded`: el tope de emisiones por corrida de `issue_credential`.
+const SQLSTATE_LIMIT_EXCEEDED: &str = "54000";
+
+fn sqlstate_is(err: &StoreError, code: &str) -> bool {
+    matches!(err, StoreError::Db(e)
+        if e.as_database_error().and_then(|d| d.code()).as_deref() == Some(code))
+}
 
 fn is_privilege_error(err: &StoreError) -> bool {
-    matches!(err, StoreError::Db(e)
-        if e.as_database_error().and_then(|d| d.code()).as_deref()
-            == Some(SQLSTATE_INSUFFICIENT_PRIVILEGE))
+    sqlstate_is(err, SQLSTATE_INSUFFICIENT_PRIVILEGE)
 }
 
 impl Broker {
@@ -230,6 +243,11 @@ impl Broker {
         drop(conn);
         let issued = match issued {
             Ok(issued) => issued,
+            Err(err) if sqlstate_is(&err, SQLSTATE_LIMIT_EXCEEDED) => {
+                return Err(self
+                    .deny(req.run_id, req.name, "run_cap_exceeded", details)
+                    .await);
+            }
             Err(err) if is_privilege_error(&err) => {
                 let reason = if spec.risk == RiskClass::R3 {
                     "approval_invalid"

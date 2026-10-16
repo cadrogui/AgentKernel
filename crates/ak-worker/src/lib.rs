@@ -243,6 +243,8 @@ pub enum WorkerError {
     Sandbox(#[from] ak_supervisor::DockerError),
     #[error(transparent)]
     Traces(#[from] ObjectStoreError),
+    #[error("broker de credenciales: {0}")]
+    Broker(String),
 }
 
 /// Qué pasó con una corrida tomada por el worker.
@@ -328,6 +330,8 @@ pub struct Worker {
     last_trace_purge: Option<std::time::Instant>,
     /// Dónde corren las corridas: la medición lo usa para matar el sandbox tras un pánico.
     launcher: Arc<dyn Launcher>,
+    /// Broker de credenciales (E3-S2, ADR-0048): solo si algún rol declara `credentials`.
+    broker: Option<Arc<ak_broker::Broker>>,
     /// Latido (E7-S5, ADR-0034 §2): host y arranque de este proceso.
     host: String,
     started_at: DateTime<Utc>,
@@ -453,6 +457,7 @@ impl Worker {
                 message: "no hay ningún rol (*.toml)".to_owned(),
             });
         }
+        let broker = build_broker(&config, &pool, &roles).await?;
         let mut scheduler_config = SchedulerConfig::new(LeaseConfig {
             ttl: config.lease_ttl,
             grace: config.lease_grace,
@@ -512,6 +517,7 @@ impl Worker {
             traces,
             last_trace_purge: None,
             launcher,
+            broker,
             host,
             started_at: Utc::now(),
             config,
@@ -782,7 +788,10 @@ impl Worker {
                     Ok(true) => {
                         tracing::warn!(run_id = %c.run_id, "asiento recuperado desde el spool");
                         report.recorded.push(c.run_id);
-                        self.capture_trace(c.tenant_id, c.run_id, &paths).await;
+                        // Las credenciales de esa corrida ya no se conocen: el arnés redactó el stream
+                        // con ellas al escribirlo; acá se repasa con el entorno del agente.
+                        self.capture_trace(c.tenant_id, c.run_id, &paths, &self.config.agent_env)
+                            .await;
                     }
                     Ok(false) => {}
                     Err(err) => {
@@ -1011,6 +1020,15 @@ impl Worker {
             name
         };
 
+        // Credenciales del rol (E3-S2, ADR-0048): las emite el broker antes de lanzar y solo
+        // viajan en el entorno del proceso. Una denegada no se arregla reintentando. Antes del
+        // heartbeat: un error de la base sale con `?` sin dejar el lease sostenido.
+        let credentials = if prompt.is_err() {
+            Ok(SandboxEnv::new())
+        } else {
+            self.issue_credentials(&role, &lease).await?
+        };
+
         let paths = RunPaths::new(&self.config.workspaces_dir, lease.run_id);
         let cancel = CancelFlag::new();
         // El heartbeat sostiene el lease durante la corrida y los reintentos del asiento.
@@ -1029,13 +1047,25 @@ impl Worker {
         ));
         // Un contexto que no compila no se arregla reintentando (E10-S1, re-QA).
         let context_failed = prompt.is_err();
-        let prepared = prompt
-            .map_err(WorkerError::from)
-            .and_then(|prompt| self.prepare_request(&role, &lease, &prompt, &paths, cancel.clone()))
-            .map_err(|err| {
-                tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo preparar la corrida");
-                err.to_string()
-            });
+        let credential_failed = credentials.is_err();
+        // Redacción de todo texto de la corrida que guarda el worker (invariante 5).
+        let mut redactor = self.config.agent_env.clone();
+        if let Ok(issued) = &credentials {
+            for (name, value) in issued.iter() {
+                redactor.set(name, value);
+            }
+        }
+        let prepared = match (prompt, credentials) {
+            (Err(err), _) => Err(WorkerError::from(err)),
+            (Ok(_), Err(reason)) => Err(WorkerError::Broker(reason)),
+            (Ok(prompt), Ok(credentials)) => {
+                self.prepare_request(&role, &lease, &prompt, &paths, cancel.clone(), credentials)
+            }
+        }
+        .map_err(|err| {
+            tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo preparar la corrida");
+            err.to_string()
+        });
         // La base de los `diff` se fija antes de que el agente toque el repo (ADR-0042).
         let base_pins = if prepared.is_ok() {
             self.pin_bases(&lease, &paths).await
@@ -1093,10 +1123,7 @@ impl Worker {
                 // Pánico de la propia pila: sin asiento ni copia en el spool. La corrida vuelve
                 // por infraestructura y la recuperación asienta desde `stream.jsonl`.
                 tracing::error!(run_id = %lease.run_id, error = %err, "la pila del driver terminó mal");
-                let message = self
-                    .config
-                    .agent_env
-                    .redact(&format!("pánico de la pila: {err}"));
+                let message = redactor.redact(&format!("pánico de la pila: {err}"));
                 (
                     failed_result(FailureKind::DriverPanic { message }, RunUsage::default()),
                     LedgerStatus::Pending { spooled: false },
@@ -1115,6 +1142,11 @@ impl Worker {
             {
                 self.release_sandbox(lease.run_id).await;
             }
+        }
+        // El proceso del agente ya no existe (o se acaba de matar): sus credenciales se
+        // revocan antes de cualquier salida de esta función (lease perdido incluido).
+        if !role.credentials.is_empty() {
+            self.revoke_credentials(lease.run_id).await;
         }
         heartbeat.abort();
         activity.abort();
@@ -1217,7 +1249,7 @@ impl Worker {
             ledger_pending,
             lease_lost,
             trace_ref: self
-                .capture_trace(lease.tenant_id, lease.run_id, &paths)
+                .capture_trace(lease.tenant_id, lease.run_id, &paths, &redactor)
                 .await,
             pep_decisions: 0,
         };
@@ -1243,6 +1275,8 @@ impl Worker {
             JobOutcome::InfraFailure
         } else if context_failed {
             JobOutcome::ContextError
+        } else if credential_failed {
+            JobOutcome::CredentialDenied
         } else if let Some(plan) = &result.retry {
             // Falla transitoria del proveedor: wake nuevo con backoff (ADR-0030).
             let jitter = f64::from(Uuid::now_v7().as_u128() as u16) / f64::from(u16::MAX);
@@ -1452,6 +1486,7 @@ impl Worker {
         tenant: TenantId,
         run_id: RunId,
         paths: &RunPaths,
+        redactor: &SandboxEnv,
     ) -> Option<String> {
         let stream = paths.stream_file();
         let bytes = match std::fs::read(&stream) {
@@ -1461,9 +1496,7 @@ impl Worker {
                 return None;
             }
         };
-        let text = self
-            .config
-            .agent_env
+        let text = redactor
             .redact(&String::from_utf8_lossy(&bytes))
             .into_bytes();
         let key = traces::key(
@@ -1637,6 +1670,65 @@ impl Worker {
         Ok(compiled)
     }
 
+    /// Pide al broker cada credencial que declara el rol (E3-S2, ADR-0048). `Ok(Err(motivo))`
+    /// si alguna se niega (catálogo, Cedar, proveedor, tope): la corrida no se lanza y el issue
+    /// queda `blocked` con `credential_denied`. Un error de la base es de infraestructura.
+    async fn issue_credentials(
+        &self,
+        role: &Role,
+        lease: &Lease,
+    ) -> Result<Result<SandboxEnv, String>, WorkerError> {
+        let mut env = SandboxEnv::new();
+        if role.credentials.is_empty() {
+            return Ok(Ok(env));
+        }
+        let Some(broker) = &self.broker else {
+            return Ok(Err("sin broker de credenciales".to_owned()));
+        };
+        let run_max = role.run_timeout.unwrap_or(self.config.default_run_timeout);
+        for name in &role.credentials {
+            let request = ak_broker::IssueRequest {
+                run_id: lease.run_id,
+                name,
+                run_max,
+                approval_id: None,
+            };
+            match broker.issue(&request).await {
+                Ok(issued) => {
+                    tracing::info!(
+                        run_id = %lease.run_id,
+                        credential = %issued.name(),
+                        env_var = %issued.env_var(),
+                        expires_at = %issued.expires_at(),
+                        "credencial emitida"
+                    );
+                    env.set(issued.env_var(), issued.secret().expose().as_str());
+                }
+                Err(ak_broker::BrokerError::Store(err)) => {
+                    // Lo ya emitido no espera al cierre de la corrida.
+                    self.revoke_credentials(lease.run_id).await;
+                    return Err(err.into());
+                }
+                Err(err) => {
+                    tracing::warn!(run_id = %lease.run_id, credential = %name, error = %err, "credencial denegada");
+                    return Ok(Err(format!("credencial {name}: {err}")));
+                }
+            }
+        }
+        Ok(Ok(env))
+    }
+
+    /// Revoca en la base y en el proveedor lo emitido para la corrida. Un fallo se registra:
+    /// el trigger de `runs.ended_at` revoca igual los registros al cerrar la corrida.
+    async fn revoke_credentials(&self, run_id: RunId) {
+        let Some(broker) = &self.broker else {
+            return;
+        };
+        if let Err(err) = broker.revoke_run(run_id).await {
+            tracing::error!(run_id = %run_id, error = %err, "no se pudieron revocar las credenciales");
+        }
+    }
+
     async fn release_sandbox(&self, run_id: RunId) {
         let released = match self.pool.acquire().await {
             Ok(mut conn) => runs::release_sandbox(&mut conn, run_id).await,
@@ -1660,6 +1752,7 @@ impl Worker {
         prompt: &CompiledPrompt,
         paths: &RunPaths,
         cancel: CancelFlag,
+        credentials: SandboxEnv,
     ) -> Result<RunRequest, WorkerError> {
         let io = |path: &Path, e: std::io::Error| WorkerError::Workspace {
             path: path.display().to_string(),
@@ -1770,6 +1863,7 @@ impl Worker {
             mounts,
             on_spawn: None,
             on_turn: None,
+            credentials,
         })
     }
 
@@ -1937,6 +2031,77 @@ async fn record_sandbox(
         tracing::error!(run_id = %run_id, error = %err, "no se pudo guardar el sandbox de la corrida");
     }
     Some(handle)
+}
+
+/// Broker de credenciales (E3-S2, ADR-0048), solo si algún rol declara `credentials`: las
+/// políticas se cargan y se registran en `policy_versions` (la base exige el digest al emitir) y
+/// el proveedor estático (solo desarrollo) lee `AK_CREDENTIALS_DIR` o las `AK_CRED_*`.
+async fn build_broker(
+    config: &WorkerConfig,
+    pool: &PgPool,
+    roles: &BTreeMap<String, Arc<Role>>,
+) -> Result<Option<Arc<ak_broker::Broker>>, WorkerError> {
+    let mut names: Vec<&str> = roles
+        .values()
+        .flat_map(|r| r.credentials.iter().map(String::as_str))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let engine = ak_policy::PolicyEngine::load_dir(&config.policies_dir).map_err(|e| {
+        WorkerError::Workspace {
+            path: config.policies_dir.display().to_string(),
+            message: format!("políticas del broker (AK_POLICIES_DIR): {e}"),
+        }
+    })?;
+    {
+        let mut conn = pool.acquire().await?;
+        ak_store::policies::record_version(
+            &mut conn,
+            &policies_git_sha(&config.policies_dir),
+            engine.digest(),
+            &engine.policy_ids(),
+        )
+        .await?;
+    }
+    let provider = match &config.credentials_dir {
+        Some(dir) => ak_broker::StaticProvider::from_dir(&names, dir)
+            .map_err(|e| WorkerError::Broker(e.to_string()))?,
+        None => ak_broker::StaticProvider::from_vars(
+            &names,
+            config
+                .static_credentials
+                .iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned())),
+        ),
+    };
+    tracing::info!(
+        credentials = ?names,
+        static_secrets = provider.len(),
+        env = %config.policy_env,
+        "broker de credenciales listo"
+    );
+    let broker = ak_broker::Broker::new(pool.clone(), Arc::new(engine), &config.policy_env)
+        .with_provider(Arc::new(provider));
+    Ok(Some(Arc::new(broker)))
+}
+
+/// HEAD del repo que contiene las políticas, o `unknown` (como `ak-server`; el digest
+/// identifica igual lo cargado).
+fn policies_git_sha(dir: &Path) -> String {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(|sha| sha.trim().to_owned())
+        .filter(|sha| sha.len() == 40 || sha.len() == 64)
+        .unwrap_or_else(|| "unknown".to_owned())
 }
 
 fn sandbox_ref(handle: &SandboxHandle) -> SandboxRef {

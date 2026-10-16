@@ -20,7 +20,7 @@ impl<P: ExecutionPort> ExecutionPort for RedactionDecorator<P> {
 
     fn run(&self, request: &RunRequest) -> RunResult {
         let result = self.inner.run(request);
-        let env = &request.env;
+        let env = &request.redactor();
         RunResult {
             outcome: result.outcome.redacted(env),
             session_id: result.session_id.map(|s| env.redact(&s)),

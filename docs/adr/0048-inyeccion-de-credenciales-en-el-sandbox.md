@@ -1,0 +1,44 @@
+# ADR-0048 · Inyección de credenciales efímeras en el sandbox
+
+Estado: propuesta · Fecha: 2026-10-17 · Historia: E3-S2 · Extiende ADR-0043 (broker) y ADR-0019 (sandbox)
+
+## Contexto
+E6-S4 dejó el broker (ADR-0043): emite por corrida, con el catálogo de la base y Cedar, y devuelve el secreto en `Secret<String>`. Faltaba que el worker lo pidiera y lo entregara al proceso del agente sin que el secreto pasara por prompts, logs, trazas ni el spool (invariante 5), y que lo revocara al terminar. QA de E6-S4 dejó además cuatro riesgos abiertos (D12 de `docs/status/revision-humana.md`) y QA de E6-S5 pidió que `AK_ENV` fuera obligatoria (H17).
+
+## Decisión
+
+### Declaración y emisión
+- El rol declara qué pide: `credentials = ["github-dev", ...]` en el TOML (lo lee `ak-drivers`; `Role::credentials`). Nombres con la forma del catálogo, sin repetir, como mucho `MAX_ROLE_CREDENTIALS` (8). Si el rol no declara nada, el worker no arma broker ni carga políticas para emitir.
+- Si algún rol declara credenciales, el worker al arrancar carga `AK_POLICIES_DIR` (si no carga, no arranca), registra la versión en `policy_versions` (la base exige el digest al emitir, igual que en `ak-server`) y arma `ak_broker::Broker` con `AK_ENV` y el proveedor estático. Ese proveedor lee un archivo por nombre de `AK_CREDENTIALS_DIR` o, sin esa variable, las `AK_CRED_<NOMBRE>` del entorno del worker (`WorkerConfig::static_credentials`, que solo llena `from_env`). `AK_AGENT_ENV` no puede nombrar una `AK_CRED_*`: la fuente nunca pasa al agente por la lista.
+- En cada corrida, después de `start_run` y de compilar el contexto, el worker pide cada credencial con `Broker::issue` (`run_max` = tope de la corrida del rol). El rol, el tenant, el scope, el riesgo y el TTL siguen saliendo de la base (ADR-0043).
+- Si alguna se niega (catálogo, Cedar, proveedor, tope, `prod` con el estático), la corrida no se lanza: queda asentada en cero (`record_unlaunched`) y el issue pasa a `blocked` con `credential_denied` (`JobOutcome::CredentialDenied`, valor nuevo de `block_reason`). Es configuración, así que no se reintenta (invariante 2: nada de wakes que fallan siempre igual). Un error de la base es de infraestructura y sigue el camino de siempre (el reaper).
+
+### Inyección
+- `RunRequest` tiene un campo nuevo, `credentials: SandboxEnv`, separado de `env`. El arnés de la CLI aplica el filtro del proveedor (`prepare_env`) a `env` y recién después agrega las credenciales: el nombre ya pasó la lista negra del catálogo y no depende de `AK_AGENT_ENV`. Las credenciales nunca entran en `WorkerConfig::agent_env`, así que el verificador (`verifier_exec`) no las recibe (ADR-0042).
+- Mismo mecanismo en `host` y en `docker`. En docker, `DockerLauncher` ya pasaba cada variable como `-e NOMBRE` con el valor solo en el entorno del cliente `docker`: el valor no aparece en argv ni en un archivo. Sí aparece en `docker inspect` mientras el contenedor existe; se elimina al terminar la corrida (ADR-0019).
+- Se descartó inyectar por archivos 0600: en Linux el uid del agente (10001) no es el del worker y el relay corre como root sin `CAP_DAC_OVERRIDE`, así que un archivo 0600 del worker no lo puede leer nadie dentro del contenedor; y un archivo legible por todos en el host es peor que una variable que vive en el proceso.
+
+### Redacción (invariante 5)
+- `RunRequest::redactor()` = `env` ∪ `credentials`. Lo usan el arnés (traza del spool línea a línea, cola de stderr, ids, resultado), la medición (mensaje de pánico, uso leído del stream) y el decorador de redacción. El worker arma el mismo redactor por corrida para el segundo pase de la traza que sube al object store y para el pánico de la pila. La recuperación tras un worker caído ya no conoce las credenciales: la traza del spool se escribió redactada por el arnés, y se repasa con el entorno del agente.
+- Ningún archivo del spool (`input/`, `l2.txt`, `context.json`, `stream.jsonl`, `usage.json`) ni del directorio de la corrida guarda el secreto; los tests lo buscan en todo `AK_WORKSPACES_DIR`, en el object store de trazas y en `events`.
+
+### Revocación
+- Apenas el proceso del agente terminó (o se mató), antes de cualquier salida de `run_job` (lease perdido y `AK-NEEDS-HUMAN` incluidos), el worker llama a `Broker::revoke_run`: revoca los registros (`run_ended`) y pide al proveedor que invalide. El trigger de `runs.ended_at` sigue siendo la red: si el worker muere, la base revoca al cerrar la corrida. Residual: la revocación en el proveedor de una corrida huérfana no ocurre (el estático no revoca nada; un proveedor real queda acotado por su TTL ≤ vida de la corrida).
+
+### Riesgos de QA de E6-S4 (D12)
+1. **Endurecer o quitar no revocaba lo emitido.** `set_credential_spec` (si algo cambió) y `remove_credential_spec` revocan en la misma transacción lo vigente con ese nombre (`catalog_changed`), y el evento lleva `revoked`. No se distingue endurecer de aflojar: cualquier cambio corta, y la próxima corrida pide con la entrada nueva. La revocación es en la base; en el proveedor no (el broker no corre en esa transacción).
+2. **Sin tope de emisiones por corrida.** `issue_credential` cuenta las emisiones de la corrida (también las revocadas) bajo `FOR UPDATE` de la fila de `runs` (orden de locks: run → `event_seq`) y corta en 16 (`ak_broker::MAX_ISSUES_PER_RUN`) con SQLSTATE 54000; el broker lo informa como `run_cap_exceeded`. Un test estructural compara el número de la función con la constante (L-340).
+3. **`env_var` sin lista negra.** `credential_env_var_allowed` (SQL, `CHECK` de `credential_catalog` y validación explícita en `set_credential_spec`) y `ak_broker::env_var_allowed` (Rust, `Catalog::parse` y `CredentialSpec::validate`) rechazan: nombres sueltos (`PATH`, `HOME`, `USER`, `SHELL`, `TMPDIR`, `TZ`, `LANG`, `TERM`, `IFS`, `ENV`, `PROMPT_COMMAND`, `EDITOR`, `SSH_AUTH_SOCK`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE`...), prefijos (`AK_`, `LD_`, `DYLD_`, `CLAUDE_`, `ANTHROPIC_`, `RTK_`, `XDG_`, `LC_`, `BASH_`, `DOCKER_`, `GIT_`, `NODE_`, `NPM_CONFIG_`, `PYTHON`, `PERL`, `RUBY`, `JAVA_`, `OTEL_`) y todo lo que contenga `PROXY` (el `-e NOMBRE` de la credencial va después del proxy en `docker run` y lo pisaría). El test `env_var_blacklist_matches_the_database` recorre la lista y exige que la base y Rust coincidan. `AWS_*` no está prohibido: STS necesita `AWS_SESSION_TOKEN` y sus pares, y la CLI solo cambia de proveedor con `CLAUDE_CODE_USE_BEDROCK`, que cae en `CLAUDE_`. El filtro del proveedor de suscripción sigue bloqueando `AWS_*` cuando viene por `AK_AGENT_ENV`.
+4. **`sync` con archivo vacío vaciaba el catálogo.** `akctl credentials sync` sin entradas sale con código 2 y no toca la base salvo con `--allow-empty`.
+
+### `AK_ENV` obligatoria (H17)
+El worker no arranca sin `AK_ENV` y solo acepta `dev`, `staging` o `prod`. Antes valía `dev` por defecto: un worker de prod sin la variable decidía el PEP y el broker como dev (y el proveedor estático, prohibido en prod, pasaba). `just demo` la fija en `dev`.
+
+## Criterio 2 de E3-S2 (renovación): diferido
+El backlog pide que, con una credencial de 30 minutos en una corrida de 45, la herramienta falle por auth y la corrida pida renovación al broker en vez de abortar. Hoy no hay canal del sandbox al worker para pedirla, y una variable de entorno no se puede cambiar en un proceso que ya corre: renovar exige entregar el secreto por otro medio (un archivo que el uid del agente pueda leer, con el problema de permisos de arriba) y un redactor que crezca durante la corrida (hoy el arnés lo fija al lanzar). Lo que sí se cumple: el vencimiento nunca supera la vida máxima de la corrida (`issue_credential`), así que una credencial no sobrevive a su corrida. Propuesta de criterio reformulado, para ratificar (H4): "dado un rol cuya corrida dura más que el TTL de una credencial, cuando la credencial vence, entonces la herramienta falla por auth y la corrida sigue; la renovación en caliente es una historia aparte (E3-S2b) que define el canal de pedido y la entrega por archivo".
+
+## Consecuencias
+- Un rol que declara credenciales necesita catálogo cargado (`akctl credentials sync`), una regla en `credentials.cedar` y el secreto en el proveedor; si falta cualquiera, sus issues quedan `blocked` con `credential_denied` y el detalle en `broker.denied`.
+- Riesgo residual (H15): dentro del sandbox, `env`, `printenv` o un comando ofuscado muestran las credenciales al modelo, igual que el token de la suscripción. La guarda `proc_environ` del PEP y la redacción de la traza mitigan, pero no son una barrera: el agente que tiene la credencial puede usarla y leerla. El control real es el scope y el TTL que pone el broker.
+- `docker inspect` muestra las variables mientras el contenedor existe (el worker y quien tenga el socket de docker ya pueden ver eso).
+- Un proveedor real (GitHub App, STS, Vault) se suma con `with_provider` cuando un rol lo use; el worker hoy solo arma el estático, prohibido en prod.

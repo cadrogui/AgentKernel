@@ -1125,3 +1125,18 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: todo archivo que el worker lea de un montaje escribible por el agente pasa por `symlink_metadata` + `is_file()` antes del `open` (o `O_NOFOLLOW|O_NONBLOCK` si el contenedor puede seguir vivo), con lectura acotada, y lleva un test con symlink y FIFO (`ak_worker::pep_log_tests`).
 - Trigger: un `Mount { read_only: false }` nuevo, o código del host que abre algo bajo el spool o el workspace después de la corrida.
 - Aplicaciones: 1 (QA de E6-S5)
+
+### L-430 · Registré `policy_versions` con un `git_sha` que la tabla no acepta · 2026-10-17 · estado: ACTIVA
+- Síntoma: en E3-S2 el worker registraba la versión de políticas con `git_sha = "worker"` y los tres tests de credenciales fallaron con `policy_versions_git_sha_check` (23514).
+- Causa raíz: copié la llamada de `ak-server` sin mirar el CHECK de la tabla (`^([0-9a-f]{40}|[0-9a-f]{64}|unknown)$`). Un valor "descriptivo" en una columna con formato fijo.
+- Regla: antes de insertar en una tabla append-only con guardas, leer su `CREATE TABLE` (CHECKs y triggers) en `migrations/`; para `policy_versions`, el SHA real del repo de políticas o `unknown`, nunca otra etiqueta.
+- Trigger: código nuevo que escribe en una tabla que hasta ahora escribía otro binario (`policy_versions`, `ledger_entries`, `events`).
+- Aplicaciones: 1
+
+### L-431 · Un secreto que se agrega al entorno del proceso tiene que agregarse a todos los redactores · 2026-10-17 · estado: ACTIVA
+- Síntoma: al diseñar E3-S2, el lugar obvio para las credenciales era `RunRequest::env`, pero el proveedor de suscripción filtra ese entorno por lista blanca, y el worker redactaba la traza y el pánico con `config.agent_env`, que no las tiene: el secreto se habría filtrado en el segundo pase de la traza o se habría perdido antes de llegar al proceso.
+- Causa raíz: había cuatro redactores distintos (arnés, medición, decorador de redacción y worker) construidos cada uno desde una fuente diferente, sin un punto único.
+- Regla: todo texto de la corrida que se guarda se redacta con `RunRequest::redactor()` (en el driver) o con el redactor por corrida que arma `run_job` (en el worker); un secreto nuevo entra por `RunRequest::credentials`, nunca por `agent_env` (lo ven los verificadores). Un test busca el valor en todo `AK_WORKSPACES_DIR`, el object store y `events`.
+- Trigger: una variable nueva con secreto que llega al proceso del agente, o un sitio nuevo que persiste texto de la corrida.
+- Aplicaciones: 1
+
