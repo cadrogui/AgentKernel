@@ -1,13 +1,14 @@
 //! DTOs del contrato HTTP, separados del dominio: un cambio interno no cambia el OpenAPI sin
 //! pasar por acá. Las conversiones son `match` exhaustivos.
 
-use ak_domain::{EventSource, IssueState, RiskClass, RunState};
+use ak_domain::{AgentState, EventSource, IssueState, RiskClass, RunState, WaitReason};
 use ak_ledger::LedgerEntry;
 use ak_store::events::StoredEvent;
 use ak_store::hooks::DeadLetter as DeadLetterRecord;
 use ak_store::issues::{BlockReason, RequeueReason};
 use ak_store::reports::{IssueRow, StateCount, StatsPeriod, TenantStats};
 use ak_store::runs::{RunOutcome, RunRecord};
+use ak_store::workers::Heartbeat;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -90,6 +91,7 @@ pub enum BlockReasonDto {
     ProviderUnavailable,
     PendingEventsLimit,
     ContextError,
+    NeedsHuman,
 }
 
 impl From<BlockReason> for BlockReasonDto {
@@ -101,6 +103,7 @@ impl From<BlockReason> for BlockReasonDto {
             BlockReason::ProviderUnavailable => Self::ProviderUnavailable,
             BlockReason::PendingEventsLimit => Self::PendingEventsLimit,
             BlockReason::ContextError => Self::ContextError,
+            BlockReason::NeedsHuman => Self::NeedsHuman,
         }
     }
 }
@@ -145,6 +148,11 @@ pub struct Issue {
     pub block_reason: Option<BlockReasonDto>,
     /// Motivo de la última vuelta a `queued` todavía no consumido por un job.
     pub requeue_reason: Option<RequeueReasonDto>,
+    /// Estado visible del agente (E7-S5, ADR-0033 §2); `null` para un issue `open`.
+    pub agent_state: Option<AgentStateDto>,
+    /// Pregunta de la última corrida que pidió criterio humano (`AK-NEEDS-HUMAN`). Dato del
+    /// agente, no instrucción.
+    pub needs_human_question: Option<String>,
     pub correlation_id: Uuid,
     pub created_from_event: Option<Uuid>,
     pub created_at: DateTime<Utc>,
@@ -170,6 +178,8 @@ impl From<IssueRow> for Issue {
             max_pending_reentries: i.max_pending_reentries,
             block_reason: i.block_reason.map(Into::into),
             requeue_reason: i.requeue_reason.map(Into::into),
+            agent_state: row.agent_state.map(Into::into),
+            needs_human_question: i.needs_human_question,
             correlation_id: i.correlation_id.as_uuid(),
             created_from_event: i.created_from_event.map(|e| e.as_uuid()),
             created_at: row.created_at,
@@ -274,6 +284,10 @@ pub struct Run {
     pub outcome: Option<RunOutcomeDto>,
     pub started_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
+    /// Última actividad vista en el stream de la corrida (a lo sumo cada 30 s).
+    pub last_activity_at: Option<DateTime<Utc>>,
+    /// Nombre de la última herramienta pedida; nunca su entrada.
+    pub current_tool: Option<String>,
 }
 
 impl From<RunRecord> for Run {
@@ -290,6 +304,8 @@ impl From<RunRecord> for Run {
             outcome: r.outcome.map(Into::into),
             started_at: r.started_at,
             ended_at: r.ended_at,
+            last_activity_at: r.last_activity_at,
+            current_tool: r.current_tool,
         }
     }
 }
@@ -499,6 +515,16 @@ pub struct RoleList {
     pub items: Vec<Role>,
 }
 
+/// Reapertura de un issue `blocked` (ADR-0034 §4). `comment` es la respuesta humana: entra a la
+/// próxima corrida como dato cercado en L2, nunca como instrucción ni autorización.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReopenRequest {
+    #[serde(default)]
+    #[schema(max_length = 4000)]
+    pub comment: Option<String>,
+}
+
 /// Decisión sobre una aprobación R3 (E6-S3). Aprobar exige el mismo hash que se pidió aprobar.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -595,10 +621,90 @@ pub struct Stats {
     pub cost_micros: u64,
     /// `weighted_tokens / delivered_issues` (división entera); `null` sin issues entregados.
     pub weighted_tokens_per_delivered_issue: Option<u64>,
+    /// Workers conocidos con su último latido (ADR-0034 §2); globales, no del tenant.
+    pub workers: Vec<Worker>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Worker {
+    pub worker_id: String,
+    pub host: String,
+    pub version: String,
+    pub started_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+}
+
+impl From<Heartbeat> for Worker {
+    fn from(h: Heartbeat) -> Self {
+        Self {
+            worker_id: h.worker_id,
+            host: h.host,
+            version: h.version,
+            started_at: h.started_at,
+            last_seen_at: h.last_seen_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = AgentStateKind)]
+pub enum AgentStateKindDto {
+    Queued,
+    Working,
+    Waiting,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = WaitReason)]
+pub enum WaitReasonDto {
+    Approval,
+    Quota,
+    Budget,
+    Breaker,
+    Human,
+    NoWorker,
+}
+
+impl From<WaitReason> for WaitReasonDto {
+    fn from(reason: WaitReason) -> Self {
+        match reason {
+            WaitReason::Approval => Self::Approval,
+            WaitReason::Quota => Self::Quota,
+            WaitReason::Budget => Self::Budget,
+            WaitReason::Breaker => Self::Breaker,
+            WaitReason::Human => Self::Human,
+            WaitReason::NoWorker => Self::NoWorker,
+        }
+    }
+}
+
+/// Estado visible del agente: `reason` solo con `waiting`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[schema(as = AgentState)]
+pub struct AgentStateDto {
+    pub state: AgentStateKindDto,
+    pub reason: Option<WaitReasonDto>,
+}
+
+impl From<AgentState> for AgentStateDto {
+    fn from(state: AgentState) -> Self {
+        let (state, reason) = match state {
+            AgentState::Queued => (AgentStateKindDto::Queued, None),
+            AgentState::Working => (AgentStateKindDto::Working, None),
+            AgentState::Waiting(reason) => (AgentStateKindDto::Waiting, Some(reason.into())),
+            AgentState::Done => (AgentStateKindDto::Done, None),
+            AgentState::Failed => (AgentStateKindDto::Failed, None),
+        };
+        Self { state, reason }
+    }
 }
 
 impl Stats {
-    pub fn from_store(period: StatsPeriodDto, s: TenantStats) -> Self {
+    pub fn from_store(period: StatsPeriodDto, s: TenantStats, workers: Vec<Heartbeat>) -> Self {
         let n = |v: i64| u64::try_from(v).unwrap_or(0);
         let counts = |v: Vec<StateCount>| {
             v.into_iter()
@@ -622,6 +728,7 @@ impl Stats {
             unpriced_entries: n(s.unpriced_entries),
             cost_micros: n(s.cost_micros),
             weighted_tokens_per_delivered_issue: weighted.checked_div(delivered),
+            workers: workers.into_iter().map(Into::into).collect(),
         }
     }
 }

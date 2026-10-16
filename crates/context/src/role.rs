@@ -56,6 +56,9 @@ pub struct RoleContext {
     /// Charter del rol. Sin charter, L0 lleva solo identidad, herramientas y reglas.
     pub charter: Option<String>,
     pub budgets: LayerBudgets,
+    /// `[agent] allow_needs_human` (ADR-0034 §4): suma a L0 la regla del marcador
+    /// `AK-NEEDS-HUMAN`. Es del rol, así que L0 sigue idéntica para todos sus agentes.
+    pub allow_needs_human: bool,
 }
 
 #[derive(Deserialize)]
@@ -64,6 +67,15 @@ struct RoleFile {
     tools: Vec<String>,
     #[serde(default)]
     context: ContextTable,
+    #[serde(default)]
+    agent: AgentTable,
+}
+
+/// `[agent]`: la valida en detalle `ak-drivers`; acá solo importa lo que cambia L0.
+#[derive(Default, Deserialize)]
+struct AgentTable {
+    #[serde(default)]
+    allow_needs_human: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -119,6 +131,7 @@ impl RoleContext {
             tools,
             charter,
             budgets,
+            allow_needs_human: file.agent.allow_needs_human,
         })
     }
 }

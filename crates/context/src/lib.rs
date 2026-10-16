@@ -32,8 +32,8 @@ pub use providers::{
 pub use render::{BreakpointPolicy, NoBreakpoints, PrefixBreakpoints, PromptBlock, RenderedPrompt};
 pub use role::{LayerBudgets, PREFIX_CEILING_TOKENS, RoleContext};
 pub use section::{
-    EventInput, Layer, PROJECT_FIELD_MAX_LEN, ProjectContext, RejectedField, Section, WakeContext,
-    is_safe_project_field, neutralize,
+    EventInput, HumanExchange, Layer, PROJECT_FIELD_MAX_LEN, ProjectContext, RejectedField,
+    Section, WakeContext, is_safe_project_field, neutralize,
 };
 pub use tokens::{HeuristicEstimator, TokenEstimator};
 

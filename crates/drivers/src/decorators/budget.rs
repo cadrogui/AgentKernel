@@ -103,6 +103,7 @@ impl<P: ExecutionPort> ExecutionPort for BudgetGuardDecorator<P> {
                 directive: None,
                 handoff: None,
                 retry: None,
+                needs_human: None,
             };
             return self.aborted(request.run_id, empty, 0);
         }

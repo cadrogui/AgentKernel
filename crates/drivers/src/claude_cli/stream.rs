@@ -177,6 +177,30 @@ pub(crate) struct Parsed {
     pub session_id: Option<String>,
     pub num_turns: Option<u32>,
     pub usage: RunUsage,
+    pub needs_human: Option<String>,
+}
+
+/// Marcador con el que el agente pide criterio humano (ADR-0034 §4).
+pub(crate) const NEEDS_HUMAN_MARKER: &str = "AK-NEEDS-HUMAN:";
+/// Tope de la pregunta, en caracteres.
+pub(crate) const NEEDS_HUMAN_MAX: usize = 500;
+
+/// Última línea `AK-NEEDS-HUMAN: <pregunta>` del texto final del agente. La pregunta se
+/// redacta con el entorno antes de recortarla (recortar primero podría partir un secreto) y
+/// los caracteres de control pasan a espacios. Una pregunta vacía no cuenta.
+pub(crate) fn needs_human_question(text: &str, redactor: &SandboxEnv) -> Option<String> {
+    let line = text
+        .lines()
+        .rev()
+        .find_map(|l| l.trim_start().strip_prefix(NEEDS_HUMAN_MARKER))?;
+    let redacted = redactor.redact(line.trim());
+    let question: String = redacted
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(NEEDS_HUMAN_MAX)
+        .collect();
+    let question = question.trim().to_owned();
+    (!question.is_empty()).then_some(question)
 }
 
 impl StreamParser {
@@ -428,7 +452,15 @@ impl StreamParser {
             })
             .unwrap_or_default();
         let outcome = self.outcome(exit_code, stderr_tail);
+        // Solo el texto final de una corrida que no terminó en error.
+        let needs_human = self
+            .result
+            .as_ref()
+            .filter(|r| !r.is_error)
+            .and_then(|r| r.result.as_deref())
+            .and_then(|text| needs_human_question(text, &self.redactor));
         Parsed {
+            needs_human,
             outcome,
             session_id: self.session_id,
             num_turns: self.result.as_ref().and_then(|r| r.num_turns),
@@ -569,6 +601,45 @@ mod tests {
             p.feed(i + 1, l);
         }
         p.finish(Some(0), String::new())
+    }
+
+    #[test]
+    fn needs_human_is_the_last_marker_line_of_a_successful_result() {
+        let ok = |text: &str| {
+            let line = serde_json::json!({
+                "type": "result", "subtype": "success", "is_error": false, "result": text,
+            })
+            .to_string();
+            parse(&[&line]).needs_human
+        };
+        assert_eq!(ok("hice algo\nlisto"), None);
+        assert_eq!(
+            ok("AK-NEEDS-HUMAN: vieja\nresumen\n  AK-NEEDS-HUMAN:  ¿borro la rama x?  "),
+            Some("¿borro la rama x?".to_owned())
+        );
+        assert_eq!(ok("AK-NEEDS-HUMAN:   "), None);
+        assert_eq!(
+            ok(&format!("AK-NEEDS-HUMAN: {}", "q".repeat(900)))
+                .unwrap()
+                .chars()
+                .count(),
+            NEEDS_HUMAN_MAX
+        );
+        let error = serde_json::json!({
+            "type": "result", "subtype": "error_during_execution", "is_error": true,
+            "result": "AK-NEEDS-HUMAN: ¿sigo?",
+        })
+        .to_string();
+        assert_eq!(parse(&[&error]).needs_human, None);
+    }
+
+    #[test]
+    fn needs_human_question_is_redacted_before_the_cap() {
+        let secret = "s3cr3t-token-que-no-sale";
+        let env = SandboxEnv::new().with("AK_TOKEN", secret);
+        let q =
+            needs_human_question(&format!("AK-NEEDS-HUMAN: uso {secret}\tpara x"), &env).unwrap();
+        assert!(!q.contains(secret) && !q.contains('\t'), "{q}");
     }
 
     #[test]

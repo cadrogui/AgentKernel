@@ -210,6 +210,7 @@ fn failed(kind: FailureKind, usage: RunUsage) -> RunResult {
         directive: None,
         handoff: None,
         retry: None,
+        needs_human: None,
     }
 }
 
