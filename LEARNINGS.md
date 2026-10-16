@@ -1139,3 +1139,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: toda guarda que reuse el clasificador en otro contexto se prueba primero contra los comandos que las propias reglas del proyecto exigen (limpieza, worktrees, migraciones) como casos `allow`; las excepciones van en el módulo de esa guarda, acotadas (proyecto de compose explícito y distinto de `agentkernel`; solo directorios `target` sin `..`), nunca en `risk.toml`.
 - Trigger: reusar `Classifier`/`classify_simple` fuera del PEP del sandbox.
 - Aplicaciones: 1 (H0)
+
+### L-452 · Un default relativo nuevo rompió los tests que lanzan el binario con `env_clear` · 2026-10-16 · estado: ACTIVA
+- Síntoma: tras hacer `policies/routing.toml` el default de `AK_ROUTING_FILE` (D4), `recovery.rs` falló en `just test`: el `ak-worker` que lanza con `env_clear()` y cwd = el crate no encontraba la tabla y no arrancaba.
+- Causa raíz: antes la variable ausente significaba "sin router"; al volverla obligatoria con un default relativo al cwd, todo lanzamiento del binario fuera de la raíz pasa a necesitarla. Solo corregí `sandbox_docker.rs` (lo vi al leer) y no busqué los demás `CARGO_BIN_EXE_*`.
+- Regla: al convertir una variable opcional en obligatoria (o con default relativo), buscar todos los `CARGO_BIN_EXE_<bin>` y recetas del justfile que lanzan ese binario y fijarla en cada uno antes de la validación completa.
+- Trigger: cambiar el default o la obligatoriedad de una variable de `ak-server`/`ak-worker`.
+- Aplicaciones: 1 (D4)
