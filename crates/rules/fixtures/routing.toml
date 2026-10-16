@@ -326,6 +326,13 @@ action = "ignore"
 reason = "pausa por cuota; la notificación es del canal (E7)"
 
 [[rule]]
+name = "model-retirement"
+kind = "model.*"
+source = "internal"
+action = "ignore"
+reason = "chequeo de retiro de modelos (E5-S5): avisa al humano por el canal; un agente nunca migra modelos (invariante 7)"
+
+[[rule]]
 name = "router-own"
 kind = "rules.*"
 source = "internal"

@@ -9,6 +9,7 @@
 
 pub mod api_keys;
 pub mod bus;
+pub mod cache;
 pub mod channel_threads;
 mod codec;
 pub mod credentials;

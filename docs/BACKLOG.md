@@ -255,6 +255,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un rol frío y un job no urgente, cuando llega, entonces espera hasta `batch_window` o hasta que se acumulen `batch_min` jobs, lo que ocurra primero.
   - Dado un job urgente, cuando llega con el rol frío, entonces sale de inmediato.
 - Fuera de alcance: predicción de carga.
+- Hecho (2026-10-15, ADR-0041): la agrupación es opt-in por rol (`AK_ROLE_TTL_POLICY`); urgente = severidad alta/crítica o mención humana.
 
 ### E3 · Supervisor y sandbox
 
