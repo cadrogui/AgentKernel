@@ -60,3 +60,7 @@ CREATE TRIGGER verification_leases_guard
 REVOKE ALL ON verification_leases FROM PUBLIC;
 GRANT SELECT, INSERT, DELETE ON verification_leases TO agentkernel_app;
 GRANT UPDATE (lease_until) ON verification_leases TO agentkernel_app;
+
+-- `verifications::agent_pushes` se consulta en cada vuelta del sondeo de `github_checks`.
+CREATE INDEX events_github_push ON events (tenant_id, received_at)
+    WHERE source = 'github' AND kind = 'push';
