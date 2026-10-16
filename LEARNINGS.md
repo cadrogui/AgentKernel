@@ -1146,6 +1146,62 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: todo dato que el agente puede escribir y que termina en una tarjeta o pedido humano lleva lo necesario para recalcularlo en el host (acá la entrada, ≤ 16 KiB), y el host recalcula el hash y repite la decisión con el mismo PDP; lo que no coincide se descarta y se registra el motivo. Test con línea sin entrada, con la entrada cambiada y con una acción que no pide aprobación.
 - Trigger: convertir un registro del sandbox (`/ak-pep`, spool) en el origen de un evento, una tarjeta o una credencial.
 - Aplicaciones: 1
+### L-440 · El lease del job no cubre lo que pasa después de cerrarlo: la verificación quedaba huérfana · 2026-10-17 · estado: ACTIVA
+- Síntoma: QA de E8-S1: un worker que moría mientras corrían los verificadores dejaba el issue en `verifying` para siempre; ningún reaper miraba ese estado porque el job ya estaba `completed`.
+- Causa raíz: el ciclo de vida del trabajo (job → corrida → verificación) tenía lease solo en la primera etapa; la segunda corría "fuera" de cualquier contrato de vida.
+- Regla: toda etapa que un worker ejecuta después de soltar el lease del job lleva su propio lease (fila creada en la MISMA transacción que la transición, latido mientras dura, reaper que cierra con un resultado explícito) y el resultado tardío se ata al lease, no al estado: el issue puede volver al mismo estado con otra corrida, así que "el issue sigue en `verifying`" no prueba nada (`VerificationLost`).
+- Trigger: una transición a un estado intermedio (`verifying`, `waiting_*`) que solo sale por una acción posterior del mismo worker.
+- Aplicaciones: 1 (E8-S7, `verification_leases`)
+
+### L-441 · Un gitlink que contiene la ruta prohibida no aparece al preguntar por la ruta · 2026-10-17 · estado: ACTIVA
+- Síntoma: al diseñar la guarda de submódulos, `git ls-tree -r <base> -- vendor/lib/secreto` no devuelve nada si `vendor` es un submódulo: git no entra en el gitlink, y la regla prohibida quedaba ciega.
+- Causa raíz: pensé el gitlink solo DEBAJO de la ruta prohibida; también la tapa si está en un directorio que la contiene (y un repo anidado nuevo del agente, igual).
+- Regla: para "¿hay un gitlink que oculte X?" se pregunta por X (recursivo) y por cada ancestro de X (no recursivo), y una entrada gitlink del diff que es ancestro de una ruta prohibida cuenta como tocarla (`gitlink_covers`). Test con los tres casos: adentro, en la ruta y encima.
+- Trigger: una regla por ruta sobre un árbol de git (diff, ls-tree, sparse checkout) que puede tener submódulos o repos anidados.
+- Aplicaciones: 1
+
+### L-442 · Separar secciones de una salida con un marcador deja que un nombre de archivo lo falsifique · 2026-10-17 · estado: ACTIVA
+- Síntoma: el diff de E8-S7 necesitaba devolver varias salidas en un solo stdout del sandbox (numstat, raw, tamaños, gitlinks); con un separador fijo, un archivo del agente llamado como el separador movía datos de una sección a otra.
+- Causa raíz: el contenido de las secciones (rutas) lo elige el agente y puede contener cualquier byte salvo NUL.
+- Regla: varias salidas por un canal con datos de terceros van con longitud (`ak-part <nombre> <bytes>\n` + bytes, armado con `wc -c` en el script) y el parser rechaza lo que no cierra exacto. Test con una ruta que imita el encabezado.
+- Trigger: un script de verificación o recolección que concatena salidas de varios comandos en un stdout.
+- Aplicaciones: 1
+
+### L-443 · El patrón de una mutación escrito antes de `cargo fmt` no existe después · 2026-10-17 · estado: ACTIVA
+- Síntoma: en la prueba de mutación de E8-S7, la mutación de binarios dio "PATRON NO ENCONTRADO": `cargo fmt` había partido la línea en tres.
+- Causa raíz: armé los patrones copiando el código que escribí, no el archivo formateado.
+- Regla: los patrones de mutación se copian del archivo DESPUÉS de `cargo fmt`, y el script cuenta un patrón ausente como sobreviviente (nunca como pasada) para que el error se vea.
+- Trigger: escribir un `mutate.py` con reemplazos literales sobre código Rust.
+- Aplicaciones: 1
+
+### L-480 · Matar el cliente `docker run` no cancela el `create`: el contenedor aparece después · 2026-10-17 · estado: ACTIVA
+- Síntoma: QA de E8-S7: `verifiers_run_in_their_own_container_with_less_privileges` fallaba a veces con un `ak-verify-*` sobrante. Con un tope de 20–50 ms, el contenedor aparecía DESPUÉS de `finish` y el siguiente verificador de la corrida fallaba con `Conflict` por el nombre.
+- Causa raíz: `finish` miraba una sola vez si el contenedor existía; con carga, el `create` tarda más que el tope de 2 s del verificador `cuelga`, el cliente muere y el daemon lo crea igual.
+- Regla: al cerrar un sandbox con nombre que no aparece, primero matar al cliente y después esperar un rato acotado a que aparezca para borrarlo; probarlo con topes de milisegundos en un test de Docker.
+- Trigger: código que lanza `docker run --name` y lo mata por tope o cancelación.
+- Aplicaciones: 1
+
+### L-481 · Una regla por ruta literal que git nunca escribe queda sin efecto en silencio · 2026-10-17 · estado: ACTIVA
+- Síntoma: QA de E8-S7: tras rechazar los globs, `infra//prod`, `infra/./prod` o `infra/prod/ ` seguían pasando la validación y nunca coincidían con `path_matches`.
+- Causa raíz: el validador listaba lo prohibido (globs, `..`) en vez de exigir la forma que git produce.
+- Regla: un validador de rutas que se comparan con salidas de git exige la forma canónica (segmentos no vacíos, sin `.`/`..`, sin espacios al borde), con un caso de test por forma rechazada.
+- Trigger: un campo de spec con rutas que se comparan por texto contra `ls-files`, `diff` o `ls-tree`.
+- Aplicaciones: 1
+
+### L-482 · "No se pudo medir" no es "cero" · 2026-10-17 · estado: ACTIVA
+- Síntoma: QA de E8-S7: un repo anidado commiteado como gitlink y reemplazado por un symlink contaba `0 0 0` archivos y pasaba `max_files`.
+- Causa raíz: la rama `else` del script de conteo devolvía ceros en vez de un valor que el parser rechace.
+- Regla: en un verificador, toda rama que no puede medir devuelve algo que el parser rechaza (falla cerrado), nunca un valor neutro.
+- Trigger: un script de verificación con `if ... else echo 0`.
+- Aplicaciones: 1
+
+### L-483 · Un lease nuevo se prueba con los dos competidores a la vez, no en secuencia · 2026-10-17 · estado: ACTIVA
+- Síntoma: los tests del lease de verificación probaban reaper y veredicto tardío uno después del otro; no mostraban qué pasa si llegan juntos.
+- Causa raíz: la exclusión depende del lock del issue más el borrado de la fila del lease, y eso solo se ve con transacciones concurrentes.
+- Regla: todo lease con reaper lleva un test con `tokio::join!` de reaper(s) y dueño en varias vueltas, y verifica una sola fila de resultado por corrida (en QA salió 12/0 y 9/3: las dos ramas se ejercen).
+- Trigger: una tabla de lease nueva o un reaper nuevo.
+- Aplicaciones: 1
+
 ### L-450 · rtk 1.0 crea su base de historial en `rtk init` y como root: `rtk gain` dejó de funcionar para `agent` · 2026-10-16 · estado: ACTIVA
 - Síntoma: al subir RTK de 0.46.0 a 1.0.1 la imagen construía bien, pero dentro del contenedor `rtk gain --format json` fallaba con `unable to open database file: /home/agent/.cache/rtk/history.db` (el relay habría asentado la corrida sin ahorro de RTK y sin error visible).
 - Causa raíz: `ENV RTK_DB_PATH` se declara antes del `RUN rtk init`; desde 1.0 `rtk init` ya abre la base en esa ruta, así que la creó root con 0600. El `install -d` posterior cambia el dueño del directorio pero no el del archivo. El Dockerfile solo borraba la base de la ruta vieja (`~/.local/share/rtk/history.db`).
