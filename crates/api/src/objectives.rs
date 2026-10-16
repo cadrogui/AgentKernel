@@ -97,7 +97,8 @@ impl From<ComparatorDto> for Comparator {
     }
 }
 
-/// `verifier`: métrica local (`issues_done`, `issues_done_pct`); `prometheus`: PromQL;
+/// `verifier`: métrica local (`issues_done`, `issues_done_pct`, `verifications_passed_pct`);
+/// `prometheus`: PromQL;
 /// `forge`: consulta a la forja (todavía sin conector: el KR queda con `last_error`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -288,7 +289,7 @@ fn validate_key_result(kr: &CreateKeyResult) -> Result<(), ApiError> {
     }
     if kr.source == MetricSourceDto::Verifier && VerifierMetric::parse(kr.query.trim()).is_none() {
         return Err(unprocessable(
-            "con source verifier, query es issues_done o issues_done_pct",
+            "con source verifier, query es issues_done, issues_done_pct o verifications_passed_pct",
         ));
     }
     Ok(())

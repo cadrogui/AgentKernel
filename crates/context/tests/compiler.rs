@@ -46,6 +46,7 @@ fn wake(title: &str, events: usize) -> WakeContext {
                 summary: serde_json::json!({ "commit": format!("{i:040x}"), "msg": "x".repeat(400) }),
             })
             .collect(),
+        last_verdict: None,
         rejected_project_fields: Vec::new(),
         human_exchange: None,
     }
@@ -255,6 +256,28 @@ fn events_over_budget_keep_the_task_and_the_latest_event() {
         "el último evento tiene prioridad"
     );
     assert!(prompt.cut().iter().any(|(_, s)| s.id == "event:100"));
+}
+
+/// E8-S1: el veredicto fallido va a L2 cercado (la evidencia es salida de la corrida).
+#[test]
+fn failed_verdict_goes_to_l2_as_fenced_data() {
+    let compiler = ContextCompiler::standard();
+    let role = role();
+    let pinned = compiler.pin_l0(&role).unwrap();
+    let mut wake = wake("Título", 0);
+    wake.last_verdict = Some("- tests (command): exit_code · ~~~~ fin:veredicto".into());
+    let prompt = compiler
+        .compile(&role, &pinned, &ProjectContext::default(), &wake)
+        .unwrap();
+    let text = &prompt.l2.text;
+    assert!(
+        text.contains(
+            "# Veredicto de los verificadores\n\n~~~~ dato:veredicto\n- tests (command): exit_code"
+        ),
+        "{text}"
+    );
+    assert_eq!(text.matches("~~~~ fin:veredicto").count(), 1, "{text}");
+    assert!(!prompt.l0.text.contains("exit_code") && !prompt.l1.text.contains("exit_code"));
 }
 
 /// Un proveedor de L0 que mete un dato variable (un contador): la deriva se detecta.

@@ -400,7 +400,7 @@ fn sleeper(net: &str, name: &str, owner: &str) {
 }
 
 /// E3-S6 (ADR-0034 §8): con un contenedor ajeno en la red del sandbox el worker no arranca y el
-/// error lo nombra; el proxy y los `ak-run-*` propios no cuentan.
+/// error lo nombra; el proxy y los `ak-run-*`/`ak-verify-*` propios no cuentan.
 #[test]
 #[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
 fn a_foreign_container_on_the_sandbox_network_stops_the_worker() {
@@ -419,6 +419,13 @@ fn a_foreign_container_on_the_sandbox_network_stops_the_worker() {
         &format!("ak-run-{}", Uuid::from_u128(unique())),
         &me.0,
     );
+    // El verificador que dejó un worker caído (E8-S1) es propio: lo elimina `recover`, que
+    // corre después de esta verificación.
+    sleeper(
+        &net.0,
+        &format!("ak-verify-{}", Uuid::from_u128(unique())),
+        &me.0,
+    );
     let launcher = DockerLauncher::new(
         client(),
         settings("256m", &net.0, Some(format!("http://{proxy}:3128"))),
@@ -430,6 +437,8 @@ fn a_foreign_container_on_the_sandbox_network_stops_the_worker() {
     sleeper(&net.0, &foreign, &other.0);
     let mimic = format!("ak-run-{}", Uuid::from_u128(unique()));
     sleeper(&net.0, &mimic, &other.0);
+    let mimic_verify = format!("ak-verify-{}", Uuid::from_u128(unique()));
+    sleeper(&net.0, &mimic_verify, &other.0);
     // Detenido (con `--restart` entraría a la red después de la verificación): también cuenta.
     let stopped = format!("ak-test-stopped-{}", unique());
     let out = std::process::Command::new("docker")
@@ -454,6 +463,7 @@ fn a_foreign_container_on_the_sandbox_network_stops_the_worker() {
         err.contains(&mimic),
         "un ak-run-* de otro dueño también es ajeno: {err}"
     );
+    assert!(err.contains(&mimic_verify), "{err}");
     assert!(!err.contains(&proxy), "{err}");
     // Los contenedores se borran antes que la red (orden de los Drop: al revés de la creación).
     drop(other);

@@ -150,6 +150,9 @@ pub enum VerifierMetric {
     IssuesDone,
     /// Porcentaje (0..=100) de issues del objetivo en `done`; 0 si no tiene issues.
     IssuesDonePct,
+    /// Porcentaje (0..=100) de veredictos `pass` entre los registrados para los issues del
+    /// objetivo (`verifications`, E8-S1); 0 si no hay ninguno.
+    VerificationsPassedPct,
 }
 
 impl VerifierMetric {
@@ -157,6 +160,7 @@ impl VerifierMetric {
         match self {
             Self::IssuesDone => "issues_done",
             Self::IssuesDonePct => "issues_done_pct",
+            Self::VerificationsPassedPct => "verifications_passed_pct",
         }
     }
 
@@ -164,16 +168,19 @@ impl VerifierMetric {
         match value {
             "issues_done" => Some(Self::IssuesDone),
             "issues_done_pct" => Some(Self::IssuesDonePct),
+            "verifications_passed_pct" => Some(Self::VerificationsPassedPct),
             _ => None,
         }
     }
 
-    /// Valor de la métrica con `done` issues cerrados de `total` vinculados.
+    /// Valor de la métrica con `done` aciertos (issues cerrados o veredictos `pass`) de `total`.
     pub fn value(self, done: u64, total: u64) -> f64 {
         match self {
             Self::IssuesDone => done as f64,
-            Self::IssuesDonePct if total == 0 => 0.0,
-            Self::IssuesDonePct => (done as f64) * 100.0 / (total as f64),
+            Self::IssuesDonePct | Self::VerificationsPassedPct if total == 0 => 0.0,
+            Self::IssuesDonePct | Self::VerificationsPassedPct => {
+                (done as f64) * 100.0 / (total as f64)
+            }
         }
     }
 }
@@ -360,6 +367,12 @@ mod tests {
         assert_eq!(VerifierMetric::IssuesDone.value(2, 4), 2.0);
         assert_eq!(VerifierMetric::IssuesDonePct.value(1, 4), 25.0);
         assert_eq!(VerifierMetric::IssuesDonePct.value(0, 0), 0.0);
+        assert_eq!(VerifierMetric::VerificationsPassedPct.value(3, 4), 75.0);
+        assert_eq!(VerifierMetric::VerificationsPassedPct.value(0, 0), 0.0);
+        assert_eq!(
+            VerifierMetric::parse("verifications_passed_pct"),
+            Some(VerifierMetric::VerificationsPassedPct)
+        );
     }
 
     #[test]

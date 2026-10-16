@@ -1,6 +1,7 @@
 [
   {"source": "internal", "kind": "issue.requested", "payload": {"role": "dev", "title": "t", "body": "b", "priority": 0, "max_attempts": 3, "requested_by": "akctl"}},
   {"source": "internal", "kind": "issue.blocked", "payload": {"reason": "pending_events_limit"}},
+  {"source": "internal", "kind": "issue.done", "payload": {"role": "dev", "attempts": 0}},
   {"source": "internal", "kind": "issue.reopened", "payload": {"human": "ana"}},
   {"source": "internal", "kind": "job.failed", "payload": {"reason": "lease_expired"}},
   {"source": "internal", "kind": "worker.daily_cap_reached", "payload": {"started": 5}},

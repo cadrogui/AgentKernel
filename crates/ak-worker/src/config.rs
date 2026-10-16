@@ -87,6 +87,13 @@ pub struct WorkerConfig {
     /// Tope de cada corrida si el rol no declara `run_timeout_secs`.
     pub default_run_timeout: Duration,
     pub verify_timeout: Duration,
+    /// API de GitHub del verificador `github_checks` (`AK_GITHUB_API_URL`, por defecto
+    /// `https://api.github.com`; los tests apuntan a un falso local).
+    pub github_api_url: String,
+    /// Token de solo lectura de checks (`AK_GITHUB_TOKEN`, opcional). Secreto: nunca se loguea.
+    pub github_token: Option<String>,
+    /// Cada cuánto se vuelve a consultar un CI sin terminar (`AK_CI_POLL_SECS`, 15).
+    pub ci_poll_interval: Duration,
     pub lease_ttl: Duration,
     pub lease_grace: Duration,
     pub poll_interval: Duration,
@@ -420,6 +427,10 @@ impl WorkerConfig {
                 "AK_VERIFY_TIMEOUT_SECS",
                 DEFAULT_VERIFY_TIMEOUT_SECS,
             )?),
+            github_api_url: get("AK_GITHUB_API_URL")
+                .unwrap_or_else(|| "https://api.github.com".to_owned()),
+            github_token: get("AK_GITHUB_TOKEN"),
+            ci_poll_interval: Duration::from_secs(positive("AK_CI_POLL_SECS", 15)?),
             lease_ttl: Duration::from_secs(positive("AK_LEASE_TTL_SECS", DEFAULT_LEASE_TTL_SECS)?),
             lease_grace: Duration::from_secs(number(
                 "AK_LEASE_GRACE_SECS",

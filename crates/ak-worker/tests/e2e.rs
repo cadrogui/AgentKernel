@@ -17,7 +17,6 @@ use ak_scheduler::JobOutcome;
 use ak_store::issues::PauseReason;
 use ak_store::reports::StatsPeriod;
 use ak_store::{PgPool, events, issues, runs};
-use ak_worker::Verdict;
 use common::{ROLE, USER_HOME, app_pool, check_metered, count, issue, new_issue, setup, worker};
 use uuid::Uuid;
 
@@ -40,7 +39,7 @@ async fn happy_path_create_run_verify_close(pool: PgPool) {
     for report in &reports {
         assert_eq!(report.outcome, "completed");
         assert_eq!(report.job_outcome, Some(JobOutcome::Completed));
-        assert_eq!(report.verdict, Some(Verdict::Passed));
+        assert_eq!(report.verdict.as_ref().map(|v| v.passed), Some(true));
         let run: (String, Option<String>) =
             sqlx::query_as("SELECT state::text, outcome::text FROM runs WHERE id = $1")
                 .bind(report.run_id.as_uuid())
@@ -308,10 +307,35 @@ async fn verifier_failing_exhausts_attempts_and_fails_the_issue(pool: PgPool) {
     let reports = w.run_until_idle().await.unwrap();
 
     assert_eq!(reports.len(), 2, "{reports:?}");
+    for r in &reports {
+        let verdict = r.verdict.as_ref().unwrap();
+        assert_eq!(verdict.reasons(), vec![ak_verifiers::FailReason::ExitCode]);
+        assert_eq!(verdict.checks[0].name, "verify_cmd");
+        assert_eq!(verdict.checks[0].evidence["exit_code"], 1);
+    }
+    // El veredicto queda en `verifications` y el segundo wake lo recibe en L2 (E8-S1).
+    let stored: Vec<(bool, serde_json::Value)> = sqlx::query_as(
+        "SELECT passed, verdict FROM verifications WHERE issue_id = $1 ORDER BY created_at",
+    )
+    .bind(id.as_uuid())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored.len(), 2);
     assert!(
-        reports
+        stored
             .iter()
-            .all(|r| r.verdict == Some(Verdict::CommandFailed { exit_code: Some(1) }))
+            .all(|(passed, v)| !passed && v["checks"][0]["reason"] == "exit_code")
+    );
+    let l2 = std::fs::read_to_string(
+        ak_worker::RunPaths::new(s.workspaces.path(), reports[1].run_id)
+            .spool
+            .join("l2.txt"),
+    )
+    .unwrap();
+    assert!(
+        l2.contains("~~~~ dato:veredicto\n- verify_cmd (command): exit_code"),
+        "{l2}"
     );
     let issue = issue(&pool, id).await;
     assert_eq!(issue.state, IssueState::Failed);
@@ -865,8 +889,9 @@ async fn worker_routes_events_from_the_log(pool: PgPool) {
     .fetch_all(&pool)
     .await
     .unwrap();
-    // pedido, desconocido, y el `rules.unmatched` del desconocido (ignorado).
-    assert_eq!(decisions, ["create_issue", "unmatched", "ignore"]);
+    // pedido, desconocido, el `rules.unmatched` del desconocido y el `issue.done` del cierre
+    // (E8-S1), los dos ignorados.
+    assert_eq!(decisions, ["create_issue", "unmatched", "ignore", "ignore"]);
     assert_eq!(
         count(&pool, "SELECT count(*) FROM issues").await,
         1,

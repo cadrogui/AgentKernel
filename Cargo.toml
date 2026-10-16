@@ -25,6 +25,7 @@ ak-scheduler = { path = "crates/scheduler" }
 ak-store = { path = "crates/store" }
 ak-supervisor = { path = "crates/supervisor" }
 ak-telemetry = { path = "crates/telemetry" }
+ak-verifiers = { path = "crates/verifiers" }
 axum = "0.8.9"
 # PDP de políticas (E6-S2, ADR-0038): crate oficial de Cedar, sin features opcionales.
 cedar-policy = { version = "4.13.0", default-features = false }

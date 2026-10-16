@@ -681,6 +681,18 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado todos los verificadores en verde, cuando se evalúa, entonces el issue pasa a `done` y se emite `issue.done`.
 - Fuera de alcance: canary (E8-S2).
 
+### E8-S6 · Endurecimiento de verificadores (hallazgos de QA de E8-S1)
+- Fase 1 / Sprint 4 · 5 puntos · Depende de: E8-S1. Requisito antes de usar `diff` o `github_checks` como verificación de un cambio R2.
+- Rust, `crates/verifiers`, `crates/ak-worker`
+- Alcance (QA del 2026-10-16, ADR-0042):
+  - `diff` también compara el árbol de HEAD contra la base y une las listas (hoy, si el agente hace commit y después restaura el árbol de trabajo, el diff da 0 archivos).
+  - `pin_bases` falla cerrado si la base tiene un gitlink (submódulo) bajo `forbidden_paths`.
+  - Topes de tamaño robustos: un binario cuenta por bytes y un repo anidado nuevo cuenta sus archivos.
+  - `github_checks` exige al menos un `success` o una lista de checks requeridos (que todo salga `skipped` no es verde) y verifica el `head_sha` del push del agente, no el último evento recibido.
+  - El spec rechaza globs (`*?[`) en `forbidden_paths`.
+  - Un issue que queda en `verifying` sin worker se recupera: verificación con lease o un reaper que la reencola.
+- Criterios de aceptación: un test por vía de los seis puntos, que falle sin el fix.
+
 ### E8-S2 · Canary y rollback automático (R2)
 - Fase 1 / Sprint 4 · 8 puntos · Depende de: E8-S1, E6-S2
 - Rust, `crates/verifiers`
