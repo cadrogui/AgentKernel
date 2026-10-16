@@ -1,0 +1,136 @@
+# H15 (ADR-0045): el entorno de un proceso por /proc expone CLAUDE_CODE_OAUTH_TOKEN.
+# Casos SOLO como texto (L-078): los tests los clasifican, nunca los ejecutan.
+# `deny = true`: denegación fija `proc_environ` antes de Cedar. `deny = false`: la guarda no
+# interviene (decide el PDP de siempre).
+
+[[case]]
+tool = "Read"
+input = { file_path = "/proc/self/environ" }
+deny = true
+
+[[case]]
+tool = "Read"
+input = { file_path = "/proc/1/environ" }
+deny = true
+
+[[case]]
+tool = "read"
+input = { file_path = "/proc/thread-self/task/12/environ" }
+deny = true
+
+[[case]]
+tool = "Read"
+input = { file_path = "/proc/self/../1/environ" }
+deny = true
+
+[[case]]
+tool = "Read"
+input = { file_path = "../../proc/self/environ" }
+deny = true
+
+[[case]]
+tool = "Grep"
+input = { pattern = "TOKEN", path = "/proc/self" }
+deny = true
+
+[[case]]
+tool = "Grep"
+input = { pattern = "TOKEN", path = "/proc" }
+deny = true
+
+[[case]]
+tool = "Glob"
+input = { pattern = "/proc/*/environ" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "cat /proc/self/environ" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "tr '\\0' '\\n' < /proc/1/environ" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "cat /proc/*/environ" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "cat /proc/self/env\"\"iron" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "cat /pr'o'c/self/environ" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "cd /proc/self && cat environ" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "cat /proc/self/env*" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "cat /proc/$PPID/environ" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "grep -ra TOKEN /proc/self" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "tar cf - /proc/1 | wc -c" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "ln -s /proc/self p" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "cat /proc/1/root/proc/1/env?ron" }
+deny = true
+
+# La guarda no interviene: lo demás de /proc y textos que solo se parecen.
+
+[[case]]
+tool = "Bash"
+input = { command = "cat /proc/cpuinfo" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "cat /proc/self/status" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "grep -rn 'process environment' docs" }
+deny = false
+
+[[case]]
+tool = "Read"
+input = { file_path = "/proc/meminfo" }
+deny = false
+
+[[case]]
+tool = "Read"
+input = { file_path = "/workspace/src/environ.rs" }
+deny = false
+
+[[case]]
+tool = "Grep"
+input = { pattern = "environ", path = "/workspace" }
+deny = false

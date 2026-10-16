@@ -12,7 +12,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{PolicyEngine, PolicyRequest, Verdict};
+use crate::{PolicyEngine, ToolCaller, Verdict};
 
 /// Código de salida que la CLI trata como bloqueo de la herramienta.
 pub const EXIT_BLOCK: i32 = 2;
@@ -127,19 +127,16 @@ fn evaluate(config: &PepConfig, tool: &str, input: &serde_json::Value) -> HookRe
     if !input.is_object() {
         return HookResponse::error(tool, "tool_input no es un objeto");
     }
-    let class = match engine.classify_tool(tool, input, Some(&config.cwd)) {
-        Ok(class) => class,
-        Err(e) => return HookResponse::error(tool, &e.to_string()),
-    };
-    let decision = engine.decide(&PolicyRequest {
+    let who = ToolCaller {
         role: &config.role,
         env: &config.env,
         tenant: &config.tenant,
-        tool,
-        risk: class.class,
-        reason: class.reason,
         approval_id: None,
-    });
+    };
+    let (class, decision) = match engine.evaluate_tool(tool, input, Some(&config.cwd), who) {
+        Ok(v) => v,
+        Err(e) => return HookResponse::error(tool, &e.to_string()),
+    };
     let risk = format!("{:?}", class.class);
     let hash = artifact_hash(tool, input);
     let record = PepRecord {

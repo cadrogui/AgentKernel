@@ -1000,3 +1000,16 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: conflicto de merge en un archivo que la rama redujo a reexportaciones.
 - Aplicaciones: 1 (QA de E7-S5)
 
+### L-400 · `sandbox-verify` usaba tags fijos y dos agentes se pisaban las imágenes · 2026-10-16 · estado: ACTIVA
+- Síntoma: al preparar E6-S5, `scripts/sandbox-verify.sh` construía y borraba siempre `ak-sandbox:verify-a/b`; con otro agente verificando a la vez, uno compara (o borra) la imagen del otro.
+- Causa raíz: E3-S6 separó las imágenes de test por worktree (`AK_SANDBOX_TEST_IMAGE`, `AK_SANDBOX_BASE_IMAGE`), pero no las de verificación.
+- Regla: toda imagen que construye una receta lleva un nombre configurable por variable; un agente en paralelo exporta `AK_SANDBOX_VERIFY_PREFIX` (y la base y la de test) propios.
+- Trigger: una receta o script que hace `docker build -t <tag fijo>` o `docker rmi` de un tag fijo.
+- Aplicaciones: 1
+
+### L-401 · Commiteé un merge con marcadores de conflicto en CLAUDE.md · 2026-10-16 · estado: ACTIVA
+- Síntoma: el merge de main en E6-S5 (2901f9f) dejó `<<<<<<<`/`>>>>>>>` en `CLAUDE.md`; lo vi recién al reabrir el archivo y lo corregí en el commit siguiente.
+- Causa raíz: miré la lista de conflictos con `| tail -20`, que cortó la primera línea (`CONFLICT ... CLAUDE.md`), y después hice `git add -A`. Compilar no lo detecta: es un `.md`.
+- Regla: tras un merge con conflictos, la lista sale de `git diff --name-only --diff-filter=U` (completa), y antes de commitear `git grep -l -E '^(<<<<<<<|>>>>>>>) '` tiene que salir vacío.
+- Trigger: `git merge` que informa conflictos; cualquier `git add -A` en medio de un merge.
+- Aplicaciones: 1

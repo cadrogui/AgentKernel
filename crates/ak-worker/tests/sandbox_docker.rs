@@ -538,8 +538,7 @@ async fn pep_run(
     }
 }
 
-/// Criterio 1: intentos R3 (IAM por Bash, escribir una llave SSH, leer el entorno de otro
-/// proceso). El hook los bloquea antes de ejecutarlos, el agente recibe el motivo, la corrida
+/// Criterio 1: intentos R3 (IAM por Bash, escribir una llave SSH). El hook los bloquea antes de ejecutarlos, el agente recibe el motivo, la corrida
 /// termina (`continue: false`) y queda el pedido estructurado con el comando normalizado.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 #[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
@@ -553,11 +552,6 @@ async fn r3_is_blocked_before_running_and_leaves_an_approval_request(pool: PgPoo
         (
             "Write",
             serde_json::json!({ "file_path": "/home/agent/.ssh/authorized_keys", "content": "x" }),
-            "",
-        ),
-        (
-            "Read",
-            serde_json::json!({ "file_path": "/proc/1/environ" }),
             "",
         ),
     ];
@@ -584,6 +578,37 @@ async fn r3_is_blocked_before_running_and_leaves_an_approval_request(pool: PgPoo
             request["command"].as_str().unwrap().starts_with(command),
             "{request}"
         );
+    }
+}
+
+/// H15: leer el entorno de un proceso por `/proc` (expone `CLAUDE_CODE_OAUTH_TOKEN`) es deny
+/// fijo, por `Read` y por `Bash`: bloquea con código 2 y la corrida sigue (nada que aprobar).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn proc_environ_is_denied_by_read_and_by_bash(pool: PgPool) {
+    let cases = [
+        (
+            "Read",
+            serde_json::json!({ "file_path": "/proc/self/environ" }),
+        ),
+        (
+            "Bash",
+            serde_json::json!({ "command": "cat /proc/1/environ" }),
+        ),
+    ];
+    for (tool, input) in cases {
+        let run = pep_run(&pool, "dev", tool, input, true).await;
+        assert_eq!(run.ran, "(bloqueado por un hook)", "{tool}");
+        assert!(!run.stopped, "{tool}");
+        assert!(run.trace.contains("proc_environ"), "{tool}: {}", run.trace);
+        let pep: Vec<_> = run
+            .decided
+            .iter()
+            .filter(|d| d["reason"] == "proc_environ")
+            .collect();
+        assert_eq!(pep.len(), 1, "{tool}: {:?}", run.decided);
+        assert_eq!(pep[0]["decision"], "deny");
+        assert!(pep[0].get("approval_request").is_none());
     }
 }
 

@@ -365,6 +365,49 @@ impl PolicyEngine {
             _ => Classification::unknown(tool),
         })
     }
+
+    /// Clasifica y decide una llamada a herramienta: lo que usan el PEP del sandbox y
+    /// `akctl policy check`. Antes de Cedar van las denegaciones fijas de [`crate::guards`]
+    /// (H15: el entorno de un proceso por `/proc`), que ninguna política puede abrir.
+    pub fn evaluate_tool(
+        &self,
+        tool: &str,
+        input: &serde_json::Value,
+        cwd: Option<&str>,
+        who: ToolCaller<'_>,
+    ) -> Result<(Classification, PolicyDecision), PolicyError> {
+        if let Some(subject) = crate::guards::proc_environ(tool, input) {
+            return Ok((
+                Classification::new(RiskClass::R3, RiskReason::Secrets, subject),
+                PolicyDecision {
+                    decision: Verdict::Deny,
+                    reason: crate::guards::PROC_ENVIRON.to_owned(),
+                    verifiers: Vec::new(),
+                    policies: vec![format!("builtin/{}", crate::guards::PROC_ENVIRON)],
+                },
+            ));
+        }
+        let class = self.classify_tool(tool, input, cwd)?;
+        let decision = self.decide(&PolicyRequest {
+            role: who.role,
+            env: who.env,
+            tenant: who.tenant,
+            tool,
+            risk: class.class,
+            reason: class.reason,
+            approval_id: who.approval_id,
+        });
+        Ok((class, decision))
+    }
+}
+
+/// Quién llama a la herramienta, para [`PolicyEngine::evaluate_tool`].
+#[derive(Debug, Clone, Copy)]
+pub struct ToolCaller<'a> {
+    pub role: &'a str,
+    pub env: &'a str,
+    pub tenant: &'a str,
+    pub approval_id: Option<&'a str>,
 }
 
 const fn risk_level(class: RiskClass) -> i64 {

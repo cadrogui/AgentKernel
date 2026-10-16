@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use ak_policy::{PolicyEngine, PolicyRequest, Verdict};
+use ak_policy::{PolicyEngine, ToolCaller, Verdict};
 use serde::Serialize;
 
 use crate::{CliError, EXIT_FORBIDDEN, EXIT_OK};
@@ -103,18 +103,15 @@ pub fn run(
         .unwrap_or_else(|| PathBuf::from(DEFAULT_POLICIES_DIR));
     let config = |e: ak_policy::PolicyError| CliError::Config(e.to_string());
     let engine = PolicyEngine::load_dir(&dir).map_err(config)?;
-    let class = engine
-        .classify_tool(&check.tool, &check.input, cwd.as_deref())
-        .map_err(|e| CliError::Usage(e.to_string()))?;
-    let decision = engine.decide(&PolicyRequest {
+    let who = ToolCaller {
         role: &role,
         env: &env,
         tenant: &tenant,
-        tool: &check.tool,
-        risk: class.class,
-        reason: class.reason,
         approval_id: check.approval_id.as_deref(),
-    });
+    };
+    let (class, decision) = engine
+        .evaluate_tool(&check.tool, &check.input, cwd.as_deref(), who)
+        .map_err(|e| CliError::Usage(e.to_string()))?;
     let risk = format!("{:?}", class.class);
     let text = if json {
         let out = Output {

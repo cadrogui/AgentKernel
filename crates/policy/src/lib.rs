@@ -9,6 +9,7 @@
 //! PDP (E6-S2, ADR-0038, módulo `pdp`): `policies/*.cedar` validadas contra el schema; decide
 //! `allow` / `deny` / `approval_required`. Su IO: leer el directorio de políticas y resolver rutas con `realpath` (`tools`).
 
+pub mod guards;
 mod pdp;
 pub mod pep;
 mod rules;
@@ -20,7 +21,8 @@ use ak_domain::RiskClass;
 use serde::Deserialize;
 
 pub use pdp::{
-    PolicyDecision, PolicyEngine, PolicyFiles, PolicyRequest, RISK_FILE, SCHEMA_FILE, Verdict,
+    PolicyDecision, PolicyEngine, PolicyFiles, PolicyRequest, RISK_FILE, SCHEMA_FILE, ToolCaller,
+    Verdict,
 };
 pub use shell::simple_commands;
 pub use tools::{canonical_env, canonical_tool};
