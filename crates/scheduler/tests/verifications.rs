@@ -512,7 +512,20 @@ async fn reapers_and_a_late_verdict_decide_exactly_once(pool: PgPool) {
                 by_verdict += 1;
             }
             Err(SchedulerError::VerificationLost { .. }) => {
-                assert_eq!((state, reaped), (IssueState::Queued, 1));
+                // `checkout` puede volver a tomar un issue reencolado en una vuelta anterior:
+                // al agotar los intentos, el reaper lo deja en `failed`.
+                let (attempts, max): (i32, i32) =
+                    sqlx::query_as("SELECT attempts, max_attempts FROM issues WHERE id = $1")
+                        .bind(lease.issue_id.as_uuid())
+                        .fetch_one(&app)
+                        .await
+                        .unwrap();
+                let expected = if attempts >= max {
+                    IssueState::Failed
+                } else {
+                    IssueState::Queued
+                };
+                assert_eq!((state, reaped), (expected, 1));
                 by_reaper += 1;
             }
             Err(err) => panic!("error inesperado: {err}"),
