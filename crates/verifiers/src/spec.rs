@@ -222,14 +222,19 @@ pub(crate) fn is_relative_dir(dir: &str) -> bool {
 }
 
 /// Las reglas comparan rutas literales (`path_matches`): un glob nunca coincidiría y dejaría la
-/// regla sin efecto, así que se rechaza al cargar.
+/// regla sin efecto, así que se rechaza al cargar. Por lo mismo, una ruta que git nunca escribe
+/// así (`a//b`, `a/./b`, espacios al borde) tampoco coincidiría nunca (QA de E8-S7).
 pub(crate) fn is_forbidden_path(path: &str) -> bool {
     let trimmed = path.trim_start_matches("./");
-    !trimmed.trim().is_empty()
+    let body = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    !body.is_empty()
         && path.len() <= 200
+        && path.trim() == path
         && !path.starts_with('/')
         && !path.chars().any(|c| c.is_control() || "*?[\\".contains(c))
-        && !trimmed.split('/').any(|part| part == "..")
+        && body
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 pub(crate) fn is_git_ref(base: &str) -> bool {
@@ -322,6 +327,12 @@ name = "p"
             "infra\\prod",
             "infra/../secrets",
             "./",
+            "infra//prod",
+            "infra/./prod",
+            "infra/prod//",
+            "infra/prod/ ",
+            " infra/prod",
+            "/",
             "a\nb",
             "/etc",
             "",
