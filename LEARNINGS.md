@@ -1131,7 +1131,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: el ciclo de vida del trabajo (job → corrida → verificación) tenía lease solo en la primera etapa; la segunda corría "fuera" de cualquier contrato de vida.
 - Regla: toda etapa que un worker ejecuta después de soltar el lease del job lleva su propio lease (fila creada en la MISMA transacción que la transición, latido mientras dura, reaper que cierra con un resultado explícito) y el resultado tardío se ata al lease, no al estado: el issue puede volver al mismo estado con otra corrida, así que "el issue sigue en `verifying`" no prueba nada (`VerificationLost`).
 - Trigger: una transición a un estado intermedio (`verifying`, `waiting_*`) que solo sale por una acción posterior del mismo worker.
-- Aplicaciones: 1 (E8-S6, `verification_leases`)
+- Aplicaciones: 1 (E8-S7, `verification_leases`)
 
 ### L-441 · Un gitlink que contiene la ruta prohibida no aparece al preguntar por la ruta · 2026-10-17 · estado: ACTIVA
 - Síntoma: al diseñar la guarda de submódulos, `git ls-tree -r <base> -- vendor/lib/secreto` no devuelve nada si `vendor` es un submódulo: git no entra en el gitlink, y la regla prohibida quedaba ciega.
@@ -1141,14 +1141,14 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Aplicaciones: 1
 
 ### L-442 · Separar secciones de una salida con un marcador deja que un nombre de archivo lo falsifique · 2026-10-17 · estado: ACTIVA
-- Síntoma: el diff de E8-S6 necesitaba devolver varias salidas en un solo stdout del sandbox (numstat, raw, tamaños, gitlinks); con un separador fijo, un archivo del agente llamado como el separador movía datos de una sección a otra.
+- Síntoma: el diff de E8-S7 necesitaba devolver varias salidas en un solo stdout del sandbox (numstat, raw, tamaños, gitlinks); con un separador fijo, un archivo del agente llamado como el separador movía datos de una sección a otra.
 - Causa raíz: el contenido de las secciones (rutas) lo elige el agente y puede contener cualquier byte salvo NUL.
 - Regla: varias salidas por un canal con datos de terceros van con longitud (`ak-part <nombre> <bytes>\n` + bytes, armado con `wc -c` en el script) y el parser rechaza lo que no cierra exacto. Test con una ruta que imita el encabezado.
 - Trigger: un script de verificación o recolección que concatena salidas de varios comandos en un stdout.
 - Aplicaciones: 1
 
 ### L-443 · El patrón de una mutación escrito antes de `cargo fmt` no existe después · 2026-10-17 · estado: ACTIVA
-- Síntoma: en la prueba de mutación de E8-S6, la mutación de binarios dio "PATRON NO ENCONTRADO": `cargo fmt` había partido la línea en tres.
+- Síntoma: en la prueba de mutación de E8-S7, la mutación de binarios dio "PATRON NO ENCONTRADO": `cargo fmt` había partido la línea en tres.
 - Causa raíz: armé los patrones copiando el código que escribí, no el archivo formateado.
 - Regla: los patrones de mutación se copian del archivo DESPUÉS de `cargo fmt`, y el script cuenta un patrón ausente como sobreviviente (nunca como pasada) para que el error se vea.
 - Trigger: escribir un `mutate.py` con reemplazos literales sobre código Rust.

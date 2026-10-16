@@ -34,7 +34,7 @@ pub struct Metrics {
     pub budget_exhausted_total: IntCounter,
     /// Vueltas verifying → queued por eventos llegados durante la corrida (E2-S5).
     pub pending_events_reentries_total: IntCounter,
-    /// Verificaciones cerradas por el reaper porque el worker dejó de renovar su lease (E8-S6).
+    /// Verificaciones cerradas por el reaper porque el worker dejó de renovar su lease (E8-S7).
     pub verifications_lost_total: IntCounter,
     /// Cola por rol (E2-S4): jobs en cola y corridas en curso.
     pub jobs_queued: IntGaugeVec,

@@ -59,7 +59,7 @@ pub enum SchedulerError {
     #[error("el job {job_id} no está arrendado")]
     NotLeased { job_id: JobId },
     /// La verificación de la corrida ya no es de este worker: su lease venció y el reaper la
-    /// cerró (E8-S6). El veredicto tardío se descarta.
+    /// cerró (E8-S7). El veredicto tardío se descarta.
     #[error("la verificación de la corrida {run_id} ya fue cerrada por el reaper")]
     VerificationLost { run_id: RunId },
     #[error("el issue {issue_id} no se puede encolar desde {state:?}")]
@@ -610,7 +610,7 @@ impl Scheduler {
     /// Veredicto de los verificadores de `run_id` (E8-S1, ADR-0042): registra la fila de
     /// `verifications` y aplica `verification_passed` o `verification_failed` en la misma
     /// transacción. Sin fila no hay transición, y viceversa. Consume el lease de la
-    /// verificación; si ya no está, `VerificationLost` (E8-S6).
+    /// verificación; si ya no está, `VerificationLost` (E8-S7).
     pub async fn record_verification(
         &self,
         run_id: RunId,
@@ -930,7 +930,7 @@ impl Scheduler {
             && let Some(run_id) = finished.run_id
         {
             // La verificación corre con el job ya cerrado: su propio lease, en la misma
-            // transacción que la transición (E8-S6).
+            // transacción que la transición (E8-S7).
             let until = now + self.delta(self.config.lease.ttl)?;
             verifications::insert_lease(
                 &mut tx,
@@ -964,7 +964,7 @@ impl Scheduler {
         )
     }
 
-    /// Cierra las verificaciones trabadas (E8-S6): issues en `verifying` cuyo lease de
+    /// Cierra las verificaciones trabadas (E8-S7): issues en `verifying` cuyo lease de
     /// verificación venció hace más de `grace` (el worker murió o perdió la base). Registra un
     /// veredicto `verification_lost` y aplica `verification_failed` en la misma transacción
     /// (sin fila no hay transición): el issue vuelve a la cola contando un intento, o pasa a

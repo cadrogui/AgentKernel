@@ -1288,7 +1288,7 @@ impl Worker {
         };
         report.issue_state = Some(finished.issue);
         if finished.issue == IssueState::Verifying {
-            // La verificación tiene su propio lease (E8-S6): el latido la sostiene; si el
+            // La verificación tiene su propio lease (E8-S7): el latido la sostiene; si el
             // worker muere, el reaper del scheduler la cierra y el issue vuelve a la cola.
             let heartbeat = tokio::spawn(verification_heartbeat_loop(
                 self.scheduler.clone(),
@@ -1995,7 +1995,7 @@ fn split(metered: MeteredRun) -> (RunResult, LedgerStatus) {
     (metered.into_result(), ledger)
 }
 
-/// Commit que empujó el agente durante la corrida (E8-S6): el último `push` firmado de su
+/// Commit que empujó el agente durante la corrida (E8-S7): el último `push` firmado de su
 /// identidad al repo del verificador desde que empezó la corrida. Pushes a más de una rama son
 /// ambiguos (falla cerrado).
 struct AgentPushRef {

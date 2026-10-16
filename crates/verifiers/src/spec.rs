@@ -304,7 +304,7 @@ name = "p"
         assert!(parse_role("name = \"x\"\n", "x").unwrap().is_empty());
     }
 
-    /// E8-S6: un glob en `forbidden_paths` nunca coincide con `path_matches` (compara rutas
+    /// E8-S7: un glob en `forbidden_paths` nunca coincide con `path_matches` (compara rutas
     /// literales) y la regla quedaba sin efecto en silencio.
     #[test]
     fn forbidden_paths_reject_globs_and_odd_paths() {

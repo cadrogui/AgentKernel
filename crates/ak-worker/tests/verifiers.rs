@@ -34,7 +34,7 @@ fn role(verifiers: &str) -> String {
     )
 }
 
-/// Commit del `pr.opened` que abrió el issue: NO es el que se verifica (E8-S6).
+/// Commit del `pr.opened` que abrió el issue: NO es el que se verifica (E8-S7).
 const ORIGIN_SHA: &str = "ffffffffffffffffffffffffffffffffffffffff";
 
 /// El webhook del push del agente (ingress verifica la firma y marca `self_actor`). Llega una y
@@ -321,7 +321,7 @@ async fn an_invalid_verifier_spec_keeps_the_worker_from_starting(pool: PgPool) {
     assert!(err.to_string().contains("base"), "{err}");
 }
 
-/// E8-S6: un worker que murió verificando dejaba el issue en `verifying` para siempre. La
+/// E8-S7: un worker que murió verificando dejaba el issue en `verifying` para siempre. La
 /// próxima vuelta de cualquier worker cierra la verificación vencida (`verification_lost`), el
 /// issue vuelve a la cola y esa misma vuelta lo corre y lo verifica.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]

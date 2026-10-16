@@ -89,7 +89,7 @@ GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_ATTR_SOURCE GIT_NAMESPACE 
 
 /// Un binario cuenta como una línea cambiada cada `BINARY_BYTES_PER_LINE` bytes (blob viejo +
 /// nuevo): `--numstat` no le cuenta líneas y un binario de cualquier tamaño pasaba el tope
-/// (E8-S6).
+/// (E8-S7).
 pub const BINARY_BYTES_PER_LINE: u64 = 64;
 /// Modo de un gitlink (submódulo o repo anidado) en un árbol de git.
 const GITLINK_MODE: &str = "160000";
@@ -103,7 +103,7 @@ fn sh_quote(s: &str) -> String {
 
 /// Diff entre la base fijada y lo que dejó el agente: el árbol de trabajo (incluye archivos
 /// nuevos sin commit) UNIDO al árbol de su `HEAD` (un cambio commiteado y después restaurado
-/// en el árbol de trabajo también cuenta, E8-S6).
+/// en el árbol de trabajo también cuenta, E8-S7).
 ///
 /// `git` corre en el sandbox con un `GIT_DIR` propio y vacío que solo toma prestados los
 /// objetos del repo (direccionados por contenido): la configuración, `info/exclude`,
@@ -426,7 +426,7 @@ impl Verifier for DiffCheck {
                             exec.stderr_tail
                         ));
                     }
-                    // E8-S6: el diff solo ve el puntero de un submódulo, nunca lo de adentro.
+                    // E8-S7: el diff solo ve el puntero de un submódulo, nunca lo de adentro.
                     if let Some(link) = parse_gitlinks(links).first() {
                         return BasePin::Unpinned(format!(
                             "la base tiene un gitlink (submódulo) en {link:?} que cubre \

@@ -599,7 +599,7 @@ async fn an_oversized_verdict_is_bounded_before_reaching_the_database() {
     );
 }
 
-// --- E8-S6: endurecimiento del diff ------------------------------------------------------
+// --- E8-S7: endurecimiento del diff ------------------------------------------------------
 
 /// El agente commitea el cambio prohibido y después restaura el árbol de trabajo: el diff del
 /// árbol da 0 archivos, pero el de `HEAD` lo ve (unión).
@@ -881,7 +881,7 @@ async fn github_ci_red_green_pending_and_missing_ref() {
     );
 }
 
-/// E8-S6: todo `skipped` no es verde; los requeridos tienen que dar `success`.
+/// E8-S7: todo `skipped` no es verde; los requeridos tienen que dar `success`.
 #[tokio::test]
 async fn github_ci_needs_a_success_or_the_required_checks() {
     let url = fake_github().await;

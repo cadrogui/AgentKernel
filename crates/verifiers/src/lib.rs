@@ -58,7 +58,7 @@ pub enum FailReason {
     /// Una obligación de la política (`@verifiers` de Cedar) sin verificador que la cubra.
     UnfulfilledObligation,
     /// El worker que verificaba dejó de dar señales (murió o perdió la base): el reaper del
-    /// scheduler cierra la verificación con este motivo y el issue vuelve a la cola (E8-S6).
+    /// scheduler cierra la verificación con este motivo y el issue vuelve a la cola (E8-S7).
     VerificationLost,
 }
 

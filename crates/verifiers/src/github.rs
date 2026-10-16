@@ -158,7 +158,7 @@ pub struct GithubChecks {
 enum Ci {
     Green(usize),
     Red(Vec<String>),
-    /// Todo terminó sin ningún `success` (p. ej. todo `skipped`): no es verde (E8-S6).
+    /// Todo terminó sin ningún `success` (p. ej. todo `skipped`): no es verde (E8-S7).
     NoSuccess(usize),
     Pending(Vec<String>),
 }
@@ -382,7 +382,7 @@ mod tests {
         assert!(is_sha(&"0a".repeat(20)));
     }
 
-    /// E8-S6: todo `skipped`/`neutral` no es verde; los requeridos tienen que dar `success`.
+    /// E8-S7: todo `skipped`/`neutral` no es verde; los requeridos tienen que dar `success`.
     #[test]
     fn green_needs_a_success_or_every_required_check() {
         let skipped = [

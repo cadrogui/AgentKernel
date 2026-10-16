@@ -72,7 +72,7 @@ pub struct AgentPush {
 /// ingress solo pone tras verificar la firma del webhook) en `repo` desde que empezó la
 /// corrida, con la hora de la base en los dos lados. El commit lo dice la forja, no el agente,
 /// y un evento de GitHub que no es su push (un `check_suite` de otro commit, un push humano)
-/// nunca decide qué se verifica (E8-S6). Más de una rama: quien llama decide (ambiguo).
+/// nunca decide qué se verifica (E8-S7). Más de una rama: quien llama decide (ambiguo).
 pub async fn agent_pushes(
     conn: &mut PgConnection,
     run_id: RunId,
@@ -103,7 +103,7 @@ pub async fn agent_pushes(
         .collect())
 }
 
-/// Lease de la verificación de `run_id` (E8-S6): nace con la transición a `verifying`.
+/// Lease de la verificación de `run_id` (E8-S7): nace con la transición a `verifying`.
 pub async fn insert_lease(
     conn: &mut PgConnection,
     run_id: RunId,
