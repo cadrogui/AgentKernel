@@ -25,6 +25,7 @@ pub enum IssueStateDto {
     WaitingApproval,
     Blocked,
     Paused,
+    Merging,
     Done,
     Failed,
 }
@@ -39,6 +40,7 @@ impl From<IssueState> for IssueStateDto {
             IssueState::WaitingApproval => Self::WaitingApproval,
             IssueState::Blocked => Self::Blocked,
             IssueState::Paused => Self::Paused,
+            IssueState::Merging => Self::Merging,
             IssueState::Done => Self::Done,
             IssueState::Failed => Self::Failed,
         }
@@ -55,6 +57,7 @@ impl From<IssueStateDto> for IssueState {
             IssueStateDto::WaitingApproval => Self::WaitingApproval,
             IssueStateDto::Blocked => Self::Blocked,
             IssueStateDto::Paused => Self::Paused,
+            IssueStateDto::Merging => Self::Merging,
             IssueStateDto::Done => Self::Done,
             IssueStateDto::Failed => Self::Failed,
         }
@@ -93,6 +96,7 @@ pub enum BlockReasonDto {
     ContextError,
     NeedsHuman,
     CredentialDenied,
+    MergeBlocked,
 }
 
 impl From<BlockReason> for BlockReasonDto {
@@ -106,6 +110,7 @@ impl From<BlockReason> for BlockReasonDto {
             BlockReason::ContextError => Self::ContextError,
             BlockReason::NeedsHuman => Self::NeedsHuman,
             BlockReason::CredentialDenied => Self::CredentialDenied,
+            BlockReason::MergeBlocked => Self::MergeBlocked,
         }
     }
 }
@@ -669,6 +674,7 @@ pub enum WaitReasonDto {
     Breaker,
     Human,
     NoWorker,
+    Merge,
 }
 
 impl From<WaitReason> for WaitReasonDto {
@@ -680,6 +686,7 @@ impl From<WaitReason> for WaitReasonDto {
             WaitReason::Breaker => Self::Breaker,
             WaitReason::Human => Self::Human,
             WaitReason::NoWorker => Self::NoWorker,
+            WaitReason::Merge => Self::Merge,
         }
     }
 }

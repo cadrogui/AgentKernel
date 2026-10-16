@@ -225,6 +225,11 @@ stateDiagram-v2
   verifying --> queued: falla recuperable o eventos nuevos durante la corrida
   verifying --> failed: intentos agotados
   verifying --> blocked: reentradas por eventos pendientes agotadas
+  verifying --> merging: verificadores ok y el rol mergea solo (E8-S5)
+  merging --> done: la forja confirma el merge (pr.closed con merged)
+  merging --> blocked: PDP niega, forja rechaza, PR cerrado sin merge o sin confirmación
+  merging --> queued: eventos nuevos mientras espera el merge
+  merging --> blocked: reentradas por eventos pendientes agotadas
   queued --> paused: breaker o presupuesto
   paused --> queued: reset
   blocked --> queued: humano reabre
@@ -250,7 +255,7 @@ Un estado es **terminal** si ninguna transición sale de él. La propiedad que s
 
 | Entidad | Transiciones | Terminales |
 |---|---|---|
-| Issue | diagrama de arriba | `done`, `failed` (`blocked` y `paused` vuelven a `queued`) |
+| Issue | diagrama de arriba | `done`, `failed` (`blocked` y `paused` vuelven a `queued`; `merging → done` solo con el evento de la forja, ADR-0052) |
 | Job | `queued → leased`; `leased → completed \| failed \| cancelled`; `leased → queued` (lease vencido, `attempts + 1`); `leased → queued` (`Defer`: corrida cortada por la cuota de la suscripción, sin consumir intento; E4-S6, ADR-0033); `leased → failed` (lease agotado); `leased → cancelled` (cancelación humana o presupuesto); `queued → cancelled` (`Supersede`: absorbido por otro job del issue, sin cambiar el issue; ADR-0020) | `completed`, `failed`, `cancelled` |
 | Run | `starting → running`; `running ⇄ awaiting_tool`; `running → finished`; `starting \| running \| awaiting_tool → failed \| aborted_budget` | `finished`, `failed`, `aborted_budget` |
 | Approval | `requested → approved \| rejected \| expired \| superseded`; `approved → superseded` | `rejected`, `expired`, `superseded` |

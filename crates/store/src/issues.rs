@@ -27,6 +27,10 @@ pub enum BlockReason {
     /// El broker no entregó una credencial que el rol declara (E3-S2, ADR-0048): es
     /// configuración (catálogo, Cedar, proveedor); reintentar no lo arregla.
     CredentialDenied,
+    /// El merge no se hizo (E8-S5, ADR-0052): el PDP lo negó o pidió aprobación R3, la forja
+    /// lo rechazó, el PR se cerró sin merge o la confirmación no llegó. El detalle va en
+    /// `merge_requests.reason` y en `merge.blocked`.
+    MergeBlocked,
 }
 
 impl BlockReason {
@@ -40,6 +44,7 @@ impl BlockReason {
             Self::ContextError => "context_error",
             Self::NeedsHuman => "needs_human",
             Self::CredentialDenied => "credential_denied",
+            Self::MergeBlocked => "merge_blocked",
         }
     }
 
@@ -53,6 +58,7 @@ impl BlockReason {
             "context_error" => Self::ContextError,
             "needs_human" => Self::NeedsHuman,
             "credential_denied" => Self::CredentialDenied,
+            "merge_blocked" => Self::MergeBlocked,
             _ => {
                 return Err(StoreError::Corrupt {
                     column: "block_reason",
@@ -68,7 +74,10 @@ impl BlockReason {
             IssueEvent::ApprovalDenied => Some(Self::ApprovalDenied),
             IssueEvent::PendingEventsExhausted => Some(Self::PendingEventsLimit),
             IssueEvent::Block => Some(Self::HumanCancel),
-            IssueEvent::MarkActionable
+            IssueEvent::MergeBlocked => Some(Self::MergeBlocked),
+            IssueEvent::MergeRequested
+            | IssueEvent::MergeConfirmed
+            | IssueEvent::MarkActionable
             | IssueEvent::Lease
             | IssueEvent::RunFinished
             | IssueEvent::ReleaseLease
@@ -164,7 +173,10 @@ impl RequeueReason {
             IssueEvent::RecoverableFailure => Some(Self::RecoverableFailure),
             IssueEvent::Reset => Some(Self::Reset),
             IssueEvent::Reopen => Some(Self::Reopen),
-            IssueEvent::MarkActionable
+            IssueEvent::MergeRequested
+            | IssueEvent::MergeConfirmed
+            | IssueEvent::MergeBlocked
+            | IssueEvent::MarkActionable
             | IssueEvent::Lease
             | IssueEvent::RunFinished
             | IssueEvent::ReleaseLease
@@ -183,7 +195,10 @@ impl RequeueReason {
     const fn counts_attempt(event: IssueEvent) -> bool {
         match event {
             IssueEvent::RecoverableFailure | IssueEvent::AttemptsExhausted => true,
-            IssueEvent::MarkActionable
+            IssueEvent::MergeRequested
+            | IssueEvent::MergeConfirmed
+            | IssueEvent::MergeBlocked
+            | IssueEvent::MarkActionable
             | IssueEvent::Lease
             | IssueEvent::RunFinished
             | IssueEvent::ReleaseLease
@@ -375,14 +390,18 @@ pub async fn apply(
         | IssueEvent::AttemptsExhausted
         | IssueEvent::PendingEvents
         | IssueEvent::PendingEventsExhausted
-        | IssueEvent::Block => {}
+        | IssueEvent::Block
+        | IssueEvent::MergeRequested
+        | IssueEvent::MergeConfirmed
+        | IssueEvent::MergeBlocked => {}
     }
     let issue = get_for_update(conn, id).await?;
     let event = enforce_caps(&issue, event);
     let next = issue.state.apply(event)?;
     let reentries = match event {
         IssueEvent::PendingEvents => issue.pending_reentries + 1,
-        IssueEvent::VerificationPassed => 0,
+        IssueEvent::VerificationPassed | IssueEvent::MergeConfirmed => 0,
+        IssueEvent::MergeRequested | IssueEvent::MergeBlocked => issue.pending_reentries,
         IssueEvent::MarkActionable
         | IssueEvent::Lease
         | IssueEvent::RunFinished
@@ -406,6 +425,7 @@ pub async fn apply(
         | IssueState::Verifying
         | IssueState::WaitingApproval
         | IssueState::Paused
+        | IssueState::Merging
         | IssueState::Done
         | IssueState::Failed => None,
     };
@@ -426,6 +446,9 @@ pub async fn apply(
     .await?;
     if event == IssueEvent::PendingEventsExhausted {
         emit_blocked(conn, &issue, BlockReason::PendingEventsLimit).await?;
+    }
+    if event == IssueEvent::MergeBlocked {
+        emit_blocked(conn, &issue, BlockReason::MergeBlocked).await?;
     }
     if next == IssueState::Done && issue.state != IssueState::Done {
         emit_done(conn, &issue).await?;
@@ -482,7 +505,10 @@ fn enforce_caps(issue: &IssueRecord, event: IssueEvent) -> IssueEvent {
         | IssueEvent::Pause
         | IssueEvent::Reset
         | IssueEvent::Reopen
-        | IssueEvent::Block => event,
+        | IssueEvent::Block
+        | IssueEvent::MergeRequested
+        | IssueEvent::MergeConfirmed
+        | IssueEvent::MergeBlocked => event,
     }
 }
 

@@ -13,6 +13,7 @@
 mod breaker;
 mod clock;
 mod liveness;
+pub mod merges;
 pub mod objectives;
 pub mod quota;
 
@@ -401,6 +402,7 @@ impl Scheduler {
                 | IssueState::WaitingApproval
                 | IssueState::Blocked
                 | IssueState::Paused
+                | IssueState::Merging
                 | IssueState::Done
                 | IssueState::Failed => {
                     return Err(SchedulerError::NotSchedulable {
