@@ -135,7 +135,7 @@ impl DiffCheck {
              GIT_ALTERNATE_OBJECT_DIRECTORIES=\"$top/.git/objects\" GIT_LITERAL_PATHSPECS=1\n\
              g() {{ git --no-replace-objects --attr-source={sha} -c safe.directory='*' \
              -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.excludesFile=/dev/null \
-             -c core.attributesFile=/dev/null \"$@\"; }}\n\
+             -c core.attributesFile=/dev/null -c core.commitGraph=false \"$@\"; }}\n\
              g cat-file -e '{sha}^{{commit}}'\n\
              : > \"$d/exclude\"\n\
              if g cat-file -e '{sha}:.gitignore' 2>/dev/null; then \

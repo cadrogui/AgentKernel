@@ -532,6 +532,69 @@ async fn only_the_base_gitignore_hides_files() {
     assert_eq!(v.checks[0].evidence["files"], 0);
 }
 
+/// QA de E8-S1: un secreto del agente en un nombre de archivo no llega a la evidencia (va a la
+/// base, al log del worker y a L2; invariante 5).
+#[tokio::test]
+async fn a_secret_in_a_file_name_is_redacted_from_the_evidence() {
+    let spec = diff_spec("main", &["infra/prod/"], None);
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec, repo).await;
+    write(repo, &format!("infra/prod/{SECRET}.tf"), "x\n");
+    let v = check(&spec, repo, &pins).await;
+    assert_eq!(forbidden_paths(&v), vec!["infra/prod/***.tf"]);
+    assert!(!v.to_json().to_string().contains(SECRET));
+    assert!(!v.failure_summary().unwrap().contains(SECRET));
+}
+
+/// QA de E8-S1: la base rechaza un veredicto de más de 64 KiB y el issue quedaría en `verifying`
+/// sin salida. Salidas con bytes de control (seis bytes cada uno en JSON) y rutas largas lo
+/// superaban: el veredicto se achica antes, sin perder motivos.
+#[tokio::test]
+async fn an_oversized_verdict_is_bounded_before_reaching_the_database() {
+    let spec = diff_spec("main", &["infra/prod/"], None);
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec, repo).await;
+    let segment = "a".repeat(250);
+    let deep = [segment.as_str(); 3].join("/");
+    for i in 0..50 {
+        write(repo, &format!("infra/prod/{deep}/{i}.tf"), "x\n");
+    }
+    std::fs::write(repo.join("ctrl.bin"), vec![1u8; 4096]).unwrap();
+    let mut specs = vec![spec];
+    for i in 0..3 {
+        specs.push(command(
+            &format!("t{i}"),
+            "cat ctrl.bin; cat ctrl.bin >&2; exit 1",
+        ));
+    }
+    let exec = sandbox(repo);
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_sha: None,
+        base_pins: &pins,
+    };
+    let v = Suite::from_specs(&specs, &deps("http://127.0.0.1:9"))
+        .run(&RunOutcome::Completed, &ctx)
+        .await;
+    let bytes = v.to_json().to_string().len();
+    assert!(bytes <= ak_verifiers::MAX_VERDICT_BYTES, "{bytes}");
+    assert_eq!(
+        v.reasons(),
+        vec![
+            FailReason::ForbiddenPath,
+            FailReason::ExitCode,
+            FailReason::ExitCode,
+            FailReason::ExitCode
+        ]
+    );
+    assert!(
+        v.checks.iter().any(|c| c.evidence["ak_truncated"] == true),
+        "{v:?}"
+    );
+}
+
 // --- GitHub falso ------------------------------------------------------------------------
 
 #[derive(Clone)]

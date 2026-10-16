@@ -83,6 +83,11 @@ impl SandboxExec {
         }
     }
 
+    /// Redacta los secretos del agente de un texto que va a la evidencia.
+    pub fn redact(&self, text: &str) -> String {
+        self.redact_with.redact(text)
+    }
+
     /// Corre `script` con `/bin/sh -c`. Nunca devuelve `Exited` si venció el tope.
     pub async fn run(&self, script: &str, timeout: Duration, max_stdout: usize) -> Execution {
         let this = self.clone();

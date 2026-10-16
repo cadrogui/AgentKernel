@@ -29,6 +29,11 @@ pub use spec::{MAX_VERIFIERS, SpecError, VerifierSpec, load_role_file, parse_rol
 /// leer, nunca llega a la base ni a L2.
 pub const EVIDENCE_TAIL_BYTES: usize = 1024;
 
+/// Tope del veredicto serializado. La base rechaza más de 64 KiB (`verifications_verdict_check`)
+/// y un INSERT rechazado dejaría el issue en `verifying` sin salida: el veredicto se achica
+/// antes, reemplazando las evidencias más grandes por un marcador.
+pub const MAX_VERDICT_BYTES: usize = 48 * 1024;
+
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Motivo de un `fail`. Es parte del contrato del veredicto (`verifications.verdict`).
@@ -94,7 +99,8 @@ pub struct Verdict {
 }
 
 impl Verdict {
-    fn from_checks(checks: Vec<CheckResult>) -> Self {
+    fn from_checks(mut checks: Vec<CheckResult>) -> Self {
+        bound_evidence(&mut checks, MAX_VERDICT_BYTES);
         Self {
             passed: checks.iter().all(|c| c.passed),
             checks,
@@ -131,6 +137,38 @@ impl Verdict {
             })
             .collect();
         Some(lines.join("\n"))
+    }
+}
+
+fn json_len(value: &impl Serialize) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |v| v.len())
+}
+
+/// Reemplaza la evidencia más grande por `{"ak_truncated": true, "original_bytes": n}` hasta
+/// que el veredicto entra en `max` (el motivo y el nombre de cada check se conservan).
+fn bound_evidence(checks: &mut [CheckResult], max: usize) {
+    while json_len(&checks) > max {
+        let Some((i, bytes)) = checks
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.evidence.get("ak_truncated").is_none())
+            .map(|(i, c)| (i, json_len(&c.evidence)))
+            .max_by_key(|(_, bytes)| *bytes)
+        else {
+            return;
+        };
+        checks[i].evidence = serde_json::json!({ "ak_truncated": true, "original_bytes": bytes });
+    }
+}
+
+/// Redacta los secretos del agente en todas las cadenas de la evidencia (nombres de archivo,
+/// nombres de checks de CI): no solo las salidas de los comandos.
+fn redact_json(value: &mut serde_json::Value, sandbox: &SandboxExec) {
+    match value {
+        serde_json::Value::String(s) => *s = sandbox.redact(s),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|v| redact_json(v, sandbox)),
+        serde_json::Value::Object(map) => map.values_mut().for_each(|v| redact_json(v, sandbox)),
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
     }
 }
 
@@ -290,7 +328,8 @@ impl Suite {
             }
         }
         for verifier in &self.verifiers {
-            let result = verifier.verify(ctx).await;
+            let mut result = verifier.verify(ctx).await;
+            redact_json(&mut result.evidence, ctx.sandbox);
             tracing::info!(
                 verifier = verifier.name(),
                 kind = verifier.kind(),
