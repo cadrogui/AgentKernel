@@ -13,6 +13,7 @@
 mod breaker;
 mod clock;
 pub mod objectives;
+pub mod quota;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -89,7 +90,7 @@ impl LeaseConfig {
 
 pub const DEFAULT_AGING_PER_MINUTE: u32 = 10;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SchedulerConfig {
     pub lease: LeaseConfig,
     /// Leases vencidos tolerados por job, por rol; el resto usa `default_max_attempts`.
@@ -109,6 +110,8 @@ pub struct SchedulerConfig {
     /// Política de TTL y ráfaga por rol (E2-S6). Un rol que no está no se agrupa. La publica
     /// [`Scheduler::publish_cache_policies`].
     pub cache_by_role: BTreeMap<String, RoleCachePolicy>,
+    /// Umbrales del `QuotaGate` (ADR-0033 §1; `policies/quota.toml` los sobrescribe).
+    pub quota: ak_domain::QuotaGate,
 }
 
 impl SchedulerConfig {
@@ -123,6 +126,7 @@ impl SchedulerConfig {
             breaker_by_role: BTreeMap::new(),
             default_breaker: BreakerConfig::default(),
             cache_by_role: BTreeMap::new(),
+            quota: ak_domain::QuotaGate::default(),
         }
     }
 
@@ -203,6 +207,9 @@ pub enum JobOutcome {
     /// No se pudo compilar el contexto (E10-S1): no reintentable. Job → `failed`, issue →
     /// `blocked` con `context_error`.
     ContextError,
+    /// La cuota de la suscripción cortó la corrida (E4-S6, ADR-0033 §1): el job vuelve a la
+    /// cola sin consumir intento ni contar para el breaker; lo retiene el hold del rol.
+    QuotaDeferred,
 }
 
 /// Resultado de un checkout con tope diario de corridas.
@@ -830,6 +837,22 @@ impl Scheduler {
                 .await?;
                 // También cuenta para el breaker del rol (fallos seguidos, ADR-0022).
                 return self.close_with_breaker(tx, &job, finished, now).await;
+            }
+            JobOutcome::QuotaDeferred => {
+                // Absorbe al job que esperaba detrás, como un lease vencido, pero sin intento.
+                jobs::supersede_queued(&mut tx, job.issue_id, Some(job.id)).await?;
+                let transition = jobs::release(&mut tx, job.id, JobEvent::Defer).await?;
+                let finished = end_run(
+                    &mut tx,
+                    &job,
+                    transition,
+                    RunEvent::Fail,
+                    RunOutcome::InfraFailure,
+                    now,
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(finished);
             }
             JobOutcome::InfraFailure | JobOutcome::ProviderUnavailable { .. } => {
                 let cause = match outcome {
