@@ -120,6 +120,9 @@ pub struct RunUsage {
     /// Lecturas que bloqueó la guarda de `Read` del sandbox (E3-S6, ADR-0046): `tool_result`
     /// con error de un `Read` cuyo texto lleva [`READ_GUARD_MARKER`].
     pub read_guard_blocks: u64,
+    /// Todas las `rate_limit_event` de la corrida, en orden (E4-S6, ADR-0033 §1). No es uso
+    /// facturable: alimenta el `QuotaGate`.
+    pub quota: Vec<ak_domain::QuotaSample>,
 }
 
 /// Prefijo del motivo con que la guarda de `Read` deniega (`infra/sandbox/hook`).
@@ -166,6 +169,8 @@ impl RunUsage {
                 .collect(),
             rtk: self.rtk,
             read_guard_blocks: self.read_guard_blocks,
+            // `limit_type` ya se acotó a `[a-z0-9_]` al parsear: no hay texto libre que redactar.
+            quota: self.quota,
         }
     }
 
@@ -323,6 +328,7 @@ mod tests {
             reported_by_model: by_model,
             rtk: None,
             read_guard_blocks: 0,
+            quota: Vec::new(),
         };
         assert_eq!(usage.billable_by_model()["m"], counts(15, 100, 0, 5, 9));
     }
