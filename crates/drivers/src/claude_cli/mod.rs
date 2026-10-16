@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use crate::capabilities::Capabilities;
 use crate::env::SandboxEnv;
 use crate::factory::ProfileSpec;
+use crate::handoff::Handoff;
 use crate::kinds::HarnessKind;
 use crate::launcher::{HostLauncher, Invocation, Launcher};
 use crate::port::{FailureKind, Harness, ProviderAdapter, RunOutcome, RunRequest, RunResult};
@@ -344,7 +345,7 @@ impl ClaudeCodeCli {
             num_turns: parsed.num_turns,
             usage: parsed.usage,
             directive: None,
-            handoff: None,
+            handoff: Some(Handoff::from_transcript(request.run_id, &parsed.notes)),
             retry: None,
             needs_human: parsed.needs_human,
         }

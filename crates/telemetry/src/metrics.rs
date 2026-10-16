@@ -45,6 +45,8 @@ pub struct Metrics {
     pub needs_human_total: IntCounterVec,
     /// Marcadores `AK-NEEDS-HUMAN` ignorados porque el rol no tiene `allow_needs_human`.
     pub needs_human_ignored_total: IntCounterVec,
+    /// Decisiones de la política resume vs handoff por rol, modo y motivo (E4-S4, ADR-0051).
+    pub session_decisions_total: IntCounterVec,
 }
 
 impl Metrics {
@@ -137,6 +139,13 @@ impl Metrics {
                 ),
                 &["role"],
             )?,
+            session_decisions_total: IntCounterVec::new(
+                Opts::new(
+                    "session_decisions_total",
+                    "Decisiones resume vs fresh+handoff de las corridas, por rol, modo y motivo.",
+                ),
+                &["role", "mode", "reason"],
+            )?,
             registry,
         };
         metrics.register_all()?;
@@ -173,6 +182,7 @@ impl Metrics {
         r.register(Box::new(self.router_reconcile_mismatches_total.clone()))?;
         r.register(Box::new(self.needs_human_total.clone()))?;
         r.register(Box::new(self.needs_human_ignored_total.clone()))?;
+        r.register(Box::new(self.session_decisions_total.clone()))?;
         Ok(())
     }
 

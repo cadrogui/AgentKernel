@@ -37,6 +37,8 @@ const DEFAULT_TTL_BATCH_WINDOW_SECS: u64 = 600;
 const MAX_TTL_BATCH_WINDOW_SECS: u64 = 3600;
 const DEFAULT_TTL_BATCH_MIN: u64 = 3;
 const MAX_TTL_BATCH_MIN: u64 = 1000;
+const DEFAULT_RESUME_MAX_CONTEXT_TOKENS: u64 = 60_000;
+const MAX_RESUME_MAX_CONTEXT_TOKENS: u64 = 1_000_000;
 
 /// Variable que siempre pasa del worker al agente. `HOME` no: cada corrida tiene el suyo,
 /// vacío (`<run>/.home`), y el login llega por `CLAUDE_CODE_OAUTH_TOKEN` en `AK_AGENT_ENV`.
@@ -149,6 +151,9 @@ pub struct WorkerConfig {
     /// Umbrales del `QuotaGate` (E4-S6, ADR-0033 §1): los del código, o los de
     /// `AK_QUOTA_POLICY_FILE` (por defecto `policies/quota.toml`, opcional y protegido).
     pub quota_gate: QuotaGate,
+    /// Tope de contexto acumulado para reanudar una sesión (`AK_RESUME_MAX_CONTEXT_TOKENS`,
+    /// 60000, máx. 1000000; 0 apaga la reanudación). E4-S4, ADR-0051.
+    pub resume_max_context_tokens: u64,
 }
 
 impl WorkerConfig {
@@ -439,7 +444,18 @@ impl WorkerConfig {
         }
 
         let quota_gate = load_quota_gate(get("AK_QUOTA_POLICY_FILE"))?;
+        let resume_max_context_tokens = number(
+            "AK_RESUME_MAX_CONTEXT_TOKENS",
+            DEFAULT_RESUME_MAX_CONTEXT_TOKENS,
+        )?;
+        if resume_max_context_tokens > MAX_RESUME_MAX_CONTEXT_TOKENS {
+            return Err(ConfigError::Invalid {
+                name: "AK_RESUME_MAX_CONTEXT_TOKENS",
+                value: resume_max_context_tokens.to_string(),
+            });
+        }
         Ok(Self {
+            resume_max_context_tokens,
             policies_dir,
             policy_env,
             credentials_dir,

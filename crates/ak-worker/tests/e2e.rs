@@ -72,7 +72,15 @@ async fn happy_path_create_run_verify_close(pool: PgPool) {
             .collect();
         names.sort();
         assert_eq!(names, [".home"]);
-        assert_eq!(std::fs::read_dir(workdir.join(".home")).unwrap().count(), 0);
+        // En `.home` solo queda la sesión que guardó la propia CLI (E4-S4), nada del usuario.
+        let ls = |p: std::path::PathBuf| -> Vec<String> {
+            std::fs::read_dir(p)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(ls(workdir.join(".home")), [".claude"]);
+        assert_eq!(ls(workdir.join(".home/.claude")), ["projects"]);
         let spool = ak_worker::RunPaths::new(s.workspaces.path(), report.run_id).spool;
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(&spool).unwrap().permissions().mode() & 0o777;
