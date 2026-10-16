@@ -1,6 +1,21 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+/// Largo mínimo de un valor que [`SandboxEnv::redact`] reemplaza: uno más corto taparía
+/// palabras comunes de la traza.
+pub const MIN_REDACTED_LEN: usize = 8;
+
+/// `true` si [`SandboxEnv::redact`] puede tapar `secret` en todo texto de la corrida: al menos
+/// [`MIN_REDACTED_LEN`] bytes y nada que JSON escape (comillas, barra invertida, controles),
+/// porque en `stream.jsonl` ese secreto no aparecería literal y la redacción no lo vería.
+/// Un secreto que no cumple no se entrega al agente (invariante 5, QA de E3-S2).
+pub fn redactable(secret: &str) -> bool {
+    secret.len() >= MIN_REDACTED_LEN
+        && !secret
+            .chars()
+            .any(|c| c == '"' || c == '\\' || c.is_control())
+}
+
 /// Entorno completo del proceso del agente. El arnés limpia el entorno heredado y pone solo
 /// esto, así ningún secreto del worker (p. ej. `DATABASE_URL`) llega al agente.
 ///
@@ -54,7 +69,7 @@ impl SandboxEnv {
             .0
             .values()
             .map(String::as_str)
-            .filter(|v| v.len() >= 8)
+            .filter(|v| v.len() >= MIN_REDACTED_LEN)
             .collect();
         values.sort_by_key(|v| std::cmp::Reverse(v.len()));
         values
@@ -72,6 +87,22 @@ impl fmt::Debug for SandboxEnv {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redactable_matches_what_redact_can_hide() {
+        assert!(redactable("ghs_0123456789abcdef"));
+        assert!(redactable("wJalrXUtnFEMI/K7MDENG+bPxRfiCY=="));
+        for bad in [
+            "abc1234",
+            "ghs_ab\"cdefgh12",
+            "ghs_ab\\cdefgh12",
+            "ghs_ab\ncdefgh12",
+        ] {
+            assert!(!redactable(bad), "{bad:?}");
+        }
+        let short = SandboxEnv::new().with("T", "abc1234");
+        assert_eq!(short.redact("t=abc1234"), "t=abc1234");
+    }
 
     #[test]
     fn debug_never_shows_values() {

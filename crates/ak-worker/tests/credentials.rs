@@ -6,6 +6,7 @@
 mod common;
 
 use std::path::Path;
+use std::time::Duration;
 
 use ak_domain::IssueState;
 use ak_scheduler::JobOutcome;
@@ -208,4 +209,138 @@ async fn worker_refuses_to_start_without_policies_when_a_role_declares_credentia
     .err()
     .expect("no debería arrancar");
     assert!(err.to_string().contains("políticas del broker"), "{err}");
+}
+
+/// Rol de prueba con credenciales y tope de corrida (QA de E3-S2).
+fn write_role_with_credentials_and_timeout(s: &common::Setup, credentials: &str, secs: u64) {
+    common::write_role(
+        &s.roles,
+        &format!(
+            "name = \"{}\"\n\
+             tools = [\"Bash\", \"Read\", \"Edit\"]\n\
+             run_timeout_secs = {secs}\n\
+             credentials = [{credentials}]\n\
+             [[profiles]]\n\
+             name = \"dev-subscription\"\n\
+             harness = \"claude_code_cli\"\n\
+             provider = \"subscription\"\n\
+             model = \"claude-sonnet-5-5\"\n\
+             max_turns = 30\n",
+            common::ROLE
+        ),
+    );
+}
+
+/// QA de E3-S2: con el lease perdido la corrida no se cierra (el trigger de `runs.ended_at` no
+/// corre), así que lo revocado solo pudo revocarlo el worker.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn lost_lease_revokes_credentials_before_the_run_ends(pool: PgPool) {
+    let mut s = setup("hang", None);
+    write_role_with_credentials_and_timeout(&s, "\"github-dev\"", 30);
+    s.config.lease_ttl = Duration::from_secs(3);
+    s.config
+        .static_credentials
+        .set("AK_CRED_GITHUB_DEV", SECRET);
+    load_credential_catalog(&pool).await;
+    let id = new_issue(&pool, "Lease robado con credencial", None, 3).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+
+    let owner = pool.clone();
+    let thief = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        sqlx::query("UPDATE jobs SET worker_id = 'intruso' WHERE issue_id = $1")
+            .bind(id.as_uuid())
+            .execute(&owner)
+            .await
+            .unwrap();
+    });
+    let report = w.tick().await.unwrap();
+    thief.await.unwrap();
+
+    let run = &report.runs[0];
+    assert!(run.lease_lost, "{run:?}");
+    let ended: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT ended_at FROM runs WHERE id = $1")
+            .bind(run.run_id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(ended, None, "la corrida no debería estar cerrada");
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM credentials_issued WHERE revoked_at IS NULL"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM credentials_issued").await,
+        1
+    );
+}
+
+/// QA de E3-S2: una corrida que vence su tope revoca sus credenciales.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn timeout_revokes_credentials(pool: PgPool) {
+    let mut s = setup("hang", None);
+    write_role_with_credentials_and_timeout(&s, "\"github-dev\"", 2);
+    s.config
+        .static_credentials
+        .set("AK_CRED_GITHUB_DEV", SECRET);
+    load_credential_catalog(&pool).await;
+    new_issue(&pool, "Timeout con credencial", None, 3).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+
+    let report = w.tick().await.unwrap();
+
+    assert_eq!(report.runs[0].outcome, "timeout", "{:?}", report.runs[0]);
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM credentials_issued WHERE revoked_at IS NULL"
+        )
+        .await,
+        0
+    );
+    assert_secret_absent(s.workspaces.path());
+    assert_secret_absent(&s.config.traces_dir);
+}
+
+/// QA de E3-S2: un secreto que el redactor no puede tapar (menos de 8 bytes, o con caracteres
+/// que JSON escapa y entonces no aparece literal en el stream) no se entrega al agente.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn unredactable_secret_is_denied_and_never_reaches_the_trace(pool: PgPool) {
+    for secret in ["abc1234", "ghs_abc\"defgh123456", "ghs_abc\\defgh123456"] {
+        let mut s = setup("cred_echo", None);
+        write_role_with_credentials(&s.roles, &["github-dev"]);
+        s.config
+            .static_credentials
+            .set("AK_CRED_GITHUB_DEV", secret);
+        load_credential_catalog(&pool).await;
+        let id = new_issue(&pool, &format!("Secreto {}", secret.len()), None, 3).await;
+        let mut w = worker(&pool, s.config.clone()).await;
+
+        let reports = w.run_until_idle().await.unwrap();
+
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert_eq!(
+            reports[0].job_outcome,
+            Some(JobOutcome::CredentialDenied),
+            "{secret:?}"
+        );
+        assert_eq!(
+            issue(&pool, id).await.block_reason,
+            Some(BlockReason::CredentialDenied)
+        );
+        assert!(!s.record.path().join("stdin").exists(), "{secret:?}");
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT count(*) FROM credentials_issued WHERE revoked_at IS NULL"
+            )
+            .await,
+            0
+        );
+    }
 }

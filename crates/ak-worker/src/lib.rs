@@ -1694,6 +1694,15 @@ impl Worker {
                 approval_id: None,
             };
             match broker.issue(&request).await {
+                Ok(issued) if !ak_drivers::redactable(issued.secret().expose()) => {
+                    // La redacción no lo taparía (corto o con caracteres que JSON escapa): no
+                    // llega al agente; lo emitido se revoca al salir de la corrida.
+                    tracing::warn!(run_id = %lease.run_id, credential = %name, "credencial con un secreto que no se puede redactar");
+                    return Ok(Err(format!(
+                        "credencial {name}: el secreto no se puede redactar (menos de {} bytes o caracteres que JSON escapa)",
+                        ak_drivers::MIN_REDACTED_LEN
+                    )));
+                }
                 Ok(issued) => {
                     tracing::info!(
                         run_id = %lease.run_id,

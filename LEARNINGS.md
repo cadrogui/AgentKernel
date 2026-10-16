@@ -1140,3 +1140,9 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: una variable nueva con secreto que llega al proceso del agente, o un sitio nuevo que persiste texto de la corrida.
 - Aplicaciones: 1
 
+### L-470 · El redactor tenía un piso de 8 bytes y nadie lo exigía al secreto que entrega · 2026-10-17 · estado: ACTIVA
+- Síntoma: en QA de E3-S2, una credencial estática de 7 bytes (`abc1234`) llegaba al agente y quedaba literal en `stream.jsonl` y en la traza: `SandboxEnv::redact` ignora valores de menos de 8 bytes. Lo mismo con un secreto con `"` o `\`: en el stream JSON aparece escapado y el `replace` literal no lo ve.
+- Causa raíz: el piso de 8 bytes se pensó para el entorno del agente (valores no secretos como `dev` no deben tapar palabras), y se reutilizó el mismo redactor para secretos sin preguntar si podía taparlos. Los tests usaban un secreto largo y sin caracteres especiales.
+- Regla: antes de entregar un secreto a un proceso cuya salida se guarda, comprobar `ak_drivers::redactable` (≥ `MIN_REDACTED_LEN` y nada que JSON escape); si no pasa, no se entrega (`credential_denied`). Los tests de redacción incluyen un secreto corto y uno con caracteres que JSON escapa.
+- Trigger: un secreto nuevo que entra en `SandboxEnv` o en cualquier redactor por valor; un cambio del piso de `redact`.
+- Aplicaciones: 1 (QA de E3-S2)

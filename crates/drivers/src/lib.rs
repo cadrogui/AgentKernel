@@ -31,7 +31,7 @@ pub use decorators::{
     LedgerStatus, MeteredRun, MeteringDecorator, RedactionDecorator, RetryDecorator, StackDeps,
     TelemetryDecorator, Unlimited,
 };
-pub use env::SandboxEnv;
+pub use env::{MIN_REDACTED_LEN, SandboxEnv, redactable};
 pub use factory::{
     DEFAULT_MAX_READ_LINES, FactoryConfig, FactoryError, MAX_ROLE_CREDENTIALS, Profile,
     ProfileFactory, ProfileSpec, Role, RoleAgent, RoleBreaker,
