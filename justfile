@@ -58,8 +58,10 @@ _demo sandbox:
     cargo build --quiet -p ak-server -p ak-worker -p ak-cli
     bin="${CARGO_TARGET_DIR:-target}/debug"
     workspaces="$(mktemp -d "${TMPDIR:-/tmp}/ak-demo.XXXXXX")"
-    # Tabla de ruteo de referencia (E2-S1) para el router del server y del worker.
-    export AK_ROUTING_FILE="${AK_ROUTING_FILE:-$PWD/crates/rules/fixtures/routing.toml}"
+    # Tabla de ruteo de producción (E2-S1, D4) para el router del server y del worker.
+    export AK_ROUTING_FILE="${AK_ROUTING_FILE:-$PWD/policies/routing.toml}"
+    # La demo no sale a la red: sin el chequeo de retiro de modelos contra la fuente oficial (D11).
+    export AK_RETIREMENT_CHECK="${AK_RETIREMENT_CHECK:-off}"
     # akctl opera por la API (ADR-0024): server propio en un puerto libre (8080 suele estar
     # tomado) y una key de la demo creada con el rol administrativo, revocada al salir.
     port="${AK_DEMO_PORT:-$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')}"
@@ -195,6 +197,10 @@ sandbox-net action="up" name="ak-sandbox": egress-build
 # Tests con Docker real (contenedor por corrida, OOM, timeout, red, reconciliador); nunca un modelo real
 test-sandbox: db-up sandbox-test-image egress-build
     cargo test -p ak-supervisor -p ak-worker -- --ignored
+
+# Compila la guarda del host (H0): el hook de .claude/settings.host-guard.example.json la busca en target/release
+host-guard-build:
+    cargo build --release -p ak-policy --bin ak-host-guard
 
 # Activa los hooks de git versionados en .githooks/
 install-hooks:

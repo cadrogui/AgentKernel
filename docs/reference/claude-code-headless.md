@@ -2,7 +2,7 @@
 
 Cómo la plataforma usa la CLI de Claude Code sin heredar su contexto por defecto. Las flags cambian entre versiones: antes de tocar el arnés (`crates/drivers/src/claude_cli/`), verificar cada una contra `claude --help` de la versión fijada en `infra/versions.toml` y registrar diferencias aquí.
 
-## Invocación implementada (E4-S2, verificada contra 2.1.285 el 2026-10-06)
+## Invocación implementada (E4-S2, verificada contra 2.1.285 el 2026-10-06 y contra 2.1.292 el 2026-10-16)
 
 ```text
 claude -p --output-format stream-json --verbose \
@@ -29,7 +29,10 @@ Reglas del arnés:
 - Todo texto que viene del proceso (`errors`, extracto de línea corrupta, mensajes de API, login y límite, cola de stderr, `session_id`, nombres de modelo) se redacta con el entorno completo del pedido antes de quedar en el `RunResult`, sobre el texto completo y antes de recortarlo, reemplazando los valores de más largo a más corto. Una señal de límite gana sobre un timeout posterior (se conserva `UsageLimit` y la pausa del rol).
 - Dónde corre lo decide el `Launcher` (E3-S1, ADR-0019): en modo docker, `claude` corre en un contenedor por corrida como `agent`, con `HOME=/home/agent` de la imagen, el `cwd` montado en `/workspace` y `--system-prompt-file`/`--settings` en `/ak` (solo lectura). La CLI respeta `HTTPS_PROXY`, que el worker inyecta cuando hay red interna con proxy; la lista blanca de egress hoy es solo `api.anthropic.com` (con `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`). Verificar con la primera corrida real que el login con `CLAUDE_CODE_OAUTH_TOKEN` no necesite otro dominio.
 
-## Flags verificadas en 2.1.285
+## Flags verificadas en 2.1.285 (revisadas en 2.1.292)
+
+Revisión del 2026-10-16 (D2, bump a 2.1.292, canal `stable`): dentro de la imagen del sandbox, `claude --help` sigue listando `-p`, `--output-format`, `--verbose`, `--setting-sources`, `--settings`, `--permission-mode` (con `dontAsk`), `--strict-mcp-config`, `--model`, `--tools`, `--allowedTools`, `--mcp-config` y `--resume`; `claude auth status --help` mantiene `--json` como formato por defecto; y el binario sigue declarando las ocultas `--system-prompt-file`, `--append-system-prompt-file`, `--max-turns` (mismo texto de ayuda), `--system-prompt-snapshot` y el subtipo `error_max_turns` (búsqueda de texto sobre el binario, sin ejecutar nada que llame a un modelo). El CHANGELOG de 2.1.286 a 2.1.292 no trae cambios incompatibles para el arnés; a favor: un `PreToolUse` cuyo matcher falla ahora bloquea la herramienta, las reglas de permisos se aplican también al input reescrito por un hook (`updatedInput` de RTK) y `auth status` informa `api_key` (no `claude.ai`) para una sesión de Console con API key.
+
 
 Fuente: `claude --help`, `claude auth --help`, `claude auth status --help` y, para las ocultas, las declaraciones del propio binario (`strings` sobre `/opt/homebrew/Caskroom/claude-code/2.1.285/claude`). No se ejecutó nada que llame a un modelo.
 
