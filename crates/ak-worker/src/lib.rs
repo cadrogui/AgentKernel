@@ -377,6 +377,16 @@ impl Worker {
                 let launcher = DockerLauncher::new(docker.clone(), settings.clone(), &spool_ref);
                 let check = launcher.clone();
                 tokio::task::spawn_blocking(move || check.check()).await??;
+                // Las políticas del PEP (E6-S5) se validan al arrancar: si no cargan, ninguna
+                // corrida en docker podría empezar y el worker no debe quedar vivo sin decirlo.
+                ak_policy::PolicyEngine::load_dir(&config.policies_dir).map_err(|e| {
+                    WorkerError::Workspace {
+                        path: config.policies_dir.display().to_string(),
+                        message: format!(
+                            "políticas del PEP (AK_POLICIES_DIR): {e}; el worker en docker no arranca"
+                        ),
+                    }
+                })?;
                 (Arc::new(launcher), Some(spool_ref.clone()))
             }
         };

@@ -333,6 +333,7 @@ fn spawn_docker_worker(s: &common::Setup, config: &WorkerConfig, pool: &PgPool, 
         .env("AK_SANDBOX", "docker")
         .env("AK_SANDBOX_IMAGE", image())
         .env("AK_SANDBOX_MEMORY", "128m")
+        .env("AK_POLICIES_DIR", config.policies_dir.as_os_str())
         .env(
             "AK_AGENT_ENV",
             "FAKE_CLAUDE_SCENARIO,FAKE_CLAUDE_RECORD,FAKE_CLAUDE_AUTH",
@@ -610,6 +611,25 @@ async fn proc_environ_is_denied_by_read_and_by_bash(pool: PgPool) {
         assert_eq!(pep[0]["decision"], "deny");
         assert!(pep[0].get("approval_request").is_none());
     }
+}
+
+/// Sin políticas que carguen, el worker en docker no arranca (antes, cada corrida fallaba al
+/// preparar el PEP y el worker seguía vivo sin hacer nada).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn a_docker_worker_without_loadable_policies_does_not_start(pool: PgPool) {
+    let (_s, mut config) = docker_config("success", "128m");
+    config.policies_dir = "/no/existe".into();
+    let err = ak_worker::Worker::new(
+        config,
+        common::app_pool(&pool).await,
+        ak_telemetry::Metrics::new().unwrap(),
+    )
+    .await
+    .err()
+    .expect("el worker no debe arrancar")
+    .to_string();
+    assert!(err.contains("AK_POLICIES_DIR"), "{err}");
 }
 
 /// Criterio 2: un comando R1 en no-prod pasa en menos de 100 ms (todo el hook, proceso incluido)
