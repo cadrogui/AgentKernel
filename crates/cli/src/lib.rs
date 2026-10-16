@@ -1012,6 +1012,7 @@ fn render_approval(a: &Approval) -> String {
         a.env
     );
     let _ = writeln!(out, "  acción:   {} {:?}", a.tool, a.command);
+    let _ = writeln!(out, "  entrada:  {:?}", a.input.to_string());
     let _ = writeln!(out, "  motivo:   R3 {}", a.risk_reason);
     let _ = writeln!(out, "  hash:     {}", a.artifact_hash);
     if let Some(confirm) = &a.confirm_text {
