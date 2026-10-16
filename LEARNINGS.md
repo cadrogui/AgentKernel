@@ -937,3 +937,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: los agentes en paralelo compilan con `CARGO_INCREMENTAL=0`. Al terminar, cada uno borra su `target/debug/incremental` y sus imágenes de test propias. Antes de `just test`, revisar `df -h` y no arrancar con menos de 10 GB libres.
 - Trigger: varios worktrees activos o un error `os error 28`/ENOSPC.
 - Aplicaciones: 1
+
+### L-380 · `docker network inspect` solo lista los contenedores que corren · 2026-10-16 · estado: ACTIVA
+- Síntoma: en QA de E3-S6, un contenedor creado (o detenido) conectado a la red del sandbox no aparecía en `DockerLauncher::check_network_members` y el worker arrancaba; con `--restart` ese contenedor entra a la red después de la verificación.
+- Causa raíz: `.Containers` de `network inspect` son los endpoints activos; un contenedor detenido no tiene endpoint aunque la red esté en su configuración.
+- Regla: para saber qué contenedores pertenecen a una red, `docker ps -a --filter network=<red>` (coincidencia exacta de nombre); `network inspect` solo para lo que está conectado ahora. El test crea un contenedor sin arrancarlo.
+- Trigger: código o test que decide "quién está en esta red" (aislamiento, limpieza, auditoría).
+- Aplicaciones: 1
+
+### L-381 · En zsh, una variable con "comando argumento" no se parte en palabras · 2026-10-16 · estado: ACTIVA
+- Síntoma: `R="bash script.sh"; $R just lint` dio 127 ("no such file or directory: bash script.sh") en los tres pasos de validación y se perdió una vuelta.
+- Causa raíz: zsh no hace word splitting de variables sin comillas (a diferencia de bash).
+- Regla: los pasos de validación van en un script del scratchpad corrido con `bash <script>`, no en una línea de zsh con el comando en una variable.
+- Trigger: guardar un prefijo de comando en una variable en la shell de la herramienta Bash (zsh).
+- Aplicaciones: 1
