@@ -343,9 +343,9 @@ impl DockerLauncher {
         self.check_hook()
     }
 
-    /// En la red del sandbox solo puede estar el proxy y los `ak-run-*` de este worker
-    /// (ADR-0034 §8): cualquier otro contenedor (una base, otro servicio) sería alcanzable por
-    /// el agente.
+    /// En la red del sandbox solo puede estar el proxy y los `ak-run-*`/`ak-verify-*` de este
+    /// worker (ADR-0034 §8): cualquier otro contenedor (una base, otro servicio) sería alcanzable
+    /// por el agente.
     pub fn check_network_members(&self) -> Result<(), DockerError> {
         let network = &self.settings.network;
         let proxy = self.settings.proxy.as_deref().and_then(proxy_host);
@@ -355,7 +355,10 @@ impl DockerLauncher {
             .into_iter()
             .filter(|name| {
                 let is_proxy = proxy.is_some_and(|p| p == name);
-                let is_own_run = name.starts_with("ak-run-") && self.is_mine(name);
+                // Un `ak-verify-*` propio que dejó un worker caído lo elimina `recover`, que
+                // corre después de este chequeo (igual que un `ak-run-*`).
+                let is_own_run = (name.starts_with("ak-run-") || name.starts_with("ak-verify-"))
+                    && self.is_mine(name);
                 !is_proxy && !is_own_run
             })
             .collect();
@@ -366,7 +369,7 @@ impl DockerLauncher {
             command: "ps --filter network".to_owned(),
             stderr: format!(
                 "la red {network} tiene conectados contenedores ajenos al sandbox: {}. Solo puede \
-                 estar el proxy y los ak-run-* de este worker; desconectalos con `docker network \
+                 estar el proxy y los ak-run-*/ak-verify-* de este worker; desconectalos con `docker network \
                  disconnect {network} <contenedor>`",
                 foreign.join(", ")
             ),
