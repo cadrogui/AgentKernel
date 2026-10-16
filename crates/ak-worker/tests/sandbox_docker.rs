@@ -924,3 +924,68 @@ async fn docker_run_receives_the_credential_and_never_stores_it(pool: PgPool) {
     assert_eq!(reason.as_deref(), Some("run_ended"));
     assert!(docker().owned(&owner).unwrap().is_empty());
 }
+
+/// QA de E3-S2: el modelo ve la credencial en claro (la salida de las herramientas no se
+/// redacta para él) y puede escribirla literal en un comando. El PEP registra el comando; ni
+/// `policy.decided` ni el log del PEP en el spool pueden guardar el secreto (invariante 5).
+/// El comando es inocuo (`echo` a `/dev/null`) y además va en seco.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn a_secret_typed_into_a_command_never_reaches_events_or_the_pep_log(pool: PgPool) {
+    const SECRET: &str = "ghs_e3s2-pep-SECRETO-0123456789";
+    const OAUTH: &str = "sk-ant-oat01-token-de-prueba-0123456789";
+    let (s, mut config) = docker_config("pep", "256m");
+    let owner = owner_of(&s);
+    let _cleanup = Cleanup(owner.clone());
+    common::write_role_with_credentials(&s.roles, &["github-dev"]);
+    config.static_credentials.set("AK_CRED_GITHUB_DEV", SECRET);
+    common::load_credential_catalog(&pool).await;
+    let input = serde_json::json!({ "command": format!("echo {SECRET} {OAUTH} > /dev/null") });
+    config.agent_env.set("FAKE_TOOL_NAME", "Bash");
+    config.agent_env.set("FAKE_TOOL_INPUT", input.to_string());
+    config.agent_env.set("FAKE_TOOL_DRY", "1");
+    config
+        .allowed_env
+        .extend(["FAKE_TOOL_NAME", "FAKE_TOOL_INPUT", "FAKE_TOOL_DRY"].map(str::to_owned));
+    new_issue(&pool, "Secreto tipeado", None, 3).await;
+    let mut w = worker(&pool, config.clone()).await;
+
+    let report = w.tick().await.unwrap().runs[0].clone();
+
+    assert_eq!(report.outcome, "completed", "{report:?}");
+    assert!(report.pep_decisions >= 1, "{report:?}");
+    for value in [SECRET, OAUTH] {
+        let leaked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events WHERE payload::text LIKE '%' || $1 || '%'",
+        )
+        .bind(value)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(leaked, 0, "el secreto quedó en events");
+        let spool = ak_worker::RunPaths::new(s.workspaces.path(), report.run_id).spool;
+        let found = Command::new("grep")
+            .args(["-rlF", value])
+            .arg(&spool)
+            .arg(&config.traces_dir)
+            .output()
+            .unwrap();
+        assert!(
+            found.stdout.is_empty(),
+            "el secreto quedó en: {}",
+            String::from_utf8_lossy(&found.stdout)
+        );
+    }
+    let decided: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE kind = 'policy.decided' AND payload->>'run_id' = $1",
+    )
+    .bind(report.run_id.to_string())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(
+        decided.iter().any(|d| d.to_string().contains("echo ***")),
+        "{decided:?}"
+    );
+    assert!(docker().owned(&owner).unwrap().is_empty());
+}

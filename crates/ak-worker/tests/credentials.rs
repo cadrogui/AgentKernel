@@ -344,3 +344,50 @@ async fn unredactable_secret_is_denied_and_never_reaches_the_trace(pool: PgPool)
         );
     }
 }
+
+/// QA de E3-S2: el agente dejó la credencial en un archivo del workspace y el verificador lo
+/// muestra. La evidencia va a `verifications` y, si falla, a L2 del próximo wake: se redacta
+/// con el redactor de la corrida, no solo con el entorno del agente.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn verifier_evidence_never_carries_the_credential(pool: PgPool) {
+    let mut s = setup("cred_echo", None);
+    write_role_with_credentials(&s.roles, &["github-dev"]);
+    s.config
+        .static_credentials
+        .set("AK_CRED_GITHUB_DEV", SECRET);
+    s.config.agent_env.set("FAKE_CRED_FILE", "dejado.txt");
+    s.config.allowed_env.push("FAKE_CRED_FILE".into());
+    load_credential_catalog(&pool).await;
+    let id = new_issue(&pool, "Evidencia", Some("cat dejado.txt; exit 1"), 2).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+
+    let reports = w.run_until_idle().await.unwrap();
+
+    assert_eq!(reports.len(), 2, "{reports:?}");
+    assert!(reports[0].verdict.as_ref().is_some_and(|v| !v.passed));
+    let verdicts: Vec<String> =
+        sqlx::query_scalar("SELECT verdict::text FROM verifications WHERE issue_id = $1")
+            .bind(id.as_uuid())
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(verdicts.len(), 2);
+    for v in &verdicts {
+        assert!(!v.contains(SECRET), "el secreto quedó en el veredicto: {v}");
+        assert!(v.contains("token=***"), "{v}");
+    }
+    let l2 = std::fs::read_to_string(
+        ak_worker::RunPaths::new(s.workspaces.path(), reports[1].run_id)
+            .spool
+            .join("l2.txt"),
+    )
+    .unwrap();
+    assert!(!l2.contains(SECRET), "el secreto quedó en L2");
+    let leaked: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE payload::text LIKE '%' || $1 || '%'")
+            .bind(SECRET)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(leaked, 0);
+}

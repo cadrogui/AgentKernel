@@ -1068,7 +1068,7 @@ impl Worker {
         });
         // La base de los `diff` se fija antes de que el agente toque el repo (ADR-0042).
         let base_pins = if prepared.is_ok() {
-            self.pin_bases(&lease, &paths).await
+            self.pin_bases(&lease, &paths, &redactor).await
         } else {
             BasePins::new()
         };
@@ -1255,7 +1255,7 @@ impl Worker {
         };
         if matches!(self.config.sandbox, SandboxMode::Docker(_)) {
             match self
-                .record_pep_decisions(&lease, issue.correlation_id, &paths)
+                .record_pep_decisions(&lease, issue.correlation_id, &paths, &redactor)
                 .await
             {
                 Ok(n) => report.pep_decisions = n,
@@ -1323,7 +1323,7 @@ impl Worker {
                     &issue,
                     &result.outcome,
                     verify_command,
-                    &paths,
+                    self.verifier_exec(&lease, &paths, &redactor),
                     &base_pins,
                 )
                 .await?;
@@ -1358,7 +1358,7 @@ impl Worker {
         issue: &issues::IssueRecord,
         outcome: &RunOutcome,
         verify_command: Option<String>,
-        paths: &RunPaths,
+        exec: SandboxExec,
         base_pins: &BasePins,
     ) -> Result<Verdict, WorkerError> {
         let mut specs = self
@@ -1376,7 +1376,6 @@ impl Worker {
                 verifications::head_sha(&mut conn, lease.issue_id).await?,
             )
         };
-        let exec = self.verifier_exec(lease, paths);
         let ctx = VerifyContext {
             sandbox: &exec,
             head_sha: head_sha.as_deref(),
@@ -1388,7 +1387,9 @@ impl Worker {
 
     /// Sandbox de los verificadores: el mismo `Launcher` que el agente con `verifier = true`,
     /// sin sus credenciales.
-    fn verifier_exec(&self, lease: &Lease, paths: &RunPaths) -> SandboxExec {
+    /// `redactor` es el de la corrida (entorno del agente + credenciales): el agente pudo dejar
+    /// una credencial en el workspace y la evidencia va a `verifications` y a L2 (QA de E3-S2).
+    fn verifier_exec(&self, lease: &Lease, paths: &RunPaths, redactor: &SandboxEnv) -> SandboxExec {
         let (cwd, mounts, env) = match &self.config.sandbox {
             SandboxMode::Host => {
                 let full = self.host_env(paths);
@@ -1417,13 +1418,13 @@ impl Worker {
             cwd,
             mounts,
             env,
-            self.config.agent_env.clone(),
+            redactor.clone(),
         )
     }
 
     /// Bases de los `diff` del rol, fijadas antes de lanzar al agente. Un rol sin `diff` no
     /// lanza nada.
-    async fn pin_bases(&self, lease: &Lease, paths: &RunPaths) -> BasePins {
+    async fn pin_bases(&self, lease: &Lease, paths: &RunPaths, redactor: &SandboxEnv) -> BasePins {
         let specs = self
             .verifier_specs
             .get(&lease.role)
@@ -1432,7 +1433,7 @@ impl Worker {
         if !specs.iter().any(|s| matches!(s, VerifierSpec::Diff { .. })) {
             return BasePins::new();
         }
-        let exec = self.verifier_exec(lease, paths);
+        let exec = self.verifier_exec(lease, paths, redactor);
         Suite::from_specs(specs, &self.suite_deps)
             .pin_bases(&exec, &paths.workdir)
             .await
@@ -1929,8 +1930,18 @@ impl Worker {
         lease: &Lease,
         correlation_id: CorrelationId,
         paths: &RunPaths,
+        redactor: &SandboxEnv,
     ) -> Result<usize, WorkerError> {
-        let records = pep_records(&paths.spool.join(pep::LOG_DIR).join(pep::LOG_FILE));
+        let log = paths.spool.join(pep::LOG_DIR).join(pep::LOG_FILE);
+        let records = pep_records(&log);
+        // El PEP escribe el comando tal cual, y el agente puede haber tipeado una credencial
+        // que vio en claro: el log no queda en el spool y lo que va a `events` se redacta con
+        // el redactor de la corrida (invariante 5, QA de E3-S2). `remove_file` no sigue enlaces.
+        if let Err(err) = std::fs::remove_file(&log)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo borrar el log del PEP");
+        }
         if records.is_empty() {
             return Ok(0);
         }
@@ -1958,11 +1969,15 @@ impl Worker {
                     }),
                 );
             }
+            let Some(payload) = redact_json(redactor, &serde_json::Value::Object(payload)) else {
+                tracing::warn!(run_id = %lease.run_id, "decisión del PEP que no se pudo redactar: se descarta");
+                continue;
+            };
             ak_store::policies::record_decision(
                 &mut conn,
                 lease.tenant_id,
                 correlation_id,
-                serde_json::Value::Object(payload),
+                payload,
             )
             .await?;
             recorded += 1;
@@ -2253,6 +2268,15 @@ const MAX_PEP_LOG_BYTES: u64 = 4 << 20;
 /// El directorio es escribible por el agente (QA de E6-S5): un FIFO colgaría el `open` del worker
 /// y un symlink le haría leer un archivo del host. Solo se abre un archivo regular; cuando esto
 /// corre el contenedor ya terminó, así que nadie puede cambiarlo entre el `lstat` y el `open`.
+/// `value` con todo valor de `redactor` reemplazado; `None` si el resultado ya no es JSON
+/// (nunca se guarda sin redactar). Con credenciales que pasan `ak_drivers::redactable` no
+/// ocurre: solo un valor del entorno del agente con comillas o `\` podría romperlo, y entonces
+/// la decisión se descarta y se loguea antes que guardarla en claro.
+fn redact_json(redactor: &SandboxEnv, value: &serde_json::Value) -> Option<serde_json::Value> {
+    let text = serde_json::to_string(value).ok()?;
+    serde_json::from_str(&redactor.redact(&text)).ok()
+}
+
 fn pep_records(path: &Path) -> Vec<ak_policy::pep::PepRecord> {
     use std::io::{BufRead, Read};
     match std::fs::symlink_metadata(path) {
@@ -2359,5 +2383,15 @@ mod pep_log_tests {
         assert_eq!(read, Ok(0), "un FIFO colgó la lectura del log");
 
         assert!(pep_records(&dir.path().join("no-existe")).is_empty());
+    }
+
+    /// QA de E3-S2: la decisión que va a `events` sale redactada.
+    #[test]
+    fn decisions_are_redacted_before_they_are_stored() {
+        let redactor = ak_drivers::SandboxEnv::new().with("GH_TOKEN", "ghs_secreto-0123456789");
+        let value =
+            serde_json::json!({ "subject": "git clone https://x:ghs_secreto-0123456789@h/r" });
+        let out = super::redact_json(&redactor, &value).unwrap();
+        assert_eq!(out["subject"], "git clone https://x:***@h/r");
     }
 }

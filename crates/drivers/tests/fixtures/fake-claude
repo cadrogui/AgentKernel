@@ -21,6 +21,7 @@
 #   FAKE_HUGE_BYTES       tamaño de la salida de herramienta de `huge_output` (50 MB)
 #   FAKE_BASH_COMMAND     comando que `rtk_bash` corre por el hook de --settings (ls -la /usr/bin)
 #   FAKE_CRED_ENV         variable que `cred_echo` imprime en stdout y stderr (GH_TOKEN)
+#   FAKE_CRED_FILE        si está, `cred_echo` además la escribe en ese archivo del cwd
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -288,6 +289,8 @@ case "$scenario" in
         fi
         printf '{"type":"assistant","message":{"id":"msg_cred","model":"claude-sonnet-5-5","content":[{"type":"text","text":"token=%s"}],"usage":{"input_tokens":1,"output_tokens":1}},"parent_tool_use_id":null,"session_id":"s-cred"}\n' "$val"
         printf 'stderr token=%s\n' "$val" >&2
+        # QA de E3-S2: con FAKE_CRED_FILE el "agente" deja la credencial en un archivo del cwd.
+        if [ -n "${FAKE_CRED_FILE:-}" ]; then printf 'token=%s\n' "$val" > "$FAKE_CRED_FILE"; fi
         cat "$here/stream/success.jsonl"
         exit 0
         ;;

@@ -1146,3 +1146,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: antes de entregar un secreto a un proceso cuya salida se guarda, comprobar `ak_drivers::redactable` (≥ `MIN_REDACTED_LEN` y nada que JSON escape); si no pasa, no se entrega (`credential_denied`). Los tests de redacción incluyen un secreto corto y uno con caracteres que JSON escapa.
 - Trigger: un secreto nuevo que entra en `SandboxEnv` o en cualquier redactor por valor; un cambio del piso de `redact`.
 - Aplicaciones: 1 (QA de E3-S2)
+
+### L-471 · Redacté lo que imprime el agente, pero no lo que el agente escribe y otro componente guarda · 2026-10-17 · estado: ACTIVA
+- Síntoma: en QA de E3-S2, una credencial tipeada en un comando quedaba en claro en `events` (`policy.decided`, desde el log del PEP) y en `spool/pep/decisions.jsonl`; una credencial dejada en un archivo del workspace quedaba en `verifications` y en L2 del wake siguiente vía la evidencia del verificador. Ambos se redactaban con `agent_env`, sin las credenciales.
+- Causa raíz: L-431 unificó los redactores del camino stdout/stream del agente, pero el PEP y los verificadores son productores laterales: leen lo que el agente hizo (comandos, archivos) y no pasaban por `RunRequest::redactor()`. El modelo ve el secreto en claro, así que cualquier artefacto que él genere puede contenerlo.
+- Regla: todo texto derivado de la corrida que el worker persiste (events, verifications, spool, L2) se redacta con el `redactor` de `run_job`; los helpers que lo arman (`record_pep_decisions`, `verifier_exec`, `pin_bases`) lo reciben por parámetro. Un test con la credencial tipeada/dejada por el "agente" por cada sumidero.
+- Trigger: un componente nuevo que lee algo producido por el agente (log, archivo, comando) y lo guarda, o un `SandboxExec`/redactor armado desde `config.agent_env`.
+- Aplicaciones: 1 (QA de E3-S2)
