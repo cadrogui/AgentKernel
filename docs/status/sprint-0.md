@@ -486,3 +486,9 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - E3-S2, credenciales en el sandbox, más los riesgos de D12 y `AK_ENV` obligatoria (ADR-0048, L-430+, 5451);
   - E8-S6, endurecimiento de verificadores (L-440+, 5452);
   - decisiones D2/D3/D4/D11/D13/H0 (L-450+, 5453).
+- **Mergeada E3-S2** (`b138b46`): QA aprobó y corrigió 3 fugas de credenciales:
+  - un secreto de menos de 8 bytes, o con caracteres escapados, no se redactaba; ahora se niega;
+  - el comando con el secreto quedaba en `policy.decided` y en el log del PEP;
+  - la evidencia de los verificadores salía sin redactar.
+  
+  666 tests y 24 de sandbox en verde. La renovación en caliente (criterio 2) queda pendiente de la decisión H18. Uso: semana 33 %, sesión 46 %.
