@@ -2075,8 +2075,20 @@ const MAX_PEP_RECORDS: usize = 1000;
 const MAX_PEP_LOG_BYTES: u64 = 4 << 20;
 
 /// Líneas válidas del log del PEP, acotadas; las ilegibles se descartan.
+///
+/// El directorio es escribible por el agente (QA de E6-S5): un FIFO colgaría el `open` del worker
+/// y un symlink le haría leer un archivo del host. Solo se abre un archivo regular; cuando esto
+/// corre el contenedor ya terminó, así que nadie puede cambiarlo entre el `lstat` y el `open`.
 fn pep_records(path: &Path) -> Vec<ak_policy::pep::PepRecord> {
     use std::io::{BufRead, Read};
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => {
+            tracing::warn!(path = %path.display(), "el log del PEP no es un archivo regular: se ignora");
+            return Vec::new();
+        }
+        Err(_) => return Vec::new(),
+    }
     let Ok(file) = std::fs::File::open(path) else {
         return Vec::new();
     };
@@ -2137,5 +2149,41 @@ pub fn breaker_config(file: &RoleBreaker, default: BreakerConfig) -> BreakerConf
             .filter(|&n| n > 0)
             .unwrap_or(default.p95_window),
         p95_min_samples: file.p95_min_samples.unwrap_or(default.p95_min_samples),
+    }
+}
+
+#[cfg(test)]
+mod pep_log_tests {
+    use super::pep_records;
+
+    const LINE: &str = r#"{"tool":"Bash","decision":"allow","reason":"allowed"}"#;
+
+    /// QA de E6-S5: el agente escribe el directorio del log. Un FIFO no cuelga al worker y un
+    /// symlink no le hace leer otro archivo del host.
+    #[test]
+    fn only_a_regular_file_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.jsonl");
+        std::fs::write(&real, format!("{LINE}\n")).unwrap();
+        assert_eq!(pep_records(&real).len(), 1);
+
+        let link = dir.path().join("link.jsonl");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(pep_records(&link).is_empty());
+
+        let fifo = dir.path().join("fifo.jsonl");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(pep_records(&fifo).len());
+        });
+        let read = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(read, Ok(0), "un FIFO colgó la lectura del log");
+
+        assert!(pep_records(&dir.path().join("no-existe")).is_empty());
     }
 }

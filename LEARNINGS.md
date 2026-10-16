@@ -1118,3 +1118,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: tras un merge con conflictos, la lista sale de `git diff --name-only --diff-filter=U` (completa), y antes de commitear `git grep -l -E '^(<<<<<<<|>>>>>>>) '` tiene que salir vacío.
 - Trigger: `git merge` que informa conflictos; cualquier `git add -A` en medio de un merge.
 - Aplicaciones: 1
+
+### L-410 · Un montaje escribible por el agente es entrada hostil para el host: el worker colgaba con un FIFO · 2026-10-16 · estado: ACTIVA
+- Síntoma: en QA de E6-S5, `mkfifo /ak-pep/decisions.jsonl` dentro del contenedor (uid `agent`, directorio 0777) deja un FIFO real en `spool/pep/` del host (probado con Docker Desktop); `pep_records` hacía `File::open` sin mirar el tipo y el `open` de un FIFO sin escritor bloquea para siempre al worker. Un symlink le hacía leer un archivo cualquiera del host.
+- Causa raíz: se trató el log del PEP como "registro, no control" y se pensó solo en contenido forjado, no en el tipo de archivo. Es el primer directorio del spool que el agente escribe y el worker lee.
+- Regla: todo archivo que el worker lea de un montaje escribible por el agente pasa por `symlink_metadata` + `is_file()` antes del `open` (o `O_NOFOLLOW|O_NONBLOCK` si el contenedor puede seguir vivo), con lectura acotada, y lleva un test con symlink y FIFO (`ak_worker::pep_log_tests`).
+- Trigger: un `Mount { read_only: false }` nuevo, o código del host que abre algo bajo el spool o el workspace después de la corrida.
+- Aplicaciones: 1 (QA de E6-S5)
