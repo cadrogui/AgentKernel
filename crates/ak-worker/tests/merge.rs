@@ -219,9 +219,40 @@ fn open_forge(files: &[&str]) -> Forge {
     }))
 }
 
+/// El webhook del push del agente (E8-S7: `github_checks` verifica el `after` del push propio
+/// posterior al arranque de la corrida). Llega una y otra vez mientras vive el test.
+struct AgentPushes(tokio::task::JoinHandle<()>);
+
+impl Drop for AgentPushes {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn agent_pushes(app: PgPool) -> AgentPushes {
+    AgentPushes(tokio::spawn(async move {
+        loop {
+            let push = github_event(
+                "push",
+                Subject {
+                    repo: Some("acme/api".into()),
+                    ..Subject::default()
+                },
+                json!({ "ref": "refs/heads/agente/fix", "after": SHA, "deleted": false }),
+                true,
+            );
+            if let Ok(mut conn) = app.acquire().await {
+                let _ = events::append(&mut conn, &push).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }))
+}
+
 struct Ctx {
     /// Mantiene vivos los directorios temporales.
     _s: common::Setup,
+    _pushes: AgentPushes,
     forge: Forge,
     config: ak_worker::WorkerConfig,
 }
@@ -236,6 +267,7 @@ async fn ctx(pool: &PgPool, files: &[&str]) -> Ctx {
     config.static_credentials.set("AK_CRED_GITHUB_DEV", SECRET);
     config.github_self_logins = vec!["ak-bot".into()];
     Ctx {
+        _pushes: agent_pushes(app_pool(pool).await),
         _s: s,
         forge,
         config,

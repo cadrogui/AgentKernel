@@ -100,6 +100,11 @@ impl Scheduler {
     ) -> Result<IssueState, SchedulerError> {
         let mut tx = self.pool.begin().await?;
         issues::get_for_update(&mut tx, issue_id).await?;
+        // Como `record_verification` (E8-S7): sin lease, el reaper ya cerró la verificación.
+        if !verifications::take_lease(&mut tx, run_id).await? {
+            tx.rollback().await?;
+            return Err(SchedulerError::VerificationLost { run_id });
+        }
         verifications::insert(&mut tx, run_id, issue_id, true, verdict).await?;
         if issues::has_pending_work(&mut tx, issue_id).await? {
             let state = issues::apply(&mut tx, issue_id, IssueEvent::PendingEvents).await?;

@@ -8,9 +8,11 @@ mod common;
 use std::time::Duration;
 
 use ak_domain::{CorrelationId, IssueState, TenantId};
-use ak_scheduler::{JobOutcome, Lease, Scheduler, WorkerId};
+use ak_scheduler::{
+    Clock, Heartbeat, JobOutcome, Lease, ManualClock, Scheduler, SchedulerError, WorkerId,
+};
 use ak_store::{PgPool, events, issues, policies, verifications};
-use common::{app_pool, config, event, issue_from_event, tenant};
+use common::{app_pool, config, event, issue_from_event, start, tenant};
 use serde_json::json;
 
 fn scheduler(app: &PgPool) -> Scheduler {
@@ -220,38 +222,11 @@ async fn verifications_are_append_only_and_cannot_be_fabricated(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn head_sha_comes_from_github_events_and_obligations_from_allow_decisions(pool: PgPool) {
+async fn obligations_come_from_allow_decisions(pool: PgPool) {
     let app = app_pool(&pool, 4).await;
     let t = tenant();
     let mut conn = app.acquire().await.unwrap();
-    let mut origin = event(t, "pr.opened");
-    origin.payload = json!({ "head_sha": "a".repeat(40) });
-    let appended = events::append(&mut conn, &origin).await.unwrap();
-    let issue = issues::create(
-        &mut conn,
-        &issues::NewIssue {
-            tenant_id: t,
-            objective_id: None,
-            title: "PR".into(),
-            body: String::new(),
-            priority: 0,
-            risk_class: ak_domain::RiskClass::R1,
-            fingerprint: None,
-            role: common::ROLE.into(),
-            correlation_id: origin.correlation_id,
-            created_from_event: Some(appended.id()),
-            max_attempts: 3,
-            max_pending_reentries: 3,
-        },
-    )
-    .await
-    .unwrap()
-    .id;
-    assert_eq!(
-        verifications::head_sha(&mut conn, issue).await.unwrap(),
-        Some("a".repeat(40))
-    );
-
+    let origin = event(t, "pr.opened");
     // Obligaciones: solo de decisiones `allow` de la correlación del issue.
     let decide = |decision: &str, verifiers: serde_json::Value| json!({ "decision": decision, "reason": "x", "verifiers": verifiers, "policies": [] });
     for (corr, payload) in [
@@ -277,4 +252,289 @@ async fn head_sha_comes_from_github_events_and_obligations_from_allow_decisions(
             .unwrap(),
         vec!["canary".to_owned(), "tests".to_owned()]
     );
+}
+
+// --- E8-S7 ---------------------------------------------------------------------------------
+
+const REPO: &str = "acme/api";
+
+async fn push(app: &PgPool, t: TenantId, repo: &str, git_ref: &str, after: &str, own: bool) {
+    let mut e = event(t, "push");
+    e.subject.repo = Some(repo.into());
+    e.subject.self_actor = own;
+    e.payload = json!({ "ref": git_ref, "after": after, "deleted": false });
+    let mut conn = app.acquire().await.unwrap();
+    events::append(&mut conn, &e).await.unwrap();
+}
+
+async fn pushes(app: &PgPool, lease: &Lease) -> Vec<(String, String)> {
+    let mut conn = app.acquire().await.unwrap();
+    verifications::agent_pushes(&mut conn, lease.run_id, REPO)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| (p.git_ref, p.after))
+        .collect()
+}
+
+/// El commit a verificar es el del push firmado de la identidad del agente durante la corrida,
+/// no el último evento de GitHub que llegó (QA de E8-S1).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn the_ci_commit_is_the_agent_push_during_the_run(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let s = scheduler(&app);
+    let t = tenant();
+    // Antes de la corrida: no cuenta.
+    push(&app, t, REPO, "refs/heads/fix", &"1".repeat(40), true).await;
+    let lease = verifying(&s, &app, t).await;
+    assert!(pushes(&app, &lease).await.is_empty());
+
+    push(&app, t, REPO, "refs/heads/fix", &"a".repeat(40), true).await;
+    // Después, eventos que NO son el push del agente: no ganan aunque sean más nuevos.
+    push(&app, t, REPO, "refs/heads/fix", &"b".repeat(40), false).await;
+    push(
+        &app,
+        t,
+        "acme/otro",
+        "refs/heads/fix",
+        &"c".repeat(40),
+        true,
+    )
+    .await;
+    push(&app, t, REPO, "refs/heads/fix", &"0".repeat(40), true).await;
+    push(&app, t, REPO, "refs/heads/fix", "no-es-sha", true).await;
+    push(
+        &app,
+        tenant(),
+        REPO,
+        "refs/heads/fix",
+        &"d".repeat(40),
+        true,
+    )
+    .await;
+    let mut suite = event(t, "check_suite.completed");
+    suite.subject.repo = Some(REPO.into());
+    suite.subject.self_actor = true;
+    suite.payload = json!({ "head_sha": "e".repeat(40), "after": "e".repeat(40) });
+    let mut conn = app.acquire().await.unwrap();
+    events::append(&mut conn, &suite).await.unwrap();
+    drop(conn);
+    assert_eq!(
+        pushes(&app, &lease).await,
+        vec![("refs/heads/fix".to_owned(), "a".repeat(40))]
+    );
+
+    // Un push nuevo a la misma rama reemplaza al anterior; a otra rama, es ambiguo.
+    push(&app, t, REPO, "refs/heads/fix", &"f".repeat(40), true).await;
+    assert_eq!(
+        pushes(&app, &lease).await,
+        vec![("refs/heads/fix".to_owned(), "f".repeat(40))]
+    );
+    push(&app, t, REPO, "refs/heads/otra", &"9".repeat(40), true).await;
+    assert_eq!(pushes(&app, &lease).await.len(), 2);
+}
+
+const GRACE: Duration = Duration::from_secs(10);
+
+fn manual(app: &PgPool) -> (Scheduler, ManualClock) {
+    let clock = ManualClock::new(start());
+    (
+        scheduler(app).with_clock(Clock::Manual(clock.clone())),
+        clock,
+    )
+}
+
+async fn issue_state(app: &PgPool, lease: &Lease) -> (IssueState, i32) {
+    let mut conn = app.acquire().await.unwrap();
+    let issue = issues::get(&mut conn, lease.issue_id)
+        .await
+        .unwrap()
+        .unwrap();
+    (issue.state, issue.attempts)
+}
+
+/// Un worker que muere verificando dejaba el issue en `verifying` para siempre. Ahora la
+/// verificación tiene lease: el latido la sostiene y, vencida, el reaper la cierra con
+/// `verification_lost` y el issue vuelve a la cola. El veredicto tardío se descarta.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_verification_without_worker_is_reaped_and_requeued(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let (s, clock) = manual(&app);
+    let t = tenant();
+    let lease = verifying(&s, &app, t).await;
+    assert_eq!(issue_state(&app, &lease).await.0, IssueState::Verifying);
+
+    // El latido sostiene la verificación más allá del TTL.
+    clock.advance(Duration::from_secs(50));
+    assert!(matches!(
+        s.heartbeat_verification(&lease).await.unwrap(),
+        Heartbeat::Extended { .. }
+    ));
+    clock.advance(Duration::from_secs(50));
+    assert!(s.reap_stale_verifications().await.unwrap().is_empty());
+    assert_eq!(issue_state(&app, &lease).await.0, IssueState::Verifying);
+
+    // Sin latido: vencido el lease (t = 110) más la gracia, el reaper la cierra.
+    clock.advance(Duration::from_secs(10));
+    assert!(s.reap_stale_verifications().await.unwrap().is_empty());
+    clock.advance(GRACE + Duration::from_secs(1));
+    assert_eq!(
+        s.reap_stale_verifications().await.unwrap(),
+        vec![lease.issue_id]
+    );
+    assert_eq!(s.metrics().verifications_lost_total.get(), 1);
+    assert_eq!(issue_state(&app, &lease).await, (IssueState::Queued, 1));
+    let mut conn = app.acquire().await.unwrap();
+    let last = verifications::last_for_issue(&mut conn, lease.issue_id)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(conn);
+    assert_eq!(last.run_id, lease.run_id);
+    assert!(!last.passed);
+    assert_eq!(last.verdict["checks"][0]["reason"], "verification_lost");
+    assert_eq!(last.verdict["checks"][0]["evidence"]["worker_id"], "w");
+    assert!(matches!(
+        s.heartbeat_verification(&lease).await.unwrap(),
+        Heartbeat::Lost
+    ));
+
+    // El issue vuelve a correr y queda otra vez en `verifying` con OTRA corrida: el veredicto
+    // tardío del worker viejo no la decide.
+    assert_eq!(s.schedule_actionable().await.unwrap().len(), 1);
+    let second = s.checkout(&WorkerId::new("w2")).await.unwrap().unwrap();
+    s.start_run(&second).await.unwrap();
+    s.finish(&second, JobOutcome::Completed).await.unwrap();
+    let err = s
+        .record_verification(lease.run_id, lease.issue_id, true, &verdict(true))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SchedulerError::VerificationLost { run_id } if run_id == lease.run_id),
+        "{err}"
+    );
+    assert_eq!(issue_state(&app, &second).await.0, IssueState::Verifying);
+    assert_eq!(
+        s.record_verification(second.run_id, second.issue_id, true, &verdict(true))
+            .await
+            .unwrap(),
+        IssueState::Done
+    );
+}
+
+/// Un issue que ya estaba en `verifying` sin lease (antes de la migración) también se recupera,
+/// por la hora de fin de su corrida.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_legacy_verifying_issue_without_lease_is_reaped(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let (s, clock) = manual(&app);
+    let lease = verifying(&s, &app, tenant()).await;
+    sqlx::query("DELETE FROM verification_leases WHERE run_id = $1")
+        .bind(lease.run_id.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    clock.advance(GRACE);
+    assert!(s.reap_stale_verifications().await.unwrap().is_empty());
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(
+        s.reap_stale_verifications().await.unwrap(),
+        vec![lease.issue_id]
+    );
+    assert_eq!(issue_state(&app, &lease).await, (IssueState::Queued, 1));
+}
+
+/// La app no reescribe el lease (solo `lease_until`) ni lo crea para un issue fuera de
+/// `verifying`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn verification_leases_are_guarded(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let s = scheduler(&app);
+    let lease = verifying(&s, &app, tenant()).await;
+    let err = sqlx::query("UPDATE verification_leases SET worker_id = 'otro' WHERE run_id = $1")
+        .bind(lease.run_id.as_uuid())
+        .execute(&app)
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    let err = sqlx::query("UPDATE verification_leases SET worker_id = 'otro' WHERE run_id = $1")
+        .bind(lease.run_id.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "23514", "{err}");
+    s.record_verification(lease.run_id, lease.issue_id, true, &verdict(true))
+        .await
+        .unwrap();
+    let mut conn = app.acquire().await.unwrap();
+    let err = verifications::insert_lease(&mut conn, lease.run_id, lease.issue_id, "w", start())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("verifying"), "{err}");
+}
+
+/// QA de E8-S7: el reaper de dos workers y el veredicto tardío del worker original compiten por
+/// la misma verificación vencida. Exactamente uno la decide: una sola fila en `verifications`,
+/// el perdedor recibe `VerificationLost` (o el reaper no la devuelve) y el estado del issue es
+/// el del ganador.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn reapers_and_a_late_verdict_decide_exactly_once(pool: PgPool) {
+    let app = app_pool(&pool, 8).await;
+    let (s, clock) = manual(&app);
+    let other = scheduler(&app).with_clock(Clock::Manual(clock.clone()));
+    let (mut by_verdict, mut by_reaper) = (0, 0);
+    let green = verdict(true);
+    for _ in 0..12 {
+        let lease = verifying(&s, &app, tenant()).await;
+        clock.advance(Duration::from_secs(60) + GRACE + Duration::from_secs(1));
+        let (recorded, reaped_a, reaped_b) = tokio::join!(
+            s.record_verification(lease.run_id, lease.issue_id, true, &green),
+            s.reap_stale_verifications(),
+            other.reap_stale_verifications(),
+        );
+        let reaped = [reaped_a.unwrap(), reaped_b.unwrap()]
+            .iter()
+            .filter(|r| r.contains(&lease.issue_id))
+            .count();
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM verifications WHERE run_id = $1")
+            .bind(lease.run_id.as_uuid())
+            .fetch_one(&app)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+        let state = issue_state(&app, &lease).await.0;
+        match recorded {
+            Ok(done) => {
+                assert_eq!(
+                    (done, state, reaped),
+                    (IssueState::Done, IssueState::Done, 0)
+                );
+                by_verdict += 1;
+            }
+            Err(SchedulerError::VerificationLost { .. }) => {
+                // `checkout` puede volver a tomar un issue reencolado en una vuelta anterior:
+                // al agotar los intentos, el reaper lo deja en `failed`.
+                let (attempts, max): (i32, i32) =
+                    sqlx::query_as("SELECT attempts, max_attempts FROM issues WHERE id = $1")
+                        .bind(lease.issue_id.as_uuid())
+                        .fetch_one(&app)
+                        .await
+                        .unwrap();
+                let expected = if attempts >= max {
+                    IssueState::Failed
+                } else {
+                    IssueState::Queued
+                };
+                assert_eq!((state, reaped), (expected, 1));
+                by_reaper += 1;
+            }
+            Err(err) => panic!("error inesperado: {err}"),
+        }
+        let leases: i64 = sqlx::query_scalar("SELECT count(*) FROM verification_leases")
+            .fetch_one(&app)
+            .await
+            .unwrap();
+        assert_eq!(leases, 0);
+    }
+    assert_eq!(by_verdict + by_reaper, 12);
 }

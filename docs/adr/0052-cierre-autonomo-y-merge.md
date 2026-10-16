@@ -30,7 +30,7 @@ E8-S5 pide que un agente pueda mergear y cerrar sin humanos cuando la política 
 
 ## Consecuencias
 - Un rol sin `[merge]` sigue igual (`verifying → done`).
-- El repo del PR y el commit salen del CI verificado; con E8-S6 (`agent_pushes`) el commit verificado pasa a ser el push del agente, y el merge hereda esa garantía sin cambios (la evidencia sigue teniendo `repo` y `sha`).
+- El repo del PR y el commit salen del CI verificado. Desde E8-S7 (`verifications::agent_pushes`, en main) ese commit es el `after` del push propio del agente posterior al arranque de la corrida, con al menos un check `success`; el merge se apoya en ese veredicto sin repetirlo (lee `evidence.repo/sha`). `record_verification_then_merge` consume el lease de verificación de E8-S7 igual que `record_verification`.
 - Revisión por un agente de otro rol (opcional en el backlog): fuera de esta historia; encaja como un verificador más.
 - Cerrar el issue no espera "sin revert en 48 h" (definición de entregado): eso es de E13.
 
@@ -38,7 +38,10 @@ E8-S5 pide que un agente pueda mergear y cerrar sin humanos cuando la política 
 - La app puede agregar un evento `source = github` (ingress corre como la app): la guarda de la base no distingue un webhook firmado de uno fabricado por un proceso con la URL de la app. La frontera es la firma en ingress.
 - Un worker que muere entre el `PUT` y `merge_resolve` deja el pedido reclamado 120 s; el siguiente ve el PR mergeado (o el webhook) y no mergea dos veces.
 - El token de lectura de la forja es del worker (como `github_checks`), no efímero.
-- H16 (quién provee el repo) sigue abierto: un issue creado por un operador no se vincula solo a un PR; hoy el merge necesita que el issue tenga un evento de GitHub con el commit (el mismo requisito que `github_checks`).
+- Si el worker muere entre `issue_for_merge` y `revoke_merge`, la credencial queda vigente hasta su vencimiento (≤ 10 min); el proveedor estático no revoca en origen.
+- Un veredicto en verde sin `repo/sha` del `github_checks` (no debería pasar: la evidencia de un pass los trae) bloquea el issue con `merge_blocked` sin fila en `merge_requests`; el detalle queda solo en el log del worker.
+- `pr_review.submitted` aprobado pasa a anotarse para todos los roles: una aprobación ya no despierta al agente aunque el rol no tenga `[merge]`.
+- H16 (quién provee el repo) sigue abierto: un issue creado por un operador no se vincula solo a un PR; hoy el merge necesita que `github_checks` haya verificado un push del agente (el mismo requisito que el verificador).
 
 ## Pendiente de revisión humana
 `policies/merge.cedar`, `policies/merge.toml`, `policies/tests/merge.toml`, el cambio de `policies/agentkernel.cedarschema` (entidad `Repo`, acción `merge`) y de `policies/routing.toml` (regla `pr-review-approved`, `merges`).
