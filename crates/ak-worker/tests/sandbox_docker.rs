@@ -866,3 +866,58 @@ fn the_pep_fails_closed_inside_the_image() {
     assert!(err.contains("no llegó a tiempo"), "{err}");
     assert!(took < Duration::from_secs(20), "{took:?}");
 }
+
+/// QA de E8-S7: un verificador cuyo tope vence antes de que exista su contenedor (el
+/// `docker run` todavía creando) lo dejaba huérfano: el daemon lo creaba después de `finish` y
+/// el siguiente verificador de la misma corrida fallaba con `Conflict` por el nombre
+/// `ak-verify-<run>` (y el test de privilegios fallaba a veces con carga).
+#[tokio::test]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn a_verifier_cut_before_its_container_exists_leaves_nothing() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use ak_supervisor::DockerLauncher;
+    use ak_verifiers::{ExecStatus, SandboxExec};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let owner = format!("qa-e8s7-late-create-{nanos}");
+    let _cleanup = Cleanup(owner.clone());
+    let launcher = Arc::new(DockerLauncher::new(
+        docker(),
+        DockerSettings {
+            image: image(),
+            cpus: "1".into(),
+            memory: "256m".into(),
+            pids_limit: 128,
+            network: "none".into(),
+            proxy: None,
+        },
+        owner.clone(),
+    ));
+    for ms in [5u64, 10, 20, 30, 50, 80, 120, 200] {
+        let seq = u128::from(SEQ.fetch_add(1, Ordering::SeqCst));
+        let exec = SandboxExec::new(
+            launcher.clone(),
+            ak_domain::RunId::from_uuid(uuid::Uuid::from_u128((nanos << 8) | seq)),
+            "/workspace".into(),
+            Vec::new(),
+            SandboxEnv::new().with("PATH", "/usr/bin:/bin"),
+            SandboxEnv::new(),
+        );
+        let cut = exec.run("sleep 60", Duration::from_millis(ms), 1024).await;
+        assert_eq!(cut.status, ExecStatus::TimedOut, "{ms} ms");
+        assert!(docker().owned(&owner).unwrap().is_empty(), "{ms} ms");
+        let next = exec.run("true", Duration::from_secs(30), 1024).await;
+        assert_eq!(
+            next.status,
+            ExecStatus::Exited(Some(0)),
+            "{ms} ms: {next:?}"
+        );
+    }
+    assert!(docker().owned(&owner).unwrap().is_empty());
+}
