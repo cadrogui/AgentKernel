@@ -58,7 +58,8 @@ pub struct PreviousRun {
     pub profile: Option<String>,
     pub l0_hash: Option<String>,
     pub ended_at: DateTime<Utc>,
-    /// Tokens de contexto del último turno del loop principal (entrada + cache leído y escrito).
+    /// Tokens de contexto del último turno del loop principal (entrada + cache leído y escrito +
+    /// salida, que pasa a ser contexto del turno siguiente).
     pub context_tokens: Option<u64>,
     /// La sesión escribió cache con TTL de 1 h (si no, su cache vive 5 min).
     pub wrote_1h_cache: bool,

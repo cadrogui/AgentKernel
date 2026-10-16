@@ -25,7 +25,7 @@ Dos hechos de la CLI condicionan el diseño (`docs/reference/claude-code-headles
 | `l0_changed` | el L0 fijado cambió (el snapshot de la CLI vería el viejo) |
 | `workspace_missing` | el directorio de trabajo de la sesión ya no está |
 | `cache_cold` | pasó el TTL efectivo desde el fin de la anterior |
-| `context_too_large` | el último turno de la anterior superó `AK_RESUME_MAX_CONTEXT_TOKENS` (60000) o no se midió |
+| `context_too_large` | el último turno de la anterior (entrada + cache leído y escrito + salida) superó `AK_RESUME_MAX_CONTEXT_TOKENS` (60000) o no se midió |
 
 `warm_same_task` es el único motivo de `resume`. **TTL efectivo** = mínimo entre el del rol y el que escribió la sesión: 1 h solo si la anterior asentó escritura de cache `1h` en el ledger; si no, 5 min. Misma tarea = mismo issue; el L1 del issue no cambia (sale del evento de origen).
 
@@ -49,6 +49,9 @@ El schema es el struct (`#[serde(deny_unknown_fields)]`). `decisions` queda vac�
 
 ## Consecuencias
 - `--resume` con la CLI real no está verificado (nunca se ejecuta `claude -p`). El falso emula la persistencia (`success`, `max_turns`, `ask_human`) y falla como la CLI si la sesión no está. Verificar en la primera corrida real: que la CLI acepte `--system-prompt-file` junto con `--resume` y que el primer turno lea del cache.
+- Invariante 5: una sesión reanudada vuelve a mandar al modelo lo que el agente vio en la corrida anterior, incluida una credencial efímera de esa corrida (ya revocada), y el redactor de la corrida nueva solo conoce las credenciales nuevas. Se acepta porque la credencial vencida no sirve y el agente ya la había visto; si no se acepta, la política puede decidir `fresh` para roles con `credentials` (H19).
+- El handoff de una corrida reanudada solo ve sus turnos nuevos: tras `fresh → resume → resume → fresh`, el último wake recibe los archivos y lo hecho de la última corrida, no de toda la sesión (la lista de `TodoWrite` lo mitiga si el agente la mantiene). Sumar los `files_touched` de la dueña es un seguimiento chico.
+- `TodoWrite` puede no ser la herramienta de tareas de la CLI fijada (el binario también trae `TaskCreate`/`TaskUpdate`); sin ella, `done`/`pending` salen vacíos.
 - Los directorios de trabajo crecen con la sesión; no hay limpieza todavía (tampoco antes).
 - Un tope de reanudaciones encadenadas no hace falta: el tope de contexto lo acota.
 - Tests: `crates/domain/src/session.rs` (tabla de motivos), `crates/drivers` (extracción, merge, `fit`) y `crates/ak-worker/tests/session.rs` (criterios con reloj manual vía `Worker::set_clock`, guardas de la base y el resume fallido).

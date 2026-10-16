@@ -8,8 +8,8 @@
 --   Solo de una corrida del mismo issue y tenant.
 -- - `session_ref` (columna de 20261006120000, sin uso hasta hoy): id de sesión de la CLI. Va a
 --   `--resume` como argumento: formato acotado, nunca empieza con `-`.
--- - `context_tokens`: tokens de contexto del último turno del loop principal (tope de la
---   reanudación).
+-- - `context_tokens`: tokens de contexto del último turno del loop principal, salida incluida
+--   (tope de la reanudación).
 -- - `base_pins`: bases de los verificadores `diff` fijadas al crear el directorio (ADR-0042). Una
 --   corrida que reanuda usa las de la dueña del directorio, nunca las vuelve a resolver sobre un
 --   repo que ya tocó el agente.
