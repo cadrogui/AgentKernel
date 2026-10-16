@@ -1132,3 +1132,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: en un bump de RTK, probar dentro de la imagen (como `agent`) un comando filtrado + `rtk gain --format json` + `rtk hook claude` antes de correr `sandbox-verify`; todo lo que `rtk init` deje bajo `~/.cache` se borra en el mismo `RUN` y el directorio se recrea como `agent`.
 - Trigger: cambio de versión de RTK o de las variables `RTK_*` del Dockerfile.
 - Aplicaciones: 1 (D2, 2026-10-16)
+
+### L-451 · El clasificador R3 del sandbox bloqueaba en el host la limpieza que CLAUDE.md exige · 2026-10-16 · estado: ACTIVA
+- Síntoma: al armar la guarda del host (H0) sobre `classify_command`, los casos de rutina `docker compose -f infra/docker-compose.yml down -v` y `rm -rf <ruta absoluta>/target` salieron R3 (`data_destruction`): con la guarda activa, ningún agente podía cumplir la limpieza de L-252.
+- Causa raíz: el clasificador fue pensado para el sandbox, donde R3 pide aprobación humana y no frena el trabajo; en el host no hay aprobación, así que R3 = bloqueo. Reusarlo tal cual mezcla dos contextos.
+- Regla: toda guarda que reuse el clasificador en otro contexto se prueba primero contra los comandos que las propias reglas del proyecto exigen (limpieza, worktrees, migraciones) como casos `allow`; las excepciones van en el módulo de esa guarda, acotadas (proyecto de compose explícito y distinto de `agentkernel`; solo directorios `target` sin `..`), nunca en `risk.toml`.
+- Trigger: reusar `Classifier`/`classify_simple` fuera del PEP del sandbox.
+- Aplicaciones: 1 (H0)
