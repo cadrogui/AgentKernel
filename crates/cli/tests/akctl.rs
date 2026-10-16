@@ -839,7 +839,23 @@ async fn credentials_sync_needs_the_admin_role(pool: PgPool) {
     )
     .await
     .expect(EXIT_USAGE);
-    assert_eq!(catalog(pool).await, before);
+    assert_eq!(catalog(pool.clone()).await, before);
+
+    // D12-4 (ADR-0048): un archivo vacío no vacía el catálogo sin `--allow-empty`.
+    let empty = dir.path().join("empty.toml");
+    std::fs::write(&empty, "# sin credenciales\n").unwrap();
+    let empty: &'static str = Box::leak(empty.to_str().unwrap().to_owned().into_boxed_str());
+    let out = akctl(&admin_env(&env.admin_url), &sync(empty)).await;
+    out.expect(EXIT_USAGE);
+    assert!(out.stderr.contains("--allow-empty"), "{}", out.stderr);
+    assert_eq!(catalog(pool.clone()).await, before);
+    let mut allow = sync(empty);
+    allow.push("--allow-empty");
+    allow.push("--json");
+    let report = akctl(&admin_env(&env.admin_url), &allow).await;
+    let report = report.expect(EXIT_OK).json();
+    assert_eq!(report["removed"].as_array().unwrap().len(), 3);
+    assert!(catalog(pool).await.is_empty());
 }
 
 /// E12-S4 (ADR-0032): `hooks add|disable` con el rol administrativo y `hooks dlq` por la API.

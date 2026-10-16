@@ -415,6 +415,7 @@ version = "0.0.0"
 name = "ak-worker"
 version = "0.0.0"
 dependencies = [
+ "ak-broker",
  "ak-context",
  "ak-domain",
  "ak-drivers",

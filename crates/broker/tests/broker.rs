@@ -650,3 +650,180 @@ async fn catalog_is_human_only_and_decides_risk_and_scope(pool: PgPool) {
     assert_eq!(set[3]["risk"], 3);
     assert_eq!(env.events("credential.catalog_removed").await.len(), 1);
 }
+
+/// D12-1 (E3-S2, ADR-0048): endurecer o quitar una entrada revoca en la misma transacción lo
+/// vigente con ese nombre; un alta igual a la existente no revoca nada.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn catalog_change_or_removal_revokes_active_credentials(pool: PgPool) {
+    let env = setup(pool).await;
+    let broker = env.broker("dev", Arc::new(Fake::default()));
+    let catalog = Catalog::load_dir(&policies_dir()).unwrap();
+    let mut entry = catalog.get("github-dev").unwrap().to_entry();
+    let (run_a, run_b) = (env.run("dev", 0).await, env.run("sre", 0).await);
+    let a = broker
+        .issue(&request(run_a, "github-dev", 3600))
+        .await
+        .unwrap();
+    let aws = broker
+        .issue(&request(run_b, "aws-readonly", 3600))
+        .await
+        .unwrap();
+    let active = |id: Uuid| {
+        let owner = env.owner.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT revoke_reason FROM credentials_issued WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&owner)
+            .await
+            .unwrap()
+        }
+    };
+    let mut admin = env.admin.acquire().await.unwrap();
+
+    // Igual: sin cambio ni revocación.
+    assert!(
+        !credentials::catalog_set(&mut admin, &entry, "ana")
+            .await
+            .unwrap()
+    );
+    assert_eq!(active(a.id()).await, None);
+
+    // Endurecida (scope más chico): revoca la vigente de ese nombre, no las otras.
+    entry.scope = serde_json::json!({ "repositories": [] });
+    assert!(
+        credentials::catalog_set(&mut admin, &entry, "ana")
+            .await
+            .unwrap()
+    );
+    assert_eq!(active(a.id()).await.as_deref(), Some("catalog_changed"));
+    assert_eq!(active(aws.id()).await, None);
+    let set = env.events("credential.catalog_set").await;
+    assert_eq!(set.last().unwrap()["revoked"], 1);
+
+    // Baja: revoca lo vigente de ese nombre.
+    assert!(
+        credentials::catalog_remove(&mut admin, "aws-readonly", "ana")
+            .await
+            .unwrap()
+    );
+    assert_eq!(active(aws.id()).await.as_deref(), Some("catalog_changed"));
+    let removed = env.events("credential.catalog_removed").await;
+    assert_eq!(removed.last().unwrap()["revoked"], 1);
+}
+
+/// D12-2: tope de emisiones por corrida (incluidas las revocadas), en la base y con su código.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn issues_per_run_are_capped(pool: PgPool) {
+    let env = setup(pool).await;
+    let broker = env.broker("dev", Arc::new(Fake::default()));
+    let run = env.run("dev", 0).await;
+    for _ in 0..ak_broker::MAX_ISSUES_PER_RUN {
+        let cred = broker
+            .issue(&request(run, "github-dev", 3600))
+            .await
+            .unwrap();
+        let mut conn = env.app.acquire().await.unwrap();
+        credentials::revoke(&mut conn, cred.id(), credentials::RevokeReason::Manual)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        denied(broker.issue(&request(run, "github-dev", 3600)).await),
+        "run_cap_exceeded"
+    );
+    let total: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM credentials_issued WHERE run_id = $1")
+            .bind(run.as_uuid())
+            .fetch_one(&env.owner)
+            .await
+            .unwrap();
+    assert_eq!(total, ak_broker::MAX_ISSUES_PER_RUN);
+    // El tope de la base es el mismo número que el de Rust (L-340: test estructural).
+    let def: String = sqlx::query_scalar(
+        "SELECT pg_get_functiondef('issue_credential(uuid, text, text, text[], integer, uuid)'::regprocedure)",
+    )
+    .fetch_one(&env.owner)
+    .await
+    .unwrap();
+    assert!(
+        def.contains(&format!(
+            "c_max_issues CONSTANT bigint := {}",
+            ak_broker::MAX_ISSUES_PER_RUN
+        )),
+        "{def}"
+    );
+    assert!(
+        def.contains("FOR UPDATE"),
+        "el conteo bloquea la corrida: {def}"
+    );
+}
+
+/// D12-3: la lista negra de `env_var` es la misma en Rust y en la base, y la base la aplica
+/// aunque el que escribe sea el rol administrativo.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn env_var_blacklist_matches_the_database(pool: PgPool) {
+    let env = setup(pool).await;
+    let mut names: Vec<String> = ak_broker::ENV_VAR_DENIED_NAMES
+        .iter()
+        .map(|n| (*n).to_owned())
+        .collect();
+    for prefix in ak_broker::ENV_VAR_DENIED_PREFIXES {
+        names.push(prefix.to_owned());
+        names.push(format!("{prefix}X"));
+    }
+    for name in [
+        "PATH",
+        "HOME",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "AK_CRED_GITHUB_DEV",
+        "AK_ENV",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "NO_PROXY",
+        "ALL_PROXY",
+        "BASH_ENV",
+        "GIT_SSH_COMMAND",
+        "NODE_OPTIONS",
+        "PYTHONSTARTUP",
+        "PERL5OPT",
+        "RTK_DB_PATH",
+        "XDG_CONFIG_HOME",
+        "gh_token",
+        "",
+    ] {
+        names.push(name.to_owned());
+    }
+    let allowed = [
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "AWS_SESSION_TOKEN",
+        "VAULT_TOKEN",
+        "KUBECONFIG_TOKEN",
+    ];
+    for name in names.iter().map(String::as_str).chain(allowed) {
+        let db: bool = sqlx::query_scalar("SELECT credential_env_var_allowed($1)")
+            .bind(name)
+            .fetch_one(&env.owner)
+            .await
+            .unwrap();
+        assert_eq!(db, ak_broker::env_var_allowed(name), "{name:?}");
+        assert_eq!(db, allowed.contains(&name), "{name:?}");
+    }
+
+    let catalog = Catalog::load_dir(&policies_dir()).unwrap();
+    let mut entry = catalog.get("github-dev").unwrap().to_entry();
+    entry.env_var = "CLAUDE_CODE_OAUTH_TOKEN".to_owned();
+    let mut admin = env.admin.acquire().await.unwrap();
+    let err = credentials::catalog_set(&mut admin, &entry, "ana")
+        .await
+        .unwrap_err();
+    let ak_store::StoreError::Db(err) = err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(sqlstate(&err).as_deref(), Some("23514"));
+}

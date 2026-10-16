@@ -1125,3 +1125,31 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: todo archivo que el worker lea de un montaje escribible por el agente pasa por `symlink_metadata` + `is_file()` antes del `open` (o `O_NOFOLLOW|O_NONBLOCK` si el contenedor puede seguir vivo), con lectura acotada, y lleva un test con symlink y FIFO (`ak_worker::pep_log_tests`).
 - Trigger: un `Mount { read_only: false }` nuevo, o código del host que abre algo bajo el spool o el workspace después de la corrida.
 - Aplicaciones: 1 (QA de E6-S5)
+
+### L-430 · Registré `policy_versions` con un `git_sha` que la tabla no acepta · 2026-10-17 · estado: ACTIVA
+- Síntoma: en E3-S2 el worker registraba la versión de políticas con `git_sha = "worker"` y los tres tests de credenciales fallaron con `policy_versions_git_sha_check` (23514).
+- Causa raíz: copié la llamada de `ak-server` sin mirar el CHECK de la tabla (`^([0-9a-f]{40}|[0-9a-f]{64}|unknown)$`). Un valor "descriptivo" en una columna con formato fijo.
+- Regla: antes de insertar en una tabla append-only con guardas, leer su `CREATE TABLE` (CHECKs y triggers) en `migrations/`; para `policy_versions`, el SHA real del repo de políticas o `unknown`, nunca otra etiqueta.
+- Trigger: código nuevo que escribe en una tabla que hasta ahora escribía otro binario (`policy_versions`, `ledger_entries`, `events`).
+- Aplicaciones: 1
+
+### L-431 · Un secreto que se agrega al entorno del proceso tiene que agregarse a todos los redactores · 2026-10-17 · estado: ACTIVA
+- Síntoma: al diseñar E3-S2, el lugar obvio para las credenciales era `RunRequest::env`, pero el proveedor de suscripción filtra ese entorno por lista blanca, y el worker redactaba la traza y el pánico con `config.agent_env`, que no las tiene: el secreto se habría filtrado en el segundo pase de la traza o se habría perdido antes de llegar al proceso.
+- Causa raíz: había cuatro redactores distintos (arnés, medición, decorador de redacción y worker) construidos cada uno desde una fuente diferente, sin un punto único.
+- Regla: todo texto de la corrida que se guarda se redacta con `RunRequest::redactor()` (en el driver) o con el redactor por corrida que arma `run_job` (en el worker); un secreto nuevo entra por `RunRequest::credentials`, nunca por `agent_env` (lo ven los verificadores). Un test busca el valor en todo `AK_WORKSPACES_DIR`, el object store y `events`.
+- Trigger: una variable nueva con secreto que llega al proceso del agente, o un sitio nuevo que persiste texto de la corrida.
+- Aplicaciones: 1
+
+### L-470 · El redactor tenía un piso de 8 bytes y nadie lo exigía al secreto que entrega · 2026-10-17 · estado: ACTIVA
+- Síntoma: en QA de E3-S2, una credencial estática de 7 bytes (`abc1234`) llegaba al agente y quedaba literal en `stream.jsonl` y en la traza: `SandboxEnv::redact` ignora valores de menos de 8 bytes. Lo mismo con un secreto con `"` o `\`: en el stream JSON aparece escapado y el `replace` literal no lo ve.
+- Causa raíz: el piso de 8 bytes se pensó para el entorno del agente (valores no secretos como `dev` no deben tapar palabras), y se reutilizó el mismo redactor para secretos sin preguntar si podía taparlos. Los tests usaban un secreto largo y sin caracteres especiales.
+- Regla: antes de entregar un secreto a un proceso cuya salida se guarda, comprobar `ak_drivers::redactable` (≥ `MIN_REDACTED_LEN` y nada que JSON escape); si no pasa, no se entrega (`credential_denied`). Los tests de redacción incluyen un secreto corto y uno con caracteres que JSON escapa.
+- Trigger: un secreto nuevo que entra en `SandboxEnv` o en cualquier redactor por valor; un cambio del piso de `redact`.
+- Aplicaciones: 1 (QA de E3-S2)
+
+### L-471 · Redacté lo que imprime el agente, pero no lo que el agente escribe y otro componente guarda · 2026-10-17 · estado: ACTIVA
+- Síntoma: en QA de E3-S2, una credencial tipeada en un comando quedaba en claro en `events` (`policy.decided`, desde el log del PEP) y en `spool/pep/decisions.jsonl`; una credencial dejada en un archivo del workspace quedaba en `verifications` y en L2 del wake siguiente vía la evidencia del verificador. Ambos se redactaban con `agent_env`, sin las credenciales.
+- Causa raíz: L-431 unificó los redactores del camino stdout/stream del agente, pero el PEP y los verificadores son productores laterales: leen lo que el agente hizo (comandos, archivos) y no pasaban por `RunRequest::redactor()`. El modelo ve el secreto en claro, así que cualquier artefacto que él genere puede contenerlo.
+- Regla: todo texto derivado de la corrida que el worker persiste (events, verifications, spool, L2) se redacta con el `redactor` de `run_job`; los helpers que lo arman (`record_pep_decisions`, `verifier_exec`, `pin_bases`) lo reciben por parámetro. Un test con la credencial tipeada/dejada por el "agente" por cada sumidero.
+- Trigger: un componente nuevo que lee algo producido por el agente (log, archivo, comando) y lo guarda, o un `SandboxExec`/redactor armado desde `config.agent_env`.
+- Aplicaciones: 1 (QA de E3-S2)

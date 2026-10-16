@@ -18,6 +18,87 @@ pub const CATALOG_FILE: &str = "credentials.toml";
 /// TTL máximo que acepta la tabla (`credentials_issued_ttl`).
 pub const MAX_TTL_SECS: u32 = 3600;
 
+/// Nombres que una credencial nunca puede ocupar en el sandbox (D12-3, ADR-0048): cambian
+/// cómo arranca un proceso, a dónde sale el tráfico o la identidad de la CLI. La misma lista
+/// vive en la base (`credential_env_var_allowed`, 20261017110100); el test
+/// `env_var_blacklist_matches_the_database` comprueba que coinciden.
+pub const ENV_VAR_DENIED_NAMES: [&str; 33] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "PWD",
+    "OLDPWD",
+    "HOSTNAME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "TZ",
+    "LANG",
+    "LANGUAGE",
+    "TERM",
+    "NO_COLOR",
+    "IFS",
+    "ENV",
+    "PS4",
+    "PROMPT_COMMAND",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "CDPATH",
+    "GLOBIGNORE",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "SSH_AUTH_SOCK",
+    "SSH_ASKPASS",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+];
+
+/// Prefijos prohibidos: la plataforma (`AK_`), el cargador dinámico (`LD_`, `DYLD_`), la CLI y
+/// su proveedor (`CLAUDE_`, `ANTHROPIC_`), RTK, XDG, locale, bash, docker, git y los
+/// intérpretes que cargan código desde el entorno.
+pub const ENV_VAR_DENIED_PREFIXES: [&str; 18] = [
+    "AK_",
+    "LD_",
+    "DYLD_",
+    "CLAUDE_",
+    "ANTHROPIC_",
+    "RTK_",
+    "XDG_",
+    "LC_",
+    "BASH_",
+    "DOCKER_",
+    "GIT_",
+    "NODE_",
+    "NPM_CONFIG_",
+    "PYTHON",
+    "PERL",
+    "RUBY",
+    "JAVA_",
+    "OTEL_",
+];
+
+/// Toda variable que contenga `PROXY` (egress del sandbox, ADR-0019).
+pub const ENV_VAR_DENIED_SUBSTRINGS: [&str; 1] = ["PROXY"];
+
+/// `true` si `name` puede ser el `env_var` de una credencial: forma `[A-Z][A-Z0-9_]{0,127}` y
+/// fuera de la lista negra.
+pub fn env_var_allowed(name: &str) -> bool {
+    let shape = name.len() <= 128
+        && name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    shape
+        && !ENV_VAR_DENIED_NAMES.contains(&name)
+        && !ENV_VAR_DENIED_PREFIXES.iter().any(|p| name.starts_with(p))
+        && !ENV_VAR_DENIED_SUBSTRINGS.iter().any(|s| name.contains(s))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CredentialSpec {
     pub name: String,
@@ -73,13 +154,11 @@ impl CredentialSpec {
             .ok()
             .filter(|t| (60..=MAX_TTL_SECS).contains(t))
             .ok_or_else(|| invalid(format!("{}: ttl_secs fuera de 60..=3600", e.name)))?;
-        let env_ok = e.env_var.len() <= 128
-            && e.env_var.starts_with(|c: char| c.is_ascii_uppercase())
-            && e.env_var
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-        if !env_ok {
-            return Err(invalid(format!("{}: env_var inválida", e.name)));
+        if !env_var_allowed(&e.env_var) {
+            return Err(invalid(format!(
+                "{}: env_var {:?} inválida o reservada (ADR-0048)",
+                e.name, e.env_var
+            )));
         }
         if !e.scope.is_object() {
             return Err(invalid(format!("{}: scope debe ser una tabla", e.name)));
@@ -215,6 +294,14 @@ scope = { repositories = ["acme/api"] }
             ("name = \"github-dev\"", "name = \"GitHub\""),
             ("reason = \"reversible\"", "reason = \"porque si\""),
             ("env_var = \"GH_TOKEN\"", "env_var = \"gh-token\""),
+            ("env_var = \"GH_TOKEN\"", "env_var = \"PATH\""),
+            (
+                "env_var = \"GH_TOKEN\"",
+                "env_var = \"CLAUDE_CODE_OAUTH_TOKEN\"",
+            ),
+            ("env_var = \"GH_TOKEN\"", "env_var = \"AK_CRED_GITHUB_DEV\""),
+            ("env_var = \"GH_TOKEN\"", "env_var = \"LD_PRELOAD\""),
+            ("env_var = \"GH_TOKEN\"", "env_var = \"HTTPS_PROXY\""),
             ("scope = { repositories = [\"acme/api\"] }", "scope = 3"),
             ("ttl_secs = 1800", "ttl_secs = 1800\nsecret = \"x\""),
         ] {

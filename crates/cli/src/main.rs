@@ -171,9 +171,13 @@ async fn admin(command: Command, json: bool) -> Result<(), CliError> {
         Command::DisableHook { name, by } => disable_hook(&pool, &name, &by)
             .await
             .map(|()| println!("hook {name} deshabilitado")),
-        Command::SyncCredentials { file, by } => match ak_cli::load_credential_catalog(&file) {
+        Command::SyncCredentials {
+            file,
+            by,
+            allow_empty,
+        } => match ak_cli::load_credential_catalog(&file) {
             Err(err) => Err(err),
-            Ok(catalog) => sync_credentials(&pool, &catalog, &by)
+            Ok(catalog) => sync_credentials(&pool, &catalog, &by, allow_empty)
                 .await
                 .and_then(|report| {
                     if json {
