@@ -283,7 +283,7 @@ Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fas
 | `ledger_entries` | id, tenant_id, run_id (FK a `runs`), role, profile, provider, model, input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens, weighted_tokens, cost_micros, price_version, rtk_bytes_saved (E3-S3, ADR-0029: solo en el primer asiento de la corrida; bytes ≈ tokens de RTK × 4), recorded_at. La aplicación solo tiene SELECT e INSERT |
 | `budgets` | tenant_id, scope_kind (tenant/objective/role/procedure), scope_id, period (day/month UTC), limit_weighted, limit_cost_micros, soft_pct (80), hard_pct (100), updated_by. Consumo y nivel por SQL desde el ledger (`budget_spent`, `budget_level`). La aplicación solo lee; escribe `set_budget` (rol `agentkernel_operator`, con humano) |
 | `role_pauses` | tenant_id, role, reason (token_spike/consecutive_failures/subscription_quota), paused_at, resets_at (solo cuota), run_id, details, cleared_at, cleared_by. La aplicación solo inserta; levanta `reset_role_breaker` (humano) o vence `resets_at` |
-| `approvals` | id, run_id, action_class, artifact_hash, summary jsonb, state, requested_at, decided_by, decided_at, expires_at, channel_ref |
+| `approvals` | id, tenant_id, issue_id, run_id (único), role, env, tool, input jsonb (≤ 16 KiB), subject, risk_reason, artifact_hash, confirm_text, summary jsonb, state, requested_at, expires_at, decided_at, decided_by, decided_key_id, decision (`approve`/`reject`/`changes_requested`), comment, use_by, superseded_by. Una viva (`requested`/`approved`) por issue. La app solo lee; pide con `request_approval` (corrida terminada `awaiting_approval` con handoff), decide con `decide_approval_with_key` (secreto de la key, humano = owner; sin `approve` audita `approval.decision_denied`) y vence con `expire_approvals` (reloj de la base). Guarda para el dueño también: aristas de §6, pedido inmutable, sin DELETE. Salir de `waiting_approval` es solo de estas funciones (E6-S3, ADR-0047) |
 | `api_keys` | id, tenant_id, prefix (16 hex, público, único), secret_sha256 (nunca el secreto), owner (humano dueño), label, scopes (`read`/`operate`/`approve`), created_at, revoked_at, revoked_by. La aplicación solo tiene SELECT; crear y revocar van por `create_api_key`/`revoke_api_key` (SECURITY DEFINER, eventos `api_key.created`/`api_key.revoked`), ejecutables solo por el rol administrativo `agentkernel_admin`, que no tiene ningún otro privilegio (ADR-0024); un trigger exige nacer vigente y que lo único que cambie sea la revocación, sin vuelta atrás (ADR-0021) |
 | `credentials_issued` | id, tenant_id, run_id, approval_id, name, kind, provider, scope jsonb, risk, policy_digest, policies, issued_at, expires_at, revoked_at, revoke_reason. Nunca el secreto. La aplicación solo lee; emite con `issue_credential` (tipo, scope, riesgo y TTL de `credential_catalog`, nunca del llamador; corrida activa, política cargada, vence antes que la corrida y ≤ 60 min, R3 solo con `credential_approval_is_valid`) y revoca con `revoke_credential`/`revoke_run_credentials`; un trigger revoca al terminar la corrida. Eventos `credential.issued|revoked` y `broker.denied`, reservados a la base (E6-S4, ADR-0043) |
 | `credential_catalog` | name, kind, provider, risk, reason, ttl_secs, env_var, scope, updated_by, updated_at. La escribe solo `agentkernel_admin` (`set_credential_spec`/`remove_credential_spec`, vía `akctl credentials sync` desde `policies/credentials.toml`); la app solo lee. Eventos `credential.catalog_set|catalog_removed` (E6-S4, ADR-0043, QA D1) |
@@ -417,7 +417,10 @@ POST /v1/issues                             POST /v1/issues/{id}/reopen  (operat
 GET  /v1/runs[?issue_id]  /v1/runs/{id}  /v1/ledger[?run_id]  /v1/events[?kind]  /v1/events/{id}
 GET  /v1/stats[?period=day|month|all]       (read; akctl status y stats)
 GET  /v1/roles  /v1/roles/{name}            (AK_ROLES_DIR; vacío sin la variable)
-POST /v1/approvals/{id}/approve|reject      (approve; 501 hasta E6-S3)
+GET  /v1/approvals[?state]  /v1/approvals/{id}                                  (read)
+POST /v1/approvals/{id}/approve|reject      (approve, verificado en la base con el secreto de la
+                                            key; sin él → 403 auditado; hash distinto, vencida o
+                                            decidida → 409; confirmación tipeada distinta → 422)
 GET  /v1/objectives[?status]  /v1/objectives/{id}  /v1/key_results/{id}          (read)
 POST /v1/objectives  /v1/objectives/{id}/key_results  /v1/objectives/{id}/close (operate;
                                             conexión de operador; 503 sin ella; ADR-0026)
@@ -428,7 +431,7 @@ página:    { items, next_cursor|null }; limit 1..200 (50); keyset (momento, id)
 
 Auth: `Bearer` sin distinguir mayúsculas; dos headers `Authorization` → 401; `/v1/` con barra final pasa por la auth. Las keys las crea y revoca solo el rol administrativo `agentkernel_admin` (`akctl key`, ADR-0024); `akctl` opera todo lo demás por esta API con una key.
 
-Fuera de v1 hasta sus historias: `objectives`, `key_results` (E8-S3), `policies` (E6-S1), lectura de `approvals` (E6-S3) y pause/resume de rol (la pausa ya se persiste en `role_pauses`, ADR-0022; su API llega con E9-S2).
+Fuera de v1 hasta sus historias: `policies` (E6-S1) y pause/resume de rol (la pausa ya se persiste en `role_pauses`, ADR-0022; su API llega con E9-S2).
 ### 8.8 Bus interno y router (E1-S5, E2-S1, E2-S2; ADR-0020)
 
 ```text
@@ -451,7 +454,7 @@ reconciliador (ak-server): muestra de consumos del router → Router::route en s
 ```
 
 Tabla de reglas: TOML compilado al arrancar (una regla inválida impide arrancar), en `AK_ROUTING_FILE`. La de referencia es `crates/rules/fixtures/routing.toml`; la de producción irá en `policies/routing.toml` por PR humano (invariante 7). Corre en `ak-server serve` (LISTEN) y, provisional, en cada vuelta del worker. `akctl issue create` y `POST /v1/issues` crean el issue directamente (`issues::request`); el router reconoce el `issue.requested` que ya creó su issue (`created_from_event`) y no lo duplica.
-Fuera de v1 hasta sus historias: `policies` (E6-S1), lectura de `approvals` (E6-S3) y pause/resume de rol (la pausa ya se persiste en `role_pauses`, ADR-0022; su API llega con E9-S2).
+Fuera de v1 hasta sus historias: `policies` (E6-S1) y pause/resume de rol (la pausa ya se persiste en `role_pauses`, ADR-0022; su API llega con E9-S2).
 ### 8.9 Objetivos y key results (E8-S3, ADR-0026)
 definir:   humano (operador) → create_objective / add_key_result / close_objective
 medir:     ObjectiveTracker (ak-scheduler) tras cada corrida de un issue vinculado y cada hora
@@ -470,8 +473,14 @@ proceso:   ak-slack, cliente de /v1 con key read+operate; sin base, sin LLM, sin
 entrada:   apps.connections.open (xapp-) → wss → frame con envelope_id → ack inmediato
            → dedupe (envelope_id, event_id) → mpsc → interacciones
            disconnect / cierre tras hello → reconexión inmediata; error → backoff 1 s·2ⁿ (tope 60 s)
-identidad: (team_id, user_id) → humano en policies/approvers.toml; fuera de la lista → efímero
-           "no autorizado" y nada cambia. Decidir aprobaciones: E7-S2/E6-S3 (diseño en el ADR)
+identidad: (team_id, user_id) → humano en policies/approvers.toml + key_env con su key `approve`
+           PERSONAL; el adaptador decide con esa key (la base prueba el secreto, humano = owner).
+           Fuera de la lista o sin key → efímero "no autorizado"; el intento va con la key del
+           adaptador y la base lo audita (approval.decision_denied). E7-S2, ADR-0047
+tarjeta:   approval.requested → Block Kit determinista (acción, entorno, motivo, recurso, plan,
+           rollback, vencimiento) + Aprobar | Rechazar | Pedir cambios (value = approval_id; el
+           hash se lee de la API). Destrucción → modal con el recurso a tipear (la base compara).
+           Decidida → chat.update al estado final; approval.* final edita la tarjeta conocida
 salida:    GET /v1/events?cursor=<seq> cada AK_SLACK_POLL_MS (hasta el bus, E1-S5)
            issue con hilo → al hilo │ incident.*|approval.*|breaker.* → al canal (abre hilo)
            resto → digest, un mensaje por ventana AK_SLACK_DIGEST_SECS
@@ -600,14 +609,14 @@ Implementación (E6-S1, `ak-policy`, puro): `Classifier::classify_command` parte
 - PEP en Claude Code CLI: hook PreToolUse que llama a `akctl policy check` (local, determinista) y bloquea con mensaje.
 - Las políticas se versionan en `policies/*.cedar` con fixtures de autorización en CI.
 
-Implementación (E6-S2, ADR-0038, `ak_policy::PolicyEngine`): `principal = AgentKernel::Role`, `action = Action::"execute"`, `resource = Resource::"<env>/<tool>"` (atributos `tool`, `env: Env`), `context = {risk 0..3, reason, tenant, approval_id?}`; schema en `policies/agentkernel.cedarschema`, validación estricta al cargar (inválida → `ak-server` no arranca). Veredictos `allow` (con obligaciones `@verifiers`), `deny` (motivo `@reason`, `no_permit` o `policy_error`: un error de evaluación nunca es allow) y `approval_required` (forbid con `@reason("approval_required")`). Fixtures en `policies/tests/*.toml`. `policy_versions` (git_sha, digest, policies, loaded_at; append-only) se escribe al arrancar; `policy.decided` va al log por `ak_store::policies::record_decision`. `akctl policy check` sale 0/4/8 (allow/deny/approval_required).
+Implementación (E6-S2, ADR-0038, `ak_policy::PolicyEngine`): `principal = AgentKernel::Role`, `action = Action::"execute"`, `resource = Resource::"<env>/<tool>"` (atributos `tool`, `env: Env`), `context = {risk 0..3, reason, tenant, approval_id?}`; schema en `policies/agentkernel.cedarschema`, validación estricta al cargar (inválida → `ak-server` no arranca). Veredictos `allow` (con obligaciones `@verifiers`), `deny` (motivo `@reason`, `no_permit` o `policy_error`: un error de evaluación nunca es allow) y `approval_required` (forbid con `@reason("approval_required")`). Fixtures en `policies/tests/*.toml`. `policy_versions` (git_sha, digest, policies, loaded_at; append-only) se escribe al arrancar; `policy.decided` va al log por `ak_store::policies::record_decision`. `akctl policy check` sale 0/4/8 (allow/deny/approval_required). El PEP del sandbox solo pasa `approval_id` cuando el hash de la llamada es el de una aprobación vigente del issue, que el worker escribe en `/ak/pep.json` (E6-S3, ADR-0047).
 
 ### 10.3 Broker de credenciales
 
 - GitHub App: tokens de instalación (1 h) con permisos por repo.
 - AWS: `AssumeRole` con session policy por corrida, 15–60 min.
 - Kubernetes: `TokenRequest` sobre una ServiceAccount por rol con RBAC mínimo.
-- Credenciales R3 solo se emiten con `approval_id` aprobado y vigente.
+- Credenciales R3 solo se emiten con `approval_id` aprobado y vigente (`credential_approval_is_valid`: aprobada, mismo tenant e issue que la corrida que pide, corrida posterior a la decisión, dentro de `use_by`; ADR-0047).
 - Se inyectan como archivos o variables en el sandbox; la salida se redacta.
 
 ### 10.4 Sandbox

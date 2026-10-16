@@ -1125,3 +1125,25 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: todo archivo que el worker lea de un montaje escribible por el agente pasa por `symlink_metadata` + `is_file()` antes del `open` (o `O_NOFOLLOW|O_NONBLOCK` si el contenedor puede seguir vivo), con lectura acotada, y lleva un test con symlink y FIFO (`ak_worker::pep_log_tests`).
 - Trigger: un `Mount { read_only: false }` nuevo, o código del host que abre algo bajo el spool o el workspace después de la corrida.
 - Aplicaciones: 1 (QA de E6-S5)
+
+### L-420 · Reservar un kind rompió los tests que lo emitían desde la app · 2026-10-16 · estado: ACTIVA
+- Síntoma: al reservar `approval.*` en `append_event` (E6-S3), dos tests de Slack que hacían `append_with(... "approval.requested" ...)` como la aplicación fallaron con 42501.
+- Causa raíz: los tests de canales fabricaban eventos de la plataforma con el camino de la app; mientras el kind era libre funcionaba, y nadie los asociaba a la reserva.
+- Regla: al reservar un prefijo, `grep -rn '"<prefijo>\.' crates/*/tests` y pasar cada emisión a un helper del dueño (`emit_reserved`, sobre `append_event_core`), además de sumar el caso a `app_cannot_append_reserved_kinds_or_dedupe_keys` (L-390).
+- Trigger: una migración que agrega un `LIKE '<prefijo>.%'` a `append_event`.
+- Aplicaciones: 1
+
+### L-421 · Mover el chequeo de scope a la base invirtió el orden 403/404 · 2026-10-16 · estado: ACTIVA
+- Síntoma: para auditar en la base los intentos sin `approve`, `approve`/`reject` pasaron a aceptar cualquier key y a dejar el scope a `decide_approval_with_key`. Una key `read` sobre una aprobación inexistente recibía 404, no 403 (L-005: primero el scope, después la existencia).
+- Causa raíz: la existencia se miraba antes de llamar a la base, y la base era la única que miraba el scope.
+- Regla: si la autoridad de un permiso pasa a la base, la API conserva el orden: sin el scope y sin recurso → 403 sin tocar nada; sin el scope y con recurso → la base decide y audita (403). Test de contrato con los dos casos.
+- Trigger: un handler que deja de usar el extractor de scope (`CanApprove`, `CanOperate`) para delegar en una función de la base.
+- Aplicaciones: 1
+
+### L-422 · Lo que escribe el agente y dispara una decisión humana tiene que poder revalidarse en el host · 2026-10-16 · estado: ACTIVA
+- Síntoma: el log del PEP (E6-S5) guardaba el comando normalizado y el hash, pero no la entrada de la herramienta. El agente puede escribir ese log (ADR-0045), así que un pedido de aprobación armado solo con él podía mostrarle al humano un comando inocente con el hash de otro.
+- Causa raíz: el registro se diseñó como auditoría ("el bloqueo ya ocurrió"), y E6-S3 lo convirtió en la entrada de una acción humana.
+- Regla: todo dato que el agente puede escribir y que termina en una tarjeta o pedido humano lleva lo necesario para recalcularlo en el host (acá la entrada, ≤ 16 KiB), y el host recalcula el hash y repite la decisión con el mismo PDP; lo que no coincide se descarta y se registra el motivo. Test con línea sin entrada, con la entrada cambiada y con una acción que no pide aprobación.
+- Trigger: convertir un registro del sandbox (`/ak-pep`, spool) en el origen de un evento, una tarjeta o una credencial.
+- Aplicaciones: 1
+

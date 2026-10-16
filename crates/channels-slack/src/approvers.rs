@@ -296,6 +296,16 @@ human = "b"
         assert!(!format!("{approvers:?}").contains("secreto"));
     }
 
+    /// El borrador del repo (`policies/approvers.toml.example`) tiene el formato vigente.
+    #[test]
+    fn the_example_file_parses() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policies/approvers.toml.example");
+        let approvers = Approvers::load(&path).unwrap().unwrap();
+        let approver = approvers.approver_for("T0123ABCD", "U0456EFGH").unwrap();
+        assert_eq!(approver.key_env.as_deref(), Some("AK_APPROVER_KEY_MIKEL"));
+    }
+
     #[test]
     fn a_missing_file_is_none() {
         let dir = std::env::temp_dir().join("ak-slack-no-existe/approvers.toml");
