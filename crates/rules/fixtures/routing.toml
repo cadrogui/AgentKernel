@@ -312,6 +312,27 @@ action = "ignore"
 reason = "pausa por cuota; la notificación es del canal (E7)"
 
 [[rule]]
+name = "role-resumed"
+kind = "role.resumed"
+source = "internal"
+action = "ignore"
+reason = "reanudación tras el hold de cuota; la notificación es del canal (E7)"
+
+[[rule]]
+name = "quota-warning"
+kind = "quota.warning"
+source = "internal"
+action = "ignore"
+reason = "aviso de cuota de la suscripción (ADR-0033); va al digest del canal (E7)"
+
+[[rule]]
+name = "quota-escalated"
+kind = "quota.escalated"
+source = "internal"
+action = "ignore"
+reason = "rechazos de cuota sin reinicio repetidos; aviso en tiempo real del canal (E7)"
+
+[[rule]]
 name = "model-retirement"
 kind = "model.*"
 source = "internal"

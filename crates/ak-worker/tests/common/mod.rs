@@ -82,6 +82,7 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         roles_dir: roles.path().to_path_buf(),
         workspaces_dir: workspaces.path().to_path_buf(),
         prices_file: drivers_fixtures().join("prices.toml"),
+        quota_gate: ak_domain::QuotaGate::default(),
         routing_file: Some(routing_file()),
         price_version: "fixture-prices".into(),
         max_runs_per_day: 50,
