@@ -1,8 +1,5 @@
-# ============================================================================
-# BORRADOR · PENDIENTE DE REVISIÓN HUMANA (invariante 7)
-# Esta tabla entra en vigor solo después de un PR revisado por un humano
-# (CODEOWNERS). Hasta entonces no se usa para presupuestos reales.
-# ============================================================================
+# Aprobada por el usuario el 2026-10-16 (D3 de docs/status/revision-humana.md). Todo cambio
+# entra por PR revisado por humano (invariante 7, CODEOWNERS).
 #
 # Tabla de precios versionada (E5-S1, ADR-0010). La versión de la tabla es el
 # git_sha con el que se carga; cada asiento del ledger congela esa versión.
@@ -27,7 +24,8 @@
 [meta]
 source = "https://platform.claude.com/docs/en/about-claude/pricing"
 fetched_at = "2026-10-06"
-status = "draft"
+status = "approved"
+approved_at = "2026-10-16"
 
 [models."claude-fable-5-1"]
 input = 10.00

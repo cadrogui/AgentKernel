@@ -386,7 +386,7 @@ corrida: start_run → cwd AK_WORKSPACES_DIR/<run_id> (.home aislado) + spool AK
            → Profile::run, timeout del rol; launcher host o docker; on_spawn → runs.sandbox_*; el arnés escribe stream.jsonl;
            la medición: ledger_drafts → usage.json → append_run_once con reintentos, siempre) → runs.handoff, runs.driver_outcome
          → [Pause → role.paused] → finish(JobOutcome) → verificar
-vuelta: recover → relay del outbox + router (catch_up, si hay AK_ROUTING_FILE) → reap_expired → schedule_actionable → checkout_capped …
+vuelta: recover → relay del outbox + router (catch_up, tabla de AK_ROUTING_FILE) → reap_expired → schedule_actionable → checkout_capped …
 recover (cada vuelta y al arrancar, solo spool_ref propio): reconciliador de contenedores ak.owner sin corrida viva
          · nunca corridas vivas · sandbox de runs (pgid o contenedor) muerto confirmado (kill/rm si vive) → sandbox_released_at
          → asiento = máx(usage.json, stream) por modelo (idempotente) → al arrancar, cerrar las propias como InfraFailure
@@ -454,7 +454,7 @@ consume_event → bus.consumed (auditoría, sin outbox)
 reconciliador (ak-server): muestra de consumos del router → Router::route en seco → distinto → router.decision_mismatch + métrica
 ```
 
-Tabla de reglas: TOML compilado al arrancar (una regla inválida impide arrancar), en `AK_ROUTING_FILE`. La de referencia es `crates/rules/fixtures/routing.toml`; la de producción irá en `policies/routing.toml` por PR humano (invariante 7). Corre en `ak-server serve` (LISTEN) y, provisional, en cada vuelta del worker. `akctl issue create` y `POST /v1/issues` crean el issue directamente (`issues::request`); el router reconoce el `issue.requested` que ya creó su issue (`created_from_event`) y no lo duplica.
+Tabla de reglas: TOML compilado al arrancar (una regla inválida impide arrancar), en `AK_ROUTING_FILE`. Por defecto es la de producción, `policies/routing.toml` (invariante 7, aprobada en D4 el 2026-10-16); los tests usan la copia `crates/rules/fixtures/routing.toml` y el test de cobertura de kinds corre sobre las dos. Corre en `ak-server serve` (LISTEN) y, provisional, en cada vuelta del worker. `akctl issue create` y `POST /v1/issues` crean el issue directamente (`issues::request`); el router reconoce el `issue.requested` que ya creó su issue (`created_from_event`) y no lo duplica.
 Fuera de v1 hasta sus historias: `policies` (E6-S1) y pause/resume de rol (la pausa ya se persiste en `role_pauses`, ADR-0022; su API llega con E9-S2).
 ### 8.9 Objetivos y key results (E8-S3, ADR-0026)
 definir:   humano (operador) → create_objective / add_key_result / close_objective

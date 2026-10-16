@@ -492,3 +492,4 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - la evidencia de los verificadores salía sin redactar.
   
   666 tests y 24 de sandbox en verde. La renovación en caliente (criterio 2) queda pendiente de la decisión H18. Uso: semana 33 %, sesión 46 %.
+- **Mergeadas las decisiones del usuario** (`eb96ec6`, QA ok): D3, D4, D11, D2/D13 (como borrador) y H0, con la guarda lista pero sin activar. QA cerró varios bypasses de H0 y dejó los huecos de la lista negra en revisión humana. 673 tests y 24 de sandbox en verde, `sandbox-verify` ok. Hay que reconstruir `ak-sandbox:dev`. Uso: semana 35 %, sesión 58 %.

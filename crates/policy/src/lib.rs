@@ -11,6 +11,7 @@
 
 pub mod approval;
 pub mod guards;
+pub mod host_guard;
 mod pdp;
 pub mod pep;
 mod rules;

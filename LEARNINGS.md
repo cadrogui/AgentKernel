@@ -1146,6 +1146,40 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: todo dato que el agente puede escribir y que termina en una tarjeta o pedido humano lleva lo necesario para recalcularlo en el host (acá la entrada, ≤ 16 KiB), y el host recalcula el hash y repite la decisión con el mismo PDP; lo que no coincide se descarta y se registra el motivo. Test con línea sin entrada, con la entrada cambiada y con una acción que no pide aprobación.
 - Trigger: convertir un registro del sandbox (`/ak-pep`, spool) en el origen de un evento, una tarjeta o una credencial.
 - Aplicaciones: 1
+### L-450 · rtk 1.0 crea su base de historial en `rtk init` y como root: `rtk gain` dejó de funcionar para `agent` · 2026-10-16 · estado: ACTIVA
+- Síntoma: al subir RTK de 0.46.0 a 1.0.1 la imagen construía bien, pero dentro del contenedor `rtk gain --format json` fallaba con `unable to open database file: /home/agent/.cache/rtk/history.db` (el relay habría asentado la corrida sin ahorro de RTK y sin error visible).
+- Causa raíz: `ENV RTK_DB_PATH` se declara antes del `RUN rtk init`; desde 1.0 `rtk init` ya abre la base en esa ruta, así que la creó root con 0600. El `install -d` posterior cambia el dueño del directorio pero no el del archivo. El Dockerfile solo borraba la base de la ruta vieja (`~/.local/share/rtk/history.db`).
+- Regla: en un bump de RTK, probar dentro de la imagen (como `agent`) un comando filtrado + `rtk gain --format json` + `rtk hook claude` antes de correr `sandbox-verify`; todo lo que `rtk init` deje bajo `~/.cache` se borra en el mismo `RUN` y el directorio se recrea como `agent`.
+- Trigger: cambio de versión de RTK o de las variables `RTK_*` del Dockerfile.
+- Aplicaciones: 1 (D2, 2026-10-16)
+
+### L-451 · El clasificador R3 del sandbox bloqueaba en el host la limpieza que CLAUDE.md exige · 2026-10-16 · estado: ACTIVA
+- Síntoma: al armar la guarda del host (H0) sobre `classify_command`, los casos de rutina `docker compose -f infra/docker-compose.yml down -v` y `rm -rf <ruta absoluta>/target` salieron R3 (`data_destruction`): con la guarda activa, ningún agente podía cumplir la limpieza de L-252.
+- Causa raíz: el clasificador fue pensado para el sandbox, donde R3 pide aprobación humana y no frena el trabajo; en el host no hay aprobación, así que R3 = bloqueo. Reusarlo tal cual mezcla dos contextos.
+- Regla: toda guarda que reuse el clasificador en otro contexto se prueba primero contra los comandos que las propias reglas del proyecto exigen (limpieza, worktrees, migraciones) como casos `allow`; las excepciones van en el módulo de esa guarda, acotadas (proyecto de compose explícito y distinto de `agentkernel`; solo directorios `target` sin `..`), nunca en `risk.toml`.
+- Trigger: reusar `Classifier`/`classify_simple` fuera del PEP del sandbox.
+- Aplicaciones: 1 (H0)
+
+### L-452 · Un default relativo nuevo rompió los tests que lanzan el binario con `env_clear` · 2026-10-16 · estado: ACTIVA
+- Síntoma: tras hacer `policies/routing.toml` el default de `AK_ROUTING_FILE` (D4), `recovery.rs` falló en `just test`: el `ak-worker` que lanza con `env_clear()` y cwd = el crate no encontraba la tabla y no arrancaba.
+- Causa raíz: antes la variable ausente significaba "sin router"; al volverla obligatoria con un default relativo al cwd, todo lanzamiento del binario fuera de la raíz pasa a necesitarla. Solo corregí `sandbox_docker.rs` (lo vi al leer) y no busqué los demás `CARGO_BIN_EXE_*`.
+- Regla: al convertir una variable opcional en obligatoria (o con default relativo), buscar todos los `CARGO_BIN_EXE_<bin>` y recetas del justfile que lanzan ese binario y fijarla en cada uno antes de la validación completa.
+- Trigger: cambiar el default o la obligatoriedad de una variable de `ak-server`/`ak-worker`.
+- Aplicaciones: 1 (D4)
+
+### L-460 · Las excepciones de una lista negra se abusan por el parser de opciones, no por el texto · 2026-10-17 · estado: ACTIVA
+- Síntoma: QA de H0 encontró que la excepción de limpieza dejaba bajar el Postgres compartido (`-pagentkernel`, dos `-p` con el compartido último, `--project-name=` tras `-p`, `-p` después de `down`, `down` como argumento de `exec`/`run`), que `rm -rf …/target/` borraba lo apuntado por un enlace llamado `target`, y que la vía rápida de `docker run --rm --network none` aceptaba `-v=/:/h`, `-v/:/h`, `-itv…`, `..`, `/.`, variables y `docker container run`; además `rm -rf /target`, `-p 'agentkernel.'` (compose normaliza el nombre), `echo ~ | xargs rm -rf` y `env -S "…"`.
+- Causa raíz: la excepción miraba la primera aparición de la opción con su forma larga y separada, pero pflag/cobra aceptan valores pegados, `=`, cortos encadenados, opciones persistentes en cualquier posición y se quedan con la última; y la ruta se comparaba como texto, sin normalizar ni pensar en enlaces.
+- Regla: toda excepción o vía rápida de una guarda se escribe contra la gramática real del programa (formas `-xV`, `-x=V`, `--x=V`, encadenados, persistentes, última gana) y exige que TODOS los valores sean seguros; las rutas se normalizan y `..`, `.`, `/` final y variables cuentan como peligrosas. Cada forma va como caso `deny` en el fixture.
+- Trigger: escribir una excepción (`allow`) dentro de una guarda o de un clasificador de comandos.
+- Aplicaciones: 1 (QA H0)
+
+### L-461 · `Monitor` también ejecuta shell: una guarda con matcher `Bash` no lo ve · 2026-10-17 · estado: ACTIVA
+- Síntoma: la guarda del host se registraba con matcher `Bash`; la herramienta `Monitor` de Claude Code corre un `command` de shell igual que Bash y pasaba sin revisión.
+- Causa raíz: se asumió que Bash es la única herramienta que ejecuta comandos.
+- Regla: un hook de seguridad sobre comandos usa matcher `Bash|Monitor` (o `*` y decide por `tool_name`) y la lógica revisa `tool_input.command` de ambas; al subir de versión de la CLI, revisar si hay herramientas nuevas que ejecuten shell.
+- Trigger: escribir o revisar un hook `PreToolUse` que filtre comandos; bump de Claude Code.
+- Aplicaciones: 1 (QA H0)
 
 ### L-430 · Registré `policy_versions` con un `git_sha` que la tabla no acepta · 2026-10-17 · estado: ACTIVA
 - Síntoma: en E3-S2 el worker registraba la versión de políticas con `git_sha = "worker"` y los tres tests de credenciales fallaron con `policy_versions_git_sha_check` (23514).

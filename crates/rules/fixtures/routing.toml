@@ -1,6 +1,6 @@
-# Tabla de ruteo de referencia (E2-S1/E2-S2, ADR-0020). La usan los tests y `just demo`
-# (AK_ROUTING_FILE). La tabla de producción va en `policies/routing.toml` y entra por PR revisado
-# por humano (invariante 7): PENDIENTE DE REVISIÓN HUMANA.
+# Tabla de ruteo de referencia de los tests (E2-S1/E2-S2, ADR-0020). La de producción es
+# `policies/routing.toml` (valor por defecto de AK_ROUTING_FILE, D4 aprobada el 2026-10-16) y
+# entra por PR revisado por humano (invariante 7). El test de cobertura de kinds corre sobre las dos.
 #
 # Formato:
 #   [[rule]]  se evalúan en orden; gana la primera que aplica y cuyas plantillas se pueden
