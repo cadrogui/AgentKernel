@@ -6,13 +6,15 @@
 //! Tres tareas:
 //! - `socket::run`: conexión de Socket Mode, ack inmediato, idempotencia por `envelope_id` y
 //!   reconexión con backoff.
-//! - interacciones: autoriza contra `approvers.toml` y contesta (`interactions`).
+//! - interacciones: botones de la tarjeta de aprobación R3 y modal de confirmación tipeada,
+//!   decididos con la key personal del aprobador de `approvers.toml` (`interactions`, E7-S2).
 //! - eventos: lee `GET /v1/events` por cursor y notifica en tiempo real, en el hilo del issue o
 //!   en el digest (`notify`). Cuando exista el bus (E1-S5), esta lectura se reemplaza por una
 //!   suscripción; el resto no cambia.
 
 pub mod api;
 pub mod approvers;
+pub mod cards;
 pub mod config;
 pub mod interactions;
 pub mod notify;
@@ -99,13 +101,15 @@ pub async fn run(
     let socket = tokio::spawn(socket::run(web.clone(), config.backoff, tx));
     let interactions = {
         let web = web.clone();
+        let api = api.clone();
         let approvers = config.approvers.clone();
         tokio::spawn(async move {
             while let Some(envelope) = rx.recv().await {
-                interactions::handle(&envelope, &approvers, &web).await;
+                interactions::handle(&envelope, &approvers, &api, &web).await;
             }
         })
     };
+    let mut cards = cards::Cards::default();
 
     let mut notifier = Notifier::new(
         SlackChannel::new(api.clone(), web, config.channel.clone()),
@@ -125,7 +129,7 @@ pub async fn run(
             () = &mut shutdown => break,
             _ = poll.tick() => {
                 let before = cursor;
-                poll_events(&api, &mut notifier, &mut cursor).await;
+                poll_events(&api, &mut notifier, &mut cards, &mut cursor).await;
                 if cursor != before
                     && let (Some(path), Some(seq)) = (&config.cursor_file, cursor)
                     && let Err(err) = write_cursor(path, seq)
@@ -148,7 +152,12 @@ pub async fn run(
 
 /// Lee y notifica todos los eventos nuevos. El cursor avanza evento por evento: si una
 /// notificación falla de forma transitoria, la vuelta termina y ese evento se reintenta.
-async fn poll_events(api: &AkApi, notifier: &mut Notifier<SlackChannel>, cursor: &mut Option<i64>) {
+async fn poll_events(
+    api: &AkApi,
+    notifier: &mut Notifier<SlackChannel>,
+    cards: &mut cards::Cards,
+    cursor: &mut Option<i64>,
+) {
     loop {
         let (items, more) = match api.events_after(*cursor).await {
             Ok(page) => page,
@@ -158,7 +167,18 @@ async fn poll_events(api: &AkApi, notifier: &mut Notifier<SlackChannel>, cursor:
             }
         };
         for event in &items {
-            match notifier.handle(event).await {
+            // La saga R3 tiene tarjeta propia (E7-S2); lo que no es de la tarjeta sigue como aviso.
+            let handled = if event.kind.starts_with("approval.") {
+                cards.handle(notifier.channel_mut(), event).await
+            } else {
+                Ok(false)
+            };
+            let result = match handled {
+                Ok(true) => Ok(()),
+                Ok(false) => notifier.handle(event).await,
+                Err(err) => Err(err),
+            };
+            match result {
                 Ok(()) => {}
                 Err(err) if NotifyError::is_transient(&err) => {
                     tracing::warn!(error = %err, seq = event.seq, "notificación fallida; se reintenta");
