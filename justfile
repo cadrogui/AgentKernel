@@ -103,6 +103,7 @@ _demo sandbox:
     AK_PRICES_FILE="$PWD/policies/prices.toml" \
     AK_PRICE_VERSION="$(git log -1 --format=%h -- policies/prices.toml 2>/dev/null || echo sin-git)" \
     AK_MAX_RUNS_PER_DAY="${AK_DEMO_MAX_RUNS:-20}" \
+    AK_ENV="${AK_ENV:-dev}" \
     AK_AGENT_ENV=FAKE_CLAUDE_SCENARIO \
     FAKE_CLAUDE_SCENARIO="$scenario" \
     RUST_LOG="${RUST_LOG:-warn}" \

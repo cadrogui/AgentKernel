@@ -92,6 +92,7 @@ pub enum BlockReasonDto {
     PendingEventsLimit,
     ContextError,
     NeedsHuman,
+    CredentialDenied,
 }
 
 impl From<BlockReason> for BlockReasonDto {
@@ -104,6 +105,7 @@ impl From<BlockReason> for BlockReasonDto {
             BlockReason::PendingEventsLimit => Self::PendingEventsLimit,
             BlockReason::ContextError => Self::ContextError,
             BlockReason::NeedsHuman => Self::NeedsHuman,
+            BlockReason::CredentialDenied => Self::CredentialDenied,
         }
     }
 }

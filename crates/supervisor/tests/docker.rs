@@ -172,6 +172,7 @@ fn run(scenario: &str, extra: &[(&str, &str)], timeout: Duration) -> Run {
         ],
         on_spawn: Some(tx),
         on_turn: None,
+        credentials: ak_drivers::SandboxEnv::new(),
     };
     Run {
         request,

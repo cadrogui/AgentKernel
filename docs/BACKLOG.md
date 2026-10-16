@@ -271,7 +271,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un worker matado con `kill -9` con 5 corridas activas, cuando otro worker arranca, entonces el reconciliador elimina los 5 contenedores en menos de 2 minutos.
 - Fuera de alcance: microVMs (fase 4).
 
-### E3-S2 · Inyección de credenciales efímeras
+### E3-S2 · Inyección de credenciales efímeras (hecha 2026-10-17 salvo la renovación, ADR-0048)
 - Fase 1 / Sprint 3 · 3 puntos · Depende de: E3-S1, E6-S4
 - Rust, `crates/supervisor`
 - Patrón: —
@@ -279,7 +279,8 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 - Alcance: inyección como archivos con permisos 0600 o variables de entorno al arranque; filtro de redacción sobre stdout/stderr/trazas con los valores inyectados; expiración ≤ duración máxima de la corrida.
 - Criterios de aceptación:
   - Dado una corrida con credenciales, cuando se busca cualquier valor inyectado en la traza almacenada, entonces no aparece.
-  - Dado una credencial con expiración de 30 minutos y una corrida de 45, cuando pasa el minuto 30, entonces la herramienta falla por auth y la corrida solicita renovación al broker en vez de abortar.
+  - Dado una credencial con expiración de 30 minutos y una corrida de 45, cuando pasa el minuto 30, entonces la herramienta falla por auth y la corrida solicita renovación al broker en vez de abortar. **Diferido (ADR-0048):** no hay canal del sandbox al worker y una variable no cambia en un proceso vivo; criterio reformulado propuesto en el ADR, pendiente de ratificar (H4).
+- Implementación: el rol declara `credentials`; el worker las pide al broker y las inyecta como variables del proceso (no archivos: ADR-0048 explica por qué); una denegada bloquea el issue con `credential_denied`; revocación al terminar. Además resolvió D12 (revocar al cambiar el catálogo, tope por corrida, lista negra de `env_var`, `sync --allow-empty`) y H17 (`AK_ENV` obligatoria).
 - Fuera de alcance: rotación automática.
 
 ### E3-S3 · RTK en el sandbox

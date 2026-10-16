@@ -20,7 +20,7 @@ Salida de fase: baseline documentado en `docs/evals/baseline.md`.
 | S2a | E2-S2, E2-S3, E2-S4, E2-S5, E2-S6, E9-S1, E9-S2 | 39 | pendiente | Scheduler + API/CLI. Sobrecargado: si no cierra, E2-S6 pasa a S2b |
 | S2b | E3-S1, E3-S3, E3-S5, E3-S6, E4-S1, E4-S2, E4-S5, E4-S6 | 37 | pendiente | Sandbox + driver A. E4-S6 (cuota proactiva, ADR-0033) es obligatoria antes de la primera corrida real sostenida |
 | S3a | E5-S1, E5-S2, E5-S3, E6-S1, E6-S2, E4-S3, E4-S4, E4-S7, E5-S5 | 38 | pendiente | Ledger + políticas + decoradores. E4-S7 (failover crítico a la API, apagado por defecto, ADR-0035). E5-S5 (retiro de modelos, ADR-0036) |
-| S3b | E6-S3, E6-S4, E6-S5, E3-S2, E3-S4, E7-S1, E7-S2, E7-S3, E5-S4 | 45 | pendiente | Broker + aprobaciones + Slack. Sobrecargado: E3-S4 y E5-S4 son candidatas a S4. E6-S3 y E7-S2 implementadas juntas el 2026-10-16 (rama `e6s3-e7s2`, ADR-0047) |
+| S3b | E6-S3, E6-S4, E6-S5, E3-S2, E3-S4, E7-S1, E7-S2, E7-S3, E5-S4 | 45 | pendiente | Broker + aprobaciones + Slack. Sobrecargado: E3-S4 y E5-S4 son candidatas a S4. E3-S2 en rama `e3s2` (2026-10-17, ADR-0048): inyección y revocación hechas; la renovación en caliente queda como E3-S2b a definir. E6-S3 y E7-S2 implementadas juntas el 2026-10-16 (rama `e6s3-e7s2`, ADR-0047) |
 | S3c | E7-S5, E7-S6, E7-S7 | 16 | pendiente | Estado visible del agente (con fatiga de avisos, latido del worker y `needs_human`), Telegram (solo avisos) y checkpoints (ADR-0033, ADR-0034). E7-S7 suma el estado final declarado (ADR-0036) |
 | S4 | E7-S4, E8-S1, E8-S2, E8-S3, E8-S4, E8-S5 | 32 | pendiente | Verificadores + objetivos |
 | S4+ | E9-S3 | 5 | pendiente | Dos semanas de dogfooding y gate |

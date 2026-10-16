@@ -2557,7 +2557,8 @@
           "provider_unavailable",
           "pending_events_limit",
           "context_error",
-          "needs_human"
+          "needs_human",
+          "credential_denied"
         ]
       },
       "Channel": {
