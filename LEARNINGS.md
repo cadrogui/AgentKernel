@@ -889,6 +889,19 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: en tests con `Clock::Manual`, todo lo que mide una espera desde `created_at` (ventanas, aging) se crea antes de avanzar el reloj; si hace falta un job "nuevo" tras avanzar, la ventana del test tiene que ser mayor que lo avanzado.
 - Trigger: un test con `ManualClock::advance` que crea jobs o issues después de avanzar y compara contra `created_at`.
 
+### L-270 · Simular el vencimiento de un hold con `now() - 1s` dejó la observación "posterior" · 2026-10-15 · estado: ACTIVA
+- Síntoma: en E4-S6 el test de la sonda (ADR-0034 §3) dejó arrendar dos jobs tras "vencer" el hold con `UPDATE role_holds SET until = now() - interval '1 second'`.
+- Causa raíz: el rechazo se había guardado en `provider_quota` milisegundos antes; con `until` un segundo atrás, esa observación quedó después del vencimiento y apagó la dosificación. El test fabricó un orden temporal que el código nunca produce (el hold siempre vence después del rechazo que lo creó).
+- Regla: al simular el paso del tiempo moviendo una marca, anclarla a los datos que la causaron (`until = max(observed_at) + 1µs`), no a `now()` menos una constante.
+- Trigger: un test que adelanta un vencimiento con `UPDATE ... now() - interval` y otra condición compara contra marcas de la base.
+- Aplicaciones: 1
+
+### L-271 · Un `python3 -` con `cd` a un subdirectorio y `sed`/`grep` encadenados fue rechazado por la guarda · 2026-10-15 · estado: ACTIVA
+- Síntoma: en E4-S6 la guarda del worktree rechazó un comando que generaba fixtures (`cd <worktree>/crates/... && python3 - <<EOF ... ; sed -i ...; grep ...`).
+- Causa raíz: reincidencia de L-200/L-242: cadena con here-doc y varios programas que la guarda no puede verificar.
+- Regla: los generadores de fixtures van en un script del subdirectorio propio del scratchpad, con `os.chdir` adentro, y se corren solos (`cd "<worktree>" && python3 <script>`); la verificación, en otra llamada.
+- Trigger: querer generar o transformar fixtures con un here-doc más comandos encadenados.
+
 ### L-260 · Repetí comandos con la ruta del worktree en una variable y la guarda los rechazó · 2026-10-15 · estado: ACTIVA
 - Síntoma: cuatro comandos de solo lectura (`W=...; grep "$W/..."`, `sed $F`, `source env.sh`) rechazados por la guarda del worktree; turnos y tokens perdidos.
 - Causa raíz: no apliqué la convención ya promovida ("nada de variables con la ruta"); además `source` de un script del scratchpad tampoco pasa, y en zsh un `echo ====` falla como expansión `=cmd`.
@@ -915,4 +928,11 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: cada worktree compila su propio `target/` de Rust (5–25 GB) y ninguno se borraba al terminar; con ~28 worktrees, más el `target/` principal, los clones de QA y Docker, el proyecto llegó a ~600 GB.
 - Regla: al cerrar una historia, borrar el `target/` del worktree y de los clones de QA; el coordinador borra los `target/` de las ramas mergeadas y vigila `df -h` en cada tanda (abortar lanzamientos con menos de 100 GB libres).
 - Trigger: lanzar una tanda nueva; mergear una rama.
+- Aplicaciones: 1
+
+### L-340 · Dos ramas redefinieron `job_dispatchable` y la última migración borró los holds de cuota · 2026-10-16 · estado: ACTIVA
+- Síntoma: E4-S6 pasó QA sola, pero mergeada sobre E2-S6 fallaron 3 tests de `crates/scheduler/tests/quota.rs` (el trabajo no urgente ya no esperaba el hold de cuota) y hubo que revertir el merge.
+- Causa raíz: las dos historias hicieron `CREATE OR REPLACE FUNCTION job_dispatchable` partiendo de la versión de E5. Las migraciones se aplican por timestamp, así que en cada base nueva la de E2-S6 (20261015120000) reemplazó entera a la de E4-S6 (20261015110000). Git no ve conflicto: son archivos distintos; y cada rama, probada sola, pasa.
+- Regla: una función SQL redefinida con `CREATE OR REPLACE` es un único punto de contención. Antes de mergear, buscar (`grep -n "FUNCTION <nombre>" migrations/*.sql`) si otra rama ya mergeada la redefinió después del ancestro común; si es así, migración nueva que combine todas las condiciones. `job_dispatchable` tiene un test estructural (`job_dispatchable_keeps_every_condition`, `pg_get_functiondef`) que lista sus condiciones: quien agregue una, la agrega ahí.
+- Trigger: una migración con `CREATE OR REPLACE FUNCTION` sobre una función que ya existe; mergear dos ramas que tocan el checkout o el despacho.
 - Aplicaciones: 1

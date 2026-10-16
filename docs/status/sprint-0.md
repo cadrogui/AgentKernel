@@ -449,3 +449,14 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - E8-S1 (verificadores): QA incompleta por la caída de Docker; D1 (diff engañable) pendiente;
   - E6-S4 (broker): devuelta por D1 (riesgo y atributos declarados por quien llama; mover el catálogo a la base).
 - **Disco:** los `target/` de los worktrees llenaron 1 TB y tumbaron Docker. Se limpió (316 GB libres) y queda la regla L-252.
+
+### 2026-10-16 (se retoman los 6 pendientes; uso 20 %)
+- **Tanda 5 lanzada (5 agentes):**
+  - E4-S6: el coder repone el merge (revert del revert `e3bd0d9`) y corrige el choque con E2-S6 en `job_dispatchable` (L-340+, migraciones 2026101610xxxx, Postgres 5441);
+  - E6-S4: el coder corrige D1 con el catálogo de credenciales en la base (L-350+, 2026101611xxxx, 5442);
+  - E8-S1: el coder corrige D1 del verificador diff (L-360+, 2026101612xxxx, 5443);
+  - QA de E7-S5 (L-370+, 5444) y QA de E3-S6 (L-380+, 5445).
+- **E6-S5 (PEP)** espera a que entre E3-S6, porque las dos tocan `infra/sandbox/`.
+- Merges de a uno; después de cada merge, las ramas restantes integran main (L-079).
+- GPG estaba bloqueado al lanzar; se le pidió al usuario que lo desbloquee.
+- **Mergeada E4-S6** (`2a809bc`): se repuso el merge revertido y se agregó la migración `20261016100000` que combina en `job_dispatchable` los holds de cuota y la agrupación por TTL (causa: E2-S6 redefinía la función completa y pisaba la de E4-S6; L-340). El coder dejó 553 tests en verde, más lint, lint-arch y demo. Se avisó a las otras 4 ramas que integren main. Uso antes del merge: semana 21 %, sesión 13 %.
