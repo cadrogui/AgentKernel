@@ -472,3 +472,56 @@ async fn verification_leases_are_guarded(pool: PgPool) {
         .unwrap_err();
     assert!(err.to_string().contains("verifying"), "{err}");
 }
+
+/// QA de E8-S7: el reaper de dos workers y el veredicto tardío del worker original compiten por
+/// la misma verificación vencida. Exactamente uno la decide: una sola fila en `verifications`,
+/// el perdedor recibe `VerificationLost` (o el reaper no la devuelve) y el estado del issue es
+/// el del ganador.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn reapers_and_a_late_verdict_decide_exactly_once(pool: PgPool) {
+    let app = app_pool(&pool, 8).await;
+    let (s, clock) = manual(&app);
+    let other = scheduler(&app).with_clock(Clock::Manual(clock.clone()));
+    let (mut by_verdict, mut by_reaper) = (0, 0);
+    let green = verdict(true);
+    for _ in 0..12 {
+        let lease = verifying(&s, &app, tenant()).await;
+        clock.advance(Duration::from_secs(60) + GRACE + Duration::from_secs(1));
+        let (recorded, reaped_a, reaped_b) = tokio::join!(
+            s.record_verification(lease.run_id, lease.issue_id, true, &green),
+            s.reap_stale_verifications(),
+            other.reap_stale_verifications(),
+        );
+        let reaped = [reaped_a.unwrap(), reaped_b.unwrap()]
+            .iter()
+            .filter(|r| r.contains(&lease.issue_id))
+            .count();
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM verifications WHERE run_id = $1")
+            .bind(lease.run_id.as_uuid())
+            .fetch_one(&app)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+        let state = issue_state(&app, &lease).await.0;
+        match recorded {
+            Ok(done) => {
+                assert_eq!(
+                    (done, state, reaped),
+                    (IssueState::Done, IssueState::Done, 0)
+                );
+                by_verdict += 1;
+            }
+            Err(SchedulerError::VerificationLost { .. }) => {
+                assert_eq!((state, reaped), (IssueState::Queued, 1));
+                by_reaper += 1;
+            }
+            Err(err) => panic!("error inesperado: {err}"),
+        }
+        let leases: i64 = sqlx::query_scalar("SELECT count(*) FROM verification_leases")
+            .fetch_one(&app)
+            .await
+            .unwrap();
+        assert_eq!(leases, 0);
+    }
+    assert_eq!(by_verdict + by_reaper, 12);
+}
