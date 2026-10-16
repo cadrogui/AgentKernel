@@ -160,9 +160,9 @@ pub const USAGE: &str = "uso: akctl <subcomando> [--json]
   hooks add --name <n> --url <https://...> --kinds <issue.*,run.finished,...> --by <humano>
   hooks disable <nombre> --by <humano>
   hooks dlq [--limit <n>]                  entregas de hooks salientes que agotaron los intentos
-  credentials sync --file <credentials.toml> --by <humano>
+  credentials sync --file <credentials.toml> --by <humano> [--allow-empty]
                                            carga el catálogo revisado en la base (altas, cambios
-                                           y bajas)
+                                           y bajas); vaciarlo exige --allow-empty
 API: AK_API_URL (por defecto http://127.0.0.1:8080) y AK_API_KEY. Keys, hooks add|disable y
 credentials sync: AK_ADMIN_DATABASE_URL.
 Presupuestos y breaker: AK_OPERATOR_DATABASE_URL.
@@ -249,6 +249,8 @@ pub enum Command {
     SyncCredentials {
         file: String,
         by: String,
+        /// Un archivo sin entradas vacía el catálogo: solo a propósito (D12-4, ADR-0048).
+        allow_empty: bool,
     },
     Objectives {
         status: Option<ObjectiveStatusDto>,
@@ -522,17 +524,24 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, CliError> {
             _ => return Err(usage("uso: akctl hooks disable <nombre> --by <humano>")),
         },
         (Some("credentials"), Some("sync")) => {
-            let f = flags(&args[2..], &["--file", "--by"])?;
+            let rest: Vec<String> = args[2..]
+                .iter()
+                .filter(|a| a.as_str() != "--allow-empty")
+                .cloned()
+                .collect();
+            let allow_empty = rest.len() != args[2..].len();
+            let f = flags(&rest, &["--file", "--by"])?;
             match (one(&f, "--file"), one(&f, "--by")) {
                 (Some(file), Some(by)) if !file.trim().is_empty() && !by.trim().is_empty() => {
                     Command::SyncCredentials {
                         file: file.to_owned(),
                         by: by.trim().to_owned(),
+                        allow_empty,
                     }
                 }
                 _ => {
                     return Err(usage(
-                        "uso: akctl credentials sync --file <credentials.toml> --by <humano>",
+                        "uso: akctl credentials sync --file <credentials.toml> --by <humano> [--allow-empty]",
                     ));
                 }
             }
@@ -1446,11 +1455,20 @@ pub fn load_credential_catalog(path: &str) -> Result<ak_broker::Catalog, CliErro
 }
 
 /// Deja `credential_catalog` igual al archivo, en una transacción y con el rol administrativo.
+/// Un archivo sin entradas vaciaría el catálogo (y revocaría todo lo vigente): sin
+/// `allow_empty` es error de uso y no toca la base (D12-4).
 pub async fn sync_credentials(
     admin: &PgPool,
     catalog: &ak_broker::Catalog,
     by: &str,
+    allow_empty: bool,
 ) -> Result<CredentialSync, CliError> {
+    if catalog.specs().next().is_none() && !allow_empty {
+        return Err(CliError::Usage(
+            "el archivo no declara ninguna credencial: vaciar el catálogo exige --allow-empty"
+                .to_owned(),
+        ));
+    }
     let mut tx = admin.begin().await?;
     let mut report = CredentialSync::default();
     for spec in catalog.specs() {

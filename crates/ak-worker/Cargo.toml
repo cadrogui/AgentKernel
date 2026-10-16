@@ -25,6 +25,7 @@ name = "mutation"
 required-features = ["mutation-testing"]
 
 [dependencies]
+ak-broker = { workspace = true }
 ak-context = { workspace = true }
 ak-domain = { workspace = true }
 ak-drivers = { workspace = true }

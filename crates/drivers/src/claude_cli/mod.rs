@@ -400,14 +400,18 @@ impl Harness for ClaudeCodeCli {
     ) -> RunResult {
         let mut env = request.env.clone();
         provider.prepare_env(&mut env);
-        let mut result = self.execute(spec, request, &env, &request.env);
+        // Las credenciales del broker entran después del filtro del proveedor: la lista negra
+        // de nombres la aplica el catálogo (ADR-0048).
+        for (name, value) in request.credentials.iter() {
+            env.set(name, value);
+        }
+        let redactor = request.redactor();
+        let mut result = self.execute(spec, request, &env, &redactor);
         // Se redacta con el entorno completo del pedido, también lo que el proveedor quitó:
         // todo texto del proceso pasa por aquí antes de quedar en el resultado (invariante 5).
-        result.outcome = provider
-            .refine_outcome(result.outcome)
-            .redacted(&request.env);
-        result.session_id = result.session_id.map(|s| request.env.redact(&s));
-        result.usage = result.usage.redacted(&request.env);
+        result.outcome = provider.refine_outcome(result.outcome).redacted(&redactor);
+        result.session_id = result.session_id.map(|s| redactor.redact(&s));
+        result.usage = result.usage.redacted(&redactor);
         result.directive = provider.directive_for(&spec.role, &result.outcome);
         result
     }

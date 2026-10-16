@@ -8,7 +8,7 @@
 #                         leaky_corrupt | leaky_stderr | leaky_ids | usage_limit_future |
 #                         budget_turns | api_529 | ask_human | quota_warning |
 #                         quota_warning_no_util | quota_weekly | quota_allowed |
-#                         usage_limit_no_reset |
+#                         usage_limit_no_reset | cred_echo |
 #                         tamper | huge_output | oom | egress | rtk_bash | inject |
 #                         read_guard | pep (estos, solo dentro del sandbox Docker)
 #   FAKE_CLAUDE_AUTH      subscription | oauth_token | api_key | none   (para `auth status`)
@@ -20,6 +20,8 @@
 #   FAKE_CLAUDE_OOM_BYTES bytes que `oom` intenta tener en memoria (512 MiB)
 #   FAKE_HUGE_BYTES       tamaño de la salida de herramienta de `huge_output` (50 MB)
 #   FAKE_BASH_COMMAND     comando que `rtk_bash` corre por el hook de --settings (ls -la /usr/bin)
+#   FAKE_CRED_ENV         variable que `cred_echo` imprime en stdout y stderr (GH_TOKEN)
+#   FAKE_CRED_FILE        si está, `cred_echo` además la escribe en ese archivo del cwd
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -274,6 +276,21 @@ case "$scenario" in
             printf '{"type":"assistant","message":{"id":"msg_read%s","model":"claude-sonnet-5-5","content":[{"type":"tool_use","id":"r%s","name":"Read","input":{"file_path":"%s"%s}}],"usage":{"input_tokens":3,"output_tokens":5}},"parent_tool_use_id":null,"session_id":"s"}\n' "$n" "$n" "$file" "$extra"
             printf '{"type":"user","message":{"role":"user","content":[%s]},"session_id":"s"}\n' "$result"
         done
+        cat "$here/stream/success.jsonl"
+        exit 0
+        ;;
+    cred_echo)
+        # E3-S2: una herramienta imprime la credencial inyectada en stdout y stderr; la traza
+        # tiene que quedar con `token=***`. En el registro solo queda si estaba (nunca el valor).
+        var="${FAKE_CRED_ENV:-GH_TOKEN}"
+        val="${!var:-}"
+        if [ -n "$record" ]; then
+            if [ -n "$val" ]; then echo set; else echo unset; fi > "$record/cred"
+        fi
+        printf '{"type":"assistant","message":{"id":"msg_cred","model":"claude-sonnet-5-5","content":[{"type":"text","text":"token=%s"}],"usage":{"input_tokens":1,"output_tokens":1}},"parent_tool_use_id":null,"session_id":"s-cred"}\n' "$val"
+        printf 'stderr token=%s\n' "$val" >&2
+        # QA de E3-S2: con FAKE_CRED_FILE el "agente" deja la credencial en un archivo del cwd.
+        if [ -n "${FAKE_CRED_FILE:-}" ]; then printf 'token=%s\n' "$val" > "$FAKE_CRED_FILE"; fi
         cat "$here/stream/success.jsonl"
         exit 0
         ;;

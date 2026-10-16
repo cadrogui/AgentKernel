@@ -135,8 +135,15 @@ pub struct WorkerConfig {
     /// Políticas que el PEP del sandbox evalúa (`AK_POLICIES_DIR`, por defecto `policies`;
     /// E6-S5, ADR-0045). Se copian a cada corrida en docker; si no cargan, la corrida no arranca.
     pub policies_dir: PathBuf,
-    /// Entorno de las decisiones del PEP (`AK_ENV`, por defecto `dev`).
+    /// Entorno de las decisiones del PEP y del broker (`AK_ENV`, obligatoria: `dev`, `staging`
+    /// o `prod`; H17). Sin default: un worker de prod sin la variable no decide como dev.
     pub policy_env: String,
+    /// Proveedor estático de credenciales (solo desarrollo, ADR-0043): un archivo por nombre en
+    /// `AK_CREDENTIALS_DIR`. Si falta, los valores de `static_credentials`.
+    pub credentials_dir: Option<PathBuf>,
+    /// Variables `AK_CRED_<NOMBRE>` del entorno del worker (las toma [`WorkerConfig::from_env`];
+    /// `from_lookup` no puede enumerarlas). Secretos: nunca al agente salvo por el broker.
+    pub static_credentials: SandboxEnv,
     /// Agrupación por TTL (E2-S6): `AK_ROLE_TTL_POLICY="dev=1h,sre=auto"` (`5m`, `1h`, `auto`)
     /// con `AK_TTL_BATCH_WINDOW_SECS` (600, máx. 3600) y `AK_TTL_BATCH_MIN` (3, 1..1000). Un rol
     /// que no está no se agrupa. El worker la publica en la base al arrancar.
@@ -148,7 +155,13 @@ pub struct WorkerConfig {
 
 impl WorkerConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
-        Self::from_lookup(|name| std::env::var(name).ok())
+        let mut config = Self::from_lookup(|name| std::env::var(name).ok())?;
+        for (name, value) in std::env::vars() {
+            if name.starts_with(ak_broker::STATIC_ENV_PREFIX) && !value.is_empty() {
+                config.static_credentials.set(name, value);
+            }
+        }
+        Ok(config)
     }
 
     /// Lee la configuración con `lookup` (los tests no tocan el entorno del proceso, L-056).
@@ -299,6 +312,17 @@ impl WorkerConfig {
                     .collect()
             })
             .unwrap_or_default();
+        // Las fuentes del proveedor estático no pasan al agente por la lista (ADR-0048): solo el
+        // broker entrega credenciales, y con el nombre del catálogo.
+        if let Some(name) = passthrough
+            .iter()
+            .find(|n| n.starts_with(ak_broker::STATIC_ENV_PREFIX))
+        {
+            return Err(ConfigError::Invalid {
+                name: "AK_AGENT_ENV",
+                value: name.clone(),
+            });
+        }
         let mut agent_env = SandboxEnv::new();
         for name in BASE_AGENT_ENV
             .iter()
@@ -399,7 +423,17 @@ impl WorkerConfig {
         let policies_dir = get("AK_POLICIES_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("policies"));
-        let policy_env = get("AK_ENV").unwrap_or_else(|| "dev".to_owned());
+        let policy_env = get("AK_ENV").ok_or(ConfigError::Missing("AK_ENV"))?;
+        let policy_env = match policy_env.trim() {
+            env @ ("dev" | "staging" | "prod") => env.to_owned(),
+            _ => {
+                return Err(ConfigError::Invalid {
+                    name: "AK_ENV",
+                    value: policy_env,
+                });
+            }
+        };
+        let credentials_dir = get("AK_CREDENTIALS_DIR").map(PathBuf::from);
 
         let mut docker_env = SandboxEnv::new();
         for name in CLIENT_ENV {
@@ -412,6 +446,8 @@ impl WorkerConfig {
         Ok(Self {
             policies_dir,
             policy_env,
+            credentials_dir,
+            static_credentials: SandboxEnv::new(),
             quota_gate,
             worker_id: get("AK_WORKER_ID")
                 .unwrap_or_else(|| format!("ak-worker-{}", std::process::id())),
@@ -512,11 +548,60 @@ mod tests {
         }
     }
 
-    const MINIMAL: [(&str, &str); 3] = [
+    const MINIMAL: [(&str, &str); 4] = [
         ("AK_CLAUDE_BIN", "/opt/fake-claude"),
         ("AK_ROLES_DIR", "/tmp/roles"),
         ("AK_PRICE_VERSION", "abc123"),
+        ("AK_ENV", "dev"),
     ];
+
+    #[test]
+    fn ak_env_is_required_and_validated() {
+        let without: Vec<_> = MINIMAL
+            .iter()
+            .copied()
+            .filter(|(k, _)| *k != "AK_ENV")
+            .collect();
+        assert_eq!(
+            WorkerConfig::from_lookup(lookup(&without)).err(),
+            Some(ConfigError::Missing("AK_ENV"))
+        );
+        for bad in ["produccion", "Dev", "test"] {
+            let mut vars = without.clone();
+            vars.push(("AK_ENV", bad));
+            assert!(
+                matches!(
+                    WorkerConfig::from_lookup(lookup(&vars)).err(),
+                    Some(ConfigError::Invalid { name: "AK_ENV", .. })
+                ),
+                "{bad}"
+            );
+        }
+        for good in ["dev", "staging", "prod"] {
+            let mut vars = without.clone();
+            vars.push(("AK_ENV", good));
+            assert_eq!(
+                WorkerConfig::from_lookup(lookup(&vars)).unwrap().policy_env,
+                good
+            );
+        }
+    }
+
+    #[test]
+    fn static_credential_sources_never_pass_through_agent_env() {
+        let mut vars = MINIMAL.to_vec();
+        vars.extend([
+            ("AK_AGENT_ENV", "FAKE_CLAUDE_SCENARIO,AK_CRED_GITHUB_DEV"),
+            ("AK_CRED_GITHUB_DEV", "ghs_secreto"),
+        ]);
+        assert!(matches!(
+            WorkerConfig::from_lookup(lookup(&vars)).err(),
+            Some(ConfigError::Invalid {
+                name: "AK_AGENT_ENV",
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn refuses_without_explicit_claude_bin() {
