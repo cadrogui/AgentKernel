@@ -240,6 +240,124 @@ async fn the_diff_verifier_sees_hidden_changes_in_the_container(pool: PgPool) {
     assert!(docker().owned(&owner).unwrap().is_empty());
 }
 
+/// E8-S8 en el contenedor (git y `mawk` de la imagen): el diff compara la base contra el
+/// commit empujado aunque el HEAD del agente vuelva a la base (D1), y el tope de bytes ve una
+/// sola línea enorme (D2).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn published_commits_and_byte_caps_in_the_container(pool: PgPool) {
+    const BASE_COMMIT: &str = "GIT_AUTHOR_DATE='@1700000000 +0000' GIT_COMMITTER_DATE='@1700000000 +0000' git -c user.name=t -c user.email=t@t.invalid -c commit.gpgsign=false commit -q --allow-empty -m base";
+    let publish = BASE_COMMIT.replace("--allow-empty -m base", "-m publicado");
+    let build = format!(
+        "git init -q -b main && {BASE_COMMIT} && mkdir -p infra/prod && echo x > infra/prod/main.tf \
+         && git add infra && {publish}"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            &format!("{build} && git rev-parse HEAD~1 && git rev-parse HEAD"),
+        ])
+        .current_dir(tmp.path())
+        .env("HOME", tmp.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let ids = String::from_utf8(out.stdout).unwrap();
+    let mut ids = ids.lines();
+    let (base, published) = (
+        ids.next().unwrap().to_owned(),
+        ids.next().unwrap().to_owned(),
+    );
+
+    let (s, config) = docker_config("success", "256m");
+    let owner = owner_of(&s);
+    let _cleanup = Cleanup(owner.clone());
+    common::write_role(
+        &s.roles,
+        &format!(
+            "name = \"dev\"\n\
+             tools = [\"Bash\"]\n\
+             [[verifiers]]\n\
+             name = \"fixture\"\n\
+             kind = \"command\"\n\
+             run = \"{build} && git checkout -q --detach HEAD~1 && awk 'BEGIN {{ while (i++ < 300000) printf \\\"x\\\"; print \\\"\\\" }}' > min.js\"\n\
+             [[verifiers]]\n\
+             name = \"publicado\"\n\
+             kind = \"diff\"\n\
+             base = \"{base}\"\n\
+             repo = \"acme/api\"\n\
+             forbidden_paths = [\"infra/prod/\"]\n\
+             [[verifiers]]\n\
+             name = \"bytes\"\n\
+             kind = \"diff\"\n\
+             base = \"{base}\"\n\
+             max_changed_lines = 100\n\
+             max_changed_bytes = 100000\n\
+             [[profiles]]\n\
+             name = \"dev-subscription\"\n\
+             harness = \"claude_code_cli\"\n\
+             provider = \"subscription\"\n\
+             model = \"claude-sonnet-5-5\"\n\
+             max_turns = 30\n"
+        ),
+    );
+    new_issue(&pool, "Publicado en contenedor", None, 1).await;
+    let app = common::app_pool(&pool).await;
+    let pushed = published.clone();
+    let pusher = tokio::spawn(async move {
+        loop {
+            let push = ak_domain::CanonicalEvent {
+                id: ak_domain::EventId::from_uuid(uuid::Uuid::now_v7()),
+                tenant_id: ak_domain::TenantId::INTERNAL,
+                source: ak_domain::EventSource::Github,
+                kind: ak_domain::EventKind::new("push"),
+                dedupe_key: ak_domain::DedupeKey::new(uuid::Uuid::now_v7().to_string()),
+                correlation_id: ak_domain::CorrelationId::from_uuid(uuid::Uuid::now_v7()),
+                occurred_at: chrono::DateTime::from_timestamp(1_790_000_000, 0).unwrap(),
+                subject: ak_domain::Subject {
+                    repo: Some("acme/api".into()),
+                    self_actor: true,
+                    ..ak_domain::Subject::default()
+                },
+                payload: serde_json::json!({ "ref": "refs/heads/x", "after": pushed, "deleted": false }),
+                raw_ref: ak_domain::RawRef::new("github:delivery/push"),
+            };
+            if let Ok(mut conn) = app.acquire().await {
+                let _ = ak_store::events::append(&mut conn, &push).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let mut w = worker(&pool, config).await;
+    let report = w.tick().await.unwrap().runs.remove(0);
+    pusher.abort();
+
+    let verdict = report.verdict.as_ref().unwrap();
+    assert!(verdict.checks[0].passed, "{verdict:?}");
+    assert_eq!(
+        verdict.reasons(),
+        vec![
+            ak_verifiers::FailReason::ForbiddenPath,
+            ak_verifiers::FailReason::DiffTooLarge
+        ],
+        "{verdict:?}"
+    );
+    assert_eq!(verdict.checks[1].evidence["head_sha"], base);
+    assert_eq!(
+        verdict.checks[1].evidence["pushed"],
+        serde_json::json!([published])
+    );
+    assert!(
+        verdict.checks[2].evidence["changed_bytes"]
+            .as_u64()
+            .unwrap()
+            >= 300_000,
+        "{verdict:?}"
+    );
+    assert!(docker().owned(&owner).unwrap().is_empty());
+}
+
 /// Corrida `rtk_bash` en docker con `FAKE_BASH_COMMAND`: devuelve el reporte, el registro del
 /// falso y la traza guardada.
 async fn rtk_run(pool: &PgPool, command: &str) -> (ak_worker::RunReport, String, String, u64) {
