@@ -12,6 +12,7 @@
 
 mod breaker;
 mod clock;
+mod declared;
 mod liveness;
 pub mod objectives;
 pub mod quota;
@@ -41,6 +42,7 @@ pub use ak_store::runs::StalledRun;
 pub use ak_telemetry::Metrics;
 pub use breaker::{BreakerConfig, BreakerTrip};
 pub use clock::{Clock, ManualClock};
+pub use declared::{AGENT_BLOCKED_OUTCOME, DeclaredNotice};
 pub use liveness::{NEEDS_HUMAN_OUTCOME, WorkerReport};
 
 #[derive(Debug, thiserror::Error)]

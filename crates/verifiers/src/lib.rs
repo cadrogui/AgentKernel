@@ -60,6 +60,9 @@ pub enum FailReason {
     /// El worker que verificaba dejó de dar señales (murió o perdió la base): el reaper del
     /// scheduler cierra la verificación con este motivo y el issue vuelve a la cola (E8-S7).
     VerificationLost,
+    /// La corrida terminó con `AK-STATUS: blocked` (o `needs_context` sin `allow_needs_human`):
+    /// el propio agente la sabe rota y no se corre ningún verificador (ADR-0036 §1, E7-S7).
+    AgentBlocked,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

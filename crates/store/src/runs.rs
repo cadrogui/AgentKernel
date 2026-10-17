@@ -230,6 +230,24 @@ pub async fn set_driver_outcome(
     Ok(())
 }
 
+/// Estado final que declaró el agente (`AK-STATUS`, E7-S7): una sola vez y con la corrida
+/// abierta (la base lo exige). `status` es el token del estado; `reason`, dato de terceros ya
+/// redactado y acotado.
+pub async fn set_declared_status(
+    conn: &mut PgConnection,
+    id: RunId,
+    status: &str,
+    reason: &str,
+) -> Result<(), StoreError> {
+    sqlx::query("UPDATE runs SET declared_status = $2, declared_reason = $3 WHERE id = $1")
+        .bind(id.as_uuid())
+        .bind(status)
+        .bind(reason)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// `driver_outcome` de la última corrida terminada del issue, sin contar `exclude` (la corrida
 /// en curso). `None` si no hay o si no lo registró.
 pub async fn previous_driver_outcome(

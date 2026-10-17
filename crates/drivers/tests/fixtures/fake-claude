@@ -8,7 +8,7 @@
 #                         leaky_corrupt | leaky_stderr | leaky_ids | usage_limit_future |
 #                         budget_turns | api_529 | ask_human | quota_warning |
 #                         quota_warning_no_util | quota_weekly | quota_allowed |
-#                         usage_limit_no_reset | cred_echo |
+#                         usage_limit_no_reset | cred_echo | declared |
 #                         tamper | huge_output | oom | egress | rtk_bash | inject |
 #                         read_guard | pep (estos, solo dentro del sandbox Docker)
 #   FAKE_CLAUDE_AUTH      subscription | oauth_token | api_key | none   (para `auth status`)
@@ -22,6 +22,10 @@
 #   FAKE_BASH_COMMAND     comando que `rtk_bash` corre por el hook de --settings (ls -la /usr/bin)
 #   FAKE_CRED_ENV         variable que `cred_echo` imprime en stdout y stderr (GH_TOKEN)
 #   FAKE_CRED_FILE        si está, `cred_echo` además la escribe en ese archivo del cwd
+#   FAKE_CHECKPOINTS      `declared`: textos de AK-CHECKPOINT separados por `|` (`@SECRET@` →
+#                         AK_TEST_SECRET); uno por mensaje del asistente
+#   FAKE_CHECKPOINT_PAUSE `declared`: segundos entre checkpoints (0)
+#   FAKE_RESULT_TEXT      `declared`: texto final, ya escapado para JSON (`\n` = salto)
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -338,6 +342,23 @@ case "$scenario" in
             done
         fi
         cat "$here/stream/success.jsonl"
+        exit 0
+        ;;
+    declared)
+        # Checkpoints y estado final declarados (E7-S7): un mensaje del asistente por checkpoint
+        # y el `result` con FAKE_RESULT_TEXT (p. ej. la línea `AK-STATUS`).
+        head -n 1 "$here/stream/success.jsonl"
+        n=0
+        if [ -n "${FAKE_CHECKPOINTS:-}" ]; then
+            IFS='|' read -r -a cps <<< "$FAKE_CHECKPOINTS"
+            for cp in "${cps[@]}"; do
+                n=$((n + 1))
+                cp="${cp//@SECRET@/$secret}"
+                printf '{"type":"assistant","message":{"id":"msg_cp%d","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"Avance.\\nAK-CHECKPOINT: %s"}],"usage":{"input_tokens":5,"output_tokens":5}},"parent_tool_use_id":null,"session_id":"s"}\n' "$n" "$cp"
+                sleep "${FAKE_CHECKPOINT_PAUSE:-0}"
+            done
+        fi
+        printf '{"type":"result","subtype":"success","is_error":false,"num_turns":%d,"result":"%s","session_id":"s","usage":{"input_tokens":5,"output_tokens":5},"modelUsage":{"claude-sonnet-5-5":{"inputTokens":5,"outputTokens":5,"cacheReadInputTokens":0,"cacheCreationInputTokens":0}}}\n' "$((n + 1))" "${FAKE_RESULT_TEXT:-Listo.}"
         exit 0
         ;;
     usage_limit_future)

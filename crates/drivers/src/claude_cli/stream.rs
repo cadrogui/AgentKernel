@@ -8,6 +8,7 @@ use chrono::DateTime;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::declared::{CHECKPOINT_MAX_CHARS, StatusLine, checkpoint_lines, clean, status_line};
 use crate::env::SandboxEnv;
 use crate::port::{FailureKind, RunOutcome};
 use crate::usage::{READ_GUARD_MARKER, RtkGain, RunUsage, TokenCounts, TurnUsage};
@@ -165,6 +166,10 @@ pub(crate) struct StreamParser {
     read_tool_uses: HashSet<String>,
     read_guard_blocks: u64,
     quota: Vec<QuotaSample>,
+    /// `AK-CHECKPOINT` del loop principal todavía no entregados al arnés (ya limpios), y los
+    /// `(mensaje, línea)` vistos: la CLI puede repetir un bloque con el mismo id (E7-S7).
+    checkpoints: Vec<String>,
+    checkpoints_seen: HashSet<(String, String)>,
     /// Turno del loop principal que todavía puede recibir eventos (índice en `turns`).
     open_turn: Option<usize>,
     /// Entorno con el que se redacta la línea corrupta antes de recortarla: recortar
@@ -178,6 +183,7 @@ pub(crate) struct Parsed {
     pub num_turns: Option<u32>,
     pub usage: RunUsage,
     pub needs_human: Option<String>,
+    pub status: Option<StatusLine>,
 }
 
 /// Marcador con el que el agente pide criterio humano (ADR-0034 §4).
@@ -347,6 +353,9 @@ impl StreamParser {
                 self.read_tool_uses.insert(id.to_owned());
             }
         }
+        if ev.parent_tool_use_id.is_none() && ev.message.model != SYNTHETIC_MODEL {
+            self.note_checkpoints(&ev.message.id, &ev.message.content);
+        }
         if let Some(code) = ev.error {
             self.api_error = Some(ApiErrorSignal {
                 code,
@@ -379,6 +388,33 @@ impl StreamParser {
             }
         }
         true
+    }
+
+    /// Líneas `AK-CHECKPOINT:` de los bloques de texto del loop principal (E7-S7).
+    fn note_checkpoints(&mut self, message_id: &str, content: &[Value]) {
+        for block in content {
+            if block.get("type").and_then(Value::as_str) != Some("text") {
+                continue;
+            }
+            let Some(text) = block.get("text").and_then(Value::as_str) else {
+                continue;
+            };
+            for line in checkpoint_lines(text) {
+                let line = clean(line, &self.redactor, CHECKPOINT_MAX_CHARS);
+                if !line.is_empty()
+                    && self
+                        .checkpoints_seen
+                        .insert((message_id.to_owned(), line.clone()))
+                {
+                    self.checkpoints.push(line);
+                }
+            }
+        }
+    }
+
+    /// Checkpoints nuevos desde la última llamada, en orden de llegada.
+    pub fn take_checkpoints(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.checkpoints)
     }
 
     fn on_rate_limit(&mut self, value: Value) -> bool {
@@ -459,8 +495,16 @@ impl StreamParser {
             .filter(|r| !r.is_error)
             .and_then(|r| r.result.as_deref())
             .and_then(|text| needs_human_question(text, &self.redactor));
+        // Estado declarado (ADR-0036 §1): del mismo texto final, nunca de un error.
+        let status = self
+            .result
+            .as_ref()
+            .filter(|r| !r.is_error)
+            .and_then(|r| r.result.as_deref())
+            .and_then(|text| status_line(text, &self.redactor));
         Parsed {
             needs_human,
+            status,
             outcome,
             session_id: self.session_id,
             num_turns: self.result.as_ref().and_then(|r| r.num_turns),
@@ -601,6 +645,69 @@ mod tests {
             p.feed(i + 1, l);
         }
         p.finish(Some(0), String::new())
+    }
+
+    #[test]
+    fn checkpoints_come_from_main_loop_text_once_per_message() {
+        let mut env = SandboxEnv::new();
+        env.set("GH_TOKEN", "s3cr3t-valor-largo");
+        let assistant = |id: &str, parent: Option<&str>, content: serde_json::Value| {
+            serde_json::json!({"type": "assistant", "parent_tool_use_id": parent,
+                "message": {"id": id, "model": "m", "content": content}})
+            .to_string()
+        };
+        let text = |t: &str| serde_json::json!([{"type": "text", "text": t}]);
+        let lines = [
+            assistant(
+                "m1",
+                None,
+                text("Leo.\nAK-CHECKPOINT: leí el repo, sigo con tests"),
+            ),
+            // El mismo bloque repetido con el mismo id no cuenta dos veces.
+            assistant(
+                "m1",
+                None,
+                text("AK-CHECKPOINT: leí el repo, sigo con tests"),
+            ),
+            assistant("m2", Some("toolu_1"), text("AK-CHECKPOINT: del subagente")),
+            assistant(
+                "m3",
+                None,
+                serde_json::json!([{"type": "tool_use", "id": "t", "name": "Bash",
+                    "input": {"command": "echo AK-CHECKPOINT: falso"}}]),
+            ),
+            assistant(
+                "m4",
+                None,
+                text("AK-CHECKPOINT: usé s3cr3t-valor-largo\nAK-CHECKPOINT:   "),
+            ),
+        ];
+        let mut p = StreamParser::new(env);
+        let mut seen = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            p.feed(i + 1, l);
+            seen.extend(p.take_checkpoints());
+        }
+        assert_eq!(seen, ["leí el repo, sigo con tests", "usé ***"]);
+        assert!(p.take_checkpoints().is_empty());
+    }
+
+    #[test]
+    fn status_comes_only_from_a_successful_result() {
+        let result = |is_error: bool, text: &str| {
+            serde_json::json!({"type": "result", "subtype": if is_error { "error_during_execution" } else { "success" },
+                "is_error": is_error, "result": text})
+            .to_string()
+        };
+        let ok = parse(&[&result(
+            false,
+            "listo\nAK-STATUS: done_with_concerns — sin tests de carga",
+        )]);
+        let status = ok.status.unwrap();
+        assert_eq!(status.status, crate::DeclaredStatus::DoneWithConcerns);
+        assert_eq!(status.reason, "sin tests de carga");
+        assert_eq!(parse(&[&result(true, "AK-STATUS: done — ok")]).status, None);
+        assert_eq!(parse(&[&result(false, "sin línea")]).status, None);
     }
 
     #[test]

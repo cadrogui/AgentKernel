@@ -13,6 +13,7 @@ compile_error!("la feature `mutation-testing` saca la medición de la pila: solo
 
 mod capabilities;
 mod claude_cli;
+mod declared;
 mod decorators;
 mod env;
 mod factory;
@@ -26,6 +27,10 @@ mod usage;
 
 pub use capabilities::{CacheBreakpoints, Capabilities, PromptLayer};
 pub use claude_cli::{ClaudeCodeCli, usage_from_stream};
+pub use declared::{
+    CHECKPOINT_MARKER, CHECKPOINT_MAX_CHARS, CHECKPOINT_MAX_PER_RUN, CHECKPOINT_MIN_INTERVAL,
+    Checkpoint, Declared, DeclaredStatus, STATUS_MARKER, STATUS_MAX_CHARS, StatusLine,
+};
 pub use decorators::{
     BudgetGate, BudgetGuardDecorator, BudgetScope, ExecutionStack, Layers, LedgerSink,
     LedgerStatus, MeteredRun, MeteringDecorator, RedactionDecorator, RetryDecorator, StackDeps,

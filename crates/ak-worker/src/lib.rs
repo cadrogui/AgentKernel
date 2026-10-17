@@ -25,19 +25,19 @@ use ak_domain::{
     IssueState, RawRef, RunId, Subject, TenantId,
 };
 use ak_drivers::{
-    BudgetGate, CacheBreakpoints, CancelFlag, Capabilities, ExecutionPort, ExecutionStack,
-    FactoryConfig, FactoryError, FailureKind, HealthError, HostLauncher, Launcher, LedgerContext,
-    LedgerSink, LedgerStatus, MeteredRun, Mount, Profile, ProfileFactory, PromptLayer, Role,
-    RoleBreaker, RoleDirective, RunOutcome, RunRequest, RunResult, RunUsage, SandboxEnv,
-    SandboxHandle, StackDeps, usage_from_stream,
+    BudgetGate, CHECKPOINT_MAX_CHARS, CacheBreakpoints, CancelFlag, Capabilities, Checkpoint,
+    DeclaredStatus, ExecutionPort, ExecutionStack, FactoryConfig, FactoryError, FailureKind,
+    HealthError, HostLauncher, Launcher, LedgerContext, LedgerSink, LedgerStatus, MeteredRun,
+    Mount, Profile, ProfileFactory, PromptLayer, Role, RoleBreaker, RoleDirective, RunOutcome,
+    RunRequest, RunResult, RunUsage, SandboxEnv, SandboxHandle, StackDeps, usage_from_stream,
 };
 use ak_ledger::{EntryDraft, LedgerError, LedgerRepository, PriceTable, PriceVersion, price};
 use ak_rules::{ConfigError as RoutingError, Router, RouterConsumer};
 use ak_scheduler::objectives::{MetricSources, ObjectiveTracker};
 use ak_scheduler::quota::{QuotaRun, UsageLimitSignal};
 use ak_scheduler::{
-    BreakerConfig, Checkout, Heartbeat, JobOutcome, Lease, LeaseConfig, Metrics, Scheduler,
-    SchedulerConfig, SchedulerError, WorkerId,
+    BreakerConfig, Checkout, DeclaredNotice, Heartbeat, JobOutcome, Lease, LeaseConfig, Metrics,
+    Scheduler, SchedulerConfig, SchedulerError, WorkerId,
 };
 use ak_store::issue_events::IssueEventRecord;
 use ak_store::objects::{FsObjectStore, ObjectStore, ObjectStoreError};
@@ -45,15 +45,15 @@ use ak_store::pauses;
 use ak_store::quota;
 use ak_store::runs::{RecoveryCandidate, SandboxRef};
 use ak_store::{
-    PgPool, StoreError, bus, events, issue_events, issues, jobs, runs, traces, verifications,
-    workers,
+    PgPool, StoreError, bus, checkpoints, events, issue_events, issues, jobs, runs, traces,
+    verifications, workers,
 };
 use ak_supervisor::{
     CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerLauncher, Removal, pep, read_guard, rtk,
 };
 use ak_verifiers::{
-    BasePins, GithubApi, HeadRef, HeadRefSource, SandboxExec, Suite, SuiteDeps, VerifierSpec,
-    VerifyContext,
+    BasePins, CheckResult, FailReason, GithubApi, HeadRef, HeadRefSource, SandboxExec, Suite,
+    SuiteDeps, VerifierSpec, VerifyContext,
 };
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -1092,6 +1092,14 @@ impl Worker {
         // recuperación lo lee de la base.
         let (spawned_tx, spawned_rx) = std::sync::mpsc::channel();
         let recorder = tokio::spawn(record_sandbox(self.pool.clone(), lease.run_id, spawned_rx));
+        // Checkpoints (E7-S7): se guardan y publican apenas llegan, con la corrida abierta.
+        let (checkpoint_tx, checkpoint_rx) = std::sync::mpsc::channel();
+        let checkpoint_recorder = tokio::spawn(record_checkpoints(
+            self.scheduler.clone(),
+            lease.clone(),
+            redactor.clone(),
+            checkpoint_rx,
+        ));
         let runner = Arc::clone(&role);
         let driver = self.driver;
         let metering_removed = self.metering_removed();
@@ -1111,10 +1119,12 @@ impl Worker {
             match prepared {
                 Ok(mut request) => {
                     request.on_spawn = Some(spawned_tx);
+                    request.on_checkpoint = Some(checkpoint_tx);
                     stack.run(&request)
                 }
                 Err(message) => {
                     drop(spawned_tx);
+                    drop(checkpoint_tx);
                     stack.record_unlaunched(message)
                 }
             }
@@ -1122,6 +1132,9 @@ impl Worker {
         .await;
         // El pedido (y con él el aviso) se soltó al terminar el driver.
         let sandbox = recorder.await.ok().flatten();
+        // El pedido (y con él el emisor) se soltó al terminar el driver: esto ya terminó o
+        // termina con lo último que llegó, antes de cerrar la corrida.
+        let checkpoints_stored = checkpoint_recorder.await.unwrap_or(0);
         let (mut result, ledger) = match joined {
             Ok(metered) => split(metered),
             Err(err) => {
@@ -1135,6 +1148,15 @@ impl Worker {
                 )
             }
         };
+        let dropped = result.declared.checkpoints_dropped;
+        if dropped > 0 {
+            self.scheduler
+                .metrics()
+                .checkpoints_dropped_total
+                .with_label_values(&[lease.role.as_str()])
+                .inc_by(u64::from(dropped));
+        }
+        tracing::debug!(run_id = %lease.run_id, stored = checkpoints_stored, dropped, "checkpoints de la corrida");
         if let Some(handle) = &sandbox {
             let panicked = matches!(
                 result.outcome,
@@ -1206,9 +1228,58 @@ impl Worker {
             }
             _ => None,
         };
-        let driver_outcome = match &needs_human {
-            Some(_) => ak_scheduler::NEEDS_HUMAN_OUTCOME.to_owned(),
-            None => result.outcome.to_string(),
+        // `AK-STATUS` (ADR-0036 §1): con la misma condición que `AK-NEEDS-HUMAN`. El token ya
+        // está validado por el driver; el motivo es dato y nunca decide nada.
+        let status_eligible = !context_failed
+            && !quota_deferred
+            && result.retry.is_none()
+            && matches!(result.outcome, RunOutcome::Completed | RunOutcome::MaxTurns);
+        let declared = result.declared.status.take().filter(|_| status_eligible);
+        let mut needs_human = needs_human;
+        let mut agent_blocked = None;
+        let mut notice = None;
+        if needs_human.is_none()
+            && let Some(line) = &declared
+        {
+            match line.status {
+                DeclaredStatus::NeedsContext if role.agent.allow_needs_human => {
+                    needs_human = Some(if line.reason.is_empty() {
+                        NEEDS_CONTEXT_FALLBACK.to_owned()
+                    } else {
+                        line.reason.clone()
+                    });
+                }
+                DeclaredStatus::NeedsContext | DeclaredStatus::Blocked => {
+                    agent_blocked = Some(line.clone());
+                    notice = Some(DeclaredNotice::AgentBlocked);
+                }
+                DeclaredStatus::DoneWithConcerns => notice = Some(DeclaredNotice::Concerns),
+                DeclaredStatus::Done => {}
+            }
+        }
+        if status_eligible
+            && declared.is_none()
+            && needs_human.is_none()
+            && result.outcome == RunOutcome::Completed
+        {
+            self.scheduler
+                .metrics()
+                .missing_status_total
+                .with_label_values(&[lease.role.as_str()])
+                .inc();
+        }
+        if let Some(line) = &declared
+            && let Err(err) = self
+                .scheduler
+                .record_declared_status(&lease, line.status.as_str(), &line.reason)
+                .await
+        {
+            tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo guardar el estado declarado");
+        }
+        let driver_outcome = match (&needs_human, &agent_blocked) {
+            (Some(_), _) => ak_scheduler::NEEDS_HUMAN_OUTCOME.to_owned(),
+            (None, Some(_)) => ak_scheduler::AGENT_BLOCKED_OUTCOME.to_owned(),
+            (None, None) => result.outcome.to_string(),
         };
         match self.pool.acquire().await {
             Ok(mut conn) => {
@@ -1290,6 +1361,9 @@ impl Worker {
             JobOutcome::ProviderUnavailable { retry_after }
         } else if quota_deferred {
             JobOutcome::QuotaDeferred
+        } else if agent_blocked.is_some() {
+            // El agente se declaró `blocked`: falla del agente sin verificar (ADR-0036 §1).
+            JobOutcome::Failed
         } else {
             job_outcome_for(&result.outcome)
         };
@@ -1321,6 +1395,51 @@ impl Worker {
             Err(err) => return Err(err.into()),
         };
         report.issue_state = Some(finished.issue);
+        if let Some(kind) = notice
+            && let Some(line) = &declared
+            && let Err(err) = self
+                .scheduler
+                .notify_declared(&lease, kind, line.status.as_str(), &line.reason)
+                .await
+        {
+            tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo avisar el estado declarado");
+        }
+        if let Some(line) = &agent_blocked
+            && finished.issue == IssueState::Verifying
+        {
+            // Sin verificadores: el veredicto lo da la propia declaración, con el motivo como
+            // evidencia (dato, cercado en L2 del wake siguiente). Cuenta un intento y el breaker.
+            let verdict = Verdict {
+                passed: false,
+                checks: vec![CheckResult {
+                    name: "declared_status".to_owned(),
+                    kind: "declared_status".to_owned(),
+                    passed: false,
+                    reason: Some(FailReason::AgentBlocked),
+                    evidence: serde_json::json!({
+                        "declared": line.status.as_str(),
+                        "reason": line.reason,
+                    }),
+                }],
+            };
+            let state = match self
+                .scheduler
+                .record_verification(lease.run_id, lease.issue_id, false, &verdict.to_json())
+                .await
+            {
+                Ok(state) => state,
+                Err(SchedulerError::VerificationLost { .. }) => {
+                    report.lease_lost = true;
+                    report.verdict = Some(verdict);
+                    return Ok(report);
+                }
+                Err(err) => return Err(err.into()),
+            };
+            tracing::info!(run_id = %lease.run_id, issue_id = %lease.issue_id, issue_state = ?state, "la corrida se declaró blocked: sin verificar");
+            report.issue_state = Some(state);
+            report.verdict = Some(verdict);
+            return Ok(report);
+        }
         if finished.issue == IssueState::Verifying {
             // La verificación tiene su propio lease (E8-S7): el latido la sostiene; si el
             // worker muere, el reaper del scheduler la cierra y el issue vuelve a la cola.
@@ -1371,6 +1490,16 @@ impl Worker {
                 issue_state = ?state,
                 "verificación"
             );
+            if !verdict.passed && declared.as_ref().map(|l| l.status) == Some(DeclaredStatus::Done)
+            {
+                // Sobreconfianza del rol: dijo `done` y el verificador lo rechazó (ADR-0036 §1).
+                self.scheduler
+                    .metrics()
+                    .status_mismatch_total
+                    .with_label_values(&[lease.role.as_str()])
+                    .inc();
+                tracing::warn!(run_id = %lease.run_id, role = %lease.role, "status_mismatch: AK-STATUS done rechazado por el verificador");
+            }
             report.issue_state = Some(state);
             report.verdict = Some(verdict);
         }
@@ -1672,6 +1801,7 @@ impl Worker {
             events,
             rejected_project_fields: rejected,
             // Solo en el wake que sigue a una reapertura humana (ADR-0034 §4).
+            last_checkpoint: checkpoints::last_for_issue(&mut conn, issue.id, lease.run_id).await?,
             human_exchange: match &issue.needs_human_question {
                 Some(question) if answers_needs_human => Some(HumanExchange {
                     question: question.clone(),
@@ -1902,6 +2032,8 @@ impl Worker {
             mounts,
             on_spawn: None,
             on_turn: None,
+            on_checkpoint: None,
+            checkpoint_interval: self.config.checkpoint_interval,
             credentials,
         })
     }
@@ -2064,6 +2196,46 @@ impl Worker {
     }
 }
 
+/// Pregunta de un `AK-STATUS: needs_context` sin motivo, con `allow_needs_human`.
+const NEEDS_CONTEXT_FALLBACK: &str = "el agente pidió más contexto sin decir cuál";
+
+/// Guarda cada checkpoint que avisa el arnés (E7-S7) mientras la corrida sigue, hasta que el
+/// pedido suelta el emisor. El texto se vuelve a redactar con el redactor de la corrida (L-471)
+/// y el `seq` lo lleva esta función: una fila que no entró no deja un hueco. Devuelve cuántos
+/// guardó. Un error de la base se loguea y no corta la corrida.
+async fn record_checkpoints(
+    scheduler: Scheduler,
+    lease: Lease,
+    redactor: SandboxEnv,
+    received: std::sync::mpsc::Receiver<Checkpoint>,
+) -> u32 {
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let mut stored = 0u32;
+        while let Ok(checkpoint) = received.recv() {
+            let text: String = redactor
+                .redact(&checkpoint.text)
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(CHECKPOINT_MAX_CHARS)
+                .collect();
+            let text = text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            match runtime.block_on(scheduler.record_checkpoint(&lease, stored + 1, text)) {
+                Ok(()) => stored += 1,
+                Err(err) => {
+                    tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo guardar el checkpoint");
+                }
+            }
+        }
+        stored
+    })
+    .await
+    .unwrap_or(0)
+}
+
 /// Espera el aviso del arnés y guarda en `runs` qué matar de la corrida (deuda R2).
 async fn record_sandbox(
     pool: PgPool,
@@ -2176,6 +2348,7 @@ fn failed_result(kind: FailureKind, usage: RunUsage) -> RunResult {
         handoff: None,
         retry: None,
         needs_human: None,
+        declared: ak_drivers::Declared::default(),
     }
 }
 

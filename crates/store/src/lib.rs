@@ -11,6 +11,7 @@ pub mod api_keys;
 pub mod bus;
 pub mod cache;
 pub mod channel_threads;
+pub mod checkpoints;
 mod codec;
 pub mod credentials;
 pub mod events;

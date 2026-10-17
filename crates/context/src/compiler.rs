@@ -6,8 +6,8 @@ use sha2::{Digest, Sha256};
 
 use crate::ContextError;
 use crate::providers::{
-    CoveredEvents, IssueTask, L0Provider, L1Provider, L2Provider, PreviousHandoff, ProjectBrief,
-    ProjectIdentity, RoleCharter, RoleIdentity, RoleTools,
+    CoveredEvents, IssueTask, L0Provider, L1Provider, L2Provider, PreviousCheckpoint,
+    PreviousHandoff, ProjectBrief, ProjectIdentity, RoleCharter, RoleIdentity, RoleTools,
 };
 use crate::role::RoleContext;
 use crate::section::{Layer, ProjectContext, Section, WakeContext};
@@ -196,6 +196,7 @@ impl ContextCompiler {
             .l1(ProjectBrief)
             .l2(IssueTask)
             .l2(PreviousHandoff)
+            .l2(PreviousCheckpoint)
             .l2(CoveredEvents)
             .build()
     }
