@@ -16,8 +16,8 @@ use std::future::Future;
 
 use ak_domain::{
     Comparator, CorrelationId, EventId, EventSource, IssueEvent, IssueId, IssueState,
-    ObjectiveStatus, PlanTrigger, PlanningDecision, PlanningLimits, RiskClass, RunId, ValidPlan,
-    decide_planning, key_result_regressed,
+    ObjectiveStatus, PlanTrigger, PlanningDecision, PlanningLimits, RiskClass, RunId, SkipReason,
+    ValidPlan, decide_planning, key_result_regressed,
 };
 use ak_store::bus::Consumer;
 use ak_store::events::StoredEvent;
@@ -183,6 +183,12 @@ impl PlannerConsumer {
         };
         if let PlanningDecision::Skip(reason) = decision {
             return Ok(skip(reason.as_str()));
+        }
+        // Sin cupo, todo plan es inválido (pide al menos un issue): serían dos corridas
+        // perdidas y un `planning.failed`. Pasa, p. ej., con el cupo lleno de issues `blocked`.
+        let active = planning::active_linked_issues(conn, objective.id).await?;
+        if active >= i64::from(self.config.limits.max_issues) {
+            return Ok(skip(SkipReason::NoSlots.as_str()));
         }
         let title: String = format!("Planificar el objetivo «{}»", objective.title)
             .chars()
@@ -672,10 +678,9 @@ pub async fn brief(
             issue.role
         ));
     }
+    // Solo datos: el schema y las instrucciones viven en el charter del rol (L0, invariante 1).
     out.push_str(&format!(
-        "\nCupo: como máximo {slots} issues nuevos. Roles válidos: {}.\n\
-         Respondé solo con un objeto JSON {{\"issues\": [{{\"title\", \"body\", \"acceptance\": [..], \
-         \"role\", \"risk_hint\"?, \"depends_on\"?: [índices anteriores]}}]}}.\n",
+        "\nCupo: como máximo {slots} issues nuevos. Roles válidos: {}.\n",
         roles.join(", ")
     ));
     Ok(Some(out))

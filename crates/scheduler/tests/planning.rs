@@ -457,6 +457,31 @@ async fn closing_every_issue_without_meeting_the_kr_triggers_one_replanning(pool
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_full_objective_is_not_planned(pool: PgPool) {
+    // Sin cupo, ningún plan es válido: no se gastan dos corridas para terminar en `failed`.
+    let h = Harness::new(pool, PlanningLimits::new(3600, 5, 2).unwrap()).await;
+    let objective = h.objective(5.0, 30).await;
+    h.pump().await;
+    h.run_planner(&plan(vec![issue("Uno", vec![])])).await;
+    // Un issue más del objetivo (p. ej. a la espera de un humano) llena el cupo de 2.
+    linked_issue(&h.app, objective, DEV, 0).await;
+    h.clock.advance(Duration::from_secs(2 * 3600));
+    h.emit(
+        objective,
+        "objective.stalled",
+        json!({"objective_id": objective}),
+    )
+    .await;
+    let out = h.pump().await;
+    assert_eq!(
+        of(&out, "objective.stalled")["reason"],
+        "no_slots",
+        "{out:?}"
+    );
+    assert_eq!(h.scalar("SELECT count(*) FROM objective_plans").await, 1);
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn a_plan_that_repeats_an_active_issue_reuses_it(pool: PgPool) {
     let h = Harness::new(pool, PlanningLimits::new(3600, 5, 2).unwrap()).await;
     let objective = h.objective(5.0, 30).await;

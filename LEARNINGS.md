@@ -1412,3 +1412,18 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: antes de cada commit, `cargo fmt --all` y `cargo clippy --workspace --all-targets -- -D warnings` en el entorno propio; todo archivo (también del scratchpad) con Write. Un merge se commitea con `-F <mensaje con el trailer Co-Authored-By>`, nunca `--no-edit`; corregirlo después con `--amend` (y menos con `--no-verify`, que la guarda rechazó con razón) no es una salida.
 - Trigger: `git commit` en un worktree con el hook instalado.
 - Aplicaciones: 1
+
+### L-590 · Un disparador sin cupo gastaba dos corridas para terminar en `planning.failed` · 2026-10-17 · estado: ACTIVA
+- Síntoma (QA de E8-S4): con el objetivo lleno de issues activos (p. ej. `blocked`, que ocupan cupo y no son trabajo vivo), `objective.exhausted` o `objective.stalled` creaban una planificación con cupo 0; `parse_plan` exige al menos un issue, así que las dos corridas del planner fallaban siempre.
+- Causa raíz: el consumidor decidía con los topes de planes e intervalo, pero el cupo de issues solo se miraba al validar la salida, después de gastar la corrida.
+- Regla: toda condición que hace imposible el éxito de una corrida se comprueba antes de crear el trabajo (descartar con motivo registrado), no al validar su salida.
+- Trigger: un tope que se valida en `parse_*` o en el veredicto y que ya se conoce al programar.
+- Aplicaciones: 1
+
+### L-591 · La salida de un agente que se vuelve texto de otro agente se limpia al validarla · 2026-10-17 · estado: ACTIVA
+- Síntoma (QA de E8-S4): un título del plan con `\n` partía la línea del estado compacto del próximo planner (`- [done] ...` falso) y los criterios con `\n` agregaban viñetas al cuerpo; el brief además repetía en `ak-scheduler` instrucciones del charter.
+- Causa raíz: `parse_plan` solo acotaba largo y vacío; la cerca de L2 neutraliza bidi y control salvo `\n`/`\t`, así que el salto de línea pasaba.
+- Regla: los campos de una línea que propone un agente (título, rol, criterios) pasan control → espacio al validarse; el cuerpo conserva `\n`/`\t`. Lo que arma el plano de control para un agente es dato; las instrucciones viven en el charter (L0). Los scripts del scratchpad también se escriben con Write (yo usé `cat > env.sh <<EOF`, L-554).
+- Trigger: un campo validado por el plano de control que termina en el prompt de otra corrida.
+- Aplicaciones: 1
+

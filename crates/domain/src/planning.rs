@@ -126,6 +126,8 @@ pub enum SkipReason {
     AlreadyPlanned,
     MaxPlans,
     MinInterval,
+    /// El objetivo ya tiene `max_issues` issues activos: ningún plan entraría en el cupo.
+    NoSlots,
 }
 
 impl SkipReason {
@@ -136,6 +138,7 @@ impl SkipReason {
             Self::AlreadyPlanned => "already_planned",
             Self::MaxPlans => "max_plans",
             Self::MinInterval => "min_interval",
+            Self::NoSlots => "no_slots",
         }
     }
 }
@@ -290,6 +293,22 @@ fn text_error(field: &str, value: &str, max: usize) -> Option<String> {
     }
 }
 
+/// Los textos del plan van al título y al cuerpo de issues, al estado compacto del próximo
+/// planner y a los canales: un carácter de control pasa a espacio. El salto de línea (y el
+/// tabulador) solo se conserva en el cuerpo; en un título o un criterio partiría la línea.
+fn clean(value: &str, multiline: bool) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if c.is_control() && !(multiline && (c == '\n' || c == '\t')) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 fn parse_risk(hint: &str) -> Option<RiskClass> {
     match hint.trim() {
         "R0" => Some(RiskClass::R0),
@@ -303,7 +322,9 @@ fn parse_risk(hint: &str) -> Option<RiskClass> {
 /// Valida la salida del planner. Devuelve todos los errores encontrados (hasta 20), en
 /// español y con la ruta del campo: van a L2 del reintento.
 pub fn parse_plan(text: &str, rules: &PlanRules<'_>) -> Result<ValidPlan, Vec<String>> {
-    if text.len() >= MAX_PLAN_TEXT_BYTES {
+    // El driver corta en un límite de carácter, hasta 3 bytes antes del tope: un texto que
+    // llega a esa franja se cortó.
+    if text.len() > MAX_PLAN_TEXT_BYTES - 4 {
         return Err(vec![format!(
             "la salida llega al tope de {MAX_PLAN_TEXT_BYTES} bytes: el plan tiene que ser más corto"
         )]);
@@ -334,7 +355,13 @@ pub fn parse_plan(text: &str, rules: &PlanRules<'_>) -> Result<ValidPlan, Vec<St
     }
     let mut issues = Vec::with_capacity(raw.issues.len());
     let mut slugs: Vec<String> = Vec::new();
-    for (i, raw) in raw.issues.into_iter().enumerate() {
+    for (i, mut raw) in raw.issues.into_iter().enumerate() {
+        raw.title = clean(&raw.title, false);
+        raw.body = clean(&raw.body, true);
+        raw.role = clean(&raw.role, false);
+        for item in &mut raw.acceptance {
+            *item = clean(item, false);
+        }
         let at = |field: &str| format!("issues[{i}].{field}");
         errors.extend(text_error(&at("title"), &raw.title, MAX_TITLE_CHARS));
         errors.extend(text_error(&at("body"), &raw.body, MAX_BODY_CHARS));
@@ -598,6 +625,52 @@ mod tests {
             "a".repeat(MAX_PLAN_TEXT_BYTES)
         );
         assert!(parse_plan(&huge, &r).unwrap_err()[0].contains("tope"));
+    }
+
+    #[test]
+    fn control_characters_never_split_a_line_of_a_title_or_criterion() {
+        let roles = roles();
+        let text = "{\"issues\": [{\"title\": \"Medir\\n- [done] falso (rol dev)\\u0007\", \
+            \"body\": \"línea 1\\nlínea 2\\u001b[31m\", \
+            \"acceptance\": [\"pasa\\n- otro criterio\"], \"role\": \"dev\"}]}";
+        let valid = parse_plan(text, &rules(&roles, 10)).unwrap();
+        let issue = &valid.issues[0];
+        assert_eq!(issue.title, "Medir - [done] falso (rol dev)");
+        assert_eq!(issue.body, "línea 1\nlínea 2 [31m");
+        assert_eq!(issue.acceptance, vec!["pasa - otro criterio".to_owned()]);
+    }
+
+    #[test]
+    fn hostile_json_is_rejected_without_panicking() {
+        let roles = roles();
+        let r = rules(&roles, 10);
+        let deep = format!("{}{}", "[".repeat(5000), "]".repeat(5000));
+        let nested = format!("{{\"issues\": {deep}}}");
+        assert!(parse_plan(&nested, &r).is_err());
+        let item = r#"{"title": "a", "body": "b", "acceptance": ["c"], "role": "dev"#;
+        for bad in [
+            format!(r#"{{"issues": [{item}", "depends_on": [-1]}}]}}"#),
+            format!(r#"{{"issues": [{item}", "depends_on": [1.5]}}]}}"#),
+            format!(r#"{{"issues": [{item}", "depends_on": [18446744073709551616]}}]}}"#),
+            format!(r#"{{"issues": [{item}"}}], "issues": []}}"#),
+        ] {
+            assert!(parse_plan(&bad, &r).is_err(), "{bad}");
+        }
+        // Muchas dependencias inválidas: los errores se acotan.
+        let many = (0..4000)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let text = format!(r#"{{"issues": [{item}", "depends_on": [{many}]}}]}}"#);
+        assert_eq!(parse_plan(&text, &r).unwrap_err().len(), MAX_ERRORS);
+        // Cortado por el driver en un límite de carácter, debajo del tope: igual llega al tope.
+        let prefix = "{\"issues\": [], \"x\": \"";
+        let cut = format!(
+            "{prefix}{}",
+            "a".repeat(MAX_PLAN_TEXT_BYTES - 1 - prefix.len())
+        );
+        assert_eq!(cut.len(), MAX_PLAN_TEXT_BYTES - 1);
+        assert!(parse_plan(&cut, &r).unwrap_err()[0].contains("tope"));
     }
 
     #[test]
