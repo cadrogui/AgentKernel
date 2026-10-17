@@ -135,12 +135,21 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let reconcile = reconcile_config_from_env()?;
     let liveness = liveness_config_from_env()?;
     let retirement = retirement::RetirementConfig::from_env()?;
-    let digest_tick = match std::env::var("AK_EFFICIENCY_DIGEST") {
-        Ok(v) if v.trim() == "off" => None,
-        _ => Some(positive_secs(
+    let digest_tick = match std::env::var("AK_EFFICIENCY_DIGEST")
+        .as_deref()
+        .map(str::trim)
+    {
+        Ok("off") => None,
+        Ok("on" | "") | Err(std::env::VarError::NotPresent) => Some(positive_secs(
             "AK_EFFICIENCY_DIGEST_TICK_SECS",
             DEFAULT_DIGEST_TICK,
         )?),
+        Ok(other) => {
+            return Err(
+                format!("valor inválido en AK_EFFICIENCY_DIGEST: {other:?} (on|off)").into(),
+            );
+        }
+        Err(err) => return Err(format!("AK_EFFICIENCY_DIGEST: {err}").into()),
     };
     let metrics = ak_telemetry::Metrics::new()?;
     let (stop, stopped) = tokio::sync::watch::channel(false);

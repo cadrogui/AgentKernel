@@ -118,3 +118,64 @@ async fn the_default_day_is_the_previous_closed_utc_day(pool: PgPool) {
     assert!(report.emitted.is_empty());
     assert!(digests(&app).await.is_empty());
 }
+
+/// QA de E5-S4: dos servers que emiten a la vez el digest del mismo día dejan uno por tenant y
+/// ninguno de los dos falla (el lock de `event_seq` serializa el chequeo del dedupe).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn two_servers_emitting_at_once_leave_one_digest_per_tenant(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let setup = common::scheduler(
+        app.clone(),
+        config(Duration::from_secs(60), Duration::from_secs(10), 3),
+    );
+    let tenants = [tenant(), tenant(), tenant()];
+    for t in tenants {
+        issue_from_event(&app, t).await;
+    }
+    setup.schedule_actionable().await.unwrap();
+    let mut leases = Vec::new();
+    for _ in tenants {
+        let lease = setup.checkout(&WorkerId::new("w")).await.unwrap().unwrap();
+        setup.start_run(&lease).await.unwrap();
+        leases.push(lease);
+    }
+    for lease in &leases {
+        setup.finish(lease, JobOutcome::InfraFailure).await.unwrap();
+    }
+    let active: i64 = sqlx::query_scalar("SELECT count(DISTINCT tenant_id) FROM runs")
+        .fetch_one(&app)
+        .await
+        .unwrap();
+    assert_eq!(active, 3, "una corrida por tenant");
+    let today: NaiveDate = sqlx::query_scalar("SELECT (now() AT TIME ZONE 'UTC')::date")
+        .fetch_one(&app)
+        .await
+        .unwrap();
+    let a = common::scheduler(
+        app_pool(&pool, 2).await,
+        config(Duration::from_secs(60), Duration::from_secs(10), 3),
+    );
+    let b = common::scheduler(
+        app_pool(&pool, 2).await,
+        config(Duration::from_secs(60), Duration::from_secs(10), 3),
+    );
+    for _ in 0..5 {
+        let (ra, rb) = tokio::join!(
+            a.emit_efficiency_digest_for(today),
+            b.emit_efficiency_digest_for(today)
+        );
+        let (ra, rb) = (ra.unwrap(), rb.unwrap());
+        assert_eq!(ra.emitted.len() + ra.duplicates, tenants.len());
+        assert_eq!(rb.emitted.len() + rb.duplicates, tenants.len());
+    }
+    let all = digests(&app).await;
+    assert_eq!(
+        all.len(),
+        tenants.len(),
+        "uno por tenant, no uno por server"
+    );
+    let mut owners: Vec<uuid::Uuid> = all.iter().map(|(t, _)| *t).collect();
+    owners.sort();
+    owners.dedup();
+    assert_eq!(owners.len(), tenants.len());
+}
