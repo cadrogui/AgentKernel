@@ -539,3 +539,9 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   832 tests y 28 de sandbox en verde. Riesgos en ADR-0042: la subida de clase por el PEP lee un log que el agente puede borrar; en R2 hay que declarar `diff` con `repo` y también `github_checks`; `AK_GITHUB_SELF_APP_IDS` tiene que estar en el server y en el worker. Uso: semana 53 %, sesión 81 %: no se lanza nada nuevo hasta el reinicio de las 3:30.
 - **Mergeada E5-S4**: QA la había devuelto y aprobó la corrección (`issues.done_at` y `runs.progressed_at` por trigger; `role_efficiency` bajó de 1 s a 5–20 ms con 300k filas). Los conflictos de docs con E8-S8 se resolvieron conservando los dos lados. `just test` sobre el árbol combinado: 848 pasados, 0 fallidos. El `ignore` de `efficiency.*` en `policies/routing.toml` queda como borrador.
 - **Resumen del 16–17/10:** entraron a main E4-S6, E3-S6, E7-S5, E6-S4, E8-S1, E6-S5, E3-S2, E8-S7, las decisiones del usuario, E4-S4, E8-S5, E6-S3+E7-S2, E7-S7, E8-S4, E8-S8 y E5-S4. Fase 1 restante: E3-S4, E8-S2, E4-S7, E7-S4, E7-S6, E9-S3 (y E3-S2b si se ratifica H18). Sin agentes activos.
+
+### 2026-10-17 (madrugada; sesión reiniciada; uso semanal 54 %, sesión 2 %)
+- **Tanda 8 lanzada:**
+  - E3-S4, herramientas largas (ADR-0057, L-620+, 2026101805xxxx, 5470);
+  - E8-S2, canary y rollback (ADR-0058, L-630+, 2026101806xxxx, 5471);
+  - E4-S7, failover a la API, apagado por defecto (ADR-0059, L-640+, 2026101807xxxx, 5472).
