@@ -152,62 +152,6 @@ async fn at_most_twenty_checkpoints_per_run(pool: PgPool) {
     assert_eq!(sqlstate(&err).as_deref(), Some("23514"), "{err}");
 }
 
-/// El último checkpoint de la corrida anterior es el rastro del wake siguiente; una corrida
-/// anterior sin checkpoints no muestra uno más viejo.
-#[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn the_trail_is_the_last_checkpoint_of_the_previous_run(pool: PgPool) {
-    let app = app(&pool).await;
-    let first = open_run(&pool).await;
-    let issue: Uuid = sqlx::query_scalar("SELECT issue_id FROM runs WHERE id = $1")
-        .bind(first.as_uuid())
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    let issue = ak_domain::IssueId::from_uuid(issue);
-    let mut conn = app.acquire().await.unwrap();
-    checkpoints::insert(&mut conn, first, 1, "uno")
-        .await
-        .unwrap();
-    checkpoints::insert(&mut conn, first, 2, "dos")
-        .await
-        .unwrap();
-    let current = RunId::from_uuid(Uuid::new_v4());
-    assert_eq!(
-        checkpoints::last_for_issue(&mut conn, issue, current)
-            .await
-            .unwrap(),
-        None,
-        "una corrida abierta no deja rastro"
-    );
-    close(&pool, first).await;
-    assert_eq!(
-        checkpoints::last_for_issue(&mut conn, issue, current)
-            .await
-            .unwrap()
-            .as_deref(),
-        Some("dos")
-    );
-    // Otra corrida del mismo issue, terminada y sin checkpoints, tapa el rastro viejo.
-    let second: Uuid = sqlx::query_scalar(
-        "INSERT INTO runs (tenant_id, job_id, issue_id, role, worker_id, issue_state_at_start,
-             started_at)
-         SELECT tenant_id, job_id, issue_id, role, 'w', 'leased', now() + interval '1 second'
-         FROM runs WHERE id = $1
-         RETURNING id",
-    )
-    .bind(first.as_uuid())
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    close(&pool, RunId::from_uuid(second)).await;
-    assert_eq!(
-        checkpoints::last_for_issue(&mut conn, issue, current)
-            .await
-            .unwrap(),
-        None
-    );
-}
-
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn the_declared_status_is_written_once_on_an_open_run(pool: PgPool) {
     let app = app(&pool).await;

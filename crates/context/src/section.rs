@@ -227,9 +227,6 @@ pub struct WakeContext {
     /// Pregunta `AK-NEEDS-HUMAN` de la corrida anterior y la respuesta de la reapertura
     /// (ADR-0034 §4). Las dos son datos: van cercadas, nunca como instrucción.
     pub human_exchange: Option<HumanExchange>,
-    /// Último `AK-CHECKPOINT` de la corrida anterior del issue (E7-S7): lo escribió el agente,
-    /// así que va cercado como dato.
-    pub last_checkpoint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

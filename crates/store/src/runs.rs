@@ -330,6 +330,129 @@ pub async fn set_profile(
     Ok(())
 }
 
+/// Corrida anterior del mismo issue, para la política resume vs handoff (E4-S4, ADR-0051).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreviousRunRecord {
+    pub id: RunId,
+    /// Dueña del directorio de trabajo: la propia o la que esta reanudó.
+    pub workspace_run_id: RunId,
+    pub session_ref: Option<String>,
+    pub ended_at: DateTime<Utc>,
+    pub driver_outcome: Option<String>,
+    pub l0_hash: Option<String>,
+    pub profile: Option<String>,
+    pub handoff: Option<serde_json::Value>,
+    pub context_tokens: Option<i64>,
+    /// La corrida asentó escritura de cache con TTL de 1 h.
+    pub wrote_1h_cache: bool,
+}
+
+/// La última corrida terminada del issue (distinta de `exclude`). Solo la inmediata anterior:
+/// su handoff y su sesión son los que valen para este wake (L-370).
+pub async fn previous_for_issue(
+    conn: &mut PgConnection,
+    issue: IssueId,
+    exclude: RunId,
+) -> Result<Option<PreviousRunRecord>, StoreError> {
+    let row = sqlx::query(
+        "SELECT r.id, COALESCE(r.workspace_run_id, r.id) AS workspace_run_id, r.session_ref,
+                r.ended_at, r.driver_outcome, r.l0_hash, r.profile->>'name' AS profile,
+                r.handoff, r.context_tokens,
+                EXISTS (SELECT 1 FROM ledger_entries l
+                        WHERE l.run_id = r.id AND l.cache_write_ttl = '1h'
+                          AND l.cache_write_tokens > 0) AS wrote_1h_cache
+         FROM runs r
+         WHERE r.issue_id = $1 AND r.id <> $2 AND r.ended_at IS NOT NULL
+         ORDER BY r.started_at DESC, r.id DESC LIMIT 1",
+    )
+    .bind(issue.as_uuid())
+    .bind(exclude.as_uuid())
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| {
+        Ok(PreviousRunRecord {
+            id: RunId::from_uuid(row.try_get("id")?),
+            workspace_run_id: RunId::from_uuid(row.try_get("workspace_run_id")?),
+            session_ref: row.try_get("session_ref")?,
+            ended_at: row.try_get("ended_at")?,
+            driver_outcome: row.try_get("driver_outcome")?,
+            l0_hash: row.try_get("l0_hash")?,
+            profile: row.try_get("profile")?,
+            handoff: row.try_get("handoff")?,
+            context_tokens: row.try_get("context_tokens")?,
+            wrote_1h_cache: row.try_get("wrote_1h_cache")?,
+        })
+    })
+    .transpose()
+}
+
+/// Decisión de sesión de la corrida (escritura única). `workspace_run` solo con `resume`.
+pub async fn set_session_decision(
+    conn: &mut PgConnection,
+    id: RunId,
+    mode: &str,
+    reason: &str,
+    workspace_run: Option<RunId>,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE runs SET wake_mode = $2, wake_reason = $3, workspace_run_id = $4 WHERE id = $1",
+    )
+    .bind(id.as_uuid())
+    .bind(mode)
+    .bind(reason)
+    .bind(workspace_run.map(|r| r.as_uuid()))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Sesión de la CLI y tamaño del contexto al cerrar la corrida (escritura única).
+pub async fn set_session_result(
+    conn: &mut PgConnection,
+    id: RunId,
+    session_ref: Option<&str>,
+    context_tokens: Option<i64>,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE runs SET session_ref = COALESCE($2, session_ref),
+                         context_tokens = COALESCE($3, context_tokens)
+         WHERE id = $1",
+    )
+    .bind(id.as_uuid())
+    .bind(session_ref)
+    .bind(context_tokens)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Bases de los verificadores `diff` fijadas al crear el directorio de trabajo (ADR-0042).
+pub async fn set_base_pins(
+    conn: &mut PgConnection,
+    id: RunId,
+    pins: &serde_json::Value,
+) -> Result<(), StoreError> {
+    sqlx::query("UPDATE runs SET base_pins = $2 WHERE id = $1")
+        .bind(id.as_uuid())
+        .bind(pins)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+pub async fn base_pins(
+    conn: &mut PgConnection,
+    id: RunId,
+) -> Result<Option<serde_json::Value>, StoreError> {
+    Ok(
+        sqlx::query_scalar("SELECT base_pins FROM runs WHERE id = $1")
+            .bind(id.as_uuid())
+            .fetch_optional(conn)
+            .await?
+            .flatten(),
+    )
+}
+
 /// Handoff de la corrida (`ARCHITECTURE.md §8.4`).
 pub async fn set_handoff(
     conn: &mut PgConnection,

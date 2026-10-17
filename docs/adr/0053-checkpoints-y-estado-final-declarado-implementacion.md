@@ -6,7 +6,7 @@ Estado: propuesta · Fecha: 2026-10-17 · Historia: E7-S7
 ADR-0033 §4 fija los checkpoints de corrida y ADR-0036 §1 el estado final declarado
 (`AK-STATUS`). Quedaban abiertos el dónde y el cómo: qué reloj aplica el intervalo, cuándo se
 guardan, cómo se saltea el verificador sin inventar una transición y por dónde entra el rastro
-al wake siguiente mientras E4-S4 (handoff en toda corrida) no está en `main`. Este ADR registra
+al wake siguiente (con el handoff de toda corrida de E4-S4, ADR-0051). Este ADR registra
 esas decisiones; no cambia las de los ADR de origen.
 
 ## Decisión
@@ -52,12 +52,13 @@ esas decisiones; no cambia las de los ADR de origen.
    real) apenas se cierra el job, apruebe o no. Un `done` que el verificador rechaza suma
    `status_mismatch_total{role}`; una corrida `completed` sin línea (y sin `AK-NEEDS-HUMAN`),
    `missing_status_total{role}`. El `status_mismatch` es métrica, no evento (ADR-0036).
-8. **El rastro entra a L2 como sección propia.** `WakeContext::last_checkpoint` lleva el último
-   checkpoint de la corrida terminada más reciente del issue (si esa corrida no dejó ninguno,
-   nada: uno más viejo ya no dice dónde quedó el trabajo) y `PreviousCheckpoint` lo cerca como
-   `dato:checkpoint`. Cuando E4-S4 llegue a `main`, el checkpoint pasa a ser parte del handoff y
-   sigue su regla (entra solo si el wake no reanuda la sesión); hasta entonces no se toca el
-   struct `Handoff`, que esa rama cierra con `deny_unknown_fields`.
+8. **El rastro viaja en el handoff de E4-S4.** `Handoff::last_checkpoint` (opcional, para
+   leer handoffs viejos; redactado como el resto) lleva el texto del último checkpoint guardado
+   de la corrida, que el worker conoce porque lo escribió. Entra a L2 dentro de `dato:handoff`
+   solo si el wake siguiente no reanuda la sesión (ADR-0051): si la reanuda, el agente ya tiene
+   sus checkpoints en la conversación. El resumen final que copia el handoff pierde las líneas
+   `AK-STATUS` y `AK-CHECKPOINT`, como ya perdía `AK-NEEDS-HUMAN` (L-491): cada marcador entra
+   por su camino.
 9. **Reglas en L0 para todo rol.** `rules` suma `AK-CHECKPOINT` y `AK-STATUS` con los tres
    estados comunes; `needs_context` se menciona solo en `rules_needs_human`, así que el L0 de
    cada rol sigue idéntico para todos sus agentes y el de los roles sin la opción no la

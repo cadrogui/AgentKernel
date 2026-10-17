@@ -60,16 +60,18 @@ async fn texts(pool: &PgPool, run: ak_domain::RunId) -> Vec<(i16, String)> {
 }
 
 /// Criterios 1 y 7: tres checkpoints separados por más que el intervalo dejan 3 filas y 3
-/// `run.checkpoint`; el último entra cercado en L2 del wake siguiente. `AK-STATUS: done` con un
+/// `run.checkpoint`; el último va en el handoff y entra cercado en L2 del wake siguiente. `AK-STATUS: done` con un
 /// verificador que rechaza suma `status_mismatch`.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn checkpoints_are_stored_published_and_reach_the_next_wake(pool: PgPool) {
+async fn checkpoints_are_stored_published_and_ride_the_handoff(pool: PgPool) {
     let mut s = declared(
         "leí el repo|cambié el título en README.md, sigo con tests|tests verdes, cierro",
         "Listo.\\nAK-STATUS: done — título actualizado",
     );
     // El intervalo de 60 s se prueba en el driver; acá cada checkpoint llega separado.
     s.config.checkpoint_interval = Duration::from_millis(1);
+    // Sin resume (ADR-0051): el wake siguiente arranca de cero y recibe el handoff en L2.
+    s.config.resume_max_context_tokens = 0;
     let id = new_issue(&pool, "Título", Some("exit 1"), 2).await;
     let mut w = worker(&pool, s.config.clone()).await;
 
@@ -121,10 +123,24 @@ async fn checkpoints_are_stored_published_and_reach_the_next_wake(pool: PgPool) 
             .join("l2.txt"),
     )
     .unwrap();
+    // El último checkpoint viaja en el handoff de la corrida (E4-S4) y entra cercado.
+    let handoff: serde_json::Value = sqlx::query_scalar("SELECT handoff FROM runs WHERE id = $1")
+        .bind(first.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(handoff["last_checkpoint"], "tests verdes, cierro");
+    let fenced = l2
+        .split("~~~~ dato:handoff\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n~~~~ fin:handoff").next())
+        .unwrap_or_else(|| panic!("sin handoff en L2: {l2}"));
     assert!(
-        l2.contains("~~~~ dato:checkpoint\ntests verdes, cierro\n~~~~ fin:checkpoint"),
+        fenced.contains(r#""last_checkpoint":"tests verdes, cierro""#),
         "{l2}"
     );
+    // La línea `AK-STATUS` no se copia al resumen del handoff (L-491).
+    assert!(!fenced.contains("AK-STATUS"), "{l2}");
     assert_eq!(issue(&pool, id).await.state, IssueState::Failed);
 }
 

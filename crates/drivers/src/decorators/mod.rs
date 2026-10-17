@@ -6,11 +6,13 @@
 //!   TelemetryDecorator       span `run`, log del resultado, cache_hit_ratio{role}
 //!     BudgetGuardDecorator   chequeo previo y corte al cerrar el turno que agota el presupuesto
 //!       RetryDecorator       falla transitoria del proveedor → wake nuevo, nunca a mitad de corrida
-//!         RedactionDecorator todo texto del resultado redactado antes de subir
-//!           perfil (arnés × proveedor)
+//!         HandoffDecorator   toda corrida sale con handoff (E4-S4, ADR-0051)
+//!           RedactionDecorator todo texto del resultado redactado antes de subir
+//!             perfil (arnés × proveedor)
 //! ```
 
 mod budget;
+mod handoff;
 mod metering;
 mod redaction;
 mod retry;
@@ -21,6 +23,7 @@ use std::sync::Arc;
 use ak_ledger::{PriceTable, price};
 
 pub use budget::{BudgetGate, BudgetGuardDecorator, BudgetScope, Unlimited};
+pub use handoff::HandoffDecorator;
 pub use metering::{LedgerSink, LedgerStatus, MeteredRun, MeteringDecorator};
 pub use redaction::RedactionDecorator;
 pub use retry::RetryDecorator;
@@ -47,9 +50,10 @@ pub struct StackDeps {
     pub launcher: Arc<dyn Launcher>,
 }
 
-/// Capas debajo de la medición, en el orden fijo de ADR-0030.
-pub type Layers<P> =
-    TelemetryDecorator<BudgetGuardDecorator<RetryDecorator<RedactionDecorator<P>>>>;
+/// Capas debajo de la medición, en el orden fijo de ADR-0030 (con el handoff de ADR-0051).
+pub type Layers<P> = TelemetryDecorator<
+    BudgetGuardDecorator<RetryDecorator<HandoffDecorator<RedactionDecorator<P>>>>,
+>;
 
 /// Pila completa de una corrida. Es lo único que produce un [`MeteredRun`], el tipo que
 /// consume el worker.
@@ -67,8 +71,9 @@ impl<P: ExecutionPort> ExecutionStack<P> {
         deps: &StackDeps,
     ) -> Self {
         let redaction = RedactionDecorator::new(inner);
+        let handoff = HandoffDecorator::new(redaction, ctx.clone(), Arc::clone(&deps.prices));
         let retry = RetryDecorator::new(
-            redaction,
+            handoff,
             ctx.clone(),
             fallback_profile,
             Arc::clone(&deps.prices),

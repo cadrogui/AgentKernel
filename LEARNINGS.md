@@ -1245,6 +1245,49 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un componente nuevo que lee algo producido por el agente (log, archivo, comando) y lo guarda, o un `SandboxExec`/redactor armado desde `config.agent_env`.
 - Aplicaciones: 1 (QA de E3-S2)
 
+### L-490 · El `claude` falso aceptaba `--resume` aunque la sesión no existiera · 2026-10-17 · estado: ACTIVA
+- Síntoma: al diseñar E4-S4, pasar `--resume <id>` en el pedido ya "funcionaba" en los tests, pero cada corrida nace con `cwd` nuevo y `.home` vacío: con la CLI real el resume habría fallado siempre (`missing_result`) y el job se habría reintentado.
+- Causa raíz: la CLI guarda la sesión en `$HOME/.claude/projects/<cwd>/<id>.jsonl` y solo la encuentra con el mismo `HOME` y `cwd`; el falso ignoraba el flag. Un falso que acepta cualquier cosa prueba el cableado, no el contrato.
+- Regla: cuando el falso emula una capacidad con estado de la herramienta real (sesiones, caches, archivos de config), emula también dónde vive ese estado y falla como la real si falta. Y la política que decide usarla verifica antes que el estado esté (`workspace_missing`) y no reintenta tras un fallo (`previous_failed`).
+- Trigger: un flag nuevo de la CLI que depende de algo guardado entre corridas.
+- Aplicaciones: 1
+
+### L-491 · El resumen del handoff reinyectaba la pregunta de `AK-NEEDS-HUMAN` en L2 · 2026-10-17 · estado: ACTIVA
+- Síntoma: el test de E7-S5 que prueba que una reapertura por otro motivo no muestra la pregunta vieja falló: la pregunta venía en `dato:handoff`, dentro del resumen final del agente.
+- Causa raíz: el handoff copia el texto final, y ese texto es también un canal de control (el marcador). L-370 se aplicó a la columna `needs_human_question`, no a todo lo que deriva del mismo texto.
+- Regla: un dato que sale de un canal de control del agente (marcadores `AK-*`) se quita de todo derivado que llegue a L2 por otra vía (handoff, resúmenes); solo entra por su camino atado a la causa.
+- Trigger: un campo nuevo de L2 que copia texto del agente.
+- Aplicaciones: 1
+
+### L-492 · Un `cat > /dev/null` al final de un comando dejó la herramienta esperando stdin · 2026-10-17 · estado: ACTIVA
+- Síntoma: un comando de edición con `python3 - <<'EOF'` terminó en `cat > /dev/null; echo ok` y quedó colgado hasta el timeout de 2 minutos (pasó a segundo plano).
+- Causa raíz: escribí `cat > /dev/null` como relleno; sin here-doc, `cat` lee el stdin de la herramienta, que nunca cierra.
+- Regla: ningún comando de la herramienta Bash lee stdin sin redirección explícita; para "no hacer nada" usar `true`.
+- Trigger: `cat`, `read` o un programa que lee stdin fuera de un here-doc o una tubería.
+- Aplicaciones: 1
+
+### L-493 · Una edición por índice con `str.index("),")` cortó en la primera coincidencia de la línea · 2026-10-17 · estado: ACTIVA
+- Síntoma: al reemplazar una llamada en `run_job` con un script de Python, el fin del bloque se buscó con `s.index("),", i)` y encontró el `Ok(prompt),` de la misma línea: quedó código roto (lo vio `rustc`).
+- Causa raíz: delimitar un bloque de código por un patrón corto en vez de por el texto exacto.
+- Regla: las ediciones mecánicas reemplazan el bloque exacto (con `assert old in s`) o usan Edit; nunca cortan por índice con un patrón de dos caracteres.
+- Trigger: un script de edición con `index(`/`find(` para encontrar el fin de un bloque.
+- Aplicaciones: 1
+
+
+### L-530 · La guarda de `workspace_run_id` solo corría en UPDATE y la app puede insertar en `runs` · 2026-10-17 · estado: ACTIVA
+- Síntoma: QA de E4-S4 insertó como `agentkernel_app` una corrida que nacía con `wake_mode = 'resume'` y el `workspace_run_id` de una corrida de otro issue; la base la aceptó (el trigger `runs_session_write_once` era `BEFORE UPDATE OF ...`).
+- Causa raíz: la guarda se pensó para el camino del worker (INSERT sin esas columnas y UPDATE después) y no para el privilegio real de la app, que tiene INSERT sobre toda la fila.
+- Regla: un trigger que valida una relación o una escritura única sobre una columna que la app puede escribir en INSERT también corre en INSERT (`BEFORE INSERT ... WHEN (NEW.col IS NOT NULL)`), y el test de la guarda prueba los dos caminos.
+- Trigger: una migración con `BEFORE UPDATE OF <col>` de validación sobre una tabla con `GRANT INSERT` a la app.
+- Aplicaciones: 1
+
+### L-531 · Un dato de prueba pasado al `claude` falso por `agent_env` vuelve como `***` · 2026-10-17 · estado: ACTIVA
+- Síntoma: los tests de ids de sesión forjados pasaban por la razón equivocada: el id viajaba en `FAKE_SESSION_ID` del entorno del agente, el redactor lo tapaba (todo valor ≥ 8 bytes) y la sesión nunca se guardaba, fuera válida o no.
+- Causa raíz: el redactor de la corrida conoce todo `agent_env`; cualquier texto del stream que coincida con un valor del entorno se reemplaza (L-181).
+- Regla: un valor que el falso tiene que devolver tal cual va por un archivo del directorio de registro (`$FAKE_CLAUDE_RECORD/...`), y todo test negativo lleva un control positivo con el mismo mecanismo (el id válido sí se guarda).
+- Trigger: un test que pone en `agent_env` un dato que espera ver en `runs`, la traza o el handoff.
+- Aplicaciones: 1
+
 ### L-540 · El `COALESCE(..., false)` de L-290 sobre una columna opcional rechaza toda fila que nace sin ella · 2026-10-17 · estado: ACTIVA
 - Síntoma: en E7-S7, `runs.declared_reason` nació con `CHECK (COALESCE(char_length(declared_reason) <= 300 AND ..., false))`; todos los tests del worker fallaron con 23514 en el INSERT de `runs`, que crea la columna en NULL.
 - Causa raíz: apliqué L-290 (un CHECK que da NULL pasa) a ciegas. Para una columna que puede ser NULL a propósito, el NULL es un valor válido y el `COALESCE` lo vuelve `false`.

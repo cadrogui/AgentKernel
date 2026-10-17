@@ -59,6 +59,8 @@ pub struct Metrics {
     pub agent_blocked_total: IntCounterVec,
     /// Corridas que terminaron con `done_with_concerns`.
     pub run_concerns_total: IntCounterVec,
+    /// Decisiones de la política resume vs handoff por rol, modo y motivo (E4-S4, ADR-0051).
+    pub session_decisions_total: IntCounterVec,
 }
 
 impl Metrics {
@@ -197,6 +199,13 @@ impl Metrics {
                 ),
                 &["role"],
             )?,
+            session_decisions_total: IntCounterVec::new(
+                Opts::new(
+                    "session_decisions_total",
+                    "Decisiones resume vs fresh+handoff de las corridas, por rol, modo y motivo.",
+                ),
+                &["role", "mode", "reason"],
+            )?,
             registry,
         };
         metrics.register_all()?;
@@ -248,6 +257,7 @@ impl Metrics {
         r.register(Box::new(self.status_mismatch_total.clone()))?;
         r.register(Box::new(self.agent_blocked_total.clone()))?;
         r.register(Box::new(self.run_concerns_total.clone()))?;
+        r.register(Box::new(self.session_decisions_total.clone()))?;
         Ok(())
     }
 

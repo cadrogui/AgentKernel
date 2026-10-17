@@ -70,27 +70,3 @@ pub async fn for_run(
         })
         .collect())
 }
-
-/// Último checkpoint de la corrida terminada más reciente del issue, sin contar `exclude` (la
-/// corrida en curso): el rastro para el wake siguiente. Si esa corrida no dejó ninguno, `None`
-/// (un checkpoint de una corrida más vieja ya no describe dónde quedó el trabajo).
-pub async fn last_for_issue(
-    conn: &mut PgConnection,
-    issue: IssueId,
-    exclude: RunId,
-) -> Result<Option<String>, StoreError> {
-    Ok(sqlx::query_scalar(
-        "SELECT c.text FROM run_checkpoints c
-         WHERE c.run_id = (
-             SELECT r.id FROM runs r
-             WHERE r.issue_id = $1 AND r.id <> $2 AND r.ended_at IS NOT NULL
-             ORDER BY r.started_at DESC, r.id DESC
-             LIMIT 1)
-         ORDER BY c.seq DESC
-         LIMIT 1",
-    )
-    .bind(issue.as_uuid())
-    .bind(exclude.as_uuid())
-    .fetch_optional(conn)
-    .await?)
-}

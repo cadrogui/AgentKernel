@@ -10,7 +10,9 @@
 #                         quota_warning_no_util | quota_weekly | quota_allowed |
 #                         usage_limit_no_reset | cred_echo | declared |
 #                         tamper | huge_output | oom | egress | rtk_bash | inject |
-#                         read_guard | pep (estos, solo dentro del sandbox Docker)
+#                         read_guard | pep (estos, solo dentro del sandbox Docker) |
+#                         handoff_attack (QA E4-S4, sesión en $FAKE_CLAUDE_RECORD/qa_session)
+#                         `--resume <id>` (E4-S4): ver "Sesiones" más abajo.
 #   FAKE_CLAUDE_AUTH      subscription | oauth_token | api_key | none   (para `auth status`)
 #   FAKE_CLAUDE_RECORD    directorio donde dejar argv, claves del entorno, stdin, cwd, HOME y
 #                         el pid del nieto en segundo plano
@@ -70,10 +72,53 @@ else
     cat > /dev/null
 fi
 
+# Sesiones (E4-S4): la CLI guarda la conversación en $HOME/.claude/projects/<cwd>/<id>.jsonl y
+# `--resume <id>` solo la encuentra ahí (mismo HOME y mismo cwd). El falso emula las dos cosas:
+# guarda la sesión de los escenarios que terminan con turnos y, al reanudar, falla como la CLI si
+# no la encuentra; si la encuentra, el primer turno lee del cache (stream/resume.jsonl).
+resume=""
+prev=""
+for arg in "$@"; do
+    if [ "$prev" = "--resume" ]; then resume="$arg"; fi
+    prev="$arg"
+done
+project_dir() {
+    cwd="$(pwd)"
+    printf '%s/.claude/projects/%s' "${HOME:-/nonexistent}" "$(printf '%s' "$cwd" | tr -c 'A-Za-z0-9' '-')"
+}
+persist_session() {
+    [ -n "${HOME:-}" ] || return 0
+    sid="$(grep -o '"session_id":"[^"]*"' "$1" 2>/dev/null | head -1 | cut -d'"' -f4 || true)"
+    [ -n "$sid" ] || return 0
+    d="$(project_dir)"
+    { mkdir -p "$d" && cp "$1" "$d/$sid.jsonl"; } 2>/dev/null || true
+}
+# Solo `success`, `max_turns` y `ask_human` emulan la persistencia de la sesión: con ellos, un
+# `--resume` sin la sesión guardada falla como la CLI ("No conversation found"); tras `success`
+# o `max_turns`, la sesión reanudada termina bien leyendo del cache. Cualquier otro escenario
+# ignora `--resume` y sigue con lo suyo.
+if [ -n "$resume" ]; then
+    case "${FAKE_CLAUDE_SCENARIO:-success}" in
+        success|max_turns|ask_human)
+            if [ ! -f "$(project_dir)/$resume.jsonl" ]; then
+                printf 'No conversation found with session ID: %s\n' "$resume" >&2
+                exit 1
+            fi
+            ;;
+    esac
+    case "${FAKE_CLAUDE_SCENARIO:-success}" in
+        success|max_turns)
+            sed "s/__SESSION__/$resume/g" "$here/stream/resume.jsonl"
+            exit 0
+            ;;
+    esac
+fi
+
 secret="${AK_TEST_SECRET:-}"
 scenario="${FAKE_CLAUDE_SCENARIO:-success}"
 case "$scenario" in
     success)
+        persist_session "$here/stream/success.jsonl"
         cat "$here/stream/success.jsonl"
         exit 0
         ;;
@@ -83,6 +128,7 @@ case "$scenario" in
         ;;
     ask_human)
         # Termina bien pidiendo criterio humano (AK-NEEDS-HUMAN, E7-S5).
+        persist_session "$here/stream/ask_human.jsonl"
         cat "$here/stream/ask_human.jsonl"
         exit 0
         ;;
@@ -396,7 +442,16 @@ case "$scenario" in
         printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1791306000,"rateLimitType":"five_hour"},"session_id":"s"}\n'
         sleep 60
         ;;
+    handoff_attack)
+        # QA de E4-S4: Write, TodoWrite y resumen hostiles (con AK_TEST_SECRET y cercas falsas)
+        # y el id de sesión de "$record/qa_session" (puede venir forjado; no va en el entorno
+        # porque el redactor lo taparía).
+        sid="$(cat "$record/qa_session" 2>/dev/null || echo qa-sesion)"
+        sed -e "s|__CRED__|$secret|g" -e "s|__SESSION__|$sid|g" "$here/stream/handoff_attack.jsonl"
+        exit 0
+        ;;
     *)
+        if [ "$scenario" = max_turns ]; then persist_session "$here/stream/max_turns.jsonl"; fi
         cat "$here/stream/$scenario.jsonl"
         exit 1
         ;;

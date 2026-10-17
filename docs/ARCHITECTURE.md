@@ -277,7 +277,7 @@ Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fas
 | `objectives` | id, tenant_id, title, description, owner_role, status (`active`/`done`/`closed`), deadline, stall_after_runs (5), stall_after_days (7), runs_without_progress, last_progress_at, stalled_at, created_by, closed_by, ended_at. Crear, agregar KR y cerrar solo por `create_objective`/`add_key_result`/`close_objective` (SECURITY DEFINER, solo `agentkernel_operator`, nunca la aplicación: humano). La app actualiza solo progreso y estado; un trigger exige nacer activo, definición inmutable, `done` con todos los KR cumplidos, `closed` solo humano, contadores que no se reinician sin progreso y fechas que no van al futuro (ADR-0026) |
 | `key_results` | id, tenant_id, objective_id, position (orden de alta), metric, comparator (`<`,`<=`,`>`,`>=`,`==`), target, source (verifier / prometheus / forge), query (métrica local, PromQL o consulta a la forja), current, met (lo calcula el código; un CHECK verifica que coincida), measured_at, last_error. La app actualiza solo la medición |
 | `jobs` | id, tenant_id, issue_id, role, state, priority, lease_until, worker_id, attempts, max_attempts, not_before, coalesce_key, trigger (`event` \| `requeued`), trigger_seq, requeue_reason, handled_seq_before. A lo sumo un job activo (`queued` o `leased`) por issue (índice único parcial) |
-| `runs` | id, tenant_id, job_id, issue_id, role, worker_id, profile (harness, provider, model), state, session_ref, l0_hash, handoff jsonb, trace_ref, issue_state_at_start, progressed (NULL mientras el issue está en `verifying`; se fija una vez al cerrar el ciclo, `runs_guard`), started_at, ended_at, outcome, spool_ref, driver_outcome (motivo fino: `completed`, `oom`, `timeout`...), sandbox (`host`/`docker`), sandbox_pgid, sandbox_container, sandbox_released_at (ADR-0019: qué matar de la corrida vive acá, no en el spool), declared_status y declared_reason (la línea `AK-STATUS` del texto final, de escritura única con la corrida abierta; E7-S7, ADR-0053) |
+| `runs` | id, tenant_id, job_id, issue_id, role, worker_id, profile (harness, provider, model), state, session_ref, l0_hash, handoff jsonb (≤ 64 KiB), wake_mode/wake_reason (resume vs handoff, ADR-0051), workspace_run_id (directorio que reanuda), session_ref (id de la CLI, formato acotado), context_tokens, base_pins (bases del `diff`, ADR-0042), trace_ref, issue_state_at_start, progressed (NULL mientras el issue está en `verifying`; se fija una vez al cerrar el ciclo, `runs_guard`), started_at, ended_at, outcome, spool_ref, driver_outcome (motivo fino: `completed`, `oom`, `timeout`...), sandbox (`host`/`docker`), sandbox_pgid, sandbox_container, sandbox_released_at (ADR-0019: qué matar de la corrida vive acá, no en el spool), declared_status y declared_reason (la línea `AK-STATUS` del texto final, de escritura única con la corrida abierta; E7-S7, ADR-0053) |
 | `run_checkpoints` | id (identity), tenant_id, run_id, issue_id, seq (1..20, último + 1), text (1..200 caracteres, sin controles), created_at. Una fila por `AK-CHECKPOINT` aceptado, escrita con la corrida abierta y con su `run.checkpoint` en la misma transacción (`Scheduler::record_checkpoint`). Append-only también para el dueño; la app: SELECT e INSERT (E7-S7, ADR-0053) |
 | `provider_quota` | tenant_id, profile, limit_type (PK), status (`allowed` \| `allowed_warning` \| `rejected`), utilization (0..1, opcional), resets_at, observed_at, run_id, cost_ewma (jsonb rol → EWMA estimada del delta de utilización por corrida). Última observación por ventana; solo la reemplaza una más nueva (guarda). La app: SELECT, INSERT y UPDATE por columna (E4-S6, ADR-0033 §1, ADR-0035 §1) |
 | `role_holds` | id, seq (identity), tenant_id, role, profile, reason (`quota` \| `usage_limit` \| `release`), min_priority (0..4; el trabajo con `job_severity` menor espera), until, backoff_step, run_id, details, created_at. Append-only: vale la fila más nueva del rol; `release` (min_priority 0) la levanta. `job_dispatchable` excluye lo cubierto por un hold vigente y, tras un hold vencido sin observación posterior, deja un solo job arrendado por perfil (sonda, ADR-0034 §3). La app: SELECT e INSERT |
@@ -348,7 +348,7 @@ trait ExecutionPort {
 
 Dónde corre la CLI lo decide un `Launcher` (ADR-0019): `HostLauncher` (grupo de procesos del host) o `ak_supervisor::DockerLauncher` (contenedor por corrida). `finish` informa `oom_killed` → `Failed(OutOfMemory)`, motivo `oom`.
 
-Decoradores (E4-S3, ADR-0030): el worker no llama al perfil directo sino a `ExecutionStack`, cadena fija `MeteringDecorator` (asiento siempre por un `LedgerSink`; único productor de `MeteredRun`, el tipo que acepta el worker) → `TelemetryDecorator` → `BudgetGuardDecorator` (`BudgetGate::remaining`, chequeo previo y corte al cerrar el turno que agota el presupuesto: `RunOutcome::AbortedBudget` con handoff) → `RetryDecorator` (`Api{overloaded|server_error}` → `RunResult::retry` + handoff; nunca reintenta dentro de la corrida) → `RedactionDecorator` → perfil. `RunRequest::on_turn` recibe cada turno del loop principal al cerrar (tool_result siguiente, mensaje nuevo o `result`).
+Decoradores (E4-S3, ADR-0030): el worker no llama al perfil directo sino a `ExecutionStack`, cadena fija `MeteringDecorator` (asiento siempre por un `LedgerSink`; único productor de `MeteredRun`, el tipo que acepta el worker) → `TelemetryDecorator` → `BudgetGuardDecorator` (`BudgetGate::remaining`, chequeo previo y corte al cerrar el turno que agota el presupuesto: `RunOutcome::AbortedBudget` con handoff) → `RetryDecorator` (`Api{overloaded|server_error}` → `RunResult::retry` + handoff; nunca reintenta dentro de la corrida) → `HandoffDecorator` (toda corrida sale con handoff, E4-S4, ADR-0051) → `RedactionDecorator` → perfil. `RunRequest::on_turn` recibe cada turno del loop principal al cerrar (tool_result siguiente, mensaje nuevo o `result`).
 
 Bridge: `Harness { ClaudeCodeCli, OwnLoop }` × `ProviderAdapter { Subscription, AnthropicApi, Bedrock, Vertex, Foundry, OpenAICompat, Local }`. La fábrica rechaza combinaciones inválidas (suscripción solo con la CLI y solo para el tenant interno).
 
@@ -361,7 +361,7 @@ Handoff {
 }
 ```
 
-Máximo 2.000 tokens. Se escribe al terminar cada corrida y se inyecta en L2 del siguiente wake. Hoy (E4-S3) solo lo escriben las capas que cortan la corrida (presupuesto, reintento), con `blockers`, `next_step`, `budget_used` (tokens ponderados) y `retry {reason, profile}`, en `runs.handoff`; las listas que salen del transcript y la inyección en L2 son E4-S4.
+Máximo 2.000 tokens (`HeuristicEstimator` sobre el JSON compacto; `Handoff::fit` recorta antes de guardar). Toda corrida lo deja en `runs.handoff` (E4-S4, ADR-0051), por extracción determinista del transcript: `files_touched` (rutas de `Edit`/`Write`/`MultiEdit`/`NotebookEdit`), `done` (resumen final del agente sin líneas `AK-NEEDS-HUMAN` y tareas completadas del último `TodoWrite`), `pending` (el resto del `TodoWrite`), `blockers` (motivo de la falla y de los cortes de presupuesto o reintento, que se suman), `next_step`, `budget_used` (tokens ponderados) y `retry {reason, profile}`. `decisions` queda vacío (sin fuente determinista). Entra en L2 (`dato:handoff`, sin los ids) solo en el wake siguiente que empieza sesión nueva; si reanuda, no.
 
 ### 8.5 Paquete de incidente (Content Enricher, sin LLM)
 
@@ -381,11 +381,13 @@ Máximo 4.000 tokens; se construye en menos de 10 segundos.
 ```text
 vuelta: reap_expired → schedule_actionable → [tope diario] → checkout_for_roles(roles cargados − pausados)
 corrida: start_run → cwd AK_WORKSPACES_DIR/<run_id> (.home aislado) + spool AK_WORKSPACES_DIR/.spool/<run_id> (0700, input/ con prompt)
-         → contexto (E10-S1): compilar L0/L1/L2, runs.l0_hash, input/l0_l1.txt + L2 por stdin (si no compila: ContextError)
          → perfil (plan de reintento de la corrida anterior o el primero; runs.profile)
-         → heartbeat ttl/3 ∥ ExecutionStack::run en spawn_blocking (medición → telemetría → presupuesto → reintento → redacción
-           → Profile::run, timeout del rol; launcher host o docker; on_spawn → runs.sandbox_*; el arnés escribe stream.jsonl;
-           la medición: ledger_drafts → usage.json → append_run_once con reintentos, siempre) → runs.handoff, runs.driver_outcome
+         → sesión (E4-S4): decide_session → runs.wake_mode/wake_reason; resume = cwd/.home de la sesión + --resume, fresh = handoff anterior en L2
+         → contexto (E10-S1): compilar L0/L1/L2, runs.l0_hash, input/l0_l1.txt + L2 por stdin (si no compila: ContextError)
+         → heartbeat ttl/3 ∥ ExecutionStack::run en spawn_blocking (medición → telemetría → presupuesto → reintento → handoff
+           → redacción → Profile::run, timeout del rol; launcher host o docker; on_spawn → runs.sandbox_*; el arnés escribe stream.jsonl;
+           la medición: ledger_drafts → usage.json → append_run_once con reintentos, siempre) → runs.session_ref/context_tokens,
+           runs.handoff (Handoff::fit ≤ 2.000 tokens), runs.driver_outcome
          → [Pause → role.paused] → finish(JobOutcome) → verificar
 vuelta: recover → relay del outbox + router (catch_up, tabla de AK_ROUTING_FILE) → reap_expired → schedule_actionable → checkout_capped …
 recover (cada vuelta y al arrancar, solo spool_ref propio): reconciliador de contenedores ak.owner sin corrida viva
@@ -562,7 +564,7 @@ L1 sale del `subject` del evento de origen (sin briefs todavía) y L2 de título
 - La unidad es el rol. Cualquier wake renueva el prefijo compartido.
 - Si la separación media entre wakes del rol es menor a 60 minutos, TTL de 1 hora; si no, 5 minutos.
 - Trabajo no urgente espera en ventana para salir en ráfaga con el rol caliente. Incidentes y menciones humanas pasan directo.
-- Resume solo si el agente vuelve a la misma tarea dentro del TTL; si no, sesión nueva con handoff.
+- Resume solo si el agente vuelve a la misma tarea dentro del TTL; si no, sesión nueva con handoff. Implementado en E4-S4 (ADR-0051): `ak_domain::decide_session` (puro) con la corrida anterior del issue, TTL efectivo = mín(TTL del rol, TTL que escribió la sesión), tope de contexto (`AK_RESUME_MAX_CONTEXT_TOKENS`, 60000) y motivo del wake; el resume reusa `cwd` y `.home` de la sesión (solo en modo host) y la decisión queda en `runs.wake_mode`/`wake_reason`.
 - Herramientas largas (tests, `terraform apply`) corren en background; la corrida termina y un evento la despierta.
 - Sin pings para mantener el cache tibio.
 
