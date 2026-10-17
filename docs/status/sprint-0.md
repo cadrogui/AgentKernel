@@ -546,3 +546,4 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - E8-S2, canary y rollback (ADR-0058, L-630+, 2026101806xxxx, 5471);
   - E4-S7, failover a la API, apagado por defecto (ADR-0059, L-640+, 2026101807xxxx, 5472).
 - **Incidente:** los coders de E3-S4 y E8-S2 se cortaron tres veces cada uno por el watchdog del stream (600 s sin progreso). Se detienen. E8-S2 dejó sin commitear `migrations/20261018060000_canary_credentials.sql` en su worktree; E3-S4 no dejó cambios. Se retoman más tarde, de a uno.
+- **Causa de los cortes:** E4-S7 terminó con "Your computer went to sleep mid-response". El Mac se durmió de madrugada y los watchdogs de E3-S4 y E8-S2 fueron el mismo efecto. Las tres historias quedan sin terminar y sin cambios relevantes. Para dejar agentes corriendo de noche hay que impedir que el Mac duerma (por ejemplo, `caffeinate -dimsu` en una terminal mientras dure el trabajo).
