@@ -1,0 +1,587 @@
+#![forbid(unsafe_code)]
+//! Criterios de E8-S4 (ADR-0054) en el plano de control, sin modelo: cuándo se planifica
+//! (consumidor `planner`), los topes duros de ADR-0034 §7 y la aplicación del plan
+//! (`Scheduler::record_planning`). Las corridas se simulan con la API del scheduler; el
+//! consumidor y el scheduler comparten un reloj manual. El tracker usa el de la base: la base
+//! acota `measured_at` a `now()` + 5 s, así que con el reloj adelantado no podría medir.
+
+mod common;
+
+use std::time::Duration;
+
+use ak_domain::{
+    Comparator, IssueId, MetricSource, ObjectiveStatus, PlannedIssue, PlanningLimits, RiskClass,
+    TenantId, ValidPlan,
+};
+use ak_scheduler::objectives::{MetricSources, ObjectiveTracker};
+use ak_scheduler::{
+    Clock, JobOutcome, ManualClock, PlanVerdict, PlannerConsumer, PlanningConfig, Scheduler,
+    WorkerId,
+};
+use ak_store::objectives::{self, NewKeyResult, NewObjective};
+use ak_store::{PgPool, bus, planning};
+use chrono::Utc;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use common::{app_pool, config, scheduler};
+
+const PLANNER: &str = "planner";
+const DEV: &str = "coder";
+
+struct Harness {
+    owner: PgPool,
+    app: PgPool,
+    clock: ManualClock,
+    scheduler: Scheduler,
+    planner: PlannerConsumer,
+    tracker: ObjectiveTracker,
+    limits: PlanningLimits,
+}
+
+impl Harness {
+    async fn new(owner: PgPool, limits: PlanningLimits) -> Self {
+        let app = app_pool(&owner, 5).await;
+        // Arranca en la hora de la base: las marcas que pone la base (`created_at`) y las del
+        // reloj manual son comparables (L-191).
+        let clock = ManualClock::new(Utc::now());
+        let mut cfg = config(Duration::from_secs(60), Duration::from_secs(5), 1);
+        cfg.default_breaker = ak_scheduler::BreakerConfig::disabled();
+        let scheduler = scheduler(app.clone(), cfg).with_clock(Clock::Manual(clock.clone()));
+        let planner = PlannerConsumer::new(PlanningConfig {
+            role: PLANNER.into(),
+            limits,
+        })
+        .with_clock(Clock::Manual(clock.clone()));
+        let tracker = ObjectiveTracker::new(app.clone(), MetricSources::default());
+        Self {
+            owner,
+            app,
+            clock,
+            scheduler,
+            planner,
+            tracker,
+            limits,
+        }
+    }
+
+    async fn objective(&self, target_done: f64, stall_after_days: u32) -> Uuid {
+        let mut owner = self.owner.acquire().await.unwrap();
+        let id = objectives::create(
+            &mut owner,
+            &NewObjective {
+                tenant_id: TenantId::INTERNAL,
+                title: "Bajar el p99".into(),
+                description: String::new(),
+                owner_role: DEV.into(),
+                deadline: None,
+                stall_after_runs: 100,
+                stall_after_days,
+                created_by: "ana".into(),
+            },
+        )
+        .await
+        .unwrap();
+        objectives::add_key_result(
+            &mut owner,
+            &NewKeyResult {
+                objective_id: id,
+                metric: "issues_cerrados".into(),
+                comparator: Comparator::Ge,
+                target: target_done,
+                source: MetricSource::Verifier,
+                query: "issues_done".into(),
+                added_by: "ana".into(),
+            },
+        )
+        .await
+        .unwrap();
+        id
+    }
+
+    /// Lo que el consumidor `planner` no consumió todavía; devuelve `(kind, resultado)`.
+    async fn pump(&self) -> Vec<(String, Value)> {
+        bus::publish_all_pending(&self.app, 100).await.unwrap();
+        let before = self
+            .scalar("SELECT count(*) FROM event_consumptions WHERE consumer = 'planner'")
+            .await;
+        let report = bus::catch_up(&self.app, &self.planner, 100).await.unwrap();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        sqlx::query_as(
+            "SELECT e.kind, c.outcome FROM event_consumptions c JOIN events e ON e.id = c.event_id
+             WHERE c.consumer = 'planner' ORDER BY e.seq OFFSET $1",
+        )
+        .bind(before)
+        .fetch_all(&self.owner)
+        .await
+        .unwrap()
+    }
+
+    async fn emit(&self, objective: Uuid, kind: &str, payload: Value) {
+        let mut conn = self.app.acquire().await.unwrap();
+        planning::append_event(
+            &mut conn,
+            TenantId::INTERNAL,
+            objective,
+            kind,
+            &Uuid::new_v4().to_string(),
+            payload,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Corre la planificación en cola con un plan ya validado.
+    async fn run_planner(&self, plan: &ValidPlan) -> ak_scheduler::PlanningRecorded {
+        self.scheduler.schedule_actionable().await.unwrap();
+        let lease = self
+            .scheduler
+            .checkout_for_roles(&WorkerId::new("w"), &[PLANNER.to_owned()])
+            .await
+            .unwrap()
+            .expect("hay una planificación en cola");
+        self.scheduler.start_run(&lease).await.unwrap();
+        self.scheduler
+            .finish(&lease, JobOutcome::Completed)
+            .await
+            .unwrap();
+        self.scheduler
+            .record_planning(
+                lease.run_id,
+                lease.issue_id,
+                PlanVerdict {
+                    passed: true,
+                    verdict: json!({"passed": true, "checks": []}),
+                    plan: Some(plan),
+                    max_issues: self.limits.max_issues,
+                },
+            )
+            .await
+            .unwrap()
+    }
+
+    /// Corre un issue del rol dev y lo verifica con `passed`. `None` si no había nada.
+    async fn run_dev(&self, passed: bool) -> Option<IssueId> {
+        self.scheduler.schedule_actionable().await.unwrap();
+        let lease = self
+            .scheduler
+            .checkout_for_roles(&WorkerId::new("w"), &[DEV.to_owned()])
+            .await
+            .unwrap()?;
+        self.scheduler.start_run(&lease).await.unwrap();
+        self.scheduler
+            .finish(&lease, JobOutcome::Completed)
+            .await
+            .unwrap();
+        self.scheduler
+            .record_verification(
+                lease.run_id,
+                lease.issue_id,
+                passed,
+                &json!({"passed": passed, "checks": []}),
+            )
+            .await
+            .unwrap();
+        self.tracker.after_run(lease.issue_id).await.unwrap();
+        Some(lease.issue_id)
+    }
+
+    async fn scalar(&self, sql: &str) -> i64 {
+        sqlx::query_scalar(sql)
+            .fetch_one(&self.owner)
+            .await
+            .unwrap()
+    }
+}
+
+/// Resultado del último evento `kind` consumido.
+fn of<'a>(out: &'a [(String, Value)], kind: &str) -> &'a Value {
+    &out.iter()
+        .rev()
+        .find(|(k, _)| k == kind)
+        .unwrap_or_else(|| panic!("sin {kind} en {out:?}"))
+        .1
+}
+
+fn issue(title: &str, depends_on: Vec<usize>) -> PlannedIssue {
+    PlannedIssue {
+        title: title.into(),
+        body: "b".into(),
+        acceptance: vec!["c".into()],
+        role: DEV.into(),
+        risk: RiskClass::R1,
+        depends_on,
+    }
+}
+
+/// Issue vinculado al objetivo, creado como la aplicación.
+async fn linked_issue(app: &PgPool, objective: Uuid, role: &str, n: usize) -> IssueId {
+    ak_store::issues::create(
+        &mut app.acquire().await.unwrap(),
+        &ak_store::issues::NewIssue {
+            tenant_id: TenantId::INTERNAL,
+            objective_id: Some(objective),
+            title: format!("i{n}"),
+            body: String::new(),
+            priority: 0,
+            risk_class: RiskClass::R1,
+            fingerprint: None,
+            role: role.into(),
+            correlation_id: ak_domain::CorrelationId::from_uuid(Uuid::new_v4()),
+            created_from_event: None,
+            max_attempts: 1,
+            max_pending_reentries: 1,
+        },
+    )
+    .await
+    .unwrap()
+    .id
+}
+
+fn plan(issues: Vec<PlannedIssue>) -> ValidPlan {
+    ValidPlan { issues }
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn an_objective_in_progress_has_no_planning_run_in_seven_days(pool: PgPool) {
+    let h = Harness::new(pool, PlanningLimits::new(3600, 5, 10).unwrap()).await;
+    // Sin eventos de disparo: estancarse por días queda fuera de la semana (30 días).
+    let objective = h.objective(3.0, 30).await;
+    let outcomes = h.pump().await;
+    assert_eq!(of(&outcomes, "objective.created")["decision"], "plan");
+    let recorded = h
+        .run_planner(&plan(vec![
+            issue("Medir", vec![]),
+            issue("Bajar", vec![]),
+            issue("Vigilar", vec![]),
+        ]))
+        .await;
+    assert_eq!(recorded.state, ak_domain::IssueState::Done);
+    assert_eq!(recorded.created.len(), 3);
+
+    // Una semana, hora por hora: recomputación periódica, consumidor y scheduler. Dos issues
+    // se cierran en el camino (los KR avanzan: `key_result.changed` sin regresión).
+    for hour in 1..=7 * 24 {
+        h.clock.advance(Duration::from_secs(3600));
+        h.tracker.recompute_active().await.unwrap();
+        for (kind, outcome) in h.pump().await {
+            assert_ne!(outcome["decision"], "plan", "hora {hour}: {kind} {outcome}");
+        }
+        if hour == 24 || hour == 48 {
+            assert!(h.run_dev(true).await.is_some());
+        } else {
+            h.scheduler.schedule_actionable().await.unwrap();
+        }
+    }
+
+    assert!(
+        h.scalar("SELECT count(*) FROM events WHERE kind = 'key_result.changed'")
+            .await
+            >= 2
+    );
+    assert_eq!(h.scalar("SELECT count(*) FROM objective_plans").await, 1);
+    assert_eq!(
+        h.scalar("SELECT count(*) FROM runs WHERE role = 'planner'")
+            .await,
+        1
+    );
+    assert_eq!(
+        h.scalar("SELECT count(*) FROM events WHERE kind = 'planning.scheduled'")
+            .await,
+        1
+    );
+    let mut conn = h.owner.acquire().await.unwrap();
+    let o = objectives::get(&mut conn, TenantId::INTERNAL, objective)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(o.status, ObjectiveStatus::Active);
+    assert_eq!(h.scheduler.metrics().wakes_idle_total.get(), 0);
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn replanning_needs_a_trigger_and_respects_the_hard_caps(pool: PgPool) {
+    let h = Harness::new(pool, PlanningLimits::new(3600, 2, 10).unwrap()).await;
+    let objective = h.objective(5.0, 30).await;
+    h.pump().await;
+    h.run_planner(&plan(vec![issue("Uno", vec![])])).await;
+
+    // Estancado a los 10 minutos: dentro del intervalo mínimo.
+    h.clock.advance(Duration::from_secs(600));
+    h.emit(
+        objective,
+        "objective.stalled",
+        json!({"objective_id": objective}),
+    )
+    .await;
+    let out = h.pump().await;
+    assert_eq!(of(&out, "objective.stalled")["decision"], "skip");
+    assert_eq!(of(&out, "objective.stalled")["reason"], "min_interval");
+
+    // Pasado el intervalo, un KR que solo avanza no replanifica; una regresión sí.
+    h.clock.advance(Duration::from_secs(2 * 3600));
+    let kr = |previous: f64, current: f64| {
+        json!({"objective_id": objective, "comparator": ">=", "target": 5.0,
+            "previous": previous, "current": current, "met": current >= 5.0})
+    };
+    h.emit(objective, "key_result.changed", kr(0.0, 1.0)).await;
+    assert_eq!(
+        of(&h.pump().await, "key_result.changed")["decision"],
+        "ignore"
+    );
+    h.emit(objective, "key_result.changed", kr(5.0, 4.0)).await;
+    let out = h.pump().await;
+    assert_eq!(
+        of(&out, "key_result.changed")["decision"],
+        "plan",
+        "{out:?}"
+    );
+    assert_eq!(
+        of(&out, "key_result.changed")["trigger"],
+        "key_result_regressed"
+    );
+
+    // Con una planificación en curso, otro disparador no crea una segunda.
+    h.emit(
+        objective,
+        "objective.stalled",
+        json!({"objective_id": objective}),
+    )
+    .await;
+    assert_eq!(
+        of(&h.pump().await, "objective.stalled")["reason"],
+        "planning_active"
+    );
+    // `objective.created` repetido nunca replanifica; uno de otra fuente se ignora.
+    h.run_planner(&plan(vec![issue("Dos", vec![])])).await;
+    h.clock.advance(Duration::from_secs(2 * 3600));
+    h.emit(
+        objective,
+        "objective.created",
+        json!({"objective_id": objective}),
+    )
+    .await;
+    assert_eq!(
+        of(&h.pump().await, "objective.created")["reason"],
+        "already_planned"
+    );
+    let mut foreign = common::event(TenantId::INTERNAL, "objective.stalled");
+    foreign.correlation_id = ak_domain::CorrelationId::from_uuid(objective);
+    ak_store::events::append(&mut h.app.acquire().await.unwrap(), &foreign)
+        .await
+        .unwrap();
+    assert_eq!(
+        of(&h.pump().await, "objective.stalled")["decision"],
+        "ignore"
+    );
+
+    // Tope de planes por objetivo (2).
+    h.emit(
+        objective,
+        "objective.stalled",
+        json!({"objective_id": objective}),
+    )
+    .await;
+    assert_eq!(
+        of(&h.pump().await, "objective.stalled")["reason"],
+        "max_plans"
+    );
+    assert_eq!(h.scalar("SELECT count(*) FROM objective_plans").await, 2);
+    let triggers: Vec<String> =
+        sqlx::query_scalar("SELECT trigger FROM objective_plans ORDER BY seq")
+            .fetch_all(&h.owner)
+            .await
+            .unwrap();
+    assert_eq!(triggers, vec!["objective_created", "key_result_regressed"]);
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn closing_every_issue_without_meeting_the_kr_triggers_one_replanning(pool: PgPool) {
+    let h = Harness::new(pool, PlanningLimits::new(3600, 5, 10).unwrap()).await;
+    let objective = h.objective(5.0, 30).await;
+    // Un objetivo sin planificación nunca emite `objective.exhausted`.
+    let unplanned = {
+        let mut owner = h.owner.acquire().await.unwrap();
+        objectives::create(
+            &mut owner,
+            &NewObjective {
+                tenant_id: TenantId::INTERNAL,
+                title: "Sin planificar".into(),
+                description: String::new(),
+                owner_role: DEV.into(),
+                deadline: None,
+                stall_after_runs: 100,
+                stall_after_days: 30,
+                created_by: "ana".into(),
+            },
+        )
+        .await
+        .unwrap()
+    };
+    h.pump().await;
+    // El segundo depende del primero, que falla: nunca se libera y no cuenta como vivo.
+    h.run_planner(&plan(vec![issue("Uno", vec![]), issue("Dos", vec![0])]))
+        .await;
+    assert_eq!(
+        h.scalar("SELECT count(*) FROM events WHERE kind = 'objective.exhausted'")
+            .await,
+        0
+    );
+    assert!(h.run_dev(false).await.is_some());
+    assert!(
+        h.run_dev(true).await.is_none(),
+        "el dependiente no se libera"
+    );
+    h.tracker.recompute_active().await.unwrap();
+    assert_eq!(
+        h.scalar("SELECT count(*) FROM events WHERE kind = 'objective.exhausted'")
+            .await,
+        1,
+        "una sola vez por generación de plan"
+    );
+    let unplanned_exhausted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE kind = 'objective.exhausted' AND correlation_id = $1",
+    )
+    .bind(unplanned)
+    .fetch_one(&h.owner)
+    .await
+    .unwrap();
+    assert_eq!(unplanned_exhausted, 0);
+
+    h.clock.advance(Duration::from_secs(2 * 3600));
+    let out = h.pump().await;
+    let planned: Vec<&Value> = out
+        .iter()
+        .map(|(_, o)| o)
+        .filter(|o| o["decision"] == "plan")
+        .collect();
+    assert_eq!(planned.len(), 1, "{out:?}");
+    assert_eq!(planned[0]["trigger"], "issues_exhausted");
+    assert_eq!(planned[0]["objective_id"], json!(objective));
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_plan_that_repeats_an_active_issue_reuses_it(pool: PgPool) {
+    let h = Harness::new(pool, PlanningLimits::new(3600, 5, 2).unwrap()).await;
+    let objective = h.objective(5.0, 30).await;
+    h.pump().await;
+    let first = h
+        .run_planner(&plan(vec![issue("Medir el p99", vec![])]))
+        .await;
+    h.clock.advance(Duration::from_secs(2 * 3600));
+    h.emit(
+        objective,
+        "objective.stalled",
+        json!({"objective_id": objective}),
+    )
+    .await;
+    h.pump().await;
+    // "medir el P99" tiene la misma huella: no ocupa cupo ni se duplica.
+    let second = h
+        .run_planner(&plan(vec![
+            issue("medir el P99", vec![]),
+            issue("Otro", vec![]),
+        ]))
+        .await;
+    assert_eq!(second.reused, first.created);
+    assert_eq!(second.created.len(), 1);
+    assert_eq!(
+        h.scalar("SELECT count(*) FROM issues WHERE role = 'coder'")
+            .await,
+        2
+    );
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn the_database_bounds_plans_and_depth_for_the_app(pool: PgPool) {
+    let h = Harness::new(pool, PlanningLimits::new(3600, 5, 10).unwrap()).await;
+    let objective = h.objective(5.0, 30).await;
+    h.pump().await;
+    let mut app = h.app.acquire().await.unwrap();
+    let plan_issue: Uuid = sqlx::query_scalar("SELECT issue_id FROM objective_plans")
+        .fetch_one(&mut *app)
+        .await
+        .unwrap();
+    let plan_id: Uuid = sqlx::query_scalar("SELECT id FROM objective_plans")
+        .fetch_one(&mut *app)
+        .await
+        .unwrap();
+    let code = |err: sqlx::Error| {
+        err.as_database_error()
+            .and_then(|e| e.code().map(|c| c.into_owned()))
+            .unwrap_or_default()
+    };
+    // Profundidad: un issue del rol del planner no puede ser parte de un plan.
+    let deep = linked_issue(&h.app, objective, PLANNER, 0).await;
+    let err = planning::insert_planned(&mut app, deep, plan_id, 0, &[])
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("rol del planner"), "{err}");
+    // Un issue de planificación tampoco.
+    let ok = linked_issue(&h.app, objective, DEV, 1).await;
+    planning::insert_planned(&mut app, ok, plan_id, 0, &[])
+        .await
+        .unwrap();
+    let event: Uuid = sqlx::query_scalar("SELECT id FROM events LIMIT 1")
+        .fetch_one(&mut *app)
+        .await
+        .unwrap();
+    let ok_as_plan = planning::insert_plan(
+        &mut app,
+        TenantId::INTERNAL,
+        objective,
+        ok,
+        ak_domain::PlanTrigger::ObjectiveStalled,
+        ak_domain::EventId::from_uuid(event),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        ok_as_plan.to_string().contains("profundidad"),
+        "{ok_as_plan}"
+    );
+    // Dependencias solo dentro del plan.
+    let other = linked_issue(&h.app, objective, DEV, 2).await;
+    let err = planning::insert_planned(&mut app, other, plan_id, 1, &[plan_issue])
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("mismo plan"), "{err}");
+
+    // La definición del plan es inmutable, no se borra y la app no tiene UPDATE de `seq`.
+    let err = sqlx::query("UPDATE objective_plans SET seq = 7")
+        .execute(&mut *app)
+        .await
+        .unwrap_err();
+    assert_eq!(code(err), "42501");
+    let err = sqlx::query("DELETE FROM objective_plans")
+        .execute(&mut *app)
+        .await
+        .unwrap_err();
+    assert_eq!(code(err), "42501");
+    planning::finish_plan(&mut app, plan_id, Some(1))
+        .await
+        .unwrap();
+    let err = sqlx::query("UPDATE objective_plans SET status = 'failed', issues_created = NULL")
+        .execute(&mut *app)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("ya terminó"), "{err}");
+
+    // Techo de 20 planes por objetivo, numerados por la base.
+    for n in 2..=21 {
+        let issue = linked_issue(&h.app, objective, PLANNER, 100 + n).await;
+        let inserted = planning::insert_plan(
+            &mut app,
+            TenantId::INTERNAL,
+            objective,
+            issue,
+            ak_domain::PlanTrigger::ObjectiveStalled,
+            ak_domain::EventId::from_uuid(event),
+        )
+        .await;
+        match n {
+            21 => assert!(inserted.is_err(), "el plan 21 entra"),
+            _ => assert_eq!(inserted.unwrap().seq, i32::try_from(n).unwrap()),
+        }
+    }
+}
