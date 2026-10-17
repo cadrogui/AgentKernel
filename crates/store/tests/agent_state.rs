@@ -27,7 +27,7 @@ async fn app(pool: &PgPool) -> PgPool {
     ak_store::connect_with(options, 2).await.unwrap()
 }
 
-const STATES: [(IssueState, &str); 9] = [
+const STATES: [(IssueState, &str); 10] = [
     (IssueState::Open, "open"),
     (IssueState::Queued, "queued"),
     (IssueState::Leased, "leased"),
@@ -35,6 +35,7 @@ const STATES: [(IssueState, &str); 9] = [
     (IssueState::WaitingApproval, "waiting_approval"),
     (IssueState::Blocked, "blocked"),
     (IssueState::Paused, "paused"),
+    (IssueState::Merging, "merging"),
     (IssueState::Done, "done"),
     (IssueState::Failed, "failed"),
 ];

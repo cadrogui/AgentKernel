@@ -20,7 +20,26 @@ fn engine() -> PolicyEngine {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Fixture {
+    #[serde(default)]
     case: Vec<Case>,
+    /// Casos de `action = merge` (E8-S5, ADR-0052).
+    #[serde(default)]
+    merge: Vec<MergeCase>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MergeCase {
+    name: String,
+    role: String,
+    env: String,
+    repo: String,
+    risk: String,
+    human_review: bool,
+    human_approved: bool,
+    expect: String,
+    /// Motivo esperado de un deny.
+    reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,6 +75,7 @@ fn every_fixture_in_policies_tests_decides_as_expected() {
     let engine = engine();
     let dir = policies_dir().join("tests");
     let mut total = 0;
+    let mut merges = 0;
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_none_or(|e| e != "toml") {
@@ -104,8 +124,30 @@ fn every_fixture_in_policies_tests_decides_as_expected() {
             }
             total += 1;
         }
+        for case in fixture.merge {
+            let decision = engine.decide_merge(&ak_policy::MergeRequest {
+                role: &case.role,
+                env: &case.env,
+                tenant: "internal",
+                repo: &case.repo,
+                risk: risk_class(&case.risk),
+                human_review: case.human_review,
+                human_approved: case.human_approved,
+            });
+            assert_eq!(
+                decision.decision.as_str(),
+                case.expect,
+                "{}: {decision:?}",
+                case.name
+            );
+            if let Some(reason) = &case.reason {
+                assert_eq!(&decision.reason, reason, "{}", case.name);
+            }
+            merges += 1;
+        }
     }
     assert!(total >= 10, "muy pocos fixtures: {total}");
+    assert!(merges >= 6, "muy pocos casos de merge: {merges}");
 }
 
 fn request(role: &'static str, env: &'static str, risk: RiskClass) -> PolicyRequest<'static> {
@@ -142,19 +184,25 @@ fn r2_in_prod_by_permitted_role_allows_with_canary() {
 
 #[test]
 fn loading_and_deciding_takes_well_under_100ms() {
-    let start = Instant::now();
-    let engine = engine();
-    let c = engine
-        .classify_tool("Bash", &serde_json::json!({"command": "ls"}), None)
-        .unwrap();
-    let d = engine.decide(&PolicyRequest {
-        risk: c.class,
-        reason: c.reason,
-        ..request("dev", "dev", RiskClass::R0)
-    });
-    assert_eq!(d.decision, Verdict::Allow);
+    // Mínimo de varias mediciones (L-331, L-502): con otros tests y agentes en paralelo, una
+    // sola medición de reloj de pared mide la carga del host, no el PDP.
+    let mut best = std::time::Duration::MAX;
+    for _ in 0..5 {
+        let start = Instant::now();
+        let engine = engine();
+        let c = engine
+            .classify_tool("Bash", &serde_json::json!({"command": "ls"}), None)
+            .unwrap();
+        let d = engine.decide(&PolicyRequest {
+            risk: c.class,
+            reason: c.reason,
+            ..request("dev", "dev", RiskClass::R0)
+        });
+        assert_eq!(d.decision, Verdict::Allow);
+        best = best.min(start.elapsed());
+    }
     // Build de debug: si acá entra holgado, el binario de release también.
-    assert!(start.elapsed().as_millis() < 100, "{:?}", start.elapsed());
+    assert!(best.as_millis() < 100, "{best:?}");
 }
 
 fn files_with(extra: &str) -> PolicyFiles {

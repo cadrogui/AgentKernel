@@ -1,0 +1,33 @@
+# ============================================================================
+# BORRADOR · PENDIENTE DE REVISIÓN HUMANA (invariante 7, CODEOWNERS)
+# Lo propuso el agente de E8-S5 (ADR-0052).
+# ============================================================================
+#
+# Rutas que exigen revisión humana antes de un merge autónomo, por repo. Cedar no compara
+# patrones contra una lista de archivos, así que el worker lo calcula con la lista de archivos
+# del PR que da la forja (nunca el workspace del agente) y pasa a `merge.cedar` el booleano
+# `context.human_review`. Un PR con más archivos de los que se pueden listar cuenta como que
+# toca rutas marcadas (falla hacia más estricto).
+#
+# Patrones: relativos a la raíz del repo, separados por `/`. `**` es cualquier cantidad de
+# segmentos (también ninguno), `*` cualquier texto dentro de un segmento. `dir/**` cubre todo
+# lo que está debajo de `dir`.
+#
+# `default` aplica a todo repo; cada `[[repo]]` suma sus rutas.
+
+[default]
+human_review = [
+    ".github/**",
+    "policies/**",
+    "roles/**",
+    "migrations/**",
+    "infra/prod/**",
+    "**/*.pem",
+    "**/.env*",
+    # GitHub lee CODEOWNERS de la raíz, de `.github/` y de `docs/` (QA de E8-S5).
+    "**/CODEOWNERS",
+]
+
+[[repo]]
+name = "acme/api"
+human_review = ["infra/**", "deploy/**"]

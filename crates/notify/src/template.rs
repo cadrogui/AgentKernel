@@ -122,6 +122,7 @@ fn wait_title(reason: Option<&str>) -> &'static str {
         Some("breaker") => "Agente frenado por el breaker",
         Some("human") => "Agente esperando a un humano",
         Some("no_worker") => "Agente sin worker",
+        Some("merge") => "Agente esperando el merge",
         _ => "Agente esperando",
     }
 }

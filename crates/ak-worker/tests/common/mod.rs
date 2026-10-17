@@ -92,6 +92,9 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         // Nunca GitHub real: puerto cerrado salvo que el test levante su falso.
         github_api_url: "http://127.0.0.1:9".into(),
         github_token: None,
+        github_self_logins: Vec::new(),
+        merge_confirm_timeout: std::time::Duration::from_secs(1800),
+        merge_poll_interval: Duration::ZERO,
         ci_poll_interval: Duration::from_millis(100),
         lease_ttl: Duration::from_secs(30),
         lease_grace: Duration::from_secs(1),

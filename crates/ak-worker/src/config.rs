@@ -98,6 +98,14 @@ pub struct WorkerConfig {
     pub github_token: Option<String>,
     /// Cada cuánto se vuelve a consultar un CI sin terminar (`AK_CI_POLL_SECS`, 15).
     pub ci_poll_interval: Duration,
+    /// Logins de la identidad del agente en la forja (`AK_GITHUB_SELF_LOGINS`, los mismos que
+    /// ingress): su aprobación de un PR nunca cuenta como revisión humana (E8-S5).
+    pub github_self_logins: Vec<String>,
+    /// Tope para que llegue el webhook del merge una vez que la forja lo aceptó
+    /// (`AK_MERGE_CONFIRM_TIMEOUT_SECS`, 1800); vencido, el issue queda bloqueado.
+    pub merge_confirm_timeout: Duration,
+    /// Cada cuánto se revisa un merge en espera (`AK_MERGE_POLL_SECS`, 15; solo base).
+    pub merge_poll_interval: Duration,
     pub lease_ttl: Duration,
     pub lease_grace: Duration,
     pub poll_interval: Duration,
@@ -491,6 +499,20 @@ impl WorkerConfig {
                 .unwrap_or_else(|| "https://api.github.com".to_owned()),
             github_token: get("AK_GITHUB_TOKEN"),
             ci_poll_interval: Duration::from_secs(positive("AK_CI_POLL_SECS", 15)?),
+            github_self_logins: get("AK_GITHUB_SELF_LOGINS")
+                .map(|v| {
+                    v.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            merge_confirm_timeout: Duration::from_secs(positive(
+                "AK_MERGE_CONFIRM_TIMEOUT_SECS",
+                1800,
+            )?),
+            merge_poll_interval: Duration::from_secs(positive("AK_MERGE_POLL_SECS", 15)?),
             lease_ttl: Duration::from_secs(positive("AK_LEASE_TTL_SECS", DEFAULT_LEASE_TTL_SECS)?),
             lease_grace: Duration::from_secs(number(
                 "AK_LEASE_GRACE_SECS",

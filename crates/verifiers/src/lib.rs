@@ -7,7 +7,9 @@
 //! ([`SandboxExec`]); el estado de CI se consulta a la forja ([`github`]).
 
 mod checks;
+pub mod forge;
 pub mod github;
+pub mod merge;
 mod sandbox;
 mod spec;
 

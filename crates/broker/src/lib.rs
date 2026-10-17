@@ -38,6 +38,9 @@ pub use catalog::{
 /// base aplica el mismo número en `issue_credential` (SQLSTATE 54000) y el broker lo informa
 /// como `run_cap_exceeded`.
 pub const MAX_ISSUES_PER_RUN: i64 = 16;
+/// Emisiones por pedido de merge (E8-S5, ADR-0052); la base aplica el mismo número en
+/// `issue_merge_credential`.
+pub const MAX_ISSUES_PER_MERGE: i64 = 6;
 pub use provider::{
     CredentialProvider, Grant, ProviderError, ProviderFuture, STATIC_ENV_PREFIX, StaticProvider,
 };
@@ -131,6 +134,15 @@ impl Broker {
             providers: BTreeMap::new(),
             env: ak_policy::canonical_env(env).to_owned(),
         }
+    }
+
+    /// PDP con el que decide (el mismo que registró `policy_versions`).
+    pub fn engine(&self) -> &Arc<PolicyEngine> {
+        &self.engine
+    }
+
+    pub fn env(&self) -> &str {
+        &self.env
     }
 
     pub fn with_provider(mut self, provider: Arc<dyn CredentialProvider>) -> Self {
@@ -293,6 +305,140 @@ impl Broker {
                 Err(err.into())
             }
         }
+    }
+
+    /// Credencial del merge de un pedido (E8-S5, ADR-0052). La corrida verificada ya terminó:
+    /// el rol y el tenant salen de ella, el PDP decide igual que en [`Broker::issue`] (Cedar,
+    /// `credentials.cedar`) y la base ata el registro al pedido vivo (`issue_merge_credential`:
+    /// nunca R3, vida ≤ 10 min). Quien la usa la revoca con [`Broker::revoke_merge`].
+    pub async fn issue_for_merge(
+        &self,
+        merge_request_id: Uuid,
+        run_id: RunId,
+        name: &str,
+    ) -> Result<IssuedCredential, BrokerError> {
+        let mut conn = self.pool.acquire().await.map_err(StoreError::from)?;
+        let Some(run) = credentials::run_context(&mut conn, run_id).await? else {
+            return Err(BrokerError::Denied {
+                reason: "unknown_run".to_owned(),
+            });
+        };
+        let entry = credentials::catalog_get(&mut conn, name).await?;
+        drop(conn);
+        let empty = serde_json::json!({ "merge_request_id": merge_request_id });
+        let Some(entry) = entry else {
+            return Err(self.deny(run_id, name, "unknown_credential", empty).await);
+        };
+        let spec = match CredentialSpec::validate(entry) {
+            Ok(spec) => spec,
+            Err(err) => {
+                tracing::error!(credential = %name, error = %err, "catálogo inválido en la base");
+                return Err(self.deny(run_id, name, "catalog_invalid", empty).await);
+            }
+        };
+        let Some(provider) = self.providers.get(&spec.provider) else {
+            return Err(self.deny(run_id, name, "provider_unavailable", empty).await);
+        };
+        if self.env == "prod" && !provider.allowed_in_prod() {
+            return Err(self
+                .deny(run_id, name, "provider_not_allowed_in_prod", empty)
+                .await);
+        }
+        let tool = spec.tool();
+        let tenant = run.tenant_id.as_uuid().to_string();
+        let decision = self.engine.decide(&PolicyRequest {
+            role: &run.role,
+            env: &self.env,
+            tenant: &tenant,
+            tool: &tool,
+            risk: spec.risk,
+            reason: spec.reason,
+            approval_id: None,
+        });
+        let details = serde_json::json!({
+            "role": run.role,
+            "env": self.env,
+            "risk": risk_level(spec.risk),
+            "decision": decision.decision.as_str(),
+            "policies": decision.policies,
+            "policy_digest": self.engine.digest(),
+            "merge_request_id": merge_request_id,
+        });
+        if decision.decision != Verdict::Allow {
+            return Err(self.deny(run_id, name, &decision.reason, details).await);
+        }
+        let mut conn = self.pool.acquire().await.map_err(StoreError::from)?;
+        let issued = credentials::issue_merge(
+            &mut conn,
+            merge_request_id,
+            &spec.name,
+            self.engine.digest(),
+            &decision.policies,
+        )
+        .await;
+        drop(conn);
+        let issued = match issued {
+            Ok(issued) => issued,
+            Err(err) if sqlstate_is(&err, SQLSTATE_LIMIT_EXCEEDED) => {
+                return Err(self.deny(run_id, name, "merge_cap_exceeded", details).await);
+            }
+            Err(err) if is_privilege_error(&err) => {
+                return Err(self.deny(run_id, name, "issue_rejected", details).await);
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if issued.risk != risk_level(spec.risk) || issued.provider != spec.provider {
+            let mut conn = self.pool.acquire().await.map_err(StoreError::from)?;
+            credentials::revoke(&mut conn, issued.id, RevokeReason::CatalogChanged).await?;
+            drop(conn);
+            return Err(self.deny(run_id, name, "catalog_changed", details).await);
+        }
+        let grant = Grant {
+            id: issued.id,
+            run_id,
+            name: spec.name.clone(),
+            kind: issued.kind.clone(),
+            scope: issued.scope.clone(),
+            expires_at: issued.expires_at,
+        };
+        match provider.mint(&grant).await {
+            Ok(secret) => Ok(IssuedCredential {
+                id: issued.id,
+                name: spec.name.clone(),
+                kind: issued.kind,
+                env_var: issued.env_var,
+                expires_at: issued.expires_at,
+                secret,
+            }),
+            Err(err) => {
+                let mut conn = self.pool.acquire().await.map_err(StoreError::from)?;
+                credentials::revoke(&mut conn, issued.id, RevokeReason::ProviderError).await?;
+                Err(err.into())
+            }
+        }
+    }
+
+    /// Revoca la credencial de un merge ya usada: el registro (`merge_done`) y en el proveedor.
+    pub async fn revoke_merge(&self, credential: &IssuedCredential) -> Result<(), BrokerError> {
+        let mut conn = self.pool.acquire().await.map_err(StoreError::from)?;
+        credentials::revoke(&mut conn, credential.id, RevokeReason::MergeDone).await?;
+        let record = credentials::get(&mut conn, credential.id).await?;
+        drop(conn);
+        let Some(record) = record else {
+            return Ok(());
+        };
+        let Some(provider) = self.providers.get(&record.provider) else {
+            return Ok(());
+        };
+        let grant = Grant {
+            id: record.id,
+            run_id: record.run_id,
+            name: record.name,
+            kind: record.kind,
+            scope: record.scope,
+            expires_at: record.expires_at,
+        };
+        provider.revoke(&grant).await.map_err(Into::into)
     }
 
     /// Al terminar la corrida: revoca los registros vigentes (si el trigger de `runs` no lo

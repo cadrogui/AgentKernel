@@ -117,6 +117,9 @@ struct RoleFile {
     /// `[[verifiers]]` (E8-S1, ADR-0042): los lee y valida `ak-verifiers`.
     #[serde(default, rename = "verifiers")]
     _verifiers: Option<Vec<toml::Table>>,
+    /// `[merge]` (E8-S5, ADR-0052): lo lee y valida `ak-verifiers`.
+    #[serde(default, rename = "merge")]
+    _merge: Option<toml::Table>,
     /// `[agent]`: opciones del comportamiento del agente (E7-S5).
     #[serde(default)]
     agent: RoleAgent,
