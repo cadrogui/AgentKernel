@@ -1392,3 +1392,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: si alguien espera el cierre de un canal, el emisor que va a un hilo de vida incierta se guarda en `Arc<Mutex<Option<Sender>>>` y el dueño hace `take()` al terminar; además, la espera del receptor lleva un tope (`tokio::time::timeout`).
 - Trigger: un `Sender` nuevo en `RunRequest` o en un hilo del arnés, con un receptor que hace `recv()` hasta `Err`.
 - Aplicaciones: 1 (E7-S7)
+
+### L-580 · La espera con tope de un canal quedó antes de matar el sandbox y revocar credenciales · 2026-10-17 · estado: ACTIVA
+- Síntoma: en QA de E7-S7, el worker esperaba hasta 10 s el cierre del canal de checkpoints antes de `ensure_sandbox_dead` y `revoke_credentials`. Tras un pánico del arnés el `take()` del emisor no corre, el hilo lector lo retiene mientras el proceso vive, y el agente seguía vivo y con credenciales válidas esos 10 s.
+- Causa raíz: el tope de L-541 se pensó para el camino feliz (el arnés suelta el emisor); no se miró qué retiene el emisor en el camino de pánico ni qué recursos siguen vivos durante la espera.
+- Regla: toda espera acotada que puede agotar su tope va después de matar el proceso del agente y revocar sus credenciales, y antes de soltar el lease (`heartbeat.abort()`), si lo que espera solo necesita la corrida abierta.
+- Trigger: un `timeout(...)` o `recv()` nuevo en `run_job` entre el fin del driver y el cierre de la corrida.
+- Aplicaciones: 1 (QA de E7-S7)
+
+### L-581 · `char::is_control` no cubre separadores de línea ni controles de dirección Unicode · 2026-10-17 · estado: ACTIVA
+- Síntoma: en QA de E7-S7, un `AK-CHECKPOINT` o motivo de `AK-STATUS` con U+2028 o U+202E pasaba el saneado del driver y el CHECK `[[:cntrl:]]` de la base y llegaba crudo a `events` (`/v1/events`, hooks salientes). Slack y L2 ya lo neutralizaban por su lado.
+- Causa raíz: `is_control` es solo la categoría `Cc`; U+2028/2029 (`Zl`/`Zp`) y los bidi (`Cf`) no son controles, pero abren líneas o invierten el texto en quien lo muestre crudo.
+- Regla: un texto de una línea escrito por el agente que se persiste pasa por `ak_drivers::declared::inert` (o el mismo conjunto que `ak_notify::sanitize`): `Cc` + U+2028/2029 + U+200E/F + U+202A..E + U+2066..9 a espacios.
+- Trigger: un `.map(|c| if c.is_control() ...)` nuevo sobre texto del agente.
+- Aplicaciones: 1 (QA de E7-S7)

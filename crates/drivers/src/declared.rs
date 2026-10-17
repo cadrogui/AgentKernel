@@ -94,15 +94,27 @@ impl Declared {
 }
 
 /// Redacta, pasa los controles a espacios y recorta a `max` caracteres. Redactar primero: un
-/// recorte podría partir un secreto y dejar un fragmento que ya no coincide.
+/// recorte podría partir un secreto y dejar un fragmento que ya no coincide. Los separadores de
+/// línea y los controles de dirección Unicode también pasan a espacios: no son `Cc`, pero abren
+/// una línea o invierten el texto en quien lo muestre crudo (`/v1/events`, hooks; QA de E7-S7).
 pub(crate) fn clean(text: &str, redactor: &SandboxEnv, max: usize) -> String {
     let redacted = redactor.redact(text.trim());
     let flat: String = redacted
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| if inert(c) { c } else { ' ' })
         .take(max)
         .collect();
     flat.trim().to_owned()
+}
+
+/// Falso para los controles `Cc`, los separadores de línea y los controles de dirección.
+pub(crate) fn inert(c: char) -> bool {
+    !(c.is_control()
+        || matches!(
+            c,
+            '\u{2028}' | '\u{2029}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        ))
 }
 
 /// Contenido de cada línea `AK-CHECKPOINT:` de un texto, sin limpiar.
@@ -248,6 +260,12 @@ mod tests {
             "{clean}"
         );
         assert_eq!(clean.chars().count(), CHECKPOINT_MAX_CHARS);
+        let unicode = super::clean(
+            "uno\u{2028}dos\u{202E}tres\u{2067}cuatro\u{200F}",
+            &env(),
+            CHECKPOINT_MAX_CHARS,
+        );
+        assert_eq!(unicode, "uno dos tres cuatro");
         let lines: Vec<&str> =
             checkpoint_lines("x\nAK-CHECKPOINT: uno\n  AK-CHECKPOINT:dos\nAK-CHECKPOINTtres")
                 .collect();
