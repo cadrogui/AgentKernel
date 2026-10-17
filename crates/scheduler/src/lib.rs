@@ -13,6 +13,7 @@
 pub mod approvals;
 mod breaker;
 mod clock;
+mod declared;
 mod liveness;
 pub mod merges;
 pub mod objectives;
@@ -45,6 +46,7 @@ pub use ak_telemetry::Metrics;
 pub use approvals::ApprovalRequest;
 pub use breaker::{BreakerConfig, BreakerTrip};
 pub use clock::{Clock, ManualClock};
+pub use declared::{AGENT_BLOCKED_OUTCOME, DeclaredNotice};
 pub use liveness::{NEEDS_HUMAN_OUTCOME, WorkerReport};
 pub use planning::{
     PLANNER_CONSUMER, PlanVerdict, PlannerConsumer, PlanningConfig, PlanningRecorded,

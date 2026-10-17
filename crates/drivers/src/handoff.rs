@@ -26,6 +26,10 @@ pub struct Handoff {
     /// Tokens ponderados de la corrida (ADR-0010).
     pub budget_used: u64,
     pub retry: Option<RetryPlan>,
+    /// Último `AK-CHECKPOINT` guardado de la corrida (E7-S7, ADR-0053): lo escribió el agente,
+    /// ya redactado y acotado a 200 caracteres. Opcional para leer handoffs viejos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checkpoint: Option<String>,
 }
 
 /// Tope de un handoff, en tokens estimados de su JSON compacto (`ARCHITECTURE.md §8.4`).
@@ -71,6 +75,7 @@ impl Handoff {
             blockers: Vec::new(),
             budget_used: 0,
             retry: None,
+            last_checkpoint: None,
         }
     }
 
@@ -163,6 +168,7 @@ impl Handoff {
             blockers: all(self.blockers),
             budget_used: self.budget_used,
             retry: self.retry.map(|p| p.redacted(env)),
+            last_checkpoint: self.last_checkpoint.map(r),
         }
     }
 }
@@ -312,6 +318,20 @@ mod tests {
         h.fit(1_000, estimate);
         assert_eq!(h.done, ["resumen del agente: listo"]);
         assert!(h.files_touched.len() < HANDOFF_MAX_ITEMS);
+    }
+
+    #[test]
+    fn the_last_checkpoint_is_optional_redacted_and_round_trips() {
+        let mut h = Handoff::empty(run_id());
+        let json = serde_json::to_value(&h).expect("json");
+        assert!(json.get("last_checkpoint").is_none(), "{json}");
+        assert_eq!(serde_json::from_value::<Handoff>(json).expect("viejo"), h);
+        h.last_checkpoint = Some("usé s3cr3t-valor-largo".into());
+        let env = SandboxEnv::new().with("GH_TOKEN", "s3cr3t-valor-largo");
+        let h = h.redacted(&env);
+        assert_eq!(h.last_checkpoint.as_deref(), Some("usé ***"));
+        let back: Handoff = serde_json::from_value(serde_json::to_value(&h).unwrap()).unwrap();
+        assert_eq!(back, h);
     }
 
     #[test]

@@ -64,6 +64,9 @@ pub enum FailReason {
     VerificationLost,
     /// La salida del planner no cumple el schema del plan o sus topes (E8-S4, ADR-0054).
     InvalidPlan,
+    /// La corrida terminó con `AK-STATUS: blocked` (o `needs_context` sin `allow_needs_human`):
+    /// el propio agente la sabe rota y no se corre ningún verificador (ADR-0036 §1, E7-S7).
+    AgentBlocked,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

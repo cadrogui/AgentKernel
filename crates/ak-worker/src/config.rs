@@ -162,6 +162,10 @@ pub struct WorkerConfig {
     /// con `AK_TTL_BATCH_WINDOW_SECS` (600, máx. 3600) y `AK_TTL_BATCH_MIN` (3, 1..1000). Un rol
     /// que no está no se agrupa. El worker la publica en la base al arrancar.
     pub cache_by_role: BTreeMap<String, RoleCachePolicy>,
+    /// Separación mínima entre checkpoints aceptados de una corrida (E7-S7): siempre
+    /// `ak_drivers::CHECKPOINT_MIN_INTERVAL` (60 s); sin variable de entorno, solo los tests la
+    /// bajan al armar la configuración a mano.
+    pub checkpoint_interval: Duration,
     /// Umbrales del `QuotaGate` (E4-S6, ADR-0033 §1): los del código, o los de
     /// `AK_QUOTA_POLICY_FILE` (por defecto `policies/quota.toml`, opcional y protegido).
     pub quota_gate: QuotaGate,
@@ -557,6 +561,7 @@ impl WorkerConfig {
             cache_by_role,
             planning: ak_scheduler::PlanningConfig::from_lookup(&lookup)
                 .map_err(|(name, value)| ConfigError::Invalid { name, value })?,
+            checkpoint_interval: ak_drivers::CHECKPOINT_MIN_INTERVAL,
         })
     }
 }

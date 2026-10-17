@@ -120,6 +120,7 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         static_credentials: SandboxEnv::new(),
         cache_by_role: std::collections::BTreeMap::new(),
         planning: None,
+        checkpoint_interval: ak_drivers::CHECKPOINT_MIN_INTERVAL,
     };
     Setup {
         config,

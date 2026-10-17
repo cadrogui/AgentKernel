@@ -106,6 +106,7 @@ impl<P: ExecutionPort> ExecutionPort for BudgetGuardDecorator<P> {
                 retry: None,
                 needs_human: None,
                 final_text: None,
+                declared: crate::declared::Declared::default(),
             };
             return self.aborted(request.run_id, empty, 0);
         }

@@ -213,6 +213,7 @@ fn failed(kind: FailureKind, usage: RunUsage) -> RunResult {
         retry: None,
         needs_human: None,
         final_text: None,
+        declared: crate::declared::Declared::default(),
     }
 }
 
