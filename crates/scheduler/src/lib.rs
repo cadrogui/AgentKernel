@@ -357,6 +357,13 @@ impl Scheduler {
 
     /// TTL efectivo del cache del rol: el de su política, o con `auto` (y sin política) 1 h si
     /// la separación media entre wakes es menor a 60 min.
+    /// Hora del scheduler (la de la base, o la manual en tests): la que usan `ended_at` y el
+    /// checkout. La política de sesión (E4-S4) compara con esta, nunca con el reloj del host.
+    pub async fn current_time(&self) -> Result<DateTime<Utc>, SchedulerError> {
+        let mut conn = self.pool.acquire().await?;
+        self.now(&mut conn).await
+    }
+
     pub async fn cache_ttl(&self, role: &str) -> Result<CacheTtl, SchedulerError> {
         let mut conn = self.pool.acquire().await?;
         Ok(cache::ttl(&mut conn, role).await?)

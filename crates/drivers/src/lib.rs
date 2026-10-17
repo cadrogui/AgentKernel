@@ -27,16 +27,19 @@ mod usage;
 pub use capabilities::{CacheBreakpoints, Capabilities, PromptLayer};
 pub use claude_cli::{ClaudeCodeCli, usage_from_stream};
 pub use decorators::{
-    BudgetGate, BudgetGuardDecorator, BudgetScope, ExecutionStack, Layers, LedgerSink,
-    LedgerStatus, MeteredRun, MeteringDecorator, RedactionDecorator, RetryDecorator, StackDeps,
-    TelemetryDecorator, Unlimited,
+    BudgetGate, BudgetGuardDecorator, BudgetScope, ExecutionStack, HandoffDecorator, Layers,
+    LedgerSink, LedgerStatus, MeteredRun, MeteringDecorator, RedactionDecorator, RetryDecorator,
+    StackDeps, TelemetryDecorator, Unlimited,
 };
 pub use env::{MIN_REDACTED_LEN, SandboxEnv, redactable};
 pub use factory::{
     DEFAULT_MAX_READ_LINES, FactoryConfig, FactoryError, MAX_ROLE_CREDENTIALS, Profile,
     ProfileFactory, ProfileSpec, Role, RoleAgent, RoleBreaker,
 };
-pub use handoff::{Handoff, RetryPlan};
+pub use handoff::{
+    HANDOFF_MAX_ITEM_CHARS, HANDOFF_MAX_ITEMS, HANDOFF_MAX_SUMMARY_CHARS, HANDOFF_MAX_TOKENS,
+    Handoff, RetryPlan, TranscriptNotes,
+};
 pub use kinds::{HarnessKind, ProviderKind};
 pub use launcher::{
     HostLauncher, Invocation, Launcher, Mount, SandboxExit, SandboxHandle, kill_group,

@@ -15,6 +15,7 @@ mod procedure;
 mod quota;
 mod risk;
 mod run;
+mod session;
 mod usage;
 
 pub use agent_state::{AgentState, PauseCause, RoleHold, WaitReason};
@@ -38,4 +39,8 @@ pub use quota::{
 };
 pub use risk::RiskClass;
 pub use run::{Run, RunEvent, RunState};
+pub use session::{
+    PreviousOutcome, PreviousRun, SessionDecision, SessionInputs, SessionPlan, SessionReason,
+    WakeCause, decide as decide_session, valid_session_ref,
+};
 pub use usage::{CacheTtl, Usage};

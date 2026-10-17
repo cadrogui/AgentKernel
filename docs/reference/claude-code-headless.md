@@ -61,6 +61,15 @@ Flags que se evaluaron y **no** se usan:
 - `--system-prompt-snapshot` (por defecto `on`): la CLI graba el system prompt la primera vez y lo reutiliza tal cual en cada resume. Relevante para L-002: un `--resume` no puede cambiar L0/L1.
 - `--no-session-persistence`: rompería `--resume`.
 
+## Sesiones y `--resume` (E4-S4, ADR-0051)
+
+- La CLI guarda cada conversación en `$HOME/.claude/projects/<cwd saneado>/<session_id>.jsonl` y `--resume <id>` la busca ahí: hace falta el **mismo `HOME` y el mismo `cwd`**. Por eso una corrida que reanuda usa el `cwd` y el `.home` de la corrida que abrió la sesión (`RunPaths::resuming`). En docker el `HOME` es el de la imagen y se pierde con el contenedor: ahí no se reanuda (`no_session_store`).
+- Si la sesión no está, la CLI sale con error sin evento `result` (`missing_result`); la política no vuelve a intentar `--resume` en el wake siguiente (`previous_failed`).
+- El id viene del stream (`system/init` o `result`); antes de guardarlo o pasarlo a `--resume` se valida `^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$` (nunca puede pasar por una opción).
+- Con `--system-prompt-snapshot` el resume conserva el system prompt original: la política exige el mismo `l0_hash` y el mismo perfil. L2 sigue yendo por stdin.
+- Herramientas que lee el extractor del handoff: `Edit`, `Write`, `MultiEdit` (`file_path`), `NotebookEdit` (`notebook_path`) y `TodoWrite` (`todos[].content/status`). Con `strings` sobre el binario instalado 2.1.287 (la versión fijada en `infra/versions.toml` es 2.1.292, no instalada aquí) aparecen todos esos nombres, pero también `TaskCreate`/`TaskUpdate`: si la CLI fijada usa las tareas nuevas en lugar de `TodoWrite`, `done`/`pending` del handoff quedan vacíos y solo cuentan el resumen y los archivos. Verificar en la primera corrida real.
+- **Sin verificar con la CLI real** (no se ejecuta `claude -p`): que acepte `--system-prompt-file` junto con `--resume`, el saneado exacto del `cwd` y que el primer turno reanudado lea del cache. El falso emula la persistencia en `success`, `max_turns` y `ask_human`.
+
 ## Formato stream-json asumido
 
 Cada línea de stdout es un objeto JSON con `type`. Tipos que lee el parser (`crates/drivers/src/claude_cli/stream.rs`); cualquier otro tipo (`user`, `stream_event`, `system/api_retry`, ...) se ignora:
