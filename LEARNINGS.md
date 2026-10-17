@@ -1461,3 +1461,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: los campos de una línea que propone un agente (título, rol, criterios) pasan control, separadores de línea (U+2028/2029) y bidi → espacio al validarse (mismo conjunto que `inert`, L-581); el cuerpo conserva `\n`/`\t`. Lo que arma el plano de control para un agente es dato; las instrucciones viven en el charter (L0). Los scripts del scratchpad también se escriben con Write (yo usé `cat > env.sh <<EOF`, L-554).
 - Trigger: un campo validado por el plano de control que termina en el prompt de otra corrida.
 - Aplicaciones: 1
+
+### L-600 · Una métrica que se congela al emitirse no puede depender de un estado que cambia después · 2026-10-17 · estado: ACTIVA
+- Síntoma (QA de E5-S4): `role_efficiency` cuenta un issue entregado por la hora de su última corrida y su estado actual (`done`). Un issue cuya corrida termina el día D y pasa a `done` el D+1 (verificación o merge de ADR-0052, que espera el webhook) no aparece en el digest de D (emitido a las 00:15 de D+1, todavía en `merging`) ni en el de D+1 (su última corrida es de D). Releer D más tarde sí lo cuenta: el modelo de lectura cambia hacia atrás y el digest idempotente queda con la cifra vieja.
+- Causa raíz: se reusó el criterio de `reports::stats`, pensado para una lectura en vivo, en un resumen que se escribe una sola vez. La ventana se aplica sobre un hecho (fin de corrida) y el filtro sobre otro posterior (estado `done`).
+- Regla: una cifra que se emite una vez (digest, evento con dedupe) cuenta cada hecho por la hora en que ese hecho ocurrió (p. ej. `issue.done.occurred_at`), nunca por un estado actual combinado con la hora de otro hecho anterior. Con un test que cruce la medianoche entre los dos hechos.
+- Trigger: un `WHERE state = ... AND <otra columna de tiempo> en la ventana` en una función que alimenta un evento idempotente por día.
+- Aplicaciones: 1 (QA de E5-S4)
+
+### L-601 · N checkouts seguidos no son N issues distintos si cada `finish` reencola · 2026-10-17 · estado: ACTIVA
+- Síntoma (QA de E5-S4): un test armaba una corrida por tenant con `checkout → start_run → finish(InfraFailure)` en un bucle y las tres corridas eran del mismo issue (el reintento vuelve a la cola y se arrienda primero); la aserción de tres tenants daba 1.
+- Causa raíz: supuse que el orden del checkout iba a rotar entre issues; `InfraFailure` crea un job nuevo del mismo issue que compite con los demás.
+- Regla: para tener una corrida por issue, arrendar todos los jobs antes de terminar ninguno (o usar un desenlace que no reencole), y afirmar en el test el arreglo (`count(DISTINCT tenant_id) FROM runs`) antes de la aserción que importa.
+- Trigger: un bucle de `checkout` + `finish` con un desenlace reintentable en un test con varios issues.
+- Aplicaciones: 1 (QA de E5-S4)
