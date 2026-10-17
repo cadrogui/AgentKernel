@@ -524,3 +524,10 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   
   27 tests de sandbox en verde. Pendiente de diseño: `run.concerns` y `run.agent_blocked` en tiempo real no tienen clave de fatiga. Uso: semana 51 %, sesión 64 %.
 - `ak-sandbox:dev` tiene 11 días y no trae `ak-sandbox-hook` ni `ak-pep`. Los QA usan imágenes propias. Hay que reconstruirla con `just sandbox-build`.
+- **Mergeada E8-S4** (`e8s4`): QA aprobó con 4 fixes:
+  - sin cupo no se planifica;
+  - se sanean controles y bidi en el plan;
+  - se detecta la entrada cortada;
+  - `brief` deja de llevar instrucciones (invariante 1).
+  
+  810 tests en verde. Hallazgos de diseño en H22. Uso: semana 52 %, sesión 72 %.
