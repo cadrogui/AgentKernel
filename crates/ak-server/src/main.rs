@@ -221,7 +221,8 @@ fn liveness_config_from_env() -> Result<LivenessConfig, Box<dyn Error>> {
 }
 
 /// Loop de señales de vida del plano de control (E7-S5, ADR-0033 §2, ADR-0034 §2): corridas sin
-/// actividad (`run.stalled`) y ausencia de workers (`worker.missing` / `worker.back`). Todo SQL;
+/// actividad (`run.stalled`), ausencia de workers (`worker.missing` / `worker.back`) y
+/// vencimiento de aprobaciones R3 (E6-S3). Todo SQL;
 /// no despierta agentes. La próxima pasada se calcula desde ahora: nunca repite las perdidas
 /// mientras el proceso estuvo caído (ADR-0034 §3).
 fn spawn_liveness(
@@ -260,6 +261,17 @@ fn spawn_liveness(
                 }
                 Ok(_) => {}
                 Err(err) => tracing::error!(error = %err, "latido de workers fallido"),
+            }
+            // Saga R3 (E6-S3, ADR-0047): lo que nadie decidió a tiempo vence; el timeout rechaza.
+            match scheduler.expire_approvals().await {
+                Ok(expired) if !expired.is_empty() => {
+                    tracing::warn!(
+                        approvals = expired.len(),
+                        "aprobaciones R3 vencidas: rechazadas"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => tracing::error!(error = %err, "vencimiento de aprobaciones fallido"),
             }
             tokio::select! {
                 _ = rx.wait_for(|stop| *stop) => return Ok(()),

@@ -12,12 +12,13 @@ use ak_cli::{
     EXIT_PENDING, EXIT_UNAUTHENTICATED, EXIT_USAGE,
 };
 use ak_domain::{
-    CacheTtl, CorrelationId, EventId, IssueEvent, IssueState, JobEvent, TenantId, Usage,
+    ApprovalId, CacheTtl, CorrelationId, EventId, IssueEvent, IssueState, JobEvent, RunEvent,
+    RunId, TenantId, Usage,
 };
 use ak_ledger::{EntryDraft, LedgerRepository, PriceTable, PriceVersion};
 use ak_store::issues::{self, IssueRecord, IssueRequest};
 use ak_store::jobs::{self, NewJob};
-use ak_store::runs::{self, NewRun};
+use ak_store::runs::{self, NewRun, RunEnd, RunOutcome};
 use ak_store::{PgPool, api_keys};
 use serde_json::Value;
 use tokio::process::Command;
@@ -169,6 +170,67 @@ async fn new_issue(pool: &PgPool, tenant: TenantId, title: &str) -> IssueRecord 
 }
 
 /// Issue arrendado con su corrida abierta y un asiento en el ledger. Devuelve issue y corrida.
+const APPROVAL_HASH: &str = "77aa000000000000000000000000000000000000000000000000000000000001";
+
+/// Issue en `waiting_approval` con su pedido R3, como lo deja la saga (E6-S3).
+async fn waiting_approval(pool: &PgPool, tenant: TenantId, confirm: Option<&str>) -> Uuid {
+    let (_, run_id) = leased_with_run(pool, tenant, "R3").await;
+    let run = RunId::from_uuid(run_id);
+    let mut conn = pool.acquire().await.unwrap();
+    runs::set_handoff(&mut conn, run, &serde_json::json!({ "blockers": ["R3"] }))
+        .await
+        .unwrap();
+    let job: Uuid = sqlx::query_scalar("SELECT job_id FROM runs WHERE id = $1")
+        .bind(run_id)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    jobs::release(
+        &mut conn,
+        ak_domain::JobId::from_uuid(job),
+        JobEvent::CompleteAwaitingApproval,
+    )
+    .await
+    .unwrap();
+    runs::apply(&mut conn, run, RunEvent::Start).await.unwrap();
+    let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT now()")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    runs::end(
+        &mut conn,
+        run,
+        RunEvent::Finish,
+        RunEnd {
+            outcome: RunOutcome::AwaitingApproval,
+            ended_at: now,
+            issue_state: IssueState::WaitingApproval,
+        },
+    )
+    .await
+    .unwrap();
+    // Solo texto (L-078).
+    ak_store::approvals::request(
+        &mut conn,
+        &ak_store::approvals::NewRequest {
+            id: ApprovalId::from_uuid(Uuid::now_v7()),
+            run_id: run,
+            env: "prod",
+            tool: "Bash",
+            input: &serde_json::json!({ "command": "kubectl delete namespace prod" }),
+            subject: "kubectl delete namespace prod",
+            risk_reason: "data_destruction",
+            artifact_hash: APPROVAL_HASH,
+            confirm_text: confirm,
+            summary: &serde_json::json!({}),
+            timeout_secs: 3600,
+        },
+    )
+    .await
+    .unwrap()
+    .as_uuid()
+}
+
 async fn leased_with_run(pool: &PgPool, tenant: TenantId, title: &str) -> (IssueRecord, Uuid) {
     let issue = new_issue(pool, tenant, title).await;
     let mut conn = pool.acquire().await.unwrap();
@@ -547,26 +609,129 @@ async fn events_replay_walks_the_log_in_order(pool: PgPool) {
         .expect(EXIT_UNAUTHENTICATED);
 }
 
+/// E6-S3: `approvals`, `approval show`, `approve` y `reject` por la API. La decisión queda a
+/// nombre del dueño de la key; sin `approve` sale 4, inexistente 5, hash equivocado 6 y una
+/// confirmación que no coincide 2.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn approve_and_reject_go_through_the_api(pool: PgPool) {
     let env = Env::new(&pool).await;
-    let approve = env.key("ana", &[Scope::Approve]).await;
+    let approve = env.key("ana", &[Scope::Read, Scope::Approve]).await;
     let read = env.key("ana", &[Scope::Read]).await;
-    let id = Uuid::now_v7().to_string();
+    let to_approve = waiting_approval(&pool, env.tenant, Some("namespace/prod"))
+        .await
+        .to_string();
+    let to_reject = waiting_approval(&pool, env.tenant, None).await.to_string();
+
+    let listed = env
+        .api(Some(&read), &["approvals", "--state", "requested"])
+        .await;
+    let listed = listed.expect(EXIT_OK).stdout.clone();
+    assert!(
+        listed.contains(&to_approve) && listed.contains(APPROVAL_HASH),
+        "{listed}"
+    );
+    assert!(
+        listed.contains("confirmar tipeando: \"namespace/prod\""),
+        "{listed}"
+    );
+    let shown = env
+        .api(Some(&read), &["approval", "show", &to_reject, "--json"])
+        .await;
+    let shown: Value = serde_json::from_str(&shown.expect(EXIT_OK).stdout).unwrap();
+    assert_eq!(shown["state"], "requested");
+    assert_eq!(shown["artifact_hash"], APPROVAL_HASH);
+
+    let missing = Uuid::now_v7().to_string();
     for verb in ["approve", "reject"] {
-        // Con `approve`, la API responde 501 hasta E6-S3: pendiente.
-        let out = env
-            .api(Some(&approve), &[verb, &id, "--hash", "sha256:abc"])
-            .await;
-        out.expect(EXIT_PENDING);
-        assert!(out.stderr.contains("E6-S3"), "{}", out.stderr);
-        env.api(Some(&read), &[verb, &id, "--hash", "sha256:abc"])
+        env.api(Some(&read), &[verb, &to_reject, "--hash", APPROVAL_HASH])
             .await
             .expect(EXIT_FORBIDDEN);
-        env.api(Some(&approve), &[verb, &id])
+        env.api(Some(&approve), &[verb, &missing, "--hash", APPROVAL_HASH])
+            .await
+            .expect(EXIT_NOT_FOUND);
+        env.api(Some(&approve), &[verb, &to_reject])
             .await
             .expect(EXIT_USAGE);
+        env.api(
+            Some(&approve),
+            &[verb, &to_reject, "--hash", &"0".repeat(64)],
+        )
+        .await
+        .expect(EXIT_CONFLICT);
     }
+    env.api(
+        Some(&approve),
+        &[
+            "approve",
+            &to_approve,
+            "--hash",
+            APPROVAL_HASH,
+            "--confirm",
+            "prod",
+        ],
+    )
+    .await
+    .expect(EXIT_USAGE);
+    let ok = env
+        .api(
+            Some(&approve),
+            &[
+                "approve",
+                &to_approve,
+                "--hash",
+                APPROVAL_HASH,
+                "--confirm",
+                "namespace/prod",
+            ],
+        )
+        .await;
+    assert!(
+        ok.expect(EXIT_OK).stdout.contains("approved por ana"),
+        "{}",
+        ok.stdout
+    );
+    let rejected = env
+        .api(
+            Some(&approve),
+            &[
+                "reject",
+                &to_reject,
+                "--hash",
+                APPROVAL_HASH,
+                "--changes",
+                "--comment",
+                "usar otro bucket",
+            ],
+        )
+        .await;
+    assert!(rejected.expect(EXIT_OK).stdout.contains("rejected por ana"));
+    let decision: (String, Option<String>) =
+        sqlx::query_as("SELECT decision, comment FROM approvals WHERE id = $1::uuid")
+            .bind(&to_reject)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        decision,
+        (
+            "changes_requested".to_owned(),
+            Some("usar otro bucket".to_owned())
+        )
+    );
+    // Ya decidida: conflicto.
+    env.api(
+        Some(&approve),
+        &["approve", &to_approve, "--hash", APPROVAL_HASH],
+    )
+    .await
+    .expect(EXIT_CONFLICT);
+    // `--changes` no existe en approve.
+    env.api(
+        Some(&approve),
+        &["approve", &to_reject, "--hash", APPROVAL_HASH, "--changes"],
+    )
+    .await
+    .expect(EXIT_USAGE);
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]

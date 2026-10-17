@@ -8,12 +8,13 @@ use std::sync::Arc;
 
 use ak_api::{ApiState, Scope};
 use ak_domain::{
-    CacheTtl, CorrelationId, EventId, IssueEvent, IssueState, JobEvent, RunId, TenantId, Usage,
+    ApprovalId, CacheTtl, CorrelationId, EventId, IssueEvent, IssueState, JobEvent, RunEvent,
+    RunId, TenantId, Usage,
 };
 use ak_ledger::{EntryDraft, LedgerRepository, PriceTable, PriceVersion};
 use ak_store::issues::{self, IssueRecord, IssueRequest};
 use ak_store::jobs::{self, NewJob};
-use ak_store::runs::{self, NewRun};
+use ak_store::runs::{self, NewRun, RunEnd, RunOutcome};
 use ak_store::{PgPool, api_keys};
 use axum::Router;
 use axum::body::Body;
@@ -259,6 +260,71 @@ async fn leased_with_run(
     (issue, run.id.as_uuid(), stored.id)
 }
 
+/// Hash del artefacto de los pedidos de aprobación de estos tests.
+const APPROVAL_HASH: &str = "5f1c0000000000000000000000000000000000000000000000000000000000aa";
+
+/// Issue en `waiting_approval` con su pedido R3 (E6-S3), como lo deja la saga: corrida terminada
+/// `awaiting_approval` con handoff y después el pedido. Devuelve (issue, aprobación).
+async fn waiting_approval(
+    pool: &PgPool,
+    tenant: TenantId,
+    title: &str,
+    confirm: Option<&str>,
+) -> (IssueRecord, Uuid) {
+    let (issue, run_id, _) = leased_with_run(pool, tenant, title).await;
+    let mut conn = pool.acquire().await.unwrap();
+    let run = RunId::from_uuid(run_id);
+    runs::set_handoff(&mut conn, run, &json!({ "blockers": ["R3"] }))
+        .await
+        .unwrap();
+    let job: Uuid = sqlx::query_scalar("SELECT job_id FROM runs WHERE id = $1")
+        .bind(run_id)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    let transition = jobs::release(
+        &mut conn,
+        ak_domain::JobId::from_uuid(job),
+        JobEvent::CompleteAwaitingApproval,
+    )
+    .await
+    .unwrap();
+    assert_eq!(transition.issue, IssueState::WaitingApproval);
+    runs::apply(&mut conn, run, RunEvent::Start).await.unwrap();
+    runs::end(
+        &mut conn,
+        run,
+        RunEvent::Finish,
+        RunEnd {
+            outcome: RunOutcome::AwaitingApproval,
+            ended_at: db_now(pool).await,
+            issue_state: IssueState::WaitingApproval,
+        },
+    )
+    .await
+    .unwrap();
+    // Solo texto: nunca se ejecuta (L-078).
+    let id = ak_store::approvals::request(
+        &mut conn,
+        &ak_store::approvals::NewRequest {
+            id: ApprovalId::from_uuid(Uuid::now_v7()),
+            run_id: run,
+            env: "prod",
+            tool: "Bash",
+            input: &json!({ "command": "terraform destroy -target=aws_db_instance.orders" }),
+            subject: "terraform destroy -target=aws_db_instance.orders",
+            risk_reason: "data_destruction",
+            artifact_hash: APPROVAL_HASH,
+            confirm_text: confirm,
+            summary: &json!({ "risk": "R3" }),
+            timeout_secs: 3600,
+        },
+    )
+    .await
+    .unwrap();
+    (issue, id.as_uuid())
+}
+
 /// Issue `blocked` por cancelación humana (leased → blocked).
 async fn blocked_issue(pool: &PgPool, tenant: TenantId) -> IssueRecord {
     let (issue, _, _) = leased_with_run(pool, tenant, "bloqueado").await;
@@ -335,22 +401,42 @@ async fn read_key_trying_to_approve_gets_403(pool: PgPool) {
         .key(api.tenant, "ana", &[Scope::Read, Scope::Operate])
         .await;
     let approve = api.key(api.tenant, "ana", &[Scope::Approve]).await;
-    let id = Uuid::now_v7();
-    let decision = json!({ "artifact_hash": "sha256:abc" });
-    for action in ["approve", "reject"] {
-        let uri = format!("/v1/approvals/{id}/{action}");
-        for key in [&read, &operate] {
-            let (status, body) = api
-                .call(Method::POST, &uri, Some(key), Some(decision.clone()))
-                .await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{action}");
-            assert_eq!(body["error"], "insufficient_scope");
+    let (_, existing) = waiting_approval(&pool, api.tenant, "R3", None).await;
+    let decision = json!({ "artifact_hash": APPROVAL_HASH });
+    for id in [Uuid::now_v7(), existing] {
+        for action in ["approve", "reject"] {
+            let uri = format!("/v1/approvals/{id}/{action}");
+            for key in [&read, &operate] {
+                let (status, body) = api
+                    .call(Method::POST, &uri, Some(key), Some(decision.clone()))
+                    .await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{action}");
+                assert_eq!(body["error"], "insufficient_scope");
+            }
         }
-        let (status, _) = api
-            .call(Method::POST, &uri, Some(&approve), Some(decision.clone()))
-            .await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{action}");
     }
+    let (status, _) = api
+        .call(
+            Method::POST,
+            &format!("/v1/approvals/{}/approve", Uuid::now_v7()),
+            Some(&approve),
+            Some(decision.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // Cada intento sin `approve` sobre una aprobación existente quedó auditado.
+    let denied: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE kind = 'approval.decision_denied'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(denied, 4);
+    let state: String = sqlx::query_scalar("SELECT state::text FROM approvals WHERE id = $1")
+        .bind(existing)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "requested");
 
     // `read` tampoco opera; `approve` lee pero no opera.
     let body = json!({ "role": "dev", "title": "x" });
@@ -1081,7 +1167,15 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
     let approve = api.key(api.tenant, "ana", &[Scope::Approve]).await;
     let missing = Uuid::now_v7();
     dead_letter(&pool, &api).await;
-    let decision = json!({ "artifact_hash": "sha256:abc" });
+    let decision = json!({ "artifact_hash": APPROVAL_HASH });
+    let (_, to_approve) =
+        waiting_approval(&pool, api.tenant, "aprobar", Some("aws_db_instance.orders")).await;
+    let (_, to_reject) = waiting_approval(&pool, api.tenant, "rechazar", None).await;
+    let approve_body = json!({
+        "artifact_hash": APPROVAL_HASH,
+        "confirmation": "aws_db_instance.orders",
+        "via": { "channel": "cli" }
+    });
     let new_issue = json!({ "role": "dev", "title": "por contrato" });
     let thread = json!({ "conversation": "C0CANAL", "thread": "1712345678.000100" });
     allow_channels(&api, api.tenant, &["C0CANAL", "C0OTRO"]).await;
@@ -1504,6 +1598,54 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             404,
         ),
         (
+            Method::GET,
+            "/v1/approvals",
+            "/v1/approvals?state=requested&limit=1".into(),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/approvals",
+            "/v1/approvals?state=aprobada".into(),
+            Some(&read),
+            None,
+            400,
+        ),
+        (
+            Method::GET,
+            "/v1/approvals",
+            "/v1/approvals".into(),
+            None,
+            None,
+            401,
+        ),
+        (
+            Method::GET,
+            "/v1/approvals/{id}",
+            format!("/v1/approvals/{to_approve}"),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/approvals/{id}",
+            format!("/v1/approvals/{missing}"),
+            Some(&read),
+            None,
+            404,
+        ),
+        (
+            Method::GET,
+            "/v1/approvals/{id}",
+            "/v1/approvals/nada".into(),
+            Some(&read),
+            None,
+            400,
+        ),
+        (
             Method::POST,
             "/v1/approvals/{id}/approve",
             format!("/v1/approvals/{missing}/approve"),
@@ -1517,7 +1659,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             format!("/v1/approvals/{missing}/approve"),
             Some(&approve),
             Some(decision.clone()),
-            501,
+            404,
         ),
         (
             Method::POST,
@@ -1526,6 +1668,30 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Some(&approve),
             Some(json!({})),
             422,
+        ),
+        (
+            Method::POST,
+            "/v1/approvals/{id}/approve",
+            format!("/v1/approvals/{to_approve}/approve"),
+            Some(&approve),
+            Some(decision.clone()),
+            422,
+        ),
+        (
+            Method::POST,
+            "/v1/approvals/{id}/approve",
+            format!("/v1/approvals/{to_approve}/approve"),
+            Some(&approve),
+            Some(json!({ "artifact_hash": "0".repeat(64) })),
+            409,
+        ),
+        (
+            Method::POST,
+            "/v1/approvals/{id}/approve",
+            format!("/v1/approvals/{to_approve}/approve"),
+            Some(&approve),
+            Some(approve_body.clone()),
+            200,
         ),
         (
             Method::POST,
@@ -1538,10 +1704,18 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
         (
             Method::POST,
             "/v1/approvals/{id}/reject",
-            format!("/v1/approvals/{missing}/reject"),
+            format!("/v1/approvals/{to_reject}/reject"),
+            Some(&approve),
+            Some(json!({ "artifact_hash": APPROVAL_HASH, "changes_requested": true })),
+            200,
+        ),
+        (
+            Method::POST,
+            "/v1/approvals/{id}/reject",
+            format!("/v1/approvals/{to_reject}/reject"),
             Some(&approve),
             Some(decision.clone()),
-            501,
+            409,
         ),
         (
             Method::POST,

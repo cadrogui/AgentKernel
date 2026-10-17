@@ -178,7 +178,7 @@ impl Config {
         let approvers_path = PathBuf::from(
             lookup("AK_SLACK_APPROVERS_FILE").unwrap_or_else(|| DEFAULT_APPROVERS_FILE.to_owned()),
         );
-        let approvers = match Approvers::load(&approvers_path)? {
+        let mut approvers = match Approvers::load(&approvers_path)? {
             Some(approvers) => approvers,
             None => {
                 tracing::warn!(
@@ -188,6 +188,8 @@ impl Config {
                 Approvers::default()
             }
         };
+        // La key `approve` personal de cada aprobador (ADR-0047), nunca la del adaptador.
+        approvers.resolve_keys(&lookup)?;
         // El tope de 4 s deja margen para el criterio de E7-S3 (breaker en menos de 5 s).
         let poll_interval = number(&lookup, "AK_SLACK_POLL_MS", 100..=4000)?
             .map_or(DEFAULT_POLL, Duration::from_millis);

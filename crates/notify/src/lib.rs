@@ -24,7 +24,7 @@ pub use channel::{Channel, Delivery, Outgoing, Sent};
 pub use digest::Digest;
 pub use notifier::Notifier;
 pub use route::{DEFAULT_REALTIME, Route, route};
-pub use sanitize::{MAX_FIELD, ZWSP, sanitize};
+pub use sanitize::{MAX_FIELD, ZWSP, sanitize, sanitize_capped};
 pub use template::{MAX_BODY, Message, Tone, render};
 
 /// Subconjunto del `Event` de la API v1 que necesitan los canales.
