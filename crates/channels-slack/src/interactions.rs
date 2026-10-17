@@ -34,6 +34,8 @@ pub const BAD_CONFIRMATION: &str =
     "El nombre tipeado no coincide con el recurso. No se aprobó: volvé a pulsar Aprobar.";
 pub const CHANGED: &str =
     "El artefacto cambió o la solicitud venció mientras decidías. No se registró nada.";
+/// Hash del intento que solo se manda para auditar: nunca es el de un artefacto pedido.
+const AUDIT_ONLY_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 pub const FAILED: &str = "No se pudo registrar la decisión (error de AgentKernel). Reintentá.";
 
 /// Qué pidió la interacción, sin efectos (se prueba sin red).
@@ -233,7 +235,9 @@ impl Ctx<'_> {
         let approver = self.approvers.approver_for(self.team, self.user);
         let Some(key) = approver.and_then(|a| a.key.as_ref()) else {
             // Sin key delegada: el intento va con la key del adaptador (sin `approve`) para que
-            // la base lo rechace y lo audite. Nada cambia.
+            // la base lo rechace y lo audite. Nada cambia. Con un hash que no es el del pedido
+            // (QA de E6-S3): si la key del adaptador tuviera `approve` por error de
+            // configuración, la base respondería 409 y tampoco aprobaría.
             tracing::warn!(slack_user = self.user, slack_team = self.team, approval_id = %self.approval, "decisión de aprobación sin autorización");
             let audited = self
                 .api
@@ -241,7 +245,7 @@ impl Ctx<'_> {
                     self.api.own_key(),
                     self.approval,
                     decision,
-                    &view.artifact_hash,
+                    AUDIT_ONLY_HASH,
                     None,
                     (self.team, self.user),
                 )

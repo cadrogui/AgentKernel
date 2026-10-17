@@ -29,6 +29,18 @@ pub const CONFIRM_INPUT: &str = "typed";
 const CARD_CACHE: usize = 10_000;
 /// Tope de caracteres del comando en la tarjeta.
 const MAX_COMMAND: usize = 1000;
+/// Tope del recurso a tipear (el mismo de `approvals.confirm_text`).
+const MAX_RESOURCE: usize = 300;
+
+/// El comando saneado; si no entra, lo dice (QA de E6-S3): un humano no aprueba sin saber que
+/// hay más de lo que ve.
+fn shown_command(command: &str) -> String {
+    let mut shown = sanitize_capped(command, MAX_COMMAND);
+    if command.chars().count() > MAX_COMMAND {
+        shown.push_str(" [… recortado: la entrada completa está en akctl approval show]");
+    }
+    shown
+}
 
 /// Estado final de una tarjeta.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,7 +101,7 @@ fn field(payload: &Value, name: &str) -> String {
 
 /// Texto plano (saneado) con los datos del pedido. Una línea por dato.
 pub fn details(payload: &Value) -> String {
-    let command = sanitize_capped(payload["command"].as_str().unwrap_or_default(), MAX_COMMAND);
+    let command = shown_command(payload["command"].as_str().unwrap_or_default());
     let mut lines = vec![
         format!("Acción: {} · {command}", field(payload, "tool")),
         format!(
@@ -99,8 +111,12 @@ pub fn details(payload: &Value) -> String {
         ),
         format!("Motivo R3: {}", field(payload, "risk_reason")),
     ];
-    if payload["resource"].is_string() {
-        lines.push(format!("Recurso: {}", field(payload, "resource")));
+    if let Some(resource) = payload["resource"].as_str() {
+        // Entero: es lo que hay que tipear para aprobar (la base acota a 300 caracteres).
+        lines.push(format!(
+            "Recurso: {}",
+            sanitize_capped(resource, MAX_RESOURCE)
+        ));
     }
     let summary = &payload["summary"];
     lines.push(match &summary["plan"] {
@@ -189,7 +205,7 @@ pub fn final_card(state: FinalState, details: &str, decided_by: Option<&str>) ->
 
 /// El mismo detalle desde la API (cuando la tarjeta no está en memoria, p. ej. tras un reinicio).
 pub fn details_from_view(view: &ApprovalView) -> String {
-    let command = sanitize_capped(&view.command, MAX_COMMAND);
+    let command = shown_command(&view.command);
     format!(
         "Acción: {} · {command}\nAprobación: {}",
         sanitize(&view.tool),
@@ -370,6 +386,19 @@ mod tests {
         assert!(
             request_card(&event("approval.requested", json!({ "approval_id": "x" }))).is_none()
         );
+    }
+
+    /// QA de E6-S3: un comando largo dice que está recortado y el recurso sale entero.
+    #[test]
+    fn qa_a_long_command_says_it_was_cut_and_the_resource_is_whole() {
+        let mut p = requested();
+        p["command"] = json!(format!("{} rm -r x", "a".repeat(MAX_COMMAND)));
+        let resource = "r".repeat(MAX_RESOURCE);
+        p["resource"] = json!(resource);
+        let body = details(&p);
+        assert!(body.contains("recortado"), "{body}");
+        assert!(body.contains(&format!("Recurso: {resource}")), "{body}");
+        assert!(!details(&requested()).contains("recortado"));
     }
 
     #[test]
