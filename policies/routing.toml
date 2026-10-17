@@ -390,6 +390,13 @@ action = "ignore"
 reason = "rechazos de cuota sin reinicio repetidos; aviso en tiempo real del canal (E7)"
 
 [[rule]]
+name = "efficiency-digest"
+kind = "efficiency.*"
+source = "internal"
+action = "ignore"
+reason = "digest diario de eficiencia (E5-S4, ADR-0056): cifras para el humano por el canal; no es trabajo"
+
+[[rule]]
 name = "model-retirement"
 kind = "model.*"
 source = "internal"

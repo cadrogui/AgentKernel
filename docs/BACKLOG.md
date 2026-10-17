@@ -481,9 +481,9 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 - Fuera de alcance: breaker adaptativo.
 
 ### E5-S4 · Métricas de eficiencia y digest
-- Fase 1 / Sprint 3 · 3 puntos · Depende de: E5-S1, E7-S3
+- Fase 1 / Sprint 3 · 3 puntos · Depende de: E5-S1, E7-S3 · ADR-0056
 - Rust, `crates/ledger`, `crates/api`
-- Patrón: CQRS (vistas materializadas)
+- Patrón: CQRS (vista parametrizada `role_efficiency`; sin materializar hasta E16, ADR-0056)
 - Objetivo: ver cada día si el ahorro es real.
 - Alcance: vistas `weighted_tokens_per_delivered_issue{role}`, `cache_hit_ratio{role}`, `wakes_idle_total`, `rtk_bytes_saved_total`, `runs_without_progress{role}`; `akctl stats`; digest diario a Slack con esas cifras (plantilla, sin LLM).
 - Criterios de aceptación:

@@ -319,6 +319,113 @@ async fn blocked_issue(pool: &PgPool, tenant: TenantId) -> IssueRecord {
     issues::get(&mut conn, issue.id).await.unwrap().unwrap()
 }
 
+/// Issue `done` con su corrida terminada ahora (como lo deja la verificación en verde).
+async fn delivered_issue(pool: &PgPool, tenant: TenantId, title: &str) -> Uuid {
+    let (issue, run_id) = leased_with_run(pool, tenant, title).await;
+    let run = RunId::from_uuid(run_id);
+    let mut conn = pool.acquire().await.unwrap();
+    let job: Uuid = sqlx::query_scalar("SELECT job_id FROM runs WHERE id = $1")
+        .bind(run_id)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    jobs::release(
+        &mut conn,
+        ak_domain::JobId::from_uuid(job),
+        JobEvent::Complete,
+    )
+    .await
+    .unwrap();
+    runs::apply(&mut conn, run, RunEvent::Start).await.unwrap();
+    let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT now()")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    runs::end(
+        &mut conn,
+        run,
+        RunEvent::Finish,
+        RunEnd {
+            outcome: RunOutcome::Completed,
+            ended_at: now,
+            issue_state: IssueState::Done,
+        },
+    )
+    .await
+    .unwrap();
+    issues::apply(&mut conn, issue.id, IssueEvent::VerificationPassed)
+        .await
+        .unwrap();
+    run_id
+}
+
+/// Criterio de E5-S4: un día con 10 issues entregados y 4M de tokens ponderados da 400k por
+/// issue en `akctl stats --period day`, también por rol, con las demás métricas a la vista.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn stats_per_delivered_issue_and_role(pool: PgPool) {
+    let env = Env::new(&pool).await;
+    let mut runs = Vec::new();
+    for i in 0..10 {
+        runs.push(delivered_issue(&pool, env.tenant, &format!("entregado {i}")).await);
+    }
+    let mut conn = pool.acquire().await.unwrap();
+    let so_far: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(sum(weighted_tokens), 0)::bigint FROM ledger_entries WHERE tenant_id = $1",
+    )
+    .bind(env.tenant.as_uuid())
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    // Asiento de relleno hasta 4M exactos, con 2.000 bytes de RTK.
+    sqlx::query(
+        "INSERT INTO ledger_entries (tenant_id, run_id, role, profile, provider, model,
+            input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens,
+            weighted_tokens, cost_micros, price_version, rtk_bytes_saved)
+         VALUES ($1, $2, 'dev', 'dev-subscription', 'subscription', 'test-medium',
+            0, 0, 'none', 0, 0, $3, 0, 'abc1234', 2000)",
+    )
+    .bind(env.tenant.as_uuid())
+    .bind(runs[0])
+    .bind(4_000_000 - so_far)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    drop(conn);
+    let read = env.key("ana", &[Scope::Read]).await;
+
+    let json = env
+        .api(Some(&read), &["stats", "--period", "day", "--json"])
+        .await;
+    let json = json.expect(EXIT_OK).json();
+    assert_eq!(json["delivered_issues"], 10);
+    assert_eq!(json["weighted_tokens"], 4_000_000);
+    assert_eq!(json["weighted_tokens_per_delivered_issue"], 400_000);
+    assert_eq!(json["wakes_idle_total"], 0);
+    assert_eq!(json["runs_without_progress"], 0);
+    assert_eq!(json["rtk_bytes_saved_total"], 2000);
+    // Cada corrida del fixture lee 1000 de cache sobre un prompt de 1110.
+    let ratio = json["cache_hit_ratio"].as_f64().unwrap();
+    assert!((ratio - 10_000.0 / 11_100.0).abs() < 1e-9, "{ratio}");
+    let dev = &json["by_role"][0];
+    assert_eq!(dev["role"], "dev");
+    assert_eq!(dev["delivered_issues"], 10);
+    assert_eq!(dev["runs"], 10);
+    assert_eq!(dev["weighted_tokens_per_delivered_issue"], 400_000);
+
+    let text = env.api(Some(&read), &["stats", "--period", "day"]).await;
+    let text = &text.expect(EXIT_OK).stdout;
+    assert!(
+        text.contains("Ponderados por issue entregado: 400000"),
+        "{text}"
+    );
+    assert!(text.contains("Wakes ociosos: 0"), "{text}");
+    assert!(text.contains("Cache leído / prompt: 90.1%"), "{text}");
+    assert!(
+        text.contains("dev          entregados 10, ponderados 4000000, por issue 400000"),
+        "{text}"
+    );
+}
+
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn status_and_stats(pool: PgPool) {
     let env = Env::new(&pool).await;

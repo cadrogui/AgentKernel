@@ -1406,7 +1406,12 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un test que necesita una corrida "terminada hace X".
 - Aplicaciones: 1
 
-
+### L-570 · Una helper de test que llama a `tenant()` consulta un tenant vacío · 2026-10-17 · estado: ACTIVA
+- Síntoma: en E5-S4, la comparación entre `wakes_idle` de la función SQL y la métrica del scheduler daba 0 contra 1 en `crates/scheduler/tests/idle.rs`.
+- Causa raíz: `common::tenant()` devuelve un `TenantId` nuevo en cada llamada (`Uuid::new_v4()`), no el del test; la helper filtraba por un tenant sin datos y el 0 parecía un acuerdo.
+- Regla: una lectura por tenant en un test usa el tenant que devolvió el arreglo del escenario (o suma todos los tenants presentes en la tabla), nunca una llamada nueva a `tenant()`. Un 0 en una comparación cruzada se confirma con un caso que tenga que dar distinto de 0.
+- Trigger: `tenant()` dentro de una helper de aserción; una métrica que da 0 en todos los casos de un test cruzado.
+- Aplicaciones: 1 (E5-S4)
 
 ### L-540 · El `COALESCE(..., false)` de L-290 sobre una columna opcional rechaza toda fila que nace sin ella · 2026-10-17 · estado: ACTIVA
 - Síntoma: en E7-S7, `runs.declared_reason` nació con `CHECK (COALESCE(char_length(declared_reason) <= 300 AND ..., false))`; todos los tests del worker fallaron con 23514 en el INSERT de `runs`, que crea la columna en NULL.
@@ -1498,3 +1503,31 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: antes de medir con herramientas de texto contenido que escribió el agente, normalizar los NUL (`tr '\000' '@'`) y probar con un NUL pasado el byte 8000, en el `awk` del host y en el de la imagen. Además (yo): los archivos del worktree se agregan con Edit/Write o `python3`, no con `cat >> archivo <<EOF` (CLAUDE.md, L-554).
 - Trigger: `awk`/`sed`/`wc -l` sobre un diff o archivo que escribió el agente, con un tope de seguridad detrás.
 - Aplicaciones: 1
+
+### L-600 · Una métrica que se congela al emitirse no puede depender de un estado que cambia después · 2026-10-17 · estado: ACTIVA
+- Síntoma (QA de E5-S4): `role_efficiency` cuenta un issue entregado por la hora de su última corrida y su estado actual (`done`). Un issue cuya corrida termina el día D y pasa a `done` el D+1 (verificación o merge de ADR-0052, que espera el webhook) no aparece en el digest de D (emitido a las 00:15 de D+1, todavía en `merging`) ni en el de D+1 (su última corrida es de D). Releer D más tarde sí lo cuenta: el modelo de lectura cambia hacia atrás y el digest idempotente queda con la cifra vieja.
+- Causa raíz: se reusó el criterio de `reports::stats`, pensado para una lectura en vivo, en un resumen que se escribe una sola vez. La ventana se aplica sobre un hecho (fin de corrida) y el filtro sobre otro posterior (estado `done`).
+- Regla: una cifra que se emite una vez (digest, evento con dedupe) cuenta cada hecho por la hora en que ese hecho ocurrió (p. ej. `issue.done.occurred_at`), nunca por un estado actual combinado con la hora de otro hecho anterior. Con un test que cruce la medianoche entre los dos hechos.
+- Trigger: un `WHERE state = ... AND <otra columna de tiempo> en la ventana` en una función que alimenta un evento idempotente por día.
+- Aplicaciones: 1 (QA de E5-S4)
+
+### L-601 · N checkouts seguidos no son N issues distintos si cada `finish` reencola · 2026-10-17 · estado: ACTIVA
+- Síntoma (QA de E5-S4): un test armaba una corrida por tenant con `checkout → start_run → finish(InfraFailure)` en un bucle y las tres corridas eran del mismo issue (el reintento vuelve a la cola y se arrienda primero); la aserción de tres tenants daba 1.
+- Causa raíz: supuse que el orden del checkout iba a rotar entre issues; `InfraFailure` crea un job nuevo del mismo issue que compite con los demás.
+- Regla: para tener una corrida por issue, arrendar todos los jobs antes de terminar ninguno (o usar un desenlace que no reencole), y afirmar en el test el arreglo (`count(DISTINCT tenant_id) FROM runs`) antes de la aserción que importa.
+- Trigger: un bucle de `checkout` + `finish` con un desenlace reintentable en un test con varios issues.
+- Aplicaciones: 1 (QA de E5-S4)
+
+### L-574 · Una entrega contada por "estado actual + fecha de la última corrida" se pierde si el cierre cruza medianoche · 2026-10-17 · estado: ACTIVA
+- Síntoma: QA de E5-S4. Un issue cuya última corrida terminaba el día D y que pasaba a `done` el D+1 (merge de E8-S5 o verificación lenta) no contaba en ningún digest diario. Con `runs_without_progress` pasaba lo mismo, porque `progressed` se fija al salir de `verifying`.
+- Causa raíz: la ventana se medía sobre la fecha de otro hecho (el fin de la corrida) y se filtraba por el estado actual. El digest del día D sale con el issue en `merging` y es idempotente, y el del D+1 no lo ve porque la corrida es del D.
+- Regla: una métrica por ventana se cuenta por la marca de tiempo del hecho que la decide (`issues.done_at`, `runs.progressed_at`). Esa marca la fija la base en la transición, con un trigger que pisa lo que mande el llamador. Nunca se filtra por el estado actual. El test del borde corre la corrida con reloj manual en un día y cierra con el reloj de la base al día siguiente; tiene que fallar sin el fix.
+- Trigger: `state = 'x' AND <fecha de otra tabla> en la ventana`; una cifra que se congela al emitirse (digest, snapshot) y depende de algo que cambia después (L-600).
+- Aplicaciones: 1 (QA de E5-S4)
+
+### L-575 · Cambiar solo un comentario `///` de un DTO deja viejo `docs/openapi.json` · 2026-10-17 · estado: ACTIVA
+- Síntoma: en el arreglo de QA de E5-S4, `just test` falló en `versioned_openapi_matches_the_generated_one` después de cambiar solo el texto de `delivered_issues` en `crates/api/src/dto.rs`.
+- Causa raíz: utoipa copia los comentarios de documentación al schema. Di por hecho que `just openapi` hacía falta solo con cambios de forma.
+- Regla: cualquier edición en `crates/api/src`, aunque sea un comentario, va seguida de `just openapi` antes de correr los tests.
+- Trigger: `sed` o una edición de texto sobre un `///` en `crates/api`.
+- Aplicaciones: 1 (QA de E5-S4)

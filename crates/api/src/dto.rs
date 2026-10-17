@@ -3,10 +3,11 @@
 
 use ak_domain::{AgentState, EventSource, IssueState, RiskClass, RunState, WaitReason};
 use ak_ledger::LedgerEntry;
+use ak_ledger::efficiency::Counters;
 use ak_store::events::StoredEvent;
 use ak_store::hooks::DeadLetter as DeadLetterRecord;
 use ak_store::issues::{BlockReason, RequeueReason};
-use ak_store::reports::{IssueRow, StateCount, StatsPeriod, TenantStats};
+use ak_store::reports::{IssueRow, RoleEfficiency, StateCount, StatsPeriod, TenantStats};
 use ak_store::runs::{RunOutcome, RunRecord};
 use ak_store::workers::Heartbeat;
 use chrono::{DateTime, Utc};
@@ -602,7 +603,7 @@ pub struct Count {
 }
 
 /// Cifras del tenant de la key. `issues_by_state` es la foto actual; el resto, la ventana.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct Stats {
     pub period: StatsPeriodDto,
     /// Comienzo de la ventana; `null` con `all`.
@@ -611,7 +612,7 @@ pub struct Stats {
     pub issues_by_state: Vec<Count>,
     /// Corridas empezadas en la ventana, por resultado (`running` si no terminó).
     pub runs_by_outcome: Vec<Count>,
-    /// Issues `done` cuya última corrida terminó en la ventana.
+    /// Issues que pasaron a `done` en la ventana (`issues.done_at`, ADR-0056).
     pub delivered_issues: u64,
     pub ledger_entries: u64,
     pub weighted_tokens: u64,
@@ -619,8 +620,71 @@ pub struct Stats {
     pub cost_micros: u64,
     /// `weighted_tokens / delivered_issues` (división entera); `null` sin issues entregados.
     pub weighted_tokens_per_delivered_issue: Option<u64>,
+    /// Lectura de cache sobre el prompt de los asientos de la ventana; `null` sin prompt.
+    pub cache_hit_ratio: Option<f64>,
+    /// Corridas de la ventana cuyo job no tenía motivo en los datos (invariante 2: debe ser 0).
+    pub wakes_idle_total: u64,
+    /// Bytes que RTK recortó en origen según los asientos de la ventana (ADR-0029).
+    pub rtk_bytes_saved_total: u64,
+    /// Corridas que terminaron en la ventana sin progreso.
+    pub runs_without_progress: u64,
+    /// Las mismas métricas por rol (E5-S4, ADR-0056), ordenadas por nombre.
+    pub by_role: Vec<RoleStats>,
     /// Workers conocidos con su último latido (ADR-0034 §2); globales, no del tenant.
     pub workers: Vec<Worker>,
+}
+
+/// Métricas de eficiencia de un rol en la ventana de `GET /v1/stats`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct RoleStats {
+    pub role: String,
+    pub delivered_issues: u64,
+    pub weighted_tokens: u64,
+    /// `weighted_tokens / delivered_issues` (división entera); `null` sin issues entregados.
+    pub weighted_tokens_per_delivered_issue: Option<u64>,
+    /// Entrada + escritura de cache + lectura de cache.
+    pub prompt_tokens: u64,
+    pub cache_read_tokens: u64,
+    /// `cache_read_tokens / prompt_tokens`; `null` sin prompt.
+    pub cache_hit_ratio: Option<f64>,
+    pub rtk_bytes_saved: u64,
+    pub runs: u64,
+    pub runs_without_progress: u64,
+    pub wakes_idle: u64,
+}
+
+/// Contadores de la base ya acotados a no negativos.
+pub fn counters_from_store(r: &RoleEfficiency) -> Counters {
+    let n = |v: i64| u64::try_from(v).unwrap_or(0);
+    Counters {
+        weighted_tokens: n(r.weighted_tokens),
+        prompt_tokens: n(r.prompt_tokens),
+        cache_read_tokens: n(r.cache_read_tokens),
+        rtk_bytes_saved: n(r.rtk_bytes_saved),
+        delivered_issues: n(r.delivered_issues),
+        runs: n(r.runs),
+        runs_without_progress: n(r.runs_without_progress),
+        wakes_idle: n(r.wakes_idle),
+    }
+}
+
+impl From<RoleEfficiency> for RoleStats {
+    fn from(r: RoleEfficiency) -> Self {
+        let c = counters_from_store(&r);
+        Self {
+            weighted_tokens_per_delivered_issue: c.per_delivered_issue(),
+            cache_hit_ratio: c.cache_hit_ratio(),
+            role: r.role,
+            delivered_issues: c.delivered_issues,
+            weighted_tokens: c.weighted_tokens,
+            prompt_tokens: c.prompt_tokens,
+            cache_read_tokens: c.cache_read_tokens,
+            rtk_bytes_saved: c.rtk_bytes_saved,
+            runs: c.runs,
+            runs_without_progress: c.runs_without_progress,
+            wakes_idle: c.wakes_idle,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -716,6 +780,10 @@ impl Stats {
         };
         let delivered = n(s.delivered_issues);
         let weighted = n(s.weighted_tokens);
+        let mut total = Counters::default();
+        for r in &s.by_role {
+            total.add(&counters_from_store(r));
+        }
         Self {
             period,
             since: s.since,
@@ -728,6 +796,11 @@ impl Stats {
             unpriced_entries: n(s.unpriced_entries),
             cost_micros: n(s.cost_micros),
             weighted_tokens_per_delivered_issue: weighted.checked_div(delivered),
+            cache_hit_ratio: total.cache_hit_ratio(),
+            wakes_idle_total: total.wakes_idle,
+            rtk_bytes_saved_total: total.rtk_bytes_saved,
+            runs_without_progress: total.runs_without_progress,
+            by_role: s.by_role.into_iter().map(Into::into).collect(),
             workers: workers.into_iter().map(Into::into).collect(),
         }
     }

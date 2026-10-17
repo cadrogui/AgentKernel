@@ -377,12 +377,88 @@ pub struct TenantStats {
     pub issues_by_state: Vec<StateCount>,
     /// Corridas empezadas en la ventana, por resultado (`running` si no terminó).
     pub runs_by_outcome: Vec<StateCount>,
-    /// Issues `done` cuya última corrida terminó en la ventana.
+    /// Issues que pasaron a `done` en la ventana (`issues.done_at`, ADR-0056).
     pub delivered_issues: i64,
     pub ledger_entries: i64,
     pub weighted_tokens: i64,
     pub unpriced_entries: i64,
     pub cost_micros: i64,
+    /// Métricas de eficiencia por rol en la ventana (E5-S4, `role_efficiency`).
+    pub by_role: Vec<RoleEfficiency>,
+}
+
+/// Contadores crudos de un rol en una ventana (función SQL `role_efficiency`, ADR-0056). Los
+/// derivados (por issue, ratio de cache) los calcula `ak_ledger::efficiency`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoleEfficiency {
+    pub role: String,
+    pub weighted_tokens: i64,
+    /// Entrada + escritura de cache + lectura de cache.
+    pub prompt_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub rtk_bytes_saved: i64,
+    pub delivered_issues: i64,
+    pub runs: i64,
+    pub runs_without_progress: i64,
+    pub wakes_idle: i64,
+}
+
+/// Métricas por rol del tenant en `[since, until)`; `since = None` es desde el principio.
+pub async fn role_efficiency(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    since: Option<DateTime<Utc>>,
+    until: DateTime<Utc>,
+) -> Result<Vec<RoleEfficiency>, StoreError> {
+    let rows = sqlx::query(
+        "SELECT role, weighted_tokens, prompt_tokens, cache_read_tokens, rtk_bytes_saved,
+            delivered_issues, runs, runs_without_progress, wakes_idle
+         FROM role_efficiency($1, $2, $3)",
+    )
+    .bind(tenant.as_uuid())
+    .bind(since)
+    .bind(until)
+    .fetch_all(conn)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(RoleEfficiency {
+                role: row.try_get("role")?,
+                weighted_tokens: row.try_get("weighted_tokens")?,
+                prompt_tokens: row.try_get("prompt_tokens")?,
+                cache_read_tokens: row.try_get("cache_read_tokens")?,
+                rtk_bytes_saved: row.try_get("rtk_bytes_saved")?,
+                delivered_issues: row.try_get("delivered_issues")?,
+                runs: row.try_get("runs")?,
+                runs_without_progress: row.try_get("runs_without_progress")?,
+                wakes_idle: row.try_get("wakes_idle")?,
+            })
+        })
+        .collect()
+}
+
+/// Tenants con algo que medir en `[since, until)`: asientos, corridas empezadas, progreso fijado
+/// o issues entregados (`done_at`), las mismas ventanas que `role_efficiency`.
+pub async fn tenants_with_activity(
+    conn: &mut PgConnection,
+    since: DateTime<Utc>,
+    until: DateTime<Utc>,
+) -> Result<Vec<TenantId>, StoreError> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT tenant_id FROM ledger_entries WHERE recorded_at >= $1 AND recorded_at < $2
+         UNION
+         SELECT tenant_id FROM runs WHERE started_at >= $1 AND started_at < $2
+         UNION
+         SELECT tenant_id FROM runs WHERE progressed_at >= $1 AND progressed_at < $2
+         UNION
+         SELECT tenant_id FROM issues WHERE done_at >= $1 AND done_at < $2
+         ORDER BY 1",
+    )
+    .bind(since)
+    .bind(until)
+    .fetch_all(conn)
+    .await?;
+    Ok(ids.into_iter().map(TenantId::from_uuid).collect())
 }
 
 fn state_counts(rows: &[sqlx::postgres::PgRow]) -> Result<Vec<StateCount>, StoreError> {
@@ -433,13 +509,13 @@ pub async fn stats(
         .await?,
     )?;
     let delivered_issues: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM issues i
-         WHERE i.tenant_id = $1 AND i.state = 'done'
-           AND ($2::timestamptz IS NULL
-                OR (SELECT max(r.ended_at) FROM runs r WHERE r.issue_id = i.id) >= $2)",
+        "SELECT count(*) FROM issues
+         WHERE tenant_id = $1 AND done_at >= COALESCE($2::timestamptz, '-infinity')
+           AND done_at < $3",
     )
     .bind(tenant.as_uuid())
     .bind(since)
+    .bind(until)
     .fetch_one(&mut *conn)
     .await?;
     let ledger = sqlx::query(
@@ -448,12 +524,15 @@ pub async fn stats(
             count(*) FILTER (WHERE unpriced) AS unpriced,
             COALESCE(sum(cost_micros), 0)::bigint AS cost
          FROM ledger_entries
-         WHERE tenant_id = $1 AND ($2::timestamptz IS NULL OR recorded_at >= $2)",
+         WHERE tenant_id = $1 AND ($2::timestamptz IS NULL OR recorded_at >= $2)
+           AND recorded_at < $3",
     )
     .bind(tenant.as_uuid())
     .bind(since)
+    .bind(until)
     .fetch_one(&mut *conn)
     .await?;
+    let by_role = role_efficiency(&mut *conn, tenant, since, until).await?;
     Ok(TenantStats {
         since,
         until,
@@ -464,6 +543,7 @@ pub async fn stats(
         weighted_tokens: ledger.try_get("weighted")?,
         unpriced_entries: ledger.try_get("unpriced")?,
         cost_micros: ledger.try_get("cost")?,
+        by_role,
     })
 }
 

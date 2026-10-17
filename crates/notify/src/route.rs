@@ -8,6 +8,8 @@
 //! - Tiempo real también si la plataforma lo pide con `payload.notify = "realtime"`, solo en
 //!   eventos `internal` de `model.*` (retiro de modelos, E5-S5): un hook externo no se salta el
 //!   digest.
+//! - Tiempo real también el digest diario de eficiencia (`efficiency.daily` interno, E5-S4): es
+//!   un resumen que sale una vez por día, no un aviso suelto.
 //! - Edición: `run.checkpoint` edita el mensaje de estado de su corrida.
 //! - Digest: `queued`, `working`, `quota.warning`, las fallas repetidas de una clave (como
 //!   contador) y todo lo demás.
@@ -54,6 +56,9 @@ pub fn route(event: &Event, realtime_prefixes: &[String]) -> Route {
     }
     if kind == "run.checkpoint" {
         return Route::Edit;
+    }
+    if crate::efficiency::is_daily_digest(event) {
+        return Route::Realtime;
     }
     if event.source == "internal"
         && kind.starts_with("model.")
@@ -187,5 +192,19 @@ mod tests {
             route(&event("internal", "job.failed", "realtime"), &p),
             Route::Digest
         );
+    }
+
+    #[test]
+    fn the_daily_efficiency_digest_goes_out_once_as_its_own_message() {
+        let p = prefixes();
+        let digest = |source: &str| Event {
+            id: Uuid::nil(),
+            seq: 1,
+            kind: "efficiency.daily".into(),
+            source: source.into(),
+            payload: json!({}),
+        };
+        assert_eq!(route(&digest("internal"), &p), Route::Realtime);
+        assert_eq!(route(&digest("hook"), &p), Route::Digest);
     }
 }

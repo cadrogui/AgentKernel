@@ -5,12 +5,15 @@
 //!
 //! - [`route()`]: tiempo real, digest, edición del mensaje de estado o nada.
 //! - [`render`]: mensaje determinista de un evento ([`Message`], neutro respecto del canal).
+//! - `efficiency.daily` (E5-S4): el digest diario de eficiencia, con plantilla propia y en
+//!   tiempo real (es en sí el resumen del día).
 //! - [`Digest`]: acumulador de la ventana, con el contador de fatiga por `(rol, clase)`.
 //! - [`Channel`]: lo que implementa cada canal (`send`, `edit`). Slack (E7-S1/E7-S3) y
 //!   Telegram (E7-S6) son casos de [`Notifier`].
 
 mod channel;
 mod digest;
+mod efficiency;
 mod notifier;
 mod route;
 mod sanitize;
