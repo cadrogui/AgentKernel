@@ -124,6 +124,47 @@ impl SlackChannel {
         Ok(found)
     }
 
+    pub fn web(&self) -> &SlackWeb {
+        &self.web
+    }
+
+    /// Publica una tarjeta (E7-S2) con la misma regla que un aviso en tiempo real: al hilo del
+    /// issue (con `reply_broadcast`) si tiene, o al canal, y entonces pasa a ser el hilo.
+    pub async fn post_card(
+        &mut self,
+        issue: Option<Uuid>,
+        text: &str,
+        blocks: &Value,
+    ) -> Result<crate::web::Posted, NotifyError> {
+        if let Some(issue) = issue
+            && let Some((conversation, ts)) = self.thread_for(issue).await?
+        {
+            return Ok(self
+                .web
+                .post_blocks(&conversation, Some(&ts), text, blocks, true)
+                .await?);
+        }
+        let posted = self
+            .web
+            .post_blocks(&self.channel, None, text, blocks, false)
+            .await?;
+        if let Some(issue) = issue {
+            let thread = match self
+                .api
+                .bind_thread(issue, &posted.channel, &posted.ts)
+                .await
+            {
+                Ok(thread) => (thread.conversation, thread.thread),
+                Err(err) => {
+                    tracing::error!(error = %err, %issue, "no se pudo guardar el hilo del issue");
+                    (posted.channel.clone(), posted.ts.clone())
+                }
+            };
+            self.remember(issue, Some(thread));
+        }
+        Ok(posted)
+    }
+
     fn remember(&mut self, issue: Uuid, thread: Option<(String, String)>) {
         if self.threads.len() >= THREAD_CACHE {
             self.threads.clear();

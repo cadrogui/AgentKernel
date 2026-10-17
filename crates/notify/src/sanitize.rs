@@ -14,7 +14,8 @@ pub fn sanitize(text: &str) -> String {
     sanitize_capped(text, MAX_FIELD)
 }
 
-pub(crate) fn sanitize_capped(text: &str, max: usize) -> String {
+/// [`sanitize`] con otro tope de caracteres.
+pub fn sanitize_capped(text: &str, max: usize) -> String {
     let mut out = String::with_capacity(text.len().min(max * 4));
     for c in text.chars().take(max) {
         let c = match c {

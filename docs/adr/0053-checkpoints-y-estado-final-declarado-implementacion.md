@@ -47,7 +47,8 @@ esas decisiones; no cambia las de los ADR de origen.
    transición nueva en la máquina de estados. Sale `run.agent_blocked` en tiempo real.
 6. **`needs_context`** con `allow_needs_human` es `AK-NEEDS-HUMAN` con el motivo como pregunta
    (`Scheduler::finish_needs_human`); sin la opción, es `blocked`. Si la corrida trae además una
-   línea `AK-NEEDS-HUMAN` aceptada, gana esa y el estado solo se registra.
+   línea `AK-NEEDS-HUMAN` aceptada, gana esa y el estado solo se registra. Lo mismo con una acción R3
+   pendiente de aprobación (E6-S3): la corrida espera al humano y el estado no tiene efecto.
 7. **`done_with_concerns`** pasa al verificador como siempre y emite `run.concerns` (tiempo
    real) apenas se cierra el job, apruebe o no. Un `done` que el verificador rechaza suma
    `status_mismatch_total{role}`; una corrida `completed` sin línea (y sin `AK-NEEDS-HUMAN`),

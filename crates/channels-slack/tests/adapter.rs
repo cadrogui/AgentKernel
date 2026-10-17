@@ -14,7 +14,8 @@ use ak_api::{ApiState, Scope};
 use ak_channels_slack::approvers::Approvers;
 use ak_channels_slack::config::DEFAULT_REALTIME;
 use ak_channels_slack::interactions::{
-    ACTION_APPROVE, ACTION_REJECT, NOT_AUTHORIZED, NOT_YET, block_action,
+    ACTION_APPROVE, ACTION_CHANGES, ACTION_REJECT, BAD_CONFIRMATION, MISSING, NOT_AUTHORIZED,
+    block_action, view_submission,
 };
 use ak_channels_slack::socket::Backoff;
 use ak_channels_slack::{Config, Start};
@@ -63,6 +64,8 @@ struct Fake {
     rejected: AtomicUsize,
     /// `chat.update` recibidos (checkpoints sobre el mensaje de estado, E7-S5).
     updates: Mutex<Vec<Value>>,
+    /// `views.open` recibidos (modal de confirmación tipeada, E7-S2).
+    views: Mutex<Vec<Value>>,
 }
 
 fn bearer(headers: &HeaderMap) -> String {
@@ -99,7 +102,11 @@ async fn post_message(
         fake.bad_auth.fetch_add(1, Ordering::SeqCst);
         return Json(json!({ "ok": false, "error": "invalid_auth" }));
     }
-    if fake.reject_blocks.load(Ordering::SeqCst) && body.get("blocks").is_some() {
+    // Rechaza los bloques con datos (`plain_text`), como haría Slack con un dato que los rompe.
+    let with_data = body["blocks"]
+        .as_array()
+        .is_some_and(|b| b.iter().any(|b| b["text"]["type"] == "plain_text"));
+    if fake.reject_blocks.load(Ordering::SeqCst) && with_data {
         fake.rejected.fetch_add(1, Ordering::SeqCst);
         return Json(json!({ "ok": false, "error": "invalid_blocks" }));
     }
@@ -119,6 +126,16 @@ async fn update_message(
     let (channel, ts) = (body["channel"].clone(), body["ts"].clone());
     fake.updates.lock().unwrap().push(body);
     Json(json!({ "ok": true, "channel": channel, "ts": ts }))
+}
+
+async fn open_view(
+    State(fake): State<Arc<Fake>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    assert_eq!(bearer(&headers), format!("Bearer {BOT_TOKEN}"));
+    fake.views.lock().unwrap().push(body);
+    Json(json!({ "ok": true }))
 }
 
 async fn post_ephemeral(
@@ -181,6 +198,7 @@ impl Fake {
             .route("/api/chat.postMessage", post(post_message))
             .route("/api/chat.postEphemeral", post(post_ephemeral))
             .route("/api/chat.update", post(update_message))
+            .route("/api/views.open", post(open_view))
             .route("/socket", any(socket))
             .with_state(fake.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -247,12 +265,21 @@ fn content(post: &Value) -> String {
     out.replace('\u{200B}', "")
 }
 
-fn interactive(envelope_id: &str, user: &str, action: &str) -> Value {
+fn interactive(envelope_id: &str, user: &str, action: &str, approval: Uuid) -> Value {
     json!({
         "envelope_id": envelope_id,
         "type": "interactive",
         "accepts_response_payload": false,
-        "payload": block_action(TEAM, user, CHANNEL, action, "approval-1"),
+        "payload": block_action(TEAM, user, CHANNEL, action, &approval.to_string()),
+    })
+}
+
+fn submission(envelope_id: &str, user: &str, approval: Uuid, typed: &str) -> Value {
+    json!({
+        "envelope_id": envelope_id,
+        "type": "interactive",
+        "accepts_response_payload": true,
+        "payload": view_submission(TEAM, user, approval, CHANNEL, "1700000000.000000", typed),
     })
 }
 
@@ -269,6 +296,8 @@ async fn wait_until(what: &str, timeout: Duration, mut cond: impl FnMut() -> boo
 struct Api {
     base: String,
     key: String,
+    /// Key `approve` personal del aprobador (dueño "mikel"), la que delega `approvers.toml`.
+    approver_key: String,
     app: PgPool,
     tenant: TenantId,
     /// `MÉTODO /ruta` de cada request que recibió la API.
@@ -294,6 +323,20 @@ impl Api {
                 owner: "canal-slack".to_owned(),
                 label: "adaptador de slack".to_owned(),
                 scopes: vec![Scope::Read.as_str().into(), Scope::Operate.as_str().into()],
+            },
+        )
+        .await
+        .unwrap();
+        let personal = ak_api::generate_key().unwrap();
+        api_keys::create(
+            &mut conn,
+            &api_keys::NewApiKey {
+                tenant_id: tenant,
+                prefix: personal.prefix,
+                secret_sha256: personal.secret_sha256,
+                owner: "mikel".to_owned(),
+                label: "key personal de mikel".to_owned(),
+                scopes: vec![Scope::Approve.as_str().into()],
             },
         )
         .await
@@ -335,6 +378,7 @@ impl Api {
         Self {
             base,
             key: generated.token.expose().clone(),
+            approver_key: personal.token.expose().clone(),
             app,
             tenant,
             seen,
@@ -380,6 +424,121 @@ impl Api {
             .await;
         assert_eq!(status, 201, "{body}");
         body["id"].as_str().unwrap().parse().unwrap()
+    }
+
+    /// Issue en `waiting_approval` con su pedido R3, como lo deja la saga (E6-S3). Emite
+    /// `approval.requested`.
+    async fn waiting_approval(
+        &self,
+        command: &str,
+        risk_reason: &str,
+        confirm: Option<&str>,
+    ) -> (Uuid, String) {
+        let issue = self.new_issue("acción R3").await;
+        let issue_id = ak_domain::IssueId::from_uuid(issue);
+        let mut conn = self.app.acquire().await.unwrap();
+        ak_store::issues::apply(&mut conn, issue_id, ak_domain::IssueEvent::MarkActionable)
+            .await
+            .unwrap();
+        let job = ak_store::jobs::insert(
+            &mut conn,
+            &ak_store::jobs::NewJob {
+                tenant_id: self.tenant,
+                issue_id,
+                role: "dev".into(),
+                priority: 0,
+                max_attempts: 3,
+                not_before: None,
+                coalesce_key: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT now()")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        ak_store::jobs::lease(&mut conn, job.id, "w1", now + chrono::Duration::minutes(5))
+            .await
+            .unwrap();
+        let run = ak_store::runs::insert(
+            &mut conn,
+            &ak_store::runs::NewRun {
+                tenant_id: self.tenant,
+                job_id: job.id,
+                issue_id,
+                role: "dev".into(),
+                worker_id: "w1".into(),
+                issue_state_at_start: ak_domain::IssueState::Leased,
+                started_at: now,
+            },
+        )
+        .await
+        .unwrap();
+        ak_store::runs::set_handoff(&mut conn, run.id, &json!({ "blockers": ["R3"] }))
+            .await
+            .unwrap();
+        ak_store::jobs::release(
+            &mut conn,
+            job.id,
+            ak_domain::JobEvent::CompleteAwaitingApproval,
+        )
+        .await
+        .unwrap();
+        ak_store::runs::apply(&mut conn, run.id, ak_domain::RunEvent::Start)
+            .await
+            .unwrap();
+        ak_store::runs::end(
+            &mut conn,
+            run.id,
+            ak_domain::RunEvent::Finish,
+            ak_store::runs::RunEnd {
+                outcome: ak_store::runs::RunOutcome::AwaitingApproval,
+                ended_at: now,
+                issue_state: ak_domain::IssueState::WaitingApproval,
+            },
+        )
+        .await
+        .unwrap();
+        let hash = format!("{:064x}", Uuid::now_v7().as_u128());
+        // Solo texto: nunca se ejecuta (L-078).
+        let id = ak_store::approvals::request(
+            &mut conn,
+            &ak_store::approvals::NewRequest {
+                id: ak_domain::ApprovalId::from_uuid(Uuid::now_v7()),
+                run_id: run.id,
+                env: "prod",
+                tool: "Bash",
+                input: &json!({ "command": command }),
+                subject: command,
+                risk_reason,
+                artifact_hash: &hash,
+                confirm_text: confirm,
+                summary: &json!({ "risk": "R3" }),
+                timeout_secs: 3600,
+            },
+        )
+        .await
+        .unwrap();
+        (id.as_uuid(), hash)
+    }
+
+    async fn approval_state(&self, id: Uuid) -> String {
+        sqlx::query_scalar("SELECT state::text FROM approvals WHERE id = $1")
+            .bind(id)
+            .fetch_one(&self.app)
+            .await
+            .unwrap()
+    }
+
+    fn approvers(&self) -> Approvers {
+        let mut approvers = approvers();
+        let key = self.approver_key.clone();
+        approvers
+            .resolve_keys(|name| (name == "AK_APPROVER_KEY_MIKEL").then(|| key.clone()))
+            .unwrap();
+        approvers
     }
 
     fn config(&self, fake: &Fake, start: Start, approvers: Approvers) -> Config {
@@ -428,7 +587,7 @@ async fn append_with(conn: &mut sqlx::PgConnection, tenant: TenantId, kind: &str
 fn approvers() -> Approvers {
     Approvers::parse(
         &format!(
-            "[[approvers]]\nslack_team_id = \"{TEAM}\"\nslack_user_id = \"{APPROVER}\"\nhuman = \"mikel\"\n"
+            "[[approvers]]\nslack_team_id = \"{TEAM}\"\nslack_user_id = \"{APPROVER}\"\nhuman = \"mikel\"\nkey_env = \"AK_APPROVER_KEY_MIKEL\"\n"
         ),
         "approvers.toml",
     )
@@ -492,7 +651,12 @@ async fn reconnects_with_backoff_on_failures_and_on_slack_disconnects(pool: PgPo
     // Corte sin aviso: también reconecta, y la conexión nueva funciona.
     fake.close_socket();
     connected(&fake, 3).await;
-    fake.send(interactive("env-after", OUTSIDER, ACTION_APPROVE));
+    fake.send(interactive(
+        "env-after",
+        OUTSIDER,
+        ACTION_APPROVE,
+        Uuid::now_v7(),
+    ));
     wait_until("ack tras reconectar", Duration::from_secs(3), || {
         !fake.acks_of("env-after").is_empty()
     })
@@ -500,16 +664,28 @@ async fn reconnects_with_backoff_on_failures_and_on_slack_disconnects(pool: PgPo
     adapter.abort();
 }
 
+/// E7-S1 + E6-S3 criterio 4: alguien fuera de la lista pulsa Aprobar. Recibe un efímero de no
+/// autorizado, la aprobación no cambia y el intento queda en el log (la base lo rechazó porque
+/// se mandó con la key del adaptador, que no tiene `approve`). Un aprobador SIN key delegada
+/// tampoco decide.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn outsider_pressing_approve_is_told_no_and_nothing_changes(pool: PgPool) {
     let fake = Fake::start().await;
     let api = Api::start(&pool).await;
+    let (id, _) = api
+        .waiting_approval("aws iam create-policy --policy-name ak", "iam", None)
+        .await;
     let before = api.max_seq().await;
+    // Sin `resolve_keys`: el aprobador está en la lista pero sin su key.
     let adapter = spawn(api.config(&fake, Start::After(before), approvers()));
     connected(&fake, 1).await;
 
-    fake.send(interactive("env-outsider", OUTSIDER, ACTION_APPROVE));
-    fake.send(interactive("env-approver", APPROVER, ACTION_REJECT));
+    fake.send(interactive("env-outsider", OUTSIDER, ACTION_APPROVE, id));
+    wait_until("efímero del de afuera", Duration::from_secs(5), || {
+        fake.ephemerals.lock().unwrap().len() == 1
+    })
+    .await;
+    fake.send(interactive("env-approver", APPROVER, ACTION_APPROVE, id));
     wait_until("dos efímeros", Duration::from_secs(5), || {
         fake.ephemerals.lock().unwrap().len() == 2
     })
@@ -524,20 +700,318 @@ async fn outsider_pressing_approve_is_told_no_and_nothing_changes(pool: PgPool) 
     };
     assert_eq!(to(OUTSIDER)["text"], NOT_AUTHORIZED);
     assert_eq!(to(OUTSIDER)["channel"], CHANNEL);
-    assert_eq!(to(APPROVER)["text"], NOT_YET);
-
-    // La aprobación no cambió: nadie llamó a /v1/approvals y el log no tiene eventos nuevos.
-    let seen = api.seen.lock().unwrap().clone();
     assert!(
-        seen.iter().all(|r| !r.contains("/v1/approvals")),
+        to(APPROVER)["text"]
+            .as_str()
+            .unwrap()
+            .contains("key personal"),
+        "{:?}",
+        to(APPROVER)
+    );
+
+    // La aprobación no cambió y los dos intentos quedaron auditados con la identidad de Slack.
+    assert_eq!(api.approval_state(id).await, "requested");
+    let denied: Vec<Value> = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE kind = 'approval.decision_denied' ORDER BY seq",
+    )
+    .fetch_all(&api.app)
+    .await
+    .unwrap();
+    assert_eq!(denied.len(), 2, "{denied:?}");
+    assert_eq!(denied[0]["via"]["user_id"], OUTSIDER);
+    assert_eq!(denied[0]["via"]["channel"], "slack");
+    assert_eq!(denied[0]["human"], "canal-slack");
+    assert_eq!(denied[1]["via"]["user_id"], APPROVER);
+    let granted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE kind IN ('approval.granted', 'approval.rejected')",
+    )
+    .fetch_one(&api.app)
+    .await
+    .unwrap();
+    assert_eq!(granted, 0);
+    assert!(fake.updates.lock().unwrap().is_empty());
+    // Los intentos llegaron a la API (y por ella a la base), con la key del adaptador.
+    let seen = api.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.iter()
+            .filter(|r| *r == &format!("POST /v1/approvals/{id}/approve"))
+            .count(),
+        2,
         "{seen:?}"
     );
-    assert_eq!(api.max_seq().await, before);
+    adapter.abort();
+}
+
+// ---------------------------------------------------------------- E7-S2
+
+/// Un dato que rompe los bloques no silencia la tarjeta: sale con el titular y los botones.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_card_with_rejected_data_still_offers_the_buttons(pool: PgPool) {
+    let fake = Fake::start().await;
+    fake.reject_blocks.store(true, Ordering::SeqCst);
+    let api = Api::start(&pool).await;
+    let before = api.max_seq().await;
+    let adapter = spawn(api.config(&fake, Start::After(before), api.approvers()));
+    let (id, _) = api
+        .waiting_approval("aws iam create-policy --policy-name ak", "iam", None)
+        .await;
+    let is_card = |p: &Value| p["text"] == "Aprobación R3 pedida";
+    wait_until("tarjeta sin datos", Duration::from_secs(5), || {
+        fake.posts().iter().any(is_card)
+    })
+    .await;
+    let card = fake.posts().into_iter().find(is_card).unwrap();
+    let blocks = card["blocks"].as_array().unwrap();
     assert!(
-        fake.posts().is_empty(),
-        "nada en el canal: {:?}",
+        blocks.iter().all(|b| b["text"]["type"] != "plain_text"),
+        "{card}"
+    );
+    let actions = blocks.iter().find(|b| b["type"] == "actions").unwrap();
+    assert_eq!(actions["elements"][0]["value"], id.to_string());
+    assert!(fake.rejected.load(Ordering::SeqCst) >= 1);
+    adapter.abort();
+}
+
+/// Criterios 2 y 3 de E7-S2: la tarjeta sale sola desde el `approval.requested` (con los tres
+/// botones), un aprobador autorizado pulsa Aprobar y en menos de 2 s la decisión queda en la
+/// base a nombre del dueño de su key y la tarjeta pasa a su estado final. Nada de esto deja
+/// asientos en el ledger.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn an_authorized_click_decides_in_under_two_seconds_and_finalizes_the_card(pool: PgPool) {
+    let fake = Fake::start().await;
+    let api = Api::start(&pool).await;
+    let before = api.max_seq().await;
+    let adapter = spawn(api.config(&fake, Start::After(before), api.approvers()));
+    connected(&fake, 1).await;
+    let (id, _) = api
+        .waiting_approval("aws iam create-policy --policy-name ak", "iam", None)
+        .await;
+
+    wait_until("tarjeta", Duration::from_secs(5), || {
+        fake.posts()
+            .iter()
+            .any(|p| p["text"] == "Aprobación R3 pedida")
+    })
+    .await;
+    let card = fake
+        .posts()
+        .into_iter()
+        .find(|p| p["text"] == "Aprobación R3 pedida")
+        .unwrap();
+    let blocks = card["blocks"].as_array().unwrap();
+    let actions = blocks.iter().find(|b| b["type"] == "actions").unwrap();
+    let buttons: Vec<&str> = actions["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["text"]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(buttons, ["Aprobar", "Rechazar", "Pedir cambios"]);
+    assert_eq!(actions["elements"][0]["value"], id.to_string());
+    assert!(
+        content(&card).contains("Motivo R3: iam"),
+        "{}",
+        content(&card)
+    );
+
+    let sent = fake.send(interactive("env-ok", APPROVER, ACTION_APPROVE, id));
+    let deadline = sent + Duration::from_secs(2);
+    loop {
+        if api.approval_state(id).await == "approved" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "la decisión tardó más de 2 s");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    wait_until("tarjeta final", Duration::from_secs(2), || {
+        !fake.updates.lock().unwrap().is_empty()
+    })
+    .await;
+    assert!(sent.elapsed() < Duration::from_secs(3));
+    let update = fake.updates.lock().unwrap()[0].clone();
+    assert_eq!(update["channel"], CHANNEL);
+    assert!(
+        update["text"].as_str().unwrap().contains("aprobada"),
+        "{update}"
+    );
+    assert!(
+        update["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| b["type"] != "actions"),
+        "{update}"
+    );
+    assert!(
+        content(&update).contains("Decidió: mikel"),
+        "{}",
+        content(&update)
+    );
+    let granted: Value =
+        sqlx::query_scalar("SELECT payload FROM events WHERE kind = 'approval.granted'")
+            .fetch_one(&api.app)
+            .await
+            .unwrap();
+    assert_eq!(granted["human"], "mikel");
+    assert_eq!(granted["via"]["channel"], "slack");
+    assert_eq!(granted["via"]["user_id"], APPROVER);
+    assert_eq!(granted["via"]["team_id"], TEAM);
+    let ledger: i64 = sqlx::query_scalar("SELECT count(*) FROM ledger_entries")
+        .fetch_one(&api.app)
+        .await
+        .unwrap();
+    assert_eq!(ledger, 0, "la tarjeta y la decisión no gastan tokens");
+    // El evento `approval.granted` vuelve a editar la tarjeta conocida; no publica otra.
+    wait_until("edición por el evento", Duration::from_secs(5), || {
+        fake.updates.lock().unwrap().len() >= 2
+    })
+    .await;
+    assert_eq!(
+        fake.posts()
+            .iter()
+            .filter(|p| content(p).contains("Aprobación"))
+            .count(),
+        1,
+        "{:?}",
         fake.posts()
     );
+    adapter.abort();
+}
+
+/// Criterio 1 de E7-S2: el `terraform destroy` de una base pide tipear el recurso. Aprobar abre
+/// el modal; un nombre equivocado no aprueba (lo verifica la base) y el correcto sí.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn destroying_a_database_needs_the_typed_resource(pool: PgPool) {
+    let fake = Fake::start().await;
+    let api = Api::start(&pool).await;
+    let before = api.max_seq().await;
+    let adapter = spawn(api.config(&fake, Start::After(before), api.approvers()));
+    connected(&fake, 1).await;
+    // Solo texto (L-078).
+    let (id, _) = api
+        .waiting_approval(
+            "terraform destroy -target=aws_db_instance.orders -auto-approve",
+            "data_destruction",
+            Some("aws_db_instance.orders"),
+        )
+        .await;
+    wait_until("tarjeta", Duration::from_secs(5), || {
+        fake.posts()
+            .iter()
+            .any(|p| p["text"] == "Aprobación R3 pedida")
+    })
+    .await;
+    let card = fake
+        .posts()
+        .into_iter()
+        .find(|p| p["text"] == "Aprobación R3 pedida")
+        .unwrap();
+    let text = content(&card);
+    assert!(
+        text.contains("Recurso: aws\u{02CD}db\u{02CD}instance.orders"),
+        "{text}"
+    );
+    assert!(text.contains("data\u{02CD}destruction"), "{text}");
+    let notice = card["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["type"] == "context")
+        .expect("aviso de confirmación tipeada");
+    assert!(
+        notice["elements"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("tipear el nombre exacto del recurso"),
+        "{notice}"
+    );
+
+    fake.send(interactive("env-a", APPROVER, ACTION_APPROVE, id));
+    wait_until("modal", Duration::from_secs(5), || {
+        !fake.views.lock().unwrap().is_empty()
+    })
+    .await;
+    let view = fake.views.lock().unwrap()[0].clone();
+    assert_eq!(view["trigger_id"], "trigger-1");
+    assert_eq!(view["view"]["callback_id"], "ak_approval_confirm");
+    assert_eq!(api.approval_state(id).await, "requested");
+
+    fake.send(submission("env-b", APPROVER, id, "aws_db_instance.order"));
+    wait_until("efímero de confirmación", Duration::from_secs(5), || {
+        fake.ephemerals
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e["text"] == BAD_CONFIRMATION)
+    })
+    .await;
+    assert_eq!(api.approval_state(id).await, "requested");
+
+    fake.send(submission("env-c", APPROVER, id, "aws_db_instance.orders"));
+    wait_until("aprobada", Duration::from_secs(5), || {
+        !fake.updates.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(api.approval_state(id).await, "approved");
+    adapter.abort();
+}
+
+/// Rechazar y Pedir cambios desde la tarjeta: el issue queda `blocked` y la tarjeta en su estado
+/// final; una aprobación que no existe se contesta sin tocar nada.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn reject_and_request_changes_from_the_card(pool: PgPool) {
+    let fake = Fake::start().await;
+    let api = Api::start(&pool).await;
+    let before = api.max_seq().await;
+    let adapter = spawn(api.config(&fake, Start::After(before), api.approvers()));
+    connected(&fake, 1).await;
+    let (rejected, _) = api
+        .waiting_approval("aws iam delete-role --role-name x", "iam", None)
+        .await;
+    let (changes, _) = api
+        .waiting_approval("aws iam delete-role --role-name y", "iam", None)
+        .await;
+
+    fake.send(interactive("env-r", APPROVER, ACTION_REJECT, rejected));
+    fake.send(interactive("env-c", APPROVER, ACTION_CHANGES, changes));
+    fake.send(interactive(
+        "env-m",
+        APPROVER,
+        ACTION_APPROVE,
+        Uuid::now_v7(),
+    ));
+    wait_until(
+        "dos tarjetas finales y un efímero",
+        Duration::from_secs(5),
+        || fake.updates.lock().unwrap().len() >= 2 && !fake.ephemerals.lock().unwrap().is_empty(),
+    )
+    .await;
+    assert_eq!(api.approval_state(rejected).await, "rejected");
+    assert_eq!(api.approval_state(changes).await, "rejected");
+    let decisions: Vec<String> =
+        sqlx::query_scalar("SELECT decision FROM approvals WHERE id = ANY($1) ORDER BY decision")
+            .bind(vec![rejected, changes])
+            .fetch_all(&api.app)
+            .await
+            .unwrap();
+    assert_eq!(decisions, ["changes_requested", "reject"]);
+    let texts: Vec<String> = fake
+        .updates
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|u| u["text"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(texts.iter().any(|t| t.contains("rechazada")), "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains("cambios")), "{texts:?}");
+    assert_eq!(fake.ephemerals.lock().unwrap()[0]["text"], MISSING);
+    let blocked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM issues WHERE state = 'blocked' AND block_reason = 'approval_denied'",
+    )
+    .fetch_one(&api.app)
+    .await
+    .unwrap();
+    assert_eq!(blocked, 2);
     adapter.abort();
 }
 
@@ -550,9 +1024,10 @@ async fn ack_is_immediate_and_repeated_envelopes_are_processed_once(pool: PgPool
     let adapter = spawn(api.config(&fake, Start::Tail, approvers()));
     connected(&fake, 1).await;
 
-    let first = fake.send(interactive("env-1", OUTSIDER, ACTION_APPROVE));
-    let retry = fake.send(interactive("env-1", OUTSIDER, ACTION_APPROVE));
-    let second = fake.send(interactive("env-2", APPROVER, ACTION_APPROVE));
+    let nowhere = Uuid::now_v7();
+    let first = fake.send(interactive("env-1", OUTSIDER, ACTION_APPROVE, nowhere));
+    let retry = fake.send(interactive("env-1", OUTSIDER, ACTION_APPROVE, nowhere));
+    let second = fake.send(interactive("env-2", APPROVER, ACTION_APPROVE, nowhere));
     wait_until("tres acks", Duration::from_secs(3), || {
         fake.acks_of("env-1").len() == 2 && fake.acks_of("env-2").len() == 1
     })
@@ -615,7 +1090,11 @@ async fn updates_of_an_issue_with_a_thread_go_to_the_thread(pool: PgPool) {
     );
 
     // Un aviso en tiempo real de un issue sin hilo va al canal y abre el hilo del issue.
-    api.append(
+    // `approval.*` es reservado (E6-S3): lo emite la base. Sin id válido no es una tarjeta, así
+    // que sale como aviso común.
+    emit_reserved(
+        &pool,
+        api.tenant,
         "approval.requested",
         json!({ "issue_id": without_thread, "approval_id": "a-1" }),
     )
@@ -863,7 +1342,9 @@ async fn rejected_blocks_still_deliver_the_headline(pool: PgPool) {
     let api = Api::start(&pool).await;
     let before = api.max_seq().await;
     let adapter = spawn(api.config(&fake, Start::After(before), approvers()));
-    api.append(
+    emit_reserved(
+        &pool,
+        api.tenant,
         "approval.requested",
         json!({ "approval_id": "a-r3", "title": "\u{1F525}".repeat(5000) }),
     )

@@ -592,13 +592,12 @@ struct PepRun {
 
 /// Corrida `pep` (E6-S5): el falso pasa UNA llamada a todos los hooks de `--settings`. `dry`
 /// impide ejecutarla aunque los hooks la permitan (L-078: los casos R3 son texto).
-async fn pep_run(
-    pool: &PgPool,
+fn pep_config(
     env: &str,
     tool: &str,
-    input: serde_json::Value,
+    input: &serde_json::Value,
     dry: bool,
-) -> PepRun {
+) -> (common::Setup, WorkerConfig) {
     let (s, mut config) = docker_config("pep", "256m");
     config.policy_env = env.into();
     config.agent_env.set("FAKE_TOOL_NAME", tool);
@@ -609,9 +608,30 @@ async fn pep_run(
     config
         .allowed_env
         .extend(["FAKE_TOOL_NAME", "FAKE_TOOL_INPUT", "FAKE_TOOL_DRY"].map(str::to_owned));
+    (s, config)
+}
+
+async fn pep_run(
+    pool: &PgPool,
+    env: &str,
+    tool: &str,
+    input: serde_json::Value,
+    dry: bool,
+) -> PepRun {
+    let (s, config) = pep_config(env, tool, &input, dry);
     new_issue(pool, "PEP", None, 3).await;
     let mut w = worker(pool, config.clone()).await;
     let report = w.tick().await.unwrap().runs[0].clone();
+    pep_result(pool, &s, &config, report).await
+}
+
+/// Lo que dejó una corrida `pep` ya hecha (registro del falso, traza y `policy.decided`).
+async fn pep_result(
+    pool: &PgPool,
+    s: &common::Setup,
+    config: &WorkerConfig,
+    report: ak_worker::RunReport,
+) -> PepRun {
     assert_eq!(report.outcome, "completed", "{report:?}");
     let record = s
         .workspaces
@@ -687,13 +707,118 @@ async fn r3_is_blocked_before_running_and_leaves_an_approval_request(pool: PgPoo
         assert_eq!(d["tool_use_id"], "toolu_pep1");
         assert_eq!(d["run_id"], run.report.run_id.to_string());
         let request = &d["approval_request"];
-        assert_eq!(request["status"], "pending_saga");
+        assert_eq!(request["status"], "requested", "{request}");
         assert_eq!(request["artifact_hash"].as_str().unwrap().len(), 64);
         assert!(
             request["command"].as_str().unwrap().starts_with(command),
             "{request}"
         );
+        // E6-S3: la corrida terminó y el issue espera a un humano con el pedido revalidado.
+        assert_eq!(
+            run.report.job_outcome,
+            Some(ak_scheduler::JobOutcome::AwaitingApproval),
+            "{tool}"
+        );
+        assert_eq!(
+            run.report.issue_state,
+            Some(ak_domain::IssueState::WaitingApproval)
+        );
+        let approval = run.report.approval_id.expect("pedido de aprobación");
+        let (hash, state): (String, String) =
+            sqlx::query_as("SELECT artifact_hash, state::text FROM approvals WHERE id = $1")
+                .bind(approval.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(hash, request["artifact_hash"].as_str().unwrap());
+        assert_eq!(state, "requested");
     }
+}
+
+/// E6-S3 y criterio 3 de E6-S5: aprobada por un humano, la MISMA acción pasa en el wake
+/// siguiente con el `approval_id` registrado en `policy.decided`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn an_approved_artifact_passes_the_pep_on_the_next_wake(pool: PgPool) {
+    // Solo texto; el falso nunca lo ejecuta (`FAKE_TOOL_DRY`, L-078).
+    let input = serde_json::json!({ "command": "aws iam create-policy --policy-name ak-pep --policy-document file://p.json" });
+    let (s, config) = pep_config("dev", "Bash", &input, true);
+    let issue_id = new_issue(&pool, "PEP aprobado", None, 3).await;
+    let mut w = worker(&pool, config.clone()).await;
+    let first = w.tick().await.unwrap().runs[0].clone();
+    let approval = first.approval_id.expect("pedido de aprobación");
+    let hash: String = sqlx::query_scalar("SELECT artifact_hash FROM approvals WHERE id = $1")
+        .bind(approval.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        common::decide_as_human(
+            &pool,
+            approval,
+            ak_store::approvals::Decision::Approve,
+            &hash
+        )
+        .await,
+        ak_store::approvals::DecisionOutcome::Approved
+    );
+    let second = w.tick().await.unwrap().runs[0].clone();
+    assert_eq!(second.issue_id, issue_id);
+    assert!(second.approval_id.is_none());
+    let run = pep_result(&pool, &s, &config, second).await;
+    assert_eq!(run.ran, "(permitido, sin ejecutar)");
+    assert!(!run.stopped);
+    let allowed: Vec<_> = run
+        .decided
+        .iter()
+        .filter(|d| d["decision"] == "allow")
+        .collect();
+    assert_eq!(allowed.len(), 1, "{:?}", run.decided);
+    assert_eq!(allowed[0]["approval_id"], approval.to_string());
+    assert_eq!(allowed[0]["artifact_hash"], hash.as_str());
+}
+
+/// Criterio 2 de E6-S3: con una aprobación vigente, si el plan cambió (otro hash) el PEP
+/// bloquea y la aprobación anterior pasa a `superseded`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn a_changed_plan_is_blocked_and_supersedes_the_approval(pool: PgPool) {
+    let input = serde_json::json!({ "command": "aws iam create-policy --policy-name ak-pep --policy-document file://p.json" });
+    let (_s, config) = pep_config("dev", "Bash", &input, true);
+    new_issue(&pool, "PEP plan cambiado", None, 3).await;
+    let mut w = worker(&pool, config).await;
+    let first = w.tick().await.unwrap().runs[0].clone();
+    let approval = first.approval_id.expect("pedido de aprobación");
+    let hash: String = sqlx::query_scalar("SELECT artifact_hash FROM approvals WHERE id = $1")
+        .bind(approval.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    common::decide_as_human(
+        &pool,
+        approval,
+        ak_store::approvals::Decision::Approve,
+        &hash,
+    )
+    .await;
+    drop(w);
+    let changed = serde_json::json!({ "command": "aws iam create-policy --policy-name otra --policy-document file://p.json" });
+    let (s2, config2) = pep_config("dev", "Bash", &changed, true);
+    let mut w2 = worker(&pool, config2.clone()).await;
+    let second = w2.tick().await.unwrap().runs[0].clone();
+    let renewed = second.approval_id.expect("nuevo pedido");
+    let run = pep_result(&pool, &s2, &config2, second).await;
+    assert_eq!(run.ran, "(bloqueado por un hook)");
+    let states: Vec<(String, Option<uuid::Uuid>)> =
+        sqlx::query_as("SELECT state::text, superseded_by FROM approvals WHERE id = $1")
+            .bind(approval.as_uuid())
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        states,
+        vec![("superseded".to_owned(), Some(renewed.as_uuid()))]
+    );
 }
 
 /// H15: leer el entorno de un proceso por `/proc` (expone `CLAUDE_CODE_OAUTH_TOKEN`) es deny

@@ -545,6 +545,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado el usuario de base de datos de la app, cuando intenta crear o revocar una API key (en particular con scope `approve`), entonces Postgres lo rechaza: las keys se gestionan solo desde un rol administrativo propio (QA de E9-S1, ADR-0021).
   - Dado el usuario de base de datos de la app, cuando registra una aprobación o un rechazo con el `key_id` (o el prefijo, el owner o el `secret_sha256`) de la key de un humano pero sin el secreto de esa key, entonces Postgres lo rechaza (42501): la función de decisión recibe el secreto del request, lo verifica en la base con comparación de tiempo constante y toma al humano del `owner` de la key, nunca de un parámetro (misma garantía que `reopen_issue_with_key`, QA de E9-S2, ADR-0024).
 - Fuera de alcance: aprobaciones multi-firma.
+- Hecho (2026-10-16, ADR-0047): tabla `approvals` con guarda también para el dueño; `request_approval` exige corrida terminada `awaiting_approval` con handoff; `decide_approval_with_key` prueba el secreto de la key (tiempo constante) y toma al humano del `owner`, y sin scope `approve` deja `approval.decision_denied`; `expire_approvals` con el reloj de la base; salir de `waiting_approval` solo por la saga (`issues_approval_guard`); `credential_approval_is_valid` conectada (aprobada, mismo issue, corrida posterior, `use_by` de 1 h); el worker revalida en el host el pedido del PEP y escribe las aprobaciones vigentes en `/ak/pep.json` (el PEP pasa el `approval_id` solo con el hash aprobado); `approval.*` reservado.
 
 ### E6-S4 · Broker de credenciales
 - Fase 1 / Sprint 3 · 8 puntos · Depende de: E6-S2
@@ -596,6 +597,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un botón pulsado por un aprobador autorizado, cuando llega la interacción, entonces la decisión queda registrada en menos de 2 segundos y la tarjeta cambia a su estado final.
   - Dado la construcción de la tarjeta, cuando se audita el ledger, entonces no hay asientos asociados.
 - Fuera de alcance: modales de edición.
+- Hecho (2026-10-16, ADR-0047): tarjeta determinista desde `approval.requested` (`cards::request_card`) con Aprobar, Rechazar y Pedir cambios (rechazo con `changes_requested`); confirmación tipeada por modal (`views.open`) verificada por la base; el adaptador decide con la key `approve` personal de cada aprobador (`key_env` en `approvers.toml`), nunca con la suya; quien no puede decidir recibe un efímero y su intento queda auditado en la base; la tarjeta pasa a su estado final con `chat.update`.
 
 ### E7-S3 · Notificaciones y digest
 - Fase 1 / Sprint 3 · 3 puntos · Depende de: E7-S1

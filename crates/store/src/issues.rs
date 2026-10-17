@@ -357,6 +357,7 @@ pub async fn get_for_update(
 ///
 /// Además registra el motivo de reencolado, cuenta corridas verificadas fallidas en `attempts` y
 /// reinicia `pending_reentries` al cerrar. `Reopen` no va por acá: es humano, ver [`reopen`].
+/// Tampoco `ApprovalGranted`/`ApprovalDenied`: son de la saga (`approvals`, ADR-0047).
 /// Tampoco `Pause` (lleva motivo: [`pause`]) ni `Reset` (es del presupuesto o de un humano:
 /// [`resume_budget_paused`], [`reset_breaker`]).
 pub async fn apply(
@@ -378,13 +379,16 @@ pub async fn apply(
                 "salir de paused es del presupuesto o de un humano: issues::resume_budget_paused o issues::reset_breaker",
             ));
         }
+        IssueEvent::ApprovalGranted | IssueEvent::ApprovalDenied => {
+            return Err(StoreError::Invalid(
+                "salir de waiting_approval es de la saga: approvals::decide_with_key o approvals::expire",
+            ));
+        }
         IssueEvent::MarkActionable
         | IssueEvent::Lease
         | IssueEvent::RunFinished
         | IssueEvent::ReleaseLease
         | IssueEvent::RequestApproval
-        | IssueEvent::ApprovalGranted
-        | IssueEvent::ApprovalDenied
         | IssueEvent::VerificationPassed
         | IssueEvent::RecoverableFailure
         | IssueEvent::AttemptsExhausted

@@ -1,0 +1,15 @@
+# BORRADOR (E7-S2, ADR-0047): ejemplo de `policies/approvers.toml`, pendiente de revisión humana.
+# Copiarlo a `approvers.toml` es un PR revisado por un humano (invariante 7).
+#
+# Cada entrada mapea una identidad de Slack (workspace + usuario) a un humano de AgentKernel y
+# nombra la variable de entorno del adaptador (`ak-slack`) con la key `approve` PERSONAL de ese
+# humano. El adaptador decide con esa key: la base prueba su secreto y registra a su dueño.
+# La key se crea con `akctl key create --owner <humano> --scopes approve` (rol administrativo)
+# y se carga en `AK_APPROVER_KEY_<NOMBRE>` o en un archivo indicado por `AK_APPROVER_KEY_<NOMBRE>_FILE`.
+# Sin `key_env`, ese humano no puede decidir desde Slack (usa `akctl approve`).
+
+[[approvers]]
+slack_team_id = "T0123ABCD"
+slack_user_id = "U0456EFGH"
+human = "mikel"
+key_env = "AK_APPROVER_KEY_MIKEL"

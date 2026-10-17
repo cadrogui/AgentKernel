@@ -151,3 +151,86 @@ impl AkApi {
         }
     }
 }
+
+/// Lo que el adaptador lee de una aprobación (`GET /v1/approvals/{id}`). El hash sale SIEMPRE de
+/// acá, nunca del botón ni del texto del mensaje (ADR-0027).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ApprovalView {
+    pub id: Uuid,
+    pub state: String,
+    pub artifact_hash: String,
+    #[serde(default)]
+    pub confirm_text: Option<String>,
+    #[serde(default)]
+    pub decided_by: Option<String>,
+    #[serde(default)]
+    pub decision: Option<String>,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub tool: String,
+}
+
+/// Qué pidió el humano en Slack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlackDecision {
+    Approve,
+    Reject,
+    ChangesRequested,
+}
+
+impl AkApi {
+    /// La aprobación, si existe en el tenant de la key.
+    pub async fn approval(&self, id: Uuid) -> Result<Option<ApprovalView>, ApiError> {
+        let response = self
+            .send(self.http.get(format!("{}/v1/approvals/{id}", self.base)))
+            .await?;
+        match response.status().as_u16() {
+            200 => Self::decode(response).await.map(Some),
+            404 => Ok(None),
+            _ => Err(Self::fail(response).await),
+        }
+    }
+
+    /// Decide con `key` (la del aprobador; con la del adaptador, la base lo rechaza y audita).
+    /// `via` lleva la identidad de Slack solo como auditoría.
+    pub async fn decide(
+        &self,
+        key: &Secret<String>,
+        id: Uuid,
+        decision: SlackDecision,
+        artifact_hash: &str,
+        confirmation: Option<&str>,
+        via: (&str, &str),
+    ) -> Result<ApprovalView, ApiError> {
+        let action = match decision {
+            SlackDecision::Approve => "approve",
+            SlackDecision::Reject | SlackDecision::ChangesRequested => "reject",
+        };
+        let body = json!({
+            "artifact_hash": artifact_hash,
+            "confirmation": confirmation,
+            "changes_requested": decision == SlackDecision::ChangesRequested,
+            "via": { "channel": "slack", "team_id": via.0, "user_id": via.1 },
+        });
+        let response = self
+            .http
+            .post(format!("{}/v1/approvals/{id}/{action}", self.base))
+            .bearer_auth(key.expose())
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| ApiError::Transport(e.without_url().to_string()))?;
+        if response.status().is_success() {
+            Self::decode(response).await
+        } else {
+            Err(Self::fail(response).await)
+        }
+    }
+
+    /// La key del adaptador (sin `approve`), para el intento de quien no puede decidir: la base
+    /// lo rechaza y lo deja en el log (`approval.decision_denied`).
+    pub fn own_key(&self) -> &Secret<String> {
+        &self.key
+    }
+}

@@ -30,9 +30,10 @@ pub use policy::{EXIT_APPROVAL_REQUIRED, PolicyCheck, run as policy_check};
 use std::fmt::Write as _;
 
 use ak_api::Scope;
+use ak_api::approvals::{Approval, ApprovalDecision, ApprovalPage, ApprovalStateDto, ApprovalVia};
 use ak_api::dto::{
-    ApprovalDecision, CreateIssue, DeadLetter, DeadLetterPage, Event, EventPage, Issue, IssuePage,
-    IssueStateDto, LedgerPage, Run, RunPage, Stats, StatsPeriodDto,
+    CreateIssue, DeadLetter, DeadLetterPage, Event, EventPage, Issue, IssuePage, IssueStateDto,
+    LedgerPage, Run, RunPage, Stats, StatsPeriodDto,
 };
 use ak_api::error::ErrorBody;
 use ak_api::objectives::{
@@ -144,8 +145,12 @@ pub const USAGE: &str = "uso: akctl <subcomando> [--json]
   runs [--issue <id>] [--limit <n>]
   stats [--period day|month|all]
   events replay [--after <seq>] [--kind <k>] [--limit <n>]
-  approve <id> --hash <sha256> [--comment <c>]
-  reject <id> --hash <sha256> [--comment <c>]
+  approvals [--state requested|approved|rejected|expired|superseded] [--limit <n>]
+  approval show <id>                       pedido R3 con su comando, hash y vencimiento
+  approve <id> --hash <sha256> [--confirm <recurso>] [--comment <c>]
+                                           decisión humana (approve); --confirm para destrucción
+  reject <id> --hash <sha256> [--changes] [--comment <c>]
+                                           --changes: rechazo que pide replantear el plan
   budget                                   presupuestos con consumo y remanente
   budget set --scope <tenant|objective:<uuid>|role:<rol>|procedure:<n>> --period <day|month>
              --limit <tokens ponderados> --actor <humano> [--cost-limit <µUSD>] [--soft <%>] [--hard <%>]
@@ -223,6 +228,11 @@ pub enum Command {
         kind: Option<String>,
         limit: Option<u32>,
     },
+    Approvals {
+        state: Option<ApprovalStateDto>,
+        limit: u32,
+    },
+    ApprovalShow(Uuid),
     Decide {
         approve: bool,
         id: Uuid,
@@ -293,6 +303,8 @@ impl Command {
             | Self::Runs { .. }
             | Self::Stats(_)
             | Self::EventsReplay { .. }
+            | Self::Approvals { .. }
+            | Self::ApprovalShow(_)
             | Self::Decide { .. }
             | Self::HooksDlq { .. }
             | Self::Objectives { .. }
@@ -472,17 +484,55 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, CliError> {
                 limit: parse_limit(one(&f, "--limit"))?,
             }
         }
+        (Some("approvals"), _) => {
+            let f = flags(&args[1..], &["--state", "--limit"])?;
+            Command::Approvals {
+                state: one(&f, "--state")
+                    .map(|s| {
+                        parse_enum(
+                            &s,
+                            "--state",
+                            "requested, approved, rejected, expired y superseded",
+                        )
+                    })
+                    .transpose()?,
+                limit: parse_limit(one(&f, "--limit"))?.unwrap_or(DEFAULT_LIST_LIMIT),
+            }
+        }
+        (Some("approval"), Some("show")) => match &args[2..] {
+            [id] => Command::ApprovalShow(parse_uuid(id, "id")?),
+            _ => return Err(usage("uso: akctl approval show <id>")),
+        },
         (Some(verb @ ("approve" | "reject")), Some(id)) => {
             let id = parse_uuid(id, "id")?;
-            let f = flags(&args[2..], &["--hash", "--comment"])?;
+            let approve = verb == "approve";
+            let changes = !approve && args[2..].iter().any(|a| a == "--changes");
+            let rest: Vec<String> = args[2..]
+                .iter()
+                .filter(|a| approve || *a != "--changes")
+                .cloned()
+                .collect();
+            let allowed: &[&str] = if approve {
+                &["--hash", "--comment", "--confirm"]
+            } else {
+                &["--hash", "--comment"]
+            };
+            let f = flags(&rest, allowed)?;
             Command::Decide {
-                approve: verb == "approve",
+                approve,
                 id,
                 decision: ApprovalDecision {
                     artifact_hash: one(&f, "--hash")
                         .filter(|h| !h.trim().is_empty())
                         .ok_or_else(|| usage("falta --hash (el hash del artefacto)"))?,
                     comment: one(&f, "--comment"),
+                    confirmation: one(&f, "--confirm"),
+                    changes_requested: changes,
+                    via: Some(ApprovalVia {
+                        channel: "cli".to_owned(),
+                        team_id: None,
+                        user_id: None,
+                    }),
                 },
             }
         }
@@ -948,6 +998,37 @@ pub async fn status(api: &ApiClient) -> Result<StatusReport, CliError> {
 }
 
 /// Texto de un enum serializado como string (`IssueStateDto::Done` → `done`).
+/// Un pedido R3 en texto: los datos del agente (comando, entrada) van tal cual, entre comillas
+/// de Rust (`{:?}`), para que un salto de línea o un escape no armen una línea falsa.
+fn render_approval(a: &Approval) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{}  {}  issue {}  rol {}  entorno {}",
+        a.id,
+        label(&a.state),
+        short(a.issue_id),
+        a.role,
+        a.env
+    );
+    let _ = writeln!(out, "  acción:   {} {:?}", a.tool, a.command);
+    let _ = writeln!(out, "  entrada:  {:?}", a.input.to_string());
+    let _ = writeln!(out, "  motivo:   R3 {}", a.risk_reason);
+    let _ = writeln!(out, "  hash:     {}", a.artifact_hash);
+    if let Some(confirm) = &a.confirm_text {
+        let _ = writeln!(out, "  confirmar tipeando: {confirm:?}");
+    }
+    let _ = writeln!(out, "  vence:    {}", a.expires_at.to_rfc3339());
+    if let Some(by) = &a.decided_by {
+        let _ = writeln!(
+            out,
+            "  decidió:  {by:?} ({})",
+            a.decision.as_deref().unwrap_or("?")
+        );
+    }
+    out
+}
+
 fn label<T: Serialize>(value: &T) -> String {
     match serde_json::to_value(value) {
         Ok(serde_json::Value::String(s)) => s,
@@ -1260,16 +1341,51 @@ pub async fn run_api(api: &ApiClient, command: &Command, json: bool) -> Result<S
         Command::EventsReplay { after, kind, limit } => {
             events_replay(api, *after, kind.as_deref(), *limit, json).await
         }
+        Command::Approvals { state, limit } => {
+            let query = state
+                .map(|s| vec![("state", label(&s))])
+                .unwrap_or_default();
+            let items = collect_pages(api, "/v1/approvals", query, *limit, |p: ApprovalPage| {
+                (p.items, p.next_cursor)
+            })
+            .await?;
+            if json {
+                return to_json(&items);
+            }
+            let mut out = String::new();
+            if items.is_empty() {
+                let _ = writeln!(out, "(ninguna aprobación)");
+            }
+            for a in &items {
+                out.push_str(&render_approval(a));
+            }
+            Ok(out)
+        }
+        Command::ApprovalShow(id) => {
+            let a: Approval = api.get(&format!("/v1/approvals/{id}"), &[]).await?;
+            if json {
+                to_json(&a)
+            } else {
+                Ok(render_approval(&a))
+            }
+        }
         Command::Decide {
             approve,
             id,
             decision,
         } => {
             let action = if *approve { "approve" } else { "reject" };
-            let _: serde_json::Value = api
+            let a: Approval = api
                 .post(&format!("/v1/approvals/{id}/{action}"), decision)
                 .await?;
-            Ok(format!("aprobación {id}: {action} registrado\n"))
+            if json {
+                return to_json(&a);
+            }
+            Ok(format!(
+                "aprobación {id}: {} por {}\n",
+                label(&a.state),
+                a.decided_by.as_deref().unwrap_or("?")
+            ))
         }
         Command::HooksDlq { limit } => {
             let items = collect_pages(
