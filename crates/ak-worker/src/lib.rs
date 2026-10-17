@@ -2578,11 +2578,14 @@ pub fn approval_request_from(
         return Err("no_requiere_aprobacion");
     }
     let confirm_text = ak_policy::approval::confirmation_target(&tool, input, &class);
+    // Lo que ve el humano es el comando entero que el hash ata, no solo la parte que decidió la
+    // clase (QA de E6-S3: en `a && b` con dos R3, la tarjeta mostraba solo `a`).
+    let subject = approval_subject(&tool, input, &class.subject);
     Ok(ak_scheduler::ApprovalRequest {
         env: env.to_owned(),
         tool,
         input: input.clone(),
-        subject: class.subject.chars().take(2000).collect(),
+        subject,
         risk_reason: class.reason.as_str().to_owned(),
         artifact_hash: hash,
         confirm_text,
@@ -2594,6 +2597,18 @@ pub fn approval_request_from(
         }),
         timeout,
     })
+}
+
+/// El texto del pedido: el comando exacto de un `Bash` (normalizado solo en sus bordes) o, para
+/// las demás herramientas, lo que clasificó el PDP (la ruta). Acotado a 2000 caracteres.
+fn approval_subject(tool: &str, input: &serde_json::Value, classified: &str) -> String {
+    let text = match (tool, input.get("command")) {
+        ("Bash", Some(serde_json::Value::String(command))) if !command.trim().is_empty() => {
+            command.trim()
+        }
+        _ => classified,
+    };
+    text.chars().take(2000).collect()
 }
 
 /// Tope de decisiones que se leen del log del PEP por corrida.

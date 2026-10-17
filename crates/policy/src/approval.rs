@@ -1,7 +1,7 @@
 //! Datos deterministas del pedido de aprobación (E6-S3, E7-S2, ADR-0047): qué recurso tiene que
 //! tipear el humano para aprobar una destrucción de datos. Puro: sin IO ni reloj.
 
-use crate::{Classification, RiskReason};
+use crate::{Classification, RiskReason, rules, simple_commands};
 
 /// Largo máximo del texto de confirmación (la base acota a 300 caracteres).
 pub const MAX_CONFIRM_CHARS: usize = 300;
@@ -9,15 +9,35 @@ pub const MAX_CONFIRM_CHARS: usize = 300;
 /// El texto que hay que tipear para aprobar, solo si la acción destruye datos: el recurso
 /// (`-target` de terraform, `<tipo>/<nombre>` de `kubectl delete`, un `s3://...`, la ruta de una
 /// herramienta de archivo) o, si no se puede identificar, el comando normalizado completo.
+///
+/// En un comando compuesto cuenta toda parte que destruya datos, aunque la clasificación del
+/// conjunto haya quedado con otro motivo R3 (QA de E6-S3: `aws iam … && kubectl delete
+/// namespace prod` es `iam` por ser la primera parte, y la destrucción no puede saltarse la
+/// confirmación tipeada).
 pub fn confirmation_target(
     tool: &str,
     input: &serde_json::Value,
     class: &Classification,
 ) -> Option<String> {
-    if class.reason != RiskReason::DataDestruction {
+    let destroyed: Vec<Classification> = match (tool, input.get("command")) {
+        ("Bash", Some(serde_json::Value::String(command))) => simple_commands(command)
+            .iter()
+            .map(|words| rules::classify_simple(words))
+            .filter(|c| c.reason == RiskReason::DataDestruction)
+            .collect(),
+        _ => Vec::new(),
+    };
+    if class.reason != RiskReason::DataDestruction && destroyed.is_empty() {
         return None;
     }
     let target = match tool {
+        "Bash" if !destroyed.is_empty() => {
+            let parts: Vec<String> = destroyed
+                .iter()
+                .map(|c| resource_of_command(&c.subject).unwrap_or_else(|| c.subject.clone()))
+                .collect();
+            Some(parts.join(" "))
+        }
         "Bash" => resource_of_command(&class.subject),
         _ => input
             .get("file_path")
@@ -118,6 +138,26 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    /// QA de E6-S3: la destrucción escondida detrás de otra parte R3 también pide el recurso.
+    #[test]
+    fn qa_a_destruction_inside_a_compound_command_asks_for_the_resource() {
+        let iam = "aws iam create-policy --policy-name ak";
+        let destroy = "kubectl delete namespace prod";
+        for command in [format!("{iam} && {destroy}"), format!("{destroy} ; {iam}")] {
+            let c = crate::Classifier::classify_text(&command);
+            assert_eq!(
+                confirmation_target("Bash", &json!({ "command": command }), &c).as_deref(),
+                Some("namespace/prod"),
+                "{command}"
+            );
+        }
+        let c = crate::Classifier::classify_text(iam);
+        assert_eq!(
+            confirmation_target("Bash", &json!({ "command": iam }), &c),
+            None
+        );
     }
 
     #[test]

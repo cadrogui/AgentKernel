@@ -68,6 +68,30 @@ fn data_destruction_carries_the_resource_to_type() {
     assert_eq!(req.confirm_text.as_deref(), Some("aws_db_instance.orders"));
 }
 
+/// QA de E6-S3: un comando compuesto con dos acciones R3. Lo que ve el humano (`subject`, que la
+/// tarjeta muestra como "Acción") tiene que ser el comando entero que el hash ata, y si alguna
+/// parte destruye datos, aprobar exige tipear el recurso aunque la primera parte sea de IAM.
+#[test]
+fn qa_a_compound_command_shows_everything_it_approves() {
+    let iam = "aws iam create-policy --policy-name ak";
+    let destroy = "kubectl delete namespace prod";
+    for command in [format!("{iam} && {destroy}"), format!("{destroy} && {iam}")] {
+        let r = record(&command);
+        assert_eq!(r.decision, "approval_required", "{command}");
+        let req = request(&r).unwrap();
+        assert!(
+            req.subject.contains("kubectl delete namespace prod")
+                && req.subject.contains("aws iam create-policy"),
+            "{command}: el humano solo ve {:?}",
+            req.subject
+        );
+        assert!(
+            req.confirm_text.is_some(),
+            "{command}: destrucción sin confirmación tipeada"
+        );
+    }
+}
+
 /// Una línea forjada o recortada no se convierte en pedido: sin entrada, con un hash que no es
 /// el de la entrada, o con una entrada que el PDP no considera R3.
 #[test]
