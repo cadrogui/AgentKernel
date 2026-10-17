@@ -36,6 +36,8 @@ pub const PLANNER_CONSUMER: &str = "planner";
 pub const PLANNING_MAX_ATTEMPTS: u32 = 2;
 /// Issues del objetivo que entran en el estado compacto del planner.
 pub const BRIEF_ISSUES: i64 = 30;
+/// Caracteres de la descripción del objetivo en el estado compacto.
+pub const BRIEF_DESCRIPTION_CHARS: usize = 4000;
 
 /// Planificación activada (`AK_PLANNING_ROLE`): rol del planner y topes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -608,8 +610,13 @@ pub async fn brief(
         plan.trigger.as_str()
     ));
     out.push_str(&format!("Objetivo: {}\n", objective.title));
+    // Topes del estado compacto: el planner no relee el objetivo entero en cada wake.
+    let clip = |text: &str, max: usize| -> String { text.trim().chars().take(max).collect() };
     if !objective.description.trim().is_empty() {
-        out.push_str(&format!("Descripción: {}\n", objective.description.trim()));
+        out.push_str(&format!(
+            "Descripción: {}\n",
+            clip(&objective.description, BRIEF_DESCRIPTION_CHARS)
+        ));
     }
     out.push_str("\nKey results:\n");
     if krs.is_empty() {
@@ -636,7 +643,9 @@ pub async fn brief(
     for issue in &linked {
         out.push_str(&format!(
             "- [{}] {} (rol {})\n",
-            issue.state, issue.title, issue.role
+            issue.state,
+            clip(&issue.title, 200),
+            issue.role
         ));
     }
     out.push_str(&format!(

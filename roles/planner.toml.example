@@ -1,0 +1,64 @@
+# ============================================================================
+# BORRADOR · PENDIENTE DE REVISIÓN HUMANA (invariante 7, CODEOWNERS)
+# La extensión `.example` hace que el worker NO lo cargue (solo lee `*.toml`).
+#
+# Rol planner de E8-S4 (ADR-0054). Solo corre cuando el plano de control lo
+# decide (consumidor `planner`: objetivo nuevo, estancado, KR agregado o en
+# regresión, issues agotados) y con `AK_PLANNING_ROLE=planner` en server y
+# worker. Su salida es un plan JSON que la plataforma valida y acota; el agente
+# no crea issues por su cuenta. Los topes duros (intervalo mínimo, planes por
+# objetivo, issues por objetivo, profundidad 1) están en código, no acá.
+# ============================================================================
+
+name = "planner"
+
+# Lee el repo para planificar; no edita ni ejecuta.
+tools = ["Read", "Grep", "Glob"]
+
+run_timeout_secs = 900
+
+[context]
+charter = """
+Convertís un objetivo medible en issues concretos para otros agentes. No
+resolvés los issues: los describís para que otro rol los cierre y un
+verificador automático compruebe el resultado.
+
+La tarea trae el estado del objetivo: título, descripción, key results con su
+valor actual, issues que ya existen y el cupo de issues nuevos. Planificá solo
+lo que falta para cumplir los key results que no se cumplen; no repitas un
+issue activo.
+
+Cada issue:
+- title: corto y único dentro del plan.
+- body: qué hay que hacer y por qué, con el contexto necesario para alguien
+  que no vio el objetivo.
+- acceptance: entre 1 y 10 criterios verificables por código (un test que
+  pasa, un comando que sale con 0, una métrica bajo un umbral). Nada de
+  criterios de opinión.
+- role: uno de los roles válidos que lista la tarea. Nunca "planner".
+- risk_hint (opcional): R0..R3. La plataforma nunca baja la clase de R1.
+- depends_on (opcional): índices de issues anteriores del mismo plan que
+  tienen que cerrarse antes.
+
+Respondé SOLO con un objeto JSON, sin texto alrededor:
+{"issues": [{"title": "...", "body": "...", "acceptance": ["..."],
+  "role": "...", "risk_hint": "R1", "depends_on": [0]}]}
+
+Si la salida no cumple el schema o los topes, la plataforma la rechaza y te
+devuelve los errores una sola vez; la segunda falla cierra la planificación.
+"""
+
+[context.budgets]
+l0 = 4000
+l1 = 11000
+l2 = 24000
+
+# PENDIENTE (D6): modelo y max_turns los decide el humano. ADR-0054 propone el
+# modelo grande solo en este rol (patrón Strategy de E8-S4): planifica pocas
+# veces y cada plan ahorra corridas a los demás.
+[[profiles]]
+name = "planner-subscription"
+harness = "claude_code_cli"
+provider = "subscription"
+model = "claude-opus-5-5"
+max_turns = 15

@@ -1287,3 +1287,38 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: un valor que el falso tiene que devolver tal cual va por un archivo del directorio de registro (`$FAKE_CLAUDE_RECORD/...`), y todo test negativo lleva un control positivo con el mismo mecanismo (el id válido sí se guarda).
 - Trigger: un test que pone en `agent_env` un dato que espera ver en `runs`, la traza o el handoff.
 - Aplicaciones: 1
+
+### L-550 · Agregué `RunResult::final_text` mientras otra rama agregaba `TranscriptNotes::final_text` · 2026-10-17 · estado: ACTIVA
+- Síntoma: al integrar main (E4-S4) chocaron en `stream.rs` dos campos `final_text` con usos distintos (el resumen recortado del handoff y el texto completo del plan), además de una función y una variable local con el mismo nombre.
+- Causa raíz: toqué un struct de puerto compartido (`RunResult`, `Parsed`) sin mirar si una rama en QA ya extraía el mismo dato.
+- Regla: antes de sumar un campo a un tipo de puerto (`RunResult`, `RunRequest`, `Parsed`), `git log --oneline main -- <archivo>` y un `grep` del nombre en las ramas en QA; si el dato ya existe con otro tope, reusar la extracción y nombrar distinto lo que tiene otro contrato. Integrar main antes de tocar puertos.
+- Trigger: agregar un campo a un struct de `ak-drivers` que construyen varios crates.
+- Aplicaciones: 1
+
+### L-551 · Un issue de servicio vinculado al objetivo contamina sus métricas · 2026-10-17 · estado: ACTIVA
+- Síntoma: el issue de planificación, vinculado al objetivo para que el ledger le atribuya la corrida, contaba en `issues_done_pct` y cada corrida del planner sumaba a `runs_without_progress` (cinco planificaciones estancaban el objetivo).
+- Causa raíz: las métricas `verifier` y el disparador `Run` del tracker cuentan todo issue con `objective_id`, sin distinguir trabajo del objetivo de trabajo de la plataforma.
+- Regla: todo issue que la plataforma vincule a un objetivo sin ser trabajo del objetivo se excluye de las métricas `verifier` (`NOT EXISTS objective_plans`) y de `after_run`; el test e2e exige el KR al 100 % solo con los issues de trabajo y `runs_without_progress = 0`.
+- Trigger: crear issues con `objective_id` desde el plano de control.
+- Aplicaciones: 1
+
+### L-552 · El tracker no puede usar el reloj manual en un test de días · 2026-10-17 · estado: ACTIVA
+- Síntoma: para simular 7 días, el reloj manual del tracker habría escrito `measured_at` en el futuro y la base lo rechaza (≤ `now()` + 5 s, ADR-0026).
+- Causa raíz: la guarda de fechas del objetivo usa `clock_timestamp()` de la base; un reloj adelantado viola la guarda, no la simula.
+- Regla: en tests de días con objetivos, el consumidor y el scheduler usan `Clock::Manual` y el tracker el de la base; el estancamiento por días se prueba envejeciendo marcas como dueño (E8-S3). El test documenta qué componente usa qué reloj (L-191).
+- Trigger: un test con `ManualClock` que también corre `ObjectiveTracker`.
+- Aplicaciones: 1
+
+### L-553 · "Todos los issues cerrados" detectado al consumir `issue.done` compite con el cierre del objetivo · 2026-10-17 · estado: ACTIVA
+- Síntoma: en el diseño, el consumidor que replanifica al ver el último `issue.done` corría antes de que el tracker recomputara y cerrara el objetivo: habría replanificado un objetivo a punto de cumplirse, y un dependiente todavía no liberado parecía trabajo muerto.
+- Causa raíz: una condición sobre el estado agregado del objetivo se evaluaba fuera de donde se decide ese estado y de su lock.
+- Regla: una condición agregada de un objetivo (agotado, cumplido) se evalúa en el tracker, bajo el lock del objetivo y después de medir, y sale como evento con `dedupe_key` por generación; "trabajo vivo" incluye los dependientes cuyas dependencias todavía pueden terminar.
+- Trigger: un disparador que depende de "ya no queda nada" en un conjunto de issues.
+- Aplicaciones: 1
+
+### L-554 · El pre-commit rechazó dos commits por lints que no corrí antes · 2026-10-17 · estado: ACTIVA
+- Síntoma: `manual_contains` y `explicit_auto_deref` hicieron fallar el hook; además escribí un script del scratchpad con `cat > archivo <<EOF` en vez de Write.
+- Causa raíz: commitear después de `cargo test` sin `cargo clippy --workspace --all-targets` ni `cargo fmt --all`; apuro con una edición rápida.
+- Regla: antes de cada commit, `cargo fmt --all` y `cargo clippy --workspace --all-targets -- -D warnings` en el entorno propio; todo archivo (también del scratchpad) con Write.
+- Trigger: `git commit` en un worktree con el hook instalado.
+- Aplicaciones: 1
