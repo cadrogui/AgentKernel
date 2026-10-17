@@ -105,8 +105,12 @@ const EXIT_PUSHED_MISSING: i32 = 5;
 /// líneas de contenido llevan el indicador `<`/`>` (`--output-indicator-*`): ninguna cabecera
 /// de git empieza así, y una línea de contenido nunca se confunde con `--- a/...` o con
 /// `diff --git` (las rutas raras van entre comillas). `LC_ALL=C`: `length` cuenta bytes.
-const BYTES_AWK: &str =
-    "/^diff --git /{if(n)print s; n=1; s=0; next} /^[<>]/{s+=length($0)} END{if(n)print s}";
+/// Un cambio de tipo (archivo <-> enlace) es una entrada de `--raw` pero dos bloques del parche
+/// (borrado + alta) con la misma cabecera: se suman en uno (QA de E8-S8). Los NUL se cambian
+/// antes por otro byte: git decide "binario" solo por los primeros 8000 bytes y el `awk` de BSD
+/// corta la línea en el NUL (contaba 3 bytes de una línea de 100 KB, QA de E8-S8).
+const BYTES_AWK: &str = "/^diff --git /{if(n&&$0==h)next; if(n)print s; n=1; s=0; h=$0; next} \
+     /^[<>]/{s+=length($0)} END{if(n)print s}";
 
 /// Entre comillas simples para `sh`, con cualquier contenido (una ruta no lleva NUL).
 fn sh_quote(s: &str) -> String {
@@ -258,7 +262,7 @@ impl DiffCheck {
              g diff --raw -z --no-abbrev {diff} \"$@\" -- > \"$d/r\"; \
              g diff -U0 --no-color --output-indicator-new='>' --output-indicator-old='<' \
              {diff} \"$@\" -- > \"$d/p\"; \
-             LC_ALL=C awk '{BYTES_AWK}' < \"$d/p\" > \"$d/b\"; \
+             LC_ALL=C tr '\\000' '@' < \"$d/p\" | LC_ALL=C awk '{BYTES_AWK}' > \"$d/b\"; \
              cat \"$d/r\" >> \"$d/raw\"; \
              emit numstat \"$d/n\"; emit raw \"$d/r\"; emit bytes \"$d/b\"; }}\n\
              one --cached '{sha}'\n\

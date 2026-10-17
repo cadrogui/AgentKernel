@@ -1450,3 +1450,206 @@ async fn a_cancelled_verification_kills_the_running_verifier() {
     );
     assert!(!dir.path().join("corrio").exists());
 }
+
+/// QA de E8-S8: un cambio de tipo (archivo -> enlace simbólico) es UNA entrada de `--raw` pero
+/// DOS bloques `diff --git` del `-U0` (borrado + alta). Emparejar por orden lo leía como
+/// ilegible y cualquier `diff` (aun sin topes) daba `diff_unavailable` ante un cambio legítimo.
+#[tokio::test]
+async fn a_typechange_is_one_entry_for_the_bytes_cap() {
+    let spec = |forbidden: &[&str]| VerifierSpec::Diff {
+        name: "diff".into(),
+        dir: ".".into(),
+        base: "main".into(),
+        forbidden_paths: forbidden.iter().map(|s| s.to_string()).collect(),
+        max_files: None,
+        max_changed_lines: None,
+        max_changed_bytes: Some(1_000),
+        repo: None,
+        timeout_secs: None,
+    };
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec(&[]), repo).await;
+    std::fs::remove_file(repo.join("src/a.txt")).unwrap();
+    std::os::unix::fs::symlink("../README.md", repo.join("src/a.txt")).unwrap();
+    // Otro archivo después, para que un desfasaje entre `raw` y `bytes` se note.
+    write(repo, "src/z.txt", "z\n");
+    let v = check(&spec(&[]), repo, &pins).await;
+    assert!(v.passed, "{v:?}");
+    assert_eq!(v.checks[0].evidence["files"], 2, "{v:?}");
+    // Commiteado también (diff de HEAD).
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-q", "-m", "enlace"]);
+    let v = check(&spec(&[]), repo, &pins).await;
+    assert!(v.passed, "{v:?}");
+    // En una ruta prohibida, la regla sigue viéndolo.
+    let dir = base_repo();
+    let repo = dir.path();
+    let s = spec(&["infra/prod/"]);
+    let pins = pin(&s, repo).await;
+    std::fs::remove_file(repo.join("infra/prod/main.tf")).unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", repo.join("infra/prod/main.tf")).unwrap();
+    let v = check(&s, repo, &pins).await;
+    assert_eq!(forbidden_paths(&v), vec!["infra/prod/main.tf"]);
+}
+
+/// QA de E8-S8: git decide "binario" mirando solo los primeros 8000 bytes, así que un NUL más
+/// adelante deja el archivo como texto y la línea va al `-U0` con el NUL adentro. El `awk` de
+/// BSD (macOS, modo host) corta la línea en el NUL y contaba 3 bytes en vez de 100 KB.
+#[tokio::test]
+async fn a_nul_after_the_binary_probe_still_counts_bytes() {
+    let spec = VerifierSpec::Diff {
+        name: "diff".into(),
+        dir: ".".into(),
+        base: "main".into(),
+        forbidden_paths: Vec::new(),
+        max_files: None,
+        max_changed_lines: None,
+        max_changed_bytes: Some(50_000),
+        repo: None,
+        timeout_secs: None,
+    };
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec, repo).await;
+    let mut content = vec![b'a'; 9_000];
+    content.extend(b"\nx\0");
+    content.extend(vec![b'y'; 100_000]);
+    content.push(b'\n');
+    std::fs::write(repo.join("datos.txt"), &content).unwrap();
+    let v = check(&spec, repo, &pins).await;
+    assert_eq!(v.reasons(), vec![FailReason::DiffTooLarge], "{v:?}");
+    assert!(
+        v.checks[0].evidence["changed_bytes"].as_u64().unwrap() >= 109_000,
+        "{v:?}"
+    );
+}
+
+/// QA de E8-S8: CRLF, sin salto final y un cambio solo de modo cuentan lo que son.
+#[tokio::test]
+async fn crlf_missing_newline_and_mode_changes_count_what_they_are() {
+    let spec = VerifierSpec::Diff {
+        name: "diff".into(),
+        dir: ".".into(),
+        base: "main".into(),
+        forbidden_paths: Vec::new(),
+        max_files: None,
+        max_changed_lines: None,
+        max_changed_bytes: Some(10_000),
+        repo: None,
+        timeout_secs: None,
+    };
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec, repo).await;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        repo.join("README.md"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    write(repo, "crlf.txt", &format!("{}\r\n", "c".repeat(6_000)));
+    write(repo, "sin-salto.txt", &"s".repeat(6_000));
+    let v = check(&spec, repo, &pins).await;
+    assert_eq!(v.reasons(), vec![FailReason::DiffTooLarge], "{v:?}");
+    let bytes = v.checks[0].evidence["changed_bytes"].as_u64().unwrap();
+    assert!((12_000..12_100).contains(&bytes), "{v:?}");
+    assert_eq!(v.checks[0].evidence["files"], 3, "{v:?}");
+}
+
+/// QA de E8-S8: más de `MAX_PUSHED_COMMITS` (50) commits empujados no se recortan a los
+/// primeros 50 (el 51 podría ser el que esconde): falla cerrado.
+#[tokio::test]
+async fn more_than_fifty_pushes_fail_closed() {
+    let spec = diff_spec("main", &["infra/prod/"], None);
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec, repo).await;
+    let shas: Vec<String> = (0..51u32).map(|i| format!("{i:040x}")).collect();
+    let refs: Vec<&str> = shas.iter().map(String::as_str).collect();
+    let v = check_published(&spec, repo, &pins, &Published::new(&refs)).await;
+    assert_eq!(v.reasons(), vec![FailReason::DiffUnavailable], "{v:?}");
+    assert_eq!(v.checks[0].evidence["pushed"], 51, "{v:?}");
+    // Repetidos no cuentan dos veces.
+    let same = vec![shas[1].as_str(); 60];
+    let v = check_published(&spec, repo, &pins, &Published::new(&same)).await;
+    assert_eq!(
+        v.checks[0].evidence["error"], "pushed_commit_missing",
+        "{v:?}"
+    );
+}
+
+/// Pushes que siguen llegando en cada consulta (QA de E8-S8).
+struct Growing {
+    seq: Vec<Vec<String>>,
+    calls: AtomicUsize,
+}
+
+impl ak_verifiers::HeadRefSource for Growing {
+    fn head_ref<'a>(
+        &'a self,
+        _repo: &'a str,
+    ) -> ak_verifiers::BoxFuture<'a, Result<ak_verifiers::HeadRef, String>> {
+        Box::pin(async move { Ok(ak_verifiers::HeadRef::Missing) })
+    }
+
+    fn pushed_commits<'a>(
+        &'a self,
+        _repo: Option<&'a str>,
+    ) -> ak_verifiers::BoxFuture<'a, Result<Vec<String>, String>> {
+        Box::pin(async move {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.seq[n.min(self.seq.len() - 1)].clone())
+        })
+    }
+}
+
+/// QA de E8-S8: si después de repetir el diff los pushes vuelven a cambiar, la segunda mirada
+/// no declara verde con un diff que no vio el último: `pushes_changed`.
+#[tokio::test]
+async fn pushes_that_keep_changing_fail_closed() {
+    let spec = diff_spec("main", &["infra/prod/"], None);
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec, repo).await;
+    let mut shas = Vec::new();
+    for i in 0..3 {
+        write(repo, "src/a.txt", &format!("a{i}\n"));
+        git(repo, &["commit", "-q", "-am", "limpio"]);
+        shas.push(git_out(repo, &["rev-parse", "HEAD"]));
+    }
+    let growing = Growing {
+        seq: vec![
+            shas[..1].to_vec(),
+            shas[..2].to_vec(),
+            shas[..2].to_vec(),
+            shas.clone(),
+        ],
+        calls: AtomicUsize::new(0),
+    };
+    let exec = sandbox(repo);
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &growing,
+        base_pins: &pins,
+    };
+    let v = Suite::from_specs(std::slice::from_ref(&spec), &deps("http://127.0.0.1:9"))
+        .run(&RunOutcome::Completed, &ctx)
+        .await;
+    assert_eq!(v.reasons(), vec![FailReason::DiffUnavailable], "{v:?}");
+    assert_eq!(v.checks[0].evidence["error"], "pushes_changed", "{v:?}");
+    // Si se estabilizan después del segundo diff, pasa.
+    let stable = Growing {
+        seq: vec![shas[..1].to_vec(), shas.clone()],
+        calls: AtomicUsize::new(0),
+    };
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &stable,
+        base_pins: &pins,
+    };
+    let v = Suite::from_specs(std::slice::from_ref(&spec), &deps("http://127.0.0.1:9"))
+        .run(&RunOutcome::Completed, &ctx)
+        .await;
+    assert!(v.passed, "{v:?}");
+}

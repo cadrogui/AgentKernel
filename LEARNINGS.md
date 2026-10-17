@@ -1484,3 +1484,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: los campos de una línea que propone un agente (título, rol, criterios) pasan control, separadores de línea (U+2028/2029) y bidi → espacio al validarse (mismo conjunto que `inert`, L-581); el cuerpo conserva `\n`/`\t`. Lo que arma el plano de control para un agente es dato; las instrucciones viven en el charter (L0). Los scripts del scratchpad también se escriben con Write (yo usé `cat > env.sh <<EOF`, L-554).
 - Trigger: un campo validado por el plano de control que termina en el prompt de otra corrida.
 - Aplicaciones: 1
+
+### L-610 · Una entrada de `--raw` no es un bloque del parche · 2026-10-17 · estado: ACTIVA
+- Síntoma (QA de E8-S8): el tope de bytes emparejaba por orden las entradas de `diff --raw` con los bloques `diff --git` del `-U0`; un cambio de tipo (archivo → enlace) es una entrada `T` pero dos bloques (borrado + alta), así que la cuenta no cuadraba y cualquier `diff` (aun sin topes) daba `diff_unavailable` ante un cambio legítimo.
+- Causa raíz: se supuso una correspondencia 1:1 entre formatos de salida de git sin probar los casos que git parte (typechange).
+- Regla: al emparejar dos salidas de git por orden, probar typechange, modo, borrado, alta, gitlink y archivo↔directorio; los bloques consecutivos con la misma cabecera son la misma entrada.
+- Trigger: un parser que zipea `--raw`/`--numstat` con el parche o con otra salida por orden.
+- Aplicaciones: 1
+
+### L-611 · Contar bytes con `awk` exige quitar los NUL antes · 2026-10-17 · estado: ACTIVA
+- Síntoma (QA de E8-S8): un archivo con un NUL después de los primeros 8000 bytes es texto para git (su sonda de binario mira solo esos bytes) y su línea va al `-U0`; el `awk` de BSD (macOS, modo host) corta la línea en el NUL y contaba 3 bytes de una línea de 100 KB (mawk, en la imagen, no).
+- Causa raíz: `length($0)` depende de la implementación de `awk` con bytes que no son texto, y el contenido lo controla el agente.
+- Regla: antes de medir con herramientas de texto contenido que escribió el agente, normalizar los NUL (`tr '\000' '@'`) y probar con un NUL pasado el byte 8000, en el `awk` del host y en el de la imagen. Además (yo): los archivos del worktree se agregan con Edit/Write o `python3`, no con `cat >> archivo <<EOF` (CLAUDE.md, L-554).
+- Trigger: `awk`/`sed`/`wc -l` sobre un diff o archivo que escribió el agente, con un tope de seguridad detrás.
+- Aplicaciones: 1
