@@ -520,10 +520,12 @@ pub async fn stats(
             count(*) FILTER (WHERE unpriced) AS unpriced,
             COALESCE(sum(cost_micros), 0)::bigint AS cost
          FROM ledger_entries
-         WHERE tenant_id = $1 AND ($2::timestamptz IS NULL OR recorded_at >= $2)",
+         WHERE tenant_id = $1 AND ($2::timestamptz IS NULL OR recorded_at >= $2)
+           AND recorded_at < $3",
     )
     .bind(tenant.as_uuid())
     .bind(since)
+    .bind(until)
     .fetch_one(&mut *conn)
     .await?;
     let by_role = role_efficiency(&mut *conn, tenant, since, until).await?;
