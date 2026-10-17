@@ -1264,7 +1264,19 @@ impl Worker {
         let sandbox = recorder.await.ok().flatten();
         // El pedido (y con él el emisor) se soltó al terminar el driver: esto ya terminó o
         // termina con lo último que llegó, antes de cerrar la corrida.
-        let (checkpoints_stored, last_checkpoint) = checkpoint_recorder.await.unwrap_or((0, None));
+        // El arnés suelta el emisor al terminar; el tope es una red por si no lo hiciera.
+        let (checkpoints_stored, last_checkpoint) = match tokio::time::timeout(
+            CHECKPOINT_DRAIN,
+            checkpoint_recorder,
+        )
+        .await
+        {
+            Ok(joined) => joined.unwrap_or((0, None)),
+            Err(_) => {
+                tracing::error!(run_id = %lease.run_id, "los checkpoints no terminaron de guardarse a tiempo");
+                (0, None)
+            }
+        };
         let (mut result, ledger) = match joined {
             Ok(metered) => split(metered),
             Err(err) => {
@@ -2516,6 +2528,9 @@ impl Worker {
         Ok(deferred)
     }
 }
+
+/// Espera máxima a que se terminen de guardar los checkpoints de una corrida que ya terminó.
+const CHECKPOINT_DRAIN: Duration = Duration::from_secs(10);
 
 /// Pregunta de un `AK-STATUS: needs_context` sin motivo, con `allow_needs_human`.
 const NEEDS_CONTEXT_FALLBACK: &str = "el agente pidió más contexto sin decir cuál";

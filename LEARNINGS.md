@@ -1336,3 +1336,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: en una columna opcional, el CHECK es `col IS NULL OR COALESCE(<condición>, false)`. El `COALESCE` solo, para columnas `NOT NULL` o claves JSON obligatorias. Un test de guardas inserta también la fila con la columna vacía.
 - Trigger: `ADD COLUMN ... CHECK (COALESCE(` sobre una columna sin `NOT NULL`.
 - Aplicaciones: 1 (E7-S7)
+
+### L-541 · Un `Sender` clonado en un hilo que puede sobrevivir al dueño deja colgado a quien espera el cierre del canal · 2026-10-17 · estado: ACTIVA
+- Síntoma: en E7-S7 (revisión), el worker esperaba que el canal de checkpoints se cerrara para seguir, y el emisor vivía en el hilo lector de stdout del arnés, que puede no terminar nunca (un proceso fuera del grupo retiene el pipe; el arnés ya lo toleraba). El worker habría quedado colgado con el lease sostenido y las credenciales sin revocar.
+- Causa raíz: copié el patrón de `on_turn`, pero nadie espera el cierre de ese canal; el de checkpoints sí tiene un receptor que bloquea hasta el cierre.
+- Regla: si alguien espera el cierre de un canal, el emisor que va a un hilo de vida incierta se guarda en `Arc<Mutex<Option<Sender>>>` y el dueño hace `take()` al terminar; además, la espera del receptor lleva un tope (`tokio::time::timeout`).
+- Trigger: un `Sender` nuevo en `RunRequest` o en un hilo del arnés, con un receptor que hace `recv()` hasta `Err`.
+- Aplicaciones: 1 (E7-S7)

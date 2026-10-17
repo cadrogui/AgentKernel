@@ -69,7 +69,7 @@ async fn checkpoints_are_stored_published_and_ride_the_handoff(pool: PgPool) {
         "Listo.\\nAK-STATUS: done — título actualizado",
     );
     // El intervalo de 60 s se prueba en el driver; acá cada checkpoint llega separado.
-    s.config.checkpoint_interval = Duration::from_millis(1);
+    s.config.checkpoint_interval = Duration::ZERO;
     // Sin resume (ADR-0051): el wake siguiente arranca de cero y recibe el handoff en L2.
     s.config.resume_max_context_tokens = 0;
     let id = new_issue(&pool, "Título", Some("exit 1"), 2).await;
