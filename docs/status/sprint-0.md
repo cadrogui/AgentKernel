@@ -515,3 +515,4 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   
   Los conflictos de docs con E4-S4 se resolvieron conservando los dos lados, y `just test` sobre el árbol combinado dio rc=0. Hallazgos de diseño en H19 y ADR-0052.
 - **E6-S3+E7-S2:** QA aprobó con 3 fixes; el más grave es que el humano no veía el comando compuesto entero que aprobaba. El merge chocó en código con E4-S4 y E8-S5, se abortó y QA está reintegrando. Uso: semana 44 %, sesión 23 %.
+- **Mergeada E6-S3+E7-S2** (`14d8edb`): QA aprobó, reintegró con E4-S4 y E8-S5, y dejó 770 tests y 27 de sandbox en verde. Hallazgos de diseño en H21. Uso: semana 46 %, sesión 38 %.
