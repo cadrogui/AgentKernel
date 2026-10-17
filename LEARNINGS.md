@@ -1377,3 +1377,31 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: el proceso que avanza un estado persistido corre siempre y, si ya no hay configuración, cierra lo vivo con un motivo (`role_without_merge`); un parámetro del que depende una guarda de seguridad es obligatorio cuando la función está activa.
 - Trigger: `let Some(x) = &self.<opcional> else { return }` delante de filas con estado; `unwrap_or_default()` en una lista de identidades.
 - Aplicaciones: 1 (QA de E8-S5)
+
+### L-560 · Dos verificadores que leen la misma fuente asíncrona en momentos distintos verifican cosas distintas · 2026-10-17 · estado: ACTIVA
+- Síntoma: al diseñar D1 de E8-S8, el `diff` leía los pushes de la corrida una sola vez, pero el webhook del push puede llegar después; `github_checks` lo espera sondeando. Con el diff antes del CI en el rol, el diff no veía ningún push y el CI daba verde del commit publicado.
+- Causa raíz: cada verificador era una foto independiente; la composición (`Suite`) no tenía un punto donde comparar lo que vio cada uno con el estado final de la fuente.
+- Regla: si varios verificadores dependen de un dato que llega tarde, la suite hace una segunda mirada al final (`Verifier::recheck`): el que espera (CI) vuelve a confirmar su dato y el que no espera (diff) se repite si el dato creció; si vuelve a cambiar, falla cerrado.
+- Trigger: un verificador nuevo que consulta el event log o la forja, o un orden de ejecución del que depende el veredicto.
+- Aplicaciones: 1
+
+### L-561 · Contar bytes de un diff por el prefijo `+`/`-` confunde contenido con cabeceras · 2026-10-17 · estado: ACTIVA
+- Síntoma: el primer diseño de D2 contaba las líneas `^[+-]` de un `git diff -U0` excluyendo `^(\+\+\+|---) `; una línea borrada que empieza con `-- ` se ve como `--- ` y no contaba (falla abierta, la elige el agente).
+- Causa raíz: en el formato unificado el indicador de la línea y la cabecera de archivo comparten caracteres; el contenido lo controla el agente.
+- Regla: para parsear un patch de git con contenido de terceros, cambiar los indicadores (`--output-indicator-new/old` a caracteres con los que ninguna cabecera empieza) y emparejar por orden con `--raw -z` (si no cuadra, ilegible). Test con líneas que imitan `--- a/`, `+++ b/` y `diff --git`.
+- Trigger: un script que cuenta o filtra la salida de `git diff -p`/`-U0`.
+- Aplicaciones: 1
+
+### L-562 · Una regla obligatoria por clase de riesgo cambió el camino de tests ajenos con issues R3 · 2026-10-17 · estado: ACTIVA
+- Síntoma: al exigir `required_checks` para R2+, `an_r3_issue_is_never_merged_autonomously` (E8-S5) falló: el issue R3 ya no llegaba al merge (el CI fallaba antes como `unverifiable`) y quedaba `queued` en vez de `blocked`.
+- Causa raíz: los roles de prueba de `merge.rs` declaraban `github_checks` sin requeridos; la regla nueva depende de la clase del issue, no del rol, y no lo detecta la carga.
+- Regla: al agregar una exigencia que depende del riesgo, buscar los tests con `RiskClass::R2`/`R3` (y `risk` en `policy.decided`) que usan el verificador afectado y actualizarlos para que sigan probando lo suyo (acá: requeridos con la app del CI falso).
+- Trigger: una condición nueva sobre `risk_class` en verificación, merge o despacho.
+- Aplicaciones: 1
+
+### L-563 · `runs.ended_at` no se puede reescribir: un test de ventana se arma con la gracia, no con la fila · 2026-10-17 · estado: ACTIVA
+- Síntoma: el test de D3 hacía `UPDATE runs SET ended_at = now() - 10 min` como dueño y la guarda respondió `una corrida terminada no cambia su fin` (23514).
+- Causa raíz: `runs_guard` protege el fin de una corrida también contra el dueño (bien); el test quería mover el dato en vez de mover el parámetro.
+- Regla: para probar un tope de tiempo sobre filas con guardas, parametrizar el tope (gracia `0` frente a gracia larga) o usar `Clock::Manual` al crear la fila; nunca editar columnas protegidas en el test.
+- Trigger: un test que necesita una corrida "terminada hace X".
+- Aplicaciones: 1
