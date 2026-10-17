@@ -1482,3 +1482,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: una métrica por ventana se cuenta por la marca de tiempo del hecho que la decide (`issues.done_at`, `runs.progressed_at`). Esa marca la fija la base en la transición, con un trigger que pisa lo que mande el llamador. Nunca se filtra por el estado actual. El test del borde corre la corrida con reloj manual en un día y cierra con el reloj de la base al día siguiente; tiene que fallar sin el fix.
 - Trigger: `state = 'x' AND <fecha de otra tabla> en la ventana`; una cifra que se congela al emitirse (digest, snapshot) y depende de algo que cambia después (L-600).
 - Aplicaciones: 1 (QA de E5-S4)
+
+### L-575 · Cambiar solo un comentario `///` de un DTO deja viejo `docs/openapi.json` · 2026-10-17 · estado: ACTIVA
+- Síntoma: en el arreglo de QA de E5-S4, `just test` falló en `versioned_openapi_matches_the_generated_one` después de cambiar solo el texto de `delivered_issues` en `crates/api/src/dto.rs`.
+- Causa raíz: utoipa copia los comentarios de documentación al schema. Di por hecho que `just openapi` hacía falta solo con cambios de forma.
+- Regla: cualquier edición en `crates/api/src`, aunque sea un comentario, va seguida de `just openapi` antes de correr los tests.
+- Trigger: `sed` o una edición de texto sobre un `///` en `crates/api`.
+- Aplicaciones: 1 (QA de E5-S4)

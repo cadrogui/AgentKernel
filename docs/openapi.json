@@ -3818,7 +3818,7 @@
           "delivered_issues": {
             "type": "integer",
             "format": "int64",
-            "description": "Issues `done` cuya última corrida terminó en la ventana.",
+            "description": "Issues que pasaron a `done` en la ventana (`issues.done_at`, ADR-0056).",
             "minimum": 0
           },
           "ledger_entries": {
