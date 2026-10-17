@@ -532,3 +532,8 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   
   810 tests en verde. Hallazgos de diseño en H22. Uso: semana 52 %, sesión 72 %.
 - **E5-S4 devuelta por QA:** un issue que llega a `done` después de medianoche (por ejemplo, por un merge confirmado tarde) no cuenta en ningún digest, y el digest es idempotente, así que la cifra queda mal para siempre. El coder lo corrige con `issues.done_at`, y también los tiempos de `runs_without_progress`.
+- **Mergeada E8-S8** (`e8s8`): QA aprobó con 2 fixes en el tope de bytes:
+  - un typechange daba `diff_unavailable`;
+  - un NUL después del byte 8000 esquivaba el tope en el awk de BSD.
+  
+  832 tests y 28 de sandbox en verde. Riesgos en ADR-0042: la subida de clase por el PEP lee un log que el agente puede borrar; en R2 hay que declarar `diff` con `repo` y también `github_checks`; `AK_GITHUB_SELF_APP_IDS` tiene que estar en el server y en el worker. Uso: semana 53 %, sesión 81 %: no se lanza nada nuevo hasta el reinicio de las 3:30.
