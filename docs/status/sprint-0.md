@@ -531,3 +531,4 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - `brief` deja de llevar instrucciones (invariante 1).
   
   810 tests en verde. Hallazgos de diseño en H22. Uso: semana 52 %, sesión 72 %.
+- **E5-S4 devuelta por QA:** un issue que llega a `done` después de medianoche (por ejemplo, por un merge confirmado tarde) no cuenta en ningún digest, y el digest es idempotente, así que la cifra queda mal para siempre. El coder lo corrige con `issues.done_at`, y también los tiempos de `runs_without_progress`.
