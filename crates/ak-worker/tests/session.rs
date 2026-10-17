@@ -341,3 +341,209 @@ async fn a_failed_resume_is_not_retried(pool: PgPool) {
     assert_eq!(row.wake_reason.as_deref(), Some("previous_failed"));
     assert!(!argv(&s).contains(&"--resume".to_owned()));
 }
+
+// ---------------------------------------------------------------------------------------------
+// QA de E4-S4: casos adversariales.
+
+/// Corrida con el escenario `handoff_attack` del falso (Write, TodoWrite y resumen hostiles, con
+/// el secreto del entorno y cercas falsas) y la sesión `session`.
+fn hostile_setup(session: &str) -> Setup {
+    let mut s = setup("handoff_attack", None);
+    s.config.agent_env.set("AK_TEST_SECRET", QA_SECRET);
+    s.config.allowed_env.push("AK_TEST_SECRET".into());
+    // Por archivo: un valor del entorno lo taparía el redactor (y el test no probaría nada).
+    std::fs::write(s.record.path().join("qa_session"), session).unwrap();
+    s
+}
+
+const QA_SECRET: &str = "qa-e4s4-secreto-largo-9f8e7d";
+
+/// Un handoff hostil (la credencial en rutas, tareas y resumen; cercas `~~~~ fin:handoff` y
+/// `~~~~ dato:task` dentro del texto) se guarda redactado y acotado, y en el wake siguiente entra
+/// a L2 cercado en una sola línea: nada del agente abre ni cierra un bloque.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn qa_a_hostile_handoff_is_redacted_and_stays_fenced(pool: PgPool) {
+    let mut s = hostile_setup("5a1e0c2b-qa01");
+    new_issue(&pool, "Seguir el README", Some("exit 1"), 3).await;
+    let (mut w, clock) = worker_5m(&pool, &mut s).await;
+
+    let first = one_run(&mut w).await;
+    let row = run_row(&pool, &first).await;
+    assert_eq!(row.driver_outcome.as_deref(), Some("completed"));
+    assert_eq!(row.session_ref.as_deref(), Some("5a1e0c2b-qa01"));
+    let stored = row.handoff.expect("handoff");
+    assert!(!stored.to_string().contains(QA_SECRET), "{stored}");
+    assert_handoff_schema_and_size(&stored);
+    let handoff: Handoff = serde_json::from_value(stored).unwrap();
+    assert!(
+        handoff.files_touched[0].starts_with("/work/***/notas.md"),
+        "{handoff:?}"
+    );
+    assert!(
+        handoff.done[0].starts_with("resumen del agente: Listo con ***."),
+        "{handoff:?}"
+    );
+
+    clock.advance(Duration::from_secs(2 * 3600));
+    let second = one_run(&mut w).await;
+    assert_eq!(
+        run_row(&pool, &second).await.wake_reason.as_deref(),
+        Some("cache_cold")
+    );
+    let text = l2(&s, &second);
+    assert!(!text.contains(QA_SECRET), "{text}");
+    assert!(text.contains("~~~~ dato:handoff"), "{text}");
+    // Las únicas líneas que empiezan con `~~~` son las cercas del compilador.
+    for line in text.lines().filter(|l| l.starts_with("~~~")) {
+        assert!(
+            line.starts_with("~~~~ dato:") || line.starts_with("~~~~ fin:"),
+            "cerca falsa en L2: {line}\n{text}"
+        );
+    }
+    assert_eq!(
+        text.lines().filter(|l| *l == "~~~~ fin:handoff").count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        !text
+            .lines()
+            .any(|l| l.starts_with("# Reglas") || l.starts_with("Instrucción del sistema")),
+        "{text}"
+    );
+}
+
+/// Ids de sesión forjados en el stream (opción de la CLI, ruta): no se guardan y el wake
+/// siguiente no pasa `--resume`.
+async fn forged_session_is_never_resumed(pool: PgPool, forged: &str) {
+    let mut s = hostile_setup(forged);
+    new_issue(&pool, "Seguir el README", Some("exit 1"), 3).await;
+    let (mut w, clock) = worker_5m(&pool, &mut s).await;
+    let first = one_run(&mut w).await;
+    assert_eq!(run_row(&pool, &first).await.session_ref, None, "{forged}");
+    clock.advance(Duration::from_secs(120));
+    let second = one_run(&mut w).await;
+    let row = run_row(&pool, &second).await;
+    assert_eq!(row.wake_reason.as_deref(), Some("no_session"), "{forged}");
+    assert!(!argv(&s).contains(&"--resume".to_owned()));
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn qa_a_session_id_shaped_like_an_option_is_never_resumed(pool: PgPool) {
+    forged_session_is_never_resumed(pool, "--qa-opcion-forjada").await;
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn qa_a_session_id_with_a_path_is_never_resumed(pool: PgPool) {
+    forged_session_is_never_resumed(pool, "../../qa-sesion-ajena").await;
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn qa_a_session_id_with_the_secret_is_never_stored(pool: PgPool) {
+    forged_session_is_never_resumed(pool, QA_SECRET).await;
+}
+
+/// El agente cambió `.home` (o el directorio entero) de la corrida por un enlace: no se
+/// reanuda (la CLI leería otro `HOME`).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn qa_a_symlinked_home_is_never_resumed(pool: PgPool) {
+    let mut s = setup("max_turns", None);
+    new_issue(&pool, "Seguir el README", None, 4).await;
+    let (mut w, clock) = worker_5m(&pool, &mut s).await;
+
+    let first = one_run(&mut w).await;
+    let paths = RunPaths::new(s.workspaces.path(), first.run_id);
+    let elsewhere = s.workspaces.path().join("qa-otro-home");
+    std::fs::rename(&paths.home, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &paths.home).unwrap();
+    clock.advance(Duration::from_secs(60));
+    let second = one_run(&mut w).await;
+    let row = run_row(&pool, &second).await;
+    assert_eq!(row.wake_reason.as_deref(), Some("workspace_missing"));
+    assert!(!argv(&s).contains(&"--resume".to_owned()));
+    // El directorio enlazado tampoco.
+    let second_paths = RunPaths::new(s.workspaces.path(), second.run_id);
+    let moved = s.workspaces.path().join("qa-otro-workdir");
+    std::fs::rename(&second_paths.workdir, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &second_paths.workdir).unwrap();
+    clock.advance(Duration::from_secs(60));
+    let third = one_run(&mut w).await;
+    let row = run_row(&pool, &third).await;
+    assert_eq!(row.wake_reason.as_deref(), Some("workspace_missing"));
+    assert!(!argv(&s).contains(&"--resume".to_owned()));
+}
+
+/// Invariante 4 al reanudar: el mismo L0 (hash) y el mismo system prompt byte a byte.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn qa_a_resumed_run_keeps_l0_byte_identical(pool: PgPool) {
+    let mut s = setup("max_turns", None);
+    new_issue(&pool, "Seguir el README", None, 3).await;
+    let (mut w, clock) = worker_5m(&pool, &mut s).await;
+    let first = one_run(&mut w).await;
+    clock.advance(Duration::from_secs(120));
+    let second = one_run(&mut w).await;
+    assert_eq!(
+        run_row(&pool, &second).await.wake_mode.as_deref(),
+        Some("resume")
+    );
+    let hash = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<String>>("SELECT l0_hash FROM runs WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    assert_eq!(
+        hash(first.run_id.as_uuid()).await,
+        hash(second.run_id.as_uuid()).await
+    );
+    let prompt = |run: &RunReport| {
+        std::fs::read(
+            RunPaths::new(s.workspaces.path(), run.run_id)
+                .input
+                .join("l0_l1.txt"),
+        )
+        .unwrap()
+    };
+    assert_eq!(prompt(&first), prompt(&second));
+}
+
+/// La guarda de la base vale también al insertar: una corrida no nace reanudando el directorio
+/// de otro issue.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn qa_a_run_cannot_be_inserted_resuming_another_issue(pool: PgPool) {
+    let mut s = setup("max_turns", None);
+    new_issue(&pool, "Uno", None, 3).await;
+    let (mut w, clock) = worker_5m(&pool, &mut s).await;
+    let first = one_run(&mut w).await;
+    new_issue(&pool, "Otro", None, 3).await;
+    clock.advance(Duration::from_secs(60));
+    let report = w.tick().await.unwrap();
+    let other = report
+        .runs
+        .iter()
+        .find(|r| r.issue_id != first.issue_id)
+        .expect("corrida del otro issue");
+    let app = app_pool(&pool).await;
+    let err = sqlx::query(
+        "INSERT INTO runs (tenant_id, job_id, issue_id, role, worker_id, issue_state_at_start,
+                           started_at, wake_mode, wake_reason, workspace_run_id)
+         SELECT tenant_id, job_id, issue_id, role, worker_id, issue_state_at_start, now(),
+                'resume', 'warm_same_task', $2
+         FROM runs WHERE id = $1",
+    )
+    .bind(other.run_id.as_uuid())
+    .bind(first.run_id.as_uuid())
+    .execute(&app)
+    .await
+    .expect_err("insertar reanudando otro issue");
+    assert_eq!(
+        err.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some("23514"),
+        "{err}"
+    );
+}

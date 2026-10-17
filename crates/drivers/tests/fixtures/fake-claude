@@ -10,7 +10,8 @@
 #                         quota_warning_no_util | quota_weekly | quota_allowed |
 #                         usage_limit_no_reset | cred_echo |
 #                         tamper | huge_output | oom | egress | rtk_bash | inject |
-#                         read_guard | pep (estos, solo dentro del sandbox Docker)
+#                         read_guard | pep (estos, solo dentro del sandbox Docker) |
+#                         handoff_attack (QA E4-S4, sesión en $FAKE_CLAUDE_RECORD/qa_session)
 #                         `--resume <id>` (E4-S4): ver "Sesiones" más abajo.
 #   FAKE_CLAUDE_AUTH      subscription | oauth_token | api_key | none   (para `auth status`)
 #   FAKE_CLAUDE_RECORD    directorio donde dejar argv, claves del entorno, stdin, cwd, HOME y
@@ -419,6 +420,14 @@ case "$scenario" in
         cat "$here/stream/hang.jsonl"
         printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1791306000,"rateLimitType":"five_hour"},"session_id":"s"}\n'
         sleep 60
+        ;;
+    handoff_attack)
+        # QA de E4-S4: Write, TodoWrite y resumen hostiles (con AK_TEST_SECRET y cercas falsas)
+        # y el id de sesión de "$record/qa_session" (puede venir forjado; no va en el entorno
+        # porque el redactor lo taparía).
+        sid="$(cat "$record/qa_session" 2>/dev/null || echo qa-sesion)"
+        sed -e "s|__CRED__|$secret|g" -e "s|__SESSION__|$sid|g" "$here/stream/handoff_attack.jsonl"
+        exit 0
         ;;
     *)
         if [ "$scenario" = max_turns ]; then persist_session "$here/stream/max_turns.jsonl"; fi

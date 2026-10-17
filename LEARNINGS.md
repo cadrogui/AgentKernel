@@ -1273,3 +1273,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un script de edición con `index(`/`find(` para encontrar el fin de un bloque.
 - Aplicaciones: 1
 
+
+### L-530 · La guarda de `workspace_run_id` solo corría en UPDATE y la app puede insertar en `runs` · 2026-10-17 · estado: ACTIVA
+- Síntoma: QA de E4-S4 insertó como `agentkernel_app` una corrida que nacía con `wake_mode = 'resume'` y el `workspace_run_id` de una corrida de otro issue; la base la aceptó (el trigger `runs_session_write_once` era `BEFORE UPDATE OF ...`).
+- Causa raíz: la guarda se pensó para el camino del worker (INSERT sin esas columnas y UPDATE después) y no para el privilegio real de la app, que tiene INSERT sobre toda la fila.
+- Regla: un trigger que valida una relación o una escritura única sobre una columna que la app puede escribir en INSERT también corre en INSERT (`BEFORE INSERT ... WHEN (NEW.col IS NOT NULL)`), y el test de la guarda prueba los dos caminos.
+- Trigger: una migración con `BEFORE UPDATE OF <col>` de validación sobre una tabla con `GRANT INSERT` a la app.
+- Aplicaciones: 1
+
+### L-531 · Un dato de prueba pasado al `claude` falso por `agent_env` vuelve como `***` · 2026-10-17 · estado: ACTIVA
+- Síntoma: los tests de ids de sesión forjados pasaban por la razón equivocada: el id viajaba en `FAKE_SESSION_ID` del entorno del agente, el redactor lo tapaba (todo valor ≥ 8 bytes) y la sesión nunca se guardaba, fuera válida o no.
+- Causa raíz: el redactor de la corrida conoce todo `agent_env`; cualquier texto del stream que coincida con un valor del entorno se reemplaza (L-181).
+- Regla: un valor que el falso tiene que devolver tal cual va por un archivo del directorio de registro (`$FAKE_CLAUDE_RECORD/...`), y todo test negativo lleva un control positivo con el mismo mecanismo (el id válido sí se guarda).
+- Trigger: un test que pone en `agent_env` un dato que espera ver en `runs`, la traza o el handoff.
+- Aplicaciones: 1
