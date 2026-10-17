@@ -480,6 +480,14 @@ impl Worker {
             (_, true) => None,
             (None, false) => unreachable!("con [merge] el broker siempre se arma"),
             (Some(broker), false) => {
+                // Sin la identidad del agente en la forja, su propia aprobación contaría como
+                // revisión humana (falla cerrado, como sin `merge.toml`).
+                if config.github_self_logins.is_empty() {
+                    return Err(WorkerError::Github(
+                        "[merge] exige AK_GITHUB_SELF_LOGINS (la identidad del agente en la forja)"
+                            .to_owned(),
+                    ));
+                }
                 let rules = ak_verifiers::merge::MergeRules::load_dir(&config.policies_dir)
                     .map_err(|message| WorkerError::Workspace {
                         path: config.policies_dir.display().to_string(),
@@ -737,9 +745,10 @@ impl Worker {
     /// Pedidos de merge vencidos (E8-S5, ADR-0052): confirmación, esperas y decisiones. Un
     /// error en un pedido se registra y no frena a los demás ni la vuelta.
     async fn process_merges(&self) -> usize {
-        let Some(merger) = &self.merger else {
-            return 0;
-        };
+        let timing = self
+            .merger
+            .as_ref()
+            .map_or_else(ak_scheduler::merges::MergeTiming::default, |m| m.timing);
         let ids = match self.scheduler.due_merges(i64::from(BUS_BATCH)).await {
             Ok(ids) => ids,
             Err(err) => {
@@ -749,15 +758,24 @@ impl Worker {
         };
         let mut settled = 0;
         for id in ids {
-            let step = self.scheduler.merge_step(id, merger.timing).await;
+            let step = self.scheduler.merge_step(id, timing).await;
             let result = match step {
                 Ok(MergeStep::Idle) => continue,
                 Ok(MergeStep::Settled(issue_id, state)) => Ok((issue_id, state)),
                 Ok(MergeStep::Evaluate(mr)) => {
-                    let resolution = merger.evaluate(&self.pool, &mr).await;
+                    let resolution = match &self.merger {
+                        Some(merger) => merger.evaluate(&self.pool, &mr).await,
+                        // Ningún rol mergea (se quitó `[merge]`): el pedido no queda vivo para
+                        // siempre; el issue espera a un humano.
+                        None => ak_scheduler::merges::MergeResolution::Block {
+                            pr: mr.pr_number,
+                            reason: "role_without_merge".to_owned(),
+                            decision: serde_json::json!({}),
+                        },
+                    };
                     tracing::info!(merge_request = %id, issue_id = %mr.issue_id, ?resolution, "decisión de merge");
                     self.scheduler
-                        .merge_resolve(id, resolution, merger.timing)
+                        .merge_resolve(id, resolution, timing)
                         .await
                         .map(|state| (mr.issue_id, state))
                 }

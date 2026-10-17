@@ -267,7 +267,12 @@ pub struct PrClosure {
     pub event_id: EventId,
     pub merged: bool,
     pub head_sha: Option<String>,
+    /// Lo cerró o mergeó la identidad del agente (`subject.self_actor`, lo pone ingress).
+    pub self_actor: bool,
 }
+
+/// (id, kind, merged, head_sha, self_actor) del último cierre o reapertura.
+type ClosureRow = (Uuid, String, Option<bool>, Option<String>, Option<bool>);
 
 /// Último cierre del PR del pedido (`None` si nunca se cerró o se reabrió después).
 pub async fn pr_closure(
@@ -277,8 +282,9 @@ pub async fn pr_closure(
     let Some(pr) = mr.pr_number else {
         return Ok(None);
     };
-    let row: Option<(Uuid, String, Option<bool>, Option<String>)> = sqlx::query_as(
-        "SELECT e.id, e.kind, (e.payload -> 'merged') = 'true'::jsonb, e.payload ->> 'head_sha'
+    let row: Option<ClosureRow> = sqlx::query_as(
+        "SELECT e.id, e.kind, (e.payload -> 'merged') = 'true'::jsonb, e.payload ->> 'head_sha',
+                (e.subject -> 'self_actor') = 'true'::jsonb
          FROM events e
          WHERE e.tenant_id = $1 AND e.source = 'github'
            AND e.kind IN ('pr.closed', 'pr.reopened')
@@ -291,13 +297,25 @@ pub async fn pr_closure(
     .fetch_optional(conn)
     .await?;
     Ok(match row {
-        Some((id, kind, merged, head_sha)) if kind == "pr.closed" => Some(PrClosure {
+        Some((id, kind, merged, head_sha, self_actor)) if kind == "pr.closed" => Some(PrClosure {
             event_id: EventId::from_uuid(id),
             merged: merged.unwrap_or(false),
             head_sha,
+            self_actor: self_actor.unwrap_or(false),
         }),
         _ => None,
     })
+}
+
+/// ¿La plataforma intentó este merge? Solo emite una credencial del pedido justo antes del
+/// `PUT` de merge; sin ninguna, un merge de la identidad del agente lo hizo el agente.
+pub async fn platform_attempted(conn: &mut PgConnection, id: Uuid) -> Result<bool, StoreError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM credentials_issued c WHERE c.merge_request_id = $1)",
+    )
+    .bind(id)
+    .fetch_one(conn)
+    .await?)
 }
 
 /// `seq` del último evento de GitHub del PR del pedido (reseñas, comentarios, pushes al PR).

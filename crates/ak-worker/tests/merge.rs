@@ -33,6 +33,8 @@ struct ForgeState {
     merged: bool,
     head: String,
     files: Vec<String>,
+    /// Renombrados (ruta nueva, ruta anterior).
+    renames: Vec<(String, String)>,
     reviews: Vec<Value>,
     /// Status del PUT de merge (200 por defecto).
     merge_status: u16,
@@ -76,7 +78,13 @@ async fn fake_forge(forge: Forge) -> String {
     async fn files(State(f): State<Forge>) -> axum::Json<Value> {
         let f = f.lock().unwrap();
         axum::Json(Value::Array(
-            f.files.iter().map(|n| json!({"filename": n})).collect(),
+            f.files
+                .iter()
+                .map(|n| json!({"filename": n, "status": "modified"}))
+                .chain(f.renames.iter().map(|(new, old)| {
+                    json!({"filename": new, "previous_filename": old, "status": "renamed"})
+                }))
+                .collect(),
         ))
     }
     async fn reviews(State(f): State<Forge>) -> axum::Json<Value> {
@@ -748,4 +756,151 @@ async fn merge_credentials_and_requests_are_guarded_by_the_database(pool: PgPool
             .await
             .unwrap_err();
     assert_eq!(store_sqlstate(&err).as_deref(), Some("42501"), "{err}");
+}
+
+// --- QA de E8-S5 ---------------------------------------------------------------------------
+
+/// Renombrar un archivo fuera de una ruta marcada (`policies/x.cedar` → `src/x.cedar`) la
+/// toca igual: la forja da la ruta anterior en `previous_filename`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_rename_out_of_a_marked_path_needs_human_review(pool: PgPool) {
+    let c = ctx(&pool, &["src/lib.rs"]).await;
+    c.forge.lock().unwrap().renames = vec![("src/x.cedar".into(), "policies/x.cedar".into())];
+    let id = issue_from_pr(&pool, RiskClass::R1).await;
+    let mut w = worker(&pool, c.config.clone()).await;
+    w.tick().await.unwrap();
+    w.tick().await.unwrap();
+
+    let mr = merge_request(&pool, id).await;
+    assert_eq!(mr.state, MergeState::AwaitingReview);
+    assert_eq!(
+        mr.decision.as_ref().unwrap()["review_patterns"],
+        json!(["policies/**"])
+    );
+    assert!(c.forge.lock().unwrap().merges.is_empty());
+}
+
+/// GitHub también lee `docs/CODEOWNERS`: cambiar los dueños del repo pide revisión humana.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn codeowners_outside_the_root_needs_human_review(pool: PgPool) {
+    let c = ctx(&pool, &["docs/CODEOWNERS"]).await;
+    let id = issue_from_pr(&pool, RiskClass::R1).await;
+    let mut w = worker(&pool, c.config.clone()).await;
+    w.tick().await.unwrap();
+    w.tick().await.unwrap();
+
+    assert_eq!(
+        merge_request(&pool, id).await.state,
+        MergeState::AwaitingReview
+    );
+    assert!(c.forge.lock().unwrap().merges.is_empty());
+}
+
+fn merged_webhook(self_actor: bool) -> CanonicalEvent {
+    github_event(
+        "pr.closed",
+        pr_subject(),
+        json!({"action": "closed", "number": PR, "merged": true, "head_sha": SHA}),
+        self_actor,
+    )
+}
+
+/// El agente mergea por su cuenta (desde otra corrida, con su credencial) un PR que espera
+/// revisión humana: la plataforma nunca pidió ese merge, así que no confirma ni cierra el
+/// issue (Rust y la guarda de la base).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_merge_by_the_agent_that_the_platform_never_attempted_does_not_close_the_issue(
+    pool: PgPool,
+) {
+    let c = ctx(&pool, &["src/lib.rs", "infra/prod/main.tf"]).await;
+    let id = issue_from_pr(&pool, RiskClass::R1).await;
+    let mut w = worker(&pool, c.config.clone()).await;
+    w.tick().await.unwrap();
+    w.tick().await.unwrap();
+    let mr = merge_request(&pool, id).await;
+    assert_eq!(mr.state, MergeState::AwaitingReview);
+
+    let event = webhook(&pool, merged_webhook(true)).await;
+    let app = app_pool(&pool).await;
+    let mut conn = app.acquire().await.unwrap();
+    let err = merges::confirm(&mut conn, mr.id, event).await.unwrap_err();
+    assert_eq!(store_sqlstate(&err).as_deref(), Some("42501"), "{err}");
+    drop(conn);
+
+    w.tick().await.unwrap();
+    let mr = merge_request(&pool, id).await;
+    assert_eq!(
+        (mr.state, mr.reason.as_deref()),
+        (MergeState::Blocked, Some("merged_outside_platform"))
+    );
+    let closed = issue(&pool, id).await;
+    assert_eq!(closed.state, IssueState::Blocked);
+    assert_eq!(closed.block_reason, Some(BlockReason::MergeBlocked));
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM events WHERE kind = 'issue.done'"
+        )
+        .await,
+        0
+    );
+}
+
+/// Una persona mergea a mano el PR que esperaba revisión: eso es la revisión humana y cierra.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_human_merge_while_waiting_for_review_closes_the_issue(pool: PgPool) {
+    let c = ctx(&pool, &["infra/prod/main.tf"]).await;
+    let id = issue_from_pr(&pool, RiskClass::R1).await;
+    let mut w = worker(&pool, c.config.clone()).await;
+    w.tick().await.unwrap();
+    w.tick().await.unwrap();
+    assert_eq!(
+        merge_request(&pool, id).await.state,
+        MergeState::AwaitingReview
+    );
+
+    webhook(&pool, merged_webhook(false)).await;
+    w.tick().await.unwrap();
+    assert_eq!(merge_request(&pool, id).await.state, MergeState::Merged);
+    assert_eq!(issue(&pool, id).await.state, IssueState::Done);
+    assert!(c.forge.lock().unwrap().merges.is_empty());
+}
+
+/// Sin `AK_GITHUB_SELF_LOGINS`, la aprobación del propio agente contaría como humana.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_merge_role_without_self_logins_does_not_start(pool: PgPool) {
+    let mut c = ctx(&pool, &["src/lib.rs"]).await;
+    c.config.github_self_logins.clear();
+    let err = ak_worker::Worker::new(
+        c.config.clone(),
+        app_pool(&pool).await,
+        ak_scheduler::Metrics::new().unwrap(),
+    )
+    .await
+    .err()
+    .expect("sin AK_GITHUB_SELF_LOGINS no arranca");
+    assert!(err.to_string().contains("AK_GITHUB_SELF_LOGINS"), "{err}");
+}
+
+/// Se quita `[merge]` del rol con un issue en `merging`: no queda trabado para siempre.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_merging_issue_is_blocked_when_no_role_merges_any_more(pool: PgPool) {
+    let c = ctx(&pool, &["src/lib.rs"]).await;
+    let id = issue_from_pr(&pool, RiskClass::R1).await;
+    let mut w = worker(&pool, c.config.clone()).await;
+    w.tick().await.unwrap();
+    assert_eq!(issue(&pool, id).await.state, IssueState::Merging);
+    drop(w);
+
+    write_role(&c._s.roles, &merge_role(""));
+    let mut w = worker(&pool, c.config.clone()).await;
+    w.tick().await.unwrap();
+
+    let mr = merge_request(&pool, id).await;
+    assert_eq!(
+        (mr.state, mr.reason.as_deref()),
+        (MergeState::Blocked, Some("role_without_merge"))
+    );
+    assert_eq!(issue(&pool, id).await.state, IssueState::Blocked);
+    assert!(c.forge.lock().unwrap().merges.is_empty());
 }

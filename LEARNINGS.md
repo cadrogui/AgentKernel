@@ -1265,3 +1265,24 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: todo test con tope de tiempo toma el mínimo de varias corridas (5). Y un `just test` que falla en un binario no prueba nada de los que siguen: tras arreglarlo, repetir la suite completa.
 - Trigger: `assert!(...elapsed() < ...)` en un test; validar con otros agentes corriendo.
 - Aplicaciones: 1
+
+### L-520 · Una lista de archivos de la forja sin la ruta anterior deja esquivar las rutas marcadas · 2026-10-16 · estado: ACTIVA
+- Síntoma: en QA de E8-S5, un PR que renombraba `policies/x.cedar` a `src/x.cedar` (sacar una política de su lugar) no tocaba `policies/**` y se mergeaba solo: `GithubForge::files` leía solo `filename`.
+- Causa raíz: se pensó la lista de archivos como "rutas nuevas"; para GitHub un renombrado (o copiado) trae la ruta vieja en `previous_filename`, y mover algo fuera de una ruta marcada la modifica igual.
+- Regla: toda guarda por rutas sobre un diff (merge, `forbidden_paths`, revisión humana) cuenta la ruta anterior y la nueva; el test incluye un renombrado hacia afuera de la ruta marcada.
+- Trigger: código que compara archivos de un PR o de un diff contra globs.
+- Aplicaciones: 1 (QA de E8-S5)
+
+### L-521 · "Mergeado por la forja" no dice quién mergeó: el agente puede cerrar su propio issue · 2026-10-16 · estado: ACTIVA
+- Síntoma: en QA de E8-S5, con el pedido en `awaiting_review`, un `pr.closed` merged del mismo PR y commit pero con `self_actor = true` (el agente mergeó desde otra corrida con su credencial) confirmaba el pedido y dejaba el issue `done`, saltando la revisión humana.
+- Causa raíz: la confirmación (Rust y `merge_confirmation_matches`) miraba repo, PR, commit y `merged`, pero no al autor ni si la plataforma había pedido el merge; las transiciones `pending>merged` y `awaiting_review>merged` existen para el merge a mano de una persona.
+- Regla: una confirmación de un efecto externo que también puede producir el agente exige que la plataforma lo haya intentado (aquí: credencial de merge emitida para el pedido) o que el autor no sea el agente (`self_actor = false`); en las dos caras (L-067).
+- Trigger: un estado que se cierra con un webhook de la forja cuando el agente tiene credenciales para producir ese mismo webhook.
+- Aplicaciones: 1 (QA de E8-S5)
+
+### L-522 · Un ciclo que solo corre si hay configuración deja filas vivas para siempre cuando la configuración se va · 2026-10-16 · estado: ACTIVA
+- Síntoma: en QA de E8-S5, al quitar `[merge]` del único rol que mergeaba, `process_merges` salía en seguida (sin `Merger`) y los issues en `merging` no avanzaban nunca; además, sin `AK_GITHUB_SELF_LOGINS` el worker arrancaba y la aprobación del propio agente contaba como humana.
+- Causa raíz: el estado vive en la base, pero el que lo hace avanzar se armaba solo si la configuración actual lo pedía; y un valor de seguridad tenía default vacío en vez de fallar cerrado.
+- Regla: el proceso que avanza un estado persistido corre siempre y, si ya no hay configuración, cierra lo vivo con un motivo (`role_without_merge`); un parámetro del que depende una guarda de seguridad es obligatorio cuando la función está activa.
+- Trigger: `let Some(x) = &self.<opcional> else { return }` delante de filas con estado; `unwrap_or_default()` en una lista de identidades.
+- Aplicaciones: 1 (QA de E8-S5)

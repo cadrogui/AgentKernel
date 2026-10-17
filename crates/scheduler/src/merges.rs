@@ -177,7 +177,22 @@ impl Scheduler {
             return Ok(MergeStep::Idle);
         }
         if let Some(closure) = merges::pr_closure(&mut tx, &mr).await? {
-            if closure.merged && closure.head_sha.as_deref() == Some(mr.head_sha.as_str()) {
+            let verified_head = closure.head_sha.as_deref() == Some(mr.head_sha.as_str());
+            if closure.merged
+                && verified_head
+                && closure.self_actor
+                && !merges::platform_attempted(&mut tx, id).await?
+            {
+                // La identidad del agente mergeó un PR que la plataforma nunca intentó mergear
+                // (p. ej. desde otra corrida con su credencial, saltando la revisión humana): no
+                // es un cierre confirmado; lo decide un humano.
+                let state = self
+                    .block_in(&mut tx, &mr, "merged_outside_platform", None, None)
+                    .await?;
+                tx.commit().await?;
+                return Ok(MergeStep::Settled(mr.issue_id, state));
+            }
+            if closure.merged && verified_head {
                 let mr = merges::confirm(&mut tx, id, closure.event_id).await?;
                 merges::emit(
                     &mut tx,

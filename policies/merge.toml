@@ -24,7 +24,8 @@ human_review = [
     "infra/prod/**",
     "**/*.pem",
     "**/.env*",
-    "CODEOWNERS",
+    # GitHub lee CODEOWNERS de la raíz, de `.github/` y de `docs/` (QA de E8-S5).
+    "**/CODEOWNERS",
 ]
 
 [[repo]]

@@ -56,6 +56,10 @@ pub struct GithubForge {
 #[derive(Deserialize)]
 struct FileEntry {
     filename: String,
+    /// Ruta anterior de un archivo renombrado o copiado: mover un archivo fuera de una ruta
+    /// marcada también la toca (si no, renombrar `policies/x.cedar` esquivaría la revisión).
+    #[serde(default)]
+    previous_filename: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -175,7 +179,8 @@ impl GithubForge {
             .await
     }
 
-    /// Archivos del PR. `None` si hay más de los que se listan (falla hacia más estricto).
+    /// Archivos del PR, con la ruta anterior de los renombrados. `None` si hay más de los que
+    /// se listan (falla hacia más estricto).
     pub async fn files(
         &self,
         repo: &str,
@@ -191,7 +196,10 @@ impl GithubForge {
                 )
                 .await?;
             let n = batch.len();
-            files.extend(batch.into_iter().map(|f| f.filename));
+            for f in batch {
+                files.extend(f.previous_filename);
+                files.push(f.filename);
+            }
             if n < 100 {
                 return Ok(Some(files));
             }
