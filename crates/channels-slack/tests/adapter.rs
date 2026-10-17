@@ -1445,3 +1445,75 @@ async fn agent_state_changes_reach_slack_and_checkpoints_edit_them(pool: PgPool)
     );
     adapter.abort();
 }
+
+/// E7-S7, criterio 1 del lado del canal: una corrida con hilo deja su mensaje de estado en el
+/// hilo y cada checkpoint lo edita; al final queda el último. Los reparos declarados
+/// (`run.concerns`) salen en tiempo real.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn checkpoints_edit_the_status_message_until_the_last_one(pool: PgPool) {
+    let fake = Fake::start().await;
+    let api = Api::start(&pool).await;
+    let issue = api.new_issue("con checkpoints").await;
+    let (status, body) = api
+        .request(
+            reqwest::Method::PUT,
+            &format!("/v1/issues/{issue}/threads/slack"),
+            Some(json!({ "conversation": "C0HILO", "thread": "1699999999.000001" })),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let before = api.max_seq().await;
+    let adapter = spawn(api.config(&fake, Start::After(before), approvers()));
+    let run = Uuid::now_v7();
+
+    emit_reserved(
+        &pool,
+        api.tenant,
+        "agent.state_changed",
+        json!({ "issue_id": issue, "run_id": run, "role": "dev", "from": "queued", "to": "working" }),
+    )
+    .await;
+    wait_until("el estado en el hilo", Duration::from_secs(5), || {
+        !fake.posts().is_empty()
+    })
+    .await;
+    assert_eq!(fake.posts()[0]["thread_ts"], "1699999999.000001");
+    for (seq, text) in [
+        (1, "leí el repo"),
+        (2, "cambié README.md"),
+        (3, "tests verdes"),
+    ] {
+        api.append(
+            "run.checkpoint",
+            json!({ "issue_id": issue, "run_id": run, "role": "dev", "seq": seq, "text": text }),
+        )
+        .await;
+    }
+    wait_until("las tres ediciones", Duration::from_secs(5), || {
+        fake.updates.lock().unwrap().len() == 3
+    })
+    .await;
+    let last = content(&fake.updates.lock().unwrap()[2].clone());
+    assert!(last.contains("• checkpoint: tests verdes"), "{last}");
+    assert_eq!(last.matches("• checkpoint: ").count(), 1, "{last}");
+    assert_eq!(
+        fake.posts().len(),
+        1,
+        "los checkpoints no mandan mensajes nuevos"
+    );
+
+    api.append(
+        "run.concerns",
+        json!({ "issue_id": issue, "run_id": run, "role": "dev",
+                "declared": "done_with_concerns", "reason": "sin tests de carga" }),
+    )
+    .await;
+    wait_until("el aviso de reparos", Duration::from_secs(5), || {
+        fake.posts().len() == 2
+    })
+    .await;
+    let notice = fake.posts()[1].clone();
+    assert_eq!(notice["reply_broadcast"], true, "tiempo real: hilo y canal");
+    assert!(content(&notice).contains("sin tests de carga"), "{notice}");
+    adapter.abort();
+}

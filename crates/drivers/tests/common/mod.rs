@@ -119,6 +119,8 @@ pub fn scenario(name: &str) -> Scenario {
         mounts: Vec::new(),
         on_spawn: None,
         on_turn: None,
+        on_checkpoint: None,
+        checkpoint_interval: ak_drivers::CHECKPOINT_MIN_INTERVAL,
         credentials: ak_drivers::SandboxEnv::new(),
     };
     Scenario {

@@ -8,6 +8,7 @@ use std::time::Duration;
 use ak_domain::{RunId, RunState};
 
 use crate::capabilities::Capabilities;
+use crate::declared::{Checkpoint, Declared};
 use crate::env::SandboxEnv;
 use crate::factory::ProfileSpec;
 use crate::handoff::{Handoff, RetryPlan};
@@ -106,6 +107,12 @@ pub struct RunRequest {
     /// Aviso de cada turno del loop principal apenas cierra, con su uso redactado. Lo usa la
     /// guarda de presupuesto para cortar antes del turno siguiente (ADR-0030).
     pub on_turn: Option<Sender<TurnUsage>>,
+    /// Aviso de cada `AK-CHECKPOINT` aceptado apenas llega, ya redactado y acotado (E7-S7): el
+    /// worker lo guarda y lo publica mientras la corrida sigue.
+    pub on_checkpoint: Option<Sender<Checkpoint>>,
+    /// Separación mínima entre checkpoints aceptados: [`crate::CHECKPOINT_MIN_INTERVAL`] salvo en
+    /// tests. El tope por corrida y el de caracteres no se configuran.
+    pub checkpoint_interval: Duration,
 }
 
 impl RunRequest {
@@ -299,6 +306,9 @@ pub struct RunResult {
     /// Pregunta de `AK-NEEDS-HUMAN: <pregunta>` en el texto final del agente (ADR-0034 §4):
     /// dato de terceros, redactado y acotado. Si el rol no lo permite, se ignora y se cuenta.
     pub needs_human: Option<String>,
+    /// Checkpoints y estado final que declaró el agente (E7-S7, ADR-0053): dato de terceros,
+    /// redactado y acotado. El estado solo sale del texto final de una corrida sin error.
+    pub declared: Declared,
 }
 
 impl RunResult {

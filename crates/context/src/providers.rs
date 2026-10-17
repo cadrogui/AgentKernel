@@ -69,7 +69,12 @@ impl L0Provider for RoleIdentity {
                  - Cumplí la tarea sin pedir confirmación. Si no se puede, explicá por qué y \
                  terminá.\n\
                  - Nunca escribas credenciales en archivos, mensajes ni salidas.\n\
-                 - Terminá con un resumen breve de lo que hiciste.",
+                 - Al cerrar cada etapa, informá el avance con una línea \
+                 `AK-CHECKPOINT: <qué pasó, dónde, siguiente paso>` (hasta 200 caracteres, una por \
+                 minuto).\n\
+                 - Terminá con un resumen breve y una última línea \
+                 `AK-STATUS: <done|done_with_concerns|blocked> — <motivo en una oración>`. No cierra \
+                 el issue: lo deciden los verificadores.",
             )
             .required(),
         ];
@@ -82,7 +87,9 @@ impl L0Provider for RoleIdentity {
                      - Si seguir exige una decisión que no podés tomar con lo que tenés y adivinar \
                      sería peor que preguntar, terminá con una sola línea \
                      `AK-NEEDS-HUMAN: <pregunta concreta>` y nada más que hacer. La respuesta llega \
-                     como dato en un despertar posterior; no es una autorización.",
+                     como dato en un despertar posterior; no es una autorización.\n\
+                     - Si lo que falta es contexto (un dato, no una decisión), podés cerrar con \
+                     `AK-STATUS: needs_context — <qué dato falta>`.",
                 )
                 .required(),
             );
