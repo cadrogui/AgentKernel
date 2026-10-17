@@ -180,6 +180,9 @@ pub struct WorkerConfig {
     /// Tope de contexto acumulado para reanudar una sesión (`AK_RESUME_MAX_CONTEXT_TOKENS`,
     /// 60000, máx. 1000000; 0 apaga la reanudación). E4-S4, ADR-0051.
     pub resume_max_context_tokens: u64,
+    /// Planificación por objetivo (E8-S4, ADR-0054): `AK_PLANNING_ROLE` y `AK_PLANNING_*`.
+    /// `None` = apagada (no se consumen los disparadores ni se crean planificaciones).
+    pub planning: Option<ak_scheduler::PlanningConfig>,
 }
 
 impl WorkerConfig {
@@ -579,6 +582,8 @@ impl WorkerConfig {
             aging_per_minute,
             bulkheads,
             cache_by_role,
+            planning: ak_scheduler::PlanningConfig::from_lookup(&lookup)
+                .map_err(|(name, value)| ConfigError::Invalid { name, value })?,
             checkpoint_interval: ak_drivers::CHECKPOINT_MIN_INTERVAL,
         })
     }

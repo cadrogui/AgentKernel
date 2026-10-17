@@ -364,14 +364,17 @@ pub async fn verifier_metric(
     metric: VerifierMetric,
 ) -> Result<f64, StoreError> {
     let sql = match metric {
+        // Los issues de planificación (E8-S4) no son trabajo del objetivo: no cuentan.
         VerifierMetric::IssuesDone | VerifierMetric::IssuesDonePct => {
-            "SELECT count(*) FILTER (WHERE state = 'done'), count(*)
-             FROM issues WHERE objective_id = $1"
+            "SELECT count(*) FILTER (WHERE i.state = 'done'), count(*)
+             FROM issues i WHERE i.objective_id = $1
+               AND NOT EXISTS (SELECT 1 FROM objective_plans p WHERE p.issue_id = i.id)"
         }
         VerifierMetric::VerificationsPassedPct => {
             "SELECT count(*) FILTER (WHERE v.passed), count(*)
              FROM verifications v JOIN issues i ON i.id = v.issue_id
-             WHERE i.objective_id = $1"
+             WHERE i.objective_id = $1
+               AND NOT EXISTS (SELECT 1 FROM objective_plans p WHERE p.issue_id = i.id)"
         }
     };
     let (done, total): (i64, i64) = sqlx::query_as(sql)

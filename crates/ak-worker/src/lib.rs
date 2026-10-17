@@ -42,7 +42,7 @@ use ak_scheduler::objectives::{MetricSources, ObjectiveTracker};
 use ak_scheduler::quota::{QuotaRun, UsageLimitSignal};
 use ak_scheduler::{
     BreakerConfig, Checkout, DeclaredNotice, Heartbeat, JobOutcome, Lease, LeaseConfig, Metrics,
-    Scheduler, SchedulerConfig, SchedulerError, WorkerId,
+    PlanVerdict, PlannerConsumer, Scheduler, SchedulerConfig, SchedulerError, WorkerId,
 };
 use ak_store::issue_events::IssueEventRecord;
 use ak_store::objects::{FsObjectStore, ObjectStore, ObjectStoreError};
@@ -325,6 +325,8 @@ pub struct Worker {
     driver: DriverFn,
     /// Router de eventos (E2-S1), si hay `AK_ROUTING_FILE`.
     router: Option<RouterConsumer>,
+    /// Consumidor `planner` (E8-S4), si la planificación está activada (`AK_PLANNING_ROLE`).
+    planner: Option<PlannerConsumer>,
     startup_recovery: RecoveryReport,
     /// `<host>:<AK_WORKSPACES_DIR>`: dónde viven los spools de este worker (N3). También es la
     /// etiqueta `ak.owner` de sus contenedores.
@@ -567,6 +569,7 @@ impl Worker {
             cap_logged_since: None,
             driver: run_profile,
             router,
+            planner: config.planning.clone().map(PlannerConsumer::new),
             startup_recovery: RecoveryReport::default(),
             spool_ref,
             docker,
@@ -763,7 +766,83 @@ impl Worker {
         for (event_id, error) in &report.failed {
             tracing::error!(%event_id, %error, "no se pudo enrutar el evento");
         }
+        // Planificación (E8-S4): provisional en el worker, como el router.
+        if let Some(planner) = &self.planner {
+            let planned = bus::catch_up(&self.pool, planner, i64::from(BUS_BATCH)).await?;
+            for (event_id, error) in &planned.failed {
+                tracing::error!(%event_id, %error, "el planificador no pudo consumir el evento");
+            }
+        }
         Ok(report.processed)
+    }
+
+    /// ¿Es una corrida del planner? Solo con la planificación activada.
+    fn is_planner(&self, role: &str) -> bool {
+        self.config
+            .planning
+            .as_ref()
+            .is_some_and(|planning| planning.role == role)
+    }
+
+    /// Roles a los que un plan puede asignar issues: los cargados, sin el planner.
+    fn plannable_roles(&self) -> Vec<String> {
+        self.roles
+            .keys()
+            .filter(|name| !self.is_planner(name))
+            .cloned()
+            .collect()
+    }
+
+    /// Check `plan` (E8-S4): valida el texto final del planner contra el schema y los topes
+    /// estáticos. El plan validado va aparte (la evidencia solo lleva conteos y errores).
+    fn plan_check(
+        &self,
+        result: &RunResult,
+        slots: usize,
+    ) -> (CheckResult, Option<ak_domain::ValidPlan>) {
+        let Some(planning) = &self.config.planning else {
+            return (
+                CheckResult::fail(
+                    "plan",
+                    "plan",
+                    FailReason::InvalidPlan,
+                    serde_json::json!({}),
+                ),
+                None,
+            );
+        };
+        let roles = self.plannable_roles();
+        let rules = ak_domain::PlanRules {
+            roles: &roles,
+            planner_role: &planning.role,
+            // El mismo cupo que leyó el planner en su tarea (`brief`).
+            max_issues: slots,
+        };
+        let parsed = match result.final_text.as_deref() {
+            Some(text) => ak_domain::parse_plan(text, &rules),
+            None => Err(vec![
+                "la corrida no dejó texto final con el plan".to_owned(),
+            ]),
+        };
+        match parsed {
+            Ok(plan) => (
+                CheckResult::pass(
+                    "plan",
+                    "plan",
+                    serde_json::json!({ "issues": plan.issues.len() }),
+                ),
+                Some(plan),
+            ),
+            Err(errors) => (
+                CheckResult::fail(
+                    "plan",
+                    "plan",
+                    FailReason::InvalidPlan,
+                    serde_json::json!({ "errors": errors }),
+                ),
+                None,
+            ),
+        }
     }
 
     /// Pedidos de merge vencidos (E8-S5, ADR-0052): confirmación, esperas y decisiones. Un
@@ -1748,30 +1827,84 @@ impl Worker {
                 )
                 .await;
             heartbeat.abort();
-            let verdict = verdict?;
-            let merge_spec = self.merger.as_ref().and_then(|m| m.specs.get(&lease.role));
-            let recorded = match merge_spec {
-                // E8-S5: un rol con `[merge]` no cierra con el veredicto; espera el merge.
-                Some(spec) if verdict.passed => {
-                    let target = ak_verifiers::merge::merge_target(spec, &verdict);
-                    self.scheduler
-                        .record_verification_then_merge(
-                            lease.run_id,
-                            lease.issue_id,
-                            &verdict.to_json(),
-                            target.as_ref().map(|(r, s)| (r.as_str(), s.as_str())),
-                        )
-                        .await
+            let mut verdict = verdict?;
+            // Solo un issue creado por el consumidor `planner` aplica un plan; otro issue del
+            // rol se verifica como cualquiera.
+            let planning_issue = self.is_planner(&lease.role) && {
+                let mut conn = self.pool.acquire().await?;
+                ak_store::planning::is_planning_issue(&mut conn, lease.issue_id).await?
+            };
+            let recorded = if planning_issue {
+                // Planner (E8-S4): la salida estructurada es un check más; los issues se crean
+                // en la misma transacción que cierra la planificación.
+                let mut plan = None;
+                if verdict.passed {
+                    let slots = {
+                        let mut conn = self.pool.acquire().await?;
+                        match ak_store::planning::plan_of_issue(&mut conn, lease.issue_id).await? {
+                            Some(plan) => {
+                                let active = ak_store::planning::active_linked_issues(
+                                    &mut conn,
+                                    plan.objective_id,
+                                )
+                                .await?;
+                                let max = self
+                                    .config
+                                    .planning
+                                    .as_ref()
+                                    .map_or(0, |p| i64::from(p.limits.max_issues));
+                                usize::try_from((max - active).max(0)).unwrap_or(0)
+                            }
+                            None => 0,
+                        }
+                    };
+                    let (check, valid) = self.plan_check(&result, slots);
+                    verdict = verdict.with_check(check);
+                    plan = valid;
                 }
-                Some(_) | None => {
-                    self.scheduler
-                        .record_verification(
-                            lease.run_id,
-                            lease.issue_id,
-                            verdict.passed,
-                            &verdict.to_json(),
-                        )
-                        .await
+                let max_issues = self
+                    .config
+                    .planning
+                    .as_ref()
+                    .map_or(0, |p| p.limits.max_issues);
+                self.scheduler
+                    .record_planning(
+                        lease.run_id,
+                        lease.issue_id,
+                        PlanVerdict {
+                            passed: verdict.passed,
+                            verdict: verdict.to_json(),
+                            plan: plan.as_ref(),
+                            max_issues,
+                        },
+                    )
+                    .await
+                    .map(|recorded| recorded.state)
+            } else {
+                let merge_spec = self.merger.as_ref().and_then(|m| m.specs.get(&lease.role));
+                match merge_spec {
+                    // E8-S5: un rol con `[merge]` no cierra con el veredicto; espera el merge.
+                    Some(spec) if verdict.passed => {
+                        let target = ak_verifiers::merge::merge_target(spec, &verdict);
+                        self.scheduler
+                            .record_verification_then_merge(
+                                lease.run_id,
+                                lease.issue_id,
+                                &verdict.to_json(),
+                                target.as_ref().map(|(r, s)| (r.as_str(), s.as_str())),
+                            )
+                            .await
+                    }
+                    Some(_) | None => {
+                        self.scheduler
+                            .record_verification(
+                                lease.run_id,
+                                lease.issue_id,
+                                verdict.passed,
+                                &verdict.to_json(),
+                            )
+                            .await
+                    }
                 }
             };
             let state = match recorded {
@@ -2237,6 +2370,18 @@ impl Worker {
             .filter(|v| !v.passed)
             .and_then(|v| serde_json::from_value::<Verdict>(v.verdict).ok())
             .and_then(|v| v.failure_summary());
+        // Planificación (E8-S4): la tarea es el estado compacto del objetivo, armado por código.
+        let body = match &self.config.planning {
+            Some(planning) if planning.role == lease.role => ak_scheduler::planning::brief(
+                &mut conn,
+                issue.id,
+                planning,
+                &self.plannable_roles(),
+            )
+            .await?
+            .unwrap_or_else(|| issue.body.clone()),
+            _ => issue.body.clone(),
+        };
         // Wake tras una aprobación R3 (E6-S3): qué se aprobó, como dato cercado. Solo si este job
         // nació de esa aprobación y sigue vigente (L-370); el PEP es quien la hace valer.
         let approved_handoff = if job.requeue_reason == Some(issues::RequeueReason::ApprovalGranted)
@@ -2264,7 +2409,7 @@ impl Worker {
         let wake = WakeContext {
             last_verdict,
             title: issue.title.clone(),
-            body: issue.body.clone(),
+            body,
             attempts: u32::try_from(issue.attempts).unwrap_or(0),
             max_attempts: u32::try_from(issue.max_attempts).unwrap_or(0),
             requeue_reason: job.requeue_reason.map(requeue_text),
@@ -2941,6 +3086,7 @@ fn failed_result(kind: FailureKind, usage: RunUsage) -> RunResult {
         handoff: None,
         retry: None,
         needs_human: None,
+        final_text: None,
         declared: ak_drivers::Declared::default(),
     }
 }

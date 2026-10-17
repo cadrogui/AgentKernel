@@ -17,6 +17,7 @@ mod declared;
 mod liveness;
 pub mod merges;
 pub mod objectives;
+pub mod planning;
 pub mod quota;
 
 use std::collections::BTreeMap;
@@ -47,6 +48,9 @@ pub use breaker::{BreakerConfig, BreakerTrip};
 pub use clock::{Clock, ManualClock};
 pub use declared::{AGENT_BLOCKED_OUTCOME, DeclaredNotice};
 pub use liveness::{NEEDS_HUMAN_OUTCOME, WorkerReport};
+pub use planning::{
+    PLANNER_CONSUMER, PlanVerdict, PlannerConsumer, PlanningConfig, PlanningRecorded,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SchedulerError {

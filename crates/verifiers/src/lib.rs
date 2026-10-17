@@ -66,6 +66,8 @@ pub enum FailReason {
     /// scheduler cierra la verificación con este motivo y el issue vuelve a la cola (E8-S7).
     /// También el de un verificador cortado porque el worker perdió el lease (E8-S8).
     VerificationLost,
+    /// La salida del planner no cumple el schema del plan o sus topes (E8-S4, ADR-0054).
+    InvalidPlan,
     /// La corrida terminó con `AK-STATUS: blocked` (o `needs_context` sin `allow_needs_human`):
     /// el propio agente la sabe rota y no se corre ningún verificador (ADR-0036 §1, E7-S7).
     AgentBlocked,
@@ -117,6 +119,13 @@ impl Verdict {
             passed: checks.iter().all(|c| c.passed),
             checks,
         }
+    }
+
+    /// Suma un check calculado fuera de la suite (el plan del planner, E8-S4) y recalcula el
+    /// resultado y el tope de la evidencia.
+    pub fn with_check(mut self, check: CheckResult) -> Self {
+        self.checks.push(check);
+        Self::from_checks(self.checks)
     }
 
     pub fn to_json(&self) -> serde_json::Value {
