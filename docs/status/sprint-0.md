@@ -545,3 +545,4 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - E3-S4, herramientas largas (ADR-0057, L-620+, 2026101805xxxx, 5470);
   - E8-S2, canary y rollback (ADR-0058, L-630+, 2026101806xxxx, 5471);
   - E4-S7, failover a la API, apagado por defecto (ADR-0059, L-640+, 2026101807xxxx, 5472).
+- **Incidente:** los coders de E3-S4 y E8-S2 se cortaron tres veces cada uno por el watchdog del stream (600 s sin progreso). Se detienen. E8-S2 dejó sin commitear `migrations/20261018060000_canary_credentials.sql` en su worktree; E3-S4 no dejó cambios. Se retoman más tarde, de a uno.
