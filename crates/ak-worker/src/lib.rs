@@ -9,6 +9,7 @@
 pub mod activity;
 pub mod budget;
 pub mod config;
+mod merge;
 pub mod spool;
 
 use std::collections::BTreeMap;
@@ -35,6 +36,7 @@ use ak_drivers::{
 };
 use ak_ledger::{EntryDraft, LedgerError, LedgerRepository, PriceTable, PriceVersion, price};
 use ak_rules::{ConfigError as RoutingError, Router, RouterConsumer};
+use ak_scheduler::merges::MergeStep;
 use ak_scheduler::objectives::{MetricSources, ObjectiveTracker};
 use ak_scheduler::quota::{QuotaRun, UsageLimitSignal};
 use ak_scheduler::{
@@ -283,6 +285,9 @@ pub struct TickReport {
     pub runs: Vec<RunReport>,
     pub daily_cap_reached: bool,
     pub recovery: RecoveryReport,
+    /// Pedidos de merge que se cerraron en esta vuelta (confirmados, bloqueados o devueltos a
+    /// la cola; E8-S5).
+    pub merges_settled: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -335,8 +340,11 @@ pub struct Worker {
     last_trace_purge: Option<std::time::Instant>,
     /// Dónde corren las corridas: la medición lo usa para matar el sandbox tras un pánico.
     launcher: Arc<dyn Launcher>,
-    /// Broker de credenciales (E3-S2, ADR-0048): solo si algún rol declara `credentials`.
+    /// Broker de credenciales (E3-S2, ADR-0048): solo si algún rol declara `credentials` o
+    /// `[merge]`.
     broker: Option<Arc<ak_broker::Broker>>,
+    /// Merge autónomo (E8-S5, ADR-0052): solo si algún rol declara `[merge]`.
+    merger: Option<merge::Merger>,
     /// Latido (E7-S5, ADR-0034 §2): host y arranque de este proceso.
     host: String,
     started_at: DateTime<Utc>,
@@ -431,10 +439,15 @@ impl Worker {
         let mut roles = BTreeMap::new();
         let mut contexts = BTreeMap::new();
         let mut verifier_specs = BTreeMap::new();
+        let mut merge_specs = BTreeMap::new();
         for path in role_files(&config.roles_dir)? {
             let role = factory.load_role_file(&path)?;
             let context = RoleContext::load_file(&path)?;
-            verifier_specs.insert(role.name.clone(), ak_verifiers::load_role_file(&path)?);
+            let specs = ak_verifiers::load_role_file(&path)?;
+            if let Some(spec) = ak_verifiers::merge::load_role_merge(&path, &specs)? {
+                merge_specs.insert(role.name.clone(), spec);
+            }
+            verifier_specs.insert(role.name.clone(), specs);
             // Presupuestos absurdos o deriva fallan acá, al arrancar (E10-S1).
             let pinned = compiler.check_role(&context)?;
             tracing::info!(
@@ -462,7 +475,44 @@ impl Worker {
                 message: "no hay ningún rol (*.toml)".to_owned(),
             });
         }
-        let broker = build_broker(&config, &pool, &roles).await?;
+        let merge_credentials: Vec<&str> = merge_specs
+            .values()
+            .map(|s: &ak_verifiers::merge::MergeSpec| s.credential.as_str())
+            .collect();
+        let broker = build_broker(&config, &pool, &roles, &merge_credentials).await?;
+        let merger = match (&broker, merge_specs.is_empty()) {
+            (_, true) => None,
+            (None, false) => unreachable!("con [merge] el broker siempre se arma"),
+            (Some(broker), false) => {
+                // Sin la identidad del agente en la forja, su propia aprobación contaría como
+                // revisión humana (falla cerrado, como sin `merge.toml`).
+                if config.github_self_logins.is_empty() {
+                    return Err(WorkerError::Github(
+                        "[merge] exige AK_GITHUB_SELF_LOGINS (la identidad del agente en la forja)"
+                            .to_owned(),
+                    ));
+                }
+                let rules = ak_verifiers::merge::MergeRules::load_dir(&config.policies_dir)
+                    .map_err(|message| WorkerError::Workspace {
+                        path: config.policies_dir.display().to_string(),
+                        message: format!("rutas de revisión humana del merge: {message}"),
+                    })?;
+                tracing::info!(roles = ?merge_specs.keys().collect::<Vec<_>>(), "merge autónomo habilitado");
+                Some(merge::Merger {
+                    specs: merge_specs,
+                    rules,
+                    forge: ak_verifiers::forge::GithubForge::new(&config.github_api_url)
+                        .map_err(WorkerError::Github)?,
+                    broker: Arc::clone(broker),
+                    read_token: config.github_token.clone(),
+                    self_logins: config.github_self_logins.clone(),
+                    timing: ak_scheduler::merges::MergeTiming {
+                        poll: config.merge_poll_interval,
+                        confirm_timeout: config.merge_confirm_timeout,
+                    },
+                })
+            }
+        };
         let mut scheduler_config = SchedulerConfig::new(LeaseConfig {
             ttl: config.lease_ttl,
             grace: config.lease_grace,
@@ -524,6 +574,7 @@ impl Worker {
             last_trace_purge: None,
             launcher,
             broker,
+            merger,
             host,
             started_at: Utc::now(),
             config,
@@ -620,6 +671,7 @@ impl Worker {
         };
         self.purge_traces().await;
         report.routed = self.route_pending().await?;
+        report.merges_settled = self.process_merges().await;
         let reaped = self.scheduler.reap_expired().await?;
         if !reaped.requeued.is_empty() || !reaped.failed.is_empty() {
             tracing::warn!(
@@ -770,6 +822,61 @@ impl Worker {
                 None,
             ),
         }
+    }
+
+    /// Pedidos de merge vencidos (E8-S5, ADR-0052): confirmación, esperas y decisiones. Un
+    /// error en un pedido se registra y no frena a los demás ni la vuelta.
+    async fn process_merges(&self) -> usize {
+        let timing = self
+            .merger
+            .as_ref()
+            .map_or_else(ak_scheduler::merges::MergeTiming::default, |m| m.timing);
+        let ids = match self.scheduler.due_merges(i64::from(BUS_BATCH)).await {
+            Ok(ids) => ids,
+            Err(err) => {
+                tracing::error!(error = %err, "no se pudieron listar los pedidos de merge");
+                return 0;
+            }
+        };
+        let mut settled = 0;
+        for id in ids {
+            let step = self.scheduler.merge_step(id, timing).await;
+            let result = match step {
+                Ok(MergeStep::Idle) => continue,
+                Ok(MergeStep::Settled(issue_id, state)) => Ok((issue_id, state)),
+                Ok(MergeStep::Evaluate(mr)) => {
+                    let resolution = match &self.merger {
+                        Some(merger) => merger.evaluate(&self.pool, &mr).await,
+                        // Ningún rol mergea (se quitó `[merge]`): el pedido no queda vivo para
+                        // siempre; el issue espera a un humano.
+                        None => ak_scheduler::merges::MergeResolution::Block {
+                            pr: mr.pr_number,
+                            reason: "role_without_merge".to_owned(),
+                            decision: serde_json::json!({}),
+                        },
+                    };
+                    tracing::info!(merge_request = %id, issue_id = %mr.issue_id, ?resolution, "decisión de merge");
+                    self.scheduler
+                        .merge_resolve(id, resolution, timing)
+                        .await
+                        .map(|state| (mr.issue_id, state))
+                }
+                Err(err) => Err(err),
+            };
+            match result {
+                Ok((issue_id, state)) if state != IssueState::Merging => {
+                    tracing::info!(merge_request = %id, %issue_id, issue_state = ?state, "pedido de merge cerrado");
+                    settled += 1;
+                    // Un issue `done` por merge cuenta para su objetivo (E8-S3).
+                    self.recompute_objective_after(issue_id).await;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::error!(merge_request = %id, error = %err, "pedido de merge con error");
+                }
+            }
+        }
+        settled
     }
 
     /// Recomputa el objetivo del issue tras su corrida (E8-S3). Un error se registra y no corta
@@ -1515,14 +1622,31 @@ impl Worker {
                     .await
                     .map(|recorded| recorded.state)
             } else {
-                self.scheduler
-                    .record_verification(
-                        lease.run_id,
-                        lease.issue_id,
-                        verdict.passed,
-                        &verdict.to_json(),
-                    )
-                    .await
+                let merge_spec = self.merger.as_ref().and_then(|m| m.specs.get(&lease.role));
+                match merge_spec {
+                    // E8-S5: un rol con `[merge]` no cierra con el veredicto; espera el merge.
+                    Some(spec) if verdict.passed => {
+                        let target = ak_verifiers::merge::merge_target(spec, &verdict);
+                        self.scheduler
+                            .record_verification_then_merge(
+                                lease.run_id,
+                                lease.issue_id,
+                                &verdict.to_json(),
+                                target.as_ref().map(|(r, s)| (r.as_str(), s.as_str())),
+                            )
+                            .await
+                    }
+                    Some(_) | None => {
+                        self.scheduler
+                            .record_verification(
+                                lease.run_id,
+                                lease.issue_id,
+                                verdict.passed,
+                                &verdict.to_json(),
+                            )
+                            .await
+                    }
+                }
             };
             let state = match recorded {
                 Ok(state) => state,
@@ -2410,10 +2534,12 @@ async fn build_broker(
     config: &WorkerConfig,
     pool: &PgPool,
     roles: &BTreeMap<String, Arc<Role>>,
+    merge_credentials: &[&str],
 ) -> Result<Option<Arc<ak_broker::Broker>>, WorkerError> {
     let mut names: Vec<&str> = roles
         .values()
         .flat_map(|r| r.credentials.iter().map(String::as_str))
+        .chain(merge_credentials.iter().copied())
         .collect();
     names.sort_unstable();
     names.dedup();

@@ -12,7 +12,7 @@ use ak_domain::{
 use proptest::prelude::*;
 use proptest::sample::select;
 
-const ISSUE_STATES: [I; 9] = [
+const ISSUE_STATES: [I; 10] = [
     I::Open,
     I::Queued,
     I::Leased,
@@ -20,10 +20,11 @@ const ISSUE_STATES: [I; 9] = [
     I::WaitingApproval,
     I::Blocked,
     I::Paused,
+    I::Merging,
     I::Done,
     I::Failed,
 ];
-const ISSUE_EVENTS: [IE; 16] = [
+const ISSUE_EVENTS: [IE; 19] = [
     IE::MarkActionable,
     IE::Lease,
     IE::RunFinished,
@@ -40,6 +41,9 @@ const ISSUE_EVENTS: [IE; 16] = [
     IE::Reset,
     IE::Reopen,
     IE::Block,
+    IE::MergeRequested,
+    IE::MergeConfirmed,
+    IE::MergeBlocked,
 ];
 const ISSUE_EDGES: &[(I, IE, I)] = &[
     (I::Open, IE::MarkActionable, I::Queued),
@@ -59,6 +63,11 @@ const ISSUE_EDGES: &[(I, IE, I)] = &[
     (I::Leased, IE::Block, I::Blocked),
     (I::Paused, IE::Reset, I::Queued),
     (I::Blocked, IE::Reopen, I::Queued),
+    (I::Verifying, IE::MergeRequested, I::Merging),
+    (I::Merging, IE::MergeConfirmed, I::Done),
+    (I::Merging, IE::MergeBlocked, I::Blocked),
+    (I::Merging, IE::PendingEvents, I::Queued),
+    (I::Merging, IE::PendingEventsExhausted, I::Blocked),
 ];
 const ISSUE_TERMINALS: &[I] = &[I::Done, I::Failed];
 
@@ -364,7 +373,14 @@ proptest! {
 fn issue_after_completed_job(issue: I) -> I {
     match issue {
         I::Verifying | I::WaitingApproval => issue,
-        I::Open | I::Queued | I::Leased | I::Blocked | I::Paused | I::Done | I::Failed => {
+        I::Open
+        | I::Queued
+        | I::Leased
+        | I::Blocked
+        | I::Paused
+        | I::Merging
+        | I::Done
+        | I::Failed => {
             panic!("job completado con issue en {issue:?}")
         }
     }

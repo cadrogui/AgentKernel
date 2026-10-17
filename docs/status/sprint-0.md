@@ -505,3 +505,13 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 ### 2026-10-16 (noche; sesión de 5 h reiniciada; uso semanal 40 %, sesión 1 %)
 - Se lanzan las QA de E6-S3+E7-S2 (5459), E8-S5 (5460) y E4-S4 (5461).
 - Coders nuevos: E7-S7 checkpoints y estado final (ADR-0053, L-540+, 2026101721xxxx, 5462) y E8-S4 planificación por objetivo (ADR-0054, L-550+, 2026101722xxxx, 5463).
+- **Mergeada E4-S4** (`ed9d370`): QA aprobó con un fix (la guarda de `workspace_run_id` también en INSERT). Notas de diseño en H20.
+- **Mergeada E8-S5** (`ce164a8`): QA aprobó con 5 fixes:
+  - los renombres esquivaban la revisión humana;
+  - el agente podía cerrar su propio issue mergeando por fuera de la plataforma;
+  - `AK_GITHUB_SELF_LOGINS` pasa a ser obligatorio;
+  - quedaban issues trabados en `merging`;
+  - se corrigió `**/CODEOWNERS`.
+  
+  Los conflictos de docs con E4-S4 se resolvieron conservando los dos lados, y `just test` sobre el árbol combinado dio rc=0. Hallazgos de diseño en H19 y ADR-0052.
+- **E6-S3+E7-S2:** QA aprobó con 3 fixes; el más grave es que el humano no veía el comando compuesto entero que aprobaba. El merge chocó en código con E4-S4 y E8-S5, se abortó y QA está reintegrando. Uso: semana 44 %, sesión 23 %.

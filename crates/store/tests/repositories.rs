@@ -609,7 +609,7 @@ async fn unreasonable_caps_are_rejected_at_creation(pool: PgPool) {
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn sql_issue_edges_match_the_domain(pool: PgPool) {
     use ak_domain::StateMachine;
-    const STATES: [IssueState; 9] = [
+    const STATES: [IssueState; 10] = [
         IssueState::Open,
         IssueState::Queued,
         IssueState::Leased,
@@ -617,10 +617,11 @@ async fn sql_issue_edges_match_the_domain(pool: PgPool) {
         IssueState::WaitingApproval,
         IssueState::Blocked,
         IssueState::Paused,
+        IssueState::Merging,
         IssueState::Done,
         IssueState::Failed,
     ];
-    const EVENTS: [IssueEvent; 16] = [
+    const EVENTS: [IssueEvent; 19] = [
         IssueEvent::MarkActionable,
         IssueEvent::Lease,
         IssueEvent::RunFinished,
@@ -637,6 +638,9 @@ async fn sql_issue_edges_match_the_domain(pool: PgPool) {
         IssueEvent::Reset,
         IssueEvent::Reopen,
         IssueEvent::Block,
+        IssueEvent::MergeRequested,
+        IssueEvent::MergeConfirmed,
+        IssueEvent::MergeBlocked,
     ];
     let name = |s: IssueState| {
         serde_json::to_value(s)

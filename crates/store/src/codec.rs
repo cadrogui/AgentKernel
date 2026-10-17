@@ -21,6 +21,7 @@ pub(crate) const fn issue_state(state: IssueState) -> &'static str {
         IssueState::WaitingApproval => "waiting_approval",
         IssueState::Blocked => "blocked",
         IssueState::Paused => "paused",
+        IssueState::Merging => "merging",
         IssueState::Done => "done",
         IssueState::Failed => "failed",
     }
@@ -35,6 +36,7 @@ pub(crate) fn parse_issue_state(value: &str) -> Result<IssueState, StoreError> {
         "waiting_approval" => IssueState::WaitingApproval,
         "blocked" => IssueState::Blocked,
         "paused" => IssueState::Paused,
+        "merging" => IssueState::Merging,
         "done" => IssueState::Done,
         "failed" => IssueState::Failed,
         _ => return Err(corrupt("issue_state", value)),

@@ -181,6 +181,39 @@ pub async fn issue(
     })
 }
 
+/// Credencial del merge de un pedido (E8-S5, ADR-0052): la corrida ya terminó, así que la
+/// base la ata al pedido vivo (`issue_merge_credential`) en vez de a la corrida activa. Solo
+/// identificadores: el resto sale del catálogo; nunca R3 y vida ≤ 10 minutos.
+pub async fn issue_merge(
+    conn: &mut PgConnection,
+    merge_request_id: Uuid,
+    name: &str,
+    policy_digest: &str,
+    policies: &[String],
+) -> Result<IssuedRecord, StoreError> {
+    let row = sqlx::query(
+        "SELECT out_id, out_issued_at, out_expires_at, out_kind, out_provider, out_scope,
+                out_risk, out_env_var
+         FROM issue_merge_credential($1, $2, $3, $4)",
+    )
+    .bind(merge_request_id)
+    .bind(name)
+    .bind(policy_digest)
+    .bind(policies)
+    .fetch_one(conn)
+    .await?;
+    Ok(IssuedRecord {
+        id: row.try_get("out_id")?,
+        issued_at: row.try_get("out_issued_at")?,
+        expires_at: row.try_get("out_expires_at")?,
+        kind: row.try_get("out_kind")?,
+        provider: row.try_get("out_provider")?,
+        scope: row.try_get("out_scope")?,
+        risk: row.try_get("out_risk")?,
+        env_var: row.try_get("out_env_var")?,
+    })
+}
+
 /// Registra `broker.denied`. `reason` es un código (`[a-z0-9_]`); `details`, un objeto sin
 /// secretos.
 pub async fn deny(
@@ -208,6 +241,8 @@ pub enum RevokeReason {
     /// El catálogo cambió entre la decisión del PDP y el registro.
     CatalogChanged,
     Manual,
+    /// La credencial de un merge ya se usó (E8-S5).
+    MergeDone,
 }
 
 impl RevokeReason {
@@ -217,6 +252,7 @@ impl RevokeReason {
             Self::ProviderError => "provider_error",
             Self::CatalogChanged => "catalog_changed",
             Self::Manual => "manual",
+            Self::MergeDone => "merge_done",
         }
     }
 }
@@ -258,6 +294,32 @@ pub struct CredentialRecord {
     pub scope: serde_json::Value,
     pub expires_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
+}
+
+pub async fn get(
+    conn: &mut PgConnection,
+    id: Uuid,
+) -> Result<Option<CredentialRecord>, StoreError> {
+    let row = sqlx::query(
+        "SELECT id, run_id, name, kind, provider, scope, expires_at, revoked_at
+         FROM credentials_issued WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(conn)
+    .await?;
+    row.map(|r| {
+        Ok(CredentialRecord {
+            id: r.try_get("id")?,
+            run_id: RunId::from_uuid(r.try_get("run_id")?),
+            name: r.try_get("name")?,
+            kind: r.try_get("kind")?,
+            provider: r.try_get("provider")?,
+            scope: r.try_get("scope")?,
+            expires_at: r.try_get("expires_at")?,
+            revoked_at: r.try_get("revoked_at")?,
+        })
+    })
+    .transpose()
 }
 
 pub async fn for_run(

@@ -1287,6 +1287,47 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: un valor que el falso tiene que devolver tal cual va por un archivo del directorio de registro (`$FAKE_CLAUDE_RECORD/...`), y todo test negativo lleva un control positivo con el mismo mecanismo (el id válido sí se guarda).
 - Trigger: un test que pone en `agent_env` un dato que espera ver en `runs`, la traza o el handoff.
 - Aplicaciones: 1
+### L-500 · Un tope que se cuenta antes del estado tapaba el rechazo por estado · 2026-10-17 · estado: ACTIVA
+- Síntoma: en E8-S5, el test "un pedido de merge bloqueado no emite credenciales" aceptaba 42501 o 54000 porque `issue_merge_credential` contaba las emisiones (tope) antes de mirar si el pedido seguía vivo; con el tope alcanzado, el rechazo por estado nunca se veía y el test no probaba nada.
+- Causa raíz: copié el orden de `issue_credential` (bloquear fila → contar → catálogo) y dejé la validación de estado al trigger del INSERT, que corre después del conteo.
+- Regla: en una función SECURITY DEFINER, validar primero lo que hace inválido el pedido (estado, pertenencia) y después los topes; cada código de error con un test que lo exige exacto (nunca `42501 | 54000`).
+- Trigger: una función con `program_limit_exceeded` y una guarda de estado en el trigger de la tabla.
+- Aplicaciones: 1
+
+### L-501 · Un evento de revisión reencola con la ventana de coalescing de su clase · 2026-10-17 · estado: ACTIVA
+- Síntoma: el test de E8-S5 esperaba que un comentario en el PR, llegado mientras el issue esperaba el merge, despertara al agente en la misma vuelta; el job quedó en cola con `not_before` 120 s después.
+- Causa raíz: la regla `pr-comment` es clase `review` y la tabla le da a `dev/review` una ventana de 120 s (ADR-0020). Lo correcto es el job en cola, no la corrida inmediata.
+- Regla: en un test que hace volver un issue a la cola por un evento enrutado, comprobar el estado y el job en cola, no la corrida, salvo que la clase no tenga ventana.
+- Trigger: un test que agrega un evento de GitHub y espera `report.runs` en la misma vuelta.
+- Aplicaciones: 1
+
+### L-502 · Un test de latencia con una sola medición falla por la carga del host · 2026-10-17 · estado: ACTIVA
+- Síntoma: en la validación de E8-S5, `loading_and_deciding_takes_well_under_100ms` (`crates/policy/tests/pdp.rs`) dio 103 ms y 263 ms con el host en load ~20 (varios agentes); aislado tarda ~20 ms. `just test` cortó en ese binario y no corrió el resto de la suite.
+- Causa raíz: medía una sola vez el reloj de pared dentro de un binario con tests en paralelo; es la misma trampa que L-331, en otro test.
+- Regla: todo test con tope de tiempo toma el mínimo de varias corridas (5). Y un `just test` que falla en un binario no prueba nada de los que siguen: tras arreglarlo, repetir la suite completa.
+- Trigger: `assert!(...elapsed() < ...)` en un test; validar con otros agentes corriendo.
+- Aplicaciones: 1
+
+### L-520 · Una lista de archivos de la forja sin la ruta anterior deja esquivar las rutas marcadas · 2026-10-16 · estado: ACTIVA
+- Síntoma: en QA de E8-S5, un PR que renombraba `policies/x.cedar` a `src/x.cedar` (sacar una política de su lugar) no tocaba `policies/**` y se mergeaba solo: `GithubForge::files` leía solo `filename`.
+- Causa raíz: se pensó la lista de archivos como "rutas nuevas"; para GitHub un renombrado (o copiado) trae la ruta vieja en `previous_filename`, y mover algo fuera de una ruta marcada la modifica igual.
+- Regla: toda guarda por rutas sobre un diff (merge, `forbidden_paths`, revisión humana) cuenta la ruta anterior y la nueva; el test incluye un renombrado hacia afuera de la ruta marcada.
+- Trigger: código que compara archivos de un PR o de un diff contra globs.
+- Aplicaciones: 1 (QA de E8-S5)
+
+### L-521 · "Mergeado por la forja" no dice quién mergeó: el agente puede cerrar su propio issue · 2026-10-16 · estado: ACTIVA
+- Síntoma: en QA de E8-S5, con el pedido en `awaiting_review`, un `pr.closed` merged del mismo PR y commit pero con `self_actor = true` (el agente mergeó desde otra corrida con su credencial) confirmaba el pedido y dejaba el issue `done`, saltando la revisión humana.
+- Causa raíz: la confirmación (Rust y `merge_confirmation_matches`) miraba repo, PR, commit y `merged`, pero no al autor ni si la plataforma había pedido el merge; las transiciones `pending>merged` y `awaiting_review>merged` existen para el merge a mano de una persona.
+- Regla: una confirmación de un efecto externo que también puede producir el agente exige que la plataforma lo haya intentado (aquí: credencial de merge emitida para el pedido) o que el autor no sea el agente (`self_actor = false`); en las dos caras (L-067).
+- Trigger: un estado que se cierra con un webhook de la forja cuando el agente tiene credenciales para producir ese mismo webhook.
+- Aplicaciones: 1 (QA de E8-S5)
+
+### L-522 · Un ciclo que solo corre si hay configuración deja filas vivas para siempre cuando la configuración se va · 2026-10-16 · estado: ACTIVA
+- Síntoma: en QA de E8-S5, al quitar `[merge]` del único rol que mergeaba, `process_merges` salía en seguida (sin `Merger`) y los issues en `merging` no avanzaban nunca; además, sin `AK_GITHUB_SELF_LOGINS` el worker arrancaba y la aprobación del propio agente contaba como humana.
+- Causa raíz: el estado vive en la base, pero el que lo hace avanzar se armaba solo si la configuración actual lo pedía; y un valor de seguridad tenía default vacío en vez de fallar cerrado.
+- Regla: el proceso que avanza un estado persistido corre siempre y, si ya no hay configuración, cierra lo vivo con un motivo (`role_without_merge`); un parámetro del que depende una guarda de seguridad es obligatorio cuando la función está activa.
+- Trigger: `let Some(x) = &self.<opcional> else { return }` delante de filas con estado; `unwrap_or_default()` en una lista de identidades.
+- Aplicaciones: 1 (QA de E8-S5)
 
 ### L-550 · Agregué `RunResult::final_text` mientras otra rama agregaba `TranscriptNotes::final_text` · 2026-10-17 · estado: ACTIVA
 - Síntoma: al integrar main (E4-S4) chocaron en `stream.rs` dos campos `final_text` con usos distintos (el resumen recortado del handoff y el texto completo del plan), además de una función y una variable local con el mismo nombre.

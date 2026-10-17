@@ -19,6 +19,12 @@ namespace AgentKernel {
         env: Env,
     };
 
+    // E8-S5 (ADR-0052): repositorio de la forja donde un agente pide mergear.
+    entity Repo = {
+        name: String,
+        env: Env,
+    };
+
     action "execute" appliesTo {
         principal: [Role],
         resource: [Resource],
@@ -27,6 +33,21 @@ namespace AgentKernel {
             reason: String,
             tenant: String,
             approval_id?: String,
+        },
+    };
+
+    // E8-S5 (ADR-0052): merge de un PR verificado. Lo decide el worker (código), nunca el
+    // agente. risk = clase del issue; human_review = el PR toca rutas `human_review` de
+    // `merge.toml` (o no se pudieron listar todas); human_approved = una persona que no es la
+    // identidad del agente aprobó el PR en su commit cabeza.
+    action "merge" appliesTo {
+        principal: [Role],
+        resource: [Repo],
+        context: {
+            risk: Long,
+            tenant: String,
+            human_review: Bool,
+            human_approved: Bool,
         },
     };
 }
