@@ -1298,21 +1298,6 @@ impl Worker {
         .await;
         // El pedido (y con él el aviso) se soltó al terminar el driver.
         let sandbox = recorder.await.ok().flatten();
-        // El pedido (y con él el emisor) se soltó al terminar el driver: esto ya terminó o
-        // termina con lo último que llegó, antes de cerrar la corrida.
-        // El arnés suelta el emisor al terminar; el tope es una red por si no lo hiciera.
-        let (checkpoints_stored, last_checkpoint) = match tokio::time::timeout(
-            CHECKPOINT_DRAIN,
-            checkpoint_recorder,
-        )
-        .await
-        {
-            Ok(joined) => joined.unwrap_or((0, None)),
-            Err(_) => {
-                tracing::error!(run_id = %lease.run_id, "los checkpoints no terminaron de guardarse a tiempo");
-                (0, None)
-            }
-        };
         let (mut result, ledger) = match joined {
             Ok(metered) => split(metered),
             Err(err) => {
@@ -1334,7 +1319,6 @@ impl Worker {
                 .with_label_values(&[lease.role.as_str()])
                 .inc_by(u64::from(dropped));
         }
-        tracing::debug!(run_id = %lease.run_id, stored = checkpoints_stored, dropped, "checkpoints de la corrida");
         if let Some(handle) = &sandbox {
             let panicked = matches!(
                 result.outcome,
@@ -1353,6 +1337,23 @@ impl Worker {
         if !role.credentials.is_empty() {
             self.revoke_credentials(lease.run_id).await;
         }
+        // El arnés suelta el emisor al terminar; el tope es una red por si no lo hiciera (tras un
+        // pánico el lector puede retenerlo hasta que muere el proceso). Se espera con el sandbox
+        // ya muerto y las credenciales revocadas, con el lease todavía sostenido y la corrida
+        // abierta (QA de E7-S7).
+        let (checkpoints_stored, last_checkpoint) = match tokio::time::timeout(
+            CHECKPOINT_DRAIN,
+            checkpoint_recorder,
+        )
+        .await
+        {
+            Ok(joined) => joined.unwrap_or((0, None)),
+            Err(_) => {
+                tracing::error!(run_id = %lease.run_id, "los checkpoints no terminaron de guardarse a tiempo");
+                (0, None)
+            }
+        };
+        tracing::debug!(run_id = %lease.run_id, stored = checkpoints_stored, dropped, "checkpoints de la corrida");
         heartbeat.abort();
         activity.abort();
         // Último vistazo antes de cerrar la corrida (después, la base ya no lo acepta).
