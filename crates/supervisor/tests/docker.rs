@@ -172,6 +172,8 @@ fn run(scenario: &str, extra: &[(&str, &str)], timeout: Duration) -> Run {
         ],
         on_spawn: Some(tx),
         on_turn: None,
+        on_checkpoint: None,
+        checkpoint_interval: ak_drivers::CHECKPOINT_MIN_INTERVAL,
         credentials: ak_drivers::SandboxEnv::new(),
     };
     Run {

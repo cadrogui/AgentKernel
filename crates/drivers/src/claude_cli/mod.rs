@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::capabilities::Capabilities;
+use crate::declared::{CheckpointLimiter, Declared};
 use crate::env::SandboxEnv;
 use crate::factory::ProfileSpec;
 use crate::handoff::Handoff;
@@ -171,6 +172,7 @@ impl ClaudeCodeCli {
             handoff: None,
             retry: None,
             needs_human: None,
+            declared: crate::declared::Declared::default(),
         };
         let invocation = Invocation {
             program: &self.bin,
@@ -248,6 +250,16 @@ impl ClaudeCodeCli {
         let stdout = child.stdout.take();
         let parser_sink = Arc::clone(&parser);
         let on_turn = request.on_turn.clone();
+        // El emisor vive detrás de un `Option` compartido: si el lector sobrevive a la corrida
+        // (un proceso fuera del grupo retiene el pipe), se suelta igual al terminar y quien
+        // espera el cierre del canal no queda colgado (L-541).
+        let checkpoint_sender = Arc::new(Mutex::new(request.on_checkpoint.clone()));
+        let on_checkpoint = Arc::clone(&checkpoint_sender);
+        // El tope de checkpoints se aplica a la hora de llegada al worker (E7-S7, ADR-0053).
+        let limiter = Arc::new(Mutex::new(CheckpointLimiter::new(
+            request.checkpoint_interval,
+        )));
+        let limiter_sink = Arc::clone(&limiter);
         let turn_redactor = redactor.clone();
         let stdout_reader = thread::spawn(move || {
             let Some(stdout) = stdout else { return };
@@ -258,10 +270,22 @@ impl ClaudeCodeCli {
                     // Línea completa redactada antes de recortar y escribir (L-062, inv. 5).
                     trace.line(&bytes);
                 }
-                let closed = parser_sink
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .feed(i + 1, &String::from_utf8_lossy(&bytes));
+                let (closed, checkpoints) = {
+                    let mut parser = parser_sink.lock().unwrap_or_else(|e| e.into_inner());
+                    let closed = parser.feed(i + 1, &String::from_utf8_lossy(&bytes));
+                    (closed, parser.take_checkpoints())
+                };
+                for text in checkpoints {
+                    let accepted = limiter_sink
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .offer(Instant::now(), text);
+                    let sender = on_checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+                    if let (Some(checkpoint), Some(tx)) = (accepted, sender.as_ref()) {
+                        // Si nadie escucha, la corrida sigue igual.
+                        let _ = tx.send(checkpoint);
+                    }
+                }
                 if let (Some(turn), Some(tx)) = (closed, on_turn.as_ref()) {
                     // Si nadie escucha, la corrida sigue igual.
                     let _ = tx.send(TurnUsage {
@@ -307,6 +331,13 @@ impl ClaudeCodeCli {
         // Lee cómo terminó el sandbox (OOM) y lo destruye: después de esto no queda nada vivo.
         let sandbox_exit = self.launcher.finish(&handle);
         wait_finished(&stdout_reader, DRAIN_GRACE);
+        // Lo que llegue después ya no se avisa: el canal se cierra acá.
+        drop(
+            checkpoint_sender
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(),
+        );
         wait_finished(&stderr_reader, DRAIN_GRACE);
         if writer.is_finished() {
             let _ = writer.join();
@@ -324,6 +355,11 @@ impl ClaudeCodeCli {
         };
         let parser = std::mem::take(&mut *parser.lock().unwrap_or_else(|e| e.into_inner()));
         let parsed = parser.finish(exit_code, stderr_tail);
+        let (checkpoints, checkpoints_dropped) = std::mem::replace(
+            &mut *limiter.lock().unwrap_or_else(|e| e.into_inner()),
+            CheckpointLimiter::new(request.checkpoint_interval),
+        )
+        .finish();
         // Una señal de límite gana sobre el timeout: la causa es la cuota y el rol se pausa.
         let limit_seen = matches!(
             parsed.outcome,
@@ -348,6 +384,11 @@ impl ClaudeCodeCli {
             handoff: Some(Handoff::from_transcript(request.run_id, &parsed.notes)),
             retry: None,
             needs_human: parsed.needs_human,
+            declared: Declared {
+                status: parsed.status,
+                checkpoints,
+                checkpoints_dropped,
+            },
         }
     }
 }

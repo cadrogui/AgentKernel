@@ -47,6 +47,18 @@ pub struct Metrics {
     pub needs_human_total: IntCounterVec,
     /// Marcadores `AK-NEEDS-HUMAN` ignorados porque el rol no tiene `allow_needs_human`.
     pub needs_human_ignored_total: IntCounterVec,
+    /// Checkpoints aceptados y guardados (`AK-CHECKPOINT`, E7-S7).
+    pub checkpoints_total: IntCounterVec,
+    /// Checkpoints descartados por el intervalo mínimo o el tope por corrida.
+    pub checkpoints_dropped_total: IntCounterVec,
+    /// Corridas terminadas bien sin línea `AK-STATUS` (calidad del rol, ADR-0036).
+    pub missing_status_total: IntCounterVec,
+    /// `AK-STATUS: done` que el verificador rechazó (sobreconfianza del rol).
+    pub status_mismatch_total: IntCounterVec,
+    /// Corridas que se declararon `blocked` y no pasaron por el verificador.
+    pub agent_blocked_total: IntCounterVec,
+    /// Corridas que terminaron con `done_with_concerns`.
+    pub run_concerns_total: IntCounterVec,
     /// Decisiones de la política resume vs handoff por rol, modo y motivo (E4-S4, ADR-0051).
     pub session_decisions_total: IntCounterVec,
 }
@@ -145,6 +157,48 @@ impl Metrics {
                 ),
                 &["role"],
             )?,
+            checkpoints_total: IntCounterVec::new(
+                Opts::new(
+                    "checkpoints_total",
+                    "Checkpoints de corrida aceptados (AK-CHECKPOINT), por rol.",
+                ),
+                &["role"],
+            )?,
+            checkpoints_dropped_total: IntCounterVec::new(
+                Opts::new(
+                    "checkpoints_dropped_total",
+                    "Checkpoints descartados por intervalo o tope por corrida, por rol.",
+                ),
+                &["role"],
+            )?,
+            missing_status_total: IntCounterVec::new(
+                Opts::new(
+                    "missing_status_total",
+                    "Corridas completadas sin línea AK-STATUS, por rol.",
+                ),
+                &["role"],
+            )?,
+            status_mismatch_total: IntCounterVec::new(
+                Opts::new(
+                    "status_mismatch_total",
+                    "AK-STATUS done rechazados por el verificador, por rol.",
+                ),
+                &["role"],
+            )?,
+            agent_blocked_total: IntCounterVec::new(
+                Opts::new(
+                    "agent_blocked_total",
+                    "Corridas declaradas blocked (AK-STATUS), por rol.",
+                ),
+                &["role"],
+            )?,
+            run_concerns_total: IntCounterVec::new(
+                Opts::new(
+                    "run_concerns_total",
+                    "Corridas declaradas done_with_concerns (AK-STATUS), por rol.",
+                ),
+                &["role"],
+            )?,
             session_decisions_total: IntCounterVec::new(
                 Opts::new(
                     "session_decisions_total",
@@ -166,6 +220,14 @@ impl Metrics {
         metrics
             .read_guard_blocks_total
             .with_label_values(&[NO_ROLE]);
+        metrics.checkpoints_total.with_label_values(&[NO_ROLE]);
+        metrics
+            .checkpoints_dropped_total
+            .with_label_values(&[NO_ROLE]);
+        metrics.missing_status_total.with_label_values(&[NO_ROLE]);
+        metrics.status_mismatch_total.with_label_values(&[NO_ROLE]);
+        metrics.agent_blocked_total.with_label_values(&[NO_ROLE]);
+        metrics.run_concerns_total.with_label_values(&[NO_ROLE]);
         Ok(metrics)
     }
 
@@ -189,6 +251,12 @@ impl Metrics {
         r.register(Box::new(self.router_reconcile_mismatches_total.clone()))?;
         r.register(Box::new(self.needs_human_total.clone()))?;
         r.register(Box::new(self.needs_human_ignored_total.clone()))?;
+        r.register(Box::new(self.checkpoints_total.clone()))?;
+        r.register(Box::new(self.checkpoints_dropped_total.clone()))?;
+        r.register(Box::new(self.missing_status_total.clone()))?;
+        r.register(Box::new(self.status_mismatch_total.clone()))?;
+        r.register(Box::new(self.agent_blocked_total.clone()))?;
+        r.register(Box::new(self.run_concerns_total.clone()))?;
         r.register(Box::new(self.session_decisions_total.clone()))?;
         Ok(())
     }
