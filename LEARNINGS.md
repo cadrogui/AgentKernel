@@ -1286,3 +1286,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: un intento que se manda solo para que quede auditado lleva datos que nunca pueden decidir (hash centinela de ceros), así un error de configuración da 409 y no una aprobación. Defensa en profundidad: no depender de un único scope para una frontera R3.
 - Trigger: código que reenvía un intento no autorizado "para que la base lo registre".
 - Aplicaciones: 1 (QA de E7-S2)
+
+### L-512 · Metí casos de prueba R3 en un here-doc de python para editar tests · 2026-10-17 · estado: ACTIVA
+- Síntoma: en QA de E6-S3 edité `crates/policy/src/approval.rs` y `crates/channels-slack/src/cards.rs` con `python3 - <<'EOF'`, y los tests nuevos llevaban textos como `kubectl delete namespace prod`, `aws iam create-policy` y `rm -r x`. No se ejecutó nada (solo los clasifica un test), pero la regla L-078 pide que esos textos pasen solo por Write/Edit.
+- Causa raíz: usé la vía de "ediciones mecánicas con python" de CLAUDE.md para ahorrar pasos y no separé el texto peligroso del script.
+- Regla: un test que contiene un comando R3 o un payload de ataque se escribe con Write/Edit, aunque el resto de la edición sea mecánica; el here-doc de python solo para código sin esos textos.
+- Trigger: una edición por shell cuyo contenido incluye un caso de `risk_cases`, un comando de borrado, IAM o secretos.
+- Aplicaciones: 1 (QA de E6-S3)
