@@ -68,39 +68,89 @@ pub struct AgentPush {
     pub after: String,
 }
 
-/// Último push de cada rama hecho por la identidad del agente (`subject.self_actor`, que
-/// ingress solo pone tras verificar la firma del webhook) en `repo` desde que empezó la
-/// corrida, con la hora de la base en los dos lados. El commit lo dice la forja, no el agente,
-/// y un evento de GitHub que no es su push (un `check_suite` de otro commit, un push humano)
-/// nunca decide qué se verifica (E8-S7). Más de una rama: quien llama decide (ambiguo).
-pub async fn agent_pushes(
-    conn: &mut PgConnection,
-    run_id: RunId,
-    repo: &str,
-) -> Result<Vec<AgentPush>, StoreError> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT DISTINCT ON (e.payload ->> 'ref') e.payload ->> 'ref', e.payload ->> 'after'
-         FROM runs r JOIN events e ON e.tenant_id = r.tenant_id
+/// Condición común de "push propio de la corrida": la identidad del agente (`subject.self_actor`,
+/// que ingress solo pone tras verificar la firma del webhook), el tenant de la corrida y la
+/// ventana `[started_at, ended_at + gracia]` con la hora de la base en los dos lados (E8-S8, D3:
+/// antes no tenía tope y el push de una corrida posterior contaba). La gracia cubre el webhook que
+/// llega después de que terminó la corrida; mientras la corrida no terminó, el tope es `now()`.
+/// `$1` es la corrida y `$3` la gracia en segundos.
+const OWN_PUSH: &str = "FROM runs r JOIN events e ON e.tenant_id = r.tenant_id
          WHERE r.id = $1
            AND e.source = 'github' AND e.kind = 'push'
            AND e.subject -> 'self_actor' = 'true'::jsonb
-           AND e.subject ->> 'repo' = $2
            AND e.received_at >= r.started_at
+           AND e.received_at <= COALESCE(r.ended_at, now()) + make_interval(secs => $3)
            AND jsonb_typeof(e.payload -> 'ref') = 'string'
            AND jsonb_typeof(e.payload -> 'after') = 'string'
            AND e.payload ->> 'after' ~ '^([0-9a-f]{40}|[0-9a-f]{64})$'
            AND e.payload ->> 'after' !~ '^0+$'
-           AND e.payload -> 'deleted' IS DISTINCT FROM 'true'::jsonb
-         ORDER BY e.payload ->> 'ref', e.seq DESC",
-    )
+           AND e.payload -> 'deleted' IS DISTINCT FROM 'true'::jsonb";
+
+/// Último push de cada rama hecho por la identidad del agente en `repo` durante la corrida
+/// ([`OWN_PUSH`]). El commit lo dice la forja, no el agente, y un evento de GitHub que no es su
+/// push (un `check_suite` de otro commit, un push humano) nunca decide qué se verifica (E8-S7).
+/// Más de una rama: quien llama decide (ambiguo).
+pub async fn agent_pushes(
+    conn: &mut PgConnection,
+    run_id: RunId,
+    repo: &str,
+    grace: std::time::Duration,
+) -> Result<Vec<AgentPush>, StoreError> {
+    let rows: Vec<(String, String)> = sqlx::query_as(&format!(
+        "SELECT DISTINCT ON (e.payload ->> 'ref') e.payload ->> 'ref', e.payload ->> 'after'
+         {OWN_PUSH} AND e.subject ->> 'repo' = $2
+         ORDER BY e.payload ->> 'ref', e.seq DESC"
+    ))
     .bind(run_id.as_uuid())
     .bind(repo)
+    .bind(grace.as_secs_f64())
     .fetch_all(conn)
     .await?;
     Ok(rows
         .into_iter()
         .map(|(git_ref, after)| AgentPush { git_ref, after })
         .collect())
+}
+
+/// `after` de CADA push propio de la corrida ([`OWN_PUSH`]), de todas las ramas, en `repo` o en
+/// cualquiera (`None`), por orden de llegada y sin repetir (E8-S8, D1): lo publicado que el
+/// `diff` compara contra la base. Un force-push no borra lo que ya se publicó.
+pub async fn agent_push_commits(
+    conn: &mut PgConnection,
+    run_id: RunId,
+    repo: Option<&str>,
+    grace: std::time::Duration,
+) -> Result<Vec<String>, StoreError> {
+    Ok(sqlx::query_scalar(&format!(
+        "SELECT after FROM (
+             SELECT e.payload ->> 'after' AS after, min(e.seq) AS first
+             {OWN_PUSH} AND ($2::text IS NULL OR e.subject ->> 'repo' = $2)
+             GROUP BY 1
+         ) p ORDER BY first"
+    ))
+    .bind(run_id.as_uuid())
+    .bind(repo)
+    .bind(grace.as_secs_f64())
+    .fetch_all(conn)
+    .await?)
+}
+
+/// Mayor clase de riesgo (`R0`..`R3`) de las decisiones `allow` de la política en la correlación
+/// del issue (`policy.decided`, ADR-0038): un issue R1 cuyo agente ejecutó algo R2 es un cambio
+/// R2 para la verificación (E8-S8, D4).
+pub async fn max_allowed_risk(
+    conn: &mut PgConnection,
+    correlation_id: CorrelationId,
+) -> Result<Option<String>, StoreError> {
+    Ok(sqlx::query_scalar(
+        "SELECT max(e.payload ->> 'risk') FROM events e
+         WHERE e.kind = 'policy.decided' AND e.source = 'internal'
+           AND e.correlation_id = $1 AND e.payload ->> 'decision' = 'allow'
+           AND e.payload ->> 'risk' IN ('R0', 'R1', 'R2', 'R3')",
+    )
+    .bind(correlation_id.as_uuid())
+    .fetch_one(conn)
+    .await?)
 }
 
 /// Lease de la verificación de `run_id` (E8-S7): nace con la transición a `verifying`.

@@ -102,6 +102,14 @@ pub struct WorkerConfig {
     /// Logins de la identidad del agente en la forja (`AK_GITHUB_SELF_LOGINS`, los mismos que
     /// ingress): su aprobación de un PR nunca cuenta como revisión humana (E8-S5).
     pub github_self_logins: Vec<String>,
+    /// Ids de las apps de GitHub de la plataforma (`AK_GITHUB_SELF_APP_IDS`, los mismos que
+    /// ingress): un check requerido atado a una de ellas lo podría crear el propio agente con su
+    /// token, así que un rol así no arranca (E8-S8).
+    pub github_self_app_ids: Vec<u64>,
+    /// Cuánto después de que termina la corrida puede llegar el webhook de un push suyo
+    /// (`AK_PUSH_WEBHOOK_GRACE_SECS`, 300): la ventana de los pushes propios es
+    /// `[started_at, ended_at + gracia]` (E8-S8).
+    pub push_webhook_grace: Duration,
     /// Tope para que llegue el webhook del merge una vez que la forja lo aceptó
     /// (`AK_MERGE_CONFIRM_TIMEOUT_SECS`, 1800); vencido, el issue queda bloqueado.
     pub merge_confirm_timeout: Duration,
@@ -508,6 +516,21 @@ impl WorkerConfig {
                 .unwrap_or_else(|| "https://api.github.com".to_owned()),
             github_token: get("AK_GITHUB_TOKEN"),
             ci_poll_interval: Duration::from_secs(positive("AK_CI_POLL_SECS", 15)?),
+            github_self_app_ids: match get("AK_GITHUB_SELF_APP_IDS") {
+                None => Vec::new(),
+                Some(v) => v
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        s.parse::<u64>().map_err(|_| ConfigError::Invalid {
+                            name: "AK_GITHUB_SELF_APP_IDS",
+                            value: v.clone(),
+                        })
+                    })
+                    .collect::<Result<_, _>>()?,
+            },
+            push_webhook_grace: Duration::from_secs(positive("AK_PUSH_WEBHOOK_GRACE_SECS", 300)?),
             github_self_logins: get("AK_GITHUB_SELF_LOGINS")
                 .map(|v| {
                     v.split(',')

@@ -5,8 +5,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use ak_domain::RiskClass;
 use serde::Deserialize;
 
+use crate::spec::RequiredCheck;
 use crate::{BoxFuture, CheckResult, FailReason, Verifier, VerifyContext};
 
 /// Tope del cuerpo de una respuesta (100 check runs entran holgados).
@@ -20,6 +22,24 @@ pub struct CheckRun {
     /// `queued`, `in_progress`, `completed`...
     pub status: String,
     pub conclusion: Option<String>,
+    /// App de GitHub que publicó el check (E8-S8: un requerido se ata a su `app.id`).
+    #[serde(default)]
+    pub app: Option<CheckApp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct CheckApp {
+    pub id: u64,
+}
+
+impl CheckRun {
+    fn app_id(&self) -> Option<u64> {
+        self.app.as_ref().map(|a| a.id)
+    }
+
+    fn is(&self, required: &RequiredCheck) -> bool {
+        self.name == required.name && self.app_id() == Some(required.app_id)
+    }
 }
 
 /// Puerto de la forja: los tests usan un GitHub falso local, nunca el real.
@@ -131,6 +151,14 @@ pub enum HeadRef {
 /// GitHub con `subject.self_actor`); los tests, con un valor fijo.
 pub trait HeadRefSource: Send + Sync {
     fn head_ref<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<HeadRef, String>>;
+
+    /// `after` de CADA push propio de la corrida (todas las ramas, no solo el último de cada
+    /// una), en `repo` o en cualquiera (`None`): lo publicado que el `diff` también compara
+    /// contra la base (E8-S8). Un force-push no borra lo que ya se publicó.
+    fn pushed_commits<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<String>, String>>;
 }
 
 /// Commit fijo (o ninguno): para tests y verificaciones sin forja.
@@ -143,12 +171,19 @@ impl HeadRefSource for Option<String> {
             })
         })
     }
+
+    fn pushed_commits<'a>(
+        &'a self,
+        _repo: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<String>, String>> {
+        Box::pin(async move { Ok(self.iter().cloned().collect()) })
+    }
 }
 
 pub struct GithubChecks {
     pub name: String,
     pub repo: String,
-    pub required_checks: Vec<String>,
+    pub required_checks: Vec<RequiredCheck>,
     pub source: Arc<dyn ChecksSource>,
     pub timeout: Duration,
     pub poll_interval: Duration,
@@ -164,11 +199,13 @@ enum Ci {
 }
 
 /// Un check terminado en algo distinto de `success`/`neutral`/`skipped` es rojo; un check
-/// requerido tiene que terminar en `success` (un requerido `skipped` también es rojo). Sin
-/// requeridos, hace falta al menos un `success`.
-fn assess(runs: &[CheckRun], required: &[String]) -> Ci {
+/// requerido tiene que terminar en `success` publicado por SU app (un requerido `skipped`
+/// también es rojo; uno con el mismo nombre de otra app no lo cumple, E8-S8). Sin requeridos,
+/// hace falta al menos un `success`.
+fn assess(runs: &[CheckRun], required: &[RequiredCheck]) -> Ci {
     let success =
         |r: &CheckRun| r.status == "completed" && r.conclusion.as_deref() == Some("success");
+    let is_required = |r: &CheckRun| required.iter().any(|q| r.is(q));
     let failed: Vec<String> = runs
         .iter()
         .filter(|r| r.status == "completed")
@@ -176,7 +213,7 @@ fn assess(runs: &[CheckRun], required: &[String]) -> Ci {
             !matches!(
                 r.conclusion.as_deref(),
                 Some("success" | "neutral" | "skipped")
-            ) || (required.contains(&r.name) && !success(r))
+            ) || (is_required(r) && !success(r))
         })
         .map(|r| format!("{} ({})", r.name, r.conclusion.as_deref().unwrap_or("none")))
         .collect();
@@ -188,12 +225,12 @@ fn assess(runs: &[CheckRun], required: &[String]) -> Ci {
         .filter(|r| r.status != "completed")
         .map(|r| r.name.clone())
         .collect();
-    // Un requerido que todavía no aparece: el CI puede no haberlo creado aún.
+    // Un requerido que todavía no aparece (con su app): el CI puede no haberlo creado aún.
     pending.extend(
         required
             .iter()
-            .filter(|name| !runs.iter().any(|r| &r.name == *name))
-            .cloned(),
+            .filter(|q| !runs.iter().any(|r| r.is(q)))
+            .map(|q| format!("{} (app {})", q.name, q.app_id)),
     );
     // Sin checks todavía: el CI puede no haber arrancado.
     if runs.is_empty() || !pending.is_empty() {
@@ -224,6 +261,67 @@ impl Verifier for GithubChecks {
         "github_checks"
     }
 
+    /// E8-S8: para un cambio R2 o más, basta un `success` no alcanza (un check rápido verde
+    /// antes de que el CI encole el resto daba verde): el rol tiene que declarar los requeridos.
+    fn check_risk(&self, risk: RiskClass) -> Option<CheckResult> {
+        (risk >= RiskClass::R2 && self.required_checks.is_empty()).then(|| {
+            self.fail(
+                FailReason::Unverifiable,
+                serde_json::json!({
+                    "repo": self.repo,
+                    "error": "required_checks_missing",
+                    "risk": format!("{risk:?}"),
+                }),
+            )
+        })
+    }
+
+    /// Antes de declarar verde se vuelve a consultar el push (E8-S8, D3): si cambió de commit o
+    /// apareció otra rama mientras se esperaba el CI, el verde es de otro commit.
+    fn recheck<'a>(
+        &'a self,
+        result: CheckResult,
+        ctx: &'a VerifyContext<'a>,
+    ) -> BoxFuture<'a, CheckResult> {
+        Box::pin(async move {
+            if !result.passed {
+                return result;
+            }
+            let Some(sha) = result.evidence["sha"].as_str().map(str::to_owned) else {
+                return self.fail(
+                    FailReason::MissingRef,
+                    serde_json::json!({ "repo": self.repo, "error": "invalid_sha" }),
+                );
+            };
+            match ctx.head_ref.head_ref(&self.repo).await {
+                Ok(HeadRef::Pushed(now)) if now.eq_ignore_ascii_case(&sha) => result,
+                Ok(HeadRef::Ambiguous(refs)) => self.fail(
+                    FailReason::MissingRef,
+                    serde_json::json!({
+                        "repo": self.repo,
+                        "sha": sha,
+                        "error": "ambiguous_push",
+                        "refs": refs.iter().take(MAX_LISTED).collect::<Vec<_>>(),
+                    }),
+                ),
+                Ok(HeadRef::Pushed(now)) => self.fail(
+                    FailReason::MissingRef,
+                    serde_json::json!({
+                        "repo": self.repo, "sha": sha, "error": "push_changed", "now": now,
+                    }),
+                ),
+                Ok(HeadRef::Missing) => self.fail(
+                    FailReason::MissingRef,
+                    serde_json::json!({ "repo": self.repo, "sha": sha, "error": "push_changed" }),
+                ),
+                Err(error) => self.fail(
+                    FailReason::MissingRef,
+                    serde_json::json!({ "repo": self.repo, "sha": sha, "error": error }),
+                ),
+            }
+        })
+    }
+
     fn verify<'a>(&'a self, ctx: &'a VerifyContext<'a>) -> BoxFuture<'a, CheckResult> {
         Box::pin(async move {
             let deadline = tokio::time::Instant::now() + self.timeout;
@@ -231,6 +329,9 @@ impl Verifier for GithubChecks {
             let mut pending = Vec::new();
             let mut sha: Option<String> = None;
             loop {
+                if ctx.sandbox.is_cancelled() {
+                    return crate::cancelled(&self.name, self.kind());
+                }
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 // El commit se vuelve a consultar en cada vuelta: el webhook del push puede
                 // llegar después de que termine la corrida, y un push nuevo reemplaza al viejo.
@@ -340,12 +441,22 @@ impl Verifier for GithubChecks {
 mod tests {
     use super::*;
 
+    const APP: u64 = 15368;
+
     fn run(name: &str, status: &str, conclusion: Option<&str>) -> CheckRun {
         CheckRun {
             name: name.into(),
             status: status.into(),
             conclusion: conclusion.map(str::to_owned),
+            app: Some(CheckApp { id: APP }),
         }
+    }
+
+    fn req(name: &str) -> Vec<RequiredCheck> {
+        vec![RequiredCheck {
+            name: name.into(),
+            app_id: APP,
+        }]
     }
 
     #[test]
@@ -390,11 +501,11 @@ mod tests {
             run("b", "completed", Some("neutral")),
         ];
         assert_eq!(assess(&skipped, &[]), Ci::NoSuccess(2));
-        let required = vec!["test".to_owned()];
+        let required = req("test");
         let lint_only = [run("lint", "completed", Some("success"))];
         assert_eq!(
             assess(&lint_only, &required),
-            Ci::Pending(vec!["test".to_owned()])
+            Ci::Pending(vec![format!("test (app {APP})")])
         );
         let test_skipped = [
             run("lint", "completed", Some("success")),
@@ -409,5 +520,34 @@ mod tests {
             run("test", "completed", Some("success")),
         ];
         assert_eq!(assess(&both, &required), Ci::Green(2));
+    }
+
+    /// E8-S8 (D4): un requerido lo cumple solo un `success` de SU app. Un check con el mismo
+    /// nombre creado por otra app (un token con `checks:write`) no lo cumple; si falla, es rojo
+    /// igual que cualquier check.
+    #[test]
+    fn a_required_check_only_counts_from_its_app() {
+        let required = req("test");
+        let mut forged = run("test", "completed", Some("success"));
+        forged.app = Some(CheckApp { id: 999 });
+        let lint = run("lint", "completed", Some("success"));
+        assert_eq!(
+            assess(&[forged.clone(), lint.clone()], &required),
+            Ci::Pending(vec![format!("test (app {APP})")])
+        );
+        let mut anonymous = forged.clone();
+        anonymous.app = None;
+        assert!(matches!(
+            assess(&[anonymous, lint.clone()], &required),
+            Ci::Pending(_)
+        ));
+        let real = run("test", "completed", Some("success"));
+        assert_eq!(
+            assess(&[forged.clone(), real, lint], &required),
+            Ci::Green(3)
+        );
+        let mut forged_red = forged;
+        forged_red.conclusion = Some("failure".into());
+        assert!(matches!(assess(&[forged_red], &required), Ci::Red(_)));
     }
 }

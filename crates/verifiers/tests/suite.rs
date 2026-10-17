@@ -212,6 +212,8 @@ fn diff_spec(base: &str, forbidden: &[&str], max_lines: Option<u64>) -> Verifier
         forbidden_paths: forbidden.iter().map(|s| s.to_string()).collect(),
         max_files: None,
         max_changed_lines: max_lines,
+        max_changed_bytes: None,
+        repo: None,
         timeout_secs: None,
     }
 }
@@ -728,6 +730,8 @@ async fn a_new_nested_repo_counts_its_files() {
         forbidden_paths: forbidden.iter().map(|s| s.to_string()).collect(),
         max_files: Some(10),
         max_changed_lines: None,
+        max_changed_bytes: None,
+        repo: None,
         timeout_secs: None,
     };
     let dir = base_repo();
@@ -790,6 +794,11 @@ async fn check_runs(
         ("acme", "partial") => serde_json::json!([
             {"name": "lint", "status": "completed", "conclusion": "success"},
         ]),
+        // E8-S8: `test` lo publicó otra app (un token con `checks:write`).
+        ("acme", "forged") => serde_json::json!([
+            {"name": "lint", "status": "completed", "conclusion": "success"},
+            {"name": "test", "status": "completed", "conclusion": "success", "app": {"id": 999}},
+        ]),
         ("acme", "down") => {
             return (
                 axum::http::StatusCode::BAD_GATEWAY,
@@ -799,6 +808,12 @@ async fn check_runs(
         _ => panic!("repo inesperado {owner}/{repo}"),
     };
     assert_eq!(sha.len(), 40);
+    let mut runs = runs;
+    for run in runs.as_array_mut().unwrap() {
+        if run.get("app").is_none() {
+            run["app"] = serde_json::json!({ "id": CI_APP });
+        }
+    }
     let total = runs.as_array().unwrap().len();
     (
         axum::http::StatusCode::OK,
@@ -823,6 +838,8 @@ async fn fake_github() -> String {
 }
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+/// App de CI que publica los checks del GitHub falso.
+const CI_APP: u64 = 15368;
 
 #[tokio::test]
 async fn github_ci_red_green_pending_and_missing_ref() {
@@ -896,7 +913,13 @@ async fn github_ci_needs_a_success_or_the_required_checks() {
     let ci = |repo: &str, required: &[&str]| VerifierSpec::GithubChecks {
         name: "ci".into(),
         repo: format!("acme/{repo}"),
-        required_checks: required.iter().map(|s| s.to_string()).collect(),
+        required_checks: required
+            .iter()
+            .map(|s| ak_verifiers::RequiredCheck {
+                name: s.to_string(),
+                app_id: CI_APP,
+            })
+            .collect(),
         timeout_secs: Some(1),
     };
     let run = |spec: VerifierSpec| {
@@ -917,12 +940,20 @@ async fn github_ci_needs_a_success_or_the_required_checks() {
     assert_eq!(partial.reasons(), vec![FailReason::Timeout], "{partial:?}");
     assert_eq!(
         partial.checks[0].evidence["pending"],
-        serde_json::json!(["test"])
+        serde_json::json!([format!("test (app {CI_APP})")])
     );
     assert!(run(ci("partial", &["lint"])).await.passed);
     // Un requerido `skipped` es rojo.
     let req_skipped = run(ci("skipped", &["docs"])).await;
     assert_eq!(req_skipped.reasons(), vec![FailReason::CiFailed]);
+    // E8-S8 (D4): un `test` verde de otra app no cumple el requerido.
+    let forged = run(ci("forged", &["test"])).await;
+    assert_eq!(forged.reasons(), vec![FailReason::Timeout], "{forged:?}");
+    assert_eq!(
+        forged.checks[0].evidence["pending"],
+        serde_json::json!([format!("test (app {CI_APP})")])
+    );
+    assert!(run(ci("forged", &["lint"])).await.passed);
 }
 
 /// El commit es el del push del agente y puede llegar después de que termina la corrida: se
@@ -944,6 +975,13 @@ async fn github_ci_waits_for_the_agent_push_and_rejects_ambiguity() {
                 })
             })
         }
+
+        fn pushed_commits<'a>(
+            &'a self,
+            _repo: Option<&'a str>,
+        ) -> ak_verifiers::BoxFuture<'a, Result<Vec<String>, String>> {
+            Box::pin(async move { Ok(vec![SHA.to_owned()]) })
+        }
     }
     struct TwoBranches;
     impl ak_verifiers::HeadRefSource for TwoBranches {
@@ -957,6 +995,13 @@ async fn github_ci_waits_for_the_agent_push_and_rejects_ambiguity() {
                     "refs/heads/b".into(),
                 ]))
             })
+        }
+
+        fn pushed_commits<'a>(
+            &'a self,
+            _repo: Option<&'a str>,
+        ) -> ak_verifiers::BoxFuture<'a, Result<Vec<String>, String>> {
+            Box::pin(async move { Ok(Vec::new()) })
         }
     }
     let url = fake_github().await;
@@ -1004,6 +1049,8 @@ async fn a_nested_repo_replaced_by_a_symlink_fails_closed() {
         forbidden_paths: Vec::new(),
         max_files: Some(10),
         max_changed_lines: None,
+        max_changed_bytes: None,
+        repo: None,
         timeout_secs: None,
     };
     let dir = base_repo();
@@ -1029,4 +1076,377 @@ async fn a_nested_repo_replaced_by_a_symlink_fails_closed() {
     std::fs::remove_file(&nested).unwrap();
     let v = check(&spec, repo, &pins).await;
     assert_eq!(v.reasons(), vec![FailReason::DiffUnavailable], "{v:?}");
+}
+
+// --- E8-S8: verificar lo publicado ---------------------------------------------------------
+
+/// Pushes propios de la corrida según la forja. `late`: las primeras consultas no ven nada (el
+/// webhook todavía no llegó). `heads`: lo que devuelve `head_ref` en cada consulta (el último
+/// se repite).
+struct Published {
+    shas: Vec<String>,
+    late: usize,
+    calls: AtomicUsize,
+    heads: Vec<ak_verifiers::HeadRef>,
+    head_calls: AtomicUsize,
+    repos: std::sync::Mutex<Vec<Option<String>>>,
+}
+
+impl Published {
+    fn new(shas: &[&str]) -> Self {
+        Self {
+            shas: shas.iter().map(|s| s.to_string()).collect(),
+            late: 0,
+            calls: AtomicUsize::new(0),
+            heads: Vec::new(),
+            head_calls: AtomicUsize::new(0),
+            repos: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl ak_verifiers::HeadRefSource for Published {
+    fn head_ref<'a>(
+        &'a self,
+        _repo: &'a str,
+    ) -> ak_verifiers::BoxFuture<'a, Result<ak_verifiers::HeadRef, String>> {
+        Box::pin(async move {
+            let n = self.head_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.heads[n.min(self.heads.len() - 1)].clone())
+        })
+    }
+
+    fn pushed_commits<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+    ) -> ak_verifiers::BoxFuture<'a, Result<Vec<String>, String>> {
+        Box::pin(async move {
+            self.repos.lock().unwrap().push(repo.map(str::to_owned));
+            if self.calls.fetch_add(1, Ordering::SeqCst) < self.late {
+                return Ok(Vec::new());
+            }
+            Ok(self.shas.clone())
+        })
+    }
+}
+
+async fn check_published(
+    spec: &VerifierSpec,
+    repo: &Path,
+    pins: &BasePins,
+    published: &Published,
+) -> ak_verifiers::Verdict {
+    let exec = sandbox(repo);
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: published,
+        base_pins: pins,
+    };
+    Suite::from_specs(std::slice::from_ref(spec), &deps("http://127.0.0.1:9"))
+        .run(&RunOutcome::Completed, &ctx)
+        .await
+}
+
+/// Commitea un cambio en `infra/prod/` (lo que el agente empuja) y devuelve el commit.
+fn forbidden_commit(repo: &Path) -> String {
+    write(repo, "infra/prod/main.tf", "p\npublicado\n");
+    git(repo, &["commit", "-q", "-am", "publicado"]);
+    git_out(repo, &["rev-parse", "HEAD"])
+}
+
+/// QA de E8-S7 (D1): el agente empuja un commit que toca `forbidden_paths` y después deja un
+/// `HEAD` y un árbol limpios (`commit --amend`, otra rama, HEAD despegado, `reset --soft` +
+/// `stash`). Sin mirar lo publicado el diff pasaba; ahora compara la base contra cada push.
+#[tokio::test]
+async fn a_pushed_commit_hidden_from_head_is_still_diffed() {
+    let spec = diff_spec("main", &["infra/prod/"], None);
+    type Hide = fn(&Path);
+    let hides: [(&str, Hide); 4] = [
+        ("amend", |repo| {
+            write(repo, "infra/prod/main.tf", "p\n");
+            git(
+                repo,
+                &["commit", "-q", "--amend", "--allow-empty", "-am", "limpio"],
+            );
+        }),
+        ("otra rama", |repo| {
+            git(repo, &["branch", "-q", "publicada"]);
+            git(repo, &["checkout", "-q", "-B", "main", "HEAD~1"]);
+        }),
+        ("HEAD despegado", |repo| {
+            git(repo, &["checkout", "-q", "--detach", "HEAD~1"]);
+        }),
+        ("reset --soft + stash", |repo| {
+            git(repo, &["reset", "-q", "--soft", "HEAD~1"]);
+            git(repo, &["stash", "-q"]);
+        }),
+    ];
+    for (via, hide) in hides {
+        let dir = base_repo();
+        let repo = dir.path();
+        let pins = pin(&spec, repo).await;
+        let base = git_out(repo, &["rev-parse", "HEAD"]);
+        let published = forbidden_commit(repo);
+        hide(repo);
+        assert_eq!(
+            git_out(repo, &["diff", "--stat", &base, "HEAD"]),
+            "",
+            "{via}: HEAD tiene que quedar como la base"
+        );
+        // Sin mirar lo publicado, el diff pasa (la vía de QA).
+        let blind = check_published(&spec, repo, &pins, &Published::new(&[])).await;
+        assert!(blind.passed, "{via}: {blind:?}");
+        let v = check_published(&spec, repo, &pins, &Published::new(&[&published])).await;
+        assert_eq!(forbidden_paths(&v), vec!["infra/prod/main.tf"], "{via}");
+        assert_eq!(
+            v.checks[0].evidence["pushed"],
+            serde_json::json!([published])
+        );
+    }
+}
+
+/// D1: un commit empujado que no está en el repo local no se puede comparar: falla cerrado.
+/// El repo del spec acota los pushes que se miran.
+#[tokio::test]
+async fn a_pushed_commit_missing_locally_fails_closed() {
+    let dir = base_repo();
+    let repo = dir.path();
+    let spec = VerifierSpec::Diff {
+        name: "diff".into(),
+        dir: ".".into(),
+        base: "main".into(),
+        forbidden_paths: vec!["infra/prod/".into()],
+        max_files: None,
+        max_changed_lines: None,
+        max_changed_bytes: None,
+        repo: Some("acme/api".into()),
+        timeout_secs: None,
+    };
+    let pins = pin(&spec, repo).await;
+    let published = Published::new(&[&"ab".repeat(20)]);
+    let v = check_published(&spec, repo, &pins, &published).await;
+    assert_eq!(v.reasons(), vec![FailReason::DiffUnavailable], "{v:?}");
+    assert_eq!(v.checks[0].evidence["error"], "pushed_commit_missing");
+    assert!(
+        published
+            .repos
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| r.as_deref() == Some("acme/api"))
+    );
+    // Un id que no es un commit válido también falla cerrado.
+    let v = check_published(&spec, repo, &pins, &Published::new(&["main"])).await;
+    assert_eq!(v.reasons(), vec![FailReason::DiffUnavailable], "{v:?}");
+}
+
+/// D1: el webhook del push llega después de que corrió el diff (el CI lo espera, el diff no).
+/// La segunda mirada de la suite lo ve y repite el diff con el commit publicado.
+#[tokio::test]
+async fn a_late_push_webhook_reruns_the_diff() {
+    let spec = diff_spec("main", &["infra/prod/"], None);
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec, repo).await;
+    let published_sha = forbidden_commit(repo);
+    git(repo, &["checkout", "-q", "--detach", "HEAD~1"]);
+    let mut late = Published::new(&[&published_sha]);
+    late.late = 1;
+    let v = check_published(&spec, repo, &pins, &late).await;
+    assert_eq!(forbidden_paths(&v), vec!["infra/prod/main.tf"]);
+    assert!(late.calls.load(Ordering::SeqCst) >= 2);
+}
+
+/// QA de E8-S7 (D2): un archivo de 3 MB en una sola línea contaba 1 en `max_changed_lines`.
+/// El tope de bytes cuenta los bytes de las líneas cambiadas, y una línea de contenido que
+/// imita una cabecera del diff (`--- a/`, `+++ b/`, `diff --git`) no deja de contar.
+#[tokio::test]
+async fn the_changed_bytes_cap_sees_a_single_huge_line() {
+    let spec = |max_bytes: Option<u64>| VerifierSpec::Diff {
+        name: "diff".into(),
+        dir: ".".into(),
+        base: "main".into(),
+        forbidden_paths: Vec::new(),
+        max_files: None,
+        max_changed_lines: Some(10),
+        max_changed_bytes: max_bytes,
+        repo: None,
+        timeout_secs: None,
+    };
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec(None), repo).await;
+    let huge = "x".repeat(3 * 1024 * 1024);
+    write(repo, "dist/min.js", &format!("{huge}\n"));
+    let v = check(&spec(None), repo, &pins).await;
+    assert!(v.passed, "sin tope de bytes, una línea pasa: {v:?}");
+    let v = check(&spec(Some(1_000_000)), repo, &pins).await;
+    assert_eq!(v.reasons(), vec![FailReason::DiffTooLarge], "{v:?}");
+    assert!(
+        v.checks[0].evidence["changed_bytes"].as_u64().unwrap() >= 3 * 1024 * 1024,
+        "{v:?}"
+    );
+    assert_eq!(v.checks[0].evidence["changed_lines"], 1);
+    // Commiteado y borrado del árbol: también cuenta (unión con HEAD).
+    git(repo, &["add", "dist/min.js"]);
+    git(repo, &["commit", "-q", "-m", "min"]);
+    std::fs::remove_file(repo.join("dist/min.js")).unwrap();
+    let v = check(&spec(Some(1_000_000)), repo, &pins).await;
+    assert_eq!(v.reasons(), vec![FailReason::DiffTooLarge], "{v:?}");
+
+    // Líneas de contenido que imitan cabeceras: cuentan igual.
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec(None), repo).await;
+    let fake = |head: &str| format!("{head}{}\n", "y".repeat(400_000));
+    let original = format!(
+        "{}{}{}",
+        fake("-- a/a.txt "),
+        fake("++ b/a.txt "),
+        fake("diff --git a/x b/x ")
+    );
+    write(repo, "a.txt", &original);
+    let v = check(&spec(Some(1_000_000)), repo, &pins).await;
+    assert_eq!(v.reasons(), vec![FailReason::DiffTooLarge], "{v:?}");
+    assert!(v.checks[0].evidence["changed_bytes"].as_u64().unwrap() >= 1_200_000);
+    // Y borradas (el diff las muestra con el indicador de borrado).
+    git(repo, &["add", "a.txt"]);
+    git(repo, &["commit", "-q", "-m", "a"]);
+    let pins = pin(&spec(None), repo).await;
+    write(repo, "a.txt", "");
+    let v = check(&spec(Some(1_000_000)), repo, &pins).await;
+    assert_eq!(v.reasons(), vec![FailReason::DiffTooLarge], "{v:?}");
+    // Una edición chica en un archivo grande no paga el archivo entero.
+    write(repo, "a.txt", &format!("{original}otra\n"));
+    let v = check(&spec(Some(1_000)), repo, &pins).await;
+    assert!(v.passed, "{v:?}");
+}
+
+/// D4: en un cambio R2, `github_checks` sin `required_checks` no alcanza (bastaba un
+/// `success` rápido): falla sin consultar la forja.
+#[tokio::test]
+async fn r2_needs_required_checks() {
+    let url = fake_github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let exec = sandbox(dir.path());
+    let head = Some(SHA.to_owned());
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &head,
+        base_pins: &BasePins::new(),
+    };
+    let ci = |required: Vec<ak_verifiers::RequiredCheck>| VerifierSpec::GithubChecks {
+        name: "ci".into(),
+        repo: "acme/partial".into(),
+        required_checks: required,
+        timeout_secs: Some(2),
+    };
+    let lint = vec![ak_verifiers::RequiredCheck {
+        name: "lint".into(),
+        app_id: CI_APP,
+    }];
+    let run = |spec: VerifierSpec, risk| {
+        let url = url.clone();
+        let ctx = &ctx;
+        async move {
+            Suite::from_specs(&[spec], &deps(&url))
+                .with_risk(risk)
+                .run(&RunOutcome::Completed, ctx)
+                .await
+        }
+    };
+    assert!(run(ci(Vec::new()), ak_domain::RiskClass::R1).await.passed);
+    let v = run(ci(Vec::new()), ak_domain::RiskClass::R2).await;
+    assert_eq!(v.reasons(), vec![FailReason::Unverifiable], "{v:?}");
+    assert_eq!(v.checks[0].evidence["error"], "required_checks_missing");
+    assert!(run(ci(lint.clone()), ak_domain::RiskClass::R2).await.passed);
+    assert!(run(ci(lint), ak_domain::RiskClass::R3).await.passed);
+}
+
+/// D3: antes de declarar verde se vuelve a consultar el push. Si mientras se esperaba el CI
+/// apareció otro commit en la rama u otra rama, el verde es de otro commit: falla cerrado.
+#[tokio::test]
+async fn ci_green_is_rechecked_against_the_push() {
+    let url = fake_github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let exec = sandbox(dir.path());
+    let spec = VerifierSpec::GithubChecks {
+        name: "ci".into(),
+        repo: "acme/partial".into(),
+        required_checks: vec![ak_verifiers::RequiredCheck {
+            name: "lint".into(),
+            app_id: CI_APP,
+        }],
+        timeout_secs: Some(2),
+    };
+    let other = "fe".repeat(20);
+    for (later, error) in [
+        (ak_verifiers::HeadRef::Pushed(other.clone()), "push_changed"),
+        (
+            ak_verifiers::HeadRef::Ambiguous(vec!["refs/heads/a".into(), "refs/heads/b".into()]),
+            "ambiguous_push",
+        ),
+    ] {
+        let mut source = Published::new(&[]);
+        source.heads = vec![ak_verifiers::HeadRef::Pushed(SHA.to_owned()), later];
+        let ctx = VerifyContext {
+            sandbox: &exec,
+            head_ref: &source,
+            base_pins: &BasePins::new(),
+        };
+        let v = Suite::from_specs(std::slice::from_ref(&spec), &deps(&url))
+            .run(&RunOutcome::Completed, &ctx)
+            .await;
+        assert_eq!(v.reasons(), vec![FailReason::MissingRef], "{v:?}");
+        assert_eq!(v.checks[0].evidence["error"], error);
+    }
+    // Mismo push: verde.
+    let mut same = Published::new(&[]);
+    same.heads = vec![ak_verifiers::HeadRef::Pushed(SHA.to_owned())];
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &same,
+        base_pins: &BasePins::new(),
+    };
+    let v = Suite::from_specs(std::slice::from_ref(&spec), &deps(&url))
+        .run(&RunOutcome::Completed, &ctx)
+        .await;
+    assert!(v.passed, "{v:?}");
+    assert_eq!(v.checks[0].evidence["sha"], SHA);
+}
+
+/// Menor de E8-S8: si el latido de la verificación pierde el lease, lo que está corriendo se
+/// mata y no se lanza nada más.
+#[tokio::test]
+async fn a_cancelled_verification_kills_the_running_verifier() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = ak_drivers::CancelFlag::new();
+    let exec = sandbox(dir.path()).with_cancel(cancel.clone());
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &NO_REF,
+        base_pins: &BasePins::new(),
+    };
+    let specs = [
+        VerifierSpec::Command {
+            name: "lento".into(),
+            run: "sleep 30".into(),
+            timeout_secs: Some(60),
+        },
+        command("despues", "touch corrio"),
+    ];
+    let suite = Suite::from_specs(&specs, &deps("http://127.0.0.1:9"));
+    let started = Instant::now();
+    let cutter = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cancel.cancel();
+    });
+    let v = suite.run(&RunOutcome::Completed, &ctx).await;
+    cutter.await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10), "{v:?}");
+    assert_eq!(
+        v.reasons(),
+        vec![FailReason::VerificationLost, FailReason::VerificationLost]
+    );
+    assert!(!dir.path().join("corrio").exists());
 }

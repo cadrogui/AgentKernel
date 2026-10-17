@@ -257,6 +257,7 @@ async fn obligations_come_from_allow_decisions(pool: PgPool) {
 // --- E8-S7 ---------------------------------------------------------------------------------
 
 const REPO: &str = "acme/api";
+const PUSH_GRACE: Duration = Duration::from_secs(300);
 
 async fn push(app: &PgPool, t: TenantId, repo: &str, git_ref: &str, after: &str, own: bool) {
     let mut e = event(t, "push");
@@ -269,7 +270,7 @@ async fn push(app: &PgPool, t: TenantId, repo: &str, git_ref: &str, after: &str,
 
 async fn pushes(app: &PgPool, lease: &Lease) -> Vec<(String, String)> {
     let mut conn = app.acquire().await.unwrap();
-    verifications::agent_pushes(&mut conn, lease.run_id, REPO)
+    verifications::agent_pushes(&mut conn, lease.run_id, REPO, PUSH_GRACE)
         .await
         .unwrap()
         .into_iter()
@@ -332,6 +333,132 @@ async fn the_ci_commit_is_the_agent_push_during_the_run(pool: PgPool) {
     );
     push(&app, t, REPO, "refs/heads/otra", &"9".repeat(40), true).await;
     assert_eq!(pushes(&app, &lease).await.len(), 2);
+}
+
+async fn commits(app: &PgPool, lease: &Lease, repo: Option<&str>, grace: Duration) -> Vec<String> {
+    let mut conn = app.acquire().await.unwrap();
+    verifications::agent_push_commits(&mut conn, lease.run_id, repo, grace)
+        .await
+        .unwrap()
+}
+
+/// QA de E8-S7 (D3): la ventana de los pushes propios no tenía tope; un push de una corrida
+/// posterior (otra rama, mismo tenant y repo) contaba para esta. Ahora es `[started_at,
+/// ended_at + gracia]`: la gracia cubre el webhook tardío del push propio.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn agent_pushes_end_with_the_run_plus_grace(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let s = scheduler(&app);
+    let t = tenant();
+    let lease = verifying(&s, &app, t).await;
+    // Llega después de que terminó la corrida (la de otra corrida posterior, o el webhook
+    // tardío de esta): sin gracia no cuenta; con gracia, sí.
+    push(
+        &app,
+        t,
+        REPO,
+        "refs/heads/otra-corrida",
+        &"a".repeat(40),
+        true,
+    )
+    .await;
+    let mut conn = app.acquire().await.unwrap();
+    let none = verifications::agent_pushes(&mut conn, lease.run_id, REPO, Duration::ZERO)
+        .await
+        .unwrap();
+    drop(conn);
+    assert!(none.is_empty(), "{none:?}");
+    assert!(commits(&app, &lease, None, Duration::ZERO).await.is_empty());
+    assert_eq!(pushes(&app, &lease).await.len(), 1);
+    assert_eq!(
+        commits(&app, &lease, None, PUSH_GRACE).await,
+        vec!["a".repeat(40)]
+    );
+}
+
+/// D1: para el diff cuentan TODOS los commits empujados por la corrida (también el que un
+/// force-push reemplazó), por orden de llegada y sin repetir; el repo los acota.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn every_pushed_commit_of_the_run_is_listed(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let s = scheduler(&app);
+    let t = tenant();
+    let lease = verifying(&s, &app, t).await;
+    push(&app, t, REPO, "refs/heads/fix", &"a".repeat(40), true).await;
+    push(&app, t, REPO, "refs/heads/fix", &"b".repeat(40), true).await;
+    push(&app, t, REPO, "refs/heads/fix", &"a".repeat(40), true).await;
+    push(&app, t, REPO, "refs/heads/otra", &"c".repeat(40), true).await;
+    push(&app, t, "acme/otro", "refs/heads/x", &"d".repeat(40), true).await;
+    push(&app, t, REPO, "refs/heads/fix", &"e".repeat(40), false).await;
+    push(
+        &app,
+        tenant(),
+        REPO,
+        "refs/heads/fix",
+        &"f".repeat(40),
+        true,
+    )
+    .await;
+    assert_eq!(
+        commits(&app, &lease, Some(REPO), PUSH_GRACE).await,
+        vec!["a".repeat(40), "b".repeat(40), "c".repeat(40)]
+    );
+    assert_eq!(
+        commits(&app, &lease, None, PUSH_GRACE).await,
+        vec![
+            "a".repeat(40),
+            "b".repeat(40),
+            "c".repeat(40),
+            "d".repeat(40)
+        ]
+    );
+    // El último por rama sigue siendo lo que verifica el CI.
+    assert_eq!(
+        pushes(&app, &lease).await,
+        vec![
+            ("refs/heads/fix".to_owned(), "a".repeat(40)),
+            ("refs/heads/otra".to_owned(), "c".repeat(40)),
+        ]
+    );
+}
+
+/// D4: la clase del cambio para la verificación incluye lo que la política permitió en la
+/// correlación (solo decisiones `allow` con una clase válida).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn the_decided_risk_is_the_max_of_allowed_decisions(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let t = tenant();
+    let mut conn = app.acquire().await.unwrap();
+    let corr = CorrelationId::from_uuid(uuid::Uuid::new_v4());
+    assert_eq!(
+        verifications::max_allowed_risk(&mut conn, corr)
+            .await
+            .unwrap(),
+        None
+    );
+    for (decision, risk) in [
+        ("allow", "R1"),
+        ("deny", "R3"),
+        ("allow", "R9"),
+        ("allow", "R2"),
+        ("approval_required", "R3"),
+    ] {
+        policies::record_decision(
+            &mut conn,
+            t,
+            corr,
+            json!({ "decision": decision, "risk": risk, "reason": "x", "policies": [] }),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        verifications::max_allowed_risk(&mut conn, corr)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("R2")
+    );
 }
 
 const GRACE: Duration = Duration::from_secs(10);

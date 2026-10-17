@@ -24,8 +24,9 @@ use ak_context::{
 };
 use ak_domain::{
     ApprovalId, CacheTtl, CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind,
-    EventSource, IssueId, IssueState, PreviousOutcome, PreviousRun, RawRef, RunId, SessionDecision,
-    SessionInputs, SessionPlan, Subject, TenantId, WakeCause, decide_session, valid_session_ref,
+    EventSource, IssueId, IssueState, PreviousOutcome, PreviousRun, RawRef, RiskClass, RunId,
+    SessionDecision, SessionInputs, SessionPlan, Subject, TenantId, WakeCause, decide_session,
+    valid_session_ref,
 };
 use ak_drivers::{
     BudgetGate, CacheBreakpoints, CancelFlag, Capabilities, ExecutionPort, ExecutionStack,
@@ -444,6 +445,7 @@ impl Worker {
             let role = factory.load_role_file(&path)?;
             let context = RoleContext::load_file(&path)?;
             let specs = ak_verifiers::load_role_file(&path)?;
+            reject_self_app_checks(&path, &specs, &config.github_self_app_ids)?;
             if let Some(spec) = ak_verifiers::merge::load_role_merge(&path, &specs)? {
                 merge_specs.insert(role.name.clone(), spec);
             }
@@ -1587,10 +1589,14 @@ impl Worker {
         if finished.issue == IssueState::Verifying {
             // La verificación tiene su propio lease (E8-S7): el latido la sostiene; si el
             // worker muere, el reaper del scheduler la cierra y el issue vuelve a la cola.
+            // Si el latido pierde el lease, los verificadores en curso se cortan (E8-S8): su
+            // veredicto se descartaría igual y no tienen por qué seguir corriendo.
+            let lost = CancelFlag::new();
             let heartbeat = tokio::spawn(verification_heartbeat_loop(
                 self.scheduler.clone(),
                 lease.clone(),
                 self.scheduler.config().lease.heartbeat_interval(),
+                lost.clone(),
             ));
             let verdict = self
                 .verify(
@@ -1598,7 +1604,8 @@ impl Worker {
                     &issue,
                     &result.outcome,
                     verify_command,
-                    self.verifier_exec(&lease, &paths, &redactor),
+                    self.verifier_exec(&lease, &paths, &redactor)
+                        .with_cancel(lost),
                     &base_pins,
                 )
                 .await;
@@ -1676,20 +1683,32 @@ impl Worker {
         if let Some(cmd) = &verify_command {
             specs.push(VerifierSpec::command("verify_cmd", cmd));
         }
-        let obligations = {
+        let (obligations, decided_risk) = {
             let mut conn = self.pool.acquire().await?;
-            verifications::obligations(&mut conn, issue.correlation_id).await?
+            (
+                verifications::obligations(&mut conn, issue.correlation_id).await?,
+                verifications::max_allowed_risk(&mut conn, issue.correlation_id).await?,
+            )
         };
+        // La clase del cambio es la del issue o la mayor que la política permitió en la
+        // correlación (un issue R1 cuyo agente ejecutó algo R2 es R2, E8-S8).
+        let risk = decided_risk
+            .as_deref()
+            .and_then(parse_risk)
+            .map_or(issue.risk_class, |decided| decided.max(issue.risk_class));
         let head_ref = AgentPushRef {
             pool: self.pool.clone(),
             run_id: lease.run_id,
+            grace: self.config.push_webhook_grace,
         };
         let ctx = VerifyContext {
             sandbox: &exec,
             head_ref: &head_ref,
             base_pins,
         };
-        let suite = Suite::from_specs(&specs, &self.suite_deps).with_obligations(obligations);
+        let suite = Suite::from_specs(&specs, &self.suite_deps)
+            .with_obligations(obligations)
+            .with_risk(risk);
         Ok(suite.run(outcome, &ctx).await)
     }
 
@@ -2733,11 +2752,12 @@ fn split(metered: MeteredRun) -> (RunResult, LedgerStatus) {
 }
 
 /// Commit que empujó el agente durante la corrida (E8-S7): el último `push` firmado de su
-/// identidad al repo del verificador desde que empezó la corrida. Pushes a más de una rama son
-/// ambiguos (falla cerrado).
+/// identidad al repo del verificador dentro de la ventana de la corrida (E8-S8). Pushes a más de
+/// una rama son ambiguos (falla cerrado).
 struct AgentPushRef {
     pool: PgPool,
     run_id: RunId,
+    grace: Duration,
 }
 
 impl HeadRefSource for AgentPushRef {
@@ -2747,12 +2767,64 @@ impl HeadRefSource for AgentPushRef {
     ) -> ak_verifiers::BoxFuture<'a, Result<HeadRef, String>> {
         Box::pin(async move {
             let mut conn = self.pool.acquire().await.map_err(|e| e.to_string())?;
-            let pushes = verifications::agent_pushes(&mut conn, self.run_id, repo)
+            let pushes = verifications::agent_pushes(&mut conn, self.run_id, repo, self.grace)
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(head_ref_from(&pushes))
         })
     }
+
+    fn pushed_commits<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+    ) -> ak_verifiers::BoxFuture<'a, Result<Vec<String>, String>> {
+        Box::pin(async move {
+            let mut conn = self.pool.acquire().await.map_err(|e| e.to_string())?;
+            verifications::agent_push_commits(&mut conn, self.run_id, repo, self.grace)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
+fn parse_risk(risk: &str) -> Option<RiskClass> {
+    match risk {
+        "R0" => Some(RiskClass::R0),
+        "R1" => Some(RiskClass::R1),
+        "R2" => Some(RiskClass::R2),
+        "R3" => Some(RiskClass::R3),
+        _ => None,
+    }
+}
+
+/// Un check requerido atado a una app propia de la plataforma lo puede crear el agente con su
+/// token (`checks:write`): no ata nada, así que el rol no arranca (E8-S8).
+fn reject_self_app_checks(
+    path: &Path,
+    specs: &[VerifierSpec],
+    self_app_ids: &[u64],
+) -> Result<(), WorkerError> {
+    for spec in specs {
+        if let VerifierSpec::GithubChecks {
+            name,
+            required_checks,
+            ..
+        } = spec
+            && let Some(check) = required_checks
+                .iter()
+                .find(|c| self_app_ids.contains(&c.app_id))
+        {
+            return Err(WorkerError::Roles {
+                path: path.display().to_string(),
+                message: format!(
+                    "{name}: el check requerido {:?} está atado a la app {} de la plataforma \
+                     (AK_GITHUB_SELF_APP_IDS): el agente podría crearlo",
+                    check.name, check.app_id
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn head_ref_from(pushes: &[verifications::AgentPush]) -> HeadRef {
@@ -2785,15 +2857,22 @@ mod push_ref_tests {
     }
 }
 
-/// Late el lease de la verificación cada `interval` hasta que la abortan. Si se perdió, no
-/// corta nada: el veredicto tardío lo descarta `record_verification`.
-async fn verification_heartbeat_loop(scheduler: Scheduler, lease: Lease, interval: Duration) {
+/// Late el lease de la verificación cada `interval` hasta que la abortan. Si se perdió, corta
+/// los verificadores en curso (`lost`, E8-S8); el veredicto tardío igual lo descarta
+/// `record_verification`.
+async fn verification_heartbeat_loop(
+    scheduler: Scheduler,
+    lease: Lease,
+    interval: Duration,
+    lost: CancelFlag,
+) {
     loop {
         tokio::time::sleep(interval).await;
         match scheduler.heartbeat_verification(&lease).await {
             Ok(Heartbeat::Extended { .. }) => {}
             Ok(Heartbeat::Lost) => {
-                tracing::warn!(run_id = %lease.run_id, "latido de verificación: lease perdido");
+                tracing::warn!(run_id = %lease.run_id, "latido de verificación: lease perdido, se cortan los verificadores");
+                lost.cancel();
                 return;
             }
             Err(err) => {

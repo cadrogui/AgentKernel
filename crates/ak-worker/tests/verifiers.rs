@@ -40,6 +40,10 @@ const ORIGIN_SHA: &str = "ffffffffffffffffffffffffffffffffffffffff";
 /// El webhook del push del agente (ingress verifica la firma y marca `self_actor`). Llega una y
 /// otra vez mientras dura la prueba, como el push de cada corrida.
 fn agent_pushes(app: PgPool) -> tokio::task::JoinHandle<()> {
+    agent_pushes_of(app, SHA.to_owned())
+}
+
+fn agent_pushes_of(app: PgPool, after: String) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             let push = CanonicalEvent {
@@ -55,7 +59,7 @@ fn agent_pushes(app: PgPool) -> tokio::task::JoinHandle<()> {
                     self_actor: true,
                     ..Subject::default()
                 },
-                payload: json!({ "ref": "refs/heads/fix-7", "after": SHA, "deleted": false }),
+                payload: json!({ "ref": "refs/heads/fix-7", "after": after, "deleted": false }),
                 raw_ref: RawRef::new("github:delivery/push"),
             };
             if let Ok(mut conn) = app.acquire().await {
@@ -385,4 +389,172 @@ async fn a_verification_abandoned_by_a_dead_worker_is_reaped_and_rerun(pool: PgP
         count(&pool, "SELECT count(*) FROM verification_leases").await,
         0
     );
+}
+
+// --- E8-S8 ---------------------------------------------------------------------------------
+
+/// D4: un issue cuyo agente ejecutó algo R2 (decisión `allow` de la política con `risk = R2`)
+/// no se verifica con un `github_checks` sin `required_checks`: falla sin consultar la forja.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn an_r2_change_needs_required_checks(pool: PgPool) {
+    let s = setup("success", None);
+    write_role(
+        &s.roles,
+        &role(
+            "[[verifiers]]\nname = \"ci\"\nkind = \"github_checks\"\nrepo = \"acme/api\"\ntimeout_secs = 5\n",
+        ),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut config = s.config.clone();
+    config.github_api_url = fake_github(Arc::clone(&calls)).await;
+    let (id, correlation) = issue_from_pr(&pool, 1).await;
+    {
+        let app = app_pool(&pool).await;
+        let mut conn = app.acquire().await.unwrap();
+        policies::record_decision(
+            &mut conn,
+            TenantId::INTERNAL,
+            correlation,
+            json!({ "decision": "allow", "reason": "allowed", "risk": "R2", "policies": ["allow-r2-nonprod"] }),
+        )
+        .await
+        .unwrap();
+    }
+    let mut w = worker(&pool, config).await;
+    let pusher = agent_pushes(app_pool(&pool).await);
+    let reports = w.run_until_idle().await.unwrap();
+    pusher.abort();
+
+    let verdict = reports[0].verdict.as_ref().unwrap();
+    assert_eq!(
+        verdict.reasons(),
+        vec![FailReason::Unverifiable],
+        "{verdict:?}"
+    );
+    assert_eq!(
+        verdict.checks[0].evidence["error"],
+        "required_checks_missing"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(issue(&pool, id).await.state, IssueState::Failed);
+}
+
+/// D4: un requerido atado a una app de la plataforma lo podría crear el agente: no arranca.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_required_check_from_a_platform_app_keeps_the_worker_from_starting(pool: PgPool) {
+    let s = setup("success", None);
+    write_role(
+        &s.roles,
+        &role(
+            "[[verifiers]]\nname = \"ci\"\nkind = \"github_checks\"\nrepo = \"acme/api\"\n\
+             required_checks = [{ name = \"test\", app_id = 42 }]\n",
+        ),
+    );
+    let mut config = s.config.clone();
+    config.github_self_app_ids = vec![7, 42];
+    let err = ak_worker::Worker::new(
+        config.clone(),
+        app_pool(&pool).await,
+        ak_scheduler::Metrics::new().unwrap(),
+    )
+    .await
+    .err()
+    .expect("un requerido de una app propia no arranca");
+    assert!(err.to_string().contains("AK_GITHUB_SELF_APP_IDS"), "{err}");
+    config.github_self_app_ids = vec![7];
+    worker(&pool, config).await;
+}
+
+/// Menor de E8-S8: si el latido pierde el lease de la verificación (el reaper la cerró), los
+/// verificadores en curso se cortan en vez de seguir hasta su tope.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn losing_the_verification_lease_cuts_the_running_verifiers(pool: PgPool) {
+    use std::time::{Duration, Instant};
+
+    let s = setup("success", None);
+    let id = common::new_issue(&pool, "verificar", Some("sleep 30"), 1).await;
+    let mut config = s.config.clone();
+    config.lease_ttl = Duration::from_secs(3);
+    config.verify_timeout = Duration::from_secs(60);
+    let mut w = worker(&pool, config).await;
+    // El "reaper" de otro worker: borra el lease apenas existe.
+    let owner = pool.clone();
+    let reaper = tokio::spawn(async move {
+        loop {
+            let _ = sqlx::query("DELETE FROM verification_leases")
+                .execute(&owner)
+                .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let started = Instant::now();
+    let reports = w.run_until_idle().await.unwrap();
+    reaper.abort();
+
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "el verificador siguió hasta su tope: {:?}",
+        started.elapsed()
+    );
+    assert!(reports[0].lease_lost, "{reports:?}");
+    let verdict = reports[0].verdict.as_ref().unwrap();
+    assert_eq!(
+        verdict.reasons(),
+        vec![FailReason::VerificationLost],
+        "{verdict:?}"
+    );
+    assert_ne!(issue(&pool, id).await.state, IssueState::Verifying);
+}
+
+/// D1 de punta a punta: el "agente" commitea un cambio en `infra/prod/`, lo empuja (webhook
+/// firmado con ese `after`) y vuelve su HEAD a la base. El diff lo ve por el push.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_pushed_commit_hidden_from_head_fails_the_diff(pool: PgPool) {
+    let s = setup("success", None);
+    let base = base_commit_id();
+    let publish = BASE_COMMIT.replace("--allow-empty -m base", "-m publicado");
+    let build = format!(
+        "git init -q -b main && {BASE_COMMIT} && mkdir -p infra/prod && echo x > infra/prod/main.tf \
+         && git add infra && {publish}"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new("/bin/sh")
+        .args(["-c", &format!("{build} && git rev-parse HEAD")])
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let published = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+    write_role(
+        &s.roles,
+        &role(&format!(
+            "[[verifiers]]\n\
+             name = \"fixture\"\n\
+             kind = \"command\"\n\
+             run = \"{build} && git checkout -q --detach HEAD~1\"\n\
+             [[verifiers]]\n\
+             name = \"diff\"\n\
+             kind = \"diff\"\n\
+             base = \"{base}\"\n\
+             repo = \"acme/api\"\n\
+             forbidden_paths = [\"infra/prod/\"]\n"
+        )),
+    );
+    let id = common::new_issue(&pool, "Tocar prod", None, 2).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+    let pusher = agent_pushes_of(app_pool(&pool).await, published.clone());
+    let report = w.tick().await.unwrap().runs.remove(0);
+    pusher.abort();
+
+    let verdict = report.verdict.as_ref().unwrap();
+    assert!(verdict.checks[0].passed, "{verdict:?}");
+    assert_eq!(
+        verdict.reasons(),
+        vec![FailReason::ForbiddenPath],
+        "{verdict:?}"
+    );
+    assert_eq!(verdict.checks[1].evidence["head_sha"], base);
+    assert_eq!(verdict.checks[1].evidence["pushed"], json!([published]));
+    assert_eq!(issue(&pool, id).await.state, IssueState::Queued);
 }

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use ak_domain::RunId;
-use ak_drivers::{Invocation, Launcher, Mount, SandboxEnv};
+use ak_drivers::{CancelFlag, Invocation, Launcher, Mount, SandboxEnv};
 
 use crate::EVIDENCE_TAIL_BYTES;
 
@@ -22,6 +22,8 @@ const READER_GRACE: Duration = Duration::from_secs(2);
 pub enum ExecStatus {
     Exited(Option<i32>),
     TimedOut,
+    /// Cortado porque el worker perdió el lease de la verificación (E8-S8).
+    Cancelled,
     Error(String),
 }
 
@@ -38,8 +40,12 @@ pub struct Execution {
 
 impl Execution {
     fn error(message: String) -> Self {
+        Self::error_status(ExecStatus::Error(message))
+    }
+
+    fn error_status(status: ExecStatus) -> Self {
         Self {
-            status: ExecStatus::Error(message),
+            status,
             stdout: Vec::new(),
             stdout_truncated: false,
             stdout_tail: String::new(),
@@ -62,6 +68,9 @@ pub struct SandboxExec {
     env: SandboxEnv,
     /// Secretos a redactar de la evidencia (el entorno del agente).
     redact_with: SandboxEnv,
+    /// La activa el latido de la verificación si se perdió el lease: lo que está corriendo se
+    /// mata y no se lanza nada más (E8-S8).
+    cancel: CancelFlag,
 }
 
 impl SandboxExec {
@@ -80,7 +89,18 @@ impl SandboxExec {
             mounts,
             env,
             redact_with,
+            cancel: CancelFlag::new(),
         }
+    }
+
+    /// Mismo sandbox, cortado cuando se active `cancel`.
+    pub fn with_cancel(mut self, cancel: CancelFlag) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
     }
 
     /// Redacta los secretos del agente de un texto que va a la evidencia.
@@ -98,6 +118,9 @@ impl SandboxExec {
     }
 
     fn run_blocking(&self, script: &str, timeout: Duration, max_stdout: usize) -> Execution {
+        if self.cancel.is_cancelled() {
+            return Execution::error_status(ExecStatus::Cancelled);
+        }
         let invocation = Invocation {
             program: Path::new("/bin/sh"),
             args: vec!["-c".into(), script.into()],
@@ -120,8 +143,8 @@ impl SandboxExec {
         let handle = self.launcher.handle(&invocation, &child);
         let stdout = child.stdout.take().map(|out| reader(out, max_stdout));
         let stderr = child.stderr.take().map(|err| reader(err, 0));
-        let status = wait(&mut child, timeout);
-        if status == ExecStatus::TimedOut {
+        let status = wait(&mut child, timeout, &self.cancel);
+        if matches!(status, ExecStatus::TimedOut | ExecStatus::Cancelled) {
             self.launcher.kill(&handle);
             let _ = child.kill();
             let _ = child.wait();
@@ -142,11 +165,12 @@ impl SandboxExec {
     }
 }
 
-fn wait(child: &mut Child, timeout: Duration) -> ExecStatus {
+fn wait(child: &mut Child, timeout: Duration, cancel: &CancelFlag) -> ExecStatus {
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return ExecStatus::Exited(status.code()),
+            Ok(None) if cancel.is_cancelled() => return ExecStatus::Cancelled,
             Ok(None) if Instant::now() >= deadline => return ExecStatus::TimedOut,
             Ok(None) => std::thread::sleep(POLL),
             Err(e) => return ExecStatus::Error(e.to_string()),
