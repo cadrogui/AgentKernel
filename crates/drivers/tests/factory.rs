@@ -136,7 +136,8 @@ fn role_example_documents_a_loadable_format() {
 #[test]
 fn role_drafts_from_agency_agents_are_loadable() {
     let roles = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../roles");
-    for name in ["dev", "sre", "reviewer", "security"] {
+    // `planner` es el rol de E8-S4 (ADR-0054), no viene de agency-agents.
+    for name in ["dev", "sre", "reviewer", "security", "planner"] {
         let role = factory_for(internal_tenant(), "subscription")
             .load_role_file(&roles.join(format!("{name}.toml.example")))
             .unwrap();

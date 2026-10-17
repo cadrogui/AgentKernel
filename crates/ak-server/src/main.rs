@@ -128,13 +128,18 @@ async fn run() -> Result<(), Box<dyn Error>> {
     tracing::info!(config = %ingress.summary(), "ingress configurado");
     // Hooks salientes: un secreto ambiguo o un valor inválido impide arrancar.
     let hooks = HooksConfig::from_env()?;
+    // Planificación por objetivo (E8-S4, ADR-0054): opcional; un tope inválido impide arrancar.
+    let planning = ak_scheduler::PlanningConfig::from_lookup(|name| std::env::var(name).ok())
+        .map_err(|(name, value)| format!("valor inválido en {name}: {value:?}"))?;
     tracing::info!(config = %hooks.summary(), "hooks salientes configurados");
     let reconcile = reconcile_config_from_env()?;
     let liveness = liveness_config_from_env()?;
     let retirement = retirement::RetirementConfig::from_env()?;
     let metrics = ak_telemetry::Metrics::new()?;
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    let mut bus_tasks = spawn_bus(&pool, routing, hooks, reconcile, &metrics, &stopped);
+    let mut bus_tasks = spawn_bus(
+        &pool, routing, hooks, planning, reconcile, &metrics, &stopped,
+    );
     bus_tasks.push(spawn_liveness(&pool, liveness, &metrics, &stopped));
     match retirement {
         Some(config) => bus_tasks.push(tokio::spawn(retirement::run(
@@ -318,6 +323,7 @@ fn spawn_bus(
     pool: &PgPool,
     router: RouterConsumer,
     hooks: HooksConfig,
+    planning: Option<ak_scheduler::PlanningConfig>,
     reconcile: ReconcileConfig,
     metrics: &ak_telemetry::Metrics,
     stopped: &tokio::sync::watch::Receiver<bool>,
@@ -369,6 +375,21 @@ fn spawn_bus(
         )
         .await
     }));
+    if let Some(planning) = planning {
+        let planner = ak_scheduler::PlannerConsumer::new(planning);
+        let planner_pool = pool.clone();
+        let rx = stopped.clone();
+        tasks.push(tokio::spawn(async move {
+            bus::run_consumer(
+                &planner_pool,
+                &planner,
+                i64::from(BUS_BATCH),
+                HOOKS_CATCH_UP,
+                until_stopped(rx),
+            )
+            .await
+        }));
+    }
     let dispatcher_pool = pool.clone();
     let rx = stopped.clone();
     tasks.push(tokio::spawn(async move {

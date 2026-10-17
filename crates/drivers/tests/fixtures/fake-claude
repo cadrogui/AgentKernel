@@ -8,7 +8,7 @@
 #                         leaky_corrupt | leaky_stderr | leaky_ids | usage_limit_future |
 #                         budget_turns | api_529 | ask_human | quota_warning |
 #                         quota_warning_no_util | quota_weekly | quota_allowed |
-#                         usage_limit_no_reset | cred_echo | declared |
+#                         usage_limit_no_reset | cred_echo | plan | declared |
 #                         tamper | huge_output | oom | egress | rtk_bash | inject |
 #                         read_guard | pep (estos, solo dentro del sandbox Docker) |
 #                         handoff_attack (QA E4-S4, sesión en $FAKE_CLAUDE_RECORD/qa_session)
@@ -24,6 +24,7 @@
 #   FAKE_BASH_COMMAND     comando que `rtk_bash` corre por el hook de --settings (ls -la /usr/bin)
 #   FAKE_CRED_ENV         variable que `cred_echo` imprime en stdout y stderr (GH_TOKEN)
 #   FAKE_CRED_FILE        si está, `cred_echo` además la escribe en ese archivo del cwd
+#   FAKE_PLAN_DIR         `plan`: directorio con `<n>.jsonl` (salida de la planificación n)
 #   FAKE_CHECKPOINTS      `declared`: textos de AK-CHECKPOINT separados por `|` (`@SECRET@` →
 #                         AK_TEST_SECRET); uno por mensaje del asistente
 #   FAKE_CHECKPOINT_PAUSE `declared`: segundos entre checkpoints (0)
@@ -124,6 +125,27 @@ case "$scenario" in
         ;;
     unpriced)
         cat "$here/stream/unpriced.jsonl"
+        exit 0
+        ;;
+    plan)
+        # Planificación (E8-S4). Si la tarea es una planificación (el estado compacto del
+        # objetivo llega por stdin), emite `$FAKE_PLAN_DIR/<n>.jsonl` (n = planificación número
+        # n de esta corrida del test) y guarda su stdin en `stdin-<n>`; si falta el archivo, o
+        # la tarea no es una planificación, termina como `success`. Exige FAKE_CLAUDE_RECORD.
+        input="$(cat "$record/stdin")"
+        case "$input" in
+            *"Planificación "*" del objetivo"*)
+                dir="${FAKE_PLAN_DIR:?falta FAKE_PLAN_DIR}"
+                n=$(( $(cat "$dir/count" 2>/dev/null || echo 0) + 1 ))
+                echo "$n" > "$dir/count"
+                printf '%s' "$input" > "$dir/stdin-$n"
+                if [ -f "$dir/$n.jsonl" ]; then
+                    cat "$dir/$n.jsonl"
+                    exit 0
+                fi
+                ;;
+        esac
+        cat "$here/stream/success.jsonl"
         exit 0
         ;;
     ask_human)

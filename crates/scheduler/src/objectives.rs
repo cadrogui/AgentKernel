@@ -16,6 +16,7 @@ use ak_domain::{
     assess_key_result, decide_objective,
 };
 use ak_store::objectives::{self, KeyResultRecord, ObjectiveRecord};
+use ak_store::planning;
 use ak_store::{PgConnection, PgPool, StoreError};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
@@ -240,6 +241,8 @@ pub struct RecomputeReport {
     pub stalled: Option<StallCause>,
     /// Pasó a `done` en esta recomputación (emitió `objective.done`).
     pub done: bool,
+    /// Se cerraron todos sus issues sin cumplir los KR (emitió `objective.exhausted`, E8-S4).
+    pub exhausted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -280,6 +283,11 @@ impl ObjectiveTracker {
         let Some(objective) = objectives::objective_of_issue(&mut conn, issue).await? else {
             return Ok(None);
         };
+        // Una corrida del planner (E8-S4) no es trabajo del objetivo: no cuenta para el
+        // estancamiento (cinco planificaciones lo estancarían).
+        if planning::is_planning_issue(&mut conn, issue).await? {
+            return Ok(None);
+        }
         drop(conn);
         self.recompute(objective, RecomputeTrigger::Run)
             .await
@@ -331,6 +339,7 @@ impl ObjectiveTracker {
             errors: Vec::new(),
             stalled: None,
             done: false,
+            exhausted: false,
         };
         if objective.status != ObjectiveStatus::Active {
             return Ok(report);
@@ -416,6 +425,9 @@ impl ObjectiveTracker {
             )
             .await?;
         }
+        if !decision.done {
+            report.exhausted = self.check_exhausted(&mut tx, &objective).await?;
+        }
         if decision.done {
             report.done = true;
             report.status = ObjectiveStatus::Done;
@@ -439,6 +451,41 @@ impl ObjectiveTracker {
             tracing::warn!(objective_id = %objective.id, cause = cause.as_str(), "objetivo estancado");
         }
         Ok(report)
+    }
+}
+
+impl ObjectiveTracker {
+    /// `objective.exhausted` (E8-S4): el objetivo ya se planificó, no hay planificación en
+    /// curso ni trabajo que pueda avanzar solo, y no se cumplió. Una vez por generación de
+    /// plan (la `dedupe_key` lleva la cantidad de planes). Sin planes, nunca: un objetivo sin
+    /// planificación activada no lo emite.
+    async fn check_exhausted(
+        &self,
+        tx: &mut PgConnection,
+        objective: &ObjectiveRecord,
+    ) -> Result<bool, ObjectiveError> {
+        let history = planning::history(tx, objective.id).await?;
+        if history.plans == 0 || history.active || planning::has_live_work(tx, objective.id).await?
+        {
+            return Ok(false);
+        }
+        let outcome = planning::append_event(
+            tx,
+            objective.tenant_id,
+            objective.id,
+            "objective.exhausted",
+            &format!("{}:{}", objective.id, history.plans),
+            serde_json::json!({
+                "objective_id": objective.id,
+                "title": objective.title,
+                "plans": history.plans,
+            }),
+        )
+        .await?;
+        Ok(matches!(
+            outcome,
+            ak_store::events::AppendOutcome::Inserted { .. }
+        ))
     }
 }
 
