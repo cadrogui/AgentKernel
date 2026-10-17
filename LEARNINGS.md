@@ -1377,3 +1377,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: el proceso que avanza un estado persistido corre siempre y, si ya no hay configuración, cierra lo vivo con un motivo (`role_without_merge`); un parámetro del que depende una guarda de seguridad es obligatorio cuando la función está activa.
 - Trigger: `let Some(x) = &self.<opcional> else { return }` delante de filas con estado; `unwrap_or_default()` en una lista de identidades.
 - Aplicaciones: 1 (QA de E8-S5)
+
+### L-570 · Una helper de test que llama a `tenant()` consulta un tenant vacío · 2026-10-17 · estado: ACTIVA
+- Síntoma: en E5-S4, la comparación entre `wakes_idle` de la función SQL y la métrica del scheduler daba 0 contra 1 en `crates/scheduler/tests/idle.rs`.
+- Causa raíz: `common::tenant()` devuelve un `TenantId` nuevo en cada llamada (`Uuid::new_v4()`), no el del test; la helper filtraba por un tenant sin datos y el 0 parecía un acuerdo.
+- Regla: una lectura por tenant en un test usa el tenant que devolvió el arreglo del escenario (o suma todos los tenants presentes en la tabla), nunca una llamada nueva a `tenant()`. Un 0 en una comparación cruzada se confirma con un caso que tenga que dar distinto de 0.
+- Trigger: `tenant()` dentro de una helper de aserción; una métrica que da 0 en todos los casos de un test cruzado.
+- Aplicaciones: 1 (E5-S4)

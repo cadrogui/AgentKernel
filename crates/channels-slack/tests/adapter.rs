@@ -1445,3 +1445,131 @@ async fn agent_state_changes_reach_slack_and_checkpoints_edit_them(pool: PgPool)
     );
     adapter.abort();
 }
+
+// ---------------------------------------------------------------- E5-S4
+
+/// Criterio de E5-S4: el digest diario de eficiencia llega a Slack como plantilla (datos en
+/// `plain_text`) y mandarlo no deja ningún asiento en el ledger, ni del canal ni de nadie.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn the_daily_efficiency_digest_reaches_slack_without_ledger_entries(pool: PgPool) {
+    let fake = Fake::start().await;
+    let api = Api::start(&pool).await;
+    let before = api.max_seq().await;
+    let adapter = spawn(api.config(&fake, Start::After(before), approvers()));
+
+    let issue = ak_domain::IssueId::from_uuid(api.new_issue("con gasto").await);
+    let mut conn = api.app.acquire().await.unwrap();
+    ak_store::issues::apply(&mut conn, issue, ak_domain::IssueEvent::MarkActionable)
+        .await
+        .unwrap();
+    let job = ak_store::jobs::insert(
+        &mut conn,
+        &ak_store::jobs::NewJob {
+            tenant_id: api.tenant,
+            issue_id: issue,
+            role: "dev".into(),
+            priority: 0,
+            max_attempts: 3,
+            not_before: None,
+            coalesce_key: None,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT now()")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    ak_store::jobs::lease(&mut conn, job.id, "w1", now + chrono::Duration::minutes(5))
+        .await
+        .unwrap();
+    let run = ak_store::runs::insert(
+        &mut conn,
+        &ak_store::runs::NewRun {
+            tenant_id: api.tenant,
+            job_id: job.id,
+            issue_id: issue,
+            role: "dev".into(),
+            worker_id: "w1".into(),
+            issue_state_at_start: ak_domain::IssueState::Leased,
+            started_at: now,
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ledger_entries (tenant_id, run_id, role, profile, provider, model,
+            input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens,
+            weighted_tokens, cost_micros, price_version)
+         VALUES ($1, $2, 'dev', 'p', 'subscription', 'm', 250, 0, 'none', 750, 0, 123456, 0, 't')",
+    )
+    .bind(api.tenant.as_uuid())
+    .bind(run.id.as_uuid())
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    let ledger = || async {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT count(*), count(*) FILTER (WHERE profile ILIKE '%slack%'
+                OR provider ILIKE '%slack%' OR role ILIKE '%slack%')
+             FROM ledger_entries",
+        )
+        .fetch_one(&api.app)
+        .await
+        .unwrap()
+    };
+    let ledger_before = ledger().await;
+    drop(conn);
+
+    let scheduler = ak_scheduler::Scheduler::new(
+        api.app.clone(),
+        ak_scheduler::SchedulerConfig::new(ak_scheduler::LeaseConfig {
+            ttl: Duration::from_secs(60),
+            grace: Duration::from_secs(10),
+        }),
+        ak_telemetry::Metrics::new().unwrap(),
+    );
+    let report = scheduler
+        .emit_efficiency_digest_for(now.date_naive())
+        .await
+        .unwrap();
+    assert_eq!(report.emitted, vec![api.tenant]);
+
+    let is_digest = |p: &Value| content(p).contains("Digest diario de eficiencia");
+    wait_until("el digest diario", Duration::from_secs(10), || {
+        fake.posts().iter().any(is_digest)
+    })
+    .await;
+    // Otra pasada del mismo día no manda otro.
+    scheduler
+        .emit_efficiency_digest_for(now.date_naive())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let posts: Vec<Value> = fake.posts().into_iter().filter(is_digest).collect();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    let post = &posts[0];
+    assert_eq!(post["channel"], CHANNEL);
+    let blocks = post["blocks"].as_array().unwrap();
+    assert_eq!(blocks[1]["text"]["type"], "plain_text");
+    let body = blocks[1]["text"]["text"]
+        .as_str()
+        .unwrap()
+        .replace('\u{200B}', "");
+    for line in [
+        "• tokens ponderados: 123456 (- por issue entregado)",
+        "• cache leído / prompt: 75.0%",
+        "• wakes ociosos: 0",
+        "• dev: entregados 0, ponderados 123456",
+    ] {
+        assert!(body.contains(line), "falta {line:?} en {body}");
+    }
+    assert_eq!(
+        ledger().await,
+        ledger_before,
+        "el digest no deja asientos (ninguno del canal)"
+    );
+    assert_eq!(ledger_before.1, 0);
+    adapter.abort();
+}

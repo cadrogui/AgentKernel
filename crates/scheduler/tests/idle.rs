@@ -74,6 +74,31 @@ async fn run_to_verifying(scheduler: &Scheduler) {
         .unwrap();
 }
 
+/// `wakes_idle` de la función SQL `role_efficiency` (E5-S4): tiene que coincidir con la métrica
+/// del scheduler, que cuenta lo mismo en el checkout. Suma todos los tenants (`tenant()` es
+/// uno nuevo en cada llamada).
+async fn sql_idle_wakes(pool: &PgPool) -> i64 {
+    let mut conn = pool.acquire().await.unwrap();
+    let until = start() + chrono::Duration::days(3650);
+    let tenants: Vec<Uuid> = sqlx::query_scalar("SELECT DISTINCT tenant_id FROM runs")
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap();
+    let mut idle = 0;
+    for t in tenants {
+        let rows = ak_store::reports::role_efficiency(
+            &mut conn,
+            ak_domain::TenantId::from_uuid(t),
+            None,
+            until,
+        )
+        .await
+        .unwrap();
+        idle += rows.iter().map(|r| r.wakes_idle).sum::<i64>();
+    }
+    idle
+}
+
 async fn issue_state(pool: &PgPool, issue_id: IssueId) -> IssueState {
     let mut conn = pool.acquire().await.unwrap();
     issues::get(&mut conn, issue_id)
@@ -135,6 +160,7 @@ async fn a_day_without_events_creates_no_runs(pool: PgPool) {
     assert_eq!(count(&app, "runs").await, runs_before);
     assert_eq!(count(&app, "jobs").await, jobs_before);
     assert_eq!(scheduler.metrics().wakes_idle_total.get(), 0);
+    assert_eq!(sql_idle_wakes(&app).await, 0);
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
@@ -257,6 +283,7 @@ async fn verification_failures_requeue_with_reason_until_the_issue_cap(pool: PgP
     assert_eq!(count(&app, "runs").await, 3);
     assert!(scheduler.schedule_actionable().await.unwrap().is_empty());
     assert_eq!(scheduler.metrics().wakes_idle_total.get(), 0);
+    assert_eq!(sql_idle_wakes(&app).await, 0, "reintentos con motivo");
 }
 
 /// Defecto 2 de QA: la métrica sube por un camino real. Alguien marca accionable con la API
@@ -300,6 +327,11 @@ async fn job_without_a_reason_in_the_data_is_an_idle_wake(pool: PgPool) {
     assert_eq!(scheduler.metrics().wakes_idle_total.get(), 1);
     let scrape = scheduler.metrics().render().unwrap();
     assert!(scrape.contains("wakes_idle_total 1"), "{scrape}");
+    assert_eq!(
+        sql_idle_wakes(&app).await,
+        1,
+        "la vista SQL cuenta el mismo wake"
+    );
 }
 
 /// Re-QA (a): eco del propio agente. Cada corrida comenta en su issue y el webhook vuelve como
@@ -355,6 +387,11 @@ async fn self_echo_events_stop_at_the_reentry_cap(pool: PgPool) {
     );
     drop(conn);
     assert!(scheduler.schedule_actionable().await.unwrap().is_empty());
+    assert_eq!(
+        sql_idle_wakes(&app).await,
+        i64::try_from(scheduler.metrics().wakes_idle_total.get()).unwrap(),
+        "la vista SQL y la métrica cuentan lo mismo con reentradas"
+    );
 }
 
 /// Re-QA (a), revisado en E2-S2: eco tardío. El eco de la corrida N llega con el issue ya en
@@ -398,6 +435,7 @@ async fn late_echo_before_the_lease_is_covered_by_that_run(pool: PgPool) {
     drop(conn);
     assert_eq!(scheduler.metrics().pending_events_reentries_total.get(), 0);
     assert_eq!(scheduler.metrics().wakes_idle_total.get(), 0);
+    assert_eq!(sql_idle_wakes(&app).await, 0);
     assert!(scheduler.schedule_actionable().await.unwrap().is_empty());
 }
 

@@ -3564,6 +3564,84 @@
           }
         }
       },
+      "RoleStats": {
+        "type": "object",
+        "description": "Métricas de eficiencia de un rol en la ventana de `GET /v1/stats`.",
+        "required": [
+          "role",
+          "delivered_issues",
+          "weighted_tokens",
+          "prompt_tokens",
+          "cache_read_tokens",
+          "rtk_bytes_saved",
+          "runs",
+          "runs_without_progress",
+          "wakes_idle"
+        ],
+        "properties": {
+          "role": {
+            "type": "string"
+          },
+          "delivered_issues": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "weighted_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "weighted_tokens_per_delivered_issue": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`weighted_tokens / delivered_issues` (división entera); `null` sin issues entregados.",
+            "minimum": 0
+          },
+          "prompt_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Entrada + escritura de cache + lectura de cache.",
+            "minimum": 0
+          },
+          "cache_read_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "cache_hit_ratio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "`cache_read_tokens / prompt_tokens`; `null` sin prompt."
+          },
+          "rtk_bytes_saved": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "runs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "runs_without_progress": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "wakes_idle": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "Run": {
         "type": "object",
         "required": [
@@ -3702,6 +3780,10 @@
           "weighted_tokens",
           "unpriced_entries",
           "cost_micros",
+          "wakes_idle_total",
+          "rtk_bytes_saved_total",
+          "runs_without_progress",
+          "by_role",
           "workers"
         ],
         "properties": {
@@ -3767,6 +3849,39 @@
             "format": "int64",
             "description": "`weighted_tokens / delivered_issues` (división entera); `null` sin issues entregados.",
             "minimum": 0
+          },
+          "cache_hit_ratio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Lectura de cache sobre el prompt de los asientos de la ventana; `null` sin prompt."
+          },
+          "wakes_idle_total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Corridas de la ventana cuyo job no tenía motivo en los datos (invariante 2: debe ser 0).",
+            "minimum": 0
+          },
+          "rtk_bytes_saved_total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes que RTK recortó en origen según los asientos de la ventana (ADR-0029).",
+            "minimum": 0
+          },
+          "runs_without_progress": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Corridas que terminaron en la ventana sin progreso.",
+            "minimum": 0
+          },
+          "by_role": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RoleStats"
+            },
+            "description": "Las mismas métricas por rol (E5-S4, ADR-0056), ordenadas por nombre."
           },
           "workers": {
             "type": "array",

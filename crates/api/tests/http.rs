@@ -481,6 +481,37 @@ async fn revoked_key_is_rejected_and_revocation_is_audited(pool: PgPool) {
     }
 }
 
+/// E5-S4: `GET /v1/stats` trae las métricas de eficiencia por rol, solo del tenant de la key.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn stats_carry_efficiency_by_role_of_the_tenant_only(pool: PgPool) {
+    let api = Api::new(&pool).await;
+    leased_with_run(&pool, api.tenant, "con gasto").await;
+    let read = api.key(api.tenant, "ana", &[Scope::Read]).await;
+    let (status, body) = api.call(Method::GET, "/v1/stats", Some(&read), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["wakes_idle_total"], 0);
+    assert_eq!(body["runs_without_progress"], 0);
+    assert_eq!(
+        body["rtk_bytes_saved_total"], 4096,
+        "el del asiento del fixture"
+    );
+    assert!(body["cache_hit_ratio"].as_f64().is_some(), "{body}");
+    let dev = &body["by_role"][0];
+    assert_eq!(dev["role"], "dev");
+    assert_eq!(dev["runs"], 1);
+    assert_eq!(dev["delivered_issues"], 0);
+    assert!(dev["weighted_tokens_per_delivered_issue"].is_null());
+    assert_eq!(dev["weighted_tokens"], body["weighted_tokens"]);
+
+    let other = TenantId::from_uuid(Uuid::now_v7());
+    let outsider = api.key(other, "otro", &[Scope::Read]).await;
+    let (_, body) = api
+        .call(Method::GET, "/v1/stats", Some(&outsider), None)
+        .await;
+    assert_eq!(body["by_role"], json!([]));
+    assert!(body["cache_hit_ratio"].is_null());
+}
+
 /// E7-S5: el estado visible del agente sale en `GET /v1/issues`, la señal de vida en
 /// `GET /v1/runs`, los workers en `GET /v1/stats`, y la reapertura acepta la respuesta humana.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]

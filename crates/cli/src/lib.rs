@@ -957,7 +957,7 @@ pub struct RunWithLedger {
     pub weighted_tokens: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StatusReport {
     pub stats: Stats,
     pub issues: Vec<Issue>,
@@ -1159,6 +1159,10 @@ pub fn render_stats(s: &Stats) -> String {
             .map(|v| v.to_string())
             .unwrap_or_else(|| "-".to_owned())
     );
+    let _ = writeln!(out, "Cache leído / prompt: {}", ratio(s.cache_hit_ratio));
+    let _ = writeln!(out, "Wakes ociosos: {}", s.wakes_idle_total);
+    let _ = writeln!(out, "Corridas sin progreso: {}", s.runs_without_progress);
+    let _ = writeln!(out, "Bytes ahorrados por RTK: {}", s.rtk_bytes_saved_total);
     let _ = writeln!(out, "Corridas por resultado:");
     if s.runs_by_outcome.is_empty() {
         let _ = writeln!(out, "  (ninguna)");
@@ -1166,7 +1170,37 @@ pub fn render_stats(s: &Stats) -> String {
     for c in &s.runs_by_outcome {
         let _ = writeln!(out, "  {:<17} {}", c.key, c.count);
     }
+    let _ = writeln!(out, "Por rol:");
+    if s.by_role.is_empty() {
+        let _ = writeln!(out, "  (sin actividad)");
+    }
+    for r in &s.by_role {
+        let per_issue = r
+            .weighted_tokens_per_delivered_issue
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "-".to_owned());
+        let _ = writeln!(
+            out,
+            "  {:<12} entregados {}, ponderados {}, por issue {per_issue}, cache {}, \
+             corridas {}, sin progreso {}, ociosos {}, rtk {} B",
+            r.role,
+            r.delivered_issues,
+            r.weighted_tokens,
+            ratio(r.cache_hit_ratio),
+            r.runs,
+            r.runs_without_progress,
+            r.wakes_idle,
+            r.rtk_bytes_saved
+        );
+    }
     out
+}
+
+/// Ratio como porcentaje con un decimal; `-` si no hay con qué medirlo.
+fn ratio(value: Option<f64>) -> String {
+    value
+        .map(|v| format!("{:.1}%", v * 100.0))
+        .unwrap_or_else(|| "-".to_owned())
 }
 
 fn to_json<T: Serialize>(value: &T) -> Result<String, CliError> {

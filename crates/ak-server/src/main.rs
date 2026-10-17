@@ -3,8 +3,8 @@
 //! con `/health` (E0-S2), `/metrics` (E0-S4), la API v1 (E9-S1, ADR-0021), los webhooks de
 //! ingress bajo `/hooks` (E1-S2..S4, ADR-0023) y, en segundo plano, el relay del outbox, el
 //! router como consumidor del bus (E1-S5, E2-S1, ADR-0020) con su reconciliador (ADR-0031) y
-//! los hooks salientes (E12-S4, ADR-0032) y el chequeo semanal de retiro de modelos (E5-S5,
-//! ADR-0036 §3).
+//! los hooks salientes (E12-S4, ADR-0032), el chequeo semanal de retiro de modelos (E5-S5,
+//! ADR-0036 §3) y el digest diario de eficiencia (E5-S4, ADR-0056).
 
 mod retirement;
 
@@ -36,6 +36,9 @@ const HOOKS_CATCH_UP: Duration = Duration::from_secs(30);
 const DEFAULT_RUN_STALL: Duration = Duration::from_secs(600);
 const DEFAULT_WORKER_STALE: Duration = Duration::from_secs(120);
 const DEFAULT_LIVENESS_INTERVAL: Duration = Duration::from_secs(15);
+/// Digest diario de eficiencia (E5-S4): cada `AK_EFFICIENCY_DIGEST_TICK_SECS` (900) mira si el
+/// día UTC anterior ya tiene su `efficiency.daily`; `AK_EFFICIENCY_DIGEST=off` lo apaga.
+const DEFAULT_DIGEST_TICK: Duration = Duration::from_secs(900);
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -132,10 +135,21 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let reconcile = reconcile_config_from_env()?;
     let liveness = liveness_config_from_env()?;
     let retirement = retirement::RetirementConfig::from_env()?;
+    let digest_tick = match std::env::var("AK_EFFICIENCY_DIGEST") {
+        Ok(v) if v.trim() == "off" => None,
+        _ => Some(positive_secs(
+            "AK_EFFICIENCY_DIGEST_TICK_SECS",
+            DEFAULT_DIGEST_TICK,
+        )?),
+    };
     let metrics = ak_telemetry::Metrics::new()?;
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let mut bus_tasks = spawn_bus(&pool, routing, hooks, reconcile, &metrics, &stopped);
     bus_tasks.push(spawn_liveness(&pool, liveness, &metrics, &stopped));
+    match digest_tick {
+        Some(tick) => bus_tasks.push(spawn_efficiency_digest(&pool, tick, &metrics, &stopped)),
+        None => tracing::warn!("AK_EFFICIENCY_DIGEST=off: sin digest diario de eficiencia"),
+    }
     match retirement {
         Some(config) => bus_tasks.push(tokio::spawn(retirement::run(
             pool.clone(),
@@ -271,6 +285,42 @@ fn spawn_liveness(
             tokio::select! {
                 _ = rx.wait_for(|stop| *stop) => return Ok(()),
                 () = tokio::time::sleep(config.interval) => {}
+            }
+        }
+    })
+}
+
+/// Digest diario de eficiencia (E5-S4, ADR-0056): un `efficiency.daily` por tenant con
+/// actividad en el día UTC anterior. Idempotente por día; solo SQL y una plantilla en el canal.
+fn spawn_efficiency_digest(
+    pool: &PgPool,
+    tick: Duration,
+    metrics: &ak_telemetry::Metrics,
+    stopped: &tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<Result<(), StoreError>> {
+    let scheduler = ak_scheduler::Scheduler::new(
+        pool.clone(),
+        ak_scheduler::SchedulerConfig::new(ak_scheduler::LeaseConfig {
+            ttl: Duration::from_secs(300),
+            grace: Duration::from_secs(30),
+        }),
+        metrics.clone(),
+    );
+    let mut rx = stopped.clone();
+    tokio::spawn(async move {
+        loop {
+            match scheduler.emit_efficiency_digest().await {
+                Ok(report) if !report.emitted.is_empty() => tracing::info!(
+                    day = ?report.day,
+                    tenants = report.emitted.len(),
+                    "digest diario de eficiencia emitido"
+                ),
+                Ok(_) => {}
+                Err(err) => tracing::error!(error = %err, "digest diario de eficiencia fallido"),
+            }
+            tokio::select! {
+                _ = rx.wait_for(|stop| *stop) => return Ok(()),
+                () = tokio::time::sleep(tick) => {}
             }
         }
     })

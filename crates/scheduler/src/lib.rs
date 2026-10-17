@@ -13,6 +13,7 @@
 pub mod approvals;
 mod breaker;
 mod clock;
+pub mod efficiency;
 mod liveness;
 pub mod merges;
 pub mod objectives;
@@ -44,6 +45,7 @@ pub use ak_telemetry::Metrics;
 pub use approvals::ApprovalRequest;
 pub use breaker::{BreakerConfig, BreakerTrip};
 pub use clock::{Clock, ManualClock};
+pub use efficiency::DigestReport;
 pub use liveness::{NEEDS_HUMAN_OUTCOME, WorkerReport};
 
 #[derive(Debug, thiserror::Error)]

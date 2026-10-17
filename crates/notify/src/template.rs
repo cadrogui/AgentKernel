@@ -160,6 +160,9 @@ fn title(event: &Event) -> (Tone, &'static str) {
 
 /// Mensaje de un evento.
 pub fn render(event: &Event) -> Message {
+    if crate::efficiency::is_daily_digest(event) {
+        return crate::efficiency::render(event);
+    }
     let mut lines = vec![format!("evento: {}", sanitize(&event.kind))];
     for name in FIELDS {
         let value = &event.payload[*name];
