@@ -23,8 +23,8 @@ use ak_domain::RiskClass;
 use serde::Deserialize;
 
 pub use pdp::{
-    PolicyDecision, PolicyEngine, PolicyFiles, PolicyRequest, RISK_FILE, SCHEMA_FILE, ToolCaller,
-    Verdict,
+    MergeRequest, PolicyDecision, PolicyEngine, PolicyFiles, PolicyRequest, RISK_FILE, SCHEMA_FILE,
+    ToolCaller, Verdict,
 };
 pub use shell::simple_commands;
 pub use tools::{canonical_env, canonical_tool};

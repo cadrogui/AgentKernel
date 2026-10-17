@@ -9,6 +9,7 @@
 pub mod activity;
 pub mod budget;
 pub mod config;
+mod merge;
 pub mod spool;
 
 use std::collections::BTreeMap;
@@ -17,12 +18,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ak_context::{
-    BreakpointPolicy, CompiledPrompt, ContextCompiler, ContextError, EventInput, HumanExchange,
-    Layer, PinnedL0, ProjectContext, RoleContext, WakeContext,
+    BreakpointPolicy, CompiledPrompt, ContextCompiler, ContextError, EventInput,
+    HeuristicEstimator, HumanExchange, Layer, PinnedL0, ProjectContext, RoleContext,
+    TokenEstimator, WakeContext,
 };
 use ak_domain::{
     ApprovalId, CacheTtl, CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind,
-    EventSource, IssueId, IssueState, RawRef, RunId, Subject, TenantId,
+    EventSource, IssueId, IssueState, PreviousOutcome, PreviousRun, RawRef, RunId, SessionDecision,
+    SessionInputs, SessionPlan, Subject, TenantId, WakeCause, decide_session, valid_session_ref,
 };
 use ak_drivers::{
     BudgetGate, CacheBreakpoints, CancelFlag, Capabilities, ExecutionPort, ExecutionStack,
@@ -33,6 +36,7 @@ use ak_drivers::{
 };
 use ak_ledger::{EntryDraft, LedgerError, LedgerRepository, PriceTable, PriceVersion, price};
 use ak_rules::{ConfigError as RoutingError, Router, RouterConsumer};
+use ak_scheduler::merges::MergeStep;
 use ak_scheduler::objectives::{MetricSources, ObjectiveTracker};
 use ak_scheduler::quota::{QuotaRun, UsageLimitSignal};
 use ak_scheduler::{
@@ -52,8 +56,8 @@ use ak_supervisor::{
     CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerLauncher, Removal, pep, read_guard, rtk,
 };
 use ak_verifiers::{
-    BasePins, GithubApi, HeadRef, HeadRefSource, SandboxExec, Suite, SuiteDeps, VerifierSpec,
-    VerifyContext,
+    BasePin, BasePins, GithubApi, HeadRef, HeadRefSource, SandboxExec, Suite, SuiteDeps,
+    VerifierSpec, VerifyContext,
 };
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -283,6 +287,9 @@ pub struct TickReport {
     pub runs: Vec<RunReport>,
     pub daily_cap_reached: bool,
     pub recovery: RecoveryReport,
+    /// Pedidos de merge que se cerraron en esta vuelta (confirmados, bloqueados o devueltos a
+    /// la cola; E8-S5).
+    pub merges_settled: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -333,8 +340,11 @@ pub struct Worker {
     last_trace_purge: Option<std::time::Instant>,
     /// Dónde corren las corridas: la medición lo usa para matar el sandbox tras un pánico.
     launcher: Arc<dyn Launcher>,
-    /// Broker de credenciales (E3-S2, ADR-0048): solo si algún rol declara `credentials`.
+    /// Broker de credenciales (E3-S2, ADR-0048): solo si algún rol declara `credentials` o
+    /// `[merge]`.
     broker: Option<Arc<ak_broker::Broker>>,
+    /// Merge autónomo (E8-S5, ADR-0052): solo si algún rol declara `[merge]`.
+    merger: Option<merge::Merger>,
     /// Latido (E7-S5, ADR-0034 §2): host y arranque de este proceso.
     host: String,
     started_at: DateTime<Utc>,
@@ -429,10 +439,15 @@ impl Worker {
         let mut roles = BTreeMap::new();
         let mut contexts = BTreeMap::new();
         let mut verifier_specs = BTreeMap::new();
+        let mut merge_specs = BTreeMap::new();
         for path in role_files(&config.roles_dir)? {
             let role = factory.load_role_file(&path)?;
             let context = RoleContext::load_file(&path)?;
-            verifier_specs.insert(role.name.clone(), ak_verifiers::load_role_file(&path)?);
+            let specs = ak_verifiers::load_role_file(&path)?;
+            if let Some(spec) = ak_verifiers::merge::load_role_merge(&path, &specs)? {
+                merge_specs.insert(role.name.clone(), spec);
+            }
+            verifier_specs.insert(role.name.clone(), specs);
             // Presupuestos absurdos o deriva fallan acá, al arrancar (E10-S1).
             let pinned = compiler.check_role(&context)?;
             tracing::info!(
@@ -460,7 +475,44 @@ impl Worker {
                 message: "no hay ningún rol (*.toml)".to_owned(),
             });
         }
-        let broker = build_broker(&config, &pool, &roles).await?;
+        let merge_credentials: Vec<&str> = merge_specs
+            .values()
+            .map(|s: &ak_verifiers::merge::MergeSpec| s.credential.as_str())
+            .collect();
+        let broker = build_broker(&config, &pool, &roles, &merge_credentials).await?;
+        let merger = match (&broker, merge_specs.is_empty()) {
+            (_, true) => None,
+            (None, false) => unreachable!("con [merge] el broker siempre se arma"),
+            (Some(broker), false) => {
+                // Sin la identidad del agente en la forja, su propia aprobación contaría como
+                // revisión humana (falla cerrado, como sin `merge.toml`).
+                if config.github_self_logins.is_empty() {
+                    return Err(WorkerError::Github(
+                        "[merge] exige AK_GITHUB_SELF_LOGINS (la identidad del agente en la forja)"
+                            .to_owned(),
+                    ));
+                }
+                let rules = ak_verifiers::merge::MergeRules::load_dir(&config.policies_dir)
+                    .map_err(|message| WorkerError::Workspace {
+                        path: config.policies_dir.display().to_string(),
+                        message: format!("rutas de revisión humana del merge: {message}"),
+                    })?;
+                tracing::info!(roles = ?merge_specs.keys().collect::<Vec<_>>(), "merge autónomo habilitado");
+                Some(merge::Merger {
+                    specs: merge_specs,
+                    rules,
+                    forge: ak_verifiers::forge::GithubForge::new(&config.github_api_url)
+                        .map_err(WorkerError::Github)?,
+                    broker: Arc::clone(broker),
+                    read_token: config.github_token.clone(),
+                    self_logins: config.github_self_logins.clone(),
+                    timing: ak_scheduler::merges::MergeTiming {
+                        poll: config.merge_poll_interval,
+                        confirm_timeout: config.merge_confirm_timeout,
+                    },
+                })
+            }
+        };
         let mut scheduler_config = SchedulerConfig::new(LeaseConfig {
             ttl: config.lease_ttl,
             grace: config.lease_grace,
@@ -521,6 +573,7 @@ impl Worker {
             last_trace_purge: None,
             launcher,
             broker,
+            merger,
             host,
             started_at: Utc::now(),
             config,
@@ -548,6 +601,12 @@ impl Worker {
 
     /// Presupuesto que consulta la guarda de cada corrida (ADR-0030). Punto de integración de
     /// E5-S2; por defecto `DbBudgetGate` (presupuestos de la base).
+    /// Reloj del scheduler del worker (tests: `Clock::Manual` para simular minutos u horas
+    /// entre wakes; ADR-0051).
+    pub fn set_clock(&mut self, clock: ak_scheduler::Clock) {
+        self.scheduler = self.scheduler.clone().with_clock(clock);
+    }
+
     pub fn set_budget_gate(&mut self, gate: Arc<dyn BudgetGate>) {
         self.budget = gate;
     }
@@ -611,6 +670,7 @@ impl Worker {
         };
         self.purge_traces().await;
         report.routed = self.route_pending().await?;
+        report.merges_settled = self.process_merges().await;
         let reaped = self.scheduler.reap_expired().await?;
         if !reaped.requeued.is_empty() || !reaped.failed.is_empty() {
             tracing::warn!(
@@ -702,6 +762,61 @@ impl Worker {
             tracing::error!(%event_id, %error, "no se pudo enrutar el evento");
         }
         Ok(report.processed)
+    }
+
+    /// Pedidos de merge vencidos (E8-S5, ADR-0052): confirmación, esperas y decisiones. Un
+    /// error en un pedido se registra y no frena a los demás ni la vuelta.
+    async fn process_merges(&self) -> usize {
+        let timing = self
+            .merger
+            .as_ref()
+            .map_or_else(ak_scheduler::merges::MergeTiming::default, |m| m.timing);
+        let ids = match self.scheduler.due_merges(i64::from(BUS_BATCH)).await {
+            Ok(ids) => ids,
+            Err(err) => {
+                tracing::error!(error = %err, "no se pudieron listar los pedidos de merge");
+                return 0;
+            }
+        };
+        let mut settled = 0;
+        for id in ids {
+            let step = self.scheduler.merge_step(id, timing).await;
+            let result = match step {
+                Ok(MergeStep::Idle) => continue,
+                Ok(MergeStep::Settled(issue_id, state)) => Ok((issue_id, state)),
+                Ok(MergeStep::Evaluate(mr)) => {
+                    let resolution = match &self.merger {
+                        Some(merger) => merger.evaluate(&self.pool, &mr).await,
+                        // Ningún rol mergea (se quitó `[merge]`): el pedido no queda vivo para
+                        // siempre; el issue espera a un humano.
+                        None => ak_scheduler::merges::MergeResolution::Block {
+                            pr: mr.pr_number,
+                            reason: "role_without_merge".to_owned(),
+                            decision: serde_json::json!({}),
+                        },
+                    };
+                    tracing::info!(merge_request = %id, issue_id = %mr.issue_id, ?resolution, "decisión de merge");
+                    self.scheduler
+                        .merge_resolve(id, resolution, timing)
+                        .await
+                        .map(|state| (mr.issue_id, state))
+                }
+                Err(err) => Err(err),
+            };
+            match result {
+                Ok((issue_id, state)) if state != IssueState::Merging => {
+                    tracing::info!(merge_request = %id, %issue_id, issue_state = ?state, "pedido de merge cerrado");
+                    settled += 1;
+                    // Un issue `done` por merge cuenta para su objetivo (E8-S3).
+                    self.recompute_objective_after(issue_id).await;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::error!(merge_request = %id, error = %err, "pedido de merge con error");
+                }
+            }
+        }
+        settled
     }
 
     /// Recomputa el objetivo del issue tras su corrida (E8-S3). Un error se registra y no corta
@@ -1010,7 +1125,23 @@ impl Worker {
             let mut conn = self.pool.acquire().await?;
             issue_events::for_job(&mut conn, lease.job_id).await?
         };
-        let prompt = self.compile_context(&lease, &issue, &updates).await?;
+        // Perfil: el que pidió el plan de reintento de la corrida anterior del issue, si el rol
+        // lo declara; si no, el primero (ADR-0030).
+        let profile_name = {
+            let mut conn = self.pool.acquire().await?;
+            let name = runs::retry_profile_for_issue(&mut conn, lease.issue_id)
+                .await?
+                .filter(|name| role.profile(name).is_some())
+                .unwrap_or_else(|| first_profile(&role).spec().name.clone());
+            runs::set_profile(&mut conn, lease.run_id, &name).await?;
+            name
+        };
+        // Resume vs handoff (E4-S4, ADR-0051): antes de compilar, porque el handoff entra en L2
+        // solo si la sesión es nueva.
+        let session = self.plan_session(&lease, &profile_name).await?;
+        let prompt = self
+            .compile_context(&lease, &issue, &updates, session.previous_handoff.clone())
+            .await?;
         if let Ok(prompt) = &prompt {
             let mut conn = self.pool.acquire().await?;
             runs::set_l0_hash(&mut conn, lease.run_id, prompt.l0_hash.as_str()).await?;
@@ -1027,18 +1158,6 @@ impl Worker {
             "corrida tomada"
         );
 
-        // Perfil: el que pidió el plan de reintento de la corrida anterior del issue, si el rol
-        // lo declara; si no, el primero (ADR-0030).
-        let profile_name = {
-            let mut conn = self.pool.acquire().await?;
-            let name = runs::retry_profile_for_issue(&mut conn, lease.issue_id)
-                .await?
-                .filter(|name| role.profile(name).is_some())
-                .unwrap_or_else(|| first_profile(&role).spec().name.clone());
-            runs::set_profile(&mut conn, lease.run_id, &name).await?;
-            name
-        };
-
         // Credenciales del rol (E3-S2, ADR-0048): las emite el broker antes de lanzar y solo
         // viajan en el entorno del proceso. Una denegada no se arregla reintentando. Antes del
         // heartbeat: un error de la base sale con `?` sin dejar el lease sostenido.
@@ -1048,7 +1167,14 @@ impl Worker {
             self.issue_credentials(&role, &lease).await?
         };
 
-        let paths = RunPaths::new(&self.config.workspaces_dir, lease.run_id);
+        let paths = match session.workspace_run {
+            Some(owner) => RunPaths::resuming(&self.config.workspaces_dir, lease.run_id, owner),
+            None => RunPaths::new(&self.config.workspaces_dir, lease.run_id),
+        };
+        let resume_session = match &session.plan.decision {
+            SessionDecision::Resume { session } => Some(session.clone()),
+            SessionDecision::Fresh => None,
+        };
         let cancel = CancelFlag::new();
         // El heartbeat sostiene el lease durante la corrida y los reintentos del asiento.
         let heartbeat = tokio::spawn(heartbeat_loop(
@@ -1089,17 +1215,22 @@ impl Worker {
         let prepared = match (prompt, credentials) {
             (Err(err), _) => Err(WorkerError::from(err)),
             (Ok(_), Err(reason)) => Err(WorkerError::Broker(reason)),
-            (Ok(prompt), Ok(credentials)) => self.prepare_request(
-                &role,
-                &lease,
-                &prompt,
-                &paths,
-                cancel.clone(),
-                Grants {
-                    credentials,
-                    approved: &approved,
-                },
-            ),
+            (Ok(prompt), Ok(credentials)) => self
+                .prepare_request(
+                    &role,
+                    &lease,
+                    &prompt,
+                    &paths,
+                    cancel.clone(),
+                    Grants {
+                        credentials,
+                        approved: &approved,
+                    },
+                )
+                .map(|mut request| {
+                    request.resume_session = resume_session;
+                    request
+                }),
         }
         .map_err(|err| {
             tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo preparar la corrida");
@@ -1107,7 +1238,8 @@ impl Worker {
         });
         // La base de los `diff` se fija antes de que el agente toque el repo (ADR-0042).
         let base_pins = if prepared.is_ok() {
-            self.pin_bases(&lease, &paths, &redactor).await
+            self.pin_bases(&lease, &paths, &redactor, session.workspace_run)
+                .await
         } else {
             BasePins::new()
         };
@@ -1220,10 +1352,11 @@ impl Worker {
                 && result.retry.is_none()
                 && matches!(result.outcome, RunOutcome::Completed | RunOutcome::MaxTurns)
         });
-        if let Some(request) = &approval_request
-            && result.handoff.is_none()
-        {
+        // El pedido R3 queda en el handoff aunque el driver haya dejado uno (E4-S4: toda corrida
+        // deja handoff): el wake siguiente arranca en frío o reanuda sabiendo qué espera.
+        if let Some(request) = &approval_request {
             result.handoff = Some(ak_drivers::Handoff::interrupted(
+                result.handoff.take(),
                 lease.run_id,
                 format!(
                     "acción R3 pendiente de aprobación humana ({}): {}",
@@ -1236,8 +1369,51 @@ impl Worker {
             ));
         }
 
-        if let Some(handoff) = result.handoff.as_mut() {
+        // Sesión de la CLI y contexto acumulado: insumo de la decisión del wake siguiente.
+        let session_ref = result.session_id.as_deref().filter(|s| {
+            let ok = valid_session_ref(s);
+            if !ok {
+                tracing::warn!(run_id = %lease.run_id, "id de sesión con formato inválido: no se guarda");
+            }
+            ok
+        });
+        let context_tokens = result
+            .usage
+            .turns
+            .last()
+            .map(|t| {
+                let c = &t.counts;
+                c.input + c.cache_read + c.cache_write_5m + c.cache_write_1h + c.output
+            })
+            .and_then(|t| i64::try_from(t).ok());
+        let saved = match self.pool.acquire().await {
+            Ok(mut conn) => {
+                runs::set_session_result(&mut conn, lease.run_id, session_ref, context_tokens)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(err) = saved {
+            tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo guardar la sesión de la corrida");
+        }
+        // Toda corrida deja handoff (E4-S4), acotado a 2.000 tokens estimados antes de guardarlo.
+        let handoff = result.handoff.get_or_insert_with(|| {
+            ak_drivers::Handoff::interrupted(
+                None,
+                lease.run_id,
+                format!("la corrida terminó con {}", result.outcome),
+                "retomar la tarea desde lo pendiente".to_owned(),
+                0,
+            )
+        });
+        {
             handoff.issue_id = Some(lease.issue_id);
+            if handoff.fit(ak_drivers::HANDOFF_MAX_TOKENS, |text| {
+                HeuristicEstimator.estimate(text)
+            }) {
+                tracing::warn!(run_id = %lease.run_id, "handoff recortado al tope de tokens");
+            }
             let stored = match (serde_json::to_value(&*handoff), self.pool.acquire().await) {
                 (Ok(json), Ok(mut conn)) => runs::set_handoff(&mut conn, lease.run_id, &json)
                     .await
@@ -1428,16 +1604,32 @@ impl Worker {
                 .await;
             heartbeat.abort();
             let verdict = verdict?;
-            let state = match self
-                .scheduler
-                .record_verification(
-                    lease.run_id,
-                    lease.issue_id,
-                    verdict.passed,
-                    &verdict.to_json(),
-                )
-                .await
-            {
+            let merge_spec = self.merger.as_ref().and_then(|m| m.specs.get(&lease.role));
+            let recorded = match merge_spec {
+                // E8-S5: un rol con `[merge]` no cierra con el veredicto; espera el merge.
+                Some(spec) if verdict.passed => {
+                    let target = ak_verifiers::merge::merge_target(spec, &verdict);
+                    self.scheduler
+                        .record_verification_then_merge(
+                            lease.run_id,
+                            lease.issue_id,
+                            &verdict.to_json(),
+                            target.as_ref().map(|(r, s)| (r.as_str(), s.as_str())),
+                        )
+                        .await
+                }
+                Some(_) | None => {
+                    self.scheduler
+                        .record_verification(
+                            lease.run_id,
+                            lease.issue_id,
+                            verdict.passed,
+                            &verdict.to_json(),
+                        )
+                        .await
+                }
+            };
+            let state = match recorded {
                 Ok(state) => state,
                 Err(SchedulerError::VerificationLost { .. }) => {
                     tracing::warn!(
@@ -1540,7 +1732,17 @@ impl Worker {
 
     /// Bases de los `diff` del rol, fijadas antes de lanzar al agente. Un rol sin `diff` no
     /// lanza nada.
-    async fn pin_bases(&self, lease: &Lease, paths: &RunPaths, redactor: &SandboxEnv) -> BasePins {
+    ///
+    /// Una corrida que reanuda (E4-S4) usa las bases que fijó la dueña del directorio: el repo ya
+    /// lo tocó el agente y resolverlas de nuevo escondería esos cambios. Sin ellas, el `diff`
+    /// falla cerrado (`base_unpinned`).
+    async fn pin_bases(
+        &self,
+        lease: &Lease,
+        paths: &RunPaths,
+        redactor: &SandboxEnv,
+        workspace_run: Option<RunId>,
+    ) -> BasePins {
         let specs = self
             .verifier_specs
             .get(&lease.role)
@@ -1549,10 +1751,129 @@ impl Worker {
         if !specs.iter().any(|s| matches!(s, VerifierSpec::Diff { .. })) {
             return BasePins::new();
         }
+        if let Some(owner) = workspace_run {
+            let stored = match self.pool.acquire().await {
+                Ok(mut conn) => runs::base_pins(&mut conn, owner).await.ok().flatten(),
+                Err(_) => None,
+            };
+            return stored.as_ref().map(pins_from_json).unwrap_or_default();
+        }
         let exec = self.verifier_exec(lease, paths, redactor);
-        Suite::from_specs(specs, &self.suite_deps)
+        let pins = Suite::from_specs(specs, &self.suite_deps)
             .pin_bases(&exec, &paths.workdir)
-            .await
+            .await;
+        let stored = match self.pool.acquire().await {
+            Ok(mut conn) => runs::set_base_pins(&mut conn, lease.run_id, &pins_to_json(&pins))
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(err) = stored {
+            tracing::error!(run_id = %lease.run_id, error = %err, "no se pudieron guardar las bases fijadas");
+        }
+        pins
+    }
+
+    /// Resume vs handoff (E4-S4, ADR-0051): la decide `ak_domain::decide_session` (código puro,
+    /// invariante 1) con la corrida anterior del issue, el TTL del rol y el motivo del wake, y
+    /// queda en la corrida con su motivo.
+    async fn plan_session(
+        &self,
+        lease: &Lease,
+        profile: &str,
+    ) -> Result<SessionSetup, WorkerError> {
+        let (_, pinned) = self
+            .contexts
+            .get(&lease.role)
+            .expect("cada rol cargado tiene su contexto");
+        let (job, previous) = {
+            let mut conn = self.pool.acquire().await?;
+            let job = jobs::get(&mut conn, lease.job_id)
+                .await?
+                .ok_or(StoreError::NotFound {
+                    entity: "job",
+                    id: lease.job_id.as_uuid(),
+                })?;
+            let previous =
+                runs::previous_for_issue(&mut conn, lease.issue_id, lease.run_id).await?;
+            (job, previous)
+        };
+        let cause = match job.requeue_reason {
+            None => WakeCause::Event,
+            Some(issues::RequeueReason::ApprovalGranted) => WakeCause::ApprovalGranted,
+            Some(issues::RequeueReason::RecoverableFailure) => WakeCause::RecoverableFailure,
+            Some(issues::RequeueReason::Reset) => WakeCause::Reset,
+            Some(issues::RequeueReason::Reopen) => WakeCause::Reopen,
+        };
+        let inputs = SessionInputs {
+            now: self.scheduler.current_time().await?,
+            cause,
+            profile,
+            l0_hash: pinned.hash.as_str(),
+            role_ttl: match self.scheduler.cache_ttl(&lease.role).await? {
+                ak_scheduler::CacheTtl::FiveMinutes => CacheTtl::FiveMinutes,
+                ak_scheduler::CacheTtl::OneHour => CacheTtl::OneHour,
+            },
+            max_context_tokens: self.config.resume_max_context_tokens,
+            // La sesión de la CLI vive en el `.home` del directorio de trabajo: en docker el
+            // `HOME` es el de la imagen y muere con el contenedor.
+            session_store: matches!(self.config.sandbox, SandboxMode::Host),
+            workspace_available: previous.as_ref().is_some_and(|p| {
+                RunPaths::workdir_available(&self.config.workspaces_dir, p.workspace_run_id)
+            }),
+            previous: previous.as_ref().map(|p| PreviousRun {
+                session: p.session_ref.clone(),
+                outcome: PreviousOutcome::parse(p.driver_outcome.as_deref()),
+                profile: p.profile.clone(),
+                l0_hash: p.l0_hash.clone(),
+                ended_at: p.ended_at,
+                context_tokens: p.context_tokens.and_then(|t| u64::try_from(t).ok()),
+                wrote_1h_cache: p.wrote_1h_cache,
+            }),
+        };
+        let plan = decide_session(&inputs);
+        let workspace_run = match &plan.decision {
+            SessionDecision::Resume { .. } => previous.as_ref().map(|p| p.workspace_run_id),
+            SessionDecision::Fresh => None,
+        };
+        {
+            let mut conn = self.pool.acquire().await?;
+            runs::set_session_decision(
+                &mut conn,
+                lease.run_id,
+                plan.decision.mode(),
+                plan.reason.as_str(),
+                workspace_run,
+            )
+            .await?;
+        }
+        self.scheduler
+            .metrics()
+            .session_decisions_total
+            .with_label_values(&[
+                lease.role.as_str(),
+                plan.decision.mode(),
+                plan.reason.as_str(),
+            ])
+            .inc();
+        tracing::info!(
+            run_id = %lease.run_id,
+            issue_id = %lease.issue_id,
+            mode = plan.decision.mode(),
+            reason = plan.reason.as_str(),
+            ttl_secs = plan.ttl_secs,
+            elapsed_secs = ?plan.elapsed_secs,
+            "decisión de sesión"
+        );
+        let previous_handoff = match &plan.decision {
+            SessionDecision::Resume { .. } => None,
+            SessionDecision::Fresh => previous.and_then(|p| p.handoff).map(handoff_for_l2),
+        };
+        Ok(SessionSetup {
+            plan,
+            workspace_run,
+            previous_handoff,
+        })
     }
 
     /// Comando de verificación del issue: `verify_cmd` del evento que lo originó, solo si el
@@ -1677,6 +1998,7 @@ impl Worker {
         lease: &Lease,
         issue: &issues::IssueRecord,
         updates: &[IssueEventRecord],
+        handoff: Option<String>,
     ) -> Result<Result<CompiledPrompt, ContextError>, WorkerError> {
         let (role, pinned) = self
             .contexts
@@ -1779,7 +2101,12 @@ impl Worker {
             attempts: u32::try_from(issue.attempts).unwrap_or(0),
             max_attempts: u32::try_from(issue.max_attempts).unwrap_or(0),
             requeue_reason: job.requeue_reason.map(requeue_text),
-            handoff: approved_handoff,
+            // Lo aprobado (E6-S3) va siempre en el wake aprobado; el handoff anterior, solo si
+            // esta corrida no reanuda la sesión (ADR-0051).
+            handoff: match (approved_handoff, handoff) {
+                (Some(approved), Some(previous)) => Some(format!("{approved}\n\n{previous}")),
+                (approved, previous) => approved.or(previous),
+            },
             events,
             rejected_project_fields: rejected,
             // Solo en el wake que sigue a una reapertura humana (ADR-0034 §4).
@@ -2263,10 +2590,12 @@ async fn build_broker(
     config: &WorkerConfig,
     pool: &PgPool,
     roles: &BTreeMap<String, Arc<Role>>,
+    merge_credentials: &[&str],
 ) -> Result<Option<Arc<ak_broker::Broker>>, WorkerError> {
     let mut names: Vec<&str> = roles
         .values()
         .flat_map(|r| r.credentials.iter().map(String::as_str))
+        .chain(merge_credentials.iter().copied())
         .collect();
     names.sort_unstable();
     names.dedup();
@@ -2325,6 +2654,55 @@ fn policies_git_sha(dir: &Path) -> String {
         .map(|sha| sha.trim().to_owned())
         .filter(|sha| sha.len() == 40 || sha.len() == 64)
         .unwrap_or_else(|| "unknown".to_owned())
+}
+
+/// Decisión de sesión de una corrida y lo que se deriva de ella.
+struct SessionSetup {
+    plan: SessionPlan,
+    /// Dueña del directorio de trabajo que se reanuda.
+    workspace_run: Option<RunId>,
+    /// Handoff de la corrida anterior para L2 (solo en una sesión nueva).
+    previous_handoff: Option<String>,
+}
+
+/// El handoff guardado, en JSON compacto y sin los ids (no le sirven al agente). Ya se acotó a
+/// 2.000 tokens al guardarlo.
+fn handoff_for_l2(mut handoff: serde_json::Value) -> String {
+    if let Some(map) = handoff.as_object_mut() {
+        map.remove("issue_id");
+        map.remove("run_id");
+    }
+    handoff.to_string()
+}
+
+fn pins_to_json(pins: &BasePins) -> serde_json::Value {
+    let map = pins
+        .iter()
+        .map(|(name, pin)| {
+            let value = match pin {
+                BasePin::Pinned(sha) => serde_json::json!({ "pinned": sha }),
+                BasePin::Unpinned(detail) => serde_json::json!({ "unpinned": detail }),
+            };
+            (name.clone(), value)
+        })
+        .collect();
+    serde_json::Value::Object(map)
+}
+
+fn pins_from_json(value: &serde_json::Value) -> BasePins {
+    let Some(map) = value.as_object() else {
+        return BasePins::new();
+    };
+    map.iter()
+        .filter_map(|(name, v)| {
+            let pin = match (v.get("pinned"), v.get("unpinned")) {
+                (Some(serde_json::Value::String(sha)), None) => BasePin::Pinned(sha.clone()),
+                (None, Some(serde_json::Value::String(d))) => BasePin::Unpinned(d.clone()),
+                _ => return None,
+            };
+            Some((name.clone(), pin))
+        })
+        .collect()
 }
 
 fn sandbox_ref(handle: &SandboxHandle) -> SandboxRef {

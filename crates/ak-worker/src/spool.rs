@@ -33,6 +33,8 @@ pub struct RunPaths {
     pub spool: PathBuf,
     /// Prompt y settings de la corrida (lo único del spool que ve el agente).
     pub input: PathBuf,
+    /// El directorio de trabajo es el de otra corrida del issue, que esta reanuda (E4-S4).
+    pub reused_workdir: bool,
 }
 
 impl RunPaths {
@@ -44,7 +46,29 @@ impl RunPaths {
             input: spool.join("input"),
             spool,
             workdir,
+            reused_workdir: false,
         }
+    }
+
+    /// Spool propio y el directorio de trabajo (con su `.home`, donde la CLI guardó la sesión)
+    /// de `workspace_run`, la corrida que se reanuda (E4-S4, ADR-0051).
+    pub fn resuming(workspaces: &Path, run_id: RunId, workspace_run: RunId) -> Self {
+        let own = Self::new(workspaces, run_id);
+        let workdir = workspaces.join(workspace_run.to_string());
+        Self {
+            home: workdir.join(".home"),
+            workdir,
+            reused_workdir: true,
+            ..own
+        }
+    }
+
+    /// ¿Sigue en el host el directorio de trabajo de `run_id`, con su `.home`? Sin seguir enlaces
+    /// (el agente escribe adentro, L-410).
+    pub fn workdir_available(workspaces: &Path, run_id: RunId) -> bool {
+        let paths = Self::new(workspaces, run_id);
+        let is_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+        is_dir(&paths.workdir) && is_dir(&paths.home)
     }
 
     /// Crea `cwd` (nuevo), `.home`, el spool con modo 0700 y su `input/` legible (0755: en
@@ -57,6 +81,16 @@ impl RunPaths {
         }
         private.recursive(false).create(&self.spool)?;
         std::fs::DirBuilder::new().mode(0o755).create(&self.input)?;
+        if self.reused_workdir {
+            let is_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+            if !is_dir(&self.workdir) || !is_dir(&self.home) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "el directorio de trabajo de la sesión ya no está",
+                ));
+            }
+            return Ok(());
+        }
         std::fs::create_dir(&self.workdir)?;
         private.create(&self.home)
     }

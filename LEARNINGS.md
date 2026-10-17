@@ -1293,3 +1293,87 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: un test que contiene un comando R3 o un payload de ataque se escribe con Write/Edit, aunque el resto de la edición sea mecánica; el here-doc de python solo para código sin esos textos.
 - Trigger: una edición por shell cuyo contenido incluye un caso de `risk_cases`, un comando de borrado, IAM o secretos.
 - Aplicaciones: 1 (QA de E6-S3)
+
+### L-490 · El `claude` falso aceptaba `--resume` aunque la sesión no existiera · 2026-10-17 · estado: ACTIVA
+- Síntoma: al diseñar E4-S4, pasar `--resume <id>` en el pedido ya "funcionaba" en los tests, pero cada corrida nace con `cwd` nuevo y `.home` vacío: con la CLI real el resume habría fallado siempre (`missing_result`) y el job se habría reintentado.
+- Causa raíz: la CLI guarda la sesión en `$HOME/.claude/projects/<cwd>/<id>.jsonl` y solo la encuentra con el mismo `HOME` y `cwd`; el falso ignoraba el flag. Un falso que acepta cualquier cosa prueba el cableado, no el contrato.
+- Regla: cuando el falso emula una capacidad con estado de la herramienta real (sesiones, caches, archivos de config), emula también dónde vive ese estado y falla como la real si falta. Y la política que decide usarla verifica antes que el estado esté (`workspace_missing`) y no reintenta tras un fallo (`previous_failed`).
+- Trigger: un flag nuevo de la CLI que depende de algo guardado entre corridas.
+- Aplicaciones: 1
+
+### L-491 · El resumen del handoff reinyectaba la pregunta de `AK-NEEDS-HUMAN` en L2 · 2026-10-17 · estado: ACTIVA
+- Síntoma: el test de E7-S5 que prueba que una reapertura por otro motivo no muestra la pregunta vieja falló: la pregunta venía en `dato:handoff`, dentro del resumen final del agente.
+- Causa raíz: el handoff copia el texto final, y ese texto es también un canal de control (el marcador). L-370 se aplicó a la columna `needs_human_question`, no a todo lo que deriva del mismo texto.
+- Regla: un dato que sale de un canal de control del agente (marcadores `AK-*`) se quita de todo derivado que llegue a L2 por otra vía (handoff, resúmenes); solo entra por su camino atado a la causa.
+- Trigger: un campo nuevo de L2 que copia texto del agente.
+- Aplicaciones: 1
+
+### L-492 · Un `cat > /dev/null` al final de un comando dejó la herramienta esperando stdin · 2026-10-17 · estado: ACTIVA
+- Síntoma: un comando de edición con `python3 - <<'EOF'` terminó en `cat > /dev/null; echo ok` y quedó colgado hasta el timeout de 2 minutos (pasó a segundo plano).
+- Causa raíz: escribí `cat > /dev/null` como relleno; sin here-doc, `cat` lee el stdin de la herramienta, que nunca cierra.
+- Regla: ningún comando de la herramienta Bash lee stdin sin redirección explícita; para "no hacer nada" usar `true`.
+- Trigger: `cat`, `read` o un programa que lee stdin fuera de un here-doc o una tubería.
+- Aplicaciones: 1
+
+### L-493 · Una edición por índice con `str.index("),")` cortó en la primera coincidencia de la línea · 2026-10-17 · estado: ACTIVA
+- Síntoma: al reemplazar una llamada en `run_job` con un script de Python, el fin del bloque se buscó con `s.index("),", i)` y encontró el `Ok(prompt),` de la misma línea: quedó código roto (lo vio `rustc`).
+- Causa raíz: delimitar un bloque de código por un patrón corto en vez de por el texto exacto.
+- Regla: las ediciones mecánicas reemplazan el bloque exacto (con `assert old in s`) o usan Edit; nunca cortan por índice con un patrón de dos caracteres.
+- Trigger: un script de edición con `index(`/`find(` para encontrar el fin de un bloque.
+- Aplicaciones: 1
+
+
+### L-530 · La guarda de `workspace_run_id` solo corría en UPDATE y la app puede insertar en `runs` · 2026-10-17 · estado: ACTIVA
+- Síntoma: QA de E4-S4 insertó como `agentkernel_app` una corrida que nacía con `wake_mode = 'resume'` y el `workspace_run_id` de una corrida de otro issue; la base la aceptó (el trigger `runs_session_write_once` era `BEFORE UPDATE OF ...`).
+- Causa raíz: la guarda se pensó para el camino del worker (INSERT sin esas columnas y UPDATE después) y no para el privilegio real de la app, que tiene INSERT sobre toda la fila.
+- Regla: un trigger que valida una relación o una escritura única sobre una columna que la app puede escribir en INSERT también corre en INSERT (`BEFORE INSERT ... WHEN (NEW.col IS NOT NULL)`), y el test de la guarda prueba los dos caminos.
+- Trigger: una migración con `BEFORE UPDATE OF <col>` de validación sobre una tabla con `GRANT INSERT` a la app.
+- Aplicaciones: 1
+
+### L-531 · Un dato de prueba pasado al `claude` falso por `agent_env` vuelve como `***` · 2026-10-17 · estado: ACTIVA
+- Síntoma: los tests de ids de sesión forjados pasaban por la razón equivocada: el id viajaba en `FAKE_SESSION_ID` del entorno del agente, el redactor lo tapaba (todo valor ≥ 8 bytes) y la sesión nunca se guardaba, fuera válida o no.
+- Causa raíz: el redactor de la corrida conoce todo `agent_env`; cualquier texto del stream que coincida con un valor del entorno se reemplaza (L-181).
+- Regla: un valor que el falso tiene que devolver tal cual va por un archivo del directorio de registro (`$FAKE_CLAUDE_RECORD/...`), y todo test negativo lleva un control positivo con el mismo mecanismo (el id válido sí se guarda).
+- Trigger: un test que pone en `agent_env` un dato que espera ver en `runs`, la traza o el handoff.
+- Aplicaciones: 1
+### L-500 · Un tope que se cuenta antes del estado tapaba el rechazo por estado · 2026-10-17 · estado: ACTIVA
+- Síntoma: en E8-S5, el test "un pedido de merge bloqueado no emite credenciales" aceptaba 42501 o 54000 porque `issue_merge_credential` contaba las emisiones (tope) antes de mirar si el pedido seguía vivo; con el tope alcanzado, el rechazo por estado nunca se veía y el test no probaba nada.
+- Causa raíz: copié el orden de `issue_credential` (bloquear fila → contar → catálogo) y dejé la validación de estado al trigger del INSERT, que corre después del conteo.
+- Regla: en una función SECURITY DEFINER, validar primero lo que hace inválido el pedido (estado, pertenencia) y después los topes; cada código de error con un test que lo exige exacto (nunca `42501 | 54000`).
+- Trigger: una función con `program_limit_exceeded` y una guarda de estado en el trigger de la tabla.
+- Aplicaciones: 1
+
+### L-501 · Un evento de revisión reencola con la ventana de coalescing de su clase · 2026-10-17 · estado: ACTIVA
+- Síntoma: el test de E8-S5 esperaba que un comentario en el PR, llegado mientras el issue esperaba el merge, despertara al agente en la misma vuelta; el job quedó en cola con `not_before` 120 s después.
+- Causa raíz: la regla `pr-comment` es clase `review` y la tabla le da a `dev/review` una ventana de 120 s (ADR-0020). Lo correcto es el job en cola, no la corrida inmediata.
+- Regla: en un test que hace volver un issue a la cola por un evento enrutado, comprobar el estado y el job en cola, no la corrida, salvo que la clase no tenga ventana.
+- Trigger: un test que agrega un evento de GitHub y espera `report.runs` en la misma vuelta.
+- Aplicaciones: 1
+
+### L-502 · Un test de latencia con una sola medición falla por la carga del host · 2026-10-17 · estado: ACTIVA
+- Síntoma: en la validación de E8-S5, `loading_and_deciding_takes_well_under_100ms` (`crates/policy/tests/pdp.rs`) dio 103 ms y 263 ms con el host en load ~20 (varios agentes); aislado tarda ~20 ms. `just test` cortó en ese binario y no corrió el resto de la suite.
+- Causa raíz: medía una sola vez el reloj de pared dentro de un binario con tests en paralelo; es la misma trampa que L-331, en otro test.
+- Regla: todo test con tope de tiempo toma el mínimo de varias corridas (5). Y un `just test` que falla en un binario no prueba nada de los que siguen: tras arreglarlo, repetir la suite completa.
+- Trigger: `assert!(...elapsed() < ...)` en un test; validar con otros agentes corriendo.
+- Aplicaciones: 1
+
+### L-520 · Una lista de archivos de la forja sin la ruta anterior deja esquivar las rutas marcadas · 2026-10-16 · estado: ACTIVA
+- Síntoma: en QA de E8-S5, un PR que renombraba `policies/x.cedar` a `src/x.cedar` (sacar una política de su lugar) no tocaba `policies/**` y se mergeaba solo: `GithubForge::files` leía solo `filename`.
+- Causa raíz: se pensó la lista de archivos como "rutas nuevas"; para GitHub un renombrado (o copiado) trae la ruta vieja en `previous_filename`, y mover algo fuera de una ruta marcada la modifica igual.
+- Regla: toda guarda por rutas sobre un diff (merge, `forbidden_paths`, revisión humana) cuenta la ruta anterior y la nueva; el test incluye un renombrado hacia afuera de la ruta marcada.
+- Trigger: código que compara archivos de un PR o de un diff contra globs.
+- Aplicaciones: 1 (QA de E8-S5)
+
+### L-521 · "Mergeado por la forja" no dice quién mergeó: el agente puede cerrar su propio issue · 2026-10-16 · estado: ACTIVA
+- Síntoma: en QA de E8-S5, con el pedido en `awaiting_review`, un `pr.closed` merged del mismo PR y commit pero con `self_actor = true` (el agente mergeó desde otra corrida con su credencial) confirmaba el pedido y dejaba el issue `done`, saltando la revisión humana.
+- Causa raíz: la confirmación (Rust y `merge_confirmation_matches`) miraba repo, PR, commit y `merged`, pero no al autor ni si la plataforma había pedido el merge; las transiciones `pending>merged` y `awaiting_review>merged` existen para el merge a mano de una persona.
+- Regla: una confirmación de un efecto externo que también puede producir el agente exige que la plataforma lo haya intentado (aquí: credencial de merge emitida para el pedido) o que el autor no sea el agente (`self_actor = false`); en las dos caras (L-067).
+- Trigger: un estado que se cierra con un webhook de la forja cuando el agente tiene credenciales para producir ese mismo webhook.
+- Aplicaciones: 1 (QA de E8-S5)
+
+### L-522 · Un ciclo que solo corre si hay configuración deja filas vivas para siempre cuando la configuración se va · 2026-10-16 · estado: ACTIVA
+- Síntoma: en QA de E8-S5, al quitar `[merge]` del único rol que mergeaba, `process_merges` salía en seguida (sin `Merger`) y los issues en `merging` no avanzaban nunca; además, sin `AK_GITHUB_SELF_LOGINS` el worker arrancaba y la aprobación del propio agente contaba como humana.
+- Causa raíz: el estado vive en la base, pero el que lo hace avanzar se armaba solo si la configuración actual lo pedía; y un valor de seguridad tenía default vacío en vez de fallar cerrado.
+- Regla: el proceso que avanza un estado persistido corre siempre y, si ya no hay configuración, cierra lo vivo con un motivo (`role_without_merge`); un parámetro del que depende una guarda de seguridad es obligatorio cuando la función está activa.
+- Trigger: `let Some(x) = &self.<opcional> else { return }` delante de filas con estado; `unwrap_or_default()` en una lista de identidades.
+- Aplicaciones: 1 (QA de E8-S5)

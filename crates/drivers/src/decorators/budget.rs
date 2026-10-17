@@ -68,6 +68,7 @@ impl<P> BudgetGuardDecorator<P> {
         let used = weighted(&self.ctx, &result.usage, &self.prices);
         result.outcome = RunOutcome::AbortedBudget;
         result.handoff = Some(Handoff::interrupted(
+            result.handoff.take(),
             run_id,
             format!(
                 "presupuesto duro agotado: la corrida usó {used} tokens ponderados y quedaban {remaining}"

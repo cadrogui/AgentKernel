@@ -2558,7 +2558,8 @@
           "pending_events_limit",
           "context_error",
           "needs_human",
-          "credential_denied"
+          "credential_denied",
+          "merge_blocked"
         ]
       },
       "Channel": {
@@ -3115,6 +3116,7 @@
           "waiting_approval",
           "blocked",
           "paused",
+          "merging",
           "done",
           "failed"
         ]
@@ -3792,7 +3794,8 @@
           "budget",
           "breaker",
           "human",
-          "no_worker"
+          "no_worker",
+          "merge"
         ]
       },
       "Worker": {

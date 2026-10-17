@@ -1,0 +1,78 @@
+# ============================================================================
+# BORRADOR · PENDIENTE DE REVISIÓN HUMANA (invariante 7, CODEOWNERS)
+# Fixtures de la política de merge de E8-S5 (ADR-0052). Corren en
+# `crates/policy/tests/pdp.rs` contra `policies/merge.cedar`.
+# ============================================================================
+
+[[merge]]
+name = "dev mergea solo en acme/api sin rutas marcadas"
+role = "dev"
+env = "dev"
+repo = "acme/api"
+risk = "R1"
+human_review = false
+human_approved = false
+expect = "allow"
+
+[[merge]]
+name = "también en prod: la política es por repo, no por entorno"
+role = "sre"
+env = "prod"
+repo = "acme/api"
+risk = "R2"
+human_review = false
+human_approved = false
+expect = "allow"
+
+[[merge]]
+name = "rutas human_review sin aprobación humana: espera revisión"
+role = "dev"
+env = "dev"
+repo = "acme/api"
+risk = "R1"
+human_review = true
+human_approved = false
+expect = "deny"
+reason = "human_review_required"
+
+[[merge]]
+name = "rutas human_review con aprobación humana en la forja"
+role = "dev"
+env = "dev"
+repo = "acme/api"
+risk = "R1"
+human_review = true
+human_approved = true
+expect = "allow"
+
+[[merge]]
+name = "un issue R3 nunca se mergea solo"
+role = "dev"
+env = "dev"
+repo = "acme/api"
+risk = "R3"
+human_review = false
+human_approved = true
+expect = "approval_required"
+
+[[merge]]
+name = "repo no listado"
+role = "dev"
+env = "dev"
+repo = "acme/infra"
+risk = "R1"
+human_review = false
+human_approved = false
+expect = "deny"
+reason = "no_permit"
+
+[[merge]]
+name = "rol sin merge autónomo"
+role = "reviewer"
+env = "dev"
+repo = "acme/api"
+risk = "R1"
+human_review = false
+human_approved = false
+expect = "deny"
+reason = "no_permit"

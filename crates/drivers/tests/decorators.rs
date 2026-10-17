@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use ak_domain::RunId;
 use ak_drivers::{
-    BudgetGate, BudgetScope, Capabilities, ExecutionPort, ExecutionStack, FailureKind, LedgerSink,
-    LedgerStatus, RunOutcome, RunRequest, RunResult, RunUsage, StackDeps, Unlimited,
+    BudgetGate, BudgetScope, Capabilities, ExecutionPort, ExecutionStack, FailureKind, Handoff,
+    LedgerSink, LedgerStatus, RunOutcome, RunRequest, RunResult, RunUsage, StackDeps, Unlimited,
 };
 use ak_ledger::{EntryDraft, PriceTable, PriceVersion};
 use common::{SECRET, dev_profile, fixtures, internal_tenant, scenario};
@@ -112,6 +112,7 @@ fn role_at_99_percent_aborts_when_the_current_turn_crosses_and_starts_no_other()
     let handoff = result.handoff.as_ref().expect("handoff escrito");
     assert_eq!(handoff.run_id, s.request.run_id);
     assert!(handoff.budget_used > 10_000, "{handoff:?}");
+    assert_eq!(handoff.blockers.len(), 1, "{handoff:?}");
     assert!(handoff.blockers[0].contains("presupuesto"), "{handoff:?}");
     // El turno facturado se asienta completo.
     let recorded = sink.0.lock().unwrap();
@@ -236,7 +237,42 @@ fn non_transient_api_errors_are_not_retried() {
     let metered = stack.run(&s.request);
 
     assert!(metered.result().retry.is_none());
-    assert!(metered.result().handoff.is_none());
+    // Sin reintento, pero con el handoff que toda corrida deja (E4-S4): el motivo de la falla.
+    let handoff = metered.result().handoff.as_ref().expect("handoff");
+    assert!(handoff.retry.is_none());
+    assert_eq!(handoff.blockers, ["la corrida terminó con api_error"]);
+    assert_eq!(handoff.next_step, "retomar la tarea desde lo pendiente");
+}
+
+/// E4-S4: el reintento le suma su corte al handoff del transcript, no lo reemplaza.
+#[test]
+fn a_retry_keeps_the_transcript_handoff() {
+    let mut extracted = Handoff::empty(RunId::from_uuid(uuid::Uuid::nil()));
+    extracted.files_touched.push("/work/a.rs".into());
+    extracted.done.push("resumen del agente: a medias".into());
+    let mut result = result_with(RunOutcome::Failed(FailureKind::Api {
+        code: "overloaded".into(),
+        message: "529".into(),
+    }));
+    result.handoff = Some(extracted);
+    let inner = Fixed {
+        calls: AtomicUsize::new(0),
+        result,
+    };
+    let s = scenario("success");
+    let profile = dev_profile();
+    let sink = Arc::new(MemorySink::default());
+    let ctx = profile.ledger_context(internal_tenant(), s.request.run_id);
+    let stack = ExecutionStack::new(&inner, ctx, None, &deps(&sink, Arc::new(Unlimited)));
+
+    let metered = stack.run(&s.request);
+
+    let handoff = metered.result().handoff.as_ref().expect("handoff");
+    assert_eq!(handoff.files_touched, ["/work/a.rs"]);
+    assert_eq!(handoff.done, ["resumen del agente: a medias"]);
+    assert_eq!(handoff.blockers.len(), 2, "{handoff:?}");
+    assert!(handoff.blockers[1].contains("overloaded"));
+    assert!(handoff.retry.is_some());
 }
 
 struct Panics;
