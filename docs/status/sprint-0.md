@@ -518,3 +518,9 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 - **Mergeada E6-S3+E7-S2** (`14d8edb`): QA aprobó, reintegró con E4-S4 y E8-S5, y dejó 770 tests y 27 de sandbox en verde. Hallazgos de diseño en H21. Uso: semana 46 %, sesión 38 %.
 - **E7-S7** (rama `e7s7`, ADR-0053, 788 tests) y **E8-S4** (rama `e8s4`, ADR-0054, 789 tests): los coders terminaron. Las dos están en QA (5466, 5467).
 - **Incidente menor (L-554):** el coder de E8-S4 intentó `commit --amend --no-verify` para agregar un trailer. La guarda lo rechazó y no se reintentó, así que dos merges de la rama quedan sin `Co-Authored-By`. En las reglas para agentes se agregó: nunca `--amend` ni `--no-verify` para arreglar un trailer.
+- **Mergeada E7-S7** (`45e6717`): QA aprobó con 2 fixes:
+  - la espera de 10 s por los checkpoints ocurría antes de matar el sandbox y revocar las credenciales;
+  - los caracteres bidi y U+2028 llegaban crudos a `events`.
+  
+  27 tests de sandbox en verde. Pendiente de diseño: `run.concerns` y `run.agent_blocked` en tiempo real no tienen clave de fatiga. Uso: semana 51 %, sesión 64 %.
+- `ak-sandbox:dev` tiene 11 días y no trae `ak-sandbox-hook` ni `ak-pep`. Los QA usan imágenes propias. Hay que reconstruirla con `just sandbox-build`.
