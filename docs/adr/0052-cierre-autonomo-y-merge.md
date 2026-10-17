@@ -47,6 +47,8 @@ E8-S5 pide que un agente pueda mergear y cerrar sin humanos cuando la política 
 - La rama base del PR no se mira: el agente puede abrir el PR con el commit verificado hacia cualquier rama (`release/*`, una rama de despliegue) y se mergea solo. Propuesta: ramas permitidas por repo en `merge.toml` y la base en la decisión.
 - `human_approved` acepta a cualquier cuenta que no sea del agente ni `[bot]`: en un repo público, cualquiera. Propuesta: aprobadores por identidad (como `policies/approvers.toml`) o `author_association` OWNER/MEMBER/COLLABORATOR. Toda otra identidad de agente (un rol revisor con su propio token) tiene que estar en `AK_GITHUB_SELF_LOGINS`.
 - `awaiting_review` no vence ni avisa (`merge.awaiting_review` está en `ignore`): sin revisión, el issue espera en `merging` para siempre. Propuesta: `AK_MERGE_REVIEW_TIMEOUT_SECS` → `blocked` (`review_timeout`) o rutear el evento a un aviso.
+- "La plataforma intentó el merge" = existe una fila de `credentials_issued` del pedido; también queda una si `mint` falla (`provider_error`) o el catálogo cambió (`catalog_changed`) sin `PUT`. En esa ventana un merge propio del agente confirmaría. Endurecer: exigir una fila revocada con `merge_done`.
+- `role_without_merge` (en `evaluate` y sin ningún `[merge]`) supone que todos los workers cargan el mismo `AK_ROLES_DIR`: dos workers con roles distintos se bloquearían los pedidos.
 - R3 sale de `issues.risk_class`, no del contenido del PR: un issue R1 cuyo PR toca IAM o secretos solo se frena si algún glob de `human_review` lo cubre.
 
 ## Pendiente de revisión humana

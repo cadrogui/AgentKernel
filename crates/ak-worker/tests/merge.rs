@@ -825,6 +825,7 @@ async fn a_merge_by_the_agent_that_the_platform_never_attempted_does_not_close_t
     let mut conn = app.acquire().await.unwrap();
     let err = merges::confirm(&mut conn, mr.id, event).await.unwrap_err();
     assert_eq!(store_sqlstate(&err).as_deref(), Some("42501"), "{err}");
+    assert!(err.to_string().contains("webhook de la forja"), "{err}");
     drop(conn);
 
     w.tick().await.unwrap();
