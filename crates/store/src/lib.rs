@@ -18,6 +18,7 @@ pub mod hooks;
 pub mod issue_events;
 pub mod issues;
 pub mod jobs;
+pub mod merges;
 pub mod objectives;
 pub mod objects;
 pub mod pauses;

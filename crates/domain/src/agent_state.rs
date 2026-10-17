@@ -17,6 +17,9 @@ pub enum WaitReason {
     Breaker,
     Human,
     NoWorker,
+    /// Verificado; espera el merge en la forja (revisión humana de rutas marcadas o la
+    /// confirmación del merge, E8-S5).
+    Merge,
 }
 
 impl WaitReason {
@@ -28,6 +31,7 @@ impl WaitReason {
             Self::Breaker => "breaker",
             Self::Human => "human",
             Self::NoWorker => "no_worker",
+            Self::Merge => "merge",
         }
     }
 }
@@ -66,6 +70,7 @@ impl AgentState {
             IssueState::Leased | IssueState::Verifying => Self::Working,
             IssueState::WaitingApproval => Self::Waiting(WaitReason::Approval),
             IssueState::Blocked => Self::Waiting(WaitReason::Human),
+            IssueState::Merging => Self::Waiting(WaitReason::Merge),
             IssueState::Paused => match pause {
                 Some(PauseCause::Budget) => Self::Waiting(WaitReason::Budget),
                 Some(PauseCause::Breaker) | None => Self::Waiting(WaitReason::Breaker),
@@ -122,6 +127,7 @@ mod tests {
                 Some(AgentState::Waiting(WaitReason::Approval)),
             ),
             (Blocked, None, Some(AgentState::Waiting(WaitReason::Human))),
+            (Merging, None, Some(AgentState::Waiting(WaitReason::Merge))),
             (
                 Paused,
                 Some(PauseCause::Budget),

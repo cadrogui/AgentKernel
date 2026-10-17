@@ -119,6 +119,21 @@ pub struct PolicyRequest<'a> {
     pub approval_id: Option<&'a str>,
 }
 
+/// Un merge a decidir (E8-S5, ADR-0052). `human_review`: el PR toca rutas marcadas en
+/// `policies/merge.toml` (o no se pudieron listar todas); `human_approved`: una persona que no es
+/// la identidad del agente aprobó el PR en su commit cabeza. Lo calcula el worker con datos de
+/// la forja, nunca del workspace.
+#[derive(Debug, Clone)]
+pub struct MergeRequest<'a> {
+    pub role: &'a str,
+    pub env: &'a str,
+    pub tenant: &'a str,
+    pub repo: &'a str,
+    pub risk: RiskClass,
+    pub human_review: bool,
+    pub human_approved: bool,
+}
+
 /// Decisión del PDP; es el payload del evento `policy.decided`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PolicyDecision {
@@ -228,31 +243,19 @@ impl PolicyEngine {
             tool: &tool,
             ..req.clone()
         };
-        let uid = |kind: &str, id: &str| -> Result<EntityUid, String> {
-            let name = EntityTypeName::from_str(&format!("{NAMESPACE}::{kind}"))
-                .map_err(|e| e.to_string())?;
-            Ok(EntityUid::from_type_name_and_id(name, EntityId::new(id)))
-        };
         let resource_id = format!("{}/{}", req.env, req.tool);
-        let principal = uid("Role", req.role)?;
-        let action = uid("Action", "execute")?;
-        let resource = uid("Resource", &resource_id)?;
-        let entities = Entities::from_json_value(
-            serde_json::json!([
-                {"uid": {"type": format!("{NAMESPACE}::Role"), "id": req.role}, "attrs": {}, "parents": []},
-                {"uid": {"type": format!("{NAMESPACE}::Env"), "id": req.env}, "attrs": {}, "parents": []},
-                {
-                    "uid": {"type": format!("{NAMESPACE}::Resource"), "id": resource_id},
-                    "attrs": {
-                        "tool": req.tool,
-                        "env": {"__entity": {"type": format!("{NAMESPACE}::Env"), "id": req.env}},
-                    },
-                    "parents": [],
+        let entities = serde_json::json!([
+            {"uid": {"type": format!("{NAMESPACE}::Role"), "id": req.role}, "attrs": {}, "parents": []},
+            {"uid": {"type": format!("{NAMESPACE}::Env"), "id": req.env}, "attrs": {}, "parents": []},
+            {
+                "uid": {"type": format!("{NAMESPACE}::Resource"), "id": resource_id},
+                "attrs": {
+                    "tool": req.tool,
+                    "env": {"__entity": {"type": format!("{NAMESPACE}::Env"), "id": req.env}},
                 },
-            ]),
-            Some(&self.schema),
-        )
-        .map_err(|e| e.to_string())?;
+                "parents": [],
+            },
+        ]);
         let mut context = serde_json::json!({
             "risk": risk_level(req.risk),
             "reason": req.reason.as_str(),
@@ -261,6 +264,72 @@ impl PolicyEngine {
         if let Some(approval) = req.approval_id {
             context["approval_id"] = serde_json::Value::from(approval);
         }
+        self.authorize(
+            ("Role", req.role),
+            "execute",
+            ("Resource", &resource_id),
+            entities,
+            context,
+        )
+    }
+
+    /// Decide un merge (E8-S5, ADR-0052): `action = merge`, `resource = Repo` con su nombre y el
+    /// entorno de la plataforma. Las políticas de `execute` no aplican. Un error es deny.
+    pub fn decide_merge(&self, req: &MergeRequest<'_>) -> PolicyDecision {
+        let env = crate::tools::canonical_env(req.env);
+        let entities = serde_json::json!([
+            {"uid": {"type": format!("{NAMESPACE}::Role"), "id": req.role}, "attrs": {}, "parents": []},
+            {"uid": {"type": format!("{NAMESPACE}::Env"), "id": env}, "attrs": {}, "parents": []},
+            {
+                "uid": {"type": format!("{NAMESPACE}::Repo"), "id": req.repo},
+                "attrs": {
+                    "name": req.repo,
+                    "env": {"__entity": {"type": format!("{NAMESPACE}::Env"), "id": env}},
+                },
+                "parents": [],
+            },
+        ]);
+        let context = serde_json::json!({
+            "risk": risk_level(req.risk),
+            "tenant": req.tenant,
+            "human_review": req.human_review,
+            "human_approved": req.human_approved,
+        });
+        match self.authorize(
+            ("Role", req.role),
+            "merge",
+            ("Repo", req.repo),
+            entities,
+            context,
+        ) {
+            Ok(decision) => decision,
+            Err(err) => PolicyDecision {
+                decision: Verdict::Deny,
+                reason: "policy_error".to_owned(),
+                verifiers: Vec::new(),
+                policies: vec![err],
+            },
+        }
+    }
+
+    fn authorize(
+        &self,
+        principal: (&str, &str),
+        action: &str,
+        resource: (&str, &str),
+        entities: serde_json::Value,
+        context: serde_json::Value,
+    ) -> Result<PolicyDecision, String> {
+        let uid = |kind: &str, id: &str| -> Result<EntityUid, String> {
+            let name = EntityTypeName::from_str(&format!("{NAMESPACE}::{kind}"))
+                .map_err(|e| e.to_string())?;
+            Ok(EntityUid::from_type_name_and_id(name, EntityId::new(id)))
+        };
+        let principal = uid(principal.0, principal.1)?;
+        let action = uid("Action", action)?;
+        let resource = uid(resource.0, resource.1)?;
+        let entities =
+            Entities::from_json_value(entities, Some(&self.schema)).map_err(|e| e.to_string())?;
         let context = Context::from_json_value(context, Some((&self.schema, &action)))
             .map_err(|e| e.to_string())?;
         let request = Request::new(principal, action, resource, context, Some(&self.schema))

@@ -225,6 +225,11 @@ stateDiagram-v2
   verifying --> queued: falla recuperable o eventos nuevos durante la corrida
   verifying --> failed: intentos agotados
   verifying --> blocked: reentradas por eventos pendientes agotadas
+  verifying --> merging: verificadores ok y el rol mergea solo (E8-S5)
+  merging --> done: la forja confirma el merge (pr.closed con merged)
+  merging --> blocked: PDP niega, forja rechaza, PR cerrado sin merge o sin confirmación
+  merging --> queued: eventos nuevos mientras espera el merge
+  merging --> blocked: reentradas por eventos pendientes agotadas
   queued --> paused: breaker o presupuesto
   paused --> queued: reset
   blocked --> queued: humano reabre
@@ -250,7 +255,7 @@ Un estado es **terminal** si ninguna transición sale de él. La propiedad que s
 
 | Entidad | Transiciones | Terminales |
 |---|---|---|
-| Issue | diagrama de arriba | `done`, `failed` (`blocked` y `paused` vuelven a `queued`) |
+| Issue | diagrama de arriba | `done`, `failed` (`blocked` y `paused` vuelven a `queued`; `merging → done` solo con el evento de la forja, ADR-0052) |
 | Job | `queued → leased`; `leased → completed \| failed \| cancelled`; `leased → queued` (lease vencido, `attempts + 1`); `leased → queued` (`Defer`: corrida cortada por la cuota de la suscripción, sin consumir intento; E4-S6, ADR-0033); `leased → failed` (lease agotado); `leased → cancelled` (cancelación humana o presupuesto); `queued → cancelled` (`Supersede`: absorbido por otro job del issue, sin cambiar el issue; ADR-0020) | `completed`, `failed`, `cancelled` |
 | Run | `starting → running`; `running ⇄ awaiting_tool`; `running → finished`; `starting \| running \| awaiting_tool → failed \| aborted_budget` | `finished`, `failed`, `aborted_budget` |
 | Approval | `requested → approved \| rejected \| expired \| superseded`; `approved → superseded` | `rejected`, `expired`, `superseded` |
@@ -286,6 +291,7 @@ Postgres único. Todas las tablas llevan `tenant_id` desde el día 1 (RLS en fas
 | `approvals` | id, run_id, action_class, artifact_hash, summary jsonb, state, requested_at, decided_by, decided_at, expires_at, channel_ref |
 | `api_keys` | id, tenant_id, prefix (16 hex, público, único), secret_sha256 (nunca el secreto), owner (humano dueño), label, scopes (`read`/`operate`/`approve`), created_at, revoked_at, revoked_by. La aplicación solo tiene SELECT; crear y revocar van por `create_api_key`/`revoke_api_key` (SECURITY DEFINER, eventos `api_key.created`/`api_key.revoked`), ejecutables solo por el rol administrativo `agentkernel_admin`, que no tiene ningún otro privilegio (ADR-0024); un trigger exige nacer vigente y que lo único que cambie sea la revocación, sin vuelta atrás (ADR-0021) |
 | `credentials_issued` | id, tenant_id, run_id, approval_id, name, kind, provider, scope jsonb, risk, policy_digest, policies, issued_at, expires_at, revoked_at, revoke_reason. Nunca el secreto. La aplicación solo lee; emite con `issue_credential` (tipo, scope, riesgo y TTL de `credential_catalog`, nunca del llamador; corrida activa, política cargada, vence antes que la corrida y ≤ 60 min, R3 solo con `credential_approval_is_valid`) y revoca con `revoke_credential`/`revoke_run_credentials`; un trigger revoca al terminar la corrida. Tope de 16 emisiones por corrida (E3-S2, ADR-0048). Eventos `credential.issued|revoked` y `broker.denied`, reservados a la base (E6-S4, ADR-0043) |
+| `merge_requests` | id, tenant_id, issue_id, run_id (corrida verificada), repo y head_sha (de la evidencia del `github_checks`), pr_number, state (`pending`, `awaiting_review`, `requested`, `merged`, `blocked`, `superseded`), reason, attempts, next_attempt_at, event_cursor, decision, requested_at, confirm_event_id. Uno vivo por issue. `merged` exige un `pr.closed` de GitHub con `merged` del mismo repo, PR y commit; sin DELETE; la app: SELECT, INSERT y UPDATE por columna (E8-S5, ADR-0052). `credentials_issued.merge_request_id` ata la credencial del merge al pedido (`issue_merge_credential`) |
 | `credential_catalog` | name, kind, provider, risk, reason, ttl_secs, env_var, scope, updated_by, updated_at. La escribe solo `agentkernel_admin` (`set_credential_spec`/`remove_credential_spec`, vía `akctl credentials sync` desde `policies/credentials.toml`; un archivo vacío exige `--allow-empty`); la app solo lee. `env_var` fuera de la lista negra (`credential_env_var_allowed`); un cambio o una baja revoca lo vigente con ese nombre (E3-S2, ADR-0048). Eventos `credential.catalog_set|catalog_removed` (E6-S4, ADR-0043, QA D1) |
 | `roles` | name, charter_ref, tools jsonb, skills jsonb, model_defaults, ttl_policy, budget_defaults, capabilities |
 | `policy_versions` | id, git_sha, digest, policies, loaded_at (append-only, E6-S2) |
