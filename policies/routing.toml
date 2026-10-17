@@ -369,6 +369,27 @@ action = "ignore"
 reason = "chequeo de retiro de modelos (E5-S5): avisa al humano por el canal; un agente nunca migra modelos (invariante 7)"
 
 [[rule]]
+name = "objectives"
+kind = "objective.*"
+source = "internal"
+action = "ignore"
+reason = "ciclo de vida de objetivos (E8-S3): los disparadores de planificación los consume el planificador (consumidor planner, E8-S4), no el router"
+
+[[rule]]
+name = "key-results"
+kind = "key_result.*"
+source = "internal"
+action = "ignore"
+reason = "alta y medición de KR (E8-S3): una regresión la consume el planificador (E8-S4), no el router"
+
+[[rule]]
+name = "planning"
+kind = "planning.*"
+source = "internal"
+action = "ignore"
+reason = "planificación por objetivo (E8-S4): el consumidor planner y el scheduler crean los issues; el router no"
+
+[[rule]]
 name = "router-own"
 kind = "rules.*"
 source = "internal"

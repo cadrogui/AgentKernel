@@ -178,12 +178,25 @@ pub(crate) struct Parsed {
     pub num_turns: Option<u32>,
     pub usage: RunUsage,
     pub needs_human: Option<String>,
+    pub final_text: Option<String>,
 }
 
 /// Marcador con el que el agente pide criterio humano (ADR-0034 §4).
 pub(crate) const NEEDS_HUMAN_MARKER: &str = "AK-NEEDS-HUMAN:";
 /// Tope de la pregunta, en caracteres.
 pub(crate) const NEEDS_HUMAN_MAX: usize = 500;
+
+/// Texto final redactado y acotado a [`crate::MAX_FINAL_TEXT_BYTES`] (redactar antes de recortar,
+/// como la pregunta). Un texto más largo se corta en un límite de carácter: quien lo valida ve
+/// que llegó al tope y lo rechaza.
+pub(crate) fn final_text(text: &str, redactor: &SandboxEnv) -> String {
+    let redacted = redactor.redact(text);
+    let mut end = redacted.len().min(crate::MAX_FINAL_TEXT_BYTES);
+    while !redacted.is_char_boundary(end) {
+        end -= 1;
+    }
+    redacted[..end].to_owned()
+}
 
 /// Última línea `AK-NEEDS-HUMAN: <pregunta>` del texto final del agente. La pregunta se
 /// redacta con el entorno antes de recortarla (recortar primero podría partir un secreto) y
@@ -459,8 +472,15 @@ impl StreamParser {
             .filter(|r| !r.is_error)
             .and_then(|r| r.result.as_deref())
             .and_then(|text| needs_human_question(text, &self.redactor));
+        let final_text = self
+            .result
+            .as_ref()
+            .filter(|r| !r.is_error)
+            .and_then(|r| r.result.as_deref())
+            .map(|text| final_text(text, &self.redactor));
         Parsed {
             needs_human,
+            final_text,
             outcome,
             session_id: self.session_id,
             num_turns: self.result.as_ref().and_then(|r| r.num_turns),
@@ -631,6 +651,35 @@ mod tests {
         })
         .to_string();
         assert_eq!(parse(&[&error]).needs_human, None);
+    }
+
+    #[test]
+    fn final_text_is_kept_only_for_a_successful_result_and_bounded() {
+        let line = |is_error: bool, text: &str| {
+            serde_json::json!({
+                "type": "result", "subtype": if is_error { "error_during_execution" } else { "success" },
+                "is_error": is_error, "result": text,
+            })
+            .to_string()
+        };
+        assert_eq!(
+            parse(&[&line(false, "{\"issues\": []}")])
+                .final_text
+                .as_deref(),
+            Some("{\"issues\": []}")
+        );
+        assert_eq!(parse(&[&line(true, "{}")]).final_text, None);
+        // Un carácter de dos bytes justo en el tope no se parte.
+        let long = format!(
+            "{}ñ{}",
+            "a".repeat(crate::MAX_FINAL_TEXT_BYTES - 1),
+            "b".repeat(10)
+        );
+        let kept = parse(&[&line(false, &long)]).final_text.unwrap();
+        assert_eq!(kept.len(), crate::MAX_FINAL_TEXT_BYTES - 1);
+        let secret = "s3cr3t-token-del-plan";
+        let env = SandboxEnv::new().with("AK_TOKEN", secret);
+        assert!(!final_text(&format!("plan con {secret}"), &env).contains(secret));
     }
 
     #[test]

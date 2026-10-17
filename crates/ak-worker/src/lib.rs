@@ -36,8 +36,8 @@ use ak_rules::{ConfigError as RoutingError, Router, RouterConsumer};
 use ak_scheduler::objectives::{MetricSources, ObjectiveTracker};
 use ak_scheduler::quota::{QuotaRun, UsageLimitSignal};
 use ak_scheduler::{
-    BreakerConfig, Checkout, Heartbeat, JobOutcome, Lease, LeaseConfig, Metrics, Scheduler,
-    SchedulerConfig, SchedulerError, WorkerId,
+    BreakerConfig, Checkout, Heartbeat, JobOutcome, Lease, LeaseConfig, Metrics, PlanVerdict,
+    PlannerConsumer, Scheduler, SchedulerConfig, SchedulerError, WorkerId,
 };
 use ak_store::issue_events::IssueEventRecord;
 use ak_store::objects::{FsObjectStore, ObjectStore, ObjectStoreError};
@@ -52,8 +52,8 @@ use ak_supervisor::{
     CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerLauncher, Removal, pep, read_guard, rtk,
 };
 use ak_verifiers::{
-    BasePins, GithubApi, HeadRef, HeadRefSource, SandboxExec, Suite, SuiteDeps, VerifierSpec,
-    VerifyContext,
+    BasePins, CheckResult, FailReason, GithubApi, HeadRef, HeadRefSource, SandboxExec, Suite,
+    SuiteDeps, VerifierSpec, VerifyContext,
 };
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -315,6 +315,8 @@ pub struct Worker {
     driver: DriverFn,
     /// Router de eventos (E2-S1), si hay `AK_ROUTING_FILE`.
     router: Option<RouterConsumer>,
+    /// Consumidor `planner` (E8-S4), si la planificación está activada (`AK_PLANNING_ROLE`).
+    planner: Option<PlannerConsumer>,
     startup_recovery: RecoveryReport,
     /// `<host>:<AK_WORKSPACES_DIR>`: dónde viven los spools de este worker (N3). También es la
     /// etiqueta `ak.owner` de sus contenedores.
@@ -511,6 +513,7 @@ impl Worker {
             cap_logged_since: None,
             driver: run_profile,
             router,
+            planner: config.planning.clone().map(PlannerConsumer::new),
             startup_recovery: RecoveryReport::default(),
             spool_ref,
             docker,
@@ -687,7 +690,78 @@ impl Worker {
         for (event_id, error) in &report.failed {
             tracing::error!(%event_id, %error, "no se pudo enrutar el evento");
         }
+        // Planificación (E8-S4): provisional en el worker, como el router.
+        if let Some(planner) = &self.planner {
+            let planned = bus::catch_up(&self.pool, planner, i64::from(BUS_BATCH)).await?;
+            for (event_id, error) in &planned.failed {
+                tracing::error!(%event_id, %error, "el planificador no pudo consumir el evento");
+            }
+        }
         Ok(report.processed)
+    }
+
+    /// ¿Es una corrida del planner? Solo con la planificación activada.
+    fn is_planner(&self, role: &str) -> bool {
+        self.config
+            .planning
+            .as_ref()
+            .is_some_and(|planning| planning.role == role)
+    }
+
+    /// Roles a los que un plan puede asignar issues: los cargados, sin el planner.
+    fn plannable_roles(&self) -> Vec<String> {
+        self.roles
+            .keys()
+            .filter(|name| !self.is_planner(name))
+            .cloned()
+            .collect()
+    }
+
+    /// Check `plan` (E8-S4): valida el texto final del planner contra el schema y los topes
+    /// estáticos. El plan validado va aparte (la evidencia solo lleva conteos y errores).
+    fn plan_check(&self, result: &RunResult) -> (CheckResult, Option<ak_domain::ValidPlan>) {
+        let Some(planning) = &self.config.planning else {
+            return (
+                CheckResult::fail(
+                    "plan",
+                    "plan",
+                    FailReason::InvalidPlan,
+                    serde_json::json!({}),
+                ),
+                None,
+            );
+        };
+        let roles = self.plannable_roles();
+        let rules = ak_domain::PlanRules {
+            roles: &roles,
+            planner_role: &planning.role,
+            max_issues: usize::try_from(planning.limits.max_issues).unwrap_or(usize::MAX),
+        };
+        let parsed = match result.final_text.as_deref() {
+            Some(text) => ak_domain::parse_plan(text, &rules),
+            None => Err(vec![
+                "la corrida no dejó texto final con el plan".to_owned(),
+            ]),
+        };
+        match parsed {
+            Ok(plan) => (
+                CheckResult::pass(
+                    "plan",
+                    "plan",
+                    serde_json::json!({ "issues": plan.issues.len() }),
+                ),
+                Some(plan),
+            ),
+            Err(errors) => (
+                CheckResult::fail(
+                    "plan",
+                    "plan",
+                    FailReason::InvalidPlan,
+                    serde_json::json!({ "errors": errors }),
+                ),
+                None,
+            ),
+        }
     }
 
     /// Recomputa el objetivo del issue tras su corrida (E8-S3). Un error se registra y no corta
@@ -1340,17 +1414,51 @@ impl Worker {
                 )
                 .await;
             heartbeat.abort();
-            let verdict = verdict?;
-            let state = match self
-                .scheduler
-                .record_verification(
-                    lease.run_id,
-                    lease.issue_id,
-                    verdict.passed,
-                    &verdict.to_json(),
-                )
-                .await
-            {
+            let mut verdict = verdict?;
+            // Solo un issue creado por el consumidor `planner` aplica un plan; otro issue del
+            // rol se verifica como cualquiera.
+            let planning_issue = self.is_planner(&lease.role) && {
+                let mut conn = self.pool.acquire().await?;
+                ak_store::planning::is_planning_issue(&mut conn, lease.issue_id).await?
+            };
+            let recorded = if planning_issue {
+                // Planner (E8-S4): la salida estructurada es un check más; los issues se crean
+                // en la misma transacción que cierra la planificación.
+                let mut plan = None;
+                if verdict.passed {
+                    let (check, valid) = self.plan_check(&result);
+                    verdict = verdict.with_check(check);
+                    plan = valid;
+                }
+                let max_issues = self
+                    .config
+                    .planning
+                    .as_ref()
+                    .map_or(0, |p| p.limits.max_issues);
+                self.scheduler
+                    .record_planning(
+                        lease.run_id,
+                        lease.issue_id,
+                        PlanVerdict {
+                            passed: verdict.passed,
+                            verdict: verdict.to_json(),
+                            plan: plan.as_ref(),
+                            max_issues,
+                        },
+                    )
+                    .await
+                    .map(|recorded| recorded.state)
+            } else {
+                self.scheduler
+                    .record_verification(
+                        lease.run_id,
+                        lease.issue_id,
+                        verdict.passed,
+                        &verdict.to_json(),
+                    )
+                    .await
+            };
+            let state = match recorded {
                 Ok(state) => state,
                 Err(SchedulerError::VerificationLost { .. }) => {
                     tracing::warn!(
@@ -1661,10 +1769,22 @@ impl Worker {
             .filter(|v| !v.passed)
             .and_then(|v| serde_json::from_value::<Verdict>(v.verdict).ok())
             .and_then(|v| v.failure_summary());
+        // Planificación (E8-S4): la tarea es el estado compacto del objetivo, armado por código.
+        let body = match &self.config.planning {
+            Some(planning) if planning.role == lease.role => ak_scheduler::planning::brief(
+                &mut conn,
+                issue.id,
+                planning,
+                &self.plannable_roles(),
+            )
+            .await?
+            .unwrap_or_else(|| issue.body.clone()),
+            _ => issue.body.clone(),
+        };
         let wake = WakeContext {
             last_verdict,
             title: issue.title.clone(),
-            body: issue.body.clone(),
+            body,
             attempts: u32::try_from(issue.attempts).unwrap_or(0),
             max_attempts: u32::try_from(issue.max_attempts).unwrap_or(0),
             requeue_reason: job.requeue_reason.map(requeue_text),
@@ -2176,6 +2296,7 @@ fn failed_result(kind: FailureKind, usage: RunUsage) -> RunResult {
         handoff: None,
         retry: None,
         needs_human: None,
+        final_text: None,
     }
 }
 

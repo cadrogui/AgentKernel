@@ -104,6 +104,7 @@ impl<P: ExecutionPort> ExecutionPort for BudgetGuardDecorator<P> {
                 handoff: None,
                 retry: None,
                 needs_human: None,
+                final_text: None,
             };
             return self.aborted(request.run_id, empty, 0);
         }

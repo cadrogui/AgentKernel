@@ -151,6 +151,9 @@ pub struct WorkerConfig {
     /// Umbrales del `QuotaGate` (E4-S6, ADR-0033 §1): los del código, o los de
     /// `AK_QUOTA_POLICY_FILE` (por defecto `policies/quota.toml`, opcional y protegido).
     pub quota_gate: QuotaGate,
+    /// Planificación por objetivo (E8-S4, ADR-0054): `AK_PLANNING_ROLE` y `AK_PLANNING_*`.
+    /// `None` = apagada (no se consumen los disparadores ni se crean planificaciones).
+    pub planning: Option<ak_scheduler::PlanningConfig>,
 }
 
 impl WorkerConfig {
@@ -501,6 +504,8 @@ impl WorkerConfig {
             aging_per_minute,
             bulkheads,
             cache_by_role,
+            planning: ak_scheduler::PlanningConfig::from_lookup(&lookup)
+                .map_err(|(name, value)| ConfigError::Invalid { name, value })?,
         })
     }
 }

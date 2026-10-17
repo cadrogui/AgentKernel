@@ -114,6 +114,7 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         credentials_dir: None,
         static_credentials: SandboxEnv::new(),
         cache_by_role: std::collections::BTreeMap::new(),
+        planning: None,
     };
     Setup {
         config,

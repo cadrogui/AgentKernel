@@ -11,6 +11,7 @@ mod issue;
 mod job;
 mod machine;
 mod objective;
+mod planning;
 mod procedure;
 mod quota;
 mod risk;
@@ -28,6 +29,11 @@ pub use objective::{
     Comparator, KeyResultAssessment, MetricSource, ObjectiveDecision, ObjectiveEvent,
     ObjectiveProgress, ObjectiveStatus, RecomputeTrigger, StallCause, StallPolicy, VerifierMetric,
     assess_key_result, decide as decide_objective,
+};
+pub use planning::{
+    MAX_DEPTH as MAX_PLANNING_DEPTH, MAX_ISSUES_CEILING, MAX_PLANS_CEILING, PlanRules, PlanTrigger,
+    PlannedIssue, PlanningDecision, PlanningHistory, PlanningLimits, SkipReason, ValidPlan,
+    decide_planning, key_result_regressed, parse_plan,
 };
 pub use procedure::{Procedure, ProcedureEvent, ProcedureState};
 pub use quota::{

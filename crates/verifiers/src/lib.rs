@@ -60,6 +60,8 @@ pub enum FailReason {
     /// El worker que verificaba dejó de dar señales (murió o perdió la base): el reaper del
     /// scheduler cierra la verificación con este motivo y el issue vuelve a la cola (E8-S7).
     VerificationLost,
+    /// La salida del planner no cumple el schema del plan o sus topes (E8-S4, ADR-0054).
+    InvalidPlan,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +110,13 @@ impl Verdict {
             passed: checks.iter().all(|c| c.passed),
             checks,
         }
+    }
+
+    /// Suma un check calculado fuera de la suite (el plan del planner, E8-S4) y recalcula el
+    /// resultado y el tope de la evidencia.
+    pub fn with_check(mut self, check: CheckResult) -> Self {
+        self.checks.push(check);
+        Self::from_checks(self.checks)
     }
 
     pub fn to_json(&self) -> serde_json::Value {

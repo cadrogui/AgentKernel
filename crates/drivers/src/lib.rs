@@ -46,6 +46,9 @@ pub use port::{
     ProviderAdapter, RoleDirective, RunOutcome, RunRequest, RunResult,
 };
 pub use subscription::SubscriptionAdapter;
+
+/// Tope del texto final que guarda el [`RunResult`] (E8-S4): un plan de 25 issues entra holgado.
+pub const MAX_FINAL_TEXT_BYTES: usize = 64 * 1024;
 pub use trace::{TRUNCATED_TYPE, TraceLimits};
 pub use usage::{
     LedgerContext, READ_GUARD_MARKER, RtkGain, RunUsage, TokenCounts, TurnUsage, ledger_drafts,

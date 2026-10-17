@@ -299,6 +299,10 @@ pub struct RunResult {
     /// Pregunta de `AK-NEEDS-HUMAN: <pregunta>` en el texto final del agente (ADR-0034 §4):
     /// dato de terceros, redactado y acotado. Si el rol no lo permite, se ignora y se cuenta.
     pub needs_human: Option<String>,
+    /// Texto final (`result.result`) de una corrida que no terminó en error, redactado y
+    /// acotado a [`crate::MAX_FINAL_TEXT_BYTES`] (E8-S4: la salida estructurada del planner). Dato
+    /// del agente: quien lo lea lo valida antes de usarlo.
+    pub final_text: Option<String>,
 }
 
 impl RunResult {
