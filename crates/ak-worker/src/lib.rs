@@ -779,7 +779,11 @@ impl Worker {
 
     /// Check `plan` (E8-S4): valida el texto final del planner contra el schema y los topes
     /// estáticos. El plan validado va aparte (la evidencia solo lleva conteos y errores).
-    fn plan_check(&self, result: &RunResult) -> (CheckResult, Option<ak_domain::ValidPlan>) {
+    fn plan_check(
+        &self,
+        result: &RunResult,
+        slots: usize,
+    ) -> (CheckResult, Option<ak_domain::ValidPlan>) {
         let Some(planning) = &self.config.planning else {
             return (
                 CheckResult::fail(
@@ -795,7 +799,8 @@ impl Worker {
         let rules = ak_domain::PlanRules {
             roles: &roles,
             planner_role: &planning.role,
-            max_issues: usize::try_from(planning.limits.max_issues).unwrap_or(usize::MAX),
+            // El mismo cupo que leyó el planner en su tarea (`brief`).
+            max_issues: slots,
         };
         let parsed = match result.final_text.as_deref() {
             Some(text) => ak_domain::parse_plan(text, &rules),
@@ -1599,7 +1604,26 @@ impl Worker {
                 // en la misma transacción que cierra la planificación.
                 let mut plan = None;
                 if verdict.passed {
-                    let (check, valid) = self.plan_check(&result);
+                    let slots = {
+                        let mut conn = self.pool.acquire().await?;
+                        match ak_store::planning::plan_of_issue(&mut conn, lease.issue_id).await? {
+                            Some(plan) => {
+                                let active = ak_store::planning::active_linked_issues(
+                                    &mut conn,
+                                    plan.objective_id,
+                                )
+                                .await?;
+                                let max = self
+                                    .config
+                                    .planning
+                                    .as_ref()
+                                    .map_or(0, |p| i64::from(p.limits.max_issues));
+                                usize::try_from((max - active).max(0)).unwrap_or(0)
+                            }
+                            None => 0,
+                        }
+                    };
+                    let (check, valid) = self.plan_check(&result, slots);
                     verdict = verdict.with_check(check);
                     plan = valid;
                 }

@@ -1360,6 +1360,6 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 ### L-554 · El pre-commit rechazó dos commits por lints que no corrí antes · 2026-10-17 · estado: ACTIVA
 - Síntoma: `manual_contains` y `explicit_auto_deref` hicieron fallar el hook; además escribí un script del scratchpad con `cat > archivo <<EOF` en vez de Write.
 - Causa raíz: commitear después de `cargo test` sin `cargo clippy --workspace --all-targets` ni `cargo fmt --all`; apuro con una edición rápida.
-- Regla: antes de cada commit, `cargo fmt --all` y `cargo clippy --workspace --all-targets -- -D warnings` en el entorno propio; todo archivo (también del scratchpad) con Write.
+- Regla: antes de cada commit, `cargo fmt --all` y `cargo clippy --workspace --all-targets -- -D warnings` en el entorno propio; todo archivo (también del scratchpad) con Write. Un merge se commitea con `-F <mensaje con el trailer Co-Authored-By>`, nunca `--no-edit`; corregirlo después con `--amend` (y menos con `--no-verify`, que la guarda rechazó con razón) no es una salida.
 - Trigger: `git commit` en un worktree con el hook instalado.
 - Aplicaciones: 1

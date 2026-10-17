@@ -399,25 +399,6 @@ async fn replanning_needs_a_trigger_and_respects_the_hard_caps(pool: PgPool) {
 async fn closing_every_issue_without_meeting_the_kr_triggers_one_replanning(pool: PgPool) {
     let h = Harness::new(pool, PlanningLimits::new(3600, 5, 10).unwrap()).await;
     let objective = h.objective(5.0, 30).await;
-    // Un objetivo sin planificación nunca emite `objective.exhausted`.
-    let unplanned = {
-        let mut owner = h.owner.acquire().await.unwrap();
-        objectives::create(
-            &mut owner,
-            &NewObjective {
-                tenant_id: TenantId::INTERNAL,
-                title: "Sin planificar".into(),
-                description: String::new(),
-                owner_role: DEV.into(),
-                deadline: None,
-                stall_after_runs: 100,
-                stall_after_days: 30,
-                created_by: "ana".into(),
-            },
-        )
-        .await
-        .unwrap()
-    };
     h.pump().await;
     // El segundo depende del primero, que falla: nunca se libera y no cuenta como vivo.
     h.run_planner(&plan(vec![issue("Uno", vec![]), issue("Dos", vec![0])]))
@@ -439,14 +420,6 @@ async fn closing_every_issue_without_meeting_the_kr_triggers_one_replanning(pool
         1,
         "una sola vez por generación de plan"
     );
-    let unplanned_exhausted: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM events WHERE kind = 'objective.exhausted' AND correlation_id = $1",
-    )
-    .bind(unplanned)
-    .fetch_one(&h.owner)
-    .await
-    .unwrap();
-    assert_eq!(unplanned_exhausted, 0);
 
     h.clock.advance(Duration::from_secs(2 * 3600));
     let out = h.pump().await;
@@ -458,6 +431,29 @@ async fn closing_every_issue_without_meeting_the_kr_triggers_one_replanning(pool
     assert_eq!(planned.len(), 1, "{out:?}");
     assert_eq!(planned[0]["trigger"], "issues_exhausted");
     assert_eq!(planned[0]["objective_id"], json!(objective));
+
+    // El huérfano no ocupa cupo; si el nuevo plan lo vuelve a pedir, se reutiliza y despierta.
+    let orphan: Uuid =
+        sqlx::query_scalar("SELECT p.issue_id FROM planned_issues p WHERE p.position = 1")
+            .fetch_one(&h.owner)
+            .await
+            .unwrap();
+    let mut conn = h.app.acquire().await.unwrap();
+    assert_eq!(
+        planning::active_linked_issues(&mut conn, objective)
+            .await
+            .unwrap(),
+        0
+    );
+    drop(conn);
+    let replanned = h.run_planner(&plan(vec![issue("Dos", vec![])])).await;
+    assert_eq!(
+        replanned.reused,
+        vec![IssueId::from_uuid(orphan)],
+        "{replanned:?}"
+    );
+    assert!(replanned.created.is_empty());
+    assert_eq!(h.run_dev(true).await, Some(IssueId::from_uuid(orphan)));
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]

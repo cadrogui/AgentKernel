@@ -43,4 +43,8 @@ E8-S4 pide convertir un objetivo (ADR-0026) en issues con criterios de aceptaci�
 - El consumidor `planner` corre en `ak-server serve` y, provisional, en cada vuelta del worker (como el router). Como todo consumidor del bus, deja una fila de `event_consumptions` (y su `bus.consumed`) por cada evento del log, aunque lo ignore.
 - Deuda: una planificación que termina `failed` por un camino que no es `record_planning` (lease vencido muchas veces, reaper de la verificación) deja el plan `pending` y sin `planning.failed`; la historia de planificación lee el estado del issue, así que no traba las siguientes.
 - Deuda: un disparador descartado por el intervalo mínimo no se reprograma.
+- Tras `planning.failed`, el `objective.exhausted` siguiente suele caer en `min_interval` (se emite una vez por generación de plan): el camino esperado después de dos salidas inválidas es el estancamiento por días, que vuelve a disparar.
+- Una planificación en cola cuando un humano cierra el objetivo igual corre (una corrida con costo) y termina `done` sin issues (`objective_active = false` en `planning.completed`).
+- `ak-server` crea planificaciones aunque ningún worker cargue el rol planner: esperan en cola sin despertar a nadie (invariante 2).
+- Dependencias: un issue planificado que depende de uno `failed` queda huérfano; no ocupa cupo ni cuenta como trabajo vivo, y si una replanificación vuelve a proponerlo (misma huella) se reutiliza y despierta con `planning.issue_ready` (`reason = replanned`), ocupando cupo otra vez.
 - Riesgo residual: el plan es dato del agente. La plataforma valida forma y topes, no la calidad del plan; un plan malo se ve en el progreso de los KR y termina en estancamiento o agotamiento, que vuelven a planificar dentro de los topes.

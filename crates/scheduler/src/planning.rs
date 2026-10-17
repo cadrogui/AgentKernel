@@ -492,7 +492,13 @@ impl Scheduler {
                     .await?;
             existing.push(found.map(|i| i.id));
         }
-        let new_count = existing.iter().filter(|e| e.is_none()).count();
+        // Un huérfano que se reutiliza vuelve a ocupar cupo: cuenta como nuevo.
+        let mut new_count = existing.iter().filter(|e| e.is_none()).count();
+        for id in existing.iter().flatten() {
+            if planning::is_orphan(tx, *id).await? {
+                new_count += 1;
+            }
+        }
         let active = planning::active_linked_issues(tx, plan.objective_id).await?;
         let total = i64::try_from(new_count).unwrap_or(i64::MAX) + active;
         if total > i64::from(max_issues) {
@@ -504,10 +510,15 @@ impl Scheduler {
         let mut ids: Vec<IssueId> = Vec::with_capacity(valid.issues.len());
         let mut created = Vec::new();
         let mut reused = Vec::new();
+        let mut orphans = Vec::new();
         for (position, issue) in valid.issues.iter().enumerate() {
             if let Some(id) = existing[position] {
                 ids.push(id);
                 reused.push(id);
+                // Un huérfano (dependencia `failed`) que el plan vuelve a pedir despierta ahora.
+                if planning::release_orphan(tx, id).await?.is_some() {
+                    orphans.push(id);
+                }
                 continue;
             }
             let correlation: Uuid = sqlx::query_scalar("SELECT gen_random_uuid()")
@@ -571,6 +582,19 @@ impl Scheduler {
             if depends_on.is_empty() {
                 attach_pending(tx, *issue_id, appended.id(), plan.id).await?;
             }
+        }
+        for issue_id in orphans {
+            let appended = planning::append_event(
+                tx,
+                plan.tenant_id,
+                plan.objective_id,
+                "planning.issue_ready",
+                &format!("{issue_id}:{}", plan.id),
+                json!({"objective_id": plan.objective_id, "plan_id": plan.id,
+                    "issue_id": issue_id, "after": null, "reason": "replanned"}),
+            )
+            .await?;
+            attach_pending(tx, issue_id, appended.id(), plan.id).await?;
         }
         Ok(Ok((
             created.into_iter().map(|(id, _, _)| id).collect(),

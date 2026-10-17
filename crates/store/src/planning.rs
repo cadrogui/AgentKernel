@@ -141,7 +141,18 @@ pub async fn finish_plan(
     Ok(())
 }
 
-/// Issues del objetivo que ocupan cupo: los no terminales, sin contar los de planificación.
+/// Issue planificado huérfano: abierto, sin liberar y con alguna dependencia `failed` (nunca
+/// va a despertar por su cuenta). Una dependencia `blocked` puede reabrirse: no lo deja huérfano.
+const ORPHAN: &str = "i.state = 'open' AND EXISTS (
+    SELECT 1 FROM planned_issues pi
+    WHERE pi.issue_id = i.id AND pi.released_at IS NULL AND EXISTS (
+        SELECT 1 FROM unnest(pi.depends_on) d JOIN issues di ON di.id = d
+        WHERE di.state = 'failed'
+    )
+)";
+
+/// Issues del objetivo que ocupan cupo: los no terminales, sin contar los de planificación ni
+/// los huérfanos.
 pub async fn active_linked_issues(
     conn: &mut PgConnection,
     objective_id: Uuid,
@@ -149,7 +160,8 @@ pub async fn active_linked_issues(
     Ok(sqlx::query_scalar(&format!(
         "SELECT count(*) FROM issues i
          WHERE i.objective_id = $1 AND i.state NOT IN {TERMINAL}
-           AND NOT EXISTS (SELECT 1 FROM objective_plans p WHERE p.issue_id = i.id)"
+           AND NOT EXISTS (SELECT 1 FROM objective_plans p WHERE p.issue_id = i.id)
+           AND NOT ({ORPHAN})"
     ))
     .bind(objective_id)
     .fetch_one(conn)
@@ -244,6 +256,31 @@ pub async fn release_dependents(
             ))
         })
         .collect()
+}
+
+pub async fn is_orphan(conn: &mut PgConnection, issue: IssueId) -> Result<bool, StoreError> {
+    Ok(sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 FROM issues i WHERE i.id = $1 AND {ORPHAN})"
+    ))
+    .bind(issue.as_uuid())
+    .fetch_one(conn)
+    .await?)
+}
+
+/// Una replanificación que vuelve a proponer un huérfano lo libera (sus dependencias ya no
+/// cuentan): devuelve su plan si lo liberó.
+pub async fn release_orphan(
+    conn: &mut PgConnection,
+    issue: IssueId,
+) -> Result<Option<Uuid>, StoreError> {
+    Ok(sqlx::query_scalar(&format!(
+        "UPDATE planned_issues p SET released_at = now()
+         FROM issues i WHERE i.id = p.issue_id AND p.issue_id = $1 AND {ORPHAN}
+         RETURNING p.plan_id"
+    ))
+    .bind(issue.as_uuid())
+    .fetch_optional(conn)
+    .await?)
 }
 
 /// Issue vinculado al objetivo, para el estado compacto del planner.
