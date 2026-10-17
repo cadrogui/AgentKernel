@@ -164,6 +164,93 @@ impl SlackWeb {
         }
     }
 
+    /// `chat.postMessage` con bloques propios (la tarjeta de aprobación, E7-S2). Mismas
+    /// protecciones que [`Self::post_message`]: sin parseo, menciones ni unfurls.
+    pub async fn post_blocks(
+        &self,
+        channel: &str,
+        thread_ts: Option<&str>,
+        text: &str,
+        blocks: &Value,
+        broadcast: bool,
+    ) -> Result<Posted, SlackError> {
+        let mut body = json!({
+            "channel": channel,
+            "text": text,
+            "blocks": blocks,
+            "parse": "none",
+            "link_names": false,
+            "unfurl_links": false,
+            "unfurl_media": false,
+        });
+        if let Some(ts) = thread_ts {
+            body["thread_ts"] = json!(ts);
+            if broadcast {
+                body["reply_broadcast"] = json!(true);
+            }
+        }
+        let value = match self.call("chat.postMessage", &self.bot_token, &body).await {
+            // Como en `post_message`: datos de un tercero que rompen los bloques no silencian la
+            // tarjeta. Se reintenta sin los bloques de datos (quedan titular y botones, nuestros).
+            Err(SlackError::Api(code)) if code.starts_with("chat.postMessage: invalid_blocks") => {
+                tracing::warn!(%code, "slack rechazó los bloques de la tarjeta; sin los datos");
+                body["blocks"] = Value::Array(
+                    blocks
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|b| b["type"] == "actions" || b["text"]["type"] == "mrkdwn")
+                        .cloned()
+                        .collect(),
+                );
+                self.call("chat.postMessage", &self.bot_token, &body)
+                    .await?
+            }
+            other => other?,
+        };
+        match (value["channel"].as_str(), value["ts"].as_str()) {
+            (Some(channel), Some(ts)) => Ok(Posted {
+                channel: channel.to_owned(),
+                ts: ts.to_owned(),
+            }),
+            _ => Err(SlackError::Api(
+                "chat.postMessage: respuesta sin channel o ts".to_owned(),
+            )),
+        }
+    }
+
+    /// `chat.update` con bloques propios (la tarjeta pasa a su estado final).
+    pub async fn update_blocks(
+        &self,
+        channel: &str,
+        ts: &str,
+        text: &str,
+        blocks: &Value,
+    ) -> Result<(), SlackError> {
+        let body = json!({
+            "channel": channel,
+            "ts": ts,
+            "text": text,
+            "blocks": blocks,
+            "parse": "none",
+            "link_names": false,
+        });
+        self.call("chat.update", &self.bot_token, &body)
+            .await
+            .map(|_| ())
+    }
+
+    /// `views.open`: el modal de confirmación tipeada (destrucción de datos, E7-S2).
+    pub async fn open_view(&self, trigger_id: &str, view: &Value) -> Result<(), SlackError> {
+        self.call(
+            "views.open",
+            &self.bot_token,
+            &json!({ "trigger_id": trigger_id, "view": view }),
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// `chat.postEphemeral`: un mensaje que solo ve ese usuario.
     /// Reemplaza un mensaje ya publicado (checkpoints sobre el mensaje de estado, ADR-0033).
     pub async fn update_message(

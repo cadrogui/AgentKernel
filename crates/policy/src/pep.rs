@@ -6,8 +6,9 @@
 //! bloquean. El bloqueo usa el código 2 de la CLI (bloqueante aunque no lea el JSON); el pedido
 //! de aprobación usa JSON con `continue: false` para terminar la corrida (L-004).
 //!
-//! El PEP nunca pasa `approval_id`: hasta la saga (E6-S3) ninguna aprobación es verificable, así
-//! que R3 siempre es `approval_required` y el agente no puede inventarse una.
+//! El `approval_id` nunca viene del agente: el worker escribe en `/ak/pep.json` (solo lectura) las
+//! aprobaciones humanas vigentes del issue (E6-S3, ADR-0047) y el PEP lo pasa al PDP solo si el
+//! hash de esta llamada es el aprobado. Con otro hash, sigue siendo `approval_required`.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -29,7 +30,21 @@ pub struct PepConfig {
     pub cwd: String,
     /// Archivo JSONL donde el PEP deja cada decisión; el worker lo convierte en `policy.decided`.
     pub log_file: String,
+    /// Aprobaciones humanas vigentes del issue (E6-S3): valen solo para su hash exacto.
+    #[serde(default)]
+    pub approvals: Vec<ApprovedArtifact>,
 }
+
+/// Una aprobación concedida: el id y el hash del artefacto que vio el humano.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovedArtifact {
+    pub approval_id: String,
+    pub artifact_hash: String,
+}
+
+/// Tope de la entrada que viaja en el log para que el host revalide el pedido.
+pub const MAX_LOGGED_INPUT_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct HookEvent {
@@ -66,6 +81,13 @@ pub struct PepRecord {
     /// SHA-256 de la herramienta y su entrada canónica: a lo que se ata la aprobación (E6-S3).
     #[serde(default)]
     pub artifact_hash: Option<String>,
+    /// Entrada de la herramienta, solo en `approval_required` y hasta 16 KiB: el worker la
+    /// revalida en el host y recalcula el hash antes de pedir la aprobación.
+    #[serde(default)]
+    pub tool_input: Option<serde_json::Value>,
+    /// Aprobación humana que permitió esta llamada (E6-S3).
+    #[serde(default)]
+    pub approval_id: Option<String>,
     #[serde(default)]
     pub elapsed_us: u64,
 }
@@ -101,6 +123,8 @@ impl HookResponse {
                 verifiers: Vec::new(),
                 policy_digest: None,
                 artifact_hash: None,
+                tool_input: None,
+                approval_id: None,
                 elapsed_us: 0,
             },
         }
@@ -127,18 +151,37 @@ fn evaluate(config: &PepConfig, tool: &str, input: &serde_json::Value) -> HookRe
     if !input.is_object() {
         return HookResponse::error(tool, "tool_input no es un objeto");
     }
-    let who = ToolCaller {
+    let who = |approval_id| ToolCaller {
         role: &config.role,
         env: &config.env,
         tenant: &config.tenant,
-        approval_id: None,
+        approval_id,
     };
-    let (class, decision) = match engine.evaluate_tool(tool, input, Some(&config.cwd), who) {
-        Ok(v) => v,
-        Err(e) => return HookResponse::error(tool, &e.to_string()),
-    };
+    let (class, mut decision) =
+        match engine.evaluate_tool(tool, input, Some(&config.cwd), who(None)) {
+            Ok(v) => v,
+            Err(e) => return HookResponse::error(tool, &e.to_string()),
+        };
     let risk = format!("{:?}", class.class);
     let hash = artifact_hash(tool, input);
+    // Una aprobación vale solo para el hash que vio el humano (invariante 6).
+    let approved = (decision.decision == Verdict::ApprovalRequired)
+        .then(|| config.approvals.iter().find(|a| a.artifact_hash == hash))
+        .flatten();
+    if let Some(approval) = approved {
+        match engine.evaluate_tool(
+            tool,
+            input,
+            Some(&config.cwd),
+            who(Some(&approval.approval_id)),
+        ) {
+            Ok((_, d)) => decision = d,
+            Err(e) => return HookResponse::error(tool, &e.to_string()),
+        }
+    }
+    let logged_input = (decision.decision == Verdict::ApprovalRequired)
+        .then(|| input.clone())
+        .filter(|i| i.to_string().len() <= MAX_LOGGED_INPUT_BYTES);
     let record = PepRecord {
         tool_use_id: None,
         tool: tool.to_owned(),
@@ -151,7 +194,12 @@ fn evaluate(config: &PepConfig, tool: &str, input: &serde_json::Value) -> HookRe
         policies: decision.policies.clone(),
         verifiers: decision.verifiers.clone(),
         policy_digest: Some(engine.digest().to_owned()),
-        artifact_hash: (decision.decision == Verdict::ApprovalRequired).then(|| hash.clone()),
+        artifact_hash: (decision.decision == Verdict::ApprovalRequired || approved.is_some())
+            .then(|| hash.clone()),
+        tool_input: logged_input,
+        approval_id: approved
+            .filter(|_| decision.decision == Verdict::Allow)
+            .map(|a| a.approval_id.clone()),
         elapsed_us: 0,
     };
     let what = format!("riesgo {risk} {}: {}", class.reason.as_str(), class.subject);
@@ -248,6 +296,7 @@ mod tests {
             policies_dir: policies.into(),
             cwd: std::env::temp_dir().display().to_string(),
             log_file: "/dev/null".into(),
+            approvals: Vec::new(),
         }
     }
 
@@ -298,6 +347,52 @@ mod tests {
                 .starts_with("aws iam create-policy")
         );
         assert_eq!(r.record.artifact_hash.as_ref().unwrap().len(), 64);
+    }
+
+    /// E6-S3: una aprobación vale solo para el hash que vio el humano. Con ese hash, el PDP
+    /// recibe el `approval_id` y permite; con otro (el plan cambió), sigue pidiendo aprobación.
+    #[test]
+    fn an_approval_allows_only_its_exact_artifact() {
+        let command = "aws iam create-policy --policy-name x --policy-document file://p.json";
+        let first = decide_hook(&config(&policies()), &bash(command));
+        assert_eq!(first.record.decision, "approval_required");
+        assert_eq!(
+            first.record.tool_input,
+            Some(serde_json::json!({ "command": command }))
+        );
+        let hash = first.record.artifact_hash.clone().unwrap();
+        let mut cfg = config(&policies());
+        cfg.approvals = vec![ApprovedArtifact {
+            approval_id: "0193a000-0000-7000-8000-000000000001".into(),
+            artifact_hash: hash.clone(),
+        }];
+        let allowed = decide_hook(&cfg, &bash(command));
+        assert_eq!(allowed.exit_code, 0);
+        assert!(allowed.stdout.is_empty() && allowed.stderr.is_empty());
+        assert_eq!(allowed.record.decision, "allow");
+        assert_eq!(
+            allowed.record.approval_id.as_deref(),
+            Some("0193a000-0000-7000-8000-000000000001")
+        );
+        assert_eq!(allowed.record.artifact_hash.as_deref(), Some(hash.as_str()));
+        assert!(allowed.record.tool_input.is_none());
+
+        let changed = decide_hook(&cfg, &bash(&format!("{command} --description otro")));
+        assert_eq!(changed.record.decision, "approval_required");
+        assert!(changed.record.approval_id.is_none());
+        assert_ne!(changed.record.artifact_hash.as_deref(), Some(hash.as_str()));
+    }
+
+    #[test]
+    fn a_huge_input_is_not_logged() {
+        let command = format!(
+            "aws iam create-policy --policy-name x --description {}",
+            "y".repeat(MAX_LOGGED_INPUT_BYTES)
+        );
+        let r = decide_hook(&config(&policies()), &bash(&command));
+        assert_eq!(r.record.decision, "approval_required");
+        assert!(r.record.tool_input.is_none());
+        assert!(r.record.artifact_hash.is_some());
     }
 
     #[test]

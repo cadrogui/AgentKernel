@@ -8,6 +8,7 @@
 //! (`&mut *tx`). Toda transición de estado la valida `ak-domain`; el store solo la persiste.
 
 pub mod api_keys;
+pub mod approvals;
 pub mod bus;
 pub mod cache;
 pub mod channel_threads;

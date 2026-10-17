@@ -18,6 +18,7 @@ const DEFAULT_LEDGER_RETRIES: u64 = 5;
 const DEFAULT_LEDGER_RETRY_BASE_MS: u64 = 500;
 const DEFAULT_RUN_TIMEOUT_SECS: u64 = 1800;
 const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 300;
+const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 3600;
 const DEFAULT_LEASE_TTL_SECS: u64 = 60;
 const DEFAULT_LEASE_GRACE_SECS: u64 = 10;
 const DEFAULT_POLL_INTERVAL_MS: u64 = 1000;
@@ -148,6 +149,9 @@ pub struct WorkerConfig {
     /// Entorno de las decisiones del PEP y del broker (`AK_ENV`, obligatoria: `dev`, `staging`
     /// o `prod`; H17). Sin default: un worker de prod sin la variable no decide como dev.
     pub policy_env: String,
+    /// Plazo para decidir una aprobación R3 (`AK_APPROVAL_TIMEOUT_SECS`, 3600, 60..604800;
+    /// E6-S3, ADR-0047). Al vencer, la aprobación pasa a `expired`: el timeout rechaza.
+    pub approval_timeout: Duration,
     /// Proveedor estático de credenciales (solo desarrollo, ADR-0043): un archivo por nombre en
     /// `AK_CREDENTIALS_DIR`. Si falta, los valores de `static_credentials`.
     pub credentials_dir: Option<PathBuf>,
@@ -436,6 +440,14 @@ impl WorkerConfig {
         let policies_dir = get("AK_POLICIES_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("policies"));
+        let approval_timeout = number("AK_APPROVAL_TIMEOUT_SECS", DEFAULT_APPROVAL_TIMEOUT_SECS)?;
+        if !(60..=604_800).contains(&approval_timeout) {
+            return Err(ConfigError::Invalid {
+                name: "AK_APPROVAL_TIMEOUT_SECS",
+                value: approval_timeout.to_string(),
+            });
+        }
+        let approval_timeout = Duration::from_secs(approval_timeout);
         let policy_env = get("AK_ENV").ok_or(ConfigError::Missing("AK_ENV"))?;
         let policy_env = match policy_env.trim() {
             env @ ("dev" | "staging" | "prod") => env.to_owned(),
@@ -470,6 +482,7 @@ impl WorkerConfig {
             resume_max_context_tokens,
             policies_dir,
             policy_env,
+            approval_timeout,
             credentials_dir,
             static_credentials: SandboxEnv::new(),
             quota_gate,

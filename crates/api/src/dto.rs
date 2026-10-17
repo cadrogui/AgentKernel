@@ -532,15 +532,6 @@ pub struct ReopenRequest {
     pub comment: Option<String>,
 }
 
-/// Decisión sobre una aprobación R3 (E6-S3). Aprobar exige el mismo hash que se pidió aprobar.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ApprovalDecision {
-    pub artifact_hash: String,
-    #[serde(default)]
-    pub comment: Option<String>,
-}
-
 /// Paginación: `limit` 1..=200 (por defecto 50) y el `next_cursor` de la página anterior.
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]

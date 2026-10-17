@@ -37,6 +37,11 @@ impl<C: Channel> Notifier<C> {
         &self.channel
     }
 
+    /// El canal, para lo que no es una notificación (p. ej. la tarjeta de aprobación de Slack).
+    pub fn channel_mut(&mut self) -> &mut C {
+        &mut self.channel
+    }
+
     pub fn digest(&self) -> &Digest {
         &self.digest
     }

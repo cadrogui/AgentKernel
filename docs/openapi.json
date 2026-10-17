@@ -9,12 +9,177 @@
     "version": "1.0.0"
   },
   "paths": {
+    "/v1/approvals": {
+      "get": {
+        "tags": [
+          "approvals"
+        ],
+        "operationId": "list_approvals",
+        "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ApprovalState"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 200,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "read"
+            ]
+          }
+        ]
+      }
+    },
+    "/v1/approvals/{id}": {
+      "get": {
+        "tags": [
+          "approvals"
+        ],
+        "operationId": "get_approval",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Id de la aprobación",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Approval"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "read"
+            ]
+          }
+        ]
+      }
+    },
     "/v1/approvals/{id}/approve": {
       "post": {
         "tags": [
           "approvals"
         ],
-        "summary": "Aprobar una solicitud R3. Hasta E6-S3 no hay aprobaciones persistidas: con scope `approve`\nresponde 501; sin él, 403 (ADR-0021).",
+        "summary": "Aprobar una acción R3. La base verifica el secreto de la key, el scope `approve`, el tenant,\nel hash del artefacto, la confirmación tipeada y el plazo; el humano es el dueño de la key.",
         "operationId": "approve",
         "parameters": [
           {
@@ -39,6 +204,16 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Approval"
+                }
+              }
+            }
+          },
           "400": {
             "description": "",
             "content": {
@@ -60,7 +235,27 @@
             }
           },
           "403": {
+            "description": "Sin scope approve (queda auditado)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
             "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Hash distinto, vencida o ya decidida",
             "content": {
               "application/json": {
                 "schema": {
@@ -70,17 +265,7 @@
             }
           },
           "422": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "501": {
-            "description": "Pendiente de E6-S3",
+            "description": "Cuerpo inválido o confirmación que no coincide",
             "content": {
               "application/json": {
                 "schema": {
@@ -104,7 +289,7 @@
         "tags": [
           "approvals"
         ],
-        "summary": "Rechazar una solicitud R3. Mismo contrato y mismo estado que `approve`.",
+        "summary": "Rechazar una acción R3 (o pedir cambios con `changes_requested`). El issue queda `blocked`.",
         "operationId": "reject",
         "parameters": [
           {
@@ -129,6 +314,16 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Approval"
+                }
+              }
+            }
+          },
           "400": {
             "description": "",
             "content": {
@@ -150,7 +345,27 @@
             }
           },
           "403": {
+            "description": "Sin scope approve (queda auditado)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
             "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Hash distinto, vencida o ya decidida",
             "content": {
               "application/json": {
                 "schema": {
@@ -161,16 +376,6 @@
           },
           "422": {
             "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "501": {
-            "description": "Pendiente de E6-S3",
             "content": {
               "application/json": {
                 "schema": {
@@ -2114,9 +2319,126 @@
           "failed"
         ]
       },
+      "Approval": {
+        "type": "object",
+        "description": "Un pedido de aprobación R3 y su estado. `input` es la entrada exacta de la herramienta que el\nPEP bloqueó: lo que se aprueba. `artifact_hash` es su SHA-256 (herramienta + entrada canónica);\naprobar exige mandar ese mismo hash.",
+        "required": [
+          "id",
+          "issue_id",
+          "run_id",
+          "role",
+          "env",
+          "tool",
+          "input",
+          "command",
+          "risk_reason",
+          "artifact_hash",
+          "summary",
+          "state",
+          "requested_at",
+          "expires_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "issue_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "run_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "role": {
+            "type": "string"
+          },
+          "env": {
+            "type": "string"
+          },
+          "tool": {
+            "type": "string"
+          },
+          "input": {
+            "type": "object"
+          },
+          "command": {
+            "type": "string",
+            "description": "Comando o recurso normalizado (lo que decidió la clase R3)."
+          },
+          "risk_reason": {
+            "type": "string"
+          },
+          "artifact_hash": {
+            "type": "string"
+          },
+          "confirm_text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Si no es nulo, aprobar exige `confirmation` igual a este texto (destrucción de datos)."
+          },
+          "summary": {
+            "type": "object"
+          },
+          "state": {
+            "$ref": "#/components/schemas/ApprovalState"
+          },
+          "requested_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "decided_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "decided_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "comment": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "use_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Hasta cuándo vale una aprobación concedida (PEP y credenciales R3)."
+          },
+          "superseded_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          }
+        }
+      },
       "ApprovalDecision": {
         "type": "object",
-        "description": "Decisión sobre una aprobación R3 (E6-S3). Aprobar exige el mismo hash que se pidió aprobar.",
+        "description": "Decisión sobre una aprobación R3. Exige el mismo hash que se pidió aprobar.",
         "required": [
           "artifact_hash"
         ],
@@ -2125,6 +2447,83 @@
             "type": "string"
           },
           "comment": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "confirmation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Texto tipeado para aprobar una destrucción de datos (`confirm_text` del pedido)."
+          },
+          "changes_requested": {
+            "type": "boolean",
+            "description": "Solo al rechazar: el humano pide replantear el plan (`changes_requested`)."
+          },
+          "via": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ApprovalVia"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "ApprovalPage": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Approval"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ApprovalState": {
+        "type": "string",
+        "enum": [
+          "requested",
+          "approved",
+          "rejected",
+          "expired",
+          "superseded"
+        ]
+      },
+      "ApprovalVia": {
+        "type": "object",
+        "description": "Canal por el que llegó la decisión (auditoría). No decide quién es el humano: eso sale de la\nkey del request.",
+        "required": [
+          "channel"
+        ],
+        "properties": {
+          "channel": {
+            "type": "string",
+            "description": "`slack`, `cli`, `ui`..."
+          },
+          "team_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "user_id": {
             "type": [
               "string",
               "null"

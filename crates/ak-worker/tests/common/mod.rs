@@ -115,6 +115,7 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         bulkheads: ak_scheduler::Bulkheads::default(),
         policies_dir: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policies"),
         policy_env: "dev".into(),
+        approval_timeout: Duration::from_secs(3600),
         credentials_dir: None,
         static_credentials: SandboxEnv::new(),
         cache_by_role: std::collections::BTreeMap::new(),
@@ -258,4 +259,61 @@ pub async fn check_metered(
         return Err(format!("falta la copia del asiento en {}", usage.display()));
     }
     Ok(())
+}
+
+/// Decisión humana sobre una aprobación R3 (E6-S3): key `approve` creada por el rol
+/// administrativo y la decisión registrada como la aplicación con su secreto, como hace la API.
+pub async fn decide_as_human(
+    pool: &PgPool,
+    approval: ak_domain::ApprovalId,
+    decision: ak_store::approvals::Decision,
+    hash: &str,
+) -> ak_store::approvals::DecisionOutcome {
+    let admin = ak_store::connect_with(
+        ak_store::admin_options_for(&pool.connect_options()).unwrap(),
+        1,
+    )
+    .await
+    .unwrap();
+    let prefix: String = sqlx::query_scalar("SELECT substr(md5(random()::text), 1, 16)")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let secret = prefix.repeat(4);
+    let sha: String = sqlx::query_scalar("SELECT encode(sha256(convert_to($1, 'UTF8')), 'hex')")
+        .bind(&secret)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let mut conn = admin.acquire().await.unwrap();
+    ak_store::api_keys::create(
+        &mut conn,
+        &ak_store::api_keys::NewApiKey {
+            tenant_id: TenantId::INTERNAL,
+            prefix: prefix.clone(),
+            secret_sha256: sha,
+            owner: "mikel".into(),
+            label: "test".into(),
+            scopes: vec!["approve".into()],
+        },
+    )
+    .await
+    .unwrap();
+    let app = app_pool(pool).await;
+    let mut conn = app.acquire().await.unwrap();
+    ak_store::approvals::decide_with_key(
+        &mut conn,
+        &ak_store::approvals::DecisionInput {
+            approval_id: approval,
+            prefix: &prefix,
+            secret: &secret,
+            decision,
+            artifact_hash: hash,
+            confirmation: None,
+            comment: None,
+            via: &serde_json::json!({ "channel": "test" }),
+        },
+    )
+    .await
+    .unwrap()
 }
