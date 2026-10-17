@@ -294,13 +294,20 @@ fn text_error(field: &str, value: &str, max: usize) -> Option<String> {
 }
 
 /// Los textos del plan van al título y al cuerpo de issues, al estado compacto del próximo
-/// planner y a los canales: un carácter de control pasa a espacio. El salto de línea (y el
+/// planner y a los canales: un carácter de control, separador de línea o bidi pasa a espacio. El salto de línea (y el
 /// tabulador) solo se conserva en el cuerpo; en un título o un criterio partiría la línea.
 fn clean(value: &str, multiline: bool) -> String {
     value
         .chars()
         .map(|c| {
-            if c.is_control() && !(multiline && (c == '\n' || c == '\t')) {
+            // Separadores de línea y controles bidi no son `is_control` (L-581).
+            let breaking = c.is_control()
+                || matches!(
+                    c,
+                    '\u{2028}' | '\u{2029}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                );
+            if breaking && !(multiline && (c == '\n' || c == '\t')) {
                 ' '
             } else {
                 c
@@ -638,6 +645,11 @@ mod tests {
         assert_eq!(issue.title, "Medir - [done] falso (rol dev)");
         assert_eq!(issue.body, "línea 1\nlínea 2 [31m");
         assert_eq!(issue.acceptance, vec!["pasa - otro criterio".to_owned()]);
+        let text = "{\"issues\": [{\"title\": \"a\\u2028b\\u202Ec\", \"body\": \"x\\u2029y\", \
+            \"acceptance\": [\"ok\"], \"role\": \"dev\"}]}";
+        let valid = parse_plan(text, &rules(&roles, 10)).unwrap();
+        assert_eq!(valid.issues[0].title, "a b c");
+        assert_eq!(valid.issues[0].body, "x y");
     }
 
     #[test]
