@@ -667,3 +667,91 @@ async fn data_destruction_needs_the_typed_resource(pool: PgPool) {
         DecisionOutcome::Approved
     );
 }
+
+/// QA de E6-S3: una key `approve` revocada ya no prueba a nadie, y la app no puede llamar a las
+/// piezas internas de la saga (eventos, vencimiento forzado, el núcleo del log).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn qa_revoked_keys_and_internal_functions_cannot_decide(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let s = scheduler(&app);
+    let t = tenant();
+    let issue_id = issue(&app, t).await;
+    let (_, id) = awaiting(&s, &app, HASH, None, Duration::from_secs(600)).await;
+    let ana = key(&pool, t, "ana", &["approve"]).await;
+    let admin = ak_store::connect_with(
+        ak_store::admin_options_for(&pool.connect_options()).unwrap(),
+        1,
+    )
+    .await
+    .unwrap();
+    let mut conn = admin.acquire().await.unwrap();
+    assert!(api_keys::revoke(&mut conn, &ana.0, "qa").await.unwrap());
+    drop(conn);
+    let err = decide(&app, id, &ana, Decision::Approve, HASH, None)
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
+
+    let mut conn = app.acquire().await.unwrap();
+    for sql in [
+        "SELECT approval_event(a, 'approval.granted', '{}'::jsonb) FROM approvals a WHERE a.id = $1",
+        "SELECT approval_expire_locked(a) FROM approvals a WHERE a.id = $1",
+    ] {
+        let err = sqlx::query(sql)
+            .bind(id.as_uuid())
+            .execute(&mut *conn)
+            .await
+            .unwrap_err();
+        let code = err.as_database_error().and_then(|d| d.code()).unwrap();
+        assert_eq!(code, "42501", "{sql}: {err}");
+    }
+    assert_eq!(state_of(&app, t, id).await, ApprovalState::Requested);
+    assert_eq!(
+        issue_state(&app, issue_id).await.0,
+        IssueState::WaitingApproval
+    );
+    assert!(events_of(&pool, "approval.granted").await.is_empty());
+}
+
+/// QA de E6-S3: aprobar y vencer a la vez, en los dos órdenes. Pasado el plazo, nunca queda
+/// `approved`: un solo estado final (`expired`) y el issue bloqueado.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn qa_approving_and_expiring_at_once_never_approves_late(pool: PgPool) {
+    let app = app_pool(&pool, 8).await;
+    let s = scheduler(&app);
+    let t = tenant();
+    let ana = key(&pool, t, "ana", &["approve"]).await;
+    let mut pending = Vec::new();
+    for _ in 0..6 {
+        let issue_id = issue(&app, t).await;
+        let (_, id) = awaiting(&s, &app, HASH, None, Duration::from_secs(1)).await;
+        pending.push((issue_id, id));
+    }
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    for (i, (issue_id, id)) in pending.into_iter().enumerate() {
+        let decide_fut = decide(&app, id, &ana, Decision::Approve, HASH, None);
+        let expire_fut = s.expire_approvals();
+        let (decided, expired) = if i % 2 == 0 {
+            tokio::join!(decide_fut, expire_fut)
+        } else {
+            let (e, d) = tokio::join!(expire_fut, decide_fut);
+            (d, e)
+        };
+        let decided = decided.unwrap();
+        assert!(
+            matches!(
+                decided,
+                DecisionOutcome::Expired | DecisionOutcome::NotRequested
+            ),
+            "{decided:?}"
+        );
+        expired.unwrap();
+        assert_eq!(state_of(&app, t, id).await, ApprovalState::Expired);
+        assert_eq!(
+            issue_state(&app, issue_id).await,
+            (IssueState::Blocked, Some("approval_denied".to_owned()))
+        );
+    }
+    assert!(events_of(&pool, "approval.granted").await.is_empty());
+    assert_eq!(events_of(&pool, "approval.expired").await.len(), 6);
+}

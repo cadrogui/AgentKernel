@@ -1272,3 +1272,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: `redact_json` (o cualquier redacción sobre JSON serializado) con un `None` que corta un flujo.
 - Aplicaciones: 1
 
+
+### L-510 · Lo que ve el aprobador era la parte que decidió la clase, no el artefacto que el hash ata · 2026-10-17 · estado: ACTIVA
+- Síntoma: en QA de E6-S3, `aws iam create-policy … && kubectl delete namespace prod` pedía aprobación con `subject = "aws iam create-policy …"`, motivo `iam` y sin confirmación tipeada. La tarjeta de Slack y `approval.requested.command` escondían el borrado del namespace, aunque el hash (y por lo tanto la aprobación) cubría el comando entero.
+- Causa raíz: `Classification::subject` es la parte simple que ganó el `max` (con empate gana la primera), pensada para explicar la clase, y se reutilizó como "lo que el humano aprueba". `confirmation_target` miraba solo el motivo del conjunto.
+- Regla: lo que se muestra para aprobar es exactamente lo que el hash ata (para `Bash`, `input.command` entero); toda parte de un compuesto que destruya datos pide su recurso aunque el motivo del conjunto sea otro. Un test de aprobación incluye un compuesto con dos R3 en los dos órdenes.
+- Trigger: un campo de `Classification` (subject, reason) que termina en una pantalla de aprobación, un aviso o un registro de auditoría.
+- Aplicaciones: 1 (QA de E6-S3)
+
+### L-511 · Una llamada "solo para auditar" con credenciales reales tiene que fallar también si la configuración está mal · 2026-10-17 · estado: ACTIVA
+- Síntoma: en QA de E7-S2, el clic de alguien fuera de `approvers.toml` se mandaba a la API con la key del adaptador y el hash real del pedido, confiando en que esa key no tiene `approve`. Si un humano la creaba con `approve` por error, cualquier usuario de cualquier workspace con la app instalada aprobaba un R3.
+- Causa raíz: la seguridad del camino dependía de una sola propiedad de configuración (scopes de la key) que el adaptador no verifica al arrancar.
+- Regla: un intento que se manda solo para que quede auditado lleva datos que nunca pueden decidir (hash centinela de ceros), así un error de configuración da 409 y no una aprobación. Defensa en profundidad: no depender de un único scope para una frontera R3.
+- Trigger: código que reenvía un intento no autorizado "para que la base lo registre".
+- Aplicaciones: 1 (QA de E7-S2)
