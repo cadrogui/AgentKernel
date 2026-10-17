@@ -105,6 +105,7 @@ fn default_roles_compile_l0_plus_l1_within_15k() {
         root.join("roles/sre.toml.example"),
         root.join("roles/reviewer.toml.example"),
         root.join("roles/security.toml.example"),
+        root.join("roles/planner.toml.example"),
     ];
     let compiler = ContextCompiler::standard();
     // Un brief enorme: el presupuesto de L1 lo recorta.

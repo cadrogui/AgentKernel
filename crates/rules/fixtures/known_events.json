@@ -68,5 +68,17 @@
   {"source": "github", "kind": "workflow_run.completed", "subject": {"repo": "acme/api", "pr": 12}, "payload": {"conclusion": "failure"}},
   {"source": "github", "kind": "deployment_status.failure", "subject": {"repo": "acme/api", "env": "prod"}, "payload": {"state": "failure"}},
   {"source": "github", "kind": "star.created", "subject": {"repo": "acme/api"}, "payload": {}},
-  {"source": "alertmanager", "kind": "alert.firing", "subject": {"service": "api", "fingerprint": "f1"}, "payload": {"alertname": "HighLatency", "severity": "critical", "escalated": true, "summary": "p99"}}
+  {"source": "alertmanager", "kind": "alert.firing", "subject": {"service": "api", "fingerprint": "f1"}, "payload": {"alertname": "HighLatency", "severity": "critical", "escalated": true, "summary": "p99"}},
+  {"source": "internal", "kind": "objective.created", "payload": {"objective_id": "00000000-0000-0000-0000-0000000000a1", "title": "t", "owner_role": "dev", "human": "ana"}},
+  {"source": "internal", "kind": "objective.closed", "payload": {"objective_id": "00000000-0000-0000-0000-0000000000a1", "human": "ana"}},
+  {"source": "internal", "kind": "objective.done", "payload": {"objective_id": "00000000-0000-0000-0000-0000000000a1", "title": "t", "key_results": 1}},
+  {"source": "internal", "kind": "objective.stalled", "payload": {"objective_id": "00000000-0000-0000-0000-0000000000a1", "cause": "runs"}},
+  {"source": "internal", "kind": "objective.exhausted", "payload": {"objective_id": "00000000-0000-0000-0000-0000000000a1", "plans": 1}},
+  {"source": "internal", "kind": "key_result.added", "payload": {"objective_id": "00000000-0000-0000-0000-0000000000a1", "metric": "m", "comparator": ">=", "target": 1.0}},
+  {"source": "internal", "kind": "key_result.changed", "payload": {"objective_id": "00000000-0000-0000-0000-0000000000a1", "comparator": ">=", "target": 2.0, "previous": 2.0, "current": 1.0, "met": false}},
+  {"source": "internal", "kind": "planning.scheduled", "payload": {"objective_id": "00000000-0000-0000-0000-0000000000a1", "trigger": "objective_created", "depth": 0}},
+  {"source": "internal", "kind": "planning.completed", "payload": {"objective_id": "00000000-0000-0000-0000-0000000000a1", "created": [], "reused": []}},
+  {"source": "internal", "kind": "planning.failed", "payload": {"objective_id": "00000000-0000-0000-0000-0000000000a1", "attempts": 2, "reasons": ["invalid_plan"]}},
+  {"source": "internal", "kind": "planning.issue_ready", "payload": {"objective_id": "00000000-0000-0000-0000-0000000000a1", "issue_id": "00000000-0000-0000-0000-000000000001"}},
+  {"source": "internal", "kind": "issue.planned", "payload": {"objective_id": "00000000-0000-0000-0000-0000000000a1", "role": "dev", "depth": 1, "depends_on": []}}
 ]

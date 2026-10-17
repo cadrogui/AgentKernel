@@ -172,6 +172,7 @@ impl ClaudeCodeCli {
             handoff: None,
             retry: None,
             needs_human: None,
+            final_text: None,
             declared: crate::declared::Declared::default(),
         };
         let invocation = Invocation {
@@ -384,6 +385,7 @@ impl ClaudeCodeCli {
             handoff: Some(Handoff::from_transcript(request.run_id, &parsed.notes)),
             retry: None,
             needs_human: parsed.needs_human,
+            final_text: parsed.final_text,
             declared: Declared {
                 status: parsed.status,
                 checkpoints,
