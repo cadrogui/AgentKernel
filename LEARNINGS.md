@@ -1475,3 +1475,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: para tener una corrida por issue, arrendar todos los jobs antes de terminar ninguno (o usar un desenlace que no reencole), y afirmar en el test el arreglo (`count(DISTINCT tenant_id) FROM runs`) antes de la aserción que importa.
 - Trigger: un bucle de `checkout` + `finish` con un desenlace reintentable en un test con varios issues.
 - Aplicaciones: 1 (QA de E5-S4)
+
+### L-574 · Una entrega contada por "estado actual + fecha de la última corrida" se pierde si el cierre cruza medianoche · 2026-10-17 · estado: ACTIVA
+- Síntoma: QA de E5-S4. Un issue cuya última corrida terminaba el día D y que pasaba a `done` el D+1 (merge de E8-S5 o verificación lenta) no contaba en ningún digest diario. Con `runs_without_progress` pasaba lo mismo, porque `progressed` se fija al salir de `verifying`.
+- Causa raíz: la ventana se medía sobre la fecha de otro hecho (el fin de la corrida) y se filtraba por el estado actual. El digest del día D sale con el issue en `merging` y es idempotente, y el del D+1 no lo ve porque la corrida es del D.
+- Regla: una métrica por ventana se cuenta por la marca de tiempo del hecho que la decide (`issues.done_at`, `runs.progressed_at`). Esa marca la fija la base en la transición, con un trigger que pisa lo que mande el llamador. Nunca se filtra por el estado actual. El test del borde corre la corrida con reloj manual en un día y cierra con el reloj de la base al día siguiente; tiene que fallar sin el fix.
+- Trigger: `state = 'x' AND <fecha de otra tabla> en la ventana`; una cifra que se congela al emitirse (digest, snapshot) y depende de algo que cambia después (L-600).
+- Aplicaciones: 1 (QA de E5-S4)

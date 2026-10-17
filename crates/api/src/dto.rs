@@ -612,7 +612,7 @@ pub struct Stats {
     pub issues_by_state: Vec<Count>,
     /// Corridas empezadas en la ventana, por resultado (`running` si no terminó).
     pub runs_by_outcome: Vec<Count>,
-    /// Issues `done` cuya última corrida terminó en la ventana.
+    /// Issues que pasaron a `done` en la ventana (`issues.done_at`, ADR-0056).
     pub delivered_issues: u64,
     pub ledger_entries: u64,
     pub weighted_tokens: u64,

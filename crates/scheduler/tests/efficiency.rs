@@ -179,3 +179,154 @@ async fn two_servers_emitting_at_once_leave_one_digest_per_tenant(pool: PgPool) 
     owners.dedup();
     assert_eq!(owners.len(), tenants.len());
 }
+
+/// Corre el único job listo hasta `verifying` (la corrida termina con la hora del reloj manual).
+async fn run_to_verifying(scheduler: &ak_scheduler::Scheduler) {
+    scheduler.schedule_actionable().await.unwrap();
+    let lease = scheduler
+        .checkout(&WorkerId::new("w"))
+        .await
+        .unwrap()
+        .expect("hay un job listo");
+    scheduler.start_run(&lease).await.unwrap();
+    scheduler
+        .finish(&lease, JobOutcome::Completed)
+        .await
+        .unwrap();
+}
+
+/// QA de E5-S4 (borde de medianoche): la corrida termina el día D y la verificación cierra el
+/// issue el día siguiente (como un merge que llega tarde). La entrega y la corrida sin progreso
+/// cuentan el día de la transición, no el de la corrida, y una sola vez: el digest del día D ya
+/// salió con 0 y es idempotente, así que antes la entrega no aparecía en ningún digest.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_delivery_counts_on_the_day_it_closes_not_on_the_day_of_its_last_run(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let clock = ManualClock::new(start());
+    let scheduler = common::scheduler(
+        app.clone(),
+        config(Duration::from_secs(60), Duration::from_secs(10), 3),
+    )
+    .with_clock(Clock::Manual(clock));
+    let t = tenant();
+    let delivered = issue_from_event(&app, t).await;
+    run_to_verifying(&scheduler).await;
+    let rejected = issue_from_event(&app, t).await;
+    run_to_verifying(&scheduler).await;
+
+    // Digest del día D (el de las corridas): todavía nada cerró.
+    let day = start().date_naive();
+    let report = scheduler.emit_efficiency_digest_for(day).await.unwrap();
+    assert_eq!(report.emitted, vec![t]);
+    let first = &digests(&app).await[0].1["total"];
+    assert_eq!(
+        (first["runs"].clone(), first["delivered_issues"].clone()),
+        (2.into(), 0.into())
+    );
+    assert_eq!(first["runs_without_progress"], 0);
+
+    // Al día siguiente (la hora de la base) una verificación pasa y la otra falla.
+    scheduler.verification_passed(delivered).await.unwrap();
+    scheduler.verification_failed(rejected).await.unwrap();
+    let today: NaiveDate = sqlx::query_scalar("SELECT (now() AT TIME ZONE 'UTC')::date")
+        .fetch_one(&app)
+        .await
+        .unwrap();
+    assert!(today > day);
+    let report = scheduler.emit_efficiency_digest_for(today).await.unwrap();
+    assert_eq!(
+        report.emitted,
+        vec![t],
+        "un tenant sin corridas ese día pero con un cierre recibe digest"
+    );
+    let all = digests(&app).await;
+    let second = &all[1].1["total"];
+    assert_eq!(
+        second["delivered_issues"], 1,
+        "la entrega cuenta el día del cierre"
+    );
+    assert_eq!(
+        second["runs_without_progress"], 1,
+        "y el sin progreso, el día del veredicto"
+    );
+    assert_eq!(second["runs"], 0);
+
+    // Releer el día D no la suma otra vez (no hay doble conteo entre días).
+    let mut conn = app.acquire().await.unwrap();
+    let (since, until) = (
+        day.and_hms_opt(0, 0, 0).unwrap().and_utc(),
+        day.succ_opt()
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc(),
+    );
+    let reread = ak_store::reports::role_efficiency(&mut conn, t, Some(since), until)
+        .await
+        .unwrap();
+    assert_eq!(reread[0].delivered_issues, 0);
+    assert_eq!(reread[0].runs_without_progress, 0);
+}
+
+/// `done_at` y `progressed_at` los pone la base: lo que mande la app o el dueño no queda.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn done_at_and_progressed_at_are_stamped_by_the_database(pool: PgPool) {
+    let app = app_pool(&pool, 2).await;
+    let scheduler = common::scheduler(
+        app.clone(),
+        config(Duration::from_secs(60), Duration::from_secs(10), 3),
+    );
+    let id = issue_from_event(&app, tenant()).await;
+    run_to_verifying(&scheduler).await;
+    let err = sqlx::query("UPDATE issues SET done_at = now() WHERE id = $1")
+        .bind(id.as_uuid())
+        .execute(&app)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some("42501"),
+        "{err}"
+    );
+    // `runs` sí admite UPDATE de la app: el trigger pisa el valor.
+    sqlx::query("UPDATE runs SET progressed_at = now() WHERE issue_id = $1")
+        .bind(id.as_uuid())
+        .execute(&app)
+        .await
+        .unwrap();
+    let forged: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT progressed_at FROM runs WHERE issue_id = $1")
+            .bind(id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(forged, None, "en verifying todavía no hay progreso");
+    scheduler.verification_passed(id).await.unwrap();
+    let stamped: (Option<chrono::DateTime<chrono::Utc>>, bool) = sqlx::query_as(
+        "SELECT done_at, done_at >= now() - interval '1 minute' FROM issues WHERE id = $1",
+    )
+    .bind(id.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(stamped.0.is_some() && stamped.1, "{stamped:?}");
+    sqlx::query("UPDATE issues SET done_at = '2000-01-01Z', title = 'otro' WHERE id = $1")
+        .bind(id.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let after: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT done_at FROM issues WHERE id = $1")
+            .bind(id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(after, stamped.0, "el dueño tampoco la cambia");
+    let progressed_at: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT progressed_at FROM runs WHERE issue_id = $1")
+            .bind(id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(progressed_at.is_some());
+}

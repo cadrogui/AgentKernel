@@ -377,7 +377,7 @@ pub struct TenantStats {
     pub issues_by_state: Vec<StateCount>,
     /// Corridas empezadas en la ventana, por resultado (`running` si no terminó).
     pub runs_by_outcome: Vec<StateCount>,
-    /// Issues `done` cuya última corrida terminó en la ventana.
+    /// Issues que pasaron a `done` en la ventana (`issues.done_at`, ADR-0056).
     pub delivered_issues: i64,
     pub ledger_entries: i64,
     pub weighted_tokens: i64,
@@ -437,7 +437,8 @@ pub async fn role_efficiency(
         .collect()
 }
 
-/// Tenants con algo que medir en `[since, until)` (asientos, corridas o issues entregados).
+/// Tenants con algo que medir en `[since, until)`: asientos, corridas empezadas, progreso fijado
+/// o issues entregados (`done_at`), las mismas ventanas que `role_efficiency`.
 pub async fn tenants_with_activity(
     conn: &mut PgConnection,
     since: DateTime<Utc>,
@@ -446,8 +447,11 @@ pub async fn tenants_with_activity(
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT tenant_id FROM ledger_entries WHERE recorded_at >= $1 AND recorded_at < $2
          UNION
-         SELECT tenant_id FROM runs
-         WHERE (started_at >= $1 AND started_at < $2) OR (ended_at >= $1 AND ended_at < $2)
+         SELECT tenant_id FROM runs WHERE started_at >= $1 AND started_at < $2
+         UNION
+         SELECT tenant_id FROM runs WHERE progressed_at >= $1 AND progressed_at < $2
+         UNION
+         SELECT tenant_id FROM issues WHERE done_at >= $1 AND done_at < $2
          ORDER BY 1",
     )
     .bind(since)
@@ -505,13 +509,13 @@ pub async fn stats(
         .await?,
     )?;
     let delivered_issues: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM issues i
-         WHERE i.tenant_id = $1 AND i.state = 'done'
-           AND ($2::timestamptz IS NULL
-                OR (SELECT max(r.ended_at) FROM runs r WHERE r.issue_id = i.id) >= $2)",
+        "SELECT count(*) FROM issues
+         WHERE tenant_id = $1 AND done_at >= COALESCE($2::timestamptz, '-infinity')
+           AND done_at < $3",
     )
     .bind(tenant.as_uuid())
     .bind(since)
+    .bind(until)
     .fetch_one(&mut *conn)
     .await?;
     let ledger = sqlx::query(
