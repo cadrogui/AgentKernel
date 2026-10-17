@@ -709,6 +709,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - D4: los checks requeridos se atan al `app.id` que los publica, y `required_checks` es obligatorio para R2.
   - Menor: si el latido se pierde, se cortan los verificadores en curso.
 - Criterios de aceptación: un test por vía, que falle sin el fix.
+- Estado (2026-10-17): implementada en la rama `e8s8` (ADR-0042 actualizado); 13 mutaciones, todas detectadas.
 
 ### E8-S2 · Canary y rollback automático (R2)
 - Fase 1 / Sprint 4 · 8 puntos · Depende de: E8-S1, E6-S2

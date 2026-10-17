@@ -37,6 +37,17 @@ pub enum VerifierSpec {
         max_files: Option<u64>,
         #[serde(default)]
         max_changed_lines: Option<u64>,
+        /// Tope de bytes cambiados (E8-S8): bytes de las líneas agregadas y borradas, más los
+        /// blobs de los binarios y lo que tengan los repos anidados nuevos. Un archivo de 3 MB en
+        /// una sola línea cuenta 1 en `max_changed_lines` pero 3 MB acá.
+        #[serde(default)]
+        max_changed_bytes: Option<u64>,
+        /// `owner/repo` de la forja al que empuja la corrida desde este directorio. El diff
+        /// también compara la base contra el `after` de cada push propio de la corrida (E8-S8);
+        /// sin `repo`, contra los de cualquier repo (un commit que no esté en este repo local
+        /// hace fallar cerrado).
+        #[serde(default)]
+        repo: Option<String>,
         #[serde(default)]
         timeout_secs: Option<u64>,
     },
@@ -46,13 +57,23 @@ pub enum VerifierSpec {
         name: String,
         /// `owner/repo`.
         repo: String,
-        /// Checks que tienen que terminar en `success`. Sin lista, hace falta al menos un
-        /// `success` (todo `skipped` o `neutral` no es verde).
+        /// Checks que tienen que terminar en `success`, cada uno atado al `app.id` de la app de
+        /// GitHub que lo publica (E8-S8: un token con `checks:write` puede crear un check con
+        /// cualquier nombre, no con la app de otro). Sin lista, hace falta al menos un `success`
+        /// (todo `skipped` o `neutral` no es verde); un issue R2 exige la lista.
         #[serde(default)]
-        required_checks: Vec<String>,
+        required_checks: Vec<RequiredCheck>,
         #[serde(default)]
         timeout_secs: Option<u64>,
     },
+}
+
+/// Check requerido de `github_checks`: nombre y app que lo publica.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequiredCheck {
+    pub name: String,
+    pub app_id: u64,
 }
 
 fn dot() -> String {
@@ -148,6 +169,8 @@ pub fn parse_role(src: &str, origin: &str) -> Result<Vec<VerifierSpec>, SpecErro
                 forbidden_paths,
                 max_files,
                 max_changed_lines,
+                max_changed_bytes,
+                repo,
                 ..
             } => {
                 if !is_relative_dir(dir) {
@@ -168,9 +191,17 @@ pub fn parse_role(src: &str, origin: &str) -> Result<Vec<VerifierSpec>, SpecErro
                          (sin globs `*?[`, `\\`, `..` ni caracteres de control; hasta {MAX_FORBIDDEN_PATHS})"
                     )));
                 }
-                if forbidden_paths.is_empty() && max_files.is_none() && max_changed_lines.is_none()
+                if forbidden_paths.is_empty()
+                    && max_files.is_none()
+                    && max_changed_lines.is_none()
+                    && max_changed_bytes.is_none()
                 {
                     return Err(invalid(format!("{name}: el diff no declara ninguna regla")));
+                }
+                if let Some(repo) = repo
+                    && !is_repo(repo)
+                {
+                    return Err(invalid(format!("{name}: repo {repo:?} no es owner/nombre")));
                 }
             }
             VerifierSpec::GithubChecks {
@@ -183,11 +214,15 @@ pub fn parse_role(src: &str, origin: &str) -> Result<Vec<VerifierSpec>, SpecErro
                 }
                 if required_checks.len() > MAX_REQUIRED_CHECKS
                     || required_checks.iter().any(|c| {
-                        c.trim().is_empty() || c.len() > 200 || c.chars().any(char::is_control)
+                        c.name.trim().is_empty()
+                            || c.name.len() > 200
+                            || c.name.chars().any(char::is_control)
+                            || c.app_id == 0
                     })
                 {
                     return Err(invalid(format!(
-                        "{name}: required_checks son nombres de checks (hasta {MAX_REQUIRED_CHECKS})"
+                        "{name}: required_checks son {{ name, app_id }} (nombre del check y id de \
+                         la app que lo publica; hasta {MAX_REQUIRED_CHECKS})"
                     )));
                 }
             }
@@ -303,10 +338,31 @@ name = "p"
                 forbidden_paths: vec!["infra/prod/".into()],
                 max_files: None,
                 max_changed_lines: Some(2000),
+                max_changed_bytes: None,
+                repo: None,
                 timeout_secs: None,
             }
         );
         assert!(parse_role("name = \"x\"\n", "x").unwrap().is_empty());
+    }
+
+    /// E8-S8: requeridos atados a la app; un diff puede declarar solo el tope de bytes.
+    #[test]
+    fn required_checks_carry_the_app_and_bytes_alone_is_a_rule() {
+        let src = "[[verifiers]]\nname = \"ci\"\nkind = \"github_checks\"\nrepo = \"acme/api\"\n\
+                   required_checks = [{ name = \"test\", app_id = 15368 }]\n\
+                   [[verifiers]]\nname = \"d\"\nkind = \"diff\"\nbase = \"main\"\n\
+                   max_changed_bytes = 100000\nrepo = \"acme/api\"\n";
+        let specs = parse_role(src, "r").unwrap();
+        assert!(matches!(
+            &specs[0],
+            VerifierSpec::GithubChecks { required_checks, .. }
+                if required_checks == &[RequiredCheck { name: "test".into(), app_id: 15368 }]
+        ));
+        assert!(matches!(
+            &specs[1],
+            VerifierSpec::Diff { max_changed_bytes: Some(100000), repo: Some(r), .. } if r == "acme/api"
+        ));
     }
 
     /// E8-S7: un glob en `forbidden_paths` nunca coincide con `path_matches` (compara rutas
@@ -368,6 +424,12 @@ name = "p"
             "[[verifiers]]\nname = \"c\"\nkind = \"github_checks\"\nrepo = \"acme\"",
             "[[verifiers]]\nname = \"c\"\nkind = \"github_checks\"\nrepo = \"acme/../x\"",
             "[[verifiers]]\nname = \"c\"\nkind = \"github_checks\"\nrepo = \"a/b\"\nrequired_checks = [\" \"]",
+            // E8-S8: un requerido sin la app que lo publica no se acepta.
+            "[[verifiers]]\nname = \"c\"\nkind = \"github_checks\"\nrepo = \"a/b\"\nrequired_checks = [\"test\"]",
+            "[[verifiers]]\nname = \"c\"\nkind = \"github_checks\"\nrepo = \"a/b\"\nrequired_checks = [{ name = \"test\" }]",
+            "[[verifiers]]\nname = \"c\"\nkind = \"github_checks\"\nrepo = \"a/b\"\nrequired_checks = [{ name = \"test\", app_id = 0 }]",
+            "[[verifiers]]\nname = \"c\"\nkind = \"github_checks\"\nrepo = \"a/b\"\nrequired_checks = [{ name = \" \", app_id = 1 }]",
+            "[[verifiers]]\nname = \"d\"\nkind = \"diff\"\nbase = \"main\"\nmax_files = 1\nrepo = \"acme\"",
         ] {
             assert!(parse_role(bad, "r").is_err(), "{bad}");
         }

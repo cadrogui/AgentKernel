@@ -58,7 +58,10 @@ async fn fake_forge(forge: Forge) -> String {
     async fn check_runs() -> axum::Json<Value> {
         axum::Json(json!({
             "total_count": 1,
-            "check_runs": [{"name": "build", "status": "completed", "conclusion": "success"}],
+            "check_runs": [{
+                "name": "build", "status": "completed", "conclusion": "success",
+                "app": { "id": CI_APP },
+            }],
         }))
     }
     async fn pulls_of_commit(
@@ -139,6 +142,7 @@ fn merge_role(merge: &str) -> String {
         "name = \"{ROLE}\"\n\
          tools = [\"Bash\", \"Read\", \"Edit\"]\n\
          [[verifiers]]\nname = \"ci\"\nkind = \"github_checks\"\nrepo = \"acme/api\"\ntimeout_secs = 5\n\
+         required_checks = [{{ name = \"build\", app_id = {CI_APP} }}]\n\
          {merge}\n\
          [[profiles]]\n\
          name = \"dev-subscription\"\n\
@@ -148,6 +152,10 @@ fn merge_role(merge: &str) -> String {
          max_turns = 30\n"
     )
 }
+
+/// App de CI que publica el check requerido (E8-S8: un issue R2 o R3 exige `required_checks`
+/// atados a su app).
+const CI_APP: u64 = 15368;
 
 const MERGE: &str = "[merge]\ncredential = \"github-dev\"\nmethod = \"squash\"\n";
 
@@ -646,10 +654,15 @@ async fn a_merge_role_without_github_checks_does_not_start(pool: PgPool) {
     let s = setup("success", None);
     write_role(
         &s.roles,
-        &merge_role(MERGE).replace(
-            "kind = \"github_checks\"\nrepo = \"acme/api\"\n",
-            "kind = \"command\"\nrun = \"true\"\n",
-        ),
+        &merge_role(MERGE)
+            .replace(
+                "kind = \"github_checks\"\nrepo = \"acme/api\"\n",
+                "kind = \"command\"\nrun = \"true\"\n",
+            )
+            .replace(
+                &format!("required_checks = [{{ name = \"build\", app_id = {CI_APP} }}]\n"),
+                "",
+            ),
     );
     let err = ak_worker::Worker::new(
         s.config.clone(),

@@ -1378,6 +1378,36 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: `let Some(x) = &self.<opcional> else { return }` delante de filas con estado; `unwrap_or_default()` en una lista de identidades.
 - Aplicaciones: 1 (QA de E8-S5)
 
+### L-560 · Dos verificadores que leen la misma fuente asíncrona en momentos distintos verifican cosas distintas · 2026-10-17 · estado: ACTIVA
+- Síntoma: al diseñar D1 de E8-S8, el `diff` leía los pushes de la corrida una sola vez, pero el webhook del push puede llegar después; `github_checks` lo espera sondeando. Con el diff antes del CI en el rol, el diff no veía ningún push y el CI daba verde del commit publicado.
+- Causa raíz: cada verificador era una foto independiente; la composición (`Suite`) no tenía un punto donde comparar lo que vio cada uno con el estado final de la fuente.
+- Regla: si varios verificadores dependen de un dato que llega tarde, la suite hace una segunda mirada al final (`Verifier::recheck`): el que espera (CI) vuelve a confirmar su dato y el que no espera (diff) se repite si el dato creció; si vuelve a cambiar, falla cerrado.
+- Trigger: un verificador nuevo que consulta el event log o la forja, o un orden de ejecución del que depende el veredicto.
+- Aplicaciones: 1
+
+### L-561 · Contar bytes de un diff por el prefijo `+`/`-` confunde contenido con cabeceras · 2026-10-17 · estado: ACTIVA
+- Síntoma: el primer diseño de D2 contaba las líneas `^[+-]` de un `git diff -U0` excluyendo `^(\+\+\+|---) `; una línea borrada que empieza con `-- ` se ve como `--- ` y no contaba (falla abierta, la elige el agente).
+- Causa raíz: en el formato unificado el indicador de la línea y la cabecera de archivo comparten caracteres; el contenido lo controla el agente.
+- Regla: para parsear un patch de git con contenido de terceros, cambiar los indicadores (`--output-indicator-new/old` a caracteres con los que ninguna cabecera empieza) y emparejar por orden con `--raw -z` (si no cuadra, ilegible). Test con líneas que imitan `--- a/`, `+++ b/` y `diff --git`.
+- Trigger: un script que cuenta o filtra la salida de `git diff -p`/`-U0`.
+- Aplicaciones: 1
+
+### L-562 · Una regla obligatoria por clase de riesgo cambió el camino de tests ajenos con issues R3 · 2026-10-17 · estado: ACTIVA
+- Síntoma: al exigir `required_checks` para R2+, `an_r3_issue_is_never_merged_autonomously` (E8-S5) falló: el issue R3 ya no llegaba al merge (el CI fallaba antes como `unverifiable`) y quedaba `queued` en vez de `blocked`.
+- Causa raíz: los roles de prueba de `merge.rs` declaraban `github_checks` sin requeridos; la regla nueva depende de la clase del issue, no del rol, y no lo detecta la carga.
+- Regla: al agregar una exigencia que depende del riesgo, buscar los tests con `RiskClass::R2`/`R3` (y `risk` en `policy.decided`) que usan el verificador afectado y actualizarlos para que sigan probando lo suyo (acá: requeridos con la app del CI falso).
+- Trigger: una condición nueva sobre `risk_class` en verificación, merge o despacho.
+- Aplicaciones: 1
+
+### L-563 · `runs.ended_at` no se puede reescribir: un test de ventana se arma con la gracia, no con la fila · 2026-10-17 · estado: ACTIVA
+- Síntoma: el test de D3 hacía `UPDATE runs SET ended_at = now() - 10 min` como dueño y la guarda respondió `una corrida terminada no cambia su fin` (23514).
+- Causa raíz: `runs_guard` protege el fin de una corrida también contra el dueño (bien); el test quería mover el dato en vez de mover el parámetro.
+- Regla: para probar un tope de tiempo sobre filas con guardas, parametrizar el tope (gracia `0` frente a gracia larga) o usar `Clock::Manual` al crear la fila; nunca editar columnas protegidas en el test.
+- Trigger: un test que necesita una corrida "terminada hace X".
+- Aplicaciones: 1
+
+
+
 ### L-540 · El `COALESCE(..., false)` de L-290 sobre una columna opcional rechaza toda fila que nace sin ella · 2026-10-17 · estado: ACTIVA
 - Síntoma: en E7-S7, `runs.declared_reason` nació con `CHECK (COALESCE(char_length(declared_reason) <= 300 AND ..., false))`; todos los tests del worker fallaron con 23514 en el INSERT de `runs`, que crea la columna en NULL.
 - Causa raíz: apliqué L-290 (un CHECK que da NULL pasa) a ciegas. Para una columna que puede ser NULL a propósito, el NULL es un valor válido y el `COALESCE` lo vuelve `false`.
@@ -1453,4 +1483,18 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: `parse_plan` solo acotaba largo y vacío; la cerca de L2 neutraliza bidi y control salvo `\n`/`\t`, así que el salto de línea pasaba.
 - Regla: los campos de una línea que propone un agente (título, rol, criterios) pasan control, separadores de línea (U+2028/2029) y bidi → espacio al validarse (mismo conjunto que `inert`, L-581); el cuerpo conserva `\n`/`\t`. Lo que arma el plano de control para un agente es dato; las instrucciones viven en el charter (L0). Los scripts del scratchpad también se escriben con Write (yo usé `cat > env.sh <<EOF`, L-554).
 - Trigger: un campo validado por el plano de control que termina en el prompt de otra corrida.
+- Aplicaciones: 1
+
+### L-610 · Una entrada de `--raw` no es un bloque del parche · 2026-10-17 · estado: ACTIVA
+- Síntoma (QA de E8-S8): el tope de bytes emparejaba por orden las entradas de `diff --raw` con los bloques `diff --git` del `-U0`; un cambio de tipo (archivo → enlace) es una entrada `T` pero dos bloques (borrado + alta), así que la cuenta no cuadraba y cualquier `diff` (aun sin topes) daba `diff_unavailable` ante un cambio legítimo.
+- Causa raíz: se supuso una correspondencia 1:1 entre formatos de salida de git sin probar los casos que git parte (typechange).
+- Regla: al emparejar dos salidas de git por orden, probar typechange, modo, borrado, alta, gitlink y archivo↔directorio; los bloques consecutivos con la misma cabecera son la misma entrada.
+- Trigger: un parser que zipea `--raw`/`--numstat` con el parche o con otra salida por orden.
+- Aplicaciones: 1
+
+### L-611 · Contar bytes con `awk` exige quitar los NUL antes · 2026-10-17 · estado: ACTIVA
+- Síntoma (QA de E8-S8): un archivo con un NUL después de los primeros 8000 bytes es texto para git (su sonda de binario mira solo esos bytes) y su línea va al `-U0`; el `awk` de BSD (macOS, modo host) corta la línea en el NUL y contaba 3 bytes de una línea de 100 KB (mawk, en la imagen, no).
+- Causa raíz: `length($0)` depende de la implementación de `awk` con bytes que no son texto, y el contenido lo controla el agente.
+- Regla: antes de medir con herramientas de texto contenido que escribió el agente, normalizar los NUL (`tr '\000' '@'`) y probar con un NUL pasado el byte 8000, en el `awk` del host y en el de la imagen. Además (yo): los archivos del worktree se agregan con Edit/Write o `python3`, no con `cat >> archivo <<EOF` (CLAUDE.md, L-554).
+- Trigger: `awk`/`sed`/`wc -l` sobre un diff o archivo que escribió el agente, con un tope de seguridad detrás.
 - Aplicaciones: 1

@@ -19,13 +19,16 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ak_domain::RiskClass;
 use ak_drivers::RunOutcome;
 use serde::{Deserialize, Serialize};
 
 pub use checks::{BasePin, BasePins, CommandCheck, DiffCheck};
-pub use github::{CheckRun, ChecksSource, GithubApi, GithubChecks, HeadRef, HeadRefSource};
+pub use github::{
+    CheckApp, CheckRun, ChecksSource, GithubApi, GithubChecks, HeadRef, HeadRefSource,
+};
 pub use sandbox::{ExecStatus, Execution, SandboxExec};
-pub use spec::{MAX_VERIFIERS, SpecError, VerifierSpec, load_role_file, parse_role};
+pub use spec::{MAX_VERIFIERS, RequiredCheck, SpecError, VerifierSpec, load_role_file, parse_role};
 
 /// Tope de cada salida (stdout o stderr) que entra en la evidencia: lo demás se descarta al
 /// leer, nunca llega a la base ni a L2.
@@ -61,6 +64,7 @@ pub enum FailReason {
     UnfulfilledObligation,
     /// El worker que verificaba dejó de dar señales (murió o perdió la base): el reaper del
     /// scheduler cierra la verificación con este motivo y el issue vuelve a la cola (E8-S7).
+    /// También el de un verificador cortado porque el worker perdió el lease (E8-S8).
     VerificationLost,
     /// La salida del planner no cumple el schema del plan o sus topes (E8-S4, ADR-0054).
     InvalidPlan,
@@ -189,6 +193,17 @@ fn redact_json(value: &mut serde_json::Value, sandbox: &SandboxExec) {
     }
 }
 
+/// Verificador cortado porque se perdió el lease de la verificación (E8-S8): su veredicto se
+/// descarta igual, pero no sigue corriendo.
+pub(crate) fn cancelled(name: &str, kind: &str) -> CheckResult {
+    CheckResult::fail(
+        name,
+        kind,
+        FailReason::VerificationLost,
+        serde_json::json!({ "error": "cancelled" }),
+    )
+}
+
 /// Lo que un verificador necesita de la corrida.
 pub struct VerifyContext<'a> {
     pub sandbox: &'a SandboxExec,
@@ -213,6 +228,22 @@ pub trait Verifier: Send + Sync {
     ) -> Option<BoxFuture<'a, BasePin>> {
         None
     }
+
+    /// Un `fail` sin correr si el verificador no alcanza para la clase de riesgo del cambio
+    /// (E8-S8: `github_checks` sin `required_checks` en R2).
+    fn check_risk(&self, _risk: RiskClass) -> Option<CheckResult> {
+        None
+    }
+
+    /// Segunda mirada cuando ya corrieron todos: lo que el verificador vio pudo cambiar mientras
+    /// corrían los demás (un webhook de push que llegó tarde, E8-S8).
+    fn recheck<'a>(
+        &'a self,
+        result: CheckResult,
+        _ctx: &'a VerifyContext<'a>,
+    ) -> BoxFuture<'a, CheckResult> {
+        Box::pin(async move { result })
+    }
 }
 
 /// Dependencias de los verificadores que no salen del spec.
@@ -229,6 +260,7 @@ pub struct SuiteDeps {
 pub struct Suite {
     verifiers: Vec<Box<dyn Verifier>>,
     obligations: Vec<String>,
+    risk: RiskClass,
 }
 
 impl Suite {
@@ -251,6 +283,8 @@ impl Suite {
                         forbidden_paths,
                         max_files,
                         max_changed_lines,
+                        max_changed_bytes,
+                        repo,
                         ..
                     } => Box::new(DiffCheck {
                         name: name.clone(),
@@ -259,6 +293,8 @@ impl Suite {
                         forbidden_paths: forbidden_paths.clone(),
                         max_files: *max_files,
                         max_changed_lines: *max_changed_lines,
+                        max_changed_bytes: *max_changed_bytes,
+                        repo: repo.clone(),
                         timeout,
                     }),
                     VerifierSpec::GithubChecks {
@@ -280,7 +316,15 @@ impl Suite {
         Self {
             verifiers,
             obligations: Vec::new(),
+            risk: RiskClass::R0,
         }
+    }
+
+    /// Clase de riesgo del cambio (la del issue o la mayor de lo que la política permitió en la
+    /// corrida): un verificador que no alcanza para ella falla sin correr (E8-S8).
+    pub fn with_risk(mut self, risk: RiskClass) -> Self {
+        self.risk = risk;
+        self
     }
 
     /// Obligaciones (`@verifiers` de las decisiones `allow` de la política): cada una tiene que
@@ -351,8 +395,33 @@ impl Suite {
                 ));
             }
         }
+        let first = checks.len();
         for verifier in &self.verifiers {
-            let mut result = verifier.verify(ctx).await;
+            let result = if ctx.sandbox.is_cancelled() {
+                cancelled(verifier.name(), verifier.kind())
+            } else if let Some(result) = verifier.check_risk(self.risk) {
+                result
+            } else {
+                verifier.verify(ctx).await
+            };
+            checks.push(result);
+        }
+        // Segunda mirada (E8-S8): primero el CI (¿sigue siendo ese el push?) y después los diffs
+        // (¿apareció un push que no compararon?), para que un push que llegó mientras se esperaba
+        // el CI también pase por el diff.
+        for diffs in [false, true] {
+            for (i, verifier) in self.verifiers.iter().enumerate() {
+                if (verifier.kind() == "diff") != diffs || ctx.sandbox.is_cancelled() {
+                    continue;
+                }
+                let result = std::mem::replace(
+                    &mut checks[first + i],
+                    CheckResult::pass("", "", serde_json::Value::Null),
+                );
+                checks[first + i] = verifier.recheck(result, ctx).await;
+            }
+        }
+        for (verifier, result) in self.verifiers.iter().zip(&mut checks[first..]) {
             redact_json(&mut result.evidence, ctx.sandbox);
             tracing::info!(
                 verifier = verifier.name(),
@@ -361,7 +430,6 @@ impl Suite {
                 reason = ?result.reason,
                 "verificador"
             );
-            checks.push(result);
         }
         Verdict::from_checks(checks)
     }

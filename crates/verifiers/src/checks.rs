@@ -52,6 +52,7 @@ impl Verifier for CommandCheck {
                     evidence["timeout_secs"] = serde_json::json!(self.timeout.as_secs());
                     CheckResult::fail(&self.name, self.kind(), FailReason::Timeout, evidence)
                 }
+                ExecStatus::Cancelled => crate::cancelled(&self.name, self.kind()),
                 ExecStatus::Error(message) => CheckResult::fail(
                     &self.name,
                     self.kind(),
@@ -95,6 +96,21 @@ pub const BINARY_BYTES_PER_LINE: u64 = 64;
 const GITLINK_MODE: &str = "160000";
 /// Tope de repos anidados nuevos que se cuentan; más es `diff_unavailable`.
 const MAX_NESTED_REPOS: usize = 20;
+/// Tope de commits empujados por la corrida que el diff compara contra la base (E8-S8); más es
+/// `diff_unavailable`.
+pub const MAX_PUSHED_COMMITS: usize = 50;
+/// Salida del script cuando un commit empujado por la corrida no está en el repo local.
+const EXIT_PUSHED_MISSING: i32 = 5;
+/// Bytes de las líneas cambiadas de cada archivo de un `diff -U0`, en el orden de `--raw`. Las
+/// líneas de contenido llevan el indicador `<`/`>` (`--output-indicator-*`): ninguna cabecera
+/// de git empieza así, y una línea de contenido nunca se confunde con `--- a/...` o con
+/// `diff --git` (las rutas raras van entre comillas). `LC_ALL=C`: `length` cuenta bytes.
+/// Un cambio de tipo (archivo <-> enlace) es una entrada de `--raw` pero dos bloques del parche
+/// (borrado + alta) con la misma cabecera: se suman en uno (QA de E8-S8). Los NUL se cambian
+/// antes por otro byte: git decide "binario" solo por los primeros 8000 bytes y el `awk` de BSD
+/// corta la línea en el NUL (contaba 3 bytes de una línea de 100 KB, QA de E8-S8).
+const BYTES_AWK: &str = "/^diff --git /{if(n&&$0==h)next; if(n)print s; n=1; s=0; h=$0; next} \
+     /^[<>]/{s+=length($0)} END{if(n)print s}";
 
 /// Entre comillas simples para `sh`, con cualquier contenido (una ruta no lleva NUL).
 fn sh_quote(s: &str) -> String {
@@ -118,6 +134,9 @@ pub struct DiffCheck {
     pub forbidden_paths: Vec<String>,
     pub max_files: Option<u64>,
     pub max_changed_lines: Option<u64>,
+    pub max_changed_bytes: Option<u64>,
+    /// Repo de la forja cuyos pushes de la corrida también se comparan (`None`: todos).
+    pub repo: Option<String>,
     pub timeout: Duration,
 }
 
@@ -190,11 +209,23 @@ impl DiffCheck {
         )
     }
 
-    /// `sha` es un id de objeto validado ([`is_object_id`]). La salida son partes
+    /// `sha` y `pushed` son ids de objeto validados ([`is_object_id`]). La salida son partes
     /// `ak-part <nombre> <bytes>\n<bytes>`: el contenido nunca se confunde con un separador.
-    fn script(&self, sha: &str) -> String {
+    /// Cada diff (índice contra la base, `HEAD` contra la base y cada commit empujado contra la
+    /// base) emite su terna `numstat`, `raw`, `bytes`, en ese orden.
+    fn script(&self, sha: &str, pushed: &[String]) -> String {
         let format = if sha.len() == 64 { "sha256" } else { "sha1" };
         let diff = "--no-renames --no-ext-diff --no-textconv";
+        let mut present = String::new();
+        let mut diffs = String::new();
+        for commit in pushed {
+            present.push_str(&format!(
+                "g cat-file -e '{commit}^{{commit}}' 2>/dev/null \
+                 || {{ echo 'commit empujado {commit} ausente del repo local' >&2; \
+                 exit {EXIT_PUSHED_MISSING}; }}\n"
+            ));
+            diffs.push_str(&format!("one '{sha}' '{commit}'\n"));
+        }
         format!(
             "set -e\n\
              cd -- '{dir}'\n\
@@ -215,6 +246,7 @@ impl DiffCheck {
              -c core.attributesFile=/dev/null -c core.commitGraph=false \"$@\"; }}\n\
              g cat-file -e '{sha}^{{commit}}'\n\
              g cat-file -e \"$head^{{commit}}\"\n\
+             {present}\
              : > \"$d/exclude\"\n\
              if g cat-file -e '{sha}:.gitignore' 2>/dev/null; then \
              g cat-file blob '{sha}:.gitignore' > \"$d/exclude\"; fi\n\
@@ -223,17 +255,24 @@ impl DiffCheck {
              g ls-files -z --others --exclude-from=\"$d/exclude\" > \"$d/new\"\n\
              if [ -s \"$d/new\" ]; then \
              g add --force --pathspec-from-file=\"$d/new\" --pathspec-file-nul; fi\n\
-             g diff --cached --numstat -z {diff} '{sha}' -- > \"$d/numstat\"\n\
-             g diff --numstat -z {diff} '{sha}' \"$head\" -- >> \"$d/numstat\"\n\
-             g diff --cached --raw -z --no-abbrev {diff} '{sha}' -- > \"$d/raw\"\n\
-             g diff --raw -z --no-abbrev {diff} '{sha}' \"$head\" -- >> \"$d/raw\"\n\
+             emit() {{ printf 'ak-part %s %s\\n' \"$1\" \"$(wc -c < \"$2\" | tr -d ' ')\"; \
+             cat \"$2\"; }}\n\
+             : > \"$d/raw\"\n\
+             one() {{ g diff --numstat -z {diff} \"$@\" -- > \"$d/n\"; \
+             g diff --raw -z --no-abbrev {diff} \"$@\" -- > \"$d/r\"; \
+             g diff -U0 --no-color --output-indicator-new='>' --output-indicator-old='<' \
+             {diff} \"$@\" -- > \"$d/p\"; \
+             LC_ALL=C tr '\\000' '@' < \"$d/p\" | LC_ALL=C awk '{BYTES_AWK}' > \"$d/b\"; \
+             cat \"$d/r\" >> \"$d/raw\"; \
+             emit numstat \"$d/n\"; emit raw \"$d/r\"; emit bytes \"$d/b\"; }}\n\
+             one --cached '{sha}'\n\
+             one '{sha}' \"$head\"\n\
+             {diffs}\
              tr '\\0' '\\n' < \"$d/raw\" | grep '^:' | cut -d' ' -f3,4 | tr ' ' '\\n' | sort -u \
              | g cat-file --batch-check='%(objectname) %(objectsize)' > \"$d/sizes\"\n\
              {probe}\
-             for part in head numstat raw sizes links; do \
-             if [ \"$part\" = head ]; then printf '%s' \"$head\" > \"$d/head\"; fi; \
-             printf 'ak-part %s %s\\n' \"$part\" \"$(wc -c < \"$d/$part\" | tr -d ' ')\"; \
-             cat \"$d/$part\"; done\n",
+             printf '%s' \"$head\" > \"$d/head\"\n\
+             for part in head sizes links; do emit \"$part\" \"$d/$part\"; done\n",
             dir = self.dir,
             probe = self.gitlink_probe("g", &format!("'{sha}'"), "\"$d/links\""),
         )
@@ -269,10 +308,52 @@ impl DiffCheck {
     }
 
     fn has_size_caps(&self) -> bool {
-        self.max_files.is_some() || self.max_changed_lines.is_some()
+        self.max_files.is_some()
+            || self.max_changed_lines.is_some()
+            || self.max_changed_bytes.is_some()
     }
 
-    fn evaluate(&self, diff: &DiffOutput, nested: &[NestedCount], sha: &str) -> CheckResult {
+    /// Commits empujados por la corrida (E8-S8): validados, en minúsculas y sin repetir.
+    async fn pushed(&self, ctx: &VerifyContext<'_>) -> Result<Vec<String>, CheckResult> {
+        let found = ctx
+            .head_ref
+            .pushed_commits(self.repo.as_deref())
+            .await
+            .map_err(|error| {
+                self.unavailable(serde_json::json!({
+                    "error": "pushes_unavailable",
+                    "detail": error,
+                }))
+            })?;
+        let mut pushed: Vec<String> = Vec::new();
+        for commit in found {
+            if !is_object_id(&commit) {
+                return Err(self.unavailable(serde_json::json!({
+                    "error": "invalid_push",
+                    "sha": commit,
+                })));
+            }
+            let commit = commit.to_ascii_lowercase();
+            if !pushed.contains(&commit) {
+                pushed.push(commit);
+            }
+        }
+        if pushed.len() > MAX_PUSHED_COMMITS {
+            return Err(self.unavailable(serde_json::json!({
+                "error": format!("más de {MAX_PUSHED_COMMITS} commits empujados"),
+                "pushed": pushed.len(),
+            })));
+        }
+        Ok(pushed)
+    }
+
+    fn evaluate(
+        &self,
+        diff: &DiffOutput,
+        nested: &[NestedCount],
+        sha: &str,
+        pushed: &[String],
+    ) -> CheckResult {
         if !diff.base_gitlinks.is_empty() {
             return self.unavailable(serde_json::json!({
                 "base_sha": sha,
@@ -298,6 +379,8 @@ impl DiffCheck {
                 serde_json::json!({
                     "base_sha": sha,
                     "head_sha": diff.head,
+                    "pushed": pushed,
+                    "push_repo": self.repo,
                     "paths": forbidden.iter().take(MAX_LISTED_PATHS).collect::<Vec<_>>(),
                     "count": forbidden.len(),
                 }),
@@ -315,19 +398,30 @@ impl DiffCheck {
                     .saturating_add(c.binary_bytes.div_ceil(BINARY_BYTES_PER_LINE))
             })
             .fold(nested_lines, u64::saturating_add);
+        let nested_bytes: u64 = nested.iter().map(|n| n.bytes).sum();
+        let bytes = diff
+            .changes
+            .iter()
+            .map(|c| c.text_bytes.max(c.binary_bytes))
+            .fold(nested_bytes, u64::saturating_add);
         let evidence = serde_json::json!({
             "base_sha": sha,
             "head_sha": diff.head,
+            "pushed": pushed,
+            "push_repo": self.repo,
             "files": files,
             "changed_lines": lines,
+            "changed_bytes": bytes,
             "binary_bytes": binary_bytes,
             "nested_repos": nested.len(),
             "max_files": self.max_files,
             "max_changed_lines": self.max_changed_lines,
+            "max_changed_bytes": self.max_changed_bytes,
         });
         let too_many_files = self.max_files.is_some_and(|max| files > max);
         let too_many_lines = self.max_changed_lines.is_some_and(|max| lines > max);
-        if too_many_files || too_many_lines {
+        let too_many_bytes = self.max_changed_bytes.is_some_and(|max| bytes > max);
+        if too_many_files || too_many_lines || too_many_bytes {
             CheckResult::fail(&self.name, self.kind(), FailReason::DiffTooLarge, evidence)
         } else {
             CheckResult::pass(&self.name, self.kind(), evidence)
@@ -366,6 +460,7 @@ impl DiffCheck {
             ExecStatus::Exited(Some(0)) if !exec.stdout_truncated => {
                 parse_nested(&exec.stdout, paths.len())
             }
+            ExecStatus::Cancelled => return Err(crate::cancelled(&self.name, self.kind())),
             ExecStatus::TimedOut => {
                 return Err(CheckResult::fail(
                     &self.name,
@@ -446,6 +541,7 @@ impl Verifier for DiffCheck {
                     exec.stderr_tail
                 )),
                 ExecStatus::TimedOut => unresolved("tope vencido al fijar la base".into()),
+                ExecStatus::Cancelled => unresolved("verificación cortada".into()),
                 ExecStatus::Error(message) => unresolved(message),
             }
         }))
@@ -469,10 +565,14 @@ impl Verifier for DiffCheck {
                     }));
                 }
             };
+            let pushed = match self.pushed(ctx).await {
+                Ok(pushed) => pushed,
+                Err(result) => return result,
+            };
             let deadline = tokio::time::Instant::now() + self.timeout;
             let exec = ctx
                 .sandbox
-                .run(&self.script(sha), self.timeout, MAX_DIFF_BYTES)
+                .run(&self.script(sha, &pushed), self.timeout, MAX_DIFF_BYTES)
                 .await;
             match &exec.status {
                 ExecStatus::Exited(Some(0)) if exec.stdout_truncated => {
@@ -489,15 +589,26 @@ impl Verifier for DiffCheck {
                         }));
                     };
                     match self.count_nested(ctx.sandbox, &diff, deadline, sha).await {
-                        Ok(nested) => self.evaluate(&diff, &nested, sha),
+                        Ok(nested) => self.evaluate(&diff, &nested, sha, &pushed),
                         Err(result) => result,
                     }
+                }
+                // E8-S8 (D1): lo publicado tiene que estar en el repo local para compararlo;
+                // si el agente lo borró (o empujó desde otro lado), falla cerrado.
+                ExecStatus::Exited(Some(EXIT_PUSHED_MISSING)) => {
+                    self.unavailable(serde_json::json!({
+                        "base_sha": sha,
+                        "error": "pushed_commit_missing",
+                        "pushed": pushed,
+                        "stderr": exec.stderr_tail,
+                    }))
                 }
                 ExecStatus::Exited(code) => self.unavailable(serde_json::json!({
                     "base_sha": sha,
                     "exit_code": code,
                     "stderr": exec.stderr_tail,
                 })),
+                ExecStatus::Cancelled => crate::cancelled(&self.name, self.kind()),
                 ExecStatus::TimedOut => CheckResult::fail(
                     &self.name,
                     self.kind(),
@@ -513,6 +624,46 @@ impl Verifier for DiffCheck {
             }
         })
     }
+
+    /// E8-S8 (D1): el webhook de un push puede llegar después de que corrió el diff (el CI lo
+    /// espera; el diff no). Si ahora hay commits empujados que no comparó, se repite una vez;
+    /// si después vuelven a cambiar, falla cerrado.
+    fn recheck<'a>(
+        &'a self,
+        result: CheckResult,
+        ctx: &'a VerifyContext<'a>,
+    ) -> BoxFuture<'a, CheckResult> {
+        Box::pin(async move {
+            if !result.passed {
+                return result;
+            }
+            let covers = |result: &CheckResult, now: &[String]| {
+                let seen = result.evidence["pushed"].as_array();
+                now.iter().all(|c| {
+                    seen.is_some_and(|seen| seen.iter().any(|s| s.as_str() == Some(c.as_str())))
+                })
+            };
+            let now = match self.pushed(ctx).await {
+                Ok(now) => now,
+                Err(result) => return result,
+            };
+            if covers(&result, &now) {
+                return result;
+            }
+            let again = self.verify(ctx).await;
+            if !again.passed {
+                return again;
+            }
+            match self.pushed(ctx).await {
+                Ok(now) if covers(&again, &now) => again,
+                Ok(now) => self.unavailable(serde_json::json!({
+                    "error": "pushes_changed",
+                    "pushed": now.iter().take(MAX_LISTED_PATHS).collect::<Vec<_>>(),
+                })),
+                Err(result) => result,
+            }
+        })
+    }
 }
 
 /// Un archivo cambiado en el árbol de trabajo o en `HEAD` (la unión de los dos diffs).
@@ -523,8 +674,10 @@ struct Change {
     lines: u64,
     /// `--numstat` lo marcó binario (`-\t-`).
     binary: bool,
-    /// Bytes de un binario (blob viejo + nuevo), el máximo entre los dos diffs.
+    /// Bytes de un binario (blob viejo + nuevo), el máximo entre los diffs.
     binary_bytes: u64,
+    /// Bytes de las líneas agregadas y borradas de un texto, el máximo entre los diffs (E8-S8).
+    text_bytes: u64,
     /// La entrada es un gitlink (submódulo o repo anidado) en algún lado del diff.
     gitlink: bool,
     /// Gitlink que la base no tenía: un repo anidado nuevo.
@@ -543,35 +696,58 @@ struct DiffOutput {
 struct NestedCount {
     files: u64,
     lines: u64,
+    bytes: u64,
 }
 
 impl DiffOutput {
+    /// Une los diffs (índice, `HEAD` y cada commit empujado contra la base) por ruta, con el
+    /// máximo de cada medida. Una terna incompleta o un `bytes` que no cuadra con su `raw` es
+    /// ilegible (falla cerrado).
     fn parse(raw: &[u8]) -> Option<Self> {
         let parts = split_parts(raw)?;
         let part = |name: &str| parts.iter().find(|(n, _)| n == name).map(|(_, b)| *b);
+        let all = |name: &str| -> Vec<&[u8]> {
+            parts
+                .iter()
+                .filter(|(n, _)| n == name)
+                .map(|(_, b)| *b)
+                .collect()
+        };
         let head = String::from_utf8_lossy(part("head")?).into_owned();
         let sizes = parse_sizes(part("sizes")?);
-        let mut changes: BTreeMap<String, Change> = BTreeMap::new();
-        for (path, lines, binary) in parse_numstat(part("numstat")?) {
-            let change = changes.entry(path.clone()).or_insert_with(|| Change {
-                path,
-                ..Change::default()
-            });
-            change.lines = change.lines.max(lines);
-            // El tamaño sale de los blobs del `--raw`.
-            change.binary |= binary;
+        let (numstats, raws, bytes) = (all("numstat"), all("raw"), all("bytes"));
+        if numstats.is_empty() || numstats.len() != raws.len() || raws.len() != bytes.len() {
+            return None;
         }
-        for entry in parse_raw(part("raw")?) {
-            let Some(change) = changes.get_mut(&entry.path) else {
-                continue;
-            };
-            let gitlink = |mode: &str| mode == GITLINK_MODE;
-            change.gitlink |= gitlink(&entry.old_mode) || gitlink(&entry.new_mode);
-            change.new_gitlink |= gitlink(&entry.new_mode) && !gitlink(&entry.old_mode);
-            if change.binary && !change.gitlink {
-                let size = |id: &str| sizes.get(id).copied().unwrap_or(0);
-                let bytes = size(&entry.old_id).saturating_add(size(&entry.new_id));
-                change.binary_bytes = change.binary_bytes.max(bytes);
+        let mut changes: BTreeMap<String, Change> = BTreeMap::new();
+        for ((numstat, raw), bytes) in numstats.iter().zip(&raws).zip(&bytes) {
+            for (path, lines, binary) in parse_numstat(numstat) {
+                let change = changes.entry(path.clone()).or_insert_with(|| Change {
+                    path,
+                    ..Change::default()
+                });
+                change.lines = change.lines.max(lines);
+                // El tamaño sale de los blobs del `--raw`.
+                change.binary |= binary;
+            }
+            let entries = parse_raw(raw);
+            let per_file = parse_counts(bytes)?;
+            if per_file.len() != entries.len() {
+                return None;
+            }
+            for (entry, text_bytes) in entries.into_iter().zip(per_file) {
+                let Some(change) = changes.get_mut(&entry.path) else {
+                    continue;
+                };
+                change.text_bytes = change.text_bytes.max(text_bytes);
+                let gitlink = |mode: &str| mode == GITLINK_MODE;
+                change.gitlink |= gitlink(&entry.old_mode) || gitlink(&entry.new_mode);
+                change.new_gitlink |= gitlink(&entry.new_mode) && !gitlink(&entry.old_mode);
+                if change.binary && !change.gitlink {
+                    let size = |id: &str| sizes.get(id).copied().unwrap_or(0);
+                    let bytes = size(&entry.old_id).saturating_add(size(&entry.new_id));
+                    change.binary_bytes = change.binary_bytes.max(bytes);
+                }
             }
         }
         Some(Self {
@@ -580,6 +756,15 @@ impl DiffOutput {
             base_gitlinks: parse_gitlinks(part("links")?),
         })
     }
+}
+
+/// Un número por línea (los bytes de cada archivo del `-U0`); cualquier otra cosa es ilegible.
+fn parse_counts(raw: &[u8]) -> Option<Vec<u64>> {
+    std::str::from_utf8(raw)
+        .ok()?
+        .lines()
+        .map(|line| line.trim().parse().ok())
+        .collect()
 }
 
 /// `ak-part <nombre> <bytes>\n` + exactamente `<bytes>` bytes, una tras otra.
@@ -684,10 +869,12 @@ fn parse_nested(raw: &[u8], expected: usize) -> Option<Vec<NestedCount>> {
         .lines()
         .map(|line| {
             let mut fields = line.split_whitespace().map(|f| f.parse::<u64>().ok());
-            Some(NestedCount {
+            let count = NestedCount {
                 files: fields.next()??,
                 lines: fields.next()??,
-            })
+                bytes: fields.next()??,
+            };
+            fields.next().is_none().then_some(count)
         })
         .collect::<Option<_>>()?;
     (counts.len() == expected).then_some(counts)
@@ -725,6 +912,8 @@ mod tests {
             forbidden_paths: forbidden.iter().map(|s| s.to_string()).collect(),
             max_files,
             max_changed_lines: max_lines,
+            max_changed_bytes: None,
+            repo: None,
             timeout: Duration::from_secs(1),
         }
     }
@@ -738,21 +927,29 @@ mod tests {
         out
     }
 
+    /// Un `bytes` por entrada de `raw` (0 si no se indica).
+    fn zero_bytes(raw: &[u8]) -> Vec<u8> {
+        "0\n".repeat(parse_raw(raw).len()).into_bytes()
+    }
+
     fn output(numstat: &[u8], raw: &[u8], sizes: &[u8], links: &[u8]) -> DiffOutput {
+        output_with(&[(numstat, raw, &zero_bytes(raw))], sizes, links)
+    }
+
+    fn output_with(diffs: &[(&[u8], &[u8], &[u8])], sizes: &[u8], links: &[u8]) -> DiffOutput {
         let mut all = part("head", SHA.as_bytes());
-        for (name, body) in [
-            ("numstat", numstat),
-            ("raw", raw),
-            ("sizes", sizes),
-            ("links", links),
-        ] {
-            all.extend(part(name, body));
+        for (numstat, raw, bytes) in diffs {
+            all.extend(part("numstat", numstat));
+            all.extend(part("raw", raw));
+            all.extend(part("bytes", bytes));
         }
+        all.extend(part("sizes", sizes));
+        all.extend(part("links", links));
         DiffOutput::parse(&all).unwrap()
     }
 
     fn eval(check: &DiffCheck, numstat: &[u8]) -> CheckResult {
-        check.evaluate(&output(numstat, b"", b"", b""), &[], SHA)
+        check.evaluate(&output(numstat, b"", b"", b""), &[], SHA, &[])
     }
 
     #[test]
@@ -799,7 +996,7 @@ mod tests {
         let raw = format!(":100644 100644 {old} {new} M\0logo.png\0");
         let sizes = format!("{old} 6400\n{new} 64000\nzzz missing\n");
         let out = output(b"-\t-\tlogo.png\x00", raw.as_bytes(), sizes.as_bytes(), b"");
-        let r = diff(&[], None, Some(1000)).evaluate(&out, &[], SHA);
+        let r = diff(&[], None, Some(1000)).evaluate(&out, &[], SHA, &[]);
         assert_eq!(r.reason, Some(FailReason::DiffTooLarge), "{r:?}");
         assert_eq!(r.evidence["binary_bytes"], 70400);
         assert_eq!(r.evidence["changed_lines"], 1100);
@@ -809,13 +1006,14 @@ mod tests {
         let raw = format!(":000000 160000 {zero} {link} A\0vendor\0");
         let out = output(b"1\t0\tvendor\x00", raw.as_bytes(), b"", b"");
         assert!(out.changes[0].new_gitlink);
-        let r = diff(&["vendor/lib/secreto/"], None, None).evaluate(&out, &[], SHA);
+        let r = diff(&["vendor/lib/secreto/"], None, None).evaluate(&out, &[], SHA, &[]);
         assert_eq!(r.reason, Some(FailReason::ForbiddenPath), "{r:?}");
         let nested = [NestedCount {
             files: 500,
             lines: 9000,
+            bytes: 90000,
         }];
-        let r = diff(&[], Some(100), None).evaluate(&out, &nested, SHA);
+        let r = diff(&[], Some(100), None).evaluate(&out, &nested, SHA, &[]);
         assert_eq!(r.reason, Some(FailReason::DiffTooLarge), "{r:?}");
         assert_eq!(r.evidence["files"], 501);
         assert_eq!(r.evidence["changed_lines"], 9001);
@@ -829,6 +1027,15 @@ mod tests {
         assert!(out.base_gitlinks.is_empty());
         assert!(DiffOutput::parse(b"ak-part head 99\nabc").is_none());
         assert!(DiffOutput::parse(b"otra cosa\n").is_none());
+        // E8-S8: un `bytes` que no cuadra con su `raw` (o una terna incompleta) es ilegible.
+        let raw = format!(":100644 100644 {SHA} {SHA} M\0a.txt\0");
+        let mut bad = part("head", SHA.as_bytes());
+        bad.extend(part("numstat", b"1\t0\ta.txt\x00"));
+        bad.extend(part("raw", raw.as_bytes()));
+        bad.extend(part("bytes", b"1\n2\n"));
+        bad.extend(part("sizes", b""));
+        bad.extend(part("links", b""));
+        assert!(DiffOutput::parse(&bad).is_none());
         let links = output(
             b"",
             b"",
@@ -854,6 +1061,39 @@ mod tests {
         assert!(!is_object_id("main"));
         assert!(!is_object_id(&"g".repeat(40)));
         assert!(!is_object_id(&"a".repeat(41)));
+    }
+
+    /// E8-S8 (D2): una línea de 3 MB cuenta una línea pero 3 MB de bytes; la unión toma el
+    /// máximo por ruta entre los diffs (no la suma) y suma los repos anidados.
+    #[test]
+    fn changed_bytes_cap_counts_line_bytes() {
+        let raw = format!(":100644 100644 {SHA} {SHA} M\0min.js\0");
+        let out = output_with(
+            &[
+                (b"1\t0\tmin.js\x00", raw.as_bytes(), b"3000000\n"),
+                (b"1\t0\tmin.js\x00", raw.as_bytes(), b"2000\n"),
+            ],
+            b"",
+            b"",
+        );
+        let mut check = diff(&[], None, Some(10));
+        assert!(check.evaluate(&out, &[], SHA, &[]).passed);
+        check.max_changed_bytes = Some(1_000_000);
+        let r = check.evaluate(&out, &[], SHA, &[]);
+        assert_eq!(r.reason, Some(FailReason::DiffTooLarge), "{r:?}");
+        assert_eq!(r.evidence["changed_bytes"], 3_000_000);
+        assert_eq!(r.evidence["changed_lines"], 1);
+        check.max_changed_bytes = Some(3_000_000);
+        assert!(check.evaluate(&out, &[], SHA, &[]).passed);
+        let nested = [NestedCount {
+            files: 1,
+            lines: 1,
+            bytes: 1,
+        }];
+        assert!(!check.evaluate(&out, &nested, SHA, &[]).passed);
+        assert!(parse_nested(b"1 2 3\n", 1).is_some());
+        assert!(parse_nested(b"1 2\n", 1).is_none());
+        assert!(parse_nested(b"1 2 3 4\n", 1).is_none());
     }
 
     #[test]
