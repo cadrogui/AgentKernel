@@ -82,6 +82,7 @@ fn result_with(outcome: RunOutcome) -> RunResult {
         handoff: None,
         retry: None,
         needs_human: None,
+        declared: ak_drivers::Declared::default(),
     }
 }
 

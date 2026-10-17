@@ -1,7 +1,8 @@
 //! Ruteo por prioridad (E7-S3, ADR-0033 §2, ADR-0034 §1).
 //!
 //! - Tiempo real: `agent.state_changed` hacia `waiting` (cualquier motivo), `done` o `failed`
-//!   (la primera falla de su clave de fatiga), `run.stalled`, `role.paused`, `role.resumed`,
+//!   (la primera falla de su clave de fatiga), `run.stalled`, `run.concerns` y
+//!   `run.agent_blocked` (estado declarado, E7-S7), `role.paused`, `role.resumed`,
 //!   `worker.missing`, `worker.back` y los prefijos de tiempo real del canal (incidentes,
 //!   aprobaciones, breakers).
 //! - Tiempo real también si la plataforma lo pide con `payload.notify = "realtime"`, solo en
@@ -21,6 +22,8 @@ pub const DEFAULT_REALTIME: &[&str] = &["incident.", "approval.", "breaker."];
 
 const REALTIME_KINDS: &[&str] = &[
     "run.stalled",
+    "run.concerns",
+    "run.agent_blocked",
     "role.paused",
     "role.resumed",
     "worker.missing",
@@ -108,6 +111,8 @@ mod tests {
             "incident.opened",
             "approval.requested",
             "run.stalled",
+            "run.concerns",
+            "run.agent_blocked",
             "role.paused",
             "role.resumed",
             "worker.missing",

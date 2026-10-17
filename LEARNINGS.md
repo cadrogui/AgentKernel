@@ -1384,3 +1384,31 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: una lectura por tenant en un test usa el tenant que devolvió el arreglo del escenario (o suma todos los tenants presentes en la tabla), nunca una llamada nueva a `tenant()`. Un 0 en una comparación cruzada se confirma con un caso que tenga que dar distinto de 0.
 - Trigger: `tenant()` dentro de una helper de aserción; una métrica que da 0 en todos los casos de un test cruzado.
 - Aplicaciones: 1 (E5-S4)
+
+### L-540 · El `COALESCE(..., false)` de L-290 sobre una columna opcional rechaza toda fila que nace sin ella · 2026-10-17 · estado: ACTIVA
+- Síntoma: en E7-S7, `runs.declared_reason` nació con `CHECK (COALESCE(char_length(declared_reason) <= 300 AND ..., false))`; todos los tests del worker fallaron con 23514 en el INSERT de `runs`, que crea la columna en NULL.
+- Causa raíz: apliqué L-290 (un CHECK que da NULL pasa) a ciegas. Para una columna que puede ser NULL a propósito, el NULL es un valor válido y el `COALESCE` lo vuelve `false`.
+- Regla: en una columna opcional, el CHECK es `col IS NULL OR COALESCE(<condición>, false)`. El `COALESCE` solo, para columnas `NOT NULL` o claves JSON obligatorias. Un test de guardas inserta también la fila con la columna vacía.
+- Trigger: `ADD COLUMN ... CHECK (COALESCE(` sobre una columna sin `NOT NULL`.
+- Aplicaciones: 1 (E7-S7)
+
+### L-541 · Un `Sender` clonado en un hilo que puede sobrevivir al dueño deja colgado a quien espera el cierre del canal · 2026-10-17 · estado: ACTIVA
+- Síntoma: en E7-S7 (revisión), el worker esperaba que el canal de checkpoints se cerrara para seguir, y el emisor vivía en el hilo lector de stdout del arnés, que puede no terminar nunca (un proceso fuera del grupo retiene el pipe; el arnés ya lo toleraba). El worker habría quedado colgado con el lease sostenido y las credenciales sin revocar.
+- Causa raíz: copié el patrón de `on_turn`, pero nadie espera el cierre de ese canal; el de checkpoints sí tiene un receptor que bloquea hasta el cierre.
+- Regla: si alguien espera el cierre de un canal, el emisor que va a un hilo de vida incierta se guarda en `Arc<Mutex<Option<Sender>>>` y el dueño hace `take()` al terminar; además, la espera del receptor lleva un tope (`tokio::time::timeout`).
+- Trigger: un `Sender` nuevo en `RunRequest` o en un hilo del arnés, con un receptor que hace `recv()` hasta `Err`.
+- Aplicaciones: 1 (E7-S7)
+
+### L-580 · La espera con tope de un canal quedó antes de matar el sandbox y revocar credenciales · 2026-10-17 · estado: ACTIVA
+- Síntoma: en QA de E7-S7, el worker esperaba hasta 10 s el cierre del canal de checkpoints antes de `ensure_sandbox_dead` y `revoke_credentials`. Tras un pánico del arnés el `take()` del emisor no corre, el hilo lector lo retiene mientras el proceso vive, y el agente seguía vivo y con credenciales válidas esos 10 s.
+- Causa raíz: el tope de L-541 se pensó para el camino feliz (el arnés suelta el emisor); no se miró qué retiene el emisor en el camino de pánico ni qué recursos siguen vivos durante la espera.
+- Regla: toda espera acotada que puede agotar su tope va después de matar el proceso del agente y revocar sus credenciales, y antes de soltar el lease (`heartbeat.abort()`), si lo que espera solo necesita la corrida abierta.
+- Trigger: un `timeout(...)` o `recv()` nuevo en `run_job` entre el fin del driver y el cierre de la corrida.
+- Aplicaciones: 1 (QA de E7-S7)
+
+### L-581 · `char::is_control` no cubre separadores de línea ni controles de dirección Unicode · 2026-10-17 · estado: ACTIVA
+- Síntoma: en QA de E7-S7, un `AK-CHECKPOINT` o motivo de `AK-STATUS` con U+2028 o U+202E pasaba el saneado del driver y el CHECK `[[:cntrl:]]` de la base y llegaba crudo a `events` (`/v1/events`, hooks salientes). Slack y L2 ya lo neutralizaban por su lado.
+- Causa raíz: `is_control` es solo la categoría `Cc`; U+2028/2029 (`Zl`/`Zp`) y los bidi (`Cf`) no son controles, pero abren líneas o invierten el texto en quien lo muestre crudo.
+- Regla: un texto de una línea escrito por el agente que se persiste pasa por `ak_drivers::declared::inert` (o el mismo conjunto que `ak_notify::sanitize`): `Cc` + U+2028/2029 + U+200E/F + U+202A..E + U+2066..9 a espacios.
+- Trigger: un `.map(|c| if c.is_control() ...)` nuevo sobre texto del agente.
+- Aplicaciones: 1 (QA de E7-S7)
