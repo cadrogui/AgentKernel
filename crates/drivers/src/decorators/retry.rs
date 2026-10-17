@@ -67,6 +67,7 @@ impl<P: ExecutionPort> ExecutionPort for RetryDecorator<P> {
         );
         let used = weighted(&self.ctx, &result.usage, &self.prices);
         let mut handoff = Handoff::interrupted(
+            result.handoff.take(),
             request.run_id,
             format!("el proveedor respondió {} a mitad de corrida", plan.reason),
             format!(

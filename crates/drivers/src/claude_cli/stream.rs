@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::env::SandboxEnv;
+use crate::handoff::{HANDOFF_MAX_ITEM_CHARS, HANDOFF_MAX_ITEMS, TranscriptNotes, clip};
 use crate::port::{FailureKind, RunOutcome};
 use crate::usage::{READ_GUARD_MARKER, RtkGain, RunUsage, TokenCounts, TurnUsage};
 
@@ -19,6 +20,13 @@ pub(crate) const RTK_GAIN_TYPE: &str = "ak_rtk_gain";
 /// Modelo de los mensajes que la CLI fabrica para mostrar un error de API (sin llamada real).
 const SYNTHETIC_MODEL: &str = "<synthetic>";
 const EXCERPT_LEN: usize = 120;
+/// Herramientas de la CLI que escriben archivos, y el campo con la ruta (handoff, E4-S4).
+const FILE_TOOLS: [(&str, &str); 4] = [
+    ("Edit", "file_path"),
+    ("Write", "file_path"),
+    ("MultiEdit", "file_path"),
+    ("NotebookEdit", "notebook_path"),
+];
 
 #[derive(Deserialize, Default)]
 struct ApiUsage {
@@ -165,6 +173,10 @@ pub(crate) struct StreamParser {
     read_tool_uses: HashSet<String>,
     read_guard_blocks: u64,
     quota: Vec<QuotaSample>,
+    /// Para el handoff (E4-S4): archivos escritos (sin repetir) y la última lista de tareas.
+    files_touched: Vec<String>,
+    files_seen: HashSet<String>,
+    todos: Option<(Vec<String>, Vec<String>)>,
     /// Turno del loop principal que todavía puede recibir eventos (índice en `turns`).
     open_turn: Option<usize>,
     /// Entorno con el que se redacta la línea corrupta antes de recortarla: recortar
@@ -178,6 +190,9 @@ pub(crate) struct Parsed {
     pub num_turns: Option<u32>,
     pub usage: RunUsage,
     pub needs_human: Option<String>,
+    pub notes: TranscriptNotes,
+    /// Texto final completo (redactado, hasta `MAX_FINAL_TEXT_BYTES`) para la salida
+    /// estructurada del planner (E8-S4); el handoff usa el resumen de `notes`.
     pub final_text: Option<String>,
 }
 
@@ -189,7 +204,7 @@ pub(crate) const NEEDS_HUMAN_MAX: usize = 500;
 /// Texto final redactado y acotado a [`crate::MAX_FINAL_TEXT_BYTES`] (redactar antes de recortar,
 /// como la pregunta). Un texto más largo se corta en un límite de carácter: quien lo valida ve
 /// que llegó al tope y lo rechaza.
-pub(crate) fn final_text(text: &str, redactor: &SandboxEnv) -> String {
+pub(crate) fn bounded_final_text(text: &str, redactor: &SandboxEnv) -> String {
     let redacted = redactor.redact(text);
     let mut end = redacted.len().min(crate::MAX_FINAL_TEXT_BYTES);
     while !redacted.is_char_boundary(end) {
@@ -360,6 +375,7 @@ impl StreamParser {
                 self.read_tool_uses.insert(id.to_owned());
             }
         }
+        self.note_tool_uses(&ev.message.content, ev.parent_tool_use_id.is_none());
         if let Some(code) = ev.error {
             self.api_error = Some(ApiErrorSignal {
                 code,
@@ -392,6 +408,51 @@ impl StreamParser {
             }
         }
         true
+    }
+
+    /// Datos del handoff de los `tool_use`: rutas escritas (también de subagentes) y la
+    /// última lista de `TodoWrite` del loop principal. Todo se redacta antes de recortarlo.
+    fn note_tool_uses(&mut self, content: &[Value], main_loop: bool) {
+        for block in content {
+            if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+                continue;
+            }
+            let name = block
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let input = block.get("input");
+            if let Some((_, field)) = FILE_TOOLS.iter().find(|(tool, _)| *tool == name)
+                && let Some(path) = input.and_then(|i| i.get(*field)).and_then(Value::as_str)
+                && self.files_touched.len() < HANDOFF_MAX_ITEMS
+            {
+                let path = clip(&self.redactor.redact(path), HANDOFF_MAX_ITEM_CHARS);
+                if !path.is_empty() && self.files_seen.insert(path.clone()) {
+                    self.files_touched.push(path);
+                }
+            }
+            if main_loop
+                && name == "TodoWrite"
+                && let Some(todos) = input.and_then(|i| i.get("todos")).and_then(Value::as_array)
+            {
+                let mut done = Vec::new();
+                let mut pending = Vec::new();
+                for todo in todos.iter().take(HANDOFF_MAX_ITEMS) {
+                    let Some(content) = todo.get("content").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let text = clip(&self.redactor.redact(content), HANDOFF_MAX_ITEM_CHARS);
+                    if text.is_empty() {
+                        continue;
+                    }
+                    match todo.get("status").and_then(Value::as_str) {
+                        Some("completed") => done.push(text),
+                        _ => pending.push(text),
+                    }
+                }
+                self.todos = Some((done, pending));
+            }
+        }
     }
 
     fn on_rate_limit(&mut self, value: Value) -> bool {
@@ -472,15 +533,37 @@ impl StreamParser {
             .filter(|r| !r.is_error)
             .and_then(|r| r.result.as_deref())
             .and_then(|text| needs_human_question(text, &self.redactor));
+        // El resumen del agente se redacta completo antes de recortarlo (lo recorta el handoff).
+        // Sin las líneas `AK-NEEDS-HUMAN`: la pregunta solo vuelve a L2 en el wake que la
+        // contesta (L-370), nunca por el handoff.
         let final_text = self
             .result
             .as_ref()
             .filter(|r| !r.is_error)
             .and_then(|r| r.result.as_deref())
-            .map(|text| final_text(text, &self.redactor));
+            .map(|text| {
+                let kept: Vec<&str> = text
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with(NEEDS_HUMAN_MARKER))
+                    .collect();
+                self.redactor.redact(&kept.join("\n"))
+            });
+        let full_text = self
+            .result
+            .as_ref()
+            .filter(|r| !r.is_error)
+            .and_then(|r| r.result.as_deref())
+            .map(|text| bounded_final_text(text, &self.redactor));
+        let (todos_done, todos_pending) = self.todos.unwrap_or_default();
         Parsed {
+            notes: TranscriptNotes {
+                final_text,
+                files_touched: self.files_touched,
+                todos_done,
+                todos_pending,
+            },
             needs_human,
-            final_text,
+            final_text: full_text,
             outcome,
             session_id: self.session_id,
             num_turns: self.result.as_ref().and_then(|r| r.num_turns),
@@ -624,6 +707,123 @@ mod tests {
     }
 
     #[test]
+    fn handoff_notes_come_from_tool_uses_and_the_final_text() {
+        let secret = "s3cr3t-valor-largo";
+        let mut env = SandboxEnv::new();
+        env.set("GH_TOKEN", secret);
+        let assistant = |id: &str, parent: Option<&str>, content: serde_json::Value| {
+            serde_json::json!({
+                "type": "assistant", "parent_tool_use_id": parent,
+                "message": {"id": id, "model": "m", "content": content,
+                            "usage": {"input_tokens": 1, "output_tokens": 1}},
+            })
+            .to_string()
+        };
+        let tool = |name: &str, input: serde_json::Value| serde_json::json!([{"type": "tool_use", "id": "t", "name": name, "input": input}]);
+        let lines = [
+            assistant(
+                "m1",
+                None,
+                tool("Edit", serde_json::json!({"file_path": "/w/a.rs"})),
+            ),
+            assistant(
+                "m2",
+                None,
+                tool(
+                    "Write",
+                    serde_json::json!({"file_path": format!("/w/{secret}.txt")}),
+                ),
+            ),
+            assistant(
+                "m3",
+                Some("t0"),
+                tool(
+                    "NotebookEdit",
+                    serde_json::json!({"notebook_path": "/w/n.ipynb"}),
+                ),
+            ),
+            assistant(
+                "m4",
+                None,
+                tool("Edit", serde_json::json!({"file_path": "/w/a.rs"})),
+            ),
+            assistant(
+                "m5",
+                None,
+                tool("Read", serde_json::json!({"file_path": "/w/leido.rs"})),
+            ),
+            assistant(
+                "m6",
+                None,
+                tool(
+                    "TodoWrite",
+                    serde_json::json!({"todos": [
+                {"content": "viejo", "status": "pending"}]}),
+                ),
+            ),
+            assistant(
+                "m7",
+                Some("t0"),
+                tool(
+                    "TodoWrite",
+                    serde_json::json!({"todos": [
+                {"content": "del subagente", "status": "pending"}]}),
+                ),
+            ),
+            assistant(
+                "m8",
+                None,
+                tool(
+                    "TodoWrite",
+                    serde_json::json!({"todos": [
+                {"content": "leer", "status": "completed"},
+                {"content": format!("subir {secret}"), "status": "in_progress"},
+                {"content": "probar", "status": "pending"}]}),
+                ),
+            ),
+            serde_json::json!({"type": "result", "subtype": "success", "is_error": false,
+                               "result": format!("Listo con {secret}\n  AK-NEEDS-HUMAN: ¿borro?")})
+            .to_string(),
+        ];
+        let mut p = StreamParser::new(env);
+        for (i, l) in lines.iter().enumerate() {
+            p.feed(i + 1, l);
+        }
+        let notes = p.finish(Some(0), String::new()).notes;
+        assert_eq!(notes.files_touched, ["/w/a.rs", "/w/***.txt", "/w/n.ipynb"]);
+        assert_eq!(notes.todos_done, ["leer"]);
+        assert_eq!(notes.todos_pending, ["subir ***", "probar"]);
+        assert_eq!(notes.final_text.as_deref(), Some("Listo con ***"));
+    }
+
+    #[test]
+    fn handoff_notes_are_bounded_and_skip_an_error_result() {
+        let lines: Vec<String> = (0..(HANDOFF_MAX_ITEMS + 20))
+            .map(|i| {
+                serde_json::json!({"type": "assistant", "message": {"id": format!("m{i}"),
+                    "model": "m", "content": [{"type": "tool_use", "id": "t", "name": "Write",
+                    "input": {"file_path": format!("/w/{i}{}", "x".repeat(1_000))}}]}})
+                .to_string()
+            })
+            .chain([
+                serde_json::json!({"type": "result", "subtype": "error_during_execution",
+                "is_error": true, "result": "falló"})
+                .to_string(),
+            ])
+            .collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let notes = parse(&refs).notes;
+        assert_eq!(notes.files_touched.len(), HANDOFF_MAX_ITEMS);
+        assert!(
+            notes
+                .files_touched
+                .iter()
+                .all(|f| f.chars().count() <= HANDOFF_MAX_ITEM_CHARS)
+        );
+        assert_eq!(notes.final_text, None);
+    }
+
+    #[test]
     fn needs_human_is_the_last_marker_line_of_a_successful_result() {
         let ok = |text: &str| {
             let line = serde_json::json!({
@@ -679,7 +879,7 @@ mod tests {
         assert_eq!(kept.len(), crate::MAX_FINAL_TEXT_BYTES - 1);
         let secret = "s3cr3t-token-del-plan";
         let env = SandboxEnv::new().with("AK_TOKEN", secret);
-        assert!(!final_text(&format!("plan con {secret}"), &env).contains(secret));
+        assert!(!bounded_final_text(&format!("plan con {secret}"), &env).contains(secret));
     }
 
     #[test]
