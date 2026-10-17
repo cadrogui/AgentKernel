@@ -1244,3 +1244,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: todo texto derivado de la corrida que el worker persiste (events, verifications, spool, L2) se redacta con el `redactor` de `run_job`; los helpers que lo arman (`record_pep_decisions`, `verifier_exec`, `pin_bases`) lo reciben por parámetro. Un test con la credencial tipeada/dejada por el "agente" por cada sumidero.
 - Trigger: un componente nuevo que lee algo producido por el agente (log, archivo, comando) y lo guarda, o un `SandboxExec`/redactor armado desde `config.agent_env`.
 - Aplicaciones: 1 (QA de E3-S2)
+
+### L-540 · El `COALESCE(..., false)` de L-290 sobre una columna opcional rechaza toda fila que nace sin ella · 2026-10-17 · estado: ACTIVA
+- Síntoma: en E7-S7, `runs.declared_reason` nació con `CHECK (COALESCE(char_length(declared_reason) <= 300 AND ..., false))`; todos los tests del worker fallaron con 23514 en el INSERT de `runs`, que crea la columna en NULL.
+- Causa raíz: apliqué L-290 (un CHECK que da NULL pasa) a ciegas. Para una columna que puede ser NULL a propósito, el NULL es un valor válido y el `COALESCE` lo vuelve `false`.
+- Regla: en una columna opcional, el CHECK es `col IS NULL OR COALESCE(<condición>, false)`. El `COALESCE` solo, para columnas `NOT NULL` o claves JSON obligatorias. Un test de guardas inserta también la fila con la columna vacía.
+- Trigger: `ADD COLUMN ... CHECK (COALESCE(` sobre una columna sin `NOT NULL`.
+- Aplicaciones: 1 (E7-S7)

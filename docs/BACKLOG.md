@@ -667,6 +667,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dada `AK-STATUS: done` y un verificador que rechaza, cuando termina, entonces se registra `status_mismatch` en la métrica del rol.
   - Dada una corrida sin línea `AK-STATUS`, cuando termina, entonces pasa al verificador y sube `missing_status_total{role}`.
 - Fuera de alcance: checkpoints escritos por humanos (son comentarios, E7-S4).
+- Estado (2026-10-17): implementada en la rama `e7s7` (ADR-0053, migración `20261017210000_run_checkpoints`). Los checkpoints se guardan en vivo; `blocked` reutiliza el camino de una verificación fallida con un veredicto `agent_blocked` (sin correr verificadores) y avisa con `run.agent_blocked`. Mientras E4-S4 no esté en `main`, el último checkpoint entra a L2 como sección propia (`dato:checkpoint`); al llegar el handoff de toda corrida pasa a ser parte de él.
 
 ### E8 · Verificadores y objetivos
 
