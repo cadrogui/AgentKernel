@@ -1035,7 +1035,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: apliqué "mismo patrón con el puerto propio" a la URL del operador sin verificar que `db-up` cree ese usuario (solo crea `agentkernel_app` y `agentkernel_admin`); con la variable definida, `ak-server` intenta usarla.
 - Regla: en el entorno de validación exportar solo las URLs cuyos usuarios crea `db-up`; la del operador, solo si se creó el usuario LOGIN a propósito.
 - Trigger: armar `env.sh` para un Postgres paralelo.
-- Aplicaciones: 1
+- Aplicaciones: 2 (E3-S4: copié el script de entorno de un intento anterior con `AK_OPERATOR_DATABASE_URL` de un usuario que no existe y `just demo` falló igual)
 
 ### L-380 · `docker network inspect` solo lista los contenedores que corren · 2026-10-16 · estado: ACTIVA
 - Síntoma: en QA de E3-S6, un contenedor creado (o detenido) conectado a la red del sandbox no aparecía en `DockerLauncher::check_network_members` y el worker arrancaba; con `--restart` ese contenedor entra a la red después de la verificación.
