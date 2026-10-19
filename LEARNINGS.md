@@ -1532,7 +1532,6 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: `sed` o una edición de texto sobre un `///` en `crates/api`.
 - Aplicaciones: 1 (QA de E5-S4)
 
-<<<<<<< HEAD
 ### L-640 · Un tope "por hold" contado por fila de `role_holds` se reabre con cada rechazo · 2026-10-19 · estado: ACTIVA
 - Síntoma: al diseñar `max_runs_per_hold` (E4-S7), contar las corridas por `hold_id` dejaba volver a gastar el cupo: `hold_after_usage_limit` inserta un hold nuevo en cada rechazo repetido de la misma caída.
 - Causa raíz: los holds son append-only y "vale la última fila"; una pausa larga son varias filas contiguas, no una.
@@ -1574,7 +1573,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: un tope "por caída" se prueba con el ciclo completo de la sonda (hold vencido de verdad, también con el jitter), no solo con holds que se pisan.
 - Trigger: un tope o una cuenta que se ata a una ventana de holds, pausas o backoff.
 - Aplicaciones: 1 (QA E4-S7)
-=======
+
 ### L-650 · Un kind que emite una función SQL se escapa del test de cobertura del router · 2026-10-19 · estado: ACTIVA
 - Síntoma (E7-S4): cada alta de hilo dejaba un `rules.unmatched`. `channel.thread_bound` (E7-S1) lo emite `bind_channel_thread` en SQL y no tenía regla ni `ignore` en ninguna de las dos tablas. Se vio recién en un test que contaba los `rules.unmatched` después de pasar el router.
 - Causa raíz: el test de cobertura solo prueba los kinds de `known_events.json`, que se cargan a mano. Un `append_event` dentro de una función SECURITY DEFINER no está en el Rust, y nadie lo busca al agregar una regla.
@@ -1609,4 +1608,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: toda regla cuyo destino sale de un campo del payload (`issue = "{payload...}"`) restringe la procedencia (filtro de `source`, o un kind reservado que ingress rechace) y lleva un test con un evento de otra fuente que no matchea.
 - Trigger: escribir o revisar una regla `update_issue` con `issue = ...` en `routing.toml`.
 - Aplicaciones: 1 (QA E7-S4)
->>>>>>> main
+
+### L-672 · Commiteé un merge con marcadores porque el arreglo falló y la cadena siguió · 2026-10-19 · estado: ACTIVA
+- Síntoma: QA de E4-S7. El script que resolvía el conflicto de `LEARNINGS.md` abortó por una aserción, pero el `git add` y el `git commit` iban separados con `;` y el merge quedó commiteado con los marcadores; se corrigió en un commit aparte (sin amend).
+- Causa raíz: encadené la resolución y el commit con `;` en vez de `&&`, y no volví a buscar marcadores antes de commitear.
+- Regla: tras resolver un conflicto, primero `grep -n '^<<<<<<<\|^>>>>>>>'` sobre los archivos en conflicto y solo después, en otra llamada, `git add` + `git commit`. Nunca `;` entre un arreglo y el commit.
+- Trigger: un `git merge` con conflictos que resuelvo con un script.
+- Aplicaciones: 1 (QA E4-S7)
