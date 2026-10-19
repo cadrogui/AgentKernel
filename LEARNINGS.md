@@ -1658,3 +1658,24 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: cualquier glob en un argumento de `grep`, `find -name` o `rg -g`.
 - Aplicaciones: 1 (E8-S2)
 
+
+### L-700 · Lo que se fija "antes de la corrida" sobre un sistema externo no se hereda al reanudar · 2026-10-19 · estado: ACTIVA
+- Síntoma (QA de E8-S2): una corrida que reanudaba usaba la revisión del canary fijada por la dueña del directorio; tras un primer `rollout undo` (que en Kubernetes renumera la revisión destino), el segundo rollback iba a una revisión que ya no existe y dejaba puesto el deploy roto.
+- Causa raíz: el reuso de `base_pins` en la reanudación (E4-S4) es correcto para el `diff` (el repo es el del directorio), y el canary se sumó a la misma rama sin preguntar si su base vive en el directorio o fuera de él.
+- Regla: una base que describe un sistema externo (clúster, forja, nube) se fija en cada corrida; solo lo que vive en el workspace se hereda de la dueña. El test cubre la reanudación (`a_resumed_run_pins_the_canary_again`).
+- Trigger: un verificador nuevo con `pin_base`, o cualquier dato que se reusa de `workspace_run_id`.
+- Aplicaciones: 1 (QA E8-S2)
+
+### L-701 · Un CLI que corre con credenciales de la plataforma no lee el HOME del agente · 2026-10-19 · estado: ACTIVA
+- Síntoma (QA de E8-S2): en modo host el `kubectl` del canary corría con `HOME=<run>/.home`; un `~/.kube/kuberc` del agente (kubectl ≥ 1.34 lo lee por defecto) podía agregar `--dry-run` a `rollout undo` y el rollback "salía bien" sin revertir.
+- Causa raíz: fijar `KUBECONFIG` parecía suficiente; los CLIs leen más cosas del HOME (preferencias, alias, cachés).
+- Regla: todo CLI que la plataforma corre con una credencial suya lleva `HOME` y las variables de preferencias/caché (`KUBERC=off`, `KUBECACHEDIR`) apuntando a un directorio temporal propio; el falso del test lo exige.
+- Trigger: el verificador o el worker invocan `kubectl`, `gh`, `aws`, `terraform` o similares dentro del sandbox.
+- Aplicaciones: 1 (QA E8-S2)
+
+### L-702 · Los mensajes de error de serde citan valores de la entrada · 2026-10-19 · estado: ACTIVA
+- Síntoma (QA de E8-S2): `deployment ilegible: invalid type: string "<token>"` salía del verificador sin redactar hacia el evento `deploy.*` (la suite solo redacta la evidencia).
+- Causa raíz: se redactaba `stderr`, pero el error de parseo nace del `stdout` crudo.
+- Regla: un error de parseo de una salida externa se redacta antes de salir del componente, igual que la salida misma.
+- Trigger: `serde_json::from_*` sobre salida de un proceso del sandbox cuyo error se guarda o se emite.
+- Aplicaciones: 1 (QA E8-S2)
