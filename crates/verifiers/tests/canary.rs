@@ -529,3 +529,32 @@ async fn a_token_printed_by_kubectl_is_redacted_from_the_evidence() {
     assert!(detail.contains("token rechazado: ***"), "{detail}");
     assert!(!check.evidence.to_string().contains(TOKEN));
 }
+
+/// QA de E8-S2: el error de serde cita valores de la salida de `kubectl`, que no pasó por el
+/// redactor; la causa va al evento `deploy.*` (que la suite no redacta), así que se redacta
+/// antes de salir del verificador.
+#[tokio::test]
+async fn an_unreadable_deployment_never_carries_the_token_into_the_deploy_report() {
+    let cluster = Cluster::new(3);
+    let ports = Ports::new(vec![Ok(0.0)]);
+    let suite = Suite::from_specs(&spec(1, 1), &ports.deps());
+    let pins = suite
+        .pin_bases(&cluster.sandbox(), &cluster.root.join("work"))
+        .await;
+    cluster.set("revision", "4");
+    cluster.set("json_token", "1");
+    let exec = cluster.sandbox();
+    let head: Option<String> = None;
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &head,
+        base_pins: &pins,
+    };
+    let verdict = suite.run(&RunOutcome::Completed, &ctx).await;
+    assert!(!verdict.passed, "{verdict:?}");
+    let reports = ports.reports();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let report = serde_json::to_string(&reports[0]).unwrap();
+    assert!(report.contains("deployment ilegible"), "{report}");
+    assert!(!report.contains(TOKEN), "{report}");
+}

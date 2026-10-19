@@ -8,6 +8,7 @@
 #   undo_fail    si existe, `rollout undo` falla
 #   get_fail     si existe, `get` falla
 #   leak_token   si existe, `get` falla imprimiendo el token en stderr (prueba la redacción)
+#   json_token   si existe, `get` imprime un JSON con el token donde va un número
 #   bump_after_first_get  si existe, el primer `get` sube la revisión al terminar (el deploy
 #                que haría el agente después de que se fijó la base)
 # Cada llamada queda en calls.log (sin el token).
@@ -45,6 +46,11 @@ case "$1 $2" in
         if [ -f "$st/leak_token" ]; then
             echo "error: token rechazado: $want" >&2
             exit 1
+        fi
+        if [ -f "$st/json_token" ]; then
+            # Salida válida para kubectl e ilegible para el canary, con el token como valor.
+            printf '{"metadata":{"generation":"%s","annotations":{"deployment.kubernetes.io/revision":"%s"}}}\n' "$want" "$rev"
+            exit 0
         fi
         if [ -f "$st/get_fail" ]; then
             echo "error: connection refused" >&2

@@ -461,8 +461,10 @@ impl CanaryCheck {
             .kubectl(exec, &args, self.timeout, MAX_STATE_BYTES)
             .await;
         match out.status {
+            // El error de serde puede citar un valor de la salida, que no pasó por el
+            // redactor: va al evento `deploy.*` (QA de E8-S2).
             ExecStatus::Exited(Some(0)) if !out.stdout_truncated => {
-                DeploymentState::parse(&out.stdout)
+                DeploymentState::parse(&out.stdout).map_err(|e| exec.redact(&e))
             }
             ExecStatus::Exited(Some(0)) => Err("deployment demasiado grande".to_owned()),
             ExecStatus::Exited(code) => Err(format!(
