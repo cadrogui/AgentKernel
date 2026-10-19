@@ -724,6 +724,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un deploy sano, cuando termina la ventana, entonces el verificador devuelve `pass` y se registra `deploy.healthy`.
   - Dado un rollback, cuando ocurre, entonces no hay ninguna aprobación humana involucrada.
 - Fuera de alcance: blue/green, deploys fuera de Kubernetes.
+- Estado (2026-10-19): implementada en la rama `e8s2` (ADR-0058, migración `20261019130000_canary_credentials`). Verificador `kind = "canary"`: revisión fijada antes de la corrida, `rollout status`, ventana con probes y SLO (cliente de Prometheus de ADR-0026), `rollout undo --to-revision` sin humanos, credencial del broker atada al lease de verificación y eventos `deploy.healthy`/`deploy.rolled_back`/`deploy.rollback_failed` (el modelo del mundo los proyectará en E12-S5).
 
 ### E8-S3 · Objetivos y key results
 - Fase 1 / Sprint 4 · 5 puntos · Depende de: E0-S3, E9-S1

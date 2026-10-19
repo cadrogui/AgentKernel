@@ -1,0 +1,89 @@
+#!/bin/sh
+# kubectl FALSO de los tests del canary (E8-S2, ADR-0058). Nunca habla con un clúster: el
+# estado del deployment vive en archivos de <dir>/state, al lado de <dir>/bin/kubectl.
+#   token        token esperado en el kubeconfig (si no está, "Unauthorized")
+#   revision     revisión actual del deployment
+#   unavailable  réplicas no disponibles (por defecto 0)
+#   status_exit  exit de `rollout status` (por defecto 0)
+#   undo_fail    si existe, `rollout undo` falla
+#   get_fail     si existe, `get` falla
+#   leak_token   si existe, `get` falla imprimiendo el token en stderr (prueba la redacción)
+#   json_token   si existe, `get` imprime un JSON con el token donde va un número
+#   bump_after_first_get  si existe, el primer `get` sube la revisión al terminar (el deploy
+#                que haría el agente después de que se fijó la base)
+# Cada llamada queda en calls.log (sin el token).
+set -u
+here=$(cd "$(dirname "$0")/.." && pwd)
+st="$here/state"
+# En la imagen de test (QA de E8-S2) cada `kubectl` corre en un contenedor nuevo: el estado vive
+# en el directorio montado que nombra state-dir y nace de seed/ la primera vez.
+if [ -f "$here/state-dir" ]; then
+    st=$(cat "$here/state-dir")
+    if [ ! -d "$st" ]; then
+        mkdir -p "$st" && cp "$here/seed/"* "$st/" || exit 92
+    fi
+fi
+# El token llega solo por el kubeconfig: la variable ya no tiene que estar.
+if [ -n "${AK_CANARY_TOKEN:-}" ]; then
+    echo "AK_CANARY_TOKEN visible para kubectl" >&2
+    exit 90
+fi
+# Ni el kuberc ni el caché del HOME del agente (QA de E8-S2).
+if [ "${KUBERC:-}" != off ] || [ "${HOME:-}/config" != "${KUBECONFIG:-}" ]; then
+    echo "kubectl leería el HOME del agente" >&2
+    exit 91
+fi
+want=$(cat "$st/token")
+if ! grep -q "token: \"$want\"" "${KUBECONFIG:-/nonexistent}" 2>/dev/null; then
+    echo "error: You must be logged in to the server (Unauthorized)" >&2
+    exit 1
+fi
+shift
+echo "$*" >> "$st/calls.log"
+rev=$(cat "$st/revision")
+case "$1 $2" in
+    "get deployment/"*)
+        if [ -f "$st/leak_token" ]; then
+            echo "error: token rechazado: $want" >&2
+            exit 1
+        fi
+        if [ -f "$st/json_token" ]; then
+            # Salida válida para kubectl e ilegible para el canary, con el token como valor.
+            printf '{"metadata":{"generation":"%s","annotations":{"deployment.kubernetes.io/revision":"%s"}}}\n' "$want" "$rev"
+            exit 0
+        fi
+        if [ -f "$st/get_fail" ]; then
+            echo "error: connection refused" >&2
+            exit 1
+        fi
+        un=$(cat "$st/unavailable" 2>/dev/null || echo 0)
+        av=$((3 - un))
+        printf '{"metadata":{"name":"api","generation":%s,"annotations":{"deployment.kubernetes.io/revision":"%s"}},"spec":{"replicas":3},"status":{"observedGeneration":%s,"replicas":3,"updatedReplicas":3,"availableReplicas":%s,"unavailableReplicas":%s}}\n' \
+            "$rev" "$rev" "$rev" "$av" "$un"
+        if [ -f "$st/bump_after_first_get" ]; then
+            rm -f "$st/bump_after_first_get"
+            echo $((rev + 1)) > "$st/revision"
+        fi
+        ;;
+    "rollout status")
+        code=$(cat "$st/status_exit" 2>/dev/null || echo 0)
+        if [ "$code" != 0 ]; then
+            echo "error: deployment \"api\" exceeded its progress deadline" >&2
+        fi
+        rm -f "$st/status_exit"
+        exit "$code"
+        ;;
+    "rollout undo")
+        if [ -f "$st/undo_fail" ]; then
+            echo "error: undo rechazado" >&2
+            exit 1
+        fi
+        echo $((rev + 1)) > "$st/revision"
+        rm -f "$st/unavailable"
+        echo "deployment.apps/api rolled back"
+        ;;
+    *)
+        echo "kubectl falso: comando no soportado: $*" >&2
+        exit 2
+        ;;
+esac

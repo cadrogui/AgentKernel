@@ -214,6 +214,40 @@ pub async fn issue_merge(
     })
 }
 
+/// Credencial de un verificador (E8-S2, ADR-0058: el canary). La corrida ya terminó y su
+/// verificación está en curso: la base la ata al lease de verificación vivo
+/// (`issue_verification_credential`), nunca R3, vida ≤ 60 minutos y se revoca sola al cerrarse
+/// la verificación (`verification_done`). Solo identificadores.
+pub async fn issue_verification(
+    conn: &mut PgConnection,
+    run_id: RunId,
+    name: &str,
+    policy_digest: &str,
+    policies: &[String],
+) -> Result<IssuedRecord, StoreError> {
+    let row = sqlx::query(
+        "SELECT out_id, out_issued_at, out_expires_at, out_kind, out_provider, out_scope,
+                out_risk, out_env_var
+         FROM issue_verification_credential($1, $2, $3, $4)",
+    )
+    .bind(run_id.as_uuid())
+    .bind(name)
+    .bind(policy_digest)
+    .bind(policies)
+    .fetch_one(conn)
+    .await?;
+    Ok(IssuedRecord {
+        id: row.try_get("out_id")?,
+        issued_at: row.try_get("out_issued_at")?,
+        expires_at: row.try_get("out_expires_at")?,
+        kind: row.try_get("out_kind")?,
+        provider: row.try_get("out_provider")?,
+        scope: row.try_get("out_scope")?,
+        risk: row.try_get("out_risk")?,
+        env_var: row.try_get("out_env_var")?,
+    })
+}
+
 /// Registra `broker.denied`. `reason` es un código (`[a-z0-9_]`); `details`, un objeto sin
 /// secretos.
 pub async fn deny(
@@ -243,6 +277,8 @@ pub enum RevokeReason {
     Manual,
     /// La credencial de un merge ya se usó (E8-S5).
     MergeDone,
+    /// La credencial de un verificador ya se usó o su verificación terminó (E8-S2).
+    VerificationDone,
 }
 
 impl RevokeReason {
@@ -253,6 +289,7 @@ impl RevokeReason {
             Self::CatalogChanged => "catalog_changed",
             Self::Manual => "manual",
             Self::MergeDone => "merge_done",
+            Self::VerificationDone => "verification_done",
         }
     }
 }

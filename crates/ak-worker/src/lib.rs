@@ -8,6 +8,7 @@
 
 pub mod activity;
 pub mod budget;
+mod canary;
 pub mod config;
 mod merge;
 pub mod spool;
@@ -488,11 +489,31 @@ impl Worker {
                 message: "no hay ningún rol (*.toml)".to_owned(),
             });
         }
-        let merge_credentials: Vec<&str> = merge_specs
+        // Credenciales que pide la plataforma después de la corrida (merge, E8-S5) o para un
+        // verificador (canary, E8-S2): el agente nunca las recibe.
+        let canary_credentials: Vec<&str> = verifier_specs
+            .values()
+            .flatten()
+            .filter_map(|s: &VerifierSpec| match s {
+                VerifierSpec::Canary { credential, .. } => Some(credential.as_str()),
+                VerifierSpec::Command { .. }
+                | VerifierSpec::Diff { .. }
+                | VerifierSpec::GithubChecks { .. } => None,
+            })
+            .collect();
+        if !canary_credentials.is_empty() && config.prometheus_url.is_none() {
+            return Err(WorkerError::Roles {
+                path: config.roles_dir.display().to_string(),
+                message: "un verificador canary necesita AK_PROMETHEUS_URL (los SLO de la ventana)"
+                    .to_owned(),
+            });
+        }
+        let platform_credentials: Vec<&str> = merge_specs
             .values()
             .map(|s: &ak_verifiers::merge::MergeSpec| s.credential.as_str())
+            .chain(canary_credentials.iter().copied())
             .collect();
-        let broker = build_broker(&config, &pool, &roles, &merge_credentials).await?;
+        let broker = build_broker(&config, &pool, &roles, &platform_credentials).await?;
         let merger = match (&broker, merge_specs.is_empty()) {
             (_, true) => None,
             (None, false) => unreachable!("con [merge] el broker siempre se arma"),
@@ -555,6 +576,17 @@ impl Worker {
                     .map_err(WorkerError::Github)?,
             ),
             ci_poll_interval: config.ci_poll_interval,
+            slo: match &config.prometheus_url {
+                Some(url) => Some(Arc::new(canary::PrometheusSlo(
+                    ak_scheduler::objectives::Prometheus::new(url)?,
+                )) as Arc<dyn ak_verifiers::SloSource>),
+                None => None,
+            },
+            credentials: broker.as_ref().map(|b| {
+                Arc::new(canary::BrokerCredentials(Arc::clone(b)))
+                    as Arc<dyn ak_verifiers::VerifierCredentials>
+            }),
+            deploys: Some(Arc::new(canary::EventRecorder(scheduler.clone()))),
         };
         let tool_ctx = tools::ToolContext {
             pool: pool.clone(),
@@ -2217,6 +2249,10 @@ impl Worker {
     /// Una corrida que reanuda (E4-S4) usa las bases que fijó la dueña del directorio: el repo ya
     /// lo tocó el agente y resolverlas de nuevo escondería esos cambios. Sin ellas, el `diff`
     /// falla cerrado (`base_unpinned`).
+    ///
+    /// El canary, en cambio, se fija en cada corrida (QA de E8-S2): la revisión de la dueña ya
+    /// no es la de antes de esta corrida, y tras un `rollout undo` Kubernetes la renumera, así
+    /// que revertir a ella fallaría.
     async fn pin_bases(
         &self,
         lease: &Lease,
@@ -2229,7 +2265,10 @@ impl Worker {
             .get(&lease.role)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        if !specs.iter().any(|s| matches!(s, VerifierSpec::Diff { .. })) {
+        if !specs
+            .iter()
+            .any(|s| matches!(s, VerifierSpec::Diff { .. } | VerifierSpec::Canary { .. }))
+        {
             return BasePins::new();
         }
         if let Some(owner) = workspace_run {
@@ -2237,7 +2276,21 @@ impl Worker {
                 Ok(mut conn) => runs::base_pins(&mut conn, owner).await.ok().flatten(),
                 Err(_) => None,
             };
-            return stored.as_ref().map(pins_from_json).unwrap_or_default();
+            let mut pins: BasePins = stored.as_ref().map(pins_from_json).unwrap_or_default();
+            let canaries: Vec<VerifierSpec> = specs
+                .iter()
+                .filter(|s| matches!(s, VerifierSpec::Canary { .. }))
+                .cloned()
+                .collect();
+            if canaries.is_empty() {
+                return pins;
+            }
+            let exec = self.verifier_exec(lease, paths, redactor);
+            let fresh = Suite::from_specs(&canaries, &self.suite_deps)
+                .pin_bases(&exec, &paths.workdir)
+                .await;
+            pins.extend(fresh);
+            return pins;
         }
         let exec = self.verifier_exec(lease, paths, redactor);
         let pins = Suite::from_specs(specs, &self.suite_deps)
@@ -3243,7 +3296,7 @@ async fn build_broker(
     config: &WorkerConfig,
     pool: &PgPool,
     roles: &BTreeMap<String, Arc<Role>>,
-    merge_credentials: &[&str],
+    platform_credentials: &[&str],
 ) -> Result<Option<Arc<ak_broker::Broker>>, WorkerError> {
     let mut names: Vec<&str> = roles
         .values()
@@ -3253,7 +3306,7 @@ async fn build_broker(
                     .and_then(|p| p.spec().api_key_credential.as_deref()),
             )
         })
-        .chain(merge_credentials.iter().copied())
+        .chain(platform_credentials.iter().copied())
         .collect();
     names.sort_unstable();
     names.dedup();
