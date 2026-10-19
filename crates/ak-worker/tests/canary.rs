@@ -435,3 +435,44 @@ async fn verification_credentials_are_guarded_by_the_database(pool: PgPool) {
     .unwrap_err();
     assert_eq!(code(late).as_deref(), Some("42501"));
 }
+
+/// QA de E8-S2: una corrida que reanuda (E4-S4) después de un rollback no puede usar la revisión
+/// que fijó la corrida dueña del directorio. En Kubernetes, `rollout undo --to-revision=N`
+/// renumera la revisión N, que deja de existir en el historial: revertir otra vez a la revisión
+/// vieja fallaría y dejaría puesto el deploy roto. El canary se fija en cada corrida.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_resumed_run_pins_the_canary_again(pool: PgPool) {
+    let cluster = Cluster::new(3);
+    let (s, _prom) = canary_setup(&pool, &cluster, vec![0.001, 0.3]).await;
+    new_issue(&pool, "Deploy roto dos veces", None, 3).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+
+    let mut runs = Vec::new();
+    for _ in 0..10 {
+        if runs.len() == 1 && !cluster.root.join("state/bump_after_first_get").exists() {
+            // La segunda corrida vuelve a desplegar (sobre la revisión 5 del rollback).
+            cluster.set("bump_after_first_get", "1");
+        }
+        runs.extend(w.tick().await.unwrap().runs);
+        if runs.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    let (mode, pins): (Option<String>, Option<serde_json::Value>) =
+        sqlx::query_as("SELECT wake_mode, base_pins FROM runs WHERE id = $1")
+            .bind(runs[1].run_id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(mode.as_deref(), Some("resume"), "el caso es la reanudación");
+    let calls = cluster.calls();
+    assert!(
+        calls.contains("--to-revision=3"),
+        "primer rollback a la fijada: {calls}"
+    );
+    assert!(
+        calls.contains("--to-revision=5"),
+        "el segundo rollback va a la revisión de antes de la segunda corrida ({pins:?}): {calls}"
+    );
+}

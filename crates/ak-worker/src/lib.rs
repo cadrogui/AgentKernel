@@ -2094,6 +2094,10 @@ impl Worker {
     /// Una corrida que reanuda (E4-S4) usa las bases que fijó la dueña del directorio: el repo ya
     /// lo tocó el agente y resolverlas de nuevo escondería esos cambios. Sin ellas, el `diff`
     /// falla cerrado (`base_unpinned`).
+    ///
+    /// El canary, en cambio, se fija en cada corrida (QA de E8-S2): la revisión de la dueña ya
+    /// no es la de antes de esta corrida, y tras un `rollout undo` Kubernetes la renumera, así
+    /// que revertir a ella fallaría.
     async fn pin_bases(
         &self,
         lease: &Lease,
@@ -2117,7 +2121,21 @@ impl Worker {
                 Ok(mut conn) => runs::base_pins(&mut conn, owner).await.ok().flatten(),
                 Err(_) => None,
             };
-            return stored.as_ref().map(pins_from_json).unwrap_or_default();
+            let mut pins: BasePins = stored.as_ref().map(pins_from_json).unwrap_or_default();
+            let canaries: Vec<VerifierSpec> = specs
+                .iter()
+                .filter(|s| matches!(s, VerifierSpec::Canary { .. }))
+                .cloned()
+                .collect();
+            if canaries.is_empty() {
+                return pins;
+            }
+            let exec = self.verifier_exec(lease, paths, redactor);
+            let fresh = Suite::from_specs(&canaries, &self.suite_deps)
+                .pin_bases(&exec, &paths.workdir)
+                .await;
+            pins.extend(fresh);
+            return pins;
         }
         let exec = self.verifier_exec(lease, paths, redactor);
         let pins = Suite::from_specs(specs, &self.suite_deps)
