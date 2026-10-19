@@ -58,7 +58,7 @@ El wake entra por `requeue_reason` (como `approval_granted`), no por el router: 
 - Al arrancar, `lose_worker_tool_jobs` da por perdidas las herramientas vivas del worker (el proceso que las seguía murió y su comando sin redactar también) y despierta a cada issue; después el reconciliador elimina sus contenedores.
 - El reconciliador reconoce `ak.tool_job`: un `ak-tool-*` vive mientras su `tool_jobs` esté en cola o corriendo y sin vencer, aunque la corrida que lo pidió haya terminado. `check_network_members` admite los `ak-tool-*` propios.
 - `--until-idle` no termina con herramientas vivas (`TickReport::tools_live`, contado antes de encolar).
-- Perdida, vencida o sin lanzar, la herramienta igual despierta al agente con ese hecho: un issue nunca queda en `awaiting_tool` para siempre.
+- Perdida, vencida o sin lanzar, la herramienta igual despierta al agente con ese hecho. `expire_tool_jobs` corre en cada vuelta del worker y en el loop de señales de vida de `ak-server` (como `expire_approvals`): sin ningún worker vivo, el issue vuelve a `queued` al vencer `expires_at` (y se ve `waiting/no_worker`).
 - `awaiting_tool` se ve como `working` en el estado visible (ADR-0033) y cuenta como trabajo vivo del objetivo (planificación).
 
 ## Consecuencias
