@@ -1,0 +1,437 @@
+//! E8-S2 (ADR-0058): canary y rollback automático de punta a punta en el worker. `claude`
+//! FALSO, `kubectl` FALSO (`crates/verifiers/tests/fixtures/fake-kubectl`, estado en archivos),
+//! Prometheus FALSO local (axum) y el broker real con el proveedor estático. Nunca un clúster,
+//! un Prometheus ni una forja reales.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use ak_domain::IssueState;
+use ak_scheduler::JobOutcome;
+use ak_store::PgPool;
+use axum::extract::{Query, State};
+use axum::routing::get;
+use common::{ROLE, count, issue, load_credential_catalog, new_issue, setup, worker, write_role};
+
+/// Token de la credencial del canary (en el test, `github-dev` del catálogo real, que `dev`
+/// puede pedir; en producción, una credencial propia del clúster).
+const TOKEN: &str = "ghs_e8s2-token-del-canary-0123456789";
+
+/// Prometheus falso: devuelve los valores en orden (el último se repite).
+#[derive(Clone, Default)]
+struct FakeProm {
+    values: Arc<Mutex<Vec<f64>>>,
+    queries: Arc<Mutex<Vec<String>>>,
+}
+
+async fn query(
+    State(prom): State<FakeProm>,
+    Query(params): Query<std::collections::BTreeMap<String, String>>,
+) -> axum::Json<serde_json::Value> {
+    prom.queries
+        .lock()
+        .unwrap()
+        .push(params.get("query").cloned().unwrap_or_default());
+    let value = {
+        let mut values = prom.values.lock().unwrap();
+        if values.len() > 1 {
+            values.remove(0)
+        } else {
+            values.first().copied().unwrap_or(0.0)
+        }
+    };
+    axum::Json(serde_json::json!({
+        "status": "success",
+        "data": { "resultType": "vector", "result": [ { "metric": {}, "value": [1.0, value.to_string()] } ] }
+    }))
+}
+
+impl FakeProm {
+    async fn serve(&self, values: Vec<f64>) -> String {
+        *self.values.lock().unwrap() = values;
+        let app = axum::Router::new()
+            .route("/api/v1/query", get(query))
+            .with_state(self.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+}
+
+/// Clúster falso: `<dir>/bin/kubectl` y su estado en `<dir>/state`.
+struct Cluster {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl Cluster {
+    fn new(revision: u64) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        let kubectl = root.join("bin/kubectl");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../verifiers/tests/fixtures/fake-kubectl"),
+            &kubectl,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&kubectl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let this = Self { _dir: dir, root };
+        this.set("token", TOKEN);
+        this.set("revision", &revision.to_string());
+        // El agente "despliega" después de que se fijó la revisión.
+        this.set("bump_after_first_get", "1");
+        this
+    }
+
+    fn set(&self, file: &str, value: &str) {
+        std::fs::write(self.root.join("state").join(file), value).unwrap();
+    }
+
+    fn calls(&self) -> String {
+        std::fs::read_to_string(self.root.join("state/calls.log")).unwrap_or_default()
+    }
+
+    fn bin(&self) -> PathBuf {
+        self.root.join("bin")
+    }
+}
+
+fn write_canary_role(roles: &tempfile::TempDir, window_secs: u64) {
+    write_role(
+        roles,
+        &format!(
+            "name = \"{ROLE}\"\n\
+             tools = [\"Bash\", \"Read\", \"Edit\"]\n\
+             [[profiles]]\n\
+             name = \"dev-subscription\"\n\
+             harness = \"claude_code_cli\"\n\
+             provider = \"subscription\"\n\
+             model = \"claude-sonnet-5-5\"\n\
+             max_turns = 30\n\
+             [[verifiers]]\n\
+             name = \"canary\"\n\
+             kind = \"canary\"\n\
+             namespace = \"prod\"\n\
+             deployment = \"api\"\n\
+             server = \"https://k8s.example.internal:6443\"\n\
+             credential = \"github-dev\"\n\
+             rollout_timeout_secs = 5\n\
+             window_secs = {window_secs}\n\
+             interval_secs = 1\n\
+             slo = [{{ name = \"error_rate\", query = \"sum(rate(http_requests_total{{code=~'5..'}}[1m]))\", max = 0.01 }}]\n"
+        ),
+    );
+}
+
+async fn canary_setup(
+    pool: &PgPool,
+    cluster: &Cluster,
+    prom_values: Vec<f64>,
+) -> (common::Setup, FakeProm) {
+    canary_setup_with_window(pool, cluster, prom_values, 2).await
+}
+
+async fn canary_setup_with_window(
+    pool: &PgPool,
+    cluster: &Cluster,
+    prom_values: Vec<f64>,
+    window_secs: u64,
+) -> (common::Setup, FakeProm) {
+    let mut s = setup("success", None);
+    write_canary_role(&s.roles, window_secs);
+    load_credential_catalog(pool).await;
+    s.config.static_credentials.set("AK_CRED_GITHUB_DEV", TOKEN);
+    let path = format!(
+        "{}:{}",
+        cluster.bin().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    s.config.agent_env.set("PATH", path);
+    let prom = FakeProm::default();
+    s.config.prometheus_url = Some(prom.serve(prom_values).await);
+    (s, prom)
+}
+
+async fn events_of(pool: &PgPool, kind: &str) -> Vec<serde_json::Value> {
+    sqlx::query_scalar("SELECT payload FROM events WHERE kind = $1 ORDER BY seq")
+        .bind(kind)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// Ninguna credencial queda vigente; dos emisiones (fijar y verificar), las dos revocadas
+/// como `verification_done`, y el secreto en ningún evento.
+async fn assert_credentials_closed(pool: &PgPool) {
+    let rows: Vec<(bool, Option<String>)> = sqlx::query_as(
+        "SELECT verification, revoke_reason FROM credentials_issued ORDER BY issued_at",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (false, Some("verification_done".to_owned())),
+            (true, Some("verification_done".to_owned())),
+        ]
+    );
+    let leaked: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE payload::text LIKE '%' || $1 || '%'")
+            .bind(TOKEN)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(leaked, 0);
+    let in_verdicts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM verifications WHERE verdict::text LIKE '%' || $1 || '%'",
+    )
+    .bind(TOKEN)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(in_verdicts, 0);
+}
+
+/// Criterio 2: un deploy sano pasa al terminar la ventana y queda `deploy.healthy`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn healthy_deploy_passes_and_records_deploy_healthy(pool: PgPool) {
+    let cluster = Cluster::new(3);
+    let (s, prom) = canary_setup(&pool, &cluster, vec![0.001]).await;
+    let id = new_issue(&pool, "Deploy sano", None, 3).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+
+    let reports = w.run_until_idle().await.unwrap();
+
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].job_outcome, Some(JobOutcome::Completed));
+    let verdict = reports[0].verdict.clone().unwrap();
+    assert!(verdict.passed, "{verdict:?}");
+    assert_eq!(verdict.checks[0].kind, "canary");
+    assert_eq!(issue(&pool, id).await.state, IssueState::Done);
+    let healthy = events_of(&pool, "deploy.healthy").await;
+    assert_eq!(healthy.len(), 1);
+    assert_eq!(healthy[0]["deployment"], "api");
+    assert_eq!(healthy[0]["pinned_revision"], 3);
+    assert_eq!(healthy[0]["deployed_revision"], 4);
+    assert_eq!(healthy[0]["issue_id"], id.as_uuid().to_string());
+    assert!(events_of(&pool, "deploy.rolled_back").await.is_empty());
+    assert!(!cluster.calls().contains("rollout undo"));
+    assert!(prom.queries.lock().unwrap().len() >= 2);
+    assert_credentials_closed(&pool).await;
+}
+
+/// Criterios 1 y 3: el error sube por encima del umbral en la ventana → rollback solo, el issue
+/// vuelve a `queued` con el veredicto y no hay ninguna aprobación humana de por medio.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn error_rate_above_threshold_rolls_back_and_requeues_without_humans(pool: PgPool) {
+    let cluster = Cluster::new(3);
+    let (s, _prom) = canary_setup(&pool, &cluster, vec![0.001, 0.3]).await;
+    let id = new_issue(&pool, "Deploy roto", None, 3).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+
+    let mut report = None;
+    for _ in 0..5 {
+        if let Some(run) = w.tick().await.unwrap().runs.pop() {
+            report = Some(run);
+            break;
+        }
+    }
+    let report = report.expect("una corrida");
+
+    let verdict = report.verdict.clone().unwrap();
+    assert!(!verdict.passed);
+    assert_eq!(
+        verdict.checks[0].reason,
+        Some(ak_verifiers::FailReason::DeployUnhealthy)
+    );
+    assert_eq!(verdict.checks[0].evidence["outcome"], "rolled_back");
+    assert!(
+        cluster
+            .calls()
+            .contains("rollout undo deployment/api -n prod --to-revision=3"),
+        "{}",
+        cluster.calls()
+    );
+    let issue_row = issue(&pool, id).await;
+    assert_eq!(issue_row.state, IssueState::Queued);
+    let rolled = events_of(&pool, "deploy.rolled_back").await;
+    assert_eq!(rolled.len(), 1);
+    assert_eq!(rolled[0]["cause"]["cause"], "slo_breach");
+    assert_eq!(rolled[0]["cause"]["slo"], "error_rate");
+    // El veredicto quedó para el wake siguiente (L2).
+    let stored: serde_json::Value =
+        sqlx::query_scalar("SELECT verdict FROM verifications WHERE run_id = $1")
+            .bind(report.run_id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored["checks"][0]["reason"], "deploy_unhealthy");
+    // Sin humanos: ninguna aprobación pedida ni decidida.
+    assert_eq!(count(&pool, "SELECT count(*) FROM approvals").await, 0);
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM events WHERE kind LIKE 'approval.%'"
+        )
+        .await,
+        0
+    );
+    assert_credentials_closed(&pool).await;
+}
+
+/// Un rol con canary no arranca sin Prometheus (los SLO de la ventana).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn worker_refuses_a_canary_without_prometheus(pool: PgPool) {
+    let cluster = Cluster::new(3);
+    let (mut s, _prom) = canary_setup(&pool, &cluster, vec![0.0]).await;
+    s.config.prometheus_url = None;
+    let err = ak_worker::Worker::new(
+        s.config.clone(),
+        common::app_pool(&pool).await,
+        ak_scheduler::Metrics::new().unwrap(),
+    )
+    .await
+    .err()
+    .expect("no arranca");
+    assert!(err.to_string().contains("AK_PROMETHEUS_URL"), "{err}");
+}
+
+/// L-340: el tope de emisiones por verificación de la base coincide con el de Rust.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn verification_credential_cap_matches_the_database(pool: PgPool) {
+    let def: String = sqlx::query_scalar(
+        "SELECT pg_get_functiondef('issue_verification_credential(uuid, text, text, text[])'::regprocedure)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        def.contains(&format!(
+            "c_max_issues CONSTANT bigint := {};",
+            ak_broker::MAX_ISSUES_PER_VERIFICATION
+        )),
+        "{def}"
+    );
+}
+
+/// Guardas de la base (L-067, L-350): la credencial de un verificador solo con la verificación
+/// de esa corrida en curso, nunca R3, con tope, y se revoca sola al cerrarse la verificación.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn verification_credentials_are_guarded_by_the_database(pool: PgPool) {
+    let cluster = Cluster::new(3);
+    let (s, _prom) = canary_setup_with_window(&pool, &cluster, vec![0.0], 6).await;
+    new_issue(&pool, "Deploy vigilado", None, 3).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+    let running = tokio::spawn(async move { w.run_until_idle().await });
+
+    let app = common::app_pool(&pool).await;
+    // Espera a que el canary esté dentro de la ventana (su credencial ya emitida).
+    let mut run_id = None;
+    for _ in 0..200 {
+        run_id = sqlx::query_scalar::<_, uuid::Uuid>(
+            "SELECT run_id FROM credentials_issued WHERE verification",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        if run_id.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let run_id = ak_domain::RunId::from_uuid(run_id.expect("el canary pidió su credencial"));
+    let digest: String = sqlx::query_scalar("SELECT digest FROM policy_versions LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let policies = vec!["credentials/credentials-by-role".to_owned()];
+    let mut conn = app.acquire().await.unwrap();
+    let code = |err: ak_store::StoreError| match err {
+        ak_store::StoreError::Db(e) => e
+            .as_database_error()
+            .and_then(|d| d.code())
+            .map(|c| c.into_owned()),
+        other => panic!("{other:?}"),
+    };
+    // R3 nunca, aunque la verificación esté en curso.
+    let r3 = ak_store::credentials::issue_verification(
+        &mut conn,
+        run_id,
+        "vault-admin",
+        &digest,
+        &policies,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(r3).as_deref(), Some("42501"));
+    // Una de más que nadie revoca: la cierra la base al terminar la verificación.
+    let orphan = ak_store::credentials::issue_verification(
+        &mut conn,
+        run_id,
+        "github-dev",
+        &digest,
+        &policies,
+    )
+    .await
+    .unwrap();
+    // Tope por verificación (con la del canary ya van dos).
+    for _ in 2..ak_broker::MAX_ISSUES_PER_VERIFICATION {
+        ak_store::credentials::issue_verification(
+            &mut conn,
+            run_id,
+            "github-dev",
+            &digest,
+            &policies,
+        )
+        .await
+        .unwrap();
+    }
+    let capped = ak_store::credentials::issue_verification(
+        &mut conn,
+        run_id,
+        "github-dev",
+        &digest,
+        &policies,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(capped).as_deref(), Some("54000"));
+    drop(conn);
+
+    let reports = running.await.unwrap().unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let reason: Option<String> =
+        sqlx::query_scalar("SELECT revoke_reason FROM credentials_issued WHERE id = $1")
+            .bind(orphan.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(reason.as_deref(), Some("verification_done"));
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM credentials_issued WHERE revoked_at IS NULL"
+        )
+        .await,
+        0
+    );
+    // Cerrada la verificación, ya no se emite nada para esa corrida.
+    let mut conn = app.acquire().await.unwrap();
+    let late = ak_store::credentials::issue_verification(
+        &mut conn,
+        run_id,
+        "github-dev",
+        &digest,
+        &policies,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(late).as_deref(), Some("42501"));
+}

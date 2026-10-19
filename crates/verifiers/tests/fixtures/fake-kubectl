@@ -7,6 +7,8 @@
 #   status_exit  exit de `rollout status` (por defecto 0)
 #   undo_fail    si existe, `rollout undo` falla
 #   get_fail     si existe, `get` falla
+#   bump_after_first_get  si existe, el primer `get` sube la revisión al terminar (el deploy
+#                que haría el agente después de que se fijó la base)
 # Cada llamada queda en calls.log (sin el token).
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -34,6 +36,10 @@ case "$1 $2" in
         av=$((3 - un))
         printf '{"metadata":{"name":"api","generation":%s,"annotations":{"deployment.kubernetes.io/revision":"%s"}},"spec":{"replicas":3},"status":{"observedGeneration":%s,"replicas":3,"updatedReplicas":3,"availableReplicas":%s,"unavailableReplicas":%s}}\n' \
             "$rev" "$rev" "$rev" "$av" "$un"
+        if [ -f "$st/bump_after_first_get" ]; then
+            rm -f "$st/bump_after_first_get"
+            echo $((rev + 1)) > "$st/revision"
+        fi
         ;;
     "rollout status")
         code=$(cat "$st/status_exit" 2>/dev/null || echo 0)
