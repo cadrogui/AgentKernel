@@ -1532,6 +1532,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: `sed` o una edición de texto sobre un `///` en `crates/api`.
 - Aplicaciones: 1 (QA de E5-S4)
 
+<<<<<<< HEAD
 ### L-640 · Un tope "por hold" contado por fila de `role_holds` se reabre con cada rechazo · 2026-10-19 · estado: ACTIVA
 - Síntoma: al diseñar `max_runs_per_hold` (E4-S7), contar las corridas por `hold_id` dejaba volver a gastar el cupo: `hold_after_usage_limit` inserta un hold nuevo en cada rechazo repetido de la misma caída.
 - Causa raíz: los holds son append-only y "vale la última fila"; una pausa larga son varias filas contiguas, no una.
@@ -1573,3 +1574,39 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: un tope "por caída" se prueba con el ciclo completo de la sonda (hold vencido de verdad, también con el jitter), no solo con holds que se pisan.
 - Trigger: un tope o una cuenta que se ata a una ventana de holds, pausas o backoff.
 - Aplicaciones: 1 (QA E4-S7)
+=======
+### L-650 · Un kind que emite una función SQL se escapa del test de cobertura del router · 2026-10-19 · estado: ACTIVA
+- Síntoma (E7-S4): cada alta de hilo dejaba un `rules.unmatched`. `channel.thread_bound` (E7-S1) lo emite `bind_channel_thread` en SQL y no tenía regla ni `ignore` en ninguna de las dos tablas. Se vio recién en un test que contaba los `rules.unmatched` después de pasar el router.
+- Causa raíz: el test de cobertura solo prueba los kinds de `known_events.json`, que se cargan a mano. Un `append_event` dentro de una función SECURITY DEFINER no está en el Rust, y nadie lo busca al agregar una regla.
+- Regla: al escribir una migración con `append_event(..., '<kind>', ...)`, agregar el kind a `known_events.json` y una regla o `ignore` en `crates/rules/fixtures/routing.toml` y en `policies/routing.toml` (borrador) en el mismo cambio. Para buscar huecos: `grep -o "'[a-z_]*\.[a-z_.]*'" migrations/*.sql` contra `known_events.json`.
+- Trigger: una función SQL nueva que llama a `append_event`; un `rules.unmatched` inesperado en un test.
+- Aplicaciones: 1 (E7-S4)
+
+### L-651 · Un evento que se suma a un issue con job en cola no queda pendiente: entra al job · 2026-10-19 · estado: ACTIVA
+- Síntoma (E7-S4): el test de la ventana de `comment.human` veía `pending_window(issue).events = 0`. El issue tenía un job `queued` y el comentario se sumó a ese job (`Attached::Coalesced`), así que no quedaba nada sin job.
+- Causa raíz: supuse que todo evento nuevo queda sin job hasta el próximo `schedule_actionable`. `issue_events::attach` lo asigna al job en cola y le ajusta el `not_before` (ADR-0020, E2-S2).
+- Regla: para probar la ventana de un evento en `pending_window`, el issue no puede tener un job `queued`. O se arrienda el job que cubre lo anterior (`jobs::lease`), o se prueba el `not_before` del job en cola.
+- Trigger: un test de coalescing que crea el issue con `queued_with_job` o algo parecido y después mira `pending_window`.
+- Aplicaciones: 1 (E7-S4)
+
+### L-652 · Los casos del test de contrato comparten estado y corren en orden · 2026-10-19 · estado: ACTIVA
+- Síntoma (E7-S4): un caso nuevo `POST /v1/issues/{blocked}/pause` esperaba 409 y recibió 200. Un caso anterior de `every_endpoint_answers_according_to_the_openapi_schema` había reabierto ese issue (`blocked → queued`).
+- Causa raíz: tomé un fixture por su nombre (`blocked`) sin mirar qué casos anteriores lo tocan. La lista de casos es secuencial y no se reinicia entre casos.
+- Regla: un caso nuevo del test de contrato usa un fixture propio, creado antes de la lista, o uno que ningún caso anterior cambia de estado (p. ej. el issue `leased`). Un caso que cambia estado va después de los que lo leen.
+- Trigger: agregar casos al final de `cases` en `crates/api/tests/http.rs` que dependen del estado de un issue.
+- Aplicaciones: 1 (E7-S4)
+
+### L-653 · Con la firma GPG vencida toda la sesión, el trabajo queda sin commitear · 2026-10-19 · estado: ACTIVA
+- Síntoma (E7-S4): todos los `git commit` de la sesión fallaron con `gpg: signing failed: Vida máxima`. Durante horas, nada del trabajo quedó en la rama.
+- Causa raíz: el agente de GPG venció su caché (max-cache-ttl) y solo el usuario puede desbloquearlo. Las reglas prohíben desactivar la firma.
+- Regla: con la firma caída, seguir trabajando, reintentar el commit en cada paso y, si no vuelve, dejar el árbol listo con un mensaje de commit preparado en el scratchpad (`<historia>/commit-msg.txt`). En el informe, decirlo primero, con el comando exacto para commitear.
+- Trigger: `gpg: signing failed` en un `git commit`.
+- Aplicaciones: 1 (E7-S4)
+
+### L-680 · Una regla que apunta a un issue por id sin filtro de `source` confía en el payload · 2026-10-19 · estado: ACTIVA
+- Síntoma (QA E7-S4): las reglas `human-comment(-mention)` usan `issue = "{payload.issue_id}"` y no tienen `source`. Hoy no hay forma práctica de abusarlas (ingress envuelve el payload de los hooks genéricos en `{hook, data}` y GitHub/alertas tienen kinds fijos), pero la seguridad es incidental: un ingress nuevo con payload plano podría elegir cualquier issue activo de su tenant.
+- Causa raíz: `source` de una regla admite un solo valor y el comentario nace con `slack|teams|internal`; se omitió el filtro en lugar de expresarlo de otra forma.
+- Regla: toda regla cuyo destino sale de un campo del payload (`issue = "{payload...}"`) restringe la procedencia (filtro de `source`, o un kind reservado que ingress rechace) y lleva un test con un evento de otra fuente que no matchea.
+- Trigger: escribir o revisar una regla `update_issue` con `issue = ...` en `routing.toml`.
+- Aplicaciones: 1 (QA E7-S4)
+>>>>>>> main

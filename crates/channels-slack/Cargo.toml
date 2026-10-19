@@ -29,6 +29,8 @@ uuid = { workspace = true }
 [dev-dependencies]
 ak-api = { workspace = true }
 ak-domain = { workspace = true }
+# Enruta los `comment.human` en el test de E7-S4 con la tabla de referencia (sin LLM).
+ak-rules = { workspace = true }
 # Emite el digest diario de eficiencia en el test de E5-S4 (sin LLM, solo SQL).
 ak-scheduler = { workspace = true }
 ak-store = { workspace = true }

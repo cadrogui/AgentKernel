@@ -16,6 +16,8 @@
 #     title, body, max_attempts     create_issue (title obligatorio).
 #     fingerprint  obligatoria en update_issue y annotate (busca el issue activo con esa huella);
 #             opcional en create_issue (si ya hay un issue activo con ella, el evento se le suma).
+#     issue   solo update_issue, en lugar de fingerprint: plantilla del id del issue destino
+#             (activo y del mismo tenant), p. ej. un comentario humano (E7-S4).
 #     summary lista de rutas que pasan al resumen del evento (por defecto, el payload completo).
 #     coalesce_key  opcional en create_issue y update_issue: plantilla de la clave de agrupación
 #             (por defecto "<class>:<fingerprint>").
@@ -50,6 +52,11 @@ secs = 120
 role = "sre"
 class = "incident"
 secs = 60
+
+[[window]]
+role = "dev"
+class = "human_comment"
+secs = 600
 
 # Pedido de un operador (akctl). Sus campos son de confianza: solo los escribe akctl.
 [[rule]]
@@ -115,6 +122,33 @@ name = "workflow-run"
 kind = "workflow_run.*"
 action = "ignore"
 reason = "el resultado llega por check_suite/check_run"
+
+# Comentario humano desde un canal (E7-S4, ADR-0060): texto libre en el hilo de un issue. Es un
+# dato con procedencia humana (va a L2 cercado), no una orden. Sin mención respeta la ventana del
+# rol (clase `human_comment`); una mención directa al bot es urgente y despierta como mención.
+[[rule]]
+name = "human-comment-mention"
+kind = "comment.human"
+when = { "payload.mention" = "true" }
+action = "update_issue"
+issue = "{payload.issue_id}"
+role = "{payload.role}"
+priority = 50
+risk = "R1"
+class = "urgent"
+human_mention = true
+summary = ["payload.text", "payload.by", "payload.via", "payload.mention"]
+
+[[rule]]
+name = "human-comment"
+kind = "comment.human"
+action = "update_issue"
+issue = "{payload.issue_id}"
+role = "{payload.role}"
+priority = 30
+risk = "R1"
+class = "human_comment"
+summary = ["payload.text", "payload.by", "payload.via", "payload.mention"]
 
 [[rule]]
 name = "pr-comment"
@@ -283,6 +317,13 @@ kind = "issue.*"
 source = "internal"
 action = "ignore"
 reason = "ciclo de vida de issues (bloqueo, reapertura): lo resuelve un humano o el scheduler"
+
+[[rule]]
+name = "channel-audit"
+kind = "channel.*"
+source = "internal"
+action = "ignore"
+reason = "auditoría del mapeo hilo↔issue de los canales (ADR-0027); no es trabajo"
 
 [[rule]]
 name = "api-keys"

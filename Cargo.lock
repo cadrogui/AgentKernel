@@ -82,6 +82,7 @@ dependencies = [
  "ak-api",
  "ak-domain",
  "ak-notify",
+ "ak-rules",
  "ak-scheduler",
  "ak-store",
  "ak-telemetry",

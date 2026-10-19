@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::router::{Decision, IssueDraft, Router};
+use crate::router::{Decision, IssueDraft, Router, UpdateTarget};
 use crate::template::source_name;
 
 /// Nombre del consumidor en `event_consumptions`.
@@ -154,38 +154,54 @@ pub async fn apply(
         }
         Decision::UpdateIssue {
             rule,
-            fingerprint,
+            target,
             role,
             class,
             coalesce_key,
             summary,
             severity,
             human_mention,
-        } => match issues::find_active_by_fingerprint(conn, event.tenant_id, &fingerprint).await? {
-            Some(issue) => {
-                let attached = attach(
-                    conn,
-                    router,
-                    &issue,
-                    event.id,
-                    Action::Update,
-                    &rule,
-                    &class,
-                    Some(&fingerprint),
-                    coalesce_key.as_deref(),
-                    summary,
-                    (severity, human_mention),
-                )
-                .await?;
-                json!({"decision": name, "rule": rule, "issue_id": issue.id, "role": role,
-                    "attached": attached_name(attached)})
+        } => {
+            let issue = match &target {
+                UpdateTarget::Fingerprint(fp) => {
+                    issues::find_active_by_fingerprint(conn, event.tenant_id, fp).await?
+                }
+                UpdateTarget::Issue(id) => {
+                    issues::find_active_by_id(conn, event.tenant_id, IssueId::from_uuid(*id))
+                        .await?
+                }
+            };
+            match issue {
+                Some(issue) => {
+                    let attached = attach(
+                        conn,
+                        router,
+                        &issue,
+                        event.id,
+                        Action::Update,
+                        &rule,
+                        &class,
+                        target.fingerprint(),
+                        coalesce_key.as_deref(),
+                        summary,
+                        (severity, human_mention),
+                    )
+                    .await?;
+                    json!({"decision": name, "rule": rule, "issue_id": issue.id, "role": role,
+                        "attached": attached_name(attached)})
+                }
+                None => {
+                    emit_unmatched(conn, stored, "no_target_issue", Some(&rule)).await?;
+                    let (fingerprint, target_issue) = match &target {
+                        UpdateTarget::Fingerprint(fp) => (Some(fp.as_str()), None),
+                        UpdateTarget::Issue(id) => (None, Some(*id)),
+                    };
+                    json!({"decision": name, "rule": rule, "issue_id": null, "role": role,
+                        "fingerprint": fingerprint, "target_issue": target_issue,
+                        "reason": "no_target_issue"})
+                }
             }
-            None => {
-                emit_unmatched(conn, stored, "no_target_issue", Some(&rule)).await?;
-                json!({"decision": name, "rule": rule, "issue_id": null, "role": role,
-                    "fingerprint": fingerprint, "reason": "no_target_issue"})
-            }
-        },
+        }
         Decision::Annotate {
             rule,
             fingerprint,

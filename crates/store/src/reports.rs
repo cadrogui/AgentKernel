@@ -164,6 +164,7 @@ fn decode_issue_row(row: &sqlx::postgres::PgRow) -> Result<IssueRow, StoreError>
         issues::PauseReason::NoProgress | issues::PauseReason::ConsecutiveFailures => {
             PauseCause::Breaker
         }
+        issues::PauseReason::Manual => PauseCause::Manual,
     });
     let hold = row
         .try_get::<Option<String>, _>("role_pause")?
@@ -173,6 +174,7 @@ fn decode_issue_row(row: &sqlx::postgres::PgRow) -> Result<IssueRow, StoreError>
         .map(|r| match r {
             RolePauseReason::SubscriptionQuota => RoleHold::Quota,
             RolePauseReason::TokenSpike | RolePauseReason::ConsecutiveFailures => RoleHold::Breaker,
+            RolePauseReason::Manual => RoleHold::Manual,
         });
     let hold = match hold {
         Some(hold) => Some(hold),
