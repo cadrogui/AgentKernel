@@ -13,7 +13,7 @@ ADR-0035 §4 decidió el failover a la API para trabajo `critical` con la ventan
 
 ### 1. Configuración
 - `[failover]` de `policies/quota.toml` (protegido; en el repo solo `policies/quota.toml.example`): `critical_to_api` (por defecto `false`) y `max_runs_per_hold` (por defecto 2, entre 1 y 10). Sin el archivo o sin la sección, apagado.
-- Perfil API del rol: el primer `[[profiles]]` con `provider = "anthropic_api"`. Lleva `api_key_credential = "<nombre del catálogo>"`, obligatorio en ese proveedor y prohibido en los demás. Se distingue de `fallback_profile` (ADR-0030), que es para fallas transitorias del proveedor.
+- Perfil API del rol: el primer `[[profiles]]` con `provider = "anthropic_api"`. Lleva `api_key_credential = "<nombre del catálogo>"`, obligatorio en ese proveedor y prohibido en los demás. Se distingue de `fallback_profile` (ADR-0030), que es para fallas transitorias del proveedor. El perfil API nunca es el principal del rol ni su `fallback_profile`, y el plan de reintento no lo vuelve a elegir: la fábrica y el worker lo rechazan (QA E4-S7), así que solo corre por failover.
 - El worker publica la política en `role_failover_policies` (rol, perfil API o NULL, tope) al arrancar, con DELETE + INSERT bajo advisory lock. Con el failover apagado deja la tabla vacía: una configuración que se va no deja filas vivas (L-522).
 
 ### 2. Decisión en SQL
