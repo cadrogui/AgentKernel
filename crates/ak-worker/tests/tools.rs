@@ -223,9 +223,13 @@ async fn the_output_is_cut_at_the_source(pool: PgPool) {
     w.run_until_idle().await.unwrap();
     let t = tool(&pool, tool_job).await;
     assert_eq!((t.state, t.exit_code), (ToolJobState::Completed, Some(0)));
-    assert_eq!((t.log_truncated, t.log_bytes), (Some(true), Some(4096)));
+    assert_eq!(t.log_truncated, Some(true));
+    // QA: la línea partida por el recorte se descarta (un secreto partido no se redacta, L-062).
+    let bytes = t.log_bytes.unwrap();
+    assert!((4000..4096).contains(&bytes), "{bytes}");
     assert!(t.summary_lines.unwrap() <= 50);
-    assert!(stored_log(&s, t.log_ref.as_deref().unwrap()).len() <= 4096);
+    let log = stored_log(&s, t.log_ref.as_deref().unwrap());
+    assert!(log.len() <= 4096 && log.ends_with(" del log\n"), "{log}");
 }
 
 fn pep_record(command: &str, tools: &LongTools) -> PepRecord {

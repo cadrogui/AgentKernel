@@ -344,8 +344,14 @@ fn execute(
         .unwrap_or_default();
     let log = read_regular(&dir.join("full.log"), max + 1);
     let truncated = log.as_ref().is_some_and(|l| l.len() as u64 > max);
+    // Recortado en origen, la última línea puede estar partida: se descarta, porque un secreto
+    // partido ya no coincide con el redactor (L-062).
     let log = log.map(|mut l| {
         l.truncate(usize::try_from(max).unwrap_or(usize::MAX));
+        if truncated {
+            let keep = l.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+            l.truncate(keep);
+        }
         l
     });
     let summary_file = read_regular(&dir.join("summary.txt"), MAX_SUMMARY_FILE_BYTES);

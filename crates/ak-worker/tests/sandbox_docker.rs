@@ -1356,6 +1356,34 @@ async fn a_long_tool_runs_after_the_run_and_its_result_wakes_the_agent(pool: PgP
     drop(conn);
     assert!(running, "{name} no está corriendo: {state:?}");
     assert_eq!(issue(&pool, issue_id).await.state, IssueState::AwaitingTool);
+    // QA de E3-S4: el contenedor de la herramienta no tiene más que un verificador. Usuario
+    // `agent`, sin capacidades, la red del sandbox, solo el workspace y `/ak-tool` montados y
+    // ni el token de la CLI ni otra variable del agente en su entorno.
+    let out = Command::new("docker")
+        .args([
+            "inspect",
+            "-f",
+            "{{.Config.User}}|{{json .HostConfig.CapAdd}}|{{json .HostConfig.CapDrop}}|\
+             {{.HostConfig.NetworkMode}}|{{.HostConfig.Privileged}}|\
+             {{range .Mounts}}{{.Destination}},{{end}}|{{json .Config.Env}}",
+            &name,
+        ])
+        .output()
+        .unwrap();
+    let inspected = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let fields: Vec<&str> = inspected.split('|').collect();
+    assert_eq!(fields.len(), 7, "{inspected}");
+    assert_eq!(fields[0], "agent", "{inspected}");
+    assert_eq!(fields[1], "null", "{inspected}");
+    assert!(fields[2].contains("ALL"), "{inspected}");
+    assert_eq!(fields[3], "none", "{inspected}");
+    assert_eq!(fields[4], "false", "{inspected}");
+    let mut mounts: Vec<&str> = fields[5].split(',').filter(|m| !m.is_empty()).collect();
+    mounts.sort_unstable();
+    assert_eq!(mounts, ["/ak-tool", "/workspace"], "{inspected}");
+    for leaked in ["CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01", "FAKE_CLAUDE_"] {
+        assert!(!fields[6].contains(leaked), "{leaked}: {inspected}");
+    }
 
     // Sin vueltas del worker que corran al agente: la herramienta termina sola.
     let deadline = Instant::now() + Duration::from_secs(90);
