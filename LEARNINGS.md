@@ -1559,3 +1559,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: con la firma caída, seguir trabajando, reintentar el commit en cada paso y, si no vuelve, dejar el árbol listo con un mensaje de commit preparado en el scratchpad (`<historia>/commit-msg.txt`). En el informe, decirlo primero, con el comando exacto para commitear.
 - Trigger: `gpg: signing failed` en un `git commit`.
 - Aplicaciones: 1 (E7-S4)
+
+### L-680 · Una regla que apunta a un issue por id sin filtro de `source` confía en el payload · 2026-10-19 · estado: ACTIVA
+- Síntoma (QA E7-S4): las reglas `human-comment(-mention)` usan `issue = "{payload.issue_id}"` y no tienen `source`. Hoy no hay forma práctica de abusarlas (ingress envuelve el payload de los hooks genéricos en `{hook, data}` y GitHub/alertas tienen kinds fijos), pero la seguridad es incidental: un ingress nuevo con payload plano podría elegir cualquier issue activo de su tenant.
+- Causa raíz: `source` de una regla admite un solo valor y el comentario nace con `slack|teams|internal`; se omitió el filtro en lugar de expresarlo de otra forma.
+- Regla: toda regla cuyo destino sale de un campo del payload (`issue = "{payload...}"`) restringe la procedencia (filtro de `source`, o un kind reservado que ingress rechace) y lleva un test con un evento de otra fuente que no matchea.
+- Trigger: escribir o revisar una regla `update_issue` con `issue = ...` en `routing.toml`.
+- Aplicaciones: 1 (QA E7-S4)
