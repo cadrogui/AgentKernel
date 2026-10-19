@@ -31,6 +31,9 @@ pub const CLIENT_ENV: [&str; 8] = [
 ];
 
 const LABEL_RUN: &str = "ak.run_id";
+/// Herramienta larga del contenedor (E3-S4): el reconciliador mira su estado en `tool_jobs`,
+/// no el de la corrida que la pidió (que ya terminó).
+const LABEL_TOOL: &str = "ak.tool_job";
 /// Cuánto se espera en `finish` a un contenedor que todavía no existe: si el cliente murió
 /// (tope vencido) con el `create` en vuelo, el daemon lo crea igual un poco después (QA de E8-S7).
 const LATE_CREATE_WAIT: Duration = Duration::from_secs(5);
@@ -47,7 +50,16 @@ pub fn verifier_container_name(run_id: RunId) -> String {
     format!("ak-verify-{run_id}")
 }
 
+/// Contenedor de una herramienta larga (E3-S4, ADR-0057): corre después de la corrida que la
+/// pidió, con los privilegios de un verificador.
+pub fn tool_container_name(tool_job: ak_domain::ToolJobId) -> String {
+    format!("ak-tool-{tool_job}")
+}
+
 fn named(invocation: &Invocation<'_>) -> Option<String> {
+    if let Some(tool_job) = invocation.tool_job {
+        return Some(tool_container_name(tool_job));
+    }
     invocation.run_id.map(|run_id| {
         if invocation.verifier {
             verifier_container_name(run_id)
@@ -85,6 +97,8 @@ pub struct OwnedContainer {
     pub name: String,
     /// Etiqueta `ak.run_id` (vacía en una sonda).
     pub run_id: Option<String>,
+    /// Etiqueta `ak.tool_job` (solo en el contenedor de una herramienta larga).
+    pub tool_job: Option<String>,
 }
 
 impl DockerClient {
@@ -225,16 +239,24 @@ impl DockerClient {
     /// Contenedores (en cualquier estado) con la etiqueta `ak.owner = owner`.
     pub fn owned(&self, owner: &str) -> Result<Vec<OwnedContainer>, DockerError> {
         let filter = format!("label={LABEL_OWNER}={owner}");
-        let format = format!("{{{{.Names}}}}\t{{{{.Label \"{LABEL_RUN}\"}}}}");
+        let format = format!(
+            "{{{{.Names}}}}\t{{{{.Label \"{LABEL_RUN}\"}}}}\t{{{{.Label \"{LABEL_TOOL}\"}}}}"
+        );
         let text = self.checked(&["ps", "-a", "--filter", &filter, "--format", &format])?;
+        let label = |v: Option<&str>| {
+            v.map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(str::to_owned)
+        };
         Ok(text
             .lines()
             .filter(|l| !l.trim().is_empty())
             .map(|line| {
-                let (name, run) = line.split_once('\t').unwrap_or((line, ""));
+                let mut parts = line.split('\t');
                 OwnedContainer {
-                    name: name.trim().to_owned(),
-                    run_id: Some(run.trim().to_owned()).filter(|r| !r.is_empty()),
+                    name: parts.next().unwrap_or(line).trim().to_owned(),
+                    run_id: label(parts.next()),
+                    tool_job: label(parts.next()),
                 }
             })
             .collect())
@@ -362,7 +384,9 @@ impl DockerLauncher {
                 let is_proxy = proxy.is_some_and(|p| p == name);
                 // Un `ak-verify-*` propio que dejó un worker caído lo elimina `recover`, que
                 // corre después de este chequeo (igual que un `ak-run-*`).
-                let is_own_run = (name.starts_with("ak-run-") || name.starts_with("ak-verify-"))
+                let is_own_run = (name.starts_with("ak-run-")
+                    || name.starts_with("ak-verify-")
+                    || name.starts_with("ak-tool-"))
                     && self.is_mine(name);
                 !is_proxy && !is_own_run
             })
@@ -374,7 +398,7 @@ impl DockerLauncher {
             command: "ps --filter network".to_owned(),
             stderr: format!(
                 "la red {network} tiene conectados contenedores ajenos al sandbox: {}. Solo puede \
-                 estar el proxy y los ak-run-*/ak-verify-* de este worker; desconectalos con `docker network \
+                 estar el proxy y los ak-run-*/ak-verify-*/ak-tool-* de este worker; desconectalos con `docker network \
                  disconnect {network} <contenedor>`",
                 foreign.join(", ")
             ),
@@ -399,6 +423,7 @@ impl DockerLauncher {
             mounts: &[],
             run_id: None,
             verifier: false,
+            tool_job: None,
         };
         let failed = |stderr: String| DockerError::Failed {
             command: "run (sonda del hook)".to_owned(),
@@ -428,7 +453,8 @@ impl DockerLauncher {
         let s = &self.settings;
         // Solo la corrida del agente arranca como root bajo el relay; un verificador nunca
         // tiene más privilegios que el agente (ADR-0042).
-        let agent_run = invocation.run_id.is_some() && !invocation.verifier;
+        let agent_run =
+            invocation.run_id.is_some() && !invocation.verifier && invocation.tool_job.is_none();
         let mut args: Vec<OsString> = Vec::new();
         let mut push = |a: &str| args.push(a.into());
         push("run");
@@ -475,6 +501,10 @@ impl DockerLauncher {
                 push(&named(invocation).unwrap_or_default());
                 push("--label");
                 push(&format!("{LABEL_RUN}={run_id}"));
+                if let Some(tool_job) = invocation.tool_job {
+                    push("--label");
+                    push(&format!("{LABEL_TOOL}={tool_job}"));
+                }
             }
             None => push("--rm"),
         }
@@ -663,6 +693,7 @@ mod tests {
             mounts: &mounts,
             run_id: Some(run_id),
             verifier: false,
+            tool_job: None,
         };
         let cmd = launcher(None).command(&inv).unwrap();
         let args = args_of(&cmd);
@@ -727,6 +758,7 @@ mod tests {
             mounts: &[],
             run_id: None,
             verifier: false,
+            tool_job: None,
         };
         let cmd = launcher(Some("http://ak-sandbox-egress:3128"))
             .command(&inv)
@@ -763,6 +795,7 @@ mod tests {
             mounts: &mounts,
             run_id: Some(run_id),
             verifier: true,
+            tool_job: None,
         };
         let l = launcher(None);
         let cmd = l.command(&inv).unwrap();
@@ -795,6 +828,48 @@ mod tests {
         ));
     }
 
+    /// E3-S4 (ADR-0057): la herramienta larga corre con los privilegios de un verificador, en su
+    /// contenedor, etiquetada con su herramienta para que el reconciliador no la mate al ver
+    /// terminada la corrida que la pidió.
+    #[test]
+    fn long_tools_run_as_agent_in_their_own_labelled_container() {
+        let env = SandboxEnv::new().with("RTK_RECALL_DB", "/ak-tool/recall.db");
+        let mounts = [Mount {
+            host: "/tmp/ws/run".into(),
+            target: CONTAINER_WORKDIR.into(),
+            read_only: false,
+        }];
+        let run_id = RunId::from_uuid(Uuid::from_u128(9));
+        let tool = ak_domain::ToolJobId::from_uuid(Uuid::from_u128(10));
+        let inv = Invocation {
+            program: Path::new("/bin/sh"),
+            args: vec!["-c".into(), "cargo test".into()],
+            env: &env,
+            cwd: Some(Path::new(CONTAINER_WORKDIR)),
+            mounts: &mounts,
+            run_id: Some(run_id),
+            verifier: false,
+            tool_job: Some(tool),
+        };
+        let l = launcher(None);
+        let joined = args_of(&l.command(&inv).unwrap()).join(" ");
+        for expected in [
+            "--user agent",
+            "--cap-drop ALL",
+            &format!("--name {}", tool_container_name(tool)),
+            &format!("--label ak.run_id={run_id}"),
+            &format!("--label ak.tool_job={tool}"),
+            "--label ak.owner=host:/ws",
+            "-e RTK_RECALL_DB",
+        ] {
+            assert!(joined.contains(expected), "{expected}: {joined}");
+        }
+        for absent in ["--cap-add", "--user root", "--rm", "perl"] {
+            assert!(!joined.contains(absent), "{absent}: {joined}");
+        }
+        assert!(tool_container_name(tool).starts_with("ak-tool-"));
+    }
+
     #[test]
     fn the_proxy_container_is_the_host_of_its_url() {
         assert_eq!(
@@ -821,6 +896,7 @@ mod tests {
             mounts: &mounts,
             run_id: None,
             verifier: false,
+            tool_job: None,
         };
         assert!(launcher(None).command(&inv).is_err());
     }

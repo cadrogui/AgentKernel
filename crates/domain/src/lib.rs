@@ -22,7 +22,9 @@ mod usage;
 pub use agent_state::{AgentState, PauseCause, RoleHold, WaitReason};
 pub use approval::{Approval, ApprovalError, ApprovalEvent, ApprovalState, ArtifactHash, HumanId};
 pub use event::{CanonicalEvent, DedupeKey, EventKind, EventSource, RawRef, Subject};
-pub use ids::{ApprovalId, CorrelationId, EventId, IssueId, JobId, ProcedureId, RunId, TenantId};
+pub use ids::{
+    ApprovalId, CorrelationId, EventId, IssueId, JobId, ProcedureId, RunId, TenantId, ToolJobId,
+};
 pub use issue::{Issue, IssueEvent, IssueState};
 pub use job::{Job, JobEvent, JobState};
 pub use machine::{InvalidTransition, StateMachine};

@@ -1,0 +1,586 @@
+//! Herramientas largas en background (E3-S4, ADR-0057): el worker las corre DESPUÉS de la
+//! corrida que las pidió, en un contenedor propio (`ak-tool-<id>`) con los privilegios de un
+//! verificador: usuario `agent`, sin capacidades ni relay, sin el token de la CLI y sin las
+//! credenciales del broker, que se revocaron al terminar la corrida. Ve el workspace de esa
+//! corrida y un directorio propio (`<spool>/tool`, `/ak-tool`) donde deja el log recortado en
+//! origen, el resumen de RTK y la base de `rtk recall`.
+//!
+//! Al terminar, el host lee esos archivos (escritos por un comando del agente: entrada hostil,
+//! L-410) con `symlink_metadata` y lectura acotada, redacta, sube el log al object store y cierra
+//! con `complete_tool_job`, que reencola el issue. Corre en una tarea de tokio por herramienta:
+//! el loop del worker no la espera.
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ak_domain::{RunId, ToolJobId};
+use ak_drivers::{Invocation, Launcher, Mount, SandboxEnv};
+use ak_store::objects::ObjectStore;
+use ak_store::tool_jobs::{self, ToolJobRecord, ToolJobState, ToolOutcome};
+use ak_store::{PgPool, runs};
+use ak_supervisor::CONTAINER_WORKDIR;
+use uuid::Uuid;
+
+use crate::config::{SandboxMode, ToolSettings};
+use crate::spool::RunPaths;
+
+/// Directorio de la herramienta dentro del spool de la corrida que la pidió.
+pub const TOOL_DIR: &str = "tool";
+/// Dónde lo ve el contenedor de la herramienta.
+pub const CONTAINER_TOOL_DIR: &str = "/ak-tool";
+/// Base de `rtk recall` de la herramienta. En el wake siguiente se monta en la ruta por defecto
+/// de la imagen (`RTK_RECALL_DB` del `Dockerfile`), así el agente la consulta sin variables.
+pub const RECALL_DB: &str = "recall.db";
+pub const IMAGE_RECALL_DB: &str = "/home/agent/.cache/rtk/recall.db";
+/// El script que corre la herramienta (POSIX sh, se pasa por `-c`; no vive en la imagen).
+pub const WRAPPER: &str = include_str!("../../../infra/sandbox/ak-tool-run.sh");
+
+const POLL: Duration = Duration::from_millis(100);
+const MAX_SUMMARY_FILE_BYTES: u64 = 64 * 1024;
+const MAX_SUMMARY_LINE_CHARS: usize = 500;
+const COMPLETE_RETRIES: u32 = 5;
+
+/// Lo que necesita una herramienta para correr fuera del loop del worker.
+#[derive(Clone)]
+pub(crate) struct ToolContext {
+    pub pool: PgPool,
+    pub launcher: Arc<dyn Launcher>,
+    pub store: Arc<dyn ObjectStore>,
+    pub sandbox: SandboxMode,
+    pub workspaces: PathBuf,
+    pub worker_id: String,
+    pub settings: ToolSettings,
+    /// `PATH` del host (modo host); en docker es el de la imagen.
+    pub host_path: Option<String>,
+}
+
+/// Herramientas de este worker en curso.
+#[derive(Default)]
+pub(crate) struct ToolRunner {
+    running: HashMap<Uuid, tokio::task::JoinHandle<()>>,
+    /// Comando sin redactar (la base guarda el redactado) y redactor de la corrida que pidió
+    /// cada herramienta (entorno del agente + credenciales, L-471): el comando pudo imprimir una
+    /// credencial que el agente dejó en el workspace. Solo en memoria hasta que arranca.
+    pending: HashMap<Uuid, (String, SandboxEnv)>,
+}
+
+impl ToolRunner {
+    pub fn remember(&mut self, id: Uuid, command: String, redactor: SandboxEnv) {
+        self.pending.insert(id, (command, redactor));
+    }
+
+    /// Cuántas siguen corriendo (las terminadas se olvidan).
+    pub fn live(&mut self) -> usize {
+        self.running.retain(|_, task| !task.is_finished());
+        self.running.len()
+    }
+
+    /// Arranca lo que esté en cola, hasta el tope de simultáneas. Devuelve cuántas arrancó.
+    pub async fn start_queued(&mut self, ctx: &ToolContext) -> usize {
+        let free = ctx.settings.max_concurrency.saturating_sub(self.live());
+        if free == 0 {
+            return 0;
+        }
+        let queued = match ctx.pool.acquire().await {
+            Ok(mut conn) => tool_jobs::live_for_worker(&mut conn, &ctx.worker_id).await,
+            Err(err) => Err(err.into()),
+        };
+        let queued = match queued {
+            Ok(list) => list,
+            Err(err) => {
+                tracing::error!(error = %err, "herramientas: no se pudo leer la cola");
+                return 0;
+            }
+        };
+        let candidates: Vec<ToolJobRecord> = queued
+            .into_iter()
+            .filter(|j| j.state == ToolJobState::Queued && !self.running.contains_key(&j.id))
+            .take(free)
+            .collect();
+        let mut started = 0;
+        for mut job in candidates {
+            // Sin el comando en memoria no hay qué correr (la base guarda el redactado): se
+            // cierra como falla y el agente se entera en el próximo wake.
+            let Some((command, redactor)) = self.pending.remove(&job.id) else {
+                let outcome = ToolOutcome::without_result(
+                    ToolJobState::Failed,
+                    "el worker no tiene el comando de la herramienta (se reinició antes de lanzarla)",
+                );
+                let closed = match ctx.pool.acquire().await {
+                    Ok(mut conn) => {
+                        tool_jobs::complete(&mut conn, job.id, &ctx.worker_id, &outcome).await
+                    }
+                    Err(err) => Err(err.into()),
+                };
+                if let Err(err) = closed {
+                    tracing::error!(tool_job = %job.id, error = %err, "herramienta sin comando: no se pudo cerrar");
+                }
+                continue;
+            };
+            let ok = match ctx.pool.acquire().await {
+                Ok(mut conn) => tool_jobs::start(&mut conn, job.id, &ctx.worker_id).await,
+                Err(err) => Err(err.into()),
+            };
+            match ok {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(err) => {
+                    tracing::error!(tool_job = %job.id, error = %err, "herramienta: no se pudo arrancar");
+                    continue;
+                }
+            }
+            job.command = command;
+            tracing::info!(tool_job = %job.id, run_id = %job.run_id, name = %job.name, "herramienta larga en curso");
+            let id = job.id;
+            let ctx = ctx.clone();
+            self.running
+                .insert(id, tokio::spawn(run(ctx, job, redactor)));
+            started += 1;
+        }
+        started
+    }
+}
+
+/// Corre la herramienta y la cierra. Nunca entra en pánico hacia afuera: lo que falla queda
+/// como `failed` y, si ni eso se puede informar, la base la vence (`expire_tool_jobs`).
+async fn run(ctx: ToolContext, job: ToolJobRecord, redactor: SandboxEnv) {
+    let workdir = match ctx.pool.acquire().await {
+        Ok(mut conn) => runs::workspace_owner(&mut conn, job.run_id)
+            .await
+            .ok()
+            .flatten(),
+        Err(_) => None,
+    }
+    .unwrap_or(job.run_id);
+    let exec_ctx = ctx.clone();
+    let exec_job = job.clone();
+    let exec_redactor = redactor.clone();
+    let executed =
+        tokio::task::spawn_blocking(move || execute(&exec_ctx, &exec_job, workdir, &exec_redactor))
+            .await
+            .unwrap_or_else(|e| Executed::failed(format!("la herramienta entró en pánico: {e}")));
+    let mut outcome = executed.outcome;
+    if let Some(log) = executed.log {
+        let key = tool_jobs::log_key(job.tenant_id, job.id);
+        let store = Arc::clone(&ctx.store);
+        let put_key = key.clone();
+        let bytes = redactor.redact(&String::from_utf8_lossy(&log)).into_bytes();
+        match tokio::task::spawn_blocking(move || store.put(&put_key, &bytes)).await {
+            Ok(Ok(())) => outcome.log_ref = Some(key.to_string()),
+            Ok(Err(err)) => {
+                tracing::error!(tool_job = %job.id, error = %err, "no se pudo guardar el log de la herramienta");
+            }
+            Err(err) => {
+                tracing::error!(tool_job = %job.id, error = %err, "no se pudo guardar el log de la herramienta");
+            }
+        }
+    }
+    for attempt in 0..COMPLETE_RETRIES {
+        let closed = match ctx.pool.acquire().await {
+            Ok(mut conn) => tool_jobs::complete(&mut conn, job.id, &ctx.worker_id, &outcome).await,
+            Err(err) => Err(err.into()),
+        };
+        match closed {
+            Ok(true) => {
+                tracing::info!(tool_job = %job.id, state = outcome.state.as_db(), exit_code = ?outcome.exit_code, "herramienta larga terminada");
+                return;
+            }
+            Ok(false) => {
+                tracing::warn!(tool_job = %job.id, "la herramienta ya estaba cerrada (vencida)");
+                return;
+            }
+            Err(err) => {
+                tracing::error!(tool_job = %job.id, attempt, error = %err, "no se pudo cerrar la herramienta");
+                tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
+            }
+        }
+    }
+}
+
+struct Executed {
+    outcome: ToolOutcome,
+    /// Log completo recortado en origen (sin redactar todavía).
+    log: Option<Vec<u8>>,
+}
+
+impl Executed {
+    fn failed(detail: String) -> Self {
+        Self {
+            outcome: ToolOutcome::without_result(ToolJobState::Failed, detail),
+            log: None,
+        }
+    }
+}
+
+/// Corre el contenedor (o el proceso, en modo host) con su tope y lee lo que dejó.
+fn execute(
+    ctx: &ToolContext,
+    job: &ToolJobRecord,
+    workdir: RunId,
+    redactor: &SandboxEnv,
+) -> Executed {
+    let run_paths = RunPaths::new(&ctx.workspaces, job.run_id);
+    let owner_paths = RunPaths::new(&ctx.workspaces, workdir);
+    let dir = run_paths.spool.join(TOOL_DIR);
+    // Directorio nuevo: el agente nunca lo vio (no estaba montado en su corrida).
+    if let Err(e) = std::fs::create_dir(&dir) {
+        return Executed::failed(format!(
+            "no se pudo crear el directorio de la herramienta: {e}"
+        ));
+    }
+    // `agent` (otro uid en Linux) escribe ahí por el montaje.
+    if let Err(e) =
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o777))
+    {
+        return Executed::failed(format!(
+            "no se pudo preparar el directorio de la herramienta: {e}"
+        ));
+    }
+    let timeout = Duration::from_secs(u64::try_from(job.timeout_secs).unwrap_or(1))
+        .min(ctx.settings.max_timeout);
+    let max = ctx.settings.max_log_bytes;
+    let filter = job.rtk_filter.clone().unwrap_or_default();
+    let (cwd, tool_dir, mounts, env) = match &ctx.sandbox {
+        SandboxMode::Docker(_) => (
+            PathBuf::from(CONTAINER_WORKDIR),
+            CONTAINER_TOOL_DIR.to_owned(),
+            vec![
+                Mount {
+                    host: owner_paths.workdir.clone(),
+                    target: CONTAINER_WORKDIR.into(),
+                    read_only: false,
+                },
+                Mount {
+                    host: dir.clone(),
+                    target: CONTAINER_TOOL_DIR.into(),
+                    read_only: false,
+                },
+            ],
+            SandboxEnv::new().with("RTK_RECALL_DB", format!("{CONTAINER_TOOL_DIR}/{RECALL_DB}")),
+        ),
+        SandboxMode::Host => {
+            let mut env = SandboxEnv::new()
+                .with("RTK_RECALL_DB", dir.join(RECALL_DB).display().to_string())
+                .with("HOME", owner_paths.home.display().to_string());
+            if let Some(path) = &ctx.host_path {
+                env.set("PATH", path);
+            }
+            (
+                owner_paths.workdir.clone(),
+                dir.display().to_string(),
+                Vec::new(),
+                env,
+            )
+        }
+    };
+    let invocation = Invocation {
+        program: Path::new("/bin/sh"),
+        args: vec![
+            "-c".into(),
+            WRAPPER.into(),
+            "ak-tool".into(),
+            job.command.clone().into(),
+            tool_dir.into(),
+            max.to_string().into(),
+            filter.into(),
+        ],
+        env: &env,
+        cwd: Some(&cwd),
+        mounts: &mounts,
+        run_id: Some(job.run_id),
+        verifier: false,
+        tool_job: Some(ToolJobId::from_uuid(job.id)),
+    };
+    let spawned = ctx.launcher.command(&invocation).and_then(|mut cmd| {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+    });
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(e) => return Executed::failed(redactor.redact(&format!("no se pudo lanzar: {e}"))),
+    };
+    let handle = ctx.launcher.handle(&invocation, &child);
+    let stderr = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = (&mut err).take(4096).read_to_end(&mut buf);
+            // Lo demás se descarta sin cortar el pipe.
+            let _ = std::io::copy(&mut err, &mut std::io::sink());
+            buf
+        })
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() >= deadline => break None,
+            Ok(None) => std::thread::sleep(POLL),
+            Err(e) => {
+                ctx.launcher.kill(&handle);
+                let _ = child.kill();
+                let _ = child.wait();
+                ctx.launcher.finish(&handle);
+                return Executed::failed(format!("no se pudo esperar la herramienta: {e}"));
+            }
+        }
+    };
+    if status.is_none() {
+        ctx.launcher.kill(&handle);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    // El contenedor ya no existe cuando se leen sus archivos: nadie los cambia entre el
+    // `lstat` y el `open` (L-410).
+    ctx.launcher.finish(&handle);
+    let stderr_tail = stderr
+        .and_then(|t| t.join().ok())
+        .map(|b| redactor.redact(String::from_utf8_lossy(&b).trim()))
+        .unwrap_or_default();
+    let log = read_regular(&dir.join("full.log"), max + 1);
+    let truncated = log.as_ref().is_some_and(|l| l.len() as u64 > max);
+    let log = log.map(|mut l| {
+        l.truncate(usize::try_from(max).unwrap_or(usize::MAX));
+        l
+    });
+    let summary_file = read_regular(&dir.join("summary.txt"), MAX_SUMMARY_FILE_BYTES);
+    let recall_hint = read_regular(&dir.join("recall_hint"), 256)
+        .map(|b| String::from_utf8_lossy(&b).into_owned());
+    let (state, exit_code, detail) = match status {
+        None => (
+            ToolJobState::TimedOut,
+            None,
+            Some(format!("venció el plazo de {} s", timeout.as_secs())),
+        ),
+        Some(status) => match (status.code(), &log) {
+            // Docker no llegó a correr el script (imagen, montaje, nombre ocupado).
+            (Some(125), None) | (None, None) => (
+                ToolJobState::Failed,
+                None,
+                Some(if stderr_tail.is_empty() {
+                    "no se pudo lanzar el contenedor de la herramienta".to_owned()
+                } else {
+                    format!(
+                        "no se pudo lanzar el contenedor de la herramienta: {}",
+                        truncate_chars(&stderr_tail, 300)
+                    )
+                }),
+            ),
+            (code, _) => (ToolJobState::Completed, code, None),
+        },
+    };
+    // Sin resumen del sandbox (plazo vencido), la cola del log recortado.
+    let raw_summary = summary_file.or_else(|| {
+        log.as_ref()
+            .map(|l| tail_lines(l, tool_jobs::MAX_SUMMARY_LINES))
+    });
+    let (summary, lines) = match raw_summary {
+        Some(raw) => {
+            let (text, lines) = sanitize_summary(&String::from_utf8_lossy(&raw));
+            (Some(redactor.redact(&text)), Some(lines))
+        }
+        None => (None, None),
+    };
+    let recall_hash = recall_hint.and_then(|h| recall_hash(&h));
+    let log_bytes = log
+        .as_ref()
+        .map(|l| i64::try_from(l.len()).unwrap_or(i64::MAX));
+    Executed {
+        outcome: ToolOutcome {
+            state,
+            exit_code: if state == ToolJobState::Completed {
+                exit_code
+            } else {
+                None
+            },
+            summary,
+            summary_lines: lines.map(|n| i32::try_from(n).unwrap_or(0)),
+            log_ref: None,
+            log_bytes,
+            log_truncated: log.as_ref().map(|_| truncated),
+            recall_hash,
+            detail,
+        },
+        log,
+    }
+}
+
+/// Lee hasta `max` bytes de un archivo regular sin seguir enlaces (lo escribió el agente). Un
+/// enlace, un FIFO, un directorio o un archivo con más de un nombre se ignoran.
+pub(crate) fn read_regular(path: &Path, max: u64) -> Option<Vec<u8>> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        tracing::warn!(path = %path.display(), "archivo de la herramienta que no es regular: se ignora");
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// ¿Se puede montar la base de `rtk recall` de una herramienta en el wake siguiente? Solo un
+/// archivo regular con un solo nombre: un enlace haría que docker montara cualquier archivo del
+/// host (L-410).
+pub(crate) fn recall_db_for(workspaces: &Path, run_id: RunId) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let path = RunPaths::new(workspaces, run_id)
+        .spool
+        .join(TOOL_DIR)
+        .join(RECALL_DB);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    (meta.is_file() && meta.nlink() == 1).then_some(path)
+}
+
+fn tail_lines(bytes: &[u8], n: usize) -> Vec<u8> {
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(n)..]
+        .join("\n")
+        .into_bytes()
+}
+
+/// A lo sumo 50 líneas, 500 caracteres por línea y 8 KiB, sin controles (salvo tabulador): es
+/// texto de un comando del agente que va a L2 cercado.
+pub(crate) fn sanitize_summary(raw: &str) -> (String, usize) {
+    let mut out = String::new();
+    let mut count = 0;
+    for line in raw.lines().take(tool_jobs::MAX_SUMMARY_LINES) {
+        let clean: String = strip_ansi(line)
+            .chars()
+            .filter(|c| *c == '\t' || !c.is_control())
+            .filter(|c| !matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+            .collect();
+        let clean = truncate_chars(&clean, MAX_SUMMARY_LINE_CHARS);
+        if out.len() + clean.len() + 1 > tool_jobs::MAX_SUMMARY_BYTES {
+            break;
+        }
+        out.push_str(&clean);
+        out.push('\n');
+        count += 1;
+    }
+    (out, count)
+}
+
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for d in chars.by_ref() {
+                    if d.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((i, _)) => text[..i].to_owned(),
+        None => text.to_owned(),
+    }
+}
+
+/// El hash de la pista `rtk recall <hash>` (6..64 hex).
+fn recall_hash(hint: &str) -> Option<String> {
+    let hash = hint.trim().strip_prefix("rtk recall ")?.trim();
+    ((6..=64).contains(&hash.len()) && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| hash.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ak_domain::TenantId;
+
+    #[test]
+    fn the_summary_is_bounded_and_clean() {
+        let raw = (0..80)
+            .map(|i| format!("\u{1b}[31mlínea {i}\u{1b}[0m\u{7}\u{202e}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (text, lines) = sanitize_summary(&raw);
+        assert_eq!(lines, 50);
+        assert!(text.starts_with("línea 0\n"));
+        assert!(!text.contains('\u{1b}') && !text.contains('\u{7}') && !text.contains('\u{202e}'));
+        let long = "x".repeat(10_000);
+        let (text, lines) = sanitize_summary(&format!("{long}\n{long}"));
+        assert_eq!(lines, 2);
+        assert_eq!(text.len(), 2 * (MAX_SUMMARY_LINE_CHARS + 1));
+        let many = (0..50)
+            .map(|_| "y".repeat(400))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (text, _) = sanitize_summary(&many);
+        assert!(text.len() <= tool_jobs::MAX_SUMMARY_BYTES);
+    }
+
+    #[test]
+    fn the_recall_hint_is_a_hash() {
+        assert_eq!(
+            recall_hash("rtk recall 0f49b8bbb463\n").as_deref(),
+            Some("0f49b8bbb463")
+        );
+        assert_eq!(recall_hash("rtk recall 0f4"), None);
+        assert_eq!(recall_hash("rtk recall ; rm"), None);
+        assert_eq!(recall_hash("otra cosa"), None);
+    }
+
+    /// L-410: un enlace, un FIFO o un archivo con dos nombres que dejó el agente no se leen ni se
+    /// montan.
+    #[test]
+    fn only_regular_files_are_read_or_mounted() {
+        let dir = tempfile::tempdir().unwrap();
+        let regular = dir.path().join("full.log");
+        std::fs::write(&regular, b"0123456789").unwrap();
+        assert_eq!(read_regular(&regular, 4).as_deref(), Some(&b"0123"[..]));
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&regular, &link).unwrap();
+        assert!(read_regular(&link, 100).is_none());
+        let hard = dir.path().join("hard");
+        std::fs::hard_link(&regular, &hard).unwrap();
+        assert!(read_regular(&hard, 100).is_none());
+        let fifo = dir.path().join("fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(read_regular(&fifo, 100).is_none());
+
+        let run = RunId::from_uuid(Uuid::from_u128(3));
+        let tool = RunPaths::new(dir.path(), run).spool.join(TOOL_DIR);
+        std::fs::create_dir_all(&tool).unwrap();
+        assert!(recall_db_for(dir.path(), run).is_none());
+        std::os::unix::fs::symlink("/etc/passwd", tool.join(RECALL_DB)).unwrap();
+        assert!(recall_db_for(dir.path(), run).is_none());
+        std::fs::remove_file(tool.join(RECALL_DB)).unwrap();
+        std::fs::write(tool.join(RECALL_DB), b"sqlite").unwrap();
+        assert_eq!(recall_db_for(dir.path(), run), Some(tool.join(RECALL_DB)));
+    }
+
+    #[test]
+    fn tenant_and_ids_build_the_log_key() {
+        let key = tool_jobs::log_key(TenantId::INTERNAL, Uuid::from_u128(7));
+        assert_eq!(
+            key.as_str(),
+            "traces/00000000-0000-0000-0000-000000000001/tools/00000000-0000-0000-0000-000000000007.log"
+        );
+    }
+}
