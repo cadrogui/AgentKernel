@@ -123,7 +123,7 @@ fn failed_check_suite_updates_the_pr_issue_with_failed_checks() {
     );
     let Decision::UpdateIssue {
         rule,
-        fingerprint,
+        target,
         role,
         class,
         summary,
@@ -133,7 +133,7 @@ fn failed_check_suite_updates_the_pr_issue_with_failed_checks() {
         panic!("se esperaba update_issue");
     };
     assert_eq!(rule, "ci-failed-on-pr");
-    assert_eq!(fingerprint, "github:pr:acme/api#12");
+    assert_eq!(target.fingerprint(), Some("github:pr:acme/api#12"));
     assert_eq!((role.as_str(), class.as_str()), ("dev", "ci"));
     assert_eq!(summary["seq"], 7);
     assert_eq!(summary["fields"]["payload.checks_url"], "https://ci/1");
@@ -400,6 +400,90 @@ fn invalid_tables_fail_at_startup() {
                 Some(ConfigError::Parse(_) | ConfigError::Rule { .. } | ConfigError::Window { .. })
             ),
             "caso {i} debería fallar:\n{text}"
+        );
+    }
+}
+
+/// E7-S4: un comentario humano va al issue por id (los pedidos de un operador no tienen huella).
+/// Sin mención respeta la ventana del rol; con mención es urgente y cuenta como mención humana.
+#[test]
+fn human_comments_target_the_issue_by_id_and_mentions_skip_the_window() {
+    let issue = Uuid::from_u128(42);
+    for path in [fixtures().join("routing.toml"), production_table_path()] {
+        let router = Router::load(&path).unwrap();
+        let comment = |mention: bool| {
+            event(
+                EventSource::Slack,
+                "comment.human",
+                Subject::default(),
+                serde_json::json!({"issue_id": issue, "role": "dev", "text": "ojo", "mention": mention}),
+            )
+        };
+        let Decision::UpdateIssue {
+            rule,
+            target,
+            class,
+            human_mention,
+            summary,
+            ..
+        } = router.route(&comment(false), 1)
+        else {
+            panic!("se esperaba update_issue");
+        };
+        assert_eq!(rule, "human-comment");
+        assert_eq!(target, ak_rules::UpdateTarget::Issue(issue));
+        assert!(!human_mention);
+        assert_eq!(router.window_secs("dev", &class), 600);
+        assert_eq!(summary["fields"]["payload.text"], "ojo");
+        let Decision::UpdateIssue {
+            rule,
+            class,
+            human_mention,
+            ..
+        } = router.route(&comment(true), 2)
+        else {
+            panic!("se esperaba update_issue");
+        };
+        assert_eq!(rule, "human-comment-mention");
+        assert!(human_mention);
+        assert_eq!(router.window_secs("dev", &class), 0);
+        // Un id que no es uuid: la regla no aplica.
+        let bad = event(
+            EventSource::Slack,
+            "comment.human",
+            Subject::default(),
+            serde_json::json!({"issue_id": "no-es-uuid", "role": "dev", "mention": false}),
+        );
+        assert_eq!(router.route(&bad, 3), Decision::Unmatched);
+    }
+}
+
+#[test]
+fn issue_target_is_only_for_update_issue_and_excludes_fingerprint() {
+    let rule = |extra: &str, action: &str| {
+        format!(
+            "[[rule]]\nname = \"r\"\nkind = \"comment.human\"\naction = \"{action}\"\nrole = \"dev\"\n\
+             priority = 1\nrisk = \"R1\"\nclass = \"c\"\n{extra}\n"
+        )
+    };
+    assert!(Router::from_toml(&rule("issue = \"{payload.issue_id}\"", "update_issue")).is_ok());
+    for (extra, action) in [
+        (
+            "issue = \"{payload.issue_id}\"\nfingerprint = \"x\"",
+            "update_issue",
+        ),
+        ("issue = \"{payload.issue_id}\"", "annotate"),
+        (
+            "issue = \"{payload.issue_id}\"\ntitle = \"t\"",
+            "create_issue",
+        ),
+    ] {
+        assert!(
+            matches!(
+                Router::from_toml(&rule(extra, action)),
+                Err(ConfigError::Rule { .. })
+            ),
+            "{action}: {extra}"
         );
     }
 }

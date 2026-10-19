@@ -7,9 +7,16 @@
 # La key se crea con `akctl key create --owner <humano> --scopes approve` (rol administrativo)
 # y se carga en `AK_APPROVER_KEY_<NOMBRE>` o en un archivo indicado por `AK_APPROVER_KEY_<NOMBRE>_FILE`.
 # Sin `key_env`, ese humano no puede decidir desde Slack (usa `akctl approve`).
+#
+# `commands` (E7-S4, ADR-0060; por defecto, ninguno) dice qué puede hacer esa persona con `/ak`
+# y si su texto libre en el hilo de un issue llega al agente como comentario (`comment`).
+# `pause`, `resume` y `breaker_reset` van con la key personal de `key_env`, que entonces
+# necesita también el scope `operate` (`--scopes approve,operate`); `status`, `budget` y
+# `comment`, con la key del adaptador.
 
 [[approvers]]
 slack_team_id = "T0123ABCD"
 slack_user_id = "U0456EFGH"
 human = "mikel"
 key_env = "AK_APPROVER_KEY_MIKEL"
+commands = ["status", "budget", "pause", "resume", "breaker_reset", "comment"]

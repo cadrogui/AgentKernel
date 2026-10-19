@@ -188,6 +188,16 @@ async fn new_issue(pool: &PgPool, tenant: TenantId, title: &str) -> IssueRecord 
     issue
 }
 
+/// Issue pedido y en cola (`open → queued`), sin job.
+async fn queued_issue(pool: &PgPool, tenant: TenantId, title: &str) -> IssueRecord {
+    let issue = new_issue(pool, tenant, title).await;
+    let mut conn = pool.acquire().await.unwrap();
+    issues::apply(&mut conn, issue.id, IssueEvent::MarkActionable)
+        .await
+        .unwrap();
+    issue
+}
+
 /// Issue arrendado con su job y una corrida abierta con un asiento en el ledger.
 async fn leased_with_run(
     pool: &PgPool,
@@ -1242,6 +1252,60 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
         .await;
     let to_close = to_close["id"].as_str().unwrap().to_owned();
 
+    // E7-S4: un issue en cola (pausa manual), uno pausado por el breaker y el rol con una pausa
+    // del breaker.
+    let queued = queued_issue(&pool, api.tenant, "para pausar").await;
+    let tripped = queued_issue(&pool, api.tenant, "con breaker").await;
+    {
+        let mut conn = api.app.acquire().await.unwrap();
+        issues::pause(
+            &mut conn,
+            tripped.id,
+            issues::PauseReason::ConsecutiveFailures,
+        )
+        .await
+        .unwrap();
+        ak_store::pauses::insert(
+            &mut conn,
+            &ak_store::pauses::NewRolePause {
+                tenant_id: api.tenant,
+                role: "dev".into(),
+                reason: ak_store::pauses::RolePauseReason::TokenSpike,
+                resets_at: None,
+                run_id: None,
+                details: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    // Un presupuesto del tenant: `GET /v1/budgets` lee su consumo como la app.
+    {
+        let mut owner = pool.acquire().await.unwrap();
+        ak_ledger::budgets::set(
+            &mut owner,
+            &ak_ledger::budgets::BudgetSpec {
+                tenant_id: api.tenant,
+                scope: ak_ledger::budgets::BudgetScope::Role,
+                scope_id: "dev".into(),
+                period: ak_ledger::budgets::BudgetPeriod::Day,
+                limit_weighted: 1_000_000,
+                limit_cost_micros: None,
+                soft_pct: 80,
+                hard_pct: 100,
+            },
+            &ak_domain::HumanId::new("ana"),
+        )
+        .await
+        .unwrap();
+    }
+    let via = json!({ "via": { "channel": "slack", "team_id": "T1", "user_id": "U1" } });
+    let comment = json!({
+        "text": "ojo con el timeout",
+        "via": { "channel": "slack", "team_id": "T1", "user_id": "U1",
+                 "conversation": "C0CANAL", "message": "1712345678.000200" }
+    });
+
     // (método, plantilla del OpenAPI, uri real, key, cuerpo, estado esperado)
     let cases: Vec<Case> = vec![
         (
@@ -1966,6 +2030,399 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             None,
             401,
         ),
+        // E7-S4: control humano desde los canales.
+        (
+            Method::POST,
+            "/v1/roles/{name}/pause",
+            "/v1/roles/dev/pause".into(),
+            Some(&read),
+            None,
+            403,
+        ),
+        (
+            Method::POST,
+            "/v1/roles/{name}/pause",
+            "/v1/roles/otro/pause".into(),
+            Some(&operate),
+            None,
+            404,
+        ),
+        (
+            Method::POST,
+            "/v1/roles/{name}/pause",
+            "/v1/roles/no%20valido/pause".into(),
+            Some(&operate),
+            None,
+            400,
+        ),
+        (
+            Method::POST,
+            "/v1/roles/{name}/pause",
+            "/v1/roles/dev/pause".into(),
+            Some(&operate),
+            Some(json!({ "via": { "channel": "fax" } })),
+            422,
+        ),
+        (
+            Method::POST,
+            "/v1/roles/{name}/pause",
+            "/v1/roles/dev/pause".into(),
+            Some(&operate),
+            Some(via.clone()),
+            201,
+        ),
+        (
+            Method::POST,
+            "/v1/roles/{name}/pause",
+            "/v1/roles/dev/pause".into(),
+            Some(&operate),
+            None,
+            200,
+        ),
+        (
+            Method::POST,
+            "/v1/roles/{name}/resume",
+            "/v1/roles/dev/resume".into(),
+            Some(&operate),
+            Some(via.clone()),
+            200,
+        ),
+        (
+            Method::POST,
+            "/v1/roles/{name}/resume",
+            "/v1/roles/dev/resume".into(),
+            Some(&operate),
+            None,
+            409,
+        ),
+        (
+            Method::POST,
+            "/v1/roles/{name}/resume",
+            "/v1/roles/dev/resume".into(),
+            Some(&read),
+            None,
+            403,
+        ),
+        (
+            Method::POST,
+            "/v1/roles/{name}/resume",
+            "/v1/roles/otro/resume".into(),
+            Some(&operate),
+            None,
+            404,
+        ),
+        (
+            Method::POST,
+            "/v1/roles/{name}/resume",
+            "/v1/roles/dev%2A/resume".into(),
+            Some(&operate),
+            None,
+            400,
+        ),
+        (
+            Method::POST,
+            "/v1/roles/{name}/resume",
+            "/v1/roles/dev/resume".into(),
+            Some(&operate),
+            Some(json!({ "via": { "channel": "slack", "user_id": "<!here>" } })),
+            422,
+        ),
+        (
+            Method::POST,
+            "/v1/roles/{name}/breaker/reset",
+            "/v1/roles/dev/breaker/reset".into(),
+            Some(&operate),
+            None,
+            200,
+        ),
+        (
+            Method::POST,
+            "/v1/roles/{name}/breaker/reset",
+            "/v1/roles/dev/breaker/reset".into(),
+            Some(&operate),
+            None,
+            409,
+        ),
+        (
+            Method::POST,
+            "/v1/roles/{name}/breaker/reset",
+            "/v1/roles/dev/breaker/reset".into(),
+            Some(&read),
+            None,
+            403,
+        ),
+        (
+            Method::POST,
+            "/v1/roles/{name}/breaker/reset",
+            "/v1/roles/otro/breaker/reset".into(),
+            Some(&operate),
+            None,
+            404,
+        ),
+        (
+            Method::POST,
+            "/v1/roles/{name}/breaker/reset",
+            "/v1/roles/a%20b/breaker/reset".into(),
+            Some(&operate),
+            None,
+            400,
+        ),
+        (
+            Method::POST,
+            "/v1/roles/{name}/breaker/reset",
+            "/v1/roles/dev/breaker/reset".into(),
+            Some(&operate),
+            Some(json!({ "otro": 1 })),
+            422,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/pause",
+            format!("/v1/issues/{}/pause", queued.id),
+            Some(&read),
+            None,
+            403,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/pause",
+            format!("/v1/issues/{}/pause", issue.id),
+            Some(&operate),
+            None,
+            409,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/pause",
+            format!("/v1/issues/{missing}/pause"),
+            Some(&operate),
+            None,
+            404,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/pause",
+            "/v1/issues/no-uuid/pause".into(),
+            Some(&operate),
+            None,
+            400,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/pause",
+            format!("/v1/issues/{}/pause", queued.id),
+            Some(&operate),
+            Some(json!({ "via": 3 })),
+            422,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/pause",
+            format!("/v1/issues/{}/pause", queued.id),
+            Some(&operate),
+            Some(via.clone()),
+            200,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/breaker/reset",
+            format!("/v1/issues/{}/breaker/reset", queued.id),
+            Some(&operate),
+            None,
+            409,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/resume",
+            format!("/v1/issues/{}/resume", queued.id),
+            Some(&operate),
+            Some(via.clone()),
+            200,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/resume",
+            format!("/v1/issues/{}/resume", queued.id),
+            Some(&operate),
+            None,
+            409,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/resume",
+            format!("/v1/issues/{}/resume", queued.id),
+            Some(&read),
+            None,
+            403,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/resume",
+            format!("/v1/issues/{missing}/resume"),
+            Some(&operate),
+            None,
+            404,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/resume",
+            "/v1/issues/x/resume".into(),
+            Some(&operate),
+            None,
+            400,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/resume",
+            format!("/v1/issues/{}/resume", queued.id),
+            Some(&operate),
+            Some(json!({ "via": { "channel": "slack", "extra": 1 } })),
+            422,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/breaker/reset",
+            format!("/v1/issues/{}/breaker/reset", tripped.id),
+            Some(&operate),
+            Some(via.clone()),
+            200,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/breaker/reset",
+            format!("/v1/issues/{}/breaker/reset", tripped.id),
+            Some(&read),
+            None,
+            403,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/breaker/reset",
+            format!("/v1/issues/{missing}/breaker/reset"),
+            Some(&operate),
+            None,
+            404,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/breaker/reset",
+            "/v1/issues/x/breaker/reset".into(),
+            Some(&operate),
+            None,
+            400,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/breaker/reset",
+            format!("/v1/issues/{}/breaker/reset", tripped.id),
+            Some(&operate),
+            Some(json!([])),
+            422,
+        ),
+        (
+            Method::GET,
+            "/v1/budgets",
+            "/v1/budgets".into(),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/budgets",
+            "/v1/budgets".into(),
+            None,
+            None,
+            401,
+        ),
+        (
+            Method::GET,
+            "/v1/budgets",
+            "/v1/budgets".into(),
+            Some(&approve),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/threads/{channel}",
+            "/v1/threads/slack?conversation=C0CANAL&thread=1712345678.000100".into(),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/threads/{channel}",
+            "/v1/threads/slack?conversation=C0CANAL&thread=1.2".into(),
+            Some(&read),
+            None,
+            404,
+        ),
+        (
+            Method::GET,
+            "/v1/threads/{channel}",
+            "/v1/threads/slack?conversation=C0CANAL".into(),
+            Some(&read),
+            None,
+            400,
+        ),
+        (
+            Method::GET,
+            "/v1/threads/{channel}",
+            "/v1/threads/slack?conversation=C0CANAL&thread=1.2".into(),
+            None,
+            None,
+            401,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/comments",
+            format!("/v1/issues/{}/comments", queued.id),
+            Some(&operate),
+            Some(comment.clone()),
+            201,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/comments",
+            format!("/v1/issues/{}/comments", queued.id),
+            Some(&operate),
+            Some(comment.clone()),
+            200,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/comments",
+            format!("/v1/issues/{}/comments", queued.id),
+            Some(&read),
+            Some(comment.clone()),
+            403,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/comments",
+            format!("/v1/issues/{missing}/comments"),
+            Some(&operate),
+            Some(comment.clone()),
+            404,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/comments",
+            "/v1/issues/x/comments".into(),
+            Some(&operate),
+            Some(comment.clone()),
+            400,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/comments",
+            format!("/v1/issues/{}/comments", queued.id),
+            Some(&operate),
+            Some(json!({ "text": "   " })),
+            422,
+        ),
     ];
 
     let mut exercised = BTreeSet::new();
@@ -2344,4 +2801,99 @@ async fn objectives_are_human_defined_and_linked_from_issues(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(count, 1);
+}
+
+/// E7-S4 (ADR-0060): pausar, reanudar y resetear son acciones humanas con el dueño de la key como
+/// humano y `via` solo como auditoría; sin conexión de operador, 503. Un comentario queda como
+/// `comment.human` con su autor y no se duplica al reintentar el mismo mensaje del canal.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn channel_controls_record_the_key_owner_and_comments_are_deduplicated(pool: PgPool) {
+    let api = Api::new(&pool).await;
+    let operate = api.key(api.tenant, "mikel", &[Scope::Operate]).await;
+    let via = json!({ "via": { "channel": "slack", "team_id": "T1", "user_id": "U1" } });
+
+    let (status, body) = api
+        .call(
+            Method::POST,
+            "/v1/roles/dev/pause",
+            Some(&operate),
+            Some(via.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let paused: Value = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE kind = 'role.paused' AND tenant_id = $1",
+    )
+    .bind(api.tenant.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(paused["human"], "mikel");
+    assert_eq!(paused["reason"], "manual");
+    assert_eq!(paused["via"]["user_id"], "U1");
+    let mut conn = api.app.acquire().await.unwrap();
+    let now = db_now(&pool).await;
+    assert!(
+        ak_store::pauses::is_paused(&mut conn, api.tenant, "dev", now)
+            .await
+            .unwrap()
+    );
+    drop(conn);
+
+    // Otro tenant no ve la pausa.
+    let other = TenantId::from_uuid(Uuid::now_v7());
+    let mut conn = api.app.acquire().await.unwrap();
+    assert!(
+        !ak_store::pauses::is_paused(&mut conn, other, "dev", now)
+            .await
+            .unwrap()
+    );
+    drop(conn);
+
+    // Sin la conexión de operador, la API no puede pausar.
+    let no_operator = ak_api::router(ApiState {
+        pool: api.app.clone(),
+        roles: Arc::from(Vec::new()),
+        traces: None,
+        operator: None,
+    });
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/roles/dev/resume")
+        .header("authorization", format!("Bearer {operate}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = no_operator.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let issue = queued_issue(&pool, api.tenant, "comentado").await;
+    let comment = json!({
+        "text": "  ojo con el timeout  ",
+        "mention": true,
+        "via": { "channel": "slack", "team_id": "T1", "user_id": "U1",
+                 "conversation": "C1", "message": "1.1" }
+    });
+    let uri = format!("/v1/issues/{}/comments", issue.id);
+    let (status, first) = api
+        .call(Method::POST, &uri, Some(&operate), Some(comment.clone()))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let (status, again) = api
+        .call(Method::POST, &uri, Some(&operate), Some(comment))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["event_id"], again["event_id"]);
+    let (source, payload): (String, Value) = sqlx::query_as(
+        "SELECT source::text, payload FROM events WHERE kind = 'comment.human' AND tenant_id = $1",
+    )
+    .bind(api.tenant.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(source, "slack");
+    assert_eq!(payload["text"], "ojo con el timeout");
+    assert_eq!(payload["mention"], true);
+    assert_eq!(payload["by"], "mikel");
+    assert_eq!(payload["role"], "dev");
+    assert_eq!(payload["issue_id"], issue.id.as_uuid().to_string());
 }

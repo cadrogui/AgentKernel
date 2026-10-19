@@ -286,4 +286,29 @@ impl SlackWeb {
         .await
         .map(|_| ())
     }
+
+    /// `chat.postEphemeral` con bloques propios (respuestas de `/ak`, E7-S4): titular nuestro
+    /// en mrkdwn y datos en `plain_text`, sin parseo ni menciones.
+    pub async fn post_ephemeral_blocks(
+        &self,
+        channel: &str,
+        user: &str,
+        text: &str,
+        blocks: &Value,
+    ) -> Result<(), SlackError> {
+        self.call(
+            "chat.postEphemeral",
+            &self.bot_token,
+            &json!({
+                "channel": channel,
+                "user": user,
+                "text": text,
+                "blocks": blocks,
+                "parse": "none",
+                "link_names": false,
+            }),
+        )
+        .await
+        .map(|_| ())
+    }
 }
