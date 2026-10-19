@@ -21,6 +21,7 @@ pub mod merges;
 pub mod objectives;
 pub mod planning;
 pub mod quota;
+pub mod tools;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -81,6 +82,10 @@ pub enum SchedulerError {
     },
     #[error("duración fuera de rango: {0:?}")]
     DurationOutOfRange(Duration),
+    /// Una corrida que delega una herramienta larga se cierra con `finish_awaiting_tool`, que
+    /// registra la herramienta en la misma transacción (sin ella, nadie despertaría al issue).
+    #[error("la corrida {job_id} delegó una herramienta: se cierra con finish_awaiting_tool")]
+    ToolRequestRequired { job_id: JobId },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -220,6 +225,12 @@ pub enum JobOutcome {
     Completed,
     /// Salió pidiendo una acción R3. Issue → `waiting_approval`.
     AwaitingApproval,
+    /// Salió delegando una herramienta larga (E3-S4). Issue → `awaiting_tool`. Solo lo informa
+    /// el worker: el cierre es `finish_awaiting_tool`.
+    AwaitingTool,
+    /// El issue encadenó demasiadas herramientas largas seguidas (E3-S4): no reintentable. Job
+    /// → `failed`, issue → `blocked` con `tool_limit`.
+    ToolLimit,
     /// La corrida del agente falló con artefacto. Issue → `verifying` (cuentan los verificadores).
     Failed,
     /// Presupuesto agotado. Job → `cancelled`, issue → `paused` (no se re-arrienda solo).
@@ -923,9 +934,15 @@ impl Scheduler {
                 RunEvent::AbortBudget,
                 RunOutcome::AbortedBudget,
             ),
-            JobOutcome::ContextError | JobOutcome::CredentialDenied => {
+            JobOutcome::AwaitingTool => {
+                tx.rollback().await?;
+                return Err(SchedulerError::ToolRequestRequired { job_id: job.id });
+            }
+            JobOutcome::ContextError | JobOutcome::CredentialDenied | JobOutcome::ToolLimit => {
                 let reason = if outcome == JobOutcome::ContextError {
                     BlockReason::ContextError
+                } else if outcome == JobOutcome::ToolLimit {
+                    BlockReason::ToolLimit
                 } else {
                     BlockReason::CredentialDenied
                 };

@@ -347,6 +347,9 @@ async fn app_cannot_append_reserved_kinds_or_dedupe_keys(pool: PgPool) {
         // E6-S3: un agente no fabrica una decisión humana en el log.
         ("approval.granted", format!("a:{victim}")),
         ("nada", format!("approval.granted:{victim}")),
+        // E3-S4: un agente no fabrica el resultado de su herramienta larga.
+        ("tool.completed", format!("t:{victim}")),
+        ("nada", format!("tool.completed:{victim}")),
     ] {
         let mut e = unknown(kind);
         e.source = ak_domain::EventSource::Internal;
@@ -363,9 +366,10 @@ async fn app_cannot_append_reserved_kinds_or_dedupe_keys(pool: PgPool) {
             "SELECT count(*) FROM events
              WHERE kind LIKE 'bus.%' OR kind LIKE 'router.%' OR kind LIKE 'agent.%'
                 OR kind LIKE 'credential.%' OR kind LIKE 'broker.%' OR kind LIKE 'approval.%'
+                OR kind LIKE 'tool.%'
                 OR dedupe_key LIKE 'router.%' OR dedupe_key LIKE 'agent.%'
                 OR dedupe_key LIKE 'credential.%' OR dedupe_key LIKE 'broker.%'
-                OR dedupe_key LIKE 'approval.%'"
+                OR dedupe_key LIKE 'approval.%' OR dedupe_key LIKE 'tool.%'"
         )
         .await,
         0
