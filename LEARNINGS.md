@@ -1553,12 +1553,12 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un test del worker con eventos ruteados que espera `runs.len() == 1` en el primer `tick`.
 - Aplicaciones: 1 (E4-S7)
 
-### L-643 · Agregué un test con `cat >> archivo <<EOF` · 2026-10-19 · estado: ACTIVA
+### L-643 · Agregué un test con `cat >> archivo <<EOF` · 2026-10-19 · estado: PROMOVIDA
 - Síntoma: en E4-S7 sumé un test a `crates/drivers/tests/factory.rs` con un here-doc de shell. La guarda no lo rechazó, pero va contra la convención del worktree (L-016, L-182).
 - Causa raíz: apuro por agregar al final de un archivo largo sin abrirlo con Edit.
 - Regla: todo archivo del repo se edita con Edit/Write (o `python3 -` con reemplazos verificados), también para agregar al final.
 - Trigger: el impulso de usar `cat >>`, `tee -a` o `echo >>` sobre un archivo del worktree.
-- Aplicaciones: 2 (E4-S7, QA E4-S7: lo repetí al sumar un test a `factory.rs`)
+- Aplicaciones: 3 (E4-S7, QA E4-S7: lo repetí al sumar un test a `factory.rs`; E3-S4: sumé el test de docker a `sandbox_docker.rs` con `cat >>`). Ya es doctrina en CLAUDE.md ("Agente en un worktree aislado"): PROMOVIDA.
 
 ### L-670 · Habilitar un proveedor pago lo dejó usable fuera del failover · 2026-10-19 · estado: ACTIVA
 - Síntoma: QA de E4-S7. Al implementar `anthropic_api` (antes `NotImplemented`) la fábrica aceptaba el perfil API como primero del rol o como `fallback_profile`, y el plan de reintento de una corrida de failover cortada por un 529 sin fallback pedía otra vez el perfil API. Así una corrida no crítica, sin registro en `quota_failovers` ni tope, podía facturar por token.
@@ -1636,3 +1636,32 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: un estado de reintento de un solo hueco solo lo consume o lo reemplaza el camino que reintenta; los envíos de otro camino (digest, que no se reintenta) lo dejan intacto. Un test intercala el otro envío entre el fallo y el reintento.
 - Trigger: un `Option<...>` de "pendiente" en un canal o cliente usado desde más de una rama de un `select!`.
 - Aplicaciones: 1 (QA E7-S6)
+
+### L-620 · `rtk recall` estaba apagado en silencio dentro de la imagen · 2026-10-19 · estado: ACTIVA
+- Síntoma (E3-S4): en `ak-sandbox`, `rtk recall --list` respondía `(no recall entries)` aunque `rtk test` recortara una salida fallida, y nunca imprimía la pista `[full output: rtk recall <hash>]`. Con `RTK_RECALL_DB=/tmp/r.db` aparecían las entradas.
+- Causa raíz: la base de `rtk recall` va por defecto al directorio de datos de RTK (`~/.local/share/rtk`), que el `Dockerfile` deja de root (0755) para que `agent` no toque la confianza de los filtros (L-011). RTK no puede crear la base y sigue sin avisar. Es la misma familia que L-450 (`RTK_DB_PATH`).
+- Regla: toda base o archivo que RTK escribe en ejecución va a `~/.cache/rtk` con su variable en el `ENV` de la imagen (`RTK_DB_PATH`, `RTK_TEE_DIR`, `RTK_RECALL_DB`), y una función nueva de RTK se prueba como `agent` en la imagen (no solo en el host) antes de apoyarse en ella.
+- Trigger: usar una función de RTK que guarda estado (`recall`, `tee`, `gain`, `learn`) dentro del sandbox; un bump de RTK.
+- Aplicaciones: 1 (E3-S4)
+
+### L-621 · RTK guarda para `rtk recall` solo lo que falló, y no desde `rtk pipe` de tests · 2026-10-19 · estado: ACTIVA
+- Síntoma (E3-S4): el primer diseño resumía con `rtk pipe -f cargo-test` y esperaba la pista de recall; el test de docker falló porque `tool_jobs.recall_hash` quedaba vacío. `rtk pipe -f cargo-test` no guarda la salida (solo lo hizo con miles de "issues"), y `rtk test` solo guarda si el comando sale con código distinto de 0 (`tee_on_success = false`).
+- Causa raíz: supuse el comportamiento de `recall` por el texto de `--help` sin probar qué comandos y qué códigos lo disparan.
+- Regla: antes de apoyarse en un efecto de RTK, probarlo en la imagen con el mismo comando, la misma salida y el mismo código de salida que va a ver en producción, y dejar el caso en un test de docker. Para que `rtk recall` tenga la salida de un comando ya corrido: `rtk test sh -c "head -c <max> <log>; exit <código>"`.
+- Trigger: un dato que se espera "que RTK deje" (pista, historial, ahorro) en un test o en L2.
+- Aplicaciones: 1 (E3-S4)
+
+### L-622 · `rtk test` de otra versión no pasa los posicionales de `sh -c` y responde en blanco · 2026-10-19 · estado: ACTIVA
+- Síntoma (E3-S4): en modo host (RTK 0.46 de la Mac, no el 1.0.1 de la imagen), `rtk test sh -c '... "$1" ...' ak-tool <args>` corrió sin argumentos (`exit: : numeric argument required`), y otra variante dejó un resumen de un renglón vacío que tapó la cola del log.
+- Causa raíz: el script del sandbox también corre en el host con el RTK que haya en el `PATH`; versiones distintas arman el comando distinto, y `[ -s archivo ]` acepta un archivo con solo un salto de línea.
+- Regla: a RTK se le pasa un solo argumento ya armado (valores numéricos o elegidos por el worker, nunca del agente) y su salida cuenta solo si tiene algún carácter visible (`grep -q '[^[:space:]]'`); si no, el respaldo (la cola del log).
+- Trigger: un script que llama a RTK y corre tanto en la imagen como en el host.
+- Aplicaciones: 1 (E3-S4)
+
+### L-623 · Lo que escribió `head` antes de un SIGKILL no llega al archivo · 2026-10-19 · estado: ACTIVA
+- Síntoma (E3-S4): el test de plazo vencido esperaba ver en el resumen lo que el comando imprimió antes de colgarse (`echo empieza; sleep 30`); el log quedó vacío.
+- Causa raíz: `head -c` escribe con búfer de stdio; al vencer el plazo el worker mata el grupo (o el contenedor) con SIGKILL y el búfer se pierde.
+- Regla: una herramienta cortada por plazo informa `timed_out` sin prometer salida parcial; si hiciera falta, el lector escribe sin búfer (`dd` por bloques) y el test lo pide explícitamente.
+- Trigger: un test que lee lo que dejó un proceso matado por tope.
+- Aplicaciones: 1 (E3-S4)
+
