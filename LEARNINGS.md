@@ -1531,3 +1531,31 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: cualquier edición en `crates/api/src`, aunque sea un comentario, va seguida de `just openapi` antes de correr los tests.
 - Trigger: `sed` o una edición de texto sobre un `///` en `crates/api`.
 - Aplicaciones: 1 (QA de E5-S4)
+
+### L-640 · Un tope "por hold" contado por fila de `role_holds` se reabre con cada rechazo · 2026-10-19 · estado: ACTIVA
+- Síntoma: al diseñar `max_runs_per_hold` (E4-S7), contar las corridas por `hold_id` dejaba volver a gastar el cupo: `hold_after_usage_limit` inserta un hold nuevo en cada rechazo repetido de la misma caída.
+- Causa raíz: los holds son append-only y "vale la última fila"; una pausa larga son varias filas contiguas, no una.
+- Regla: un tope por pausa se cuenta por tramo (cadena de filas `exhausted` donde cada una nace antes de que venza la anterior, `role_hold_stretch_seq`) y se guarda el inicio del tramo en la fila del registro (`quota_failovers.stretch_seq`), con un índice único `(tramo, slot)` de respaldo. Un test repite el rechazo y verifica que el cupo no se reabre.
+- Trigger: un tope "por pausa", "por hold" o "por incidente" sobre una tabla append-only donde una misma situación genera varias filas.
+- Aplicaciones: 1 (E4-S7)
+
+### L-641 · Las credenciales del broker se agregaban después del filtro del proveedor · 2026-10-19 · estado: ACTIVA
+- Síntoma: al sumar el perfil API (E4-S7), una clave inyectada como `ANTHROPIC_API_KEY` en `RunRequest::credentials` habría llegado también a una corrida por suscripción si el worker se equivocaba de perfil, y la CLI habría facturado por token.
+- Causa raíz: el arnés confiaba solo en la lista negra del catálogo (ADR-0048); el proveedor no tenía voz sobre lo que llega del broker.
+- Regla: el filtro de lo que entra al proceso es también del proveedor (`ProviderAdapter::admits_credential`, por defecto niega todo nombre que cambie de proveedor). Una credencial con un nombre reservado se emite con un `kind` propio (`anthropic_api_key`) y el worker elige el nombre solo para el perfil que la necesita.
+- Trigger: una credencial nueva que tiene que llegar con un nombre de la lista negra, o un proveedor nuevo en la fábrica.
+- Aplicaciones: 1 (E4-S7)
+
+### L-642 · Una alerta `warning` no corre en la misma vuelta: la clase `incident` tiene ventana · 2026-10-19 · estado: ACTIVA
+- Síntoma: el e2e del failover esperaba una corrida tras una alerta de Alertmanager con `severity = "warning"` y la vuelta terminó con `scheduled: 1` y ninguna corrida.
+- Causa raíz: la regla `incident` usa `class = "incident"`, que tiene una ventana de coalescing en la tabla de referencia; el job nace con `not_before` en el futuro. Solo `incident-critical` (`class = "urgent"`) corre al instante.
+- Regla: en tests del worker que necesitan correr en la vuelta, usar eventos de una clase sin ventana (alerta `critical`, `issue.requested`) o mirar las `[[window]]` de `crates/rules/fixtures/routing.toml` antes de elegir el evento.
+- Trigger: un test del worker con eventos ruteados que espera `runs.len() == 1` en el primer `tick`.
+- Aplicaciones: 1 (E4-S7)
+
+### L-643 · Agregué un test con `cat >> archivo <<EOF` · 2026-10-19 · estado: ACTIVA
+- Síntoma: en E4-S7 sumé un test a `crates/drivers/tests/factory.rs` con un here-doc de shell. La guarda no lo rechazó, pero va contra la convención del worktree (L-016, L-182).
+- Causa raíz: apuro por agregar al final de un archivo largo sin abrirlo con Edit.
+- Regla: todo archivo del repo se edita con Edit/Write (o `python3 -` con reemplazos verificados), también para agregar al final.
+- Trigger: el impulso de usar `cat >>`, `tee -a` o `echo >>` sobre un archivo del worktree.
+- Aplicaciones: 1 (E4-S7)

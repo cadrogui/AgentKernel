@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use ak_domain::{QuotaGate, TenantId, WindowThresholds};
+use ak_domain::{
+    FailoverPolicy, MAX_FAILOVER_RUNS_PER_HOLD, QuotaGate, TenantId, WindowThresholds,
+};
 use ak_drivers::{SandboxEnv, TraceLimits};
 use ak_scheduler::{Bulkheads, DEFAULT_AGING_PER_MINUTE, RoleCachePolicy, TtlPolicy};
 use ak_supervisor::{CLIENT_ENV, DockerSettings};
@@ -177,6 +179,8 @@ pub struct WorkerConfig {
     /// Umbrales del `QuotaGate` (E4-S6, ADR-0033 §1): los del código, o los de
     /// `AK_QUOTA_POLICY_FILE` (por defecto `policies/quota.toml`, opcional y protegido).
     pub quota_gate: QuotaGate,
+    /// `[failover]` del mismo archivo (E4-S7, ADR-0059): apagado sin el archivo o sin la sección.
+    pub quota_failover: FailoverPolicy,
     /// Tope de contexto acumulado para reanudar una sesión (`AK_RESUME_MAX_CONTEXT_TOKENS`,
     /// 60000, máx. 1000000; 0 apaga la reanudación). E4-S4, ADR-0051.
     pub resume_max_context_tokens: u64,
@@ -482,7 +486,7 @@ impl WorkerConfig {
             }
         }
 
-        let quota_gate = load_quota_gate(get("AK_QUOTA_POLICY_FILE"))?;
+        let (quota_gate, quota_failover) = load_quota_policy(get("AK_QUOTA_POLICY_FILE"))?;
         let resume_max_context_tokens = number(
             "AK_RESUME_MAX_CONTEXT_TOKENS",
             DEFAULT_RESUME_MAX_CONTEXT_TOKENS,
@@ -501,6 +505,7 @@ impl WorkerConfig {
             credentials_dir,
             static_credentials: SandboxEnv::new(),
             quota_gate,
+            quota_failover,
             worker_id: get("AK_WORKER_ID")
                 .unwrap_or_else(|| format!("ak-worker-{}", std::process::id())),
             tenant,
@@ -967,9 +972,16 @@ mod tests {
 struct QuotaPolicyFile {
     five_hour: Option<WindowFile>,
     weekly: Option<WindowFile>,
-    /// Lo lee E4-S7 (failover a la API); acá solo se acepta.
-    #[serde(rename = "failover")]
-    _failover: Option<toml::Table>,
+    failover: Option<FailoverFile>,
+}
+
+/// `[failover]` (E4-S7, ADR-0035 §4): apagado salvo `critical_to_api = true`.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FailoverFile {
+    #[serde(default)]
+    critical_to_api: bool,
+    max_runs_per_hold: Option<u32>,
 }
 
 #[derive(serde::Deserialize)]
@@ -984,6 +996,12 @@ struct WindowFile {
 /// nombrado a propósito tiene que existir. Valores fuera de `0 < warn < reserve ≤ 1` o una
 /// ventana de diferimiento de más de 6 h no arrancan.
 pub fn load_quota_gate(path: Option<String>) -> Result<QuotaGate, ConfigError> {
+    load_quota_policy(path).map(|(gate, _)| gate)
+}
+
+/// Umbrales y `[failover]` de `policies/quota.toml` (mismas reglas de archivo que
+/// [`load_quota_gate`]).
+pub fn load_quota_policy(path: Option<String>) -> Result<(QuotaGate, FailoverPolicy), ConfigError> {
     let explicit = path.is_some();
     let path = path.unwrap_or_else(|| DEFAULT_QUOTA_POLICY_FILE.to_owned());
     let invalid = |value: String| ConfigError::Invalid {
@@ -993,15 +1011,33 @@ pub fn load_quota_gate(path: Option<String>) -> Result<QuotaGate, ConfigError> {
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !explicit => {
-            return Ok(QuotaGate::default());
+            return Ok((QuotaGate::default(), FailoverPolicy::default()));
         }
         Err(e) => return Err(invalid(format!("{path}: {e}"))),
     };
-    parse_quota_gate(&text).map_err(|e| invalid(format!("{path}: {e}")))
+    parse_quota_policy(&text).map_err(|e| invalid(format!("{path}: {e}")))
 }
 
 pub fn parse_quota_gate(text: &str) -> Result<QuotaGate, String> {
+    parse_quota_policy(text).map(|(gate, _)| gate)
+}
+
+pub fn parse_quota_policy(text: &str) -> Result<(QuotaGate, FailoverPolicy), String> {
     let file: QuotaPolicyFile = toml::from_str(text).map_err(|e| e.to_string())?;
+    let mut failover = FailoverPolicy::default();
+    if let Some(f) = file.failover {
+        failover.critical_to_api = f.critical_to_api;
+        if let Some(max) = f.max_runs_per_hold {
+            failover.max_runs_per_hold = u8::try_from(max)
+                .ok()
+                .filter(|m| (1..=MAX_FAILOVER_RUNS_PER_HOLD).contains(m))
+                .ok_or_else(|| {
+                    format!(
+                        "[failover]: max_runs_per_hold fuera de 1..={MAX_FAILOVER_RUNS_PER_HOLD}"
+                    )
+                })?;
+        }
+    }
     let mut gate = QuotaGate::default();
     for (name, src, dst) in [
         ("five_hour", file.five_hour, &mut gate.five_hour),
@@ -1025,7 +1061,7 @@ pub fn parse_quota_gate(text: &str) -> Result<QuotaGate, String> {
             defer_window: defer,
         };
     }
-    Ok(gate)
+    Ok((gate, failover))
 }
 
 #[cfg(test)]
@@ -1042,6 +1078,34 @@ mod quota_policy_tests {
         assert!(parse_quota_gate("[five_hour]\nreserve = 1.5\n").is_err());
         assert!(parse_quota_gate("[otra]\nwarn = 0.5\n").is_err());
         assert!(parse_quota_gate("[failover]\ncritical_to_api = true\n").is_ok());
+        // E4-S7: apagado por defecto, tope 2, acotado a 1..=10 y sin claves desconocidas.
+        let (_, off) = parse_quota_policy("[weekly]\nwarn = 0.6\n").unwrap();
+        assert_eq!(off, FailoverPolicy::default());
+        assert!(!off.critical_to_api);
+        let (_, on) = parse_quota_policy("[failover]\ncritical_to_api = true\n").unwrap();
+        assert!(on.critical_to_api);
+        assert_eq!(on.max_runs_per_hold, 2);
+        let (_, three) =
+            parse_quota_policy("[failover]\ncritical_to_api = true\nmax_runs_per_hold = 3\n")
+                .unwrap();
+        assert_eq!(three.max_runs_per_hold, 3);
+        for bad in ["0", "11", "1000"] {
+            assert!(
+                parse_quota_policy(&format!("[failover]\nmax_runs_per_hold = {bad}\n")).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(parse_quota_policy("[failover]\ncritical_to_api = \"si\"\n").is_err());
+        assert!(parse_quota_policy("[failover]\notra = 1\n").is_err());
+        // El ejemplo del repo (borrador) parsea y deja el failover apagado.
+        let example = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../policies/quota.toml.example"),
+        )
+        .unwrap();
+        let (_, ex) = parse_quota_policy(&example).unwrap();
+        assert!(!ex.critical_to_api);
+        assert_eq!(ex.max_runs_per_hold, 2);
         assert_eq!(load_quota_gate(None).unwrap(), QuotaGate::default());
         assert!(load_quota_gate(Some("/no/existe/quota.toml".into())).is_err());
     }

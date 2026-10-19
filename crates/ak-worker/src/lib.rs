@@ -525,6 +525,7 @@ impl Worker {
         scheduler_config.bulkheads = config.bulkheads.clone();
         scheduler_config.cache_by_role = config.cache_by_role.clone();
         scheduler_config.quota = config.quota_gate;
+        scheduler_config.failover = failover_policies(config.quota_failover, &roles);
         for (name, role) in &roles {
             let breaker = breaker_config(&role.breaker, scheduler_config.default_breaker);
             scheduler_config
@@ -533,6 +534,7 @@ impl Worker {
         }
         let scheduler = Scheduler::new(pool.clone(), scheduler_config, metrics);
         scheduler.publish_cache_policies().await?;
+        scheduler.publish_failover_policies().await?;
         let objectives = ObjectiveTracker::new(
             pool.clone(),
             MetricSources::from_url(config.prometheus_url.as_deref())?,
@@ -702,6 +704,10 @@ impl Worker {
         }
         self.recompute_objectives_if_due().await;
         report.scheduled = self.scheduler.schedule_actionable().await?.len();
+        // E4-S7: los críticos que esperan el hold con el failover encendido se avisan.
+        if let Err(err) = self.scheduler.audit_failover().await {
+            tracing::error!(error = %err, "no se pudo revisar el failover a la API");
+        }
         // Roles pausados y presupuestos agotados los excluye el SQL del checkout.
         let roles: Vec<String> = self.roles.keys().cloned().collect();
         loop {
@@ -1206,16 +1212,28 @@ impl Worker {
             let mut conn = self.pool.acquire().await?;
             issue_events::for_job(&mut conn, lease.job_id).await?
         };
-        // Perfil: el que pidió el plan de reintento de la corrida anterior del issue, si el rol
-        // lo declara; si no, el primero (ADR-0030).
+        // Perfil: el del failover a la API si el checkout lo asignó (E4-S7, ya marcado en
+        // `runs.profile` con el motivo); si no, el que pidió el plan de reintento de la corrida
+        // anterior del issue, si el rol lo declara; si no, el primero (ADR-0030).
         let profile_name = {
             let mut conn = self.pool.acquire().await?;
-            let name = runs::retry_profile_for_issue(&mut conn, lease.issue_id)
-                .await?
-                .filter(|name| role.profile(name).is_some())
-                .unwrap_or_else(|| first_profile(&role).spec().name.clone());
-            runs::set_profile(&mut conn, lease.run_id, &name).await?;
-            name
+            match ak_store::failover::profile_for_run(&mut conn, lease.run_id).await? {
+                Some(name) if role.profile(&name).is_some() => name,
+                assigned => {
+                    let name = runs::retry_profile_for_issue(&mut conn, lease.issue_id)
+                        .await?
+                        .filter(|name| role.profile(name).is_some())
+                        .unwrap_or_else(|| first_profile(&role).spec().name.clone());
+                    match assigned {
+                        // La marca del failover no se reescribe (trigger); queda registrado.
+                        Some(api) => {
+                            tracing::error!(run_id = %lease.run_id, profile = %api, "failover a un perfil que el rol no declara: corre con el de siempre");
+                        }
+                        None => runs::set_profile(&mut conn, lease.run_id, &name).await?,
+                    }
+                    name
+                }
+            }
         };
         // Resume vs handoff (E4-S4, ADR-0051): antes de compilar, porque el handoff entra en L2
         // solo si la sesión es nueva.
@@ -1245,7 +1263,7 @@ impl Worker {
         let credentials = if prompt.is_err() {
             Ok(SandboxEnv::new())
         } else {
-            self.issue_credentials(&role, &lease).await?
+            self.issue_credentials(&role, &profile_name, &lease).await?
         };
 
         let paths = match session.workspace_run {
@@ -1415,7 +1433,7 @@ impl Worker {
         }
         // El proceso del agente ya no existe (o se acaba de matar): sus credenciales se
         // revocan antes de cualquier salida de esta función (lease perdido incluido).
-        if !role.credentials.is_empty() {
+        if !role.credentials.is_empty() || api_key_credential(&role, &profile_name).is_some() {
             self.revoke_credentials(lease.run_id).await;
         }
         // El arnés suelta el emisor al terminar; el tope es una red por si no lo hiciera (tras un
@@ -2456,17 +2474,21 @@ impl Worker {
     async fn issue_credentials(
         &self,
         role: &Role,
+        profile_name: &str,
         lease: &Lease,
     ) -> Result<Result<SandboxEnv, String>, WorkerError> {
         let mut env = SandboxEnv::new();
-        if role.credentials.is_empty() {
+        // La clave de la API (E4-S7, ADR-0059) solo en corridas del perfil API.
+        let api_key = api_key_credential(role, profile_name);
+        if role.credentials.is_empty() && api_key.is_none() {
             return Ok(Ok(env));
         }
         let Some(broker) = &self.broker else {
             return Ok(Err("sin broker de credenciales".to_owned()));
         };
         let run_max = role.run_timeout.unwrap_or(self.config.default_run_timeout);
-        for name in &role.credentials {
+        for name in role.credentials.iter().chain(api_key) {
+            let is_api_key = api_key == Some(name);
             let request = ak_broker::IssueRequest {
                 run_id: lease.run_id,
                 name,
@@ -2483,15 +2505,32 @@ impl Worker {
                         ak_drivers::MIN_REDACTED_LEN
                     )));
                 }
+                Ok(issued)
+                    if is_api_key && issued.kind() != ak_drivers::API_KEY_CREDENTIAL_KIND =>
+                {
+                    tracing::warn!(run_id = %lease.run_id, credential = %name, kind = %issued.kind(), "la credencial del perfil API no es una clave de la API");
+                    self.revoke_credentials(lease.run_id).await;
+                    return Ok(Err(format!(
+                        "credencial {name}: el perfil API exige kind = {}",
+                        ak_drivers::API_KEY_CREDENTIAL_KIND
+                    )));
+                }
                 Ok(issued) => {
+                    // La clave de la API va con el nombre que lee la CLI; el catálogo no puede
+                    // nombrar `ANTHROPIC_*` (ADR-0048) y el proveedor la admite solo a ella.
+                    let env_var = if is_api_key {
+                        ak_drivers::API_KEY_ENV
+                    } else {
+                        issued.env_var()
+                    };
                     tracing::info!(
                         run_id = %lease.run_id,
                         credential = %issued.name(),
-                        env_var = %issued.env_var(),
+                        env_var = %env_var,
                         expires_at = %issued.expires_at(),
                         "credencial emitida"
                     );
-                    env.set(issued.env_var(), issued.secret().expose().as_str());
+                    env.set(env_var, issued.secret().expose().as_str());
                 }
                 Err(ak_broker::BrokerError::Store(err)) => {
                     // Lo ya emitido no espera al cierre de la corrida.
@@ -2853,6 +2892,11 @@ impl Worker {
             _ => None,
         };
         let deferred = usage_limit.is_some();
+        // La cuota es la de la suscripción: una corrida por la API (failover, E4-S7) no la toca
+        // ni levanta su hold (ADR-0059 §5).
+        if provider != ak_drivers::ProviderKind::Subscription {
+            return Ok(deferred);
+        }
         // Todos los roles con un perfil del mismo proveedor comparten la cuenta.
         let roles = self
             .roles
@@ -2956,7 +3000,12 @@ async fn build_broker(
 ) -> Result<Option<Arc<ak_broker::Broker>>, WorkerError> {
     let mut names: Vec<&str> = roles
         .values()
-        .flat_map(|r| r.credentials.iter().map(String::as_str))
+        .flat_map(|r| {
+            r.credentials.iter().map(String::as_str).chain(
+                r.api_profile()
+                    .and_then(|p| p.spec().api_key_credential.as_deref()),
+            )
+        })
         .chain(merge_credentials.iter().copied())
         .collect();
     names.sort_unstable();
@@ -3305,6 +3354,32 @@ fn first_profile(role: &Role) -> &Profile {
     role.profiles
         .first()
         .expect("la fábrica rechaza roles sin perfiles")
+}
+
+/// Credencial con la clave de la API si la corrida usa el perfil API del rol (E4-S7).
+fn api_key_credential<'a>(role: &'a Role, profile_name: &str) -> Option<&'a String> {
+    role.profile(profile_name)
+        .filter(|p| p.spec().provider == ak_drivers::ProviderKind::AnthropicApi)
+        .and_then(|p| p.spec().api_key_credential.as_ref())
+}
+
+/// Políticas de failover a publicar (E4-S7, ADR-0059): con `critical_to_api`, una por rol
+/// cargado (perfil API o `None`, que deja el motivo `no_api_profile`); apagado, ninguna.
+fn failover_policies(
+    policy: ak_domain::FailoverPolicy,
+    roles: &BTreeMap<String, Arc<Role>>,
+) -> Vec<ak_store::failover::RoleFailoverPolicy> {
+    if !policy.critical_to_api {
+        return Vec::new();
+    }
+    roles
+        .values()
+        .map(|role| ak_store::failover::RoleFailoverPolicy {
+            role: role.name.clone(),
+            api_profile: role.api_profile().map(|p| p.spec().name.clone()),
+            max_runs_per_hold: policy.max_runs_per_hold,
+        })
+        .collect()
 }
 
 fn role_files(dir: &Path) -> Result<Vec<std::path::PathBuf>, WorkerError> {

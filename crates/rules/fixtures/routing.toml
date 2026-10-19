@@ -389,6 +389,20 @@ action = "ignore"
 reason = "rechazos de cuota sin reinicio repetidos; aviso en tiempo real del canal (E7)"
 
 [[rule]]
+name = "quota-failover"
+kind = "quota.failover"
+source = "internal"
+action = "ignore"
+reason = "incidente crítico corrido por la API con la cuota agotada (E4-S7, ADR-0059); aviso en tiempo real del canal"
+
+[[rule]]
+name = "quota-failover-denied"
+kind = "quota.failover_denied"
+source = "internal"
+action = "ignore"
+reason = "incidente crítico sin failover a la API y el motivo (E4-S7, ADR-0059); aviso en tiempo real del canal"
+
+[[rule]]
 name = "efficiency-digest"
 kind = "efficiency.*"
 source = "internal"

@@ -11,6 +11,8 @@ use uuid::Uuid;
 
 fn spec(name: &str, harness: HarnessKind, provider: ProviderKind) -> ProfileSpec {
     ProfileSpec {
+        api_key_credential: (provider == ProviderKind::AnthropicApi)
+            .then(|| "anthropic-api".to_owned()),
         name: name.to_owned(),
         role: "dev".to_owned(),
         harness,
@@ -78,7 +80,7 @@ fn valid_but_unimplemented_combinations_fail_explicitly() {
     let factory = factory_for(internal_tenant(), "subscription");
     let err = factory
         .build(
-            spec("p", HarnessKind::ClaudeCodeCli, ProviderKind::AnthropicApi),
+            spec("p", HarnessKind::ClaudeCodeCli, ProviderKind::Bedrock),
             "test",
         )
         .unwrap_err();
@@ -192,4 +194,57 @@ fn max_read_lines_defaults_to_400_and_zero_turns_the_guard_off() {
     assert_eq!(load("").max_read_lines, ak_drivers::DEFAULT_MAX_READ_LINES);
     assert_eq!(load("max_read_lines = 120\n").max_read_lines, 120);
     assert_eq!(load("max_read_lines = 0\n").max_read_lines, 0);
+}
+
+/// E4-S7 (ADR-0059): el perfil API se arma con la CLI, exige su credencial del broker y es el
+/// perfil del failover; la credencial no va en otros proveedores.
+#[test]
+fn api_profile_requires_its_broker_credential_and_is_the_failover_profile() {
+    let factory = factory_for(internal_tenant(), "subscription");
+    let role = |api: &str| {
+        format!(
+            "name = \"sre\"\ntools = [\"Read\"]\n\
+             [[profiles]]\nname = \"sre-sub\"\nharness = \"claude_code_cli\"\n\
+             provider = \"subscription\"\nmodel = \"claude-sonnet-5-5\"\nmax_turns = 5\n\
+             [[profiles]]\nname = \"sre-api\"\nharness = \"claude_code_cli\"\n\
+             provider = \"anthropic_api\"\nmodel = \"claude-sonnet-5-5\"\nmax_turns = 5\n{api}"
+        )
+    };
+    let loaded = factory
+        .load_role_str(
+            &role("api_key_credential = \"anthropic-api\"\n"),
+            "sre.toml",
+        )
+        .unwrap();
+    let api = loaded.api_profile().expect("perfil API");
+    assert_eq!(api.spec().name, "sre-api");
+    assert_eq!(
+        api.spec().api_key_credential.as_deref(),
+        Some("anthropic-api")
+    );
+    assert!(api.health_check().is_ok(), "sin red ni clave al arrancar");
+    assert_eq!(
+        api.ledger_context(internal_tenant(), ak_domain::RunId::from_uuid(Uuid::nil()))
+            .provider_cost_micros,
+        None
+    );
+
+    let err = factory.load_role_str(&role(""), "sre.toml").unwrap_err();
+    assert!(err.to_string().contains("api_key_credential"), "{err}");
+    let err = factory
+        .load_role_str(&role("api_key_credential = \"Mal Nombre\"\n"), "sre.toml")
+        .unwrap_err();
+    assert!(err.to_string().contains("inválida"), "{err}");
+    let mut sub = spec("p", HarnessKind::ClaudeCodeCli, ProviderKind::Subscription);
+    sub.api_key_credential = Some("anthropic-api".into());
+    let err = factory.build(sub, "test").unwrap_err();
+    assert!(
+        matches!(err, FactoryError::InvalidProfile { .. }),
+        "{err:?}"
+    );
+
+    let only_sub = factory
+        .load_role_file(&fixtures().join("roles/dev_subscription.toml"))
+        .unwrap();
+    assert!(only_sub.api_profile().is_none());
 }

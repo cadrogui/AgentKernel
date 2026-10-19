@@ -11,6 +11,7 @@
 #[cfg(all(feature = "mutation-testing", not(debug_assertions)))]
 compile_error!("la feature `mutation-testing` saca la medición de la pila: solo para tests");
 
+mod anthropic_api;
 mod capabilities;
 mod claude_cli;
 mod declared;
@@ -25,6 +26,7 @@ mod subscription;
 mod trace;
 mod usage;
 
+pub use anthropic_api::{API_KEY_CREDENTIAL_KIND, API_KEY_ENV, AnthropicApiAdapter};
 pub use capabilities::{CacheBreakpoints, Capabilities, PromptLayer};
 pub use claude_cli::{ClaudeCodeCli, usage_from_stream};
 pub use declared::{

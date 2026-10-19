@@ -52,6 +52,13 @@ pub trait ProviderAdapter: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     /// Ajusta el entorno del agente para este proveedor (p. ej. quita claves de API).
     fn prepare_env(&self, env: &mut SandboxEnv);
+    /// Si una credencial del broker puede llegar al proceso con este nombre. Por defecto, nunca
+    /// uno que cambie de proveedor, de credencial o de endpoint (`ANTHROPIC_*`, ...), aunque el
+    /// catálogo ya los prohíba: una corrida por suscripción no puede terminar facturando por
+    /// token (ADR-0059).
+    fn admits_credential(&self, name: &str) -> bool {
+        !crate::subscription::is_blocked(name)
+    }
     /// Costo que informa el proveedor y que manda sobre la tabla de precios (0 en tarifa
     /// plana). `None`: se valoriza con la tabla.
     fn provider_cost_micros(&self) -> Option<u64>;

@@ -39,7 +39,7 @@ const BLOCKED_PREFIXES: [&str; 3] = ["ANTHROPIC_", "CLAUDE_CODE_USE_", "AWS_"];
 /// Nombres sueltos con el mismo efecto que no caen en los prefijos.
 const BLOCKED_NAMES: [&str; 1] = ["CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR"];
 
-fn is_blocked(name: &str) -> bool {
+pub(crate) fn is_blocked(name: &str) -> bool {
     BLOCKED_PREFIXES.iter().any(|p| name.starts_with(p)) || BLOCKED_NAMES.contains(&name)
 }
 
@@ -225,6 +225,17 @@ mod tests {
             assert_eq!(env.get(var), None, "{var} llegó a la CLI");
             assert_eq!(env.get("PATH"), Some("/usr/bin"));
         }
+    }
+
+    /// ADR-0059: aunque el worker se equivoque, una credencial del broker con un nombre que
+    /// cambia de proveedor nunca llega a una corrida por suscripción.
+    #[test]
+    fn provider_switches_from_the_broker_are_never_admitted() {
+        let a = adapter(&[]);
+        for var in SWITCHERS {
+            assert!(!a.admits_credential(var), "{var}");
+        }
+        assert!(a.admits_credential("GH_TOKEN"));
     }
 
     #[test]
