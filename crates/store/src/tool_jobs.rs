@@ -333,3 +333,19 @@ pub async fn is_live(conn: &mut PgConnection, id: Uuid) -> Result<bool, StoreErr
     .fetch_one(conn)
     .await?)
 }
+
+/// Referencia del log completo de una herramienta del tenant: `None` si no existe (o es de otro
+/// tenant); `Some(None)` si todavía no tiene log.
+pub async fn log_ref_for(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    id: Uuid,
+) -> Result<Option<Option<String>>, StoreError> {
+    let row: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT log_ref FROM tool_jobs WHERE id = $1 AND tenant_id = $2")
+            .bind(id)
+            .bind(tenant.as_uuid())
+            .fetch_optional(conn)
+            .await?;
+    Ok(row.map(|(r,)| r))
+}

@@ -76,6 +76,7 @@ pub struct ApiState {
         handlers::list_runs,
         handlers::get_run,
         handlers::get_run_trace,
+        handlers::get_tool_job_log,
         handlers::list_ledger,
         handlers::list_events,
         handlers::get_event,
@@ -153,6 +154,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/runs", get(handlers::list_runs))
         .route("/runs/{id}", get(handlers::get_run))
         .route("/runs/{id}/trace", get(handlers::get_run_trace))
+        .route("/tool-jobs/{id}/log", get(handlers::get_tool_job_log))
         .route("/ledger", get(handlers::list_ledger))
         .route("/events", get(handlers::list_events))
         .route("/events/{id}", get(handlers::get_event))

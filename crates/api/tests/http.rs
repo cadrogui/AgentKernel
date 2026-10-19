@@ -1558,6 +1558,30 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
         ),
         (
             Method::GET,
+            "/v1/tool-jobs/{id}/log",
+            format!("/v1/tool-jobs/{missing}/log"),
+            Some(&read),
+            None,
+            404,
+        ),
+        (
+            Method::GET,
+            "/v1/tool-jobs/{id}/log",
+            format!("/v1/tool-jobs/{missing}/log"),
+            None,
+            None,
+            401,
+        ),
+        (
+            Method::GET,
+            "/v1/tool-jobs/{id}/log",
+            "/v1/tool-jobs/no-uuid/log".into(),
+            Some(&read),
+            None,
+            400,
+        ),
+        (
+            Method::GET,
             "/v1/ledger",
             "/v1/ledger".into(),
             Some(&read),
@@ -2542,6 +2566,86 @@ async fn run_trace_is_served_whole_and_fast_and_expired_is_410(pool: PgPool) {
         assert!(op[code].is_object(), "{code} sin documentar");
     }
     assert!(op["200"]["content"]["application/x-ndjson"].is_object());
+}
+
+/// E3-S4 (criterio 3): el log completo de una herramienta larga se pide por la API; otro tenant
+/// no lo ve, sin log es 404, vencido 410 y sin object store 501.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn tool_job_log_is_served_to_its_tenant_only(pool: PgPool) {
+    use ak_store::objects::{FsObjectStore, ObjectStore};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsObjectStore::open(dir.path()).unwrap());
+    let api = Api::with_traces(&pool, Some(store.clone())).await;
+    let no_store = Api::new(&pool).await;
+    let read = api.key(api.tenant, "ana", &[Scope::Read]).await;
+    let (issue, run_id, _) = leased_with_run(&pool, api.tenant, "con herramienta").await;
+    // La fila la arma el dueño (la app solo lee `tool_jobs`): queda corriendo y se cierra con
+    // las funciones de la base, como lo hace el worker.
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO tool_jobs (id, tenant_id, issue_id, run_id, role, job_ref, name, command,
+                                artifact_hash, worker_id, spool_ref, timeout_secs, grace_secs,
+                                expires_at)
+         VALUES ($1, $2, $3, $4, 'dev', 'lt-0123456789abcdef', 'cargo-test', 'cargo test',
+                 repeat('a', 64), 'w', 'host:/ws', 60, 0, now() + interval '1 hour')",
+    )
+    .bind(id)
+    .bind(api.tenant.as_uuid())
+    .bind(issue.id.as_uuid())
+    .bind(run_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let uri = format!("/v1/tool-jobs/{id}/log");
+    let (status, body) = api.call(Method::GET, &uri, Some(&read), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "sin log todavía: {body}");
+
+    let key = ak_store::tool_jobs::log_key(api.tenant, id);
+    store
+        .put(&key, b"test t1 ... ok\ntest bad ... FAILED\n")
+        .unwrap();
+    sqlx::query("SELECT start_tool_job($1, 'w')")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "SELECT complete_tool_job($1, 'w', 'completed', 101, 'test bad ... FAILED', 1, $2, 35,
+                                  false, NULL, NULL)",
+    )
+    .bind(id)
+    .bind(key.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let request = Request::builder()
+        .uri(&uri)
+        .header("authorization", format!("Bearer {read}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = api.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/plain")
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..], b"test t1 ... ok\ntest bad ... FAILED\n");
+
+    let other = api
+        .key(TenantId::from_uuid(Uuid::now_v7()), "eva", &[Scope::Read])
+        .await;
+    let (status, _) = api.call(Method::GET, &uri, Some(&other), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = no_store.call(Method::GET, &uri, Some(&read), None).await;
+    assert_eq!(status.as_u16(), 501, "{body}");
+    store.delete(&key).unwrap();
+    let (status, body) = api.call(Method::GET, &uri, Some(&read), None).await;
+    assert_eq!(status, StatusCode::GONE, "{body}");
 }
 
 /// La allowlist de canales la administra el rol administrativo (ADR-0024, ADR-0027).
