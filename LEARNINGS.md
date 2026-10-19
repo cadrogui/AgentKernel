@@ -1580,3 +1580,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: un `Channel` con varios destinos recuerda qué destinos ya recibieron el mensaje en curso (clave = texto determinista de la plantilla) y el reintento solo va a los que faltan; un 429 se espera dentro de la llamada por destino. Un test programa una falla transitoria en el segundo destino y verifica una sola copia en el primero.
 - Trigger: un `impl Channel` (o cualquier fan-out) que reutiliza el bucle de eventos con cursor de otro adaptador.
 - Aplicaciones: 1 (E7-S6)
+
+### L-690 · Un estado "a medias" de un solo lugar lo pisa cualquier envío que se intercale · 2026-10-19 · estado: ACTIVA
+- Síntoma (QA E7-S6): `TelegramChannel` guarda en `pending` los chats que ya recibieron el aviso que falló. Si el tick del digest mandaba algo entre el fallo y el reintento, `send` hacía `pending.take()`, el texto no coincidía y se perdía el estado: el reintento del aviso lo repetía en los chats que ya lo tenían.
+- Causa raíz: el diseño suponía que el próximo `send` siempre es el reintento del mismo mensaje, pero el loop del adaptador tiene dos ramas (`poll` y `digest`) que comparten el canal.
+- Regla: un estado de reintento de un solo hueco solo lo consume o lo reemplaza el camino que reintenta; los envíos de otro camino (digest, que no se reintenta) lo dejan intacto. Un test intercala el otro envío entre el fallo y el reintento.
+- Trigger: un `Option<...>` de "pendiente" en un canal o cliente usado desde más de una rama de un `select!`.
+- Aplicaciones: 1 (QA E7-S6)

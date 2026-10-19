@@ -30,6 +30,8 @@ cuando otros ya lo recibieron, y cómo se prueba que la key no tiene más que `r
      canal recuerda el texto y los chats que ya lo recibieron. El reintento del mismo mensaje
      (la plantilla es determinista) saltea esos chats, así que el aviso no se pierde ni se
      duplica.
+     El digest (que sale por el tick de la ventana y no se reintenta) no toca ese estado:
+     si saliera entre el fallo y el reintento, lo borraría y el reintento repetiría chats (QA).
    - Un error permanente (4xx: chat inexistente, bot bloqueado) se registra y no frena a los
      demás chats. Si ningún chat recibió el aviso, es un error permanente y el evento se descarta
      con log, como en Slack.

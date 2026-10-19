@@ -106,8 +106,16 @@ impl Channel for TelegramChannel {
             return Ok(None);
         }
         let text = text(out.message);
+        // El digest sale por otro camino (el tick de la ventana) y no se reintenta: no puede
+        // tocar lo pendiente de un aviso, o el reintento de ese aviso repetiría los chats que
+        // ya lo recibieron.
+        let digest = out.message.tone == Tone::Digest;
         let mut delivered = match self.pending.take() {
             Some((pending, delivered)) if pending == text => delivered,
+            Some(other) if digest => {
+                self.pending = Some(other);
+                Vec::new()
+            }
             _ => Vec::new(),
         };
         let mut permanent = None;
@@ -118,7 +126,9 @@ impl Channel for TelegramChannel {
             match self.bot.send_message(chat, &text).await {
                 Ok(message) => delivered.push((chat, message)),
                 Err(err) if err.is_transient() => {
-                    self.pending = Some((text, delivered));
+                    if !digest {
+                        self.pending = Some((text, delivered));
+                    }
                     return Err(err);
                 }
                 Err(err) => {

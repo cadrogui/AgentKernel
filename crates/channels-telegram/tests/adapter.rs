@@ -411,3 +411,48 @@ async fn low_priority_changes_go_to_the_digest(pool: PgPool) {
     );
     adapter.abort();
 }
+
+/// QA de E7-S6: un digest que sale entre el fallo parcial de un aviso y su reintento no borra
+/// qué chats ya lo recibieron (si no, el reintento los repite).
+#[tokio::test]
+async fn a_digest_between_a_partial_failure_and_its_retry_does_not_duplicate() {
+    use ak_channels_telegram::bot::Bot;
+    use ak_channels_telegram::channel::TelegramChannel;
+    use ak_notify::{Channel, Delivery, Message, Outgoing, Tone};
+
+    let fake = Fake::start().await;
+    let bot = Bot::new(&fake.base(), Secret::new(TOKEN.to_owned())).unwrap();
+    let mut channel = TelegramChannel::new(bot, CHATS.to_vec());
+    let message = |tone: Tone, title: &str| Message {
+        tone,
+        title: title.to_owned(),
+        note: String::new(),
+        body: String::new(),
+    };
+    let notice = message(Tone::Failed, "aviso");
+    let digest = message(Tone::Digest, "digest");
+    let out = |m| Outgoing {
+        message: m,
+        issue_id: None,
+        delivery: Delivery::Realtime,
+    };
+
+    fake.fail(CHATS[1], Fail::Status(502, "Bad Gateway"));
+    assert!(channel.send(out(&notice)).await.is_err());
+    channel.send(out(&digest)).await.unwrap();
+    channel.send(out(&notice)).await.unwrap();
+
+    for chat in CHATS {
+        let texts: Vec<String> = fake.sends_to(chat).iter().map(visible).collect();
+        assert_eq!(
+            texts.iter().filter(|t| t.contains("aviso")).count(),
+            1,
+            "{chat}: {texts:?}"
+        );
+        assert_eq!(
+            texts.iter().filter(|t| t.contains("digest")).count(),
+            1,
+            "{chat}: {texts:?}"
+        );
+    }
+}
