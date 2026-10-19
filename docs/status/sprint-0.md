@@ -557,3 +557,4 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 - **Ola 1:** se commitearon E4-S7 (`eff3f06`), E7-S6 (`aacc0b8`) y E7-S4 (`2d2476c`) cuando el usuario desbloqueó GPG. Se lanzaron sus QA (5475, 5476 y 5477). Consumo de los 3 coders: semana del 59 % al 62 %, sesión del 4 % al 25 %. Disco: 331 GB libres.
 - **Mergeada E7-S4** (QA ok, sin defectos; 862 tests). Hallazgos de diseño en H23. Uso: semana 64 %, sesión 33 %.
 - **Mergeada E4-S7** (QA ok, 877 tests). QA cerró dos caminos por los que se facturaba por la API sin pasar por el failover: el perfil API como principal o como fallback, y el reintento tras un 529. Defecto de diseño anotado en H13: el tope se renueva en cada sonda. Uso: semana 64 %, sesión 37 %.
+- **Mergeada E7-S6** (QA ok, 890 tests). Hallazgos de diseño anotados en H11. **Consumo de la ola 1, con 3 coders y 3 QA:** la semana pasó del 59 % al 65 %, unos 2 puntos por historia completa. Quedan de la fase 1 E3-S4, E8-S2 y E9-S3.
