@@ -41,6 +41,32 @@ pub const MAX_ISSUES_PER_RUN: i64 = 16;
 /// Emisiones por pedido de merge (E8-S5, ADR-0052); la base aplica el mismo número en
 /// `issue_merge_credential`.
 pub const MAX_ISSUES_PER_MERGE: i64 = 6;
+/// Emisiones por verificación (E8-S2, ADR-0058); la base aplica el mismo número en
+/// `issue_verification_credential`.
+pub const MAX_ISSUES_PER_VERIFICATION: i64 = 4;
+
+/// A qué se ata una credencial emitida después de la corrida.
+#[derive(Debug, Clone, Copy)]
+enum Binding {
+    Merge(Uuid),
+    Verification,
+}
+
+impl Binding {
+    fn details(self) -> serde_json::Value {
+        match self {
+            Self::Merge(id) => serde_json::json!({ "merge_request_id": id }),
+            Self::Verification => serde_json::json!({ "verification": true }),
+        }
+    }
+
+    const fn cap_reason(self) -> &'static str {
+        match self {
+            Self::Merge(_) => "merge_cap_exceeded",
+            Self::Verification => "verification_cap_exceeded",
+        }
+    }
+}
 pub use provider::{
     CredentialProvider, Grant, ProviderError, ProviderFuture, STATIC_ENV_PREFIX, StaticProvider,
 };
@@ -317,6 +343,30 @@ impl Broker {
         run_id: RunId,
         name: &str,
     ) -> Result<IssuedCredential, BrokerError> {
+        self.issue_after_run(run_id, name, Binding::Merge(merge_request_id))
+            .await
+    }
+
+    /// Credencial de un verificador (E8-S2, ADR-0058: el `kubectl` del canary). La corrida ya
+    /// terminó y su verificación está en curso: el PDP decide igual que en [`Broker::issue`] y la
+    /// base la ata al lease de verificación vivo (`issue_verification_credential`: nunca R3,
+    /// vida ≤ 60 min, tope [`MAX_ISSUES_PER_VERIFICATION`]). Se revoca con
+    /// [`Broker::revoke_verifier`] y, si no, al cerrarse la verificación.
+    pub async fn issue_for_verification(
+        &self,
+        run_id: RunId,
+        name: &str,
+    ) -> Result<IssuedCredential, BrokerError> {
+        self.issue_after_run(run_id, name, Binding::Verification)
+            .await
+    }
+
+    async fn issue_after_run(
+        &self,
+        run_id: RunId,
+        name: &str,
+        binding: Binding,
+    ) -> Result<IssuedCredential, BrokerError> {
         let mut conn = self.pool.acquire().await.map_err(StoreError::from)?;
         let Some(run) = credentials::run_context(&mut conn, run_id).await? else {
             return Err(BrokerError::Denied {
@@ -325,7 +375,7 @@ impl Broker {
         };
         let entry = credentials::catalog_get(&mut conn, name).await?;
         drop(conn);
-        let empty = serde_json::json!({ "merge_request_id": merge_request_id });
+        let empty = binding.details();
         let Some(entry) = entry else {
             return Err(self.deny(run_id, name, "unknown_credential", empty).await);
         };
@@ -355,32 +405,48 @@ impl Broker {
             reason: spec.reason,
             approval_id: None,
         });
-        let details = serde_json::json!({
+        let mut details = serde_json::json!({
             "role": run.role,
             "env": self.env,
             "risk": risk_level(spec.risk),
             "decision": decision.decision.as_str(),
             "policies": decision.policies,
             "policy_digest": self.engine.digest(),
-            "merge_request_id": merge_request_id,
         });
+        if let (Some(map), serde_json::Value::Object(extra)) = (details.as_object_mut(), empty) {
+            map.extend(extra);
+        }
         if decision.decision != Verdict::Allow {
             return Err(self.deny(run_id, name, &decision.reason, details).await);
         }
         let mut conn = self.pool.acquire().await.map_err(StoreError::from)?;
-        let issued = credentials::issue_merge(
-            &mut conn,
-            merge_request_id,
-            &spec.name,
-            self.engine.digest(),
-            &decision.policies,
-        )
-        .await;
+        let issued = match binding {
+            Binding::Merge(merge_request_id) => {
+                credentials::issue_merge(
+                    &mut conn,
+                    merge_request_id,
+                    &spec.name,
+                    self.engine.digest(),
+                    &decision.policies,
+                )
+                .await
+            }
+            Binding::Verification => {
+                credentials::issue_verification(
+                    &mut conn,
+                    run_id,
+                    &spec.name,
+                    self.engine.digest(),
+                    &decision.policies,
+                )
+                .await
+            }
+        };
         drop(conn);
         let issued = match issued {
             Ok(issued) => issued,
             Err(err) if sqlstate_is(&err, SQLSTATE_LIMIT_EXCEEDED) => {
-                return Err(self.deny(run_id, name, "merge_cap_exceeded", details).await);
+                return Err(self.deny(run_id, name, binding.cap_reason(), details).await);
             }
             Err(err) if is_privilege_error(&err) => {
                 return Err(self.deny(run_id, name, "issue_rejected", details).await);
@@ -420,8 +486,24 @@ impl Broker {
 
     /// Revoca la credencial de un merge ya usada: el registro (`merge_done`) y en el proveedor.
     pub async fn revoke_merge(&self, credential: &IssuedCredential) -> Result<(), BrokerError> {
+        self.revoke_one(credential, RevokeReason::MergeDone).await
+    }
+
+    /// Revoca la credencial de un verificador apenas terminó de usarla (`verification_done`),
+    /// en la base y en el proveedor; también una emitida para fijar la base del canary con
+    /// [`Broker::issue`] antes de la corrida (E8-S2).
+    pub async fn revoke_verifier(&self, credential: &IssuedCredential) -> Result<(), BrokerError> {
+        self.revoke_one(credential, RevokeReason::VerificationDone)
+            .await
+    }
+
+    async fn revoke_one(
+        &self,
+        credential: &IssuedCredential,
+        reason: RevokeReason,
+    ) -> Result<(), BrokerError> {
         let mut conn = self.pool.acquire().await.map_err(StoreError::from)?;
-        credentials::revoke(&mut conn, credential.id, RevokeReason::MergeDone).await?;
+        credentials::revoke(&mut conn, credential.id, reason).await?;
         let record = credentials::get(&mut conn, credential.id).await?;
         drop(conn);
         let Some(record) = record else {
