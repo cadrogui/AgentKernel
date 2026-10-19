@@ -272,6 +272,20 @@ timeout_secs = 600
             "cargo test `cat args`",
             "(cargo test)",
             "cargo test\necho otra",
+            // QA de E3-S4: metacaracteres entre comillas, otro programa delante, mayúsculas,
+            // espacios invisibles y controles.
+            "cargo test \"a;b\"",
+            "cargo test 'a|b'",
+            "cargo test \"$HOME\"",
+            "env cargo test",
+            "exec cargo test",
+            "command cargo test",
+            "sh -c cargo test",
+            "Cargo test",
+            "cargo\u{200b} test",
+            "cargo test\r--lib",
+            "cargo test\u{0}",
+            "cargo test\u{1b}[2K",
             "",
         ] {
             assert!(

@@ -381,8 +381,8 @@ fn execute(
     });
     let (summary, lines) = match raw_summary {
         Some(raw) => {
-            let (text, lines) = sanitize_summary(&String::from_utf8_lossy(&raw));
-            (Some(redactor.redact(&text)), Some(lines))
+            let (text, lines) = summarize(&raw, redactor);
+            (Some(text), Some(lines))
         }
         None => (None, None),
     };
@@ -444,6 +444,14 @@ fn tail_lines(bytes: &[u8], n: usize) -> Vec<u8> {
     lines[lines.len().saturating_sub(n)..]
         .join("\n")
         .into_bytes()
+}
+
+/// Resumen acotado y redactado. Se redacta antes de recortar (un recorte de línea partiría un
+/// secreto y dejaría un prefijo que ya no coincide, como en `declared.rs`) y otra vez después
+/// (quitar ANSI puede juntar un secreto que venía partido por escapes).
+pub(crate) fn summarize(raw: &[u8], redactor: &SandboxEnv) -> (String, usize) {
+    let (text, lines) = sanitize_summary(&redactor.redact(&String::from_utf8_lossy(raw)));
+    (redactor.redact(&text), lines)
 }
 
 /// A lo sumo 50 líneas, 500 caracteres por línea y 8 KiB, sin controles (salvo tabulador): es
@@ -527,6 +535,20 @@ mod tests {
             .join("\n");
         let (text, _) = sanitize_summary(&many);
         assert!(text.len() <= tool_jobs::MAX_SUMMARY_BYTES);
+    }
+
+    /// QA de E3-S4: un secreto que cruza el corte de 500 caracteres no deja su prefijo, y uno
+    /// partido por escapes ANSI tampoco.
+    #[test]
+    fn the_summary_is_redacted_before_it_is_cut() {
+        let secret = "s3cr3t-0123456789abcdef0123456789";
+        let redactor = SandboxEnv::new().with("AK_TEST_TOKEN", secret);
+        let straddling = format!("{}{secret}", "x".repeat(MAX_SUMMARY_LINE_CHARS - 10));
+        let (text, _) = summarize(straddling.as_bytes(), &redactor);
+        assert!(!text.contains(&secret[..10]), "{text}");
+        let split = format!("token {}\u{1b}[0m{}", &secret[..12], &secret[12..]);
+        let (text, _) = summarize(split.as_bytes(), &redactor);
+        assert!(!text.contains(&secret[..12]), "{text}");
     }
 
     #[test]
