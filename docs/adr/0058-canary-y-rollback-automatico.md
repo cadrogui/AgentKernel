@@ -38,6 +38,7 @@ La política base (`policies/base.cedar`) permite R2 en prod solo a `sre` y con 
 - Otro deploy durante la ventana (humano u otra corrida) da `revision_changed` y se revierte a la revisión fijada, pisando ese otro cambio.
 - En modo host, si el verificador se mata por timeout, el `trap` puede no correr y el kubeconfig temporal (0600) queda en el temporal del host. En Docker el contenedor se elimina.
 - Si el worker muere durante la ventana, nadie revierte: el reaper cierra la verificación como `verification_lost` y el deploy queda hasta la próxima corrida. Pendiente: un rollback del reaper con la revisión de `runs.base_pins`.
+- El script del canary se probó solo en modo host (kubectl falso). En Docker (`ak-verify-<run>` como `agent`) falta comprobar con `test-sandbox` que `mktemp -d` en `/tmp` funciona para ese usuario y que el contenedor se elimina con el kubeconfig adentro.
 - Una sola revisión fijada por verificador (`deployment`): un rol que despliega varios recursos declara un canary por recurso.
 - El rollback usa la misma credencial que la observación: tiene que poder `patch` el Deployment. El scope lo define el catálogo.
 

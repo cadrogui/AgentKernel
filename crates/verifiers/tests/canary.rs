@@ -499,3 +499,33 @@ async fn the_canary_kind_fulfils_the_policy_obligation() {
     let verdict = suite.run(&RunOutcome::Completed, &ctx).await;
     assert!(verdict.passed, "{verdict:?}");
 }
+
+/// Invariante 5: si `kubectl` imprime el token, la evidencia lo lleva redactado.
+#[tokio::test]
+async fn a_token_printed_by_kubectl_is_redacted_from_the_evidence() {
+    let cluster = Cluster::new(3);
+    let ports = Ports::new(vec![Ok(0.0)]);
+    let suite = Suite::from_specs(&spec(1, 1), &ports.deps());
+    let pins = suite
+        .pin_bases(&cluster.sandbox(), &cluster.root.join("work"))
+        .await;
+    cluster.set("revision", "4");
+    cluster.set("leak_token", "1");
+    let exec = cluster.sandbox();
+    let head: Option<String> = None;
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &head,
+        base_pins: &pins,
+    };
+    let verdict = suite.run(&RunOutcome::Completed, &ctx).await;
+    let check = &verdict.checks[0];
+    assert_eq!(
+        check.reason,
+        Some(FailReason::CanaryUnavailable),
+        "{check:?}"
+    );
+    let detail = check.evidence["cause"]["detail"].as_str().unwrap();
+    assert!(detail.contains("token rechazado: ***"), "{detail}");
+    assert!(!check.evidence.to_string().contains(TOKEN));
+}
