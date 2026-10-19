@@ -86,6 +86,8 @@ struct RawRule {
     title: Option<String>,
     body: Option<String>,
     fingerprint: Option<String>,
+    /// Solo `update_issue`: plantilla del id del issue destino (en lugar de la huella).
+    issue: Option<String>,
     max_attempts: Option<RawInt>,
     summary: Option<Vec<String>>,
     coalesce_key: Option<String>,
@@ -156,9 +158,34 @@ struct Target {
     priority: IntSpec,
     risk: RiskClass,
     class: String,
-    fingerprint: Template,
+    key: TargetKey,
     severity: Severity,
     human_mention: bool,
+}
+
+/// Cómo encuentra una regla su issue destino.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TargetKey {
+    /// El issue activo con esa huella.
+    Fingerprint(Template),
+    /// El issue activo con ese id (solo `update_issue`; p. ej. un comentario humano, E7-S4).
+    Issue(Template),
+}
+
+/// Issue destino de un `update_issue` ya evaluado.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateTarget {
+    Fingerprint(String),
+    Issue(uuid::Uuid),
+}
+
+impl UpdateTarget {
+    pub fn fingerprint(&self) -> Option<&str> {
+        match self {
+            Self::Fingerprint(fp) => Some(fp),
+            Self::Issue(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,7 +297,7 @@ pub enum Decision {
     },
     UpdateIssue {
         rule: String,
-        fingerprint: String,
+        target: UpdateTarget,
         role: String,
         class: String,
         coalesce_key: Option<String>,
@@ -446,7 +473,7 @@ impl Router {
             }
             let fingerprint = match &decision {
                 Decision::CreateIssue { draft, .. } => draft.fingerprint.clone(),
-                Decision::UpdateIssue { fingerprint, .. } => Some(fingerprint.clone()),
+                Decision::UpdateIssue { target, .. } => target.fingerprint().map(str::to_owned),
                 Decision::Annotate { fingerprint, .. } => fingerprint.clone(),
                 Decision::Ignore { .. } | Decision::DirectAction { .. } | Decision::Unmatched => {
                     None
@@ -515,9 +542,15 @@ fn decide(rule: &Rule, event: &CanonicalEvent, seq: i64) -> Option<Decision> {
         }
         RuleAction::UpdateIssue(target) => {
             target.priority.eval(event)?;
+            let key = match &target.key {
+                TargetKey::Fingerprint(t) => {
+                    UpdateTarget::Fingerprint(non_empty(t.render(event)?)?)
+                }
+                TargetKey::Issue(t) => UpdateTarget::Issue(t.render(event)?.trim().parse().ok()?),
+            };
             Decision::UpdateIssue {
                 rule: rule_name,
-                fingerprint: non_empty(target.fingerprint.render(event)?)?,
+                target: key,
                 role: non_empty(target.role.render(event)?)?,
                 class: target.class.clone(),
                 coalesce_key: rule.coalesce_key(event),
@@ -528,7 +561,11 @@ fn decide(rule: &Rule, event: &CanonicalEvent, seq: i64) -> Option<Decision> {
         }
         RuleAction::Annotate(target) => Decision::Annotate {
             rule: Some(rule_name),
-            fingerprint: Some(non_empty(target.fingerprint.render(event)?)?),
+            fingerprint: Some(match &target.key {
+                TargetKey::Fingerprint(t) => non_empty(t.render(event)?)?,
+                // `compile_rule` no lo permite en annotate.
+                TargetKey::Issue(_) => return None,
+            }),
             summary: rule.summary(event, seq),
             own_actor: false,
         },
@@ -642,6 +679,7 @@ fn compile_rule(raw: RawRule) -> Result<Rule, String> {
     let action = match raw.action {
         RawAction::CreateIssue => {
             forbid(raw.procedure.is_some(), "procedure")?;
+            forbid(raw.issue.is_some(), "issue")?;
             forbid(raw.reason.is_some(), "reason")?;
             RuleAction::CreateIssue {
                 role: Template::parse(&required(&raw.role, "role")?)?,
@@ -678,7 +716,21 @@ fn compile_rule(raw: RawRule) -> Result<Rule, String> {
                 priority: declared_priority(raw.priority)?,
                 risk: declared_risk()?,
                 class: class(&raw.class)?,
-                fingerprint: Template::parse(&required(&raw.fingerprint, "fingerprint")?)?,
+                key: match (&raw.fingerprint, &raw.issue, raw.action) {
+                    (Some(_), Some(_), _) => {
+                        return Err("fingerprint e issue son excluyentes".to_owned());
+                    }
+                    (None, Some(issue), RawAction::UpdateIssue) => TargetKey::Issue(
+                        Template::parse(&required(&Some(issue.clone()), "issue")?)?,
+                    ),
+                    (None, Some(_), _) => {
+                        return Err(format!("issue no aplica a {:?}", raw.action));
+                    }
+                    (_, None, _) => TargetKey::Fingerprint(Template::parse(&required(
+                        &raw.fingerprint,
+                        "fingerprint",
+                    )?)?),
+                },
                 severity,
                 human_mention,
             };
@@ -697,6 +749,7 @@ fn compile_rule(raw: RawRule) -> Result<Rule, String> {
                 (raw.title.is_some(), "title"),
                 (raw.body.is_some(), "body"),
                 (raw.fingerprint.is_some(), "fingerprint"),
+                (raw.issue.is_some(), "issue"),
                 (raw.max_attempts.is_some(), "max_attempts"),
                 (raw.summary.is_some(), "summary"),
                 (raw.procedure.is_some(), "procedure"),
@@ -712,6 +765,7 @@ fn compile_rule(raw: RawRule) -> Result<Rule, String> {
                 (raw.title.is_some(), "title"),
                 (raw.body.is_some(), "body"),
                 (raw.fingerprint.is_some(), "fingerprint"),
+                (raw.issue.is_some(), "issue"),
                 (raw.max_attempts.is_some(), "max_attempts"),
                 (raw.reason.is_some(), "reason"),
                 (raw.class.is_some(), "class"),

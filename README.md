@@ -83,7 +83,7 @@ akctl budget set --scope <tenant|objective:<uuid>|role:<rol>|procedure:<nombre>>
 akctl breaker reset (--issue <id> | --role <rol>) --actor <humano>
 ```
 
-Pendientes (existen y salen con código 7 nombrando su historia): `pause`/`resume` (E9).
+`akctl pause|resume (--role <rol> | --issue <id>)` (E7-S4, ADR-0060) va por la API con una key `operate`: pausa a mano un rol (nadie toma sus jobs) o un issue en cola, y `resume` levanta solo esa pausa (no la del breaker ni la de cuota). El humano que queda en `role.paused`/`issue.paused` es el dueño de la key. El server necesita `AK_OPERATOR_DATABASE_URL`; sin ella responde 503.
 
 `akctl policy check --role <rol> --env <entorno> --tool Bash --input '{"command":"..."}' [--approval-id <id>] [--json]` decide localmente, sin red, con las políticas Cedar de `policies/` (`AK_POLICIES_DIR`; rol y entorno también por `AK_ROLE`/`AK_ENV`): sale 0 si es allow, 4 si es deny y 8 si requiere aprobación (E6-S2, ADR-0038). `ak-server` valida las mismas políticas al arrancar y no arranca si alguna es inválida. `key create` imprime la key en texto plano a propósito, solo en stdout (con `--json`, `{id, prefix, token}`; el aviso va a stderr): es la única vez que se muestra.
 
@@ -152,6 +152,8 @@ Con `AK_SANDBOX=docker` cada corrida es un contenedor `ak-run-<run_id>` de la im
 
 `ak-slack` (crate `crates/channels-slack`) conecta por Socket Mode, así que no hay ninguna URL pública que exponer. Habla con AgentKernel solo por la API (`AK_API_URL` + una key `read,operate`). Manda al canal en el momento los incidentes, las aprobaciones y los breakers; las actualizaciones de un issue que ya tiene hilo van a ese hilo; el resto sale en un digest por ventana. Cada `approval.requested` sale como tarjeta (E7-S2, ADR-0047) con Aprobar, Rechazar y Pedir cambios; una destrucción de datos pide tipear el recurso en un modal. El adaptador decide con la key `approve` PERSONAL del aprobador que nombra `approvers.toml` (`key_env`), nunca con la suya; quien no está en la lista recibe un efímero y su intento queda auditado en la base. La tarjeta pasa a su estado final al decidir o vencer. Los tests usan un Slack falso local: nunca se conectan a Slack real. Desde E7-S5, el ruteo, el digest, las plantillas y el saneado están en `crates/notify` (`ak-notify`). Los cambios de estado de cada agente (`agent.state_changed`) salen en el momento si pasa a `waiting`, `done` o `failed`, y al digest si pasa a `queued` o `working`. Las fallas repetidas de un rol con la misma clase van al digest como contador. Los checkpoints editan el mensaje de estado (`chat.update`). El server avisa `run.stalled` y `worker.missing`/`worker.back` (variables `AK_RUN_STALL_SECS`, `AK_WORKER_STALE_SECS` y `AK_LIVENESS_INTERVAL_SECS`).
 
+Comandos y texto libre (E7-S4, ADR-0060): `/ak status`, `/ak budget`, `/ak pause rol:<rol>|issue:<id>`, `/ak resume …` y `/ak breaker reset …` responden con un efímero, sin despertar a ningún modelo. Qué puede usar cada persona lo dice `commands` en su entrada de `approvers.toml`. Pausar, reanudar y resetear van con su key personal (`key_env`), que entonces necesita `operate`. `status` y `budget` van con la key del adaptador. El texto libre de alguien con `comment`, escrito en el hilo de un issue, llega al agente como `comment.human` (dato cercado en L2). Sin mención espera la ventana del rol. Con una mención directa al bot (`@app`) despierta ya. Fuera de un hilo asociado, se ignora y queda en el log.
+
 Variables: `AK_SLACK_APP_TOKEN` (`xapp-…`), `AK_SLACK_BOT_TOKEN` (`xoxb-…`), `AK_API_KEY` (`ak_…`), `AK_SLACK_CHANNEL` (id `C…`) y `AK_API_URL` son obligatorias; si falta una, no arranca. Opcionales: `AK_SLACK_APPROVERS_FILE` (`policies/approvers.toml`; sin el archivo nadie aprueba desde Slack; formato en `policies/approvers.toml.example`), `AK_APPROVER_KEY_<NOMBRE>` o `AK_APPROVER_KEY_<NOMBRE>_FILE` (la key `approve` de cada aprobador con `key_env`; si falta, no arranca), `AK_SLACK_POLL_MS` (1000), `AK_SLACK_DIGEST_SECS` (3600), `AK_SLACK_CURSOR_FILE` (sin él arranca desde el último evento) y `AK_SLACK_API_URL` (para apuntar a un falso local).
 
 ```bash
@@ -168,6 +170,7 @@ Para usarlo con un Slack real (pendiente de revisión humana; nunca se probó co
 2. Generar un token de app (`xapp-…`) con el scope `connections:write`.
 3. Darle al bot el scope `chat:write` (los efímeros también usan `chat:write`), instalar la app en el workspace y copiar el token del bot (`xoxb-…`).
 4. Activar **Interactivity & Shortcuts**. Con Socket Mode no hace falta Request URL.
+   Para E7-S4: crear el comando de barra `/ak` y suscribir el bot a `message.channels` (Event Subscriptions, con el scope `channels:history`). Con Socket Mode no hace falta Request URL.
 5. Invitar el bot al canal (`/invite @app`) y tomar el id del canal (`C…`).
 6. Crear `policies/approvers.toml` por PR revisado, con `[[approvers]] slack_team_id`, `slack_user_id` y `human`.
 7. Crear la key con `akctl key create --scopes read,operate` (rol administrativo, `AK_ADMIN_DATABASE_URL`). Nunca `approve`.

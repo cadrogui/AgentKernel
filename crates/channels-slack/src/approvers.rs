@@ -4,15 +4,21 @@
 //! (ADR-0047): el adaptador decide con esa key, así la base registra al dueño de la key y prueba
 //! su secreto (ADR-0024). La key del adaptador (`read`, `operate`) nunca aprueba.
 //!
+//! La misma lista dice qué comandos de `/ak` y si el texto libre en un hilo puede usar cada
+//! persona (E7-S4, ADR-0060): `commands` (por defecto, ninguno). Pausar, reanudar y resetear el
+//! breaker van con la key personal (necesita `operate`); `status`, `budget` y `comment`, con la
+//! del adaptador.
+//!
 //! ```toml
 //! [[approvers]]
 //! slack_team_id = "T0123ABCD"
 //! slack_user_id = "U0456EFGH"
 //! human = "mikel"
 //! key_env = "AK_APPROVER_KEY_MIKEL"   # o AK_APPROVER_KEY_MIKEL_FILE con la ruta
+//! commands = ["status", "budget", "pause", "resume", "breaker_reset", "comment"]
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use ak_telemetry::Secret;
@@ -60,6 +66,55 @@ struct Entry {
     human: String,
     #[serde(default)]
     key_env: Option<String>,
+    #[serde(default)]
+    commands: Vec<String>,
+}
+
+/// Lo que una persona puede hacer desde Slack además de aprobar (E7-S4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Permission {
+    Status,
+    Budget,
+    Pause,
+    Resume,
+    BreakerReset,
+    /// Texto libre en el hilo de un issue → `comment.human`.
+    Comment,
+}
+
+impl Permission {
+    pub const ALL: [Self; 6] = [
+        Self::Status,
+        Self::Budget,
+        Self::Pause,
+        Self::Resume,
+        Self::BreakerReset,
+        Self::Comment,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Budget => "budget",
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::BreakerReset => "breaker_reset",
+            Self::Comment => "comment",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.as_str() == value)
+    }
+
+    /// Acciones humanas: van con la key personal (la base registra a su dueño), nunca con la
+    /// del adaptador.
+    pub const fn needs_personal_key(self) -> bool {
+        match self {
+            Self::Pause | Self::Resume | Self::BreakerReset => true,
+            Self::Status | Self::Budget | Self::Comment => false,
+        }
+    }
 }
 
 /// Un aprobador: el humano y, si se resolvió, su key `approve` personal.
@@ -71,11 +126,21 @@ pub struct Approver {
     /// La key, una vez leída del entorno ([`Approvers::resolve_keys`]). Sin ella, este humano
     /// no puede decidir desde Slack.
     pub key: Option<Secret<String>>,
+    /// Comandos y texto libre permitidos (E7-S4).
+    pub commands: BTreeSet<Permission>,
+}
+
+impl Approver {
+    pub fn may(&self, permission: Permission) -> bool {
+        self.commands.contains(&permission)
+    }
 }
 
 impl PartialEq for Approver {
     fn eq(&self, other: &Self) -> bool {
-        self.human == other.human && self.key_env == other.key_env
+        self.human == other.human
+            && self.key_env == other.key_env
+            && self.commands == other.commands
     }
 }
 
@@ -132,10 +197,20 @@ impl Approvers {
                     ));
                 }
             }
+            let mut commands = BTreeSet::new();
+            for name in &entry.commands {
+                let Some(permission) = Permission::parse(name) else {
+                    return Err(invalid(
+                        "commands admite status, budget, pause, resume, breaker_reset y comment",
+                    ));
+                };
+                commands.insert(permission);
+            }
             let approver = Approver {
                 human: human.to_owned(),
                 key_env: entry.key_env,
                 key: None,
+                commands,
             };
             if map
                 .insert((entry.slack_team_id, entry.slack_user_id), approver)
@@ -304,6 +379,27 @@ human = "b"
         let approvers = Approvers::load(&path).unwrap().unwrap();
         let approver = approvers.approver_for("T0123ABCD", "U0456EFGH").unwrap();
         assert_eq!(approver.key_env.as_deref(), Some("AK_APPROVER_KEY_MIKEL"));
+    }
+
+    #[test]
+    fn commands_are_explicit_and_default_to_none() {
+        let base =
+            "[[approvers]]\nslack_team_id = \"T01\"\nslack_user_id = \"U01\"\nhuman = \"a\"\n";
+        let none = Approvers::parse(base, "f").unwrap();
+        let approver = none.approver_for("T01", "U01").unwrap();
+        assert!(Permission::ALL.iter().all(|p| !approver.may(*p)));
+        let some = Approvers::parse(
+            &format!("{base}commands = [\"status\", \"pause\", \"comment\"]\n"),
+            "f",
+        )
+        .unwrap();
+        let approver = some.approver_for("T01", "U01").unwrap();
+        assert!(approver.may(Permission::Status) && approver.may(Permission::Pause));
+        assert!(!approver.may(Permission::BreakerReset));
+        assert!(
+            Approvers::parse(&format!("{base}commands = [\"approve\"]\n"), "f").is_err(),
+            "aprobar no es un comando"
+        );
     }
 
     #[test]

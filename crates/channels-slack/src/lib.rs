@@ -6,8 +6,10 @@
 //! Tres tareas:
 //! - `socket::run`: conexión de Socket Mode, ack inmediato, idempotencia por `envelope_id` y
 //!   reconexión con backoff.
-//! - interacciones: botones de la tarjeta de aprobación R3 y modal de confirmación tipeada,
-//!   decididos con la key personal del aprobador de `approvers.toml` (`interactions`, E7-S2).
+//! - envelopes, de a uno: botones de la tarjeta de aprobación R3 y modal de confirmación tipeada,
+//!   decididos con la key personal del aprobador de `approvers.toml` (`interactions`, E7-S2);
+//!   comandos `/ak` (`commands`, E7-S4) y texto libre en el hilo de un issue, que pasa a ser un
+//!   comentario humano (`comments`, E7-S4). Nada de esto llama a un modelo.
 //! - eventos: lee `GET /v1/events` por cursor y notifica en tiempo real, en el hilo del issue o
 //!   en el digest (`notify`). Cuando exista el bus (E1-S5), esta lectura se reemplaza por una
 //!   suscripción; el resto no cambia.
@@ -15,6 +17,8 @@
 pub mod api;
 pub mod approvers;
 pub mod cards;
+pub mod commands;
+pub mod comments;
 pub mod config;
 pub mod interactions;
 pub mod notify;
@@ -104,8 +108,18 @@ pub async fn run(
         let api = api.clone();
         let approvers = config.approvers.clone();
         tokio::spawn(async move {
+            let mut threads = comments::Threads::default();
             while let Some(envelope) = rx.recv().await {
-                interactions::handle(&envelope, &approvers, &api, &web).await;
+                match envelope.kind.as_str() {
+                    "interactive" => interactions::handle(&envelope, &approvers, &api, &web).await,
+                    "slash_commands" => commands::handle(&envelope, &approvers, &api, &web).await,
+                    "events_api" => {
+                        comments::handle(&envelope, &approvers, &api, &mut threads).await;
+                    }
+                    other => {
+                        tracing::debug!(kind = other, "envelope de un tipo sin manejo; se ignora");
+                    }
+                }
             }
         })
     };

@@ -61,6 +61,27 @@ pub async fn get(
     row.as_ref().map(decode).transpose()
 }
 
+/// El issue de un hilo (búsqueda inversa, E7-S4): el texto libre de un hilo llega con la
+/// conversación y el `ts` raíz, no con el issue.
+pub async fn find_by_thread(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    channel: &str,
+    conversation: &str,
+    thread: &str,
+) -> Result<Option<ThreadRecord>, StoreError> {
+    let row = sqlx::query(&format!(
+        "{SELECT} WHERE tenant_id = $1 AND channel = $2 AND conversation = $3 AND thread = $4"
+    ))
+    .bind(tenant.as_uuid())
+    .bind(channel)
+    .bind(conversation)
+    .bind(thread)
+    .fetch_optional(conn)
+    .await?;
+    row.as_ref().map(decode).transpose()
+}
+
 /// Asocia el hilo al issue por `bind_channel_thread`: el issue tiene que ser del tenant y la
 /// conversación estar en su allowlist; el alta deja `channel.thread_bound` con `by`. Un mapeo
 /// igual devuelve `Existing`, y uno que choca, `Conflict` (sin pisar nada).

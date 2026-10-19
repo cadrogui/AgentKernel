@@ -51,6 +51,8 @@ pub enum AgentState {
 pub enum PauseCause {
     Budget,
     Breaker,
+    /// Pausa manual de un humano (E7-S4): espera a que la reanude un humano.
+    Manual,
 }
 
 /// Pausa vigente del rol entero (ADR-0022, cuota de ADR-0033).
@@ -58,6 +60,8 @@ pub enum PauseCause {
 pub enum RoleHold {
     Quota,
     Breaker,
+    /// Pausa manual del rol (E7-S4).
+    Manual,
 }
 
 impl AgentState {
@@ -73,6 +77,7 @@ impl AgentState {
             IssueState::Merging => Self::Waiting(WaitReason::Merge),
             IssueState::Paused => match pause {
                 Some(PauseCause::Budget) => Self::Waiting(WaitReason::Budget),
+                Some(PauseCause::Manual) => Self::Waiting(WaitReason::Human),
                 Some(PauseCause::Breaker) | None => Self::Waiting(WaitReason::Breaker),
             },
             IssueState::Done => Self::Done,
@@ -86,6 +91,7 @@ impl AgentState {
         match (self, hold, worker_missing) {
             (Self::Queued, Some(RoleHold::Quota), _) => Self::Waiting(WaitReason::Quota),
             (Self::Queued, Some(RoleHold::Breaker), _) => Self::Waiting(WaitReason::Breaker),
+            (Self::Queued, Some(RoleHold::Manual), _) => Self::Waiting(WaitReason::Human),
             (Self::Queued, None, true) => Self::Waiting(WaitReason::NoWorker),
             (state, _, _) => state,
         }
@@ -138,6 +144,11 @@ mod tests {
                 Some(PauseCause::Breaker),
                 Some(AgentState::Waiting(WaitReason::Breaker)),
             ),
+            (
+                Paused,
+                Some(PauseCause::Manual),
+                Some(AgentState::Waiting(WaitReason::Human)),
+            ),
             (Done, None, Some(AgentState::Done)),
             (Failed, None, Some(AgentState::Failed)),
         ];
@@ -160,6 +171,10 @@ mod tests {
         assert_eq!(
             queued.with_environment(Some(RoleHold::Breaker), false),
             AgentState::Waiting(WaitReason::Breaker)
+        );
+        assert_eq!(
+            queued.with_environment(Some(RoleHold::Manual), true),
+            AgentState::Waiting(WaitReason::Human)
         );
         assert_eq!(queued.with_environment(None, false), queued);
         assert_eq!(

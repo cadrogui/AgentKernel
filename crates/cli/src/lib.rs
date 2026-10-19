@@ -14,9 +14,8 @@
 //! - presupuestos y reset del breaker (`budget`, `budget set`, `breaker reset`) van a la base con
 //!   el rol de operador (`AK_OPERATOR_DATABASE_URL`, ADR-0022): son poder humano;
 //! - `policy check` es local y sin red: lee `policies/` y decide con el PDP (E6-S2, ADR-0038).
-//!
-//! Los subcomandos cuyas historias no están en main (`pause`, `resume`) existen
-//! y fallan con [`EXIT_PENDING`] y la historia que los completa.
+//! - la pausa manual (`pause`, `resume`, E7-S4, ADR-0060) va por la API con una key `operate`: el
+//!   humano es el dueño de la key.
 
 mod operator;
 mod policy;
@@ -155,7 +154,8 @@ pub const USAGE: &str = "uso: akctl <subcomando> [--json]
   budget set --scope <tenant|objective:<uuid>|role:<rol>|procedure:<n>> --period <day|month>
              --limit <tokens ponderados> --actor <humano> [--cost-limit <µUSD>] [--soft <%>] [--hard <%>]
   breaker reset (--issue <id> | --role <rol>) --actor <humano>
-  pause ... | resume ...                   pendiente de E5-S3
+  pause (--role <rol> | --issue <id>)      pausa manual (operate): nadie toma sus jobs
+  resume (--role <rol> | --issue <id>)     levanta la pausa manual (no la del breaker ni la cuota)
   policy check --tool <t> --input <json> [--role <r>] [--env <e>] [--tenant <t>]
                [--approval-id <id>] [--policies <dir>] [--cwd <dir>]
                                            PDP local, sin red (AK_ROLE, AK_ENV, AK_POLICIES_DIR);
@@ -238,9 +238,10 @@ pub enum Command {
         id: Uuid,
         decision: ApprovalDecision,
     },
-    Pending {
-        command: &'static str,
-        story: &'static str,
+    /// Pausa manual (`pause`) o su vuelta (`resume`) de un rol o un issue, por la API.
+    ManualPause {
+        pause: bool,
+        target: BreakerTarget,
     },
     CreateKey(KeyRequest),
     RevokeKey {
@@ -294,7 +295,7 @@ impl Command {
             Self::Budgets | Self::SetBudget(_) | Self::ResetBreaker { .. } => {
                 Transport::OperatorDatabase
             }
-            Self::Pending { .. } | Self::PolicyCheck(_) => Transport::None,
+            Self::PolicyCheck(_) => Transport::None,
             Self::Status
             | Self::Issues { .. }
             | Self::IssueShow(_)
@@ -311,7 +312,8 @@ impl Command {
             | Self::ObjectiveShow(_)
             | Self::CreateObjective(_)
             | Self::AddKeyResult { .. }
-            | Self::CloseObjective(_) => Transport::Api,
+            | Self::CloseObjective(_)
+            | Self::ManualPause { .. } => Transport::Api,
         }
     }
 }
@@ -546,13 +548,13 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, CliError> {
                 operator::parse_breaker_reset(&args[2..]).map_err(|m| usage(&m))?;
             Command::ResetBreaker { target, actor }
         }
-        (Some(verb @ ("pause" | "resume")), _) => Command::Pending {
-            command: if verb == "pause" {
-                "akctl pause"
-            } else {
-                "akctl resume"
-            },
-            story: "E9 (pausa manual de un rol; la del breaker y la cuota ya se persisten, ADR-0022)",
+        (Some(verb @ ("pause" | "resume")), _) => Command::ManualPause {
+            pause: verb == "pause",
+            target: operator::parse_target(&args[1..]).map_err(|m| {
+                usage(&format!(
+                    "{m}; uso: akctl {verb} (--role <rol> | --issue <id>)"
+                ))
+            })?,
         },
         (Some("policy"), Some("check")) => Command::PolicyCheck(
             policy::parse(&flags(&args[2..], policy::FLAGS)?).map_err(|m| usage(&m))?,
@@ -1508,7 +1510,28 @@ pub async fn run_api(api: &ApiClient, command: &Command, json: bool) -> Result<S
                 ))
             }
         }
-        Command::Pending { command, story } => Err(CliError::Pending { command, story }),
+        Command::ManualPause { pause, target } => {
+            let verb = if *pause { "pause" } else { "resume" };
+            let (path, what) = match target {
+                BreakerTarget::Role(role) => {
+                    (format!("/v1/roles/{role}/{verb}"), format!("rol {role}"))
+                }
+                BreakerTarget::Issue(id) => {
+                    (format!("/v1/issues/{id}/{verb}"), format!("issue {id}"))
+                }
+            };
+            let body: serde_json::Value = api.post_empty(&path).await?;
+            if json {
+                return to_json(&body);
+            }
+            Ok(match (pause, target) {
+                (true, BreakerTarget::Role(_)) if body["changed"] == false => {
+                    format!("{what}: ya estaba en pausa manual\n")
+                }
+                (true, _) => format!("{what}: en pausa manual hasta un resume\n"),
+                (false, _) => format!("{what}: pausa manual levantada\n"),
+            })
+        }
         Command::PolicyCheck(_) => Err(CliError::Usage(
             "policy check es local: no va por la API".to_owned(),
         )),
@@ -2004,11 +2027,31 @@ mod tests {
     }
 
     #[test]
-    fn pending_commands_need_no_transport() {
-        for list in [&["pause", "dev"][..], &["resume", "dev"]] {
-            let cmd = parse(list).unwrap();
-            assert!(matches!(cmd, Command::Pending { .. }), "{list:?}");
-            assert_eq!(cmd.transport(), Transport::None);
+    fn manual_pause_goes_through_the_api() {
+        let cmd = parse(&["pause", "--role", "dev"]).unwrap();
+        assert_eq!(
+            cmd,
+            Command::ManualPause {
+                pause: true,
+                target: BreakerTarget::Role("dev".into())
+            }
+        );
+        assert_eq!(cmd.transport(), Transport::Api);
+        for bad in [
+            &["pause"][..],
+            &["pause", "dev"],
+            &["resume", "--role", "a b"],
+            &["resume", "--issue", "x"],
+            &[
+                "pause",
+                "--role",
+                "dev",
+                "--issue",
+                "0193a000-0000-7000-8000-000000000001",
+            ],
+            &["pause", "--role", "dev", "--actor", "ana"],
+        ] {
+            assert_eq!(parse(bad).unwrap_err().exit_code(), EXIT_USAGE, "{bad:?}");
         }
     }
 

@@ -394,6 +394,54 @@
         ]
       }
     },
+    "/v1/budgets": {
+      "get": {
+        "tags": [
+          "stats"
+        ],
+        "summary": "Presupuestos del tenant con consumo y remanente del período en curso.",
+        "operationId": "list_budgets",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetList"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "read"
+            ]
+          }
+        ]
+      }
+    },
     "/v1/events": {
       "get": {
         "tags": [
@@ -885,6 +933,380 @@
         ]
       }
     },
+    "/v1/issues/{id}/breaker/reset": {
+      "post": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Reset del breaker de un issue (`paused → queued`, motivo `reset`). La pausa manual no se\nresetea (se reanuda con `resume`).",
+        "operationId": "reset_issue_breaker",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Id del issue",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "Canal de origen (auditoría)",
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ControlRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Issue"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "El issue no está pausado por el breaker",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "operate"
+            ]
+          }
+        ]
+      }
+    },
+    "/v1/issues/{id}/comments": {
+      "post": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Comentario humano en un issue (`comment.human`). El router lo suma al issue: sin mención\nrespeta la ventana del rol; con `mention`, despierta como una mención directa. Un reintento\ndel mismo mensaje del canal (`via.conversation` + `via.message`) no duplica el evento.",
+        "operationId": "create_comment",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Id del issue",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateComment"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "El mismo mensaje ya estaba registrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Comment"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Comment"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "El issue está cerrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "operate"
+            ]
+          }
+        ]
+      }
+    },
+    "/v1/issues/{id}/pause": {
+      "post": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Pausa manual de un issue en cola (`queued → paused`).",
+        "operationId": "pause_issue",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Id del issue",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "Canal de origen (auditoría)",
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ControlRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Issue"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "El issue no está en cola",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "operate"
+            ]
+          }
+        ]
+      }
+    },
     "/v1/issues/{id}/reopen": {
       "post": {
         "tags": [
@@ -974,6 +1396,133 @@
           },
           "409": {
             "description": "El issue no está blocked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "operate"
+            ]
+          }
+        ]
+      }
+    },
+    "/v1/issues/{id}/resume": {
+      "post": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Reanuda un issue con pausa manual (`paused → queued`). Otras pausas: 409.",
+        "operationId": "resume_issue",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Id del issue",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "Canal de origen (auditoría)",
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ControlRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Issue"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "El issue no tiene una pausa manual",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
             "content": {
               "application/json": {
                 "schema": {
@@ -1949,6 +2498,384 @@
         ]
       }
     },
+    "/v1/roles/{name}/breaker/reset": {
+      "post": {
+        "tags": [
+          "roles"
+        ],
+        "summary": "Reset del breaker de un rol: levanta sus pausas del breaker (no la manual ni la de cuota).",
+        "operationId": "reset_role_breaker",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Rol",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "Canal de origen (auditoría)",
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ControlRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoleControl"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "El rol no tiene pausas del breaker",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "operate"
+            ]
+          }
+        ]
+      }
+    },
+    "/v1/roles/{name}/pause": {
+      "post": {
+        "tags": [
+          "roles"
+        ],
+        "summary": "Pausa manual de un rol: nadie toma sus jobs hasta que un humano lo reanude. Idempotente: si\nya estaba en pausa manual responde 200 sin crear otra.",
+        "operationId": "pause_role",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Rol",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "Canal de origen (auditoría)",
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ControlRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Ya estaba en pausa manual",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoleControl"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoleControl"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "operate"
+            ]
+          }
+        ]
+      }
+    },
+    "/v1/roles/{name}/resume": {
+      "post": {
+        "tags": [
+          "roles"
+        ],
+        "summary": "Levanta la pausa manual de un rol. No toca las del breaker (`breaker/reset`) ni las de cuota.",
+        "operationId": "resume_role",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Rol",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "Canal de origen (auditoría)",
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ControlRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoleControl"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "El rol no tiene pausa manual",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "operate"
+            ]
+          }
+        ]
+      }
+    },
     "/v1/runs": {
       "get": {
         "tags": [
@@ -2283,6 +3210,103 @@
           }
         ]
       }
+    },
+    "/v1/threads/{channel}": {
+      "get": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Búsqueda inversa: el issue asociado a un hilo (E7-S4). La usa el adaptador para convertir el\ntexto libre de un hilo en un comentario del issue, también después de un reinicio.",
+        "operationId": "find_thread",
+        "parameters": [
+          {
+            "name": "channel",
+            "in": "path",
+            "description": "Canal",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Channel"
+            }
+          },
+          {
+            "name": "conversation",
+            "in": "query",
+            "description": "Conversación (en Slack, el id del canal).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "thread",
+            "in": "query",
+            "description": "Hilo (en Slack, el `ts` del mensaje raíz).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelThread"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "read"
+            ]
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -2562,6 +3586,100 @@
           "merge_blocked"
         ]
       },
+      "Budget": {
+        "type": "object",
+        "required": [
+          "id",
+          "scope",
+          "scope_id",
+          "period",
+          "period_start",
+          "limit_weighted",
+          "spent_weighted",
+          "remaining_weighted",
+          "spent_cost_micros",
+          "soft_pct",
+          "hard_pct",
+          "level"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "scope": {
+            "type": "string",
+            "description": "`tenant`, `objective`, `role` o `procedure`."
+          },
+          "scope_id": {
+            "type": "string"
+          },
+          "period": {
+            "type": "string",
+            "description": "`day` o `month`."
+          },
+          "period_start": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "limit_weighted": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "spent_weighted": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "remaining_weighted": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "limit_cost_micros": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "spent_cost_micros": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "soft_pct": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "hard_pct": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "level": {
+            "type": "string",
+            "description": "`ok`, `soft` o `hard`."
+          }
+        }
+      },
+      "BudgetList": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Budget"
+            }
+          }
+        }
+      },
       "Channel": {
         "type": "string",
         "enum": [
@@ -2599,6 +3717,33 @@
           }
         }
       },
+      "Comment": {
+        "type": "object",
+        "required": [
+          "event_id",
+          "seq",
+          "issue_id",
+          "created"
+        ],
+        "properties": {
+          "event_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "issue_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "created": {
+            "type": "boolean",
+            "description": "false si el mismo mensaje ya se había registrado (reintento)."
+          }
+        }
+      },
       "Comparator": {
         "type": "string",
         "description": "Comparación de `current` contra `target`; `met` la calcula el plano de control.",
@@ -2609,6 +3754,22 @@
           ">=",
           "=="
         ]
+      },
+      "ControlRequest": {
+        "type": "object",
+        "properties": {
+          "via": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Via"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
       },
       "Count": {
         "type": "object",
@@ -2626,6 +3787,32 @@
             "minimum": 0
           }
         }
+      },
+      "CreateComment": {
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "properties": {
+          "text": {
+            "type": "string"
+          },
+          "mention": {
+            "type": "boolean",
+            "description": "Mención directa al agente: no espera la ventana del rol."
+          },
+          "via": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Via"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
       },
       "CreateIssue": {
         "type": "object",
@@ -3521,6 +4708,34 @@
           }
         }
       },
+      "RoleControl": {
+        "type": "object",
+        "description": "Resultado de pausar, reanudar o resetear un rol.",
+        "required": [
+          "role",
+          "action",
+          "changed",
+          "cleared"
+        ],
+        "properties": {
+          "role": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "description": "`paused`, `resumed` o `breaker_reset`."
+          },
+          "changed": {
+            "type": "boolean",
+            "description": "Pausar: si creó la pausa (false si ya estaba en pausa manual). Reanudar y resetear:\nsiempre true."
+          },
+          "cleared": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Pausas levantadas (reanudar y resetear)."
+          }
+        }
+      },
       "RoleList": {
         "type": "object",
         "required": [
@@ -3900,6 +5115,45 @@
           "month",
           "all"
         ]
+      },
+      "Via": {
+        "type": "object",
+        "description": "Canal y persona del canal que originó la acción. Solo auditoría: la autoría la da la key.",
+        "required": [
+          "channel"
+        ],
+        "properties": {
+          "channel": {
+            "type": "string",
+            "description": "`slack` o `teams`."
+          },
+          "team_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "user_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "conversation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Conversación y mensaje de origen (para no duplicar un comentario reintentado)."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
       },
       "WaitReason": {
         "type": "string",

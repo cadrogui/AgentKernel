@@ -48,6 +48,7 @@ async fn sql_visible_state_mirrors_the_domain(pool: PgPool) {
         (Some("budget_hard"), Some(PauseCause::Budget)),
         (Some("no_progress"), Some(PauseCause::Breaker)),
         (Some("consecutive_failures"), Some(PauseCause::Breaker)),
+        (Some("manual"), Some(PauseCause::Manual)),
     ];
     for (state, db_state) in STATES {
         for (db_pause, pause) in pauses {
