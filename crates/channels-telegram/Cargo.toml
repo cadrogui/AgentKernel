@@ -1,0 +1,34 @@
+[package]
+name = "ak-channels-telegram"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ak-telegram"
+path = "src/main.rs"
+
+[dependencies]
+ak-notify = { workspace = true }
+ak-telemetry = { workspace = true }
+reqwest = { workspace = true, features = ["rustls", "http2", "charset"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+ak-api = { workspace = true }
+ak-domain = { workspace = true }
+ak-store = { workspace = true }
+axum = { workspace = true }
+chrono = { workspace = true }
+sqlx = { workspace = true }
+tempfile = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }

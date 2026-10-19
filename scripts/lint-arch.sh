@@ -11,8 +11,9 @@ cd "$ROOT"
 # `channels-slack` (E7-S1, ADR-0027) es un proceso del plano de control: tarjetas, digest y
 # comandos salen de plantillas, nunca de un modelo. `hooks` (E12-S4, ADR-0032) es su salida
 # hacia webhooks externos. `notify` (E7-S5, ADR-0033) es el notificador común de los canales:
-# ruteo, digest y plantillas, sin red ni LLM.
-CONTROL_PLANE=(domain store ingress rules scheduler policy broker ledger api channels-slack hooks notify)
+# ruteo, digest y plantillas, sin red ni LLM. `channels-telegram` (E7-S6, ADR-0033 §3) manda
+# esos mismos avisos por la Bot API, solo con una key `read`.
+CONTROL_PLANE=(domain store ingress rules scheduler policy broker ledger api channels-slack channels-telegram hooks notify)
 # `context` (E10-S1, ADR-0025) es del plano de ejecución, pero arma prompts sin llamar modelos:
 # la misma guarda le prohíbe endpoints, `ak-drivers`, `ak-gateway` y clientes de LLM.
 PROMPT_ONLY=(context)

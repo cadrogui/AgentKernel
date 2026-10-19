@@ -1615,3 +1615,24 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: tras resolver un conflicto, primero `grep -n '^<<<<<<<\|^>>>>>>>'` sobre los archivos en conflicto y solo después, en otra llamada, `git add` + `git commit`. Nunca `;` entre un arreglo y el commit.
 - Trigger: un `git merge` con conflictos que resuelvo con un script.
 - Aplicaciones: 1 (QA E4-S7)
+
+### L-660 · Un test de "no repite el secreto" falla si busca una palabra que también está en el mensaje fijo · 2026-10-19 · estado: ACTIVA
+- Síntoma: en E7-S6, el test de config que verifica que un token mal formado no se repite en el error buscaba `ecreto` y falló, porque el mensaje fijo decía `<id>:<secreto>`.
+- Causa raíz: el valor de prueba y el texto del error compartían una palabra. El test no medía si se filtraba el valor, solo si aparecía esa palabra.
+- Regla: en un test de no filtración, buscar el valor exacto (o su parte secreta) que se pasó, nunca una palabra genérica; y elegir valores de prueba que no aparezcan en los mensajes del código.
+- Trigger: `assert!(!text.contains(...))` sobre un error o un log para probar que un secreto no se filtra.
+- Aplicaciones: 1 (E7-S6)
+
+### L-661 · Un canal que manda a varios destinos no puede reintentar el evento entero · 2026-10-19 · estado: ACTIVA
+- Síntoma: al diseñar E7-S6 sobre el bucle de Slack (error transitorio → no avanza el cursor → se reintenta el evento), un aviso a 3 chats que fallaba en el segundo se habría repetido en el primero en cada reintento.
+- Causa raíz: el bucle de reintento de Slack supone un solo destino por aviso. Con N destinos, "el evento" no es la unidad de entrega.
+- Regla: un `Channel` con varios destinos recuerda qué destinos ya recibieron el mensaje en curso (clave = texto determinista de la plantilla) y el reintento solo va a los que faltan; un 429 se espera dentro de la llamada por destino. Un test programa una falla transitoria en el segundo destino y verifica una sola copia en el primero.
+- Trigger: un `impl Channel` (o cualquier fan-out) que reutiliza el bucle de eventos con cursor de otro adaptador.
+- Aplicaciones: 1 (E7-S6)
+
+### L-690 · Un estado "a medias" de un solo lugar lo pisa cualquier envío que se intercale · 2026-10-19 · estado: ACTIVA
+- Síntoma (QA E7-S6): `TelegramChannel` guarda en `pending` los chats que ya recibieron el aviso que falló. Si el tick del digest mandaba algo entre el fallo y el reintento, `send` hacía `pending.take()`, el texto no coincidía y se perdía el estado: el reintento del aviso lo repetía en los chats que ya lo tenían.
+- Causa raíz: el diseño suponía que el próximo `send` siempre es el reintento del mismo mensaje, pero el loop del adaptador tiene dos ramas (`poll` y `digest`) que comparten el canal.
+- Regla: un estado de reintento de un solo hueco solo lo consume o lo reemplaza el camino que reintenta; los envíos de otro camino (digest, que no se reintenta) lo dejan intacto. Un test intercala el otro envío entre el fallo y el reintento.
+- Trigger: un `Option<...>` de "pendiente" en un canal o cliente usado desde más de una rama de un `select!`.
+- Aplicaciones: 1 (QA E7-S6)

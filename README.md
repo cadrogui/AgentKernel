@@ -175,6 +175,27 @@ Para usarlo con un Slack real (pendiente de revisión humana; nunca se probó co
 6. Crear `policies/approvers.toml` por PR revisado, con `[[approvers]] slack_team_id`, `slack_user_id` y `human`.
 7. Crear la key con `akctl key create --scopes read,operate` (rol administrativo, `AK_ADMIN_DATABASE_URL`). Nunca `approve`.
 8. Agregar el canal a la allowlist del tenant con el rol administrativo (sin esto, los hilos no se pueden asociar: la API responde 422): `INSERT INTO channel_allowlist (tenant_id, channel, conversation) VALUES ('<tenant>', 'slack', 'C0123');` como `agentkernel_admin`.
+
+## Avisos por Telegram (E7-S6, ADR-0033 §3, ADR-0061)
+
+`ak-telegram` (crate `crates/channels-telegram`) manda al teléfono los mismos avisos que Slack, con el mismo notificador (`ak-notify`): mismo ruteo, misma fatiga y mismo saneado. Solo avisa: no lee lo que se le escribe al bot (no usa `getUpdates`), así que por Telegram no se aprueba ni se ordena nada. Habla con AgentKernel solo por la API, con una key `read` (su cliente no tiene ningún método de escritura). Lo que va en tiempo real sale a cada chat de la allowlist como texto plano, sin `parse_mode` y sin vista previa de enlaces. Lo de baja prioridad sale en un digest por ventana, porque Telegram no tiene hilos. Los checkpoints editan cada copia del mensaje de estado. Ante un 429 espera el `retry_after` y reintenta. Si un chat falla de forma transitoria, el reintento no les repite el aviso a los que ya lo recibieron. Los tests usan un Telegram falso local: nunca se conectan a Telegram real.
+
+Variables: `AK_TELEGRAM_BOT_TOKEN` (`<id>:<secreto>` de @BotFather), `AK_TELEGRAM_CHAT_IDS` (ids numéricos separados por comas, de 1 a 20; los grupos son negativos; no acepta `@usuario`), `AK_API_KEY` (`ak_…`, solo `read`) y `AK_API_URL` son obligatorias; si falta una, no arranca. Opcionales: `AK_TELEGRAM_POLL_MS` (1000, máximo 4000), `AK_TELEGRAM_DIGEST_SECS` (3600), `AK_TELEGRAM_CURSOR_FILE` (sin él arranca desde el último evento) y `AK_TELEGRAM_API_URL` (`https://api.telegram.org`; `http://` solo hacia loopback, para un falso local). El token va en la ruta de cada URL de la Bot API: ninguna URL de Telegram se registra en los logs.
+
+```bash
+key=$(AK_ADMIN_DATABASE_URL=postgres://agentkernel_admin:agentkernel_admin@127.0.0.1:5433/agentkernel \
+  target/debug/akctl key create --owner canal-telegram --scopes read --label telegram)
+AK_TELEGRAM_BOT_TOKEN=… AK_TELEGRAM_CHAT_IDS=123456789 \
+AK_API_URL=http://127.0.0.1:8080 AK_API_KEY="$key" AK_TELEGRAM_CURSOR_FILE=.ak-telegram-cursor \
+  cargo run -p ak-channels-telegram --bin ak-telegram
+```
+
+Para usarlo con un Telegram real (pendiente de revisión humana; nunca se probó contra Telegram):
+
+1. Crear el bot con @BotFather (`/newbot`) y guardar el token. No va en ningún archivo del repo.
+2. Escribirle al bot desde cada teléfono o grupo que deba recibir avisos. Sacar el id de cada chat (por ejemplo, con `https://api.telegram.org/bot<token>/getUpdates` abierto a mano una vez; el adaptador nunca lo llama).
+3. Crear la key con `akctl key create --scopes read` (rol administrativo). Nunca `operate` ni `approve`.
+4. Arrancar `ak-telegram` con las variables de arriba.
 ## Compilador de contexto (E10-S1, ADR-0025)
 `crates/context` (`ak-context`) arma el prompt en tres capas: L0 (rol: identidad, reglas, herramientas, charter), L1 (proyecto) y L2 (tarea, intento, eventos cubiertos). No llama a ningún modelo. L0 depende solo del rol: el worker la compila al cargar cada rol, registra su SHA-256 en `runs.l0_hash` (de escritura única) y rechaza la corrida si una compilación posterior no da los mismos bytes. Cada capa tiene un presupuesto de tokens en `[context.budgets]` del rol (por defecto 4000, 11000 y 24000; `l0 + l1 ≤ 15000`). Los tokens se estiman con una heurística, sin API (margen en el ADR). Lo que no entra se recorta u omite por prioridad. En el spool quedan `input/l0_l1.txt` (system prompt, montado en el sandbox), `l2.txt` (lo que va por stdin) y `context.json` (tokens y secciones recortadas, sin contenido). Formato del rol: `roles/demo.toml.example`.
 

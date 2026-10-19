@@ -654,6 +654,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un 429 con `retry_after: 3`, cuando ocurre, entonces el reintento espera al menos 3 segundos y el aviso no se pierde.
   - Dado el adaptador, cuando se revisa el grafo de dependencias, entonces `lint-arch` pasa y la key no tiene `operate` ni `approve`.
 - Fuera de alcance: comandos y aprobaciones por Telegram (necesitan otro ADR).
+- Estado (2026-10-19): implementada en la rama `e7s6` (ADR-0061, sin migración). Cliente de la API sin métodos de escritura; un aviso sale a todos los chats y su `Sent` lleva cada `chat:mensaje` para editarlo; un 429 espera el `retry_after` (hasta 5 veces, ≤ 300 s), y un reintento tras una falla parcial no repite el aviso a los chats que ya lo tenían. Lo de baja prioridad va al digest (Telegram no tiene hilos).
 
 ### E7-S7 · Checkpoints y estado final declarado
 - Fase 1 / Sprint 3c · 5 puntos · Depende de: E7-S5, E10-S1 · ADR-0033, ADR-0036

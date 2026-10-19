@@ -123,6 +123,7 @@ Para el MVP, `ak-server` y `ak-worker` son dos binarios de un monolito modular (
 | Hooks salientes | `crates/hooks` | Rust (reqwest + rustls) | Entregar eventos `issue.*`, `run.*`, `approval.*`, `objective.*` a webhooks que registró un humano: firma HMAC, orden por suscripción, reintentos con backoff, DLQ, guarda SSRF (ADR-0032) | Transactional Outbox, Retry con DLQ | 2 |
 | CLI | `crates/cli` (`akctl`) | Rust | Operación por la API v1 con una key, aprobaciones autenticadas, administración de keys con el rol administrativo, `policy check` para el PEP del sandbox (ADR-0024) | Command | 1 |
 | Canal Slack | `crates/channels-slack` (binario `ak-slack`) | Rust (reqwest + tokio-tungstenite, Socket Mode; ADR-0027) | Tarjetas R3, comandos, digest, mapeo hilo↔issue; cliente de la API, sin base ni LLM | Adapter, Anti-corruption layer, Aggregator, Command | 1 |
+| Canal Telegram | `crates/channels-telegram` (binario `ak-telegram`) | Rust (reqwest + tokio, Bot API; ADR-0033 §3, ADR-0061) | Solo avisos con el notificador común: `sendMessage`/`editMessageText` en texto plano a la allowlist de chats; cliente de la API con key `read` sin escrituras, sin base ni LLM | Adapter | 1 |
 | Canal Teams | `python/teams-adapter` | Python (M365 Agents SDK, pydantic) | Lo mismo que Slack vía Adaptive Cards; habla con la API Rust | Adapter | 2 |
 | Supervisor | `crates/supervisor` | Rust (bollard) | Sandbox por corrida, límites, egress allowlist, inyección de credenciales, RTK, trazas | Bulkhead, Supervision tree | 1 |
 | Drivers | `crates/drivers` | Rust | `ExecutionPort`; arneses (Claude Code CLI, loop propio) × proveedores; decoradores de medición, presupuesto, reintento | Bridge, Adapter (anticorrupción), Decorator, Factory, Template Method, Null Object | 1–2 |
@@ -660,7 +661,7 @@ Implementación (E3-S1, ADR-0019): `AK_SANDBOX=docker` usa `ak_supervisor::Docke
 ├── justfile
 ├── crates/
 │   ├── domain/ store/ ingress/ rules/ scheduler/ policy/ broker/ ledger/
-│   ├── worldmodel/ api/ cli/ channels-slack/ supervisor/ drivers/ context/   # cli: binario akctl
+│   ├── worldmodel/ api/ cli/ channels-slack/ channels-telegram/ supervisor/ drivers/ context/   # cli: binario akctl
 │   ├── verifiers/ evals/ procedures/ gateway/ wasm-host/
 │   ├── telemetry/            # logs JSON, OTLP, correlation_id, /metrics (ADR-0017)
 │   ├── hooks/                # hooks salientes: consumidor, despachador, firma, guarda SSRF (ADR-0032)
