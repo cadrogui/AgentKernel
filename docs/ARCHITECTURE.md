@@ -359,6 +359,8 @@ Decoradores (E4-S3, ADR-0030): el worker no llama al perfil directo sino a `Exec
 
 Bridge: `Harness { ClaudeCodeCli, OwnLoop }` × `ProviderAdapter { Subscription, AnthropicApi, Bedrock, Vertex, Foundry, OpenAICompat, Local }`. La fábrica rechaza combinaciones inválidas (suscripción solo con la CLI y solo para el tenant interno).
 
+Implementados: CLI + `Subscription` (E4-S5) y CLI + `AnthropicApi` (E4-S7, ADR-0059), el perfil del failover crítico. El perfil API declara `api_key_credential` (credencial del broker con `kind = "anthropic_api_key"`): el worker la pide solo en corridas de ese perfil y la inyecta como `ANTHROPIC_API_KEY`. `ProviderAdapter::admits_credential` filtra en el arnés lo que llega del broker: la suscripción nunca admite un nombre que cambie de proveedor. La API saca del entorno el login de la suscripción (`CLAUDE_CODE_OAUTH_TOKEN`) y se valoriza con la tabla de precios. Cuándo corre por la API lo decide el SQL del checkout (`quota_failover_denial` dentro de `job_dispatchable`): solo un job `critical` con el hold de cuota `exhausted`, con perfil API, con presupuesto que cubra la estimación y dentro de `max_runs_per_hold` por tramo de hold. La corrida queda con `runs.profile = {name, reason: "quota_failover"}`, una fila en `quota_failovers` y `quota.failover`.
+
 ### 8.4 Handoff (Memento)
 
 ```text

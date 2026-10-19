@@ -3,8 +3,8 @@
 //! - Tiempo real: `agent.state_changed` hacia `waiting` (cualquier motivo), `done` o `failed`
 //!   (la primera falla de su clave de fatiga), `run.stalled`, `run.concerns` y
 //!   `run.agent_blocked` (estado declarado, E7-S7), `role.paused`, `role.resumed`,
-//!   `worker.missing`, `worker.back` y los prefijos de tiempo real del canal (incidentes,
-//!   aprobaciones, breakers).
+//!   `worker.missing`, `worker.back`, `quota.failover` y `quota.failover_denied` (E4-S7) y
+//!   los prefijos de tiempo real del canal (incidentes, aprobaciones, breakers).
 //! - Tiempo real también si la plataforma lo pide con `payload.notify = "realtime"`, solo en
 //!   eventos `internal` de `model.*` (retiro de modelos, E5-S5): un hook externo no se salta el
 //!   digest.
@@ -28,6 +28,9 @@ const REALTIME_KINDS: &[&str] = &[
     "role.resumed",
     "worker.missing",
     "worker.back",
+    // E4-S7 (ADR-0059): un incidente crítico que corre por la API, o que no puede.
+    "quota.failover",
+    "quota.failover_denied",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +120,8 @@ mod tests {
             "role.resumed",
             "worker.missing",
             "worker.back",
+            "quota.failover",
+            "quota.failover_denied",
         ] {
             assert_eq!(
                 route(&event(kind, json!({})), &p),

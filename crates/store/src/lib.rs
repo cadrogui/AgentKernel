@@ -16,6 +16,7 @@ pub mod checkpoints;
 mod codec;
 pub mod credentials;
 pub mod events;
+pub mod failover;
 pub mod hooks;
 pub mod issue_events;
 pub mod issues;

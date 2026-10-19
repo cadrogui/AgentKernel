@@ -445,9 +445,11 @@ impl Harness for ClaudeCodeCli {
         let mut env = request.env.clone();
         provider.prepare_env(&mut env);
         // Las credenciales del broker entran después del filtro del proveedor: la lista negra
-        // de nombres la aplica el catálogo (ADR-0048).
+        // de nombres la aplica el catálogo (ADR-0048) y, además, el proveedor (ADR-0059).
         for (name, value) in request.credentials.iter() {
-            env.set(name, value);
+            if provider.admits_credential(name) {
+                env.set(name, value);
+            }
         }
         let redactor = request.redactor();
         let mut result = self.execute(spec, request, &env, &redactor);

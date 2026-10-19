@@ -1,0 +1,36 @@
+# ============================================================================
+# BORRADOR · PENDIENTE DE REVISIÓN HUMANA (invariante 7, CODEOWNERS)
+# Lo propuso el agente de E4-S7 (ADR-0035 §4, ADR-0059). Para usarlo, copiarlo a
+# `policies/quota.toml` por PR revisado (o apuntar `AK_QUOTA_POLICY_FILE`).
+# ============================================================================
+#
+# Cuota de la suscripción (E4-S6, ADR-0033 §1). Sin este archivo rigen los
+# umbrales del código, que son los de abajo.
+
+[five_hour]
+warn = 0.80
+reserve = 0.95
+defer_window_secs = 900
+
+[weekly]
+warn = 0.70
+reserve = 0.90
+defer_window_secs = 900
+
+# Failover a la API para trabajo crítico (E4-S7). APAGADO por defecto.
+#
+# Solo corre por la API un incidente `critical` con la ventana de la
+# suscripción `exhausted` y un hold vigente. Encenderlo exige además:
+#   1. un perfil `provider = "anthropic_api"` en el rol, con
+#      `api_key_credential = "anthropic-api"`;
+#   2. esa credencial en `policies/credentials.toml` con
+#      `kind = "anthropic_api_key"` (el worker la inyecta como ANTHROPIC_API_KEY;
+#      el `env_var` del catálogo no se usa para este kind) y su permiso por rol
+#      en `policies/credentials.cedar`;
+#   3. un presupuesto (E5-S2) que alcance al issue: sin presupuesto no hay
+#      failover.
+# `max_runs_per_hold` (1..10) cuenta por tramo de hold: un rechazo que se
+# repite durante la misma caída no reabre el cupo.
+[failover]
+critical_to_api = false
+max_runs_per_hold = 2

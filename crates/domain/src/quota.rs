@@ -394,9 +394,128 @@ pub fn run_deltas(samples: &[QuotaSample]) -> Vec<(String, f64)> {
         .collect()
 }
 
+/// `[failover]` de `policies/quota.toml` (E4-S7, ADR-0035 §4, ADR-0059). Apagado por defecto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailoverPolicy {
+    pub critical_to_api: bool,
+    /// Corridas por la API dentro de un mismo tramo de hold (1..=[`MAX_FAILOVER_RUNS_PER_HOLD`]).
+    pub max_runs_per_hold: u8,
+}
+
+pub const DEFAULT_FAILOVER_RUNS_PER_HOLD: u8 = 2;
+/// Tope duro (CHECK en la base): ni la configuración puede abrir más.
+pub const MAX_FAILOVER_RUNS_PER_HOLD: u8 = 10;
+
+impl Default for FailoverPolicy {
+    fn default() -> Self {
+        Self {
+            critical_to_api: false,
+            max_runs_per_hold: DEFAULT_FAILOVER_RUNS_PER_HOLD,
+        }
+    }
+}
+
+/// Por qué un job no corre por la API (`quota_failover_denial` en SQL, en este orden).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FailoverDenial {
+    Disabled,
+    NotCritical,
+    NotExhausted,
+    NoApiProfile,
+    MaxRunsPerHold,
+    NoBudget,
+    NoEstimate,
+    InsufficientBudget,
+}
+
+impl FailoverDenial {
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "disabled" => Self::Disabled,
+            "not_critical" => Self::NotCritical,
+            "not_exhausted" => Self::NotExhausted,
+            "no_api_profile" => Self::NoApiProfile,
+            "max_runs_per_hold" => Self::MaxRunsPerHold,
+            "no_budget" => Self::NoBudget,
+            "no_estimate" => Self::NoEstimate,
+            "insufficient_budget" => Self::InsufficientBudget,
+            _ => return None,
+        })
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::NotCritical => "not_critical",
+            Self::NotExhausted => "not_exhausted",
+            Self::NoApiProfile => "no_api_profile",
+            Self::MaxRunsPerHold => "max_runs_per_hold",
+            Self::NoBudget => "no_budget",
+            Self::NoEstimate => "no_estimate",
+            Self::InsufficientBudget => "insufficient_budget",
+        }
+    }
+
+    /// Con el failover encendido, un crítico retenido por un hold `exhausted` que no sale por
+    /// la API se avisa (criterios 4 y 6 de E4-S7). Apagado, o sin las condiciones, no hay aviso.
+    pub const fn notifies(self) -> bool {
+        match self {
+            Self::Disabled | Self::NotCritical | Self::NotExhausted => false,
+            Self::NoApiProfile
+            | Self::MaxRunsPerHold
+            | Self::NoBudget
+            | Self::NoEstimate
+            | Self::InsufficientBudget => true,
+        }
+    }
+
+    /// Texto del aviso (sin datos sensibles).
+    pub fn explanation(self, role: &str) -> String {
+        let why = match self {
+            Self::Disabled => "el failover a la API está apagado",
+            Self::NotCritical => "el trabajo no es crítico",
+            Self::NotExhausted => "la ventana de la suscripción no está agotada",
+            Self::NoApiProfile => "el rol no tiene perfil API",
+            Self::MaxRunsPerHold => "se alcanzó max_runs_per_hold en esta pausa",
+            Self::NoBudget => "no hay presupuesto (E5-S2) que alcance al issue",
+            Self::NoEstimate => "no hay historia del rol para estimar el costo",
+            Self::InsufficientBudget => {
+                "el remanente del presupuesto no alcanza para el costo estimado"
+            }
+        };
+        format!(
+            "Incidente crítico del rol {role} sin failover a la API: {why}; espera el reinicio de la cuota."
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failover_denials_round_trip_and_only_real_blockers_notify() {
+        for d in [
+            FailoverDenial::Disabled,
+            FailoverDenial::NotCritical,
+            FailoverDenial::NotExhausted,
+            FailoverDenial::NoApiProfile,
+            FailoverDenial::MaxRunsPerHold,
+            FailoverDenial::NoBudget,
+            FailoverDenial::NoEstimate,
+            FailoverDenial::InsufficientBudget,
+        ] {
+            assert_eq!(FailoverDenial::parse(d.as_str()), Some(d));
+            assert!(d.explanation("dev").contains("dev"));
+        }
+        assert!(!FailoverDenial::Disabled.notifies());
+        assert!(!FailoverDenial::NotCritical.notifies());
+        assert!(FailoverDenial::NoApiProfile.notifies());
+        assert!(FailoverDenial::InsufficientBudget.notifies());
+        assert_eq!(FailoverDenial::parse("otro"), None);
+        assert!(!FailoverPolicy::default().critical_to_api);
+        assert_eq!(FailoverPolicy::default().max_runs_per_hold, 2);
+    }
 
     fn c(v: Option<f64>) -> CostEstimates {
         v.map(|v| [("five_hour".to_string(), v), ("seven_day".to_string(), v)].into())
