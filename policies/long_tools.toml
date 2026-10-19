@@ -1,0 +1,51 @@
+# ============================================================================
+# BORRADOR · PENDIENTE DE REVISIÓN HUMANA (invariante 7, CODEOWNERS)
+# Lo propuso el agente de E3-S4 (ADR-0057).
+# ============================================================================
+#
+# Herramientas largas: invocaciones de Bash que no corren dentro del turno del modelo. El PEP
+# del sandbox las convierte en un pedido (`job_ref`), la corrida termina `awaiting_tool` y la
+# herramienta corre después en un contenedor propio, sin credenciales ni token de la CLI. Su
+# resultado (código de salida y resumen de RTK, ≤ 50 líneas) despierta al agente con
+# `tool.completed`.
+#
+# Solo cuenta un comando simple: sin `;`, `&&`, `|`, `&`, redirecciones, subshells,
+# sustituciones, asignaciones delante ni saltos de línea, cuyas primeras palabras son `command`.
+# Todo lo demás corre como siempre, dentro del turno.
+#
+# Campos:
+#   name          estable, ^[a-z0-9][a-z0-9_-]{0,63}$ (va a `tool_jobs.name` y a los eventos).
+#   roles         roles a los que se aplica.
+#   command       prefijo palabra por palabra (1..8 palabras simples).
+#   timeout_secs  plazo máximo, 1..7200 (el worker además lo acota con AK_TOOL_MAX_SECS).
+#   rtk_filter    opcional: filtro de `rtk pipe -f` para el resumen (cargo-test, pytest, ...).
+#                 Sin él, el resumen es la cola del log.
+#
+# Una herramienta que necesita una credencial (p. ej. `terraform plan` contra la nube) NO va
+# acá todavía: corre sin credenciales y fallaría por auth (ADR-0057, pendiente de decisión).
+
+[[tool]]
+name = "cargo-test"
+roles = ["dev"]
+command = ["cargo", "test"]
+timeout_secs = 1800
+rtk_filter = "cargo-test"
+
+[[tool]]
+name = "cargo-build-release"
+roles = ["dev"]
+command = ["cargo", "build", "--release"]
+timeout_secs = 1800
+
+[[tool]]
+name = "pytest"
+roles = ["dev"]
+command = ["pytest"]
+timeout_secs = 1800
+rtk_filter = "pytest"
+
+[[tool]]
+name = "npm-test"
+roles = ["dev"]
+command = ["npm", "test"]
+timeout_secs = 1800

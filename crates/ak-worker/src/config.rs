@@ -42,6 +42,15 @@ const MAX_TTL_BATCH_WINDOW_SECS: u64 = 3600;
 const DEFAULT_TTL_BATCH_MIN: u64 = 3;
 const MAX_TTL_BATCH_MIN: u64 = 1000;
 const DEFAULT_RESUME_MAX_CONTEXT_TOKENS: u64 = 60_000;
+const DEFAULT_TOOL_MAX_CONCURRENCY: u64 = 2;
+const MAX_TOOL_MAX_CONCURRENCY: u64 = 8;
+const DEFAULT_TOOL_MAX_SECS: u64 = 3600;
+const DEFAULT_TOOL_MAX_LOG_BYTES: u64 = 8 << 20;
+const MIN_TOOL_MAX_LOG_BYTES: u64 = 4096;
+const MAX_TOOL_MAX_LOG_BYTES: u64 = 64 << 20;
+/// Margen sobre el plazo de una herramienta antes de que la base la dé por perdida.
+pub const DEFAULT_TOOL_GRACE: Duration = Duration::from_secs(300);
+const LONG_TOOLS_FILE: &str = "long_tools.toml";
 const MAX_RESUME_MAX_CONTEXT_TOKENS: u64 = 1_000_000;
 
 /// Variable que siempre pasa del worker al agente. `HOME` no: cada corrida tiene el suyo,
@@ -71,6 +80,36 @@ pub enum SandboxMode {
     Host,
     /// Un contenedor por corrida (E3-S1).
     Docker(DockerSettings),
+}
+
+/// Herramientas largas en background (E3-S4, ADR-0057).
+#[derive(Debug, Clone)]
+pub struct ToolSettings {
+    /// Tabla de `AK_LONG_TOOLS_FILE` (por defecto `<AK_POLICIES_DIR>/long_tools.toml`, opcional
+    /// y protegida). Vacía: nada corre en background. Solo vale en `AK_SANDBOX=docker` (PEP).
+    pub long_tools: ak_policy::long_tools::LongTools,
+    /// Herramientas simultáneas de este worker (`AK_TOOL_MAX_CONCURRENCY`, 2, 1..8); las demás
+    /// esperan en cola.
+    pub max_concurrency: usize,
+    /// Tope del plazo de cualquier herramienta (`AK_TOOL_MAX_SECS`, 3600, 1..7200).
+    pub max_timeout: Duration,
+    /// Tope del log completo, recortado en origen (`AK_TOOL_MAX_LOG_BYTES`, 8 MiB, 4 KiB..64 MiB).
+    pub max_log_bytes: u64,
+    /// Margen antes de darla por perdida si el worker no informa ([`DEFAULT_TOOL_GRACE`]; sin
+    /// variable de entorno, solo los tests lo bajan).
+    pub grace: Duration,
+}
+
+impl Default for ToolSettings {
+    fn default() -> Self {
+        Self {
+            long_tools: ak_policy::long_tools::LongTools::default(),
+            max_concurrency: 2,
+            max_timeout: Duration::from_secs(DEFAULT_TOOL_MAX_SECS),
+            max_log_bytes: DEFAULT_TOOL_MAX_LOG_BYTES,
+            grace: DEFAULT_TOOL_GRACE,
+        }
+    }
 }
 
 /// Configuración completa del worker. Sin `Debug`: `agent_env` puede llevar credenciales.
@@ -187,6 +226,8 @@ pub struct WorkerConfig {
     /// Planificación por objetivo (E8-S4, ADR-0054): `AK_PLANNING_ROLE` y `AK_PLANNING_*`.
     /// `None` = apagada (no se consumen los disparadores ni se crean planificaciones).
     pub planning: Option<ak_scheduler::PlanningConfig>,
+    /// Herramientas largas en background (E3-S4, ADR-0057).
+    pub tools: ToolSettings,
 }
 
 impl WorkerConfig {
@@ -497,7 +538,38 @@ impl WorkerConfig {
                 value: resume_max_context_tokens.to_string(),
             });
         }
+        let tools = {
+            let concurrency = number("AK_TOOL_MAX_CONCURRENCY", DEFAULT_TOOL_MAX_CONCURRENCY)?;
+            if !(1..=MAX_TOOL_MAX_CONCURRENCY).contains(&concurrency) {
+                return Err(ConfigError::Invalid {
+                    name: "AK_TOOL_MAX_CONCURRENCY",
+                    value: concurrency.to_string(),
+                });
+            }
+            let max_secs = number("AK_TOOL_MAX_SECS", DEFAULT_TOOL_MAX_SECS)?;
+            if !(1..=u64::from(ak_policy::long_tools::MAX_TIMEOUT_SECS)).contains(&max_secs) {
+                return Err(ConfigError::Invalid {
+                    name: "AK_TOOL_MAX_SECS",
+                    value: max_secs.to_string(),
+                });
+            }
+            let max_log = number("AK_TOOL_MAX_LOG_BYTES", DEFAULT_TOOL_MAX_LOG_BYTES)?;
+            if !(MIN_TOOL_MAX_LOG_BYTES..=MAX_TOOL_MAX_LOG_BYTES).contains(&max_log) {
+                return Err(ConfigError::Invalid {
+                    name: "AK_TOOL_MAX_LOG_BYTES",
+                    value: max_log.to_string(),
+                });
+            }
+            ToolSettings {
+                long_tools: load_long_tools(get("AK_LONG_TOOLS_FILE"), &policies_dir)?,
+                max_concurrency: usize::try_from(concurrency).unwrap_or(1),
+                max_timeout: Duration::from_secs(max_secs),
+                max_log_bytes: max_log,
+                grace: DEFAULT_TOOL_GRACE,
+            }
+        };
         Ok(Self {
+            tools,
             resume_max_context_tokens,
             policies_dir,
             policy_env,
@@ -1001,6 +1073,31 @@ pub fn load_quota_gate(path: Option<String>) -> Result<QuotaGate, ConfigError> {
 
 /// Umbrales y `[failover]` de `policies/quota.toml` (mismas reglas de archivo que
 /// [`load_quota_gate`]).
+/// Tabla de herramientas largas (E3-S4): `AK_LONG_TOOLS_FILE` o, sin ella,
+/// `<policies>/long_tools.toml` si existe. Explícita y ausente, o inválida: el worker no arranca.
+pub fn load_long_tools(
+    path: Option<String>,
+    policies_dir: &std::path::Path,
+) -> Result<ak_policy::long_tools::LongTools, ConfigError> {
+    let explicit = path.is_some();
+    let path = path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| policies_dir.join(LONG_TOOLS_FILE));
+    let invalid = |value: String| ConfigError::Invalid {
+        name: "AK_LONG_TOOLS_FILE",
+        value,
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !explicit => {
+            return Ok(ak_policy::long_tools::LongTools::default());
+        }
+        Err(e) => return Err(invalid(format!("{}: {e}", path.display()))),
+    };
+    ak_policy::long_tools::LongTools::parse(&text)
+        .map_err(|e| invalid(format!("{}: {e}", path.display())))
+}
+
 pub fn load_quota_policy(path: Option<String>) -> Result<(QuotaGate, FailoverPolicy), ConfigError> {
     let explicit = path.is_some();
     let path = path.unwrap_or_else(|| DEFAULT_QUOTA_POLICY_FILE.to_owned());

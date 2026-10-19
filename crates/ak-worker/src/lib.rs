@@ -64,7 +64,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 pub use ak_verifiers::Verdict;
-pub use config::{ConfigError, SandboxMode, WorkerConfig};
+pub use config::{ConfigError, SandboxMode, ToolSettings, WorkerConfig};
 pub use spool::RunPaths;
 
 /// Cómo se invoca el perfil, en el fondo de la pila de decoradores (ADR-0030). Seam para
@@ -2765,6 +2765,7 @@ impl Worker {
             log_file: format!("{}/{}", pep::CONTAINER_LOG_DIR, pep::LOG_FILE),
             // Las escribe el worker desde `approvals`; `/ak` es de solo lectura para el agente.
             approvals: approved.to_vec(),
+            long_tools: self.config.tools.long_tools.for_role(role.name.as_str()),
         };
         let path = paths.input.join(pep::CONFIG_FILE);
         let text = serde_json::to_string_pretty(&config).map_err(|e| WorkerError::Workspace {
