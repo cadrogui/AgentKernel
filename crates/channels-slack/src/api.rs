@@ -234,3 +234,131 @@ impl AkApi {
         &self.key
     }
 }
+
+/// Persona y mensaje de Slack que originó una acción: solo auditoría (`via` de la API).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Via<'a> {
+    pub team: &'a str,
+    pub user: &'a str,
+    pub conversation: Option<&'a str>,
+    pub message: Option<&'a str>,
+}
+
+impl Via<'_> {
+    fn json(&self) -> serde_json::Value {
+        let mut via = json!({ "channel": "slack", "team_id": self.team, "user_id": self.user });
+        if let (Some(c), Some(m)) = (self.conversation, self.message) {
+            via["conversation"] = json!(c);
+            via["message"] = json!(m);
+        }
+        via
+    }
+}
+
+/// Lo que se controla con `/ak pause|resume|breaker reset`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    Role(String),
+    Issue(Uuid),
+}
+
+impl AkApi {
+    /// `GET /v1/stats` (día en curso), tal cual: el adaptador solo muestra campos fijos.
+    pub async fn stats(&self) -> Result<serde_json::Value, ApiError> {
+        let response = self
+            .send(self.http.get(format!("{}/v1/stats?period=day", self.base)))
+            .await?;
+        if !response.status().is_success() {
+            return Err(Self::fail(response).await);
+        }
+        Self::decode(response).await
+    }
+
+    /// `GET /v1/budgets`: presupuestos con consumo y remanente.
+    pub async fn budgets(&self) -> Result<serde_json::Value, ApiError> {
+        let response = self
+            .send(self.http.get(format!("{}/v1/budgets", self.base)))
+            .await?;
+        if !response.status().is_success() {
+            return Err(Self::fail(response).await);
+        }
+        Self::decode(response).await
+    }
+
+    /// El issue asociado a un hilo de Slack, si hay (`GET /v1/threads/slack`).
+    pub async fn issue_for_thread(
+        &self,
+        conversation: &str,
+        thread: &str,
+    ) -> Result<Option<Uuid>, ApiError> {
+        let request = self
+            .http
+            .get(format!("{}/v1/threads/slack", self.base))
+            .query(&[("conversation", conversation), ("thread", thread)]);
+        let response = self.send(request).await?;
+        match response.status().as_u16() {
+            200 => {
+                let value: serde_json::Value = Self::decode(response).await?;
+                value["issue_id"]
+                    .as_str()
+                    .and_then(|id| id.parse().ok())
+                    .map(Some)
+                    .ok_or_else(|| ApiError::Decode("hilo sin issue_id".to_owned()))
+            }
+            // 400: un id que la API no acepta como hilo; para el adaptador, no es un hilo nuestro.
+            400 | 404 => Ok(None),
+            _ => Err(Self::fail(response).await),
+        }
+    }
+
+    /// Comentario humano en un issue (`POST /v1/issues/{id}/comments`), con la key del adaptador.
+    /// Devuelve si lo creó (false: el mismo mensaje ya estaba).
+    pub async fn comment(
+        &self,
+        issue: Uuid,
+        text: &str,
+        mention: bool,
+        via: &Via<'_>,
+    ) -> Result<bool, ApiError> {
+        let response = self
+            .send(
+                self.http
+                    .post(format!("{}/v1/issues/{issue}/comments", self.base))
+                    .json(&json!({ "text": text, "mention": mention, "via": via.json() })),
+            )
+            .await?;
+        match response.status().as_u16() {
+            201 => Ok(true),
+            200 => Ok(false),
+            _ => Err(Self::fail(response).await),
+        }
+    }
+
+    /// Pausa, reanuda o resetea el breaker con `key` (la personal de quien escribió el comando).
+    /// `action` es `pause`, `resume` o `breaker/reset`. Devuelve el cuerpo de la respuesta.
+    pub async fn control(
+        &self,
+        key: &Secret<String>,
+        target: &Target,
+        action: &str,
+        via: &Via<'_>,
+    ) -> Result<serde_json::Value, ApiError> {
+        let path = match target {
+            Target::Role(role) => format!("roles/{role}"),
+            Target::Issue(id) => format!("issues/{id}"),
+        };
+        let response = self
+            .http
+            .post(format!("{}/v1/{path}/{action}", self.base))
+            .bearer_auth(key.expose())
+            .json(&json!({ "via": via.json() }))
+            .send()
+            .await
+            .map_err(|e| ApiError::Transport(e.without_url().to_string()))?;
+        if response.status().is_success() {
+            Self::decode(response).await
+        } else {
+            Err(Self::fail(response).await)
+        }
+    }
+}

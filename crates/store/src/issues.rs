@@ -105,6 +105,8 @@ pub enum PauseReason {
     NoProgress,
     /// Breaker: N corridas seguidas que fallaron. Reset humano.
     ConsecutiveFailures,
+    /// Pausa manual de un humano (E7-S4, `pause_issue`). Solo la levanta `resume_issue`.
+    Manual,
 }
 
 impl PauseReason {
@@ -113,6 +115,7 @@ impl PauseReason {
             Self::BudgetHard => "budget_hard",
             Self::NoProgress => "no_progress",
             Self::ConsecutiveFailures => "consecutive_failures",
+            Self::Manual => "manual",
         }
     }
 
@@ -121,6 +124,7 @@ impl PauseReason {
             "budget_hard" => Self::BudgetHard,
             "no_progress" => Self::NoProgress,
             "consecutive_failures" => Self::ConsecutiveFailures,
+            "manual" => Self::Manual,
             _ => {
                 return Err(StoreError::Corrupt {
                     column: "pause_reason",
@@ -620,6 +624,55 @@ pub async fn reset_breaker(
     codec::parse_issue_state(&state)
 }
 
+/// Pausa manual de un issue en cola (`queued → paused`, motivo `manual`; E7-S4). Va por
+/// `pause_issue` (SECURITY DEFINER, solo `agentkernel_operator`), que exige el tenant del issue
+/// (si no, `no_data_found`) y deja `issue.paused` con el humano. `via` es solo auditoría.
+pub async fn pause_manual(
+    conn: &mut PgConnection,
+    tenant_id: TenantId,
+    id: IssueId,
+    human: &HumanId,
+    via: &serde_json::Value,
+) -> Result<IssueState, StoreError> {
+    let state: String = sqlx::query_scalar("SELECT pause_issue($1, $2, $3, $4)::text")
+        .bind(tenant_id.as_uuid())
+        .bind(id.as_uuid())
+        .bind(human.as_str())
+        .bind(via)
+        .fetch_one(conn)
+        .await?;
+    let stored = codec::parse_issue_state(&state)?;
+    debug_assert_eq!(
+        IssueState::Queued.apply(IssueEvent::Pause).ok(),
+        Some(stored)
+    );
+    Ok(stored)
+}
+
+/// Reanuda un issue con pausa manual (`paused → queued`; `resume_issue`, solo
+/// `agentkernel_operator`). Otra pausa (presupuesto, breaker) responde `check_violation`.
+pub async fn resume_manual(
+    conn: &mut PgConnection,
+    tenant_id: TenantId,
+    id: IssueId,
+    human: &HumanId,
+    via: &serde_json::Value,
+) -> Result<IssueState, StoreError> {
+    let state: String = sqlx::query_scalar("SELECT resume_issue($1, $2, $3, $4)::text")
+        .bind(tenant_id.as_uuid())
+        .bind(id.as_uuid())
+        .bind(human.as_str())
+        .bind(via)
+        .fetch_one(conn)
+        .await?;
+    let stored = codec::parse_issue_state(&state)?;
+    debug_assert_eq!(
+        IssueState::Paused.apply(IssueEvent::Reset).ok(),
+        Some(stored)
+    );
+    Ok(stored)
+}
+
 /// Issues `queued` alcanzados por un presupuesto agotado a `now`, bloqueados (`SKIP LOCKED`).
 pub async fn lock_queued_over_budget(
     conn: &mut PgConnection,
@@ -756,6 +809,25 @@ pub async fn find_active_by_fingerprint(
     ))
     .bind(tenant.as_uuid())
     .bind(fingerprint)
+    .fetch_optional(conn)
+    .await?;
+    row.as_ref().map(decode).transpose()
+}
+
+/// El issue `id` del tenant si sigue activo (ni `done` ni `failed`), bloqueado: destino de un
+/// `update_issue` por id (un comentario humano, E7-S4).
+pub async fn find_active_by_id(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    id: IssueId,
+) -> Result<Option<IssueRecord>, StoreError> {
+    let row = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM issues
+         WHERE id = $1 AND tenant_id = $2 AND state NOT IN ('done', 'failed')
+         FOR UPDATE"
+    ))
+    .bind(id.as_uuid())
+    .bind(tenant.as_uuid())
     .fetch_optional(conn)
     .await?;
     row.as_ref().map(decode).transpose()

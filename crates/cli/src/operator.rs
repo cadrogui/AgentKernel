@@ -161,6 +161,31 @@ pub(crate) fn parse_breaker_reset(args: &[String]) -> Result<(BreakerTarget, Str
     ))
 }
 
+/// `--role <rol>` o `--issue <id>` (uno solo): destino de `pause`/`resume` (E7-S4). El humano es
+/// el dueño de la key, así que no hay `--actor`.
+pub(crate) fn parse_target(args: &[String]) -> Result<BreakerTarget, String> {
+    let mut target = None;
+    for (flag, value) in pairs(args)? {
+        let next = match flag.as_str() {
+            "--issue" => BreakerTarget::Issue(value.parse().map_err(|_| "--issue exige un uuid")?),
+            "--role"
+                if (1..=64).contains(&value.len())
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)) =>
+            {
+                BreakerTarget::Role(value)
+            }
+            "--role" => return Err("--role: 1 a 64 caracteres de [A-Za-z0-9_.-]".to_owned()),
+            other => return Err(format!("opción inválida {other}")),
+        };
+        if target.replace(next).is_some() {
+            return Err("usar --issue o --role, no ambos".to_owned());
+        }
+    }
+    target.ok_or_else(|| "falta --issue o --role".to_owned())
+}
+
 /// Crea o reemplaza un presupuesto con `set_budget` (solo `agentkernel_operator`).
 pub async fn set_budget(
     pool: &PgPool,

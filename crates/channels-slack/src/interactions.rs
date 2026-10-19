@@ -71,8 +71,8 @@ fn team_of(p: &Value) -> Option<&str> {
 
 pub fn parse(envelope: &Envelope) -> Action {
     if envelope.kind != "interactive" {
-        // Comandos y texto libre: E7-S4.
-        return Action::Ignore("tipo de envelope sin manejo todavía (E7-S4)");
+        // Comandos y texto libre van por `commands` y `comments`.
+        return Action::Ignore("envelope que no es una interacción");
     }
     let p = &envelope.payload;
     let (Some(user), Some(team)) = (p["user"]["id"].as_str(), team_of(p)) else {

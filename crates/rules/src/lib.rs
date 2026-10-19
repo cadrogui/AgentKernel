@@ -26,5 +26,6 @@ pub use reconcile::{
     reconcile_once, run_reconciler,
 };
 pub use router::{
-    ConfigError, Decision, IssueDraft, MAX_WINDOW_SECS, Router, URGENT_CLASS, is_own_actor,
+    ConfigError, Decision, IssueDraft, MAX_WINDOW_SECS, Router, URGENT_CLASS, UpdateTarget,
+    is_own_actor,
 };

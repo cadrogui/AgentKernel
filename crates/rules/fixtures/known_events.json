@@ -80,5 +80,12 @@
   {"source": "internal", "kind": "planning.completed", "payload": {"objective_id": "00000000-0000-0000-0000-0000000000a1", "created": [], "reused": []}},
   {"source": "internal", "kind": "planning.failed", "payload": {"objective_id": "00000000-0000-0000-0000-0000000000a1", "attempts": 2, "reasons": ["invalid_plan"]}},
   {"source": "internal", "kind": "planning.issue_ready", "payload": {"objective_id": "00000000-0000-0000-0000-0000000000a1", "issue_id": "00000000-0000-0000-0000-000000000001"}},
-  {"source": "internal", "kind": "issue.planned", "payload": {"objective_id": "00000000-0000-0000-0000-0000000000a1", "role": "dev", "depth": 1, "depends_on": []}}
+  {"source": "internal", "kind": "issue.planned", "payload": {"objective_id": "00000000-0000-0000-0000-0000000000a1", "role": "dev", "depth": 1, "depends_on": []}},
+  {"source": "slack", "kind": "comment.human", "payload": {"issue_id": "0193a000-0000-7000-8000-000000000001", "role": "dev", "text": "ojo con el timeout", "mention": false, "by": "slack-bot", "via": {"channel": "slack", "team_id": "T1", "user_id": "U1"}}},
+  {"source": "slack", "kind": "comment.human", "payload": {"issue_id": "0193a000-0000-7000-8000-000000000001", "role": "dev", "text": "<@UBOT> mirá esto", "mention": true, "by": "slack-bot", "via": {"channel": "slack", "team_id": "T1", "user_id": "U1"}}},
+  {"source": "internal", "kind": "comment.human", "payload": {"issue_id": "0193a000-0000-7000-8000-000000000001", "role": "dev", "text": "por la API", "mention": false, "by": "mikel", "via": {}}},
+  {"source": "internal", "kind": "role.paused", "payload": {"role": "dev", "reason": "manual", "human": "mikel", "via": {}}},
+  {"source": "internal", "kind": "issue.paused", "payload": {"issue_id": "0193a000-0000-7000-8000-000000000001", "role": "dev", "reason": "manual", "human": "mikel", "via": {}}},
+  {"source": "internal", "kind": "issue.resumed", "payload": {"issue_id": "0193a000-0000-7000-8000-000000000001", "role": "dev", "reason": "manual", "human": "mikel", "via": {}}},
+  {"source": "internal", "kind": "channel.thread_bound", "payload": {"issue_id": "0193a000-0000-7000-8000-000000000001", "channel": "slack", "conversation": "C1", "thread": "1.0", "by": "api:canal-slack (key ab12)"}}
 ]

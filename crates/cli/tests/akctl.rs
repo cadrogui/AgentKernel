@@ -9,7 +9,7 @@ use std::sync::Arc;
 use ak_api::{ApiState, Scope};
 use ak_cli::{
     EXIT_APPROVAL_REQUIRED, EXIT_CONFLICT, EXIT_FAILURE, EXIT_FORBIDDEN, EXIT_NOT_FOUND, EXIT_OK,
-    EXIT_PENDING, EXIT_UNAUTHENTICATED, EXIT_USAGE,
+    EXIT_UNAUTHENTICATED, EXIT_USAGE,
 };
 use ak_domain::{
     ApprovalId, CacheTtl, CorrelationId, EventId, IssueEvent, IssueState, JobEvent, RunEvent,
@@ -842,19 +842,59 @@ async fn approve_and_reject_go_through_the_api(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn pending_commands_fail_with_their_story_and_no_network(pool: PgPool) {
-    // Sin AK_API_URL ni AK_API_KEY ni base: no tocan nada.
+async fn unknown_commands_are_usage_errors(pool: PgPool) {
     let _ = pool;
-    for (args, story) in [
-        (&["pause", "rol:dev"][..], "E9"),
-        (&["resume", "rol:dev"], "E9"),
-    ] {
-        let out = akctl(&[], args).await;
-        out.expect(EXIT_PENDING);
-        assert!(out.stderr.contains(story), "{args:?}: {}", out.stderr);
-    }
     akctl(&[], &["nada"]).await.expect(EXIT_USAGE);
     akctl(&[], &[]).await.expect(EXIT_USAGE);
+    // El formato de Slack (`rol:dev`) no es el de akctl.
+    akctl(&[], &["pause", "rol:dev"]).await.expect(EXIT_USAGE);
+}
+
+/// E7-S4: `pause`/`resume` por la API con una key `operate`; el humano es el dueño de la key.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn pause_and_resume_a_role_by_hand(pool: PgPool) {
+    let env = Env::new(&pool).await;
+    let operate = env.key("ana", &[Scope::Operate]).await;
+    let read = env.key("ana", &[Scope::Read]).await;
+
+    let out = env
+        .api(Some(&operate), &["pause", "--role", "devops"])
+        .await;
+    out.expect(EXIT_OK);
+    assert!(
+        out.stdout.contains("rol devops: en pausa manual"),
+        "{}",
+        out.stdout
+    );
+    let again = env
+        .api(Some(&operate), &["pause", "--role", "devops", "--json"])
+        .await;
+    again.expect(EXIT_OK);
+    assert_eq!(again.json()["changed"], false);
+    let human: String = sqlx::query_scalar(
+        "SELECT payload->>'human' FROM events WHERE kind = 'role.paused' AND tenant_id = $1",
+    )
+    .bind(env.tenant.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(human, "ana");
+
+    env.api(Some(&read), &["resume", "--role", "devops"])
+        .await
+        .expect(EXIT_FORBIDDEN);
+    env.api(Some(&operate), &["resume", "--role", "devops"])
+        .await
+        .expect(EXIT_OK);
+    env.api(Some(&operate), &["resume", "--role", "devops"])
+        .await
+        .expect(EXIT_CONFLICT);
+    env.api(
+        Some(&operate),
+        &["pause", "--issue", &Uuid::now_v7().to_string()],
+    )
+    .await
+    .expect(EXIT_NOT_FOUND);
 }
 
 /// E6-S2: `policy check` decide sin red ni base, con las políticas reales del repo, en menos

@@ -4,12 +4,12 @@
 use ak_domain::IssueId;
 use ak_store::channel_threads::{self, Bind, ThreadRecord};
 use axum::Json;
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, State};
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use crate::ApiState;
@@ -177,4 +177,53 @@ pub async fn bind_thread(
             channel.as_db()
         ))),
     }
+}
+
+#[derive(Debug, Clone, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ThreadLookup {
+    /// Conversación (en Slack, el id del canal).
+    pub conversation: String,
+    /// Hilo (en Slack, el `ts` del mensaje raíz).
+    pub thread: String,
+}
+
+/// Búsqueda inversa: el issue asociado a un hilo (E7-S4). La usa el adaptador para convertir el
+/// texto libre de un hilo en un comentario del issue, también después de un reinicio.
+#[utoipa::path(
+    get, path = "/v1/threads/{channel}", tag = "issues",
+    params(("channel" = ChannelDto, Path, description = "Canal"), ThreadLookup),
+    responses(
+        (status = 200, body = ChannelThread),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+    ),
+    security(("api_key" = ["read"]))
+)]
+pub async fn find_thread(
+    CanRead(who): CanRead,
+    State(state): State<ApiState>,
+    Path(channel): Path<String>,
+    lookup: Result<Query<ThreadLookup>, QueryRejection>,
+) -> Result<Json<ChannelThread>, ApiError> {
+    let channel = ChannelDto::parse(&channel)?;
+    let Query(lookup) = lookup.map_err(|e| ApiError::BadRequest(e.body_text()))?;
+    if !valid_ref(&lookup.conversation) || !valid_ref(&lookup.thread) {
+        return Err(ApiError::BadRequest(
+            "conversation y thread: 1 a 200 caracteres de [A-Za-z0-9._:@-]".to_owned(),
+        ));
+    }
+    let mut conn = state.pool.acquire().await?;
+    channel_threads::find_by_thread(
+        &mut conn,
+        who.tenant,
+        channel.as_db(),
+        &lookup.conversation,
+        &lookup.thread,
+    )
+    .await?
+    .map(|record| Json(to_dto(record, channel)))
+    .ok_or_else(|| ApiError::NotFound(format!("un issue con ese hilo de {}", channel.as_db())))
 }

@@ -36,9 +36,6 @@ async fn run() -> Result<u8, CliError> {
     }
     match invocation.command.transport() {
         Transport::None | Transport::Api => {
-            if let Command::Pending { command, story } = invocation.command {
-                return Err(CliError::Pending { command, story });
-            }
             let api = ApiClient::from_env()?;
             print!(
                 "{}",

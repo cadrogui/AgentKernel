@@ -8,6 +8,7 @@
 
 pub mod approvals;
 pub mod auth;
+pub mod control;
 pub mod dto;
 pub mod error;
 pub mod handlers;
@@ -40,8 +41,9 @@ pub struct ApiState {
     /// responde 501.
     pub traces: Option<Arc<dyn ak_store::objects::ObjectStore>>,
     /// Conexión de operador humano (`AK_OPERATOR_DATABASE_URL`) para definir y cerrar
-    /// objetivos (E8-S3, ADR-0026): esas funciones no están concedidas a la aplicación. Sin
-    /// ella, esos endpoints responden 503.
+    /// objetivos (E8-S3, ADR-0026) y para pausar, reanudar y resetear el breaker (E7-S4,
+    /// ADR-0060): esas funciones no están concedidas a la aplicación. Sin ella, esos endpoints
+    /// responden 503.
     pub operator: Option<PgPool>,
 }
 
@@ -62,6 +64,15 @@ pub struct ApiState {
         handlers::reopen_issue,
         threads::get_thread,
         threads::bind_thread,
+        threads::find_thread,
+        control::pause_issue,
+        control::resume_issue,
+        control::reset_issue_breaker,
+        control::create_comment,
+        control::pause_role,
+        control::resume_role,
+        control::reset_role_breaker,
+        control::list_budgets,
         handlers::list_runs,
         handlers::get_run,
         handlers::get_run_trace,
@@ -131,6 +142,14 @@ pub fn router(state: ApiState) -> Router {
             "/issues/{id}/threads/{channel}",
             get(threads::get_thread).put(threads::bind_thread),
         )
+        .route("/issues/{id}/pause", post(control::pause_issue))
+        .route("/issues/{id}/resume", post(control::resume_issue))
+        .route(
+            "/issues/{id}/breaker/reset",
+            post(control::reset_issue_breaker),
+        )
+        .route("/issues/{id}/comments", post(control::create_comment))
+        .route("/threads/{channel}", get(threads::find_thread))
         .route("/runs", get(handlers::list_runs))
         .route("/runs/{id}", get(handlers::get_run))
         .route("/runs/{id}/trace", get(handlers::get_run_trace))
@@ -141,6 +160,13 @@ pub fn router(state: ApiState) -> Router {
         .route("/hooks/dead-letters", get(handlers::list_dead_letters))
         .route("/roles", get(handlers::list_roles))
         .route("/roles/{name}", get(handlers::get_role))
+        .route("/roles/{name}/pause", post(control::pause_role))
+        .route("/roles/{name}/resume", post(control::resume_role))
+        .route(
+            "/roles/{name}/breaker/reset",
+            post(control::reset_role_breaker),
+        )
+        .route("/budgets", get(control::list_budgets))
         .route("/approvals", get(approvals::list_approvals))
         .route("/approvals/{id}", get(approvals::get_approval))
         .route("/approvals/{id}/approve", post(approvals::approve))

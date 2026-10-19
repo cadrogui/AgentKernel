@@ -17,6 +17,8 @@ pub enum RolePauseReason {
     ConsecutiveFailures,
     /// La suscripción llegó a su cuota; vence en `resets_at`.
     SubscriptionQuota,
+    /// Pausa manual de un humano (E7-S4, `pause_role`). Solo la levanta `resume_role`.
+    Manual,
 }
 
 impl RolePauseReason {
@@ -25,6 +27,7 @@ impl RolePauseReason {
             Self::TokenSpike => "token_spike",
             Self::ConsecutiveFailures => "consecutive_failures",
             Self::SubscriptionQuota => "subscription_quota",
+            Self::Manual => "manual",
         }
     }
 
@@ -33,6 +36,7 @@ impl RolePauseReason {
             "token_spike" => Self::TokenSpike,
             "consecutive_failures" => Self::ConsecutiveFailures,
             "subscription_quota" => Self::SubscriptionQuota,
+            "manual" => Self::Manual,
             _ => {
                 return Err(StoreError::Corrupt {
                     column: "role_pause_reason",
@@ -147,6 +151,42 @@ pub async fn reset_breaker(
         .bind(tenant_id.as_uuid())
         .bind(role)
         .bind(human.as_str())
+        .fetch_one(conn)
+        .await?)
+}
+
+/// Pausa manual del rol (`pause_role`, SECURITY DEFINER, solo `agentkernel_operator`; E7-S4).
+/// Devuelve `false` si ya tenía una pausa manual activa (no se apilan). `via` es solo auditoría.
+pub async fn pause_manual(
+    conn: &mut PgConnection,
+    tenant_id: TenantId,
+    role: &str,
+    human: &HumanId,
+    via: &serde_json::Value,
+) -> Result<bool, StoreError> {
+    Ok(sqlx::query_scalar("SELECT pause_role($1, $2, $3, $4)")
+        .bind(tenant_id.as_uuid())
+        .bind(role)
+        .bind(human.as_str())
+        .bind(via)
+        .fetch_one(conn)
+        .await?)
+}
+
+/// Levanta la pausa manual del rol (`resume_role`; solo `agentkernel_operator`). Sin pausa
+/// manual activa, la base responde `check_violation`. No toca las del breaker ni las de cuota.
+pub async fn resume_manual(
+    conn: &mut PgConnection,
+    tenant_id: TenantId,
+    role: &str,
+    human: &HumanId,
+    via: &serde_json::Value,
+) -> Result<i32, StoreError> {
+    Ok(sqlx::query_scalar("SELECT resume_role($1, $2, $3, $4)")
+        .bind(tenant_id.as_uuid())
+        .bind(role)
+        .bind(human.as_str())
+        .bind(via)
         .fetch_one(conn)
         .await?)
 }

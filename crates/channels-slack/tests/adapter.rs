@@ -355,8 +355,8 @@ impl Api {
         let router = ak_api::router(ApiState {
             pool: app.clone(),
             roles: Arc::from(Vec::new()),
-            // El adaptador no define objetivos (E8-S3): sin conexión de operador.
-            operator: None,
+            // El dueño hace de operador humano (pausar y reanudar desde `/ak`, E7-S4; ADR-0026).
+            operator: Some(pool.clone()),
             traces: None,
         })
         .layer(axum::middleware::from_fn(
@@ -1643,5 +1643,422 @@ async fn checkpoints_edit_the_status_message_until_the_last_one(pool: PgPool) {
     let notice = fake.posts()[1].clone();
     assert_eq!(notice["reply_broadcast"], true, "tiempo real: hilo y canal");
     assert!(content(&notice).contains("sin tests de carga"), "{notice}");
+    adapter.abort();
+}
+
+// ---------------------------------------------------------------- E7-S4
+
+/// Operadora con key personal `operate` y todos los comandos.
+const OPERATOR: &str = "U0OPS";
+/// Listado con permiso de pausar, pero sin key delegada.
+const NO_KEY_USER: &str = "U0NOKEY";
+/// Usuario del bot (las menciones directas son `<@UBOT>`).
+const BOT_USER: &str = "U0BOT";
+
+/// Crea una key con el rol administrativo y devuelve el token.
+async fn personal_key(pool: &PgPool, tenant: TenantId, owner: &str, scopes: &[Scope]) -> String {
+    let admin_options = ak_store::admin_options_for(&pool.connect_options()).unwrap();
+    let admin = ak_store::connect_with(admin_options, 1).await.unwrap();
+    let generated = ak_api::generate_key().unwrap();
+    let mut conn = admin.acquire().await.unwrap();
+    api_keys::create(
+        &mut conn,
+        &api_keys::NewApiKey {
+            tenant_id: tenant,
+            prefix: generated.prefix,
+            secret_sha256: generated.secret_sha256,
+            owner: owner.to_owned(),
+            label: format!("key personal de {owner}"),
+            scopes: scopes.iter().map(|s| s.as_str().to_owned()).collect(),
+        },
+    )
+    .await
+    .unwrap();
+    generated.token.expose().clone()
+}
+
+/// `approvers.toml` de E7-S4: la operadora con key `operate`, alguien sin key y el aprobador de
+/// E7-S2 (sin comandos).
+fn operators(ana_key: &str) -> Approvers {
+    let mut approvers = Approvers::parse(
+        &format!(
+            "[[approvers]]\nslack_team_id = \"{TEAM}\"\nslack_user_id = \"{OPERATOR}\"\nhuman = \"ana\"\n\
+             key_env = \"AK_APPROVER_KEY_ANA\"\n\
+             commands = [\"status\", \"budget\", \"pause\", \"resume\", \"breaker_reset\", \"comment\"]\n\
+             [[approvers]]\nslack_team_id = \"{TEAM}\"\nslack_user_id = \"{NO_KEY_USER}\"\nhuman = \"beto\"\n\
+             commands = [\"pause\"]\n\
+             [[approvers]]\nslack_team_id = \"{TEAM}\"\nslack_user_id = \"{APPROVER}\"\nhuman = \"mikel\"\n"
+        ),
+        "approvers.toml",
+    )
+    .unwrap();
+    let key = ana_key.to_owned();
+    approvers
+        .resolve_keys(|name| (name == "AK_APPROVER_KEY_ANA").then(|| key.clone()))
+        .unwrap();
+    approvers
+}
+
+fn slash(envelope_id: &str, user: &str, text: &str) -> Value {
+    json!({
+        "envelope_id": envelope_id,
+        "type": "slash_commands",
+        "accepts_response_payload": true,
+        "payload": ak_channels_slack::commands::slash_command(TEAM, user, CHANNEL, text),
+    })
+}
+
+fn thread_text(envelope_id: &str, user: &str, thread: &str, ts: &str, text: &str) -> Value {
+    json!({
+        "envelope_id": envelope_id,
+        "type": "events_api",
+        "accepts_response_payload": false,
+        "payload": ak_channels_slack::comments::thread_message(
+            TEAM, user, "C0HILO", thread, ts, text, BOT_USER,
+        ),
+    })
+}
+
+/// Espera el efímero número `n` y lo devuelve.
+async fn ephemeral(fake: &Fake, n: usize) -> Value {
+    wait_until("respuesta efímera", Duration::from_secs(10), || {
+        fake.ephemerals.lock().unwrap().len() > n
+    })
+    .await;
+    fake.ephemerals.lock().unwrap()[n].clone()
+}
+
+/// Issue en cola del rol con su job, listo para un worker.
+async fn queued_with_job(api: &Api, role: &str) -> Uuid {
+    let (status, body) = api
+        .request(
+            reqwest::Method::POST,
+            "/v1/issues",
+            Some(json!({ "role": role, "title": "trabajo del rol" })),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let issue: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+    let issue_id = ak_domain::IssueId::from_uuid(issue);
+    let mut conn = api.app.acquire().await.unwrap();
+    ak_store::issues::apply(&mut conn, issue_id, ak_domain::IssueEvent::MarkActionable)
+        .await
+        .unwrap();
+    ak_store::jobs::insert(
+        &mut conn,
+        &ak_store::jobs::NewJob {
+            tenant_id: api.tenant,
+            issue_id,
+            role: role.into(),
+            priority: 0,
+            max_attempts: 3,
+            not_before: None,
+            coalesce_key: None,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    issue
+}
+
+async fn dispatchable(api: &Api, issue: Uuid) -> bool {
+    sqlx::query_scalar("SELECT job_dispatchable(j, now()) FROM jobs j WHERE j.issue_id = $1")
+        .bind(issue)
+        .fetch_one(&api.app)
+        .await
+        .unwrap()
+}
+
+/// Criterio 1: `/ak pause rol:devops` de un operador autorizado pausa el rol (nadie toma sus
+/// jobs) y el ledger no registra tokens. La pausa queda a nombre del dueño de la key personal.
+/// Quien no está autorizado recibe un efímero y la API no recibe nada.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn ak_pause_by_an_authorized_operator_pauses_the_role_without_tokens(pool: PgPool) {
+    let fake = Fake::start().await;
+    let api = Api::start(&pool).await;
+    let ana_key = personal_key(&pool, api.tenant, "ana", &[Scope::Operate]).await;
+    let issue = queued_with_job(&api, "devops").await;
+    assert!(dispatchable(&api, issue).await);
+    let adapter = spawn(api.config(&fake, Start::Tail, operators(&ana_key)));
+    connected(&fake, 1).await;
+
+    // Fuera de la lista, listado sin ese comando, y listado sin key delegada: nada cambia.
+    fake.send(slash("c1", OUTSIDER, "pause rol:devops"));
+    assert_eq!(
+        ephemeral(&fake, 0).await["text"],
+        ak_channels_slack::commands::NOT_ALLOWED
+    );
+    fake.send(slash("c2", APPROVER, "pause rol:devops"));
+    assert_eq!(
+        ephemeral(&fake, 1).await["text"],
+        ak_channels_slack::commands::NOT_ALLOWED
+    );
+    fake.send(slash("c3", NO_KEY_USER, "pause rol:devops"));
+    assert_eq!(
+        ephemeral(&fake, 2).await["text"],
+        ak_channels_slack::commands::NO_PERSONAL_KEY
+    );
+    assert!(
+        !api.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.contains("/pause")),
+        "sin autorización no se llama a la API"
+    );
+    assert!(dispatchable(&api, issue).await);
+
+    fake.send(slash("c4", OPERATOR, "pause rol:devops"));
+    let reply = ephemeral(&fake, 3).await;
+    assert!(
+        reply["text"].as_str().unwrap().starts_with("Pausado"),
+        "{reply}"
+    );
+    assert_eq!(reply["blocks"][1]["text"]["type"], "plain_text");
+    assert!(
+        !dispatchable(&api, issue).await,
+        "el rol pausado no despierta"
+    );
+    let paused: Value = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE kind = 'role.paused' AND tenant_id = $1",
+    )
+    .bind(api.tenant.as_uuid())
+    .fetch_one(&api.app)
+    .await
+    .unwrap();
+    assert_eq!(paused["role"], "devops");
+    assert_eq!(paused["reason"], "manual");
+    assert_eq!(
+        paused["human"], "ana",
+        "el humano es el dueño de la key personal"
+    );
+    assert_eq!(paused["via"]["user_id"], OPERATOR);
+    let (ledger, runs): (i64, i64) =
+        sqlx::query_as("SELECT (SELECT count(*) FROM ledger_entries), (SELECT count(*) FROM runs)")
+            .fetch_one(&api.app)
+            .await
+            .unwrap();
+    assert_eq!((ledger, runs), (0, 0), "operar desde Slack no gasta tokens");
+
+    // Status y presupuestos solo leen.
+    fake.send(slash("c5", OPERATOR, "status"));
+    let status = ephemeral(&fake, 4).await;
+    assert_eq!(status["text"], "AgentKernel: estado");
+    assert!(
+        status["blocks"][1]["text"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Issues por estado: queued 1")
+    );
+    fake.send(slash("c6", OPERATOR, "budget"));
+    assert_eq!(
+        ephemeral(&fake, 5).await["text"],
+        "AgentKernel: presupuestos"
+    );
+
+    // El breaker no tiene pausas que levantar; la manual sigue.
+    fake.send(slash("c7", OPERATOR, "breaker reset rol:devops"));
+    assert!(
+        ephemeral(&fake, 6).await["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("No se reseteó")
+    );
+    assert!(!dispatchable(&api, issue).await);
+
+    fake.send(slash("c8", OPERATOR, "resume rol:devops"));
+    assert_eq!(ephemeral(&fake, 7).await["text"], "Reanudado");
+    assert!(dispatchable(&api, issue).await);
+
+    // Pausar el issue por id y un comando mal escrito.
+    fake.send(slash("c9", OPERATOR, &format!("pause issue:{issue}")));
+    assert!(
+        ephemeral(&fake, 8).await["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Pausado")
+    );
+    let state: String = sqlx::query_scalar("SELECT state::text FROM issues WHERE id = $1")
+        .bind(issue)
+        .fetch_one(&api.app)
+        .await
+        .unwrap();
+    assert_eq!(state, "paused");
+    fake.send(slash("c10", OPERATOR, "pause rol:<!here>"));
+    assert_eq!(
+        ephemeral(&fake, 9).await["text"],
+        ak_channels_slack::commands::USAGE
+    );
+    adapter.abort();
+}
+
+/// Criterios 2 y 3: texto libre en un hilo asociado se vuelve `comment.human`; sin mención el
+/// wake espera la ventana del rol, con mención directa sale ya. Fuera de un hilo asociado (o de
+/// alguien sin permiso) se ignora: no llega a la API como comentario.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn free_text_in_a_bound_thread_is_a_human_comment_that_respects_the_window(pool: PgPool) {
+    let fake = Fake::start().await;
+    let api = Api::start(&pool).await;
+    let ana_key = personal_key(&pool, api.tenant, "ana", &[Scope::Operate]).await;
+    // Issues con una corrida en curso que ya cubre su pedido de origen: lo único pendiente será
+    // el comentario, que espera su propio job (E2-S2).
+    let quiet = queued_with_job(&api, "dev").await;
+    let urgent = queued_with_job(&api, "dev").await;
+    for issue in [quiet, urgent] {
+        let job: Uuid = sqlx::query_scalar("SELECT id FROM jobs WHERE issue_id = $1")
+            .bind(issue)
+            .fetch_one(&api.app)
+            .await
+            .unwrap();
+        let (issue_id, job_id) = (
+            ak_domain::IssueId::from_uuid(issue),
+            ak_domain::JobId::from_uuid(job),
+        );
+        let mut conn = api.app.acquire().await.unwrap();
+        ak_store::issue_events::assign_pending(&mut conn, issue_id, job_id)
+            .await
+            .unwrap();
+        let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT now()")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        ak_store::jobs::lease(&mut conn, job_id, "w1", now + chrono::Duration::minutes(5))
+            .await
+            .unwrap();
+    }
+    for (issue, thread) in [(quiet, "1700000000.000100"), (urgent, "1700000000.000200")] {
+        let (status, body) = api
+            .request(
+                reqwest::Method::PUT,
+                &format!("/v1/issues/{issue}/threads/slack"),
+                Some(json!({ "conversation": "C0HILO", "thread": thread })),
+            )
+            .await;
+        assert_eq!(status, 201, "{body}");
+    }
+    let adapter = spawn(api.config(&fake, Start::Tail, operators(&ana_key)));
+    connected(&fake, 1).await;
+
+    let comments = || async {
+        sqlx::query_as::<_, (Value, String)>(
+            "SELECT payload, source::text FROM events WHERE kind = 'comment.human' ORDER BY seq",
+        )
+        .fetch_all(&api.app)
+        .await
+        .unwrap()
+    };
+    // Sin permiso, fuera de un hilo asociado y en un hilo ajeno: nada.
+    fake.send(thread_text(
+        "t1",
+        OUTSIDER,
+        "1700000000.000100",
+        "1700000001.000001",
+        "hola",
+    ));
+    fake.send(thread_text(
+        "t2",
+        OPERATOR,
+        "1700000000.999999",
+        "1700000001.000002",
+        "hola",
+    ));
+    fake.send(thread_text(
+        "t3",
+        OPERATOR,
+        "1700000000.000100",
+        "1700000001.000003",
+        "ojo con el timeout",
+    ));
+    fake.send(thread_text(
+        "t4",
+        OPERATOR,
+        "1700000000.000200",
+        "1700000001.000004",
+        &format!("<@{BOT_USER}> mirá esto ya"),
+    ));
+    // Slack reintenta el mismo mensaje en otro envelope: la API no lo duplica.
+    let mut retry = thread_text(
+        "t5",
+        OPERATOR,
+        "1700000000.000100",
+        "1700000001.000003",
+        "ojo con el timeout",
+    );
+    retry["payload"]["event_id"] = json!("EvOtroId");
+    fake.send(retry);
+    wait_until("dos comentarios", Duration::from_secs(10), || {
+        api.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.ends_with("/comments"))
+            .count()
+            >= 3
+    })
+    .await;
+    let found = comments().await;
+    assert_eq!(found.len(), 2, "{found:?}");
+    let (quiet_payload, source) = &found[0];
+    assert_eq!(source, "slack");
+    assert_eq!(quiet_payload["issue_id"], quiet.to_string());
+    assert_eq!(quiet_payload["text"], "ojo con el timeout");
+    assert_eq!(quiet_payload["mention"], false);
+    assert_eq!(quiet_payload["via"]["user_id"], OPERATOR);
+    assert_eq!(found[1].0["issue_id"], urgent.to_string());
+    assert_eq!(found[1].0["mention"], true);
+    let lookups = api
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.as_str() == "GET /v1/threads/slack")
+        .count();
+    assert!(lookups >= 2, "el hilo ajeno se consultó y se ignoró");
+
+    // El router los suma a sus issues: sin mención, el wake espera la ventana del rol (600 s
+    // para `human_comment` en la tabla de referencia); con mención, sale ya.
+    let table = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rules/fixtures/routing.toml");
+    let router = ak_rules::RouterConsumer::new(Arc::new(ak_rules::Router::load(&table).unwrap()));
+    ak_store::bus::catch_up(&api.app, &router, 50)
+        .await
+        .unwrap();
+    let mut conn = api.app.acquire().await.unwrap();
+    let window = |issue: Uuid| ak_domain::IssueId::from_uuid(issue);
+    let received: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT received_at FROM events WHERE kind = 'comment.human' AND payload->>'issue_id' = $1",
+    )
+    .bind(quiet.to_string())
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    let pending = ak_store::issue_events::pending_window(&mut conn, window(quiet))
+        .await
+        .unwrap();
+    assert_eq!(pending.events, 1);
+    assert_eq!(
+        pending.not_before,
+        Some(received + chrono::Duration::seconds(600)),
+        "sin mención, el job espera la ventana del rol"
+    );
+    let pending = ak_store::issue_events::pending_window(&mut conn, window(urgent))
+        .await
+        .unwrap();
+    assert_eq!(pending.events, 1);
+    assert_eq!(pending.not_before, None, "una mención directa sale ya");
+    let mentions: Vec<bool> = sqlx::query_scalar(
+        "SELECT ie.human_mention FROM issue_events ie JOIN events e ON e.id = ie.event_id
+         WHERE e.kind = 'comment.human' ORDER BY e.seq",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(mentions, [false, true]);
+    let unmatched: Vec<Value> =
+        sqlx::query_scalar("SELECT payload FROM events WHERE kind = 'rules.unmatched'")
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+    assert!(unmatched.is_empty(), "{unmatched:?}");
     adapter.abort();
 }
