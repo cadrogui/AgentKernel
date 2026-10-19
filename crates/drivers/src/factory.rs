@@ -353,6 +353,41 @@ impl ProfileFactory {
                 ),
             });
         }
+        // QA E4-S7: la API factura por token y solo corre por failover (ADR-0059): nunca es el
+        // perfil por defecto ni el de reintento.
+        let is_api = |name: &str| {
+            file.profiles
+                .iter()
+                .any(|p| p.name == name && p.provider == ProviderKind::AnthropicApi)
+        };
+        if file
+            .profiles
+            .first()
+            .is_some_and(|p| p.provider == ProviderKind::AnthropicApi)
+            || file.fallback_profile.as_deref().is_some_and(is_api)
+        {
+            return Err(FactoryError::Parse {
+                origin: origin.to_owned(),
+                message: format!(
+                    "el rol {:?} usa un perfil anthropic_api como principal o fallback_profile; la API solo corre por failover (ADR-0059)",
+                    file.name
+                ),
+            });
+        }
+        if let Some(name) = file
+            .profiles
+            .iter()
+            .filter_map(|p| p.api_key_credential.as_ref())
+            .find(|name| file.credentials.contains(name))
+        {
+            return Err(FactoryError::Parse {
+                origin: origin.to_owned(),
+                message: format!(
+                    "el rol {:?} declara {name:?} en credentials y como api_key_credential",
+                    file.name
+                ),
+            });
+        }
         let profiles = file
             .profiles
             .into_iter()

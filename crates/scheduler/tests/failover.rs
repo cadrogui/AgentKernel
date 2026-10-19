@@ -471,3 +471,95 @@ async fn failover_records_guard_against_the_app(pool: PgPool) {
     );
     assert_eq!(lease(&off).await, None);
 }
+
+/// QA E4-S7 (defecto de diseño, ADR-0059 §2): la sonda que sigue a un hold vencido y vuelve a
+/// chocar con la cuota crea un hold que nace después del vencimiento del anterior, así que abre
+/// un tramo nuevo y el cupo `max_runs_per_hold` se renueva en cada ciclo de sonda mientras dura
+/// la misma caída. Afirma el comportamiento deseado; hoy falla. Tarda hasta ~2 min (jitter).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "defecto de diseño E4-S7: el cupo se renueva tras cada sonda rechazada"]
+async fn a_rejected_probe_does_not_reopen_the_cap(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let tenant = tenant();
+    let scheduler = scheduler(&app, policy(Some(API), 1)).await;
+    // Hold corto (vence en 2 s de reloj real).
+    issue(&app, tenant, Severity::Normal).await;
+    scheduler.schedule_actionable().await.unwrap();
+    let first = lease(&scheduler).await.expect("corrida de apoyo");
+    scheduler.start_run(&first).await.unwrap();
+    spend(&app, tenant, first.run_id, HISTORY).await;
+    short_usage_limit(&scheduler, &app, tenant, first.run_id, 2).await;
+    scheduler
+        .finish(&first, JobOutcome::QuotaDeferred)
+        .await
+        .unwrap();
+    set_budget(&pool, tenant, 1_000_000).await;
+    issue(&app, tenant, Severity::Critical).await;
+    issue(&app, tenant, Severity::Critical).await;
+    scheduler.schedule_actionable().await.unwrap();
+
+    let a = lease(&scheduler).await.expect("primera por la API");
+    assert_eq!(lease(&scheduler).await, None, "tope 1");
+    scheduler.start_run(&a).await.unwrap();
+    scheduler.finish(&a, JobOutcome::Completed).await.unwrap();
+
+    // Vence el hold: la sonda sale por la suscripción y vuelve a chocar con la cuota.
+    // El hold suma hasta 120 s de jitter: se espera a que venza de verdad.
+    let until: DateTime<Utc> =
+        sqlx::query_scalar("SELECT until FROM role_holds ORDER BY seq DESC LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    while db_now(&app).await <= until {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let probe = lease(&scheduler).await.expect("sonda");
+    scheduler.start_run(&probe).await.unwrap();
+    short_usage_limit(&scheduler, &app, tenant, probe.run_id, 1800).await;
+    scheduler
+        .finish(&probe, JobOutcome::QuotaDeferred)
+        .await
+        .unwrap();
+
+    // Misma caída: el cupo del tramo ya se usó.
+    let again = lease(&scheduler).await;
+    let api_runs = count(&pool, "SELECT count(*) FROM quota_failovers").await;
+    assert_eq!(
+        (again.is_none(), api_runs),
+        (true, 1),
+        "la sonda rechazada reabrió el cupo: {again:?}"
+    );
+}
+
+async fn short_usage_limit(
+    scheduler: &Scheduler,
+    app: &PgPool,
+    tenant: TenantId,
+    run_id: RunId,
+    secs: i64,
+) {
+    let reset = db_now(app).await + TimeDelta::seconds(secs);
+    let report = scheduler
+        .record_quota(&QuotaRun {
+            tenant_id: tenant,
+            role: ROLE.into(),
+            profile: "subscription".into(),
+            run_id,
+            correlation_id: None,
+            samples: vec![QuotaSample {
+                limit_type: "five_hour".into(),
+                status: QuotaStatus::Rejected,
+                utilization: None,
+                resets_at: Some(reset),
+            }],
+            usage_limit: Some(UsageLimitSignal {
+                resets_at: Some(reset),
+                limit_type: Some("five_hour".into()),
+                notification: None,
+            }),
+            roles: vec![ROLE.into()],
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.holds.len(), 1);
+}

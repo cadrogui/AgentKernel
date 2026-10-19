@@ -1558,4 +1558,18 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: apuro por agregar al final de un archivo largo sin abrirlo con Edit.
 - Regla: todo archivo del repo se edita con Edit/Write (o `python3 -` con reemplazos verificados), también para agregar al final.
 - Trigger: el impulso de usar `cat >>`, `tee -a` o `echo >>` sobre un archivo del worktree.
-- Aplicaciones: 1 (E4-S7)
+- Aplicaciones: 2 (E4-S7, QA E4-S7: lo repetí al sumar un test a `factory.rs`)
+
+### L-670 · Habilitar un proveedor pago lo dejó usable fuera del failover · 2026-10-19 · estado: ACTIVA
+- Síntoma: QA de E4-S7. Al implementar `anthropic_api` (antes `NotImplemented`) la fábrica aceptaba el perfil API como primero del rol o como `fallback_profile`, y el plan de reintento de una corrida de failover cortada por un 529 sin fallback pedía otra vez el perfil API. Así una corrida no crítica, sin registro en `quota_failovers` ni tope, podía facturar por token.
+- Causa raíz: la guarda vivía solo en el checkout (`quota_failover_denial`); los otros caminos que eligen perfil (primero del rol, `fallback_profile`, `handoff.retry.profile`) no sabían que ese proveedor es solo de failover.
+- Regla: cuando un proveedor o recurso solo se usa bajo una condición, recorrer TODOS los caminos que eligen perfil (default, fallback, plan de reintento, recuperación) y cerrarlos en la fábrica y en el worker, no solo en el SQL que decide el caso feliz.
+- Trigger: una historia que pasa un proveedor de `NotImplemented` a construible, o que agrega un perfil con restricciones de uso.
+- Aplicaciones: 1 (QA E4-S7)
+
+### L-671 · Un tramo que solo encadena holds solapados se reinicia en cada sonda · 2026-10-19 · estado: ACTIVA
+- Síntoma: QA de E4-S7. `role_hold_stretch_seq` corta la cadena si el hold nuevo nace después de vencer el anterior. La sonda solo corre con el hold vencido, así que cada sonda rechazada abre un tramo nuevo y renueva `max_runs_per_hold` durante la misma caída (test `a_rejected_probe_does_not_reopen_the_cap`, ignorado, lo reproduce).
+- Causa raíz: el test del tope cubría solo el rechazo de una corrida en curso (hold contiguo), no el ciclo vencimiento → sonda → rechazo, que es el caso normal de una caída larga.
+- Regla: un tope "por caída" se prueba con el ciclo completo de la sonda (hold vencido de verdad, también con el jitter), no solo con holds que se pisan.
+- Trigger: un tope o una cuenta que se ata a una ventana de holds, pausas o backoff.
+- Aplicaciones: 1 (QA E4-S7)

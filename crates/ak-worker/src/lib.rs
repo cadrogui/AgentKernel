@@ -1214,24 +1214,30 @@ impl Worker {
         };
         // Perfil: el del failover a la API si el checkout lo asignó (E4-S7, ya marcado en
         // `runs.profile` con el motivo); si no, el que pidió el plan de reintento de la corrida
-        // anterior del issue, si el rol lo declara; si no, el primero (ADR-0030).
-        let profile_name = {
+        // anterior del issue, si el rol lo declara y no es el perfil API (QA E4-S7: la API solo
+        // por failover); si no, el primero (ADR-0030; la fábrica rechaza un primero API).
+        let (profile_name, failover_mismatch) = {
             let mut conn = self.pool.acquire().await?;
             match ak_store::failover::profile_for_run(&mut conn, lease.run_id).await? {
-                Some(name) if role.profile(&name).is_some() => name,
-                assigned => {
+                Some(name) if is_api_profile(&role, &name) => (name, None),
+                // La marca del failover no se reescribe (trigger) y la corrida no sale por la
+                // suscripción con el hold `exhausted`: falla cerrada, sin lanzar nada.
+                Some(api) => {
+                    tracing::error!(run_id = %lease.run_id, profile = %api, "failover a un perfil API que el rol no declara: la corrida no se lanza");
+                    (
+                        first_profile(&role).spec().name.clone(),
+                        Some(format!(
+                            "failover a la API con el perfil {api}, que el rol no declara con provider = \"anthropic_api\""
+                        )),
+                    )
+                }
+                None => {
                     let name = runs::retry_profile_for_issue(&mut conn, lease.issue_id)
                         .await?
-                        .filter(|name| role.profile(name).is_some())
+                        .filter(|name| role.profile(name).is_some() && !is_api_profile(&role, name))
                         .unwrap_or_else(|| first_profile(&role).spec().name.clone());
-                    match assigned {
-                        // La marca del failover no se reescribe (trigger); queda registrado.
-                        Some(api) => {
-                            tracing::error!(run_id = %lease.run_id, profile = %api, "failover a un perfil que el rol no declara: corre con el de siempre");
-                        }
-                        None => runs::set_profile(&mut conn, lease.run_id, &name).await?,
-                    }
-                    name
+                    runs::set_profile(&mut conn, lease.run_id, &name).await?;
+                    (name, None)
                 }
             }
         };
@@ -1262,6 +1268,8 @@ impl Worker {
         // heartbeat: un error de la base sale con `?` sin dejar el lease sostenido.
         let credentials = if prompt.is_err() {
             Ok(SandboxEnv::new())
+        } else if let Some(reason) = failover_mismatch {
+            Err(reason)
         } else {
             self.issue_credentials(&role, &profile_name, &lease).await?
         };
@@ -3354,6 +3362,12 @@ fn first_profile(role: &Role) -> &Profile {
     role.profiles
         .first()
         .expect("la fábrica rechaza roles sin perfiles")
+}
+
+/// El rol declara `name` con el proveedor `anthropic_api` (E4-S7).
+fn is_api_profile(role: &Role, name: &str) -> bool {
+    role.profile(name)
+        .is_some_and(|p| p.spec().provider == ak_drivers::ProviderKind::AnthropicApi)
 }
 
 /// Credencial con la clave de la API si la corrida usa el perfil API del rol (E4-S7).

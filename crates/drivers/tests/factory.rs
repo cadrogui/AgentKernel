@@ -248,3 +248,28 @@ fn api_profile_requires_its_broker_credential_and_is_the_failover_profile() {
         .unwrap();
     assert!(only_sub.api_profile().is_none());
 }
+
+/// QA E4-S7: la API factura por token y solo corre por failover; nunca es el perfil por defecto
+/// ni el `fallback_profile`, y su credencial no se repite en `credentials`.
+#[test]
+fn api_profile_is_never_the_default_nor_the_fallback() {
+    let factory = factory_for(internal_tenant(), "subscription");
+    let sub = "[[profiles]]\nname = \"sre-sub\"\nharness = \"claude_code_cli\"\n\
+               provider = \"subscription\"\nmodel = \"claude-sonnet-5-5\"\nmax_turns = 5\n";
+    let api = "[[profiles]]\nname = \"sre-api\"\nharness = \"claude_code_cli\"\n\
+               provider = \"anthropic_api\"\nmodel = \"claude-sonnet-5-5\"\nmax_turns = 5\n\
+               api_key_credential = \"anthropic-api\"\n";
+    let head = "name = \"sre\"\ntools = [\"Read\"]\n";
+    for text in [
+        format!("{head}{api}{sub}"),
+        format!("{head}fallback_profile = \"sre-api\"\n{sub}{api}"),
+        format!("{head}credentials = [\"anthropic-api\"]\n{sub}{api}"),
+    ] {
+        assert!(factory.load_role_str(&text, "sre.toml").is_err(), "{text}");
+    }
+    assert!(
+        factory
+            .load_role_str(&format!("{head}{sub}{api}"), "sre.toml")
+            .is_ok()
+    );
+}
