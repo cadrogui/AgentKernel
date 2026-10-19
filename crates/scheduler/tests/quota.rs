@@ -647,7 +647,7 @@ async fn quota_hold_and_ttl_batching_apply_together(pool: PgPool) {
 }
 
 /// L-340: la definición vigente de `job_dispatchable` conserva todas las condiciones (E5, E4-S6,
-/// E2-S6). Quien la redefina parte de la última versión.
+/// E2-S6, E4-S7). Quien la redefina parte de la última versión.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn job_dispatchable_keeps_every_condition(pool: PgPool) {
     let def: String = sqlx::query_scalar(
@@ -660,6 +660,7 @@ async fn job_dispatchable_keeps_every_condition(pool: PgPool) {
         "role_is_paused",
         "issue_exhausted_budget",
         "role_held",
+        "quota_failover_denial",
         "quota_probe_busy",
         "job_batch_released",
     ] {

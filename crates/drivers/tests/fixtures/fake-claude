@@ -11,6 +11,7 @@
 #                         usage_limit_no_reset | cred_echo | plan | declared |
 #                         tamper | huge_output | oom | egress | rtk_bash | inject |
 #                         read_guard | pep (estos, solo dentro del sandbox Docker) |
+#                         api_call (E4-S7: clave de la API + servidor falso `FAKE_API_URL`) |
 #                         handoff_attack (QA E4-S4, sesión en $FAKE_CLAUDE_RECORD/qa_session)
 #                         `--resume <id>` (E4-S4): ver "Sesiones" más abajo.
 #   FAKE_CLAUDE_AUTH      subscription | oauth_token | api_key | none   (para `auth status`)
@@ -348,6 +349,23 @@ case "$scenario" in
             printf '{"type":"assistant","message":{"id":"msg_read%s","model":"claude-sonnet-5-5","content":[{"type":"tool_use","id":"r%s","name":"Read","input":{"file_path":"%s"%s}}],"usage":{"input_tokens":3,"output_tokens":5}},"parent_tool_use_id":null,"session_id":"s"}\n' "$n" "$n" "$file" "$extra"
             printf '{"type":"user","message":{"role":"user","content":[%s]},"session_id":"s"}\n' "$result"
         done
+        cat "$here/stream/success.jsonl"
+        exit 0
+        ;;
+    api_call)
+        # E4-S7: corrida por la API. Registra si llegaron la clave de la API y el login de la
+        # suscripción (nunca los valores) y llama con la clave a un servidor FALSO local
+        # (`FAKE_API_URL`, nunca Anthropic) para que el test vea qué clave recibió el proceso.
+        if [ -n "$record" ]; then
+            if [ -n "${ANTHROPIC_API_KEY:-}" ]; then echo set; else echo unset; fi > "$record/api_key"
+            if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then echo set; else echo unset; fi > "$record/oauth"
+        fi
+        if [ -n "${FAKE_API_URL:-}" ]; then
+            case "$FAKE_API_URL" in
+                http://127.0.0.1:*) curl -s -o /dev/null -X POST -H "x-api-key: ${ANTHROPIC_API_KEY:-}" \
+                    --data '{}' "$FAKE_API_URL/v1/messages" || true ;;
+            esac
+        fi
         cat "$here/stream/success.jsonl"
         exit 0
         ;;

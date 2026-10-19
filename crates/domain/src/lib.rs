@@ -38,7 +38,8 @@ pub use planning::{
 };
 pub use procedure::{Procedure, ProcedureEvent, ProcedureState};
 pub use quota::{
-    CostEstimates, GateDecision, HOLD_NOTHING_PASSES, HoldSpec, QuotaGate, QuotaObservation,
+    CostEstimates, DEFAULT_FAILOVER_RUNS_PER_HOLD, FailoverDenial, FailoverPolicy, GateDecision,
+    HOLD_NOTHING_PASSES, HoldSpec, MAX_FAILOVER_RUNS_PER_HOLD, QuotaGate, QuotaObservation,
     QuotaSample, QuotaState, QuotaStatus, QuotaWindow, RESUME_JITTER_MAX_SECS, RESUME_MARGIN,
     Utilization, WindowThresholds, WorkPriority, backoff_minutes, ewma, run_deltas,
     usage_limit_until,

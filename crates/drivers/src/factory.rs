@@ -8,6 +8,7 @@ use std::time::Duration;
 use ak_domain::{RunId, TenantId};
 use serde::Deserialize;
 
+use crate::anthropic_api::AnthropicApiAdapter;
 use crate::capabilities::Capabilities;
 use crate::claude_cli::ClaudeCodeCli;
 use crate::env::SandboxEnv;
@@ -28,6 +29,9 @@ pub struct ProfileSpec {
     pub max_turns: u32,
     /// Herramientas mínimas del rol (`--tools` y `--allowedTools`).
     pub tools: Vec<String>,
+    /// Credencial del catálogo con la clave de la API (`kind = "anthropic_api_key"`). Obligatoria
+    /// con `provider = "anthropic_api"` y prohibida con los demás (E4-S7, ADR-0059).
+    pub api_key_credential: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -163,6 +167,8 @@ struct ProfileEntry {
     provider: ProviderKind,
     model: String,
     max_turns: u32,
+    #[serde(default)]
+    api_key_credential: Option<String>,
 }
 
 /// Rol cargado con sus perfiles listos para correr.
@@ -202,6 +208,13 @@ pub const DEFAULT_MAX_READ_LINES: u32 = 400;
 impl Role {
     pub fn profile(&self, name: &str) -> Option<&Profile> {
         self.profiles.iter().find(|p| p.spec.name == name)
+    }
+
+    /// Perfil del failover crítico (E4-S7): el primero con el proveedor `anthropic_api`.
+    pub fn api_profile(&self) -> Option<&Profile> {
+        self.profiles
+            .iter()
+            .find(|p| p.spec.provider == ProviderKind::AnthropicApi)
     }
 
     /// Verificación al arrancar: falla con el primer perfil que no está sano.
@@ -340,6 +353,41 @@ impl ProfileFactory {
                 ),
             });
         }
+        // QA E4-S7: la API factura por token y solo corre por failover (ADR-0059): nunca es el
+        // perfil por defecto ni el de reintento.
+        let is_api = |name: &str| {
+            file.profiles
+                .iter()
+                .any(|p| p.name == name && p.provider == ProviderKind::AnthropicApi)
+        };
+        if file
+            .profiles
+            .first()
+            .is_some_and(|p| p.provider == ProviderKind::AnthropicApi)
+            || file.fallback_profile.as_deref().is_some_and(is_api)
+        {
+            return Err(FactoryError::Parse {
+                origin: origin.to_owned(),
+                message: format!(
+                    "el rol {:?} usa un perfil anthropic_api como principal o fallback_profile; la API solo corre por failover (ADR-0059)",
+                    file.name
+                ),
+            });
+        }
+        if let Some(name) = file
+            .profiles
+            .iter()
+            .filter_map(|p| p.api_key_credential.as_ref())
+            .find(|name| file.credentials.contains(name))
+        {
+            return Err(FactoryError::Parse {
+                origin: origin.to_owned(),
+                message: format!(
+                    "el rol {:?} declara {name:?} en credentials y como api_key_credential",
+                    file.name
+                ),
+            });
+        }
         let profiles = file
             .profiles
             .into_iter()
@@ -352,6 +400,7 @@ impl ProfileFactory {
                     model: p.model,
                     max_turns: p.max_turns,
                     tools: file.tools.clone(),
+                    api_key_credential: p.api_key_credential,
                 };
                 self.build(spec, origin)
             })
@@ -394,6 +443,45 @@ impl ProfileFactory {
                 message: "falta el modelo".to_owned(),
             });
         }
+        let invalid = |message: String| FactoryError::InvalidProfile {
+            origin: origin.to_owned(),
+            profile: spec.name.clone(),
+            message,
+        };
+        match (spec.provider, &spec.api_key_credential) {
+            (ProviderKind::AnthropicApi, Some(name)) if !valid_credential_name(name) => {
+                return Err(invalid(format!("api_key_credential {name:?} inválida")));
+            }
+            (ProviderKind::AnthropicApi, None) => {
+                return Err(invalid(
+                    "el proveedor anthropic_api exige api_key_credential (credencial del broker)"
+                        .to_owned(),
+                ));
+            }
+            (ProviderKind::AnthropicApi, Some(_))
+            | (
+                ProviderKind::Subscription
+                | ProviderKind::Bedrock
+                | ProviderKind::Vertex
+                | ProviderKind::Foundry
+                | ProviderKind::OpenaiCompat
+                | ProviderKind::Local,
+                None,
+            ) => {}
+            (
+                ProviderKind::Subscription
+                | ProviderKind::Bedrock
+                | ProviderKind::Vertex
+                | ProviderKind::Foundry
+                | ProviderKind::OpenaiCompat
+                | ProviderKind::Local,
+                Some(_),
+            ) => {
+                return Err(invalid(
+                    "api_key_credential solo va con provider = \"anthropic_api\"".to_owned(),
+                ));
+            }
+        }
         let not_implemented = |what: String| FactoryError::NotImplemented {
             origin: origin.to_owned(),
             profile: spec.name.clone(),
@@ -415,8 +503,10 @@ impl ProfileFactory {
                 self.config.probe_env.clone(),
                 &self.config.allowed_env,
             )),
-            ProviderKind::AnthropicApi
-            | ProviderKind::Bedrock
+            ProviderKind::AnthropicApi => {
+                Box::new(AnthropicApiAdapter::new(&self.config.allowed_env))
+            }
+            ProviderKind::Bedrock
             | ProviderKind::Vertex
             | ProviderKind::Foundry
             | ProviderKind::OpenaiCompat

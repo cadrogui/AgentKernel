@@ -15,6 +15,7 @@ mod breaker;
 mod clock;
 mod declared;
 pub mod efficiency;
+pub mod failover;
 mod liveness;
 pub mod merges;
 pub mod objectives;
@@ -133,6 +134,9 @@ pub struct SchedulerConfig {
     pub cache_by_role: BTreeMap<String, RoleCachePolicy>,
     /// Umbrales del `QuotaGate` (ADR-0033 §1; `policies/quota.toml` los sobrescribe).
     pub quota: ak_domain::QuotaGate,
+    /// Failover a la API para trabajo crítico (E4-S7, ADR-0059), por rol. Vacío = apagado. La
+    /// publica [`Scheduler::publish_failover_policies`].
+    pub failover: Vec<ak_store::failover::RoleFailoverPolicy>,
 }
 
 impl SchedulerConfig {
@@ -148,6 +152,7 @@ impl SchedulerConfig {
             default_breaker: BreakerConfig::default(),
             cache_by_role: BTreeMap::new(),
             quota: ak_domain::QuotaGate::default(),
+            failover: Vec::new(),
         }
     }
 
@@ -772,7 +777,11 @@ impl Scheduler {
             return Ok(Checkout::Empty);
         }
         let mut tx = self.pool.begin().await?;
-        if max_runs_per_day.is_some() || !self.config.bulkheads.is_unlimited() {
+        // Con failover, el tope `max_runs_per_hold` se cuenta bajo el mismo lock (L-073).
+        if max_runs_per_day.is_some()
+            || !self.config.bulkheads.is_unlimited()
+            || !self.config.failover.is_empty()
+        {
             // El lock va antes de leer el reloj y contar: la cuenta ve las corridas que
             // confirmó quien tuvo el lock antes (READ COMMITTED, snapshot por sentencia). Con
             // bulkheads, dos checkouts en paralelo no ven el mismo cupo libre.
@@ -833,7 +842,22 @@ impl Scheduler {
             },
         )
         .await?;
+        // Salió por el hold de cuota: corre por la API y queda registrado (E4-S7). Se mira
+        // siempre: la política vigente es la de la base, no la de este worker.
+        let failover = self
+            .record_failover(&mut tx, &job, &issue, run.id, now)
+            .await?;
         tx.commit().await?;
+        if let Some(record) = &failover {
+            tracing::warn!(
+                role = %record.role,
+                issue_id = %record.issue_id,
+                run_id = %record.run_id,
+                profile = %record.profile,
+                slot = record.slot,
+                "failover a la API: incidente crítico con la cuota de la suscripción agotada"
+            );
+        }
         if !job.has_actionable_reason() {
             self.metrics.wakes_idle_total.inc();
         }

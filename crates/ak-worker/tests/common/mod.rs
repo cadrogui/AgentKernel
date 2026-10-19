@@ -83,6 +83,7 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         workspaces_dir: workspaces.path().to_path_buf(),
         prices_file: drivers_fixtures().join("prices.toml"),
         quota_gate: ak_domain::QuotaGate::default(),
+        quota_failover: ak_domain::FailoverPolicy::default(),
         resume_max_context_tokens: 60_000,
         routing_file: Some(routing_file()),
         price_version: "fixture-prices".into(),
