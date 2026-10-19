@@ -10,6 +10,7 @@ rust-version = "1.92"
 [workspace.dependencies]
 ak-api = { path = "crates/api" }
 ak-channels-slack = { path = "crates/channels-slack" }
+ak-channels-telegram = { path = "crates/channels-telegram" }
 ak-cli = { path = "crates/cli" }
 ak-context = { path = "crates/context" }
 ak-domain = { path = "crates/domain" }

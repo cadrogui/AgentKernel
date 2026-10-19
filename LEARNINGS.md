@@ -1531,3 +1531,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: cualquier edición en `crates/api/src`, aunque sea un comentario, va seguida de `just openapi` antes de correr los tests.
 - Trigger: `sed` o una edición de texto sobre un `///` en `crates/api`.
 - Aplicaciones: 1 (QA de E5-S4)
+
+### L-660 · Un test de "no repite el secreto" falla si busca una palabra que también está en el mensaje fijo · 2026-10-19 · estado: ACTIVA
+- Síntoma: en E7-S6, el test de config que verifica que un token mal formado no se repite en el error buscaba `ecreto` y falló, porque el mensaje fijo decía `<id>:<secreto>`.
+- Causa raíz: el valor de prueba y el texto del error compartían una palabra. El test no medía si se filtraba el valor, solo si aparecía esa palabra.
+- Regla: en un test de no filtración, buscar el valor exacto (o su parte secreta) que se pasó, nunca una palabra genérica; y elegir valores de prueba que no aparezcan en los mensajes del código.
+- Trigger: `assert!(!text.contains(...))` sobre un error o un log para probar que un secreto no se filtra.
+- Aplicaciones: 1 (E7-S6)
+
+### L-661 · Un canal que manda a varios destinos no puede reintentar el evento entero · 2026-10-19 · estado: ACTIVA
+- Síntoma: al diseñar E7-S6 sobre el bucle de Slack (error transitorio → no avanza el cursor → se reintenta el evento), un aviso a 3 chats que fallaba en el segundo se habría repetido en el primero en cada reintento.
+- Causa raíz: el bucle de reintento de Slack supone un solo destino por aviso. Con N destinos, "el evento" no es la unidad de entrega.
+- Regla: un `Channel` con varios destinos recuerda qué destinos ya recibieron el mensaje en curso (clave = texto determinista de la plantilla) y el reintento solo va a los que faltan; un 429 se espera dentro de la llamada por destino. Un test programa una falla transitoria en el segundo destino y verifica una sola copia en el primero.
+- Trigger: un `impl Channel` (o cualquier fan-out) que reutiliza el bucle de eventos con cursor de otro adaptador.
+- Aplicaciones: 1 (E7-S6)
