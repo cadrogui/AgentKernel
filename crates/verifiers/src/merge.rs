@@ -9,7 +9,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::spec::{SpecError, is_repo};
+use crate::spec::{SpecError, is_catalog_name, is_repo};
 use crate::{Verdict, VerifierSpec};
 
 /// Método de merge de la forja.
@@ -76,11 +76,7 @@ pub fn parse_role_merge(
     let Some(raw) = file.merge else {
         return Ok(None);
     };
-    let name_ok = (1..=63).contains(&raw.credential.len())
-        && raw.credential.bytes().enumerate().all(|(i, b)| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || (i > 0 && (b == b'-' || b == b'_'))
-        });
-    if !name_ok {
+    if !is_catalog_name(&raw.credential) {
         return Err(invalid(format!(
             "[merge] credential {:?}: nombre del catálogo [a-z0-9][a-z0-9_-]*",
             raw.credential
@@ -90,7 +86,9 @@ pub fn parse_role_merge(
         .iter()
         .filter_map(|v| match v {
             VerifierSpec::GithubChecks { name, repo, .. } => Some((name.as_str(), repo.as_str())),
-            VerifierSpec::Command { .. } | VerifierSpec::Diff { .. } => None,
+            VerifierSpec::Command { .. }
+            | VerifierSpec::Diff { .. }
+            | VerifierSpec::Canary { .. } => None,
         })
         .collect();
     let [(checks, repo)] = checks.as_slice() else {

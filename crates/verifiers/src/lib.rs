@@ -6,6 +6,7 @@
 //! (tests, lint, diff) corren dentro del mismo sandbox que el agente y con menos privilegios
 //! ([`SandboxExec`]); el estado de CI se consulta a la forja ([`github`]).
 
+pub mod canary;
 mod checks;
 pub mod forge;
 pub mod github;
@@ -23,12 +24,19 @@ use ak_domain::RiskClass;
 use ak_drivers::RunOutcome;
 use serde::{Deserialize, Serialize};
 
+pub use canary::{
+    CanaryCheck, CredentialPhase, DeployOutcome, DeployRecorder, DeployReport, SloSource,
+    VerifierCredentials, VerifierSecret,
+};
 pub use checks::{BasePin, BasePins, CommandCheck, DiffCheck};
 pub use github::{
     CheckApp, CheckRun, ChecksSource, GithubApi, GithubChecks, HeadRef, HeadRefSource,
 };
 pub use sandbox::{ExecStatus, Execution, SandboxExec};
-pub use spec::{MAX_VERIFIERS, RequiredCheck, SpecError, VerifierSpec, load_role_file, parse_role};
+pub use spec::{
+    CanaryPlatform, MAX_CANARY_SLOS, MAX_VERIFIERS, RequiredCheck, SloSpec, SpecError,
+    VerifierSpec, load_role_file, parse_role,
+};
 
 /// Tope de cada salida (stdout o stderr) que entra en la evidencia: lo demás se descarta al
 /// leer, nunca llega a la base ni a L2.
@@ -68,6 +76,14 @@ pub enum FailReason {
     VerificationLost,
     /// La salida del planner no cumple el schema del plan o sus topes (E8-S4, ADR-0054).
     InvalidPlan,
+    /// El canary vio el deploy enfermo (rollout, probes o un SLO por encima del umbral) y lo
+    /// revirtió solo (E8-S2, ADR-0058).
+    DeployUnhealthy,
+    /// El canary no pudo observar el deploy (sin credencial, sin Prometheus, sin revisión fijada,
+    /// `kubectl` sin respuesta): falla cerrado y, si la corrida cambió el deploy, lo revierte.
+    CanaryUnavailable,
+    /// Había que revertir y el rollback falló: el deploy quedó como lo dejó el agente.
+    RollbackFailed,
     /// La corrida terminó con `AK-STATUS: blocked` (o `needs_context` sin `allow_needs_human`):
     /// el propio agente la sabe rota y no se corre ningún verificador (ADR-0036 §1, E7-S7).
     AgentBlocked,
@@ -254,6 +270,12 @@ pub struct SuiteDeps {
     pub checks: Arc<dyn ChecksSource>,
     /// Cada cuánto se vuelve a consultar el CI mientras haya checks sin terminar.
     pub ci_poll_interval: Duration,
+    /// SLO del canary (Prometheus, E8-S2). Sin fuente, un canary falla cerrado.
+    pub slo: Option<Arc<dyn SloSource>>,
+    /// Credenciales de los verificadores (el broker). Sin fuente, un canary falla cerrado.
+    pub credentials: Option<Arc<dyn VerifierCredentials>>,
+    /// Registro de cada deploy observado por un canary (eventos `deploy.*`).
+    pub deploys: Option<Arc<dyn DeployRecorder>>,
 }
 
 /// Composite: los verificadores de un rol (y del issue) más las obligaciones de la política.
@@ -309,6 +331,34 @@ impl Suite {
                         source: Arc::clone(&deps.checks),
                         timeout,
                         poll_interval: deps.ci_poll_interval,
+                    }),
+                    VerifierSpec::Canary {
+                        name,
+                        platform,
+                        namespace,
+                        deployment,
+                        server,
+                        ca_data,
+                        credential,
+                        window_secs,
+                        slo,
+                        ..
+                    } => Box::new(CanaryCheck {
+                        name: name.clone(),
+                        platform: *platform,
+                        namespace: namespace.clone(),
+                        deployment: deployment.clone(),
+                        server: server.clone(),
+                        ca_data: ca_data.clone(),
+                        credential: credential.clone(),
+                        rollout_timeout: Duration::from_secs(spec.rollout_timeout_secs()),
+                        window: Duration::from_secs(*window_secs),
+                        interval: Duration::from_secs(spec.interval_secs()),
+                        slo: slo.clone(),
+                        timeout,
+                        slo_source: deps.slo.clone(),
+                        credentials: deps.credentials.clone(),
+                        recorder: deps.deploys.clone(),
                     }),
                 }
             })

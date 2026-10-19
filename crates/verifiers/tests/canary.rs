@@ -1,0 +1,501 @@
+//! Canary y rollback automático (E8-S2, ADR-0058) en modo host, con un `kubectl` FALSO
+//! (`tests/fixtures/fake-kubectl`, estado en archivos) y fuentes de SLO y credenciales en
+//! memoria. Nunca un clúster ni un Prometheus reales.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ak_domain::RunId;
+use ak_drivers::{CancelFlag, HostLauncher, RunOutcome, SandboxEnv};
+use ak_verifiers::{
+    BasePin, BasePins, BoxFuture, CheckResult, CredentialPhase, DeployOutcome, DeployRecorder,
+    DeployReport, FailReason, GithubApi, SandboxExec, SloSource, Suite, SuiteDeps,
+    VerifierCredentials, VerifierSecret, VerifierSpec, VerifyContext, parse_role,
+};
+use uuid::Uuid;
+
+const TOKEN: &str = "k8s-token-de-prueba-e8s2.abc";
+const AGENT_SECRET: &str = "sk-ant-oat01-secreto-del-agente-e8s2";
+
+struct Cluster {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl Cluster {
+    fn new(revision: u64) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        let kubectl = root.join("bin/kubectl");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-kubectl"),
+            &kubectl,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&kubectl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let this = Self { _dir: dir, root };
+        this.set("token", TOKEN);
+        this.set("revision", &revision.to_string());
+        this
+    }
+
+    fn set(&self, file: &str, value: &str) {
+        std::fs::write(self.root.join("state").join(file), value).unwrap();
+    }
+
+    fn get(&self, file: &str) -> String {
+        std::fs::read_to_string(self.root.join("state").join(file)).unwrap_or_default()
+    }
+
+    fn calls(&self) -> String {
+        self.get("calls.log")
+    }
+
+    fn sandbox(&self) -> SandboxExec {
+        let path = format!(
+            "{}:{}",
+            self.root.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        SandboxExec::new(
+            Arc::new(HostLauncher),
+            RunId::from_uuid(Uuid::from_u128(42)),
+            self.root.join("work"),
+            Vec::new(),
+            SandboxEnv::new().with("PATH", path),
+            SandboxEnv::new().with("CLAUDE_CODE_OAUTH_TOKEN", AGENT_SECRET),
+        )
+    }
+}
+
+#[derive(Default)]
+struct Creds {
+    token: Mutex<Option<String>>,
+    deny: bool,
+    issued: Mutex<Vec<CredentialPhase>>,
+    released: Mutex<usize>,
+}
+
+impl Creds {
+    fn with_token(token: &str) -> Self {
+        Self {
+            token: Mutex::new(Some(token.to_owned())),
+            ..Self::default()
+        }
+    }
+}
+
+impl VerifierCredentials for Creds {
+    fn issue<'a>(
+        &'a self,
+        _run_id: RunId,
+        name: &'a str,
+        phase: CredentialPhase,
+    ) -> BoxFuture<'a, Result<VerifierSecret, String>> {
+        Box::pin(async move {
+            assert_eq!(name, "k8s-prod");
+            self.issued.lock().unwrap().push(phase);
+            if self.deny {
+                return Err("no_permit".to_owned());
+            }
+            let token = self.token.lock().unwrap().clone().unwrap_or_default();
+            Ok(VerifierSecret::new(token, Box::new(phase)))
+        })
+    }
+
+    fn release<'a>(&'a self, secret: VerifierSecret) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            assert!(secret.handle().downcast_ref::<CredentialPhase>().is_some());
+            *self.released.lock().unwrap() += 1;
+        })
+    }
+}
+
+/// Valores de cada consulta, en orden (el último se repite).
+#[derive(Default)]
+struct Slo {
+    values: Mutex<VecDeque<Result<f64, String>>>,
+    queries: Mutex<usize>,
+    /// Activa la bandera en la segunda consulta (lease perdido en medio de la ventana).
+    cancel_on_second: Option<CancelFlag>,
+}
+
+impl Slo {
+    fn seq(values: Vec<Result<f64, String>>) -> Self {
+        Self {
+            values: Mutex::new(values.into()),
+            queries: Mutex::new(0),
+            cancel_on_second: None,
+        }
+    }
+}
+
+impl SloSource for Slo {
+    fn query<'a>(&'a self, promql: &'a str) -> BoxFuture<'a, Result<f64, String>> {
+        Box::pin(async move {
+            assert!(promql.contains("http_requests_total"));
+            let n = {
+                let mut q = self.queries.lock().unwrap();
+                *q += 1;
+                *q
+            };
+            if n == 2
+                && let Some(flag) = &self.cancel_on_second
+            {
+                flag.cancel();
+            }
+            let mut values = self.values.lock().unwrap();
+            if values.len() > 1 {
+                values.pop_front().unwrap()
+            } else {
+                values.front().cloned().unwrap_or(Ok(0.0))
+            }
+        })
+    }
+}
+
+#[derive(Default)]
+struct Recorder(Mutex<Vec<DeployReport>>);
+
+impl DeployRecorder for Recorder {
+    fn record<'a>(&'a self, _run_id: RunId, report: &'a DeployReport) -> BoxFuture<'a, ()> {
+        Box::pin(async move { self.0.lock().unwrap().push(report.clone()) })
+    }
+}
+
+struct Ports {
+    creds: Arc<Creds>,
+    slo: Option<Arc<Slo>>,
+    recorder: Arc<Recorder>,
+}
+
+impl Ports {
+    fn new(slo: Vec<Result<f64, String>>) -> Self {
+        Self {
+            creds: Arc::new(Creds::with_token(TOKEN)),
+            slo: Some(Arc::new(Slo::seq(slo))),
+            recorder: Arc::new(Recorder::default()),
+        }
+    }
+
+    fn deps(&self) -> SuiteDeps {
+        SuiteDeps {
+            default_timeout: Duration::from_secs(10),
+            checks: Arc::new(GithubApi::new("http://127.0.0.1:9", None).unwrap()),
+            ci_poll_interval: Duration::from_millis(50),
+            slo: self.slo.clone().map(|s| s as Arc<dyn SloSource>),
+            credentials: Some(Arc::clone(&self.creds) as Arc<dyn VerifierCredentials>),
+            deploys: Some(Arc::clone(&self.recorder) as Arc<dyn DeployRecorder>),
+        }
+    }
+
+    fn reports(&self) -> Vec<DeployReport> {
+        self.recorder.0.lock().unwrap().clone()
+    }
+}
+
+fn spec(window: u64, interval: u64) -> Vec<VerifierSpec> {
+    let src = format!(
+        r#"
+[[verifiers]]
+name = "canary"
+kind = "canary"
+namespace = "prod"
+deployment = "api"
+server = "https://k8s.example.internal:6443"
+credential = "k8s-prod"
+rollout_timeout_secs = 5
+window_secs = {window}
+interval_secs = {interval}
+slo = [{{ name = "error_rate", query = 'sum(rate(http_requests_total{{code=~"5.."}}[1m])) / sum(rate(http_requests_total[1m]))', max = 0.01 }}]
+"#
+    );
+    parse_role(&src, "sre.toml").unwrap()
+}
+
+/// Fija la revisión antes de la "corrida", aplica el deploy del agente y verifica.
+async fn canary(
+    cluster: &Cluster,
+    ports: &Ports,
+    specs: &[VerifierSpec],
+    deploy_to: Option<u64>,
+) -> CheckResult {
+    canary_with(cluster, ports, specs, deploy_to, cluster.sandbox()).await
+}
+
+async fn canary_with(
+    cluster: &Cluster,
+    ports: &Ports,
+    specs: &[VerifierSpec],
+    deploy_to: Option<u64>,
+    exec: SandboxExec,
+) -> CheckResult {
+    let suite = Suite::from_specs(specs, &ports.deps());
+    let pins = suite
+        .pin_bases(&cluster.sandbox(), &cluster.root.join("work"))
+        .await;
+    if let Some(rev) = deploy_to {
+        cluster.set("revision", &rev.to_string());
+    }
+    let head: Option<String> = None;
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &head,
+        base_pins: &pins,
+    };
+    let verdict = suite.run(&RunOutcome::Completed, &ctx).await;
+    assert_eq!(verdict.checks.len(), 1, "{verdict:?}");
+    let check = verdict.checks[0].clone();
+    assert_eq!(check.kind, "canary");
+    let text = check.evidence.to_string();
+    assert!(
+        !text.contains(TOKEN),
+        "el token no llega a la evidencia: {text}"
+    );
+    assert!(!text.contains(AGENT_SECRET), "{text}");
+    check
+}
+
+fn assert_undo_to(cluster: &Cluster, revision: u64) {
+    let calls = cluster.calls();
+    assert!(
+        calls.contains(&format!(
+            "rollout undo deployment/api -n prod --to-revision={revision}"
+        )),
+        "{calls}"
+    );
+}
+
+#[tokio::test]
+async fn healthy_deploy_passes_and_is_recorded() {
+    let cluster = Cluster::new(3);
+    let ports = Ports::new(vec![Ok(0.001)]);
+    let check = canary(&cluster, &ports, &spec(2, 1), Some(4)).await;
+    assert!(check.passed, "{check:?}");
+    assert_eq!(check.evidence["outcome"], "healthy");
+    assert_eq!(check.evidence["pinned_revision"], 3);
+    assert_eq!(check.evidence["deployed_revision"], 4);
+    assert!(
+        check.evidence["samples"].as_u64().unwrap() >= 2,
+        "{check:?}"
+    );
+    assert!(!cluster.calls().contains("rollout undo"));
+    let reports = ports.reports();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].outcome, DeployOutcome::Healthy);
+    assert_eq!(reports[0].deployed_revision, Some(4));
+    // Una credencial para fijar (corrida activa) y otra para verificar; las dos devueltas.
+    assert_eq!(
+        *ports.creds.issued.lock().unwrap(),
+        vec![CredentialPhase::Pin, CredentialPhase::Verify]
+    );
+    assert_eq!(*ports.creds.released.lock().unwrap(), 2);
+    // El kubeconfig temporal no sobrevive.
+    let leftovers = cluster.calls();
+    assert!(!leftovers.contains(TOKEN));
+}
+
+/// Criterio 1: el error sube por encima del umbral durante la ventana → rollback solo.
+#[tokio::test]
+async fn slo_breach_during_the_window_rolls_back_to_the_pinned_revision() {
+    let cluster = Cluster::new(3);
+    let ports = Ports::new(vec![Ok(0.001), Ok(0.25)]);
+    let check = canary(&cluster, &ports, &spec(5, 1), Some(4)).await;
+    assert!(!check.passed);
+    assert_eq!(check.reason, Some(FailReason::DeployUnhealthy));
+    assert_eq!(check.evidence["outcome"], "rolled_back");
+    assert_eq!(check.evidence["rolled_back"], true);
+    assert_eq!(check.evidence["cause"]["cause"], "slo_breach");
+    assert_eq!(check.evidence["cause"]["slo"], "error_rate");
+    assert_undo_to(&cluster, 3);
+    assert_eq!(cluster.get("revision").trim(), "5");
+    let reports = ports.reports();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].outcome, DeployOutcome::RolledBack);
+    assert_eq!(reports[0].pinned_revision, 3);
+}
+
+#[tokio::test]
+async fn a_rollout_that_does_not_finish_is_rolled_back() {
+    let cluster = Cluster::new(7);
+    cluster.set("status_exit", "1");
+    let ports = Ports::new(vec![Ok(0.0)]);
+    let check = canary(&cluster, &ports, &spec(1, 1), Some(8)).await;
+    assert_eq!(check.reason, Some(FailReason::DeployUnhealthy));
+    assert_eq!(check.evidence["cause"]["cause"], "rollout_failed");
+    assert_undo_to(&cluster, 7);
+    assert_eq!(ports.reports()[0].outcome, DeployOutcome::RolledBack);
+    // Sin rollout terminado no se consultan los SLO.
+    assert_eq!(*ports.slo.as_ref().unwrap().queries.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn failing_probes_roll_back() {
+    let cluster = Cluster::new(3);
+    let ports = Ports::new(vec![Ok(0.0)]);
+    cluster.set("unavailable", "2");
+    let check = canary(&cluster, &ports, &spec(1, 1), Some(4)).await;
+    assert_eq!(check.reason, Some(FailReason::DeployUnhealthy));
+    assert_eq!(check.evidence["cause"]["cause"], "not_ready");
+    assert_undo_to(&cluster, 3);
+}
+
+/// Peor caso visible: había que revertir y no se pudo.
+#[tokio::test]
+async fn a_failed_rollback_is_its_own_reason() {
+    let cluster = Cluster::new(3);
+    cluster.set("undo_fail", "1");
+    let ports = Ports::new(vec![Ok(0.9)]);
+    let check = canary(&cluster, &ports, &spec(1, 1), Some(4)).await;
+    assert_eq!(check.reason, Some(FailReason::RollbackFailed));
+    assert_eq!(check.evidence["outcome"], "rollback_failed");
+    assert_eq!(check.evidence["rolled_back"], false);
+    assert_eq!(ports.reports()[0].outcome, DeployOutcome::RollbackFailed);
+}
+
+/// Sin dato de Prometheus no hay "sano": falla cerrado y revierte lo que cambió la corrida.
+#[tokio::test]
+async fn prometheus_without_data_fails_closed_and_rolls_back() {
+    let cluster = Cluster::new(3);
+    let ports = Ports::new(vec![Err("prometheus: timeout".to_owned())]);
+    let check = canary(&cluster, &ports, &spec(1, 1), Some(4)).await;
+    assert_eq!(check.reason, Some(FailReason::CanaryUnavailable));
+    assert_eq!(check.evidence["cause"]["cause"], "slo_unavailable");
+    assert_undo_to(&cluster, 3);
+}
+
+/// Si la corrida no cambió la revisión, no hay nada que revertir.
+#[tokio::test]
+async fn unhealthy_without_a_deploy_fails_without_touching_the_cluster() {
+    let cluster = Cluster::new(3);
+    let ports = Ports::new(vec![Ok(0.5)]);
+    let check = canary(&cluster, &ports, &spec(1, 1), None).await;
+    assert_eq!(check.reason, Some(FailReason::DeployUnhealthy));
+    assert_eq!(check.evidence["outcome"], "not_deployed");
+    assert!(!cluster.calls().contains("rollout undo"));
+    assert!(ports.reports().is_empty());
+}
+
+#[tokio::test]
+async fn without_a_pinned_revision_or_ports_it_fails_closed() {
+    // Token incorrecto al fijar: `kubectl` responde Unauthorized y no hay destino de rollback.
+    let cluster = Cluster::new(3);
+    let ports = Ports::new(vec![Ok(0.0)]);
+    *ports.creds.token.lock().unwrap() = Some("otro-token-invalido-1234".to_owned());
+    let suite = Suite::from_specs(&spec(1, 1), &ports.deps());
+    let pins = suite
+        .pin_bases(&cluster.sandbox(), &cluster.root.join("work"))
+        .await;
+    assert!(
+        matches!(pins.get("canary"), Some(BasePin::Unpinned(d)) if d.contains("Unauthorized")),
+        "{pins:?}"
+    );
+    *ports.creds.token.lock().unwrap() = Some(TOKEN.to_owned());
+    let exec = cluster.sandbox();
+    let head: Option<String> = None;
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &head,
+        base_pins: &pins,
+    };
+    let verdict = suite.run(&RunOutcome::Completed, &ctx).await;
+    assert_eq!(
+        verdict.checks[0].reason,
+        Some(FailReason::CanaryUnavailable)
+    );
+    assert_eq!(
+        verdict.checks[0].evidence["cause"]["cause"],
+        "base_unpinned"
+    );
+    assert!(!cluster.calls().contains("rollout"), "{}", cluster.calls());
+
+    // Sin Prometheus.
+    let mut no_slo = Ports::new(vec![]);
+    no_slo.slo = None;
+    let check = canary(&cluster, &no_slo, &spec(1, 1), Some(4)).await;
+    assert_eq!(check.reason, Some(FailReason::CanaryUnavailable));
+    assert_eq!(
+        check.evidence["cause"]["cause"],
+        "prometheus_not_configured"
+    );
+
+    // Credencial negada al verificar.
+    let denied = Ports::new(vec![Ok(0.0)]);
+    let suite = Suite::from_specs(&spec(1, 1), &denied.deps());
+    let mut pins = BasePins::new();
+    pins.insert("canary".into(), BasePin::Pinned("3".into()));
+    let creds = Arc::new(Creds {
+        deny: true,
+        ..Creds::default()
+    });
+    let deps = SuiteDeps {
+        credentials: Some(creds as Arc<dyn VerifierCredentials>),
+        ..denied.deps()
+    };
+    let suite_denied = Suite::from_specs(&spec(1, 1), &deps);
+    drop(suite);
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &head,
+        base_pins: &pins,
+    };
+    let verdict = suite_denied.run(&RunOutcome::Completed, &ctx).await;
+    assert_eq!(
+        verdict.checks[0].reason,
+        Some(FailReason::CanaryUnavailable)
+    );
+    assert_eq!(
+        verdict.checks[0].evidence["cause"]["cause"],
+        "credential_denied"
+    );
+}
+
+/// Si se pierde el lease en medio de la ventana, el deploy sin decidir se revierte igual.
+#[tokio::test]
+async fn losing_the_lease_mid_window_still_rolls_back() {
+    let cluster = Cluster::new(3);
+    let cancel = CancelFlag::new();
+    let mut slo = Slo::seq(vec![Ok(0.0)]);
+    slo.cancel_on_second = Some(cancel.clone());
+    let mut ports = Ports::new(vec![]);
+    ports.slo = Some(Arc::new(slo));
+    let exec = cluster.sandbox().with_cancel(cancel);
+    let check = canary_with(&cluster, &ports, &spec(30, 1), Some(4), exec).await;
+    assert_eq!(
+        check.reason,
+        Some(FailReason::VerificationLost),
+        "{check:?}"
+    );
+    assert_eq!(check.evidence["cause"]["cause"], "cancelled", "{check:?}");
+    assert_undo_to(&cluster, 3);
+}
+
+/// La obligación `canary` de la política (ADR-0038) la cumple un verificador de ese tipo.
+#[tokio::test]
+async fn the_canary_kind_fulfils_the_policy_obligation() {
+    let cluster = Cluster::new(3);
+    let ports = Ports::new(vec![Ok(0.0)]);
+    let mut specs = spec(1, 1);
+    if let VerifierSpec::Canary { name, .. } = &mut specs[0] {
+        *name = "api-canary".into();
+    }
+    let suite = Suite::from_specs(&specs, &ports.deps()).with_obligations(vec!["canary".into()]);
+    let pins = suite
+        .pin_bases(&cluster.sandbox(), &cluster.root.join("work"))
+        .await;
+    let exec = cluster.sandbox();
+    let head: Option<String> = None;
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &head,
+        base_pins: &pins,
+    };
+    let verdict = suite.run(&RunOutcome::Completed, &ctx).await;
+    assert!(verdict.passed, "{verdict:?}");
+}
