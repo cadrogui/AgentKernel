@@ -14,6 +14,14 @@
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
 st="$here/state"
+# En la imagen de test (QA de E8-S2) cada `kubectl` corre en un contenedor nuevo: el estado vive
+# en el directorio montado que nombra state-dir y nace de seed/ la primera vez.
+if [ -f "$here/state-dir" ]; then
+    st=$(cat "$here/state-dir")
+    if [ ! -d "$st" ]; then
+        mkdir -p "$st" && cp "$here/seed/"* "$st/" || exit 92
+    fi
+fi
 # El token llega solo por el kubeconfig: la variable ya no tiene que estar.
 if [ -n "${AK_CANARY_TOKEN:-}" ]; then
     echo "AK_CANARY_TOKEN visible para kubectl" >&2

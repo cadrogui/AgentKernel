@@ -1288,3 +1288,134 @@ async fn a_secret_typed_into_a_command_never_reaches_events_or_the_pep_log(pool:
     );
     assert!(docker().owned(&owner).unwrap().is_empty());
 }
+
+/// QA de E8-S2 (ADR-0058): el canary en Docker. `kubectl` (el FALSO de la imagen de test, con
+/// su estado en `/workspace/.fake-kubectl`) corre en el contenedor del verificador con el token
+/// solo en el kubeconfig temporal; un SLO por encima del umbral revierte a la revisión fijada
+/// antes de la corrida; las dos credenciales quedan revocadas, el token no queda en ningún
+/// evento, veredicto, spool ni traza, y no queda ningún contenedor.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn the_canary_rolls_back_from_the_verifier_container(pool: PgPool) {
+    // El mismo token que siembra crates/verifiers/tests/fixtures/kubectl-docker/seed/token.
+    const TOKEN: &str = "ghs_e8s2-token-del-canary-0123456789";
+    let (s, mut config) = docker_config("success", "256m");
+    let owner = owner_of(&s);
+    let _cleanup = Cleanup(owner.clone());
+    common::write_role(
+        &s.roles,
+        "name = \"dev\"\n\
+         tools = [\"Bash\", \"Read\", \"Edit\"]\n\
+         [[profiles]]\n\
+         name = \"dev-subscription\"\n\
+         harness = \"claude_code_cli\"\n\
+         provider = \"subscription\"\n\
+         model = \"claude-sonnet-5-5\"\n\
+         max_turns = 30\n\
+         [[verifiers]]\n\
+         name = \"canary\"\n\
+         kind = \"canary\"\n\
+         namespace = \"prod\"\n\
+         deployment = \"api\"\n\
+         server = \"https://k8s.example.internal:6443\"\n\
+         credential = \"github-dev\"\n\
+         rollout_timeout_secs = 20\n\
+         window_secs = 2\n\
+         interval_secs = 1\n\
+         slo = [{ name = \"error_rate\", query = \"errors\", max = 0.01 }]\n",
+    );
+    common::load_credential_catalog(&pool).await;
+    config.static_credentials.set("AK_CRED_GITHUB_DEV", TOKEN);
+    let app = axum::Router::new().route(
+        "/api/v1/query",
+        axum::routing::get(|| async {
+            axum::Json(serde_json::json!({
+                "status": "success",
+                "data": { "resultType": "vector", "result": [ { "metric": {}, "value": [1.0, "0.3"] } ] }
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    config.prometheus_url = Some(format!("http://{addr}"));
+    new_issue(&pool, "Deploy roto en docker", None, 3).await;
+    let mut w = worker(&pool, config.clone()).await;
+
+    let mut report = None;
+    for _ in 0..5 {
+        if let Some(run) = w.tick().await.unwrap().runs.pop() {
+            report = Some(run);
+            break;
+        }
+    }
+    let report = report.expect("una corrida");
+
+    let verdict = report.verdict.clone().unwrap();
+    assert!(!verdict.passed, "{verdict:?}");
+    let check = &verdict.checks[0];
+    assert_eq!(
+        check.reason,
+        Some(ak_verifiers::FailReason::DeployUnhealthy),
+        "{check:?}"
+    );
+    assert_eq!(check.evidence["pinned_revision"], 3, "{check:?}");
+    assert_eq!(check.evidence["deployed_revision"], 4, "{check:?}");
+    assert_eq!(check.evidence["outcome"], "rolled_back", "{check:?}");
+    let state = s
+        .workspaces
+        .path()
+        .join(report.run_id.to_string())
+        .join(".fake-kubectl");
+    let calls = std::fs::read_to_string(state.join("calls.log")).unwrap();
+    assert!(
+        calls.contains("rollout undo deployment/api -n prod --to-revision=3"),
+        "{calls}"
+    );
+    assert!(!calls.contains(TOKEN));
+    let rows: Vec<(bool, Option<String>)> = sqlx::query_as(
+        "SELECT verification, revoke_reason FROM credentials_issued ORDER BY issued_at",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (false, Some("verification_done".to_owned())),
+            (true, Some("verification_done".to_owned())),
+        ]
+    );
+    for sql in [
+        "SELECT count(*) FROM events WHERE payload::text LIKE '%' || $1 || '%'",
+        "SELECT count(*) FROM verifications WHERE verdict::text LIKE '%' || $1 || '%'",
+    ] {
+        let n: i64 = sqlx::query_scalar(sql)
+            .bind(TOKEN)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 0, "{sql}");
+    }
+    let spool = ak_worker::RunPaths::new(s.workspaces.path(), report.run_id).spool;
+    let found = Command::new("grep")
+        .args(["-rlF", TOKEN])
+        .arg(&spool)
+        .arg(&config.traces_dir)
+        .output()
+        .unwrap();
+    assert!(
+        found.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&found.stdout)
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM events WHERE kind = 'deploy.rolled_back'"
+        )
+        .await,
+        1
+    );
+    assert!(docker().owned(&owner).unwrap().is_empty());
+}

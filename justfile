@@ -184,7 +184,7 @@ sandbox-verify:
 # Imagen de TEST del sandbox: la base ($AK_SANDBOX_BASE_IMAGE, con ak-pep y ak-sandbox-hook) + el `claude` FALSO en /opt/fake-claude (E3-S1)
 sandbox-test-image:
     docker image inspect "$AK_SANDBOX_BASE_IMAGE" >/dev/null 2>&1 || scripts/sandbox-build.sh "$AK_SANDBOX_BASE_IMAGE"
-    docker build -q -f infra/sandbox/test.Dockerfile --build-arg BASE_IMAGE="$AK_SANDBOX_BASE_IMAGE" -t "$AK_SANDBOX_TEST_IMAGE" crates/drivers/tests/fixtures
+    docker build -q -f infra/sandbox/test.Dockerfile --build-arg BASE_IMAGE="$AK_SANDBOX_BASE_IMAGE" --build-context kubectl=crates/verifiers/tests/fixtures -t "$AK_SANDBOX_TEST_IMAGE" crates/drivers/tests/fixtures
 
 # Imagen del proxy de egress con lista blanca (infra/egress, ADR-0019)
 egress-build:
