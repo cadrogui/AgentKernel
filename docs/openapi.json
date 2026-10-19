@@ -3307,6 +3307,106 @@
           }
         ]
       }
+    },
+    "/v1/tool-jobs/{id}/log": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "description": "Log completo de una herramienta larga (E3-S4, ADR-0057): stdout y stderr del comando, recortados en origen en el sandbox (`AK_TOOL_MAX_LOG_BYTES`) y redactados. El wake siguiente solo recibe el resumen; el id está en `tool.completed` y en L2. 404 si no existe o todavía no tiene log; 410 si lo borró la retención; 501 sin `AK_TRACES_DIR`.",
+        "operationId": "get_tool_job_log",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Id de la herramienta (`tool_jobs.id`)",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "read"
+            ]
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -3583,7 +3683,8 @@
           "context_error",
           "needs_human",
           "credential_denied",
-          "merge_blocked"
+          "merge_blocked",
+          "tool_limit"
         ]
       },
       "Budget": {
@@ -4304,6 +4405,7 @@
           "blocked",
           "paused",
           "merging",
+          "awaiting_tool",
           "done",
           "failed"
         ]
@@ -4656,7 +4758,8 @@
           "approval_granted",
           "recoverable_failure",
           "reset",
-          "reopen"
+          "reopen",
+          "tool_completed"
         ]
       },
       "RiskClass": {
@@ -4944,6 +5047,7 @@
         "enum": [
           "completed",
           "awaiting_approval",
+          "awaiting_tool",
           "failed",
           "aborted_budget",
           "infra_failure",

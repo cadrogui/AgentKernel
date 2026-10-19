@@ -33,6 +33,10 @@ pub struct PepConfig {
     /// Aprobaciones humanas vigentes del issue (E6-S3): valen solo para su hash exacto.
     #[serde(default)]
     pub approvals: Vec<ApprovedArtifact>,
+    /// Herramientas largas del rol (E3-S4, ADR-0057): una invocación permitida que coincide no
+    /// corre en el turno; el PEP la convierte en un pedido y termina la corrida.
+    #[serde(default)]
+    pub long_tools: Vec<crate::long_tools::LongTool>,
 }
 
 /// Una aprobación concedida: el id y el hash del artefacto que vio el humano.
@@ -88,6 +92,13 @@ pub struct PepRecord {
     /// Aprobación humana que permitió esta llamada (E6-S3).
     #[serde(default)]
     pub approval_id: Option<String>,
+    /// Herramienta larga que pidió (E3-S4): la entrada de `long_tools` que coincidió. El worker
+    /// la revalida en el host con la entrada, el hash y el mismo PDP antes de correrla.
+    #[serde(default)]
+    pub long_tool: Option<String>,
+    /// `job_ref` que recibió el agente (`lt-` + 16 hex del hash).
+    #[serde(default)]
+    pub job_ref: Option<String>,
     #[serde(default)]
     pub elapsed_us: u64,
 }
@@ -125,6 +136,8 @@ impl HookResponse {
                 artifact_hash: None,
                 tool_input: None,
                 approval_id: None,
+                long_tool: None,
+                job_ref: None,
                 elapsed_us: 0,
             },
         }
@@ -179,9 +192,16 @@ fn evaluate(config: &PepConfig, tool: &str, input: &serde_json::Value) -> HookRe
             Err(e) => return HookResponse::error(tool, &e.to_string()),
         }
     }
-    let logged_input = (decision.decision == Verdict::ApprovalRequired)
+    let fits = input.to_string().len() <= MAX_LOGGED_INPUT_BYTES;
+    // Herramienta larga (E3-S4): solo lo que la política ya permite y cuya entrada viaja entera
+    // en el log (el host la revalida); el resto corre en el turno como siempre.
+    let long_tool = (decision.decision == Verdict::Allow && fits)
+        .then(|| crate::long_tools::matching(&config.long_tools, &config.role, tool, input))
+        .flatten()
+        .zip(crate::long_tools::job_ref(&hash));
+    let logged_input = (decision.decision == Verdict::ApprovalRequired || long_tool.is_some())
         .then(|| input.clone())
-        .filter(|i| i.to_string().len() <= MAX_LOGGED_INPUT_BYTES);
+        .filter(|_| fits);
     let record = PepRecord {
         tool_use_id: None,
         tool: tool.to_owned(),
@@ -194,15 +214,42 @@ fn evaluate(config: &PepConfig, tool: &str, input: &serde_json::Value) -> HookRe
         policies: decision.policies.clone(),
         verifiers: decision.verifiers.clone(),
         policy_digest: Some(engine.digest().to_owned()),
-        artifact_hash: (decision.decision == Verdict::ApprovalRequired || approved.is_some())
-            .then(|| hash.clone()),
+        artifact_hash: (decision.decision == Verdict::ApprovalRequired
+            || approved.is_some()
+            || long_tool.is_some())
+        .then(|| hash.clone()),
         tool_input: logged_input,
         approval_id: approved
             .filter(|_| decision.decision == Verdict::Allow)
             .map(|a| a.approval_id.clone()),
+        long_tool: long_tool.as_ref().map(|(t, _)| t.name.clone()),
+        job_ref: long_tool.as_ref().map(|(_, r)| r.clone()),
         elapsed_us: 0,
     };
     let what = format!("riesgo {risk} {}: {}", class.reason.as_str(), class.subject);
+    if let Some((t, job_ref)) = &long_tool {
+        let message = format!(
+            "AgentKernel: `{}` es una herramienta larga ({}): corre en background como {job_ref}, \
+             fuera de esta sesión y sin credenciales, con un plazo de {} s. La corrida termina acá; \
+             el resultado (código de salida y un resumen de la salida) llega en el próximo wake.",
+            class.subject, t.name, t.timeout_secs
+        );
+        let stdout = serde_json::json!({
+            "continue": false,
+            "stopReason": message,
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": message,
+            }
+        });
+        return HookResponse {
+            exit_code: 0,
+            stdout: format!("{stdout}\n"),
+            stderr: String::new(),
+            record,
+        };
+    }
     match decision.decision {
         Verdict::Allow => HookResponse {
             exit_code: 0,
@@ -297,6 +344,7 @@ mod tests {
             cwd: std::env::temp_dir().display().to_string(),
             log_file: "/dev/null".into(),
             approvals: Vec::new(),
+            long_tools: Vec::new(),
         }
     }
 
@@ -381,6 +429,65 @@ mod tests {
         assert_eq!(changed.record.decision, "approval_required");
         assert!(changed.record.approval_id.is_none());
         assert_ne!(changed.record.artifact_hash.as_deref(), Some(hash.as_str()));
+    }
+
+    fn long(name: &str, command: &[&str]) -> crate::long_tools::LongTool {
+        crate::long_tools::LongTool {
+            name: name.into(),
+            roles: vec!["dev".into()],
+            command: command.iter().map(|w| (*w).to_owned()).collect(),
+            timeout_secs: 900,
+            rtk_filter: Some("cargo-test".into()),
+        }
+    }
+
+    /// E3-S4: una invocación permitida que coincide con la tabla no corre en el turno: la corrida
+    /// termina (`continue: false`) con el `job_ref`, y el registro lleva lo necesario para que el
+    /// host la revalide (entrada, hash, nombre).
+    #[test]
+    fn an_allowed_long_tool_stops_the_run_with_a_job_ref() {
+        let mut cfg = config(&policies());
+        cfg.long_tools = vec![long("cargo-test", &["cargo", "test"])];
+        let r = decide_hook(&cfg, &bash("cargo test --workspace"));
+        assert_eq!(r.exit_code, 0);
+        let out: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
+        assert_eq!(out["continue"], false);
+        assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny");
+        let hash = r.record.artifact_hash.clone().unwrap();
+        let job_ref = format!("lt-{}", &hash[..16]);
+        assert!(out["stopReason"].as_str().unwrap().contains(&job_ref));
+        assert_eq!(r.record.decision, "allow");
+        assert_eq!(r.record.long_tool.as_deref(), Some("cargo-test"));
+        assert_eq!(r.record.job_ref.as_deref(), Some(job_ref.as_str()));
+        assert_eq!(
+            r.record.tool_input,
+            Some(serde_json::json!({ "command": "cargo test --workspace" }))
+        );
+        assert_eq!(
+            hash,
+            artifact_hash("Bash", r.record.tool_input.as_ref().unwrap())
+        );
+
+        // Lo que no coincide corre en el turno, como siempre.
+        let inline = decide_hook(&cfg, &bash("cargo test && echo listo"));
+        assert!(inline.stdout.is_empty() && inline.record.long_tool.is_none());
+        let mut other = cfg.clone();
+        other.role = "reviewer".into();
+        let r = decide_hook(&other, &bash("cargo test"));
+        assert!(r.stdout.is_empty() && r.record.long_tool.is_none());
+    }
+
+    /// La política manda: un R3 que coincide con la tabla sigue pidiendo aprobación (texto, L-078).
+    #[test]
+    fn a_long_tool_never_skips_the_policy() {
+        let mut cfg = config(&policies());
+        cfg.long_tools = vec![long("aws-iam", &["aws", "iam"])];
+        let r = decide_hook(
+            &cfg,
+            &bash("aws iam create-policy --policy-name x --policy-document file://p.json"),
+        );
+        assert_eq!(r.record.decision, "approval_required");
+        assert!(r.record.long_tool.is_none() && r.record.job_ref.is_none());
     }
 
     #[test]

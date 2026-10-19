@@ -47,6 +47,9 @@ pub struct Invocation<'a> {
     /// Verificador de la corrida `run_id` (E8-S1, ADR-0042): mismo sandbox que el agente pero
     /// con menos privilegios (en Docker, `agent` sin capacidades ni relay, contenedor propio).
     pub verifier: bool,
+    /// Herramienta larga que pidió la corrida `run_id` (E3-S4, ADR-0057): corre después de la
+    /// corrida con los privilegios de un verificador, en su contenedor (`ak-tool-<id>`).
+    pub tool_job: Option<ak_domain::ToolJobId>,
 }
 
 /// Lo que el sandbox sabe del final que el proceso no informa.

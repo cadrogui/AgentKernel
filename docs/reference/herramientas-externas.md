@@ -12,7 +12,7 @@ Versiones fijadas en `infra/versions.toml`. Las tres se usan como CLIs externos;
   - `cat` se reescribe a `rtk read`, que por defecto entrega el contenido completo.
   - El filtro de Terraform incluido corta a 80 líneas conservando el inicio: usar el propio (`infra/sandbox/rtk/terraform-plan.toml`). En 0.46.0 `tail_lines` se aplica después de `keep_lines_matching` y recorta lo conservado, así que el filtro propio usa solo `keep_lines_matching` (destroy/replace, una línea por recurso y el resumen final por patrón). Ver L-010.
   - Los filtros globales (`~/.config/rtk/filters.toml`) solo se aplican si están confiados (`--trust-filters` o `rtk trust`); si el archivo cambia, pierde la confianza. Ver L-011.
-  - Guarda salidas crudas para `rtk recall`: pueden contener secretos, así que viven en el sandbox de la corrida.
+  - Guarda salidas crudas para `rtk recall`: pueden contener secretos, así que viven en el sandbox de la corrida. La base va a `RTK_RECALL_DB` (en la imagen, `~/.cache/rtk/recall.db`: el directorio de datos por defecto es de root y RTK dejaba de guardar sin avisar, L-620). Solo guarda lo que falló (`tee_on_success = false`) y lo hace `rtk test`, no `rtk pipe -f cargo-test` (L-621). Las herramientas largas (E3-S4, ADR-0057) dejan su base en `/ak-tool/recall.db` y el wake siguiente la ve montada en la ruta por defecto.
   - Su cifra de "90%" es reducción de bytes de salida de bash (bytes/4), no de la factura. El ahorro real se mide con el harness (E13).
   - Antes de 1.0 y con mucho churn: fijar versión.
 

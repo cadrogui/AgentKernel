@@ -368,6 +368,13 @@ action = "ignore"
 reason = "saga R3 (E6-S3): la decisión mueve el issue en la base (approval_granted reencola); los canales la leen del log"
 
 [[rule]]
+name = "long-tools"
+kind = "tool.*"
+source = "internal"
+action = "ignore"
+reason = "herramientas largas (E3-S4, ADR-0057): el cierre reencola el issue en la base (tool_completed) y el resultado entra a L2 desde tool_jobs; kind reservado"
+
+[[rule]]
 name = "merges"
 kind = "merge.*"
 source = "internal"

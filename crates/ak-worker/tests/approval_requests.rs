@@ -24,6 +24,7 @@ fn record(command: &str) -> PepRecord {
         cwd: "/workspace".into(),
         log_file: "/dev/null".into(),
         approvals: Vec::new(),
+        long_tools: Vec::new(),
     };
     let event = serde_json::json!({
         "tool_name": "Bash",

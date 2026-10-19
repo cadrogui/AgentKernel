@@ -71,7 +71,8 @@ impl AgentState {
         Some(match issue {
             IssueState::Open => return None,
             IssueState::Queued => Self::Queued,
-            IssueState::Leased | IssueState::Verifying => Self::Working,
+            // Herramienta larga en curso (E3-S4): trabaja el sandbox, no el modelo (ADR-0033).
+            IssueState::Leased | IssueState::Verifying | IssueState::AwaitingTool => Self::Working,
             IssueState::WaitingApproval => Self::Waiting(WaitReason::Approval),
             IssueState::Blocked => Self::Waiting(WaitReason::Human),
             IssueState::Merging => Self::Waiting(WaitReason::Merge),
@@ -134,6 +135,7 @@ mod tests {
             ),
             (Blocked, None, Some(AgentState::Waiting(WaitReason::Human))),
             (Merging, None, Some(AgentState::Waiting(WaitReason::Merge))),
+            (AwaitingTool, None, Some(AgentState::Working)),
             (
                 Paused,
                 Some(PauseCause::Budget),

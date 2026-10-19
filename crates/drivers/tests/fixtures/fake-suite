@@ -1,0 +1,25 @@
+#!/bin/sh
+# Suite de tests FALSA (E3-S4): la herramienta larga de los tests de Docker. Tarda $1 segundos
+# (por defecto 5), imprime 400 líneas con formato de `cargo test` y una falla, y sale con 101.
+# Nunca ejecuta nada más.
+secs="${1:-5}"
+echo "running 401 tests"
+i=1
+while [ "$i" -le 400 ]; do
+    echo "test suite::caso_$i ... ok"
+    i=$((i + 1))
+done
+sleep "$secs"
+echo "test suite::caso_roto ... FAILED"
+echo ""
+echo "failures:"
+echo ""
+echo "---- suite::caso_roto stdout ----"
+echo "thread 'suite::caso_roto' panicked at src/lib.rs:7:5:"
+echo "assertion failed: esperado == obtenido"
+echo ""
+echo "failures:"
+echo "    suite::caso_roto"
+echo ""
+echo "test result: FAILED. 400 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out"
+exit 101

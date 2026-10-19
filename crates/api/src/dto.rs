@@ -27,6 +27,7 @@ pub enum IssueStateDto {
     Blocked,
     Paused,
     Merging,
+    AwaitingTool,
     Done,
     Failed,
 }
@@ -42,6 +43,7 @@ impl From<IssueState> for IssueStateDto {
             IssueState::Blocked => Self::Blocked,
             IssueState::Paused => Self::Paused,
             IssueState::Merging => Self::Merging,
+            IssueState::AwaitingTool => Self::AwaitingTool,
             IssueState::Done => Self::Done,
             IssueState::Failed => Self::Failed,
         }
@@ -59,6 +61,7 @@ impl From<IssueStateDto> for IssueState {
             IssueStateDto::Blocked => Self::Blocked,
             IssueStateDto::Paused => Self::Paused,
             IssueStateDto::Merging => Self::Merging,
+            IssueStateDto::AwaitingTool => Self::AwaitingTool,
             IssueStateDto::Done => Self::Done,
             IssueStateDto::Failed => Self::Failed,
         }
@@ -98,6 +101,7 @@ pub enum BlockReasonDto {
     NeedsHuman,
     CredentialDenied,
     MergeBlocked,
+    ToolLimit,
 }
 
 impl From<BlockReason> for BlockReasonDto {
@@ -112,6 +116,7 @@ impl From<BlockReason> for BlockReasonDto {
             BlockReason::NeedsHuman => Self::NeedsHuman,
             BlockReason::CredentialDenied => Self::CredentialDenied,
             BlockReason::MergeBlocked => Self::MergeBlocked,
+            BlockReason::ToolLimit => Self::ToolLimit,
         }
     }
 }
@@ -124,6 +129,7 @@ pub enum RequeueReasonDto {
     RecoverableFailure,
     Reset,
     Reopen,
+    ToolCompleted,
 }
 
 impl From<RequeueReason> for RequeueReasonDto {
@@ -133,6 +139,7 @@ impl From<RequeueReason> for RequeueReasonDto {
             RequeueReason::RecoverableFailure => Self::RecoverableFailure,
             RequeueReason::Reset => Self::Reset,
             RequeueReason::Reopen => Self::Reopen,
+            RequeueReason::ToolCompleted => Self::ToolCompleted,
         }
     }
 }
@@ -257,6 +264,7 @@ impl From<RunState> for RunStateDto {
 pub enum RunOutcomeDto {
     Completed,
     AwaitingApproval,
+    AwaitingTool,
     Failed,
     AbortedBudget,
     InfraFailure,
@@ -269,6 +277,7 @@ impl From<RunOutcome> for RunOutcomeDto {
         match outcome {
             RunOutcome::Completed => Self::Completed,
             RunOutcome::AwaitingApproval => Self::AwaitingApproval,
+            RunOutcome::AwaitingTool => Self::AwaitingTool,
             RunOutcome::Failed => Self::Failed,
             RunOutcome::AbortedBudget => Self::AbortedBudget,
             RunOutcome::InfraFailure => Self::InfraFailure,

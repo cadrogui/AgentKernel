@@ -43,6 +43,8 @@
   {"source": "internal", "kind": "issue.blocked", "payload": {"reason": "merge_blocked"}},
   {"source": "github", "kind": "pr_review.submitted", "subject": {"repo": "acme/api", "pr": 12}, "payload": {"author": "ana", "state": "approved", "body": "ok", "url": "u"}},
   {"source": "internal", "kind": "broker.denied", "payload": {"name": "vault-admin", "reason": "approval_required"}},
+  {"source": "internal", "kind": "tool.requested", "payload": {"tool_job_id": "00000000-0000-0000-0000-0000000000b1", "job_ref": "lt-0123456789abcdef", "issue_id": "00000000-0000-0000-0000-000000000001", "run_id": "00000000-0000-0000-0000-000000000002", "role": "dev", "name": "cargo-test", "command": "cargo test", "timeout_secs": 1800, "depth": 1}},
+  {"source": "internal", "kind": "tool.completed", "payload": {"tool_job_id": "00000000-0000-0000-0000-0000000000b1", "job_ref": "lt-0123456789abcdef", "issue_id": "00000000-0000-0000-0000-000000000001", "run_id": "00000000-0000-0000-0000-000000000002", "role": "dev", "name": "cargo-test", "status": "completed", "exit_code": 101}},
   {"source": "internal", "kind": "approval.requested", "payload": {"approval_id": "00000000-0000-0000-0000-0000000000a1", "issue_id": "00000000-0000-0000-0000-000000000001", "tool": "Bash", "risk_reason": "iam"}},
   {"source": "internal", "kind": "approval.granted", "payload": {"approval_id": "00000000-0000-0000-0000-0000000000a1", "issue_id": "00000000-0000-0000-0000-000000000001", "human": "ana"}},
   {"source": "internal", "kind": "approval.rejected", "payload": {"approval_id": "00000000-0000-0000-0000-0000000000a1", "issue_id": "00000000-0000-0000-0000-000000000001", "decision": "changes_requested"}},

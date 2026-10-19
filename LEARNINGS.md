@@ -319,7 +319,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: el recorte partía el secreto antes de buscarlo; los valores se reemplazaban en orden de clave, no de longitud; la redacción cubría solo los campos de error.
 - Regla: redactar siempre sobre el texto completo y recortar después; si el recorte empieza a mitad de línea, descartar esa línea. Reemplazar valores de más largo a más corto. Todo string que viene del proceso (ids, modelos, errores) pasa por el redactor. Los tests de timeout usan topes de segundos, no de cientos de ms.
 - Trigger: cualquier `take(n)`, `drain` o cola de texto de un proceso externo; cualquier timeout corto en un test con procesos.
-- Aplicaciones: 1
+- Aplicaciones: 2 (QA E3-S4, L-710)
 
 ### L-063 · Un test de concurrencia en la capa de arriba no prueba la barrera de abajo · 2026-10-06 · estado: ACTIVA
 - Síntoma: al mutar el índice único `jobs_one_active_per_issue` para que no proteja nada, el test de 8 schedulers en paralelo siguió en verde; solo falló el test del store con 20 inserts concurrentes.
@@ -1035,7 +1035,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: apliqué "mismo patrón con el puerto propio" a la URL del operador sin verificar que `db-up` cree ese usuario (solo crea `agentkernel_app` y `agentkernel_admin`); con la variable definida, `ak-server` intenta usarla.
 - Regla: en el entorno de validación exportar solo las URLs cuyos usuarios crea `db-up`; la del operador, solo si se creó el usuario LOGIN a propósito.
 - Trigger: armar `env.sh` para un Postgres paralelo.
-- Aplicaciones: 1
+- Aplicaciones: 2 (E3-S4: copié el script de entorno de un intento anterior con `AK_OPERATOR_DATABASE_URL` de un usuario que no existe y `just demo` falló igual)
 
 ### L-380 · `docker network inspect` solo lista los contenedores que corren · 2026-10-16 · estado: ACTIVA
 - Síntoma: en QA de E3-S6, un contenedor creado (o detenido) conectado a la red del sandbox no aparecía en `DockerLauncher::check_network_members` y el worker arrancaba; con `--restart` ese contenedor entra a la red después de la verificación.
@@ -1553,12 +1553,12 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un test del worker con eventos ruteados que espera `runs.len() == 1` en el primer `tick`.
 - Aplicaciones: 1 (E4-S7)
 
-### L-643 · Agregué un test con `cat >> archivo <<EOF` · 2026-10-19 · estado: ACTIVA
+### L-643 · Agregué un test con `cat >> archivo <<EOF` · 2026-10-19 · estado: PROMOVIDA
 - Síntoma: en E4-S7 sumé un test a `crates/drivers/tests/factory.rs` con un here-doc de shell. La guarda no lo rechazó, pero va contra la convención del worktree (L-016, L-182).
 - Causa raíz: apuro por agregar al final de un archivo largo sin abrirlo con Edit.
 - Regla: todo archivo del repo se edita con Edit/Write (o `python3 -` con reemplazos verificados), también para agregar al final.
 - Trigger: el impulso de usar `cat >>`, `tee -a` o `echo >>` sobre un archivo del worktree.
-- Aplicaciones: 2 (E4-S7, QA E4-S7: lo repetí al sumar un test a `factory.rs`)
+- Aplicaciones: 3 (E4-S7, QA E4-S7: lo repetí al sumar un test a `factory.rs`; E3-S4: sumé el test de docker a `sandbox_docker.rs` con `cat >>`). Ya es doctrina en CLAUDE.md ("Agente en un worktree aislado"): PROMOVIDA.
 
 ### L-670 · Habilitar un proveedor pago lo dejó usable fuera del failover · 2026-10-19 · estado: ACTIVA
 - Síntoma: QA de E4-S7. Al implementar `anthropic_api` (antes `NotImplemented`) la fábrica aceptaba el perfil API como primero del rol o como `fallback_profile`, y el plan de reintento de una corrida de failover cortada por un 529 sin fallback pedía otra vez el perfil API. Así una corrida no crítica, sin registro en `quota_failovers` ni tope, podía facturar por token.
@@ -1637,6 +1637,35 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un `Option<...>` de "pendiente" en un canal o cliente usado desde más de una rama de un `select!`.
 - Aplicaciones: 1 (QA E7-S6)
 
+### L-620 · `rtk recall` estaba apagado en silencio dentro de la imagen · 2026-10-19 · estado: ACTIVA
+- Síntoma (E3-S4): en `ak-sandbox`, `rtk recall --list` respondía `(no recall entries)` aunque `rtk test` recortara una salida fallida, y nunca imprimía la pista `[full output: rtk recall <hash>]`. Con `RTK_RECALL_DB=/tmp/r.db` aparecían las entradas.
+- Causa raíz: la base de `rtk recall` va por defecto al directorio de datos de RTK (`~/.local/share/rtk`), que el `Dockerfile` deja de root (0755) para que `agent` no toque la confianza de los filtros (L-011). RTK no puede crear la base y sigue sin avisar. Es la misma familia que L-450 (`RTK_DB_PATH`).
+- Regla: toda base o archivo que RTK escribe en ejecución va a `~/.cache/rtk` con su variable en el `ENV` de la imagen (`RTK_DB_PATH`, `RTK_TEE_DIR`, `RTK_RECALL_DB`), y una función nueva de RTK se prueba como `agent` en la imagen (no solo en el host) antes de apoyarse en ella.
+- Trigger: usar una función de RTK que guarda estado (`recall`, `tee`, `gain`, `learn`) dentro del sandbox; un bump de RTK.
+- Aplicaciones: 1 (E3-S4)
+
+### L-621 · RTK guarda para `rtk recall` solo lo que falló, y no desde `rtk pipe` de tests · 2026-10-19 · estado: ACTIVA
+- Síntoma (E3-S4): el primer diseño resumía con `rtk pipe -f cargo-test` y esperaba la pista de recall; el test de docker falló porque `tool_jobs.recall_hash` quedaba vacío. `rtk pipe -f cargo-test` no guarda la salida (solo lo hizo con miles de "issues"), y `rtk test` solo guarda si el comando sale con código distinto de 0 (`tee_on_success = false`).
+- Causa raíz: supuse el comportamiento de `recall` por el texto de `--help` sin probar qué comandos y qué códigos lo disparan.
+- Regla: antes de apoyarse en un efecto de RTK, probarlo en la imagen con el mismo comando, la misma salida y el mismo código de salida que va a ver en producción, y dejar el caso en un test de docker. Para que `rtk recall` tenga la salida de un comando ya corrido: `rtk test sh -c "head -c <max> <log>; exit <código>"`.
+- Trigger: un dato que se espera "que RTK deje" (pista, historial, ahorro) en un test o en L2.
+- Aplicaciones: 1 (E3-S4)
+
+### L-622 · `rtk test` de otra versión no pasa los posicionales de `sh -c` y responde en blanco · 2026-10-19 · estado: ACTIVA
+- Síntoma (E3-S4): en modo host (RTK 0.46 de la Mac, no el 1.0.1 de la imagen), `rtk test sh -c '... "$1" ...' ak-tool <args>` corrió sin argumentos (`exit: : numeric argument required`), y otra variante dejó un resumen de un renglón vacío que tapó la cola del log.
+- Causa raíz: el script del sandbox también corre en el host con el RTK que haya en el `PATH`; versiones distintas arman el comando distinto, y `[ -s archivo ]` acepta un archivo con solo un salto de línea.
+- Regla: a RTK se le pasa un solo argumento ya armado (valores numéricos o elegidos por el worker, nunca del agente) y su salida cuenta solo si tiene algún carácter visible (`grep -q '[^[:space:]]'`); si no, el respaldo (la cola del log).
+- Trigger: un script que llama a RTK y corre tanto en la imagen como en el host.
+- Aplicaciones: 1 (E3-S4)
+
+### L-623 · Lo que escribió `head` antes de un SIGKILL no llega al archivo · 2026-10-19 · estado: ACTIVA
+- Síntoma (E3-S4): el test de plazo vencido esperaba ver en el resumen lo que el comando imprimió antes de colgarse (`echo empieza; sleep 30`); el log quedó vacío.
+- Causa raíz: `head -c` escribe con búfer de stdio; al vencer el plazo el worker mata el grupo (o el contenedor) con SIGKILL y el búfer se pierde.
+- Regla: una herramienta cortada por plazo informa `timed_out` sin prometer salida parcial; si hiciera falta, el lector escribe sin búfer (`dd` por bloques) y el test lo pide explícitamente.
+- Trigger: un test que lee lo que dejó un proceso matado por tope.
+- Aplicaciones: 1 (E3-S4)
+
+
 ### L-630 · Un test que corta "a los N ms" depende de cuánto tardó lo de antes · 2026-10-19 · estado: ACTIVA
 - Síntoma: en E8-S2, el test del lease perdido en medio de la ventana del canary activaba la cancelación con un `sleep(1500 ms)` lanzado al empezar. Aislado pasaba; con la suite en paralelo, fijar la revisión tardó más y la cancelación llegó antes de verificar: el check salió `verification_lost` sin causa y el test falló.
 - Causa raíz: el disparador medía tiempo de pared desde el inicio del test, no un punto del flujo bajo prueba.
@@ -1679,3 +1708,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: un error de parseo de una salida externa se redacta antes de salir del componente, igual que la salida misma.
 - Trigger: `serde_json::from_*` sobre salida de un proceso del sandbox cuyo error se guarda o se emite.
 - Aplicaciones: 1 (QA E8-S2)
+
+### L-710 · El resumen de la herramienta larga se recortaba antes de redactarse · 2026-10-19 · estado: ACTIVA
+- Síntoma (QA de E3-S4): `sanitize_summary` cortaba cada línea a 500 caracteres y recién después se redactaba; un secreto que cruzaba el corte dejaba su prefijo en `tool_jobs.summary` y en L2. El log completo, recortado en origen, terminaba con una línea partida que tampoco se redactaba.
+- Causa raíz: reincidencia de L-062. La función de saneo se escribió como pura (sin redactor) y la redacción quedó afuera, al final.
+- Regla: todo texto de un proceso del sandbox se redacta sobre el texto entero antes de cualquier recorte (y otra vez después si el saneo junta caracteres); si el recorte deja una línea partida, se descarta. Un test con el secreto cruzando el corte.
+- Trigger: un `truncate`, `take`, `head -c` o tope de líneas sobre salida de un comando del agente que después va a la base, a L2, a un evento o al object store.
+- Aplicaciones: 1 (QA E3-S4)
+
+### L-711 · `cargo test --workspace` se detiene en el primer binario que falla · 2026-10-19 · estado: ACTIVA
+- Síntoma (QA de E3-S4): `just test` falló por un test de tiempo de `ak-drivers` bajo carga (`background_grandchild...`, pasa aislado) y no corrió los binarios siguientes: 291 tests en vez de la suite entera, y había que repetir todo.
+- Causa raíz: sin `--no-fail-fast`, cargo corta en el primer binario de test con fallas.
+- Regla: en QA con cuota justa, tras una falla de `just test`, repetir aislado lo que falló y correr el resto con `cargo test --workspace --all-targets --no-fail-fast` (más el doc-test y la prueba de mutación de la receta), en vez de repetir `just test` a ciegas.
+- Trigger: `just test` termina con `exit 101` y el conteo de tests es mucho menor que el habitual.
+- Aplicaciones: 1 (QA E3-S4)

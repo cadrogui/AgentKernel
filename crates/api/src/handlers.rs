@@ -370,6 +370,57 @@ pub async fn get_run_trace(
 }
 
 #[utoipa::path(
+    get, path = "/v1/tool-jobs/{id}/log", tag = "runs",
+    description = "Log completo de una herramienta larga (E3-S4, ADR-0057): stdout y stderr del \
+        comando, recortados en origen en el sandbox (`AK_TOOL_MAX_LOG_BYTES`) y redactados. El \
+        wake siguiente solo recibe el resumen; el id está en `tool.completed` y en L2. 404 si no \
+        existe o todavía no tiene log; 410 si lo borró la retención; 501 sin `AK_TRACES_DIR`.",
+    params(("id" = Uuid, Path, description = "Id de la herramienta (`tool_jobs.id`)")),
+    responses(
+        (status = 200, content_type = "text/plain", body = String),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 410, body = ErrorBody),
+        (status = 501, body = ErrorBody),
+    ),
+    security(("api_key" = ["read"]))
+)]
+pub async fn get_tool_job_log(
+    CanRead(who): CanRead,
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let id = uuid(&id, "id")?;
+    let mut conn = state.pool.acquire().await?;
+    let log_ref = ak_store::tool_jobs::log_ref_for(&mut conn, who.tenant, id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("la herramienta {id}")))?
+        .ok_or_else(|| ApiError::NotFound(format!("el log de la herramienta {id}")))?;
+    drop(conn);
+    // La referencia tiene que ser la de esta herramienta y este tenant (como las trazas, QA D7).
+    let expected = ak_store::tool_jobs::log_key(who.tenant, id);
+    if log_ref != expected.as_str() {
+        tracing::error!(tool_job = %id, "log_ref no corresponde a la herramienta");
+        return Err(ApiError::NotFound(format!("el log de la herramienta {id}")));
+    }
+    let store = state.traces.clone().ok_or(ApiError::NotImplemented(
+        "almacenamiento de trazas no configurado en el server (AK_TRACES_DIR)",
+    ))?;
+    let bytes = tokio::task::spawn_blocking(move || store.get(&expected))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| {
+            ApiError::Gone(format!(
+                "el log de la herramienta {id} venció y lo borró la retención"
+            ))
+        })?;
+    Ok(([(CONTENT_TYPE, "text/plain; charset=utf-8")], bytes))
+}
+
+#[utoipa::path(
     get, path = "/v1/ledger", tag = "ledger",
     params(LedgerFilterParams, PageParams),
     responses(

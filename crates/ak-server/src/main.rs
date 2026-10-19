@@ -296,6 +296,18 @@ fn spawn_liveness(
                 Ok(_) => {}
                 Err(err) => tracing::error!(error = %err, "vencimiento de aprobaciones fallido"),
             }
+            // Herramientas largas (E3-S4, ADR-0057): lo que ningún worker informó a tiempo se da
+            // por perdido y despierta a su issue, aunque no quede ningún worker vivo.
+            match scheduler.expire_tool_jobs().await {
+                Ok(expired) if !expired.is_empty() => {
+                    tracing::warn!(
+                        tools = expired.len(),
+                        "herramientas largas vencidas sin informe"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => tracing::error!(error = %err, "vencimiento de herramientas fallido"),
+            }
             tokio::select! {
                 _ = rx.wait_for(|stop| *stop) => return Ok(()),
                 () = tokio::time::sleep(config.interval) => {}

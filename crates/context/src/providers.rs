@@ -36,6 +36,8 @@ pub const PRIORITY_VERDICT: u8 = 205;
 pub const PRIORITY_REJECTED_FIELDS: u8 = 180;
 /// Pregunta al humano y su respuesta: después de la tarea, antes que el handoff.
 pub const PRIORITY_HUMAN_EXCHANGE: u8 = 205;
+/// Resultado de la herramienta larga (E3-S4): es lo que despertó al agente, igual que un veredicto.
+pub const PRIORITY_TOOL_RESULT: u8 = 205;
 pub const PRIORITY_HANDOFF: u8 = 150;
 /// Encabezado de los eventos: se reserva antes que ellos y se omite si no entra ninguno.
 pub const PRIORITY_EVENTS_HEADER: u8 = 101;
@@ -219,6 +221,18 @@ impl L2Provider for IssueTask {
                     "# Veredicto de los verificadores\n\n",
                     "veredicto",
                     verdict,
+                )
+                .truncatable(),
+            );
+        }
+        if let Some(result) = &wake.tool_result {
+            sections.push(
+                Section::fenced(
+                    "tool_result",
+                    PRIORITY_TOOL_RESULT,
+                    "# Resultado de la herramienta larga\n\n",
+                    "tool_result",
+                    result.trim(),
                 )
                 .truncatable(),
             );

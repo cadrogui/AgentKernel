@@ -12,6 +12,7 @@ mod canary;
 pub mod config;
 mod merge;
 pub mod spool;
+pub mod tools;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -51,8 +52,8 @@ use ak_store::pauses;
 use ak_store::quota;
 use ak_store::runs::{RecoveryCandidate, SandboxRef};
 use ak_store::{
-    PgPool, StoreError, approvals, bus, events, issue_events, issues, jobs, runs, traces,
-    verifications, workers,
+    PgPool, StoreError, approvals, bus, events, issue_events, issues, jobs, runs, tool_jobs,
+    traces, verifications, workers,
 };
 use ak_supervisor::{
     CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerLauncher, Removal, pep, read_guard, rtk,
@@ -65,7 +66,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 pub use ak_verifiers::Verdict;
-pub use config::{ConfigError, SandboxMode, WorkerConfig};
+pub use config::{ConfigError, SandboxMode, ToolSettings, WorkerConfig};
 pub use spool::RunPaths;
 
 /// Cómo se invoca el perfil, en el fondo de la pila de decoradores (ADR-0030). Seam para
@@ -279,6 +280,8 @@ pub struct RunReport {
     pub pep_decisions: usize,
     /// Aprobación R3 pedida por esta corrida (E6-S3): el issue quedó en `waiting_approval`.
     pub approval_id: Option<ApprovalId>,
+    /// Herramienta larga que delegó esta corrida (E3-S4): el issue quedó en `awaiting_tool`.
+    pub tool_job: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -292,6 +295,9 @@ pub struct TickReport {
     /// Pedidos de merge que se cerraron en esta vuelta (confirmados, bloqueados o devueltos a
     /// la cola; E8-S5).
     pub merges_settled: usize,
+    /// Herramientas largas de este worker que siguen corriendo o en cola al final de la vuelta
+    /// (E3-S4): con alguna, `--until-idle` no termina.
+    pub tools_live: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -352,6 +358,9 @@ pub struct Worker {
     /// Latido (E7-S5, ADR-0034 §2): host y arranque de este proceso.
     host: String,
     started_at: DateTime<Utc>,
+    /// Herramientas largas en curso (E3-S4, ADR-0057).
+    tools: tools::ToolRunner,
+    tool_ctx: tools::ToolContext,
     #[cfg(feature = "mutation-testing")]
     unmetered: bool,
 }
@@ -579,7 +588,19 @@ impl Worker {
             }),
             deploys: Some(Arc::new(canary::EventRecorder(scheduler.clone()))),
         };
+        let tool_ctx = tools::ToolContext {
+            pool: pool.clone(),
+            launcher: Arc::clone(&launcher),
+            store: Arc::clone(&traces),
+            sandbox: config.sandbox.clone(),
+            workspaces: config.workspaces_dir.clone(),
+            worker_id: config.worker_id.clone(),
+            settings: config.tools.clone(),
+            host_path: config.agent_env.get("PATH").map(str::to_owned),
+        };
         let mut worker = Self {
+            tools: tools::ToolRunner::default(),
+            tool_ctx,
             verifier_specs,
             suite_deps,
             objectives,
@@ -620,12 +641,34 @@ impl Worker {
             #[cfg(feature = "mutation-testing")]
             unmetered: false,
         };
+        // Las herramientas que seguía este worker murieron con él (E3-S4): se dan por perdidas
+        // antes del reconciliador, que entonces elimina sus contenedores.
+        let lost = worker
+            .scheduler
+            .lose_worker_tool_jobs(
+                worker.worker_id.as_str(),
+                "el worker se reinició mientras corría o esperaba",
+            )
+            .await?;
+        if !lost.is_empty() {
+            tracing::warn!(
+                tools = lost.len(),
+                "herramientas largas perdidas al reiniciar"
+            );
+        }
         worker.startup_recovery = worker.recover(true).await?;
         Ok(worker)
     }
 
     pub fn scheduler(&self) -> &Scheduler {
         &self.scheduler
+    }
+
+    /// Deja en memoria el comando sin redactar y el redactor de una herramienta larga ya
+    /// registrada (E3-S4): lo hace `run_job` al delegarla. Público para los tests en modo host,
+    /// donde no hay PEP que la pida.
+    pub fn remember_tool(&mut self, tool_job: Uuid, command: String, redactor: SandboxEnv) {
+        self.tools.remember(tool_job, command, redactor);
     }
 
     /// Lo que recuperó el arranque (huérfanos, asientos del spool, corridas cerradas).
@@ -734,7 +777,23 @@ impl Worker {
         if !lost.is_empty() {
             tracing::warn!(issues = lost.len(), "verificaciones sin worker cerradas");
         }
+        // Herramientas largas (E3-S4): lo que nadie informó a tiempo se da por perdido (y
+        // despierta a su issue); lo que espera lugar arranca.
+        match self.scheduler.expire_tool_jobs().await {
+            Ok(expired) if !expired.is_empty() => {
+                tracing::warn!(
+                    tools = expired.len(),
+                    "herramientas largas vencidas sin informe"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => tracing::error!(error = %err, "no se pudieron vencer herramientas largas"),
+        }
+        self.tools.start_queued(&self.tool_ctx).await;
         self.recompute_objectives_if_due().await;
+        // Antes de encolar: una herramienta que termina después de esta cuenta deja el issue
+        // para la vuelta siguiente, y `--until-idle` la espera (E3-S4).
+        report.tools_live = self.tools.live();
         report.scheduled = self.scheduler.schedule_actionable().await?.len();
         // E4-S7: los críticos que esperan el hold con el failover encendido se avisan.
         if let Err(err) = self.scheduler.audit_failover().await {
@@ -962,10 +1021,14 @@ impl Worker {
         let mut all = Vec::new();
         loop {
             let report = self.tick().await?;
-            let idle = report.runs.is_empty() && report.scheduled == 0;
+            let quiet = report.runs.is_empty() && report.scheduled == 0;
             all.extend(report.runs);
-            if idle {
+            if quiet && report.tools_live == 0 {
                 return Ok(all);
+            }
+            // Solo esperan herramientas largas (E3-S4): sin girar en vacío contra la base.
+            if quiet {
+                tokio::time::sleep(self.config.poll_interval).await;
             }
         }
     }
@@ -1103,27 +1166,49 @@ impl Worker {
                 .as_deref()
                 .and_then(|id| Uuid::parse_str(id).ok())
                 .map(RunId::from_uuid);
-            let live = match run_id {
-                // Sin `ak.run_id` es una sonda (`--rm`): se borra sola.
-                None => true,
-                Some(run_id) => {
-                    let liveness = match self.pool.acquire().await {
-                        Ok(mut conn) => runs::liveness(&mut conn, run_id).await,
+            // Herramienta larga (E3-S4): vive mientras su `tool_jobs` siga vivo, aunque la
+            // corrida que la pidió haya terminado. Al arrancar ya se dieron por perdidas.
+            let tool_job = container
+                .tool_job
+                .as_deref()
+                .map(|id| Uuid::parse_str(id).ok());
+            let live = match (tool_job, run_id) {
+                (Some(None), _) => false,
+                (Some(Some(id)), _) => {
+                    let live = match self.pool.acquire().await {
+                        Ok(mut conn) => tool_jobs::is_live(&mut conn, id).await,
                         Err(err) => Err(err.into()),
                     };
-                    match liveness {
-                        Ok(Some(l)) => {
-                            let own = startup
-                                && l.job_worker_id.as_deref() == Some(self.worker_id.as_str());
-                            !l.ended && l.job_leased && !l.lease_expired && !own
-                        }
-                        Ok(None) => false,
+                    match live {
+                        Ok(live) => live,
                         Err(err) => {
-                            tracing::error!(error = %err, "reconciliador: no se pudo leer la corrida");
+                            tracing::error!(error = %err, "reconciliador: no se pudo leer la herramienta");
                             true
                         }
                     }
                 }
+                (None, run_id) => match run_id {
+                    // Sin `ak.run_id` es una sonda (`--rm`): se borra sola.
+                    None => true,
+                    Some(run_id) => {
+                        let liveness = match self.pool.acquire().await {
+                            Ok(mut conn) => runs::liveness(&mut conn, run_id).await,
+                            Err(err) => Err(err.into()),
+                        };
+                        match liveness {
+                            Ok(Some(l)) => {
+                                let own = startup
+                                    && l.job_worker_id.as_deref() == Some(self.worker_id.as_str());
+                                !l.ended && l.job_leased && !l.lease_expired && !own
+                            }
+                            Ok(None) => false,
+                            Err(err) => {
+                                tracing::error!(error = %err, "reconciliador: no se pudo leer la corrida");
+                                true
+                            }
+                        }
+                    }
+                },
             };
             if live {
                 continue;
@@ -1276,9 +1361,21 @@ impl Worker {
         // Resume vs handoff (E4-S4, ADR-0051): antes de compilar, porque el handoff entra en L2
         // solo si la sesión es nueva.
         let session = self.plan_session(&lease, &profile_name).await?;
+        // Wake tras una herramienta larga (E3-S4): la de la corrida inmediata anterior, solo si
+        // este job nació de su cierre (L-370). Su resultado va a L2 y su `rtk recall`, al sandbox.
+        let previous_tool = self.previous_tool(&lease).await?;
         let prompt = self
-            .compile_context(&lease, &issue, &updates, session.previous_handoff.clone())
+            .compile_context(
+                &lease,
+                &issue,
+                &updates,
+                session.previous_handoff.clone(),
+                previous_tool.as_ref(),
+            )
             .await?;
+        let recall_db = previous_tool
+            .as_ref()
+            .and_then(|t| tools::recall_db_for(&self.config.workspaces_dir, t.run_id));
         if let Ok(prompt) = &prompt {
             let mut conn = self.pool.acquire().await?;
             runs::set_l0_hash(&mut conn, lease.run_id, prompt.l0_hash.as_str()).await?;
@@ -1364,6 +1461,7 @@ impl Worker {
                     Grants {
                         credentials,
                         approved: &approved,
+                        recall_db,
                     },
                 )
                 .map(|mut request| {
@@ -1543,6 +1641,30 @@ impl Worker {
             ));
         }
 
+        // Herramienta larga (E3-S4, ADR-0057): un pedido R3 gana (la corrida espera al humano).
+        // El handoff dice qué corre en background para que el wake siguiente no la repita.
+        let tool_request = pep_outcome.tool.filter(|_| {
+            approval_request.is_none()
+                && !lease_lost
+                && !context_failed
+                && result.retry.is_none()
+                && matches!(result.outcome, RunOutcome::Completed | RunOutcome::MaxTurns)
+        });
+        if let Some((request, _)) = &tool_request {
+            result.handoff = Some(ak_drivers::Handoff::interrupted(
+                result.handoff.take(),
+                lease.run_id,
+                format!(
+                    "herramienta larga {} ({}) en background: {}",
+                    request.job_ref, request.name, request.command
+                ),
+                "leer su resultado (código de salida y resumen) en el wake que la sigue; no \
+                 repetir el comando salvo que haga falta otra corrida"
+                    .to_owned(),
+                0,
+            ));
+        }
+
         // Sesión de la CLI y contexto acumulado: insumo de la decisión del wake siguiente.
         let session_ref = result.session_id.as_deref().filter(|s| {
             let ok = valid_session_ref(s);
@@ -1644,6 +1766,7 @@ impl Worker {
         // declarado `blocked` por eso mismo (E6-S3).
         if needs_human.is_none()
             && approval_request.is_none()
+            && tool_request.is_none()
             && let Some(line) = &declared
         {
             match line.status {
@@ -1666,6 +1789,7 @@ impl Worker {
             && declared.is_none()
             && needs_human.is_none()
             && approval_request.is_none()
+            && tool_request.is_none()
             && result.outcome == RunOutcome::Completed
         {
             self.scheduler
@@ -1735,6 +1859,7 @@ impl Worker {
                 .await,
             pep_decisions: pep_outcome.recorded,
             approval_id: None,
+            tool_job: None,
         };
         if lease_lost {
             tracing::warn!(run_id = %lease.run_id, "lease perdido: corrida abortada, el job queda para el reaper");
@@ -1778,6 +1903,36 @@ impl Worker {
                     report.job_outcome = Some(JobOutcome::AwaitingApproval);
                     report.issue_state = Some(finished.issue);
                     report.approval_id = Some(approval_id);
+                    return Ok(report);
+                }
+                Err(SchedulerError::LeaseLost { .. }) => {
+                    tracing::warn!(run_id = %lease.run_id, "lease perdido al cerrar el job");
+                    report.lease_lost = true;
+                    return Ok(report);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        // La corrida delegó una herramienta larga (E3-S4): termina acá, el issue espera en
+        // `awaiting_tool` y nadie despierta hasta el resultado. La herramienta arranca ya si hay
+        // lugar en este worker.
+        if let Some((request, command)) = &tool_request
+            && job_outcome == JobOutcome::Completed
+        {
+            match self.scheduler.finish_awaiting_tool(&lease, request).await {
+                Ok(ak_scheduler::tools::ToolFinish::Requested { finished, tool_job }) => {
+                    tracing::info!(run_id = %lease.run_id, issue_id = %lease.issue_id, %tool_job, job_ref = %request.job_ref, "herramienta larga delegada; issue en awaiting_tool");
+                    self.tools
+                        .remember(tool_job, command.clone(), redactor.clone());
+                    report.job_outcome = Some(JobOutcome::AwaitingTool);
+                    report.issue_state = Some(finished.issue);
+                    report.tool_job = Some(tool_job);
+                    self.tools.start_queued(&self.tool_ctx).await;
+                    return Ok(report);
+                }
+                Ok(ak_scheduler::tools::ToolFinish::ChainLimit { finished }) => {
+                    report.job_outcome = Some(JobOutcome::ToolLimit);
+                    report.issue_state = Some(finished.issue);
                     return Ok(report);
                 }
                 Err(SchedulerError::LeaseLost { .. }) => {
@@ -2183,6 +2338,9 @@ impl Worker {
             Some(issues::RequeueReason::RecoverableFailure) => WakeCause::RecoverableFailure,
             Some(issues::RequeueReason::Reset) => WakeCause::Reset,
             Some(issues::RequeueReason::Reopen) => WakeCause::Reopen,
+            // El resultado de la herramienta larga es trabajo nuevo de la misma tarea, como un
+            // evento (E3-S4).
+            Some(issues::RequeueReason::ToolCompleted) => WakeCause::Event,
         };
         let inputs = SessionInputs {
             now: self.scheduler.current_time().await?,
@@ -2378,6 +2536,7 @@ impl Worker {
         issue: &issues::IssueRecord,
         updates: &[IssueEventRecord],
         handoff: Option<String>,
+        previous_tool: Option<&tool_jobs::ToolJobRecord>,
     ) -> Result<Result<CompiledPrompt, ContextError>, WorkerError> {
         let (role, pinned) = self
             .contexts
@@ -2485,7 +2644,9 @@ impl Worker {
         } else {
             None
         };
+        let tool_result = previous_tool.map(tool_result_text);
         let wake = WakeContext {
+            tool_result,
             last_verdict,
             title: issue.title.clone(),
             body,
@@ -2527,6 +2688,32 @@ impl Worker {
             }
         }
         Ok(compiled)
+    }
+
+    /// La herramienta larga que despertó este job (E3-S4): la de la corrida inmediata anterior
+    /// del issue, ya cerrada, y solo si el job nació de su cierre (`tool_completed`, L-370).
+    async fn previous_tool(
+        &self,
+        lease: &Lease,
+    ) -> Result<Option<tool_jobs::ToolJobRecord>, WorkerError> {
+        let mut conn = self.pool.acquire().await?;
+        let job = jobs::get(&mut conn, lease.job_id)
+            .await?
+            .ok_or(StoreError::NotFound {
+                entity: "job",
+                id: lease.job_id.as_uuid(),
+            })?;
+        if job.requeue_reason != Some(issues::RequeueReason::ToolCompleted) {
+            return Ok(None);
+        }
+        let Some(previous) =
+            runs::previous_for_issue(&mut conn, lease.issue_id, lease.run_id).await?
+        else {
+            return Ok(None);
+        };
+        Ok(tool_jobs::for_run(&mut conn, previous.id)
+            .await?
+            .filter(|t| t.state.is_terminal()))
     }
 
     /// Pide al broker cada credencial que declara el rol (E3-S2, ADR-0048). `Ok(Err(motivo))`
@@ -2646,6 +2833,7 @@ impl Worker {
         let Grants {
             credentials,
             approved,
+            recall_db,
         } = grants;
         let io = |path: &Path, e: std::io::Error| WorkerError::Workspace {
             path: path.display().to_string(),
@@ -2731,6 +2919,16 @@ impl Worker {
                         read_only: false,
                     },
                 ];
+                let mut mounts = mounts;
+                // `rtk recall` de la herramienta larga que despertó esta corrida (E3-S4): ya
+                // revisado como archivo regular con un solo nombre (`tools::recall_db_for`).
+                if let Some(db) = recall_db {
+                    mounts.push(Mount {
+                        host: db,
+                        target: tools::IMAGE_RECALL_DB.into(),
+                        read_only: false,
+                    });
+                }
                 (
                     CONTAINER_WORKDIR.into(),
                     CONTAINER_INPUT.into(),
@@ -2801,6 +2999,7 @@ impl Worker {
             log_file: format!("{}/{}", pep::CONTAINER_LOG_DIR, pep::LOG_FILE),
             // Las escribe el worker desde `approvals`; `/ak` es de solo lectura para el agente.
             approvals: approved.to_vec(),
+            long_tools: self.config.tools.long_tools.for_role(role.name.as_str()),
         };
         let path = paths.input.join(pep::CONFIG_FILE);
         let text = serde_json::to_string_pretty(&config).map_err(|e| WorkerError::Workspace {
@@ -2904,6 +3103,46 @@ impl Worker {
                         "tool": record.tool,
                         "command": record.subject,
                         "risk_reason": record.risk_reason,
+                        "artifact_hash": record.artifact_hash,
+                        "status": status,
+                    }),
+                );
+            }
+            if record.long_tool.is_some() {
+                let status = if outcome.tool.is_some() {
+                    "duplicate".to_owned()
+                } else {
+                    match &engine {
+                        Ok(engine) => match long_tool_request_from(
+                            engine,
+                            &self.config.tools,
+                            &record,
+                            &lease.role,
+                            &self.config.policy_env,
+                            &lease.tenant_id.to_string(),
+                            &self.spool_ref,
+                        ) {
+                            Ok((mut request, command)) => {
+                                request.command = redactor.redact(&request.command);
+                                outcome.tool = Some((request, command));
+                                "requested".to_owned()
+                            }
+                            Err(why) => {
+                                tracing::warn!(run_id = %lease.run_id, why, "pedido de herramienta larga del PEP descartado");
+                                format!("discarded:{why}")
+                            }
+                        },
+                        Err(e) => {
+                            tracing::error!(run_id = %lease.run_id, error = %e, "políticas del PEP: no se puede revalidar la herramienta larga");
+                            "discarded:policies".to_owned()
+                        }
+                    }
+                };
+                payload.insert(
+                    "long_tool_request".into(),
+                    serde_json::json!({
+                        "name": record.long_tool,
+                        "job_ref": record.job_ref,
                         "artifact_hash": record.artifact_hash,
                         "status": status,
                     }),
@@ -3401,12 +3640,73 @@ impl BreakpointPolicy for ProfileBreakpoints {
     }
 }
 
+/// Resultado de una herramienta larga para L2 (E3-S4, ADR-0057): estado, código de salida y el
+/// resumen de RTK, nunca el log completo (va por `log_ref` y `rtk recall`).
+pub fn tool_result_text(t: &tool_jobs::ToolJobRecord) -> String {
+    let mut text = format!(
+        "Herramienta larga {} ({}): {}\n",
+        t.job_ref, t.name, t.command
+    );
+    let duration = match (t.started_at, t.ended_at) {
+        (Some(start), Some(end)) => format!(", duró {} s", (end - start).num_seconds().max(0)),
+        _ => String::new(),
+    };
+    let status = match t.state {
+        tool_jobs::ToolJobState::Completed => match t.exit_code {
+            Some(code) => format!("terminó con código de salida {code}{duration}"),
+            None => format!("terminó sin código de salida{duration}"),
+        },
+        tool_jobs::ToolJobState::TimedOut => format!(
+            "se cortó al vencer su plazo de {} s, sin código de salida",
+            t.timeout_secs
+        ),
+        tool_jobs::ToolJobState::Lost => {
+            "se perdió (el worker no informó a tiempo); no se sabe si terminó".to_owned()
+        }
+        tool_jobs::ToolJobState::Failed => "no se pudo lanzar".to_owned(),
+        tool_jobs::ToolJobState::Queued | tool_jobs::ToolJobState::Running => {
+            "sigue corriendo".to_owned()
+        }
+    };
+    text.push_str(&format!("Estado: {} ({status}).\n", t.state.as_db()));
+    if let Some(detail) = t.detail.as_deref().filter(|d| !d.is_empty()) {
+        text.push_str(&format!("Detalle: {detail}\n"));
+    }
+    match t.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(summary) => {
+            text.push_str(&format!(
+                "Resumen de la salida ({} líneas, filtrado por RTK en el sandbox):\n{}\n",
+                t.summary_lines.unwrap_or(0),
+                summary.trim_end()
+            ));
+        }
+        None => text.push_str("Sin salida resumida.\n"),
+    }
+    if t.log_ref.is_some() {
+        let truncated = if t.log_truncated == Some(true) {
+            " (recortado en origen)"
+        } else {
+            ""
+        };
+        text.push_str(&format!(
+            "El log completo{truncated} no está en este contexto: GET /v1/tool-jobs/{}/log",
+            t.id
+        ));
+        if let Some(hash) = &t.recall_hash {
+            text.push_str(&format!(" o, dentro del sandbox, `rtk recall {hash}`"));
+        }
+        text.push_str(".\n");
+    }
+    text
+}
+
 fn requeue_text(reason: issues::RequeueReason) -> String {
     match reason {
         issues::RequeueReason::ApprovalGranted => "aprobación concedida",
         issues::RequeueReason::RecoverableFailure => "falla recuperable del intento anterior",
         issues::RequeueReason::Reset => "reinicio del issue",
         issues::RequeueReason::Reopen => "reapertura por un humano",
+        issues::RequeueReason::ToolCompleted => "terminó la herramienta larga que pediste",
     }
     .to_owned()
 }
@@ -3478,6 +3778,9 @@ fn load_prices(path: &Path, version: &str) -> Result<PriceTable, WorkerError> {
 struct Grants<'a> {
     credentials: SandboxEnv,
     approved: &'a [ak_policy::pep::ApprovedArtifact],
+    /// Base de `rtk recall` de la herramienta larga que despertó esta corrida (E3-S4): se monta
+    /// en la ruta por defecto de la imagen (solo en docker).
+    recall_db: Option<std::path::PathBuf>,
 }
 
 /// Lo que dejó el PEP de una corrida: decisiones registradas y, si hubo, el pedido de
@@ -3486,6 +3789,9 @@ struct Grants<'a> {
 struct PepOutcome {
     recorded: usize,
     request: Option<ak_scheduler::ApprovalRequest>,
+    /// Herramienta larga revalidada (E3-S4) y su comando sin redactar, que solo vive en memoria
+    /// hasta que corre (la base guarda el redactado).
+    tool: Option<(ak_scheduler::tools::ToolRequest, String)>,
 }
 
 /// Revalida en el host un `approval_required` del log del PEP (que escribe el agente): la
@@ -3541,6 +3847,71 @@ pub fn approval_request_from(
         }),
         timeout,
     })
+}
+
+/// Revalida en el host el pedido de herramienta larga del log del PEP (E3-S4, L-422): la entrada
+/// tiene que estar y su hash ser el del registro, el mismo PDP tiene que permitirla, la misma
+/// tabla tiene que marcarla como larga con el mismo nombre y el `job_ref` tiene que ser el del
+/// hash. Devuelve el pedido y el comando tal cual (para correrlo).
+pub fn long_tool_request_from(
+    engine: &ak_policy::PolicyEngine,
+    settings: &ToolSettings,
+    record: &ak_policy::pep::PepRecord,
+    role: &str,
+    env: &str,
+    tenant: &str,
+    spool_ref: &str,
+) -> Result<(ak_scheduler::tools::ToolRequest, String), &'static str> {
+    let input = record.tool_input.as_ref().ok_or("sin_entrada")?;
+    if !input.is_object() {
+        return Err("entrada_invalida");
+    }
+    let tool = ak_policy::canonical_tool(&record.tool);
+    let hash = ak_policy::pep::artifact_hash(&tool, input);
+    if record.artifact_hash.as_deref() != Some(hash.as_str()) {
+        return Err("hash_distinto");
+    }
+    let who = ak_policy::ToolCaller {
+        role,
+        env,
+        tenant,
+        approval_id: None,
+    };
+    let (_, decision) = engine
+        .evaluate_tool(&tool, input, Some(CONTAINER_WORKDIR), who)
+        .map_err(|_| "error_de_politica")?;
+    if decision.decision != ak_policy::Verdict::Allow {
+        return Err("no_permitida");
+    }
+    let table = settings.long_tools.for_role(role);
+    let entry = ak_policy::long_tools::matching(&table, role, &tool, input).ok_or("no_es_larga")?;
+    if record.long_tool.as_deref() != Some(entry.name.as_str()) {
+        return Err("otra_entrada");
+    }
+    let job_ref = ak_policy::long_tools::job_ref(&hash).ok_or("hash_invalido")?;
+    if record.job_ref.as_deref() != Some(job_ref.as_str()) {
+        return Err("job_ref_distinto");
+    }
+    let command = input
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("sin_comando")?
+        .trim()
+        .to_owned();
+    let timeout = Duration::from_secs(u64::from(entry.timeout_secs)).min(settings.max_timeout);
+    Ok((
+        ak_scheduler::tools::ToolRequest {
+            job_ref,
+            name: entry.name.clone(),
+            command: command.clone(),
+            artifact_hash: hash,
+            rtk_filter: entry.rtk_filter.clone(),
+            spool_ref: spool_ref.to_owned(),
+            timeout,
+            grace: settings.grace,
+        },
+        command,
+    ))
 }
 
 /// El texto del pedido: el comando exacto de un `Bash` (normalizado solo en sus bordes) o, para

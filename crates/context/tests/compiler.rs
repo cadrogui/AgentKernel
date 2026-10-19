@@ -49,6 +49,7 @@ fn wake(title: &str, events: usize) -> WakeContext {
         last_verdict: None,
         rejected_project_fields: Vec::new(),
         human_exchange: None,
+        tool_result: None,
     }
 }
 

@@ -80,6 +80,7 @@ fn neither_an_approval_nor_the_pep_open_it() {
         cwd: "/workspace".into(),
         log_file: "/dev/null".into(),
         approvals: Vec::new(),
+        long_tools: Vec::new(),
     };
     let event = serde_json::json!({ "tool_name": "Read", "tool_input": input }).to_string();
     let r = decide_hook(&config, event.as_bytes());

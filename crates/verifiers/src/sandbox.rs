@@ -142,6 +142,7 @@ impl SandboxExec {
             mounts: &self.mounts,
             run_id: Some(self.run_id),
             verifier: true,
+            tool_job: None,
         };
         let spawned = self.launcher.command(&invocation).and_then(|mut cmd| {
             cmd.stdin(Stdio::null())

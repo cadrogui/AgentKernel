@@ -1,0 +1,378 @@
+#![forbid(unsafe_code)]
+//! E3-S4: herramientas largas en background (ADR-0057). El scheduler y las funciones de la base
+//! corren como la aplicación; nadie despierta mientras la herramienta corre (invariante 2).
+
+mod common;
+
+use std::time::Duration;
+
+use ak_domain::{IssueEvent, IssueId, IssueState};
+use ak_scheduler::tools::{ToolFinish, ToolRequest};
+use ak_scheduler::{BreakerConfig, JobOutcome, Lease, Scheduler, SchedulerError, WorkerId};
+use ak_store::tool_jobs::{self, ToolJobState, ToolOutcome};
+use ak_store::{PgPool, StoreError, issues, runs};
+use common::{app_pool, config, issue_from_event, tenant};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+const HASH: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+const WORKER: &str = "w";
+
+fn scheduler(app: &PgPool) -> Scheduler {
+    let mut config = config(Duration::from_secs(60), Duration::from_secs(10), 3);
+    config.default_breaker = BreakerConfig::disabled();
+    common::scheduler(app.clone(), config)
+}
+
+fn request(timeout: Duration, grace: Duration) -> ToolRequest {
+    ToolRequest {
+        job_ref: format!("lt-{}", &HASH[..16]),
+        name: "cargo-test".into(),
+        command: "cargo test --workspace".into(),
+        artifact_hash: HASH.into(),
+        rtk_filter: Some("cargo-test".into()),
+        spool_ref: "host:/ws".into(),
+        timeout,
+        grace,
+    }
+}
+
+async fn lease(s: &Scheduler) -> Lease {
+    s.schedule_actionable().await.unwrap();
+    let lease = s
+        .checkout(&WorkerId::new(WORKER))
+        .await
+        .unwrap()
+        .expect("hay un job listo");
+    s.start_run(&lease).await.unwrap();
+    lease
+}
+
+/// Corrida que delega una herramienta: handoff del worker y cierre con la herramienta.
+async fn delegate(
+    s: &Scheduler,
+    app: &PgPool,
+    timeout: Duration,
+    grace: Duration,
+) -> (Lease, Uuid) {
+    let lease = lease(s).await;
+    let mut conn = app.acquire().await.unwrap();
+    runs::set_handoff(
+        &mut conn,
+        lease.run_id,
+        &json!({ "next_step": "esperar los tests" }),
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    match s
+        .finish_awaiting_tool(&lease, &request(timeout, grace))
+        .await
+        .unwrap()
+    {
+        ToolFinish::Requested { finished, tool_job } => {
+            assert_eq!(finished.issue, IssueState::AwaitingTool);
+            (lease, tool_job)
+        }
+        ToolFinish::ChainLimit { .. } => panic!("tope inesperado"),
+    }
+}
+
+fn completed(exit: i32) -> ToolOutcome {
+    ToolOutcome {
+        state: ToolJobState::Completed,
+        exit_code: Some(exit),
+        summary: Some("test result: FAILED. 9 passed; 1 failed".into()),
+        summary_lines: Some(1),
+        log_ref: None,
+        log_bytes: Some(1234),
+        log_truncated: Some(false),
+        recall_hash: Some("0f49b8bbb463".into()),
+        detail: None,
+    }
+}
+
+async fn issue_state(app: &PgPool, id: IssueId) -> (IssueState, Option<String>, Option<String>) {
+    let mut conn = app.acquire().await.unwrap();
+    let state = issues::get(&mut conn, id).await.unwrap().unwrap().state;
+    let (requeue, block): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT requeue_reason::text, block_reason::text FROM issues WHERE id = $1")
+            .bind(id.as_uuid())
+            .fetch_one(app)
+            .await
+            .unwrap();
+    (state, requeue, block)
+}
+
+async fn events_of(pool: &PgPool, kind: &str) -> Vec<Value> {
+    sqlx::query_scalar("SELECT payload FROM events WHERE kind = $1 ORDER BY seq")
+        .bind(kind)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+async fn tool(app: &PgPool, id: Uuid) -> tool_jobs::ToolJobRecord {
+    let mut conn = app.acquire().await.unwrap();
+    tool_jobs::get(&mut conn, id).await.unwrap().unwrap()
+}
+
+fn sqlstate(err: &StoreError) -> Option<String> {
+    match err {
+        StoreError::Db(db) => db
+            .as_database_error()
+            .and_then(|d| d.code())
+            .map(|c| c.into_owned()),
+        _ => None,
+    }
+}
+
+/// Criterio 1 (lado de la base): la corrida termina `awaiting_tool` con handoff, el issue espera,
+/// la herramienta queda registrada con su disparador y, mientras corre, nadie despierta.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn delegating_closes_the_run_and_nobody_wakes_while_the_tool_runs(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let s = scheduler(&app);
+    let issue = issue_from_event(&app, tenant()).await;
+    let (lease, id) = delegate(&s, &app, Duration::from_secs(600), Duration::from_secs(60)).await;
+
+    let (state, outcome): (String, String) =
+        sqlx::query_as("SELECT state::text, outcome::text FROM runs WHERE id = $1")
+            .bind(lease.run_id.as_uuid())
+            .fetch_one(&app)
+            .await
+            .unwrap();
+    assert_eq!(
+        (state.as_str(), outcome.as_str()),
+        ("finished", "awaiting_tool")
+    );
+    assert_eq!(issue_state(&app, issue).await.0, IssueState::AwaitingTool);
+    let t = tool(&app, id).await;
+    assert_eq!(t.state, ToolJobState::Queued);
+    assert_eq!(t.run_id, lease.run_id);
+    assert_eq!(t.job_ref, "lt-cccccccccccccccc");
+    let requested = events_of(&pool, "tool.requested").await;
+    assert_eq!(requested.len(), 1);
+    assert_eq!(requested[0]["run_id"], lease.run_id.as_uuid().to_string());
+    assert_eq!(requested[0]["artifact_hash"], HASH);
+    assert_eq!(requested[0]["depth"], 1);
+
+    assert!(s.start_tool_job(id, WORKER).await.unwrap());
+    assert!(
+        !s.start_tool_job(id, WORKER).await.unwrap(),
+        "arranca una sola vez"
+    );
+    let running = tool(&app, id).await;
+    assert_eq!(running.state, ToolJobState::Running);
+    assert_eq!(
+        running.container.as_deref(),
+        Some(format!("ak-tool-{id}").as_str())
+    );
+    // Invariante 2: sin resultado no hay trabajo.
+    assert!(s.schedule_actionable().await.unwrap().is_empty());
+    assert!(s.checkout(&WorkerId::new(WORKER)).await.unwrap().is_none());
+}
+
+/// El resultado despierta al agente una sola vez: issue a `queued` con `tool_completed`, un
+/// `tool.completed` y un job. Repetir el cierre no hace nada.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn the_result_wakes_the_issue_exactly_once(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let s = scheduler(&app);
+    let issue = issue_from_event(&app, tenant()).await;
+    let (_, id) = delegate(&s, &app, Duration::from_secs(600), Duration::from_secs(60)).await;
+    assert!(s.start_tool_job(id, WORKER).await.unwrap());
+
+    // Otro worker no cierra lo ajeno.
+    let err = s
+        .complete_tool_job(id, "otro", &completed(0))
+        .await
+        .unwrap_err();
+    let SchedulerError::Store(err) = err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"));
+
+    assert!(
+        s.complete_tool_job(id, WORKER, &completed(101))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.complete_tool_job(id, WORKER, &completed(0))
+            .await
+            .unwrap()
+    );
+    let t = tool(&app, id).await;
+    assert_eq!((t.state, t.exit_code), (ToolJobState::Completed, Some(101)));
+    assert!(t.ended_at.is_some());
+    assert_eq!(
+        issue_state(&app, issue).await,
+        (IssueState::Queued, Some("tool_completed".into()), None)
+    );
+    let done = events_of(&pool, "tool.completed").await;
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0]["status"], "completed");
+    assert_eq!(done[0]["exit_code"], 101);
+    assert_eq!(done[0]["tool_job_id"], id.to_string());
+    assert_eq!(s.schedule_actionable().await.unwrap().len(), 1);
+    assert!(s.schedule_actionable().await.unwrap().is_empty());
+}
+
+/// La aplicación no saca un issue de `awaiting_tool` ni toca `tool_jobs` por su cuenta.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn only_the_tool_functions_leave_awaiting_tool(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let s = scheduler(&app);
+    let issue = issue_from_event(&app, tenant()).await;
+    let (_, id) = delegate(&s, &app, Duration::from_secs(600), Duration::from_secs(60)).await;
+    let mut conn = app.acquire().await.unwrap();
+    assert!(matches!(
+        issues::apply(&mut conn, issue, IssueEvent::ToolReturned).await,
+        Err(StoreError::Invalid(_))
+    ));
+    let err = sqlx::query("UPDATE issues SET state = 'queued' WHERE id = $1")
+        .bind(issue.as_uuid())
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.as_database_error().and_then(|d| d.code()).as_deref(),
+        Some("42501")
+    );
+    for sql in [
+        "UPDATE tool_jobs SET state = 'completed' WHERE id = $1",
+        "DELETE FROM tool_jobs WHERE id = $1",
+    ] {
+        let err = sqlx::query(sql)
+            .bind(id)
+            .execute(&mut *conn)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.as_database_error().and_then(|d| d.code()).as_deref(),
+            Some("42501"),
+            "{sql}"
+        );
+    }
+    // Un cierre sin herramienta registrada no existe.
+    drop(conn);
+    assert_eq!(issue_state(&app, issue).await.0, IssueState::AwaitingTool);
+}
+
+/// Tope de duración: sin informe del worker, al vencer `expires_at` la herramienta se da por
+/// perdida y el issue despierta con ese hecho (nunca queda esperando para siempre).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn an_unreported_tool_expires_and_wakes_the_issue(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let s = scheduler(&app);
+    let issue = issue_from_event(&app, tenant()).await;
+    let (_, id) = delegate(&s, &app, Duration::from_secs(1), Duration::ZERO).await;
+    assert!(s.start_tool_job(id, WORKER).await.unwrap());
+    assert!(s.expire_tool_jobs().await.unwrap().is_empty());
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert_eq!(s.expire_tool_jobs().await.unwrap(), vec![id]);
+    let t = tool(&app, id).await;
+    assert_eq!(t.state, ToolJobState::Lost);
+    assert_eq!(t.exit_code, None);
+    assert_eq!(
+        issue_state(&app, issue).await,
+        (IssueState::Queued, Some("tool_completed".into()), None)
+    );
+    // El informe tardío del worker ya no cambia nada.
+    assert!(
+        !s.complete_tool_job(id, WORKER, &completed(0))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        events_of(&pool, "tool.completed").await[0]["status"],
+        "lost"
+    );
+}
+
+/// Al arrancar, el worker da por perdidas sus herramientas vivas (en cola o corriendo).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_restarted_worker_loses_its_live_tools(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let s = scheduler(&app);
+    let issue = issue_from_event(&app, tenant()).await;
+    let (_, id) = delegate(&s, &app, Duration::from_secs(600), Duration::from_secs(60)).await;
+    assert!(
+        s.lose_worker_tool_jobs("otro", "reinicio")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        s.lose_worker_tool_jobs(WORKER, "reinicio").await.unwrap(),
+        vec![id]
+    );
+    let t = tool(&app, id).await;
+    assert_eq!(
+        (t.state, t.detail.as_deref()),
+        (ToolJobState::Lost, Some("reinicio"))
+    );
+    assert_eq!(issue_state(&app, issue).await.0, IssueState::Queued);
+}
+
+/// Tope de profundidad: más de 10 corridas seguidas que delegan herramientas bloquean el issue
+/// (`tool_limit`) en lugar de encadenar wakes para siempre.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn chaining_more_than_ten_tools_blocks_the_issue(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let s = scheduler(&app);
+    let issue = issue_from_event(&app, tenant()).await;
+    for depth in 1..=tool_jobs::MAX_CHAIN_DEPTH {
+        let (_, id) = delegate(&s, &app, Duration::from_secs(600), Duration::from_secs(60)).await;
+        assert_eq!(
+            events_of(&pool, "tool.requested").await.last().unwrap()["depth"],
+            depth
+        );
+        assert!(s.start_tool_job(id, WORKER).await.unwrap());
+        assert!(
+            s.complete_tool_job(id, WORKER, &completed(1))
+                .await
+                .unwrap()
+        );
+    }
+    let lease = lease(&s).await;
+    let mut conn = app.acquire().await.unwrap();
+    runs::set_handoff(&mut conn, lease.run_id, &json!({ "next_step": "otra vez" }))
+        .await
+        .unwrap();
+    drop(conn);
+    let finish = s
+        .finish_awaiting_tool(
+            &lease,
+            &request(Duration::from_secs(600), Duration::from_secs(60)),
+        )
+        .await
+        .unwrap();
+    let ToolFinish::ChainLimit { finished } = finish else {
+        panic!("{finish:?}")
+    };
+    assert_eq!(finished.issue, IssueState::Blocked);
+    assert_eq!(
+        issue_state(&app, issue).await,
+        (IssueState::Blocked, None, Some("tool_limit".into()))
+    );
+    assert_eq!(
+        events_of(&pool, "tool.requested").await.len(),
+        usize::try_from(tool_jobs::MAX_CHAIN_DEPTH).unwrap()
+    );
+}
+
+/// `finish` sin herramienta no deja un issue esperando algo que nadie va a correr.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn finish_refuses_awaiting_tool_without_a_tool(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let s = scheduler(&app);
+    let issue = issue_from_event(&app, tenant()).await;
+    let lease = lease(&s).await;
+    assert!(matches!(
+        s.finish(&lease, JobOutcome::AwaitingTool).await,
+        Err(SchedulerError::ToolRequestRequired { .. })
+    ));
+    assert_eq!(issue_state(&app, issue).await.0, IssueState::Leased);
+}

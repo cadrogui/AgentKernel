@@ -85,6 +85,7 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         quota_gate: ak_domain::QuotaGate::default(),
         quota_failover: ak_domain::FailoverPolicy::default(),
         resume_max_context_tokens: 60_000,
+        tools: ak_worker::ToolSettings::default(),
         routing_file: Some(routing_file()),
         price_version: "fixture-prices".into(),
         max_runs_per_day: 50,

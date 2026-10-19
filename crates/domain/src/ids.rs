@@ -40,4 +40,5 @@ uuid_id!(
     ProcedureId,
     EventId,
     CorrelationId,
+    ToolJobId,
 );

@@ -1289,6 +1289,171 @@ async fn a_secret_typed_into_a_command_never_reaches_events_or_the_pep_log(pool:
     assert!(docker().owned(&owner).unwrap().is_empty());
 }
 
+/// E3-S4 (ADR-0057) de punta a punta con el PEP real. Criterio 1: `cargo test` marcado como
+/// largo (acá la suite falsa de la imagen) hace terminar la corrida en menos de 30 s con
+/// `awaiting_tool` mientras el comando sigue en su contenedor. Criterio 2: al terminar,
+/// `tool.completed` despierta al agente con el resumen en L2. Criterio 3: el log completo está en
+/// el object store y la salida recortada por RTK, en `rtk recall` del wake siguiente.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn a_long_tool_runs_after_the_run_and_its_result_wakes_the_agent(pool: PgPool) {
+    let input = serde_json::json!({ "command": "/opt/fake-claude/fake-suite 8" });
+    let (s, mut config) = pep_config("dev", "Bash", &input, false);
+    config.tools = ak_worker::ToolSettings {
+        long_tools: ak_policy::long_tools::LongTools::parse(
+            "[[tool]]\nname = \"fake-suite\"\nroles = [\"dev\"]\n\
+             command = [\"/opt/fake-claude/fake-suite\"]\ntimeout_secs = 120\n\
+             rtk_filter = \"cargo-test\"\n",
+        )
+        .unwrap(),
+        ..ak_worker::ToolSettings::default()
+    };
+    let issue_id = new_issue(&pool, "correr la suite", None, 3).await;
+    let mut w = worker(&pool, config.clone()).await;
+    let started = Instant::now();
+    let first = w.tick().await.unwrap().runs[0].clone();
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        first.job_outcome,
+        Some(ak_scheduler::JobOutcome::AwaitingTool),
+        "{first:?}"
+    );
+    assert_eq!(first.issue_state, Some(IssueState::AwaitingTool));
+    let tool_job = first.tool_job.expect("herramienta delegada");
+    let run = pep_result(&pool, &s, &config, first.clone()).await;
+    assert_eq!(
+        run.ran, "(bloqueado por un hook)",
+        "el comando no corrió en el turno"
+    );
+    assert!(run.stopped);
+    assert_eq!(run.decided[0]["long_tool_request"]["status"], "requested");
+    let job_ref = run.decided[0]["job_ref"].as_str().unwrap().to_owned();
+    assert!(run.trace.contains(&job_ref), "el agente recibió el job_ref");
+    // La corrida terminó y su contenedor ya no está; el comando sigue en el suyo.
+    let name = ak_supervisor::tool_container_name(ak_domain::ToolJobId::from_uuid(tool_job));
+    let until = Instant::now() + Duration::from_secs(15);
+    let running = loop {
+        // El contenedor arranca en segundo plano (la tarea de la herramienta).
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let out = Command::new("docker")
+            .args(["inspect", "-f", "{{.State.Running}}", &name])
+            .output()
+            .unwrap();
+        let running = String::from_utf8_lossy(&out.stdout).trim() == "true";
+        if running || Instant::now() > until {
+            break running;
+        }
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    let state = ak_store::tool_jobs::get(&mut conn, tool_job)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(conn);
+    assert!(running, "{name} no está corriendo: {state:?}");
+    assert_eq!(issue(&pool, issue_id).await.state, IssueState::AwaitingTool);
+    // QA de E3-S4: el contenedor de la herramienta no tiene más que un verificador. Usuario
+    // `agent`, sin capacidades, la red del sandbox, solo el workspace y `/ak-tool` montados y
+    // ni el token de la CLI ni otra variable del agente en su entorno.
+    let out = Command::new("docker")
+        .args([
+            "inspect",
+            "-f",
+            "{{.Config.User}}|{{json .HostConfig.CapAdd}}|{{json .HostConfig.CapDrop}}|\
+             {{.HostConfig.NetworkMode}}|{{.HostConfig.Privileged}}|\
+             {{range .Mounts}}{{.Destination}},{{end}}|{{json .Config.Env}}",
+            &name,
+        ])
+        .output()
+        .unwrap();
+    let inspected = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let fields: Vec<&str> = inspected.split('|').collect();
+    assert_eq!(fields.len(), 7, "{inspected}");
+    assert_eq!(fields[0], "agent", "{inspected}");
+    assert_eq!(fields[1], "null", "{inspected}");
+    assert!(fields[2].contains("ALL"), "{inspected}");
+    assert_eq!(fields[3], "none", "{inspected}");
+    assert_eq!(fields[4], "false", "{inspected}");
+    let mut mounts: Vec<&str> = fields[5].split(',').filter(|m| !m.is_empty()).collect();
+    mounts.sort_unstable();
+    assert_eq!(mounts, ["/ak-tool", "/workspace"], "{inspected}");
+    for leaked in ["CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01", "FAKE_CLAUDE_"] {
+        assert!(!fields[6].contains(leaked), "{leaked}: {inspected}");
+    }
+
+    // Sin vueltas del worker que corran al agente: la herramienta termina sola.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let t = loop {
+        let mut conn = pool.acquire().await.unwrap();
+        let t = ak_store::tool_jobs::get(&mut conn, tool_job)
+            .await
+            .unwrap()
+            .unwrap();
+        if t.state.is_terminal() {
+            break t;
+        }
+        assert!(Instant::now() < deadline, "la herramienta no terminó");
+        drop(conn);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    assert_eq!(
+        (t.state, t.exit_code),
+        (ak_store::tool_jobs::ToolJobState::Completed, Some(101))
+    );
+    let summary = t.summary.clone().unwrap();
+    assert!(summary.contains("caso_roto"), "{summary}");
+    assert!(t.summary_lines.unwrap() <= 50);
+    assert!(!summary.contains("caso_1 ... ok"), "RTK recortó: {summary}");
+    let recall = t.recall_hash.clone().expect("pista de rtk recall");
+    let store = ak_store::objects::FsObjectStore::open(&config.traces_dir).unwrap();
+    let key = ak_store::objects::ObjectKey::parse(t.log_ref.as_deref().unwrap()).unwrap();
+    let log = String::from_utf8(
+        ak_store::objects::ObjectStore::get(&store, &key)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(log.contains("test suite::caso_1 ... ok") && log.contains("caso_roto"));
+    assert_eq!(issue(&pool, issue_id).await.state, IssueState::Queued);
+
+    // El wake siguiente (mismo worker y workspaces, otro escenario): L2 con el resumen y
+    // `rtk recall` encuentra la salida de la herramienta.
+    drop(w);
+    let mut second = config.clone();
+    second.agent_env.set("FAKE_CLAUDE_SCENARIO", "rtk_bash");
+    second
+        .agent_env
+        .set("FAKE_BASH_COMMAND", "rtk recall --list");
+    second.allowed_env.push("FAKE_BASH_COMMAND".into());
+    let mut w = worker(&pool, second.clone()).await;
+    let wake = w.tick().await.unwrap().runs[0].clone();
+    assert_eq!(wake.issue_id, issue_id);
+    assert_eq!(wake.outcome, "completed", "{wake:?}");
+    let l2 = std::fs::read_to_string(
+        ak_worker::RunPaths::new(s.workspaces.path(), wake.run_id)
+            .spool
+            .join("l2.txt"),
+    )
+    .unwrap();
+    assert!(l2.contains("~~~~ dato:tool_result"), "{l2}");
+    assert!(l2.contains("código de salida 101"), "{l2}");
+    assert!(l2.contains(&format!("rtk recall {recall}")), "{l2}");
+    assert!(!l2.contains("caso_1 ... ok"), "{l2}");
+    let key = ak_store::objects::ObjectKey::parse(wake.trace_ref.as_deref().unwrap()).unwrap();
+    let trace = String::from_utf8(
+        ak_store::objects::ObjectStore::get(&store, &key)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(trace.contains(&recall), "rtk recall en el sandbox: {trace}");
+    assert!(docker().owned(&owner_of(&s)).unwrap().is_empty());
+}
+
 /// QA de E8-S2 (ADR-0058): el canary en Docker. `kubectl` (el FALSO de la imagen de test, con
 /// su estado en `/workspace/.fake-kubectl`) corre en el contenedor del verificador con el token
 /// solo en el kubeconfig temporal; un SLO por encima del umbral revierte a la revisión fijada

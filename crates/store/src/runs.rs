@@ -11,6 +11,8 @@ use crate::{StoreError, codec};
 pub enum RunOutcome {
     Completed,
     AwaitingApproval,
+    /// Terminó delegando una herramienta larga (E3-S4, ADR-0057).
+    AwaitingTool,
     Failed,
     AbortedBudget,
     InfraFailure,
@@ -23,6 +25,7 @@ impl RunOutcome {
         match self {
             Self::Completed => "completed",
             Self::AwaitingApproval => "awaiting_approval",
+            Self::AwaitingTool => "awaiting_tool",
             Self::Failed => "failed",
             Self::AbortedBudget => "aborted_budget",
             Self::InfraFailure => "infra_failure",
@@ -35,6 +38,7 @@ impl RunOutcome {
         Ok(match value {
             "completed" => Self::Completed,
             "awaiting_approval" => Self::AwaitingApproval,
+            "awaiting_tool" => Self::AwaitingTool,
             "failed" => Self::Failed,
             "aborted_budget" => Self::AbortedBudget,
             "infra_failure" => Self::InfraFailure,
@@ -386,6 +390,20 @@ pub async fn previous_for_issue(
     .transpose()
 }
 
+/// Dueña del directorio de trabajo de `run_id`: la propia o la que reanudó (E4-S4). `None` si
+/// la corrida no existe.
+pub async fn workspace_owner(
+    conn: &mut PgConnection,
+    run_id: RunId,
+) -> Result<Option<RunId>, StoreError> {
+    let owner: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT COALESCE(workspace_run_id, id) FROM runs WHERE id = $1")
+            .bind(run_id.as_uuid())
+            .fetch_optional(conn)
+            .await?;
+    Ok(owner.map(RunId::from_uuid))
+}
+
 /// Decisión de sesión de la corrida (escritura única). `workspace_run` solo con `resume`.
 pub async fn set_session_decision(
     conn: &mut PgConnection,
@@ -673,6 +691,7 @@ impl RunTrace {
             RunOutcome::Failed | RunOutcome::InfraFailure | RunOutcome::LeaseExpired => true,
             RunOutcome::Completed
             | RunOutcome::AwaitingApproval
+            | RunOutcome::AwaitingTool
             | RunOutcome::AbortedBudget
             | RunOutcome::Cancelled => false,
         }
