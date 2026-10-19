@@ -566,3 +566,5 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - un token que llegaba a `deploy.*` por un error de serde.
   
   QA también probó el camino en Docker. Los hallazgos de diseño quedan en H24. **Uso semanal: 71 %** (sesión 26 %); solo falta cerrar E3-S4 y su QA, y no se lanza nada más.
+- **Mergeada E3-S4** (QA ok, 938 tests, 30 de sandbox): QA corrigió la redacción, que ahora se hace antes de recortar el resumen y el log. Decisiones y hallazgos en H25.
+- **Fase 1 terminada salvo E9-S3**, que depende del usuario (baseline E0-S5, primera corrida real H3, rol real D6, `approvers.toml` D10). **Uso semanal: 73 %**, sesión 38 %; se reinicia el martes a las 7:00. Sin agentes activos. Hay que reconstruir `ak-sandbox:dev` (`just sandbox-build`).
