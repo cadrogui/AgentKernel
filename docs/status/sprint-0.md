@@ -558,3 +558,4 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 - **Mergeada E7-S4** (QA ok, sin defectos; 862 tests). Hallazgos de diseño en H23. Uso: semana 64 %, sesión 33 %.
 - **Mergeada E4-S7** (QA ok, 877 tests). QA cerró dos caminos por los que se facturaba por la API sin pasar por el failover: el perfil API como principal o como fallback, y el reintento tras un 529. Defecto de diseño anotado en H13: el tope se renueva en cada sonda. Uso: semana 64 %, sesión 37 %.
 - **Mergeada E7-S6** (QA ok, 890 tests). Hallazgos de diseño anotados en H11. **Consumo de la ola 1, con 3 coders y 3 QA:** la semana pasó del 59 % al 65 %, unos 2 puntos por historia completa. Quedan de la fase 1 E3-S4, E8-S2 y E9-S3.
+- **Ola 2 (opción b del usuario):** se relanzan E3-S4 (5470, 2026101912xxxx) y E8-S2 (5471, 2026101913xxxx) sobre sus worktrees. Se espera terminar cerca del 71 % semanal.
