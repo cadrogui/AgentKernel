@@ -319,7 +319,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: el recorte partía el secreto antes de buscarlo; los valores se reemplazaban en orden de clave, no de longitud; la redacción cubría solo los campos de error.
 - Regla: redactar siempre sobre el texto completo y recortar después; si el recorte empieza a mitad de línea, descartar esa línea. Reemplazar valores de más largo a más corto. Todo string que viene del proceso (ids, modelos, errores) pasa por el redactor. Los tests de timeout usan topes de segundos, no de cientos de ms.
 - Trigger: cualquier `take(n)`, `drain` o cola de texto de un proceso externo; cualquier timeout corto en un test con procesos.
-- Aplicaciones: 1
+- Aplicaciones: 2 (QA E3-S4, L-710)
 
 ### L-063 · Un test de concurrencia en la capa de arriba no prueba la barrera de abajo · 2026-10-06 · estado: ACTIVA
 - Síntoma: al mutar el índice único `jobs_one_active_per_issue` para que no proteja nada, el test de 8 schedulers en paralelo siguió en verde; solo falló el test del store con 20 inserts concurrentes.
@@ -1708,3 +1708,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: un error de parseo de una salida externa se redacta antes de salir del componente, igual que la salida misma.
 - Trigger: `serde_json::from_*` sobre salida de un proceso del sandbox cuyo error se guarda o se emite.
 - Aplicaciones: 1 (QA E8-S2)
+
+### L-710 · El resumen de la herramienta larga se recortaba antes de redactarse · 2026-10-19 · estado: ACTIVA
+- Síntoma (QA de E3-S4): `sanitize_summary` cortaba cada línea a 500 caracteres y recién después se redactaba; un secreto que cruzaba el corte dejaba su prefijo en `tool_jobs.summary` y en L2. El log completo, recortado en origen, terminaba con una línea partida que tampoco se redactaba.
+- Causa raíz: reincidencia de L-062. La función de saneo se escribió como pura (sin redactor) y la redacción quedó afuera, al final.
+- Regla: todo texto de un proceso del sandbox se redacta sobre el texto entero antes de cualquier recorte (y otra vez después si el saneo junta caracteres); si el recorte deja una línea partida, se descarta. Un test con el secreto cruzando el corte.
+- Trigger: un `truncate`, `take`, `head -c` o tope de líneas sobre salida de un comando del agente que después va a la base, a L2, a un evento o al object store.
+- Aplicaciones: 1 (QA E3-S4)
+
+### L-711 · `cargo test --workspace` se detiene en el primer binario que falla · 2026-10-19 · estado: ACTIVA
+- Síntoma (QA de E3-S4): `just test` falló por un test de tiempo de `ak-drivers` bajo carga (`background_grandchild...`, pasa aislado) y no corrió los binarios siguientes: 291 tests en vez de la suite entera, y había que repetir todo.
+- Causa raíz: sin `--no-fail-fast`, cargo corta en el primer binario de test con fallas.
+- Regla: en QA con cuota justa, tras una falla de `just test`, repetir aislado lo que falló y correr el resto con `cargo test --workspace --all-targets --no-fail-fast` (más el doc-test y la prueba de mutación de la receta), en vez de repetir `just test` a ciegas.
+- Trigger: `just test` termina con `exit 101` y el conteo de tests es mucho menor que el habitual.
+- Aplicaciones: 1 (QA E3-S4)
