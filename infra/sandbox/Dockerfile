@@ -101,12 +101,15 @@ COPY --chmod=0444 infra/sandbox/rtk/terraform-plan.toml /home/agent/.config/rtk/
 
 # Sin autoupdate (la versión la fija versions.toml) ni tráfico no esencial: el
 # sandbox sale por allowlist (E3-S1). Lo que RTK escribe en ejecución (historial
-# y tee) va a ~/.cache; su directorio de datos queda solo para la confianza.
+# y tee) va a ~/.cache; su directorio de datos queda solo para la confianza. La base de
+# `rtk recall` también: por defecto va al directorio de datos, que es de root, y sin escritura RTK
+# deja de guardar las salidas recortadas sin avisar (E3-S4, L-620).
 ENV DISABLE_AUTOUPDATER=1 \
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
     RTK_TELEMETRY_DISABLED=1 \
     RTK_DB_PATH=/home/agent/.cache/rtk/history.db \
     RTK_TEE_DIR=/home/agent/.cache/rtk/tee \
+    RTK_RECALL_DB=/home/agent/.cache/rtk/recall.db \
     CHECKPOINT_DISABLE=1
 
 # rtk >= 1.0 crea la base de historial en RTK_DB_PATH durante `rtk init` (como root, 0600):

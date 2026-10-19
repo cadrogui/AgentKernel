@@ -8,3 +8,5 @@ ARG BASE_IMAGE=ak-sandbox:dev
 FROM ${BASE_IMAGE}
 COPY --chmod=0755 fake-claude /opt/fake-claude/fake-claude
 COPY --chmod=0755 stream/ /opt/fake-claude/stream/
+# Herramienta larga falsa (E3-S4): una suite que tarda, imprime mucho y falla.
+COPY --chmod=0755 fake-suite /opt/fake-claude/fake-suite
