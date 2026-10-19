@@ -429,6 +429,7 @@ impl Scheduler {
                 | IssueState::Blocked
                 | IssueState::Paused
                 | IssueState::Merging
+                | IssueState::AwaitingTool
                 | IssueState::Done
                 | IssueState::Failed => {
                     return Err(SchedulerError::NotSchedulable {

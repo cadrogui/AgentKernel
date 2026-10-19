@@ -11,6 +11,8 @@ use crate::{StoreError, codec};
 pub enum RunOutcome {
     Completed,
     AwaitingApproval,
+    /// Terminó delegando una herramienta larga (E3-S4, ADR-0057).
+    AwaitingTool,
     Failed,
     AbortedBudget,
     InfraFailure,
@@ -23,6 +25,7 @@ impl RunOutcome {
         match self {
             Self::Completed => "completed",
             Self::AwaitingApproval => "awaiting_approval",
+            Self::AwaitingTool => "awaiting_tool",
             Self::Failed => "failed",
             Self::AbortedBudget => "aborted_budget",
             Self::InfraFailure => "infra_failure",
@@ -35,6 +38,7 @@ impl RunOutcome {
         Ok(match value {
             "completed" => Self::Completed,
             "awaiting_approval" => Self::AwaitingApproval,
+            "awaiting_tool" => Self::AwaitingTool,
             "failed" => Self::Failed,
             "aborted_budget" => Self::AbortedBudget,
             "infra_failure" => Self::InfraFailure,
@@ -673,6 +677,7 @@ impl RunTrace {
             RunOutcome::Failed | RunOutcome::InfraFailure | RunOutcome::LeaseExpired => true,
             RunOutcome::Completed
             | RunOutcome::AwaitingApproval
+            | RunOutcome::AwaitingTool
             | RunOutcome::AbortedBudget
             | RunOutcome::Cancelled => false,
         }

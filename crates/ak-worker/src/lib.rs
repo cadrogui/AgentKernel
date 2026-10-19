@@ -50,8 +50,8 @@ use ak_store::pauses;
 use ak_store::quota;
 use ak_store::runs::{RecoveryCandidate, SandboxRef};
 use ak_store::{
-    PgPool, StoreError, approvals, bus, events, issue_events, issues, jobs, runs, traces,
-    verifications, workers,
+    PgPool, StoreError, approvals, bus, events, issue_events, issues, jobs, runs, tool_jobs,
+    traces, verifications, workers,
 };
 use ak_supervisor::{
     CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerLauncher, Removal, pep, read_guard, rtk,
@@ -2130,6 +2130,9 @@ impl Worker {
             Some(issues::RequeueReason::RecoverableFailure) => WakeCause::RecoverableFailure,
             Some(issues::RequeueReason::Reset) => WakeCause::Reset,
             Some(issues::RequeueReason::Reopen) => WakeCause::Reopen,
+            // El resultado de la herramienta larga es trabajo nuevo de la misma tarea, como un
+            // evento (E3-S4).
+            Some(issues::RequeueReason::ToolCompleted) => WakeCause::Event,
         };
         let inputs = SessionInputs {
             now: self.scheduler.current_time().await?,
@@ -2432,7 +2435,21 @@ impl Worker {
         } else {
             None
         };
+        // Wake tras una herramienta larga (E3-S4): su resultado, solo si este job nació de ese
+        // cierre y la herramienta es de la corrida inmediata anterior (L-370).
+        let tool_result = if job.requeue_reason == Some(issues::RequeueReason::ToolCompleted) {
+            match runs::previous_for_issue(&mut conn, lease.issue_id, lease.run_id).await? {
+                Some(previous) => tool_jobs::for_run(&mut conn, previous.id)
+                    .await?
+                    .filter(|t| t.state.is_terminal())
+                    .map(|t| tool_result_text(&t)),
+                None => None,
+            }
+        } else {
+            None
+        };
         let wake = WakeContext {
+            tool_result,
             last_verdict,
             title: issue.title.clone(),
             body,
@@ -3348,12 +3365,73 @@ impl BreakpointPolicy for ProfileBreakpoints {
     }
 }
 
+/// Resultado de una herramienta larga para L2 (E3-S4, ADR-0057): estado, código de salida y el
+/// resumen de RTK, nunca el log completo (va por `log_ref` y `rtk recall`).
+pub fn tool_result_text(t: &tool_jobs::ToolJobRecord) -> String {
+    let mut text = format!(
+        "Herramienta larga {} ({}): {}\n",
+        t.job_ref, t.name, t.command
+    );
+    let duration = match (t.started_at, t.ended_at) {
+        (Some(start), Some(end)) => format!(", duró {} s", (end - start).num_seconds().max(0)),
+        _ => String::new(),
+    };
+    let status = match t.state {
+        tool_jobs::ToolJobState::Completed => match t.exit_code {
+            Some(code) => format!("terminó con código de salida {code}{duration}"),
+            None => format!("terminó sin código de salida{duration}"),
+        },
+        tool_jobs::ToolJobState::TimedOut => format!(
+            "se cortó al vencer su plazo de {} s, sin código de salida",
+            t.timeout_secs
+        ),
+        tool_jobs::ToolJobState::Lost => {
+            "se perdió (el worker no informó a tiempo); no se sabe si terminó".to_owned()
+        }
+        tool_jobs::ToolJobState::Failed => "no se pudo lanzar".to_owned(),
+        tool_jobs::ToolJobState::Queued | tool_jobs::ToolJobState::Running => {
+            "sigue corriendo".to_owned()
+        }
+    };
+    text.push_str(&format!("Estado: {} ({status}).\n", t.state.as_db()));
+    if let Some(detail) = t.detail.as_deref().filter(|d| !d.is_empty()) {
+        text.push_str(&format!("Detalle: {detail}\n"));
+    }
+    match t.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(summary) => {
+            text.push_str(&format!(
+                "Resumen de la salida ({} líneas, filtrado por RTK en el sandbox):\n{}\n",
+                t.summary_lines.unwrap_or(0),
+                summary.trim_end()
+            ));
+        }
+        None => text.push_str("Sin salida resumida.\n"),
+    }
+    if t.log_ref.is_some() {
+        let truncated = if t.log_truncated == Some(true) {
+            " (recortado en origen)"
+        } else {
+            ""
+        };
+        text.push_str(&format!(
+            "El log completo{truncated} no está en este contexto: GET /v1/tool-jobs/{}/log",
+            t.id
+        ));
+        if let Some(hash) = &t.recall_hash {
+            text.push_str(&format!(" o, dentro del sandbox, `rtk recall {hash}`"));
+        }
+        text.push_str(".\n");
+    }
+    text
+}
+
 fn requeue_text(reason: issues::RequeueReason) -> String {
     match reason {
         issues::RequeueReason::ApprovalGranted => "aprobación concedida",
         issues::RequeueReason::RecoverableFailure => "falla recuperable del intento anterior",
         issues::RequeueReason::Reset => "reinicio del issue",
         issues::RequeueReason::Reopen => "reapertura por un humano",
+        issues::RequeueReason::ToolCompleted => "terminó la herramienta larga que pediste",
     }
     .to_owned()
 }

@@ -12,7 +12,7 @@ use ak_domain::{
 use proptest::prelude::*;
 use proptest::sample::select;
 
-const ISSUE_STATES: [I; 10] = [
+const ISSUE_STATES: [I; 11] = [
     I::Open,
     I::Queued,
     I::Leased,
@@ -21,10 +21,11 @@ const ISSUE_STATES: [I; 10] = [
     I::Blocked,
     I::Paused,
     I::Merging,
+    I::AwaitingTool,
     I::Done,
     I::Failed,
 ];
-const ISSUE_EVENTS: [IE; 19] = [
+const ISSUE_EVENTS: [IE; 21] = [
     IE::MarkActionable,
     IE::Lease,
     IE::RunFinished,
@@ -44,6 +45,8 @@ const ISSUE_EVENTS: [IE; 19] = [
     IE::MergeRequested,
     IE::MergeConfirmed,
     IE::MergeBlocked,
+    IE::RequestTool,
+    IE::ToolReturned,
 ];
 const ISSUE_EDGES: &[(I, IE, I)] = &[
     (I::Open, IE::MarkActionable, I::Queued),
@@ -68,14 +71,17 @@ const ISSUE_EDGES: &[(I, IE, I)] = &[
     (I::Merging, IE::MergeBlocked, I::Blocked),
     (I::Merging, IE::PendingEvents, I::Queued),
     (I::Merging, IE::PendingEventsExhausted, I::Blocked),
+    (I::Leased, IE::RequestTool, I::AwaitingTool),
+    (I::AwaitingTool, IE::ToolReturned, I::Queued),
 ];
 const ISSUE_TERMINALS: &[I] = &[I::Done, I::Failed];
 
 const JOB_STATES: [J; 5] = [J::Queued, J::Leased, J::Completed, J::Failed, J::Cancelled];
-const JOB_EVENTS: [JE; 10] = [
+const JOB_EVENTS: [JE; 11] = [
     JE::Lease,
     JE::Complete,
     JE::CompleteAwaitingApproval,
+    JE::CompleteAwaitingTool,
     JE::Fail,
     JE::Cancel,
     JE::ExpireLease,
@@ -88,6 +94,7 @@ const JOB_EDGES: &[(J, JE, J)] = &[
     (J::Queued, JE::Lease, J::Leased),
     (J::Leased, JE::Complete, J::Completed),
     (J::Leased, JE::CompleteAwaitingApproval, J::Completed),
+    (J::Leased, JE::CompleteAwaitingTool, J::Completed),
     (J::Leased, JE::Fail, J::Failed),
     (J::Leased, JE::Cancel, J::Cancelled),
     (J::Leased, JE::ExpireLease, J::Queued),
@@ -372,7 +379,7 @@ proptest! {
 
 fn issue_after_completed_job(issue: I) -> I {
     match issue {
-        I::Verifying | I::WaitingApproval => issue,
+        I::Verifying | I::WaitingApproval | I::AwaitingTool => issue,
         I::Open
         | I::Queued
         | I::Leased

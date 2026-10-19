@@ -348,6 +348,7 @@ pub async fn release(
         )),
         JobEvent::Complete
         | JobEvent::CompleteAwaitingApproval
+        | JobEvent::CompleteAwaitingTool
         | JobEvent::Fail
         | JobEvent::Cancel
         | JobEvent::ExpireLease
@@ -515,6 +516,7 @@ async fn transition(
         JobEvent::Lease
         | JobEvent::Complete
         | JobEvent::CompleteAwaitingApproval
+        | JobEvent::CompleteAwaitingTool
         | JobEvent::Fail
         | JobEvent::ExpireLease
         | JobEvent::Defer

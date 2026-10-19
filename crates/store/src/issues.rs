@@ -31,6 +31,9 @@ pub enum BlockReason {
     /// lo rechazó, el PR se cerró sin merge o la confirmación no llegó. El detalle va en
     /// `merge_requests.reason` y en `merge.blocked`.
     MergeBlocked,
+    /// El issue encadenó demasiadas herramientas largas seguidas (E3-S4, ADR-0057): tope de
+    /// profundidad de `request_tool_job`.
+    ToolLimit,
 }
 
 impl BlockReason {
@@ -45,6 +48,7 @@ impl BlockReason {
             Self::NeedsHuman => "needs_human",
             Self::CredentialDenied => "credential_denied",
             Self::MergeBlocked => "merge_blocked",
+            Self::ToolLimit => "tool_limit",
         }
     }
 
@@ -59,6 +63,7 @@ impl BlockReason {
             "needs_human" => Self::NeedsHuman,
             "credential_denied" => Self::CredentialDenied,
             "merge_blocked" => Self::MergeBlocked,
+            "tool_limit" => Self::ToolLimit,
             _ => {
                 return Err(StoreError::Corrupt {
                     column: "block_reason",
@@ -77,6 +82,8 @@ impl BlockReason {
             IssueEvent::MergeBlocked => Some(Self::MergeBlocked),
             IssueEvent::MergeRequested
             | IssueEvent::MergeConfirmed
+            | IssueEvent::RequestTool
+            | IssueEvent::ToolReturned
             | IssueEvent::MarkActionable
             | IssueEvent::Lease
             | IssueEvent::RunFinished
@@ -143,6 +150,9 @@ pub enum RequeueReason {
     RecoverableFailure,
     Reset,
     Reopen,
+    /// La herramienta larga que pidió la corrida anterior terminó (E3-S4, ADR-0057). Solo lo
+    /// pone la base (`complete_tool_job` y los vencimientos).
+    ToolCompleted,
 }
 
 impl RequeueReason {
@@ -152,6 +162,7 @@ impl RequeueReason {
             Self::RecoverableFailure => "recoverable_failure",
             Self::Reset => "reset",
             Self::Reopen => "reopen",
+            Self::ToolCompleted => "tool_completed",
         }
     }
 
@@ -161,6 +172,7 @@ impl RequeueReason {
             "recoverable_failure" => Self::RecoverableFailure,
             "reset" => Self::Reset,
             "reopen" => Self::Reopen,
+            "tool_completed" => Self::ToolCompleted,
             _ => {
                 return Err(StoreError::Corrupt {
                     column: "requeue_reason",
@@ -180,6 +192,8 @@ impl RequeueReason {
             IssueEvent::MergeRequested
             | IssueEvent::MergeConfirmed
             | IssueEvent::MergeBlocked
+            | IssueEvent::RequestTool
+            | IssueEvent::ToolReturned
             | IssueEvent::MarkActionable
             | IssueEvent::Lease
             | IssueEvent::RunFinished
@@ -202,6 +216,8 @@ impl RequeueReason {
             IssueEvent::MergeRequested
             | IssueEvent::MergeConfirmed
             | IssueEvent::MergeBlocked
+            | IssueEvent::RequestTool
+            | IssueEvent::ToolReturned
             | IssueEvent::MarkActionable
             | IssueEvent::Lease
             | IssueEvent::RunFinished
@@ -388,6 +404,11 @@ pub async fn apply(
                 "salir de waiting_approval es de la saga: approvals::decide_with_key o approvals::expire",
             ));
         }
+        IssueEvent::ToolReturned => {
+            return Err(StoreError::Invalid(
+                "salir de awaiting_tool es de la herramienta: tool_jobs::complete, expire o lose_for_worker",
+            ));
+        }
         IssueEvent::MarkActionable
         | IssueEvent::Lease
         | IssueEvent::RunFinished
@@ -401,7 +422,8 @@ pub async fn apply(
         | IssueEvent::Block
         | IssueEvent::MergeRequested
         | IssueEvent::MergeConfirmed
-        | IssueEvent::MergeBlocked => {}
+        | IssueEvent::MergeBlocked
+        | IssueEvent::RequestTool => {}
     }
     let issue = get_for_update(conn, id).await?;
     let event = enforce_caps(&issue, event);
@@ -409,7 +431,10 @@ pub async fn apply(
     let reentries = match event {
         IssueEvent::PendingEvents => issue.pending_reentries + 1,
         IssueEvent::VerificationPassed | IssueEvent::MergeConfirmed => 0,
-        IssueEvent::MergeRequested | IssueEvent::MergeBlocked => issue.pending_reentries,
+        IssueEvent::MergeRequested
+        | IssueEvent::MergeBlocked
+        | IssueEvent::RequestTool
+        | IssueEvent::ToolReturned => issue.pending_reentries,
         IssueEvent::MarkActionable
         | IssueEvent::Lease
         | IssueEvent::RunFinished
@@ -434,6 +459,7 @@ pub async fn apply(
         | IssueState::WaitingApproval
         | IssueState::Paused
         | IssueState::Merging
+        | IssueState::AwaitingTool
         | IssueState::Done
         | IssueState::Failed => None,
     };
@@ -516,7 +542,9 @@ fn enforce_caps(issue: &IssueRecord, event: IssueEvent) -> IssueEvent {
         | IssueEvent::Block
         | IssueEvent::MergeRequested
         | IssueEvent::MergeConfirmed
-        | IssueEvent::MergeBlocked => event,
+        | IssueEvent::MergeBlocked
+        | IssueEvent::RequestTool
+        | IssueEvent::ToolReturned => event,
     }
 }
 

@@ -23,6 +23,8 @@ pub enum JobEvent {
     Complete,
     /// leased → completed: la corrida terminó pidiendo una acción R3 (L-004: sale y espera en frío).
     CompleteAwaitingApproval,
+    /// leased → completed: la corrida terminó delegando una herramienta larga (E3-S4, ADR-0057).
+    CompleteAwaitingTool,
     /// leased → failed.
     Fail,
     /// leased → cancelled: cancelación humana. El issue pasa a `blocked`.
@@ -58,7 +60,9 @@ impl StateMachine for JobState {
                 Queued => Some(Cancelled),
                 Leased | Completed | Failed | Cancelled => None,
             },
-            JobEvent::Complete | JobEvent::CompleteAwaitingApproval => match self {
+            JobEvent::Complete
+            | JobEvent::CompleteAwaitingApproval
+            | JobEvent::CompleteAwaitingTool => match self {
                 Leased => Some(Completed),
                 Queued | Completed | Failed | Cancelled => None,
             },
@@ -96,6 +100,7 @@ impl JobEvent {
             // decide entre `queued` (falla recuperable) y `failed` (intentos agotados).
             Self::Complete | Self::Fail => Some(IssueEvent::RunFinished),
             Self::CompleteAwaitingApproval => Some(IssueEvent::RequestApproval),
+            Self::CompleteAwaitingTool => Some(IssueEvent::RequestTool),
             Self::ExpireLease | Self::Defer => Some(IssueEvent::ReleaseLease),
             Self::Cancel | Self::ExhaustLease => Some(IssueEvent::Block),
             Self::AbortBudget => Some(IssueEvent::Pause),
@@ -160,6 +165,7 @@ impl Job {
             JobEvent::Lease
             | JobEvent::Complete
             | JobEvent::CompleteAwaitingApproval
+            | JobEvent::CompleteAwaitingTool
             | JobEvent::Fail
             | JobEvent::Cancel
             | JobEvent::Defer
