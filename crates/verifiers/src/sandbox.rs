@@ -99,6 +99,19 @@ impl SandboxExec {
         self
     }
 
+    /// Mismo sandbox con una variable más (la credencial de un verificador, E8-S2): solo para
+    /// este verificador, y su valor también se redacta de la evidencia (invariante 5).
+    pub fn with_secret_env(&self, key: &str, value: &str) -> Self {
+        let mut this = self.clone();
+        this.env.set(key, value);
+        this.redact_with.set(format!("{key}#verifier"), value);
+        this
+    }
+
+    pub fn run_id(&self) -> RunId {
+        self.run_id
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
     }

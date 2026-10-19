@@ -66,7 +66,73 @@ pub enum VerifierSpec {
         #[serde(default)]
         timeout_secs: Option<u64>,
     },
+    /// Canary de un deploy (E8-S2, ADR-0058): espera el rollout, observa la salud y los SLO
+    /// durante la ventana y, si algo falla, revierte solo a la revisión fijada antes de la
+    /// corrida. `kubectl` corre en el sandbox del verificador con una credencial del broker.
+    Canary {
+        name: String,
+        #[serde(default)]
+        platform: CanaryPlatform,
+        namespace: String,
+        deployment: String,
+        /// URL `https://` de la API del clúster.
+        server: String,
+        /// CA del clúster en base64 (como `certificate-authority-data` de un kubeconfig).
+        #[serde(default)]
+        ca_data: Option<String>,
+        /// Credencial del catálogo (un token de una sola línea) que el broker emite para el
+        /// verificador; el agente no la recibe.
+        credential: String,
+        /// Tope de `kubectl rollout status` (por defecto 300 s).
+        #[serde(default)]
+        rollout_timeout_secs: Option<u64>,
+        /// Ventana de observación después del rollout.
+        window_secs: u64,
+        /// Cada cuánto se mira dentro de la ventana (por defecto 30 s, o la ventana si es menor).
+        #[serde(default)]
+        interval_secs: Option<u64>,
+        /// Consultas a Prometheus: cada una tiene que quedar en o por debajo de `max` en cada
+        /// muestra de la ventana.
+        slo: Vec<SloSpec>,
+        /// Tope de cada llamada a `kubectl`.
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+    },
 }
+
+/// Plataforma de deploy del canary (Strategy). Hoy solo Kubernetes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CanaryPlatform {
+    #[default]
+    Kubernetes,
+}
+
+impl CanaryPlatform {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Kubernetes => "kubernetes",
+        }
+    }
+}
+
+/// SLO del canary: una consulta instantánea de Prometheus con un único valor y su máximo.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SloSpec {
+    pub name: String,
+    pub query: String,
+    pub max: f64,
+}
+
+// `max` es finito (se valida al cargar): la igualdad parcial alcanza.
+impl Eq for SloSpec {}
+
+/// Tope de SLO por canary.
+pub const MAX_CANARY_SLOS: usize = 10;
+const MAX_PROMQL_BYTES: usize = 2000;
+const DEFAULT_ROLLOUT_TIMEOUT_SECS: u64 = 300;
+const DEFAULT_CANARY_INTERVAL_SECS: u64 = 30;
 
 /// Check requerido de `github_checks`: nombre y app que lo publica.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -85,7 +151,8 @@ impl VerifierSpec {
         match self {
             Self::Command { name, .. }
             | Self::Diff { name, .. }
-            | Self::GithubChecks { name, .. } => name,
+            | Self::GithubChecks { name, .. }
+            | Self::Canary { name, .. } => name,
         }
     }
 
@@ -93,7 +160,31 @@ impl VerifierSpec {
         match self {
             Self::Command { timeout_secs, .. }
             | Self::Diff { timeout_secs, .. }
-            | Self::GithubChecks { timeout_secs, .. } => *timeout_secs,
+            | Self::GithubChecks { timeout_secs, .. }
+            | Self::Canary { timeout_secs, .. } => *timeout_secs,
+        }
+    }
+
+    /// Tope de `kubectl rollout status` de un canary.
+    pub fn rollout_timeout_secs(&self) -> u64 {
+        match self {
+            Self::Canary {
+                rollout_timeout_secs,
+                ..
+            } => rollout_timeout_secs.unwrap_or(DEFAULT_ROLLOUT_TIMEOUT_SECS),
+            Self::Command { .. } | Self::Diff { .. } | Self::GithubChecks { .. } => 0,
+        }
+    }
+
+    /// Intervalo de muestreo de un canary dentro de su ventana.
+    pub fn interval_secs(&self) -> u64 {
+        match self {
+            Self::Canary {
+                interval_secs,
+                window_secs,
+                ..
+            } => interval_secs.unwrap_or(DEFAULT_CANARY_INTERVAL_SECS.min(*window_secs)),
+            Self::Command { .. } | Self::Diff { .. } | Self::GithubChecks { .. } => 0,
         }
     }
 
@@ -226,6 +317,75 @@ pub fn parse_role(src: &str, origin: &str) -> Result<Vec<VerifierSpec>, SpecErro
                     )));
                 }
             }
+            VerifierSpec::Canary {
+                platform: _,
+                namespace,
+                deployment,
+                server,
+                ca_data,
+                credential,
+                rollout_timeout_secs,
+                window_secs,
+                interval_secs,
+                slo,
+                ..
+            } => {
+                if !is_k8s_name(namespace, 63, false) || !is_k8s_name(deployment, 253, true) {
+                    return Err(invalid(format!(
+                        "{name}: namespace y deployment son nombres de Kubernetes ([a-z0-9-], el \
+                         deployment también `.`; empiezan y terminan con letra o dígito)"
+                    )));
+                }
+                if !is_https_url(server) {
+                    return Err(invalid(format!(
+                        "{name}: server {server:?} tiene que ser https://host[:puerto][/ruta]"
+                    )));
+                }
+                if let Some(ca) = ca_data
+                    && (ca.is_empty()
+                        || ca.len() > 16 * 1024
+                        || !ca
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)))
+                {
+                    return Err(invalid(format!("{name}: ca_data no es base64")));
+                }
+                if !is_catalog_name(credential) {
+                    return Err(invalid(format!(
+                        "{name}: credential {credential:?}: nombre del catálogo [a-z0-9][a-z0-9_-]*"
+                    )));
+                }
+                let in_range = |v: u64| (1..=MAX_TIMEOUT_SECS).contains(&v);
+                if !in_range(*window_secs)
+                    || !rollout_timeout_secs.is_none_or(in_range)
+                    || !interval_secs.is_none_or(|i| (1..=*window_secs).contains(&i))
+                {
+                    return Err(invalid(format!(
+                        "{name}: window_secs y rollout_timeout_secs entre 1 y {MAX_TIMEOUT_SECS}; \
+                         interval_secs entre 1 y window_secs"
+                    )));
+                }
+                if slo.is_empty() || slo.len() > MAX_CANARY_SLOS {
+                    return Err(invalid(format!(
+                        "{name}: el canary declara entre 1 y {MAX_CANARY_SLOS} slo"
+                    )));
+                }
+                let mut slo_names = BTreeSet::new();
+                for s in slo {
+                    if !is_name(&s.name)
+                        || !slo_names.insert(s.name.as_str())
+                        || s.query.trim().is_empty()
+                        || s.query.len() > MAX_PROMQL_BYTES
+                        || s.query.chars().any(char::is_control)
+                        || !s.max.is_finite()
+                    {
+                        return Err(invalid(format!(
+                            "{name}: slo {{ name, query, max }}: nombre único [a-z0-9_-], consulta \
+                             de hasta {MAX_PROMQL_BYTES} bytes sin controles y max finito"
+                        )));
+                    }
+                }
+            }
         }
     }
     Ok(file.verifiers)
@@ -278,6 +438,42 @@ pub(crate) fn is_git_ref(base: &str) -> bool {
         && !base.starts_with('-')
         && !base.contains("..")
         && safe_chars(base, b"@^~")
+}
+
+/// Nombre de Kubernetes (RFC 1123): va entre comillas simples a un script.
+pub(crate) fn is_k8s_name(s: &str, max: usize, dots: bool) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= max
+        && b[0].is_ascii_alphanumeric()
+        && b[b.len() - 1].is_ascii_alphanumeric()
+        && b.iter().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-' || (dots && *c == b'.')
+        })
+}
+
+/// `https://host[:puerto][/ruta]` con caracteres que no necesitan escape en un script ni en YAML.
+pub(crate) fn is_https_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split(['/', ':']).next().unwrap_or_default();
+    url.len() <= 300
+        && !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b))
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._/:".contains(&b))
+}
+
+/// Nombre de una credencial del catálogo (ADR-0043).
+pub(crate) fn is_catalog_name(name: &str) -> bool {
+    (1..=63).contains(&name.len())
+        && name.bytes().enumerate().all(|(i, b)| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || (i > 0 && (b == b'-' || b == b'_'))
+        })
 }
 
 pub(crate) fn is_repo(repo: &str) -> bool {
@@ -363,6 +559,70 @@ name = "p"
             &specs[1],
             VerifierSpec::Diff { max_changed_bytes: Some(100000), repo: Some(r), .. } if r == "acme/api"
         ));
+    }
+
+    /// E8-S2: el canary valida todo lo que va al script, a la URL o a Prometheus.
+    #[test]
+    fn canary_specs() {
+        let canary = |extra: &str| {
+            format!(
+                "[[verifiers]]\nname = \"canary\"\nkind = \"canary\"\nnamespace = \"prod\"\n\
+                 deployment = \"api\"\nserver = \"https://k8s.example:6443\"\n\
+                 credential = \"k8s-prod\"\nwindow_secs = 600\n{extra}"
+            )
+        };
+        let slo = "slo = [{ name = \"errors\", query = \"sum(rate(x[1m]))\", max = 0.01 }]\n";
+        let specs = parse_role(&canary(slo), "sre.toml").unwrap();
+        assert!(matches!(
+            &specs[0],
+            VerifierSpec::Canary { platform: CanaryPlatform::Kubernetes, window_secs: 600, slo, .. }
+                if slo.len() == 1 && slo[0].max == 0.01
+        ));
+        assert_eq!(specs[0].interval_secs(), 30);
+        assert_eq!(specs[0].rollout_timeout_secs(), 300);
+        for bad in [
+            String::new(),
+            "slo = []\n".to_owned(),
+            format!("{slo}namespace2 = 1\n"),
+            format!("{slo}platform = \"ecs\"\n"),
+            format!("{slo}interval_secs = 601\n"),
+            format!("{slo}rollout_timeout_secs = 0\n"),
+            format!("{slo}ca_data = \"no base64!\"\n"),
+            "slo = [{ name = \"e\", query = \"x\", max = nan }]\n".to_owned(),
+            "slo = [{ name = \"e\", query = \" \", max = 1.0 }]\n".to_owned(),
+            "slo = [{ name = \"e\", query = \"x\", max = 1.0 }, { name = \"e\", query = \"y\", max = 1.0 }]\n"
+                .to_owned(),
+        ] {
+            assert!(parse_role(&canary(&bad), "r").is_err(), "{bad}");
+        }
+        for (field, value) in [
+            ("namespace", "Prod"),
+            ("namespace", "a'b"),
+            ("namespace", "-x"),
+            ("deployment", "api;id"),
+            ("server", "http://k8s.example"),
+            ("server", "https://k8s.example/'x"),
+            ("server", "https://"),
+            ("credential", "K8S"),
+            ("credential", "-x"),
+        ] {
+            let original = [
+                ("namespace", "prod"),
+                ("deployment", "api"),
+                ("server", "https://k8s.example:6443"),
+                ("credential", "k8s-prod"),
+            ]
+            .into_iter()
+            .find(|(f, _)| *f == field)
+            .unwrap()
+            .1;
+            let src = canary(slo).replace(
+                &format!("{field} = \"{original}\""),
+                &format!("{field} = {}", toml::Value::String(value.into())),
+            );
+            assert_ne!(src, canary(slo));
+            assert!(parse_role(&src, "r").is_err(), "{field} = {value:?}");
+        }
     }
 
     /// E8-S7: un glob en `forbidden_paths` nunca coincide con `path_matches` (compara rutas

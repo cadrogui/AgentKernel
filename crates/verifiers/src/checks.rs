@@ -68,7 +68,8 @@ impl Verifier for CommandCheck {
 /// repo (ADR-0042). Nunca se resuelve al verificar: para entonces el agente controla las ramas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BasePin {
-    /// Id del commit (40 o 64 hex, en minúsculas).
+    /// Id del commit (40 o 64 hex, en minúsculas) de un `diff`, o la revisión del deployment
+    /// de un canary (E8-S2).
     Pinned(String),
     /// No se pudo fijar (sin repo al empezar, base inexistente): el diff falla cerrado.
     Unpinned(String),

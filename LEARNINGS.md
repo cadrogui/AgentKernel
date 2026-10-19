@@ -1636,3 +1636,46 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: un estado de reintento de un solo hueco solo lo consume o lo reemplaza el camino que reintenta; los envíos de otro camino (digest, que no se reintenta) lo dejan intacto. Un test intercala el otro envío entre el fallo y el reintento.
 - Trigger: un `Option<...>` de "pendiente" en un canal o cliente usado desde más de una rama de un `select!`.
 - Aplicaciones: 1 (QA E7-S6)
+
+### L-630 · Un test que corta "a los N ms" depende de cuánto tardó lo de antes · 2026-10-19 · estado: ACTIVA
+- Síntoma: en E8-S2, el test del lease perdido en medio de la ventana del canary activaba la cancelación con un `sleep(1500 ms)` lanzado al empezar. Aislado pasaba; con la suite en paralelo, fijar la revisión tardó más y la cancelación llegó antes de verificar: el check salió `verification_lost` sin causa y el test falló.
+- Causa raíz: el disparador medía tiempo de pared desde el inicio del test, no un punto del flujo bajo prueba.
+- Regla: para cortar algo "en medio de X", disparar desde un hito de X (la segunda consulta al SLO falso, un archivo que escribe el falso), nunca con un temporizador desde el inicio del test.
+- Trigger: `tokio::spawn(async { sleep(..).await; flag.cancel() })` o similar en un test.
+- Aplicaciones: 1 (E8-S2)
+
+### L-631 · Con `deny_unknown_fields`, un test negativo que agrega un campo pasa por el motivo equivocado · 2026-10-19 · estado: ACTIVA
+- Síntoma: en E8-S2, el test de valores inválidos del spec del canary reemplazaba `campo = ` por `campo = <malo>\n_old_campo = `. Todos los casos fallaban al parsear, pero por el campo desconocido `_old_*`, no por la validación que se quería probar.
+- Causa raíz: el caso negativo cambiaba dos cosas a la vez y el parser rechaza la primera que ve.
+- Regla: un caso negativo cambia solo el valor bajo prueba (reemplazar la línea entera `campo = "original"`) y verifica que el texto cambió (`assert_ne!` contra el válido); el válido tiene que pasar en el mismo test.
+- Trigger: tests de `parse_*` que construyen variantes inválidas por reemplazo de texto sobre un spec con `deny_unknown_fields`.
+- Aplicaciones: 1 (E8-S2)
+
+### L-632 · En zsh, `grep --include=*.rs` sin comillas falla con "no matches found" · 2026-10-19 · estado: ACTIVA
+- Síntoma: un `grep -rn ... --include=*.rs` no corrió y el comando siguiente de la cadena tampoco.
+- Causa raíz: la shell del entorno es zsh, que expande el glob antes que `grep` y aborta si no hay coincidencias en el directorio actual.
+- Regla: los globs que son argumentos de un programa van entre comillas (`--include='*.rs'`).
+- Trigger: cualquier glob en un argumento de `grep`, `find -name` o `rg -g`.
+- Aplicaciones: 1 (E8-S2)
+
+
+### L-700 · Lo que se fija "antes de la corrida" sobre un sistema externo no se hereda al reanudar · 2026-10-19 · estado: ACTIVA
+- Síntoma (QA de E8-S2): una corrida que reanudaba usaba la revisión del canary fijada por la dueña del directorio; tras un primer `rollout undo` (que en Kubernetes renumera la revisión destino), el segundo rollback iba a una revisión que ya no existe y dejaba puesto el deploy roto.
+- Causa raíz: el reuso de `base_pins` en la reanudación (E4-S4) es correcto para el `diff` (el repo es el del directorio), y el canary se sumó a la misma rama sin preguntar si su base vive en el directorio o fuera de él.
+- Regla: una base que describe un sistema externo (clúster, forja, nube) se fija en cada corrida; solo lo que vive en el workspace se hereda de la dueña. El test cubre la reanudación (`a_resumed_run_pins_the_canary_again`).
+- Trigger: un verificador nuevo con `pin_base`, o cualquier dato que se reusa de `workspace_run_id`.
+- Aplicaciones: 1 (QA E8-S2)
+
+### L-701 · Un CLI que corre con credenciales de la plataforma no lee el HOME del agente · 2026-10-19 · estado: ACTIVA
+- Síntoma (QA de E8-S2): en modo host el `kubectl` del canary corría con `HOME=<run>/.home`; un `~/.kube/kuberc` del agente (kubectl ≥ 1.34 lo lee por defecto) podía agregar `--dry-run` a `rollout undo` y el rollback "salía bien" sin revertir.
+- Causa raíz: fijar `KUBECONFIG` parecía suficiente; los CLIs leen más cosas del HOME (preferencias, alias, cachés).
+- Regla: todo CLI que la plataforma corre con una credencial suya lleva `HOME` y las variables de preferencias/caché (`KUBERC=off`, `KUBECACHEDIR`) apuntando a un directorio temporal propio; el falso del test lo exige.
+- Trigger: el verificador o el worker invocan `kubectl`, `gh`, `aws`, `terraform` o similares dentro del sandbox.
+- Aplicaciones: 1 (QA E8-S2)
+
+### L-702 · Los mensajes de error de serde citan valores de la entrada · 2026-10-19 · estado: ACTIVA
+- Síntoma (QA de E8-S2): `deployment ilegible: invalid type: string "<token>"` salía del verificador sin redactar hacia el evento `deploy.*` (la suite solo redacta la evidencia).
+- Causa raíz: se redactaba `stderr`, pero el error de parseo nace del `stdout` crudo.
+- Regla: un error de parseo de una salida externa se redacta antes de salir del componente, igual que la salida misma.
+- Trigger: `serde_json::from_*` sobre salida de un proceso del sandbox cuyo error se guarda o se emite.
+- Aplicaciones: 1 (QA E8-S2)

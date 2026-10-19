@@ -14,6 +14,7 @@ pub mod approvals;
 mod breaker;
 mod clock;
 mod declared;
+pub mod deploys;
 pub mod efficiency;
 pub mod failover;
 mod liveness;

@@ -34,6 +34,9 @@ fn deps(base_url: &str) -> SuiteDeps {
         default_timeout: Duration::from_secs(10),
         checks: Arc::new(GithubApi::new(base_url, Some("ghs_token".into())).unwrap()),
         ci_poll_interval: Duration::from_millis(50),
+        slo: None,
+        credentials: None,
+        deploys: None,
     }
 }
 
