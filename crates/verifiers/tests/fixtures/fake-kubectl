@@ -19,6 +19,11 @@ if [ -n "${AK_CANARY_TOKEN:-}" ]; then
     echo "AK_CANARY_TOKEN visible para kubectl" >&2
     exit 90
 fi
+# Ni el kuberc ni el caché del HOME del agente (QA de E8-S2).
+if [ "${KUBERC:-}" != off ] || [ "${HOME:-}/config" != "${KUBECONFIG:-}" ]; then
+    echo "kubectl leería el HOME del agente" >&2
+    exit 91
+fi
 want=$(cat "$st/token")
 if ! grep -q "token: \"$want\"" "${KUBECONFIG:-/nonexistent}" 2>/dev/null; then
     echo "error: You must be logged in to the server (Unauthorized)" >&2

@@ -213,8 +213,10 @@ impl DeploymentState {
     }
 
     /// Las probes de Kubernetes, agregadas por el controlador: todo actualizado y disponible.
+    /// Un deployment sin réplicas no tiene nada que observar: no está listo (QA de E8-S2).
     pub fn ready(&self) -> bool {
-        self.observed_generation >= self.generation
+        self.replicas >= 1
+            && self.observed_generation >= self.generation
             && self.updated >= self.replicas
             && self.available >= self.replicas
             && self.unavailable == 0
@@ -394,6 +396,9 @@ impl CanaryCheck {
 
     /// Script del sandbox: kubeconfig temporal (0600) con el token de la variable, que se borra
     /// del entorno antes de `kubectl`. `printf` es un builtin: el token no aparece en argv.
+    /// `HOME`, `KUBERC` y `KUBECACHEDIR` apuntan al directorio temporal (QA de E8-S2): en modo
+    /// host el `HOME` es el del agente, y un `~/.kube/kuberc` suyo podría agregar flags por
+    /// defecto (`--dry-run` en `rollout undo`) o un caché de discovery envenenado.
     fn script(&self, args: &[String], request_timeout: Duration) -> String {
         let mut s = String::from(
             "set -u\numask 077\nd=$(mktemp -d) || exit 97\ntrap 'rm -rf \"$d\"' EXIT\n",
@@ -414,7 +419,7 @@ impl CanaryCheck {
         ));
         s.push_str(&format!("unset {CANARY_TOKEN_ENV}\n"));
         s.push_str(&format!(
-            "KUBECONFIG=\"$d/config\" kubectl --request-timeout={}s",
+            "HOME=\"$d\" KUBERC=off KUBECACHEDIR=\"$d/cache\" KUBECONFIG=\"$d/config\" kubectl --request-timeout={}s",
             request_timeout.as_secs().max(1)
         ));
         for arg in args {
@@ -861,6 +866,12 @@ mod tests {
         degraded.unavailable = 1;
         assert!(matches!(
             judge(&sample(Ok(degraded), ok(0.0)), 4, &slos),
+            Some(Cause::NotReady { .. })
+        ));
+        let mut empty = state(4);
+        (empty.replicas, empty.updated, empty.available) = (0, 0, 0);
+        assert!(matches!(
+            judge(&sample(Ok(empty), ok(0.0)), 4, &slos),
             Some(Cause::NotReady { .. })
         ));
         let mut stale = state(4);
