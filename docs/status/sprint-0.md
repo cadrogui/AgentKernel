@@ -547,3 +547,11 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - E4-S7, failover a la API, apagado por defecto (ADR-0059, L-640+, 2026101807xxxx, 5472).
 - **Incidente:** los coders de E3-S4 y E8-S2 se cortaron tres veces cada uno por el watchdog del stream (600 s sin progreso). Se detienen. E8-S2 dejó sin commitear `migrations/20261018060000_canary_credentials.sql` en su worktree; E3-S4 no dejó cambios. Se retoman más tarde, de a uno.
 - **Causa de los cortes:** E4-S7 terminó con "Your computer went to sleep mid-response". El Mac se durmió de madrugada y los watchdogs de E3-S4 y E8-S2 fueron el mismo efecto. Las tres historias quedan sin terminar y sin cambios relevantes. Para dejar agentes corriendo de noche hay que impedir que el Mac duerma (por ejemplo, `caffeinate -dimsu` en una terminal mientras dure el trabajo).
+
+### 2026-10-19 (se retoma el punto 1: lo que falta de la fase 1; uso semanal 59 %, sesión 4 %)
+- El usuario quiere ver cuánto consume. Primera ola de 3 historias:
+  - E4-S7, reintento en el worktree limpio (5472);
+  - E7-S4 comandos y texto libre (ADR-0060, L-650+, 2026101908xxxx, 5473);
+  - E7-S6 Telegram (ADR-0061, L-660+, 2026101909xxxx, 5474).
+- E3-S4 y E8-S2 van después, según cómo dé el consumo. El techo es 70 % semanal.
+- **Ola 1:** se commitearon E4-S7 (`eff3f06`), E7-S6 (`aacc0b8`) y E7-S4 (`2d2476c`) cuando el usuario desbloqueó GPG. Se lanzaron sus QA (5475, 5476 y 5477). Consumo de los 3 coders: semana del 59 % al 62 %, sesión del 4 % al 25 %. Disco: 331 GB libres.
