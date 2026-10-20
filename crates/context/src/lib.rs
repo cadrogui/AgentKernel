@@ -28,7 +28,7 @@ pub use compiler::{
 };
 pub use providers::{
     CoveredEvents, IssueTask, L0Provider, L1Provider, L2Provider, PreviousHandoff, ProjectBrief,
-    ProjectIdentity, RoleCharter, RoleIdentity, RoleTools,
+    ProjectIdentity, RoleCharter, RoleIdentity, RoleTools, WorldFacts,
 };
 pub use render::{BreakpointPolicy, NoBreakpoints, PrefixBreakpoints, PromptBlock, RenderedPrompt};
 pub use role::{LayerBudgets, PREFIX_CEILING_TOKENS, RoleContext};

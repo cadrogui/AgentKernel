@@ -4,7 +4,8 @@
 //! ingress bajo `/hooks` (E1-S2..S4, ADR-0023) y, en segundo plano, el relay del outbox, el
 //! router como consumidor del bus (E1-S5, E2-S1, ADR-0020) con su reconciliador (ADR-0031) y
 //! los hooks salientes (E12-S4, ADR-0032), el chequeo semanal de retiro de modelos (E5-S5,
-//! ADR-0036 §3) y el digest diario de eficiencia (E5-S4, ADR-0056).
+//! ADR-0036 §3), el digest diario de eficiencia (E5-S4, ADR-0056) y el consumidor del modelo del
+//! mundo (E12-S5, ADR-0067). `world-rebuild` reconstruye esa proyección desde el log.
 
 mod retirement;
 
@@ -55,10 +56,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let command = std::env::args().nth(1);
     if !matches!(
         command.as_deref(),
-        None | Some("serve") | Some("migrate") | Some("openapi")
+        None | Some("serve") | Some("migrate") | Some("openapi") | Some("world-rebuild")
     ) {
         return Err(format!(
-            "subcomando desconocido {command:?}; uso: ak-server [serve | migrate | openapi]"
+            "subcomando desconocido {command:?}; uso: ak-server [serve | migrate | openapi | world-rebuild]"
         )
         .into());
     }
@@ -77,6 +78,18 @@ async fn run() -> Result<(), Box<dyn Error>> {
     }
     // El server nunca administra API keys (ADR-0024): ni la URL del rol en el entorno.
     ak_store::forbid_admin_url_in_env()?;
+    if command.as_deref() == Some("world-rebuild") {
+        // Reconstruye el modelo del mundo del tenant interno desde el log (ADR-0067): la
+        // proyección es de la app, el log no se toca.
+        let pool = ak_store::connect(&DbConfig::app_from_env()?).await?;
+        ak_store::verify_app_privileges(&pool).await?;
+        let rebuilt = ak_worldmodel::rebuild(&pool, ak_domain::TenantId::INTERNAL).await?;
+        println!(
+            "ak-server world-rebuild: {} evento(s), digest {}",
+            rebuilt.events, rebuilt.digest
+        );
+        return Ok(());
+    }
     // Una regla inválida o una tabla ausente impiden arrancar (E2-S1). Por defecto, la tabla de
     // producción `policies/routing.toml` (D4).
     let routing_file = std::env::var("AK_ROUTING_FILE")
@@ -440,6 +453,18 @@ fn spawn_bus(
         bus::run_consumer(
             &consumer_pool,
             &HooksConsumer,
+            i64::from(BUS_BATCH),
+            HOOKS_CATCH_UP,
+            until_stopped(rx),
+        )
+        .await
+    }));
+    let world_pool = pool.clone();
+    let rx = stopped.clone();
+    tasks.push(tokio::spawn(async move {
+        bus::run_consumer(
+            &world_pool,
+            &ak_worldmodel::WorldConsumer,
             i64::from(BUS_BATCH),
             HOOKS_CATCH_UP,
             until_stopped(rx),
