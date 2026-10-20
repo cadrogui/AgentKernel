@@ -2136,3 +2136,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: resolver un conflicto anidado con `git merge-file` de tres versiones limpias (el último commit propio antes del merge roto, la base y main), no a mano sobre el archivo con marcadores; y el chequeo de marcadores corre antes de todo commit de merge.
 - Trigger: un `git merge` con conflictos en documentación, o un `<<<<<<<` que aparece en `git show HEAD:<archivo>`.
 - Aplicaciones: 1 (QA E12-S1)
+
+### L-960 · Supuse que `-20251001` no era un id con fecha y escribí la aserción al revés · 2026-10-20 · estado: ACTIVA
+- Síntoma (E11-S2): el primer borrador del test de `resolve_profiles` afirmaba que `haiku-20251001` no cubría al alias `haiku`; con la regla `-AAAAMMDD` (8 dígitos) sí lo cubre. Lo vi al releer, antes de correrlo.
+- Causa raíz: escribí la expectativa de memoria y no contra la función que define "cubrir" (`model_covers`, la misma de `ak_ledger::retirement::covers`).
+- Regla: en un test de una regla de formato, cada caso negativo lleva un valor que viola la regla de forma visible (un dígito de menos, una letra) y un comentario de qué parte viola.
+- Trigger: un test con ids con fecha, sufijos o alias de modelos.
+- Aplicaciones: 1 (E11-S2)
+
+### L-961 · Dos ramas que agregan una frase a la misma línea gigante del README chocan siempre · 2026-10-20 · estado: ACTIVA
+- Síntoma (E11-S2): la línea de "Variables del worker" del README (≈ 7 KB en una sola línea) chocó con E12-S1 al integrar main, aunque cada rama agregó una frase distinta.
+- Causa raíz: git resuelve por línea; un párrafo de una línea es un único punto de conflicto para todas las historias que documentan una variable.
+- Regla: al resolver, tomar la versión de main y reinsertar la frase propia con un `replace` con `assert` sobre un ancla de main (L-811), nunca elegir un lado. A futuro, conviene partir ese párrafo en una lista de una variable por línea (propuesta para el coordinador).
+- Trigger: conflicto en `README.md` sobre "Variables del worker".
+- Aplicaciones: 1 (E11-S2)
