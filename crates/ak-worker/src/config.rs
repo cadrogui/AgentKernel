@@ -241,6 +241,9 @@ pub struct WorkerConfig {
     /// `<AK_POLICIES_DIR>/own_loop.toml`, protegido). Sin el archivo, apagado: un rol con un perfil
     /// `own_loop` no carga.
     pub own_loop: ak_drivers::OwnLoopConfig,
+    /// Experimentos A/B por rol (E13-S2, ADR-0073): `AK_EXPERIMENTS_FILE` (protegido; sin la
+    /// variable, ninguno). Se validan contra los roles en `Worker::new`.
+    pub experiments: crate::experiments::Experiments,
 }
 
 impl WorkerConfig {
@@ -589,7 +592,16 @@ impl WorkerConfig {
             }
         };
         let own_loop = load_own_loop(get("AK_OWN_LOOP_FILE"), &policies_dir)?;
+        let experiments = match get("AK_EXPERIMENTS_FILE") {
+            None => crate::experiments::Experiments::default(),
+            Some(path) => crate::experiments::Experiments::load(std::path::Path::new(&path))
+                .map_err(|value| ConfigError::Invalid {
+                    name: "AK_EXPERIMENTS_FILE",
+                    value,
+                })?,
+        };
         Ok(Self {
+            experiments,
             tools,
             own_loop,
             resume_max_context_tokens,

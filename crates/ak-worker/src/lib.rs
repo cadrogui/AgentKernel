@@ -10,6 +10,7 @@ pub mod activity;
 pub mod budget;
 mod canary;
 pub mod config;
+pub mod experiments;
 mod memory;
 mod merge;
 pub mod skills;
@@ -332,6 +333,13 @@ pub struct Worker {
     contexts: BTreeMap<String, (RoleContext, PinnedL0)>,
     /// `[[verifiers]]` de cada rol (E8-S1, ADR-0042), validados al cargar.
     verifier_specs: BTreeMap<String, Vec<VerifierSpec>>,
+    /// Experimento activo de cada rol (E13-S2, ADR-0073) y la variante cargada de cada brazo que
+    /// no es `control`, por `(rol, brazo)`. Vacíos sin `AK_EXPERIMENTS_FILE`.
+    experiments: BTreeMap<String, experiments::ExperimentSpec>,
+    variants: BTreeMap<(String, String), Variant>,
+    /// Brazo de la corrida en curso (si no es `control`): las búsquedas por rol de esa corrida
+    /// usan la variante. Lo fija `run_job` y vale solo para ese `run_id`.
+    current_arm: Option<(RunId, String)>,
     suite_deps: SuiteDeps,
     compiler: ContextCompiler,
     cap_logged_since: Option<DateTime<Utc>>,
@@ -460,6 +468,8 @@ impl Worker {
         let mut contexts = BTreeMap::new();
         let mut verifier_specs = BTreeMap::new();
         let mut merge_specs = BTreeMap::new();
+        let mut variants = BTreeMap::new();
+        let mut active_experiments = BTreeMap::new();
         for path in role_files(&config.roles_dir)? {
             let role = factory.load_role_file(&path)?;
             let context = RoleContext::load_file(&path)?;
@@ -505,6 +515,14 @@ impl Worker {
                     "plan de herramientas del perfil"
                 );
             }
+            if let Some(spec) = config.experiments.active_for(&role.name) {
+                for (arm, variant) in load_variants(&factory, &compiler, &path, &pinned, spec)? {
+                    let probe = Arc::clone(&variant.role);
+                    tokio::task::spawn_blocking(move || probe.health_check()).await??;
+                    variants.insert((role.name.clone(), arm), variant);
+                }
+                active_experiments.insert(role.name.clone(), spec.clone());
+            }
             contexts.insert(role.name.clone(), (context, pinned));
             if role.profiles.len() > 1 {
                 tracing::warn!(
@@ -522,6 +540,20 @@ impl Worker {
             return Err(WorkerError::Roles {
                 path: config.roles_dir.display().to_string(),
                 message: "no hay ningún rol (*.toml)".to_owned(),
+            });
+        }
+        if let Some(spec) = config
+            .experiments
+            .all()
+            .iter()
+            .find(|s| s.enabled && !roles.contains_key(&s.role))
+        {
+            return Err(WorkerError::Roles {
+                path: config.roles_dir.display().to_string(),
+                message: format!(
+                    "experimento {:?}: el rol {:?} no está cargado",
+                    spec.id, spec.role
+                ),
             });
         }
         // Credenciales que pide la plataforma después de la corrida (merge, E8-S5) o para un
@@ -645,6 +677,9 @@ impl Worker {
             tools: tools::ToolRunner::default(),
             tool_ctx,
             verifier_specs,
+            experiments: active_experiments,
+            variants,
+            current_arm: None,
             suite_deps,
             objectives,
             objectives_due: Instant::now(),
@@ -1314,6 +1349,54 @@ impl Worker {
         }
     }
 
+    /// Brazo del experimento activo del rol para el issue de la corrida (E13-S2). Lo registra en
+    /// `runs` y devuelve el rol del brazo si no es `control`.
+    async fn assign_arm(&mut self, lease: &Lease) -> Result<Option<Arc<Role>>, WorkerError> {
+        self.current_arm = None;
+        let Some(spec) = self.experiments.get(&lease.role) else {
+            return Ok(None);
+        };
+        let arm = spec.assignment.assign(lease.issue_id).to_owned();
+        {
+            let mut conn = self.pool.acquire().await?;
+            ak_store::experiments::set_arm(&mut conn, lease.run_id, &spec.id, &arm).await?;
+        }
+        tracing::info!(
+            run_id = %lease.run_id,
+            issue_id = %lease.issue_id,
+            role = %lease.role,
+            experiment = %spec.id,
+            arm = %arm,
+            "brazo del experimento asignado"
+        );
+        if arm == ak_domain::experiment::CONTROL_ARM {
+            return Ok(None);
+        }
+        let role = Arc::clone(
+            &self
+                .variants
+                .get(&(lease.role.clone(), arm.clone()))
+                .expect("cada brazo del experimento activo se cargó al arrancar")
+                .role,
+        );
+        self.current_arm = Some((lease.run_id, arm));
+        Ok(Some(role))
+    }
+
+    /// Contexto del rol para la corrida: el de su brazo si corre con uno (E13-S2), si no el del
+    /// rol.
+    fn context_of(&self, lease: &Lease) -> Option<&(RoleContext, PinnedL0)> {
+        let variant = match &self.current_arm {
+            Some((run, arm)) if *run == lease.run_id => {
+                self.variants.get(&(lease.role.clone(), arm.clone()))
+            }
+            _ => None,
+        };
+        variant
+            .map(|v| &v.context)
+            .or_else(|| self.contexts.get(&lease.role))
+    }
+
     fn recovery_context(&self, c: &RecoveryCandidate) -> LedgerContext {
         match self.roles.get(&c.role) {
             Some(role) => c
@@ -1388,6 +1471,9 @@ impl Worker {
                     id: lease.issue_id.as_uuid(),
                 })?
         };
+        // Experimento A/B del rol (E13-S2, ADR-0073): el brazo sale del hash del issue, queda en la
+        // corrida y, si no es `control`, la corrida usa el rol del brazo.
+        let role = self.assign_arm(&lease).await?.unwrap_or(role);
         // Aprobación R3 concedida (E6-S3): se entrega a esta corrida y a ninguna otra (un solo
         // uso, ADR-0062). Antes de compilar (L2 dice qué se aprobó), de pedir credenciales y de
         // escribir `pep.json`, que salen de esto y no de `approved`.
@@ -1460,7 +1546,7 @@ impl Worker {
         let recall_db = previous_tool
             .as_ref()
             .and_then(|t| tools::recall_db_for(&self.config.workspaces_dir, t.run_id));
-        let tool_plan = self.tool_plan(&role, &profile_name);
+        let tool_plan = self.tool_plan(&lease, &role, &profile_name);
         let own_loop = role
             .profile(&profile_name)
             .is_some_and(|p| p.spec().harness == ak_drivers::HarnessKind::OwnLoop);
@@ -2481,10 +2567,9 @@ impl Worker {
 
     /// Plan de herramientas del perfil que corre (E10-S3, ADR-0066): depende solo del rol y de la
     /// capacidad `tool_search` del perfil, así la lista visible es la misma en cada corrida.
-    fn tool_plan(&self, role: &Role, profile: &str) -> ToolPlan {
+    fn tool_plan(&self, lease: &Lease, role: &Role, profile: &str) -> ToolPlan {
         let (context, _) = self
-            .contexts
-            .get(&role.name)
+            .context_of(lease)
             .expect("cada rol cargado tiene su contexto");
         let profile = role.profile(profile).unwrap_or_else(|| first_profile(role));
         context.tool_plan(ToolSearch::from_capability(
@@ -2501,8 +2586,7 @@ impl Worker {
         profile: &str,
     ) -> Result<SessionSetup, WorkerError> {
         let (_, pinned) = self
-            .contexts
-            .get(&lease.role)
+            .context_of(lease)
             .expect("cada rol cargado tiene su contexto");
         let (job, previous) = {
             let mut conn = self.pool.acquire().await?;
@@ -2645,7 +2729,7 @@ impl Worker {
     /// Registra qué skills leyó la corrida (E10-S2), desde el stream del spool. Un fallo no
     /// cambia el resultado: solo alimenta la regla de promoción.
     async fn record_skill_loads(&self, lease: &Lease, paths: &RunPaths) {
-        let Some((context, _)) = self.contexts.get(&lease.role) else {
+        let Some((context, _)) = self.context_of(lease) else {
             return;
         };
         if skills::on_demand(context).next().is_none() {
@@ -2770,8 +2854,7 @@ impl Worker {
             memory_run,
         } = extras;
         let (role, pinned) = self
-            .contexts
-            .get(&lease.role)
+            .context_of(lease)
             .expect("cada rol cargado tiene su contexto");
         let mut conn = self.pool.acquire().await?;
         let job = jobs::get(&mut conn, lease.job_id)
@@ -3035,10 +3118,7 @@ impl Worker {
         issue: &issues::IssueRecord,
         paths: &RunPaths,
     ) -> Result<Option<memory::MemoryRun>, WorkerError> {
-        let enabled = self
-            .contexts
-            .get(&lease.role)
-            .is_some_and(|(role, _)| role.memory);
+        let enabled = self.context_of(lease).is_some_and(|(role, _)| role.memory);
         if !enabled {
             return Ok(None);
         }
@@ -3193,10 +3273,7 @@ impl Worker {
 
     /// Valida las líneas `AK-WORLD-ASSERT` del texto final y las deja en el log (ADR-0067 §3).
     async fn record_world_asserts(&self, lease: &Lease, text: &str) {
-        let enabled = self
-            .contexts
-            .get(&lease.role)
-            .is_some_and(|(role, _)| role.world);
+        let enabled = self.context_of(lease).is_some_and(|(role, _)| role.world);
         let parsed = ak_worldmodel::facts::parse(text, enabled);
         let asserts = ak_scheduler::world::WorldAsserts {
             accepted: parsed
@@ -3424,7 +3501,7 @@ impl Worker {
                 .map_err(|e| io(&memory::outbox_dir(&paths.workdir), e))?;
         }
         // Cuerpos de las skills bajo demanda (E10-S2): en `input/`, nunca en el `cwd`.
-        if let Some((context, _)) = self.contexts.get(&lease.role) {
+        if let Some((context, _)) = self.context_of(lease) {
             skills::write_bodies(context, &paths.input)
                 .map_err(|e| io(&paths.input.join(skills::INPUT_DIR), e))?;
         }
@@ -4383,6 +4460,74 @@ fn failover_policies(
             max_runs_per_hold: policy.max_runs_per_hold,
         })
         .collect()
+}
+
+/// Rol de un brazo de experimento (E13-S2): el TOML del rol con los `overrides` del brazo,
+/// cargado con la fábrica y el compilador de siempre.
+struct Variant {
+    role: Arc<Role>,
+    context: (RoleContext, PinnedL0),
+}
+
+/// Carga cada brazo que no es `control` del experimento activo del rol. Falla si un brazo cambia
+/// L0 sin declararlo (`changes_l0`) o lo declara sin cambiarlo: L0 sigue siendo una por rol y
+/// brazo, y que un brazo parta el cache del rol queda explícito (ADR-0025, ADR-0064).
+fn load_variants(
+    factory: &ProfileFactory,
+    compiler: &ContextCompiler,
+    path: &Path,
+    base: &PinnedL0,
+    spec: &experiments::ExperimentSpec,
+) -> Result<Vec<(String, Variant)>, WorkerError> {
+    let invalid = |message: String| WorkerError::Roles {
+        path: path.display().to_string(),
+        message: format!("experimento {:?}: {message}", spec.id),
+    };
+    let src = std::fs::read_to_string(path).map_err(|e| invalid(e.to_string()))?;
+    let skills_dir = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(ak_context::SKILLS_DIR);
+    let mut out = Vec::new();
+    for arm in spec
+        .arms
+        .iter()
+        .filter(|a| a.name != ak_domain::experiment::CONTROL_ARM)
+    {
+        let merged = experiments::apply_overrides(&src, &arm.overrides)
+            .map_err(|e| invalid(format!("brazo {:?}: {e}", arm.name)))?;
+        let origin = format!("{}#{}:{}", path.display(), spec.id, arm.name);
+        let role = factory.load_role_str(&merged, &origin)?;
+        let context = RoleContext::parse_with_skills(&merged, &origin, Some(&skills_dir))?;
+        let pinned = compiler.check_role(&context)?;
+        let changed = pinned.hash != base.hash;
+        if changed != arm.changes_l0 {
+            return Err(invalid(format!(
+                "el brazo {:?} {} L0 (hash {} contra {} del rol) y declara changes_l0 = {}",
+                arm.name,
+                if changed { "cambia" } else { "no cambia" },
+                pinned.hash,
+                base.hash,
+                arm.changes_l0
+            )));
+        }
+        tracing::info!(
+            role = %role.name,
+            experiment = %spec.id,
+            arm = %arm.name,
+            l0_hash = %pinned.hash,
+            changes_l0 = changed,
+            "brazo de experimento cargado"
+        );
+        out.push((
+            arm.name.clone(),
+            Variant {
+                role: Arc::new(role),
+                context: (context, pinned),
+            },
+        ));
+    }
+    Ok(out)
 }
 
 fn role_files(dir: &Path) -> Result<Vec<std::path::PathBuf>, WorkerError> {

@@ -121,6 +121,25 @@ pub fn bucket(experiment: &str, issue: IssueId) -> u64 {
     h ^ (h >> 31)
 }
 
+/// Hechos de un issue de la muestra de un experimento: los llena la función SQL
+/// `experiment_issues` (`ak_store::experiments::issue_facts`) y los analiza
+/// `ak_ledger::experiments::analyze`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueFacts {
+    pub issue: IssueId,
+    /// Brazos con que corrió (más de uno = mezclado).
+    pub arms: Vec<String>,
+    /// Corridas del issue sin este experimento.
+    pub runs_outside: i64,
+    /// Estado actual del issue (`issue_state` como texto).
+    pub state: String,
+    pub runs: i64,
+    pub weighted_tokens: i64,
+    pub prompt_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub l0_hashes: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

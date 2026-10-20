@@ -16,6 +16,7 @@ pub mod checkpoints;
 mod codec;
 pub mod credentials;
 pub mod events;
+pub mod experiments;
 pub mod failover;
 pub mod hooks;
 pub mod incidents;
