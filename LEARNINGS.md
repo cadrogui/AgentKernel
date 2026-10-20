@@ -1974,3 +1974,18 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: la condición que una actualización concurrente puede invalidar va como comparación directa sobre la columna de la fila (`last_used_at <= corte`, con el corte calculado antes en su propia sentencia); la subconsulta queda solo para desempates. Test con dos conexiones: una transacción abierta tocando la fila, la otra bloqueada (esperar `wait_event_type = 'Lock'` en `pg_stat_activity`, sin sleeps fijos), commit, y comprobar que la fila sigue; correrlo contra la versión vieja para ver que falla.
 - Trigger: un DELETE o UPDATE de mantenimiento (retención, poda, LRU) cuyo criterio depende de otras filas que la app modifica en paralelo.
 - Aplicaciones: 1 (QA deuda-cache)
+
+### L-910 · Las reglas de alertas usaban un campo que el ingress nunca escribe y ninguna alerta real creaba issue · 2026-10-20 · estado: ACTIVA
+- Síntoma (E12-S2): el e2e del paquete de incidente no tenía corrida del rol `sre`: la alerta quedaba `rules.unmatched`. Las reglas `incident-critical` e `incident` tenían `body = "{payload.summary}"`; el ingress de Alertmanager guarda el resumen en `payload.annotations.summary`, y una plantilla con un campo ausente hace que la regla no aplique.
+- Causa raíz: los tests del worker y del modelo del mundo arman la alerta a mano con `summary` en la raíz del payload, así que nadie probó el router con lo que produce `normalize_alerts`.
+- Regla: toda regla de ruteo para una fuente con normalizador propio se prueba con un evento que sale de ese normalizador (`real_alertmanager_alerts_create_issues` en `crates/rules/tests/ingress_fixtures.rs`), en las dos tablas. Un campo opcional del tercero nunca va en `title`/`body` de una regla.
+- Trigger: una regla nueva o cambiada en `routing.toml` con plantillas `{payload.*}`; un test que arma a mano el payload de un evento de ingress.
+- Aplicaciones: 1 (E12-S2)
+
+### L-911 · Una aserción "el texto no tiene la cerca" confundía el paquete con su render en L2 · 2026-10-20 · estado: ACTIVA
+- Síntoma: el test del paquete afirmaba que el texto no contenía `~~~~`, y una línea de log hostil lo contenía (correcto: escapar es de `Section::fenced`).
+- Causa raíz: probé la propiedad en la capa equivocada; el paquete es dato crudo, la cerca la pone el compilador.
+- Regla: la prueba de que un dato no rompe la cerca se hace sobre `Section::fenced(...).text()` (o el L2 compilado), contando un solo `~~~~ fin:<tipo>`.
+- Trigger: un test de "no inyecta" sobre texto que después va cercado.
+- Aplicaciones: 1 (E12-S2)
+

@@ -968,7 +968,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un pipeline fallido, cuando se procesa, entonces dispara el mismo flujo que `check_suite.completed` fallido (test de paridad).
 - Fuera de alcance: GitLab self-managed con configuraciones especiales.
 
-### E12-S2 · Enriquecimiento de incidentes
+### E12-S2 · Enriquecimiento de incidentes (hecha 2026-10-20, ADR-0070)
 - Fase 2 / Sprint 6 · 8 puntos · Depende de: E1-S3, E12-S5
 - Rust, `crates/rules`
 - Patrón: Content Enricher

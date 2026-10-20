@@ -13,7 +13,7 @@ La decisión de diseño que pesa es **cuándo** se arma. Un consumidor del bus q
 - El worker, en `compile_context`, si el rol tiene `[context] incident = true` y el evento de origen del issue es `alert.firing` de `alertmanager` o `grafana`, busca el paquete en `incident_packages` (clave `issue_id`); si no hay, lo arma con `ak_enricher::build` y lo guarda (`ON CONFLICT DO NOTHING`: si dos workers compiten, gana el primero y el otro relee). Los wakes siguientes reusan el guardado: una sola ronda de llamadas externas por issue y el mismo dato en cada corrida.
 - Así el paquete está siempre presente en el primer wake, sin carrera y sin tocar el predicado de despacho. El costo es que la primera corrida espera al armado, acotado a 10 s por código.
 - Se guarda aunque una fuente haya fallado (con el motivo): reintentar en cada wake multiplicaría las llamadas externas. No hay kind nuevo: el paquete no es un evento y no despierta a nadie (invariante 2).
-- Va en L2 como sección `incident` (`dato:incidente`, prioridad 115, recortable) con un encabezado que dice qué es. L0 no cambia (invariante 4): la regla base ya dice que lo cercado es dato.
+- Va en L2 como sección `incident` (`dato:incidente`, prioridad 140, entre el handoff y el modelo del mundo, recortable) con un encabezado que dice qué es. L0 no cambia (invariante 4): la regla base ya dice que lo cercado es dato.
 - El código vive en un crate nuevo, `crates/enricher` (`ak-enricher`), del plano de control en `lint-arch` (BACKLOG lo ubicaba en `crates/rules`; el router no hace E/S externa y el paquete lo consume el worker). Depende de `ak-store`, `ak-worldmodel`, `ak-scheduler` (cliente de Prometheus) y `ak-context` (estimador de tokens); nunca de `ak-drivers`.
 
 ### 2. Contenido y fuentes
@@ -39,6 +39,7 @@ La decisión de diseño que pesa es **cuándo** se arma. Un consumidor del bus q
 `AK_PROMETHEUS_URL` (la misma de objetivos), `AK_LOKI_URL`, `AK_ENRICH_LOKI_QUERY`, `AK_ENRICH_CALL_TIMEOUT_MS`, `AK_ENRICH_DEADLINE_MS`. Sin Prometheus ni Loki el paquete se arma igual con lo del log y el modelo del mundo.
 
 ## Consecuencias
+- Las reglas `incident-critical` e `incident` de las dos tablas de ruteo usaban `body = "{payload.summary}"`, campo que el ingress de Alertmanager nunca escribe (el resumen va en `payload.annotations.summary`): una plantilla con un campo ausente hace que la regla no aplique, así que ninguna alerta real creaba issue. Se quitó el `body` y los `summary` apuntan a `payload.annotations.summary` (`policies/routing.toml` queda como borrador para revisión humana). Test: `real_alertmanager_alerts_create_issues`.
 - Migración `20261021020000_incident_packages` (la app tiene SELECT e INSERT; nadie la actualiza).
 - El rol `sre` necesita `[context] incident = true` para recibirlo: es un cambio en `roles/` y queda para revisión humana (invariante 7). El costo en tokens se medirá como experimento (E13-S2).
 - Sin worker no hay paquete; sin `ak-server` el modelo del mundo no avanza y el paquete trae menos deploys.
