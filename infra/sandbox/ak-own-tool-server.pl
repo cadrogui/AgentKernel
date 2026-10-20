@@ -6,6 +6,7 @@
 # Protocolo: una línea JSON por pedido en stdin y una por respuesta en stdout, en orden.
 #   pedido:    {"id":N,"op":"bash|read|write|edit|exit", ...}
 #   respuesta: {"id":N,"ok":true|false,"output":"...","exit":N|null,"truncated":true|false}
+#   aviso:     {"id":N,"pgid":P} por cada proceso que lanza (antes de la respuesta)
 # La decisión de política (PEP) ya ocurrió en el host antes de cada pedido: este proceso solo
 # ejecuta. La salida se recorta EN ORIGEN a --max-output bytes, sin cortar el pipe del comando.
 #
@@ -40,6 +41,7 @@ my $json = JSON::PP->new->ascii->canonical;
 # Los pedidos llegan como bytes UTF-8.
 my $json_in = JSON::PP->new->utf8;
 my $cwd = Cwd::getcwd();
+my $current_id;
 $| = 1;
 
 sub text {
@@ -81,6 +83,9 @@ sub run_capture {
     }
     close $out_w;
     close $in_r;
+    # El arnés anota el grupo: en modo host lo mata al terminar la corrida aunque este proceso
+    # ya no exista (lo que quede en segundo plano no sobrevive a la corrida).
+    print $json->encode({ id => $current_id, pgid => $pid }), "\n";
     if (defined $input && length $input) {
         local $SIG{PIPE} = "IGNORE";
         my $buf = $input;
@@ -312,6 +317,7 @@ while (my $line = <STDIN>) {
     }
     my $op = $req->{op} // "";
     last if $op eq "exit";
+    $current_id = $req->{id};
     my $handler = $ops{$op};
     if (!$handler) {
         reply($req->{id}, 0, "operación desconocida: $op", undef, 0);

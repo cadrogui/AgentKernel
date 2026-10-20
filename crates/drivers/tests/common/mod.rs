@@ -2,6 +2,8 @@
 //! `fixtures/fake-claude`: ningún test llama a un modelo.
 #![allow(dead_code)]
 
+pub mod fake_anthropic;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 

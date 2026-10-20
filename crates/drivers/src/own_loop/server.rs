@@ -27,6 +27,8 @@ const STDERR_WINDOW: usize = 16 * 1024;
 const DRAIN_GRACE: Duration = Duration::from_secs(5);
 /// Margen sobre el tope de una herramienta antes de dar por perdido al servidor.
 const RESPONSE_GRACE: Duration = Duration::from_secs(15);
+/// Tope de grupos anotados por corrida.
+const MAX_GROUPS: usize = 4096;
 
 /// Cómo terminó una espera.
 pub enum Wait {
@@ -46,6 +48,8 @@ pub struct ToolServer {
     rtk_gain: Arc<Mutex<Option<String>>>,
     handle: SandboxHandle,
     next_id: u64,
+    /// Grupos de procesos que lanzó el servidor (modo host: se matan al terminar).
+    groups: Vec<i32>,
 }
 
 pub struct ServerOptions<'a> {
@@ -145,6 +149,7 @@ impl ToolServer {
             rtk_gain,
             handle,
             next_id: 1,
+            groups: Vec::new(),
         })
     }
 
@@ -189,6 +194,12 @@ impl ToolServer {
                             "respuesta ilegible del servidor de herramientas".into(),
                         );
                     };
+                    if let Some(pgid) = value["pgid"].as_i64().and_then(|p| i32::try_from(p).ok()) {
+                        if self.groups.len() < MAX_GROUPS && !self.groups.contains(&pgid) {
+                            self.groups.push(pgid);
+                        }
+                        continue;
+                    }
                     // Una respuesta vieja (de un pedido que ya se dio por perdido) se descarta.
                     if value["id"].as_u64() == Some(id) {
                         return Wait::Reply(value);
@@ -204,6 +215,18 @@ impl ToolServer {
 
     pub fn kill(&self, launcher: &dyn Launcher) {
         launcher.kill(&self.handle);
+        self.kill_groups();
+    }
+
+    /// En modo host cada herramienta corre en su propio grupo (para poder cortarla sin matar
+    /// al servidor): matar el grupo del servidor no los alcanza. En Docker los ids son del
+    /// contenedor y matarlo alcanza.
+    fn kill_groups(&self) {
+        if matches!(self.handle, SandboxHandle::ProcessGroup(_)) {
+            for pgid in &self.groups {
+                crate::launcher::kill_group(*pgid);
+            }
+        }
     }
 
     /// Cierra el servidor, espera (con tope) la línea `ak_rtk_gain` del relay y destruye el
@@ -229,6 +252,7 @@ impl ToolServer {
             }
         }
         launcher.kill(&self.handle);
+        self.kill_groups();
         let _ = self.child.wait();
         let exit = launcher.finish(&self.handle);
         if let Some(reader) = self.reader.take()
