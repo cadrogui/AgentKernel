@@ -1,0 +1,26 @@
+{
+  "correlation_id": "01920000-0000-7000-8000-000000000002",
+  "dedupe_key": "gitlab:delivery:merge_request:uuid-merge_request-approval",
+  "id": "01920000-0000-7000-8000-000000000001",
+  "kind": "pr_review.submitted",
+  "occurred_at": "2026-10-06T13:45:00Z",
+  "payload": {
+    "action": "approval",
+    "author": "mcarozzi",
+    "body": null,
+    "body_truncated": false,
+    "head_sha": "9c3f1a7e2b4d5c6e7f8091a2b3c4d5e6f7a8b9c0",
+    "html_url": "https://gitlab.example.com/acme/api/-/merge_requests/42",
+    "pr_url": "https://gitlab.example.com/acme/api/-/merge_requests/42",
+    "project_id": 15,
+    "sender": "mcarozzi",
+    "state": "approved"
+  },
+  "raw_ref": "sha256:f1d3a8028a72ca2897f0d61cab3531b4e73f777170e6b489d55c263a198c2de0",
+  "source": "gitlab",
+  "subject": {
+    "pr": 42,
+    "repo": "acme/api"
+  },
+  "tenant_id": "00000000-0000-0000-0000-000000000001"
+}

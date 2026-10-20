@@ -1,0 +1,31 @@
+{
+  "correlation_id": "01920000-0000-7000-8000-000000000002",
+  "dedupe_key": "gitlab:delivery:pipeline:uuid-pipeline-success_branch",
+  "id": "01920000-0000-7000-8000-000000000001",
+  "kind": "check_suite.completed",
+  "occurred_at": "2026-10-06T13:47:30Z",
+  "payload": {
+    "action": "completed",
+    "app": "gitlab-ci",
+    "check_suite_id": 2366,
+    "checks_url": "https://gitlab.example.com/acme/api/-/pipelines/2366",
+    "conclusion": "success",
+    "failed": false,
+    "failed_job_count": 0,
+    "failed_jobs": [],
+    "gitlab_status": "success",
+    "head_branch": "fix/payments-timeout",
+    "head_sha": "9c3f1a7e2b4d5c6e7f8091a2b3c4d5e6f7a8b9c0",
+    "project_id": 15,
+    "pull_requests": [],
+    "sender": "project_15_bot_8f3a",
+    "status": "completed",
+    "trigger": "merge_request_event"
+  },
+  "raw_ref": "sha256:6e7b0a53f26952e66c90aa155e8e51544b0317570836cd7deb3221981a27adfc",
+  "source": "gitlab",
+  "subject": {
+    "repo": "acme/api"
+  },
+  "tenant_id": "00000000-0000-0000-0000-000000000001"
+}

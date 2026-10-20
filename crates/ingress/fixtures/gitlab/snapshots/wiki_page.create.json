@@ -1,0 +1,18 @@
+{
+  "correlation_id": "01920000-0000-7000-8000-000000000002",
+  "dedupe_key": "gitlab:delivery:wiki_page:uuid-wiki_page-create",
+  "id": "01920000-0000-7000-8000-000000000001",
+  "kind": "wiki_page.create",
+  "occurred_at": "2026-10-08T12:00:00Z",
+  "payload": {
+    "action": "create",
+    "project_id": 15,
+    "sender": "mcarozzi"
+  },
+  "raw_ref": "sha256:3d8c943a3a3b90d28ca973d3b08a2248063d2e55d35cab48392c5f12ade8b4fe",
+  "source": "gitlab",
+  "subject": {
+    "repo": "acme/api"
+  },
+  "tenant_id": "00000000-0000-0000-0000-000000000001"
+}

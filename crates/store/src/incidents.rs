@@ -68,7 +68,8 @@ pub async fn insert(
     Ok(done.rows_affected() == 1)
 }
 
-/// Pushes de GitHub al repo con `after < occurred_at <= before`, del más nuevo al más viejo.
+/// Pushes de una forja (GitHub o GitLab, mismo contrato: ADR-0071) al repo con
+/// `after < occurred_at <= before`, del más nuevo al más viejo.
 pub async fn pushes_for_repo(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -78,7 +79,7 @@ pub async fn pushes_for_repo(
     limit: i64,
 ) -> Result<Vec<StoredEvent>, StoreError> {
     let rows = sqlx::query(&format!(
-        "{SELECT_EVENT} WHERE tenant_id = $1 AND kind = 'push' AND source = 'github'
+        "{SELECT_EVENT} WHERE tenant_id = $1 AND kind = 'push' AND source IN ('github', 'gitlab')
             AND subject->>'repo' = $2 AND occurred_at > $3 AND occurred_at <= $4
          ORDER BY seq DESC LIMIT $5"
     ))

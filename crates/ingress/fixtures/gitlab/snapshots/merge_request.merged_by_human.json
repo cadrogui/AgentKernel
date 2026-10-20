@@ -1,0 +1,30 @@
+{
+  "correlation_id": "01920000-0000-7000-8000-000000000002",
+  "dedupe_key": "gitlab:delivery:merge_request:uuid-merge_request-merged_by_human",
+  "id": "01920000-0000-7000-8000-000000000001",
+  "kind": "pr.closed",
+  "occurred_at": "2026-10-06T13:45:00Z",
+  "payload": {
+    "action": "merge",
+    "author_id": 4242,
+    "base_ref": "main",
+    "draft": false,
+    "gitlab_state": "merged",
+    "head_ref": "fix/payments-timeout",
+    "head_sha": "9c3f1a7e2b4d5c6e7f8091a2b3c4d5e6f7a8b9c0",
+    "html_url": "https://gitlab.example.com/acme/api/-/merge_requests/42",
+    "merged": true,
+    "number": 42,
+    "project_id": 15,
+    "sender": "mcarozzi",
+    "state": "closed",
+    "title": "Corregir timeout de pagos"
+  },
+  "raw_ref": "sha256:7a5adff4721cf1fc0b40ea6568008f8f7ed15b8166150361c6a6fe7673138c42",
+  "source": "gitlab",
+  "subject": {
+    "pr": 42,
+    "repo": "acme/api"
+  },
+  "tenant_id": "00000000-0000-0000-0000-000000000001"
+}

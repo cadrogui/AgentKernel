@@ -1,0 +1,27 @@
+{
+  "correlation_id": "01920000-0000-7000-8000-000000000002",
+  "dedupe_key": "gitlab:delivery:deployment:uuid-deployment-failed",
+  "id": "01920000-0000-7000-8000-000000000001",
+  "kind": "deployment_status.failure",
+  "occurred_at": "2026-10-06T14:00:00Z",
+  "payload": {
+    "deployment_id": 15,
+    "description": "test: cubrir reintento agotado",
+    "environment": "production",
+    "environment_url": "https://api.example.com",
+    "gitlab_status": "failed",
+    "project_id": 15,
+    "ref": "main",
+    "sender": "mcarozzi",
+    "sha": "9c3f1a7e2b4d5c6e7f8091a2b3c4d5e6f7a8b9c0",
+    "state": "failure",
+    "target_url": "https://gitlab.example.com/acme/api/-/jobs/796"
+  },
+  "raw_ref": "sha256:c0171bb1b18c4c123037598015a26625f3113654dafb22bf7d5661534693774f",
+  "source": "gitlab",
+  "subject": {
+    "env": "production",
+    "repo": "acme/api"
+  },
+  "tenant_id": "00000000-0000-0000-0000-000000000001"
+}

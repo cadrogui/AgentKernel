@@ -1,0 +1,79 @@
+{
+  "object_kind": "push",
+  "event_name": "push",
+  "before": "1111111111111111111111111111111111111111",
+  "after": "9c3f1a7e2b4d5c6e7f8091a2b3c4d5e6f7a8b9c0",
+  "ref": "refs/heads/fix/payments-timeout",
+  "ref_protected": false,
+  "checkout_sha": "9c3f1a7e2b4d5c6e7f8091a2b3c4d5e6f7a8b9c0",
+  "message": null,
+  "user_id": 4242,
+  "user_name": "agentkernel",
+  "user_username": "project_15_bot_8f3a",
+  "user_email": "",
+  "user_avatar": null,
+  "project_id": 15,
+  "project": {
+    "id": 15,
+    "name": "api",
+    "description": "API de pagos",
+    "web_url": "https://gitlab.example.com/acme/api",
+    "avatar_url": null,
+    "git_ssh_url": "git@gitlab.example.com:acme/api.git",
+    "git_http_url": "https://gitlab.example.com/acme/api.git",
+    "namespace": "acme",
+    "visibility_level": 0,
+    "path_with_namespace": "acme/api",
+    "default_branch": "main",
+    "ci_config_path": null,
+    "homepage": "https://gitlab.example.com/acme/api",
+    "url": "git@gitlab.example.com:acme/api.git",
+    "ssh_url": "git@gitlab.example.com:acme/api.git",
+    "http_url": "https://gitlab.example.com/acme/api.git"
+  },
+  "commits": [
+    {
+      "id": "2222222222222222222222222222222222222222",
+      "message": "chore: preparar",
+      "title": "chore: preparar",
+      "timestamp": "2026-10-06T13:40:00+00:00",
+      "url": "https://gitlab.example.com/acme/api/-/commit/2222222222222222222222222222222222222222",
+      "author": {
+        "name": "agentkernel",
+        "email": "[REDACTED]"
+      },
+      "added": [],
+      "modified": [
+        "src/pay.rs"
+      ],
+      "removed": []
+    },
+    {
+      "id": "9c3f1a7e2b4d5c6e7f8091a2b3c4d5e6f7a8b9c0",
+      "message": "test: cubrir reintento agotado\n\nMás detalle del commit.",
+      "title": "test: cubrir reintento agotado",
+      "timestamp": "2026-10-06T13:44:00+00:00",
+      "url": "https://gitlab.example.com/acme/api/-/commit/9c3f1a7e2b4d5c6e7f8091a2b3c4d5e6f7a8b9c0",
+      "author": {
+        "name": "agentkernel",
+        "email": "[REDACTED]"
+      },
+      "added": [
+        "tests/retry.rs"
+      ],
+      "modified": [],
+      "removed": []
+    }
+  ],
+  "total_commits_count": 2,
+  "push_options": {},
+  "repository": {
+    "name": "api",
+    "url": "git@gitlab.example.com:acme/api.git",
+    "description": "API de pagos",
+    "homepage": "https://gitlab.example.com/acme/api",
+    "git_http_url": "https://gitlab.example.com/acme/api.git",
+    "git_ssh_url": "git@gitlab.example.com:acme/api.git",
+    "visibility_level": 0
+  }
+}

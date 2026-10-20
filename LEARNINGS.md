@@ -2039,6 +2039,27 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un `matches!(c, '\u{200B}'..` o `is_bidi` nuevo fuera de `ak_domain`.
 - Aplicaciones: 1 (QA E10-S5)
 
+### L-920 · Una forja nueva trae kinds genéricos que nadie rutea · 2026-10-20 · estado: ACTIVA
+- Síntoma (E12-S1): `every_ingress_snapshot_is_routed`, extendido a los snapshots de GitLab, falló con `wiki_page.create` en `Unmatched`. Las reglas espejo cubrían MR, notas, pipelines y pushes, pero el fixture genérico (`<object_kind>.<acción>`) no tenía regla ni `ignore`.
+- Causa raíz: se copiaron las reglas de GitHub con `source = "gitlab"` mirando la tabla y no lo que produce el ingress; GitHub tiene su `star.*` explícito y GitLab necesitaba su equivalente.
+- Regla: al sumar una fuente al ingress, extender `ingress_fixtures.rs` a sus snapshots ANTES de escribir las reglas y agregar a `known_events.json` cada kind que emite (también los genéricos y los no literales: `.system`, `.requested`, `.cancelled`), con su regla o `ignore` en las dos tablas.
+- Trigger: un `normalize_<fuente>` nuevo o un `generic(...)` que arma el kind con texto del webhook.
+- Aplicaciones: 1 (E12-S1)
+
+### L-921 · Paridad entre forjas: comparar el contrato, no las URLs · 2026-10-20 · estado: ACTIVA
+- Síntoma (E12-S1): el test de paridad comparaba `head_commit` entero entre GitHub y GitLab y falló por la URL (`github.com/...` contra `gitlab.example.com/.../-/commit/...`), que es distinta a propósito.
+- Causa raíz: se tomó "mismo payload" como igualdad de objetos y no como igualdad de los campos que leen reglas y consumidores.
+- Regla: un test de paridad compara campo por campo lo que el resto del sistema lee (ids, estados, `failed`, `head_sha`, `merged`, `after`) y deja fuera URLs y textos propios de cada forja; los campos extra de una forja (`gitlab_status`, `failed_jobs`) se prueban aparte.
+- Trigger: `assert_eq!(a.payload[x], b.payload[x])` entre dos fuentes con un objeto anidado.
+- Aplicaciones: 1 (E12-S1)
+
+### L-922 · Un webhook de CI sin el MR no puede despertar a nadie · 2026-10-20 · estado: ACTIVA
+- Síntoma (E12-S1, diseño): los webhooks de jobs de GitLab no traen el MR, y los de pipeline lo traen solo en pipelines `merge_request_event`. Una regla `update_issue` con huella `gitlab:pr:{subject.repo}#{subject.pr}` no se puede evaluar y cae en el `ignore` siguiente: un CI rojo de rama queda en silencio.
+- Causa raíz: GitHub manda `pull_requests` en `check_suite`/`check_run` de cualquier push a la rama de un PR; la regla asumía ese dato en todas las forjas.
+- Regla: antes de espejar una regla de una forja a otra, verificar en un fixture real que el campo de la huella (`subject.pr`) viene en ese webhook; si no viene, el dato se lleva en el evento que sí lo trae (aquí `failed_jobs` en el pipeline) y la limitación va al ADR y al README como requisito operativo.
+- Trigger: una regla con `fingerprint`/`issue` copiada para otra fuente.
+- Aplicaciones: 1 (E12-S1)
+
 ### L-900 · Un arnés nuevo que relaja la regla del arnés viejo deja otra lista de credenciales sin la clave · 2026-10-20 · estado: ACTIVA
 - Síntoma (E11-S1): el e2e del loop propio terminó `credential_denied` sin ningún evento ni log visible: el worker no había armado el broker porque solo juntaba la `api_key_credential` de `Role::api_profile()`, y al acotar ese perfil a la CLI (ADR-0059 → `is_failover_api`) la clave del perfil `own_loop` quedó fuera de la lista.
 - Causa raíz: la misma pregunta ("qué credenciales puede pedir este rol") se respondía en dos lugares con criterios distintos (`api_key_credential()` por proveedor y `build_broker` por perfil de failover).
@@ -2101,3 +2122,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: toda consulta a una fuente externa cuyo texto no escribió la plataforma (PromQL, LogQL, SQL) manda también el plazo del lado del servidor (`timeout` en Prometheus y Loki) igual al del cliente, y el test del falso lo afirma.
 - Trigger: un `query`/`query_range` nuevo con un parámetro que sale de un evento de ingress.
 - Aplicaciones: 1 (QA E12-S2)
+
+### L-950 · Leer solo los jobs de un pipeline de GitLab no ve a los pipelines hijos · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA E12-S1): `gitlab_checks` armaba el veredicto con `/pipelines/:id/jobs`; con un trigger a un pipeline hijo que falló y todos los jobs propios verdes, un issue R0/R1 (sin `required_jobs`) daba verde sobre un pipeline `failed`.
+- Causa raíz: los trigger jobs (bridges) viven en `/pipelines/:id/bridges`, no en `/jobs`; el mapeo jobs → check runs copió el modelo de GitHub, donde cada check es independiente y no hay un estado agregado que mirar.
+- Regla: un verificador que agrega piezas de una forja también lee el estado agregado que la forja ya calcula (pipeline, check suite) y lo suma como un check más; un test con piezas verdes y agregado rojo tiene que dar rojo.
+- Trigger: un `ChecksSource` nuevo o una lista de "checks" armada desde un endpoint que no es el resumen de la forja.
+- Aplicaciones: 1 (QA E12-S1)
+
+### L-951 · Un merge commiteado con marcadores de conflicto se propaga al siguiente merge · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA E12-S1): el merge de main 453aa1e dejó `<<<<<<<`/`>>>>>>>` en `LEARNINGS.md` y `README.md`; el merge siguiente de main produjo conflictos anidados (marcadores dentro de marcadores).
+- Causa raíz: no se corrió `git grep -l -E '^(<<<<<<<|>>>>>>>) '` antes de commitear el merge (L-401 ya lo pedía) y ningún lint mira los `.md`.
+- Regla: resolver un conflicto anidado con `git merge-file` de tres versiones limpias (el último commit propio antes del merge roto, la base y main), no a mano sobre el archivo con marcadores; y el chequeo de marcadores corre antes de todo commit de merge.
+- Trigger: un `git merge` con conflictos en documentación, o un `<<<<<<<` que aparece en `git show HEAD:<archivo>`.
+- Aplicaciones: 1 (QA E12-S1)

@@ -533,7 +533,8 @@ impl Worker {
                 VerifierSpec::Canary { credential, .. } => Some(credential.as_str()),
                 VerifierSpec::Command { .. }
                 | VerifierSpec::Diff { .. }
-                | VerifierSpec::GithubChecks { .. } => None,
+                | VerifierSpec::GithubChecks { .. }
+                | VerifierSpec::GitlabChecks { .. } => None,
             })
             .collect();
         if !canary_credentials.is_empty() && config.prometheus_url.is_none() {
@@ -608,6 +609,10 @@ impl Worker {
             default_timeout: config.verify_timeout,
             checks: Arc::new(
                 GithubApi::new(&config.github_api_url, config.github_token.clone())
+                    .map_err(WorkerError::Github)?,
+            ),
+            gitlab_checks: Arc::new(
+                ak_verifiers::GitlabApi::new(&config.gitlab_api_url, config.gitlab_token.clone())
                     .map_err(WorkerError::Github)?,
             ),
             ci_poll_interval: config.ci_poll_interval,
@@ -4093,13 +4098,20 @@ struct AgentPushRef {
 impl HeadRefSource for AgentPushRef {
     fn head_ref<'a>(
         &'a self,
+        forge: ak_verifiers::Forge,
         repo: &'a str,
     ) -> ak_verifiers::BoxFuture<'a, Result<HeadRef, String>> {
         Box::pin(async move {
             let mut conn = self.pool.acquire().await.map_err(|e| e.to_string())?;
-            let pushes = verifications::agent_pushes(&mut conn, self.run_id, repo, self.grace)
-                .await
-                .map_err(|e| e.to_string())?;
+            let pushes = verifications::agent_pushes(
+                &mut conn,
+                self.run_id,
+                forge.source(),
+                repo,
+                self.grace,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
             Ok(head_ref_from(&pushes))
         })
     }
@@ -4142,14 +4154,15 @@ fn reject_self_app_checks(
         } = spec
             && let Some(check) = required_checks
                 .iter()
-                .find(|c| self_app_ids.contains(&c.app_id))
+                .find(|c| c.app_id.is_some_and(|id| self_app_ids.contains(&id)))
         {
             return Err(WorkerError::Roles {
                 path: path.display().to_string(),
                 message: format!(
                     "{name}: el check requerido {:?} está atado a la app {} de la plataforma \
                      (AK_GITHUB_SELF_APP_IDS): el agente podría crearlo",
-                    check.name, check.app_id
+                    check.name,
+                    check.app_id.unwrap_or_default()
                 ),
             });
         }
