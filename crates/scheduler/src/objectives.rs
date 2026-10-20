@@ -84,8 +84,23 @@ struct PromResponse {
 enum PromData {
     Scalar((f64, String)),
     Vector(Vec<PromSample>),
-    Matrix(serde::de::IgnoredAny),
+    Matrix(Vec<PromRangeSample>),
     String(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+struct PromRangeSample {
+    #[serde(default)]
+    metric: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    values: Vec<(f64, String)>,
+}
+
+/// Una serie de una consulta de rango: etiquetas y puntos `(segundos Unix, valor)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RangeSeries {
+    pub labels: std::collections::BTreeMap<String, String>,
+    pub points: Vec<(f64, f64)>,
 }
 
 #[derive(Deserialize)]
@@ -123,13 +138,18 @@ impl Prometheus {
         }
     }
 
-    /// Valor de una consulta instantánea. Exige un único resultado escalar o vector de una serie.
-    pub async fn query(&self, promql: &str) -> Result<f64, SourceError> {
+    /// GET a la API con el tope de cuerpo y sin redirecciones; devuelve `data` ya validado
+    /// (`status = success`).
+    async fn fetch(
+        &self,
+        path: &str,
+        params: &[(&str, &str)],
+    ) -> Result<PromResponse, SourceError> {
         let fail = |msg: String| SourceError::Prometheus(msg);
         let mut response = self
             .client
-            .get(format!("{}/api/v1/query", self.base))
-            .query(&[("query", promql)])
+            .get(format!("{}{path}", self.base))
+            .query(params)
             .send()
             .await
             .map_err(|e| self.transport_error("sin respuesta", e))?;
@@ -164,6 +184,58 @@ impl Prometheus {
                 parsed.error.unwrap_or_else(|| parsed.status.clone())
             )));
         }
+        Ok(parsed)
+    }
+
+    /// Consulta de rango (`/api/v1/query_range`, E12-S2): las series con sus puntos. `start` y
+    /// `end` en segundos Unix, `step` en segundos. Los valores no finitos o no numéricos se
+    /// descartan.
+    pub async fn query_range(
+        &self,
+        promql: &str,
+        start: i64,
+        end: i64,
+        step: i64,
+    ) -> Result<Vec<RangeSeries>, SourceError> {
+        let (start, end, step) = (start.to_string(), end.to_string(), step.to_string());
+        let parsed = self
+            .fetch(
+                "/api/v1/query_range",
+                &[
+                    ("query", promql),
+                    ("start", &start),
+                    ("end", &end),
+                    ("step", &step),
+                ],
+            )
+            .await?;
+        match parsed.data {
+            Some(PromData::Matrix(series)) => Ok(series
+                .into_iter()
+                .map(|s| RangeSeries {
+                    labels: s.metric,
+                    points: s
+                        .values
+                        .into_iter()
+                        .filter_map(|(t, v)| {
+                            v.parse::<f64>()
+                                .ok()
+                                .filter(|v| v.is_finite())
+                                .map(|v| (t, v))
+                        })
+                        .collect(),
+                })
+                .collect()),
+            _ => Err(SourceError::Prometheus(
+                "la consulta de rango no devolvió una matriz".into(),
+            )),
+        }
+    }
+
+    /// Valor de una consulta instantánea. Exige un único resultado escalar o vector de una serie.
+    pub async fn query(&self, promql: &str) -> Result<f64, SourceError> {
+        let fail = |msg: String| SourceError::Prometheus(msg);
+        let parsed = self.fetch("/api/v1/query", &[("query", promql)]).await?;
         let raw = match parsed.data {
             Some(PromData::Scalar((_, value))) => value,
             Some(PromData::Vector(mut samples)) if samples.len() == 1 => samples.remove(0).value.1,
