@@ -1736,3 +1736,11 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: para `just test-sandbox` en un worktree, construir la base propia (`scripts/sandbox-build.sh ak-sandbox:<historia>`) y exportar `AK_SANDBOX_BASE_IMAGE=ak-sandbox:<historia>`; borrarla al terminar. No reconstruir `ak-sandbox:dev` (la usan otros).
 - Trigger: un error de sonda del `DockerLauncher::check` (hook o `ak-pep` ausentes) en un test de docker.
 - Aplicaciones: 1 (E13-S1)
+
+### L-742 · Exportar `AK_OPERATOR_DATABASE_URL` sin su usuario LOGIN tumba `just demo` · 2026-10-20 · estado: ACTIVA
+- Síntoma (E13-S1): `just demo` falló con `password authentication failed for user "agentkernel_operator"`: mi script de entorno exportaba esa URL "por las dudas" y `ak-server serve` intenta conectarse con ella si está definida.
+- Causa raíz: `db-up` crea solo `agentkernel_app` y `agentkernel_admin`; `agentkernel_operator` es un rol NOLOGIN. Copié el patrón de las URLs sin verificar que existiera el usuario.
+- Regla: el script de entorno de un worktree exporta solo las tres URLs de la regla 3 (dueño, app, admin); la del operador únicamente si el test o la receta lo pide y con un usuario LOGIN creado a mano.
+- Trigger: un `password authentication failed` de un rol que `db-app-user.sh` no crea.
+- Aplicaciones: 1 (E13-S1)
+
