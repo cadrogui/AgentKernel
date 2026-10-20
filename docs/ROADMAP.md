@@ -34,7 +34,7 @@ Fase 1 completa: 7 sprints (S1, S2a, S2b, S3a, S3b, S4, dogfooding), unas 14 sem
 | Sprint | Historias | Puntos | Estado | Notas |
 |---|---|---|---|---|
 | S5a | E10-S1, E10-S2, E10-S4, E10-S5, E13-S1 | 29 | pendiente (E10-S4 en la rama `e10s4`, ADR-0064) | Compilador de contexto + harness de evals. E10-S5 rediseñada: memoria sin LLM con procedencia (ADR-0037). E13-S1 hecha (2026-10-20, ADR-0063): `just evals <perfil>` con el `claude` falso; falta el baseline real (E0-S5) para la comparación |
-| S5b | E11-S1, E10-S3, E12-S5 | 26 | pendiente | Loop propio + tools diferidas + modelo del mundo |
+| S5b | E11-S1, E10-S3, E12-S5 | 26 | pendiente | Loop propio + tools diferidas + modelo del mundo. E10-S3 en rama `e10s3` (2026-10-20, ADR-0066): plan de herramientas por rol y capacidad del perfil (`[context.tools]`), CLI con subconjunto fijo y `ENABLE_TOOL_SEARCH=false`; el diferido real (`defer_loading`) llega con el loop propio |
 | S6a | E11-S2, E11-S3, E11-S4, E12-S1, E12-S4 | 21 | pendiente | Router, local, compactación, GitLab, hooks salientes |
 | S6b | E10-S6, E12-S2, E12-S3, E13-S2 | 26 | pendiente | Graphify, enriquecimiento, Teams (Python, en paralelo), A/B |
 

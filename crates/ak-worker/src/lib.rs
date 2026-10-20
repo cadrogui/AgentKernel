@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use ak_context::{
     BreakpointPolicy, CompiledPrompt, ContextCompiler, ContextError, EventInput,
     HeuristicEstimator, HumanExchange, Layer, PinnedL0, ProjectContext, RoleContext,
-    TokenEstimator, WakeContext,
+    TokenEstimator, ToolPlan, ToolSearch, WakeContext,
 };
 use ak_domain::{
     ApprovalId, CacheTtl, CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind,
@@ -470,6 +470,24 @@ impl Worker {
                 l0_tokens = pinned.layer.tokens,
                 "L0 del rol compilada"
             );
+            // Plan de herramientas por perfil (E10-S3, ADR-0066): se valida al cargar el rol y
+            // queda la diferencia de tokens contra cargarlas todas.
+            for profile in &role.profiles {
+                let plan = context.tool_plan(ToolSearch::from_capability(
+                    profile.capabilities().tool_search,
+                ));
+                tracing::info!(
+                    role = %role.name,
+                    profile = %profile.spec().name,
+                    mode = ?plan.mode,
+                    loaded = plan.loaded.len(),
+                    deferred = plan.deferred.len(),
+                    excluded = plan.excluded.len(),
+                    tool_tokens_loaded = plan.loaded_tokens,
+                    tool_tokens_saved = plan.saved_tokens,
+                    "plan de herramientas del perfil"
+                );
+            }
             contexts.insert(role.name.clone(), (context, pinned));
             if role.profiles.len() > 1 {
                 tracing::warn!(
@@ -1408,6 +1426,7 @@ impl Worker {
         let recall_db = previous_tool
             .as_ref()
             .and_then(|t| tools::recall_db_for(&self.config.workspaces_dir, t.run_id));
+        let tool_plan = self.tool_plan(&role, &profile_name);
         match &prompt {
             Ok(prompt) => {
                 // Prefijo para el diagnóstico de cache (E10-S4, ADR-0064).
@@ -1519,6 +1538,7 @@ impl Worker {
                         credentials,
                         approved: &approved,
                         recall_db,
+                        tool_plan: &tool_plan,
                     },
                 )
                 .map(|mut request| {
@@ -2365,6 +2385,19 @@ impl Worker {
         pins
     }
 
+    /// Plan de herramientas del perfil que corre (E10-S3, ADR-0066): depende solo del rol y de la
+    /// capacidad `tool_search` del perfil, así la lista visible es la misma en cada corrida.
+    fn tool_plan(&self, role: &Role, profile: &str) -> ToolPlan {
+        let (context, _) = self
+            .contexts
+            .get(&role.name)
+            .expect("cada rol cargado tiene su contexto");
+        let profile = role.profile(profile).unwrap_or_else(|| first_profile(role));
+        context.tool_plan(ToolSearch::from_capability(
+            profile.capabilities().tool_search,
+        ))
+    }
+
     /// Resume vs handoff (E4-S4, ADR-0051): la decide `ak_domain::decide_session` (código puro,
     /// invariante 1) con la corrida anterior del issue, el TTL del rol y el motivo del wake, y
     /// queda en la corrida con su motivo.
@@ -2917,6 +2950,7 @@ impl Worker {
             credentials,
             approved,
             recall_db,
+            tool_plan,
         } = grants;
         let io = |path: &Path, e: std::io::Error| WorkerError::Workspace {
             path: path.display().to_string(),
@@ -2934,8 +2968,9 @@ impl Worker {
         let l2_file = paths.spool.join("l2.txt");
         std::fs::write(&l2_file, &task).map_err(|e| io(&l2_file, e))?;
         let report_file = paths.spool.join("context.json");
-        std::fs::write(&report_file, prompt.report_json().to_string())
-            .map_err(|e| io(&report_file, e))?;
+        let mut report = prompt.report_json();
+        report["tools"] = tool_plan.report_json();
+        std::fs::write(&report_file, report.to_string()).map_err(|e| io(&report_file, e))?;
         // Settings explícitos (la CLI corre con `--setting-sources=`): en docker, el hook de
         // RTK (E3-S3, ADR-0029) desde `input/`, que el contenedor ve de solo lectura en /ak, la
         // guarda de `Read` del rol (E3-S6, ADR-0046) y el PEP para toda herramienta (E6-S5,
@@ -3027,6 +3062,7 @@ impl Worker {
             append_system_prompt_file: None,
             settings_file: input.join("settings.json"),
             mcp_config: None,
+            tools: tool_plan.enabled(),
             task,
             resume_session: None,
             env,
@@ -3883,6 +3919,9 @@ struct Grants<'a> {
     /// Base de `rtk recall` de la herramienta larga que despertó esta corrida (E3-S4): se monta
     /// en la ruta por defecto de la imagen (solo en docker).
     recall_db: Option<std::path::PathBuf>,
+    /// Plan de herramientas del perfil de la corrida (E10-S3): `--tools`/`--allowedTools` y
+    /// `context.json`.
+    tool_plan: &'a ToolPlan,
 }
 
 /// Lo que dejó el PEP de una corrida: decisiones registradas y, si hubo, el pedido de

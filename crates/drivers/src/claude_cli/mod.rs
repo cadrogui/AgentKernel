@@ -39,6 +39,9 @@ pub fn usage_from_stream(text: &str, redactor: &SandboxEnv) -> RunUsage {
     parser.finish(None, String::new()).usage
 }
 
+/// Variable con la que la CLI activa su búsqueda de herramientas (`true`, `auto`, `auto:N`).
+pub const TOOL_SEARCH_ENV: &str = "ENABLE_TOOL_SEARCH";
+
 const STDERR_TAIL_BYTES: usize = 2048;
 /// Lo que se retiene de stderr mientras corre: más que la cola final para poder redactar
 /// antes de recortar.
@@ -87,9 +90,10 @@ impl ClaudeCodeCli {
         push(&spec.model);
         push("--max-turns");
         push(&spec.max_turns.to_string());
-        let tools = spec.tools.join(",");
-        // --tools fija qué definiciones entran al prompt (L0 mínimo); --allowedTools las
-        // aprueba sin preguntar. En dontAsk, lo que no está permitido se niega.
+        let tools = request.tools.join(",");
+        // --tools fija qué definiciones entran al prompt (el plan de herramientas del rol,
+        // ADR-0066); --allowedTools las aprueba sin preguntar. En dontAsk, lo que no está
+        // permitido se niega.
         push("--tools");
         push(&tools);
         push("--allowedTools");
@@ -490,6 +494,10 @@ impl Harness for ClaudeCodeCli {
                 env.set(name, value);
             }
         }
+        // La CLI difiere por su cuenta algunas herramientas (y las de MCP) detrás de su propia
+        // búsqueda si la variable no está. Sin verificarlo con la CLI real, viaja exactamente
+        // `--tools` (ADR-0066); ni el agente, ni `AK_AGENT_ENV`, ni una credencial lo cambian.
+        env.set(TOOL_SEARCH_ENV, "false");
         let redactor = request.redactor();
         let mut result = self.execute(spec, request, &env, &redactor);
         // Se redacta con el entorno completo del pedido, también lo que el proveedor quitó:

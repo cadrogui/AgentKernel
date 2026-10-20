@@ -109,6 +109,9 @@ pub fn scenario(name: &str) -> Scenario {
         append_system_prompt_file: Some(PathBuf::from("/ak/prompt/l2.txt")),
         settings_file: PathBuf::from("/ak/settings.json"),
         mcp_config: Some(PathBuf::from("/ak/mcp.json")),
+        tools: ["Bash", "Read", "Edit", "Write", "Grep", "Glob"]
+            .map(String::from)
+            .to_vec(),
         task: "Actualizar el título del README".to_owned(),
         resume_session: None,
         env,

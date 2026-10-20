@@ -1843,6 +1843,20 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: una consulta de "corrida anterior", "rol caliente" o "último uso" sobre `runs` que filtra por `l0_hash`/`prefix_hash` sin mirar `ledger_entries`.
 - Aplicaciones: 1 (QA E10-S4)
 
+### L-800 · Un `grep -oE '.{0,200}X.{0,300}'` sobre el binario de la CLI no termina en 2 minutos · 2026-10-20 · estado: ACTIVA
+- Síntoma (E10-S3): para leer el contexto de `ENABLE_TOOL_SEARCH` en el binario de Claude Code corrí `strings | grep -oE ".{0,200}ENABLE_TOOL_SEARCH.{0,300}"`; venció el timeout de 120 s y quedó en segundo plano.
+- Causa raíz: con rangos `.{0,N}` a los dos lados, el motor de regex prueba cada posición de 55 MB de texto; el `grep` simple de la misma búsqueda tardaba segundos.
+- Regla: para ver contexto en un binario grande, volcar `strings` una vez a un archivo del scratchpad y buscar con `str.find`/`re.finditer` del literal en `python3`, recortando el contexto por índice; nunca rangos `.{0,N}` en `grep -o` sobre el binario.
+- Trigger: verificar flags o comportamiento de la CLI por búsqueda de texto en el binario (bump de versión, L-001).
+- Aplicaciones: 1 (E10-S3)
+
+### L-801 · Una L0 por rol no puede describir lo que depende del perfil · 2026-10-20 · estado: ACTIVA
+- Síntoma (diseño de E10-S3): el primer borrador de la sección `tools` de L0 listaba las cargadas y las diferidas del perfil. Con un `fallback_profile` de otra clase, la misma L0 fijada por rol habría salido distinta y la corrida fallaría por `L0Drift`.
+- Causa raíz: el worker fija L0 por rol al cargar (`pin_l0`), pero los perfiles de un rol pueden tener capacidades distintas; lo que depende de la capacidad no es de L0.
+- Regla: lo que depende del perfil (herramientas visibles, breakpoints) va en el pedido o en el render, nunca en el texto de L0; L0 solo dice lo que vale para todos los perfiles del rol, y un test compila el rol con las dos capacidades y compara el hash de L0.
+- Trigger: un proveedor de L0 nuevo que lea algo parecido a `Capabilities` o a un perfil.
+- Aplicaciones: 1 (E10-S3)
+
 ### L-730 · Una credencial "habilitada en la base" puede ser inusable por el flujo del worker · 2026-10-20 · estado: ACTIVA
 - Síntoma (H21): E6-S3 hizo válida en la base una credencial R3 aprobada, pero el worker pedía todas las credenciales del rol al empezar el wake con `approval_id: None`. Un rol con una credencial R3 quedaba `blocked` con `credential_denied` en su primer wake, antes de que el agente pudiera llegar a pedir la aprobación. Ningún test lo veía porque ningún rol de prueba declaraba una R3.
 - Causa raíz: la base se probó sola, con corridas armadas a mano, y nadie probó el camino completo pedir, aprobar y emitir con el worker.
@@ -1877,3 +1891,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: una verificación de permisos al arrancar compara contra una lista de PERMITIDOS (`ALLOWED_SCOPES`); lo desconocido se rechaza. Probar con un scope inventado y con la API caída.
 - Trigger: un `FORBIDDEN_*`, `DENIED_*` o `deny_list` en un control que se describe como "falla cerrado".
 - Aplicaciones: 1 (QA deuda-1020)
+
+### L-830 · Un valor que el arnés fija por seguridad va después de todo lo que escribe el entorno · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de E10-S3): el arnés fijaba `ENABLE_TOOL_SEARCH=false` después del filtro del proveedor pero antes de las credenciales del broker, así que una credencial con ese nombre lo pisaba. Además, la validación de nombres de herramienta dejaba pasar un `-` inicial, que queda primero en la lista ordenada de `--tools` y la CLI leería como opción.
+- Causa raíz: se pensó en el agente y en `AK_AGENT_ENV` como únicas fuentes del entorno, y en comas y espacios como únicos separadores; el orden de escritura y la forma de parsear argv de la CLI no se revisaron.
+- Regla: lo que el arnés impone en el entorno del proceso se escribe en el último paso antes de lanzar, con un test que lo intente pisar desde cada fuente (env del pedido, `AK_AGENT_ENV`, credenciales). Un valor que va como argumento de una opción de la CLI se valida también contra `-` inicial.
+- Trigger: un `env.set` nuevo en un arnés, o un dato del rol que termina en argv.
+- Aplicaciones: 1 (QA E10-S3)
