@@ -601,3 +601,4 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - E11-S1 loop propio (ADR-0069, L-900+, 2026102101xxxx, 5498; API de Anthropic siempre falsa en tests);
   - E12-S2 enriquecimiento de incidentes (ADR-0070, L-910+, 2026102102xxxx, 5499).
 - **Mergeada la deuda de cache** (H26/H28; QA ok con un fix de una carrera en la retención; 1047 tests). Uso: semana 22 %, sesión 40 %.
+- **Mergeada E10-S5** (QA ok, 1069 tests y 35 de sandbox; la base verifica procedencia y slot, y hay una lista única de invisibles). Pendientes en H30.

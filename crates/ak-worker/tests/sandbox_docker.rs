@@ -1812,6 +1812,122 @@ async fn the_canary_rolls_back_from_the_verifier_container(pool: PgPool) {
     assert!(docker().owned(&owner).unwrap().is_empty());
 }
 
+/// E10-S5 (ADR-0068 §5): en docker la instantánea de memoria está en `/ak/memory`, dentro del
+/// montaje de solo lectura, y el outbox en `/workspace/memory/outbox`. El segundo wake del mismo
+/// rol y proyecto ve las entradas del primero y no puede modificar ni crear nada en la
+/// instantánea.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn the_memory_snapshot_is_read_only_in_the_container(pool: PgPool) {
+    let (s, mut config) = docker_config("declared", "256m");
+    common::write_role(
+        &s.roles,
+        "name = \"dev\"\ntools = [\"Bash\", \"Read\", \"Edit\"]\n\
+         [[profiles]]\nname = \"dev-subscription\"\nharness = \"claude_code_cli\"\n\
+         provider = \"subscription\"\nmodel = \"claude-sonnet-5-5\"\nmax_turns = 30\n\
+         [context]\nmemory = true\n",
+    );
+    config
+        .agent_env
+        .set("FAKE_CHECKPOINTS", "leí el repo|migré el esquema");
+    config.agent_env.set(
+        "FAKE_RESULT_TEXT",
+        "Listo.\\nAK-STATUS: done_with_concerns — falta un índice",
+    );
+    config
+        .allowed_env
+        .extend(["FAKE_CHECKPOINTS", "FAKE_RESULT_TEXT"].map(str::to_owned));
+    config.checkpoint_interval = Duration::ZERO;
+    let in_project = |title: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let app = common::app_pool(&pool).await;
+            let mut tx = app.begin().await.unwrap();
+            let id = uuid::Uuid::now_v7();
+            let correlation_id = ak_domain::CorrelationId::from_uuid(id);
+            let origin = ak_store::events::append(
+                &mut tx,
+                &ak_domain::CanonicalEvent {
+                    id: ak_domain::EventId::from_uuid(id),
+                    tenant_id: ak_domain::TenantId::INTERNAL,
+                    source: ak_domain::EventSource::Github,
+                    kind: ak_domain::EventKind::new("issues.opened"),
+                    dedupe_key: ak_domain::DedupeKey::new(format!("test:{id}")),
+                    correlation_id,
+                    occurred_at: chrono::DateTime::from_timestamp(1_791_000_000, 0).unwrap(),
+                    subject: ak_domain::Subject {
+                        repo: Some("acme/api".into()),
+                        ..ak_domain::Subject::default()
+                    },
+                    payload: serde_json::json!({ "number": 1 }),
+                    raw_ref: ak_domain::RawRef::new(format!("test:{id}")),
+                },
+            )
+            .await
+            .unwrap();
+            ak_store::issues::create(
+                &mut tx,
+                &ak_store::issues::NewIssue {
+                    tenant_id: ak_domain::TenantId::INTERNAL,
+                    objective_id: None,
+                    title: title.into(),
+                    body: "b".into(),
+                    priority: 0,
+                    risk_class: ak_domain::RiskClass::R1,
+                    fingerprint: None,
+                    role: "dev".into(),
+                    correlation_id,
+                    created_from_event: Some(origin.id()),
+                    max_attempts: 1,
+                    max_pending_reentries: 3,
+                },
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+    };
+    in_project("primera").await;
+    let mut w = worker(&pool, config).await;
+    assert_eq!(w.run_until_idle().await.unwrap().len(), 1);
+    in_project("segunda").await;
+    let second = w.run_until_idle().await.unwrap();
+    assert_eq!(second.len(), 1, "{second:?}");
+    let record = s
+        .workspaces
+        .path()
+        .join(second[0].run_id.to_string())
+        .join(".record");
+    let read = |f: &str| std::fs::read_to_string(record.join(f)).unwrap();
+    let index = read("memory_index");
+    assert!(
+        index.contains("· concern · ") && index.contains("falta un índice"),
+        "{index}"
+    );
+    let tamper = read("memory_tamper");
+    assert!(!tamper.contains("escrito"), "{tamper}");
+    assert_eq!(tamper.lines().count(), 4, "{tamper}");
+    assert_eq!(read("memory_outbox").trim(), "outbox");
+    let l2 = std::fs::read_to_string(
+        ak_worker::RunPaths::new(s.workspaces.path(), second[0].run_id)
+            .spool
+            .join("l2.txt"),
+    )
+    .unwrap();
+    assert!(
+        l2.contains("/ak/memory/index.md") && l2.contains("/workspace/memory/outbox/"),
+        "{l2}"
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM memory_entries WHERE body LIKE '%envenenado%'"
+        )
+        .await,
+        0
+    );
+    assert!(docker().owned(&owner_of(&s)).unwrap().is_empty());
+}
 /// E10-S2 (QA): en Docker el agente lee el cuerpo cercado en `/ak/skills` (de solo lectura: no
 /// lo puede sustituir) y la lectura queda en `run_skill_loads`.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]

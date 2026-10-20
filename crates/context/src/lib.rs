@@ -15,6 +15,7 @@
 //! depende de `ak-drivers` (lo verifica `scripts/lint-arch.sh`).
 
 mod compiler;
+mod memory;
 mod providers;
 mod render;
 mod role;
@@ -27,6 +28,8 @@ pub use compiler::{
     CompiledLayer, CompiledPrompt, ContextCompiler, ContextCompilerBuilder, L0Hash, PinnedL0,
     PrefixSnapshot, SEPARATOR, SectionReport, SectionStatus, TRUNCATION_MARK,
 };
+pub use memory::{ENTRIES_DIR, INDEX_FILE, MemoryItem, MemorySnapshot, is_safe_id};
+pub use providers::MemoryPointer;
 pub use providers::{
     CoveredEvents, IssueTask, L0Provider, L1Provider, L2Provider, PreviousHandoff, ProjectBrief,
     ProjectIdentity, RoleCharter, RoleIdentity, RoleSkills, RoleTools, SkillsDirectory, WorldFacts,

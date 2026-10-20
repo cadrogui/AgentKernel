@@ -6,6 +6,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::ContextError;
+use crate::providers::MemoryPointer;
 use crate::providers::{
     CoveredEvents, IssueTask, L0Provider, L1Provider, L2Provider, PreviousHandoff, ProjectBrief,
     ProjectIdentity, RoleCharter, RoleIdentity, RoleSkills, RoleTools, SkillsDirectory, WorldFacts,
@@ -257,6 +258,7 @@ impl ContextCompiler {
             .l2(SkillsDirectory)
             .l2(PreviousHandoff)
             .l2(WorldFacts)
+            .l2(MemoryPointer)
             .l2(CoveredEvents)
             .build()
     }

@@ -1626,6 +1626,106 @@ async fn objectives_are_defined_listed_and_closed(test_pool: PgPool) {
     env.api(None, &["objectives"]).await.expect(EXIT_USAGE);
 }
 
+/// E10-S5 (ADR-0037 §4): `memory list` lee por la API y `memory purge` es humano (`operate`):
+/// la entrada deja de listarse, la fila conserva `purged_at` y queda `memory.purged`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn memory_list_and_purge(test_pool: PgPool) {
+    let pool = own_pool(test_pool).await;
+    let env = Env::new(&pool).await;
+    let (_, run) = leased_with_run(&pool, env.tenant, "memoria").await;
+    let app = ak_store::connect_with(
+        ak_store::app_options_for(&pool.connect_options()).unwrap(),
+        1,
+    )
+    .await
+    .unwrap();
+    let draft = ak_domain::memory::MemoryDraft {
+        kind: ak_domain::memory::MemoryKind::Concern,
+        provenance: ak_domain::memory::MemoryProvenance::Agent,
+        title: "el test de integración es lento".to_owned(),
+        body: "AK-STATUS: done_with_concerns".to_owned(),
+    };
+    let id = Uuid::now_v7();
+    let mut conn = app.acquire().await.unwrap();
+    ak_store::memory::insert(
+        &mut conn,
+        &ak_store::memory::NewEntry {
+            id,
+            run_id: RunId::from_uuid(run),
+            project: "org/r",
+            draft: &draft,
+            source_event_id: None,
+            slot: "declared",
+        },
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    let read = env.key("ana", &[Scope::Read]).await;
+    let operate = env.key("ana", &[Scope::Operate]).await;
+    let id_text = id.to_string();
+
+    let out = env
+        .api(
+            Some(&read),
+            &["memory", "list", "--role", "dev", "--project", "org/r"],
+        )
+        .await;
+    let text = &out.expect(EXIT_OK).stdout;
+    assert!(text.contains(&id_text) && text.contains("concern · ") && text.contains("agent"));
+    let listed = env
+        .api(
+            Some(&read),
+            &["memory", "list", "--kind", "concern", "--json"],
+        )
+        .await;
+    assert_eq!(listed.expect(EXIT_OK).json()[0]["id"], id_text);
+    env.api(Some(&read), &["memory", "list", "--kind", "otro"])
+        .await
+        .expect(EXIT_USAGE);
+    env.api(None, &["memory", "list"]).await.expect(EXIT_USAGE);
+
+    let purge = [
+        "memory",
+        "purge",
+        "--role",
+        "dev",
+        "--project",
+        "org/r",
+        "--id",
+        &id_text,
+    ];
+    env.api(Some(&read), &purge).await.expect(EXIT_FORBIDDEN);
+    env.api(Some(&operate), &["memory", "purge", "--role", "dev"])
+        .await
+        .expect(EXIT_USAGE);
+    let out = env.api(Some(&operate), &purge).await;
+    assert!(
+        out.expect(EXIT_OK)
+            .stdout
+            .contains("1 entrada(s) purgada(s)")
+    );
+    env.api(Some(&operate), &purge).await.expect(EXIT_NOT_FOUND);
+    let out = env
+        .api(Some(&read), &["memory", "list", "--role", "dev"])
+        .await;
+    assert!(!out.expect(EXIT_OK).stdout.contains(&id_text));
+    let out = env
+        .api(Some(&read), &["memory", "list", "--role", "dev", "--all"])
+        .await;
+    assert!(out.expect(EXIT_OK).stdout.contains("purgada por ana"));
+    let human: String =
+        sqlx::query_scalar("SELECT payload->>'human' FROM events WHERE kind = 'memory.purged'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(human, "ana");
+    let bad = env.key("ana", &[Scope::Read]).await.replace("ak_", "ak_0");
+    env.api(Some(&bad), &["memory", "list"])
+        .await
+        .expect(EXIT_UNAUTHENTICATED);
+}
+
 /// E12-S5 (ADR-0067): `akctl world` lee el modelo del mundo por la API, con la procedencia de
 /// cada hecho.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
