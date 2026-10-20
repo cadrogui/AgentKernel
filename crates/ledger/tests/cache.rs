@@ -193,3 +193,124 @@ async fn a_previous_run_that_never_reached_the_model_does_not_warm_the_role(pool
             .contains(&CacheMissReason::RoleCold)
     );
 }
+
+async fn ledger_entry(pool: &PgPool, run: RunId) {
+    sqlx::query(
+        "INSERT INTO ledger_entries (tenant_id, run_id, role, profile, provider, model,
+            input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens, output_tokens,
+            weighted_tokens, cost_micros, unpriced, price_version)
+         VALUES ($1, $2, 'dev', 'p', 'subscription', 'm', 100, 50, '5m', 0, 0, 1000, 0, false,
+            't')",
+    )
+    .bind(Uuid::from_u128(TENANT))
+    .bind(run.as_uuid())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// H26: `context_prefixes` guarda a lo sumo `CONTEXT_PREFIXES_PER_ROLE` instantáneas por
+/// `(tenant, rol)`, las usadas más recientemente. Un prefijo viejo que se vuelve a usar sobrevive;
+/// si la instantánea de la anterior ya no está, el diagnóstico sigue dando el motivo, sin diff.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn context_prefixes_keep_the_most_recently_used_per_role(pool: PgPool) {
+    let keep = usize::try_from(runs::CONTEXT_PREFIXES_PER_ROLE).unwrap();
+    let spans = [PrefixSpan {
+        layer: PrefixLayer::L0,
+        section: "identity".into(),
+        start: 0,
+        end: 4,
+    }];
+    let l0 = "a".repeat(64);
+    let hex = |n: usize| format!("{n:064x}");
+    let app = app(&pool).await;
+    let mut conn = app.acquire().await.unwrap();
+    let insert = |hash: String, role: &'static str| {
+        sqlx::query(
+            "INSERT INTO context_prefixes (tenant_id, hash, role, l0_hash, body, spans)
+             VALUES ($1, $2, $3, $4, 'IDEN\n', '[]')",
+        )
+        .bind(Uuid::from_u128(TENANT))
+        .bind(hash)
+        .bind(role)
+        .bind("a".repeat(64))
+    };
+    // Otro rol del mismo tenant: no entra en la cuenta de `dev`.
+    insert(hex(9999), "sre").execute(&mut *conn).await.unwrap();
+
+    // La primera corrida registra el prefijo 0 y llega al modelo; la segunda, el 1, y no.
+    let (reused, evicted) = (
+        RunId::from_uuid(Uuid::from_u128(90)),
+        RunId::from_uuid(Uuid::from_u128(91)),
+    );
+    seed_run(&pool, reused).await;
+    seed_run(&pool, evicted).await;
+    runs::record_prefix(&mut conn, reused, "dev", &l0, &hex(0), "IDEN\n", &spans)
+        .await
+        .unwrap();
+    runs::record_prefix(&mut conn, evicted, "dev", &l0, &hex(1), "IDEN\n", &spans)
+        .await
+        .unwrap();
+    ledger_entry(&pool, evicted).await;
+    for n in 2..keep {
+        insert(hex(n), "dev").execute(&mut *conn).await.unwrap();
+    }
+    // Una corrida nueva vuelve a usar el prefijo 0: pasa a ser el más reciente.
+    let again = RunId::from_uuid(Uuid::from_u128(92));
+    seed_run(&pool, again).await;
+    runs::record_prefix(&mut conn, again, "dev", &l0, &hex(0), "IDEN\n", &spans)
+        .await
+        .unwrap();
+    // Uno más del tope: sale el usado hace más tiempo (el 1), no el 0.
+    let current = RunId::from_uuid(Uuid::from_u128(93));
+    seed_run(&pool, current).await;
+    runs::record_prefix(&mut conn, current, "dev", &l0, &hex(keep), "IDEN\n", &spans)
+        .await
+        .unwrap();
+
+    let hashes: Vec<String> = sqlx::query_scalar(
+        "SELECT hash FROM context_prefixes WHERE tenant_id = $1 AND role = 'dev'",
+    )
+    .bind(Uuid::from_u128(TENANT))
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(hashes.len(), keep, "tope por rol");
+    assert!(hashes.contains(&hex(0)), "el reusado sobrevive");
+    assert!(hashes.contains(&hex(keep)), "el nuevo nunca se borra");
+    assert!(!hashes.contains(&hex(1)), "sale el usado hace más tiempo");
+    let other: i64 = sqlx::query_scalar("SELECT count(*) FROM context_prefixes WHERE role = 'sre'")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(other, 1, "otro rol no se toca");
+
+    // La anterior medida de `current` es la del prefijo 1, ya sin instantánea: el motivo sale
+    // igual, sin el diff por byte.
+    let facts = run_facts(
+        &mut conn,
+        TenantId::from_uuid(Uuid::from_u128(TENANT)),
+        current,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(facts.previous.as_ref().map(|p| p.run_id), Some(evicted));
+    assert!(
+        diagnose(&facts)
+            .reasons
+            .contains(&CacheMissReason::PrefixChanged {
+                previous_run: evicted,
+                divergence: None,
+            }),
+        "{:?}",
+        diagnose(&facts).reasons
+    );
+
+    // La app solo puede tocar `last_used_at`.
+    let err = sqlx::query("UPDATE context_prefixes SET role = 'otro'")
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+    assert_eq!(check_violation(err), "42501");
+}
