@@ -12,6 +12,7 @@ pub mod control;
 pub mod dto;
 pub mod error;
 pub mod handlers;
+pub mod memory;
 pub mod objectives;
 pub mod pagination;
 pub mod roles;
@@ -96,6 +97,8 @@ pub struct ApiState {
         objectives::add_key_result,
         objectives::close_objective,
         objectives::get_key_result,
+        memory::list_memory,
+        memory::purge_memory,
     ),
     modifiers(&BearerAuth),
     tags(
@@ -109,6 +112,7 @@ pub struct ApiState {
         (name = "keys", description = "La key que llama (H21-D6)"),
         (name = "approvals", description = "Decisiones R3 (E6-S3)"),
         (name = "objectives", description = "Objetivos y key results (E8-S3)"),
+        (name = "memory", description = "Memoria de los agentes por rol y proyecto (E10-S5)"),
     )
 )]
 pub struct ApiDoc;
@@ -189,6 +193,8 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/objectives/{id}/close", post(objectives::close_objective))
         .route("/key_results/{id}", get(objectives::get_key_result))
+        .route("/memory", get(memory::list_memory))
+        .route("/memory/purge", post(memory::purge_memory))
         .fallback(handlers::unknown_route)
         .layer(middleware::from_fn_with_state(
             state.clone(),

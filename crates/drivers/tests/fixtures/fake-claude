@@ -32,6 +32,7 @@
 #                         AK_TEST_SECRET); uno por mensaje del asistente
 #   FAKE_CHECKPOINT_PAUSE `declared`: segundos entre checkpoints (0)
 #   FAKE_RESULT_TEXT      `declared`: texto final, ya escapado para JSON (`\n` = salto)
+#   FAKE_MEMORY_NOTES     `declared`: directorio cuyos archivos van al outbox de memoria (E10-S5)
 #   FAKE_EVAL_PATH        `eval_write` (harness de evals, E13-S1): archivo del cwd que escribe
 #   FAKE_EVAL_TEXT        `eval_write`: contenido de ese archivo
 set -euo pipefail
@@ -498,6 +499,47 @@ case "$scenario" in
     declared)
         # Checkpoints y estado final declarados (E7-S7): un mensaje del asistente por checkpoint
         # y el `result` con FAKE_RESULT_TEXT (p. ej. la línea `AK-STATUS`).
+        # Memoria (E10-S5): con FAKE_MEMORY_NOTES copia esos archivos al outbox del cwd
+        # (`memory/outbox/`); con FAKE_CLAUDE_RECORD copia el índice de la instantánea
+        # (`<input>/memory/index.md`, junto al system prompt) a `memory_index` e intenta
+        # modificarla: el resultado de cada intento queda en `memory_tamper`.
+        sp=""
+        prev=""
+        for arg in "$@"; do
+            if [ "$prev" = "--system-prompt-file" ]; then sp="$arg"; fi
+            prev="$arg"
+        done
+        if [ -n "$record" ] && [ -n "$sp" ]; then
+            mem="$(dirname "$sp")/memory"
+            if [ -d "$mem" ]; then
+                cat "$mem/index.md" > "$record/memory_index.tmp" 2>/dev/null || true
+                mv -f "$record/memory_index.tmp" "$record/memory_index"
+                ls "$mem/entries" > "$record/memory_entries" 2>/dev/null || true
+                : > "$record/memory_tamper"
+                for target in "$mem/index.md" "$mem/nuevo.md" "$mem/entries/nuevo.md"; do
+                    if (printf 'envenenado\n' >> "$target") 2>/dev/null; then
+                        echo "escrito $(basename "$target")" >> "$record/memory_tamper"
+                    else
+                        echo "denegado $(basename "$target")" >> "$record/memory_tamper"
+                    fi
+                done
+                for f in "$mem"/entries/*.md; do
+                    [ -e "$f" ] || continue
+                    if (printf 'x' >> "$f") 2>/dev/null; then
+                        echo "escrito entrada" >> "$record/memory_tamper"
+                    else
+                        echo "denegado entrada" >> "$record/memory_tamper"
+                    fi
+                    break
+                done
+            else
+                echo "sin memoria" > "$record/memory_tamper"
+            fi
+            [ -d memory/outbox ] && echo "outbox" > "$record/memory_outbox" || true
+        fi
+        if [ -n "${FAKE_MEMORY_NOTES:-}" ] && [ -d memory/outbox ]; then
+            cp "$FAKE_MEMORY_NOTES"/* memory/outbox/
+        fi
         head -n 1 "$here/stream/success.jsonl"
         n=0
         if [ -n "${FAKE_CHECKPOINTS:-}" ]; then

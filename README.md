@@ -108,6 +108,8 @@ akctl objective create --title <t> --owner-role <rol> --kr '<métrica> <op> <tar
                        [--description <d>] [--deadline <RFC 3339>] [--stall-after-runs <n>] [--stall-after-days <n>]
 akctl objective kr add <id> --metric <m> --op '<' --target 300 --source verifier|prometheus|forge --query <q>
 akctl objective close <id>
+akctl memory list [--role <r>] [--project <p>] [--kind <k>] [--q <texto>] [--all]
+akctl memory purge --role <r> --project <p> [--id <id>]   # key operate; evento memory.purged
 akctl issue create ... --objective <id>
 ```
 

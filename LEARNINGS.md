@@ -1898,3 +1898,31 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: lo que el arnés impone en el entorno del proceso se escribe en el último paso antes de lanzar, con un test que lo intente pisar desde cada fuente (env del pedido, `AK_AGENT_ENV`, credenciales). Un valor que va como argumento de una opción de la CLI se valida también contra `-` inicial.
 - Trigger: un `env.set` nuevo en un arnés, o un dato del rol que termina en argv.
 - Aplicaciones: 1 (QA E10-S3)
+
+### L-870 · `cp` de un archivo 0444 deja la copia en 0444 y la siguiente corrida no la pisa · 2026-10-20 · estado: ACTIVA
+- Síntoma (E10-S5): el `claude` falso copiaba el índice de memoria de solo lectura a `FAKE_CLAUDE_RECORD` con `cp`; en el segundo wake el `cp` fallaba en silencio (`|| true`) y el test leía el índice viejo de la primera corrida ("sin entradas").
+- Causa raíz: `cp` conserva el modo del origen, y el origen es de solo lectura a propósito. El `|| true` escondió el error.
+- Regla: al copiar a un registro de test algo que puede ser de solo lectura, escribir con `cat origen > tmp && mv -f tmp destino` (o `cp` sin modo); nunca tragarse el error de una copia que el test va a leer.
+- Trigger: un fixture que copia archivos con permisos restringidos a un directorio de registro que se reusa entre corridas.
+- Aplicaciones: 1
+
+### L-871 · Un texto de test igual al valor entero de una variable del agente sale como `***` · 2026-10-20 · estado: ACTIVA
+- Síntoma (E10-S5): la entrada `progress` del único checkpoint quedó `***`: `FAKE_CHECKPOINTS` tenía exactamente ese texto y el redactor del entorno lo tapó antes de guardarlo.
+- Causa raíz: la redacción reemplaza todo valor del entorno de 8+ caracteres (L-181, L-531); un escenario que pasa el texto por una variable lo vuelve "secreto".
+- Regla: cuando el escenario recibe el texto por el entorno, mandar al menos dos partes (`a|b`) y comprobar sobre una que no sea el valor entero; o comparar contra lo redactado a propósito.
+- Trigger: un test del worker que compara texto guardado con algo que viajó en `agent_env`.
+- Aplicaciones: 1
+
+### L-872 · La redacción del entorno no puede ser el criterio de "secreto" en memoria · 2026-10-20 · estado: ACTIVA
+- Síntoma (E10-S5): la primera versión rechazaba una nota si la redacción cambiaba algo; con `PATH` (o el nombre del escenario) en el entorno del agente, cualquier nota que lo nombrara se descartaba entera.
+- Causa raíz: el redactor tapa TODO valor del entorno de 8+ caracteres, secreto o no. Rechazar por eso confunde ruido con credenciales.
+- Regla: separar dos conjuntos: credenciales del broker y variables con nombre de secreto → rechazo entero; el resto del entorno → solo `***`. Después, el escáner de patrones sobre lo redactado.
+- Trigger: decidir "contiene un secreto" a partir de `SandboxEnv::redact`.
+- Aplicaciones: 1
+
+### L-873 · `timeout` no existe en la Mac: un chequeo `timeout 20 gpg ... || echo FAIL` siempre da FAIL · 2026-10-20 · estado: ACTIVA
+- Síntoma (E10-S5): con GPG bloqueado, los reintentos de firma se chequearon con `timeout 20 gpg --clearsign`; el comando no existe en macOS, así que el chequeo informaba "falla" sin probar nada.
+- Causa raíz: se asumió coreutils de GNU en el host.
+- Regla: en la Mac, probar la firma con el propio `git commit` (o `gpg` corrido en background con `run_in_background`), nunca con `timeout`; leer el stderr completo antes de concluir.
+- Trigger: un `timeout`, `gtimeout` o cualquier utilidad GNU en un comando del host.
+- Aplicaciones: 1

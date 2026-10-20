@@ -321,6 +321,9 @@ pub enum SecretRule {
     AgentKernelKey,
     UrlCredentials,
     GenericAssignment,
+    /// Un valor secreto del entorno de la corrida (credencial del broker o variable con nombre de
+    /// secreto) apareció literal.
+    EnvironmentValue,
 }
 
 impl SecretRule {
@@ -339,6 +342,7 @@ impl SecretRule {
             Self::AgentKernelKey => "agentkernel_key",
             Self::UrlCredentials => "url_credentials",
             Self::GenericAssignment => "generic_assignment",
+            Self::EnvironmentValue => "environment_value",
         }
     }
 }
