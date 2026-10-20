@@ -32,7 +32,7 @@ use ak_api::Scope;
 use ak_api::approvals::{Approval, ApprovalDecision, ApprovalPage, ApprovalStateDto, ApprovalVia};
 use ak_api::dto::{
     CreateIssue, DeadLetter, DeadLetterPage, Event, EventPage, Issue, IssuePage, IssueStateDto,
-    LedgerPage, Run, RunPage, Stats, StatsPeriodDto,
+    LedgerPage, Run, RunCacheDiagnosis, RunPage, Stats, StatsPeriodDto,
 };
 use ak_api::error::ErrorBody;
 use ak_api::objectives::{
@@ -142,6 +142,7 @@ pub const USAGE: &str = "uso: akctl <subcomando> [--json]
   issue reopen <id> [--comment <c>]        reapertura humana de un issue blocked (operate);
                                            el comentario es la respuesta a un needs_human
   runs [--issue <id>] [--limit <n>]
+  cache <run_id>
   stats [--period day|month|all]
   events replay [--after <seq>] [--kind <k>] [--limit <n>]
   approvals [--state requested|approved|rejected|expired|superseded] [--limit <n>]
@@ -222,6 +223,8 @@ pub enum Command {
         issue: Option<Uuid>,
         limit: u32,
     },
+    /// Diagnóstico de cache de una corrida (E10-S4, ADR-0064).
+    RunCache(Uuid),
     Stats(StatsPeriodDto),
     EventsReplay {
         after: Option<i64>,
@@ -302,6 +305,7 @@ impl Command {
             | Self::CreateIssue(_)
             | Self::ReopenIssue { .. }
             | Self::Runs { .. }
+            | Self::RunCache(_)
             | Self::Stats(_)
             | Self::EventsReplay { .. }
             | Self::Approvals { .. }
@@ -464,6 +468,10 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, CliError> {
                 limit: parse_limit(one(&f, "--limit"))?.unwrap_or(DEFAULT_LIST_LIMIT),
             }
         }
+        (Some("cache"), _) => match &args[1..] {
+            [id] => Command::RunCache(parse_uuid(id, "run_id")?),
+            _ => return Err(usage("uso: akctl cache <run_id>")),
+        },
         (Some("stats"), _) => {
             let f = flags(&args[1..], &["--period"])?;
             Command::Stats(
@@ -1073,6 +1081,51 @@ fn issue_line(out: &mut String, i: &Issue) {
     );
 }
 
+/// Diagnóstico de cache en texto: ratio, tokens y una línea por causa.
+fn render_cache(d: &RunCacheDiagnosis) -> String {
+    let mut out = String::new();
+    let ratio = d
+        .cache_hit_ratio
+        .map_or_else(|| "sin medir".to_owned(), |r| format!("{:.1}%", r * 100.0));
+    let _ = writeln!(
+        out,
+        "corrida {} (rol {}): cache {ratio}; entrada {}, escritura {}, lectura {}; TTL {} s",
+        d.run_id, d.role, d.input_tokens, d.cache_write_tokens, d.cache_read_tokens, d.ttl_secs
+    );
+    match d.previous_run_id {
+        Some(prev) => {
+            let _ = writeln!(out, "anterior del rol: {prev}");
+        }
+        None => {
+            let _ = writeln!(out, "anterior del rol: (ninguna)");
+        }
+    }
+    if d.reasons.is_empty() {
+        let _ = writeln!(out, "sin causa detectada: el prefijo debería haber pegado");
+    }
+    for r in &d.reasons {
+        let mut line = format!("- {}", label(&r.reason));
+        if let Some(offset) = r.offset {
+            let _ = write!(line, ": primer byte distinto en {offset}");
+            if let Some(section) = &r.section {
+                let layer = r.layer.as_deref().unwrap_or("?");
+                let _ = write!(line, " (sección {section} de {layer})");
+            }
+        }
+        if let (Some(gap), Some(ttl)) = (r.gap_secs, r.ttl_secs) {
+            let _ = write!(line, ": {gap} s desde la anterior, TTL {ttl} s");
+        }
+        if let (Some(prev), Some(cur)) = (&r.previous_profile, &r.current_profile) {
+            let _ = write!(line, ": {prev} -> {cur}");
+        }
+        if let Some(reason) = &r.wake_reason {
+            let _ = write!(line, ": {reason}");
+        }
+        let _ = writeln!(out, "{line}");
+    }
+    out
+}
+
 fn run_line(r: &Run) -> String {
     let tool = r
         .current_tool
@@ -1365,6 +1418,14 @@ pub async fn run_api(api: &ApiClient, command: &Command, json: bool) -> Result<S
                 let _ = writeln!(out, "{line} {}", r.started_at.to_rfc3339());
             }
             Ok(out)
+        }
+        Command::RunCache(id) => {
+            let d: RunCacheDiagnosis = api.get(&format!("/v1/runs/{id}/cache"), &[]).await?;
+            if json {
+                to_json(&d)
+            } else {
+                Ok(render_cache(&d))
+            }
         }
         Command::Stats(period) => {
             let stats: Stats = api.get("/v1/stats", &[("period", label(period))]).await?;
