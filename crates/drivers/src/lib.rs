@@ -21,6 +21,7 @@ mod factory;
 mod handoff;
 mod kinds;
 mod launcher;
+mod own_loop;
 mod port;
 mod subscription;
 mod trace;
@@ -50,6 +51,10 @@ pub use handoff::{
 pub use kinds::{HarnessKind, ProviderKind};
 pub use launcher::{
     HostLauncher, Invocation, Launcher, Mount, SandboxExit, SandboxHandle, kill_group,
+};
+pub use own_loop::{
+    ANTHROPIC_VERSION, DEFAULT_API_URL, DEFAULT_PERL, OWN_LOOP_TOOL_SERVER, OWN_LOOP_TOOLS,
+    OwnLoop, OwnLoopConfig, TOOL_SEARCH_NAME, TOOL_SEARCH_TYPE,
 };
 pub use port::{
     CancelFlag, ExecutionPort, FailureKind, Harness, HealthError, Notification, PauseReason,

@@ -98,6 +98,7 @@ fn role(launcher: Arc<DockerLauncher>, auth: &str) -> Role {
         ]
         .map(str::to_owned)
         .to_vec(),
+        own_loop: ak_drivers::OwnLoopConfig::default(),
     });
     factory
         .load_role_file(&fixtures().join("roles/dev_subscription.toml"))

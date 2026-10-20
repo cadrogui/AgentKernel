@@ -14,6 +14,7 @@ use crate::claude_cli::ClaudeCodeCli;
 use crate::env::SandboxEnv;
 use crate::kinds::{HarnessKind, ProviderKind};
 use crate::launcher::Launcher;
+use crate::own_loop::{OwnLoop, OwnLoopConfig};
 use crate::port::{ExecutionPort, Harness, HealthError, ProviderAdapter, RunRequest, RunResult};
 use crate::subscription::SubscriptionAdapter;
 use crate::usage::LedgerContext;
@@ -32,6 +33,15 @@ pub struct ProfileSpec {
     /// Credencial del catálogo con la clave de la API (`kind = "anthropic_api_key"`). Obligatoria
     /// con `provider = "anthropic_api"` y prohibida con los demás (E4-S7, ADR-0059).
     pub api_key_credential: Option<String>,
+}
+
+impl ProfileSpec {
+    /// Perfil API del failover (ADR-0059): la CLI facturando por token. Solo corre por failover:
+    /// nunca es el principal ni el `fallback_profile`. El loop propio con la API es otra cosa: lo
+    /// habilita un humano (ADR-0069) y puede ser principal.
+    pub fn is_failover_api(&self) -> bool {
+        self.harness == HarnessKind::ClaudeCodeCli && self.provider == ProviderKind::AnthropicApi
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -62,6 +72,10 @@ pub enum FactoryError {
         profile: String,
         what: String,
     },
+    #[error(
+        "{origin}: perfil {profile:?}: el arnés own_loop está apagado; lo habilita un humano con `[own_loop] enabled = true` en policies/own_loop.toml (ADR-0069)"
+    )]
+    OwnLoopDisabled { origin: String, profile: String },
     #[error("{origin}: perfil {profile:?}: {message}")]
     InvalidProfile {
         origin: String,
@@ -87,6 +101,9 @@ pub struct FactoryConfig {
     /// (`subscription::DEFAULT_ALLOWED_ENV`). Los prefijos `ANTHROPIC_`, `CLAUDE_CODE_USE_` y
     /// `AWS_` se bloquean igual.
     pub allowed_env: Vec<String>,
+    /// Loop propio (E11-S1, ADR-0069): apagado salvo `[own_loop] enabled = true` en el archivo
+    /// protegido; con él apagado, un perfil `own_loop` no carga.
+    pub own_loop: OwnLoopConfig,
 }
 
 #[derive(Deserialize)]
@@ -210,11 +227,10 @@ impl Role {
         self.profiles.iter().find(|p| p.spec.name == name)
     }
 
-    /// Perfil del failover crítico (E4-S7): el primero con el proveedor `anthropic_api`.
+    /// Perfil del failover crítico (E4-S7): el primero con la CLI y el proveedor
+    /// `anthropic_api`. Un perfil del loop propio no es de failover (ADR-0069).
     pub fn api_profile(&self) -> Option<&Profile> {
-        self.profiles
-            .iter()
-            .find(|p| p.spec.provider == ProviderKind::AnthropicApi)
+        self.profiles.iter().find(|p| p.spec.is_failover_api())
     }
 
     /// Verificación al arrancar: falla con el primer perfil que no está sano.
@@ -355,15 +371,15 @@ impl ProfileFactory {
         }
         // QA E4-S7: la API factura por token y solo corre por failover (ADR-0059): nunca es el
         // perfil por defecto ni el de reintento.
+        let failover_api = |p: &ProfileEntry| {
+            p.harness == HarnessKind::ClaudeCodeCli && p.provider == ProviderKind::AnthropicApi
+        };
         let is_api = |name: &str| {
             file.profiles
                 .iter()
-                .any(|p| p.name == name && p.provider == ProviderKind::AnthropicApi)
+                .any(|p| p.name == name && failover_api(p))
         };
-        if file
-            .profiles
-            .first()
-            .is_some_and(|p| p.provider == ProviderKind::AnthropicApi)
+        if file.profiles.first().is_some_and(failover_api)
             || file.fallback_profile.as_deref().is_some_and(is_api)
         {
             return Err(FactoryError::Parse {
@@ -494,7 +510,22 @@ impl ProfileFactory {
         let harness: Box<dyn Harness> = match spec.harness {
             HarnessKind::ClaudeCodeCli => Box::new(claude.clone()),
             HarnessKind::OwnLoop => {
-                return Err(not_implemented("el arnés own_loop (E11-S1)".into()));
+                if !self.config.own_loop.enabled {
+                    return Err(FactoryError::OwnLoopDisabled {
+                        origin: origin.to_owned(),
+                        profile: spec.name,
+                    });
+                }
+                if spec.provider != ProviderKind::AnthropicApi {
+                    return Err(not_implemented(format!(
+                        "el loop propio con el proveedor {} (E11-S1 solo trae anthropic_api)",
+                        spec.provider
+                    )));
+                }
+                Box::new(OwnLoop::new(
+                    Arc::clone(&self.config.launcher),
+                    self.config.own_loop.clone(),
+                ))
             }
         };
         let provider: Box<dyn ProviderAdapter> = match spec.provider {

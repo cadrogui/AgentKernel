@@ -46,7 +46,12 @@ impl MessagesClient {
 
     /// Una llamada con `stream: true`. Devuelve el mensaje armado (`id`, `model`, `content`,
     /// `stop_reason`, `usage`) o la falla.
-    pub fn create(&self, body: &Value, api_key: &str, timeout: Duration) -> Result<Value, ApiFailure> {
+    pub fn create(
+        &self,
+        body: &Value,
+        api_key: &str,
+        timeout: Duration,
+    ) -> Result<Value, ApiFailure> {
         let response = self
             .http
             .post(&self.url)
@@ -365,11 +370,22 @@ mod tests {
     #[test]
     fn errors_map_to_port_codes() {
         assert_eq!(
-            classify(529, r#"{"error":{"type":"overloaded_error","message":"x"}}"#),
-            ApiFailure::Api { code: "overloaded".into(), message: "x".into() }
+            classify(
+                529,
+                r#"{"error":{"type":"overloaded_error","message":"x"}}"#
+            ),
+            ApiFailure::Api {
+                code: "overloaded".into(),
+                message: "x".into()
+            }
         );
-        assert!(matches!(classify(503, "no json"), ApiFailure::Api { code, .. } if code == "server_error"));
-        assert!(matches!(classify(429, "{}"), ApiFailure::RateLimited { .. }));
+        assert!(
+            matches!(classify(503, "no json"), ApiFailure::Api { code, .. } if code == "server_error")
+        );
+        assert!(matches!(
+            classify(429, "{}"),
+            ApiFailure::RateLimited { .. }
+        ));
         assert!(matches!(classify(401, "{}"), ApiFailure::Auth { .. }));
         assert!(matches!(
             classify(400, r#"{"error":{"type":"invalid_request_error","message":"m"}}"#),

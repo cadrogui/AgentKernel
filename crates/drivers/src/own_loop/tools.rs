@@ -74,7 +74,11 @@ fn definition(name: &str) -> Option<Value> {
 /// `defer_loading` solo si el perfil tiene búsqueda y queda al menos una cargada; entonces se
 /// agrega la herramienta de búsqueda. Devuelve también las que el loop no soporta (no se
 /// declaran: el modelo no las ve).
-pub fn definitions(enabled: &[String], deferred: &[String], tool_search: bool) -> (Vec<Value>, Vec<String>) {
+pub fn definitions(
+    enabled: &[String],
+    deferred: &[String],
+    tool_search: bool,
+) -> (Vec<Value>, Vec<String>) {
     let mut names: Vec<&str> = enabled.iter().map(String::as_str).collect();
     names.sort_unstable();
     names.dedup();
@@ -83,7 +87,10 @@ pub fn definitions(enabled: &[String], deferred: &[String], tool_search: bool) -
         .filter(|n| definition(n).is_none())
         .map(|n| (*n).to_owned())
         .collect();
-    let known: Vec<&str> = names.into_iter().filter(|n| definition(n).is_some()).collect();
+    let known: Vec<&str> = names
+        .into_iter()
+        .filter(|n| definition(n).is_some())
+        .collect();
     let is_deferred = |n: &str| tool_search && deferred.iter().any(|d| d == n);
     let any_loaded = known.iter().any(|n| !is_deferred(n));
     let any_deferred = any_loaded && known.iter().any(|n| is_deferred(n));
@@ -118,7 +125,9 @@ pub fn server_request(name: &str, input: &Value, tool_timeout_secs: u64) -> Resu
     match name {
         "Bash" => {
             // `timeout` de la CLI está en milisegundos; el servidor acota al tope de la corrida.
-            let secs = u("timeout").map_or(tool_timeout_secs, |ms| ms.div_ceil(1000).clamp(1, tool_timeout_secs));
+            let secs = u("timeout").map_or(tool_timeout_secs, |ms| {
+                ms.div_ceil(1000).clamp(1, tool_timeout_secs)
+            });
             Ok(json!({"op": "bash", "command": required("command")?, "timeout_secs": secs}))
         }
         "Read" => Ok(json!({
@@ -139,7 +148,9 @@ pub fn server_request(name: &str, input: &Value, tool_timeout_secs: u64) -> Resu
             "new_string": required("new_string")?,
             "replace_all": input.get("replace_all").and_then(Value::as_bool).unwrap_or(false),
         })),
-        other => Err(format!("la herramienta {other} no está disponible en esta corrida")),
+        other => Err(format!(
+            "la herramienta {other} no está disponible en esta corrida"
+        )),
     }
 }
 
@@ -153,8 +164,11 @@ mod tests {
 
     #[test]
     fn definitions_are_sorted_and_unknown_are_reported() {
-        let (defs, unsupported) =
-            definitions(&names(&["Write".into(), "Bash".into(), "mcp__x".into()]), &[], true);
+        let (defs, unsupported) = definitions(
+            &names(&["Write".into(), "Bash".into(), "mcp__x".into()]),
+            &[],
+            true,
+        );
         let got: Vec<&str> = defs.iter().map(|d| d["name"].as_str().unwrap()).collect();
         assert_eq!(got, ["Bash", "Write"]);
         assert_eq!(unsupported, ["mcp__x"]);
@@ -180,9 +194,21 @@ mod tests {
     #[test]
     fn requests_validate_input() {
         assert!(server_request("Bash", &json!({}), 300).is_err());
-        let r = server_request("Bash", &json!({"command": "ls", "timeout": 999_999_999}), 300).unwrap();
+        let r = server_request(
+            "Bash",
+            &json!({"command": "ls", "timeout": 999_999_999}),
+            300,
+        )
+        .unwrap();
         assert_eq!(r["timeout_secs"], 300);
         assert!(server_request("Glob", &json!({"pattern": "*"}), 300).is_err());
-        assert!(server_request("Read", &json!({super::super::messages::INVALID_INPUT: true}), 300).is_err());
+        assert!(
+            server_request(
+                "Read",
+                &json!({super::super::messages::INVALID_INPUT: true}),
+                300
+            )
+            .is_err()
+        );
     }
 }

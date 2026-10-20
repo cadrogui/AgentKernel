@@ -448,6 +448,7 @@ impl Worker {
             launcher: Arc::clone(&launcher),
             probe_env,
             allowed_env: config.allowed_env.clone(),
+            own_loop: config.own_loop.clone(),
         });
         let compiler = ContextCompiler::standard();
         let mut roles = BTreeMap::new();
@@ -3983,7 +3984,7 @@ fn first_profile(role: &Role) -> &Profile {
 /// El rol declara `name` con el proveedor `anthropic_api` (E4-S7).
 fn is_api_profile(role: &Role, name: &str) -> bool {
     role.profile(name)
-        .is_some_and(|p| p.spec().provider == ak_drivers::ProviderKind::AnthropicApi)
+        .is_some_and(|p| p.spec().is_failover_api())
 }
 
 /// Credencial con la clave de la API si la corrida usa el perfil API del rol (E4-S7).
