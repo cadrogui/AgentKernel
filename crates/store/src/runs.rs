@@ -609,6 +609,29 @@ pub async fn record_prefix(
     Ok(())
 }
 
+/// Registra la huella del plan de herramientas de la corrida (H28, ADR-0066; escritura única).
+/// Las definiciones viajan antes del system prompt en el prefijo cacheado y no entran en el
+/// texto de `context_prefixes`: el diagnóstico de cache la compara aparte (`tools_changed`).
+pub async fn set_tools_fingerprint(
+    conn: &mut PgConnection,
+    id: RunId,
+    fingerprint: &str,
+) -> Result<(), StoreError> {
+    let updated = sqlx::query("UPDATE runs SET tools_fingerprint = $2 WHERE id = $1")
+        .bind(id.as_uuid())
+        .bind(fingerprint)
+        .execute(conn)
+        .await?
+        .rows_affected();
+    if updated == 0 {
+        return Err(StoreError::NotFound {
+            entity: "run",
+            id: id.as_uuid(),
+        });
+    }
+    Ok(())
+}
+
 /// Registra la deriva de L0 que detectó la compilación (escritura única).
 pub async fn set_l0_drift(
     conn: &mut PgConnection,

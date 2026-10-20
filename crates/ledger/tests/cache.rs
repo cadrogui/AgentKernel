@@ -116,6 +116,30 @@ async fn drift_and_prefix_are_write_once_and_feed_the_diagnosis(pool: PgPool) {
         let err = sqlx::query(sql).execute(&mut *conn).await.unwrap_err();
         assert_eq!(check_violation(err), "42501", "{sql}");
     }
+    // La huella del plan de herramientas también es de escritura única (H28).
+    let tools = "e".repeat(64);
+    runs::set_tools_fingerprint(&mut conn, run, &tools)
+        .await
+        .unwrap();
+    runs::set_tools_fingerprint(&mut conn, run, &tools)
+        .await
+        .unwrap();
+    let err = runs::set_tools_fingerprint(&mut conn, run, &"f".repeat(64))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("escritura única"), "{err}");
+    let err = sqlx::query(
+        "INSERT INTO runs (tenant_id, job_id, issue_id, role, worker_id, issue_state_at_start,
+            started_at, tools_fingerprint)
+         SELECT tenant_id, job_id, issue_id, role, 'w3', issue_state_at_start, now(), $2
+         FROM runs WHERE id = $1",
+    )
+    .bind(run.as_uuid())
+    .bind("d".repeat(64))
+    .execute(&mut *conn)
+    .await
+    .unwrap_err();
+    assert_eq!(check_violation(err), "23514");
     // Una corrida no nace con prefijo ni deriva.
     let err = sqlx::query(
         "INSERT INTO runs (tenant_id, job_id, issue_id, role, worker_id, issue_state_at_start,

@@ -7,6 +7,7 @@ mod common;
 use ak_context::TOOL_DEFINITION_TOKENS_ESTIMATE;
 use ak_domain::IssueState;
 use ak_ledger::LedgerRepository;
+use ak_ledger::cache::{CacheMissReason, diagnose, run_facts};
 use ak_store::PgPool;
 use common::{ROLE, issue, new_issue, setup, worker, write_role};
 
@@ -27,6 +28,7 @@ fn role(table: &str) -> String {
 }
 
 struct Measured {
+    run_id: ak_domain::RunId,
     input_tokens: u64,
     tools_arg: String,
     allowed_arg: String,
@@ -77,6 +79,7 @@ async fn run_once(pool: &PgPool, table: &str, title: &str) -> Measured {
         .await
         .unwrap();
     Measured {
+        run_id: report.run_id,
         prefix_hash,
         input_tokens,
         tools_arg: pair("--tools"),
@@ -142,5 +145,68 @@ async fn cli_profile_declares_only_the_fixed_subset_and_the_ledger_shows_the_sav
     assert!(
         all.system
             .contains("Herramientas disponibles: Bash, Edit, Glob, Grep, Read, Write.")
+    );
+}
+
+/// H28: un cambio de `subset` con las mismas cargadas no cambia L0 ni el prefijo, pero sí las
+/// definiciones que viajan (`--tools`): el diagnóstico de cache lo explica como `tools_changed`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_subset_change_is_diagnosed_as_tools_changed(pool: PgPool) {
+    let edit = "[context.tools]\n\
+                loaded = [\"Bash\", \"Read\"]\n\
+                subset = [\"Bash\", \"Read\", \"Edit\"]\n";
+    let write = "[context.tools]\n\
+                 loaded = [\"Bash\", \"Read\"]\n\
+                 subset = [\"Bash\", \"Read\", \"Write\"]\n";
+    let first = run_once(&pool, edit, "Subconjunto con Edit").await;
+    let same = run_once(&pool, edit, "Otra vez con Edit").await;
+    let second = run_once(&pool, write, "Subconjunto con Write").await;
+    assert_eq!(second.prefix_hash, first.prefix_hash, "L0 y L1 no cambian");
+    assert_ne!(second.tools_arg, first.tools_arg);
+
+    let mut conn = pool.acquire().await.unwrap();
+    let fingerprint = |run: ak_domain::RunId| {
+        sqlx::query_scalar::<_, Option<String>>("SELECT tools_fingerprint FROM runs WHERE id = $1")
+            .bind(run.as_uuid())
+    };
+    let stored = fingerprint(second.run_id)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored.as_deref(),
+        second.context["tools"]["fingerprint"].as_str(),
+        "la huella del plan queda en la corrida"
+    );
+
+    let tenant = ak_domain::TenantId::INTERNAL;
+    let unchanged = run_facts(&mut conn, tenant, same.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !diagnose(&unchanged)
+            .reasons
+            .iter()
+            .any(|r| matches!(r, CacheMissReason::ToolsChanged { .. })),
+        "misma huella: sin tools_changed"
+    );
+    let facts = run_facts(&mut conn, tenant, second.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let reasons = diagnose(&facts).reasons;
+    assert!(
+        reasons.contains(&CacheMissReason::ToolsChanged {
+            previous_run: same.run_id
+        }),
+        "{reasons:?}"
+    );
+    assert!(
+        !reasons.iter().any(|r| matches!(
+            r,
+            CacheMissReason::L0Changed { .. } | CacheMissReason::PrefixChanged { .. }
+        )),
+        "{reasons:?}"
     );
 }

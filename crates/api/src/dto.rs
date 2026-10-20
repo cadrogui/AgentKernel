@@ -340,6 +340,8 @@ pub enum CacheReasonKind {
     RoleCold,
     /// La anterior terminó hace más que el TTL efectivo (`gap_secs`, `ttl_secs`).
     TtlExpired,
+    /// Otra huella del plan de herramientas que la anterior (`previous_run_id`; H28, ADR-0066).
+    ToolsChanged,
     /// Otro L0 que la anterior (`offset`, `layer`, `section` si están las instantáneas).
     L0Changed,
     /// Mismo L0, otro prefijo: cambió L1.
@@ -430,6 +432,10 @@ impl From<CacheMissReason> for CacheReason {
                 gap_secs: Some(gap_secs),
                 ttl_secs: Some(ttl_secs),
                 ..Self::bare(CacheReasonKind::TtlExpired)
+            },
+            CacheMissReason::ToolsChanged { previous_run } => Self {
+                previous_run_id: Some(previous_run.as_uuid()),
+                ..Self::bare(CacheReasonKind::ToolsChanged)
             },
             CacheMissReason::L0Changed {
                 previous_run,

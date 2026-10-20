@@ -4008,6 +4008,7 @@
           "l0_drift",
           "role_cold",
           "ttl_expired",
+          "tools_changed",
           "l0_changed",
           "prefix_changed",
           "profile_changed",
