@@ -134,9 +134,9 @@ impl EnrichConfig {
 #[serde(rename_all = "snake_case")]
 pub enum SourceStatus {
     Ok,
-    NoConfigurado,
-    SinExpresion,
-    SinServicio,
+    NotConfigured,
+    NoExpression,
+    NoService,
     Timeout,
     Error,
 }
@@ -145,9 +145,9 @@ impl SourceStatus {
     const fn text(self) -> &'static str {
         match self {
             Self::Ok => "ok",
-            Self::NoConfigurado => "no configurado",
-            Self::SinExpresion => "la alerta no trae expresión PromQL",
-            Self::SinServicio => "la alerta no nombra un servicio válido",
+            Self::NotConfigured => "no configurado",
+            Self::NoExpression => "la alerta no trae expresión PromQL",
+            Self::NoService => "la alerta no nombra un servicio válido",
             Self::Timeout => "timeout",
             Self::Error => "error",
         }
@@ -593,7 +593,7 @@ async fn metrics_part(
     redact: &(dyn Fn(&str) -> String + Sync),
 ) -> MetricsPart {
     let mut part = MetricsPart {
-        status: SourceStatus::NoConfigurado,
+        status: SourceStatus::NotConfigured,
         query: None,
         start,
         end,
@@ -605,7 +605,7 @@ async fn metrics_part(
         return part;
     };
     let Some(expr) = info.expr() else {
-        part.status = SourceStatus::SinExpresion;
+        part.status = SourceStatus::NoExpression;
         return part;
     };
     part.query = Some(clean(&expr, redact, alert::MAX_EXPR_CHARS));
@@ -654,7 +654,7 @@ async fn logs_part(
     redact: &(dyn Fn(&str) -> String + Sync),
 ) -> LogsPart {
     let mut part = LogsPart {
-        status: SourceStatus::NoConfigurado,
+        status: SourceStatus::NotConfigured,
         query: None,
         lines: 0,
         groups: Vec::new(),
@@ -664,7 +664,7 @@ async fn logs_part(
         return part;
     };
     let Some(service) = info.service.as_deref() else {
-        part.status = SourceStatus::SinServicio;
+        part.status = SourceStatus::NoService;
         return part;
     };
     // `valid_key` no admite comillas ni barras invertidas: el valor no rompe el selector.
@@ -988,7 +988,7 @@ mod tests {
             related_incidents: Vec::new(),
             previous_issues: Vec::new(),
             metrics_snapshot: MetricsPart {
-                status: SourceStatus::NoConfigurado,
+                status: SourceStatus::NotConfigured,
                 query: None,
                 start: 0,
                 end: 0,

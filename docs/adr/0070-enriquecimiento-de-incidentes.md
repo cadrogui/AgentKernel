@@ -43,4 +43,5 @@ La decisión de diseño que pesa es **cuándo** se arma. Un consumidor del bus q
 - Migración `20261021020000_incident_packages` (la app tiene SELECT e INSERT; nadie la actualiza).
 - El rol `sre` necesita `[context] incident = true` para recibirlo: es un cambio en `roles/` y queda para revisión humana (invariante 7). El costo en tokens se medirá como experimento (E13-S2).
 - Sin worker no hay paquete; sin `ak-server` el modelo del mundo no avanza y el paquete trae menos deploys.
+- Si `fit` no pudiera bajar de 4.000 tokens (hoy imposible: la parte fija de la alerta está acotada muy por debajo), el CHECK de `incident_packages.tokens` rechazaría el guardado y la corrida seguiría sin paquete, con el error en el log.
 - Limitaciones: el resumen de métricas es del momento del primer wake; el agente que quiera más actual consulta él. La normalización de logs es heurística.

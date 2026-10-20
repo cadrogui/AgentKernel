@@ -137,13 +137,11 @@ async fn the_first_wake_of_an_alert_issue_gets_the_incident_package(pool: PgPool
         .unwrap();
     assert_eq!(stored.len(), 1);
     assert!(stored[0].0 > 0 && stored[0].0 <= 4000, "{stored:?}");
-    // El ledger solo tiene asientos de las corridas: armar el paquete no consumió tokens.
+    // El ledger tiene exactamente los asientos de las corridas: armar el paquete no consumió tokens.
+    let from_runs: i64 = reports.iter().map(|r| r.ledger_entries as i64).sum();
+    assert!(from_runs > 0);
     assert_eq!(
-        common::count(
-            &pool,
-            "SELECT count(*) FROM ledger_entries l WHERE NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = l.run_id)"
-        )
-        .await,
-        0
+        common::count(&pool, "SELECT count(*) FROM ledger_entries").await,
+        from_runs
     );
 }
