@@ -314,16 +314,9 @@ async fn a_human_approval_requeues_cold_and_authorizes_credentials(pool: PgPool)
     assert_eq!(granted[0]["key_prefix"], ana.0.as_str());
     assert_eq!(granted[0]["via"]["channel"], "test");
 
-    // La corrida que pidió no puede usarla; la del wake siguiente, sí.
+    // La corrida que pidió no puede usarla; la del wake siguiente, solo después de reclamarla
+    // (un solo uso, ADR-0062).
     assert!(!credential_valid(&pool, id, first.run_id).await);
-    let second = lease(&s).await;
-    assert_eq!(second.issue_id, issue_id);
-    assert!(credential_valid(&pool, id, second.run_id).await);
-    // Una corrida de otro issue, no.
-    issue(&app, t).await;
-    let other = lease(&s).await;
-    assert_ne!(other.issue_id, issue_id);
-    assert!(!credential_valid(&pool, id, other.run_id).await);
     let usable = {
         let mut conn = app.acquire().await.unwrap();
         approvals::usable_for_issue(&mut conn, issue_id)
@@ -332,6 +325,45 @@ async fn a_human_approval_requeues_cold_and_authorizes_credentials(pool: PgPool)
     };
     assert_eq!(usable.len(), 1);
     assert_eq!(usable[0].artifact_hash, HASH);
+    let second = lease(&s).await;
+    assert_eq!(second.issue_id, issue_id);
+    assert!(!credential_valid(&pool, id, second.run_id).await);
+    let claimed = {
+        let mut conn = app.acquire().await.unwrap();
+        approvals::claim_for_run(&mut conn, second.run_id)
+            .await
+            .unwrap()
+    };
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].state, ApprovalState::Consumed);
+    assert_eq!(claimed[0].consumed_run_id, Some(second.run_id));
+    assert!(credential_valid(&pool, id, second.run_id).await);
+    let consumed = events_of(&pool, "approval.consumed").await;
+    assert_eq!(consumed.len(), 1);
+    assert_eq!(
+        consumed[0]["consumed_run_id"],
+        second.run_id.as_uuid().to_string()
+    );
+    // Ya no queda nada para otro wake.
+    let mut conn = app.acquire().await.unwrap();
+    assert!(
+        approvals::usable_for_issue(&mut conn, issue_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        approvals::claim_for_run(&mut conn, second.run_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    drop(conn);
+    // Una corrida de otro issue, no.
+    issue(&app, t).await;
+    let other = lease(&s).await;
+    assert_ne!(other.issue_id, issue_id);
+    assert!(!credential_valid(&pool, id, other.run_id).await);
     // Decidir dos veces no cambia nada.
     assert_eq!(
         decide(&app, id, &ana, Decision::Reject, HASH, None)
@@ -618,6 +650,46 @@ async fn a_changed_plan_supersedes_the_approval(pool: PgPool) {
             .unwrap()
             .is_empty()
     );
+}
+
+/// H21 D2 (ADR-0062): una aprobación es de un solo uso. El wake aprobado la consume; si vuelve a
+/// intentar la misma acción (mismo hash), hace falta una aprobación nueva, y la consumida no se
+/// reemplaza ni revive.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn the_same_hash_after_use_needs_a_new_approval(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let s = scheduler(&app);
+    let t = tenant();
+    let issue_id = issue(&app, t).await;
+    let ana = key(&pool, t, "ana", &["approve"]).await;
+    let (_, first) = awaiting(&s, &app, HASH, None, Duration::from_secs(600)).await;
+    decide(&app, first, &ana, Decision::Approve, HASH, None)
+        .await
+        .unwrap();
+    let wake = lease(&s).await;
+    let mut conn = app.acquire().await.unwrap();
+    let claimed = approvals::claim_for_run(&mut conn, wake.run_id)
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    runs::set_handoff(&mut conn, wake.run_id, &json!({ "blockers": ["otra vez"] }))
+        .await
+        .unwrap();
+    drop(conn);
+    let (_, second) = s
+        .finish_awaiting_approval(&wake, &request(HASH, None, Duration::from_secs(600)))
+        .await
+        .unwrap();
+    assert_ne!(second, first);
+    assert_eq!(state_of(&app, t, first).await, ApprovalState::Consumed);
+    assert_eq!(state_of(&app, t, second).await, ApprovalState::Requested);
+    assert!(events_of(&pool, "approval.superseded").await.is_empty());
+    assert_eq!(
+        issue_state(&app, issue_id).await.0,
+        IssueState::WaitingApproval
+    );
+    // Hasta que un humano decida, la corrida siguiente no tiene nada que reclamar.
+    assert!(!credential_valid(&pool, first, wake.run_id).await);
 }
 
 /// E7-S2: una destrucción de datos se aprueba solo tipeando el recurso; la base lo verifica.

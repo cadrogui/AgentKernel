@@ -76,7 +76,8 @@ fn approval_superseded_when_hash_changes_after_approved() {
     approval
         .approve(HumanId::new("U123"), &ArtifactHash::new("aaa"))
         .unwrap();
-    assert!(approval.authorizes(&ArtifactHash::new("aaa")));
+    // Aprobada sin entregar a una corrida todavía no autoriza credenciales (ADR-0062).
+    assert!(!approval.authorizes(&ArtifactHash::new("aaa")));
 
     assert_eq!(
         approval.evaluate(&ArtifactHash::new("bbb")),
@@ -84,6 +85,23 @@ fn approval_superseded_when_hash_changes_after_approved() {
     );
     assert!(!approval.authorizes(&ArtifactHash::new("aaa")));
     assert!(!approval.authorizes(&ArtifactHash::new("bbb")));
+}
+
+#[test]
+fn approval_is_single_use() {
+    let mut approval = approval("aaa");
+    approval
+        .approve(HumanId::new("U123"), &ArtifactHash::new("aaa"))
+        .unwrap();
+    assert_eq!(approval.consume(), Ok(ApprovalState::Consumed));
+    assert!(approval.authorizes(&ArtifactHash::new("aaa")));
+    assert!(!approval.authorizes(&ArtifactHash::new("bbb")));
+    // Terminal: ni se vuelve a entregar ni la reemplaza un hash nuevo.
+    assert!(approval.consume().is_err());
+    assert_eq!(
+        approval.evaluate(&ArtifactHash::new("bbb")),
+        ApprovalState::Consumed
+    );
 }
 
 #[test]

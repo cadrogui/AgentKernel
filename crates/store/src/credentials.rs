@@ -137,6 +137,8 @@ pub struct NewCredential<'a> {
     pub policies: &'a [String],
     pub run_max_secs: i32,
     pub approval_id: Option<Uuid>,
+    /// Hash del artefacto aprobado (ADR-0062): una R3 solo sale si es el de la aprobación.
+    pub approval_hash: Option<&'a str>,
 }
 
 /// Lo que la base registró (y con lo que el proveedor debe emitir).
@@ -159,7 +161,7 @@ pub async fn issue(
     let row = sqlx::query(
         "SELECT out_id, out_issued_at, out_expires_at, out_kind, out_provider, out_scope,
                 out_risk, out_env_var
-         FROM issue_credential($1, $2, $3, $4, $5, $6)",
+         FROM issue_credential($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(c.run_id.as_uuid())
     .bind(c.name)
@@ -167,6 +169,7 @@ pub async fn issue(
     .bind(c.policies)
     .bind(c.run_max_secs)
     .bind(c.approval_id)
+    .bind(c.approval_hash)
     .fetch_one(conn)
     .await?;
     Ok(IssuedRecord {

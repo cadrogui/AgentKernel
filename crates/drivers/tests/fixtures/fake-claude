@@ -292,7 +292,14 @@ case "$scenario" in
             tr -d '\000-\010\013-\037' | tr '\t' ' ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' |
                 { sep=''; while IFS= read -r line || [ -n "$line" ]; do printf '%s%s' "$sep" "$line"; sep='\n'; done; }
         }
-        event="$(printf '{"session_id":"s","hook_event_name":"PreToolUse","tool_name":"%s","tool_input":%s,"tool_use_id":"toolu_pep1","cwd":"%s"}' "$tool" "$input" "$PWD")"
+        # FAKE_TOOL_REPEAT=N (ADR-0062): la misma llamada N veces en la corrida (para el uso
+        # único de una aprobación); se corta en la primera que termina la corrida.
+        repeat="${FAKE_TOOL_REPEAT:-1}"
+        rans=""
+        call=0
+        while [ "$call" -lt "$repeat" ]; do
+        call=$((call + 1))
+        event="$(printf '{"session_id":"s","hook_event_name":"PreToolUse","tool_name":"%s","tool_input":%s,"tool_use_id":"toolu_pep%s","cwd":"%s"}' "$tool" "$input" "$call" "$PWD")"
         blocked=""
         stop=""
         rewritten=""
@@ -337,12 +344,16 @@ case "$scenario" in
             ran="${rewritten:-$cmd}"
             output="$(bash -c "$ran" 2>&1 || true)"
         fi
+        rans="$rans$ran
+"
         if [ -n "$record" ]; then
-            printf '%s\n' "$ran" > "$record/pep_ran"
+            printf '%s' "$rans" > "$record/pep_ran"
             [ -n "$stop" ] && printf 'stop\n' > "$record/pep_stopped"
         fi
-        printf '{"type":"assistant","message":{"id":"msg_pep","model":"claude-sonnet-5-5","content":[{"type":"tool_use","id":"toolu_pep1","name":"%s","input":%s}],"usage":{"input_tokens":3,"output_tokens":5}},"parent_tool_use_id":null,"session_id":"s"}\n' "$tool" "$input"
-        printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_pep1","content":"%s","is_error":%s}]},"session_id":"s"}\n' "$(printf '%s' "$output" | esc)" "$([ -n "$blocked" ] && echo true || echo false)"
+        printf '{"type":"assistant","message":{"id":"msg_pep%s","model":"claude-sonnet-5-5","content":[{"type":"tool_use","id":"toolu_pep%s","name":"%s","input":%s}],"usage":{"input_tokens":3,"output_tokens":5}},"parent_tool_use_id":null,"session_id":"s"}\n' "$call" "$call" "$tool" "$input"
+        printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_pep%s","content":"%s","is_error":%s}]},"session_id":"s"}\n' "$call" "$(printf '%s' "$output" | esc)" "$([ -n "$blocked" ] && echo true || echo false)"
+        if [ -n "$stop" ]; then break; fi
+        done
         cat "$here/stream/success.jsonl"
         exit 0
         ;;

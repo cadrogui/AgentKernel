@@ -3685,6 +3685,21 @@
               "null"
             ],
             "format": "uuid"
+          },
+          "consumed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Cuándo y a qué corrida se entregó (un solo uso): ninguna otra la puede usar."
+          },
+          "consumed_run_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
           }
         }
       },
@@ -3755,7 +3770,8 @@
           "approved",
           "rejected",
           "expired",
-          "superseded"
+          "superseded",
+          "consumed"
         ]
       },
       "ApprovalVia": {

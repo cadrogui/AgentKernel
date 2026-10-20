@@ -145,7 +145,7 @@ pub const USAGE: &str = "uso: akctl <subcomando> [--json]
   cache <run_id>
   stats [--period day|month|all]
   events replay [--after <seq>] [--kind <k>] [--limit <n>]
-  approvals [--state requested|approved|rejected|expired|superseded] [--limit <n>]
+  approvals [--state requested|approved|rejected|expired|superseded|consumed] [--limit <n>]
   approval show <id>                       pedido R3 con su comando, hash y vencimiento
   approve <id> --hash <sha256> [--confirm <recurso>] [--comment <c>]
                                            decisión humana (approve); --confirm para destrucción
@@ -502,7 +502,7 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, CliError> {
                         parse_enum(
                             &s,
                             "--state",
-                            "requested, approved, rejected, expired y superseded",
+                            "requested, approved, rejected, expired, superseded y consumed",
                         )
                     })
                     .transpose()?,
@@ -1035,6 +1035,9 @@ fn render_approval(a: &Approval) -> String {
             "  decidió:  {by:?} ({})",
             a.decision.as_deref().unwrap_or("?")
         );
+    }
+    if let (Some(at), Some(run)) = (a.consumed_at, a.consumed_run_id) {
+        let _ = writeln!(out, "  usada:    corrida {run} ({})", at.to_rfc3339());
     }
     out
 }
