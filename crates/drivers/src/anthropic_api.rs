@@ -45,9 +45,16 @@ impl ProviderAdapter for AnthropicApiAdapter {
         ProviderKind::AnthropicApi
     }
 
-    /// Con la CLI, breakpoints y TTL de cache los decide la CLI (igual que en la suscripción).
+    /// La API acepta breakpoints con TTL de 1 h y la búsqueda de herramientas. Con la CLI no se
+    /// usan: el arnés informa `NONE` y la intersección queda vacía (los decide la CLI); el loop
+    /// propio sí los usa (E11-S1, ADR-0069).
     fn capabilities(&self) -> Capabilities {
-        Capabilities::NONE
+        Capabilities {
+            cache_ttl_1h: true,
+            tool_search: true,
+            prompt_cache_breakpoints: true,
+            ..Capabilities::NONE
+        }
     }
 
     fn prepare_env(&self, env: &mut SandboxEnv) {

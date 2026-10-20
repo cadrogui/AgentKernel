@@ -1,7 +1,7 @@
 //! Arnés Claude Code CLI headless (E4-S2). Flags verificadas contra la 2.1.285 y revisadas en
 //! la 2.1.292 (`docs/reference/claude-code-headless.md`).
 
-mod stream;
+pub(crate) mod stream;
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};

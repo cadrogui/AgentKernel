@@ -183,9 +183,12 @@ version = "0.0.0"
 dependencies = [
  "ak-domain",
  "ak-ledger",
+ "ak-policy",
  "ak-store",
+ "axum",
  "chrono",
  "prometheus",
+ "reqwest",
  "rustix",
  "serde",
  "serde_json",

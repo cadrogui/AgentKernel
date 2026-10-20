@@ -112,6 +112,9 @@ pub fn scenario(name: &str) -> Scenario {
         tools: ["Bash", "Read", "Edit", "Write", "Grep", "Glob"]
             .map(String::from)
             .to_vec(),
+        deferred_tools: Vec::new(),
+        pep: None,
+        rtk_hook: None,
         task: "Actualizar el título del README".to_owned(),
         resume_session: None,
         env,
