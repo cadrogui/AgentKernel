@@ -1870,3 +1870,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: un control de "una vez" sobre un archivo lleva lock exclusivo entre la lectura y la escritura, o se declara como residual con el escenario de paralelo explícito.
 - Trigger: un hook o binario que se lanza por llamada y decide según lo que dejaron las llamadas anteriores.
 - Aplicaciones: 1 (QA H21)
+
+### L-820 · "Falla cerrado" con una lista de prohibidos no falla cerrado · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de deuda-1020, H21-D6): `ak-slack` y `ak-telegram` se negaban a arrancar si su key tenía `approve` (y `operate` en Telegram), pero aceptaban cualquier otro scope. Un scope que la API agregue mañana (`admin`, `objectives`) habría pasado sin que nadie tocara los adaptadores.
+- Causa raíz: se escribió la condición desde el riesgo conocido ("qué no puede tener") en vez de desde lo que el componente necesita ("qué puede tener").
+- Regla: una verificación de permisos al arrancar compara contra una lista de PERMITIDOS (`ALLOWED_SCOPES`); lo desconocido se rechaza. Probar con un scope inventado y con la API caída.
+- Trigger: un `FORBIDDEN_*`, `DENIED_*` o `deny_list` en un control que se describe como "falla cerrado".
+- Aplicaciones: 1 (QA deuda-1020)
