@@ -374,7 +374,7 @@ Handoff {
 }
 ```
 
-Máximo 2.000 tokens (`HeuristicEstimator` sobre el JSON compacto; `Handoff::fit` recorta antes de guardar). Toda corrida lo deja en `runs.handoff` (E4-S4, ADR-0051), por extracción determinista del transcript: `files_touched` (rutas de `Edit`/`Write`/`MultiEdit`/`NotebookEdit`), `done` (resumen final del agente sin líneas `AK-NEEDS-HUMAN` y tareas completadas del último `TodoWrite`), `pending` (el resto del `TodoWrite`), `blockers` (motivo de la falla y de los cortes de presupuesto o reintento, que se suman), `next_step`, `budget_used` (tokens ponderados) y `retry {reason, profile}`. `decisions` queda vacío (sin fuente determinista). Entra en L2 (`dato:handoff`, sin los ids) solo en el wake siguiente que empieza sesión nueva; si reanuda, no.
+Máximo 2.000 tokens (`HeuristicEstimator` sobre el JSON compacto; `Handoff::fit` recorta antes de guardar). Toda corrida lo deja en `runs.handoff` (E4-S4, ADR-0051), por extracción determinista del transcript: `files_touched` (rutas de `Edit`/`Write`/`MultiEdit`/`NotebookEdit`), `done` (resumen final del agente sin líneas `AK-NEEDS-HUMAN` y tareas completadas del último `TodoWrite`), `pending` (el resto del `TodoWrite`), `blockers` (motivo de la falla y de los cortes de presupuesto o reintento, que se suman), `next_step`, `budget_used` (tokens ponderados) y `retry {reason, profile}`. `decisions` queda vacío (sin fuente determinista). Entra en L2 (`dato:handoff`, sin los ids) solo en el wake siguiente que empieza sesión nueva; si reanuda, no, y tampoco tras un reset humano del breaker (`WakeCause::carries_handoff`, H20: el handoff es el de la corrida en bucle).
 
 ### 8.5 Paquete de incidente (Content Enricher, sin LLM)
 
@@ -436,6 +436,7 @@ POST /v1/issues                             POST /v1/issues/{id}/reopen  (operat
 GET  /v1/runs[?issue_id]  /v1/runs/{id}  /v1/ledger[?run_id]  /v1/events[?kind]  /v1/events/{id}
 GET  /v1/stats[?period=day|month|all]       (read; akctl status y stats)
 GET  /v1/roles  /v1/roles/{name}            (AK_ROLES_DIR; vacío sin la variable)
+GET  /v1/whoami                             (cualquier key: prefijo, dueño y scopes; H21-D6)
 GET  /v1/approvals[?state]  /v1/approvals/{id}                                  (read)
 POST /v1/approvals/{id}/approve|reject      (approve, verificado en la base con el secreto de la
                                             key; sin él → 403 auditado; hash distinto, vencida o

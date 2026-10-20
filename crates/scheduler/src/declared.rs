@@ -95,6 +95,22 @@ impl Scheduler {
         let mut tx = self.pool.begin().await?;
         let now = self.now(&mut tx).await?;
         let correlation = correlation_of(&mut tx, lease.issue_id).await?;
+        let mut payload = serde_json::json!({
+            "issue_id": lease.issue_id,
+            "run_id": lease.run_id,
+            "role": lease.role,
+            "declared": declared,
+            "reason": reason,
+        });
+        // Clave de fatiga como el camino `failed` (ADR-0034 §1): los repetidos del rol van al
+        // digest como contador. Antes del evento: la base ve si el aviso ya existe.
+        if let (Some(fatigue), Some(target)) = (
+            runs::declared_notice_fatigue(&mut tx, lease.run_id, notice.kind()).await?,
+            payload.as_object_mut(),
+        ) && let Some(fatigue) = fatigue.as_object()
+        {
+            target.extend(fatigue.clone());
+        }
         emit_internal(
             &mut tx,
             lease.tenant_id,
@@ -102,13 +118,7 @@ impl Scheduler {
             Some(format!("{}:{}", notice.kind(), lease.run_id)),
             correlation,
             now,
-            serde_json::json!({
-                "issue_id": lease.issue_id,
-                "run_id": lease.run_id,
-                "role": lease.role,
-                "declared": declared,
-                "reason": reason,
-            }),
+            payload,
             format!("internal:runs/{}", lease.run_id),
         )
         .await?;

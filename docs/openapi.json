@@ -3487,6 +3487,54 @@
           }
         ]
       }
+    },
+    "/v1/whoami": {
+      "get": {
+        "tags": [
+          "keys"
+        ],
+        "summary": "La key que llama, con sus scopes (H21-D6: los adaptadores verifican al arrancar que su key\nno tenga más permisos de los que les tocan). Cualquier key válida la puede leer.",
+        "operationId": "whoami",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WhoAmI"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "read"
+            ]
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -5337,6 +5385,14 @@
           "aborted_budget"
         ]
       },
+      "Scope": {
+        "type": "string",
+        "enum": [
+          "read",
+          "operate",
+          "approve"
+        ]
+      },
       "Stats": {
         "type": "object",
         "description": "Cifras del tenant de la key. `issues_by_state` es la foto actual; el resto, la ventana.",
@@ -5522,6 +5578,29 @@
           "merge"
         ]
       },
+      "WhoAmI": {
+        "type": "object",
+        "description": "La key que llama (`GET /v1/whoami`): prefijo, dueño y scopes, nunca el secreto ni su hash.\nUn adaptador la lee al arrancar para negarse a correr con más permisos de los que le tocan\n(ADR-0027: `ak-slack` sin `approve`; ADR-0061: `ak-telegram` solo `read`).",
+        "required": [
+          "key_prefix",
+          "owner",
+          "scopes"
+        ],
+        "properties": {
+          "key_prefix": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Scope"
+            }
+          }
+        }
+      },
       "Worker": {
         "type": "object",
         "required": [
@@ -5588,6 +5667,10 @@
     {
       "name": "roles",
       "description": "Roles declarados"
+    },
+    {
+      "name": "keys",
+      "description": "La key que llama (H21-D6)"
     },
     {
       "name": "approvals",

@@ -522,7 +522,7 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - la espera de 10 s por los checkpoints ocurría antes de matar el sandbox y revocar las credenciales;
   - los caracteres bidi y U+2028 llegaban crudos a `events`.
   
-  27 tests de sandbox en verde. Pendiente de diseño: `run.concerns` y `run.agent_blocked` en tiempo real no tienen clave de fatiga. Uso: semana 51 %, sesión 64 %.
+  27 tests de sandbox en verde. ~~Pendiente de diseño: `run.concerns` y `run.agent_blocked` en tiempo real no tienen clave de fatiga.~~ (hecho 2026-10-20, deuda-1020: misma fatiga que `failed`). Uso: semana 51 %, sesión 64 %.
 - `ak-sandbox:dev` tiene 11 días y no trae `ak-sandbox-hook` ni `ak-pep`. Los QA usan imágenes propias. Hay que reconstruirla con `just sandbox-build`.
 - **Mergeada E8-S4** (`e8s4`): QA aprobó con 4 fixes:
   - sin cupo no se planifica;

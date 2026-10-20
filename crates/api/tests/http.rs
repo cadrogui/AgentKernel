@@ -403,6 +403,23 @@ async fn writes_without_authorization_are_401_never_404(pool: PgPool) {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// H21-D6: `whoami` devuelve prefijo, dueño y scopes de la key que llama, nunca el secreto.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn whoami_shows_the_scopes_of_the_calling_key_only(pool: PgPool) {
+    let api = Api::new(&pool).await;
+    let both = api
+        .key(api.tenant, "bot-slack", &[Scope::Read, Scope::Operate])
+        .await;
+    let (status, body) = api.call(Method::GET, "/v1/whoami", Some(&both), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["owner"], "bot-slack");
+    assert_eq!(body["scopes"], json!(["read", "operate"]));
+    let prefix = both.split('_').nth(1).unwrap();
+    assert_eq!(body["key_prefix"], prefix);
+    let secret = both.rsplit('_').next().unwrap();
+    assert!(!body.to_string().contains(secret), "{body}");
+}
+
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn read_key_trying_to_approve_gets_403(pool: PgPool) {
     let api = Api::new(&pool).await;
@@ -1747,6 +1764,22 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Some(&read),
             None,
             404,
+        ),
+        (
+            Method::GET,
+            "/v1/whoami",
+            "/v1/whoami".into(),
+            Some(&approve),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/whoami",
+            "/v1/whoami".into(),
+            None,
+            None,
+            401,
         ),
         (
             Method::GET,

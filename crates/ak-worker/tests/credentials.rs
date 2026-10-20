@@ -291,15 +291,8 @@ async fn lost_lease_revokes_credentials_before_the_run_ends(pool: PgPool) {
     let id = new_issue(&pool, "Lease robado con credencial", None, 3).await;
     let mut w = worker(&pool, s.config.clone()).await;
 
-    let owner = pool.clone();
-    let thief = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        sqlx::query("UPDATE jobs SET worker_id = 'intruso' WHERE issue_id = $1")
-            .bind(id.as_uuid())
-            .execute(&owner)
-            .await
-            .unwrap();
-    });
+    // Otro worker "se queda" con el lease mientras la corrida está colgada.
+    let thief = common::steal_lease_once_running(&pool, s.record.path(), id);
     let report = w.tick().await.unwrap();
     thief.await.unwrap();
 

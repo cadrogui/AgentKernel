@@ -70,6 +70,11 @@ esas decisiones; no cambia las de los ADR de origen.
 - Kinds nuevos `run.checkpoint`, `run.concerns` y `run.agent_blocked`, cubiertos por la regla
   `ignore` de `run.*` de las dos tablas de ruteo (sin tocar `policies/routing.toml`) y en
   `known_events.json`. `ak-notify` manda `run.concerns` y `run.agent_blocked` en tiempo real.
+  Desde 2026-10-20 (deuda de QA) con clave de fatiga como `failed` (ADR-0034 §1): la base
+  (`declared_notice_fatigue`, migración `20261020100000`) suma al payload `failure_class`
+  (`run_concerns`, `run_agent_blocked`) y `fatigue {repeats, since}` por `(tenant, rol, clase)`,
+  una vez por corrida; los repetidos van al digest como contador. Un `done` libera las claves
+  del rol salvo `run_concerns` si ese `done` vino con reparos.
 - `FailReason::AgentBlocked` entra al contrato del veredicto.
 - Métricas nuevas por rol: `checkpoints_total`, `checkpoints_dropped_total`,
   `missing_status_total`, `status_mismatch_total`, `agent_blocked_total`, `run_concerns_total`.

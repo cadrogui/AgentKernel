@@ -467,6 +467,13 @@ impl WorkerConfig {
                 });
             }
         };
+        // En docker el id es lo que reconoce los contenedores y las herramientas largas propias
+        // tras un reinicio (H25): con el pid de default, lo de antes del reinicio queda ajeno.
+        let worker_id = match (get("AK_WORKER_ID"), &sandbox) {
+            (Some(id), _) => id.trim().to_owned(),
+            (None, SandboxMode::Docker(_)) => return Err(ConfigError::Missing("AK_WORKER_ID")),
+            (None, SandboxMode::Host) => format!("ak-worker-{}", std::process::id()),
+        };
         let max_total = positive("AK_TRACE_MAX_BYTES", TraceLimits::DEFAULT_MAX_TOTAL_BYTES)?;
         let max_line = number(
             "AK_TRACE_MAX_LINE_BYTES",
@@ -578,8 +585,7 @@ impl WorkerConfig {
             static_credentials: SandboxEnv::new(),
             quota_gate,
             quota_failover,
-            worker_id: get("AK_WORKER_ID")
-                .unwrap_or_else(|| format!("ak-worker-{}", std::process::id())),
+            worker_id,
             tenant,
             claude_bin,
             roles_dir,
@@ -788,6 +794,33 @@ mod tests {
         assert_eq!(err, ConfigError::MissingClaudeBin);
     }
 
+    /// H25: en docker no hay id por defecto (con el pid, tras un reinicio el worker no reconoce
+    /// sus contenedores ni sus herramientas largas); en host sigue el default.
+    #[test]
+    fn worker_id_is_required_in_docker() {
+        let mut docker = MINIMAL.to_vec();
+        docker.push(("AK_SANDBOX", "docker"));
+        assert_eq!(
+            WorkerConfig::from_lookup(lookup(&docker)).err(),
+            Some(ConfigError::Missing("AK_WORKER_ID"))
+        );
+        let mut blank = docker.clone();
+        blank.push(("AK_WORKER_ID", "  "));
+        assert_eq!(
+            WorkerConfig::from_lookup(lookup(&blank)).err(),
+            Some(ConfigError::Missing("AK_WORKER_ID"))
+        );
+        docker.push(("AK_WORKER_ID", " worker-a "));
+        assert_eq!(
+            WorkerConfig::from_lookup(lookup(&docker))
+                .unwrap()
+                .worker_id,
+            "worker-a"
+        );
+        let host = WorkerConfig::from_lookup(lookup(&MINIMAL)).unwrap();
+        assert_eq!(host.worker_id, format!("ak-worker-{}", std::process::id()));
+    }
+
     #[test]
     fn routing_file_defaults_to_the_production_table() {
         let config = WorkerConfig::from_lookup(lookup(&MINIMAL)).unwrap();
@@ -985,6 +1018,7 @@ mod tests {
         let mut vars = MINIMAL.to_vec();
         vars.extend([
             ("AK_SANDBOX", "docker"),
+            ("AK_WORKER_ID", "worker-a"),
             ("HOME", "/Users/w"),
             ("DOCKER_HOST", "unix:///x"),
         ]);

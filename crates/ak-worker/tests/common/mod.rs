@@ -189,6 +189,35 @@ pub async fn count(pool: &PgPool, sql: &str) -> i64 {
     sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
 }
 
+/// "Otro worker se queda con el lease" desde un hito de la corrida, nunca con un temporizador
+/// desde el inicio del test (L-630, L-724): espera a que el `claude` falso esté corriendo (deja
+/// `grandchild_pid` en el registro) y recién entonces le cambia el dueño al job.
+pub fn steal_lease_once_running(
+    pool: &PgPool,
+    record: &std::path::Path,
+    issue: IssueId,
+) -> tokio::task::JoinHandle<()> {
+    let owner = pool.clone();
+    let started = record.join("grandchild_pid");
+    tokio::spawn(async move {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !started.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "el falso nunca arrancó"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let stolen = sqlx::query("UPDATE jobs SET worker_id = 'intruso' WHERE issue_id = $1")
+            .bind(issue.as_uuid())
+            .execute(&owner)
+            .await
+            .unwrap()
+            .rows_affected();
+        assert_eq!(stolen, 1, "el job del issue existe y está arrendado");
+    })
+}
+
 /// Carga el catálogo de credenciales del repo en la base con el rol administrativo, como
 /// `akctl credentials sync` (la app solo lo lee).
 pub async fn load_credential_catalog(pool: &PgPool) {

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! El token del bot va en la ruta de cada URL de la Bot API: ningún log puede llevarlo, ni con
 //! errores de la API (429, 4xx, 5xx) ni con errores de conexión. Binario propio: el subscriber de
-//! `tracing` es por hilo (L-100, L-121). La API de AgentKernel es un falso mínimo (solo eventos).
+//! `tracing` es por hilo (L-100, L-121). La API de AgentKernel es un falso mínimo (eventos y `whoami`).
 
 mod common;
 
@@ -60,7 +60,13 @@ async fn fake_ak() -> String {
         };
         Json(json!({ "items": items, "next_cursor": null }))
     }
-    let app = Router::new().route("/v1/events", get(events));
+    // La key de solo lectura que el adaptador verifica al arrancar (H21-D6).
+    async fn whoami() -> Json<Value> {
+        Json(json!({ "key_prefix": "0123456789abcdef", "owner": "canal", "scopes": ["read"] }))
+    }
+    let app = Router::new()
+        .route("/v1/events", get(events))
+        .route("/v1/whoami", get(whoami));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });

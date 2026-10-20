@@ -39,7 +39,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 
 ### E0 · Fundaciones
 
-### E0-S1 · Workspace, CI y guardas de arquitectura
+### E0-S1 · Workspace, CI y guardas de arquitectura (hecha 2026-10-06)
 - Fase 0 / Sprint 0 · 3 puntos · Depende de: nada
 - Rust, raíz del workspace
 - Patrón: —
@@ -51,7 +51,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un PR que toca `policies/`, `roles/` o `infra/versions.toml`, cuando se abre, entonces CODEOWNERS exige revisión humana.
 - Fuera de alcance: release pipeline, imágenes de producción.
 
-### E0-S2 · Postgres, migraciones y entorno de desarrollo
+### E0-S2 · Postgres, migraciones y entorno de desarrollo (hecha 2026-10-06, ADR-0016)
 - Fase 0 / Sprint 0 · 3 puntos · Depende de: E0-S1
 - Rust, `crates/store`, `infra/docker-compose.yml`
 - Patrón: Repository
@@ -63,7 +63,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado `just dev`, cuando termina, entonces `curl localhost:8080/health` responde 200 en menos de 60 s.
 - Fuera de alcance: réplicas, backups.
 
-### E0-S3 · Dominio y máquinas de estado
+### E0-S3 · Dominio y máquinas de estado (hecha 2026-10-06, ADR-0014)
 - Fase 0 / Sprint 0 · 5 puntos · Depende de: E0-S1
 - Rust, `crates/domain`
 - Patrón: State (enums exhaustivos con transiciones como funciones), newtypes para IDs
@@ -75,7 +75,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un `Approval` cuyo `artifact_hash` cambia, cuando se evalúa, entonces pasa a `superseded`.
 - Fuera de alcance: persistencia (va en `store`).
 
-### E0-S4 · Observabilidad base
+### E0-S4 · Observabilidad base (hecha 2026-10-06, ADR-0017)
 - Fase 0 / Sprint 0 · 3 puntos · Depende de: E0-S2
 - Rust, `crates/ak-server`, `crates/ak-worker`
 - Patrón: Correlation ID
@@ -97,7 +97,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado el reporte, cuando se lee, entonces se puede reproducir el cálculo desde los datos crudos con un script en `crates/evals`.
 - Fuera de alcance: comparar proveedores.
 
-### E0-S6 · Imagen base del sandbox
+### E0-S6 · Imagen base del sandbox (hecha 2026-10-05 salvo kubectl y la doc de terraform, diferidos)
 - Fase 0 / Sprint 0 · 3 puntos · Depende de: E0-S1
 - Dockerfile en `infra/sandbox/`, versiones en `infra/versions.toml`
 - Patrón: —
@@ -115,7 +115,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 
 ### E1 · Ingress y event log
 
-### E1-S1 · Event log append-only con idempotencia
+### E1-S1 · Event log append-only con idempotencia (hecha 2026-10-06)
 - Fase 1 / Sprint 1 · 5 puntos · Depende de: E0-S2, E0-S3
 - Rust, `crates/store`
 - Patrón: Event Sourcing, Idempotent Receiver
@@ -127,7 +127,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado 10.000 appends concurrentes, cuando terminan, entonces `seq` no tiene huecos visibles para lectores que leen por `seq` confirmado.
 - Fuera de alcance: particionado.
 
-### E1-S2 · Ingress de GitHub
+### E1-S2 · Ingress de GitHub (hecha 2026-10-06, ADR-0023)
 - Fase 1 / Sprint 1 · 5 puntos · Depende de: E1-S1
 - Rust, `crates/ingress`
 - Patrón: Message Translator, Pipes & Filters
@@ -141,7 +141,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un webhook de un tercero, con firma válida y `"actor": "self"` (o `self_actor`) en el cuerpo, cuando se normaliza, entonces `subject.self_actor` queda ausente o en `false`: la marca sale solo de la identidad verificada del emisor (`sender.login` o app id configurados), nunca de un campo del payload (ADR-0023).
 - Fuera de alcance: GitLab (E12-S1).
 
-### E1-S3 · Ingress de Alertmanager y Grafana
+### E1-S3 · Ingress de Alertmanager y Grafana (hecha 2026-10-06, ADR-0023)
 - Fase 1 / Sprint 1 · 3 puntos · Depende de: E1-S1
 - Rust, `crates/ingress`
 - Patrón: Message Translator
@@ -153,7 +153,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado una alerta cuya severidad sube de `warning` a `critical`, cuando llega, entonces el evento marca `escalated = true`.
 - Fuera de alcance: enriquecimiento (E12-S2).
 
-### E1-S4 · Hooks genéricos firmados
+### E1-S4 · Hooks genéricos firmados (hecha 2026-10-06, ADR-0023)
 - Fase 1 / Sprint 1 · 3 puntos · Depende de: E1-S1
 - Rust, `crates/ingress`
 - Patrón: Idempotent Receiver, Schema Registry
@@ -166,7 +166,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un hook genérico con `actor`/`self_actor` en su payload o su subject, cuando llega, entonces el evento nunca tiene `subject.self_actor`: los hooks genéricos no pueden marcarse como propios (ADR-0023).
 - Fuera de alcance: UI de administración de hooks.
 
-### E1-S5 · Outbox transaccional y bus interno
+### E1-S5 · Outbox transaccional y bus interno (hecha 2026-10-06, ADR-0020)
 - Fase 1 / Sprint 1 · 3 puntos · Depende de: E1-S1
 - Rust, `crates/store`
 - Patrón: Transactional Outbox, LISTEN/NOTIFY
@@ -179,7 +179,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 
 ### E2 · Reglas y scheduler
 
-### E2-S1 · Router por contenido
+### E2-S1 · Router por contenido (hecha 2026-10-06, ADR-0020)
 - Fase 1 / Sprint 1 · 5 puntos · Depende de: E1-S5, E0-S3
 - Rust, `crates/rules`
 - Patrón: Content-Based Router
@@ -194,7 +194,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado N eventos con la misma huella nueva enrutados en paralelo, cuando terminan, entonces hay un solo issue activo con esa huella.
 - Fuera de alcance: recarga en caliente de reglas.
 
-### E2-S2 · Coalescing por ventanas
+### E2-S2 · Coalescing por ventanas (hecha 2026-10-06, ADR-0020)
 - Fase 1 / Sprint 2 · 5 puntos · Depende de: E2-S1
 - Rust, `crates/rules`, `crates/scheduler`
 - Patrón: Aggregator
@@ -206,7 +206,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un job ya en `leased`, cuando llegan eventos nuevos del mismo `coalesce_key`, entonces se anotan en el issue y se crea un job nuevo que espera a que termine el actual.
 - Fuera de alcance: ventanas adaptativas.
 
-### E2-S3 · Cola de trabajo con leases
+### E2-S3 · Cola de trabajo con leases (hecha 2026-10-06)
 - Fase 1 / Sprint 2 · 8 puntos · Depende de: E0-S3, E1-S5
 - Rust, `crates/scheduler`
 - Patrón: Competing Consumers, lease con heartbeat
@@ -219,7 +219,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un lease, cuando el heartbeat llega cada `ttl/3`, entonces el lease nunca expira durante una corrida sana de 2 horas.
 - Fuera de alcance: prioridad (E2-S4).
 
-### E2-S4 · Prioridad y bulkheads
+### E2-S4 · Prioridad y bulkheads (hecha 2026-10-10, ADR-0031)
 - Fase 1 / Sprint 2 · 5 puntos · Depende de: E2-S3
 - Rust, `crates/scheduler`
 - Patrón: Priority Queue, Bulkhead
@@ -231,7 +231,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un rol con tope 3, cuando hay 10 jobs listos, entonces nunca hay más de 3 corridas simultáneas de ese rol.
 - Fuera de alcance: cuotas justas entre tenants (fase 4).
 
-### E2-S5 · Cero wakes sin trabajo
+### E2-S5 · Cero wakes sin trabajo (hecha 2026-10-06)
 - Fase 1 / Sprint 2 · 3 puntos · Depende de: E2-S3
 - Rust, `crates/scheduler`
 - Patrón: —
@@ -243,7 +243,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado una corrida que termina sin cambiar el estado del issue, cuando se registra, entonces se cuenta en `runs_without_progress{role}` (insumo del breaker E5-S3).
 - Fuera de alcance: —
 
-### E2-S6 · Agrupación por TTL de rol
+### E2-S6 · Agrupación por TTL de rol (hecha 2026-10-15, ADR-0041)
 - Fase 1 / Sprint 2 · 5 puntos · Depende de: E2-S4, E2-S5
 - Rust, `crates/scheduler`
 - Patrón: Strategy
@@ -259,7 +259,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 
 ### E3 · Supervisor y sandbox
 
-### E3-S1 · Runner de sandbox con Docker
+### E3-S1 · Runner de sandbox con Docker (hecha 2026-10-06, ADR-0019)
 - Fase 1 / Sprint 2 · 8 puntos · Depende de: E0-S6
 - Rust, `crates/supervisor` (bollard)
 - Patrón: Bulkhead, Supervision tree, Reconciler
@@ -283,7 +283,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 - Implementación: el rol declara `credentials`; el worker las pide al broker y las inyecta como variables del proceso (no archivos: ADR-0048 explica por qué); una denegada bloquea el issue con `credential_denied`; revocación al terminar. Además resolvió D12 (revocar al cambiar el catálogo, tope por corrida, lista negra de `env_var`, `sync --allow-empty`) y H17 (`AK_ENV` obligatoria).
 - Fuera de alcance: rotación automática.
 
-### E3-S3 · RTK en el sandbox
+### E3-S3 · RTK en el sandbox (hecha 2026-10-10 sin Terraform, ADR-0029)
 - Fase 1 / Sprint 2 · 3 puntos · Depende de: E0-S6, E4-S2
 - Rust, `crates/supervisor`, `infra/sandbox/rtk/`
 - Patrón: Decorator (sobre la salida de herramientas)
@@ -308,7 +308,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un contenedor ajeno conectado a la red del sandbox, cuando arranca el worker en `docker`, entonces no arranca y el error nombra el contenedor.
 - Fuera de alcance: delegar la lectura a otro modelo (E11-S5).
 
-### E3-S4 · Herramientas largas en background
+### E3-S4 · Herramientas largas en background (hecha 2026-10-19, ADR-0057)
 - Fase 1 / Sprint 3 · 5 puntos · Depende de: E3-S1, E4-S4
 - Rust, `crates/supervisor`, `crates/scheduler`
 - Patrón: Asynchronous Request-Reply
@@ -320,7 +320,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado el log completo, cuando se solicita, entonces está disponible por `trace_ref` y `rtk recall`.
 - Fuera de alcance: cancelación cooperativa.
 
-### E3-S5 · Captura de trazas
+### E3-S5 · Captura de trazas (hecha 2026-10-10, ADR-0028)
 - Fase 1 / Sprint 2 · 3 puntos · Depende de: E3-S1
 - Rust, `crates/supervisor`, `crates/store`
 - Patrón: —
@@ -344,7 +344,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado el perfil, cuando corre `just test-sandbox`, entonces la CLI y RTK siguen funcionando.
 - Fuera de alcance: AppArmor/SELinux.
 
-### E4-S1 · Puerto de ejecución, Bridge y fábrica de perfiles
+### E4-S1 · Puerto de ejecución, Bridge y fábrica de perfiles (hecha 2026-10-06)
 - Fase 1 / Sprint 2 · 5 puntos · Depende de: E0-S3
 - Rust, `crates/drivers`
 - Patrón: Bridge (arnés × proveedor), Factory, Null Object
@@ -356,7 +356,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un proveedor sin `cache_ttl_1h`, cuando el compilador de contexto consulta capacidades, entonces recibe `false` y no intenta marcar breakpoints de 1 hora.
 - Fuera de alcance: implementación de arneses (E4-S2, E11-S1).
 
-### E4-S2 · Arnés Claude Code CLI
+### E4-S2 · Arnés Claude Code CLI (hecha 2026-10-06)
 - Fase 1 / Sprint 2 · 8 puntos · Depende de: E4-S1, E3-S1
 - Rust, `crates/drivers`
 - Patrón: Adapter con capa anticorrupción (stream-json → `Usage`), Template Method (ciclo de corrida)
@@ -369,7 +369,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado `--max-turns` alcanzado, cuando termina, entonces la corrida cierra con handoff y estado `finished` con motivo `max_turns`.
 - Fuera de alcance: Agent SDK (E19-S1).
 
-### E4-S3 · Decoradores del puerto de ejecución
+### E4-S3 · Decoradores del puerto de ejecución (hecha 2026-10-10, ADR-0030)
 - Fase 1 / Sprint 3 · 5 puntos · Depende de: E4-S2, E5-S1
 - Rust, `crates/drivers`
 - Patrón: Decorator (cadena fija: medición → guarda de presupuesto → reintento/fallback)
@@ -394,7 +394,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 - Fuera de alcance: compactación en sesión (E11-S4).
 - Implementación (ADR-0051): handoff por extracción determinista del transcript en toda corrida (la variante con el modelo queda diferida: otra llamada por corrida); además del TTL, la decisión mira perfil, `l0_hash`, el resultado de la corrida anterior, el motivo del wake y el contexto acumulado; reanudar reusa `cwd` y `.home` de la sesión, solo en modo host. `--resume` con la CLI real queda por verificar en la primera corrida real.
 
-### E4-S5 · Adaptador de proveedor "suscripción" (uso interno)
+### E4-S5 · Adaptador de proveedor "suscripción" (uso interno) (hecha 2026-10-06)
 - Fase 1 / Sprint 2 · 2 puntos · Depende de: E4-S1
 - Rust, `crates/drivers`
 - Patrón: Adapter
@@ -405,7 +405,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un error de límite de uso, cuando ocurre, entonces el rol pasa a `paused` con motivo `subscription_quota` y se emite notificación.
 - Fuera de alcance: cualquier uso para terceros.
 
-### E4-S6 · Cuota de suscripción proactiva y reanudación automática
+### E4-S6 · Cuota de suscripción proactiva y reanudación automática (hecha 2026-10-15, ADR-0033)
 - Fase 1 / Sprint 2b · 5 puntos · Depende de: E4-S5, E2-S3 · ADR-0033, ADR-0034, ADR-0035
 - Rust, `crates/drivers`, `crates/domain`, `crates/store`, `crates/scheduler`
 - Patrón: Policy (gate puro), Token Bucket observado
@@ -424,7 +424,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un worker caído durante 3 períodos de una tarea periódica, cuando vuelve, entonces la tarea corre una vez y la siguiente se calcula desde ahora (sin repetir las perdidas).
 - Fuera de alcance: el endpoint no documentado `api/oauth/usage` (decisión del usuario, 2026-10-08) y la rotación entre varias cuentas.
 
-### E4-S7 · Failover a la API para trabajo crítico (apagado por defecto)
+### E4-S7 · Failover a la API para trabajo crítico (apagado por defecto) (hecha 2026-10-19, apagado por defecto, ADR-0059)
 - Fase 1 / Sprint 3a · 3 puntos · Depende de: E4-S6, E5-S2, E4-S1 · ADR-0035
 - Rust, `crates/domain`, `crates/scheduler`, `crates/drivers`
 - Patrón: Strategy (perfil por corrida), Guard
@@ -441,7 +441,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 
 ### E5 · Ledger y presupuestos
 
-### E5-S1 · Uso canónico, precios versionados y tokens ponderados
+### E5-S1 · Uso canónico, precios versionados y tokens ponderados (hecha 2026-10-06)
 - Fase 1 / Sprint 3 · 5 puntos · Depende de: E0-S3
 - Rust, `crates/ledger`
 - Patrón: Append-only ledger, Value Object
@@ -453,7 +453,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un proveedor local, cuando registra uso, entonces `cost_micros = 0` y `weighted_tokens > 0`.
 - Fuera de alcance: facturación.
 
-### E5-S2 · Presupuestos jerárquicos
+### E5-S2 · Presupuestos jerárquicos (hecha 2026-10-10, ADR-0022)
 - Fase 1 / Sprint 3 · 5 puntos · Depende de: E5-S1, E2-S3
 - Rust, `crates/ledger`, `crates/scheduler`
 - Patrón: Token Bucket por período
@@ -465,7 +465,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un objetivo con presupuesto menor que el del rol, cuando se evalúa una corrida, entonces aplica el límite más restrictivo.
 - Fuera de alcance: presupuestos por tenant externos (fase 4).
 
-### E5-S3 · Circuit breaker
+### E5-S3 · Circuit breaker (hecha 2026-10-10, ADR-0022)
 - Fase 1 / Sprint 3 · 5 puntos · Depende de: E5-S1, E2-S5
 - Rust, `crates/ledger`, `crates/scheduler`
 - Patrón: Circuit Breaker
@@ -480,7 +480,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un `Timeout` con actividad en el stream hasta el final, cuando se evalúa, entonces cuenta como falla del agente; uno sin actividad, no.
 - Fuera de alcance: breaker adaptativo.
 
-### E5-S4 · Métricas de eficiencia y digest
+### E5-S4 · Métricas de eficiencia y digest (hecha 2026-10-17, ADR-0056)
 - Fase 1 / Sprint 3 · 3 puntos · Depende de: E5-S1, E7-S3 · ADR-0056
 - Rust, `crates/ledger`, `crates/api`
 - Patrón: CQRS (vista parametrizada `role_efficiency`; sin materializar hasta E16, ADR-0056)
@@ -491,7 +491,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado el digest diario, cuando se envía, entonces el ledger no registra ningún asiento atribuido al canal.
 - Fuera de alcance: dashboard (E16).
 
-### E5-S5 · Chequeo de retiro de modelos
+### E5-S5 · Chequeo de retiro de modelos (hecha 2026-10-15, ADR-0036)
 - Fase 1 / Sprint 3a · 2 puntos · Depende de: E5-S1, E1-S5 · ADR-0036
 - Rust, `crates/ledger`, `ak-server` (tarea periódica)
 - Patrón: Scheduled check, Observer
@@ -505,7 +505,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 
 ### E6 · Políticas, aprobaciones y broker
 
-### E6-S1 · Clasificador de riesgo
+### E6-S1 · Clasificador de riesgo (hecha 2026-10-10)
 - Fase 1 / Sprint 3 · 5 puntos · Depende de: E0-S3
 - Rust, `crates/policy`
 - Patrón: Specification (reglas componibles), tabla de decisión
@@ -518,7 +518,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un comando que ninguna regla reconoce, cuando se clasifica, entonces es R2 y se registra `risk.unknown` para revisión.
 - Fuera de alcance: clasificación por LLM.
 
-### E6-S2 · Motor de políticas con Cedar
+### E6-S2 · Motor de políticas con Cedar (hecha 2026-10-10, ADR-0038)
 - Fase 1 / Sprint 3 · 5 puntos · Depende de: E6-S1
 - Rust, `crates/policy` (cedar-policy)
 - Patrón: PDP (Policy Decision Point)
@@ -531,7 +531,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un cambio en `policies/`, cuando se abre el PR, entonces CODEOWNERS exige revisión humana (E0-S1).
 - Fuera de alcance: UI de políticas.
 
-### E6-S3 · Saga de aprobación
+### E6-S3 · Saga de aprobación (hecha 2026-10-16, ADR-0047)
 - Fase 1 / Sprint 3 · 8 puntos · Depende de: E6-S2, E7-S2, E0-S3
 - Rust, `crates/policy`, `crates/scheduler`
 - Patrón: Process Manager / Saga con estado persistido
@@ -547,7 +547,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 - Fuera de alcance: aprobaciones multi-firma.
 - Hecho (2026-10-16, ADR-0047): tabla `approvals` con guarda también para el dueño; `request_approval` exige corrida terminada `awaiting_approval` con handoff; `decide_approval_with_key` prueba el secreto de la key (tiempo constante) y toma al humano del `owner`, y sin scope `approve` deja `approval.decision_denied`; `expire_approvals` con el reloj de la base; salir de `waiting_approval` solo por la saga (`issues_approval_guard`); `credential_approval_is_valid` conectada (aprobada, mismo issue, corrida posterior, `use_by` de 1 h); el worker revalida en el host el pedido del PEP y escribe las aprobaciones vigentes en `/ak/pep.json` (el PEP pasa el `approval_id` solo con el hash aprobado); `approval.*` reservado.
 
-### E6-S4 · Broker de credenciales
+### E6-S4 · Broker de credenciales (hecha 2026-10-16, ADR-0043)
 - Fase 1 / Sprint 3 · 8 puntos · Depende de: E6-S2
 - Rust, `crates/broker` (octocrab, aws-sdk-sts, kube)
 - Patrón: Object-capability, Factory por tipo de credencial
@@ -560,7 +560,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado una emisión, cuando se registra, entonces `credentials_issued` no contiene el secreto (test que busca el valor).
 - Fuera de alcance: Huawei Cloud, GCP (se agregan como adaptadores cuando haya un rol que los use).
 
-### E6-S5 · PEP en el sandbox
+### E6-S5 · PEP en el sandbox (hecha 2026-10-16, ADR-0045)
 - Fase 1 / Sprint 3 · 5 puntos · Depende de: E6-S1, E6-S2, E4-S2, E9-S2
 - Rust, `crates/cli` (`akctl policy check`), `crates/drivers`
 - Patrón: PEP (Policy Enforcement Point), Interceptor
@@ -574,7 +574,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 
 ### E7 · Canal Slack
 
-### E7-S1 · Adaptador Slack con Socket Mode
+### E7-S1 · Adaptador Slack con Socket Mode (hecha 2026-10-06, ADR-0027)
 - Fase 1 / Sprint 3 · 5 puntos · Depende de: E9-S1
 - Rust, `crates/channels-slack` (slack-morphism)
 - Patrón: Adapter, Anti-corruption layer
@@ -586,7 +586,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un issue con hilo asociado, cuando se publica una actualización, entonces va al hilo y no al canal.
 - Fuera de alcance: Teams (E12-S3).
 
-### E7-S2 · Tarjetas de aprobación R3
+### E7-S2 · Tarjetas de aprobación R3 (hecha 2026-10-16, ADR-0047)
 - Fase 1 / Sprint 3 · 5 puntos · Depende de: E7-S1, E6-S3
 - Rust, `crates/channels-slack`
 - Patrón: Template (Block Kit), Command
@@ -599,7 +599,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 - Fuera de alcance: modales de edición.
 - Hecho (2026-10-16, ADR-0047): tarjeta determinista desde `approval.requested` (`cards::request_card`) con Aprobar, Rechazar y Pedir cambios (rechazo con `changes_requested`); confirmación tipeada por modal (`views.open`) verificada por la base; el adaptador decide con la key `approve` personal de cada aprobador (`key_env` en `approvers.toml`), nunca con la suya; quien no puede decidir recibe un efímero y su intento queda auditado en la base; la tarjeta pasa a su estado final con `chat.update`.
 
-### E7-S3 · Notificaciones y digest
+### E7-S3 · Notificaciones y digest (hecha 2026-10-06, ADR-0027)
 - Fase 1 / Sprint 3 · 3 puntos · Depende de: E7-S1
 - Rust, `crates/channels-slack`
 - Patrón: Template, Aggregator
@@ -610,7 +610,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un `breaker.tripped`, cuando ocurre, entonces el mensaje sale en menos de 5 segundos.
 - Fuera de alcance: preferencias por usuario.
 
-### E7-S4 · Comandos y texto libre
+### E7-S4 · Comandos y texto libre (hecha 2026-10-19, ADR-0060)
 - Fase 1 / Sprint 4 · 3 puntos · Depende de: E7-S1, E9-S1
 - Rust, `crates/channels-slack`
 - Patrón: Command
@@ -624,7 +624,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 - Insumo de diseño (2026-10-08, sin decidir; idea de Cairn): una "pista" humana asincrónica, es decir texto libre en un hilo asociado que se guarda como dato con procedencia `human` y entra a L2 en el próximo wake del issue **sin despertar al agente por sí sola** (salvo mención directa). Es una alternativa más liviana que `needs_human` (H12): el humano agrega contexto cuando quiere, sin bloquear el issue.
 - Estado (2026-10-19): implementada en la rama `e7s4` (ADR-0060). Migraciones `20261019080000_manual_pause_reasons` y `20261019080100_manual_pause_functions`: pausa manual de rol y de issue, solo para `agentkernel_operator`. Endpoints de control, `GET /v1/budgets`, búsqueda inversa de hilos y `POST /v1/issues/{id}/comments`. El router tiene destino por id (`issue = ...`). `/ak` con permisos por persona (`commands` en `approvers.toml`) y key personal para pausar, reanudar y resetear. Texto libre → `comment.human`: sin mención respeta la ventana `human_comment`; con mención es urgente y despierta como mención humana. `akctl pause|resume` por la API. Insumo de Cairn: el comentario entra a L2 como dato cercado (resumen del evento). Sin mención despierta igual, después de la ventana del rol.
 
-### E7-S5 · Estado visible del agente y notificador común
+### E7-S5 · Estado visible del agente y notificador común (hecha 2026-10-16, ADR-0044)
 - Fase 1 / Sprint 3c · 8 puntos · Depende de: E7-S3, E2-S3, E5-S3 · ADR-0033, ADR-0034
 - Rust, `crates/notify` (nuevo), `crates/store`, `crates/ak-worker`, `crates/api`, `crates/channels-slack`
 - Patrón: Observer, Template, Aggregator
@@ -642,7 +642,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un issue con dos `needs_human` sin cambio de estado entre ellos, cuando llega el segundo, entonces queda `blocked` y no se reabre solo; ninguna respuesta humana crea ni resuelve un `approval_request`.
 - Fuera de alcance: hooks de Claude Code como fuente de estado (son señal, no autoridad; ADR-0033) y preferencias por usuario.
 
-### E7-S6 · Avisos por Telegram
+### E7-S6 · Avisos por Telegram (hecha 2026-10-19, ADR-0061)
 - Fase 1 / Sprint 3c · 3 puntos · Depende de: E7-S5 · ADR-0033
 - Rust, `crates/channels-telegram` (binario `ak-telegram`)
 - Patrón: Adapter
@@ -656,7 +656,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 - Fuera de alcance: comandos y aprobaciones por Telegram (necesitan otro ADR).
 - Estado (2026-10-19): implementada en la rama `e7s6` (ADR-0061, sin migración). Cliente de la API sin métodos de escritura; un aviso sale a todos los chats y su `Sent` lleva cada `chat:mensaje` para editarlo; un 429 espera el `retry_after` (hasta 5 veces, ≤ 300 s), y un reintento tras una falla parcial no repite el aviso a los chats que ya lo tenían. Lo de baja prioridad va al digest (Telegram no tiene hilos).
 
-### E7-S7 · Checkpoints y estado final declarado
+### E7-S7 · Checkpoints y estado final declarado (hecha 2026-10-17, ADR-0053)
 - Fase 1 / Sprint 3c · 5 puntos · Depende de: E7-S5, E10-S1 · ADR-0033, ADR-0036
 - Rust, `crates/context`, `crates/drivers`, `crates/store`
 - Patrón: Memento (snapshot de progreso)
@@ -676,7 +676,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 
 ### E8 · Verificadores y objetivos
 
-### E8-S1 · Framework de verificadores
+### E8-S1 · Framework de verificadores (hecha 2026-10-16, ADR-0042)
 - Fase 1 / Sprint 4 · 8 puntos · Depende de: E3-S1, E6-S1
 - Rust, `crates/verifiers`
 - Patrón: Composite, Specification
@@ -688,7 +688,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado todos los verificadores en verde, cuando se evalúa, entonces el issue pasa a `done` y se emite `issue.done`.
 - Fuera de alcance: canary (E8-S2).
 
-### E8-S7 · Endurecimiento de verificadores (hallazgos de QA de E8-S1)
+### E8-S7 · Endurecimiento de verificadores (hallazgos de QA de E8-S1) (hecha 2026-10-16, ADR-0042)
 - Fase 1 / Sprint 4 · 5 puntos · Depende de: E8-S1. Requisito antes de usar `diff` o `github_checks` como verificación de un cambio R2.
 - Rust, `crates/verifiers`, `crates/ak-worker`
 - Alcance (QA del 2026-10-16, ADR-0042):
@@ -701,7 +701,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 - Criterios de aceptación: un test por vía de los seis puntos, que falle sin el fix.
 - Estado (2026-10-17): implementada en la rama `e8s6` (ADR-0042 actualizado, migración `20261017120000_verification_leases`); cada vía con su test y prueba de mutación. Se llamó E8-S6 en la rama `e8s6` hasta el QA; se renumeró a E8-S7 porque E8-S6 es la revisión cruzada (fase 3).
 
-### E8-S8 · Verificar lo publicado, no solo el árbol local (hallazgos de QA de E8-S7)
+### E8-S8 · Verificar lo publicado, no solo el árbol local (hallazgos de QA de E8-S7) (hecha 2026-10-17, ADR-0042)
 - Fase 1 / Sprint 4 · 5 puntos · Depende de: E8-S7. Requisito antes de usar `diff` o `github_checks` para un cambio R2.
 - Rust, `crates/verifiers`, `crates/store`
 - Alcance (QA del 2026-10-16, riesgos pendientes en ADR-0042):
@@ -713,7 +713,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 - Criterios de aceptación: un test por vía, que falle sin el fix.
 - Estado (2026-10-17): implementada en la rama `e8s8` (ADR-0042 actualizado); 13 mutaciones, todas detectadas.
 
-### E8-S2 · Canary y rollback automático (R2)
+### E8-S2 · Canary y rollback automático (R2) (hecha 2026-10-19, ADR-0058)
 - Fase 1 / Sprint 4 · 8 puntos · Depende de: E8-S1, E6-S2
 - Rust, `crates/verifiers`
 - Patrón: Strategy (por plataforma de deploy), Circuit Breaker
@@ -726,7 +726,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 - Fuera de alcance: blue/green, deploys fuera de Kubernetes.
 - Estado (2026-10-19): implementada en la rama `e8s2` (ADR-0058, migración `20261019130000_canary_credentials`). Verificador `kind = "canary"`: revisión fijada antes de la corrida, `rollout status`, ventana con probes y SLO (cliente de Prometheus de ADR-0026), `rollout undo --to-revision` sin humanos, credencial del broker atada al lease de verificación y eventos `deploy.healthy`/`deploy.rolled_back`/`deploy.rollback_failed` (el modelo del mundo los proyectará en E12-S5).
 
-### E8-S3 · Objetivos y key results
+### E8-S3 · Objetivos y key results (hecha 2026-10-06, ADR-0026)
 - Fase 1 / Sprint 4 · 5 puntos · Depende de: E0-S3, E9-S1
 - Rust, `crates/domain`, `crates/store`, `crates/api`
 - Patrón: —
@@ -738,7 +738,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado todos los KR cumplidos, cuando se recomputa, entonces el objetivo pasa a `done` y emite `objective.done`.
 - Fuera de alcance: OKR jerárquicos.
 
-### E8-S4 · Planificación por objetivo
+### E8-S4 · Planificación por objetivo (hecha 2026-10-17, ADR-0054)
 - Fase 1 / Sprint 4 · 5 puntos · Depende de: E8-S3, E4-S2
 - Rust, `crates/scheduler`, `roles/planner.toml`
 - Patrón: Strategy (modelo grande solo aquí), Structured Output
@@ -751,7 +751,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 - Fuera de alcance: planificación continua.
 - Insumo de diseño (2026-10-08, sin decidir; ideas de Cairn, `oritera/Cairn`, AGPL-3.0, sin tomar código): (1) separar "decidir qué explorar" (tarea de razonamiento barata, con un modelo chico y un estado compacto del objetivo, que emite intenciones) de "explorar" (corridas acotadas que devuelven un hecho tipado); encaja con el router de E11-S2. (2) El avance se mide en hechos estructurados (ver ADR-0037 y `AK-STATUS`), no en texto. (3) Como el planner crea trabajo futuro, aplica la regla de topes duros de ADR-0034 §7. Riesgo a cuidar: leer "el grafo completo" en cada razonamiento crece en tokens; el estado tiene que pasar por el compilador de contexto (E10-S1).
 
-### E8-S5 · Cierre autónomo y merge
+### E8-S5 · Cierre autónomo y merge (hecha 2026-10-16, ADR-0052)
 - Fase 1 / Sprint 4 · 3 puntos · Depende de: E8-S1, E6-S2
 - Rust, `crates/verifiers`, `crates/policy`
 - Patrón: Specification
@@ -778,7 +778,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 
 ### E9 · API y CLI
 
-### E9-S1 · API con OpenAPI
+### E9-S1 · API con OpenAPI (hecha 2026-10-06, ADR-0021)
 - Fase 1 / Sprint 2 · 8 puntos · Depende de: E0-S2, E0-S3
 - Rust, `crates/api` (axum, utoipa)
 - Patrón: Hexagonal (puerto primario), DTOs separados del dominio
@@ -791,7 +791,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un cliente generado desde el OpenAPI, cuando corre el test de contrato, entonces todos los endpoints responden según el schema.
 - Fuera de alcance: OIDC (fase 4).
 
-### E9-S2 · CLI `akctl`
+### E9-S2 · CLI `akctl` (hecha 2026-10-06, ADR-0024)
 - Fase 1 / Sprint 2 · 5 puntos · Depende de: E9-S1
 - Rust, `crates/cli`
 - Patrón: Command
@@ -820,7 +820,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 
 ### E10 · Compilador de contexto
 
-### E10-S1 · Compilador por capas
+### E10-S1 · Compilador por capas (hecha 2026-10-06, ADR-0025)
 - Fase 2 / Sprint 5 · 8 puntos · Depende de: E4-S2, E4-S1
 - Rust, `crates/context`
 - Patrón: Builder, Chain of Responsibility (proveedores de secciones compiten por presupuesto), Strategy (render por proveedor)
@@ -991,7 +991,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado el repo, cuando se audita, entonces no hay Python fuera de `python/`.
 - Fuera de alcance: WhatsApp.
 
-### E12-S4 · Hooks salientes
+### E12-S4 · Hooks salientes (hecha 2026-10-10, ADR-0032)
 - Fase 2 / Sprint 6 · 3 puntos · Depende de: E1-S5
 - Rust, `crates/api`
 - Patrón: Transactional Outbox, Retry con DLQ
@@ -1016,7 +1016,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 
 ### E13 · Evals
 
-### E13-S1 · Harness de evals
+### E13-S1 · Harness de evals (hecha 2026-10-20, ADR-0063)
 - Fase 2 / Sprint 5 · 8 puntos · Depende de: E0-S5, E4-S2, E11-S1
 - Rust, `crates/evals`
 - Patrón: —

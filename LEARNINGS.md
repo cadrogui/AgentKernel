@@ -965,7 +965,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: el sistema escanea el binario nuevo en su primer exec. El test medía ese escaneo, no el hook.
 - Regla: los tests que miden la latencia de un binario lo calientan una vez (`Once` con `version`) y toman el mínimo de varias corridas.
 - Trigger: un test con un tope de tiempo sobre `CARGO_BIN_EXE_*` o sobre un proceso recién compilado.
-- Aplicaciones: 1
+- Aplicaciones: 2 (deuda-1020: `policy_check_decides_locally_and_fast` medía una sola vez tras calentar)
 
 ### L-332 · Con muchos agentes en paralelo el disco se llena y Docker Desktop se cae · 2026-10-15 · estado: ACTIVA
 - Síntoma: `just test` falló al enlazar con `No space left on device`. Después, `db-up` respondía "Docker Desktop is unable to start".
@@ -1355,7 +1355,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: medía una sola vez el reloj de pared dentro de un binario con tests en paralelo; es la misma trampa que L-331, en otro test.
 - Regla: todo test con tope de tiempo toma el mínimo de varias corridas (5). Y un `just test` que falla en un binario no prueba nada de los que siguen: tras arreglarlo, repetir la suite completa.
 - Trigger: `assert!(...elapsed() < ...)` en un test; validar con otros agentes corriendo.
-- Aplicaciones: 1
+- Aplicaciones: 2 (deuda-1020: con 5 mediciones fijas siguió fallando, 103–222 ms; ver L-720)
 
 ### L-520 · Una lista de archivos de la forja sin la ruta anterior deja esquivar las rutas marcadas · 2026-10-16 · estado: ACTIVA
 - Síntoma: en QA de E8-S5, un PR que renombraba `policies/x.cedar` a `src/x.cedar` (sacar una política de su lugar) no tocaba `policies/**` y se mergeaba solo: `GithubForge::files` leía solo `filename`.
@@ -1558,7 +1558,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: apuro por agregar al final de un archivo largo sin abrirlo con Edit.
 - Regla: todo archivo del repo se edita con Edit/Write (o `python3 -` con reemplazos verificados), también para agregar al final.
 - Trigger: el impulso de usar `cat >>`, `tee -a` o `echo >>` sobre un archivo del worktree.
-- Aplicaciones: 3 (E4-S7, QA E4-S7: lo repetí al sumar un test a `factory.rs`; E3-S4: sumé el test de docker a `sandbox_docker.rs` con `cat >>`). Ya es doctrina en CLAUDE.md ("Agente en un worktree aislado"): PROMOVIDA.
+- Aplicaciones: 4 (E4-S7, QA E4-S7: lo repetí al sumar un test a `factory.rs`; E3-S4: sumé el test de docker a `sandbox_docker.rs` con `cat >>`; deuda-1020: otra vez, un test al final de `declared.rs`, L-726). Ya es doctrina en CLAUDE.md ("Agente en un worktree aislado"): PROMOVIDA.
 
 ### L-670 · Habilitar un proveedor pago lo dejó usable fuera del failover · 2026-10-19 · estado: ACTIVA
 - Síntoma: QA de E4-S7. Al implementar `anthropic_api` (antes `NotImplemented`) la fábrica aceptaba el perfil API como primero del rol o como `fallback_profile`, y el plan de reintento de una corrida de failover cortada por un 529 sin fallback pedía otra vez el perfil API. Así una corrida no crítica, sin registro en `quota_failovers` ni tope, podía facturar por token.
@@ -1671,7 +1671,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: el disparador medía tiempo de pared desde el inicio del test, no un punto del flujo bajo prueba.
 - Regla: para cortar algo "en medio de X", disparar desde un hito de X (la segunda consulta al SLO falso, un archivo que escribe el falso), nunca con un temporizador desde el inicio del test.
 - Trigger: `tokio::spawn(async { sleep(..).await; flag.cancel() })` o similar en un test.
-- Aplicaciones: 1 (E8-S2)
+- Aplicaciones: 2 (E8-S2; deuda-1020: los dos `lost_lease_*` robaban el lease a los 1500 ms del inicio, L-724)
 
 ### L-631 · Con `deny_unknown_fields`, un test negativo que agrega un campo pasa por el motivo equivocado · 2026-10-19 · estado: ACTIVA
 - Síntoma: en E8-S2, el test de valores inválidos del spec del canary reemplazaba `campo = ` por `campo = <malo>\n_old_campo = `. Todos los casos fallaban al parsear, pero por el campo desconocido `_old_*`, no por la validación que se quería probar.
@@ -1722,6 +1722,76 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: en QA con cuota justa, tras una falla de `just test`, repetir aislado lo que falló y correr el resto con `cargo test --workspace --all-targets --no-fail-fast` (más el doc-test y la prueba de mutación de la receta), en vez de repetir `just test` a ciegas.
 - Trigger: `just test` termina con `exit 101` y el conteo de tests es mucho menor que el habitual.
 - Aplicaciones: 1 (QA E3-S4)
+
+### L-720 · Cinco mediciones fijas tampoco alcanzan: el mínimo necesita salida temprana y su propio binario · 2026-10-20 · estado: ACTIVA
+- Síntoma: `loading_and_deciding_takes_well_under_100ms` ya tomaba el mínimo de 5 (L-502) y siguió fallando en las validaciones de otros agentes (103 y 147 ms). `policy_check_decides_locally_and_fast` medía una sola vez; `r1_in_non_prod_is_allowed_under_100_ms` dio 101 ms; `read_guard_hook` tenía topes de 1 s y 4 s de una sola corrida.
+- Causa raíz: con carga sostenida (load ~20 y los demás tests del mismo binario en paralelo), las cinco mediciones caen en la misma ráfaga. El test medía el host, no el componente.
+- Regla: un test de latencia calienta una vez, toma el mínimo de hasta N mediciones (10–20) cortando en la primera bajo el tope, con un respiro entre intentos, y si comparte binario con tests pesados va a un binario propio (`crates/policy/tests/pdp_latency.rs`). Un tope de "no se cuelga" se expresa contra la constante que lo define (la espera de stdin de 2 s del hook) y se mide igual. Nunca se sube el tope.
+- Trigger: `assert!(elapsed < ...)` o `assert!(ms < ...)` en un test.
+- Aplicaciones: 1 (deuda-1020: pdp, akctl, read_guard_hook, sandbox_docker)
+
+### L-721 · `PoolTimedOut` de `#[sqlx::test]`: el pool del test toma permisos de un maestro de 20 por binario · 2026-10-20 · estado: ACTIVA
+- Síntoma: `akctl::unknown_commands_are_usage_errors` falló dos veces con `failed to connect test pool: PoolTimedOut`; el test ni usaba la base.
+- Causa raíz: sqlx crea cada pool de test con `.parent(master)`, y el maestro tiene 20 conexiones para todo el binario, incluidas las que esperan el advisory lock de creación de bases. Con 14 tests en paralelo se midió el pico en 20 (lleno): bajo carga, un test esperaba más de 30 s el permiso. Con el dueño en un pool propio, el binario bajó de ~40 s a ~10 s.
+- Regla: un test que no usa la base es `#[tokio::test]`. Un binario con muchos `#[sqlx::test]` lentos (procesos, servidores) usa el dueño en un pool propio (`own_pool` en `crates/cli/tests/akctl.rs`: cerrar el de sqlx y abrir uno con `connect_with`). Para diagnosticar, contar las conexiones del dueño en `pg_stat_activity` durante la corrida.
+- Trigger: `failed to connect test pool: PoolTimedOut` con el Postgres sano (L-312 descartado).
+- Aplicaciones: 1 (deuda-1020)
+
+### L-722 · Un solo cliente con timeout corto para varios casos hostiles: el caso grande vence por tiempo · 2026-10-20 · estado: ACTIVA
+- Síntoma: `hostile_prometheus_answers_are_bounded` fallaba bajo carga: el cuerpo de 2 MiB devolvía "timeout" en vez de "tope de 1048576 bytes".
+- Causa raíz: el mismo cliente de 500 ms servía para el caso lento y para el grande; armar y leer 2 MiB en debug con el host cargado tardaba más que eso.
+- Regla: cada caso hostil con el cliente que aísla lo que prueba: el timeout corto solo para el caso lento (y el servidor falso duerme mucho más que el timeout), un timeout amplio para el tope de cuerpo y las redirecciones.
+- Trigger: un test que prueba varios topes (tamaño, tiempo, redirección) con un mismo cliente.
+- Aplicaciones: 1 (deuda-1020)
+
+### L-723 · Un test de exclusión del checkout con la guarda de presupuesto real compite con el corte en vivo · 2026-10-20 · estado: ACTIVA
+- Síntoma: `exhausted_budget_stops_the_worker_without_idle_wakes` a veces dejaba el issue que corrió en `paused` en vez de `done`.
+- Causa raíz: con tope 1, el único turno de la corrida ya lo cruza: `BudgetGuardDecorator` cancela al cerrar el turno y el corte compite con la salida del proceso. Cualquier tope que agote el presupuesto con una corrida reproduce la carrera.
+- Regla: un test de lo que decide el SQL (checkout, pausas) usa `Worker::set_budget_gate(Arc::new(Unlimited))`; el corte en vivo se prueba aparte (`decorators.rs`).
+- Trigger: un test del worker con `budgets::set` y un tope menor o igual a lo que gasta una corrida.
+- Aplicaciones: 1 (deuda-1020)
+
+### L-724 · Robar el lease a los 1500 ms del inicio del test: reincidencia de L-630 · 2026-10-20 · estado: ACTIVA
+- Síntoma: `lost_lease_aborts_the_run_without_closing_the_job` tardó 32 s y `lost_lease_revokes_credentials_before_the_run_ends` terminó en `timeout` con `lease_lost: false`.
+- Causa raíz: el `UPDATE jobs` corría a los 1500 ms del inicio; bajo carga el job todavía no existía y no robaba nada (0 filas), así que la corrida colgada esperaba su tope.
+- Regla: el robo espera un hito de la corrida (el `claude` falso deja `grandchild_pid`) y verifica que afectó una fila: `common::steal_lease_once_running`.
+- Trigger: `tokio::time::sleep` seguido de un `UPDATE` que simula otro actor en un test.
+- Aplicaciones: 1 (deuda-1020)
+
+### L-725 · Tras la salida de la CLI el driver esperaba el EOF de stdout sin tope · 2026-10-20 · estado: ACTIVA
+- Síntoma: `background_grandchild_with_inherited_stdout_does_not_hold_the_run` tardó 30 s (el timeout de la corrida) bajo carga.
+- Causa raíz: el loop mataba el grupo UNA vez al ver salir la CLI y después esperaba el EOF solo con el tope de la corrida. Un nieto que nacía (fork) cuando llegó el kill, o uno fuera del grupo (`setsid`), retenía el pipe hasta el timeout. Al escribir el test del caso `setsid`, el primer escenario salía antes del `setsid` del nieto y el kill lo alcanzaba: el test pasaba sin el arreglo.
+- Regla: tras la salida de la CLI el kill del grupo se repite (cada 250 ms) y la espera del pipe tiene tope (`DRAIN_GRACE`) contado como tiempo SIN avance del lector (líneas leídas o una línea en proceso), no desde la salida: una línea enorme que todavía se procesa no se corta; después la corrida cierra con lo leído. Un escenario del falso que deja algo fuera del grupo sale recién cuando ese algo confirmó el `setsid` (archivo marcador), y el test se corre sin el arreglo para ver que falla.
+- Trigger: cambios en el loop de espera de `claude_cli`, o un escenario del falso con procesos en segundo plano.
+- Aplicaciones: 1 (deuda-1020: escenario `escaped_background`)
+
+### L-726 · Agregué un test al final de `declared.rs` con `cat >>` · 2026-10-20 · estado: ACTIVA
+- Síntoma: reincidencia de L-643 (PROMOVIDA): sumé un test con un here-doc de shell.
+- Causa raíz: el mismo apuro: agregar al final de un archivo largo sin abrirlo con Edit.
+- Regla: la de L-643: Edit/Write o `python3 -` con reemplazos verificados, también para agregar al final.
+- Trigger: el impulso de usar `cat >>` sobre un archivo del worktree.
+- Aplicaciones: 1 (deuda-1020)
+
+### L-727 · Un `| head` sobre `cargo test` deja el binario de test corriendo y pisa la corrida siguiente · 2026-10-20 · estado: ACTIVA
+- Síntoma: una corrida de `akctl` dio 13 fallas con `database ... is being accessed by other users` (55006).
+- Causa raíz: una corrida anterior con `| head -40` cerró el pipe, cargo terminó y el binario de test siguió vivo con sus bases abiertas; la siguiente corrida del mismo binario quiso borrar y recrear las mismas bases (nombre por hash de la ruta del test, L-047, ahora dentro del mismo worktree).
+- Regla: no cortar la salida de `cargo test` con `head`; filtrar con `grep` sin cortar, o volcar a un archivo. Antes de repetir un binario, `pgrep -fl <worktree>/target` y matar lo propio que quedó.
+- Trigger: `cargo test ... | head` o fallas 55006 en el setup de `#[sqlx::test]`.
+- Aplicaciones: 1 (deuda-1020)
+
+### L-728 · Una clave de fatiga que se libera con el éxito no sirve para un aviso que acompaña al éxito · 2026-10-20 · estado: ACTIVA
+- Síntoma: al diseñar la fatiga de `run.concerns`, la regla de ADR-0034 §1 ("un `done` del rol libera todas sus claves") la habría borrado siempre: un reparo va seguido del `done` que lo aprueba, así que nunca habría repetición.
+- Causa raíz: la regla se pensó para fallas, que no coinciden con un `done`.
+- Regla: antes de reusar una clave de fatiga, revisar qué la libera y si el aviso nuevo coincide con eso. `done` libera `run_concerns` solo si vino sin reparos; un test e2e cubre dos reparos seguidos y el `done` limpio que los libera.
+- Trigger: un aviso nuevo que se suma a `notification_fatigue`.
+- Aplicaciones: 1 (deuda-1020, E7-S7)
+
+### L-729 · Comparar una hora de la base con `Utc::now()` del host en un test · 2026-10-20 · estado: ACTIVA
+- Síntoma: en la validación de deuda-1020, `broker::expiry_never_outlives_the_run` falló: `expires_at <= Utc::now() + 10 min` con `expires_at` = inicio (hora de la base) + 30 min exactos.
+- Causa raíz: el Postgres corre en la VM de Docker, cuyo reloj puede ir unos ms adelantado al del host; un tope exacto calculado con la hora de la base queda "después" del reloj del host.
+- Regla: un test compara horas de la base contra la hora de la base (`SELECT now()`, `started_at`), nunca contra el reloj del host.
+- Trigger: `chrono::Utc::now()` en un assert junto a columnas que fija la base.
+- Aplicaciones: 1 (deuda-1020)
 
 ### L-750 · Un helper de test compartido trae datos que el test nuevo no esperaba · 2026-10-20 · estado: ACTIVA
 - Síntoma (E10-S4): el test de `akctl cache` esperaba `not_measured` (sin asientos) y recibió un ratio de 0,90. El helper `leased_with_run` de `crates/cli/tests/akctl.rs` también asienta una entrada en el ledger.
@@ -1800,3 +1870,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: un control de "una vez" sobre un archivo lleva lock exclusivo entre la lectura y la escritura, o se declara como residual con el escenario de paralelo explícito.
 - Trigger: un hook o binario que se lanza por llamada y decide según lo que dejaron las llamadas anteriores.
 - Aplicaciones: 1 (QA H21)
+
+### L-820 · "Falla cerrado" con una lista de prohibidos no falla cerrado · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de deuda-1020, H21-D6): `ak-slack` y `ak-telegram` se negaban a arrancar si su key tenía `approve` (y `operate` en Telegram), pero aceptaban cualquier otro scope. Un scope que la API agregue mañana (`admin`, `objectives`) habría pasado sin que nadie tocara los adaptadores.
+- Causa raíz: se escribió la condición desde el riesgo conocido ("qué no puede tener") en vez de desde lo que el componente necesita ("qué puede tener").
+- Regla: una verificación de permisos al arrancar compara contra una lista de PERMITIDOS (`ALLOWED_SCOPES`); lo desconocido se rechaza. Probar con un scope inventado y con la API caída.
+- Trigger: un `FORBIDDEN_*`, `DENIED_*` o `deny_list` en un control que se describe como "falla cerrado".
+- Aplicaciones: 1 (QA deuda-1020)
