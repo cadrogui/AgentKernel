@@ -124,6 +124,7 @@ struct ContextTable {
     world: bool,
     #[serde(default)]
     incident: bool,
+    #[serde(default)]
     memory: bool,
 }
 

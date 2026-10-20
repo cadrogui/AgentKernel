@@ -2038,3 +2038,11 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: las marcas invisibles se deciden con `ak_domain::memory::is_invisible` (la usa la cerca de L2); una lista nueva de caracteres peligrosos la reutiliza o la amplía ahí, con un test por rango.
 - Trigger: un `matches!(c, '\u{200B}'..` o `is_bidi` nuevo fuera de `ak_domain`.
 - Aplicaciones: 1 (QA E10-S5)
+
+### L-912 · Resolver un conflicto "quedan los dos" concatenando perdió un atributo compartido · 2026-10-20 · estado: ACTIVA
+- Síntoma (merge de main en E12-S2): `ContextTable` quedó con `#[serde(default)] incident` y `memory` sin el atributo; todo rol con `[context]` sin `memory` dejó de cargar (`missing field memory`). Lo vio `just test`, no `cargo check`.
+- Causa raíz: git dejó fuera del conflicto la línea común `#[serde(default)]` que precedía al campo de cada rama; concatenar las dos mitades se la dio solo a la primera.
+- Regla: al resolver "quedan los dos" en campos de structs o listas, revisar las líneas inmediatamente antes del marcador `<<<<<<<` (atributos, comas, comentarios) y duplicarlas para la segunda mitad; correr los tests de la crate antes de commitear el merge.
+- Trigger: conflicto de dos campos nuevos al final de un struct con `#[serde(...)]` o de dos `impl` que comparten la cola.
+- Aplicaciones: 1 (E12-S2)
+
