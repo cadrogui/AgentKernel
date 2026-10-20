@@ -105,6 +105,24 @@ fingerprint = "github:pr:{subject.repo}#{subject.pr}"
 coalesce_key = "ci:suite:{payload.check_suite_id}"
 summary = ["payload.name", "payload.conclusion", "payload.output_title", "payload.html_url"]
 
+# GitLab (E12-S1, ADR-0071): un pipeline fallido es el `check_suite.completed` fallido de
+# GitHub (mismo kind, mismos campos) y sigue el mismo flujo, sobre la huella del MR. El webhook
+# del pipeline ya trae sus jobs fallidos (`failed_jobs`); los `check_run.completed` de GitLab no
+# traen el MR y caen en la exclusión de abajo.
+[[rule]]
+name = "gitlab-ci-failed-on-mr"
+kind = "check_suite.completed"
+source = "gitlab"
+when = { "payload.failed" = "true" }
+action = "update_issue"
+role = "dev"
+priority = 50
+risk = "R1"
+class = "ci"
+fingerprint = "gitlab:pr:{subject.repo}#{subject.pr}"
+coalesce_key = "ci:pipeline:{payload.check_suite_id}"
+summary = ["payload.conclusion", "payload.head_sha", "payload.head_branch", "payload.checks_url", "payload.failed_jobs"]
+
 [[rule]]
 name = "ci-not-failed"
 kind = "check_suite.*"
@@ -203,6 +221,30 @@ fingerprint = "github:pr:{subject.repo}#{subject.pr}"
 summary = ["payload.author", "payload.state", "payload.body", "payload.html_url"]
 
 [[rule]]
+name = "gitlab-mr-comment"
+kind = "pr_comment.created"
+source = "gitlab"
+action = "update_issue"
+role = "dev"
+priority = 40
+risk = "R1"
+class = "review"
+fingerprint = "gitlab:pr:{subject.repo}#{subject.pr}"
+summary = ["payload.author", "payload.body", "payload.html_url"]
+
+[[rule]]
+name = "gitlab-mr-approved"
+kind = "pr_review.submitted"
+source = "gitlab"
+when = { "payload.state" = "approved" }
+action = "annotate"
+role = "dev"
+priority = 40
+risk = "R1"
+class = "review"
+fingerprint = "gitlab:pr:{subject.repo}#{subject.pr}"
+
+[[rule]]
 name = "comments-other"
 kind = "issue_comment.*"
 action = "ignore"
@@ -226,6 +268,34 @@ kind = "issue.*"
 source = "github"
 action = "ignore"
 reason = "los issues de GitHub no son trabajo de la plataforma hasta E7 (canales)"
+
+[[rule]]
+name = "gitlab-issues"
+kind = "issue.*"
+source = "gitlab"
+action = "ignore"
+reason = "los issues de GitLab no son trabajo de la plataforma hasta E7 (canales)"
+
+[[rule]]
+name = "gitlab-other-notes"
+kind = "commit_comment.*"
+source = "gitlab"
+action = "ignore"
+reason = "un comentario sobre un commit no es trabajo de un issue"
+
+[[rule]]
+name = "gitlab-notes-other"
+kind = "note.*"
+source = "gitlab"
+action = "ignore"
+reason = "notas de snippets u otros objetos no son trabajo"
+
+[[rule]]
+name = "gitlab-wiki"
+kind = "wiki_page.*"
+source = "gitlab"
+action = "ignore"
+reason = "editar la wiki no es trabajo"
 
 [[rule]]
 name = "github-stars"
