@@ -18,6 +18,7 @@ pub mod credentials;
 pub mod events;
 pub mod failover;
 pub mod hooks;
+pub mod incidents;
 pub mod issue_events;
 pub mod issues;
 pub mod jobs;

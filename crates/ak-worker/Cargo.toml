@@ -29,6 +29,7 @@ ak-broker = { workspace = true }
 ak-context = { workspace = true }
 ak-domain = { workspace = true }
 ak-drivers = { workspace = true }
+ak-enricher = { workspace = true }
 ak-ledger = { workspace = true }
 ak-policy = { workspace = true }
 ak-rules = { workspace = true }

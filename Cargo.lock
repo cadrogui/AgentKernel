@@ -199,6 +199,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ak-enricher"
+version = "0.0.0"
+dependencies = [
+ "ak-context",
+ "ak-domain",
+ "ak-scheduler",
+ "ak-store",
+ "ak-worldmodel",
+ "axum",
+ "chrono",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "ak-evals"
 version = "0.0.0"
 dependencies = [
@@ -469,6 +489,7 @@ dependencies = [
  "ak-context",
  "ak-domain",
  "ak-drivers",
+ "ak-enricher",
  "ak-ledger",
  "ak-policy",
  "ak-rules",

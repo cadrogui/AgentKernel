@@ -77,6 +77,9 @@ pub struct RoleContext {
     /// regla de `AK-WORLD-ASSERT` (es del rol: L0 sigue idéntica para todos sus agentes). Apagado
     /// por defecto: cuesta tokens y se mide como experimento.
     pub world: bool,
+    /// `[context] incident` (E12-S2, ADR-0070): si el issue nació de una alerta, el wake lleva el
+    /// paquete de incidente en L2 (`dato:incidente`). No toca L0. Apagado por defecto.
+    pub incident: bool,
     /// `[context] memory` (E10-S5, ADR-0037 §5): instantánea de solo lectura en el sandbox,
     /// puntero en L2 y la regla del outbox en L0 (es del rol: L0 sigue idéntica para todos sus
     /// agentes). Apagada por defecto hasta medirla (E13-S2).
@@ -119,6 +122,8 @@ struct ContextTable {
     cache_hit_threshold_pct: Option<u8>,
     #[serde(default)]
     world: bool,
+    #[serde(default)]
+    incident: bool,
     #[serde(default)]
     memory: bool,
 }
@@ -210,6 +215,7 @@ impl RoleContext {
             max_tool_definition_tokens,
             cache_hit_threshold_pct: file.context.cache_hit_threshold_pct,
             world: file.context.world,
+            incident: file.context.incident,
             memory: file.context.memory,
         })
     }

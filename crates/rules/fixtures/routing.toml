@@ -332,9 +332,10 @@ risk = "R2"
 class = "urgent"
 severity = "critical"
 title = "Incidente crítico: {payload.alertname} en {subject.service}"
-body = "{payload.summary}"
+# Sin `body`: el resumen de Alertmanager va en `payload.annotations.summary` y puede faltar;
+# una plantilla con un campo ausente hace que la regla no aplique (E12-S2).
 fingerprint = "alert:{subject.fingerprint}"
-summary = ["payload.alertname", "payload.severity", "payload.summary"]
+summary = ["payload.alertname", "payload.severity", "payload.annotations.summary"]
 
 [[rule]]
 name = "incident"
@@ -346,9 +347,10 @@ risk = "R2"
 class = "incident"
 severity = "high"
 title = "Alerta {payload.alertname} en {subject.service}"
-body = "{payload.summary}"
+# Sin `body`: el resumen de Alertmanager va en `payload.annotations.summary` y puede faltar;
+# una plantilla con un campo ausente hace que la regla no aplique (E12-S2).
 fingerprint = "alert:{subject.fingerprint}"
-summary = ["payload.alertname", "payload.severity", "payload.summary"]
+summary = ["payload.alertname", "payload.severity", "payload.annotations.summary"]
 
 [[rule]]
 name = "incident-repeated"
@@ -369,7 +371,7 @@ priority = 60
 risk = "R2"
 class = "incident"
 fingerprint = "alert:{subject.fingerprint}"
-summary = ["payload.alertname", "payload.summary"]
+summary = ["payload.alertname", "payload.annotations.summary"]
 
 [[rule]]
 name = "hook-rejected"

@@ -37,7 +37,7 @@ E12-S1 pide paridad con GitHub sobre el mismo modelo canónico: cada webhook de 
 - Test de paridad (`crates/rules/tests/gitlab_parity.rs`): cada par GitLab/GitHub decide el mismo flujo en las dos tablas, y de punta a punta un pipeline fallido entra al issue del MR con clase `ci`, espera la misma ventana y sale en un job.
 
 ### 4. Modelo del mundo
-`push`, `pr.closed` (merged) y `deployment_status.*` se proyectan desde GitHub o GitLab (`forge_repo`). Un mismo nombre de repo en las dos forjas es el mismo nodo: los hechos afirmados (`built_from`) nombran el repo sin forja.
+`push`, `pr.closed` (merged) y `deployment_status.*` se proyectan desde GitHub o GitLab (`forge_repo`). Un mismo nombre de repo en las dos forjas es el mismo nodo: los hechos afirmados (`built_from`) nombran el repo sin forja. El paquete de incidente (E12-S2, ADR-0070) lee los commits desde el último deploy sano con `ak_store::incidents::pushes_for_repo`, que toma pushes de las dos forjas: el payload de GitLab tiene los mismos campos (`head_commit.id/message`, `commit_count`, `ref`) y `forced = null` se lee como `false`.
 
 ### 5. Verificadores de CI detrás del mismo puerto
 - `kind = "gitlab_checks"` (`repo` = `grupo/[subgrupos/]proyecto`, `required_jobs = ["test", ...]`). El verificador es el mismo de `github_checks` (`ForgeChecks`, con `forge`); cambia la fuente (`SuiteDeps::gitlab_checks`, `ak_verifiers::GitlabApi`, `AK_GITLAB_API_URL` por defecto `https://gitlab.com/api/v4`, `AK_GITLAB_TOKEN` opcional con `read_api`, header `PRIVATE-TOKEN` sensible). R2 exige `required_jobs` como `required_checks`.

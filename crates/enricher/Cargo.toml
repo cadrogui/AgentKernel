@@ -1,0 +1,29 @@
+[package]
+name = "ak-enricher"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+ak-context = { workspace = true }
+ak-domain = { workspace = true }
+ak-scheduler = { workspace = true }
+ak-store = { workspace = true }
+ak-worldmodel = { workspace = true }
+chrono = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["time", "macros"] }
+
+[dev-dependencies]
+# Prometheus y Loki falsos de los tests: servidores HTTP locales, nunca servicios reales.
+axum = { workspace = true }
+sqlx = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true, features = ["v4", "v7"] }

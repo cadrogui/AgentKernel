@@ -151,3 +151,53 @@ async fn real_check_runs_and_suite_coalesce_into_one_job(pool: PgPool) {
     let job = jobs::get(&mut conn, lease.job_id).await.unwrap().unwrap();
     assert_eq!(job.coalesce_key.as_deref(), Some("ci:suite:31000000001"));
 }
+
+/// E12-S2: una alerta tal como la deja el ingress de Alertmanager (sin `payload.summary`: el
+/// resumen va en `payload.annotations`) crea su issue con las dos tablas de ruteo, con o sin
+/// anotación `summary`. Antes la regla exigía `{payload.summary}` y no aplicaba nunca.
+#[test]
+fn real_alertmanager_alerts_create_issues() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for table in [
+        root.join("fixtures/routing.toml"),
+        root.join("../../policies/routing.toml"),
+    ] {
+        let router = ak_rules::Router::load(&table).unwrap();
+        for (severity, annotations) in [
+            ("critical", serde_json::json!({"summary": "5xx altos"})),
+            ("warning", serde_json::json!({})),
+        ] {
+            let body = serde_json::json!({
+                "version": "4", "status": "firing", "receiver": "ak", "groupKey": "g",
+                "alerts": [{
+                    "status": "firing",
+                    "labels": {"alertname": "HighErrorRate", "service": "api", "severity": severity},
+                    "annotations": annotations,
+                    "startsAt": "2026-10-20T10:00:00Z",
+                    "endsAt": "0001-01-01T00:00:00Z",
+                    "generatorURL": "http://prom/graph?g0.expr=up&g0.tab=1",
+                    "fingerprint": "abc",
+                }],
+            });
+            let alerts = ak_ingress::normalize_alerts(&serde_json::to_vec(&body).unwrap()).unwrap();
+            let ctx = EventContext {
+                id: EventId::from_uuid(Uuid::new_v4()),
+                tenant: TenantId::INTERNAL,
+                correlation_id: CorrelationId::from_uuid(Uuid::new_v4()),
+                received_at: DateTime::from_timestamp(1_791_460_800, 0).unwrap(),
+            };
+            let event = alerts[0].event(
+                ak_domain::EventSource::Alertmanager,
+                false,
+                &ak_ingress::raw_ref(b"x"),
+                &ctx,
+            );
+            let decision = router.route(&event, 1);
+            assert!(
+                matches!(decision, Decision::CreateIssue { .. }),
+                "{} {severity}: {decision:?}",
+                table.display()
+            );
+        }
+    }
+}
