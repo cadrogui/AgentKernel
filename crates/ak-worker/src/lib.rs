@@ -11,6 +11,7 @@ pub mod budget;
 mod canary;
 pub mod config;
 mod merge;
+pub mod skills;
 pub mod spool;
 pub mod tools;
 
@@ -470,6 +471,16 @@ impl Worker {
                 l0_tokens = pinned.layer.tokens,
                 "L0 del rol compilada"
             );
+            for skill in &context.skills {
+                tracing::info!(
+                    role = %role.name,
+                    skill = %skill.name,
+                    sha256 = %skill.sha256,
+                    preload = skill.preload,
+                    license = %skill.license,
+                    "skill del rol"
+                );
+            }
             // Plan de herramientas por perfil (E10-S3, ADR-0066): se valida al cargar el rol y
             // queda la diferencia de tokens contra cargarlas todas.
             for profile in &role.profiles {
@@ -1927,6 +1938,7 @@ impl Worker {
             }
             LedgerStatus::Pending { spooled } => (0, true, spooled),
         };
+        self.record_skill_loads(&lease, &paths).await;
         let mut report = RunReport {
             run_id: lease.run_id,
             issue_id: lease.issue_id,
@@ -2542,6 +2554,47 @@ impl Worker {
         Ok(cmd)
     }
 
+    /// Directorio de skills que ve el agente (E10-S2): `/ak/skills` en Docker; en el host, el
+    /// `input/skills` del spool propio de la corrida (también si reanuda: el spool es propio).
+    fn skills_dir(&self, run_id: RunId) -> String {
+        match &self.config.sandbox {
+            SandboxMode::Host => RunPaths::new(&self.config.workspaces_dir, run_id)
+                .input
+                .join(skills::INPUT_DIR)
+                .display()
+                .to_string(),
+            SandboxMode::Docker(_) => format!("{CONTAINER_INPUT}/{}", skills::INPUT_DIR),
+        }
+    }
+
+    /// Registra qué skills leyó la corrida (E10-S2), desde el stream del spool. Un fallo no
+    /// cambia el resultado: solo alimenta la regla de promoción.
+    async fn record_skill_loads(&self, lease: &Lease, paths: &RunPaths) {
+        let Some((context, _)) = self.contexts.get(&lease.role) else {
+            return;
+        };
+        if skills::on_demand(context).next().is_none() {
+            return;
+        }
+        let Some(stream) = spool::read_stream(paths) else {
+            return;
+        };
+        let loaded = skills::loads_from_stream(&stream, &self.skills_dir(lease.run_id), context);
+        if loaded.is_empty() {
+            return;
+        }
+        let saved = match self.pool.acquire().await {
+            Ok(mut conn) => ak_store::skills::record_loads(&mut conn, lease.run_id, &loaded).await,
+            Err(err) => Err(err.into()),
+        };
+        match saved {
+            Ok(()) => tracing::info!(run_id = %lease.run_id, skills = ?loaded, "skills leídas"),
+            Err(err) => {
+                tracing::warn!(run_id = %lease.run_id, error = %err, "no se pudieron registrar las skills leídas")
+            }
+        }
+    }
+
     /// Entorno en el host (agente en modo host y verificador): el `HOME` es el aislado de la
     /// corrida, nunca el del usuario (las credenciales llegan por `AK_AGENT_ENV`).
     fn host_env(&self, paths: &RunPaths) -> SandboxEnv {
@@ -2756,6 +2809,9 @@ impl Worker {
             world,
             tool_result,
             last_verdict,
+            skills_dir: skills::on_demand(role)
+                .next()
+                .map(|_| self.skills_dir(lease.run_id)),
             title: issue.title.clone(),
             body,
             attempts: u32::try_from(issue.attempts).unwrap_or(0),
@@ -3019,6 +3075,11 @@ impl Worker {
         };
         // `cwd` nuevo (falla si existe), `.home` y spool 0700 fuera del `cwd`.
         paths.create().map_err(|e| io(&paths.workdir, e))?;
+        // Cuerpos de las skills bajo demanda (E10-S2): en `input/`, nunca en el `cwd`.
+        if let Some((context, _)) = self.contexts.get(&lease.role) {
+            skills::write_bodies(context, &paths.input)
+                .map_err(|e| io(&paths.input.join(skills::INPUT_DIR), e))?;
+        }
         let rendered = prompt.render(&ProfileBreakpoints(
             first_profile(role).capabilities().cache_breakpoints(),
         ));

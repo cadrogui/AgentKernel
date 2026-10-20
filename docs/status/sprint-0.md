@@ -596,3 +596,7 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - E10-S5 memoria sin LLM (ADR-0068, L-870+, 2026102020xxxx, 5495).
 - **Mergeada E12-S5** (QA ok, 1023 tests, 2 fixes: cupo reservado para lo observado frente a lo afirmado, y caracteres invisibles en títulos y cercas de L2). Pendientes en H29. Uso: semana 17 %, sesión 11 %.
 - **Mergeada E12-S5** (`760bc84`; el merge quedó trabado por GPG hasta que el usuario lo desbloqueó). Pendientes en H29.
+- **Mergeada E10-S2** (QA ok, reintegrada con E12-S5; 1044 tests y 34 de sandbox). La adopción de la herramienta `Skill` de la CLI la decide el humano en la primera corrida real (ADR-0065 §8).
+- **Tanda 12:**
+  - E11-S1 loop propio (ADR-0069, L-900+, 2026102101xxxx, 5498; API de Anthropic siempre falsa en tests);
+  - E12-S2 enriquecimiento de incidentes (ADR-0070, L-910+, 2026102102xxxx, 5499).

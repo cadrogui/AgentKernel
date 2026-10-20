@@ -1,0 +1,14 @@
+# Rol FIXTURE de E10-S2 (ADR-0065): 8 skills con índice en L0 y cuerpo bajo demanda.
+name = "skilled"
+tools = ["Bash", "Read", "Edit", "Write", "Grep", "Glob"]
+
+[context]
+charter = "Hacés cambios chicos y verificables en el repositorio de la corrida."
+skills = ["cargo-tests", "clippy-fixes", "dependency-bumps", "git-commits", "http-handlers", "incident-triage", "release-notes", "sql-migrations"]
+
+[[profiles]]
+name = "skilled-subscription"
+harness = "claude_code_cli"
+provider = "subscription"
+model = "claude-sonnet-5-5"
+max_turns = 30

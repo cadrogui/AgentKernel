@@ -742,6 +742,84 @@ async fn cache_diagnoses_a_run_against_the_previous_of_its_role(test_pool: PgPoo
     env.api(Some(&read), &["cache"]).await.expect(EXIT_USAGE);
 }
 
+/// E10-S2 (ADR-0065): `akctl skills promote --dry-run` lista las skills leídas en más del 80%
+/// de las corridas medidas del rol; sin `--dry-run` no hace nada (la promoción es un PR).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn skills_promote_dry_run_lists_the_skills_over_the_threshold(pool: PgPool) {
+    let env = Env::new(&pool).await;
+    let mut runs = Vec::new();
+    for i in 0..10 {
+        runs.push(leased_with_run(&pool, env.tenant, &format!("r{i}")).await.1);
+    }
+    let mut conn = pool.acquire().await.unwrap();
+    for (i, run) in runs.iter().enumerate() {
+        let run = ak_domain::RunId::from_uuid(*run);
+        let mut loaded = Vec::new();
+        if i < 9 {
+            loaded.push("git-commits".to_owned());
+        }
+        if i < 8 {
+            loaded.push("cargo-tests".to_owned());
+        }
+        ak_store::skills::record_loads(&mut conn, run, &loaded)
+            .await
+            .unwrap();
+    }
+    let read = env.key("ana", &[Scope::Read]).await;
+
+    let out = env
+        .api(Some(&read), &["skills", "promote", "--dry-run", "--json"])
+        .await;
+    let report = out.expect(EXIT_OK).json();
+    assert_eq!(report["days"], 30);
+    let dev = &report["roles"][0];
+    assert_eq!(dev["role"], "dev");
+    assert_eq!(dev["measured_runs"], 10);
+    assert_eq!(dev["skills"][0]["skill"], "git-commits");
+    assert_eq!(dev["skills"][0]["pct"], 90);
+    assert_eq!(dev["skills"][0]["promote"], true);
+    assert_eq!(dev["skills"][1]["skill"], "cargo-tests");
+    assert_eq!(dev["skills"][1]["promote"], false);
+
+    let text = env
+        .api(
+            Some(&read),
+            &[
+                "skills",
+                "promote",
+                "--dry-run",
+                "--role",
+                "dev",
+                "--days",
+                "7",
+            ],
+        )
+        .await;
+    let text = &text.expect(EXIT_OK).stdout;
+    assert!(text.contains("dev  git-commits  9/10 (90%)"), "{text}");
+    assert!(!text.contains("cargo-tests"), "{text}");
+    let other = env
+        .api(
+            Some(&read),
+            &["skills", "promote", "--dry-run", "--role", "sre"],
+        )
+        .await;
+    assert!(other.expect(EXIT_OK).stdout.contains("(ninguna)"));
+
+    // Sin `--dry-run`, con días fuera de rango o sin key: error de uso.
+    let no_dry = env.api(Some(&read), &["skills", "promote"]).await;
+    assert!(no_dry.expect(EXIT_USAGE).stderr.contains("PR en roles/"));
+    env.api(
+        Some(&read),
+        &["skills", "promote", "--dry-run", "--days", "0"],
+    )
+    .await
+    .expect(EXIT_USAGE);
+    env.api(None, &["skills", "promote", "--dry-run"])
+        .await
+        .expect(EXIT_USAGE);
+}
+
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn events_replay_walks_the_log_in_order(test_pool: PgPool) {
     let pool = own_pool(test_pool).await;

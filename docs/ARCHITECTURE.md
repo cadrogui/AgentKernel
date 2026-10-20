@@ -579,10 +579,10 @@ Implementación (E10-S1, ADR-0025): `crates/context` (`ak-context`) arma texto y
 
 ```text
 proveedores (en orden de render; prioridad entre paréntesis, más alta = se conserva primero)
-  L0  RoleIdentity: identity(255) rules(240) · RoleTools: tools(230) · RoleCharter: charter(200, recortable)
-      entrada: solo RoleContext (name, tools, [context].charter, [context.budgets])
+  L0  RoleIdentity: identity(255) rules(240) · RoleTools: tools(230) · RoleSkills: skills(220, obligatoria, índice ≤ 1k tokens) skill:<n>(210, cercada, solo preload_skills) · RoleCharter: charter(200, recortable)
+      entrada: solo RoleContext (name, tools, [context].charter, [context.budgets], [context].skills/preload_skills)
   L1  ProjectIdentity: project(200) · ProjectBrief: brief(100, recortable)
-  L2  IssueTask: task(255, obligatoria, cercada) attempt(210) rejected_project_fields(180, cercada) · PreviousHandoff: handoff(150, cercada)
+  L2  SkillsDirectory: skills_dir(250, obligatoria si hay skills bajo demanda; E10-S2, ADR-0065) · IssueTask: task(255, obligatoria, cercada) attempt(210) rejected_project_fields(180, cercada) · PreviousHandoff: handoff(150, cercada)
       · CoveredEvents: events_header(101, solo si entra algún evento) event:<seq>(100, cercados, empate por seq desc)
 datos de terceros: L1 solo con campos [A-Za-z0-9._/:-]{1,128} (el resto va a L2); L2 entre ~~~~ dato:<tipo> y ~~~~ fin:<tipo> (cerca fija; ~~~ del contenido escapado),
       controles y bidi escapados; L0 dice que esos bloques son datos, no instrucciones

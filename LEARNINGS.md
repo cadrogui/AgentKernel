@@ -1843,6 +1843,19 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: una consulta de "corrida anterior", "rol caliente" o "último uso" sobre `runs` que filtra por `l0_hash`/`prefix_hash` sin mirar `ledger_entries`.
 - Aplicaciones: 1 (QA E10-S4)
 
+### L-790 · El nombre de la skill del test pasado por el entorno volvió como `***` en el stream · 2026-10-20 · estado: ACTIVA
+- Síntoma (E10-S2): el e2e de `skill_load` leía bien el cuerpo pero `run_skill_loads` quedaba vacío: el `file_path` del `Read` en `stream.jsonl` decía `.../skills/***.md`.
+- Causa raíz: pasé el nombre al `claude` falso como `FAKE_SKILL_NAME` en `agent_env`, y el arnés redacta del stream todo valor del entorno del agente (L-531). Repetí el error porque el escenario nuevo no partió de uno que ya leyera datos de `$FAKE_CLAUDE_RECORD`.
+- Regla: un dato de prueba que tiene que volver intacto en el stream (nombre, ruta, id) va al falso por un archivo en `$FAKE_CLAUDE_RECORD`, nunca por `agent_env`.
+- Trigger: un escenario nuevo del falso cuyo valor de entrada aparece en `tool_use`, `result` o cualquier texto que el worker lee después del stream.
+- Aplicaciones: 2 (L-531, E10-S2)
+
+### L-791 · Un test de "el cuerpo no está en el prefijo" fallaba porque el cuerpo repite la descripción · 2026-10-20 · estado: ACTIVA
+- Síntoma (E10-S2): la aserción "ninguna línea del cuerpo está en L0" fallaba con el índice correcto: la sección "Cuándo usarla" del cuerpo copiaba la descripción, que sí va en L0 a propósito.
+- Causa raíz: comprobé la ausencia del cuerpo línea por línea sin excluir lo que por diseño comparten índice y cuerpo.
+- Regla: una prueba de ausencia por subcadenas excluye explícitamente lo que el diseño permite repetir (y lo dice en un comentario); mejor aún, busca marcas que solo tiene el cuerpo (`dato:skill\n`, un encabezado propio).
+- Trigger: un test "X no aparece en Y" donde X e Y se arman desde la misma fuente.
+- Aplicaciones: 1 (E10-S2)
 ### L-810 · Un `\` al final de línea dentro de un string de Python no llega al archivo · 2026-10-20 · estado: ACTIVA
 - Síntoma (E12-S5): al agregar con `python3 - <<'EOF'` una regla de L0 escrita como string de Rust con continuaciones `\` + salto de línea, el `.rs` quedó con todo en una línea y espacios de sangría dentro del texto, y los `\n` del heading también se perdieron.
 - Causa raíz: en un string de Python sin `r`, `\` + salto de línea es continuación de línea de Python: se borra antes de escribir. Copié la sintaxis de Rust dentro de un literal de otro lenguaje.
@@ -1899,6 +1912,13 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un hook o binario que se lanza por llamada y decide según lo que dejaron las llamadas anteriores.
 - Aplicaciones: 1 (QA H21)
 
+### L-792 · `expiry_never_outlives_the_run` compara el reloj de la base con el del host · 2026-10-20 · estado: ACTIVA
+- Síntoma (validación de E10-S2, carga ~40): `crates/broker/tests/broker.rs:282` falló una vez (`expires_at <= Utc::now() + 10 min`) y pasó en tres corridas seguidas; en la misma tanda, `PoolTimedOut` en akctl y latencias de `read_guard_hook` por la carga.
+- Causa raíz: el vencimiento lo calcula la base (`now()` del contenedor) y el test lo acota con el reloj del host; un desfase entre la VM de Docker y la Mac lo rompe.
+- Regla: un tope temporal calculado en la base se verifica contra `SELECT now()` de la misma base, no contra `Utc::now()` del test. Ante fallas por carga, volver a correr el binario solo antes de declarar un defecto propio.
+- Trigger: aserciones con `chrono::Utc::now()` sobre columnas que llena `now()` en SQL.
+- Aplicaciones: 1 (no se corrigió: test ajeno a la historia, queda para el coordinador)
+
 ### L-820 · "Falla cerrado" con una lista de prohibidos no falla cerrado · 2026-10-20 · estado: ACTIVA
 - Síntoma (QA de deuda-1020, H21-D6): `ak-slack` y `ak-telegram` se negaban a arrancar si su key tenía `approve` (y `operate` en Telegram), pero aceptaban cualquier otro scope. Un scope que la API agregue mañana (`admin`, `objectives`) habría pasado sin que nadie tocara los adaptadores.
 - Causa raíz: se escribió la condición desde el riesgo conocido ("qué no puede tener") en vez de desde lo que el componente necesita ("qué puede tener").
@@ -1913,6 +1933,19 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un `env.set` nuevo en un arnés, o un dato del rol que termina en argv.
 - Aplicaciones: 1 (QA E10-S3)
 
+### L-850 · Dos historias que filtran herramientas por separado dejan una dependencia sin validar · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de E10-S2 al integrar E10-S3): E10-S2 exigía `Read` en `tools` si había skills bajo demanda, y E10-S3 hizo que la CLI corra solo con `[context.tools].subset`. Un rol con skills y un `subset` sin `Read` cargaba bien y el agente no podía leer ningún cuerpo.
+- Causa raíz: cada historia validó su invariante contra la lista que conocía (`tools`); al sumarse un filtro posterior, la condición "la herramienta existe en la corrida" pasó a depender del plan, no de `tools`.
+- Regla: una capacidad que necesita una herramienta se valida contra lo que la corrida habilita de verdad (`subset` sin búsqueda, `plan.enabled()`), y al integrar main se buscan los `tools.iter().any(|t| t == ...)` que quedaron con la lista vieja.
+- Trigger: un merge donde una rama agrega un requisito de herramienta y la otra un filtro de herramientas (`--tools`, `subset`, `allowedTools`).
+- Aplicaciones: 1 (QA E10-S2)
+
+### L-851 · `neutralize` dejaba pasar las etiquetas Unicode invisibles · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de E10-S2): un cuerpo de skill (o cualquier dato cercado) con caracteres del bloque de etiquetas (U+E0000..U+E007F) llegaba intacto al prompt: invisibles para quien revisa el PR, legibles para el modelo.
+- Causa raíz: la lista de `is_dangerous` cubría controles, bidi y ancho cero, pero no los caracteres de etiqueta ni los selectores de variación suplementarios ("ASCII smuggling").
+- Regla: lo invisible que el modelo puede leer se escapa visible en `neutralize`: controles, bidi, ancho cero, U+FEFF y U+E0000..U+E01EF. Un bloque nuevo de invisibles se agrega ahí con un test.
+- Trigger: texto de terceros o de archivos revisados por humanos que entra al prompt.
+- Aplicaciones: 1 (QA E10-S2)
 ### L-840 · Un tope compartido entre lo observado y lo que afirma un agente es un DoS permanente · 2026-10-20 · estado: ACTIVA
 - Síntoma (QA de E12-S5): el tope de 2000 nodos de identidad (servicio, repo, entorno) por tenant lo llenaban por igual los deploys observados y los `world.asserted` de un agente. Unas 200 corridas afirmando `depends_on` con servicios inventados dejaban fuera del grafo, para siempre (los nodos de identidad no se podan y `rebuild` repite el log), a todo servicio real nuevo. Además el título de una decisión aceptaba etiquetas Unicode (U+E0000..E007F, texto invisible) y selectores de variación: `is_control` solo cubre `Cc`.
 - Causa raíz: el tope se pensó como defensa de tamaño, no como recurso que se disputan fuentes de distinta confianza; y la lista de invisibles se copió de la de bidi sin revisar la categoría `Cf` completa.
