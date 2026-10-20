@@ -231,6 +231,9 @@ pub struct WakeContext {
     /// código de salida y el resumen que dejó RTK en el sandbox (≤ 50 líneas), nunca el log
     /// completo. Es salida de un comando del agente: va cercado como dato.
     pub tool_result: Option<String>,
+    /// Extracto del modelo del mundo del `subject` del issue (E12-S5, ADR-0067), solo si el rol
+    /// tiene `[context] world = true`. Ya acotado por quien lo arma; va cercado como dato.
+    pub world: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
