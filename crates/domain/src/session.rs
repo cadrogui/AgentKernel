@@ -20,6 +20,19 @@ pub enum WakeCause {
     Reopen,
 }
 
+impl WakeCause {
+    /// Si una sesión nueva recibe en L2 el handoff de la corrida anterior. Un reset humano del
+    /// breaker empieza de cero: el handoff es el de la corrida en bucle que lo disparó (H20).
+    /// Se decide por la causa, no por `SessionReason`: con la reanudación apagada el motivo es
+    /// `disabled` aunque el wake sea un reset.
+    pub const fn carries_handoff(self) -> bool {
+        match self {
+            Self::Reset => false,
+            Self::Event | Self::ApprovalGranted | Self::RecoverableFailure | Self::Reopen => true,
+        }
+    }
+}
+
 /// Cómo terminó la corrida anterior (`runs.driver_outcome`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviousOutcome {

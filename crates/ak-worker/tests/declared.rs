@@ -361,3 +361,50 @@ async fn needs_context_follows_allow_needs_human(pool: PgPool) {
         Some("¿qué región uso?")
     );
 }
+
+/// H20: tras un reset humano del breaker, el wake empieza de cero: el handoff de la corrida en
+/// bucle no entra en L2. Con la reanudación apagada (el motivo de la sesión es `disabled`, no
+/// `reset`), para probar que la decisión sale de la causa del wake.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_breaker_reset_starts_without_the_previous_handoff(pool: PgPool) {
+    let mut s = declared(
+        "",
+        "No puedo seguir.\\nAK-STATUS: blocked — falta el token de deploy",
+    );
+    s.config.resume_max_context_tokens = 0;
+    let id = new_issue(&pool, "Deploy en bucle", None, 10).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+
+    let reports = w.run_until_idle().await.unwrap();
+    assert_eq!(reports.len(), 3, "el breaker corta en la tercera");
+    assert_eq!(issue(&pool, id).await.state, IssueState::Paused);
+    let l2 = |run: ak_domain::RunId| {
+        std::fs::read_to_string(
+            ak_worker::RunPaths::new(s.workspaces.path(), run)
+                .spool
+                .join("l2.txt"),
+        )
+        .unwrap()
+    };
+    assert!(
+        l2(reports[1].run_id).contains("~~~~ dato:handoff"),
+        "sin reset, el wake siguiente lleva el handoff"
+    );
+
+    let mut owner = pool.acquire().await.unwrap();
+    ak_store::issues::reset_breaker(&mut owner, id, &ak_domain::HumanId::new("ana"))
+        .await
+        .unwrap();
+    drop(owner);
+    let after = w.tick().await.unwrap();
+    assert_eq!(after.runs.len(), 1, "{after:?}");
+    let run = after.runs[0].run_id;
+    let reason: Option<String> = sqlx::query_scalar("SELECT wake_reason FROM runs WHERE id = $1")
+        .bind(run.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(reason.as_deref(), Some("disabled"));
+    let text = l2(run);
+    assert!(!text.contains("~~~~ dato:handoff"), "{text}");
+}

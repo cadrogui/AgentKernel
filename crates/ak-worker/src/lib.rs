@@ -2404,6 +2404,7 @@ impl Worker {
         );
         let previous_handoff = match &plan.decision {
             SessionDecision::Resume { .. } => None,
+            SessionDecision::Fresh if !cause.carries_handoff() => None,
             SessionDecision::Fresh => previous.and_then(|p| p.handoff).map(handoff_for_l2),
         };
         Ok(SessionSetup {
