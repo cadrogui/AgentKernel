@@ -151,6 +151,7 @@ fn title(event: &Event) -> (Tone, &'static str) {
         "role.paused" => (Tone::Role, "Rol en pausa"),
         "role.resumed" => (Tone::Role, "Rol reanudado"),
         "issue.blocked" => (Tone::Blocked, "Issue bloqueado"),
+        "cache.degraded" => (Tone::Alarm, "Cache del rol degradado"),
         _ if kind.starts_with("breaker.") => (Tone::Breaker, "Breaker"),
         _ if kind.starts_with("incident.") => (Tone::Incident, "Incidente"),
         _ if kind.starts_with("approval.") => (Tone::Approval, "Aprobación"),

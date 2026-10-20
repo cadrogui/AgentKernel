@@ -1723,6 +1723,20 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: `just test` termina con `exit 101` y el conteo de tests es mucho menor que el habitual.
 - Aplicaciones: 1 (QA E3-S4)
 
+### L-750 · Un helper de test compartido trae datos que el test nuevo no esperaba · 2026-10-20 · estado: ACTIVA
+- Síntoma (E10-S4): el test de `akctl cache` esperaba `not_measured` (sin asientos) y recibió un ratio de 0,90. El helper `leased_with_run` de `crates/cli/tests/akctl.rs` también asienta una entrada en el ledger.
+- Causa raíz: tomé el helper por su nombre ("arrendado con corrida") sin leer qué más inserta.
+- Regla: antes de afirmar en un test un dato derivado (ratio, conteos, estado) sobre filas de un helper compartido, leer el cuerpo del helper o afirmar solo lo que el test mismo escribió.
+- Trigger: un test nuevo que reusa `leased_with_run`, `delivered_issue` o parecidos y afirma sobre el ledger, eventos o contadores.
+- Aplicaciones: 1 (E10-S4)
+
+### L-751 · `pub mod cache;` chocó con un `use ak_store::cache` del mismo archivo · 2026-10-20 · estado: ACTIVA
+- Síntoma (E10-S4): al agregar `pub mod cache;` a `crates/scheduler/src/lib.rs`, la compilación falló con `E0255` y errores de funciones inexistentes en `cache`: el `lib.rs` ya importaba `ak_store::cache` con ese nombre.
+- Causa raíz: elegí el nombre del módulo sin buscar si el nombre ya estaba en uso en el archivo.
+- Regla: antes de declarar un módulo nuevo en un `lib.rs` grande, `grep -n "\b<nombre>\b"` en ese archivo; si el nombre ya es un import, usar otro (aquí `cache_health`).
+- Trigger: agregar `mod <x>;` a `crates/scheduler/src/lib.rs`, `crates/ak-worker/src/lib.rs` u otro archivo de más de 1000 líneas.
+- Aplicaciones: 1 (E10-S4)
+
 ### L-740 · Un `sed` con un patrón genérico cambió también otras recetas del justfile · 2026-10-20 · estado: ACTIVA
 - Síntoma (E13-S1): para bajar el nivel de log de `just evals` usé `sed -i 's/RUST_LOG="${RUST_LOG:-warn}" \\$/.../'` y cambió también la línea del server y del worker de `_demo`. Se vio en el `git diff` y se revirtió por número de línea.
 - Causa raíz: el patrón describía una forma de línea que el justfile repite en varias recetas, no la línea que quería cambiar.
@@ -1751,6 +1765,13 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: al filtrar variables que llegan a un componente, partir del inventario completo de lo que lee (grep) y clasificar cada una; prohibir por patrón `_URL`, `TOKEN`, `SECRET`, `PASSWORD`; un identificador SQL armado con datos de entrada lleva tope de longitud; una comparación sin huella declarada es una advertencia, no un silencio.
 - Trigger: una constante `RESERVED_*`/denylist de variables de entorno, o un `format!("CREATE DATABASE {..}")`.
 - Aplicaciones: 1 (QA E13-S1)
+
+### L-770 · Una corrida que registró el prefijo y no llegó al modelo contaba como cache caliente · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de E10-S4): `run_facts` tomaba como "anterior" la última corrida del rol con `prefix_hash`, aunque hubiera fallado antes del modelo (sandbox, presupuesto) y no tuviera asientos. La siguiente salía sin motivos ("debería haber pegado") con el cache frío.
+- Causa raíz: `prefix_hash` se fija al compilar, antes de mandar nada; "compiló el prefijo" no es "escribió el cache".
+- Regla: un hecho que dice "el cache quedó escrito" se prueba con el ledger (asiento con prompt > 0), no con una marca que se pone antes de la llamada al modelo.
+- Trigger: una consulta de "corrida anterior", "rol caliente" o "último uso" sobre `runs` que filtra por `l0_hash`/`prefix_hash` sin mirar `ledger_entries`.
+- Aplicaciones: 1 (QA E10-S4)
 
 ### L-730 · Una credencial "habilitada en la base" puede ser inusable por el flujo del worker · 2026-10-20 · estado: ACTIVA
 - Síntoma (H21): E6-S3 hizo válida en la base una credencial R3 aprobada, pero el worker pedía todas las credenciales del rol al empezar el wake con `approval_id: None`. Un rol con una credencial R3 quedaba `blocked` con `credential_denied` en su primer wake, antes de que el agente pudiera llegar a pedir la aprobación. Ningún test lo veía porque ningún rol de prueba declaraba una R3.

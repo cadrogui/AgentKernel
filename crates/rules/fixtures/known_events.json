@@ -54,6 +54,7 @@
   {"source": "internal", "kind": "approval.decision_denied", "payload": {"approval_id": "00000000-0000-0000-0000-0000000000a1", "issue_id": "00000000-0000-0000-0000-000000000001", "reason": "missing_scope"}},
   {"source": "internal", "kind": "model.retirement_scheduled", "payload": {"model": "claude-haiku-4-5", "retires_on": "2026-10-15", "notify": "realtime", "roles": ["dev"]}},
   {"source": "internal", "kind": "model.retirement_check_failed", "payload": {"reason": "source_unavailable", "notify": "realtime"}},
+  {"source": "internal", "kind": "cache.degraded", "payload": {"role": "dev", "threshold_pct": 50, "streak": 3, "runs": [], "reasons": [{"reason": "role_cold"}]}},
   {"source": "internal", "kind": "efficiency.daily", "payload": {"day": "2026-10-17", "total": {"weighted_tokens": 4000000, "delivered_issues": 10, "wakes_idle": 0}, "roles": [], "other_roles": 0}},
   {"source": "internal", "kind": "model.retirement_checked", "payload": {"models_checked": 5, "findings": 0}},
   {"source": "github", "kind": "push", "subject": {"repo": "acme/api"}, "payload": {"ref": "refs/heads/main"}},

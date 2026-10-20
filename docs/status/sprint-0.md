@@ -582,3 +582,4 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - E10-S2 skills progresivas (ADR-0065, L-790+, 5487);
   - E10-S3 tools diferidas (ADR-0066, L-800+, 5488);
   - E12-S5 modelo del mundo v1 (ADR-0067, L-810+, 5489).
+- **Mergeada E10-S4** (QA ok y un fix: la corrida anterior tiene que haber llegado al modelo). Pendientes en H26: retención de `context_prefixes` y `role_cache_warm`. Uso: semana 9 %, sesión 53 %.
