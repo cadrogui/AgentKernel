@@ -2747,10 +2747,11 @@ impl Worker {
         let pep = matches!(self.config.sandbox, SandboxMode::Docker(_));
         for name in role.credentials.iter().chain(api_key) {
             let is_api_key = api_key == Some(name);
-            // R3 (ADR-0062): solo en el wake que reclamó una aprobación, y con la aprobación y
-            // el hash que van en `pep.json`. Sin eso no se pide: la corrida sigue sin ella y, si
+            // R3 (ADR-0062): solo en el wake que reclamó una aprobación del mismo motivo R3, y
+            // con la aprobación y el hash que van en `pep.json`. Sin eso no se pide (la base la
+            // negaría y la corrida aprobada quedaría `blocked`): la corrida sigue sin ella y, si
             // el agente intenta la acción, el PEP pide la aprobación.
-            let r3 = match broker.requires_approval(name).await {
+            let r3 = match broker.r3_reason(name).await {
                 Ok(r3) => r3,
                 Err(ak_broker::BrokerError::Store(err)) => {
                     self.revoke_credentials(lease.run_id).await;
@@ -2759,12 +2760,14 @@ impl Worker {
                 Err(err) => return Ok(Err(format!("credencial {name}: {err}"))),
             };
             let approval = match (r3, claimed) {
-                (false, _) => None,
-                (true, Some(a)) if pep => Some(ak_broker::ApprovalRef {
-                    id: a.id.as_uuid(),
-                    artifact_hash: &a.artifact_hash,
-                }),
-                (true, _) => {
+                (None, _) => None,
+                (Some(reason), Some(a)) if pep && a.risk_reason == reason => {
+                    Some(ak_broker::ApprovalRef {
+                        id: a.id.as_uuid(),
+                        artifact_hash: &a.artifact_hash,
+                    })
+                }
+                (Some(_), _) => {
                     tracing::info!(run_id = %lease.run_id, credential = %name, pep, "credencial R3 sin aprobación entregada a esta corrida: no se pide");
                     continue;
                 }

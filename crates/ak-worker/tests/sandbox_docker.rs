@@ -1066,9 +1066,33 @@ async fn an_r3_credential_reaches_only_the_approved_wake(pool: PgPool) {
     let (s, mut config) = pep_config("dev", "Bash", &input, true);
     let policies = policies_with_r3_credential_for_dev();
     config.policies_dir = policies.path().to_path_buf();
-    common::write_role_with_credentials(&s.roles, &["vault-admin"]);
+    // Una segunda R3 del rol, de otro motivo (IAM): el wake aprobado por `secrets` no la pide
+    // (la base la negaría y la corrida aprobada quedaría `blocked`, QA de H21).
+    common::write_role_with_credentials(&s.roles, &["vault-admin", "iam-admin-qa"]);
     config.static_credentials.set("AK_CRED_VAULT_ADMIN", SECRET);
     common::load_credential_catalog(&pool).await;
+    {
+        let admin = ak_store::connect_with(
+            ak_store::admin_options_for(&pool.connect_options()).unwrap(),
+            1,
+        )
+        .await
+        .unwrap();
+        let mut conn = admin.acquire().await.unwrap();
+        let entry = ak_store::credentials::CatalogEntry {
+            name: "iam-admin-qa".into(),
+            kind: "aws_sts".into(),
+            provider: "static".into(),
+            risk: 3,
+            reason: "iam".into(),
+            ttl_secs: 900,
+            env_var: "AK_QA_IAM_TOKEN".into(),
+            scope: serde_json::json!({}),
+        };
+        ak_store::credentials::catalog_set(&mut conn, &entry, "test")
+            .await
+            .unwrap();
+    }
     new_issue(&pool, "PEP credencial R3", None, 3).await;
     let mut w = worker(&pool, config.clone()).await;
 

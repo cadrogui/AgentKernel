@@ -1736,3 +1736,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: un recurso de un solo uso (aprobación, token, cupo) se gasta del lado de la plataforma en el momento de entregarlo, en la base y antes de lanzar (`claim_approval_for_run`). Lo que escribe el agente sirve como segunda capa o como auditoría, nunca como control.
 - Trigger: un "uso único", un contador o un cupo cuyo descuento depende del log del PEP, del workspace o de cualquier archivo que el agente puede tocar.
 - Aplicaciones: 1 (H21)
+
+### L-780 · Una guarda más estricta en la base exige que el que llama filtre igual, o el camino feliz se bloquea · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de H21): la guarda de `credentials_issued` pasó a exigir que el motivo R3 de la credencial sea el aprobado, pero el worker seguía pidiendo con la aprobación todas las R3 del rol. Un rol con una R3 de `secrets` y otra de `iam` habría dejado `blocked` (`credential_denied`) cada wake aprobado, con la aprobación ya consumida: aprobar no servía nunca. Nadie lo vio porque el catálogo real tiene una sola R3.
+- Causa raíz: la regla nueva se escribió en la base y se probó en la base; el que llama solo se adaptó a la firma, no a la condición.
+- Regla: cuando una guarda o función gana una condición que puede negar, revisar cada llamador y hacer que filtre con la misma condición antes de pedir (aquí `Broker::r3_reason` + comparar con `risk_reason`), y probar el camino por el worker con un caso que la viole (rol con dos R3 de motivos distintos).
+- Trigger: una condición nueva en una guarda SQL (`IF NOT EXISTS ... RAISE`) sobre algo que el worker pide en lote por cada elemento del rol.
+- Aplicaciones: 1 (QA H21)
+
+### L-781 · "Uso único" leído de un archivo sin lock se rompe con llamadas en paralelo · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de H21): el PEP relee su log para no aceptar dos veces la misma aprobación, pero cada `PreToolUse` es un proceso propio: dos llamadas idénticas en el mismo mensaje leen el log antes de que el otro escriba y las dos pasan.
+- Causa raíz: leer-decidir-escribir sobre un archivo compartido sin exclusión mutua (TOCTOU).
+- Regla: un control de "una vez" sobre un archivo lleva lock exclusivo entre la lectura y la escritura, o se declara como residual con el escenario de paralelo explícito.
+- Trigger: un hook o binario que se lanza por llamada y decide según lo que dejaron las llamadas anteriores.
+- Aplicaciones: 1 (QA H21)

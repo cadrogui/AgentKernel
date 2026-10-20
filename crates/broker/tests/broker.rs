@@ -925,8 +925,12 @@ async fn r3_credential_is_bound_to_the_consumed_approval(pool: PgPool) {
         denied(broker.issue(&r3_request(woke, approval, H21_HASH)).await),
         "approval_invalid"
     );
-    assert!(broker.requires_approval("vault-admin").await.unwrap());
-    assert!(!broker.requires_approval("github-dev").await.unwrap());
+    assert_eq!(
+        broker.r3_reason("vault-admin").await.unwrap(),
+        Some("secrets")
+    );
+    assert_eq!(broker.r3_reason("github-dev").await.unwrap(), None);
+    assert_eq!(broker.r3_reason("no-existe").await.unwrap(), None);
 
     // La corrida que pidió no la puede reclamar (arrancó antes de la decisión).
     assert!(env.claim(asked).await.is_empty());
@@ -1066,4 +1070,104 @@ async fn approval_consumption_is_guarded_even_for_the_owner(pool: PgPool) {
         .unwrap_err();
         assert_eq!(sqlstate(&err).as_deref(), Some("23514"), "{to}: {err}");
     }
+}
+
+/// QA de H21: dos corridas vivas del mismo issue reclaman a la vez. La segunda espera el lock
+/// de la primera y, al reevaluar, ya no encuentra la aprobación `approved`: un solo uso
+/// también bajo concurrencia. Ni una corrida de otro issue, ni una aprobación sin decidir o
+/// rechazada, se pueden reclamar; una corrida terminada no recibe la credencial.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn concurrent_claims_and_dead_approvals_never_reuse(pool: PgPool) {
+    let env = setup(pool).await;
+    let broker = env.broker("prod", Arc::new(Fake::default()));
+    let app = ak_store::connect_with(
+        ak_store::app_options_for(&env.owner.connect_options()).unwrap(),
+        3,
+    )
+    .await
+    .unwrap();
+    let asked = env.run("security", 60).await;
+    let approval = env.approval(asked, "secrets", 600).await;
+    let a = env.next_run(asked).await;
+    let b = env.next_run(asked).await;
+    let other_issue = env.run("security", 0).await;
+    assert!(env.claim(other_issue).await.is_empty());
+
+    let mut first = app.begin().await.unwrap();
+    let claimed_a: Vec<Uuid> = sqlx::query_scalar("SELECT claim_approval_for_run($1)")
+        .bind(a.as_uuid())
+        .fetch_all(&mut *first)
+        .await
+        .unwrap();
+    assert_eq!(claimed_a, vec![approval]);
+    let app2 = app.clone();
+    let second = tokio::spawn(async move {
+        let mut tx = app2.begin().await.unwrap();
+        let ids: Vec<Uuid> = sqlx::query_scalar("SELECT claim_approval_for_run($1)")
+            .bind(b.as_uuid())
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        ids
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !second.is_finished(),
+        "la segunda corrida debía esperar el lock"
+    );
+    first.commit().await.unwrap();
+    assert!(second.await.unwrap().is_empty());
+    let (state, run): (String, Option<Uuid>) =
+        sqlx::query_as("SELECT state::text, consumed_run_id FROM approvals WHERE id = $1")
+            .bind(approval)
+            .fetch_one(&env.owner)
+            .await
+            .unwrap();
+    assert_eq!((state.as_str(), run), ("consumed", Some(a.as_uuid())));
+    assert_eq!(env.events("approval.consumed").await.len(), 1);
+    assert_eq!(
+        denied(broker.issue(&r3_request(b, approval, H21_HASH)).await),
+        "approval_invalid"
+    );
+    // La corrida que la consumió, ya terminada, tampoco.
+    env.end_run(a).await;
+    assert!(
+        broker
+            .issue(&r3_request(a, approval, H21_HASH))
+            .await
+            .is_err()
+    );
+
+    // Sin decidir y rechazada: nada que reclamar.
+    let asked = env.run("security", 60).await;
+    let pending = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO approvals (id, tenant_id, issue_id, run_id, role, env, tool, input,
+            subject, risk_reason, artifact_hash, expires_at)
+         SELECT $1, tenant_id, issue_id, id, role, 'prod', 'Bash', '{\"command\": \"x\"}',
+            'x', 'secrets', $2, now() + interval '1 hour' FROM runs WHERE id = $3",
+    )
+    .bind(pending)
+    .bind(H21_HASH)
+    .bind(asked.as_uuid())
+    .execute(&env.owner)
+    .await
+    .unwrap();
+    let woke = env.next_run(asked).await;
+    assert!(env.claim(woke).await.is_empty());
+    sqlx::query(
+        "UPDATE approvals SET state = 'rejected', decided_at = now(), decided_by = 'ana',
+            decided_key_id = gen_random_uuid(), decision = 'reject' WHERE id = $1",
+    )
+    .bind(pending)
+    .execute(&env.owner)
+    .await
+    .unwrap();
+    let woke = env.next_run(asked).await;
+    assert!(env.claim(woke).await.is_empty());
+    assert_eq!(
+        denied(broker.issue(&r3_request(woke, pending, H21_HASH)).await),
+        "approval_invalid"
+    );
 }

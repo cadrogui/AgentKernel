@@ -206,15 +206,16 @@ impl Broker {
         }
     }
 
-    /// Si la credencial es R3 en el catálogo: entonces exige una aprobación reclamada por la
-    /// corrida (ADR-0062). Un nombre desconocido o inválido da `false`: [`Broker::issue`] lo
-    /// niega y lo audita.
-    pub async fn requires_approval(&self, name: &str) -> Result<bool, BrokerError> {
+    /// El motivo R3 de la credencial en el catálogo (`None` si no es R3): una R3 exige una
+    /// aprobación reclamada por la corrida con ese mismo motivo (ADR-0062). Un nombre
+    /// desconocido o inválido da `None`: [`Broker::issue`] lo niega y lo audita.
+    pub async fn r3_reason(&self, name: &str) -> Result<Option<&'static str>, BrokerError> {
         let mut conn = self.pool.acquire().await.map_err(StoreError::from)?;
         let entry = credentials::catalog_get(&mut conn, name).await?;
         Ok(entry
             .and_then(|e| CredentialSpec::validate(e).ok())
-            .is_some_and(|spec| spec.risk == RiskClass::R3))
+            .filter(|spec| spec.risk == RiskClass::R3)
+            .map(|spec| spec.reason.as_str()))
     }
 
     pub async fn issue(&self, req: &IssueRequest<'_>) -> Result<IssuedCredential, BrokerError> {
