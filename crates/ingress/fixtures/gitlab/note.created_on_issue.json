@@ -1,0 +1,73 @@
+{
+  "object_kind": "note",
+  "event_type": "note",
+  "user": {
+    "id": 11,
+    "name": "Mikel",
+    "username": "mcarozzi",
+    "avatar_url": "https://gitlab.example.com/uploads/-/system/user/avatar/11/a.png",
+    "email": "[REDACTED]"
+  },
+  "project_id": 15,
+  "project": {
+    "id": 15,
+    "name": "api",
+    "description": "API de pagos",
+    "web_url": "https://gitlab.example.com/acme/api",
+    "avatar_url": null,
+    "git_ssh_url": "git@gitlab.example.com:acme/api.git",
+    "git_http_url": "https://gitlab.example.com/acme/api.git",
+    "namespace": "acme",
+    "visibility_level": 0,
+    "path_with_namespace": "acme/api",
+    "default_branch": "main",
+    "ci_config_path": null,
+    "homepage": "https://gitlab.example.com/acme/api",
+    "url": "git@gitlab.example.com:acme/api.git",
+    "ssh_url": "git@gitlab.example.com:acme/api.git",
+    "http_url": "https://gitlab.example.com/acme/api.git"
+  },
+  "repository": {
+    "name": "api",
+    "url": "git@gitlab.example.com:acme/api.git",
+    "description": "API de pagos",
+    "homepage": "https://gitlab.example.com/acme/api",
+    "git_http_url": "https://gitlab.example.com/acme/api.git",
+    "git_ssh_url": "git@gitlab.example.com:acme/api.git",
+    "visibility_level": 0
+  },
+  "object_attributes": {
+    "attachment": null,
+    "author_id": 11,
+    "change_position": null,
+    "commit_id": null,
+    "created_at": "2026-10-06 13:50:00 UTC",
+    "discussion_id": "6a9c1750b37d513a43987b574953fceb50b03ce7",
+    "id": 1244,
+    "line_code": null,
+    "note": "Pasa también en staging.",
+    "noteable_id": 9900042,
+    "noteable_type": "Issue",
+    "original_position": null,
+    "position": null,
+    "project_id": 15,
+    "resolved_at": null,
+    "resolved_by_id": null,
+    "resolved_by_push": null,
+    "st_diff": null,
+    "system": false,
+    "type": null,
+    "updated_at": "2026-10-06 13:50:00 UTC",
+    "updated_by_id": null,
+    "description": "Pasa también en staging.",
+    "url": "https://gitlab.example.com/acme/api/-/merge_requests/42#note_1244",
+    "action": "create"
+  },
+  "issue": {
+    "id": 7700007,
+    "iid": 7,
+    "title": "Pagos con timeout",
+    "url": "https://gitlab.example.com/acme/api/-/issues/7",
+    "state": "opened"
+  }
+}

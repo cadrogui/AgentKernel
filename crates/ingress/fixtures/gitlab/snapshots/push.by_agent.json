@@ -1,0 +1,32 @@
+{
+  "correlation_id": "01920000-0000-7000-8000-000000000002",
+  "dedupe_key": "gitlab:delivery:push:uuid-push-by_agent",
+  "id": "01920000-0000-7000-8000-000000000001",
+  "kind": "push",
+  "occurred_at": "2026-10-06T13:44:00Z",
+  "payload": {
+    "after": "9c3f1a7e2b4d5c6e7f8091a2b3c4d5e6f7a8b9c0",
+    "before": "1111111111111111111111111111111111111111",
+    "commit_count": 2,
+    "compare": "https://gitlab.example.com/acme/api/-/compare/1111111111111111111111111111111111111111...9c3f1a7e2b4d5c6e7f8091a2b3c4d5e6f7a8b9c0",
+    "created": false,
+    "deleted": false,
+    "forced": null,
+    "head_commit": {
+      "id": "9c3f1a7e2b4d5c6e7f8091a2b3c4d5e6f7a8b9c0",
+      "message": "test: cubrir reintento agotado",
+      "url": "https://gitlab.example.com/acme/api/-/commit/9c3f1a7e2b4d5c6e7f8091a2b3c4d5e6f7a8b9c0"
+    },
+    "project_id": 15,
+    "pusher": "project_15_bot_8f3a",
+    "ref": "refs/heads/fix/payments-timeout",
+    "sender": "project_15_bot_8f3a"
+  },
+  "raw_ref": "sha256:3aeaec754bccc1b643ae65e13d113353a3af98d417076980effc8c65cc53222a",
+  "source": "gitlab",
+  "subject": {
+    "repo": "acme/api",
+    "self_actor": true
+  },
+  "tenant_id": "00000000-0000-0000-0000-000000000001"
+}

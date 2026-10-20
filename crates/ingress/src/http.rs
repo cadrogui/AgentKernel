@@ -28,11 +28,16 @@ use uuid::Uuid;
 use crate::alerts::{self, AlertSnapshot, AlertStatus};
 use crate::config::IngressConfig;
 use crate::hooks::{self, HookError};
-use crate::{EventContext, github, raw_ref, signature};
+use crate::{EventContext, github, gitlab, raw_ref, signature};
 
 const GITHUB_SIGNATURE: &str = "x-hub-signature-256";
 const GITHUB_EVENT: &str = "x-github-event";
 const GITHUB_DELIVERY: &str = "x-github-delivery";
+const GITLAB_TOKEN: &str = "x-gitlab-token";
+const GITLAB_EVENT: &str = "x-gitlab-event";
+const GITLAB_EVENT_UUID: &str = "x-gitlab-event-uuid";
+/// GitLab ≥ 17.4: constante entre reintentos de la misma entrega; se prefiere al UUID.
+const GITLAB_IDEMPOTENCY: &str = "idempotency-key";
 
 #[derive(Clone)]
 pub struct IngressState(Arc<Inner>);
@@ -53,11 +58,12 @@ impl IngressState {
     }
 }
 
-/// Rutas relativas (`/github`, `/generic/{source}`, `/alertmanager`, `/grafana`).
+/// Rutas relativas (`/github`, `/gitlab`, `/generic/{source}`, `/alertmanager`, `/grafana`).
 pub fn router(state: IngressState) -> Router {
     let limit = state.config().max_body_bytes;
     Router::new()
         .route("/github", post(github_hook))
+        .route("/gitlab", post(gitlab_hook))
         .route("/generic/{source}", post(generic_hook))
         .route("/alertmanager", post(alertmanager_hook))
         .route("/grafana", post(grafana_hook))
@@ -249,6 +255,63 @@ async fn github_inner(
     let Some(event) = event else {
         return Ok((StatusCode::OK, Json(json!({ "events": [] }))).into_response());
     };
+    let span = tracing::Span::current();
+    span.record("kind", event.kind.as_str());
+    span.record("dedupe_key", event.dedupe_key.as_str());
+    let recorded = append(state, &event).await?;
+    Ok(recorded_response(&[recorded]))
+}
+
+// --- GitLab ---------------------------------------------------------------------------
+
+async fn gitlab_hook(
+    State(state): State<IngressState>,
+    correlation: Option<Extension<CorrelationId>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (ctx, cid) = context(&state, correlation);
+    let span = ingress_span(&cid, "gitlab");
+    async move {
+        match gitlab_inner(&state, &ctx, &headers, &body).await {
+            Ok(response) => response,
+            Err(rejection) => rejection.into_response(),
+        }
+    }
+    .instrument(span)
+    .await
+}
+
+async fn gitlab_inner(
+    state: &IngressState,
+    ctx: &EventContext,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<Response, Rejection> {
+    let config = state
+        .config()
+        .gitlab
+        .as_ref()
+        .ok_or(Rejection::Unauthorized("GitLab sin token configurado"))?;
+    // Un solo header: con dos, `get` tomaría el primero y el otro quedaría sin ver.
+    let mut tokens = headers.get_all(GITLAB_TOKEN).iter();
+    let provided = match (tokens.next(), tokens.next()) {
+        (Some(value), None) => value
+            .to_str()
+            .map_err(|_| Rejection::Unauthorized("X-Gitlab-Token inválido"))?,
+        (None, _) => return Err(Rejection::Unauthorized("falta X-Gitlab-Token")),
+        (Some(_), Some(_)) => return Err(Rejection::Unauthorized("X-Gitlab-Token repetido")),
+    };
+    if !signature::token_matches(&config.token, provided) {
+        return Err(Rejection::Unauthorized("token inválido"));
+    }
+    let event_name = header(headers, GITLAB_EVENT)
+        .ok_or_else(|| Rejection::BadRequest("falta X-Gitlab-Event".into()))?;
+    let delivery = header(headers, GITLAB_IDEMPOTENCY)
+        .or_else(|| header(headers, GITLAB_EVENT_UUID))
+        .ok_or_else(|| Rejection::BadRequest("falta X-Gitlab-Event-UUID".into()))?;
+    let event = gitlab::normalize(event_name, delivery, body, &config.self_identity, ctx)
+        .map_err(|err| Rejection::BadRequest(err.to_string()))?;
     let span = tracing::Span::current();
     span.record("kind", event.kind.as_str());
     span.record("dedupe_key", event.dedupe_key.as_str());

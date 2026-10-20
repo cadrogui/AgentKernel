@@ -1,0 +1,46 @@
+{
+  "object_kind": "wiki_page",
+  "user": {
+    "id": 11,
+    "name": "Mikel",
+    "username": "mcarozzi",
+    "avatar_url": "https://gitlab.example.com/uploads/-/system/user/avatar/11/a.png",
+    "email": "[REDACTED]"
+  },
+  "project": {
+    "id": 15,
+    "name": "api",
+    "description": "API de pagos",
+    "web_url": "https://gitlab.example.com/acme/api",
+    "avatar_url": null,
+    "git_ssh_url": "git@gitlab.example.com:acme/api.git",
+    "git_http_url": "https://gitlab.example.com/acme/api.git",
+    "namespace": "acme",
+    "visibility_level": 0,
+    "path_with_namespace": "acme/api",
+    "default_branch": "main",
+    "ci_config_path": null,
+    "homepage": "https://gitlab.example.com/acme/api",
+    "url": "git@gitlab.example.com:acme/api.git",
+    "ssh_url": "git@gitlab.example.com:acme/api.git",
+    "http_url": "https://gitlab.example.com/acme/api.git"
+  },
+  "wiki": {
+    "web_url": "https://gitlab.example.com/acme/api/-/wikis/home",
+    "git_ssh_url": "git@gitlab.example.com:acme/api.wiki.git",
+    "git_http_url": "https://gitlab.example.com/acme/api.wiki.git",
+    "path_with_namespace": "acme/api.wiki",
+    "default_branch": "main"
+  },
+  "object_attributes": {
+    "title": "Runbook",
+    "content": "contenido largo",
+    "format": "markdown",
+    "message": "alta",
+    "slug": "runbook",
+    "url": "https://gitlab.example.com/acme/api/-/wikis/runbook",
+    "action": "create",
+    "diff_url": "https://gitlab.example.com/acme/api/-/wikis/runbook/diff?version_id=1",
+    "version_id": "1"
+  }
+}

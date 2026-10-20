@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 const GITHUB_SECRET: &str = "gh-webhook-secret";
+const GITLAB_TOKEN: &str = "gl-webhook-token";
 const HOOK_SECRET: &str = "deploy-bot-secret";
 const AM_TOKEN: &str = "am-token";
 const GRAFANA_TOKEN: &str = "grafana-token";
@@ -37,6 +38,8 @@ fn config(extra: &[(&str, &str)]) -> IngressConfig {
         ("AK_GITHUB_WEBHOOK_SECRET".into(), GITHUB_SECRET.into()),
         ("AK_GITHUB_SELF_LOGINS".into(), "agentkernel[bot]".into()),
         ("AK_GITHUB_SELF_APP_IDS".into(), "777777".into()),
+        ("AK_GITLAB_WEBHOOK_TOKEN".into(), GITLAB_TOKEN.into()),
+        ("AK_GITLAB_SELF_USER_IDS".into(), "4242".into()),
         ("AK_HOOK_SECRET_DEPLOY_BOT".into(), HOOK_SECRET.into()),
         ("AK_HOOK_SCHEMAS_DIR".into(), schemas.display().to_string()),
         ("AK_ALERTMANAGER_TOKEN".into(), AM_TOKEN.into()),
@@ -113,6 +116,17 @@ async fn count(pool: &PgPool) -> i64 {
         .fetch_one(pool)
         .await
         .unwrap()
+}
+
+fn gitlab(event: &str, uuid: &str, body: &[u8], token: Option<&str>) -> Request<Body> {
+    let mut request = Request::post("/hooks/gitlab")
+        .header("content-type", "application/json")
+        .header("x-gitlab-event", event)
+        .header("x-gitlab-event-uuid", uuid);
+    if let Some(token) = token {
+        request = request.header("x-gitlab-token", token);
+    }
+    request.body(Body::from(body.to_vec())).unwrap()
 }
 
 // --- GitHub ---------------------------------------------------------------------------
@@ -750,5 +764,145 @@ async fn alert_auth_and_format_errors(pool: PgPool) {
     assert_eq!(send(&app, missing).await.status, StatusCode::UNAUTHORIZED);
     let bad = alert_request("/hooks/alertmanager", AM_TOKEN, b"{\"alerts\": 3}".to_vec());
     assert_eq!(send(&app, bad).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(count(&pool).await, 0);
+}
+
+// --- GitLab (E12-S1, ADR-0071) ---------------------------------------------------------
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn gitlab_delivery_is_stored_once_and_echoes_are_self(pool: PgPool) {
+    let app = app(&pool).await;
+    let body = fixture("gitlab/merge_request.opened.json");
+    let uuid = "0f6a3b1e-5c7d-4e8f-9a0b-1c2d3e4f5a6b";
+    let first = send(
+        &app,
+        gitlab("Merge Request Hook", uuid, &body, Some(GITLAB_TOKEN)),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::ACCEPTED, "{:?}", first.body);
+    assert_eq!(first.body["events"][0]["kind"], "pr.opened");
+    let again = send(
+        &app,
+        gitlab("Merge Request Hook", uuid, &body, Some(GITLAB_TOKEN)),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::OK);
+    assert_eq!(again.body["events"][0]["duplicate"], true);
+
+    for (event, file, id) in [
+        ("Push Hook", "gitlab/push.by_agent.json", "u-push"),
+        ("Pipeline Hook", "gitlab/pipeline.failed.json", "u-pipe"),
+    ] {
+        let reply = send(&app, gitlab(event, id, &fixture(file), Some(GITLAB_TOKEN))).await;
+        assert_eq!(reply.status, StatusCode::ACCEPTED, "{:?}", reply.body);
+    }
+    let rows: Vec<(String, String, Value)> = events(&pool)
+        .await
+        .into_iter()
+        .map(|(kind, dedupe, subject, _, _)| (kind, dedupe, subject["self_actor"].clone()))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "pr.opened".into(),
+                format!("gitlab:delivery:merge_request:{uuid}"),
+                Value::Null
+            ),
+            (
+                "push".into(),
+                "gitlab:delivery:push:u-push".into(),
+                json!(true)
+            ),
+            (
+                "check_suite.completed".into(),
+                "gitlab:delivery:pipeline:u-pipe".into(),
+                Value::Null
+            ),
+        ]
+    );
+    let source: Vec<String> = sqlx::query_scalar("SELECT DISTINCT source::text FROM events")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(source, vec!["gitlab".to_string()]);
+}
+
+/// GitLab ≥ 17.4 manda `Idempotency-Key`, constante entre reintentos de la misma entrega: si
+/// viene, manda sobre el `X-Gitlab-Event-UUID`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn gitlab_idempotency_key_wins_over_the_event_uuid(pool: PgPool) {
+    let app = app(&pool).await;
+    let body = fixture("gitlab/note.created_on_mr.json");
+    for uuid in ["u-1", "u-2"] {
+        let mut request = gitlab("Note Hook", uuid, &body, Some(GITLAB_TOKEN));
+        request
+            .headers_mut()
+            .insert("idempotency-key", "idem-1".parse().unwrap());
+        send(&app, request).await;
+    }
+    let rows = events(&pool).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, "gitlab:delivery:note:idem-1");
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn gitlab_wrong_missing_or_repeated_token_is_401_without_event(pool: PgPool) {
+    let app = app(&pool).await;
+    let body = fixture("gitlab/merge_request.opened.json");
+    for request in [
+        gitlab("Merge Request Hook", "d-1", &body, Some("otro-token")),
+        gitlab(
+            "Merge Request Hook",
+            "d-2",
+            &body,
+            Some(&format!("{GITLAB_TOKEN} ")),
+        ),
+        gitlab("Merge Request Hook", "d-3", &body, None),
+    ] {
+        let reply = send(&app, request).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(reply.body["error"], "no autenticado");
+    }
+    let mut twice = gitlab("Merge Request Hook", "d-4", &body, Some(GITLAB_TOKEN));
+    twice
+        .headers_mut()
+        .append("x-gitlab-token", "otro".parse().unwrap());
+    assert_eq!(send(&app, twice).await.status, StatusCode::UNAUTHORIZED);
+    // Un `Authorization: Bearer` con el token no sirve: GitLab manda el suyo.
+    let mut bearer = gitlab("Merge Request Hook", "d-5", &body, None);
+    bearer.headers_mut().insert(
+        "authorization",
+        format!("Bearer {GITLAB_TOKEN}").parse().unwrap(),
+    );
+    assert_eq!(send(&app, bearer).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(count(&pool).await, 0);
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn gitlab_unconfigured_is_401_and_malformed_is_400(pool: PgPool) {
+    let off = app_with(&pool, config(&[("AK_GITLAB_WEBHOOK_TOKEN", "")])).await;
+    let body = fixture("gitlab/merge_request.opened.json");
+    let reply = send(
+        &off,
+        gitlab("Merge Request Hook", "d-1", &body, Some(GITLAB_TOKEN)),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+
+    let app = app(&pool).await;
+    let mut no_uuid = gitlab("Merge Request Hook", "d-1", &body, Some(GITLAB_TOKEN));
+    no_uuid.headers_mut().remove("x-gitlab-event-uuid");
+    assert_eq!(send(&app, no_uuid).await.status, StatusCode::BAD_REQUEST);
+    let mut no_event = gitlab("Merge Request Hook", "d-1", &body, Some(GITLAB_TOKEN));
+    no_event.headers_mut().remove("x-gitlab-event");
+    assert_eq!(send(&app, no_event).await.status, StatusCode::BAD_REQUEST);
+    let garbage = gitlab(
+        "Push Hook",
+        "d-2",
+        b"{\"object_kind\": \"push\"",
+        Some(GITLAB_TOKEN),
+    );
+    assert_eq!(send(&app, garbage).await.status, StatusCode::BAD_REQUEST);
     assert_eq!(count(&pool).await, 0);
 }
