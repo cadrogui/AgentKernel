@@ -197,7 +197,7 @@ fn request(run: RunId, name: &str, run_max_secs: u64) -> ak_broker::IssueRequest
         run_id: run,
         name,
         run_max: Duration::from_secs(run_max_secs),
-        approval_id: None,
+        approval: None,
     }
 }
 
@@ -303,7 +303,11 @@ async fn r3_without_valid_approval_is_denied_and_audited(pool: PgPool) {
         "approval_required"
     );
     let mut req = request(run, "vault-admin", 3600);
-    req.approval_id = Some(Uuid::new_v4());
+    let hash = "a".repeat(64);
+    req.approval = Some(ak_broker::ApprovalRef {
+        id: Uuid::new_v4(),
+        artifact_hash: &hash,
+    });
     assert_eq!(denied(broker.issue(&req).await), "approval_invalid");
 
     let denials = env.events("broker.denied").await;
@@ -475,11 +479,12 @@ async fn app_cannot_issue_outside_the_flow(pool: PgPool) {
     // Por la función: digest no cargado, nombre fuera del catálogo y R3 (riesgo del catálogo)
     // sin aprobación válida → 42501.
     let issue = |name: &str, digest: &str, approval: Option<Uuid>| {
-        sqlx::query("SELECT * FROM issue_credential($1, $2, $3, '{p}', 3600, $4)")
+        sqlx::query("SELECT * FROM issue_credential($1, $2, $3, '{p}', 3600, $4, $5)")
             .bind(run.as_uuid())
             .bind(name.to_owned())
             .bind(digest.to_owned())
             .bind(approval)
+            .bind(approval.map(|_| "a".repeat(64)))
     };
     for (name, d, approval) in [
         ("github-dev", "b".repeat(64), None),
@@ -496,7 +501,7 @@ async fn app_cannot_issue_outside_the_flow(pool: PgPool) {
     // Vida de la corrida desmesurada: la base acota al TTL del catálogo (github-dev: 3600 s).
     let ok: bool = sqlx::query_scalar(
         "SELECT out_expires_at <= now() + interval '60 minutes'
-         FROM issue_credential($1, 'github-dev', $2, '{p}', 2000000000, NULL)",
+         FROM issue_credential($1, 'github-dev', $2, '{p}', 2000000000, NULL, NULL)",
     )
     .bind(run.as_uuid())
     .bind(&digest)
@@ -742,7 +747,7 @@ async fn issues_per_run_are_capped(pool: PgPool) {
     assert_eq!(total, ak_broker::MAX_ISSUES_PER_RUN);
     // El tope de la base es el mismo número que el de Rust (L-340: test estructural).
     let def: String = sqlx::query_scalar(
-        "SELECT pg_get_functiondef('issue_credential(uuid, text, text, text[], integer, uuid)'::regprocedure)",
+        "SELECT pg_get_functiondef('issue_credential(uuid, text, text, text[], integer, uuid, text)'::regprocedure)",
     )
     .fetch_one(&env.owner)
     .await
@@ -758,6 +763,8 @@ async fn issues_per_run_are_capped(pool: PgPool) {
         def.contains("FOR UPDATE"),
         "el conteo bloquea la corrida: {def}"
     );
+    // ADR-0062 (D3): una R3 vence a más tardar en el `use_by` de su aprobación.
+    assert!(def.contains("v_use_by);"), "{def}");
 }
 
 /// D12-3: la lista negra de `env_var` es la misma en Rust y en la base, y la base la aplica

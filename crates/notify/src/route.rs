@@ -14,6 +14,8 @@
 //! - Digest: `queued`, `working`, `quota.warning`, las fallas repetidas de una clave (como
 //!   contador) y todo lo demás.
 //! - Nada: `channel.*` (auditoría del propio mapeo de hilos).
+//! - `approval.consumed` (la aprobación se entregó a su corrida, ADR-0062) va al digest aunque
+//!   `approval.` sea de tiempo real: es contabilidad, el humano ya vio `approval.granted`.
 
 use crate::Event;
 
@@ -59,6 +61,9 @@ pub fn route(event: &Event, realtime_prefixes: &[String]) -> Route {
     }
     if kind == "run.checkpoint" {
         return Route::Edit;
+    }
+    if kind == "approval.consumed" {
+        return Route::Digest;
     }
     if crate::efficiency::is_daily_digest(event) {
         return Route::Realtime;
@@ -135,6 +140,7 @@ mod tests {
             "breakers",
             "quota.warning",
             "run.needs_human",
+            "approval.consumed",
         ] {
             assert_eq!(route(&event(kind, json!({})), &p), Route::Digest, "{kind}");
         }
