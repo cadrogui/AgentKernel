@@ -1772,3 +1772,18 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: un hecho que dice "el cache quedó escrito" se prueba con el ledger (asiento con prompt > 0), no con una marca que se pone antes de la llamada al modelo.
 - Trigger: una consulta de "corrida anterior", "rol caliente" o "último uso" sobre `runs` que filtra por `l0_hash`/`prefix_hash` sin mirar `ledger_entries`.
 - Aplicaciones: 1 (QA E10-S4)
+
+### L-790 · El nombre de la skill del test pasado por el entorno volvió como `***` en el stream · 2026-10-20 · estado: ACTIVA
+- Síntoma (E10-S2): el e2e de `skill_load` leía bien el cuerpo pero `run_skill_loads` quedaba vacío: el `file_path` del `Read` en `stream.jsonl` decía `.../skills/***.md`.
+- Causa raíz: pasé el nombre al `claude` falso como `FAKE_SKILL_NAME` en `agent_env`, y el arnés redacta del stream todo valor del entorno del agente (L-531). Repetí el error porque el escenario nuevo no partió de uno que ya leyera datos de `$FAKE_CLAUDE_RECORD`.
+- Regla: un dato de prueba que tiene que volver intacto en el stream (nombre, ruta, id) va al falso por un archivo en `$FAKE_CLAUDE_RECORD`, nunca por `agent_env`.
+- Trigger: un escenario nuevo del falso cuyo valor de entrada aparece en `tool_use`, `result` o cualquier texto que el worker lee después del stream.
+- Aplicaciones: 2 (L-531, E10-S2)
+
+### L-791 · Un test de "el cuerpo no está en el prefijo" fallaba porque el cuerpo repite la descripción · 2026-10-20 · estado: ACTIVA
+- Síntoma (E10-S2): la aserción "ninguna línea del cuerpo está en L0" fallaba con el índice correcto: la sección "Cuándo usarla" del cuerpo copiaba la descripción, que sí va en L0 a propósito.
+- Causa raíz: comprobé la ausencia del cuerpo línea por línea sin excluir lo que por diseño comparten índice y cuerpo.
+- Regla: una prueba de ausencia por subcadenas excluye explícitamente lo que el diseño permite repetir (y lo dice en un comentario); mejor aún, busca marcas que solo tiene el cuerpo (`dato:skill\n`, un encabezado propio).
+- Trigger: un test "X no aparece en Y" donde X e Y se arman desde la misma fuente.
+- Aplicaciones: 1 (E10-S2)
+
