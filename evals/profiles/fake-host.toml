@@ -1,0 +1,24 @@
+# Perfil de evals (E13-S1, ADR-0063): un punto de la matriz rol × arnés × proveedor × flags.
+# `just evals fake-host`. Es el de CI y el de la corrida nocturna: siempre el `claude` FALSO.
+name = "fake-host"
+description = "claude FALSO, sandbox host, rol fixture dev: prueba el harness, no mide un modelo"
+
+# fake: el `claude` FALSO de crates/drivers/tests/fixtures (cada caso dice qué responde en [fake]).
+# cli: la CLI real de AK_EVALS_CLAUDE_BIN; exige AK_EVALS_ALLOW_REAL_MODEL=1 (lo decide el usuario).
+claude = "fake"
+
+# Misma semilla y mismo perfil = mismo orden de casos. Con un modelo real la semilla no fija la
+# respuesta: la reproducibilidad se mide repitiendo (`repeat`) y se informa la dispersión.
+seed = 20261020
+repeat = 2
+
+# Roles con los que corre el worker (relativo a la raíz del repo). Los reales viven en roles/.
+roles_dir = "crates/ak-worker/tests/fixtures/roles"
+
+# Opcional: pisa campos del primer [[profiles]] de cada rol (harness, provider, model, max_turns).
+[role_profile]
+model = "claude-sonnet-5-5"
+
+# Flags del worker (variables AK_* de ak-worker; las que fija el harness están reservadas).
+[flags]
+AK_SANDBOX = "host"

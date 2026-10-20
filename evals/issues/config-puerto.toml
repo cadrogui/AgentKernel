@@ -1,0 +1,17 @@
+id = "config-puerto"
+role = "dev"
+title = "Archivo de configuración con el puerto"
+body = "Crear config/app.json con un objeto JSON cuyo campo \"port\" vale 8080."
+verify_cmd = "grep -Eq '\"port\"[[:space:]]*:[[:space:]]*8080' config/app.json"
+max_attempts = 2
+timeout_secs = 300
+
+[provenance]
+source = "sintético (E13-S1)"
+author = "AgentKernel (E13-S1)"
+license = "CC0-1.0"
+
+[fake]
+scenario = "eval_write"
+path = "config/app.json"
+text = "{\"port\": 8080}\n"

@@ -7,3 +7,33 @@ publish = false
 
 [lints]
 workspace = true
+
+[lib]
+name = "ak_evals"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ak-evals"
+path = "src/main.rs"
+
+# Harness de evals (E13-S1, ADR-0063). Corre la plataforma real (el worker como biblioteca) sobre
+# el set de `evals/issues/` y puntúa solo con datos: verificadores y ledger, nunca un LLM
+# (invariante 1). Ningún crate depende de este.
+[dependencies]
+ak-domain = { workspace = true }
+ak-ledger = { workspace = true }
+ak-store = { workspace = true }
+ak-telemetry = { workspace = true }
+ak-worker = { workspace = true }
+chrono = { workspace = true, features = ["clock"] }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sqlx = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
+toml = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }

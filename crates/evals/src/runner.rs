@@ -1,0 +1,538 @@
+//! Ejecución de un perfil sobre el set: un issue por caso y repetición, creado por el mismo
+//! camino que `akctl issue create` (`issues::request`), y el worker real hasta que no queda
+//! trabajo. La puntuación sale de la base: estado del issue (verificadores) y ledger.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use ak_domain::{CacheTtl, CorrelationId, EventId, IssueState, TenantId};
+use ak_ledger::{EntryDraft, LedgerRepository, PriceTable, PriceVersion};
+use ak_store::{PgPool, issues, reports, runs};
+use ak_worker::{Worker, WorkerConfig};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::EvalError;
+use crate::case::{Case, CaseSet};
+use crate::profile::{ClaudeKind, Profile};
+
+/// Tabla de precios congelada de los evals (ruta relativa a la raíz del repo).
+pub const FROZEN_PRICES: &str = "evals/baseline/prices.toml";
+/// Binario del `claude` FALSO en el host y dentro de la imagen de test.
+pub const FAKE_CLAUDE_HOST: &str = "crates/drivers/tests/fixtures/fake-claude";
+pub const FAKE_CLAUDE_IMAGE: &str = "/opt/fake-claude/fake-claude";
+/// Variable que habilita la CLI real (además de `claude = "cli"` en el perfil).
+pub const ALLOW_REAL_VAR: &str = "AK_EVALS_ALLOW_REAL_MODEL";
+pub const REAL_BIN_VAR: &str = "AK_EVALS_CLAUDE_BIN";
+
+/// Tope diario del worker durante los evals: la base de los evals es propia y el set es chico,
+/// pero el tope sigue existiendo (ADR-0018).
+const EVAL_MAX_RUNS_PER_DAY: &str = "1000";
+
+/// Variables del `claude` FALSO que pasan al agente.
+const FAKE_AGENT_ENV: &str = "FAKE_CLAUDE_SCENARIO,FAKE_EVAL_PATH,FAKE_EVAL_TEXT";
+
+/// Lo que el harness toma del entorno del proceso, explícito para que los tests no toquen el
+/// entorno (L-056).
+#[derive(Debug, Clone)]
+pub struct HarnessEnv {
+    /// Raíz absoluta del repo.
+    pub repo_root: PathBuf,
+    /// Directorio temporal propio (roles renderizados, workspaces y trazas).
+    pub scratch: PathBuf,
+    /// `PATH` del agente.
+    pub agent_path: String,
+    /// `AK_EVALS_CLAUDE_BIN`.
+    pub real_claude_bin: Option<PathBuf>,
+    /// `AK_EVALS_ALLOW_REAL_MODEL=1`.
+    pub allow_real_model: bool,
+    /// `AK_SANDBOX_TEST_IMAGE` (perfil falso en docker).
+    pub sandbox_test_image: Option<String>,
+    /// Con la CLI real: `AK_AGENT_ENV` del proceso y sus valores (p. ej. el token de login).
+    pub real_agent_env: Vec<(String, String)>,
+}
+
+impl HarnessEnv {
+    pub fn from_process(repo_root: PathBuf, scratch: PathBuf) -> Self {
+        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let real_agent_env = var("AK_AGENT_ENV")
+            .map(|list| {
+                list.split(',')
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .filter_map(|n| var(n).map(|v| (n.to_owned(), v)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            repo_root,
+            scratch,
+            agent_path: var("PATH").unwrap_or_default(),
+            real_claude_bin: var(REAL_BIN_VAR).map(PathBuf::from),
+            allow_real_model: var(ALLOW_REAL_VAR).as_deref() == Some("1"),
+            sandbox_test_image: var("AK_SANDBOX_TEST_IMAGE"),
+            real_agent_env,
+        }
+    }
+}
+
+/// Tabla congelada cargada, con su huella. La versión que queda en cada asiento es
+/// `evals-<12 hex de la huella>`.
+#[derive(Debug, Clone)]
+pub struct FrozenPrices {
+    pub file: PathBuf,
+    pub sha256: String,
+    pub version: String,
+    pub table: PriceTable,
+}
+
+impl FrozenPrices {
+    pub fn load(file: &Path) -> Result<Self, EvalError> {
+        let text = std::fs::read_to_string(file).map_err(|e| EvalError::io(file, &e))?;
+        let sha256 = hex::encode(Sha256::digest(text.as_bytes()));
+        let version = format!("evals-{}", &sha256[..12]);
+        let table = PriceTable::parse(&text, PriceVersion::new(version.clone())?)?;
+        Ok(Self {
+            file: file.to_path_buf(),
+            sha256,
+            version,
+            table,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tokens {
+    pub input: u64,
+    pub cache_write_5m: u64,
+    pub cache_write_1h: u64,
+    pub cache_read: u64,
+    pub output: u64,
+    /// Tokens ponderados (ADR-0010) recalculados con la tabla congelada.
+    pub weighted: u64,
+}
+
+impl Tokens {
+    pub fn add(&mut self, o: &Self) {
+        self.input = self.input.saturating_add(o.input);
+        self.cache_write_5m = self.cache_write_5m.saturating_add(o.cache_write_5m);
+        self.cache_write_1h = self.cache_write_1h.saturating_add(o.cache_write_1h);
+        self.cache_read = self.cache_read.saturating_add(o.cache_read);
+        self.output = self.output.saturating_add(o.output);
+        self.weighted = self.weighted.saturating_add(o.weighted);
+    }
+
+    /// Entrada + escritura + lectura de cache (denominador del ratio de cache, ADR-0056).
+    pub fn prompt(&self) -> u64 {
+        self.input
+            .saturating_add(self.cache_write_5m)
+            .saturating_add(self.cache_write_1h)
+            .saturating_add(self.cache_read)
+    }
+}
+
+/// Resultado de un caso en una repetición.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaseResult {
+    pub case_id: String,
+    pub role: String,
+    pub repetition: u32,
+    pub issue_id: String,
+    /// Estado final del issue.
+    pub state: String,
+    /// El issue llegó a `done` con sus verificadores en verde.
+    pub delivered: bool,
+    /// El caso superó `timeout_secs` y se cortó.
+    pub timed_out: bool,
+    pub runs: u32,
+    pub ledger_entries: u32,
+    /// Asientos cuyo modelo no está en la tabla congelada (ponderados con el `r_out` máximo).
+    pub unpriced_entries: u32,
+    pub tokens: Tokens,
+    /// Tiempo de pared del caso (worker incluido).
+    pub wall_ms: u64,
+    /// Suma de la duración de sus corridas.
+    pub run_ms: u64,
+    /// `price_version` de los asientos (debe ser solo la congelada).
+    pub price_versions: Vec<String>,
+}
+
+/// Todo lo que salió de ejecutar un perfil.
+#[derive(Debug, Clone)]
+pub struct Execution {
+    pub started_at: DateTime<Utc>,
+    pub finished_at: DateTime<Utc>,
+    pub cases: Vec<CaseResult>,
+    /// `role_efficiency` de la base de los evals (wakes ociosos, RTK, progreso).
+    pub efficiency: Vec<reports::RoleEfficiency>,
+}
+
+/// Orden de los casos para una semilla (Fisher-Yates con splitmix64): misma semilla, mismo
+/// orden, en cualquier máquina.
+pub fn seeded_order(n: usize, seed: u64) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..n).collect();
+    let mut state = seed;
+    let mut next = || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    for i in (1..n).rev() {
+        let j = usize::try_from(next() % (i as u64 + 1)).unwrap_or(0);
+        order.swap(i, j);
+    }
+    order
+}
+
+/// Binario de `claude` del perfil. La CLI real solo con las dos llaves: `claude = "cli"` y
+/// `AK_EVALS_ALLOW_REAL_MODEL=1` (más `AK_EVALS_CLAUDE_BIN` absoluto).
+pub fn claude_bin(profile: &Profile, env: &HarnessEnv) -> Result<PathBuf, EvalError> {
+    match profile.claude {
+        ClaudeKind::Fake if profile.sandbox() == "docker" => Ok(PathBuf::from(FAKE_CLAUDE_IMAGE)),
+        ClaudeKind::Fake => Ok(env.repo_root.join(FAKE_CLAUDE_HOST)),
+        ClaudeKind::Cli => {
+            if !env.allow_real_model {
+                return Err(EvalError::RealModelNotAllowed);
+            }
+            match &env.real_claude_bin {
+                Some(bin) if bin.is_absolute() => Ok(bin.clone()),
+                _ => Err(EvalError::Invalid(format!(
+                    "claude = \"cli\" exige {REAL_BIN_VAR} con una ruta absoluta"
+                ))),
+            }
+        }
+    }
+}
+
+/// Copia los roles del perfil al scratch con `[role_profile]` aplicado.
+fn render_roles(
+    profile: &Profile,
+    env: &HarnessEnv,
+) -> Result<(PathBuf, BTreeSet<String>), EvalError> {
+    let src = env.repo_root.join(&profile.roles_dir);
+    let dst = env.scratch.join("roles");
+    std::fs::create_dir_all(&dst).map_err(|e| EvalError::io(&dst, &e))?;
+    let mut names = BTreeSet::new();
+    let entries = std::fs::read_dir(&src).map_err(|e| EvalError::io(&src, &e))?;
+    for entry in entries {
+        let path = entry.map_err(|e| EvalError::io(&src, &e))?.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).map_err(|e| EvalError::io(&path, &e))?;
+        let rendered = profile
+            .render_role(&text)
+            .map_err(|e| EvalError::Invalid(format!("{}: {e}", path.display())))?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| EvalError::Invalid(format!("{}: sin nombre", path.display())))?;
+        let out = dst.join(name);
+        std::fs::write(&out, rendered).map_err(|e| EvalError::io(&out, &e))?;
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            names.insert(stem.to_owned());
+        }
+    }
+    Ok((dst, names))
+}
+
+/// Corre el set completo `profile.repeat` veces sobre la base de `pool` (la aplicación). La
+/// base debería ser propia de los evals: el binario crea una por invocación.
+pub async fn execute(
+    pool: &PgPool,
+    profile: &Profile,
+    set: &CaseSet,
+    env: &HarnessEnv,
+    prices: &FrozenPrices,
+) -> Result<Execution, EvalError> {
+    let claude = claude_bin(profile, env)?;
+    let (roles_dir, roles) = render_roles(profile, env)?;
+    if let Some(case) = set.cases.iter().find(|c| !roles.contains(&c.role)) {
+        return Err(EvalError::Invalid(format!(
+            "caso {}: el rol {:?} no está en {}",
+            case.id,
+            case.role,
+            profile.roles_dir.display()
+        )));
+    }
+    let workspaces = env.scratch.join("workspaces");
+    let traces = env.scratch.join("traces");
+    for dir in [&workspaces, &traces] {
+        std::fs::create_dir_all(dir).map_err(|e| EvalError::io(dir, &e))?;
+    }
+    let mut base = BTreeMap::new();
+    let mut put = |k: &str, v: String| {
+        base.insert(k.to_owned(), v);
+    };
+    put("AK_CLAUDE_BIN", claude.display().to_string());
+    put("AK_ROLES_DIR", roles_dir.display().to_string());
+    put("AK_WORKSPACES_DIR", workspaces.display().to_string());
+    put("AK_TRACES_DIR", traces.display().to_string());
+    put("AK_PRICES_FILE", prices.file.display().to_string());
+    put("AK_PRICE_VERSION", prices.version.clone());
+    put("AK_MAX_RUNS_PER_DAY", EVAL_MAX_RUNS_PER_DAY.to_owned());
+    put(
+        "AK_ROUTING_FILE",
+        env.repo_root
+            .join("policies/routing.toml")
+            .display()
+            .to_string(),
+    );
+    put(
+        "AK_POLICIES_DIR",
+        env.repo_root.join("policies").display().to_string(),
+    );
+    put("AK_ENV", "dev".to_owned());
+    put("PATH", env.agent_path.clone());
+    for (k, v) in &profile.flags {
+        put(k, v.clone());
+    }
+    match profile.claude {
+        ClaudeKind::Fake => {
+            put("AK_AGENT_ENV", FAKE_AGENT_ENV.to_owned());
+            if profile.sandbox() == "docker" && !profile.flags.contains_key("AK_SANDBOX_IMAGE") {
+                let image = env.sandbox_test_image.clone().ok_or_else(|| {
+                    EvalError::Invalid(
+                        "perfil falso en docker: falta AK_SANDBOX_TEST_IMAGE (just sandbox-test-image)"
+                            .to_owned(),
+                    )
+                })?;
+                put("AK_SANDBOX_IMAGE", image);
+            }
+        }
+        ClaudeKind::Cli => {
+            let names: Vec<&str> = env.real_agent_env.iter().map(|(k, _)| k.as_str()).collect();
+            put("AK_AGENT_ENV", names.join(","));
+            for (k, v) in &env.real_agent_env {
+                put(k, v.clone());
+            }
+        }
+    }
+
+    let started_at = Utc::now();
+    let mut results = Vec::new();
+    let order = seeded_order(set.cases.len(), profile.seed);
+    for repetition in 0..profile.repeat {
+        for &i in &order {
+            let case = &set.cases[i];
+            let mut vars = base.clone();
+            if profile.claude == ClaudeKind::Fake {
+                let fake = case.fake.as_ref();
+                vars.insert(
+                    "FAKE_CLAUDE_SCENARIO".into(),
+                    fake.map_or("success", |f| f.scenario.as_str()).to_owned(),
+                );
+                if let Some(path) = fake.and_then(|f| f.path.clone()) {
+                    vars.insert("FAKE_EVAL_PATH".into(), path);
+                }
+                if let Some(text) = fake.and_then(|f| f.text.clone()) {
+                    vars.insert("FAKE_EVAL_TEXT".into(), text);
+                }
+            }
+            results.push(run_case(pool, case, repetition, &vars, prices).await?);
+        }
+    }
+    let finished_at = Utc::now();
+    let efficiency = {
+        let mut conn = pool.acquire().await?;
+        // La base es de los evals: toda su historia es esta ejecución (margen por relojes).
+        reports::role_efficiency(
+            &mut conn,
+            TenantId::INTERNAL,
+            None,
+            finished_at + chrono::Duration::minutes(1),
+        )
+        .await?
+    };
+    Ok(Execution {
+        started_at,
+        finished_at,
+        cases: results,
+        efficiency,
+    })
+}
+
+async fn run_case(
+    pool: &PgPool,
+    case: &Case,
+    repetition: u32,
+    vars: &BTreeMap<String, String>,
+    prices: &FrozenPrices,
+) -> Result<CaseResult, EvalError> {
+    let request = issues::IssueRequest {
+        tenant_id: TenantId::INTERNAL,
+        role: case.role.clone(),
+        title: case.title.clone(),
+        body: case.body.clone(),
+        verify_cmd: Some(case.verify_cmd.clone()),
+        max_attempts: case.max_attempts,
+        max_pending_reentries: 3,
+        priority: 0,
+        objective_id: None,
+        channel: "evals",
+        requested_by: format!("ak-evals:{}", case.id),
+        event_id: EventId::from_uuid(uuid::Uuid::now_v7()),
+        correlation_id: CorrelationId::from_uuid(uuid::Uuid::now_v7()),
+    };
+    let issue_id = {
+        let mut tx = pool.begin().await?;
+        let issue = issues::request(&mut tx, &request).await?;
+        tx.commit().await?;
+        issue.id
+    };
+    let config = WorkerConfig::from_lookup(|k| vars.get(k).cloned())
+        .map_err(|e| EvalError::Invalid(format!("configuración del worker: {e}")))?;
+    let metrics = ak_telemetry::Metrics::new().map_err(|e| EvalError::Invalid(e.to_string()))?;
+    let clock = Instant::now();
+    let mut worker = Worker::new(config, pool.clone(), metrics).await?;
+    let timed_out = match tokio::time::timeout(
+        Duration::from_secs(case.timeout_secs),
+        worker.run_until_idle(),
+    )
+    .await
+    {
+        Ok(done) => {
+            done?;
+            false
+        }
+        Err(_) => {
+            tracing::warn!(case = %case.id, "caso cortado por timeout_secs");
+            true
+        }
+    };
+    drop(worker);
+    let wall_ms = u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    let mut conn = pool.acquire().await?;
+    let issue = issues::get(&mut conn, issue_id)
+        .await?
+        .ok_or_else(|| EvalError::Invalid(format!("issue {issue_id} desapareció")))?;
+    let issue_runs = runs::for_issue(&mut conn, issue_id).await?;
+    drop(conn);
+    let ledger = LedgerRepository::new(pool.clone());
+    let mut tokens = Tokens::default();
+    let (mut entries, mut unpriced, mut run_ms) = (0u32, 0u32, 0u64);
+    let mut versions = BTreeSet::new();
+    for run in &issue_runs {
+        if let Some(ended) = run.ended_at {
+            let ms = (ended - run.started_at).num_milliseconds().max(0);
+            run_ms = run_ms.saturating_add(u64::try_from(ms).unwrap_or(0));
+        }
+        for entry in ledger.entries_for_run(run.id).await? {
+            entries += 1;
+            versions.insert(entry.price_version.clone());
+            let usage = entry.usage;
+            let priced = ak_ledger::price(
+                &prices.table,
+                EntryDraft {
+                    tenant_id: entry.tenant_id,
+                    run_id: entry.run_id,
+                    role: entry.role.clone(),
+                    profile: entry.profile.clone(),
+                    provider: entry.provider.clone(),
+                    model: entry.model.clone(),
+                    usage,
+                    rtk_bytes_saved: entry.rtk_bytes_saved,
+                },
+            );
+            if priced.unpriced() {
+                unpriced += 1;
+            }
+            let usage = &priced.draft().usage;
+            let (cw5, cw1h) = match usage.cache_write_ttl {
+                CacheTtl::OneHour => (0, usage.cache_write_tokens),
+                CacheTtl::FiveMinutes | CacheTtl::None => (usage.cache_write_tokens, 0),
+            };
+            tokens.add(&Tokens {
+                input: usage.input_tokens,
+                cache_write_5m: cw5,
+                cache_write_1h: cw1h,
+                cache_read: usage.cache_read_tokens,
+                output: usage.output_tokens,
+                weighted: priced.weighted_tokens(),
+            });
+        }
+    }
+    Ok(CaseResult {
+        case_id: case.id.clone(),
+        role: case.role.clone(),
+        repetition,
+        issue_id: issue_id.to_string(),
+        state: state_name(issue.state),
+        delivered: issue.state == IssueState::Done,
+        timed_out,
+        runs: u32::try_from(issue_runs.len()).unwrap_or(u32::MAX),
+        ledger_entries: entries,
+        unpriced_entries: unpriced,
+        tokens,
+        wall_ms,
+        run_ms,
+        price_versions: versions.into_iter().collect(),
+    })
+}
+
+fn state_name(state: IssueState) -> String {
+    serde_json::to_value(state)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{state:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_same_seed_gives_the_same_order() {
+        assert_eq!(seeded_order(7, 42), seeded_order(7, 42));
+        let mut sorted = seeded_order(7, 42);
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..7).collect::<Vec<_>>());
+        assert_ne!(seeded_order(7, 42), seeded_order(7, 43));
+        assert!(seeded_order(0, 1).is_empty());
+    }
+
+    fn env(allow: bool, bin: Option<&str>) -> HarnessEnv {
+        HarnessEnv {
+            repo_root: PathBuf::from("/repo"),
+            scratch: PathBuf::from("/tmp/x"),
+            agent_path: String::new(),
+            real_claude_bin: bin.map(PathBuf::from),
+            allow_real_model: allow,
+            sandbox_test_image: None,
+            real_agent_env: Vec::new(),
+        }
+    }
+
+    fn profile(claude: &str) -> Profile {
+        let text = format!(
+            "name = \"p\"\ndescription = \"d\"\nclaude = \"{claude}\"\nseed = 1\nroles_dir = \"r\"\n"
+        );
+        Profile::parse(Path::new("p.toml"), &text).unwrap()
+    }
+
+    #[test]
+    fn the_real_cli_needs_both_keys() {
+        let cli = profile("cli");
+        assert!(matches!(
+            claude_bin(&cli, &env(false, Some("/usr/local/bin/claude"))),
+            Err(EvalError::RealModelNotAllowed)
+        ));
+        assert!(claude_bin(&cli, &env(true, None)).is_err());
+        assert!(claude_bin(&cli, &env(true, Some("claude"))).is_err());
+        assert_eq!(
+            claude_bin(&cli, &env(true, Some("/usr/local/bin/claude"))).unwrap(),
+            PathBuf::from("/usr/local/bin/claude")
+        );
+    }
+
+    #[test]
+    fn the_fake_profile_never_uses_the_real_cli() {
+        let fake = profile("fake");
+        let bin = claude_bin(&fake, &env(true, Some("/usr/local/bin/claude"))).unwrap();
+        assert_eq!(bin, PathBuf::from("/repo").join(FAKE_CLAUDE_HOST));
+    }
+}
