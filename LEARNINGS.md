@@ -1952,6 +1952,28 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: un tope que comparten datos observados por la plataforma y datos afirmados por agentes reserva una parte que lo afirmado no puede ocupar (`RESERVED_OBSERVED_IDENTITY`), con un test que llena la parte afirmable y comprueba que lo observado entra. Un validador de texto libre que llega a un prompt rechaza también etiquetas Unicode, selectores de variación, guion suave y rellenos, no solo controles y bidi.
 - Trigger: un `MAX_*` que se aplica a filas creadas por más de una fuente, o un `valid_title`/`is_dangerous` nuevo.
 - Aplicaciones: 1 (QA E12-S5)
+
+### L-860 · Lo que rompe el cache pero no está en el texto guardado no puede entrar en el hash de ese texto · 2026-10-20 · estado: ACTIVA
+- Síntoma (H28): el diagnóstico de cache no veía un cambio de `subset` de `[context.tools]`: L0 nombra solo las `loaded`, así que `prefix_hash` no cambiaba aunque `--tools` sí.
+- Causa raíz: el prefijo cacheado por el modelo es herramientas + system prompt + mensajes, pero `context_prefixes` guarda solo el system prompt y `first_divergence` diffea ese texto; meter la huella de las herramientas en `prefix_hash` habría desacoplado el hash del cuerpo guardado.
+- Regla: cada pieza del prefijo cacheado que no viaja en el texto instantáneo tiene su propia columna de escritura única en `runs` y su propio motivo en `CacheMissReason` (hoy `tools_fingerprint` → `tools_changed`), en el orden del prefijo real (herramientas antes que L0).
+- Trigger: una entrada nueva del prompt fuera de `l0_l1.txt` (flags de la CLI, definiciones, MCP, betas) que el modelo cachea.
+- Aplicaciones: 1 (deuda-cache)
+
+### L-861 · Una tabla deduplicada con `ON CONFLICT DO NOTHING` no sabe qué fila se usó último · 2026-10-20 · estado: ACTIVA
+- Síntoma (H26): para retener `context_prefixes` por antigüedad, `created_at` habría borrado primero el prefijo más reusado (el de un rol estable nace el primer día y nunca se reinserta).
+- Causa raíz: la deduplicación descarta la segunda inserción sin dejar rastro del uso.
+- Regla: retención de una tabla deduplicada = LRU con `last_used_at` tocado por `ON CONFLICT DO UPDATE` (GRANT UPDATE solo de esa columna), tope por clave de negocio en un trigger `AFTER INSERT` SECURITY DEFINER que nunca borra la fila nueva, y lectores que degradan sin la fila (el diagnóstico da el motivo sin diff).
+- Trigger: un `ON CONFLICT DO NOTHING` sobre una tabla que crece y necesita tope.
+- Aplicaciones: 1 (deuda-cache)
+
+
+### L-880 · Un DELETE que decide con una subconsulta no se recomprueba contra la fila que otro acaba de tocar · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de H26): la retención de `context_prefixes` (`DELETE ... WHERE hash NOT IN (top 64)`) borraba el prefijo que otra corrida acababa de reusar con `ON CONFLICT DO UPDATE SET last_used_at = now()`. Reproducido con dos sesiones: `64|f|t` (el reusado murió). La migración lo daba como "carrera aceptada".
+- Causa raíz: en READ COMMITTED, un DELETE que espera el lock de una fila recomprueba el WHERE sobre la versión nueva (EvalPlanQual), pero las subconsultas no correlacionadas conservan el resultado de la foto original. Un criterio que vive solo en la subconsulta nunca ve el cambio.
+- Regla: la condición que una actualización concurrente puede invalidar va como comparación directa sobre la columna de la fila (`last_used_at <= corte`, con el corte calculado antes en su propia sentencia); la subconsulta queda solo para desempates. Test con dos conexiones: una transacción abierta tocando la fila, la otra bloqueada (esperar `wait_event_type = 'Lock'` en `pg_stat_activity`, sin sleeps fijos), commit, y comprobar que la fila sigue; correrlo contra la versión vieja para ver que falla.
+- Trigger: un DELETE o UPDATE de mantenimiento (retención, poda, LRU) cuyo criterio depende de otras filas que la app modifica en paralelo.
+- Aplicaciones: 1 (QA deuda-cache)
 ### L-870 · `cp` de un archivo 0444 deja la copia en 0444 y la siguiente corrida no la pisa · 2026-10-20 · estado: ACTIVA
 - Síntoma (E10-S5): el `claude` falso copiaba el índice de memoria de solo lectura a `FAKE_CLAUDE_RECORD` con `cp`; en el segundo wake el `cp` fallaba en silencio (`|| true`) y el test leía el índice viejo de la primera corrida ("sin entradas").
 - Causa raíz: `cp` conserva el modo del origen, y el origen es de solo lectura a propósito. El `|| true` escondió el error.
