@@ -20,6 +20,9 @@
 # - `changes_l0` tiene que decir la verdad: un brazo que cambia L0 parte el
 #   cache del rol (ADR-0064) y lo declara; uno que no la cambia no lo declara.
 # - Cambiar los brazos de un experimento = id nuevo (el hash reparte distinto).
+# - Un brazo que pisa `profiles` reemplaza la lista entera: si el rol usa el
+#   failover a la API (E4-S7), el brazo tiene que conservar el perfil
+#   `anthropic_api` o ese failover falla cerrado en las corridas del brazo.
 #
 # Palancas que un brazo NO puede probar porque son del worker o del scheduler,
 # no del rol: RTK (`AK_SANDBOX`), TTL de cache (`AK_ROLE_TTL_POLICY`). Esas se
