@@ -665,5 +665,27 @@ async fn job_dispatchable_keeps_every_condition(pool: PgPool) {
         "job_batch_released",
     ] {
         assert!(def.contains(part), "job_dispatchable perdió {part}: {def}");
+    } // `role_cache_warm` va dentro de `job_batch_released`: un rol caliente lo es por un job
+    // arrendado o por una corrida que llegó al modelo (asiento con prompt > 0; H26, L-770).
+    let warm: String = sqlx::query_scalar(
+        "SELECT pg_get_functiondef('role_cache_warm(text, timestamptz)'::regprocedure)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    for part in [
+        "jobs",
+        "role_cache_ttl_secs",
+        "ledger_entries",
+        "cache_write_tokens",
+    ] {
+        assert!(warm.contains(part), "role_cache_warm perdió {part}: {warm}");
     }
+    let released: String = sqlx::query_scalar(
+        "SELECT pg_get_functiondef('job_batch_released(jobs, timestamptz)'::regprocedure)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(released.contains("role_cache_warm"), "{released}");
 }

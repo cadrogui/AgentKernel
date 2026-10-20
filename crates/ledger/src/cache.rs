@@ -53,6 +53,8 @@ pub struct PreviousRoleRun {
     pub profile: Option<String>,
     pub l0_hash: Option<String>,
     pub prefix_hash: String,
+    /// Huella del plan de herramientas (`runs.tools_fingerprint`, H28); `None` si es anterior.
+    pub tools_fingerprint: Option<String>,
     /// Segundos entre su fin y el inicio de esta. `None` si seguía en curso o se solapó.
     pub gap_secs: Option<i64>,
     /// Asentó escritura de cache `1h` (el TTL efectivo es 1 h; si no, 5 min, ADR-0051).
@@ -68,6 +70,7 @@ pub struct RunCacheFacts {
     pub profile: Option<String>,
     pub l0_hash: Option<String>,
     pub prefix_hash: Option<String>,
+    pub tools_fingerprint: Option<String>,
     pub prefix: Option<PrefixRecord>,
     pub l0_drift: Option<PrefixDivergence>,
     pub wake_mode: Option<String>,
@@ -93,6 +96,9 @@ pub enum CacheMissReason {
     RoleCold,
     /// La anterior terminó hace más que el TTL efectivo.
     TtlExpired { gap_secs: i64, ttl_secs: u32 },
+    /// Otra huella del plan de herramientas que la anterior (`subset`, `loaded` o la capacidad de
+    /// búsqueda del perfil): las definiciones van antes del system prompt, así que nada pega.
+    ToolsChanged { previous_run: RunId },
     /// Otro L0 que la anterior; el diff si están las dos instantáneas.
     L0Changed {
         previous_run: RunId,
@@ -154,6 +160,13 @@ pub fn diagnose(facts: &RunCacheFacts) -> CacheDiagnosis {
                 reasons.push(CacheMissReason::TtlExpired {
                     gap_secs: gap,
                     ttl_secs,
+                });
+            }
+            if let (Some(old), Some(new)) = (&prev.tools_fingerprint, &facts.tools_fingerprint)
+                && old != new
+            {
+                reasons.push(CacheMissReason::ToolsChanged {
+                    previous_run: prev.run_id,
                 });
             }
             let divergence = || match (&prev.prefix, &facts.prefix) {
@@ -316,6 +329,7 @@ pub async fn run_facts(
 ) -> Result<Option<RunCacheFacts>, LedgerError> {
     let Some(row) = sqlx::query(
         "SELECT r.role, r.profile->>'name' AS profile, r.l0_hash, r.prefix_hash,
+                r.tools_fingerprint,
                 r.l0_drift::text AS l0_drift, r.wake_mode, r.wake_reason, r.started_at,
                 role_cache_ttl_secs(r.role) AS ttl,
                 (SELECT count(*) FROM ledger_entries le WHERE le.run_id = r.id) AS entries,
@@ -353,6 +367,7 @@ pub async fn run_facts(
     let role_ttl_secs = u32::try_from(row.try_get::<i32, _>("ttl")?).unwrap_or(0);
     let previous = sqlx::query(
         "SELECT p.id, p.profile->>'name' AS profile, p.l0_hash, p.prefix_hash,
+                p.tools_fingerprint,
                 CASE WHEN p.ended_at IS NULL OR p.ended_at > $4 THEN NULL
                      ELSE floor(EXTRACT(EPOCH FROM ($4 - p.ended_at)))::bigint END AS gap,
                 EXISTS (SELECT 1 FROM ledger_entries le
@@ -377,6 +392,7 @@ pub async fn run_facts(
             profile: p.try_get("profile")?,
             l0_hash: p.try_get("l0_hash")?,
             prefix_hash: p.try_get("prefix_hash")?,
+            tools_fingerprint: p.try_get("tools_fingerprint")?,
             gap_secs: p.try_get("gap")?,
             wrote_1h: p.try_get("wrote_1h")?,
             prefix: None,
@@ -397,6 +413,7 @@ pub async fn run_facts(
         profile: row.try_get("profile")?,
         l0_hash: row.try_get("l0_hash")?,
         prefix_hash,
+        tools_fingerprint: row.try_get("tools_fingerprint")?,
         prefix,
         l0_drift,
         wake_mode: row.try_get("wake_mode")?,
@@ -444,6 +461,7 @@ mod tests {
             profile: Some("p".into()),
             l0_hash: Some("a".repeat(64)),
             prefix_hash: "c".repeat(64),
+            tools_fingerprint: Some("e".repeat(64)),
             gap_secs: Some(10),
             wrote_1h: false,
             prefix: None,
@@ -457,6 +475,7 @@ mod tests {
             profile: Some("p".into()),
             l0_hash: Some("a".repeat(64)),
             prefix_hash: Some("c".repeat(64)),
+            tools_fingerprint: Some("e".repeat(64)),
             prefix: None,
             l0_drift: None,
             wake_mode: Some("resume".into()),
@@ -481,6 +500,7 @@ mod tests {
                 CacheMissReason::L0Drift { .. } => "l0_drift",
                 CacheMissReason::RoleCold => "role_cold",
                 CacheMissReason::TtlExpired { .. } => "ttl_expired",
+                CacheMissReason::ToolsChanged { .. } => "tools_changed",
                 CacheMissReason::L0Changed { .. } => "l0_changed",
                 CacheMissReason::PrefixChanged { .. } => "prefix_changed",
                 CacheMissReason::ProfileChanged { .. } => "profile_changed",
@@ -529,6 +549,18 @@ mod tests {
         assert_eq!(reasons(&f), ["prefix_changed", "profile_changed"]);
         f.l0_hash = Some("b".repeat(64));
         assert_eq!(reasons(&f), ["l0_changed", "profile_changed"]);
+
+        let mut f = facts();
+        f.tools_fingerprint = Some("f".repeat(64));
+        f.l0_hash = Some("b".repeat(64));
+        f.previous.as_mut().unwrap().gap_secs = Some(301);
+        assert_eq!(reasons(&f), ["ttl_expired", "tools_changed", "l0_changed"]);
+        f.previous.as_mut().unwrap().tools_fingerprint = None;
+        assert_eq!(
+            reasons(&f),
+            ["ttl_expired", "l0_changed"],
+            "una anterior sin huella no se compara"
+        );
 
         let mut f = facts();
         f.l0_drift = Some(PrefixDivergence {
