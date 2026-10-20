@@ -121,6 +121,20 @@ pub async fn get(conn: &mut PgConnection, id: RunId) -> Result<Option<RunRecord>
     row.as_ref().map(decode).transpose()
 }
 
+/// Todas las corridas del issue, de la más vieja a la más nueva (harness de evals, E13-S1).
+pub async fn for_issue(
+    conn: &mut PgConnection,
+    issue_id: IssueId,
+) -> Result<Vec<RunRecord>, StoreError> {
+    let rows = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM runs WHERE issue_id = $1 ORDER BY started_at, id"
+    ))
+    .bind(issue_id.as_uuid())
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(decode).collect()
+}
+
 /// La corrida sin terminar del job, si la hay (a lo sumo una por índice único).
 pub async fn active_for_job(
     conn: &mut PgConnection,

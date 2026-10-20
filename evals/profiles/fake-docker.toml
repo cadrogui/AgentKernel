@@ -1,0 +1,16 @@
+# Perfil de evals (E13-S1, ADR-0063): como fake-host, pero cada corrida en su contenedor
+# (AK_SANDBOX=docker) con la imagen de TEST ($AK_SANDBOX_TEST_IMAGE, `just sandbox-test-image`),
+# sin red. `just evals fake-docker`.
+name = "fake-docker"
+description = "claude FALSO dentro de la imagen de test, sandbox docker sin red, rol fixture dev"
+claude = "fake"
+seed = 20261020
+repeat = 1
+roles_dir = "crates/ak-worker/tests/fixtures/roles"
+
+[role_profile]
+model = "claude-sonnet-5-5"
+
+[flags]
+AK_SANDBOX = "docker"
+AK_SANDBOX_NETWORK = "none"

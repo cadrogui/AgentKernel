@@ -1,0 +1,307 @@
+//! Set fijo de casos (`evals/issues/`): un caso por archivo `<id>.toml` más `_set.toml`.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::EvalError;
+
+/// Archivo que describe el set (no es un caso).
+pub const SET_FILE: &str = "_set.toml";
+
+const MAX_ATTEMPTS: u32 = 5;
+const MAX_TIMEOUT_SECS: u64 = 3600;
+
+/// De dónde sale un dato de evals y con qué licencia se usa. Obligatorio en el set y en cada
+/// caso: sin procedencia y licencia claras el harness no carga el caso.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Provenance {
+    pub source: String,
+    pub author: String,
+    pub license: String,
+    #[serde(default)]
+    pub created: Option<String>,
+}
+
+/// Respuesta del `claude` FALSO para el caso (solo perfiles `claude = "fake"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FakeAnswer {
+    pub scenario: String,
+    /// `eval_write`: archivo del directorio de trabajo que escribe el falso.
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Case {
+    pub id: String,
+    pub role: String,
+    pub title: String,
+    pub body: String,
+    /// Verificador del caso: decide si el issue se entrega (nunca un LLM).
+    pub verify_cmd: String,
+    #[serde(default = "default_attempts")]
+    pub max_attempts: u32,
+    #[serde(default = "default_timeout")]
+    pub timeout_secs: u64,
+    pub provenance: Provenance,
+    #[serde(default)]
+    pub fake: Option<FakeAnswer>,
+}
+
+fn default_attempts() -> u32 {
+    2
+}
+
+fn default_timeout() -> u64 {
+    600
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetMeta {
+    pub name: String,
+    pub version: u32,
+    pub description: String,
+    pub provenance: Provenance,
+}
+
+/// Set cargado y validado. `sha256` es la huella de todos sus archivos: dos reportes son
+/// comparables solo con la misma huella.
+#[derive(Debug, Clone)]
+pub struct CaseSet {
+    pub dir: PathBuf,
+    pub meta: SetMeta,
+    pub cases: Vec<Case>,
+    pub sha256: String,
+}
+
+impl CaseSet {
+    pub fn load(dir: &Path) -> Result<Self, EvalError> {
+        let mut files = Vec::new();
+        let entries = std::fs::read_dir(dir).map_err(|e| EvalError::io(dir, &e))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| EvalError::io(dir, &e))?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("toml") {
+                files.push(path);
+            }
+        }
+        files.sort();
+        let mut hasher = Sha256::new();
+        let mut meta = None;
+        let mut cases = Vec::new();
+        for path in &files {
+            let text = std::fs::read_to_string(path).map_err(|e| EvalError::io(path, &e))?;
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            hasher.update(name.as_bytes());
+            hasher.update([0]);
+            hasher.update(text.as_bytes());
+            hasher.update([0]);
+            if name == SET_FILE {
+                let parsed: SetMeta =
+                    toml::from_str(&text).map_err(|e| EvalError::parse(path, e))?;
+                check_provenance(path, &parsed.provenance)?;
+                meta = Some(parsed);
+            } else {
+                cases.push(parse_case(path, &text)?);
+            }
+        }
+        let meta =
+            meta.ok_or_else(|| EvalError::Invalid(format!("{}: falta {SET_FILE}", dir.display())))?;
+        if cases.is_empty() {
+            return Err(EvalError::Invalid(format!(
+                "{}: el set no tiene casos",
+                dir.display()
+            )));
+        }
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            meta,
+            cases,
+            sha256: hex::encode(hasher.finalize()),
+        })
+    }
+}
+
+/// Parsea y valida un caso; `path` da el id esperado (el nombre del archivo).
+pub fn parse_case(path: &Path, text: &str) -> Result<Case, EvalError> {
+    let case: Case = toml::from_str(text).map_err(|e| EvalError::parse(path, e))?;
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let bad = |what: &str| EvalError::Invalid(format!("{}: {what}", path.display()));
+    if !is_slug(&case.id) || case.id != stem {
+        return Err(bad("`id` debe ser el nombre del archivo ([a-z0-9-])"));
+    }
+    if !is_slug(&case.role) {
+        return Err(bad("`role` inválido"));
+    }
+    if case.title.trim().is_empty() || case.body.trim().is_empty() {
+        return Err(bad("`title` y `body` no pueden estar vacíos"));
+    }
+    if case.verify_cmd.trim().is_empty() {
+        return Err(bad(
+            "`verify_cmd` es obligatorio: sin verificador no hay entrega",
+        ));
+    }
+    if !(1..=MAX_ATTEMPTS).contains(&case.max_attempts) {
+        return Err(bad("`max_attempts` fuera de 1..=5"));
+    }
+    if !(1..=MAX_TIMEOUT_SECS).contains(&case.timeout_secs) {
+        return Err(bad("`timeout_secs` fuera de 1..=3600"));
+    }
+    check_provenance(path, &case.provenance)?;
+    if let Some(fake) = &case.fake {
+        check_fake(path, fake)?;
+    }
+    Ok(case)
+}
+
+fn check_provenance(path: &Path, p: &Provenance) -> Result<(), EvalError> {
+    for (field, value) in [
+        ("source", &p.source),
+        ("author", &p.author),
+        ("license", &p.license),
+    ] {
+        if value.trim().is_empty() {
+            return Err(EvalError::Invalid(format!(
+                "{}: `provenance.{field}` es obligatorio (procedencia y licencia claras)",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_fake(path: &Path, fake: &FakeAnswer) -> Result<(), EvalError> {
+    let bad = |what: &str| EvalError::Invalid(format!("{}: [fake] {what}", path.display()));
+    if fake.scenario.is_empty()
+        || !fake
+            .scenario
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    {
+        return Err(bad("`scenario` inválido"));
+    }
+    if fake.scenario == "eval_write" {
+        let target = fake.path.as_deref().unwrap_or_default();
+        if !is_relative_file(target) {
+            return Err(bad(
+                "`path` debe ser relativo, sin `..` ni caracteres raros",
+            ));
+        }
+        if fake.text.is_none() {
+            return Err(bad("`eval_write` exige `text`"));
+        }
+    }
+    Ok(())
+}
+
+fn is_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+fn is_relative_file(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 200
+        && !s.starts_with('/')
+        && s.split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VALID: &str = r#"
+id = "caso"
+role = "dev"
+title = "t"
+body = "b"
+verify_cmd = "test -f x"
+
+[provenance]
+source = "sintético"
+author = "yo"
+license = "CC0-1.0"
+
+[fake]
+scenario = "eval_write"
+path = "dir/x"
+text = "hola"
+"#;
+
+    fn parse(text: &str) -> Result<Case, EvalError> {
+        parse_case(Path::new("evals/issues/caso.toml"), text)
+    }
+
+    #[test]
+    fn a_valid_case_loads_with_defaults() {
+        let case = parse(VALID).unwrap();
+        assert_eq!(case.max_attempts, 2);
+        assert_eq!(case.timeout_secs, 600);
+        assert_eq!(case.fake.unwrap().path.as_deref(), Some("dir/x"));
+    }
+
+    #[test]
+    fn a_case_without_license_or_source_is_rejected() {
+        for line in ["license = \"CC0-1.0\"", "source = \"sintético\""] {
+            let field = line.split(' ').next().unwrap();
+            let text = VALID.replace(line, &format!("{field} = \"  \""));
+            assert_ne!(text, VALID);
+            let err = parse(&text).unwrap_err().to_string();
+            assert!(err.contains(&format!("provenance.{field}")), "{err}");
+        }
+        let text = VALID.replace("license = \"CC0-1.0\"\n", "");
+        assert_ne!(text, VALID);
+        assert!(parse(&text).is_err());
+    }
+
+    #[test]
+    fn the_id_must_match_the_file_name() {
+        let text = VALID.replace("id = \"caso\"", "id = \"otro\"");
+        assert_ne!(text, VALID);
+        assert!(parse(&text).unwrap_err().to_string().contains("`id`"));
+    }
+
+    #[test]
+    fn a_case_without_verifier_is_rejected() {
+        let text = VALID.replace("verify_cmd = \"test -f x\"", "verify_cmd = \" \"");
+        assert_ne!(text, VALID);
+        assert!(parse(&text).unwrap_err().to_string().contains("verify_cmd"));
+    }
+
+    #[test]
+    fn the_fake_never_writes_outside_the_workdir() {
+        for target in ["/etc/x", "../x", "a/../x", "a//x", "a b", "./x", ""] {
+            let text = VALID.replace("path = \"dir/x\"", &format!("path = {target:?}"));
+            assert_ne!(text, VALID);
+            assert!(parse(&text).is_err(), "{target}");
+        }
+    }
+
+    #[test]
+    fn the_repo_set_loads() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../evals/issues");
+        let set = CaseSet::load(&dir).unwrap();
+        assert!(set.cases.len() >= 3);
+        assert_eq!(set.sha256.len(), 64);
+        assert!(!set.meta.provenance.license.is_empty());
+    }
+}

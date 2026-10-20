@@ -577,3 +577,4 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - endurecimiento de aprobaciones R3, H21 D1–D3 (ADR-0062, L-730+, 5481);
   - E13-S1 harness de evals (ADR-0063, L-740+, 5482);
   - E10-S4 diagnóstico de cache (ADR-0064, L-750+, 5483).
+- **Mergeada E13-S1** (QA ok, 955 tests, `just evals fake-host`: 6/8 entregados y dispersión 0 %). QA reservó flags peligrosas del perfil (`AK_DOCKER_BIN`, `AK_CREDENTIALS_DIR`, tokens y URLs). Pendientes en H27. Uso: semana 7 %, sesión 39 %.
