@@ -32,7 +32,7 @@ use ak_api::Scope;
 use ak_api::approvals::{Approval, ApprovalDecision, ApprovalPage, ApprovalStateDto, ApprovalVia};
 use ak_api::dto::{
     CreateIssue, DeadLetter, DeadLetterPage, Event, EventPage, Issue, IssuePage, IssueStateDto,
-    LedgerPage, Run, RunCacheDiagnosis, RunPage, Stats, StatsPeriodDto,
+    LedgerPage, Run, RunCacheDiagnosis, RunPage, SkillUsageReport, Stats, StatsPeriodDto,
 };
 use ak_api::error::ErrorBody;
 use ak_api::memory::{MemoryKindDto, MemoryPage, MemoryPurgeRequest, MemoryPurgeResult};
@@ -149,6 +149,9 @@ pub const USAGE: &str = "uso: akctl <subcomando> [--json]
                                            el comentario es la respuesta a un needs_human
   runs [--issue <id>] [--limit <n>]
   cache <run_id>
+  skills promote --dry-run [--role <r>] [--days <n>]
+                                           skills candidatas a L0 (> 80% de las corridas
+                                           medidas en la ventana, 30 días); promover es un PR
   stats [--period day|month|all]
   events replay [--after <seq>] [--kind <k>] [--limit <n>]
   approvals [--state requested|approved|rejected|expired|superseded|consumed] [--limit <n>]
@@ -231,6 +234,11 @@ pub enum Command {
     },
     /// Diagnóstico de cache de una corrida (E10-S4, ADR-0064).
     RunCache(Uuid),
+    /// Candidatas a promoción a L0 (E10-S2, ADR-0065). Siempre en seco: promover es un PR.
+    SkillsPromote {
+        role: Option<String>,
+        days: u32,
+    },
     Stats(StatsPeriodDto),
     EventsReplay {
         after: Option<i64>,
@@ -336,6 +344,7 @@ impl Command {
             | Self::ReopenIssue { .. }
             | Self::Runs { .. }
             | Self::RunCache(_)
+            | Self::SkillsPromote { .. }
             | Self::Stats(_)
             | Self::EventsReplay { .. }
             | Self::Approvals { .. }
@@ -589,6 +598,29 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, CliError> {
             [id] => Command::RunCache(parse_uuid(id, "run_id")?),
             _ => return Err(usage("uso: akctl cache <run_id>")),
         },
+        (Some("skills"), Some("promote")) => {
+            let rest: Vec<String> = args[2..]
+                .iter()
+                .filter(|a| a.as_str() != "--dry-run")
+                .cloned()
+                .collect();
+            if rest.len() == args.len() - 2 {
+                return Err(usage(
+                    "akctl skills promote solo corre con --dry-run: la promoción a L0 es un PR en roles/ (preload_skills)",
+                ));
+            }
+            let f = flags(&rest, &["--role", "--days"])?;
+            Command::SkillsPromote {
+                role: one(&f, "--role"),
+                days: match one(&f, "--days") {
+                    None => 30,
+                    Some(v) => match v.parse::<u32>() {
+                        Ok(n) if (1..=365).contains(&n) => n,
+                        _ => return Err(usage("--days debe ser un entero entre 1 y 365")),
+                    },
+                },
+            }
+        }
         (Some("stats"), _) => {
             let f = flags(&args[1..], &["--period"])?;
             Command::Stats(
@@ -1314,6 +1346,36 @@ pub fn render_status(report: &StatusReport) -> String {
     out
 }
 
+/// Candidatas a promoción (`akctl skills promote --dry-run`).
+pub fn render_skill_promotions(r: &SkillUsageReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Skills usadas en más del {}% de las corridas medidas (mínimo {}) en {} días:",
+        r.threshold_pct, r.min_runs, r.days
+    );
+    let mut any = false;
+    for role in &r.roles {
+        for s in role.skills.iter().filter(|s| s.promote) {
+            any = true;
+            let _ = writeln!(
+                out,
+                "  {}  {}  {}/{} ({}%)",
+                role.role, s.skill, s.runs, role.measured_runs, s.pct
+            );
+        }
+    }
+    if !any {
+        let _ = writeln!(out, "  (ninguna)");
+    } else {
+        let _ = writeln!(
+            out,
+            "Promover = PR en roles/ que agrega la skill a preload_skills (revisión humana)."
+        );
+    }
+    out
+}
+
 pub fn render_stats(s: &Stats) -> String {
     let mut out = String::new();
     let since = s
@@ -1557,6 +1619,18 @@ pub async fn run_api(api: &ApiClient, command: &Command, json: bool) -> Result<S
                 to_json(&d)
             } else {
                 Ok(render_cache(&d))
+            }
+        }
+        Command::SkillsPromote { role, days } => {
+            let mut query = vec![("days", days.to_string())];
+            if let Some(role) = role {
+                query.push(("role", role.clone()));
+            }
+            let report: SkillUsageReport = api.get("/v1/skills/usage", &query).await?;
+            if json {
+                to_json(&report)
+            } else {
+                Ok(render_skill_promotions(&report))
             }
         }
         Command::Stats(period) => {

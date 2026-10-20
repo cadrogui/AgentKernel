@@ -20,6 +20,7 @@ mod providers;
 mod render;
 mod role;
 mod section;
+mod skills;
 mod tokens;
 mod tools;
 
@@ -31,13 +32,18 @@ pub use memory::{ENTRIES_DIR, INDEX_FILE, MemoryItem, MemorySnapshot, is_safe_id
 pub use providers::MemoryPointer;
 pub use providers::{
     CoveredEvents, IssueTask, L0Provider, L1Provider, L2Provider, PreviousHandoff, ProjectBrief,
-    ProjectIdentity, RoleCharter, RoleIdentity, RoleTools, WorldFacts,
+    ProjectIdentity, RoleCharter, RoleIdentity, RoleSkills, RoleTools, SkillsDirectory, WorldFacts,
 };
 pub use render::{BreakpointPolicy, NoBreakpoints, PrefixBreakpoints, PromptBlock, RenderedPrompt};
 pub use role::{LayerBudgets, PREFIX_CEILING_TOKENS, RoleContext};
 pub use section::{
     EventInput, HumanExchange, Layer, PROJECT_FIELD_MAX_LEN, ProjectContext, RejectedField,
     Section, WakeContext, is_safe_project_field, neutralize,
+};
+pub use skills::{
+    MAX_SKILLS_PER_ROLE, SKILL_BODY_MAX_BYTES, SKILL_BODY_MAX_LINES, SKILL_DESCRIPTION_MAX_BYTES,
+    SKILL_FENCE_LABEL, SKILL_FILE, SKILL_INDEX_MAX_TOKENS, SKILL_NAME_MAX_LEN, SKILLS_DIR, Skill,
+    index_text as skill_index_text, is_valid_skill_name,
 };
 pub use tokens::{HeuristicEstimator, TokenEstimator};
 pub use tools::{

@@ -8,6 +8,7 @@ use serde::Deserialize;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::ContextError;
+use crate::skills::{self, MAX_SKILLS_PER_ROLE, SKILL_INDEX_MAX_TOKENS, SKILLS_DIR, Skill};
 use crate::tools::{self, ToolPlan, ToolSearch, ToolSelection, ToolsTable};
 
 /// Tope de L0 + L1 en tokens estimados (E10-S1: "los roles por defecto compilan L0+L1 en ≤ 15k").
@@ -60,6 +61,9 @@ pub struct RoleContext {
     /// `[agent] allow_needs_human` (ADR-0034 §4): suma a L0 la regla del marcador
     /// `AK-NEEDS-HUMAN`. Es del rol, así que L0 sigue idéntica para todos sus agentes.
     pub allow_needs_human: bool,
+    /// Skills del rol (E10-S2, ADR-0065), ordenadas por nombre: el índice va en L0 y el cuerpo
+    /// solo de las `preload`. Es del rol, así que L0 sigue idéntica para todos sus agentes.
+    pub skills: Vec<Skill>,
     /// `[context.tools]` (E10-S3, ADR-0066): cargadas de inicio y subconjunto fijo. `None` es el
     /// Null Object: todas las herramientas se cargan de inicio.
     pub tool_selection: Option<ToolSelection>,
@@ -103,6 +107,12 @@ struct ContextTable {
     charter: Option<String>,
     #[serde(default)]
     budgets: Option<LayerBudgets>,
+    /// Set fijo de skills del rol (E10-S2): `skills/<nombre>/SKILL.md` al lado del rol.
+    #[serde(default)]
+    skills: Vec<String>,
+    /// Skills promovidas: su cuerpo entra en L0 (cambio por PR en `roles/`).
+    #[serde(default)]
+    preload_skills: Vec<String>,
     #[serde(default)]
     tools: Option<ToolsTable>,
     #[serde(default)]
@@ -120,10 +130,24 @@ impl RoleContext {
             origin: origin.clone(),
             message: e.to_string(),
         })?;
-        Self::parse(&src, &origin)
+        let skills_dir = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(SKILLS_DIR);
+        Self::parse_with_skills(&src, &origin, Some(&skills_dir))
     }
 
+    /// Rol sin directorio de skills: si declara alguna, no carga.
     pub fn parse(src: &str, origin: &str) -> Result<Self, ContextError> {
+        Self::parse_with_skills(src, origin, None)
+    }
+
+    /// Rol cuyas skills están en `skills_dir/<nombre>/SKILL.md`.
+    pub fn parse_with_skills(
+        src: &str,
+        origin: &str,
+        skills_dir: Option<&Path>,
+    ) -> Result<Self, ContextError> {
         let invalid = |message: String| ContextError::Role {
             origin: origin.to_owned(),
             message,
@@ -155,19 +179,33 @@ impl RoleContext {
         let charter = file
             .context
             .charter
+            .clone()
             .map(|c| c.trim().nfc().collect::<String>())
             .filter(|c| !c.is_empty());
         let mut tools = file.tools;
         tools.sort();
         tools.dedup();
+        let skills = load_skills(&file.name, &file.context, &tools, skills_dir).map_err(invalid)?;
         let (tool_selection, max_tool_definition_tokens) =
             tools::validate(&file.name, &tools, file.context.tools).map_err(invalid)?;
+        // Sin búsqueda de herramientas solo existe `subset` (E10-S3): si `Read` queda afuera, los
+        // cuerpos bajo demanda no se pueden leer.
+        if let Some(selection) = &tool_selection
+            && skills.iter().any(|s| !s.preload)
+            && !selection.subset.iter().any(|t| t == "Read")
+        {
+            return Err(invalid(format!(
+                "rol {:?}: las skills bajo demanda se leen con `Read`, que no está en [context.tools].subset",
+                file.name
+            )));
+        }
         Ok(Self {
             name: file.name,
             tools,
             charter,
             budgets,
             allow_needs_human: file.agent.allow_needs_human,
+            skills,
             tool_selection,
             max_tool_definition_tokens,
             cache_hit_threshold_pct: file.context.cache_hit_threshold_pct,
@@ -181,6 +219,62 @@ impl RoleContext {
     pub fn tool_plan(&self, search: ToolSearch) -> ToolPlan {
         tools::plan(&self.tools, self.tool_selection.as_ref(), search)
     }
+}
+
+/// Set de skills del rol: sin repetidos, dentro del tope, `preload_skills` ⊆ `skills`, `Read`
+/// entre las herramientas si alguna se carga bajo demanda y el índice ≤ 1k tokens.
+fn load_skills(
+    role: &str,
+    context: &ContextTable,
+    tools: &[String],
+    dir: Option<&Path>,
+) -> Result<Vec<Skill>, String> {
+    if context.skills.is_empty() {
+        return match context.preload_skills.first() {
+            Some(name) => Err(format!(
+                "rol {role:?}: preload_skills nombra {name:?}, que no está en skills"
+            )),
+            None => Ok(Vec::new()),
+        };
+    }
+    let Some(dir) = dir else {
+        return Err(format!(
+            "rol {role:?}: declara skills pero no hay directorio de skills (cargar con load_file)"
+        ));
+    };
+    let mut names = context.skills.clone();
+    names.sort();
+    if let Some(w) = names.windows(2).find(|w| w[0] == w[1]) {
+        return Err(format!("rol {role:?}: la skill {:?} está repetida", w[0]));
+    }
+    if names.len() > MAX_SKILLS_PER_ROLE {
+        return Err(format!(
+            "rol {role:?}: {} skills superan el tope de {MAX_SKILLS_PER_ROLE}",
+            names.len()
+        ));
+    }
+    if let Some(name) = context.preload_skills.iter().find(|p| !names.contains(p)) {
+        return Err(format!(
+            "rol {role:?}: preload_skills nombra {name:?}, que no está en skills"
+        ));
+    }
+    let skills = names
+        .iter()
+        .map(|name| skills::load(dir, name, context.preload_skills.contains(name)))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("rol {role:?}: {e}"))?;
+    if skills.iter().any(|s| !s.preload) && !tools.iter().any(|t| t == "Read") {
+        return Err(format!(
+            "rol {role:?}: las skills bajo demanda se leen con `Read`, que no está en tools"
+        ));
+    }
+    let tokens = skills::index_tokens(&skills);
+    if tokens > SKILL_INDEX_MAX_TOKENS {
+        return Err(format!(
+            "rol {role:?}: el índice de skills estima {tokens} tokens (tope {SKILL_INDEX_MAX_TOKENS})"
+        ));
+    }
+    Ok(skills)
 }
 
 #[cfg(test)]

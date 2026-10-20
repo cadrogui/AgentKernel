@@ -9,7 +9,7 @@ use crate::ContextError;
 use crate::providers::MemoryPointer;
 use crate::providers::{
     CoveredEvents, IssueTask, L0Provider, L1Provider, L2Provider, PreviousHandoff, ProjectBrief,
-    ProjectIdentity, RoleCharter, RoleIdentity, RoleTools, WorldFacts,
+    ProjectIdentity, RoleCharter, RoleIdentity, RoleSkills, RoleTools, SkillsDirectory, WorldFacts,
 };
 use crate::role::RoleContext;
 use crate::section::{Layer, ProjectContext, Section, WakeContext};
@@ -250,10 +250,12 @@ impl ContextCompiler {
         Self::builder()
             .l0(RoleIdentity)
             .l0(RoleTools)
+            .l0(RoleSkills)
             .l0(RoleCharter)
             .l1(ProjectIdentity)
             .l1(ProjectBrief)
             .l2(IssueTask)
+            .l2(SkillsDirectory)
             .l2(PreviousHandoff)
             .l2(WorldFacts)
             .l2(MemoryPointer)

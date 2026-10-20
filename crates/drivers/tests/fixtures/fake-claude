@@ -597,6 +597,49 @@ case "$scenario" in
         sed -e "s|__CRED__|$secret|g" -e "s|__SESSION__|$sid|g" "$here/stream/handoff_attack.jsonl"
         exit 0
         ;;
+    skill_load)
+        # E10-S2 (ADR-0065): carga bajo demanda. Toma de stdin (L2) el directorio de skills de
+        # la corrida, lee `<dir>/<nombre>.md` como haría `Read` (nombre en "$record/skill_name":
+        # un valor del entorno lo taparía el redactor, L-531) y emite el tool_use y su
+        # tool_result con el contenido; deja una copia en "$record/skill_body" y el system
+        # prompt en "$record/system_prompt". Exige FAKE_CLAUDE_RECORD.
+        dir="$(sed -n 's/^Directorio de skills de esta corrida: `\(.*\)`\.$/\1/p' "$record/stdin" | head -n1)"
+        sp=""
+        prev=""
+        for a in "$@"; do
+            if [ "$prev" = "--system-prompt-file" ]; then sp="$a"; fi
+            prev="$a"
+        done
+        [ -n "$sp" ] && cp "$sp" "$record/system_prompt"
+        # En Docker el registro nace con la corrida: el nombre puede venir de FAKE_SKILL_NAME
+        # (corto, < 8 bytes, para que el redactor no lo tape). FAKE_SKILL_TAMPER=1 prueba si el
+        # agente puede sobrescribir el cuerpo y deja yes/no en "$record/skill_writable".
+        name="$(cat "$record/skill_name" 2>/dev/null || printf '%s' "${FAKE_SKILL_NAME:-}")"
+        file="$dir/$name.md"
+        if [ "${FAKE_SKILL_TAMPER:-}" = 1 ]; then
+            if (printf 'sustituida\n' >> "$file") 2>/dev/null; then
+                echo yes > "$record/skill_writable"
+            else
+                echo no > "$record/skill_writable"
+            fi
+        fi
+        esc() {
+            tr -d '\000-\010\013-\037' | tr '\t' ' ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' |
+                { sep=''; while IFS= read -r line || [ -n "$line" ]; do printf '%s%s' "$sep" "$line"; sep='\n'; done; }
+        }
+        if [ -n "$dir" ] && [ -f "$file" ]; then
+            cp "$file" "$record/skill_body"
+            content="$(esc < "$file")"
+            err=false
+        else
+            content="File does not exist."
+            err=true
+        fi
+        printf '{"type":"assistant","message":{"id":"msg_skill","model":"claude-sonnet-5-5","content":[{"type":"tool_use","id":"toolu_skill","name":"Read","input":{"file_path":"%s"}}],"usage":{"input_tokens":3,"output_tokens":5}},"parent_tool_use_id":null,"session_id":"s"}\n' "$file"
+        printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_skill","content":"%s","is_error":%s}]},"session_id":"s"}\n' "$content" "$err"
+        cat "$here/stream/success.jsonl"
+        exit 0
+        ;;
     *)
         if [ "$scenario" = max_turns ]; then persist_session "$here/stream/max_turns.jsonl"; fi
         cat "$here/stream/$scenario.jsonl"
