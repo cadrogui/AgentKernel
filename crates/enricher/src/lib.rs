@@ -944,3 +944,111 @@ pub fn from_stored(value: &Value) -> Option<IncidentPackage> {
         .ok()
         .filter(|p: &IncidentPackage| p.version == PACKAGE_VERSION)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn huge() -> IncidentPackage {
+        let id = EventId::from_uuid(uuid::Uuid::nil());
+        let t = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
+        // Cada carácter no ASCII cuenta como un token: 50 grupos de 200 ya pasan el tope.
+        let line = "ñ".repeat(200);
+        IncidentPackage {
+            version: PACKAGE_VERSION,
+            alert: AlertPart {
+                event_id: id,
+                source: "alertmanager".into(),
+                name: Some("X".into()),
+                severity: Some("critical".into()),
+                fingerprint: Some("fp".into()),
+                service: Some("api".into()),
+                env: None,
+                since: t,
+                labels: vec![("a".into(), "b".into())],
+                summary: None,
+                description: None,
+            },
+            runbook_refs: Vec::new(),
+            last_healthy: None,
+            recent_deploys: Vec::new(),
+            commits_since: t,
+            commits_since_last_healthy: (0..10)
+                .map(|_| CommitLine {
+                    repo: "acme/api".into(),
+                    head: None,
+                    message: Some("é".repeat(120)),
+                    commits: Some(1),
+                    git_ref: None,
+                    forced: false,
+                    at: t,
+                    event_id: id,
+                })
+                .collect(),
+            related_incidents: Vec::new(),
+            previous_issues: Vec::new(),
+            metrics_snapshot: MetricsPart {
+                status: SourceStatus::NoConfigurado,
+                query: None,
+                start: 0,
+                end: 0,
+                step: 15,
+                series: Vec::new(),
+                dropped: 0,
+            },
+            log_errors_deduped: LogsPart {
+                status: SourceStatus::Ok,
+                query: Some("q".into()),
+                lines: 500,
+                groups: (0..50)
+                    .map(|i| LogGroup {
+                        count: 10,
+                        line: format!("{i}{line}"),
+                    })
+                    .collect(),
+                dropped: 0,
+            },
+            trimmed: 0,
+        }
+    }
+
+    #[test]
+    fn oversized_packages_are_trimmed_to_the_cap_logs_first() {
+        let before = huge();
+        assert!(HeuristicEstimator.estimate(&render(&before)) > MAX_PACKAGE_TOKENS);
+        let (package, text, tokens) = fit(before);
+        assert!(tokens <= MAX_PACKAGE_TOKENS, "{tokens}");
+        assert_eq!(tokens, HeuristicEstimator.estimate(&text));
+        assert!(package.trimmed > 0);
+        assert!(package.log_errors_deduped.groups.len() < 50);
+        assert_eq!(
+            package.commits_since_last_healthy.len(),
+            10,
+            "los logs se recortan antes"
+        );
+        assert!(text.contains("paquete recortado"));
+        assert!(text.contains("grupos más no entraron"));
+    }
+
+    #[test]
+    fn window_is_bounded() {
+        let now = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
+        let (start, end, step) = window(now - chrono::Duration::hours(10), now);
+        assert_eq!((end - start, step), (MAX_WINDOW_SECS, 360));
+        let (start, end, step) = window(now + chrono::Duration::hours(1), now);
+        assert_eq!((end - start, step), (LOOKBACK_SECS, 60));
+        let (start, _, _) = window(now - chrono::Duration::minutes(5), now);
+        assert_eq!(now.timestamp() - start, 35 * 60);
+    }
+
+    #[test]
+    fn config_rejects_out_of_range_deadlines() {
+        let ms = Duration::from_millis;
+        assert!(EnrichConfig::new(None, None, None, ms(100), ms(9600)).is_err());
+        assert!(EnrichConfig::new(None, None, None, ms(5000), ms(4000)).is_err());
+        assert!(
+            EnrichConfig::new(None, None, Some("{job=\"x\"}".into()), ms(100), ms(200)).is_err()
+        );
+        assert!(EnrichConfig::new(None, None, None, ms(100), ms(200)).is_ok());
+    }
+}
