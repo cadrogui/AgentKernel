@@ -53,6 +53,7 @@ fn wake(title: &str, events: usize) -> WakeContext {
         skills_dir: None,
         world: None,
         incident: None,
+        memory: None,
     }
 }
 
@@ -533,4 +534,78 @@ fn checkpoint_and_status_rules_are_in_l0_for_every_agent_of_the_role() {
             .text
             .contains("`AK-STATUS: needs_context — <qué dato falta>`")
     );
+}
+
+/// E10-S5 (ADR-0037 §3): la memoria nunca entra en L0 ni en L1; en L2 solo va el puntero
+/// cercado, de 300 tokens como máximo. Un rol sin `memory = true` no tiene regla ni puntero.
+#[test]
+fn memory_pointer_goes_only_to_l2_fenced_and_bounded() {
+    use ak_context::{HeuristicEstimator, MemoryItem, MemorySnapshot, TokenEstimator};
+    use ak_domain::memory::{MemoryKind, MemoryProvenance};
+
+    let compiler = ContextCompiler::standard();
+    let src = "name = \"dev\"\ntools = [\"Bash\"]\n[context]\nmemory = true\n";
+    let role = RoleContext::parse(src, "t").unwrap();
+    assert!(role.memory);
+    let pinned = compiler.pin_l0(&role).unwrap();
+    let items = (0..200)
+        .map(|n| MemoryItem {
+            id: format!("0190a000-0000-7000-8000-{n:012}"),
+            kind: MemoryKind::Concern,
+            provenance: MemoryProvenance::Agent,
+            date: "2026-10-20".into(),
+            expires: "2027-01-18".into(),
+            source_run: "r".into(),
+            title: format!("titulo-secreto-{n} {}", "t".repeat(100)),
+            body: format!("CUERPO-DETALLE-{n}"),
+        })
+        .collect();
+    let snapshot = MemorySnapshot::new(
+        items,
+        "/ak/memory".into(),
+        "/workspace/memory/outbox".into(),
+    );
+    let mut with_memory = wake("Tarea", 0);
+    with_memory.memory = Some(snapshot.pointer());
+    let prompt = compiler
+        .compile(&role, &pinned, &project("org/r", "brief"), &with_memory)
+        .unwrap();
+    for layer in [&prompt.l0.text, &prompt.l1.text] {
+        assert!(!layer.contains("titulo-secreto"), "{layer}");
+        assert!(!layer.contains("/ak/memory"));
+    }
+    assert!(
+        prompt.l0.text.contains("# Memoria"),
+        "regla del outbox en L0"
+    );
+    assert!(
+        !prompt.l2.text.contains("CUERPO-DETALLE"),
+        "el detalle no va al prompt"
+    );
+    let start = prompt.l2.text.find("~~~~ dato:memoria").unwrap();
+    let end = prompt.l2.text.find("~~~~ fin:memoria").unwrap() + "~~~~ fin:memoria".len();
+    let heading = "# Memoria\n\n";
+    let section = &prompt.l2.text[start - heading.len()..end];
+    assert!(section.starts_with(heading));
+    assert!(section.contains("titulo-secreto-0"));
+    assert!(section.contains("/ak/memory/index.md"));
+    assert!(HeuristicEstimator.estimate(section) <= 300, "{section}");
+    // L0 es la misma con o sin entradas.
+    let empty = compiler
+        .compile(
+            &role,
+            &pinned,
+            &project("org/r", "brief"),
+            &wake("Tarea", 0),
+        )
+        .unwrap();
+    assert_eq!(empty.l0_hash, prompt.l0_hash);
+    assert!(!empty.l2.text.contains("dato:memoria"));
+
+    // Sin `memory = true`: ni regla en L0 ni sección en L2 (aunque llegara un puntero).
+    let plain = RoleContext::parse("name = \"dev\"\ntools = [\"Bash\"]\n", "t").unwrap();
+    assert!(!plain.memory);
+    let plain_pinned = compiler.pin_l0(&plain).unwrap();
+    assert!(!plain_pinned.layer.text.contains("# Memoria"));
+    assert_ne!(plain_pinned.hash, pinned.hash);
 }

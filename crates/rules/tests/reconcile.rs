@@ -350,6 +350,9 @@ async fn app_cannot_append_reserved_kinds_or_dedupe_keys(pool: PgPool) {
         // E3-S4: un agente no fabrica el resultado de su herramienta larga.
         ("tool.completed", format!("t:{victim}")),
         ("nada", format!("tool.completed:{victim}")),
+        // E10-S5: la purga de memoria es humana; `memory.rejected` sí lo emite la app.
+        ("memory.purged", format!("m:{victim}")),
+        ("nada", format!("memory.purged:{victim}")),
     ] {
         let mut e = unknown(kind);
         e.source = ak_domain::EventSource::Internal;
@@ -366,7 +369,7 @@ async fn app_cannot_append_reserved_kinds_or_dedupe_keys(pool: PgPool) {
             "SELECT count(*) FROM events
              WHERE kind LIKE 'bus.%' OR kind LIKE 'router.%' OR kind LIKE 'agent.%'
                 OR kind LIKE 'credential.%' OR kind LIKE 'broker.%' OR kind LIKE 'approval.%'
-                OR kind LIKE 'tool.%'
+                OR kind LIKE 'tool.%' OR kind = 'memory.purged'
                 OR dedupe_key LIKE 'router.%' OR dedupe_key LIKE 'agent.%'
                 OR dedupe_key LIKE 'credential.%' OR dedupe_key LIKE 'broker.%'
                 OR dedupe_key LIKE 'approval.%' OR dedupe_key LIKE 'tool.%'"

@@ -377,6 +377,13 @@ action = "ignore"
 reason = "herramientas largas (E3-S4, ADR-0057): el cierre reencola el issue en la base (tool_completed) y el resultado entra a L2 desde tool_jobs; kind reservado"
 
 [[rule]]
+name = "memory"
+kind = "memory.*"
+source = "internal"
+action = "ignore"
+reason = "memoria del rol (E10-S5, ADR-0037): memory.purged (humano, reservado) y memory.rejected (motivo, sin contenido) son auditoría; no despiertan a nadie"
+
+[[rule]]
 name = "merges"
 kind = "merge.*"
 source = "internal"

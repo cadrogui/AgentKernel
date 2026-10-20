@@ -61,6 +61,10 @@ pub struct Metrics {
     pub run_concerns_total: IntCounterVec,
     /// Decisiones de la política resume vs handoff por rol, modo y motivo (E4-S4, ADR-0051).
     pub session_decisions_total: IntCounterVec,
+    /// Entradas de memoria guardadas, por rol y `kind` (E10-S5, ADR-0037).
+    pub memory_entries_total: IntCounterVec,
+    /// Notas del outbox y entradas de memoria descartadas, por rol y motivo (E10-S5).
+    pub memory_dropped_total: IntCounterVec,
 }
 
 impl Metrics {
@@ -206,6 +210,20 @@ impl Metrics {
                 ),
                 &["role", "mode", "reason"],
             )?,
+            memory_entries_total: IntCounterVec::new(
+                Opts::new(
+                    "memory_entries_total",
+                    "Entradas de memoria guardadas (sin LLM), por rol y kind.",
+                ),
+                &["role", "kind"],
+            )?,
+            memory_dropped_total: IntCounterVec::new(
+                Opts::new(
+                    "memory_dropped_total",
+                    "Notas del outbox y entradas de memoria descartadas, por rol y motivo.",
+                ),
+                &["role", "reason"],
+            )?,
             registry,
         };
         metrics.register_all()?;
@@ -258,6 +276,8 @@ impl Metrics {
         r.register(Box::new(self.agent_blocked_total.clone()))?;
         r.register(Box::new(self.run_concerns_total.clone()))?;
         r.register(Box::new(self.session_decisions_total.clone()))?;
+        r.register(Box::new(self.memory_entries_total.clone()))?;
+        r.register(Box::new(self.memory_dropped_total.clone()))?;
         Ok(())
     }
 

@@ -10,6 +10,7 @@ mod ids;
 mod issue;
 mod job;
 mod machine;
+pub mod memory;
 mod objective;
 mod planning;
 mod prefix;
