@@ -122,6 +122,10 @@ fn args_declare_the_run_tool_plan_and_cli_tool_search_is_off() {
     let mut s = common::scenario("success");
     s.request.tools = vec!["Bash".into(), "Read".into()];
     s.request.env.set(ak_drivers::TOOL_SEARCH_ENV, "true");
+    // Tampoco una credencial del broker con ese nombre (entran después del filtro).
+    s.request
+        .credentials
+        .set(ak_drivers::TOOL_SEARCH_ENV, "auto:1");
     dev_profile().run(&s.request);
     let argv = common::read(&s.record, "argv");
     let args: Vec<&str> = argv.lines().collect();

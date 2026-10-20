@@ -450,10 +450,6 @@ impl Harness for ClaudeCodeCli {
     ) -> RunResult {
         let mut env = request.env.clone();
         provider.prepare_env(&mut env);
-        // La CLI difiere por su cuenta algunas herramientas (y las de MCP) detrás de su propia
-        // búsqueda si la variable no está. Sin verificarlo con la CLI real, viaja exactamente
-        // `--tools` (ADR-0066); ni el agente ni `AK_AGENT_ENV` lo cambian.
-        env.set(TOOL_SEARCH_ENV, "false");
         // Las credenciales del broker entran después del filtro del proveedor: la lista negra
         // de nombres la aplica el catálogo (ADR-0048) y, además, el proveedor (ADR-0059).
         for (name, value) in request.credentials.iter() {
@@ -461,6 +457,10 @@ impl Harness for ClaudeCodeCli {
                 env.set(name, value);
             }
         }
+        // La CLI difiere por su cuenta algunas herramientas (y las de MCP) detrás de su propia
+        // búsqueda si la variable no está. Sin verificarlo con la CLI real, viaja exactamente
+        // `--tools` (ADR-0066); ni el agente, ni `AK_AGENT_ENV`, ni una credencial lo cambian.
+        env.set(TOOL_SEARCH_ENV, "false");
         let redactor = request.redactor();
         let mut result = self.execute(spec, request, &env, &redactor);
         // Se redacta con el entorno completo del pedido, también lo que el proveedor quitó:

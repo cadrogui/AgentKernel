@@ -119,9 +119,11 @@ pub(crate) fn definition_tokens(tools: &[String]) -> u32 {
 }
 
 /// Nombre que puede ir en `--tools`/`--allowedTools` (lista separada por comas): sin comas,
-/// espacios ni controles.
+/// espacios ni controles, y sin `-` inicial (la lista ordenada empezaría por él y la CLI lo
+/// leería como otra opción).
 fn valid_tool_name(name: &str) -> bool {
     !name.is_empty()
+        && !name.starts_with('-')
         && name.len() <= 128
         && !name
             .chars()
@@ -142,7 +144,7 @@ pub(crate) fn validate(
 ) -> Result<(Option<ToolSelection>, u32), String> {
     if let Some(bad) = tools.iter().find(|t| !valid_tool_name(t)) {
         return Err(format!(
-            "rol {role:?}: nombre de herramienta inválido {bad:?} (sin comas, espacios ni controles)"
+            "rol {role:?}: nombre de herramienta inválido {bad:?} (sin comas, espacios, controles ni `-` inicial)"
         ));
     }
     let table = table.unwrap_or_default();

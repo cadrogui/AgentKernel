@@ -191,6 +191,14 @@ fn invalid_selections_do_not_load() {
     assert!(RoleContext::parse(&role_src(&comma, ""), "t").is_err());
     let space = vec!["Bash".to_owned(), "Read Write".to_owned()];
     assert!(RoleContext::parse(&role_src(&space, ""), "t").is_err());
+    // Un `-` inicial quedaría primero en la lista ordenada y la CLI lo leería como opción.
+    let flag = vec![
+        "Bash".to_owned(),
+        "--dangerously-skip-permissions".to_owned(),
+    ];
+    assert!(RoleContext::parse(&role_src(&flag, ""), "t").is_err());
+    let empty = vec!["Bash".to_owned(), String::new()];
+    assert!(RoleContext::parse(&role_src(&empty, ""), "t").is_err());
     // El válido de referencia carga.
     assert!(RoleContext::parse(&role_src(&tools, TABLE), "t").is_ok());
 }
