@@ -1722,3 +1722,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: en QA con cuota justa, tras una falla de `just test`, repetir aislado lo que falló y correr el resto con `cargo test --workspace --all-targets --no-fail-fast` (más el doc-test y la prueba de mutación de la receta), en vez de repetir `just test` a ciegas.
 - Trigger: `just test` termina con `exit 101` y el conteo de tests es mucho menor que el habitual.
 - Aplicaciones: 1 (QA E3-S4)
+
+### L-750 · Un helper de test compartido trae datos que el test nuevo no esperaba · 2026-10-20 · estado: ACTIVA
+- Síntoma (E10-S4): el test de `akctl cache` esperaba `not_measured` (sin asientos) y recibió un ratio de 0,90. El helper `leased_with_run` de `crates/cli/tests/akctl.rs` también asienta una entrada en el ledger.
+- Causa raíz: tomé el helper por su nombre ("arrendado con corrida") sin leer qué más inserta.
+- Regla: antes de afirmar en un test un dato derivado (ratio, conteos, estado) sobre filas de un helper compartido, leer el cuerpo del helper o afirmar solo lo que el test mismo escribió.
+- Trigger: un test nuevo que reusa `leased_with_run`, `delivered_issue` o parecidos y afirma sobre el ledger, eventos o contadores.
+- Aplicaciones: 1 (E10-S4)
+
+### L-751 · `pub mod cache;` chocó con un `use ak_store::cache` del mismo archivo · 2026-10-20 · estado: ACTIVA
+- Síntoma (E10-S4): al agregar `pub mod cache;` a `crates/scheduler/src/lib.rs`, la compilación falló con `E0255` y errores de funciones inexistentes en `cache`: el `lib.rs` ya importaba `ak_store::cache` con ese nombre.
+- Causa raíz: elegí el nombre del módulo sin buscar si el nombre ya estaba en uso en el archivo.
+- Regla: antes de declarar un módulo nuevo en un `lib.rs` grande, `grep -n "\b<nombre>\b"` en ese archivo; si el nombre ya es un import, usar otro (aquí `cache_health`).
+- Trigger: agregar `mod <x>;` a `crates/scheduler/src/lib.rs`, `crates/ak-worker/src/lib.rs` u otro archivo de más de 1000 líneas.
+- Aplicaciones: 1 (E10-S4)
