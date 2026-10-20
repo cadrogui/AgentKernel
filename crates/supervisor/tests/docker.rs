@@ -98,6 +98,7 @@ fn role(launcher: Arc<DockerLauncher>, auth: &str) -> Role {
         ]
         .map(str::to_owned)
         .to_vec(),
+        own_loop: ak_drivers::OwnLoopConfig::default(),
     });
     factory
         .load_role_file(&fixtures().join("roles/dev_subscription.toml"))
@@ -152,6 +153,9 @@ fn run(scenario: &str, extra: &[(&str, &str)], timeout: Duration) -> Run {
         settings_file: Path::new(CONTAINER_INPUT).join("settings.json"),
         mcp_config: None,
         tools: vec!["Bash".into(), "Read".into()],
+        deferred_tools: Vec::new(),
+        pep: None,
+        rtk_hook: None,
         task: "Actualizar el título del README".into(),
         resume_session: None,
         env,

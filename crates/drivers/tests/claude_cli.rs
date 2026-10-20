@@ -337,6 +337,7 @@ fn missing_binary_is_a_failed_run_not_a_panic() {
         launcher: std::sync::Arc::new(ak_drivers::HostLauncher),
         probe_env: base_env(),
         allowed_env: common::test_allowed_env(),
+        own_loop: ak_drivers::OwnLoopConfig::default(),
     });
     let role = factory
         .load_role_file(&fixtures().join("roles/dev_subscription.toml"))

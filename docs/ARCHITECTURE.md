@@ -361,7 +361,7 @@ Dónde corre la CLI lo decide un `Launcher` (ADR-0019): `HostLauncher` (grupo de
 
 Decoradores (E4-S3, ADR-0030): el worker no llama al perfil directo sino a `ExecutionStack`, cadena fija `MeteringDecorator` (asiento siempre por un `LedgerSink`; único productor de `MeteredRun`, el tipo que acepta el worker) → `TelemetryDecorator` → `BudgetGuardDecorator` (`BudgetGate::remaining`, chequeo previo y corte al cerrar el turno que agota el presupuesto: `RunOutcome::AbortedBudget` con handoff) → `RetryDecorator` (`Api{overloaded|server_error}` → `RunResult::retry` + handoff; nunca reintenta dentro de la corrida) → `HandoffDecorator` (toda corrida sale con handoff, E4-S4, ADR-0051) → `RedactionDecorator` → perfil. `RunRequest::on_turn` recibe cada turno del loop principal al cerrar (tool_result siguiente, mensaje nuevo o `result`).
 
-Bridge: `Harness { ClaudeCodeCli, OwnLoop }` × `ProviderAdapter { Subscription, AnthropicApi, Bedrock, Vertex, Foundry, OpenAICompat, Local }`. La fábrica rechaza combinaciones inválidas (suscripción solo con la CLI y solo para el tenant interno).
+Bridge: `Harness { ClaudeCodeCli, OwnLoop }` × `ProviderAdapter { Subscription, AnthropicApi, Bedrock, Vertex, Foundry, OpenAICompat, Local }`. La fábrica rechaza combinaciones inválidas (suscripción solo con la CLI y solo para el tenant interno). Implementadas hoy: CLI × {suscripción, API de Anthropic} y loop propio × API de Anthropic (ADR-0069, apagado salvo `[own_loop] enabled` en `policies/own_loop.toml`); el loop propio con Bedrock, Vertex, Foundry, OpenAI-compatible o local es `NotImplemented`.
 
 Implementados: CLI + `Subscription` (E4-S5) y CLI + `AnthropicApi` (E4-S7, ADR-0059), el perfil del failover crítico. El perfil API declara `api_key_credential` (credencial del broker con `kind = "anthropic_api_key"`): el worker la pide solo en corridas de ese perfil y la inyecta como `ANTHROPIC_API_KEY`. `ProviderAdapter::admits_credential` filtra en el arnés lo que llega del broker: la suscripción nunca admite un nombre que cambie de proveedor. La API saca del entorno el login de la suscripción (`CLAUDE_CODE_OAUTH_TOKEN`) y se valoriza con la tabla de precios. Cuándo corre por la API lo decide el SQL del checkout (`quota_failover_denial` dentro de `job_dispatchable`): solo un job `critical` con el hold de cuota `exhausted`, con perfil API, con presupuesto que cubra la estimación y dentro de `max_runs_per_hold` por tramo de hold. La corrida queda con `runs.profile = {name, reason: "quota_failover"}`, una fila en `quota_failovers` y `quota.failover`.
 
@@ -647,7 +647,7 @@ Implementación (E6-S1, `ak-policy`, puro): `Classifier::classify_command` parte
 ### 10.2 PDP y PEP
 
 - PDP: `cedar-policy` evalúa (principal=rol, action, resource=recurso+entorno, context=riesgo, approval_id).
-- PEP en el loop propio: interceptor de tool calls antes de ejecutar.
+- PEP en el loop propio: interceptor de tool calls antes de ejecutar, en el host, con el mismo `decide_hook` y el mismo log que el hook de la CLI (ADR-0069).
 - PEP en Claude Code CLI: hook PreToolUse que llama a `akctl policy check` (local, determinista) y bloquea con mensaje.
 - Las políticas se versionan en `policies/*.cedar` con fixtures de autorización en CI.
 

@@ -1,0 +1,24 @@
+# ============================================================================
+# BORRADOR · PENDIENTE DE REVISIÓN HUMANA (invariante 7, CODEOWNERS)
+# Lo propuso el agente de E11-S1 (ADR-0069). Para usarlo, copiarlo a
+# `policies/own_loop.toml` por PR revisado (o apuntar `AK_OWN_LOOP_FILE`).
+# ============================================================================
+#
+# Arnés de loop propio: la plataforma conduce el loop contra la Messages API de
+# Anthropic y factura por token con la tabla de precios. Sin este archivo, o con
+# `enabled = false`, un rol que declare un perfil `harness = "own_loop"` no carga
+# (el worker no arranca). Encenderlo exige además, por PR: un perfil
+# `own_loop` + `anthropic_api` con `api_key_credential` en el rol (D6), la
+# credencial `anthropic_api_key` en `policies/credentials.toml` con su permiso
+# en `credentials.cedar`, y un presupuesto que alcance al rol (E5-S2).
+
+[own_loop]
+enabled = false
+# `https://`, o `http://` solo a 127.0.0.1, localhost o [::1] (servidores de prueba).
+api_url = "https://api.anthropic.com"
+# `max_tokens` de cada llamada (1..128000).
+max_tokens = 32000
+# Tope de cada herramienta en segundos (1..3600).
+tool_timeout_secs = 300
+# Tope de la salida de cada herramienta; se recorta en el sandbox (1 KiB..1 MiB).
+max_tool_output_bytes = 32768

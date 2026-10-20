@@ -2039,7 +2039,6 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un `matches!(c, '\u{200B}'..` o `is_bidi` nuevo fuera de `ak_domain`.
 - Aplicaciones: 1 (QA E10-S5)
 
-<<<<<<< HEAD
 ### L-920 · Una forja nueva trae kinds genéricos que nadie rutea · 2026-10-20 · estado: ACTIVA
 - Síntoma (E12-S1): `every_ingress_snapshot_is_routed`, extendido a los snapshots de GitLab, falló con `wiki_page.create` en `Unmatched`. Las reglas espejo cubrían MR, notas, pipelines y pushes, pero el fixture genérico (`<object_kind>.<acción>`) no tenía regla ni `ignore`.
 - Causa raíz: se copiaron las reglas de GitHub con `source = "gitlab"` mirando la tabla y no lo que produce el ingress; GitHub tiene su `star.*` explícito y GitLab necesitaba su equivalente.
@@ -2060,7 +2059,56 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: antes de espejar una regla de una forja a otra, verificar en un fixture real que el campo de la huella (`subject.pr`) viene en ese webhook; si no viene, el dato se lleva en el evento que sí lo trae (aquí `failed_jobs` en el pipeline) y la limitación va al ADR y al README como requisito operativo.
 - Trigger: una regla con `fingerprint`/`issue` copiada para otra fuente.
 - Aplicaciones: 1 (E12-S1)
-=======
+
+### L-900 · Un arnés nuevo que relaja la regla del arnés viejo deja otra lista de credenciales sin la clave · 2026-10-20 · estado: ACTIVA
+- Síntoma (E11-S1): el e2e del loop propio terminó `credential_denied` sin ningún evento ni log visible: el worker no había armado el broker porque solo juntaba la `api_key_credential` de `Role::api_profile()`, y al acotar ese perfil a la CLI (ADR-0059 → `is_failover_api`) la clave del perfil `own_loop` quedó fuera de la lista.
+- Causa raíz: la misma pregunta ("qué credenciales puede pedir este rol") se respondía en dos lugares con criterios distintos (`api_key_credential()` por proveedor y `build_broker` por perfil de failover).
+- Regla: al acotar una función que identifica un perfil (`api_profile`), buscar todos sus usos y separar los que preguntan "el perfil de failover" de los que preguntan "cualquier perfil con clave"; el broker conoce la clave de todo perfil que la declare.
+- Trigger: cambiar el predicado de `api_profile`, `is_api_profile` o cualquier helper que filtre perfiles por proveedor.
+- Aplicaciones: 1
+
+### L-901 · El servidor de herramientas en su propio grupo deja huérfanos que matar el grupo del arnés no alcanza · 2026-10-20 · estado: ACTIVA
+- Síntoma (E11-S1): para poder cortar una herramienta por su tope sin matar al servidor, cada comando corre en su propio grupo (`setpgid`); en modo host, matar el grupo del servidor al final de la corrida dejaba vivos un `sleep` en segundo plano o la herramienta colgada.
+- Causa raíz: `HostLauncher::kill` mata un grupo; los grupos de las herramientas son otros.
+- Regla: un proceso del sandbox que crea grupos propios avisa cada `pgid` al arnés por su canal y el arnés los mata junto con el suyo (solo en modo host; en Docker basta el contenedor). Test: un proceso en segundo plano no sobrevive a la corrida (`kill -0` falla).
+- Trigger: un `setpgid`/`setsid` nuevo dentro de algo que lanza el `Launcher`.
+- Aplicaciones: 1
+
+### L-902 · El JSON que llega a perl como bytes se decodifica dos veces si el decodificador no es `utf8` · 2026-10-20 · estado: ACTIVA
+- Síntoma (E11-S1): `Write` con "ñ" escribió 4 bytes (`Ã±`) en lugar de 2.
+- Causa raíz: `JSON::PP->new->ascii` trata cada byte de la línea de stdin como un carácter; después `utf8::encode` codificó de nuevo.
+- Regla: en perl, lo que llega por un pipe se decodifica con `JSON::PP->new->utf8` y lo que sale se codifica con `->ascii` (escapa todo lo no ASCII); probar el servidor con un carácter no ASCII ida y vuelta.
+- Trigger: un script perl nuevo que lee o escribe JSON por stdin/stdout.
+- Aplicaciones: 1
+
+### L-930 · Una llamada al modelo que se corta a mitad del stream no dejaba asiento · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de E11-S1): con un error dentro del stream, el tope de la corrida o una cancelación después de `message_start`, el loop propio devolvía la falla y la traza no tenía ningún `assistant`: la entrada y la escritura de cache ya cobradas no llegaban al ledger (invariante 3). Los tests de corte solo miraban el `outcome`.
+- Causa raíz: el mensaje se armaba completo antes de emitir nada; el uso parcial vivía solo dentro del hilo de la llamada, que en un corte se abandona.
+- Regla: el cliente de un modelo publica el uso apenas lo recibe (`message_start`, cada `message_delta`) en un lugar que el que llama lee aunque la llamada falle o se abandone, y el arnés asienta ese parcial. Todo test de corte (5xx a mitad, timeout, cancelación) afirma también `usage.turns` y el asiento, no solo el `outcome`.
+- Trigger: un cliente nuevo de un modelo con streaming, o un camino de error en un arnés.
+- Aplicaciones: 1
+
+### L-931 · Un `Read` por líneas sin tope por línea se come la memoria con `/dev/zero` o un archivo sin saltos · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de E11-S1): `Read` de un archivo de 200 MB sin `\n` llevó el servidor de herramientas a 412 MB de RSS y devolvió salida vacía; `/dev/zero` no termina nunca y un FIFO cuelga el servidor hasta el tope.
+- Causa raíz: `<$fh>` lee la línea entera antes de mirar `max_output`; no se miraba el tipo de archivo.
+- Regla: las herramientas de archivo solo operan sobre archivos regulares (`-f`) y leen por bloques con el tope aplicado a la línea en curso; probar con una línea más grande que el tope midiendo el RSS (`/usr/bin/time -l`).
+- Trigger: código que lee un archivo que elige el agente (servidor de herramientas, guardas, PEP).
+- Aplicaciones: 1
+
+### L-932 · Un aviso de `pgid` por un canal que la herramienta puede alcanzar es una orden de matar · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de E11-S1): el arnés mataba al final de la corrida todo `pgid` que leyera en el stdout del servidor; en modo host una herramienta que alcance ese pipe podía anotar el grupo del worker.
+- Causa raíz: el aviso se trató como dato confiable y el riesgo residual del ADR solo pensaba en forjar respuestas.
+- Regla: todo identificador de proceso que llega por un canal del sandbox se valida antes de usarlo para matar (> 1, distinto del grupo propio) y el ADR lo nombra como residual. Un `Drop` del dueño de esos grupos los mata si la corrida entra en pánico.
+- Trigger: un `kill` con un id que no generó el host.
+- Aplicaciones: 1
+
+### L-933 · Clasificar un error de lectura por su texto convierte el tope en un 5xx reintentable · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de E11-S1): con `message_start` ya recibido y la API colgada, la corrida terminaba a veces `Api{server_error}` ("el stream se cortó") en lugar de `Timeout`; el `RetryDecorator` la habría reintentado. Solo bajo la carga de `just test`.
+- Causa raíz: el timeout de reqwest (igual al tope restante) vencía antes que el chequeo del loop, y el `io::Error` del cuerpo no siempre dice "timed out".
+- Regla: un corte de lectura se clasifica por el tiempo transcurrido contra el tope de la llamada (con margen), no por el texto del error; el test de tope cubre la respuesta a medio camino, no solo una API que no contesta.
+- Trigger: `map_err` sobre un error de E/S de un cliente HTTP que decide reintento o tope.
+- Aplicaciones: 1
+
 ### L-912 · Resolver un conflicto "quedan los dos" concatenando perdió un atributo compartido · 2026-10-20 · estado: ACTIVA
 - Síntoma (merge de main en E12-S2): `ContextTable` quedó con `#[serde(default)] incident` y `memory` sin el atributo; todo rol con `[context]` sin `memory` dejó de cargar (`missing field memory`). Lo vio `just test`, no `cargo check`.
 - Causa raíz: git dejó fuera del conflicto la línea común `#[serde(default)]` que precedía al campo de cada rama; concatenar las dos mitades se la dio solo a la primera.
@@ -2074,4 +2122,3 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: toda consulta a una fuente externa cuyo texto no escribió la plataforma (PromQL, LogQL, SQL) manda también el plazo del lado del servidor (`timeout` en Prometheus y Loki) igual al del cliente, y el test del falso lo afirma.
 - Trigger: un `query`/`query_range` nuevo con un parámetro que sale de un evento de ingress.
 - Aplicaciones: 1 (QA E12-S2)
->>>>>>> main

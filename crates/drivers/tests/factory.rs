@@ -6,7 +6,7 @@ use ak_domain::TenantId;
 use ak_drivers::{
     ExecutionPort, FactoryError, HarnessKind, ProfileSpec, PromptLayer, ProviderKind,
 };
-use common::{factory_for, fixtures, internal_tenant};
+use common::{factory_for, fixtures, internal_tenant, own_loop_factory};
 use uuid::Uuid;
 
 fn spec(name: &str, harness: HarnessKind, provider: ProviderKind) -> ProfileSpec {
@@ -88,13 +88,69 @@ fn valid_but_unimplemented_combinations_fail_explicitly() {
         matches!(err, FactoryError::NotImplemented { .. }),
         "{err:?}"
     );
+    // Loop propio apagado (por defecto): no carga, con cualquier proveedor (ADR-0069).
     let err = factory
-        .build(spec("p", HarnessKind::OwnLoop, ProviderKind::Local), "test")
+        .build(
+            spec("p", HarnessKind::OwnLoop, ProviderKind::AnthropicApi),
+            "test",
+        )
         .unwrap_err();
     assert!(
-        matches!(err, FactoryError::NotImplemented { .. }),
+        matches!(err, FactoryError::OwnLoopDisabled { .. }),
         "{err:?}"
     );
+    let on = own_loop_factory("http://127.0.0.1:9");
+    for provider in [
+        ProviderKind::Local,
+        ProviderKind::Bedrock,
+        ProviderKind::OpenaiCompat,
+    ] {
+        let err = on
+            .build(spec("p", HarnessKind::OwnLoop, provider), "test")
+            .unwrap_err();
+        assert!(
+            matches!(err, FactoryError::NotImplemented { .. }),
+            "{err:?}"
+        );
+    }
+}
+
+#[test]
+fn own_loop_with_the_api_controls_cache_and_tool_search_and_can_be_primary() {
+    let factory = own_loop_factory("http://127.0.0.1:9");
+    let profile = factory
+        .build(
+            spec("loop", HarnessKind::OwnLoop, ProviderKind::AnthropicApi),
+            "test",
+        )
+        .unwrap();
+    let caps = profile.capabilities();
+    assert!(caps.tool_search && caps.prompt_cache_breakpoints && caps.cache_ttl_1h);
+    assert!(!profile.spec().is_failover_api());
+    // La CLI con la API sigue sin controlar nada (los decide la CLI).
+    let cli = factory
+        .build(
+            spec(
+                "cli",
+                HarnessKind::ClaudeCodeCli,
+                ProviderKind::AnthropicApi,
+            ),
+            "test",
+        )
+        .unwrap();
+    assert_eq!(cli.capabilities(), ak_drivers::Capabilities::NONE);
+    // Principal: el loop propio sí (lo habilitó un humano); la CLI por la API no (ADR-0059).
+    let role = |harness: &str| {
+        format!(
+            "name = \"dev\"\ntools = [\"Read\"]\n[[profiles]]\nname = \"p\"\nharness = \"{harness}\"\nprovider = \"anthropic_api\"\nmodel = \"claude-opus-5-5\"\nmax_turns = 5\napi_key_credential = \"anthropic-api\"\n"
+        )
+    };
+    let loaded = factory.load_role_str(&role("own_loop"), "r.toml").unwrap();
+    assert!(loaded.api_profile().is_none());
+    assert!(matches!(
+        factory.load_role_str(&role("claude_code_cli"), "r.toml"),
+        Err(FactoryError::Parse { .. })
+    ));
 }
 
 #[test]

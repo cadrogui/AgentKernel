@@ -89,6 +89,16 @@ pub struct RunRequest {
     /// Herramientas que la corrida declara y permite (`--tools` y `--allowedTools`): el plan de
     /// herramientas del rol para la capacidad del perfil (E10-S3, ADR-0066), no `tools` entero.
     pub tools: Vec<String>,
+    /// Las de `tools` que viajan diferidas (`defer_loading`) en un perfil con búsqueda de
+    /// herramientas (ADR-0066 §6). La CLI no las distingue: las declara todas.
+    pub deferred_tools: Vec<String>,
+    /// PEP en el host del loop propio (E11-S1, ADR-0069): `policies_dir` y `log_file` son rutas
+    /// del host; `cwd`, la del agente. Sin él, el loop propio no ejecuta ninguna herramienta. La
+    /// CLI usa el hook de sus settings (ADR-0045) e ignora este campo.
+    pub pep: Option<ak_policy::pep::PepConfig>,
+    /// Hook de RTK tal como lo ve el sandbox (solo en docker, ADR-0029). Lo usa el loop propio
+    /// para el `Bash` de sus herramientas; la CLI lo lee de sus settings.
+    pub rtk_hook: Option<PathBuf>,
     /// Instrucción de la tarea. Va por stdin, no por argumentos.
     pub task: String,
     pub resume_session: Option<String>,
