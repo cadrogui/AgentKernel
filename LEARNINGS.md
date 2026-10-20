@@ -1814,3 +1814,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: un control de "una vez" sobre un archivo lleva lock exclusivo entre la lectura y la escritura, o se declara como residual con el escenario de paralelo explícito.
 - Trigger: un hook o binario que se lanza por llamada y decide según lo que dejaron las llamadas anteriores.
 - Aplicaciones: 1 (QA H21)
+
+### L-830 · Un valor que el arnés fija por seguridad va después de todo lo que escribe el entorno · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de E10-S3): el arnés fijaba `ENABLE_TOOL_SEARCH=false` después del filtro del proveedor pero antes de las credenciales del broker, así que una credencial con ese nombre lo pisaba. Además, la validación de nombres de herramienta dejaba pasar un `-` inicial, que queda primero en la lista ordenada de `--tools` y la CLI leería como opción.
+- Causa raíz: se pensó en el agente y en `AK_AGENT_ENV` como únicas fuentes del entorno, y en comas y espacios como únicos separadores; el orden de escritura y la forma de parsear argv de la CLI no se revisaron.
+- Regla: lo que el arnés impone en el entorno del proceso se escribe en el último paso antes de lanzar, con un test que lo intente pisar desde cada fuente (env del pedido, `AK_AGENT_ENV`, credenciales). Un valor que va como argumento de una opción de la CLI se valida también contra `-` inicial.
+- Trigger: un `env.set` nuevo en un arnés, o un dato del rol que termina en argv.
+- Aplicaciones: 1 (QA E10-S3)
