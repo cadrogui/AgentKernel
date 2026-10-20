@@ -335,6 +335,55 @@ async fn refuses_to_start_with_a_key_that_can_operate_or_approve(pool: PgPool) {
     assert!(fake.sends().is_empty(), "no avisó nada");
 }
 
+/// H21-D6, falla cerrado: un scope que el adaptador no conoce (la API lo agregó después) no
+/// pasa, y sin API que conteste tampoco arranca.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn refuses_unknown_scopes_and_an_unreachable_api(pool: PgPool) {
+    let fake = Fake::start().await;
+    let api = Api::start(&pool).await;
+    async fn whoami() -> axum::Json<Value> {
+        axum::Json(
+            json!({ "key_prefix": "0123456789abcdef", "owner": "x", "scopes": ["read", "admin"] }),
+        )
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = axum::Router::new().route("/v1/whoami", axum::routing::get(whoami));
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut config = api.config(&fake, &CHATS, Start::After(0));
+    config.api_url = base;
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        ak_channels_telegram::run(config, std::future::pending()),
+    )
+    .await
+    .expect("falla al arrancar")
+    .unwrap_err();
+    assert!(
+        matches!(&err, ak_channels_telegram::RunError::ForbiddenScope { scope, .. } if scope == "admin"),
+        "{err}"
+    );
+
+    // Puerto cerrado: un listener que se suelta antes de usarlo.
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_base = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let mut config = api.config(&fake, &CHATS, Start::After(0));
+    config.api_url = closed_base;
+    let err = tokio::time::timeout(
+        Duration::from_secs(30),
+        ak_channels_telegram::run(config, std::future::pending()),
+    )
+    .await
+    .expect("falla al arrancar, no reintenta para siempre")
+    .unwrap_err();
+    assert!(
+        matches!(err, ak_channels_telegram::RunError::Api(_)),
+        "{err}"
+    );
+    assert!(fake.sends().is_empty(), "no avisó nada");
+}
+
 /// Criterio 3 de E7-S6: un 429 con `retry_after: 3` hace esperar al menos 3 s y el aviso llega
 /// una sola vez.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]

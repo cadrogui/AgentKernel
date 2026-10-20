@@ -36,9 +36,9 @@ pub enum RunError {
     ForbiddenScope { prefix: String, scope: String },
 }
 
-/// Scopes con los que el adaptador se niega a arrancar (H21-D6): solo avisa, así que su key
-/// no puede operar ni aprobar.
-pub const FORBIDDEN_SCOPES: &[&str] = &["operate", "approve"];
+/// Únicos scopes con los que el adaptador arranca (H21-D6): solo avisa, así que su key no
+/// puede operar ni aprobar. Lista de permitidos: un scope nuevo de la API tampoco pasa.
+pub const ALLOWED_SCOPES: &[&str] = &["read"];
 
 /// Pregunta a la API con qué permisos corre la key del adaptador y falla cerrado: si la API no
 /// contesta, tampoco arranca.
@@ -47,7 +47,7 @@ async fn check_key(api: &AkApi) -> Result<(), RunError> {
     match me
         .scopes
         .iter()
-        .find(|s| FORBIDDEN_SCOPES.contains(&s.as_str()))
+        .find(|s| !ALLOWED_SCOPES.contains(&s.as_str()))
     {
         Some(scope) => Err(RunError::ForbiddenScope {
             prefix: me.key_prefix,
