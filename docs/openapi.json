@@ -3615,6 +3615,267 @@
           }
         ]
       }
+    },
+    "/v1/world/neighborhood": {
+      "get": {
+        "tags": [
+          "world"
+        ],
+        "operationId": "get_neighborhood",
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/WorldNodeKind"
+            }
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "description": "Clave del nodo (p. ej. `acme/api`, `prod`, `alertmanager:<fingerprint>`).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Máximo de aristas (1..=100, por defecto 50).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Neighborhood"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "read"
+            ]
+          }
+        ]
+      }
+    },
+    "/v1/world/services/{name}/incidents": {
+      "get": {
+        "tags": [
+          "world"
+        ],
+        "operationId": "list_service_incidents",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Servicio",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "description": "Sin filtro: abiertos y resueltos.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/IncidentState"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Máximo de incidentes (1..=100, por defecto 50).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorldNodeList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "read"
+            ]
+          }
+        ]
+      }
+    },
+    "/v1/world/services/{name}/last-healthy-deploy": {
+      "get": {
+        "tags": [
+          "world"
+        ],
+        "operationId": "get_last_healthy_deploy",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Servicio (nombre del deployment)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorldNode"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "read"
+            ]
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -4926,6 +5187,30 @@
           "forge"
         ]
       },
+      "Neighborhood": {
+        "type": "object",
+        "description": "Un nodo y sus aristas (salientes y entrantes), de la más nueva a la más vieja.",
+        "required": [
+          "node",
+          "edges",
+          "truncated"
+        ],
+        "properties": {
+          "node": {
+            "$ref": "#/components/schemas/WorldNode"
+          },
+          "edges": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorldEdge"
+            }
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Hay más aristas que `limit`."
+          }
+        }
+      },
       "Objective": {
         "type": "object",
         "required": [
@@ -5797,6 +6082,136 @@
             "format": "date-time"
           }
         }
+      },
+      "WorldEdge": {
+        "type": "object",
+        "required": [
+          "from",
+          "rel",
+          "to",
+          "provenance"
+        ],
+        "properties": {
+          "from": {
+            "$ref": "#/components/schemas/WorldNodeRef"
+          },
+          "rel": {
+            "$ref": "#/components/schemas/WorldRel"
+          },
+          "to": {
+            "$ref": "#/components/schemas/WorldNodeRef"
+          },
+          "provenance": {
+            "$ref": "#/components/schemas/WorldProvenance"
+          }
+        }
+      },
+      "WorldNode": {
+        "type": "object",
+        "description": "Un nodo del grafo. `attrs` depende del tipo (p. ej. un deploy: `service`, `env`, `outcome`,\nrevisiones, `run_id`); nunca lleva texto libre de terceros.",
+        "required": [
+          "kind",
+          "key",
+          "attrs",
+          "provenance"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/WorldNodeKind"
+          },
+          "key": {
+            "type": "string"
+          },
+          "attrs": {
+            "type": "object"
+          },
+          "provenance": {
+            "$ref": "#/components/schemas/WorldProvenance"
+          }
+        }
+      },
+      "WorldNodeKind": {
+        "type": "string",
+        "enum": [
+          "service",
+          "repo",
+          "env",
+          "deploy",
+          "incident",
+          "decision",
+          "procedure"
+        ]
+      },
+      "WorldNodeList": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorldNode"
+            }
+          }
+        }
+      },
+      "WorldNodeRef": {
+        "type": "object",
+        "required": [
+          "kind",
+          "key"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/WorldNodeKind"
+          },
+          "key": {
+            "type": "string"
+          }
+        }
+      },
+      "WorldProvenance": {
+        "type": "object",
+        "description": "De qué evento del log sale un hecho.",
+        "required": [
+          "event_id",
+          "seq",
+          "occurred_at",
+          "via"
+        ],
+        "properties": {
+          "event_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "via": {
+            "type": "string",
+            "description": "Kind del evento: `world.asserted` = lo afirmó un agente; otro = lo observó la plataforma."
+          }
+        }
+      },
+      "WorldRel": {
+        "type": "string",
+        "enum": [
+          "of",
+          "in",
+          "runs_in",
+          "affects",
+          "deploys_to",
+          "depends_on",
+          "built_from",
+          "about",
+          "applies_to"
+        ]
       }
     },
     "securitySchemes": {
@@ -5851,6 +6266,10 @@
     {
       "name": "objectives",
       "description": "Objetivos y key results (E8-S3)"
+    },
+    {
+      "name": "world",
+      "description": "Modelo del mundo: grafo proyectado del log (E12-S5)"
     }
   ]
 }

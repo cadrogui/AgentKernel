@@ -237,6 +237,9 @@ pub struct WakeContext {
     /// Directorio con los cuerpos de las skills del rol en esta corrida (E10-S2). Lo pone el
     /// worker si el rol tiene skills bajo demanda.
     pub skills_dir: Option<String>,
+    /// Extracto del modelo del mundo del `subject` del issue (E12-S5, ADR-0067), solo si el rol
+    /// tiene `[context] world = true`. Ya acotado por quien lo arma; va cercado como dato.
+    pub world: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,5 +299,15 @@ mod tests {
         assert!(!body.contains("~~~"));
         assert!(text.contains("\\u{202E}") && text.contains("\\u{0007}"));
         assert!(!text.contains('\u{202E}'));
+    }
+
+    #[test]
+    fn unicode_tags_are_escaped() {
+        let s = Section::fenced("x", 1, "# H\n\n", "mundo", "ok\u{E0049}\u{E007F}");
+        let text = s.text();
+        assert!(
+            text.contains("\\u{E0049}") && !text.contains('\u{E0049}'),
+            "{text}"
+        );
     }
 }

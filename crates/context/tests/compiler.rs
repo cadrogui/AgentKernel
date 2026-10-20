@@ -51,6 +51,7 @@ fn wake(title: &str, events: usize) -> WakeContext {
         human_exchange: None,
         tool_result: None,
         skills_dir: None,
+        world: None,
     }
 }
 

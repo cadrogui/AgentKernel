@@ -73,6 +73,10 @@ pub struct RoleContext {
     /// rol, en porcentaje entero. Bajo él durante 3 corridas se emite `cache.degraded`. No entra
     /// en L0 (ningún proveedor lo lee). `None`: sin alerta.
     pub cache_hit_threshold_pct: Option<u8>,
+    /// `[context] world` (E12-S5, ADR-0067): el wake cita el modelo del mundo en L2 y L0 suma la
+    /// regla de `AK-WORLD-ASSERT` (es del rol: L0 sigue idéntica para todos sus agentes). Apagado
+    /// por defecto: cuesta tokens y se mide como experimento.
+    pub world: bool,
 }
 
 #[derive(Deserialize)]
@@ -109,6 +113,8 @@ struct ContextTable {
     tools: Option<ToolsTable>,
     #[serde(default)]
     cache_hit_threshold_pct: Option<u8>,
+    #[serde(default)]
+    world: bool,
 }
 
 impl RoleContext {
@@ -197,6 +203,7 @@ impl RoleContext {
             tool_selection,
             max_tool_definition_tokens,
             cache_hit_threshold_pct: file.context.cache_hit_threshold_pct,
+            world: file.context.world,
         })
     }
 

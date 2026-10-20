@@ -1323,6 +1323,47 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
                  "conversation": "C0CANAL", "message": "1712345678.000200" }
     });
 
+    // E12-S5: un deploy sano y un incidente del servicio `api` en el modelo del mundo, con la
+    // procedencia de un evento real del log (la proyección la escribe el consumidor; acá, a mano).
+    {
+        use ak_domain::world::{EdgeWrite, NodeKind, NodeRef, NodeWrite, Rel};
+        let mut conn = api.app.acquire().await.unwrap();
+        let from = ak_store::worldmodel::Provenance {
+            event_id: EventId::from_uuid(event_id),
+            seq: 1,
+            occurred_at: Utc::now(),
+            via: "deploy.healthy".into(),
+        };
+        let attrs = |v: Value| v.as_object().unwrap().clone();
+        let deploy = NodeWrite {
+            node: NodeRef::new(NodeKind::Deploy, "run-1:canary"),
+            attrs: attrs(
+                json!({"service": "api", "env": "prod", "outcome": "healthy", "deployed_revision": 4}),
+            ),
+        };
+        let incident = NodeWrite {
+            node: NodeRef::new(NodeKind::Incident, "alertmanager:f1"),
+            attrs: attrs(json!({"service": "api", "state": "firing", "severity": "critical"})),
+        };
+        let service = NodeWrite {
+            node: NodeRef::new(NodeKind::Service, "api"),
+            attrs: serde_json::Map::new(),
+        };
+        for node in [&deploy, &incident, &service] {
+            ak_store::worldmodel::upsert_node(&mut conn, api.tenant, node, &from)
+                .await
+                .unwrap();
+        }
+        let edge = EdgeWrite {
+            from: deploy.node.clone(),
+            rel: Rel::Of,
+            to: service.node.clone(),
+        };
+        ak_store::worldmodel::upsert_edge(&mut conn, api.tenant, &edge, &from)
+            .await
+            .unwrap();
+    }
+
     // (método, plantilla del OpenAPI, uri real, key, cuerpo, estado esperado)
     let cases: Vec<Case> = vec![
         (
@@ -2535,6 +2576,95 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Some(&operate),
             Some(json!({ "text": "   " })),
             422,
+        ),
+        // E12-S5: modelo del mundo (solo lectura).
+        (
+            Method::GET,
+            "/v1/world/neighborhood",
+            "/v1/world/neighborhood?kind=service&key=api".into(),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/world/neighborhood",
+            "/v1/world/neighborhood?kind=service&key=nadie".into(),
+            Some(&read),
+            None,
+            404,
+        ),
+        (
+            Method::GET,
+            "/v1/world/neighborhood",
+            "/v1/world/neighborhood?kind=cluster&key=api".into(),
+            Some(&read),
+            None,
+            400,
+        ),
+        (
+            Method::GET,
+            "/v1/world/neighborhood",
+            "/v1/world/neighborhood?kind=service&key=api".into(),
+            None,
+            None,
+            401,
+        ),
+        (
+            Method::GET,
+            "/v1/world/services/{name}/last-healthy-deploy",
+            "/v1/world/services/api/last-healthy-deploy".into(),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/world/services/{name}/last-healthy-deploy",
+            "/v1/world/services/web/last-healthy-deploy".into(),
+            Some(&read),
+            None,
+            404,
+        ),
+        (
+            Method::GET,
+            "/v1/world/services/{name}/last-healthy-deploy",
+            format!("/v1/world/services/{}/last-healthy-deploy", "a".repeat(201)),
+            Some(&read),
+            None,
+            400,
+        ),
+        (
+            Method::GET,
+            "/v1/world/services/{name}/last-healthy-deploy",
+            "/v1/world/services/api/last-healthy-deploy".into(),
+            None,
+            None,
+            401,
+        ),
+        (
+            Method::GET,
+            "/v1/world/services/{name}/incidents",
+            "/v1/world/services/api/incidents?state=firing".into(),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/world/services/{name}/incidents",
+            "/v1/world/services/api/incidents?limit=0".into(),
+            Some(&read),
+            None,
+            400,
+        ),
+        (
+            Method::GET,
+            "/v1/world/services/{name}/incidents",
+            "/v1/world/services/api/incidents".into(),
+            None,
+            None,
+            401,
         ),
     ];
 

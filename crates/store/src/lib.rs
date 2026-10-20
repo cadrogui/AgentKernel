@@ -35,6 +35,7 @@ pub mod tool_jobs;
 pub mod traces;
 pub mod verifications;
 pub mod workers;
+pub mod worldmodel;
 
 use std::time::Duration;
 

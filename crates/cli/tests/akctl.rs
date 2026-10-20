@@ -1625,3 +1625,128 @@ async fn objectives_are_defined_listed_and_closed(test_pool: PgPool) {
         .expect(EXIT_CONFLICT);
     env.api(None, &["objectives"]).await.expect(EXIT_USAGE);
 }
+
+/// E12-S5 (ADR-0067): `akctl world` lee el modelo del mundo por la API, con la procedencia de
+/// cada hecho.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn world_reads_nodes_deploys_and_incidents(pool: PgPool) {
+    use ak_domain::world::{EdgeWrite, NodeKind, NodeRef, NodeWrite, Rel};
+    let env = Env::new(&pool).await;
+    let app_options = ak_store::app_options_for(&pool.connect_options()).unwrap();
+    let app = ak_store::connect_with(app_options, 1).await.unwrap();
+    let event = Uuid::now_v7();
+    {
+        let mut conn = app.acquire().await.unwrap();
+        let from = ak_store::worldmodel::Provenance {
+            event_id: EventId::from_uuid(event),
+            seq: 7,
+            occurred_at: chrono::Utc::now(),
+            via: "deploy.healthy".into(),
+        };
+        let node = |kind, key: &str, attrs: Value| NodeWrite {
+            node: NodeRef::new(kind, key),
+            attrs: attrs.as_object().unwrap().clone(),
+        };
+        let service = node(NodeKind::Service, "api", serde_json::json!({}));
+        let deploy = node(
+            NodeKind::Deploy,
+            "run-1:canary",
+            serde_json::json!({"service": "api", "env": "prod", "outcome": "healthy", "deployed_revision": 4}),
+        );
+        let incident = node(
+            NodeKind::Incident,
+            "alertmanager:f1",
+            serde_json::json!({"service": "api", "state": "firing"}),
+        );
+        for n in [&service, &deploy, &incident] {
+            ak_store::worldmodel::upsert_node(&mut conn, env.tenant, n, &from)
+                .await
+                .unwrap();
+        }
+        let edge = EdgeWrite {
+            from: deploy.node.clone(),
+            rel: Rel::Of,
+            to: service.node.clone(),
+        };
+        ak_store::worldmodel::upsert_edge(&mut conn, env.tenant, &edge, &from)
+            .await
+            .unwrap();
+    }
+    let read = env.key("ana", &[Scope::Read]).await;
+
+    let node = env
+        .api(
+            Some(&read),
+            &[
+                "world", "node", "--kind", "service", "--key", "api", "--json",
+            ],
+        )
+        .await;
+    let node = node.expect(EXIT_OK).json();
+    assert_eq!(node["node"]["key"], "api");
+    assert_eq!(node["edges"][0]["rel"], "of");
+    assert_eq!(
+        node["edges"][0]["provenance"]["event_id"],
+        event.to_string()
+    );
+    let text = env
+        .api(
+            Some(&read),
+            &["world", "node", "--kind", "service", "--key", "api"],
+        )
+        .await;
+    assert!(
+        text.expect(EXIT_OK).stdout.contains(&format!(
+            "deploy run-1:canary of service api  · deploy.healthy · ev:{event}"
+        )),
+        "{}",
+        text.stdout
+    );
+
+    let last = env
+        .api(Some(&read), &["world", "last-healthy", "api", "--json"])
+        .await;
+    assert_eq!(last.expect(EXIT_OK).json()["key"], "run-1:canary");
+    env.api(Some(&read), &["world", "last-healthy", "web"])
+        .await
+        .expect(EXIT_NOT_FOUND);
+    let incidents = env
+        .api(
+            Some(&read),
+            &["world", "incidents", "api", "--state", "firing", "--json"],
+        )
+        .await;
+    assert_eq!(
+        incidents.expect(EXIT_OK).json()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let resolved = env
+        .api(
+            Some(&read),
+            &["world", "incidents", "api", "--state", "resolved"],
+        )
+        .await;
+    assert!(resolved.expect(EXIT_OK).stdout.contains("ningún incidente"));
+
+    env.api(
+        Some(&read),
+        &["world", "node", "--kind", "cluster", "--key", "x"],
+    )
+    .await
+    .expect(EXIT_USAGE);
+    env.api(Some(&read), &["world", "last-healthy", "a/b"])
+        .await
+        .expect(EXIT_USAGE);
+    env.api(
+        Some(&read),
+        &["world", "incidents", "api", "--state", "open"],
+    )
+    .await
+    .expect(EXIT_USAGE);
+    env.api(Some("ak_x_y"), &["world", "last-healthy", "api"])
+        .await
+        .expect(EXIT_UNAUTHENTICATED);
+}

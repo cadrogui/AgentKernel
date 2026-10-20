@@ -1856,6 +1856,19 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: una prueba de ausencia por subcadenas excluye explícitamente lo que el diseño permite repetir (y lo dice en un comentario); mejor aún, busca marcas que solo tiene el cuerpo (`dato:skill\n`, un encabezado propio).
 - Trigger: un test "X no aparece en Y" donde X e Y se arman desde la misma fuente.
 - Aplicaciones: 1 (E10-S2)
+### L-810 · Un `\` al final de línea dentro de un string de Python no llega al archivo · 2026-10-20 · estado: ACTIVA
+- Síntoma (E12-S5): al agregar con `python3 - <<'EOF'` una regla de L0 escrita como string de Rust con continuaciones `\` + salto de línea, el `.rs` quedó con todo en una línea y espacios de sangría dentro del texto, y los `\n` del heading también se perdieron.
+- Causa raíz: en un string de Python sin `r`, `\` + salto de línea es continuación de línea de Python: se borra antes de escribir. Copié la sintaxis de Rust dentro de un literal de otro lenguaje.
+- Regla: los textos multilínea de Rust (strings con `\`, escapes, JSON) se escriben con Edit/Write, no por un script de Python; si hace falta Python, el bloque va en un string `r"""..."""` y se revisa el resultado con `grep -n` antes de compilar.
+- Trigger: una edición mecánica por Python que inserta un literal de string de Rust con `\` o `\n`.
+- Aplicaciones: 1 (E12-S5)
+
+### L-811 · Un `replace` de Python sin `assert` no hizo nada tras integrar main y el error salió lejos · 2026-10-20 · estado: ACTIVA
+- Síntoma (E12-S5): tras `git merge main` (E10-S4 agregó `cache_hit_threshold_pct` a `RoleContext`), mi script cambió `providers.rs` pero no `role.rs`: los patrones de `role.rs` ya no coincidían y `str.replace` no avisó. El build falló después con `no field world`.
+- Causa raíz: `str.replace` devuelve el texto igual si no encuentra el patrón; el script no comprobaba que cada reemplazo ocurriera exactamente una vez, y el archivo había cambiado por el merge.
+- Regla: todo reemplazo de un script de edición va por una función que hace `assert s.count(a) == 1` antes de reemplazar; después de integrar main, releer los archivos que se van a editar en vez de usar los patrones de antes del merge.
+- Trigger: una edición mecánica con `python3 - <<'EOF'` sobre archivos que acaban de cambiar por un merge.
+- Aplicaciones: 1 (E12-S5)
 
 ### L-800 · Un `grep -oE '.{0,200}X.{0,300}'` sobre el binario de la CLI no termina en 2 minutos · 2026-10-20 · estado: ACTIVA
 - Síntoma (E10-S3): para leer el contexto de `ENABLE_TOOL_SEARCH` en el binario de Claude Code corrí `strings | grep -oE ".{0,200}ENABLE_TOOL_SEARCH.{0,300}"`; venció el timeout de 120 s y quedó en segundo plano.
@@ -1933,3 +1946,9 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: lo invisible que el modelo puede leer se escapa visible en `neutralize`: controles, bidi, ancho cero, U+FEFF y U+E0000..U+E01EF. Un bloque nuevo de invisibles se agrega ahí con un test.
 - Trigger: texto de terceros o de archivos revisados por humanos que entra al prompt.
 - Aplicaciones: 1 (QA E10-S2)
+### L-840 · Un tope compartido entre lo observado y lo que afirma un agente es un DoS permanente · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de E12-S5): el tope de 2000 nodos de identidad (servicio, repo, entorno) por tenant lo llenaban por igual los deploys observados y los `world.asserted` de un agente. Unas 200 corridas afirmando `depends_on` con servicios inventados dejaban fuera del grafo, para siempre (los nodos de identidad no se podan y `rebuild` repite el log), a todo servicio real nuevo. Además el título de una decisión aceptaba etiquetas Unicode (U+E0000..E007F, texto invisible) y selectores de variación: `is_control` solo cubre `Cc`.
+- Causa raíz: el tope se pensó como defensa de tamaño, no como recurso que se disputan fuentes de distinta confianza; y la lista de invisibles se copió de la de bidi sin revisar la categoría `Cf` completa.
+- Regla: un tope que comparten datos observados por la plataforma y datos afirmados por agentes reserva una parte que lo afirmado no puede ocupar (`RESERVED_OBSERVED_IDENTITY`), con un test que llena la parte afirmable y comprueba que lo observado entra. Un validador de texto libre que llega a un prompt rechaza también etiquetas Unicode, selectores de variación, guion suave y rellenos, no solo controles y bidi.
+- Trigger: un `MAX_*` que se aplica a filas creadas por más de una fuente, o un `valid_title`/`is_dangerous` nuevo.
+- Aplicaciones: 1 (QA E12-S5)

@@ -1847,6 +1847,11 @@ impl Worker {
             && result.retry.is_none()
             && matches!(result.outcome, RunOutcome::Completed | RunOutcome::MaxTurns);
         let declared = result.declared.status.take().filter(|_| status_eligible);
+        // `AK-WORLD-ASSERT` (E12-S5, ADR-0067 §3): con la misma condición que `AK-STATUS`. Lo
+        // inválido se rechaza y queda registrado; un error al registrar no cambia la corrida.
+        if status_eligible && let Some(text) = result.final_text.as_deref() {
+            self.record_world_asserts(&lease, text).await;
+        }
         let mut needs_human = needs_human;
         let mut agent_blocked = None;
         let mut notice = None;
@@ -2736,6 +2741,18 @@ impl Worker {
                 == Some(ak_scheduler::NEEDS_HUMAN_OUTCOME);
         // Proyecto: el `subject` del evento de origen. Sin fuente de briefs todavía (ADR-0025).
         let subject = origin.map(|o| o.event.subject).unwrap_or_default();
+        // Modelo del mundo (E12-S5, ADR-0067): un extracto acotado del servicio o repo del
+        // `subject`, solo para los roles con `[context] world = true`.
+        let world = if role.world {
+            let anchor = ak_worldmodel::Anchor {
+                service: subject.service.clone(),
+                repo: subject.repo.clone(),
+            };
+            let now = self.scheduler.current_time().await?;
+            ak_worldmodel::cite(&mut conn, lease.tenant_id, &anchor, now).await?
+        } else {
+            None
+        };
         // El `subject` lo controla un tercero: lo que no es una línea segura no entra en L1
         // (system prompt) y va a L2 como dato cercado.
         let (project, rejected) =
@@ -2787,6 +2804,7 @@ impl Worker {
         };
         let tool_result = previous_tool.map(tool_result_text);
         let wake = WakeContext {
+            world,
             tool_result,
             last_verdict,
             skills_dir: skills::on_demand(role)
@@ -2832,6 +2850,47 @@ impl Worker {
             }
         }
         Ok(compiled)
+    }
+
+    /// Valida las líneas `AK-WORLD-ASSERT` del texto final y las deja en el log (ADR-0067 §3).
+    async fn record_world_asserts(&self, lease: &Lease, text: &str) {
+        let enabled = self
+            .contexts
+            .get(&lease.role)
+            .is_some_and(|(role, _)| role.world);
+        let parsed = ak_worldmodel::facts::parse(text, enabled);
+        let asserts = ak_scheduler::world::WorldAsserts {
+            accepted: parsed
+                .accepted
+                .iter()
+                .filter_map(|(i, fact)| serde_json::to_value(fact).ok().map(|v| (*i, v)))
+                .collect(),
+            rejected: parsed
+                .rejected
+                .iter()
+                .map(|(i, reason)| (*i, reason.as_str()))
+                .collect(),
+            dropped: parsed.dropped,
+        };
+        if asserts.accepted.is_empty() && asserts.rejected.is_empty() {
+            return;
+        }
+        match self
+            .scheduler
+            .record_world_asserts(lease.run_id, &asserts)
+            .await
+        {
+            Ok(emitted) => tracing::info!(
+                run_id = %lease.run_id,
+                accepted = asserts.accepted.len(),
+                rejected = asserts.rejected.len() + asserts.dropped as usize,
+                emitted,
+                "hechos del modelo del mundo registrados"
+            ),
+            Err(err) => {
+                tracing::error!(run_id = %lease.run_id, error = %err, "no se pudieron registrar los hechos del modelo del mundo")
+            }
+        }
     }
 
     /// La herramienta larga que despertó este job (E3-S4): la de la corrida inmediata anterior
