@@ -16,6 +16,7 @@ pub mod objectives;
 pub mod pagination;
 pub mod roles;
 pub mod threads;
+pub mod world;
 
 use std::sync::Arc;
 
@@ -95,6 +96,9 @@ pub struct ApiState {
         objectives::add_key_result,
         objectives::close_objective,
         objectives::get_key_result,
+        world::get_neighborhood,
+        world::get_last_healthy_deploy,
+        world::list_service_incidents,
     ),
     modifiers(&BearerAuth),
     tags(
@@ -107,6 +111,7 @@ pub struct ApiState {
         (name = "roles", description = "Roles declarados"),
         (name = "approvals", description = "Decisiones R3 (E6-S3)"),
         (name = "objectives", description = "Objetivos y key results (E8-S3)"),
+        (name = "world", description = "Modelo del mundo: grafo proyectado del log (E12-S5)"),
     )
 )]
 pub struct ApiDoc;
@@ -186,6 +191,15 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/objectives/{id}/close", post(objectives::close_objective))
         .route("/key_results/{id}", get(objectives::get_key_result))
+        .route("/world/neighborhood", get(world::get_neighborhood))
+        .route(
+            "/world/services/{name}/last-healthy-deploy",
+            get(world::get_last_healthy_deploy),
+        )
+        .route(
+            "/world/services/{name}/incidents",
+            get(world::list_service_incidents),
+        )
         .fallback(handlers::unknown_route)
         .layer(middleware::from_fn_with_state(
             state.clone(),

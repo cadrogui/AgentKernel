@@ -39,6 +39,7 @@ use ak_api::objectives::{
     ComparatorDto, CreateKeyResult, CreateObjective, KeyResult, MetricSourceDto, Objective,
     ObjectivePage, ObjectiveStatusDto,
 };
+use ak_api::world::{IncidentState, Neighborhood, NodeKindDto, WorldNode, WorldNodeList};
 use ak_domain::TenantId;
 use ak_store::{PgPool, StoreError, api_keys, credentials, hooks};
 use ak_telemetry::Secret;
@@ -138,6 +139,10 @@ pub const USAGE: &str = "uso: akctl <subcomando> [--json]
                    [--stall-after-runs <n>] [--stall-after-days <n>]
   objective kr add <id> --metric <m> --op <op> --target <n> --source <fuente> --query <q>
   objective close <id>                     cierre humano (operate)
+  world node --kind <service|repo|env|deploy|incident|decision|procedure> --key <clave> [--limit <n>]
+                                           nodo del modelo del mundo y sus aristas, con procedencia
+  world last-healthy <servicio>            último deploy sano del servicio
+  world incidents <servicio> [--state firing|resolved] [--limit <n>]
                    op: <, <=, >, >=, ==; fuente: verifier, prometheus, forge
   issue reopen <id> [--comment <c>]        reapertura humana de un issue blocked (operate);
                                            el comentario es la respuesta a un needs_human
@@ -277,6 +282,18 @@ pub enum Command {
         key_result: CreateKeyResult,
     },
     CloseObjective(Uuid),
+    /// Modelo del mundo (E12-S5, ADR-0067): solo lectura por la API.
+    WorldNode {
+        kind: NodeKindDto,
+        key: String,
+        limit: Option<u32>,
+    },
+    WorldLastHealthy(String),
+    WorldIncidents {
+        service: String,
+        state: Option<IncidentState>,
+        limit: Option<u32>,
+    },
     Budgets,
     SetBudget(BudgetRequest),
     ResetBreaker {
@@ -317,6 +334,9 @@ impl Command {
             | Self::CreateObjective(_)
             | Self::AddKeyResult { .. }
             | Self::CloseObjective(_)
+            | Self::WorldNode { .. }
+            | Self::WorldLastHealthy(_)
+            | Self::WorldIncidents { .. }
             | Self::ManualPause { .. } => Transport::Api,
         }
     }
@@ -381,6 +401,18 @@ fn parse_limit(raw: Option<String>) -> Result<Option<u32>, CliError> {
     .transpose()
 }
 
+/// Un servicio va en la ruta: una palabra ASCII sin `/` (la API valida el resto).
+fn world_service(raw: &str) -> Result<String, CliError> {
+    if raw.is_empty()
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'@'))
+    {
+        return Err(usage(&format!("servicio inválido: {raw:?}")));
+    }
+    Ok(raw.to_owned())
+}
+
 fn parse_enum<T: DeserializeOwned>(raw: &str, flag: &str, valid: &str) -> Result<T, CliError> {
     serde_json::from_value(serde_json::Value::String(raw.to_owned()))
         .map_err(|_| usage(&format!("{flag} acepta {valid}")))
@@ -425,6 +457,35 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, CliError> {
                     .map(|s| parse_enum(&s, "--status", "active, done y closed"))
                     .transpose()?,
                 limit: parse_limit(one(&f, "--limit"))?.unwrap_or(DEFAULT_LIST_LIMIT),
+            }
+        }
+        (Some("world"), Some("node")) => {
+            let f = flags(&args[2..], &["--kind", "--key", "--limit"])?;
+            Command::WorldNode {
+                kind: parse_enum(
+                    &one(&f, "--kind").ok_or_else(|| usage("falta --kind"))?,
+                    "--kind",
+                    "service, repo, env, deploy, incident, decision y procedure",
+                )?,
+                key: one(&f, "--key").ok_or_else(|| usage("falta --key"))?,
+                limit: parse_limit(one(&f, "--limit"))?,
+            }
+        }
+        (Some("world"), Some("last-healthy")) => match &args[2..] {
+            [service] => Command::WorldLastHealthy(world_service(service)?),
+            _ => return Err(usage("uso: akctl world last-healthy <servicio>")),
+        },
+        (Some("world"), Some("incidents")) => {
+            let Some(service) = args.get(2) else {
+                return Err(usage("uso: akctl world incidents <servicio> [--state ...]"));
+            };
+            let f = flags(&args[3..], &["--state", "--limit"])?;
+            Command::WorldIncidents {
+                service: world_service(service)?,
+                state: one(&f, "--state")
+                    .map(|s| parse_enum(&s, "--state", "firing y resolved"))
+                    .transpose()?,
+                limit: parse_limit(one(&f, "--limit"))?,
             }
         }
         (Some("objective"), Some("show")) => match &args[2..] {
@@ -1262,6 +1323,18 @@ fn to_json<T: Serialize>(value: &T) -> Result<String, CliError> {
     Ok(format!("{}\n", serde_json::to_string_pretty(value)?))
 }
 
+fn render_world_node(n: &WorldNode) -> String {
+    format!(
+        "{} {}  {}  · {} · {} · ev:{}\n",
+        label(&n.kind),
+        n.key,
+        n.attrs,
+        n.provenance.via,
+        n.provenance.occurred_at.to_rfc3339(),
+        n.provenance.event_id
+    )
+}
+
 fn render_objective(o: &Objective) -> String {
     let mut out = String::new();
     let _ = writeln!(
@@ -1524,6 +1597,70 @@ pub async fn run_api(api: &ApiClient, command: &Command, json: bool) -> Result<S
                 out.push_str(&render_objective(o));
             }
             Ok(out)
+        }
+        Command::WorldNode { kind, key, limit } => {
+            let mut query = vec![("kind", label(kind)), ("key", key.clone())];
+            if let Some(limit) = limit {
+                query.push(("limit", limit.to_string()));
+            }
+            let n: Neighborhood = api.get("/v1/world/neighborhood", &query).await?;
+            if json {
+                return to_json(&n);
+            }
+            let mut out = render_world_node(&n.node);
+            for e in &n.edges {
+                let _ = writeln!(
+                    out,
+                    "  {} {} {} {} {}  · {} · ev:{}",
+                    label(&e.from.kind),
+                    e.from.key,
+                    label(&e.rel),
+                    label(&e.to.kind),
+                    e.to.key,
+                    e.provenance.via,
+                    e.provenance.event_id
+                );
+            }
+            if n.truncated {
+                let _ = writeln!(out, "  (hay más aristas: subí --limit)");
+            }
+            Ok(out)
+        }
+        Command::WorldLastHealthy(service) => {
+            let n: WorldNode = api
+                .get(
+                    &format!("/v1/world/services/{service}/last-healthy-deploy"),
+                    &[],
+                )
+                .await?;
+            if json {
+                to_json(&n)
+            } else {
+                Ok(render_world_node(&n))
+            }
+        }
+        Command::WorldIncidents {
+            service,
+            state,
+            limit,
+        } => {
+            let mut query = Vec::new();
+            if let Some(state) = state {
+                query.push(("state", label(state)));
+            }
+            if let Some(limit) = limit {
+                query.push(("limit", limit.to_string()));
+            }
+            let list: WorldNodeList = api
+                .get(&format!("/v1/world/services/{service}/incidents"), &query)
+                .await?;
+            if json {
+                return to_json(&list);
+            }
+            if list.items.is_empty() {
+                return Ok("(ningún incidente)\n".to_owned());
+            }
+            Ok(list.items.iter().map(render_world_node).collect())
         }
         Command::ObjectiveShow(id) => {
             let o: Objective = api.get(&format!("/v1/objectives/{id}"), &[]).await?;
