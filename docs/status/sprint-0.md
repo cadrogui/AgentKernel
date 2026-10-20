@@ -584,3 +584,5 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - E12-S5 modelo del mundo v1 (ADR-0067, L-810+, 5489).
 - **Mergeada E10-S4** (QA ok y un fix: la corrida anterior tiene que haber llegado al modelo). Pendientes en H26: retención de `context_prefixes` y `role_cache_warm`. Uso: semana 9 %, sesión 53 %.
 - **Mergeado H21** (aprobaciones R3; QA ok y un fix: el wake aprobado solo pide la R3 del motivo aprobado). Residuales en H21. Uso: semana 12 %, sesión 72 %.
+- **Mergeada la deuda chica** (QA ok, 994 tests y 33 de sandbox). QA pasó los scopes de los canales a una lista de permitidos. H20, H21-D6 y H25(4) quedaron hechos.
+- **E10-S2 (skills progresivas):** el coder terminó (rama `e10s2`, unos 995 tests; ahorro estimado del 53 % en 10 turnos con 2 skills leídas). La QA se lanza tras el reinicio de la sesión de las 14:00. Uso: semana 14 %, sesión 81 %.
