@@ -113,7 +113,7 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
     std::fs::write(&md, report::markdown(&report))?;
     for role in &report.roles {
         println!(
-            "ak-evals: {} rol {}: {}/{} entregados, {} tokens ponderados por issue entregado, vs baseline {}",
+            "ak-evals: {} rol {}: {}/{} entregados, {} tokens ponderados por issue entregado, vs baseline {}{}",
             profile.name,
             role.role,
             role.delivered,
@@ -121,7 +121,12 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
             role.weighted_per_delivered
                 .map_or_else(|| "—".to_owned(), |v| v.to_string()),
             role.delta_weighted_per_delivered_pct
-                .map_or_else(|| "—".to_owned(), |v| format!("{v:+.1}%"))
+                .map_or_else(|| "—".to_owned(), |v| format!("{v:+.1}%")),
+            if report.baseline.warnings.is_empty() {
+                ""
+            } else {
+                " (con advertencias del baseline: ver el reporte)"
+            }
         );
     }
     println!("ak-evals: reporte en {} y {}", json.display(), md.display());
