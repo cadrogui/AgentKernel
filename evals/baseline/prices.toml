@@ -1,0 +1,50 @@
+# BORRADOR pendiente de revisión humana (E13-S1, docs/status/revision-humana.md). Entra por PR
+# revisado (docs/evals/README.md, "Definiciones del baseline").
+#
+# Tabla de precios CONGELADA de los evals (ADR-0010, ADR-0063). Copia literal de los modelos de
+# policies/prices.toml en f9a3277 (aprobada el 2026-10-16). El baseline (E0-S5), el gate del MVP
+# (E9-S3) y todo reporte de `just evals` se calculan con esta tabla aunque después cambie
+# policies/prices.toml. No se edita: una tabla nueva es un archivo nuevo y un baseline nuevo.
+#
+# Unidades: USD por millón de tokens (USD/MTok).
+
+[meta]
+source = "policies/prices.toml@f9a3277 (https://platform.claude.com/docs/en/about-claude/pricing, 2026-10-06)"
+frozen_at = "2026-10-20"
+status = "draft"
+
+[models."claude-fable-5-1"]
+input = 10.00
+cache_write_5m = 12.50
+cache_write_1h = 20.00
+cache_read = 0.25
+output = 50.00
+
+[models."claude-opus-5-5"]
+input = 4.00
+cache_write_5m = 5.00
+cache_write_1h = 8.00
+cache_read = 0.20
+output = 20.00
+
+[models."claude-sonnet-5-5"]
+input = 2.00
+cache_write_5m = 2.50
+cache_write_1h = 4.00
+cache_read = 0.20
+output = 10.00
+
+# ID con fecha y alias: la CLI puede informar cualquiera de los dos.
+[models."claude-haiku-4-5-20251001"]
+input = 1.00
+cache_write_5m = 1.25
+cache_write_1h = 2.00
+cache_read = 0.10
+output = 5.00
+
+[models."claude-haiku-4-5"]
+input = 1.00
+cache_write_5m = 1.25
+cache_write_1h = 2.00
+cache_read = 0.10
+output = 5.00

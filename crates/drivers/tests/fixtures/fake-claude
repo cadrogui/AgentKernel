@@ -6,7 +6,7 @@
 #   FAKE_CLAUDE_SCENARIO  success | max_turns | usage_limit | corrupt | not_logged_in |
 #                         unpriced | hang | background | limit_hang | leaky_errors |
 #                         leaky_corrupt | leaky_stderr | leaky_ids | usage_limit_future |
-#                         budget_turns | api_529 | ask_human | quota_warning |
+#                         budget_turns | api_529 | ask_human | quota_warning | eval_write |
 #                         quota_warning_no_util | quota_weekly | quota_allowed |
 #                         usage_limit_no_reset | cred_echo | plan | declared |
 #                         tamper | huge_output | oom | egress | rtk_bash | inject |
@@ -30,6 +30,8 @@
 #                         AK_TEST_SECRET); uno por mensaje del asistente
 #   FAKE_CHECKPOINT_PAUSE `declared`: segundos entre checkpoints (0)
 #   FAKE_RESULT_TEXT      `declared`: texto final, ya escapado para JSON (`\n` = salto)
+#   FAKE_EVAL_PATH        `eval_write` (harness de evals, E13-S1): archivo del cwd que escribe
+#   FAKE_EVAL_TEXT        `eval_write`: contenido de ese archivo
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -126,6 +128,19 @@ case "$scenario" in
         ;;
     unpriced)
         cat "$here/stream/unpriced.jsonl"
+        exit 0
+        ;;
+    eval_write)
+        # Harness de evals (E13-S1): deja en el cwd la "respuesta" del caso
+        # (`FAKE_EVAL_PATH`, relativo y sin `..`, con el texto `FAKE_EVAL_TEXT`) y termina como
+        # `success`. Así el verificador del caso decide de verdad.
+        path="${FAKE_EVAL_PATH:-}"
+        case "$path" in
+            ""|/*|*..*) echo "eval_write: FAKE_EVAL_PATH inválido" >&2; exit 2 ;;
+        esac
+        mkdir -p "$(dirname "$path")"
+        printf '%s' "${FAKE_EVAL_TEXT:-}" > "$path"
+        cat "$here/stream/success.jsonl"
         exit 0
         ;;
     plan)

@@ -1,0 +1,17 @@
+id = "script-suma"
+role = "dev"
+title = "Script que suma dos enteros"
+body = "Crear suma.sh: recibe dos enteros como argumentos e imprime su suma (sh suma.sh 2 3 imprime 5)."
+verify_cmd = "test \"$(sh suma.sh 2 3)\" = 5 && test \"$(sh suma.sh -4 10)\" = 6"
+max_attempts = 2
+timeout_secs = 300
+
+[provenance]
+source = "sintético (E13-S1)"
+author = "AgentKernel (E13-S1)"
+license = "CC0-1.0"
+
+[fake]
+scenario = "eval_write"
+path = "suma.sh"
+text = "echo $(($1 + $2))\n"

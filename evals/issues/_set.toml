@@ -1,0 +1,18 @@
+# Set fijo de casos de los evals (E13-S1, ADR-0063). Un caso por archivo `<id>.toml`; este
+# archivo describe el set. La huella del set (sha256 de todos los archivos) va en cada reporte:
+# dos reportes son comparables solo con la misma huella.
+#
+# El harness rechaza un caso sin `[provenance]` completo (fuente, autor y licencia).
+name = "ak-sintetico"
+version = 1
+description = """
+Semilla sintética del harness: tareas chicas sobre un directorio vacío, cada una con su \
+verificador. Reemplaza o complementa a esta semilla el set real de E0-S5 (issues sanitizados \
+de los repos del usuario), que entra con su propia procedencia."""
+
+[provenance]
+source = "sintético: escrito a mano para AgentKernel, sin datos de terceros ni de repos reales"
+author = "AgentKernel (E13-S1)"
+# Pendiente de confirmar por el usuario (docs/status/revision-humana.md): el repo no tiene LICENSE.
+license = "CC0-1.0"
+created = "2026-10-20"
