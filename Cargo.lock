@@ -489,6 +489,7 @@ dependencies = [
  "ak-context",
  "ak-domain",
  "ak-drivers",
+ "ak-enricher",
  "ak-ledger",
  "ak-policy",
  "ak-rules",

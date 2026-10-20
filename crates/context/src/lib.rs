@@ -28,8 +28,9 @@ pub use compiler::{
     PrefixSnapshot, SEPARATOR, SectionReport, SectionStatus, TRUNCATION_MARK,
 };
 pub use providers::{
-    CoveredEvents, IssueTask, L0Provider, L1Provider, L2Provider, PreviousHandoff, ProjectBrief,
-    ProjectIdentity, RoleCharter, RoleIdentity, RoleSkills, RoleTools, SkillsDirectory, WorldFacts,
+    CoveredEvents, IncidentPackage, IssueTask, L0Provider, L1Provider, L2Provider, PreviousHandoff,
+    ProjectBrief, ProjectIdentity, RoleCharter, RoleIdentity, RoleSkills, RoleTools,
+    SkillsDirectory, WorldFacts,
 };
 pub use render::{BreakpointPolicy, NoBreakpoints, PrefixBreakpoints, PromptBlock, RenderedPrompt};
 pub use role::{LayerBudgets, PREFIX_CEILING_TOKENS, RoleContext};

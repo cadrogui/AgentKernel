@@ -1,0 +1,149 @@
+#![forbid(unsafe_code)]
+//! E12-S2 (ADR-0070) de punta a punta con el `claude` FALSO: una alerta `critical` crea el issue
+//! de un rol con `[context] incident = true` y su primera corrida recibe en L2 el paquete de
+//! incidente cercado, armado con un Prometheus FALSO local y guardado una vez por issue; el ledger
+//! solo tiene el asiento de la corrida. Un issue que no nació de una alerta no lleva paquete.
+
+mod common;
+
+use std::sync::{Arc, Mutex};
+
+use ak_domain::{
+    CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, RawRef, Subject,
+    TenantId,
+};
+use ak_store::{PgPool, events};
+use axum::Router;
+use axum::extract::State;
+use axum::routing::get;
+use common::{app_pool, new_issue, setup, worker};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+async fn emit(app: &PgPool, source: EventSource, kind: &str, subject: Subject, payload: Value) {
+    let event = CanonicalEvent {
+        id: EventId::from_uuid(Uuid::now_v7()),
+        tenant_id: TenantId::INTERNAL,
+        source,
+        kind: EventKind::new(kind),
+        dedupe_key: DedupeKey::new(format!("test:{}", Uuid::now_v7())),
+        correlation_id: CorrelationId::from_uuid(Uuid::now_v7()),
+        occurred_at: chrono::Utc::now(),
+        subject,
+        payload,
+        raw_ref: RawRef::new("test:incident"),
+    };
+    let mut conn = app.acquire().await.unwrap();
+    events::append(&mut conn, &event).await.unwrap();
+}
+
+async fn fake_prometheus() -> (String, Arc<Mutex<u32>>) {
+    let calls = Arc::new(Mutex::new(0));
+    let app = Router::new()
+        .route(
+            "/api/v1/query_range",
+            get(|State(calls): State<Arc<Mutex<u32>>>| async move {
+                *calls.lock().unwrap() += 1;
+                axum::Json(json!({"status": "success", "data": {"resultType": "matrix", "result": [
+                    {"metric": {"job": "api"}, "values": [[1_760_947_200, "0.5"], [1_760_947_260, "0.9"]]}
+                ]}}))
+            }),
+        )
+        .with_state(Arc::clone(&calls));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, calls)
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn the_first_wake_of_an_alert_issue_gets_the_incident_package(pool: PgPool) {
+    let mut s = setup("success", None);
+    let (url, calls) = fake_prometheus().await;
+    s.config.prometheus_url = Some(url);
+    std::fs::write(
+        s.roles.path().join("sre.toml"),
+        "name = \"sre\"\n\
+         tools = [\"Bash\", \"Read\"]\n\
+         [context]\n\
+         incident = true\n\
+         [[profiles]]\n\
+         name = \"sre-subscription\"\n\
+         harness = \"claude_code_cli\"\n\
+         provider = \"subscription\"\n\
+         model = \"claude-sonnet-5-5\"\n\
+         max_turns = 30\n",
+    )
+    .unwrap();
+    let app = app_pool(&pool).await;
+    emit(
+        &app,
+        EventSource::Alertmanager,
+        "alert.firing",
+        Subject {
+            service: Some("api".to_owned()),
+            env: Some("prod".to_owned()),
+            fingerprint: Some("f9".to_owned()),
+            ..Subject::default()
+        },
+        json!({
+            "status": "firing", "alertname": "HighErrorRate", "severity": "critical",
+            "labels": {"alertname": "HighErrorRate", "job": "api"},
+            "annotations": {"summary": "5xx altos", "runbook_url": "https://runbooks.example.com/api"},
+            "starts_at": chrono::Utc::now().to_rfc3339(),
+            "generator_url": "http://prom/graph?g0.expr=rate%28errors%5B5m%5D%29&g0.tab=1",
+        }),
+    )
+    .await;
+    // Un issue del rol `dev`, que no nació de una alerta.
+    new_issue(&pool, "Título", None, 1).await;
+
+    let mut w = worker(&pool, s.config.clone()).await;
+    let reports = w.run_until_idle().await.unwrap();
+    assert_eq!(reports.len(), 2, "{reports:?}");
+    let runs: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, role FROM runs ORDER BY started_at")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    let l2_of = |role: &str| {
+        let run = runs.iter().find(|(_, r)| r == role).unwrap().0;
+        std::fs::read_to_string(
+            ak_worker::RunPaths::new(s.workspaces.path(), ak_domain::RunId::from_uuid(run))
+                .spool
+                .join("l2.txt"),
+        )
+        .unwrap()
+    };
+    let sre = l2_of("sre");
+    assert!(sre.contains("# Paquete de incidente"), "{sre}");
+    assert!(
+        sre.contains("~~~~ dato:incidente\nAlerta HighErrorRate (critical) · servicio api"),
+        "{sre}"
+    );
+    assert!(sre.contains("Runbook: https://runbooks.example.com/api (anotación)"));
+    assert!(
+        sre.contains("Métricas (prometheus, `rate(errors[5m])`"),
+        "{sre}"
+    );
+    assert!(sre.contains("primero 0.5 · mín 0.5 · máx 0.9 · último 0.9 (2 puntos)"));
+    assert!(sre.contains("Errores de log: omitidos (no configurado)"));
+    assert!(!l2_of("dev").contains("dato:incidente"));
+    assert_eq!(*calls.lock().unwrap(), 1);
+
+    // Guardado una vez, para el issue de la alerta, dentro del tope.
+    let stored: Vec<(i32, i32)> = sqlx::query_as("SELECT tokens, build_ms FROM incident_packages")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 1);
+    assert!(stored[0].0 > 0 && stored[0].0 <= 4000, "{stored:?}");
+    // El ledger solo tiene asientos de las corridas: armar el paquete no consumió tokens.
+    assert_eq!(
+        common::count(
+            &pool,
+            "SELECT count(*) FROM ledger_entries l WHERE NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = l.run_id)"
+        )
+        .await,
+        0
+    );
+}
