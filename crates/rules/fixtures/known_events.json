@@ -50,6 +50,7 @@
   {"source": "internal", "kind": "approval.rejected", "payload": {"approval_id": "00000000-0000-0000-0000-0000000000a1", "issue_id": "00000000-0000-0000-0000-000000000001", "decision": "changes_requested"}},
   {"source": "internal", "kind": "approval.expired", "payload": {"approval_id": "00000000-0000-0000-0000-0000000000a1", "issue_id": "00000000-0000-0000-0000-000000000001"}},
   {"source": "internal", "kind": "approval.superseded", "payload": {"approval_id": "00000000-0000-0000-0000-0000000000a1", "issue_id": "00000000-0000-0000-0000-000000000001"}},
+  {"source": "internal", "kind": "approval.consumed", "payload": {"approval_id": "00000000-0000-0000-0000-0000000000a1", "issue_id": "00000000-0000-0000-0000-000000000001", "consumed_run_id": "00000000-0000-0000-0000-0000000000b1"}},
   {"source": "internal", "kind": "approval.decision_denied", "payload": {"approval_id": "00000000-0000-0000-0000-0000000000a1", "issue_id": "00000000-0000-0000-0000-000000000001", "reason": "missing_scope"}},
   {"source": "internal", "kind": "model.retirement_scheduled", "payload": {"model": "claude-haiku-4-5", "retires_on": "2026-10-15", "notify": "realtime", "roles": ["dev"]}},
   {"source": "internal", "kind": "model.retirement_check_failed", "payload": {"reason": "source_unavailable", "notify": "realtime"}},

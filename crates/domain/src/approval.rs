@@ -37,8 +37,9 @@ impl HumanId {
 }
 
 /// Estado de una aprobación R3 (`docs/ARCHITECTURE.md §6`, riesgos R8 y R9).
-/// Terminales: `rejected`, `expired`, `superseded`. `approved` no es terminal: si cambia el
-/// hash del artefacto pasa a `superseded` y deja de autorizar credenciales.
+/// Terminales: `rejected`, `expired`, `superseded`, `consumed`. `approved` no es terminal: si
+/// cambia el hash del artefacto pasa a `superseded`, y al entregarse a una corrida pasa a
+/// `consumed` (un solo uso, ADR-0062): solo esa corrida la puede usar.
 /// `expired` es el resultado del timeout y equivale a un rechazo; se distingue de `rejected`
 /// solo para auditar si decidió un humano o el reloj.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -49,6 +50,7 @@ pub enum ApprovalState {
     Rejected,
     Expired,
     Superseded,
+    Consumed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -61,6 +63,8 @@ pub enum ApprovalEvent {
     Expire,
     /// requested | approved → superseded: cambió el hash del artefacto.
     Supersede,
+    /// approved → consumed: el worker la entregó a una corrida (un solo uso, ADR-0062).
+    Consume,
 }
 
 impl StateMachine for ApprovalState {
@@ -69,23 +73,27 @@ impl StateMachine for ApprovalState {
     const INITIAL: Self = Self::Requested;
 
     fn apply(self, event: ApprovalEvent) -> Result<Self, InvalidTransition<Self, ApprovalEvent>> {
-        use ApprovalState::{Approved, Expired, Rejected, Requested, Superseded};
+        use ApprovalState::{Approved, Consumed, Expired, Rejected, Requested, Superseded};
         let next = match event {
             ApprovalEvent::Approve => match self {
                 Requested => Some(Approved),
-                Approved | Rejected | Expired | Superseded => None,
+                Approved | Rejected | Expired | Superseded | Consumed => None,
             },
             ApprovalEvent::Reject => match self {
                 Requested => Some(Rejected),
-                Approved | Rejected | Expired | Superseded => None,
+                Approved | Rejected | Expired | Superseded | Consumed => None,
             },
             ApprovalEvent::Expire => match self {
                 Requested => Some(Expired),
-                Approved | Rejected | Expired | Superseded => None,
+                Approved | Rejected | Expired | Superseded | Consumed => None,
             },
             ApprovalEvent::Supersede => match self {
                 Requested | Approved => Some(Superseded),
-                Rejected | Expired | Superseded => None,
+                Rejected | Expired | Superseded | Consumed => None,
+            },
+            ApprovalEvent::Consume => match self {
+                Approved => Some(Consumed),
+                Requested | Rejected | Expired | Superseded | Consumed => None,
             },
         };
         step(self, event, next)
@@ -93,7 +101,7 @@ impl StateMachine for ApprovalState {
 
     fn is_terminal(self) -> bool {
         match self {
-            Self::Rejected | Self::Expired | Self::Superseded => true,
+            Self::Rejected | Self::Expired | Self::Superseded | Self::Consumed => true,
             Self::Requested | Self::Approved => false,
         }
     }
@@ -106,7 +114,7 @@ impl ApprovalState {
         match self {
             Self::Approved => Some(IssueEvent::ApprovalGranted),
             Self::Rejected | Self::Expired => Some(IssueEvent::ApprovalDenied),
-            Self::Requested | Self::Superseded => None,
+            Self::Requested | Self::Superseded | Self::Consumed => None,
         }
     }
 }
@@ -208,11 +216,19 @@ impl Approval {
         self.state
     }
 
-    /// Única condición para emitir una credencial R3: aprobada y para este mismo hash.
+    /// El worker la entrega a una corrida (pep.json y credencial R3): ya no vale para otra.
+    pub fn consume(&mut self) -> Result<ApprovalState, ApprovalError> {
+        self.state = self.state.apply(ApprovalEvent::Consume)?;
+        Ok(self.state)
+    }
+
+    /// Única condición para emitir una credencial R3: consumida por la corrida que la pide
+    /// (un solo uso, ADR-0062) y para este mismo hash. Aprobada sin entregar todavía no basta.
     pub fn authorizes(&self, hash: &ArtifactHash) -> bool {
         match self.state {
-            ApprovalState::Approved => *hash == self.artifact_hash,
+            ApprovalState::Consumed => *hash == self.artifact_hash,
             ApprovalState::Requested
+            | ApprovalState::Approved
             | ApprovalState::Rejected
             | ApprovalState::Expired
             | ApprovalState::Superseded => false,

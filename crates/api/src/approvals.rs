@@ -33,6 +33,8 @@ pub enum ApprovalStateDto {
     Rejected,
     Expired,
     Superseded,
+    /// Entregada a una corrida (un solo uso, ADR-0062): no vale para otra.
+    Consumed,
 }
 
 impl From<ApprovalState> for ApprovalStateDto {
@@ -43,6 +45,7 @@ impl From<ApprovalState> for ApprovalStateDto {
             ApprovalState::Rejected => Self::Rejected,
             ApprovalState::Expired => Self::Expired,
             ApprovalState::Superseded => Self::Superseded,
+            ApprovalState::Consumed => Self::Consumed,
         }
     }
 }
@@ -55,6 +58,7 @@ impl From<ApprovalStateDto> for ApprovalState {
             ApprovalStateDto::Rejected => Self::Rejected,
             ApprovalStateDto::Expired => Self::Expired,
             ApprovalStateDto::Superseded => Self::Superseded,
+            ApprovalStateDto::Consumed => Self::Consumed,
         }
     }
 }
@@ -90,6 +94,9 @@ pub struct Approval {
     /// Hasta cuándo vale una aprobación concedida (PEP y credenciales R3).
     pub use_by: Option<DateTime<Utc>>,
     pub superseded_by: Option<Uuid>,
+    /// Cuándo y a qué corrida se entregó (un solo uso): ninguna otra la puede usar.
+    pub consumed_at: Option<DateTime<Utc>>,
+    pub consumed_run_id: Option<Uuid>,
 }
 
 impl From<ApprovalRecord> for Approval {
@@ -116,6 +123,8 @@ impl From<ApprovalRecord> for Approval {
             comment: a.comment,
             use_by: a.use_by,
             superseded_by: a.superseded_by.map(|id| id.as_uuid()),
+            consumed_at: a.consumed_at,
+            consumed_run_id: a.consumed_run_id.map(|id| id.as_uuid()),
         }
     }
 }
