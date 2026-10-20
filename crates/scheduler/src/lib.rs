@@ -24,6 +24,7 @@ pub mod objectives;
 pub mod planning;
 pub mod quota;
 pub mod tools;
+pub mod world;
 
 use std::collections::BTreeMap;
 use std::time::Duration;

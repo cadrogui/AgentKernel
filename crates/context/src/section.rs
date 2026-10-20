@@ -110,6 +110,7 @@ fn is_dangerous(c: char) -> bool {
                 | '\u{2028}'..='\u{202E}'
                 | '\u{2060}'..='\u{2069}'
                 | '\u{FEFF}'
+                | '\u{E0000}'..='\u{E007F}'
         )
 }
 
@@ -231,6 +232,9 @@ pub struct WakeContext {
     /// código de salida y el resumen que dejó RTK en el sandbox (≤ 50 líneas), nunca el log
     /// completo. Es salida de un comando del agente: va cercado como dato.
     pub tool_result: Option<String>,
+    /// Extracto del modelo del mundo del `subject` del issue (E12-S5, ADR-0067), solo si el rol
+    /// tiene `[context] world = true`. Ya acotado por quien lo arma; va cercado como dato.
+    pub world: Option<String>,
     /// Puntero a la memoria del rol en el proyecto (E10-S5, ADR-0037 §3), ya acotado por
     /// [`crate::MemorySnapshot::pointer`]; solo si el rol tiene `[context] memory = true`.
     pub memory: Option<String>,
@@ -293,5 +297,15 @@ mod tests {
         assert!(!body.contains("~~~"));
         assert!(text.contains("\\u{202E}") && text.contains("\\u{0007}"));
         assert!(!text.contains('\u{202E}'));
+    }
+
+    #[test]
+    fn unicode_tags_are_escaped() {
+        let s = Section::fenced("x", 1, "# H\n\n", "mundo", "ok\u{E0049}\u{E007F}");
+        let text = s.text();
+        assert!(
+            text.contains("\\u{E0049}") && !text.contains('\u{E0049}'),
+            "{text}"
+        );
     }
 }

@@ -98,5 +98,7 @@
   {"source": "internal", "kind": "role.paused", "payload": {"role": "dev", "reason": "manual", "human": "mikel", "via": {}}},
   {"source": "internal", "kind": "issue.paused", "payload": {"issue_id": "0193a000-0000-7000-8000-000000000001", "role": "dev", "reason": "manual", "human": "mikel", "via": {}}},
   {"source": "internal", "kind": "issue.resumed", "payload": {"issue_id": "0193a000-0000-7000-8000-000000000001", "role": "dev", "reason": "manual", "human": "mikel", "via": {}}},
-  {"source": "internal", "kind": "channel.thread_bound", "payload": {"issue_id": "0193a000-0000-7000-8000-000000000001", "channel": "slack", "conversation": "C1", "thread": "1.0", "by": "api:canal-slack (key ab12)"}}
+  {"source": "internal", "kind": "channel.thread_bound", "payload": {"issue_id": "0193a000-0000-7000-8000-000000000001", "channel": "slack", "conversation": "C1", "thread": "1.0", "by": "api:canal-slack (key ab12)"}},
+  {"source": "internal", "kind": "world.asserted", "payload": {"issue_id": "0193a000-0000-7000-8000-000000000001", "run_id": "0193a000-0000-7000-8000-000000000002", "role": "sre", "index": 1, "fact": {"fact": "depends_on", "service": "api", "on": "db"}}},
+  {"source": "internal", "kind": "world.assert_rejected", "payload": {"issue_id": "0193a000-0000-7000-8000-000000000001", "run_id": "0193a000-0000-7000-8000-000000000002", "role": "sre", "index": 2, "reason": "schema"}}
 ]

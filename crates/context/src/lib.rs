@@ -31,7 +31,7 @@ pub use memory::{ENTRIES_DIR, INDEX_FILE, MemoryItem, MemorySnapshot, is_safe_id
 pub use providers::MemoryPointer;
 pub use providers::{
     CoveredEvents, IssueTask, L0Provider, L1Provider, L2Provider, PreviousHandoff, ProjectBrief,
-    ProjectIdentity, RoleCharter, RoleIdentity, RoleTools,
+    ProjectIdentity, RoleCharter, RoleIdentity, RoleTools, WorldFacts,
 };
 pub use render::{BreakpointPolicy, NoBreakpoints, PrefixBreakpoints, PromptBlock, RenderedPrompt};
 pub use role::{LayerBudgets, PREFIX_CEILING_TOKENS, RoleContext};

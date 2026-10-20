@@ -20,6 +20,7 @@ mod risk;
 mod run;
 mod session;
 mod usage;
+pub mod world;
 
 pub use agent_state::{AgentState, PauseCause, RoleHold, WaitReason};
 pub use approval::{Approval, ApprovalError, ApprovalEvent, ApprovalState, ArtifactHash, HumanId};

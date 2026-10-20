@@ -395,6 +395,13 @@ action = "ignore"
 reason = "deploys observados por el canary (E8-S2): el veredicto ya reencola el issue; el registro es para el modelo del mundo y los canales"
 
 [[rule]]
+name = "world-facts"
+kind = "world.*"
+source = "internal"
+action = "ignore"
+reason = "hechos afirmados por agentes y sus rechazos (E12-S5, ADR-0067): los proyecta el modelo del mundo; no son trabajo nuevo"
+
+[[rule]]
 name = "job-failed"
 kind = "job.failed"
 source = "internal"
