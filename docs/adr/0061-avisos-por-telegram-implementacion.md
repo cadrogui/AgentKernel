@@ -17,8 +17,10 @@ cuando otros ya lo recibieron, y cómo se prueba que la key no tiene más que `r
 2. **Cliente de la API sin escrituras.** El cliente solo tiene `events_after` y `tail_seq` (GET
    `/v1/events`). No hay ningún método POST/PUT: aunque se le diera una key `operate`, el
    adaptador no podría usarla. Los tests crean la key con `read` solamente y verifican que la API
-   recibió solo `GET /v1/events`. No se agregó un endpoint de "quién soy" a la API: no hacía falta
-   y habría ampliado el contrato.
+   recibió solo `GET /v1/events`. Actualización 2026-10-20 (H21-D6): la API suma `GET /v1/whoami`
+   (prefijo, dueño y scopes de la key que llama) y el adaptador lo llama al arrancar: con
+   `operate` o `approve` no arranca, y si la API no contesta tampoco (falla cerrado). Es el único
+   GET además de `/v1/events`.
 3. **Varios chats en un `Sent` y fallas parciales.**
    - `send` manda a cada chat de `AK_TELEGRAM_CHAT_IDS`, en orden. `Sent::conversation` es
      `telegram` y `Sent::id` lleva los pares `chat:mensaje` separados por `;`. `edit` los

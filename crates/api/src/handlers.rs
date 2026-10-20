@@ -19,7 +19,7 @@ use crate::auth::{CanOperate, CanRead};
 use crate::dto::{
     CreateIssue, DeadLetter, DeadLetterPage, Event, EventFilterParams, EventPage, Issue,
     IssueFilterParams, IssuePage, LedgerEntryDto, LedgerFilterParams, LedgerPage, PageParams,
-    ReopenRequest, Role, RoleList, Run, RunFilterParams, RunPage, Stats, StatsParams,
+    ReopenRequest, Role, RoleList, Run, RunFilterParams, RunPage, Stats, StatsParams, WhoAmI,
 };
 use crate::error::{ApiError, ErrorBody};
 use crate::pagination;
@@ -613,6 +613,25 @@ pub async fn get_role(
         .cloned()
         .map(Json)
         .ok_or_else(|| ApiError::NotFound(format!("el rol {name:?}")))
+}
+
+/// La key que llama, con sus scopes (H21-D6: los adaptadores verifican al arrancar que su key
+/// no tenga más permisos de los que les tocan). Cualquier key válida la puede leer.
+#[utoipa::path(
+    get, path = "/v1/whoami", tag = "keys",
+    responses(
+        (status = 200, body = WhoAmI),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+    ),
+    security(("api_key" = ["read"]))
+)]
+pub async fn whoami(CanRead(who): CanRead) -> Json<WhoAmI> {
+    Json(WhoAmI {
+        key_prefix: who.prefix.clone(),
+        owner: who.owner.as_str().to_owned(),
+        scopes: who.scopes.iter().copied().collect(),
+    })
 }
 
 /// Ruta inexistente bajo `/v1`. Llega acá solo con una key válida (el middleware va antes).

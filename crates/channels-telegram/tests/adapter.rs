@@ -262,8 +262,9 @@ async fn waiting_reaches_every_allowlisted_chat_as_inert_plain_text(pool: PgPool
     let seen = api.seen.lock().unwrap().clone();
     assert!(!seen.is_empty());
     assert!(
-        seen.iter().all(|r| r.starts_with("GET /v1/events")),
-        "el adaptador solo lee eventos: {seen:?}"
+        seen.iter()
+            .all(|r| r.starts_with("GET /v1/events") || r == "GET /v1/whoami"),
+        "el adaptador solo lee eventos (y su key al arrancar): {seen:?}"
     );
     let scopes: Vec<String> =
         sqlx::query_scalar("SELECT unnest(scopes) FROM api_keys WHERE prefix = $1")
@@ -279,6 +280,59 @@ async fn waiting_reaches_every_allowlisted_chat_as_inert_plain_text(pool: PgPool
         .unwrap();
     assert_eq!(saved, api.max_seq().await, "cursor guardado en el archivo");
     adapter.abort();
+}
+
+/// Key extra del tenant de `api` con otros scopes (la crea el rol administrativo).
+async fn key_with(pool: &PgPool, api: &Api, scopes: &[Scope]) -> String {
+    let generated = ak_api::generate_key().unwrap();
+    let admin_options = ak_store::admin_options_for(&pool.connect_options()).unwrap();
+    let admin = ak_store::connect_with(admin_options, 1).await.unwrap();
+    let mut conn = admin.acquire().await.unwrap();
+    api_keys::create(
+        &mut conn,
+        &api_keys::NewApiKey {
+            tenant_id: api.tenant,
+            prefix: generated.prefix.clone(),
+            secret_sha256: generated.secret_sha256,
+            owner: "canal-telegram".to_owned(),
+            label: "key con más permisos".to_owned(),
+            scopes: scopes.iter().map(|s| s.as_str().to_owned()).collect(),
+        },
+    )
+    .await
+    .unwrap();
+    generated.token.expose().clone()
+}
+
+/// H21-D6: con una key que puede operar o aprobar, el adaptador no arranca ni manda nada; lo
+/// que vale son los scopes que informa la API.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn refuses_to_start_with_a_key_that_can_operate_or_approve(pool: PgPool) {
+    let fake = Fake::start().await;
+    let api = Api::start(&pool).await;
+    api.append("incident.opened", json!({ "role": "sre" }))
+        .await;
+    for (scopes, forbidden) in [
+        (vec![Scope::Read, Scope::Operate], "operate"),
+        (vec![Scope::Approve], "approve"),
+    ] {
+        let key = key_with(&pool, &api, &scopes).await;
+        let mut config = api.config(&fake, &CHATS, Start::After(0));
+        config.api_key = Secret::new(key.clone());
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            ak_channels_telegram::run(config, std::future::pending()),
+        )
+        .await
+        .expect("falla al arrancar, no queda corriendo")
+        .unwrap_err();
+        assert!(
+            matches!(&err, ak_channels_telegram::RunError::ForbiddenScope { scope, .. } if scope == forbidden),
+            "{err}"
+        );
+        assert!(!err.to_string().contains(&key), "{err}");
+    }
+    assert!(fake.sends().is_empty(), "no avisó nada");
 }
 
 /// Criterio 3 de E7-S6: un 429 con `retry_after: 3` hace esperar al menos 3 s y el aviso llega

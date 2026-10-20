@@ -436,6 +436,7 @@ POST /v1/issues                             POST /v1/issues/{id}/reopen  (operat
 GET  /v1/runs[?issue_id]  /v1/runs/{id}  /v1/ledger[?run_id]  /v1/events[?kind]  /v1/events/{id}
 GET  /v1/stats[?period=day|month|all]       (read; akctl status y stats)
 GET  /v1/roles  /v1/roles/{name}            (AK_ROLES_DIR; vacío sin la variable)
+GET  /v1/whoami                             (cualquier key: prefijo, dueño y scopes; H21-D6)
 GET  /v1/approvals[?state]  /v1/approvals/{id}                                  (read)
 POST /v1/approvals/{id}/approve|reject      (approve, verificado en la base con el secreto de la
                                             key; sin él → 403 auditado; hash distinto, vencida o

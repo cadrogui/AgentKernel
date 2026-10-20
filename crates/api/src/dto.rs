@@ -527,6 +527,16 @@ pub struct RoleProfile {
     pub max_turns: u32,
 }
 
+/// La key que llama (`GET /v1/whoami`): prefijo, dueño y scopes, nunca el secreto ni su hash.
+/// Un adaptador la lee al arrancar para negarse a correr con más permisos de los que le tocan
+/// (ADR-0027: `ak-slack` sin `approve`; ADR-0061: `ak-telegram` solo `read`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WhoAmI {
+    pub key_prefix: String,
+    pub owner: String,
+    pub scopes: Vec<crate::auth::Scope>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct RoleList {
     pub items: Vec<Role>,
