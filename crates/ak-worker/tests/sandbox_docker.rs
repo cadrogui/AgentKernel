@@ -1086,7 +1086,7 @@ async fn an_r3_credential_reaches_only_the_approved_wake(pool: PgPool) {
             risk: 3,
             reason: "iam".into(),
             ttl_secs: 900,
-            env_var: "AK_QA_IAM_TOKEN".into(),
+            env_var: "QA_IAM_SESSION_TOKEN".into(),
             scope: serde_json::json!({}),
         };
         ak_store::credentials::catalog_set(&mut conn, &entry, "test")
