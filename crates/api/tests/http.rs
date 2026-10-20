@@ -307,9 +307,9 @@ async fn memory_purge_is_human_audited_and_keeps_the_row(pool: PgPool) {
     let api = Api::new(&pool).await;
     let (issue, run_id, _) = leased_with_run(&pool, api.tenant, "memoria").await;
     let run = RunId::from_uuid(run_id);
-    let a = memory_entry(&api, run, "org/r", "primera", "decision:1").await;
-    let b = memory_entry(&api, run, "org/r", "segunda", "decision:2").await;
-    let other = memory_entry(&api, run, "org/otro", "otro proyecto", "decision:3").await;
+    let a = memory_entry(&api, run, "org/r", "primera", "note:1").await;
+    let b = memory_entry(&api, run, "org/r", "segunda", "note:2").await;
+    let other = memory_entry(&api, run, "org/otro", "otro proyecto", "note:3").await;
     let row: (Uuid, String, Uuid, i64) = sqlx::query_as(
         "SELECT tenant_id, role, source_issue_id,
                 extract(day FROM expires_at - created_at)::bigint
@@ -468,6 +468,33 @@ async fn memory_purge_is_human_audited_and_keeps_the_row(pool: PgPool) {
     .await
     .unwrap_err();
     assert_eq!(sqlstate(&err).as_deref(), Some("42501"));
+    // La procedencia y el slot salen del `kind` (QA E10-S5): texto del agente nunca es `platform`.
+    for (kind, provenance, slot) in [
+        ("note", "platform", "note:8"),
+        ("decision", "agent+human", "note:8"),
+        ("verdict", "agent", "verdict"),
+        ("qa", "agent", "qa"),
+        ("note", "agent", "verdict"),
+        ("progress", "agent", "note:8"),
+        ("concern", "agent", "handoff"),
+    ] {
+        let err = sqlx::query(
+            "INSERT INTO memory_entries (id, project, kind, provenance, title, body, source_run_id, slot)
+             VALUES (gen_random_uuid(), 'org/r', $2::memory_kind, $3::memory_provenance, 't', 'b', $1, $4)",
+        )
+        .bind(run_id)
+        .bind(kind)
+        .bind(provenance)
+        .bind(slot)
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            sqlstate(&err).as_deref(),
+            Some("23514"),
+            "{kind}/{provenance}/{slot}"
+        );
+    }
     let err = sqlx::query("SELECT purge_memory_with_key('x', 'y', 'dev', 'org/otro', NULL)")
         .execute(&mut *conn)
         .await
@@ -1533,8 +1560,8 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
     }
     // E10-S5: dos entradas de memoria de la corrida (una se purga por id).
     let run = RunId::from_uuid(run_id);
-    let memory_keep = memory_entry(&api, run, "org/r", "keep", "decision:1").await;
-    let memory_purge = memory_entry(&api, run, "org/r", "purgar", "decision:2").await;
+    let memory_keep = memory_entry(&api, run, "org/r", "keep", "note:1").await;
+    let memory_purge = memory_entry(&api, run, "org/r", "purgar", "note:2").await;
     let via = json!({ "via": { "channel": "slack", "team_id": "T1", "user_id": "U1" } });
     let comment = json!({
         "text": "ojo con el timeout",

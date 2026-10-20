@@ -475,6 +475,39 @@ mod tests {
         assert_eq!(notes[1].result.as_ref().unwrap().body, "PATH=***");
     }
 
+    /// QA E10-S5: un enlace duro a un archivo ajeno y un FIFO se descartan sin leerlos ni
+    /// bloquear, y el original del enlace duro queda intacto.
+    #[test]
+    fn hard_links_and_fifos_in_the_outbox_are_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        prepare_outbox(dir.path(), false).unwrap();
+        let outbox = outbox_dir(dir.path());
+        let outside = dir.path().join("ajeno.md");
+        std::fs::write(&outside, note("note", "de otro")).unwrap();
+        std::fs::hard_link(&outside, outbox.join("a-hard.md")).unwrap();
+        let fifo = outbox.join("b-fifo.md");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let none = SandboxEnv::new();
+        let screen = Screen {
+            redactor: &none,
+            secrets: &none,
+        };
+        let notes = take_outbox(dir.path(), screen);
+        let reasons: Vec<_> = notes.iter().map(|n| n.result.clone().err()).collect();
+        assert_eq!(
+            reasons,
+            [Some(NoteRejection::NotAFile), Some(NoteRejection::NotAFile)]
+        );
+        assert!(outside.exists());
+        assert!(!outbox.exists());
+    }
+
     #[test]
     fn a_symlinked_outbox_is_replaced_and_never_followed() {
         let dir = tempfile::tempdir().unwrap();

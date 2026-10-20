@@ -102,16 +102,7 @@ impl Section {
 
 /// Controles (salvo `\n` y `\t`) y marcas bidi/invisibles que reordenan o esconden texto.
 fn is_dangerous(c: char) -> bool {
-    (c.is_control() && c != '\n' && c != '\t')
-        || matches!(
-            c,
-            '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{2069}'
-                | '\u{FEFF}'
-                | '\u{E0000}'..='\u{E007F}'
-        )
+    (c.is_control() && c != '\n' && c != '\t') || ak_domain::memory::is_invisible(c)
 }
 
 /// Escapa lo peligroso como `\u{XXXX}` visible.
@@ -307,5 +298,18 @@ mod tests {
             text.contains("\\u{E0049}") && !text.contains('\u{E0049}'),
             "{text}"
         );
+    }
+
+    #[test]
+    fn soft_hyphen_variation_selectors_and_supplementary_tags_are_escaped() {
+        let s = Section::fenced("x", 1, "# H\n\n", "memoria", "a\u{AD}b\u{FE0F}c\u{E0100}d");
+        let text = s.text();
+        for (c, escaped) in [
+            ('\u{AD}', "\\u{00AD}"),
+            ('\u{FE0F}', "\\u{FE0F}"),
+            ('\u{E0100}', "\\u{E0100}"),
+        ] {
+            assert!(text.contains(escaped) && !text.contains(c), "{text}");
+        }
     }
 }

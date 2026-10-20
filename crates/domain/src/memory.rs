@@ -278,10 +278,10 @@ pub fn parse_note(text: &str) -> Result<MemoryDraft, NoteRejection> {
     })
 }
 
-/// Controles (salvo salto de línea y tabulador) y caracteres de dirección bidi, fuera.
+/// Controles (salvo salto de línea y tabulador) y marcas invisibles, fuera.
 fn sanitize(text: &str) -> String {
     text.chars()
-        .filter(|c| !is_bidi(*c))
+        .filter(|c| !is_invisible(*c))
         .map(|c| {
             if c.is_control() && c != '\n' && c != '\t' {
                 ' '
@@ -294,13 +294,32 @@ fn sanitize(text: &str) -> String {
 
 fn single_line(text: &str) -> String {
     text.chars()
-        .filter(|c| !is_bidi(*c))
+        .filter(|c| !is_invisible(*c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
 }
 
-fn is_bidi(c: char) -> bool {
-    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}')
+/// Marcas invisibles o de dirección que esconden o reordenan texto (bidi, ancho cero, rellenos
+/// de Hangul, selectores de variación, etiquetas Unicode...). Misma lista que los títulos del
+/// modelo del mundo (L-840); la usa también la cerca de L2 (`ak_context::Section::fenced`).
+pub fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
 }
 
 /// Regla del escáner de secretos que encontró algo (subconjunto de las de gitleaks que corre
@@ -619,6 +638,11 @@ mod tests {
         let draft = parse_note(note).unwrap();
         assert_eq!(draft.title, "ab c");
         assert_eq!(draft.body, "x [31my\n\tz");
+        // Invisibles (QA E10-S5): guion blando, selector de variación, ancho cero, etiquetas.
+        let hidden = "---\nkind: note\ntitle: a\u{AD}b\u{FE0F}c\u{200B}d\u{E0100}e\u{E0049}\n---\nf\u{3164}g\u{2061}h";
+        let draft = parse_note(hidden).unwrap();
+        assert_eq!(draft.title, "abcde");
+        assert_eq!(draft.body, "fgh");
     }
 
     #[test]

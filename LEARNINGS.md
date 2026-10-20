@@ -1946,3 +1946,25 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: en la Mac, probar la firma con el propio `git commit` (o `gpg` corrido en background con `run_in_background`), nunca con `timeout`; leer el stderr completo antes de concluir.
 - Trigger: un `timeout`, `gtimeout` o cualquier utilidad GNU en un comando del host.
 - Aplicaciones: 1
+
+
+### L-890 · Unir "los dos lados" de un conflicto deja un atributo compartido en un solo campo · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de E10-S5, merge con E12-S5): las dos ramas agregaron un campo a `ContextTable` debajo de `#[serde(default)]`; el atributo quedó fuera del conflicto (contexto común) y al juntar `world` y `memory` solo el primero lo tuvo. `memory` pasó a ser obligatorio y todo rol sin `memory` dejó de cargar (lo encontró `just context-golden`).
+- Causa raíz: git marca solo las líneas que difieren; lo que precede al conflicto pertenece a un único campo, no a los dos.
+- Regla: al resolver tomando los dos lados, revisar la línea anterior y posterior al conflicto (atributos, comas, cierre de tuplas o llaves) y duplicarla si acompañaba a cada lado; compilar y correr un test que cargue un archivo SIN los campos nuevos antes de commitear.
+- Trigger: conflicto de dos campos o variantes nuevas en un struct con `#[serde(...)]`, o en una lista de tuplas.
+- Aplicaciones: 1 (QA E10-S5)
+
+### L-891 · La procedencia que confía en quien inserta no es procedencia · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de E10-S5): el trigger de `memory_entries` fijaba tenant, rol, issue y fechas desde la corrida, pero `provenance` y `slot` los elegía el worker (GRANT de INSERT sobre esas columnas). Un error del worker podía guardar texto del agente como `platform`, que es justo lo que dice cuánto confiar en una entrada.
+- Causa raíz: se acotó en la base lo que identifica la fila y se dejó en Rust lo que la califica.
+- Regla: si un campo es función de otro (procedencia ← kind, slot ← kind), la base lo verifica en el trigger y rechaza la combinación (23514); un test inserta como la app cada combinación inválida.
+- Trigger: una columna de confianza o de origen (`provenance`, `source`, `origin`, `self_actor`) en el GRANT de INSERT de la app.
+- Aplicaciones: 1 (QA E10-S5)
+
+### L-892 · Tres listas de "invisibles" divergen: una sola función compartida · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de E10-S5): `ak_domain::memory` solo quitaba bidi; la cerca de L2 (`Section::fenced`) escapaba además ancho cero y etiquetas hasta E007F; los títulos del modelo del mundo (L-840) ya rechazaban guion blando, selectores de variación (FE00-FE0F) y etiquetas hasta E0FFF. Un título de memoria con U+00AD, U+FE0F o U+E0100 llegaba intacto al índice, a la API y a L2.
+- Causa raíz: cada historia copió la lista que tenía a mano y la amplió solo en su crate.
+- Regla: las marcas invisibles se deciden con `ak_domain::memory::is_invisible` (la usa la cerca de L2); una lista nueva de caracteres peligrosos la reutiliza o la amplía ahí, con un test por rango.
+- Trigger: un `matches!(c, '\u{200B}'..` o `is_bidi` nuevo fuera de `ak_domain`.
+- Aplicaciones: 1 (QA E10-S5)

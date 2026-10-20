@@ -44,3 +44,5 @@ Todo pasa por `MemoryDraft` (título ≤ 120 caracteres en una línea, cuerpo �
 - Activación por rol con `[context] memory = true` (apagada por defecto), a medir en E13-S2.
 - Métricas nuevas: `memory_entries_total{role,kind}` y `memory_dropped_total{role,reason}`.
 - Deuda: el escáner es una lista corta; un secreto con forma desconocida y que no está en el entorno pasa (igual que en las trazas, ADR-0028). En host la instantánea es de solo lectura por permisos, no por montaje.
+- QA (2026-10-20, migración `20261020240000`): la base deriva y verifica la procedencia y el slot desde el `kind` (tabla de §3; `note:<n>` para las notas) y rechaza otra combinación con 23514 (L-891). Las marcas invisibles se quitan al guardar y se escapan en la cerca con una sola lista, `ak_domain::memory::is_invisible` (L-892).
+- Residual conocido: `verdict` y `qa` se guardan sin el filtro del entorno de la corrida (solo el escáner): el texto no viene del entorno del agente en ese wake. Una entrada purgada sigue visible con su cuerpo en `GET /v1/memory?include_inactive=true` (scope `read`); si se purga por un secreto filtrado, el secreto sigue en la fila.
