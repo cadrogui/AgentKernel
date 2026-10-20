@@ -578,3 +578,7 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - E13-S1 harness de evals (ADR-0063, L-740+, 5482);
   - E10-S4 diagnóstico de cache (ADR-0064, L-750+, 5483).
 - **Mergeada E13-S1** (QA ok, 955 tests, `just evals fake-host`: 6/8 entregados y dispersión 0 %). QA reservó flags peligrosas del perfil (`AK_DOCKER_BIN`, `AK_CREDENTIALS_DIR`, tokens y URLs). Pendientes en H27. Uso: semana 7 %, sesión 39 %.
+- **Tanda 10 (coders de la fase 2):**
+  - E10-S2 skills progresivas (ADR-0065, L-790+, 5487);
+  - E10-S3 tools diferidas (ADR-0066, L-800+, 5488);
+  - E12-S5 modelo del mundo v1 (ADR-0067, L-810+, 5489).
