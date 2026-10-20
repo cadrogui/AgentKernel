@@ -12,6 +12,7 @@ mod job;
 mod machine;
 mod objective;
 mod planning;
+mod prefix;
 mod procedure;
 mod quota;
 mod risk;
@@ -38,6 +39,7 @@ pub use planning::{
     PlannedIssue, PlanningDecision, PlanningHistory, PlanningLimits, SkipReason, ValidPlan,
     decide_planning, key_result_regressed, parse_plan,
 };
+pub use prefix::{PrefixDivergence, PrefixLayer, PrefixSpan, first_divergence};
 pub use procedure::{Procedure, ProcedureEvent, ProcedureState};
 pub use quota::{
     CostEstimates, DEFAULT_FAILOVER_RUNS_PER_HOLD, FailoverDenial, FailoverPolicy, GateDecision,

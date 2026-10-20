@@ -32,6 +32,7 @@ struct Measured {
     allowed_arg: String,
     context: serde_json::Value,
     system: String,
+    prefix_hash: String,
 }
 
 async fn run_once(pool: &PgPool, table: &str, title: &str) -> Measured {
@@ -69,7 +70,14 @@ async fn run_once(pool: &PgPool, table: &str, title: &str) -> Measured {
         serde_json::from_str(&std::fs::read_to_string(spool.join("context.json")).unwrap())
             .unwrap();
     let system = std::fs::read_to_string(spool.join("input/l0_l1.txt")).unwrap();
+    // Prefijo que registra el diagnóstico de cache (E10-S4, ADR-0064).
+    let (prefix_hash,): (String,) = sqlx::query_as("SELECT prefix_hash FROM runs WHERE id = $1")
+        .bind(report.run_id.as_uuid())
+        .fetch_one(pool)
+        .await
+        .unwrap();
     Measured {
+        prefix_hash,
         input_tokens,
         tools_arg: pair("--tools"),
         allowed_arg: pair("--allowedTools"),
@@ -81,14 +89,21 @@ async fn run_once(pool: &PgPool, table: &str, title: &str) -> Measured {
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn cli_profile_declares_only_the_fixed_subset_and_the_ledger_shows_the_saving(pool: PgPool) {
     let all = run_once(&pool, "", "Todas las herramientas").await;
-    let subset = run_once(
-        &pool,
-        "[context.tools]\n\
-         loaded = [\"Bash\", \"Read\"]\n\
-         subset = [\"Bash\", \"Read\", \"Edit\"]\n",
-        "Subconjunto fijo",
-    )
-    .await;
+    let table = "[context.tools]\n\
+                 loaded = [\"Bash\", \"Read\"]\n\
+                 subset = [\"Bash\", \"Read\", \"Edit\"]\n";
+    let subset = run_once(&pool, table, "Subconjunto fijo").await;
+    let again = run_once(&pool, table, "Otra vez el subconjunto").await;
+
+    // La lista visible es estable por rol y perfil: otra corrida declara lo mismo, con la misma
+    // huella del plan y el mismo prefijo (no se rompe el cache entre corridas).
+    assert_eq!(again.tools_arg, subset.tools_arg);
+    assert_eq!(
+        again.context["tools"]["fingerprint"],
+        subset.context["tools"]["fingerprint"]
+    );
+    assert_eq!(again.prefix_hash, subset.prefix_hash);
+    assert_eq!(again.input_tokens, subset.input_tokens);
 
     // Sin `[context.tools]` (Null Object) viaja todo, como antes de E10-S3.
     assert_eq!(all.tools_arg, "Bash,Edit,Glob,Grep,Read,Write");

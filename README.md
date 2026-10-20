@@ -62,6 +62,7 @@ akctl issue create --role <rol> --title <t> [--body <b>] [--verify-cmd <cmd>] [-
 akctl issue show <id>
 akctl issue reopen <id> [--comment <respuesta>]      reapertura humana de un blocked (operate)
 akctl runs [--issue <id>] [--limit <n>]
+akctl cache <run_id>                                 por qué la corrida no aprovechó el cache (E10-S4)
 akctl stats [--period day|month|all]                 day y month: calendario UTC
 akctl events replay [--after <seq>] [--kind <k>] [--limit <n>]
 akctl approvals [--state requested|approved|rejected|expired|superseded]   pedidos R3 (E6-S3)
@@ -202,6 +203,8 @@ Para usarlo con un Telegram real (pendiente de revisión humana; nunca se probó
 4. Arrancar `ak-telegram` con las variables de arriba.
 ## Compilador de contexto (E10-S1, ADR-0025)
 `crates/context` (`ak-context`) arma el prompt en tres capas: L0 (rol: identidad, reglas, herramientas, charter), L1 (proyecto) y L2 (tarea, intento, eventos cubiertos). No llama a ningún modelo. L0 depende solo del rol: el worker la compila al cargar cada rol, registra su SHA-256 en `runs.l0_hash` (de escritura única) y rechaza la corrida si una compilación posterior no da los mismos bytes. Cada capa tiene un presupuesto de tokens en `[context.budgets]` del rol (por defecto 4000, 11000 y 24000; `l0 + l1 ≤ 15000`). Los tokens se estiman con una heurística, sin API (margen en el ADR). Lo que no entra se recorta u omite por prioridad. En el spool quedan `input/l0_l1.txt` (system prompt, montado en el sandbox), `l2.txt` (lo que va por stdin) y `context.json` (tokens y secciones recortadas, sin contenido). Formato del rol: `roles/demo.toml.example`.
+
+Diagnóstico de cache (E10-S4, ADR-0064): cada corrida guarda su prefijo (system prompt) en `context_prefixes`, deduplicado por hash, y su hash en `runs.prefix_hash`. `GET /v1/runs/{id}/cache` y `akctl cache <run_id>` comparan con la corrida anterior del mismo rol y dicen por qué no pegó el cache: L0 cambiado o con deriva (offset del primer byte distinto y sección), prefijo distinto (L1), rol frío, TTL vencido, otro perfil o sesión nueva, con el ratio del ledger. Con `[context] cache_hit_threshold_pct = <0..100>` en el rol, 3 corridas medidas seguidas bajo el umbral emiten `cache.degraded` (uno por racha; va al digest del canal).
 
 ### Correr el worker con la CLI real (no se ejecutó nunca; leer antes)
 
