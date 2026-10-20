@@ -512,3 +512,45 @@ async fn tenants_are_isolated(pool: PgPool) {
         .unwrap();
     assert_eq!(found.attrs["deployed_revision"], 2);
 }
+
+/// Un agente no puede llenar el tope de identidad con servicios inventados: los hechos afirmados
+/// dejan libre una reserva para lo que observa la plataforma (QA de E12-S5).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn asserted_facts_cannot_exhaust_the_identity_cap(pool: PgPool) {
+    use ak_worldmodel::projection::{MAX_IDENTITY_NODES, RESERVED_OBSERVED_IDENTITY};
+    let app = app_pool(&pool).await;
+    let mut log = Log::new();
+    let filled = MAX_IDENTITY_NODES - RESERVED_OBSERVED_IDENTITY;
+    sqlx::query(
+        "INSERT INTO world_nodes (tenant_id, kind, key, attrs, event_id, seq, occurred_at, via)
+         SELECT $1, 'service', 'fake-' || g, '{}', gen_random_uuid(), g, now(), 'world.asserted'
+         FROM generate_series(1, $2) g",
+    )
+    .bind(log.tenant.as_uuid())
+    .bind(filled)
+    .execute(&app)
+    .await
+    .unwrap();
+    log.assert(
+        &app,
+        json!({"fact": "depends_on", "service": "fake-1", "on": "fake-new"}),
+    )
+    .await;
+    log.deploy(&app, "healthy", "real-api", "prod", 3).await;
+    bus::catch_up(&app, &WorldConsumer, 50).await.unwrap();
+    let mut conn = app.acquire().await.unwrap();
+    let invented = NodeRef::new(NodeKind::Service, "fake-new");
+    assert!(
+        repo::get_node(&mut conn, log.tenant, &invented)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let real = NodeRef::new(NodeKind::Service, "real-api");
+    assert!(
+        repo::get_node(&mut conn, log.tenant, &real)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}

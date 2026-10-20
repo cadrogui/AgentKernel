@@ -110,6 +110,7 @@ fn is_dangerous(c: char) -> bool {
                 | '\u{2028}'..='\u{202E}'
                 | '\u{2060}'..='\u{2069}'
                 | '\u{FEFF}'
+                | '\u{E0000}'..='\u{E007F}'
         )
 }
 
@@ -293,5 +294,15 @@ mod tests {
         assert!(!body.contains("~~~"));
         assert!(text.contains("\\u{202E}") && text.contains("\\u{0007}"));
         assert!(!text.contains('\u{202E}'));
+    }
+
+    #[test]
+    fn unicode_tags_are_escaped() {
+        let s = Section::fenced("x", 1, "# H\n\n", "mundo", "ok\u{E0049}\u{E007F}");
+        let text = s.text();
+        assert!(
+            text.contains("\\u{E0049}") && !text.contains('\u{E0049}'),
+            "{text}"
+        );
     }
 }

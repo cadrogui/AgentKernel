@@ -108,11 +108,20 @@ fn valid_title(title: &str) -> bool {
             !(c.is_control()
                 || matches!(
                     c,
-                    '\u{061C}'
+                    '\u{00AD}'
+                        | '\u{034F}'
+                        | '\u{061C}'
+                        | '\u{115F}'
+                        | '\u{1160}'
+                        | '\u{180B}'..='\u{180F}'
                         | '\u{200B}'..='\u{200F}'
                         | '\u{2028}'..='\u{202E}'
-                        | '\u{2060}'..='\u{2069}'
+                        | '\u{2060}'..='\u{206F}'
+                        | '\u{3164}'
+                        | '\u{FE00}'..='\u{FE0F}'
                         | '\u{FEFF}'
+                        | '\u{FFF0}'..='\u{FFFB}'
+                        | '\u{E0000}'..='\u{E0FFF}'
                         | '~'
                         | '`'
                 ))
@@ -262,6 +271,20 @@ mod tests {
         ];
         for (fact, reason) in cases {
             assert_eq!(validate(&fact), Err(reason), "{fact}");
+        }
+        // Invisibles que `is_control` no ve: etiquetas Unicode (texto oculto), selectores de
+        // variación, guion suave y rellenos (QA de E12-S5).
+        for hidden in [
+            "ok\u{E0049}\u{E0067}",
+            "ok\u{FE0F}",
+            "o\u{00AD}k",
+            "o\u{3164}k",
+            "o\u{180E}k",
+            "o\u{206A}k",
+        ] {
+            let fact = json!({"fact": "decision", "key": "k", "title": hidden,
+                              "about": {"kind": "service", "key": "api"}});
+            assert_eq!(validate(&fact), Err(Rejection::InvalidTitle), "{hidden:?}");
         }
     }
 

@@ -63,10 +63,10 @@ pub async fn apply(conn: &mut PgConnection, stored: &StoredEvent) -> Result<Valu
     };
     let tenant = stored.event.tenant_id;
     repo::lock_tenant(conn, tenant).await?;
+    let cap = projection::identity_cap(stored.event.kind.as_str());
     for write in nodes.iter().filter(|n| IDENTITY.contains(&n.node.kind)) {
         if !repo::node_exists(conn, tenant, &write.node).await?
-            && repo::count_kind(conn, tenant, write.node.kind).await?
-                >= projection::MAX_IDENTITY_NODES
+            && repo::count_kind(conn, tenant, write.node.kind).await? >= cap
         {
             return Ok(json!({ "skipped": "identity_cap" }));
         }

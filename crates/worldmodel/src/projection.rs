@@ -58,6 +58,19 @@ pub const MAX_PROCEDURES: i64 = 500;
 /// Nodos de identidad (servicio, repo, entorno) por tipo y tenant: un evento que crearía uno más
 /// se salta entero (`identity_cap`).
 pub const MAX_IDENTITY_NODES: i64 = 2000;
+/// Parte del tope de identidad que un hecho afirmado no puede ocupar: un agente (o una inyección
+/// que lo convenza) no llena el tope con servicios inventados y deja fuera del grafo, para
+/// siempre, a los que observa la plataforma (QA de E12-S5).
+pub const RESERVED_OBSERVED_IDENTITY: i64 = 500;
+
+/// Tope de identidad para un evento de `kind`.
+pub fn identity_cap(kind: &str) -> i64 {
+    if kind == facts::ASSERTED_KIND {
+        MAX_IDENTITY_NODES - RESERVED_OBSERVED_IDENTITY
+    } else {
+        MAX_IDENTITY_NODES
+    }
+}
 
 pub fn project(event: &CanonicalEvent) -> Projection {
     let kind = event.kind.as_str();
