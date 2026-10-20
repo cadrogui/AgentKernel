@@ -975,3 +975,77 @@ impl Stats {
         }
     }
 }
+
+/// Parámetros de `GET /v1/skills/usage` (E10-S2, ADR-0065).
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct SkillUsageParams {
+    /// Solo este rol.
+    pub role: Option<String>,
+    /// Ventana en días, 1..=365. Por defecto 30.
+    pub days: Option<u32>,
+}
+
+/// Uso de las skills bajo demanda y la regla de promoción a L0: una skill leída en más del
+/// `threshold_pct` de las corridas medidas del rol (con al menos `min_runs`) es candidata. La
+/// promoción es un PR en `roles/` (`preload_skills`), nunca automática.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SkillUsageReport {
+    pub days: u32,
+    pub threshold_pct: u32,
+    pub min_runs: u64,
+    pub roles: Vec<RoleSkillUsage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RoleSkillUsage {
+    pub role: String,
+    /// Corridas del rol con asiento en el ledger (prompt > 0) dentro de la ventana.
+    pub measured_runs: u64,
+    /// Skills leídas al menos una vez, por uso descendente.
+    pub skills: Vec<SkillUsage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SkillUsage {
+    pub skill: String,
+    pub runs: u64,
+    /// `runs / measured_runs`, en porcentaje entero (redondeado hacia abajo).
+    pub pct: u32,
+    /// Cumple la regla de promoción.
+    pub promote: bool,
+}
+
+impl SkillUsageReport {
+    pub fn from_store(days: u32, roles: Vec<ak_store::skills::RoleSkillUsage>) -> Self {
+        use ak_store::skills::{PROMOTION_MIN_RUNS, PROMOTION_THRESHOLD_PCT, should_promote};
+        let count = |n: i64| u64::try_from(n).unwrap_or(0);
+        Self {
+            days,
+            threshold_pct: u32::try_from(PROMOTION_THRESHOLD_PCT).unwrap_or(80),
+            min_runs: count(PROMOTION_MIN_RUNS),
+            roles: roles
+                .into_iter()
+                .map(|r| RoleSkillUsage {
+                    role: r.role,
+                    measured_runs: count(r.measured_runs),
+                    skills: r
+                        .skills
+                        .into_iter()
+                        .map(|s| SkillUsage {
+                            pct: u32::try_from(
+                                (s.runs.saturating_mul(100))
+                                    .checked_div(r.measured_runs)
+                                    .unwrap_or(0),
+                            )
+                            .unwrap_or(0),
+                            promote: should_promote(s.runs, r.measured_runs),
+                            runs: count(s.runs),
+                            skill: s.skill,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+}

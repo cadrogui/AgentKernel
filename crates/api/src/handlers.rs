@@ -19,8 +19,8 @@ use crate::auth::{CanOperate, CanRead};
 use crate::dto::{
     CreateIssue, DeadLetter, DeadLetterPage, Event, EventFilterParams, EventPage, Issue,
     IssueFilterParams, IssuePage, LedgerEntryDto, LedgerFilterParams, LedgerPage, PageParams,
-    ReopenRequest, Role, RoleList, Run, RunCacheDiagnosis, RunFilterParams, RunPage, Stats,
-    StatsParams,
+    ReopenRequest, Role, RoleList, Run, RunCacheDiagnosis, RunFilterParams, RunPage,
+    SkillUsageParams, SkillUsageReport, Stats, StatsParams,
 };
 use crate::error::{ApiError, ErrorBody};
 use crate::pagination;
@@ -648,4 +648,36 @@ pub async fn get_role(
 /// Ruta inexistente bajo `/v1`. Llega acá solo con una key válida (el middleware va antes).
 pub async fn unknown_route() -> ApiError {
     ApiError::NotFound("la ruta".to_owned())
+}
+
+/// Uso de las skills bajo demanda por rol y candidatas a promoción a L0 (E10-S2, ADR-0065;
+/// `akctl skills promote --dry-run`). Solo lectura: promover es un PR en `roles/`.
+#[utoipa::path(
+    get, path = "/v1/skills/usage", tag = "skills",
+    params(SkillUsageParams),
+    responses(
+        (status = 200, body = SkillUsageReport),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+    ),
+    security(("api_key" = ["read"]))
+)]
+pub async fn get_skill_usage(
+    CanRead(who): CanRead,
+    State(state): State<ApiState>,
+    params: Result<Query<SkillUsageParams>, QueryRejection>,
+) -> Result<Json<SkillUsageReport>, ApiError> {
+    let params = query(params)?;
+    let days = params.days.unwrap_or(30);
+    if !(1..=ak_store::skills::MAX_USAGE_DAYS).contains(&days) {
+        return Err(ApiError::BadRequest(format!(
+            "days tiene que estar entre 1 y {}",
+            ak_store::skills::MAX_USAGE_DAYS
+        )));
+    }
+    let mut conn = state.pool.acquire().await?;
+    let roles =
+        ak_store::skills::usage(&mut conn, who.tenant, params.role.as_deref(), days).await?;
+    Ok(Json(SkillUsageReport::from_store(days, roles)))
 }
