@@ -2065,3 +2065,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: todo identificador de proceso que llega por un canal del sandbox se valida antes de usarlo para matar (> 1, distinto del grupo propio) y el ADR lo nombra como residual. Un `Drop` del dueño de esos grupos los mata si la corrida entra en pánico.
 - Trigger: un `kill` con un id que no generó el host.
 - Aplicaciones: 1
+
+### L-933 · Clasificar un error de lectura por su texto convierte el tope en un 5xx reintentable · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de E11-S1): con `message_start` ya recibido y la API colgada, la corrida terminaba a veces `Api{server_error}` ("el stream se cortó") en lugar de `Timeout`; el `RetryDecorator` la habría reintentado. Solo bajo la carga de `just test`.
+- Causa raíz: el timeout de reqwest (igual al tope restante) vencía antes que el chequeo del loop, y el `io::Error` del cuerpo no siempre dice "timed out".
+- Regla: un corte de lectura se clasifica por el tiempo transcurrido contra el tope de la llamada (con margen), no por el texto del error; el test de tope cubre la respuesta a medio camino, no solo una API que no contesta.
+- Trigger: `map_err` sobre un error de E/S de un cliente HTTP que decide reintento o tope.
+- Aplicaciones: 1
