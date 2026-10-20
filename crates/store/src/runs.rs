@@ -569,8 +569,13 @@ pub async fn set_l0_hash(
     Ok(())
 }
 
+/// Instantáneas de `context_prefixes` que se conservan por `(tenant, rol)`, las usadas más
+/// recientemente (H26; espejo del trigger de la migración 20261020190100).
+pub const CONTEXT_PREFIXES_PER_ROLE: i64 = 64;
+
 /// Registra el prefijo de la corrida (E10-S4, ADR-0064): guarda la instantánea en
-/// `context_prefixes` (una por `(tenant, hash)`; si ya está, no hace nada) y fija
+/// `context_prefixes` (una por `(tenant, hash)`; si ya está, solo marca `last_used_at`, que
+/// decide la retención de [`CONTEXT_PREFIXES_PER_ROLE`] por rol) y fija
 /// `runs.prefix_hash` (escritura única). `spans` son los rangos de las secciones.
 pub async fn record_prefix(
     conn: &mut PgConnection,
@@ -587,7 +592,7 @@ pub async fn record_prefix(
               snapshot AS (
                   INSERT INTO context_prefixes (tenant_id, hash, role, l0_hash, body, spans)
                   SELECT tenant_id, $2, $3, $4, $5, $6 FROM run
-                  ON CONFLICT (tenant_id, hash) DO NOTHING
+                  ON CONFLICT (tenant_id, hash) DO UPDATE SET last_used_at = now()
               )
          UPDATE runs SET prefix_hash = $2 WHERE id = $1",
     )
@@ -600,6 +605,29 @@ pub async fn record_prefix(
     .execute(conn)
     .await?
     .rows_affected();
+    if updated == 0 {
+        return Err(StoreError::NotFound {
+            entity: "run",
+            id: id.as_uuid(),
+        });
+    }
+    Ok(())
+}
+
+/// Registra la huella del plan de herramientas de la corrida (H28, ADR-0066; escritura única).
+/// Las definiciones viajan antes del system prompt en el prefijo cacheado y no entran en el
+/// texto de `context_prefixes`: el diagnóstico de cache la compara aparte (`tools_changed`).
+pub async fn set_tools_fingerprint(
+    conn: &mut PgConnection,
+    id: RunId,
+    fingerprint: &str,
+) -> Result<(), StoreError> {
+    let updated = sqlx::query("UPDATE runs SET tools_fingerprint = $2 WHERE id = $1")
+        .bind(id.as_uuid())
+        .bind(fingerprint)
+        .execute(conn)
+        .await?
+        .rows_affected();
     if updated == 0 {
         return Err(StoreError::NotFound {
             entity: "run",

@@ -1454,6 +1454,8 @@ impl Worker {
                     &prefix.spans,
                 )
                 .await?;
+                runs::set_tools_fingerprint(&mut conn, lease.run_id, &tool_plan.fingerprint)
+                    .await?;
             }
             Err(ContextError::L0Drift {
                 offset, section, ..
