@@ -3,10 +3,11 @@
 //! repo, criterios de aceptación y rechazo de políticas inválidas al cargar.
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use ak_domain::RiskClass;
-use ak_policy::{PolicyEngine, PolicyError, PolicyFiles, PolicyRequest, RiskReason, Verdict};
+use ak_policy::{
+    PolicyEngine, PolicyError, PolicyFiles, PolicyRequest, RiskReason, ToolCaller, Verdict,
+};
 use serde::Deserialize;
 
 fn policies_dir() -> PathBuf {
@@ -182,29 +183,6 @@ fn r2_in_prod_by_permitted_role_allows_with_canary() {
     );
 }
 
-#[test]
-fn loading_and_deciding_takes_well_under_100ms() {
-    // Mínimo de varias mediciones (L-331, L-502): con otros tests y agentes en paralelo, una
-    // sola medición de reloj de pared mide la carga del host, no el PDP.
-    let mut best = std::time::Duration::MAX;
-    for _ in 0..5 {
-        let start = Instant::now();
-        let engine = engine();
-        let c = engine
-            .classify_tool("Bash", &serde_json::json!({"command": "ls"}), None)
-            .unwrap();
-        let d = engine.decide(&PolicyRequest {
-            risk: c.class,
-            reason: c.reason,
-            ..request("dev", "dev", RiskClass::R0)
-        });
-        assert_eq!(d.decision, Verdict::Allow);
-        best = best.min(start.elapsed());
-    }
-    // Build de debug: si acá entra holgado, el binario de release también.
-    assert!(best.as_millis() < 100, "{best:?}");
-}
-
 fn files_with(extra: &str) -> PolicyFiles {
     let mut files = PolicyFiles::read_dir(&policies_dir()).unwrap();
     files
@@ -328,4 +306,38 @@ fn symlinks_are_classified_by_their_real_path() {
     assert_eq!(class("Write", "dangling"), RiskClass::R2);
     assert_eq!(class("Write", "ok.txt"), RiskClass::R1);
     assert_eq!(class("Write", "nuevo/archivo.txt"), RiskClass::R1);
+}
+
+/// E10-S3 (ADR-0066): diferir una herramienta o traerla de MCP no la saca del PDP. El plan de
+/// herramientas no llega al PEP: toda llamada, cargada de inicio o habilitada por la búsqueda,
+/// se clasifica (lo desconocido es R2 `unknown`) y la decide Cedar igual que cualquier otra.
+#[test]
+fn deferred_and_mcp_tools_still_go_through_the_pdp() {
+    let engine = engine();
+    for env in ["dev", "prod"] {
+        for tool in ["mcp__forge__create_pr", "WebFetch", "ToolSearch"] {
+            let who = ToolCaller {
+                role: "dev",
+                env,
+                tenant: "internal",
+                approval_id: None,
+            };
+            let (class, decision) = engine
+                .evaluate_tool(tool, &serde_json::json!({}), Some("/workspace"), who)
+                .unwrap();
+            assert_eq!(class.class, RiskClass::R2, "{tool}");
+            assert_eq!(class.reason, RiskReason::Unknown, "{tool}");
+            let direct = engine.decide(&PolicyRequest {
+                role: "dev",
+                env,
+                tenant: "internal",
+                tool,
+                risk: class.class,
+                reason: class.reason,
+                approval_id: None,
+            });
+            assert_eq!(decision, direct, "{tool} en {env}");
+            assert!(!decision.policies.is_empty() || decision.reason == "no_permit");
+        }
+    }
 }

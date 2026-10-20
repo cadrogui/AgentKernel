@@ -94,6 +94,8 @@ _demo sandbox:
     # En docker, el falso corre un bash por el hook de RTK de --settings (E3-S3).
     if [[ "{{sandbox}}" == docker ]]; then
         export AK_SANDBOX=docker AK_SANDBOX_IMAGE="$AK_SANDBOX_TEST_IMAGE" AK_SANDBOX_NETWORK=none
+        # En docker el id del worker es obligatorio (H25): uno fijo de la demo.
+        export AK_WORKER_ID="${AK_WORKER_ID:-ak-demo-docker}"
         export AK_CLAUDE_BIN=/opt/fake-claude/fake-claude
         scenario=rtk_bash
     else

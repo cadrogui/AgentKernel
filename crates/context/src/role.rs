@@ -9,6 +9,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::ContextError;
 use crate::skills::{self, MAX_SKILLS_PER_ROLE, SKILL_INDEX_MAX_TOKENS, SKILLS_DIR, Skill};
+use crate::tools::{self, ToolPlan, ToolSearch, ToolSelection, ToolsTable};
 
 /// Tope de L0 + L1 en tokens estimados (E10-S1: "los roles por defecto compilan L0+L1 en ≤ 15k").
 /// Un rol que declare presupuestos por encima no carga.
@@ -63,6 +64,11 @@ pub struct RoleContext {
     /// Skills del rol (E10-S2, ADR-0065), ordenadas por nombre: el índice va en L0 y el cuerpo
     /// solo de las `preload`. Es del rol, así que L0 sigue idéntica para todos sus agentes.
     pub skills: Vec<Skill>,
+    /// `[context.tools]` (E10-S3, ADR-0066): cargadas de inicio y subconjunto fijo. `None` es el
+    /// Null Object: todas las herramientas se cargan de inicio.
+    pub tool_selection: Option<ToolSelection>,
+    /// Tope de tokens estimados de las definiciones que viajan de inicio.
+    pub max_tool_definition_tokens: u32,
     /// `[context] cache_hit_threshold_pct` (E10-S4, ADR-0064): umbral de `cache_hit_ratio` del
     /// rol, en porcentaje entero. Bajo él durante 3 corridas se emite `cache.degraded`. No entra
     /// en L0 (ningún proveedor lo lee). `None`: sin alerta.
@@ -99,6 +105,8 @@ struct ContextTable {
     /// Skills promovidas: su cuerpo entra en L0 (cambio por PR en `roles/`).
     #[serde(default)]
     preload_skills: Vec<String>,
+    #[serde(default)]
+    tools: Option<ToolsTable>,
     #[serde(default)]
     cache_hit_threshold_pct: Option<u8>,
 }
@@ -166,6 +174,8 @@ impl RoleContext {
         tools.sort();
         tools.dedup();
         let skills = load_skills(&file.name, &file.context, &tools, skills_dir).map_err(invalid)?;
+        let (tool_selection, max_tool_definition_tokens) =
+            tools::validate(&file.name, &tools, file.context.tools).map_err(invalid)?;
         Ok(Self {
             name: file.name,
             tools,
@@ -173,8 +183,16 @@ impl RoleContext {
             budgets,
             allow_needs_human: file.agent.allow_needs_human,
             skills,
+            tool_selection,
+            max_tool_definition_tokens,
             cache_hit_threshold_pct: file.context.cache_hit_threshold_pct,
         })
+    }
+
+    /// Plan de herramientas para un perfil (E10-S3). Depende solo del rol y de la capacidad: la
+    /// lista visible es estable por rol y perfil.
+    pub fn tool_plan(&self, search: ToolSearch) -> ToolPlan {
+        tools::plan(&self.tools, self.tool_selection.as_ref(), search)
     }
 }
 

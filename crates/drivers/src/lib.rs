@@ -28,7 +28,7 @@ mod usage;
 
 pub use anthropic_api::{API_KEY_CREDENTIAL_KIND, API_KEY_ENV, AnthropicApiAdapter};
 pub use capabilities::{CacheBreakpoints, Capabilities, PromptLayer};
-pub use claude_cli::{ClaudeCodeCli, usage_from_stream};
+pub use claude_cli::{ClaudeCodeCli, TOOL_SEARCH_ENV, usage_from_stream};
 pub use declared::{
     CHECKPOINT_MARKER, CHECKPOINT_MAX_CHARS, CHECKPOINT_MAX_PER_RUN, CHECKPOINT_MIN_INTERVAL,
     Checkpoint, Declared, DeclaredStatus, STATUS_MARKER, STATUS_MAX_CHARS, StatusLine,

@@ -503,6 +503,11 @@ async fn exhausted_budget_stops_the_worker_without_idle_wakes(pool: PgPool) {
     let first = new_issue(&pool, "Primero", None, 3).await;
     let second = new_issue(&pool, "Segundo", None, 3).await;
     let mut w = worker(&pool, s.config.clone()).await;
+    // Lo que se prueba es la exclusión del checkout (SQL). Con la guarda real, el turno único
+    // de la primera corrida ya cruza el tope de 1 y el corte a mitad de corrida competía con la
+    // salida del proceso: a veces la corrida quedaba cortada y el issue `paused` (L-723). El
+    // corte en vivo tiene su test en `decorators.rs`.
+    w.set_budget_gate(std::sync::Arc::new(ak_drivers::Unlimited));
 
     let reports = w.run_until_idle().await.unwrap();
 
@@ -600,15 +605,7 @@ async fn lost_lease_aborts_the_run_without_closing_the_job(pool: PgPool) {
     let mut w = worker(&pool, s.config.clone()).await;
 
     // Otro worker "se queda" con el lease mientras la corrida está colgada.
-    let owner = pool.clone();
-    let thief = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        sqlx::query("UPDATE jobs SET worker_id = 'intruso' WHERE issue_id = $1")
-            .bind(id.as_uuid())
-            .execute(&owner)
-            .await
-            .unwrap();
-    });
+    let thief = common::steal_lease_once_running(&pool, s.record.path(), id);
     let started = Instant::now();
     let report = w.tick().await.unwrap();
     thief.await.unwrap();

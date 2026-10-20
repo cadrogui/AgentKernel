@@ -522,7 +522,7 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - la espera de 10 s por los checkpoints ocurría antes de matar el sandbox y revocar las credenciales;
   - los caracteres bidi y U+2028 llegaban crudos a `events`.
   
-  27 tests de sandbox en verde. Pendiente de diseño: `run.concerns` y `run.agent_blocked` en tiempo real no tienen clave de fatiga. Uso: semana 51 %, sesión 64 %.
+  27 tests de sandbox en verde. ~~Pendiente de diseño: `run.concerns` y `run.agent_blocked` en tiempo real no tienen clave de fatiga.~~ (hecho 2026-10-20, deuda-1020: misma fatiga que `failed`). Uso: semana 51 %, sesión 64 %.
 - `ak-sandbox:dev` tiene 11 días y no trae `ak-sandbox-hook` ni `ak-pep`. Los QA usan imágenes propias. Hay que reconstruirla con `just sandbox-build`.
 - **Mergeada E8-S4** (`e8s4`): QA aprobó con 4 fixes:
   - sin cupo no se planifica;
@@ -584,3 +584,13 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - E12-S5 modelo del mundo v1 (ADR-0067, L-810+, 5489).
 - **Mergeada E10-S4** (QA ok y un fix: la corrida anterior tiene que haber llegado al modelo). Pendientes en H26: retención de `context_prefixes` y `role_cache_warm`. Uso: semana 9 %, sesión 53 %.
 - **Mergeado H21** (aprobaciones R3; QA ok y un fix: el wake aprobado solo pide la R3 del motivo aprobado). Residuales en H21. Uso: semana 12 %, sesión 72 %.
+- **Mergeada la deuda chica** (QA ok, 994 tests y 33 de sandbox). QA pasó los scopes de los canales a una lista de permitidos. H20, H21-D6 y H25(4) quedaron hechos.
+- **E10-S2 (skills progresivas):** el coder terminó (rama `e10s2`, unos 995 tests; ahorro estimado del 53 % en 10 turnos con 2 skills leídas). La QA se lanza tras el reinicio de la sesión de las 14:00. Uso: semana 14 %, sesión 81 %.
+- **Mergeada E10-S3** (QA ok y 2 fixes; `just test` sobre el árbol combinado: 1004 pasados, 0 fallidos). Pendientes en H28.
+- **E12-S5 (modelo del mundo v1):** el coder terminó (rama `e12s5`, 1021 tests; ADR-0067). Las QA de E12-S5 y E10-S2 se lanzan tras el reinicio de la sesión de las 14:00. Sin agentes activos.
+
+### 2026-10-20 (tarde; la sesión se reinició a las 14:00; uso semanal 15 %)
+- Se lanzan las QA de E12-S5 (5492) y E10-S2 (5493).
+- Coders nuevos:
+  - deuda de cache y prefijo, H26/H28 (L-860+, 2026102019xxxx, 5494);
+  - E10-S5 memoria sin LLM (ADR-0068, L-870+, 2026102020xxxx, 5495).

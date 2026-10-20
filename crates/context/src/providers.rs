@@ -107,21 +107,36 @@ impl L0Provider for RoleIdentity {
     }
 }
 
-/// Herramientas mínimas del rol (ordenadas: el orden no cambia el hash).
+/// Herramientas mínimas del rol (ordenadas: el orden no cambia el hash). Con `[context.tools]`
+/// (E10-S3) nombra solo las cargadas de inicio: el texto no depende del perfil (L0 es una por
+/// rol, ADR-0066), así que no lista diferidas ni excluidas.
 pub struct RoleTools;
 
 impl L0Provider for RoleTools {
     fn sections(&self, role: &RoleContext) -> Vec<Section> {
-        let tools = if role.tools.is_empty() {
-            "ninguna".to_owned()
-        } else {
-            role.tools.join(", ")
+        let text = match &role.tool_selection {
+            None => {
+                let tools = if role.tools.is_empty() {
+                    "ninguna".to_owned()
+                } else {
+                    role.tools.join(", ")
+                };
+                format!("# Herramientas\n\nHerramientas disponibles: {tools}.")
+            }
+            Some(selection) => {
+                let loaded = if selection.loaded.is_empty() {
+                    "ninguna".to_owned()
+                } else {
+                    selection.loaded.join(", ")
+                };
+                format!(
+                    "# Herramientas\n\nHerramientas principales: {loaded}.\n\n\
+                     Puede haber otras del rol que no se cargan de inicio: usá solo las que \
+                     tengas definidas y, si tenés búsqueda de herramientas, buscá ahí la que falte."
+                )
+            }
         };
-        vec![Section::new(
-            "tools",
-            PRIORITY_TOOLS,
-            format!("# Herramientas\n\nHerramientas disponibles: {tools}."),
-        )]
+        vec![Section::new("tools", PRIORITY_TOOLS, text)]
     }
 }
 

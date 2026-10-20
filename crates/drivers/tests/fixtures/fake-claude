@@ -4,13 +4,15 @@
 #
 # Variables (las pone el test en el entorno de la corrida):
 #   FAKE_CLAUDE_SCENARIO  success | max_turns | usage_limit | corrupt | not_logged_in |
-#                         unpriced | hang | background | limit_hang | leaky_errors |
+#                         unpriced | hang | background | escaped_background |
+#                         limit_hang | leaky_errors |
 #                         leaky_corrupt | leaky_stderr | leaky_ids | usage_limit_future |
 #                         budget_turns | api_529 | ask_human | quota_warning | eval_write |
 #                         quota_warning_no_util | quota_weekly | quota_allowed |
 #                         usage_limit_no_reset | cred_echo | plan | declared |
 #                         tamper | huge_output | oom | egress | rtk_bash | inject |
 #                         read_guard | pep (estos, solo dentro del sandbox Docker) |
+#                         tool_defs (E10-S3: input = FAKE_BASE_TOKENS + n × FAKE_TOOL_DEF_TOKENS) |
 #                         api_call (E4-S7: clave de la API + servidor falso `FAKE_API_URL`) |
 #                         handoff_attack (QA E4-S4, sesión en $FAKE_CLAUDE_RECORD/qa_session)
 #                         `--resume <id>` (E4-S4): ver "Sesiones" más abajo.
@@ -72,6 +74,7 @@ if [ -n "$record" ]; then
     pwd > "$record/cwd"
     printf '%s\n' "${HOME:-}" > "$record/home"
     id -u > "$record/uid"
+    printf '%s\n' "${ENABLE_TOOL_SEARCH:-}" > "$record/tool_search"
 else
     cat > /dev/null
 fi
@@ -130,6 +133,31 @@ case "$scenario" in
         cat "$here/stream/unpriced.jsonl"
         exit 0
         ;;
+    tool_defs)
+        # Tools diferidas (E10-S3): el prompt de cada turno cuesta una base más las definiciones
+        # de lo que llegó por `--tools` (FAKE_TOOL_DEF_TOKENS cada una), como en la API: así se
+        # mide con el falso cuánto ahorra no declarar una herramienta.
+        tools_arg=""
+        prev=""
+        for arg in "$@"; do
+            if [ "$prev" = "--tools" ]; then tools_arg="$arg"; fi
+            prev="$arg"
+        done
+        n=0
+        names=""
+        if [ -n "$tools_arg" ]; then
+            IFS=',' read -r -a list <<< "$tools_arg"
+            for t in "${list[@]}"; do
+                n=$((n + 1))
+                names="$names${names:+,}\"$t\""
+            done
+        fi
+        input=$(( ${FAKE_BASE_TOKENS:-1000} + n * ${FAKE_TOOL_DEF_TOKENS:-600} ))
+        printf '{"type":"system","subtype":"init","session_id":"s-tools","tools":[%s],"mcp_servers":[],"model":"claude-sonnet-5-5","permissionMode":"dontAsk","apiKeySource":"none","claude_code_version":"2.1.285"}\n' "$names"
+        printf '{"type":"assistant","message":{"id":"msg_tools","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"Listo.\\nAK-STATUS: done — sin cambios"}],"usage":{"input_tokens":%d,"output_tokens":10}},"parent_tool_use_id":null,"session_id":"s-tools"}\n' "$input"
+        printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"Listo.\\nAK-STATUS: done — sin cambios","session_id":"s-tools","usage":{"input_tokens":%d,"output_tokens":10},"modelUsage":{"claude-sonnet-5-5":{"inputTokens":%d,"outputTokens":10,"cacheReadInputTokens":0,"cacheCreationInputTokens":0}}}\n' "$input" "$input"
+        exit 0
+        ;;
     eval_write)
         # Harness de evals (E13-S1): deja en el cwd la "respuesta" del caso
         # (`FAKE_EVAL_PATH`, relativo y sin `..`, con el texto `FAKE_EVAL_TEXT`) y termina como
@@ -182,6 +210,17 @@ case "$scenario" in
         cat "$here/stream/success.jsonl"
         (sleep 60; echo tarde) &
         echo $! > "$record/grandchild_pid"
+        exit 0
+        ;;
+    escaped_background)
+        # Termina bien, pero deja un nieto FUERA del grupo (setsid) con stdout heredado: matar
+        # el grupo no lo alcanza y el pipe queda abierto (L-725).
+        cat "$here/stream/success.jsonl"
+        # Sale recién cuando el nieto ya está en su propia sesión (si no, el kill del grupo lo
+        # alcanza antes del setsid y el escenario no prueba nada).
+        AK_FAKE_ESCAPED="$record/escaped" perl -e 'use POSIX qw(setsid); setsid() or die; open(my $f, ">", $ENV{AK_FAKE_ESCAPED}) or die; close $f; exec @ARGV' sleep 60 &
+        echo $! > "$record/grandchild_pid"
+        while [ ! -f "$record/escaped" ]; do sleep 0.01; done
         exit 0
         ;;
     leaky_errors)

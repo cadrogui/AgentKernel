@@ -21,6 +21,7 @@ mod role;
 mod section;
 mod skills;
 mod tokens;
+mod tools;
 
 pub use compiler::{
     CompiledLayer, CompiledPrompt, ContextCompiler, ContextCompilerBuilder, L0Hash, PinnedL0,
@@ -42,6 +43,10 @@ pub use skills::{
     index_text as skill_index_text, is_valid_skill_name,
 };
 pub use tokens::{HeuristicEstimator, TokenEstimator};
+pub use tools::{
+    DEFAULT_MAX_TOOL_DEFINITION_TOKENS, MAX_LOADED_TOOLS, MAX_TOOL_DEFINITION_TOKENS_CEILING,
+    TOOL_DEFINITION_TOKENS_ESTIMATE, ToolPlan, ToolPlanMode, ToolSearch, ToolSelection,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ContextError {

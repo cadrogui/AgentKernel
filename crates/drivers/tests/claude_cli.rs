@@ -115,6 +115,29 @@ fn args_use_verified_flags_and_task_goes_by_stdin() {
     );
 }
 
+/// E10-S3: la corrida declara y permite el plan de herramientas del pedido, no la lista del rol,
+/// y la CLI no difiere nada por su cuenta aunque el entorno del agente lo pida.
+#[test]
+fn args_declare_the_run_tool_plan_and_cli_tool_search_is_off() {
+    let mut s = common::scenario("success");
+    s.request.tools = vec!["Bash".into(), "Read".into()];
+    s.request.env.set(ak_drivers::TOOL_SEARCH_ENV, "true");
+    // Tampoco una credencial del broker con ese nombre (entran después del filtro).
+    s.request
+        .credentials
+        .set(ak_drivers::TOOL_SEARCH_ENV, "auto:1");
+    dev_profile().run(&s.request);
+    let argv = common::read(&s.record, "argv");
+    let args: Vec<&str> = argv.lines().collect();
+    let pair = |flag: &str| {
+        let i = args.iter().position(|a| *a == flag).unwrap();
+        args[i + 1]
+    };
+    assert_eq!(pair("--tools"), "Bash,Read");
+    assert_eq!(pair("--allowedTools"), "Bash,Read");
+    assert_eq!(common::read(&s.record, "tool_search").trim(), "false");
+}
+
 #[test]
 fn resume_passes_session_id() {
     let mut s = common::scenario("success");
@@ -466,6 +489,25 @@ fn background_grandchild_with_inherited_stdout_does_not_hold_the_run() {
     assert_eq!(result.outcome, RunOutcome::Completed);
     assert_eq!(result.usage.matches_reported(), Some(true));
     assert!(!pid_alive(&common::read(&s.record, "grandchild_pid")));
+}
+
+/// L-725: un nieto fuera del grupo (`setsid`) que retiene stdout no estira la corrida hasta el
+/// timeout: tras la salida de la CLI la espera del pipe tiene tope y la corrida termina bien.
+#[test]
+fn a_grandchild_outside_the_group_holding_stdout_does_not_hold_the_run() {
+    let mut s = common::scenario("escaped_background");
+    s.request.timeout = Duration::from_secs(30);
+    let started = Instant::now();
+    let result = dev_profile().run(&s.request);
+    let elapsed = started.elapsed();
+    let pid = common::read(&s.record, "grandchild_pid");
+    // Fuera del grupo: lo mata el test (el driver no puede).
+    let _ = std::process::Command::new("/bin/kill")
+        .args(["-9", pid.trim()])
+        .status();
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+    assert_eq!(result.outcome, RunOutcome::Completed);
+    assert_eq!(result.usage.matches_reported(), Some(true));
 }
 
 /// Ningún fragmento de 6 o más caracteres del secreto aparece en `shown`.

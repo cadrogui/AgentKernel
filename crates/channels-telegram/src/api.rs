@@ -28,6 +28,13 @@ struct EventPage {
     next_cursor: Option<String>,
 }
 
+/// La key del adaptador según la API (`GET /v1/whoami`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct WhoAmI {
+    pub key_prefix: String,
+    pub scopes: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct AkApi {
     http: reqwest::Client,
@@ -49,13 +56,8 @@ impl AkApi {
         })
     }
 
-    /// Una página de eventos con `seq` mayor que `after`, en orden de `seq` (el cursor de
-    /// `/v1/events` es el `seq` del último evento, ADR-0021).
-    pub async fn events_after(&self, after: Option<i64>) -> Result<(Vec<Event>, bool), ApiError> {
-        let mut url = format!("{}/v1/events?limit={PAGE}", self.base);
-        if let Some(after) = after {
-            url.push_str(&format!("&cursor={after}"));
-        }
+    /// GET con la key del adaptador; un estado que no es 2xx es error.
+    async fn get<T: serde::de::DeserializeOwned>(&self, url: String) -> Result<T, ApiError> {
         let response = self
             .http
             .get(url)
@@ -71,11 +73,26 @@ impl AkApi {
                 body: body.chars().take(300).collect(),
             });
         }
-        let page: EventPage = response
+        response
             .json()
             .await
-            .map_err(|e| ApiError::Decode(e.without_url().to_string()))?;
+            .map_err(|e| ApiError::Decode(e.without_url().to_string()))
+    }
+
+    /// Una página de eventos con `seq` mayor que `after`, en orden de `seq` (el cursor de
+    /// `/v1/events` es el `seq` del último evento, ADR-0021).
+    pub async fn events_after(&self, after: Option<i64>) -> Result<(Vec<Event>, bool), ApiError> {
+        let mut url = format!("{}/v1/events?limit={PAGE}", self.base);
+        if let Some(after) = after {
+            url.push_str(&format!("&cursor={after}"));
+        }
+        let page: EventPage = self.get(url).await?;
         Ok((page.items, page.next_cursor.is_some()))
+    }
+
+    /// Prefijo y scopes de la key con la que corre el adaptador.
+    pub async fn whoami(&self) -> Result<WhoAmI, ApiError> {
+        self.get(format!("{}/v1/whoami", self.base)).await
     }
 
     /// El `seq` del último evento existente (0 si el log está vacío).

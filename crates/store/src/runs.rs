@@ -266,6 +266,23 @@ pub async fn set_declared_status(
     Ok(())
 }
 
+/// Clave de fatiga del aviso de estado declarado `kind` (`run.concerns` o `run.agent_blocked`)
+/// de la corrida: `{role, failure_class, fatigue: {repeats, since}}` para sumar al payload, o
+/// `None` si el aviso ya se emitió (la clave sube una vez por corrida). La decide la base
+/// (`declared_notice_fatigue`, SECURITY DEFINER): rol y tenant salen de la corrida.
+pub async fn declared_notice_fatigue(
+    conn: &mut PgConnection,
+    id: RunId,
+    kind: &str,
+) -> Result<Option<serde_json::Value>, StoreError> {
+    let fatigue = sqlx::query_scalar("SELECT declared_notice_fatigue($1, $2)")
+        .bind(id.as_uuid())
+        .bind(kind)
+        .fetch_one(conn)
+        .await?;
+    Ok(fatigue)
+}
+
 /// `driver_outcome` de la última corrida terminada del issue, sin contar `exclude` (la corrida
 /// en curso). `None` si no hay o si no lo registró.
 pub async fn previous_driver_outcome(
