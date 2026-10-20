@@ -2136,3 +2136,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: resolver un conflicto anidado con `git merge-file` de tres versiones limpias (el último commit propio antes del merge roto, la base y main), no a mano sobre el archivo con marcadores; y el chequeo de marcadores corre antes de todo commit de merge.
 - Trigger: un `git merge` con conflictos en documentación, o un `<<<<<<<` que aparece en `git show HEAD:<archivo>`.
 - Aplicaciones: 1 (QA E12-S1)
+
+### L-970 · Un test de "más barato gana" con 40 issues por brazo no puede ganar con no inferioridad de 5 puntos · 2026-10-21 · estado: ACTIVA
+- Síntoma (E13-S2): el test `cheaper_with_the_same_success_wins` falló: con 40 issues por brazo y 90% de éxito, el intervalo de Newcombe de la diferencia era ±0,14 y el veredicto daba `no_difference`; el mínimo por defecto de 30 issues por brazo hacía imposible declarar ganador con el margen de 5 puntos.
+- Causa raíz: elegí el mínimo de muestra y el margen por intuición, sin calcular el ancho del intervalo que producen. Con p = 0,9 el semiancho de la diferencia es ≈ 1,96·√(2·0,09/n): baja de 0,05 recién con n ≈ 280.
+- Regla: al fijar un umbral estadístico, calcular el ancho del intervalo para la muestra mínima antes de escribir el test; el mínimo por defecto tiene que permitir que el criterio se cumpla en un caso realista, y un test documenta el caso en que no alcanza (`a_wide_success_interval_is_not_a_win_even_if_cheaper`).
+- Trigger: cualquier decisión con intervalos, márgenes de no inferioridad o tamaños mínimos de muestra.
+- Aplicaciones: 1
+
+### L-971 · `ak-ledger` usa `ak-store` solo como dev-dependency: un tipo compartido va en `ak-domain` · 2026-10-21 · estado: ACTIVA
+- Síntoma (E13-S2): `ak_ledger::experiments` importaba `ak_store::experiments::IssueFacts` y compilaba en los tests del crate pero no en la lib.
+- Causa raíz: `ak-store` está en `[dev-dependencies]` de `ak-ledger` (los tests de integración usan la base) y no en `[dependencies]`; agregarla acoplaría el cálculo puro a la persistencia.
+- Regla: los hechos que llena el SQL y analiza una función pura viven en `ak-domain` (sin IO); `ak-store` los llena y `ak-ledger` los consume. Mirar `[dependencies]` antes de importar entre crates del plano de control.
+- Trigger: un `use ak_store::...` en `src/` de `ak-ledger` (o de otro crate puro).
+- Aplicaciones: 1

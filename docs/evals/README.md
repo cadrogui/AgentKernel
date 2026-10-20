@@ -47,6 +47,7 @@ cases = 20
 
 - Mismo set, misma semilla, mismos verificadores para todos los perfiles.
 - Una palanca sin mejora medible queda apagada por defecto (L-006).
+- Experimentos A/B por rol (E13-S2, ADR-0073): un documento por palanca en `experiments/`; análisis en producción con `akctl experiment show <id>`.
 - Los datos crudos no se editan; los reportes se regeneran con `just evals`.
 
 ## Definiciones del baseline (aprobadas 2026-10-05)

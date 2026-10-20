@@ -314,4 +314,13 @@ overrides = { context = { memory = true } }
         );
         assert_eq!(parse(&two).unwrap().all().len(), 2);
     }
+
+    #[test]
+    fn the_draft_in_policies_parses_and_is_off() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policies/experiments.toml.example");
+        let e = Experiments::load(&path).unwrap();
+        assert!(e.all().len() >= 3);
+        assert!(e.all().iter().all(|s| !s.enabled));
+    }
 }
