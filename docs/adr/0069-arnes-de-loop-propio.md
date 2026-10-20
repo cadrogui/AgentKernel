@@ -57,4 +57,5 @@ El arnés escribe `stream.jsonl` en el host con la forma de stream-json de la CL
 - Sin verificar contra la API real: la forma exacta de `defer_loading` + `tool_search_tool_regex_20251119`, el TTL de 1h y el mínimo de tokens cacheables del modelo. La primera corrida real lo prueba.
 - El servidor de herramientas responde por stdout: en modo host una herramienta (mismo uid) puede escribir en ese pipe y forjar la respuesta de su propia llamada. Solo afecta lo que ve el modelo; uso, ledger y PEP no pasan por ahí. En Docker el relay lo impide.
 - Un `pgid` anotado podría reutilizarse entre que la herramienta terminó y el fin de la corrida (mismo riesgo que el grupo de la CLI en modo host).
+- Credenciales R3 en modo host: `issue_credentials` solo las pide con el PEP en Docker (ADR-0062), así que una corrida del loop propio en modo host nunca recibe una R3 aunque su PEP corra en el host. Es la dirección segura; habilitarlo es otra decisión.
 - La salida de herramientas va al modelo redactada con el redactor de la corrida: un secreto que no está en el entorno ni en las credenciales no se tapa (igual que con la CLI).

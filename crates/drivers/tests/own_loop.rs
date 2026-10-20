@@ -417,15 +417,21 @@ fn max_turns_and_timeout_end_the_run_with_its_usage() {
 }
 
 #[test]
-fn cancel_stops_between_tools() {
+fn cancel_stops_a_running_tool() {
     let api = FakeAnthropic::start(KEY, |_, _| {
-        Reply::tool("t", "Bash", json!({"command": "sleep 60"}))
+        Reply::tool("t", "Bash", json!({"command": "touch started; sleep 60"}))
     });
     let profile = loop_profile(&api.url, 5);
     let run = run_request();
     let cancel = run.request.cancel.clone();
+    // Se cancela desde un hito del flujo (la herramienta ya está corriendo), no con un
+    // temporizador desde el inicio del test (L-630, L-724).
+    let marker = run.workdir.path().join("started");
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(1500));
+        let until = Instant::now() + Duration::from_secs(30);
+        while !marker.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         cancel.cancel();
     });
     let started = Instant::now();
