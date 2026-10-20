@@ -1,0 +1,18 @@
+id = "readme-titulo"
+role = "dev"
+title = "Crear el README con el título del proyecto"
+body = "Crear README.md en la raíz con una sola línea: '# Proyecto X'."
+verify_cmd = "grep -qx '# Proyecto X' README.md"
+max_attempts = 2
+timeout_secs = 300
+
+[provenance]
+source = "sintético (E13-S1)"
+author = "AgentKernel (E13-S1)"
+license = "CC0-1.0"
+
+# Respuesta del `claude` FALSO (solo perfiles `claude = "fake"`).
+[fake]
+scenario = "eval_write"
+path = "README.md"
+text = "# Proyecto X\n"

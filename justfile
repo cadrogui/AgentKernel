@@ -164,10 +164,16 @@ migrate: db-up
 openapi:
     cargo run --quiet -p ak-server -- openapi > docs/openapi.json
 
-# Corre el harness de evals con un perfil (pendiente: E13-S1)
-evals profile:
-    @echo "just evals {{profile}}: pendiente; lo completa E13-S1 (harness de evals)" >&2
-    @exit 1
+# Harness de evals (E13-S1, ADR-0063): corre evals/profiles/<perfil>.toml sobre evals/issues/ en una base propia y deja docs/evals/reports/<perfil>.{json,md}
+evals profile: db-up
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --quiet -p ak-evals
+    if [[ "{{profile}}" == fake-docker ]]; then just sandbox-test-image; fi
+    # Nunca con la URL administrativa; el `claude` real solo con claude = "cli" en el perfil y
+    # AK_EVALS_ALLOW_REAL_MODEL=1 (lo decide el usuario).
+    env -u AK_ADMIN_DATABASE_URL RUST_LOG="${RUST_LOG:-error}" \
+        "${CARGO_TARGET_DIR:-target}/debug/ak-evals" "{{profile}}"
 
 # Regenera el golden de L0 del rol fixture (crates/context/tests/golden/); revisar el diff antes de commitear
 context-golden:
@@ -196,7 +202,7 @@ sandbox-net action="up" name="ak-sandbox": egress-build
 
 # Tests con Docker real (contenedor por corrida, OOM, timeout, red, reconciliador); nunca un modelo real
 test-sandbox: db-up sandbox-test-image egress-build
-    cargo test -p ak-supervisor -p ak-worker -- --ignored
+    cargo test -p ak-supervisor -p ak-worker -p ak-evals -- --ignored
 
 # Compila la guarda del host (H0): el hook de .claude/settings.host-guard.example.json la busca en target/release
 host-guard-build:

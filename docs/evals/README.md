@@ -4,9 +4,32 @@ Aquí viven el baseline y los resultados de cada experimento. La métrica canón
 
 ## Archivos esperados
 
-- `baseline.md` (E0-S5): Paperclip con flags de ahorro + RTK sobre `evals/issues/`. Metodología, cifras y punteros a los datos crudos en `evals/baseline/`.
+- `baseline.md` (E0-S5): Paperclip con flags de ahorro + RTK sobre `evals/issues/`. Metodología, cifras y punteros a los datos crudos en `evals/baseline/`; las cifras por rol van también en `evals/baseline/baseline.toml`, que es lo que lee el harness.
+- `reports/<perfil>.{json,md}` (E13-S1): salida de `just evals <perfil>`; los de perfiles `fake-*` no se versionan.
 - `mvp-gate.md` (E9-S3): dos semanas de dogfooding contra el baseline; go/no-go.
 - `exp-<slug>.md` (E13-S2): un archivo por experimento.
+
+## Harness (E13-S1, ADR-0063)
+
+`just evals <perfil>` corre `evals/profiles/<perfil>.toml` sobre el set de `evals/issues/` con la plataforma real (worker, verificadores, ledger) en una base propia que se borra al terminar, y deja `docs/evals/reports/<perfil>.json` y `.md`. La puntuación es de datos: entregado = el issue llegó a `done` por sus verificadores; costo = tokens ponderados del ledger recalculados con `evals/baseline/prices.toml`. Nunca un LLM puntúa.
+
+- `evals/issues/`: un caso por archivo (`<id>.toml`) y `_set.toml`. Todo caso lleva `verify_cmd` y `[provenance]` (`source`, `author`, `license`); sin eso el set no carga. `[fake]` dice qué responde el `claude` falso (escenario `eval_write`: escribe `path` con `text`).
+- `evals/profiles/`: un punto de la matriz rol × arnés × proveedor × flags (`claude`, `seed`, `repeat`, `roles_dir`, `[role_profile]`, `[flags]`). El repo solo trae perfiles falsos: `fake-host` (CI y corrida nocturna) y `fake-docker` (cada corrida en un contenedor de la imagen de test). La CLI real exige `claude = "cli"`, `AK_EVALS_ALLOW_REAL_MODEL=1` y `AK_EVALS_CLAUDE_BIN`; la decide el usuario.
+- `evals/baseline/prices.toml`: la tabla congelada (borrador hasta su PR). `evals/baseline/baseline.toml`: las cifras del baseline en forma legible por máquina; `baseline.md` las explica. Formato:
+
+```toml
+source = "docs/evals/baseline.md"
+measured = "2026-10-.."
+set_sha256 = "<huella del set, la del reporte>"
+prices_sha256 = "<sha256 de evals/baseline/prices.toml>"
+
+[roles.dev]
+weighted_per_delivered = 120000
+success_rate = 0.75
+cases = 20
+```
+
+- Reproducibilidad: con `repeat ≥ 2` el reporte da la dispersión de tokens por rol entre repeticiones ((máx − mín) / mín) y `ak-evals` sale con 1 si supera el 10%.
 
 ## Plantilla de experimento
 

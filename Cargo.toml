@@ -27,6 +27,8 @@ ak-store = { path = "crates/store" }
 ak-supervisor = { path = "crates/supervisor" }
 ak-telemetry = { path = "crates/telemetry" }
 ak-verifiers = { path = "crates/verifiers" }
+# Solo lo usa `ak-evals` (E13-S1): el worker como biblioteca.
+ak-worker = { path = "crates/ak-worker" }
 axum = "0.8.9"
 # PDP de políticas (E6-S2, ADR-0038): crate oficial de Cedar, sin features opcionales.
 cedar-policy = { version = "4.13.0", default-features = false }
