@@ -306,6 +306,128 @@ fn variable_bytes_in_l0_are_rejected_as_drift() {
     assert!(matches!(err, ContextError::L0Drift { .. }), "{err}");
 }
 
+/// Un proveedor de L0 que mete un timestamp que el test controla (E10-S4).
+struct Stamped(std::sync::Arc<std::sync::Mutex<String>>);
+
+impl L0Provider for Stamped {
+    fn sections(&self, _role: &RoleContext) -> Vec<Section> {
+        let stamp = self.0.lock().unwrap().clone();
+        vec![Section::new("stamp", 1, format!("compilado el {stamp}"))]
+    }
+}
+
+fn stamped_compiler(stamp: &std::sync::Arc<std::sync::Mutex<String>>) -> ContextCompiler {
+    ContextCompiler::builder()
+        .l0(ak_context::RoleIdentity)
+        .l0(Stamped(stamp.clone()))
+        .l0(ak_context::RoleCharter)
+        .l1(ak_context::ProjectIdentity)
+        .l2(ak_context::IssueTask)
+        .build()
+}
+
+#[test]
+fn drift_reports_the_first_different_byte_and_its_section() {
+    let stamp = std::sync::Arc::new(std::sync::Mutex::new("2026-10-20T10:00:00Z".to_owned()));
+    let compiler = stamped_compiler(&stamp);
+    let role = role();
+    let pinned = compiler.pin_l0(&role).unwrap();
+    let first = compiler
+        .compile(&role, &pinned, &ProjectContext::default(), &wake("t", 0))
+        .unwrap();
+    *stamp.lock().unwrap() = "2026-10-20T10:05:00Z".to_owned();
+    let err = compiler
+        .compile(&role, &pinned, &ProjectContext::default(), &wake("t", 0))
+        .unwrap_err();
+    let ContextError::L0Drift {
+        offset, section, ..
+    } = &err
+    else {
+        panic!("{err}");
+    };
+    let expected = first.l0.text.find("10:00:00Z").unwrap() + 4;
+    assert_eq!(*offset as usize, expected, "{err}");
+    assert_eq!(section.as_deref(), Some("stamp"));
+    assert!(
+        err.to_string()
+            .contains(&format!("en {expected} (sección stamp)")),
+        "{err}"
+    );
+}
+
+#[test]
+fn prefix_is_the_system_prompt_with_section_ranges() {
+    let compiler = ContextCompiler::standard();
+    let role = role();
+    let pinned = compiler.pin_l0(&role).unwrap();
+    let prompt = compiler
+        .compile(
+            &role,
+            &pinned,
+            &project("acme/api", "Brief."),
+            &wake("t", 1),
+        )
+        .unwrap();
+    let prefix = prompt.prefix();
+    assert_eq!(prefix.text, prompt.render(&NoBreakpoints).system_prompt());
+    assert_eq!(
+        prefix.text,
+        prompt
+            .render(&PrefixBreakpoints(CacheTtl::OneHour))
+            .system_prompt()
+    );
+    assert_eq!(prefix.hash.len(), 64);
+    assert!(prefix.text.starts_with(&prompt.l0.text));
+    let ids: Vec<_> = prefix.spans.iter().map(|s| s.section.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["identity", "rules", "tools", "charter", "project", "brief"]
+    );
+    for span in &prefix.spans {
+        let text = &prefix.text[span.start as usize..span.end as usize];
+        assert!(
+            !text.is_empty() && !text.starts_with('\n'),
+            "{span:?}: {text:?}"
+        );
+    }
+    let charter = prefix
+        .spans
+        .iter()
+        .find(|s| s.section == "charter")
+        .unwrap();
+    assert!(
+        prefix.text[charter.start as usize..charter.end as usize]
+            .contains("Mantenés el backend sano")
+    );
+    // Otro charter: el diff cae en la sección `charter` de L0.
+    let other = RoleContext::parse(
+        "name = \"dev\"\ntools = [\"Bash\", \"Read\", \"Edit\"]\n\
+         [context]\ncharter = \"Mantenés el frontend sano y con tests.\"\n",
+        "test",
+    )
+    .unwrap();
+    let other_pinned = compiler.pin_l0(&other).unwrap();
+    let other_prefix = compiler
+        .compile(
+            &other,
+            &other_pinned,
+            &project("acme/api", "Brief."),
+            &wake("t", 1),
+        )
+        .unwrap()
+        .prefix();
+    let d = ak_domain::first_divergence(
+        prefix.text.as_bytes(),
+        &prefix.spans,
+        other_prefix.text.as_bytes(),
+        &other_prefix.spans,
+    )
+    .unwrap();
+    assert_eq!(d.section.as_deref(), Some("charter"));
+    assert_eq!(d.layer, Some(ak_domain::PrefixLayer::L0));
+    assert_eq!(d.offset as usize, prefix.text.find("backend").unwrap());
+}
+
 proptest! {
     #[test]
     fn every_layer_stays_within_its_budget(

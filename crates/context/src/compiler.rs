@@ -1,6 +1,7 @@
 //! Compilador por capas (Builder): junta las secciones de los proveedores de cada capa, aplica el
 //! presupuesto de la capa por prioridad y fija L0 por hash.
 
+use ak_domain::{PrefixDivergence, PrefixLayer, PrefixSpan, first_divergence};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -76,9 +77,41 @@ pub struct CompiledLayer {
     pub tokens: u32,
     pub budget: u32,
     pub sections: Vec<SectionReport>,
+    /// Rango de bytes `[start, end)` de cada sección incluida dentro de `text`, en orden
+    /// (E10-S4: el diff de prefijos dice qué sección contiene el primer byte distinto).
+    #[serde(skip)]
+    pub spans: Vec<(String, std::ops::Range<usize>)>,
 }
 
 impl CompiledLayer {
+    /// Rangos de las secciones como [`PrefixSpan`], desplazados `base` bytes.
+    fn prefix_spans(&self, layer: PrefixLayer, base: usize) -> Vec<PrefixSpan> {
+        let at = |n: usize| u32::try_from(base + n).unwrap_or(u32::MAX);
+        self.spans
+            .iter()
+            .map(|(id, range)| PrefixSpan {
+                layer,
+                section: id.clone(),
+                start: at(range.start),
+                end: at(range.end),
+            })
+            .collect()
+    }
+
+    /// Primer byte distinto entre dos compilaciones de la misma capa (deriva de L0).
+    pub fn divergence(
+        &self,
+        other: &CompiledLayer,
+        layer: PrefixLayer,
+    ) -> Option<PrefixDivergence> {
+        first_divergence(
+            self.text.as_bytes(),
+            &self.prefix_spans(layer, 0),
+            other.text.as_bytes(),
+            &other.prefix_spans(layer, 0),
+        )
+    }
+
     /// Secciones recortadas u omitidas.
     pub fn cut(&self) -> impl Iterator<Item = &SectionReport> {
         self.sections
@@ -104,7 +137,32 @@ pub struct CompiledPrompt {
     pub l2: CompiledLayer,
 }
 
+/// Prefijo cacheable de una corrida (E10-S4, ADR-0064): el system prompt que entrega el worker
+/// (L0, separador, L1 y `\n`; el mismo texto que [`crate::RenderedPrompt::system_prompt`]), su
+/// SHA-256 en hex y los rangos de bytes de cada sección.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixSnapshot {
+    pub text: String,
+    pub hash: String,
+    pub spans: Vec<PrefixSpan>,
+}
+
 impl CompiledPrompt {
+    /// Prefijo de la corrida con sus rangos por sección.
+    pub fn prefix(&self) -> PrefixSnapshot {
+        let text = format!("{}{SEPARATOR}{}\n", self.l0.text, self.l1.text);
+        let mut spans = self.l0.prefix_spans(PrefixLayer::L0, 0);
+        spans.extend(
+            self.l1
+                .prefix_spans(PrefixLayer::L1, self.l0.text.len() + SEPARATOR.len()),
+        );
+        PrefixSnapshot {
+            hash: hex::encode(Sha256::digest(text.as_bytes())),
+            text,
+            spans,
+        }
+    }
+
     pub fn layers(&self) -> [&CompiledLayer; 3] {
         [&self.l0, &self.l1, &self.l2]
     }
@@ -240,10 +298,13 @@ impl ContextCompiler {
     ) -> Result<CompiledPrompt, ContextError> {
         let l0 = self.pin_l0(role)?;
         if l0.hash != pinned.hash {
+            let divergence = pinned.layer.divergence(&l0.layer, PrefixLayer::L0);
             return Err(ContextError::L0Drift {
                 role: role.name.clone(),
                 expected: pinned.hash.to_string(),
                 actual: l0.hash.to_string(),
+                offset: divergence.as_ref().map_or(0, |d| d.offset),
+                section: divergence.and_then(|d| d.section),
             });
         }
         let l1_sections = self.l1.iter().flat_map(|p| p.sections(project)).collect();
@@ -344,17 +405,24 @@ impl ContextCompiler {
                 }
             }
         }
-        let text = kept
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(SEPARATOR);
+        let mut text = String::new();
+        let mut spans = Vec::new();
+        for (section, kept) in sections.iter().zip(kept) {
+            let Some(kept) = kept else { continue };
+            if !text.is_empty() {
+                text.push_str(SEPARATOR);
+            }
+            let start = text.len();
+            text.push_str(&kept);
+            spans.push((section.id.clone(), start..text.len()));
+        }
         Ok(CompiledLayer {
             layer,
             tokens: self.estimator.estimate(&text),
             text,
             budget,
             sections: reports.into_iter().flatten().collect(),
+            spans,
         })
     }
 

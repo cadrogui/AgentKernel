@@ -63,6 +63,10 @@ pub struct RoleContext {
     /// Skills del rol (E10-S2, ADR-0065), ordenadas por nombre: el índice va en L0 y el cuerpo
     /// solo de las `preload`. Es del rol, así que L0 sigue idéntica para todos sus agentes.
     pub skills: Vec<Skill>,
+    /// `[context] cache_hit_threshold_pct` (E10-S4, ADR-0064): umbral de `cache_hit_ratio` del
+    /// rol, en porcentaje entero. Bajo él durante 3 corridas se emite `cache.degraded`. No entra
+    /// en L0 (ningún proveedor lo lee). `None`: sin alerta.
+    pub cache_hit_threshold_pct: Option<u8>,
 }
 
 #[derive(Deserialize)]
@@ -95,6 +99,8 @@ struct ContextTable {
     /// Skills promovidas: su cuerpo entra en L0 (cambio por PR en `roles/`).
     #[serde(default)]
     preload_skills: Vec<String>,
+    #[serde(default)]
+    cache_hit_threshold_pct: Option<u8>,
 }
 
 impl RoleContext {
@@ -141,6 +147,14 @@ impl RoleContext {
                 budgets.l0.saturating_add(budgets.l1)
             )));
         }
+        if let Some(pct) = file.context.cache_hit_threshold_pct
+            && pct > 100
+        {
+            return Err(invalid(format!(
+                "rol {:?}: [context] cache_hit_threshold_pct = {pct} tiene que estar entre 0 y 100",
+                file.name
+            )));
+        }
         // El hash de L0 no depende del orden de las tools ni de la forma Unicode del charter.
         let charter = file
             .context
@@ -159,6 +173,7 @@ impl RoleContext {
             budgets,
             allow_needs_human: file.agent.allow_needs_human,
             skills,
+            cache_hit_threshold_pct: file.context.cache_hit_threshold_pct,
         })
     }
 }
@@ -262,5 +277,22 @@ mod tests {
         assert!(RoleContext::parse(zero, "t").is_err());
         let unknown = "name = \"dev\"\ntools = []\n[context]\nmemoria = \"x\"\n";
         assert!(RoleContext::parse(unknown, "t").is_err());
+    }
+
+    #[test]
+    fn cache_threshold_is_an_optional_percentage() {
+        assert_eq!(
+            RoleContext::parse(BASE, "t")
+                .unwrap()
+                .cache_hit_threshold_pct,
+            None
+        );
+        let src = format!("{BASE}[context]\ncache_hit_threshold_pct = 60\n");
+        let role = RoleContext::parse(&src, "t").unwrap();
+        assert_eq!(role.cache_hit_threshold_pct, Some(60));
+        let over = format!("{BASE}[context]\ncache_hit_threshold_pct = 101\n");
+        assert!(RoleContext::parse(&over, "t").is_err());
+        let float = format!("{BASE}[context]\ncache_hit_threshold_pct = 0.6\n");
+        assert!(RoleContext::parse(&float, "t").is_err());
     }
 }

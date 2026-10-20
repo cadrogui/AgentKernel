@@ -92,6 +92,15 @@ fn eight_skills_index_fits_in_1k_tokens_and_no_body_is_in_the_prefix() {
         }
     }
     assert!(!prefix.contains("dato:skill\n"));
+    // Diagnóstico de cache (E10-S4): el índice es una sección propia del prefijo.
+    let snapshot = prompt.prefix();
+    assert_eq!(snapshot.text, prefix);
+    let span = snapshot
+        .spans
+        .iter()
+        .find(|s| s.section == "skills")
+        .unwrap();
+    assert_eq!(&prefix[span.start as usize..span.end as usize], index);
     // El directorio va en L2, no en el prefijo.
     assert!(!prefix.contains("/ak/skills"));
     assert!(

@@ -826,8 +826,10 @@ impl Worker {
                     break;
                 }
             };
+            let tenant = lease.tenant_id;
             let run = self.run_job(lease).await?;
             self.recompute_objective_after(run.issue_id).await;
+            self.check_cache_after(tenant, &run.role).await;
             // Una falla de infraestructura no se reintenta en la misma vuelta (L-071).
             let backoff = matches!(
                 run.job_outcome,
@@ -1013,6 +1015,25 @@ impl Worker {
     async fn recompute_objective_after(&self, issue: IssueId) {
         if let Err(err) = self.objectives.after_run(issue).await {
             tracing::error!(issue_id = %issue, error = %err, "recomputación del objetivo fallida");
+        }
+    }
+
+    /// Aviso de cache degradado del rol tras su corrida (E10-S4, ADR-0064), solo si el rol
+    /// declara `[context] cache_hit_threshold_pct`. Un error se registra y no corta la vuelta.
+    async fn check_cache_after(&self, tenant: TenantId, role: &str) {
+        let Some(threshold) = self
+            .contexts
+            .get(role)
+            .and_then(|(context, _)| context.cache_hit_threshold_pct)
+        else {
+            return;
+        };
+        if let Err(err) = self
+            .scheduler
+            .check_cache_degradation(tenant, role, threshold)
+            .await
+        {
+            tracing::error!(role, error = %err, "no se pudo evaluar el cache del rol");
         }
     }
 
@@ -1387,9 +1408,35 @@ impl Worker {
         let recall_db = previous_tool
             .as_ref()
             .and_then(|t| tools::recall_db_for(&self.config.workspaces_dir, t.run_id));
-        if let Ok(prompt) = &prompt {
-            let mut conn = self.pool.acquire().await?;
-            runs::set_l0_hash(&mut conn, lease.run_id, prompt.l0_hash.as_str()).await?;
+        match &prompt {
+            Ok(prompt) => {
+                // Prefijo para el diagnóstico de cache (E10-S4, ADR-0064).
+                let prefix = prompt.prefix();
+                let mut conn = self.pool.acquire().await?;
+                runs::set_l0_hash(&mut conn, lease.run_id, prompt.l0_hash.as_str()).await?;
+                runs::record_prefix(
+                    &mut conn,
+                    lease.run_id,
+                    &lease.role,
+                    prompt.l0_hash.as_str(),
+                    &prefix.hash,
+                    &prefix.text,
+                    &prefix.spans,
+                )
+                .await?;
+            }
+            Err(ContextError::L0Drift {
+                offset, section, ..
+            }) => {
+                let drift = ak_domain::PrefixDivergence {
+                    offset: *offset,
+                    layer: Some(ak_domain::PrefixLayer::L0),
+                    section: section.clone(),
+                };
+                let mut conn = self.pool.acquire().await?;
+                runs::set_l0_drift(&mut conn, lease.run_id, &drift).await?;
+            }
+            Err(_) => {}
         }
         let verify_command = self
             .issue_verify_command(&issue)

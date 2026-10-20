@@ -12,6 +12,7 @@
 
 pub mod approvals;
 mod breaker;
+pub mod cache_health;
 mod clock;
 mod declared;
 pub mod deploys;
