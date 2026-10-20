@@ -4,7 +4,7 @@
 
 use std::io::{BufRead, BufReader, Read};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
@@ -14,6 +14,8 @@ pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 const MAX_ERROR_BODY: u64 = 64 * 1024;
 /// Tope de lo que se acumula de un mensaje (texto + entradas de herramientas).
 const MAX_MESSAGE_BYTES: usize = 8 << 20;
+/// Margen para reconocer que un corte de lectura fue el tope de la llamada.
+const TIMEOUT_SLACK: Duration = Duration::from_millis(250);
 /// Tope de una línea del stream (un evento SSE).
 const MAX_LINE_BYTES: u64 = MAX_MESSAGE_BYTES as u64;
 
@@ -58,6 +60,7 @@ impl MessagesClient {
         timeout: Duration,
         progress: &Mutex<Option<Value>>,
     ) -> Result<Value, ApiFailure> {
+        let started = Instant::now();
         let response = self
             .http
             .post(&self.url)
@@ -85,7 +88,11 @@ impl MessagesClient {
                 .take(MAX_LINE_BYTES + 1)
                 .read_until(b'\n', &mut raw)
                 .map_err(|e| {
-                    if e.to_string().to_ascii_lowercase().contains("timed out") {
+                    // El tope de la llamada corta la lectura del cuerpo: es el tope de la
+                    // corrida, no un 5xx (que se reintentaría). El texto del error no es fiable.
+                    if started.elapsed() + TIMEOUT_SLACK >= timeout
+                        || e.to_string().to_ascii_lowercase().contains("timed out")
+                    {
                         ApiFailure::Timeout
                     } else {
                         ApiFailure::Api {
