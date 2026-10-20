@@ -86,6 +86,9 @@ pub struct RunRequest {
     /// Settings explícitos (hooks de RTK y del PEP). Los de usuario/proyecto no se cargan.
     pub settings_file: PathBuf,
     pub mcp_config: Option<PathBuf>,
+    /// Herramientas que la corrida declara y permite (`--tools` y `--allowedTools`): el plan de
+    /// herramientas del rol para la capacidad del perfil (E10-S3, ADR-0066), no `tools` entero.
+    pub tools: Vec<String>,
     /// Instrucción de la tarea. Va por stdin, no por argumentos.
     pub task: String,
     pub resume_session: Option<String>,

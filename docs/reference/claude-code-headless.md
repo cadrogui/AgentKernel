@@ -11,7 +11,7 @@ claude -p --output-format stream-json --verbose \
   --strict-mcp-config \
   --model <modelo del perfil> \
   --max-turns <según rol> \
-  --tools <tools del rol, separadas por coma> \
+  --tools <plan de herramientas del rol para el perfil (ADR-0066)> \
   --allowedTools <las mismas> \
   --system-prompt-file /ak/prompt/l0_l1.txt \
   [--append-system-prompt-file /ak/prompt/l2.txt] \
@@ -22,6 +22,7 @@ claude -p --output-format stream-json --verbose \
 ```
 
 Reglas del arnés:
+- Herramientas (E10-S3, ADR-0066): `--tools` y `--allowedTools` llevan `RunRequest::tools`, el plan del rol para el perfil (`[context.tools]`: sin búsqueda, solo el `subset`), no `tools` entero. El arnés fija `ENABLE_TOOL_SEARCH=false` después del filtro del proveedor: la CLI 2.1.287 tiene búsqueda de herramientas propia (`ToolSearch`, `shouldDefer` en herramientas como `WebFetch` y `NotebookEdit`, MCP diferido por defecto, `alwaysLoad` por servidor; leído del binario, sin ejecutar) y, sin la variable, podría diferir por su cuenta lo declarado. Prenderla queda para la primera corrida real.
 - La instrucción de la tarea va por **stdin**, no como argumento (no aparece en la lista de procesos ni choca con `ARG_MAX`). Desde E10-S1 (ADR-0025) el worker manda por stdin la capa L2 compilada y no usa `--append-system-prompt-file`: con `--system-prompt-snapshot` un resume vería una L2 vieja.
 - El proceso arranca con `env_clear()`: solo recibe el `SandboxEnv` del pedido. Nada del entorno del worker (`DATABASE_URL`, `CARGO_*`...) llega al agente. Las credenciales viajan solo ahí (invariante 5); `SandboxEnv` imprime solo claves en `Debug` y redacta valores en stderr y mensajes de error.
 - El proveedor ajusta el entorno antes de lanzar (`ProviderAdapter::prepare_env`). La suscripción aplica una **lista blanca** (`DEFAULT_ALLOWED_ENV`: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM`, `TMPDIR`, `TZ`, `NO_COLOR`, `RTK_DB_PATH`, `RTK_TEE_DIR`, más `FactoryConfig::allowed_env`) y bloquea siempre, aunque estén en la lista, los prefijos `ANTHROPIC_`, `CLAUDE_CODE_USE_` y `AWS_` y `CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR`: cambian de proveedor, de credencial o de endpoint (`CLAUDE_CODE_USE_{BEDROCK,VERTEX,FOUNDRY,ANTHROPIC_AWS,GOOGLE_CLOUD,GATEWAY,MANTLE}`, `ANTHROPIC_{API_KEY,AUTH_TOKEN,BASE_URL,API_HOST,UNIX_SOCKET,BEDROCK_BASE_URL,FOUNDRY_API_KEY,CUSTOM_HEADERS}`, `AWS_BEARER_TOKEN_BEDROCK`) y harían facturar por token o desviar el tráfico.

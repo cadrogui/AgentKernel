@@ -8,6 +8,7 @@ use serde::Deserialize;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::ContextError;
+use crate::tools::{self, ToolPlan, ToolSearch, ToolSelection, ToolsTable};
 
 /// Tope de L0 + L1 en tokens estimados (E10-S1: "los roles por defecto compilan L0+L1 en ≤ 15k").
 /// Un rol que declare presupuestos por encima no carga.
@@ -59,6 +60,11 @@ pub struct RoleContext {
     /// `[agent] allow_needs_human` (ADR-0034 §4): suma a L0 la regla del marcador
     /// `AK-NEEDS-HUMAN`. Es del rol, así que L0 sigue idéntica para todos sus agentes.
     pub allow_needs_human: bool,
+    /// `[context.tools]` (E10-S3, ADR-0066): cargadas de inicio y subconjunto fijo. `None` es el
+    /// Null Object: todas las herramientas se cargan de inicio.
+    pub tool_selection: Option<ToolSelection>,
+    /// Tope de tokens estimados de las definiciones que viajan de inicio.
+    pub max_tool_definition_tokens: u32,
     /// `[context] cache_hit_threshold_pct` (E10-S4, ADR-0064): umbral de `cache_hit_ratio` del
     /// rol, en porcentaje entero. Bajo él durante 3 corridas se emite `cache.degraded`. No entra
     /// en L0 (ningún proveedor lo lee). `None`: sin alerta.
@@ -93,6 +99,8 @@ struct ContextTable {
     charter: Option<String>,
     #[serde(default)]
     budgets: Option<LayerBudgets>,
+    #[serde(default)]
+    tools: Option<ToolsTable>,
     #[serde(default)]
     cache_hit_threshold_pct: Option<u8>,
     #[serde(default)]
@@ -146,15 +154,25 @@ impl RoleContext {
         let mut tools = file.tools;
         tools.sort();
         tools.dedup();
+        let (tool_selection, max_tool_definition_tokens) =
+            tools::validate(&file.name, &tools, file.context.tools).map_err(invalid)?;
         Ok(Self {
             name: file.name,
             tools,
             charter,
             budgets,
             allow_needs_human: file.agent.allow_needs_human,
+            tool_selection,
+            max_tool_definition_tokens,
             cache_hit_threshold_pct: file.context.cache_hit_threshold_pct,
             world: file.context.world,
         })
+    }
+
+    /// Plan de herramientas para un perfil (E10-S3). Depende solo del rol y de la capacidad: la
+    /// lista visible es estable por rol y perfil.
+    pub fn tool_plan(&self, search: ToolSearch) -> ToolPlan {
+        tools::plan(&self.tools, self.tool_selection.as_ref(), search)
     }
 }
 

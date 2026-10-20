@@ -151,6 +151,7 @@ fn run(scenario: &str, extra: &[(&str, &str)], timeout: Duration) -> Run {
         append_system_prompt_file: None,
         settings_file: Path::new(CONTAINER_INPUT).join("settings.json"),
         mcp_config: None,
+        tools: vec!["Bash".into(), "Read".into()],
         task: "Actualizar el título del README".into(),
         resume_session: None,
         env,
