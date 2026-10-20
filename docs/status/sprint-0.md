@@ -608,3 +608,4 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - E11-S2 router de modelos (ADR-0072, L-960+, 2026102107xxxx, 5504);
   - E13-S2 experimentos A/B (ADR-0073, L-970+, 2026102108xxxx, 5505).
   - Con el tope de 40 % semanal, después de esta tanda no se lanzan coders nuevos.
+- **Mergeada E12-S1 GitLab** (QA ok y 1137 tests; QA corrigió que un pipeline hijo rojo daba verde). Pendientes en H33.
