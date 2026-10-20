@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use ak_domain::RunId;
 use ak_drivers::{FailureKind, HostLauncher, RunOutcome, SandboxEnv};
 use ak_verifiers::{
-    BasePin, BasePins, FailReason, GithubApi, SandboxExec, Suite, SuiteDeps, VerifierSpec,
-    VerifyContext,
+    BasePin, BasePins, FailReason, GithubApi, GitlabApi, SandboxExec, Suite, SuiteDeps,
+    VerifierSpec, VerifyContext,
 };
 use axum::extract::{Path as UrlPath, State};
 use axum::routing::get;
@@ -33,6 +33,7 @@ fn deps(base_url: &str) -> SuiteDeps {
     SuiteDeps {
         default_timeout: Duration::from_secs(10),
         checks: Arc::new(GithubApi::new(base_url, Some("ghs_token".into())).unwrap()),
+        gitlab_checks: Arc::new(GitlabApi::new(base_url, Some("glpat-token".into())).unwrap()),
         ci_poll_interval: Duration::from_millis(50),
         slo: None,
         credentials: None,
@@ -920,7 +921,7 @@ async fn github_ci_needs_a_success_or_the_required_checks() {
             .iter()
             .map(|s| ak_verifiers::RequiredCheck {
                 name: s.to_string(),
-                app_id: CI_APP,
+                app_id: Some(CI_APP),
             })
             .collect(),
         timeout_secs: Some(1),
@@ -967,6 +968,7 @@ async fn github_ci_waits_for_the_agent_push_and_rejects_ambiguity() {
     impl ak_verifiers::HeadRefSource for LatePush {
         fn head_ref<'a>(
             &'a self,
+            _forge: ak_verifiers::Forge,
             repo: &'a str,
         ) -> ak_verifiers::BoxFuture<'a, Result<ak_verifiers::HeadRef, String>> {
             Box::pin(async move {
@@ -990,6 +992,7 @@ async fn github_ci_waits_for_the_agent_push_and_rejects_ambiguity() {
     impl ak_verifiers::HeadRefSource for TwoBranches {
         fn head_ref<'a>(
             &'a self,
+            _forge: ak_verifiers::Forge,
             _repo: &'a str,
         ) -> ak_verifiers::BoxFuture<'a, Result<ak_verifiers::HeadRef, String>> {
             Box::pin(async move {
@@ -1111,6 +1114,7 @@ impl Published {
 impl ak_verifiers::HeadRefSource for Published {
     fn head_ref<'a>(
         &'a self,
+        _forge: ak_verifiers::Forge,
         _repo: &'a str,
     ) -> ak_verifiers::BoxFuture<'a, Result<ak_verifiers::HeadRef, String>> {
         Box::pin(async move {
@@ -1346,7 +1350,7 @@ async fn r2_needs_required_checks() {
     };
     let lint = vec![ak_verifiers::RequiredCheck {
         name: "lint".into(),
-        app_id: CI_APP,
+        app_id: Some(CI_APP),
     }];
     let run = |spec: VerifierSpec, risk| {
         let url = url.clone();
@@ -1378,7 +1382,7 @@ async fn ci_green_is_rechecked_against_the_push() {
         repo: "acme/partial".into(),
         required_checks: vec![ak_verifiers::RequiredCheck {
             name: "lint".into(),
-            app_id: CI_APP,
+            app_id: Some(CI_APP),
         }],
         timeout_secs: Some(2),
     };
@@ -1591,6 +1595,7 @@ struct Growing {
 impl ak_verifiers::HeadRefSource for Growing {
     fn head_ref<'a>(
         &'a self,
+        _forge: ak_verifiers::Forge,
         _repo: &'a str,
     ) -> ak_verifiers::BoxFuture<'a, Result<ak_verifiers::HeadRef, String>> {
         Box::pin(async move { Ok(ak_verifiers::HeadRef::Missing) })

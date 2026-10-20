@@ -604,3 +604,8 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 - **Mergeada E10-S5** (QA ok, 1069 tests y 35 de sandbox; la base verifica procedencia y slot, y hay una lista única de invisibles). Pendientes en H30.
 - **Mergeada E12-S2** (QA ok, 1085 tests; QA agregó el timeout del lado de Prometheus). Se arregló el ruteo de alertas reales, que no creaba issues. Decisiones en H32. Uso: semana 27 %, sesión 23 %.
 - **Mergeado E11-S1 loop propio** (QA ok, 1110 tests y 36 de sandbox). QA hizo 7 fixes, entre ellos asentar el uso de llamadas cortadas (invariante 3) y poner topes a `Read` y al SSE. Se mantiene apagado (`policies/own_loop.toml.example`). Hay que ratificar H31. Uso: semana 28 %, sesión 32 %.
+- **Tanda 13:**
+  - E11-S2 router de modelos (ADR-0072, L-960+, 2026102107xxxx, 5504);
+  - E13-S2 experimentos A/B (ADR-0073, L-970+, 2026102108xxxx, 5505).
+  - Con el tope de 40 % semanal, después de esta tanda no se lanzan coders nuevos.
+- **Mergeada E12-S1 GitLab** (QA ok y 1137 tests; QA corrigió que un pipeline hijo rojo daba verde). Pendientes en H33.

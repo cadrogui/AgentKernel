@@ -1,0 +1,42 @@
+{
+  "correlation_id": "01920000-0000-7000-8000-000000000002",
+  "dedupe_key": "gitlab:delivery:pipeline:uuid-pipeline-failed",
+  "id": "01920000-0000-7000-8000-000000000001",
+  "kind": "check_suite.completed",
+  "occurred_at": "2026-10-06T13:47:30Z",
+  "payload": {
+    "action": "completed",
+    "app": "gitlab-ci",
+    "check_suite_id": 2366,
+    "checks_url": "https://gitlab.example.com/acme/api/-/pipelines/2366",
+    "conclusion": "failure",
+    "failed": true,
+    "failed_job_count": 1,
+    "failed_jobs": [
+      {
+        "failure_reason": "script_failure",
+        "html_url": "https://gitlab.example.com/acme/api/-/jobs/32000000001",
+        "id": 32000000001,
+        "name": "test (ubuntu-latest)",
+        "stage": "test"
+      }
+    ],
+    "gitlab_status": "failed",
+    "head_branch": "fix/payments-timeout",
+    "head_sha": "9c3f1a7e2b4d5c6e7f8091a2b3c4d5e6f7a8b9c0",
+    "project_id": 15,
+    "pull_requests": [
+      42
+    ],
+    "sender": "project_15_bot_8f3a",
+    "status": "completed",
+    "trigger": "merge_request_event"
+  },
+  "raw_ref": "sha256:d089824a7f4d71de137a1c627d9dc842e53e9c2ff2434150637238bd11a599e7",
+  "source": "gitlab",
+  "subject": {
+    "pr": 42,
+    "repo": "acme/api"
+  },
+  "tenant_id": "00000000-0000-0000-0000-000000000001"
+}

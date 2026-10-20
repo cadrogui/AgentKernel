@@ -1,0 +1,42 @@
+{
+  "object_kind": "deployment",
+  "status": "failed",
+  "status_changed_at": "2026-10-06 14:00:00 +0000",
+  "deployment_id": 15,
+  "deployable_id": 796,
+  "deployable_url": "https://gitlab.example.com/acme/api/-/jobs/796",
+  "environment": "production",
+  "environment_tier": "production",
+  "environment_slug": "production",
+  "environment_external_url": "https://api.example.com",
+  "project": {
+    "id": 15,
+    "name": "api",
+    "description": "API de pagos",
+    "web_url": "https://gitlab.example.com/acme/api",
+    "avatar_url": null,
+    "git_ssh_url": "git@gitlab.example.com:acme/api.git",
+    "git_http_url": "https://gitlab.example.com/acme/api.git",
+    "namespace": "acme",
+    "visibility_level": 0,
+    "path_with_namespace": "acme/api",
+    "default_branch": "main",
+    "ci_config_path": null,
+    "homepage": "https://gitlab.example.com/acme/api",
+    "url": "git@gitlab.example.com:acme/api.git",
+    "ssh_url": "git@gitlab.example.com:acme/api.git",
+    "http_url": "https://gitlab.example.com/acme/api.git"
+  },
+  "short_sha": "9c3f1a7e",
+  "user": {
+    "id": 11,
+    "name": "Mikel",
+    "username": "mcarozzi",
+    "avatar_url": "https://gitlab.example.com/uploads/-/system/user/avatar/11/a.png",
+    "email": "[REDACTED]"
+  },
+  "user_url": "https://gitlab.example.com/mcarozzi",
+  "commit_url": "https://gitlab.example.com/acme/api/-/commit/9c3f1a7e2b4d5c6e7f8091a2b3c4d5e6f7a8b9c0",
+  "commit_title": "test: cubrir reintento agotado",
+  "ref": "main"
+}

@@ -355,8 +355,13 @@ impl Decision {
 }
 
 /// Fuentes cuyo ingress puede verificar la identidad del emisor (login de la GitHub App o del
-/// bot configurado; los internos los escribe la plataforma). Para las demás la marca se ignora.
-pub const SELF_ACTOR_SOURCES: [EventSource; 2] = [EventSource::Github, EventSource::Internal];
+/// bot configurado, usuario de GitLab tras `X-Gitlab-Token`; los internos los escribe la
+/// plataforma). Para las demás la marca se ignora.
+pub const SELF_ACTOR_SOURCES: [EventSource; 3] = [
+    EventSource::Github,
+    EventSource::Gitlab,
+    EventSource::Internal,
+];
 
 /// El evento lo causó la identidad del propio agente (comentario, push o review): contrato con
 /// ingress (E1-S2), `subject.self_actor = true` escrito después de verificar al emisor, y solo

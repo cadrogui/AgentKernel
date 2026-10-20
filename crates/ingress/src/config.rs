@@ -16,6 +16,9 @@ pub const DEFAULT_HOOK_SCHEMAS_DIR: &str = "policies/hooks";
 const GITHUB_SECRET: &str = "AK_GITHUB_WEBHOOK_SECRET";
 const GITHUB_SELF_LOGINS: &str = "AK_GITHUB_SELF_LOGINS";
 const GITHUB_SELF_APP_IDS: &str = "AK_GITHUB_SELF_APP_IDS";
+const GITLAB_TOKEN: &str = "AK_GITLAB_WEBHOOK_TOKEN";
+const GITLAB_SELF_USERNAMES: &str = "AK_GITLAB_SELF_USERNAMES";
+const GITLAB_SELF_USER_IDS: &str = "AK_GITLAB_SELF_USER_IDS";
 const HOOK_SECRET_PREFIX: &str = "AK_HOOK_SECRET_";
 const HOOK_SCHEMAS_DIR: &str = "AK_HOOK_SCHEMAS_DIR";
 const ALERTMANAGER_TOKEN: &str = "AK_ALERTMANAGER_TOKEN";
@@ -43,6 +46,11 @@ pub enum ConfigError {
          {GITHUB_SELF_APP_IDS}): sin ella los ecos del agente despertarían agentes (ADR-0023)"
     )]
     MissingSelfIdentity,
+    #[error(
+        "{GITLAB_TOKEN} está definido pero falta la identidad propia ({GITLAB_SELF_USERNAMES} o \
+         {GITLAB_SELF_USER_IDS}): sin ella los ecos del agente despertarían agentes (ADR-0071)"
+    )]
+    MissingGitlabSelfIdentity,
     #[error("schema de hook inválido en {path}: {message}")]
     Schema { path: PathBuf, message: String },
 }
@@ -81,6 +89,43 @@ impl SelfIdentity {
     }
 }
 
+/// Identidad de la plataforma en GitLab: usuarios (los bots de tokens de proyecto o grupo son
+/// usuarios) por id, que no cambia, o por `username`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitlabIdentity {
+    usernames: Vec<String>,
+    user_ids: Vec<u64>,
+}
+
+impl GitlabIdentity {
+    pub fn new(usernames: impl IntoIterator<Item = String>, user_ids: Vec<u64>) -> Self {
+        Self {
+            usernames: usernames
+                .into_iter()
+                .map(|l| l.trim().to_ascii_lowercase())
+                .filter(|l| !l.is_empty())
+                .collect(),
+            user_ids,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.usernames.is_empty() && self.user_ids.is_empty()
+    }
+
+    /// Los `username` de GitLab no distinguen mayúsculas.
+    pub fn is_user(&self, id: Option<u64>, username: Option<&str>) -> bool {
+        id.is_some_and(|id| self.user_ids.contains(&id))
+            || username.is_some_and(|u| self.usernames.contains(&u.to_ascii_lowercase()))
+    }
+}
+
+pub struct GitlabConfig {
+    /// Token secreto del webhook (`X-Gitlab-Token`): GitLab no firma, manda el token tal cual.
+    pub token: Secret<String>,
+    pub self_identity: GitlabIdentity,
+}
+
 pub struct GithubConfig {
     pub secret: Secret<Vec<u8>>,
     pub self_identity: SelfIdentity,
@@ -96,6 +141,7 @@ pub struct IngressConfig {
     pub tenant: TenantId,
     pub max_body_bytes: usize,
     pub github: Option<GithubConfig>,
+    pub gitlab: Option<GitlabConfig>,
     pub hooks: HooksConfig,
     pub alertmanager_token: Option<Secret<String>>,
     pub grafana_token: Option<Secret<String>>,
@@ -134,24 +180,32 @@ impl IngressConfig {
                     .get(GITHUB_SELF_LOGINS)
                     .map(|v| v.split(',').map(str::to_string).collect::<Vec<_>>())
                     .unwrap_or_default();
-                let app_ids = match vars.get(GITHUB_SELF_APP_IDS) {
-                    None => Vec::new(),
-                    Some(value) => value
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|v| !v.is_empty())
-                        .map(|v| {
-                            v.parse::<u64>()
-                                .map_err(|_| invalid(GITHUB_SELF_APP_IDS, value))
-                        })
-                        .collect::<Result<_, _>>()?,
-                };
+                let app_ids = id_list(&vars, GITHUB_SELF_APP_IDS)?;
                 let self_identity = SelfIdentity::new(logins, app_ids);
                 if self_identity.is_empty() {
                     return Err(ConfigError::MissingSelfIdentity);
                 }
                 Some(GithubConfig {
                     secret: Secret::new(secret.expose().as_bytes().to_vec()),
+                    self_identity,
+                })
+            }
+        };
+
+        let gitlab = match secret(&vars, GITLAB_TOKEN)? {
+            None => None,
+            Some(token) => {
+                let usernames = vars
+                    .get(GITLAB_SELF_USERNAMES)
+                    .map(|v| v.split(',').map(str::to_string).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                let user_ids = id_list(&vars, GITLAB_SELF_USER_IDS)?;
+                let self_identity = GitlabIdentity::new(usernames, user_ids);
+                if self_identity.is_empty() {
+                    return Err(ConfigError::MissingGitlabSelfIdentity);
+                }
+                Some(GitlabConfig {
+                    token,
                     self_identity,
                 })
             }
@@ -187,6 +241,7 @@ impl IngressConfig {
             tenant,
             max_body_bytes,
             github,
+            gitlab,
             hooks: HooksConfig {
                 secrets: hook_secrets,
                 schemas,
@@ -201,14 +256,28 @@ impl IngressConfig {
         let mut sources: Vec<&str> = self.hooks.secrets.keys().map(String::as_str).collect();
         sources.sort_unstable();
         format!(
-            "github={} hooks=[{}] hook_kinds={} alertmanager={} grafana={} max_body_bytes={}",
+            "github={} gitlab={} hooks=[{}] hook_kinds={} alertmanager={} grafana={} max_body_bytes={}",
             self.github.is_some(),
+            self.gitlab.is_some(),
             sources.join(","),
             self.hooks.schemas.len(),
             self.alertmanager_token.is_some(),
             self.grafana_token.is_some(),
             self.max_body_bytes,
         )
+    }
+}
+
+/// Lista de ids numéricos separados por coma (`AK_GITHUB_SELF_APP_IDS`, `AK_GITLAB_SELF_USER_IDS`).
+fn id_list(vars: &BTreeMap<String, String>, var: &str) -> Result<Vec<u64>, ConfigError> {
+    match vars.get(var) {
+        None => Ok(Vec::new()),
+        Some(value) => value
+            .split(',')
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| v.parse::<u64>().map_err(|_| invalid(var, value)))
+            .collect(),
     }
 }
 
@@ -272,6 +341,7 @@ mod tests {
     fn empty_environment_configures_nothing() {
         let config = IngressConfig::from_vars(vars(&[])).unwrap();
         assert!(config.github.is_none());
+        assert!(config.gitlab.is_none());
         assert!(config.hooks.secrets.is_empty());
         assert!(config.alertmanager_token.is_none());
         assert_eq!(config.tenant, TenantId::INTERNAL);
@@ -295,6 +365,46 @@ mod tests {
         assert!(identity.is_login("AgentKernel[bot]"));
         assert!(!identity.is_login("octocat"));
         assert!(identity.is_app(456));
+    }
+
+    #[test]
+    fn gitlab_requires_self_identity_and_accepts_a_file() {
+        let err = IngressConfig::from_vars(vars(&[(GITLAB_TOKEN, "s")]))
+            .err()
+            .unwrap();
+        assert!(matches!(err, ConfigError::MissingGitlabSelfIdentity));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gitlab");
+        std::fs::write(&path, "tok-archivo\n").unwrap();
+        let file_var = format!("{GITLAB_TOKEN}_FILE");
+        let config = IngressConfig::from_vars(vars(&[
+            (file_var.as_str(), path.to_str().unwrap()),
+            (GITLAB_SELF_USERNAMES, " Project_15_Bot_abc "),
+            (GITLAB_SELF_USER_IDS, "4242"),
+        ]))
+        .unwrap();
+        assert!(config.summary().contains("gitlab=true"));
+        let gitlab = config.gitlab.unwrap();
+        assert_eq!(gitlab.token.expose(), "tok-archivo");
+        assert!(
+            gitlab
+                .self_identity
+                .is_user(None, Some("project_15_bot_ABC"))
+        );
+        assert!(gitlab.self_identity.is_user(Some(4242), None));
+        assert!(!gitlab.self_identity.is_user(Some(1), Some("root")));
+        let err =
+            IngressConfig::from_vars(vars(&[(GITLAB_TOKEN, "s"), (GITLAB_SELF_USER_IDS, "x")]))
+                .err()
+                .unwrap();
+        assert!(matches!(err, ConfigError::Invalid { .. }));
+        let err = IngressConfig::from_vars(vars(&[
+            (GITLAB_TOKEN, "s"),
+            (file_var.as_str(), path.to_str().unwrap()),
+        ]))
+        .err()
+        .unwrap();
+        assert!(matches!(err, ConfigError::BothValueAndFile(_)));
     }
 
     #[test]

@@ -11,7 +11,7 @@ use ak_domain::RunId;
 use ak_drivers::{CancelFlag, HostLauncher, RunOutcome, SandboxEnv};
 use ak_verifiers::{
     BasePin, BasePins, BoxFuture, CheckResult, CredentialPhase, DeployOutcome, DeployRecorder,
-    DeployReport, FailReason, GithubApi, SandboxExec, SloSource, Suite, SuiteDeps,
+    DeployReport, FailReason, GithubApi, GitlabApi, SandboxExec, SloSource, Suite, SuiteDeps,
     VerifierCredentials, VerifierSecret, VerifierSpec, VerifyContext, parse_role,
 };
 use uuid::Uuid;
@@ -188,6 +188,7 @@ impl Ports {
         SuiteDeps {
             default_timeout: Duration::from_secs(10),
             checks: Arc::new(GithubApi::new("http://127.0.0.1:9", None).unwrap()),
+            gitlab_checks: Arc::new(GitlabApi::new("http://127.0.0.1:9", None).unwrap()),
             ci_poll_interval: Duration::from_millis(50),
             slo: self.slo.clone().map(|s| s as Arc<dyn SloSource>),
             credentials: Some(Arc::clone(&self.creds) as Arc<dyn VerifierCredentials>),

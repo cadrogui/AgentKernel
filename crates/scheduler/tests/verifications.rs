@@ -7,7 +7,7 @@ mod common;
 
 use std::time::Duration;
 
-use ak_domain::{CorrelationId, IssueState, TenantId};
+use ak_domain::{CorrelationId, EventSource, IssueState, TenantId};
 use ak_scheduler::{
     Clock, Heartbeat, JobOutcome, Lease, ManualClock, Scheduler, SchedulerError, WorkerId,
 };
@@ -270,12 +270,18 @@ async fn push(app: &PgPool, t: TenantId, repo: &str, git_ref: &str, after: &str,
 
 async fn pushes(app: &PgPool, lease: &Lease) -> Vec<(String, String)> {
     let mut conn = app.acquire().await.unwrap();
-    verifications::agent_pushes(&mut conn, lease.run_id, REPO, PUSH_GRACE)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|p| (p.git_ref, p.after))
-        .collect()
+    verifications::agent_pushes(
+        &mut conn,
+        lease.run_id,
+        EventSource::Github,
+        REPO,
+        PUSH_GRACE,
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|p| (p.git_ref, p.after))
+    .collect()
 }
 
 /// El commit a verificar es el del push firmado de la identidad del agente durante la corrida,
@@ -335,6 +341,45 @@ async fn the_ci_commit_is_the_agent_push_during_the_run(pool: PgPool) {
     assert_eq!(pushes(&app, &lease).await.len(), 2);
 }
 
+/// E12-S1 (ADR-0071): un push de GitLab cuenta para `gitlab_checks` de ese proyecto y nunca
+/// para un `github_checks` del repo con el mismo nombre (ni al revés); el `diff` compara lo
+/// publicado en las dos forjas.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn agent_pushes_are_per_forge(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let s = scheduler(&app);
+    let t = tenant();
+    let lease = verifying(&s, &app, t).await;
+    push(&app, t, REPO, "refs/heads/fix", &"a".repeat(40), true).await;
+    let mut gitlab = event(t, "push");
+    gitlab.source = EventSource::Gitlab;
+    gitlab.subject.repo = Some(REPO.into());
+    gitlab.subject.self_actor = true;
+    gitlab.payload = json!({ "ref": "refs/heads/fix", "after": "b".repeat(40), "deleted": false });
+    let mut conn = app.acquire().await.unwrap();
+    events::append(&mut conn, &gitlab).await.unwrap();
+    // Un hook genérico con forma de push propio no cuenta para ninguna forja.
+    let mut hook = gitlab.clone();
+    hook.id = ak_domain::EventId::from_uuid(uuid::Uuid::new_v4());
+    hook.dedupe_key = ak_domain::DedupeKey::new(uuid::Uuid::new_v4().to_string());
+    hook.source = EventSource::Hook;
+    hook.payload = json!({ "ref": "refs/heads/fix", "after": "c".repeat(40), "deleted": false });
+    events::append(&mut conn, &hook).await.unwrap();
+    let mut by_forge = Vec::new();
+    for source in [EventSource::Github, EventSource::Gitlab] {
+        let found = verifications::agent_pushes(&mut conn, lease.run_id, source, REPO, PUSH_GRACE)
+            .await
+            .unwrap();
+        by_forge.push(found.into_iter().map(|p| p.after).collect::<Vec<_>>());
+    }
+    drop(conn);
+    assert_eq!(by_forge, vec![vec!["a".repeat(40)], vec!["b".repeat(40)]]);
+    assert_eq!(
+        commits(&app, &lease, Some(REPO), PUSH_GRACE).await,
+        vec!["a".repeat(40), "b".repeat(40)]
+    );
+}
+
 async fn commits(app: &PgPool, lease: &Lease, repo: Option<&str>, grace: Duration) -> Vec<String> {
     let mut conn = app.acquire().await.unwrap();
     verifications::agent_push_commits(&mut conn, lease.run_id, repo, grace)
@@ -363,9 +408,15 @@ async fn agent_pushes_end_with_the_run_plus_grace(pool: PgPool) {
     )
     .await;
     let mut conn = app.acquire().await.unwrap();
-    let none = verifications::agent_pushes(&mut conn, lease.run_id, REPO, Duration::ZERO)
-        .await
-        .unwrap();
+    let none = verifications::agent_pushes(
+        &mut conn,
+        lease.run_id,
+        EventSource::Github,
+        REPO,
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
     drop(conn);
     assert!(none.is_empty(), "{none:?}");
     assert!(commits(&app, &lease, None, Duration::ZERO).await.is_empty());

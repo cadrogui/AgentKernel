@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Ingress (E1-S2, E1-S3, E1-S4; ADR-0023): verifica firmas, normaliza webhooks a
+//! Ingress (E1-S2, E1-S3, E1-S4, E12-S1; ADR-0023, ADR-0071): verifica firmas, normaliza webhooks a
 //! `CanonicalEvent` y los agrega al event log. Su alcance termina en el `append`: qué hacer
 //! con cada evento lo deciden el outbox y el router (E1-S5, E2-S1).
 //!
@@ -8,6 +8,7 @@
 mod alerts;
 mod config;
 mod github;
+mod gitlab;
 mod hooks;
 mod http;
 mod signature;
@@ -21,10 +22,11 @@ pub use alerts::{
     stable_fingerprint,
 };
 pub use config::{
-    ConfigError, DEFAULT_HOOK_SCHEMAS_DIR, DEFAULT_MAX_BODY_BYTES, GithubConfig, HooksConfig,
-    IngressConfig, SelfIdentity,
+    ConfigError, DEFAULT_HOOK_SCHEMAS_DIR, DEFAULT_MAX_BODY_BYTES, GithubConfig, GitlabConfig,
+    GitlabIdentity, HooksConfig, IngressConfig, SelfIdentity,
 };
 pub use github::{GithubError, normalize as normalize_github};
+pub use gitlab::{GitlabError, normalize as normalize_gitlab};
 pub use hooks::{
     HOOK_NONCE_HEADER, HOOK_SIGNATURE_HEADER, HOOK_TIMESTAMP_HEADER, REPLAY_WINDOW_SECS,
     SchemaRegistry,
