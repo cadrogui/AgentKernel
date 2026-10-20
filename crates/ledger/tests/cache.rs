@@ -130,3 +130,42 @@ async fn drift_and_prefix_are_write_once_and_feed_the_diagnosis(pool: PgPool) {
     .unwrap_err();
     assert_eq!(check_violation(err), "23514");
 }
+
+/// Una corrida anterior que registró su prefijo pero no llegó al modelo (sin asientos) no
+/// escribió el cache: la siguiente es `role_cold`, no "debería haber pegado" (QA, L-770).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_previous_run_that_never_reached_the_model_does_not_warm_the_role(pool: PgPool) {
+    let spans = [PrefixSpan {
+        layer: PrefixLayer::L0,
+        section: "identity".into(),
+        start: 0,
+        end: 4,
+    }];
+    let l0 = "a".repeat(64);
+    let hash = "b".repeat(64);
+    let first = RunId::from_uuid(Uuid::from_u128(80));
+    let second = RunId::from_uuid(Uuid::from_u128(81));
+    seed_run(&pool, first).await;
+    seed_run(&pool, second).await;
+    let app = app(&pool).await;
+    let mut conn = app.acquire().await.unwrap();
+    for run in [first, second] {
+        runs::record_prefix(&mut conn, run, "dev", &l0, &hash, "IDEN\n", &spans)
+            .await
+            .unwrap();
+    }
+    let facts = run_facts(
+        &mut conn,
+        TenantId::from_uuid(Uuid::from_u128(TENANT)),
+        second,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(facts.previous, None, "la primera no asentó nada");
+    assert!(
+        diagnose(&facts)
+            .reasons
+            .contains(&CacheMissReason::RoleCold)
+    );
+}

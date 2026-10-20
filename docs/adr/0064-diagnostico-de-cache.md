@@ -16,7 +16,7 @@ E10-S4 pide saber en qué byte se rompió el prefijo cuando el cache deja de peg
    |---|---|
    | `not_measured` | sin asientos o prompt 0 ("no medido" no es "cero", L-482) |
    | `l0_drift` | la compilación detectó deriva (offset y sección) |
-   | `role_cold` | no hay corrida anterior del rol con prefijo: nadie lo escribió |
+   | `role_cold` | no hay corrida anterior del rol con prefijo que haya llegado al modelo (un asiento con prompt > 0): nadie lo escribió |
    | `ttl_expired` | la anterior terminó hace más que el TTL del rol (`gap_secs`, `ttl_secs`) |
    | `l0_changed` | otro `l0_hash` que la anterior (offset, capa y sección si están las dos instantáneas) |
    | `prefix_changed` | mismo L0, otro prefijo: cambió L1 (otro proyecto) |

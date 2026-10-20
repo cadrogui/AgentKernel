@@ -1736,3 +1736,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: antes de declarar un módulo nuevo en un `lib.rs` grande, `grep -n "\b<nombre>\b"` en ese archivo; si el nombre ya es un import, usar otro (aquí `cache_health`).
 - Trigger: agregar `mod <x>;` a `crates/scheduler/src/lib.rs`, `crates/ak-worker/src/lib.rs` u otro archivo de más de 1000 líneas.
 - Aplicaciones: 1 (E10-S4)
+
+### L-770 · Una corrida que registró el prefijo y no llegó al modelo contaba como cache caliente · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de E10-S4): `run_facts` tomaba como "anterior" la última corrida del rol con `prefix_hash`, aunque hubiera fallado antes del modelo (sandbox, presupuesto) y no tuviera asientos. La siguiente salía sin motivos ("debería haber pegado") con el cache frío.
+- Causa raíz: `prefix_hash` se fija al compilar, antes de mandar nada; "compiló el prefijo" no es "escribió el cache".
+- Regla: un hecho que dice "el cache quedó escrito" se prueba con el ledger (asiento con prompt > 0), no con una marca que se pone antes de la llamada al modelo.
+- Trigger: una consulta de "corrida anterior", "rol caliente" o "último uso" sobre `runs` que filtra por `l0_hash`/`prefix_hash` sin mirar `ledger_entries`.
+- Aplicaciones: 1 (QA E10-S4)

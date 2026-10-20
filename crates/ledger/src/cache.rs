@@ -45,7 +45,8 @@ impl CacheUsage {
     }
 }
 
-/// La corrida inmediata anterior del mismo rol y tenant que registró su prefijo.
+/// La corrida inmediata anterior del mismo rol y tenant que registró su prefijo y llegó al
+/// modelo (un asiento con prompt > 0): una que falló antes no escribió el cache (L-770).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviousRoleRun {
     pub run_id: RunId,
@@ -359,6 +360,8 @@ pub async fn run_facts(
          FROM runs p
          WHERE p.tenant_id = $1 AND p.role = $2 AND p.prefix_hash IS NOT NULL AND p.id <> $3
            AND (p.started_at, p.id) < ($4, $3)
+           AND EXISTS (SELECT 1 FROM ledger_entries le WHERE le.run_id = p.id
+                       AND le.input_tokens + le.cache_write_tokens + le.cache_read_tokens > 0)
          ORDER BY p.started_at DESC, p.id DESC
          LIMIT 1",
     )
