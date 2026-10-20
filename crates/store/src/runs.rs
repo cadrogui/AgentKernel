@@ -538,6 +538,68 @@ pub async fn set_l0_hash(
     Ok(())
 }
 
+/// Registra el prefijo de la corrida (E10-S4, ADR-0064): guarda la instantánea en
+/// `context_prefixes` (una por `(tenant, hash)`; si ya está, no hace nada) y fija
+/// `runs.prefix_hash` (escritura única). `spans` son los rangos de las secciones.
+pub async fn record_prefix(
+    conn: &mut PgConnection,
+    id: RunId,
+    role: &str,
+    l0_hash: &str,
+    hash: &str,
+    body: &str,
+    spans: &[ak_domain::PrefixSpan],
+) -> Result<(), StoreError> {
+    let spans = serde_json::to_value(spans).expect("los rangos siempre serializan");
+    let updated = sqlx::query(
+        "WITH run AS (SELECT tenant_id FROM runs WHERE id = $1),
+              snapshot AS (
+                  INSERT INTO context_prefixes (tenant_id, hash, role, l0_hash, body, spans)
+                  SELECT tenant_id, $2, $3, $4, $5, $6 FROM run
+                  ON CONFLICT (tenant_id, hash) DO NOTHING
+              )
+         UPDATE runs SET prefix_hash = $2 WHERE id = $1",
+    )
+    .bind(id.as_uuid())
+    .bind(hash)
+    .bind(role)
+    .bind(l0_hash)
+    .bind(body)
+    .bind(spans)
+    .execute(conn)
+    .await?
+    .rows_affected();
+    if updated == 0 {
+        return Err(StoreError::NotFound {
+            entity: "run",
+            id: id.as_uuid(),
+        });
+    }
+    Ok(())
+}
+
+/// Registra la deriva de L0 que detectó la compilación (escritura única).
+pub async fn set_l0_drift(
+    conn: &mut PgConnection,
+    id: RunId,
+    drift: &ak_domain::PrefixDivergence,
+) -> Result<(), StoreError> {
+    let drift = serde_json::to_value(drift).expect("la deriva siempre serializa");
+    let updated = sqlx::query("UPDATE runs SET l0_drift = $2 WHERE id = $1")
+        .bind(id.as_uuid())
+        .bind(drift)
+        .execute(conn)
+        .await?
+        .rows_affected();
+    if updated == 0 {
+        return Err(StoreError::NotFound {
+            entity: "run",
+            id: id.as_uuid(),
+        });
+    }
+    Ok(())
+}
+
 /// Hash de L0 registrado para la corrida, si lo hay.
 pub async fn l0_hash(conn: &mut PgConnection, id: RunId) -> Result<Option<String>, StoreError> {
     Ok(

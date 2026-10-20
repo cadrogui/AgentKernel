@@ -3,6 +3,7 @@
 
 use ak_domain::{AgentState, EventSource, IssueState, RiskClass, RunState, WaitReason};
 use ak_ledger::LedgerEntry;
+use ak_ledger::cache::{CacheDiagnosis, CacheMissReason};
 use ak_ledger::efficiency::Counters;
 use ak_store::events::StoredEvent;
 use ak_store::hooks::DeadLetter as DeadLetterRecord;
@@ -323,6 +324,166 @@ impl From<RunRecord> for Run {
             ended_at: r.ended_at,
             last_activity_at: r.last_activity_at,
             current_tool: r.current_tool,
+        }
+    }
+}
+
+/// Causa del diagnóstico de cache (E10-S4, ADR-0064), en el orden de la tabla del ADR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheReasonKind {
+    /// Sin asientos o con prompt 0: no se midió.
+    NotMeasured,
+    /// La compilación detectó deriva de L0 (`offset`, `section`) y no llegó al modelo.
+    L0Drift,
+    /// Ninguna corrida anterior del rol escribió el prefijo.
+    RoleCold,
+    /// La anterior terminó hace más que el TTL efectivo (`gap_secs`, `ttl_secs`).
+    TtlExpired,
+    /// Otro L0 que la anterior (`offset`, `layer`, `section` si están las instantáneas).
+    L0Changed,
+    /// Mismo L0, otro prefijo: cambió L1.
+    PrefixChanged,
+    /// La anterior usó otro perfil (`previous_profile`, `current_profile`).
+    ProfileChanged,
+    /// Sesión nueva, sin `--resume` (`wake_reason`, ADR-0051).
+    NewSession,
+}
+
+/// Una causa con sus datos; los campos que no aplican se omiten.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CacheReason {
+    pub reason: CacheReasonKind,
+    /// Primer byte distinto del prefijo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
+    /// Capa del byte distinto: `l0` o `l1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    /// Sección que contiene el byte distinto.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_run_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_reason: Option<String>,
+}
+
+impl CacheReason {
+    fn bare(reason: CacheReasonKind) -> Self {
+        Self {
+            reason,
+            offset: None,
+            layer: None,
+            section: None,
+            previous_run_id: None,
+            gap_secs: None,
+            ttl_secs: None,
+            previous_profile: None,
+            current_profile: None,
+            wake_reason: None,
+        }
+    }
+
+    fn diverged(
+        reason: CacheReasonKind,
+        previous: ak_domain::RunId,
+        divergence: Option<ak_domain::PrefixDivergence>,
+    ) -> Self {
+        let mut r = Self::bare(reason);
+        r.previous_run_id = Some(previous.as_uuid());
+        if let Some(d) = divergence {
+            r.offset = Some(d.offset);
+            r.layer = d.layer.map(|l| {
+                match l {
+                    ak_domain::PrefixLayer::L0 => "l0",
+                    ak_domain::PrefixLayer::L1 => "l1",
+                }
+                .to_owned()
+            });
+            r.section = d.section;
+        }
+        r
+    }
+}
+
+impl From<CacheMissReason> for CacheReason {
+    fn from(reason: CacheMissReason) -> Self {
+        match reason {
+            CacheMissReason::NotMeasured => Self::bare(CacheReasonKind::NotMeasured),
+            CacheMissReason::L0Drift { offset, section } => Self {
+                offset: Some(offset),
+                layer: Some("l0".to_owned()),
+                section,
+                ..Self::bare(CacheReasonKind::L0Drift)
+            },
+            CacheMissReason::RoleCold => Self::bare(CacheReasonKind::RoleCold),
+            CacheMissReason::TtlExpired { gap_secs, ttl_secs } => Self {
+                gap_secs: Some(gap_secs),
+                ttl_secs: Some(ttl_secs),
+                ..Self::bare(CacheReasonKind::TtlExpired)
+            },
+            CacheMissReason::L0Changed {
+                previous_run,
+                divergence,
+            } => Self::diverged(CacheReasonKind::L0Changed, previous_run, divergence),
+            CacheMissReason::PrefixChanged {
+                previous_run,
+                divergence,
+            } => Self::diverged(CacheReasonKind::PrefixChanged, previous_run, divergence),
+            CacheMissReason::ProfileChanged { previous, current } => Self {
+                previous_profile: Some(previous),
+                current_profile: Some(current),
+                ..Self::bare(CacheReasonKind::ProfileChanged)
+            },
+            CacheMissReason::NewSession { wake_reason } => Self {
+                wake_reason: Some(wake_reason),
+                ..Self::bare(CacheReasonKind::NewSession)
+            },
+        }
+    }
+}
+
+/// Diagnóstico de cache de una corrida (E10-S4, ADR-0064): ratio medido en el ledger y causas
+/// con datos de `runs`, sin LLM.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct RunCacheDiagnosis {
+    pub run_id: Uuid,
+    pub role: String,
+    /// Lectura de cache sobre todo el prompt (entrada + escritura + lectura); `null` si no se
+    /// midió.
+    pub cache_hit_ratio: Option<f64>,
+    pub input_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cache_read_tokens: u64,
+    /// Corrida anterior del mismo rol con prefijo registrado, contra la que se compara.
+    pub previous_run_id: Option<Uuid>,
+    /// TTL efectivo contra la anterior, en segundos.
+    pub ttl_secs: u32,
+    /// Vacío: con estos datos el prefijo debería haber pegado.
+    pub reasons: Vec<CacheReason>,
+}
+
+impl From<CacheDiagnosis> for RunCacheDiagnosis {
+    fn from(d: CacheDiagnosis) -> Self {
+        Self {
+            run_id: d.run_id.as_uuid(),
+            role: d.role,
+            cache_hit_ratio: d.cache_hit_ratio,
+            input_tokens: d.input_tokens,
+            cache_write_tokens: d.cache_write_tokens,
+            cache_read_tokens: d.cache_read_tokens,
+            previous_run_id: d.previous_run.map(|r| r.as_uuid()),
+            ttl_secs: d.ttl_secs,
+            reasons: d.reasons.into_iter().map(Into::into).collect(),
         }
     }
 }
