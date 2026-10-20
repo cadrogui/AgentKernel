@@ -129,4 +129,5 @@ Un modelo que no está en la tabla (p. ej. `claude-opus-5-5[1m]`, que la CLI inf
 ## Skills
 
 - Al inicio entran solo nombre y descripción de cada skill; el cuerpo se carga al activarse. Mantener el set de skills fijo por rol para no romper L0.
+- E10-S2 (ADR-0065) no usa la herramienta `Skill` de la CLI (no verificada con `--setting-sources=`, `--tools` del rol y `HOME` aislado; su índice no sería parte de nuestro L0): el índice va en L0 y el cuerpo, cercado, en `input/skills/` (`/ak/skills` en Docker), que el agente lee con `Read`.
 - En el Agent SDK, `skills` y `plugins` permiten cargar skills desde rutas propias con `setting_sources=[]` (solo relevante para E19-S1).

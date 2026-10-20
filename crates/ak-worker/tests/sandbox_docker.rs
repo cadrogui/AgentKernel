@@ -1811,3 +1811,58 @@ async fn the_canary_rolls_back_from_the_verifier_container(pool: PgPool) {
     );
     assert!(docker().owned(&owner).unwrap().is_empty());
 }
+
+/// E10-S2 (QA): en Docker el agente lee el cuerpo cercado en `/ak/skills` (de solo lectura: no
+/// lo puede sustituir) y la lectura queda en `run_skill_loads`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn skills_are_read_only_in_the_container_and_their_reads_are_recorded(pool: PgPool) {
+    let (s, mut config) = docker_config("skill_load", "256m");
+    let role_file = s.roles.path().join("dev.toml");
+    let role = std::fs::read_to_string(&role_file).unwrap().replace(
+        "[[profiles]]",
+        "[context]\nskills = [\"rust\"]\n\n[[profiles]]",
+    );
+    std::fs::write(&role_file, role).unwrap();
+    let skill = s.roles.path().join("skills/rust");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: rust\ndescription: Cambios chicos en Rust.\nlicense: MIT\nsource: propia\n---\n# Pasos\n\n1. cargo test\n",
+    )
+    .unwrap();
+    config.agent_env = config
+        .agent_env
+        .clone()
+        .with("FAKE_SKILL_NAME", "rust")
+        .with("FAKE_SKILL_TAMPER", "1");
+    config
+        .allowed_env
+        .extend(["FAKE_SKILL_NAME", "FAKE_SKILL_TAMPER"].map(str::to_owned));
+    new_issue(&pool, "Con skill", None, 3).await;
+    let mut w = worker(&pool, config).await;
+    let report = w.tick().await.unwrap().runs[0].clone();
+    assert_eq!(report.outcome, "completed", "{report:?}");
+    let record = s
+        .workspaces
+        .path()
+        .join(report.run_id.to_string())
+        .join(".record");
+    let read = |f: &str| std::fs::read_to_string(record.join(f)).unwrap();
+    assert!(read("stdin").contains("Directorio de skills de esta corrida: `/ak/skills`."));
+    assert_eq!(read("skill_writable").trim(), "no");
+    let body = read("skill_body");
+    assert!(
+        body.starts_with("# Skill `rust`\n\n~~~~ dato:skill\n"),
+        "{body}"
+    );
+    assert!(body.ends_with("\n~~~~ fin:skill\n"), "{body}");
+    let mut conn = pool.acquire().await.unwrap();
+    assert_eq!(
+        ak_store::skills::loads_for_run(&mut conn, report.run_id)
+            .await
+            .unwrap(),
+        ["rust"]
+    );
+    assert!(docker().owned(&owner_of(&s)).unwrap().is_empty());
+}

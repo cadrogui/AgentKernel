@@ -110,7 +110,9 @@ fn is_dangerous(c: char) -> bool {
                 | '\u{2028}'..='\u{202E}'
                 | '\u{2060}'..='\u{2069}'
                 | '\u{FEFF}'
-                | '\u{E0000}'..='\u{E007F}'
+                // Etiquetas y selectores de variación suplementarios: invisibles, se usan para
+                // esconder texto que el modelo sí lee ("ASCII smuggling").
+                | '\u{E0000}'..='\u{E01EF}'
         )
 }
 
@@ -232,6 +234,9 @@ pub struct WakeContext {
     /// código de salida y el resumen que dejó RTK en el sandbox (≤ 50 líneas), nunca el log
     /// completo. Es salida de un comando del agente: va cercado como dato.
     pub tool_result: Option<String>,
+    /// Directorio con los cuerpos de las skills del rol en esta corrida (E10-S2). Lo pone el
+    /// worker si el rol tiene skills bajo demanda.
+    pub skills_dir: Option<String>,
     /// Extracto del modelo del mundo del `subject` del issue (E12-S5, ADR-0067), solo si el rol
     /// tiene `[context] world = true`. Ya acotado por quien lo arma; va cercado como dato.
     pub world: Option<String>,

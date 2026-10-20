@@ -3222,6 +3222,86 @@
         ]
       }
     },
+    "/v1/skills/usage": {
+      "get": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "Uso de las skills bajo demanda por rol y candidatas a promoción a L0 (E10-S2, ADR-0065;\n`akctl skills promote --dry-run`). Solo lectura: promover es un PR en `roles/`.",
+        "operationId": "get_skill_usage",
+        "parameters": [
+          {
+            "name": "role",
+            "in": "query",
+            "description": "Solo este rol.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "days",
+            "in": "query",
+            "description": "Ventana en días, 1..=365. Por defecto 30.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkillUsageReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "read"
+            ]
+          }
+        ]
+      }
+    },
     "/v1/stats": {
       "get": {
         "tags": [
@@ -5400,6 +5480,32 @@
           }
         }
       },
+      "RoleSkillUsage": {
+        "type": "object",
+        "required": [
+          "role",
+          "measured_runs",
+          "skills"
+        ],
+        "properties": {
+          "role": {
+            "type": "string"
+          },
+          "measured_runs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Corridas del rol con asiento en el ledger (prompt > 0) dentro de la ventana.",
+            "minimum": 0
+          },
+          "skills": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SkillUsage"
+            },
+            "description": "Skills leídas al menos una vez, por uso descendente."
+          }
+        }
+      },
       "RoleStats": {
         "type": "object",
         "description": "Métricas de eficiencia de un rol en la ventana de `GET /v1/stats`.",
@@ -5677,6 +5783,68 @@
           "operate",
           "approve"
         ]
+      },
+      "SkillUsage": {
+        "type": "object",
+        "required": [
+          "skill",
+          "runs",
+          "pct",
+          "promote"
+        ],
+        "properties": {
+          "skill": {
+            "type": "string"
+          },
+          "runs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pct": {
+            "type": "integer",
+            "format": "int32",
+            "description": "`runs / measured_runs`, en porcentaje entero (redondeado hacia abajo).",
+            "minimum": 0
+          },
+          "promote": {
+            "type": "boolean",
+            "description": "Cumple la regla de promoción."
+          }
+        }
+      },
+      "SkillUsageReport": {
+        "type": "object",
+        "description": "Uso de las skills bajo demanda y la regla de promoción a L0: una skill leída en más del\n`threshold_pct` de las corridas medidas del rol (con al menos `min_runs`) es candidata. La\npromoción es un PR en `roles/` (`preload_skills`), nunca automática.",
+        "required": [
+          "days",
+          "threshold_pct",
+          "min_runs",
+          "roles"
+        ],
+        "properties": {
+          "days": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "threshold_pct": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "min_runs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RoleSkillUsage"
+            }
+          }
+        }
       },
       "Stats": {
         "type": "object",
@@ -6082,6 +6250,10 @@
     {
       "name": "roles",
       "description": "Roles declarados"
+    },
+    {
+      "name": "skills",
+      "description": "Uso de skills y candidatas a promoción (E10-S2)"
     },
     {
       "name": "keys",
