@@ -9,6 +9,15 @@
 //! El `approval_id` nunca viene del agente: el worker escribe en `/ak/pep.json` (solo lectura) las
 //! aprobaciones humanas vigentes del issue (E6-S3, ADR-0047) y el PEP lo pasa al PDP solo si el
 //! hash de esta llamada es el aprobado. Con otro hash, sigue siendo `approval_required`.
+//!
+//! Cada llamada revisa además la ventana de uso (`use_by`, D3 de H21) y que la aprobación no se
+//! haya usado ya en esta corrida (un solo uso, ADR-0062): un segundo intento con el mismo hash
+//! vuelve a pedir aprobación. El uso se lee del propio log de decisiones, que escribe el uid del
+//! agente: es una segunda capa; la que el agente no puede tocar es la de la base, que entrega
+//! la aprobación a una sola corrida (`claim_approval_for_run`).
+
+use std::collections::BTreeSet;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -39,13 +48,18 @@ pub struct PepConfig {
     pub long_tools: Vec<crate::long_tools::LongTool>,
 }
 
-/// Una aprobación concedida: el id y el hash del artefacto que vio el humano.
+/// Una aprobación entregada a esta corrida: el id, el hash del artefacto que vio el humano y el
+/// fin de su ventana de uso (segundos Unix, redondeado hacia abajo: vence antes, nunca después).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovedArtifact {
     pub approval_id: String,
     pub artifact_hash: String,
+    pub use_by_epoch_secs: i64,
 }
+
+/// Tope del log que el PEP relee para saber qué aprobaciones ya usó la corrida.
+pub const MAX_USAGE_LOG_BYTES: u64 = 8 << 20;
 
 /// Tope de la entrada que viaja en el log para que el host revalide el pedido.
 pub const MAX_LOGGED_INPUT_BYTES: usize = 16 * 1024;
@@ -92,6 +106,10 @@ pub struct PepRecord {
     /// Aprobación humana que permitió esta llamada (E6-S3).
     #[serde(default)]
     pub approval_id: Option<String>,
+    /// Había una aprobación para este hash pero no se pudo usar (ADR-0062): `expired` (pasó
+    /// `use_by`) o `used` (ya se usó en esta corrida, o el log no se pudo releer).
+    #[serde(default)]
+    pub approval_unusable: Option<String>,
     /// Herramienta larga que pidió (E3-S4): la entrada de `long_tools` que coincidió. El worker
     /// la revalida en el host con la entrada, el hash y el mismo PDP antes de correrla.
     #[serde(default)]
@@ -136,6 +154,7 @@ impl HookResponse {
                 artifact_hash: None,
                 tool_input: None,
                 approval_id: None,
+                approval_unusable: None,
                 long_tool: None,
                 job_ref: None,
                 elapsed_us: 0,
@@ -144,19 +163,68 @@ impl HookResponse {
     }
 }
 
-/// Decide sobre un evento `PreToolUse` (bytes crudos de stdin).
+/// Decide sobre un evento `PreToolUse` (bytes crudos de stdin), con el reloj del sistema y las
+/// aprobaciones que el log ya registra como usadas.
 pub fn decide_hook(config: &PepConfig, event: &[u8]) -> HookResponse {
+    // Un reloj anterior a 1970 deja todo vencido.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(i64::MAX, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    let used = used_approvals(std::path::Path::new(&config.log_file));
+    decide_hook_at(config, event, now, used.as_ref())
+}
+
+/// Como [`decide_hook`], con el reloj (segundos Unix) y las aprobaciones ya usadas explícitas.
+/// `used = None` (el log no se pudo releer) deja toda aprobación sin efecto: falla cerrado.
+pub fn decide_hook_at(
+    config: &PepConfig,
+    event: &[u8],
+    now_epoch_secs: i64,
+    used: Option<&BTreeSet<String>>,
+) -> HookResponse {
     let event: HookEvent = match serde_json::from_slice(event) {
         Ok(e) => e,
         Err(e) => return HookResponse::error("?", &format!("evento ilegible: {e}")),
     };
     let tool = crate::tools::canonical_tool(&event.tool_name);
-    let mut response = evaluate(config, &tool, &event.tool_input);
+    let mut response = evaluate(config, &tool, &event.tool_input, now_epoch_secs, used);
     response.record.tool_use_id = event.tool_use_id;
     response
 }
 
-fn evaluate(config: &PepConfig, tool: &str, input: &serde_json::Value) -> HookResponse {
+/// Aprobaciones que el log de la corrida ya registra como usadas (una línea `allow` con
+/// `approval_id`). Un log ausente es una corrida sin usos; uno ilegible o demasiado grande da
+/// `None`. Las líneas que no se entienden se ignoran: no autorizan nada.
+pub fn used_approvals(log: &std::path::Path) -> Option<BTreeSet<String>> {
+    use std::io::Read as _;
+    let file = match std::fs::File::open(log) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(BTreeSet::new()),
+        Err(_) => return None,
+    };
+    let mut text = String::new();
+    file.take(MAX_USAGE_LOG_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() as u64 > MAX_USAGE_LOG_BYTES {
+        return None;
+    }
+    Some(
+        text.lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|v| v["decision"] == Verdict::Allow.as_str())
+            .filter_map(|v| v["approval_id"].as_str().map(str::to_owned))
+            .collect(),
+    )
+}
+
+fn evaluate(
+    config: &PepConfig,
+    tool: &str,
+    input: &serde_json::Value,
+    now_epoch_secs: i64,
+    used: Option<&BTreeSet<String>>,
+) -> HookResponse {
     let engine = match PolicyEngine::load_dir(std::path::Path::new(&config.policies_dir)) {
         Ok(engine) => engine,
         Err(e) => return HookResponse::error(tool, &e.to_string()),
@@ -177,10 +245,21 @@ fn evaluate(config: &PepConfig, tool: &str, input: &serde_json::Value) -> HookRe
         };
     let risk = format!("{:?}", class.class);
     let hash = artifact_hash(tool, input);
-    // Una aprobación vale solo para el hash que vio el humano (invariante 6).
-    let approved = (decision.decision == Verdict::ApprovalRequired)
+    // Una aprobación vale solo para el hash que vio el humano (invariante 6), dentro de su
+    // ventana de uso y una sola vez por corrida (ADR-0062).
+    let candidate = (decision.decision == Verdict::ApprovalRequired)
         .then(|| config.approvals.iter().find(|a| a.artifact_hash == hash))
         .flatten();
+    let unusable = candidate.and_then(|a| {
+        if now_epoch_secs >= a.use_by_epoch_secs {
+            Some("expired")
+        } else if used.is_none_or(|u| u.contains(&a.approval_id)) {
+            Some("used")
+        } else {
+            None
+        }
+    });
+    let approved = candidate.filter(|_| unusable.is_none());
     if let Some(approval) = approved {
         match engine.evaluate_tool(
             tool,
@@ -222,6 +301,7 @@ fn evaluate(config: &PepConfig, tool: &str, input: &serde_json::Value) -> HookRe
         approval_id: approved
             .filter(|_| decision.decision == Verdict::Allow)
             .map(|a| a.approval_id.clone()),
+        approval_unusable: unusable.map(str::to_owned),
         long_tool: long_tool.as_ref().map(|(t, _)| t.name.clone()),
         job_ref: long_tool.as_ref().map(|(_, r)| r.clone()),
         elapsed_us: 0,
@@ -413,6 +493,7 @@ mod tests {
         cfg.approvals = vec![ApprovedArtifact {
             approval_id: "0193a000-0000-7000-8000-000000000001".into(),
             artifact_hash: hash.clone(),
+            use_by_epoch_secs: i64::MAX,
         }];
         let allowed = decide_hook(&cfg, &bash(command));
         assert_eq!(allowed.exit_code, 0);
@@ -429,6 +510,65 @@ mod tests {
         assert_eq!(changed.record.decision, "approval_required");
         assert!(changed.record.approval_id.is_none());
         assert_ne!(changed.record.artifact_hash.as_deref(), Some(hash.as_str()));
+    }
+
+    /// H21 D2/D3 (ADR-0062): la aprobación vale una vez por corrida y solo antes de `use_by`;
+    /// el vencimiento se revisa en cada llamada, no al armar `pep.json`.
+    #[test]
+    fn an_approval_is_single_use_and_checked_on_every_call() {
+        let command = "aws iam create-policy --policy-name x --policy-document file://p.json";
+        let hash = decide_hook(&config(&policies()), &bash(command))
+            .record
+            .artifact_hash
+            .unwrap();
+        let id = "0193a000-0000-7000-8000-000000000002";
+        let mut cfg = config(&policies());
+        cfg.approvals = vec![ApprovedArtifact {
+            approval_id: id.into(),
+            artifact_hash: hash,
+            use_by_epoch_secs: 1_000,
+        }];
+        let fresh = BTreeSet::new();
+        let ok = decide_hook_at(&cfg, &bash(command), 999, Some(&fresh));
+        assert_eq!(ok.record.decision, "allow");
+        assert_eq!(ok.record.approval_id.as_deref(), Some(id));
+
+        // Vencida a mitad de la corrida: pide de nuevo.
+        let late = decide_hook_at(&cfg, &bash(command), 1_000, Some(&fresh));
+        assert_eq!(late.record.decision, "approval_required");
+        assert_eq!(late.record.approval_unusable.as_deref(), Some("expired"));
+        assert!(late.record.approval_id.is_none());
+
+        // Ya usada en la corrida (o log ilegible): pide de nuevo.
+        let used = BTreeSet::from([id.to_owned()]);
+        for used in [Some(&used), None] {
+            let again = decide_hook_at(&cfg, &bash(command), 10, used);
+            assert_eq!(again.record.decision, "approval_required");
+            assert_eq!(again.record.approval_unusable.as_deref(), Some("used"));
+        }
+    }
+
+    #[test]
+    fn the_log_tells_which_approvals_were_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("decisions.jsonl");
+        assert_eq!(used_approvals(&log), Some(BTreeSet::new()));
+        std::fs::write(
+            &log,
+            concat!(
+                "{\"decision\":\"allow\",\"approval_id\":\"a1\"}\n",
+                "{\"decision\":\"approval_required\",\"approval_id\":\"a2\"}\n",
+                "basura\n",
+                "{\"decision\":\"allow\",\"approval_id\":null}\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            used_approvals(&log),
+            Some(BTreeSet::from(["a1".to_owned()]))
+        );
+        // Un directorio no se puede leer como log: falla cerrado.
+        assert_eq!(used_approvals(dir.path()), None);
     }
 
     fn long(name: &str, command: &[&str]) -> crate::long_tools::LongTool {

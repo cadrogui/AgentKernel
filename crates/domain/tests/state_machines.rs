@@ -135,22 +135,30 @@ const RUN_EDGES: &[(R, RE, R)] = &[
 ];
 const RUN_TERMINALS: &[R] = &[R::Finished, R::Failed, R::AbortedBudget];
 
-const APPROVAL_STATES: [A; 5] = [
+const APPROVAL_STATES: [A; 6] = [
     A::Requested,
     A::Approved,
     A::Rejected,
     A::Expired,
     A::Superseded,
+    A::Consumed,
 ];
-const APPROVAL_EVENTS: [AE; 4] = [AE::Approve, AE::Reject, AE::Expire, AE::Supersede];
+const APPROVAL_EVENTS: [AE; 5] = [
+    AE::Approve,
+    AE::Reject,
+    AE::Expire,
+    AE::Supersede,
+    AE::Consume,
+];
 const APPROVAL_EDGES: &[(A, AE, A)] = &[
     (A::Requested, AE::Approve, A::Approved),
     (A::Requested, AE::Reject, A::Rejected),
     (A::Requested, AE::Expire, A::Expired),
     (A::Requested, AE::Supersede, A::Superseded),
     (A::Approved, AE::Supersede, A::Superseded),
+    (A::Approved, AE::Consume, A::Consumed),
 ];
-const APPROVAL_TERMINALS: &[A] = &[A::Rejected, A::Expired, A::Superseded];
+const APPROVAL_TERMINALS: &[A] = &[A::Rejected, A::Expired, A::Superseded, A::Consumed];
 
 const PROCEDURE_STATES: [P; 5] = [P::Candidate, P::Shadow, P::Canary, P::Promoted, P::Retired];
 const PROCEDURE_EVENTS: [PE; 6] = [

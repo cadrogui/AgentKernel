@@ -92,8 +92,17 @@ pub struct IssueRequest<'a> {
     pub name: &'a str,
     /// Vida máxima de la corrida (la fija el supervisor); la credencial vence antes.
     pub run_max: Duration,
-    /// Aprobación R3 (E6-S3). Hoy ninguna es válida en la base.
-    pub approval_id: Option<Uuid>,
+    /// Aprobación R3 que la corrida reclamó (E6-S3, ADR-0062). Solo se usa si la credencial es
+    /// R3; la base exige que esté consumida por esta corrida y que el hash sea el aprobado.
+    pub approval: Option<ApprovalRef<'a>>,
+}
+
+/// La aprobación que reclamó la corrida y el hash del artefacto que vio el humano: el mismo
+/// par que el worker escribe en `pep.json`.
+#[derive(Debug, Clone, Copy)]
+pub struct ApprovalRef<'a> {
+    pub id: Uuid,
+    pub artifact_hash: &'a str,
 }
 
 /// Credencial lista para inyectar. `Debug` no muestra el secreto.
@@ -197,6 +206,18 @@ impl Broker {
         }
     }
 
+    /// El motivo R3 de la credencial en el catálogo (`None` si no es R3): una R3 exige una
+    /// aprobación reclamada por la corrida con ese mismo motivo (ADR-0062). Un nombre
+    /// desconocido o inválido da `None`: [`Broker::issue`] lo niega y lo audita.
+    pub async fn r3_reason(&self, name: &str) -> Result<Option<&'static str>, BrokerError> {
+        let mut conn = self.pool.acquire().await.map_err(StoreError::from)?;
+        let entry = credentials::catalog_get(&mut conn, name).await?;
+        Ok(entry
+            .and_then(|e| CredentialSpec::validate(e).ok())
+            .filter(|spec| spec.risk == RiskClass::R3)
+            .map(|spec| spec.reason.as_str()))
+    }
+
     pub async fn issue(&self, req: &IssueRequest<'_>) -> Result<IssuedCredential, BrokerError> {
         let mut conn = self.pool.acquire().await.map_err(StoreError::from)?;
         let Some(run) = credentials::run_context(&mut conn, req.run_id).await? else {
@@ -237,7 +258,9 @@ impl Broker {
                 .await);
         }
 
-        let approval = req.approval_id.map(|a| a.to_string());
+        // La aprobación solo cuenta para una R3 (la base rechaza el par en otra clase).
+        let grant = req.approval.filter(|_| spec.risk == RiskClass::R3);
+        let approval = grant.map(|a| a.id.to_string());
         let tool = spec.tool();
         let tenant = run.tenant_id.as_uuid().to_string();
         let decision = self.engine.decide(&PolicyRequest {
@@ -256,7 +279,7 @@ impl Broker {
             "decision": decision.decision.as_str(),
             "policies": decision.policies,
             "policy_digest": self.engine.digest(),
-            "approval_id": req.approval_id,
+            "approval_id": grant.map(|a| a.id),
         });
         if decision.decision != Verdict::Allow {
             return Err(self
@@ -274,7 +297,8 @@ impl Broker {
                 policy_digest: self.engine.digest(),
                 policies: &decision.policies,
                 run_max_secs,
-                approval_id: req.approval_id,
+                approval_id: grant.map(|a| a.id),
+                approval_hash: grant.map(|a| a.artifact_hash),
             },
         )
         .await;
