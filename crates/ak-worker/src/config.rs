@@ -174,6 +174,14 @@ pub struct WorkerConfig {
     /// Cada cuánto se recomputan todos los objetivos activos (`AK_OBJECTIVES_RECOMPUTE_SECS`,
     /// por defecto una hora). Además, cada corrida recomputa el objetivo de su issue.
     pub objectives_interval: Duration,
+    /// Paquete de incidente (E12-S2, ADR-0070): Loki para los errores de log (`AK_LOKI_URL`) y
+    /// su consulta (`AK_ENRICH_LOKI_QUERY`, con `{service}`); Prometheus es `prometheus_url`.
+    pub loki_url: Option<String>,
+    pub enrich_loki_query: Option<String>,
+    /// Timeout de cada llamada externa y plazo total (`AK_ENRICH_CALL_TIMEOUT_MS`, 4000;
+    /// `AK_ENRICH_DEADLINE_MS`, 8000, máx. 9500).
+    pub enrich_call_timeout: Duration,
+    pub enrich_deadline: Duration,
     pub sandbox: SandboxMode,
     /// Cliente `docker` (`AK_DOCKER_BIN`, por defecto `docker` del `PATH`) y su entorno
     /// (`HOME`, `PATH`, `DOCKER_*` del worker). También en modo host: la recuperación puede
@@ -663,6 +671,13 @@ impl WorkerConfig {
                 "AK_OBJECTIVES_RECOMPUTE_SECS",
                 DEFAULT_OBJECTIVES_RECOMPUTE_SECS,
             )?),
+            loki_url: get("AK_LOKI_URL"),
+            enrich_loki_query: get("AK_ENRICH_LOKI_QUERY"),
+            enrich_call_timeout: Duration::from_millis(positive(
+                "AK_ENRICH_CALL_TIMEOUT_MS",
+                4000,
+            )?),
+            enrich_deadline: Duration::from_millis(positive("AK_ENRICH_DEADLINE_MS", 8000)?),
             sandbox,
             docker_bin: PathBuf::from(get("AK_DOCKER_BIN").unwrap_or_else(|| "docker".to_owned())),
             docker_env,

@@ -255,6 +255,8 @@ pub enum WorkerError {
     Traces(#[from] ObjectStoreError),
     #[error("broker de credenciales: {0}")]
     Broker(String),
+    #[error("paquete de incidente: {0}")]
+    Enrich(#[from] ak_enricher::EnrichError),
 }
 
 /// Qué pasó con una corrida tomada por el worker.
@@ -317,6 +319,8 @@ pub struct RecoveryReport {
 
 pub struct Worker {
     config: WorkerConfig,
+    /// Fuentes del paquete de incidente (E12-S2, ADR-0070).
+    enrich: ak_enricher::EnrichConfig,
     pool: PgPool,
     scheduler: Scheduler,
     writer: LedgerWriter,
@@ -629,7 +633,15 @@ impl Worker {
             settings: config.tools.clone(),
             host_path: config.agent_env.get("PATH").map(str::to_owned),
         };
+        let enrich = ak_enricher::EnrichConfig::new(
+            config.prometheus_url.as_deref(),
+            config.loki_url.as_deref(),
+            config.enrich_loki_query.clone(),
+            config.enrich_call_timeout,
+            config.enrich_deadline,
+        )?;
         let mut worker = Self {
+            enrich,
             tools: tools::ToolRunner::default(),
             tool_ctx,
             verifier_specs,
@@ -2808,6 +2820,12 @@ impl Worker {
                 .await?
                 .as_deref()
                 == Some(ak_scheduler::NEEDS_HUMAN_OUTCOME);
+        // Paquete de incidente (E12-S2, ADR-0070): si el issue nació de una alerta y el rol lo
+        // pide, el guardado o uno nuevo (una sola ronda de llamadas externas por issue).
+        let incident = match (&origin, role.incident) {
+            (Some(origin), true) => self.incident_package(lease, issue, origin).await,
+            _ => None,
+        };
         // Proyecto: el `subject` del evento de origen. Sin fuente de briefs todavía (ADR-0025).
         let subject = origin.map(|o| o.event.subject).unwrap_or_default();
         // Modelo del mundo (E12-S5, ADR-0067): un extracto acotado del servicio o repo del
@@ -2889,6 +2907,7 @@ impl Worker {
             .await;
         }
         let wake = WakeContext {
+            incident,
             memory: memory_run.map(|m| m.snapshot.pointer()),
             world,
             tool_result,
@@ -2936,6 +2955,76 @@ impl Worker {
             }
         }
         Ok(compiled)
+    }
+
+    /// Texto del paquete de incidente del issue: el guardado, o uno nuevo que se guarda. Un error
+    /// no corta la corrida: el agente sigue sin paquete y queda en el log.
+    async fn incident_package(
+        &self,
+        lease: &Lease,
+        issue: &issues::IssueRecord,
+        origin: &ak_store::events::StoredEvent,
+    ) -> Option<String> {
+        let result: Result<Option<String>, WorkerError> = async {
+            let mut conn = self.pool.acquire().await?;
+            if let Some(stored) = ak_store::incidents::get(&mut conn, issue.id).await? {
+                return Ok(
+                    ak_enricher::from_stored(&stored.package).map(|p| ak_enricher::render(&p))
+                );
+            }
+            drop(conn);
+            let now = self.scheduler.current_time().await?;
+            let redactor = self.config.agent_env.clone();
+            let redact = move |text: &str| redactor.redact(text);
+            let issue_ref = ak_enricher::IssueRef {
+                id: issue.id,
+                tenant: issue.tenant_id,
+                fingerprint: issue.fingerprint.as_deref(),
+            };
+            let Some(built) =
+                ak_enricher::build(&self.pool, issue_ref, origin, now, &self.enrich, &redact)
+                    .await?
+            else {
+                return Ok(None);
+            };
+            let package = serde_json::to_value(&built.package).map_err(StoreError::from)?;
+            let mut conn = self.pool.acquire().await?;
+            let inserted = ak_store::incidents::insert(
+                &mut conn,
+                issue.id,
+                origin.event.id,
+                &package,
+                built.tokens,
+                built.build_ms,
+            )
+            .await?;
+            tracing::info!(
+                run_id = %lease.run_id,
+                issue_id = %issue.id,
+                tokens = built.tokens,
+                build_ms = built.build_ms,
+                metrics = ?built.package.metrics_snapshot.status,
+                logs = ?built.package.log_errors_deduped.status,
+                inserted,
+                "paquete de incidente armado"
+            );
+            if inserted {
+                return Ok(Some(built.text));
+            }
+            // Otro worker lo guardó primero: vale el suyo.
+            Ok(ak_store::incidents::get(&mut conn, issue.id)
+                .await?
+                .and_then(|s| ak_enricher::from_stored(&s.package))
+                .map(|p| ak_enricher::render(&p)))
+        }
+        .await;
+        match result {
+            Ok(text) => text,
+            Err(err) => {
+                tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo armar el paquete de incidente");
+                None
+            }
+        }
     }
 
     /// Memoria del rol en el proyecto del issue (E10-S5): solo con `[context] memory = true` y un

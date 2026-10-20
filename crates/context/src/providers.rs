@@ -419,6 +419,35 @@ impl L2Provider for WorldFacts {
     }
 }
 
+/// Paquete de incidente (E12-S2, ADR-0070): deploys, cambios, incidentes relacionados, runbook,
+/// métrica y logs que la plataforma juntó en código al llegar la alerta. Cercado: mezcla datos de
+/// terceros (logs, mensajes de commit, anotaciones).
+pub struct IncidentPackage;
+
+/// Entre el handoff y el modelo del mundo: es lo que el agente de SRE necesita primero.
+pub const PRIORITY_INCIDENT: u8 = 140;
+
+impl L2Provider for IncidentPackage {
+    fn sections(&self, wake: &WakeContext) -> Vec<Section> {
+        wake.incident
+            .iter()
+            .filter(|p| !p.trim().is_empty())
+            .map(|p| {
+                Section::fenced(
+                    "incident",
+                    PRIORITY_INCIDENT,
+                    "# Paquete de incidente\n\nLo juntó la plataforma al llegar la alerta, sin \
+                     buscar nada más: usalo antes de explorar. Cada línea cita su fuente \
+                     (`ev:<id>`, prometheus o loki).\n\n",
+                    "incidente",
+                    p.trim(),
+                )
+                .truncatable()
+            })
+            .collect()
+    }
+}
+
 /// Puntero a la memoria del rol (E10-S5, ADR-0037 §3): ya acotado a 300 tokens por quien lo
 /// arma. Va cercado: los títulos los escribió un agente.
 pub struct MemoryPointer;

@@ -389,6 +389,8 @@ IncidentPackage {
 
 Máximo 4.000 tokens; se construye en menos de 10 segundos.
 
+Implementación (E12-S2, ADR-0070): `crates/enricher` (`ak-enricher`, plano de control). El worker lo arma en el primer wake de un issue cuyo evento de origen es `alert.firing` (Alertmanager o Grafana) si el rol tiene `[context] incident = true`, lo guarda en `incident_packages` (uno por issue) y lo reusa después; va en L2 como `dato:incidente` (prioridad 140). Deploys e incidentes salen del modelo del mundo (§8.x, ADR-0067), los cambios de los `push` del repo del servicio (`built_from` o `subject.repo`) desde el último deploy sano, la métrica de `query_range` sobre la expresión del `generatorURL` (≤ 5 series resumidas) y los logs de Loki (500 líneas → ≤ 50 grupos con contador). Plazo total 8 s (llamadas en paralelo, 4 s cada una); texto de terceros limpiado → redactado → recortado → cercado; recorte por tokens con `HeuristicEstimator`.
+
 ### 8.6 Worker y verificador mínimo (esqueleto, ADR-0018)
 
 ```text

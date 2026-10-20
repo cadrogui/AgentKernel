@@ -229,6 +229,9 @@ pub struct WakeContext {
     /// Extracto del modelo del mundo del `subject` del issue (E12-S5, ADR-0067), solo si el rol
     /// tiene `[context] world = true`. Ya acotado por quien lo arma; va cercado como dato.
     pub world: Option<String>,
+    /// Paquete de incidente (E12-S2, ADR-0070), ya acotado a 4.000 tokens por `ak-enricher`;
+    /// solo si el rol tiene `[context] incident = true` y el issue nació de una alerta.
+    pub incident: Option<String>,
     /// Puntero a la memoria del rol en el proyecto (E10-S5, ADR-0037 §3), ya acotado por
     /// [`crate::MemorySnapshot::pointer`]; solo si el rol tiene `[context] memory = true`.
     pub memory: Option<String>,

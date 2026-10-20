@@ -1974,6 +1974,21 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: la condición que una actualización concurrente puede invalidar va como comparación directa sobre la columna de la fila (`last_used_at <= corte`, con el corte calculado antes en su propia sentencia); la subconsulta queda solo para desempates. Test con dos conexiones: una transacción abierta tocando la fila, la otra bloqueada (esperar `wait_event_type = 'Lock'` en `pg_stat_activity`, sin sleeps fijos), commit, y comprobar que la fila sigue; correrlo contra la versión vieja para ver que falla.
 - Trigger: un DELETE o UPDATE de mantenimiento (retención, poda, LRU) cuyo criterio depende de otras filas que la app modifica en paralelo.
 - Aplicaciones: 1 (QA deuda-cache)
+
+### L-910 · Las reglas de alertas usaban un campo que el ingress nunca escribe y ninguna alerta real creaba issue · 2026-10-20 · estado: ACTIVA
+- Síntoma (E12-S2): el e2e del paquete de incidente no tenía corrida del rol `sre`: la alerta quedaba `rules.unmatched`. Las reglas `incident-critical` e `incident` tenían `body = "{payload.summary}"`; el ingress de Alertmanager guarda el resumen en `payload.annotations.summary`, y una plantilla con un campo ausente hace que la regla no aplique.
+- Causa raíz: los tests del worker y del modelo del mundo arman la alerta a mano con `summary` en la raíz del payload, así que nadie probó el router con lo que produce `normalize_alerts`.
+- Regla: toda regla de ruteo para una fuente con normalizador propio se prueba con un evento que sale de ese normalizador (`real_alertmanager_alerts_create_issues` en `crates/rules/tests/ingress_fixtures.rs`), en las dos tablas. Un campo opcional del tercero nunca va en `title`/`body` de una regla.
+- Trigger: una regla nueva o cambiada en `routing.toml` con plantillas `{payload.*}`; un test que arma a mano el payload de un evento de ingress.
+- Aplicaciones: 1 (E12-S2)
+
+### L-911 · Una aserción "el texto no tiene la cerca" confundía el paquete con su render en L2 · 2026-10-20 · estado: ACTIVA
+- Síntoma: el test del paquete afirmaba que el texto no contenía `~~~~`, y una línea de log hostil lo contenía (correcto: escapar es de `Section::fenced`).
+- Causa raíz: probé la propiedad en la capa equivocada; el paquete es dato crudo, la cerca la pone el compilador.
+- Regla: la prueba de que un dato no rompe la cerca se hace sobre `Section::fenced(...).text()` (o el L2 compilado), contando un solo `~~~~ fin:<tipo>`.
+- Trigger: un test de "no inyecta" sobre texto que después va cercado.
+- Aplicaciones: 1 (E12-S2)
+
 ### L-870 · `cp` de un archivo 0444 deja la copia en 0444 y la siguiente corrida no la pisa · 2026-10-20 · estado: ACTIVA
 - Síntoma (E10-S5): el `claude` falso copiaba el índice de memoria de solo lectura a `FAKE_CLAUDE_RECORD` con `cp`; en el segundo wake el `cp` fallaba en silencio (`|| true`) y el test leía el índice viejo de la primera corrida ("sin entradas").
 - Causa raíz: `cp` conserva el modo del origen, y el origen es de solo lectura a propósito. El `|| true` escondió el error.
@@ -2072,3 +2087,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: un corte de lectura se clasifica por el tiempo transcurrido contra el tope de la llamada (con margen), no por el texto del error; el test de tope cubre la respuesta a medio camino, no solo una API que no contesta.
 - Trigger: `map_err` sobre un error de E/S de un cliente HTTP que decide reintento o tope.
 - Aplicaciones: 1
+
+### L-912 · Resolver un conflicto "quedan los dos" concatenando perdió un atributo compartido · 2026-10-20 · estado: ACTIVA
+- Síntoma (merge de main en E12-S2): `ContextTable` quedó con `#[serde(default)] incident` y `memory` sin el atributo; todo rol con `[context]` sin `memory` dejó de cargar (`missing field memory`). Lo vio `just test`, no `cargo check`.
+- Causa raíz: git dejó fuera del conflicto la línea común `#[serde(default)]` que precedía al campo de cada rama; concatenar las dos mitades se la dio solo a la primera.
+- Regla: al resolver "quedan los dos" en campos de structs o listas, revisar las líneas inmediatamente antes del marcador `<<<<<<<` (atributos, comas, comentarios) y duplicarlas para la segunda mitad; correr los tests de la crate antes de commitear el merge.
+- Trigger: conflicto de dos campos nuevos al final de un struct con `#[serde(...)]` o de dos `impl` que comparten la cola.
+- Aplicaciones: 1 (E12-S2)
+
+### L-940 · Una consulta de Prometheus con la expresión de un tercero no le pasaba su plazo al servidor · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA E12-S2): `Prometheus::query_range` cortaba en el cliente a los 4 s, pero no mandaba `timeout`; una expresión cara de la alerta (subconsulta `[30d:1s]`, regex sobre `__name__`) seguía evaluándose en Prometheus hasta su `-query.timeout` (2 min por defecto), una vez por alerta.
+- Causa raíz: el timeout del cliente se pensó como tope de la plataforma, no del costo que la consulta le impone a la fuente; los topes de ventana y puntos no acotan lo que la expresión hace adentro.
+- Regla: toda consulta a una fuente externa cuyo texto no escribió la plataforma (PromQL, LogQL, SQL) manda también el plazo del lado del servidor (`timeout` en Prometheus y Loki) igual al del cliente, y el test del falso lo afirma.
+- Trigger: un `query`/`query_range` nuevo con un parámetro que sale de un evento de ingress.
+- Aplicaciones: 1 (QA E12-S2)
