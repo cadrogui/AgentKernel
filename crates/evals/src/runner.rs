@@ -286,6 +286,9 @@ pub async fn execute(
         env.repo_root.join("policies").display().to_string(),
     );
     put("AK_ENV", "dev".to_owned());
+    // Obligatoria con AK_SANDBOX=docker (H25); propia de este proceso para que dos evals en
+    // paralelo no reconozcan como suyos los contenedores del otro.
+    put("AK_WORKER_ID", format!("ak-evals-{}", std::process::id()));
     put("PATH", env.agent_path.clone());
     for (k, v) in &profile.flags {
         put(k, v.clone());
