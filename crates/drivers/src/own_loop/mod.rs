@@ -873,6 +873,14 @@ mod tests {
     }
 
     #[test]
+    fn the_policy_draft_parses_and_is_off() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policies/own_loop.toml.example");
+        let c = OwnLoopConfig::load(&path).unwrap();
+        assert_eq!(c, OwnLoopConfig::default());
+    }
+
+    #[test]
     fn breakpoint_goes_on_the_last_block_only() {
         let msgs = vec![
             json!({"role": "user", "content": [{"type": "text", "text": "a"}]}),
