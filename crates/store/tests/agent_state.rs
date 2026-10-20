@@ -203,6 +203,66 @@ async fn worker_heartbeats_are_dated_by_the_database(pool: PgPool) {
     }
 }
 
+/// E7-S7: la clave de fatiga de un aviso declarado la decide la base con la corrida (rol y
+/// tenant de `runs`), solo para los dos kinds y una vez por corrida.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn declared_notice_fatigue_is_bound_to_the_run(pool: PgPool) {
+    let app = app(&pool).await;
+    let run = open_run(&pool).await;
+    let id = ak_domain::RunId::from_uuid(run);
+    let mut conn = app.acquire().await.unwrap();
+    let first = runs::declared_notice_fatigue(&mut conn, id, "run.concerns")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first["role"], "dev");
+    assert_eq!(first["failure_class"], "run_concerns");
+    assert_eq!(first["fatigue"]["repeats"], 0);
+    for kind in ["run.failed", "agent.state_changed", "run_concerns"] {
+        let err = runs::declared_notice_fatigue(&mut conn, id, kind)
+            .await
+            .unwrap_err();
+        assert_eq!(store_sqlstate(&err).as_deref(), Some("22023"), "{kind}");
+    }
+    let err = runs::declared_notice_fatigue(
+        &mut conn,
+        ak_domain::RunId::from_uuid(Uuid::new_v4()),
+        "run.concerns",
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(store_sqlstate(&err).as_deref(), Some("P0002"));
+    // Con el aviso ya emitido, no vuelve a subir.
+    let tenant: Uuid = sqlx::query_scalar("SELECT tenant_id FROM runs WHERE id = $1")
+        .bind(run)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    events::append(
+        &mut conn,
+        &internal(
+            TenantId::from_uuid(tenant),
+            "run.concerns",
+            &format!("run.concerns:{run}"),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        runs::declared_notice_fatigue(&mut conn, id, "run.concerns")
+            .await
+            .unwrap(),
+        None
+    );
+    let repeats: i32 = sqlx::query_scalar(
+        "SELECT repeats FROM notification_fatigue WHERE failure_class = 'run_concerns'",
+    )
+    .fetch_one(&app)
+    .await
+    .unwrap();
+    assert_eq!(repeats, 0);
+}
+
 /// Corrida mínima (como dueño) para probar las guardas de la señal de vida.
 async fn open_run(pool: &PgPool) -> Uuid {
     sqlx::query_scalar(

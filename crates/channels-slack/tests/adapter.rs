@@ -627,6 +627,40 @@ async fn starts_over_socket_mode_without_any_public_url(pool: PgPool) {
     adapter.abort();
 }
 
+/// H21-D6: con una key que puede aprobar, el adaptador no arranca (ni abre Socket Mode); la
+/// API dice qué scopes tiene la key, no la configuración.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn refuses_to_start_with_a_key_that_can_approve(pool: PgPool) {
+    let fake = Fake::start().await;
+    let api = Api::start(&pool).await;
+    let mut config = api.config(&fake, Start::Tail, Approvers::default());
+    config.api_key = Secret::new(api.approver_key.clone());
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        ak_channels_slack::run(config, std::future::pending()),
+    )
+    .await
+    .expect("falla al arrancar, no queda corriendo")
+    .unwrap_err();
+    assert!(
+        matches!(&err, ak_channels_slack::RunError::ForbiddenScope { scope, .. } if scope == "approve"),
+        "{err}"
+    );
+    assert!(!err.to_string().contains(&api.approver_key), "{err}");
+    assert_eq!(fake.opens.load(Ordering::SeqCst), 0);
+    // La key propia (`read` + `operate`) sí arranca.
+    let adapter = spawn(api.config(&fake, Start::Tail, Approvers::default()));
+    connected(&fake, 1).await;
+    adapter.abort();
+    assert!(
+        api.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r == "GET /v1/whoami")
+    );
+}
+
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn reconnects_with_backoff_on_failures_and_on_slack_disconnects(pool: PgPool) {
     let fake = Fake::start().await;

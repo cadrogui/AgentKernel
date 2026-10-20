@@ -29,6 +29,13 @@ struct EventPage {
     next_cursor: Option<String>,
 }
 
+/// La key del adaptador según la API (`GET /v1/whoami`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct WhoAmI {
+    pub key_prefix: String,
+    pub scopes: Vec<String>,
+}
+
 /// Hilo de un issue en Slack: canal y `ts` del mensaje raíz.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Thread {
@@ -96,6 +103,17 @@ impl AkApi {
         }
         let page: EventPage = Self::decode(response).await?;
         Ok((page.items, page.next_cursor.is_some()))
+    }
+
+    /// Prefijo y scopes de la key con la que corre el adaptador.
+    pub async fn whoami(&self) -> Result<WhoAmI, ApiError> {
+        let response = self
+            .send(self.http.get(format!("{}/v1/whoami", self.base)))
+            .await?;
+        if !response.status().is_success() {
+            return Err(Self::fail(response).await);
+        }
+        Self::decode(response).await
     }
 
     /// El `seq` del último evento existente (0 si el log está vacío).

@@ -15,7 +15,7 @@ const MAX_NAME_LEN: usize = 30;
 
 /// Variables del worker que fija el harness: un perfil no puede pisarlas (binario, roles,
 /// precios congelados, tope diario, directorios y entorno del agente).
-const RESERVED_FLAGS: [&str; 16] = [
+const RESERVED_FLAGS: [&str; 17] = [
     "AK_CLAUDE_BIN",
     "AK_ROLES_DIR",
     "AK_WORKSPACES_DIR",
@@ -34,6 +34,8 @@ const RESERVED_FLAGS: [&str; 16] = [
     "AK_DOCKER_BIN",
     "AK_CREDENTIALS_DIR",
     "AK_GITHUB_API_URL",
+    // Obligatoria en docker (H25): la fija el harness, una por proceso de evals.
+    "AK_WORKER_ID",
 ];
 
 /// Fragmentos que nunca van en un flag: URLs (bases, APIs reales), tokens y secretos.

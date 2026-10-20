@@ -279,7 +279,20 @@ async fn expiry_never_outlives_the_run(pool: PgPool) {
         .issue(&request(run, "github-dev", 30 * 60))
         .await
         .unwrap();
-    assert!(cred.expires_at() <= chrono::Utc::now() + chrono::Duration::minutes(10));
+    // Contra el reloj de la base, no el del host: el Postgres de Docker puede ir unos ms
+    // adelantado y el tope exacto (inicio + 30 min) quedaba "después" de `Utc::now()` + 10 (L-729).
+    let started: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT started_at FROM runs WHERE id = $1")
+            .bind(run.as_uuid())
+            .fetch_one(&env.owner)
+            .await
+            .unwrap();
+    assert!(cred.expires_at() <= started + chrono::Duration::minutes(30));
+    let db_now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT now()")
+        .fetch_one(&env.owner)
+        .await
+        .unwrap();
+    assert!(cred.expires_at() <= db_now + chrono::Duration::minutes(10));
 
     // Corrida que ya superó su vida máxima: no hay credencial.
     let run = env.run("dev", 40 * 60).await;

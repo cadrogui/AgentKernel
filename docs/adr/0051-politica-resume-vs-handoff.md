@@ -45,7 +45,7 @@ Dos hechos de la CLI condicionan el diseño (`docs/reference/claude-code-headles
 
 El schema es el struct (`#[serde(deny_unknown_fields)]`). `decisions` queda vacío: no hay fuente determinista. La variante "por el modelo con un prompt mínimo" del backlog se difiere: cuesta una llamada por corrida, necesita su propio asiento y no se puede probar con el falso; el L0 ya pide un resumen final.
 
-**L2.** En `fresh`, el handoff de la corrida inmediata anterior (sin los ids) entra cercado como `dato:handoff`. En `resume` no entra: la sesión ya lo tiene. L2 sigue yendo por stdin en ambos casos.
+**L2.** En `fresh`, el handoff de la corrida inmediata anterior (sin los ids) entra cercado como `dato:handoff`. En `resume` no entra: la sesión ya lo tiene. Tampoco entra en el wake de un reset humano del breaker (H20, 2026-10-20): se empieza de cero, sin la nota de la corrida en bucle; lo decide la causa del wake (`WakeCause::carries_handoff`), no el motivo de la sesión, que con la reanudación apagada es `disabled`. L2 sigue yendo por stdin en ambos casos.
 
 ## Consecuencias
 - `--resume` con la CLI real no está verificado (nunca se ejecuta `claude -p`). El falso emula la persistencia (`success`, `max_turns`, `ask_human`) y falla como la CLI si la sesión no está. Verificar en la primera corrida real: que la CLI acepte `--system-prompt-file` junto con `--resume` y que el primer turno lea del cache.

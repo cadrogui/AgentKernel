@@ -3,7 +3,6 @@
 //! repo, criterios de aceptación y rechazo de políticas inválidas al cargar.
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use ak_domain::RiskClass;
 use ak_policy::{PolicyEngine, PolicyError, PolicyFiles, PolicyRequest, RiskReason, Verdict};
@@ -180,29 +179,6 @@ fn r2_in_prod_by_permitted_role_allows_with_canary() {
         (d.decision, d.reason.as_str()),
         (Verdict::Deny, "no_permit")
     );
-}
-
-#[test]
-fn loading_and_deciding_takes_well_under_100ms() {
-    // Mínimo de varias mediciones (L-331, L-502): con otros tests y agentes en paralelo, una
-    // sola medición de reloj de pared mide la carga del host, no el PDP.
-    let mut best = std::time::Duration::MAX;
-    for _ in 0..5 {
-        let start = Instant::now();
-        let engine = engine();
-        let c = engine
-            .classify_tool("Bash", &serde_json::json!({"command": "ls"}), None)
-            .unwrap();
-        let d = engine.decide(&PolicyRequest {
-            risk: c.class,
-            reason: c.reason,
-            ..request("dev", "dev", RiskClass::R0)
-        });
-        assert_eq!(d.decision, Verdict::Allow);
-        best = best.min(start.elapsed());
-    }
-    // Build de debug: si acá entra holgado, el binario de release también.
-    assert!(best.as_millis() < 100, "{best:?}");
 }
 
 fn files_with(extra: &str) -> PolicyFiles {

@@ -48,6 +48,34 @@ pub enum RunError {
     Api(#[from] api::ApiError),
     #[error("cursor en {path}: {reason}")]
     Cursor { path: String, reason: String },
+    #[error(
+        "la key de la API ({prefix}) tiene el scope {scope}: ak-slack no arranca con ella; usar \
+         una key con read y operate solamente (las decisiones R3 van con la key de cada \
+         aprobador, ADR-0027)"
+    )]
+    ForbiddenScope { prefix: String, scope: String },
+}
+
+/// Únicos scopes con los que el adaptador arranca (H21-D6): con `approve` podría decidir una
+/// aprobación R3 en nombre de nadie. Lista de permitidos, no de prohibidos: un scope que la API
+/// agregue mañana tampoco pasa (falla cerrado).
+pub const ALLOWED_SCOPES: &[&str] = &["read", "operate"];
+
+/// Pregunta a la API con qué permisos corre la key del adaptador y falla cerrado: si la API no
+/// contesta, tampoco arranca.
+async fn check_key(api: &AkApi) -> Result<(), RunError> {
+    let me = api.whoami().await?;
+    match me
+        .scopes
+        .iter()
+        .find(|s| !ALLOWED_SCOPES.contains(&s.as_str()))
+    {
+        Some(scope) => Err(RunError::ForbiddenScope {
+            prefix: me.key_prefix,
+            scope: scope.clone(),
+        }),
+        None => Ok(()),
+    }
 }
 
 fn read_cursor(path: &Path) -> Result<Option<i64>, RunError> {
@@ -84,6 +112,7 @@ pub async fn run(
         config.bot_token.clone(),
     )?;
     let api = AkApi::new(&config.api_url, config.api_key.clone())?;
+    check_key(&api).await?;
 
     let mut cursor = match &config.cursor_file {
         Some(path) => read_cursor(path)?,

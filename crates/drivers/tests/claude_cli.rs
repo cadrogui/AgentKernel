@@ -468,6 +468,25 @@ fn background_grandchild_with_inherited_stdout_does_not_hold_the_run() {
     assert!(!pid_alive(&common::read(&s.record, "grandchild_pid")));
 }
 
+/// L-725: un nieto fuera del grupo (`setsid`) que retiene stdout no estira la corrida hasta el
+/// timeout: tras la salida de la CLI la espera del pipe tiene tope y la corrida termina bien.
+#[test]
+fn a_grandchild_outside_the_group_holding_stdout_does_not_hold_the_run() {
+    let mut s = common::scenario("escaped_background");
+    s.request.timeout = Duration::from_secs(30);
+    let started = Instant::now();
+    let result = dev_profile().run(&s.request);
+    let elapsed = started.elapsed();
+    let pid = common::read(&s.record, "grandchild_pid");
+    // Fuera del grupo: lo mata el test (el driver no puede).
+    let _ = std::process::Command::new("/bin/kill")
+        .args(["-9", pid.trim()])
+        .status();
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+    assert_eq!(result.outcome, RunOutcome::Completed);
+    assert_eq!(result.usage.matches_reported(), Some(true));
+}
+
 /// Ningún fragmento de 6 o más caracteres del secreto aparece en `shown`.
 fn leaks_fragment(shown: &str) -> Option<String> {
     let chars: Vec<char> = SECRET.chars().collect();

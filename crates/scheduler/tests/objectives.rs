@@ -55,7 +55,8 @@ impl FakeProm {
                         .into_response();
                 }
                 "slow" => {
-                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    // Muy por encima del timeout del cliente: el corte nunca depende de la carga.
+                    tokio::time::sleep(Duration::from_secs(60)).await;
                 }
                 "redirect" => {
                     return (
@@ -506,14 +507,17 @@ async fn unavailable_sources_leave_a_clear_error_and_keep_the_last_value(pool: P
 async fn hostile_prometheus_answers_are_bounded(pool: PgPool) {
     let fake = FakeProm::default();
     let url = fake.serve().await;
-    let prometheus = Prometheus::with_timeout(&url, Duration::from_millis(500)).unwrap();
+    // El timeout corto solo para la consulta lenta: con 500 ms para todo, armar y leer los 2 MiB
+    // de "big" bajo carga vencía antes del tope y el error decía "timeout" (L-722).
+    let generous = Prometheus::with_timeout(&url, Duration::from_secs(30)).unwrap();
+    let short = Prometheus::with_timeout(&url, Duration::from_millis(500)).unwrap();
     let err = |e: SourceError| e.to_string();
 
-    let big = err(prometheus.query("big").await.unwrap_err());
+    let big = err(generous.query("big").await.unwrap_err());
     assert!(big.contains("tope de 1048576 bytes"), "{big}");
-    let slow = err(prometheus.query("slow").await.unwrap_err());
+    let slow = err(short.query("slow").await.unwrap_err());
     assert!(slow.contains("timeout"), "{slow}");
-    let redirect = err(prometheus.query("redirect").await.unwrap_err());
+    let redirect = err(generous.query("redirect").await.unwrap_err());
     assert!(
         redirect.contains("302") && redirect.contains("redirecciones"),
         "{redirect}"
