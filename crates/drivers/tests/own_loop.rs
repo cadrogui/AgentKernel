@@ -503,3 +503,181 @@ fn background_processes_do_not_outlive_the_run_in_host_mode() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+// --- QA de E11-S1 ---
+
+#[test]
+fn odd_tool_calls_in_one_message_never_skip_the_pep() {
+    // Un solo mensaje con varias llamadas: nombres alternativos, herramientas no declaradas,
+    // entradas raras y una válida. Solo las declaradas pasan por el PEP; ninguna se ejecuta
+    // sin decisión registrada.
+    let api = FakeAnthropic::start(KEY, |n, _| match n {
+        0 => Reply::Message {
+            content: vec![
+                json!({"type": "tool_use", "id": "a", "name": "bash", "input": {"command": "touch lower"}}),
+                json!({"type": "tool_use", "id": "b", "name": "Bash ", "input": {"command": "touch spaced"}}),
+                json!({"type": "tool_use", "id": "c", "name": "Glob", "input": {"pattern": "*"}}),
+                json!({"type": "tool_use", "id": "d", "name": "tool_search_tool_regex", "input": {"query": "x"}}),
+                json!({"type": "tool_use", "id": "e", "name": "Bash", "input": "touch string-input"}),
+                json!({"type": "tool_use", "id": "f", "name": "Bash", "input": {"command": ["touch", "array"]}}),
+                json!({"type": "tool_use", "id": "g", "name": "Bash", "input": {"command": "env > env.txt; touch ok"}}),
+            ],
+            stop_reason: "tool_use".into(),
+        },
+        _ => Reply::text("ok\nAK-STATUS: done"),
+    });
+    let profile = loop_profile(&api.url, 5);
+    let run = run_request();
+    let sink = Arc::new(MemorySink::default());
+    let result = stack(&profile, &sink).run(&run.request).into_result();
+    assert_eq!(result.outcome, RunOutcome::Completed, "{result:?}");
+    let w = run.workdir.path();
+    for never in ["lower", "spaced", "string-input", "array"] {
+        assert!(!w.join(never).exists(), "{never} se ejecutó");
+    }
+    assert!(w.join("ok").exists());
+    let env = std::fs::read_to_string(w.join("env.txt")).unwrap();
+    assert!(!env.contains(KEY), "la clave llegó al sandbox");
+    let seen = api.seen();
+    let results = seen.bodies[1]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(results.len(), 7, "una respuesta por llamada, en un mensaje");
+    let ids: Vec<&str> = results
+        .iter()
+        .map(|r| r["tool_use_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["a", "b", "c", "d", "e", "f", "g"]);
+    assert!(results[..6].iter().all(|r| r["is_error"] == true));
+    assert!(!seen.bodies[1].to_string().contains(KEY));
+    // Solo las declaradas (e, f, g) llegaron al PEP; e y f se rechazan antes del servidor.
+    let log = std::fs::read_to_string(run.spool.path().join("pep/decisions.jsonl")).unwrap();
+    let decided: Vec<String> = log
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["tool_use_id"]
+                .as_str()
+                .unwrap_or("?")
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(decided, ["e", "f", "g"]);
+}
+
+#[test]
+fn file_tools_refuse_devices_fifos_and_symlinks_and_cap_long_lines() {
+    let api = FakeAnthropic::start(KEY, |n, _| match n {
+        0 => Reply::tool(
+            "t0",
+            "Bash",
+            json!({"command": "mkfifo fifo; ln -s .. up; head -c 300000 /dev/zero | tr '\\0' a > long.txt"}),
+        ),
+        1 => Reply::Message {
+            content: vec![
+                json!({"type": "tool_use", "id": "r1", "name": "Read", "input": {"file_path": "fifo"}}),
+                json!({"type": "tool_use", "id": "r2", "name": "Read", "input": {"file_path": "up/x"}}),
+                json!({"type": "tool_use", "id": "r3", "name": "Read", "input": {"file_path": "long.txt"}}),
+                json!({"type": "tool_use", "id": "r4", "name": "Write", "input": {"file_path": "fifo", "content": "x"}}),
+            ],
+            stop_reason: "tool_use".into(),
+        },
+        _ => Reply::text("ok\nAK-STATUS: done"),
+    });
+    let profile = loop_profile(&api.url, 5);
+    let run = run_request();
+    let started = Instant::now();
+    let result = stack(&profile, &Arc::new(MemorySink::default()))
+        .run(&run.request)
+        .into_result();
+    assert_eq!(result.outcome, RunOutcome::Completed, "{result:?}");
+    assert!(started.elapsed() < Duration::from_secs(20));
+    let seen = api.seen();
+    let results = seen.bodies[2]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let text = |i: usize| results[i]["content"].as_str().unwrap().to_owned();
+    assert!(text(0).contains("no es un archivo regular"), "{}", text(0));
+    assert!(text(1).contains("enlace"), "{}", text(1));
+    assert!(text(2).contains("recortada"), "{}", text(2));
+    assert!(text(2).len() < 40 * 1024, "{}", text(2).len());
+    assert!(text(3).contains("no es un archivo regular"), "{}", text(3));
+}
+
+#[test]
+fn a_call_cut_after_message_start_is_still_metered() {
+    // Error dentro del stream: la entrada que ya informó `message_start` se cobró.
+    let api = FakeAnthropic::start(KEY, |_, _| Reply::StreamError {
+        kind: "overloaded_error".into(),
+    });
+    let profile = loop_profile(&api.url, 5);
+    let run = run_request();
+    let sink = Arc::new(MemorySink::default());
+    let result = stack(&profile, &sink).run(&run.request).into_result();
+    assert!(matches!(
+        result.outcome,
+        RunOutcome::Failed(FailureKind::Api { .. })
+    ));
+    assert_eq!(result.usage.turns.len(), 1, "{:?}", result.usage);
+    assert_eq!(result.usage.turns[0].counts.input, 1);
+    assert!(!sink.0.lock().unwrap().is_empty(), "sin asiento");
+
+    // La corrida vence con la respuesta a medio camino.
+    let api = FakeAnthropic::start(KEY, |_, _| Reply::StartThenHang(Duration::from_secs(60)));
+    let profile = loop_profile(&api.url, 5);
+    let mut run = run_request();
+    run.request.timeout = Duration::from_secs(3);
+    let sink = Arc::new(MemorySink::default());
+    let result = stack(&profile, &sink).run(&run.request).into_result();
+    assert!(
+        matches!(
+            result.outcome,
+            RunOutcome::Failed(FailureKind::Timeout { .. })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(result.usage.turns.len(), 1, "{:?}", result.usage);
+    assert_eq!(result.usage.turns[0].counts.input, 7);
+    assert_eq!(result.usage.turns[0].counts.cache_write(), 3);
+    let stream = std::fs::read_to_string(run.spool.path().join("stream.jsonl")).unwrap();
+    assert_eq!(
+        usage_from_stream(&stream, &run.request.redactor()).turns,
+        result.usage.turns,
+        "la recuperación desde el spool ve el mismo uso"
+    );
+
+    // Cancelada con la respuesta a medio camino.
+    let api = FakeAnthropic::start(KEY, |_, _| Reply::StartThenHang(Duration::from_secs(60)));
+    let profile = loop_profile(&api.url, 5);
+    let run = run_request();
+    let cancel = run.request.cancel.clone();
+    let api_seen = Arc::new(api);
+    let watcher = Arc::clone(&api_seen);
+    std::thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(30);
+        while watcher.seen().bodies.is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        cancel.cancel();
+    });
+    let sink = Arc::new(MemorySink::default());
+    let result = stack(&profile, &sink).run(&run.request).into_result();
+    assert!(
+        matches!(
+            result.outcome,
+            RunOutcome::Failed(FailureKind::Cancelled { .. })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(result.usage.turns.len(), 1, "{:?}", result.usage);
+}

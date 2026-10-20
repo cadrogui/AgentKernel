@@ -30,6 +30,8 @@ pub enum Reply {
     StreamError { kind: String },
     /// No responde en este tiempo.
     Hang(Duration),
+    /// Manda `message_start` (con uso de entrada) y después se cuelga este tiempo (QA E11-S1).
+    StartThenHang(Duration),
 }
 
 impl Reply {
@@ -221,6 +223,27 @@ async fn messages(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: S
         Reply::Status { status, kind } => {
             let err = json!({"type": "error", "error": {"type": kind, "message": "falso"}});
             return (StatusCode::from_u16(status).unwrap(), err.to_string()).into_response();
+        }
+        Reply::StartThenHang(d) => {
+            let start = sse(
+                "message_start",
+                &json!({"type": "message_start", "message": {"id": format!("msg_{n}"), "model": body["model"], "content": [], "usage": {"input_tokens": 7, "cache_creation_input_tokens": 3, "output_tokens": 0}}}),
+            );
+            let stream = futures_util::stream::unfold(0u8, move |step| {
+                let start = start.clone();
+                async move {
+                    if step == 0 {
+                        return Some((Ok::<_, std::io::Error>(start), 1));
+                    }
+                    tokio::time::sleep(d).await;
+                    None
+                }
+            });
+            return (
+                [("content-type", "text/event-stream")],
+                axum::body::Body::from_stream(stream),
+            )
+                .into_response();
         }
         Reply::StreamError { kind } => {
             let mut out = sse(

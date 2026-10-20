@@ -2045,3 +2045,23 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un script perl nuevo que lee o escribe JSON por stdin/stdout.
 - Aplicaciones: 1
 
+### L-930 · Una llamada al modelo que se corta a mitad del stream no dejaba asiento · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de E11-S1): con un error dentro del stream, el tope de la corrida o una cancelación después de `message_start`, el loop propio devolvía la falla y la traza no tenía ningún `assistant`: la entrada y la escritura de cache ya cobradas no llegaban al ledger (invariante 3). Los tests de corte solo miraban el `outcome`.
+- Causa raíz: el mensaje se armaba completo antes de emitir nada; el uso parcial vivía solo dentro del hilo de la llamada, que en un corte se abandona.
+- Regla: el cliente de un modelo publica el uso apenas lo recibe (`message_start`, cada `message_delta`) en un lugar que el que llama lee aunque la llamada falle o se abandone, y el arnés asienta ese parcial. Todo test de corte (5xx a mitad, timeout, cancelación) afirma también `usage.turns` y el asiento, no solo el `outcome`.
+- Trigger: un cliente nuevo de un modelo con streaming, o un camino de error en un arnés.
+- Aplicaciones: 1
+
+### L-931 · Un `Read` por líneas sin tope por línea se come la memoria con `/dev/zero` o un archivo sin saltos · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de E11-S1): `Read` de un archivo de 200 MB sin `\n` llevó el servidor de herramientas a 412 MB de RSS y devolvió salida vacía; `/dev/zero` no termina nunca y un FIFO cuelga el servidor hasta el tope.
+- Causa raíz: `<$fh>` lee la línea entera antes de mirar `max_output`; no se miraba el tipo de archivo.
+- Regla: las herramientas de archivo solo operan sobre archivos regulares (`-f`) y leen por bloques con el tope aplicado a la línea en curso; probar con una línea más grande que el tope midiendo el RSS (`/usr/bin/time -l`).
+- Trigger: código que lee un archivo que elige el agente (servidor de herramientas, guardas, PEP).
+- Aplicaciones: 1
+
+### L-932 · Un aviso de `pgid` por un canal que la herramienta puede alcanzar es una orden de matar · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de E11-S1): el arnés mataba al final de la corrida todo `pgid` que leyera en el stdout del servidor; en modo host una herramienta que alcance ese pipe podía anotar el grupo del worker.
+- Causa raíz: el aviso se trató como dato confiable y el riesgo residual del ADR solo pensaba en forjar respuestas.
+- Regla: todo identificador de proceso que llega por un canal del sandbox se valida antes de usarlo para matar (> 1, distinto del grupo propio) y el ADR lo nombra como residual. Un `Drop` del dueño de esos grupos los mata si la corrida entra en pánico.
+- Trigger: un `kill` con un id que no generó el host.
+- Aplicaciones: 1

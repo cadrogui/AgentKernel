@@ -30,6 +30,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 axum = { workspace = true }
+futures-util = { workspace = true }
 ak-store = { workspace = true }
 rustix = { workspace = true }
 sqlx = { workspace = true }

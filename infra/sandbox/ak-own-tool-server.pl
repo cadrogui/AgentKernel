@@ -245,26 +245,70 @@ sub spit {
     return undef;
 }
 
+# Solo archivos regulares: un FIFO o un dispositivo (`/dev/zero`) colgaría o llenaría la memoria.
+sub regular_file {
+    my $path = shift;
+    return "$path es un directorio" if -d $path;
+    return "$path no es un archivo regular" if -e $path && !-f $path;
+    return undef;
+}
+
+# Edit lee el archivo entero: con tope.
+my $max_edit_bytes = 16 << 20;
+
 sub op_read {
     my $req = shift;
     my ($path, $err) = checked_path($req->{file_path});
     return (0, $err, undef, 0) if defined $err;
-    return (0, "$path es un directorio", undef, 0) if -d $path;
+    my $kind = regular_file($path);
+    return (0, $kind, undef, 0) if defined $kind;
     open(my $fh, "<:raw", $path) or return (0, "no se pudo leer $path: $!", undef, 0);
     my $offset = $req->{offset} // 1;
     $offset = 1 if $offset !~ /^\d+$/ || $offset < 1;
     my $limit = $req->{limit} // 2000;
     $limit = 2000 if $limit !~ /^\d+$/ || $limit < 1;
+    # Lectura por bloques: una línea más larga que el tope se corta, nunca se acumula entera.
     my ($out, $n, $truncated) = ("", 0, 0);
-    while (my $line = <$fh>) {
+    my $max = $opt{max_output};
+    my $emit = sub {
+        my $text = shift;
         $n++;
-        next if $n < $offset;
-        if ($n >= $offset + $limit) { $truncated = 1; last; }
-        $line =~ s/\r?\n\z//;
-        my $entry = sprintf("%6d\t%s\n", $n, $line);
-        if (length($out) + length($entry) > $opt{max_output}) { $truncated = 1; last; }
+        return 1 if $n < $offset;
+        if ($n >= $offset + $limit) { $truncated = 1; return 0; }
+        $text =~ s/\r\z//;
+        my $entry = sprintf("%6d\t%s\n", $n, $text);
+        if (length($out) + length($entry) > $max) {
+            $out .= substr($entry, 0, $max - length($out));
+            $truncated = 1;
+            return 0;
+        }
         $out .= $entry;
+        return 1;
+    };
+    my ($go, $partial, $over) = (1, "", 0);
+    while ($go) {
+        my $got = sysread($fh, my $buf, 65536);
+        if (!defined $got) { close $fh; return (0, "no se pudo leer $path: $!", undef, 0); }
+        last if $got == 0;
+        my $pos = 0;
+        while ($go) {
+            my $i = index($buf, "\n", $pos);
+            my $piece = $i >= 0 ? substr($buf, $pos, $i - $pos) : substr($buf, $pos);
+            if (!$over) {
+                my $room = $max - length($partial);
+                if (length($piece) > $room) {
+                    $partial .= substr($piece, 0, $room);
+                    ($over, $truncated) = (1, 1);
+                } else {
+                    $partial .= $piece;
+                }
+            }
+            last if $i < 0;
+            $go = $emit->($partial);
+            ($partial, $over, $pos) = ("", 0, $i + 1);
+        }
     }
+    $emit->($partial) if $go && length $partial;
     close $fh;
     return (1, $out, undef, $truncated);
 }
@@ -273,6 +317,8 @@ sub op_write {
     my $req = shift;
     my ($path, $err) = checked_path($req->{file_path});
     return (0, $err, undef, 0) if defined $err;
+    my $kind = regular_file($path);
+    return (0, $kind, undef, 0) if defined $kind;
     my $content = $req->{content};
     return (0, "falta content", undef, 0) unless defined $content && !ref $content;
     utf8::encode($content);
@@ -290,6 +336,10 @@ sub op_edit {
         unless defined $old && defined $new && !ref $old && !ref $new && $old ne "";
     utf8::encode($old);
     utf8::encode($new);
+    my $kind = regular_file($path);
+    return (0, $kind, undef, 0) if defined $kind;
+    return (0, "$path supera " . ($max_edit_bytes >> 20) . " MiB; editalo con Bash", undef, 0)
+        if (-s $path // 0) > $max_edit_bytes;
     my ($data, $rerr) = slurp($path);
     return (0, $rerr, undef, 0) if defined $rerr;
     my $count = () = $data =~ /\Q$old\E/g;

@@ -3,6 +3,7 @@
 //! puerto. La clave va solo en el header `x-api-key`; nunca en un log ni en un error.
 
 use std::io::{BufRead, BufReader, Read};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -13,6 +14,8 @@ pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 const MAX_ERROR_BODY: u64 = 64 * 1024;
 /// Tope de lo que se acumula de un mensaje (texto + entradas de herramientas).
 const MAX_MESSAGE_BYTES: usize = 8 << 20;
+/// Tope de una línea del stream (un evento SSE).
+const MAX_LINE_BYTES: u64 = MAX_MESSAGE_BYTES as u64;
 
 /// Falla de una llamada, ya clasificada para el puerto.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,12 +48,15 @@ impl MessagesClient {
     }
 
     /// Una llamada con `stream: true`. Devuelve el mensaje armado (`id`, `model`, `content`,
-    /// `stop_reason`, `usage`) o la falla.
+    /// `stop_reason`, `usage`) o la falla. `progress` guarda el mensaje (sin contenido) apenas
+    /// llega `message_start` y su uso con cada `message_delta`: si la llamada se corta después,
+    /// quien llama asienta ese uso igual (invariante 3).
     pub fn create(
         &self,
         body: &Value,
         api_key: &str,
         timeout: Duration,
+        progress: &Mutex<Option<Value>>,
     ) -> Result<Value, ApiFailure> {
         let response = self
             .http
@@ -70,24 +76,47 @@ impl MessagesClient {
             return Err(classify(status, &text));
         }
         let mut builder = MessageBuilder::default();
-        for line in BufReader::new(response).lines() {
-            let line = line.map_err(|e| {
-                if e.to_string().to_ascii_lowercase().contains("timed out") {
-                    ApiFailure::Timeout
-                } else {
-                    ApiFailure::Api {
-                        code: "server_error".into(),
-                        message: "el stream se cortó".into(),
+        let mut reader = BufReader::new(response);
+        let mut raw = Vec::new();
+        loop {
+            raw.clear();
+            // Una línea sin fin no reserva memoria sin tope: se lee con un límite.
+            let n = (&mut reader)
+                .take(MAX_LINE_BYTES + 1)
+                .read_until(b'\n', &mut raw)
+                .map_err(|e| {
+                    if e.to_string().to_ascii_lowercase().contains("timed out") {
+                        ApiFailure::Timeout
+                    } else {
+                        ApiFailure::Api {
+                            code: "server_error".into(),
+                            message: "el stream se cortó".into(),
+                        }
                     }
-                }
-            })?;
-            let Some(data) = line.strip_prefix("data:") else {
+                })?;
+            if n == 0 {
+                break;
+            }
+            if raw.len() as u64 > MAX_LINE_BYTES {
+                return Err(malformed("línea del stream demasiado grande"));
+            }
+            let line = String::from_utf8_lossy(&raw);
+            let Some(data) = line.trim_end_matches(['\n', '\r']).strip_prefix("data:") else {
                 continue;
             };
             let Ok(event) = serde_json::from_str::<Value>(data.trim()) else {
                 continue;
             };
-            if builder.apply(&event)? {
+            let done = builder.apply(&event);
+            if matches!(
+                event["type"].as_str(),
+                Some("message_start" | "message_delta")
+            ) && let Some(message) = &builder.message
+            {
+                *progress.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Value::Object(message.clone()));
+            }
+            if done? {
                 return builder.finish();
             }
         }

@@ -16,8 +16,8 @@ mod server;
 mod tools;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -479,7 +479,15 @@ impl OwnLoop {
             let response = match self.call_api(&client, body, api_key, remaining, request, started)
             {
                 Ok(message) => message,
-                Err(kind) => {
+                Err(cut) => {
+                    let (kind, partial) = *cut;
+                    // La llamada se cortó después de `message_start`: lo que la API ya informó
+                    // se cobró igual y se asienta (invariante 3).
+                    if let Some(mut message) = partial {
+                        message["content"] = json!([]);
+                        totals.add(&message["usage"]);
+                        transcript.emit(&json!({"type": "assistant", "message": message, "parent_tool_use_id": null}));
+                    }
                     stop = Some(Stop::Failure(kind));
                     break;
                 }
@@ -593,7 +601,8 @@ impl OwnLoop {
         }
     }
 
-    /// Llamada en otro hilo para poder cortar por cancelación o tope sin esperar a la red.
+    /// Llamada en otro hilo para poder cortar por cancelación o tope sin esperar a la red. Si
+    /// falla, devuelve también el mensaje parcial (id, modelo y uso) que ya había llegado.
     fn call_api(
         &self,
         client: &Arc<MessagesClient>,
@@ -602,12 +611,32 @@ impl OwnLoop {
         remaining: Duration,
         request: &RunRequest,
         started: Instant,
+    ) -> Result<Value, Box<(FailureKind, Option<Value>)>> {
+        let progress = Arc::new(Mutex::new(None));
+        let partial = || progress.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.call_api_inner(
+            client, body, api_key, remaining, request, started, &progress,
+        )
+        .map_err(|kind| Box::new((kind, partial())))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_api_inner(
+        &self,
+        client: &Arc<MessagesClient>,
+        body: Value,
+        api_key: &str,
+        remaining: Duration,
+        request: &RunRequest,
+        started: Instant,
+        progress: &Arc<Mutex<Option<Value>>>,
     ) -> Result<Value, FailureKind> {
         let elapsed_ms = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let (tx, rx) = mpsc::channel();
         let (client, key) = (Arc::clone(client), api_key.to_owned());
+        let sink = Arc::clone(progress);
         thread::spawn(move || {
-            let _ = tx.send(client.create(&body, &key, remaining));
+            let _ = tx.send(client.create(&body, &key, remaining, &sink));
         });
         let deadline = Instant::now() + remaining;
         loop {

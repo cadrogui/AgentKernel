@@ -50,6 +50,27 @@ pub struct ToolServer {
     next_id: u64,
     /// Grupos de procesos que lanzó el servidor (modo host: se matan al terminar).
     groups: Vec<i32>,
+    /// `shutdown` ya mató todo.
+    closed: bool,
+}
+
+/// Grupo de procesos del worker.
+fn own_pgid() -> i32 {
+    rustix::process::getpgrp().as_raw_nonzero().get()
+}
+
+/// Un pánico en medio de la corrida no deja huérfanos en modo host: la medición mata el grupo
+/// del servidor, pero cada herramienta corre en su propio grupo.
+impl Drop for ToolServer {
+    fn drop(&mut self) {
+        if self.closed {
+            return;
+        }
+        if let SandboxHandle::ProcessGroup(pgid) = self.handle {
+            crate::launcher::kill_group(pgid);
+        }
+        self.kill_groups();
+    }
 }
 
 pub struct ServerOptions<'a> {
@@ -150,6 +171,7 @@ impl ToolServer {
             handle,
             next_id: 1,
             groups: Vec::new(),
+            closed: false,
         })
     }
 
@@ -195,7 +217,13 @@ impl ToolServer {
                         );
                     };
                     if let Some(pgid) = value["pgid"].as_i64().and_then(|p| i32::try_from(p).ok()) {
-                        if self.groups.len() < MAX_GROUPS && !self.groups.contains(&pgid) {
+                        // Un aviso falso (en modo host una herramienta podría escribir en este
+                        // pipe) nunca apunta al grupo del worker ni a 0/1.
+                        if pgid > 1
+                            && pgid != own_pgid()
+                            && self.groups.len() < MAX_GROUPS
+                            && !self.groups.contains(&pgid)
+                        {
                             self.groups.push(pgid);
                         }
                         continue;
@@ -253,6 +281,7 @@ impl ToolServer {
         }
         launcher.kill(&self.handle);
         self.kill_groups();
+        self.closed = true;
         let _ = self.child.wait();
         let exit = launcher.finish(&self.handle);
         if let Some(reader) = self.reader.take()
