@@ -4,7 +4,8 @@
 #
 # Variables (las pone el test en el entorno de la corrida):
 #   FAKE_CLAUDE_SCENARIO  success | max_turns | usage_limit | corrupt | not_logged_in |
-#                         unpriced | hang | background | limit_hang | leaky_errors |
+#                         unpriced | hang | background | escaped_background |
+#                         limit_hang | leaky_errors |
 #                         leaky_corrupt | leaky_stderr | leaky_ids | usage_limit_future |
 #                         budget_turns | api_529 | ask_human | quota_warning |
 #                         quota_warning_no_util | quota_weekly | quota_allowed |
@@ -167,6 +168,17 @@ case "$scenario" in
         cat "$here/stream/success.jsonl"
         (sleep 60; echo tarde) &
         echo $! > "$record/grandchild_pid"
+        exit 0
+        ;;
+    escaped_background)
+        # Termina bien, pero deja un nieto FUERA del grupo (setsid) con stdout heredado: matar
+        # el grupo no lo alcanza y el pipe queda abierto (L-725).
+        cat "$here/stream/success.jsonl"
+        # Sale recién cuando el nieto ya está en su propia sesión (si no, el kill del grupo lo
+        # alcanza antes del setsid y el escenario no prueba nada).
+        AK_FAKE_ESCAPED="$record/escaped" perl -e 'use POSIX qw(setsid); setsid() or die; open(my $f, ">", $ENV{AK_FAKE_ESCAPED}) or die; close $f; exec @ARGV' sleep 60 &
+        echo $! > "$record/grandchild_pid"
+        while [ ! -f "$record/escaped" ]; do sleep 0.01; done
         exit 0
         ;;
     leaky_errors)

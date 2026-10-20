@@ -33,6 +33,16 @@ cache_read = 0.30
 output = 15.00
 "#;
 
+/// El dueño en un pool propio, fuera del de `#[sqlx::test]`: el de sqlx toma permisos de un
+/// pool maestro de 20 compartido por todo el binario (incluidas las conexiones que esperan
+/// el lock de creación de bases), y con 14 tests en paralelo una corrida cargada esperaba más
+/// de 30 s y fallaba con `PoolTimedOut` al empezar (L-721). Este pool no compite por ellos.
+async fn own_pool(test_pool: PgPool) -> PgPool {
+    let options = (*test_pool.connect_options()).clone();
+    test_pool.close().await;
+    ak_store::connect_with(options, 3).await.unwrap()
+}
+
 /// URL de `var` apuntando a la base del test.
 fn url_for(var: &str, pool: &PgPool) -> String {
     let base = std::env::var(var).unwrap_or_else(|_| panic!("{var} (la exporta just)"));
@@ -362,7 +372,8 @@ async fn delivered_issue(pool: &PgPool, tenant: TenantId, title: &str) -> Uuid {
 /// Criterio de E5-S4: un día con 10 issues entregados y 4M de tokens ponderados da 400k por
 /// issue en `akctl stats --period day`, también por rol, con las demás métricas a la vista.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn stats_per_delivered_issue_and_role(pool: PgPool) {
+async fn stats_per_delivered_issue_and_role(test_pool: PgPool) {
+    let pool = own_pool(test_pool).await;
     let env = Env::new(&pool).await;
     let mut runs = Vec::new();
     for i in 0..10 {
@@ -427,7 +438,8 @@ async fn stats_per_delivered_issue_and_role(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn status_and_stats(pool: PgPool) {
+async fn status_and_stats(test_pool: PgPool) {
+    let pool = own_pool(test_pool).await;
     let env = Env::new(&pool).await;
     let (_, run) = leased_with_run(&pool, env.tenant, "con corrida").await;
     let read = env.key("ana", &[Scope::Read]).await;
@@ -487,7 +499,8 @@ async fn status_and_stats(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn issues_create_show_and_list(pool: PgPool) {
+async fn issues_create_show_and_list(test_pool: PgPool) {
+    let pool = own_pool(test_pool).await;
     let env = Env::new(&pool).await;
     let operate = env.key("ana", &[Scope::Operate]).await;
     let read = env.key("ana", &[Scope::Read]).await;
@@ -575,7 +588,8 @@ async fn issues_create_show_and_list(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn issue_reopen_records_the_key(pool: PgPool) {
+async fn issue_reopen_records_the_key(test_pool: PgPool) {
+    let pool = own_pool(test_pool).await;
     let env = Env::new(&pool).await;
     let blocked = blocked_issue(&pool, env.tenant).await;
     let operate = env.key("carla", &[Scope::Operate]).await;
@@ -601,7 +615,8 @@ async fn issue_reopen_records_the_key(pool: PgPool) {
 
 /// E7-S5 (ADR-0034 §4): `--comment` lleva la respuesta humana a la reapertura.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn issue_reopen_with_a_comment_stores_the_answer(pool: PgPool) {
+async fn issue_reopen_with_a_comment_stores_the_answer(test_pool: PgPool) {
+    let pool = own_pool(test_pool).await;
     let env = Env::new(&pool).await;
     let blocked = blocked_issue(&pool, env.tenant).await;
     let operate = env.key("carla", &[Scope::Operate]).await;
@@ -626,7 +641,8 @@ async fn issue_reopen_with_a_comment_stores_the_answer(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn runs_lists_and_filters(pool: PgPool) {
+async fn runs_lists_and_filters(test_pool: PgPool) {
+    let pool = own_pool(test_pool).await;
     let env = Env::new(&pool).await;
     let (issue, run) = leased_with_run(&pool, env.tenant, "a").await;
     leased_with_run(&pool, env.tenant, "b").await;
@@ -653,7 +669,8 @@ async fn runs_lists_and_filters(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn events_replay_walks_the_log_in_order(pool: PgPool) {
+async fn events_replay_walks_the_log_in_order(test_pool: PgPool) {
+    let pool = own_pool(test_pool).await;
     let env = Env::new(&pool).await;
     for n in 0..5 {
         new_issue(&pool, env.tenant, &format!("evento {n}")).await;
@@ -720,7 +737,8 @@ async fn events_replay_walks_the_log_in_order(pool: PgPool) {
 /// nombre del dueño de la key; sin `approve` sale 4, inexistente 5, hash equivocado 6 y una
 /// confirmación que no coincide 2.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn approve_and_reject_go_through_the_api(pool: PgPool) {
+async fn approve_and_reject_go_through_the_api(test_pool: PgPool) {
+    let pool = own_pool(test_pool).await;
     let env = Env::new(&pool).await;
     let approve = env.key("ana", &[Scope::Read, Scope::Approve]).await;
     let read = env.key("ana", &[Scope::Read]).await;
@@ -841,9 +859,10 @@ async fn approve_and_reject_go_through_the_api(pool: PgPool) {
     .expect(EXIT_USAGE);
 }
 
-#[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn unknown_commands_are_usage_errors(pool: PgPool) {
-    let _ = pool;
+/// Sin base: `#[sqlx::test]` le pedía una igual y bajo carga fallaba con `PoolTimedOut` antes
+/// de empezar (L-721).
+#[tokio::test]
+async fn unknown_commands_are_usage_errors() {
     akctl(&[], &["nada"]).await.expect(EXIT_USAGE);
     akctl(&[], &[]).await.expect(EXIT_USAGE);
     // El formato de Slack (`rol:dev`) no es el de akctl.
@@ -852,7 +871,8 @@ async fn unknown_commands_are_usage_errors(pool: PgPool) {
 
 /// E7-S4: `pause`/`resume` por la API con una key `operate`; el humano es el dueño de la key.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn pause_and_resume_a_role_by_hand(pool: PgPool) {
+async fn pause_and_resume_a_role_by_hand(test_pool: PgPool) {
+    let pool = own_pool(test_pool).await;
     let env = Env::new(&pool).await;
     let operate = env.key("ana", &[Scope::Operate]).await;
     let read = env.key("ana", &[Scope::Read]).await;
@@ -909,13 +929,26 @@ async fn policy_check_decides_locally_and_fast() {
             input, "--json",
         ]
     };
-    // Calentar el binario (la primera ejecución paga la carga del ejecutable).
+    // Calentar el binario (la primera ejecución paga la carga del ejecutable, L-331).
     akctl(&env, &check("dev", "dev", r#"{"command":"ls -la"}"#)).await;
-    let start = std::time::Instant::now();
-    let out = akctl(&env, &check("dev", "dev", r#"{"command":"ls -la"}"#)).await;
-    let elapsed = start.elapsed();
+    // Mínimo de hasta 10 mediciones, cortando en la primera bajo el tope: una sola medición de
+    // reloj de pared mide la carga del host (L-502, L-720).
+    let limit = std::time::Duration::from_millis(100);
+    let mut best = std::time::Duration::MAX;
+    let mut out = None;
+    for _ in 0..10 {
+        let start = std::time::Instant::now();
+        let run = akctl(&env, &check("dev", "dev", r#"{"command":"ls -la"}"#)).await;
+        best = best.min(start.elapsed());
+        out = Some(run);
+        if best < limit {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(best < limit, "{best:?} (mínimo de 10)");
+    let out = out.unwrap();
     let out = out.expect(EXIT_OK);
-    assert!(elapsed.as_millis() < 100, "{elapsed:?}");
     let v: Value = serde_json::from_str(&out.stdout).unwrap();
     assert_eq!(
         (v["decision"].as_str(), v["risk"].as_str()),
@@ -993,7 +1026,8 @@ async fn policy_check_decides_locally_and_fast() {
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn key_create_and_revoke_need_the_admin_role(pool: PgPool) {
+async fn key_create_and_revoke_need_the_admin_role(test_pool: PgPool) {
+    let pool = own_pool(test_pool).await;
     let env = Env::new(&pool).await;
     let admin_env = |url: &str| {
         vec![
@@ -1088,7 +1122,8 @@ async fn key_create_and_revoke_need_the_admin_role(pool: PgPool) {
 /// E6-S4 (ADR-0043, QA D1): `credentials sync` carga el catálogo revisado con el rol
 /// administrativo; la app no puede, y un archivo inválido no toca la base.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn credentials_sync_needs_the_admin_role(pool: PgPool) {
+async fn credentials_sync_needs_the_admin_role(test_pool: PgPool) {
+    let pool = own_pool(test_pool).await;
     let env = Env::new(&pool).await;
     let admin_env = |url: &str| vec![("AK_ADMIN_DATABASE_URL", url.to_owned())];
     let repo = concat!(
@@ -1172,7 +1207,8 @@ async fn credentials_sync_needs_the_admin_role(pool: PgPool) {
 
 /// E12-S4 (ADR-0032): `hooks add|disable` con el rol administrativo y `hooks dlq` por la API.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn hooks_add_disable_and_dlq(pool: PgPool) {
+async fn hooks_add_disable_and_dlq(test_pool: PgPool) {
+    let pool = own_pool(test_pool).await;
     let env = Env::new(&pool).await;
     let admin_env = |url: &str, extra: &[(&'static str, &str)]| {
         let mut vars = vec![
@@ -1321,7 +1357,8 @@ async fn hooks_add_disable_and_dlq(pool: PgPool) {
 /// E8-S3: `objective create|show|kr add|close`, `objectives` e `issue create --objective`, por el
 /// binario real contra la API.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn objectives_are_defined_listed_and_closed(pool: PgPool) {
+async fn objectives_are_defined_listed_and_closed(test_pool: PgPool) {
+    let pool = own_pool(test_pool).await;
     let env = Env::new(&pool).await;
     let operate = env.key("ana", &[Scope::Operate]).await;
     let read = env.key("ana", &[Scope::Read]).await;

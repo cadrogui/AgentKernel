@@ -307,7 +307,10 @@ impl ClaudeCodeCli {
         let deadline = started + request.timeout;
         let mut timed_out = false;
         let mut cancelled = false;
-        let mut cleaned_after_exit = false;
+        let mut exited_at: Option<Instant> = None;
+        // El pipe siguió abierto toda la gracia tras la salida: ya se esperó, no se espera más.
+        let mut held_open = false;
+        let mut last_kill = started;
         while !stdout_reader.is_finished() {
             if Instant::now() >= deadline {
                 timed_out = true;
@@ -319,10 +322,24 @@ impl ClaudeCodeCli {
                 kill_group();
                 break;
             }
-            // La CLI terminó pero algo de su grupo sigue con stdout abierto: se limpia.
-            if !cleaned_after_exit && matches!(child.try_wait(), Ok(Some(_))) {
-                cleaned_after_exit = true;
+            // La CLI terminó pero algo sigue con stdout abierto: se limpia el grupo. El kill se
+            // repite (un nieto que estaba naciendo cuando llegó el primero no lo recibe) y la
+            // espera tiene tope: un proceso fuera del grupo (`setsid`) que retenga el pipe no
+            // estira la corrida hasta el timeout (L-725).
+            if exited_at.is_none() && matches!(child.try_wait(), Ok(Some(_))) {
+                exited_at = Some(Instant::now());
+                last_kill = Instant::now();
                 kill_group();
+            }
+            if let Some(at) = exited_at {
+                if at.elapsed() >= DRAIN_GRACE {
+                    held_open = true;
+                    break;
+                }
+                if last_kill.elapsed() >= REKILL_EVERY {
+                    last_kill = Instant::now();
+                    kill_group();
+                }
             }
             thread::sleep(POLL);
         }
@@ -333,7 +350,8 @@ impl ClaudeCodeCli {
         let exit_code = child.wait().ok().and_then(|s| s.code());
         // Lee cómo terminó el sandbox (OOM) y lo destruye: después de esto no queda nada vivo.
         let sandbox_exit = self.launcher.finish(&handle);
-        wait_finished(&stdout_reader, DRAIN_GRACE);
+        let drain = if held_open { POLL * 5 } else { DRAIN_GRACE };
+        wait_finished(&stdout_reader, drain);
         // Lo que llegue después ya no se avisa: el canal se cierra acá.
         drop(
             checkpoint_sender
@@ -341,7 +359,7 @@ impl ClaudeCodeCli {
                 .unwrap_or_else(|e| e.into_inner())
                 .take(),
         );
-        wait_finished(&stderr_reader, DRAIN_GRACE);
+        wait_finished(&stderr_reader, drain);
         if writer.is_finished() {
             let _ = writer.join();
         }
@@ -399,6 +417,9 @@ impl ClaudeCodeCli {
 
 const POLL: Duration = Duration::from_millis(20);
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
+/// Cada cuánto se repite el kill del grupo mientras stdout sigue abierto tras la salida de la
+/// CLI (en docker cada kill es un `docker kill`).
+const REKILL_EVERY: Duration = Duration::from_millis(250);
 
 /// Redacta la ventana de stderr y después se queda con la cola. Si la ventana o la cola
 /// empiezan a mitad de línea, esa primera línea se descarta: podría empezar con la cola de

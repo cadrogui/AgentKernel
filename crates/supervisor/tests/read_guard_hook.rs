@@ -57,6 +57,21 @@ fn run(payload: &str, close: bool) -> (String, i32, Duration) {
     )
 }
 
+/// Mínimo de hasta `MAX_SAMPLES` mediciones de `measure`, cortando en la primera bajo `limit`
+/// (L-502, L-720): lo que se prueba es que el hook decide a tiempo, no que el host esté libre.
+/// Cada medición hace sus propias aserciones de resultado.
+fn fastest(limit: Duration, mut measure: impl FnMut() -> Duration) -> Duration {
+    const MAX_SAMPLES: usize = 10;
+    let mut best = Duration::MAX;
+    for _ in 0..MAX_SAMPLES {
+        best = best.min(measure());
+        if best < limit {
+            break;
+        }
+    }
+    best
+}
+
 fn file_with(dir: &Path, lines: usize) -> std::path::PathBuf {
     let path = dir.join(format!("f{lines}.txt"));
     std::fs::write(&path, "una línea de texto\n".repeat(lines)).unwrap();
@@ -102,16 +117,13 @@ fn bounded_or_small_reads_pass_in_under_50ms() {
         event(&big, r#","offset":800,"limit":200"#),
         event(&small, ""),
     ] {
-        // El mínimo de varias corridas: lo que se mide es el hook, no la carga del host.
-        let best = (0..5)
-            .map(|_| {
-                let (out, code, t) = run(&payload, true);
-                assert_eq!((out.as_str(), code), ("", 0), "{payload}");
-                t
-            })
-            .min()
-            .unwrap();
-        assert!(best < Duration::from_millis(50), "{best:?} para {payload}");
+        let limit = Duration::from_millis(50);
+        let best = fastest(limit, || {
+            let (out, code, t) = run(&payload, true);
+            assert_eq!((out.as_str(), code), ("", 0), "{payload}");
+            t
+        });
+        assert!(best < limit, "{best:?} para {payload}");
     }
 }
 
@@ -120,20 +132,33 @@ fn decides_without_path_or_home_and_with_stdin_left_open() {
     let dir = tempfile::tempdir().unwrap();
     let big = file_with(dir.path(), 2000);
     let small = file_with(dir.path(), 10);
-    let (out, _, t) = run(&event(&big, ""), false);
-    assert!(reason(&out).contains("2000 líneas"));
-    assert!(t < Duration::from_secs(1), "{t:?}");
-    let (out, code, t) = run(&event(&small, ""), false);
-    assert_eq!((out.as_str(), code), ("", 0));
-    assert!(t < Duration::from_secs(1), "{t:?}");
+    // Por debajo de la espera de stdin del hook (2 s): decide sin esperar el EOF.
+    let limit = Duration::from_secs(1);
+    let t = fastest(limit, || {
+        let (out, _, t) = run(&event(&big, ""), false);
+        assert!(reason(&out).contains("2000 líneas"));
+        t
+    });
+    assert!(t < limit, "{t:?}");
+    let t = fastest(limit, || {
+        let (out, code, t) = run(&event(&small, ""), false);
+        assert_eq!((out.as_str(), code), ("", 0));
+        t
+    });
+    assert!(t < limit, "{t:?}");
 }
 
 #[test]
 fn silence_on_stdin_or_garbage_is_a_deny_not_a_hang() {
-    let (out, code, t) = run("", false);
-    assert_eq!(code, 0);
-    assert!(reason(&out).contains("a tiempo"), "{out}");
-    assert!(t < Duration::from_secs(4), "{t:?}");
+    // Deniega al vencer la espera de stdin (2 s), antes del tope de la decisión (5 s).
+    let limit = Duration::from_secs(4);
+    let t = fastest(limit, || {
+        let (out, code, t) = run("", false);
+        assert_eq!(code, 0);
+        assert!(reason(&out).contains("a tiempo"), "{out}");
+        t
+    });
+    assert!(t < limit, "{t:?}");
     for bad in [
         "{\"tool_name\":\"Read\"",
         "no es json",
@@ -151,9 +176,13 @@ fn a_fifo_or_a_missing_file_is_denied_without_blocking() {
     let fifo = dir.path().join("fifo");
     let ok = Command::new("/usr/bin/mkfifo").arg(&fifo).status().unwrap();
     assert!(ok.success());
-    let (out, _, t) = run(&event(&fifo, ""), true);
-    assert!(reason(&out).contains("no es un archivo regular"), "{out}");
-    assert!(t < Duration::from_secs(1), "{t:?}");
+    let limit = Duration::from_secs(1);
+    let t = fastest(limit, || {
+        let (out, _, t) = run(&event(&fifo, ""), true);
+        assert!(reason(&out).contains("no es un archivo regular"), "{out}");
+        t
+    });
+    assert!(t < limit, "{t:?}");
     let (out, _, _) = run(&event(&dir.path().join("no-existe"), ""), true);
     assert!(reason(&out).contains("no se pudo medir"), "{out}");
 }

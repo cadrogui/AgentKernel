@@ -1004,8 +1004,25 @@ async fn r1_in_non_prod_is_allowed_under_100_ms(pool: PgPool) {
     .await;
     assert!(run.ran.contains("rtk git status"), "{}", run.ran);
     assert!(!run.stopped);
-    let ms = run.hook_ms.expect("el falso midió el hook del PEP");
-    assert!(ms < 100, "el hook tardó {ms} ms");
+    // El hook entero (proceso incluido) lo mide el falso por reloj de pared: el mínimo de hasta
+    // 5 corridas, cortando en la primera bajo el tope (L-502, L-720). La decisión del PDP
+    // (`elapsed_us`, abajo) se exige estricta en la primera.
+    let mut best = run.hook_ms.expect("el falso midió el hook del PEP");
+    for _ in 1..5 {
+        if best < 100 {
+            break;
+        }
+        let again = pep_run(
+            &pool,
+            "dev",
+            "Bash",
+            serde_json::json!({ "command": "git init -q . && git status" }),
+            false,
+        )
+        .await;
+        best = best.min(again.hook_ms.expect("el falso midió el hook del PEP"));
+    }
+    assert!(best < 100, "el hook tardó {best} ms (mínimo de hasta 5)");
     assert_eq!(run.decided.len(), 1, "{:?}", run.decided);
     assert_eq!(run.decided[0]["decision"], "allow");
     assert_eq!(run.decided[0]["env"], "dev");
