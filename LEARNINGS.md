@@ -1785,3 +1785,11 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: antes de reusar una clave de fatiga, revisar qué la libera y si el aviso nuevo coincide con eso. `done` libera `run_concerns` solo si vino sin reparos; un test e2e cubre dos reparos seguidos y el `done` limpio que los libera.
 - Trigger: un aviso nuevo que se suma a `notification_fatigue`.
 - Aplicaciones: 1 (deuda-1020, E7-S7)
+
+### L-729 · Comparar una hora de la base con `Utc::now()` del host en un test · 2026-10-20 · estado: ACTIVA
+- Síntoma: en la validación de deuda-1020, `broker::expiry_never_outlives_the_run` falló: `expires_at <= Utc::now() + 10 min` con `expires_at` = inicio (hora de la base) + 30 min exactos.
+- Causa raíz: el Postgres corre en la VM de Docker, cuyo reloj puede ir unos ms adelantado al del host; un tope exacto calculado con la hora de la base queda "después" del reloj del host.
+- Regla: un test compara horas de la base contra la hora de la base (`SELECT now()`, `started_at`), nunca contra el reloj del host.
+- Trigger: `chrono::Utc::now()` en un assert junto a columnas que fija la base.
+- Aplicaciones: 1 (deuda-1020)
+
