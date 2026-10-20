@@ -1722,3 +1722,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: en QA con cuota justa, tras una falla de `just test`, repetir aislado lo que falló y correr el resto con `cargo test --workspace --all-targets --no-fail-fast` (más el doc-test y la prueba de mutación de la receta), en vez de repetir `just test` a ciegas.
 - Trigger: `just test` termina con `exit 101` y el conteo de tests es mucho menor que el habitual.
 - Aplicaciones: 1 (QA E3-S4)
+
+### L-730 · Una credencial "habilitada en la base" puede ser inusable por el flujo del worker · 2026-10-20 · estado: ACTIVA
+- Síntoma (H21): E6-S3 hizo válida en la base una credencial R3 aprobada, pero el worker pedía todas las credenciales del rol al empezar el wake con `approval_id: None`. Un rol con una credencial R3 quedaba `blocked` con `credential_denied` en su primer wake, antes de que el agente pudiera llegar a pedir la aprobación. Ningún test lo veía porque ningún rol de prueba declaraba una R3.
+- Causa raíz: la base se probó sola, con corridas armadas a mano, y nadie probó el camino completo pedir, aprobar y emitir con el worker.
+- Regla: una regla de la base que habilita algo (credencial, transición, permiso) lleva un test de punta a punta por el worker, con el sandbox real si depende del PEP. Si el camino no existe, la regla queda anotada como latente en el ADR, no como cerrada.
+- Trigger: una función `*_is_valid`, una guarda o un grant nuevo que el worker o la API todavía no ejercitan.
+- Aplicaciones: 1 (H21)
+
+### L-731 · Consumir según un registro que escribe el agente deja que el agente evite el consumo · 2026-10-20 · estado: ACTIVA
+- Síntoma (diseño de H21): la primera idea fue marcar `consumed` una aprobación cuando el worker viera su `approval_id` en el log del PEP al terminar. El agente puede borrar ese log (ADR-0045), así que la aprobación seguiría valiendo en el wake siguiente.
+- Causa raíz: tomar como prueba de uso algo que escribe el uid del agente.
+- Regla: un recurso de un solo uso (aprobación, token, cupo) se gasta del lado de la plataforma en el momento de entregarlo, en la base y antes de lanzar (`claim_approval_for_run`). Lo que escribe el agente sirve como segunda capa o como auditoría, nunca como control.
+- Trigger: un "uso único", un contador o un cupo cuyo descuento depende del log del PEP, del workspace o de cualquier archivo que el agente puede tocar.
+- Aplicaciones: 1 (H21)
