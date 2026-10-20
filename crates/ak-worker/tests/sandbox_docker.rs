@@ -825,7 +825,8 @@ async fn r3_is_blocked_before_running_and_leaves_an_approval_request(pool: PgPoo
         assert_eq!(d["tool_use_id"], "toolu_pep1");
         assert_eq!(d["run_id"], run.report.run_id.to_string());
         let request = &d["approval_request"];
-        assert_eq!(request["status"], "requested", "{request}");
+        // La fila la crea el cierre de la corrida: el log dice "revalidado" (QA de E6-S3 D5).
+        assert_eq!(request["status"], "revalidated", "{request}");
         assert_eq!(request["artifact_hash"].as_str().unwrap().len(), 64);
         assert!(
             request["command"].as_str().unwrap().starts_with(command),
@@ -897,10 +898,11 @@ async fn an_approved_artifact_passes_the_pep_on_the_next_wake(pool: PgPool) {
 }
 
 /// Criterio 2 de E6-S3: con una aprobación vigente, si el plan cambió (otro hash) el PEP
-/// bloquea y la aprobación anterior pasa a `superseded`.
+/// bloquea y pide una nueva. La anterior ya se entregó a ese wake (un solo uso, ADR-0062):
+/// queda `consumed` por esa corrida y no vuelve a valer.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 #[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
-async fn a_changed_plan_is_blocked_and_supersedes_the_approval(pool: PgPool) {
+async fn a_changed_plan_is_blocked_and_needs_a_new_approval(pool: PgPool) {
     let input = serde_json::json!({ "command": "aws iam create-policy --policy-name ak-pep --policy-document file://p.json" });
     let (_s, config) = pep_config("dev", "Bash", &input, true);
     new_issue(&pool, "PEP plan cambiado", None, 3).await;
@@ -925,18 +927,202 @@ async fn a_changed_plan_is_blocked_and_supersedes_the_approval(pool: PgPool) {
     let mut w2 = worker(&pool, config2.clone()).await;
     let second = w2.tick().await.unwrap().runs[0].clone();
     let renewed = second.approval_id.expect("nuevo pedido");
+    assert_ne!(renewed, approval);
+    let second_run = second.run_id;
     let run = pep_result(&pool, &s2, &config2, second).await;
     assert_eq!(run.ran, "(bloqueado por un hook)");
     let states: Vec<(String, Option<uuid::Uuid>)> =
-        sqlx::query_as("SELECT state::text, superseded_by FROM approvals WHERE id = $1")
+        sqlx::query_as("SELECT state::text, consumed_run_id FROM approvals WHERE id = $1")
             .bind(approval.as_uuid())
             .fetch_all(&pool)
             .await
             .unwrap();
     assert_eq!(
         states,
-        vec![("superseded".to_owned(), Some(renewed.as_uuid()))]
+        vec![("consumed".to_owned(), Some(second_run.as_uuid()))]
     );
+}
+
+/// H21 D2 (ADR-0062): la aprobación vale una vez. En el wake aprobado, la primera llamada con
+/// el hash aprobado pasa; la segunda, idéntica, vuelve a pedir aprobación (el PEP ve el uso en
+/// su log) y la corrida termina con un pedido nuevo. La aprobación queda `consumed` por esa
+/// corrida: ningún wake posterior la recibe.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn an_approval_is_single_use_inside_and_across_wakes(pool: PgPool) {
+    let input = serde_json::json!({ "command": "aws iam create-policy --policy-name ak-pep --policy-document file://p.json" });
+    let (s, mut config) = pep_config("dev", "Bash", &input, true);
+    config.agent_env.set("FAKE_TOOL_REPEAT", "2");
+    config.allowed_env.push("FAKE_TOOL_REPEAT".to_owned());
+    new_issue(&pool, "PEP uso único", None, 3).await;
+    let mut w = worker(&pool, config.clone()).await;
+    let first = w.tick().await.unwrap().runs[0].clone();
+    let approval = first.approval_id.expect("pedido de aprobación");
+    let hash: String = sqlx::query_scalar("SELECT artifact_hash FROM approvals WHERE id = $1")
+        .bind(approval.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    common::decide_as_human(
+        &pool,
+        approval,
+        ak_store::approvals::Decision::Approve,
+        &hash,
+    )
+    .await;
+    let second = w.tick().await.unwrap().runs[0].clone();
+    let renewed = second
+        .approval_id
+        .expect("el segundo uso pide aprobación nueva");
+    assert_ne!(renewed, approval);
+    let second_run = second.run_id;
+    // `pep.json` lleva la aprobación con su ventana de uso (D3: el PEP la revisa por llamada).
+    let pep_json = std::fs::read_to_string(
+        ak_worker::RunPaths::new(s.workspaces.path(), second_run)
+            .input
+            .join("pep.json"),
+    )
+    .unwrap();
+    let pep_json: serde_json::Value = serde_json::from_str(&pep_json).unwrap();
+    assert_eq!(
+        pep_json["approvals"][0]["approval_id"],
+        approval.to_string()
+    );
+    assert!(
+        pep_json["approvals"][0]["use_by_epoch_secs"]
+            .as_i64()
+            .unwrap()
+            > 0
+    );
+    let run = pep_result(&pool, &s, &config, second).await;
+    assert_eq!(
+        run.ran, "(permitido, sin ejecutar)\n(bloqueado por un hook)",
+        "{:?}",
+        run.decided
+    );
+    assert_eq!(run.decided.len(), 2, "{:?}", run.decided);
+    assert_eq!(run.decided[0]["decision"], "allow");
+    assert_eq!(run.decided[0]["approval_id"], approval.to_string());
+    assert_eq!(run.decided[0]["approval_use"], "first");
+    assert_eq!(run.decided[1]["decision"], "approval_required");
+    assert_eq!(run.decided[1]["approval_unusable"], "used");
+    assert_eq!(run.decided[1]["artifact_hash"], hash.as_str());
+    let rows: Vec<(String, Option<uuid::Uuid>)> = sqlx::query_as(
+        "SELECT state::text, consumed_run_id FROM approvals ORDER BY requested_at, id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            ("consumed".to_owned(), Some(second_run.as_uuid())),
+            ("requested".to_owned(), None),
+        ]
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM events WHERE kind = 'approval.consumed'"
+        )
+        .await,
+        1
+    );
+}
+
+/// Copia de `policies/` en un temporal donde `credentials.cedar` le da también `vault-admin`
+/// (R3, `secrets`) al rol de prueba. El original no se toca (invariante 7).
+fn policies_with_r3_credential_for_dev() -> tempfile::TempDir {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policies");
+    let dir = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(&src).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            std::fs::copy(entry.path(), dir.path().join(entry.file_name())).unwrap();
+        }
+    }
+    let cedar = dir.path().join("credentials.cedar");
+    let text = std::fs::read_to_string(&cedar).unwrap();
+    let granted = text.replacen(
+        "(principal == AgentKernel::Role::\"dev\" &&\n        [\"credential:github-dev\"]",
+        "(principal == AgentKernel::Role::\"dev\" &&\n        [\"credential:github-dev\", \"credential:vault-admin\"]",
+        1,
+    );
+    assert_ne!(granted, text, "credentials.cedar cambió de forma");
+    std::fs::write(&cedar, granted).unwrap();
+    dir
+}
+
+/// H21 D1 (ADR-0062): una credencial R3 del rol no sale en un wake sin aprobación (la corrida
+/// sigue sin ella y el PEP pide la aprobación); en el wake aprobado sale atada a la aprobación
+/// que esa corrida consumió, al hash aprobado y con vencimiento dentro de `use_by`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn an_r3_credential_reaches_only_the_approved_wake(pool: PgPool) {
+    const SECRET: &str = "hvs.h21-docker-SECRETO-0123456789";
+    // Solo texto; el falso nunca lo ejecuta (`FAKE_TOOL_DRY`, L-078).
+    let input =
+        serde_json::json!({ "command": "aws secretsmanager get-secret-value --secret-id db" });
+    let (s, mut config) = pep_config("dev", "Bash", &input, true);
+    let policies = policies_with_r3_credential_for_dev();
+    config.policies_dir = policies.path().to_path_buf();
+    common::write_role_with_credentials(&s.roles, &["vault-admin"]);
+    config.static_credentials.set("AK_CRED_VAULT_ADMIN", SECRET);
+    common::load_credential_catalog(&pool).await;
+    new_issue(&pool, "PEP credencial R3", None, 3).await;
+    let mut w = worker(&pool, config.clone()).await;
+
+    let first = w.tick().await.unwrap().runs[0].clone();
+    let approval = first.approval_id.expect("pedido de aprobación");
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM credentials_issued").await,
+        0
+    );
+    let (hash, reason): (String, String) =
+        sqlx::query_as("SELECT artifact_hash, risk_reason FROM approvals WHERE id = $1")
+            .bind(approval.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(reason, "secrets");
+    common::decide_as_human(
+        &pool,
+        approval,
+        ak_store::approvals::Decision::Approve,
+        &hash,
+    )
+    .await;
+
+    let second = w.tick().await.unwrap().runs[0].clone();
+    assert!(second.approval_id.is_none(), "{second:?}");
+    let second_run = second.run_id;
+    let run = pep_result(&pool, &s, &config, second).await;
+    assert_eq!(run.ran, "(permitido, sin ejecutar)");
+    type Issued = (uuid::Uuid, Option<uuid::Uuid>, Option<String>, bool, i16);
+    let issued: Vec<Issued> = sqlx::query_as(
+        "SELECT c.run_id, c.approval_id, c.approval_hash, c.expires_at <= a.use_by, c.risk
+             FROM credentials_issued c JOIN approvals a ON a.id = c.approval_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        issued,
+        vec![(
+            second_run.as_uuid(),
+            Some(approval.as_uuid()),
+            Some(hash.clone()),
+            true,
+            3
+        )]
+    );
+    let leaked = Command::new("grep")
+        .args(["-rlF", SECRET])
+        .arg(s.workspaces.path())
+        .arg(&config.traces_dir)
+        .output()
+        .unwrap();
+    assert!(leaked.stdout.is_empty(), "el secreto quedó en el spool");
 }
 
 /// H15: leer el entorno de un proceso por `/proc` (expone `CLAUDE_CODE_OAUTH_TOKEN`) es deny
