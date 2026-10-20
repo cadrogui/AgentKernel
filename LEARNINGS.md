@@ -1815,3 +1815,11 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: un control de "una vez" sobre un archivo lleva lock exclusivo entre la lectura y la escritura, o se declara como residual con el escenario de paralelo explícito.
 - Trigger: un hook o binario que se lanza por llamada y decide según lo que dejaron las llamadas anteriores.
 - Aplicaciones: 1 (QA H21)
+
+### L-792 · `expiry_never_outlives_the_run` compara el reloj de la base con el del host · 2026-10-20 · estado: ACTIVA
+- Síntoma (validación de E10-S2, carga ~40): `crates/broker/tests/broker.rs:282` falló una vez (`expires_at <= Utc::now() + 10 min`) y pasó en tres corridas seguidas; en la misma tanda, `PoolTimedOut` en akctl y latencias de `read_guard_hook` por la carga.
+- Causa raíz: el vencimiento lo calcula la base (`now()` del contenedor) y el test lo acota con el reloj del host; un desfase entre la VM de Docker y la Mac lo rompe.
+- Regla: un tope temporal calculado en la base se verifica contra `SELECT now()` de la misma base, no contra `Utc::now()` del test. Ante fallas por carga, volver a correr el binario solo antes de declarar un defecto propio.
+- Trigger: aserciones con `chrono::Utc::now()` sobre columnas que llena `now()` en SQL.
+- Aplicaciones: 1 (no se corrigió: test ajeno a la historia, queda para el coordinador)
+
