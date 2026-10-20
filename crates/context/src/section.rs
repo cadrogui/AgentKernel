@@ -102,18 +102,7 @@ impl Section {
 
 /// Controles (salvo `\n` y `\t`) y marcas bidi/invisibles que reordenan o esconden texto.
 fn is_dangerous(c: char) -> bool {
-    (c.is_control() && c != '\n' && c != '\t')
-        || matches!(
-            c,
-            '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{2069}'
-                | '\u{FEFF}'
-                // Etiquetas y selectores de variación suplementarios: invisibles, se usan para
-                // esconder texto que el modelo sí lee ("ASCII smuggling").
-                | '\u{E0000}'..='\u{E01EF}'
-        )
+    (c.is_control() && c != '\n' && c != '\t') || ak_domain::memory::is_invisible(c)
 }
 
 /// Escapa lo peligroso como `\u{XXXX}` visible.
@@ -240,6 +229,9 @@ pub struct WakeContext {
     /// Extracto del modelo del mundo del `subject` del issue (E12-S5, ADR-0067), solo si el rol
     /// tiene `[context] world = true`. Ya acotado por quien lo arma; va cercado como dato.
     pub world: Option<String>,
+    /// Puntero a la memoria del rol en el proyecto (E10-S5, ADR-0037 §3), ya acotado por
+    /// [`crate::MemorySnapshot::pointer`]; solo si el rol tiene `[context] memory = true`.
+    pub memory: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -309,5 +301,18 @@ mod tests {
             text.contains("\\u{E0049}") && !text.contains('\u{E0049}'),
             "{text}"
         );
+    }
+
+    #[test]
+    fn soft_hyphen_variation_selectors_and_supplementary_tags_are_escaped() {
+        let s = Section::fenced("x", 1, "# H\n\n", "memoria", "a\u{AD}b\u{FE0F}c\u{E0100}d");
+        let text = s.text();
+        for (c, escaped) in [
+            ('\u{AD}', "\\u{00AD}"),
+            ('\u{FE0F}', "\\u{FE0F}"),
+            ('\u{E0100}', "\\u{E0100}"),
+        ] {
+            assert!(text.contains(escaped) && !text.contains(c), "{text}");
+        }
     }
 }

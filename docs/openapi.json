@@ -1922,6 +1922,204 @@
         ]
       }
     },
+    "/v1/memory": {
+      "get": {
+        "tags": [
+          "memory"
+        ],
+        "operationId": "list_memory",
+        "parameters": [
+          {
+            "name": "role",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/MemoryKind"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Búsqueda de texto completo sobre título y cuerpo (sintaxis web de Postgres).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "include_inactive",
+            "in": "query",
+            "description": "También las purgadas y las vencidas (auditoría). Por defecto, solo lo vigente.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 200,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "read"
+            ]
+          }
+        ]
+      }
+    },
+    "/v1/memory/purge": {
+      "post": {
+        "tags": [
+          "memory"
+        ],
+        "summary": "Purga humana (ADR-0037 §4). Exige `operate`; la base verifica la key y emite\n`memory.purged` con el dueño como `human`. Con `id`, 404 si no hay esa entrada vigente en\n`(role, project)`.",
+        "operationId": "purge_memory",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MemoryPurgeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryPurgeResult"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "operate"
+            ]
+          }
+        ]
+      }
+    },
     "/v1/objectives": {
       "get": {
         "tags": [
@@ -5179,6 +5377,170 @@
           }
         }
       },
+      "MemoryEntry": {
+        "type": "object",
+        "description": "Una entrada de memoria. `title` y `body` son datos (pueden resumir algo de un tercero).",
+        "required": [
+          "id",
+          "role",
+          "project",
+          "kind",
+          "provenance",
+          "title",
+          "body",
+          "source_run_id",
+          "source_issue_id",
+          "created_at",
+          "expires_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "role": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/MemoryKind"
+          },
+          "provenance": {
+            "$ref": "#/components/schemas/MemoryProvenance"
+          },
+          "title": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "source_run_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "source_issue_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "source_event_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "purged_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "purged_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "MemoryKind": {
+        "type": "string",
+        "enum": [
+          "progress",
+          "concern",
+          "blocker",
+          "verdict",
+          "handoff",
+          "qa",
+          "decision",
+          "bugfix",
+          "note"
+        ]
+      },
+      "MemoryPage": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MemoryEntry"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "MemoryProvenance": {
+        "type": "string",
+        "description": "Quién escribió el contenido: `agent` es la menos confiable.",
+        "enum": [
+          "agent",
+          "platform",
+          "agent+human"
+        ]
+      },
+      "MemoryPurgeRequest": {
+        "type": "object",
+        "description": "Purga de memoria: todas las vigentes de `(role, project)` o solo `id`.",
+        "required": [
+          "role",
+          "project"
+        ],
+        "properties": {
+          "role": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          }
+        },
+        "additionalProperties": false
+      },
+      "MemoryPurgeResult": {
+        "type": "object",
+        "required": [
+          "purged",
+          "count"
+        ],
+        "properties": {
+          "purged": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
       "MetricSource": {
         "type": "string",
         "description": "`verifier`: métrica local (`issues_done`, `issues_done_pct`, `verifications_passed_pct`);\n`prometheus`: PromQL;\n`forge`: consulta a la forja (todavía sin conector: el KR queda con `last_error`).",
@@ -6267,6 +6629,10 @@
     {
       "name": "objectives",
       "description": "Objetivos y key results (E8-S3)"
+    },
+    {
+      "name": "memory",
+      "description": "Memoria de los agentes por rol y proyecto (E10-S5)"
     },
     {
       "name": "world",

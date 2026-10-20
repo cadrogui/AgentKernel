@@ -35,6 +35,7 @@ use ak_api::dto::{
     LedgerPage, Run, RunCacheDiagnosis, RunPage, SkillUsageReport, Stats, StatsPeriodDto,
 };
 use ak_api::error::ErrorBody;
+use ak_api::memory::{MemoryKindDto, MemoryPage, MemoryPurgeRequest, MemoryPurgeResult};
 use ak_api::objectives::{
     ComparatorDto, CreateKeyResult, CreateObjective, KeyResult, MetricSourceDto, Objective,
     ObjectivePage, ObjectiveStatusDto,
@@ -309,6 +310,18 @@ pub enum Command {
         actor: String,
     },
     PolicyCheck(PolicyCheck),
+    /// Memoria de los agentes (E10-S5, ADR-0037): lectura por la API.
+    Memory {
+        role: Option<String>,
+        project: Option<String>,
+        kind: Option<MemoryKindDto>,
+        query: Option<String>,
+        /// También purgadas y vencidas.
+        all: bool,
+        limit: u32,
+    },
+    /// Purga humana (`operate`): todas las vigentes de (rol, proyecto) o solo `id`.
+    MemoryPurge(MemoryPurgeRequest),
 }
 
 impl Command {
@@ -346,7 +359,9 @@ impl Command {
             | Self::WorldNode { .. }
             | Self::WorldLastHealthy(_)
             | Self::WorldIncidents { .. }
-            | Self::ManualPause { .. } => Transport::Api,
+            | Self::ManualPause { .. }
+            | Self::Memory { .. }
+            | Self::MemoryPurge(_) => Transport::Api,
         }
     }
 }
@@ -459,6 +474,47 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, CliError> {
             [id] => Command::IssueShow(parse_uuid(id, "id")?),
             _ => return Err(usage("uso: akctl issue show <id>")),
         },
+        (Some("memory"), Some("list")) => {
+            let all = args[2..].iter().any(|a| a == "--all");
+            let rest: Vec<String> = args[2..]
+                .iter()
+                .filter(|a| *a != "--all")
+                .cloned()
+                .collect();
+            let f = flags(&rest, &["--role", "--project", "--kind", "--q", "--limit"])?;
+            Command::Memory {
+                role: one(&f, "--role"),
+                project: one(&f, "--project"),
+                kind: one(&f, "--kind")
+                    .map(|k| {
+                        parse_enum(
+                            &k,
+                            "--kind",
+                            "progress, concern, blocker, verdict, handoff, qa, decision, bugfix \
+                             y note",
+                        )
+                    })
+                    .transpose()?,
+                query: one(&f, "--q"),
+                all,
+                limit: parse_limit(one(&f, "--limit"))?.unwrap_or(DEFAULT_LIST_LIMIT),
+            }
+        }
+        (Some("memory"), Some("purge")) => {
+            let f = flags(&args[2..], &["--role", "--project", "--id"])?;
+            let (Some(role), Some(project)) = (one(&f, "--role"), one(&f, "--project")) else {
+                return Err(usage(
+                    "uso: akctl memory purge --role <rol> --project <proyecto> [--id <id>]",
+                ));
+            };
+            Command::MemoryPurge(MemoryPurgeRequest {
+                role,
+                project,
+                id: one(&f, "--id")
+                    .map(|v| parse_uuid(&v, "--id"))
+                    .transpose()?,
+            })
+        }
         (Some("objectives"), _) => {
             let f = flags(&args[1..], &["--status", "--limit"])?;
             Command::Objectives {
@@ -1607,6 +1663,67 @@ pub async fn run_api(api: &ApiClient, command: &Command, json: bool) -> Result<S
                 out.push_str(&render_approval(a));
             }
             Ok(out)
+        }
+        Command::Memory {
+            role,
+            project,
+            kind,
+            query,
+            all,
+            limit,
+        } => {
+            let mut params = Vec::new();
+            if let Some(role) = role {
+                params.push(("role", role.clone()));
+            }
+            if let Some(project) = project {
+                params.push(("project", project.clone()));
+            }
+            if let Some(kind) = kind {
+                params.push(("kind", label(kind)));
+            }
+            if let Some(q) = query {
+                params.push(("q", q.clone()));
+            }
+            if *all {
+                params.push(("include_inactive", "true".to_owned()));
+            }
+            let items = collect_pages(api, "/v1/memory", params, *limit, |p: MemoryPage| {
+                (p.items, p.next_cursor)
+            })
+            .await?;
+            if json {
+                return to_json(&items);
+            }
+            let mut out = String::new();
+            if items.is_empty() {
+                let _ = writeln!(out, "(sin entradas)");
+            }
+            for e in &items {
+                let _ = writeln!(
+                    out,
+                    "{} · {} · {} · {} · {}/{} · {}{}",
+                    e.id,
+                    label(&e.kind),
+                    e.created_at.format("%Y-%m-%d"),
+                    label(&e.provenance),
+                    e.role,
+                    e.project,
+                    e.title,
+                    match &e.purged_by {
+                        Some(by) => format!(" (purgada por {by})"),
+                        None => String::new(),
+                    }
+                );
+            }
+            Ok(out)
+        }
+        Command::MemoryPurge(request) => {
+            let result: MemoryPurgeResult = api.post("/v1/memory/purge", request).await?;
+            if json {
+                return to_json(&result);
+            }
+            Ok(format!("{} entrada(s) purgada(s)\n", result.count))
         }
         Command::ApprovalShow(id) => {
             let a: Approval = api.get(&format!("/v1/approvals/{id}"), &[]).await?;

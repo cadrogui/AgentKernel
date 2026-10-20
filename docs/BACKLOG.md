@@ -867,7 +867,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 - Fuera de alcance: reparación automática.
 
 ### E10-S5 · Memoria sin LLM, con procedencia y recuperación en tres capas
-- Fase 2 / Sprint 5 · 5 puntos · Depende de: E4-S4, E3-S1, E7-S7 · ADR-0037
+- Fase 2 / Sprint 5 · 5 puntos · Depende de: E4-S4, E3-S1, E7-S7 · ADR-0037, ADR-0068 (implementación, rama `e10s5`)
 - Rust, `crates/context`, `crates/store`, `crates/ak-worker`, `crates/api`, `crates/cli`
 - Patrón: Memento, Just-in-time retrieval
 - Objetivo: que la memoria se lea cuando hace falta, no en cada prefijo, sin gastar tokens en escribirla y sin que un dato de terceros se vuelva una instrucción persistente.

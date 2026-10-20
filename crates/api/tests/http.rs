@@ -270,6 +270,248 @@ async fn leased_with_run(
     (issue, run.id.as_uuid(), stored.id)
 }
 
+/// Entrada de memoria de la corrida, insertada como la app (como el worker, E10-S5).
+async fn memory_entry(api: &Api, run: RunId, project: &str, title: &str, slot: &str) -> Uuid {
+    let draft = ak_domain::memory::MemoryDraft {
+        kind: ak_domain::memory::MemoryKind::Decision,
+        provenance: ak_domain::memory::MemoryProvenance::Agent,
+        title: title.to_owned(),
+        body: format!("cuerpo de {title}"),
+    };
+    let id = Uuid::now_v7();
+    let mut conn = api.app.acquire().await.unwrap();
+    assert!(
+        ak_store::memory::insert(
+            &mut conn,
+            &ak_store::memory::NewEntry {
+                id,
+                run_id: run,
+                project,
+                draft: &draft,
+                source_event_id: None,
+                slot,
+            },
+        )
+        .await
+        .unwrap()
+    );
+    id
+}
+
+/// E10-S5 (ADR-0037 §4): purgar es humano. La base prueba la key, marca `purged_*` sin borrar
+/// la fila y emite `memory.purged` con el dueño; lo purgado deja de listarse salvo en la
+/// auditoría. La app no actualiza ni borra entradas, y lo que inserta lo ata la base a la
+/// corrida (tenant, rol, issue, fechas).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn memory_purge_is_human_audited_and_keeps_the_row(pool: PgPool) {
+    let api = Api::new(&pool).await;
+    let (issue, run_id, _) = leased_with_run(&pool, api.tenant, "memoria").await;
+    let run = RunId::from_uuid(run_id);
+    let a = memory_entry(&api, run, "org/r", "primera", "note:1").await;
+    let b = memory_entry(&api, run, "org/r", "segunda", "note:2").await;
+    let other = memory_entry(&api, run, "org/otro", "otro proyecto", "note:3").await;
+    let row: (Uuid, String, Uuid, i64) = sqlx::query_as(
+        "SELECT tenant_id, role, source_issue_id,
+                extract(day FROM expires_at - created_at)::bigint
+         FROM memory_entries WHERE id = $1",
+    )
+    .bind(a)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        row,
+        (api.tenant.as_uuid(), "dev".into(), issue.id.as_uuid(), 90)
+    );
+
+    let read = api.key(api.tenant, "ana", &[Scope::Read]).await;
+    let operate = api.key(api.tenant, "ana", &[Scope::Operate]).await;
+    let (status, page) = api
+        .call(
+            Method::GET,
+            "/v1/memory?role=dev&project=org/r",
+            Some(&read),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["items"].as_array().unwrap().len(), 2);
+    // Búsqueda de texto completo (`tsvector`) sobre título y cuerpo.
+    let (_, found) = api
+        .call(Method::GET, "/v1/memory?q=segunda", Some(&read), None)
+        .await;
+    let ids: Vec<_> = found["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].clone())
+        .collect();
+    assert_eq!(ids, [json!(b)]);
+
+    let (status, body) = api
+        .call(
+            Method::POST,
+            "/v1/memory/purge",
+            Some(&operate),
+            Some(json!({ "role": "dev", "project": "org/r", "id": a })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["purged"], json!([a]));
+    // Purgar dos veces la misma: ya no está vigente.
+    let (status, _) = api
+        .call(
+            Method::POST,
+            "/v1/memory/purge",
+            Some(&operate),
+            Some(json!({ "role": "dev", "project": "org/r", "id": a })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (_, page) = api
+        .call(
+            Method::GET,
+            "/v1/memory?role=dev&project=org/r",
+            Some(&read),
+            None,
+        )
+        .await;
+    let ids: Vec<_> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].clone())
+        .collect();
+    assert_eq!(ids, [json!(b)]);
+    let (_, audit) = api
+        .call(
+            Method::GET,
+            "/v1/memory?role=dev&project=org/r&include_inactive=true",
+            Some(&read),
+            None,
+        )
+        .await;
+    let purged = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == json!(a))
+        .unwrap();
+    assert_eq!(purged["purged_by"], "ana");
+    assert!(purged["purged_at"].is_string());
+
+    let (human, ids): (String, Value) = sqlx::query_as(
+        "SELECT payload->>'human', payload->'ids' FROM events WHERE kind = 'memory.purged'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(human, "ana");
+    assert_eq!(ids, json!([a]));
+
+    // Sin id: todas las vigentes de (rol, proyecto), nada de otro proyecto.
+    let (_, body) = api
+        .call(
+            Method::POST,
+            "/v1/memory/purge",
+            Some(&operate),
+            Some(json!({ "role": "dev", "project": "org/r" })),
+        )
+        .await;
+    assert_eq!(body["purged"], json!([b]));
+    let (_, page) = api
+        .call(Method::GET, "/v1/memory?role=dev", Some(&read), None)
+        .await;
+    let ids: Vec<_> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].clone())
+        .collect();
+    assert_eq!(ids, [json!(other)]);
+
+    // Otro tenant no ve ni purga.
+    let foreign = api
+        .key(
+            TenantId::from_uuid(Uuid::now_v7()),
+            "eva",
+            &[Scope::Operate],
+        )
+        .await;
+    let (_, body) = api
+        .call(
+            Method::POST,
+            "/v1/memory/purge",
+            Some(&foreign),
+            Some(json!({ "role": "dev", "project": "org/otro" })),
+        )
+        .await;
+    assert_eq!(body["count"], 0);
+
+    // La app no actualiza, no borra ni falsifica la purga ni el evento.
+    let mut conn = api.app.acquire().await.unwrap();
+    for sql in [
+        "UPDATE memory_entries SET purged_at = now(), purged_by = 'x', purged_key_id = id",
+        "UPDATE memory_entries SET body = 'otro'",
+        "DELETE FROM memory_entries",
+    ] {
+        let err = sqlx::query(sql).execute(&mut *conn).await.unwrap_err();
+        assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{sql}");
+    }
+    let err = sqlx::query(
+        "INSERT INTO memory_entries (id, project, kind, provenance, title, body, source_run_id, slot, created_at)
+         VALUES (gen_random_uuid(), 'org/r', 'note', 'agent', 't', 'b', $1, 'note:9', now() - interval '1 year')",
+    )
+    .bind(run_id)
+    .execute(&mut *conn)
+    .await
+    .unwrap_err();
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"));
+    // La procedencia y el slot salen del `kind` (QA E10-S5): texto del agente nunca es `platform`.
+    for (kind, provenance, slot) in [
+        ("note", "platform", "note:8"),
+        ("decision", "agent+human", "note:8"),
+        ("verdict", "agent", "verdict"),
+        ("qa", "agent", "qa"),
+        ("note", "agent", "verdict"),
+        ("progress", "agent", "note:8"),
+        ("concern", "agent", "handoff"),
+    ] {
+        let err = sqlx::query(
+            "INSERT INTO memory_entries (id, project, kind, provenance, title, body, source_run_id, slot)
+             VALUES (gen_random_uuid(), 'org/r', $2::memory_kind, $3::memory_provenance, 't', 'b', $1, $4)",
+        )
+        .bind(run_id)
+        .bind(kind)
+        .bind(provenance)
+        .bind(slot)
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            sqlstate(&err).as_deref(),
+            Some("23514"),
+            "{kind}/{provenance}/{slot}"
+        );
+    }
+    let err = sqlx::query("SELECT purge_memory_with_key('x', 'y', 'dev', 'org/otro', NULL)")
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"));
+    // Una key `read` no purga aunque llame a la función directo.
+    let read_prefix = read.split('_').nth(1).unwrap().to_owned();
+    let read_secret = read.split('_').nth(2).unwrap().to_owned();
+    let err = sqlx::query("SELECT purge_memory_with_key($1, $2, 'dev', 'org/otro', NULL)")
+        .bind(read_prefix)
+        .bind(read_secret)
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"));
+}
+
 /// Hash del artefacto de los pedidos de aprobación de estos tests.
 const APPROVAL_HASH: &str = "5f1c0000000000000000000000000000000000000000000000000000000000aa";
 
@@ -1316,6 +1558,10 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
         .await
         .unwrap();
     }
+    // E10-S5: dos entradas de memoria de la corrida (una se purga por id).
+    let run = RunId::from_uuid(run_id);
+    let memory_keep = memory_entry(&api, run, "org/r", "keep", "note:1").await;
+    let memory_purge = memory_entry(&api, run, "org/r", "purgar", "note:2").await;
     let via = json!({ "via": { "channel": "slack", "team_id": "T1", "user_id": "U1" } });
     let comment = json!({
         "text": "ojo con el timeout",
@@ -2577,6 +2823,70 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Some(json!({ "text": "   " })),
             422,
         ),
+        (
+            Method::GET,
+            "/v1/memory",
+            "/v1/memory?role=dev&project=org/r&q=keep".into(),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/memory",
+            "/v1/memory?kind=otro".into(),
+            Some(&read),
+            None,
+            400,
+        ),
+        (
+            Method::GET,
+            "/v1/memory",
+            "/v1/memory".into(),
+            None,
+            None,
+            401,
+        ),
+        (
+            Method::POST,
+            "/v1/memory/purge",
+            "/v1/memory/purge".into(),
+            Some(&read),
+            Some(json!({ "role": "dev", "project": "org/r", "id": memory_purge })),
+            403,
+        ),
+        (
+            Method::POST,
+            "/v1/memory/purge",
+            "/v1/memory/purge".into(),
+            Some(&operate),
+            Some(json!({ "role": "dev", "project": "org/r", "id": missing })),
+            404,
+        ),
+        (
+            Method::POST,
+            "/v1/memory/purge",
+            "/v1/memory/purge".into(),
+            Some(&operate),
+            Some(json!({ "role": "dev" })),
+            422,
+        ),
+        (
+            Method::POST,
+            "/v1/memory/purge",
+            "/v1/memory/purge".into(),
+            Some(&operate),
+            Some(json!({ "role": "dev", "project": "org/r", "id": memory_purge })),
+            200,
+        ),
+        (
+            Method::POST,
+            "/v1/memory/purge",
+            "/v1/memory/purge".into(),
+            None,
+            Some(json!({ "role": "dev", "project": "org/r" })),
+            401,
+        ),
         // E12-S5: modelo del mundo (solo lectura).
         (
             Method::GET,
@@ -2667,6 +2977,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             401,
         ),
     ];
+    let _ = memory_keep;
 
     let mut exercised = BTreeSet::new();
     for (method, template, uri, key, body, expected) in cases {

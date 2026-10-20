@@ -10,6 +10,7 @@ pub mod activity;
 pub mod budget;
 mod canary;
 pub mod config;
+mod memory;
 mod merge;
 pub mod skills;
 pub mod spool;
@@ -1424,14 +1425,23 @@ impl Worker {
         // Wake tras una herramienta larga (E3-S4): la de la corrida inmediata anterior, solo si
         // este job nació de su cierre (L-370). Su resultado va a L2 y su `rtk recall`, al sandbox.
         let previous_tool = self.previous_tool(&lease).await?;
+        let paths = match session.workspace_run {
+            Some(owner) => RunPaths::resuming(&self.config.workspaces_dir, lease.run_id, owner),
+            None => RunPaths::new(&self.config.workspaces_dir, lease.run_id),
+        };
+        // Memoria del rol en el proyecto (E10-S5): instantánea y puntero, de la misma lectura.
+        let memory_run = self.memory_run(&lease, &issue, &paths).await?;
         let prompt = self
             .compile_context(
                 &lease,
                 &issue,
                 &updates,
                 session.previous_handoff.clone(),
-                previous_tool.as_ref(),
-                &claimed,
+                WakeExtras {
+                    previous_tool: previous_tool.as_ref(),
+                    claimed: &claimed,
+                    memory_run: memory_run.as_ref(),
+                },
             )
             .await?;
         let recall_db = previous_tool
@@ -1494,10 +1504,6 @@ impl Worker {
                 .await?
         };
 
-        let paths = match session.workspace_run {
-            Some(owner) => RunPaths::resuming(&self.config.workspaces_dir, lease.run_id, owner),
-            None => RunPaths::new(&self.config.workspaces_dir, lease.run_id),
-        };
         let resume_session = match &session.plan.decision {
             SessionDecision::Resume { session } => Some(session.clone()),
             SessionDecision::Fresh => None,
@@ -1532,9 +1538,13 @@ impl Worker {
         let credential_failed = credentials.is_err();
         // Redacción de todo texto de la corrida que guarda el worker (invariante 5).
         let mut redactor = self.config.agent_env.clone();
+        // Lo que, si aparece en una entrada de memoria, la rechaza entera (E10-S5).
+        let mut secret_values = self.config.agent_env.clone();
+        secret_values.retain(memory::is_secret_name);
         if let Ok(issued) = &credentials {
             for (name, value) in issued.iter() {
                 redactor.set(name, value);
+                secret_values.set(name, value);
             }
         }
         let prepared = match (prompt, credentials) {
@@ -1552,6 +1562,7 @@ impl Worker {
                         approved: &approved,
                         recall_db,
                         tool_plan: &tool_plan,
+                        memory: memory_run.as_ref(),
                     },
                 )
                 .map(|mut request| {
@@ -1691,6 +1702,7 @@ impl Worker {
         )
         .await;
         let lease_lost = cancel.is_cancelled();
+        let last_checkpoint_text = last_checkpoint.clone();
 
         // Decisiones del PEP (E6-S5) y pedido de aprobación R3 (E6-S3), antes del handoff: un
         // pedido necesita uno escrito (la corrida termina acá y se retoma en frío).
@@ -1796,7 +1808,7 @@ impl Worker {
         {
             handoff.issue_id = Some(lease.issue_id);
             // El rastro de dónde quedó el trabajo (E7-S7): el último checkpoint guardado.
-            handoff.last_checkpoint = last_checkpoint;
+            handoff.last_checkpoint = last_checkpoint.clone();
             if handoff.fit(ak_drivers::HANDOFF_MAX_TOKENS, |text| {
                 HeuristicEstimator.estimate(text)
             }) {
@@ -1900,6 +1912,39 @@ impl Worker {
                 .await
         {
             tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo guardar el estado declarado");
+        }
+        // Memoria (E10-S5, ADR-0037 §1-2): notas del outbox y lo que la corrida dejó estructurado
+        // (checkpoint, estado declarado, handoff), antes de verificar y de cualquier salida. La
+        // instantánea se borra siempre.
+        if let Some(memory_run) = &memory_run {
+            memory::remove_snapshot(&paths.input);
+            if !lease_lost && !context_failed {
+                let screen = memory::Screen {
+                    redactor: &redactor,
+                    secrets: &secret_values,
+                };
+                let notes = memory::take_outbox(&paths.workdir, screen);
+                let mut drafts = Vec::new();
+                if let Some(cp) = last_checkpoint_text.as_deref().and_then(memory::progress) {
+                    drafts.push(("progress".to_owned(), cp));
+                }
+                if let Some(line) = &declared
+                    && let Some(d) = memory::declared(line.status.as_str(), &line.reason)
+                {
+                    drafts.push(("declared".to_owned(), d));
+                }
+                if let Some(h) = result.handoff.as_ref().and_then(memory::handoff) {
+                    drafts.push(("handoff".to_owned(), h));
+                }
+                self.store_memory(
+                    &lease,
+                    issue.correlation_id,
+                    &memory_run.project,
+                    drafts,
+                    Some((&notes, screen)),
+                )
+                .await;
+            }
         }
         let driver_outcome = match (&needs_human, &agent_blocked) {
             (Some(_), _) => ak_scheduler::NEEDS_HUMAN_OUTCOME.to_owned(),
@@ -2246,6 +2291,19 @@ impl Worker {
                     .with_label_values(&[lease.role.as_str()])
                     .inc();
                 tracing::warn!(run_id = %lease.run_id, role = %lease.role, "status_mismatch: AK-STATUS done rechazado por el verificador");
+            }
+            // Veredicto en rojo (E10-S5): checks y motivo, nunca la evidencia.
+            if let Some(memory_run) = &memory_run
+                && let Some(draft) = memory::verdict(&verdict)
+            {
+                self.store_memory(
+                    &lease,
+                    issue.correlation_id,
+                    &memory_run.project,
+                    vec![("verdict".to_owned(), draft)],
+                    None,
+                )
+                .await;
             }
             report.issue_state = Some(state);
             report.verdict = Some(verdict);
@@ -2687,9 +2745,13 @@ impl Worker {
         issue: &issues::IssueRecord,
         updates: &[IssueEventRecord],
         handoff: Option<String>,
-        previous_tool: Option<&tool_jobs::ToolJobRecord>,
-        claimed: &[approvals::ApprovalRecord],
+        extras: WakeExtras<'_>,
     ) -> Result<Result<CompiledPrompt, ContextError>, WorkerError> {
+        let WakeExtras {
+            previous_tool,
+            claimed,
+            memory_run,
+        } = extras;
         let (role, pinned) = self
             .contexts
             .get(&lease.role)
@@ -2805,7 +2867,24 @@ impl Worker {
             })
         };
         let tool_result = previous_tool.map(tool_result_text);
+        // Pregunta y respuesta humana (ADR-0037 §1, `qa`): se recuerdan desde el wake que las lee.
+        if let (Some(memory_run), Some(question), true) = (
+            memory_run,
+            issue.needs_human_question.as_deref(),
+            answers_needs_human,
+        ) && let Some(draft) = memory::qa(question, issue.human_answer.as_deref())
+        {
+            self.store_memory(
+                lease,
+                issue.correlation_id,
+                &memory_run.project,
+                vec![("qa".to_owned(), draft)],
+                None,
+            )
+            .await;
+        }
         let wake = WakeContext {
+            memory: memory_run.map(|m| m.snapshot.pointer()),
             world,
             tool_result,
             last_verdict,
@@ -2852,6 +2931,170 @@ impl Worker {
             }
         }
         Ok(compiled)
+    }
+
+    /// Memoria del rol en el proyecto del issue (E10-S5): solo con `[context] memory = true` y un
+    /// repo que pasa `is_safe_project_field` (la clave nunca es un dato crudo de un tercero).
+    async fn memory_run(
+        &self,
+        lease: &Lease,
+        issue: &issues::IssueRecord,
+        paths: &RunPaths,
+    ) -> Result<Option<memory::MemoryRun>, WorkerError> {
+        let enabled = self
+            .contexts
+            .get(&lease.role)
+            .is_some_and(|(role, _)| role.memory);
+        if !enabled {
+            return Ok(None);
+        }
+        let mut conn = self.pool.acquire().await?;
+        let origin = match issue.created_from_event {
+            Some(id) => events::get(&mut conn, id).await?,
+            None => None,
+        };
+        let Some(project) = origin
+            .and_then(|o| o.event.subject.repo)
+            .filter(|r| ak_context::is_safe_project_field(r))
+        else {
+            return Ok(None);
+        };
+        let now = self.scheduler.current_time().await?;
+        let entries = ak_store::memory::snapshot(
+            &mut conn,
+            lease.tenant_id,
+            &lease.role,
+            &project,
+            now,
+            i64::try_from(ak_domain::memory::SNAPSHOT_MAX_ENTRIES).unwrap_or(200),
+        )
+        .await?;
+        let (dir, outbox) = match &self.config.sandbox {
+            SandboxMode::Host => (
+                memory::snapshot_dir(&paths.input).display().to_string(),
+                memory::outbox_dir(&paths.workdir).display().to_string(),
+            ),
+            SandboxMode::Docker(_) => (
+                format!("{CONTAINER_INPUT}/{}", memory::MEMORY_DIR),
+                format!(
+                    "{CONTAINER_WORKDIR}/{}/{}",
+                    memory::MEMORY_DIR,
+                    memory::OUTBOX_DIR
+                ),
+            ),
+        };
+        Ok(Some(memory::MemoryRun {
+            project,
+            snapshot: ak_context::MemorySnapshot::new(memory::items(&entries), dir, outbox),
+        }))
+    }
+
+    /// Guarda entradas de memoria de la corrida. Lo que dispara el escáner se rechaza entero
+    /// con `memory.rejected` (motivo y regla, nunca el contenido); un error al guardar se
+    /// registra y no cambia la corrida (igual que `AK-WORLD-ASSERT`).
+    async fn store_memory(
+        &self,
+        lease: &Lease,
+        correlation_id: CorrelationId,
+        project: &str,
+        drafts: Vec<(String, ak_domain::memory::MemoryDraft)>,
+        notes: Option<(&[memory::OutboxNote], memory::Screen<'_>)>,
+    ) {
+        use ak_domain::memory::NoteRejection;
+        let metrics = self.scheduler.metrics();
+        let none = SandboxEnv::new();
+        let screen = notes.map(|(_, s)| s).unwrap_or(memory::Screen {
+            redactor: &none,
+            secrets: &none,
+        });
+        // (slot, entrada) a guardar y (slot, origen, motivo, regla) rechazados.
+        let mut accepted = Vec::new();
+        let mut rejected: Vec<(String, &str, &str, Option<&str>)> = Vec::new();
+        for (slot, draft) in drafts {
+            match screen.check(draft) {
+                Ok(draft) => accepted.push((slot, draft)),
+                Err(rule) => rejected.push((slot, "platform", "secret", Some(rule.as_str()))),
+            }
+        }
+        if let Some((notes, _)) = notes {
+            for note in notes {
+                let slot = format!("note:{}", note.position);
+                match &note.result {
+                    Ok(draft) => accepted.push((slot, draft.clone())),
+                    Err(NoteRejection::Secret) => {
+                        rejected.push((slot, "note", NoteRejection::Secret.as_str(), None));
+                    }
+                    Err(reason) => {
+                        metrics
+                            .memory_dropped_total
+                            .with_label_values(&[lease.role.as_str(), reason.as_str()])
+                            .inc();
+                    }
+                }
+            }
+        }
+        let mut conn = match self.pool.acquire().await {
+            Ok(conn) => conn,
+            Err(err) => {
+                tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo guardar la memoria");
+                return;
+            }
+        };
+        for (slot, draft) in &accepted {
+            let entry = ak_store::memory::NewEntry {
+                id: Uuid::now_v7(),
+                run_id: lease.run_id,
+                project,
+                draft,
+                source_event_id: None,
+                slot,
+            };
+            match ak_store::memory::insert(&mut conn, &entry).await {
+                Ok(true) => metrics
+                    .memory_entries_total
+                    .with_label_values(&[lease.role.as_str(), draft.kind.as_str()])
+                    .inc(),
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::error!(run_id = %lease.run_id, slot = %slot, error = %err, "no se pudo guardar una entrada de memoria");
+                }
+            }
+        }
+        for (slot, origin, reason, rule) in rejected {
+            metrics
+                .memory_dropped_total
+                .with_label_values(&[lease.role.as_str(), reason])
+                .inc();
+            let stored = async {
+                let event = internal_event(
+                    &mut conn,
+                    lease.tenant_id,
+                    "memory.rejected",
+                    format!("memory.rejected:{}:{slot}", lease.run_id),
+                    correlation_id,
+                    serde_json::json!({
+                        "run_id": lease.run_id,
+                        "issue_id": lease.issue_id,
+                        "role": lease.role,
+                        "project": project,
+                        "slot": slot,
+                        "origin": origin,
+                        "reason": reason,
+                        "rule": rule,
+                    }),
+                )
+                .await?;
+                events::append(&mut conn, &event).await?;
+                Ok::<_, WorkerError>(())
+            }
+            .await;
+            if let Err(err) = stored {
+                tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo registrar memory.rejected");
+            }
+        }
+        if !accepted.is_empty() || !notes.is_none_or(|(n, _)| n.is_empty()) {
+            tracing::info!(run_id = %lease.run_id, entries = accepted.len(), "memoria del rol actualizada");
+        }
     }
 
     /// Valida las líneas `AK-WORLD-ASSERT` del texto final y las deja en el log (ADR-0067 §3).
@@ -3068,6 +3311,7 @@ impl Worker {
             approved,
             recall_db,
             tool_plan,
+            memory,
         } = grants;
         let io = |path: &Path, e: std::io::Error| WorkerError::Workspace {
             path: path.display().to_string(),
@@ -3075,6 +3319,15 @@ impl Worker {
         };
         // `cwd` nuevo (falla si existe), `.home` y spool 0700 fuera del `cwd`.
         paths.create().map_err(|e| io(&paths.workdir, e))?;
+        // Memoria (E10-S5, ADR-0037 §3): la instantánea va en `input/` (en docker, `/ak`, de solo
+        // lectura) y el outbox en el `cwd`.
+        if let Some(memory) = memory {
+            let shared = matches!(self.config.sandbox, SandboxMode::Docker(_));
+            memory::write_snapshot(&paths.input, &memory.snapshot)
+                .map_err(|e| io(&memory::snapshot_dir(&paths.input), e))?;
+            memory::prepare_outbox(&paths.workdir, shared)
+                .map_err(|e| io(&memory::outbox_dir(&paths.workdir), e))?;
+        }
         // Cuerpos de las skills bajo demanda (E10-S2): en `input/`, nunca en el `cwd`.
         if let Some((context, _)) = self.contexts.get(&lease.role) {
             skills::write_bodies(context, &paths.input)
@@ -4035,6 +4288,16 @@ fn load_prices(path: &Path, version: &str) -> Result<PriceTable, WorkerError> {
 
 /// Lo que la corrida recibe por fuera del prompt: las credenciales del broker (E3-S2) y las
 /// aprobaciones humanas vigentes del issue que el PEP acepta por hash (E6-S3).
+/// Lo que el wake suma a L2 además del issue y su handoff.
+struct WakeExtras<'a> {
+    /// La herramienta larga que despertó este job (E3-S4).
+    previous_tool: Option<&'a tool_jobs::ToolJobRecord>,
+    /// Aprobaciones R3 reclamadas por esta corrida (E6-S3).
+    claimed: &'a [approvals::ApprovalRecord],
+    /// Memoria del rol en el proyecto (E10-S5).
+    memory_run: Option<&'a memory::MemoryRun>,
+}
+
 struct Grants<'a> {
     credentials: SandboxEnv,
     approved: &'a [ak_policy::pep::ApprovedArtifact],
@@ -4044,6 +4307,8 @@ struct Grants<'a> {
     /// Plan de herramientas del perfil de la corrida (E10-S3): `--tools`/`--allowedTools` y
     /// `context.json`.
     tool_plan: &'a ToolPlan,
+    /// Memoria del rol (E10-S5): instantánea de solo lectura y outbox.
+    memory: Option<&'a memory::MemoryRun>,
 }
 
 /// Lo que dejó el PEP de una corrida: decisiones registradas y, si hubo, el pedido de

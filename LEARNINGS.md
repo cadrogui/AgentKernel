@@ -1974,3 +1974,52 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: la condición que una actualización concurrente puede invalidar va como comparación directa sobre la columna de la fila (`last_used_at <= corte`, con el corte calculado antes en su propia sentencia); la subconsulta queda solo para desempates. Test con dos conexiones: una transacción abierta tocando la fila, la otra bloqueada (esperar `wait_event_type = 'Lock'` en `pg_stat_activity`, sin sleeps fijos), commit, y comprobar que la fila sigue; correrlo contra la versión vieja para ver que falla.
 - Trigger: un DELETE o UPDATE de mantenimiento (retención, poda, LRU) cuyo criterio depende de otras filas que la app modifica en paralelo.
 - Aplicaciones: 1 (QA deuda-cache)
+### L-870 · `cp` de un archivo 0444 deja la copia en 0444 y la siguiente corrida no la pisa · 2026-10-20 · estado: ACTIVA
+- Síntoma (E10-S5): el `claude` falso copiaba el índice de memoria de solo lectura a `FAKE_CLAUDE_RECORD` con `cp`; en el segundo wake el `cp` fallaba en silencio (`|| true`) y el test leía el índice viejo de la primera corrida ("sin entradas").
+- Causa raíz: `cp` conserva el modo del origen, y el origen es de solo lectura a propósito. El `|| true` escondió el error.
+- Regla: al copiar a un registro de test algo que puede ser de solo lectura, escribir con `cat origen > tmp && mv -f tmp destino` (o `cp` sin modo); nunca tragarse el error de una copia que el test va a leer.
+- Trigger: un fixture que copia archivos con permisos restringidos a un directorio de registro que se reusa entre corridas.
+- Aplicaciones: 1
+
+### L-871 · Un texto de test igual al valor entero de una variable del agente sale como `***` · 2026-10-20 · estado: ACTIVA
+- Síntoma (E10-S5): la entrada `progress` del único checkpoint quedó `***`: `FAKE_CHECKPOINTS` tenía exactamente ese texto y el redactor del entorno lo tapó antes de guardarlo.
+- Causa raíz: la redacción reemplaza todo valor del entorno de 8+ caracteres (L-181, L-531); un escenario que pasa el texto por una variable lo vuelve "secreto".
+- Regla: cuando el escenario recibe el texto por el entorno, mandar al menos dos partes (`a|b`) y comprobar sobre una que no sea el valor entero; o comparar contra lo redactado a propósito.
+- Trigger: un test del worker que compara texto guardado con algo que viajó en `agent_env`.
+- Aplicaciones: 1
+
+### L-872 · La redacción del entorno no puede ser el criterio de "secreto" en memoria · 2026-10-20 · estado: ACTIVA
+- Síntoma (E10-S5): la primera versión rechazaba una nota si la redacción cambiaba algo; con `PATH` (o el nombre del escenario) en el entorno del agente, cualquier nota que lo nombrara se descartaba entera.
+- Causa raíz: el redactor tapa TODO valor del entorno de 8+ caracteres, secreto o no. Rechazar por eso confunde ruido con credenciales.
+- Regla: separar dos conjuntos: credenciales del broker y variables con nombre de secreto → rechazo entero; el resto del entorno → solo `***`. Después, el escáner de patrones sobre lo redactado.
+- Trigger: decidir "contiene un secreto" a partir de `SandboxEnv::redact`.
+- Aplicaciones: 1
+
+### L-873 · `timeout` no existe en la Mac: un chequeo `timeout 20 gpg ... || echo FAIL` siempre da FAIL · 2026-10-20 · estado: ACTIVA
+- Síntoma (E10-S5): con GPG bloqueado, los reintentos de firma se chequearon con `timeout 20 gpg --clearsign`; el comando no existe en macOS, así que el chequeo informaba "falla" sin probar nada.
+- Causa raíz: se asumió coreutils de GNU en el host.
+- Regla: en la Mac, probar la firma con el propio `git commit` (o `gpg` corrido en background con `run_in_background`), nunca con `timeout`; leer el stderr completo antes de concluir.
+- Trigger: un `timeout`, `gtimeout` o cualquier utilidad GNU en un comando del host.
+- Aplicaciones: 1
+
+
+### L-890 · Unir "los dos lados" de un conflicto deja un atributo compartido en un solo campo · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de E10-S5, merge con E12-S5): las dos ramas agregaron un campo a `ContextTable` debajo de `#[serde(default)]`; el atributo quedó fuera del conflicto (contexto común) y al juntar `world` y `memory` solo el primero lo tuvo. `memory` pasó a ser obligatorio y todo rol sin `memory` dejó de cargar (lo encontró `just context-golden`).
+- Causa raíz: git marca solo las líneas que difieren; lo que precede al conflicto pertenece a un único campo, no a los dos.
+- Regla: al resolver tomando los dos lados, revisar la línea anterior y posterior al conflicto (atributos, comas, cierre de tuplas o llaves) y duplicarla si acompañaba a cada lado; compilar y correr un test que cargue un archivo SIN los campos nuevos antes de commitear.
+- Trigger: conflicto de dos campos o variantes nuevas en un struct con `#[serde(...)]`, o en una lista de tuplas.
+- Aplicaciones: 1 (QA E10-S5)
+
+### L-891 · La procedencia que confía en quien inserta no es procedencia · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de E10-S5): el trigger de `memory_entries` fijaba tenant, rol, issue y fechas desde la corrida, pero `provenance` y `slot` los elegía el worker (GRANT de INSERT sobre esas columnas). Un error del worker podía guardar texto del agente como `platform`, que es justo lo que dice cuánto confiar en una entrada.
+- Causa raíz: se acotó en la base lo que identifica la fila y se dejó en Rust lo que la califica.
+- Regla: si un campo es función de otro (procedencia ← kind, slot ← kind), la base lo verifica en el trigger y rechaza la combinación (23514); un test inserta como la app cada combinación inválida.
+- Trigger: una columna de confianza o de origen (`provenance`, `source`, `origin`, `self_actor`) en el GRANT de INSERT de la app.
+- Aplicaciones: 1 (QA E10-S5)
+
+### L-892 · Tres listas de "invisibles" divergen: una sola función compartida · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de E10-S5): `ak_domain::memory` solo quitaba bidi; la cerca de L2 (`Section::fenced`) escapaba además ancho cero y etiquetas hasta E007F; los títulos del modelo del mundo (L-840) ya rechazaban guion blando, selectores de variación (FE00-FE0F) y etiquetas hasta E0FFF. Un título de memoria con U+00AD, U+FE0F o U+E0100 llegaba intacto al índice, a la API y a L2.
+- Causa raíz: cada historia copió la lista que tenía a mano y la amplió solo en su crate.
+- Regla: las marcas invisibles se deciden con `ak_domain::memory::is_invisible` (la usa la cerca de L2); una lista nueva de caracteres peligrosos la reutiliza o la amplía ahí, con un test por rango.
+- Trigger: un `matches!(c, '\u{200B}'..` o `is_bidi` nuevo fuera de `ak_domain`.
+- Aplicaciones: 1 (QA E10-S5)

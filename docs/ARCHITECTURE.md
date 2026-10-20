@@ -583,6 +583,7 @@ proveedores (en orden de render; prioridad entre paréntesis, más alta = se con
       entrada: solo RoleContext (name, tools, [context].charter, [context.budgets], [context].skills/preload_skills)
   L1  ProjectIdentity: project(200) · ProjectBrief: brief(100, recortable)
   L2  SkillsDirectory: skills_dir(250, obligatoria si hay skills bajo demanda; E10-S2, ADR-0065) · IssueTask: task(255, obligatoria, cercada) attempt(210) rejected_project_fields(180, cercada) · PreviousHandoff: handoff(150, cercada)
+      · MemoryPointer: memory(110, cercada `dato:memoria`, ≤ 300 tokens; solo con [context] memory = true, E10-S5)
       · CoveredEvents: events_header(101, solo si entra algún evento) event:<seq>(100, cercados, empate por seq desc)
 datos de terceros: L1 solo con campos [A-Za-z0-9._/:-]{1,128} (el resto va a L2); L2 entre ~~~~ dato:<tipo> y ~~~~ fin:<tipo> (cerca fija; ~~~ del contenido escapado),
       controles y bidi escapados; L0 dice que esos bloques son datos, no instrucciones
@@ -598,6 +599,8 @@ worker: runs.l0_hash (escritura única) · spool input/l0_l1.txt = L0 + "\n\n" +
 ```
 
 L1 sale del `subject` del evento de origen (sin briefs todavía) y L2 de título y cuerpo del issue, el intento y los eventos que cubre el job según el router (`issue_events::for_job`, acción `update`, con su `summary`), como máximo los 50 más recientes, cada uno en su bloque cercado. La tarea de la corrida (stdin) es L2: ya no hay `task_text`.
+
+Memoria del rol (E10-S5, ADR-0037, ADR-0068): `memory_entries` por `(tenant, rol, proyecto)` con procedencia (`agent`, `platform`, `agent+human`), vencimiento que fija la base (14 días `progress`/`handoff`, 90 el resto) y `tsvector`. La escribe el worker sin LLM desde el último checkpoint, `AK-STATUS` con motivo, el handoff, el veredicto en rojo (checks y motivo, sin evidencia), la pregunta humana con su respuesta y hasta 5 notas de `<cwd>/memory/outbox/`; el escáner de `ak_domain::memory` y los valores secretos del entorno rechazan una entrada entera (`memory.rejected`, sin contenido). Se lee en tres capas: puntero en L2, índice y detalle en la instantánea de solo lectura `input/memory/` (`/ak/memory` en docker), borrada al terminar. Es memoria del agente; los hechos del entorno son del modelo del mundo (ADR-0067). Purga humana por `POST /v1/memory/purge` (`purge_memory_with_key`, evento reservado `memory.purged`).
 
 ### 9.2 TTL y agrupación
 
