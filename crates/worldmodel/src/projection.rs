@@ -239,9 +239,17 @@ fn alert(event: &CanonicalEvent, kind: &str) -> Projection {
     }
 }
 
-fn github_repo(event: &CanonicalEvent) -> Result<&str, &'static str> {
-    if event.source != EventSource::Github {
-        return Err("untrusted_source");
+/// Repo de un evento de una forja con ingress verificado (firma de GitHub, token de GitLab;
+/// ADR-0071: mismo contrato normalizado). Un mismo nombre en las dos forjas es el mismo nodo.
+fn forge_repo(event: &CanonicalEvent) -> Result<&str, &'static str> {
+    match event.source {
+        EventSource::Github | EventSource::Gitlab => {}
+        EventSource::Alertmanager
+        | EventSource::Grafana
+        | EventSource::Hook
+        | EventSource::Slack
+        | EventSource::Teams
+        | EventSource::Internal => return Err("untrusted_source"),
     }
     let repo = event.subject.repo.as_deref().ok_or("missing_fields")?;
     if valid_key(repo) {
@@ -252,7 +260,7 @@ fn github_repo(event: &CanonicalEvent) -> Result<&str, &'static str> {
 }
 
 fn repo_activity(event: &CanonicalEvent, kind: &str) -> Projection {
-    let repo = match github_repo(event) {
+    let repo = match forge_repo(event) {
         Ok(repo) => repo,
         Err(reason) => return Projection::Skip(reason),
     };
@@ -267,7 +275,7 @@ fn repo_activity(event: &CanonicalEvent, kind: &str) -> Projection {
 }
 
 fn deployment_status(event: &CanonicalEvent) -> Projection {
-    let repo = match github_repo(event) {
+    let repo = match forge_repo(event) {
         Ok(repo) => repo,
         Err(reason) => return Projection::Skip(reason),
     };
@@ -358,5 +366,61 @@ fn asserted(event: &CanonicalEvent) -> Projection {
                 }],
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ak_domain::{CorrelationId, DedupeKey, EventId, EventKind, RawRef, Subject, TenantId};
+    use chrono::DateTime;
+    use uuid::Uuid;
+
+    use super::*;
+
+    fn event(source: EventSource, kind: &str, payload: Value) -> CanonicalEvent {
+        CanonicalEvent {
+            id: EventId::from_uuid(Uuid::from_u128(1)),
+            tenant_id: TenantId::INTERNAL,
+            source,
+            kind: EventKind::new(kind),
+            dedupe_key: DedupeKey::new("d"),
+            correlation_id: CorrelationId::from_uuid(Uuid::from_u128(2)),
+            occurred_at: DateTime::from_timestamp(1_791_460_800, 0).unwrap(),
+            subject: Subject {
+                repo: Some("acme/api".into()),
+                env: Some("production".into()),
+                ..Subject::default()
+            },
+            payload,
+            raw_ref: RawRef::new("sha256:0"),
+        }
+    }
+
+    /// E12-S1 (ADR-0071): GitLab entra por el mismo contrato que GitHub y proyecta igual.
+    #[test]
+    fn gitlab_events_project_like_github() {
+        for (kind, payload) in [
+            ("push", json!({"ref": "refs/heads/main"})),
+            ("pr.closed", json!({"merged": true})),
+            ("deployment_status.failure", json!({"state": "failure"})),
+        ] {
+            let gitlab = project(&event(EventSource::Gitlab, kind, payload.clone()));
+            let github = project(&event(EventSource::Github, kind, payload.clone()));
+            assert!(matches!(gitlab, Projection::Write { .. }), "{kind}");
+            assert_eq!(gitlab, github, "{kind}");
+            assert_eq!(
+                project(&event(EventSource::Hook, kind, payload)),
+                Projection::Skip("untrusted_source"),
+                "{kind}"
+            );
+        }
+        assert_eq!(
+            project(&event(
+                EventSource::Gitlab,
+                "pr.closed",
+                json!({"merged": false})
+            )),
+            Projection::Skip("not_merged")
+        );
     }
 }
