@@ -562,7 +562,7 @@ Más restrictivo gana: basta un presupuesto agotado (tenant, objetivo o rol) par
 - Reconstrucción: `ak_worldmodel::rebuild` / `ak-server world-rebuild`; `ak_worldmodel::digest` es igual al de la incremental.
 - `world.assert`: líneas `AK-WORLD-ASSERT: <json>` del texto final, validadas por el worker (≤ 5 por corrida) → `world.asserted` o `world.assert_rejected` (solo motivo). Solo roles con `[context] world = true`.
 - `world.query`: extracto en L2 (`dato:mundo`, ≤ 2400 caracteres, `ev:<id>` por línea) para roles con el flag; API `GET /v1/world/neighborhood`, `/v1/world/services/{name}/last-healthy-deploy`, `/v1/world/services/{name}/incidents`; `akctl world node|last-healthy|incidents`.
-- Topes: 200 deploys y 200 incidentes por servicio, 1000 decisiones y 500 procedimientos por tenant, 2000 nodos de identidad por tipo; retención de 30 días solo como filtro del extracto.
+- Topes: 200 deploys y 200 incidentes por servicio, 1000 decisiones y 500 procedimientos por tenant, 2000 nodos de identidad por tipo (los últimos 500, solo para lo observado: un hecho afirmado no los ocupa); retención de 30 días solo como filtro del extracto.
 
 ## 9. Políticas de tokens
 

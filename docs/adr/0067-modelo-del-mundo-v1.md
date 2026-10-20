@@ -40,7 +40,7 @@ Restricciones: sin LLM (invariante 1); el sandbox no llega a Postgres ni a la AP
 - **Para humanos y canales**, API v1 (scope `read`): `GET /v1/world/neighborhood?kind=&key=&limit=`, `GET /v1/world/services/{name}/last-healthy-deploy` (índice parcial `world_nodes_healthy_deploys`) y `GET /v1/world/services/{name}/incidents?state=`. `akctl world node|last-healthy|incidents`.
 
 ### 5. Topes de tamaño y retención (en código)
-- Por cantidad, aplicados igual en la incremental y en la reconstrucción (deterministas por `seq`): 200 deploys y 200 incidentes por servicio, 1000 decisiones y 500 procedimientos por tenant (se podan los más viejos con sus aristas) y 2000 nodos de identidad (servicio, repo, entorno) por tipo y tenant (un evento que crearía uno más se salta con `identity_cap`).
+- Por cantidad, aplicados igual en la incremental y en la reconstrucción (deterministas por `seq`): 200 deploys y 200 incidentes por servicio, 1000 decisiones y 500 procedimientos por tenant (se podan los más viejos con sus aristas) y 2000 nodos de identidad (servicio, repo, entorno) por tipo y tenant (un evento que crearía uno más se salta con `identity_cap`); un `world.asserted` solo crea identidad mientras haya menos de 1500 (`RESERVED_OBSERVED_IDENTITY` = 500 quedan para lo observado, QA, L-840).
 - La retención por tiempo es un filtro de lectura del extracto de L2 (30 días), no un borrado: un borrado por reloj rompería la igualdad reconstrucción = incremental.
 
 ## Consecuencias

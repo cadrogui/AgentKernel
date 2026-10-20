@@ -1912,3 +1912,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: lo que el arnés impone en el entorno del proceso se escribe en el último paso antes de lanzar, con un test que lo intente pisar desde cada fuente (env del pedido, `AK_AGENT_ENV`, credenciales). Un valor que va como argumento de una opción de la CLI se valida también contra `-` inicial.
 - Trigger: un `env.set` nuevo en un arnés, o un dato del rol que termina en argv.
 - Aplicaciones: 1 (QA E10-S3)
+
+### L-840 · Un tope compartido entre lo observado y lo que afirma un agente es un DoS permanente · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de E12-S5): el tope de 2000 nodos de identidad (servicio, repo, entorno) por tenant lo llenaban por igual los deploys observados y los `world.asserted` de un agente. Unas 200 corridas afirmando `depends_on` con servicios inventados dejaban fuera del grafo, para siempre (los nodos de identidad no se podan y `rebuild` repite el log), a todo servicio real nuevo. Además el título de una decisión aceptaba etiquetas Unicode (U+E0000..E007F, texto invisible) y selectores de variación: `is_control` solo cubre `Cc`.
+- Causa raíz: el tope se pensó como defensa de tamaño, no como recurso que se disputan fuentes de distinta confianza; y la lista de invisibles se copió de la de bidi sin revisar la categoría `Cf` completa.
+- Regla: un tope que comparten datos observados por la plataforma y datos afirmados por agentes reserva una parte que lo afirmado no puede ocupar (`RESERVED_OBSERVED_IDENTITY`), con un test que llena la parte afirmable y comprueba que lo observado entra. Un validador de texto libre que llega a un prompt rechaza también etiquetas Unicode, selectores de variación, guion suave y rellenos, no solo controles y bidi.
+- Trigger: un `MAX_*` que se aplica a filas creadas por más de una fuente, o un `valid_title`/`is_dangerous` nuevo.
+- Aplicaciones: 1 (QA E12-S5)
