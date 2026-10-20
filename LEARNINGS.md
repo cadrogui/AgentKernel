@@ -1898,3 +1898,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: lo que el arnés impone en el entorno del proceso se escribe en el último paso antes de lanzar, con un test que lo intente pisar desde cada fuente (env del pedido, `AK_AGENT_ENV`, credenciales). Un valor que va como argumento de una opción de la CLI se valida también contra `-` inicial.
 - Trigger: un `env.set` nuevo en un arnés, o un dato del rol que termina en argv.
 - Aplicaciones: 1 (QA E10-S3)
+
+### L-860 · Lo que rompe el cache pero no está en el texto guardado no puede entrar en el hash de ese texto · 2026-10-20 · estado: ACTIVA
+- Síntoma (H28): el diagnóstico de cache no veía un cambio de `subset` de `[context.tools]`: L0 nombra solo las `loaded`, así que `prefix_hash` no cambiaba aunque `--tools` sí.
+- Causa raíz: el prefijo cacheado por el modelo es herramientas + system prompt + mensajes, pero `context_prefixes` guarda solo el system prompt y `first_divergence` diffea ese texto; meter la huella de las herramientas en `prefix_hash` habría desacoplado el hash del cuerpo guardado.
+- Regla: cada pieza del prefijo cacheado que no viaja en el texto instantáneo tiene su propia columna de escritura única en `runs` y su propio motivo en `CacheMissReason` (hoy `tools_fingerprint` → `tools_changed`), en el orden del prefijo real (herramientas antes que L0).
+- Trigger: una entrada nueva del prompt fuera de `l0_l1.txt` (flags de la CLI, definiciones, MCP, betas) que el modelo cachea.
+- Aplicaciones: 1 (deuda-cache)
+
+### L-861 · Una tabla deduplicada con `ON CONFLICT DO NOTHING` no sabe qué fila se usó último · 2026-10-20 · estado: ACTIVA
+- Síntoma (H26): para retener `context_prefixes` por antigüedad, `created_at` habría borrado primero el prefijo más reusado (el de un rol estable nace el primer día y nunca se reinserta).
+- Causa raíz: la deduplicación descarta la segunda inserción sin dejar rastro del uso.
+- Regla: retención de una tabla deduplicada = LRU con `last_used_at` tocado por `ON CONFLICT DO UPDATE` (GRANT UPDATE solo de esa columna), tope por clave de negocio en un trigger `AFTER INSERT` SECURITY DEFINER que nunca borra la fila nueva, y lectores que degradan sin la fila (el diagnóstico da el motivo sin diff).
+- Trigger: un `ON CONFLICT DO NOTHING` sobre una tabla que crece y necesita tope.
+- Aplicaciones: 1 (deuda-cache)
