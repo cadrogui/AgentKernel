@@ -595,3 +595,4 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - deuda de cache y prefijo, H26/H28 (L-860+, 2026102019xxxx, 5494);
   - E10-S5 memoria sin LLM (ADR-0068, L-870+, 2026102020xxxx, 5495).
 - **Mergeada E12-S5** (QA ok, 1023 tests, 2 fixes: cupo reservado para lo observado frente a lo afirmado, y caracteres invisibles en títulos y cercas de L2). Pendientes en H29. Uso: semana 17 %, sesión 11 %.
+- **Mergeada E12-S5** (`760bc84`; el merge quedó trabado por GPG hasta que el usuario lo desbloqueó). Pendientes en H29.
