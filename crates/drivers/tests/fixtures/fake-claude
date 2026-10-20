@@ -11,6 +11,7 @@
 #                         usage_limit_no_reset | cred_echo | plan | declared |
 #                         tamper | huge_output | oom | egress | rtk_bash | inject |
 #                         read_guard | pep (estos, solo dentro del sandbox Docker) |
+#                         tool_defs (E10-S3: input = FAKE_BASE_TOKENS + n × FAKE_TOOL_DEF_TOKENS) |
 #                         api_call (E4-S7: clave de la API + servidor falso `FAKE_API_URL`) |
 #                         handoff_attack (QA E4-S4, sesión en $FAKE_CLAUDE_RECORD/qa_session)
 #                         `--resume <id>` (E4-S4): ver "Sesiones" más abajo.
@@ -72,6 +73,7 @@ if [ -n "$record" ]; then
     pwd > "$record/cwd"
     printf '%s\n' "${HOME:-}" > "$record/home"
     id -u > "$record/uid"
+    printf '%s\n' "${ENABLE_TOOL_SEARCH:-}" > "$record/tool_search"
 else
     cat > /dev/null
 fi
@@ -128,6 +130,31 @@ case "$scenario" in
         ;;
     unpriced)
         cat "$here/stream/unpriced.jsonl"
+        exit 0
+        ;;
+    tool_defs)
+        # Tools diferidas (E10-S3): el prompt de cada turno cuesta una base más las definiciones
+        # de lo que llegó por `--tools` (FAKE_TOOL_DEF_TOKENS cada una), como en la API: así se
+        # mide con el falso cuánto ahorra no declarar una herramienta.
+        tools_arg=""
+        prev=""
+        for arg in "$@"; do
+            if [ "$prev" = "--tools" ]; then tools_arg="$arg"; fi
+            prev="$arg"
+        done
+        n=0
+        names=""
+        if [ -n "$tools_arg" ]; then
+            IFS=',' read -r -a list <<< "$tools_arg"
+            for t in "${list[@]}"; do
+                n=$((n + 1))
+                names="$names${names:+,}\"$t\""
+            done
+        fi
+        input=$(( ${FAKE_BASE_TOKENS:-1000} + n * ${FAKE_TOOL_DEF_TOKENS:-600} ))
+        printf '{"type":"system","subtype":"init","session_id":"s-tools","tools":[%s],"mcp_servers":[],"model":"claude-sonnet-5-5","permissionMode":"dontAsk","apiKeySource":"none","claude_code_version":"2.1.285"}\n' "$names"
+        printf '{"type":"assistant","message":{"id":"msg_tools","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"Listo.\\nAK-STATUS: done — sin cambios"}],"usage":{"input_tokens":%d,"output_tokens":10}},"parent_tool_use_id":null,"session_id":"s-tools"}\n' "$input"
+        printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"Listo.\\nAK-STATUS: done — sin cambios","session_id":"s-tools","usage":{"input_tokens":%d,"output_tokens":10},"modelUsage":{"claude-sonnet-5-5":{"inputTokens":%d,"outputTokens":10,"cacheReadInputTokens":0,"cacheCreationInputTokens":0}}}\n' "$input" "$input"
         exit 0
         ;;
     eval_write)

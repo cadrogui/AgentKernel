@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ak_domain::RiskClass;
-use ak_policy::{PolicyEngine, PolicyError, PolicyFiles, PolicyRequest, RiskReason, Verdict};
+use ak_policy::{
+    PolicyEngine, PolicyError, PolicyFiles, PolicyRequest, RiskReason, ToolCaller, Verdict,
+};
 use serde::Deserialize;
 
 fn policies_dir() -> PathBuf {
@@ -328,4 +330,38 @@ fn symlinks_are_classified_by_their_real_path() {
     assert_eq!(class("Write", "dangling"), RiskClass::R2);
     assert_eq!(class("Write", "ok.txt"), RiskClass::R1);
     assert_eq!(class("Write", "nuevo/archivo.txt"), RiskClass::R1);
+}
+
+/// E10-S3 (ADR-0066): diferir una herramienta o traerla de MCP no la saca del PDP. El plan de
+/// herramientas no llega al PEP: toda llamada, cargada de inicio o habilitada por la búsqueda,
+/// se clasifica (lo desconocido es R2 `unknown`) y la decide Cedar igual que cualquier otra.
+#[test]
+fn deferred_and_mcp_tools_still_go_through_the_pdp() {
+    let engine = engine();
+    for env in ["dev", "prod"] {
+        for tool in ["mcp__forge__create_pr", "WebFetch", "ToolSearch"] {
+            let who = ToolCaller {
+                role: "dev",
+                env,
+                tenant: "internal",
+                approval_id: None,
+            };
+            let (class, decision) = engine
+                .evaluate_tool(tool, &serde_json::json!({}), Some("/workspace"), who)
+                .unwrap();
+            assert_eq!(class.class, RiskClass::R2, "{tool}");
+            assert_eq!(class.reason, RiskReason::Unknown, "{tool}");
+            let direct = engine.decide(&PolicyRequest {
+                role: "dev",
+                env,
+                tenant: "internal",
+                tool,
+                risk: class.class,
+                reason: class.reason,
+                approval_id: None,
+            });
+            assert_eq!(decision, direct, "{tool} en {env}");
+            assert!(!decision.policies.is_empty() || decision.reason == "no_permit");
+        }
+    }
 }
