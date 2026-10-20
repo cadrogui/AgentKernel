@@ -23,7 +23,7 @@ mod tokens;
 
 pub use compiler::{
     CompiledLayer, CompiledPrompt, ContextCompiler, ContextCompilerBuilder, L0Hash, PinnedL0,
-    SEPARATOR, SectionReport, SectionStatus, TRUNCATION_MARK,
+    PrefixSnapshot, SEPARATOR, SectionReport, SectionStatus, TRUNCATION_MARK,
 };
 pub use providers::{
     CoveredEvents, IssueTask, L0Provider, L1Provider, L2Provider, PreviousHandoff, ProjectBrief,
@@ -41,11 +41,18 @@ pub use tokens::{HeuristicEstimator, TokenEstimator};
 pub enum ContextError {
     #[error("{origin}: rol inválido para el compilador de contexto: {message}")]
     Role { origin: String, message: String },
-    #[error("L0 del rol {role} cambió: esperado {expected}, compilado {actual} (invariante 4)")]
+    #[error(
+        "L0 del rol {role} cambió: esperado {expected}, compilado {actual}; primer byte distinto en {offset} (sección {}) (invariante 4)",
+        section.as_deref().unwrap_or("desconocida")
+    )]
     L0Drift {
         role: String,
         expected: String,
         actual: String,
+        /// Primer byte distinto entre la L0 fijada y la recompilada (E10-S4).
+        offset: u32,
+        /// Sección de la L0 recompilada que contiene ese byte.
+        section: Option<String>,
     },
     #[error(
         "presupuesto de {layer:?} insuficiente: la sección obligatoria `{section}` necesita {needed} tokens y la capa tiene {budget} (subir [context.budgets])"

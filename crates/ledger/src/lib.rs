@@ -6,6 +6,7 @@
 //! driver o el gateway (invariante 3) y lo convierte en un asiento inmutable.
 
 pub mod budgets;
+pub mod cache;
 pub mod efficiency;
 mod entry;
 mod prices;
