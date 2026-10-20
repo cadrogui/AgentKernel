@@ -1772,3 +1772,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: un hecho que dice "el cache quedó escrito" se prueba con el ledger (asiento con prompt > 0), no con una marca que se pone antes de la llamada al modelo.
 - Trigger: una consulta de "corrida anterior", "rol caliente" o "último uso" sobre `runs` que filtra por `l0_hash`/`prefix_hash` sin mirar `ledger_entries`.
 - Aplicaciones: 1 (QA E10-S4)
+
+### L-800 · Un `grep -oE '.{0,200}X.{0,300}'` sobre el binario de la CLI no termina en 2 minutos · 2026-10-20 · estado: ACTIVA
+- Síntoma (E10-S3): para leer el contexto de `ENABLE_TOOL_SEARCH` en el binario de Claude Code corrí `strings | grep -oE ".{0,200}ENABLE_TOOL_SEARCH.{0,300}"`; venció el timeout de 120 s y quedó en segundo plano.
+- Causa raíz: con rangos `.{0,N}` a los dos lados, el motor de regex prueba cada posición de 55 MB de texto; el `grep` simple de la misma búsqueda tardaba segundos.
+- Regla: para ver contexto en un binario grande, volcar `strings` una vez a un archivo del scratchpad y buscar con `str.find`/`re.finditer` del literal en `python3`, recortando el contexto por índice; nunca rangos `.{0,N}` en `grep -o` sobre el binario.
+- Trigger: verificar flags o comportamiento de la CLI por búsqueda de texto en el binario (bump de versión, L-001).
+- Aplicaciones: 1 (E10-S3)
+
+### L-801 · Una L0 por rol no puede describir lo que depende del perfil · 2026-10-20 · estado: ACTIVA
+- Síntoma (diseño de E10-S3): el primer borrador de la sección `tools` de L0 listaba las cargadas y las diferidas del perfil. Con un `fallback_profile` de otra clase, la misma L0 fijada por rol habría salido distinta y la corrida fallaría por `L0Drift`.
+- Causa raíz: el worker fija L0 por rol al cargar (`pin_l0`), pero los perfiles de un rol pueden tener capacidades distintas; lo que depende de la capacidad no es de L0.
+- Regla: lo que depende del perfil (herramientas visibles, breakpoints) va en el pedido o en el render, nunca en el texto de L0; L0 solo dice lo que vale para todos los perfiles del rol, y un test compila el rol con las dos capacidades y compara el hash de L0.
+- Trigger: un proveedor de L0 nuevo que lea algo parecido a `Capabilities` o a un perfil.
+- Aplicaciones: 1 (E10-S3)
