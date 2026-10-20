@@ -4367,7 +4367,8 @@
           "needs_human",
           "credential_denied",
           "merge_blocked",
-          "tool_limit"
+          "tool_limit",
+          "model_unavailable"
         ]
       },
       "Budget": {

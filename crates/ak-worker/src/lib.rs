@@ -12,6 +12,7 @@ mod canary;
 pub mod config;
 mod memory;
 mod merge;
+pub mod model_router;
 pub mod skills;
 pub mod spool;
 pub mod tools;
@@ -223,6 +224,8 @@ pub enum WorkerError {
     Prices { path: String, message: String },
     #[error("roles en {path}: {message}")]
     Roles { path: String, message: String },
+    #[error("tabla del router de modelos {path}: {message}")]
+    ModelRouting { path: String, message: String },
     #[error(transparent)]
     Verifiers(#[from] ak_verifiers::SpecError),
     #[error("cliente de GitHub de los verificadores: {0}")]
@@ -255,6 +258,8 @@ pub enum WorkerError {
     Traces(#[from] ObjectStoreError),
     #[error("broker de credenciales: {0}")]
     Broker(String),
+    #[error("router de modelos: {0}")]
+    ModelUnavailable(String),
     #[error("paquete de incidente: {0}")]
     Enrich(#[from] ak_enricher::EnrichError),
 }
@@ -338,6 +343,8 @@ pub struct Worker {
     driver: DriverFn,
     /// Router de eventos (E2-S1), si hay `AK_ROUTING_FILE`.
     router: Option<RouterConsumer>,
+    /// Router de modelos (E11-S2, ADR-0072), si hay `AK_MODEL_ROUTING_FILE`.
+    model_router: Option<model_router::ModelRouter>,
     /// Consumidor `planner` (E8-S4), si la planificación está activada (`AK_PLANNING_ROLE`).
     planner: Option<PlannerConsumer>,
     startup_recovery: RecoveryReport,
@@ -524,6 +531,15 @@ impl Worker {
                 message: "no hay ningún rol (*.toml)".to_owned(),
             });
         }
+        // Una tabla del router de modelos inválida impide arrancar (ADR-0072 §3).
+        let model_router = match &config.model_routing_file {
+            Some(path) => {
+                let loaded = model_router::ModelRouter::load(path, &roles, &prices)?;
+                tracing::info!(path = %path.display(), "router de modelos encendido");
+                Some(loaded)
+            }
+            None => None,
+        };
         // Credenciales que pide la plataforma después de la corrida (merge, E8-S5) o para un
         // verificador (canary, E8-S2): el agente nunca las recibe.
         let canary_credentials: Vec<&str> = verifier_specs
@@ -667,6 +683,7 @@ impl Worker {
             cap_logged_since: None,
             driver: run_profile,
             router,
+            model_router,
             planner: config.planning.clone().map(PlannerConsumer::new),
             startup_recovery: RecoveryReport::default(),
             spool_ref,
@@ -1406,11 +1423,13 @@ impl Worker {
         // Perfil: el del failover a la API si el checkout lo asignó (E4-S7, ya marcado en
         // `runs.profile` con el motivo); si no, el que pidió el plan de reintento de la corrida
         // anterior del issue, si el rol lo declara y no es el perfil API (QA E4-S7: la API solo
-        // por failover); si no, el primero (ADR-0030; la fábrica rechaza un primero API).
-        let (profile_name, failover_mismatch) = {
+        // por failover); si no, el que elige el router de modelos si la tabla lista el rol
+        // (E11-S2, ADR-0072); si no, el primero (ADR-0030; la fábrica rechaza un primero API).
+        let now = self.scheduler.current_time().await?;
+        let (profile_name, failover_mismatch, model_unavailable) = {
             let mut conn = self.pool.acquire().await?;
             match ak_store::failover::profile_for_run(&mut conn, lease.run_id).await? {
-                Some(name) if is_api_profile(&role, &name) => (name, None),
+                Some(name) if is_api_profile(&role, &name) => (name, None, None),
                 // La marca del failover no se reescribe (trigger) y la corrida no sale por la
                 // suscripción con el hold `exhausted`: falla cerrada, sin lanzar nada.
                 Some(api) => {
@@ -1420,18 +1439,64 @@ impl Worker {
                         Some(format!(
                             "failover a la API con el perfil {api}, que el rol no declara con provider = \"anthropic_api\""
                         )),
+                        None,
                     )
                 }
                 None => {
-                    let name = runs::retry_profile_for_issue(&mut conn, lease.issue_id)
+                    let retry = runs::retry_profile_for_issue(&mut conn, lease.issue_id)
                         .await?
-                        .filter(|name| role.profile(name).is_some() && !is_api_profile(&role, name))
-                        .unwrap_or_else(|| first_profile(&role).spec().name.clone());
-                    runs::set_profile(&mut conn, lease.run_id, &name).await?;
-                    (name, None)
+                        .filter(|name| {
+                            role.profile(name).is_some() && !is_api_profile(&role, name)
+                        });
+                    match (retry, &self.model_router) {
+                        // El reintento del proveedor manda: el cambio de perfil (y de
+                        // proveedor) tras una falla transitoria es del plan, en este wake nuevo.
+                        (None, Some(router)) if router.routes(&role.name) => {
+                            match router
+                                .route(
+                                    &mut conn,
+                                    &role,
+                                    &issue,
+                                    lease.run_id,
+                                    &self.writer.prices,
+                                    now,
+                                )
+                                .await?
+                            {
+                                model_router::Routed::Chosen(d) => {
+                                    tracing::info!(run_id = %lease.run_id, issue_id = %lease.issue_id, profile = %d.profile, model = %d.model, tier = d.tier.as_str(), reason = d.reason.as_str(), task = d.task.as_str(), failures = d.failures, "router de modelos");
+                                    ak_store::model_routing::set_routed_profile(
+                                        &mut conn,
+                                        lease.run_id,
+                                        &router.record(&d),
+                                    )
+                                    .await?;
+                                    (d.profile, None, None)
+                                }
+                                model_router::Routed::Unavailable(none) => {
+                                    tracing::error!(run_id = %lease.run_id, issue_id = %lease.issue_id, error = %none, "router de modelos: ningún perfil elegible; la corrida no se lanza");
+                                    let first = first_profile(&role).spec().name.clone();
+                                    ak_store::model_routing::set_routed_profile(
+                                        &mut conn,
+                                        lease.run_id,
+                                        &router.record_unavailable(&first, &none),
+                                    )
+                                    .await?;
+                                    (first, None, Some(none.to_string()))
+                                }
+                            }
+                        }
+                        (retry, _) => {
+                            let name =
+                                retry.unwrap_or_else(|| first_profile(&role).spec().name.clone());
+                            runs::set_profile(&mut conn, lease.run_id, &name).await?;
+                            (name, None, None)
+                        }
+                    }
                 }
             }
         };
+        let routing_failed = model_unavailable.is_some();
         // Resume vs handoff (E4-S4, ADR-0051): antes de compilar, porque el handoff entra en L2
         // solo si la sesión es nueva.
         let session = self.plan_session(&lease, &profile_name).await?;
@@ -1515,6 +1580,8 @@ impl Worker {
             Ok(SandboxEnv::new())
         } else if let Some(reason) = failover_mismatch {
             Err(reason)
+        } else if let Some(reason) = model_unavailable {
+            Err(reason)
         } else {
             self.issue_credentials(&role, &profile_name, &lease, claimed.first())
                 .await?
@@ -1565,6 +1632,7 @@ impl Worker {
         }
         let prepared = match (prompt, credentials) {
             (Err(err), _) => Err(WorkerError::from(err)),
+            (Ok(_), Err(reason)) if routing_failed => Err(WorkerError::ModelUnavailable(reason)),
             (Ok(_), Err(reason)) => Err(WorkerError::Broker(reason)),
             (Ok(prompt), Ok(credentials)) => self
                 .prepare_request(
@@ -2030,6 +2098,8 @@ impl Worker {
             JobOutcome::InfraFailure
         } else if context_failed {
             JobOutcome::ContextError
+        } else if routing_failed {
+            JobOutcome::ModelUnavailable
         } else if credential_failed {
             JobOutcome::CredentialDenied
         } else if let Some(plan) = &result.retry {

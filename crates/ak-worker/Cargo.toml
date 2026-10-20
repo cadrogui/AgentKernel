@@ -25,6 +25,8 @@ name = "mutation"
 required-features = ["mutation-testing"]
 
 [dependencies]
+hex = { workspace = true }
+sha2 = { workspace = true }
 ak-broker = { workspace = true }
 ak-context = { workspace = true }
 ak-domain = { workspace = true }

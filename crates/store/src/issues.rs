@@ -34,6 +34,9 @@ pub enum BlockReason {
     /// El issue encadenó demasiadas herramientas largas seguidas (E3-S4, ADR-0057): tope de
     /// profundidad de `request_tool_job`.
     ToolLimit,
+    /// El router de modelos no encontró ningún perfil del rol con un modelo elegible (con precio
+    /// y sin retirar; E11-S2, ADR-0072): es configuración humana, reintentar no lo arregla.
+    ModelUnavailable,
 }
 
 impl BlockReason {
@@ -49,6 +52,7 @@ impl BlockReason {
             Self::CredentialDenied => "credential_denied",
             Self::MergeBlocked => "merge_blocked",
             Self::ToolLimit => "tool_limit",
+            Self::ModelUnavailable => "model_unavailable",
         }
     }
 
@@ -64,6 +68,7 @@ impl BlockReason {
             "credential_denied" => Self::CredentialDenied,
             "merge_blocked" => Self::MergeBlocked,
             "tool_limit" => Self::ToolLimit,
+            "model_unavailable" => Self::ModelUnavailable,
             _ => {
                 return Err(StoreError::Corrupt {
                     column: "block_reason",
