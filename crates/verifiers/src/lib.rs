@@ -4,12 +4,13 @@
 //! Un [`Verifier`] devuelve un [`CheckResult`] (pass/fail, motivo y evidencia recortada en
 //! origen); la [`Suite`] los compone por rol o issue y produce el [`Verdict`]. Los comandos
 //! (tests, lint, diff) corren dentro del mismo sandbox que el agente y con menos privilegios
-//! ([`SandboxExec`]); el estado de CI se consulta a la forja ([`github`]).
+//! ([`SandboxExec`]); el estado de CI se consulta a la forja ([`github`], [`gitlab`]).
 
 pub mod canary;
 mod checks;
 pub mod forge;
 pub mod github;
+pub mod gitlab;
 pub mod merge;
 mod sandbox;
 mod spec;
@@ -30,8 +31,9 @@ pub use canary::{
 };
 pub use checks::{BasePin, BasePins, CommandCheck, DiffCheck};
 pub use github::{
-    CheckApp, CheckRun, ChecksSource, GithubApi, GithubChecks, HeadRef, HeadRefSource,
+    CheckApp, CheckRun, ChecksSource, ForgeChecks, GithubApi, HeadRef, HeadRefSource,
 };
+pub use gitlab::GitlabApi;
 pub use sandbox::{ExecStatus, Execution, SandboxExec};
 pub use spec::{
     CanaryPlatform, MAX_CANARY_SLOS, MAX_VERIFIERS, RequiredCheck, SloSpec, SpecError,
@@ -48,6 +50,39 @@ pub const EVIDENCE_TAIL_BYTES: usize = 1024;
 pub const MAX_VERDICT_BYTES: usize = 48 * 1024;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Forja de un verificador de CI o de un merge (E12-S1, ADR-0071). Cada una es una fuente de
+/// eventos con ingress verificado; el resto del flujo es el mismo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Forge {
+    Github,
+    Gitlab,
+}
+
+impl Forge {
+    pub const fn source(self) -> ak_domain::EventSource {
+        match self {
+            Self::Github => ak_domain::EventSource::Github,
+            Self::Gitlab => ak_domain::EventSource::Gitlab,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Github => "github",
+            Self::Gitlab => "gitlab",
+        }
+    }
+
+    /// `kind` del verificador de CI de la forja (en el veredicto).
+    pub const fn checks_kind(self) -> &'static str {
+        match self {
+            Self::Github => "github_checks",
+            Self::Gitlab => "gitlab_checks",
+        }
+    }
+}
 
 /// Motivo de un `fail`. Es parte del contrato del veredicto (`verifications.verdict`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,6 +303,8 @@ pub struct SuiteDeps {
     /// Tope de un verificador que no declara `timeout_secs` (`AK_VERIFY_TIMEOUT_SECS`).
     pub default_timeout: Duration,
     pub checks: Arc<dyn ChecksSource>,
+    /// Fuente de los `gitlab_checks` (E12-S1): la API de GitLab o un falso en los tests.
+    pub gitlab_checks: Arc<dyn ChecksSource>,
     /// Cada cuánto se vuelve a consultar el CI mientras haya checks sin terminar.
     pub ci_poll_interval: Duration,
     /// SLO del canary (Prometheus, E8-S2). Sin fuente, un canary falla cerrado.
@@ -324,11 +361,32 @@ impl Suite {
                         repo,
                         required_checks,
                         ..
-                    } => Box::new(GithubChecks {
+                    } => Box::new(ForgeChecks {
                         name: name.clone(),
+                        forge: Forge::Github,
                         repo: repo.clone(),
                         required_checks: required_checks.clone(),
                         source: Arc::clone(&deps.checks),
+                        timeout,
+                        poll_interval: deps.ci_poll_interval,
+                    }),
+                    VerifierSpec::GitlabChecks {
+                        name,
+                        repo,
+                        required_jobs,
+                        ..
+                    } => Box::new(ForgeChecks {
+                        name: name.clone(),
+                        forge: Forge::Gitlab,
+                        repo: repo.clone(),
+                        required_checks: required_jobs
+                            .iter()
+                            .map(|job| RequiredCheck {
+                                name: job.clone(),
+                                app_id: None,
+                            })
+                            .collect(),
+                        source: Arc::clone(&deps.gitlab_checks),
                         timeout,
                         poll_interval: deps.ci_poll_interval,
                     }),

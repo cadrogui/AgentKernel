@@ -165,20 +165,28 @@ async fn seed(app: &PgPool, tenant: TenantId) -> EventId {
             "fix: token ghs_filtradoEnElMensaje99 rotado",
         ),
     ] {
-        let payload = json!({
-            "ref": "refs/heads/main", "forced": false, "commit_count": 2,
-            "head_commit": {"id": sha, "message": message, "url": null},
-        });
-        emit(
-            app,
-            tenant,
-            minute,
-            EventSource::Github,
-            "push",
-            repo.clone(),
-            payload,
-        )
-        .await;
+        // E12-S1: el del minuto 50 llega de GitLab, con su formato normalizado (`forced` nulo,
+        // URL de GitLab): entra igual al paquete.
+        let (source, payload) = if minute == 50 {
+            (
+                EventSource::Gitlab,
+                json!({
+                    "ref": "refs/heads/main", "forced": null, "commit_count": 2,
+                    "head_commit": {"id": sha, "message": message,
+                                    "url": "https://gitlab.example.com/acme/api/-/commit/x"},
+                    "project_id": 15, "sender": "mcarozzi",
+                }),
+            )
+        } else {
+            (
+                EventSource::Github,
+                json!({
+                    "ref": "refs/heads/main", "forced": false, "commit_count": 2,
+                    "head_commit": {"id": sha, "message": message, "url": null},
+                }),
+            )
+        };
+        emit(app, tenant, minute, source, "push", repo.clone(), payload).await;
     }
     emit(
         app,

@@ -958,7 +958,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 
 ### E12 · Integraciones de fase 2
 
-### E12-S1 · GitLab
+### E12-S1 · GitLab (hecha 2026-10-20, ADR-0071; merge autónomo en GitLab y proveedor real de tokens pendientes)
 - Fase 2 / Sprint 6 · 5 puntos · Depende de: E1-S2, E6-S4
 - Rust, `crates/ingress`, `crates/broker` (crate gitlab)
 - Patrón: Message Translator, Adapter de forja

@@ -138,7 +138,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         ),
         _ => None,
     };
-    // Configuración inválida (secreto ambiguo, schema roto, GitHub sin identidad propia)
+    // Configuración inválida (secreto ambiguo, schema roto, GitHub o GitLab sin identidad propia)
     // impide arrancar; una fuente sin secreto responde 401.
     let ingress = IngressConfig::from_env()?;
     tracing::info!(config = %ingress.summary(), "ingress configurado");
@@ -549,6 +549,7 @@ mod tests {
     async fn hooks_without_configuration_answer_401_not_404(pool: PgPool) {
         for path in [
             "/hooks/github",
+            "/hooks/gitlab",
             "/hooks/generic/x",
             "/hooks/alertmanager",
             "/hooks/grafana",

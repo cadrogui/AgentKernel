@@ -1,0 +1,117 @@
+{
+  "object_kind": "pipeline",
+  "object_attributes": {
+    "id": 2366,
+    "iid": 31,
+    "name": null,
+    "ref": "fix/payments-timeout",
+    "tag": false,
+    "sha": "9c3f1a7e2b4d5c6e7f8091a2b3c4d5e6f7a8b9c0",
+    "before_sha": "1111111111111111111111111111111111111111",
+    "source": "merge_request_event",
+    "status": "running",
+    "detailed_status": "running",
+    "stages": [
+      "build",
+      "test"
+    ],
+    "created_at": "2026-10-06 13:45:00 UTC",
+    "finished_at": null,
+    "duration": 150,
+    "queued_duration": 3,
+    "variables": [
+      {
+        "key": "DEPLOY_TOKEN",
+        "value": "no-deberia-copiarse"
+      }
+    ],
+    "url": "https://gitlab.example.com/acme/api/-/pipelines/2366"
+  },
+  "user": {
+    "id": 4242,
+    "name": "agentkernel",
+    "username": "project_15_bot_8f3a",
+    "avatar_url": null,
+    "email": "[REDACTED]"
+  },
+  "project": {
+    "id": 15,
+    "name": "api",
+    "description": "API de pagos",
+    "web_url": "https://gitlab.example.com/acme/api",
+    "avatar_url": null,
+    "git_ssh_url": "git@gitlab.example.com:acme/api.git",
+    "git_http_url": "https://gitlab.example.com/acme/api.git",
+    "namespace": "acme",
+    "visibility_level": 0,
+    "path_with_namespace": "acme/api",
+    "default_branch": "main",
+    "ci_config_path": null,
+    "homepage": "https://gitlab.example.com/acme/api",
+    "url": "git@gitlab.example.com:acme/api.git",
+    "ssh_url": "git@gitlab.example.com:acme/api.git",
+    "http_url": "https://gitlab.example.com/acme/api.git"
+  },
+  "commit": {
+    "id": "9c3f1a7e2b4d5c6e7f8091a2b3c4d5e6f7a8b9c0",
+    "message": "test: cubrir reintento agotado",
+    "title": "test: cubrir reintento agotado",
+    "timestamp": "2026-10-06T13:44:00+00:00",
+    "url": "https://gitlab.example.com/acme/api/-/commit/9c3f1a7e2b4d5c6e7f8091a2b3c4d5e6f7a8b9c0",
+    "author": {
+      "name": "agentkernel",
+      "email": "[REDACTED]"
+    }
+  },
+  "source_pipeline": null,
+  "builds": [
+    {
+      "id": 32000000003,
+      "stage": "build",
+      "name": "build",
+      "status": "running",
+      "created_at": "2026-10-06 13:45:00 UTC",
+      "started_at": "2026-10-06 13:45:10 UTC",
+      "finished_at": "2026-10-06 13:47:00 UTC",
+      "duration": 110.0,
+      "queued_duration": 3.0,
+      "failure_reason": null,
+      "when": "on_success",
+      "manual": false,
+      "allow_failure": false,
+      "user": {
+        "id": 4242,
+        "name": "agentkernel",
+        "username": "project_15_bot_8f3a",
+        "avatar_url": null,
+        "email": "[REDACTED]"
+      },
+      "runner": {
+        "id": 380987,
+        "description": "shared-runners",
+        "runner_type": "instance_type",
+        "active": true,
+        "is_shared": true,
+        "tags": []
+      },
+      "artifacts_file": {
+        "filename": null,
+        "size": null
+      },
+      "environment": null
+    }
+  ],
+  "merge_request": {
+    "id": 9900042,
+    "iid": 42,
+    "title": "Corregir timeout de pagos",
+    "source_branch": "fix/payments-timeout",
+    "source_project_id": 15,
+    "target_branch": "main",
+    "target_project_id": 15,
+    "state": "opened",
+    "merge_status": "can_be_merged",
+    "detailed_merge_status": "mergeable",
+    "url": "https://gitlab.example.com/acme/api/-/merge_requests/42"
+  }
+}

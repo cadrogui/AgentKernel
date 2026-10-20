@@ -44,12 +44,17 @@ fn agent_pushes(app: PgPool) -> tokio::task::JoinHandle<()> {
 }
 
 fn agent_pushes_of(app: PgPool, after: String) -> tokio::task::JoinHandle<()> {
+    forge_pushes(app, EventSource::Github, after)
+}
+
+/// Pushes del agente a una forja (E12-S1: GitLab entra por el mismo contrato).
+fn forge_pushes(app: PgPool, source: EventSource, after: String) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             let push = CanonicalEvent {
                 id: EventId::from_uuid(uuid::Uuid::now_v7()),
                 tenant_id: TenantId::INTERNAL,
-                source: EventSource::Github,
+                source,
                 kind: EventKind::new("push"),
                 dedupe_key: DedupeKey::new(uuid::Uuid::now_v7().to_string()),
                 correlation_id: CorrelationId::from_uuid(uuid::Uuid::now_v7()),
@@ -557,4 +562,75 @@ async fn a_pushed_commit_hidden_from_head_fails_the_diff(pool: PgPool) {
     assert_eq!(verdict.checks[1].evidence["head_sha"], base);
     assert_eq!(verdict.checks[1].evidence["pushed"], json!([published]));
     assert_eq!(issue(&pool, id).await.state, IssueState::Queued);
+}
+
+/// GitLab falso: el último pipeline del commit y sus jobs (E12-S1). Cuenta las consultas.
+async fn fake_gitlab(calls: Arc<AtomicUsize>) -> String {
+    async fn pipelines(
+        State(calls): State<Arc<AtomicUsize>>,
+        axum::extract::Path(project): axum::extract::Path<String>,
+    ) -> axum::Json<serde_json::Value> {
+        assert_eq!(project, "acme/api");
+        calls.fetch_add(1, Ordering::SeqCst);
+        axum::Json(json!([{ "id": 2366, "sha": SHA, "status": "success" }]))
+    }
+    async fn jobs(
+        axum::extract::Path((project, pipeline)): axum::extract::Path<(String, u64)>,
+    ) -> axum::Json<serde_json::Value> {
+        assert_eq!((project.as_str(), pipeline), ("acme/api", 2366));
+        axum::Json(json!([{ "name": "test", "status": "success", "allow_failure": false }]))
+    }
+    let app = axum::Router::new()
+        .route("/projects/{id}/pipelines", get(pipelines))
+        .route("/projects/{id}/pipelines/{pid}/jobs", get(jobs))
+        .with_state(calls);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// E12-S1 de punta a punta: `gitlab_checks` verifica el push del agente a GitLab (no el de
+/// GitHub del repo con el mismo nombre) contra el pipeline del GitLab falso y cierra el issue.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn gitlab_checks_verify_the_agent_push_to_gitlab(pool: PgPool) {
+    let s = setup("success", None);
+    write_role(
+        &s.roles,
+        &role(
+            "[[verifiers]]\nname = \"ci\"\nkind = \"gitlab_checks\"\nrepo = \"acme/api\"\n\
+             required_jobs = [\"test\"]\ntimeout_secs = 2\n",
+        ),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut config = s.config.clone();
+    config.gitlab_api_url = fake_gitlab(Arc::clone(&calls)).await;
+
+    // Solo un push a GitHub del mismo nombre: no hay commit que verificar en GitLab.
+    let (first, _) = issue_from_pr(&pool, 1).await;
+    let mut w = worker(&pool, config.clone()).await;
+    let github = agent_pushes(app_pool(&pool).await);
+    let reports = w.run_until_idle().await.unwrap();
+    github.abort();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let verdict = reports[0].verdict.as_ref().unwrap();
+    assert_eq!(
+        verdict.reasons(),
+        vec![FailReason::MissingRef],
+        "{verdict:?}"
+    );
+    assert_eq!(verdict.checks[0].kind, "gitlab_checks");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_ne!(issue(&pool, first).await.state, IssueState::Done);
+
+    let (second, _) = issue_from_pr(&pool, 1).await;
+    let gitlab = forge_pushes(app_pool(&pool).await, EventSource::Gitlab, SHA.to_owned());
+    let reports = w.run_until_idle().await.unwrap();
+    gitlab.abort();
+    let last = reports.last().expect("corrió el segundo issue");
+    let verdict = last.verdict.as_ref().unwrap();
+    assert!(verdict.passed, "{verdict:?}");
+    assert_eq!(verdict.checks[0].evidence["sha"], SHA);
+    assert_eq!(issue(&pool, second).await.state, IssueState::Done);
+    assert!(calls.load(Ordering::SeqCst) >= 1);
 }

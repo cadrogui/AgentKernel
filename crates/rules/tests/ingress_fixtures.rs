@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-//! El router contra lo que produce el ingress real (E1-S2): los snapshots de
-//! `crates/ingress/fixtures/github/snapshots/` y los webhooks crudos de `fixtures/github/`
+//! El router contra lo que produce el ingress real (E1-S2, E12-S1): los snapshots de
+//! `crates/ingress/fixtures/{github,gitlab}/snapshots/` y los webhooks crudos de `fixtures/github/`
 //! normalizados con `ak_ingress::normalize_github`.
 
 mod common;
@@ -21,18 +21,21 @@ fn ingress_fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../ingress/fixtures/github")
 }
 
+/// Snapshots de GitHub y de GitLab (E12-S1): las dos forjas producen el mismo contrato.
 fn snapshots() -> Vec<(String, CanonicalEvent)> {
-    let dir = ingress_fixtures().join("snapshots");
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(&dir).unwrap() {
-        let path = entry.unwrap().path();
-        let value: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        if value.is_null() {
-            continue; // ping: no es un evento del dominio
+    for forge in ["github", "gitlab"] {
+        let dir = ingress_fixtures().join("..").join(forge).join("snapshots");
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let value: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            if value.is_null() {
+                continue; // ping: no es un evento del dominio
+            }
+            let name = format!("{forge}/{}", path.file_name().unwrap().to_string_lossy());
+            out.push((name, serde_json::from_value(value).unwrap()));
         }
-        let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        out.push((name, serde_json::from_value(value).unwrap()));
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
@@ -44,7 +47,7 @@ fn snapshots() -> Vec<(String, CanonicalEvent)> {
 fn every_ingress_snapshot_is_routed() {
     let router = consumer();
     let snaps = snapshots();
-    assert!(snaps.len() >= 10, "faltan snapshots del ingress");
+    assert!(snaps.len() >= 25, "faltan snapshots del ingress");
     for (name, event) in &snaps {
         let decision = router.router().route(event, 1);
         assert_ne!(decision, Decision::Unmatched, "{name}");

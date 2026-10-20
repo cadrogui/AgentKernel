@@ -1,0 +1,27 @@
+{
+  "correlation_id": "01920000-0000-7000-8000-000000000002",
+  "dedupe_key": "gitlab:delivery:tag_push:uuid-tag_push-created",
+  "id": "01920000-0000-7000-8000-000000000001",
+  "kind": "push",
+  "occurred_at": "2026-10-08T12:00:00Z",
+  "payload": {
+    "after": "82b3d5ae55f7080f1e6022629cdb57bfae7cccc7",
+    "before": "0000000000000000000000000000000000000000",
+    "commit_count": 0,
+    "compare": "https://gitlab.example.com/acme/api/-/compare/0000000000000000000000000000000000000000...82b3d5ae55f7080f1e6022629cdb57bfae7cccc7",
+    "created": true,
+    "deleted": false,
+    "forced": null,
+    "head_commit": null,
+    "project_id": 15,
+    "pusher": "mcarozzi",
+    "ref": "refs/tags/v1.0.0",
+    "sender": "mcarozzi"
+  },
+  "raw_ref": "sha256:5f5527e11fbfbe2fe10985022bf42b0d0adaa3f7e327d2bab24b17b2b20f8752",
+  "source": "gitlab",
+  "subject": {
+    "repo": "acme/api"
+  },
+  "tenant_id": "00000000-0000-0000-0000-000000000001"
+}
