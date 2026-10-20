@@ -587,3 +587,4 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 - **Mergeada la deuda chica** (QA ok, 994 tests y 33 de sandbox). QA pasó los scopes de los canales a una lista de permitidos. H20, H21-D6 y H25(4) quedaron hechos.
 - **E10-S2 (skills progresivas):** el coder terminó (rama `e10s2`, unos 995 tests; ahorro estimado del 53 % en 10 turnos con 2 skills leídas). La QA se lanza tras el reinicio de la sesión de las 14:00. Uso: semana 14 %, sesión 81 %.
 - **Mergeada E10-S3** (QA ok y 2 fixes; `just test` sobre el árbol combinado: 1004 pasados, 0 fallidos). Pendientes en H28.
+- **E12-S5 (modelo del mundo v1):** el coder terminó (rama `e12s5`, 1021 tests; ADR-0067). Las QA de E12-S5 y E10-S2 se lanzan tras el reinicio de la sesión de las 14:00. Sin agentes activos.
