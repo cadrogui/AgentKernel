@@ -314,3 +314,105 @@ async fn context_prefixes_keep_the_most_recently_used_per_role(pool: PgPool) {
         .unwrap_err();
     assert_eq!(check_violation(err), "42501");
 }
+
+/// QA de H26 (L-880): una corrida que reusa el prefijo menos reciente mientras otra inserta uno
+/// nuevo del mismo `(tenant, rol)` conserva su instantánea, aunque el DELETE de la retención haya
+/// tomado su foto antes del reuso. Otro tenant no se toca y la app no puede borrar.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn retention_spares_a_prefix_touched_concurrently(pool: PgPool) {
+    let hex = |n: u32| format!("{n:064x}");
+    let other_tenant = Uuid::from_u128(2);
+    for n in 0..64u32 {
+        sqlx::query(
+            "INSERT INTO context_prefixes (tenant_id, hash, role, l0_hash, body, spans,
+                last_used_at)
+             VALUES ($1, $2, 'dev', $3, 'x', '[]', now() - make_interval(mins => $4))",
+        )
+        .bind(Uuid::from_u128(TENANT))
+        .bind(hex(n))
+        .bind("a".repeat(64))
+        .bind(i32::try_from(n).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO context_prefixes (tenant_id, hash, role, l0_hash, body, spans, last_used_at)
+         VALUES ($1, $2, 'dev', $3, 'x', '[]', now() - interval '1 day')",
+    )
+    .bind(other_tenant)
+    .bind(hex(5000))
+    .bind("a".repeat(64))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = app(&pool).await;
+    let insert = "INSERT INTO context_prefixes (tenant_id, hash, role, l0_hash, body, spans)
+                  VALUES ($1, $2, 'dev', $3, 'x', '[]')
+                  ON CONFLICT (tenant_id, hash) DO UPDATE SET last_used_at = now()";
+    let (oldest, fresh) = (hex(63), hex(1000));
+    let mut toucher = app.begin().await.unwrap();
+    sqlx::query(insert)
+        .bind(Uuid::from_u128(TENANT))
+        .bind(&oldest)
+        .bind("a".repeat(64))
+        .execute(&mut *toucher)
+        .await
+        .unwrap();
+    let inserter = {
+        let app = app.clone();
+        let fresh = fresh.clone();
+        tokio::spawn(async move {
+            sqlx::query(insert)
+                .bind(Uuid::from_u128(TENANT))
+                .bind(fresh)
+                .bind("a".repeat(64))
+                .execute(&app)
+                .await
+        })
+    };
+    // El DELETE de la retención queda esperando el lock de la fila tocada.
+    let mut waited = false;
+    for _ in 0..500 {
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                WHERE datname = current_database() AND wait_event_type = 'Lock'
+                  AND usename = 'agentkernel_app')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if blocked {
+            waited = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(waited, "la retención no llegó a esperar el lock");
+    toucher.commit().await.unwrap();
+    inserter.await.unwrap().unwrap();
+
+    let hashes: Vec<String> =
+        sqlx::query_scalar("SELECT hash FROM context_prefixes WHERE tenant_id = $1")
+            .bind(Uuid::from_u128(TENANT))
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert!(hashes.contains(&oldest), "el reusado en carrera sobrevive");
+    assert!(hashes.contains(&fresh), "el nuevo nunca se borra");
+    assert!(hashes.len() <= 65, "tope blando: {}", hashes.len());
+    let other: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM context_prefixes WHERE tenant_id = $1")
+            .bind(other_tenant)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(other, 1, "otro tenant no se toca");
+
+    let err = sqlx::query("DELETE FROM context_prefixes")
+        .execute(&app)
+        .await
+        .unwrap_err();
+    assert_eq!(check_violation(err), "42501");
+}

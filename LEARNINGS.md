@@ -1934,3 +1934,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un `ON CONFLICT DO NOTHING` sobre una tabla que crece y necesita tope.
 - Aplicaciones: 1 (deuda-cache)
 
+
+### L-880 · Un DELETE que decide con una subconsulta no se recomprueba contra la fila que otro acaba de tocar · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de H26): la retención de `context_prefixes` (`DELETE ... WHERE hash NOT IN (top 64)`) borraba el prefijo que otra corrida acababa de reusar con `ON CONFLICT DO UPDATE SET last_used_at = now()`. Reproducido con dos sesiones: `64|f|t` (el reusado murió). La migración lo daba como "carrera aceptada".
+- Causa raíz: en READ COMMITTED, un DELETE que espera el lock de una fila recomprueba el WHERE sobre la versión nueva (EvalPlanQual), pero las subconsultas no correlacionadas conservan el resultado de la foto original. Un criterio que vive solo en la subconsulta nunca ve el cambio.
+- Regla: la condición que una actualización concurrente puede invalidar va como comparación directa sobre la columna de la fila (`last_used_at <= corte`, con el corte calculado antes en su propia sentencia); la subconsulta queda solo para desempates. Test con dos conexiones: una transacción abierta tocando la fila, la otra bloqueada (esperar `wait_event_type = 'Lock'` en `pg_stat_activity`, sin sleeps fijos), commit, y comprobar que la fila sigue; correrlo contra la versión vieja para ver que falla.
+- Trigger: un DELETE o UPDATE de mantenimiento (retención, poda, LRU) cuyo criterio depende de otras filas que la app modifica en paralelo.
+- Aplicaciones: 1 (QA deuda-cache)
