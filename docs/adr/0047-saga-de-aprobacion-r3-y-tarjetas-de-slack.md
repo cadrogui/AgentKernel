@@ -1,6 +1,6 @@
 # ADR-0047 · Saga de aprobación R3 y tarjetas de Slack
 
-Estado: propuesta · Fecha: 2026-10-16 · Historias: E6-S3, E7-S2 · Cierra pendientes de ADR-0027, ADR-0038, ADR-0043 y ADR-0045
+Estado: propuesta · Fecha: 2026-10-16 · Historias: E6-S3, E7-S2 · Cierra pendientes de ADR-0027, ADR-0038, ADR-0043 y ADR-0045 · §5 endurecido por ADR-0062 (H21: un solo uso, credencial atada al hash, `use_by` por llamada)
 
 ## Contexto
 La invariante 6 exige que una acción R3 espere a un humano, atada al hash del artefacto, sin autoaprobación posible y con el timeout como rechazo. Hasta acá el PEP del sandbox (ADR-0045) bloqueaba todo R3 con `approval_required` y dejaba el pedido solo como registro (`status: pending_saga`); el PDP (ADR-0038) aceptaba cualquier `approval_id` y no lo verificaba; `credential_approval_is_valid` (ADR-0043) devolvía siempre `false`; `POST /v1/approvals/{id}/approve|reject` respondía 501 y `akctl approve|reject` salía con 7. ADR-0024 fijó que toda acción humana que la app registre en nombre de una key pruebe el secreto en la base. ADR-0027 dejó la decisión desde Slack sin diseñar: la key del adaptador nunca tiene `approve`, así que el clic tiene que probar la identidad del aprobador de otra forma.
@@ -49,7 +49,7 @@ La invariante 6 exige que una acción R3 espere a un humano, atada al hash del a
 - Se cierran los criterios de E6-S3 y E7-S2 y el criterio 3 de E6-S5. Un proceso con la URL de la app no puede aprobar: ni mover el issue, ni escribir `approvals`, ni decidir sin el secreto de una key `approve`, ni hacer válida una credencial R3.
 - La app sigue pudiendo **pedir** aprobaciones (`request_approval`): un worker comprometido podría mostrar un comando inocente con el hash de otro. Ese worker ya escribe `/ak/pep.json` y está en la base de confianza del PEP; lo que la base garantiza es que nadie sin el secreto de un humano aprueba, y que la credencial R3 solo sale para el issue aprobado. El humano debe leer `input` (la API y `akctl approval show` lo muestran entero; las credenciales y valores del entorno del agente van redactados).
 - La key personal del aprobador vive en el host del adaptador: si ese host cae, cae la capacidad de aprobar de todos los aprobadores delegados (es lo mismo que confiar en el token de la app de Slack, pero con keys revocables una por una). Alternativa futura: OAuth de usuario de Slack o firma por usuario.
-- La credencial R3 queda habilitada en la base, pero el worker de E3-S2 todavía llama a `Broker::issue` con `approval_id: None`: hasta que el wake aprobado pase el id de la aprobación vigente del issue, una credencial R3 sigue sin salir (seguimiento para E3-S2/E6-S3).
+- ~~La credencial R3 queda habilitada en la base, pero el worker de E3-S2 todavía llama a `Broker::issue` con `approval_id: None`~~: resuelto en ADR-0062 (el wake aprobado consume la aprobación y pide la credencial R3 con su id y su hash).
 - `use_by` fijo de 1 hora tras aprobar: si el wake se demora más (cuota, presupuesto), el PEP vuelve a pedir y la aprobación anterior pasa a `superseded`.
 - Un pedido por corrida: si la corrida tropieza con varias acciones R3, solo la primera se pide; las demás se registran como `duplicate`.
 

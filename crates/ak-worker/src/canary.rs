@@ -47,7 +47,7 @@ impl VerifierCredentials for BrokerCredentials {
                             run_id,
                             name,
                             run_max: PIN_RUN_MAX,
-                            approval_id: None,
+                            approval: None,
                         })
                         .await
                 }

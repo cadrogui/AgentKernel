@@ -116,7 +116,7 @@ async fn secrets_never_reach_the_logs(pool: PgPool) {
         run_id,
         name,
         run_max: Duration::from_secs(3600),
-        approval_id: None,
+        approval: None,
     };
 
     let logs = Captured::default();

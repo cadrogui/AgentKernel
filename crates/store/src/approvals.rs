@@ -16,6 +16,7 @@ pub(crate) const fn state_as_db(state: ApprovalState) -> &'static str {
         ApprovalState::Rejected => "rejected",
         ApprovalState::Expired => "expired",
         ApprovalState::Superseded => "superseded",
+        ApprovalState::Consumed => "consumed",
     }
 }
 
@@ -26,6 +27,7 @@ pub fn parse_state(value: &str) -> Result<ApprovalState, StoreError> {
         "rejected" => ApprovalState::Rejected,
         "expired" => ApprovalState::Expired,
         "superseded" => ApprovalState::Superseded,
+        "consumed" => ApprovalState::Consumed,
         _ => {
             return Err(StoreError::Corrupt {
                 column: "approval_state",
@@ -205,11 +207,14 @@ pub struct ApprovalRecord {
     pub comment: Option<String>,
     pub use_by: Option<DateTime<Utc>>,
     pub superseded_by: Option<ApprovalId>,
+    /// Corrida a la que se entregó (un solo uso, ADR-0062).
+    pub consumed_at: Option<DateTime<Utc>>,
+    pub consumed_run_id: Option<RunId>,
 }
 
 const COLUMNS: &str = "id, tenant_id, issue_id, run_id, role, env, tool, input, subject, \
     risk_reason, artifact_hash, confirm_text, summary, state::text AS state, requested_at, \
-    expires_at, decided_at, decided_by, decision, comment, use_by, superseded_by";
+    expires_at, decided_at, decided_by, decision, comment, use_by, superseded_by, consumed_at, consumed_run_id";
 
 fn decode(row: &sqlx::postgres::PgRow) -> Result<ApprovalRecord, StoreError> {
     let state: String = row.try_get("state")?;
@@ -238,6 +243,10 @@ fn decode(row: &sqlx::postgres::PgRow) -> Result<ApprovalRecord, StoreError> {
         superseded_by: row
             .try_get::<Option<Uuid>, _>("superseded_by")?
             .map(ApprovalId::from_uuid),
+        consumed_at: row.try_get("consumed_at")?,
+        consumed_run_id: row
+            .try_get::<Option<Uuid>, _>("consumed_run_id")?
+            .map(RunId::from_uuid),
     })
 }
 
@@ -284,8 +293,9 @@ pub async fn list(
     rows.iter().map(decode).collect()
 }
 
-/// Aprobaciones concedidas y en su ventana de uso para el issue: lo que el PEP del próximo wake
-/// puede aceptar (ADR-0047). La base decide la vigencia con su reloj.
+/// Aprobaciones concedidas, todavía sin entregar y en su ventana de uso para el issue: lo que el
+/// próximo wake reclamará con [`claim_for_run`] (ADR-0047, ADR-0062). La base decide la
+/// vigencia con su reloj.
 pub async fn usable_for_issue(
     conn: &mut PgConnection,
     issue: IssueId,
@@ -296,6 +306,30 @@ pub async fn usable_for_issue(
          ORDER BY decided_at, id"
     ))
     .bind(issue.as_uuid())
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(decode).collect()
+}
+
+/// Entrega a la corrida la aprobación concedida y vigente de su issue (un solo uso, ADR-0062):
+/// pasa a `consumed` atada a esa corrida y ninguna otra la puede usar. El worker la llama al
+/// empezar el wake, antes de escribir `pep.json` y de pedir credenciales. Devuelve lo
+/// reclamado (0 o 1: hay una sola viva por issue).
+pub async fn claim_for_run(
+    conn: &mut PgConnection,
+    run: RunId,
+) -> Result<Vec<ApprovalRecord>, StoreError> {
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT claim_approval_for_run($1)")
+        .bind(run.as_uuid())
+        .fetch_all(&mut *conn)
+        .await?;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM approvals WHERE id = ANY($1) ORDER BY decided_at, id"
+    ))
+    .bind(&ids)
     .fetch_all(conn)
     .await?;
     rows.iter().map(decode).collect()
@@ -324,6 +358,7 @@ mod tests {
             ApprovalState::Rejected,
             ApprovalState::Expired,
             ApprovalState::Superseded,
+            ApprovalState::Consumed,
         ] {
             assert_eq!(parse_state(state_as_db(state)).unwrap(), state);
         }

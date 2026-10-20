@@ -1345,6 +1345,16 @@ impl Worker {
                     id: lease.issue_id.as_uuid(),
                 })?
         };
+        // Aprobación R3 concedida (E6-S3): se entrega a esta corrida y a ninguna otra (un solo
+        // uso, ADR-0062). Antes de compilar (L2 dice qué se aprobó), de pedir credenciales y de
+        // escribir `pep.json`, que salen de esto y no de `approved`.
+        let claimed = {
+            let mut conn = self.pool.acquire().await?;
+            approvals::claim_for_run(&mut conn, lease.run_id).await?
+        };
+        if let Some(a) = claimed.first() {
+            tracing::info!(run_id = %lease.run_id, issue_id = %lease.issue_id, approval_id = %a.id, "aprobación R3 entregada a la corrida");
+        }
         // Eventos que cubre este job (router y coalescing, E2-S1/E2-S2): van a L2.
         let updates = {
             let mut conn = self.pool.acquire().await?;
@@ -1392,6 +1402,7 @@ impl Worker {
                 &updates,
                 session.previous_handoff.clone(),
                 previous_tool.as_ref(),
+                &claimed,
             )
             .await?;
         let recall_db = previous_tool
@@ -1447,7 +1458,8 @@ impl Worker {
         } else if let Some(reason) = failover_mismatch {
             Err(reason)
         } else {
-            self.issue_credentials(&role, &profile_name, &lease).await?
+            self.issue_credentials(&role, &profile_name, &lease, claimed.first())
+                .await?
         };
 
         let paths = match session.workspace_run {
@@ -1473,18 +1485,16 @@ impl Worker {
             activity::Watcher::new(&paths.stream_file()),
             activity::ACTIVITY_INTERVAL,
         ));
-        // Aprobaciones humanas vigentes del issue (E6-S3): el PEP las acepta solo por su hash.
-        let approved = {
-            let mut conn = self.pool.acquire().await?;
-            approvals::usable_for_issue(&mut conn, lease.issue_id)
-                .await?
-                .into_iter()
-                .map(|a| ak_policy::pep::ApprovedArtifact {
-                    approval_id: a.id.to_string(),
-                    artifact_hash: a.artifact_hash,
-                })
-                .collect::<Vec<_>>()
-        };
+        // La aprobación entregada a esta corrida (E6-S3, ADR-0062): el PEP la acepta solo por su
+        // hash, antes de `use_by` y una vez.
+        let approved = claimed
+            .iter()
+            .map(|a| ak_policy::pep::ApprovedArtifact {
+                approval_id: a.id.to_string(),
+                artifact_hash: a.artifact_hash.clone(),
+                use_by_epoch_secs: a.use_by.map_or(0, |t| t.timestamp()),
+            })
+            .collect::<Vec<_>>();
         // Un contexto que no compila no se arregla reintentando (E10-S1, re-QA).
         let context_failed = prompt.is_err();
         let credential_failed = credentials.is_err();
@@ -1653,7 +1663,7 @@ impl Worker {
         // pedido necesita uno escrito (la corrida termina acá y se retoma en frío).
         let pep_outcome = if matches!(self.config.sandbox, SandboxMode::Docker(_)) {
             match self
-                .record_pep_decisions(&lease, issue.correlation_id, &paths, &redactor)
+                .record_pep_decisions(&lease, issue.correlation_id, &paths, &redactor, &approved)
                 .await
             {
                 Ok(outcome) => outcome,
@@ -2584,6 +2594,7 @@ impl Worker {
         updates: &[IssueEventRecord],
         handoff: Option<String>,
         previous_tool: Option<&tool_jobs::ToolJobRecord>,
+        claimed: &[approvals::ApprovalRecord],
     ) -> Result<Result<CompiledPrompt, ContextError>, WorkerError> {
         let (role, pinned) = self
             .contexts
@@ -2667,13 +2678,11 @@ impl Worker {
             .unwrap_or_else(|| issue.body.clone()),
             _ => issue.body.clone(),
         };
-        // Wake tras una aprobación R3 (E6-S3): qué se aprobó, como dato cercado. Solo si este job
-        // nació de esa aprobación y sigue vigente (L-370); el PEP es quien la hace valer.
-        let approved_handoff = if job.requeue_reason == Some(issues::RequeueReason::ApprovalGranted)
-        {
-            let usable = approvals::usable_for_issue(&mut conn, issue.id).await?;
-            (!usable.is_empty()).then(|| {
-                usable
+        // Wake tras una aprobación R3 (E6-S3): qué se aprobó, como dato cercado. Solo la que esta
+        // corrida reclamó (un solo uso, ADR-0062; L-370): el PEP es quien la hace valer.
+        let approved_handoff = {
+            (!claimed.is_empty()).then(|| {
+                claimed
                     .iter()
                     .map(|a| {
                         format!(
@@ -2688,8 +2697,6 @@ impl Worker {
                     .collect::<Vec<_>>()
                     .join("\n\n")
             })
-        } else {
-            None
         };
         let tool_result = previous_tool.map(tool_result_text);
         let wake = WakeContext {
@@ -2771,6 +2778,7 @@ impl Worker {
         role: &Role,
         profile_name: &str,
         lease: &Lease,
+        claimed: Option<&approvals::ApprovalRecord>,
     ) -> Result<Result<SandboxEnv, String>, WorkerError> {
         let mut env = SandboxEnv::new();
         // La clave de la API (E4-S7, ADR-0059) solo en corridas del perfil API.
@@ -2782,13 +2790,40 @@ impl Worker {
             return Ok(Err("sin broker de credenciales".to_owned()));
         };
         let run_max = role.run_timeout.unwrap_or(self.config.default_run_timeout);
+        // Solo con el PEP en el sandbox una credencial R3 queda atada al artefacto aprobado.
+        let pep = matches!(self.config.sandbox, SandboxMode::Docker(_));
         for name in role.credentials.iter().chain(api_key) {
             let is_api_key = api_key == Some(name);
+            // R3 (ADR-0062): solo en el wake que reclamó una aprobación del mismo motivo R3, y
+            // con la aprobación y el hash que van en `pep.json`. Sin eso no se pide (la base la
+            // negaría y la corrida aprobada quedaría `blocked`): la corrida sigue sin ella y, si
+            // el agente intenta la acción, el PEP pide la aprobación.
+            let r3 = match broker.r3_reason(name).await {
+                Ok(r3) => r3,
+                Err(ak_broker::BrokerError::Store(err)) => {
+                    self.revoke_credentials(lease.run_id).await;
+                    return Err(err.into());
+                }
+                Err(err) => return Ok(Err(format!("credencial {name}: {err}"))),
+            };
+            let approval = match (r3, claimed) {
+                (None, _) => None,
+                (Some(reason), Some(a)) if pep && a.risk_reason == reason => {
+                    Some(ak_broker::ApprovalRef {
+                        id: a.id.as_uuid(),
+                        artifact_hash: &a.artifact_hash,
+                    })
+                }
+                (Some(_), _) => {
+                    tracing::info!(run_id = %lease.run_id, credential = %name, pep, "credencial R3 sin aprobación entregada a esta corrida: no se pide");
+                    continue;
+                }
+            };
             let request = ak_broker::IssueRequest {
                 run_id: lease.run_id,
                 name,
                 run_max,
-                approval_id: None,
+                approval,
             };
             match broker.issue(&request).await {
                 Ok(issued) if !ak_drivers::redactable(issued.secret().expose()) => {
@@ -3074,6 +3109,7 @@ impl Worker {
         correlation_id: CorrelationId,
         paths: &RunPaths,
         redactor: &SandboxEnv,
+        approved: &[ak_policy::pep::ApprovedArtifact],
     ) -> Result<PepOutcome, WorkerError> {
         let log = paths.spool.join(pep::LOG_DIR).join(pep::LOG_FILE);
         let records = pep_records(&log);
@@ -3091,10 +3127,26 @@ impl Worker {
         }
         let engine = ak_policy::PolicyEngine::load_dir(&self.config.policies_dir);
         let mut conn = self.pool.acquire().await?;
+        let mut used = std::collections::BTreeSet::new();
         for record in records {
             let Ok(serde_json::Value::Object(mut payload)) = serde_json::to_value(&record) else {
                 continue;
             };
+            // Auditoría del uso único (ADR-0062): el log es del agente, así que esto no
+            // controla nada (lo hizo el PEP); deja a la vista una línea forjada o repetida.
+            if let Some(id) = &record.approval_id {
+                let usage = if !approved.iter().any(|a| &a.approval_id == id) {
+                    "unknown"
+                } else if used.insert(id.clone()) {
+                    "first"
+                } else {
+                    "repeated"
+                };
+                if usage != "first" {
+                    tracing::warn!(run_id = %lease.run_id, approval_id = %id, usage, "uso de aprobación en el log del PEP que no es el primero de esta corrida");
+                }
+                payload.insert("approval_use".into(), usage.into());
+            }
             // La entrada ya no hace falta en el log: queda en `approvals` si se pide.
             payload.remove("tool_input");
             payload.insert("source".into(), "sandbox_pep".into());
@@ -3131,7 +3183,9 @@ impl Worker {
                                 request.confirm_text =
                                     request.confirm_text.map(|c| redactor.redact(&c));
                                 outcome.request = Some(request);
-                                "requested".to_owned()
+                                // La fila aún no existe: la crea el cierre de la corrida si
+                                // termina bien (QA de E6-S3 D5). La verdad es `approval.requested`.
+                                "revalidated".to_owned()
                             }
                             Err(why) => {
                                 tracing::warn!(run_id = %lease.run_id, why, "pedido de aprobación del PEP descartado");

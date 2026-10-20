@@ -70,7 +70,8 @@ impl FinalState {
     /// Del estado y la decisión de la API.
     pub fn of(state: &str, decision: Option<&str>) -> Option<Self> {
         match (state, decision) {
-            ("approved", _) => Some(Self::Approved),
+            // Consumida = aprobada y ya entregada a su corrida (ADR-0062).
+            ("approved" | "consumed", _) => Some(Self::Approved),
             ("rejected", Some("changes_requested")) => Some(Self::ChangesRequested),
             ("rejected", _) => Some(Self::Rejected),
             ("expired", _) => Some(Self::Expired),

@@ -109,12 +109,14 @@ async fn declared_credential_is_injected_redacted_and_revoked(pool: PgPool) {
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn credential_denied_by_policy_blocks_without_launching(pool: PgPool) {
     let s = setup("cred_echo", None);
-    // `vault-admin` es R3 y `credentials.cedar` no se la da a `dev`.
-    write_role_with_credentials(&s.roles, &["github-dev", "vault-admin"]);
+    // `credentials.cedar` no le da `aws-readonly` (R0) a `dev`.
+    write_role_with_credentials(&s.roles, &["github-dev", "aws-readonly"]);
     load_credential_catalog(&pool).await;
     let mut config = s.config.clone();
     config.static_credentials.set("AK_CRED_GITHUB_DEV", SECRET);
-    config.static_credentials.set("AK_CRED_VAULT_ADMIN", SECRET);
+    config
+        .static_credentials
+        .set("AK_CRED_AWS_READONLY", SECRET);
     let id = new_issue(&pool, "Credencial negada", None, 3).await;
     let mut w = worker(&pool, config).await;
 
@@ -131,7 +133,7 @@ async fn credential_denied_by_policy_blocks_without_launching(pool: PgPool) {
         count(
             &pool,
             "SELECT count(*) FROM events WHERE kind = 'broker.denied'
-               AND payload->>'name' = 'vault-admin'"
+               AND payload->>'name' = 'aws-readonly'"
         )
         .await,
         1
@@ -143,6 +145,50 @@ async fn credential_denied_by_policy_blocks_without_launching(pool: PgPool) {
         )
         .await,
         0
+    );
+}
+
+/// H21 (ADR-0062): una credencial R3 (`vault-admin`) en un wake sin aprobación entregada no se
+/// pide: la corrida se lanza sin ella, sin `broker.denied` ni registro. En `host` no hay PEP, así
+/// que nunca se pide.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn an_r3_credential_is_not_requested_without_a_claimed_approval(pool: PgPool) {
+    let s = setup("cred_echo", None);
+    write_role_with_credentials(&s.roles, &["github-dev", "vault-admin"]);
+    load_credential_catalog(&pool).await;
+    let mut config = s.config.clone();
+    config.static_credentials.set("AK_CRED_GITHUB_DEV", SECRET);
+    config.static_credentials.set("AK_CRED_VAULT_ADMIN", SECRET);
+    new_issue(&pool, "Credencial R3 sin aprobación", None, 3).await;
+    let mut w = worker(&pool, config).await;
+
+    let reports = w.run_until_idle().await.unwrap();
+
+    assert_eq!(reports[0].outcome, "completed", "{reports:?}");
+    assert!(s.record.path().join("stdin").exists());
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM events WHERE kind = 'broker.denied'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM credentials_issued WHERE name = 'vault-admin'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM credentials_issued WHERE name = 'github-dev'"
+        )
+        .await,
+        1
     );
 }
 
