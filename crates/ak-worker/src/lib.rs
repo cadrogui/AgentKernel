@@ -2734,6 +2734,7 @@ impl Worker {
         };
         let tool_result = previous_tool.map(tool_result_text);
         let wake = WakeContext {
+            memory: None,
             tool_result,
             last_verdict,
             title: issue.title.clone(),

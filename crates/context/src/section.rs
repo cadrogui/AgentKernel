@@ -231,6 +231,9 @@ pub struct WakeContext {
     /// código de salida y el resumen que dejó RTK en el sandbox (≤ 50 líneas), nunca el log
     /// completo. Es salida de un comando del agente: va cercado como dato.
     pub tool_result: Option<String>,
+    /// Puntero a la memoria del rol en el proyecto (E10-S5, ADR-0037 §3), ya acotado por
+    /// [`crate::MemorySnapshot::pointer`]; solo si el rol tiene `[context] memory = true`.
+    pub memory: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
