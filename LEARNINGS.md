@@ -2023,3 +2023,25 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: las marcas invisibles se deciden con `ak_domain::memory::is_invisible` (la usa la cerca de L2); una lista nueva de caracteres peligrosos la reutiliza o la amplía ahí, con un test por rango.
 - Trigger: un `matches!(c, '\u{200B}'..` o `is_bidi` nuevo fuera de `ak_domain`.
 - Aplicaciones: 1 (QA E10-S5)
+
+### L-900 · Un arnés nuevo que relaja la regla del arnés viejo deja otra lista de credenciales sin la clave · 2026-10-20 · estado: ACTIVA
+- Síntoma (E11-S1): el e2e del loop propio terminó `credential_denied` sin ningún evento ni log visible: el worker no había armado el broker porque solo juntaba la `api_key_credential` de `Role::api_profile()`, y al acotar ese perfil a la CLI (ADR-0059 → `is_failover_api`) la clave del perfil `own_loop` quedó fuera de la lista.
+- Causa raíz: la misma pregunta ("qué credenciales puede pedir este rol") se respondía en dos lugares con criterios distintos (`api_key_credential()` por proveedor y `build_broker` por perfil de failover).
+- Regla: al acotar una función que identifica un perfil (`api_profile`), buscar todos sus usos y separar los que preguntan "el perfil de failover" de los que preguntan "cualquier perfil con clave"; el broker conoce la clave de todo perfil que la declare.
+- Trigger: cambiar el predicado de `api_profile`, `is_api_profile` o cualquier helper que filtre perfiles por proveedor.
+- Aplicaciones: 1
+
+### L-901 · El servidor de herramientas en su propio grupo deja huérfanos que matar el grupo del arnés no alcanza · 2026-10-20 · estado: ACTIVA
+- Síntoma (E11-S1): para poder cortar una herramienta por su tope sin matar al servidor, cada comando corre en su propio grupo (`setpgid`); en modo host, matar el grupo del servidor al final de la corrida dejaba vivos un `sleep` en segundo plano o la herramienta colgada.
+- Causa raíz: `HostLauncher::kill` mata un grupo; los grupos de las herramientas son otros.
+- Regla: un proceso del sandbox que crea grupos propios avisa cada `pgid` al arnés por su canal y el arnés los mata junto con el suyo (solo en modo host; en Docker basta el contenedor). Test: un proceso en segundo plano no sobrevive a la corrida (`kill -0` falla).
+- Trigger: un `setpgid`/`setsid` nuevo dentro de algo que lanza el `Launcher`.
+- Aplicaciones: 1
+
+### L-902 · El JSON que llega a perl como bytes se decodifica dos veces si el decodificador no es `utf8` · 2026-10-20 · estado: ACTIVA
+- Síntoma (E11-S1): `Write` con "ñ" escribió 4 bytes (`Ã±`) en lugar de 2.
+- Causa raíz: `JSON::PP->new->ascii` trata cada byte de la línea de stdin como un carácter; después `utf8::encode` codificó de nuevo.
+- Regla: en perl, lo que llega por un pipe se decodifica con `JSON::PP->new->utf8` y lo que sale se codifica con `->ascii` (escapa todo lo no ASCII); probar el servidor con un carácter no ASCII ida y vuelta.
+- Trigger: un script perl nuevo que lee o escribe JSON por stdin/stdout.
+- Aplicaciones: 1
+

@@ -897,7 +897,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 
 ### E11 · Driver B y router
 
-### E11-S1 · Arnés de loop propio
+### E11-S1 · Arnés de loop propio (hecha 2026-10-20, ADR-0069; solo `anthropic_api`)
 - Fase 2 / Sprint 5 · 13 puntos · Depende de: E4-S1, E4-S3, E3-S1
 - Rust, `crates/drivers` (reqwest, aws-sdk-bedrockruntime)
 - Patrón: Bridge (implementación), Template Method, Adapter por proveedor
@@ -908,6 +908,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado cada proveedor, cuando termina una corrida, entonces el `Usage` canónico está completo (campos de cache en 0 si el proveedor no los reporta) y `price_version` registrado.
   - Dado un proveedor con breakpoints, cuando corre el segundo turno, entonces `cache_read > 0`.
 - Fuera de alcance: Agent SDK.
+- Implementación (ADR-0069): arnés `own_loop` con la Messages API de Anthropic (streaming, `cache_control` en system y en el último mensaje, `defer_loading` + búsqueda), apagado salvo `[own_loop] enabled` en `policies/own_loop.toml` (protegido) y con el perfil en un rol (D6). Herramientas `Bash`/`Read`/`Write`/`Edit` en un servidor por corrida dentro del sandbox (bajo el relay en Docker, `Bash` por el hook de RTK), PEP en el host con el mismo `decide_hook` y el mismo log que la CLI, traza sintética con la forma de stream-json (mismo parser, recuperación y handoff). Criterios 2 y 3 cubiertos con una API falsa local; el 1 (Bedrock, OpenAI-compatible) queda para otra historia: `own_loop` con esos proveedores es `NotImplemented`.
 
 ### E11-S2 · Router de modelos
 - Fase 2 / Sprint 6 · 5 puntos · Depende de: E11-S1, E4-S3
