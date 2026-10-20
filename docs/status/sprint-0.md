@@ -568,3 +568,12 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   QA también probó el camino en Docker. Los hallazgos de diseño quedan en H24. **Uso semanal: 71 %** (sesión 26 %); solo falta cerrar E3-S4 y su QA, y no se lanza nada más.
 - **Mergeada E3-S4** (QA ok, 938 tests, 30 de sandbox): QA corrigió la redacción, que ahora se hace antes de recortar el resumen y el log. Decisiones y hallazgos en H25.
 - **Fase 1 terminada salvo E9-S3**, que depende del usuario (baseline E0-S5, primera corrida real H3, rol real D6, `approvers.toml` D10). **Uso semanal: 73 %**, sesión 38 %; se reinicia el martes a las 7:00. Sin agentes activos. Hay que reconstruir `ak-sandbox:dev` (`just sandbox-build`).
+
+## Semana del 2026-10-20 (tope asignado por el usuario: 40 % semanal)
+
+### 2026-10-20 (uso semanal 0 %, sesión 2 %)
+- **Tanda 9 (4 agentes):**
+  - deuda chica de QA: tests de tiempo, H21-D6, H20, fatiga de E7-S7, `AK_WORKER_ID` y estados en BACKLOG (L-720+, 5480);
+  - endurecimiento de aprobaciones R3, H21 D1–D3 (ADR-0062, L-730+, 5481);
+  - E13-S1 harness de evals (ADR-0063, L-740+, 5482);
+  - E10-S4 diagnóstico de cache (ADR-0064, L-750+, 5483).
