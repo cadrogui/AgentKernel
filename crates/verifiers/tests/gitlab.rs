@@ -47,6 +47,10 @@ async fn pipelines(
     assert_eq!(query.get("order_by").map(String::as_str), Some("id"));
     axum::Json(match project.as_str() {
         "acme/nada" => json!([]),
+        "acme/verde" => json!([{ "id": 2366, "sha": SHA, "status": "success" }]),
+        "acme/corriendo" => json!([{ "id": 2366, "sha": SHA, "status": "running" }]),
+        // QA E12-S1: el pipeline hijo (bridge, que `/jobs` no lista) falló.
+        "acme/hijo-rojo" => json!([{ "id": 2366, "sha": SHA, "status": "failed" }]),
         _ => json!([{ "id": 2366, "sha": SHA, "status": "failed" }]),
     })
 }
@@ -70,6 +74,10 @@ async fn jobs(
         ]),
         "acme/corriendo" => json!([
             { "name": "test", "status": "running", "allow_failure": false },
+        ]),
+        "acme/hijo-rojo" => json!([
+            { "name": "test", "status": "success", "allow_failure": false },
+            { "name": "lint", "status": "success", "allow_failure": false },
         ]),
         "acme/caido" => {
             return (axum::http::StatusCode::BAD_GATEWAY, axum::Json(json!({})));
@@ -172,7 +180,10 @@ async fn gitlab_pipeline_jobs_decide_like_check_runs() {
     let red = run(spec("acme/payments/api", &[], 5)).await;
     assert_eq!(red.reasons(), vec![FailReason::CiFailed], "{red:?}");
     assert_eq!(red.checks[0].kind, "gitlab_checks");
-    assert_eq!(red.checks[0].evidence["failed"], json!(["test (failure)"]));
+    assert_eq!(
+        red.checks[0].evidence["failed"],
+        json!(["test (failure)", "(pipeline) (failure)"])
+    );
     assert_eq!(red.checks[0].evidence["sha"], SHA);
 
     // `allow_failure` y un job manual sin correr no bloquean; el requerido es por nombre.
@@ -186,7 +197,21 @@ async fn gitlab_pipeline_jobs_decide_like_check_runs() {
 
     let running = run(spec("acme/corriendo", &[], 1)).await;
     assert_eq!(running.reasons(), vec![FailReason::Timeout]);
-    assert_eq!(running.checks[0].evidence["pending"], json!(["test"]));
+    assert_eq!(
+        running.checks[0].evidence["pending"],
+        json!(["test", "(pipeline)"])
+    );
+
+    // QA E12-S1: todos los jobs verdes pero el pipeline rojo (un hijo falló): rojo, con o sin
+    // requeridos.
+    for required in [&[][..], &["test", "lint"][..]] {
+        let child = run(spec("acme/hijo-rojo", required, 5)).await;
+        assert_eq!(child.reasons(), vec![FailReason::CiFailed], "{child:?}");
+        assert_eq!(
+            child.checks[0].evidence["failed"],
+            json!(["(pipeline) (failure)"])
+        );
+    }
 
     // Sin pipeline todavía: pendiente hasta el tope.
     let none = run(spec("acme/nada", &[], 1)).await;

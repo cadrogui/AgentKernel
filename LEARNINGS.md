@@ -2122,3 +2122,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: toda consulta a una fuente externa cuyo texto no escribió la plataforma (PromQL, LogQL, SQL) manda también el plazo del lado del servidor (`timeout` en Prometheus y Loki) igual al del cliente, y el test del falso lo afirma.
 - Trigger: un `query`/`query_range` nuevo con un parámetro que sale de un evento de ingress.
 - Aplicaciones: 1 (QA E12-S2)
+
+### L-950 · Leer solo los jobs de un pipeline de GitLab no ve a los pipelines hijos · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA E12-S1): `gitlab_checks` armaba el veredicto con `/pipelines/:id/jobs`; con un trigger a un pipeline hijo que falló y todos los jobs propios verdes, un issue R0/R1 (sin `required_jobs`) daba verde sobre un pipeline `failed`.
+- Causa raíz: los trigger jobs (bridges) viven en `/pipelines/:id/bridges`, no en `/jobs`; el mapeo jobs → check runs copió el modelo de GitHub, donde cada check es independiente y no hay un estado agregado que mirar.
+- Regla: un verificador que agrega piezas de una forja también lee el estado agregado que la forja ya calcula (pipeline, check suite) y lo suma como un check más; un test con piezas verdes y agregado rojo tiene que dar rojo.
+- Trigger: un `ChecksSource` nuevo o una lista de "checks" armada desde un endpoint que no es el resumen de la forja.
+- Aplicaciones: 1 (QA E12-S1)
+
+### L-951 · Un merge commiteado con marcadores de conflicto se propaga al siguiente merge · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA E12-S1): el merge de main 453aa1e dejó `<<<<<<<`/`>>>>>>>` en `LEARNINGS.md` y `README.md`; el merge siguiente de main produjo conflictos anidados (marcadores dentro de marcadores).
+- Causa raíz: no se corrió `git grep -l -E '^(<<<<<<<|>>>>>>>) '` antes de commitear el merge (L-401 ya lo pedía) y ningún lint mira los `.md`.
+- Regla: resolver un conflicto anidado con `git merge-file` de tres versiones limpias (el último commit propio antes del merge roto, la base y main), no a mano sobre el archivo con marcadores; y el chequeo de marcadores corre antes de todo commit de merge.
+- Trigger: un `git merge` con conflictos en documentación, o un `<<<<<<<` que aparece en `git show HEAD:<archivo>`.
+- Aplicaciones: 1 (QA E12-S1)

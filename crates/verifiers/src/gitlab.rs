@@ -116,7 +116,12 @@ impl GitlabApi {
 #[derive(Deserialize)]
 struct Pipeline {
     id: u64,
+    /// Obligatorio: sin el estado del pipeline no se sabe si un trigger falló (falla cerrado).
+    status: String,
 }
+
+/// Nombre del check sintético con el estado del pipeline entero.
+const PIPELINE_CHECK: &str = "(pipeline)";
 
 #[derive(Deserialize)]
 struct Job {
@@ -184,7 +189,16 @@ impl ChecksSource for GitlabApi {
                     jobs.len()
                 ));
             }
-            Ok(jobs.into_iter().map(check_run).collect())
+            // Los trigger jobs (bridges a pipelines hijos o de otro proyecto) no salen en
+            // `/jobs`: un hijo rojo solo se ve en el estado del pipeline padre, que entra como
+            // un check más (rojo, pendiente o verde como cualquier job no requerido).
+            let mut runs: Vec<CheckRun> = jobs.into_iter().map(check_run).collect();
+            runs.push(check_run(Job {
+                name: PIPELINE_CHECK.to_owned(),
+                status: pipeline.status,
+                allow_failure: false,
+            }));
+            Ok(runs)
         })
     }
 }
