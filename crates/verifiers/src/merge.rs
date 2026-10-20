@@ -86,7 +86,10 @@ pub fn parse_role_merge(
         .iter()
         .filter_map(|v| match v {
             VerifierSpec::GithubChecks { name, repo, .. } => Some((name.as_str(), repo.as_str())),
-            VerifierSpec::Command { .. }
+            // E12-S1 (ADR-0071): el merge autónomo en GitLab todavía no existe; un rol que
+            // mergea sigue necesitando el CI de GitHub.
+            VerifierSpec::GitlabChecks { .. }
+            | VerifierSpec::Command { .. }
             | VerifierSpec::Diff { .. }
             | VerifierSpec::Canary { .. } => None,
         })

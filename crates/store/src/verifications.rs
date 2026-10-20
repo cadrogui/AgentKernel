@@ -61,22 +61,23 @@ pub async fn last_for_issue(
     ))
 }
 
-/// Push de la identidad del agente al repo de un verificador `github_checks`.
+/// Push de la identidad del agente al repo de un verificador `github_checks`/`gitlab_checks`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentPush {
     pub git_ref: String,
     pub after: String,
 }
 
-/// Condición común de "push propio de la corrida": la identidad del agente (`subject.self_actor`,
-/// que ingress solo pone tras verificar la firma del webhook), el tenant de la corrida y la
+/// Condición común de "push propio de la corrida": un push de una forja con ingress verificado
+/// (GitHub o GitLab, E12-S1), la identidad del agente (`subject.self_actor`, que ingress solo pone
+/// tras verificar la firma o el token del webhook), el tenant de la corrida y la
 /// ventana `[started_at, ended_at + gracia]` con la hora de la base en los dos lados (E8-S8, D3:
 /// antes no tenía tope y el push de una corrida posterior contaba). La gracia cubre el webhook que
 /// llega después de que terminó la corrida; mientras la corrida no terminó, el tope es `now()`.
 /// `$1` es la corrida y `$3` la gracia en segundos.
 const OWN_PUSH: &str = "FROM runs r JOIN events e ON e.tenant_id = r.tenant_id
          WHERE r.id = $1
-           AND e.source = 'github' AND e.kind = 'push'
+           AND e.source IN ('github', 'gitlab') AND e.kind = 'push'
            AND e.subject -> 'self_actor' = 'true'::jsonb
            AND e.received_at >= r.started_at
            AND e.received_at <= COALESCE(r.ended_at, now()) + make_interval(secs => $3)
@@ -86,24 +87,27 @@ const OWN_PUSH: &str = "FROM runs r JOIN events e ON e.tenant_id = r.tenant_id
            AND e.payload ->> 'after' !~ '^0+$'
            AND e.payload -> 'deleted' IS DISTINCT FROM 'true'::jsonb";
 
-/// Último push de cada rama hecho por la identidad del agente en `repo` durante la corrida
-/// ([`OWN_PUSH`]). El commit lo dice la forja, no el agente, y un evento de GitHub que no es su
-/// push (un `check_suite` de otro commit, un push humano) nunca decide qué se verifica (E8-S7).
-/// Más de una rama: quien llama decide (ambiguo).
+/// Último push de cada rama hecho por la identidad del agente en `repo` de la forja `source`
+/// durante la corrida ([`OWN_PUSH`]). El commit lo dice la forja, no el agente, y un evento que
+/// no es su push (un `check_suite` de otro commit, un push humano, un push al proyecto del mismo
+/// nombre en otra forja) nunca decide qué se verifica (E8-S7, E12-S1). Más de una rama: quien
+/// llama decide (ambiguo).
 pub async fn agent_pushes(
     conn: &mut PgConnection,
     run_id: RunId,
+    source: ak_domain::EventSource,
     repo: &str,
     grace: std::time::Duration,
 ) -> Result<Vec<AgentPush>, StoreError> {
     let rows: Vec<(String, String)> = sqlx::query_as(&format!(
         "SELECT DISTINCT ON (e.payload ->> 'ref') e.payload ->> 'ref', e.payload ->> 'after'
-         {OWN_PUSH} AND e.subject ->> 'repo' = $2
+         {OWN_PUSH} AND e.subject ->> 'repo' = $2 AND e.source = $4::event_source
          ORDER BY e.payload ->> 'ref', e.seq DESC"
     ))
     .bind(run_id.as_uuid())
     .bind(repo)
     .bind(grace.as_secs_f64())
+    .bind(crate::codec::event_source(source))
     .fetch_all(conn)
     .await?;
     Ok(rows

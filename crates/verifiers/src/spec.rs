@@ -66,6 +66,19 @@ pub enum VerifierSpec {
         #[serde(default)]
         timeout_secs: Option<u64>,
     },
+    /// Lo mismo que `github_checks` en GitLab (E12-S1, ADR-0071): jobs del último pipeline del
+    /// commit que empujó el agente a ese proyecto (push con el token del webhook verificado).
+    GitlabChecks {
+        name: String,
+        /// `grupo/[subgrupos/]proyecto` (`path_with_namespace`).
+        repo: String,
+        /// Jobs que tienen que terminar en `success`. Sin lista, hace falta al menos un
+        /// `success`; un issue R2 exige la lista (como `required_checks`).
+        #[serde(default)]
+        required_jobs: Vec<String>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+    },
     /// Canary de un deploy (E8-S2, ADR-0058): espera el rollout, observa la salud y los SLO
     /// durante la ventana y, si algo falla, revierte solo a la revisión fijada antes de la
     /// corrida. `kubectl` corre en el sandbox del verificador con una credencial del broker.
@@ -134,12 +147,14 @@ const MAX_PROMQL_BYTES: usize = 2000;
 const DEFAULT_ROLLOUT_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_CANARY_INTERVAL_SECS: u64 = 30;
 
-/// Check requerido de `github_checks`: nombre y app que lo publica.
+/// Check requerido: nombre y app de GitHub que lo publica (obligatoria en `github_checks`). En
+/// `gitlab_checks` son jobs del pipeline (`required_jobs`), sin app.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequiredCheck {
     pub name: String,
-    pub app_id: u64,
+    #[serde(default)]
+    pub app_id: Option<u64>,
 }
 
 fn dot() -> String {
@@ -152,6 +167,7 @@ impl VerifierSpec {
             Self::Command { name, .. }
             | Self::Diff { name, .. }
             | Self::GithubChecks { name, .. }
+            | Self::GitlabChecks { name, .. }
             | Self::Canary { name, .. } => name,
         }
     }
@@ -161,6 +177,7 @@ impl VerifierSpec {
             Self::Command { timeout_secs, .. }
             | Self::Diff { timeout_secs, .. }
             | Self::GithubChecks { timeout_secs, .. }
+            | Self::GitlabChecks { timeout_secs, .. }
             | Self::Canary { timeout_secs, .. } => *timeout_secs,
         }
     }
@@ -172,7 +189,10 @@ impl VerifierSpec {
                 rollout_timeout_secs,
                 ..
             } => rollout_timeout_secs.unwrap_or(DEFAULT_ROLLOUT_TIMEOUT_SECS),
-            Self::Command { .. } | Self::Diff { .. } | Self::GithubChecks { .. } => 0,
+            Self::Command { .. }
+            | Self::Diff { .. }
+            | Self::GithubChecks { .. }
+            | Self::GitlabChecks { .. } => 0,
         }
     }
 
@@ -184,7 +204,10 @@ impl VerifierSpec {
                 window_secs,
                 ..
             } => interval_secs.unwrap_or(DEFAULT_CANARY_INTERVAL_SECS.min(*window_secs)),
-            Self::Command { .. } | Self::Diff { .. } | Self::GithubChecks { .. } => 0,
+            Self::Command { .. }
+            | Self::Diff { .. }
+            | Self::GithubChecks { .. }
+            | Self::GitlabChecks { .. } => 0,
         }
     }
 
@@ -289,8 +312,9 @@ pub fn parse_role(src: &str, origin: &str) -> Result<Vec<VerifierSpec>, SpecErro
                 {
                     return Err(invalid(format!("{name}: el diff no declara ninguna regla")));
                 }
+                // También un proyecto de GitLab con subgrupos (E12-S1).
                 if let Some(repo) = repo
-                    && !is_repo(repo)
+                    && !is_gitlab_path(repo)
                 {
                     return Err(invalid(format!("{name}: repo {repo:?} no es owner/nombre")));
                 }
@@ -308,12 +332,32 @@ pub fn parse_role(src: &str, origin: &str) -> Result<Vec<VerifierSpec>, SpecErro
                         c.name.trim().is_empty()
                             || c.name.len() > 200
                             || c.name.chars().any(char::is_control)
-                            || c.app_id == 0
+                            || c.app_id.is_none_or(|id| id == 0)
                     })
                 {
                     return Err(invalid(format!(
                         "{name}: required_checks son {{ name, app_id }} (nombre del check y id de \
                          la app que lo publica; hasta {MAX_REQUIRED_CHECKS})"
+                    )));
+                }
+            }
+            VerifierSpec::GitlabChecks {
+                repo,
+                required_jobs,
+                ..
+            } => {
+                if !is_gitlab_path(repo) {
+                    return Err(invalid(format!(
+                        "{name}: repo {repo:?} no es grupo/[subgrupos/]proyecto"
+                    )));
+                }
+                if required_jobs.len() > MAX_REQUIRED_CHECKS
+                    || required_jobs.iter().any(|j| {
+                        j.trim().is_empty() || j.len() > 255 || j.chars().any(char::is_control)
+                    })
+                {
+                    return Err(invalid(format!(
+                        "{name}: required_jobs son nombres de jobs (hasta {MAX_REQUIRED_CHECKS})"
                     )));
                 }
             }
@@ -491,6 +535,22 @@ pub(crate) fn is_repo(repo: &str) -> bool {
     ok(parts.next()) && ok(parts.next()) && parts.next().is_none()
 }
 
+/// Proyecto de GitLab: `grupo/proyecto` o con subgrupos (hasta 20 niveles), cada parte como en
+/// [`is_repo`].
+pub(crate) fn is_gitlab_path(repo: &str) -> bool {
+    let parts: Vec<&str> = repo.split('/').collect();
+    (2..=20).contains(&parts.len())
+        && repo.len() <= 255
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && p.len() <= 100
+                && *p != "."
+                && *p != ".."
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,12 +613,30 @@ name = "p"
         assert!(matches!(
             &specs[0],
             VerifierSpec::GithubChecks { required_checks, .. }
-                if required_checks == &[RequiredCheck { name: "test".into(), app_id: 15368 }]
+                if required_checks == &[RequiredCheck { name: "test".into(), app_id: Some(15368) }]
         ));
         assert!(matches!(
             &specs[1],
             VerifierSpec::Diff { max_changed_bytes: Some(100000), repo: Some(r), .. } if r == "acme/api"
         ));
+    }
+
+    /// E12-S1: `gitlab_checks` acepta subgrupos y jobs requeridos por nombre (sin app).
+    #[test]
+    fn gitlab_checks_take_nested_projects_and_job_names() {
+        let src = "[[verifiers]]\nname = \"ci\"\nkind = \"gitlab_checks\"\n\
+                   repo = \"acme/payments/api\"\nrequired_jobs = [\"test\", \"lint\"]\n\
+                   [[verifiers]]\nname = \"d\"\nkind = \"diff\"\nbase = \"main\"\n\
+                   max_files = 10\nrepo = \"acme/payments/api\"\n";
+        let specs = parse_role(src, "r").unwrap();
+        assert!(matches!(
+            &specs[0],
+            VerifierSpec::GitlabChecks { repo, required_jobs, .. }
+                if repo == "acme/payments/api" && required_jobs == &["test", "lint"]
+        ));
+        assert!(is_gitlab_path("a/b"));
+        assert!(is_gitlab_path(&["a"; 20].join("/")));
+        assert!(!is_gitlab_path(&["a"; 21].join("/")));
     }
 
     /// E8-S2: el canary valida todo lo que va al script, a la URL o a Prometheus.
@@ -690,6 +768,12 @@ name = "p"
             "[[verifiers]]\nname = \"c\"\nkind = \"github_checks\"\nrepo = \"a/b\"\nrequired_checks = [{ name = \"test\", app_id = 0 }]",
             "[[verifiers]]\nname = \"c\"\nkind = \"github_checks\"\nrepo = \"a/b\"\nrequired_checks = [{ name = \" \", app_id = 1 }]",
             "[[verifiers]]\nname = \"d\"\nkind = \"diff\"\nbase = \"main\"\nmax_files = 1\nrepo = \"acme\"",
+            // E12-S1: proyecto de GitLab mal formado o jobs vacíos.
+            "[[verifiers]]\nname = \"c\"\nkind = \"gitlab_checks\"\nrepo = \"acme\"",
+            "[[verifiers]]\nname = \"c\"\nkind = \"gitlab_checks\"\nrepo = \"acme/../api\"",
+            "[[verifiers]]\nname = \"c\"\nkind = \"gitlab_checks\"\nrepo = \"acme//api\"",
+            "[[verifiers]]\nname = \"c\"\nkind = \"gitlab_checks\"\nrepo = \"a/b\"\nrequired_jobs = [\" \"]",
+            "[[verifiers]]\nname = \"c\"\nkind = \"gitlab_checks\"\nrepo = \"a/b\"\nrequired_checks = [{ name = \"t\", app_id = 1 }]",
         ] {
             assert!(parse_role(bad, "r").is_err(), "{bad}");
         }

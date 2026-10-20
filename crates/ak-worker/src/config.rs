@@ -138,6 +138,11 @@ pub struct WorkerConfig {
     pub github_api_url: String,
     /// Token de solo lectura de checks (`AK_GITHUB_TOKEN`, opcional). Secreto: nunca se loguea.
     pub github_token: Option<String>,
+    /// API v4 de GitLab del verificador `gitlab_checks` (`AK_GITLAB_API_URL`, por defecto
+    /// `https://gitlab.com/api/v4`; los tests apuntan a un falso local). E12-S1.
+    pub gitlab_api_url: String,
+    /// Token de solo lectura (`read_api`) de GitLab (`AK_GITLAB_TOKEN`, opcional). Secreto.
+    pub gitlab_token: Option<String>,
     /// Cada cuánto se vuelve a consultar un CI sin terminar (`AK_CI_POLL_SECS`, 15).
     pub ci_poll_interval: Duration,
     /// Logins de la identidad del agente en la forja (`AK_GITHUB_SELF_LOGINS`, los mismos que
@@ -605,6 +610,9 @@ impl WorkerConfig {
             github_api_url: get("AK_GITHUB_API_URL")
                 .unwrap_or_else(|| "https://api.github.com".to_owned()),
             github_token: get("AK_GITHUB_TOKEN"),
+            gitlab_api_url: get("AK_GITLAB_API_URL")
+                .unwrap_or_else(|| "https://gitlab.com/api/v4".to_owned()),
+            gitlab_token: get("AK_GITLAB_TOKEN"),
             ci_poll_interval: Duration::from_secs(positive("AK_CI_POLL_SECS", 15)?),
             github_self_app_ids: match get("AK_GITHUB_SELF_APP_IDS") {
                 None => Vec::new(),

@@ -1,6 +1,8 @@
-//! Estado de CI en GitHub (`GET /repos/{repo}/commits/{sha}/check-runs`). El commit sale del
-//! último evento de GitHub del issue (webhook firmado), nunca del agente. Mientras haya checks
-//! sin terminar se vuelve a consultar hasta el tope; vencido, es `fail`.
+//! Estado de CI de la forja: GitHub (`GET /repos/{repo}/commits/{sha}/check-runs`) o GitLab
+//! (jobs del último pipeline del commit, [`crate::gitlab`]) detrás del mismo puerto
+//! [`ChecksSource`] (E12-S1, ADR-0071). El commit sale del último push firmado del agente a esa
+//! forja, nunca del agente. Mientras haya checks sin terminar se vuelve a consultar hasta el
+//! tope; vencido, es `fail`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,7 +11,7 @@ use ak_domain::RiskClass;
 use serde::Deserialize;
 
 use crate::spec::RequiredCheck;
-use crate::{BoxFuture, CheckResult, FailReason, Verifier, VerifyContext};
+use crate::{BoxFuture, CheckResult, FailReason, Forge, Verifier, VerifyContext};
 
 /// Tope del cuerpo de una respuesta (100 check runs entran holgados).
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -37,8 +39,10 @@ impl CheckRun {
         self.app.as_ref().map(|a| a.id)
     }
 
+    /// En GitLab no hay apps (`None` de los dos lados): los checks son los jobs del pipeline,
+    /// que crea el CI y no un token (los commit statuses externos no se leen).
     fn is(&self, required: &RequiredCheck) -> bool {
-        self.name == required.name && self.app_id() == Some(required.app_id)
+        self.name == required.name && self.app_id() == required.app_id
     }
 }
 
@@ -150,7 +154,11 @@ pub enum HeadRef {
 /// Fuente del commit a verificar. El worker la arma sobre el event log (webhooks firmados de
 /// GitHub con `subject.self_actor`); los tests, con un valor fijo.
 pub trait HeadRefSource: Send + Sync {
-    fn head_ref<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<HeadRef, String>>;
+    fn head_ref<'a>(
+        &'a self,
+        forge: Forge,
+        repo: &'a str,
+    ) -> BoxFuture<'a, Result<HeadRef, String>>;
 
     /// `after` de CADA push propio de la corrida (todas las ramas, no solo el último de cada
     /// una), en `repo` o en cualquiera (`None`): lo publicado que el `diff` también compara
@@ -163,7 +171,11 @@ pub trait HeadRefSource: Send + Sync {
 
 /// Commit fijo (o ninguno): para tests y verificaciones sin forja.
 impl HeadRefSource for Option<String> {
-    fn head_ref<'a>(&'a self, _repo: &'a str) -> BoxFuture<'a, Result<HeadRef, String>> {
+    fn head_ref<'a>(
+        &'a self,
+        _forge: Forge,
+        _repo: &'a str,
+    ) -> BoxFuture<'a, Result<HeadRef, String>> {
         Box::pin(async move {
             Ok(match self {
                 Some(sha) => HeadRef::Pushed(sha.clone()),
@@ -180,8 +192,10 @@ impl HeadRefSource for Option<String> {
     }
 }
 
-pub struct GithubChecks {
+/// Verificador `github_checks` / `gitlab_checks`: el mismo algoritmo con la fuente de su forja.
+pub struct ForgeChecks {
     pub name: String,
+    pub forge: Forge,
     pub repo: String,
     pub required_checks: Vec<RequiredCheck>,
     pub source: Arc<dyn ChecksSource>,
@@ -230,7 +244,10 @@ fn assess(runs: &[CheckRun], required: &[RequiredCheck]) -> Ci {
         required
             .iter()
             .filter(|q| !runs.iter().any(|r| r.is(q)))
-            .map(|q| format!("{} (app {})", q.name, q.app_id)),
+            .map(|q| match q.app_id {
+                Some(app) => format!("{} (app {app})", q.name),
+                None => format!("{} (job)", q.name),
+            }),
     );
     // Sin checks todavía: el CI puede no haber arrancado.
     if runs.is_empty() || !pending.is_empty() {
@@ -246,19 +263,19 @@ fn is_sha(sha: &str) -> bool {
     (sha.len() == 40 || sha.len() == 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-impl GithubChecks {
+impl ForgeChecks {
     fn fail(&self, reason: FailReason, evidence: serde_json::Value) -> CheckResult {
         CheckResult::fail(&self.name, self.kind(), reason, evidence)
     }
 }
 
-impl Verifier for GithubChecks {
+impl Verifier for ForgeChecks {
     fn name(&self) -> &str {
         &self.name
     }
 
     fn kind(&self) -> &'static str {
-        "github_checks"
+        self.forge.checks_kind()
     }
 
     /// E8-S8: para un cambio R2 o más, basta un `success` no alcanza (un check rápido verde
@@ -293,7 +310,7 @@ impl Verifier for GithubChecks {
                     serde_json::json!({ "repo": self.repo, "error": "invalid_sha" }),
                 );
             };
-            match ctx.head_ref.head_ref(&self.repo).await {
+            match ctx.head_ref.head_ref(self.forge, &self.repo).await {
                 Ok(HeadRef::Pushed(now)) if now.eq_ignore_ascii_case(&sha) => result,
                 Ok(HeadRef::Ambiguous(refs)) => self.fail(
                     FailReason::MissingRef,
@@ -335,7 +352,9 @@ impl Verifier for GithubChecks {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 // El commit se vuelve a consultar en cada vuelta: el webhook del push puede
                 // llegar después de que termine la corrida, y un push nuevo reemplaza al viejo.
-                match tokio::time::timeout(remaining, ctx.head_ref.head_ref(&self.repo)).await {
+                match tokio::time::timeout(remaining, ctx.head_ref.head_ref(self.forge, &self.repo))
+                    .await
+                {
                     Ok(Ok(HeadRef::Pushed(found))) if is_sha(&found) => {
                         sha = Some(found.to_ascii_lowercase());
                     }
@@ -455,7 +474,7 @@ mod tests {
     fn req(name: &str) -> Vec<RequiredCheck> {
         vec![RequiredCheck {
             name: name.into(),
-            app_id: APP,
+            app_id: Some(APP),
         }]
     }
 

@@ -94,6 +94,8 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         // Nunca GitHub real: puerto cerrado salvo que el test levante su falso.
         github_api_url: "http://127.0.0.1:9".into(),
         github_token: None,
+        gitlab_api_url: "http://127.0.0.1:9".into(),
+        gitlab_token: None,
         github_self_logins: Vec::new(),
         github_self_app_ids: Vec::new(),
         push_webhook_grace: Duration::from_secs(300),
