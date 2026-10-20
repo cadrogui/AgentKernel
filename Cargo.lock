@@ -183,9 +183,13 @@ version = "0.0.0"
 dependencies = [
  "ak-domain",
  "ak-ledger",
+ "ak-policy",
  "ak-store",
+ "axum",
  "chrono",
+ "futures-util",
  "prometheus",
+ "reqwest",
  "rustix",
  "serde",
  "serde_json",
@@ -431,10 +435,14 @@ version = "0.0.0"
 dependencies = [
  "ak-domain",
  "ak-drivers",
+ "ak-policy",
+ "axum",
+ "futures-util",
  "rustix",
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
  "uuid",
 ]
 
@@ -501,6 +509,7 @@ dependencies = [
  "ak-worldmodel",
  "axum",
  "chrono",
+ "futures-util",
  "rustix",
  "serde",
  "serde_json",

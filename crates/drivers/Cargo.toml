@@ -16,8 +16,11 @@ mutation-testing = []
 [dependencies]
 ak-domain = { workspace = true }
 ak-ledger = { workspace = true }
+ak-policy = { workspace = true }
 chrono = { workspace = true }
 prometheus = { workspace = true }
+# Loop propio (E11-S1, ADR-0069): Messages API con streaming desde el hilo síncrono del driver.
+reqwest = { workspace = true, features = ["blocking", "rustls"] }
 rustix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -26,6 +29,8 @@ toml = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+axum = { workspace = true }
+futures-util = { workspace = true }
 ak-store = { workspace = true }
 rustix = { workspace = true }
 sqlx = { workspace = true }

@@ -76,6 +76,7 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         // Aunque alguien lo pase, el `HOME` del usuario no llega al agente (D3).
         .with("HOME", USER_HOME);
     let config = WorkerConfig {
+        own_loop: ak_drivers::OwnLoopConfig::default(),
         worker_id: "worker-e2e".into(),
         tenant: TenantId::INTERNAL,
         claude_bin: drivers_fixtures().join("fake-claude"),

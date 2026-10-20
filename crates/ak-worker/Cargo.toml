@@ -54,3 +54,4 @@ uuid = { workspace = true, features = ["v7"] }
 [dev-dependencies]
 tempfile = { workspace = true }
 axum = { workspace = true }
+futures-util = { workspace = true }

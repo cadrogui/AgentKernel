@@ -51,6 +51,7 @@ const MAX_TOOL_MAX_LOG_BYTES: u64 = 64 << 20;
 /// Margen sobre el plazo de una herramienta antes de que la base la dé por perdida.
 pub const DEFAULT_TOOL_GRACE: Duration = Duration::from_secs(300);
 const LONG_TOOLS_FILE: &str = "long_tools.toml";
+const OWN_LOOP_FILE: &str = "own_loop.toml";
 const MAX_RESUME_MAX_CONTEXT_TOKENS: u64 = 1_000_000;
 
 /// Variable que siempre pasa del worker al agente. `HOME` no: cada corrida tiene el suyo,
@@ -236,6 +237,10 @@ pub struct WorkerConfig {
     pub planning: Option<ak_scheduler::PlanningConfig>,
     /// Herramientas largas en background (E3-S4, ADR-0057).
     pub tools: ToolSettings,
+    /// Loop propio (E11-S1, ADR-0069): `[own_loop]` de `AK_OWN_LOOP_FILE` (por defecto
+    /// `<AK_POLICIES_DIR>/own_loop.toml`, protegido). Sin el archivo, apagado: un rol con un perfil
+    /// `own_loop` no carga.
+    pub own_loop: ak_drivers::OwnLoopConfig,
 }
 
 impl WorkerConfig {
@@ -583,8 +588,10 @@ impl WorkerConfig {
                 grace: DEFAULT_TOOL_GRACE,
             }
         };
+        let own_loop = load_own_loop(get("AK_OWN_LOOP_FILE"), &policies_dir)?;
         Ok(Self {
             tools,
+            own_loop,
             resume_max_context_tokens,
             policies_dir,
             policy_env,
@@ -1145,6 +1152,25 @@ pub fn load_long_tools(
     };
     ak_policy::long_tools::LongTools::parse(&text)
         .map_err(|e| invalid(format!("{}: {e}", path.display())))
+}
+
+/// `[own_loop]` (ADR-0069). Un archivo nombrado explícitamente tiene que existir.
+pub fn load_own_loop(
+    path: Option<String>,
+    policies_dir: &std::path::Path,
+) -> Result<ak_drivers::OwnLoopConfig, ConfigError> {
+    let invalid = |value: String| ConfigError::Invalid {
+        name: "AK_OWN_LOOP_FILE",
+        value,
+    };
+    let explicit = path.is_some();
+    let path = path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| policies_dir.join(OWN_LOOP_FILE));
+    if explicit && !path.exists() {
+        return Err(invalid(format!("{}: no existe", path.display())));
+    }
+    ak_drivers::OwnLoopConfig::load(&path).map_err(invalid)
 }
 
 pub fn load_quota_policy(path: Option<String>) -> Result<(QuotaGate, FailoverPolicy), ConfigError> {

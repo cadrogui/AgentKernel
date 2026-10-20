@@ -453,6 +453,7 @@ impl Worker {
             launcher: Arc::clone(&launcher),
             probe_env,
             allowed_env: config.allowed_env.clone(),
+            own_loop: config.own_loop.clone(),
         });
         let compiler = ContextCompiler::standard();
         let mut roles = BTreeMap::new();
@@ -1460,6 +1461,9 @@ impl Worker {
             .as_ref()
             .and_then(|t| tools::recall_db_for(&self.config.workspaces_dir, t.run_id));
         let tool_plan = self.tool_plan(&role, &profile_name);
+        let own_loop = role
+            .profile(&profile_name)
+            .is_some_and(|p| p.spec().harness == ak_drivers::HarnessKind::OwnLoop);
         match &prompt {
             Ok(prompt) => {
                 // Prefijo para el diagnóstico de cache (E10-S4, ADR-0064).
@@ -1574,6 +1578,7 @@ impl Worker {
                         approved: &approved,
                         recall_db,
                         tool_plan: &tool_plan,
+                        own_loop,
                         memory: memory_run.as_ref(),
                     },
                 )
@@ -1718,7 +1723,7 @@ impl Worker {
 
         // Decisiones del PEP (E6-S5) y pedido de aprobación R3 (E6-S3), antes del handoff: un
         // pedido necesita uno escrito (la corrida termina acá y se retoma en frío).
-        let pep_outcome = if matches!(self.config.sandbox, SandboxMode::Docker(_)) {
+        let pep_outcome = if matches!(self.config.sandbox, SandboxMode::Docker(_)) || own_loop {
             match self
                 .record_pep_decisions(&lease, issue.correlation_id, &paths, &redactor, &approved)
                 .await
@@ -3400,6 +3405,7 @@ impl Worker {
             approved,
             recall_db,
             tool_plan,
+            own_loop,
             memory,
         } = grants;
         let io = |path: &Path, e: std::io::Error| WorkerError::Workspace {
@@ -3440,8 +3446,16 @@ impl Worker {
         // guarda de `Read` del rol (E3-S6, ADR-0046) y el PEP para toda herramienta (E6-S5,
         // ADR-0045), en ese orden. En host no hay hooks (lo avisa el arranque).
         let settings = paths.input.join("settings.json");
+        // El loop propio decide cada herramienta con el PEP en el host, también en modo host
+        // (ADR-0069): sin PEP no ejecuta nada.
+        let mut pep_config = None;
         let settings_text = match &self.config.sandbox {
-            SandboxMode::Host => "{}\n".to_owned(),
+            SandboxMode::Host => {
+                if own_loop {
+                    pep_config = Some(self.prepare_pep(role, lease, paths, approved)?);
+                }
+                "{}\n".to_owned()
+            }
             SandboxMode::Docker(_) => {
                 let hook = paths.input.join(rtk::HOOK_FILE);
                 std::fs::write(&hook, rtk::HOOK_SCRIPT).map_err(|e| io(&hook, e))?;
@@ -3458,7 +3472,7 @@ impl Worker {
                 // Guarda de lecturas grandes (E3-S6, ADR-0046): el ejecutable viene en la imagen.
                 let base = read_guard::add_to_settings(&base, role.max_read_lines)
                     .map_err(settings_err)?;
-                self.prepare_pep(role, lease, paths, approved)?;
+                pep_config = Some(self.prepare_pep(role, lease, paths, approved)?);
                 pep::add_to_settings(&base, &format!("{CONTAINER_INPUT}/{}", pep::CONFIG_FILE))
                     .map_err(settings_err)?
             }
@@ -3527,6 +3541,22 @@ impl Worker {
             settings_file: input.join("settings.json"),
             mcp_config: None,
             tools: tool_plan.enabled(),
+            deferred_tools: tool_plan.deferred.clone(),
+            // Mismo PEP que el hook de la CLI, con las rutas del host (el loop decide en el host).
+            pep: pep_config
+                .filter(|_| own_loop)
+                .map(|c| ak_policy::pep::PepConfig {
+                    policies_dir: paths.input.join(pep::POLICIES_DIR).display().to_string(),
+                    log_file: paths
+                        .spool
+                        .join(pep::LOG_DIR)
+                        .join(pep::LOG_FILE)
+                        .display()
+                        .to_string(),
+                    ..c
+                }),
+            rtk_hook: (own_loop && matches!(self.config.sandbox, SandboxMode::Docker(_)))
+                .then(|| std::path::PathBuf::from(format!("{CONTAINER_INPUT}/{}", rtk::HOOK_FILE))),
             task,
             resume_session: None,
             env,
@@ -3543,15 +3573,16 @@ impl Worker {
         })
     }
 
-    /// Políticas, configuración y log del PEP de una corrida en docker (E6-S5, ADR-0045). Las
-    /// políticas se validan antes de copiarlas: si no cargan, la corrida no arranca.
+    /// Políticas, configuración y log del PEP de una corrida en docker (E6-S5, ADR-0045) o del
+    /// loop propio en cualquier modo (ADR-0069). Las políticas se validan antes de copiarlas: si
+    /// no cargan, la corrida no arranca. Devuelve la configuración con las rutas del sandbox.
     fn prepare_pep(
         &self,
         role: &Role,
         lease: &Lease,
         paths: &RunPaths,
         approved: &[ak_policy::pep::ApprovedArtifact],
-    ) -> Result<(), WorkerError> {
+    ) -> Result<ak_policy::pep::PepConfig, WorkerError> {
         let io = |path: &Path, e: std::io::Error| WorkerError::Workspace {
             path: path.display().to_string(),
             message: e.to_string(),
@@ -3595,7 +3626,7 @@ impl Worker {
         std::fs::create_dir(&log).map_err(|e| io(&log, e))?;
         std::fs::set_permissions(&log, std::os::unix::fs::PermissionsExt::from_mode(0o777))
             .map_err(|e| io(&log, e))?;
-        Ok(())
+        Ok(config)
     }
 
     /// Cada decisión del PEP de la corrida queda como `policy.decided` (E6-S5). El log lo escribe
@@ -3903,9 +3934,12 @@ async fn build_broker(
     let mut names: Vec<&str> = roles
         .values()
         .flat_map(|r| {
+            // Toda clave de la API de un perfil: la del failover (ADR-0059) y la del loop
+            // propio (ADR-0069).
             r.credentials.iter().map(String::as_str).chain(
-                r.api_profile()
-                    .and_then(|p| p.spec().api_key_credential.as_deref()),
+                r.profiles
+                    .iter()
+                    .filter_map(|p| p.spec().api_key_credential.as_deref()),
             )
         })
         .chain(platform_credentials.iter().copied())
@@ -4322,7 +4356,7 @@ fn first_profile(role: &Role) -> &Profile {
 /// El rol declara `name` con el proveedor `anthropic_api` (E4-S7).
 fn is_api_profile(role: &Role, name: &str) -> bool {
     role.profile(name)
-        .is_some_and(|p| p.spec().provider == ak_drivers::ProviderKind::AnthropicApi)
+        .is_some_and(|p| p.spec().is_failover_api())
 }
 
 /// Credencial con la clave de la API si la corrida usa el perfil API del rol (E4-S7).
@@ -4396,6 +4430,8 @@ struct Grants<'a> {
     /// Plan de herramientas del perfil de la corrida (E10-S3): `--tools`/`--allowedTools` y
     /// `context.json`.
     tool_plan: &'a ToolPlan,
+    /// El perfil de la corrida es del loop propio (ADR-0069): PEP en el host también en modo host.
+    own_loop: bool,
     /// Memoria del rol (E10-S5): instantánea de solo lectura y outbox.
     memory: Option<&'a memory::MemoryRun>,
 }

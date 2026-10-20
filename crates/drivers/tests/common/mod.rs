@@ -2,6 +2,8 @@
 //! `fixtures/fake-claude`: ningún test llama a un modelo.
 #![allow(dead_code)]
 
+pub mod fake_anthropic;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -73,6 +75,25 @@ pub fn factory_for(tenant: TenantId, auth: &str) -> ProfileFactory {
         launcher: std::sync::Arc::new(ak_drivers::HostLauncher),
         probe_env: base_env().with("FAKE_CLAUDE_AUTH", auth),
         allowed_env: test_allowed_env(),
+        own_loop: ak_drivers::OwnLoopConfig::default(),
+    })
+}
+
+/// Fábrica con el loop propio encendido contra `api_url` (un servidor FALSO local).
+pub fn own_loop_factory(api_url: &str) -> ProfileFactory {
+    ProfileFactory::new(FactoryConfig {
+        tenant: internal_tenant(),
+        internal_tenant: internal_tenant(),
+        claude_bin: fake_claude(),
+        launcher: std::sync::Arc::new(ak_drivers::HostLauncher),
+        probe_env: base_env(),
+        allowed_env: test_allowed_env(),
+        own_loop: ak_drivers::OwnLoopConfig {
+            enabled: true,
+            api_url: api_url.to_owned(),
+            tool_timeout_secs: 20,
+            ..ak_drivers::OwnLoopConfig::default()
+        },
     })
 }
 
@@ -112,6 +133,9 @@ pub fn scenario(name: &str) -> Scenario {
         tools: ["Bash", "Read", "Edit", "Write", "Grep", "Glob"]
             .map(String::from)
             .to_vec(),
+        deferred_tools: Vec::new(),
+        pep: None,
+        rtk_hook: None,
         task: "Actualizar el título del README".to_owned(),
         resume_session: None,
         env,
