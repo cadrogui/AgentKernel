@@ -192,6 +192,13 @@ mod tests {
                 "{kind}"
             );
         }
+        // La fatiga es solo de esos dos kinds: `cache.degraded` (E10-S4) sigue al digest con
+        // su título aunque traiga un campo `fatigue`.
+        let cache = event(
+            "cache.degraded",
+            json!({ "role": "dev", "fatigue": { "repeats": 3 } }),
+        );
+        assert_eq!(route(&cache, &p), Route::Digest);
     }
 
     #[test]

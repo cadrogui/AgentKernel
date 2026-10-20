@@ -3042,6 +3042,86 @@
         ]
       }
     },
+    "/v1/runs/{id}/cache": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "description": "Diagnóstico de cache de la corrida (E10-S4, ADR-0064): ratio de lectura de cache del ledger y por qué no pegó (deriva o cambio de L0 con el offset del primer byte distinto y su sección, prefijo distinto, rol frío, TTL vencido, otro perfil, sesión nueva), comparando con la corrida anterior del mismo rol. Sin LLM.",
+        "operationId": "get_run_cache",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Id de la corrida",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunCacheDiagnosis"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "read"
+            ]
+          }
+        ]
+      }
+    },
     "/v1/runs/{id}/trace": {
       "get": {
         "tags": [
@@ -3828,6 +3908,95 @@
             }
           }
         }
+      },
+      "CacheReason": {
+        "type": "object",
+        "description": "Una causa con sus datos; los campos que no aplican se omiten.",
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "reason": {
+            "$ref": "#/components/schemas/CacheReasonKind"
+          },
+          "offset": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Primer byte distinto del prefijo.",
+            "minimum": 0
+          },
+          "layer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Capa del byte distinto: `l0` o `l1`."
+          },
+          "section": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Sección que contiene el byte distinto."
+          },
+          "previous_run_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "gap_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "ttl_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "previous_profile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "current_profile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "wake_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "CacheReasonKind": {
+        "type": "string",
+        "description": "Causa del diagnóstico de cache (E10-S4, ADR-0064), en el orden de la tabla del ADR.",
+        "enum": [
+          "not_measured",
+          "l0_drift",
+          "role_cold",
+          "ttl_expired",
+          "l0_changed",
+          "prefix_changed",
+          "profile_changed",
+          "new_session"
+        ]
       },
       "Channel": {
         "type": "string",
@@ -5087,6 +5256,72 @@
               "null"
             ],
             "description": "Nombre de la última herramienta pedida; nunca su entrada."
+          }
+        }
+      },
+      "RunCacheDiagnosis": {
+        "type": "object",
+        "description": "Diagnóstico de cache de una corrida (E10-S4, ADR-0064): ratio medido en el ledger y causas\ncon datos de `runs`, sin LLM.",
+        "required": [
+          "run_id",
+          "role",
+          "input_tokens",
+          "cache_write_tokens",
+          "cache_read_tokens",
+          "ttl_secs",
+          "reasons"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "role": {
+            "type": "string"
+          },
+          "cache_hit_ratio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Lectura de cache sobre todo el prompt (entrada + escritura + lectura); `null` si no se\nmidió."
+          },
+          "input_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "cache_write_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "cache_read_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "previous_run_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Corrida anterior del mismo rol con prefijo registrado, contra la que se compara."
+          },
+          "ttl_secs": {
+            "type": "integer",
+            "format": "int32",
+            "description": "TTL efectivo contra la anterior, en segundos.",
+            "minimum": 0
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CacheReason"
+            },
+            "description": "Vacío: con estos datos el prefijo debería haber pegado."
           }
         }
       },

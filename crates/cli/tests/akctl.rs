@@ -669,6 +669,80 @@ async fn runs_lists_and_filters(test_pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn cache_diagnoses_a_run_against_the_previous_of_its_role(test_pool: PgPool) {
+    let pool = own_pool(test_pool).await;
+    let env = Env::new(&pool).await;
+    let (_, first) = leased_with_run(&pool, env.tenant, "a").await;
+    let (_, second) = leased_with_run(&pool, env.tenant, "b").await;
+    let span = |section: &str, start: u32, end: u32| ak_domain::PrefixSpan {
+        layer: ak_domain::PrefixLayer::L0,
+        section: section.to_owned(),
+        start,
+        end,
+    };
+    let spans = [span("identity", 0, 4), span("charter", 6, 19)];
+    {
+        let mut conn = pool.acquire().await.unwrap();
+        for (run, l0, body) in [
+            (first, "a", "IDEN\n\ncharter 10:00\n\n\n"),
+            (second, "b", "IDEN\n\ncharter 10:05\n\n\n"),
+        ] {
+            let run = RunId::from_uuid(run);
+            runs::set_l0_hash(&mut conn, run, &l0.repeat(64))
+                .await
+                .unwrap();
+            let hash = format!("{:0>64}", l0.repeat(2));
+            runs::record_prefix(&mut conn, run, "dev", &l0.repeat(64), &hash, body, &spans)
+                .await
+                .unwrap();
+        }
+    }
+    let read = env.key("ana", &[Scope::Read]).await;
+
+    let json = env
+        .api(Some(&read), &["cache", &second.to_string(), "--json"])
+        .await
+        .expect(EXIT_OK)
+        .json();
+    assert_eq!(json["previous_run_id"], first.to_string());
+    assert!(json["cache_hit_ratio"].as_f64().unwrap() > 0.0);
+    let reasons: Vec<_> = json["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["reason"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(reasons, ["l0_changed"]);
+    assert_eq!(json["reasons"][0]["offset"], 18);
+    assert_eq!(json["reasons"][0]["section"], "charter");
+    let text = env
+        .api(Some(&read), &["cache", &second.to_string()])
+        .await
+        .expect(EXIT_OK)
+        .stdout
+        .clone();
+    assert!(
+        text.contains("l0_changed: primer byte distinto en 18 (sección charter de l0)"),
+        "{text}"
+    );
+    let first_text = env
+        .api(Some(&read), &["cache", &first.to_string()])
+        .await
+        .expect(EXIT_OK)
+        .stdout
+        .clone();
+    assert!(first_text.contains("- role_cold"), "{first_text}");
+
+    env.api(Some(&read), &["cache", &Uuid::now_v7().to_string()])
+        .await
+        .expect(EXIT_NOT_FOUND);
+    env.api(Some(&read), &["cache", "x"])
+        .await
+        .expect(EXIT_USAGE);
+    env.api(Some(&read), &["cache"]).await.expect(EXIT_USAGE);
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn events_replay_walks_the_log_in_order(test_pool: PgPool) {
     let pool = own_pool(test_pool).await;
     let env = Env::new(&pool).await;

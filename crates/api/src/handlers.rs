@@ -19,7 +19,8 @@ use crate::auth::{CanOperate, CanRead};
 use crate::dto::{
     CreateIssue, DeadLetter, DeadLetterPage, Event, EventFilterParams, EventPage, Issue,
     IssueFilterParams, IssuePage, LedgerEntryDto, LedgerFilterParams, LedgerPage, PageParams,
-    ReopenRequest, Role, RoleList, Run, RunFilterParams, RunPage, Stats, StatsParams, WhoAmI,
+    ReopenRequest, Role, RoleList, Run, RunCacheDiagnosis, RunFilterParams, RunPage, Stats,
+    StatsParams, WhoAmI,
 };
 use crate::error::{ApiError, ErrorBody};
 use crate::pagination;
@@ -314,6 +315,35 @@ pub async fn get_run(
         .await?
         .map(|r| Json(r.into()))
         .ok_or_else(|| ApiError::NotFound(format!("la corrida {id}")))
+}
+
+#[utoipa::path(
+    get, path = "/v1/runs/{id}/cache", tag = "runs",
+    description = "Diagnóstico de cache de la corrida (E10-S4, ADR-0064): ratio de lectura de \
+        cache del ledger y por qué no pegó (deriva o cambio de L0 con el offset del primer byte \
+        distinto y su sección, prefijo distinto, rol frío, TTL vencido, otro perfil, sesión \
+        nueva), comparando con la corrida anterior del mismo rol. Sin LLM.",
+    params(("id" = Uuid, Path, description = "Id de la corrida")),
+    responses(
+        (status = 200, body = RunCacheDiagnosis),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+    ),
+    security(("api_key" = ["read"]))
+)]
+pub async fn get_run_cache(
+    CanRead(who): CanRead,
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<RunCacheDiagnosis>, ApiError> {
+    let id = RunId::from_uuid(uuid(&id, "id")?);
+    let mut conn = state.pool.acquire().await?;
+    let facts = ak_ledger::cache::run_facts(&mut conn, who.tenant, id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("la corrida {id}")))?;
+    Ok(Json(ak_ledger::cache::diagnose(&facts).into()))
 }
 
 #[utoipa::path(

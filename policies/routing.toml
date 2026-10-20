@@ -459,6 +459,13 @@ action = "ignore"
 reason = "incidente crítico sin failover a la API y el motivo (E4-S7, ADR-0059); aviso en tiempo real del canal"
 
 [[rule]]
+name = "cache-degraded"
+kind = "cache.*"
+source = "internal"
+action = "ignore"
+reason = "aviso de cache degradado de un rol (E10-S4, ADR-0064): diagnóstico para el humano por el canal; no es trabajo"
+
+[[rule]]
 name = "efficiency-digest"
 kind = "efficiency.*"
 source = "internal"
