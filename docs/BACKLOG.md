@@ -1013,6 +1013,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un servicio con 50 deploys, cuando se consulta el último sano, entonces responde en < 50 ms.
   - Dado un `world.assert` con un hecho que no cumple el schema, cuando llega, entonces se rechaza y se registra.
 - Fuera de alcance: inferencia sobre el grafo.
+- Estado (2026-10-20): implementada en la rama `e12s5` (ADR-0067, migración `20261020180000_worldmodel`). Consumidor `worldmodel` en `ak-server`, reconstrucción con digest (`ak-server world-rebuild`), `AK-WORLD-ASSERT` validado por el worker → `world.asserted`/`world.assert_rejected`, extracto `dato:mundo` en L2 con `[context] world = true`, API `/v1/world/*` y `akctl world`. `world.query` interactiva espera las tools diferidas (E10-S3).
 
 ### E13 · Evals
 

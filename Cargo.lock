@@ -376,6 +376,7 @@ dependencies = [
  "ak-scheduler",
  "ak-store",
  "ak-telemetry",
+ "ak-worldmodel",
  "axum",
  "chrono",
  "reqwest",
@@ -393,6 +394,7 @@ version = "0.0.0"
 dependencies = [
  "ak-domain",
  "chrono",
+ "serde",
  "serde_json",
  "sqlx",
  "tempfile",
@@ -474,6 +476,7 @@ dependencies = [
  "ak-supervisor",
  "ak-telemetry",
  "ak-verifiers",
+ "ak-worldmodel",
  "axum",
  "chrono",
  "rustix",
@@ -491,6 +494,19 @@ dependencies = [
 [[package]]
 name = "ak-worldmodel"
 version = "0.0.0"
+dependencies = [
+ "ak-domain",
+ "ak-store",
+ "chrono",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
 
 [[package]]
 name = "allocator-api2"
