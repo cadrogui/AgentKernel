@@ -231,6 +231,9 @@ pub struct WakeContext {
     /// código de salida y el resumen que dejó RTK en el sandbox (≤ 50 líneas), nunca el log
     /// completo. Es salida de un comando del agente: va cercado como dato.
     pub tool_result: Option<String>,
+    /// Directorio con los cuerpos de las skills del rol en esta corrida (E10-S2). Lo pone el
+    /// worker si el rol tiene skills bajo demanda.
+    pub skills_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

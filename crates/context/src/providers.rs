@@ -10,6 +10,7 @@ use crate::role::RoleContext;
 use crate::section::{
     EventInput, ProjectContext, Section, WakeContext, is_safe_project_field, neutralize,
 };
+use crate::skills;
 
 pub trait L0Provider: Send + Sync {
     fn sections(&self, role: &RoleContext) -> Vec<Section>;
@@ -27,6 +28,12 @@ pub trait L2Provider: Send + Sync {
 pub const PRIORITY_IDENTITY: u8 = 255;
 pub const PRIORITY_RULES: u8 = 240;
 pub const PRIORITY_TOOLS: u8 = 230;
+/// Índice de skills (E10-S2): obligatorio si el rol tiene skills bajo demanda.
+pub const PRIORITY_SKILL_INDEX: u8 = 220;
+/// Cuerpos de las skills promovidas a L0 (obligatorios: un procedimiento a medias es peor).
+pub const PRIORITY_SKILL_BODY: u8 = 210;
+/// Directorio de skills de la corrida en L2: sin él no se puede cargar ningún cuerpo.
+pub const PRIORITY_SKILLS_DIR: u8 = 250;
 pub const PRIORITY_CHARTER: u8 = 200;
 pub const PRIORITY_PROJECT: u8 = 200;
 pub const PRIORITY_BRIEF: u8 = 100;
@@ -115,6 +122,24 @@ impl L0Provider for RoleTools {
             PRIORITY_TOOLS,
             format!("# Herramientas\n\nHerramientas disponibles: {tools}."),
         )]
+    }
+}
+
+/// Skills del rol (E10-S2, ADR-0065): índice de las que se cargan bajo demanda (nombre y
+/// descripción, nunca el cuerpo) y, cercado, el cuerpo de las promovidas (`preload_skills`).
+pub struct RoleSkills;
+
+impl L0Provider for RoleSkills {
+    fn sections(&self, role: &RoleContext) -> Vec<Section> {
+        let mut sections: Vec<Section> = skills::index_text(&role.skills)
+            .map(|text| Section::new("skills", PRIORITY_SKILL_INDEX, text).required())
+            .into_iter()
+            .collect();
+        sections.extend(role.skills.iter().filter(|s| s.preload).map(|s| {
+            s.fenced_section(&format!("skill:{}", s.name), PRIORITY_SKILL_BODY)
+                .required()
+        }));
+        sections
     }
 }
 
@@ -284,6 +309,29 @@ impl L2Provider for IssueTask {
             );
         }
         sections
+    }
+}
+
+/// Dónde están los cuerpos de las skills de esta corrida (E10-S2). Va en L2 porque la ruta
+/// depende de la corrida en modo host; L0 solo dice que la busque acá.
+pub struct SkillsDirectory;
+
+impl L2Provider for SkillsDirectory {
+    fn sections(&self, wake: &WakeContext) -> Vec<Section> {
+        wake.skills_dir
+            .iter()
+            .map(|dir| {
+                Section::new(
+                    "skills_dir",
+                    PRIORITY_SKILLS_DIR,
+                    format!(
+                        "# Skills\n\nDirectorio de skills de esta corrida: `{}`.",
+                        neutralize(dir).replace('`', "'")
+                    ),
+                )
+                .required()
+            })
+            .collect()
     }
 }
 

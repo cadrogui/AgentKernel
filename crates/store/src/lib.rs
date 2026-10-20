@@ -30,6 +30,7 @@ pub mod policies;
 pub mod quota;
 pub mod reports;
 pub mod runs;
+pub mod skills;
 pub mod tool_jobs;
 pub mod traces;
 pub mod verifications;
