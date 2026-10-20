@@ -198,6 +198,9 @@ impl Prometheus {
         step: i64,
     ) -> Result<Vec<RangeSeries>, SourceError> {
         let (start, end, step) = (start.to_string(), end.to_string(), step.to_string());
+        // La expresión viene de la alerta: Prometheus corta la evaluación en el mismo plazo que
+        // el cliente, en vez de seguir calculando una consulta cara que nadie va a leer.
+        let timeout = format!("{}ms", self.timeout.as_millis().max(1));
         let parsed = self
             .fetch(
                 "/api/v1/query_range",
@@ -206,6 +209,7 @@ impl Prometheus {
                     ("start", &start),
                     ("end", &end),
                     ("step", &step),
+                    ("timeout", &timeout),
                 ],
             )
             .await?;

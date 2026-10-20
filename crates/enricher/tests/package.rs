@@ -383,6 +383,8 @@ async fn critical_alert_package_is_complete_bounded_and_free(pool: PgPool) {
     assert_eq!(end, at(120).timestamp());
     assert_eq!(start, at(70).timestamp());
     assert!((end - start) / prom[0]["step"].parse::<i64>().unwrap() <= 30);
+    // La expresión la eligió quien manda la alerta: Prometheus la corta en el mismo plazo.
+    assert_eq!(prom[0]["timeout"], "4000ms");
     let m = &p.metrics_snapshot;
     assert_eq!(m.status, SourceStatus::Ok);
     assert_eq!(m.series.len(), 2);
@@ -452,6 +454,45 @@ async fn critical_alert_package_is_complete_bounded_and_free(pool: PgPool) {
         .unwrap()
         .unwrap();
     assert_eq!(second.package, built.package);
+}
+
+/// QA E12-S2: otro tenant con el mismo servicio y la misma huella no ve nada del primero
+/// (deploys, pushes, incidentes ni issues anteriores).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn another_tenant_sees_nothing_of_the_first(pool: PgPool) {
+    let app = app_pool(&pool).await;
+    let tenant = TenantId::from_uuid(Uuid::now_v7());
+    let origin_id = seed(&app, tenant).await;
+    issue_for(&app, tenant, Some(origin_id)).await;
+    let other = TenantId::from_uuid(Uuid::now_v7());
+    let other_issue = issue_for(&app, other, None).await;
+    let origin = {
+        let mut conn = app.acquire().await.unwrap();
+        events::get(&mut conn, origin_id).await.unwrap().unwrap()
+    };
+    let issue_ref = IssueRef {
+        id: other_issue,
+        tenant: other,
+        fingerprint: Some("alert:fp1"),
+    };
+    let built = ak_enricher::build(
+        &app,
+        issue_ref,
+        &origin,
+        at(120),
+        &EnrichConfig::offline(),
+        &redact,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let p = &built.package;
+    assert!(p.last_healthy.is_none());
+    assert!(p.recent_deploys.is_empty());
+    assert!(p.commits_since_last_healthy.is_empty());
+    assert!(p.related_incidents.is_empty());
+    assert!(p.previous_issues.is_empty());
+    assert_eq!(p.runbook_refs.len(), 1, "solo la anotación de la alerta");
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]

@@ -2046,3 +2046,9 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: conflicto de dos campos nuevos al final de un struct con `#[serde(...)]` o de dos `impl` que comparten la cola.
 - Aplicaciones: 1 (E12-S2)
 
+### L-940 · Una consulta de Prometheus con la expresión de un tercero no le pasaba su plazo al servidor · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA E12-S2): `Prometheus::query_range` cortaba en el cliente a los 4 s, pero no mandaba `timeout`; una expresión cara de la alerta (subconsulta `[30d:1s]`, regex sobre `__name__`) seguía evaluándose en Prometheus hasta su `-query.timeout` (2 min por defecto), una vez por alerta.
+- Causa raíz: el timeout del cliente se pensó como tope de la plataforma, no del costo que la consulta le impone a la fuente; los topes de ventana y puntos no acotan lo que la expresión hace adentro.
+- Regla: toda consulta a una fuente externa cuyo texto no escribió la plataforma (PromQL, LogQL, SQL) manda también el plazo del lado del servidor (`timeout` en Prometheus y Loki) igual al del cliente, y el test del falso lo afirma.
+- Trigger: un `query`/`query_range` nuevo con un parámetro que sale de un evento de ingress.
+- Aplicaciones: 1 (QA E12-S2)
