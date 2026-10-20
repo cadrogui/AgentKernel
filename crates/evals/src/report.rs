@@ -153,6 +153,18 @@ pub fn build(
     let rel = |p: &std::path::Path| p.strip_prefix(repo_root).unwrap_or(p).display().to_string();
     let mut warnings = Vec::new();
     if let Some(b) = &baseline.baseline {
+        if b.set_sha256.is_none() {
+            warnings.push(
+                "el baseline no declara set_sha256: no se puede confirmar que sea el mismo set"
+                    .to_owned(),
+            );
+        }
+        if b.prices_sha256.is_none() {
+            warnings.push(
+                "el baseline no declara prices_sha256: no se puede confirmar la tabla de precios"
+                    .to_owned(),
+            );
+        }
         if b.set_sha256.as_deref().is_some_and(|s| s != set.sha256) {
             warnings.push(format!(
                 "el baseline se midió con otro set (set_sha256 {}); la comparación es orientativa",

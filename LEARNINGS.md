@@ -1744,3 +1744,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un `password authentication failed` de un rol que `db-app-user.sh` no crea.
 - Aplicaciones: 1 (E13-S1)
 
+
+### L-760 · Una lista negra de flags deja pasar los peligrosos que nadie listó · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA E13-S1): `RESERVED_FLAGS` de `ak-evals` reservaba binario, roles y URLs de base, pero un perfil podía fijar `AK_DOCKER_BIN` (el worker ejecuta ese binario), `AK_CREDENTIALS_DIR` (credenciales estáticas, contra el ADR), `AK_GITHUB_TOKEN`/`AK_GITHUB_API_URL` (destino real), pisar `AK_ROUTING_FILE`/`AK_POLICIES_DIR`/`AK_ENV` que el propio harness fija, y un perfil falso podía elegir `AK_SANDBOX_IMAGE`. Además el nombre del perfil (hasta 64) pasaba a un identificador de base que Postgres trunca a 63 bytes, y un baseline sin `set_sha256` se comparaba sin aviso.
+- Causa raíz: la lista se escribió desde "lo que fija el harness" y no desde "todo lo que el worker lee" (`grep -rhoE '"AK_[A-Z0-9_]+"'` sobre worker, drivers y supervisor).
+- Regla: al filtrar variables que llegan a un componente, partir del inventario completo de lo que lee (grep) y clasificar cada una; prohibir por patrón `_URL`, `TOKEN`, `SECRET`, `PASSWORD`; un identificador SQL armado con datos de entrada lleva tope de longitud; una comparación sin huella declarada es una advertencia, no un silencio.
+- Trigger: una constante `RESERVED_*`/denylist de variables de entorno, o un `format!("CREATE DATABASE {..}")`.
+- Aplicaciones: 1 (QA E13-S1)

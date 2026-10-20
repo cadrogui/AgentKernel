@@ -293,7 +293,7 @@ pub async fn execute(
     match profile.claude {
         ClaudeKind::Fake => {
             put("AK_AGENT_ENV", FAKE_AGENT_ENV.to_owned());
-            if profile.sandbox() == "docker" && !profile.flags.contains_key("AK_SANDBOX_IMAGE") {
+            if profile.sandbox() == "docker" {
                 let image = env.sandbox_test_image.clone().ok_or_else(|| {
                     EvalError::Invalid(
                         "perfil falso en docker: falta AK_SANDBOX_TEST_IMAGE (just sandbox-test-image)"

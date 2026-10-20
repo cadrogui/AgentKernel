@@ -9,10 +9,13 @@ use serde::{Deserialize, Serialize};
 use crate::EvalError;
 
 const MAX_REPEAT: u32 = 10;
+/// La base de los evals es `ak_evals_<nombre>_<14 dígitos>_<pid>`: Postgres trunca los
+/// identificadores a 63 bytes, y truncado se perdería la marca que la hace propia.
+const MAX_NAME_LEN: usize = 30;
 
 /// Variables del worker que fija el harness: un perfil no puede pisarlas (binario, roles,
 /// precios congelados, tope diario, directorios y entorno del agente).
-const RESERVED_FLAGS: [&str; 10] = [
+const RESERVED_FLAGS: [&str; 16] = [
     "AK_CLAUDE_BIN",
     "AK_ROLES_DIR",
     "AK_WORKSPACES_DIR",
@@ -23,7 +26,18 @@ const RESERVED_FLAGS: [&str; 10] = [
     "AK_AGENT_ENV",
     "AK_TENANT_ID",
     "AK_ADMIN_DATABASE_URL",
+    // También las que fija el harness (tabla de ruteo, políticas, entorno), el binario de
+    // docker que ejecuta el worker y las fuentes de credenciales o destinos reales.
+    "AK_ROUTING_FILE",
+    "AK_POLICIES_DIR",
+    "AK_ENV",
+    "AK_DOCKER_BIN",
+    "AK_CREDENTIALS_DIR",
+    "AK_GITHUB_API_URL",
 ];
+
+/// Fragmentos que nunca van en un flag: URLs (bases, APIs reales), tokens y secretos.
+const FORBIDDEN_FLAG_PARTS: [&str; 4] = ["_URL", "TOKEN", "SECRET", "PASSWORD"];
 
 /// Qué `claude` corre. El modelo real nunca es el valor por defecto: lo decide el usuario.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +121,15 @@ impl Profile {
                 "`name` debe ser el nombre del archivo ([a-z0-9-])".into()
             ));
         }
+        if profile.name.len() > MAX_NAME_LEN {
+            return Err(bad(format!("`name` de más de {MAX_NAME_LEN} caracteres")));
+        }
+        if profile.claude == ClaudeKind::Fake && profile.flags.contains_key("AK_SANDBOX_IMAGE") {
+            return Err(bad(
+                "un perfil falso usa la imagen de test (AK_SANDBOX_TEST_IMAGE), no AK_SANDBOX_IMAGE"
+                    .into(),
+            ));
+        }
         if !(1..=MAX_REPEAT).contains(&profile.repeat) {
             return Err(bad(format!("`repeat` fuera de 1..={MAX_REPEAT}")));
         }
@@ -123,7 +146,7 @@ impl Profile {
         for (name, value) in &profile.flags {
             if !name.starts_with("AK_")
                 || RESERVED_FLAGS.contains(&name.as_str())
-                || name.contains("DATABASE_URL")
+                || FORBIDDEN_FLAG_PARTS.iter().any(|part| name.contains(part))
                 || name.starts_with("AK_CRED_")
             {
                 return Err(bad(format!(
@@ -223,12 +246,33 @@ AK_SANDBOX = "host"
             "AK_AGENT_ENV",
             "AK_APP_DATABASE_URL",
             "AK_CRED_GITHUB",
+            "AK_CREDENTIALS_DIR",
+            "AK_DOCKER_BIN",
+            "AK_GITHUB_TOKEN",
+            "AK_GITHUB_API_URL",
+            "AK_PROMETHEUS_URL",
+            "AK_POLICIES_DIR",
+            "AK_ROUTING_FILE",
             "PATH",
         ] {
             let text = VALID.replace("AK_SANDBOX = \"host\"", &format!("{flag} = \"x\""));
             assert_ne!(text, VALID);
             assert!(parse(&text).is_err(), "{flag}");
         }
+    }
+
+    #[test]
+    fn a_fake_profile_cannot_choose_the_image_nor_a_long_name() {
+        let text = VALID.replace(
+            "AK_SANDBOX = \"host\"",
+            "AK_SANDBOX = \"docker\"\nAK_SANDBOX_IMAGE = \"ak-sandbox:dev\"",
+        );
+        assert_ne!(text, VALID);
+        assert!(parse(&text).is_err());
+        let long = "a".repeat(MAX_NAME_LEN + 1);
+        let text = VALID.replace("name = \"p\"", &format!("name = {long:?}"));
+        let path = PathBuf::from(format!("evals/profiles/{long}.toml"));
+        assert!(Profile::parse(&path, &text).is_err());
     }
 
     #[test]
