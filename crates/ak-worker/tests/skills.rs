@@ -137,3 +137,38 @@ async fn a_skill_used_in_every_measured_run_meets_the_promotion_rule(pool: PgPoo
     ));
     assert!(!ak_store::skills::should_promote(5, 5));
 }
+
+/// QA de E10-S2 con E10-S3: con `[context.tools]` la CLI recibe solo el subconjunto fijo, y
+/// `Read` (obligatorio en `subset` si hay skills bajo demanda) llega en `--tools` y
+/// `--allowedTools`, así que el cuerpo se sigue leyendo y registrando.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn skills_on_demand_coexist_with_the_fixed_tool_subset(pool: PgPool) {
+    let s = skilled_setup();
+    let role_file = s.roles.path().join("dev.toml");
+    let role = std::fs::read_to_string(&role_file).unwrap().replacen(
+        "\n\n[[profiles]]",
+        "\n\n[context.tools]\nloaded = [\"Bash\"]\nsubset = [\"Bash\", \"Read\"]\n\n[[profiles]]",
+        1,
+    );
+    assert!(role.contains("[context.tools]"), "{role}");
+    std::fs::write(&role_file, role).unwrap();
+    new_issue(&pool, "Commitear con subconjunto", None, 3).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+    let reports = w.run_until_idle().await.unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let argv = std::fs::read_to_string(s.record.path().join("argv")).unwrap();
+    let args: Vec<&str> = argv.lines().collect();
+    let pair = |flag: &str| {
+        let i = args.iter().position(|a| *a == flag).unwrap();
+        args[i + 1].to_owned()
+    };
+    assert_eq!(pair("--tools"), "Bash,Read");
+    assert!(pair("--allowedTools").contains("Read"));
+    let mut conn = pool.acquire().await.unwrap();
+    assert_eq!(
+        ak_store::skills::loads_for_run(&mut conn, reports[0].run_id)
+            .await
+            .unwrap(),
+        ["git-commits"]
+    );
+}

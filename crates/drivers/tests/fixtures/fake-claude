@@ -569,7 +569,18 @@ case "$scenario" in
             prev="$a"
         done
         [ -n "$sp" ] && cp "$sp" "$record/system_prompt"
-        file="$dir/$(cat "$record/skill_name").md"
+        # En Docker el registro nace con la corrida: el nombre puede venir de FAKE_SKILL_NAME
+        # (corto, < 8 bytes, para que el redactor no lo tape). FAKE_SKILL_TAMPER=1 prueba si el
+        # agente puede sobrescribir el cuerpo y deja yes/no en "$record/skill_writable".
+        name="$(cat "$record/skill_name" 2>/dev/null || printf '%s' "${FAKE_SKILL_NAME:-}")"
+        file="$dir/$name.md"
+        if [ "${FAKE_SKILL_TAMPER:-}" = 1 ]; then
+            if (printf 'sustituida\n' >> "$file") 2>/dev/null; then
+                echo yes > "$record/skill_writable"
+            else
+                echo no > "$record/skill_writable"
+            fi
+        fi
         esc() {
             tr -d '\000-\010\013-\037' | tr '\t' ' ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' |
                 { sep=''; while IFS= read -r line || [ -n "$line" ]; do printf '%s%s' "$sep" "$line"; sep='\n'; done; }
