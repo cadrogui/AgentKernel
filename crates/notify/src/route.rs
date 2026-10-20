@@ -2,7 +2,7 @@
 //!
 //! - Tiempo real: `agent.state_changed` hacia `waiting` (cualquier motivo), `done` o `failed`
 //!   (la primera falla de su clave de fatiga), `run.stalled`, `run.concerns` y
-//!   `run.agent_blocked` (estado declarado, E7-S7), `role.paused`, `role.resumed`,
+//!   `run.agent_blocked` (estado declarado, E7-S7; también con clave de fatiga), `role.paused`, `role.resumed`,
 //!   `worker.missing`, `worker.back`, `quota.failover` y `quota.failover_denied` (E4-S7) y
 //!   los prefijos de tiempo real del canal (incidentes, aprobaciones, breakers).
 //! - Tiempo real también si la plataforma lo pide con `payload.notify = "realtime"`, solo en
@@ -33,6 +33,9 @@ const REALTIME_KINDS: &[&str] = &[
     "quota.failover_denied",
 ];
 
+/// Avisos de estado declarado con clave de fatiga (`payload.fatigue`, la pone la base).
+const DECLARED_KINDS: &[&str] = &["run.concerns", "run.agent_blocked"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
     Realtime,
@@ -56,6 +59,10 @@ pub fn route(event: &Event, realtime_prefixes: &[String]) -> Route {
             Some("failed") => Route::Realtime,
             _ => Route::Digest,
         };
+    }
+    // Estado declarado (E7-S7): el primero de su clave en tiempo real, los repetidos al digest.
+    if DECLARED_KINDS.contains(&kind) && fatigue_repeats(event) > 0 {
+        return Route::Fatigued;
     }
     if kind == "run.checkpoint" {
         return Route::Edit;
@@ -164,6 +171,27 @@ mod tests {
         assert_eq!(state("failed", 0), Route::Realtime);
         assert_eq!(state("failed", 1), Route::Fatigued);
         assert_eq!(state("raro", 0), Route::Digest);
+    }
+
+    /// E7-S7: el estado declarado sale en tiempo real la primera vez de su clave; los
+    /// repetidos van al digest como contador, igual que una falla.
+    #[test]
+    fn declared_notices_route_by_fatigue() {
+        let p = prefixes();
+        for kind in ["run.concerns", "run.agent_blocked"] {
+            let notice = |payload| route(&event(kind, payload), &p);
+            assert_eq!(notice(json!({})), Route::Realtime, "{kind}");
+            assert_eq!(
+                notice(json!({ "fatigue": { "repeats": 0 } })),
+                Route::Realtime,
+                "{kind}"
+            );
+            assert_eq!(
+                notice(json!({ "fatigue": { "repeats": 2 } })),
+                Route::Fatigued,
+                "{kind}"
+            );
+        }
     }
 
     #[test]

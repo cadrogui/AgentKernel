@@ -252,6 +252,18 @@ async fn blocked_skips_the_verifier_counts_attempts_and_trips_the_breaker(pool: 
         1
     );
     assert_eq!(metric(&w, "blocked"), 3);
+    // Clave de fatiga (E7-S7): el primero en tiempo real, los repetidos al digest.
+    let repeats: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT (payload->'fatigue'->>'repeats')::int8, payload->>'failure_class' FROM events
+         WHERE kind = 'run.agent_blocked' ORDER BY seq",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        repeats,
+        [0, 1, 2].map(|n| (n, "run_agent_blocked".to_owned()))
+    );
     // El motivo vuelve al agente como dato en el wake siguiente.
     let l2 = std::fs::read_to_string(
         ak_worker::RunPaths::new(s.workspaces.path(), reports[1].run_id)
@@ -407,4 +419,46 @@ async fn a_breaker_reset_starts_without_the_previous_handoff(pool: PgPool) {
     assert_eq!(reason.as_deref(), Some("disabled"));
     let text = l2(run);
     assert!(!text.contains("~~~~ dato:handoff"), "{text}");
+}
+
+/// E7-S7: los reparos repetidos del rol llevan clave de fatiga. El `done` que aprueba un reparo
+/// no la libera (si no, nunca habría repetición); un `done` sin reparos, sí.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn repeated_concerns_are_fatigued_until_a_clean_done(pool: PgPool) {
+    let concerns = declared(
+        "",
+        "Hecho.\\nAK-STATUS: done_with_concerns — sin tests de carga",
+    );
+    let clean = declared("", "Hecho.\\nAK-STATUS: done");
+    let mut with_concerns = worker(&pool, concerns.config.clone()).await;
+    let mut without = worker(&pool, clean.config.clone()).await;
+    let fatigue = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT (payload->'fatigue'->>'repeats')::int8 FROM events
+             WHERE kind = 'run.concerns' ORDER BY seq DESC LIMIT 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+
+    for (title, expected) in [("Uno", 0), ("Dos", 1)] {
+        let id = new_issue(&pool, title, Some("true"), 3).await;
+        assert_eq!(with_concerns.run_until_idle().await.unwrap().len(), 1);
+        assert_eq!(issue(&pool, id).await.state, IssueState::Done);
+        assert_eq!(fatigue().await, expected, "{title}");
+    }
+    let id = new_issue(&pool, "Sin reparos", Some("true"), 3).await;
+    assert_eq!(without.run_until_idle().await.unwrap().len(), 1);
+    assert_eq!(issue(&pool, id).await.state, IssueState::Done);
+    new_issue(&pool, "Tres", Some("true"), 3).await;
+    assert_eq!(with_concerns.run_until_idle().await.unwrap().len(), 1);
+    assert_eq!(fatigue().await, 0, "un done limpio liberó la clave");
+    let class: String = sqlx::query_scalar(
+        "SELECT payload->>'failure_class' FROM events WHERE kind = 'run.concerns' LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(class, "run_concerns");
 }
