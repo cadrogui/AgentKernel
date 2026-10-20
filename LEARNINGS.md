@@ -1772,3 +1772,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: un hecho que dice "el cache quedó escrito" se prueba con el ledger (asiento con prompt > 0), no con una marca que se pone antes de la llamada al modelo.
 - Trigger: una consulta de "corrida anterior", "rol caliente" o "último uso" sobre `runs` que filtra por `l0_hash`/`prefix_hash` sin mirar `ledger_entries`.
 - Aplicaciones: 1 (QA E10-S4)
+
+### L-810 · Un `\` al final de línea dentro de un string de Python no llega al archivo · 2026-10-20 · estado: ACTIVA
+- Síntoma (E12-S5): al agregar con `python3 - <<'EOF'` una regla de L0 escrita como string de Rust con continuaciones `\` + salto de línea, el `.rs` quedó con todo en una línea y espacios de sangría dentro del texto, y los `\n` del heading también se perdieron.
+- Causa raíz: en un string de Python sin `r`, `\` + salto de línea es continuación de línea de Python: se borra antes de escribir. Copié la sintaxis de Rust dentro de un literal de otro lenguaje.
+- Regla: los textos multilínea de Rust (strings con `\`, escapes, JSON) se escriben con Edit/Write, no por un script de Python; si hace falta Python, el bloque va en un string `r"""..."""` y se revisa el resultado con `grep -n` antes de compilar.
+- Trigger: una edición mecánica por Python que inserta un literal de string de Rust con `\` o `\n`.
+- Aplicaciones: 1 (E12-S5)
+
+### L-811 · Un `replace` de Python sin `assert` no hizo nada tras integrar main y el error salió lejos · 2026-10-20 · estado: ACTIVA
+- Síntoma (E12-S5): tras `git merge main` (E10-S4 agregó `cache_hit_threshold_pct` a `RoleContext`), mi script cambió `providers.rs` pero no `role.rs`: los patrones de `role.rs` ya no coincidían y `str.replace` no avisó. El build falló después con `no field world`.
+- Causa raíz: `str.replace` devuelve el texto igual si no encuentra el patrón; el script no comprobaba que cada reemplazo ocurriera exactamente una vez, y el archivo había cambiado por el merge.
+- Regla: todo reemplazo de un script de edición va por una función que hace `assert s.count(a) == 1` antes de reemplazar; después de integrar main, releer los archivos que se van a editar en vez de usar los patrones de antes del merge.
+- Trigger: una edición mecánica con `python3 - <<'EOF'` sobre archivos que acaban de cambiar por un merge.
+- Aplicaciones: 1 (E12-S5)

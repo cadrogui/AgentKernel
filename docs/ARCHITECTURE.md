@@ -118,7 +118,7 @@ Para el MVP, `ak-server` y `ak-worker` son dos binarios de un monolito modular (
 | Scheduler | `crates/scheduler` | Rust | Cola con leases, prioridad, bulkheads, agrupación por TTL de rol, "cero wakes sin trabajo" | Competing Consumers, Strategy (TTL) | 1–2 |
 | Políticas y broker | `crates/policy`, `crates/broker` | Rust | Clasificar riesgo R0–R3, decidir con Cedar, saga de aprobación, credenciales efímeras | PDP/PEP, Specification, Process Manager, Object-capability | 1 |
 | Ledger | `crates/ledger` | Rust | Uso canónico, tokens ponderados, precios versionados, presupuestos, circuit breaker | Append-only ledger, Token Bucket, Circuit Breaker | 1 |
-| Modelo del mundo | `crates/worldmodel` | Rust | Grafo tipado (servicio, repo, entorno, deploy, incidente, decisión) proyectado desde el event log | CQRS read model | 2 |
+| Modelo del mundo | `crates/worldmodel` | Rust | Grafo tipado (servicio, repo, entorno, deploy, incidente, decisión, procedimiento) proyectado desde el event log, con procedencia (§8.14, ADR-0067) | CQRS read model | 2 |
 | API | `crates/api` | Rust (axum, utoipa) | Contrato OpenAPI para UI, canales y CLI; auth | Hexagonal (puerto primario) | 1 |
 | Hooks salientes | `crates/hooks` | Rust (reqwest + rustls) | Entregar eventos `issue.*`, `run.*`, `approval.*`, `objective.*` a webhooks que registró un humano: firma HMAC, orden por suscripción, reintentos con backoff, DLQ, guarda SSRF (ADR-0032) | Transactional Outbox, Retry con DLQ | 2 |
 | CLI | `crates/cli` (`akctl`) | Rust | Operación por la API v1 con una key, aprobaciones autenticadas, administración de keys con el rol administrativo, `policy check` para el PEP del sandbox (ADR-0024) | Command | 1 |
@@ -553,6 +553,15 @@ Más restrictivo gana: basta un presupuesto agotado (tenant, objetivo o rol) par
 - Corre si el último `model.retirement_checked` tiene más de `AK_RETIREMENT_INTERVAL_SECS` (604800); mira cada `AK_RETIREMENT_TICK_SECS` (3600), lo que cubre la ventana perdida. `AK_RETIREMENT_CHECK=off` la apaga. https sin redirecciones, tope de 2 MiB por `Content-Length` y en streaming; `file://` solo con `AK_RETIREMENT_ALLOW_FILE=true`.
 - Eventos (internos, tenant interno, regla `ignore` en el router; los ve el canal): `model.retirement_scheduled` (dedupe `modelo:fecha:notify`; `notify = realtime` con ≤ 30 días, `digest` si falta más; solo modelos no activos o a ≤ 30 días), `model.retirement_check_failed` (dedupe por episodio = seq del último `checked`; motivos `not_configured`, `source_unavailable`, `unknown_format`, `config`) y `model.retirement_checked` (solo si se leyó la fuente).
 - Slack trata `payload.notify = "realtime"` como tiempo real solo en eventos `internal` de `model.*`. Nunca escribe en `policies/` ni `roles/`.
+
+### 8.14 Modelo del mundo (E12-S5, ADR-0067)
+- Proyección del log (CQRS read model) en `world_nodes` / `world_edges`, escrita solo por el consumidor `worldmodel` (`ak_worldmodel::WorldConsumer`, en `ak-server serve`). Nodos `service`, `repo`, `env`, `deploy`, `incident`, `decision`, `procedure`; aristas `of`, `in`, `runs_in`, `affects`, `deploys_to`, `depends_on`, `built_from`, `about`, `applies_to` (`ak_domain::world::Rel::allows`).
+- Procedencia en cada fila: `event_id`, `seq`, `occurred_at` y `via` (kind del evento; `world.asserted` = lo afirmó un agente). Nodo = último escritor por `seq`; arista = primera evidencia. Sin texto libre de terceros: solo claves validadas y valores de un conjunto cerrado.
+- Fuentes v1: `deploy.*` (internal), `alert.*` (alertmanager/grafana), `push`/`pr.closed` merged y `deployment_status.success|failure|error` (github), `world.asserted` (internal). Otro `source` con el mismo kind se salta.
+- Reconstrucción: `ak_worldmodel::rebuild` / `ak-server world-rebuild`; `ak_worldmodel::digest` es igual al de la incremental.
+- `world.assert`: líneas `AK-WORLD-ASSERT: <json>` del texto final, validadas por el worker (≤ 5 por corrida) → `world.asserted` o `world.assert_rejected` (solo motivo). Solo roles con `[context] world = true`.
+- `world.query`: extracto en L2 (`dato:mundo`, ≤ 2400 caracteres, `ev:<id>` por línea) para roles con el flag; API `GET /v1/world/neighborhood`, `/v1/world/services/{name}/last-healthy-deploy`, `/v1/world/services/{name}/incidents`; `akctl world node|last-healthy|incidents`.
+- Topes: 200 deploys y 200 incidentes por servicio, 1000 decisiones y 500 procedimientos por tenant, 2000 nodos de identidad por tipo; retención de 30 días solo como filtro del extracto.
 
 ## 9. Políticas de tokens
 
