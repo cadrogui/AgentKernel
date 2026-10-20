@@ -620,13 +620,14 @@ async fn catalog_is_human_only_and_decides_risk_and_scope(pool: PgPool) {
             .unwrap(),
         "sin cambios no hay evento"
     );
-    let err =
-        sqlx::query("SELECT * FROM issue_credential($1, 'github-dev', $2, '{p}', 3600, NULL)")
-            .bind(run.as_uuid())
-            .bind(&digest)
-            .execute(&env.app)
-            .await
-            .unwrap_err();
+    let err = sqlx::query(
+        "SELECT * FROM issue_credential($1, 'github-dev', $2, '{p}', 3600, NULL, NULL)",
+    )
+    .bind(run.as_uuid())
+    .bind(&digest)
+    .execute(&env.app)
+    .await
+    .unwrap_err();
     assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
     assert_eq!(
         denied(
@@ -833,4 +834,236 @@ async fn env_var_blacklist_matches_the_database(pool: PgPool) {
         panic!("{err:?}")
     };
     assert_eq!(sqlstate(&err).as_deref(), Some("23514"));
+}
+
+const H21_HASH: &str = "abababababababababababababababababababababababababababababababab";
+
+impl Env {
+    /// Otra corrida (con su job) del mismo issue que `run`, arrancada ahora.
+    async fn next_run(&self, run: RunId) -> RunId {
+        let id: Uuid = sqlx::query_scalar(
+            "WITH r AS (SELECT * FROM runs WHERE id = $1),
+                  j AS (INSERT INTO jobs (tenant_id, issue_id, role, max_attempts, state)
+                        SELECT tenant_id, issue_id, role, 3, 'completed' FROM r RETURNING id)
+             INSERT INTO runs (tenant_id, job_id, issue_id, role, worker_id, issue_state_at_start,
+                started_at)
+             SELECT r.tenant_id, j.id, r.issue_id, r.role, 'w', 'queued', now() FROM r, j
+             RETURNING id",
+        )
+        .bind(run.as_uuid())
+        .fetch_one(&self.owner)
+        .await
+        .unwrap();
+        RunId::from_uuid(id)
+    }
+
+    /// Aprobación R3 concedida por un humano para el issue de `run` (la saga se prueba en
+    /// `ak-scheduler`; acá el dueño la deja `approved` respetando la guarda).
+    async fn approval(&self, run: RunId, risk_reason: &str, use_by_secs: i64) -> Uuid {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO approvals (id, tenant_id, issue_id, run_id, role, env, tool, input,
+                subject, risk_reason, artifact_hash, expires_at)
+             SELECT $1, tenant_id, issue_id, id, role, 'prod', 'Bash', '{\"command\": \"x\"}',
+                'x', $2, $3, now() + interval '1 hour' FROM runs WHERE id = $4",
+        )
+        .bind(id)
+        .bind(risk_reason)
+        .bind(H21_HASH)
+        .bind(run.as_uuid())
+        .execute(&self.owner)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE approvals SET state = 'approved', decided_at = now(), decided_by = 'ana',
+                decided_key_id = gen_random_uuid(), decision = 'approve',
+                use_by = now() + make_interval(secs => $2)
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(use_by_secs as f64)
+        .execute(&self.owner)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn claim(&self, run: RunId) -> Vec<Uuid> {
+        let mut conn = self.app.acquire().await.unwrap();
+        ak_store::approvals::claim_for_run(&mut conn, run)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|a| a.id.as_uuid())
+            .collect()
+    }
+}
+
+fn r3_request<'a>(run: RunId, approval: Uuid, hash: &'a str) -> ak_broker::IssueRequest<'a> {
+    let mut req = request(run, "vault-admin", 3600);
+    req.approval = Some(ak_broker::ApprovalRef {
+        id: approval,
+        artifact_hash: hash,
+    });
+    req
+}
+
+/// H21 D1-D3 (ADR-0062): la credencial R3 sale solo para la corrida que consumió la
+/// aprobación, con el hash y el motivo R3 aprobados, y vence a más tardar en `use_by`. La
+/// aprobación es de un solo uso: otra corrida del mismo issue ya no la puede reclamar ni usar.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn r3_credential_is_bound_to_the_consumed_approval(pool: PgPool) {
+    let env = setup(pool).await;
+    let fake = Arc::new(Fake::default());
+    let broker = env.broker("prod", fake.clone());
+    let asked = env.run("security", 60).await;
+    let approval = env.approval(asked, "secrets", 600).await;
+    let woke = env.next_run(asked).await;
+
+    // Aprobada pero sin entregar a la corrida: no vale (D2).
+    assert_eq!(
+        denied(broker.issue(&r3_request(woke, approval, H21_HASH)).await),
+        "approval_invalid"
+    );
+    assert!(broker.requires_approval("vault-admin").await.unwrap());
+    assert!(!broker.requires_approval("github-dev").await.unwrap());
+
+    // La corrida que pidió no la puede reclamar (arrancó antes de la decisión).
+    assert!(env.claim(asked).await.is_empty());
+    assert_eq!(env.claim(woke).await, vec![approval]);
+    assert_eq!(env.events("approval.consumed").await.len(), 1);
+
+    // Otro hash: no es el artefacto aprobado (D1).
+    let other = "cd".repeat(32);
+    assert_eq!(
+        denied(broker.issue(&r3_request(woke, approval, &other)).await),
+        "approval_invalid"
+    );
+    let cred = broker
+        .issue(&r3_request(woke, approval, H21_HASH))
+        .await
+        .unwrap();
+    let (hash, approval_id, within): (Option<String>, Option<Uuid>, bool) = sqlx::query_as(
+        "SELECT c.approval_hash, c.approval_id, c.expires_at <= a.use_by
+         FROM credentials_issued c JOIN approvals a ON a.id = c.approval_id WHERE c.id = $1",
+    )
+    .bind(cred.id())
+    .fetch_one(&env.owner)
+    .await
+    .unwrap();
+    assert_eq!(hash.as_deref(), Some(H21_HASH));
+    assert_eq!(approval_id, Some(approval));
+    // vault-admin vive 900 s y `use_by` está a 600 s: manda `use_by` (D3).
+    assert!(within);
+    let issued = env.events("credential.issued").await;
+    assert_eq!(issued.last().unwrap()["approval_hash"], H21_HASH);
+
+    // Una R0 con la aprobación no la guarda: solo una R3 lleva aprobación.
+    let mut ro = request(woke, "aws-readonly", 3600);
+    ro.approval = Some(ak_broker::ApprovalRef {
+        id: approval,
+        artifact_hash: H21_HASH,
+    });
+    let ro = broker.issue(&ro).await.unwrap();
+    let (ro_approval, ro_hash): (Option<Uuid>, Option<String>) =
+        sqlx::query_as("SELECT approval_id, approval_hash FROM credentials_issued WHERE id = $1")
+            .bind(ro.id())
+            .fetch_one(&env.owner)
+            .await
+            .unwrap();
+    assert_eq!((ro_approval, ro_hash), (None, None));
+
+    // Un solo uso: la corrida siguiente del mismo issue ni la reclama ni la usa.
+    env.end_run(woke).await;
+    let later = env.next_run(asked).await;
+    assert!(env.claim(later).await.is_empty());
+    assert_eq!(
+        denied(broker.issue(&r3_request(later, approval, H21_HASH)).await),
+        "approval_invalid"
+    );
+    let state: String = sqlx::query_scalar("SELECT state::text FROM approvals WHERE id = $1")
+        .bind(approval)
+        .fetch_one(&env.owner)
+        .await
+        .unwrap();
+    assert_eq!(state, "consumed");
+}
+
+/// D1: una aprobación de otro motivo R3 (IAM) no abre una credencial de secretos; y una
+/// ventana de uso vencida tampoco se puede reclamar.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn r3_credential_needs_the_same_reason_and_a_live_window(pool: PgPool) {
+    let env = setup(pool).await;
+    let broker = env.broker("prod", Arc::new(Fake::default()));
+    let asked = env.run("security", 60).await;
+    let approval = env.approval(asked, "iam", 600).await;
+    let woke = env.next_run(asked).await;
+    assert_eq!(env.claim(woke).await, vec![approval]);
+    assert_eq!(
+        denied(broker.issue(&r3_request(woke, approval, H21_HASH)).await),
+        "approval_invalid"
+    );
+
+    let asked = env.run("security", 60).await;
+    let approval = env.approval(asked, "secrets", 1).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let woke = env.next_run(asked).await;
+    assert!(env.claim(woke).await.is_empty());
+    assert_eq!(
+        denied(broker.issue(&r3_request(woke, approval, H21_HASH)).await),
+        "approval_invalid"
+    );
+}
+
+/// La guarda vale también para el dueño (L-067): el consumo solo sale de `approved`, hacia una
+/// corrida viva del issue posterior a la decisión, y `consumed` es terminal.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn approval_consumption_is_guarded_even_for_the_owner(pool: PgPool) {
+    let env = setup(pool).await;
+    let asked = env.run("security", 60).await;
+    let approval = env.approval(asked, "secrets", 600).await;
+    let other_issue = env.run("security", 0).await;
+    let woke = env.next_run(asked).await;
+    let consume = |run: RunId| {
+        format!(
+            "UPDATE approvals SET state = 'consumed', consumed_run_id = '{}' WHERE id = '{approval}'",
+            run.as_uuid()
+        )
+    };
+    for statement in [
+        consume(asked),
+        consume(other_issue),
+        format!(
+            "UPDATE approvals SET consumed_run_id = '{}' WHERE id = '{approval}'",
+            woke.as_uuid()
+        ),
+    ] {
+        let err = sqlx::query(&statement)
+            .execute(&env.owner)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(sqlstate(&err).as_deref(), Some("42501" | "23514")),
+            "{statement}: {err}"
+        );
+    }
+    // La app no escribe la tabla.
+    let err = sqlx::query(&consume(woke))
+        .execute(&env.app)
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
+    sqlx::query(&consume(woke))
+        .execute(&env.owner)
+        .await
+        .unwrap();
+    for to in ["approved", "superseded", "consumed"] {
+        let err = sqlx::query(&format!(
+            "UPDATE approvals SET state = '{to}' WHERE id = '{approval}'"
+        ))
+        .execute(&env.owner)
+        .await
+        .unwrap_err();
+        assert_eq!(sqlstate(&err).as_deref(), Some("23514"), "{to}: {err}");
+    }
 }
