@@ -2150,3 +2150,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: al resolver, tomar la versión de main y reinsertar la frase propia con un `replace` con `assert` sobre un ancla de main (L-811), nunca elegir un lado. A futuro, conviene partir ese párrafo en una lista de una variable por línea (propuesta para el coordinador).
 - Trigger: conflicto en `README.md` sobre "Variables del worker".
 - Aplicaciones: 1 (E11-S2)
+
+### L-962 · `cancel_flag_kills_the_group_and_keeps_partial_usage` cancelaba con un temporizador de 3 s · 2026-10-20 · estado: ACTIVA
+- Síntoma (validación de E11-S2): con la máquina cargada, `just test` falló en `crates/drivers/tests/claude_cli.rs` con `usage.turns.len() == 0`: la cancelación llegó antes de que el falso emitiera su turno. Solo pasaba bajo carga; aislado pasa siempre.
+- Causa raíz: el test disparaba la carrera con un `sleep(3 s)` desde el inicio, lo que la convención de tests de tiempo prohíbe (L-630); el `3 s y no 1 s` de L-062 solo corría el umbral.
+- Regla: cancelar desde un hito del flujo: el falso deja `grandchild_pid` después de emitir el stream; el test espera ese archivo (tope 20 s) y recién ahí cancela.
+- Trigger: un `thread::sleep` antes de `cancel()` o de un kill en un test.
+- Aplicaciones: 1 (E11-S2)
