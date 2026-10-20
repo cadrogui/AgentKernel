@@ -1,0 +1,33 @@
+# Ejecución nocturna opcional del harness de evals (E13-S1, ADR-0063). Siempre con el `claude`
+# FALSO (perfil fake-host): nunca un modelo real en CI. Falla si la dispersión de tokens entre
+# repeticiones supera el 10%; el reporte queda como artefacto.
+name: evals-nightly
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  evals:
+    name: just evals fake-host
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.92"
+      - uses: Swatinem/rust-cache@v2
+      - uses: extractions/setup-just@v2
+      - name: evals
+        run: just evals fake-host
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evals-fake-host
+          path: docs/evals/reports/
+          if-no-files-found: ignore

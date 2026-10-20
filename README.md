@@ -47,6 +47,10 @@ Primer uso de un clon (requiere Docker en marcha): `just install-hooks`, luego `
 
 `just demo` levanta la base, migra, crea una key de la demo con el rol administrativo, arranca `ak-server` en un puerto libre, crea un issue con `akctl` (por la API), corre `ak-worker --until-idle` con el `claude` **falso** (`crates/drivers/tests/fixtures/fake-claude`, rol fixture de `crates/ak-worker/tests/fixtures/roles/`) y muestra `akctl status`: el issue queda `done`, la corrida `finished` y el ledger con sus asientos. Al salir apaga el server y revoca la key. No llama a ningún modelo.
 
+## Evals (E13-S1, ADR-0063)
+
+`just evals <perfil>` corre `evals/profiles/<perfil>.toml` sobre el set fijo de `evals/issues/` con la plataforma real (worker, verificadores, ledger) en una base `ak_evals_*` propia que se borra al terminar, y deja `docs/evals/reports/<perfil>.json` y `.md` con, por rol, casos, entregados, tasa de éxito, tokens ponderados por issue entregado (tabla congelada `evals/baseline/prices.toml`), dispersión entre repeticiones, wakes ociosos y la diferencia contra `evals/baseline/baseline.toml` (cuando E0-S5 lo escriba). `fake-host` y `fake-docker` usan el `claude` **falso**; la CLI real exige `claude = "cli"` en el perfil, `AK_EVALS_ALLOW_REAL_MODEL=1` y `AK_EVALS_CLAUDE_BIN`. Detalle en `docs/evals/README.md`.
+
 ## `akctl` (E9-S2, ADR-0024)
 
 Lecturas y operaciones van por la API con una key (`AK_API_URL`, por defecto `http://127.0.0.1:8080`, y `AK_API_KEY`): misma auth, scopes, tenant y auditoría que cualquier cliente. La administración de keys va directo a la base con el rol administrativo `agentkernel_admin` (`AK_ADMIN_DATABASE_URL`; tenant `AK_TENANT_ID`, por defecto el interno), el único que puede crear o revocar keys. `--json` en cualquier posición (en `events replay`, una línea JSON por evento).

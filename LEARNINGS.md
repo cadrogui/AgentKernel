@@ -1737,6 +1737,35 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: agregar `mod <x>;` a `crates/scheduler/src/lib.rs`, `crates/ak-worker/src/lib.rs` u otro archivo de más de 1000 líneas.
 - Aplicaciones: 1 (E10-S4)
 
+### L-740 · Un `sed` con un patrón genérico cambió también otras recetas del justfile · 2026-10-20 · estado: ACTIVA
+- Síntoma (E13-S1): para bajar el nivel de log de `just evals` usé `sed -i 's/RUST_LOG="${RUST_LOG:-warn}" \\$/.../'` y cambió también la línea del server y del worker de `_demo`. Se vio en el `git diff` y se revirtió por número de línea.
+- Causa raíz: el patrón describía una forma de línea que el justfile repite en varias recetas, no la línea que quería cambiar.
+- Regla: en archivos con bloques repetidos (justfile, CI, CLAUDE.md), editar con Edit o con un `python3` que haga `assert old in s` sobre un fragmento único con contexto; tras cualquier `sed -i`, mirar `git diff` del archivo antes de seguir.
+- Trigger: `sed -i` sobre `justfile`, workflows o docs con líneas parecidas.
+- Aplicaciones: 1 (E13-S1)
+
+### L-741 · La imagen base compartida `ak-sandbox:dev` puede ser vieja para la rama · 2026-10-20 · estado: ACTIVA
+- Síntoma (E13-S1): el test `#[ignore]` de docker falló con `la imagen ... no trae /usr/local/bin/ak-sandbox-hook`: `just sandbox-test-image` reusa `ak-sandbox:dev` si existe, y la de la máquina era anterior a E3-S6.
+- Causa raíz: `sandbox-test-image` solo construye la base si falta; nunca comprueba que esté al día con `infra/sandbox/` de la rama.
+- Regla: para `just test-sandbox` en un worktree, construir la base propia (`scripts/sandbox-build.sh ak-sandbox:<historia>`) y exportar `AK_SANDBOX_BASE_IMAGE=ak-sandbox:<historia>`; borrarla al terminar. No reconstruir `ak-sandbox:dev` (la usan otros).
+- Trigger: un error de sonda del `DockerLauncher::check` (hook o `ak-pep` ausentes) en un test de docker.
+- Aplicaciones: 1 (E13-S1)
+
+### L-742 · Exportar `AK_OPERATOR_DATABASE_URL` sin su usuario LOGIN tumba `just demo` · 2026-10-20 · estado: ACTIVA
+- Síntoma (E13-S1): `just demo` falló con `password authentication failed for user "agentkernel_operator"`: mi script de entorno exportaba esa URL "por las dudas" y `ak-server serve` intenta conectarse con ella si está definida.
+- Causa raíz: `db-up` crea solo `agentkernel_app` y `agentkernel_admin`; `agentkernel_operator` es un rol NOLOGIN. Copié el patrón de las URLs sin verificar que existiera el usuario.
+- Regla: el script de entorno de un worktree exporta solo las tres URLs de la regla 3 (dueño, app, admin); la del operador únicamente si el test o la receta lo pide y con un usuario LOGIN creado a mano.
+- Trigger: un `password authentication failed` de un rol que `db-app-user.sh` no crea.
+- Aplicaciones: 1 (E13-S1)
+
+
+### L-760 · Una lista negra de flags deja pasar los peligrosos que nadie listó · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA E13-S1): `RESERVED_FLAGS` de `ak-evals` reservaba binario, roles y URLs de base, pero un perfil podía fijar `AK_DOCKER_BIN` (el worker ejecuta ese binario), `AK_CREDENTIALS_DIR` (credenciales estáticas, contra el ADR), `AK_GITHUB_TOKEN`/`AK_GITHUB_API_URL` (destino real), pisar `AK_ROUTING_FILE`/`AK_POLICIES_DIR`/`AK_ENV` que el propio harness fija, y un perfil falso podía elegir `AK_SANDBOX_IMAGE`. Además el nombre del perfil (hasta 64) pasaba a un identificador de base que Postgres trunca a 63 bytes, y un baseline sin `set_sha256` se comparaba sin aviso.
+- Causa raíz: la lista se escribió desde "lo que fija el harness" y no desde "todo lo que el worker lee" (`grep -rhoE '"AK_[A-Z0-9_]+"'` sobre worker, drivers y supervisor).
+- Regla: al filtrar variables que llegan a un componente, partir del inventario completo de lo que lee (grep) y clasificar cada una; prohibir por patrón `_URL`, `TOKEN`, `SECRET`, `PASSWORD`; un identificador SQL armado con datos de entrada lleva tope de longitud; una comparación sin huella declarada es una advertencia, no un silencio.
+- Trigger: una constante `RESERVED_*`/denylist de variables de entorno, o un `format!("CREATE DATABASE {..}")`.
+- Aplicaciones: 1 (QA E13-S1)
+
 ### L-770 · Una corrida que registró el prefijo y no llegó al modelo contaba como cache caliente · 2026-10-20 · estado: ACTIVA
 - Síntoma (QA de E10-S4): `run_facts` tomaba como "anterior" la última corrida del rol con `prefix_hash`, aunque hubiera fallado antes del modelo (sandbox, presupuesto) y no tuviera asientos. La siguiente salía sin motivos ("debería haber pegado") con el cache frío.
 - Causa raíz: `prefix_hash` se fija al compilar, antes de mandar nada; "compiló el prefijo" no es "escribió el cache".
