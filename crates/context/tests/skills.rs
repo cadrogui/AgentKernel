@@ -140,6 +140,12 @@ fn l0_does_not_depend_on_skill_order_nor_on_bodies() {
         .pin_l0(&RoleContext::load_file(&path2).unwrap())
         .unwrap();
     assert_ne!(desc_changed.hash, ordered.hash);
+    // El diagnóstico de cache (E10-S4) atribuye la deriva a la sección del índice.
+    let divergence = ordered
+        .layer
+        .divergence(&desc_changed.layer, ak_domain::PrefixLayer::L0)
+        .unwrap();
+    assert_eq!(divergence.section.as_deref(), Some("skills"));
     // El fixture versionado tiene otro charter y herramientas: solo se compara consigo mismo.
     assert_eq!(base.hash, compiler.pin_l0(&skilled()).unwrap().hash);
 }
