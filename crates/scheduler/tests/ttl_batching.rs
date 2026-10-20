@@ -102,19 +102,50 @@ async fn take(scheduler: &Scheduler, role: &str) -> Option<Lease> {
         .unwrap()
 }
 
-/// Corrida completa que compiló y mandó su L0 (`l0_hash`): calienta el cache del rol.
-async fn warm_run(pool: &PgPool, scheduler: &Scheduler, tenant: TenantId, role: &str, l0: bool) {
+/// Hasta dónde llegó una corrida completa del rol.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reached {
+    /// Falló antes de compilar: sin `l0_hash`.
+    Nothing,
+    /// Compiló su L0 y no llegó al modelo (sandbox, presupuesto): sin asiento (H26, L-770).
+    Compiled,
+    /// Compiló y llegó al modelo (asiento con prompt > 0): calienta el cache del rol.
+    Model,
+}
+
+async fn warm_run(
+    pool: &PgPool,
+    scheduler: &Scheduler,
+    tenant: TenantId,
+    role: &str,
+    reached: Reached,
+) {
     issue(pool, tenant, role, Severity::High, false).await;
     scheduler.schedule_actionable().await.unwrap();
     let lease = take(scheduler, role)
         .await
         .expect("urgente sale de inmediato");
     scheduler.start_run(&lease).await.unwrap();
-    if l0 {
+    if reached != Reached::Nothing {
         let mut conn = pool.acquire().await.unwrap();
         runs::set_l0_hash(&mut conn, lease.run_id, L0)
             .await
             .unwrap();
+    }
+    if reached == Reached::Model {
+        sqlx::query(
+            "INSERT INTO ledger_entries (tenant_id, run_id, role, profile, provider, model,
+                input_tokens, cache_write_tokens, cache_write_ttl, cache_read_tokens,
+                output_tokens, weighted_tokens, cost_micros, unpriced, price_version)
+             VALUES ($1, $2, $3, 'p', 'subscription', 'm', 100, 900, '1h', 0, 10, 1000, 0,
+                false, 't')",
+        )
+        .bind(tenant.as_uuid())
+        .bind(lease.run_id.as_uuid())
+        .bind(role)
+        .execute(pool)
+        .await
+        .unwrap();
     }
     scheduler
         .finish(&lease, JobOutcome::Completed)
@@ -150,7 +181,7 @@ async fn auto_policy_follows_the_mean_gap_between_wakes(pool: PgPool) {
 
     for _ in 0..4 {
         for role in ["dev", "fixed"] {
-            warm_run(&app, &scheduler, tenant, role, true).await;
+            warm_run(&app, &scheduler, tenant, role, Reached::Model).await;
         }
         clock.advance(20 * MINUTE);
     }
@@ -167,7 +198,7 @@ async fn auto_policy_follows_the_mean_gap_between_wakes(pool: PgPool) {
     // Ráfagas cada 2 h: dentro de la ráfaga no se mide, entre ráfagas sí.
     for _ in 0..3 {
         for _ in 0..3 {
-            warm_run(&app, &scheduler, tenant, "sre", true).await;
+            warm_run(&app, &scheduler, tenant, "sre", Reached::Model).await;
             clock.advance(Duration::from_secs(5));
         }
         clock.advance(120 * MINUTE);
@@ -183,7 +214,8 @@ async fn auto_policy_follows_the_mean_gap_between_wakes(pool: PgPool) {
 }
 
 /// Criterio 2: rol caliente (último uso hace 10 min con TTL 1 h) y un job no urgente: sale de
-/// inmediato. Una corrida sin `l0_hash` no calentó nada, y con TTL de 5 min el cache ya venció.
+/// inmediato. Una corrida sin `l0_hash` no calentó nada, tampoco una que compiló y no llegó al
+/// modelo (sin asiento, H26), y con TTL de 5 min el cache ya venció.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn warm_role_dispatches_non_urgent_work_at_once(pool: PgPool) {
     let app = app_pool(&pool, 4).await;
@@ -194,6 +226,7 @@ async fn warm_role_dispatches_non_urgent_work_at_once(pool: PgPool) {
         &[
             ("dev", hour),
             ("nol0", hour),
+            ("nomodel", hour),
             (
                 "short",
                 policy(TtlPolicy::FiveMinutes, Duration::from_secs(3600), 3),
@@ -201,19 +234,24 @@ async fn warm_role_dispatches_non_urgent_work_at_once(pool: PgPool) {
         ],
     )
     .await;
-    warm_run(&app, &scheduler, tenant, "dev", true).await;
-    warm_run(&app, &scheduler, tenant, "nol0", false).await;
-    warm_run(&app, &scheduler, tenant, "short", true).await;
+    warm_run(&app, &scheduler, tenant, "dev", Reached::Model).await;
+    warm_run(&app, &scheduler, tenant, "nol0", Reached::Nothing).await;
+    warm_run(&app, &scheduler, tenant, "nomodel", Reached::Compiled).await;
+    warm_run(&app, &scheduler, tenant, "short", Reached::Model).await;
     clock.advance(10 * MINUTE);
 
-    for role in ["dev", "nol0", "short"] {
+    for role in ["dev", "nol0", "nomodel", "short"] {
         issue(&app, tenant, role, Severity::Normal, false).await;
     }
-    assert_eq!(scheduler.schedule_actionable().await.unwrap().len(), 3);
+    assert_eq!(scheduler.schedule_actionable().await.unwrap().len(), 4);
     assert!(take(&scheduler, "dev").await.is_some(), "caliente: sale ya");
     assert!(
         take(&scheduler, "nol0").await.is_none(),
         "sin l0_hash: frío"
+    );
+    assert!(
+        take(&scheduler, "nomodel").await.is_none(),
+        "compiló y no llegó al modelo: frío"
     );
     assert!(
         take(&scheduler, "short").await.is_none(),
