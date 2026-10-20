@@ -1722,3 +1722,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: en QA con cuota justa, tras una falla de `just test`, repetir aislado lo que falló y correr el resto con `cargo test --workspace --all-targets --no-fail-fast` (más el doc-test y la prueba de mutación de la receta), en vez de repetir `just test` a ciegas.
 - Trigger: `just test` termina con `exit 101` y el conteo de tests es mucho menor que el habitual.
 - Aplicaciones: 1 (QA E3-S4)
+
+### L-740 · Un `sed` con un patrón genérico cambió también otras recetas del justfile · 2026-10-20 · estado: ACTIVA
+- Síntoma (E13-S1): para bajar el nivel de log de `just evals` usé `sed -i 's/RUST_LOG="${RUST_LOG:-warn}" \\$/.../'` y cambió también la línea del server y del worker de `_demo`. Se vio en el `git diff` y se revirtió por número de línea.
+- Causa raíz: el patrón describía una forma de línea que el justfile repite en varias recetas, no la línea que quería cambiar.
+- Regla: en archivos con bloques repetidos (justfile, CI, CLAUDE.md), editar con Edit o con un `python3` que haga `assert old in s` sobre un fragmento único con contexto; tras cualquier `sed -i`, mirar `git diff` del archivo antes de seguir.
+- Trigger: `sed -i` sobre `justfile`, workflows o docs con líneas parecidas.
+- Aplicaciones: 1 (E13-S1)
+
+### L-741 · La imagen base compartida `ak-sandbox:dev` puede ser vieja para la rama · 2026-10-20 · estado: ACTIVA
+- Síntoma (E13-S1): el test `#[ignore]` de docker falló con `la imagen ... no trae /usr/local/bin/ak-sandbox-hook`: `just sandbox-test-image` reusa `ak-sandbox:dev` si existe, y la de la máquina era anterior a E3-S6.
+- Causa raíz: `sandbox-test-image` solo construye la base si falta; nunca comprueba que esté al día con `infra/sandbox/` de la rama.
+- Regla: para `just test-sandbox` en un worktree, construir la base propia (`scripts/sandbox-build.sh ak-sandbox:<historia>`) y exportar `AK_SANDBOX_BASE_IMAGE=ak-sandbox:<historia>`; borrarla al terminar. No reconstruir `ak-sandbox:dev` (la usan otros).
+- Trigger: un error de sonda del `DockerLauncher::check` (hook o `ak-pep` ausentes) en un test de docker.
+- Aplicaciones: 1 (E13-S1)
