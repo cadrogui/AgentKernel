@@ -7,6 +7,7 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -264,11 +265,17 @@ impl ClaudeCodeCli {
         )));
         let limiter_sink = Arc::clone(&limiter);
         let turn_redactor = redactor.clone();
+        // Avance del lector: la gracia tras la salida de la CLI cuenta tiempo SIN leer nada, no
+        // tiempo desde la salida (una línea enorme puede tardar en procesarse, L-725).
+        let lines_read = Arc::new(AtomicU64::new(0));
+        let processing = Arc::new(AtomicBool::new(false));
+        let (lines_sink, processing_sink) = (Arc::clone(&lines_read), Arc::clone(&processing));
         let stdout_reader = thread::spawn(move || {
             let Some(stdout) = stdout else { return };
             let mut trace = trace;
             for (i, line) in BufReader::new(stdout).split(b'\n').enumerate() {
                 let Ok(bytes) = line else { break };
+                processing_sink.store(true, Ordering::SeqCst);
                 if let Some(trace) = trace.as_mut() {
                     // Línea completa redactada antes de recortar y escribir (L-062, inv. 5).
                     trace.line(&bytes);
@@ -297,6 +304,8 @@ impl ClaudeCodeCli {
                         counts: turn.counts,
                     });
                 }
+                lines_sink.fetch_add(1, Ordering::SeqCst);
+                processing_sink.store(false, Ordering::SeqCst);
             }
             if let Some(trace) = trace {
                 trace.finish();
@@ -308,6 +317,8 @@ impl ClaudeCodeCli {
         let mut timed_out = false;
         let mut cancelled = false;
         let mut exited_at: Option<Instant> = None;
+        let mut seen_lines = 0;
+        let mut last_progress = started;
         // El pipe siguió abierto toda la gracia tras la salida: ya se esperó, no se espera más.
         let mut held_open = false;
         let mut last_kill = started;
@@ -331,8 +342,13 @@ impl ClaudeCodeCli {
                 last_kill = Instant::now();
                 kill_group();
             }
+            let read = lines_read.load(Ordering::SeqCst);
+            if read != seen_lines || processing.load(Ordering::SeqCst) {
+                seen_lines = read;
+                last_progress = Instant::now();
+            }
             if let Some(at) = exited_at {
-                if at.elapsed() >= DRAIN_GRACE {
+                if at.max(last_progress).elapsed() >= DRAIN_GRACE {
                     held_open = true;
                     break;
                 }

@@ -1761,7 +1761,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 ### L-725 · Tras la salida de la CLI el driver esperaba el EOF de stdout sin tope · 2026-10-20 · estado: ACTIVA
 - Síntoma: `background_grandchild_with_inherited_stdout_does_not_hold_the_run` tardó 30 s (el timeout de la corrida) bajo carga.
 - Causa raíz: el loop mataba el grupo UNA vez al ver salir la CLI y después esperaba el EOF solo con el tope de la corrida. Un nieto que nacía (fork) cuando llegó el kill, o uno fuera del grupo (`setsid`), retenía el pipe hasta el timeout. Al escribir el test del caso `setsid`, el primer escenario salía antes del `setsid` del nieto y el kill lo alcanzaba: el test pasaba sin el arreglo.
-- Regla: tras la salida de la CLI el kill del grupo se repite (cada 250 ms) y la espera del pipe tiene tope (`DRAIN_GRACE`); después la corrida cierra con lo leído. Un escenario del falso que deja algo fuera del grupo sale recién cuando ese algo confirmó el `setsid` (archivo marcador), y el test se corre sin el arreglo para ver que falla.
+- Regla: tras la salida de la CLI el kill del grupo se repite (cada 250 ms) y la espera del pipe tiene tope (`DRAIN_GRACE`) contado como tiempo SIN avance del lector (líneas leídas o una línea en proceso), no desde la salida: una línea enorme que todavía se procesa no se corta; después la corrida cierra con lo leído. Un escenario del falso que deja algo fuera del grupo sale recién cuando ese algo confirmó el `setsid` (archivo marcador), y el test se corre sin el arreglo para ver que falla.
 - Trigger: cambios en el loop de espera de `claude_cli`, o un escenario del falso con procesos en segundo plano.
 - Aplicaciones: 1 (deuda-1020: escenario `escaped_background`)
 

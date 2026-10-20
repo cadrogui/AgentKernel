@@ -1016,7 +1016,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 
 ### E13 · Evals
 
-### E13-S1 · Harness de evals
+### E13-S1 · Harness de evals (hecha 2026-10-20, ADR-0063)
 - Fase 2 / Sprint 5 · 8 puntos · Depende de: E0-S5, E4-S2, E11-S1
 - Rust, `crates/evals`
 - Patrón: —
