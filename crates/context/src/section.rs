@@ -110,6 +110,9 @@ fn is_dangerous(c: char) -> bool {
                 | '\u{2028}'..='\u{202E}'
                 | '\u{2060}'..='\u{2069}'
                 | '\u{FEFF}'
+                // Etiquetas y selectores de variación suplementarios: invisibles, se usan para
+                // esconder texto que el modelo sí lee ("ASCII smuggling").
+                | '\u{E0000}'..='\u{E01EF}'
         )
 }
 

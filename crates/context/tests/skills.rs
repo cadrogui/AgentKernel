@@ -234,6 +234,36 @@ fn index_over_the_cap_or_too_many_skills_do_not_load() {
 }
 
 #[test]
+fn on_demand_skills_need_read_in_the_fixed_subset() {
+    let base = role_src("\"git-commits\"", "", 4000);
+    let (_d, path) = role_in_tempdir(&format!(
+        "{base}[context.tools]\nloaded = [\"Bash\", \"Edit\"]\n"
+    ));
+    let err = RoleContext::load_file(&path).unwrap_err().to_string();
+    assert!(err.contains("[context.tools].subset"), "{err}");
+    let (_d, path) = role_in_tempdir(&format!(
+        "{base}[context.tools]\nloaded = [\"Bash\"]\nsubset = [\"Bash\", \"Read\"]\n"
+    ));
+    assert!(RoleContext::load_file(&path).is_ok());
+    // Promovidas a L0: no hace falta `Read`.
+    let preloaded = role_src("\"git-commits\"", "\"git-commits\"", 4000);
+    let (_d, path) = role_in_tempdir(&format!(
+        "{preloaded}[context.tools]\nloaded = [\"Bash\"]\n"
+    ));
+    assert!(RoleContext::load_file(&path).is_ok());
+}
+
+#[test]
+fn a_symlinked_skill_dir_does_not_load() {
+    let (dir, path) = role_in_tempdir(&role_src("\"git-commits\"", "", 4000));
+    let skill = dir.path().join("skills/git-commits");
+    let real = dir.path().join("afuera");
+    std::fs::rename(&skill, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &skill).unwrap();
+    assert!(RoleContext::load_file(&path).is_err());
+}
+
+#[test]
 fn a_symlinked_skill_file_does_not_load() {
     let (dir, path) = role_in_tempdir(&role_src("\"git-commits\"", "", 4000));
     let skill = dir.path().join("skills/git-commits/SKILL.md");

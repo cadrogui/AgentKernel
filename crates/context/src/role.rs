@@ -176,6 +176,17 @@ impl RoleContext {
         let skills = load_skills(&file.name, &file.context, &tools, skills_dir).map_err(invalid)?;
         let (tool_selection, max_tool_definition_tokens) =
             tools::validate(&file.name, &tools, file.context.tools).map_err(invalid)?;
+        // Sin búsqueda de herramientas solo existe `subset` (E10-S3): si `Read` queda afuera, los
+        // cuerpos bajo demanda no se pueden leer.
+        if let Some(selection) = &tool_selection
+            && skills.iter().any(|s| !s.preload)
+            && !selection.subset.iter().any(|t| t == "Read")
+        {
+            return Err(invalid(format!(
+                "rol {:?}: las skills bajo demanda se leen con `Read`, que no está en [context.tools].subset",
+                file.name
+            )));
+        }
         Ok(Self {
             name: file.name,
             tools,

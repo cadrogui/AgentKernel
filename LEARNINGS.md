@@ -1919,3 +1919,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: lo que el arnés impone en el entorno del proceso se escribe en el último paso antes de lanzar, con un test que lo intente pisar desde cada fuente (env del pedido, `AK_AGENT_ENV`, credenciales). Un valor que va como argumento de una opción de la CLI se valida también contra `-` inicial.
 - Trigger: un `env.set` nuevo en un arnés, o un dato del rol que termina en argv.
 - Aplicaciones: 1 (QA E10-S3)
+
+### L-850 · Dos historias que filtran herramientas por separado dejan una dependencia sin validar · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de E10-S2 al integrar E10-S3): E10-S2 exigía `Read` en `tools` si había skills bajo demanda, y E10-S3 hizo que la CLI corra solo con `[context.tools].subset`. Un rol con skills y un `subset` sin `Read` cargaba bien y el agente no podía leer ningún cuerpo.
+- Causa raíz: cada historia validó su invariante contra la lista que conocía (`tools`); al sumarse un filtro posterior, la condición "la herramienta existe en la corrida" pasó a depender del plan, no de `tools`.
+- Regla: una capacidad que necesita una herramienta se valida contra lo que la corrida habilita de verdad (`subset` sin búsqueda, `plan.enabled()`), y al integrar main se buscan los `tools.iter().any(|t| t == ...)` que quedaron con la lista vieja.
+- Trigger: un merge donde una rama agrega un requisito de herramienta y la otra un filtro de herramientas (`--tools`, `subset`, `allowedTools`).
+- Aplicaciones: 1 (QA E10-S2)
+
+### L-851 · `neutralize` dejaba pasar las etiquetas Unicode invisibles · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA de E10-S2): un cuerpo de skill (o cualquier dato cercado) con caracteres del bloque de etiquetas (U+E0000..U+E007F) llegaba intacto al prompt: invisibles para quien revisa el PR, legibles para el modelo.
+- Causa raíz: la lista de `is_dangerous` cubría controles, bidi y ancho cero, pero no los caracteres de etiqueta ni los selectores de variación suplementarios ("ASCII smuggling").
+- Regla: lo invisible que el modelo puede leer se escapa visible en `neutralize`: controles, bidi, ancho cero, U+FEFF y U+E0000..U+E01EF. Un bloque nuevo de invisibles se agrega ahí con un test.
+- Trigger: texto de terceros o de archivos revisados por humanos que entra al prompt.
+- Aplicaciones: 1 (QA E10-S2)
