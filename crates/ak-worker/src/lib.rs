@@ -569,6 +569,17 @@ impl Worker {
         let model_router = match &config.model_routing_file {
             Some(path) => {
                 let loaded = model_router::ModelRouter::load(path, &roles, &prices)?;
+                // Un brazo de un experimento (E13-S2) puede pisar `profiles`: si el rol se
+                // enruta, el brazo también tiene que resolver los tres tiers, o cada issue que
+                // le toque quedaría `blocked` en vez de no arrancar (QA E11-S2).
+                for ((role_name, arm), variant) in &variants {
+                    loaded.check_role(&variant.role).map_err(|message| {
+                        WorkerError::ModelRouting {
+                            path: path.display().to_string(),
+                            message: format!("rol {role_name:?}, brazo {arm:?}: {message}"),
+                        }
+                    })?;
+                }
                 tracing::info!(path = %path.display(), "router de modelos encendido");
                 Some(loaded)
             }

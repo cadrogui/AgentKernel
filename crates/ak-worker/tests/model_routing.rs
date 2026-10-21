@@ -583,3 +583,78 @@ async fn the_router_resolves_tiers_with_the_profiles_of_the_run_role(pool: PgPoo
         ak_worker::model_router::Routed::Unresolved(m) if m.contains("tier large")
     ));
 }
+
+/// Brazo `arm` que pisa los perfiles del rol con otros nombres (y, en `lean`, sin el grande).
+fn experiment(with_large: bool) -> String {
+    let large = if with_large {
+        ", { name = \"arm-large\", harness = \"claude_code_cli\", provider = \"subscription\", \
+         model = \"claude-opus-5-5\", max_turns = 30 }"
+    } else {
+        ""
+    };
+    format!(
+        "[[experiments]]\n\
+         id = \"router-dev\"\n\
+         role = \"dev\"\n\
+         enabled = true\n\
+         hypothesis = \"Unión E11-S2 × E13-S2.\"\n\
+         [[experiments.arms]]\n\
+         name = \"control\"\n\
+         [[experiments.arms]]\n\
+         name = \"arm\"\n\
+         overrides = {{ profiles = [\
+           {{ name = \"arm-medium\", harness = \"claude_code_cli\", provider = \"subscription\", \
+              model = \"claude-sonnet-5-5\", max_turns = 30 }}, \
+           {{ name = \"arm-small\", harness = \"claude_code_cli\", provider = \"subscription\", \
+              model = \"claude-haiku-4-5-20251001\", max_turns = 30 }}{large}] }}\n"
+    )
+}
+
+/// QA E11-S2 × E13-S2 sobre el árbol integrado: `run_job` reasigna `role` con `assign_arm` y el
+/// router elige entre los perfiles del brazo; un brazo de un rol enrutado que no resuelve los
+/// tres tiers impide arrancar (si no, cada issue del brazo quedaría `blocked`).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn experiment_arms_are_routed_with_their_own_profiles(pool: PgPool) {
+    let mut r = routed("success", "[roles.dev]\ntask = \"handoff\"\n");
+    r.setup.config.experiments =
+        ak_worker::experiments::Experiments::parse(&experiment(false)).unwrap();
+    let err = ak_worker::Worker::new(
+        r.setup.config.clone(),
+        common::app_pool(&pool).await,
+        ak_telemetry::Metrics::new().unwrap(),
+    )
+    .await
+    .err()
+    .expect("el brazo no resuelve el tier grande");
+    assert!(err.to_string().contains("brazo \"arm\""), "{err}");
+
+    r.setup.config.experiments =
+        ak_worker::experiments::Experiments::parse(&experiment(true)).unwrap();
+    let mut w = worker(&pool, r.setup.config.clone()).await;
+    let mut seen = std::collections::BTreeSet::new();
+    for i in 0..16 {
+        new_issue(&pool, &format!("Brazo {i}"), None, 3).await;
+        let run = w.tick().await.unwrap().runs[0].clone();
+        let arm: Option<String> =
+            sqlx::query_scalar("SELECT experiment_arm FROM runs WHERE id = $1")
+                .bind(run.run_id.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let arm = arm.expect("la corrida registra su brazo");
+        let p = profile(&pool, run.run_id).await;
+        let expected = if arm == "control" {
+            "dev-small"
+        } else {
+            "arm-small"
+        };
+        assert_eq!(p["name"], expected, "brazo {arm}: {p}");
+        assert_eq!(p["router"]["tier"], "small");
+        seen.insert(arm);
+    }
+    assert_eq!(
+        seen.len(),
+        2,
+        "16 issues deberían caer en los dos brazos: {seen:?}"
+    );
+}

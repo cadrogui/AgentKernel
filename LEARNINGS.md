@@ -2179,6 +2179,13 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: una métrica por modelo construida sobre `runs.progressed`.
 - Aplicaciones: 1 (QA E11-S2)
 
+### L-993 · Dos features que validan al arrancar cada una lo suyo, y la combinación solo fallaba en runtime · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA E11-S2 × E13-S2): el router validaba los tiers de los roles cargados y los experimentos validaban sus brazos, pero un brazo de un rol enrutado que pisa `profiles` sin el modelo grande pasaba ambos chequeos; cada issue del brazo terminaba `blocked`/`model_unavailable`.
+- Causa raíz: las dos historias se escribieron en paralelo y cada validación de arranque solo conocía su propio dato (rol base vs. variante).
+- Regla: al unir dos features que transforman la misma entidad (rol → brazo → perfil), la validación de arranque de la que consume corre también sobre las variantes que produce la otra; test de la unión con ambas encendidas.
+- Trigger: un merge en el que una rama reemplaza un valor (`role`) que otra rama valida al arrancar.
+- Aplicaciones: 1 (QA E11-S2)
+
 ### L-970 · Un test de "más barato gana" con 40 issues por brazo no puede ganar con no inferioridad de 5 puntos · 2026-10-21 · estado: ACTIVA
 - Síntoma (E13-S2): el test `cheaper_with_the_same_success_wins` falló: con 40 issues por brazo y 90% de éxito, el intervalo de Newcombe de la diferencia era ±0,14 y el veredicto daba `no_difference`; el mínimo por defecto de 30 issues por brazo hacía imposible declarar ganador con el margen de 5 puntos.
 - Causa raíz: elegí el mínimo de muestra y el margen por intuición, sin calcular el ancho del intervalo que producen. Con p = 0,9 el semiancho de la diferencia es ≈ 1,96·√(2·0,09/n): baja de 0,05 recién con n ≈ 280.

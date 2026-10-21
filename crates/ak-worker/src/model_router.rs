@@ -95,6 +95,18 @@ impl ModelRouter {
         })
     }
 
+    /// Si el rol se enruta, sus perfiles tienen que resolver los tres tiers (sirve para las
+    /// variantes de los brazos de un experimento, que no se validan en [`Self::load`]).
+    pub fn check_role(&self, role: &Role) -> Result<(), String> {
+        if !self.routes(&role.name) {
+            return Ok(());
+        }
+        self.table
+            .resolve_profiles(&role.name, &profile_options(role))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
     /// Solo los roles listados y cargados se enrutan.
     pub fn routes(&self, role: &str) -> bool {
         self.routed.contains(role)
