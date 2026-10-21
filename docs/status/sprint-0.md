@@ -610,3 +610,9 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - Con el tope de 40 % semanal, después de esta tanda no se lanzan coders nuevos.
 - **Mergeada E12-S1 GitLab** (QA ok y 1137 tests; QA corrigió que un pipeline hijo rojo daba verde). Pendientes en H33.
 - **Mergeada E13-S2** (QA ok, 1161 tests, 3 fixes: el brazo no puede dar más que el rol, la recuperación usa el brazo, y no hay ganador falso con control sin entregas). Faltan datos reales (decisión del usuario). Uso: semana 32 %, sesión 56 %.
+- **Mergeado E11-S2 router de modelos** (`7502fc3`; QA ok y 1183 tests; fixes: el piso de riesgo ya no se puede saltar, un retiro tentativo no retira, y la unión con los experimentos). Pendientes en H34.
+- **Cierre del día (2026-10-20):**
+  - entraron 16 entregas: E13-S1, E10-S4, H21, la deuda chica, E10-S3, E12-S5, E10-S2, la deuda de cache, E10-S5, E12-S2, E11-S1, E12-S1, E13-S2 y E11-S2;
+  - uso semanal 33 % de un tope de 40 %;
+  - sin agentes activos;
+  - intermitente anotado: `timeout_revokes_credentials` falló una vez bajo carga.
