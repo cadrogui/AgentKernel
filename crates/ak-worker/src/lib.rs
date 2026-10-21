@@ -17,7 +17,7 @@ pub mod skills;
 pub mod spool;
 pub mod tools;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -516,7 +516,9 @@ impl Worker {
                 );
             }
             if let Some(spec) = config.experiments.active_for(&role.name) {
-                for (arm, variant) in load_variants(&factory, &compiler, &path, &pinned, spec)? {
+                for (arm, variant) in
+                    load_variants(&factory, &compiler, &path, &role, &pinned, spec)?
+                {
                     let probe = Arc::clone(&variant.role);
                     tokio::task::spawn_blocking(move || probe.health_check()).await??;
                     variants.insert((role.name.clone(), arm), variant);
@@ -1403,7 +1405,17 @@ impl Worker {
     }
 
     fn recovery_context(&self, c: &RecoveryCandidate) -> LedgerContext {
-        match self.roles.get(&c.role) {
+        // La corrida de un brazo se asienta con los perfiles del brazo (E13-S2): un brazo que
+        // pisa `profiles` puede tener un perfil que el rol no tiene, o el mismo nombre con otro
+        // modelo.
+        let variant = self
+            .experiments
+            .get(&c.role)
+            .filter(|spec| c.experiment.as_deref() == Some(spec.id.as_str()))
+            .and(c.experiment_arm.as_ref())
+            .and_then(|arm| self.variants.get(&(c.role.clone(), arm.clone())))
+            .map(|v| &v.role);
+        match variant.or_else(|| self.roles.get(&c.role)) {
             Some(role) => c
                 .profile
                 .as_deref()
@@ -4489,6 +4501,7 @@ fn load_variants(
     factory: &ProfileFactory,
     compiler: &ContextCompiler,
     path: &Path,
+    base_role: &Role,
     base: &PinnedL0,
     spec: &experiments::ExperimentSpec,
 ) -> Result<Vec<(String, Variant)>, WorkerError> {
@@ -4511,6 +4524,20 @@ fn load_variants(
             .map_err(|e| invalid(format!("brazo {:?}: {e}", arm.name)))?;
         let origin = format!("{}#{}:{}", path.display(), spec.id, arm.name);
         let role = factory.load_role_str(&merged, &origin)?;
+        // Un brazo no da más de lo que el rol ya tiene (QA E13-S2): herramientas y credenciales
+        // salen del rol revisado por PR; un brazo solo las acota.
+        if let Some(extra) = beyond(&role_tools(&role), &role_tools(base_role)) {
+            return Err(invalid(format!(
+                "el brazo {:?} agrega la herramienta {extra:?}, que el rol no tiene",
+                arm.name
+            )));
+        }
+        if let Some(extra) = beyond(&role_credentials(&role), &role_credentials(base_role)) {
+            return Err(invalid(format!(
+                "el brazo {:?} pide la credencial {extra:?}, que el rol no pide",
+                arm.name
+            )));
+        }
         let context = RoleContext::parse_with_skills(&merged, &origin, Some(&skills_dir))?;
         let pinned = compiler.check_role(&context)?;
         let changed = pinned.hash != base.hash;
@@ -4541,6 +4568,31 @@ fn load_variants(
         ));
     }
     Ok(out)
+}
+
+fn role_tools(role: &Role) -> BTreeSet<&str> {
+    role.profiles
+        .iter()
+        .flat_map(|p| p.spec().tools.iter().map(String::as_str))
+        .collect()
+}
+
+/// Credenciales que una corrida del rol puede pedir al broker: las del rol y las claves de la
+/// API de sus perfiles.
+fn role_credentials(role: &Role) -> BTreeSet<&str> {
+    role.credentials
+        .iter()
+        .map(String::as_str)
+        .chain(
+            role.profiles
+                .iter()
+                .filter_map(|p| p.spec().api_key_credential.as_deref()),
+        )
+        .collect()
+}
+
+fn beyond(variant: &BTreeSet<&str>, base: &BTreeSet<&str>) -> Option<String> {
+    variant.difference(base).next().map(|s| (*s).to_owned())
 }
 
 fn role_files(dir: &Path) -> Result<Vec<std::path::PathBuf>, WorkerError> {

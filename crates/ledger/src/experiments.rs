@@ -228,6 +228,21 @@ fn compare(name: &str, control: &ArmSample, arm: &ArmSample, p: &Params, seed: u
         };
     }
     let success_diff = newcombe(dt, nt, dc, nc);
+    // Control sin entregas: su costo por issue entregado es infinito y cualquier cociente da 0,
+    // un "más barata" que no dice nada (QA E13-S2). Decide solo el éxito.
+    if dc == 0 {
+        let verdict = match success_diff {
+            Some(d) if d.low > 0.0 => Verdict::Better,
+            Some(_) => Verdict::NoDifference,
+            None => Verdict::InsufficientSample,
+        };
+        return Comparison {
+            arm: name.to_owned(),
+            verdict,
+            success_diff,
+            cost_ratio: None,
+        };
+    }
     let cost_ratio = bootstrap_cost_ratio(&control.settled, &arm.settled, seed);
     let verdict = match (success_diff, cost_ratio) {
         (Some(d), Some(r)) => {
@@ -422,6 +437,33 @@ mod tests {
         assert_eq!(c.verdict, Verdict::Better, "{c:?}");
         assert!(c.cost_ratio.unwrap().high < 1.0);
         assert_eq!(a.decision, Decision::Enable { arm: "on".into() });
+    }
+
+    #[test]
+    fn a_control_without_deliveries_is_not_beaten_on_cost() {
+        // Control 0/100, brazo 3/100: el cociente de costo contra un infinito no es un intervalo
+        // y la diferencia de éxito no descarta cero.
+        let mut facts = arm("control", 0, 100, 10_000, 1);
+        let mut on = arm("on", 1000, 100, 10_000, 1);
+        for f in on.iter_mut().take(3) {
+            f.state = "done".into();
+        }
+        facts.extend(on);
+        let a = analyze("edge", &facts, Params::default());
+        let c = &a.comparisons[0];
+        assert_eq!(c.verdict, Verdict::NoDifference, "{c:?}");
+        assert_eq!(c.cost_ratio, None);
+        assert_eq!(a.decision, Decision::KeepControl);
+        // Nadie entrega: no hay nada que comparar.
+        let mut none = arm("control", 0, 100, 10_000, 1);
+        none.extend(arm("on", 1000, 100, 10_000, 1));
+        let c = &analyze("edge", &none, Params::default()).comparisons[0];
+        assert_eq!(c.verdict, Verdict::InsufficientSample);
+        // El brazo sin entregas contra un control que entrega pierde.
+        let mut lose = arm("control", 0, 100, 10_000, 0);
+        lose.extend(arm("on", 1000, 100, 1_000, 1));
+        let c = &analyze("edge", &lose, Params::default()).comparisons[0];
+        assert_eq!(c.verdict, Verdict::Worse, "{c:?}");
     }
 
     #[test]

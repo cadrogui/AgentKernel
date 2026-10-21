@@ -2150,3 +2150,24 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: los hechos que llena el SQL y analiza una función pura viven en `ak-domain` (sin IO); `ak-store` los llena y `ak-ledger` los consume. Mirar `[dependencies]` antes de importar entre crates del plano de control.
 - Trigger: un `use ak_store::...` en `src/` de `ak-ledger` (o de otro crate puro).
 - Aplicaciones: 1
+
+### L-980 · Una variante de un rol hereda solo lo que el rol revisado ya tiene: lista blanca de claves no basta · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA E13-S2): la lista blanca de claves que un brazo puede pisar incluía `tools` y `profiles`, así que un brazo podía sumar `WebFetch` al plan de herramientas o un perfil `anthropic_api` con `api_key_credential` que el rol no pedía; la fábrica lo aceptaba porque validaba el TOML como si fuera un rol nuevo.
+- Causa raíz: se validó qué claves se pisan, no qué valores dan. Lo que concede capacidades (herramientas, credenciales) estaba en una clave permitida.
+- Regla: toda variante de algo revisado por PR (brazo, perfil derivado, override) se compara contra el original: herramientas y credenciales de la variante ⊆ las del original, y el test prueba agregar uno de cada uno.
+- Trigger: un mecanismo que construye un rol, perfil o política a partir de otro con overrides.
+- Aplicaciones: 1
+
+### L-981 · Lo que se arma por variante también se usa en la recuperación · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA E13-S2): `recovery_context` buscaba el perfil de una corrida huérfana en el rol base; una corrida de un brazo con un perfil propio (u otro modelo con el mismo nombre) se asentaba con el perfil del rol.
+- Causa raíz: el coder cambió las búsquedas del camino feliz (`context_of`) y no las del camino de recuperación, que no pasa por `run_job`.
+- Regla: al introducir una variante por corrida, buscar todos los `self.roles.get`/`self.contexts.get` (incluida la recuperación) y guardar en la fila lo necesario para reconstruirla (`runs.experiment`, `runs.experiment_arm`).
+- Trigger: estado por corrida que cambia qué rol o perfil se usa.
+- Aplicaciones: 1
+
+### L-982 · Un cociente contra un denominador infinito no es un intervalo · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA E13-S2): con control 0/100 entregados, el bootstrap daba un cociente de costo [0, 0] y el brazo con 3/100 salía `better` por "más barato".
+- Causa raíz: el costo por issue entregado del control es infinito; cualquier cociente da 0 y pasa el umbral `< 1`.
+- Regla: en un análisis por issue entregado, sin entregas en el control no hay cociente de costo (`None`) y decide solo el éxito; un test cubre 0 éxitos en cada brazo y en ambos.
+- Trigger: divisiones por "entregados", "éxitos" o cualquier conteo que puede ser 0 dentro de un remuestreo.
+- Aplicaciones: 1

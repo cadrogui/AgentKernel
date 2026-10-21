@@ -177,6 +177,9 @@ pub struct RecoveryCandidate {
     pub role: String,
     /// Perfil con el que corrió (`runs.profile->>'name'`), si se registró (ADR-0030).
     pub profile: Option<String>,
+    /// Experimento y brazo con que corrió (E13-S2), si tuvo uno.
+    pub experiment: Option<String>,
+    pub experiment_arm: Option<String>,
     pub ended: bool,
     pub has_ledger: bool,
     /// El job sigue `leased` (para una corrida abierta, el lease es el de esta corrida).
@@ -681,7 +684,7 @@ pub async fn recovery_candidates(
 ) -> Result<Vec<RecoveryCandidate>, StoreError> {
     let rows = sqlx::query(
         "SELECT r.id, r.tenant_id, r.job_id, r.issue_id, r.role, r.profile->>'name' AS profile,
-            r.ended_at IS NOT NULL AS ended,
+            r.experiment, r.experiment_arm, r.ended_at IS NOT NULL AS ended,
             EXISTS (SELECT 1 FROM ledger_entries l WHERE l.run_id = r.id) AS has_ledger,
             j.state = 'leased' AS job_leased, j.worker_id, j.lease_until,
             COALESCE(j.lease_until < now(), false) AS lease_expired,
@@ -711,6 +714,8 @@ pub async fn recovery_candidates(
                 issue_id: IssueId::from_uuid(row.try_get("issue_id")?),
                 role: row.try_get("role")?,
                 profile: row.try_get("profile")?,
+                experiment: row.try_get("experiment")?,
+                experiment_arm: row.try_get("experiment_arm")?,
                 ended: row.try_get("ended")?,
                 has_ledger: row.try_get("has_ledger")?,
                 job_leased: row.try_get("job_leased")?,

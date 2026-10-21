@@ -17,6 +17,8 @@
 # - El brazo `control` es el rol tal cual: sin `overrides` ni `changes_l0`.
 # - Cada brazo solo pisa `context`, `max_read_lines`, `profiles` o `tools`
 #   (nunca nombre, credenciales, verificadores, `[merge]` ni `[breaker]`).
+# - Un brazo no suma herramientas ni credenciales (tampoco una
+#   `api_key_credential` nueva en `profiles`): solo acota las del rol.
 # - `changes_l0` tiene que decir la verdad: un brazo que cambia L0 parte el
 #   cache del rol (ADR-0064) y lo declara; uno que no la cambia no lo declara.
 # - Cambiar los brazos de un experimento = id nuevo (el hash reparte distinto).

@@ -197,6 +197,40 @@ async fn a_hidden_or_false_l0_change_does_not_start(pool: PgPool) {
     assert!(err.contains("no declara perfiles"), "{err}");
 }
 
+// QA E13-S2: un brazo acota lo que el rol revisado ya tiene; nunca suma herramientas ni
+// credenciales (tampoco una clave de la API por un perfil nuevo).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn an_arm_cannot_grant_more_than_the_role(pool: PgPool) {
+    let more_tools = EXPERIMENT.replace(
+        "overrides = { max_read_lines = 0 }",
+        "overrides = { tools = [\"Bash\", \"Read\", \"Edit\", \"WebFetch\"] }",
+    );
+    let err = refused(&pool, &more_tools).await;
+    assert!(err.contains("agrega la herramienta \"WebFetch\""), "{err}");
+    let api_key = EXPERIMENT.replace(
+        "overrides = { max_read_lines = 0 }",
+        "overrides = { profiles = [\
+         { name = \"sub\", harness = \"claude_code_cli\", provider = \"subscription\", \
+           model = \"claude-sonnet-5-5\", max_turns = 30 }, \
+         { name = \"api\", harness = \"claude_code_cli\", provider = \"anthropic_api\", \
+           model = \"claude-sonnet-5-5\", max_turns = 30, api_key_credential = \"anthropic-key\" }] }",
+    );
+    let err = refused(&pool, &api_key).await;
+    assert!(
+        err.contains("pide la credencial \"anthropic-key\""),
+        "{err}"
+    );
+    // Quitar herramientas sí vale (y cambia L0: la lista de herramientas está en ella).
+    let fewer = EXPERIMENT.replace(
+        "overrides = { max_read_lines = 0 }",
+        "changes_l0 = true\noverrides = { tools = [\"Read\"] }",
+    );
+    let s = with_experiments(&fewer);
+    Worker::new(s.config, app_pool(&pool).await, Metrics::new().unwrap())
+        .await
+        .unwrap();
+}
+
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn without_the_file_nothing_is_recorded(pool: PgPool) {
     let s = setup("success", None);
