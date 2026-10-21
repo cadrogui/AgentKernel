@@ -127,6 +127,9 @@ pub struct WorkerConfig {
     /// ella (solo tests que arman la config a mano) el worker no enruta eventos: solo corre lo
     /// que ya es un issue (provisional, como las pasadas del scheduler).
     pub routing_file: Option<PathBuf>,
+    /// Tabla del router de modelos (`AK_MODEL_ROUTING_FILE`, E11-S2, ADR-0072). Sin ella el
+    /// router está apagado y cada corrida usa el perfil de siempre.
+    pub model_routing_file: Option<PathBuf>,
     /// `git_sha` de la tabla de precios que se congela en cada asiento (ADR-0010).
     pub price_version: String,
     /// Tope de corridas por día UTC (todas las de la base, de cualquier worker).
@@ -286,6 +289,7 @@ impl WorkerConfig {
         let routing_file = Some(PathBuf::from(
             get("AK_ROUTING_FILE").unwrap_or_else(|| DEFAULT_ROUTING_FILE.to_owned()),
         ));
+        let model_routing_file = get("AK_MODEL_ROUTING_FILE").map(PathBuf::from);
         let tenant = match get("AK_TENANT_ID") {
             None => TenantId::INTERNAL,
             Some(value) => Uuid::parse_str(&value)
@@ -624,6 +628,7 @@ impl WorkerConfig {
             workspaces_dir,
             prices_file,
             routing_file,
+            model_routing_file,
             price_version,
             max_runs_per_day,
             default_run_timeout: Duration::from_secs(positive(

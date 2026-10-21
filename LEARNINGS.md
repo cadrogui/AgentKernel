@@ -2137,6 +2137,55 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: un `git merge` con conflictos en documentación, o un `<<<<<<<` que aparece en `git show HEAD:<archivo>`.
 - Aplicaciones: 1 (QA E12-S1)
 
+### L-960 · Supuse que `-20251001` no era un id con fecha y escribí la aserción al revés · 2026-10-20 · estado: ACTIVA
+- Síntoma (E11-S2): el primer borrador del test de `resolve_profiles` afirmaba que `haiku-20251001` no cubría al alias `haiku`; con la regla `-AAAAMMDD` (8 dígitos) sí lo cubre. Lo vi al releer, antes de correrlo.
+- Causa raíz: escribí la expectativa de memoria y no contra la función que define "cubrir" (`model_covers`, la misma de `ak_ledger::retirement::covers`).
+- Regla: en un test de una regla de formato, cada caso negativo lleva un valor que viola la regla de forma visible (un dígito de menos, una letra) y un comentario de qué parte viola.
+- Trigger: un test con ids con fecha, sufijos o alias de modelos.
+- Aplicaciones: 1 (E11-S2)
+
+### L-961 · Dos ramas que agregan una frase a la misma línea gigante del README chocan siempre · 2026-10-20 · estado: ACTIVA
+- Síntoma (E11-S2): la línea de "Variables del worker" del README (≈ 7 KB en una sola línea) chocó con E12-S1 al integrar main, aunque cada rama agregó una frase distinta.
+- Causa raíz: git resuelve por línea; un párrafo de una línea es un único punto de conflicto para todas las historias que documentan una variable.
+- Regla: al resolver, tomar la versión de main y reinsertar la frase propia con un `replace` con `assert` sobre un ancla de main (L-811), nunca elegir un lado. A futuro, conviene partir ese párrafo en una lista de una variable por línea (propuesta para el coordinador).
+- Trigger: conflicto en `README.md` sobre "Variables del worker".
+- Aplicaciones: 1 (E11-S2)
+
+### L-962 · `cancel_flag_kills_the_group_and_keeps_partial_usage` cancelaba con un temporizador de 3 s · 2026-10-20 · estado: ACTIVA
+- Síntoma (validación de E11-S2): con la máquina cargada, `just test` falló en `crates/drivers/tests/claude_cli.rs` con `usage.turns.len() == 0`: la cancelación llegó antes de que el falso emitiera su turno. Solo pasaba bajo carga; aislado pasa siempre.
+- Causa raíz: el test disparaba la carrera con un `sleep(3 s)` desde el inicio, lo que la convención de tests de tiempo prohíbe (L-630); el `3 s y no 1 s` de L-062 solo corría el umbral.
+- Regla: cancelar desde un hito del flujo: el falso deja `grandchild_pid` después de emitir el stream; el test espera ese archivo (tope 20 s) y recién ahí cancela.
+- Trigger: un `thread::sleep` antes de `cancel()` o de un kill en un test.
+- Aplicaciones: 1 (E11-S2)
+
+### L-990 · Un "piso" que el presupuesto y la búsqueda de elegibilidad podían perforar · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA E11-S2): `decide` aplicaba el piso de riesgo (R3 → `large`) y después el presupuesto bajaba hasta `small`, y con `large` retirado la búsqueda caía a `medium`/`small`. Un issue R3 podía correr con el modelo más chico.
+- Causa raíz: cada regla movía el tier por su cuenta; el piso se aplicó una vez, al principio, y las reglas posteriores no lo conocían.
+- Regla: un límite inferior o superior se pasa a TODAS las reglas que mueven el valor después (bucles de degradación y de fallback incluidos), con un test por regla que lo intenta perforar.
+- Trigger: una decisión en pasos ("sube si…, baja si…, busca otro si…") con un piso o un techo.
+- Aplicaciones: 1 (QA E11-S2)
+
+### L-991 · El retiro de modelos se leyó como "cualquier aviso con fecha pasada" · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA E11-S2): `retired_models` daba por retirado un modelo con un aviso `tentative` ("Not sooner than", así figura Haiku 4.5, activo, en la fuente real) cuya fecha ya pasó, y uno postergado (el aviso viejo seguía valiendo).
+- Causa raíz: se consumió el evento de E5-S5 sin mirar su semántica: es un aviso deduplicado por fecha, no un estado; una fecha "not sooner than" es un piso.
+- Regla: al consumir eventos de aviso como estado, tomar el más nuevo por clave (`DISTINCT ON ... ORDER BY seq DESC`) y respetar los campos que lo califican (`tentative`, `state`). Probar con la forma real de la fuente.
+- Trigger: una consulta que deriva un estado actual de eventos que se emiten una vez por valor.
+- Aplicaciones: 1 (QA E11-S2)
+
+### L-992 · Una corrida no lanzada sumaba "progreso" al historial del perfil · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA E11-S2): la corrida que el router no lanza (`model_unavailable`) deja `outcome = failed` y `progressed` calculado por el cambio de estado del issue (queda `blocked`), así que entraba en `profile_success` y en la racha de fallos del perfil de respaldo.
+- Causa raíz: `progressed` mide cambio de estado del issue, no trabajo del modelo; los filtros del router copiaron los del breaker sin excluir corridas sin modelo.
+- Regla: toda estadística por modelo/perfil excluye las corridas que no llamaron al modelo (hoy `profile->>'reason' = 'model_unavailable'`); el test de la corrida no lanzada lo afirma.
+- Trigger: una métrica por modelo construida sobre `runs.progressed`.
+- Aplicaciones: 1 (QA E11-S2)
+
+### L-993 · Dos features que validan al arrancar cada una lo suyo, y la combinación solo fallaba en runtime · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA E11-S2 × E13-S2): el router validaba los tiers de los roles cargados y los experimentos validaban sus brazos, pero un brazo de un rol enrutado que pisa `profiles` sin el modelo grande pasaba ambos chequeos; cada issue del brazo terminaba `blocked`/`model_unavailable`.
+- Causa raíz: las dos historias se escribieron en paralelo y cada validación de arranque solo conocía su propio dato (rol base vs. variante).
+- Regla: al unir dos features que transforman la misma entidad (rol → brazo → perfil), la validación de arranque de la que consume corre también sobre las variantes que produce la otra; test de la unión con ambas encendidas.
+- Trigger: un merge en el que una rama reemplaza un valor (`role`) que otra rama valida al arrancar.
+- Aplicaciones: 1 (QA E11-S2)
+
 ### L-970 · Un test de "más barato gana" con 40 issues por brazo no puede ganar con no inferioridad de 5 puntos · 2026-10-21 · estado: ACTIVA
 - Síntoma (E13-S2): el test `cheaper_with_the_same_success_wins` falló: con 40 issues por brazo y 90% de éxito, el intervalo de Newcombe de la diferencia era ±0,14 y el veredicto daba `no_difference`; el mínimo por defecto de 30 issues por brazo hacía imposible declarar ganador con el margen de 5 puntos.
 - Causa raíz: elegí el mínimo de muestra y el margen por intuición, sin calcular el ancho del intervalo que producen. Con p = 0,9 el semiancho de la diferencia es ≈ 1,96·√(2·0,09/n): baja de 0,05 recién con n ≈ 280.

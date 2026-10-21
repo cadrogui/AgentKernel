@@ -25,6 +25,7 @@ pub mod issues;
 pub mod jobs;
 pub mod memory;
 pub mod merges;
+pub mod model_routing;
 pub mod objectives;
 pub mod objects;
 pub mod pauses;

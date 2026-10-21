@@ -910,7 +910,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 - Fuera de alcance: Agent SDK.
 - Implementación (ADR-0069): arnés `own_loop` con la Messages API de Anthropic (streaming, `cache_control` en system y en el último mensaje, `defer_loading` + búsqueda), apagado salvo `[own_loop] enabled` en `policies/own_loop.toml` (protegido) y con el perfil en un rol (D6). Herramientas `Bash`/`Read`/`Write`/`Edit` en un servidor por corrida dentro del sandbox (bajo el relay en Docker, `Bash` por el hook de RTK), PEP en el host con el mismo `decide_hook` y el mismo log que la CLI, traza sintética con la forma de stream-json (mismo parser, recuperación y handoff). Criterios 2 y 3 cubiertos con una API falsa local; el 1 (Bedrock, OpenAI-compatible) queda para otra historia: `own_loop` con esos proveedores es `NotImplemented`.
 
-### E11-S2 · Router de modelos
+### E11-S2 · Router de modelos (hecha 2026-10-20, ADR-0072; apagado por defecto)
 - Fase 2 / Sprint 6 · 5 puntos · Depende de: E11-S1, E4-S3
 - Rust, `crates/drivers`, `crates/scheduler`
 - Patrón: Strategy (reglas estáticas en v1)

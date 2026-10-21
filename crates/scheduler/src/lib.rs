@@ -250,6 +250,9 @@ pub enum JobOutcome {
     /// El broker no entregó una credencial que el rol declara (E3-S2, ADR-0048): no
     /// reintentable. Job → `failed`, issue → `blocked` con `credential_denied`.
     CredentialDenied,
+    /// El router de modelos no encontró un perfil elegible (E11-S2, ADR-0072): no reintentable.
+    /// Job → `failed`, issue → `blocked` con `model_unavailable`.
+    ModelUnavailable,
     /// La cuota de la suscripción cortó la corrida (E4-S6, ADR-0033 §1): el job vuelve a la
     /// cola sin consumir intento ni contar para el breaker; lo retiene el hold del rol.
     QuotaDeferred,
@@ -941,11 +944,16 @@ impl Scheduler {
                 tx.rollback().await?;
                 return Err(SchedulerError::ToolRequestRequired { job_id: job.id });
             }
-            JobOutcome::ContextError | JobOutcome::CredentialDenied | JobOutcome::ToolLimit => {
+            JobOutcome::ContextError
+            | JobOutcome::CredentialDenied
+            | JobOutcome::ToolLimit
+            | JobOutcome::ModelUnavailable => {
                 let reason = if outcome == JobOutcome::ContextError {
                     BlockReason::ContextError
                 } else if outcome == JobOutcome::ToolLimit {
                     BlockReason::ToolLimit
+                } else if outcome == JobOutcome::ModelUnavailable {
+                    BlockReason::ModelUnavailable
                 } else {
                     BlockReason::CredentialDenied
                 };

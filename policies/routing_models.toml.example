@@ -1,0 +1,54 @@
+# ============================================================================
+# BORRADOR · PENDIENTE DE REVISIÓN HUMANA (invariante 7, CODEOWNERS)
+# La extensión `.example` hace que nada lo cargue. El worker lee la tabla solo si
+# `AK_MODEL_ROUTING_FILE` apunta a ella; sin la variable, el router de modelos
+# está apagado y cada corrida usa el perfil de siempre (E11-S2, ADR-0072).
+# ============================================================================
+
+[router]
+# Fallos seguidos del issue (verificación en rojo o sin progreso) que escalan a `large`.
+# Las fallas del proveedor, la cuota y la infraestructura no cuentan. 1..=10.
+escalate_after_failures = 2
+# Historial por perfil: últimas corridas verificadas del rol con ese perfil (1..=200).
+success_window = 20
+# Mínimo de corridas para juzgar el historial (1..=success_window).
+min_success_samples = 10
+# Por debajo de este porcentaje con progreso, se sube un tier (0 lo apaga).
+min_success_pct = 30
+
+# Modelos de cada tier: ids de policies/prices.toml (un modelo sin precio impide arrancar).
+# PENDIENTE: modelos los decide el humano (D6 de revisión humana).
+[tiers]
+small = "claude-haiku-4-5"
+# QA E11-S2: la fuente de retiro da a Haiku 4.5 "Not sooner than October 15, 2026" (activo);
+# confirmar el modelo pequeño antes de activar la tabla.
+medium = "claude-sonnet-5-5"
+large = "claude-opus-5-5"
+
+# Tipo de trabajo → tier (ARCHITECTURE.md §9.3). Un tipo sin entrada usa `medium`.
+[tasks]
+triage = "small"
+summary = "small"
+handoff = "small"
+procedure_params = "small"
+development = "medium"
+operation = "medium"
+planning = "large"
+
+# Tier mínimo por clase de riesgo del issue. R3 sigue exigiendo aprobación humana.
+[risk]
+R3 = "large"
+
+# Kind del evento de origen del issue → tipo de trabajo.
+[events]
+"alert.firing" = "operation"
+
+# Solo los roles listados se enrutan. Cada uno tiene que declarar en roles/ perfiles
+# con los tres modelos (o nombrarlos en `profiles`), nunca el de failover a la API.
+# [roles.dev]
+# task = "development"
+# tasks = { operation = "medium" }
+# profiles = { large = "dev-opus" }
+#
+# [roles.planner]
+# task = "planning"

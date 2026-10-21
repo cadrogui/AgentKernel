@@ -12,6 +12,7 @@ mod issue;
 mod job;
 mod machine;
 pub mod memory;
+pub mod model_routing;
 mod objective;
 mod planning;
 mod prefix;

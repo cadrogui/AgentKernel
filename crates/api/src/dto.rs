@@ -103,6 +103,7 @@ pub enum BlockReasonDto {
     CredentialDenied,
     MergeBlocked,
     ToolLimit,
+    ModelUnavailable,
 }
 
 impl From<BlockReason> for BlockReasonDto {
@@ -118,6 +119,7 @@ impl From<BlockReason> for BlockReasonDto {
             BlockReason::CredentialDenied => Self::CredentialDenied,
             BlockReason::MergeBlocked => Self::MergeBlocked,
             BlockReason::ToolLimit => Self::ToolLimit,
+            BlockReason::ModelUnavailable => Self::ModelUnavailable,
         }
     }
 }
