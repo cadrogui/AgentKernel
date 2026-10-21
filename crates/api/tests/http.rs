@@ -1560,6 +1560,13 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
     }
     // E10-S5: dos entradas de memoria de la corrida (una se purga por id).
     let run = RunId::from_uuid(run_id);
+    // E13-S2: la corrida corre en el brazo control de un experimento.
+    {
+        let mut conn = api.app.acquire().await.unwrap();
+        ak_store::experiments::set_arm(&mut conn, run, "rtk-dev", "control")
+            .await
+            .unwrap();
+    }
     let memory_keep = memory_entry(&api, run, "org/r", "keep", "note:1").await;
     let memory_purge = memory_entry(&api, run, "org/r", "purgar", "note:2").await;
     let via = json!({ "via": { "channel": "slack", "team_id": "T1", "user_id": "U1" } });
@@ -2972,6 +2979,63 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::GET,
             "/v1/world/services/{name}/incidents",
             "/v1/world/services/api/incidents".into(),
+            None,
+            None,
+            401,
+        ),
+        // E13-S2: experimentos A/B (solo lectura).
+        (
+            Method::GET,
+            "/v1/experiments",
+            "/v1/experiments".into(),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/experiments",
+            "/v1/experiments".into(),
+            None,
+            None,
+            401,
+        ),
+        (
+            Method::GET,
+            "/v1/experiments/{id}",
+            "/v1/experiments/rtk-dev?min_issues=10".into(),
+            Some(&read),
+            None,
+            200,
+        ),
+        (
+            Method::GET,
+            "/v1/experiments/{id}",
+            "/v1/experiments/otro".into(),
+            Some(&read),
+            None,
+            404,
+        ),
+        (
+            Method::GET,
+            "/v1/experiments/{id}",
+            "/v1/experiments/rtk-dev?min_issues=1".into(),
+            Some(&read),
+            None,
+            400,
+        ),
+        (
+            Method::GET,
+            "/v1/experiments/{id}",
+            "/v1/experiments/Mal".into(),
+            Some(&read),
+            None,
+            400,
+        ),
+        (
+            Method::GET,
+            "/v1/experiments/{id}",
+            "/v1/experiments/rtk-dev".into(),
             None,
             None,
             401,

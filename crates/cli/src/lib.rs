@@ -35,6 +35,9 @@ use ak_api::dto::{
     LedgerPage, Run, RunCacheDiagnosis, RunPage, SkillUsageReport, Stats, StatsPeriodDto,
 };
 use ak_api::error::ErrorBody;
+use ak_api::experiments::{
+    ExperimentAction, ExperimentAnalysis, ExperimentList, ExperimentVerdict,
+};
 use ak_api::memory::{MemoryKindDto, MemoryPage, MemoryPurgeRequest, MemoryPurgeResult};
 use ak_api::objectives::{
     ComparatorDto, CreateKeyResult, CreateObjective, KeyResult, MetricSourceDto, Objective,
@@ -149,6 +152,10 @@ pub const USAGE: &str = "uso: akctl <subcomando> [--json]
                                            el comentario es la respuesta a un needs_human
   runs [--issue <id>] [--limit <n>]
   cache <run_id>
+  experiments                              experimentos A/B con corridas (E13-S2)
+  experiment show <id> [--min-issues <n>] [--since <rfc3339>]
+                                           brazos, intervalos y decisión (sin ganador claro,
+                                           la palanca queda apagada; activar es un PR en roles/)
   skills promote --dry-run [--role <r>] [--days <n>]
                                            skills candidatas a L0 (> 80% de las corridas
                                            medidas en la ventana, 30 días); promover es un PR
@@ -234,6 +241,14 @@ pub enum Command {
     },
     /// Diagnóstico de cache de una corrida (E10-S4, ADR-0064).
     RunCache(Uuid),
+    /// Experimentos A/B con corridas (E13-S2, ADR-0073).
+    Experiments,
+    /// Análisis de un experimento.
+    ExperimentShow {
+        id: String,
+        min_issues: Option<u32>,
+        since: Option<String>,
+    },
     /// Candidatas a promoción a L0 (E10-S2, ADR-0065). Siempre en seco: promover es un PR.
     SkillsPromote {
         role: Option<String>,
@@ -344,6 +359,8 @@ impl Command {
             | Self::ReopenIssue { .. }
             | Self::Runs { .. }
             | Self::RunCache(_)
+            | Self::Experiments
+            | Self::ExperimentShow { .. }
             | Self::SkillsPromote { .. }
             | Self::Stats(_)
             | Self::EventsReplay { .. }
@@ -594,6 +611,36 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, CliError> {
                 limit: parse_limit(one(&f, "--limit"))?.unwrap_or(DEFAULT_LIST_LIMIT),
             }
         }
+        (Some("experiments"), _) => match &args[1..] {
+            [] => Command::Experiments,
+            _ => return Err(usage("uso: akctl experiments")),
+        },
+        (Some("experiment"), Some("show")) => match &args[2..] {
+            [id, rest @ ..] if !id.starts_with("--") => {
+                let f = flags(rest, &["--min-issues", "--since"])?;
+                let min_issues = one(&f, "--min-issues")
+                    .map(|v| {
+                        v.parse::<u32>()
+                            .map_err(|_| usage("--min-issues tiene que ser un entero"))
+                    })
+                    .transpose()?;
+                let since = one(&f, "--since");
+                if let Some(v) = &since {
+                    chrono::DateTime::parse_from_rfc3339(v)
+                        .map_err(|_| usage("--since tiene que ser una fecha RFC 3339"))?;
+                }
+                Command::ExperimentShow {
+                    id: id.clone(),
+                    min_issues,
+                    since,
+                }
+            }
+            _ => {
+                return Err(usage(
+                    "uso: akctl experiment show <id> [--min-issues <n>] [--since <rfc3339>]",
+                ));
+            }
+        },
         (Some("cache"), _) => match &args[1..] {
             [id] => Command::RunCache(parse_uuid(id, "run_id")?),
             _ => return Err(usage("uso: akctl cache <run_id>")),
@@ -1233,6 +1280,71 @@ fn issue_line(out: &mut String, i: &Issue) {
     );
 }
 
+/// Análisis de un experimento en texto: una línea por brazo, una por comparación y la decisión.
+fn render_experiment(a: &ExperimentAnalysis) -> String {
+    let interval = |i: &Option<ak_api::experiments::IntervalDto>, pct: bool| {
+        i.map_or_else(
+            || "-".to_owned(),
+            |i| {
+                if pct {
+                    format!("[{:.1}, {:.1}] pts", i.low * 100.0, i.high * 100.0)
+                } else {
+                    format!("[{:.2}, {:.2}]", i.low, i.high)
+                }
+            },
+        )
+    };
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "experimento {}: mínimo {} issues cerrados por brazo; {} excluidos por mezcla",
+        a.experiment, a.min_issues_per_arm, a.excluded_mixed_issues
+    );
+    for arm in &a.arms {
+        let per = arm
+            .weighted_tokens_per_delivered_issue
+            .map_or_else(|| "-".to_owned(), |v| v.to_string());
+        let _ = writeln!(
+            out,
+            "  {:<12} cerrados {}, en curso {}, entregados {}, éxito {} {}, por issue {per}, cache {}, L0 {}",
+            arm.arm,
+            arm.settled_issues,
+            arm.pending_issues,
+            arm.delivered_issues,
+            ratio(arm.success_rate),
+            interval(&arm.success_interval, true),
+            ratio(arm.cache_hit_ratio),
+            arm.l0_hashes
+                .iter()
+                .map(|h| h.chars().take(12).collect::<String>())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+    }
+    for c in &a.comparisons {
+        let verdict = match c.verdict {
+            ExperimentVerdict::InsufficientSample => "muestra insuficiente",
+            ExperimentVerdict::Better => "mejor",
+            ExperimentVerdict::Worse => "peor",
+            ExperimentVerdict::NoDifference => "sin diferencia medible",
+        };
+        let _ = writeln!(
+            out,
+            "  {} contra control: {verdict}; éxito {}, costo x{}",
+            c.arm,
+            interval(&c.success_diff, true),
+            interval(&c.cost_ratio, false)
+        );
+    }
+    let _ = match (&a.decision.action, &a.decision.arm) {
+        (ExperimentAction::Enable, Some(arm)) => {
+            writeln!(out, "decisión: activar {arm} (por PR en roles/)")
+        }
+        _ => writeln!(out, "decisión: queda apagada (control)"),
+    };
+    out
+}
+
 /// Diagnóstico de cache en texto: ratio, tokens y una línea por causa.
 fn render_cache(d: &RunCacheDiagnosis) -> String {
     let mut out = String::new();
@@ -1612,6 +1724,48 @@ pub async fn run_api(api: &ApiClient, command: &Command, json: bool) -> Result<S
                 let _ = writeln!(out, "{line} {}", r.started_at.to_rfc3339());
             }
             Ok(out)
+        }
+        Command::Experiments => {
+            let list: ExperimentList = api.get("/v1/experiments", &[]).await?;
+            if json {
+                return to_json(&list);
+            }
+            let mut out = String::new();
+            if list.items.is_empty() {
+                let _ = writeln!(out, "(ningún experimento con corridas)");
+            }
+            for e in &list.items {
+                let _ = writeln!(
+                    out,
+                    "{} (rol {}): brazos {}; {} corridas, {} .. {}",
+                    e.experiment,
+                    e.role,
+                    e.arms.join(", "),
+                    e.runs,
+                    e.first_run.to_rfc3339(),
+                    e.last_run.to_rfc3339()
+                );
+            }
+            Ok(out)
+        }
+        Command::ExperimentShow {
+            id,
+            min_issues,
+            since,
+        } => {
+            let mut query = Vec::new();
+            if let Some(n) = min_issues {
+                query.push(("min_issues", n.to_string()));
+            }
+            if let Some(since) = since {
+                query.push(("since", since.clone()));
+            }
+            let a: ExperimentAnalysis = api.get(&format!("/v1/experiments/{id}"), &query).await?;
+            if json {
+                to_json(&a)
+            } else {
+                Ok(render_experiment(&a))
+            }
         }
         Command::RunCache(id) => {
             let d: RunCacheDiagnosis = api.get(&format!("/v1/runs/{id}/cache"), &[]).await?;

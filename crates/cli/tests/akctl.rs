@@ -742,6 +742,84 @@ async fn cache_diagnoses_a_run_against_the_previous_of_its_role(test_pool: PgPoo
     env.api(Some(&read), &["cache"]).await.expect(EXIT_USAGE);
 }
 
+/// E13-S2 (ADR-0073): `akctl experiments` y `akctl experiment show` leen lo que registró el
+/// worker; sin muestra suficiente la decisión es dejar la palanca apagada.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn experiments_list_and_show_the_analysis(test_pool: PgPool) {
+    let pool = own_pool(test_pool).await;
+    let env = Env::new(&pool).await;
+    let (_, run) = leased_with_run(&pool, env.tenant, "a").await;
+    {
+        let mut conn = pool.acquire().await.unwrap();
+        ak_store::experiments::set_arm(&mut conn, RunId::from_uuid(run), "memory-dev", "control")
+            .await
+            .unwrap();
+    }
+    let read = env.key("ana", &[Scope::Read]).await;
+
+    let list = env
+        .api(Some(&read), &["experiments", "--json"])
+        .await
+        .expect(EXIT_OK)
+        .json();
+    assert_eq!(list["items"][0]["experiment"], "memory-dev");
+    assert_eq!(list["items"][0]["runs"], 1);
+    let text = env.api(Some(&read), &["experiments"]).await;
+    assert!(text.expect(EXIT_OK).stdout.contains("memory-dev (rol dev)"));
+
+    let json = env
+        .api(
+            Some(&read),
+            &[
+                "experiment",
+                "show",
+                "memory-dev",
+                "--min-issues",
+                "10",
+                "--json",
+            ],
+        )
+        .await
+        .expect(EXIT_OK)
+        .json();
+    assert_eq!(json["min_issues_per_arm"], 10);
+    assert_eq!(json["arms"][0]["arm"], "control");
+    assert_eq!(json["arms"][0]["pending_issues"], 1);
+    assert_eq!(json["decision"]["action"], "keep_control");
+    let text = env
+        .api(Some(&read), &["experiment", "show", "memory-dev"])
+        .await
+        .expect(EXIT_OK)
+        .stdout
+        .clone();
+    assert!(text.contains("decisión: queda apagada"), "{text}");
+
+    env.api(Some(&read), &["experiment", "show", "otro"])
+        .await
+        .expect(EXIT_NOT_FOUND);
+    env.api(
+        Some(&read),
+        &["experiment", "show", "memory-dev", "--min-issues", "x"],
+    )
+    .await
+    .expect(EXIT_USAGE);
+    env.api(
+        Some(&read),
+        &["experiment", "show", "memory-dev", "--since", "ayer"],
+    )
+    .await
+    .expect(EXIT_USAGE);
+    env.api(Some(&read), &["experiment", "show"])
+        .await
+        .expect(EXIT_USAGE);
+    env.api(Some(&read), &["experiments", "x"])
+        .await
+        .expect(EXIT_USAGE);
+    env.api(Some("ak_nada_nada"), &["experiments"])
+        .await
+        .expect(EXIT_UNAUTHENTICATED);
+}
+
 /// E10-S2 (ADR-0065): `akctl skills promote --dry-run` lista las skills leídas en más del 80%
 /// de las corridas medidas del rol; sin `--dry-run` no hace nada (la promoción es un PR).
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]

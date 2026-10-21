@@ -1,0 +1,73 @@
+# ============================================================================
+# BORRADOR · PENDIENTE DE REVISIÓN HUMANA (invariante 7, CODEOWNERS)
+# Lo propuso el agente de E13-S2 (ADR-0073). Para usarlo, copiarlo a
+# `policies/experiments.toml` por PR revisado y apuntar `AK_EXPERIMENTS_FILE`.
+# ============================================================================
+#
+# Experimentos A/B por rol. Sin `AK_EXPERIMENTS_FILE` no hay ninguno (apagado por
+# defecto). Cada issue del rol cae en un brazo por un hash de (id del
+# experimento, id del issue), sin LLM; todas sus corridas usan ese brazo y lo
+# registran en `runs.experiment` / `runs.experiment_arm`. El análisis es
+# `akctl experiment show <id>` (`GET /v1/experiments/{id}`): sin 100 issues
+# cerrados por brazo, o con intervalos que no descartan perder, la decisión es
+# dejar la palanca apagada. Activarla es un PR en `roles/`.
+#
+# Reglas que el worker verifica al arrancar (si no, no arranca):
+# - Un experimento activo por rol, y el rol tiene que estar cargado.
+# - El brazo `control` es el rol tal cual: sin `overrides` ni `changes_l0`.
+# - Cada brazo solo pisa `context`, `max_read_lines`, `profiles` o `tools`
+#   (nunca nombre, credenciales, verificadores, `[merge]` ni `[breaker]`).
+# - Un brazo no suma herramientas ni credenciales (tampoco una
+#   `api_key_credential` nueva en `profiles`): solo acota las del rol.
+# - `changes_l0` tiene que decir la verdad: un brazo que cambia L0 parte el
+#   cache del rol (ADR-0064) y lo declara; uno que no la cambia no lo declara.
+# - Cambiar los brazos de un experimento = id nuevo (el hash reparte distinto).
+# - Un brazo que pisa `profiles` reemplaza la lista entera: si el rol usa el
+#   failover a la API (E4-S7), el brazo tiene que conservar el perfil
+#   `anthropic_api` o ese failover falla cerrado en las corridas del brazo.
+#
+# Palancas que un brazo NO puede probar porque son del worker o del scheduler,
+# no del rol: RTK (`AK_SANDBOX`), TTL de cache (`AK_ROLE_TTL_POLICY`). Esas se
+# comparan con dos perfiles de `ak-evals` sobre el mismo set (ADR-0063 §5).
+
+[[experiments]]
+id = "memory-dev-v1"
+role = "dev"
+enabled = false
+hypothesis = "La memoria del rol (E10-S5) baja los tokens ponderados por issue entregado sin bajar el éxito."
+
+[[experiments.arms]]
+name = "control"
+
+[[experiments.arms]]
+name = "memory"
+# Suma la regla `rules_memory` a L0.
+changes_l0 = true
+overrides = { context = { memory = true } }
+
+[[experiments]]
+id = "read-guard-dev-v1"
+role = "dev"
+enabled = false
+hypothesis = "La guarda de lecturas grandes (E3-S6, 400 líneas) ahorra tokens sin costar éxito; el brazo la apaga."
+
+[[experiments.arms]]
+name = "control"
+
+[[experiments.arms]]
+name = "unguarded"
+overrides = { max_read_lines = 0 }
+
+[[experiments]]
+id = "world-sre-v1"
+role = "sre"
+enabled = false
+hypothesis = "El extracto del modelo del mundo (E12-S5) sube el éxito del rol sre más de lo que cuesta."
+
+[[experiments.arms]]
+name = "control"
+
+[[experiments.arms]]
+name = "world"
+changes_l0 = true
+overrides = { context = { world = true } }

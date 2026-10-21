@@ -9,6 +9,7 @@ pub mod budgets;
 pub mod cache;
 pub mod efficiency;
 mod entry;
+pub mod experiments;
 mod prices;
 mod repo;
 pub mod retirement;
