@@ -20,6 +20,8 @@ min_success_pct = 30
 # PENDIENTE: modelos los decide el humano (D6 de revisión humana).
 [tiers]
 small = "claude-haiku-4-5"
+# QA E11-S2: la fuente de retiro da a Haiku 4.5 "Not sooner than October 15, 2026" (activo);
+# confirmar el modelo pequeño antes de activar la tabla.
 medium = "claude-sonnet-5-5"
 large = "claude-opus-5-5"
 

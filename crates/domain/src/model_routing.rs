@@ -412,15 +412,20 @@ pub fn decide(inputs: &RouteInputs<'_>) -> Result<RouteDecision, NoEligibleProfi
         tier = up;
         reason = RouteReason::LowSuccess;
     }
+    // El piso de riesgo es un piso: ni el presupuesto ni la elegibilidad bajan de él (QA
+    // E11-S2). Si el presupuesto no alcanza en el piso, la corrida va en el piso y la corta la
+    // guarda de presupuesto (ADR-0022); si en el piso y arriba no hay nada elegible, no se lanza.
+    let above_floor = |t: Tier| inputs.risk_floor.is_none_or(|floor| t >= floor);
     if let Some(remaining) = inputs.remaining_budget {
         while let Some(down) = tier.down()
+            && above_floor(down)
             && cand(tier).estimate_weighted.is_some_and(|e| e > remaining)
         {
             tier = down;
             reason = RouteReason::Budget;
         }
     }
-    // Ante la duda, el más capaz: primero hacia arriba, después hacia abajo.
+    // Ante la duda, el más capaz: primero hacia arriba, después hacia abajo (hasta el piso).
     let mut order = vec![tier];
     let mut t = tier;
     while let Some(up) = t.up() {
@@ -428,7 +433,9 @@ pub fn decide(inputs: &RouteInputs<'_>) -> Result<RouteDecision, NoEligibleProfi
         t = up;
     }
     let mut t = tier;
-    while let Some(down) = t.down() {
+    while let Some(down) = t.down()
+        && above_floor(down)
+    {
         order.push(down);
         t = down;
     }
@@ -599,6 +606,31 @@ mod tests {
         let err = run(Tier::Medium, 0, None, None, [&s, &m, &l2]).unwrap_err();
         assert_eq!(err.tried.len(), 3);
         assert!(err.to_string().contains("small=s (retired)"), "{err}");
+    }
+
+    #[test]
+    fn the_risk_floor_bounds_budget_and_ineligibility() {
+        let s = cand("s");
+        let mut m = cand("m");
+        let mut l = cand("l");
+        m.estimate_weighted = Some(50_000);
+        l.estimate_weighted = Some(200_000);
+        // R3 con piso `large` y presupuesto corto: no baja del piso.
+        let d = run(Tier::Medium, 0, Some(Tier::Large), Some(10), [&s, &m, &l]).unwrap();
+        assert_eq!((d.tier, d.reason), (Tier::Large, RouteReason::Risk));
+        // Piso `medium`: el presupuesto baja hasta el piso y no más.
+        let mid = run(Tier::Large, 0, Some(Tier::Medium), Some(10), [&s, &m, &l]).unwrap();
+        assert_eq!((mid.tier, mid.reason), (Tier::Medium, RouteReason::Budget));
+        // El grande retirado con piso `large`: no cae a uno más chico, no se lanza.
+        l.ineligible = Some(Ineligibility::Retired);
+        let err = run(Tier::Small, 0, Some(Tier::Large), None, [&s, &m, &l]).unwrap_err();
+        assert_eq!(
+            err.tried,
+            vec![(Tier::Large, "l".into(), Ineligibility::Retired)]
+        );
+        // Piso `medium` con el grande retirado: el mediano sirve.
+        let ok = run(Tier::Small, 0, Some(Tier::Medium), None, [&s, &m, &l]).unwrap();
+        assert_eq!(ok.tier, Tier::Medium);
     }
 
     #[test]

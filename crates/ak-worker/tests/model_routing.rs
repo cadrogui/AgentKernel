@@ -198,6 +198,10 @@ async fn two_failures_escalate_the_next_wake_to_the_large_model(pool: PgPool) {
 }
 
 async fn retire(pool: &PgPool, model: &str, source: EventSource) {
+    retire_on(pool, model, source, "2026-01-01", false).await;
+}
+
+async fn retire_on(pool: &PgPool, model: &str, source: EventSource, on: &str, tentative: bool) {
     let id = uuid::Uuid::now_v7();
     let event = CanonicalEvent {
         id: EventId::from_uuid(id),
@@ -208,8 +212,8 @@ async fn retire(pool: &PgPool, model: &str, source: EventSource) {
         correlation_id: CorrelationId::from_uuid(id),
         occurred_at: chrono::Utc::now(),
         subject: Subject::default(),
-        payload: json!({"model": model, "source_model": model, "retires_on": "2026-01-01",
-                        "notify": "realtime"}),
+        payload: json!({"model": model, "source_model": model, "retires_on": on,
+                        "tentative": tentative, "notify": "realtime"}),
         raw_ref: RawRef::new(format!("internal:test/{id}")),
     };
     let mut conn = pool.acquire().await.unwrap();
@@ -236,6 +240,28 @@ async fn a_retired_model_is_skipped_upwards(pool: PgPool) {
         ),
         (Some("dev-medium"), Some("ineligible"), Some("medium"))
     );
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_postponed_or_tentative_retirement_does_not_retire(pool: PgPool) {
+    let r = routed("success", "[roles.dev]\ntask = \"handoff\"\n");
+    // QA E11-S2: el aviso más nuevo manda (postergación) y "not sooner than" no es un retiro.
+    retire_on(&pool, SMALL, EventSource::Internal, "2026-01-01", false).await;
+    retire_on(&pool, SMALL, EventSource::Internal, "2099-01-01", false).await;
+    retire_on(&pool, MEDIUM, EventSource::Internal, "2026-01-01", true).await;
+    let mut conn = pool.acquire().await.unwrap();
+    let today = chrono::Utc::now().date_naive();
+    let retired = ak_store::model_routing::retired_models(&mut conn, today)
+        .await
+        .unwrap();
+    assert!(retired.is_empty(), "{retired:?}");
+    drop(conn);
+    new_issue(&pool, "Retiro postergado", None, 3).await;
+    let mut w = worker(&pool, r.setup.config.clone()).await;
+
+    let run = w.tick().await.unwrap().runs[0].clone();
+
+    assert_eq!(profile(&pool, run.run_id).await["name"], "dev-small");
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
@@ -273,6 +299,28 @@ async fn with_every_model_retired_the_run_is_not_launched_and_the_issue_blocks(p
     .await
     .unwrap();
     assert_eq!(entries, 1);
+    // Invariante 2: nada queda en cola para el issue bloqueado y la vuelta siguiente no corre.
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE issue_id = $1 AND state IN ('queued', 'leased')",
+    )
+    .bind(id.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pending, 0);
+    assert!(w.tick().await.unwrap().runs.is_empty());
+    // La corrida no lanzada no dice nada del modelo: no suma al historial del perfil.
+    let mut conn = pool.acquire().await.unwrap();
+    let (samples, _) = ak_store::model_routing::profile_success(
+        &mut conn,
+        TenantId::INTERNAL,
+        "dev",
+        "dev-medium",
+        20,
+    )
+    .await
+    .unwrap();
+    assert_eq!(samples, 0);
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]

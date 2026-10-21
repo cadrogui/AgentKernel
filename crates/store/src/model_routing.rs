@@ -16,7 +16,8 @@ pub const FAILURE_LOOKBACK: i64 = 50;
 /// Corridas terminadas del issue desde `since` (último reset del breaker), de la más nueva a la
 /// más vieja: `Some(progressed)` si pasó por verificación (`completed`/`failed`), `None` si no
 /// dice nada del modelo (falla del proveedor con plan de reintento, cuota, infraestructura,
-/// lease, presupuesto, aprobación o herramienta larga).
+/// lease, presupuesto, aprobación o herramienta larga). Las corridas que el router no lanzó
+/// (`model_unavailable`) no se miran: su `progressed` sale del bloqueo, no del modelo.
 pub async fn failure_traces(
     conn: &mut PgConnection,
     issue_id: IssueId,
@@ -33,6 +34,7 @@ pub async fn failure_traces(
          WHERE issue_id = $1 AND ended_at IS NOT NULL
            AND ($2::timestamptz IS NULL OR started_at > $2)
            AND driver_outcome IS DISTINCT FROM 'usage_limit'
+           AND profile->>'reason' IS DISTINCT FROM 'model_unavailable'
          ORDER BY started_at DESC, id DESC
          LIMIT $3",
     )
@@ -47,7 +49,7 @@ pub async fn failure_traces(
 }
 
 /// Historial del perfil en el rol: de las últimas `window` corridas que pasaron por
-/// verificación, cuántas hay y cuántas progresaron.
+/// verificación, cuántas hay y cuántas progresaron (sin las que el router no lanzó).
 pub async fn profile_success(
     conn: &mut PgConnection,
     tenant_id: TenantId,
@@ -63,6 +65,7 @@ pub async fn profile_success(
                AND ended_at IS NOT NULL AND progressed IS NOT NULL
                AND outcome IN ('completed', 'failed')
                AND driver_outcome IS DISTINCT FROM 'usage_limit'
+               AND profile->>'reason' IS DISTINCT FROM 'model_unavailable'
              ORDER BY ended_at DESC, id DESC
              LIMIT $4
          ) recent",
@@ -100,19 +103,33 @@ pub async fn profile_estimate(
 }
 
 /// Modelos retirados a `today`: `model` y `source_model` de los `model.retirement_scheduled`
-/// internos (ADR-0036 §3) con `retires_on` ≤ hoy. Un evento de otra fuente no cuenta.
+/// internos (ADR-0036 §3). Por modelo cuenta solo el aviso más nuevo (una postergación emite
+/// otro con la fecha nueva y la vieja deja de valer), y ese aviso tiene que tener fecha firme
+/// con `retires_on` ≤ hoy: "not sooner than" (`tentative`) de un modelo que la fuente no da
+/// por `Retired` es un piso, no un retiro (así figura Haiku 4.5, activo, en la fuente real).
+/// Un evento de otra fuente no cuenta.
 pub async fn retired_models(
     conn: &mut PgConnection,
     today: NaiveDate,
 ) -> Result<BTreeSet<String>, StoreError> {
     let models: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT m.model
-         FROM events e
-         CROSS JOIN LATERAL (VALUES (e.payload->>'model'), (e.payload->>'source_model')) m(model)
-         WHERE e.kind = 'model.retirement_scheduled' AND e.source = 'internal'
-           AND m.model IS NOT NULL
-           AND CASE WHEN e.payload->>'retires_on' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
-                    THEN (e.payload->>'retires_on')::date <= $1
+        "WITH latest AS (
+             SELECT DISTINCT ON (e.payload->>'model')
+                    e.payload->>'model' AS model, e.payload->>'source_model' AS source_model,
+                    e.payload->>'retires_on' AS retires_on,
+                    COALESCE(e.payload->'tentative' = 'true'::jsonb, false)
+                        AND lower(COALESCE(e.payload->>'state', '')) <> 'retired' AS tentative
+             FROM events e
+             WHERE e.kind = 'model.retirement_scheduled' AND e.source = 'internal'
+               AND e.payload->>'model' IS NOT NULL
+             ORDER BY e.payload->>'model', e.seq DESC
+         )
+         SELECT DISTINCT m.model
+         FROM latest l
+         CROSS JOIN LATERAL (VALUES (l.model), (l.source_model)) m(model)
+         WHERE m.model IS NOT NULL AND NOT l.tentative
+           AND CASE WHEN l.retires_on ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+                    THEN l.retires_on::date <= $1
                     ELSE false END",
     )
     .bind(today)

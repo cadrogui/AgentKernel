@@ -2157,3 +2157,24 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: cancelar desde un hito del flujo: el falso deja `grandchild_pid` después de emitir el stream; el test espera ese archivo (tope 20 s) y recién ahí cancela.
 - Trigger: un `thread::sleep` antes de `cancel()` o de un kill en un test.
 - Aplicaciones: 1 (E11-S2)
+
+### L-990 · Un "piso" que el presupuesto y la búsqueda de elegibilidad podían perforar · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA E11-S2): `decide` aplicaba el piso de riesgo (R3 → `large`) y después el presupuesto bajaba hasta `small`, y con `large` retirado la búsqueda caía a `medium`/`small`. Un issue R3 podía correr con el modelo más chico.
+- Causa raíz: cada regla movía el tier por su cuenta; el piso se aplicó una vez, al principio, y las reglas posteriores no lo conocían.
+- Regla: un límite inferior o superior se pasa a TODAS las reglas que mueven el valor después (bucles de degradación y de fallback incluidos), con un test por regla que lo intenta perforar.
+- Trigger: una decisión en pasos ("sube si…, baja si…, busca otro si…") con un piso o un techo.
+- Aplicaciones: 1 (QA E11-S2)
+
+### L-991 · El retiro de modelos se leyó como "cualquier aviso con fecha pasada" · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA E11-S2): `retired_models` daba por retirado un modelo con un aviso `tentative` ("Not sooner than", así figura Haiku 4.5, activo, en la fuente real) cuya fecha ya pasó, y uno postergado (el aviso viejo seguía valiendo).
+- Causa raíz: se consumió el evento de E5-S5 sin mirar su semántica: es un aviso deduplicado por fecha, no un estado; una fecha "not sooner than" es un piso.
+- Regla: al consumir eventos de aviso como estado, tomar el más nuevo por clave (`DISTINCT ON ... ORDER BY seq DESC`) y respetar los campos que lo califican (`tentative`, `state`). Probar con la forma real de la fuente.
+- Trigger: una consulta que deriva un estado actual de eventos que se emiten una vez por valor.
+- Aplicaciones: 1 (QA E11-S2)
+
+### L-992 · Una corrida no lanzada sumaba "progreso" al historial del perfil · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA E11-S2): la corrida que el router no lanza (`model_unavailable`) deja `outcome = failed` y `progressed` calculado por el cambio de estado del issue (queda `blocked`), así que entraba en `profile_success` y en la racha de fallos del perfil de respaldo.
+- Causa raíz: `progressed` mide cambio de estado del issue, no trabajo del modelo; los filtros del router copiaron los del breaker sin excluir corridas sin modelo.
+- Regla: toda estadística por modelo/perfil excluye las corridas que no llamaron al modelo (hoy `profile->>'reason' = 'model_unavailable'`); el test de la corrida no lanzada lo afirma.
+- Trigger: una métrica por modelo construida sobre `runs.progressed`.
+- Aplicaciones: 1 (QA E11-S2)
