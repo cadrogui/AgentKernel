@@ -2220,3 +2220,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: en un análisis por issue entregado, sin entregas en el control no hay cociente de costo (`None`) y decide solo el éxito; un test cubre 0 éxitos en cada brazo y en ambos.
 - Trigger: divisiones por "entregados", "éxitos" o cualquier conteo que puede ser 0 dentro de un remuestreo.
 - Aplicaciones: 1
+
+### L-1000 · Avisarle a un agente que ya terminó lo despierta y puede chocar con su QA · 2026-10-20 · estado: ACTIVA
+- Síntoma: el coordinador mandó una nota de coordinación al coder de E11-S2 cuando su QA ya trabajaba en el mismo worktree; el mensaje reanudó al coder, que commiteó y compiló en paralelo con la QA.
+- Causa raíz: SendMessage a un agente terminado lo reanuda; el coordinador lo usó como si fuera un aviso pasivo.
+- Regla: una vez lanzada la QA de una rama, toda instrucción sobre esa rama va solo a la QA; al coder no se le escribe más salvo para pedirle que pare.
+- Trigger: querer pasar una nota de integración a un coder cuya rama ya está en QA.
+- Aplicaciones: 1
+
+### L-1001 · `timeout` no existe en el Mac y un chequeo de GPG con él siempre da "bloqueado" · 2026-10-20 · estado: ACTIVA
+- Síntoma: el coordinador reportó GPG bloqueado con `timeout 10 gpg --clearsign`; el comando fallaba por no existir `timeout`, no por GPG. Un `git commit -S` real además quedó colgado esperando pinentry.
+- Causa raíz: herramienta GNU asumida en macOS; y pinentry interactivo sin terminal cuelga el commit.
+- Regla: chequear GPG con `echo test | gpg --batch --pinentry-mode error --clearsign`; si está bloqueado, no commitear (se cuelga) y pedir al usuario el desbloqueo.
+- Trigger: cualquier verificación de GPG o un commit firmado que no termina.
+- Aplicaciones: 1
