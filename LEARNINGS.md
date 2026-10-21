@@ -2178,3 +2178,38 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: toda estadística por modelo/perfil excluye las corridas que no llamaron al modelo (hoy `profile->>'reason' = 'model_unavailable'`); el test de la corrida no lanzada lo afirma.
 - Trigger: una métrica por modelo construida sobre `runs.progressed`.
 - Aplicaciones: 1 (QA E11-S2)
+
+### L-970 · Un test de "más barato gana" con 40 issues por brazo no puede ganar con no inferioridad de 5 puntos · 2026-10-21 · estado: ACTIVA
+- Síntoma (E13-S2): el test `cheaper_with_the_same_success_wins` falló: con 40 issues por brazo y 90% de éxito, el intervalo de Newcombe de la diferencia era ±0,14 y el veredicto daba `no_difference`; el mínimo por defecto de 30 issues por brazo hacía imposible declarar ganador con el margen de 5 puntos.
+- Causa raíz: elegí el mínimo de muestra y el margen por intuición, sin calcular el ancho del intervalo que producen. Con p = 0,9 el semiancho de la diferencia es ≈ 1,96·√(2·0,09/n): baja de 0,05 recién con n ≈ 280.
+- Regla: al fijar un umbral estadístico, calcular el ancho del intervalo para la muestra mínima antes de escribir el test; el mínimo por defecto tiene que permitir que el criterio se cumpla en un caso realista, y un test documenta el caso en que no alcanza (`a_wide_success_interval_is_not_a_win_even_if_cheaper`).
+- Trigger: cualquier decisión con intervalos, márgenes de no inferioridad o tamaños mínimos de muestra.
+- Aplicaciones: 1
+
+### L-971 · `ak-ledger` usa `ak-store` solo como dev-dependency: un tipo compartido va en `ak-domain` · 2026-10-21 · estado: ACTIVA
+- Síntoma (E13-S2): `ak_ledger::experiments` importaba `ak_store::experiments::IssueFacts` y compilaba en los tests del crate pero no en la lib.
+- Causa raíz: `ak-store` está en `[dev-dependencies]` de `ak-ledger` (los tests de integración usan la base) y no en `[dependencies]`; agregarla acoplaría el cálculo puro a la persistencia.
+- Regla: los hechos que llena el SQL y analiza una función pura viven en `ak-domain` (sin IO); `ak-store` los llena y `ak-ledger` los consume. Mirar `[dependencies]` antes de importar entre crates del plano de control.
+- Trigger: un `use ak_store::...` en `src/` de `ak-ledger` (o de otro crate puro).
+- Aplicaciones: 1
+
+### L-980 · Una variante de un rol hereda solo lo que el rol revisado ya tiene: lista blanca de claves no basta · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA E13-S2): la lista blanca de claves que un brazo puede pisar incluía `tools` y `profiles`, así que un brazo podía sumar `WebFetch` al plan de herramientas o un perfil `anthropic_api` con `api_key_credential` que el rol no pedía; la fábrica lo aceptaba porque validaba el TOML como si fuera un rol nuevo.
+- Causa raíz: se validó qué claves se pisan, no qué valores dan. Lo que concede capacidades (herramientas, credenciales) estaba en una clave permitida.
+- Regla: toda variante de algo revisado por PR (brazo, perfil derivado, override) se compara contra el original: herramientas y credenciales de la variante ⊆ las del original, y el test prueba agregar uno de cada uno.
+- Trigger: un mecanismo que construye un rol, perfil o política a partir de otro con overrides.
+- Aplicaciones: 1
+
+### L-981 · Lo que se arma por variante también se usa en la recuperación · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA E13-S2): `recovery_context` buscaba el perfil de una corrida huérfana en el rol base; una corrida de un brazo con un perfil propio (u otro modelo con el mismo nombre) se asentaba con el perfil del rol.
+- Causa raíz: el coder cambió las búsquedas del camino feliz (`context_of`) y no las del camino de recuperación, que no pasa por `run_job`.
+- Regla: al introducir una variante por corrida, buscar todos los `self.roles.get`/`self.contexts.get` (incluida la recuperación) y guardar en la fila lo necesario para reconstruirla (`runs.experiment`, `runs.experiment_arm`).
+- Trigger: estado por corrida que cambia qué rol o perfil se usa.
+- Aplicaciones: 1
+
+### L-982 · Un cociente contra un denominador infinito no es un intervalo · 2026-10-20 · estado: ACTIVA
+- Síntoma (QA E13-S2): con control 0/100 entregados, el bootstrap daba un cociente de costo [0, 0] y el brazo con 3/100 salía `better` por "más barato".
+- Causa raíz: el costo por issue entregado del control es infinito; cualquier cociente da 0 y pasa el umbral `< 1`.
+- Regla: en un análisis por issue entregado, sin entregas en el control no hay cociente de costo (`None`) y decide solo el éxito; un test cubre 0 éxitos en cada brazo y en ambos.
+- Trigger: divisiones por "entregados", "éxitos" o cualquier conteo que puede ser 0 dentro de un remuestreo.
+- Aplicaciones: 1

@@ -1029,7 +1029,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un reporte, cuando se genera, entonces incluye la diferencia porcentual contra `docs/evals/baseline.md` por rol.
 - Fuera de alcance: evals de calidad subjetiva.
 
-### E13-S2 · Experimentos A/B por rol
+### E13-S2 · Experimentos A/B por rol (mecanismo hecho 2026-10-21, ADR-0073; sin datos reales)
 - Fase 2 / Sprint 6 · 5 puntos · Depende de: E13-S1, E10-S6, E3-S3
 - Operación con `crates/evals`; resultados en `docs/evals/`
 - Patrón: Feature flag
@@ -1039,6 +1039,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado los nueve experimentos, cuando terminan, entonces cada uno tiene su documento con tokens ponderados por issue, tasa de éxito y la decisión tomada.
   - Dado una palanca sin mejora medible, cuando se decide, entonces queda apagada por defecto.
 - Fuera de alcance: —
+- Implementación (ADR-0073): experimentos por rol en `AK_EXPERIMENTS_FILE` (apagado sin la variable; borrador `policies/experiments.toml.example`); cada brazo es el rol con `overrides` (solo `context`, `max_read_lines`, `profiles`, `tools`) cargado como un rol, con `changes_l0` verificado contra la L0 compilada. Asignación determinista por hash de (experimento, issue) en `ak_domain::experiment`; cada corrida registra `runs.experiment`/`experiment_arm` (escritura única). Análisis puro `ak_ledger::experiments` sobre la función SQL `experiment_issues`: Wilson, Newcombe y bootstrap determinista del costo por issue entregado, mínimo de 100 issues cerrados por brazo; sin ganador claro, `keep_control`. `GET /v1/experiments[/{id}]`, `akctl experiments` y `akctl experiment show`. Los nueve documentos están en `docs/evals/experiments/` sin datos (solo el `claude` falso en tests y CI): el primer criterio queda pendiente de correr con el modelo real; RTK y TTL se miden con perfiles de `ak-evals` (no son del rol) y Graphify, delegación, salida concisa y revisión cruzada esperan sus historias.
 
 ---
 

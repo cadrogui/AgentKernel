@@ -6,6 +6,7 @@
 mod agent_state;
 mod approval;
 mod event;
+pub mod experiment;
 mod ids;
 mod issue;
 mod job;

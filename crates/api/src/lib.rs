@@ -11,6 +11,7 @@ pub mod auth;
 pub mod control;
 pub mod dto;
 pub mod error;
+pub mod experiments;
 pub mod handlers;
 pub mod memory;
 pub mod objectives;
@@ -104,6 +105,8 @@ pub struct ApiState {
         world::get_neighborhood,
         world::get_last_healthy_deploy,
         world::list_service_incidents,
+        experiments::list_experiments,
+        experiments::get_experiment,
     ),
     modifiers(&BearerAuth),
     tags(
@@ -120,6 +123,7 @@ pub struct ApiState {
         (name = "objectives", description = "Objetivos y key results (E8-S3)"),
         (name = "memory", description = "Memoria de los agentes por rol y proyecto (E10-S5)"),
         (name = "world", description = "Modelo del mundo: grafo proyectado del log (E12-S5)"),
+        (name = "experiments", description = "Experimentos A/B por rol y su análisis (E13-S2)"),
     )
 )]
 pub struct ApiDoc;
@@ -212,6 +216,8 @@ pub fn router(state: ApiState) -> Router {
             "/world/services/{name}/incidents",
             get(world::list_service_incidents),
         )
+        .route("/experiments", get(experiments::list_experiments))
+        .route("/experiments/{id}", get(experiments::get_experiment))
         .fallback(handlers::unknown_route)
         .layer(middleware::from_fn_with_state(
             state.clone(),

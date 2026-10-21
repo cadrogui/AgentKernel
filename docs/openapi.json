@@ -607,6 +607,152 @@
         ]
       }
     },
+    "/v1/experiments": {
+      "get": {
+        "tags": [
+          "experiments"
+        ],
+        "operationId": "list_experiments",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExperimentList"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "read"
+            ]
+          }
+        ]
+      }
+    },
+    "/v1/experiments/{id}": {
+      "get": {
+        "tags": [
+          "experiments"
+        ],
+        "operationId": "get_experiment",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Id del experimento",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "description": "Solo issues cuya primera corrida del experimento empezó desde esta fecha.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "min_issues",
+            "in": "query",
+            "description": "Issues cerrados por brazo antes de comparar (10..=10000, por defecto 100).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExperimentAnalysis"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "read"
+            ]
+          }
+        ]
+      }
+    },
     "/v1/hooks/dead-letters": {
       "get": {
         "tags": [
@@ -5015,6 +5161,294 @@
           "internal"
         ]
       },
+      "ExperimentAction": {
+        "type": "string",
+        "enum": [
+          "keep_control",
+          "enable"
+        ]
+      },
+      "ExperimentAnalysis": {
+        "type": "object",
+        "required": [
+          "experiment",
+          "until",
+          "min_issues_per_arm",
+          "success_margin",
+          "cost_margin",
+          "arms",
+          "excluded_mixed_issues",
+          "comparisons",
+          "decision"
+        ],
+        "properties": {
+          "experiment": {
+            "type": "string"
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "until": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "min_issues_per_arm": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "success_margin": {
+            "type": "number",
+            "format": "double"
+          },
+          "cost_margin": {
+            "type": "number",
+            "format": "double"
+          },
+          "arms": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExperimentArm"
+            }
+          },
+          "excluded_mixed_issues": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Issues que corrieron con más de un brazo o también fuera del experimento.",
+            "minimum": 0
+          },
+          "comparisons": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExperimentComparison"
+            }
+          },
+          "decision": {
+            "$ref": "#/components/schemas/ExperimentDecision"
+          }
+        }
+      },
+      "ExperimentArm": {
+        "type": "object",
+        "description": "Cifras de un brazo sobre sus issues cerrados (`done`, `blocked`, `failed`).",
+        "required": [
+          "arm",
+          "settled_issues",
+          "pending_issues",
+          "delivered_issues",
+          "weighted_tokens",
+          "runs",
+          "l0_hashes"
+        ],
+        "properties": {
+          "arm": {
+            "type": "string"
+          },
+          "settled_issues": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pending_issues": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Issues todavía abiertos: no cuentan (su costo no está completo).",
+            "minimum": 0
+          },
+          "delivered_issues": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "success_rate": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "success_interval": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ExperimentInterval",
+                "description": "Wilson del 95%."
+              }
+            ]
+          },
+          "weighted_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "weighted_tokens_per_delivered_issue": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "cache_hit_ratio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "runs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "l0_hashes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "`l0_hash` con que corrió el brazo: distinto del de `control` = parte el cache del rol."
+          }
+        }
+      },
+      "ExperimentComparison": {
+        "type": "object",
+        "description": "Un brazo contra `control`.",
+        "required": [
+          "arm",
+          "verdict"
+        ],
+        "properties": {
+          "arm": {
+            "type": "string"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/ExperimentVerdict"
+          },
+          "success_diff": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ExperimentInterval",
+                "description": "Éxito del brazo menos el de control (Newcombe, 95%)."
+              }
+            ]
+          },
+          "cost_ratio": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ExperimentInterval",
+                "description": "Tokens por issue entregado del brazo / los de control (bootstrap, 95%)."
+              }
+            ]
+          }
+        }
+      },
+      "ExperimentDecision": {
+        "type": "object",
+        "required": [
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ExperimentAction"
+          },
+          "arm": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ExperimentInterval": {
+        "type": "object",
+        "required": [
+          "low",
+          "high"
+        ],
+        "properties": {
+          "low": {
+            "type": "number",
+            "format": "double"
+          },
+          "high": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "ExperimentList": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExperimentSummary"
+            }
+          }
+        }
+      },
+      "ExperimentSummary": {
+        "type": "object",
+        "description": "Un experimento con corridas registradas.",
+        "required": [
+          "experiment",
+          "role",
+          "arms",
+          "runs",
+          "first_run",
+          "last_run"
+        ],
+        "properties": {
+          "experiment": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "arms": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "runs": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "first_run": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "last_run": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "ExperimentVerdict": {
+        "type": "string",
+        "enum": [
+          "insufficient_sample",
+          "better",
+          "worse",
+          "no_difference"
+        ]
+      },
       "Issue": {
         "type": "object",
         "required": [
@@ -6638,6 +7072,10 @@
     {
       "name": "world",
       "description": "Modelo del mundo: grafo proyectado del log (E12-S5)"
+    },
+    {
+      "name": "experiments",
+      "description": "Experimentos A/B por rol y su análisis (E13-S2)"
     }
   ]
 }
