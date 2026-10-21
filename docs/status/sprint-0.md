@@ -609,3 +609,4 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - E13-S2 experimentos A/B (ADR-0073, L-970+, 2026102108xxxx, 5505).
   - Con el tope de 40 % semanal, después de esta tanda no se lanzan coders nuevos.
 - **Mergeada E12-S1 GitLab** (QA ok y 1137 tests; QA corrigió que un pipeline hijo rojo daba verde). Pendientes en H33.
+- **Mergeada E13-S2** (QA ok, 1161 tests, 3 fixes: el brazo no puede dar más que el rol, la recuperación usa el brazo, y no hay ganador falso con control sin entregas). Faltan datos reales (decisión del usuario). Uso: semana 32 %, sesión 56 %.
