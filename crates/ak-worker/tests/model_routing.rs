@@ -467,3 +467,71 @@ async fn a_provider_failure_switches_provider_only_in_a_new_wake(pool: PgPool) {
     assert_eq!(providers(&pool, second.run_id).await, ["anthropic_api"]);
     assert_eq!(issue(&pool, id).await.state, IssueState::Done);
 }
+
+fn load_role(src: &str) -> std::sync::Arc<ak_drivers::Role> {
+    let factory = ak_drivers::ProfileFactory::new(ak_drivers::FactoryConfig {
+        tenant: TenantId::INTERNAL,
+        internal_tenant: TenantId::INTERNAL,
+        claude_bin: drivers_fixtures().join("fake-claude"),
+        launcher: std::sync::Arc::new(ak_drivers::HostLauncher),
+        probe_env: ak_drivers::SandboxEnv::new(),
+        allowed_env: Vec::new(),
+        own_loop: ak_drivers::OwnLoopConfig::default(),
+    });
+    std::sync::Arc::new(factory.load_role_str(src, "test").unwrap())
+}
+
+/// Unión con E13-S2: el brazo de un experimento puede pisar los `profiles` del rol. El router
+/// resuelve los tiers con el rol de la corrida que recibe, no con el cargado al arrancar.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn the_router_resolves_tiers_with_the_profiles_of_the_run_role(pool: PgPool) {
+    let files = tempfile::tempdir().unwrap();
+    let path = files.path().join("routing_models.toml");
+    std::fs::write(&path, table("[roles.dev]\ntask = \"handoff\"\n")).unwrap();
+    let prices_path = prices(&files);
+    let price_table = ak_ledger::PriceTable::parse(
+        &std::fs::read_to_string(&prices_path).unwrap(),
+        ak_ledger::PriceVersion::new("fixture").unwrap(),
+    )
+    .unwrap();
+    let base = load_role(ROLE);
+    let roles = std::collections::BTreeMap::from([("dev".to_owned(), base)]);
+    let router = ak_worker::model_router::ModelRouter::load(&path, &roles, &price_table).unwrap();
+    let id = new_issue(&pool, "Brazo", None, 3).await;
+    let record = issue(&pool, id).await;
+    let mut conn = pool.acquire().await.unwrap();
+    let now = chrono::Utc::now();
+
+    // El brazo renombra el perfil pequeño: el router elige el del brazo.
+    let arm = load_role(&ROLE.replace("dev-small", "dev-small-arm"));
+    match router
+        .route(
+            &mut conn,
+            &arm,
+            &record,
+            RunId::from_uuid(uuid::Uuid::now_v7()),
+            &price_table,
+            now,
+        )
+        .await
+        .unwrap()
+    {
+        ak_worker::model_router::Routed::Chosen(d) => assert_eq!(d.profile, "dev-small-arm"),
+        _ => panic!("el brazo resuelve los tres tiers"),
+    }
+    // Un brazo sin perfil para el modelo grande no resuelve: la corrida no se lanzaría.
+    let no_large = ROLE
+        .split("[[profiles]]\nname = \"dev-large\"")
+        .next()
+        .unwrap()
+        .to_owned();
+    assert_ne!(no_large, ROLE);
+    let arm = load_role(&no_large);
+    assert!(matches!(
+        router
+            .route(&mut conn, &arm, &record, RunId::from_uuid(uuid::Uuid::now_v7()), &price_table, now)
+            .await
+            .unwrap(),
+        ak_worker::model_router::Routed::Unresolved(m) if m.contains("tier large")
+    ));
+}

@@ -22,19 +22,33 @@ use sqlx::PgConnection;
 
 use crate::WorkerError;
 
-/// Tabla cargada, con el perfil de cada tier de cada rol enrutado.
+/// Tabla cargada y roles enrutados (validados al arrancar).
 #[derive(Debug)]
 pub struct ModelRouter {
     table: ModelRoutingTable,
     /// Primeros 16 hex del sha256 del archivo.
     digest: String,
-    profiles: BTreeMap<String, [String; 3]>,
+    routed: BTreeSet<String>,
 }
 
 /// Resultado de enrutar una corrida: la decisión o, sin perfil elegible, el motivo.
 pub enum Routed {
     Chosen(RouteDecision),
     Unavailable(NoEligibleProfile),
+    /// Los perfiles del rol de esta corrida (p. ej. los de un brazo de un experimento, E13-S2)
+    /// no resuelven los tres tiers de la tabla.
+    Unresolved(String),
+}
+
+fn profile_options(role: &Role) -> Vec<ProfileOption> {
+    role.profiles
+        .iter()
+        .map(|p| ProfileOption {
+            name: p.spec().name.clone(),
+            model: p.spec().model.clone(),
+            failover_api: p.spec().is_failover_api(),
+        })
+        .collect()
 }
 
 impl ModelRouter {
@@ -61,41 +75,34 @@ impl ModelRouter {
                 )));
             }
         }
-        let mut profiles = BTreeMap::new();
+        let mut routed = BTreeSet::new();
         for name in table.roles.keys() {
             let Some(role) = roles.get(name) else {
                 tracing::warn!(role = %name, "router de modelos: la tabla lista un rol que este worker no carga");
                 continue;
             };
-            let options: Vec<ProfileOption> = role
-                .profiles
-                .iter()
-                .map(|p| ProfileOption {
-                    name: p.spec().name.clone(),
-                    model: p.spec().model.clone(),
-                    failover_api: p.spec().is_failover_api(),
-                })
-                .collect();
             let resolved = table
-                .resolve_profiles(name, &options)
+                .resolve_profiles(name, &profile_options(role))
                 .map_err(|e| err(e.to_string()))?;
             tracing::info!(role = %name, small = %resolved[0], medium = %resolved[1], large = %resolved[2], "router de modelos: perfiles por tier");
-            profiles.insert(name.clone(), resolved);
+            routed.insert(name.clone());
         }
         let digest = hex::encode(Sha256::digest(src.as_bytes()))[..16].to_owned();
         Ok(Self {
             table,
             digest,
-            profiles,
+            routed,
         })
     }
 
     /// Solo los roles listados y cargados se enrutan.
     pub fn routes(&self, role: &str) -> bool {
-        self.profiles.contains_key(role)
+        self.routed.contains(role)
     }
 
-    /// Decide el perfil de la corrida con los hechos de la base.
+    /// Decide el perfil de la corrida con los hechos de la base. Los tiers se resuelven con los
+    /// perfiles de `role`, el de ESTA corrida (puede ser el de un brazo de un experimento, que
+    /// pisa `profiles`), no con el rol cargado al arrancar.
     pub async fn route(
         &self,
         conn: &mut PgConnection,
@@ -105,10 +112,13 @@ impl ModelRouter {
         prices: &PriceTable,
         now: DateTime<Utc>,
     ) -> Result<Routed, WorkerError> {
-        let profiles = self
-            .profiles
-            .get(&role.name)
-            .expect("route solo se llama para roles enrutados");
+        let profiles = match self
+            .table
+            .resolve_profiles(&role.name, &profile_options(role))
+        {
+            Ok(profiles) => profiles,
+            Err(e) => return Ok(Routed::Unresolved(e.to_string())),
+        };
         let origin_kind = match issue.created_from_event {
             Some(id) => events::get(conn, id)
                 .await?
@@ -129,7 +139,7 @@ impl ModelRouter {
         let retired = store::retired_models(conn, now.date_naive()).await?;
         let limits = &self.table.router;
         let mut candidates = Vec::with_capacity(3);
-        for name in profiles {
+        for name in &profiles {
             let model = role
                 .profile(name)
                 .map(|p| p.spec().model.clone())
@@ -179,6 +189,15 @@ impl ModelRouter {
                 "failures": d.failures,
                 "table": self.digest,
             },
+        })
+    }
+
+    /// `runs.profile` de una corrida cuyos perfiles no resuelven los tiers de la tabla.
+    pub fn record_unresolved(&self, fallback: &str, message: &str) -> Value {
+        json!({
+            "name": fallback,
+            "reason": "model_unavailable",
+            "router": {"unresolved": message, "table": self.digest},
         })
     }
 

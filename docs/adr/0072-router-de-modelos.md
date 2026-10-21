@@ -30,6 +30,8 @@ Hasta ahora el perfil de una corrida lo decidía el worker así: el del failover
    - Sin ningún perfil elegible: la corrida no se lanza (asiento en cero por `record_unlaunched`), el job falla y el issue queda `blocked` con `model_unavailable` (migración `20261021070000`). Nunca se cae al perfil de siempre si su modelo está retirado.
 6. **Registro**: `runs.profile = {"name", "model", "reason", "router": {"task", "tier", "base_tier", "failures", "table"}}`, donde `reason` es el último motivo que movió el tier (`task` si nada lo movió) y `table` los primeros 16 hex del sha256 del archivo. Los lectores existentes solo miran `name`. Sin evento nuevo: la decisión vive en la corrida y en el log (`router de modelos`).
 
+7. **Unión con E13-S2 (experimentos A/B).** El router resuelve los tiers en cada corrida con los perfiles del `role` que recibe `run_job` (el de un brazo puede pisar `profiles`), nunca con el rol cargado al arrancar; la validación al arrancar es sobre el rol base. Si los perfiles del brazo no resuelven los tres tiers, la corrida no se lanza y el issue queda `blocked`/`model_unavailable` (`runs.profile.router.unresolved`).
+
 ## Consecuencias
 - Para enrutar un rol, un humano agrega perfiles con los tres modelos al rol (protegido) y el rol a la tabla (protegida). Mientras tanto el router está apagado o no lista el rol y no cambia nada.
 - El retiro solo se ve si el chequeo semanal está configurado (`[model-deprecations]` de `infra/versions.toml`, pendiente de PR humano). Sin él, "retirado" nunca es cierto y solo queda la guarda de precio (estática, al arrancar). Es una limitación honesta, no un "sin novedades".

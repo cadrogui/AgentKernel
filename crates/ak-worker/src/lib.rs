@@ -1489,6 +1489,17 @@ impl Worker {
                                     .await?;
                                     (first, None, Some(none.to_string()))
                                 }
+                                model_router::Routed::Unresolved(message) => {
+                                    tracing::error!(run_id = %lease.run_id, issue_id = %lease.issue_id, error = %message, "router de modelos: los perfiles de la corrida no resuelven la tabla; la corrida no se lanza");
+                                    let first = first_profile(&role).spec().name.clone();
+                                    ak_store::model_routing::set_routed_profile(
+                                        &mut conn,
+                                        lease.run_id,
+                                        &router.record_unresolved(&first, &message),
+                                    )
+                                    .await?;
+                                    (first, None, Some(message))
+                                }
                             }
                         }
                         (retry, _) => {
