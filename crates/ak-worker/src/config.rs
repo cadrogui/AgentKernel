@@ -1406,6 +1406,11 @@ mod quota_policy_tests {
         assert_eq!(load_quota_gate(None).unwrap(), QuotaGate::default());
         assert!(load_quota_gate(Some("/no/existe/quota.toml".into())).is_err());
     }
+}
+
+#[cfg(test)]
+mod repos_tests {
+    use super::*;
 
     #[test]
     fn repos_file_loading_and_local_origin_checks() {
