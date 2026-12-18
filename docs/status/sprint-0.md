@@ -654,3 +654,9 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - Validación del coordinador: script y test leídos enteros, comparación de variables rehecha con un script propio, `just lint` y `just lint-arch` en verde, `just test` con 1197 pasados, 0 fallidos y 37 ignorados (11 tests nuevos).
   - `just preflight-real-run` en esta máquina: imagen, red, proxy y precios ok; faltan el rol real (T-03) y el token (M-01).
   - Sin verificar: el caso "token presente" contra el llavero real y el comando del README contra el worker; los dos se ven en C-05.
+- **T-03 entregada, sin mergear (Gemini, ronda 1; rama `plan/t-03`, commit `f6dbb43`):** `roles/dev.toml`, protegido, espera la revisión del usuario (M-02).
+  - Contenido: `make test`, `claude-sonnet-5-5`, 30 turnos, 1800 s, las seis herramientas; sin credenciales, merge, verificadores extra, `needs_human`, memoria, mundo, incidente ni skills. El charter es idéntico al del borrador (comprobado leyendo los dos TOML).
+  - Validación parcial del coordinador: diff leído, `just lint` y `just lint-arch` en verde, los tres tests del rol pasan, `akctl policy check` da `allow` en `dev` (código 0) y `deny` en `prod` (código 4). `just test` entero se corre antes del merge.
+  - Dato para la corrida: `make test` se clasifica `R2 unknown`. En `dev` lo permite `allow-r2-nonprod` sin obligaciones; un comando que el clasificador no conoce pasa igual en `dev`.
+  - Hallazgo para la ronda 2 (después de la revisión del usuario, junto con la línea "Revisión humana" de la cabecera): el test `worker_role_loading_accepts_real_dev_role` quedó dentro del módulo `pep_log_tests` de `crates/ak-worker/src/lib.rs`; va en un módulo de tests propio.
+  - Fuera de T-03: quitar el comentario "Decisiones a revisar" de `policies/risk_cases.toml` (RH-02), que espera la ratificación de D5.
