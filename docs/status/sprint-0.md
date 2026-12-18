@@ -692,4 +692,8 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - Validación del coordinador: diff completo leído; sobre la ronda 1, `just lint` y `just lint-arch` en verde y `just test` con 1228 pasados, 0 fallidos y 37 ignorados (12 tests nuevos); tras la ronda 2, `just lint` y los tests unitarios del worker (40 pasados).
   - Nota de diseño: la regla de nombres de credencial se copió en `ak-policy` (misma expresión que el catálogo y los roles) porque `ak-policy` no puede depender de `ak-broker` ni de `ak-drivers`. Son tres copias de la misma regla.
   - El worker todavía no usa el registro: lo usan T-06 a T-08.
-- **Etapa 2, lo que sigue:** T-06 (el server carga el registro y `akctl issue create --repo`).
+- **T-06 hecha (Gemini, una ronda, validada; merge de `plan/t-06`):** cargador único `RepoRegistry::load` en `ak_policy::repos`, usado por el worker (envoltura fina) y por `ak-server`, que no arranca con un archivo inválido. `POST /v1/issues` y `akctl issue create --repo` aceptan `repo` solo si es una clave exacta del registro; si no, HTTP 422 y `akctl` código 2. El repo queda en `subject.repo` del evento de origen `issue.requested`. Sin migración. `docs/openapi.json` al día.
+  - Validación del coordinador: diff completo leído; `just lint` y `just lint-arch` en verde; `just test` con 1232 pasados, 0 fallidos y 37 ignorados (4 tests nuevos).
+  - Para T-08: el worker todavía no mira `subject.repo`. Server y worker cargan cada uno su archivo, así que T-08 tiene que decir qué pasa si el issue trae un repo que el registro del worker no conoce. Además, con `subject.repo` puesto, la sección de proyecto de L1 cambia entre repos distintos (prefijo distinto por repo; esperado).
+  - Sin verificar: los 37 tests de Docker.
+- **Etapa 2, lo que sigue:** T-07 (espejo del repo en el host).
