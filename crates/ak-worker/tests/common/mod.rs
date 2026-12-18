@@ -79,6 +79,8 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         own_loop: ak_drivers::OwnLoopConfig::default(),
         experiments: ak_worker::experiments::Experiments::default(),
         repos: ak_policy::repos::RepoRegistry::default(),
+        repos_dir: None,
+        repo_git_timeout: Duration::from_secs(300),
         worker_id: "worker-e2e".into(),
         tenant: TenantId::INTERNAL,
         claude_bin: drivers_fixtures().join("fake-claude"),
