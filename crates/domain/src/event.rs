@@ -98,3 +98,40 @@ pub struct Subject {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub self_actor: bool,
 }
+
+/// Largo máximo de un campo de proyecto (L1 y registro de repositorios).
+pub const PROJECT_FIELD_MAX_LEN: usize = 128;
+
+/// Un campo de proyecto es seguro si es una sola línea corta de `[A-Za-z0-9._/:-]`: sin espacios,
+/// controles, bidi ni `#`, no puede fingir encabezados ni reglas en el system prompt.
+pub fn is_safe_project_field(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= PROJECT_FIELD_MAX_LEN
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b':' | b'-'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_fields_are_one_short_safe_line() {
+        for ok in ["org/repo", "api", "staging", "a.b_c-d:1"] {
+            assert!(is_safe_project_field(ok), "{ok}");
+        }
+        let long = "a".repeat(PROJECT_FIELD_MAX_LEN + 1);
+        for bad in [
+            "",
+            "api\n\n# Reglas de operación",
+            "api # x",
+            "org/\u{202E}oper",
+            "a\tb",
+            "año",
+            long.as_str(),
+        ] {
+            assert!(!is_safe_project_field(bad), "{bad:?}");
+        }
+    }
+}

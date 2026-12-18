@@ -26,7 +26,10 @@ pub mod world;
 
 pub use agent_state::{AgentState, PauseCause, RoleHold, WaitReason};
 pub use approval::{Approval, ApprovalError, ApprovalEvent, ApprovalState, ArtifactHash, HumanId};
-pub use event::{CanonicalEvent, DedupeKey, EventKind, EventSource, RawRef, Subject};
+pub use event::{
+    CanonicalEvent, DedupeKey, EventKind, EventSource, PROJECT_FIELD_MAX_LEN, RawRef, Subject,
+    is_safe_project_field,
+};
 pub use ids::{
     ApprovalId, CorrelationId, EventId, IssueId, JobId, ProcedureId, RunId, TenantId, ToolJobId,
 };

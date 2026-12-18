@@ -551,6 +551,7 @@ impl Worker {
                 message: "no hay ningún rol (*.toml)".to_owned(),
             });
         }
+        check_publish_credentials(&config.roles_dir, &roles, &config.repos)?;
         if let Some(spec) = config
             .experiments
             .all()
@@ -4346,6 +4347,34 @@ fn reject_self_app_checks(
                     check.app_id.unwrap_or_default()
                 ),
             });
+        }
+    }
+    Ok(())
+}
+
+/// La credencial de publicación de un repositorio la emite el broker solo en el host: si algún
+/// rol la declara en `credentials`, el worker no arranca para impedir que entre al sandbox
+/// (ADR-0074 §1).
+fn check_publish_credentials(
+    roles_dir: &Path,
+    roles: &BTreeMap<String, Arc<Role>>,
+    repos: &ak_policy::repos::RepoRegistry,
+) -> Result<(), WorkerError> {
+    for repo in repos.iter() {
+        let Some(cred) = repo.publish_credential.as_deref() else {
+            continue;
+        };
+        for role in roles.values() {
+            if role.credentials.iter().any(|c| c == cred) {
+                return Err(WorkerError::Roles {
+                    path: roles_dir.display().to_string(),
+                    message: format!(
+                        "el rol {:?} declara la credencial {:?}, reservada como publish_credential \
+                         del repo {:?} (ADR-0074 §1)",
+                        role.name, cred, repo.name
+                    ),
+                });
+            }
         }
     }
     Ok(())

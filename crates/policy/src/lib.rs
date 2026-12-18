@@ -15,6 +15,7 @@ pub mod host_guard;
 pub mod long_tools;
 mod pdp;
 pub mod pep;
+pub mod repos;
 mod rules;
 mod shell;
 mod terraform;

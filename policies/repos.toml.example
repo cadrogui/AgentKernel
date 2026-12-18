@@ -1,0 +1,27 @@
+# Registro de repositorios gestionados por la plataforma (ADR-0074 §1).
+# Copiar a `policies/repos.toml` (o apuntar `AK_REPOS_FILE` a otro archivo) para
+# activarlo. El archivo real `policies/repos.toml` no se versiona si lleva rutas
+# locales de una máquina (está en `.gitignore`).
+#
+# Tope: 64 repositorios. Claves desconocidas en la raíz o en cada entrada impiden
+# arrancar.
+#
+# Cada entrada `[repos."dueño/repo"]` declara:
+# - `origin`: desde dónde sincroniza el espejo el worker. Admite dos formas:
+#     1. URL `https://host/ruta` sin usuario ni contraseña embebidos, sin query
+#        ni fragmento (no se permiten `http://`, `ssh://`, `git@...`, `file://`).
+#     2. Ruta local absoluta en el host (empieza con `/`, sin `..` ni bytes de
+#        control); el worker exige al arrancar que exista y sea un directorio.
+# - `default_branch`: rama por defecto del repositorio (sin `..`, sin `-` ni `/`
+#   al inicio, sin `/`, `.` ni `.lock` al final, sin `//`).
+# - `publish_credential` (opcional): nombre del catálogo de credenciales
+#   (`policies/credentials.toml`) que el broker emite solo en el host para
+#   publicar (`push`/PR).
+#   Regla de no publicar: sin `publish_credential`, el repositorio nunca se
+#   publica (modo para auditorías y evals). Si aparece en `credentials` de algún
+#   rol, el worker no arranca: el token de publicación nunca entra al sandbox.
+
+[repos."limceron-lang/limceron"]
+origin = "https://github.com/limceron-lang/limceron.git"
+default_branch = "main"
+# publish_credential = "limceron-push"   # opcional; sin ella el repo nunca se publica
