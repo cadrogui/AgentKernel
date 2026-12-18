@@ -109,21 +109,33 @@ pub fn ensure_mirror_with_git(
     let _lock = acquire_repo_lock(&lock_path, &entry.name, timeout, deadline)?;
 
     let mirror_path = owner_dir.join(format!("{repo}.git"));
-    // Un directorio vacío o a medias (sin `HEAD`) se trata como primera vez para poder
-    // inicializarlo o limpiarlo si falla.
-    let is_new = !mirror_path.join("HEAD").is_file();
+    // Separamos inicializar de borrar: si falta `HEAD`, `git init --bare` recompone el espejo
+    // sin tocar refs ni objetos; en cambio, ante una falla solo borramos lo que esta llamada
+    // creó o encontró vacío, nunca un directorio que ya tenía contenido.
+    let cleanup_on_err = is_absent_or_empty_dir(&mirror_path);
+    let needs_init = !mirror_path.join("HEAD").is_file();
 
-    let result = sync_mirror(&mirror_path, is_new, entry, git_bin, timeout, deadline);
-    if result.is_err() && is_new {
+    let result = sync_mirror(&mirror_path, needs_init, entry, git_bin, timeout, deadline);
+    if result.is_err() && cleanup_on_err {
         // Sin espejo a medias: la llamada siguiente, con el origen sano, parte limpio.
         let _ = std::fs::remove_dir_all(&mirror_path);
     }
     result
 }
 
+fn is_absent_or_empty_dir(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(meta) if meta.file_type().is_dir() => std::fs::read_dir(path)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
 fn sync_mirror(
     mirror_path: &Path,
-    is_new: bool,
+    needs_init: bool,
     entry: &RepoEntry,
     git_bin: &Path,
     timeout: Duration,
@@ -134,7 +146,7 @@ fn sync_mirror(
         RepoOrigin::Https(_) => "https",
     };
 
-    if is_new {
+    if needs_init {
         ensure_dir_0700(mirror_path, "create_mirror_dir")?;
         run_git(
             git_bin,

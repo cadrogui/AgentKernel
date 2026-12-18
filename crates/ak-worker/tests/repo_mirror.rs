@@ -797,3 +797,120 @@ fn atomic_fetch_rolls_back_all_ref_updates_and_prunes_on_ref_failure() {
     let recovered = ensure_mirror(&repos_dir, &entry, DEFAULT_TIMEOUT).unwrap();
     assert_eq!(recovered.default_commit, main_v2);
 }
+
+#[test]
+fn populated_mirror_missing_head_survives_failed_sync_with_ak_refs_intact() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let repos_dir = tmp.path().join("mirrors");
+    let main_v1 = init_origin_repo(&origin);
+
+    let entry = local_entry("acme/demo", &origin, "main");
+    let mirror = ensure_mirror(&repos_dir, &entry, DEFAULT_TIMEOUT).unwrap();
+    git_ok(
+        &mirror.path,
+        &["update-ref", "refs/heads/ak/issue-1", &main_v1],
+    );
+
+    // El espejo ya poblado pierde `HEAD` y el origen cae (borrado del disco).
+    std::fs::remove_file(mirror.path.join("HEAD")).unwrap();
+    std::fs::remove_dir_all(&origin).unwrap();
+
+    let err = ensure_mirror(&repos_dir, &entry, DEFAULT_TIMEOUT).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RepoMirrorError::GitFailed {
+                operation: "fetch",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+
+    // El directorio del espejo nunca se borra si ya tenía contenido al entrar.
+    assert!(
+        mirror.path.is_dir(),
+        "un espejo poblado sin HEAD no puede borrarse tras una falla"
+    );
+    // Comprobamos la ref suelta directamente en disco (sin depender de `HEAD`) y también
+    // resolviendo el commit con `--git-dir`.
+    let ref_file = mirror.path.join("refs/heads/ak/issue-1");
+    assert_eq!(
+        std::fs::read_to_string(&ref_file).unwrap().trim(),
+        main_v1,
+        "refs/heads/ak/issue-1 debe conservar su commit en disco"
+    );
+    let git_dir_arg = format!("--git-dir={}", mirror.path.display());
+    assert_eq!(
+        git_ok(
+            tmp.path(),
+            &[
+                &git_dir_arg,
+                "rev-parse",
+                "--verify",
+                "refs/heads/ak/issue-1^{commit}"
+            ],
+        ),
+        main_v1
+    );
+}
+
+#[test]
+fn populated_mirror_missing_head_recovers_head_and_preserves_ak_refs_when_origin_is_healthy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let repos_dir = tmp.path().join("mirrors");
+    let main_v1 = init_origin_repo(&origin);
+
+    let entry = local_entry("acme/demo", &origin, "main");
+    let mirror = ensure_mirror(&repos_dir, &entry, DEFAULT_TIMEOUT).unwrap();
+    git_ok(
+        &mirror.path,
+        &["update-ref", "refs/heads/ak/issue-1", &main_v1],
+    );
+
+    let main_v2 = commit_file(&origin, "README.md", "dos\n", "segundo commit");
+    std::fs::remove_file(mirror.path.join("HEAD")).unwrap();
+
+    let recovered = ensure_mirror(&repos_dir, &entry, DEFAULT_TIMEOUT).unwrap();
+    assert_eq!(recovered.path, mirror.path);
+    assert_eq!(recovered.default_commit, main_v2);
+    assert_eq!(
+        git_ok(&mirror.path, &["symbolic-ref", "HEAD"]),
+        "refs/heads/main"
+    );
+    assert_eq!(
+        git_ok(
+            &mirror.path,
+            &["rev-parse", "--verify", "refs/heads/ak/issue-1^{commit}"]
+        ),
+        main_v1
+    );
+}
+
+#[test]
+fn empty_existing_mirror_dir_is_removed_on_sync_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin-ausente");
+    let repos_dir = tmp.path().join("mirrors");
+    let mirror_path = repos_dir.join("acme").join("demo.git");
+    std::fs::create_dir_all(&mirror_path).unwrap();
+
+    let entry = local_entry("acme/demo", &origin, "main");
+    let err = ensure_mirror(&repos_dir, &entry, DEFAULT_TIMEOUT).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RepoMirrorError::GitFailed {
+                operation: "fetch",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(
+        !mirror_path.exists(),
+        "un directorio encontrado vacío al entrar debe limpiarse tras una falla"
+    );
+}

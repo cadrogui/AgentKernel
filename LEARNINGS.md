@@ -2269,3 +2269,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: todo comando `git` que opere sobre un directorio que puede no ser un repo válido (espejos bare, directorios gestionados por la plataforma) se invoca con `--git-dir=<ruta>` o `GIT_DIR`, nunca con `-C`.
 - Trigger: cualquier invocación de `git` desde Rust o scripts sobre una ruta de repo bare o un directorio bajo control de la plataforma.
 - Aplicaciones: 1
+
+### L-1007 · Decidir `remove_dir_all` por un archivo marcador borra directorios con contenido · 2026-12-18 · estado: ACTIVA
+- Síntoma: en T-07 ronda 2, `ensure_mirror` usaba `is_new = !mirror_path.join("HEAD").is_file()` tanto para correr `git init --bare` como para limpiar el directorio con `remove_dir_all` si la sincronización fallaba. Si un espejo poblado perdía `HEAD` y el origen estaba caído, la limpieza borraba todo el espejo, incluidas ramas `refs/heads/ak/issue-<id>` con trabajo sin publicar.
+- Causa raíz: se acoplaron dos decisiones distintas —reparar/inicializar un repositorio y borrarlo ante una falla— bajo un mismo predicado basado en un archivo marcador (`HEAD`).
+- Regla: una limpieza con `remove_dir_all` se decide por lo que la propia llamada creó (directorio ausente o vacío al entrar, con el candado ya tomado), nunca por la falta de un archivo marcador.
+- Trigger: cualquier código de inicialización o recuperación que borra un directorio en su rama de error tras comprobar la existencia de un archivo interno (`HEAD`, lock, manifest).
+- Aplicaciones: 1
