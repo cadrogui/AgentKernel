@@ -5016,7 +5016,10 @@ mod pep_log_tests {
         let out = super::redact_json(&redactor, &value).unwrap();
         assert_eq!(out["subject"], "git clone https://x:***@h/r");
     }
+}
 
+#[cfg(test)]
+mod role_loading_tests {
     /// T-03 (RH-02): el camino completo de carga de roles del worker (descubrimiento `*.toml`,
     /// fábrica, `RoleContext::load_file` / `parse_with_skills`, verificadores, merge y
     /// `ContextCompiler::check_role`) acepta el rol real `roles/dev.toml`.

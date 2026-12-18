@@ -1,6 +1,6 @@
 # ============================================================================
 # ROL REAL `dev` PARA LA PRIMERA CORRIDA (invariante 7, CODEOWNERS)
-# Revisión humana: pendiente (M-02)
+# Revisión humana: Mikel, 2026-12-18 (M-02)
 #
 # Decisiones (D6 y RH-02, plan del 2026-12-17):
 #   - Verificación: `verify_command = "make test"` (Limceron, C99 con Makefile).
