@@ -2248,3 +2248,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: toda receta que corre tests que crean keys o cargan el catálogo (`admin_options_for`) antepone `AK_ADMIN_DATABASE_URL="{{admin_url}}"`, como `test`; una verificación se da por buena solo si pasa desde una shell limpia.
 - Trigger: tests que pasan "en mi shell" y fallan en otra con `MissingEnv`; agregar una receta nueva de tests al `justfile`.
 - Aplicaciones: 1
+
+### L-1004 · El coordinador arregló código él mismo cuando la instrucción era delegar toda tarea al agente implementador · 2026-12-17 · estado: ACTIVA
+- Síntoma: en C-02 el coordinador encontró dos defectos (`scripts/sandbox-verify.sh`, receta `test-sandbox`), los corrigió y los commiteó (`5b14d9b`). El usuario lo corrigió: cada tarea la desarrolla un subagente Gemini y el coordinador solo valida.
+- Causa raíz: el coordinador se reservó en el plan las tareas "C-nn" y trató un arreglo de una línea como parte de verificar; la instrucción del usuario no tenía excepción por tamaño ni por tipo de tarea.
+- Regla: toda tarea del plan, y todo cambio que aparezca al validar, se lanza como subagente Gemini 4 Neon (esfuerzo medio). El coordinador escribe el encargo, valida la entrega, devuelve hallazgos al agente y mantiene los docs de coordinación; no edita código, scripts ni recetas.
+- Trigger: tener el arreglo "a una línea de distancia" mientras se valida o se verifica algo.
+- Aplicaciones: 1
