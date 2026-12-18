@@ -647,4 +647,4 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - `just demo` fija `host` y `demo-docker` ya fijaba `docker`. `just dev` no fija nada a propósito: quien lo corre con `AK_CLAUDE_BIN` define las obligatorias, igual que `AK_ENV`.
   - Los perfiles de evals también la exigen en `[flags]` (`Profile::parse`): un perfil con la CLI real ya no puede caer a `host` por omisión.
   - Validación del coordinador: diff completo leído, `just lint` y `just lint-arch` en verde, `just test` con 1186 pasados, 0 fallidos y 37 ignorados (3 tests nuevos). No se corrió `just test-sandbox`: los lanzadores de docker ya fijaban la variable y la entrega no los toca.
-  - Queda para T-02: el README repite tres veces el párrafo "Variables del worker" (líneas 136 a 138, ya estaba así antes de T-01); se limpia junto con la sección de la CLI real.
+  - Queda para T-02: el README trae tres versiones solapadas del párrafo "Variables del worker" (líneas 136 a 138: 27, 38 y 51 variables, 26 en común; ya estaba así antes de T-01). Hay que unirlas en una sola lista sin perder ninguna variable, junto con la sección de la CLI real.
