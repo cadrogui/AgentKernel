@@ -626,3 +626,20 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
 - **C-02 hecha:** `ak-sandbox:dev` reconstruida (891 MB), red `ak-sandbox` con el proxy de egress arriba, `just sandbox-verify` en verde y `just test-sandbox` con 36 pasados. Dos arreglos de herramientas en el camino: el patrón del separador en `scripts/sandbox-verify.sh` (L-1002) y `AK_ADMIN_DATABASE_URL` en la receta `test-sandbox` (L-1003).
 - **Corrección del usuario:** cada tarea del plan la desarrolla un subagente Gemini 4 Neon (esfuerzo medio) y el coordinador solo valida, también las tareas `C-nn` y los arreglos que aparezcan al validar (L-1004). Los dos arreglos de C-02 los había hecho el coordinador (`5b14d9b`).
 - **C-03 hecha (Gemini, validada):** quitados 56 worktrees y 60 ramas, todas contenidas en `main` (comprobado contra una foto previa de las 63 ramas; sin `--force` ni `-D`). Quedan `e10s3` y `e5s4` con su worktree: cada una tiene un commit de merge de `main` hacia la rama que `main` no contiene.
+
+### 2026-12-18
+- **C-04 hecha (Gemini, dos rondas, validada; merge `d217d4d`):** `docs/adr/0074-ciclo-de-vida-del-repo.md`, estado aceptada. La ronda 1 dejó seis preguntas abiertas al contrastar el plan con el código; el usuario las decidió y la ronda 2 las incorporó:
+  - verificación en dos fases (locales → escaneo → `push` y PR → CI sobre el commit publicado, registrado en `runs`);
+  - credencial de publicación con función propia del broker, declarada en `repos.toml` y prohibida en el rol;
+  - tabla de huellas adicionales por issue (`issues.fingerprint` no se toca);
+  - `ak-server` carga `AK_REPOS_FILE` (sin archivo, un pedido con `repo` da 422);
+  - al cerrar toda corrida la plataforma guarda la rama con una foto del árbol de trabajo como commit, leyendo `HEAD` del clon como dato;
+  - un repo sin credencial de publicación nunca se publica.
+- **Plan ajustado en el mismo merge:** T-09, T-16, T-17 y T-18 se partieron en `a`/`b`; T-06, T-14 y T-30 cambiaron de alcance; "Quién hace qué" recoge la corrección del 2026-12-17. La etapa 3 queda con tres tareas más y la etapa 2 con una más.
+- Validación: se contrastaron con el código las citas nuevas (`checks.rs`, `issue.rs`, `tool_jobs.sql`, broker, router, API y CLI) y todas coinciden. Entrega solo de documentos: no se corrió `just test`.
+- **Para los encargos que vienen** (detalles que el ADR deja a la implementación):
+  - T-14: decir si el escaneo corre también en un repo sin credencial de publicación;
+  - T-16b y T-17b: la credencial vence en 10 min y se revoca al usarse, así que hay que decir si una emisión cubre `push` y PR o son dos;
+  - T-16b: qué pasa si el lease de verificación se pierde a mitad del `push`;
+  - T-14, T-16b y T-09b cambian la máquina de estados (`verifying → blocked` y `awaiting_tool → blocked`): código, tabla del test y `ARCHITECTURE.md §6` a la vez.
+- La rama `plan/c-04` queda sin borrar (borrar ramas pide confirmación). Etapa 0 cerrada; sigue T-01.
