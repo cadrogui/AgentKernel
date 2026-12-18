@@ -98,6 +98,7 @@ Decisiones tomadas por delegación que amplían lo que un agente hace sin un hum
 | H34 | Router de modelos y experimentos | DECIDIDO | RH-28 |
 | H35 | La guarda de presupuesto cuenta la salida de menos | DECIDIDO (ratificar) | — |
 | H36 | Limceron no compila en Linux | DECIDIDO (ratificar) | — |
+| D15 | `policies/repos.toml.example` (registro de repos) | CERRADO | — |
 | H11 | Umbrales de cuota y Telegram | MIKEL | RH-12 |
 | H12 | Salida `needs_human` | DECIDIDO | — |
 | H13 | Failover crítico a la API | DECIDIDO | RH-25 |
@@ -261,6 +262,11 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 - **Verificado:** `policies/merge.cedar` y `policies/merge.toml` siguen en borrador y solo permiten el repo de ejemplo `acme/api`. Ningún rol de `roles/` declara `[merge]`. No existe una credencial `github-merge`. Los hallazgos de QA siguen abiertos en ADR-0052.
 - **Resolución:** el merge autónomo queda apagado: el agente abre el PR de Limceron y lo mergea Mikel. Se enciende por PR cuando haya datos de corridas reales y estén resueltos los hallazgos. La regla que convierte una aprobación de PR en anotación se mantiene.
 - **Tarea:** RH-17 (después).
+
+#### D15 · `policies/repos.toml.example` — CERRADO
+
+- **Qué es:** borrador del registro de repos (ADR-0074 §1, T-05): nombre `dueño/repo`, `origin`, `default_branch` y `publish_credential` opcional.
+- **Resolución:** Mikel lo aprobó sin cambios el 2026-12-18 (merge de `plan/t-05`). El archivo real `policies/repos.toml` no se versiona (lleva rutas de la máquina; está en `.gitignore`), así que su contenido no pasa por revisión de PR: lo escribe quien opera el worker.
 
 ### Decisiones de diseño
 
