@@ -476,6 +476,36 @@ async fn usage_limit_holds_the_role_and_resumes_by_itself(pool: PgPool) {
     assert!((ewma - 0.02).abs() < 1e-6, "{ewma}");
 }
 
+/// T-C05a: una corrida con el `claude` falso en el formato real (`unifiedWindows`) persiste
+/// `provider_quota.utilization` para cada ventana observada.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn quota_utilization_from_unified_windows_is_persisted_in_provider_quota(pool: PgPool) {
+    let s = setup("quota_weekly", None);
+    new_issue(&pool, "Verificar cuota semanal", None, 3).await;
+    let mut w = worker(&pool, s.config).await;
+
+    let report = w.tick().await.unwrap();
+    assert_eq!(report.runs.len(), 1, "{report:?}");
+    assert_eq!(report.runs[0].outcome, "completed");
+
+    let rows: Vec<(String, Option<f64>, bool)> = sqlx::query_as(
+        "SELECT limit_type, utilization::float8, resets_at IS NOT NULL
+         FROM provider_quota
+         WHERE profile = 'subscription'
+         ORDER BY limit_type",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].0, "five_hour");
+    assert!((rows[0].1.unwrap() - 0.10).abs() < 1e-6, "{:?}", rows[0]);
+    assert!(rows[0].2);
+    assert_eq!(rows[1].0, "seven_day");
+    assert!((rows[1].1.unwrap() - 0.92).abs() < 1e-6, "{:?}", rows[1]);
+    assert!(rows[1].2);
+}
+
 /// E5-S2 en el worker: con el presupuesto del rol agotado, el job no se toma (no es un wake)
 /// y el issue queda `paused` con motivo `budget_hard`; `akctl budget` muestra remanente 0.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]

@@ -206,7 +206,7 @@ Para usarlo con un Telegram real (pendiente de revisión humana; nunca se probó
 
 Diagnóstico de cache (E10-S4, ADR-0064): cada corrida guarda su prefijo (system prompt) en `context_prefixes`, deduplicado por hash, y su hash en `runs.prefix_hash`. `GET /v1/runs/{id}/cache` y `akctl cache <run_id>` comparan con la corrida anterior del mismo rol y dicen por qué no pegó el cache: L0 cambiado o con deriva (offset del primer byte distinto y sección), prefijo distinto (L1), rol frío, TTL vencido, otro perfil o sesión nueva, con el ratio del ledger. Con `[context] cache_hit_threshold_pct = <0..100>` en el rol, 3 corridas medidas seguidas bajo el umbral emiten `cache.degraded` (uno por racha; va al digest del canal).
 
-### Correr el worker con la CLI real (no se ejecutó nunca; leer antes)
+### Correr el worker con la CLI real (primera corrida el 2026-12-18; ver `docs/evals/primera-corrida.md`)
 
 Gasta la suscripción del usuario. Pasos, en orden:
 
@@ -236,7 +236,7 @@ AK_WORKSPACES_DIR="$HOME/ak-workspaces" \
 
 En modo docker el token no aparece en argv ni en archivos (`-e CLAUDE_CODE_OAUTH_TOKEN` sin valor), pero sí en `docker inspect` mientras el contenedor existe (ADR-0019). Con `AK_SANDBOX=host` el directorio y el `HOME` de la corrida no son una frontera de seguridad. Los verificadores corren en el mismo sandbox que la corrida con menos privilegios y sin las credenciales del agente (E8-S1, ADR-0042). En docker, `settings.json` lleva el hook de RTK para Bash (E3-S3, ADR-0029: reescribe los comandos y rechaza `HOME=`, `XDG_*`, `RTK_*` y `env -i`), la guarda de lecturas para `Read` (E3-S6, ADR-0046) y el PEP para todas las herramientas (`*`, `/usr/local/bin/ak-pep`, E6-S5, ADR-0045, con `AK_POLICIES_DIR` y `AK_ENV`); al terminar la corrida `rtk gain` va a la traza y a `ledger_entries.rtk_bytes_saved`. En host no hay hooks (`settings.json` vacío) y el arranque lo avisa. La traza de cada corrida (redactada, con topes) se pide con `GET /v1/runs/{id}/trace`.
 
-Qué anotar de la primera corrida (irá a `docs/evals/primera-corrida.md`):
+Puntos verificados en la primera corrida (resultados y diferencias en `docs/evals/primera-corrida.md`):
 
 - Modelo auxiliar que usa la CLI fijada (H2).
 - Tokens del prefijo del primer turno (≤ 15.000).

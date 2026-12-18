@@ -2255,3 +2255,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: toda tarea del plan, y todo cambio que aparezca al validar, se lanza como subagente Gemini 4 Neon (esfuerzo medio). El coordinador escribe el encargo, valida la entrega, devuelve hallazgos al agente y mantiene los docs de coordinación; no edita código, scripts ni recetas.
 - Trigger: tener el arreglo "a una línea de distancia" mientras se valida o se verifica algo.
 - Aplicaciones: 1
+
+### L-1005 · Los fixtures de `rate_limit_event` copiaron la documentación y ocultaron `unifiedWindows` · 2026-12-18 · estado: ACTIVA
+- Síntoma: el `claude` falso emitía `rate_limit_info.utilization` de nivel superior y la CLI real (2.1.292) la manda dentro de `unifiedWindows.<ventana>.utilization`, así que `provider_quota.utilization` quedó siempre en NULL en la primera corrida real.
+- Causa raíz: el fixture se escribió desde la documentación, sin una traza real que lo respaldara.
+- Regla: un fixture que imita un formato externo se contrasta con una traza real en cuanto exista y cita la versión y la fecha de la evidencia.
+- Trigger: agregar o tocar un fixture de `crates/drivers/tests/fixtures/stream/`.
+- Aplicaciones: 1
