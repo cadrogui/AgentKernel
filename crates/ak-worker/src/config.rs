@@ -52,6 +52,7 @@ const MAX_TOOL_MAX_LOG_BYTES: u64 = 64 << 20;
 pub const DEFAULT_TOOL_GRACE: Duration = Duration::from_secs(300);
 const LONG_TOOLS_FILE: &str = "long_tools.toml";
 const OWN_LOOP_FILE: &str = "own_loop.toml";
+const REPOS_FILE: &str = "repos.toml";
 const MAX_RESUME_MAX_CONTEXT_TOKENS: u64 = 1_000_000;
 
 /// Variable que siempre pasa del worker al agente. `HOME` no: cada corrida tiene el suyo,
@@ -252,6 +253,9 @@ pub struct WorkerConfig {
     /// Experimentos A/B por rol (E13-S2, ADR-0073): `AK_EXPERIMENTS_FILE` (protegido; sin la
     /// variable, ninguno). Se validan contra los roles en `Worker::new`.
     pub experiments: crate::experiments::Experiments,
+    /// Registro de repositorios (ADR-0074 §1): `AK_REPOS_FILE` (por defecto
+    /// `<AK_POLICIES_DIR>/repos.toml`, opcional y protegido).
+    pub repos: ak_policy::repos::RepoRegistry,
 }
 
 impl WorkerConfig {
@@ -602,6 +606,7 @@ impl WorkerConfig {
             }
         };
         let own_loop = load_own_loop(get("AK_OWN_LOOP_FILE"), &policies_dir)?;
+        let repos = load_repos(get("AK_REPOS_FILE"), &policies_dir)?;
         let experiments = match get("AK_EXPERIMENTS_FILE") {
             None => crate::experiments::Experiments::default(),
             Some(path) => crate::experiments::Experiments::load(std::path::Path::new(&path))
@@ -612,6 +617,7 @@ impl WorkerConfig {
         };
         Ok(Self {
             experiments,
+            repos,
             tools,
             own_loop,
             resume_max_context_tokens,
@@ -1253,6 +1259,45 @@ pub fn load_own_loop(
     ak_drivers::OwnLoopConfig::load(&path).map_err(invalid)
 }
 
+/// Registro de repositorios (ADR-0074 §1): `AK_REPOS_FILE` o, sin ella,
+/// `<policies>/repos.toml` si existe. Explícito y ausente, inválido o con un `origin` local
+/// inexistente (o que no es directorio): el worker no arranca.
+pub fn load_repos(
+    path: Option<String>,
+    policies_dir: &std::path::Path,
+) -> Result<ak_policy::repos::RepoRegistry, ConfigError> {
+    let explicit = path.is_some();
+    let path = path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| policies_dir.join(REPOS_FILE));
+    let invalid = |value: String| ConfigError::Invalid {
+        name: "AK_REPOS_FILE",
+        value,
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !explicit => {
+            return Ok(ak_policy::repos::RepoRegistry::default());
+        }
+        Err(e) => return Err(invalid(format!("{}: {e}", path.display()))),
+    };
+    let registry = ak_policy::repos::RepoRegistry::parse(&text)
+        .map_err(|e| invalid(format!("{}: {e}", path.display())))?;
+    for entry in registry.iter() {
+        if let ak_policy::repos::RepoOrigin::Local(local) = &entry.origin
+            && !local.is_dir()
+        {
+            return Err(invalid(format!(
+                "{}: {}: origin local {} no existe o no es un directorio",
+                path.display(),
+                entry.name,
+                local.display()
+            )));
+        }
+    }
+    Ok(registry)
+}
+
 pub fn load_quota_policy(path: Option<String>) -> Result<(QuotaGate, FailoverPolicy), ConfigError> {
     let explicit = path.is_some();
     let path = path.unwrap_or_else(|| DEFAULT_QUOTA_POLICY_FILE.to_owned());
@@ -1360,5 +1405,152 @@ mod quota_policy_tests {
         assert_eq!(ex.max_runs_per_hold, 2);
         assert_eq!(load_quota_gate(None).unwrap(), QuotaGate::default());
         assert!(load_quota_gate(Some("/no/existe/quota.toml".into())).is_err());
+    }
+
+    #[test]
+    fn repos_file_loading_and_local_origin_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let policies_dir = dir.path().join("policies");
+        std::fs::create_dir_all(&policies_dir).unwrap();
+        let local_repo = dir.path().join("local-repo");
+        std::fs::create_dir_all(&local_repo).unwrap();
+        let regular_file = dir.path().join("not-a-dir");
+        std::fs::write(&regular_file, "x").unwrap();
+
+        let policies_str = policies_dir.to_str().unwrap();
+        let base = |extra: &[(&str, &str)]| {
+            let mut vars = vec![
+                ("AK_CLAUDE_BIN", "/opt/fake-claude"),
+                ("AK_ROLES_DIR", "/tmp/roles"),
+                ("AK_PRICE_VERSION", "abc123"),
+                ("AK_ENV", "dev"),
+                ("AK_SANDBOX", "host"),
+                ("AK_POLICIES_DIR", policies_str),
+            ];
+            vars.extend_from_slice(extra);
+            WorkerConfig::from_lookup(move |name| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| (*v).to_owned())
+            })
+        };
+
+        // Sin variable y sin archivo por defecto -> registro vacío.
+        let cfg = base(&[]).unwrap();
+        assert_eq!(cfg.repos, ak_policy::repos::RepoRegistry::default());
+
+        // Variable definida y archivo ausente -> error.
+        let missing = dir.path().join("no-existe.toml");
+        let err = base(&[("AK_REPOS_FILE", missing.to_str().unwrap())])
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err,
+            ConfigError::Invalid {
+                name: "AK_REPOS_FILE",
+                ..
+            }
+        ));
+
+        // Archivo inválido -> error.
+        let bad_file = dir.path().join("bad.toml");
+        std::fs::write(&bad_file, "extra = 1\n").unwrap();
+        let err = base(&[("AK_REPOS_FILE", bad_file.to_str().unwrap())])
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err,
+            ConfigError::Invalid {
+                name: "AK_REPOS_FILE",
+                ..
+            }
+        ));
+
+        // Archivo válido con URL https y ruta local existente -> registro cargado.
+        let valid_file = dir.path().join("valid.toml");
+        std::fs::write(
+            &valid_file,
+            format!(
+                r#"
+[repos."limceron-lang/limceron"]
+origin = "https://github.com/limceron-lang/limceron.git"
+default_branch = "main"
+publish_credential = "limceron-push"
+
+[repos."org/local"]
+origin = {:?}
+default_branch = "main"
+"#,
+                local_repo.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let cfg = base(&[("AK_REPOS_FILE", valid_file.to_str().unwrap())]).unwrap();
+        assert!(cfg.repos.get("limceron-lang/limceron").is_some());
+        assert!(cfg.repos.get("org/local").is_some());
+
+        // Origin local inexistente -> error nombrando el repo.
+        let missing_local_file = dir.path().join("missing-local.toml");
+        let nonexistent_dir = dir.path().join("does-not-exist");
+        std::fs::write(
+            &missing_local_file,
+            format!(
+                "[repos.\"org/ausente\"]\norigin = {:?}\ndefault_branch = \"main\"\n",
+                nonexistent_dir.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let err = base(&[("AK_REPOS_FILE", missing_local_file.to_str().unwrap())])
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                err,
+                ConfigError::Invalid {
+                    name: "AK_REPOS_FILE",
+                    ref value,
+                } if value.contains("org/ausente")
+            ),
+            "{err}"
+        );
+
+        // Origin local que es un archivo regular (no directorio) -> error nombrando el repo.
+        let file_origin = dir.path().join("file-origin.toml");
+        std::fs::write(
+            &file_origin,
+            format!(
+                "[repos.\"org/archivo\"]\norigin = {:?}\ndefault_branch = \"main\"\n",
+                regular_file.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let err = base(&[("AK_REPOS_FILE", file_origin.to_str().unwrap())])
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                err,
+                ConfigError::Invalid {
+                    name: "AK_REPOS_FILE",
+                    ref value,
+                } if value.contains("org/archivo")
+            ),
+            "{err}"
+        );
+
+        // Sin variable, pero archivo por defecto inválido -> error.
+        std::fs::write(
+            policies_dir.join("repos.toml"),
+            "clave_desconocida = true\n",
+        )
+        .unwrap();
+        let err = base(&[]).err().unwrap();
+        assert!(matches!(
+            err,
+            ConfigError::Invalid {
+                name: "AK_REPOS_FILE",
+                ..
+            }
+        ));
     }
 }
