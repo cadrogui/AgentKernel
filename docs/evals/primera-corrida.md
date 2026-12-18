@@ -56,12 +56,14 @@ Una tarea que obliga a usar `Bash`: crear `suma.sh`, ejecutarlo y guardar la sal
 
 ## Diferencias con el `claude` falso
 
-Cada una es una tarea para el agente de desarrollo.
+Cada una fue una tarea para el agente de desarrollo; las dos están corregidas en `main` (T-C05a y T-C05b, 2026-12-18).
 
 1. **La utilización de la cuota no se lee.** La CLI real la manda en `rate_limit_info.unifiedWindows.<ventana>.utilization`; el parser la busca en `rate_limit_info.utilization`, que es lo que emite el falso. Efecto: `provider_quota.utilization` quedó vacío aunque la CLI informó 0,05, y la guarda proactiva de cuota (ADR-0033 §1) decide sin ese dato. El evento real trae además `overageStatus`, `overageDisabledReason` e `isUsingOverage`.
 2. **Aviso falso en cada corrida real.** `la suma por turno no coincide con el total informado por la CLI`: los mensajes `assistant` del stream traen la salida parcial (16 + 118 = 134) y el `result` la final (198). El ledger asienta el total correcto, pero la línea "corrida terminada" del log muestra 134 y el aviso por turno a la guarda de presupuesto cuenta de menos.
 
 Las dos se repitieron en la segunda corrida.
+
+Correcciones: el parser lee la utilización de `unifiedWindows` (T-C05a). La comparación trata la salida por turno como cota inferior y el log de cierre muestra el total informado (T-C05b). La guarda de presupuesto sigue contando la salida de menos durante la corrida: quedó documentado y pendiente de ratificar (H35 de `docs/status/revision-humana.md`). La traza de la primera corrida es ahora un fixture de los tests (`crates/drivers/tests/fixtures/stream/real_2_1_292_hola.jsonl`).
 
 Descartado: la primera corrida mostró un TTL de 300 s para el rol mientras la CLI escribe el cache con 1 h. En la segunda, la plataforma ya usó 3.600 s, tomados de lo que escribió la corrida anterior. Los 300 s eran el valor inicial de un rol sin historia.
 

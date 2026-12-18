@@ -678,4 +678,8 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - Ronda 2: el README decía "puntos verificados" sobre una lista con dos puntos sin medir; se corrigió la frase.
   - Validación del coordinador: diff completo leído; `just lint` y `just lint-arch` en verde; `just test` con 1214 pasados, 0 fallidos y 37 ignorados (7 tests nuevos). La ronda 2 cambió una línea del README y no se repitió la suite.
   - Sin verificar: una corrida real con el parser nuevo (se ve en la próxima), el formato real de un evento `rejected` (nunca se observó uno; el fixture lo supone igual al `allowed`) y `just test-sandbox`.
-- **Etapa 1, lo que queda:** T-C05b (aviso de la suma por turno).
+- **T-C05b hecha (Gemini, una ronda, validada; merge `931a8ca`):** `RunUsage::matches_reported` trata la salida por turno como cota inferior (la CLI real la informa a medias) y el log "corrida terminada" usa el total informado. La traza real de la primera corrida entró como fixture (`real_2_1_292_hola.jsonl`, idéntica a las seis primeras líneas de la traza; comprobado con `cmp`, sin token ni rutas del host) con un test del parser que cubre uso, asiento y cuota.
+  - Validación del coordinador: diff completo leído; `just lint` y `just lint-arch` en verde; `just test` con 1216 pasados, 0 fallidos y 37 ignorados (2 tests nuevos).
+  - Queda abierto y anotado como H35 en `revision-humana.md`: la guarda de presupuesto cuenta la salida de menos durante la corrida (32–34 % en las dos corridas reales). No se cambió; el ledger es exacto.
+  - Sin verificar: el texto del log en un test y una corrida real con los dos cambios.
+- **Etapa 1 cerrada.** Sigue la etapa 2 con T-04 (compilador de C en la imagen).

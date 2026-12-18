@@ -96,6 +96,7 @@ Decisiones tomadas por delegación que amplían lo que un agente hace sin un hum
 | H32 | Ruteo de alertas | DECIDIDO | RH-19, RH-20 |
 | H33 | GitLab | DECIDIDO | RH-27 |
 | H34 | Router de modelos y experimentos | DECIDIDO | RH-28 |
+| H35 | La guarda de presupuesto cuenta la salida de menos | DECIDIDO (ratificar) | — |
 | H11 | Umbrales de cuota y Telegram | MIKEL | RH-12 |
 | H12 | Salida `needs_human` | DECIDIDO | — |
 | H13 | Failover crítico a la API | DECIDIDO | RH-25 |
@@ -467,6 +468,12 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 - **Verificado:** solo existen los borradores `.example`; el tier pequeño apunta a `claude-haiku-4-5`.
 - **Resolución:** siguen apagados hasta tener el baseline y una semana de corridas reales. El primer experimento se decide con esos datos. El tier pequeño se confirma contra la fuente de retiros antes de encender el router.
 - **Tarea:** RH-28 (después).
+
+#### H35 · La guarda de presupuesto cuenta la salida de menos durante la corrida — DECIDIDO (ratificar)
+
+- **Qué es:** la CLI real informa la salida de cada turno a medias y el total exacto solo al cerrar. La guarda que corta una corrida por presupuesto suma esos parciales, así que ve menos salida de la que hubo.
+- **Verificado:** en las dos corridas reales del 2026-12-18 los turnos sumaron 134 y 177 tokens de salida contra 198 y 269 informados al final (entre 32 % y 34 % menos). El ledger asienta el total correcto (`docs/evals/primera-corrida.md`, `docs/reference/claude-code-headless.md`).
+- **Resolución:** se acepta por ahora. El presupuesto que decide si se lanza la corrida siguiente sale del ledger, que es exacto; el margen de error es solo el corte a mitad de una corrida. Se mide en la auditoría de Limceron. Si dices que no: hay que pedirle a la CLI los mensajes parciales (`--include-partial-messages`), que agranda la traza, y es una tarea nueva antes de la corrida sostenida.
 
 #### H11 · Umbrales de cuota y Telegram — MIKEL
 
