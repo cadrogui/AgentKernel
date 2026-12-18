@@ -1,84 +1,494 @@
-# Pendientes de revisión humana
+# Pendientes de revisión humana: resueltos el 2026-12-17
 
-Lista viva de lo que necesita una decisión o revisión de Mikel. La mantiene el coordinador: se agrega cada ítem al aparecer y se tacha al resolverse. Los agentes siguen trabajando en todo lo demás; nada de esta lista frena el resto del backlog salvo donde se indica.
+Este documento reemplaza por completo la lista anterior; la versión vieja queda en git (commit `14cca6e`).
 
-Última actualización: 2026-10-16. Nota: tu edición del 2026-10-16 partió de una copia vieja (2026-10-08) y había borrado D7–D13 y H7–H17; el coordinador restauró esas filas y conservó tus decisiones en la columna nueva (copia de tu versión en el scratchpad).
+- **Fecha:** 2026-12-17. La lista llevaba sin tocarse desde el 2026-10-20.
+- **Quién resolvió:** un agente, por delegación de Mikel del 2026-12-17 ("revísalo y resuélvelo"). Cada ítem se verificó contra `main` (HEAD `14cca6e`) leyendo el código; no se corrieron tests, Docker ni `cargo`.
+- **Recuento (49 ítems):** `CERRADO` 3 · `DECIDIDO` 38 · `MIKEL` 8.
+- **Estados:** `CERRADO` = ya está hecho en `main` o quedó obsoleto. `DECIDIDO` = decisión tomada por delegación; si implica cambios, hay una tarea derivada `RH-nn` (lista al final de la sección 4). `MIKEL` = solo él puede hacerlo.
+- **Nada de esto está implementado.** Las tareas `RH-nn` entran al plan de trabajo (`docs/status/plan-2026-12-17.md`, que las ordena y parte las grandes) después del visto bueno de Mikel. Las que tocan `policies/`, `roles/`, `infra/versions.toml` o `.github/CODEOWNERS` entran como PR que Mikel revisa (invariante 7).
+- **Todas las ramas que citaba la lista vieja están en `main`** (`e3s2`, `e6s3-e7s2`, `e7s6`, `e8s5`, `aprob-1020`, `deuda-1020`, `deuda-cache` y las demás). `e10s3` y `e5s4` solo tienen de más un commit de merge de `main` hacia la rama.
 
-## Urgentes (tienen fecha)
+## 1. Lo que necesita Mikel
 
-| # | Qué | Por qué urge | Recomendación | Decisión |
-|---|---|---|---|---|
-| H0 | **Incidente del 2026-10-06: un agente de QA ejecutó casos de ataque en tu Mac** | Un here-doc se cerró antes de tiempo y corrieron unas 750 invocaciones de `aws iam delete-user` y un `curl … \| sh` contra un dominio que no resuelve. Todas fallaron: el perfil AWS por defecto no tiene claves y no hay variables `AWS_*`. El coordinador verificó que `~` está intacto, que `core.sshCommand` no está definido y que no quedaron procesos | Revisar si `~/.aws/credentials` tiene perfiles con nombre con permisos de IAM y, si te deja más tranquilo, mirar CloudTrail por `DeleteUser` del 2026-10-06 (no debería haber nada: la CLI no llegó a autenticarse). Regla nueva en CLAUDE.md (L-078) | agregar guardrails → **LISTO SIN ACTIVAR (eb96ec6): `ak-host-guard` + `.claude/hooks/host-guard.sh`, ejemplo en `.claude/settings.host-guard.example.json` (matcher `Bash|Monitor`). Es lista negra: QA dejó huecos conocidos (variables en posición de comando, scripts, `ln -s ~ x && rm -rf x/`, `docker rm -fv`/`exec dropdb` sobre el Postgres compartido, `-p ak-otra-historia down -v`). Para activarlo: `just host-guard-build` y copiar el bloque a `.claude/settings.json`; decide si lo activo así o con las mejoras primero**|
-| H1 | **E0-S5 · baseline con Paperclip + RTK** | La corrida tenía que arrancar el 2026-10-08 para cerrar S0. Sin baseline no hay gate del MVP | Elegir y sanitizar 20–30 issues, montar Paperclip, correr una semana. Definiciones ya aprobadas en `docs/evals/README.md` |  |
-| H2 | **Retiro de Claude Haiku 4.5** (anunciado para no antes del 2026-10-15) | La CLI lo usa para llamadas auxiliares y está en `policies/prices.toml` | Revisar en la primera corrida real qué modelo auxiliar usa la CLI; actualizar precios y versión |  |
+Ordenado por lo que bloquea antes.
 
-## Archivos protegidos (invariante 7, CODEOWNERS)
+**Para la primera corrida real**
 
-| # | Archivo | Estado | Qué revisar | Decisión |
-|---|---|---|---|---|
-| D2 | `infra/versions.toml` | PROVISIONAL | Versiones (claude 2.1.285, rtk 0.46.0, gh 2.100.0, terraform 1.5.7), digest de la imagen base y sha256; falta kubectl. **Diferido por el usuario al final** | elige de preferencia latest, pero haz chequeo de conflictos inter versiones cuando corresponda → **APLICADO como borrador (eb96ec6): claude-code 2.1.292 (canal stable), rtk-oss 1.0.1 (Apache-2.0; la edición por defecto trae BUSL), gh 2.102.0, kubectl 1.37.1 nuevo, terraform se queda en 1.5.7 (1.6+ es BUSL). Falta tu OK final. Decidir: `rust-builder-image` 1.99.1 compila ak-pep pero CI y el host usan 1.92 (alinear a 1.92 o subir todo)**|
-| D3 | `policies/prices.toml` | BORRADOR | Precios oficiales consultados el 2026-10-06; QA los contrastó con la página oficial y coinciden. Recomiendo aprobar | ok → **HECHO 2026-10-16 (eb96ec6): marcado approved**|
-| D4 | `policies/routing.toml` | No existe; la tabla vive en `crates/rules/fixtures/routing.toml` | Reglas del router (E2-S1): qué evento crea, actualiza o anota un issue, y con qué ventana de coalescing. Al aprobar, se mueve a `policies/` | ok → **HECHO 2026-10-16 (eb96ec6): `policies/routing.toml` es la tabla por defecto; server y worker no arrancan sin ella**|
-| D5 | `policies/risk.toml` y `policies/risk_cases.toml` | BORRADOR (rama E5-S2/E6-S1, devuelta por QA) | Clasificación R0–R3 de comandos y planes de Terraform. QA encontró 37 comandos R3 clasificados por debajo; se agregan como casos de regresión. Revisar sobre todo qué cuenta como R3 y la regla "ante la duda, hacia arriba". Decisión abierta: `git clean -fdx`, `git reset --hard` y `git branch -D` locales quedaron en R2 (solo destruyen trabajo local del workspace); pasarlos a R3 es una línea | estoy con duda |
-| D6 | `roles/` (rol real) | `roles/demo.toml.example` y, desde el 2026-10-08, borradores `dev`, `sre`, `reviewer` y `security` (`.toml.example`) destilados de agency-agents (MIT, commit `f99f6aa`) y, para `dev`, `reviewer` y `security`, de gstack (MIT, ADR-0036); origen y criterio en `roles/ORIGEN-agency-agents.md` | Revisar los charters y elegir `verify_command`, modelo y `max_turns`; para usar uno, copiarlo a `roles/<nombre>.toml` en un PR. Para la primera corrida real alcanza con `dev` | la parametrizacion de los roles deberia ser por mantenedores y estar almacenada en una bd, necesito tus insights del por que elegiste archivos estaticos .toml |
-| D7 | `.github/CODEOWNERS` | Handle supuesto `@mikelcarozzi` | Confirmar el usuario de GitHub cuando haya remoto (los commits salen con `cadrogui@gmail.com`) |  |
-| D8 | `infra/egress/` (allowlist del proxy del sandbox) | En main (E3-S1) | Allowlist de egress del sandbox (hoy solo `api.anthropic.com`) e imagen Alpine del proxy fijada. Decidir si se muda a `policies/` o a `infra/versions.toml` |  |
-| D9 | `policies/hooks/` (schemas de hooks genéricos) | No existe; los tests usan `crates/ingress/fixtures/hooks/` | Mientras no haya un schema aprobado, todo hook genérico responde 422. Definir qué fuentes genéricas se aceptan y sus schemas |  |
-| D10 | `policies/approvers.toml` (quién aprueba desde Slack) | No existe; si falta, nadie aprueba desde Slack. Borrador `policies/approvers.toml.example` (rama `e6s3-e7s2`, ADR-0047) | Lista `[[approvers]]` con `slack_team_id`, `slack_user_id`, `human` y, desde E7-S2, `key_env = "AK_APPROVER_KEY_<NOMBRE>"`: la variable del adaptador con la key `approve` PERSONAL de ese humano (`akctl key create --owner <humano> --scopes approve`). El adaptador decide con esa key; sin ella, ese humano no aprueba desde Slack. Decidir además: `use_by` de 1 h tras aprobar, plazo por defecto de 1 h (`AK_APPROVAL_TIMEOUT_SECS`) y "Pedir cambios" como rechazo (`changes_requested`) |  |
-| D11 | `infra/versions.toml`: sección `[model-deprecations]` (E5-S5) | No existe; sin ella el chequeo de retiro emite `model.retirement_check_failed` (`not_configured`) | Agregar `url = "https://platform.claude.com/docs/en/about-claude/model-deprecations.md"` y `format = "anthropic-model-status-md-v1"`. **Urgente:** Claude Haiku 4.5 se retira desde el 2026-10-15 | → **HECHO 2026-10-16 (eb96ec6): `[model-deprecations]` configurado**|
-| D13 | `infra/versions.toml`: `[sandbox] rust-builder-image` (E6-S5) | BORRADOR, en main desde el 2026-10-16 | Imagen `rust:1.92-slim-trixie` fijada por digest para compilar `ak-pep` dentro de la imagen del sandbox. Sin aprobarla, la imagen real no trae el PEP. Después del merge hay que reconstruir `ak-sandbox:dev` (`just sandbox-build`) |  |
-| D14 | `policies/merge.cedar`, `policies/merge.toml`, `policies/tests/merge.toml`, `policies/agentkernel.cedarschema` (entidad `Repo`, acción `merge`) y `policies/routing.toml` (reglas `pr-review-approved` y `merges`) (E8-S5) | BORRADOR, rama `e8s5` (ADR-0052) | Merge autónomo: qué roles (`dev`, `sre`, `demo`) y qué repos (`acme/api`, de ejemplo) se mergean solos; rutas que exigen revisión humana (por defecto `.github/**`, `policies/**`, `roles/**`, `migrations/**`, `infra/prod/**`, `**/*.pem`, `**/.env*`, `**/CODEOWNERS` (QA: GitHub también lee `docs/CODEOWNERS`); para `acme/api` además `infra/**` y `deploy/**`); R3 nunca se mergea solo. Una aprobación de PR (`pr_review.submitted` `approved`) pasa de `update_issue` a `annotate` (no despierta al agente). Decidir también qué credencial del catálogo usa un rol para mergear (los tests usan `github-dev`; conviene una `github-merge` propia con `pull_requests: write` y `contents: write`) |  |
-| D12 | `policies/credentials.toml`, `policies/credentials.cedar`, `policies/tests/credentials.toml` (E6-S4) | BORRADOR, en main desde el 2026-10-16 | Catálogo de credenciales (tipo, proveedor, scope, riesgo, TTL) y políticas Cedar de emisión. El catálogo se carga a la base con `akctl credentials sync --file policies/credentials.toml --by <humano>` (rol administrativo). Riesgos abiertos de QA para decidir: (1) endurecer o quitar una entrada no revoca lo ya emitido (hasta 60 min); (2) no hay tope de emisiones por corrida; (3) `env_var` no tiene lista negra (`PATH`, `HOME`, `CLAUDE_CODE_OAUTH_TOKEN`); (4) un `sync` con archivo vacío vacía el catálogo. **Resueltos en la rama `e3s2` (ADR-0048):** (1) cambiar o quitar una entrada revoca lo vigente con ese nombre (en la base; no en el proveedor); (2) tope de 16 emisiones por corrida; (3) lista negra de `env_var` en la base y en Rust (no incluye `AWS_*`: STS lo necesita); (4) `sync` vacío exige `--allow-empty`. Los tres archivos no cambiaron. Para revisar: que la lista negra no deje afuera un nombre que te importe y que `AWS_SESSION_TOKEN` del catálogo llegue al agente aunque `AK_AGENT_ENV` siga bloqueando `AWS_*` QA de E3-S2 (2026-10-16) sugiere agregar a la lista negra `GLIBC_TUNABLES`, `OPENSSL_CONF`, `SSLKEYLOGFILE`, `AWS_CA_BUNDLE`, `AWS_ENDPOINT_URL`, `LESSOPEN`, `HOSTALIASES`, `RES_OPTIONS`, `RUSTC_WRAPPER`, `PIP_INDEX_URL` y `KUBECONFIG`, y usar un credential helper de git para que el token no quede en `.git/config` del workspace. |  |
+1. **Token de la suscripción (H3).** Correr `claude setup-token` y guardar el token en el llavero con el nombre `ak-claude-token` (es el nombre que usa el comando del README: `security find-generic-password -s ak-claude-token -w`). Sin esto no hay corrida real.
+2. **Revisar el PR del rol real (D6, tarea RH-02).** Un agente prepara `roles/dev.toml` para Limceron; tú lo revisas y lo apruebas. Sin un rol revisado el worker no arranca.
+3. **Guarda del host (H0).** Dos cosas: (a) mirar si `~/.aws/credentials` tiene perfiles con nombre y permisos de IAM (el incidente del 2026-10-06 no llegó a autenticarse, pero solo tú puedes mirar ese archivo y CloudTrail); (b) dar el visto bueno para activar la guarda: es un cambio en `.claude/settings.json`, que un agente no debe hacer sin tu permiso expreso. Mientras no se active, los agentes que programan en tu Mac siguen sin esa barrera.
 
-## Decisiones de diseño
+**Para la corrida sostenida sobre Limceron**
 
-| # | Decisión | Opciones | Recomendación | Decisión |
-|---|---|---|---|---|
-| H3 | **Primera corrida real con la suscripción** | (a) host con `HOME` aislado, ya implementado; (b) sandbox Docker (E3-S1, en curso) | Esperar a E3-S1 si cierra pronto; si no, (a) sobre un repo descartable con `AK_MAX_RUNS_PER_DAY=1`. Pasos en `docs/status/2026-10-06-resumen.md` |  |
-| D1 | **Terraform** | Filtro RTK sin `tail_lines`; Terraform 1.5.7 (MPL) vs OpenTofu; variantes `-chdir`/`show` sin filtro | **Diferido por el usuario al final**. Seguir con 1.5.7 hasta E3-S3 | se puede excluir terraform de rtk? |
-| H4 | **Criterios reformulados por los agentes** | E0-S3 (propiedad de proptest), E6 (timeout → `expired`), E1-S2/E2-S1 (eventos propios), E6-S3 (keys solo desde el rol operador) | Ratificar o corregir; están en `docs/BACKLOG.md` |  |
-| H5 | **Riesgos aceptados hasta E3** | El agente corre con el mismo uid: puede vaciar su spool (asiento en 0), escribir un pgid falso o leer fuera de su directorio. Además, en `AK_SANDBOX=host` (el modo por defecto) llega al Postgres en `127.0.0.1:5433`, con contraseñas de dev triviales (verificado el 2026-10-08, ADR-0034 §8; en `docker` no llega) | Aceptar solo con repos descartables hasta que E3-S1 esté en main |  |
-| H6 | **Configuración de GitHub para el ingress** | Secreto del webhook, `AK_GITHUB_SELF_LOGINS` / `AK_GITHUB_SELF_APP_IDS` (identidad del propio agente) | Necesario para recibir webhooks reales; sin identidad propia configurada, el server no arranca con el secreto puesto. Requiere también remoto o una GitHub App |  |
-| H7 | **Roles humanos en la base: uno o dos** | `agentkernel_admin` (API keys, rama E9-S2) y `agentkernel_operator` (presupuestos y breaker, rama E5-S2/E5-S3) | Recomiendo mantenerlos separados (separación de funciones: quien emite credenciales no toca límites de gasto). El control de permisos no dejó a un agente unificarlos sin una instrucción tuya. Ojo: la rama de Slack le dio también a `agentkernel_admin` la escritura de `channel_allowlist` (qué canales puede usar cada tenant), así que el rol ya no es solo para keys. La rama E12-S4 (hooks salientes, en QA) también le da a admin el registro de suscripciones salientes (`akctl hooks add|disable`). Decidir si admin pasa a ser "el rol de configuración humana" (keys, canales, hooks) y operator el de "operación de gasto" (presupuestos, breaker, objetivos) |  |
-| H8 | **GitHub App: instalaciones permitidas** | Hoy el ingress acepta cualquier instalación que firme con el secreto | Antes de usar una GitHub App pública, configurar una lista de instalaciones o repos permitidos (riesgo D1 de QA de E1-S2) |  |
-| H9 | **Configurar Slack de verdad** (E7-S1/E7-S3, en QA) | App con Socket Mode e Interactivity, app token `xapp-` con `connections:write`, bot `xoxb-` con `chat:write`, bot invitado al canal, key `read,operate` (nunca `approve`) | Variables: `AK_SLACK_APP_TOKEN`, `AK_SLACK_BOT_TOKEN`, `AK_API_KEY`, `AK_API_URL`, `AK_SLACK_CHANNEL`, `AK_SLACK_CURSOR_FILE`. Revisar las dependencias nuevas (reqwest 0.13 con rustls, tokio-tungstenite 0.30) |  |
-| H10 | **Hooks salientes reales** (E12-S4, en QA) | Secretos de firma por suscripción en `AK_OUTHOOK_SECRET_<NOMBRE>`, solo https, IPs privadas bloqueadas salvo `AK_HOOKS_ALLOW_CIDRS` | Definir qué sistemas externos reciben eventos y con qué secretos |  |
-| H14 | **Verificar a mano el seccomp del sandbox (E3-S7)** | El perfil `infra/sandbox/seccomp.json` niega `ptrace`, `process_vm_readv/writev` y `pidfd_getfd`, pero falta el test negativo: un filtro de seguridad impidió que un agente lo escribiera | Comprobar en un contenedor de corrida que esas syscalls dan EPERM (p. ej., `grep Seccomp /proc/self/status` y un `strace` o un `ptrace` sobre sí mismo), o aceptar el perfil sin test. Regenerar el perfil al actualizar Docker (pasos en ADR-0029) |  |
-| H15 | **El token de la suscripción es legible dentro del sandbox** (QA de E3-S6, 2026-10-16) | La CLI recibe `CLAUDE_CODE_OAUTH_TOKEN` en su entorno, así que un `Read /proc/self/environ` (o `cat` desde Bash) podría llevar el token al contexto del modelo y a la traza. La guarda de lecturas no filtra secretos (invariante 5) | Decidir entre: denegar `/proc/*/environ` en el PEP (E6-S5) y redactar el token en las trazas (barato, recomendado ya; **hecho en E6-S5**: guarda fija `proc_environ` antes de Cedar. Queda el residual: `env`, `printenv` o un comando ofuscado siguen exponiendo el token, porque la CLI lo hereda a sus herramientas; el cierre real es que no lo herede), o pasar el token por un archivo que la CLI lea y borre al arrancar. Además, ADR-0046 debería decir que la guarda de lecturas grandes empuja a leer por tramos pero no es una barrera (`cat`, `Grep` en modo content y extensiones exentas por nombre la esquivan) |  |
-| H16 | **¿Quién provee el repo de la corrida?** (E8-S1, 2026-10-16) | Hoy el directorio de la corrida nace vacío y el agente clona el repo. Por eso el verificador `diff` solo funciona con un SHA fijo en el rol, y con una base simbólica (`main`) da `diff_unavailable` | Recomiendo que la plataforma clone el repo y fije la base antes de lanzar al agente (o tomar `base.sha` del evento de GitHub, que ingress todavía no normaliza). Encaja con E3-S2 (credenciales en el sandbox) y con el hueco "repo/PR" de la lista de huecos funcionales |  |
-| H17 | **El PEP clasifica texto: hay bypasses conocidos** (QA de E6-S5, 2026-10-16) | Un `claude -p` anidado dentro del sandbox (la imagen trae la CLI) corre sin ningún hook y hereda el token; lo mismo `bash ./x.sh`, `python3 -c` o `X=iam; aws $X …`. La barrera real contra R3 es que el broker no entrega credenciales R3 sin aprobación. Además, `AK_ENV` vale `dev` por defecto en el worker: un worker de prod sin la variable decide como dev | Recomiendo: (1) en `policies/risk.toml`, `claude`/`node …/cli.js` dentro del sandbox como deny fijo y una expansión de variable en la posición del servicio (`aws`, `gcloud`, `kubectl`) como R3; (2) `AK_ENV` obligatoria en el worker (**hecho en la rama `e3s2`**: sin la variable o con un valor distinto de `dev`/`staging`/`prod`, el worker no arranca); (3) que la CLI no herede el token a sus herramientas (ver H15) |  |
-| H18 | **E3-S2: renovación de credenciales en caliente** (2026-10-17, ADR-0048) | El criterio 2 del backlog pide que una credencial que vence a mitad de corrida se renueve sin abortar. Hoy no hay canal del sandbox al worker y una variable de entorno no cambia en un proceso vivo; la credencial ya nunca vive más que su corrida | Ratificar el criterio reformulado de ADR-0048 (la herramienta falla por auth y la corrida sigue) y abrir E3-S2b para la renovación (canal de pedido + entrega por archivo legible por el uid del agente). Mientras tanto, conviene que `ttl_secs` del catálogo sea ≥ `run_timeout_secs` de los roles que la piden |  |
-| H19 | **E8-S5: el merge depende de que el issue esté vinculado al PR** (2026-10-17, ADR-0052) | El merge toma repo y commit de la evidencia del `github_checks` en verde, y ese commit hoy sale de un evento de GitHub del issue (con E8-S6, del push del agente). Un issue creado por un operador no se vincula solo al PR que abre el agente; es el mismo hueco que H16 | Decidir junto con H16 cómo la plataforma vincula issue ↔ PR (fingerprint `github:pr:<repo>#<n>` al abrir el PR, o repo provisto). Además: ¿la revisión por un agente de otro rol (opcional en el backlog) se implementa como verificador? QA dejó cuatro hallazgos de diseño en ADR-0052 ("Hallazgos de QA"): rama base sin chequear, quién cuenta como aprobador humano, `awaiting_review` sin vencimiento ni aviso, y R3 tomado del issue y no del PR |  |
-| H20 | **`--resume` con la CLI real y en docker (E4-S4, ADR-0051)** | La política reanuda una sesión solo en modo host, reusando el `cwd` y el `.home` de la corrida que la abrió (la CLI guarda la sesión en `$HOME/.claude/projects/<cwd>/`). Nada de esto se probó con la CLI real: solo con el falso. En docker el `HOME` muere con el contenedor y hoy nunca se reanuda | En la primera corrida real, verificar que `--resume` + `--system-prompt-file` funcione y que el primer turno lea del cache (`cache_read > 0` en el ledger). Para docker, decidir si se monta el directorio de sesiones de la CLI. Una sesión reanudada vuelve a mandar al modelo lo que el agente vio antes, incluida una credencial ya revocada de la corrida anterior: aceptarlo (es efímera) o pedir `fresh` para roles con `credentials`. Mientras tanto, `AK_RESUME_MAX_CONTEXT_TOKENS=0` apaga la reanudación QA (2026-10-16): ~~(1) tras `akctl breaker reset` el handoff de la corrida en bucle igual entra en L2~~ (hecho 2026-10-20: un reset descarta el handoff, `WakeCause::carries_handoff`). (2) Si se activa resume en docker, el transcript de la sesión no puede quedar escribible por el agente, o el worker guarda su hash al cerrar y lo verifica antes de reanudar. |  |
-| H21 | **Aprobaciones R3: hallazgos de diseño de QA de E6-S3** (2026-10-16, ADR-0047; D1–D3 y D5 resueltos en la rama `aprob-1020`, ADR-0062, 2026-10-20) | Resueltos: (D1) la credencial R3 se ata a la aprobación que consumió esa corrida, al hash aprobado (`credentials_issued.approval_hash`), al mismo motivo R3 y vence en `use_by`; el worker la pide en el wake aprobado y solo con el PEP (docker). La base no puede probar que la acción que usa la credencial sea la aprobada: eso lo cierra el PEP, que solo deja pasar ese hash; (D2) una aprobación es de un solo uso: el wake la reclama al empezar (`consumed`) y un segundo intento con el mismo hash pide aprobación nueva; (D3) el PEP revisa `use_by` en cada llamada; (D5) `policy.decided` dice `revalidated`, no `requested`. **Decisiones nuevas para revisar:** (a) en un wake sin aprobación el worker **no pide** la credencial R3 y la corrida sigue sin ella (antes el issue quedaba `blocked` con `credential_denied` en todos sus wakes, y una R3 no se podía usar nunca); (b) la aprobación se consume al entregarla, no al usarla: si el wake falla antes de actuar hace falta otra; (c) el wake aprobado recibe todas las R3 del rol con el mismo motivo. Residuales: dentro de la corrida, el agente puede borrar el log del PEP y repetir la acción aprobada; la credencial R3 está en el entorno de todo el wake aprobado. Pendientes: (D4) los clics no autorizados en Slack no tienen límite de frecuencia; ~~(D6) `ak-slack` no verifica al arrancar que su key no tenga `approve`~~ (hecho 2026-10-20 en `deuda-1020`: `GET /v1/whoami`; `ak-slack` solo arranca con `read`/`operate` y `ak-telegram` solo con `read`); (D7) el campo `via` lo declara quien llama | Ratificar (a), (b) y (c). D4 y D7 pueden esperar. Para el residual de la credencial en el entorno: en una corrida con credencial R3, que el PEP niegue todo R2 `unknown` **2026-10-20 (2eddf5b): D1, D2, D3 y D5 hechos** (ADR-0062: aprobación de un solo uso entregada a una corrida, credencial R3 atada a esa aprobación, hash y motivo, vencimiento por llamada en el PEP). Ratificar: (a) un wake sin aprobación sigue sin la R3; (b) se consume al entregar; (c) el wake aprobado recibe las R3 del rol con ese mismo motivo. Residuales de QA: dos llamadas paralelas idénticas pasan las dos (falta un lock del log en `ak-pep`), y un log borrado no falla cerrado (la base sigue entregando a una sola corrida). |  |
-| H22 | **Planificación por objetivo: hallazgos de QA de E8-S4** (2026-10-17, ADR-0054) | (1) una dependencia hacia un issue reutilizado se pierde y el dependiente corre en paralelo; (2) no hay lista de roles destino: el planner puede asignar trabajo a `security` o `sre`; (3) un dependiente de un issue `blocked` ocupa cupo hasta que un humano lo reabra; (4) `akctl issue create --objective` no toma el lock del objetivo y el cupo se puede pasar por poco | Recomiendo una lista `target_roles` en el rol planner (D6) y rechazar planes que dependan de un issue reutilizado que no esté `done`. Viene apagado por defecto (`AK_PLANNING_ROLE`) |  |
-| H23 | **Comandos y comentarios desde Slack: hallazgos de QA de E7-S4** (2026-10-19, ADR-0060) | (1) las reglas `human-comment` no filtran por `source`: un ingress futuro con payload plano podría apuntar a cualquier issue del tenant; (2) los comentarios con mención no tienen intervalo mínimo: un humano autorizado puede despertar al agente seguido (acotado por `AK_MAX_RUNS_PER_DAY` y presupuestos); (3) la key del adaptador (`read,operate`) también puede pausar o resetear por la API, la regla de "key personal" vive solo en el adaptador; (4) la ventana de 600 s de comentarios es solo para `dev` | Recomiendo un scope humano propio para pausar/resetear (candidato de ADR-0026), reservar `comment.human` en ingress, un intervalo mínimo por issue para menciones y `[[window]]` de comentarios para todos los roles en `policies/routing.toml` |  |
-| H24 | **Canary y rollback: hallazgos de QA de E8-S2** (2026-10-19, ADR-0058) | (1) el rollback apunta a un número de revisión, no a un contenido: un agente con su propia credencial de deploy puede editar o borrar el ReplicaSet viejo; (2) deploys concurrentes: el canary revierte también un cambio ajeno durante la ventana (falta candado por deployment); (3) si el worker muere en la ventana no se revierte; (4) la credencial real de Kubernetes falta en `policies/credentials.toml`/`.cedar` y requiere un proveedor real (el estático está prohibido en prod); el API server tendría que entrar en `infra/egress/allowlist`, compartida con el agente | Recomiendo fijar el hash del template (`pod-template-hash`) y verificarlo después del `undo`, y un candado por deployment, antes de usar el canary contra un clúster real |  |
-| H26 | **Diagnóstico de cache: umbral por rol y ruteo (E10-S4, 2026-10-20, ADR-0064)** | La alerta `cache.degraded` es opt-in: solo la emite un rol con `[context] cache_hit_threshold_pct` (ningún rol de `roles/` lo declara todavía). Se agregó la regla `cache-degraded` (`cache.*` interno → `ignore`) a `policies/routing.toml` (protegido, borrador). El diagnóstico es por `(tenant, rol)`, aunque el cache real es por rol para todos los tenants: una corrida de otro tenant que calentó el cache no se ve. El diagnóstico de cache de la API de Anthropic no aplica con la CLI | Revisar la regla de ruteo y elegir un umbral por rol (sugerido: 50 para roles con TTL `1h`) cuando haya datos reales de `cache_hit_ratio` **QA (2026-10-20):** ~~`context_prefixes` crece sin retención (cada prefijo distinto repite L0; hasta ~45–60 MB/día con 1000 corridas)~~ (hecho 2026-10-20, rama `deuda-cache`: LRU de 64 instantáneas por `(tenant, rol)`, peor caso 16 MiB por rol; revisar si el tope te sirve) ~~y `role_cache_warm` (ADR-0041) toma como caliente una corrida que nunca llegó al modelo~~ (hecho 2026-10-20, rama `deuda-cache`: exige un asiento con prompt > 0, migración 20261020190200). Recomiendo retención o L0 guardado una vez, y corregir `role_cache_warm` en una migración. |  |
-| H25 | **Herramientas largas: decisiones y hallazgos de E3-S4** (2026-10-19, ADR-0057) | (1) una herramienta que necesita credenciales (p. ej. terraform) hoy falla por auth: decidir si se emiten credenciales a la herramienta o no; (2) en docker cada wake arranca en un directorio nuevo: decidir si se reusa el workspace; (3) un humano no puede pausar ni cancelar un issue en `awaiting_tool` hasta que vence; ~~(4) sin `AK_WORKER_ID` fijo, tras un reinicio las herramientas viejas esperan al vencimiento~~ (hecho 2026-10-20: `AK_WORKER_ID` es obligatoria con `AK_SANDBOX=docker`, el worker no arranca sin ella); (5) el tope de 10 seguidas se resetea intercalando una corrida sin herramienta. `policies/long_tools.toml` es borrador | Recomiendo `AK_WORKER_ID` obligatorio en docker, permitir pausar/cancelar desde `awaiting_tool` y un tope por ventana en vez de "seguidas" |  |
-| H27 | **Evals (E13-S1, ADR-0063)** (2026-10-20) | (1) `evals/baseline/prices.toml` es BORRADOR, copia de `policies/prices.toml`; (2) licencia del set sintético `evals/issues/` (CC0-1.0 por confirmar; el repo no tiene LICENSE); (3) workflow nocturno nuevo `.github/workflows/evals-nightly.yml`, solo con el falso; (4) "entregado" = `done` por verificadores, todavía sin merge+CI ni revert en 48 h; (5) la comparación es contra `evals/baseline/baseline.toml`, que tiene que escribir E0-S5; (6) el primer perfil con la CLI real (`claude = "cli"` + `AK_EVALS_ALLOW_REAL_MODEL=1`) lo decides tú. QA dejó pendiente: un caso que vence su timeout puede dejar la corrida viva (con la CLI real, gasto sin contar), y una base `ak_evals_*` huérfana si el proceso muere | Antes del primer perfil real: cortar el proceso del caso al vencer el timeout y limpiar bases huérfanas al arrancar |  |
-| H28 | **Tools diferidas (E10-S3, ADR-0066)** (2026-10-20) | `[context.tools]` por rol (loaded/subset) es opt-in: sumarlo a los roles de `roles/` es tuyo (D6). `--tools` ahora sale ordenado, lo que rompe una vez el cache de cada rol al desplegar. ~~QA: `runs.prefix_hash` no incluye la huella del plan de herramientas, así que un cambio de `subset` no se ve en el diagnóstico de cache; resolverlo antes de E11-S1.~~ (hecho 2026-10-20, rama `deuda-cache`: la huella queda en `runs.tools_fingerprint` y el diagnóstico la explica como `tools_changed`, ADR-0064/0066). Sin verificar con la CLI real si los subagentes heredan `--tools` | Decidir el subconjunto por rol junto con D6 |  |
-| H29 | **Modelo del mundo (E12-S5, ADR-0067)** (2026-10-20) | Regla `world-facts` en `policies/routing.toml` (borrador). `[context] world = true` por rol es opt-in (D6). QA: decisiones y procedimientos se podan por tenant, así que un agente puede desalojar las de otros roles en ~200 corridas y una `key` igual pisa la de otro rol; `rebuild` solo probado hasta 50 deploys y bloquea el tenant mientras corre | Recomiendo cupo por rol para decisiones/procedimientos antes de activar `world` en más de un rol |  |
-| H30 | **Memoria del rol (E10-S5, ADR-0068)** (2026-10-20) | `[context] memory = true` por rol es opt-in (D6); regla `ignore` de `memory.*` en `policies/routing.toml` (borrador). QA: (1) una entrada purgada sigue visible con su cuerpo con `include_inactive=true` y scope `read` (si se purgó por un secreto, sigue legible); (2) la clave `project` sale del `subject.repo` del evento, así que un hook genérico autenticado puede apuntar a la memoria de cualquier repo; (3) el escáner de secretos es una lista corta | Recomiendo que la purga borre el cuerpo (o lo deje solo para admin) antes de activar memoria, y cruzar `project` con el issue |  |
-| H31 | **Loop propio (E11-S1, ADR-0069)** (2026-10-20) | Borrador `policies/own_loop.toml.example` (apagado). Para encenderlo, por PR: `policies/own_loop.toml` con `enabled = true`, un perfil `harness = "own_loop"` + `provider = "anthropic_api"` con `api_key_credential` en un rol (D6), la credencial `anthropic_api_key` en `credentials.toml` + permiso en `credentials.cedar` y un presupuesto. Decisión nueva para ratificar: ese perfil sí puede ser principal (ADR-0059 queda acotado a la CLI con la API). Pendiente: Bedrock/Vertex/Foundry/OpenAI-compatible (criterio 1 de E11-S1); `Grep`/`Glob`/MCP no están en el loop propio; nada se probó contra la API real (`defer_loading`, TTL 1h, mínimo cacheable) | Ratificar que el loop propio pueda ser principal y decidir con D6 qué rol lo usa primero |  |
-| H32 | **Incidentes (E12-S2, ADR-0070) y ruteo de alertas** (2026-10-20) | `policies/routing.toml` (borrador): las reglas de incidentes usaban `payload.summary`, que ingress nunca escribe, y **ninguna alerta real creaba issue**; ahora apuntan a `payload.annotations.summary`. Con el arreglo, toda `alert.firing` con servicio (cualquier severidad, incluso `info`) crea un issue `sre` con `severity = high` (urgente: salta la agrupación por TTL). `[context] incident = true` en `roles/sre` es tuyo (D6). QA: el redactor del paquete no incluye las credenciales estáticas `AK_CRED_*` | Decidir un `when` por severidad (o severidad menor para lo no crítico) antes de recibir alertas reales; sumar las credenciales estáticas al redactor |  |
-| H33 | **GitLab (E12-S1, ADR-0071)** (2026-10-20) | Reglas espejo de GitLab en `policies/routing.toml` (borrador). Diferidos que necesitan decisión: merge autónomo en GitLab (aprobación atada al commit vía `reset_approvals_on_push`) y proveedor real de tokens de proyecto (GitLab vence por fecha, no por hora; revocar exige guardar el id). QA: GitHub y GitLab se juntan por nombre de repo en el paquete de incidente y en el modelo del mundo (quien tenga el token de GitLab puede sumar pushes a un repo de GitHub del mismo nombre); pipelines "merged results" o MR de forks no sirven al verificador; falta un `ignore` genérico para los `object_kind` de GitLab sin regla | Usar `AK_GITLAB_SELF_USER_IDS` (no usernames); decidir si la clave del repo incluye la forja |  |
-| H34 | **Router de modelos (E11-S2) y experimentos A/B (E13-S2)** (2026-10-20, ADR-0072/0073) | Ambos apagados. Borradores `policies/routing_models.toml.example` y `policies/experiments.toml.example`. Para encender el router: perfiles con los tres modelos en `roles/` (D6) y confirmar el modelo pequeño (Haiku 4.5 tiene aviso de retiro "not sooner than"). QA del router: el perfil del plan de reintento no se valida contra retiros; `[events]` se indexa por kind sin fuente (mapear solo fuentes confiables); una aprobación R3 se consume aunque la corrida quede `model_unavailable`. Experimentos: el criterio 1 necesita corridas con el modelo real; un id de experimento reusado en otro rol se mezcla | Decidir el primer experimento real y los perfiles por tier |  |
-| H11 | **Umbrales de cuota (ADR-0033, E4-S6)** | Por defecto 5 h: aviso 80%, reserva 95%, diferir si el reset está a ≤ 15 min; semanal: 70% / 90%. Se sobrescriben en `policies/quota.toml` (protegido) | Arrancar con los valores por defecto y ajustarlos con datos de la primera semana real. Configurar Telegram (E7-S6 lista en la rama `e7s6`, ADR-0061): bot de @BotFather, `AK_TELEGRAM_BOT_TOKEN`, `AK_TELEGRAM_CHAT_IDS` (ids numéricos de tus chats) y una key solo `read` (`akctl key create --scopes read`). Pasos en el README, sección "Avisos por Telegram". Nunca se probó contra Telegram real **QA de E7-S6 (2026-10-19):** (1) un 429 con `retry_after` > 300 s o con los reintentos agotados se reintenta en cada vuelta del poll; (2) un 5xx persistente en un solo chat traba la cola de avisos; (3) esperas de hasta 25 min dentro del poll demoran Ctrl-C y el digest. Recomiendo una hora "no antes de" en el bot y un máximo de reintentos por evento antes de encender Telegram. |  |
-| H12 | **Salida `needs_human` (ADR-0034 §4)** | El agente puede terminar con `AK-NEEDS-HUMAN: <pregunta>` → issue `blocked` con la pregunta y aviso en tiempo real; no es aprobación ni toca R3, y se mide como costo de autonomía. Toca el espíritu del invariante 6 | Ratificar. Hasta que lo ratifiques, va detrás de `[agent] allow_needs_human` (apagado por defecto) |  |
-| H13 | **Failover crítico a la API (ADR-0035 §4, E4-S7, implementado en ADR-0059)** | Apagado por defecto, como pediste; con el failover apagado no cambia nada. Para encenderlo, todo por PR: (1) `[failover] critical_to_api = true` y `max_runs_per_hold` (1..10, por defecto 2) en `policies/quota.toml` (borrador: `policies/quota.toml.example`); (2) un perfil `provider = "anthropic_api"` con `api_key_credential` en el rol; (3) la credencial en `policies/credentials.toml` con `kind = "anthropic_api_key"` (el worker la inyecta como `ANTHROPIC_API_KEY`; su `env_var` del catálogo no se usa) y su permiso por rol en `credentials.cedar`; (4) un presupuesto E5-S2 que alcance al issue (sin presupuesto no hay failover). Decisiones a revisar: el tope cuenta por tramo de hold (un rechazo repetido no reabre el cupo); la estimación de costo usa la historia del rol en cualquier perfil si el perfil API no tiene corridas; sin historia no hay failover (`no_estimate`). Se agregaron `quota.failover` y `quota.failover_denied` como `ignore` en `policies/routing.toml` (protegido). La rama E5-S3 ya no cuenta los rechazos por cuota (resuelto en E4-S6) | Revisar el `.example` y las reglas de ruteo nuevas; decidir si encenderlo **QA de E4-S7 (2026-10-19):** el tope `max_runs_per_hold` se renueva en cada sonda rechazada (cada hold nuevo abre un tramo), así que durante una caída larga pueden salir hasta 2 corridas por la API por ciclo de sonda; el presupuesto sigue poniendo techo. Decidir antes de encenderlo: cambiar la regla de encadenado (guardar el historial de holds) o corregir ADR-0059 §2. Test que lo reproduce: `a_rejected_probe_does_not_reopen_the_cap` (`#[ignore]`). |  |
+4. **Identidad del agente en GitHub (H6, D12).** Crear una cuenta bot o una GitHub App privada instalada solo en `limceron-lang/limceron`, con permisos `contents: write` y `pull_requests: write`, y entregar su token o clave como secreto. No conviene usar tu cuenta personal: la plataforma marca como "propio" todo lo que firma esa identidad y dejaría de escuchar tus comentarios. Además, definir el secreto del webhook y cómo llegan los webhooks a tu Mac (un túnel o un servidor con dirección pública); sin webhooks no funcionan ni el verificador de CI ni la confirmación del merge.
+5. **Bot de Telegram (H11).** Crear el bot con @BotFather y entregar `AK_TELEGRAM_BOT_TOKEN` y los ids numéricos de tus chats (`AK_TELEGRAM_CHAT_IDS`). Sin esto no hay avisos fuera de la terminal.
+6. **Revisar los PR protegidos** del catálogo de credenciales (RH-07) y de versiones (RH-13).
+7. **Tu key personal de aprobación (D10).** `akctl key create --owner mikel --scopes approve,operate` (se imprime una sola vez). Solo hace falta cuando exista una acción R3 que aprobar; con ella apruebas con `akctl approve`, sin Slack.
 
-## Respuestas del coordinador a tus comentarios (2026-10-16)
+**Para el gate del MVP**
 
-- **H0 · guardrails:** se agrega un hook `PreToolUse` de Claude Code para los agentes que programan en tu Mac. Bloquea en el host los comandos que el clasificador marque R3 (por ejemplo `aws iam`, `curl … | sh` o `rm -rf ~`) y obliga a usar contenedores desechables. Va en la tanda 6 y te lo muestro antes de activarlo.
-- **D2 · versiones:** se suben a la última versión estable, con chequeo de compatibilidad (la CLI de Claude y sus flags headless, RTK y sus filtros, gh, Terraform y kubectl), y se corre `sandbox-verify`. Quedan como borrador para tu OK final. Se suman D11 (`[model-deprecations]`) y D13.
-- **D3 · precios:** aprobado. Se quita la marca de borrador.
-- **D4 · ruteo:** aprobado. Se mueve a `policies/routing.toml` y pasa a ser el valor por defecto de `AK_ROUTING_FILE`.
-- **D5 · duda sobre `git` local:** R3 es para lo irreversible fuera de la corrida (datos, IAM, secretos), y además exige aprobación humana. `git reset --hard`, `git clean -fdx` y `git branch -D` solo destruyen el trabajo del propio workspace, que es desechable. Si fueran R3, el agente se frenaría a pedirte permiso en operaciones de rutina. Recomiendo dejarlos en R2 y asegurar que sean R3 los que tocan el remoto: `git push --force` y `git push --delete` a una rama protegida, y borrar tags remotos. Si te sirve, lo dejo así en `risk.toml` y en sus casos de prueba.
-- **D6 · roles en la base:** ver la respuesta en el chat. Es una decisión de diseño y antes de implementarla se escribe un ADR.
-- **D1 · sacar Terraform de RTK:** sí, es una línea: el hook de RTK deja pasar `terraform` sin reescribirlo. El costo es que un `plan` de 300 recursos entra entero al contexto, aunque queda acotado por el tope de traza y por la guarda de lecturas grandes. La alternativa que recomiendo: excluirlo de RTK y que el agente use `terraform show -json plan`, que la plataforma ya clasifica con `classify_terraform_plan`. Así ningún `destroy` queda escondido por un filtro de texto, que era el problema de D1.
+8. **Baseline E0-S5 (H1).** Elegir 20–30 issues reales de Limceron y correr Paperclip con tu suscripción durante una semana. Un agente prepara todo lo demás (RH-15). Sin baseline no hay número contra el cual medir el gate (E9-S3).
 
-## Resueltos
+**Después**
+
+9. **App de Slack (H9, D10).** Crear la app con Socket Mode y entregar los tokens y tus ids de Slack. Opcional: todo lo que hace Slack se puede hacer hoy con `akctl` y los avisos van por Telegram.
+10. **Usuario de GitHub para CODEOWNERS (D7).** Confirmarlo el día que AgentKernel tenga remoto.
+
+## 2. Para ratificar
+
+Decisiones tomadas por delegación que amplían lo que un agente hace sin un humano, aceptan un riesgo o contradicen algo que Mikel había dicho. Si dices que no, cambia lo que se indica.
+
+- **H3 · La primera corrida usa `policies/base.cedar` tal como está (borrador).** Esa política deja al rol `dev` ejecutar comandos R2 (incluidos los desconocidos) fuera de `prod` sin preguntar; solo R3 pide aprobación. Si dices que no: hay que revisar `base.cedar` antes de la primera corrida y se atrasa.
+- **H15 · Se acepta para la primera corrida que el agente pueda leer el token de la suscripción** con `env` o `printenv` dentro del sandbox. Se acepta porque la única salida de red del sandbox es `api.anthropic.com`. Si dices que no: RH-08 pasa a ser requisito de la primera corrida.
+- **D5 · `git reset --hard`, `git clean -fdx` y `git branch -D` locales se quedan en R2** (no piden aprobación). Todo lo que destruye algo en el remoto ya es R3. Si dices que no: pasan a R3 y el agente se detiene a pedirte permiso en operaciones de rutina.
+- **D6 · Los roles siguen en archivos `.toml` versionados, no en la base.** Tú habías pedido base de datos con mantenedores. Si dices que no: hace falta un ADR y una historia nueva antes de la corrida sostenida (ver el bloque D6).
+- **H21 (c) · Un wake aprobado recibe todas las credenciales R3 del rol que tengan el mismo motivo**, no solo la que pidió. Hoy no tiene efecto: el catálogo real no tendrá credenciales R3 (RH-07). Si dices que no: una credencial R3 por aprobación, y es un cambio de código antes de dar de alta la primera.
+- **H27 · El set sintético `evals/issues/` se publica con licencia CC0-1.0.** Son cuatro casos escritos por agentes. Si dices que no: indicar la licencia que prefieres.
+
+## 3. Índice
+
+| Id | Tema | Estado | Tarea |
+|---|---|---|---|
+| H0 | Incidente del host y guarda sin activar | MIKEL | RH-16 |
+| H1 | Baseline con Paperclip (E0-S5) | MIKEL | RH-15 |
+| H2 | Retiro de Claude Haiku 4.5 | DECIDIDO | RH-01, RH-13 |
+| D2 | Versiones fijadas de herramientas | DECIDIDO | RH-13 |
+| D3 | Tabla de precios | CERRADO | — |
+| D4 | Tabla de ruteo de producción | CERRADO | — |
+| D5 | Clasificación de riesgo; git local | DECIDIDO (ratificar) | RH-02 |
+| D6 | Roles reales y dónde viven | DECIDIDO (ratificar) | RH-02, RH-30 |
+| D7 | Usuario de GitHub en CODEOWNERS | MIKEL | — |
+| D8 | Lista de egress del sandbox | DECIDIDO | RH-13 |
+| D9 | Schemas de hooks genéricos | DECIDIDO | — |
+| D10 | Aprobadores de Slack | MIKEL | — |
+| D11 | Fuente de retiros de modelos | CERRADO | — |
+| D12 | Catálogo de credenciales | DECIDIDO | RH-05, RH-06, RH-07 |
+| D13 | Imagen que compila el PEP | DECIDIDO | RH-13 |
+| D14 | Políticas de merge autónomo | DECIDIDO | RH-17 |
+| H3 | Primera corrida real | MIKEL (ratificar) | RH-01, RH-03, RH-04 |
+| D1 | Terraform y RTK | DECIDIDO | RH-29 |
+| H4 | Criterios reformulados por agentes | DECIDIDO | RH-30 |
+| H5 | Riesgos del modo host | DECIDIDO | RH-09 |
+| H6 | Configuración de GitHub para webhooks | MIKEL | RH-11 |
+| H7 | Dos roles humanos en la base | DECIDIDO | RH-30 |
+| H8 | Instalaciones permitidas de GitHub | DECIDIDO | RH-11 |
+| H9 | Slack real | MIKEL | — |
+| H10 | Hooks salientes reales | DECIDIDO | — |
+| H14 | Test del seccomp del sandbox | DECIDIDO | RH-10 |
+| H15 | Token legible dentro del sandbox | DECIDIDO (ratificar) | RH-08 |
+| H16 | Quién provee el repo | DECIDIDO | RH-04 |
+| H17 | Evasiones conocidas del PEP | DECIDIDO | RH-08 |
+| H18 | Renovación de credenciales | DECIDIDO | RH-06 |
+| H19 | Vínculo issue ↔ PR y merge | DECIDIDO | RH-05, RH-17 |
+| H20 | `--resume` con la CLI real | DECIDIDO | RH-01 |
+| H21 | Aprobaciones R3 de un solo uso | DECIDIDO (ratificar c) | RH-18 |
+| H22 | Planificación por objetivo | DECIDIDO | RH-22 |
+| H23 | Comandos y comentarios desde Slack | DECIDIDO | RH-19, RH-20 |
+| H24 | Canary y rollback | DECIDIDO | RH-26 |
+| H25 | Herramientas largas | DECIDIDO | RH-21 |
+| H26 | Umbral de la alerta de cache | DECIDIDO | — |
+| H27 | Evals | DECIDIDO (ratificar licencia) | RH-14 |
+| H28 | Tools diferidas | DECIDIDO | RH-01 |
+| H29 | Modelo del mundo | DECIDIDO | RH-24 |
+| H30 | Memoria del rol | DECIDIDO | RH-23 |
+| H31 | Loop propio | DECIDIDO | — |
+| H32 | Ruteo de alertas | DECIDIDO | RH-19, RH-20 |
+| H33 | GitLab | DECIDIDO | RH-27 |
+| H34 | Router de modelos y experimentos | DECIDIDO | RH-28 |
+| H11 | Umbrales de cuota y Telegram | MIKEL | RH-12 |
+| H12 | Salida `needs_human` | DECIDIDO | — |
+| H13 | Failover crítico a la API | DECIDIDO | RH-25 |
+
+## 4. Tareas derivadas
+
+Tamaño: `S` = hasta medio día de un agente; `M` = hasta un día. "PR protegido" = toca archivos del invariante 7 y lo revisa Mikel.
+
+La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con el rol `dev` en un directorio vacío, para validar la CLI real (necesita RH-01 y RH-02). **Paso 2, Limceron:** la auditoría de ingeniería del repo (necesita además RH-03 y RH-04).
+
+### Antes de la primera corrida real
+
+- **RH-01 · Guía y comprobación previa de la primera corrida real.** Toca `README.md` (sección "Correr el worker con la CLI real") y un script nuevo en `scripts/`. Hoy el comando del README no incluye `AK_ENV`, que es obligatoria, y la sección dice cosas viejas ("`prices.toml` sigue en borrador", "el PEP llega después"). Aceptación: el comando del README arranca el worker en docker tal cual; el script de comprobación sale con 0 cuando están la imagen, la red, el rol, el token en el llavero y la versión de precios, y si falta algo lo nombra sin imprimir jamás el token; la guía lista lo que hay que anotar de la corrida: modelo auxiliar que usa la CLI (H2), tokens del prefijo del primer turno (≤ 15.000), `cache_read > 0` en la segunda corrida del mismo rol (H20), que `--setting-sources=` vacío funcione y si los subagentes heredan `--tools` (H28). Tamaño S.
+- **RH-02 · Rol `dev` real para Limceron (PR protegido).** Toca `roles/dev.toml` (copia revisada de `roles/dev.toml.example`) y el comentario "Decisiones a revisar" de `policies/risk_cases.toml`. Contenido decidido: `verify_command = "make test"`, perfil de suscripción con `claude-sonnet-5-5`, `max_turns = 30`, `run_timeout_secs = 1800`, las seis herramientas del borrador; sin `[merge]`, sin `credentials`, sin `allow_needs_human`, sin memoria, mundo ni incidentes. Aceptación: el worker carga el rol sin error y `akctl policy check --role dev --env dev --tool Bash --input '{"command":"make test"}'` sale con 0. Tamaño S.
+- **RH-03 · Compilador de C en la imagen del sandbox** (paso 2). Toca `infra/sandbox/Dockerfile`: hoy la imagen final solo instala `ca-certificates` y `git` (línea 93), así que `make test` de Limceron no puede correr ni para el agente ni para el verificador. Aceptación: `docker run --rm --network none ak-sandbox:dev sh -c 'make --version && cc --version'` sale con 0 como usuario `agent` y `just sandbox-verify` pasa. Tamaño S.
+- **RH-04 · Ciclo de vida del repo, etapa A: clonar, rama por issue y base fijada** (paso 2). Es la primera mitad del hueco funcional que Mikel ya aprobó; esta tarea fija los criterios que salen de H16 y H25. Toca `crates/ak-worker` y `crates/verifiers`. Aceptación: (a) la corrida arranca con el repo ya clonado por la plataforma en `/workspace`, en una rama propia del issue, sin que el agente necesite red ni credencial para leerlo; (b) la base del verificador `diff` se fija antes de lanzar al agente y un rol con base simbólica (`main`) ya no da `diff_unavailable` (test en `crates/ak-worker/tests/verifiers.rs`); (c) un segundo wake del mismo issue parte de la rama del issue, no de un directorio vacío. Lleva ADR. Tamaño M.
+
+### Antes de la corrida sostenida
+
+- **RH-05 · Ciclo de vida del repo, etapa B: push, PR y vínculo issue ↔ PR.** Segunda mitad del mismo hueco, con los criterios de H19 y D12. Aceptación: (a) el PR se abre desde la rama del issue y el issue queda asociado a la huella `github:pr:<repo>#<n>`, de modo que un issue creado con `akctl issue create` recibe los eventos de su PR (test con la forja falsa de `crates/ak-worker/tests/merge.rs`); (b) publica la plataforma desde el host y el token de la forja nunca entra al sandbox ni queda en argv o en `.git/config` (test que busca el secreto en esos lugares; decisión del plan del 2026-12-17, más estricta que el credential helper que sugería QA); (c) el escaneo de secretos corre antes de publicar. Nota para el diseño: `git push --force` y `--force-with-lease` son R3 (`crates/policy/src/rules.rs:525`), así que el agente actualiza su rama con merge, no con rebase. Tamaño M (si no entra, se parte por criterio).
+- **RH-06 · Endurecer la lista negra de `env_var` y validar el TTL de las credenciales.** Toca `crates/broker/src/catalog.rs`, una migración nueva que redefine `credential_env_var_allowed` y la carga de roles del worker. Aceptación: `GLIBC_TUNABLES`, `OPENSSL_CONF`, `SSLKEYLOGFILE`, `AWS_CA_BUNDLE`, `AWS_ENDPOINT_URL`, `LESSOPEN`, `HOSTALIASES`, `RES_OPTIONS`, `RUSTC_WRAPPER`, `PIP_INDEX_URL` y `KUBECONFIG` se rechazan en Rust y en SQL, y el test `env_var_blacklist_matches_the_database` sigue pasando; el worker no arranca si un rol declara una credencial cuyo `ttl_secs` es menor que su `run_timeout_secs`. Tamaño S.
+- **RH-07 · Catálogo de credenciales real (PR protegido).** Toca `policies/credentials.toml`, `policies/credentials.cedar` y `policies/tests/credentials.toml`. Se reemplazan las entradas de ejemplo (`acme/api`, `aws-readonly`, `vault-admin`) por una sola credencial de GitHub acotada a `limceron-lang/limceron`, para el rol `dev`; ninguna credencial R3. Aceptación: `akctl credentials sync --file policies/credentials.toml --by mikel` carga una entrada y los casos de `policies/tests/credentials.toml` pasan. Depende del punto 4 de la sección 1. Tamaño S.
+- **RH-08 · Denegaciones fijas del PEP y token de la suscripción fuera del alcance de las herramientas.** Toca `crates/policy/src/guards.rs`, `crates/policy/src/rules.rs`, `policies/risk_cases.toml` (PR protegido; los casos se escriben con la herramienta Write, nunca por una shell) y `crates/supervisor`. Aceptación: (a) `claude …` y `node …/cli.js` dentro del sandbox se niegan con un motivo fijo antes de Cedar; (b) una variable en la posición del servicio (`X=iam; aws $X …`, también con `gcloud` y `kubectl`) se clasifica R3; (c) `env`, `printenv`, `set` y `export -p` no devuelven el token al modelo, ya sea porque la CLI deja de heredarlo a sus herramientas o porque el PEP los niega; antes de elegir, comprobar con `claude --help` y búsqueda de texto en el binario (nunca `claude -p`) si la CLI fijada acepta el token por descriptor de archivo. Tamaño M.
+- **RH-09 · `AK_SANDBOX` obligatoria, sin valor por defecto.** Toca `crates/ak-worker/src/config.rs` (hoy `None | Some("host")` en la línea 440), las recetas que lanzan el worker y el README. Aceptación: el worker no arranca sin la variable (test en `config.rs`, como el de `AK_ENV`). Tamaño S.
+- **RH-10 · Test negativo del perfil seccomp.** Toca `crates/supervisor/tests/` (test `#[ignore]` con Docker). Aceptación: dentro de un contenedor lanzado con el perfil, `ptrace`, `process_vm_readv` y `pidfd_getfd` devuelven EPERM y `/proc/self/status` muestra `Seccomp: 2`; entra en `just test-sandbox`. Si el filtro de seguridad vuelve a impedir que un agente lo escriba, la tarea termina dejando el comando exacto para que Mikel lo corra a mano. Tamaño S.
+- **RH-11 · Lista de repos permitidos en el ingress de GitHub.** Toca `crates/ingress/src/config.rs` y el normalizador de GitHub. Aceptación: con la lista definida, un webhook firmado de un repo que no está en ella responde sin crear evento (test en `crates/ingress/tests/`); con el secreto puesto y la lista vacía, el server no arranca. Tamaño S.
+- **RH-12 · Telegram: hora "no antes de" y máximo de reintentos por evento.** Toca `crates/channels-telegram/src/`. Aceptación: un 429 con `retry_after` mayor que 300 s no se reintenta en cada vuelta del poll sino cuando vence; un 5xx persistente en un chat no traba los avisos siguientes; ningún bloqueo dentro del poll supera un minuto. Tests con el Telegram falso. Tamaño S.
+- **RH-13 · Versiones: actualizar, una sola versión del compilador y proxy de egress fijado (PR protegido).** Toca `infra/versions.toml`, `infra/egress/Dockerfile`, `.github/CODEOWNERS` y, si cambian precios, `policies/prices.toml`. Aceptación: versiones a la última estable con sus sha256 (Terraform se queda en 1.5.7); `rust-builder-image` usa la misma versión que CI y el host (1.92); el digest de Alpine y la versión de tinyproxy viven en `versions.toml`; `infra/egress/` queda cubierto por CODEOWNERS; `policies/prices.toml` se contrasta con la página oficial y con el estado de Haiku 4.5; `just sandbox-verify` y `just test-sandbox` pasan. Tamaño M.
+
+### Antes del gate
+
+- **RH-14 · Evals: cortar el proceso al vencer el caso y limpiar bases huérfanas.** Toca `crates/evals/src/runner.rs` y `crates/evals/src/main.rs`, `evals/baseline/prices.toml` (quitar la marca de borrador) y un `LICENSE` en `evals/issues/`. Aceptación: un caso que vence su `timeout_secs` no deja ningún proceso ni contenedor de la corrida vivo (test con el escenario `hang` del `claude` falso); al arrancar, `ak-evals` borra las bases `ak_evals_*` cuyo proceso dueño ya no existe. Tamaño S.
+- **RH-15 · Kit del baseline E0-S5.** Toca `evals/issues/`, `evals/baseline/`, `docs/evals/` y `crates/evals`. Lo que prepara el agente: plantilla y validador de los casos (con `verify_cmd` y `[provenance]`), guía de sanitización, guía para montar Paperclip con sus flags de ahorro y RTK, el formato de `evals/baseline/baseline.toml` y el script que recalcula las cifras desde los datos crudos. Aceptación: con datos crudos de ejemplo, el script produce `baseline.toml` y `docs/evals/baseline.md`, y `just evals fake-host` muestra la diferencia contra ese baseline. Tamaño M.
+
+### Después
+
+- **RH-16 · Guarda del host: cerrar los huecos conocidos.** Toca `crates/policy/src/host_guard.rs` y `crates/policy/tests/fixtures/host_guard_cases.toml`. Aceptación: casos nuevos bloqueados para una variable en posición de comando, `ln -s ~ x && rm -rf x/`, y `docker rm -fv` o `docker exec … dropdb` sobre el Postgres compartido. Tamaño M.
+- **RH-17 · Condiciones para encender el merge autónomo.** Toca `crates/ak-worker/src/merge.rs`, `crates/scheduler`, `policies/merge.toml` y `policies/merge.cedar` (PR protegido). Aceptación: ramas base permitidas por repo; aprobador humano por identidad y no "cualquiera que no sea el agente"; `awaiting_review` vence y avisa; R3 se decide con el contenido del PR; credencial `github-merge` propia. Tamaño M (partir si no entra).
+- **RH-18 · Aprobaciones R3: residuales.** Toca `crates/policy/src/pep.rs`, `crates/policy/src/bin/ak-pep.rs` y `crates/channels-slack`. Aceptación: dos llamadas idénticas en paralelo dejan pasar una sola (candado sobre el log); un log borrado falla cerrado; en una corrida con credencial R3 el PEP niega todo R2 `unknown`; los clics no autorizados en Slack tienen límite de frecuencia. Requisito para dar de alta la primera credencial R3. Tamaño M.
+- **RH-19 · Ruteo: alertas por severidad y comentarios humanos (PR protegido).** Toca `policies/routing.toml` y su copia `crates/rules/fixtures/routing.toml`. Aceptación: una `alert.firing` con severidad `info` no crea issue; las reglas `human-comment` filtran por `source`; la ventana de comentarios aplica a todos los roles. Tamaño S.
+- **RH-20 · Comentarios y alertas: cambios de código.** Toca `crates/ingress`, `crates/api`, `crates/rules` y `crates/enricher`. Aceptación: `comment.human` es un kind reservado que el ingress no puede emitir; intervalo mínimo por issue para comentarios con mención; pausar y resetear exigen un scope propio distinto de `operate`; el redactor del paquete de incidente incluye las credenciales estáticas. Requisito para encender Slack o recibir alertas reales. Tamaño M.
+- **RH-21 · Herramientas largas: pausar o cancelar y tope por ventana.** Toca `crates/domain/src/issue.rs` (hoy `Pause` solo sale de `Queued` y `Leased`, línea 165), `ARCHITECTURE.md §6`, `crates/scheduler` y `crates/store`. Aceptación: un humano pausa o cancela un issue en `awaiting_tool`; el tope de herramientas cuenta por ventana de tiempo y no se reinicia intercalando una corrida sin herramienta. Tamaño M.
+- **RH-22 · Planificación: roles destino y dependencias.** Requisito para definir `AK_PLANNING_ROLE`. Aceptación: lista `target_roles` en el rol planner y rechazo del plan que asigne a otro rol; un plan que depende de un issue reutilizado que no está `done` se rechaza; `akctl issue create --objective` toma el lock del objetivo. Tamaño M.
+- **RH-23 · Memoria: la purga borra el cuerpo.** Requisito para `memory = true`. Aceptación: una entrada purgada no devuelve su cuerpo con `include_inactive=true` a una key `read`; la clave `project` se cruza con el repo del issue. Tamaño S.
+- **RH-24 · Modelo del mundo: cupo por rol.** Requisito para `world = true` en más de un rol. Aceptación: decisiones y procedimientos tienen tope por rol y una `key` no pisa la de otro rol (test en `crates/worldmodel/tests/projection.rs`). Tamaño S.
+- **RH-25 · Failover a la API: el tope cuenta por caída.** Requisito para `critical_to_api = true`. Aceptación: el test `a_rejected_probe_does_not_reopen_the_cap` de `crates/scheduler/tests/failover.rs` pasa sin `#[ignore]`. Tamaño M.
+- **RH-26 · Canary: hash del template y candado por deployment.** Requisito para usarlo contra un clúster real. Aceptación: el rollback verifica el `pod-template-hash` después del `undo`; dos canarios del mismo deployment no corren a la vez; un worker que muere en la ventana deja el deploy revertido al recuperarse. Tests con el `kubectl` falso. Tamaño M.
+- **RH-27 · GitLab: la forja en la clave del repo.** Requisito para configurar `AK_GITLAB_WEBHOOK_TOKEN`. Aceptación: un push de GitLab no se suma a un repo de GitHub del mismo nombre en el paquete de incidente ni en el modelo del mundo; regla `ignore` genérica para los `object_kind` sin regla. Tamaño M.
+- **RH-28 · Router de modelos: plan de reintento y aprobaciones.** Requisito para definir `AK_MODEL_ROUTING_FILE`. Aceptación: el perfil del plan de reintento se valida contra retiros; una corrida que termina `model_unavailable` no consume la aprobación R3. Tamaño S.
+- **RH-29 · Terraform fuera de RTK.** Toca `infra/sandbox/rtk/ak-rtk-hook.sh`, `infra/sandbox/Dockerfile` (línea 100) y `infra/sandbox/rtk/terraform-plan.toml`. Aceptación: el hook deja pasar `terraform` sin reescribirlo, se quita el filtro propio y la regla del rol indica `terraform show -json`; `just sandbox-verify` se ajusta y pasa. Tamaño S.
+- **RH-30 · Dejar escritas las decisiones.** Solo documentación: ADR nuevo "los roles viven en archivos versionados" (D6); nota en ADR-0024 con el reparto de `agentkernel_admin` y `agentkernel_operator` (H7); nota en ADR-0046 de que la guarda de lecturas no es una barrera (H15); marcar en `docs/BACKLOG.md` como ratificados los criterios de H4 y H18. Tamaño S.
+
+## 5. Detalle por ítem
+
+### Urgentes
+
+#### H0 · Incidente del 2026-10-06 y guarda del host — MIKEL
+
+- **Qué era:** un agente de QA ejecutó por error en la Mac unas 750 invocaciones de `aws iam delete-user` y un `curl … | sh`; todas fallaron. Como respuesta se escribió una guarda (`ak-host-guard`) que bloquea comandos peligrosos de los agentes que programan en la Mac, pero quedó sin activar.
+- **Verificado:** la guarda sigue sin activar: no existe `.claude/settings.json` (solo `.claude/settings.host-guard.example.json`) y no está compilado `target/release/ak-host-guard`. El código está en `crates/policy/src/host_guard.rs`.
+- **Resolución:** activarla ya, tal como está, y mejorar después: una lista negra con huecos protege más que ninguna. Queda en `MIKEL` por dos motivos: solo él puede mirar `~/.aws/credentials` y CloudTrail, y activar la guarda cambia la configuración de Claude Code, que un agente no debe tocar sin su permiso expreso. Pasos: `just host-guard-build` y copiar el bloque `hooks` del ejemplo a `.claude/settings.json`. Atención: un `cargo clean` en el repo principal deja Bash bloqueado hasta recompilar.
+- **Tarea:** RH-16 (huecos conocidos; después).
+
+#### H1 · Baseline con Paperclip y RTK (E0-S5) — MIKEL
+
+- **Qué era:** medir cuántos tokens gasta Paperclip por issue entregado sobre un set de issues reales, para tener el número que AgentKernel tiene que superar en el gate del MVP.
+- **Verificado:** no se hizo. No existen `evals/baseline/baseline.toml` ni `docs/evals/baseline.md`; `evals/issues/` tiene solo cuatro casos sintéticos.
+- **Resolución:** Mikel aceptó hacerlo. Su parte: elegir 20–30 issues reales de Limceron y correr Paperclip una semana con su suscripción. El resto lo prepara un agente. Mientras no esté, el gate (E9-S3) no se puede evaluar; no bloquea la primera corrida ni la corrida sostenida.
+- **Tarea:** RH-15.
+
+#### H2 · Retiro de Claude Haiku 4.5 — DECIDIDO
+
+- **Qué era:** el retiro de ese modelo estaba anunciado para "no antes del 2026-10-15"; la CLI lo usa en llamadas auxiliares y figura en la tabla de precios.
+- **Verificado:** sigue en `policies/prices.toml:52` y `:59` y como tier pequeño en `policies/routing_models.toml.example:22`. No se verificó si ya se retiró: este trabajo fue sin red.
+- **Resolución:** se comprueba en la primera corrida real qué modelo auxiliar usa la CLI fijada, y la tabla de precios se revalida en el PR de versiones. El chequeo semanal de `ak-server` ya está configurado (D11).
+- **Tarea:** RH-01 (anotar el modelo auxiliar) y RH-13 (precios).
+
+### Archivos protegidos
+
+#### D2 · `infra/versions.toml` — DECIDIDO
+
+- **Qué era:** las versiones fijadas de la CLI de Claude, RTK, gh, Terraform y kubectl, pendientes del visto bueno final; y la duda de si la imagen que compila el PEP usa el mismo compilador que CI.
+- **Verificado:** el archivo sigue marcado "BORRADOR PENDIENTE DE OK FINAL" con las versiones del 2026-10-16 (claude-code 2.1.292, rtk-oss 1.0.1, gh 2.102.0, kubectl 1.37.1, terraform 1.5.7). `rust-builder-image` es 1.99.1 y CI usa 1.92 (`.github/workflows/ci.yml:25`).
+- **Resolución:** la primera corrida usa las versiones actuales, que pasaron `sandbox-verify` el 2026-10-16. Antes de la corrida sostenida se actualizan (la instrucción de Mikel fue "la última, con chequeo de conflictos") y se deja un solo compilador: 1.92 en CI, en el host y en la imagen, para que el PEP no se compile con un compilador que CI nunca prueba. Subir todo a una versión más nueva es un cambio aparte.
+- **Tarea:** RH-13 (PR protegido).
+
+#### D3 · `policies/prices.toml` — CERRADO
+
+- **Qué era:** aprobar la tabla de precios.
+- **Verificado:** la primera línea del archivo dice "Aprobada por el usuario el 2026-10-16".
+- **Resolución:** cerrado. Los precios tienen dos meses: se revalidan en RH-13. El README todavía dice que la tabla está en borrador (lo corrige RH-01).
+
+#### D4 · `policies/routing.toml` — CERRADO
+
+- **Qué era:** aprobar la tabla del router y moverla a `policies/`.
+- **Verificado:** `policies/routing.toml:2` dice "Aprobada por el usuario el 2026-10-16 (D4)" y es la tabla por defecto de server y worker.
+- **Resolución:** cerrado. Aviso: después de esa aprobación varias historias agregaron reglas sin revisión (comentarios humanos, alertas, GitLab, merge, `ignore` de cache, memoria, mundo y failover). Las que importan se revisan en RH-19; el resto son reglas `ignore`.
+
+#### D5 · `policies/risk.toml` y `policies/risk_cases.toml` — DECIDIDO (ratificar)
+
+- **Qué era:** la clasificación de riesgo R0–R3 de comandos. Mikel dudaba de si `git clean -fdx`, `git reset --hard` y `git branch -D` locales debían ser R3.
+- **Verificado:** están en R2 (`crates/policy/src/rules.rs:502-513`; casos en `policies/risk_cases.toml:651-663`). Todo push destructivo es R3: `--force`, `-f`, `--force-with-lease`, `--mirror`, `--delete`, `--prune` y los refspec que empiezan con `+` o `:` (`rules.rs:525-545`; casos en las líneas 18, 325 y 330). Leído en el código, no ejecutado.
+- **Resolución:** se quedan en R2, como recomendó el coordinador el 2026-10-16: solo destruyen trabajo local de un workspace desechable, y con la rama por issue lo publicado está en el remoto. R3 obligaría a pedir permiso en operaciones de rutina. Ambos archivos siguen marcados como borrador.
+- **Tarea:** RH-02 quita el comentario "Decisiones a revisar".
+
+#### D6 · `roles/` (rol real) — DECIDIDO (ratificar)
+
+- **Qué era:** elegir los roles reales, su comando de verificación, modelo y `max_turns`. Mikel comentó que la parametrización de roles debería estar en una base de datos, a cargo de mantenedores, y pidió las razones de los archivos `.toml`.
+- **Verificado:** `roles/` solo tiene borradores `.example` (`demo`, `dev`, `planner`, `reviewer`, `security`, `sre`); el worker carga únicamente `*.toml`. `dev.toml.example` no tiene `verify_command`. No existe ningún ADR sobre roles en la base.
+- **Resolución:** los roles siguen en archivos versionados, por tres razones: el invariante 7 exige que entren por PR revisado, y git ya da revisión, historial y vuelta atrás; la capa L0 del prompt tiene que ser idéntica byte a byte y el worker la fija por hash al cargar, lo que es directo con un archivo e implica un flujo de publicación nuevo con una tabla; y moverlos a la base exige construir la revisión, la auditoría y los permisos que hoy son gratis. Se puede retomar cuando haya más de un mantenedor. Primer rol real: `dev`, para Limceron, con `make test` como verificación (el `Makefile` de Limceron define `test` en la línea 157).
+- **Tarea:** RH-02 (rol) y RH-30 (ADR).
+
+#### D7 · `.github/CODEOWNERS` — MIKEL
+
+- **Qué era:** confirmar el usuario de GitHub que figura como dueño de los archivos protegidos.
+- **Verificado:** el archivo usa `@mikelcarozzi` con un `TODO` de confirmación; el repo no tiene remoto (`git remote -v` no devuelve nada).
+- **Resolución:** solo importa cuando AgentKernel tenga remoto. No bloquea nada hoy.
+
+#### D8 · `infra/egress/` — DECIDIDO
+
+- **Qué era:** dónde vive la lista de dominios a los que puede salir el sandbox y la imagen del proxy.
+- **Verificado:** `infra/egress/allowlist` tiene una sola línea, `api.anthropic.com`. El `Dockerfile` del proxy fija Alpine por digest ahí mismo, con una nota de pendiente. `infra/egress/` no está en CODEOWNERS.
+- **Resolución:** la lista se queda en `infra/egress/` y pasa a estar protegida por CODEOWNERS; el digest de Alpine y la versión de tinyproxy se mudan a `infra/versions.toml`. El hueco de egress de paquetes, ya aprobado, amplía esta misma lista por PR.
+- **Tarea:** RH-13.
+
+#### D9 · `policies/hooks/` — DECIDIDO
+
+- **Qué era:** qué fuentes genéricas de webhooks se aceptan y con qué schema.
+- **Verificado:** `policies/hooks/` no existe y es el valor por defecto de `AK_HOOK_SCHEMAS_DIR` (`crates/ingress/src/config.rs:14`). Sin schema, un hook genérico responde 422.
+- **Resolución:** no se acepta ninguna fuente genérica por ahora; el comportamiento actual, cerrado, es el correcto. Se abre cuando haya un sistema concreto que integrar.
+
+#### D10 · `policies/approvers.toml` — MIKEL
+
+- **Qué era:** la lista de quién puede aprobar acciones R3 desde Slack, y tres parámetros: una hora para decidir, una hora para usar lo aprobado, y "Pedir cambios" tratado como rechazo.
+- **Verificado:** solo existe `policies/approvers.toml.example`. El plazo por defecto es 3600 s (`crates/ak-worker/src/config.rs:218`).
+- **Resolución:** se aceptan los tres parámetros por defecto. El archivo real necesita los ids de Slack de Mikel y su key personal, así que depende de H9. Mientras tanto, las aprobaciones se deciden con `akctl approve` y la key personal (punto 7 de la sección 1). No bloquea la primera corrida: el trabajo sobre Limceron no tiene acciones R3.
+
+#### D11 · `[model-deprecations]` en `infra/versions.toml` — CERRADO
+
+- **Qué era:** configurar la fuente oficial de retiros de modelos.
+- **Verificado:** la sección existe con `url` y `format` al final de `infra/versions.toml`.
+- **Resolución:** cerrado.
+
+#### D12 · Catálogo de credenciales — DECIDIDO
+
+- **Qué era:** revisar el catálogo de credenciales que el broker puede emitir y qué rol recibe cada una; QA sugirió ampliar la lista de nombres de variable prohibidos y usar un credential helper de git.
+- **Verificado:** los cuatro riesgos originales están resueltos en `main`. Las once variables que sugirió QA no están en la lista (`crates/broker/src/catalog.rs:25-86`: 33 nombres, 18 prefijos y `PROXY`). El catálogo tiene tres entradas de ejemplo (`github-dev` para `acme/api`, `aws-readonly`, `vault-admin`), todas con el proveedor `static`, que está prohibido en prod. No hay credential helper.
+- **Resolución:** se agregan las once variables, se reemplaza el catálogo de ejemplo por una sola credencial real para Limceron sin ninguna R3, y el credential helper pasa a ser un criterio del ciclo de vida del repo. Que `AWS_SESSION_TOKEN` llegue al agente queda sin decidir porque no hay ninguna credencial de AWS en uso.
+- **Tarea:** RH-06 (código), RH-07 (PR protegido) y RH-05 (credential helper).
+
+#### D13 · `rust-builder-image` — DECIDIDO
+
+- **Qué era:** aprobar la imagen con la que se compila `ak-pep` dentro de la imagen del sandbox.
+- **Verificado:** la lista vieja decía `rust:1.92-slim-trixie`; el archivo fija `rust:1.99.1-slim-trixie` por digest.
+- **Resolución:** misma decisión que D2: un solo compilador, 1.92.
+- **Tarea:** RH-13.
+
+#### D14 · Políticas de merge autónomo — DECIDIDO
+
+- **Qué era:** qué roles y repos puede mergear la plataforma sin un humano, qué rutas exigen revisión y con qué credencial.
+- **Verificado:** `policies/merge.cedar` y `policies/merge.toml` siguen en borrador y solo permiten el repo de ejemplo `acme/api`. Ningún rol de `roles/` declara `[merge]`. No existe una credencial `github-merge`. Los hallazgos de QA siguen abiertos en ADR-0052.
+- **Resolución:** el merge autónomo queda apagado: el agente abre el PR de Limceron y lo mergea Mikel. Se enciende por PR cuando haya datos de corridas reales y estén resueltos los hallazgos. La regla que convierte una aprobación de PR en anotación se mantiene.
+- **Tarea:** RH-17 (después).
+
+### Decisiones de diseño
+
+#### H3 · Primera corrida real con la suscripción — MIKEL (ratificar)
+
+- **Qué era:** dónde corre la CLI real la primera vez: en el host o en el sandbox de Docker.
+- **Verificado:** el sandbox está en `main`. Solo en docker existen el PEP, el hook de RTK y la guarda de lecturas; en modo host `settings.json` va vacío y el agente llega al Postgres local (H5). El README ya trae el comando en docker, pero le falta `AK_ENV` (obligatoria, `crates/ak-worker/src/config.rs:543`). El directorio de la corrida nace vacío (`config.rs:123`) y el sandbox solo sale a `api.anthropic.com`, así que hoy el agente no puede obtener el repo de Limceron. La imagen no trae compilador de C.
+- **Resolución:** docker (`AK_SANDBOX=docker`, `AK_ENV=dev`, `AK_MAX_RUNS_PER_DAY=1`), en dos pasos: primero una corrida de humo en un directorio vacío, que valida la CLI real, el modelo auxiliar, el cache y el prefijo; después la auditoría de Limceron, cuando la plataforma ya clone el repo y la imagen tenga `make` y `cc`. Consecuencias: en docker nunca se reanuda una sesión (H20) y el token se ve en `docker inspect` mientras el contenedor existe. Queda en `MIKEL` por el token (punto 1 de la sección 1).
+- **Tarea:** RH-01, RH-02, RH-03 y RH-04.
+
+#### D1 · Terraform y RTK — DECIDIDO
+
+- **Qué era:** el filtro de RTK para `terraform plan` podía esconder líneas de destrucción; Mikel preguntó si se podía sacar Terraform de RTK.
+- **Verificado:** el filtro propio sigue instalado (`infra/sandbox/Dockerfile:100`) y el hook no exceptúa `terraform`. E3-S3 se cerró "sin Terraform".
+- **Resolución:** la respuesta del coordinador del 2026-10-16: Terraform sale de RTK y el agente usa `terraform show -json`, que la plataforma ya clasifica con `classify_terraform_plan`. Terraform se queda en 1.5.7. No urge: Limceron no usa Terraform.
+- **Tarea:** RH-29 (después).
+
+#### H4 · Criterios reformulados por los agentes — DECIDIDO
+
+- **Qué era:** cuatro criterios de aceptación del backlog que los agentes reescribieron al implementar: la propiedad de proptest (E0-S3), el timeout de una aprobación que pasa a `expired` (E6), los eventos propios (E1-S2 y E2-S1) y las keys solo desde un rol separado (E6-S3).
+- **Verificado:** los dos primeros están en `docs/BACKLOG.md:74` y `:543`. Los otros dos no se buscaron en el backlog, pero el comportamiento está en el código (`subject.self_actor`; keys solo con `agentkernel_admin`).
+- **Resolución:** ratificados. Los cuatro son iguales o más restrictivos que el original, y todo lo construido en dos meses se apoya en ellos.
+- **Tarea:** RH-30 (marcarlos en el backlog).
+
+#### H5 · Riesgos del modo host — DECIDIDO
+
+- **Qué era:** en modo host el agente corre con el mismo usuario que el worker: puede vaciar su spool, leer fuera de su directorio y llegar al Postgres local. Se había aceptado "solo con repos descartables hasta tener el sandbox".
+- **Verificado:** el sandbox ya está en `main`, pero `host` sigue siendo el valor por defecto de `AK_SANDBOX` (`crates/ak-worker/src/config.rs:439-440`).
+- **Resolución:** las corridas reales van siempre en docker. Para que un olvido no termine en modo host, `AK_SANDBOX` pasa a ser obligatoria, igual que `AK_ENV`.
+- **Tarea:** RH-09.
+
+#### H6 · Configuración de GitHub para recibir webhooks — MIKEL
+
+- **Qué era:** el secreto del webhook y la identidad del propio agente (`AK_GITHUB_SELF_LOGINS` o `AK_GITHUB_SELF_APP_IDS`).
+- **Verificado:** el server no arranca con el secreto puesto y sin identidad propia (`crates/ingress/src/config.rs:45`).
+- **Resolución:** depende de decisiones que solo Mikel puede tomar: con qué identidad actúa el agente en `limceron-lang/limceron` (se recomienda bot o GitHub App, no su cuenta personal) y cómo llegan los webhooks a una Mac sin dirección pública. Bloquea la corrida sostenida, no la primera corrida.
+- **Tarea:** RH-11.
+
+#### H7 · Uno o dos roles humanos en la base — DECIDIDO
+
+- **Qué era:** mantener separados `agentkernel_admin` y `agentkernel_operator` o unificarlos.
+- **Verificado:** siguen separados. `agentkernel_admin` tiene permisos sobre keys, canales, hooks salientes y catálogo de credenciales (migraciones `20261007150000`, `20261007180100`, `20261007220000`, `20261016110000`); `agentkernel_operator`, sobre presupuestos, breaker, objetivos y pausas (`20261007130000`, `20261007131000`, `20261007170000`, `20261019080100`).
+- **Resolución:** separados, como recomendaba la lista: admin es "configuración humana" y operator es "operación". Quien emite credenciales no toca límites de gasto.
+- **Tarea:** RH-30 (nota en ADR-0024).
+
+#### H8 · Instalaciones permitidas de la GitHub App — DECIDIDO
+
+- **Qué era:** el ingress acepta cualquier instalación que firme con el secreto.
+- **Verificado:** sigue igual: no hay ninguna lista de instalaciones ni de repos en `crates/ingress/src`.
+- **Resolución:** la app o el webhook se configuran solo en el repo de Limceron y, además, el ingress exige una lista de repos permitidos y falla cerrado.
+- **Tarea:** RH-11.
+
+#### H9 · Configurar Slack de verdad — MIKEL
+
+- **Qué era:** crear la app de Slack y cargar sus tokens para avisos, aprobaciones y comandos.
+- **Verificado:** el adaptador `ak-slack` está en `main` y lee `AK_SLACK_APP_TOKEN`, `AK_SLACK_BOT_TOKEN` y `AK_SLACK_CHANNEL` (`crates/channels-slack/src/config.rs`). Nunca se probó contra Slack real.
+- **Resolución:** se pospone hasta después de la corrida sostenida: los avisos van por Telegram y las aprobaciones y pausas por `akctl`. Antes de encenderlo hacen falta RH-19 y RH-20.
+
+#### H10 · Hooks salientes reales — DECIDIDO
+
+- **Qué era:** qué sistemas externos reciben eventos de la plataforma y con qué secretos.
+- **Verificado:** el despachador está en `main`; sin suscripciones (`akctl hooks add`) no envía nada.
+- **Resolución:** ninguno por ahora. Sigue apagado hasta que exista un sistema que los necesite.
+
+#### H14 · Test del seccomp del sandbox — DECIDIDO
+
+- **Qué era:** el perfil seccomp niega `ptrace` y otras llamadas, pero falta el test que lo comprueba; un filtro de seguridad impidió que un agente lo escribiera.
+- **Verificado:** el perfil se aplica (`crates/supervisor/src/docker.rs:276`) y sigue sin test: ningún archivo de `crates/supervisor/tests` ni de `crates/ak-worker/tests` menciona seccomp.
+- **Resolución:** no se acepta el perfil sin test. Se escribe como test de Docker dentro de un contenedor desechable; si un agente no puede, la tarea deja el comando para Mikel.
+- **Tarea:** RH-10.
+
+#### H15 · El token de la suscripción es legible dentro del sandbox — DECIDIDO (ratificar)
+
+- **Qué era:** la CLI recibe el token por una variable de entorno y sus herramientas lo heredan: el agente puede leerlo con `env` y llevarlo al modelo o a la traza.
+- **Verificado:** la lectura de `/proc/*/environ` está bloqueada antes de Cedar (`crates/policy/src/guards.rs:12`, `pdp.rs:448`). El redactor de la corrida cubre todo el entorno del pedido y las credenciales (`crates/drivers/src/port.rs:141`). El residual sigue: nada impide `env` o `printenv`.
+- **Resolución:** se acepta para la primera corrida porque la única salida de red es `api.anthropic.com` y la traza se redacta. Antes de la corrida sostenida, que abre el egress a paquetes y a GitHub, se cierra de verdad. La nota sobre la guarda de lecturas va a ADR-0046.
+- **Tarea:** RH-08 y RH-30.
+
+#### H16 · Quién provee el repo de la corrida — DECIDIDO
+
+- **Qué era:** el directorio de la corrida nace vacío y el agente tiene que clonar; por eso el verificador `diff` solo funciona con un commit fijo en el rol.
+- **Verificado:** sigue igual (`crates/ak-worker/src/config.rs:123`: "se crea vacío").
+- **Resolución:** decidido por Mikel el 2026-12-17: la plataforma clona el repo, crea una rama por issue y fija la base antes de lanzar al agente.
+- **Tarea:** RH-04.
+
+#### H17 · Evasiones conocidas del PEP — DECIDIDO
+
+- **Qué era:** el PEP clasifica texto, así que un `claude -p` anidado, un script o una variable en el lugar del servicio (`X=iam; aws $X`) lo esquivan. Además, `AK_ENV` tenía valor por defecto.
+- **Verificado:** `AK_ENV` ya es obligatoria (`crates/ak-worker/src/config.rs:543`). No hay ninguna denegación para la CLI anidada ni para variables en la posición del servicio: en `crates/policy/src` la única guarda fija es `proc_environ`.
+- **Resolución:** se aplican las recomendaciones (1) y (3) de la lista, como denegaciones fijas en `ak_policy::guards`. Sigue valiendo que la barrera real contra R3 es que el broker no entrega credenciales R3 sin aprobación.
+- **Tarea:** RH-08.
+
+#### H18 · Renovación de credenciales en caliente — DECIDIDO
+
+- **Qué era:** el backlog pedía renovar una credencial que vence a mitad de corrida; se implementó que la herramienta falle por autenticación y la corrida siga.
+- **Verificado:** `docs/BACKLOG.md:282` lo marca "Diferido (ADR-0048)".
+- **Resolución:** se ratifica el criterio reformulado y la renovación (E3-S2b) queda para después. Para que no ocurra en la práctica, el worker rechaza un rol cuya credencial dura menos que su corrida.
+- **Tarea:** RH-06.
+
+#### H19 · El merge depende de que el issue esté vinculado al PR — DECIDIDO
+
+- **Qué era:** un issue creado por un operador no se asocia solo al PR que abre el agente, así que el merge y los verificadores de CI no encuentran el commit. Además, cuatro hallazgos de diseño sobre el merge.
+- **Verificado:** sigue sin resolver; los hallazgos están en `docs/adr/0052-cierre-autonomo-y-merge.md:46-52`.
+- **Resolución:** la dirección la fijó Mikel con el ciclo de vida del repo: la plataforma asocia el issue al PR con la huella `github:pr:<repo>#<n>` al abrirlo. La revisión por un agente de otro rol no se implementa por ahora. Los hallazgos son requisito para encender el merge autónomo (D14).
+- **Tarea:** RH-05 y RH-17.
+
+#### H20 · `--resume` con la CLI real y en docker — DECIDIDO
+
+- **Qué era:** la reanudación de sesiones solo funciona en modo host y nunca se probó con la CLI real.
+- **Verificado:** `crates/domain/src/session.rs:92`: "hoy solo en modo host". El descarte del handoff tras un reset del breaker ya está hecho.
+- **Resolución:** en docker no se reanuda nunca y no se monta el directorio de sesiones. Como las corridas reales son en docker, la reanudación queda sin probar y sin usar. En la primera corrida se mide si el cache del prefijo pega entre dos corridas nuevas del mismo rol.
+- **Tarea:** RH-01.
+
+#### H21 · Aprobaciones R3 de un solo uso — DECIDIDO (ratificar c)
+
+- **Qué era:** tres decisiones sobre las aprobaciones R3: (a) un wake sin aprobación sigue sin la credencial R3; (b) la aprobación se consume al entregarla, no al usarla; (c) el wake aprobado recibe todas las credenciales R3 del rol con el mismo motivo. Más varios residuales de QA.
+- **Verificado:** la implementación está en `main` (ADR-0062). El residual de las llamadas paralelas sigue abierto (`docs/adr/0062-aprobacion-r3-de-un-solo-uso.md:48`) y `crates/policy/src/pep.rs` no tiene candado sobre el log. El límite de frecuencia que hay en `crates/channels-slack` es el de las llamadas a Slack, no el de los clics.
+- **Resolución:** se ratifican (a) y (b), que son más restrictivas. (c) va a ratificación; mientras tanto no tiene efecto, porque el catálogo real no tendrá credenciales R3. Se adopta la recomendación de negar todo R2 `unknown` en una corrida con credencial R3.
+- **Tarea:** RH-18 (requisito para la primera credencial R3).
+
+#### H22 · Planificación por objetivo — DECIDIDO
+
+- **Qué era:** hallazgos de QA sobre el planificador: dependencias que se pierden, ninguna lista de roles destino y un cupo que se puede pasar.
+- **Verificado:** `target_roles` no existe en ningún crate. La planificación está apagada sin `AK_PLANNING_ROLE`.
+- **Resolución:** sigue apagada hasta tener corridas reales. Se adoptan las dos recomendaciones como requisito para encenderla.
+- **Tarea:** RH-22 (después).
+
+#### H23 · Comandos y comentarios desde Slack — DECIDIDO
+
+- **Qué era:** hallazgos de QA: las reglas de comentarios humanos no filtran por fuente, no hay intervalo mínimo para menciones, la key del adaptador puede pausar por la API y la ventana de comentarios es solo para `dev`.
+- **Verificado:** las reglas `human-comment-mention` y `human-comment` no tienen `source` (`policies/routing.toml:147-169`).
+- **Resolución:** se adoptan las cuatro recomendaciones. No urge: solo importa con Slack encendido (H9).
+- **Tarea:** RH-19 (ruteo) y RH-20 (código).
+
+#### H24 · Canary y rollback — DECIDIDO
+
+- **Qué era:** hallazgos de QA sobre el verificador canary: el rollback apunta a un número de revisión y no a un contenido, no hay candado por deployment y falta la credencial real de Kubernetes.
+- **Verificado:** `crates/verifiers/src/canary.rs` no menciona `pod-template-hash` ni candados.
+- **Resolución:** no se usa contra ningún clúster real: Limceron no despliega en Kubernetes. Las recomendaciones son requisito para usarlo.
+- **Tarea:** RH-26 (después).
+
+#### H25 · Herramientas largas — DECIDIDO
+
+- **Qué era:** cinco puntos: si una herramienta larga recibe credenciales, si se reusa el workspace entre wakes en docker, que no se puede pausar un issue en `awaiting_tool`, `AK_WORKER_ID` y un tope que se reinicia.
+- **Verificado:** `AK_WORKER_ID` ya es obligatoria en docker. `Pause` solo sale de `Queued` y `Leased` (`crates/domain/src/issue.rs:164-165`). `policies/long_tools.toml` sigue en borrador, con entradas para `cargo test`, `pytest` y `npm test` del rol `dev`.
+- **Resolución:** (1) las herramientas largas siguen sin credenciales; (2) la continuidad entre wakes la da la rama del issue, no un workspace reusado; (3) y (5) se adoptan. La tabla actual no afecta a Limceron: `make test` no coincide con ninguna entrada y corre dentro del turno.
+- **Tarea:** RH-21 (después) y RH-04 (rama del issue).
+
+#### H26 · Umbral de la alerta de cache — DECIDIDO
+
+- **Qué era:** elegir un umbral de acierto de cache por rol para la alerta `cache.degraded`, y revisar la retención de prefijos.
+- **Verificado:** ningún rol declara `cache_hit_threshold_pct`. La retención existe: `CONTEXT_PREFIXES_PER_ROLE = 64` (`crates/store/src/runs.rs:577`).
+- **Resolución:** sin umbral hasta tener una semana de datos reales; la alerta sigue apagada. El tope de 64 prefijos por rol se acepta.
+
+#### H27 · Evals — DECIDIDO (ratificar licencia)
+
+- **Qué era:** seis puntos del harness de evals: tabla de precios congelada en borrador, licencia del set sintético, workflow nocturno, definición de "entregado", comparación contra un baseline que no existe y el primer perfil con la CLI real; más dos defectos de QA.
+- **Verificado:** `evals/baseline/prices.toml` sigue marcado como borrador. El repo no tiene `LICENSE`. Solo hay perfiles falsos (`fake-host`, `fake-docker`). Al vencer el caso, el harness solo suelta el worker (`crates/evals/src/runner.rs:394-408`) y `main.rs:102` solo borra su propia base.
+- **Resolución:** la tabla congelada se aprueba (es copia de la tabla ya aprobada); CC0-1.0 para el set sintético, a ratificar; el workflow nocturno se queda; "entregado" sigue siendo `done` por verificadores hasta que exista el vínculo con el PR; el primer perfil real lo lanza Mikel, después de los dos arreglos.
+- **Tarea:** RH-14.
+
+#### H28 · Tools diferidas — DECIDIDO
+
+- **Qué era:** elegir por rol qué herramientas se cargan siempre y cuáles bajo demanda.
+- **Verificado:** ningún rol declara `[context.tools]`. El rol `dev` tiene seis herramientas, justo el máximo que no necesita la tabla.
+- **Resolución:** `dev` no declara la tabla. Si los subagentes heredan `--tools` se observa en la primera corrida real; el rol `dev` no tiene ninguna herramienta para lanzar subagentes.
+- **Tarea:** RH-01.
+
+#### H29 · Modelo del mundo — DECIDIDO
+
+- **Qué era:** un agente puede desalojar o pisar decisiones de otros roles, porque los topes son por tenant.
+- **Verificado:** `MAX_DECISIONS = 1000` y `MAX_PROCEDURES = 500` por tenant (`crates/worldmodel/src/projection.rs:56-57`). Ningún rol declara `world = true`.
+- **Resolución:** sigue apagado. El cupo por rol es requisito para activarlo en más de un rol.
+- **Tarea:** RH-24 (después).
+
+#### H30 · Memoria del rol — DECIDIDO
+
+- **Qué era:** una entrada purgada sigue legible con su cuerpo, y un hook genérico puede apuntar a la memoria de cualquier repo.
+- **Verificado:** `include_inactive` sigue en la API (`crates/api/src/memory.rs:150`). Ningún rol declara `memory = true`.
+- **Resolución:** sigue apagada. Que la purga borre el cuerpo y cruzar `project` con el issue son requisito para encenderla.
+- **Tarea:** RH-23 (después).
+
+#### H31 · Loop propio — DECIDIDO
+
+- **Qué era:** el arnés que habla con la API de Anthropic sin la CLI; se pedía ratificar que pueda ser el perfil principal de un rol.
+- **Verificado:** apagado (`policies/own_loop.toml.example:16`, `enabled = false`; no existe `policies/own_loop.toml`).
+- **Resolución:** sigue apagado: gasta dinero real por la API y la primera corrida es con la suscripción. La pregunta de si puede ser principal se responde en el PR que lo encienda, que revisa Mikel.
+
+#### H32 · Ruteo de alertas e incidentes — DECIDIDO
+
+- **Qué era:** con el arreglo de las reglas, cualquier alerta con servicio, incluso de severidad `info`, crea un issue urgente para `sre`. Además, el redactor del paquete de incidente no cubre las credenciales estáticas.
+- **Verificado:** la regla `incident` no tiene `when` y pone `severity = "high"` (`policies/routing.toml:339-350`).
+- **Resolución:** hoy no entra ninguna alerta real: sin `AK_ALERTMANAGER_TOKEN` ni `AK_GRAFANA_TOKEN` el ingress responde 401. Antes de configurarlos se filtra por severidad y se corrige el redactor.
+- **Tarea:** RH-19 y RH-20 (después).
+
+#### H33 · GitLab — DECIDIDO
+
+- **Qué era:** decisiones diferidas (merge autónomo y tokens reales en GitLab) y un hallazgo: GitHub y GitLab se mezclan por nombre de repo.
+- **Verificado:** el ingress de GitLab está en `main` y no arranca sin identidad propia (`crates/ingress/src/config.rs:50`).
+- **Resolución:** GitLab queda sin configurar: Limceron está en GitHub. Antes de usarlo, identidad por ids numéricos y la forja en la clave del repo.
+- **Tarea:** RH-27 (después).
+
+#### H34 · Router de modelos y experimentos A/B — DECIDIDO
+
+- **Qué era:** dos funciones apagadas que esperan que se decidan los perfiles por tier y el primer experimento real.
+- **Verificado:** solo existen los borradores `.example`; el tier pequeño apunta a `claude-haiku-4-5`.
+- **Resolución:** siguen apagados hasta tener el baseline y una semana de corridas reales. El primer experimento se decide con esos datos. El tier pequeño se confirma contra la fuente de retiros antes de encender el router.
+- **Tarea:** RH-28 (después).
+
+#### H11 · Umbrales de cuota y Telegram — MIKEL
+
+- **Qué era:** los umbrales de aviso y de reserva de la cuota de la suscripción, y configurar los avisos por Telegram.
+- **Verificado:** no existe `policies/quota.toml`, así que valen los umbrales del código. `ak-telegram` está en `main`; los defectos de reintentos de QA siguen abiertos (`crates/channels-telegram/src/bot.rs`: `MAX_RETRY_AFTER` de 300 s, sin hora "no antes de").
+- **Resolución:** se arranca con los umbrales por defecto y se ajustan con la primera semana real. Crear el bot es de Mikel (punto 5 de la sección 1). Bloquea la corrida sostenida.
+- **Tarea:** RH-12.
+
+#### H12 · Salida `needs_human` — DECIDIDO
+
+- **Qué era:** permitir que un agente termine con una pregunta para un humano.
+- **Verificado:** detrás de `[agent] allow_needs_human`; ningún rol de `roles/` lo declara.
+- **Resolución:** sigue apagado. Se reconsidera con datos reales de cuántas corridas terminan bloqueadas por falta de contexto.
+
+#### H13 · Failover crítico a la API — DECIDIDO
+
+- **Qué era:** cuando se agota la cuota de la suscripción, pasar los issues críticos a la API de pago. QA encontró que el tope de corridas se renueva en cada sonda rechazada.
+- **Verificado:** apagado (`policies/quota.toml.example:35`, `critical_to_api = false`). El test que reproduce el defecto sigue con `#[ignore]` (`crates/scheduler/tests/failover.rs:480`).
+- **Resolución:** sigue apagado: gasta dinero real. El defecto del tope se corrige antes de encenderlo.
+- **Tarea:** RH-25 (después).
+
+## 6. Resueltos (histórico)
 
 - ~~Definición de "issue entregado"~~ (2026-10-05): PR mergeado, CI verde y sin revert en 48 h.
 - ~~Tabla de precios del baseline~~ (2026-10-05): congelada en `evals/baseline/prices.toml`.
