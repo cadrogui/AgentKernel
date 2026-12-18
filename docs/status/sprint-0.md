@@ -643,3 +643,8 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - T-16b: qué pasa si el lease de verificación se pierde a mitad del `push`;
   - T-14, T-16b y T-09b cambian la máquina de estados (`verifying → blocked` y `awaiting_tool → blocked`): código, tabla del test y `ARCHITECTURE.md §6` a la vez.
 - La rama `plan/c-04` queda sin borrar (borrar ramas pide confirmación). Etapa 0 cerrada; sigue T-01.
+- **T-01 hecha (Gemini, una ronda, validada; merge `08f7261`):** `AK_SANDBOX` es obligatoria en el worker (`ConfigError::Missing`), sin caer a `host`. Cierra RH-09.
+  - `just demo` fija `host` y `demo-docker` ya fijaba `docker`. `just dev` no fija nada a propósito: quien lo corre con `AK_CLAUDE_BIN` define las obligatorias, igual que `AK_ENV`.
+  - Los perfiles de evals también la exigen en `[flags]` (`Profile::parse`): un perfil con la CLI real ya no puede caer a `host` por omisión.
+  - Validación del coordinador: diff completo leído, `just lint` y `just lint-arch` en verde, `just test` con 1186 pasados, 0 fallidos y 37 ignorados (3 tests nuevos). No se corrió `just test-sandbox`: los lanzadores de docker ya fijaban la variable y la entrega no los toca.
+  - Queda para T-02: el README repite tres veces el párrafo "Variables del worker" (líneas 136 a 138, ya estaba así antes de T-01); se limpia junto con la sección de la CLI real.
