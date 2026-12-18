@@ -45,6 +45,7 @@ Decisiones tomadas por delegación que amplían lo que un agente hace sin un hum
 - **D6 · Los roles siguen en archivos `.toml` versionados, no en la base.** Tú habías pedido base de datos con mantenedores. Si dices que no: hace falta un ADR y una historia nueva antes de la corrida sostenida (ver el bloque D6).
 - **H21 (c) · Un wake aprobado recibe todas las credenciales R3 del rol que tengan el mismo motivo**, no solo la que pidió. Hoy no tiene efecto: el catálogo real no tendrá credenciales R3 (RH-07). Si dices que no: una credencial R3 por aprobación, y es un cambio de código antes de dar de alta la primera.
 - **H27 · El set sintético `evals/issues/` se publica con licencia CC0-1.0.** Son cuatro casos escritos por agentes. Si dices que no: indicar la licencia que prefieres.
+- **H38 · El espejo del repo no es un `git clone --mirror`** (ajuste sobre ADR-0074 §2, T-07). Es un repo bare que trae solo ramas y tags del origen, con `refs/heads/ak` y `refs/heads/ak/*` reservados a la plataforma: no se traen del origen ni se podan. Con un espejo completo, cada actualización borraría las ramas `ak/issue-<id>` con trabajo sin publicar. Consecuencia: una rama del origen que se llame `ak` o `ak/...` no llega al espejo. Si dices que no: hay que guardar las ramas de los issues en otro espacio de refs y cambiar §3 y §4 del ADR.
 
 ## 3. Índice
 
@@ -98,6 +99,8 @@ Decisiones tomadas por delegación que amplían lo que un agente hace sin un hum
 | H34 | Router de modelos y experimentos | DECIDIDO | RH-28 |
 | H35 | La guarda de presupuesto cuenta la salida de menos | DECIDIDO (ratificar) | — |
 | H36 | Limceron no compila en Linux | DECIDIDO (ratificar) | — |
+| H37 | Origen del repo caído al despertar un issue | MIKEL | T-08 |
+| H38 | El espejo no es un `clone --mirror` | DECIDIDO (ratificar) | — |
 | D15 | `policies/repos.toml.example` (registro de repos) | CERRADO | — |
 | H11 | Umbrales de cuota y Telegram | MIKEL | RH-12 |
 | H12 | Salida `needs_human` | DECIDIDO | — |
@@ -488,6 +491,19 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 - **Verificado (2026-12-18, copia de `ca60296`, sin red, usuario `agent`):** unos 52 errores en 7 archivos (`src/ir_emit_arm64.c`, `main.c`, `wit_load.c`, `codegen.c`, `lsp.c`, `typecheck.c`, `package.c`). Dos causas: con `-std=c99` glibc oculta `popen`, `pclose`, `realpath` y `PATH_MAX`; y GCC da avisos que el compilador de la Mac no da (`-Wformat-truncation`, variables sin usar, una sin inicializar) y el Makefile los trata como error. El repo no tiene CI. La imagen sí compila C: lo prueba `sandbox-verify`.
 - **Opciones:** (a) que sea el primer issue de desarrollo de la plataforma sobre Limceron, con objetivo medible `make test` sale con 0 en la imagen; necesita antes el ciclo de vida del repo (T-05 a T-09) y no bloquea la auditoría de solo lectura. (b) Mikel lo corrige a mano en Limceron antes. (c) Cambiar el comando de verificación del rol `dev` mientras tanto (archivo protegido).
 - **Resolución:** (a). El coordinador la recomendó y Mikel respondió "ok" el 2026-12-18 a la pregunta conjunta (opción de H36 y lanzar T-05), sin nombrar la opción; se toma como aceptación de la recomendada y queda para ratificar. Será el primer issue de desarrollo sobre Limceron cuando esté el ciclo de vida del repo (T-05 a T-09). Si dices que no: indicar (b) o (c).
+
+#### H37 · Origen del repo caído al despertar un issue — MIKEL
+
+- **Qué es:** desde T-08 el worker actualiza el espejo del repo antes de lanzar la corrida de un issue con repo. Si esa actualización falla (origen caído, red, rama por defecto borrada), la corrida no se lanza (ADR-0074 §2). El ADR no dice qué le pasa al issue.
+- **Verificado (2026-12-18):** `ensure_mirror` (T-07) devuelve un error tipado y deja el espejo como estaba; nadie lo llama todavía. Hoy no existe un resultado de job ni un motivo de bloqueo para este caso.
+- **Opciones:** (a) reintentar con espera, igual que una falla transitoria del proveedor (`ProviderUnavailable`: 30 s ×4 con tope de 15 min) y, agotados los intentos, `blocked` con motivo `repo_unavailable`; no gasta tokens y se recupera solo de un corte corto. (b) Bloquear al primer fallo con `repo_unavailable` y que un humano reabra; más simple, pero un corte de red de un minuto deja issues bloqueados. Recomendación del coordinador: (a).
+- **Bloquea:** el encargo de T-08.
+
+#### H38 · El espejo no es un `clone --mirror` — DECIDIDO (ratificar)
+
+- **Qué es:** ADR-0074 §2 decía `git clone --mirror` y `git fetch --prune`. T-07 lo implementó como `git init --bare` + `fetch --atomic --prune` con refspecs explícitos (ramas y tags), sin remoto configurado, y con `refs/heads/ak` y `refs/heads/ak/*` excluidos.
+- **Verificado (2026-12-18, git 2.54, repos temporales y tests de `crates/ak-worker/tests/repo_mirror.rs`):** con el refspec excluido, una rama `ak/issue-1` creada en el espejo sobrevive a la actualización y una rama `ak` o `ak/x` del origen no se trae. Sin la exclusión, el `fetch --prune` de espejo completo borra lo que no está en el origen.
+- **Resolución:** ajuste aplicado y anotado en el ADR (nota del 2026-12-18). Requiere git ≥ 2.36 en el host. Si dices que no: ver la sección 2.
 
 #### H11 · Umbrales de cuota y Telegram — MIKEL
 
