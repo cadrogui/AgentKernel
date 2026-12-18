@@ -557,7 +557,7 @@ case "$scenario" in
     usage_limit_future)
         # Como usage_limit, con el reinicio de la ventana dentro de una hora (tests del worker:
         # la fecha fija del fixture ya pasó y la pausa se levantaría al instante).
-        sed "s/1791306000/$(( $(date +%s) + 3600 ))/" "$here/stream/usage_limit.jsonl"
+        sed "s/1791306000/$(( $(date +%s) + 3600 ))/g" "$here/stream/usage_limit.jsonl"
         exit 1
         ;;
     quota_warning|quota_warning_no_util|quota_weekly|quota_allowed)

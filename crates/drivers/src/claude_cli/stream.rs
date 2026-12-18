@@ -140,9 +140,35 @@ struct RateLimitInfo {
     resets_at: Option<i64>,
     #[serde(default)]
     rate_limit_type: Option<String>,
-    /// Fracción usada de la ventana (0..1). Puede no venir (ADR-0033 §1, H3).
+    /// Fracción usada de la ventana (0..1) en formato heredado. Puede no venir (ADR-0033 §1, H3).
     #[serde(default)]
     utilization: Option<f64>,
+    /// Formato real de la CLI (2.1.292): mapa por ventana con `{ utilization, resetsAt }`.
+    /// Se conserva como `Value` para que un valor mal formado no haga perder la muestra ni
+    /// la señal `rejected`.
+    #[serde(default)]
+    unified_windows: Option<Value>,
+}
+
+impl RateLimitInfo {
+    fn window(&self) -> Option<&serde_json::Map<String, Value>> {
+        let key = self.rate_limit_type.as_deref()?;
+        self.unified_windows
+            .as_ref()?
+            .as_object()?
+            .get(key)?
+            .as_object()
+    }
+
+    fn effective_utilization(&self) -> Option<f64> {
+        self.utilization
+            .or_else(|| self.window()?.get("utilization")?.as_f64())
+    }
+
+    fn effective_resets_at(&self) -> Option<i64> {
+        self.resets_at
+            .or_else(|| self.window()?.get("resetsAt")?.as_i64())
+    }
 }
 
 #[derive(Deserialize)]
@@ -499,6 +525,7 @@ impl StreamParser {
             return false;
         };
         let info = &ev.rate_limit_info;
+        let resets_at = info.effective_resets_at();
         if let Some(status) = QuotaStatus::parse(&info.status) {
             // Un tipo con caracteres raros no se guarda tal cual: es un dato de terceros.
             let limit_type = info
@@ -514,13 +541,13 @@ impl StreamParser {
             self.quota.push(QuotaSample {
                 limit_type: limit_type.to_owned(),
                 status,
-                utilization: info.utilization.and_then(Utilization::new),
-                resets_at: info.resets_at.and_then(|t| DateTime::from_timestamp(t, 0)),
+                utilization: info.effective_utilization().and_then(Utilization::new),
+                resets_at: resets_at.and_then(|t| DateTime::from_timestamp(t, 0)),
             });
         }
         if ev.rate_limit_info.status == "rejected" {
             self.limit = Some(LimitSignal {
-                resets_at: ev.rate_limit_info.resets_at,
+                resets_at,
                 limit_type: ev.rate_limit_info.rate_limit_type,
             });
         }
@@ -1172,5 +1199,110 @@ mod tests {
             p.feed(i + 1, l);
         }
         assert_eq!(p.finish(Some(0), String::new()).usage.read_guard_blocks, 2);
+    }
+
+    #[test]
+    fn rate_limit_reads_unified_windows_real_format() {
+        let parsed = parse(&[
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1797933600,"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"unifiedWindows":{"seven_day":{"utilization":0.05,"resetsAt":1797933600}}},"uuid":"c58506f8-af26-4b71-840e-5edf72d611c4","session_id":"0eb0cab0-9c39-4d31-9ba5-4c7b73bcbcf1"}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","rateLimitType":"five_hour","unifiedWindows":{"five_hour":{"utilization":0.82,"resetsAt":1797937200}}}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1}"#,
+        ]);
+        assert_eq!(parsed.outcome, RunOutcome::Completed);
+        assert_eq!(parsed.usage.quota.len(), 2);
+        let q0 = &parsed.usage.quota[0];
+        assert_eq!(q0.limit_type, "seven_day");
+        assert_eq!(q0.status, QuotaStatus::Allowed);
+        assert_eq!(q0.utilization.map(Utilization::get), Some(0.05));
+        assert_eq!(q0.resets_at.map(|t| t.timestamp()), Some(1_797_933_600));
+        let q1 = &parsed.usage.quota[1];
+        assert_eq!(q1.limit_type, "five_hour");
+        assert_eq!(q1.status, QuotaStatus::AllowedWarning);
+        assert_eq!(q1.utilization.map(Utilization::get), Some(0.82));
+        assert_eq!(q1.resets_at.map(|t| t.timestamp()), Some(1_797_937_200));
+    }
+
+    #[test]
+    fn rate_limit_keeps_legacy_top_level_utilization() {
+        let parsed = parse(&[
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1797933600,"rateLimitType":"five_hour","utilization":0.85}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1}"#,
+        ]);
+        assert_eq!(parsed.outcome, RunOutcome::Completed);
+        assert_eq!(parsed.usage.quota.len(), 1);
+        let q = &parsed.usage.quota[0];
+        assert_eq!(q.limit_type, "five_hour");
+        assert_eq!(q.utilization.map(Utilization::get), Some(0.85));
+        assert_eq!(q.resets_at.map(|t| t.timestamp()), Some(1_797_933_600));
+    }
+
+    #[test]
+    fn rate_limit_prefers_top_level_over_unified_windows() {
+        let parsed = parse(&[
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1797933600,"rateLimitType":"five_hour","utilization":0.30,"unifiedWindows":{"five_hour":{"utilization":0.90,"resetsAt":1797999999}}}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1}"#,
+        ]);
+        assert_eq!(parsed.outcome, RunOutcome::Completed);
+        assert_eq!(parsed.usage.quota.len(), 1);
+        let q = &parsed.usage.quota[0];
+        assert_eq!(q.utilization.map(Utilization::get), Some(0.30));
+        assert_eq!(q.resets_at.map(|t| t.timestamp()), Some(1_797_933_600));
+    }
+
+    #[test]
+    fn rate_limit_ignores_other_windows_in_unified_windows() {
+        let parsed = parse(&[
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1797933600,"rateLimitType":"five_hour","unifiedWindows":{"seven_day":{"utilization":0.95,"resetsAt":1797999999}}}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1}"#,
+        ]);
+        assert_eq!(parsed.outcome, RunOutcome::Completed);
+        assert_eq!(parsed.usage.quota.len(), 1);
+        let q = &parsed.usage.quota[0];
+        assert_eq!(q.limit_type, "five_hour");
+        assert_eq!(q.utilization, None);
+        assert_eq!(q.resets_at.map(|t| t.timestamp()), Some(1_797_933_600));
+    }
+
+    #[test]
+    fn rate_limit_tolerates_malformed_unified_windows() {
+        let parsed = parse(&[
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1797933600,"rateLimitType":"five_hour","unifiedWindows":"no-es-objeto"}}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1797933600,"rateLimitType":"five_hour","unifiedWindows":["lista"]}}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1797933600,"rateLimitType":"five_hour","unifiedWindows":{"five_hour":"mal"}}}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1797933600,"rateLimitType":"five_hour","unifiedWindows":{"five_hour":{"utilization":"mal","resetsAt":"mal"}}}}"#,
+            r#"{"type":"result","subtype":"success","is_error":true,"result":"You've hit your limit"}"#,
+        ]);
+        assert!(matches!(
+            parsed.outcome,
+            RunOutcome::Failed(FailureKind::UsageLimit {
+                resets_at: Some(1_797_933_600),
+                limit_type: Some(ref t),
+                ..
+            }) if t == "five_hour"
+        ));
+        assert_eq!(parsed.usage.quota.len(), 4);
+        assert!(parsed.usage.quota.iter().all(|q| q.utilization.is_none()));
+        assert_eq!(parsed.usage.quota[3].status, QuotaStatus::Rejected);
+    }
+
+    #[test]
+    fn rate_limit_rejected_reads_unified_windows() {
+        let parsed = parse(&[
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":1.0,"resetsAt":1797933600}}}}"#,
+            r#"{"type":"result","subtype":"success","is_error":true,"result":"You've hit your limit"}"#,
+        ]);
+        assert!(matches!(
+            parsed.outcome,
+            RunOutcome::Failed(FailureKind::UsageLimit {
+                resets_at: Some(1_797_933_600),
+                limit_type: Some(ref t),
+                ..
+            }) if t == "five_hour"
+        ));
+        assert_eq!(parsed.usage.quota.len(), 1);
+        let q = &parsed.usage.quota[0];
+        assert_eq!(q.status, QuotaStatus::Rejected);
+        assert_eq!(q.utilization.map(Utilization::get), Some(1.0));
+        assert_eq!(q.resets_at.map(|t| t.timestamp()), Some(1_797_933_600));
     }
 }
