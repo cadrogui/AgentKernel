@@ -512,7 +512,8 @@ mod tests {
 
     fn profile(claude: &str) -> Profile {
         let text = format!(
-            "name = \"p\"\ndescription = \"d\"\nclaude = \"{claude}\"\nseed = 1\nroles_dir = \"r\"\n"
+            "name = \"p\"\ndescription = \"d\"\nclaude = \"{claude}\"\nseed = 1\nroles_dir = \"r\"\n\
+             [flags]\nAK_SANDBOX = \"host\"\n"
         );
         Profile::parse(Path::new("p.toml"), &text).unwrap()
     }

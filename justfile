@@ -99,6 +99,7 @@ _demo sandbox:
         export AK_CLAUDE_BIN=/opt/fake-claude/fake-claude
         scenario=rtk_bash
     else
+        export AK_SANDBOX=host
         export AK_CLAUDE_BIN="$PWD/crates/drivers/tests/fixtures/fake-claude"
         scenario=success
     fi

@@ -767,6 +767,26 @@ fn worker_binary_refuses_to_start_without_claude_bin() {
     assert!(stderr.contains("AK_CLAUDE_BIN"), "{stderr}");
 }
 
+#[test]
+fn worker_binary_refuses_to_start_without_sandbox() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ak-worker"))
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("AK_CLAUDE_BIN", "/opt/fake-claude")
+        .env("AK_ROLES_DIR", "/nonexistent")
+        .env("AK_PRICE_VERSION", "x")
+        .env("AK_ENV", "dev")
+        .env(
+            "AK_APP_DATABASE_URL",
+            "postgres://agentkernel_app:x@127.0.0.1:1/nada",
+        )
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("AK_SANDBOX"), "{stderr}");
+}
+
 /// Re-QA de E10-S1: un contexto que no compila no se reintenta. Rol con un L2 que alcanza para
 /// una tarea vacía (pasa `check_role` al cargar) pero no para recortar una tarea larga.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]

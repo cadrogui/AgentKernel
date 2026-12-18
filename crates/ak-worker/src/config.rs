@@ -437,7 +437,8 @@ impl WorkerConfig {
         }
 
         let sandbox = match get("AK_SANDBOX").as_deref().map(str::trim) {
-            None | Some("host") => SandboxMode::Host,
+            None => return Err(ConfigError::Missing("AK_SANDBOX")),
+            Some("host") => SandboxMode::Host,
             Some("docker") => {
                 let cpus =
                     get("AK_SANDBOX_CPUS").unwrap_or_else(|| DEFAULT_SANDBOX_CPUS.to_owned());
@@ -762,11 +763,12 @@ mod tests {
         }
     }
 
-    const MINIMAL: [(&str, &str); 4] = [
+    const MINIMAL: [(&str, &str); 5] = [
         ("AK_CLAUDE_BIN", "/opt/fake-claude"),
         ("AK_ROLES_DIR", "/tmp/roles"),
         ("AK_PRICE_VERSION", "abc123"),
         ("AK_ENV", "dev"),
+        ("AK_SANDBOX", "host"),
     ];
 
     #[test]
@@ -799,6 +801,51 @@ mod tests {
                 good
             );
         }
+    }
+
+    #[test]
+    fn ak_sandbox_is_required_and_validated() {
+        let without: Vec<_> = MINIMAL
+            .iter()
+            .copied()
+            .filter(|(k, _)| *k != "AK_SANDBOX")
+            .collect();
+        assert_eq!(
+            WorkerConfig::from_lookup(lookup(&without)).err(),
+            Some(ConfigError::Missing("AK_SANDBOX"))
+        );
+        let mut blank = without.clone();
+        blank.push(("AK_SANDBOX", "  "));
+        assert_eq!(
+            WorkerConfig::from_lookup(lookup(&blank)).err(),
+            Some(ConfigError::Missing("AK_SANDBOX"))
+        );
+        for bad in ["vm", "Host", "Docker"] {
+            let mut vars = without.clone();
+            vars.push(("AK_SANDBOX", bad));
+            assert!(
+                matches!(
+                    WorkerConfig::from_lookup(lookup(&vars)).err(),
+                    Some(ConfigError::Invalid {
+                        name: "AK_SANDBOX",
+                        ..
+                    })
+                ),
+                "{bad}"
+            );
+        }
+        let mut host = without.clone();
+        host.push(("AK_SANDBOX", "host"));
+        assert_eq!(
+            WorkerConfig::from_lookup(lookup(&host)).unwrap().sandbox,
+            SandboxMode::Host
+        );
+        let mut docker = without;
+        docker.extend([("AK_SANDBOX", "docker"), ("AK_WORKER_ID", "worker-a")]);
+        assert!(matches!(
+            WorkerConfig::from_lookup(lookup(&docker)).unwrap().sandbox,
+            SandboxMode::Docker(_)
+        ));
     }
 
     #[test]
@@ -845,7 +892,11 @@ mod tests {
     /// sus contenedores ni sus herramientas largas); en host sigue el default.
     #[test]
     fn worker_id_is_required_in_docker() {
-        let mut docker = MINIMAL.to_vec();
+        let mut docker: Vec<_> = MINIMAL
+            .iter()
+            .copied()
+            .filter(|(k, _)| *k != "AK_SANDBOX")
+            .collect();
         docker.push(("AK_SANDBOX", "docker"));
         assert_eq!(
             WorkerConfig::from_lookup(lookup(&docker)).err(),
@@ -1059,10 +1110,13 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_defaults_to_host_and_docker_is_validated() {
-        let config = WorkerConfig::from_lookup(lookup(&MINIMAL)).unwrap();
-        assert_eq!(config.sandbox, SandboxMode::Host);
-        let mut vars = MINIMAL.to_vec();
+    fn docker_sandbox_is_validated() {
+        let without_sandbox: Vec<_> = MINIMAL
+            .iter()
+            .copied()
+            .filter(|(k, _)| *k != "AK_SANDBOX")
+            .collect();
+        let mut vars = without_sandbox.clone();
         vars.extend([
             ("AK_SANDBOX", "docker"),
             ("AK_WORKER_ID", "worker-a"),
@@ -1089,10 +1143,11 @@ mod tests {
             ("AK_SANDBOX_PIDS", "0"),
             ("AK_SANDBOX_PROXY", "http://p:3128"),
         ] {
-            let mut vars = MINIMAL.to_vec();
-            vars.extend([("AK_SANDBOX", "docker"), (name, bad)]);
+            let mut vars = without_sandbox.clone();
             if name == "AK_SANDBOX" {
-                vars.retain(|(k, v)| *k != "AK_SANDBOX" || *v == bad);
+                vars.push((name, bad));
+            } else {
+                vars.extend([("AK_SANDBOX", "docker"), (name, bad)]);
             }
             let err = WorkerConfig::from_lookup(lookup(&vars)).err();
             assert!(

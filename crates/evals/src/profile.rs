@@ -162,12 +162,26 @@ impl Profile {
         if profile.role_profile.max_turns == Some(0) {
             return Err(bad("`role_profile.max_turns` debe ser > 0".into()));
         }
+        match profile.flags.get("AK_SANDBOX").map(|v| v.trim()) {
+            Some("host" | "docker") => {}
+            None | Some("") => {
+                return Err(bad(
+                    "falta `AK_SANDBOX` en `[flags]` (`host` o `docker`, sin valor por defecto)"
+                        .into(),
+                ));
+            }
+            Some(other) => {
+                return Err(bad(format!(
+                    "`AK_SANDBOX` inválido en `[flags]`: {other:?} (se espera `host` o `docker`)"
+                )));
+            }
+        }
         Ok(profile)
     }
 
-    /// Sandbox del worker según los flags (`host` por defecto, como `ak-worker`).
+    /// Sandbox del worker según `[flags]` (`AK_SANDBOX`, obligatorio en [`Self::parse`]).
     pub fn sandbox(&self) -> &str {
-        self.flags.get("AK_SANDBOX").map_or("host", String::as_str)
+        self.flags.get("AK_SANDBOX").map_or("", |v| v.trim())
     }
 
     /// Aplica `[role_profile]` al primer `[[profiles]]` de un rol (TOML del rol).
@@ -257,10 +271,22 @@ AK_SANDBOX = "host"
             "AK_ROUTING_FILE",
             "PATH",
         ] {
-            let text = VALID.replace("AK_SANDBOX = \"host\"", &format!("{flag} = \"x\""));
-            assert_ne!(text, VALID);
+            let text = format!("{VALID}{flag} = \"x\"\n");
             assert!(parse(&text).is_err(), "{flag}");
         }
+    }
+
+    #[test]
+    fn ak_sandbox_is_required_and_validated() {
+        let without = VALID.replace("AK_SANDBOX = \"host\"\n", "");
+        assert_ne!(without, VALID);
+        assert!(parse(&without).is_err());
+        for bad in ["", "  ", "vm", "Host"] {
+            let text = VALID.replace("AK_SANDBOX = \"host\"", &format!("AK_SANDBOX = {bad:?}"));
+            assert!(parse(&text).is_err(), "{bad}");
+        }
+        let docker = VALID.replace("AK_SANDBOX = \"host\"", "AK_SANDBOX = \"docker\"");
+        assert_eq!(parse(&docker).unwrap().sandbox(), "docker");
     }
 
     #[test]
