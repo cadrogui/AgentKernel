@@ -1,114 +1,99 @@
 # ADR-0074 · Ciclo de vida del repo
 
-Estado: propuesta · Fecha: 2026-12-18 · Plan: C-04 (`docs/status/plan-2026-12-17.md`, RH-04 y RH-05) · Extiende ADR-0018, ADR-0019, ADR-0042, ADR-0043/0048, ADR-0051, ADR-0052, ADR-0057 y ADR-0063
+Estado: aceptada · Fecha: 2026-12-18 · Plan: C-04 (`docs/status/plan-2026-12-17.md`, RH-04 y RH-05) · Extiende ADR-0018, ADR-0019, ADR-0042, ADR-0043/0048, ADR-0051, ADR-0052, ADR-0057 y ADR-0063
 
 ## Contexto
 
-Hoy el directorio de trabajo de cada corrida (`<workspaces_dir>/<run_id>`) nace vacío (`crates/ak-worker/src/config.rs:123-124`; `crates/ak-worker/src/spool.rs:41-51,94`). En `AK_SANDBOX=docker` la red interna del sandbox solo permite salida a `api.anthropic.com` (`infra/egress/allowlist`) y el agente no tiene credenciales de la forja.
+Hoy el directorio de trabajo de cada corrida (`<workspaces_dir>/<run_id>`) nace vacío (`crates/ak-worker/src/config.rs:123-124`; `crates/ak-worker/src/spool.rs:41-51,94`). En `AK_SANDBOX=docker` la red interna solo permite salida a `api.anthropic.com` (`infra/egress/allowlist`) y el agente no tiene credenciales de la forja.
 
 Esta brecha deja cuatro consecuencias documentadas en `docs/status/revision-humana.md` (H16, H19, H25 y D12):
 
-1. El verificador `diff` no puede fijar una base simbólica (p. ej. `main`): `DiffCheck::pin_base` comprueba `host_root.join(&self.dir).join(".git").is_dir()` (`crates/verifiers/src/checks.rs:501`) y devuelve `BasePin::Unpinned("sin repositorio al empezar la corrida")` (`checks.rs:505`), lo que produce `diff_unavailable` al verificar (`checks.rs:555-560`).
+1. El verificador `diff` no puede fijar una base simbólica (p. ej. `main`): `DiffCheck::pin_base` comprueba `host_root.join(&self.dir).join(".git").is_dir()` (`crates/verifiers/src/checks.rs:501`) y devuelve `BasePin::Unpinned` (`checks.rs:505`), lo que produce `diff_unavailable` (`checks.rs:555-560`).
 2. En Docker no existe reanudación de sesión (`crates/ak-worker/src/lib.rs:2734`), por lo que cada wake arranca en un directorio nuevo y pierde el trabajo previo del issue.
-3. Un issue creado por un operador con `akctl issue create` nace con `Subject::default()` y `fingerprint = None` (`crates/store/src/issues.rs:1041,1055`): nadie crea la rama ni el PR, ni vincula el issue con los webhooks del PR.
-4. Si se entregara un token de la forja al sandbox (o un credential helper dentro de él, como se evaluó en D12), habría que abrir egress a GitHub desde el contenedor mientras el token de suscripción sigue siendo legible por las herramientas (H15).
+3. Un issue creado con `akctl issue create` nace con `Subject::default()` y `fingerprint = None` (`crates/store/src/issues.rs:1041,1055`): nadie crea la rama ni el PR, ni vincula el issue con los webhooks del PR.
+4. Entregar un token de la forja al sandbox (o un credential helper dentro de él, D12) obligaría a abrir egress a GitHub mientras el token de suscripción sigue siendo legible por las herramientas (H15).
 
 ## Decisión
 
-La plataforma —nunca el agente— gestiona el ciclo de vida completo del repositorio: registro, espejo en el host, clon de la corrida, resguardo de la rama y publicación en la forja. **El token de la forja nunca entra al sandbox** y el sandbox no necesita salida a GitHub.
+La plataforma —nunca el agente— gestiona el ciclo de vida completo del repositorio: registro, espejo en el host, clon de la corrida, resguardo con foto del árbol de trabajo y publicación en la forja. **El token de la forja nunca entra al sandbox** y el sandbox no necesita salida a GitHub.
 
 ### 1. Registro de repositorios (`AK_REPOS_FILE`)
 
-- Archivo TOML protegido en `AK_REPOS_FILE` (por defecto `policies/repos.toml`; en el repositorio solo se versiona el borrador `policies/repos.toml.example`).
-- Por cada repositorio `dueño/repo` declara el origen del clon (`origin`, ruta local o URL permitida) y su rama por defecto (`default_branch`).
-- **Validación al arrancar:** el nombre debe cumplir `ak_context::is_safe_project_field` (`crates/context/src/section.rs:148-154`) y el formato `dueño/repo`; el origen debe ser válido y alcanzable según el esquema configurado; `default_branch` debe ser un nombre de rama válido sin `..` ni `-` inicial. Un archivo explícito ausente o un archivo inválido impide arrancar.
-- **Compatibilidad sin registro:** si no se define `AK_REPOS_FILE` y no existe el archivo por defecto, todo sigue funcionando como hoy (directorio vacío).
-- Los issues creados por operador llevan el repositorio en `subject.repo` del evento `issue.requested` (`akctl issue create --repo` / `POST /v1/issues`), validado contra el registro (T-06).
+- Archivo TOML protegido en `AK_REPOS_FILE` (por defecto `policies/repos.toml`; en el repo solo se versiona `policies/repos.toml.example`).
+- Cada entrada `dueño/repo` declara el origen del clon (`origin`), su rama por defecto (`default_branch`) y, opcionalmente, el nombre de la credencial de publicación (`publish_credential`). **Regla de no publicar:** un repo sin `publish_credential` nunca se publica (ni `push` ni PR); ese es el modo "no publicar" para auditorías y evals.
+- **Validación al arrancar:** el nombre cumple `ak_context::is_safe_project_field` (`crates/context/src/section.rs:148-154`) y formato `dueño/repo`; `origin` es válido y alcanzable según el esquema; `default_branch` es un nombre de rama válido sin `..` ni `-` inicial. Si `publish_credential` aparece también en `credentials` de algún rol, `ak-worker` no arranca (evita que `self.issue_credentials`, `crates/ak-worker/src/lib.rs:1711`, la inyecte al sandbox).
+- **`ak-server` y `ak-worker`:** ambos cargan `AK_REPOS_FILE` igual que `AK_ROLES_DIR` (`crates/ak-server/src/main.rs:101-104`, `crates/api/src/lib.rs:41-42`). Un archivo explícito ausente o inválido impide arrancar. Sin archivo, ambos arrancan como hoy (directorio vacío), pero `POST /v1/issues` (`crates/api/src/handlers.rs:169-187`) rechaza todo pedido con `repo` (o con un `repo` fuera del registro) devolviendo **HTTP 422** (`ApiError::Unprocessable`, `crates/api/src/error.rs:51`), que en `akctl` sale con código **2** (`EXIT_USAGE`, `crates/cli/src/lib.rs:66,115`).
 
 ### 2. Espejo en el host (`AK_REPOS_DIR`)
 
-- El worker mantiene un espejo bare (`git clone --mirror` / `git fetch --prune`) por repositorio registrado bajo `AK_REPOS_DIR`, fuera de `AK_WORKSPACES_DIR` y nunca montado en ningún contenedor.
-- Cada operación de `git` sobre el espejo corre endurecida en el host: sin configuración del sistema ni del usuario (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`), sin hooks (`-c core.hooksPath=/dev/null`), sin `refs/replace` (`GIT_NO_REPLACE_OBJECTS=1`), sin `fsmonitor` (`-c core.fsmonitor=false`), con entorno mínimo (limpiando variables `GIT_*` heredadas) y con tope de tiempo explícito.
-- Las actualizaciones y lecturas de un mismo espejo se serializan con un candado por repositorio. Si el origen está caído o `ensure_mirror` falla, el error queda registrado y la corrida no se lanza.
+- El worker mantiene un espejo bare (`git clone --mirror` / `git fetch --prune`) por repo registrado bajo `AK_REPOS_DIR`, fuera de `AK_WORKSPACES_DIR` y nunca montado en ningún contenedor.
+- Toda operación `git` sobre el espejo corre endurecida: `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `-c core.hooksPath=/dev/null`, `GIT_NO_REPLACE_OBJECTS=1`, `-c core.fsmonitor=false`, entorno sin `GIT_*` heredadas y tope de tiempo explícito.
+- Las operaciones sobre un mismo espejo se serializan con un candado por repo. Si `ensure_mirror` falla (p. ej. origen caído), el error queda registrado y la corrida no se lanza.
 
 ### 3. Directorio de la corrida (`fresh` y rama por issue)
 
-- En un wake nuevo (`SessionDecision::Fresh`) de un issue cuyo evento de origen tiene `subject.repo` registrado (obtenido igual que `memory_run` en `crates/ak-worker/src/lib.rs:3235-3244`), el worker prepara `<workspaces_dir>/<run_id>` como **clon autocontenido** del espejo (`git clone --no-local` / `--no-hardlinks`; nunca `--shared` ni `git worktree`).
-- La rama de trabajo del issue es `ak/issue-<id>`:
-  - Si `refs/heads/ak/issue-<id>` ya existe en el espejo (porque un wake anterior guardó commits), el clon parte de esa rama.
-  - Si no existe, se crea desde `<default_branch>` del registro.
-  - El clon conserva la ref local `<default_branch>` para que los diffs contra la rama base funcionen en wakes sucesivos, pero **no conserva ningún remoto** (`git remote remove origin`): el agente no ve rutas del host ni URLs de la forja.
+- En un wake `SessionDecision::Fresh` cuyo evento de origen tiene `subject.repo` registrado (obtenido igual que `memory_run` en `crates/ak-worker/src/lib.rs:3235-3244`), el worker prepara `<workspaces_dir>/<run_id>` como **clon autocontenido** (`--no-local` / `--no-hardlinks`; nunca `--shared` ni `git worktree`).
+- Rama del issue: `ak/issue-<id>`. Si `refs/heads/ak/issue-<id>` ya existe en el espejo, el clon parte de ella; si no, nace desde `<default_branch>`. El clon conserva la ref local `<default_branch>` para diffs y **elimina todo remoto** (`git remote remove origin`).
 
-### 4. Guardar la rama al cerrar la corrida
+### 4. Guardar la rama y foto del árbol de trabajo al cerrar toda corrida
 
-- Al terminar la corrida, el worker trae únicamente `refs/heads/ak/issue-<id>` desde `<workspaces_dir>/<run_id>` hacia el espejo, tratando el directorio de la corrida como **entrada no confiable** (ver §Seguridad).
-- Solo se admite **avance rápido (fast-forward)** respecto del último commit de `ak/issue-<id>` en el espejo (sin `+` en el refspec; si la rama aún no existía en el espejo, debe ser descendiente de la base desde la que se creó). Una historia reescrita se rechaza y queda auditada.
-- El SHA del commit guardado se registra en una columna nueva de `runs` (escritura única por trigger, como `runs.l0_hash` y `runs.tools_fingerprint` en `migrations/20261020190000_runs_tools_fingerprint.sql:19-45`).
+- **Lo publicado es exactamente lo verificado.** Al cerrar **toda** corrida —sea cual sea su resultado (`completed`, `failed`, `max_turns`, `needs_human`, `awaiting_tool`, `awaiting_approval`, o corte por timeout, OOM o presupuesto)— el worker guarda la rama del issue en el espejo antes de pasar a verificación o liberar el turno. Tras una herramienta larga (ADR-0057), `ak_worker::tools::run` (`crates/ak-worker/src/tools.rs:150-185`) vuelve a guardar antes de llamar a `tool_jobs::complete` (wake `tool_completed`).
+- **Commit tomado del clon:** se lee `HEAD` como **dato** desde archivos planos del `.git` (ver §Seguridad), nunca ejecutando `git -C <workdir>` ni `GIT_DIR=<workdir>/.git`. Se guarda ese `HEAD` (esté en `ak/issue-<id>`, en otra rama o en `HEAD` desprendido) como `ak/issue-<id>` siempre que cumpla **avance rápido estricto** respecto del espejo (o descendencia desde la base si es el primer guardado). Justificación: `DiffCheck` evalúa el árbol de trabajo unido a `HEAD` (`crates/verifiers/src/checks.rs:121-123,238-240,269-270`), por lo que tomar `HEAD` garantiza que lo guardado coincida con lo verificado; si el agente saltó a una historia incompatible o reescribió commits, el avance rápido lo rechaza.
+- **Foto del árbol de trabajo:** desde el host, con un `GIT_DIR` temporal limpio, `GIT_ALTERNATE_OBJECT_DIRECTORIES=<workdir>/.git/objects`, `GIT_WORK_TREE=<workdir>` y un `GIT_INDEX_FILE` temporal (sin leer `.git/config` ni `.git/index` del clon y sin ejecutar filtros `clean`/`smudge`, deshabilitando atributos locales con `--attr-source=<base>` y `-c core.attributesFile=/dev/null`), el worker arma el árbol con las mismas reglas que `DiffCheck` (`checks.rs:251-258`): parte del árbol de `HEAD`, actualiza archivos rastreados (`add -u`) e incluye archivos sin seguimiento (`ls-files --others`) filtrados **solo** por el `.gitignore` raíz de la base (`<base>:.gitignore`), ignorando `.git/info/exclude` y tratando un `.gitignore` tocado por el agente como un archivo más. Si el árbol resultante coincide con el de `HEAD`, no se crea commit de foto; si difiere, la plataforma crea un commit con padre `HEAD`, identidad fija `AgentKernel <platform@agentkernel.local>` y mensaje fijo `ak: snapshot working tree (run <run_id>)`.
+- **Registro y falla:** el SHA guardado se registra en una columna nueva de escritura única en `runs` (trigger como `runs.tools_fingerprint`, `migrations/20261020190000_runs_tools_fingerprint.sql:19-45`). Si guardar falla (historia reescrita, `.git` manipulado, symlinks, `alternates`, `reftable`, objetos corruptos), el espejo no se modifica, el issue pasa a `blocked` con motivo `repo_save_failed` (al cerrar corrida desde `leased` ya existe `IssueEvent::Block`, `crates/domain/src/issue.rs:184-185`; tras herramienta larga requiere admitir `awaiting_tool -> blocked` en `issue.rs` y `issue_state_edge_allowed`, `migrations/20261019120100_tool_jobs.sql:25-40`) y se emite el evento de auditoría `repo.save_failed` (kind reservado, `ignore` en las dos tablas de ruteo y entrada en `known_events.json`).
 
-### 5. Publicar desde la plataforma (escaneo, `push`, PR y vínculo)
+### 5. Publicar y verificación en dos fases
 
-- Publicar es responsabilidad exclusiva del worker desde el host, **nunca** del agente:
-  1. **Escaneo de secretos (T-14):** antes de cualquier `push`, el worker escanea el diff completo de `ak/issue-<id>` contra `<default_branch>` y todos los mensajes de commit de la rama usando `ak_domain::memory::find_secret` (`crates/domain/src/memory.rs:400-482`, que ya cubre AWS, GitHub, GitLab, Slack, claves privadas, JWT, keys `ak_*` y credenciales en URL, ampliado si falta algún patrón) más los valores secretos del entorno de la corrida (`secret_values`, `crates/ak-worker/src/lib.rs:1750-1757`). Ante un hallazgo no se publica: el issue pasa a `blocked` con `secret_detected` y se emite un evento sin el contenido del secreto.
-  2. **`push` desde el espejo (T-16):** con los verificadores en verde y escaneo limpio, el worker solicita al broker una credencial efímera de GitHub atada a la corrida (nunca inyectada al sandbox), ejecuta `git push` desde el espejo hacia el remoto configurado pasando el token sin que aparezca en `argv` ni en `.git/config` (p. ej. vía `GIT_ASKPASS` temporal 0700 o cabecera efímera fuera del repo + `GIT_TERMINAL_PROMPT=0`), redacta cualquier salida de error (`without_url()`, redactor del worker) y revoca la credencial al terminar. Fallas de red/5xx/429 tienen reintento acotado.
-  3. **PR y vínculo issue ↔ PR (T-17):** el worker abre el PR desde `ak/issue-<id>` contra `<default_branch>` (o actualiza el PR abierto existente en un segundo wake) usando el cliente de la forja (`crates/verifiers/src/forge.rs`) y asocia el issue a la huella `github:pr:<repo>#<n>` para que los webhooks posteriores del PR (CI, revisiones, comentarios) se enruten al mismo issue (`policies/routing.toml:87`).
+1. **Orden de fases:** verificadores locales (`command`, `diff`, etc.) → escaneo de secretos → `push` y PR (solo si el repo tiene `publish_credential`) → verificadores remotos (`github_checks`/`gitlab_checks`).
+   - El lease de verificación (`verification_leases`, `crates/ak-worker/src/lib.rs:2377-2395`) sigue vivo y latiendo durante todas las fases (locales, escaneo, `push`, PR y espera del CI); perder el lease corta la fase en curso (`CancelFlag`).
+   - Un rol **sin** verificador de CI publica tras los locales y el escaneo (si el repo tiene `publish_credential`) y cierra la verificación con `record_verification` como hoy.
+2. **Escaneo de secretos (T-14):** antes de cualquier `push`, el worker escanea el diff completo de `ak/issue-<id>` contra `<default_branch>` y todos los mensajes de commit de la rama (incluido el commit de foto) usando `ak_domain::memory::find_secret` (`crates/domain/src/memory.rs:398-560`, que ya cubre AWS, GitHub, GitLab, Slack, claves privadas, Stripe, Google, `sk-*`, JWT, keys `ak_*`, credenciales en URL y asignaciones genéricas; no se amplía el escáner) más los valores secretos del entorno de la corrida (`secret_values`, `crates/ak-worker/src/lib.rs:1750-1757`). Ante un hallazgo no se publica: el issue pasa a `blocked` con motivo `secret_detected` y se emite un evento sin el contenido del secreto.
+3. **Credencial de publicación y `push` (T-16a / T-16b):**
+   - El broker expone una función propia (`Broker::issue_for_publish` → SQL SECURITY DEFINER `issue_publish_credential`), análoga a `issue_merge_credential` (ADR-0052, `migrations/20261017170100_merge_requests.sql:391-458`, `crates/broker/src/lib.rs:447-468`): exige el lease de verificación vivo de esa corrida (`verification_leases.lease_until > now()`, issue en `verifying`), nunca R3, vence en ≤ 10 min y se revoca al usarse (`publish_done`).
+   - La credencial se declara en `repos.toml` (`publish_credential`), debe existir en `credential_catalog` y la política Cedar (`policies/credentials.cedar`) sigue decidiendo. El trigger `credentials_issued_guard` (`migrations/20261020110100_approval_single_use.sql:225-288`) se amplía en una migración **nueva** (append-only).
+   - El `push` corre desde el espejo hacia `origin` pasando el token fuera de `argv` y `.git/config` (`GIT_ASKPASS` temporal `0700` + `GIT_TERMINAL_PROMPT=0`), redactando todo error (`without_url()`, redactor del worker). El SHA publicado se registra en una columna de escritura única de `runs`. Fallas de red/5xx/429 tienen reintento acotado; al agotarse, el issue pasa a `blocked` con motivo `push_failed` (extiende `IssueEvent::Block` en `crates/domain/src/issue.rs:184-188` para `Verifying -> Blocked`, ya permitida en SQL en `migrations/20261019120100_tool_jobs.sql:34`, junto con su tabla de test y `docs/ARCHITECTURE.md §6`) y se emite auditoría.
+4. **PR y huellas adicionales (T-17a / T-17b):**
+   - El worker abre el PR desde `ak/issue-<id>` contra `<default_branch>` (o actualiza el existente en un segundo wake) con el cliente de la forja (`crates/verifiers/src/forge.rs`) y vincula la huella `github:pr:<repo>#<n>` para enrutar webhooks posteriores del PR (`policies/routing.toml:87`).
+   - `issues.fingerprint` original no se toca. Se crea una tabla de huellas adicionales (`issue_fingerprints`) que `issues::find_active_by_fingerprint` (`crates/store/src/issues.rs:831-844`, llamada por el router en `crates/rules/src/consumer.rs:92,105,167,212`) también consulta. Unicidad: una huella activa no puede apuntar a dos issues activos (`state NOT IN ('done', 'failed')`) del mismo tenant, contando también `issues.fingerprint` (`migrations/20261007112000_router_qa_fixes.sql:14-15`). Solo una función `SECURITY DEFINER` (`link_issue_fingerprint`) inserta filas (la app no tiene `INSERT` directo) y emite el evento reservado `issue.fingerprint_linked`, que lleva regla `ignore` en las dos tablas de ruteo (`policies/routing.toml` y `crates/rules/fixtures/routing.toml`) y entrada en `crates/rules/fixtures/known_events.json`.
+5. **Verificadores remotos de CI y segunda mirada (T-18a / T-18b):**
+   - `ForgeChecks::verify` (`crates/verifiers/src/github.rs:342-420`) lee el commit publicado por la plataforma registrado en `runs` y no depende de la ventana `OWN_PUSH` atada a `ended_at` (`crates/store/src/verifications.rs:78-117`, `crates/ak-worker/src/config.rs:159-162`).
+   - En repos gestionados por la plataforma el agente no empuja, así que no existen pushes paralelos: `DiffCheck` ya evaluó el commit exacto publicado (con foto), y `Verifier::recheck` (`crates/verifiers/src/lib.rs:517-531`, `github.rs:298-340`, `checks.rs:318-328,632-662`) confirma que el commit verificado por el CI coincide con el registrado en `runs` (`agent_push_commits` queda solo para el camino sin repo gestionado).
+   - El merge autónomo (ADR-0052, `crates/ak-worker/src/merge.rs:68-85`, `crates/ak-worker/src/lib.rs:2454`) sigue leyendo `evidence.repo/sha` del veredicto de CI en verde.
 
 ## Integración con lo existente
 
-### Reanudación de sesión (E4-S4, ADR-0051)
-
-- `plan_session` (`crates/ak-worker/src/lib.rs:2692-2765`) decide con `ak_domain::decide_session` (`crates/domain/src/session.rs:195-257`) antes de construir `RunPaths` (`crates/ak-worker/src/lib.rs:1627-1634`).
-- En **`resume`** (solo modo host: `session_store: matches!(self.config.sandbox, SandboxMode::Host)` en `lib.rs:2734`), `RunPaths::resuming` (`crates/ak-worker/src/spool.rs:55-64`) reutiliza el `workdir` y el `.home` de `workspace_run_id` y `RunPaths::create` omite crear el directorio (`spool.rs:84-93`). En este caso **no se vuelve a clonar**: el directorio ya contiene el clon en `ak/issue-<id>` con el estado que dejó la corrida anterior. Al cerrar una corrida `resume`, el worker sí trae los commits nuevos de `ak/issue-<id>` al espejo para que un wake `fresh` posterior no pierda ese avance.
-- En **`fresh`** (siempre en Docker y cuando `decide_session` devuelve `Fresh` en host), `RunPaths::new` crea un `workdir` nuevo y el worker clona desde el espejo partiendo de `ak/issue-<id>` si existe. La continuidad entre wakes en Docker pasa por el espejo, nunca por reutilizar el directorio.
-
-### Verificador `diff` (ADR-0042)
-
-- `self.pin_bases` corre justo después de `prepare_request` y antes de lanzar al agente (`crates/ak-worker/src/lib.rs:1788-1793`).
-- Al clonar el repo dentro de `prepare_request` (solo en `fresh`, después de `paths.create()` en `lib.rs:3602`), `paths.workdir/.git` ya existe cuando `Suite::pin_bases` (`crates/verifiers/src/lib.rs:447-457`) ejecuta `DiffCheck::pin_base` (`crates/verifiers/src/checks.rs:494-549`). Una base simbólica como `main` se resuelve al SHA real y se persiste en `runs.base_pins` (`lib.rs:2666`), eliminando `diff_unavailable` (`base_unpinned`).
-- En `resume`, `pin_bases` ya reutiliza `runs.base_pins` de `workspace_run` (`lib.rs:2640-2660`) para no ocultar cambios de corridas anteriores. En `fresh` sucesivos sobre `ak/issue-<id>`, la presencia de la ref local `<default_branch>` en el clon garantiza que `base = "<default_branch>"` fije la rama base y evalúe el diff acumulado del issue.
-
-### Verificador `github_checks` y merge (ADR-0042, ADR-0052)
-
-- Hoy `ForgeChecks::verify` (`crates/verifiers/src/github.rs:342-420`) obtiene el commit a verificar consultando `AgentPushRef` (`crates/ak-worker/src/lib.rs:4273-4311`), que ejecuta `verifications::agent_pushes` (`crates/store/src/verifications.rs:78-117`): webhooks `push` firmados de la identidad del agente (`subject.self_actor = true`) recibidos en `[r.started_at, COALESCE(r.ended_at, now()) + AK_PUSH_WEBHOOK_GRACE_SECS]` (`crates/ak-worker/src/config.rs:159-162`).
-- Cuando es la plataforma quien hace `push` usando la identidad del agente (`AK_GITHUB_SELF_LOGINS` / `AK_GITHUB_SELF_APP_IDS`), el webhook de GitHub sigue llegando con `subject.self_actor = true` (`crates/ingress/src/github.rs:90`), por lo que el router lo anota sin crear trabajo (`crates/rules/src/router.rs:371`).
-- Sin embargo, como el agente ya no empuja durante su corrida, `github_checks` **no puede correr antes del `push` de la plataforma**: los verificadores locales (`command`, `diff`) validan el trabajo antes de publicar, y `github_checks` (T-18) verifica el commit publicado por la plataforma después del `push` (ver §Preguntas abiertas sobre la partición de `Suite::run` y la ventana de `OWN_PUSH`).
-- El merge autónomo (ADR-0052, `crates/ak-worker/src/merge.rs:68-85`) sigue leyendo `evidence.repo/sha` del veredicto `github_checks` en verde (`crates/ak-worker/src/lib.rs:2454`), con la ventaja de que el PR ya existe y está vinculado al issue desde T-17 (cierra H19).
-
-### Herramientas largas (ADR-0057) y evals (ADR-0063)
-
-- **Herramientas largas:** `ak_worker::tools::run` (`crates/ak-worker/src/tools.rs:150-158,226-264`) monta `owner_paths.workdir` (de `runs::workspace_owner(job.run_id)`, o `job.run_id` en Docker) en `/workspace` del contenedor `ak-tool-<id>`. La herramienta larga recibe automáticamente el clon con las ediciones que dejó la corrida que la invocó, sin credenciales ni acceso al espejo.
-- **Evals:** `crates/evals/src/runner.rs:261-295,368-393` crea un `AK_WORKSPACES_DIR` temporal en `env.scratch.join("workspaces")`, pasa `profile.flags` al `WorkerConfig` y crea los issues con `issues::request` (hoy con `Subject::default()` y sin campo `repo` en `Case`, `crates/evals/src/case.rs:42-56`). Los evals sintéticos actuales (sin `AK_REPOS_FILE` ni `repo`) siguen recibiendo un directorio vacío. Los evals reales sobre Limceron (T-30) pasarán `AK_REPOS_FILE` / `AK_REPOS_DIR` locales en el perfil y el `repo` en el caso, sin publicar a GitHub.
-
-### Docker: propiedad de archivos y `safe.directory`
-
-- En Docker, `paths.workdir` se monta por bind mount en `/workspace` (`crates/ak-worker/src/lib.rs:3688-3692,2594-2598`; `crates/ak-worker/src/tools.rs:252-256`). La corrida del agente arranca como `root` con `SETUID`/`SETGID` bajo `infra/sandbox/ak-run-relay.pl` y baja a `agent` (`uid 10001`, `gid 10001`, `infra/sandbox/Dockerfile:95`; `crates/supervisor/src/docker.rs:470-479`); verificadores y herramientas largas arrancan directamente como `--user agent` sin capacidades (`docker.rs:456-479`).
-- Hoy `prepare_request` solo ajusta `chmod 0777` sobre la raíz `paths.workdir` (`lib.rs:3678-3682`). Al clonar el repo desde el usuario del host (uid distinto de `10001`), aparecen dos requisitos:
-  1. **Permisos de escritura en Linux:** todo el árbol clonado (archivos de trabajo y `.git/`, incluidos `objects`, `refs`, `logs` e índice) queda con el uid del host; `agent` (`10001`) no podrá editar ni commitear salvo que el worker ajuste permisos tras clonar (directorios `0777`, archivos `0666` preservando `+x` cuando corresponda, sin seguir enlaces simbólicos, siempre dentro de `AK_WORKSPACES_DIR` con directorio padre privado `0700`).
-  2. **`safe.directory` de git:** desde git 2.35.2, operar sobre un `.git` cuyo propietario no coincide con el uid efectivo (`10001`) falla con `dubious ownership`. `DiffCheck` ya pasa `-c safe.directory='*'` (`crates/verifiers/src/checks.rs:200,245`), pero los comandos `git` del agente no. Debe configurarse `safe.directory = /workspace` (acotado únicamente a `/workspace`, no `*`) en `/etc/gitconfig` de la imagen o mediante `GIT_CONFIG_COUNT=1` / `GIT_CONFIG_KEY_0=safe.directory` / `GIT_CONFIG_VALUE_0=/workspace` en el entorno del contenedor (preferible a `~/.gitconfig`, que es escribible por `agent`, `Dockerfile:127`).
+- **Reanudación de sesión (ADR-0051):** en `resume` (solo host, `crates/ak-worker/src/lib.rs:2734`), `RunPaths::resuming` (`crates/ak-worker/src/spool.rs:55-64,84-93`) reutiliza el `workdir` sin volver a clonar; al cerrar la corrida igual se guarda `ak/issue-<id>` al espejo. En `fresh` (siempre en Docker), la continuidad entre wakes pasa por el espejo.
+- **Verificador `diff` (ADR-0042):** al clonar dentro de `prepare_request` (tras `paths.create()`, `lib.rs:3602`), `paths.workdir/.git` ya existe cuando `Suite::pin_bases` (`lib.rs:1788-1793`, `crates/verifiers/src/lib.rs:447-457`) ejecuta `DiffCheck::pin_base` (`checks.rs:494-549`), fijando bases simbólicas como `main` en `runs.base_pins`.
+- **Herramientas largas (ADR-0057) y evals (ADR-0063):** `ak_worker::tools::run` (`tools.rs:226-264`) monta `owner_paths.workdir` en `/workspace` sin credenciales ni acceso al espejo y guarda la rama al terminar antes de `tool_completed`. En evals (`crates/evals/src/runner.rs:261-295,368-393`), el campo `repo: Option<String>` en `Case` (`crates/evals/src/case.rs:42-56`) se agrega en **T-30**; los repos de eval no declaran `publish_credential` y nunca se publican.
+- **Docker: permisos y `safe.directory`:** el agente corre como `agent` (`uid/gid 10001`, `infra/sandbox/Dockerfile:95`; `crates/supervisor/src/docker.rs:456-479`). Tras clonar desde el host, el worker ajusta permisos del árbol dentro de `AK_WORKSPACES_DIR` (padre `0700`, `lib.rs:3675-3682`: directorios `0777`, archivos `0666` preservando `+x`, sin seguir symlinks) y configura `safe.directory = /workspace` (acotado, no `*`) vía `/etc/gitconfig` de la imagen o `GIT_CONFIG_COUNT=1` / `GIT_CONFIG_KEY_0=safe.directory` / `GIT_CONFIG_VALUE_0=/workspace` en el contenedor.
 
 ## Seguridad: traer objetos de un directorio no confiable
 
-Al terminar la corrida, el agente tuvo control total de escritura sobre `paths.workdir` y su `.git/`. El worker reutiliza y amplía el modelo de aislamiento de `DiffCheck` (`crates/verifiers/src/checks.rs:85-90,200-201,234-247`):
+Al terminar la corrida el agente tuvo escritura total sobre `paths.workdir` y `.git/`. Se reutiliza y amplía el aislamiento de `DiffCheck` (`checks.rs:85-90,200-201,234-247`):
 
 | Vector | Riesgo | Cierre |
 |---|---|---|
-| **Hooks** (`.git/hooks/*`, `core.hooksPath`) | Ejecución arbitraria en el host al leer o traer del clon | Ejecutar `git` con `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `-c core.hooksPath=/dev/null` y nunca contra el `.git` del clon como `GIT_DIR` de un comando que dispare hooks |
-| **Configuración local del clon** (`.git/config`: `core.fsmonitor`, `uploadpack.packObjectsHook`, `core.sshCommand`, filtros `clean`/`smudge`, `include.path`) | Un `git fetch <workdir>` invoca `git-upload-pack` sobre `<workdir>/.git`, que lee su `.git/config` | **Nunca** hacer `git fetch` directamente desde `<workdir>`. Leer la ref validada (`refs/heads/ak/issue-<id>`) desde un `GIT_DIR` temporal limpio con `GIT_ALTERNATE_OBJECT_DIRECTORIES=<workdir>/.git/objects` (mismo patrón que `checks.rs:242-244`) y trasladar los objetos al espejo desde ese `GIT_DIR` limpio; `.git/config` del clon jamás se lee |
-| **Alternates** (`.git/objects/info/alternates`) | El agente apunta a otro espejo o repo del host para exfiltrar objetos en su rama | Comprobar antes de leer que `.git/objects/info/alternates` no existe (ni como archivo ni como symlink); si existe, rechazar |
-| **Enlaces simbólicos** | `.git`, `.git/objects` o `.git/refs/...` apuntando fuera de `workdir`; symlinks en el árbol | Verificar con `symlink_metadata` (sin seguir enlaces) que `.git`, `.git/objects`, `.git/refs` y los componentes de la ref son directorios/archivos reales dentro de `workdir`. El espejo es bare: los symlinks dentro de commits quedan como blobs y nunca se despliegan en el host |
-| **Submódulos / gitlinks** (modo `160000`, `.gitmodules`) | Fetch recursivo a URLs arbitrarias o evasión de rutas prohibidas | `--no-recurse-submodules`, deshabilitar protocolos externos en la lectura local; `DiffCheck` ya rechaza gitlinks sobre `forbidden_paths` (`checks.rs:168-188,528-534`) y cuenta repos anidados (`checks.rs:287-300`) |
-| **Objetos corruptos, `refs/replace`, grafts, historia reescrita** | Corrupción del espejo, reemplazo de commits o bombas de objetos | `transfer.fsckObjects=true`, `fetch.fsckObjects=true`, `GIT_NO_REPLACE_OBJECTS=1`, rechazar `.git/info/grafts` y `.git/shallow`, traer **solo** `refs/heads/ak/issue-<id>` en avance rápido estricto (sin `+`), con tope de tiempo y tamaño |
+| **Lectura del commit (`HEAD`/refs)** | `git -C <workdir>` o `GIT_DIR=<workdir>/.git` lee `.git/config` y ejecuta `core.fsmonitor`, hooks o filtros | Leer `.git/HEAD`, ref suelta `.git/refs/heads/<rama>` y `.git/packed-refs` como **archivos planos** (sin `git` sobre `<workdir>/.git`). Validar id hexadecimal completo (`is_object_id`, `checks.rs:81-83`). Permitir una sola ref simbólica bajo `refs/heads/` (sin `..` ni symlinks); rechazar refs encadenadas, rutas fuera de `refs/heads/` y `reftable` (`.git/reftable` o `ref: refs/heads/.invalid`). `HEAD` desprendido o en otra rama se acepta solo si cumple avance rápido |
+| **Configuración, hooks e índice del clon** | `git fetch <workdir>` invoca `git-upload-pack` sobre `<workdir>/.git`; filtros `clean`/`smudge` ejecutan código | **Nunca** hacer `git fetch` desde `<workdir>` ni leer `.git/config` o `.git/index`. Armar la foto y trasladar objetos desde un `GIT_DIR` temporal limpio con `GIT_ALTERNATE_OBJECT_DIRECTORIES=<workdir>/.git/objects`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `-c core.hooksPath=/dev/null`, `--attr-source=<base>` y `-c core.attributesFile=/dev/null` |
+| **Alternates y symlinks** | Exfiltración de objetos del host o lectura fuera de `workdir` | Comprobar con `symlink_metadata` (sin seguir enlaces) que `.git`, `HEAD`, `objects`, `refs`, `packed-refs` son reales dentro de `workdir` y que `.git/objects/info/alternates` no existe (ni archivo ni symlink) |
+| **Submódulos, `refs/replace`, grafts, historia reescrita** | Fetch recursivo, reemplazo de commits o pérdida de historia | `--no-recurse-submodules`, `transfer.fsckObjects=true`, `fetch.fsckObjects=true`, `GIT_NO_REPLACE_OBJECTS=1`, rechazar `.git/info/grafts` y `.git/shallow`, avance rápido estricto (sin `+`), tope de tiempo y tamaño |
 
-## Invariantes
+## Invariantes y alternativas descartadas
 
-- **Invariante 5 (credenciales efímeras, nunca en sandbox, logs ni trazas):** el token de la forja lo emite el broker únicamente en el host para `push` y PR, se pasa fuera de `argv` y de `.git/config`, se redacta en toda salida/error y se revoca al concluir. El sandbox jamás recibe el token ni acceso de red a GitHub.
-- **Invariante 7 (archivos protegidos por PR revisado):** `policies/repos.toml` vive bajo `policies/`, ya protegido por `.github/CODEOWNERS:6`. El repositorio solo versiona `policies/repos.toml.example`; habilitar un repo real requiere PR revisado por humano.
+- **Invariante 5:** el token de la forja lo emite el broker solo en el host para `push`/PR, fuera de `argv` y `.git/config`, redactado y revocado al terminar. El sandbox nunca lo recibe ni abre egress a GitHub.
+- **Invariante 7:** `policies/repos.toml` vive bajo `policies/` (`.github/CODEOWNERS:6`); solo se versiona `.example`.
+- **Descartadas:** (1) token de la forja en el sandbox (abre egress y expone el token a herramientas, H15); (2) credential helper dentro del sandbox (D12: mantiene auth en el contenedor y permite empujar sin verificación ni escaneo); (3) clon `--shared` o `git worktree` del espejo (comparte objetos/config con `/workspace`); (4) clonar directo de la forja en cada wake (acopla wakes a red/cuotas y pierde estado sin verificar).
 
-## Alternativas descartadas
+## Decisiones del 2026-12-18
 
-1. **Que el agente clone con un token en el sandbox:** exige abrir egress a GitHub desde el contenedor y expone el token de la forja al proceso del agente (y a sus herramientas, H15).
-2. **Credential helper de git dentro del sandbox (sugerencia de QA en D12):** evita dejar el token en `.git/config` o `argv`, pero mantiene la capacidad de autenticarse contra la forja dentro del sandbox, obliga a abrir salida a GitHub y permite empujar a ramas arbitrarias o abrir PRs sin verificación ni escaneo de secretos.
-3. **Clon `--shared` o `git worktree` del espejo:** comparte `.git/objects`, referencias o configuración del espejo con `/workspace`; el agente podría corromper el espejo, inspeccionar ramas de otros issues o manipular archivos compartidos.
-4. **Clonar directamente de la forja en cada corrida sin espejo:** acopla cada wake a la red y cuotas de GitHub, multiplica el tráfico en repos grandes, obliga a empujar trabajo sin verificar para conservar estado entre wakes y requiere credenciales de la forja al inicio de toda corrida.
+Todas tomadas por Mikel el 2026-12-18:
+
+1. **Verificación en dos fases:** locales → escaneo → `push`/PR → remotos (`github_checks`/`gitlab_checks`), leyendo el commit publicado en `runs` sin depender de `OWN_PUSH` (§5.1, §5.5).
+2. **Credencial de publicación propia en el broker:** `issue_publish_credential` atada al lease de verificación, nunca R3, ≤ 10 min, declarada en `repos.toml` y prohibida en `credentials` del rol (§1, §5.3).
+3. **Huellas adicionales por issue:** tabla `issue_fingerprints` escrita por función `SECURITY DEFINER`, unicidad global con `issues.fingerprint` y evento reservado (§5.4).
+4. **`ak-server` carga `AK_REPOS_FILE` igual que los roles:** sin archivo rechaza pedidos con `repo` (HTTP 422 / `akctl` 2); archivo inválido impide arrancar (§1).
+5. **Foto del árbol de trabajo en todo cierre:** commit de foto con las reglas de `DiffCheck` en cualquier resultado de corrida y tras herramienta larga, para que lo publicado sea exactamente lo verificado (§4).
+6. **Evals y modo no publicar:** campo `repo` en `Case` en T-30; un repo sin `publish_credential` nunca se publica (§1, Integración).
 
 ## Plan de implementación
 
@@ -116,50 +101,19 @@ Relación con las tareas de `docs/status/plan-2026-12-17.md`:
 
 | Parte de la decisión | Tareas del plan | Alcance |
 |---|---|---|
-| §1 Registro de repos (`AK_REPOS_FILE`) | **T-05** (protegido), **T-06** | Parser y validación al arrancar + `policies/repos.toml.example` (T-05); `--repo` en `akctl` y `POST /v1/issues` con `subject.repo` (T-06) |
-| §2 Espejo en el host (`AK_REPOS_DIR`) | **T-07** | Módulo `ak_worker::repo::ensure_mirror` con git endurecido, candado y tope de tiempo |
-| §3 Clon por corrida + Docker + `pin_bases` | **T-08** | Clon autocontenido en `ak/issue-<id>` sin remoto, permisos/`safe.directory` en Docker, `diff` con base simbólica en verde |
-| §4 Guardar la rama al cerrar + `runs` | **T-09** | Ingesta segura desde directorio no confiable en avance rápido + migración nueva para el commit en `runs` |
-| §5.1 Escaneo de secretos antes de publicar | **T-14** | Escaneo de diff y mensajes de commit con `find_secret` + secretos de la corrida → `blocked`/`secret_detected` |
-| §5.2 `push` desde el espejo con broker | **T-16** | Credencial efímera del broker en el host, `git push` sin token en argv/`.git/config`/sandbox, reintento acotado |
-| §5.3 Abrir PR y vincular huella | **T-17** | Crear/actualizar PR en `GithubForge` y asociar el issue a `github:pr:<repo>#<n>` (cierra H19) |
-| Integración con `github_checks` | **T-18** | Verificador de CI encontrando el commit publicado por la plataforma |
+| §1 Registro (`AK_REPOS_FILE`) | **T-05** (protegido), **T-06** | Parser/validación + `policies/repos.toml.example` (T-05); `ak-server` carga `AK_REPOS_FILE`, `--repo` en `akctl` y `POST /v1/issues` con 422/código 2 (T-06) |
+| §2 Espejo (`AK_REPOS_DIR`) | **T-07** | `ak_worker::repo::ensure_mirror` con git endurecido, candado y timeout |
+| §3 Clon + Docker + `pin_bases` | **T-08** | Clon autocontenido en `ak/issue-<id>` sin remoto, permisos/`safe.directory`, `diff` con base simbólica |
+| §4 Ingesta segura + foto + todo cierre | **T-09a**, **T-09b** | Lectura de `HEAD` como dato, foto con reglas de `DiffCheck`, avance rápido y migración en `runs` (T-09a); guardar en todo cierre y tras herramienta larga + `repo_save_failed` (T-09b) |
+| §5.2 Escaneo de secretos | **T-14** | Escanear diff + mensajes de commit (incluido foto) + `secret_values` con `find_secret` → `blocked`/`secret_detected` |
+| §5.3 Broker de publicación y `push` | **T-16a** (protegido), **T-16b** | `issue_publish_credential`, `credentials_issued_guard`, `publish_credential` en registro (T-16a); `push` desde espejo, reintento y `push_failed` (T-16b) |
+| §5.4 Huellas adicionales y PR | **T-17a**, **T-17b** | Tabla `issue_fingerprints`, `link_issue_fingerprint`, router y evento (T-17a); abrir/actualizar PR y vincular huella (T-17b) |
+| §5.1 y §5.5 Dos fases + CI | **T-18a**, **T-18b** | Partición locales/remotos con lease vivo y camino sin CI (T-18a); `ForgeChecks` leyendo el commit publicado en `runs` (T-18b) |
+| Evals con `repo` y no publicar | **T-30** | `Case::repo` propagado a `IssueRequest` y perfiles de Limceron sin `publish_credential` |
 
 ## Consecuencias y riesgos residuales
 
-- **Sin archivo `AK_REPOS_FILE` nada cambia:** los tests existentes, `just demo` y los evals sintéticos siguen corriendo sobre un directorio vacío.
-- **El agente actualiza su rama sin reescribir historia:** `git push --force` ya era R3 (`crates/policy/src/rules.rs:525`); ahora el resguardo local al espejo también exige avance rápido, evitando que un agente borre commits previos del issue.
-- **Operaciones de git en disco local:** el espejo consume espacio proporcional a cada repo registrado y cada corrida `fresh` duplica los archivos del repo en `AK_WORKSPACES_DIR/<run_id>` (se acota con limpieza/retención de workspaces, fuera de este ADR).
-- **Riesgo residual en Linux con `0777`/`0666`:** mientras el contenedor corra como `uid 10001` distinto del usuario del host, dar escritura a otros sobre el clon exige que el directorio padre `AK_WORKSPACES_DIR` sea `0700` del usuario del worker (ya señalado en `crates/ak-worker/src/lib.rs:3675-3677`).
-
-## Preguntas abiertas
-
-Los siguientes puntos salen de contrastar la decisión y el plan contra el código actual en `main`; requieren decisión explícita antes de implementar las tareas afectadas:
-
-1. **Orden entre `Suite::run` (`github_checks`) y publicar (T-16 / T-18):**
-   - El plan ubica `push` y PR "después de los verificadores en verde" (T-16), pero hoy `Suite::run` (`crates/verifiers/src/lib.rs:466-520`) corre todos los verificadores juntos en `self.verify` (`crates/ak-worker/src/lib.rs:2384-2394`), incluido `github_checks`, que espera un `push` en `verifications::agent_pushes` (`crates/verifiers/src/github.rs:355`, `crates/store/src/verifications.rs:78-117`). Sin un `push` previo, `github_checks` nunca pasa (`HeadRef::Missing`).
-   - Además, `OWN_PUSH` (`verifications.rs:83`) limita el `push` a `r.ended_at + AK_PUSH_WEBHOOK_GRACE_SECS` (300 s, `config.rs:160`), y `r.ended_at` se fija en `self.scheduler.finish` (`lib.rs:2317`) *antes* de `self.verify`: si los verificadores locales tardan más de 300 s, el `push` de la plataforma quedaría fuera de ventana.
-   - También la segunda mirada de `Suite::run` (`crates/verifiers/src/lib.rs:517-520`) vuelve a correr `DiffCheck` contra `agent_push_commits` (`crates/verifiers/src/checks.rs:318-328`).
-   - **A decidir:** si la verificación se parte en dos fases (verificadores locales → escaneo → `push`/PR → verificadores remotos `github_checks`) y si `github_checks` pasa a leer el commit publicado por la plataforma (registrado en `runs`) en lugar de —o además de— `OWN_PUSH`.
-
-2. **Emisión de la credencial del broker tras cerrar la corrida (T-16 / T-17):**
-   - Al terminar la corrida del agente, `self.scheduler.finish` (`crates/ak-worker/src/lib.rs:2317`) fija `runs.ended_at`. El trigger `credentials_issued_guard` (`migrations/20261020110100_approval_single_use.sql:264-268`) rechaza `issue_credential` si `v_run.ended_at IS NOT NULL`; después de la corrida solo admite `verification = true` con lease de verificación vivo (líneas 245-263) o `merge_request_id IS NOT NULL` con issue en `merging` (líneas 269-288).
-   - Además, si la credencial de publicación figurara en `role.credentials` del `.toml` del rol, `self.issue_credentials` (`lib.rs:1711`) la inyectaría en el sandbox, violando la decisión.
-   - **A decidir:** cómo se declara la credencial de publicación (p. ej. en el registro de repos o en una clave separada del rol, fuera de `role.credentials`) y si se emite por `issue_for_verification` (mientras vive el lease de verificación) o con una función dedicada en el broker (análoga a `issue_merge_credential` de ADR-0052).
-
-3. **Mutabilidad y colisiones de `issues.fingerprint` (T-17):**
-   - Un issue creado con `akctl` nace con `fingerprint = None` (`crates/store/src/issues.rs:1055`). `issues_guard` (`migrations/20261017170100_merge_requests.sql:209-270`) hoy no restringe cambios de `fingerprint`, y existe el índice único `issues_one_active_per_fingerprint` (`migrations/20261007112000_router_qa_fixes.sql:14-15`).
-   - **A decidir:** si `fingerprint` pasa a ser de escritura única (`NULL → github:pr:<repo>#<n>`) y qué hacer cuando un issue ya nació con otro `fingerprint` (p. ej. desde un issue de GitHub `github:issue:<repo>#<m>` o una alerta): sobrescribirlo rompería el ruteo de eventos del origen, y no hacerlo impediría recibir eventos del PR.
-
-4. **Validación de `AK_REPOS_FILE` en `ak-server` frente a `ak-worker` (T-05 / T-06):**
-   - T-05 asigna `AK_REPOS_FILE` al worker, pero T-06 exige que `akctl issue create --repo` (vía `POST /v1/issues`, `crates/api/src/handlers.rs:169-187`) rechace un repo fuera del registro. Hoy `ak-server` solo carga `AK_ROLES_DIR` de forma opcional (`crates/ak-server/src/main.rs:101`, `crates/api/src/lib.rs:41`).
-   - **A decidir:** si `ak-server` también carga y valida `AK_REPOS_FILE` al arrancar (fallando cerrado ante un archivo inválido) y qué ocurre si `ak-server` corre sin `AK_REPOS_FILE` y recibe `--repo`.
-
-5. **Cambios sin commit al cerrar la corrida o al delegar una herramienta larga (T-09 / ADR-0057):**
-   - En `finish_awaiting_tool` (`crates/ak-worker/src/lib.rs:2272-2285`), el worker retorna antes del cierre normal y lanza la herramienta larga sobre `owner_paths.workdir` (`crates/ak-worker/src/tools.rs:252-256`). En Docker, el wake siguiente tras `tool_completed` crea un `RunPaths::new` y clona desde el espejo.
-   - Asimismo, `DiffCheck` evalúa el árbol de trabajo unido a `HEAD` (`crates/verifiers/src/checks.rs:121-123`), mientras que el resguardo al espejo (T-09) solo trae commits de `ak/issue-<id>`.
-   - **A decidir:** (a) si el worker también trae `ak/issue-<id>` al espejo al cerrar en `awaiting_tool`, `awaiting_approval`, `needs_human` y `max_turns`; (b) si dejar cambios sin commitear en el árbol de trabajo se rechaza explícitamente (verificador o fallo de resguardo) o se descarta al terminar la corrida.
-
-6. **Propagación de `repo` en `crates/evals` (T-30):**
-   - `Case` (`crates/evals/src/case.rs:42-56`) e `IssueRequest` (`crates/store/src/issues.rs:986-1005`) no tienen campo `repo`, y `crates/evals/src/runner.rs:368-385` crea issues sin `subject.repo`.
-   - **A decidir:** añadir `repo: Option<String>` a `Case` (en T-30 o antes) y garantizar un modo explícito de "no publicar" para que ningún eval intente ejecutar T-16/T-17 contra GitHub real.
+- **Sin `AK_REPOS_FILE` nada cambia:** tests existentes, `just demo` y evals sintéticos siguen con directorio vacío.
+- **Sin reescritura de historia:** `git push --force` ya era R3 (`crates/policy/src/rules.rs:525`); el resguardo al espejo también exige avance rápido.
+- **Disco local:** el espejo y cada clon `fresh` consumen espacio proporcional al repo (retención de workspaces fuera de este ADR).
+- **Permisos `0777`/`0666` en Linux:** exige que `AK_WORKSPACES_DIR` sea `0700` del usuario del worker (`lib.rs:3675-3677`).
