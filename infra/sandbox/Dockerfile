@@ -90,7 +90,7 @@ RUN --mount=type=cache,id=ak-pep-cargo-registry,target=/usr/local/cargo/registry
 
 FROM base
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates git \
+ && apt-get install -y --no-install-recommends ca-certificates git make gcc libc6-dev \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --create-home --uid 10001 --user-group --shell /bin/bash agent \
  && install -d -o agent -g agent /workspace

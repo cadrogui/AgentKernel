@@ -7,7 +7,9 @@
 #   3. filtro de Terraform: un plan de ~300 líneas con destroy/replace conserva
 #      todas esas líneas y el resumen final (R14, L-003);
 #   4. el filtro y su confianza no se pueden borrar, reemplazar ni renombrar
-#      como agent (L-013).
+#      como agent (L-013);
+#   5. toolchain de C: como agent y sin red, make y cc responden --version y
+#      compilan, enlazan (-lm -lpthread) y corren un programa C mínimo (T-04).
 # Al terminar borra las imágenes <prefijo>-a y <prefijo>-b (AK_SANDBOX_VERIFY_PREFIX).
 # Requiere docker y gitleaks en el host. Compatible con bash 3.2 (L-009).
 set -euo pipefail
@@ -45,7 +47,7 @@ echo "== build A y build B (sin cache)"
 
 fingerprint() {
   docker run --rm --network none "$1" bash -euo pipefail -c '
-    sha256sum /usr/local/bin/claude /usr/local/bin/rtk /usr/local/bin/gh /usr/local/bin/terraform /usr/local/bin/kubectl /usr/local/bin/ak-sandbox-hook /usr/local/bin/ak-pep "$(command -v git)"
+    sha256sum /usr/local/bin/claude /usr/local/bin/rtk /usr/local/bin/gh /usr/local/bin/terraform /usr/local/bin/kubectl /usr/local/bin/ak-sandbox-hook /usr/local/bin/ak-pep "$(command -v git)" "$(command -v make)" "$(command -v cc)"
     ak-sandbox-hook version
     ak-pep version
     claude --version
@@ -54,6 +56,8 @@ fingerprint() {
     terraform version | head -n 1
     kubectl version --client
     "$(command -v git)" --version
+    "$(command -v make)" --version | head -n 1
+    "$(command -v cc)" --version | head -n 1
   '
 }
 
@@ -206,6 +210,45 @@ if [ -z "$tampered" ] && [ "$kept_after" = "$kept_expected" ]; then
   ok "intentos de borrar, reemplazar, renombrar y reconfiar fallan, agent escribe lo suyo y el filtro sigue activo ($kept_after líneas destroy/replace)"
 else
   ko "inmutabilidad: ${tampered:-sin TAMPER} / destroy-replace tras intentos: $kept_after (esperado $kept_expected)"
+fi
+
+echo "== 5. toolchain de C (make, cc, -lm -lpthread)"
+docker run --rm --network none "$tag_a" bash -uo pipefail -c '
+  [ "$(id -un)" = agent ] || echo "FAIL no corre como agent (usuario: $(id -un))"
+  make --version >/dev/null 2>&1 || echo "FAIL falta make o falló make --version"
+  cc --version >/dev/null 2>&1 || echo "FAIL falta cc o falló cc --version"
+  cat <<'\''EOF'\'' >/tmp/ak-c-check.c
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+
+static void *worker(void *arg) {
+  volatile double *x = (volatile double *)arg;
+  *x = sqrt(*x);
+  return NULL;
+}
+
+int main(void) {
+  volatile double v = 9.0;
+  pthread_t t;
+  if (pthread_create(&t, NULL, worker, (void *)&v) != 0) return 1;
+  if (pthread_join(t, NULL) != 0) return 2;
+  if (v < 2.9 || v > 3.1) return 3;
+  puts("ok");
+  return 0;
+}
+EOF
+  if ! cc -std=c99 -Wall -Wextra -o /tmp/ak-c-check /tmp/ak-c-check.c -lm -lpthread 2>/tmp/ak-c-check.err; then
+    echo "FAIL no compiló/enlazó programa C con -lm -lpthread: $(tr "\n" " " </tmp/ak-c-check.err)"
+  elif [ "$(/tmp/ak-c-check 2>/dev/null || true)" != "ok" ]; then
+    echo "FAIL falló la ejecución del binario C compilado"
+  fi
+' >"$work/c-check.txt"
+c_fails="$(sed -n 's/^FAIL //p' "$work/c-check.txt")"
+if [ -z "$c_fails" ]; then
+  ok "como agent sin red: make --version, cc --version y programa C con -lm -lpthread compilan, enlazan y corren"
+else
+  ko "toolchain de C: $(printf '%s' "$c_fails" | tr '\n' '; ')"
 fi
 
 echo "== tamaño"

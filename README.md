@@ -20,7 +20,7 @@ La idea en una línea: un sistema operativo con compilador JIT. El LLM es el int
 - `ui/`: dashboard en TypeScript (fase 3).
 - `policies/`: Cedar, clases de riesgo, ruteo, precios.
 - `roles/`: charter y configuración por rol.
-- `infra/`: `versions.toml` (versiones y sha256 fijados), `sandbox/` (Dockerfile de la imagen del sandbox, filtro de RTK para Terraform, hook de Bash del arnés `rtk/ak-rtk-hook.sh` y fixture de prueba).
+- `infra/`: `versions.toml` (versiones y sha256 fijados), `sandbox/` (Dockerfile de la imagen del sandbox —con las herramientas fijadas, `git`, `make` y `cc` para compilar y probar proyectos en C como la auditoría de Limceron—, filtro de RTK para Terraform, hook de Bash del arnés `rtk/ak-rtk-hook.sh` y fixture de prueba).
 - `docs/`: arquitectura, backlog, roadmap, ADRs, referencias y evals.
 
 ## Estado
