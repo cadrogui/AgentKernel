@@ -4883,6 +4883,13 @@
             ],
             "format": "uuid",
             "description": "Objetivo al que contribuye (E8-S3): activo y del mismo tenant."
+          },
+          "repo": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Repositorio gestionado (`dueño/repo`, ADR-0074 §1): debe existir en el registro de\nrepositorios del server (`AK_REPOS_FILE`)."
           }
         },
         "additionalProperties": false

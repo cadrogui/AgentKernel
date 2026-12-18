@@ -40,6 +40,8 @@ pub struct ApiState {
     pub pool: PgPool,
     /// Roles de `AK_ROLES_DIR`, leídos al arrancar.
     pub roles: Arc<[dto::Role]>,
+    /// Registro de repositorios (`AK_REPOS_FILE`, ADR-0074 §1), leído al arrancar.
+    pub repos: Arc<ak_policy::repos::RepoRegistry>,
     /// Object store de trazas (`AK_TRACES_DIR`, E3-S5). `None`: `GET /v1/runs/{id}/trace`
     /// responde 501.
     pub traces: Option<Arc<dyn ak_store::objects::ObjectStore>>,

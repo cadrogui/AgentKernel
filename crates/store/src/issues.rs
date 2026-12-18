@@ -995,6 +995,9 @@ pub struct IssueRequest {
     pub priority: i32,
     /// Objetivo al que contribuye (E8-S3). La base exige que esté activo y sea del tenant.
     pub objective_id: Option<Uuid>,
+    /// Repositorio gestionado (`dueño/repo`, ADR-0074 §1); va en `subject.repo` del evento de
+    /// origen.
+    pub repo: Option<String>,
     /// Canal de entrada (`akctl`, `api`): prefijo de `dedupe_key` y `raw_ref`.
     pub channel: &'static str,
     /// Quién lo pidió; queda en `payload.requested_by` del evento.
@@ -1038,7 +1041,10 @@ pub async fn request(
         dedupe_key: DedupeKey::new(format!("{channel}:issue:{event_id}")),
         correlation_id: request.correlation_id,
         occurred_at: now,
-        subject: Subject::default(),
+        subject: Subject {
+            repo: request.repo.clone(),
+            ..Subject::default()
+        },
         payload,
         raw_ref: RawRef::new(format!("internal:{channel}/{event_id}")),
     };

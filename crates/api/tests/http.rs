@@ -80,6 +80,18 @@ impl Api {
         pool: &PgPool,
         traces: Option<Arc<dyn ak_store::objects::ObjectStore>>,
     ) -> Self {
+        Self::with_repos_and_traces(pool, ak_policy::repos::RepoRegistry::default(), traces).await
+    }
+
+    async fn with_repos(pool: &PgPool, repos: ak_policy::repos::RepoRegistry) -> Self {
+        Self::with_repos_and_traces(pool, repos, None).await
+    }
+
+    async fn with_repos_and_traces(
+        pool: &PgPool,
+        repos: ak_policy::repos::RepoRegistry,
+        traces: Option<Arc<dyn ak_store::objects::ObjectStore>>,
+    ) -> Self {
         let app = app_pool(pool).await;
         let roles_dir = tempfile::tempdir().unwrap();
         std::fs::write(roles_dir.path().join("dev.toml"), ROLE).unwrap();
@@ -89,6 +101,7 @@ impl Api {
         let router = ak_api::router(ApiState {
             pool: app.clone(),
             roles: Arc::from(roles),
+            repos: Arc::new(repos),
             traces,
             operator: Some(pool.clone()),
         });
@@ -176,6 +189,7 @@ async fn new_issue(pool: &PgPool, tenant: TenantId, title: &str) -> IssueRecord 
             max_pending_reentries: 3,
             priority: 0,
             objective_id: None,
+            repo: None,
             channel: "test",
             requested_by: "test".into(),
             event_id: EventId::from_uuid(Uuid::now_v7()),
@@ -959,6 +973,110 @@ async fn create_issue_follows_the_akctl_path(pool: PgPool) {
             .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
     }
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn create_issue_validates_repo_against_registry_and_sets_subject(pool: PgPool) {
+    let repos = ak_policy::repos::RepoRegistry::parse(
+        r#"
+[repos."limceron-lang/limceron"]
+origin = "https://github.com/limceron-lang/limceron.git"
+default_branch = "main"
+"#,
+    )
+    .unwrap();
+    let api = Api::with_repos(&pool, repos).await;
+    let operate = api.key(api.tenant, "ana", &[Scope::Operate]).await;
+
+    // Repo registrado (con espacios en los bordes) -> 201 y subject.repo exacto.
+    let (status, body) = api
+        .call(
+            Method::POST,
+            "/v1/issues",
+            Some(&operate),
+            Some(json!({
+                "role": "dev",
+                "title": "Arreglar parser",
+                "repo": " limceron-lang/limceron "
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+    let subject: Value = sqlx::query_scalar(
+        "SELECT e.subject FROM events e JOIN issues i ON i.created_from_event = e.id WHERE i.id = $1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(subject["repo"], "limceron-lang/limceron");
+
+    // Repo fuera del registro -> 422 nombrando el repo.
+    let (status, body) = api
+        .call(
+            Method::POST,
+            "/v1/issues",
+            Some(&operate),
+            Some(json!({
+                "role": "dev",
+                "title": "Otro repo",
+                "repo": "otra-org/otro-repo"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let err_msg = body["message"].as_str().unwrap_or_default();
+    assert!(
+        err_msg.contains("otra-org/otro-repo") && err_msg.contains("registro"),
+        "{body}"
+    );
+
+    // Sin repo (y con repo vacío tras trim) -> 201 y subject sin campo repo.
+    for payload in [
+        json!({ "role": "dev", "title": "Sin repo" }),
+        json!({ "role": "dev", "title": "Repo en blanco", "repo": "   " }),
+    ] {
+        let (status, body) = api
+            .call(Method::POST, "/v1/issues", Some(&operate), Some(payload))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+        let subject: Value = sqlx::query_scalar(
+            "SELECT e.subject FROM events e JOIN issues i ON i.created_from_event = e.id WHERE i.id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(subject.get("repo").is_none(), "{subject}");
+    }
+
+    // Registro vacío y repo presente -> 422.
+    let empty_api = Api::new(&pool).await;
+    let empty_operate = empty_api
+        .key(empty_api.tenant, "ana", &[Scope::Operate])
+        .await;
+    let (status, body) = empty_api
+        .call(
+            Method::POST,
+            "/v1/issues",
+            Some(&empty_operate),
+            Some(json!({
+                "role": "dev",
+                "title": "Sin registro",
+                "repo": "limceron-lang/limceron"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("limceron-lang/limceron"),
+        "{body}"
+    );
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
@@ -3484,6 +3602,7 @@ async fn objectives_are_human_defined_and_linked_from_issues(pool: PgPool) {
     let without_operator = ak_api::router(ApiState {
         pool: api.app.clone(),
         roles: Arc::from(Vec::new()),
+        repos: Arc::default(),
         operator: None,
         traces: None,
     });
@@ -3552,6 +3671,7 @@ async fn channel_controls_record_the_key_owner_and_comments_are_deduplicated(poo
     let no_operator = ak_api::router(ApiState {
         pool: api.app.clone(),
         roles: Arc::from(Vec::new()),
+        repos: Arc::default(),
         traces: None,
         operator: None,
     });

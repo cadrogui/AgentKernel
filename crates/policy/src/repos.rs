@@ -1,13 +1,18 @@
 //! Registro de repositorios (ADR-0074 §1): qué repositorios gestiona la plataforma, desde qué
 //! origen se clonan, cuál es su rama por defecto y con qué credencial (opcional) se publican.
 //!
-//! Puro: sin E/S ni red. El worker carga `AK_REPOS_FILE`, verifica en disco los orígenes locales
-//! y rechaza el arranque si una `publish_credential` aparece en `credentials` de algún rol.
+//! [`RepoRegistry::parse`] es puro (sin E/S ni red). [`RepoRegistry::load`] es el cargador único
+//! compartido por `ak-server` y `ak-worker`: lee `AK_REPOS_FILE` (por defecto
+//! `<policies_dir>/repos.toml`) y verifica en disco que cada origen local exista y sea directorio
+//! (sin red para URLs).
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
+
+/// Nombre por defecto del archivo del registro dentro de `AK_POLICIES_DIR`.
+pub const DEFAULT_FILE_NAME: &str = "repos.toml";
 
 /// Tope de repositorios admitidos en un registro.
 pub const MAX_REPOS: usize = 64;
@@ -57,6 +62,8 @@ pub enum ReposError {
     Parse(String),
     #[error("repos.toml: {0}")]
     Invalid(String),
+    #[error("{0}")]
+    Load(String),
 }
 
 /// Registro validado de repositorios. Vacío por defecto.
@@ -107,6 +114,39 @@ impl RepoRegistry {
             );
         }
         Ok(Self { repos })
+    }
+
+    /// Carga el registro desde `explicit` (`AK_REPOS_FILE`) o, si es `None`, desde
+    /// `<policies_dir>/repos.toml`. Sin ruta explícita y sin archivo por defecto devuelve un
+    /// registro vacío; una ruta explícita ausente, un archivo inválido o un `origin` local que no
+    /// existe o no es directorio devuelve error.
+    pub fn load(explicit: Option<&Path>, policies_dir: &Path) -> Result<Self, ReposError> {
+        let is_explicit = explicit.is_some();
+        let path = explicit
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| policies_dir.join(DEFAULT_FILE_NAME));
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !is_explicit => {
+                return Ok(Self::default());
+            }
+            Err(e) => return Err(ReposError::Load(format!("{}: {e}", path.display()))),
+        };
+        let registry =
+            Self::parse(&text).map_err(|e| ReposError::Load(format!("{}: {e}", path.display())))?;
+        for entry in registry.iter() {
+            if let RepoOrigin::Local(local) = &entry.origin
+                && !local.is_dir()
+            {
+                return Err(ReposError::Load(format!(
+                    "{}: {}: origin local {} no existe o no es un directorio",
+                    path.display(),
+                    entry.name,
+                    local.display()
+                )));
+            }
+        }
+        Ok(registry)
     }
 
     pub fn get(&self, name: &str) -> Option<&RepoEntry> {
@@ -449,5 +489,65 @@ default_branch = "release/v1.0"
         let text = std::fs::read_to_string(path).unwrap();
         let reg = RepoRegistry::parse(&text).unwrap();
         assert!(reg.get("limceron-lang/limceron").is_some());
+    }
+
+    #[test]
+    fn load_handles_default_explicit_and_local_origins() {
+        let dir = tempfile::tempdir().unwrap();
+        let policies_dir = dir.path().join("policies");
+        std::fs::create_dir_all(&policies_dir).unwrap();
+        let local_repo = dir.path().join("local-repo");
+        std::fs::create_dir_all(&local_repo).unwrap();
+        let regular_file = dir.path().join("not-a-dir");
+        std::fs::write(&regular_file, "x").unwrap();
+
+        // Sin ruta explícita y sin archivo por defecto -> registro vacío.
+        assert_eq!(
+            RepoRegistry::load(None, &policies_dir).unwrap(),
+            RepoRegistry::default()
+        );
+
+        // Ruta explícita ausente -> error.
+        let missing = dir.path().join("no-existe.toml");
+        assert!(matches!(
+            RepoRegistry::load(Some(&missing), &policies_dir).unwrap_err(),
+            ReposError::Load(_)
+        ));
+
+        // Archivo por defecto válido -> cargado sin ruta explícita.
+        let default_file = policies_dir.join(DEFAULT_FILE_NAME);
+        std::fs::write(
+            &default_file,
+            format!(
+                "[repos.\"org/local\"]\norigin = {:?}\ndefault_branch = \"main\"\n",
+                local_repo.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let loaded = RepoRegistry::load(None, &policies_dir).unwrap();
+        assert!(loaded.get("org/local").is_some());
+
+        // Archivo explícito con origin local que no es directorio -> error nombrando el repo.
+        let bad_local = dir.path().join("bad-local.toml");
+        std::fs::write(
+            &bad_local,
+            format!(
+                "[repos.\"org/archivo\"]\norigin = {:?}\ndefault_branch = \"main\"\n",
+                regular_file.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let err = RepoRegistry::load(Some(&bad_local), &policies_dir).unwrap_err();
+        assert!(
+            matches!(err, ReposError::Load(ref msg) if msg.contains("org/archivo")),
+            "{err}"
+        );
+
+        // Archivo por defecto inválido -> error.
+        std::fs::write(&default_file, "clave_invalida = 1\n").unwrap();
+        assert!(matches!(
+            RepoRegistry::load(None, &policies_dir).unwrap_err(),
+            ReposError::Load(_)
+        ));
     }
 }

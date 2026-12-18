@@ -151,6 +151,19 @@ pub async fn create_issue(
             "max_attempts debe estar entre 1 y {MAX_ATTEMPTS_LIMIT}"
         )));
     }
+    let repo = request
+        .repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(str::to_owned);
+    if let Some(ref repo) = repo
+        && state.repos.get(repo).is_none()
+    {
+        return Err(ApiError::Unprocessable(format!(
+            "repo {repo:?} no está en el registro de repositorios"
+        )));
+    }
     // El correlation_id del request se reusa si es un uuid; si no, el issue estrena uno.
     let correlation_id = correlation
         .and_then(|Extension(c)| c.as_str().parse::<Uuid>().ok())
@@ -178,6 +191,7 @@ pub async fn create_issue(
             max_pending_reentries: DEFAULT_MAX_PENDING_REENTRIES,
             priority: request.priority.unwrap_or(0),
             objective_id: request.objective_id,
+            repo,
             channel: "api",
             requested_by: format!("api:{}", who.owner.as_str()),
             event_id: EventId::from_uuid(Uuid::now_v7()),

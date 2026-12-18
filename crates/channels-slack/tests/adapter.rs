@@ -355,6 +355,7 @@ impl Api {
         let router = ak_api::router(ApiState {
             pool: app.clone(),
             roles: Arc::from(Vec::new()),
+            repos: Arc::default(),
             // El dueño hace de operador humano (pausar y reanudar desde `/ak`, E7-S4; ADR-0026).
             operator: Some(pool.clone()),
             traces: None,

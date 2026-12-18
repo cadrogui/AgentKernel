@@ -52,7 +52,6 @@ const MAX_TOOL_MAX_LOG_BYTES: u64 = 64 << 20;
 pub const DEFAULT_TOOL_GRACE: Duration = Duration::from_secs(300);
 const LONG_TOOLS_FILE: &str = "long_tools.toml";
 const OWN_LOOP_FILE: &str = "own_loop.toml";
-const REPOS_FILE: &str = "repos.toml";
 const MAX_RESUME_MAX_CONTEXT_TOKENS: u64 = 1_000_000;
 
 /// Variable que siempre pasa del worker al agente. `HOME` no: cada corrida tiene el suyo,
@@ -1266,36 +1265,11 @@ pub fn load_repos(
     path: Option<String>,
     policies_dir: &std::path::Path,
 ) -> Result<ak_policy::repos::RepoRegistry, ConfigError> {
-    let explicit = path.is_some();
-    let path = path
-        .map(PathBuf::from)
-        .unwrap_or_else(|| policies_dir.join(REPOS_FILE));
-    let invalid = |value: String| ConfigError::Invalid {
-        name: "AK_REPOS_FILE",
-        value,
-    };
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !explicit => {
-            return Ok(ak_policy::repos::RepoRegistry::default());
-        }
-        Err(e) => return Err(invalid(format!("{}: {e}", path.display()))),
-    };
-    let registry = ak_policy::repos::RepoRegistry::parse(&text)
-        .map_err(|e| invalid(format!("{}: {e}", path.display())))?;
-    for entry in registry.iter() {
-        if let ak_policy::repos::RepoOrigin::Local(local) = &entry.origin
-            && !local.is_dir()
-        {
-            return Err(invalid(format!(
-                "{}: {}: origin local {} no existe o no es un directorio",
-                path.display(),
-                entry.name,
-                local.display()
-            )));
-        }
-    }
-    Ok(registry)
+    ak_policy::repos::RepoRegistry::load(path.as_deref().map(std::path::Path::new), policies_dir)
+        .map_err(|e| ConfigError::Invalid {
+            name: "AK_REPOS_FILE",
+            value: e.to_string(),
+        })
 }
 
 pub fn load_quota_policy(path: Option<String>) -> Result<(QuotaGate, FailoverPolicy), ConfigError> {
