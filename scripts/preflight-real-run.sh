@@ -8,12 +8,17 @@ network="${AK_SANDBOX_NETWORK:-ak-sandbox}"
 proxy="${network}-egress"
 roles_dir="${AK_ROLES_DIR:-roles}"
 prices_file="${AK_PRICES_FILE:-policies/prices.toml}"
+token_file="${AK_CLAUDE_TOKEN_FILE:-$HOME/.config/agentkernel/claude.env}"
 token_service="ak-claude-token"
 
 failed=0
 
 ok() {
     printf 'ok: %s\n' "$1"
+}
+
+warn() {
+    printf 'aviso: %s\n' "$1"
 }
 
 missing() {
@@ -69,11 +74,86 @@ else
     missing "al menos un rol real *.toml en ${roles_dir} (los *.toml.example no cuentan)"
 fi
 
-# 4. Token en el llavero de macOS sin leerlo ni imprimirlo (sin -w ni -g).
-if security find-generic-password -s "$token_service" >/dev/null 2>&1; then
-    ok "token ${token_service} en el llavero de macOS"
+# 4. Token en archivo fuera del repo o en el llavero de macOS (sin leer ni imprimir el valor).
+file_state="absent"
+file_reason=""
+
+if [ -L "$token_file" ]; then
+    file_state="invalid"
+    file_reason="archivo de token ${token_file} es un enlace simbólico (debe ser un archivo regular)"
+elif [ -e "$token_file" ]; then
+    if [ ! -f "$token_file" ]; then
+        file_state="invalid"
+        file_reason="archivo de token ${token_file} no es un archivo regular"
+    else
+        repo_dir="$(pwd -P)"
+        file_dir="$(cd -- "$(dirname -- "$token_file")" 2>/dev/null && pwd -P || true)"
+        file_base="$(basename -- "$token_file")"
+        if [ -z "$file_dir" ]; then
+            file_abs="$token_file"
+        elif [ "$file_dir" = "/" ]; then
+            file_abs="/${file_base}"
+        else
+            file_abs="${file_dir}/${file_base}"
+        fi
+        repo_prefix="${repo_dir%/}"
+        in_repo=0
+        case "$file_abs" in
+            "${repo_prefix}/"*) in_repo=1 ;;
+        esac
+
+        file_mode=""
+        if file_mode="$(stat -c '%a' "$token_file" 2>/dev/null)"; then
+            :
+        elif file_mode="$(stat -f '%Lp' "$token_file" 2>/dev/null)"; then
+            :
+        else
+            file_mode=""
+        fi
+
+        if [ "$in_repo" -eq 1 ]; then
+            file_state="invalid"
+            file_reason="archivo de token ${token_file} está dentro del repo (hay que sacarlo del repo)"
+        elif [ "$file_mode" != "600" ] && [ "$file_mode" != "0600" ] && [ "$file_mode" != "400" ] && [ "$file_mode" != "0400" ]; then
+            file_state="invalid"
+            file_reason="permisos de ${token_file} (${file_mode:-desconocidos}; deben ser 0600 o 0400)"
+        elif [ ! -r "$token_file" ]; then
+            file_state="invalid"
+            file_reason="archivo de token ${token_file} no es legible"
+        elif LC_ALL=C grep -E -v -q '^([[:space:]]*|[[:space:]]*#.*|[A-Za-z_][A-Za-z0-9_]*=.*)$' "$token_file" 2>/dev/null; then
+            file_state="invalid"
+            file_reason="formato de ${token_file}: hay líneas sueltas (el token tiene que ir en una sola línea)"
+        else
+            all_token_lines="$(LC_ALL=C grep -E -c '^CLAUDE_TOKEN=' "$token_file" 2>/dev/null || true)"
+            valid_token_lines="$(LC_ALL=C grep -E -c '^CLAUDE_TOKEN=[A-Za-z0-9_-]+$' "$token_file" 2>/dev/null || true)"
+            if [ "${all_token_lines:-0}" -ne 1 ] || [ "${valid_token_lines:-0}" -ne 1 ]; then
+                file_state="invalid"
+                file_reason="formato de ${token_file}: debe contener una sola línea CLAUDE_TOKEN=<valor> no vacía ([A-Za-z0-9_-])"
+            else
+                file_state="valid"
+            fi
+        fi
+    fi
+fi
+
+if [ "$file_state" = "valid" ]; then
+    ok "token en ${token_file}"
 else
-    missing "token ${token_service} en el llavero de macOS (claude setup-token y agregar al llavero)"
+    keychain_ok=0
+    if command -v security >/dev/null 2>&1 && security find-generic-password -s "$token_service" >/dev/null 2>&1; then
+        keychain_ok=1
+    fi
+
+    if [ "$keychain_ok" -eq 1 ]; then
+        if [ "$file_state" = "invalid" ]; then
+            warn "$file_reason"
+        fi
+        ok "token ${token_service} en el llavero de macOS"
+    elif [ "$file_state" = "invalid" ]; then
+        missing "${file_reason}; tampoco está el token ${token_service} en el llavero de macOS"
+    else
+        missing "token ${token_service} en el llavero de macOS ni en archivo ${token_file}"
+    fi
 fi
 
 # 5. Versión de precios: policies/prices.toml existe, tiene hash en git y sin cambios sin commitear.

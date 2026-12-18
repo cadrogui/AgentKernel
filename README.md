@@ -211,14 +211,16 @@ Diagnóstico de cache (E10-S4, ADR-0064): cada corrida guarda su prefijo (system
 Gasta la suscripción del usuario. Pasos, en orden:
 
 1. Un rol real revisado por un humano en `roles/<rol>.toml` (copiar `roles/demo.toml.example`; invariante 7, CODEOWNERS). Sin roles el worker no arranca.
-2. Token de la suscripción: correr una vez `claude setup-token` y guardar el token en el llavero de macOS con el nombre de servicio `ak-claude-token` (o en otro gestor de secretos / archivo `0600` fuera del repo). **Es una credencial (invariante 5): nunca en argv, logs, issues ni commits.** El worker no usa el `HOME` del usuario: cada corrida tiene uno vacío, así que el login llega solo por `CLAUDE_CODE_OAUTH_TOKEN` declarado en `AK_AGENT_ENV`. Al arrancar, el worker corre `claude auth status --json` con un `HOME` aislado y exige `authMethod` `oauth_token` (o `claude.ai`); si no, aborta.
+2. Token de la suscripción: correr una vez `claude setup-token` y guardarlo en `~/.config/agentkernel/claude.env` (fuera del repo, permisos `0600`, con una sola línea `CLAUDE_TOKEN=<token>`; asegurarse de pegarlo en una sola línea porque la terminal puede partirlo en dos al copiarlo). Como alternativa, se puede guardar en el llavero de macOS con el nombre de servicio `ak-claude-token`. **Es una credencial (invariante 5): nunca en argv, logs, issues ni commits.** El worker no usa el `HOME` del usuario: cada corrida tiene uno vacío, así que el login llega solo por `CLAUDE_CODE_OAUTH_TOKEN` declarado en `AK_AGENT_ENV`. Al arrancar, el worker corre `claude auth status --json` con un `HOME` aislado y exige `authMethod` `oauth_token` (o `claude.ai`); si no, aborta.
 3. Tabla de precios aprobada (`policies/prices.toml`, aprobada en D3 el 2026-10-16) y sin cambios sin commitear, para que `AK_PRICE_VERSION` coincida con la tabla usada.
 4. Preparar la imagen y la red del sandbox, y comprobar los requisitos previos (debe salir con 0): `just sandbox-build`, `just sandbox-net up` y `just preflight-real-run`.
 5. Lanzar con un tope bajo, la base migrada (`just migrate`, sin `AK_ADMIN_DATABASE_URL` en el entorno) y la ruta explícita del binario fijado en `infra/versions.toml`:
 
 ```bash
-# El token se carga desde el gestor de secretos, sin escribirlo en la terminal ni en el historial.
-export CLAUDE_CODE_OAUTH_TOKEN="$(security find-generic-password -s ak-claude-token -w)"
+# El token se carga desde el archivo fuera del repo, sin escribirlo en argv ni en el historial.
+export CLAUDE_CODE_OAUTH_TOKEN="$(sed -n 's/^CLAUDE_TOKEN=//p' "$HOME/.config/agentkernel/claude.env")"
+# Alternativa con el llavero de macOS:
+# export CLAUDE_CODE_OAUTH_TOKEN="$(security find-generic-password -s ak-claude-token -w)"
 AK_APP_DATABASE_URL=postgres://agentkernel_app:agentkernel_app@127.0.0.1:5433/agentkernel \
 AK_ENV=dev \
 AK_SANDBOX=docker AK_SANDBOX_NETWORK=ak-sandbox AK_SANDBOX_PROXY=http://ak-sandbox-egress:3128 \
