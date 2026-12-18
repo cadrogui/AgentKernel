@@ -261,8 +261,8 @@ pub struct WorkerConfig {
     /// Directorio raíz de espejos bare en el host (ADR-0074 §2): `AK_REPOS_DIR`. Sin valor por
     /// defecto; obligatorio si `repos` tiene al menos una entrada, y disjunto de `workspaces_dir`.
     pub repos_dir: Option<PathBuf>,
-    /// Tope de tiempo por operación `git` sobre el espejo (`AK_REPO_GIT_TIMEOUT_SECS`, 300,
-    /// 10..=3600; ADR-0074 §2).
+    /// Plazo total por llamada a `ensure_mirror` sobre el espejo (espera del candado y todas las
+    /// operaciones `git`; `AK_REPO_GIT_TIMEOUT_SECS`, 300, 10..=3600; ADR-0074 §2).
     pub repo_git_timeout: Duration,
 }
 

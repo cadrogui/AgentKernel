@@ -4,10 +4,12 @@
 //! `<AK_REPOS_DIR>/<dueño>/<repo>.git` con permisos `0700` y un candado al lado
 //! (`<repo>.lock`) para serializar actualizaciones entre hilos o procesos worker.
 //!
-//! Un solo camino crea y actualiza el espejo: `git init --bare` si no existe, seguido de
-//! `git fetch` con refspecs explícitos en línea de comandos (sin remoto configurado) y un
-//! refspec negativo `^refs/heads/ak/*` para reservar el espacio `refs/heads/ak/` a la
-//! plataforma (requiere git ≥ 2.29).
+//! Un solo camino crea y actualiza el espejo: `git init --bare` si `<espejo>/HEAD` no existe,
+//! seguido de `git --git-dir=<espejo> fetch --atomic --prune` con refspecs explícitos en línea de
+//! comandos (sin remoto configurado) y refspecs negativos `^refs/heads/ak` y `^refs/heads/ak/*`
+//! para reservar la rama `ak` y todo `refs/heads/ak/` a la plataforma (requiere git ≥ 2.36:
+//! refspecs negativos desde 2.29 y `--prune` dentro de la transacción `--atomic` desde 2.36). El
+//! plazo recibido es único para toda la llamada a `ensure_mirror`.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{DirBuilder, File, OpenOptions, Permissions, TryLockError};
@@ -107,7 +109,9 @@ pub fn ensure_mirror_with_git(
     let _lock = acquire_repo_lock(&lock_path, &entry.name, timeout, deadline)?;
 
     let mirror_path = owner_dir.join(format!("{repo}.git"));
-    let is_new = !mirror_path.exists();
+    // Un directorio vacío o a medias (sin `HEAD`) se trata como primera vez para poder
+    // inicializarlo o limpiarlo si falla.
+    let is_new = !mirror_path.join("HEAD").is_file();
 
     let result = sync_mirror(&mirror_path, is_new, entry, git_bin, timeout, deadline);
     if result.is_err() && is_new {
@@ -154,6 +158,9 @@ fn sync_mirror(
         })?;
     }
 
+    let mut git_dir_arg = OsString::from("--git-dir=");
+    git_dir_arg.push(mirror_path.as_os_str());
+
     let origin_arg: OsString = match &entry.origin {
         RepoOrigin::Local(path) => path.as_os_str().to_os_string(),
         RepoOrigin::Https(url) => OsString::from(url),
@@ -163,9 +170,9 @@ fn sync_mirror(
         "fetch",
         protocol,
         &[
-            OsStr::new("-C"),
-            mirror_path.as_os_str(),
+            git_dir_arg.as_os_str(),
             OsStr::new("fetch"),
+            OsStr::new("--atomic"),
             OsStr::new("--prune"),
             OsStr::new("--no-tags"),
             OsStr::new("--no-recurse-submodules"),
@@ -173,6 +180,7 @@ fn sync_mirror(
             origin_arg.as_os_str(),
             OsStr::new("+refs/heads/*:refs/heads/*"),
             OsStr::new("+refs/tags/*:refs/tags/*"),
+            OsStr::new("^refs/heads/ak"),
             OsStr::new("^refs/heads/ak/*"),
         ],
         timeout,
@@ -186,8 +194,7 @@ fn sync_mirror(
         "rev-parse",
         protocol,
         &[
-            OsStr::new("-C"),
-            mirror_path.as_os_str(),
+            git_dir_arg.as_os_str(),
             OsStr::new("rev-parse"),
             OsStr::new("--verify"),
             OsStr::new("--quiet"),
@@ -225,8 +232,7 @@ fn sync_mirror(
         "symbolic-ref",
         protocol,
         &[
-            OsStr::new("-C"),
-            mirror_path.as_os_str(),
+            git_dir_arg.as_os_str(),
             OsStr::new("symbolic-ref"),
             OsStr::new("HEAD"),
             OsStr::new(&head_ref),

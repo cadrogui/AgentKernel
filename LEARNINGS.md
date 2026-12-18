@@ -2262,3 +2262,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: un fixture que imita un formato externo se contrasta con una traza real en cuanto exista y cita la versión y la fecha de la evidencia.
 - Trigger: agregar o tocar un fixture de `crates/drivers/tests/fixtures/stream/`.
 - Aplicaciones: 2 (T-C05b: el fixture `success.jsonl` suma exacto por turno y la CLI real 2.1.292 informa salida parcial en los mensajes `assistant`; se agregó el fixture real `real_2_1_292_hola.jsonl`)
+
+### L-1006 · Invocar `git -C` sobre un directorio que puede no ser un repo descubre un repo en los directorios padre · 2026-12-18 · estado: ACTIVA
+- Síntoma: en T-07, `ensure_mirror` invocaba `fetch`, `rev-parse` y `symbolic-ref` con `git -C <espejo>`. Si `<espejo>` existía sin inicializar (p. ej. directorio vacío) y `AK_REPOS_DIR` colgaba de un checkout de git, git subía por los directorios padre y operaba sobre ESE repo, pudiendo pisar y podar sus ramas con `fetch --prune`.
+- Causa raíz: `-C <ruta>` solo cambia el directorio de trabajo antes de ejecutar el descubrimiento normal de git (que recorre hacia arriba buscando `.git`); no fija `GIT_DIR`.
+- Regla: todo comando `git` que opere sobre un directorio que puede no ser un repo válido (espejos bare, directorios gestionados por la plataforma) se invoca con `--git-dir=<ruta>` o `GIT_DIR`, nunca con `-C`.
+- Trigger: cualquier invocación de `git` desde Rust o scripts sobre una ruta de repo bare o un directorio bajo control de la plataforma.
+- Aplicaciones: 1
