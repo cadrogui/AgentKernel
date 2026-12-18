@@ -236,7 +236,7 @@ AK_WORKSPACES_DIR="$HOME/ak-workspaces" \
 
 En modo docker el token no aparece en argv ni en archivos (`-e CLAUDE_CODE_OAUTH_TOKEN` sin valor), pero sí en `docker inspect` mientras el contenedor existe (ADR-0019). Con `AK_SANDBOX=host` el directorio y el `HOME` de la corrida no son una frontera de seguridad. Los verificadores corren en el mismo sandbox que la corrida con menos privilegios y sin las credenciales del agente (E8-S1, ADR-0042). En docker, `settings.json` lleva el hook de RTK para Bash (E3-S3, ADR-0029: reescribe los comandos y rechaza `HOME=`, `XDG_*`, `RTK_*` y `env -i`), la guarda de lecturas para `Read` (E3-S6, ADR-0046) y el PEP para todas las herramientas (`*`, `/usr/local/bin/ak-pep`, E6-S5, ADR-0045, con `AK_POLICIES_DIR` y `AK_ENV`); al terminar la corrida `rtk gain` va a la traza y a `ledger_entries.rtk_bytes_saved`. En host no hay hooks (`settings.json` vacío) y el arranque lo avisa. La traza de cada corrida (redactada, con topes) se pide con `GET /v1/runs/{id}/trace`.
 
-Puntos verificados en la primera corrida (resultados y diferencias en `docs/evals/primera-corrida.md`):
+Lo observado el 2026-12-18 está en `docs/evals/primera-corrida.md`; quedan sin medir los subagentes (H28) y el ahorro de RTK. Qué revisar en una corrida real:
 
 - Modelo auxiliar que usa la CLI fijada (H2).
 - Tokens del prefijo del primer turno (≤ 15.000).
