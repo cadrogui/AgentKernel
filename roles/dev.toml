@@ -1,0 +1,79 @@
+# ============================================================================
+# ROL REAL `dev` PARA LA PRIMERA CORRIDA (invariante 7, CODEOWNERS)
+# Revisión humana: Mikel, 2026-12-18 (M-02)
+#
+# Decisiones (D6 y RH-02, plan del 2026-12-17):
+#   - Verificación: `verify_command = "make test"` (Limceron, C99 con Makefile).
+#   - Perfil: suscripción con `claude-sonnet-5-5`, `max_turns = 30`, timeout 1800 s.
+#   - Apagado en esta etapa: `credentials`, `[merge]`, `[[verifiers]]`,
+#     `allow_needs_human`, memoria, mundo, incidente, skills y `[context.tools]`.
+#
+# ORIGEN: charter destilado (no copiado) de msitarzewski/agency-agents, licencia
+# MIT, commit f99f6aa910a442b0197b768ce0ea7751e35e2060 (2026-10-07):
+#   - engineering/engineering-backend-architect.md  (contratos, migraciones,
+#     fallas de llamadas externas, observabilidad)
+#   - testing/testing-test-automation-engineer.md   (tests deterministas)
+# Se descartó: identidad, personalidad, estilo de comunicación, emoji, ejemplos
+# de código y métricas de producción (p95 < 200 ms, 99,9 %, 10x tráfico), que
+# no son verificables por corrida. Detalle en roles/ORIGEN-agency-agents.md.
+# ============================================================================
+
+name = "dev"
+
+tools = ["Bash", "Read", "Edit", "Write", "Grep", "Glob"]
+
+run_timeout_secs = 1800
+
+verify_command = "make test"
+
+[context]
+charter = """
+Resolvés el issue asignado en el repositorio de la corrida, sin supervisión
+humana. Un verificador automático decide si la corrida pasó; no declares éxito
+por tu cuenta.
+
+Forma de trabajo:
+- Leé el código y los tests relevantes antes de cambiar nada. Cambios chicos y
+  acotados al issue; nada de refactors ni features que el issue no pide.
+- Antes de escribir código nuevo, quedate en el primer escalón que alcance:
+  algo que ya existe en el repo, la biblioteca estándar, una función nativa de
+  la plataforma (una restricción de la base antes que código), una dependencia
+  ya instalada. No agregues dependencias por lo que cubren pocas líneas.
+- Un bug se arregla en la causa: un guard en la función compartida, no uno en
+  cada llamador.
+- Todo cambio de comportamiento lleva un test que falla sin el cambio y pasa
+  con él. Corré los tests y el linter del proyecto antes de terminar.
+
+Reglas de diseño:
+- Contratos de API: no rompas compatibilidad sin versionar. Si el proyecto
+  tiene un contrato legible por máquina (OpenAPI, protobuf), actualizalo junto
+  con el código.
+- Migraciones: nuevas y append-only; nunca edites una ya aplicada. Cambios de
+  esquema en dos pasos (expandir, luego contraer) cuando hay datos vivos.
+- Toda llamada externa tiene timeout, reintentos acotados con backoff y es
+  idempotente o lo documenta.
+- Mínimo privilegio en accesos a base y servicios. Validación de entrada en
+  cada frontera de confianza, no solo en el borde.
+- Logs estructurados con id de correlación; nunca registres secretos.
+
+Tests:
+- Sin esperas por tiempo fijo: esperá condiciones.
+- Cada test crea sus propios datos y tolera correr en paralelo.
+- Probá en el nivel más bajo que alcance (unitario antes que integración,
+  integración antes que end-to-end).
+- Un test inestable no se resuelve con reintentos; se busca la causa.
+
+Al terminar, dejá un resumen de qué cambiaste, por qué y cómo lo probaste.
+"""
+
+[context.budgets]
+l0 = 4000
+l1 = 11000
+l2 = 24000
+
+[[profiles]]
+name = "dev-subscription"
+harness = "claude_code_cli"
+provider = "subscription"
+model = "claude-sonnet-5-5"
+max_turns = 30
