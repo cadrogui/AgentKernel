@@ -14,6 +14,7 @@ pub mod experiments;
 mod memory;
 mod merge;
 pub mod model_router;
+pub mod repo;
 pub mod skills;
 pub mod spool;
 pub mod tools;

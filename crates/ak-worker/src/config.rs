@@ -2,7 +2,7 @@
 //! validan acá, antes de tocar la base: sin `AK_CLAUDE_BIN` explícito el worker no arranca.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use ak_domain::{
@@ -53,6 +53,9 @@ pub const DEFAULT_TOOL_GRACE: Duration = Duration::from_secs(300);
 const LONG_TOOLS_FILE: &str = "long_tools.toml";
 const OWN_LOOP_FILE: &str = "own_loop.toml";
 const MAX_RESUME_MAX_CONTEXT_TOKENS: u64 = 1_000_000;
+pub const DEFAULT_REPO_GIT_TIMEOUT_SECS: u64 = 300;
+const MIN_REPO_GIT_TIMEOUT_SECS: u64 = 10;
+const MAX_REPO_GIT_TIMEOUT_SECS: u64 = 3600;
 
 /// Variable que siempre pasa del worker al agente. `HOME` no: cada corrida tiene el suyo,
 /// vacío (`<run>/.home`), y el login llega por `CLAUDE_CODE_OAUTH_TOKEN` en `AK_AGENT_ENV`.
@@ -255,6 +258,12 @@ pub struct WorkerConfig {
     /// Registro de repositorios (ADR-0074 §1): `AK_REPOS_FILE` (por defecto
     /// `<AK_POLICIES_DIR>/repos.toml`, opcional y protegido).
     pub repos: ak_policy::repos::RepoRegistry,
+    /// Directorio raíz de espejos bare en el host (ADR-0074 §2): `AK_REPOS_DIR`. Sin valor por
+    /// defecto; obligatorio si `repos` tiene al menos una entrada, y disjunto de `workspaces_dir`.
+    pub repos_dir: Option<PathBuf>,
+    /// Tope de tiempo por operación `git` sobre el espejo (`AK_REPO_GIT_TIMEOUT_SECS`, 300,
+    /// 10..=3600; ADR-0074 §2).
+    pub repo_git_timeout: Duration,
 }
 
 impl WorkerConfig {
@@ -606,6 +615,25 @@ impl WorkerConfig {
         };
         let own_loop = load_own_loop(get("AK_OWN_LOOP_FILE"), &policies_dir)?;
         let repos = load_repos(get("AK_REPOS_FILE"), &policies_dir)?;
+        let repos_dir = match get("AK_REPOS_DIR") {
+            None => {
+                if repos.iter().next().is_some() {
+                    return Err(ConfigError::Missing("AK_REPOS_DIR"));
+                }
+                None
+            }
+            Some(raw) => Some(validate_repos_dir(raw, &workspaces_dir)?),
+        };
+        let repo_git_timeout_secs =
+            number("AK_REPO_GIT_TIMEOUT_SECS", DEFAULT_REPO_GIT_TIMEOUT_SECS)?;
+        if !(MIN_REPO_GIT_TIMEOUT_SECS..=MAX_REPO_GIT_TIMEOUT_SECS).contains(&repo_git_timeout_secs)
+        {
+            return Err(ConfigError::Invalid {
+                name: "AK_REPO_GIT_TIMEOUT_SECS",
+                value: repo_git_timeout_secs.to_string(),
+            });
+        }
+        let repo_git_timeout = Duration::from_secs(repo_git_timeout_secs);
         let experiments = match get("AK_EXPERIMENTS_FILE") {
             None => crate::experiments::Experiments::default(),
             Some(path) => crate::experiments::Experiments::load(std::path::Path::new(&path))
@@ -617,6 +645,8 @@ impl WorkerConfig {
         Ok(Self {
             experiments,
             repos,
+            repos_dir,
+            repo_git_timeout,
             tools,
             own_loop,
             resume_max_context_tokens,
@@ -754,6 +784,60 @@ fn valid_memory(value: &str) -> bool {
         .ok()
         .and_then(|n| n.checked_mul(factor))
         .is_some_and(|bytes| bytes >= 6 << 20)
+}
+
+fn validate_repos_dir(raw: String, workspaces_dir: &Path) -> Result<PathBuf, ConfigError> {
+    let path = PathBuf::from(&raw);
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(ConfigError::Invalid {
+            name: "AK_REPOS_DIR",
+            value: raw,
+        });
+    }
+    let norm_repos = lexical_absolute(&path).ok_or_else(|| ConfigError::Invalid {
+        name: "AK_REPOS_DIR",
+        value: raw.clone(),
+    })?;
+    let norm_workspaces = lexical_absolute(workspaces_dir).ok_or_else(|| ConfigError::Invalid {
+        name: "AK_REPOS_DIR",
+        value: raw.clone(),
+    })?;
+    if norm_repos.starts_with(&norm_workspaces) || norm_workspaces.starts_with(&norm_repos) {
+        return Err(ConfigError::Invalid {
+            name: "AK_REPOS_DIR",
+            value: raw,
+        });
+    }
+    Ok(path)
+}
+
+/// Normaliza una ruta de forma léxica a absoluta (sin `canonicalize`, porque el directorio puede
+/// no existir todavía). Si es relativa, la resuelve contra `current_dir` para que un
+/// `AK_WORKSPACES_DIR` relativo no esquive la comprobación de solapamiento.
+fn lexical_absolute(path: &Path) -> Option<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    normalized.pop();
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    Some(normalized)
 }
 
 #[cfg(test)]
@@ -1464,7 +1548,12 @@ default_branch = "main"
             ),
         )
         .unwrap();
-        let cfg = base(&[("AK_REPOS_FILE", valid_file.to_str().unwrap())]).unwrap();
+        let repos_dir = dir.path().join("mirrors");
+        let cfg = base(&[
+            ("AK_REPOS_FILE", valid_file.to_str().unwrap()),
+            ("AK_REPOS_DIR", repos_dir.to_str().unwrap()),
+        ])
+        .unwrap();
         assert!(cfg.repos.get("limceron-lang/limceron").is_some());
         assert!(cfg.repos.get("org/local").is_some());
 
@@ -1531,5 +1620,209 @@ default_branch = "main"
                 ..
             }
         ));
+    }
+}
+
+#[cfg(test)]
+mod repo_mirror_config_tests {
+    use super::*;
+
+    fn lookup<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            vars.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| (*v).to_owned())
+        }
+    }
+
+    fn base_vars<'a>(
+        policies_dir: &'a str,
+        extra: &[(&'a str, &'a str)],
+    ) -> Vec<(&'a str, &'a str)> {
+        let mut vars = vec![
+            ("AK_CLAUDE_BIN", "/opt/fake-claude"),
+            ("AK_ROLES_DIR", "/tmp/roles"),
+            ("AK_PRICE_VERSION", "abc123"),
+            ("AK_ENV", "dev"),
+            ("AK_SANDBOX", "host"),
+            ("AK_POLICIES_DIR", policies_dir),
+            ("AK_WORKSPACES_DIR", "/srv/ak/workspaces"),
+        ];
+        vars.extend_from_slice(extra);
+        vars
+    }
+
+    #[test]
+    fn repos_dir_optional_when_registry_empty_and_required_when_non_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let policies_dir = dir.path().join("policies");
+        std::fs::create_dir_all(&policies_dir).unwrap();
+        let policies_str = policies_dir.to_str().unwrap();
+
+        // Registro vacío sin AK_REPOS_DIR -> Ok(None).
+        let cfg = WorkerConfig::from_lookup(lookup(&base_vars(policies_str, &[]))).unwrap();
+        assert_eq!(cfg.repos_dir, None);
+
+        // Registro vacío con AK_REPOS_DIR válido -> Ok(Some(..)).
+        let cfg = WorkerConfig::from_lookup(lookup(&base_vars(
+            policies_str,
+            &[("AK_REPOS_DIR", "/srv/ak/repos")],
+        )))
+        .unwrap();
+        assert_eq!(cfg.repos_dir, Some(PathBuf::from("/srv/ak/repos")));
+
+        // Registro con al menos un repo y sin AK_REPOS_DIR -> Missing("AK_REPOS_DIR").
+        let repos_file = dir.path().join("repos.toml");
+        std::fs::write(
+            &repos_file,
+            "[repos.\"org/app\"]\norigin = \"https://github.com/org/app.git\"\ndefault_branch = \"main\"\n",
+        )
+        .unwrap();
+        let err = WorkerConfig::from_lookup(lookup(&base_vars(
+            policies_str,
+            &[("AK_REPOS_FILE", repos_file.to_str().unwrap())],
+        )))
+        .err()
+        .unwrap();
+        assert_eq!(err, ConfigError::Missing("AK_REPOS_DIR"));
+
+        // Con AK_REPOS_DIR válido -> Ok.
+        let cfg = WorkerConfig::from_lookup(lookup(&base_vars(
+            policies_str,
+            &[
+                ("AK_REPOS_FILE", repos_file.to_str().unwrap()),
+                ("AK_REPOS_DIR", "/srv/ak/repos"),
+            ],
+        )))
+        .unwrap();
+        assert_eq!(cfg.repos_dir, Some(PathBuf::from("/srv/ak/repos")));
+    }
+
+    #[test]
+    fn repos_dir_rejects_relative_parent_dir_and_workspaces_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let policies_dir = dir.path().join("policies");
+        std::fs::create_dir_all(&policies_dir).unwrap();
+        let policies_str = policies_dir.to_str().unwrap();
+
+        for bad in [
+            "repos",
+            "./repos",
+            "/srv/ak/repos/../other",
+            "/srv/ak/workspaces",
+            "/srv/ak/workspaces/mirrors",
+            "/srv/ak/workspaces/.",
+            "/srv/ak",
+            "/",
+        ] {
+            let err = WorkerConfig::from_lookup(lookup(&base_vars(
+                policies_str,
+                &[("AK_REPOS_DIR", bad)],
+            )))
+            .err()
+            .unwrap();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Invalid {
+                        name: "AK_REPOS_DIR",
+                        ..
+                    }
+                ),
+                "esperaba Invalid para {bad:?}, obtuve {err:?}"
+            );
+        }
+
+        // Prefijo de nombre similar pero directorio distinto -> válido.
+        let cfg = WorkerConfig::from_lookup(lookup(&base_vars(
+            policies_str,
+            &[("AK_REPOS_DIR", "/srv/ak/workspaces-mirrors")],
+        )))
+        .unwrap();
+        assert_eq!(
+            cfg.repos_dir,
+            Some(PathBuf::from("/srv/ak/workspaces-mirrors"))
+        );
+    }
+
+    #[test]
+    fn repos_dir_overlap_check_resolves_relative_workspaces_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let policies_dir = dir.path().join("policies");
+        std::fs::create_dir_all(&policies_dir).unwrap();
+        let policies_str = policies_dir.to_str().unwrap();
+
+        let cwd = std::env::current_dir().unwrap();
+        let rel_ws = "ak-rel-workspaces-check";
+        let abs_ws = cwd.join(rel_ws);
+        let inside_ws = abs_ws.join("mirrors");
+        let parent_of_ws = cwd.clone();
+
+        for bad in [
+            abs_ws.to_str().unwrap(),
+            inside_ws.to_str().unwrap(),
+            parent_of_ws.to_str().unwrap(),
+        ] {
+            let vars = vec![
+                ("AK_CLAUDE_BIN", "/opt/fake-claude"),
+                ("AK_ROLES_DIR", "/tmp/roles"),
+                ("AK_PRICE_VERSION", "abc123"),
+                ("AK_ENV", "dev"),
+                ("AK_SANDBOX", "host"),
+                ("AK_POLICIES_DIR", policies_str),
+                ("AK_WORKSPACES_DIR", rel_ws),
+                ("AK_REPOS_DIR", bad),
+            ];
+            let err = WorkerConfig::from_lookup(lookup(&vars)).err().unwrap();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Invalid {
+                        name: "AK_REPOS_DIR",
+                        ..
+                    }
+                ),
+                "esperaba Invalid para {bad:?} con workspaces relativo {rel_ws:?}, obtuve {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_git_timeout_default_bounds_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let policies_dir = dir.path().join("policies");
+        std::fs::create_dir_all(&policies_dir).unwrap();
+        let policies_str = policies_dir.to_str().unwrap();
+
+        let cfg = WorkerConfig::from_lookup(lookup(&base_vars(policies_str, &[]))).unwrap();
+        assert_eq!(cfg.repo_git_timeout, Duration::from_secs(300));
+
+        for (raw, expected) in [("10", 10), ("3600", 3600), ("120", 120)] {
+            let cfg = WorkerConfig::from_lookup(lookup(&base_vars(
+                policies_str,
+                &[("AK_REPO_GIT_TIMEOUT_SECS", raw)],
+            )))
+            .unwrap();
+            assert_eq!(cfg.repo_git_timeout, Duration::from_secs(expected));
+        }
+
+        for bad in ["0", "9", "3601", "-5", "abc"] {
+            let err = WorkerConfig::from_lookup(lookup(&base_vars(
+                policies_str,
+                &[("AK_REPO_GIT_TIMEOUT_SECS", bad)],
+            )))
+            .err()
+            .unwrap();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Invalid {
+                        name: "AK_REPO_GIT_TIMEOUT_SECS",
+                        ..
+                    }
+                ),
+                "esperaba Invalid para {bad:?}, obtuve {err:?}"
+            );
+        }
     }
 }

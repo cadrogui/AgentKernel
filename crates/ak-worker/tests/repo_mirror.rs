@@ -1,0 +1,572 @@
+//! Tests del espejo bare de repositorios en el host (T-07, ADR-0074 §2).
+//!
+//! Todos los repos de origen se arman desde Rust en un directorio temporal con `git` real
+//! del host y entorno endurecido (sin depender de `~/.gitconfig` ni salir a la red).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{OpenOptions, Permissions};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ak_policy::repos::{RepoEntry, RepoOrigin};
+use ak_worker::repo::{MAX_STDERR_BYTES, RepoMirrorError, ensure_mirror, ensure_mirror_with_git};
+use rustix::process::{Pid, test_kill_process};
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn git_cmd(dir: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            "-c",
+            "user.name=ak-test",
+            "-c",
+            "user.email=ak-test@example.invalid",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null());
+    cmd
+}
+
+fn git_ok(dir: &Path, args: &[&str]) -> String {
+    let out = git_cmd(dir, args).output().expect("ejecutar git");
+    assert!(
+        out.status.success(),
+        "git {args:?} falló (código {:?}): {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn write_file(dir: &Path, rel: &str, content: &str) {
+    let path = dir.join(rel);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, content).unwrap();
+}
+
+fn commit_file(repo: &Path, rel: &str, content: &str, msg: &str) -> String {
+    write_file(repo, rel, content);
+    git_ok(repo, &["add", rel]);
+    git_ok(repo, &["commit", "-q", "-m", msg]);
+    git_ok(repo, &["rev-parse", "HEAD"])
+}
+
+fn init_origin_repo(dir: &Path) -> String {
+    std::fs::create_dir_all(dir).unwrap();
+    git_ok(dir, &["init", "-q", "-b", "main"]);
+    let main_sha = commit_file(dir, "README.md", "uno\n", "inicial");
+    git_ok(dir, &["tag", "v0.1.0"]);
+    git_ok(dir, &["checkout", "-q", "-b", "feature/demo"]);
+    commit_file(dir, "feature.txt", "demo\n", "rama feature");
+    git_ok(dir, &["checkout", "-q", "main"]);
+    main_sha
+}
+
+fn local_entry(name: &str, origin: &Path, default_branch: &str) -> RepoEntry {
+    RepoEntry {
+        name: name.to_owned(),
+        origin: RepoOrigin::Local(origin.to_path_buf()),
+        default_branch: default_branch.to_owned(),
+        publish_credential: None,
+    }
+}
+
+fn write_executable_script(path: &Path, content: &str) {
+    std::fs::write(path, content).unwrap();
+    std::fs::set_permissions(path, Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn first_sync_creates_bare_mirror_with_refs_tags_head_no_remote_and_0700() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let repos_dir = tmp.path().join("mirrors");
+    let main_sha = init_origin_repo(&origin);
+
+    let entry = local_entry("acme/demo", &origin, "main");
+    let mirror = ensure_mirror(&repos_dir, &entry, DEFAULT_TIMEOUT).unwrap();
+
+    let expected_path = repos_dir.join("acme").join("demo.git");
+    assert_eq!(mirror.path, expected_path);
+    assert_eq!(mirror.default_commit, main_sha);
+
+    // Es bare.
+    assert_eq!(
+        git_ok(&mirror.path, &["rev-parse", "--is-bare-repository"]),
+        "true"
+    );
+    // HEAD apunta a la rama por defecto.
+    assert_eq!(
+        git_ok(&mirror.path, &["symbolic-ref", "HEAD"]),
+        "refs/heads/main"
+    );
+    // Trajo ramas y tags.
+    let refs = git_ok(
+        &mirror.path,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+    assert!(
+        refs.contains(&format!("refs/heads/main {main_sha}")),
+        "{refs}"
+    );
+    assert!(refs.contains("refs/heads/feature/demo "), "{refs}");
+    assert!(
+        refs.contains(&format!("refs/tags/v0.1.0 {main_sha}")),
+        "{refs}"
+    );
+    // Sin remoto configurado.
+    assert_eq!(git_ok(&mirror.path, &["remote"]), "");
+    // Permisos 0700 en el espejo y su directorio padre.
+    let mirror_mode = std::fs::metadata(&mirror.path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    let owner_mode = std::fs::metadata(repos_dir.join("acme"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mirror_mode, 0o700, "modo del espejo: {mirror_mode:o}");
+    assert_eq!(owner_mode, 0o700, "modo del dueño: {owner_mode:o}");
+}
+
+#[test]
+fn update_advances_prunes_preserves_ak_refs_and_ignores_origin_ak_branches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let repos_dir = tmp.path().join("mirrors");
+    let main_v1 = init_origin_repo(&origin);
+
+    let entry = local_entry("acme/demo", &origin, "main");
+    let mirror = ensure_mirror(&repos_dir, &entry, DEFAULT_TIMEOUT).unwrap();
+    assert_eq!(mirror.default_commit, main_v1);
+
+    // La plataforma crea refs/heads/ak/issue-1 en el espejo (T-09).
+    git_ok(
+        &mirror.path,
+        &["update-ref", "refs/heads/ak/issue-1", &main_v1],
+    );
+
+    // En el origen: nuevo commit en main, se borra feature/demo, y aparece una rama ak/x.
+    let main_v2 = commit_file(&origin, "README.md", "dos\n", "segundo commit");
+    git_ok(&origin, &["branch", "-D", "feature/demo"]);
+    git_ok(&origin, &["checkout", "-q", "-b", "ak/x"]);
+    commit_file(&origin, "hostile.txt", "no traer\n", "rama ak en origen");
+    git_ok(&origin, &["checkout", "-q", "main"]);
+
+    let updated = ensure_mirror(&repos_dir, &entry, DEFAULT_TIMEOUT).unwrap();
+    assert_eq!(updated.default_commit, main_v2);
+
+    let refs = git_ok(
+        &mirror.path,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+    assert!(
+        refs.contains(&format!("refs/heads/main {main_v2}")),
+        "{refs}"
+    );
+    assert!(!refs.contains("refs/heads/feature/demo"), "{refs}");
+    assert!(
+        refs.contains(&format!("refs/heads/ak/issue-1 {main_v1}")),
+        "refs/heads/ak/issue-1 debe sobrevivir intacta: {refs}"
+    );
+    assert!(
+        !refs.contains("refs/heads/ak/x"),
+        "ak/x del origen no debe traerse al espejo: {refs}"
+    );
+}
+
+#[test]
+fn first_sync_failure_leaves_no_half_mirror_and_recovers_once_origin_is_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let repos_dir = tmp.path().join("mirrors");
+    let entry = local_entry("acme/demo", &origin, "main");
+
+    // Origen inexistente en la primera llamada.
+    let err = ensure_mirror(&repos_dir, &entry, DEFAULT_TIMEOUT).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RepoMirrorError::GitFailed {
+                operation: "fetch",
+                exit_code: Some(_),
+                ref stderr,
+            } if !stderr.is_empty() && stderr.len() <= MAX_STDERR_BYTES
+        ),
+        "{err:?}"
+    );
+    let mirror_path = repos_dir.join("acme").join("demo.git");
+    assert!(
+        !mirror_path.exists(),
+        "no debe quedar espejo a medias tras fallar la primera vez"
+    );
+
+    // Con el origen ya creado, la llamada siguiente funciona.
+    let main_sha = init_origin_repo(&origin);
+    let mirror = ensure_mirror(&repos_dir, &entry, DEFAULT_TIMEOUT).unwrap();
+    assert_eq!(mirror.path, mirror_path);
+    assert_eq!(mirror.default_commit, main_sha);
+}
+
+#[test]
+fn update_failure_keeps_existing_mirror_refs_identical() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let repos_dir = tmp.path().join("mirrors");
+    init_origin_repo(&origin);
+
+    let entry = local_entry("acme/demo", &origin, "main");
+    let mirror = ensure_mirror(&repos_dir, &entry, DEFAULT_TIMEOUT).unwrap();
+    let refs_before = git_ok(
+        &mirror.path,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+
+    // Origen caído (borrado del disco).
+    std::fs::remove_dir_all(&origin).unwrap();
+    let err = ensure_mirror(&repos_dir, &entry, DEFAULT_TIMEOUT).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RepoMirrorError::GitFailed {
+                operation: "fetch",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+
+    let refs_after = git_ok(
+        &mirror.path,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+    assert_eq!(refs_before, refs_after);
+}
+
+#[test]
+fn missing_default_branch_returns_dedicated_error_and_leaves_no_mirror() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let repos_dir = tmp.path().join("mirrors");
+    init_origin_repo(&origin);
+
+    let entry = local_entry("acme/demo", &origin, "no-existe");
+    let err = ensure_mirror(&repos_dir, &entry, DEFAULT_TIMEOUT).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RepoMirrorError::MissingDefaultBranch { ref repo, ref branch }
+                if repo == "acme/demo" && branch == "no-existe"
+        ),
+        "{err:?}"
+    );
+    assert!(!repos_dir.join("acme").join("demo.git").exists());
+}
+
+#[test]
+fn hardened_git_invocation_passes_only_allowed_env_and_required_config_flags() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let repos_dir = tmp.path().join("mirrors");
+    let dump_local = tmp.path().join("dump-local.txt");
+    let dump_https = tmp.path().join("dump-https.txt");
+
+    // Usamos perl porque no agrega variables propias (`PWD`, `SHLVL`, `LC_CTYPE`, etc.) a `%ENV`.
+    let make_probe = |dump_path: &Path| {
+        format!(
+            "#!/usr/bin/perl\n\
+             use strict;\n\
+             use warnings;\n\
+             open my $fh, '>', '{}' or die $!;\n\
+             for my $k (sort keys %ENV) {{ print $fh \"ENV:$k=$ENV{{$k}}\\n\"; }}\n\
+             for my $a (@ARGV) {{ print $fh \"ARG:$a\\n\"; }}\n\
+             close $fh;\n\
+             print STDERR 'x' x 4096;\n\
+             print STDERR 'FINAL_MARKER';\n\
+             exit 17;\n",
+            dump_path.display()
+        )
+    };
+
+    let probe_local = tmp.path().join("probe-local.pl");
+    write_executable_script(&probe_local, &make_probe(&dump_local));
+
+    let entry_local = local_entry("acme/demo", &origin, "main");
+    let err = ensure_mirror_with_git(&repos_dir, &entry_local, DEFAULT_TIMEOUT, &probe_local)
+        .unwrap_err();
+    match err {
+        RepoMirrorError::GitFailed {
+            operation: "init",
+            exit_code: Some(17),
+            stderr,
+        } => {
+            assert!(stderr.len() <= MAX_STDERR_BYTES, "len={}", stderr.len());
+            assert!(stderr.ends_with("FINAL_MARKER"), "{stderr}");
+        }
+        other => panic!("esperaba GitFailed(17), obtuve {other:?}"),
+    }
+
+    let (env_local, args_local) = parse_probe_dump(&dump_local);
+    let mut expected_keys: BTreeSet<String> = [
+        "GIT_ALLOW_PROTOCOL",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_TERMINAL_PROMPT",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    if std::env::var_os("PATH").is_some() {
+        expected_keys.insert("PATH".to_owned());
+    }
+    let actual_keys: BTreeSet<String> = env_local.keys().cloned().collect();
+    assert_eq!(actual_keys, expected_keys);
+    assert_eq!(
+        env_local.get("GIT_CONFIG_NOSYSTEM").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        env_local.get("GIT_CONFIG_GLOBAL").map(String::as_str),
+        Some("/dev/null")
+    );
+    assert_eq!(
+        env_local.get("GIT_NO_REPLACE_OBJECTS").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        env_local.get("GIT_TERMINAL_PROMPT").map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        env_local.get("GIT_ALLOW_PROTOCOL").map(String::as_str),
+        Some("file")
+    );
+
+    assert_has_config_pair(&args_local, "core.hooksPath=/dev/null");
+    assert_has_config_pair(&args_local, "core.fsmonitor=false");
+    assert_has_config_pair(&args_local, "credential.helper=");
+
+    // Verificar también GIT_ALLOW_PROTOCOL=https y los flags de `fetch` sin salir a la red
+    // (el espejo ya existe como directorio, así que el probe recibe directamente `fetch`).
+    let probe_https = tmp.path().join("probe-https.pl");
+    write_executable_script(&probe_https, &make_probe(&dump_https));
+    std::fs::create_dir_all(repos_dir.join("acme").join("remote.git")).unwrap();
+    let entry_https = RepoEntry {
+        name: "acme/remote".to_owned(),
+        origin: RepoOrigin::Https("https://example.invalid/acme/remote.git".to_owned()),
+        default_branch: "main".to_owned(),
+        publish_credential: None,
+    };
+    let _ = ensure_mirror_with_git(&repos_dir, &entry_https, DEFAULT_TIMEOUT, &probe_https);
+    let (env_https, args_https) = parse_probe_dump(&dump_https);
+    assert_eq!(
+        env_https.keys().cloned().collect::<BTreeSet<_>>(),
+        expected_keys
+    );
+    assert_eq!(
+        env_https.get("GIT_ALLOW_PROTOCOL").map(String::as_str),
+        Some("https")
+    );
+    assert_has_config_pair(&args_https, "core.hooksPath=/dev/null");
+    assert_has_config_pair(&args_https, "core.fsmonitor=false");
+    assert_has_config_pair(&args_https, "credential.helper=");
+    assert!(args_https.iter().any(|a| a == "fetch"), "{args_https:?}");
+    assert!(args_https.iter().any(|a| a == "--prune"), "{args_https:?}");
+    assert!(
+        args_https.iter().any(|a| a == "--no-tags"),
+        "{args_https:?}"
+    );
+    assert!(
+        args_https.iter().any(|a| a == "--no-recurse-submodules"),
+        "{args_https:?}"
+    );
+    assert!(
+        args_https.iter().any(|a| a == "^refs/heads/ak/*"),
+        "{args_https:?}"
+    );
+}
+
+fn parse_probe_dump(path: &Path) -> (BTreeMap<String, String>, Vec<String>) {
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut env = BTreeMap::new();
+    let mut args = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("ENV:") {
+            let (k, v) = rest.split_once('=').unwrap();
+            env.insert(k.to_owned(), v.to_owned());
+        } else if let Some(arg) = line.strip_prefix("ARG:") {
+            args.push(arg.to_owned());
+        }
+    }
+    (env, args)
+}
+
+fn assert_has_config_pair(args: &[String], expected: &str) {
+    let found = args.windows(2).any(|w| w[0] == "-c" && w[1] == expected);
+    assert!(found, "falta -c {expected} en {args:?}");
+}
+
+#[test]
+fn timeout_kills_process_and_descendants_in_process_group() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let repos_dir = tmp.path().join("mirrors");
+    let pids_file = tmp.path().join("pids.txt");
+    let pids_tmp = tmp.path().join("pids.tmp");
+
+    // Lanza un hijo (`sleep 300`), publica ambos PIDs de forma atómica y espera.
+    let hang_script = tmp.path().join("hang-git.sh");
+    write_executable_script(
+        &hang_script,
+        &format!(
+            "#!/bin/sh\n\
+             sleep 300 &\n\
+             child=$!\n\
+             printf '%s %s\\n' \"$$\" \"$child\" > '{}'\n\
+             mv '{}' '{}'\n\
+             wait\n",
+            pids_tmp.display(),
+            pids_tmp.display(),
+            pids_file.display()
+        ),
+    );
+
+    let entry = local_entry("acme/hang", &origin, "main");
+    let repos_dir_bg = repos_dir.clone();
+    let hang_script_bg = hang_script.clone();
+    let handle = thread::spawn(move || {
+        ensure_mirror_with_git(
+            &repos_dir_bg,
+            &entry,
+            Duration::from_secs(1),
+            &hang_script_bg,
+        )
+    });
+
+    // Esperamos el hito (el archivo de PIDs) antes de chequear la muerte tras el plazo.
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while !pids_file.exists() {
+        assert!(
+            Instant::now() < wait_deadline,
+            "el script de prueba no escribió su archivo de PIDs a tiempo"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let content = std::fs::read_to_string(&pids_file).unwrap();
+    let mut parts = content.split_whitespace();
+    let parent_pid: i32 = parts.next().unwrap().parse().unwrap();
+    let child_pid: i32 = parts.next().unwrap().parse().unwrap();
+
+    let err = handle.join().unwrap().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RepoMirrorError::Timeout {
+                operation: "init",
+                timeout,
+            } if timeout == Duration::from_secs(1)
+        ),
+        "{err:?}"
+    );
+
+    // Ni el proceso ni su hijo pueden quedar vivos.
+    let p1 = Pid::from_raw(parent_pid).unwrap();
+    let p2 = Pid::from_raw(child_pid).unwrap();
+    assert!(
+        test_kill_process(p1).is_err(),
+        "el proceso padre {parent_pid} siguió vivo tras el timeout"
+    );
+    assert!(
+        test_kill_process(p2).is_err(),
+        "el proceso hijo {child_pid} siguió vivo tras el timeout"
+    );
+    // Sin espejo a medias.
+    assert!(!repos_dir.join("acme").join("hang.git").exists());
+}
+
+#[test]
+fn per_repo_lock_serializes_concurrent_calls_and_times_out_when_held() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let repos_dir = tmp.path().join("mirrors");
+    let main_sha = init_origin_repo(&origin);
+
+    let entry = Arc::new(local_entry("acme/demo", &origin, "main"));
+
+    // Dos llamadas concurrentes sobre el mismo repo terminan bien las dos.
+    let r1 = repos_dir.clone();
+    let e1 = Arc::clone(&entry);
+    let t1 = thread::spawn(move || ensure_mirror(&r1, &e1, DEFAULT_TIMEOUT));
+
+    let r2 = repos_dir.clone();
+    let e2 = Arc::clone(&entry);
+    let t2 = thread::spawn(move || ensure_mirror(&r2, &e2, DEFAULT_TIMEOUT));
+
+    let m1 = t1.join().unwrap().unwrap();
+    let m2 = t2.join().unwrap().unwrap();
+    assert_eq!(m1.default_commit, main_sha);
+    assert_eq!(m2.default_commit, main_sha);
+    assert_eq!(m1.path, m2.path);
+
+    // Nuevo commit en el origen, pero el test toma el candado antes de llamar a ensure_mirror.
+    let _main_v2 = commit_file(&origin, "README.md", "bloqueado\n", "commit bajo candado");
+    let refs_before = git_ok(
+        &m1.path,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+
+    let lock_path = repos_dir.join("acme").join("demo.lock");
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.try_lock().unwrap();
+
+    let err = ensure_mirror(&repos_dir, &entry, Duration::from_millis(150)).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RepoMirrorError::LockTimeout { ref repo, timeout }
+                if repo == "acme/demo" && timeout == Duration::from_millis(150)
+        ),
+        "{err:?}"
+    );
+
+    // El espejo no se tocó mientras el candado estuvo tomado.
+    let refs_after = git_ok(
+        &m1.path,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+    assert_eq!(refs_before, refs_after);
+
+    drop(lock_file);
+}

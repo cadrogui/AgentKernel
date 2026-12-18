@@ -29,6 +29,7 @@ La plataforma —nunca el agente— gestiona el ciclo de vida completo del repos
 - El worker mantiene un espejo bare (`git clone --mirror` / `git fetch --prune`) por repo registrado bajo `AK_REPOS_DIR`, fuera de `AK_WORKSPACES_DIR` y nunca montado en ningún contenedor.
 - Toda operación `git` sobre el espejo corre endurecida: `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `-c core.hooksPath=/dev/null`, `GIT_NO_REPLACE_OBJECTS=1`, `-c core.fsmonitor=false`, entorno sin `GIT_*` heredadas y tope de tiempo explícito.
 - Las operaciones sobre un mismo espejo se serializan con un candado por repo. Si `ensure_mirror` falla (p. ej. origen caído), el error queda registrado y la corrida no se lanza.
+- **Nota de implementación (2026-12-18, T-07):** en lugar de `git clone --mirror`, el espejo se crea y actualiza por un único camino: `git init --bare` si no existe, seguido de `git fetch --prune --no-tags --no-recurse-submodules` con la URL del origen y refspecs explícitos en la línea de comandos (`+refs/heads/*:refs/heads/*`, `+refs/tags/*:refs/tags/*` y el refspec negativo `^refs/heads/ak/*`), sin guardar ningún remoto configurado en el espejo. Motivo: con el refspec de espejo completo de `clone --mirror`, `fetch --prune` borraría las ramas `refs/heads/ak/issue-<id>` que la plataforma guarda en el espejo (§4) antes de publicar; el refspec negativo reserva `refs/heads/ak/*` para la plataforma (ni se poda en actualizaciones ni se importa desde el origen) y requiere `git ≥ 2.29`.
 
 ### 3. Directorio de la corrida (`fresh` y rama por issue)
 
