@@ -206,6 +206,31 @@ fn role_drafts_from_agency_agents_are_loadable() {
 }
 
 #[test]
+fn real_dev_role_is_loadable_with_decided_settings() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../roles/dev.toml");
+    let role = factory_for(internal_tenant(), "subscription")
+        .load_role_file(&path)
+        .unwrap();
+    assert_eq!(role.name, "dev");
+    assert_eq!(role.run_timeout, Some(std::time::Duration::from_secs(1800)));
+    assert_eq!(role.verify_command.as_deref(), Some("make test"));
+    assert!(role.credentials.is_empty());
+    assert!(!role.agent.allow_needs_human);
+    assert_eq!(role.profiles.len(), 1);
+    let profile = role.profiles[0].spec();
+    assert_eq!(profile.name, "dev-subscription");
+    assert_eq!(profile.harness, HarnessKind::ClaudeCodeCli);
+    assert_eq!(profile.provider, ProviderKind::Subscription);
+    assert_eq!(profile.model, "claude-sonnet-5-5");
+    assert_eq!(profile.max_turns, 30);
+    assert_eq!(
+        profile.tools,
+        vec!["Bash", "Read", "Edit", "Write", "Grep", "Glob"]
+    );
+    assert!(profile.api_key_credential.is_none());
+}
+
+#[test]
 fn role_without_worker_fields_keeps_defaults_and_zero_timeout_is_rejected() {
     let role = factory_for(internal_tenant(), "subscription")
         .load_role_file(&fixtures().join("roles/dev_subscription.toml"))

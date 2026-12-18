@@ -105,6 +105,7 @@ fn default_roles_compile_l0_plus_l1_within_15k() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let roles = [
         root.join("crates/ak-worker/tests/fixtures/roles/dev.toml"),
+        root.join("roles/dev.toml"),
         root.join("roles/demo.toml.example"),
         root.join("roles/dev.toml.example"),
         root.join("roles/sre.toml.example"),

@@ -5016,4 +5016,67 @@ mod pep_log_tests {
         let out = super::redact_json(&redactor, &value).unwrap();
         assert_eq!(out["subject"], "git clone https://x:***@h/r");
     }
+
+    /// T-03 (RH-02): el camino completo de carga de roles del worker (descubrimiento `*.toml`,
+    /// fábrica, `RoleContext::load_file` / `parse_with_skills`, verificadores, merge y
+    /// `ContextCompiler::check_role`) acepta el rol real `roles/dev.toml`.
+    #[test]
+    fn worker_role_loading_accepts_real_dev_role() {
+        use std::path::{Path, PathBuf};
+        use std::sync::Arc;
+
+        use ak_context::{ContextCompiler, LayerBudgets, RoleContext, ToolSearch};
+        use ak_domain::TenantId;
+        use ak_drivers::{ExecutionPort, FactoryConfig, HostLauncher, ProfileFactory, SandboxEnv};
+
+        let roles_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../roles");
+        let paths = super::role_files(&roles_dir).unwrap();
+        let dev_path = paths
+            .iter()
+            .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("dev.toml"))
+            .expect("roles/dev.toml descubierto por role_files");
+
+        let factory = ProfileFactory::new(FactoryConfig {
+            tenant: TenantId::INTERNAL,
+            internal_tenant: TenantId::INTERNAL,
+            claude_bin: PathBuf::from("/usr/bin/true"),
+            launcher: Arc::new(HostLauncher),
+            probe_env: SandboxEnv::new().with("CLAUDE_CODE_OAUTH_TOKEN", "test"),
+            allowed_env: Vec::new(),
+            own_loop: Default::default(),
+        });
+        let role = factory.load_role_file(dev_path).unwrap();
+        assert_eq!(role.name, "dev");
+
+        let context = RoleContext::load_file(dev_path).unwrap();
+        assert_eq!(context.name, "dev");
+        assert_eq!(context.budgets, LayerBudgets::default());
+        assert!(!context.allow_needs_human);
+        assert!(!context.memory);
+        assert!(!context.world);
+        assert!(!context.incident);
+        assert!(context.skills.is_empty());
+        assert!(context.tool_selection.is_none());
+
+        let verifiers = ak_verifiers::load_role_file(dev_path).unwrap();
+        assert!(verifiers.is_empty());
+        assert!(
+            ak_verifiers::merge::load_role_merge(dev_path, &verifiers)
+                .unwrap()
+                .is_none()
+        );
+
+        let compiler = ContextCompiler::standard();
+        let pinned = compiler.check_role(&context).unwrap();
+        assert!(pinned.layer.tokens > 0);
+        assert!(pinned.layer.tokens <= context.budgets.l0);
+
+        for profile in &role.profiles {
+            let plan = context.tool_plan(ToolSearch::from_capability(
+                profile.capabilities().tool_search,
+            ));
+            assert_eq!(plan.loaded.len(), 6);
+            assert!(plan.deferred.is_empty());
+        }
+    }
 }
