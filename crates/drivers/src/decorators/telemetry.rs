@@ -43,14 +43,15 @@ impl<P: ExecutionPort> ExecutionPort for TelemetryDecorator<P> {
             tracing::warn!(run_id = %request.run_id, "la suma por turno no coincide con el total informado por la CLI");
         }
         let t = result.usage.turn_total();
+        let logged = result.usage.reported_main_loop.unwrap_or(t);
         tracing::info!(
             run_id = %request.run_id,
             outcome = %result.outcome,
             turns = result.usage.turns.len(),
-            input = t.input,
-            cache_write = t.cache_write(),
-            cache_read = t.cache_read,
-            output = t.output,
+            input = logged.input,
+            cache_write = logged.cache_write(),
+            cache_read = logged.cache_read,
+            output = logged.output,
             "corrida terminada"
         );
         let prompt = t.input + t.cache_write() + t.cache_read;

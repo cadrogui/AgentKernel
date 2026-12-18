@@ -135,8 +135,9 @@ impl RunUsage {
             .fold(TokenCounts::default(), |acc, t| acc + t.counts)
     }
 
-    /// `true` si la suma por turno coincide con el total informado; `None` si no hubo
-    /// total (corrida cortada).
+    /// `true` si la suma por turno concuerda con el total informado; `None` si no hubo
+    /// total (corrida cortada). En la CLI real `usage.output_tokens` de cada `assistant` es
+    /// parcial y el total final llega en `result`, así que la salida por turno es cota inferior.
     pub fn matches_reported(&self) -> Option<bool> {
         let reported = self.reported_main_loop?;
         let sum = self.turn_total();
@@ -145,7 +146,7 @@ impl RunUsage {
             reported.input == sum.input
                 && reported.cache_write() == sum.cache_write()
                 && reported.cache_read == sum.cache_read
-                && reported.output == sum.output,
+                && reported.output >= sum.output,
         )
     }
 
@@ -384,5 +385,53 @@ mod tests {
             gain(MAX_RTK_BYTES_SAVED, MAX_RTK_BYTES_SAVED / 4).bytes_saved(),
             Some(MAX_RTK_BYTES_SAVED)
         );
+    }
+
+    #[test]
+    fn matches_reported_treats_turn_output_as_lower_bound() {
+        let with_reported = |reported: Option<TokenCounts>| RunUsage {
+            turns: vec![
+                TurnUsage {
+                    message_id: "m1".into(),
+                    model: "m".into(),
+                    counts: counts(2, 0, 6_093, 0, 16),
+                },
+                TurnUsage {
+                    message_id: "m2".into(),
+                    model: "m".into(),
+                    counts: counts(2, 0, 143, 6_093, 118),
+                },
+            ],
+            reported_main_loop: reported,
+            ..Default::default()
+        };
+
+        // Salida informada mayor que la suma por turno (caso real de la CLI).
+        assert_eq!(
+            with_reported(Some(counts(4, 6_236, 0, 6_093, 198))).matches_reported(),
+            Some(true)
+        );
+        // Salida informada menor que la suma por turno: inconsistencia real.
+        assert_eq!(
+            with_reported(Some(counts(4, 6_236, 0, 6_093, 133))).matches_reported(),
+            Some(false)
+        );
+        // Entrada distinta.
+        assert_eq!(
+            with_reported(Some(counts(5, 6_236, 0, 6_093, 198))).matches_reported(),
+            Some(false)
+        );
+        // Lectura de cache distinta.
+        assert_eq!(
+            with_reported(Some(counts(4, 6_236, 0, 6_092, 198))).matches_reported(),
+            Some(false)
+        );
+        // Escritura de cache distinta.
+        assert_eq!(
+            with_reported(Some(counts(4, 6_235, 0, 6_093, 198))).matches_reported(),
+            Some(false)
+        );
+        // Sin total informado (corrida cortada).
+        assert_eq!(with_reported(None).matches_reported(), None);
     }
 }

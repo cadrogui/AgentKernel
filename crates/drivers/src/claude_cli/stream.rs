@@ -1305,4 +1305,53 @@ mod tests {
         assert_eq!(q.utilization.map(Utilization::get), Some(1.0));
         assert_eq!(q.resets_at.map(|t| t.timestamp()), Some(1_797_933_600));
     }
+
+    /// Evidencia real (L-1005): traza de la CLI 2.1.292 capturada el 2026-12-18
+    /// (`docs/evals/primera-corrida.md`, corrida `af57ca25-e46c-425f-9e96-87dd93153df2`,
+    /// sin la línea `ak_rtk_gain` del relay).
+    #[test]
+    fn real_cli_2_1_292_trace_parses_partial_turn_output_and_quota() {
+        let raw = include_str!("../../tests/fixtures/stream/real_2_1_292_hola.jsonl");
+        let lines: Vec<&str> = raw.lines().collect();
+        let parsed = parse(&lines);
+
+        assert_eq!(parsed.outcome, RunOutcome::Completed);
+        assert_eq!(parsed.num_turns, Some(2));
+        assert_eq!(parsed.usage.turns.len(), 2);
+        // Los turnos informan salida parcial (16 + 118 = 134); `result` trae el total (198).
+        assert_eq!(parsed.usage.turn_total().output, 134);
+        assert_eq!(parsed.usage.matches_reported(), Some(true));
+        let reported = parsed
+            .usage
+            .reported_main_loop
+            .expect("result.usage presente");
+        assert_eq!(reported.output, 198);
+
+        let ctx = crate::usage::LedgerContext {
+            tenant_id: ak_domain::TenantId::from_uuid(Default::default()),
+            run_id: ak_domain::RunId::from_uuid(Default::default()),
+            role: "dev".into(),
+            profile: "dev-subscription".into(),
+            provider: "subscription".into(),
+            default_model: "claude-sonnet-5-5".into(),
+            provider_cost_micros: Some(0),
+        };
+        let drafts = crate::usage::ledger_drafts(&ctx, &parsed.usage);
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].model, "claude-sonnet-5-5");
+        assert_eq!(drafts[0].usage.input_tokens, 4);
+        assert_eq!(drafts[0].usage.cache_write_tokens, 6_236);
+        assert_eq!(
+            drafts[0].usage.cache_write_ttl,
+            ak_domain::CacheTtl::OneHour
+        );
+        assert_eq!(drafts[0].usage.cache_read_tokens, 6_093);
+        assert_eq!(drafts[0].usage.output_tokens, 198);
+
+        assert_eq!(parsed.usage.quota.len(), 1);
+        let q = &parsed.usage.quota[0];
+        assert_eq!(q.limit_type, "seven_day");
+        assert_eq!(q.status, QuotaStatus::Allowed);
+        assert_eq!(q.utilization.map(Utilization::get), Some(0.05));
+    }
 }

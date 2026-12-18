@@ -2261,4 +2261,4 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: el fixture se escribió desde la documentación, sin una traza real que lo respaldara.
 - Regla: un fixture que imita un formato externo se contrasta con una traza real en cuanto exista y cita la versión y la fecha de la evidencia.
 - Trigger: agregar o tocar un fixture de `crates/drivers/tests/fixtures/stream/`.
-- Aplicaciones: 1
+- Aplicaciones: 2 (T-C05b: el fixture `success.jsonl` suma exacto por turno y la CLI real 2.1.292 informa salida parcial en los mensajes `assistant`; se agregó el fixture real `real_2_1_292_hola.jsonl`)
