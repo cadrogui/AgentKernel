@@ -97,7 +97,7 @@ Decisiones tomadas por delegación que amplían lo que un agente hace sin un hum
 | H33 | GitLab | DECIDIDO | RH-27 |
 | H34 | Router de modelos y experimentos | DECIDIDO | RH-28 |
 | H35 | La guarda de presupuesto cuenta la salida de menos | DECIDIDO (ratificar) | — |
-| H36 | Limceron no compila en Linux | MIKEL | — |
+| H36 | Limceron no compila en Linux | DECIDIDO (ratificar) | — |
 | H11 | Umbrales de cuota y Telegram | MIKEL | RH-12 |
 | H12 | Salida `needs_human` | DECIDIDO | — |
 | H13 | Failover crítico a la API | DECIDIDO | RH-25 |
@@ -476,12 +476,12 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 - **Verificado:** en las dos corridas reales del 2026-12-18 los turnos sumaron 134 y 177 tokens de salida contra 198 y 269 informados al final (entre 32 % y 34 % menos). El ledger asienta el total correcto (`docs/evals/primera-corrida.md`, `docs/reference/claude-code-headless.md`).
 - **Resolución:** se acepta por ahora. El presupuesto que decide si se lanza la corrida siguiente sale del ledger, que es exacto; el margen de error es solo el corte a mitad de una corrida. Se mide en la auditoría de Limceron. Si dices que no: hay que pedirle a la CLI los mensajes parciales (`--include-partial-messages`), que agranda la traza, y es una tarea nueva antes de la corrida sostenida.
 
-#### H36 · Limceron no compila en Linux — MIKEL
+#### H36 · Limceron no compila en Linux — DECIDIDO (ratificar)
 
 - **Qué es:** `make test` de Limceron falla dentro del sandbox (Debian, GCC 14). El rol `dev` verifica con `make test`, así que hoy ningún issue de Limceron podría cerrarse por el verificador.
 - **Verificado (2026-12-18, copia de `ca60296`, sin red, usuario `agent`):** unos 52 errores en 7 archivos (`src/ir_emit_arm64.c`, `main.c`, `wit_load.c`, `codegen.c`, `lsp.c`, `typecheck.c`, `package.c`). Dos causas: con `-std=c99` glibc oculta `popen`, `pclose`, `realpath` y `PATH_MAX`; y GCC da avisos que el compilador de la Mac no da (`-Wformat-truncation`, variables sin usar, una sin inicializar) y el Makefile los trata como error. El repo no tiene CI. La imagen sí compila C: lo prueba `sandbox-verify`.
 - **Opciones:** (a) que sea el primer issue de desarrollo de la plataforma sobre Limceron, con objetivo medible `make test` sale con 0 en la imagen; necesita antes el ciclo de vida del repo (T-05 a T-09) y no bloquea la auditoría de solo lectura. (b) Mikel lo corrige a mano en Limceron antes. (c) Cambiar el comando de verificación del rol `dev` mientras tanto (archivo protegido).
-- **Recomendación:** (a). Es un trabajo real, acotado y verificable, que es justo lo que hay que medir.
+- **Resolución:** (a). El coordinador la recomendó y Mikel respondió "ok" el 2026-12-18 a la pregunta conjunta (opción de H36 y lanzar T-05), sin nombrar la opción; se toma como aceptación de la recomendada y queda para ratificar. Será el primer issue de desarrollo sobre Limceron cuando esté el ciclo de vida del repo (T-05 a T-09). Si dices que no: indicar (b) o (c).
 
 #### H11 · Umbrales de cuota y Telegram — MIKEL
 
