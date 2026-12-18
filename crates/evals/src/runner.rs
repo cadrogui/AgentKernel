@@ -375,6 +375,7 @@ async fn run_case(
         max_pending_reentries: 3,
         priority: 0,
         objective_id: None,
+        repo: None,
         channel: "evals",
         requested_by: format!("ak-evals:{}", case.id),
         event_id: EventId::from_uuid(uuid::Uuid::now_v7()),

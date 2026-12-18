@@ -64,6 +64,7 @@ impl Api {
         let router = ak_api::router(ApiState {
             pool: app.clone(),
             roles: Arc::from(Vec::new()),
+            repos: Arc::default(),
             operator: None,
             traces: None,
         })

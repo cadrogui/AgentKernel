@@ -61,6 +61,10 @@ struct Env {
 
 impl Env {
     async fn new(pool: &PgPool) -> Self {
+        Self::with_repos(pool, ak_policy::repos::RepoRegistry::default()).await
+    }
+
+    async fn with_repos(pool: &PgPool, repos: ak_policy::repos::RepoRegistry) -> Self {
         let app_options = ak_store::app_options_for(&pool.connect_options()).unwrap();
         let app = ak_store::connect_with(app_options, 4).await.unwrap();
         let admin_options = ak_store::admin_options_for(&pool.connect_options()).unwrap();
@@ -69,6 +73,7 @@ impl Env {
         let router = ak_api::router(ApiState {
             pool: app,
             roles: Arc::from(Vec::new()),
+            repos: Arc::new(repos),
             traces: None,
             operator: Some(pool.clone()),
         });
@@ -167,6 +172,7 @@ async fn new_issue(pool: &PgPool, tenant: TenantId, title: &str) -> IssueRecord 
             max_pending_reentries: 3,
             priority: 0,
             objective_id: None,
+            repo: None,
             channel: "test",
             requested_by: "test".into(),
             event_id: EventId::from_uuid(Uuid::now_v7()),
@@ -1927,4 +1933,67 @@ async fn world_reads_nodes_deploys_and_incidents(pool: PgPool) {
     env.api(Some("ak_x_y"), &["world", "last-healthy", "api"])
         .await
         .expect(EXIT_UNAUTHENTICATED);
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn issue_create_repo_accepted_when_registered_and_exits_2_otherwise(pool: PgPool) {
+    let repos = ak_policy::repos::RepoRegistry::parse(
+        r#"
+[repos."limceron-lang/limceron"]
+origin = "https://github.com/limceron-lang/limceron.git"
+default_branch = "main"
+"#,
+    )
+    .unwrap();
+    let env = Env::with_repos(&pool, repos).await;
+    let operate = env.key("ana", &[Scope::Operate]).await;
+
+    let ok = env
+        .api(
+            Some(&operate),
+            &[
+                "issue",
+                "create",
+                "--role",
+                "dev",
+                "--title",
+                "Con repo registrado",
+                "--repo",
+                "limceron-lang/limceron",
+                "--json",
+            ],
+        )
+        .await;
+    let created = ok.expect(EXIT_OK).json();
+    let id: Uuid = created["id"].as_str().unwrap().parse().unwrap();
+    let subject: Value = sqlx::query_scalar(
+        "SELECT e.subject FROM events e JOIN issues i ON i.created_from_event = e.id WHERE i.id = $1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(subject["repo"], "limceron-lang/limceron");
+
+    let bad = env
+        .api(
+            Some(&operate),
+            &[
+                "issue",
+                "create",
+                "--role",
+                "dev",
+                "--title",
+                "Con repo desconocido",
+                "--repo",
+                "otra-org/desconocido",
+            ],
+        )
+        .await;
+    bad.expect(EXIT_USAGE);
+    assert!(
+        bad.stderr.contains("otra-org/desconocido"),
+        "stderr: {}",
+        bad.stderr
+    );
 }

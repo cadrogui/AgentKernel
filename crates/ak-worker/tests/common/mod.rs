@@ -178,6 +178,7 @@ pub async fn new_issue_for(
         max_pending_reentries: 3,
         priority: 0,
         objective_id,
+        repo: None,
         channel: "akctl",
         requested_by: "test".to_owned(),
         event_id: EventId::from_uuid(uuid::Uuid::now_v7()),

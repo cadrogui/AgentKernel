@@ -234,6 +234,10 @@ pub struct CreateIssue {
     /// Objetivo al que contribuye (E8-S3): activo y del mismo tenant.
     #[serde(default)]
     pub objective_id: Option<Uuid>,
+    /// Repositorio gestionado (`dueño/repo`, ADR-0074 §1): debe existir en el registro de
+    /// repositorios del server (`AK_REPOS_FILE`).
+    #[serde(default)]
+    pub repo: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]

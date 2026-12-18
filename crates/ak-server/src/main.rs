@@ -110,6 +110,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
             .unwrap_or_else(|| "policies".to_owned()),
     );
     let policy = ak_policy::PolicyEngine::load_dir(&policies_dir)?;
+    // Registro de repositorios (ADR-0074 §1): mismo cargador que el worker.
+    let repos_file = std::env::var("AK_REPOS_FILE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from);
+    let repos = ak_policy::repos::RepoRegistry::load(repos_file.as_deref(), &policies_dir)
+        .map_err(|e| format!("AK_REPOS_FILE: {e}"))?;
     // Trazas de corridas (E3-S5): el mismo directorio que AK_TRACES_DIR del worker.
     let traces: Option<Arc<dyn ObjectStore>> = match std::env::var("AK_TRACES_DIR") {
         Ok(dir) if !dir.trim().is_empty() => Some(Arc::new(FsObjectStore::open(dir)?)),
@@ -194,7 +201,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
     tracing::info!(%addr, "ak-server escuchando");
     axum::serve(
         listener,
-        ak_telemetry::with_observability(app(pool, roles, ingress, traces, operator), metrics),
+        ak_telemetry::with_observability(
+            app(pool, roles, repos, ingress, traces, operator),
+            metrics,
+        ),
     )
     .with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;
@@ -502,6 +512,7 @@ fn spawn_bus(
 fn app(
     pool: PgPool,
     roles: Vec<ak_api::dto::Role>,
+    repos: ak_policy::repos::RepoRegistry,
     ingress: IngressConfig,
     traces: Option<Arc<dyn ObjectStore>>,
     operator: Option<PgPool>,
@@ -509,6 +520,7 @@ fn app(
     let api = ak_api::router(ak_api::ApiState {
         pool: pool.clone(),
         roles: Arc::from(roles),
+        repos: Arc::new(repos),
         traces,
         operator,
     });

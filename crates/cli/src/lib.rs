@@ -134,7 +134,7 @@ pub const USAGE: &str = "uso: akctl <subcomando> [--json]
   status                                   resumen del tenant de la key
   issues [--state <s>] [--role <r>] [--limit <n>]
   issue create --role <rol> --title <t> [--body <b>] [--verify-cmd <cmd>]
-               [--max-attempts <n>] [--priority <n>] [--objective <id>]
+               [--max-attempts <n>] [--priority <n>] [--objective <id>] [--repo <dueño/repo>]
   issue show <id>
   objectives [--status active|done|closed] [--limit <n>]
   objective show <id>
@@ -201,6 +201,8 @@ pub struct IssueRequest {
     pub priority: i32,
     /// Objetivo al que contribuye el issue (E8-S3).
     pub objective_id: Option<Uuid>,
+    /// Repositorio gestionado (`dueño/repo`, ADR-0074 §1).
+    pub repo: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -824,6 +826,7 @@ fn parse_issue_create(rest: &[String]) -> Result<IssueRequest, CliError> {
             "--max-attempts",
             "--priority",
             "--objective",
+            "--repo",
         ],
     )?;
     let required = |name: &str| {
@@ -853,6 +856,7 @@ fn parse_issue_create(rest: &[String]) -> Result<IssueRequest, CliError> {
         objective_id: one(&f, "--objective")
             .map(|v| parse_uuid(&v, "--objective"))
             .transpose()?,
+        repo: one(&f, "--repo").filter(|r| !r.trim().is_empty()),
     })
 }
 
@@ -1672,6 +1676,7 @@ pub async fn run_api(api: &ApiClient, command: &Command, json: bool) -> Result<S
                         max_attempts: Some(request.max_attempts),
                         priority: Some(request.priority),
                         objective_id: request.objective_id,
+                        repo: request.repo.clone(),
                     },
                 )
                 .await?;
@@ -2359,8 +2364,28 @@ mod tests {
                 max_attempts: DEFAULT_MAX_ATTEMPTS,
                 priority: 0,
                 objective_id: None,
+                repo: None,
             })
         );
+
+        let with_repo = parse_args(&args(&[
+            "issue",
+            "create",
+            "--role",
+            "dev",
+            "--title",
+            "Con repo",
+            "--repo",
+            "limceron-lang/limceron",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            with_repo.command,
+            Command::CreateIssue(IssueRequest {
+                repo: Some(ref r),
+                ..
+            }) if r == "limceron-lang/limceron"
+        ));
     }
 
     #[test]

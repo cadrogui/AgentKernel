@@ -64,6 +64,7 @@ async fn api_keys_never_reach_the_logs(pool: PgPool) {
     let api_router = ak_api::router(ApiState {
         pool: app.clone(),
         roles: Arc::from(Vec::new()),
+        repos: Arc::default(),
         traces: None,
         operator: None,
     });
