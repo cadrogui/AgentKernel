@@ -1,0 +1,367 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use tempfile::TempDir;
+
+const TOKEN_SENTINEL: &str = "AK_FAKE_KEYCHAIN_TOKEN_SENTINEL_9911";
+
+struct PreflightFixture {
+    docker_info_ok: bool,
+    docker_image_ok: bool,
+    docker_network_ok: bool,
+    docker_proxy_running: bool,
+    real_role_exists: bool,
+    keychain_ok: bool,
+    prices_file_exists: bool,
+    git_hash: &'static str,
+    git_status: &'static str,
+}
+
+impl Default for PreflightFixture {
+    fn default() -> Self {
+        Self {
+            docker_info_ok: true,
+            docker_image_ok: true,
+            docker_network_ok: true,
+            docker_proxy_running: true,
+            real_role_exists: true,
+            keychain_ok: true,
+            prices_file_exists: true,
+            git_hash: "68a68e4",
+            git_status: "",
+        }
+    }
+}
+
+struct RunResult {
+    output: Output,
+    security_args: String,
+}
+
+impl RunResult {
+    fn stdout(&self) -> String {
+        String::from_utf8_lossy(&self.output.stdout).into_owned()
+    }
+
+    fn stderr(&self) -> String {
+        String::from_utf8_lossy(&self.output.stderr).into_owned()
+    }
+
+    fn combined(&self) -> String {
+        format!("{}\n{}", self.stdout(), self.stderr())
+    }
+}
+
+fn script_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("scripts/preflight-real-run.sh")
+}
+
+fn write_executable(path: &Path, content: &str) {
+    fs::write(path, content).expect("escribir script falso");
+    let mut perms = fs::metadata(path).expect("metadata").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).expect("chmod 755");
+}
+
+fn run_preflight(fixture: &PreflightFixture) -> RunResult {
+    let tmp = TempDir::new().expect("tempdir");
+    let bin_dir = tmp.path().join("bin");
+    let work_dir = tmp.path().join("work");
+    let security_log = tmp.path().join("security-args.log");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    fs::create_dir_all(work_dir.join("roles")).expect("mkdir roles");
+    fs::create_dir_all(work_dir.join("policies")).expect("mkdir policies");
+
+    fs::write(work_dir.join("roles/dev.toml.example"), "name = \"dev\"\n").expect("rol ejemplo");
+    if fixture.real_role_exists {
+        fs::write(work_dir.join("roles/dev.toml"), "name = \"dev\"\n").expect("rol real");
+    }
+    if fixture.prices_file_exists {
+        fs::write(work_dir.join("policies/prices.toml"), "# precios\n").expect("prices.toml");
+    }
+
+    let docker_script = format!(
+        "#!/usr/bin/env bash\n\
+         case \"$1\" in\n\
+           info) exit {info_rc} ;;\n\
+           image) exit {image_rc} ;;\n\
+           network) exit {net_rc} ;;\n\
+           container)\n\
+             if [ {proxy_running} -eq 1 ]; then\n\
+               printf 'true\\n'\n\
+               exit 0\n\
+             else\n\
+               printf 'false\\n'\n\
+               exit 0\n\
+             fi ;;\n\
+           *) exit 1 ;;\n\
+         esac\n",
+        info_rc = if fixture.docker_info_ok { 0 } else { 1 },
+        image_rc = if fixture.docker_image_ok { 0 } else { 1 },
+        net_rc = if fixture.docker_network_ok { 0 } else { 1 },
+        proxy_running = if fixture.docker_proxy_running { 1 } else { 0 },
+    );
+    write_executable(&bin_dir.join("docker"), &docker_script);
+
+    let security_script = format!(
+        "#!/usr/bin/env bash\n\
+         printf '%s\\n' \"$@\" >> '{log}'\n\
+         for arg in \"$@\"; do\n\
+           if [ \"$arg\" = \"-w\" ] || [ \"$arg\" = \"-g\" ]; then\n\
+             printf '%s\\n' '{sentinel}'\n\
+           fi\n\
+         done\n\
+         exit {rc}\n",
+        log = security_log.display(),
+        sentinel = TOKEN_SENTINEL,
+        rc = if fixture.keychain_ok { 0 } else { 44 },
+    );
+    write_executable(&bin_dir.join("security"), &security_script);
+
+    let git_script = format!(
+        "#!/usr/bin/env bash\n\
+         case \"$1\" in\n\
+           log)\n\
+             printf '%s\\n' '{hash}'\n\
+             exit 0 ;;\n\
+           status)\n\
+             if [ -n '{status}' ]; then\n\
+               printf '%s\\n' '{status}'\n\
+             fi\n\
+             exit 0 ;;\n\
+           *) exit 1 ;;\n\
+         esac\n",
+        hash = fixture.git_hash,
+        status = fixture.git_status,
+    );
+    write_executable(&bin_dir.join("git"), &git_script);
+
+    let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
+    let output = Command::new(script_path())
+        .current_dir(&work_dir)
+        .env("PATH", path_env)
+        .env_remove("AK_SANDBOX_IMAGE")
+        .env_remove("AK_SANDBOX_NETWORK")
+        .env_remove("AK_ROLES_DIR")
+        .env_remove("AK_PRICES_FILE")
+        .output()
+        .expect("ejecutar preflight-real-run.sh");
+
+    let security_args = fs::read_to_string(&security_log).unwrap_or_default();
+    RunResult {
+        output,
+        security_args,
+    }
+}
+
+fn assert_no_token_read(result: &RunResult) {
+    assert!(
+        !result.stdout().contains(TOKEN_SENTINEL),
+        "el centinela apareció en stdout: {}",
+        result.stdout()
+    );
+    assert!(
+        !result.stderr().contains(TOKEN_SENTINEL),
+        "el centinela apareció en stderr: {}",
+        result.stderr()
+    );
+    let args: Vec<&str> = result.security_args.lines().collect();
+    assert!(
+        !args.contains(&"-w") && !args.contains(&"-g"),
+        "security recibió -w o -g: {args:?}"
+    );
+    assert!(
+        args.contains(&"find-generic-password")
+            && args.contains(&"-s")
+            && args.contains(&"ak-claude-token"),
+        "argumentos inesperados a security: {args:?}"
+    );
+}
+
+#[test]
+fn all_requirements_present_exits_zero_and_never_reads_token() {
+    let result = run_preflight(&PreflightFixture::default());
+    assert!(
+        result.output.status.success(),
+        "esperaba salida 0, salió {:?}:\n{}",
+        result.output.status.code(),
+        result.combined()
+    );
+    assert!(!result.stdout().contains("falta:"), "{}", result.stdout());
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn docker_not_responding_exits_one() {
+    let result = run_preflight(&PreflightFixture {
+        docker_info_ok: false,
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    assert!(
+        result.stdout().contains("falta: docker no responde"),
+        "{}",
+        result.stdout()
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn missing_sandbox_image_exits_one() {
+    let result = run_preflight(&PreflightFixture {
+        docker_image_ok: false,
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    assert!(
+        result
+            .stdout()
+            .contains("falta: imagen Docker ak-sandbox:dev"),
+        "{}",
+        result.stdout()
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn missing_sandbox_network_exits_one() {
+    let result = run_preflight(&PreflightFixture {
+        docker_network_ok: false,
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    assert!(
+        result.stdout().contains("falta: red Docker ak-sandbox"),
+        "{}",
+        result.stdout()
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn stopped_egress_proxy_exits_one() {
+    let result = run_preflight(&PreflightFixture {
+        docker_proxy_running: false,
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    assert!(
+        result
+            .stdout()
+            .contains("falta: proxy de egress ak-sandbox-egress"),
+        "{}",
+        result.stdout()
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn only_example_role_exits_one() {
+    let result = run_preflight(&PreflightFixture {
+        real_role_exists: false,
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    assert!(
+        result
+            .stdout()
+            .contains("falta: al menos un rol real *.toml"),
+        "{}",
+        result.stdout()
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn missing_keychain_token_exits_one() {
+    let result = run_preflight(&PreflightFixture {
+        keychain_ok: false,
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    assert!(
+        result
+            .stdout()
+            .contains("falta: token ak-claude-token en el llavero"),
+        "{}",
+        result.stdout()
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn missing_prices_file_exits_one() {
+    let result = run_preflight(&PreflightFixture {
+        prices_file_exists: false,
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    assert!(
+        result
+            .stdout()
+            .contains("falta: archivo de precios policies/prices.toml"),
+        "{}",
+        result.stdout()
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn prices_file_without_git_hash_exits_one() {
+    let result = run_preflight(&PreflightFixture {
+        git_hash: "",
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    assert!(
+        result
+            .stdout()
+            .contains("falta: versión git de policies/prices.toml"),
+        "{}",
+        result.stdout()
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn dirty_prices_file_exits_one() {
+    let result = run_preflight(&PreflightFixture {
+        git_status: " M policies/prices.toml",
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    assert!(
+        result
+            .stdout()
+            .contains("falta: policies/prices.toml sin cambios sin commitear"),
+        "{}",
+        result.stdout()
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn two_missing_requirements_reports_both() {
+    let result = run_preflight(&PreflightFixture {
+        docker_image_ok: false,
+        keychain_ok: false,
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    let out = result.stdout();
+    assert!(
+        out.contains("falta: imagen Docker ak-sandbox:dev"),
+        "no nombró la imagen faltante:\n{out}"
+    );
+    assert!(
+        out.contains("falta: token ak-claude-token en el llavero"),
+        "no nombró el token faltante:\n{out}"
+    );
+    assert_no_token_read(&result);
+}

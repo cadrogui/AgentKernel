@@ -203,6 +203,10 @@ egress-build:
 sandbox-net action="up" name="ak-sandbox": egress-build
     scripts/sandbox-net.sh {{action}} {{name}}
 
+# Comprueba los requisitos previos para la primera corrida con la CLI real en Docker (sin leer el token)
+preflight-real-run:
+    scripts/preflight-real-run.sh
+
 # Tests con Docker real (contenedor por corrida, OOM, timeout, red, reconciliador); nunca un modelo real
 test-sandbox: db-up sandbox-test-image egress-build
     @AK_ADMIN_DATABASE_URL="{{admin_url}}" cargo test -p ak-supervisor -p ak-worker -p ak-evals -- --ignored
