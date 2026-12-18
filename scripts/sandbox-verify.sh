@@ -143,7 +143,8 @@ missing=0
 # final salvo líneas en blanco y el separador horizontal.
 {
   grep -E -i 'destroy|replace|^-/\+ ' "$fixture"
-  sed -n '/^Plan: /,$p' "$fixture" | grep -v -E '^[[:space:]]*$|^─+$'
+  # `(─)+` y no `─+`: sin locale UTF-8 el `+` solo repite el último byte del carácter (L-1002).
+  sed -n '/^Plan: /,$p' "$fixture" | grep -v -E '^[[:space:]]*$|^(─)+$'
 } >"$work/required.txt"
 while IFS= read -r line; do
   if ! grep -q -x -F -- "$line" "$work/filtered.txt"; then

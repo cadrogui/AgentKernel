@@ -616,3 +616,11 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - uso semanal 33 % de un tope de 40 %;
   - sin agentes activos;
   - intermitente anotado: `timeout_revokes_credentials` falló una vez bajo carga.
+
+## Reanudación del 2026-12-17 (plan `docs/status/plan-2026-12-17.md`)
+
+### 2026-12-17
+- El proyecto estuvo parado desde el 2026-10-20. El usuario pidió un plan hasta el gate del MVP y que la implementación la haga un agente Gemini 4 Neon de esfuerzo medio, con validación del coordinador y su visto bueno después de cada tarea.
+- `docs/status/revision-humana.md` se resolvió por delegación (commit `bdcf720`): 3 ítems cerrados, 38 decididos y 8 que solo puede hacer el usuario; tareas derivadas `RH-01` a `RH-30`.
+- **C-01 hecha:** `just test` sobre `main` da 1183 pasados, 0 fallidos y 37 ignorados; `just lint` y `just lint-arch` en verde. Es la línea base para validar las entregas.
+- **C-02 hecha:** `ak-sandbox:dev` reconstruida (891 MB), red `ak-sandbox` con el proxy de egress arriba, `just sandbox-verify` en verde y `just test-sandbox` con 36 pasados. Dos arreglos de herramientas en el camino: el patrón del separador en `scripts/sandbox-verify.sh` (L-1002) y `AK_ADMIN_DATABASE_URL` en la receta `test-sandbox` (L-1003).

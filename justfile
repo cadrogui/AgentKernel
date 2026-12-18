@@ -204,7 +204,7 @@ sandbox-net action="up" name="ak-sandbox": egress-build
 
 # Tests con Docker real (contenedor por corrida, OOM, timeout, red, reconciliador); nunca un modelo real
 test-sandbox: db-up sandbox-test-image egress-build
-    cargo test -p ak-supervisor -p ak-worker -p ak-evals -- --ignored
+    @AK_ADMIN_DATABASE_URL="{{admin_url}}" cargo test -p ak-supervisor -p ak-worker -p ak-evals -- --ignored
 
 # Compila la guarda del host (H0): el hook de .claude/settings.host-guard.example.json la busca en target/release
 host-guard-build:

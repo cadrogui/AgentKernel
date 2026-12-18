@@ -2234,3 +2234,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: chequear GPG con `echo test | gpg --batch --pinentry-mode error --clearsign`; si está bloqueado, no commitear (se cuelga) y pedir al usuario el desbloqueo.
 - Trigger: cualquier verificación de GPG o un commit firmado que no termina.
 - Aplicaciones: 1
+
+### L-1002 · Un `+` después de un carácter multibyte en `grep -E` solo funciona con locale UTF-8 · 2026-12-17 · estado: ACTIVA
+- Síntoma: `just sandbox-verify` falló en el paso del filtro de Terraform ("faltan 1 de 80 líneas obligatorias") al correrlo desde la shell de un agente; el 2026-10-16 había pasado en la terminal del usuario. La línea "faltante" era el separador `─────`, que el script quería excluir con `grep -v -E '^─+$'`.
+- Causa raíz: sin `LANG`/`LC_ALL` (la shell del agente corre sin locale), `─+` repite solo el último byte del carácter, así que el patrón no coincide con una tira de `─` y el separador queda en la lista de líneas obligatorias. El filtro de RTK estaba bien; fallaba la verificación.
+- Regla: en scripts, agrupar el carácter no ASCII antes del cuantificador (`(─)+`) o fijar el locale del script; no asumir que el shell que lo corre tiene UTF-8.
+- Trigger: un script de verificación que pasa en la terminal del usuario y falla en la shell de un agente o en CI, con un patrón que tiene caracteres no ASCII.
+- Aplicaciones: 1
+
+### L-1003 · `just test-sandbox` no exportaba `AK_ADMIN_DATABASE_URL` y 7 tests de Docker fallaban al retomar · 2026-12-17 · estado: ACTIVA
+- Síntoma: al retomar tras dos meses, `just test-sandbox` dio 29 pasados y 7 fallidos con `MissingEnv("AK_ADMIN_DATABASE_URL")` en `crates/ak-worker/tests/common/mod.rs`; el tablero registraba 36 en verde.
+- Causa raíz: la receta `test` antepone la URL del rol administrativo y `test-sandbox` no; quien la corría en octubre tenía la variable exportada a mano en su shell, así que el hueco de la receta no se vio.
+- Regla: toda receta que corre tests que crean keys o cargan el catálogo (`admin_options_for`) antepone `AK_ADMIN_DATABASE_URL="{{admin_url}}"`, como `test`; una verificación se da por buena solo si pasa desde una shell limpia.
+- Trigger: tests que pasan "en mi shell" y fallan en otra con `MissingEnv`; agregar una receta nueva de tests al `justfile`.
+- Aplicaciones: 1
