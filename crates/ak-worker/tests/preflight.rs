@@ -1,13 +1,37 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use tempfile::TempDir;
 
 const TOKEN_SENTINEL: &str = "AK_FAKE_KEYCHAIN_TOKEN_SENTINEL_9911";
+const FILE_TOKEN_SENTINEL: &str = "AK_FAKE_FILE_TOKEN_SENTINEL_7744";
+
+enum TokenFileLocation {
+    OutsideRepo,
+    InsideRepo,
+}
+
+struct TokenFileFixture {
+    content: String,
+    mode: u32,
+    location: TokenFileLocation,
+    symlink: bool,
+}
+
+impl TokenFileFixture {
+    fn valid() -> Self {
+        Self {
+            content: format!("CLAUDE_TOKEN={FILE_TOKEN_SENTINEL}\n"),
+            mode: 0o600,
+            location: TokenFileLocation::OutsideRepo,
+            symlink: false,
+        }
+    }
+}
 
 struct PreflightFixture {
     docker_info_ok: bool,
@@ -16,6 +40,7 @@ struct PreflightFixture {
     docker_proxy_running: bool,
     real_role_exists: bool,
     keychain_ok: bool,
+    token_file: Option<TokenFileFixture>,
     prices_file_exists: bool,
     git_hash: &'static str,
     git_status: &'static str,
@@ -30,6 +55,7 @@ impl Default for PreflightFixture {
             docker_proxy_running: true,
             real_role_exists: true,
             keychain_ok: true,
+            token_file: None,
             prices_file_exists: true,
             git_hash: "68a68e4",
             git_status: "",
@@ -73,10 +99,36 @@ fn run_preflight(fixture: &PreflightFixture) -> RunResult {
     let tmp = TempDir::new().expect("tempdir");
     let bin_dir = tmp.path().join("bin");
     let work_dir = tmp.path().join("work");
+    let home_dir = tmp.path().join("home");
     let security_log = tmp.path().join("security-args.log");
     fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    fs::create_dir_all(&home_dir).expect("mkdir home");
     fs::create_dir_all(work_dir.join("roles")).expect("mkdir roles");
     fs::create_dir_all(work_dir.join("policies")).expect("mkdir policies");
+
+    let token_file_path = match &fixture.token_file {
+        Some(spec) => {
+            let path = match spec.location {
+                TokenFileLocation::OutsideRepo => tmp.path().join("claude.env"),
+                TokenFileLocation::InsideRepo => work_dir.join("claude.env"),
+            };
+            if spec.symlink {
+                let target = tmp.path().join("claude-target.env");
+                fs::write(&target, &spec.content).expect("escribir destino del enlace");
+                let mut perms = fs::metadata(&target).expect("metadata").permissions();
+                perms.set_mode(spec.mode);
+                fs::set_permissions(&target, perms).expect("chmod destino");
+                symlink(&target, &path).expect("crear enlace simbólico");
+            } else {
+                fs::write(&path, &spec.content).expect("escribir archivo de token");
+                let mut perms = fs::metadata(&path).expect("metadata").permissions();
+                perms.set_mode(spec.mode);
+                fs::set_permissions(&path, perms).expect("chmod archivo de token");
+            }
+            path
+        }
+        None => tmp.path().join("claude.env"),
+    };
 
     fs::write(work_dir.join("roles/dev.toml.example"), "name = \"dev\"\n").expect("rol ejemplo");
     if fixture.real_role_exists {
@@ -146,6 +198,8 @@ fn run_preflight(fixture: &PreflightFixture) -> RunResult {
     let output = Command::new(script_path())
         .current_dir(&work_dir)
         .env("PATH", path_env)
+        .env("HOME", &home_dir)
+        .env("AK_CLAUDE_TOKEN_FILE", &token_file_path)
         .env_remove("AK_SANDBOX_IMAGE")
         .env_remove("AK_SANDBOX_NETWORK")
         .env_remove("AK_ROLES_DIR")
@@ -163,12 +217,22 @@ fn run_preflight(fixture: &PreflightFixture) -> RunResult {
 fn assert_no_token_read(result: &RunResult) {
     assert!(
         !result.stdout().contains(TOKEN_SENTINEL),
-        "el centinela apareció en stdout: {}",
+        "el centinela del llavero apareció en stdout: {}",
         result.stdout()
     );
     assert!(
         !result.stderr().contains(TOKEN_SENTINEL),
-        "el centinela apareció en stderr: {}",
+        "el centinela del llavero apareció en stderr: {}",
+        result.stderr()
+    );
+    assert!(
+        !result.stdout().contains(FILE_TOKEN_SENTINEL),
+        "el centinela del archivo apareció en stdout: {}",
+        result.stdout()
+    );
+    assert!(
+        !result.stderr().contains(FILE_TOKEN_SENTINEL),
+        "el centinela del archivo apareció en stderr: {}",
         result.stderr()
     );
     let args: Vec<&str> = result.security_args.lines().collect();
@@ -176,12 +240,14 @@ fn assert_no_token_read(result: &RunResult) {
         !args.contains(&"-w") && !args.contains(&"-g"),
         "security recibió -w o -g: {args:?}"
     );
-    assert!(
-        args.contains(&"find-generic-password")
-            && args.contains(&"-s")
-            && args.contains(&"ak-claude-token"),
-        "argumentos inesperados a security: {args:?}"
-    );
+    if !args.is_empty() {
+        assert!(
+            args.contains(&"find-generic-password")
+                && args.contains(&"-s")
+                && args.contains(&"ak-claude-token"),
+            "argumentos inesperados a security: {args:?}"
+        );
+    }
 }
 
 #[test]
@@ -363,5 +429,167 @@ fn two_missing_requirements_reports_both() {
         out.contains("falta: token ak-claude-token en el llavero"),
         "no nombró el token faltante:\n{out}"
     );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn valid_token_file_without_keychain_exits_zero() {
+    let result = run_preflight(&PreflightFixture {
+        keychain_ok: false,
+        token_file: Some(TokenFileFixture::valid()),
+        ..Default::default()
+    });
+    assert!(
+        result.output.status.success(),
+        "esperaba salida 0, salió {:?}:\n{}",
+        result.output.status.code(),
+        result.combined()
+    );
+    let out = result.stdout();
+    assert!(out.contains("ok: token en "), "{out}");
+    assert!(!out.contains("falta:"), "{out}");
+    assert!(!out.contains("aviso:"), "{out}");
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn missing_file_and_keychain_names_both_options() {
+    let result = run_preflight(&PreflightFixture {
+        keychain_ok: false,
+        token_file: None,
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    let out = result.stdout();
+    assert!(
+        out.contains("falta: token ak-claude-token en el llavero") && out.contains("claude.env"),
+        "debe nombrar las dos opciones:\n{out}"
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn token_file_with_0644_permissions_exits_one() {
+    let mut file = TokenFileFixture::valid();
+    file.mode = 0o644;
+    let result = run_preflight(&PreflightFixture {
+        keychain_ok: false,
+        token_file: Some(file),
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    let out = result.stdout();
+    assert!(
+        out.contains("falta: permisos de ") && out.contains("644"),
+        "esperaba falla por permisos:\n{out}"
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn token_file_with_split_token_exits_one() {
+    let tail_sentinel = "AK_FAKE_FILE_TOKEN_TAIL_8822";
+    let mut file = TokenFileFixture::valid();
+    file.content = format!("CLAUDE_TOKEN={FILE_TOKEN_SENTINEL}\n{tail_sentinel}\n");
+    let result = run_preflight(&PreflightFixture {
+        keychain_ok: false,
+        token_file: Some(file),
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    let out = result.stdout();
+    assert!(
+        out.contains("falta: formato de ") && out.contains("una sola línea"),
+        "esperaba falla por formato en una sola línea:\n{out}"
+    );
+    assert!(
+        !result.stdout().contains(tail_sentinel) && !result.stderr().contains(tail_sentinel),
+        "la segunda línea del token apareció en la salida:\n{}",
+        result.combined()
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn token_file_with_empty_value_exits_one() {
+    let mut file = TokenFileFixture::valid();
+    file.content = "CLAUDE_TOKEN=\n".to_string();
+    let result = run_preflight(&PreflightFixture {
+        keychain_ok: false,
+        token_file: Some(file),
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    let out = result.stdout();
+    assert!(
+        out.contains("falta: formato de "),
+        "esperaba falla por valor vacío:\n{out}"
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn token_file_inside_repo_exits_one() {
+    let mut file = TokenFileFixture::valid();
+    file.location = TokenFileLocation::InsideRepo;
+    let result = run_preflight(&PreflightFixture {
+        keychain_ok: false,
+        token_file: Some(file),
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    let out = result.stdout();
+    assert!(
+        out.contains("falta: ")
+            && out.contains("dentro del repo")
+            && out.contains("sacarlo del repo"),
+        "esperaba falla por archivo dentro del repo:\n{out}"
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn token_file_symlink_exits_one() {
+    let mut file = TokenFileFixture::valid();
+    file.symlink = true;
+    let result = run_preflight(&PreflightFixture {
+        keychain_ok: false,
+        token_file: Some(file),
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    let out = result.stdout();
+    assert!(
+        out.contains("falta: ") && out.contains("enlace simbólico"),
+        "esperaba falla por enlace simbólico:\n{out}"
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn invalid_token_file_with_keychain_exits_zero_with_warning() {
+    let mut file = TokenFileFixture::valid();
+    file.mode = 0o644;
+    let result = run_preflight(&PreflightFixture {
+        keychain_ok: true,
+        token_file: Some(file),
+        ..Default::default()
+    });
+    assert!(
+        result.output.status.success(),
+        "esperaba salida 0 al pasar por el llavero, salió {:?}:\n{}",
+        result.output.status.code(),
+        result.combined()
+    );
+    let out = result.stdout();
+    assert!(
+        out.contains("aviso: permisos de "),
+        "esperaba aviso sobre el archivo inválido:\n{out}"
+    );
+    assert!(
+        out.contains("ok: token ak-claude-token en el llavero de macOS"),
+        "esperaba ok por el llavero:\n{out}"
+    );
+    assert!(!out.contains("falta:"), "{out}");
     assert_no_token_read(&result);
 }
