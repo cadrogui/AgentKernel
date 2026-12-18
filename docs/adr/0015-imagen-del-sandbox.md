@@ -6,7 +6,7 @@ Estado: aceptada (provisional) · Fecha: 2026-10-05
 E0-S6 pide una imagen reproducible con Claude Code CLI, RTK, git, gh, kubectl y Terraform. El riesgo R15 (`docs/status/sprint-0.md`) dejó abiertos el método de instalación de Claude Code, el escáner de secretos y Terraform vs OpenTofu. R12 pide que la reproducibilidad se pruebe con sha256 de binarios y no solo con `--version`.
 
 ## Decisión
-- Base `debian:trixie-slim` fijada por digest del índice multi-arch en `infra/versions.toml` (`[sandbox]`). apt apunta al snapshot de `snapshot.debian.org` que la propia imagen declara, así que el digest fija también git y sus dependencias.
+- Base `debian:trixie-slim` fijada por digest del índice multi-arch en `infra/versions.toml` (`[sandbox]`). apt apunta al snapshot de `snapshot.debian.org` que la propia imagen declara, así que el digest fija también `git`, `make`, `gcc` y `libc6-dev` (`cc` para compilar y probar proyectos en C, empezando por la auditoría de Limceron, T-04) y sus dependencias.
 - Claude Code se instala como binario nativo desde el bucket oficial de releases (el mismo que usa el instalador), sin Node. RTK, gh y Terraform, desde sus releases oficiales. Cada artefacto se verifica contra el sha256 por plataforma de `infra/versions.toml` (`[sha256.linux-amd64]`, `[sha256.linux-arm64]`); si no coincide, el build falla.
 - Las versiones y los sha256 llegan al Dockerfile como build args generados por `scripts/sandbox-build-args.sh`. No hay números en el Dockerfile.
 - Usuario `agent` (uid 10001) sin sudo, sin credenciales; `DISABLE_AUTOUPDATER`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, `RTK_TELEMETRY_DISABLED` y `CHECKPOINT_DISABLE` activos.
