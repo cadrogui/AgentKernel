@@ -2614,3 +2614,137 @@ async fn docker_findings_verifier_passes_valid_and_rejects_line_out_of_range(poo
     assert_ne!(issue(&pool, bad_id).await.state, IssueState::Done);
     assert!(docker().owned(&owner_of(&s)).unwrap().is_empty());
 }
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn docker_real_auditor_role_passes_with_valid_deliverables(pool: PgPool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let repos_dir = tmp.path().join("repos");
+    std::fs::create_dir_all(origin.join("src")).unwrap();
+    std::fs::create_dir_all(origin.join(".fixtures/ok")).unwrap();
+    std::fs::create_dir_all(&repos_dir).unwrap();
+
+    std::fs::write(
+        origin.join("src/parser.c"),
+        "int parse(const char *s) {\n    return s != 0;\n}\n",
+    )
+    .unwrap();
+    // L-1009: `docker_config` escribe `FAKE_CLAUDE_RECORD` en `/workspace/.record`, que contaría
+    // como tercer archivo para `solo-entregables` si no se ignora en el commit base.
+    std::fs::write(origin.join(".gitignore"), ".record/\n").unwrap();
+    let findings = serde_json::to_vec_pretty(&serde_json::json!({
+        "version": 1,
+        "findings": [{
+            "id": "H-001",
+            "title": "Falta validar entrada vacía en parse",
+            "severity": "high",
+            "category": "correctness",
+            "file": "src/parser.c",
+            "line": 2,
+            "evidence": "En src/parser.c:2 solo se valida puntero no nulo.",
+            "proposed_issue": {
+                "title": "Validar entrada vacía en parse",
+                "body": "Rechazar cadena vacía en src/parser.c:2 y agregar test."
+            }
+        }]
+    }))
+    .unwrap();
+    std::fs::write(origin.join(".fixtures/ok/AUDITORIA.md"), "# Auditoría\n").unwrap();
+    std::fs::write(origin.join(".fixtures/ok/hallazgos.json"), findings).unwrap();
+
+    let run_host_git = |dir: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.name=ak-test",
+                "-c",
+                "user.email=ak-test@example.invalid",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_host_git(&origin, &["init", "-q", "-b", "main"]);
+    run_host_git(&origin, &["add", "."]);
+    run_host_git(&origin, &["commit", "-q", "-m", "inicial"]);
+
+    let (s, mut config) = docker_config("success", "256m");
+    let _cleanup = Cleanup(owner_of(&s));
+
+    // Copia los archivos reales `roles/auditor.toml` y `roles/skills/` al tempdir de roles.
+    let real_roles = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../roles");
+    std::fs::copy(
+        real_roles.join("auditor.toml"),
+        s.roles.path().join("auditor.toml"),
+    )
+    .unwrap();
+    for skill in [
+        "architecture-review",
+        "code-review",
+        "security-review",
+        "tech-debt",
+        "test-strategy",
+    ] {
+        let dst = s.roles.path().join("skills").join(skill);
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::copy(
+            real_roles.join("skills").join(skill).join("SKILL.md"),
+            dst.join("SKILL.md"),
+        )
+        .unwrap();
+    }
+
+    let registry_toml = format!(
+        "[repos.\"acme/docker-auditor\"]\norigin = \"{}\"\ndefault_branch = \"main\"\n",
+        origin.display()
+    );
+    config.repos = ak_policy::repos::RepoRegistry::parse(&registry_toml).unwrap();
+    config.repos_dir = Some(repos_dir);
+    config.allowed_env.push("FAKE_COPY_DIR".into());
+    config.agent_env = config
+        .agent_env
+        .clone()
+        .with("FAKE_COPY_DIR", "/workspace/.fixtures/ok");
+
+    let request = ak_store::issues::IssueRequest {
+        tenant_id: ak_domain::TenantId::INTERNAL,
+        role: "auditor".into(),
+        title: "Auditoría real en Docker".into(),
+        body: "Auditar src/parser.c".into(),
+        verify_cmd: None,
+        max_attempts: 1,
+        max_pending_reentries: 3,
+        priority: 0,
+        objective_id: None,
+        repo: Some("acme/docker-auditor".into()),
+        channel: "akctl",
+        requested_by: "test".into(),
+        event_id: ak_domain::EventId::from_uuid(uuid::Uuid::now_v7()),
+        correlation_id: ak_domain::CorrelationId::from_uuid(uuid::Uuid::now_v7()),
+    };
+    let app = common::app_pool(&pool).await;
+    let mut tx = app.begin().await.unwrap();
+    let id = ak_store::issues::request(&mut tx, &request)
+        .await
+        .unwrap()
+        .id;
+    tx.commit().await.unwrap();
+
+    let mut w = worker(&pool, config).await;
+    let reports = w.run_until_idle().await.unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let verdict = reports[0].verdict.as_ref().unwrap();
+    assert!(verdict.passed, "{verdict:?}");
+    assert_eq!(issue(&pool, id).await.state, IssueState::Done);
+    assert!(docker().owned(&owner_of(&s)).unwrap().is_empty());
+}
