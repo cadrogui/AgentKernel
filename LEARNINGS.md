@@ -2276,3 +2276,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: una limpieza con `remove_dir_all` se decide por lo que la propia llamada creó (directorio ausente o vacío al entrar, con el candado ya tomado), nunca por la falta de un archivo marcador.
 - Trigger: cualquier código de inicialización o recuperación que borra un directorio en su rama de error tras comprobar la existencia de un archivo interno (`HEAD`, lock, manifest).
 - Aplicaciones: 1
+
+### L-1008 · `git fetch` rechaza actualizar la rama a la que apunta `HEAD` en un repo no-bare sin `--update-head-ok` · 2026-12-18 · estado: ACTIVA
+- Síntoma: en T-08, `prepare_run_workspace` inicializaba el clon con `git init --initial-branch=ak/issue-<id>` y luego corría `git fetch` con el refspec `+refs/heads/ak/issue-<id>:refs/heads/ak/issue-<id>` cuando la rama ya existía en el espejo. `git fetch` falló con código 128 (`fatal: refusing to fetch into branch 'refs/heads/ak/issue-...' checked out at '...'`).
+- Causa raíz: en un repositorio con árbol de trabajo, `git fetch` prohíbe escribir directamente en la rama referenciada por `HEAD` (incluso si es una rama nonata recién creada por `git init`), salvo que se pase `--update-head-ok` explícitamente.
+- Regla: al poblar un repositorio no-bare con `git init` + `git fetch` sobre refspecs de ramas locales, pasar `--update-head-ok` a `git fetch` y luego extraer el árbol con `git checkout --force -B <rama> <ref>`.
+- Trigger: cualquier flujo que reemplace `git clone` por `git init` + `git fetch` + `git checkout` en un directorio de trabajo.
+- Aplicaciones: 1
