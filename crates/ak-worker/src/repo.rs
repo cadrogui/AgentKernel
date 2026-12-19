@@ -298,7 +298,7 @@ fn sync_mirror_locked(
     result
 }
 
-fn resolve_commit_optional(
+pub(crate) fn resolve_commit_optional(
     git_bin: &Path,
     git_dir: &Path,
     full_ref: &str,
@@ -570,7 +570,7 @@ fn sync_mirror(
     })
 }
 
-fn ensure_dir_0700(path: &Path, operation: &'static str) -> Result<(), RepoMirrorError> {
+pub(crate) fn ensure_dir_0700(path: &Path, operation: &'static str) -> Result<(), RepoMirrorError> {
     if !path.exists() {
         DirBuilder::new()
             .mode(0o700)
@@ -582,7 +582,7 @@ fn ensure_dir_0700(path: &Path, operation: &'static str) -> Result<(), RepoMirro
         .map_err(|source| RepoMirrorError::Io { operation, source })
 }
 
-fn acquire_repo_lock(
+pub(crate) fn acquire_repo_lock(
     lock_path: &Path,
     repo: &str,
     timeout: Duration,
@@ -624,6 +624,11 @@ fn acquire_repo_lock(
     }
 }
 
+pub(crate) struct GitOutput {
+    pub stdout: Vec<u8>,
+    pub stdout_truncated: bool,
+}
+
 fn run_git(
     git_bin: &Path,
     operation: &'static str,
@@ -632,6 +637,30 @@ fn run_git(
     timeout: Duration,
     deadline: Instant,
 ) -> Result<String, RepoMirrorError> {
+    let out = run_git_bytes(
+        git_bin,
+        operation,
+        allow_protocol,
+        &[],
+        args,
+        MAX_STDOUT_BYTES,
+        timeout,
+        deadline,
+    )?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_git_bytes(
+    git_bin: &Path,
+    operation: &'static str,
+    allow_protocol: &str,
+    extra_env: &[(&str, &OsStr)],
+    args: &[&OsStr],
+    max_stdout_bytes: usize,
+    timeout: Duration,
+    deadline: Instant,
+) -> Result<GitOutput, RepoMirrorError> {
     if Instant::now() >= deadline {
         return Err(RepoMirrorError::Timeout { operation, timeout });
     }
@@ -646,6 +675,9 @@ fn run_git(
     cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     cmd.env("GIT_ALLOW_PROTOCOL", allow_protocol);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
 
     cmd.args([
         "-c",
@@ -670,7 +702,7 @@ fn run_git(
     let stdout_reader = child
         .stdout
         .take()
-        .map(|pipe| thread::spawn(move || read_head(pipe, MAX_STDOUT_BYTES)));
+        .map(|pipe| thread::spawn(move || read_head(pipe, max_stdout_bytes)));
     let stderr_reader = child
         .stderr
         .take()
@@ -709,7 +741,7 @@ fn run_git(
 
     // Ningún ayudante del grupo sobrevive a la operación.
     ak_drivers::kill_group(pgid);
-    let stdout_bytes = stdout_reader
+    let (stdout_bytes, stdout_truncated) = stdout_reader
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
     let stderr_bytes = stderr_reader
@@ -724,7 +756,10 @@ fn run_git(
         });
     }
 
-    Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
+    Ok(GitOutput {
+        stdout: stdout_bytes,
+        stdout_truncated,
+    })
 }
 
 fn kill_group_and_reap(child: &mut std::process::Child, pgid: i32) {
@@ -743,8 +778,9 @@ fn kill_group_and_reap(child: &mut std::process::Child, pgid: i32) {
     }
 }
 
-fn read_head(mut reader: impl Read, max_bytes: usize) -> Vec<u8> {
+fn read_head(mut reader: impl Read, max_bytes: usize) -> (Vec<u8>, bool) {
     let mut out = Vec::new();
+    let mut truncated = false;
     let mut buf = [0u8; 4096];
     while let Ok(n) = reader.read(&mut buf) {
         if n == 0 {
@@ -753,9 +789,14 @@ fn read_head(mut reader: impl Read, max_bytes: usize) -> Vec<u8> {
         if out.len() < max_bytes {
             let take = n.min(max_bytes - out.len());
             out.extend_from_slice(&buf[..take]);
+            if take < n {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
         }
     }
-    out
+    (out, truncated)
 }
 
 fn read_tail(mut reader: impl Read, keep_bytes: usize) -> Vec<u8> {
@@ -787,7 +828,7 @@ fn tail_stderr(bytes: &[u8]) -> String {
     trimmed[start..].to_owned()
 }
 
-fn split_validated_name(name: &str) -> Result<(&str, &str), RepoMirrorError> {
+pub(crate) fn split_validated_name(name: &str) -> Result<(&str, &str), RepoMirrorError> {
     let invalid = || RepoMirrorError::InvalidRepoName(name.to_owned());
     let (owner, repo) = name.split_once('/').ok_or_else(invalid)?;
     if repo.contains('/') || !valid_name_part(owner) || !valid_name_part(repo) {
@@ -804,7 +845,7 @@ fn valid_name_part(part: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-fn valid_branch_name(branch: &str) -> bool {
+pub(crate) fn valid_branch_name(branch: &str) -> bool {
     !branch.is_empty()
         && !branch.starts_with(['-', '/'])
         && !branch.ends_with(['/', '.'])
