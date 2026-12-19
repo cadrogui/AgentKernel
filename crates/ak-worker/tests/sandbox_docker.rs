@@ -2138,3 +2138,158 @@ async fn docker_repo_workspace_has_safe_directory_and_writable_git_in_run_and_ve
     );
     assert!(docker().owned(&owner_of(&s)).unwrap().is_empty());
 }
+
+/// T-09b (ADR-0074 §4): en Docker, el agente escribe un archivo en `/workspace` como `agent`
+/// y al cerrar la corrida el worker guarda la foto en `refs/heads/ak/issue-<id>` del espejo y
+/// registra `runs.saved_commit` con ese archivo.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn docker_run_saves_agent_written_file_into_mirror_saved_commit(pool: PgPool) {
+    struct Cleanup {
+        owner: String,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let client = docker();
+            if let Ok(containers) = client.owned(&self.owner) {
+                for c in containers {
+                    client.kill(&c.name);
+                    let _ = client.remove(&c.name);
+                }
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let repos_dir = tmp.path().join("mirrors");
+    std::fs::create_dir_all(&origin).unwrap();
+    let run_host_git = |dir: &std::path::Path, args: &[&str]| -> String {
+        let mut cmd = Command::new("git");
+        cmd.env_clear();
+        if let Some(path) = std::env::var_os("PATH") {
+            cmd.env("PATH", path);
+        }
+        let out = cmd
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "credential.helper=",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.name=ak-test",
+                "-c",
+                "user.email=ak-test@example.invalid",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    run_host_git(&origin, &["init", "-q", "-b", "main"]);
+    std::fs::write(origin.join("README.md"), "repo docker save\n").unwrap();
+    run_host_git(&origin, &["add", "README.md"]);
+    run_host_git(&origin, &["commit", "-q", "-m", "inicial"]);
+
+    let (s, mut config) = docker_config("rtk_bash", "256m");
+    let _cleanup = Cleanup {
+        owner: owner_of(&s),
+    };
+    let registry_toml = format!(
+        "[repos.\"acme/docker-save\"]\norigin = \"{}\"\ndefault_branch = \"main\"\n",
+        origin.display()
+    );
+    config.repos = ak_policy::repos::RepoRegistry::parse(&registry_toml).unwrap();
+    config.repos_dir = Some(repos_dir.clone());
+    let run_cmd = "set -e; \
+                   id -un > /workspace/.record/run_user; \
+                   printf 'escrito desde docker\\n' > /workspace/docker_work.txt";
+    config.agent_env = config.agent_env.clone().with("FAKE_BASH_COMMAND", run_cmd);
+    config.allowed_env.push("FAKE_BASH_COMMAND".into());
+
+    let request = ak_store::issues::IssueRequest {
+        tenant_id: ak_domain::TenantId::INTERNAL,
+        role: common::ROLE.into(),
+        title: "Guardar rama desde Docker".into(),
+        body: "Escribir archivo como agent y guardar al espejo".into(),
+        verify_cmd: None,
+        max_attempts: 3,
+        max_pending_reentries: 3,
+        priority: 0,
+        objective_id: None,
+        repo: Some("acme/docker-save".into()),
+        channel: "akctl",
+        requested_by: "test".into(),
+        event_id: ak_domain::EventId::from_uuid(uuid::Uuid::now_v7()),
+        correlation_id: ak_domain::CorrelationId::from_uuid(uuid::Uuid::now_v7()),
+    };
+    let app = common::app_pool(&pool).await;
+    let mut tx = app.begin().await.unwrap();
+    let id = ak_store::issues::request(&mut tx, &request)
+        .await
+        .unwrap()
+        .id;
+    tx.commit().await.unwrap();
+
+    let mut w = worker(&pool, config).await;
+    let reports = w.run_until_idle().await.unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let report = &reports[0];
+    assert_eq!(report.outcome, "completed", "{report:?}");
+    assert_eq!(issue(&pool, id).await.state, IssueState::Done);
+
+    let record = s
+        .workspaces
+        .path()
+        .join(report.run_id.to_string())
+        .join(".record");
+    assert_eq!(
+        std::fs::read_to_string(record.join("run_user"))
+            .unwrap()
+            .trim(),
+        "agent"
+    );
+
+    let saved = report
+        .saved_commit
+        .as_deref()
+        .expect("saved_commit en RunReport");
+    let mut conn = app.acquire().await.unwrap();
+    assert_eq!(
+        ak_store::runs::saved_commit(&mut conn, report.run_id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(saved)
+    );
+    assert_eq!(
+        ak_store::runs::workspace_repo(&mut conn, report.run_id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("acme/docker-save")
+    );
+
+    let mirror = repos_dir.join("acme/docker-save.git");
+    let branch = ak_worker::repo::issue_branch_name(id);
+    let mirror_tip = run_host_git(&mirror, &["rev-parse", &format!("refs/heads/{branch}")]);
+    assert_eq!(mirror_tip, saved);
+    let content = run_host_git(&mirror, &["show", &format!("{saved}:docker_work.txt")]);
+    assert_eq!(content, "escrito desde docker");
+    assert!(docker().owned(&owner_of(&s)).unwrap().is_empty());
+}

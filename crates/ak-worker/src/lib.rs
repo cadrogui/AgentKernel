@@ -296,6 +296,8 @@ pub struct RunReport {
     pub approval_id: Option<ApprovalId>,
     /// Herramienta larga que delegó esta corrida (E3-S4): el issue quedó en `awaiting_tool`.
     pub tool_job: Option<Uuid>,
+    /// Commit que quedó en `refs/heads/ak/issue-<id>` del espejo al cerrar la corrida (T-09b).
+    pub saved_commit: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1716,14 +1718,26 @@ impl Worker {
             self.issue_credentials(&role, &profile_name, &lease, claimed.first())
                 .await?
         };
-        // Repositorio del issue (T-08, ADR-0074 §3): solo en wake `Fresh`, leído antes del
-        // heartbeat para que un error de la base salga sin dejar el lease sostenido.
+        // Repositorio del issue (T-08/T-09b, ADR-0074 §3-4): en wake `Fresh` se lee el origen
+        // antes del heartbeat; en `Resume` se hereda `workspace_repo` de la corrida dueña del
+        // directorio y se copia en la corrida nueva, también antes del heartbeat para que un error
+        // de la base salga con `?` sin dejar el lease sostenido.
         let origin_repo =
             if session.workspace_run.is_none() && prompt.is_ok() && credentials.is_ok() {
                 self.issue_origin_repo(&issue).await?
             } else {
                 None
             };
+        let mut workspace_repo = if let Some(owner_run_id) = session.workspace_run {
+            let mut conn = self.pool.acquire().await?;
+            let inherited = runs::workspace_repo(&mut conn, owner_run_id).await?;
+            if let Some(repo_name) = &inherited {
+                runs::set_workspace_repo(&mut conn, lease.run_id, repo_name).await?;
+            }
+            inherited
+        } else {
+            None
+        };
 
         let resume_session = match &session.plan.decision {
             SessionDecision::Resume { session } => Some(session.clone()),
@@ -1794,7 +1808,36 @@ impl Worker {
                         })
                         .await;
                         match prep {
-                            Ok(Ok(_)) => workdir_prepared = true,
+                            Ok(Ok(_)) => {
+                                let persisted = match self.pool.acquire().await {
+                                    Ok(mut conn) => {
+                                        runs::set_workspace_repo(&mut conn, lease.run_id, repo_name)
+                                            .await
+                                            .map_err(|e| e.to_string())
+                                    }
+                                    Err(e) => Err(e.to_string()),
+                                };
+                                match persisted {
+                                    Ok(()) => {
+                                        workdir_prepared = true;
+                                        workspace_repo = Some(repo_name.to_owned());
+                                    }
+                                    Err(err) => {
+                                        let _ = std::fs::remove_dir_all(&paths.workdir);
+                                        let msg = redactor.redact(&format!(
+                                            "no se pudo registrar el repositorio de la corrida: {err}"
+                                        ));
+                                        tracing::error!(
+                                            run_id = %lease.run_id,
+                                            issue_id = %lease.issue_id,
+                                            repo = %repo_name,
+                                            error = %msg,
+                                            "no se pudo preparar el repositorio de la corrida"
+                                        );
+                                        repo_error = Some(msg);
+                                    }
+                                }
+                            }
                             Ok(Err(err)) => {
                                 let msg = redactor.redact(&err.to_string());
                                 tracing::error!(
@@ -1886,7 +1929,8 @@ impl Worker {
             message
         });
         // La base de los `diff` se fija antes de que el agente toque el repo (ADR-0042).
-        let base_pins = if prepared.is_ok() {
+        let prepared_ok = prepared.is_ok();
+        let base_pins = if prepared_ok {
             self.pin_bases(&lease, &paths, &redactor, session.workspace_run)
                 .await
         } else {
@@ -1968,6 +2012,7 @@ impl Worker {
                 .with_label_values(&[lease.role.as_str()])
                 .inc_by(u64::from(dropped));
         }
+        let mut sandbox_still_alive = false;
         if let Some(handle) = &sandbox {
             let panicked = matches!(
                 result.outcome,
@@ -1979,6 +2024,8 @@ impl Worker {
                     != spool::GroupState::StillAlive
             {
                 self.release_sandbox(lease.run_id).await;
+            } else {
+                sandbox_still_alive = true;
             }
         }
         // El proceso del agente ya no existe (o se acaba de matar): sus credenciales se
@@ -2012,7 +2059,7 @@ impl Worker {
             &mut activity::Watcher::new(&paths.stream_file()),
         )
         .await;
-        let lease_lost = cancel.is_cancelled();
+        let mut lease_lost = cancel.is_cancelled();
         let last_checkpoint_text = last_checkpoint.clone();
 
         // Decisiones del PEP (E6-S5) y pedido de aprobación R3 (E6-S3), antes del handoff: un
@@ -2257,6 +2304,142 @@ impl Worker {
                 .await;
             }
         }
+        // Guardado de la rama del issue al espejo (T-09b, ADR-0074 §4): después del outbox de
+        // memoria (para que las notas borradas no entren en la foto) y antes de armar `RunReport`
+        // o cerrar el job. Cubre cualquier resultado de una corrida que llegó a prepararse.
+        let mut saved_commit: Option<String> = None;
+        let mut repo_save_failure: Option<(String, &'static str)> = None;
+        if let Some(repo_name) = workspace_repo.as_deref()
+            && prepared_ok
+            && !lease_lost
+        {
+            if sandbox_still_alive {
+                tracing::warn!(
+                    run_id = %lease.run_id,
+                    issue_id = %lease.issue_id,
+                    repo = %repo_name,
+                    "el sandbox sigue vivo tras un pánico: no se guarda la rama del issue"
+                );
+            } else {
+                match self.scheduler.heartbeat(&lease).await? {
+                    Heartbeat::Lost => {
+                        lease_lost = true;
+                    }
+                    Heartbeat::Extended { .. } => {
+                        let save_cancel = CancelFlag::new();
+                        let save_heartbeat = tokio::spawn(heartbeat_loop(
+                            self.scheduler.clone(),
+                            lease.clone(),
+                            self.scheduler.config().lease.heartbeat_interval(),
+                            save_cancel.clone(),
+                        ));
+                        let save_outcome: Result<repo_save::SavedBranch, (&'static str, String)> =
+                            if let (Some(entry), Some(repos_dir)) = (
+                                self.config.repos.get(repo_name).cloned(),
+                                self.config.repos_dir.clone(),
+                            ) {
+                                let now = match self.scheduler.clock() {
+                                    ak_scheduler::Clock::Manual(clock) => clock.now(),
+                                    ak_scheduler::Clock::Database => Utc::now(),
+                                };
+                                let workdir = paths.workdir.clone();
+                                let issue_id = lease.issue_id;
+                                let run_id = lease.run_id;
+                                let timeout = self.config.repo_git_timeout;
+                                match tokio::task::spawn_blocking(move || {
+                                    let req = repo_save::SaveRequest {
+                                        repos_dir: &repos_dir,
+                                        entry: &entry,
+                                        issue_id,
+                                        run_id,
+                                        workdir: &workdir,
+                                        now,
+                                        timeout,
+                                        max_snapshot_bytes: repo_save::MAX_SNAPSHOT_BYTES,
+                                    };
+                                    repo_save::save_run_branch(&req)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(saved)) => Ok(saved),
+                                    Ok(Err(err)) => Err((err.code(), err.to_string())),
+                                    Err(err) => Err((
+                                        "save_panicked",
+                                        format!("la tarea de guardado de rama terminó mal: {err}"),
+                                    )),
+                                }
+                            } else {
+                                Err((
+                                    "repo_not_registered",
+                                    format!(
+                                        "el repositorio {repo_name:?} no está registrado o falta AK_REPOS_DIR"
+                                    ),
+                                ))
+                            };
+                        save_heartbeat.abort();
+                        if save_cancel.is_cancelled() {
+                            lease_lost = true;
+                        } else {
+                            match save_outcome {
+                                Ok(saved) => {
+                                    let persisted = match self.pool.acquire().await {
+                                        Ok(mut conn) => runs::set_saved_commit(
+                                            &mut conn,
+                                            lease.run_id,
+                                            &saved.commit,
+                                        )
+                                        .await
+                                        .map_err(|e| e.to_string()),
+                                        Err(e) => Err(e.to_string()),
+                                    };
+                                    match persisted {
+                                        Ok(()) => {
+                                            tracing::info!(
+                                                run_id = %lease.run_id,
+                                                issue_id = %lease.issue_id,
+                                                repo = %repo_name,
+                                                commit = %saved.commit,
+                                                snapshot = saved.snapshot,
+                                                previous = ?saved.previous,
+                                                "rama del issue guardada en el espejo"
+                                            );
+                                            saved_commit = Some(saved.commit);
+                                        }
+                                        Err(err) => {
+                                            let detail = redactor.redact(&format!(
+                                                "no se pudo registrar el commit guardado: {err}"
+                                            ));
+                                            tracing::error!(
+                                                run_id = %lease.run_id,
+                                                issue_id = %lease.issue_id,
+                                                repo = %repo_name,
+                                                code = "record_failed",
+                                                error = %detail,
+                                                "no se pudo guardar la rama del issue"
+                                            );
+                                            repo_save_failure =
+                                                Some((repo_name.to_owned(), "record_failed"));
+                                        }
+                                    }
+                                }
+                                Err((code, raw_detail)) => {
+                                    let detail = redactor.redact(&raw_detail);
+                                    tracing::error!(
+                                        run_id = %lease.run_id,
+                                        issue_id = %lease.issue_id,
+                                        repo = %repo_name,
+                                        code,
+                                        error = %detail,
+                                        "no se pudo guardar la rama del issue"
+                                    );
+                                    repo_save_failure = Some((repo_name.to_owned(), code));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let driver_outcome = match (&needs_human, &agent_blocked) {
             (Some(_), _) => ak_scheduler::NEEDS_HUMAN_OUTCOME.to_owned(),
             (None, Some(_)) => ak_scheduler::AGENT_BLOCKED_OUTCOME.to_owned(),
@@ -2312,10 +2495,30 @@ impl Worker {
             pep_decisions: pep_outcome.recorded,
             approval_id: None,
             tool_job: None,
+            saved_commit,
         };
         if lease_lost {
             tracing::warn!(run_id = %lease.run_id, "lease perdido: corrida abortada, el job queda para el reaper");
             return Ok(report);
+        }
+        if let Some((repo, code)) = repo_save_failure {
+            match self
+                .scheduler
+                .finish_repo_save_failed(&lease, &repo, code)
+                .await
+            {
+                Ok(finished) => {
+                    report.job_outcome = Some(JobOutcome::RepoSaveFailed);
+                    report.issue_state = Some(finished.issue);
+                    return Ok(report);
+                }
+                Err(SchedulerError::LeaseLost { .. }) => {
+                    tracing::warn!(run_id = %lease.run_id, "lease perdido al cerrar el job");
+                    report.lease_lost = true;
+                    return Ok(report);
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
 
         // Si el asiento quedó pendiente y ni siquiera está en el spool, la corrida no se da
