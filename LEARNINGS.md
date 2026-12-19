@@ -2283,3 +2283,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: al poblar un repositorio no-bare con `git init` + `git fetch` sobre refspecs de ramas locales, pasar `--update-head-ok` a `git fetch` y luego extraer el árbol con `git checkout --force -B <rama> <ref>`.
 - Trigger: cualquier flujo que reemplace `git clone` por `git init` + `git fetch` + `git checkout` en un directorio de trabajo.
 - Aplicaciones: 1
+
+### L-1009 · `docker_config` escribe `FAKE_CLAUDE_RECORD` en `/workspace/.record` y dispara commit de foto al guardar la rama · 2026-12-19 · estado: ACTIVA
+- Síntoma: en T-09c, `docker_agent_commit_inherits_role_git_identity` falló en `assert_eq!(saved, clone_head)`: aunque el agente commiteó `docker_commit.txt`, `runs.saved_commit` apuntaba a un commit de foto hijo de `clone_head`.
+- Causa raíz: `docker_config` fija `FAKE_CLAUDE_RECORD=/workspace/.record`, así que `fake-claude` deja archivos sin seguimiento dentro del clon; `save_run_branch` ve el árbol sucio y crea el commit de foto.
+- Regla: en tests de Docker sobre clones donde se espera un árbol limpio sin commit de foto (p. ej. `saved_commit == clone_head`), incluir `.record/` en el `.gitignore` del commit base del repo de origen (o no usar `FAKE_CLAUDE_RECORD` dentro de `/workspace`).
+- Trigger: cualquier test `#[ignore]` en `sandbox_docker.rs` que use `docker_config` sobre un repo registrado y compare `runs.saved_commit` contra `HEAD` del clon.
+- Aplicaciones: 1

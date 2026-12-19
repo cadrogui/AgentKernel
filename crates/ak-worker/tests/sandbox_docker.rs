@@ -2358,7 +2358,10 @@ async fn docker_agent_commit_inherits_role_git_identity(pool: PgPool) {
     };
     run_host_git(&origin, &["init", "-q", "-b", "main"]);
     std::fs::write(origin.join("README.md"), "repo docker git identity\n").unwrap();
-    run_host_git(&origin, &["add", "README.md"]);
+    // `docker_config` apunta `FAKE_CLAUDE_RECORD` a `/workspace/.record`: ignorarlo en la base
+    // deja el árbol limpio tras el commit del agente para que `saved_commit` sea su `HEAD`.
+    std::fs::write(origin.join(".gitignore"), ".record/\n").unwrap();
+    run_host_git(&origin, &["add", "README.md", ".gitignore"]);
     run_host_git(&origin, &["commit", "-q", "-m", "inicial"]);
 
     let (s, mut config) = docker_config("success", "256m");
