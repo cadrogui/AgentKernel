@@ -39,6 +39,9 @@
 #   FAKE_TOUCH_PATH       paso previo genérico (T-09b): archivo relativo del cwd que escribe antes
 #                         de cualquier escenario (incluso con `--resume`)
 #   FAKE_TOUCH_TEXT       contenido que escribe en `FAKE_TOUCH_PATH`
+#   FAKE_COPY_DIR         paso previo genérico (T-10a): directorio cuyos archivos regulares se
+#                         copian al cwd (conservando subdirectorios, sin seguir enlaces simbólicos)
+#                         antes de cualquier escenario o `--resume`
 #   FAKE_GIT_ACTION       paso previo genérico (T-09b): exige `./.git` como directorio real en el
 #                         cwd (no enlace; si falta, sale con código 2 sin correr `git`). Valores:
 #                         `commit` (exige `FAKE_TOUCH_PATH` y lo commitea con identidad fija por
@@ -93,8 +96,23 @@ else
     cat > /dev/null
 fi
 
-# Paso previo genérico (T-09b): deja trabajo en el cwd (o manipula git) antes de cualquier
-# escenario o `--resume`, para probar el guardado de rama al cierre en todo resultado.
+# Paso previo genérico (T-09b / T-10a): deja trabajo en el cwd (o manipula git) antes de cualquier
+# escenario o `--resume`, para probar el guardado de rama y verificadores de archivos en todo resultado.
+if [ -n "${FAKE_COPY_DIR:-}" ]; then
+    if [ ! -d "$FAKE_COPY_DIR" ] || [ -L "$FAKE_COPY_DIR" ]; then
+        echo "FAKE_COPY_DIR inválido" >&2
+        exit 2
+    fi
+    while IFS= read -r -d '' entry; do
+        rel="${entry#./}"
+        [ -z "$rel" ] && continue
+        src="$FAKE_COPY_DIR/$rel"
+        [ -L "$src" ] && continue
+        [ -f "$src" ] || continue
+        mkdir -p "$(dirname "$rel")"
+        cp -- "$src" "$rel"
+    done < <(cd "$FAKE_COPY_DIR" && find -P . -type f -print0)
+fi
 if [ -n "${FAKE_TOUCH_PATH:-}" ]; then
     case "$FAKE_TOUCH_PATH" in
         /*|*..*) echo "FAKE_TOUCH_PATH inválido" >&2; exit 2 ;;

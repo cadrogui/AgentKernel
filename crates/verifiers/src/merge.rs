@@ -91,7 +91,8 @@ pub fn parse_role_merge(
             VerifierSpec::GitlabChecks { .. }
             | VerifierSpec::Command { .. }
             | VerifierSpec::Diff { .. }
-            | VerifierSpec::Canary { .. } => None,
+            | VerifierSpec::Canary { .. }
+            | VerifierSpec::Findings { .. } => None,
         })
         .collect();
     let [(checks, repo)] = checks.as_slice() else {

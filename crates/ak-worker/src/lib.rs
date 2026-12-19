@@ -608,7 +608,8 @@ impl Worker {
                 VerifierSpec::Command { .. }
                 | VerifierSpec::Diff { .. }
                 | VerifierSpec::GithubChecks { .. }
-                | VerifierSpec::GitlabChecks { .. } => None,
+                | VerifierSpec::GitlabChecks { .. }
+                | VerifierSpec::Findings { .. } => None,
             })
             .collect();
         if !canary_credentials.is_empty() && config.prometheus_url.is_none() {

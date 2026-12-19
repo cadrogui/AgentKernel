@@ -8,6 +8,7 @@
 
 pub mod canary;
 mod checks;
+pub mod findings;
 pub mod forge;
 pub mod github;
 pub mod gitlab;
@@ -30,14 +31,19 @@ pub use canary::{
     VerifierCredentials, VerifierSecret,
 };
 pub use checks::{BasePin, BasePins, CommandCheck, DiffCheck};
+pub use findings::{
+    Category, FindingsCheck, MAX_FINDINGS_FILE_BYTES, MAX_REPORT_FILE_BYTES, MAX_REPORTED_PROBLEMS,
+    Severity,
+};
 pub use github::{
     CheckApp, CheckRun, ChecksSource, ForgeChecks, GithubApi, HeadRef, HeadRefSource,
 };
 pub use gitlab::GitlabApi;
 pub use sandbox::{ExecStatus, Execution, SandboxExec};
 pub use spec::{
-    CanaryPlatform, MAX_CANARY_SLOS, MAX_VERIFIERS, RequiredCheck, SloSpec, SpecError,
-    VerifierSpec, load_role_file, parse_role,
+    CanaryPlatform, DEFAULT_FINDINGS_FILE, DEFAULT_MAX_FINDINGS, DEFAULT_MIN_FINDINGS,
+    MAX_CANARY_SLOS, MAX_FINDINGS_CAP, MAX_SAFE_PATH_BYTES, MAX_VERIFIERS, RequiredCheck, SloSpec,
+    SpecError, VerifierSpec, is_safe_path, load_role_file, parse_role,
 };
 
 /// Tope de cada salida (stdout o stderr) que entra en la evidencia: lo demás se descarta al
@@ -122,6 +128,9 @@ pub enum FailReason {
     /// La corrida terminó con `AK-STATUS: blocked` (o `needs_context` sin `allow_needs_human`):
     /// el propio agente la sabe rota y no se corre ningún verificador (ADR-0036 §1, E7-S7).
     AgentBlocked,
+    /// El entregable de auditoría (`hallazgos.json` / `report`) falta, no cumple el formato v1 o
+    /// cita archivos o líneas inexistentes (ADR-0042).
+    InvalidFindings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -417,6 +426,21 @@ impl Suite {
                         slo_source: deps.slo.clone(),
                         credentials: deps.credentials.clone(),
                         recorder: deps.deploys.clone(),
+                    }),
+                    VerifierSpec::Findings {
+                        name,
+                        file,
+                        report,
+                        min_findings,
+                        max_findings,
+                        ..
+                    } => Box::new(FindingsCheck {
+                        name: name.clone(),
+                        file: file.clone(),
+                        report: report.clone(),
+                        min_findings: *min_findings,
+                        max_findings: *max_findings,
+                        timeout,
                     }),
                 }
             })
