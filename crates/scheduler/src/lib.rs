@@ -202,13 +202,20 @@ enum ExpiryCause {
     ProviderUnavailable {
         retry_after: Duration,
     },
+    /// Falla al sincronizar o clonar el repositorio (ADR-0074 §3, H37): mismo trato que el
+    /// proveedor; al agotar, bloquea con `repo_unavailable`.
+    RepoUnavailable {
+        retry_after: Duration,
+    },
 }
 
 impl ExpiryCause {
     const fn run_outcome(self) -> RunOutcome {
         match self {
             Self::LeaseExpired => RunOutcome::LeaseExpired,
-            Self::InfraFailure | Self::ProviderUnavailable { .. } => RunOutcome::InfraFailure,
+            Self::InfraFailure
+            | Self::ProviderUnavailable { .. }
+            | Self::RepoUnavailable { .. } => RunOutcome::InfraFailure,
         }
     }
 
@@ -217,6 +224,7 @@ impl ExpiryCause {
             Self::LeaseExpired => "lease_expired",
             Self::InfraFailure => "infra_failure",
             Self::ProviderUnavailable { .. } => "provider_unavailable",
+            Self::RepoUnavailable { .. } => "repo_unavailable",
         }
     }
 }
@@ -244,6 +252,10 @@ pub enum JobOutcome {
     /// no se vuelve a arrendar antes de `retry_after` y, con los intentos agotados, el issue
     /// queda `blocked` con `provider_unavailable`.
     ProviderUnavailable { retry_after: Duration },
+    /// No se pudo sincronizar o clonar el repositorio del issue (ADR-0074 §3, H37): mismo trato
+    /// que `ProviderUnavailable` (no cuenta para el breaker, `not_before = ahora + retry_after`)
+    /// y, con los intentos agotados, el issue queda `blocked` con `repo_unavailable`.
+    RepoUnavailable { retry_after: Duration },
     /// No se pudo compilar el contexto (E10-S1): no reintentable. Job → `failed`, issue →
     /// `blocked` con `context_error`.
     ContextError,
@@ -986,17 +998,25 @@ impl Scheduler {
                 tx.commit().await?;
                 return Ok(finished);
             }
-            JobOutcome::InfraFailure | JobOutcome::ProviderUnavailable { .. } => {
+            JobOutcome::InfraFailure
+            | JobOutcome::ProviderUnavailable { .. }
+            | JobOutcome::RepoUnavailable { .. } => {
                 let cause = match outcome {
                     JobOutcome::ProviderUnavailable { retry_after } => {
                         ExpiryCause::ProviderUnavailable { retry_after }
                     }
+                    JobOutcome::RepoUnavailable { retry_after } => {
+                        ExpiryCause::RepoUnavailable { retry_after }
+                    }
                     _ => ExpiryCause::InfraFailure,
                 };
                 let finished = self.expire_locked(&mut tx, &job, now, cause).await?;
-                if matches!(cause, ExpiryCause::ProviderUnavailable { .. }) {
-                    // Falla del proveedor, no del agente: la acota el `RetryPlan` (backoff y
-                    // `provider_unavailable`), no el breaker (ADR-0022, ADR-0030).
+                if matches!(
+                    cause,
+                    ExpiryCause::ProviderUnavailable { .. } | ExpiryCause::RepoUnavailable { .. }
+                ) {
+                    // Falla del proveedor o del repositorio, no del agente: la acota el backoff y
+                    // el bloqueo al agotar, no el breaker (ADR-0022, ADR-0030, ADR-0074 §3).
                     tx.commit().await?;
                     self.record_end(&job.role, finished.progressed);
                     return Ok(finished);
@@ -1213,9 +1233,11 @@ impl Scheduler {
             ExpiryCause::ProviderUnavailable { .. } if exhausted => {
                 Some(BlockReason::ProviderUnavailable)
             }
+            ExpiryCause::RepoUnavailable { .. } if exhausted => Some(BlockReason::RepoUnavailable),
             ExpiryCause::LeaseExpired
             | ExpiryCause::InfraFailure
-            | ExpiryCause::ProviderUnavailable { .. } => None,
+            | ExpiryCause::ProviderUnavailable { .. }
+            | ExpiryCause::RepoUnavailable { .. } => None,
         };
         let finished = end_job_with(
             conn,
@@ -1229,7 +1251,9 @@ impl Scheduler {
         .await?;
         if exhausted {
             emit_job_failed(conn, job, cause, now).await?;
-        } else if let ExpiryCause::ProviderUnavailable { retry_after } = cause {
+        } else if let ExpiryCause::ProviderUnavailable { retry_after }
+        | ExpiryCause::RepoUnavailable { retry_after } = cause
+        {
             jobs::set_not_before(conn, job.id, now + self.delta(retry_after)?).await?;
         }
         Ok(finished)

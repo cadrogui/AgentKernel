@@ -74,13 +74,7 @@ impl RunPaths {
     /// Crea `cwd` (nuevo), `.home`, el spool con modo 0700 y su `input/` legible (0755: en
     /// Docker lo lee el usuario `agent` por el montaje).
     pub fn create(&self) -> std::io::Result<()> {
-        let mut private = std::fs::DirBuilder::new();
-        private.mode(0o700);
-        if let Some(root) = self.spool.parent() {
-            private.recursive(true).create(root)?;
-        }
-        private.recursive(false).create(&self.spool)?;
-        std::fs::DirBuilder::new().mode(0o755).create(&self.input)?;
+        self.create_spool()?;
         if self.reused_workdir {
             let is_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
             if !is_dir(&self.workdir) || !is_dir(&self.home) {
@@ -92,7 +86,28 @@ impl RunPaths {
             return Ok(());
         }
         std::fs::create_dir(&self.workdir)?;
+        let mut private = std::fs::DirBuilder::new();
+        private.mode(0o700);
         private.create(&self.home)
+    }
+
+    /// Crea el spool (`0700` + `input/` `0755`) y `.home` (`0700`) dentro de un `workdir` recién
+    /// clonado por `ak_worker::repo::prepare_run_workspace`.
+    pub fn create_spool_and_home(&self) -> std::io::Result<()> {
+        self.create_spool()?;
+        let mut private = std::fs::DirBuilder::new();
+        private.mode(0o700);
+        private.create(&self.home)
+    }
+
+    fn create_spool(&self) -> std::io::Result<()> {
+        let mut private = std::fs::DirBuilder::new();
+        private.mode(0o700);
+        if let Some(root) = self.spool.parent() {
+            private.recursive(true).create(root)?;
+        }
+        private.recursive(false).create(&self.spool)?;
+        std::fs::DirBuilder::new().mode(0o755).create(&self.input)
     }
 
     pub fn usage_file(&self) -> PathBuf {

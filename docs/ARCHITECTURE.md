@@ -410,6 +410,8 @@ recover (cada vuelta y al arrancar, solo spool_ref propio): reconciliador de con
          → asiento = máx(usage.json, stream) por modelo (idempotente) → al arrancar, cerrar las propias como InfraFailure
 JobOutcome: Completed|MaxTurns → Completed · AbortedBudget → AbortedBudget · retry (529, 5xx) → ProviderUnavailable
             (= InfraFailure + jobs.not_before con backoff; agotado → blocked/provider_unavailable)
+            · falla al sincronizar o clonar el repo (ADR-0074 §3) → RepoUnavailable
+            (= mismo trato que ProviderUnavailable: sin breaker, jobs.not_before con backoff; agotado → blocked/repo_unavailable)
             · Timeout|Cancelled|Spawn|DriverPanic|NotLoggedIn|UsageLimit|RateLimited → InfraFailure
             · OutOfMemory|Api|Execution|CorruptOutput|MissingResult → Failed
             · contexto que no compila (E10-S1) → ContextError: job failed, issue blocked (context_error), sin reintento

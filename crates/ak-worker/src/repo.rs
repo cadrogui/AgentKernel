@@ -1,15 +1,16 @@
-//! Espejo bare de repositorios en el host (ADR-0074 §2).
+//! Espejo bare de repositorios en el host (ADR-0074 §2) y clon autocontenido para cada corrida
+//! `fresh` (ADR-0074 §3).
 //!
 //! Cada repo registrado en `AK_REPOS_FILE` tiene un espejo bare en
 //! `<AK_REPOS_DIR>/<dueño>/<repo>.git` con permisos `0700` y un candado al lado
-//! (`<repo>.lock`) para serializar actualizaciones entre hilos o procesos worker.
+//! (`<repo>.lock`) para serializar actualizaciones y lecturas entre hilos o procesos worker.
 //!
 //! Un solo camino crea y actualiza el espejo: `git init --bare` si `<espejo>/HEAD` no existe,
 //! seguido de `git --git-dir=<espejo> fetch --atomic --prune` con refspecs explícitos en línea de
 //! comandos (sin remoto configurado) y refspecs negativos `^refs/heads/ak` y `^refs/heads/ak/*`
 //! para reservar la rama `ak` y todo `refs/heads/ak/` a la plataforma (requiere git ≥ 2.36:
 //! refspecs negativos desde 2.29 y `--prune` dentro de la transacción `--atomic` desde 2.36). El
-//! plazo recibido es único para toda la llamada a `ensure_mirror`.
+//! plazo recibido es único para toda la operación.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{DirBuilder, File, OpenOptions, Permissions, TryLockError};
@@ -21,6 +22,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ak_domain::IssueId;
 use ak_policy::repos::{RepoEntry, RepoOrigin};
 use rustix::process::{Pid, test_kill_process_group};
 
@@ -39,6 +41,23 @@ pub struct Mirror {
     pub path: PathBuf,
     /// Commit al que apunta `refs/heads/<default_branch>` tras sincronizar.
     pub default_commit: String,
+}
+
+/// Resultado de sincronizar el espejo y preparar el clon autocontenido de una corrida `fresh`
+/// (ADR-0074 §3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedWorkspace {
+    /// Espejo sincronizado desde el cual se clonó.
+    pub mirror: Mirror,
+    /// Rama del issue activa en `HEAD` (`ak/issue-<issue_id>`).
+    pub branch: String,
+    /// Commit inicial al que apunta `HEAD` en el clon.
+    pub head_commit: String,
+}
+
+/// Nombre canónico de la rama de trabajo de un issue (ADR-0074 §3).
+pub fn issue_branch_name(issue_id: IssueId) -> String {
+    format!("ak/issue-{issue_id}")
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -108,6 +127,162 @@ pub fn ensure_mirror_with_git(
     let lock_path = owner_dir.join(format!("{repo}.lock"));
     let _lock = acquire_repo_lock(&lock_path, &entry.name, timeout, deadline)?;
 
+    sync_mirror_locked(&owner_dir, repo, entry, git_bin, timeout, deadline)
+}
+
+/// Sincroniza el espejo de `entry` y crea `workdir` como clon autocontenido en la rama
+/// `ak/issue-<issue_id>` (ADR-0074 §3), bajo un único candado de repo y un único plazo total.
+///
+/// `workdir` debe ser un directorio nuevo (si ya existe, falla sin borrarlo, L-1007). Ante
+/// cualquier falla tras crear `workdir`, lo elimina completo para no dejar un directorio a
+/// medias. Si `docker_permissions` es `true`, ajusta los permisos del árbol tras el checkout
+/// para el usuario `agent` del contenedor sin seguir enlaces simbólicos.
+///
+/// Bloqueante (`std::process`); pensada para llamarse desde `tokio::task::spawn_blocking`.
+pub fn prepare_run_workspace(
+    repos_dir: &Path,
+    entry: &RepoEntry,
+    issue_id: IssueId,
+    workdir: &Path,
+    docker_permissions: bool,
+    timeout: Duration,
+) -> Result<PreparedWorkspace, RepoMirrorError> {
+    prepare_run_workspace_with_git(
+        repos_dir,
+        entry,
+        issue_id,
+        workdir,
+        docker_permissions,
+        timeout,
+        Path::new("git"),
+    )
+}
+
+/// Variante de [`prepare_run_workspace`] con binario `git` inyectable para tests (L-056).
+pub fn prepare_run_workspace_with_git(
+    repos_dir: &Path,
+    entry: &RepoEntry,
+    issue_id: IssueId,
+    workdir: &Path,
+    docker_permissions: bool,
+    timeout: Duration,
+    git_bin: &Path,
+) -> Result<PreparedWorkspace, RepoMirrorError> {
+    let (owner, repo) = split_validated_name(&entry.name)?;
+    if !valid_branch_name(&entry.default_branch) {
+        return Err(RepoMirrorError::InvalidDefaultBranch {
+            repo: entry.name.clone(),
+            branch: entry.default_branch.clone(),
+        });
+    }
+
+    let deadline = Instant::now() + timeout;
+    let owner_dir = repos_dir.join(owner);
+    ensure_dir_0700(repos_dir, "create_repos_dir")?;
+    ensure_dir_0700(&owner_dir, "create_owner_dir")?;
+
+    let lock_path = owner_dir.join(format!("{repo}.lock"));
+    let _lock = acquire_repo_lock(&lock_path, &entry.name, timeout, deadline)?;
+
+    let mirror = sync_mirror_locked(&owner_dir, repo, entry, git_bin, timeout, deadline)?;
+    let branch = issue_branch_name(issue_id);
+    let issue_ref = format!("refs/heads/{branch}");
+    let existing_issue_commit =
+        resolve_commit_optional(git_bin, &mirror.path, &issue_ref, timeout, deadline)?;
+
+    if let Some(parent) = workdir.parent()
+        && !parent.exists()
+    {
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(parent)
+            .map_err(|source| RepoMirrorError::Io {
+                operation: "create_workspaces_dir",
+                source,
+            })?;
+    }
+    // Invariante de `RunPaths::create`: el directorio de la corrida es nuevo. Si ya existe,
+    // falla sin borrarlo (L-1007).
+    std::fs::create_dir(workdir).map_err(|source| RepoMirrorError::Io {
+        operation: "create_workdir",
+        source,
+    })?;
+
+    let result = clone_into_workdir(
+        workdir,
+        &mirror,
+        &entry.default_branch,
+        &branch,
+        existing_issue_commit.as_deref(),
+        docker_permissions,
+        git_bin,
+        timeout,
+        deadline,
+    );
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(workdir);
+    }
+    result
+}
+
+/// Ajusta los permisos de un directorio clonado para el contenedor Docker (usuario `agent`,
+/// uid/gid 10001, ADR-0074): directorios `0777`, archivos `0666` preservando el bit de ejecución
+/// (`0777` si tiene algún bit `+x`), sin seguir enlaces simbólicos.
+pub fn apply_docker_permissions(root: &Path) -> Result<(), RepoMirrorError> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let meta = std::fs::symlink_metadata(&path).map_err(|source| RepoMirrorError::Io {
+            operation: "stat_docker_permissions",
+            source,
+        })?;
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            std::fs::set_permissions(&path, Permissions::from_mode(0o777)).map_err(|source| {
+                RepoMirrorError::Io {
+                    operation: "chmod_docker_dir",
+                    source,
+                }
+            })?;
+            let entries = std::fs::read_dir(&path).map_err(|source| RepoMirrorError::Io {
+                operation: "read_docker_dir",
+                source,
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|source| RepoMirrorError::Io {
+                    operation: "read_docker_dir_entry",
+                    source,
+                })?;
+                stack.push(entry.path());
+            }
+        } else if file_type.is_file() {
+            let mode = if meta.permissions().mode() & 0o111 != 0 {
+                0o777
+            } else {
+                0o666
+            };
+            std::fs::set_permissions(&path, Permissions::from_mode(mode)).map_err(|source| {
+                RepoMirrorError::Io {
+                    operation: "chmod_docker_file",
+                    source,
+                }
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn sync_mirror_locked(
+    owner_dir: &Path,
+    repo: &str,
+    entry: &RepoEntry,
+    git_bin: &Path,
+    timeout: Duration,
+    deadline: Instant,
+) -> Result<Mirror, RepoMirrorError> {
     let mirror_path = owner_dir.join(format!("{repo}.git"));
     // Separamos inicializar de borrar: si falta `HEAD`, `git init --bare` recompone el espejo
     // sin tocar refs ni objetos; en cambio, ante una falla solo borramos lo que esta llamada
@@ -121,6 +296,142 @@ pub fn ensure_mirror_with_git(
         let _ = std::fs::remove_dir_all(&mirror_path);
     }
     result
+}
+
+fn resolve_commit_optional(
+    git_bin: &Path,
+    git_dir: &Path,
+    full_ref: &str,
+    timeout: Duration,
+    deadline: Instant,
+) -> Result<Option<String>, RepoMirrorError> {
+    let mut git_dir_arg = OsString::from("--git-dir=");
+    git_dir_arg.push(git_dir.as_os_str());
+    let commit_spec = format!("{full_ref}^{{commit}}");
+    match run_git(
+        git_bin,
+        "rev-parse",
+        "file",
+        &[
+            git_dir_arg.as_os_str(),
+            OsStr::new("rev-parse"),
+            OsStr::new("--verify"),
+            OsStr::new("--quiet"),
+            OsStr::new(&commit_spec),
+        ],
+        timeout,
+        deadline,
+    ) {
+        Ok(out) => {
+            let sha = out.trim().to_owned();
+            Ok((!sha.is_empty()).then_some(sha))
+        }
+        Err(RepoMirrorError::GitFailed {
+            exit_code: Some(1),
+            stderr,
+            ..
+        }) if stderr.is_empty() => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clone_into_workdir(
+    workdir: &Path,
+    mirror: &Mirror,
+    default_branch: &str,
+    issue_branch: &str,
+    existing_issue_commit: Option<&str>,
+    docker_permissions: bool,
+    git_bin: &Path,
+    timeout: Duration,
+    deadline: Instant,
+) -> Result<PreparedWorkspace, RepoMirrorError> {
+    let initial_branch_arg = format!("--initial-branch={issue_branch}");
+    run_git(
+        git_bin,
+        "init",
+        "file",
+        &[
+            OsStr::new("init"),
+            OsStr::new("--quiet"),
+            OsStr::new("--template="),
+            OsStr::new(&initial_branch_arg),
+            OsStr::new("--"),
+            workdir.as_os_str(),
+        ],
+        timeout,
+        deadline,
+    )?;
+
+    let git_dir = workdir.join(".git");
+    let mut git_dir_arg = OsString::from("--git-dir=");
+    git_dir_arg.push(git_dir.as_os_str());
+    let mut work_tree_arg = OsString::from("--work-tree=");
+    work_tree_arg.push(workdir.as_os_str());
+
+    let default_refspec = format!("+refs/heads/{default_branch}:refs/heads/{default_branch}");
+    let issue_refspec = format!("+refs/heads/{issue_branch}:refs/heads/{issue_branch}");
+    // `fetch` por ruta usa `git-upload-pack` (sin hardlinks ni `alternates` ni remoto guardado);
+    // `core.logAllRefUpdates=false` y `--no-write-fetch-head` evitan dejar la ruta del espejo
+    // en los metadatos del clon.
+    let mut fetch_args: Vec<&OsStr> = vec![
+        OsStr::new("-c"),
+        OsStr::new("core.logAllRefUpdates=false"),
+        git_dir_arg.as_os_str(),
+        OsStr::new("fetch"),
+        OsStr::new("--update-head-ok"),
+        OsStr::new("--no-tags"),
+        OsStr::new("--no-write-fetch-head"),
+        OsStr::new("--no-recurse-submodules"),
+        OsStr::new("--"),
+        mirror.path.as_os_str(),
+        OsStr::new(&default_refspec),
+    ];
+    if existing_issue_commit.is_some() {
+        fetch_args.push(OsStr::new(&issue_refspec));
+    }
+    run_git(git_bin, "fetch", "file", &fetch_args, timeout, deadline)?;
+    let _ = std::fs::remove_file(git_dir.join("FETCH_HEAD"));
+
+    let (start_ref, head_commit) = match existing_issue_commit {
+        Some(sha) => (format!("refs/heads/{issue_branch}"), sha.to_owned()),
+        None => (
+            format!("refs/heads/{default_branch}"),
+            mirror.default_commit.clone(),
+        ),
+    };
+    run_git(
+        git_bin,
+        "checkout",
+        "file",
+        &[
+            OsStr::new("-c"),
+            OsStr::new("core.logAllRefUpdates=false"),
+            OsStr::new("-c"),
+            OsStr::new("submodule.recurse=false"),
+            git_dir_arg.as_os_str(),
+            work_tree_arg.as_os_str(),
+            OsStr::new("checkout"),
+            OsStr::new("--quiet"),
+            OsStr::new("--force"),
+            OsStr::new("-B"),
+            OsStr::new(issue_branch),
+            OsStr::new(&start_ref),
+        ],
+        timeout,
+        deadline,
+    )?;
+
+    if docker_permissions {
+        apply_docker_permissions(workdir)?;
+    }
+
+    Ok(PreparedWorkspace {
+        mirror: mirror.clone(),
+        branch: issue_branch.to_owned(),
+        head_commit,
+    })
 }
 
 fn is_absent_or_empty_dir(path: &Path) -> bool {

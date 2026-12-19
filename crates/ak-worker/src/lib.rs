@@ -262,6 +262,8 @@ pub enum WorkerError {
     Broker(String),
     #[error("router de modelos: {0}")]
     ModelUnavailable(String),
+    #[error("repositorio: {0}")]
+    RepoUnavailable(String),
     #[error("paquete de incidente: {0}")]
     Enrich(#[from] ak_enricher::EnrichError),
 }
@@ -1713,6 +1715,14 @@ impl Worker {
             self.issue_credentials(&role, &profile_name, &lease, claimed.first())
                 .await?
         };
+        // Repositorio del issue (T-08, ADR-0074 §3): solo en wake `Fresh`, leído antes del
+        // heartbeat para que un error de la base salga sin dejar el lease sostenido.
+        let origin_repo =
+            if session.workspace_run.is_none() && prompt.is_ok() && credentials.is_ok() {
+                self.issue_origin_repo(&issue).await?
+            } else {
+                None
+            };
 
         let resume_session = match &session.plan.decision {
             SessionDecision::Resume { session } => Some(session.clone()),
@@ -1757,34 +1767,122 @@ impl Worker {
                 secret_values.set(name, value);
             }
         }
-        let prepared = match (prompt, credentials) {
-            (Err(err), _) => Err(WorkerError::from(err)),
-            (Ok(_), Err(reason)) if routing_failed => Err(WorkerError::ModelUnavailable(reason)),
-            (Ok(_), Err(reason)) => Err(WorkerError::Broker(reason)),
-            (Ok(prompt), Ok(credentials)) => self
-                .prepare_request(
-                    &role,
-                    &lease,
-                    &prompt,
-                    &paths,
-                    cancel.clone(),
-                    Grants {
-                        credentials,
-                        approved: &approved,
-                        recall_db,
-                        tool_plan: &tool_plan,
-                        own_loop,
-                        memory: memory_run.as_ref(),
-                    },
-                )
-                .map(|mut request| {
-                    request.resume_session = resume_session;
-                    request
-                }),
+        // Sincronizar espejo y clonar en `<workspaces_dir>/<run_id>` (T-08, ADR-0074 §3) en un
+        // hilo bloqueante, con el heartbeat del lease ya corriendo.
+        let mut workdir_prepared = false;
+        let mut repo_error: Option<String> = None;
+        if let Some(repo_name) = origin_repo.as_deref() {
+            match self.config.repos.get(repo_name) {
+                Some(entry) => {
+                    if let Some(repos_dir) = self.config.repos_dir.clone() {
+                        let entry = entry.clone();
+                        let workdir = paths.workdir.clone();
+                        let issue_id = lease.issue_id;
+                        let docker_permissions =
+                            matches!(self.config.sandbox, SandboxMode::Docker(_));
+                        let timeout = self.config.repo_git_timeout;
+                        let prep = tokio::task::spawn_blocking(move || {
+                            repo::prepare_run_workspace(
+                                &repos_dir,
+                                &entry,
+                                issue_id,
+                                &workdir,
+                                docker_permissions,
+                                timeout,
+                            )
+                        })
+                        .await;
+                        match prep {
+                            Ok(Ok(_)) => workdir_prepared = true,
+                            Ok(Err(err)) => {
+                                let msg = redactor.redact(&err.to_string());
+                                tracing::error!(
+                                    run_id = %lease.run_id,
+                                    issue_id = %lease.issue_id,
+                                    repo = %repo_name,
+                                    error = %msg,
+                                    "no se pudo preparar el repositorio de la corrida"
+                                );
+                                repo_error = Some(msg);
+                            }
+                            Err(err) => {
+                                let msg = redactor.redact(&format!(
+                                    "la tarea de preparación del repositorio terminó mal: {err}"
+                                ));
+                                tracing::error!(
+                                    run_id = %lease.run_id,
+                                    issue_id = %lease.issue_id,
+                                    repo = %repo_name,
+                                    error = %msg,
+                                    "no se pudo preparar el repositorio de la corrida"
+                                );
+                                repo_error = Some(msg);
+                            }
+                        }
+                    } else {
+                        let msg =
+                            "AK_REPOS_DIR no configurado para un repositorio registrado".to_owned();
+                        tracing::error!(
+                            run_id = %lease.run_id,
+                            issue_id = %lease.issue_id,
+                            repo = %repo_name,
+                            error = %msg,
+                            "no se pudo preparar el repositorio de la corrida"
+                        );
+                        repo_error = Some(msg);
+                    }
+                }
+                None if self.config.repos.iter().next().is_some() => {
+                    tracing::warn!(
+                        run_id = %lease.run_id,
+                        issue_id = %lease.issue_id,
+                        repo = %repo_name,
+                        "el repositorio del issue no está en el registro del worker; la corrida corre en directorio vacío"
+                    );
+                }
+                None => {}
+            }
+        }
+        let repo_failed = repo_error.is_some();
+        let prepared = match (prompt, credentials, repo_error) {
+            (Err(err), _, _) => Err(WorkerError::from(err)),
+            (Ok(_), Err(reason), _) if routing_failed => Err(WorkerError::ModelUnavailable(reason)),
+            (Ok(_), Err(reason), _) => Err(WorkerError::Broker(reason)),
+            (Ok(_), Ok(_), Some(reason)) => Err(WorkerError::RepoUnavailable(reason)),
+            (Ok(prompt), Ok(credentials), None) => {
+                let req = self
+                    .prepare_request(
+                        &role,
+                        &lease,
+                        &prompt,
+                        &paths,
+                        cancel.clone(),
+                        Grants {
+                            credentials,
+                            approved: &approved,
+                            recall_db,
+                            tool_plan: &tool_plan,
+                            own_loop,
+                            memory: memory_run.as_ref(),
+                            workdir_prepared,
+                        },
+                    )
+                    .map(|mut request| {
+                        request.resume_session = resume_session;
+                        request
+                    });
+                if req.is_err() && workdir_prepared {
+                    // Esta llamada creó `workdir`; si falló terminar de armar el spool o `.home`,
+                    // no dejamos un directorio a medias (L-1007).
+                    let _ = std::fs::remove_dir_all(&paths.workdir);
+                }
+                req
+            }
         }
         .map_err(|err| {
-            tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo preparar la corrida");
-            err.to_string()
+            let message = redactor.redact(&err.to_string());
+            tracing::error!(run_id = %lease.run_id, error = %message, "no se pudo preparar la corrida");
+            message
         });
         // La base de los `diff` se fija antes de que el agente toque el repo (ADR-0042).
         let base_pins = if prepared.is_ok() {
@@ -2229,6 +2327,16 @@ impl Worker {
             JobOutcome::ModelUnavailable
         } else if credential_failed {
             JobOutcome::CredentialDenied
+        } else if repo_failed {
+            // Falla al sincronizar o clonar el repositorio: wake nuevo con backoff (ADR-0074 §3, H37).
+            let jitter = f64::from(Uuid::now_v7().as_u128() as u16) / f64::from(u16::MAX);
+            let retry_after = ak_drivers::retry_backoff(lease.attempts, jitter);
+            tracing::warn!(
+                run_id = %lease.run_id,
+                retry_after_secs = retry_after.as_secs(),
+                "reintento del repositorio programado"
+            );
+            JobOutcome::RepoUnavailable { retry_after }
         } else if let Some(plan) = &result.retry {
             // Falla transitoria del proveedor: wake nuevo con backoff (ADR-0030).
             let jitter = f64::from(Uuid::now_v7().as_u128() as u16) / f64::from(u16::MAX);
@@ -3221,6 +3329,19 @@ impl Worker {
         }
     }
 
+    /// `subject.repo` del evento que originó el issue, si existe (T-08, ADR-0074 §3).
+    async fn issue_origin_repo(
+        &self,
+        issue: &issues::IssueRecord,
+    ) -> Result<Option<String>, WorkerError> {
+        let Some(id) = issue.created_from_event else {
+            return Ok(None);
+        };
+        let mut conn = self.pool.acquire().await?;
+        let origin = events::get(&mut conn, id).await?;
+        Ok(origin.and_then(|o| o.event.subject.repo))
+    }
+
     /// Memoria del rol en el proyecto del issue (E10-S5): solo con `[context] memory = true` y un
     /// repo que pasa `is_safe_project_field` (la clave nunca es un dato crudo de un tercero).
     async fn memory_run(
@@ -3595,13 +3716,21 @@ impl Worker {
             tool_plan,
             own_loop,
             memory,
+            workdir_prepared,
         } = grants;
         let io = |path: &Path, e: std::io::Error| WorkerError::Workspace {
             path: path.display().to_string(),
             message: e.to_string(),
         };
-        // `cwd` nuevo (falla si existe), `.home` y spool 0700 fuera del `cwd`.
-        paths.create().map_err(|e| io(&paths.workdir, e))?;
+        // `cwd` nuevo (falla si existe), `.home` y spool 0700 fuera del `cwd`. Si el clon ya creó
+        // `cwd`, solo faltan el spool y `.home`.
+        if workdir_prepared {
+            paths
+                .create_spool_and_home()
+                .map_err(|e| io(&paths.workdir, e))?;
+        } else {
+            paths.create().map_err(|e| io(&paths.workdir, e))?;
+        }
         // Memoria (E10-S5, ADR-0037 §3): la instantánea va en `input/` (en docker, `/ak`, de solo
         // lectura) y el outbox en el `cwd`.
         if let Some(memory) = memory {
@@ -4766,6 +4895,8 @@ struct Grants<'a> {
     own_loop: bool,
     /// Memoria del rol (E10-S5): instantánea de solo lectura y outbox.
     memory: Option<&'a memory::MemoryRun>,
+    /// `paths.workdir` ya fue creado y poblado por `repo::prepare_run_workspace` (T-08).
+    workdir_prepared: bool,
 }
 
 /// Lo que dejó el PEP de una corrida: decisiones registradas y, si hubo, el pedido de

@@ -104,6 +104,7 @@ pub enum BlockReasonDto {
     MergeBlocked,
     ToolLimit,
     ModelUnavailable,
+    RepoUnavailable,
 }
 
 impl From<BlockReason> for BlockReasonDto {
@@ -120,6 +121,7 @@ impl From<BlockReason> for BlockReasonDto {
             BlockReason::MergeBlocked => Self::MergeBlocked,
             BlockReason::ToolLimit => Self::ToolLimit,
             BlockReason::ModelUnavailable => Self::ModelUnavailable,
+            BlockReason::RepoUnavailable => Self::RepoUnavailable,
         }
     }
 }

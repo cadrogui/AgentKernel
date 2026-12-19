@@ -1982,3 +1982,159 @@ async fn skills_are_read_only_in_the_container_and_their_reads_are_recorded(pool
     );
     assert!(docker().owned(&owner_of(&s)).unwrap().is_empty());
 }
+
+/// T-08 (ADR-0074 §3): en modo Docker, un repo registrado se clona con permisos escribibles para
+/// `agent` y `safe.directory = /workspace` llega tanto al contenedor de la corrida (`ak-run-*`)
+/// como al del verificador (`ak-verify-*`).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn docker_repo_workspace_has_safe_directory_and_writable_git_in_run_and_verifier(
+    pool: PgPool,
+) {
+    struct Cleanup {
+        owner: String,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let client = docker();
+            if let Ok(containers) = client.owned(&self.owner) {
+                for c in containers {
+                    client.kill(&c.name);
+                    let _ = client.remove(&c.name);
+                }
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let repos_dir = tmp.path().join("mirrors");
+    std::fs::create_dir_all(&origin).unwrap();
+    let run_host_git = |args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.env_clear();
+        if let Some(path) = std::env::var_os("PATH") {
+            cmd.env("PATH", path);
+        }
+        let out = cmd
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "credential.helper=",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.name=ak-test",
+                "-c",
+                "user.email=ak-test@example.invalid",
+            ])
+            .args(args)
+            .current_dir(&origin)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_host_git(&["init", "-q", "-b", "main"]);
+    std::fs::write(origin.join("README.md"), "repo docker\n").unwrap();
+    run_host_git(&["add", "README.md"]);
+    run_host_git(&["commit", "-q", "-m", "inicial"]);
+
+    let (s, mut config) = docker_config("rtk_bash", "256m");
+    let _cleanup = Cleanup {
+        owner: owner_of(&s),
+    };
+    let registry_toml = format!(
+        "[repos.\"acme/docker-demo\"]\norigin = \"{}\"\ndefault_branch = \"main\"\n",
+        origin.display()
+    );
+    config.repos = ak_policy::repos::RepoRegistry::parse(&registry_toml).unwrap();
+    config.repos_dir = Some(repos_dir);
+    // En `ak-run-*` (usuario `agent`): comprueba `safe.directory`, `git status` y `git add`.
+    let run_cmd = "set -e; \
+                   id -un > /workspace/.record/run_user; \
+                   git config --get-all safe.directory > /workspace/.record/run_safe_dir; \
+                   git status --short > /workspace/.record/run_status; \
+                   printf 'ok\\n' > /workspace/from_agent.txt; \
+                   git add from_agent.txt; \
+                   git diff --cached --name-only > /workspace/.record/run_staged";
+    config.agent_env = config.agent_env.clone().with("FAKE_BASH_COMMAND", run_cmd);
+    config.allowed_env.push("FAKE_BASH_COMMAND".into());
+
+    // En `ak-verify-*` (usuario `agent`): vuelve a comprobar `safe.directory`, `git status` y `git add`.
+    let verify_cmd = "set -e; \
+                      id -un > /workspace/.record/verify_user; \
+                      git config --get-all safe.directory > /workspace/.record/verify_safe_dir; \
+                      git status --short > /workspace/.record/verify_status; \
+                      printf 'v\\n' > /workspace/from_verifier.txt; \
+                      git add from_verifier.txt; \
+                      git diff --cached --name-only > /workspace/.record/verify_staged";
+
+    let request = ak_store::issues::IssueRequest {
+        tenant_id: ak_domain::TenantId::INTERNAL,
+        role: common::ROLE.into(),
+        title: "Repo en Docker".into(),
+        body: "Verificar git y safe.directory".into(),
+        verify_cmd: Some(verify_cmd.into()),
+        max_attempts: 3,
+        max_pending_reentries: 3,
+        priority: 0,
+        objective_id: None,
+        repo: Some("acme/docker-demo".into()),
+        channel: "akctl",
+        requested_by: "test".into(),
+        event_id: ak_domain::EventId::from_uuid(uuid::Uuid::now_v7()),
+        correlation_id: ak_domain::CorrelationId::from_uuid(uuid::Uuid::now_v7()),
+    };
+    let app = common::app_pool(&pool).await;
+    let mut tx = app.begin().await.unwrap();
+    let id = ak_store::issues::request(&mut tx, &request)
+        .await
+        .unwrap()
+        .id;
+    tx.commit().await.unwrap();
+
+    let mut w = worker(&pool, config).await;
+    let reports = w.run_until_idle().await.unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let report = &reports[0];
+    assert_eq!(report.outcome, "completed", "{report:?}");
+    assert_eq!(issue(&pool, id).await.state, IssueState::Done);
+
+    let record = s
+        .workspaces
+        .path()
+        .join(report.run_id.to_string())
+        .join(".record");
+    let read = |name: &str| std::fs::read_to_string(record.join(name)).unwrap();
+
+    assert_eq!(read("run_user").trim(), "agent");
+    assert_eq!(read("run_safe_dir").trim(), "/workspace");
+    assert!(
+        read("run_staged").lines().any(|l| l == "from_agent.txt"),
+        "staged en ak-run: {}",
+        read("run_staged")
+    );
+
+    assert_eq!(read("verify_user").trim(), "agent");
+    assert_eq!(read("verify_safe_dir").trim(), "/workspace");
+    assert!(
+        read("verify_staged")
+            .lines()
+            .any(|l| l == "from_verifier.txt"),
+        "staged en ak-verify: {}",
+        read("verify_staged")
+    );
+    assert!(docker().owned(&owner_of(&s)).unwrap().is_empty());
+}
