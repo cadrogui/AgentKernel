@@ -4,7 +4,7 @@ Este documento reemplaza por completo la lista anterior; la versión vieja queda
 
 - **Fecha:** 2026-12-17. La lista llevaba sin tocarse desde el 2026-10-20.
 - **Quién resolvió:** un agente, por delegación de Mikel del 2026-12-17 ("revísalo y resuélvelo"). Cada ítem se verificó contra `main` (HEAD `14cca6e`) leyendo el código; no se corrieron tests, Docker ni `cargo`.
-- **Recuento (49 ítems el 2026-12-17):** `CERRADO` 3 · `DECIDIDO` 38 · `MIKEL` 8. **Al 2026-12-19 (56 ítems, con H35–H40 y D15):** `CERRADO` 7 · `DECIDIDO` 42 · `MIKEL` 7. **Con H41 y H42 (cierre de T-09b, 58 ítems):** `CERRADO` 8 · `DECIDIDO` 43 · `MIKEL` 7. **Con H40 implementado (cierre de T-09c):** `CERRADO` 9 · `DECIDIDO` 42 · `MIKEL` 7. **Con H43 (cierre de T-10a, 59 ítems):** `CERRADO` 9 · `DECIDIDO` 43 · `MIKEL` 7. Ya no queda nada «a ratificar»: Mikel delegó esas decisiones el 2026-12-19 (sección 2).
+- **Recuento (49 ítems el 2026-12-17):** `CERRADO` 3 · `DECIDIDO` 38 · `MIKEL` 8. **Al 2026-12-19 (56 ítems, con H35–H40 y D15):** `CERRADO` 7 · `DECIDIDO` 42 · `MIKEL` 7. **Con H41 y H42 (cierre de T-09b, 58 ítems):** `CERRADO` 8 · `DECIDIDO` 43 · `MIKEL` 7. **Con H40 implementado (cierre de T-09c):** `CERRADO` 9 · `DECIDIDO` 42 · `MIKEL` 7. **Con H43 (cierre de T-10a, 59 ítems):** `CERRADO` 9 · `DECIDIDO` 43 · `MIKEL` 7. **Con H44 y H45 (cierre de T-10b, 61 ítems):** `CERRADO` 10 · `DECIDIDO` 44 · `MIKEL` 7. Ya no queda nada «a ratificar»: Mikel delegó esas decisiones el 2026-12-19 (sección 2).
 - **Estados:** `CERRADO` = ya está hecho en `main` o quedó obsoleto. `DECIDIDO` = decisión tomada por delegación; si implica cambios, hay una tarea derivada `RH-nn` (lista al final de la sección 4). `MIKEL` = solo él puede hacerlo.
 - **Nada de esto está implementado.** Las tareas `RH-nn` entran al plan de trabajo (`docs/status/plan-2026-12-17.md`, que las ordena y parte las grandes) después del visto bueno de Mikel. Las que tocan `policies/`, `roles/`, `infra/versions.toml` o `.github/CODEOWNERS` entran como PR que Mikel revisa (invariante 7).
 - **Todas las ramas que citaba la lista vieja están en `main`** (`e3s2`, `e6s3-e7s2`, `e7s6`, `e8s5`, `aprob-1020`, `deuda-1020`, `deuda-cache` y las demás). `e10s3` y `e5s4` solo tienen de más un commit de merge de `main` hacia la rama.
@@ -113,6 +113,8 @@ El 2026-12-19 Mikel pidió al coordinador revisar esta lista y decidir por su cu
 | H41 | Cambios protegidos de T-09b: regla `repo-save` del ruteo y comentario de `risk_cases.toml` | CERRADO | T-09b |
 | H42 | Lo que el guardado al cierre todavía no cubre | DECIDIDO | T-09d |
 | H43 | Formato de `hallazgos.json` y verificador `findings` | DECIDIDO | T-10b |
+| H44 | `DiffCheck` cuenta `.home/` en modo host | DECIDIDO | sin número |
+| H45 | Rol `auditor` y cinco skills (archivos protegidos de T-10b) | CERRADO | T-10b |
 | D15 | `policies/repos.toml.example` (registro de repos) | CERRADO | — |
 | H11 | Umbrales de cuota y Telegram | MIKEL | RH-12 |
 | H12 | Salida `needs_human` | DECIDIDO | — |
@@ -561,6 +563,19 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 - **Verificado (2026-12-19, lectura del diff de T-10a y suite en verde):** el verificador `kind = "findings"` exige `version` 1 y, por hallazgo, `id`, `title`, `severity`, `category`, `file`, `line`, `evidence` y `proposed_issue` (`title`, `body`, `verify_cmd` opcional); comprueba además que cada archivo y línea citados existan en el repo y, si el rol lo pide, que exista el informe (`AUDITORIA.md`).
 - **Resolución (coordinador):** mergeado en `b76d14f`. Tres decisiones reversibles: un verificador propio tipado en Rust en vez de un comando en el rol; severidades y categorías como listas cerradas; y la comprobación de que las citas existen, que es la defensa contra una auditoría que invente archivos o líneas. Cambiar el formato después es una versión 2 del archivo, no una migración de la base.
 - **Tarea:** T-10b usa el verificador en `roles/auditor.toml` (archivo protegido que revisa Mikel).
+
+#### H44 · `DiffCheck` cuenta `.home/` en modo host — DECIDIDO
+
+- **Qué es:** en modo host el `HOME` de la corrida es `<workdir>/.home` y la CLI guarda ahí su sesión. El guardado de la rama excluye `.home/`, pero el verificador `diff` no: cuenta esos archivos como cambios.
+- **Verificado (2026-12-19, T-10b, L-1010):** con `max_files = 2`, los tests en modo host del rol `auditor` fallaban con `diff_too_large` (3 archivos) aunque el agente solo dejaba los dos entregables. En Docker no pasa: ahí el `HOME` del agente es el de la imagen y `<workdir>/.home` queda vacío.
+- **Resolución (coordinador):** no se corrige ahora. Las corridas reales van en Docker (decisión del 2026-12-17), así que no afecta a C-06 ni a C-07. Los tests de host del rol ignoran `.home/` en el repo de prueba. Antes de usar un verificador `diff` con `max_files` en modo host hay que hacer que `DiffCheck` excluya `.home/` de la raíz, igual que el guardado.
+- **Tarea:** chica, sin número todavía.
+
+#### H45 · Rol `auditor` y cinco skills (archivos protegidos de T-10b) — CERRADO
+
+- **Qué es:** T-10b agregó `roles/auditor.toml` y `roles/skills/{code-review,tech-debt,test-strategy,security-review,architecture-review}/SKILL.md` (invariante 7).
+- **Verificado (2026-12-19):** el coordinador leyó los seis archivos enteros; el diff de `roles/` de la rama tiene solo esos seis archivos nuevos; la suite pasa con copias de los archivos reales.
+- **Resolución:** Mikel los revisó y aprobó en la conversación el 2026-12-19 (M-03) con el perfil propuesto (`claude-sonnet-5-5`, 60 turnos, 3600 s), el tope de 60 hallazgos, `license: Propietaria` y tres retoques del charter aplicados en la ronda 2. Mergeado en `51bef00`. Cambiar de modelo o de topes después de la primera área auditada es un PR en `roles/`.
 
 #### H11 · Umbrales de cuota y Telegram — MIKEL
 
