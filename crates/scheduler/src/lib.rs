@@ -1104,13 +1104,18 @@ impl Scheduler {
             now,
         )
         .await?;
-        let issue = issues::get(&mut tx, job.issue_id).await?;
+        let issue = issues::get(&mut tx, job.issue_id)
+            .await?
+            .ok_or(StoreError::NotFound {
+                entity: "issue",
+                id: job.issue_id.as_uuid(),
+            })?;
         emit_internal(
             &mut tx,
             job.tenant_id,
             "repo.save_failed",
             Some(format!("repo.save_failed:{}", lease.run_id)),
-            issue.map(|i| i.correlation_id),
+            Some(issue.correlation_id),
             now,
             serde_json::json!({
                 "issue_id": job.issue_id,
