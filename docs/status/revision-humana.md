@@ -4,7 +4,7 @@ Este documento reemplaza por completo la lista anterior; la versión vieja queda
 
 - **Fecha:** 2026-12-17. La lista llevaba sin tocarse desde el 2026-10-20.
 - **Quién resolvió:** un agente, por delegación de Mikel del 2026-12-17 ("revísalo y resuélvelo"). Cada ítem se verificó contra `main` (HEAD `14cca6e`) leyendo el código; no se corrieron tests, Docker ni `cargo`.
-- **Recuento (49 ítems el 2026-12-17):** `CERRADO` 3 · `DECIDIDO` 38 · `MIKEL` 8. **Al 2026-12-18 (54 ítems, con H34–H38):** `CERRADO` 4 · `DECIDIDO` 42 (8 a ratificar) · `MIKEL` 8 (1 a ratificar).
+- **Recuento (49 ítems el 2026-12-17):** `CERRADO` 3 · `DECIDIDO` 38 · `MIKEL` 8. **Al 2026-12-19 (56 ítems, con H35–H40 y D15):** `CERRADO` 7 · `DECIDIDO` 42 · `MIKEL` 7. Ya no queda nada «a ratificar»: Mikel delegó esas decisiones el 2026-12-19 (sección 2).
 - **Estados:** `CERRADO` = ya está hecho en `main` o quedó obsoleto. `DECIDIDO` = decisión tomada por delegación; si implica cambios, hay una tarea derivada `RH-nn` (lista al final de la sección 4). `MIKEL` = solo él puede hacerlo.
 - **Nada de esto está implementado.** Las tareas `RH-nn` entran al plan de trabajo (`docs/status/plan-2026-12-17.md`, que las ordena y parte las grandes) después del visto bueno de Mikel. Las que tocan `policies/`, `roles/`, `infra/versions.toml` o `.github/CODEOWNERS` entran como PR que Mikel revisa (invariante 7).
 - **Todas las ramas que citaba la lista vieja están en `main`** (`e3s2`, `e6s3-e7s2`, `e7s6`, `e8s5`, `aprob-1020`, `deuda-1020`, `deuda-cache` y las demás). `e10s3` y `e5s4` solo tienen de más un commit de merge de `main` hacia la rama.
@@ -15,7 +15,7 @@ Ordenado por lo que bloquea antes.
 
 **Para la primera corrida real**
 
-1. **Token de la suscripción (H3).** Correr `claude setup-token` y guardar el token en el llavero con el nombre `ak-claude-token` (es el nombre que usa el comando del README: `security find-generic-password -s ak-claude-token -w`). Sin esto no hay corrida real.
+1. **Token de la suscripción (H3).** Correr `claude setup-token` y guardar el token en el llavero con el nombre `ak-claude-token` (es el nombre que usa el comando del README: `security find-generic-password -s ak-claude-token -w`). Sin esto no hay corrida real. **Hecho el 2026-12-18:** el token está en `~/.config/agentkernel/claude.env` (permisos `0600`, una línea `CLAUDE_TOKEN=`), no en el llavero; el README y `scripts/preflight-real-run.sh` leen ese archivo. Cada corrida con el modelo real sigue necesitando el OK expreso de Mikel.
 2. **Revisar el PR del rol real (D6, tarea RH-02).** Un agente prepara `roles/dev.toml` para Limceron; tú lo revisas y lo apruebas. Sin un rol revisado el worker no arranca. **Hecho el 2026-12-18:** Mikel aprobó el rol sin cambios (merge `47dade7`).
 3. **Guarda del host (H0).** Dos cosas: (a) mirar si `~/.aws/credentials` tiene perfiles con nombre y permisos de IAM (el incidente del 2026-10-06 no llegó a autenticarse, pero solo tú puedes mirar ese archivo y CloudTrail); (b) dar el visto bueno para activar la guarda: es un cambio en `.claude/settings.json`, que un agente no debe hacer sin tu permiso expreso. Mientras no se active, los agentes que programan en tu Mac siguen sin esa barrera.
 
@@ -35,17 +35,24 @@ Ordenado por lo que bloquea antes.
 9. **App de Slack (H9, D10).** Crear la app con Socket Mode y entregar los tokens y tus ids de Slack. Opcional: todo lo que hace Slack se puede hacer hoy con `akctl` y los avisos van por Telegram.
 10. **Usuario de GitHub para CODEOWNERS (D7).** Confirmarlo el día que AgentKernel tenga remoto.
 
-## 2. Para ratificar
+## 2. Ratificadas por delegación (2026-12-19)
 
-Decisiones tomadas por delegación que amplían lo que un agente hace sin un humano, aceptan un riesgo o contradicen algo que Mikel había dicho. Si dices que no, cambia lo que se indica.
+El 2026-12-19 Mikel pidió al coordinador revisar esta lista y decidir por su cuenta lo que pudiera. Las diez decisiones que estaban «a ratificar» quedan firmes. Ninguna toca un archivo protegido ni gasta la suscripción. Cada una dice qué cambia si Mikel la revierte.
 
-- **H3 · La primera corrida usa `policies/base.cedar` tal como está (borrador).** Esa política deja al rol `dev` ejecutar comandos R2 (incluidos los desconocidos) fuera de `prod` sin preguntar; solo R3 pide aprobación. Si dices que no: hay que revisar `base.cedar` antes de la primera corrida y se atrasa.
-- **H15 · Se acepta para la primera corrida que el agente pueda leer el token de la suscripción** con `env` o `printenv` dentro del sandbox. Se acepta porque la única salida de red del sandbox es `api.anthropic.com`. Si dices que no: RH-08 pasa a ser requisito de la primera corrida.
-- **D5 · `git reset --hard`, `git clean -fdx` y `git branch -D` locales se quedan en R2** (no piden aprobación). Todo lo que destruye algo en el remoto ya es R3. Si dices que no: pasan a R3 y el agente se detiene a pedirte permiso en operaciones de rutina.
-- **D6 · Los roles siguen en archivos `.toml` versionados, no en la base.** Tú habías pedido base de datos con mantenedores. Si dices que no: hace falta un ADR y una historia nueva antes de la corrida sostenida (ver el bloque D6).
-- **H21 (c) · Un wake aprobado recibe todas las credenciales R3 del rol que tengan el mismo motivo**, no solo la que pidió. Hoy no tiene efecto: el catálogo real no tendrá credenciales R3 (RH-07). Si dices que no: una credencial R3 por aprobación, y es un cambio de código antes de dar de alta la primera.
-- **H27 · El set sintético `evals/issues/` se publica con licencia CC0-1.0.** Son cuatro casos escritos por agentes. Si dices que no: indicar la licencia que prefieres.
-- **H38 · El espejo del repo no es un `git clone --mirror`** (ajuste sobre ADR-0074 §2, T-07). Es un repo bare que trae solo ramas y tags del origen, con `refs/heads/ak` y `refs/heads/ak/*` reservados a la plataforma: no se traen del origen ni se podan. Con un espejo completo, cada actualización borraría las ramas `ak/issue-<id>` con trabajo sin publicar. Consecuencia: una rama del origen que se llame `ak` o `ak/...` no llega al espejo. Si dices que no: hay que guardar las ramas de los issues en otro espacio de refs y cambiar §3 y §4 del ADR.
+- **H3 · `policies/base.cedar` se usa tal como está (borrador)** mientras el sandbox solo salga a `api.anthropic.com` y el rol no tenga credenciales. Cubre las corridas de humo (hechas el 2026-12-18) y la auditoría de Limceron. Esa política deja al rol `dev` ejecutar comandos R2 fuera de `prod` sin preguntar; solo R3 pide aprobación. Se revisa como PR protegido antes de la corrida sostenida, que abre el egress y entrega una credencial de publicación. Para revertirla: revisar `base.cedar` antes de la auditoría (C-06).
+- **H15 · El agente puede leer el token de la suscripción** con `env` o `printenv` dentro del sandbox. Se acepta en las mismas condiciones que H3. RH-08 sigue siendo requisito antes de abrir el egress. Para revertirla: RH-08 pasa a ser requisito de C-06.
+- **D5 · `git reset --hard`, `git clean -fdx` y `git branch -D` locales se quedan en R2.** Hay una razón nueva: desde ADR-0074 el directorio de la corrida es un clon desechable y la rama guardada en el espejo solo avanza (H39), así que esos comandos no pueden destruir trabajo ya guardado. El comentario «Decisiones a revisar» de `policies/risk_cases.toml` se quita en el próximo PR protegido. Para revertirla: pasan a R3 y el agente se detiene a pedir permiso en operaciones de rutina.
+- **D6 · Los roles siguen en archivos `.toml` versionados, no en la base.** Es la única que contradice algo que Mikel pidió (base de datos con mantenedores). Se mantiene porque Mikel ya aprobó `roles/dev.toml` como archivo el 2026-12-18 y porque no cierra nada: se retoma cuando haya más de un mantenedor. RH-30 escribe el ADR. Para revertirla: ADR e historia nueva antes de la corrida sostenida (ver el bloque D6).
+- **H21 (c) · Un wake aprobado recibe todas las credenciales R3 del rol que tengan el mismo motivo.** Se mantiene lo implementado (ADR-0062). No tiene efecto mientras el catálogo no tenga credenciales R3. El PR protegido que dé de alta la primera credencial R3 tiene que decir qué credenciales recibe un wake aprobado, y ahí Mikel lo revisa con un caso concreto. RH-18 sigue siendo requisito de ese PR. Para revertirla: una credencial R3 por aprobación, como criterio nuevo de RH-18.
+- **H27 · El set sintético `evals/issues/` lleva licencia CC0-1.0.** Solo tiene efecto si el repo se publica; hasta entonces se cambia sin costo.
+- **H35 · La guarda de presupuesto cuenta la salida de menos durante la corrida.** Se acepta y se mide en la auditoría de Limceron (C-06). Para revertirla: pedir a la CLI los mensajes parciales, como tarea nueva antes de la corrida sostenida.
+- **H36 · Que `make test` de Limceron salga con 0 en la imagen es el primer issue de desarrollo de la plataforma** (opción a). Para revertirla: indicar (b) o (c).
+- **H38 · El espejo del repo no es un `git clone --mirror`.** Implementado y probado en T-07 y T-08. Para revertirla: guardar las ramas de los issues en otro espacio de refs y cambiar §3 y §4 del ADR.
+- **H39 · La rama del issue en el espejo solo avanza y las fotos de la plataforma se encadenan.** Lo implementa T-09a. Para revertirla: no sacar foto mientras el directorio se vaya a reutilizar.
+
+**Decisión nueva del mismo día:** H40, la identidad de los commits del agente.
+
+**Lo que el coordinador no decidió, porque no le corresponde:** todo lo de la sección 1; activar la guarda del host (H0); borrar ramas; cualquier cambio en `policies/`, `roles/` o `infra/versions.toml`, que sigue entrando como PR que revisa Mikel; y cada corrida con el modelo real.
 
 ## 3. Índice
 
@@ -57,8 +64,8 @@ Decisiones tomadas por delegación que amplían lo que un agente hace sin un hum
 | D2 | Versiones fijadas de herramientas | DECIDIDO | RH-13 |
 | D3 | Tabla de precios | CERRADO | — |
 | D4 | Tabla de ruteo de producción | CERRADO | — |
-| D5 | Clasificación de riesgo; git local | DECIDIDO (ratificar) | RH-02 |
-| D6 | Roles reales y dónde viven | DECIDIDO (ratificar) | RH-02, RH-30 |
+| D5 | Clasificación de riesgo; git local | DECIDIDO | RH-02 |
+| D6 | Roles reales y dónde viven | DECIDIDO | RH-02, RH-30 |
 | D7 | Usuario de GitHub en CODEOWNERS | MIKEL | — |
 | D8 | Lista de egress del sandbox | DECIDIDO | RH-13 |
 | D9 | Schemas de hooks genéricos | DECIDIDO | — |
@@ -67,29 +74,29 @@ Decisiones tomadas por delegación que amplían lo que un agente hace sin un hum
 | D12 | Catálogo de credenciales | DECIDIDO | RH-05, RH-06, RH-07 |
 | D13 | Imagen que compila el PEP | DECIDIDO | RH-13 |
 | D14 | Políticas de merge autónomo | DECIDIDO | RH-17 |
-| H3 | Primera corrida real | MIKEL (ratificar) | RH-01, RH-03, RH-04 |
+| H3 | Primera corrida real | DECIDIDO | RH-01, RH-03, RH-04 |
 | D1 | Terraform y RTK | DECIDIDO | RH-29 |
 | H4 | Criterios reformulados por agentes | DECIDIDO | RH-30 |
-| H5 | Riesgos del modo host | DECIDIDO | RH-09 |
+| H5 | Riesgos del modo host | CERRADO | RH-09 |
 | H6 | Configuración de GitHub para webhooks | MIKEL | RH-11 |
 | H7 | Dos roles humanos en la base | DECIDIDO | RH-30 |
 | H8 | Instalaciones permitidas de GitHub | DECIDIDO | RH-11 |
 | H9 | Slack real | MIKEL | — |
 | H10 | Hooks salientes reales | DECIDIDO | — |
 | H14 | Test del seccomp del sandbox | DECIDIDO | RH-10 |
-| H15 | Token legible dentro del sandbox | DECIDIDO (ratificar) | RH-08 |
+| H15 | Token legible dentro del sandbox | DECIDIDO | RH-08 |
 | H16 | Quién provee el repo | DECIDIDO | RH-04 |
 | H17 | Evasiones conocidas del PEP | DECIDIDO | RH-08 |
 | H18 | Renovación de credenciales | DECIDIDO | RH-06 |
 | H19 | Vínculo issue ↔ PR y merge | DECIDIDO | RH-05, RH-17 |
 | H20 | `--resume` con la CLI real | DECIDIDO | RH-01 |
-| H21 | Aprobaciones R3 de un solo uso | DECIDIDO (ratificar c) | RH-18 |
+| H21 | Aprobaciones R3 de un solo uso | DECIDIDO | RH-18 |
 | H22 | Planificación por objetivo | DECIDIDO | RH-22 |
 | H23 | Comandos y comentarios desde Slack | DECIDIDO | RH-19, RH-20 |
 | H24 | Canary y rollback | DECIDIDO | RH-26 |
 | H25 | Herramientas largas | DECIDIDO | RH-21 |
 | H26 | Umbral de la alerta de cache | DECIDIDO | — |
-| H27 | Evals | DECIDIDO (ratificar licencia) | RH-14 |
+| H27 | Evals | DECIDIDO | RH-14 |
 | H28 | Tools diferidas | DECIDIDO | RH-01 |
 | H29 | Modelo del mundo | DECIDIDO | RH-24 |
 | H30 | Memoria del rol | DECIDIDO | RH-23 |
@@ -97,10 +104,12 @@ Decisiones tomadas por delegación que amplían lo que un agente hace sin un hum
 | H32 | Ruteo de alertas | DECIDIDO | RH-19, RH-20 |
 | H33 | GitLab | DECIDIDO | RH-27 |
 | H34 | Router de modelos y experimentos | DECIDIDO | RH-28 |
-| H35 | La guarda de presupuesto cuenta la salida de menos | DECIDIDO (ratificar) | — |
-| H36 | Limceron no compila en Linux | DECIDIDO (ratificar) | — |
-| H37 | Origen del repo caído al despertar un issue | DECIDIDO | T-08 |
-| H38 | El espejo no es un `clone --mirror` | DECIDIDO (ratificar) | — |
+| H35 | La guarda de presupuesto cuenta la salida de menos | DECIDIDO | C-06 |
+| H36 | Limceron no compila en Linux | DECIDIDO | C-07 |
+| H37 | Origen del repo caído al despertar un issue | CERRADO | T-08 |
+| H38 | El espejo no es un `clone --mirror` | CERRADO | T-07 |
+| H39 | Guardar dos veces desde el mismo directorio choca con el avance rápido estricto | DECIDIDO | T-09a |
+| H40 | Identidad de los commits del agente | DECIDIDO | T-09c |
 | D15 | `policies/repos.toml.example` (registro de repos) | CERRADO | — |
 | H11 | Umbrales de cuota y Telegram | MIKEL | RH-12 |
 | H12 | Salida `needs_human` | DECIDIDO | — |
@@ -115,7 +124,7 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 ### Antes de la primera corrida real
 
 - **RH-01 · Guía y comprobación previa de la primera corrida real.** Toca `README.md` (sección "Correr el worker con la CLI real") y un script nuevo en `scripts/`. Hoy el comando del README no incluye `AK_ENV`, que es obligatoria, y la sección dice cosas viejas ("`prices.toml` sigue en borrador", "el PEP llega después"). Aceptación: el comando del README arranca el worker en docker tal cual; el script de comprobación sale con 0 cuando están la imagen, la red, el rol, el token en el llavero y la versión de precios, y si falta algo lo nombra sin imprimir jamás el token; la guía lista lo que hay que anotar de la corrida: modelo auxiliar que usa la CLI (H2), tokens del prefijo del primer turno (≤ 15.000), `cache_read > 0` en la segunda corrida del mismo rol (H20), que `--setting-sources=` vacío funcione y si los subagentes heredan `--tools` (H28). Tamaño S. **Hecha el 2026-12-18** (T-02 del plan, merge `b43d5b3`), y el comando arrancó tal cual en la corrida de humo del mismo día (C-05). Lo anotado está en `docs/evals/primera-corrida.md`: sin modelo auxiliar en esas corridas (H2), prefijo de 6.095 tokens, `--setting-sources=` sin error y cache leído entre dos corridas nuevas del rol (H20); quedan sin medir los subagentes (H28) y RTK con la CLI real.
-- **RH-02 · Rol `dev` real para Limceron (PR protegido).** Toca `roles/dev.toml` (copia revisada de `roles/dev.toml.example`) y el comentario "Decisiones a revisar" de `policies/risk_cases.toml`. Contenido decidido: `verify_command = "make test"`, perfil de suscripción con `claude-sonnet-5-5`, `max_turns = 30`, `run_timeout_secs = 1800`, las seis herramientas del borrador; sin `[merge]`, sin `credentials`, sin `allow_needs_human`, sin memoria, mundo ni incidentes. Aceptación: el worker carga el rol sin error y `akctl policy check --role dev --env dev --tool Bash --input '{"command":"make test"}'` sale con 0. Tamaño S. **Hecha el 2026-12-18** (T-03 del plan, merge `47dade7`, rol aprobado por Mikel). Queda una parte: quitar el comentario "Decisiones a revisar" de `policies/risk_cases.toml`, que espera la ratificación de D5.
+- **RH-02 · Rol `dev` real para Limceron (PR protegido).** Toca `roles/dev.toml` (copia revisada de `roles/dev.toml.example`) y el comentario "Decisiones a revisar" de `policies/risk_cases.toml`. Contenido decidido: `verify_command = "make test"`, perfil de suscripción con `claude-sonnet-5-5`, `max_turns = 30`, `run_timeout_secs = 1800`, las seis herramientas del borrador; sin `[merge]`, sin `credentials`, sin `allow_needs_human`, sin memoria, mundo ni incidentes. Aceptación: el worker carga el rol sin error y `akctl policy check --role dev --env dev --tool Bash --input '{"command":"make test"}'` sale con 0. Tamaño S. **Hecha el 2026-12-18** (T-03 del plan, merge `47dade7`, rol aprobado por Mikel). Queda una parte: quitar el comentario "Decisiones a revisar" de `policies/risk_cases.toml`. D5 quedó firme el 2026-12-19, así que el comentario se quita en el próximo PR protegido (va con el de T-09b).
 - **RH-03 · Compilador de C en la imagen del sandbox** (paso 2). Toca `infra/sandbox/Dockerfile`: hoy la imagen final solo instala `ca-certificates` y `git` (línea 93), así que `make test` de Limceron no puede correr ni para el agente ni para el verificador. Aceptación: `docker run --rm --network none ak-sandbox:dev sh -c 'make --version && cc --version'` sale con 0 como usuario `agent` y `just sandbox-verify` pasa. Tamaño S. **Hecha el 2026-12-18** (T-04 del plan, merge `68ee2c9`): la imagen trae `make`, `gcc` y `libc6-dev`. `make test` de Limceron todavía no pasa dentro de la imagen, pero por el código de Limceron (H36).
 - **RH-04 · Ciclo de vida del repo, etapa A: clonar, rama por issue y base fijada** (paso 2). Es la primera mitad del hueco funcional que Mikel ya aprobó; esta tarea fija los criterios que salen de H16 y H25. Toca `crates/ak-worker` y `crates/verifiers`. Aceptación: (a) la corrida arranca con el repo ya clonado por la plataforma en `/workspace`, en una rama propia del issue, sin que el agente necesite red ni credencial para leerlo; (b) la base del verificador `diff` se fija antes de lanzar al agente y un rol con base simbólica (`main`) ya no da `diff_unavailable` (test en `crates/ak-worker/tests/verifiers.rs`); (c) un segundo wake del mismo issue parte de la rama del issue, no de un directorio vacío. Lleva ADR. Tamaño M. Diseño en ADR-0074 (aceptado el 2026-12-18); en el plan son T-05 a T-09b.
 
@@ -200,18 +209,20 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 - **Verificado:** `policies/routing.toml:2` dice "Aprobada por el usuario el 2026-10-16 (D4)" y es la tabla por defecto de server y worker.
 - **Resolución:** cerrado. Aviso: después de esa aprobación varias historias agregaron reglas sin revisión (comentarios humanos, alertas, GitLab, merge, `ignore` de cache, memoria, mundo y failover). Las que importan se revisan en RH-19; el resto son reglas `ignore`.
 
-#### D5 · `policies/risk.toml` y `policies/risk_cases.toml` — DECIDIDO (ratificar)
+#### D5 · `policies/risk.toml` y `policies/risk_cases.toml` — DECIDIDO
 
 - **Qué era:** la clasificación de riesgo R0–R3 de comandos. Mikel dudaba de si `git clean -fdx`, `git reset --hard` y `git branch -D` locales debían ser R3.
 - **Verificado:** están en R2 (`crates/policy/src/rules.rs:502-513`; casos en `policies/risk_cases.toml:651-663`). Todo push destructivo es R3: `--force`, `-f`, `--force-with-lease`, `--mirror`, `--delete`, `--prune` y los refspec que empiezan con `+` o `:` (`rules.rs:525-545`; casos en las líneas 18, 325 y 330). Leído en el código, no ejecutado.
 - **Resolución:** se quedan en R2, como recomendó el coordinador el 2026-10-16: solo destruyen trabajo local de un workspace desechable, y con la rama por issue lo publicado está en el remoto. R3 obligaría a pedir permiso en operaciones de rutina. Ambos archivos siguen marcados como borrador.
+- **Firme desde el 2026-12-19:** ratificada por delegación de Mikel (sección 2).
 - **Tarea:** RH-02 quita el comentario "Decisiones a revisar".
 
-#### D6 · `roles/` (rol real) — DECIDIDO (ratificar)
+#### D6 · `roles/` (rol real) — DECIDIDO
 
 - **Qué era:** elegir los roles reales, su comando de verificación, modelo y `max_turns`. Mikel comentó que la parametrización de roles debería estar en una base de datos, a cargo de mantenedores, y pidió las razones de los archivos `.toml`.
 - **Verificado:** `roles/` solo tiene borradores `.example` (`demo`, `dev`, `planner`, `reviewer`, `security`, `sre`); el worker carga únicamente `*.toml`. `dev.toml.example` no tiene `verify_command`. No existe ningún ADR sobre roles en la base.
 - **Resolución:** los roles siguen en archivos versionados, por tres razones: el invariante 7 exige que entren por PR revisado, y git ya da revisión, historial y vuelta atrás; la capa L0 del prompt tiene que ser idéntica byte a byte y el worker la fija por hash al cargar, lo que es directo con un archivo e implica un flujo de publicación nuevo con una tabla; y moverlos a la base exige construir la revisión, la auditoría y los permisos que hoy son gratis. Se puede retomar cuando haya más de un mantenedor. Primer rol real: `dev`, para Limceron, con `make test` como verificación (el `Makefile` de Limceron define `test` en la línea 157).
+- **Firme desde el 2026-12-19:** ratificada por delegación de Mikel (sección 2).
 - **Tarea:** RH-02 (rol) y RH-30 (ADR).
 
 #### D7 · `.github/CODEOWNERS` — MIKEL
@@ -273,11 +284,12 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 
 ### Decisiones de diseño
 
-#### H3 · Primera corrida real con la suscripción — MIKEL (ratificar)
+#### H3 · Primera corrida real con la suscripción — DECIDIDO
 
 - **Qué era:** dónde corre la CLI real la primera vez: en el host o en el sandbox de Docker.
 - **Verificado:** el sandbox está en `main`. Solo en docker existen el PEP, el hook de RTK y la guarda de lecturas; en modo host `settings.json` va vacío y el agente llega al Postgres local (H5). El README ya trae el comando en docker, pero le falta `AK_ENV` (obligatoria, `crates/ak-worker/src/config.rs:543`). El directorio de la corrida nace vacío (`config.rs:123`) y el sandbox solo sale a `api.anthropic.com`, así que hoy el agente no puede obtener el repo de Limceron. La imagen no trae compilador de C.
-- **Resolución:** docker (`AK_SANDBOX=docker`, `AK_ENV=dev`, `AK_MAX_RUNS_PER_DAY=1`), en dos pasos: primero una corrida de humo en un directorio vacío, que valida la CLI real, el modelo auxiliar, el cache y el prefijo; después la auditoría de Limceron, cuando la plataforma ya clone el repo y la imagen tenga `make` y `cc`. Consecuencias: en docker nunca se reanuda una sesión (H20) y el token se ve en `docker inspect` mientras el contenedor existe. Queda en `MIKEL` por el token (punto 1 de la sección 1).
+- **Resolución:** docker (`AK_SANDBOX=docker`, `AK_ENV=dev`, `AK_MAX_RUNS_PER_DAY=1`), en dos pasos: primero una corrida de humo en un directorio vacío, que valida la CLI real, el modelo auxiliar, el cache y el prefijo; después la auditoría de Limceron, cuando la plataforma ya clone el repo y la imagen tenga `make` y `cc`. Consecuencias: en docker nunca se reanuda una sesión (H20) y el token se ve en `docker inspect` mientras el contenedor existe. Quedaba en `MIKEL` por el token; Mikel lo entregó el 2026-12-18 y las dos corridas de humo se hicieron ese día (C-05). Falta el paso 2, la auditoría de Limceron (C-06), que espera el ciclo de vida del repo.
+- **Firme desde el 2026-12-19:** ratificada por delegación de Mikel (sección 2).
 - **Tarea:** RH-01, RH-02, RH-03 y RH-04.
 
 #### D1 · Terraform y RTK — DECIDIDO
@@ -294,7 +306,7 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 - **Resolución:** ratificados. Los cuatro son iguales o más restrictivos que el original, y todo lo construido en dos meses se apoya en ellos.
 - **Tarea:** RH-30 (marcarlos en el backlog).
 
-#### H5 · Riesgos del modo host — DECIDIDO
+#### H5 · Riesgos del modo host — CERRADO
 
 - **Qué era:** en modo host el agente corre con el mismo usuario que el worker: puede vaciar su spool, leer fuera de su directorio y llegar al Postgres local. Se había aceptado "solo con repos descartables hasta tener el sandbox".
 - **Verificado:** el sandbox ya está en `main`, pero `host` sigue siendo el valor por defecto de `AK_SANDBOX` (`crates/ak-worker/src/config.rs:439-440`).
@@ -341,11 +353,12 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 - **Resolución:** no se acepta el perfil sin test. Se escribe como test de Docker dentro de un contenedor desechable; si un agente no puede, la tarea deja el comando para Mikel.
 - **Tarea:** RH-10.
 
-#### H15 · El token de la suscripción es legible dentro del sandbox — DECIDIDO (ratificar)
+#### H15 · El token de la suscripción es legible dentro del sandbox — DECIDIDO
 
 - **Qué era:** la CLI recibe el token por una variable de entorno y sus herramientas lo heredan: el agente puede leerlo con `env` y llevarlo al modelo o a la traza.
 - **Verificado:** la lectura de `/proc/*/environ` está bloqueada antes de Cedar (`crates/policy/src/guards.rs:12`, `pdp.rs:448`). El redactor de la corrida cubre todo el entorno del pedido y las credenciales (`crates/drivers/src/port.rs:141`). El residual sigue: nada impide `env` o `printenv`.
 - **Resolución:** se acepta para la primera corrida porque la única salida de red es `api.anthropic.com` y la traza se redacta. Antes de la corrida sostenida, que abre el egress a paquetes y a GitHub, se cierra de verdad. La nota sobre la guarda de lecturas va a ADR-0046.
+- **Firme desde el 2026-12-19:** ratificada por delegación de Mikel (sección 2).
 - **Tarea:** RH-08 y RH-30.
 
 #### H16 · Quién provee el repo de la corrida — DECIDIDO
@@ -383,11 +396,12 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 - **Resolución:** en docker no se reanuda nunca y no se monta el directorio de sesiones. Como las corridas reales son en docker, la reanudación queda sin probar y sin usar. En la primera corrida se mide si el cache del prefijo pega entre dos corridas nuevas del mismo rol.
 - **Tarea:** RH-01.
 
-#### H21 · Aprobaciones R3 de un solo uso — DECIDIDO (ratificar c)
+#### H21 · Aprobaciones R3 de un solo uso — DECIDIDO
 
 - **Qué era:** tres decisiones sobre las aprobaciones R3: (a) un wake sin aprobación sigue sin la credencial R3; (b) la aprobación se consume al entregarla, no al usarla; (c) el wake aprobado recibe todas las credenciales R3 del rol con el mismo motivo. Más varios residuales de QA.
 - **Verificado:** la implementación está en `main` (ADR-0062). El residual de las llamadas paralelas sigue abierto (`docs/adr/0062-aprobacion-r3-de-un-solo-uso.md:48`) y `crates/policy/src/pep.rs` no tiene candado sobre el log. El límite de frecuencia que hay en `crates/channels-slack` es el de las llamadas a Slack, no el de los clics.
 - **Resolución:** se ratifican (a) y (b), que son más restrictivas. (c) va a ratificación; mientras tanto no tiene efecto, porque el catálogo real no tendrá credenciales R3. Se adopta la recomendación de negar todo R2 `unknown` en una corrida con credencial R3.
+- **Firme desde el 2026-12-19:** ratificada por delegación de Mikel (sección 2).
 - **Tarea:** RH-18 (requisito para la primera credencial R3).
 
 #### H22 · Planificación por objetivo — DECIDIDO
@@ -424,11 +438,12 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 - **Verificado:** ningún rol declara `cache_hit_threshold_pct`. La retención existe: `CONTEXT_PREFIXES_PER_ROLE = 64` (`crates/store/src/runs.rs:577`).
 - **Resolución:** sin umbral hasta tener una semana de datos reales; la alerta sigue apagada. El tope de 64 prefijos por rol se acepta.
 
-#### H27 · Evals — DECIDIDO (ratificar licencia)
+#### H27 · Evals — DECIDIDO
 
 - **Qué era:** seis puntos del harness de evals: tabla de precios congelada en borrador, licencia del set sintético, workflow nocturno, definición de "entregado", comparación contra un baseline que no existe y el primer perfil con la CLI real; más dos defectos de QA.
 - **Verificado:** `evals/baseline/prices.toml` sigue marcado como borrador. El repo no tiene `LICENSE`. Solo hay perfiles falsos (`fake-host`, `fake-docker`). Al vencer el caso, el harness solo suelta el worker (`crates/evals/src/runner.rs:394-408`) y `main.rs:102` solo borra su propia base.
 - **Resolución:** la tabla congelada se aprueba (es copia de la tabla ya aprobada); CC0-1.0 para el set sintético, a ratificar; el workflow nocturno se queda; "entregado" sigue siendo `done` por verificadores hasta que exista el vínculo con el PR; el primer perfil real lo lanza Mikel, después de los dos arreglos.
+- **Firme desde el 2026-12-19:** ratificada por delegación de Mikel (sección 2).
 - **Tarea:** RH-14.
 
 #### H28 · Tools diferidas — DECIDIDO
@@ -479,32 +494,49 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 - **Resolución:** siguen apagados hasta tener el baseline y una semana de corridas reales. El primer experimento se decide con esos datos. El tier pequeño se confirma contra la fuente de retiros antes de encender el router.
 - **Tarea:** RH-28 (después).
 
-#### H35 · La guarda de presupuesto cuenta la salida de menos durante la corrida — DECIDIDO (ratificar)
+#### H35 · La guarda de presupuesto cuenta la salida de menos durante la corrida — DECIDIDO
 
 - **Qué es:** la CLI real informa la salida de cada turno a medias y el total exacto solo al cerrar. La guarda que corta una corrida por presupuesto suma esos parciales, así que ve menos salida de la que hubo.
 - **Verificado:** en las dos corridas reales del 2026-12-18 los turnos sumaron 134 y 177 tokens de salida contra 198 y 269 informados al final (entre 32 % y 34 % menos). El ledger asienta el total correcto (`docs/evals/primera-corrida.md`, `docs/reference/claude-code-headless.md`).
 - **Resolución:** se acepta por ahora. El presupuesto que decide si se lanza la corrida siguiente sale del ledger, que es exacto; el margen de error es solo el corte a mitad de una corrida. Se mide en la auditoría de Limceron. Si dices que no: hay que pedirle a la CLI los mensajes parciales (`--include-partial-messages`), que agranda la traza, y es una tarea nueva antes de la corrida sostenida.
+- **Firme desde el 2026-12-19:** ratificada por delegación de Mikel (sección 2).
 
-#### H36 · Limceron no compila en Linux — DECIDIDO (ratificar)
+#### H36 · Limceron no compila en Linux — DECIDIDO
 
 - **Qué es:** `make test` de Limceron falla dentro del sandbox (Debian, GCC 14). El rol `dev` verifica con `make test`, así que hoy ningún issue de Limceron podría cerrarse por el verificador.
 - **Verificado (2026-12-18, copia de `ca60296`, sin red, usuario `agent`):** unos 52 errores en 7 archivos (`src/ir_emit_arm64.c`, `main.c`, `wit_load.c`, `codegen.c`, `lsp.c`, `typecheck.c`, `package.c`). Dos causas: con `-std=c99` glibc oculta `popen`, `pclose`, `realpath` y `PATH_MAX`; y GCC da avisos que el compilador de la Mac no da (`-Wformat-truncation`, variables sin usar, una sin inicializar) y el Makefile los trata como error. El repo no tiene CI. La imagen sí compila C: lo prueba `sandbox-verify`.
 - **Opciones:** (a) que sea el primer issue de desarrollo de la plataforma sobre Limceron, con objetivo medible `make test` sale con 0 en la imagen; necesita antes el ciclo de vida del repo (T-05 a T-09) y no bloquea la auditoría de solo lectura. (b) Mikel lo corrige a mano en Limceron antes. (c) Cambiar el comando de verificación del rol `dev` mientras tanto (archivo protegido).
 - **Resolución:** (a). El coordinador la recomendó y Mikel respondió "ok" el 2026-12-18 a la pregunta conjunta (opción de H36 y lanzar T-05), sin nombrar la opción; se toma como aceptación de la recomendada y queda para ratificar. Será el primer issue de desarrollo sobre Limceron cuando esté el ciclo de vida del repo (T-05 a T-09). Si dices que no: indicar (b) o (c).
+- **Firme desde el 2026-12-19:** ratificada por delegación de Mikel (sección 2).
+- **Tarea:** C-07.
 
-#### H37 · Origen del repo caído al despertar un issue — DECIDIDO
+#### H37 · Origen del repo caído al despertar un issue — CERRADO
 
 - **Qué es:** desde T-08 el worker actualiza el espejo del repo antes de lanzar la corrida de un issue con repo. Si esa actualización falla (origen caído, red, rama por defecto borrada), la corrida no se lanza (ADR-0074 §2). El ADR no dice qué le pasa al issue.
 - **Verificado (2026-12-18):** `ensure_mirror` (T-07) devuelve un error tipado y deja el espejo como estaba; nadie lo llama todavía. Hoy no existe un resultado de job ni un motivo de bloqueo para este caso.
 - **Opciones:** (a) reintentar con espera, igual que una falla transitoria del proveedor (`ProviderUnavailable`: 30 s ×4 con tope de 15 min) y, agotados los intentos, `blocked` con motivo `repo_unavailable`; no gasta tokens y se recupera solo de un corte corto. (b) Bloquear al primer fallo con `repo_unavailable` y que un humano reabra; más simple, pero un corte de red de un minuto deja issues bloqueados. Recomendación del coordinador: (a).
 - **Resolución (Mikel, 2026-12-18):** opción (a). Mikel respondió "ok" a la pregunta "¿(a) o (b)?" que traía (a) como recomendada; el coordinador lo toma como (a). Reintento con espera con la misma curva que `ProviderUnavailable` y, agotados los intentos, `blocked` con `repo_unavailable`; no cuenta para el breaker. Cada reintento crea una corrida (sin tokens) y cuenta para `AK_MAX_RUNS_PER_DAY`, igual que los reintentos del proveedor.
-- **Tarea:** T-08.
+- **Tarea:** T-08, hecha el 2026-12-19 (merge `945f57e`).
 
-#### H38 · El espejo no es un `clone --mirror` — DECIDIDO (ratificar)
+#### H38 · El espejo no es un `clone --mirror` — CERRADO
 
 - **Qué es:** ADR-0074 §2 decía `git clone --mirror` y `git fetch --prune`. T-07 lo implementó como `git init --bare` + `fetch --atomic --prune` con refspecs explícitos (ramas y tags), sin remoto configurado, y con `refs/heads/ak` y `refs/heads/ak/*` excluidos.
 - **Verificado (2026-12-18, git 2.54, repos temporales y tests de `crates/ak-worker/tests/repo_mirror.rs`):** con el refspec excluido, una rama `ak/issue-1` creada en el espejo sobrevive a la actualización y una rama `ak` o `ak/x` del origen no se trae. Sin la exclusión, el `fetch --prune` de espejo completo borra lo que no está en el origen.
-- **Resolución:** ajuste aplicado y anotado en el ADR (nota del 2026-12-18). Requiere git ≥ 2.36 en el host. Si dices que no: ver la sección 2.
+- **Resolución:** ajuste aplicado y anotado en el ADR (nota del 2026-12-18). Requiere git ≥ 2.36 en el host. Firme desde el 2026-12-19 (sección 2); T-08 ya clona desde ese espejo.
+
+#### H39 · Guardar dos veces desde el mismo directorio choca con el avance rápido estricto — DECIDIDO
+
+- **Qué es:** ADR-0074 §4 pide dos cosas que se contradicen cuando la plataforma guarda más de una vez desde el mismo directorio de trabajo (tras una herramienta larga, o en un wake que reanuda en modo host). La foto del árbol es un commit nuevo `S` con padre `HEAD`, y el guardado exige que el `HEAD` del clon descienda de lo ya guardado. Tras la primera foto, lo guardado es `S` y el `HEAD` del clon sigue en su padre: el segundo guardado se rechazaría siempre con `repo_save_failed`.
+- **Verificado (2026-12-19):** por lectura del ADR y del flujo de T-08; todavía no hay código de guardado. En corridas nuevas en Docker no pasa, porque cada wake clona desde lo guardado.
+- **Resolución (coordinador):** la regla que se mantiene sin excepción es que la rama `ak/issue-<id>` del espejo solo avanza (lo guardado antes siempre queda como ancestro). Si lo que el clon no tiene son únicamente fotos hechas por la plataforma, la foto nueva se encadena sobre la anterior (padres: la foto anterior y, si el agente commiteó, su `HEAD`). Si faltan commits que no son fotos, el agente reescribió historia y se rechaza como decía el ADR. Las fotos se reconocen por la identidad y el mensaje fijos del commit. Si dices que no: la alternativa es no sacar foto mientras el directorio se vaya a reutilizar, y entonces una herramienta larga o un wake que reanuda perderían lo no commiteado si el worker muere.
+- **Tarea:** T-09a (nota fechada en el ADR).
+
+#### H40 · Identidad de los commits del agente — DECIDIDO
+
+- **Qué es:** desde T-08 el agente trabaja en un clon y se espera que haga commits, pero dentro del sandbox no hay `user.name` ni `user.email`: el `HOME` de la corrida nace vacío y la imagen no trae configuración de git.
+- **Verificado (2026-12-19, contenedor desechable de `ak-sandbox:dev`, sin red, usuario `agent`):** `git commit` sale con 128 (`unable to auto-detect email address`). Con `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` y `GIT_COMMITTER_EMAIL` en el entorno sale con 0 y el commit lleva esa identidad.
+- **Resolución (coordinador, por delegación del 2026-12-19):** la identidad la pone la plataforma, no el agente. Van esas cuatro variables en el entorno de la corrida, con nombre `AgentKernel (<rol>)` y correo `<rol>@agents.agentkernel.local`. Es distinta de la identidad de las fotos de la plataforma (`AgentKernel <platform@agentkernel.local>`, H39). No es una barrera: el agente puede crear un commit con otro autor; sirve para que no tenga que inventarse una y para que el historial sea uniforme. Con qué identidad atribuye GitHub esos commits depende de la cuenta bot o la GitHub App (H6) y se decide en T-16.
+- **Tarea:** T-09c (tamaño S), antes del primer issue de desarrollo sobre Limceron (C-07).
 
 #### H11 · Umbrales de cuota y Telegram — MIKEL
 
