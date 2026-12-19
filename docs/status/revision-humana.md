@@ -4,7 +4,7 @@ Este documento reemplaza por completo la lista anterior; la versión vieja queda
 
 - **Fecha:** 2026-12-17. La lista llevaba sin tocarse desde el 2026-10-20.
 - **Quién resolvió:** un agente, por delegación de Mikel del 2026-12-17 ("revísalo y resuélvelo"). Cada ítem se verificó contra `main` (HEAD `14cca6e`) leyendo el código; no se corrieron tests, Docker ni `cargo`.
-- **Recuento (49 ítems):** `CERRADO` 3 · `DECIDIDO` 38 · `MIKEL` 8.
+- **Recuento (49 ítems el 2026-12-17):** `CERRADO` 3 · `DECIDIDO` 38 · `MIKEL` 8. **Al 2026-12-18 (54 ítems, con H34–H38):** `CERRADO` 4 · `DECIDIDO` 42 (8 a ratificar) · `MIKEL` 8 (1 a ratificar).
 - **Estados:** `CERRADO` = ya está hecho en `main` o quedó obsoleto. `DECIDIDO` = decisión tomada por delegación; si implica cambios, hay una tarea derivada `RH-nn` (lista al final de la sección 4). `MIKEL` = solo él puede hacerlo.
 - **Nada de esto está implementado.** Las tareas `RH-nn` entran al plan de trabajo (`docs/status/plan-2026-12-17.md`, que las ordena y parte las grandes) después del visto bueno de Mikel. Las que tocan `policies/`, `roles/`, `infra/versions.toml` o `.github/CODEOWNERS` entran como PR que Mikel revisa (invariante 7).
 - **Todas las ramas que citaba la lista vieja están en `main`** (`e3s2`, `e6s3-e7s2`, `e7s6`, `e8s5`, `aprob-1020`, `deuda-1020`, `deuda-cache` y las demás). `e10s3` y `e5s4` solo tienen de más un commit de merge de `main` hacia la rama.
@@ -99,7 +99,7 @@ Decisiones tomadas por delegación que amplían lo que un agente hace sin un hum
 | H34 | Router de modelos y experimentos | DECIDIDO | RH-28 |
 | H35 | La guarda de presupuesto cuenta la salida de menos | DECIDIDO (ratificar) | — |
 | H36 | Limceron no compila en Linux | DECIDIDO (ratificar) | — |
-| H37 | Origen del repo caído al despertar un issue | MIKEL | T-08 |
+| H37 | Origen del repo caído al despertar un issue | DECIDIDO | T-08 |
 | H38 | El espejo no es un `clone --mirror` | DECIDIDO (ratificar) | — |
 | D15 | `policies/repos.toml.example` (registro de repos) | CERRADO | — |
 | H11 | Umbrales de cuota y Telegram | MIKEL | RH-12 |
@@ -492,12 +492,13 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 - **Opciones:** (a) que sea el primer issue de desarrollo de la plataforma sobre Limceron, con objetivo medible `make test` sale con 0 en la imagen; necesita antes el ciclo de vida del repo (T-05 a T-09) y no bloquea la auditoría de solo lectura. (b) Mikel lo corrige a mano en Limceron antes. (c) Cambiar el comando de verificación del rol `dev` mientras tanto (archivo protegido).
 - **Resolución:** (a). El coordinador la recomendó y Mikel respondió "ok" el 2026-12-18 a la pregunta conjunta (opción de H36 y lanzar T-05), sin nombrar la opción; se toma como aceptación de la recomendada y queda para ratificar. Será el primer issue de desarrollo sobre Limceron cuando esté el ciclo de vida del repo (T-05 a T-09). Si dices que no: indicar (b) o (c).
 
-#### H37 · Origen del repo caído al despertar un issue — MIKEL
+#### H37 · Origen del repo caído al despertar un issue — DECIDIDO
 
 - **Qué es:** desde T-08 el worker actualiza el espejo del repo antes de lanzar la corrida de un issue con repo. Si esa actualización falla (origen caído, red, rama por defecto borrada), la corrida no se lanza (ADR-0074 §2). El ADR no dice qué le pasa al issue.
 - **Verificado (2026-12-18):** `ensure_mirror` (T-07) devuelve un error tipado y deja el espejo como estaba; nadie lo llama todavía. Hoy no existe un resultado de job ni un motivo de bloqueo para este caso.
 - **Opciones:** (a) reintentar con espera, igual que una falla transitoria del proveedor (`ProviderUnavailable`: 30 s ×4 con tope de 15 min) y, agotados los intentos, `blocked` con motivo `repo_unavailable`; no gasta tokens y se recupera solo de un corte corto. (b) Bloquear al primer fallo con `repo_unavailable` y que un humano reabra; más simple, pero un corte de red de un minuto deja issues bloqueados. Recomendación del coordinador: (a).
-- **Bloquea:** el encargo de T-08.
+- **Resolución (Mikel, 2026-12-18):** opción (a). Mikel respondió "ok" a la pregunta "¿(a) o (b)?" que traía (a) como recomendada; el coordinador lo toma como (a). Reintento con espera con la misma curva que `ProviderUnavailable` y, agotados los intentos, `blocked` con `repo_unavailable`; no cuenta para el breaker. Cada reintento crea una corrida (sin tokens) y cuenta para `AK_MAX_RUNS_PER_DAY`, igual que los reintentos del proveedor.
+- **Tarea:** T-08.
 
 #### H38 · El espejo no es un `clone --mirror` — DECIDIDO (ratificar)
 
