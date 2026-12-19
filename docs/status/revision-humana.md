@@ -4,7 +4,7 @@ Este documento reemplaza por completo la lista anterior; la versión vieja queda
 
 - **Fecha:** 2026-12-17. La lista llevaba sin tocarse desde el 2026-10-20.
 - **Quién resolvió:** un agente, por delegación de Mikel del 2026-12-17 ("revísalo y resuélvelo"). Cada ítem se verificó contra `main` (HEAD `14cca6e`) leyendo el código; no se corrieron tests, Docker ni `cargo`.
-- **Recuento (49 ítems el 2026-12-17):** `CERRADO` 3 · `DECIDIDO` 38 · `MIKEL` 8. **Al 2026-12-19 (56 ítems, con H35–H40 y D15):** `CERRADO` 7 · `DECIDIDO` 42 · `MIKEL` 7. **Con H41 y H42 (cierre de T-09b, 58 ítems):** `CERRADO` 8 · `DECIDIDO` 43 · `MIKEL` 7. Ya no queda nada «a ratificar»: Mikel delegó esas decisiones el 2026-12-19 (sección 2).
+- **Recuento (49 ítems el 2026-12-17):** `CERRADO` 3 · `DECIDIDO` 38 · `MIKEL` 8. **Al 2026-12-19 (56 ítems, con H35–H40 y D15):** `CERRADO` 7 · `DECIDIDO` 42 · `MIKEL` 7. **Con H41 y H42 (cierre de T-09b, 58 ítems):** `CERRADO` 8 · `DECIDIDO` 43 · `MIKEL` 7. **Con H40 implementado (cierre de T-09c):** `CERRADO` 9 · `DECIDIDO` 42 · `MIKEL` 7. Ya no queda nada «a ratificar»: Mikel delegó esas decisiones el 2026-12-19 (sección 2).
 - **Estados:** `CERRADO` = ya está hecho en `main` o quedó obsoleto. `DECIDIDO` = decisión tomada por delegación; si implica cambios, hay una tarea derivada `RH-nn` (lista al final de la sección 4). `MIKEL` = solo él puede hacerlo.
 - **Nada de esto está implementado.** Las tareas `RH-nn` entran al plan de trabajo (`docs/status/plan-2026-12-17.md`, que las ordena y parte las grandes) después del visto bueno de Mikel. Las que tocan `policies/`, `roles/`, `infra/versions.toml` o `.github/CODEOWNERS` entran como PR que Mikel revisa (invariante 7).
 - **Todas las ramas que citaba la lista vieja están en `main`** (`e3s2`, `e6s3-e7s2`, `e7s6`, `e8s5`, `aprob-1020`, `deuda-1020`, `deuda-cache` y las demás). `e10s3` y `e5s4` solo tienen de más un commit de merge de `main` hacia la rama.
@@ -109,7 +109,7 @@ El 2026-12-19 Mikel pidió al coordinador revisar esta lista y decidir por su cu
 | H37 | Origen del repo caído al despertar un issue | CERRADO | T-08 |
 | H38 | El espejo no es un `clone --mirror` | CERRADO | T-07 |
 | H39 | Guardar dos veces desde el mismo directorio choca con el avance rápido estricto | DECIDIDO | T-09a |
-| H40 | Identidad de los commits del agente | DECIDIDO | T-09c |
+| H40 | Identidad de los commits del agente | CERRADO | T-09c |
 | H41 | Cambios protegidos de T-09b: regla `repo-save` del ruteo y comentario de `risk_cases.toml` | CERRADO | T-09b |
 | H42 | Lo que el guardado al cierre todavía no cubre | DECIDIDO | T-09d |
 | D15 | `policies/repos.toml.example` (registro de repos) | CERRADO | — |
@@ -533,12 +533,13 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 - **Resolución (coordinador):** la regla que se mantiene sin excepción es que la rama `ak/issue-<id>` del espejo solo avanza (lo guardado antes siempre queda como ancestro). Si lo que el clon no tiene son únicamente fotos hechas por la plataforma, la foto nueva se encadena sobre la anterior (padres: la foto anterior y, si el agente commiteó, su `HEAD`). Si faltan commits que no son fotos, el agente reescribió historia y se rechaza como decía el ADR. Las fotos se reconocen por la identidad y el mensaje fijos del commit. Si dices que no: la alternativa es no sacar foto mientras el directorio se vaya a reutilizar, y entonces una herramienta larga o un wake que reanuda perderían lo no commiteado si el worker muere.
 - **Tarea:** T-09a (nota fechada en el ADR).
 
-#### H40 · Identidad de los commits del agente — DECIDIDO
+#### H40 · Identidad de los commits del agente — CERRADO
 
 - **Qué es:** desde T-08 el agente trabaja en un clon y se espera que haga commits, pero dentro del sandbox no hay `user.name` ni `user.email`: el `HOME` de la corrida nace vacío y la imagen no trae configuración de git.
 - **Verificado (2026-12-19, contenedor desechable de `ak-sandbox:dev`, sin red, usuario `agent`):** `git commit` sale con 128 (`unable to auto-detect email address`). Con `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` y `GIT_COMMITTER_EMAIL` en el entorno sale con 0 y el commit lleva esa identidad.
 - **Resolución (coordinador, por delegación del 2026-12-19):** la identidad la pone la plataforma, no el agente. Van esas cuatro variables en el entorno de la corrida, con nombre `AgentKernel (<rol>)` y correo `<rol>@agents.agentkernel.local`. Es distinta de la identidad de las fotos de la plataforma (`AgentKernel <platform@agentkernel.local>`, H39). No es una barrera: el agente puede crear un commit con otro autor; sirve para que no tenga que inventarse una y para que el historial sea uniforme. Con qué identidad atribuye GitHub esos commits depende de la cuenta bot o la GitHub App (H6) y se decide en T-16.
 - **Tarea:** T-09c (tamaño S), antes del primer issue de desarrollo sobre Limceron (C-07).
+- **Implementado (2026-12-19, merge `1a04ba5`):** `RunRequest::git_identity` con `GitIdentity::for_role`, puesto por los dos arneses después de las credenciales. Tres decisiones del coordinador al preparar el encargo, reversibles: la identidad va en un campo propio y no en el entorno de la corrida (el proveedor lo filtra y el redactor taparía el nombre y el correo); vale para toda corrida del agente, también en modo host y sin repo registrado (en una Mac `git` puede autodetectar una identidad con datos de la persona); verificadores y herramientas largas no la reciben. Un rol cuyo nombre no cumple `^[a-z0-9][a-z0-9_-]{0,62}$` corre sin identidad y el worker lo avisa al arrancar.
 
 #### H41 · Cambios protegidos de T-09b: regla `repo-save` del ruteo y comentario de `risk_cases.toml` — CERRADO
 
