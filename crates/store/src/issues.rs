@@ -37,6 +37,9 @@ pub enum BlockReason {
     /// El router de modelos no encontró ningún perfil del rol con un modelo elegible (con precio
     /// y sin retirar; E11-S2, ADR-0072): es configuración humana, reintentar no lo arregla.
     ModelUnavailable,
+    /// Se agotaron los intentos al sincronizar o clonar el repositorio del issue (T-08,
+    /// ADR-0074 §3, H37).
+    RepoUnavailable,
 }
 
 impl BlockReason {
@@ -53,6 +56,7 @@ impl BlockReason {
             Self::MergeBlocked => "merge_blocked",
             Self::ToolLimit => "tool_limit",
             Self::ModelUnavailable => "model_unavailable",
+            Self::RepoUnavailable => "repo_unavailable",
         }
     }
 
@@ -69,6 +73,7 @@ impl BlockReason {
             "merge_blocked" => Self::MergeBlocked,
             "tool_limit" => Self::ToolLimit,
             "model_unavailable" => Self::ModelUnavailable,
+            "repo_unavailable" => Self::RepoUnavailable,
             _ => {
                 return Err(StoreError::Corrupt {
                     column: "block_reason",

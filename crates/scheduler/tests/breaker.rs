@@ -378,3 +378,89 @@ async fn consecutive_role_failures_pause_the_role(pool: PgPool) {
         .unwrap();
     assert!(pauses::is_paused(&mut conn, t, ROLE, now).await.unwrap());
 }
+
+/// T-08 (ADR-0074 §3, H37): `JobOutcome::RepoUnavailable` no cuenta para el breaker, programa
+/// `jobs.not_before = ahora + retry_after` y, al agotar los intentos, bloquea el issue con
+/// `repo_unavailable` y emite `job.failed` con `reason = "repo_unavailable"`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn repo_unavailable_skips_breaker_sets_not_before_and_blocks_on_exhaustion(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT now()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let clock = ak_scheduler::ManualClock::new(now);
+    let mut cfg = config(Duration::from_secs(60), Duration::from_secs(10), 2);
+    // Breaker más estricto que `max_attempts`: si contara, pausaría antes de agotar.
+    cfg.default_breaker = BreakerConfig {
+        issue_no_progress_runs: Some(1),
+        role_consecutive_failures: Some(1),
+        ..BreakerConfig::disabled()
+    };
+    let scheduler =
+        common::scheduler(app.clone(), cfg).with_clock(ak_scheduler::Clock::Manual(clock.clone()));
+    let id = issue_from_event(&app, tenant()).await;
+    scheduler.schedule_actionable().await.unwrap();
+
+    // Intentos 0 y 1: vuelven a la cola con `not_before`, sin disparar breaker.
+    for _ in 0..2 {
+        let lease = scheduler
+            .checkout(&WorkerId::new("w"))
+            .await
+            .unwrap()
+            .expect("job listo");
+        scheduler.start_run(&lease).await.unwrap();
+        let finished = scheduler
+            .finish(
+                &lease,
+                JobOutcome::RepoUnavailable {
+                    retry_after: Duration::from_secs(45),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(finished.issue, IssueState::Queued);
+        assert_eq!(finished.paused_by_breaker, None);
+        // Antes de vencer `not_before`, el checkout no devuelve el job.
+        assert!(
+            scheduler
+                .checkout(&WorkerId::new("w"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        clock.advance(Duration::from_secs(46));
+    }
+
+    // Intento 2 (tercera corrida con `max_attempts = 2`): agota y bloquea con `repo_unavailable`.
+    let lease = scheduler
+        .checkout(&WorkerId::new("w"))
+        .await
+        .unwrap()
+        .expect("job listo tras backoff");
+    scheduler.start_run(&lease).await.unwrap();
+    let finished = scheduler
+        .finish(
+            &lease,
+            JobOutcome::RepoUnavailable {
+                retry_after: Duration::from_secs(120),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(finished.issue, IssueState::Blocked);
+    assert_eq!(finished.paused_by_breaker, None);
+
+    let blocked = issue(&app, id).await;
+    assert_eq!(
+        (blocked.state, blocked.block_reason),
+        (
+            IssueState::Blocked,
+            Some(ak_store::issues::BlockReason::RepoUnavailable)
+        )
+    );
+    assert!(events_of(&pool, "breaker.tripped").await.is_empty());
+    let failed = events_of(&pool, "job.failed").await;
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["reason"], "repo_unavailable");
+}

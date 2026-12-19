@@ -192,6 +192,15 @@ const BACKOFF_CAP_SECS: u64 = 15 * 60;
 /// Hasta un 20 % más, para que los jobs que chocaron a la vez no vuelvan juntos.
 const BACKOFF_JITTER: f64 = 0.2;
 
+/// Espera antes del reintento `n` (0 = primero): 30 s, 2 min, 8 min... con tope de 15 min y
+/// hasta un 20 % de jitter (`jitter` en [0, 1)). Compartida entre reintentos del proveedor
+/// (ADR-0030) y del repositorio (ADR-0074 §3).
+pub fn retry_backoff(attempt: u32, jitter: f64) -> Duration {
+    let exp = BACKOFF_FACTOR.saturating_pow(attempt);
+    let base = BACKOFF_BASE_SECS.saturating_mul(exp).min(BACKOFF_CAP_SECS);
+    Duration::from_secs(base).mul_f64(1.0 + BACKOFF_JITTER * jitter.clamp(0.0, 1.0))
+}
+
 impl RetryPlan {
     pub fn redacted(self, env: &SandboxEnv) -> Self {
         Self {
@@ -204,12 +213,8 @@ impl RetryPlan {
     /// Cuándo puede volver el job: backoff exponencial con jitter (`jitter` en [0, 1)) y nunca
     /// antes del `retry-after` del proveedor.
     pub fn backoff(&self, attempt: u32, jitter: f64) -> Duration {
-        let exp = BACKOFF_FACTOR.saturating_pow(attempt);
-        let base = BACKOFF_BASE_SECS.saturating_mul(exp).min(BACKOFF_CAP_SECS);
-        let jittered =
-            Duration::from_secs(base).mul_f64(1.0 + BACKOFF_JITTER * jitter.clamp(0.0, 1.0));
         let floor = Duration::from_secs(self.retry_after_secs.unwrap_or(0));
-        jittered.max(floor)
+        retry_backoff(attempt, jitter).max(floor)
     }
 }
 

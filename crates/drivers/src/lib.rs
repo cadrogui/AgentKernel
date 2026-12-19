@@ -46,7 +46,7 @@ pub use factory::{
 };
 pub use handoff::{
     HANDOFF_MAX_ITEM_CHARS, HANDOFF_MAX_ITEMS, HANDOFF_MAX_SUMMARY_CHARS, HANDOFF_MAX_TOKENS,
-    Handoff, RetryPlan, TranscriptNotes,
+    Handoff, RetryPlan, TranscriptNotes, retry_backoff,
 };
 pub use kinds::{HarnessKind, ProviderKind};
 pub use launcher::{
