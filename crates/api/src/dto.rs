@@ -105,6 +105,7 @@ pub enum BlockReasonDto {
     ToolLimit,
     ModelUnavailable,
     RepoUnavailable,
+    RepoSaveFailed,
 }
 
 impl From<BlockReason> for BlockReasonDto {
@@ -122,6 +123,7 @@ impl From<BlockReason> for BlockReasonDto {
             BlockReason::ToolLimit => Self::ToolLimit,
             BlockReason::ModelUnavailable => Self::ModelUnavailable,
             BlockReason::RepoUnavailable => Self::RepoUnavailable,
+            BlockReason::RepoSaveFailed => Self::RepoSaveFailed,
         }
     }
 }

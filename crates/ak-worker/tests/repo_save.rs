@@ -15,8 +15,8 @@ use ak_domain::{IssueId, RunId};
 use ak_policy::repos::{RepoEntry, RepoOrigin};
 use ak_worker::repo::{ensure_mirror, issue_branch_name, prepare_run_workspace};
 use ak_worker::repo_save::{
-    RepoSaveError, SNAPSHOT_AUTHOR_EMAIL, SNAPSHOT_AUTHOR_NAME, SNAPSHOT_MESSAGE_PREFIX,
-    SaveRequest, save_run_branch, save_run_branch_with_git,
+    MAX_SNAPSHOT_BYTES, RepoSaveError, SNAPSHOT_AUTHOR_EMAIL, SNAPSHOT_AUTHOR_NAME,
+    SNAPSHOT_MESSAGE_PREFIX, SaveRequest, save_run_branch, save_run_branch_with_git,
 };
 use chrono::{TimeZone, Utc};
 use uuid::Uuid;
@@ -197,6 +197,7 @@ impl Fixture {
             workdir: &self.workdir,
             now: fixed_now(),
             timeout: DEFAULT_TIMEOUT,
+            max_snapshot_bytes: MAX_SNAPSHOT_BYTES,
         }
     }
 }
@@ -534,6 +535,7 @@ fn gitignore_uses_only_base_root_gitignore_ignoring_agent_changes_and_info_exclu
         workdir: &workdir,
         now: fixed_now(),
         timeout: DEFAULT_TIMEOUT,
+        max_snapshot_bytes: MAX_SNAPSHOT_BYTES,
     };
     let saved = save_run_branch(&req).unwrap();
     assert!(saved.snapshot);
@@ -1383,6 +1385,7 @@ fn mirror_path_allows_colon_and_single_quote_and_rejects_relative_or_newline() {
         workdir: &workdir,
         now: fixed_now(),
         timeout: DEFAULT_TIMEOUT,
+        max_snapshot_bytes: MAX_SNAPSHOT_BYTES,
     };
     let saved = save_run_branch(&req).unwrap();
     assert!(saved.snapshot);
@@ -1409,6 +1412,7 @@ fn mirror_path_allows_colon_and_single_quote_and_rejects_relative_or_newline() {
             workdir: &workdir,
             now: fixed_now(),
             timeout: DEFAULT_TIMEOUT,
+            max_snapshot_bytes: MAX_SNAPSHOT_BYTES,
         };
         let err = save_run_branch(&bad_req).unwrap_err();
         assert!(
@@ -1439,5 +1443,140 @@ fn rejects_workdir_with_colon_in_path_as_unsafe_git_layout() {
         "{err:?}"
     );
     assert_eq!(mirror_refs(&fx.mirror_path), refs_before);
+    assert_no_temp_dirs(&fx.repos_dir, "acme");
+}
+
+// 31. `RepoSaveError::code` devuelve códigos `snake_case` válidos (`^[a-z][a-z0-9_]{0,39}$`) y
+//     únicos para todas las variantes.
+#[test]
+fn error_codes_are_unique_and_match_contract() {
+    let all = vec![
+        RepoSaveError::InvalidRepoName("bad".into()),
+        RepoSaveError::InvalidDefaultBranch {
+            repo: "a/b".into(),
+            branch: "-bad".into(),
+        },
+        RepoSaveError::MirrorMissing {
+            repo: "a/b".into(),
+            path: PathBuf::from("/tmp/m"),
+        },
+        RepoSaveError::UnsupportedMirrorPath {
+            path: PathBuf::from("rel"),
+        },
+        RepoSaveError::MissingDefaultBranch {
+            repo: "a/b".into(),
+            branch: "main".into(),
+        },
+        RepoSaveError::UnsafeGitLayout {
+            detail: "symlink".into(),
+        },
+        RepoSaveError::InvalidHead {
+            detail: "bad".into(),
+        },
+        RepoSaveError::HistoryRewritten {
+            mirror_tip: "0".repeat(40),
+            clone_head: "1".repeat(40),
+        },
+        RepoSaveError::UnrelatedHistory {
+            default_branch: "main".into(),
+            clone_head: "1".repeat(40),
+        },
+        RepoSaveError::NestedRepo { path: "sub".into() },
+        RepoSaveError::SnapshotTooLarge { bytes: 20, max: 10 },
+        RepoSaveError::LockTimeout {
+            repo: "a/b".into(),
+            timeout: Duration::from_secs(1),
+        },
+        RepoSaveError::Timeout {
+            operation: "push",
+            timeout: Duration::from_secs(1),
+        },
+        RepoSaveError::GitFailed {
+            operation: "push",
+            exit_code: Some(1),
+            stderr: String::new(),
+        },
+        RepoSaveError::Io {
+            operation: "read",
+            source: std::io::Error::other("io"),
+        },
+    ];
+    let mut seen = std::collections::BTreeSet::new();
+    for err in &all {
+        let code = err.code();
+        let bytes = code.as_bytes();
+        assert!(
+            (1..=40).contains(&bytes.len())
+                && bytes[0].is_ascii_lowercase()
+                && bytes[1..]
+                    .iter()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_'),
+            "código con formato inválido: {code:?}"
+        );
+        assert!(seen.insert(code), "código duplicado: {code:?}");
+    }
+    assert_eq!(seen.len(), all.len());
+}
+
+// 32. Tope de la foto (T-09b): archivo sin seguimiento por encima del tope falla en la
+//     comprobación rápida; archivo con seguimiento modificado por encima falla en la definitiva;
+//     por debajo pasa; espejo intacto y sin temporales ante falla.
+#[test]
+fn snapshot_size_cap_rejects_untracked_and_modified_tracked_and_allows_within_limit() {
+    let fx = Fixture::new();
+    let refs_before = mirror_refs(&fx.mirror_path);
+
+    // 1) Archivo sin seguimiento > tope (comprobación rápida antes de `git add`).
+    write_file(&fx.workdir, "big_untracked.bin", &"x".repeat(256));
+    let mut req = fx.save_request();
+    req.max_snapshot_bytes = 128;
+    let err = save_run_branch(&req).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RepoSaveError::SnapshotTooLarge {
+                bytes: 256,
+                max: 128
+            }
+        ),
+        "esperaba SnapshotTooLarge rápido, llegó {err:?}"
+    );
+    assert_eq!(err.code(), "snapshot_too_large");
+    assert_eq!(mirror_refs(&fx.mirror_path), refs_before);
+    assert_no_temp_dirs(&fx.repos_dir, "acme");
+    std::fs::remove_file(fx.workdir.join("big_untracked.bin")).unwrap();
+
+    // 2) Archivo con seguimiento modificado > tope (comprobación definitiva sobre `Q`).
+    write_file(&fx.workdir, "README.md", &"y".repeat(200));
+    let mut req = fx.save_request();
+    req.max_snapshot_bytes = 128;
+    let err = save_run_branch(&req).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RepoSaveError::SnapshotTooLarge {
+                bytes: 200,
+                max: 128
+            }
+        ),
+        "esperaba SnapshotTooLarge definitivo, llegó {err:?}"
+    );
+    assert_eq!(mirror_refs(&fx.mirror_path), refs_before);
+    assert_no_temp_dirs(&fx.repos_dir, "acme");
+
+    // 3) Si el árbol coincide con `HEAD`, la suma es 0 y pasa incluso con tope 0.
+    write_file(&fx.workdir, "README.md", "uno\n");
+    let mut req = fx.save_request();
+    req.max_snapshot_bytes = 0;
+    let saved_clean = save_run_branch(&req).unwrap();
+    assert!(!saved_clean.snapshot);
+
+    // 4) Cambio por debajo del tope pasa y deja la foto en el espejo.
+    write_file(&fx.workdir, "README.md", &"z".repeat(64));
+    write_file(&fx.workdir, "small.txt", &"a".repeat(32));
+    let mut req = fx.save_request();
+    req.max_snapshot_bytes = 128;
+    let saved = save_run_branch(&req).unwrap();
+    assert!(saved.snapshot);
     assert_no_temp_dirs(&fx.repos_dir, "acme");
 }

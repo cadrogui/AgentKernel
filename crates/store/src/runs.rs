@@ -640,6 +640,77 @@ pub async fn set_tools_fingerprint(
     Ok(())
 }
 
+/// Registra el nombre `dueño/repo` clonado por la plataforma en el directorio de la corrida
+/// (T-09b, ADR-0074 §4; escritura única).
+pub async fn set_workspace_repo(
+    conn: &mut PgConnection,
+    id: RunId,
+    repo: &str,
+) -> Result<(), StoreError> {
+    let updated = sqlx::query("UPDATE runs SET workspace_repo = $2 WHERE id = $1")
+        .bind(id.as_uuid())
+        .bind(repo)
+        .execute(conn)
+        .await?
+        .rows_affected();
+    if updated == 0 {
+        return Err(StoreError::NotFound {
+            entity: "run",
+            id: id.as_uuid(),
+        });
+    }
+    Ok(())
+}
+
+/// Lee el nombre `dueño/repo` registrado para la corrida, si trabajó sobre un clon de la
+/// plataforma (T-09b, ADR-0074 §4).
+pub async fn workspace_repo(
+    conn: &mut PgConnection,
+    id: RunId,
+) -> Result<Option<String>, StoreError> {
+    let row: Option<Option<String>> =
+        sqlx::query_scalar("SELECT workspace_repo FROM runs WHERE id = $1")
+            .bind(id.as_uuid())
+            .fetch_optional(conn)
+            .await?;
+    Ok(row.flatten())
+}
+
+/// Registra el commit que quedó en `refs/heads/ak/issue-<id>` del espejo al cerrar la corrida
+/// (T-09b, ADR-0074 §4; escritura única).
+pub async fn set_saved_commit(
+    conn: &mut PgConnection,
+    id: RunId,
+    commit: &str,
+) -> Result<(), StoreError> {
+    let updated = sqlx::query("UPDATE runs SET saved_commit = $2 WHERE id = $1")
+        .bind(id.as_uuid())
+        .bind(commit)
+        .execute(conn)
+        .await?
+        .rows_affected();
+    if updated == 0 {
+        return Err(StoreError::NotFound {
+            entity: "run",
+            id: id.as_uuid(),
+        });
+    }
+    Ok(())
+}
+
+/// Lee el commit guardado en el espejo al cierre de la corrida, si se registró (T-09b).
+pub async fn saved_commit(
+    conn: &mut PgConnection,
+    id: RunId,
+) -> Result<Option<String>, StoreError> {
+    let row: Option<Option<String>> =
+        sqlx::query_scalar("SELECT saved_commit FROM runs WHERE id = $1")
+            .bind(id.as_uuid())
+            .fetch_optional(conn)
+            .await?;
+    Ok(row.flatten())
+}
+
 /// Registra la deriva de L0 que detectó la compilación (escritura única).
 pub async fn set_l0_drift(
     conn: &mut PgConnection,

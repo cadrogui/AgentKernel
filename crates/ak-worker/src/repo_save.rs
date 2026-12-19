@@ -39,6 +39,8 @@ pub const SNAPSHOT_AUTHOR_EMAIL: &str = "platform@agentkernel.local";
 pub const SNAPSHOT_MESSAGE_PREFIX: &str = "ak: snapshot working tree (run ";
 /// Tope de bytes aceptados en un pack al ingerir objetos del clon hacia la cuarentena.
 pub const MAX_QUARANTINE_PACK_BYTES: u64 = 256 * 1024 * 1024;
+/// Tope por defecto de bytes sin comprimir de blobs nuevos o modificados en una foto (ADR-0074 §4).
+pub const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
 
 const MAX_REF_FILE_BYTES: u64 = 4096;
 const MAX_PACKED_REFS_BYTES: u64 = 16 * 1024 * 1024;
@@ -56,6 +58,8 @@ pub struct SaveRequest<'a> {
     /// Fecha de autor y de commit de la foto (la pone quien llama: reloj del worker).
     pub now: DateTime<Utc>,
     pub timeout: Duration,
+    /// Tope de bytes sin comprimir para los blobs nuevos o modificados del árbol de la foto.
+    pub max_snapshot_bytes: u64,
 }
 
 /// Resultado de guardar la rama del issue en el espejo.
@@ -105,6 +109,8 @@ pub enum RepoSaveError {
     },
     #[error("repositorio anidado o gitlink no permitido en {path:?}")]
     NestedRepo { path: String },
+    #[error("la foto del árbol de trabajo ({bytes} B) supera el tope de {max} B")]
+    SnapshotTooLarge { bytes: u64, max: u64 },
     #[error("venció el plazo ({timeout:?}) esperando el candado del espejo de {repo}")]
     LockTimeout { repo: String, timeout: Duration },
     #[error("venció el plazo ({timeout:?}) en git {operation}")]
@@ -127,6 +133,29 @@ pub enum RepoSaveError {
         #[source]
         source: std::io::Error,
     },
+}
+
+impl RepoSaveError {
+    /// Código estable en `snake_case` para auditoría (`repo.save_failed`, sin texto de `git`).
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidRepoName(_) => "invalid_repo_name",
+            Self::InvalidDefaultBranch { .. } => "invalid_default_branch",
+            Self::MirrorMissing { .. } => "mirror_missing",
+            Self::UnsupportedMirrorPath { .. } => "unsupported_mirror_path",
+            Self::MissingDefaultBranch { .. } => "missing_default_branch",
+            Self::UnsafeGitLayout { .. } => "unsafe_git_layout",
+            Self::InvalidHead { .. } => "invalid_head",
+            Self::HistoryRewritten { .. } => "history_rewritten",
+            Self::UnrelatedHistory { .. } => "unrelated_history",
+            Self::NestedRepo { .. } => "nested_repo",
+            Self::SnapshotTooLarge { .. } => "snapshot_too_large",
+            Self::LockTimeout { .. } => "lock_timeout",
+            Self::Timeout { .. } => "timeout",
+            Self::GitFailed { .. } => "git_failed",
+            Self::Io { .. } => "io",
+        }
+    }
 }
 
 impl From<RepoMirrorError> for RepoSaveError {
@@ -269,6 +298,7 @@ pub fn save_run_branch_with_git(
         req.workdir,
         &clone_head,
         &base_commit,
+        req.max_snapshot_bytes,
         req.timeout,
         deadline,
     )?;
@@ -1063,6 +1093,7 @@ fn build_working_tree(
     workdir: &Path,
     clone_head: &str,
     base_commit: &str,
+    max_snapshot_bytes: u64,
     timeout: Duration,
     deadline: Instant,
 ) -> Result<String, RepoSaveError> {
@@ -1118,15 +1149,10 @@ fn build_working_tree(
             .map_err(Into::into)
     };
 
-    // Partir del árbol de `H`, actualizar rastreados y excluir `.home` si estaba en el índice.
+    // Partir del árbol de `H` y excluir `.home` si estaba en el índice.
     run_wt(
         "read_tree",
         &[OsStr::new("read-tree"), OsStr::new(clone_head)],
-        MAX_SMALL_STDOUT_BYTES,
-    )?;
-    run_wt(
-        "add_tracked",
-        &[OsStr::new("add"), OsStr::new("-u")],
         MAX_SMALL_STDOUT_BYTES,
     )?;
     run_wt(
@@ -1167,6 +1193,7 @@ fn build_working_tree(
     }
 
     let mut filtered_paths: Vec<u8> = Vec::new();
+    let mut untracked_bytes: u64 = 0;
     for entry in untracked.stdout.split(|b| *b == 0) {
         if entry.is_empty() {
             continue;
@@ -1182,9 +1209,28 @@ fn build_working_tree(
                 path: String::from_utf8_lossy(nested).into_owned(),
             });
         }
+        // Comprobación rápida antes de hashear: suma de archivos regulares sin seguimiento.
+        let full_path = workdir.join(OsStr::from_bytes(entry));
+        if let Some(meta) = stat_optional(&full_path, "stat_untracked_file")?
+            && meta.file_type().is_file()
+        {
+            untracked_bytes = untracked_bytes.saturating_add(meta.len());
+            if untracked_bytes > max_snapshot_bytes {
+                return Err(RepoSaveError::SnapshotTooLarge {
+                    bytes: untracked_bytes,
+                    max: max_snapshot_bytes,
+                });
+            }
+        }
         filtered_paths.extend_from_slice(entry);
         filtered_paths.push(0);
     }
+
+    run_wt(
+        "add_tracked",
+        &[OsStr::new("add"), OsStr::new("-u")],
+        MAX_SMALL_STDOUT_BYTES,
+    )?;
 
     if !filtered_paths.is_empty() {
         std::fs::write(&new_files_path, &filtered_paths).map_err(|source| RepoSaveError::Io {
@@ -1229,6 +1275,18 @@ fn build_working_tree(
             }
         }
     }
+
+    // Comprobación definitiva sobre los objetos de la cuarentena: suma de tamaños sin comprimir
+    // de los blobs nuevos o distintos respecto del árbol de `HEAD`.
+    check_snapshot_size(
+        git_bin,
+        quarantine,
+        clone_head,
+        &working_tree,
+        max_snapshot_bytes,
+        timeout,
+        deadline,
+    )?;
 
     Ok(working_tree)
 }
@@ -1354,6 +1412,113 @@ fn list_gitlinks(
         links.insert(path, sha.to_owned());
     }
     Ok(links)
+}
+
+fn check_snapshot_size(
+    git_bin: &Path,
+    quarantine: &Path,
+    clone_head: &str,
+    working_tree: &str,
+    max_snapshot_bytes: u64,
+    timeout: Duration,
+    deadline: Instant,
+) -> Result<(), RepoSaveError> {
+    let head_tree = resolve_tree(git_bin, quarantine, clone_head, timeout, deadline)?;
+    if head_tree == working_tree {
+        return Ok(());
+    }
+    let head_blobs = list_tree_blobs(git_bin, quarantine, &head_tree, timeout, deadline)?;
+    let working_blobs = list_tree_blobs(git_bin, quarantine, working_tree, timeout, deadline)?;
+
+    let mut total: u64 = 0;
+    for (path, (sha, size)) in &working_blobs {
+        if head_blobs.get(path).map(|(s, _)| s.as_str()) != Some(sha.as_str()) {
+            total = total.saturating_add(*size);
+            if total > max_snapshot_bytes {
+                return Err(RepoSaveError::SnapshotTooLarge {
+                    bytes: total,
+                    max: max_snapshot_bytes,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn list_tree_blobs(
+    git_bin: &Path,
+    quarantine: &Path,
+    tree: &str,
+    timeout: Duration,
+    deadline: Instant,
+) -> Result<BTreeMap<Vec<u8>, (String, u64)>, RepoSaveError> {
+    let mut git_dir_arg = OsString::from("--git-dir=");
+    git_dir_arg.push(quarantine.as_os_str());
+    let out = run_git_bytes(
+        git_bin,
+        "ls_tree_sizes",
+        "file",
+        &[],
+        &[
+            git_dir_arg.as_os_str(),
+            OsStr::new("ls-tree"),
+            OsStr::new("-r"),
+            OsStr::new("-l"),
+            OsStr::new("-z"),
+            OsStr::new(tree),
+        ],
+        MAX_LIST_STDOUT_BYTES,
+        timeout,
+        deadline,
+    )?;
+    if out.stdout_truncated {
+        return Err(RepoSaveError::GitFailed {
+            operation: "ls_tree_sizes",
+            exit_code: Some(0),
+            stderr: format!("ls-tree -l superó {MAX_LIST_STDOUT_BYTES} B"),
+        });
+    }
+
+    let mut blobs = BTreeMap::new();
+    for record in out.stdout.split(|b| *b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        // Formato de `ls-tree -l -z`: `<mode> <type> <sha> <size>\t<path>`.
+        let Some(tab) = record.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        let Ok(header) = std::str::from_utf8(&record[..tab]) else {
+            return Err(RepoSaveError::GitFailed {
+                operation: "ls_tree_sizes",
+                exit_code: Some(0),
+                stderr: "cabecera no UTF-8 en ls-tree -l".to_owned(),
+            });
+        };
+        let mut parts = header.split_whitespace();
+        let Some(_mode) = parts.next() else {
+            continue;
+        };
+        let Some(kind) = parts.next() else {
+            continue;
+        };
+        if kind != "blob" {
+            continue;
+        }
+        let Some(sha) = parts.next() else {
+            continue;
+        };
+        let Some(size_str) = parts.next() else {
+            continue;
+        };
+        let size: u64 = size_str.parse().map_err(|_| RepoSaveError::GitFailed {
+            operation: "ls_tree_sizes",
+            exit_code: Some(0),
+            stderr: format!("tamaño inválido en ls-tree -l: {size_str:?}"),
+        })?;
+        blobs.insert(record[tab + 1..].to_vec(), (sha.to_owned(), size));
+    }
+    Ok(blobs)
 }
 
 #[allow(clippy::too_many_arguments)]

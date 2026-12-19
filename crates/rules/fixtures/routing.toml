@@ -446,6 +446,13 @@ action = "ignore"
 reason = "herramientas largas (E3-S4, ADR-0057): el cierre reencola el issue en la base (tool_completed) y el resultado entra a L2 desde tool_jobs; kind reservado"
 
 [[rule]]
+name = "repo-save"
+kind = "repo.save_failed"
+source = "internal"
+action = "ignore"
+reason = "guardado de la rama del issue (ADR-0074 §4): el worker bloquea el issue en la base (repo_save_failed); el evento es solo auditoría; kind reservado"
+
+[[rule]]
 name = "memory"
 kind = "memory.*"
 source = "internal"

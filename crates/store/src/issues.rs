@@ -40,6 +40,8 @@ pub enum BlockReason {
     /// Se agotaron los intentos al sincronizar o clonar el repositorio del issue (T-08,
     /// ADR-0074 §3, H37).
     RepoUnavailable,
+    /// No se pudo guardar la rama del issue al espejo al cerrar una corrida (T-09b, ADR-0074 §4).
+    RepoSaveFailed,
 }
 
 impl BlockReason {
@@ -57,6 +59,7 @@ impl BlockReason {
             Self::ToolLimit => "tool_limit",
             Self::ModelUnavailable => "model_unavailable",
             Self::RepoUnavailable => "repo_unavailable",
+            Self::RepoSaveFailed => "repo_save_failed",
         }
     }
 
@@ -74,6 +77,7 @@ impl BlockReason {
             "tool_limit" => Self::ToolLimit,
             "model_unavailable" => Self::ModelUnavailable,
             "repo_unavailable" => Self::RepoUnavailable,
+            "repo_save_failed" => Self::RepoSaveFailed,
             _ => {
                 return Err(StoreError::Corrupt {
                     column: "block_reason",

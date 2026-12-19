@@ -623,3 +623,113 @@ fn process_text_is_redacted_before_it_reaches_the_result() {
         assert!(shown.contains("***"), "{scenario}: {shown}");
     }
 }
+
+fn git_in(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new("git")
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn init_test_repo(dir: &std::path::Path) -> String {
+    assert!(git_in(dir, &["init", "-q"]).status.success());
+    std::fs::write(dir.join("README.md"), "base\n").unwrap();
+    assert!(git_in(dir, &["add", "README.md"]).status.success());
+    assert!(
+        git_in(
+            dir,
+            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"]
+        )
+        .status
+        .success()
+    );
+    String::from_utf8(git_in(dir, &["rev-parse", "HEAD"]).stdout)
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn fake_claude_git_action_refuses_non_clone_inside_parent_repo() {
+    let parent = tempfile::tempdir().unwrap();
+    let head_before = init_test_repo(parent.path());
+    let nested = parent.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+
+    let out = std::process::Command::new(common::fake_claude())
+        .current_dir(&nested)
+        .stdin(std::process::Stdio::null())
+        .env("FAKE_GIT_ACTION", "unrelated_history")
+        .env_remove("FAKE_TOUCH_PATH")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(".git"), "stderr: {stderr}");
+
+    // También rechaza un enlace simbólico `.git` apuntando al repo padre.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(parent.path().join(".git"), nested.join(".git")).unwrap();
+        let sym_out = std::process::Command::new(common::fake_claude())
+            .current_dir(&nested)
+            .stdin(std::process::Stdio::null())
+            .env("FAKE_GIT_ACTION", "unrelated_history")
+            .env_remove("FAKE_TOUCH_PATH")
+            .output()
+            .unwrap();
+        assert_eq!(sym_out.status.code(), Some(2), "{sym_out:?}");
+        std::fs::remove_file(nested.join(".git")).unwrap();
+    }
+
+    let head_after = String::from_utf8(git_in(parent.path(), &["rev-parse", "HEAD"]).stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    assert_eq!(head_after, head_before);
+    assert_eq!(
+        std::fs::read_to_string(parent.path().join("README.md")).unwrap(),
+        "base\n"
+    );
+    let status =
+        String::from_utf8(git_in(parent.path(), &["status", "--porcelain"]).stdout).unwrap();
+    assert!(status.is_empty(), "árbol de trabajo alterado: {status}");
+    assert!(
+        !git_in(
+            parent.path(),
+            &["rev-parse", "--verify", "refs/heads/ak-unrelated"]
+        )
+        .status
+        .success(),
+        "no debe crearse la rama ak-unrelated en el repo padre"
+    );
+}
+
+#[test]
+fn fake_claude_git_action_commit_requires_touch_path() {
+    let repo = tempfile::tempdir().unwrap();
+    let head_before = init_test_repo(repo.path());
+    std::fs::write(repo.path().join("extra.txt"), "sin registrar\n").unwrap();
+
+    let out = std::process::Command::new(common::fake_claude())
+        .current_dir(repo.path())
+        .stdin(std::process::Stdio::null())
+        .env("FAKE_GIT_ACTION", "commit")
+        .env_remove("FAKE_TOUCH_PATH")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("FAKE_TOUCH_PATH"), "stderr: {stderr}");
+
+    let head_after = String::from_utf8(git_in(repo.path(), &["rev-parse", "HEAD"]).stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    assert_eq!(head_after, head_before);
+}

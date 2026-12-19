@@ -412,6 +412,8 @@ JobOutcome: Completed|MaxTurns → Completed · AbortedBudget → AbortedBudget 
             (= InfraFailure + jobs.not_before con backoff; agotado → blocked/provider_unavailable)
             · falla al sincronizar o clonar el repo (ADR-0074 §3) → RepoUnavailable
             (= mismo trato que ProviderUnavailable: sin breaker, jobs.not_before con backoff; agotado → blocked/repo_unavailable)
+            · falla al guardar la rama del issue al espejo al cierre de corrida (ADR-0074 §4) → RepoSaveFailed
+            (= cierre dedicado `finish_repo_save_failed`: job failed sin reintento, issue blocked/repo_save_failed, evento `repo.save_failed` sin texto de git, cuenta para el breaker; gana sobre cualquier otro resultado y salta verificación; `runs.workspace_repo` y `runs.saved_commit` son de escritura única)
             · Timeout|Cancelled|Spawn|DriverPanic|NotLoggedIn|UsageLimit|RateLimited → InfraFailure
             · OutOfMemory|Api|Execution|CorruptOutput|MissingResult → Failed
             · contexto que no compila (E10-S1) → ContextError: job failed, issue blocked (context_error), sin reintento
