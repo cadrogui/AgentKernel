@@ -634,3 +634,124 @@ async fn gitlab_checks_verify_the_agent_push_to_gitlab(pool: PgPool) {
     assert_eq!(issue(&pool, second).await.state, IssueState::Done);
     assert!(calls.load(Ordering::SeqCst) >= 1);
 }
+
+/// T-10a en modo host: un rol con `kind = "findings"` + `report` carga y verifica el entregable:
+/// (a) con `hallazgos.json`, `AUDITORIA.md` y el archivo citado válidos, el issue pasa a `done`;
+/// (b) con un `file` inexistente, falla con `invalid_findings`, reencola y el wake siguiente
+/// recibe el veredicto en L2.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn findings_verifier_passes_valid_deliverable_and_requeues_invalid_with_l2_verdict(
+    pool: PgPool,
+) {
+    let s = setup("success", None);
+    write_role(
+        &s.roles,
+        &role(
+            "[[verifiers]]\nname = \"auditoria\"\nkind = \"findings\"\n\
+             file = \"hallazgos.json\"\nreport = \"AUDITORIA.md\"\n",
+        ),
+    );
+
+    // (a) Entregable válido -> issue `done`.
+    let valid_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(valid_dir.path().join("src")).unwrap();
+    std::fs::write(valid_dir.path().join("src/lexer.c"), "int a;\nint b;\n").unwrap();
+    std::fs::write(valid_dir.path().join("AUDITORIA.md"), "# Auditoría\n").unwrap();
+    let valid_json = json!({
+        "version": 1,
+        "findings": [{
+            "id": "H-001",
+            "title": "Falta validar largo",
+            "severity": "high",
+            "category": "security",
+            "file": "src/lexer.c",
+            "line": 2,
+            "evidence": "Se lee sin revisar límites.",
+            "proposed_issue": {
+                "title": "Validar largo en lexer",
+                "body": "Agregar chequeo de límites en src/lexer.c.",
+                "verify_cmd": "make test"
+            }
+        }]
+    });
+    std::fs::write(
+        valid_dir.path().join("hallazgos.json"),
+        serde_json::to_vec_pretty(&valid_json).unwrap(),
+    )
+    .unwrap();
+
+    let mut config_ok = s.config.clone();
+    config_ok.agent_env = config_ok
+        .agent_env
+        .clone()
+        .with("FAKE_COPY_DIR", valid_dir.path().display().to_string());
+    config_ok.allowed_env.push("FAKE_COPY_DIR".into());
+
+    let (ok_issue, _) = issue_from_pr(&pool, 2).await;
+    let mut w_ok = worker(&pool, config_ok).await;
+    let reports = w_ok.run_until_idle().await.unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let verdict = reports[0].verdict.as_ref().unwrap();
+    assert!(verdict.passed, "{verdict:?}");
+    assert_eq!(verdict.checks[0].kind, "findings");
+    assert_eq!(verdict.checks[0].evidence["findings"], 1);
+    assert_eq!(issue(&pool, ok_issue).await.state, IssueState::Done);
+
+    // (b) `file` inexistente -> `invalid_findings`, vuelve a la cola y el wake siguiente recibe
+    // el veredicto en L2.
+    let bad_dir = tempfile::tempdir().unwrap();
+    std::fs::write(bad_dir.path().join("AUDITORIA.md"), "# Auditoría\n").unwrap();
+    let bad_json = json!({
+        "version": 1,
+        "findings": [{
+            "id": "H-404",
+            "title": "Referencia rota",
+            "severity": "medium",
+            "category": "correctness",
+            "file": "src/no_existe.c",
+            "line": 10,
+            "evidence": "Cita un archivo inexistente.",
+            "proposed_issue": {
+                "title": "Corregir ruta",
+                "body": "Citar un archivo real."
+            }
+        }]
+    });
+    std::fs::write(
+        bad_dir.path().join("hallazgos.json"),
+        serde_json::to_vec_pretty(&bad_json).unwrap(),
+    )
+    .unwrap();
+
+    let mut config_bad = s.config.clone();
+    config_bad.agent_env = config_bad
+        .agent_env
+        .clone()
+        .with("FAKE_COPY_DIR", bad_dir.path().display().to_string());
+    config_bad.allowed_env.push("FAKE_COPY_DIR".into());
+
+    let (bad_issue, _) = issue_from_pr(&pool, 2).await;
+    let mut w_bad = worker(&pool, config_bad).await;
+    let first_tick = w_bad.tick().await.unwrap();
+    assert_eq!(first_tick.runs.len(), 1, "{first_tick:?}");
+    let first_verdict = first_tick.runs[0].verdict.as_ref().unwrap();
+    assert!(!first_verdict.passed);
+    assert_eq!(first_verdict.reasons(), vec![FailReason::InvalidFindings]);
+    assert_eq!(issue(&pool, bad_issue).await.state, IssueState::Queued);
+
+    // Segundo wake: L2 recibe el veredicto fallido del primero.
+    let second_tick = w_bad.tick().await.unwrap();
+    assert_eq!(second_tick.runs.len(), 1, "{second_tick:?}");
+    let l2 = std::fs::read_to_string(
+        ak_worker::RunPaths::new(s.workspaces.path(), second_tick.runs[0].run_id)
+            .spool
+            .join("l2.txt"),
+    )
+    .unwrap();
+    assert!(
+        l2.contains("auditoria (findings): invalid_findings")
+            && l2.contains("file_not_found")
+            && l2.contains("H-404"),
+        "L2 del segundo wake tiene que llevar el veredicto fallido: {l2}"
+    );
+}

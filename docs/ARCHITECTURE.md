@@ -128,7 +128,7 @@ Para el MVP, `ak-server` y `ak-worker` son dos binarios de un monolito modular (
 | Supervisor | `crates/supervisor` | Rust (bollard) | Sandbox por corrida, límites, egress allowlist, inyección de credenciales, RTK, trazas | Bulkhead, Supervision tree | 1 |
 | Drivers | `crates/drivers` | Rust | `ExecutionPort`; arneses (Claude Code CLI, loop propio) × proveedores; decoradores de medición, presupuesto, reintento | Bridge, Adapter (anticorrupción), Decorator, Factory, Template Method, Null Object | 1–2 |
 | Compilador de contexto | `crates/context` | Rust | Capas L0/L1/L2, presupuestos por capa, breakpoints de cache, skills por divulgación progresiva, handoff, Graphify | Builder, Chain of Responsibility, Memento, Strategy (render por proveedor) | 2 |
-| Verificadores | `crates/verifiers` | Rust | CI, tests en sandbox, políticas de diff, aserciones sobre plan de Terraform, canary y rollback | Composite, Specification | 1–2 |
+| Verificadores | `crates/verifiers` | Rust | CI (`github_checks`, `gitlab_checks`), comandos en sandbox (`command`), políticas de diff (`diff`), canary y rollback (`canary`), y entregables de auditoría (`findings`, motivo `invalid_findings`, ADR-0042) | Composite, Specification | 1–2 |
 | Evals | `crates/evals` | Rust | Harness reproducible, matriz de perfiles, reportes | — | 0, 2 |
 | Procedimientos | `crates/procedures` | Rust | Runner de binarios Limceron, pipeline de promoción, replay, detección de candidatos | State machine, Shadow/Canary | 3 |
 | Gateway LLM | `crates/gateway` | Rust | Proxy OpenAI-compatible y Anthropic-compatible para procedimientos y plugins; medición, rate limit, breaker | Proxy, Rate Limiter | 3 |

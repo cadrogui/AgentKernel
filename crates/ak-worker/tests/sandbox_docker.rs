@@ -2458,3 +2458,159 @@ async fn docker_agent_commit_inherits_role_git_identity(pool: PgPool) {
     );
     assert!(docker().owned(&owner_of(&s)).unwrap().is_empty());
 }
+
+/// T-10a en Docker: el verificador `findings` corre en `ak-verify-*` con las herramientas de la
+/// imagen y da `pass` con un entregable válido e `invalid_findings` (`line_out_of_range`) cuando
+/// cita una línea más allá del final del archivo.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn docker_findings_verifier_passes_valid_and_rejects_line_out_of_range(pool: PgPool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let repos_dir = tmp.path().join("repos");
+    std::fs::create_dir_all(origin.join("src")).unwrap();
+    std::fs::create_dir_all(origin.join(".fixtures/ok")).unwrap();
+    std::fs::create_dir_all(origin.join(".fixtures/bad")).unwrap();
+    std::fs::create_dir_all(&repos_dir).unwrap();
+
+    std::fs::write(
+        origin.join("src/lexer.c"),
+        "int a = 1;\nint b = 2;\nint c = 3;",
+    )
+    .unwrap();
+    std::fs::write(origin.join(".gitignore"), ".record/\n").unwrap();
+    let make_json = |line: u64| {
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "version": 1,
+            "findings": [{
+                "id": "H-001",
+                "title": "Revisión del lexer",
+                "severity": "high",
+                "category": "correctness",
+                "file": "src/lexer.c",
+                "line": line,
+                "evidence": "Evidencia verificable en el código.",
+                "proposed_issue": {
+                    "title": "Ajustar el lexer",
+                    "body": "Corregir el manejo en la línea citada."
+                }
+            }]
+        }))
+        .unwrap()
+    };
+    std::fs::write(origin.join(".fixtures/ok/AUDITORIA.md"), "# Auditoría\n").unwrap();
+    std::fs::write(origin.join(".fixtures/ok/hallazgos.json"), make_json(3)).unwrap();
+    std::fs::write(origin.join(".fixtures/bad/AUDITORIA.md"), "# Auditoría\n").unwrap();
+    std::fs::write(origin.join(".fixtures/bad/hallazgos.json"), make_json(99)).unwrap();
+
+    let run_host_git = |dir: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.name=ak-test",
+                "-c",
+                "user.email=ak-test@example.invalid",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_host_git(&origin, &["init", "-q", "-b", "main"]);
+    run_host_git(&origin, &["add", "."]);
+    run_host_git(&origin, &["commit", "-q", "-m", "inicial"]);
+
+    let (s, mut config) = docker_config("success", "256m");
+    let _cleanup = Cleanup(owner_of(&s));
+    let role_file = s.roles.path().join("dev.toml");
+    let role = std::fs::read_to_string(&role_file).unwrap().replace(
+        "[[profiles]]",
+        "[[verifiers]]\nname = \"auditoria\"\nkind = \"findings\"\n\
+         file = \"hallazgos.json\"\nreport = \"AUDITORIA.md\"\n\n[[profiles]]",
+    );
+    std::fs::write(&role_file, role).unwrap();
+
+    let registry_toml = format!(
+        "[repos.\"acme/docker-findings\"]\norigin = \"{}\"\ndefault_branch = \"main\"\n",
+        origin.display()
+    );
+    config.repos = ak_policy::repos::RepoRegistry::parse(&registry_toml).unwrap();
+    config.repos_dir = Some(repos_dir);
+    config.allowed_env.push("FAKE_COPY_DIR".into());
+
+    let create_repo_issue = |title: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let request = ak_store::issues::IssueRequest {
+                tenant_id: ak_domain::TenantId::INTERNAL,
+                role: common::ROLE.into(),
+                title: title.into(),
+                body: "Auditar el repositorio".into(),
+                verify_cmd: None,
+                max_attempts: 1,
+                max_pending_reentries: 3,
+                priority: 0,
+                objective_id: None,
+                repo: Some("acme/docker-findings".into()),
+                channel: "akctl",
+                requested_by: "test".into(),
+                event_id: ak_domain::EventId::from_uuid(uuid::Uuid::now_v7()),
+                correlation_id: ak_domain::CorrelationId::from_uuid(uuid::Uuid::now_v7()),
+            };
+            let app = common::app_pool(&pool).await;
+            let mut tx = app.begin().await.unwrap();
+            let id = ak_store::issues::request(&mut tx, &request)
+                .await
+                .unwrap()
+                .id;
+            tx.commit().await.unwrap();
+            id
+        }
+    };
+
+    // Caso 1: entregable válido -> pass en `ak-verify-*`.
+    let mut cfg_ok = config.clone();
+    cfg_ok.agent_env = cfg_ok
+        .agent_env
+        .clone()
+        .with("FAKE_COPY_DIR", "/workspace/.fixtures/ok");
+    let ok_id = create_repo_issue("Auditoría válida en Docker").await;
+    let mut w_ok = worker(&pool, cfg_ok).await;
+    let ok_reports = w_ok.run_until_idle().await.unwrap();
+    assert_eq!(ok_reports.len(), 1, "{ok_reports:?}");
+    let ok_verdict = ok_reports[0].verdict.as_ref().unwrap();
+    assert!(ok_verdict.passed, "{ok_verdict:?}");
+    assert_eq!(ok_verdict.checks[0].kind, "findings");
+    assert_eq!(issue(&pool, ok_id).await.state, IssueState::Done);
+
+    // Caso 2: línea fuera de rango -> `invalid_findings` en `ak-verify-*`.
+    let mut cfg_bad = config;
+    cfg_bad.agent_env = cfg_bad
+        .agent_env
+        .clone()
+        .with("FAKE_COPY_DIR", "/workspace/.fixtures/bad");
+    let bad_id = create_repo_issue("Auditoría fuera de rango en Docker").await;
+    let mut w_bad = worker(&pool, cfg_bad).await;
+    let bad_reports = w_bad.run_until_idle().await.unwrap();
+    assert_eq!(bad_reports.len(), 1, "{bad_reports:?}");
+    let bad_verdict = bad_reports[0].verdict.as_ref().unwrap();
+    assert!(!bad_verdict.passed, "{bad_verdict:?}");
+    assert_eq!(
+        bad_verdict.reasons(),
+        vec![ak_verifiers::FailReason::InvalidFindings]
+    );
+    assert_eq!(
+        bad_verdict.checks[0].evidence["problems"][0]["problem"],
+        "line_out_of_range"
+    );
+    assert_ne!(issue(&pool, bad_id).await.state, IssueState::Done);
+    assert!(docker().owned(&owner_of(&s)).unwrap().is_empty());
+}

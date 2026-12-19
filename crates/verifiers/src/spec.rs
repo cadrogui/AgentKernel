@@ -11,6 +11,12 @@ pub const MAX_VERIFIERS: usize = 20;
 const MAX_FORBIDDEN_PATHS: usize = 50;
 const MAX_REQUIRED_CHECKS: usize = 50;
 const MAX_TIMEOUT_SECS: u64 = 3600;
+/// Valores por defecto y techo del verificador `findings` (ADR-0042).
+pub const DEFAULT_FINDINGS_FILE: &str = "hallazgos.json";
+pub const DEFAULT_MIN_FINDINGS: usize = 1;
+pub const DEFAULT_MAX_FINDINGS: usize = 100;
+pub const MAX_FINDINGS_CAP: usize = 200;
+pub const MAX_SAFE_PATH_BYTES: usize = 300;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -111,6 +117,24 @@ pub enum VerifierSpec {
         #[serde(default)]
         timeout_secs: Option<u64>,
     },
+    /// Entregable de auditoría (ADR-0042): lee `file` (JSON versión 1) dentro del sandbox, valida
+    /// su estructura en el worker, comprueba `report` si se declara y verifica en el sandbox que
+    /// cada archivo y línea citados existan en el árbol de trabajo.
+    Findings {
+        name: String,
+        /// Ruta del archivo de hallazgos relativa al directorio de la corrida.
+        #[serde(default = "default_findings_file")]
+        file: String,
+        /// Informe opcional que tiene que existir como archivo regular (p. ej. `AUDITORIA.md`).
+        #[serde(default)]
+        report: Option<String>,
+        #[serde(default = "default_min_findings")]
+        min_findings: usize,
+        #[serde(default = "default_max_findings")]
+        max_findings: usize,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+    },
 }
 
 /// Plataforma de deploy del canary (Strategy). Hoy solo Kubernetes.
@@ -161,6 +185,18 @@ fn dot() -> String {
     ".".to_owned()
 }
 
+fn default_findings_file() -> String {
+    DEFAULT_FINDINGS_FILE.to_owned()
+}
+
+const fn default_min_findings() -> usize {
+    DEFAULT_MIN_FINDINGS
+}
+
+const fn default_max_findings() -> usize {
+    DEFAULT_MAX_FINDINGS
+}
+
 impl VerifierSpec {
     pub fn name(&self) -> &str {
         match self {
@@ -168,7 +204,8 @@ impl VerifierSpec {
             | Self::Diff { name, .. }
             | Self::GithubChecks { name, .. }
             | Self::GitlabChecks { name, .. }
-            | Self::Canary { name, .. } => name,
+            | Self::Canary { name, .. }
+            | Self::Findings { name, .. } => name,
         }
     }
 
@@ -178,7 +215,8 @@ impl VerifierSpec {
             | Self::Diff { timeout_secs, .. }
             | Self::GithubChecks { timeout_secs, .. }
             | Self::GitlabChecks { timeout_secs, .. }
-            | Self::Canary { timeout_secs, .. } => *timeout_secs,
+            | Self::Canary { timeout_secs, .. }
+            | Self::Findings { timeout_secs, .. } => *timeout_secs,
         }
     }
 
@@ -192,7 +230,8 @@ impl VerifierSpec {
             Self::Command { .. }
             | Self::Diff { .. }
             | Self::GithubChecks { .. }
-            | Self::GitlabChecks { .. } => 0,
+            | Self::GitlabChecks { .. }
+            | Self::Findings { .. } => 0,
         }
     }
 
@@ -207,7 +246,8 @@ impl VerifierSpec {
             Self::Command { .. }
             | Self::Diff { .. }
             | Self::GithubChecks { .. }
-            | Self::GitlabChecks { .. } => 0,
+            | Self::GitlabChecks { .. }
+            | Self::Findings { .. } => 0,
         }
     }
 
@@ -430,6 +470,32 @@ pub fn parse_role(src: &str, origin: &str) -> Result<Vec<VerifierSpec>, SpecErro
                     }
                 }
             }
+            VerifierSpec::Findings {
+                file,
+                report,
+                min_findings,
+                max_findings,
+                ..
+            } => {
+                if !is_safe_path(file) {
+                    return Err(invalid(format!(
+                        "{name}: file {file:?} no cumple la regla de ruta segura"
+                    )));
+                }
+                if let Some(report) = report
+                    && !is_safe_path(report)
+                {
+                    return Err(invalid(format!(
+                        "{name}: report {report:?} no cumple la regla de ruta segura"
+                    )));
+                }
+                if *max_findings > MAX_FINDINGS_CAP || min_findings > max_findings {
+                    return Err(invalid(format!(
+                        "{name}: min_findings ({min_findings}) <= max_findings ({max_findings}) \
+                         <= {MAX_FINDINGS_CAP}"
+                    )));
+                }
+            }
         }
     }
     Ok(file.verifiers)
@@ -448,6 +514,29 @@ fn is_name(name: &str) -> bool {
 fn safe_chars(s: &str, extra: &[u8]) -> bool {
     s.bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b) || extra.contains(&b))
+}
+
+/// Ruta segura (ADR-0042): 1..=300 bytes, solo `[A-Za-z0-9._/-]`, relativa, sin componentes
+/// vacíos, sin `.` ni `..`, ningún componente empieza con `-`, y el primer componente no es `.git`
+/// ni `.home`. Como no admite comillas, espacios, `$` ni saltos, puede ir entre comillas simples en
+/// un script del sandbox sin riesgo de inyección.
+pub fn is_safe_path(path: &str) -> bool {
+    if !(1..=MAX_SAFE_PATH_BYTES).contains(&path.len())
+        || path.starts_with('/')
+        || !safe_chars(path, &[])
+    {
+        return false;
+    }
+    let mut parts = path.split('/');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if first == ".git" || first == ".home" {
+        return false;
+    }
+    std::iter::once(first)
+        .chain(parts)
+        .all(|part| !part.is_empty() && part != "." && part != ".." && !part.starts_with('-'))
 }
 
 /// Va entre comillas simples en un script: solo caracteres que no necesitan escape.
@@ -777,5 +866,71 @@ name = "p"
         ] {
             assert!(parse_role(bad, "r").is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn findings_spec_defaults_bounds_and_safe_paths() {
+        let minimal = "[[verifiers]]\nname = \"auditoria\"\nkind = \"findings\"\n";
+        let specs = parse_role(minimal, "auditor.toml").unwrap();
+        assert_eq!(
+            specs,
+            vec![VerifierSpec::Findings {
+                name: "auditoria".into(),
+                file: "hallazgos.json".into(),
+                report: None,
+                min_findings: 1,
+                max_findings: 100,
+                timeout_secs: None,
+            }]
+        );
+
+        let custom = "[[verifiers]]\nname = \"auditoria\"\nkind = \"findings\"\n\
+                      file = \"out/hallazgos.json\"\nreport = \"AUDITORIA.md\"\n\
+                      min_findings = 0\nmax_findings = 200\ntimeout_secs = 45\n";
+        let specs = parse_role(custom, "auditor.toml").unwrap();
+        assert_eq!(
+            specs,
+            vec![VerifierSpec::Findings {
+                name: "auditoria".into(),
+                file: "out/hallazgos.json".into(),
+                report: Some("AUDITORIA.md".into()),
+                min_findings: 0,
+                max_findings: 200,
+                timeout_secs: Some(45),
+            }]
+        );
+
+        for bad in [
+            "[[verifiers]]\nname = \"f\"\nkind = \"findings\"\nmax_findings = 201\n",
+            "[[verifiers]]\nname = \"f\"\nkind = \"findings\"\nmin_findings = 5\nmax_findings = 4\n",
+            "[[verifiers]]\nname = \"f\"\nkind = \"findings\"\nmin_findings = 101\n",
+            "[[verifiers]]\nname = \"f\"\nkind = \"findings\"\nfile = \"\"\n",
+            "[[verifiers]]\nname = \"f\"\nkind = \"findings\"\nfile = \"/etc/passwd\"\n",
+            "[[verifiers]]\nname = \"f\"\nkind = \"findings\"\nfile = \"../hallazgos.json\"\n",
+            "[[verifiers]]\nname = \"f\"\nkind = \"findings\"\nfile = \"./hallazgos.json\"\n",
+            "[[verifiers]]\nname = \"f\"\nkind = \"findings\"\nfile = \"a//b.json\"\n",
+            "[[verifiers]]\nname = \"f\"\nkind = \"findings\"\nfile = \"dir/\"\n",
+            "[[verifiers]]\nname = \"f\"\nkind = \"findings\"\nfile = \"-hallazgos.json\"\n",
+            "[[verifiers]]\nname = \"f\"\nkind = \"findings\"\nfile = \"dir/-hallazgos.json\"\n",
+            "[[verifiers]]\nname = \"f\"\nkind = \"findings\"\nfile = \".git/config\"\n",
+            "[[verifiers]]\nname = \"f\"\nkind = \"findings\"\nfile = \".home/x\"\n",
+            "[[verifiers]]\nname = \"f\"\nkind = \"findings\"\nfile = \"a b.json\"\n",
+            "[[verifiers]]\nname = \"f\"\nkind = \"findings\"\nfile = \"a'b.json\"\n",
+            "[[verifiers]]\nname = \"f\"\nkind = \"findings\"\nfile = \"a$b.json\"\n",
+            "[[verifiers]]\nname = \"f\"\nkind = \"findings\"\nreport = \"../AUDITORIA.md\"\n",
+            "[[verifiers]]\nname = \"f\"\nkind = \"findings\"\nreport = \".git/HEAD\"\n",
+            "[[verifiers]]\nname = \"f\"\nkind = \"findings\"\nreport = \"AUDITORIA md\"\n",
+            "[[verifiers]]\nname = \"f\"\nkind = \"findings\"\nextra = 1\n",
+        ] {
+            assert!(parse_role(bad, "r").is_err(), "{bad}");
+        }
+
+        let max_len = "a".repeat(MAX_SAFE_PATH_BYTES);
+        assert!(is_safe_path(&max_len));
+        let too_long = "a".repeat(MAX_SAFE_PATH_BYTES + 1);
+        assert!(!is_safe_path(&too_long));
+        assert!(is_safe_path(".github/workflows/ci.yml"));
+        assert!(!is_safe_path(".git"));
+        assert!(!is_safe_path(".home"));
     }
 }
