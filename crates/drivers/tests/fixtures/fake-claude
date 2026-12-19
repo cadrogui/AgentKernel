@@ -38,9 +38,11 @@
 #   FAKE_TOUCH_PATH       paso previo genérico (T-09b): archivo relativo del cwd que escribe antes
 #                         de cualquier escenario (incluso con `--resume`)
 #   FAKE_TOUCH_TEXT       contenido que escribe en `FAKE_TOUCH_PATH`
-#   FAKE_GIT_ACTION       paso previo genérico (T-09b): `commit` (commitea `FAKE_TOUCH_PATH` o `-A`
-#                         con identidad fija por variables de entorno) o `unrelated_history` (crea
-#                         una rama huérfana sin relación con la base)
+#   FAKE_GIT_ACTION       paso previo genérico (T-09b): exige `./.git` como directorio real en el
+#                         cwd (no enlace; si falta, sale con código 2 sin correr `git`). Valores:
+#                         `commit` (exige `FAKE_TOUCH_PATH` y lo commitea con identidad fija por
+#                         entorno) o `unrelated_history` (crea una rama huérfana sin relación con
+#                         la base)
 #   FAKE_GIT_COMMIT_MSG   mensaje del commit para `FAKE_GIT_ACTION=commit` (por defecto "agent commit")
 set -euo pipefail
 
@@ -96,36 +98,43 @@ if [ -n "${FAKE_TOUCH_PATH:-}" ]; then
     mkdir -p "$(dirname "$FAKE_TOUCH_PATH")"
     printf '%s' "${FAKE_TOUCH_TEXT:-}" > "$FAKE_TOUCH_PATH"
 fi
-case "${FAKE_GIT_ACTION:-}" in
-    "") ;;
-    commit)
-        if [ -n "${FAKE_TOUCH_PATH:-}" ]; then
-            git add -- "$FAKE_TOUCH_PATH"
-        else
-            git add -A
-        fi
-        GIT_AUTHOR_NAME="Fake Agent" \
-        GIT_AUTHOR_EMAIL="fake-agent@example.invalid" \
-        GIT_COMMITTER_NAME="Fake Agent" \
-        GIT_COMMITTER_EMAIL="fake-agent@example.invalid" \
-        git -c commit.gpgsign=false commit -q -m "${FAKE_GIT_COMMIT_MSG:-agent commit}"
-        ;;
-    unrelated_history)
-        git checkout -q --orphan ak-unrelated
-        git rm -rf -q .
-        printf 'orphan\n' > orphan.txt
-        git add orphan.txt
-        GIT_AUTHOR_NAME="Fake Agent" \
-        GIT_AUTHOR_EMAIL="fake-agent@example.invalid" \
-        GIT_COMMITTER_NAME="Fake Agent" \
-        GIT_COMMITTER_EMAIL="fake-agent@example.invalid" \
-        git -c commit.gpgsign=false commit -q -m "unrelated"
-        ;;
-    *)
-        echo "FAKE_GIT_ACTION desconocido: $FAKE_GIT_ACTION" >&2
+if [ -n "${FAKE_GIT_ACTION:-}" ]; then
+    # Exige raíz de clon real (nunca sube a un repo padre, L-1006) y fija `.git`/`.` explícitos.
+    if [ ! -d .git ] || [ -L .git ]; then
+        echo "FAKE_GIT_ACTION requiere un clon en el cwd (./.git como directorio real)" >&2
         exit 2
-        ;;
-esac
+    fi
+    git_local() { git --git-dir=.git --work-tree=. "$@"; }
+    case "$FAKE_GIT_ACTION" in
+        commit)
+            if [ -z "${FAKE_TOUCH_PATH:-}" ]; then
+                echo "FAKE_GIT_ACTION=commit requiere FAKE_TOUCH_PATH" >&2
+                exit 2
+            fi
+            git_local add -- "$FAKE_TOUCH_PATH"
+            GIT_AUTHOR_NAME="Fake Agent" \
+            GIT_AUTHOR_EMAIL="fake-agent@example.invalid" \
+            GIT_COMMITTER_NAME="Fake Agent" \
+            GIT_COMMITTER_EMAIL="fake-agent@example.invalid" \
+            git_local -c commit.gpgsign=false commit -q -m "${FAKE_GIT_COMMIT_MSG:-agent commit}"
+            ;;
+        unrelated_history)
+            git_local checkout -q --orphan ak-unrelated
+            git_local rm -rf -q .
+            printf 'orphan\n' > orphan.txt
+            git_local add orphan.txt
+            GIT_AUTHOR_NAME="Fake Agent" \
+            GIT_AUTHOR_EMAIL="fake-agent@example.invalid" \
+            GIT_COMMITTER_NAME="Fake Agent" \
+            GIT_COMMITTER_EMAIL="fake-agent@example.invalid" \
+            git_local -c commit.gpgsign=false commit -q -m "unrelated"
+            ;;
+        *)
+            echo "FAKE_GIT_ACTION desconocido: $FAKE_GIT_ACTION" >&2
+            exit 2
+            ;;
+    esac
+fi
 
 # Sesiones (E4-S4): la CLI guarda la conversación en $HOME/.claude/projects/<cwd>/<id>.jsonl y
 # `--resume <id>` solo la encuentra ahí (mismo HOME y mismo cwd). El falso emula las dos cosas:
