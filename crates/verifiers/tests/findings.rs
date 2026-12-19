@@ -679,3 +679,34 @@ async fn caps_reported_problems_at_twenty_and_redacts_secrets_without_leaking_fr
     );
     assert_eq!(ev["problems"][0]["id"], "***", "{}", ev["problems"][0]);
 }
+
+#[test]
+fn real_auditor_role_declares_findings_and_diff_verifiers() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../roles/auditor.toml");
+    let src = std::fs::read_to_string(&path).unwrap();
+    let specs = ak_verifiers::parse_role(&src, "roles/auditor.toml").unwrap();
+    assert_eq!(
+        specs,
+        vec![
+            VerifierSpec::Findings {
+                name: "hallazgos".into(),
+                file: "hallazgos.json".into(),
+                report: Some("AUDITORIA.md".into()),
+                min_findings: 1,
+                max_findings: 60,
+                timeout_secs: None,
+            },
+            VerifierSpec::Diff {
+                name: "solo-entregables".into(),
+                base: "main".into(),
+                dir: ".".into(),
+                forbidden_paths: Vec::new(),
+                max_files: Some(2),
+                max_changed_lines: None,
+                max_changed_bytes: None,
+                repo: None,
+                timeout_secs: None,
+            },
+        ]
+    );
+}

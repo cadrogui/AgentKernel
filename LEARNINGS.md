@@ -2290,3 +2290,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: en tests de Docker sobre clones donde se espera un árbol limpio sin commit de foto (p. ej. `saved_commit == clone_head`), incluir `.record/` en el `.gitignore` del commit base del repo de origen (o no usar `FAKE_CLAUDE_RECORD` dentro de `/workspace`).
 - Trigger: cualquier test `#[ignore]` en `sandbox_docker.rs` que use `docker_config` sobre un repo registrado y compare `runs.saved_commit` contra `HEAD` del clon.
 - Aplicaciones: 1
+
+### L-1010 · En modo host, `DiffCheck` cuenta los archivos de `<workdir>/.home/` y falla `max_files` ajustados · 2026-12-19 · estado: ACTIVA
+- Síntoma: en T-10b, los tests en modo host del rol `auditor` (`solo-entregables` con `max_files = 2`) fallaron con `DiffTooLarge` (`files = 3`) aunque el agente solo dejó `AUDITORIA.md` y `hallazgos.json`.
+- Causa raíz: en modo host el worker fija `HOME=<workdir>/.home` y `fake-claude` (como la CLI real) guarda la sesión ahí; a diferencia de `repo_save` (que excluye `.home/`), `DiffCheck` solo excluye lo que figura en `<base>:.gitignore` (en Docker no ocurre porque `HOME` es `/run/.home`).
+- Regla: en tests en modo host sobre repos registrados que usen `DiffCheck` con `max_files` ajustado, incluir `.home/` en el `.gitignore` del commit base del repo de prueba (análogo a `.record/` en Docker, L-1009), salvo que `DiffCheck` pase a excluir `.home/` en modo host.
+- Trigger: cualquier test del worker en modo host con `[[verifiers]] kind = "diff"` y `max_files` acotado sobre un repo clonado.
+- Aplicaciones: 1

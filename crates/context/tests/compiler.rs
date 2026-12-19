@@ -106,6 +106,7 @@ fn default_roles_compile_l0_plus_l1_within_15k() {
     let roles = [
         root.join("crates/ak-worker/tests/fixtures/roles/dev.toml"),
         root.join("roles/dev.toml"),
+        root.join("roles/auditor.toml"),
         root.join("roles/demo.toml.example"),
         root.join("roles/dev.toml.example"),
         root.join("roles/sre.toml.example"),
@@ -609,4 +610,89 @@ fn memory_pointer_goes_only_to_l2_fenced_and_bounded() {
     let plain_pinned = compiler.pin_l0(&plain).unwrap();
     assert!(!plain_pinned.layer.text.contains("# Memoria"));
     assert_ne!(plain_pinned.hash, pinned.hash);
+}
+
+#[test]
+fn real_auditor_role_loads_skills_and_compiles_l0_without_cuts() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../roles/auditor.toml");
+    let role = RoleContext::load_file(&path).unwrap();
+    assert_eq!(role.name, "auditor");
+    assert_eq!(role.budgets, LayerBudgets::default());
+    assert!(!role.memory && !role.world && !role.incident && !role.allow_needs_human);
+
+    let expected_skills = [
+        "architecture-review",
+        "code-review",
+        "security-review",
+        "tech-debt",
+        "test-strategy",
+    ];
+    let names: Vec<&str> = role.skills.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, expected_skills);
+    for skill in &role.skills {
+        assert!(
+            !skill.preload,
+            "{}: todas deben ir bajo demanda",
+            skill.name
+        );
+        assert_eq!(skill.license, "Propietaria", "{}", skill.name);
+        assert_eq!(
+            skill.source, "propia (AgentKernel, T-10b)",
+            "{}",
+            skill.name
+        );
+        assert!(
+            skill.description.len() <= ak_context::SKILL_DESCRIPTION_MAX_BYTES,
+            "{}: desc {}B",
+            skill.name,
+            skill.description.len()
+        );
+        assert!(!skill.description.contains('`'), "{}", skill.name);
+        assert!(
+            !skill.body.is_empty()
+                && skill.body.len() <= ak_context::SKILL_BODY_MAX_BYTES
+                && skill.body.lines().count() <= ak_context::SKILL_BODY_MAX_LINES,
+            "{}: cuerpo {}B / {} líneas",
+            skill.name,
+            skill.body.len(),
+            skill.body.lines().count()
+        );
+    }
+
+    let index = ak_context::skill_index_text(&role.skills).expect("índice de skills");
+    let index_tokens =
+        ak_context::TokenEstimator::estimate(&ak_context::HeuristicEstimator, &index);
+    assert!(
+        index_tokens <= ak_context::SKILL_INDEX_MAX_TOKENS,
+        "índice de skills: {index_tokens}"
+    );
+
+    let compiler = ContextCompiler::standard();
+    let pinned = compiler.pin_l0(&role).unwrap();
+    assert!(
+        pinned.layer.cut().next().is_none(),
+        "L0 de auditor no debe recortar nada: {:?}",
+        pinned.layer.cut().collect::<Vec<_>>()
+    );
+    let skills_sec = pinned
+        .layer
+        .sections
+        .iter()
+        .find(|s| s.id == "skills")
+        .expect("sección skills en L0");
+    assert_eq!(skills_sec.status, SectionStatus::Included);
+    for name in expected_skills {
+        assert!(
+            pinned.layer.text.contains(&format!("- `{name}`:")),
+            "falta `{name}` en el índice de L0"
+        );
+    }
+    assert!(
+        pinned.layer.text.contains("AUDITORIA.md"),
+        "L0 debe nombrar AUDITORIA.md"
+    );
+    assert!(
+        pinned.layer.text.contains("hallazgos.json"),
+        "L0 debe nombrar hallazgos.json"
+    );
 }
