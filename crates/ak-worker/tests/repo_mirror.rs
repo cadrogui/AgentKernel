@@ -5,16 +5,23 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{OpenOptions, Permissions};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ak_domain::{IssueId, RunId};
 use ak_policy::repos::{RepoEntry, RepoOrigin};
-use ak_worker::repo::{MAX_STDERR_BYTES, RepoMirrorError, ensure_mirror, ensure_mirror_with_git};
+use ak_worker::RunPaths;
+use ak_worker::repo::{
+    MAX_STDERR_BYTES, RepoMirrorError, apply_docker_permissions, ensure_mirror,
+    ensure_mirror_with_git, issue_branch_name, prepare_run_workspace,
+    prepare_run_workspace_with_git,
+};
 use rustix::process::{Pid, test_kill_process};
+use uuid::Uuid;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -912,5 +919,307 @@ fn empty_existing_mirror_dir_is_removed_on_sync_failure() {
     assert!(
         !mirror_path.exists(),
         "un directorio encontrado vacío al entrar debe limpiarse tras una falla"
+    );
+}
+
+fn collect_object_files(objects_dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![objects_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let ft = entry.file_type().unwrap();
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn prepare_run_workspace_clones_self_contained_issue_branch_without_remotes_or_hardlinks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let repos_dir = tmp.path().join("mirrors");
+    let workspaces = tmp.path().join("workspaces");
+    let main_v1 = init_origin_repo(&origin);
+    let main_v2 = commit_file(&origin, "README.md", "dos\n", "segundo commit");
+
+    let entry = local_entry("acme/demo", &origin, "main");
+    let issue_id = IssueId::from_uuid(Uuid::from_u128(0x1111_2222_3333_4444));
+    let workdir = workspaces.join("run-1");
+
+    let prepared = prepare_run_workspace(
+        &repos_dir,
+        &entry,
+        issue_id,
+        &workdir,
+        false,
+        DEFAULT_TIMEOUT,
+    )
+    .unwrap();
+
+    let expected_branch = issue_branch_name(issue_id);
+    assert_eq!(prepared.branch, expected_branch);
+    assert_eq!(prepared.head_commit, main_v2);
+    assert_eq!(prepared.mirror.default_commit, main_v2);
+
+    // HEAD apunta a `ak/issue-<id>` y el árbol de trabajo tiene el contenido de `default_branch`.
+    assert_eq!(
+        git_ok(&workdir, &["symbolic-ref", "HEAD"]),
+        format!("refs/heads/{expected_branch}")
+    );
+    assert_eq!(git_ok(&workdir, &["rev-parse", "HEAD"]), main_v2);
+    assert_eq!(
+        std::fs::read_to_string(workdir.join("README.md")).unwrap(),
+        "dos\n"
+    );
+
+    // Historia completa (dos commits en `main`), nunca shallow.
+    assert_eq!(
+        git_ok(&workdir, &["rev-parse", "--is-shallow-repository"]),
+        "false"
+    );
+    assert!(!workdir.join(".git/shallow").exists());
+    let log = git_ok(&workdir, &["rev-list", "HEAD"]);
+    let commits: Vec<&str> = log.lines().collect();
+    assert_eq!(commits, vec![main_v2.as_str(), main_v1.as_str()]);
+
+    // Solo las dos ramas esperadas; sin tags, sin remotos ni `refs/remotes/*`.
+    let refs = git_ok(
+        &workdir,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+    let ref_map: BTreeMap<&str, &str> = refs
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .collect();
+    assert_eq!(
+        ref_map,
+        BTreeMap::from([
+            (
+                format!("refs/heads/{expected_branch}").as_str(),
+                main_v2.as_str()
+            ),
+            ("refs/heads/main", main_v2.as_str()),
+        ])
+    );
+    assert_eq!(git_ok(&workdir, &["remote"]), "");
+    assert!(!workdir.join(".git/FETCH_HEAD").exists());
+
+    // Autocontenido: sin alternates ni hardlinks a objetos del espejo.
+    assert!(!workdir.join(".git/objects/info/alternates").exists());
+    let object_files = collect_object_files(&workdir.join(".git/objects"));
+    assert!(
+        !object_files.is_empty(),
+        "el clon debe tener sus propios objetos"
+    );
+    for file in object_files {
+        let nlink = std::fs::symlink_metadata(&file).unwrap().nlink();
+        assert_eq!(
+            nlink,
+            1,
+            "objeto con hardlink al espejo ({} enlaces): {}",
+            nlink,
+            file.display()
+        );
+    }
+}
+
+#[test]
+fn prepare_run_workspace_resumes_existing_issue_branch_from_mirror() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let repos_dir = tmp.path().join("mirrors");
+    let workspaces = tmp.path().join("workspaces");
+    let main_v1 = init_origin_repo(&origin);
+
+    let entry = local_entry("acme/demo", &origin, "main");
+    let mirror = ensure_mirror(&repos_dir, &entry, DEFAULT_TIMEOUT).unwrap();
+    let issue_id = IssueId::from_uuid(Uuid::from_u128(0xaaaa_bbbb_cccc_dddd));
+    let branch = issue_branch_name(issue_id);
+
+    // Creamos un commit previo de la rama del issue en un repo auxiliar y lo subimos al espejo.
+    let scratch = tmp.path().join("scratch");
+    git_ok(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            mirror.path.to_str().unwrap(),
+            scratch.to_str().unwrap(),
+        ],
+    );
+    git_ok(&scratch, &["checkout", "-q", "-b", &branch, &main_v1]);
+    let issue_sha = commit_file(&scratch, "wip.txt", "en progreso\n", "trabajo previo");
+    git_ok(
+        &scratch,
+        &[
+            "push",
+            "-q",
+            mirror.path.to_str().unwrap(),
+            &format!("refs/heads/{branch}:refs/heads/{branch}"),
+        ],
+    );
+
+    // Mientras tanto, `main` avanza en el origen.
+    let main_v2 = commit_file(&origin, "README.md", "main nuevo\n", "avance de main");
+
+    let workdir = workspaces.join("run-2");
+    let prepared = prepare_run_workspace(
+        &repos_dir,
+        &entry,
+        issue_id,
+        &workdir,
+        false,
+        DEFAULT_TIMEOUT,
+    )
+    .unwrap();
+
+    assert_eq!(prepared.branch, branch);
+    assert_eq!(prepared.head_commit, issue_sha);
+    assert_eq!(prepared.mirror.default_commit, main_v2);
+    assert_eq!(git_ok(&workdir, &["rev-parse", "HEAD"]), issue_sha);
+    assert_eq!(git_ok(&workdir, &["rev-parse", "refs/heads/main"]), main_v2);
+    assert_eq!(
+        std::fs::read_to_string(workdir.join("wip.txt")).unwrap(),
+        "en progreso\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workdir.join("README.md")).unwrap(),
+        "uno\n"
+    );
+}
+
+#[test]
+fn prepare_run_workspace_cleans_partial_workdir_on_failure_without_damaging_mirror() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let repos_dir = tmp.path().join("mirrors");
+    let workspaces = tmp.path().join("workspaces");
+    let main_sha = init_origin_repo(&origin);
+    let entry = local_entry("acme/demo", &origin, "main");
+    let issue_id = IssueId::from_uuid(Uuid::from_u128(0x5555));
+
+    // Script `git` falso que deja pasar el sync del espejo y falla en el `checkout` del clon.
+    let fail_checkout = tmp.path().join("fake-git-fail-checkout");
+    write_executable_script(
+        &fail_checkout,
+        "#!/bin/sh\n\
+         for arg in \"$@\"; do\n\
+             if [ \"$arg\" = \"checkout\" ]; then\n\
+                 echo \"fallo simulado en checkout\" >&2\n\
+                 exit 17\n\
+             fi\n\
+         done\n\
+         exec git \"$@\"\n",
+    );
+
+    let run_id = RunId::from_uuid(Uuid::from_u128(0x9001));
+    let paths = RunPaths::new(&workspaces, run_id);
+    let err = prepare_run_workspace_with_git(
+        &repos_dir,
+        &entry,
+        issue_id,
+        &paths.workdir,
+        false,
+        DEFAULT_TIMEOUT,
+        &fail_checkout,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RepoMirrorError::GitFailed {
+                operation: "checkout",
+                exit_code: Some(17),
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(!paths.workdir.exists(), "no debe quedar workdir a medias");
+    assert!(!RunPaths::workdir_available(&workspaces, run_id));
+
+    // El espejo sigue sano.
+    let mirror_path = repos_dir.join("acme").join("demo.git");
+    assert_eq!(
+        git_ok(&mirror_path, &["rev-parse", "refs/heads/main"]),
+        main_sha
+    );
+
+    // Si `workdir` ya existía antes de llamar, falla sin borrarlo (L-1007).
+    let existing = workspaces.join("existing-run");
+    std::fs::create_dir_all(&existing).unwrap();
+    std::fs::write(existing.join("keep.txt"), "intacto\n").unwrap();
+    let err = prepare_run_workspace(
+        &repos_dir,
+        &entry,
+        issue_id,
+        &existing,
+        false,
+        DEFAULT_TIMEOUT,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RepoMirrorError::Io {
+                operation: "create_workdir",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(existing.join("keep.txt")).unwrap(),
+        "intacto\n"
+    );
+}
+
+#[test]
+fn apply_docker_permissions_sets_modes_without_following_symlinks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tmp.path().join("outside-secret.txt");
+    std::fs::write(&outside, "afuera\n").unwrap();
+    std::fs::set_permissions(&outside, Permissions::from_mode(0o600)).unwrap();
+
+    let tree = tmp.path().join("workspace");
+    let sub = tree.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::set_permissions(&sub, Permissions::from_mode(0o700)).unwrap();
+
+    let normal = sub.join("plain.txt");
+    std::fs::write(&normal, "hola\n").unwrap();
+    std::fs::set_permissions(&normal, Permissions::from_mode(0o600)).unwrap();
+
+    let exec_file = sub.join("run.sh");
+    std::fs::write(&exec_file, "#!/bin/sh\necho ok\n").unwrap();
+    std::fs::set_permissions(&exec_file, Permissions::from_mode(0o700)).unwrap();
+
+    let link = sub.join("escape");
+    symlink(&outside, &link).unwrap();
+
+    apply_docker_permissions(&tree).unwrap();
+
+    let mode = |p: &Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&tree), 0o777);
+    assert_eq!(mode(&sub), 0o777);
+    assert_eq!(mode(&normal), 0o666);
+    assert_eq!(mode(&exec_file), 0o777);
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        mode(&outside),
+        0o600,
+        "el destino del enlace simbólico fuera del árbol no debe cambiar de permisos"
     );
 }

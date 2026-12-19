@@ -536,6 +536,9 @@ impl DockerLauncher {
             args.push("-e".into());
             args.push("NO_PROXY=localhost,127.0.0.1".into());
         }
+        if invocation.run_id.is_some() {
+            push_safe_directory_env(&mut args);
+        }
         // `-e NOMBRE` sin valor: docker toma el valor del entorno del cliente. Así los secretos
         // no aparecen en argv ni en un archivo (sí en `docker inspect` mientras el contenedor
         // existe; se elimina al terminar la corrida, ADR-0019).
@@ -559,6 +562,19 @@ impl DockerLauncher {
         args.push(invocation.program.into());
         args.extend(invocation.args.iter().cloned());
         Ok((args, passed))
+    }
+}
+
+/// Permite a `git` operar sobre `/workspace` aunque el propietario del bind mount en el host
+/// difiera de `agent` (uid 10001). Acotado al directorio del workspace, nunca `*` (ADR-0074).
+fn push_safe_directory_env(args: &mut Vec<OsString>) {
+    for pair in [
+        "GIT_CONFIG_COUNT=1",
+        "GIT_CONFIG_KEY_0=safe.directory",
+        &format!("GIT_CONFIG_VALUE_0={CONTAINER_WORKDIR}"),
+    ] {
+        args.push("-e".into());
+        args.push(pair.into());
     }
 }
 
@@ -717,6 +733,9 @@ mod tests {
             "type=bind,source=/tmp/ws/.spool/run/input,target=/ak,readonly",
             "type=bind,source=/tmp/ws/run,target=/workspace ",
             "--label ak.owner=host:/ws",
+            "-e GIT_CONFIG_COUNT=1",
+            "-e GIT_CONFIG_KEY_0=safe.directory",
+            "-e GIT_CONFIG_VALUE_0=/workspace",
         ] {
             assert!(joined.contains(expected), "{expected}: {joined}");
         }
@@ -809,6 +828,9 @@ mod tests {
             &format!("--name {}", verifier_container_name(run_id)),
             &format!("--label ak.run_id={run_id}"),
             "--label ak.owner=host:/ws",
+            "-e GIT_CONFIG_COUNT=1",
+            "-e GIT_CONFIG_KEY_0=safe.directory",
+            "-e GIT_CONFIG_VALUE_0=/workspace",
         ] {
             assert!(joined.contains(expected), "{expected}: {joined}");
         }
@@ -860,6 +882,9 @@ mod tests {
             &format!("--label ak.run_id={run_id}"),
             &format!("--label ak.tool_job={tool}"),
             "--label ak.owner=host:/ws",
+            "-e GIT_CONFIG_COUNT=1",
+            "-e GIT_CONFIG_KEY_0=safe.directory",
+            "-e GIT_CONFIG_VALUE_0=/workspace",
             "-e RTK_RECALL_DB",
         ] {
             assert!(joined.contains(expected), "{expected}: {joined}");
