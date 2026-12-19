@@ -545,6 +545,12 @@ impl Worker {
                     "el rol declara varios perfiles; el esqueleto usa solo el primero"
                 );
             }
+            if ak_drivers::GitIdentity::for_role(&role.name).is_none() {
+                tracing::warn!(
+                    role = %role.name,
+                    "el nombre del rol no admite identidad git (H40, ADR-0074); las corridas irán sin identidad git"
+                );
+            }
             let role = Arc::new(role);
             let probe = Arc::clone(&role);
             tokio::task::spawn_blocking(move || probe.health_check()).await??;
@@ -4091,6 +4097,7 @@ impl Worker {
             on_checkpoint: None,
             checkpoint_interval: self.config.checkpoint_interval,
             credentials,
+            git_identity: ak_drivers::GitIdentity::for_role(&lease.role),
         })
     }
 

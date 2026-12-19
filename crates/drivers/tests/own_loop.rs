@@ -102,6 +102,7 @@ fn run_request() -> Run {
         on_checkpoint: None,
         checkpoint_interval: Duration::ZERO,
         credentials: SandboxEnv::new().with(ak_drivers::API_KEY_ENV, KEY),
+        git_identity: None,
     };
     Run {
         request,
@@ -680,4 +681,38 @@ fn a_call_cut_after_message_start_is_still_metered() {
         "{result:?}"
     );
     assert_eq!(result.usage.turns.len(), 1, "{:?}", result.usage);
+}
+
+#[test]
+fn bash_tool_sees_git_identity_and_output_is_not_redacted() {
+    let api = FakeAnthropic::start(KEY, |n, _| match n {
+        0 => Reply::tool(
+            "t1",
+            "Bash",
+            json!({
+                "command": "printf '%s|%s|%s|%s\\n' \"$GIT_AUTHOR_NAME\" \"$GIT_AUTHOR_EMAIL\" \"$GIT_COMMITTER_NAME\" \"$GIT_COMMITTER_EMAIL\""
+            }),
+        ),
+        _ => Reply::text("Listo.\nAK-STATUS: done"),
+    });
+    let profile = loop_profile(&api.url, 5);
+    let mut run = run_request();
+    run.request.git_identity = ak_drivers::GitIdentity::for_role("dev");
+    let sink = Arc::new(MemorySink::default());
+    let result = stack(&profile, &sink).run(&run.request).into_result();
+    assert_eq!(result.outcome, RunOutcome::Completed, "{result:?}");
+
+    let expected = "AgentKernel (dev)|dev@agents.agentkernel.local|AgentKernel (dev)|dev@agents.agentkernel.local";
+    let seen = api.seen();
+    assert_eq!(seen.bodies.len(), 2);
+    let bash_out = tool_result_text(&seen.bodies[1]);
+    assert!(
+        bash_out.contains(expected),
+        "Bash no vio la identidad exacta: {bash_out:?}"
+    );
+    let stream = std::fs::read_to_string(run.spool.path().join("stream.jsonl")).unwrap();
+    assert!(
+        stream.contains(expected),
+        "la identidad quedó redactada en la traza: {stream}"
+    );
 }

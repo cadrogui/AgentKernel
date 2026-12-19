@@ -212,6 +212,13 @@ impl Harness for OwnLoop {
                 env.set(name, value);
             }
         }
+        // Identidad git de la plataforma (H40, ADR-0074): llega al servidor de herramientas
+        // después del filtro del proveedor y de las credenciales, sin entrar al redactor.
+        if let Some(identity) = &request.git_identity {
+            for (name, value) in identity.env_vars() {
+                env.set(name, value);
+            }
+        }
         let redactor = request.redactor();
         let caps = self.capabilities().intersect(provider.capabilities());
         let mut result = self.execute(spec, request, &env, &redactor, caps);

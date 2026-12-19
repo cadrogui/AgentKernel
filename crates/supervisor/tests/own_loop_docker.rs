@@ -189,6 +189,7 @@ fn own_loop_tools_run_in_the_container_through_rtk() {
         on_checkpoint: None,
         checkpoint_interval: Duration::ZERO,
         credentials: SandboxEnv::new().with(ak_drivers::API_KEY_ENV, KEY),
+        git_identity: None,
     };
 
     let result = role.profiles[0].run(&request);

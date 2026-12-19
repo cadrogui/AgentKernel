@@ -57,8 +57,8 @@ pub use own_loop::{
     OwnLoop, OwnLoopConfig, TOOL_SEARCH_NAME, TOOL_SEARCH_TYPE,
 };
 pub use port::{
-    CancelFlag, ExecutionPort, FailureKind, Harness, HealthError, Notification, PauseReason,
-    ProviderAdapter, RoleDirective, RunOutcome, RunRequest, RunResult,
+    CancelFlag, ExecutionPort, FailureKind, GitIdentity, Harness, HealthError, Notification,
+    PauseReason, ProviderAdapter, RoleDirective, RunOutcome, RunRequest, RunResult,
 };
 pub use subscription::SubscriptionAdapter;
 

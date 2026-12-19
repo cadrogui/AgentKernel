@@ -770,3 +770,194 @@ async fn lost_lease_skips_save_and_leaves_mirror_untouched(pool: PgPool) {
     );
     assert_no_temp_dirs(&repos_dir, "acme");
 }
+
+/// 10. T-09c (H40, modo host): el agente commitea con la identidad heredada del entorno →
+///     `runs.saved_commit` es su `HEAD` (sin foto) y, leído del espejo, autor y committer
+///     coinciden exactamente con `AgentKernel (<rol>)` y `<rol>@agents.agentkernel.local`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn agent_commit_with_inherited_identity_uses_role_identity(pool: PgPool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let repos_dir = tmp.path().join("mirrors");
+    init_origin_repo(&origin);
+
+    let mut s = setup("success", None);
+    s.config.repos = registry_for("acme/demo", &origin, "main");
+    s.config.repos_dir = Some(repos_dir.clone());
+    enable_touch_env(&mut s, "role_commit.txt", "con identidad del rol\n");
+    s.config.agent_env = s
+        .config
+        .agent_env
+        .clone()
+        .with("FAKE_GIT_ACTION", "commit")
+        .with("FAKE_GIT_IDENTITY", "inherit")
+        .with("FAKE_GIT_COMMIT_MSG", "cambio con identidad del rol");
+    s.config.allowed_env.extend(
+        [
+            "FAKE_GIT_ACTION",
+            "FAKE_GIT_IDENTITY",
+            "FAKE_GIT_COMMIT_MSG",
+        ]
+        .map(str::to_owned),
+    );
+
+    let id = new_issue_with_repo(&pool, "Identidad del rol", None, 3, Some("acme/demo")).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+
+    let reports = w.run_until_idle().await.unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let report = &reports[0];
+    assert_eq!(report.job_outcome, Some(JobOutcome::Completed));
+    assert_eq!(issue(&pool, id).await.state, IssueState::Done);
+
+    let saved = report.saved_commit.as_deref().expect("saved_commit");
+    let paths = RunPaths::new(s.workspaces.path(), report.run_id);
+    let clone_head = git_ok(&paths.workdir, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        saved, clone_head,
+        "sin foto extra cuando el árbol está limpio"
+    );
+
+    let mirror = repos_dir.join("acme/demo.git");
+    let branch = issue_branch_name(id);
+    assert_eq!(
+        git_ok(&mirror, &["rev-parse", &format!("refs/heads/{branch}")]),
+        saved
+    );
+    let meta = git_ok(
+        &mirror,
+        &["show", "-s", "--format=%an|%ae|%cn|%ce|%s", saved],
+    );
+    assert_eq!(
+        meta,
+        format!(
+            "AgentKernel ({ROLE})|{ROLE}@agents.agentkernel.local|AgentKernel ({ROLE})|{ROLE}@agents.agentkernel.local|cambio con identidad del rol"
+        )
+    );
+}
+
+/// 11. T-09c (H40, wake `Resume` en modo host): el commit de la corrida reanudada lleva la
+///     misma identidad del rol.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn resume_wake_commit_carries_same_role_identity(pool: PgPool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let repos_dir = tmp.path().join("mirrors");
+    init_origin_repo(&origin);
+
+    let mut s = setup("success", None);
+    s.config.repos = registry_for("acme/demo", &origin, "main");
+    s.config.repos_dir = Some(repos_dir.clone());
+    s.config.resume_max_context_tokens = 60_000;
+    enable_touch_env(&mut s, "step1.txt", "wake 1\n");
+    s.config.agent_env = s
+        .config
+        .agent_env
+        .clone()
+        .with("FAKE_GIT_ACTION", "commit")
+        .with("FAKE_GIT_IDENTITY", "inherit")
+        .with("FAKE_GIT_COMMIT_MSG", "primer commit");
+    s.config.allowed_env.extend(
+        [
+            "FAKE_GIT_ACTION",
+            "FAKE_GIT_IDENTITY",
+            "FAKE_GIT_COMMIT_MSG",
+        ]
+        .map(str::to_owned),
+    );
+
+    let verify_cmd = "test -f step1.txt && test -f step2.txt";
+    let _id = new_issue_with_repo(
+        &pool,
+        "Identidad en resume",
+        Some(verify_cmd),
+        3,
+        Some("acme/demo"),
+    )
+    .await;
+
+    let mut w1 = worker(&pool, s.config.clone()).await;
+    let r1 = w1.tick().await.unwrap().runs.pop().unwrap();
+    assert_eq!(r1.issue_state, Some(IssueState::Queued));
+    let saved1 = r1.saved_commit.as_deref().expect("saved_commit wake 1");
+
+    s.config.agent_env = s
+        .config
+        .agent_env
+        .clone()
+        .with("FAKE_TOUCH_PATH", "step2.txt")
+        .with("FAKE_TOUCH_TEXT", "wake 2\n")
+        .with("FAKE_GIT_COMMIT_MSG", "commit reanudado");
+    let mut w2 = worker(&pool, s.config.clone()).await;
+    let r2 = w2.tick().await.unwrap().runs.pop().unwrap();
+    assert_eq!(r2.issue_state, Some(IssueState::Done));
+    let saved2 = r2.saved_commit.as_deref().expect("saved_commit wake 2");
+    assert_ne!(saved1, saved2);
+
+    let (wake_mode, workspace_run_id): (Option<String>, Option<Uuid>) =
+        sqlx::query_as("SELECT wake_mode, workspace_run_id FROM runs WHERE id = $1")
+            .bind(r2.run_id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(wake_mode.as_deref(), Some("resume"));
+    assert_eq!(workspace_run_id, Some(r1.run_id.as_uuid()));
+
+    let owner_paths = RunPaths::new(s.workspaces.path(), r1.run_id);
+    let clone_head = git_ok(&owner_paths.workdir, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        saved2, clone_head,
+        "sin foto extra tras el commit en resume"
+    );
+
+    let mirror = repos_dir.join("acme/demo.git");
+    let meta = git_ok(
+        &mirror,
+        &["show", "-s", "--format=%an|%ae|%cn|%ce|%s", saved2],
+    );
+    assert_eq!(
+        meta,
+        format!(
+            "AgentKernel ({ROLE})|{ROLE}@agents.agentkernel.local|AgentKernel ({ROLE})|{ROLE}@agents.agentkernel.local|commit reanudado"
+        )
+    );
+}
+
+/// 12. T-09c (H40): el nombre y el correo de la identidad git no entran al redactor; si
+///     aparecen en el texto final del agente, quedan literales en la traza del spool y en
+///     `runs.handoff`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn git_identity_text_is_not_redacted_in_spool_trace_or_handoff(pool: PgPool) {
+    let s = setup("declared", None);
+    let expected_name = format!("AgentKernel ({ROLE})");
+    let expected_email = format!("{ROLE}@agents.agentkernel.local");
+    let result_text = format!("Commit hecho por {expected_name} <{expected_email}>");
+    std::fs::write(s.record.path().join("result_text"), &result_text).unwrap();
+
+    let _id = new_issue_with_repo(&pool, "Identidad sin redactar", None, 3, None).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+
+    let reports = w.run_until_idle().await.unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let report = &reports[0];
+    assert_eq!(report.job_outcome, Some(JobOutcome::Completed));
+
+    let paths = RunPaths::new(s.workspaces.path(), report.run_id);
+    let stream = std::fs::read_to_string(paths.stream_file()).unwrap();
+    assert!(
+        stream.contains(&expected_name) && stream.contains(&expected_email),
+        "la identidad quedó redactada en la traza del spool: {stream}"
+    );
+
+    let handoff: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT handoff FROM runs WHERE id = $1")
+            .bind(report.run_id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let handoff_text = handoff.expect("runs.handoff").to_string();
+    assert!(
+        handoff_text.contains(&expected_name) && handoff_text.contains(&expected_email),
+        "la identidad quedó redactada en runs.handoff: {handoff_text}"
+    );
+}

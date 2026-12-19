@@ -31,7 +31,8 @@
 #   FAKE_CHECKPOINTS      `declared`: textos de AK-CHECKPOINT separados por `|` (`@SECRET@` →
 #                         AK_TEST_SECRET); uno por mensaje del asistente
 #   FAKE_CHECKPOINT_PAUSE `declared`: segundos entre checkpoints (0)
-#   FAKE_RESULT_TEXT      `declared`: texto final, ya escapado para JSON (`\n` = salto)
+#   FAKE_RESULT_TEXT      `declared`: texto final, ya escapado para JSON (`\n` = salto); si falta
+#                         y existe `$FAKE_CLAUDE_RECORD/result_text`, lo lee de ese archivo (L-531)
 #   FAKE_MEMORY_NOTES     `declared`: directorio cuyos archivos van al outbox de memoria (E10-S5)
 #   FAKE_EVAL_PATH        `eval_write` (harness de evals, E13-S1): archivo del cwd que escribe
 #   FAKE_EVAL_TEXT        `eval_write`: contenido de ese archivo
@@ -41,8 +42,11 @@
 #   FAKE_GIT_ACTION       paso previo genérico (T-09b): exige `./.git` como directorio real en el
 #                         cwd (no enlace; si falta, sale con código 2 sin correr `git`). Valores:
 #                         `commit` (exige `FAKE_TOUCH_PATH` y lo commitea con identidad fija por
-#                         entorno) o `unrelated_history` (crea una rama huérfana sin relación con
-#                         la base)
+#                         entorno, salvo `FAKE_GIT_IDENTITY=inherit`) o `unrelated_history` (crea
+#                         una rama huérfana sin relación con la base)
+#   FAKE_GIT_IDENTITY     identidad para `FAKE_GIT_ACTION=commit` (T-09c): vacío (por defecto,
+#                         fija `Fake Agent <fake-agent@example.invalid>`) o `inherit` (usa las
+#                         variables `GIT_AUTHOR_*`/`GIT_COMMITTER_*` heredadas del entorno)
 #   FAKE_GIT_COMMIT_MSG   mensaje del commit para `FAKE_GIT_ACTION=commit` (por defecto "agent commit")
 set -euo pipefail
 
@@ -112,11 +116,22 @@ if [ -n "${FAKE_GIT_ACTION:-}" ]; then
                 exit 2
             fi
             git_local add -- "$FAKE_TOUCH_PATH"
-            GIT_AUTHOR_NAME="Fake Agent" \
-            GIT_AUTHOR_EMAIL="fake-agent@example.invalid" \
-            GIT_COMMITTER_NAME="Fake Agent" \
-            GIT_COMMITTER_EMAIL="fake-agent@example.invalid" \
-            git_local -c commit.gpgsign=false commit -q -m "${FAKE_GIT_COMMIT_MSG:-agent commit}"
+            case "${FAKE_GIT_IDENTITY:-}" in
+                "")
+                    GIT_AUTHOR_NAME="Fake Agent" \
+                    GIT_AUTHOR_EMAIL="fake-agent@example.invalid" \
+                    GIT_COMMITTER_NAME="Fake Agent" \
+                    GIT_COMMITTER_EMAIL="fake-agent@example.invalid" \
+                    git_local -c commit.gpgsign=false commit -q -m "${FAKE_GIT_COMMIT_MSG:-agent commit}"
+                    ;;
+                inherit)
+                    git_local -c commit.gpgsign=false commit -q -m "${FAKE_GIT_COMMIT_MSG:-agent commit}"
+                    ;;
+                *)
+                    echo "FAKE_GIT_IDENTITY desconocido: $FAKE_GIT_IDENTITY" >&2
+                    exit 2
+                    ;;
+            esac
             ;;
         unrelated_history)
             git_local checkout -q --orphan ak-unrelated
@@ -607,7 +622,11 @@ case "$scenario" in
                 sleep "${FAKE_CHECKPOINT_PAUSE:-0}"
             done
         fi
-        printf '{"type":"result","subtype":"success","is_error":false,"num_turns":%d,"result":"%s","session_id":"s","usage":{"input_tokens":5,"output_tokens":5},"modelUsage":{"claude-sonnet-5-5":{"inputTokens":5,"outputTokens":5,"cacheReadInputTokens":0,"cacheCreationInputTokens":0}}}\n' "$((n + 1))" "${FAKE_RESULT_TEXT:-Listo.}"
+        result_text="${FAKE_RESULT_TEXT:-}"
+        if [ -z "$result_text" ] && [ -n "$record" ] && [ -f "$record/result_text" ]; then
+            result_text="$(cat "$record/result_text")"
+        fi
+        printf '{"type":"result","subtype":"success","is_error":false,"num_turns":%d,"result":"%s","session_id":"s","usage":{"input_tokens":5,"output_tokens":5},"modelUsage":{"claude-sonnet-5-5":{"inputTokens":5,"outputTokens":5,"cacheReadInputTokens":0,"cacheCreationInputTokens":0}}}\n' "$((n + 1))" "${result_text:-Listo.}"
         exit 0
         ;;
     usage_limit_future)
