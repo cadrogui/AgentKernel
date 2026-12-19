@@ -464,3 +464,254 @@ async fn repo_unavailable_skips_breaker_sets_not_before_and_blocks_on_exhaustion
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0]["reason"], "repo_unavailable");
 }
+
+/// T-09b (ADR-0074 §4): `finish_repo_save_failed` valida argumentos antes de tocar la base,
+/// rechaza `finish(JobOutcome::RepoSaveFailed)`, cierra job/corrida/issue en una transacción,
+/// emite `repo.save_failed` con el payload exacto (sin texto de git), cuenta para el breaker y
+/// rechaza un lease perdido con `LeaseLost`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn finish_repo_save_failed_validates_closes_emits_and_counts_for_breaker(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let mut cfg = config(Duration::from_secs(60), Duration::from_secs(10), 3);
+    cfg.default_breaker = BreakerConfig {
+        role_consecutive_failures: Some(1),
+        ..BreakerConfig::disabled()
+    };
+    let scheduler = common::scheduler(app.clone(), cfg);
+    let id = issue_from_event(&app, tenant()).await;
+    scheduler.schedule_actionable().await.unwrap();
+
+    let lease = scheduler
+        .checkout(&WorkerId::new("w"))
+        .await
+        .unwrap()
+        .expect("job listo");
+    scheduler.start_run(&lease).await.unwrap();
+
+    // `finish(JobOutcome::RepoSaveFailed)` se rechaza sin cerrar la corrida.
+    let err = scheduler
+        .finish(&lease, JobOutcome::RepoSaveFailed)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ak_scheduler::SchedulerError::RepoSaveFailedDedicated { .. }
+        ),
+        "{err:?}"
+    );
+
+    // Argumentos inválidos rechazados sin tocar la base.
+    let too_long_repo = "a".repeat(201);
+    for bad_repo in [
+        "",
+        "acme/#evil",
+        "repo con espacios",
+        "a\nb",
+        too_long_repo.as_str(),
+    ] {
+        let err = scheduler
+            .finish_repo_save_failed(&lease, bad_repo, "unrelated_history")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ak_scheduler::SchedulerError::InvalidArgument { field: "repo", .. }
+            ),
+            "repo={bad_repo:?} devolvió {err:?}"
+        );
+    }
+    let too_long_code = "a".repeat(41);
+    for bad_code in [
+        "",
+        "BadCase",
+        "1digit",
+        "with-dash",
+        "with space",
+        too_long_code.as_str(),
+    ] {
+        let err = scheduler
+            .finish_repo_save_failed(&lease, "acme/demo", bad_code)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ak_scheduler::SchedulerError::InvalidArgument { field: "code", .. }
+            ),
+            "code={bad_code:?} devolvió {err:?}"
+        );
+    }
+    assert_eq!(issue(&app, id).await.state, IssueState::Leased);
+    assert!(events_of(&pool, "repo.save_failed").await.is_empty());
+
+    // Cierre válido: job failed, corrida failed, issue blocked/repo_save_failed, evento y breaker.
+    let finished = scheduler
+        .finish_repo_save_failed(&lease, "acme/demo", "unrelated_history")
+        .await
+        .unwrap();
+    assert_eq!(finished.job, ak_domain::JobState::Failed);
+    assert_eq!(finished.issue, IssueState::Blocked);
+    let role_paused: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM role_pauses WHERE role = $1 AND cleared_at IS NULL)",
+    )
+    .bind(&lease.role)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        role_paused,
+        "debe contar para el breaker del rol igual que CredentialDenied"
+    );
+
+    let blocked = issue(&app, id).await;
+    assert_eq!(
+        (blocked.state, blocked.block_reason),
+        (
+            IssueState::Blocked,
+            Some(ak_store::issues::BlockReason::RepoSaveFailed)
+        )
+    );
+    let mut conn = app.acquire().await.unwrap();
+    let run = ak_store::runs::get(&mut conn, lease.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.state, ak_domain::RunState::Failed);
+    assert_eq!(run.outcome, Some(ak_store::runs::RunOutcome::Failed));
+
+    // Evento `repo.save_failed` con payload exacto y dedupe `repo.save_failed:<run_id>`.
+    let rows: Vec<(String, uuid::Uuid, serde_json::Value)> = sqlx::query_as(
+        "SELECT dedupe_key, correlation_id, payload FROM events WHERE kind = 'repo.save_failed'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, format!("repo.save_failed:{}", lease.run_id));
+    assert_eq!(rows[0].1, blocked.correlation_id.as_uuid());
+    let obj = rows[0].2.as_object().unwrap();
+    assert_eq!(obj.len(), 6, "payload no debe tener campos extra: {obj:?}");
+    assert_eq!(obj["issue_id"], serde_json::json!(id));
+    assert_eq!(obj["run_id"], serde_json::json!(lease.run_id));
+    assert_eq!(obj["job_id"], serde_json::json!(lease.job_id));
+    assert_eq!(obj["role"], serde_json::json!(lease.role));
+    assert_eq!(obj["repo"], serde_json::json!("acme/demo"));
+    assert_eq!(obj["reason"], serde_json::json!("unrelated_history"));
+    assert!(!events_of(&pool, "breaker.tripped").await.is_empty());
+
+    // Con el lease ya cerrado, un segundo cierre devuelve `LeaseLost`.
+    let err = scheduler
+        .finish_repo_save_failed(&lease, "acme/demo", "unrelated_history")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ak_scheduler::SchedulerError::LeaseLost { .. }),
+        "{err:?}"
+    );
+}
+
+/// T-09b (ADR-0074 §4): las columnas `runs.workspace_repo` y `runs.saved_commit` nacen vacías,
+/// son de escritura única y la sesión de la aplicación (`app_options_for`, nunca `SET ROLE`)
+/// puede escribirlas una sola vez y recibe `check_violation` al intentar alterarlas o insertar
+/// con valor inicial.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn runs_workspace_repo_and_saved_commit_are_write_once_for_app(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let scheduler = common::scheduler(
+        app.clone(),
+        config(Duration::from_secs(60), Duration::from_secs(10), 3),
+    );
+    let _id = issue_from_event(&app, tenant()).await;
+    scheduler.schedule_actionable().await.unwrap();
+
+    let lease = scheduler
+        .checkout(&WorkerId::new("w"))
+        .await
+        .unwrap()
+        .expect("job listo");
+    scheduler.start_run(&lease).await.unwrap();
+
+    let mut conn = app.acquire().await.unwrap();
+    assert_eq!(
+        ak_store::runs::workspace_repo(&mut conn, lease.run_id)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        ak_store::runs::saved_commit(&mut conn, lease.run_id)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // `workspace_repo` vacío o > 100 caracteres falla el CHECK.
+    assert!(
+        ak_store::runs::set_workspace_repo(&mut conn, lease.run_id, "")
+            .await
+            .is_err()
+    );
+    assert!(
+        ak_store::runs::set_workspace_repo(&mut conn, lease.run_id, &"a".repeat(101))
+            .await
+            .is_err()
+    );
+    // Primera escritura pasa; reescritura con otro valor falla.
+    ak_store::runs::set_workspace_repo(&mut conn, lease.run_id, "acme/demo")
+        .await
+        .unwrap();
+    assert_eq!(
+        ak_store::runs::workspace_repo(&mut conn, lease.run_id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("acme/demo")
+    );
+    assert!(
+        ak_store::runs::set_workspace_repo(&mut conn, lease.run_id, "acme/other")
+            .await
+            .is_err()
+    );
+
+    // `saved_commit` exige 40 hex minúscula; primera escritura pasa; reescritura falla.
+    assert!(
+        ak_store::runs::set_saved_commit(&mut conn, lease.run_id, "not-a-sha")
+            .await
+            .is_err()
+    );
+    let sha1 = "a".repeat(40);
+    let sha2 = "b".repeat(40);
+    ak_store::runs::set_saved_commit(&mut conn, lease.run_id, &sha1)
+        .await
+        .unwrap();
+    assert_eq!(
+        ak_store::runs::saved_commit(&mut conn, lease.run_id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(sha1.as_str())
+    );
+    assert!(
+        ak_store::runs::set_saved_commit(&mut conn, lease.run_id, &sha2)
+            .await
+            .is_err()
+    );
+
+    // INSERT directo con `workspace_repo` o `saved_commit` no nulo falla el trigger.
+    let ins_err = sqlx::query(
+        "INSERT INTO runs (tenant_id, job_id, issue_id, role, worker_id, issue_state_at_start,
+            started_at, workspace_repo)
+         VALUES ($1, $2, $3, $4, 'w', 'leased'::issue_state, now(), 'acme/demo')",
+    )
+    .bind(lease.tenant_id.as_uuid())
+    .bind(lease.job_id.as_uuid())
+    .bind(lease.issue_id.as_uuid())
+    .bind(&lease.role)
+    .execute(&mut *conn)
+    .await
+    .unwrap_err();
+    let db_err = ins_err.as_database_error().expect("error de Postgres");
+    assert_eq!(db_err.code().as_deref(), Some("23514"));
+}

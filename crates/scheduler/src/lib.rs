@@ -89,6 +89,12 @@ pub enum SchedulerError {
     /// registra la herramienta en la misma transacción (sin ella, nadie despertaría al issue).
     #[error("la corrida {job_id} delegó una herramienta: se cierra con finish_awaiting_tool")]
     ToolRequestRequired { job_id: JobId },
+    /// Una falla al guardar la rama del issue se cierra con `finish_repo_save_failed`, que emite
+    /// `repo.save_failed` con el repo y el código de error en la misma transacción.
+    #[error("la corrida {job_id} falló al guardar el repo: se cierra con finish_repo_save_failed")]
+    RepoSaveFailedDedicated { job_id: JobId },
+    #[error("argumento inválido en {field}: {value:?}")]
+    InvalidArgument { field: &'static str, value: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -268,6 +274,9 @@ pub enum JobOutcome {
     /// La cuota de la suscripción cortó la corrida (E4-S6, ADR-0033 §1): el job vuelve a la
     /// cola sin consumir intento ni contar para el breaker; lo retiene el hold del rol.
     QuotaDeferred,
+    /// No se pudo guardar la rama del issue al espejo al cerrar la corrida (T-09b, ADR-0074 §4).
+    /// Solo lo informa el worker: el cierre real es `finish_repo_save_failed`.
+    RepoSaveFailed,
 }
 
 /// Resultado de un checkout con tope diario de corridas.
@@ -357,6 +366,10 @@ impl Scheduler {
     pub fn with_clock(mut self, clock: Clock) -> Self {
         self.clock = clock;
         self
+    }
+
+    pub fn clock(&self) -> &Clock {
+        &self.clock
     }
 
     pub fn config(&self) -> &SchedulerConfig {
@@ -956,6 +969,10 @@ impl Scheduler {
                 tx.rollback().await?;
                 return Err(SchedulerError::ToolRequestRequired { job_id: job.id });
             }
+            JobOutcome::RepoSaveFailed => {
+                tx.rollback().await?;
+                return Err(SchedulerError::RepoSaveFailedDedicated { job_id: job.id });
+            }
             JobOutcome::ContextError
             | JobOutcome::CredentialDenied
             | JobOutcome::ToolLimit
@@ -1040,6 +1057,72 @@ impl Scheduler {
             )
             .await?;
         }
+        self.close_with_breaker(tx, &job, finished, now).await
+    }
+
+    /// Cierra la corrida cuando falló guardar la rama del issue al espejo (T-09b, ADR-0074 §4).
+    /// En una sola transacción: libera el job sin reintento (`repo_save_failed`), cierra la
+    /// corrida como fallida, bloquea el issue con `repo_save_failed`, emite el evento de
+    /// auditoría `repo.save_failed` (sin salida de `git` ni texto del agente) y actualiza el
+    /// breaker igual que `CredentialDenied`.
+    pub async fn finish_repo_save_failed(
+        &self,
+        lease: &Lease,
+        repo: &str,
+        code: &str,
+    ) -> Result<Finished, SchedulerError> {
+        if !ak_domain::is_safe_project_field(repo) {
+            return Err(SchedulerError::InvalidArgument {
+                field: "repo",
+                value: repo.to_owned(),
+            });
+        }
+        if !is_valid_repo_save_code(code) {
+            return Err(SchedulerError::InvalidArgument {
+                field: "code",
+                value: code.to_owned(),
+            });
+        }
+        let mut tx = self.pool.begin().await?;
+        let now = self.now(&mut tx).await?;
+        let Some(job) =
+            jobs::lock_leased(&mut tx, lease.job_id, Some(lease.worker_id.as_str())).await?
+        else {
+            tx.rollback().await?;
+            return Err(SchedulerError::LeaseLost {
+                job_id: lease.job_id,
+            });
+        };
+        let transition =
+            jobs::release_unrecoverable(&mut tx, job.id, BlockReason::RepoSaveFailed).await?;
+        let finished = end_run(
+            &mut tx,
+            &job,
+            transition,
+            RunEvent::Fail,
+            RunOutcome::Failed,
+            now,
+        )
+        .await?;
+        let issue = issues::get(&mut tx, job.issue_id).await?;
+        emit_internal(
+            &mut tx,
+            job.tenant_id,
+            "repo.save_failed",
+            Some(format!("repo.save_failed:{}", lease.run_id)),
+            issue.map(|i| i.correlation_id),
+            now,
+            serde_json::json!({
+                "issue_id": job.issue_id,
+                "run_id": lease.run_id,
+                "job_id": job.id,
+                "role": job.role,
+                "repo": repo,
+                "reason": code,
+            }),
+            format!("internal:runs/{}", lease.run_id),
+        )
+        .await?;
         self.close_with_breaker(tx, &job, finished, now).await
     }
 
@@ -1410,4 +1493,14 @@ pub(crate) async fn emit_internal(
         raw_ref: RawRef::new(raw_ref),
     };
     Ok(events::append(conn, &event).await?)
+}
+
+/// Código de error estable para `repo.save_failed` (`^[a-z][a-z0-9_]{0,39}$`).
+fn is_valid_repo_save_code(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    (1..=40).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
 }

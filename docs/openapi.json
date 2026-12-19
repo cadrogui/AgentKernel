@@ -4515,7 +4515,8 @@
           "merge_blocked",
           "tool_limit",
           "model_unavailable",
-          "repo_unavailable"
+          "repo_unavailable",
+          "repo_save_failed"
         ]
       },
       "Budget": {

@@ -464,9 +464,9 @@ unknown = true
 # Los 37 comandos que QA encontró clasificados por debajo, más casos de borde
 # de las mismas reglas. Principio: ante la duda, hacia arriba; lo que no se
 # puede probar R0/R1 es R2 `unknown`.
-# Decisiones a revisar: `git clean -fdx`, `git reset --hard` y `git branch -D`
+# `git clean -fdx`, `git reset --hard` y `git branch -D`
 # quedan en R2 (`data_destruction`): borran trabajo local no publicado del
-# workspace de la corrida; §10.1 reserva R3 para ramas y tags remotos.
+# workspace de la corrida; §10.1 reserva R3 para ramas y tags remotos (D5, firme desde el 2026-12-19).
 # `rm` fuera del cwd: recursivo R3, no recursivo R2. `kubectl delete
 # statefulset` es R3 (sus volúmenes son datos); `deployment`, R2. `curl -X
 # DELETE` contra una ruta de datos (database, index, bucket...) es R3; contra
