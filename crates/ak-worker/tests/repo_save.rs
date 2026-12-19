@@ -1173,7 +1173,10 @@ fn agent_gitattributes_ident_eol_text_do_not_alter_snapshot_bytes() {
 }
 
 // 28. Con un `git` falso que registra argumentos y entorno: nunca `-C`, nunca `--git-dir` ni
-//     `GIT_DIR` dentro de `workdir`, y nunca `workdir` como origen de `fetch`/`clone`/`ls-remote`.
+//     `GIT_DIR` dentro de `workdir`, nunca `workdir` como origen de `fetch`/`clone`/`ls-remote`,
+//     y la cuarentena mantiene `GIT_ALTERNATE_OBJECT_DIRECTORIES` aislado del `receive-pack` y de
+//     la foto, con el receptor endurecido (`core.useReplaceRefs=false`, `receive.fsckObjects=true`,
+//     `core.hooksPath=/dev/null`).
 #[test]
 fn fake_git_probe_verifies_hardened_invocations_never_target_workdir_git() {
     let fx = Fixture::new();
@@ -1211,7 +1214,13 @@ fn fake_git_probe_verifies_hardened_invocations_never_target_workdir_git() {
 
     let log = std::fs::read_to_string(&log_path).unwrap();
     let workdir_str = fx.workdir.display().to_string();
+    let clone_objects_str = fx.workdir.join(".git/objects").display().to_string();
     let mut count = 0usize;
+    let mut clone_alt_count = 0usize;
+    let mut receive_pack_count = 0usize;
+
+    let has_c_flag =
+        |args: &[String], kv: &str| args.windows(2).any(|w| w[0] == "-c" && w[1] == kv);
 
     for block in log.split("===INVOCATION===\n") {
         if block.trim().is_empty() {
@@ -1242,6 +1251,11 @@ fn fake_git_probe_verifies_hardened_invocations_never_target_workdir_git() {
                 !git_dir.starts_with(&workdir_str),
                 "GIT_DIR apunta dentro de workdir: {git_dir}"
             );
+            // Ninguna invocación con `GIT_DIR` en el entorno (las de la foto) trae alternates.
+            assert!(
+                !env.contains_key("GIT_ALTERNATE_OBJECT_DIRECTORIES"),
+                "invocación con GIT_DIR no puede traer GIT_ALTERNATE_OBJECT_DIRECTORIES: env={env:?} args={args:?}"
+            );
         }
         for (i, arg) in args.iter().enumerate() {
             if let Some(val) = arg.strip_prefix("--git-dir=") {
@@ -1269,10 +1283,161 @@ fn fake_git_probe_verifies_hardened_invocations_never_target_workdir_git() {
                 "fetch/clone/ls-remote nombra a workdir: {args:?}"
             );
         }
+
+        // Propiedad de cuarentena: `GIT_ALTERNATE_OBJECT_DIRECTORIES` hacia `workdir` solo en
+        // el `push` del repo vacío de paso `S`.
+        if let Some(alt) = env.get("GIT_ALTERNATE_OBJECT_DIRECTORIES") {
+            if alt == &clone_objects_str {
+                clone_alt_count += 1;
+            }
+            if alt.contains(&workdir_str) {
+                assert!(
+                    args.iter().any(|a| a == "push"),
+                    "invocación con GIT_ALTERNATE_OBJECT_DIRECTORIES en workdir debe ser push: {args:?}"
+                );
+                assert!(
+                    args.iter().any(|a| a
+                        .strip_prefix("--git-dir=")
+                        .is_some_and(|d| d.ends_with("/s"))),
+                    "push con alternates de workdir debe usar --git-dir=.../s: {args:?}"
+                );
+                assert!(
+                    !args.iter().any(|a| a == "receive-pack"),
+                    "invocación con alternates de workdir no puede ser receive-pack: {args:?}"
+                );
+            }
+        }
+
+        // Toda invocación `receive-pack` (en `Q` y en el espejo) llega sin variables locales de
+        // repo heredadas y con endurecimiento explícito en línea de comandos.
+        if args.iter().any(|a| a == "receive-pack") {
+            receive_pack_count += 1;
+            for forbidden_var in [
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_INDEX_FILE",
+            ] {
+                assert!(
+                    !env.contains_key(forbidden_var),
+                    "receive-pack recibió {forbidden_var} en su entorno: env={env:?} args={args:?}"
+                );
+            }
+            for expected_cfg in [
+                "core.useReplaceRefs=false",
+                "receive.fsckObjects=true",
+                "core.hooksPath=/dev/null",
+            ] {
+                assert!(
+                    has_c_flag(&args, expected_cfg),
+                    "receive-pack no recibió -c {expected_cfg}: {args:?}"
+                );
+            }
+        }
     }
 
     assert!(
         count > 0,
         "el wrapper debió registrar al menos una invocación"
     );
+    assert!(
+        clone_alt_count >= 1,
+        "debió haber al menos una invocación con GIT_ALTERNATE_OBJECT_DIRECTORIES={clone_objects_str}"
+    );
+    assert!(
+        receive_pack_count >= 2,
+        "debieron registrarse al menos dos receive-pack (cuarentena y espejo), hubo {receive_pack_count}"
+    );
+}
+
+// 29. Ruta del espejo (`AK_REPOS_DIR`) con `:` y `'`: guarda con éxito; ruta relativa o con salto
+//     de línea se rechaza con `UnsupportedMirrorPath` (no `UnsafeGitLayout`).
+#[test]
+fn mirror_path_allows_colon_and_single_quote_and_rejects_relative_or_newline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let repos_dir = tmp.path().join("mir:ro's");
+    let workdir = tmp.path().join("workspaces/run-1");
+    init_origin_repo(&origin);
+    let entry = local_entry("acme/demo", &origin, "main");
+    let issue_id = IssueId::from_uuid(Uuid::now_v7());
+    let run_id = RunId::from_uuid(Uuid::now_v7());
+    let prepared = prepare_run_workspace(
+        &repos_dir,
+        &entry,
+        issue_id,
+        &workdir,
+        false,
+        DEFAULT_TIMEOUT,
+    )
+    .unwrap();
+
+    let _c1 = commit_file(&workdir, "committed.txt", "ok\n", "commit en espejo raro");
+    write_file(&workdir, "dirty.txt", "foto en espejo raro\n");
+
+    let req = SaveRequest {
+        repos_dir: &repos_dir,
+        entry: &entry,
+        issue_id,
+        run_id,
+        workdir: &workdir,
+        now: fixed_now(),
+        timeout: DEFAULT_TIMEOUT,
+    };
+    let saved = save_run_branch(&req).unwrap();
+    assert!(saved.snapshot);
+    assert_no_temp_dirs(&repos_dir, "acme");
+    assert_eq!(
+        git_ok(
+            &prepared.mirror.path,
+            &["show", &format!("{}:dirty.txt", saved.commit)]
+        ),
+        "foto en espejo raro"
+    );
+
+    // Ruta relativa o con salto de línea -> `UnsupportedMirrorPath` (culpa de `AK_REPOS_DIR`).
+    for bad_repos_dir in [
+        PathBuf::from("relative/mirrors"),
+        tmp.path().join("bad\nmirror"),
+        tmp.path().join("bad\rmirror"),
+    ] {
+        let bad_req = SaveRequest {
+            repos_dir: &bad_repos_dir,
+            entry: &entry,
+            issue_id,
+            run_id,
+            workdir: &workdir,
+            now: fixed_now(),
+            timeout: DEFAULT_TIMEOUT,
+        };
+        let err = save_run_branch(&bad_req).unwrap_err();
+        assert!(
+            matches!(err, RepoSaveError::UnsupportedMirrorPath { .. }),
+            "repos_dir={bad_repos_dir:?} devolvió {err:?}"
+        );
+        assert!(
+            err.to_string().contains("AK_REPOS_DIR"),
+            "el error debe señalar AK_REPOS_DIR: {err}"
+        );
+    }
+}
+
+// 30. `workdir` cuya ruta contiene `:` se rechaza con `UnsafeGitLayout` sin tocar el espejo ni
+//     dejar temporales.
+#[test]
+fn rejects_workdir_with_colon_in_path_as_unsafe_git_layout() {
+    let fx = Fixture::new();
+    let refs_before = mirror_refs(&fx.mirror_path);
+    let renamed_workdir = fx.tmp.path().join("workspaces/run:colon");
+    std::fs::rename(&fx.workdir, &renamed_workdir).unwrap();
+
+    let mut req = fx.save_request();
+    req.workdir = &renamed_workdir;
+    let err = save_run_branch(&req).unwrap_err();
+    assert!(
+        matches!(err, RepoSaveError::UnsafeGitLayout { .. }),
+        "{err:?}"
+    );
+    assert_eq!(mirror_refs(&fx.mirror_path), refs_before);
+    assert_no_temp_dirs(&fx.repos_dir, "acme");
 }

@@ -79,6 +79,10 @@ pub enum RepoSaveError {
     InvalidDefaultBranch { repo: String, branch: String },
     #[error("espejo ausente para {repo} en {path}")]
     MirrorMissing { repo: String, path: PathBuf },
+    #[error(
+        "ruta del espejo no soportada en AK_REPOS_DIR ({path}): debe ser absoluta y sin saltos de línea ni NUL"
+    )]
+    UnsupportedMirrorPath { path: PathBuf },
     #[error("la rama por defecto {branch:?} no existe en el espejo de {repo}")]
     MissingDefaultBranch { repo: String, branch: String },
     #[error("disposición insegura de .git en el clon: {detail}")]
@@ -176,6 +180,7 @@ pub fn save_run_branch_with_git(
     let deadline = Instant::now() + req.timeout;
     let owner_dir = req.repos_dir.join(owner);
     let mirror_path = owner_dir.join(format!("{repo}.git"));
+    validate_mirror_path(&mirror_path)?;
     if !owner_dir.is_dir() {
         return Err(RepoSaveError::MirrorMissing {
             repo: req.entry.name.clone(),
@@ -192,7 +197,6 @@ pub fn save_run_branch_with_git(
             path: mirror_path,
         });
     }
-    validate_alternate_path(&mirror_path, "espejo")?;
 
     // Paso 1: validar `.git` y leer `HEAD` como dato sin invocar `git` sobre el clon.
     let clone_head = validate_and_read_clone_head(req.workdir)?;
@@ -335,14 +339,24 @@ fn is_sha1_hex(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn validate_alternate_path(path: &Path, label: &str) -> Result<(), RepoSaveError> {
+fn validate_mirror_path(path: &Path) -> Result<(), RepoSaveError> {
+    let bytes = path.as_os_str().as_bytes();
+    if !path.is_absolute() || bytes.iter().any(|b| matches!(b, b'\n' | b'\r' | b'\0')) {
+        return Err(RepoSaveError::UnsupportedMirrorPath {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_workdir_alternate_path(path: &Path) -> Result<(), RepoSaveError> {
     let bytes = path.as_os_str().as_bytes();
     if bytes
         .iter()
         .any(|b| matches!(b, b':' | b'"' | b'\'' | b'\n' | b'\r' | b'\0'))
     {
         return Err(RepoSaveError::UnsafeGitLayout {
-            detail: format!("la ruta de {label} contiene caracteres prohibidos para alternates"),
+            detail: "la ruta de workdir contiene caracteres prohibidos para alternates".to_owned(),
         });
     }
     Ok(())
@@ -352,7 +366,7 @@ fn validate_alternate_path(path: &Path, label: &str) -> Result<(), RepoSaveError
 /// `commondir`, `grafts`, `shallow`, ni `reftable`) y resuelve `HEAD` leyendo solo archivos
 /// planos.
 fn validate_and_read_clone_head(workdir: &Path) -> Result<String, RepoSaveError> {
-    validate_alternate_path(workdir, "workdir")?;
+    validate_workdir_alternate_path(workdir)?;
     require_real_dir(workdir, "workdir")?;
 
     let git_dir = workdir.join(".git");
@@ -658,6 +672,7 @@ fn receive_pack_cmd(git_bin: &Path, max_input_size: Option<u64>) -> String {
         "-c receive.fsckObjects=true".to_owned(),
         "-c transfer.fsckObjects=true".to_owned(),
         "-c core.hooksPath=/dev/null".to_owned(),
+        "-c core.useReplaceRefs=false".to_owned(),
         "-c core.fsmonitor=false".to_owned(),
         "-c core.commitGraph=false".to_owned(),
         "-c core.multiPackIndex=false".to_owned(),
