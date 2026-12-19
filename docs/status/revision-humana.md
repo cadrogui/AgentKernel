@@ -4,7 +4,7 @@ Este documento reemplaza por completo la lista anterior; la versión vieja queda
 
 - **Fecha:** 2026-12-17. La lista llevaba sin tocarse desde el 2026-10-20.
 - **Quién resolvió:** un agente, por delegación de Mikel del 2026-12-17 ("revísalo y resuélvelo"). Cada ítem se verificó contra `main` (HEAD `14cca6e`) leyendo el código; no se corrieron tests, Docker ni `cargo`.
-- **Recuento (49 ítems el 2026-12-17):** `CERRADO` 3 · `DECIDIDO` 38 · `MIKEL` 8. **Al 2026-12-19 (56 ítems, con H35–H40 y D15):** `CERRADO` 7 · `DECIDIDO` 42 · `MIKEL` 7. **Con H41 y H42 (cierre de T-09b, 58 ítems):** `CERRADO` 8 · `DECIDIDO` 43 · `MIKEL` 7. **Con H40 implementado (cierre de T-09c):** `CERRADO` 9 · `DECIDIDO` 42 · `MIKEL` 7. Ya no queda nada «a ratificar»: Mikel delegó esas decisiones el 2026-12-19 (sección 2).
+- **Recuento (49 ítems el 2026-12-17):** `CERRADO` 3 · `DECIDIDO` 38 · `MIKEL` 8. **Al 2026-12-19 (56 ítems, con H35–H40 y D15):** `CERRADO` 7 · `DECIDIDO` 42 · `MIKEL` 7. **Con H41 y H42 (cierre de T-09b, 58 ítems):** `CERRADO` 8 · `DECIDIDO` 43 · `MIKEL` 7. **Con H40 implementado (cierre de T-09c):** `CERRADO` 9 · `DECIDIDO` 42 · `MIKEL` 7. **Con H43 (cierre de T-10a, 59 ítems):** `CERRADO` 9 · `DECIDIDO` 43 · `MIKEL` 7. Ya no queda nada «a ratificar»: Mikel delegó esas decisiones el 2026-12-19 (sección 2).
 - **Estados:** `CERRADO` = ya está hecho en `main` o quedó obsoleto. `DECIDIDO` = decisión tomada por delegación; si implica cambios, hay una tarea derivada `RH-nn` (lista al final de la sección 4). `MIKEL` = solo él puede hacerlo.
 - **Nada de esto está implementado.** Las tareas `RH-nn` entran al plan de trabajo (`docs/status/plan-2026-12-17.md`, que las ordena y parte las grandes) después del visto bueno de Mikel. Las que tocan `policies/`, `roles/`, `infra/versions.toml` o `.github/CODEOWNERS` entran como PR que Mikel revisa (invariante 7).
 - **Todas las ramas que citaba la lista vieja están en `main`** (`e3s2`, `e6s3-e7s2`, `e7s6`, `e8s5`, `aprob-1020`, `deuda-1020`, `deuda-cache` y las demás). `e10s3` y `e5s4` solo tienen de más un commit de merge de `main` hacia la rama.
@@ -112,6 +112,7 @@ El 2026-12-19 Mikel pidió al coordinador revisar esta lista y decidir por su cu
 | H40 | Identidad de los commits del agente | CERRADO | T-09c |
 | H41 | Cambios protegidos de T-09b: regla `repo-save` del ruteo y comentario de `risk_cases.toml` | CERRADO | T-09b |
 | H42 | Lo que el guardado al cierre todavía no cubre | DECIDIDO | T-09d |
+| H43 | Formato de `hallazgos.json` y verificador `findings` | DECIDIDO | T-10b |
 | D15 | `policies/repos.toml.example` (registro de repos) | CERRADO | — |
 | H11 | Umbrales de cuota y Telegram | MIKEL | RH-12 |
 | H12 | Salida `needs_human` | DECIDIDO | — |
@@ -553,6 +554,13 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 - **Verificado (2026-12-19, lectura del diff de T-09b):** (1) tras una herramienta larga no se guarda: lo que la herramienta deje en el directorio no llega al espejo. (2) Si el worker muere o pierde el lease, el trabajo de esa corrida no se guarda; el directorio queda en disco. (3) Un worker caído a mitad de un guardado deja un temporal `.save-<repo>-<run_id>/` que nadie limpia, y el espejo acumula objetos sueltos sin mantenimiento. (4) El commit guardado está en `runs.saved_commit`, pero ni la API ni `akctl` lo muestran.
 - **Resolución (coordinador):** (1) es la tarea T-09d y va antes de activar una tabla de herramientas largas; hoy no hay ninguna activa, así que no afecta a la auditoría ni al primer issue de desarrollo. (2) se acepta: una corrida cortada así se repite desde lo último guardado. (3) y (4) van a una tarea de mantenimiento antes de la corrida sostenida.
 - **Tarea:** T-09d (tamaño M); mantenimiento del espejo y `saved_commit` visible (tamaño S, sin número todavía).
+
+#### H43 · Formato de `hallazgos.json` y verificador `findings` — DECIDIDO
+
+- **Qué es:** el plan pedía que el verificador rechazara un `hallazgos.json` que no parsea o al que le faltan campos, sin fijar el formato ni cómo se comprueba. El coordinador partió T-10 en T-10a (verificador) y T-10b (rol y skills) y fijó el formato al preparar T-10a.
+- **Verificado (2026-12-19, lectura del diff de T-10a y suite en verde):** el verificador `kind = "findings"` exige `version` 1 y, por hallazgo, `id`, `title`, `severity`, `category`, `file`, `line`, `evidence` y `proposed_issue` (`title`, `body`, `verify_cmd` opcional); comprueba además que cada archivo y línea citados existan en el repo y, si el rol lo pide, que exista el informe (`AUDITORIA.md`).
+- **Resolución (coordinador):** mergeado en `b76d14f`. Tres decisiones reversibles: un verificador propio tipado en Rust en vez de un comando en el rol; severidades y categorías como listas cerradas; y la comprobación de que las citas existen, que es la defensa contra una auditoría que invente archivos o líneas. Cambiar el formato después es una versión 2 del archivo, no una migración de la base.
+- **Tarea:** T-10b usa el verificador en `roles/auditor.toml` (archivo protegido que revisa Mikel).
 
 #### H11 · Umbrales de cuota y Telegram — MIKEL
 
