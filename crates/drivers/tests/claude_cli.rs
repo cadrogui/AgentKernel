@@ -5,8 +5,8 @@ mod common;
 
 use ak_domain::{RunId, RunState, TenantId};
 use ak_drivers::{
-    ClaudeCodeCli, ExecutionPort, FailureKind, HealthError, PauseReason, RoleDirective, RunOutcome,
-    SandboxEnv, ledger_drafts,
+    ClaudeCodeCli, ExecutionPort, FailureKind, GitIdentity, HealthError, PauseReason,
+    RoleDirective, RunOutcome, SandboxEnv, ledger_drafts,
 };
 use common::{API_KEY, SECRET, base_env, dev_profile, factory_for, fixtures, internal_tenant};
 use std::time::{Duration, Instant};
@@ -732,4 +732,125 @@ fn fake_claude_git_action_commit_requires_touch_path() {
         .trim()
         .to_owned();
     assert_eq!(head_after, head_before);
+}
+
+#[test]
+fn git_identity_reaches_process_and_overrides_env_and_credentials() {
+    let mut allowed = common::test_allowed_env();
+    allowed.extend(
+        [
+            "FAKE_GIT_ACTION",
+            "FAKE_GIT_IDENTITY",
+            "FAKE_TOUCH_PATH",
+            "FAKE_TOUCH_TEXT",
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+        ]
+        .map(str::to_owned),
+    );
+    let factory = ak_drivers::ProfileFactory::new(ak_drivers::FactoryConfig {
+        tenant: internal_tenant(),
+        internal_tenant: internal_tenant(),
+        claude_bin: common::fake_claude(),
+        launcher: std::sync::Arc::new(ak_drivers::HostLauncher),
+        probe_env: base_env().with("FAKE_CLAUDE_AUTH", "subscription"),
+        allowed_env: allowed,
+        own_loop: ak_drivers::OwnLoopConfig::default(),
+    });
+    let profile = factory
+        .load_role_file(&fixtures().join("roles/dev_subscription.toml"))
+        .unwrap()
+        .profiles
+        .into_iter()
+        .next()
+        .unwrap();
+
+    let mut s = common::scenario("success");
+    init_test_repo(s.workdir.path());
+    s.request
+        .env
+        .set("FAKE_GIT_ACTION", "commit")
+        .set("FAKE_GIT_IDENTITY", "inherit")
+        .set("FAKE_TOUCH_PATH", "ident.txt")
+        .set("FAKE_TOUCH_TEXT", "hola\n")
+        .set("GIT_AUTHOR_NAME", "Env Override Name")
+        .set("GIT_AUTHOR_EMAIL", "env-override@example.invalid");
+    s.request
+        .credentials
+        .set("GIT_COMMITTER_NAME", "Cred Override Name")
+        .set("GIT_COMMITTER_EMAIL", "cred-override@example.invalid");
+    s.request.git_identity = GitIdentity::for_role("dev");
+
+    let result = profile.run(&s.request);
+    assert_eq!(result.outcome, RunOutcome::Completed, "{result:?}");
+
+    let keys = common::read(&s.record, "env_keys");
+    let keys: Vec<&str> = keys.lines().collect();
+    for var in [
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+    ] {
+        assert!(keys.contains(&var), "falta {var} en {keys:?}");
+    }
+
+    let meta = String::from_utf8(
+        git_in(
+            s.workdir.path(),
+            &["show", "-s", "--format=%an|%ae|%cn|%ce", "HEAD"],
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(
+        meta.trim(),
+        "AgentKernel (dev)|dev@agents.agentkernel.local|AgentKernel (dev)|dev@agents.agentkernel.local"
+    );
+}
+
+#[test]
+fn without_git_identity_git_vars_are_absent() {
+    let s = common::scenario("success");
+    assert!(s.request.git_identity.is_none());
+    let result = dev_profile().run(&s.request);
+    assert_eq!(result.outcome, RunOutcome::Completed, "{result:?}");
+
+    let keys = common::read(&s.record, "env_keys");
+    let keys: Vec<&str> = keys.lines().collect();
+    for var in [
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+    ] {
+        assert!(!keys.contains(&var), "{var} no debería estar en {keys:?}");
+    }
+}
+
+#[test]
+fn git_identity_is_not_redacted_in_trace_or_result() {
+    let spool = tempfile::tempdir().unwrap();
+    let mut s = common::scenario("declared");
+    s.request.spool_dir = Some(spool.path().to_path_buf());
+    s.request.git_identity = GitIdentity::for_role("dev");
+    let text = "Commit de AgentKernel (dev) <dev@agents.agentkernel.local>";
+    std::fs::write(s.record.path().join("result_text"), text).unwrap();
+
+    let result = dev_profile().run(&s.request);
+    assert_eq!(result.outcome, RunOutcome::Completed, "{result:?}");
+    assert_eq!(result.final_text.as_deref(), Some(text));
+    let handoff = serde_json::to_string(result.handoff.as_ref().expect("handoff")).unwrap();
+    assert!(
+        handoff.contains("AgentKernel (dev)") && handoff.contains("dev@agents.agentkernel.local"),
+        "handoff redactado: {handoff}"
+    );
+    let stream = std::fs::read_to_string(spool.path().join("stream.jsonl")).unwrap();
+    assert!(
+        stream.contains("AgentKernel (dev)") && stream.contains("dev@agents.agentkernel.local"),
+        "traza redactada: {stream}"
+    );
+    assert!(!stream.contains("***"), "no debía redactar nada: {stream}");
 }

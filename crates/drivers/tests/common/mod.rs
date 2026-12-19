@@ -149,6 +149,7 @@ pub fn scenario(name: &str) -> Scenario {
         on_checkpoint: None,
         checkpoint_interval: ak_drivers::CHECKPOINT_MIN_INTERVAL,
         credentials: ak_drivers::SandboxEnv::new(),
+        git_identity: None,
     };
     Scenario {
         request,

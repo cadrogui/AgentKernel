@@ -494,6 +494,13 @@ impl Harness for ClaudeCodeCli {
                 env.set(name, value);
             }
         }
+        // Identidad git de la plataforma (H40, ADR-0074): después del filtro del proveedor y de
+        // las credenciales, pisa cualquier variable homónima y no entra al redactor.
+        if let Some(identity) = &request.git_identity {
+            for (name, value) in identity.env_vars() {
+                env.set(name, value);
+            }
+        }
         // La CLI difiere por su cuenta algunas herramientas (y las de MCP) detrás de su propia
         // búsqueda si la variable no está. Sin verificarlo con la CLI real, viaja exactamente
         // `--tools` (ADR-0066); ni el agente, ni `AK_AGENT_ENV`, ni una credencial lo cambian.

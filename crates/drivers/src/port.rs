@@ -73,6 +73,49 @@ pub trait ProviderAdapter: Send + Sync {
     fn health_check(&self, profile: &str) -> Result<(), HealthError>;
 }
 
+/// Identidad git del agente para commits hechos dentro del sandbox (H40, ADR-0074).
+/// No es un secreto (no entra al redactor ni viaja en [`RunRequest::env`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitIdentity {
+    pub name: String,
+    pub email: String,
+}
+
+impl GitIdentity {
+    /// Construye la identidad para un rol: `AgentKernel (<rol>)` y `<rol>@agents.agentkernel.local`.
+    /// Devuelve `None` si `role` no cumple `^[a-z0-9][a-z0-9_-]{0,62}$`, para evitar caracteres
+    /// problemáticos (`<`, `>`, espacios, saltos de línea) en el entorno de `git`.
+    pub fn for_role(role: &str) -> Option<Self> {
+        let bytes = role.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return None;
+        }
+        if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+            return None;
+        }
+        if !bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+        {
+            return None;
+        }
+        Some(Self {
+            name: format!("AgentKernel ({role})"),
+            email: format!("{role}@agents.agentkernel.local"),
+        })
+    }
+
+    /// Los cuatro pares nombre-valor que fijan autor y committer en `git`.
+    pub fn env_vars(&self) -> [(&'static str, &str); 4] {
+        [
+            ("GIT_AUTHOR_NAME", self.name.as_str()),
+            ("GIT_AUTHOR_EMAIL", self.email.as_str()),
+            ("GIT_COMMITTER_NAME", self.name.as_str()),
+            ("GIT_COMMITTER_EMAIL", self.email.as_str()),
+        ]
+    }
+}
+
 /// Pedido de una corrida. `cwd` y los archivos son rutas absolutas tal como las ve el proceso
 /// (en Docker, del contenedor); `mounts` dice de dónde salen en el host.
 #[derive(Debug, Clone)]
@@ -107,6 +150,9 @@ pub struct RunRequest {
     /// después del filtro del proveedor (su nombre ya pasó la lista negra del catálogo) y
     /// redactan todo texto igual que `env`. Nunca van a un archivo ni al spool.
     pub credentials: SandboxEnv,
+    /// Identidad git para commits del agente (H40, ADR-0074). Se inyecta después de
+    /// `prepare_env` y de `credentials` sin entrar al redactor.
+    pub git_identity: Option<GitIdentity>,
     /// Tope de tiempo de la corrida. Al vencer se mata el grupo de procesos completo y la
     /// corrida termina `Failed(Timeout)` con el uso medido hasta ese momento.
     pub timeout: Duration,
@@ -400,6 +446,56 @@ impl fmt::Display for RunOutcome {
             Self::MaxTurns => f.write_str("max_turns"),
             Self::AbortedBudget => f.write_str("aborted_budget"),
             Self::Failed(kind) => f.write_str(kind.reason()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_identity_for_role_formats_valid_roles() {
+        let id = GitIdentity::for_role("dev").expect("rol válido");
+        assert_eq!(id.name, "AgentKernel (dev)");
+        assert_eq!(id.email, "dev@agents.agentkernel.local");
+        assert_eq!(
+            id.env_vars(),
+            [
+                ("GIT_AUTHOR_NAME", "AgentKernel (dev)"),
+                ("GIT_AUTHOR_EMAIL", "dev@agents.agentkernel.local"),
+                ("GIT_COMMITTER_NAME", "AgentKernel (dev)"),
+                ("GIT_COMMITTER_EMAIL", "dev@agents.agentkernel.local"),
+            ]
+        );
+
+        let max_len = format!("a{}", "b0_-".repeat(15) + "xy");
+        assert_eq!(max_len.len(), 63);
+        let id63 = GitIdentity::for_role(&max_len).expect("63 bytes válidos");
+        assert_eq!(id63.name, format!("AgentKernel ({max_len})"));
+        assert_eq!(id63.email, format!("{max_len}@agents.agentkernel.local"));
+
+        assert!(GitIdentity::for_role("0").is_some());
+        assert!(GitIdentity::for_role("sre_on-call-2").is_some());
+    }
+
+    #[test]
+    fn git_identity_for_role_rejects_invalid_roles() {
+        let too_long = "a".repeat(64);
+        for bad in [
+            "",
+            "Dev",
+            "DEV",
+            "dev ops",
+            "dev<1>",
+            "dev>1",
+            "dev\nops",
+            "-dev",
+            "_dev",
+            "dev.ops",
+            too_long.as_str(),
+        ] {
+            assert_eq!(GitIdentity::for_role(bad), None, "debió rechazar {bad:?}");
         }
     }
 }
