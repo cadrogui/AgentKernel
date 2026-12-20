@@ -1,0 +1,58 @@
+id = "sg-001-httpd-routes-overflow"
+role = "dev"
+title = "Desborde de heap al registrar más de 8 rutas en httpd.c"
+body = """
+Al inicializar el servidor HTTP embebido, `lcn_httpd_init` reserva memoria en el heap solo para 8 entradas `LcnRoute` (`HTTPD_INIT_ROUTES`), pero `lcn_httpd_route` permite registrar hasta 32 rutas (`HTTPD_MAX_ROUTES`) escribiendo directamente en `server->routes[server->route_count]` sin redimensionar el arreglo. Registrar a partir de la novena ruta (algo que ocurre en el arranque normal del dashboard, que registra 18 rutas) provoca un desborde de heap (`heap-buffer-overflow`).
+
+Dónde ocurre:
+- `runtime/httpd.c`: funciones `lcn_httpd_init` y `lcn_httpd_route` (y estructura `LcnHttpServer` en `runtime/httpd.h`).
+
+Cómo reproducirlo:
+- Compilar `runtime/httpd.c` con AddressSanitizer (`-fsanitize=address,undefined`) y un programa que llame a `lcn_httpd_init` y luego registre 32 rutas con `lcn_httpd_route`.
+- En el estado actual, ASan detecta `heap-buffer-overflow` al registrar la novena ruta.
+
+Resultado esperado:
+- Registrar hasta 32 rutas con `lcn_httpd_route` funciona sin desbordes de memoria ni fugas bajo ASan/UBSan (`server.route_count == 32`).
+- Intentar registrar una ruta adicional por encima del límite (la ruta 33) se rechaza de forma segura sin escribir fuera de límites (`server.route_count` permanece en 32).
+"""
+verify_cmd = """set -e
+cat <<'EOF' > /tmp/v_sg001.c
+#include "httpd.h"
+#include <stdio.h>
+
+static void dummy_handler(const LcnHttpRequest *req) { (void)req; }
+
+int main(void) {
+    LcnHttpServer srv;
+    lcn_httpd_init(&srv, 8080, NULL);
+    char pat[64];
+    for (int i = 0; i < 32; i++) {
+        snprintf(pat, sizeof(pat), "/api/r%d", i);
+        lcn_httpd_route(&srv, "GET", pat, dummy_handler);
+    }
+    if (srv.route_count != 32) {
+        lcn_httpd_stop(&srv);
+        return 2;
+    }
+    lcn_httpd_route(&srv, "GET", "/api/overflow", dummy_handler);
+    if (srv.route_count != 32) {
+        lcn_httpd_stop(&srv);
+        return 3;
+    }
+    lcn_httpd_stop(&srv);
+    return 0;
+}
+EOF
+cc -std=gnu99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -w -D_GNU_SOURCE -Iruntime /tmp/v_sg001.c runtime/httpd.c -o /tmp/v_sg001
+/tmp/v_sg001
+rm -f /tmp/v_sg001.c /tmp/v_sg001
+"""
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): seguridad H-001 (SG-001)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"

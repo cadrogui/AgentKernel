@@ -1,0 +1,26 @@
+id = "tb-008-makefile-hardcoded-path"
+role = "dev"
+title = "El Makefile contiene una ruta absoluta de la máquina de un desarrollador"
+body = """
+El `Makefile` define una ruta absoluta ligada al directorio personal de un desarrollador para el target `poc-wasm`, lo que hace que el target falle o intente crear directorios fuera del repositorio en cualquier otra máquina.
+
+Dónde ocurre:
+- `Makefile`: definición de `POC_HANDOFF` y su uso en el target `poc-wasm`.
+
+Cómo reproducirlo:
+- Inspeccionar `Makefile` buscando rutas bajo `/Users/` o `/home/`.
+
+Resultado esperado:
+- El `Makefile` no contiene rutas absolutas personales (`/Users/...` ni `/home/...`).
+- La ruta de salida de `poc-wasm` usa un valor relativo al repositorio (por ejemplo bajo `build/`) y puede sobreescribirse por variable, manteniendo el `Makefile` válido para `make`.
+"""
+verify_cmd = "! grep -Eq '/Users/|/home/' Makefile && make -n clean >/dev/null"
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): tests-build H-008 (TB-008)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"

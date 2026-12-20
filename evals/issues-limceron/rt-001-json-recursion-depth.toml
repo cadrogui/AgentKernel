@@ -1,0 +1,68 @@
+id = "rt-001-json-recursion-depth"
+role = "dev"
+title = "El parser JSON del runtime recursa sin límite de profundidad"
+body = """
+El parser JSON del runtime (`lcn_json_parse`) no impone ningún límite a la profundidad de anidamiento de arreglos ni objetos. Como este parser procesa datos externos no confiables (respuestas de LLM, MCP, A2A y cuerpos HTTP del dashboard), una entrada profundamente anidada provoca un desbordamiento de pila (`SIGSEGV`) y tumba el proceso.
+
+Dónde ocurre:
+- `runtime/json.c`: `parse_value`, `parse_array`, `parse_object` (y el recorrido recursivo asociado en `lcn_json_free` / `stringify_value`).
+
+Cómo reproducirlo:
+- Compilar `runtime/json.c` con un programa de prueba que llame a `lcn_json_parse` con 50 000 corchetes `[` anidados (o 20 000 objetos `{"a":` anidados).
+- En el estado actual el proceso cae con `SIGSEGV` / `stack-overflow`.
+
+Resultado esperado:
+- `lcn_json_parse` rechaza entradas con anidamiento excesivo devolviendo `NULL` sin desbordar la pila ni fallar bajo ASan (tanto para arreglos anidados como para objetos anidados).
+- El JSON válido con anidamiento normal (por ejemplo `{"a":[1,2,3],"b":true}`) sigue parseándose y liberándose correctamente.
+"""
+verify_cmd = """set -e
+cat <<'EOF' > /tmp/v_rt001.c
+#include "json.h"
+#include <stdlib.h>
+#include <string.h>
+
+int main(void) {
+    const char *ok = "{\\"a\\":[1,2,3],\\"b\\":true}";
+    LcnJsonValue *v = lcn_json_parse(ok, strlen(ok));
+    if (!v || !lcn_json_get_bool(v, "b")) return 2;
+    lcn_json_free(v);
+
+    size_t n = 50000;
+    char *arr = (char *)malloc(2 * n + 1);
+    if (!arr) return 3;
+    memset(arr, '[', n);
+    memset(arr + n, ']', n);
+    arr[2 * n] = '\\0';
+    LcnJsonValue *r1 = lcn_json_parse(arr, 2 * n);
+    free(arr);
+    if (r1 != NULL) { lcn_json_free(r1); return 4; }
+
+    size_t m = 20000;
+    size_t olen = m * 5 + 1 + m;
+    char *obj = (char *)malloc(olen + 1);
+    if (!obj) return 5;
+    char *q = obj;
+    for (size_t i = 0; i < m; i++) { memcpy(q, "{\\"a\\":", 5); q += 5; }
+    *q++ = '1';
+    memset(q, '}', m); q += m;
+    *q = '\\0';
+    LcnJsonValue *r2 = lcn_json_parse(obj, olen);
+    free(obj);
+    if (r2 != NULL) { lcn_json_free(r2); return 6; }
+
+    return 0;
+}
+EOF
+cc -std=gnu99 -O1 -g -fsanitize=address -fno-omit-frame-pointer -w -D_GNU_SOURCE -Iruntime /tmp/v_rt001.c runtime/json.c -o /tmp/v_rt001 -lm
+/tmp/v_rt001
+rm -f /tmp/v_rt001.c /tmp/v_rt001
+"""
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): runtime H-001 (RT-001)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"

@@ -1,0 +1,74 @@
+id = "cf-015-lexer-long-string-truncation"
+role = "dev"
+title = "El lexer trunca en silencio los literales de cadena mayores de 8191 bytes"
+body = """
+Al lexar literales de cadena entre comillas dobles, el lexer acumula los caracteres en un buffer fijo `char str_buf[8192]` y descarta en silencio todo carácter a partir del byte 8191 sin emitir ningún diagnóstico. El token resultante `TOK_STRING_LIT` queda truncado silenciosamente, perdiendo contenido en cadenas largas (como plantillas o prompts embebidos).
+
+Dónde ocurre:
+- `src/lexer.c`: rama de literales de cadena (`if (c == '"')`) dentro de `lexer_next_raw`.
+
+Cómo reproducirlo:
+- Pasar al lexer una cadena literal válida entre comillas dobles con 20 000 caracteres `'x'`.
+- En el estado actual, `lexer_next` devuelve `TOK_STRING_LIT` sin errores en `ErrorReporter`, pero `strlen(tok.value.str_val)` es 8191 en lugar de 20 000.
+
+Resultado esperado:
+- El lexer nunca trunca una cadena en silencio: ante una cadena literal de 20 000 caracteres, o bien conserva los 20 000 caracteres completos en `TOK_STRING_LIT`, o bien reporta un error explícito en `ErrorReporter` (o devuelve `TOK_ERROR`).
+- Las cadenas cortas (por ejemplo `"hello"`) siguen lexándose sin errores y con su contenido íntegro.
+"""
+verify_cmd = """set -e
+cat <<'EOF' > /tmp/v_cf015.c
+#include "lcn.h"
+#include <stdlib.h>
+#include <string.h>
+
+int main(void) {
+    Arena arena = arena_new(16 * 1024 * 1024);
+    StringIntern si = intern_new(&arena);
+
+    const char *short_src = "\\"hello\\"";
+    ErrorReporter rep1 = reporter_new("s.lceron", short_src, strlen(short_src));
+    Lexer lex1 = lexer_new("s.lceron", short_src, strlen(short_src), &si, &rep1);
+    Token t1 = lexer_next(&lex1);
+    if (t1.kind != TOK_STRING_LIT || !t1.value.str_val ||
+        strcmp(t1.value.str_val, "hello") != 0 || has_errors(&rep1)) {
+        arena_free(&arena);
+        return 2;
+    }
+
+    size_t n = 20000;
+    char *src = (char *)malloc(n + 3);
+    if (!src) { arena_free(&arena); return 3; }
+    src[0] = '"';
+    memset(src + 1, 'x', n);
+    src[n + 1] = '"';
+    src[n + 2] = '\\0';
+
+    ErrorReporter rep2 = reporter_new("l.lceron", src, n + 2);
+    Lexer lex2 = lexer_new("l.lceron", src, n + 2, &si, &rep2);
+    Token t2 = lexer_next(&lex2);
+    free(src);
+
+    bool ok = false;
+    if (has_errors(&rep2) || t2.kind == TOK_ERROR) {
+        ok = true;
+    } else if (t2.kind == TOK_STRING_LIT && t2.value.str_val != NULL &&
+               strlen(t2.value.str_val) == n) {
+        ok = true;
+    }
+    arena_free(&arena);
+    return ok ? 0 : 4;
+}
+EOF
+cc -std=gnu99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -w -D_GNU_SOURCE -Iinclude -Isrc /tmp/v_cf015.c src/arena.c src/lexer.c -o /tmp/v_cf015
+ASAN_OPTIONS=detect_leaks=0 /tmp/v_cf015
+rm -f /tmp/v_cf015.c /tmp/v_cf015
+"""
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): compilador-front H-015 (CF-015)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"
