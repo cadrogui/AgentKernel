@@ -4,7 +4,7 @@ Este documento reemplaza por completo la lista anterior; la versión vieja queda
 
 - **Fecha:** 2026-12-17. La lista llevaba sin tocarse desde el 2026-10-20.
 - **Quién resolvió:** un agente, por delegación de Mikel del 2026-12-17 ("revísalo y resuélvelo"). Cada ítem se verificó contra `main` (HEAD `14cca6e`) leyendo el código; no se corrieron tests, Docker ni `cargo`.
-- **Recuento (49 ítems el 2026-12-17):** `CERRADO` 3 · `DECIDIDO` 38 · `MIKEL` 8. **Al 2026-12-19 (56 ítems, con H35–H40 y D15):** `CERRADO` 7 · `DECIDIDO` 42 · `MIKEL` 7. **Con H41 y H42 (cierre de T-09b, 58 ítems):** `CERRADO` 8 · `DECIDIDO` 43 · `MIKEL` 7. **Con H40 implementado (cierre de T-09c):** `CERRADO` 9 · `DECIDIDO` 42 · `MIKEL` 7. **Con H43 (cierre de T-10a, 59 ítems):** `CERRADO` 9 · `DECIDIDO` 43 · `MIKEL` 7. **Con H44 y H45 (cierre de T-10b, 61 ítems):** `CERRADO` 10 · `DECIDIDO` 44 · `MIKEL` 7. **Con H46 (preparación de C-06, 62 ítems):** `CERRADO` 10 · `DECIDIDO` 44 · `MIKEL` 8. **Con H46 cerrado (T-10c, 62 ítems):** `CERRADO` 11 · `DECIDIDO` 44 · `MIKEL` 7. **Con H47 y H48 (T-10d y primera corrida de C-06, 64 ítems):** `CERRADO` 11 · `DECIDIDO` 46 · `MIKEL` 7. **Con H49, H50 y H51 (segunda corrida de C-06 y T-10e, 67 ítems):** `CERRADO` 11 · `DECIDIDO` 49 · `MIKEL` 7. **Con H49 y H50 implementados (T-10f):** `CERRADO` 13 · `DECIDIDO` 47 · `MIKEL` 7. **Con H52 (C-07a, 68 ítems):** `CERRADO` 13 · `DECIDIDO` 47 · `MIKEL` 8. Ya no queda nada «a ratificar»: Mikel delegó esas decisiones el 2026-12-19 (sección 2).
+- **Recuento (49 ítems el 2026-12-17):** `CERRADO` 3 · `DECIDIDO` 38 · `MIKEL` 8. **Al 2026-12-19 (56 ítems, con H35–H40 y D15):** `CERRADO` 7 · `DECIDIDO` 42 · `MIKEL` 7. **Con H41 y H42 (cierre de T-09b, 58 ítems):** `CERRADO` 8 · `DECIDIDO` 43 · `MIKEL` 7. **Con H40 implementado (cierre de T-09c):** `CERRADO` 9 · `DECIDIDO` 42 · `MIKEL` 7. **Con H43 (cierre de T-10a, 59 ítems):** `CERRADO` 9 · `DECIDIDO` 43 · `MIKEL` 7. **Con H44 y H45 (cierre de T-10b, 61 ítems):** `CERRADO` 10 · `DECIDIDO` 44 · `MIKEL` 7. **Con H46 (preparación de C-06, 62 ítems):** `CERRADO` 10 · `DECIDIDO` 44 · `MIKEL` 8. **Con H46 cerrado (T-10c, 62 ítems):** `CERRADO` 11 · `DECIDIDO` 44 · `MIKEL` 7. **Con H47 y H48 (T-10d y primera corrida de C-06, 64 ítems):** `CERRADO` 11 · `DECIDIDO` 46 · `MIKEL` 7. **Con H49, H50 y H51 (segunda corrida de C-06 y T-10e, 67 ítems):** `CERRADO` 11 · `DECIDIDO` 49 · `MIKEL` 7. **Con H49 y H50 implementados (T-10f):** `CERRADO` 13 · `DECIDIDO` 47 · `MIKEL` 7. **Con H52 (C-07a, 68 ítems):** `CERRADO` 13 · `DECIDIDO` 47 · `MIKEL` 8. **Con H44 cerrado y H53 (T-09e, 69 ítems):** `CERRADO` 14 · `DECIDIDO` 47 · `MIKEL` 8. Ya no queda nada «a ratificar»: Mikel delegó esas decisiones el 2026-12-19 (sección 2).
 - **Estados:** `CERRADO` = ya está hecho en `main` o quedó obsoleto. `DECIDIDO` = decisión tomada por delegación; si implica cambios, hay una tarea derivada `RH-nn` (lista al final de la sección 4). `MIKEL` = solo él puede hacerlo.
 - **Nada de esto está implementado.** Las tareas `RH-nn` entran al plan de trabajo (`docs/status/plan-2026-12-17.md`, que las ordena y parte las grandes) después del visto bueno de Mikel. Las que tocan `policies/`, `roles/`, `infra/versions.toml` o `.github/CODEOWNERS` entran como PR que Mikel revisa (invariante 7).
 - **Todas las ramas que citaba la lista vieja están en `main`** (`e3s2`, `e6s3-e7s2`, `e7s6`, `e8s5`, `aprob-1020`, `deuda-1020`, `deuda-cache` y las demás). `e10s3` y `e5s4` solo tienen de más un commit de merge de `main` hacia la rama.
@@ -113,7 +113,7 @@ El 2026-12-19 Mikel pidió al coordinador revisar esta lista y decidir por su cu
 | H41 | Cambios protegidos de T-09b: regla `repo-save` del ruteo y comentario de `risk_cases.toml` | CERRADO | T-09b |
 | H42 | Lo que el guardado al cierre todavía no cubre | DECIDIDO | T-09d |
 | H43 | Formato de `hallazgos.json` y verificador `findings` | DECIDIDO | T-10b |
-| H44 | `DiffCheck` cuenta `.home/` en modo host | DECIDIDO | sin número |
+| H44 | `DiffCheck` cuenta `.home/` en modo host | CERRADO | T-09e |
 | H45 | Rol `auditor` y cinco skills (archivos protegidos de T-10b) | CERRADO | T-10b |
 | H46 | La política base no le da R2 al rol `auditor` | CERRADO | T-10c |
 | H47 | Charter del `auditor` ajustado tras la primera corrida real (archivo protegido) | DECIDIDO | T-10d |
@@ -122,6 +122,7 @@ El 2026-12-19 Mikel pidió al coordinador revisar esta lista y decidir por su cu
 | H50 | El handoff de un corte R3 sobrevive al rechazo o al vencimiento | CERRADO | T-10f |
 | H51 | Para el `auditor`, R3 es `deny` directo (archivo protegido `policies/base.cedar`) | DECIDIDO | T-10e |
 | H52 | Licencia de los casos de `evals/issues-limceron/` | MIKEL | C-07 |
+| H53 | Lo que un agente commitea bajo `.home/` no lo cuenta el verificador `diff` | DECIDIDO | T-14 / T-16b |
 | D15 | `policies/repos.toml.example` (registro de repos) | CERRADO | — |
 | H11 | Umbrales de cuota y Telegram | MIKEL | RH-12 |
 | H12 | Salida `needs_human` | DECIDIDO | — |
@@ -560,7 +561,7 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 #### H42 · Lo que el guardado al cierre todavía no cubre — DECIDIDO
 
 - **Qué es:** desde T-09b la plataforma guarda la rama del issue al cerrar toda corrida, pero quedan cuatro huecos conocidos.
-- **Verificado (2026-12-19, lectura del diff de T-09b):** (1) tras una herramienta larga no se guarda: lo que la herramienta deje en el directorio no llega al espejo. (2) Si el worker muere o pierde el lease, el trabajo de esa corrida no se guarda; el directorio queda en disco. (3) Un worker caído a mitad de un guardado deja un temporal `.save-<repo>-<run_id>/` que nadie limpia, y el espejo acumula objetos sueltos sin mantenimiento. (4) El commit guardado está en `runs.saved_commit`, pero ni la API ni `akctl` lo muestran.
+- **Verificado (2026-12-19, lectura del diff de T-09b):** (1) tras una herramienta larga no se guarda: lo que la herramienta deje en el directorio no llega al espejo. (2) Si el worker muere o pierde el lease, el trabajo de esa corrida no se guarda; el directorio queda en disco. (3) Un worker caído a mitad de un guardado deja un temporal `.save-<repo>-<run_id>/` que nadie limpia, y el espejo acumula objetos sueltos sin mantenimiento. (4) El commit guardado está en `runs.saved_commit`, pero ni la API ni `akctl` lo muestran (resuelto en T-09e, merge `2850699`: sale en `GET /v1/runs` y en `akctl runs`).
 - **Resolución (coordinador):** (1) es la tarea T-09d y va antes de activar una tabla de herramientas largas; hoy no hay ninguna activa, así que no afecta a la auditoría ni al primer issue de desarrollo. (2) se acepta: una corrida cortada así se repite desde lo último guardado. (3) y (4) van a una tarea de mantenimiento antes de la corrida sostenida.
 - **Tarea:** T-09d (tamaño M); mantenimiento del espejo y `saved_commit` visible (tamaño S, sin número todavía).
 
@@ -571,12 +572,13 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 - **Resolución (coordinador):** mergeado en `b76d14f`. Tres decisiones reversibles: un verificador propio tipado en Rust en vez de un comando en el rol; severidades y categorías como listas cerradas; y la comprobación de que las citas existen, que es la defensa contra una auditoría que invente archivos o líneas. Cambiar el formato después es una versión 2 del archivo, no una migración de la base.
 - **Tarea:** T-10b usa el verificador en `roles/auditor.toml` (archivo protegido que revisa Mikel).
 
-#### H44 · `DiffCheck` cuenta `.home/` en modo host — DECIDIDO
+#### H44 · `DiffCheck` cuenta `.home/` en modo host — CERRADO
 
 - **Qué es:** en modo host el `HOME` de la corrida es `<workdir>/.home` y la CLI guarda ahí su sesión. El guardado de la rama excluye `.home/`, pero el verificador `diff` no: cuenta esos archivos como cambios.
 - **Verificado (2026-12-19, T-10b, L-1010):** con `max_files = 2`, los tests en modo host del rol `auditor` fallaban con `diff_too_large` (3 archivos) aunque el agente solo dejaba los dos entregables. En Docker no pasa: ahí el `HOME` del agente es el de la imagen y `<workdir>/.home` queda vacío.
 - **Resolución (coordinador):** no se corrige ahora. Las corridas reales van en Docker (decisión del 2026-12-17), así que no afecta a C-06 ni a C-07. Los tests de host del rol ignoran `.home/` en el repo de prueba. Antes de usar un verificador `diff` con `max_files` en modo host hay que hacer que `DiffCheck` excluya `.home/` de la raíz, igual que el guardado.
 - **Tarea:** chica, sin número todavía.
+- **Cierre (2026-12-20):** implementado en T-09e (commit `a4a675b`, merge `2850699`). `DiffCheck` excluye `.home/` de la raíz y los tests de host del rol `auditor` pasan sin el rodeo. Lo que queda abierto por esa exclusión está en H53.
 
 #### H45 · Rol `auditor` y cinco skills (archivos protegidos de T-10b) — CERRADO
 
@@ -641,6 +643,14 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 - **Lo que tiene que decidir Mikel:** (1) si esa licencia vale para los casos, que describen defectos de un repo suyo; (2) si quiere cambiar alguno de los veinte candidatos que faltan (el documento marca tres dudosos: los de generación de código sin reproducir, RT-016 y SG-005).
 - **Efecto de no decidir:** ninguno inmediato; los casos son archivos y la licencia se cambia con un reemplazo de texto. Tiene que quedar resuelto antes de correr el baseline.
 - **Actualización (2026-12-20, cierre de C-07, merge `9159149`):** los 30 candidatos ya son casos; los tres dudosos se confirmaron con una reproducción y entraron. De la selección no queda nada por decidir, salvo que Mikel quiera cambiar algún caso. Sigue pendiente solo la licencia.
+
+#### H53 · Lo que un agente commitea bajo `.home/` no lo cuenta el verificador `diff` — DECIDIDO
+
+- **Qué es:** desde T-09e el verificador `diff` descarta las rutas bajo `.home/` de la raíz en el árbol de trabajo, en `HEAD` y en los commits publicados. Hace falta porque en modo host la CLI deja ahí su sesión y un `git add -A` del agente la mete en su commit.
+- **Efecto:** un agente puede commitear archivos bajo `.home/` sin que cuenten para `max_files`, `max_changed_lines` ni `forbidden_paths`. Son archivos inertes mientras nada del repo los referencie (el archivo que los referencie sí se cuenta), pero es contenido que el verificador no mira, y la sesión de la CLI puede traer texto sensible.
+- **Verificado (2026-12-20, lectura del diff de T-09e):** `DiffOutput::exclude_root_home` filtra por prefijo `.home/`. Un `.home` que es enlace simbólico, archivo o repo anidado sí se cuenta (tests en `crates/verifiers/tests/suite.rs`).
+- **Decisión:** se acepta por ahora: las corridas reales van en Docker, donde `<workdir>/.home` queda vacío, y hoy nada se publica. Antes de publicar ramas, el paso de publicación de la etapa 3 (T-14, escaneo, y T-16b, `push`) tiene que rechazar un árbol que contenga `.home/`. Se suma a los criterios de esas dos tareas.
+- **Cómo revertir:** `git revert a4a675b` vuelve a contar `.home/` (y hay que reponer el rodeo de los tests de host).
 
 #### H11 · Umbrales de cuota y Telegram — MIKEL
 
