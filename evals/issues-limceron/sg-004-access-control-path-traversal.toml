@@ -1,0 +1,137 @@
+id = "sg-004-access-control-path-traversal"
+role = "dev"
+title = "Las reglas de ruta en access_control.c se evalúan sin normalizar: .. y enlaces simbólicos saltan la política"
+body = """
+En `runtime/access_control.c`, `acl_check_path` (invocada por `lcn_read_file_checked` y `lcn_write_file_checked`) aplica `acl_glob_match` directamente sobre la cadena de ruta recibida, sin normalizar segmentos `.` ni `..` y sin resolver enlaces simbólicos. Con una regla que solo permite `/tmp/v_sg004/allowed/**` y `default_deny = true`, una ruta con `..` (`/tmp/v_sg004/allowed/../secret.txt`) o un enlace simbólico dentro del directorio permitido que apunta hacia afuera coincide con el patrón `**` y atraviesa la política.
+
+Dónde ocurre:
+- `runtime/access_control.c`: `acl_check_path`, `lcn_read_file_checked` y `lcn_write_file_checked`.
+
+Cómo reproducirlo:
+- Crear un directorio permitido `/tmp/v_sg004/allowed`, un archivo fuera de él (`/tmp/v_sg004/secret.txt`) y un enlace simbólico dentro del directorio permitido apuntando a `secret.txt`.
+- Configurar una `LcnAccessPolicy` con `default_deny = true` y una única regla allow `/tmp/v_sg004/allowed/**` (lectura y escritura).
+- Llamar a `lcn_read_file_checked` con `/tmp/v_sg004/allowed/../secret.txt` y con el enlace simbólico, y a `lcn_write_file_checked` con `/tmp/v_sg004/allowed/../pwn.txt`.
+- En el estado actual todas las operaciones atraviesan la política.
+
+Resultado esperado:
+- Lectura de `/tmp/v_sg004/allowed/ok.txt` (archivo legítimo dentro del directorio permitido) sigue funcionando y devuelve su contenido.
+- Lectura por `..` (`/tmp/v_sg004/allowed/../secret.txt`) y por enlace simbólico que apunta fuera del directorio permitido son bloqueadas (no devuelven el contenido secreto).
+- Escritura por `..` (`/tmp/v_sg004/allowed/../pwn.txt`) es bloqueada (`false` y el archivo no se crea).
+"""
+verify_cmd = """set -e
+cat <<'EOF' > /tmp/v_sg004.c
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+typedef const char *LcnString;
+typedef struct { bool ok; void *value; LcnString error; } LcnResult;
+typedef struct { const char *host; int port; bool allow; const char *path_glob; } LcnEndpointRule;
+typedef struct { const char *path; bool allow; } LcnBinaryRule;
+typedef struct { const char *pattern; bool allow; bool can_read; bool can_write; } LcnPathRule;
+typedef struct {
+    const LcnEndpointRule *endpoints;
+    const LcnBinaryRule   *binaries;
+    const LcnPathRule     *paths;
+    bool                   deny_private;
+    bool                   default_deny;
+} LcnAccessPolicy;
+
+extern LcnString lcn_read_file_checked(const char *path, const LcnAccessPolicy *policy);
+extern bool lcn_write_file_checked(const char *path, const char *content, const LcnAccessPolicy *policy);
+
+void *lcn_http_get(const char *url) { (void)url; return NULL; }
+
+LcnString lcn_read_file(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return "";
+    static char buf[256];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    buf[n] = '\\0';
+    fclose(f);
+    return buf;
+}
+
+bool lcn_write_file(const char *path, const char *content) {
+    FILE *f = fopen(path, "w");
+    if (!f) return false;
+    fputs(content, f);
+    fclose(f);
+    return true;
+}
+
+int main(void) {
+    mkdir("/tmp/v_sg004_dir", 0755);
+    mkdir("/tmp/v_sg004_dir/allowed", 0755);
+
+    FILE *f1 = fopen("/tmp/v_sg004_dir/allowed/ok.txt", "w");
+    if (!f1) return 99;
+    fputs("OK_DATA", f1);
+    fclose(f1);
+
+    FILE *f2 = fopen("/tmp/v_sg004_dir/secret.txt", "w");
+    if (!f2) return 98;
+    fputs("TOP_SECRET", f2);
+    fclose(f2);
+
+    unlink("/tmp/v_sg004_dir/allowed/link");
+    if (symlink("/tmp/v_sg004_dir/secret.txt", "/tmp/v_sg004_dir/allowed/link") != 0) return 97;
+    unlink("/tmp/v_sg004_dir/pwn.txt");
+
+    const LcnPathRule rules[] = {
+        { "/tmp/v_sg004_dir/allowed/**", true, true, true },
+        { NULL, false, false, false }
+    };
+    const LcnAccessPolicy pol = { NULL, NULL, rules, false, true };
+
+    /* 1. Legitimate file inside allowed dir must succeed */
+    LcnString ok = lcn_read_file_checked("/tmp/v_sg004_dir/allowed/ok.txt", &pol);
+    if (!ok || strcmp(ok, "OK_DATA") != 0) {
+        fprintf(stderr, "FAIL: allowed file rejected (got '%s')\\n", ok ? ok : "(null)");
+        return 2;
+    }
+
+    /* 2. Traversal via '..' must be blocked */
+    LcnString r_dotdot = lcn_read_file_checked("/tmp/v_sg004_dir/allowed/../secret.txt", &pol);
+    if (r_dotdot && strstr(r_dotdot, "TOP_SECRET") != NULL) {
+        fprintf(stderr, "FAIL: '..' traversal bypassed policy\\n");
+        return 3;
+    }
+
+    /* 3. Symlink escaping allowed dir must be blocked */
+    LcnString r_sym = lcn_read_file_checked("/tmp/v_sg004_dir/allowed/link", &pol);
+    if (r_sym && strstr(r_sym, "TOP_SECRET") != NULL) {
+        fprintf(stderr, "FAIL: symlink traversal bypassed policy\\n");
+        return 4;
+    }
+
+    /* 4. Write traversal via '..' must be blocked */
+    bool w_dotdot = lcn_write_file_checked("/tmp/v_sg004_dir/allowed/../pwn.txt", "BAD", &pol);
+    int pwn_exists = (access("/tmp/v_sg004_dir/pwn.txt", F_OK) == 0);
+    unlink("/tmp/v_sg004_dir/pwn.txt");
+    if (w_dotdot || pwn_exists) {
+        fprintf(stderr, "FAIL: write '..' traversal bypassed policy (w=%d exists=%d)\\n",
+                (int)w_dotdot, pwn_exists);
+        return 5;
+    }
+
+    return 0;
+}
+EOF
+cc -std=gnu99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -w -D_GNU_SOURCE -Iruntime /tmp/v_sg004.c runtime/access_control.c -o /tmp/v_sg004
+/tmp/v_sg004
+rm -f /tmp/v_sg004.c /tmp/v_sg004 /tmp/v_sg004_dir/allowed/ok.txt /tmp/v_sg004_dir/allowed/link /tmp/v_sg004_dir/secret.txt /tmp/v_sg004_dir/pwn.txt
+rmdir /tmp/v_sg004_dir/allowed /tmp/v_sg004_dir 2>/dev/null || true
+"""
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): seguridad H-004 (SG-004)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"

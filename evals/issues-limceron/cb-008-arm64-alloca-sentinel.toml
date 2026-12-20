@@ -1,0 +1,109 @@
+id = "cb-008-arm64-alloca-sentinel"
+role = "dev"
+title = "alloca_offset_for en ir_emit_arm64 usa -128 como centinela de no encontrado, que es un offset válido"
+body = """
+En `src/ir_emit_arm64.c`, `alloca_offset_for` devuelve `-128` cuando un identificador de valor no figura en `alloca_map`, y los manejadores de `IR_LOAD` e `IR_STORE` comprueban `if (offset != -128)` para decidir si emiten un acceso directo al slot de pila (`[x29, #<offset>]`) o una indirección por registro. Sin embargo, `emit_prescan_function` asigna offsets de 8 en 8 partiendo desde `-16`: con `max_spill == 0`, la decimocuarta `alloca` recibe exactamente el offset `-128` (`-16 - 14 * 8`), colisiona con el centinela y se emite como indirección de registro en lugar de acceso al slot de pila.
+
+Dónde ocurre:
+- `src/ir_emit_arm64.c`: `alloca_offset_for` y sus llamadas en `IR_LOAD` e `IR_STORE`.
+
+Cómo reproducirlo:
+- Construir una función IR con 16 instrucciones `IR_ALLOCA`, guardar un entero en cada una con `IR_STORE` y leer cada una con `IR_LOAD`.
+- Emitir el ensamblador ARM64 con `ir_emit_arm64`.
+- En el estado actual, 15 de las 16 `alloca`s generan accesos directos `[x29, #<offset>]`, pero la decimocuarta (en `-128`) cae en la rama de dirección en registro y omite `[x29, #-128]`.
+
+Resultado esperado:
+- `alloca_offset_for` distingue de forma explícita "encontrado" de "no encontrado" sin usar un offset válido como centinela.
+- En una función con 16 `IR_ALLOCA`s sin spills, las 16 operaciones `IR_STORE` y las 16 operaciones `IR_LOAD` se emiten como accesos directos al slot de pila (`[x29, #<offset>]`), incluida la decimocuarta.
+"""
+verify_cmd = """set -e
+cat <<'EOF' > /tmp/v_cb008.c
+#include "lcn.h"
+#include "ir.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int count_substr(const char *hay, const char *needle) {
+    int count = 0;
+    size_t nlen = strlen(needle);
+    const char *p = hay;
+    while ((p = strstr(p, needle)) != NULL) {
+        count++;
+        p += nlen;
+    }
+    return count;
+}
+
+int main(void) {
+    Arena arena = arena_new(4 * 1024 * 1024);
+    IrModule *mod = ir_module_new(&arena);
+    IrFunction *fn = ir_function_new(mod, "f16", IR_TYPE_I64);
+    IrBasicBlock *bb = ir_bb_new(fn, mod, "entry");
+    fn->current_bb = bb;
+
+    int last_val = 0;
+    for (int i = 0; i < 16; i++) {
+        int a = ir_emit_alloca(fn, mod, IR_TYPE_I64);
+        int c = ir_emit_const_int(fn, mod, 100 + i);
+        ir_emit_store(fn, mod, c, a);
+        last_val = ir_emit_load(fn, mod, IR_TYPE_I64, a);
+    }
+    ir_emit_ret(fn, mod, last_val);
+
+    FILE *fp = fopen("/tmp/v_cb008.s", "w");
+    if (!fp) return 99;
+    ir_emit_arm64(mod, fp);
+    fclose(fp);
+
+    fp = fopen("/tmp/v_cb008.s", "r");
+    if (!fp) return 98;
+    char buf[32768];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    buf[n] = '\\0';
+    fclose(fp);
+    remove("/tmp/v_cb008.s");
+
+    /* Count non-spill str/ldr instructions targeting [x29, #...].
+     * With 16 allocas and 2 live values at a time (no spills), all 16 stores
+     * and all 16 loads must target [x29, #<offset>]. On the buggy base,
+     * the 14th alloca (-128) hits the sentinel and only 15 of each appear. */
+    int str_fp = 0, ldr_fp = 0;
+    char *line = buf;
+    while (line && *line) {
+        char *nl = strchr(line, '\\n');
+        if (nl) *nl = '\\0';
+        if (strstr(line, "[x29, #") != NULL) {
+            if (strstr(line, "    str ") != NULL && strstr(line, "str x16,") == NULL)
+                str_fp++;
+            if (strstr(line, "    ldr ") != NULL && strstr(line, "ldr x16,") == NULL && strstr(line, "ldr x17,") == NULL)
+                ldr_fp++;
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+
+    (void)count_substr;
+    if (str_fp < 16 || ldr_fp < 16) {
+        fprintf(stderr, "FAIL: expected 16 alloca stores and 16 alloca loads via [x29, #...], got str=%d ldr=%d\\n",
+                str_fp, ldr_fp);
+        arena_free(&arena);
+        return 2;
+    }
+
+    arena_free(&arena);
+    return 0;
+}
+EOF
+cc -std=gnu99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -w -D_GNU_SOURCE -Iinclude -Isrc /tmp/v_cb008.c src/arena.c src/ir_gen.c src/ir_emit_arm64.c src/wit_load.c -lm -o /tmp/v_cb008
+/tmp/v_cb008
+rm -f /tmp/v_cb008.c /tmp/v_cb008
+"""
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): compilador-back H-008 (CB-008)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"

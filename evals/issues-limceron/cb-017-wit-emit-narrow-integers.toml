@@ -1,0 +1,92 @@
+id = "cb-017-wit-emit-narrow-integers"
+role = "dev"
+title = "wit_emit degrada en silencio los enteros estrechos (u8, i8, u16, i16, usize) a string"
+body = """
+En `src/wit_emit.c`, la tabla de traducción `named_to_wit` solo reconoce `int`, `i64`, `i32`, `u64`, `u32`, `float`, `f64`, `f32`, `bool`, `string`, `char` y `void`. Los tipos enteros estrechos `u8`, `i8`, `u16`, `i16` y `usize` devuelven `NULL` y `wit_type_str` los degrada silenciosamente a `string`, generando contratos `.wit` incorrectos para cualquier método de agente que los use en parámetros o valores de retorno.
+
+Dónde ocurre:
+- `src/wit_emit.c`: función `named_to_wit` (invocada desde `wit_type_str`).
+
+Cómo reproducirlo:
+- Parsear un agente con `fn run(a: u8, b: i8, c: u16, d: i16, e: usize) -> u8 { a }` y emitir su contrato con `lcn_emit_wit`.
+- En el estado actual el `.wit` generado contiene `export run: func(a: string, b: string, c: string, d: string, e: string) -> string;`.
+
+Resultado esperado:
+- `lcn_emit_wit` mapea los enteros estrechos a sus tipos WIT correspondientes: `u8` -> `u8`, `i8` -> `s8`, `u16` -> `u16`, `i16` -> `s16`, y `usize` -> `u64` (o `u32`), sin degradarlos a `string`.
+- Los tipos existentes (`int`, `bool`, `string`, etc.) siguen mapeándose igual.
+"""
+verify_cmd = """set -e
+cat <<'EOF' > /tmp/v_cb017.c
+#include "lcn.h"
+#include "wit_emit.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int main(void) {
+    const char *src =
+        "agent Narrow {\\n"
+        "    model: \\"gpt-4\\"\\n"
+        "    fn run(a: u8, b: i8, c: u16, d: i16, e: usize, f: int) -> u8 {\\n"
+        "        a\\n"
+        "    }\\n"
+        "}\\n";
+
+    Arena ast_arena = arena_new(4 * 1024 * 1024);
+    Arena intern_arena = arena_new(2 * 1024 * 1024);
+    ErrorReporter rep = reporter_new("t.lceron", src, strlen(src));
+    StringIntern intern = intern_new(&intern_arena);
+    Lexer lex = lexer_new("t.lceron", src, strlen(src), &intern, &rep);
+    Parser p = parser_new(&lex, &ast_arena, &rep);
+    AstNode *prog = parse_program(&p);
+    if (!prog || rep.count > 0) {
+        fprintf(stderr, "FAIL: parse error (%d)\\n", rep.count);
+        return 2;
+    }
+
+    int rc = lcn_emit_wit(prog, "/tmp/v_cb017.wit");
+    if (rc != 0) {
+        fprintf(stderr, "FAIL: lcn_emit_wit returned %d\\n", rc);
+        return 3;
+    }
+
+    FILE *fp = fopen("/tmp/v_cb017.wit", "r");
+    if (!fp) return 4;
+    char buf[4096];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    buf[n] = '\\0';
+    fclose(fp);
+    remove("/tmp/v_cb017.wit");
+
+    int ok = 1;
+    if (!strstr(buf, "a: u8")) ok = 0;
+    if (!strstr(buf, "b: s8")) ok = 0;
+    if (!strstr(buf, "c: u16")) ok = 0;
+    if (!strstr(buf, "d: s16")) ok = 0;
+    if (!strstr(buf, "e: u64") && !strstr(buf, "e: u32")) ok = 0;
+    if (!strstr(buf, "f: s64")) ok = 0;
+    if (!strstr(buf, "-> u8")) ok = 0;
+    if (strstr(buf, "string") != NULL) ok = 0;
+
+    arena_free(&intern_arena);
+    arena_free(&ast_arena);
+    if (!ok) {
+        fprintf(stderr, "FAIL: unexpected WIT output:\\n%s\\n", buf);
+        return 5;
+    }
+    return 0;
+}
+EOF
+cc -std=gnu99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -w -D_GNU_SOURCE -Iinclude -Isrc /tmp/v_cb017.c src/arena.c src/lexer.c src/parser.c src/markdown.c src/wit_emit.c -lm -o /tmp/v_cb017
+/tmp/v_cb017
+rm -f /tmp/v_cb017.c /tmp/v_cb017
+"""
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): compilador-back H-017 (CB-017)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"

@@ -1,0 +1,87 @@
+id = "rt-016-memory-search-realloc-leak"
+role = "dev"
+title = "lcn_memory_search pierde y fuga los resultados cargados si realloc falla"
+body = """
+En `runtime/memory.c`, `lcn_memory_search` hace crecer el arreglo `all_entries` con `all_entries = realloc(all_entries, ...)`. Cuando `realloc` devuelve `NULL` (al superar la capacidad inicial de 256 entradas), el puntero original se sobrescribe con `NULL` y la función retorna `0` sin liberar el bloque previo ni las cadenas `value_json` y vectores `embedding` ya asignados por `row_to_entry` para las entradas leídas hasta ese punto.
+
+Dónde ocurre:
+- `runtime/memory.c`: función `lcn_memory_search` (crecimiento de `all_entries` y manejo de errores).
+
+Cómo reproducirlo:
+- Insertar más de 256 entradas con embeddings en un `LcnMemoryStore` en `:memory:`.
+- Compilar `runtime/memory.c` con AddressSanitizer/LeakSanitizer e interponer `realloc` (`-Wl,--wrap=realloc`) para devolver `NULL` cuando se solicita ampliar el arreglo de entradas.
+- En el estado actual, LeakSanitizer reporta la fuga directa de `all_entries` y las fugas indirectas de los 256 `value_json` y `embedding` cargados.
+
+Resultado esperado:
+- Si `realloc` falla durante `lcn_memory_search` (o si la búsqueda evita crecer el arreglo mediante `realloc`), no se producen fugas de memoria ni fallos bajo ASan/LeakSanitizer/UBSan.
+- En condiciones normales sin fallos de asignación, `lcn_memory_search` sigue devolviendo los resultados más similares correctamente.
+"""
+verify_cmd = """set -e
+cc -std=gnu99 -O0 -w -D_GNU_SOURCE -DSQLITE_THREADSAFE=1 -c runtime/sqlite3.c -o /tmp/v_rt016_sqlite3.o
+cat <<'EOF' > /tmp/v_rt016.c
+#include "memory.h"
+#include "sqlite3.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+extern void *__real_realloc(void *ptr, size_t size);
+static int g_fail_realloc = 0;
+
+void *__wrap_realloc(void *ptr, size_t size) {
+    if (g_fail_realloc && size >= 256 * sizeof(LcnMemoryEntry)) {
+        g_fail_realloc = 0;
+        return NULL;
+    }
+    return __real_realloc(ptr, size);
+}
+
+int main(void) {
+    LcnMemoryStore store;
+    if (!lcn_memory_init(&store, ":memory:")) return 2;
+
+    float emb[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    sqlite3_exec(store.db, "BEGIN", NULL, NULL, NULL);
+    for (int i = 0; i < 300; i++) {
+        char key[32];
+        snprintf(key, sizeof(key), "k%d", i);
+        if (lcn_memory_insert(&store, "ag", "s1", LCN_MEM_FACT, key, "{\\"x\\":1}", emb, 4, 0) < 0) {
+            lcn_memory_close(&store);
+            return 3;
+        }
+    }
+    sqlite3_exec(store.db, "COMMIT", NULL, NULL, NULL);
+
+    /* 1. Normal search works */
+    LcnMemoryEntry out[4];
+    int n1 = lcn_memory_search(&store, "ag", emb, 4, 4, out, 4);
+    if (n1 != 4) {
+        fprintf(stderr, "FAIL: normal search returned %d, expected 4\\n", n1);
+        for (int i = 0; i < n1; i++) lcn_memory_entry_free(&out[i]);
+        lcn_memory_close(&store);
+        return 4;
+    }
+    for (int i = 0; i < n1; i++) lcn_memory_entry_free(&out[i]);
+
+    /* 2. Search under realloc failure must not leak memory (verified by LSan) */
+    g_fail_realloc = 1;
+    int n2 = lcn_memory_search(&store, "ag", emb, 4, 4, out, 4);
+    g_fail_realloc = 0;
+    for (int i = 0; i < n2; i++) lcn_memory_entry_free(&out[i]);
+
+    lcn_memory_close(&store);
+    return 0;
+}
+EOF
+cc -std=gnu99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -Wl,--wrap=realloc -w -D_GNU_SOURCE -Iruntime /tmp/v_rt016.c runtime/memory.c runtime/json.c /tmp/v_rt016_sqlite3.o -lm -lpthread -ldl -o /tmp/v_rt016
+/tmp/v_rt016
+rm -f /tmp/v_rt016.c /tmp/v_rt016 /tmp/v_rt016_sqlite3.o
+"""
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): runtime H-016 (RT-016)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"

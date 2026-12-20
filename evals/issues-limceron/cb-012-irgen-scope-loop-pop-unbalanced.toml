@@ -1,0 +1,111 @@
+id = "cb-012-irgen-scope-loop-pop-unbalanced"
+role = "dev"
+title = "irgen_scope_push e irgen_loop_push ignoran el exceso de profundidad mientras sus pop siempre desapilan"
+body = """
+En `src/ir_gen.c`, `irgen_scope_push` no hace nada cuando `scope_depth >= IR_GEN_MAX_SCOPE` (32), pero `irgen_scope_pop` decrementa `scope_depth` y restaura `var_count` siempre que `scope_depth > 0`. Ante más de 32 bloques anidados, los `pop` sobrantes deshacen los ámbitos exteriores y borran las variables declaradas antes del anidamiento, haciendo que su uso posterior falle la búsqueda y genere silenciosamente una constante `0`. El mismo desbalance ocurre entre `irgen_loop_push` (tope 16) e `irgen_loop_pop`.
+
+Dónde ocurre:
+- `src/ir_gen.c`: `irgen_scope_push`/`irgen_scope_pop` e `irgen_loop_push`/`irgen_loop_pop`.
+
+Cómo reproducirlo:
+- Compilar a IR (`ir_gen_program`) una función que declare `let outer: int = 42`, abra 36 bloques `if true { ... }` anidados y devuelva `outer` al salir de ellos.
+- En el estado actual `ir_gen_program` termina sin error, pero `outer` desapareció de la tabla de ámbitos y la instrucción previa a `IR_RET` es `IR_CONST_INT 0` en lugar de `IR_LOAD` desde la `alloca` de `outer`.
+
+Resultado esperado:
+- Con 36 bloques anidados, `ir_gen_program` o bien preserva el balance de ámbitos y genera `IR_LOAD` para `outer` antes de `IR_RET`, o bien informa el exceso de profundidad devolviendo error (`NULL`). Nunca descarta silenciosamente variables de ámbitos exteriores.
+- Una función con pocos bloques anidados (p. ej. 3) sigue generando IR válido que carga `outer` antes de `IR_RET`.
+"""
+verify_cmd = """set -e
+cat <<'EOF' > /tmp/v_cb012.c
+#include "lcn.h"
+#include "ir.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int check_fn(int depth, int allow_null_on_overflow) {
+    char src[4096];
+    size_t pos = 0;
+    pos += (size_t)snprintf(src + pos, sizeof(src) - pos,
+                            "fn deep() -> int {\\n    let outer: int = 42\\n");
+    for (int i = 0; i < depth; i++) {
+        pos += (size_t)snprintf(src + pos, sizeof(src) - pos, "    if true {\\n");
+    }
+    pos += (size_t)snprintf(src + pos, sizeof(src) - pos, "        let inner: int = 1\\n");
+    for (int i = 0; i < depth; i++) {
+        pos += (size_t)snprintf(src + pos, sizeof(src) - pos, "    }\\n");
+    }
+    pos += (size_t)snprintf(src + pos, sizeof(src) - pos, "    outer\\n}\\n");
+
+    Arena ast_arena = arena_new(8 * 1024 * 1024);
+    Arena intern_arena = arena_new(4 * 1024 * 1024);
+    ErrorReporter rep = reporter_new("t.lceron", src, strlen(src));
+    StringIntern intern = intern_new(&intern_arena);
+    Lexer lex = lexer_new("t.lceron", src, strlen(src), &intern, &rep);
+    Parser p = parser_new(&lex, &ast_arena, &rep);
+    AstNode *prog = parse_program(&p);
+    if (!prog || rep.count > 0) {
+        fprintf(stderr, "FAIL: parse error at depth %d\\n", depth);
+        arena_free(&intern_arena);
+        arena_free(&ast_arena);
+        return 2;
+    }
+
+    IrModule *mod = ir_gen_program(prog, &ast_arena);
+    if (!mod) {
+        arena_free(&intern_arena);
+        arena_free(&ast_arena);
+        if (allow_null_on_overflow) return 0;
+        fprintf(stderr, "FAIL: ir_gen_program returned NULL at depth %d\\n", depth);
+        return 3;
+    }
+
+    IrFunction *fn = mod->functions;
+    int saw_load = 0;
+    int saw_zero = 0;
+    for (IrBasicBlock *bb = fn ? fn->entry : NULL; bb; bb = bb->next) {
+        IrInst *prev = NULL;
+        for (IrInst *inst = bb->first; inst; inst = inst->next) {
+            if (inst->op == IR_RET && prev) {
+                if (prev->op == IR_LOAD) saw_load = 1;
+                if (prev->op == IR_CONST_INT && prev->imm_int == 0) saw_zero = 1;
+            }
+            prev = inst;
+        }
+    }
+
+    arena_free(&intern_arena);
+    arena_free(&ast_arena);
+    if (!saw_load || saw_zero) {
+        fprintf(stderr, "FAIL: at depth %d outer was lost (saw_load=%d saw_zero=%d)\\n",
+                depth, saw_load, saw_zero);
+        return 4;
+    }
+    return 0;
+}
+
+int main(void) {
+    /* 1. Shallow nesting must succeed and load outer */
+    int r1 = check_fn(3, 0);
+    if (r1 != 0) return r1;
+
+    /* 2. Deep nesting (>32) must either preserve outer or return NULL error */
+    int r2 = check_fn(36, 1);
+    if (r2 != 0) return r2;
+
+    return 0;
+}
+EOF
+cc -std=gnu99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -w -D_GNU_SOURCE -Iinclude -Isrc /tmp/v_cb012.c src/arena.c src/lexer.c src/parser.c src/markdown.c src/ir_gen.c src/wit_load.c -lm -o /tmp/v_cb012
+/tmp/v_cb012
+rm -f /tmp/v_cb012.c /tmp/v_cb012
+"""
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): compilador-back H-012 (CB-012)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"

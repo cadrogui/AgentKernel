@@ -1,0 +1,98 @@
+id = "rt-017-memory-compact-not-atomic"
+role = "dev"
+title = "lcn_memory_compact borra entradas antes de insertar el resumen y sin transacción"
+body = """
+En `runtime/memory.c`, `lcn_memory_compact` selecciona las `n` entradas más antiguas de un agente/sesión, las borra una por una con `lcn_memory_delete` (ignorando su valor de retorno) y recién después intenta insertar la entrada de resumen con `lcn_memory_insert` (también ignorando su resultado), todo fuera de una transacción SQLite. Si la inserción del resumen falla (por ejemplo por disco lleno, restricción o base bloqueada), las `n` entradas originales ya fueron eliminadas permanentemente sin dejar ningún resumen y la función devuelve `count` como si la compactación hubiera tenido éxito.
+
+Dónde ocurre:
+- `runtime/memory.c`: función `lcn_memory_compact`.
+
+Cómo reproducirlo:
+- Inicializar un `LcnMemoryStore` en `:memory:`, insertar 5 entradas para un agente y una sesión, y crear un trigger `BEFORE INSERT ON entries` en SQLite que aborte cualquier nueva inserción (`RAISE(ABORT, ...)`).
+- Llamar a `lcn_memory_compact` pidiendo compactar 3 entradas.
+- En el estado actual `lcn_memory_compact` devuelve `3`, pero solo quedan 2 entradas en la tabla `entries` (se perdieron 3 entradas y no se insertó resumen).
+
+Resultado esperado:
+- Si la inserción del resumen falla, la compactación no pierde ninguna de las entradas originales (siguen presentes las 5 entradas en `entries`) y `lcn_memory_compact` informa el fallo (devuelve `<= 0`).
+- Cuando la inserción puede completarse normalmente, `lcn_memory_compact` compacta las 3 entradas más antiguas, inserta el resumen y deja 3 entradas totales (2 restantes + 1 resumen) devolviendo `3`.
+"""
+verify_cmd = """set -e
+cc -std=gnu99 -O0 -w -D_GNU_SOURCE -DSQLITE_THREADSAFE=1 -c runtime/sqlite3.c -o /tmp/v_rt017_sqlite3.o
+cat <<'EOF' > /tmp/v_rt017.c
+#include "memory.h"
+#include "sqlite3.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+static int count_entries(LcnMemoryStore *store) {
+    sqlite3_stmt *stmt = NULL;
+    int cnt = -1;
+    if (sqlite3_prepare_v2(store->db, "SELECT COUNT(*) FROM entries", -1, &stmt, NULL) == SQLITE_OK) {
+        if (sqlite3_step(stmt) == SQLITE_ROW) cnt = sqlite3_column_int(stmt, 0);
+        sqlite3_finalize(stmt);
+    }
+    return cnt;
+}
+
+int main(void) {
+    LcnMemoryStore store;
+    if (!lcn_memory_init(&store, ":memory:")) return 2;
+
+    for (int i = 0; i < 5; i++) {
+        char key[32];
+        snprintf(key, sizeof(key), "k%d", i);
+        if (lcn_memory_insert(&store, "ag", "s1", LCN_MEM_MESSAGE, key, "{\\"v\\":1}", NULL, 0, 0) < 0) {
+            lcn_memory_close(&store);
+            return 3;
+        }
+    }
+
+    /* 1. Force summary insert to fail: original 5 entries must remain intact */
+    if (sqlite3_exec(store.db,
+            "CREATE TRIGGER fail_ins BEFORE INSERT ON entries BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            NULL, NULL, NULL) != SQLITE_OK) {
+        lcn_memory_close(&store);
+        return 4;
+    }
+
+    int rc_fail = lcn_memory_compact(&store, "ag", "s1", "{\\"summary\\":\\"ok\\"}", 3);
+    int after_fail = count_entries(&store);
+    if (after_fail != 5 || rc_fail > 0) {
+        fprintf(stderr, "FAIL: non-atomic compact lost data (rc=%d count=%d, expected rc<=0 and count=5)\\n",
+                rc_fail, after_fail);
+        lcn_memory_close(&store);
+        return 5;
+    }
+
+    /* 2. Remove trigger: normal compaction must succeed */
+    if (sqlite3_exec(store.db, "DROP TRIGGER fail_ins;", NULL, NULL, NULL) != SQLITE_OK) {
+        lcn_memory_close(&store);
+        return 6;
+    }
+
+    int rc_ok = lcn_memory_compact(&store, "ag", "s1", "{\\"summary\\":\\"ok\\"}", 3);
+    int after_ok = count_entries(&store);
+    if (rc_ok != 3 || after_ok != 3) {
+        fprintf(stderr, "FAIL: normal compact failed (rc=%d count=%d, expected rc=3 and count=3)\\n",
+                rc_ok, after_ok);
+        lcn_memory_close(&store);
+        return 7;
+    }
+
+    lcn_memory_close(&store);
+    return 0;
+}
+EOF
+cc -std=gnu99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -w -D_GNU_SOURCE -Iruntime /tmp/v_rt017.c runtime/memory.c runtime/json.c /tmp/v_rt017_sqlite3.o -lm -lpthread -ldl -o /tmp/v_rt017
+/tmp/v_rt017
+rm -f /tmp/v_rt017.c /tmp/v_rt017 /tmp/v_rt017_sqlite3.o
+"""
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): runtime H-017 (RT-017)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"
