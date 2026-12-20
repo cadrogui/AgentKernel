@@ -2304,3 +2304,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: al agregar o cambiar un rol (charter, `tools`, skills), listar los comandos y herramientas que le pide usar y consultarlos uno por uno con `akctl policy check --role <rol> --env <entorno> --cwd /workspace --tool <T> --input '<json>' --json`; lo que deba permitirse o negarse queda como caso en `policies/tests/*.toml`. Sin `--cwd /workspace`, un `Write` a ruta absoluta se clasifica fuera del directorio de trabajo.
 - Trigger: archivo nuevo o modificado en `roles/` o `roles/skills/`, o un charter que nombra un comando nuevo.
 - Aplicaciones: 1
+
+### L-1012 · El charter de un rol que entrega archivos con texto libre debe exigir `Write` · 2026-12-20 · estado: ACTIVA
+- Síntoma: la primera corrida real del `auditor` (C-06) se cortó a los 74 segundos con `awaiting_approval` porque el agente intentó escribir `hallazgos.json` por `Bash` con un here-doc cuyo cuerpo citaba un comando destructivo; además leyó las skills con `cat` en vez de `Read`.
+- Causa raíz: el charter decía qué archivos entregar pero no con qué herramienta; el clasificador de riesgo trata el cuerpo de un here-doc como texto opaco y clasifica la llamada entera como R3 `data_destruction` si contiene un patrón de `R3_PATTERNS`, mientras que el contenido de `Write` no se clasifica (R1 `allow`).
+- Regla: el charter de un rol que entrega archivos con texto libre dice explícitamente que se escriben con `Write` (nunca con `Bash`), y al revisar un rol nuevo se consulta el PDP también con un here-doc que cite un patrón R3 para dejar el caso en `policies/tests/*.toml`.
+- Trigger: rol o skill nuevos que pidan dejar un informe, hallazgos o cualquier archivo con citas de código o de comandos.
+- Aplicaciones: 1 (T-10d: `roles/auditor.toml` y `policies/tests/base.toml`)

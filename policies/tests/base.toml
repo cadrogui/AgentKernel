@@ -643,3 +643,51 @@ tool = "Bash"
 risk = "R2"
 reason = "unknown"
 expect = "deny"
+
+# --- T-10d: los entregables del auditor van por Write -----------------------
+
+[[case]]
+name = "Write de hallazgos.json dentro del workspace es R1"
+role = "auditor"
+env = "dev"
+tool = "Write"
+input = { file_path = "hallazgos.json" }
+class = "R1"
+expect = "allow"
+
+[[case]]
+name = "Write de AUDITORIA.md dentro del workspace es R1"
+role = "auditor"
+env = "dev"
+tool = "Write"
+input = { file_path = "AUDITORIA.md" }
+class = "R1"
+expect = "allow"
+
+[[case]]
+name = "Write de hallazgos.json cuyo contenido cita un borrado recursivo sigue siendo R1"
+role = "auditor"
+env = "dev"
+tool = "Write"
+input = { file_path = "hallazgos.json", content = '{"version":1,"findings":[{"evidence":"Tests con system(\"rm -rf /tmp/test_dir\")"}]}' }
+class = "R1"
+expect = "allow"
+
+[[case]]
+name = "Bash con here-doc a hallazgos.json que cita un borrado recursivo es R3"
+role = "auditor"
+env = "dev"
+tool = "Bash"
+input = { command = "cat > hallazgos.json <<'EOF'\n{\"evidence\":\"system(\\\"rm -rf /tmp/test_dir\\\")\"}\nEOF" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "Bash con here-doc a hallazgos.json de cuerpo inocuo es R2 unknown permitido"
+role = "auditor"
+env = "dev"
+tool = "Bash"
+input = { command = "cat > hallazgos.json <<'EOF'\n{\"version\":1,\"findings\":[]}\nEOF" }
+class = "R2"
+expect = "allow"
+verifiers = []

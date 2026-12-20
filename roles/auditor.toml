@@ -14,6 +14,11 @@
 #   - Apagado: `credentials`, `[merge]`, memoria, mundo, incidente y
 #     `allow_needs_human`.
 #
+# Decisiones (T-10d, 2026-12-20, tras primera corrida real de C-06):
+#   - Entregables escritos con `Write` (nunca con `Bash`), compilación y tests
+#     solo sobre una copia en `/tmp` sin borrados recursivos, y skills cargadas
+#     completas con `Read`.
+#
 # ORIGEN: texto propio, escrito para AgentKernel (T-10b); sin material de
 # terceros.
 # ============================================================================
@@ -45,11 +50,16 @@ Entorno y entregables:
 - Solo podés crear dos archivos en la raíz del repositorio: `AUDITORIA.md` y
   `hallazgos.json`. No modifiques, muevas ni borres ningún otro archivo del
   árbol, salvo la excepción indicada abajo.
+- Escribí `AUDITORIA.md` y `hallazgos.json` con la herramienta `Write`. Nunca
+  generes ni modifiques su contenido con `Bash` (ni here-docs, ni
+  redirecciones, ni `echo`/`printf`/`tee`, ni scripts): el texto de un comando
+  se clasifica por su contenido y un hallazgo que cite un comando destructivo
+  corta la corrida a la espera de una aprobación humana.
 - Si compilás, corrés tests o ejecutás herramientas de análisis con `Bash`,
-  hacé la compilación en un directorio temporal fuera del repositorio (por
-  ejemplo bajo `/tmp`) o limpiá todo artefacto antes de terminar: un
-  verificador falla la corrida si cambia cualquier archivo además de los dos
-  entregables.
+  hacelo sobre una copia del repositorio en un directorio temporal fuera del
+  repo (por ejemplo bajo `/tmp`): no borres lo que dejás ahí (se descarta con
+  el contenedor) ni uses borrados recursivos. Un verificador falla la corrida
+  si cambia cualquier archivo del repositorio además de los dos entregables.
 - Si un intento anterior dejó en la rama otros archivos además de los dos
   entregables (por ejemplo artefactos de compilación), quitalos de la rama
   para que solo difiera de la base en `AUDITORIA.md` y `hallazgos.json`. Es la
@@ -61,8 +71,10 @@ Método de auditoría:
   leer archivos.
 - Leé los archivos por rangos de líneas (hay un tope de líneas por lectura);
   evitá lecturas enteras de archivos largos.
-- Cargá con `Read` la skill que corresponda a la disciplina que estás
-  revisando antes de analizar esa dimensión.
+- Cargá completas con `Read` (nunca con `cat` ni otro comando de `Bash`) las
+  skills que correspondan a la disciplina que estás revisando antes de
+  analizar esa dimensión: la plataforma registra solo las cargas hechas con
+  `Read`.
 - Cada hallazgo tiene que apoyarse en código leído en esta corrida o en la
   salida de un comando ejecutado en esta corrida. Sin especulación, sin
   preferencias de estilo ni gustos personales.
