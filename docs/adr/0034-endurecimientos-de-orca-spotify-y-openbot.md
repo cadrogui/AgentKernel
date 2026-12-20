@@ -34,7 +34,7 @@ Sin worker, hoy un issue diría "en cola" para siempre y se vería igual que un 
 Un modelo sin una forma explícita de detenerse adivina, y una respuesta segura pero equivocada es peor que una pregunta.
 - **Marcador:** el agente puede terminar con la línea `AK-NEEDS-HUMAN: <pregunta concreta>`. La extracción es la misma que la de checkpoints (ADR-0033 §4): hasta 500 caracteres, con la redacción del entorno, como dato de terceros.
 - **Efecto:** la corrida termina con `needs_human`, el issue pasa a `blocked` con motivo `needs_human` y la pregunta guardada, y el aviso sale en tiempo real.
-- **Respuesta:** por `akctl issue reopen --comment` o, con E7-S4, en el hilo. La respuesta entra a la próxima corrida como dato en L2 (con cerca), nunca como instrucción ni como autorización.
+- **Respuesta:** por `akctl issue reopen --comment` o, con E7-S4, en el hilo. La respuesta entra a la próxima corrida como dato en L2 (con cerca), nunca como instrucción ni como autorización. Desde T-10f (H49), si la reapertura lleva `--comment` sin pregunta `AK-NEEDS-HUMAN` previa, el comentario entra igualmente a L2 como dato cercado (`dato:comentario_reapertura`) solo en el wake de esa reapertura.
 - **Compatibilidad con el invariante 6:** no es una aprobación. No crea ni reemplaza `approval_request`, una respuesta humana no habilita nada que el PEP niegue y las acciones R3 siguen pasando solo por E6. Se mide como costo de autonomía con `needs_human_total{role}`, que entra en los evals (E13). Con dos preguntas en el mismo issue sin que el issue avance, queda `blocked` y no se reabre solo.
 
 ### 5. Guarda de lecturas grandes (E3-S6; de Spotify shunt, sin la delegación)

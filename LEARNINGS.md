@@ -2318,3 +2318,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: un rol de solo lectura lleva en la política un `forbid` propio que da `deny` a todo R3 (y se excluye de `r3-requires-approval`), con casos en `policies/tests/*.toml` y un test que compruebe el motivo.
 - Trigger: rol nuevo sin permisos de escritura fuera de sus entregables, o una corrida real que termina en `waiting_approval` por una acción que nadie aprobaría.
 - Aplicaciones: 1 (T-10e: `r3-denied-auditor` en `policies/base.cedar`, fixtures en `policies/tests/base.toml` y tests en `ak-policy`)
+
+### L-1014 · Probar solo el camino feliz de un mecanismo oculta los huecos del camino vecino · 2026-12-20 · estado: ACTIVA
+- Síntoma: en la auditoría real de Limceron (C-06), al reabrir un issue bloqueado por `approval_denied` con `akctl issue reopen --comment`, el comentario del humano no llegó a L2 (H49) y el handoff de la corrida anterior siguió pidiendo repetir exactamente la acción R3 aunque la solicitud había vencido (H50).
+- Causa raíz: cada mecanismo se había probado solo en su camino feliz —`reopen --comment` como respuesta a una pregunta `AK-NEEDS-HUMAN`, y el wake de una aprobación R3 en el camino `approval_granted`— sin tests ni manejo explícito para los caminos vecinos (reapertura con comentario tras otro bloqueo; wake `fresh` tras rechazo o vencimiento de la aprobación).
+- Regla: cuando un mecanismo humano o una saga cierra en más de un estado terminal (p. ej. `approved` vs `rejected`/`expired`, o reapertura con y sin pregunta previa), escribir tests e2e con el `claude` falso para cada desenlace terminal y comprobar el L2 real que recibe el wake siguiente.
+- Trigger: cualquier cambio en `WakeContext`, `handoff_for_l2`, reaperturas humanas (`RequeueReason::Reopen`) o transiciones terminales de una saga (`approvals`, herramientas largas, merges).
+- Aplicaciones: 1 (T-10f: `reopen_comment` en `ak-context`/`ak-worker`, ajuste de `next_step` en `handoff_for_l2` y tests en `compiler.rs`, `agent_state.rs` y `approved_wake.rs`)

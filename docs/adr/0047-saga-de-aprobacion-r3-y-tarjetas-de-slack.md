@@ -30,7 +30,7 @@ La invariante 6 exige que una acción R3 espere a un humano, atada al hash del a
 
 ### 5. Usar: PEP y credenciales
 - En cada wake, el worker escribe en `/ak/pep.json` (solo lectura para el agente) las aprobaciones `approved` del issue dentro de `use_by` (`approvals::usable_for_issue`). El PEP pasa el `approval_id` al PDP solo si el hash de la llamada es el aprobado; entonces permite y registra `approval_id` en `policy.decided` (criterio 3 de E6-S5). Con otro hash sigue pidiendo aprobación, y el pedido nuevo reemplaza a la aprobación anterior (`superseded`, criterio 2).
-- El wake que sigue a la aprobación (`requeue_reason = approval_granted`) lleva en L2, como handoff cercado, qué se aprobó y la instrucción de repetir exactamente esa acción (L-370: solo en ese wake y solo con aprobaciones vigentes).
+- El wake que sigue a la aprobación (`requeue_reason = approval_granted`) lleva en L2, como handoff cercado, qué se aprobó y la instrucción de repetir exactamente esa acción (L-370: solo en ese wake y solo con aprobaciones vigentes). Si en cambio la solicitud terminó `rejected` o `expired` (T-10f, H50), el wake `fresh` siguiente recibe en L2 el handoff con `next_step` ajustado (sin reescribir `runs.handoff`) indicando que la acción no fue aprobada y que no debe repetirse.
 - `credential_approval_is_valid(approval_id, run_id)` deja de ser `false`: aprobada, mismo tenant e issue que la corrida que pide, corrida arrancada después de la decisión y dentro de `use_by`. La credencial no lleva hash: la atadura al artefacto la hace el PEP; la base ata la credencial al issue y al tiempo. Sigue sin grant para nadie.
 
 ### 6. API y `akctl`

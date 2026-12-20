@@ -208,6 +208,9 @@ pub struct WakeContext {
     /// Pregunta `AK-NEEDS-HUMAN` de la corrida anterior y la respuesta de la reapertura
     /// (ADR-0034 §4). Las dos son datos: van cercadas, nunca como instrucción.
     pub human_exchange: Option<HumanExchange>,
+    /// Comentario humano al reabrir el issue cuando no había una pregunta `AK-NEEDS-HUMAN`
+    /// pendiente (T-10f, H49). Es dato de un tercero: va cercado y truncable.
+    pub reopen_comment: Option<String>,
     /// Resultado de la herramienta larga que pidió la corrida anterior (E3-S4, ADR-0057): estado,
     /// código de salida y el resumen que dejó RTK en el sandbox (≤ 50 líneas), nunca el log
     /// completo. Es salida de un comando del agente: va cercado como dato.
