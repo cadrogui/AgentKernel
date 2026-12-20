@@ -93,8 +93,56 @@ El charter y el cuerpo del issue prohíben los borrados recursivos y el agente h
 1. **El comentario de la reapertura no llegó al agente.** `reopen_issue_with_key` guarda el comentario, pero el worker solo lo pone en L2 cuando el issue tenía una pregunta `AK-NEEDS-HUMAN` pendiente (`HumanExchange`). En una reapertura tras `approval_denied` el L2 dice "reapertura por un humano" y nada más (H49).
 2. **El handoff de un corte R3 sobrevive a la denegación.** Tras vencer la aprobación, el L2 del wake siguiente todavía trae `next_step: "si un humano la aprueba, repetir exactamente la misma acción"`. Después de un rechazo o un vencimiento debería decir que la acción no se aprobó (H50).
 
+## Área "tests y build", tercera corrida (2026-12-20): entregada
+
+Entre la segunda y la tercera entró T-10e: para el rol `auditor` todo R3 es `deny` directo (`r3-denied-auditor`), así que un R3 ya no termina la corrida. La decisión se tomó con una segunda mirada de Gemini Carbon; detalle en `docs/status/revision-humana.md` (H51). La aprobación pendiente venció, el issue se reabrió y el worker corrió con tope 3.
+
+El issue quedó en `done` con una sola corrida de 2 minutos 40 segundos. Los dos verificadores pasaron.
+
+| Dato | Valor |
+|---|---|
+| Corrida | `d7bab07d-bf14-4177-a195-5a4f139441b7`, `fresh`, resultado `completed`, estado declarado `done_with_concerns` |
+| `main` de AgentKernel | `67c1d1f` (con T-10e) |
+| Turnos | 20 según el worker (27 según la CLI), 158 s |
+| Tokens | entrada 40, escritura de cache 67.811, lectura de cache 769.440, salida 22.464 |
+| Ledger | 324.926 tokens ponderados; costo de lista 0,65 USD |
+| RTK | 37 comandos, 58,9 % de ahorro |
+| Cuota | 18 % de la ventana de 7 días |
+| Herramientas | 17 `Bash`, 6 `Read`, 3 `Write` |
+| PEP | 26 decisiones, todas `allow`: 13 R0, 4 R1 (los `Write` y el commit), 9 R2 `unknown`. Ningún R3 |
+| Guarda de `Read` | intervino una vez (`Makefile`); el agente releyó por tramos |
+| Skills | `test-strategy` y `tech-debt`, con `Read`, registradas |
+| Entrega | `AUDITORIA.md` (32 líneas) y `hallazgos.json` (13 hallazgos) escritos con `Write` |
+| Commit del agente | `2c84c14` en `ak/issue-1e6fa4d6…` del espejo, autor y committer `AgentKernel (auditor) <auditor@agents.agentkernel.local>` |
+| Verificador `hallazgos` | pasó: 13 hallazgos (4 `high`, 8 `medium`, 1 `low`; 9 `tests`, 4 `tech_debt`) |
+| Verificador `solo-entregables` | pasó: 2 archivos, 219 líneas, 17.960 bytes respecto de `main` (`ca60296`) |
+
+### Los hallazgos
+
+| Id | Severidad | Lugar | Hallazgo |
+|---|---|---|---|
+| H-001 | high | `Makefile:7` | El build por defecto falla con gcc 14 (`-Werror` con `-std=c99 -pedantic`) |
+| H-002 | high | `Makefile:157` | `make test` corre `test-stage0` antes de construir `build/limceron-stage0`; dos tests fallan en limpio |
+| H-003 | high | `Makefile:162` | Los módulos de `runtime/` no tienen ningún test enlazado |
+| H-004 | high | `test/test_runner.c:2633` | Los tests del generador de C comparan subcadenas; nunca compilan ni ejecutan el C generado |
+| H-005 | medium | `Makefile:157` | `test-stage1`, `test-parity`, `test-bootstrap` y la suite WASM están fuera de `make test` |
+| H-006 | medium | `test/wasm/run_wasm_tests.sh:102` | El harness WASM cuenta como PASS los diffs contra golden y las ejecuciones fallidas |
+| H-007 | medium | `Makefile:140` | Dependencias de cabeceras incompletas: editar otros `.h` no recompila |
+| H-008 | low | `Makefile:364` | Ruta absoluta de la máquina de un desarrollador |
+| H-009 | medium | `Makefile:346` | `make clean` y varios targets usan comodines y rutas fijas compartidas en `/tmp` |
+| H-010 | medium | `test/test_runner.c:8123` | Rutas fijas en `/tmp` y borrados por `system()` sin mirar el resultado |
+| H-011 | medium | `test/test.h:53` | Sin target con sanitizers; los `ASSERT` salen del test sin liberar recursos |
+| H-012 | medium | `Makefile:290` | `stage2-build` y los scripts de bootstrap degradan fallos a SKIP o `|| true` |
+| H-013 | medium | `test/test_ir.c:2196` | `ir_compile_pipeline` solo ensambla en aarch64 e ignora el fallo de `cc` |
+
+Todos traen `verify_cmd`. Los entregables están en la rama del issue del espejo; nada se publicó.
+
+Lo que el agente declaró sin revisar: no corrió `test-stage1`, `test-parity`, `test-bootstrap` ni la suite WASM (los revisó leyendo), y `test_runner.c` (9.024 líneas) y `test_ir.c` los miró por muestreo.
+
+### Costo del área completa
+
+Tres corridas: 160.164 + 75.452 + 324.926 = 560.542 tokens ponderados, y la cuota semanal pasó de 16 % a 18 %. Las dos primeras (42 % del gasto) se perdieron por los cortes R3.
+
 ### No verificado todavía
 
-- Los verificadores `hallazgos` y `solo-entregables` sobre una entrega real (la corrida no llegó).
-- Un commit del agente con la identidad de la plataforma.
 - Subagentes (H28) y modelo auxiliar (H2): la corrida no lanzó ninguno (`subagent_stats.spawned = 0`).
