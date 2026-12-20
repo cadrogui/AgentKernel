@@ -59,9 +59,42 @@ Comprobado después con el PDP local: el mismo texto escrito con `Write` en `/wo
 3. **No usó `Read`, `Grep` ni `Glob`.** Todo fue `Bash` (`cat`, `sed -n`, `grep`). Fue barato en turnos (varios comandos por llamada) y RTK recortó la salida, pero la guarda de `Read` no intervino nunca y el `Makefile` entró entero al contexto.
 4. **Turnos.** El worker contó 12 y la CLI 14. Sin efecto práctico; queda anotado.
 
+## Área "tests y build", segunda corrida (2026-12-20)
+
+Entre las dos corridas entró T-10d (charter: entregables con `Write`, compilar en una copia bajo `/tmp` sin borrar, skills con `Read`). La aprobación de la primera venció a la hora (`approval.expired`, issue `blocked` con `approval_denied`), el coordinador reabrió el issue con un comentario (`akctl issue reopen --comment`) y corrió el worker con tope 2.
+
+La corrida duró 11 segundos y se cortó igual, por otro R3: el agente copió el repo a `/tmp/aud/r` y, en el mismo comando, borró de forma recursiva el `.git` de esa copia antes de compilar.
+
+| Dato | Valor |
+|---|---|
+| Corrida | `ff7da7c4-7ee6-4f3a-a93b-5c74f5b97070`, `fresh`, motivo del reencolado "reapertura por un humano", resultado `awaiting_approval` |
+| `main` de AgentKernel | `c42f04b` (con T-10d) |
+| Turnos | 4 según el worker (10 según la CLI), 10,8 s |
+| Tokens | entrada 8, escritura de cache 32.067, lectura de cache 48.848, salida 1.285 |
+| Primer turno | escribió 9.805 tokens de prefijo y leyó 0: el charter cambió, así que el prefijo de la primera corrida no sirvió |
+| Ledger | 75.452 tokens ponderados; costo de lista 0,15 USD |
+| RTK | 9 comandos, 75,8 % de ahorro |
+| Cuota | 17 % de la ventana de 7 días |
+| PEP | 9 decisiones: 6 `Read` R0, 1 `Bash` R0, 1 `Bash` R2 `allow`, 1 `Bash` R3 `approval_required` |
+| Skills | `run_skill_loads` registró `test-strategy` y `tech-debt`, leídas completas con `Read` |
+| Guarda de `Read` | intervino una vez (`Makefile`, 432 líneas, tope 400); el agente releyó por tramos |
+
+### Qué mejoró con T-10d
+
+- Las skills se cargaron con `Read`, completas, y quedaron registradas.
+- El agente usó `Read` para los archivos del repo y la guarda de lectura funcionó como se diseñó.
+
+### Qué no alcanzó
+
+El charter y el cuerpo del issue prohíben los borrados recursivos y el agente hizo uno igual, sobre su copia descartable. La instrucción en el prompt no es una barrera: mientras un R3 del `auditor` termine la corrida y espere una hora a un humano, cualquier desliz del modelo cuesta la corrida entera.
+
+### Dos huecos de la plataforma que aparecieron
+
+1. **El comentario de la reapertura no llegó al agente.** `reopen_issue_with_key` guarda el comentario, pero el worker solo lo pone en L2 cuando el issue tenía una pregunta `AK-NEEDS-HUMAN` pendiente (`HumanExchange`). En una reapertura tras `approval_denied` el L2 dice "reapertura por un humano" y nada más (H49).
+2. **El handoff de un corte R3 sobrevive a la denegación.** Tras vencer la aprobación, el L2 del wake siguiente todavía trae `next_step: "si un humano la aprueba, repetir exactamente la misma acción"`. Después de un rechazo o un vencimiento debería decir que la acción no se aprobó (H50).
+
 ### No verificado todavía
 
 - Los verificadores `hallazgos` y `solo-entregables` sobre una entrega real (la corrida no llegó).
 - Un commit del agente con la identidad de la plataforma.
-- El wake posterior a una aprobación vencida y un `reopen` con comentario.
 - Subagentes (H28) y modelo auxiliar (H2): la corrida no lanzó ninguno (`subagent_stats.spawned = 0`).
