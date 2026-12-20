@@ -329,6 +329,18 @@ pub struct RecoveryReport {
     pub closed: Vec<RunId>,
 }
 
+/// Resumen del barrido de temporales `.save-*` y mantenimiento de espejos al arrancar el worker
+/// (ADR-0074 §2 y §4).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartupRepoMaintenance {
+    /// Cantidad de temporales `.save-<repo>-<run_id>` borrados en este arranque.
+    pub save_temps_removed: usize,
+    /// Repositorios cuyo espejo se compactó en este arranque.
+    pub mirrors_compacted: Vec<String>,
+    /// Fallas (candado ocupado, error de E/S o `git`) registradas sin impedir el arranque.
+    pub errors: usize,
+}
+
 pub struct Worker {
     config: WorkerConfig,
     /// Fuentes del paquete de incidente (E12-S2, ADR-0070).
@@ -362,6 +374,7 @@ pub struct Worker {
     /// Consumidor `planner` (E8-S4), si la planificación está activada (`AK_PLANNING_ROLE`).
     planner: Option<PlannerConsumer>,
     startup_recovery: RecoveryReport,
+    startup_repo_maintenance: StartupRepoMaintenance,
     /// `<host>:<AK_WORKSPACES_DIR>`: dónde viven los spools de este worker (N3). También es la
     /// etiqueta `ak.owner` de sus contenedores.
     spool_ref: String,
@@ -753,6 +766,7 @@ impl Worker {
             model_router,
             planner: config.planning.clone().map(PlannerConsumer::new),
             startup_recovery: RecoveryReport::default(),
+            startup_repo_maintenance: StartupRepoMaintenance::default(),
             spool_ref,
             docker,
             docker_owner,
@@ -784,6 +798,7 @@ impl Worker {
             );
         }
         worker.startup_recovery = worker.recover(true).await?;
+        worker.startup_repo_maintenance = worker.maintain_repos_on_startup().await;
         Ok(worker)
     }
 
@@ -801,6 +816,11 @@ impl Worker {
     /// Lo que recuperó el arranque (huérfanos, asientos del spool, corridas cerradas).
     pub fn startup_recovery(&self) -> &RecoveryReport {
         &self.startup_recovery
+    }
+
+    /// Resultado del barrido de temporales `.save-*` y mantenimiento de espejos al arrancar.
+    pub fn startup_repo_maintenance(&self) -> &StartupRepoMaintenance {
+        &self.startup_repo_maintenance
     }
 
     /// Reemplaza la invocación del driver (solo tests).
@@ -1286,6 +1306,190 @@ impl Worker {
             }
         }
         Ok(report)
+    }
+
+    /// Barrido de temporales `.save-<repo>-<run_id>` huérfanos y mantenimiento conservador de
+    /// espejos bare (ADR-0074 §2 y §4). Corre solo una vez al arrancar, después de
+    /// `recover(true)` para que toda corrida huérfana propia ya tenga `ended_at` fijado.
+    /// Ningún error ni vencimiento de plazo impide el arranque.
+    async fn maintain_repos_on_startup(&self) -> StartupRepoMaintenance {
+        let mut report = StartupRepoMaintenance::default();
+        let Some(repos_dir) = self.config.repos_dir.clone() else {
+            return report;
+        };
+        let entries: Vec<_> = self.config.repos.iter().cloned().collect();
+        if entries.is_empty() {
+            return report;
+        }
+        let repo_count = entries.len();
+        let timeout = self.config.repo_git_timeout;
+        let git_bin = self.config.repo_git_bin.clone();
+
+        for entry in entries {
+            let repo_name = entry.name.clone();
+            let repos_dir_c = repos_dir.clone();
+            let entry_c = entry.clone();
+            let sweep_deadline = Instant::now() + timeout;
+
+            let locked_and_candidates = tokio::task::spawn_blocking(move || {
+                let Some(locked) =
+                    repo::lock_existing_owner_dir(&repos_dir_c, &entry_c, timeout, sweep_deadline)?
+                else {
+                    return Ok::<_, repo::RepoMirrorError>(None);
+                };
+                let candidates = repo::list_save_temp_candidates(&locked.owner_dir, &locked.repo)?;
+                Ok(Some((locked, candidates)))
+            })
+            .await;
+
+            let (locked, candidates) = match locked_and_candidates {
+                Ok(Ok(Some(pair))) => pair,
+                Ok(Ok(None)) => continue,
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        repo = %repo_name,
+                        error = %err,
+                        "no se pudo tomar el candado ni listar temporales del repositorio al arrancar"
+                    );
+                    report.errors += 1;
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        repo = %repo_name,
+                        error = %err,
+                        "tarea de barrido de temporales interrumpida al arrancar"
+                    );
+                    report.errors += 1;
+                    continue;
+                }
+            };
+
+            // Con el candado del repo tomado, decidimos qué temporales ya no pueden estar en uso:
+            // solo corridas cerradas (`ended_at IS NOT NULL`, incluidas las huérfanas propias que
+            // `recover(true)` acaba de cerrar) o inexistentes en la base. Ante cualquier duda o
+            // error de base, se conserva el temporal.
+            let mut to_remove = Vec::new();
+            for (path, run_id) in candidates {
+                if Instant::now() >= sweep_deadline {
+                    tracing::warn!(
+                        repo = %repo_name,
+                        "venció el plazo consultando corridas en el barrido de temporales"
+                    );
+                    report.errors += 1;
+                    break;
+                }
+                let liveness = match self.pool.acquire().await {
+                    Ok(mut conn) => runs::liveness(&mut conn, run_id).await,
+                    Err(err) => Err(err.into()),
+                };
+                match liveness {
+                    Ok(Some(l)) if l.ended => to_remove.push((path, run_id)),
+                    Ok(None) => to_remove.push((path, run_id)),
+                    Ok(Some(_)) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            repo = %repo_name,
+                            run_id = %run_id,
+                            error = %err,
+                            "no se pudo consultar el estado de la corrida del temporal; se conserva"
+                        );
+                        report.errors += 1;
+                    }
+                }
+            }
+
+            let repo_name_c = repo_name.clone();
+            let git_bin_c = git_bin.clone();
+            let step = tokio::task::spawn_blocking(move || {
+                // `locked` permanece tomado durante todo el borrado y la compactación del espejo.
+                let mut removed = 0usize;
+                let mut errors = 0usize;
+                for (path, run_id) in to_remove {
+                    if Instant::now() >= sweep_deadline {
+                        tracing::warn!(
+                            repo = %repo_name_c,
+                            "venció el plazo borrando temporales de guardado al arrancar"
+                        );
+                        errors += 1;
+                        break;
+                    }
+                    match repo::remove_path_no_follow(&path) {
+                        Ok(()) => removed += 1,
+                        Err(err) => {
+                            errors += 1;
+                            tracing::warn!(
+                                repo = %repo_name_c,
+                                run_id = %run_id,
+                                error_kind = ?err.kind(),
+                                "no se pudo borrar temporal de guardado huérfano"
+                            );
+                        }
+                    }
+                }
+
+                let maint_deadline = Instant::now() + timeout;
+                let compacted = match repo::maintain_mirror_locked(
+                    &locked.mirror_path,
+                    &git_bin_c,
+                    timeout,
+                    maint_deadline,
+                ) {
+                    Ok(repo::MirrorMaintenanceOutcome::Compacted { before }) => {
+                        tracing::info!(
+                            repo = %repo_name_c,
+                            loose_before = before.loose_objects,
+                            packs_before = before.packs,
+                            "espejo compactado al arrancar"
+                        );
+                        true
+                    }
+                    Ok(
+                        repo::MirrorMaintenanceOutcome::Skipped(_)
+                        | repo::MirrorMaintenanceOutcome::Missing,
+                    ) => false,
+                    Err(err) => {
+                        errors += 1;
+                        tracing::warn!(
+                            repo = %repo_name_c,
+                            error = %err,
+                            "falló el mantenimiento del espejo al arrancar; el worker sigue"
+                        );
+                        false
+                    }
+                };
+                drop(locked);
+                (removed, compacted, errors)
+            })
+            .await;
+
+            match step {
+                Ok((removed, compacted, errors)) => {
+                    report.save_temps_removed += removed;
+                    report.errors += errors;
+                    if compacted {
+                        report.mirrors_compacted.push(repo_name);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        repo = %repo_name,
+                        error = %err,
+                        "tarea de mantenimiento del repositorio interrumpida al arrancar"
+                    );
+                    report.errors += 1;
+                }
+            }
+        }
+
+        tracing::info!(
+            repos = repo_count,
+            save_temps_removed = report.save_temps_removed,
+            mirrors_compacted = report.mirrors_compacted.len(),
+            errors = report.errors,
+            "mantenimiento de repositorios al arrancar"
+        );
+        report
     }
 
     /// Reconciliador (E3-S1): elimina los contenedores con la etiqueta `ak.owner` de este

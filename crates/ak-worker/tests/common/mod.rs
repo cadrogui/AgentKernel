@@ -81,6 +81,7 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         repos: ak_policy::repos::RepoRegistry::default(),
         repos_dir: None,
         repo_git_timeout: Duration::from_secs(300),
+        repo_git_bin: PathBuf::from("git"),
         worker_id: "worker-e2e".into(),
         tenant: TenantId::INTERNAL,
         claude_bin: drivers_fixtures().join("fake-claude"),

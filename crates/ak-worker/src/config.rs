@@ -264,6 +264,9 @@ pub struct WorkerConfig {
     /// Plazo total por llamada a `ensure_mirror` sobre el espejo (espera del candado y todas las
     /// operaciones `git`; `AK_REPO_GIT_TIMEOUT_SECS`, 300, 10..=3600; ADR-0074 §2).
     pub repo_git_timeout: Duration,
+    /// Binario `git` para el mantenimiento de espejos al arrancar (solo tests, sin variable de
+    /// entorno; por defecto `"git"`).
+    pub repo_git_bin: PathBuf,
 }
 
 impl WorkerConfig {
@@ -647,6 +650,7 @@ impl WorkerConfig {
             repos,
             repos_dir,
             repo_git_timeout,
+            repo_git_bin: PathBuf::from("git"),
             tools,
             own_loop,
             resume_max_context_tokens,

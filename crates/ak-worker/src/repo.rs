@@ -22,12 +22,24 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ak_domain::IssueId;
+use ak_domain::{IssueId, RunId};
 use ak_policy::repos::{RepoEntry, RepoOrigin};
 use rustix::process::{Pid, test_kill_process_group};
+use uuid::Uuid;
 
 /// Tope de bytes conservados del final de stderr en [`RepoMirrorError::GitFailed`].
 pub const MAX_STDERR_BYTES: usize = 2048;
+
+/// Umbral de objetos sueltos (`count` de `git count-objects -v`) a partir del cual se compacta
+/// el espejo al arrancar el worker. Cada guardado y sincronización pequeña deja pocos objetos
+/// sueltos (con `transfer.unpackLimit` por defecto en 100); 512 evita compactar en cada reinicio
+/// y acota la acumulación de archivos e inodos antes de degradar el espejo.
+pub const MIRROR_MAINTENANCE_LOOSE_OBJECTS_THRESHOLD: u64 = 512;
+
+/// Umbral de archivos pack (`packs` de `git count-objects -v`) a partir del cual se compacta el
+/// espejo al arrancar (git usa 50 por defecto en `gc.autoPackLimit`; 32 es más conservador para
+/// mantener las búsquedas de objetos rápidas).
+pub const MIRROR_MAINTENANCE_PACKS_THRESHOLD: u64 = 32;
 
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -53,6 +65,53 @@ pub struct PreparedWorkspace {
     pub branch: String,
     /// Commit inicial al que apunta `HEAD` en el clon.
     pub head_commit: String,
+}
+
+/// Resultado del barrido de temporales `.save-<repo>-<run_id>` de un repositorio.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SaveTempSweepReport {
+    /// Corridas cuyos temporales huérfanos se borraron.
+    pub removed: Vec<RunId>,
+    /// Temporales conservados porque la corrida sigue abierta o no se pudo confirmar su estado.
+    pub kept: usize,
+    /// Errores al intentar borrar un temporal (registrados con `warn`; no frenan el arranque).
+    pub errors: usize,
+}
+
+/// Estadísticas de objetos del espejo informadas por `git count-objects -v`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MirrorObjectStats {
+    /// Objetos sueltos (`count`).
+    pub loose_objects: u64,
+    /// Cantidad de archivos pack (`packs`).
+    pub packs: u64,
+}
+
+impl MirrorObjectStats {
+    /// Indica si el espejo supera alguno de los umbrales de compactación al arrancar.
+    pub const fn needs_compaction(self) -> bool {
+        self.loose_objects >= MIRROR_MAINTENANCE_LOOSE_OBJECTS_THRESHOLD
+            || self.packs >= MIRROR_MAINTENANCE_PACKS_THRESHOLD
+    }
+}
+
+/// Resultado del mantenimiento conservador de un espejo bare al arrancar (ADR-0074 §2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirrorMaintenanceOutcome {
+    /// El espejo aún no existe en disco (no hubo primera sincronización).
+    Missing,
+    /// Los objetos sueltos y paquetes están por debajo del umbral; el espejo no se tocó.
+    Skipped(MirrorObjectStats),
+    /// El espejo se compactó con `git repack -A -d -q`.
+    Compacted { before: MirrorObjectStats },
+}
+
+/// Directorio de dueño y candado tomado para operar sobre un repositorio al arrancar.
+pub(crate) struct LockedRepoDir {
+    pub _lock: File,
+    pub owner_dir: PathBuf,
+    pub mirror_path: PathBuf,
+    pub repo: String,
 }
 
 /// Nombre canónico de la rama de trabajo de un issue (ADR-0074 §3).
@@ -224,6 +283,371 @@ pub fn prepare_run_workspace_with_git(
         let _ = std::fs::remove_dir_all(workdir);
     }
     result
+}
+
+/// Extrae el `RunId` de un nombre de entrada que cumple exactamente `.save-<repo>-<uuid>`
+/// (UUID canónico en minúsculas con guiones, 36 caracteres).
+///
+/// La comparación de `<repo>` es literal y el sufijo UUID de longitud fija evita ambigüedad
+/// entre repos con guion en el nombre (p. ej. `a` no coincide con `.save-a-b-<uuid>`).
+pub fn parse_save_temp_run_id(repo: &str, entry_name: &str) -> Option<RunId> {
+    let prefix = format!(".save-{repo}-");
+    let rest = entry_name.strip_prefix(&prefix)?;
+    if rest.len() != 36 {
+        return None;
+    }
+    let uuid = Uuid::parse_str(rest).ok()?;
+    if uuid.hyphenated().to_string() != rest {
+        return None;
+    }
+    Some(RunId::from_uuid(uuid))
+}
+
+/// Elimina `path` sin seguir enlaces simbólicos en ningún nivel (ni en la entrada raíz ni dentro
+/// de un árbol de directorios).
+///
+/// Si `path` es un enlace simbólico, quita solo el enlace dejando intacto su destino.
+pub fn remove_path_no_follow(path: &Path) -> std::io::Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() || !ft.is_dir() {
+        return match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        };
+    }
+
+    // Recorrido iterativo post-orden para vaciar subdirectorios reales antes de borrarlos,
+    // sin seguir nunca enlaces simbólicos ni depender de la profundidad de pila.
+    let mut stack: Vec<(PathBuf, bool)> = vec![(path.to_path_buf(), false)];
+    while let Some((dir, visited)) = stack.pop() {
+        if visited {
+            match std::fs::remove_dir(&dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+            continue;
+        }
+        let dir_meta = match std::fs::symlink_metadata(&dir) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+            match std::fs::remove_file(&dir) {
+                Ok(()) => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        // Si algún subdirectorio real quedó sin permiso de escritura (p. ej. 0500),
+        // rehabilitamos 0700 antes de listar y borrar sus entradas.
+        if dir_meta.permissions().mode() & 0o700 != 0o700 {
+            let _ = std::fs::set_permissions(&dir, Permissions::from_mode(0o700));
+        }
+        stack.push((dir.clone(), true));
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let entry_path = entry.path();
+            let entry_meta = match std::fs::symlink_metadata(&entry_path) {
+                Ok(m) => m,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            let eft = entry_meta.file_type();
+            if eft.is_symlink() || !eft.is_dir() {
+                match std::fs::remove_file(&entry_path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+            } else {
+                stack.push((entry_path, false));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Toma el candado `<repo>.lock` si `<repos_dir>/<dueño>` ya existe como directorio real.
+///
+/// Devuelve `Ok(None)` si el directorio del dueño no existe todavía (sin crear directorios ni
+/// archivos vacíos). Si existe como enlace simbólico o archivo, falla sin seguirlo.
+pub(crate) fn lock_existing_owner_dir(
+    repos_dir: &Path,
+    entry: &RepoEntry,
+    timeout: Duration,
+    deadline: Instant,
+) -> Result<Option<LockedRepoDir>, RepoMirrorError> {
+    let (owner, repo) = split_validated_name(&entry.name)?;
+    let owner_dir = repos_dir.join(owner);
+    match std::fs::symlink_metadata(&owner_dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(RepoMirrorError::Io {
+                operation: "stat_owner_dir",
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "el directorio de dueño no es un directorio real",
+                ),
+            });
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(RepoMirrorError::Io {
+                operation: "stat_owner_dir",
+                source,
+            });
+        }
+    }
+
+    let lock_path = owner_dir.join(format!("{repo}.lock"));
+    let lock = acquire_repo_lock(&lock_path, &entry.name, timeout, deadline)?;
+    let mirror_path = owner_dir.join(format!("{repo}.git"));
+    Ok(Some(LockedRepoDir {
+        _lock: lock,
+        owner_dir,
+        mirror_path,
+        repo: repo.to_owned(),
+    }))
+}
+
+/// Lista los temporales `.save-<repo>-<run_id>` presentes en `owner_dir`.
+///
+/// Solo devuelve entradas cuyo nombre cumple el patrón exacto; el resto se ignora.
+pub(crate) fn list_save_temp_candidates(
+    owner_dir: &Path,
+    repo: &str,
+) -> Result<Vec<(PathBuf, RunId)>, RepoMirrorError> {
+    let entries = std::fs::read_dir(owner_dir).map_err(|source| RepoMirrorError::Io {
+        operation: "read_owner_dir",
+        source,
+    })?;
+    let mut candidates = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| RepoMirrorError::Io {
+            operation: "read_owner_dir_entry",
+            source,
+        })?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if let Some(run_id) = parse_save_temp_run_id(repo, name) {
+            candidates.push((entry.path(), run_id));
+        }
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(candidates)
+}
+
+/// Barre los temporales `.save-<repo>-<run_id>` de `entry` bajo el candado del repo, borrando
+/// solo aquellos para los que `should_remove(run_id)` devuelve `true`.
+///
+/// Bloqueante (`std::fs`); pensada para tests directos o invocación desde `spawn_blocking`.
+pub fn sweep_save_temps<F>(
+    repos_dir: &Path,
+    entry: &RepoEntry,
+    timeout: Duration,
+    mut should_remove: F,
+) -> Result<SaveTempSweepReport, RepoMirrorError>
+where
+    F: FnMut(RunId) -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    let Some(locked) = lock_existing_owner_dir(repos_dir, entry, timeout, deadline)? else {
+        return Ok(SaveTempSweepReport::default());
+    };
+    let candidates = list_save_temp_candidates(&locked.owner_dir, &locked.repo)?;
+    let mut report = SaveTempSweepReport::default();
+    for (path, run_id) in candidates {
+        if Instant::now() >= deadline {
+            return Err(RepoMirrorError::Timeout {
+                operation: "sweep_save_temps",
+                timeout,
+            });
+        }
+        if !should_remove(run_id) {
+            report.kept += 1;
+            continue;
+        }
+        match remove_path_no_follow(&path) {
+            Ok(()) => report.removed.push(run_id),
+            Err(err) => {
+                report.errors += 1;
+                tracing::warn!(
+                    repo = %entry.name,
+                    run_id = %run_id,
+                    error = %err,
+                    "no se pudo borrar temporal de guardado huérfano"
+                );
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// Ejecuta el mantenimiento conservador del espejo de `entry` bajo el candado del repo,
+/// compactando solo si los objetos sueltos o los paquetes superan el umbral (ADR-0074 §2).
+///
+/// Bloqueante (`std::process`); pensada para llamarse desde `tokio::task::spawn_blocking`.
+pub fn maintain_mirror(
+    repos_dir: &Path,
+    entry: &RepoEntry,
+    timeout: Duration,
+) -> Result<MirrorMaintenanceOutcome, RepoMirrorError> {
+    maintain_mirror_with_git(repos_dir, entry, timeout, Path::new("git"))
+}
+
+/// Variante de [`maintain_mirror`] con binario `git` inyectable para tests (L-056).
+pub fn maintain_mirror_with_git(
+    repos_dir: &Path,
+    entry: &RepoEntry,
+    timeout: Duration,
+    git_bin: &Path,
+) -> Result<MirrorMaintenanceOutcome, RepoMirrorError> {
+    let deadline = Instant::now() + timeout;
+    let Some(locked) = lock_existing_owner_dir(repos_dir, entry, timeout, deadline)? else {
+        return Ok(MirrorMaintenanceOutcome::Missing);
+    };
+    maintain_mirror_locked(&locked.mirror_path, git_bin, timeout, deadline)
+}
+
+pub(crate) fn maintain_mirror_locked(
+    mirror_path: &Path,
+    git_bin: &Path,
+    timeout: Duration,
+    deadline: Instant,
+) -> Result<MirrorMaintenanceOutcome, RepoMirrorError> {
+    match std::fs::symlink_metadata(mirror_path) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(RepoMirrorError::Io {
+                operation: "stat_mirror",
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "el espejo no es un directorio real",
+                ),
+            });
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(MirrorMaintenanceOutcome::Missing);
+        }
+        Err(source) => {
+            return Err(RepoMirrorError::Io {
+                operation: "stat_mirror",
+                source,
+            });
+        }
+    }
+    let has_head = std::fs::symlink_metadata(mirror_path.join("HEAD"))
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false);
+    if !has_head {
+        return Ok(MirrorMaintenanceOutcome::Missing);
+    }
+
+    let mut git_dir_arg = OsString::from("--git-dir=");
+    git_dir_arg.push(mirror_path.as_os_str());
+
+    let count_out = run_git_bytes(
+        git_bin,
+        "count-objects",
+        "",
+        &[],
+        &[
+            OsStr::new("-c"),
+            OsStr::new("gc.auto=0"),
+            OsStr::new("-c"),
+            OsStr::new("maintenance.auto=false"),
+            git_dir_arg.as_os_str(),
+            OsStr::new("count-objects"),
+            OsStr::new("-v"),
+        ],
+        MAX_STDOUT_BYTES,
+        timeout,
+        deadline,
+    )?;
+    let stats = parse_count_objects(&String::from_utf8_lossy(&count_out.stdout))?;
+    if !stats.needs_compaction() {
+        return Ok(MirrorMaintenanceOutcome::Skipped(stats));
+    }
+
+    // Compactación conservadora: `-A` conserva objetos inalcanzables sueltos sin podarlos, `-d`
+    // elimina packs y sueltos ya incluidos en el nuevo pack; nunca `--prune=now` ni `--aggressive`
+    // ni `gc.pid` que pueda trabar arranques futuros si vence el plazo.
+    run_git_bytes(
+        git_bin,
+        "repack",
+        "",
+        &[],
+        &[
+            OsStr::new("-c"),
+            OsStr::new("gc.auto=0"),
+            OsStr::new("-c"),
+            OsStr::new("maintenance.auto=false"),
+            git_dir_arg.as_os_str(),
+            OsStr::new("repack"),
+            OsStr::new("-A"),
+            OsStr::new("-d"),
+            OsStr::new("-q"),
+        ],
+        MAX_STDOUT_BYTES,
+        timeout,
+        deadline,
+    )?;
+    Ok(MirrorMaintenanceOutcome::Compacted { before: stats })
+}
+
+fn parse_count_objects(stdout: &str) -> Result<MirrorObjectStats, RepoMirrorError> {
+    let mut loose_objects = None;
+    let mut packs = None;
+    for line in stdout.lines() {
+        let Some((key, raw_val)) = line.split_once(':') else {
+            continue;
+        };
+        let val = raw_val.trim();
+        match key.trim() {
+            "count" => {
+                loose_objects =
+                    Some(val.parse::<u64>().map_err(|_| RepoMirrorError::GitFailed {
+                        operation: "count-objects",
+                        exit_code: Some(0),
+                        stderr: "campo 'count' inválido en git count-objects -v".to_owned(),
+                    })?);
+            }
+            "packs" => {
+                packs = Some(val.parse::<u64>().map_err(|_| RepoMirrorError::GitFailed {
+                    operation: "count-objects",
+                    exit_code: Some(0),
+                    stderr: "campo 'packs' inválido en git count-objects -v".to_owned(),
+                })?);
+            }
+            _ => {}
+        }
+    }
+    match (loose_objects, packs) {
+        (Some(loose_objects), Some(packs)) => Ok(MirrorObjectStats {
+            loose_objects,
+            packs,
+        }),
+        _ => Err(RepoMirrorError::GitFailed {
+            operation: "count-objects",
+            exit_code: Some(0),
+            stderr: "faltan campos 'count' o 'packs' en git count-objects -v".to_owned(),
+        }),
+    }
 }
 
 /// Ajusta los permisos de un directorio clonado para el contenedor Docker (usuario `agent`,
