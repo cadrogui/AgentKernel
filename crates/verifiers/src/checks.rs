@@ -118,6 +118,19 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// Verdadero si `dir` apunta a la raíz del directorio de trabajo (`.` o `./`), donde vive el
+/// `.home/` de la corrida en modo host (H44).
+fn is_workdir_root(dir: &str) -> bool {
+    dir.split('/').all(|part| part.is_empty() || part == ".")
+}
+
+/// Rutas bajo `.home/` en la raíz del directorio de trabajo (H44). No incluye `.home` exacto:
+/// en un diff de git solo un archivo regular, un enlace simbólico o un gitlink llevan ruta
+/// literal `.home`, y ninguno de esos puede quedar sin contar.
+fn is_root_home_child(path: &str) -> bool {
+    path.starts_with(".home/")
+}
+
 /// Diff entre la base fijada y lo que dejó el agente: el árbol de trabajo (incluye archivos
 /// nuevos sin commit) UNIDO al árbol de su `HEAD` (un cambio commiteado y después restaurado
 /// en el árbol de trabajo también cuenta, E8-S7).
@@ -227,6 +240,18 @@ impl DiffCheck {
             ));
             diffs.push_str(&format!("one '{sha}' '{commit}'\n"));
         }
+        // En la raíz del directorio de trabajo excluimos `.home/` si y solo si es un directorio
+        // real sin `.git` adentro: un enlace, un archivo o un repo anidado en `.home` SÍ se
+        // incluyen en el índice para que se cuenten (H44).
+        let ls_others = if is_workdir_root(&self.dir) {
+            "excl_home=''\n\
+             if [ -d \"$top/.home\" ] && [ ! -L \"$top/.home\" ] \
+             && [ ! -e \"$top/.home/.git\" ] && [ ! -L \"$top/.home/.git\" ]; then \
+             excl_home='--exclude=/.home/'; fi\n\
+             g ls-files -z --others --exclude-from=\"$d/exclude\" $excl_home > \"$d/new\""
+        } else {
+            "g ls-files -z --others --exclude-from=\"$d/exclude\" > \"$d/new\""
+        };
         format!(
             "set -e\n\
              cd -- '{dir}'\n\
@@ -253,7 +278,7 @@ impl DiffCheck {
              g cat-file blob '{sha}:.gitignore' > \"$d/exclude\"; fi\n\
              g read-tree '{sha}'\n\
              g add -u\n\
-             g ls-files -z --others --exclude-from=\"$d/exclude\" > \"$d/new\"\n\
+             {ls_others}\n\
              if [ -s \"$d/new\" ]; then \
              g add --force --pathspec-from-file=\"$d/new\" --pathspec-file-nul; fi\n\
              emit() {{ printf 'ak-part %s %s\\n' \"$1\" \"$(wc -c < \"$2\" | tr -d ' ')\"; \
@@ -583,12 +608,15 @@ impl Verifier for DiffCheck {
                     }))
                 }
                 ExecStatus::Exited(Some(0)) => {
-                    let Some(diff) = DiffOutput::parse(&exec.stdout) else {
+                    let Some(mut diff) = DiffOutput::parse(&exec.stdout) else {
                         return self.unavailable(serde_json::json!({
                             "base_sha": sha,
                             "error": "salida del diff ilegible",
                         }));
                     };
+                    if is_workdir_root(&self.dir) {
+                        diff.exclude_root_home();
+                    }
                     match self.count_nested(ctx.sandbox, &diff, deadline, sha).await {
                         Ok(nested) => self.evaluate(&diff, &nested, sha, &pushed),
                         Err(result) => result,
@@ -756,6 +784,10 @@ impl DiffOutput {
             changes: changes.into_values().collect(),
             base_gitlinks: parse_gitlinks(part("links")?),
         })
+    }
+
+    fn exclude_root_home(&mut self) {
+        self.changes.retain(|c| !is_root_home_child(&c.path));
     }
 }
 
@@ -1103,5 +1135,28 @@ mod tests {
             parse_numstat(b"1\t2\ta\tb.txt\x00"),
             vec![("a\tb.txt".to_owned(), 3, false)]
         );
+    }
+
+    #[test]
+    fn root_home_exclusion_only_drops_children_of_root_home() {
+        assert!(is_workdir_root("."));
+        assert!(is_workdir_root("./"));
+        assert!(!is_workdir_root("sub"));
+        assert!(!is_workdir_root("./sub"));
+
+        assert!(is_root_home_child(".home/session.json"));
+        assert!(is_root_home_child(".home/.claude/projects/x"));
+        assert!(!is_root_home_child(".home"));
+        assert!(!is_root_home_child(".homework"));
+        assert!(!is_root_home_child("sub/.home/session.json"));
+
+        let numstat = b"5\t0\t.home/a.txt\x00\
+                        2\t0\t.home\x00\
+                        1\t0\t.homework\x00\
+                        3\t0\tsub/.home/b.txt\x00";
+        let mut out = output(numstat, b"", b"", b"");
+        out.exclude_root_home();
+        let kept: Vec<&str> = out.changes.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(kept, vec![".home", ".homework", "sub/.home/b.txt"]);
     }
 }

@@ -84,6 +84,10 @@ pub struct RunRecord {
     pub last_activity_at: Option<DateTime<Utc>>,
     /// Nombre de la última herramienta pedida, nunca su entrada.
     pub current_tool: Option<String>,
+    /// Repositorio gestionado del clon de la corrida (`dueño/repo`, ADR-0074).
+    pub workspace_repo: Option<String>,
+    /// Commit (40 hexadecimales) guardado en el espejo al cerrar la corrida (ADR-0074 §4).
+    pub saved_commit: Option<String>,
 }
 
 /// Cómo terminó una corrida: resultado, momento y estado del issue al cerrarla.
@@ -1029,7 +1033,7 @@ async fn lock_state(conn: &mut PgConnection, id: RunId) -> Result<RunState, Stor
 pub(crate) const COLUMNS: &str =
     "id, tenant_id, job_id, issue_id, role, worker_id, state::text AS state,
     issue_state_at_start::text AS issue_state_at_start, progressed, started_at, ended_at,
-    outcome::text AS outcome, last_activity_at, current_tool";
+    outcome::text AS outcome, last_activity_at, current_tool, workspace_repo, saved_commit";
 
 pub(crate) fn decode(row: &sqlx::postgres::PgRow) -> Result<RunRecord, StoreError> {
     let state: String = row.try_get("state")?;
@@ -1050,6 +1054,8 @@ pub(crate) fn decode(row: &sqlx::postgres::PgRow) -> Result<RunRecord, StoreErro
         outcome: outcome.as_deref().map(RunOutcome::parse).transpose()?,
         last_activity_at: row.try_get("last_activity_at")?,
         current_tool: row.try_get("current_tool")?,
+        workspace_repo: row.try_get("workspace_repo")?,
+        saved_commit: row.try_get("saved_commit")?,
     })
 }
 

@@ -1394,6 +1394,13 @@ fn render_cache(d: &RunCacheDiagnosis) -> String {
     out
 }
 
+fn short_sha(sha: &str) -> &str {
+    match sha.char_indices().nth(12) {
+        Some((i, _)) => &sha[..i],
+        None => sha,
+    }
+}
+
 fn run_line(r: &Run) -> String {
     let tool = r
         .current_tool
@@ -1401,8 +1408,14 @@ fn run_line(r: &Run) -> String {
         .filter(|_| r.ended_at.is_none())
         .map(|t| format!(" [{t}]"))
         .unwrap_or_default();
+    let saved = match (r.workspace_repo.as_deref(), r.saved_commit.as_deref()) {
+        (Some(repo), Some(commit)) => format!("  {repo}@{}", short_sha(commit)),
+        (Some(repo), None) => format!("  {repo}"),
+        (None, Some(commit)) => format!("  commit {}", short_sha(commit)),
+        (None, None) => String::new(),
+    };
     format!(
-        "  {}  issue {}  {:<9} {:<9}{tool} {:<14}",
+        "  {}  issue {}  {:<9} {:<9}{tool} {:<14}{saved}",
         r.id,
         short(r.issue_id),
         r.role,

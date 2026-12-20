@@ -1997,3 +1997,60 @@ default_branch = "main"
         bad.stderr
     );
 }
+
+/// T-09e (H42 punto 4): `akctl runs` muestra el repo y el commit guardado abreviado a 12
+/// caracteres cuando existen, y con `--json` entrega ambos campos completos (o `null`).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn runs_show_saved_commit_and_workspace_repo(test_pool: PgPool) {
+    let pool = own_pool(test_pool).await;
+    let env = Env::new(&pool).await;
+    let (_issue_saved, run_saved) = leased_with_run(&pool, env.tenant, "con commit").await;
+    let (_issue_plain, run_plain) = leased_with_run(&pool, env.tenant, "sin commit").await;
+    let sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+    {
+        let mut conn = pool.acquire().await.unwrap();
+        runs::set_workspace_repo(&mut conn, RunId::from_uuid(run_saved), "acme/limceron")
+            .await
+            .unwrap();
+        runs::set_saved_commit(&mut conn, RunId::from_uuid(run_saved), sha)
+            .await
+            .unwrap();
+    }
+
+    let read = env.key("ana", &[Scope::Read]).await;
+    let text = env.api(Some(&read), &["runs"]).await;
+    let stdout = &text.expect(EXIT_OK).stdout;
+    let saved_line = stdout
+        .lines()
+        .find(|l| l.contains(&run_saved.to_string()))
+        .expect("línea de la corrida con commit guardado");
+    assert!(
+        saved_line.contains("acme/limceron@a1b2c3d4e5f6"),
+        "línea: {saved_line}"
+    );
+    assert!(
+        !saved_line.contains(sha),
+        "el texto debe abreviar a 12 caracteres: {saved_line}"
+    );
+    let plain_line = stdout
+        .lines()
+        .find(|l| l.contains(&run_plain.to_string()))
+        .expect("línea de la corrida sin commit guardado");
+    assert!(!plain_line.contains('@'), "línea: {plain_line}");
+
+    let json = env.api(Some(&read), &["runs", "--json"]).await;
+    let items = json.expect(EXIT_OK).json();
+    let arr = items.as_array().unwrap();
+    let saved_item = arr
+        .iter()
+        .find(|r| r["id"] == run_saved.to_string())
+        .unwrap();
+    assert_eq!(saved_item["workspace_repo"], "acme/limceron");
+    assert_eq!(saved_item["saved_commit"], sha);
+    let plain_item = arr
+        .iter()
+        .find(|r| r["id"] == run_plain.to_string())
+        .unwrap();
+    assert!(plain_item["workspace_repo"].is_null(), "{plain_item}");
+    assert!(plain_item["saved_commit"].is_null(), "{plain_item}");
+}

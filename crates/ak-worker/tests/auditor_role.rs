@@ -97,16 +97,12 @@ fn git_ok(dir: &Path, args: &[&str]) -> String {
 fn init_c_origin_repo(dir: &Path) {
     std::fs::create_dir_all(dir.join("src")).unwrap();
     git_ok(dir, &["init", "-q", "-b", "main"]);
-    // En modo host `HOME` es `<workdir>/.home` y `fake-claude` guarda la sesión ahí; `DiffCheck`
-    // no excluye `.home/` (a diferencia de `repo_save`), así que lo ignoramos en el commit base
-    // del repo de prueba para que `solo-entregables` (`max_files = 2`) cuente solo los entregables.
-    std::fs::write(dir.join(".gitignore"), ".home/\n").unwrap();
     std::fs::write(
         dir.join("src/parser.c"),
         "int parse(const char *s) {\n    return s != 0;\n}\n",
     )
     .unwrap();
-    git_ok(dir, &["add", ".gitignore", "src/parser.c"]);
+    git_ok(dir, &["add", "src/parser.c"]);
     git_ok(dir, &["commit", "-q", "-m", "inicial"]);
 }
 

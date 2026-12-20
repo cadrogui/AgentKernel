@@ -316,6 +316,10 @@ pub struct Run {
     pub last_activity_at: Option<DateTime<Utc>>,
     /// Nombre de la última herramienta pedida; nunca su entrada.
     pub current_tool: Option<String>,
+    /// Repositorio gestionado del clon de la corrida (`dueño/repo`, ADR-0074); `null` sin repo.
+    pub workspace_repo: Option<String>,
+    /// Commit (40 hexadecimales) guardado en el espejo al cerrar la corrida (ADR-0074 §4).
+    pub saved_commit: Option<String>,
 }
 
 impl From<RunRecord> for Run {
@@ -334,6 +338,8 @@ impl From<RunRecord> for Run {
             ended_at: r.ended_at,
             last_activity_at: r.last_activity_at,
             current_tool: r.current_tool,
+            workspace_repo: r.workspace_repo,
+            saved_commit: r.saved_commit,
         }
     }
 }
