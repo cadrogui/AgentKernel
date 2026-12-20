@@ -13,6 +13,9 @@
 //   R2 en prod   -> allow solo para sre, con la obligación verifiers=[canary].
 //   R3           -> approval_required sin approval_id; con approval_id, allow
 //                   (la saga E6-S3 verifica que la aprobación ate el hash).
+//                   Para `auditor`, deny directo (`r3_not_allowed`), con o sin
+//                   approval_id: es un rol de solo lectura y un pedido de
+//                   aprobación le corta la corrida.
 // Lo que ningún permit cubre es deny (motivo `no_permit`).
 //
 // Anotaciones que lee el PDP:
@@ -81,4 +84,17 @@ forbid (
     action == AgentKernel::Action::"execute",
     resource
 )
-when { context.risk == 3 && !(context has approval_id) };
+when {
+    context.risk == 3 &&
+    !(context has approval_id) &&
+    principal != AgentKernel::Role::"auditor"
+};
+
+@id("r3-denied-auditor")
+@reason("r3_not_allowed")
+forbid (
+    principal == AgentKernel::Role::"auditor",
+    action == AgentKernel::Action::"execute",
+    resource
+)
+when { context.risk == 3 };

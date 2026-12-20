@@ -12,3 +12,7 @@ Clases de riesgo R0–R3 clasificadas en código. R0–R2 corren en autonomía c
 - El control vive en la infraestructura (PEP + broker), no en el prompt: un prompt inyectado no puede saltarse R3.
 - Cambios en producción sin humano: el riesgo se gestiona con verificadores y rollback, y el gate del MVP mide la tasa de éxito.
 - La lista R3 es política y se puede ampliar por PR.
+
+## Enmienda (2026-12-20, T-10e)
+
+Un rol de solo lectura puede tener R3 como `deny` directo en la política, tenga o no `approval_id` (hoy solo `auditor`, mediante `r3-denied-auditor` con motivo `r3_not_allowed` y exclusión en `r3-requires-approval`). Es más estricto que pedir aprobación humana y evita que un falso positivo del clasificador o un desliz del modelo corte la corrida y deje el issue una hora en `waiting_approval`. Generalizarlo a otro rol es sumar el rol en Cedar, no introducir un mecanismo nuevo en código.

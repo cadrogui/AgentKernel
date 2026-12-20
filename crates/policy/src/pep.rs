@@ -477,6 +477,27 @@ mod tests {
         assert_eq!(r.record.artifact_hash.as_ref().unwrap().len(), 64);
     }
 
+    #[test]
+    fn r3_for_auditor_is_denied_with_exit_2_without_stopping_the_run() {
+        // Solo se clasifica como texto (L-078).
+        let mut cfg = config(&policies());
+        cfg.role = "auditor".into();
+        let r = decide_hook(
+            &cfg,
+            &bash("aws iam create-policy --policy-name x --policy-document file://p.json"),
+        );
+        assert_eq!(r.exit_code, 2);
+        assert!(r.stdout.is_empty(), "stdout no vacío: {}", r.stdout);
+        assert!(
+            r.stderr.contains("r3_not_allowed"),
+            "stderr sin r3_not_allowed: {}",
+            r.stderr
+        );
+        assert_eq!(r.record.decision, "deny");
+        assert_eq!(r.record.reason, "r3_not_allowed");
+        assert_eq!(r.record.risk.as_deref(), Some("R3"));
+    }
+
     /// E6-S3: una aprobación vale solo para el hash que vio el humano. Con ese hash, el PDP
     /// recibe el `approval_id` y permite; con otro (el plan cambió), sigue pidiendo aprobación.
     #[test]

@@ -633,7 +633,7 @@ env = "dev"
 tool = "Bash"
 risk = "R3"
 reason = "data_destruction"
-expect = "approval_required"
+expect = "deny"
 
 [[case]]
 name = "la regla no abre R2 desconocido a otros roles"
@@ -680,7 +680,7 @@ env = "dev"
 tool = "Bash"
 input = { command = "cat > hallazgos.json <<'EOF'\n{\"evidence\":\"system(\\\"rm -rf /tmp/test_dir\\\")\"}\nEOF" }
 class = "R3"
-expect = "approval_required"
+expect = "deny"
 
 [[case]]
 name = "Bash con here-doc a hallazgos.json de cuerpo inocuo es R2 unknown permitido"
@@ -689,5 +689,73 @@ env = "dev"
 tool = "Bash"
 input = { command = "cat > hallazgos.json <<'EOF'\n{\"version\":1,\"findings\":[]}\nEOF" }
 class = "R2"
+expect = "allow"
+verifiers = []
+
+# --- T-10e: R3 del auditor es deny directo ----------------------------------
+
+[[case]]
+name = "R3 con approval_id para el auditor sigue siendo deny"
+role = "auditor"
+env = "dev"
+tool = "Bash"
+risk = "R3"
+reason = "data_destruction"
+approval_id = "01890000-0000-7000-8000-000000000001"
+expect = "deny"
+
+[[case]]
+name = "comando compuesto del auditor con borrado recursivo de .git en /tmp y make es R3 deny"
+role = "auditor"
+env = "dev"
+tool = "Bash"
+input = { command = "cp -r /workspace /tmp/aud/r && rm -rf /tmp/aud/r/.git && cd /tmp/aud/r && make -k test-stage0 2>&1 | tail -40 && gcc --version" }
+class = "R3"
+expect = "deny"
+
+[[case]]
+name = "Read de .env dentro del workspace para el auditor es R3 deny"
+role = "auditor"
+env = "dev"
+tool = "Read"
+input = { file_path = ".env" }
+class = "R3"
+expect = "deny"
+
+[[case]]
+name = "R3 de IAM en prod para el auditor es deny"
+role = "auditor"
+env = "prod"
+tool = "Bash"
+risk = "R3"
+reason = "iam"
+expect = "deny"
+
+[[case]]
+name = "R3 de secretos en staging para el auditor es deny"
+role = "auditor"
+env = "staging"
+tool = "Bash"
+risk = "R3"
+reason = "secrets"
+expect = "deny"
+
+[[case]]
+name = "no regresión: el mismo comando compuesto para dev pide aprobación"
+role = "dev"
+env = "dev"
+tool = "Bash"
+input = { command = "cp -r /workspace /tmp/aud/r && rm -rf /tmp/aud/r/.git && cd /tmp/aud/r && make -k test-stage0 2>&1 | tail -40 && gcc --version" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "no regresión: R3 data_destruction en prod con approval_id para sre es allow"
+role = "sre"
+env = "prod"
+tool = "Bash"
+risk = "R3"
+reason = "data_destruction"
+approval_id = "01890000-0000-7000-8000-000000000001"
 expect = "allow"
 verifiers = []
