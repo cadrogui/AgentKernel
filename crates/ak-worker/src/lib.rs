@@ -31,10 +31,10 @@ use ak_context::{
     TokenEstimator, ToolPlan, ToolSearch, WakeContext,
 };
 use ak_domain::{
-    ApprovalId, CacheTtl, CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind,
-    EventSource, IssueId, IssueState, PreviousOutcome, PreviousRun, RawRef, RiskClass, RunId,
-    SessionDecision, SessionInputs, SessionPlan, Subject, TenantId, WakeCause, decide_session,
-    valid_session_ref,
+    ApprovalId, ApprovalState, CacheTtl, CanonicalEvent, CorrelationId, DedupeKey, EventId,
+    EventKind, EventSource, IssueId, IssueState, PreviousOutcome, PreviousRun, RawRef, RiskClass,
+    RunId, SessionDecision, SessionInputs, SessionPlan, Subject, TenantId, WakeCause,
+    decide_session, valid_session_ref,
 };
 use ak_drivers::{
     BudgetGate, CHECKPOINT_MAX_CHARS, CacheBreakpoints, CancelFlag, Capabilities, Checkpoint,
@@ -3103,7 +3103,25 @@ impl Worker {
         let previous_handoff = match &plan.decision {
             SessionDecision::Resume { .. } => None,
             SessionDecision::Fresh if !cause.carries_handoff() => None,
-            SessionDecision::Fresh => previous.and_then(|p| p.handoff).map(handoff_for_l2),
+            SessionDecision::Fresh => match previous {
+                Some(p) => match p.handoff {
+                    Some(handoff) => {
+                        let unapproved = if cause != WakeCause::ApprovalGranted
+                            && p.outcome == Some(runs::RunOutcome::AwaitingApproval)
+                        {
+                            let mut conn = self.pool.acquire().await?;
+                            approvals::state_for_run(&mut conn, p.id)
+                                .await?
+                                .and_then(UnapprovedOutcome::from_state)
+                        } else {
+                            None
+                        };
+                        Some(handoff_for_l2(handoff, unapproved))
+                    }
+                    None => None,
+                },
+                None => None,
+            },
         };
         Ok(SessionSetup {
             plan,
@@ -3328,7 +3346,8 @@ impl Worker {
         // La pregunta de `AK-NEEDS-HUMAN` entra solo si esta reapertura la contesta: la corrida
         // anterior terminó con el marcador. `needs_human_question` no se borra al reabrir, así
         // que una reapertura por otro bloqueo no puede mostrar una pregunta vieja (QA de E7-S5).
-        let answers_needs_human = job.requeue_reason == Some(issues::RequeueReason::Reopen)
+        let is_reopen = job.requeue_reason == Some(issues::RequeueReason::Reopen);
+        let answers_needs_human = is_reopen
             && runs::previous_driver_outcome(&mut conn, lease.issue_id, lease.run_id)
                 .await?
                 .as_deref()
@@ -3419,6 +3438,25 @@ impl Worker {
             )
             .await;
         }
+        let human_exchange = match &issue.needs_human_question {
+            Some(question) if answers_needs_human => Some(HumanExchange {
+                question: question.clone(),
+                answer: issue.human_answer.clone(),
+            }),
+            _ => None,
+        };
+        // Comentario humano al reabrir sin pregunta `AK-NEEDS-HUMAN` previa (T-10f, H49): nunca
+        // en wakes que no son por `Reopen` y nunca duplicando `human_exchange`.
+        let reopen_comment = if is_reopen && human_exchange.is_none() {
+            issue
+                .human_answer
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(str::to_owned)
+        } else {
+            None
+        };
         let wake = WakeContext {
             incident,
             memory: memory_run.map(|m| m.snapshot.pointer()),
@@ -3442,13 +3480,8 @@ impl Worker {
             events,
             rejected_project_fields: rejected,
             // Solo en el wake que sigue a una reapertura humana (ADR-0034 §4).
-            human_exchange: match &issue.needs_human_question {
-                Some(question) if answers_needs_human => Some(HumanExchange {
-                    question: question.clone(),
-                    answer: issue.human_answer.clone(),
-                }),
-                _ => None,
-            },
+            human_exchange,
+            reopen_comment,
         };
         let compiled = self.compiler.compile(role, pinned, &project, &wake);
         match &compiled {
@@ -4541,9 +4574,58 @@ struct SessionSetup {
     previous_handoff: Option<String>,
 }
 
+/// Resultado no aprobado de una solicitud R3 de la corrida anterior (T-10f, H50): sirve para
+/// ajustar `next_step` al armar L2 sin reescribir `runs.handoff` (escritura única).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnapprovedOutcome {
+    Rejected,
+    Expired,
+}
+
+impl UnapprovedOutcome {
+    const fn from_state(state: ApprovalState) -> Option<Self> {
+        match state {
+            ApprovalState::Rejected => Some(Self::Rejected),
+            ApprovalState::Expired => Some(Self::Expired),
+            ApprovalState::Requested
+            | ApprovalState::Approved
+            | ApprovalState::Superseded
+            | ApprovalState::Consumed => None,
+        }
+    }
+
+    const fn next_step(self) -> &'static str {
+        match self {
+            Self::Rejected => {
+                "la acción R3 solicitada no fue aprobada (rechazada por un humano); no repetirla: \
+                 buscar otra vía o explicar el bloqueo"
+            }
+            Self::Expired => {
+                "la acción R3 solicitada no fue aprobada (la solicitud venció sin decisión); no \
+                 repetirla: buscar otra vía o explicar el bloqueo"
+            }
+        }
+    }
+}
+
 /// El handoff guardado, en JSON compacto y sin los ids (no le sirven al agente). Ya se acotó a
-/// 2.000 tokens al guardarlo.
-fn handoff_for_l2(mut handoff: serde_json::Value) -> String {
+/// 2.000 tokens al guardarlo; si se ajusta `next_step` tras un rechazo o vencimiento R3 (T-10f,
+/// H50), se vuelve a acotar con [`ak_drivers::Handoff::fit`].
+fn handoff_for_l2(mut handoff: serde_json::Value, unapproved: Option<UnapprovedOutcome>) -> String {
+    if let Some(outcome) = unapproved {
+        let next_step = outcome.next_step().to_owned();
+        if let Ok(mut parsed) = serde_json::from_value::<ak_drivers::Handoff>(handoff.clone()) {
+            parsed.next_step = next_step;
+            parsed.fit(ak_drivers::HANDOFF_MAX_TOKENS, |text| {
+                HeuristicEstimator.estimate(text)
+            });
+            if let Ok(json) = serde_json::to_value(&parsed) {
+                handoff = json;
+            }
+        } else if let Some(map) = handoff.as_object_mut() {
+            map.insert("next_step".to_owned(), serde_json::Value::String(next_step));
+        }
+    }
     if let Some(map) = handoff.as_object_mut() {
         map.remove("issue_id");
         map.remove("run_id");

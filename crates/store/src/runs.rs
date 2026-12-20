@@ -376,6 +376,7 @@ pub struct PreviousRunRecord {
     pub workspace_run_id: RunId,
     pub session_ref: Option<String>,
     pub ended_at: DateTime<Utc>,
+    pub outcome: Option<RunOutcome>,
     pub driver_outcome: Option<String>,
     pub l0_hash: Option<String>,
     pub profile: Option<String>,
@@ -394,8 +395,8 @@ pub async fn previous_for_issue(
 ) -> Result<Option<PreviousRunRecord>, StoreError> {
     let row = sqlx::query(
         "SELECT r.id, COALESCE(r.workspace_run_id, r.id) AS workspace_run_id, r.session_ref,
-                r.ended_at, r.driver_outcome, r.l0_hash, r.profile->>'name' AS profile,
-                r.handoff, r.context_tokens,
+                r.ended_at, r.outcome::text AS outcome, r.driver_outcome, r.l0_hash,
+                r.profile->>'name' AS profile, r.handoff, r.context_tokens,
                 EXISTS (SELECT 1 FROM ledger_entries l
                         WHERE l.run_id = r.id AND l.cache_write_ttl = '1h'
                           AND l.cache_write_tokens > 0) AS wrote_1h_cache
@@ -408,11 +409,13 @@ pub async fn previous_for_issue(
     .fetch_optional(conn)
     .await?;
     row.map(|row| {
+        let outcome: Option<String> = row.try_get("outcome")?;
         Ok(PreviousRunRecord {
             id: RunId::from_uuid(row.try_get("id")?),
             workspace_run_id: RunId::from_uuid(row.try_get("workspace_run_id")?),
             session_ref: row.try_get("session_ref")?,
             ended_at: row.try_get("ended_at")?,
+            outcome: outcome.as_deref().map(RunOutcome::parse).transpose()?,
             driver_outcome: row.try_get("driver_outcome")?,
             l0_hash: row.try_get("l0_hash")?,
             profile: row.try_get("profile")?,

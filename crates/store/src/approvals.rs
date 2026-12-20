@@ -335,6 +335,19 @@ pub async fn claim_for_run(
     rows.iter().map(decode).collect()
 }
 
+/// Estado de la solicitud de aprobación registrada por una corrida (1 a 1 por `run_id`).
+pub async fn state_for_run(
+    conn: &mut PgConnection,
+    run: RunId,
+) -> Result<Option<ApprovalState>, StoreError> {
+    let state: Option<String> =
+        sqlx::query_scalar("SELECT state::text FROM approvals WHERE run_id = $1")
+            .bind(run.as_uuid())
+            .fetch_optional(conn)
+            .await?;
+    state.as_deref().map(parse_state).transpose()
+}
+
 /// Edad en segundos de la solicitud pendiente más vieja (0 si no hay).
 pub async fn oldest_pending_age_secs(conn: &mut PgConnection) -> Result<f64, StoreError> {
     let age: Option<f64> = sqlx::query_scalar(

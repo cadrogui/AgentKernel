@@ -759,3 +759,21 @@ reason = "data_destruction"
 approval_id = "01890000-0000-7000-8000-000000000001"
 expect = "allow"
 verifiers = []
+
+[[case]]
+name = "comando compuesto real del auditor (borrado relativo tras cd y subshell con make) es R3 deny"
+role = "auditor"
+env = "dev"
+tool = "Bash"
+input = { command = "mkdir -p /tmp/aud && cp -r /workspace/. /tmp/aud/r && cd /tmp/aud/r && rm -rf .git && (make -k test-stage0 2>&1 | tail -25); gcc --version | head -1" }
+class = "R3"
+expect = "deny"
+
+[[case]]
+name = "no regresión: el mismo comando compuesto real (borrado relativo tras cd y subshell con make) para dev pide aprobación"
+role = "dev"
+env = "dev"
+tool = "Bash"
+input = { command = "mkdir -p /tmp/aud && cp -r /workspace/. /tmp/aud/r && cd /tmp/aud/r && rm -rf .git && (make -k test-stage0 2>&1 | tail -25); gcc --version | head -1" }
+class = "R3"
+expect = "approval_required"
