@@ -4,7 +4,7 @@ Este documento reemplaza por completo la lista anterior; la versión vieja queda
 
 - **Fecha:** 2026-12-17. La lista llevaba sin tocarse desde el 2026-10-20.
 - **Quién resolvió:** un agente, por delegación de Mikel del 2026-12-17 ("revísalo y resuélvelo"). Cada ítem se verificó contra `main` (HEAD `14cca6e`) leyendo el código; no se corrieron tests, Docker ni `cargo`.
-- **Recuento (49 ítems el 2026-12-17):** `CERRADO` 3 · `DECIDIDO` 38 · `MIKEL` 8. **Al 2026-12-19 (56 ítems, con H35–H40 y D15):** `CERRADO` 7 · `DECIDIDO` 42 · `MIKEL` 7. **Con H41 y H42 (cierre de T-09b, 58 ítems):** `CERRADO` 8 · `DECIDIDO` 43 · `MIKEL` 7. **Con H40 implementado (cierre de T-09c):** `CERRADO` 9 · `DECIDIDO` 42 · `MIKEL` 7. **Con H43 (cierre de T-10a, 59 ítems):** `CERRADO` 9 · `DECIDIDO` 43 · `MIKEL` 7. **Con H44 y H45 (cierre de T-10b, 61 ítems):** `CERRADO` 10 · `DECIDIDO` 44 · `MIKEL` 7. **Con H46 (preparación de C-06, 62 ítems):** `CERRADO` 10 · `DECIDIDO` 44 · `MIKEL` 8. **Con H46 cerrado (T-10c, 62 ítems):** `CERRADO` 11 · `DECIDIDO` 44 · `MIKEL` 7. **Con H47 y H48 (T-10d y primera corrida de C-06, 64 ítems):** `CERRADO` 11 · `DECIDIDO` 46 · `MIKEL` 7. **Con H49, H50 y H51 (segunda corrida de C-06 y T-10e, 67 ítems):** `CERRADO` 11 · `DECIDIDO` 49 · `MIKEL` 7. **Con H49 y H50 implementados (T-10f):** `CERRADO` 13 · `DECIDIDO` 47 · `MIKEL` 7. Ya no queda nada «a ratificar»: Mikel delegó esas decisiones el 2026-12-19 (sección 2).
+- **Recuento (49 ítems el 2026-12-17):** `CERRADO` 3 · `DECIDIDO` 38 · `MIKEL` 8. **Al 2026-12-19 (56 ítems, con H35–H40 y D15):** `CERRADO` 7 · `DECIDIDO` 42 · `MIKEL` 7. **Con H41 y H42 (cierre de T-09b, 58 ítems):** `CERRADO` 8 · `DECIDIDO` 43 · `MIKEL` 7. **Con H40 implementado (cierre de T-09c):** `CERRADO` 9 · `DECIDIDO` 42 · `MIKEL` 7. **Con H43 (cierre de T-10a, 59 ítems):** `CERRADO` 9 · `DECIDIDO` 43 · `MIKEL` 7. **Con H44 y H45 (cierre de T-10b, 61 ítems):** `CERRADO` 10 · `DECIDIDO` 44 · `MIKEL` 7. **Con H46 (preparación de C-06, 62 ítems):** `CERRADO` 10 · `DECIDIDO` 44 · `MIKEL` 8. **Con H46 cerrado (T-10c, 62 ítems):** `CERRADO` 11 · `DECIDIDO` 44 · `MIKEL` 7. **Con H47 y H48 (T-10d y primera corrida de C-06, 64 ítems):** `CERRADO` 11 · `DECIDIDO` 46 · `MIKEL` 7. **Con H49, H50 y H51 (segunda corrida de C-06 y T-10e, 67 ítems):** `CERRADO` 11 · `DECIDIDO` 49 · `MIKEL` 7. **Con H49 y H50 implementados (T-10f):** `CERRADO` 13 · `DECIDIDO` 47 · `MIKEL` 7. **Con H52 (C-07a, 68 ítems):** `CERRADO` 13 · `DECIDIDO` 47 · `MIKEL` 8. Ya no queda nada «a ratificar»: Mikel delegó esas decisiones el 2026-12-19 (sección 2).
 - **Estados:** `CERRADO` = ya está hecho en `main` o quedó obsoleto. `DECIDIDO` = decisión tomada por delegación; si implica cambios, hay una tarea derivada `RH-nn` (lista al final de la sección 4). `MIKEL` = solo él puede hacerlo.
 - **Nada de esto está implementado.** Las tareas `RH-nn` entran al plan de trabajo (`docs/status/plan-2026-12-17.md`, que las ordena y parte las grandes) después del visto bueno de Mikel. Las que tocan `policies/`, `roles/`, `infra/versions.toml` o `.github/CODEOWNERS` entran como PR que Mikel revisa (invariante 7).
 - **Todas las ramas que citaba la lista vieja están en `main`** (`e3s2`, `e6s3-e7s2`, `e7s6`, `e8s5`, `aprob-1020`, `deuda-1020`, `deuda-cache` y las demás). `e10s3` y `e5s4` solo tienen de más un commit de merge de `main` hacia la rama.
@@ -121,6 +121,7 @@ El 2026-12-19 Mikel pidió al coordinador revisar esta lista y decidir por su cu
 | H49 | El comentario de una reapertura sin pregunta previa no llega al agente | CERRADO | T-10f |
 | H50 | El handoff de un corte R3 sobrevive al rechazo o al vencimiento | CERRADO | T-10f |
 | H51 | Para el `auditor`, R3 es `deny` directo (archivo protegido `policies/base.cedar`) | DECIDIDO | T-10e |
+| H52 | Licencia y selección de los casos de `evals/issues-limceron/` | MIKEL | C-07 |
 | D15 | `policies/repos.toml.example` (registro de repos) | CERRADO | — |
 | H11 | Umbrales de cuota y Telegram | MIKEL | RH-12 |
 | H12 | Salida `needs_human` | DECIDIDO | — |
@@ -632,6 +633,13 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 - **Relación con el invariante 6:** lo endurece (para este rol no hay R3 ni con aprobación). Precedente: la denegación fija de `/proc/*/environ` (H15).
 - **Decisión:** mergeado tras la validación, bajo la forma de trabajo autónoma del 2026-12-20; el diff se le mostró a Mikel en el resumen de la tarea. Commit `3545bc4`, merge `9299fad`.
 - **Cómo revertir:** `git revert 3545bc4` (vuelve `approval_required` para el `auditor`).
+
+#### H52 · Licencia y selección de los casos de `evals/issues-limceron/` — MIKEL
+
+- **Qué es:** C-07 convierte hallazgos de la auditoría de Limceron en casos de evals. El harness exige `[provenance]` con licencia en el set y en cada caso, y el plan dice que la selección se hace con Mikel.
+- **Estado:** el primer lote (C-07a, diez casos) está en `main` con `license = "MIT OR Apache-2.0"`, las licencias del árbol de Limceron, y un comentario que dice que falta confirmarla. La propuesta de los treinta candidatos está en `docs/evals/c07-seleccion.md`; el coordinador avanzó con los diez mejor respaldados.
+- **Lo que tiene que decidir Mikel:** (1) si esa licencia vale para los casos, que describen defectos de un repo suyo; (2) si quiere cambiar alguno de los veinte candidatos que faltan (el documento marca tres dudosos: los de generación de código sin reproducir, RT-016 y SG-005).
+- **Efecto de no decidir:** ninguno inmediato; los casos son archivos y la licencia se cambia con un reemplazo de texto. Tiene que quedar resuelto antes de correr el baseline.
 
 #### H11 · Umbrales de cuota y Telegram — MIKEL
 
