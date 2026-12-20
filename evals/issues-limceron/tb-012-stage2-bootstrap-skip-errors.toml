@@ -1,0 +1,67 @@
+id = "tb-012-stage2-bootstrap-skip-errors"
+role = "dev"
+title = "stage2-build y los scripts de bootstrap degradan fallos a SKIP o || true y devuelven éxito"
+body = """
+El target `stage2-build` del `Makefile` envuelve las ejecuciones de `stage1-parser` y `stage1-codegen` con `|| true`, convierte los fallos de parseo, generación de código o compilación C en mensajes `SKIP` e imprime el resumen final sin devolver código de error cuando `s2_fail > 0`. Así, `make stage2-build` (y `make bootstrap`) puede terminar con código 0 aunque ningún componente se haya construido o varios hayan fallado. De forma similar, `stage1/test_bootstrap.sh` sale con código 0 siempre que `built_count > 0` aunque otros componentes hayan fallado (`FAIL > 0`) o se hayan saltado.
+
+Dónde ocurre:
+- `Makefile`: target `stage2-build` (uso de `|| true`, degradación a `SKIP` y ausencia de `exit 1` cuando `s2_fail > 0`).
+- `stage1/test_bootstrap.sh`: código de salida final y tratamiento de fallos/skips.
+
+Cómo reproducirlo:
+- Sustituir `build/stage1-parser` por un script que falle (`exit 1`) y ejecutar `make -o stage1-build -o runtime RT_OBJS= stage2-build`.
+- En el estado actual imprime `=== Stage 2: 0 built, 4 skipped ===` y termina con código 0.
+
+Resultado esperado:
+- `stage2-build` termina con código distinto de 0 si cualquier componente de Stage 2 falla (tanto si fallan los 4 como si falla solo una parte).
+- Cuando todos los componentes de Stage 2 se parsean, generan código y compilan correctamente, `stage2-build` termina con código 0.
+- `stage1/test_bootstrap.sh` no devuelve éxito cuando existen fallos (`FAIL > 0`) o componentes sin construir en modo estricto.
+"""
+verify_cmd = """set -e
+mkdir -p build
+cat <<'EOF' > build/stage1-parser
+#!/bin/sh
+exit 1
+EOF
+cat <<'EOF' > build/stage1-codegen
+#!/bin/sh
+exit 1
+EOF
+chmod +x build/stage1-parser build/stage1-codegen
+if make -o stage1-build -o runtime RT_OBJS= stage2-build; then
+    echo "FAIL: stage2-build devolvio 0 con los 4 componentes fallando" >&2
+    exit 1
+fi
+cat <<'EOF' > build/stage1-parser
+#!/bin/sh
+case "$LEX_FILE" in
+    *lexer.lceron) echo "(program (fn main))" ; exit 0 ;;
+    *) exit 1 ;;
+esac
+EOF
+cat <<'EOF' > build/stage1-codegen
+#!/bin/sh
+printf 'int main(void) { return 0; }\n' > "$1"
+EOF
+chmod +x build/stage1-parser build/stage1-codegen
+if make -o stage1-build -o runtime RT_OBJS= stage2-build; then
+    echo "FAIL: stage2-build devolvio 0 con fallo parcial (3 skipped)" >&2
+    exit 1
+fi
+cat <<'EOF' > build/stage1-parser
+#!/bin/sh
+echo "(program (fn main))"
+EOF
+chmod +x build/stage1-parser
+make -o stage1-build -o runtime RT_OBJS= stage2-build
+rm -f build/stage1-parser build/stage1-codegen build/stage2-*
+"""
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): tests-build H-012 (TB-012)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"

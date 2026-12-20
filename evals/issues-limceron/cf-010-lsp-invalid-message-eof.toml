@@ -1,0 +1,51 @@
+id = "cf-010-lsp-invalid-message-eof"
+role = "dev"
+title = "lsp_read_message trata mensajes inválidos o demasiado grandes como EOF y cierra el servidor"
+body = """
+En `src/lsp.c`, `lsp_read_message` devuelve `NULL` tanto ante fin de archivo real (`EOF`) como cuando falta la cabecera `Content-Length`, su valor es `<= 0` o supera `LSP_MAX_MSG_SIZE` (4 MB). En el bucle principal de `cmd_lsp`, recibir `NULL` se interpreta siempre como `EOF` y termina el servidor LSP (saliendo con código 1 sin haber recibido `shutdown`/`exit`) en lugar de descartar el mensaje inválido y continuar procesando el stream.
+
+Dónde ocurre:
+- `src/lsp.c`: funciones `lsp_read_message` y `cmd_lsp`.
+
+Cómo reproducirlo:
+- Compilar `build/limceron-lsp` con `make CFLAGS='-std=gnu99 -O2 -Wall -D_GNU_SOURCE' lsp`.
+- Enviar por `stdin` un mensaje con `Content-Length: 4194305` (mayor que 4 MB) seguido de su cuerpo de 4 194 305 bytes, y a continuación una secuencia LSP válida (`initialize`, `shutdown`, `exit`).
+- En el estado actual el servidor termina al leer el primer mensaje sin responder al `initialize`.
+
+Resultado esperado:
+- `lsp_read_message` y `cmd_lsp` distinguen `EOF` de un mensaje inválido o demasiado grande: al recibir un mensaje con `Content-Length` mayor que `LSP_MAX_MSG_SIZE` (o inválido/ausente), descartan los bytes del cuerpo correspondiente y continúan leyendo el stream.
+- Un mensaje `initialize` válido enviado después del mensaje inválido recibe su respuesta JSON-RPC con `"id":1` y `"capabilities"`, y el servidor cierra limpiamente con código 0 tras `shutdown` y `exit`.
+"""
+verify_cmd = '''set -e
+make CFLAGS='-std=gnu99 -O2 -Wall -D_GNU_SOURCE' lsp
+INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+SHUT='{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}'
+EXIT='{"jsonrpc":"2.0","method":"exit","params":null}'
+{
+    printf 'Content-Length: 4194305\r\n\r\n'
+    dd if=/dev/zero bs=4194305 count=1 2>/dev/null | tr '\0' ' '
+    printf 'Content-Length: %d\r\n\r\n%s' "${#INIT}" "$INIT"
+    printf 'Content-Length: %d\r\n\r\n%s' "${#SHUT}" "$SHUT"
+    printf 'Content-Length: %d\r\n\r\n%s' "${#EXIT}" "$EXIT"
+} | timeout 15 ./build/limceron-lsp > /tmp/v_cf010_out1.txt 2>/dev/null
+grep -q '"id":1' /tmp/v_cf010_out1.txt
+grep -q 'capabilities' /tmp/v_cf010_out1.txt
+{
+    printf 'Content-Length: 0\r\n\r\n'
+    printf 'Content-Length: %d\r\n\r\n%s' "${#INIT}" "$INIT"
+    printf 'Content-Length: %d\r\n\r\n%s' "${#SHUT}" "$SHUT"
+    printf 'Content-Length: %d\r\n\r\n%s' "${#EXIT}" "$EXIT"
+} | timeout 15 ./build/limceron-lsp > /tmp/v_cf010_out2.txt 2>/dev/null
+grep -q '"id":1' /tmp/v_cf010_out2.txt
+grep -q 'capabilities' /tmp/v_cf010_out2.txt
+rm -f /tmp/v_cf010_out1.txt /tmp/v_cf010_out2.txt
+'''
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): compilador-front H-010 (CF-010)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"

@@ -1,0 +1,60 @@
+id = "cf-008-import-parse-error-ignored"
+role = "dev"
+title = "Un import con errores de parseo se descarta y la compilación sigue con éxito"
+body = """
+En `src/main.c`, `resolve_imports` imprime un aviso por `stderr` y hace `continue` cuando un archivo importado tiene errores de parseo (`had_error || !imported`), no existe o falla al leerse, sin incrementar `imports->errors`. Además, `cmd_emit` ni siquiera comprueba `import_tracker.errors` tras llamar a `resolve_imports`. Como resultado, compilar o emitir un programa que importa un módulo con errores de sintaxis termina con éxito silenciosamente.
+
+Dónde ocurre:
+- `src/main.c`: función `resolve_imports` (ramas de archivo no encontrado, error de lectura y error de parseo) y sus llamadores (`cmd_emit`, `cmd_build`, etc.).
+
+Cómo reproducirlo:
+- Crear un módulo `broken.lceron` con un error de sintaxis y un `main.lceron` que haga `use broken` junto a una función `main` válida.
+- Ejecutar `./build/limceron-stage0 emit main.lceron -o /tmp/out.c`.
+- En el estado actual imprime `import: broken (parse error, skipping)` y sale con código 0.
+
+Resultado esperado:
+- Importar un módulo con errores de parseo (o que no se pudo leer/encontrar) se registra como error en `resolve_imports` y hace fallar la compilación/emisión con código de salida distinto de 0.
+- Importar un módulo válido sigue funcionando y emitiendo con código de salida 0.
+"""
+verify_cmd = """set -e
+make CFLAGS='-std=gnu99 -O2 -Wall -D_GNU_SOURCE' stage0
+mkdir -p /tmp/v_cf008
+cat <<'EOF' > /tmp/v_cf008/broken.lceron
+fn broken( -> { @@@ }
+EOF
+cat <<'EOF' > /tmp/v_cf008/main_bad.lceron
+use broken
+fn main() -> int {
+    return 0
+}
+EOF
+rm -f /tmp/v_cf008/out_bad.c
+if ./build/limceron-stage0 emit /tmp/v_cf008/main_bad.lceron -o /tmp/v_cf008/out_bad.c; then
+    echo "FAIL: emit devolvio 0 pese al error de parseo en modulo importado" >&2
+    rm -rf /tmp/v_cf008
+    exit 1
+fi
+cat <<'EOF' > /tmp/v_cf008/good.lceron
+pub fn helper() -> int {
+    return 1
+}
+EOF
+cat <<'EOF' > /tmp/v_cf008/main_ok.lceron
+use good
+fn main() -> int {
+    return helper()
+}
+EOF
+./build/limceron-stage0 emit /tmp/v_cf008/main_ok.lceron -o /tmp/v_cf008/out_ok.c
+test -s /tmp/v_cf008/out_ok.c
+rm -rf /tmp/v_cf008
+"""
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): compilador-front H-008 (CF-008)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"

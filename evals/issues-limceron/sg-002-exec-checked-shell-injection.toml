@@ -1,0 +1,106 @@
+id = "sg-002-exec-checked-shell-injection"
+role = "dev"
+title = "lcn_exec_checked valida solo la primera palabra y ejecuta el comando entero con system()"
+body = """
+En `runtime/access_control.c`, `lcn_exec_checked` extrae únicamente el primer token delimitado por espacios del comando para compararlo contra la lista de binarios permitidos de la política, pero a continuación pasa la cadena completa a `system(command)`. Cualquier comando compuesto con metacaracteres de shell (`;`, `&&`, `$(...)`, `|`, etc.) cuyo primer token esté permitido atraviesa la política y ejecuta comandos arbitrarios.
+
+Dónde ocurre:
+- `runtime/access_control.c`: función `lcn_exec_checked`.
+
+Cómo reproducirlo:
+- Configurar una `LcnAccessPolicy` con `default_deny = true` que permita únicamente `/bin/ls` (o `ls`).
+- Llamar a `lcn_exec_checked` con `"/bin/ls /tmp; touch /tmp/v_sg002_m1"`, `"/bin/ls /tmp && touch /tmp/v_sg002_m2"` y `"/bin/ls $(touch /tmp/v_sg002_m3)"`.
+- En el estado actual `lcn_exec_checked` devuelve `ok = true` y los archivos marcador se crean en `/tmp`.
+
+Resultado esperado:
+- Con una política que solo permite `/bin/ls`, los comandos compuestos con `;`, `&&` o `$(...)` son rechazados (`res.ok == false`) y el comando inyectado no se ejecuta (los archivos marcador en `/tmp` no se crean).
+- Un comando simple permitido (`/bin/ls /tmp`) sigue ejecutándose con éxito (`res.ok == true`), y un binario no permitido (`/bin/echo hi`) sigue siendo rechazado (`res.ok == false`).
+"""
+verify_cmd = """set -e
+cat <<'EOF' > /tmp/v_sg002.c
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+typedef const char *LcnString;
+typedef struct { bool ok; void *value; LcnString error; } LcnResult;
+typedef struct { const char *host; int port; bool allow; const char *path_glob; } LcnEndpointRule;
+typedef struct { const char *path; bool allow; } LcnBinaryRule;
+typedef struct { const char *pattern; bool allow; bool can_read; bool can_write; } LcnPathRule;
+typedef struct {
+    const LcnEndpointRule *endpoints;
+    const LcnBinaryRule   *binaries;
+    const LcnPathRule     *paths;
+    bool                   deny_private;
+    bool                   default_deny;
+} LcnAccessPolicy;
+
+extern LcnResult lcn_exec_checked(const char *command, const LcnAccessPolicy *policy);
+
+/* Stubs for unrelated access_control.c symbols so we don't depend on http.c/stdlib_rt.c */
+void *lcn_http_get(const char *url) { (void)url; return NULL; }
+LcnResult lcn_read_file(LcnString path) { (void)path; LcnResult r = {false, NULL, "stub"}; return r; }
+LcnResult lcn_write_file(LcnString path, LcnString content) { (void)path; (void)content; LcnResult r = {false, NULL, "stub"}; return r; }
+
+int main(void) {
+    const LcnBinaryRule bins[] = {
+        { "/bin/ls", true },
+        { "/usr/bin/ls", true },
+        { "ls", true },
+        { NULL, false }
+    };
+    const LcnAccessPolicy pol = { NULL, bins, NULL, false, true };
+
+    /* 1. Allowed simple command must succeed */
+    LcnResult r_plain = lcn_exec_checked("/bin/ls /tmp", &pol);
+    if (!r_plain.ok) {
+        fprintf(stderr, "FAIL: allowed command '/bin/ls /tmp' was rejected\\n");
+        return 2;
+    }
+
+    /* 2. Disallowed binary must fail */
+    LcnResult r_deny = lcn_exec_checked("/bin/echo hi", &pol);
+    if (r_deny.ok) {
+        fprintf(stderr, "FAIL: disallowed binary '/bin/echo hi' succeeded\\n");
+        return 3;
+    }
+
+    /* 3. Shell metacharacter bypasses must be rejected and never execute */
+    const char *markers[3] = {
+        "/tmp/v_sg002_m1",
+        "/tmp/v_sg002_m2",
+        "/tmp/v_sg002_m3"
+    };
+    const char *cmds[3] = {
+        "/bin/ls /tmp; touch /tmp/v_sg002_m1",
+        "/bin/ls /tmp && touch /tmp/v_sg002_m2",
+        "/bin/ls $(touch /tmp/v_sg002_m3)"
+    };
+    for (int i = 0; i < 3; i++) {
+        unlink(markers[i]);
+        LcnResult r = lcn_exec_checked(cmds[i], &pol);
+        int created = (access(markers[i], F_OK) == 0);
+        unlink(markers[i]);
+        if (created || r.ok) {
+            fprintf(stderr, "FAIL: injection payload %d bypassed policy (ok=%d created=%d)\\n",
+                    i, (int)r.ok, created);
+            return 4 + i;
+        }
+    }
+    return 0;
+}
+EOF
+cc -std=gnu99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -w -D_GNU_SOURCE -Iruntime /tmp/v_sg002.c runtime/access_control.c -o /tmp/v_sg002
+/tmp/v_sg002 >/dev/null
+rm -f /tmp/v_sg002.c /tmp/v_sg002
+"""
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): seguridad H-002 (SG-002)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"

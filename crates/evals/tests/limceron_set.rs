@@ -5,7 +5,7 @@ use std::path::Path;
 use ak_evals::CaseSet;
 
 #[test]
-fn the_limceron_audit_set_loads_all_ten_dev_cases() {
+fn the_limceron_audit_set_loads_all_twenty_dev_cases() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../evals/issues-limceron");
     let set = CaseSet::load(&dir).expect("el set evals/issues-limceron/ debe cargar sin errores");
 
@@ -14,8 +14,8 @@ fn the_limceron_audit_set_loads_all_ten_dev_cases() {
     assert_eq!(set.sha256.len(), 64);
     assert_eq!(
         set.cases.len(),
-        10,
-        "el primer lote de Limceron debe tener exactamente 10 casos"
+        20,
+        "el set de Limceron debe tener exactamente 20 casos tras C-07b"
     );
 
     for case in &set.cases {

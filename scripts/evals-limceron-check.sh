@@ -87,13 +87,25 @@ for case_file in "${cases[@]}"; do
   set -e
 
   if [ "$rc" -eq 0 ]; then
-    echo "$case_id base=PASA (mal)"
+    if [ "$verbose" = "1" ]; then
+      echo "$case_id base=PASA (mal) rc=$rc"
+    else
+      echo "$case_id base=PASA (mal)"
+    fi
     fail=1
   elif [ "$rc" -eq 125 ]; then
-    echo "$case_id base=ERROR_CONTENEDOR"
+    if [ "$verbose" = "1" ]; then
+      echo "$case_id base=ERROR_CONTENEDOR rc=$rc"
+    else
+      echo "$case_id base=ERROR_CONTENEDOR"
+    fi
     fail=1
   else
-    echo "$case_id base=falla"
+    if [ "$verbose" = "1" ]; then
+      echo "$case_id base=falla rc=$rc"
+    else
+      echo "$case_id base=falla"
+    fi
   fi
 done
 

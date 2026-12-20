@@ -1,0 +1,44 @@
+id = "tb-013-ir-pipeline-assemble-assert"
+role = "dev"
+title = "ir_compile_pipeline solo ensambla en aarch64 e ignora el fallo de cc"
+body = """
+En `test/test_ir.c`, la prueba `ir_compile_pipeline` ensambla el archivo `.s` generado con `cc -c` únicamente bajo `#if defined(__aarch64__) || defined(__arm64__)` y, además, descarta el resultado de `system(cmd)`: si `rc != 0` simplemente omite `remove(tmp_o)` sin hacer `ASSERT(rc == 0)`. Como consecuencia, un ensamblador inválido o un fallo de `cc` nunca hace fallar la prueba, y en `x86_64` el código generado ni siquiera se ensambla.
+
+Dónde ocurre:
+- `test/test_ir.c`: función `TEST(ir_compile_pipeline)` (alrededor de la invocación a `system(cmd)` con `cc -c`).
+
+Cómo reproducirlo:
+- Compilar `build/test-ir` con `make CFLAGS='-std=gnu99 -O2 -Wall -D_GNU_SOURCE' build/test-ir`.
+- Ejecutar `./build/test-ir` con un `cc` falso en `PATH` que siempre devuelva código de salida 1.
+- En el estado actual la suite pasa con código 0 a pesar de que `cc -c` falló.
+
+Resultado esperado:
+- `./build/test-ir` pasa en condiciones normales (código 0).
+- `ir_compile_pipeline` (y su equivalente en `x86_64` cuando corresponda a la arquitectura) verifica con `ASSERT` que el ensamblado con `cc` tenga éxito: si `cc` falla, `./build/test-ir` termina con código distinto de 0.
+"""
+verify_cmd = """set -e
+make CFLAGS='-std=gnu99 -O2 -Wall -D_GNU_SOURCE' build/test-ir
+./build/test-ir
+mkdir -p /tmp/v_tb013_bin
+cat <<'EOF' > /tmp/v_tb013_bin/cc
+#!/bin/sh
+exit 1
+EOF
+cp /tmp/v_tb013_bin/cc /tmp/v_tb013_bin/gcc
+chmod +x /tmp/v_tb013_bin/cc /tmp/v_tb013_bin/gcc
+if PATH="/tmp/v_tb013_bin:$PATH" ./build/test-ir; then
+    echo "FAIL: test-ir paso aunque cc devolvio error" >&2
+    rm -rf /tmp/v_tb013_bin
+    exit 1
+fi
+rm -rf /tmp/v_tb013_bin
+"""
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): tests-build H-013 (TB-013)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"

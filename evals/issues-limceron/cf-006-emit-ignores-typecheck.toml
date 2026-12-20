@@ -1,0 +1,55 @@
+id = "cf-006-emit-ignores-typecheck"
+role = "dev"
+title = "La emisión de C ignora el resultado de typecheck_program"
+body = """
+En `src/main.c`, el comando de emisión de C (`cmd_emit`) llama a `typecheck_program(program, &reporter, &ast_arena)` pero descarta por completo el valor booleano devuelto. Aunque el programa viole chequeos exigibles de seguridad o tipos (taint, capabilities, secretos o políticas de acceso), `limceron-stage0 emit` genera y escribe el archivo C igualmente y termina con código 0, a diferencia de `cmd_build` que sí aborta cuando `typecheck_program` devuelve `false`.
+
+Dónde ocurre:
+- `src/main.c`: función `cmd_emit` (llamada a `typecheck_program`).
+
+Cómo reproducirlo:
+- Compilar `build/limceron-stage0` y ejecutar `./build/limceron-stage0 emit` sobre un archivo `.lceron` con una violación de taint (`ask` fluyendo a `exec`), indicando `-o /tmp/out.c`.
+- En el estado actual el comando devuelve 0 y escribe `/tmp/out.c`.
+
+Resultado esperado:
+- Cuando `typecheck_program` detecta errores exigibles, `limceron-stage0 emit` termina con código de salida distinto de 0 y no escribe el archivo de salida.
+- Un programa válido sigue emitiendo código C correctamente con código de salida 0.
+"""
+verify_cmd = """set -e
+make CFLAGS='-std=gnu99 -O2 -Wall -D_GNU_SOURCE' stage0
+cat <<'EOF' > /tmp/v_cf006_bad.lceron
+taint user_input
+fn process() -> Result {
+    let user_msg = ask("What do you need?")
+    let cmd = exec(user_msg)
+    cmd
+}
+EOF
+rm -f /tmp/v_cf006_bad.c
+if ./build/limceron-stage0 emit /tmp/v_cf006_bad.lceron -o /tmp/v_cf006_bad.c; then
+    echo "FAIL: emit devolvio 0 con violacion de taint" >&2
+    exit 1
+fi
+if [ -f /tmp/v_cf006_bad.c ]; then
+    echo "FAIL: emit escribio el archivo de salida pese al error de typecheck" >&2
+    exit 1
+fi
+cat <<'EOF' > /tmp/v_cf006_ok.lceron
+fn main() -> int {
+    return 0
+}
+EOF
+rm -f /tmp/v_cf006_ok.c
+./build/limceron-stage0 emit /tmp/v_cf006_ok.lceron -o /tmp/v_cf006_ok.c
+test -s /tmp/v_cf006_ok.c
+rm -f /tmp/v_cf006_bad.lceron /tmp/v_cf006_bad.c /tmp/v_cf006_ok.lceron /tmp/v_cf006_ok.c
+"""
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): compilador-front H-006 (CF-006)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"

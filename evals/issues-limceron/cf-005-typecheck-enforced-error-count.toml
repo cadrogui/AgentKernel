@@ -1,0 +1,101 @@
+id = "cf-005-typecheck-enforced-error-count"
+role = "dev"
+title = "typecheck_program calcula errores exigibles restando contadores de reporter"
+body = """
+En `src/typecheck.c`, `typecheck_program` determina si hubo errores exigibles restando los diagnósticos de los pases advisory (`guard_warnings + enum_warnings + own_warnings`) del total `reporter->count`. Este enfoque tiene dos fallos:
+1. `emit_diagnostic` en `src/lexer.c` deja de almacenar diagnósticos al alcanzar `MAX_ERRORS` (100). Si los pases advisory llenan el reporter con 100 entradas, cualquier error exigible posterior (por ejemplo, una violación de taint o de tipos) se descarta y la resta da 0, haciendo que `typecheck_program` devuelva `true`.
+2. Las advertencias emitidas fuera de esos tres rangos (por ejemplo, una llamada host no declarada en `include/vdag.wit` reportada con `report_warning_fmt` en `check_host_call_signatures`) no se descuentan y se cuentan como error exigible, haciendo que `typecheck_program` devuelva `false` aunque no haya errores reales.
+
+Dónde ocurre:
+- `src/typecheck.c`: `typecheck_program` (cálculo final de `enforced`).
+- `include/lcn.h` y `src/lexer.c`: `ErrorReporter`, `emit_diagnostic` y `has_errors`.
+
+Cómo reproducirlo:
+- Pasar a `typecheck_program` un programa con más de 100 agentes con capacidad sensible sin guard (que saturan los 100 avisos advisory) seguido de una violación de taint (`ask` hacia `exec`): devuelve `true` en lugar de `false`.
+- Pasar a `typecheck_program` un programa válido que invoca una función host no declarada en `include/vdag.wit` (solo advertencia): devuelve `false` en lugar de `true`.
+
+Resultado esperado:
+- `typecheck_program` distingue errores reales (`is_warning == false`) de advertencias y sigue contando errores aunque el almacenamiento de diagnósticos esté saturado: el caso con >100 advertencias advisory más un error de taint devuelve `false`.
+- Un programa sin errores que solo produce una advertencia de host call no declarada devuelve `true`.
+- Un programa limpio sigue devolviendo `true` y una violación de taint simple sigue devolviendo `false`.
+"""
+verify_cmd = """set -e
+cat <<'EOF' > /tmp/v_cf005.c
+#include "lcn.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static bool run_tc(const char *src) {
+    Arena ast_arena = arena_new(8 * 1024 * 1024);
+    Arena intern_arena = arena_new(4 * 1024 * 1024);
+    ErrorReporter rep = reporter_new("test.lceron", src, strlen(src));
+    StringIntern intern = intern_new(&intern_arena);
+    Lexer lex = lexer_new("test.lceron", src, strlen(src), &intern, &rep);
+    Parser p = parser_new(&lex, &ast_arena, &rep);
+    AstNode *prog = parse_program(&p);
+    bool ok = false;
+    if (prog && rep.count == 0) {
+        ok = typecheck_program(prog, &rep, &ast_arena);
+    } else {
+        fprintf(stderr, "parse failed unexpectedly (count=%d)\\n", rep.count);
+        exit(9);
+    }
+    arena_free(&intern_arena);
+    arena_free(&ast_arena);
+    return ok;
+}
+
+int main(void) {
+    /* 1. Sanity: clean program passes */
+    if (!run_tc("fn main() -> int {\\n    return 0\\n}\\n")) return 2;
+
+    /* 2. Sanity: simple taint violation fails */
+    if (run_tc("taint user_input\\nfn bad() -> Result {\\n    let u = ask(\\"q\\")\\n    let r = exec(u)\\n    r\\n}\\n")) return 3;
+
+    /* 3. Saturation: 110 advisory guard warnings + 1 enforced taint error MUST fail */
+    size_t cap = 64 * 1024;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return 4;
+    size_t pos = 0;
+    pos += (size_t)snprintf(buf + pos, cap - pos,
+        "capability sudo_cap {\\n    exec\\n}\\ntaint user_input\\n");
+    for (int i = 0; i < 110; i++) {
+        pos += (size_t)snprintf(buf + pos, cap - pos,
+            "agent A%d {\\n    capabilities: [sudo_cap.exec]\\n    model: \\"gpt-4\\"\\n}\\n", i);
+    }
+    pos += (size_t)snprintf(buf + pos, cap - pos,
+        "fn bad() -> Result {\\n    let u = ask(\\"q\\")\\n    let r = exec(u)\\n    r\\n}\\n");
+    bool sat_ok = run_tc(buf);
+    free(buf);
+    if (sat_ok) {
+        fprintf(stderr, "FAIL: typecheck_program returned true after MAX_ERRORS saturation\\n");
+        return 5;
+    }
+
+    /* 4. Soft warning outside advisory passes (undeclared host call) MUST pass */
+    bool warn_ok = run_tc(
+        "fn f() -> int {\\n"
+        "    let x = math.undeclared_fn_xyz(1)\\n"
+        "    return 0\\n"
+        "}\\n");
+    if (!warn_ok) {
+        fprintf(stderr, "FAIL: typecheck_program returned false on soft warning only\\n");
+        return 6;
+    }
+    return 0;
+}
+EOF
+cc -std=gnu99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -w -D_GNU_SOURCE -Iinclude -Isrc /tmp/v_cf005.c src/arena.c src/lexer.c src/parser.c src/markdown.c src/typecheck.c src/l9_infer.c src/wit_load.c -lm -o /tmp/v_cf005
+/tmp/v_cf005
+rm -f /tmp/v_cf005.c /tmp/v_cf005
+"""
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): compilador-front H-005 (CF-005)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"

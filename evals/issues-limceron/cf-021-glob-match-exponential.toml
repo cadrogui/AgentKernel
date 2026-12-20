@@ -1,0 +1,112 @@
+id = "cf-021-glob-match-exponential"
+role = "dev"
+title = "glob_match tiene backtracking exponencial con varios comodines *"
+body = """
+En `src/typecheck.c`, la función `glob_match` (usada por `check_fetch_call` para evaluar patrones `path` y `host` de las reglas de `capability`) resuelve `*` y `**` mediante recursión sin memoización, probando todos los sufijos posibles. Ante un patrón con varios `*` que no coincide al final (por ejemplo, `/*a*a*a*a*a*a*a*a*b`) y una ruta de unas decenas de caracteres `'a'`, el tiempo de ejecución crece exponencialmente y cuelga el typechecker.
+
+Dónde ocurre:
+- `src/typecheck.c`: función `glob_match` (invocada desde `check_fetch_call`).
+
+Cómo reproducirlo:
+- Pasar a `typecheck_program` un programa con una regla `allow endpoint "api.example.com:443" { path: "/*a*a*a*a*a*a*a*a*a*a*a*a*b" }` y `default: deny`, y un agente que invoque `fetch("https://api.example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")` (45 letras `'a'`).
+- En el estado actual el proceso no termina en más de 10 segundos (se agota `timeout 10`).
+
+Resultado esperado:
+- `glob_match` evita el backtracking exponencial (por ejemplo, mediante un algoritmo iterativo o de programación dinámica acotado) y evalúa el caso patológico de arriba devolviendo `false` de forma inmediata (muy por debajo de 10 segundos).
+- Sigue aceptando rutas que coinciden con patrones válidos con `*` y `**` (por ejemplo `path: "/api/*/items/**"` con `/api/v1/items/a/b/c`) y rechazando rutas que no coinciden.
+"""
+verify_cmd = """set -e
+cat <<'EOF' > /tmp/v_cf021.c
+#include "lcn.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static bool run_tc(const char *src) {
+    Arena ast_arena = arena_new(8 * 1024 * 1024);
+    Arena intern_arena = arena_new(4 * 1024 * 1024);
+    ErrorReporter rep = reporter_new("test.lceron", src, strlen(src));
+    StringIntern intern = intern_new(&intern_arena);
+    Lexer lex = lexer_new("test.lceron", src, strlen(src), &intern, &rep);
+    Parser p = parser_new(&lex, &ast_arena, &rep);
+    AstNode *prog = parse_program(&p);
+    bool ok = false;
+    if (prog && rep.count == 0) {
+        ok = typecheck_program(prog, &rep, &ast_arena);
+    } else {
+        fprintf(stderr, "parse failed unexpectedly\\n");
+        exit(9);
+    }
+    arena_free(&intern_arena);
+    arena_free(&ast_arena);
+    return ok;
+}
+
+int main(void) {
+    /* 1. Positive match with * and ** */
+    if (!run_tc(
+        "capability net {\\n"
+        "    allow endpoint \\"api.example.com:443\\" {\\n"
+        "        path: \\"/api/*/items/**\\"\\n"
+        "    }\\n"
+        "    default: deny\\n"
+        "}\\n"
+        "agent Bot {\\n"
+        "    use net\\n"
+        "    model: \\"gpt-4\\"\\n"
+        "    fn run() -> Result {\\n"
+        "        let d = fetch(\\"https://api.example.com/api/v1/items/a/b/c\\")\\n"
+        "        d\\n"
+        "    }\\n"
+        "}\\n")) return 2;
+
+    /* 2. Negative match */
+    if (run_tc(
+        "capability net {\\n"
+        "    allow endpoint \\"api.example.com:443\\" {\\n"
+        "        path: \\"/api/*/items\\"\\n"
+        "    }\\n"
+        "    default: deny\\n"
+        "}\\n"
+        "agent Bot {\\n"
+        "    use net\\n"
+        "    model: \\"gpt-4\\"\\n"
+        "    fn run() -> Result {\\n"
+        "        let d = fetch(\\"https://api.example.com/api/v1/other\\")\\n"
+        "        d\\n"
+        "    }\\n"
+        "}\\n")) return 3;
+
+    /* 3. Pathological multi-star pattern (exponential in recursive impl) */
+    if (run_tc(
+        "capability net {\\n"
+        "    allow endpoint \\"api.example.com:443\\" {\\n"
+        "        path: \\"/*a*a*a*a*a*a*a*a*a*a*a*a*b\\"\\n"
+        "    }\\n"
+        "    default: deny\\n"
+        "}\\n"
+        "agent Bot {\\n"
+        "    use net\\n"
+        "    model: \\"gpt-4\\"\\n"
+        "    fn run() -> Result {\\n"
+        "        let d = fetch(\\"https://api.example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\")\\n"
+        "        d\\n"
+        "    }\\n"
+        "}\\n")) return 4;
+
+    return 0;
+}
+EOF
+cc -std=gnu99 -O2 -w -D_GNU_SOURCE -Iinclude -Isrc /tmp/v_cf021.c src/arena.c src/lexer.c src/parser.c src/markdown.c src/typecheck.c src/l9_infer.c src/wit_load.c -lm -o /tmp/v_cf021
+timeout 10 /tmp/v_cf021
+rm -f /tmp/v_cf021.c /tmp/v_cf021
+"""
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): compilador-front H-021 (CF-021)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"
