@@ -1,0 +1,18 @@
+# Set de casos de evals derivados de la auditoría de Limceron (C-07, ADR-0063).
+# Un caso por archivo `<id>.toml`; este archivo describe el set. La huella del set
+# (sha256 de todos los archivos) va en cada reporte: dos reportes son comparables
+# solo con la misma huella.
+name = "limceron-auditoria"
+version = 1
+description = """
+Casos de evaluación del rol dev derivados de la auditoría C-06 del 2026-12-20 sobre \
+limceron-lang/limceron en el commit base ca602961292549402d940f2670f2080518f8adee. \
+Cada caso incluye un verificador autocontenido que falla sobre el commit base y pasa \
+cuando el defecto está corregido, sin depender de red ni de herramientas fuera del sandbox."""
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron en el commit ca602961292549402d940f2670f2080518f8adee (2026-12-20)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md); coincide con las licencias del árbol de Limceron.
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"

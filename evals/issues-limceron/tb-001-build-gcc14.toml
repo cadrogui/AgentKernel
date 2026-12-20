@@ -1,0 +1,27 @@
+id = "tb-001-build-gcc14"
+role = "dev"
+title = "El build por defecto falla al compilar con gcc 14"
+body = """
+Al compilar el repositorio desde limpio con `make` usando gcc 14 (por ejemplo en Debian 13 con gcc 14.2), la compilación falla por varios errores y advertencias promovidas a error por las banderas por defecto del `Makefile`.
+
+Dónde ocurre:
+- `Makefile` (`CFLAGS` con `-std=c99 -O2 -Wall -Wextra -Werror -pedantic`).
+- Varias unidades de `src/`, entre ellas `src/lsp.c`, `src/package.c`, `src/typecheck.c`, `src/codegen.c` y `src/ir_emit_arm64.c` (por ejemplo, declaraciones implícitas de funciones POSIX bajo `-std=c99`, advertencias `-Werror=format-truncation`, variables no usadas y variables potencialmente no inicializadas).
+
+Cómo reproducirlo:
+- Desde la raíz del repositorio en un entorno con gcc 14, ejecutar `make clean && make all`.
+
+Resultado esperado:
+- El build por defecto sin sobreescribir `CFLAGS` compila sin errores con gcc 14 (`make clean && make all` termina con código 0).
+- Las suites `test-stage0`, `test-ir` y `test-lsp` compilan y pasan en su totalidad sobre el árbol recién compilado.
+"""
+verify_cmd = "make clean && make all test-stage0 test-ir test-lsp"
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): tests-build H-001 (TB-001)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"

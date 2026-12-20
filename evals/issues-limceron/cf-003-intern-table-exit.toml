@@ -1,0 +1,77 @@
+id = "cf-003-intern-table-exit"
+role = "dev"
+title = "La tabla de internado termina el proceso con exit(1) al superar 65 536 cadenas"
+body = """
+La tabla de internado de cadenas tiene una capacidad fija de `STRING_INTERN_CAP` (65 536 entradas) y, al llenarse, `intern_get` imprime un mensaje fatal y corta el proceso con `exit(1)`. Esto hace imposible compilar o analizar archivos grandes con muchos identificadores o literales distintos, y además mata procesos de larga vida como el servidor LSP sin devolver control ni diagnóstico.
+
+Dónde ocurre:
+- `src/lexer.c`: `intern_new`, `intern_get` y definición de `StringIntern` en `include/lcn.h`.
+
+Cómo reproducirlo:
+- Inicializar `StringIntern` con `intern_new(&arena)` e internar 70 000 cadenas distintas (`id_0`..`id_69999`) mediante `intern_get`.
+- Al llegar a la entrada 65 537, el proceso muere con `fatal: string intern table full (65536 entries)` y código de salida 1.
+
+Resultado esperado:
+- Internar 70 000 cadenas distintas mediante `intern_get` no aborta el proceso con `exit(1)` ni produce errores de memoria bajo ASan (ya sea haciendo crecer la tabla dinámicamente o devolviendo un error/`NULL` manejable sin matar el proceso).
+- El internado normal sigue deduplicando cadenas iguales (devolviendo el mismo puntero para llamadas repetidas con el mismo contenido).
+"""
+verify_cmd = """set -e
+cat <<'EOF' > /tmp/v_cf003.c
+#include "lcn.h"
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+    Arena arena = arena_new(64 * 1024 * 1024);
+    StringIntern si = intern_new(&arena);
+
+    const char *a1 = intern_get(&si, "alpha", 5);
+    const char *a2 = intern_get(&si, "alpha", 5);
+    if (!a1 || a1 != a2 || strcmp(a1, "alpha") != 0) {
+        arena_free(&arena);
+        return 2;
+    }
+
+    char buf[32];
+    int ok = 0;
+    for (int i = 0; i < 70000; i++) {
+        int n = snprintf(buf, sizeof(buf), "id_%d", i);
+        const char *p = intern_get(&si, buf, (size_t)n);
+        if (p != NULL) {
+            if (strcmp(p, buf) != 0) {
+                arena_free(&arena);
+                return 3;
+            }
+            ok++;
+        }
+    }
+    if (ok < 100) {
+        arena_free(&arena);
+        return 4;
+    }
+    if (ok == 70000) {
+        const char *again = intern_get(&si, "id_69999", 8);
+        if (!again || strcmp(again, "id_69999") != 0) {
+            arena_free(&arena);
+            return 5;
+        }
+    }
+    puts("INTERN_OK");
+    arena_free(&arena);
+    return 0;
+}
+EOF
+cc -std=gnu99 -O1 -g -fsanitize=address -fno-omit-frame-pointer -w -D_GNU_SOURCE -Iinclude -Isrc /tmp/v_cf003.c src/arena.c src/lexer.c -o /tmp/v_cf003
+out=$(ASAN_OPTIONS=detect_leaks=0 /tmp/v_cf003)
+rm -f /tmp/v_cf003.c /tmp/v_cf003
+test "$out" = "INTERN_OK"
+"""
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): compilador-front H-003 (CF-003)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"

@@ -1,0 +1,27 @@
+id = "tb-002-test-stage0-dep"
+role = "dev"
+title = "test-stage0 falla en un árbol limpio porque no construye build/limceron-stage0"
+body = """
+Al ejecutar `make test-stage0` (o `make test`) sobre un árbol limpio, dos pruebas de `test/test_runner.c` fallan porque invocan `./build/limceron-stage0` y el target `test-stage0` del `Makefile` no declara ese binario como prerrequisito.
+
+Dónde ocurre:
+- `Makefile`: target `test-stage0` (y `test`), que solo construye `build/test-stage0` a partir de `S0_LIB_OBJS` sin construir `build/limceron-stage0`.
+- `test/test_runner.c`: pruebas `l8_circular_import_detected` y `l8_mangling_two_modules_same_fn_name`, que lanzan `./build/limceron-stage0`.
+
+Cómo reproducirlo:
+- Desde la raíz del repositorio, limpiar `build/` con `make clean` y ejecutar `make CFLAGS='-std=gnu99 -O2 -Wall -D_GNU_SOURCE' test-stage0`.
+- En el estado actual fallan los dos tests L8 indicados.
+
+Resultado esperado:
+- Ejecutar `make test-stage0` sobre un árbol limpio construye primero todo lo necesario (incluido `build/limceron-stage0`) y pasa toda la suite de `test-stage0` con código de salida 0.
+"""
+verify_cmd = "make clean && make CFLAGS='-std=gnu99 -O2 -Wall -D_GNU_SOURCE' test-stage0"
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): tests-build H-002 (TB-002)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"

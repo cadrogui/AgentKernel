@@ -1,0 +1,75 @@
+id = "cf-002-parser-recursion-depth"
+role = "dev"
+title = "El parser no limita la profundidad de recursión y desborda la pila"
+body = """
+El parser recursivo descendente no lleva control de la profundidad de anidamiento en expresiones, tipos, bloques o patrones. Una entrada con anidamiento profundo (como miles de paréntesis anidados) provoca un desbordamiento de pila (`SIGSEGV`) y mata el proceso del compilador.
+
+Dónde ocurre:
+- `src/parser.c`: funciones recursivas de parseo (`parse_expression`, `parse_expr`, `parse_type_primary`, `parse_block`, `parse_pattern`) y estructura `Parser` en `include/lcn.h`.
+
+Cómo reproducirlo:
+- Parsear con `parse_program` un programa que contenga una expresión profundamente anidada, por ejemplo `fn main() { let x = ((((...1...)))) }` con 50 000 pares de paréntesis.
+- En el estado actual el proceso termina abruptamente por desbordamiento de pila.
+
+Resultado esperado:
+- El parser rechaza el anidamiento excesivo de forma controlada: devuelve sin caer (sin `SIGSEGV` ni errores bajo ASan) y registra un error en el `ErrorReporter` (o marca `had_error`).
+- Los programas válidos con anidamiento normal (por ejemplo `fn main() { let x = ((1 + 2)) }`) siguen parseándose sin errores.
+"""
+verify_cmd = """set -e
+cat <<'EOF' > /tmp/v_cf002.c
+#include "lcn.h"
+#include <stdlib.h>
+#include <string.h>
+
+int main(void) {
+    Arena arena = arena_new(32 * 1024 * 1024);
+    StringIntern si = intern_new(&arena);
+
+    const char *ok_src = "fn main() { let x = ((1 + 2)) }\\n";
+    ErrorReporter rep_ok = reporter_new("ok.lceron", ok_src, strlen(ok_src));
+    Lexer lex_ok = lexer_new("ok.lceron", ok_src, strlen(ok_src), &si, &rep_ok);
+    Parser p_ok = parser_new(&lex_ok, &arena, &rep_ok);
+    parse_program(&p_ok);
+    if (has_errors(&rep_ok) || p_ok.had_error) {
+        arena_free(&arena);
+        return 2;
+    }
+
+    size_t depth = 50000;
+    const char *pre = "fn main() { let x = ";
+    const char *mid = "1";
+    const char *suf = " }\\n";
+    size_t total = strlen(pre) + depth + strlen(mid) + depth + strlen(suf);
+    char *deep = (char *)malloc(total + 1);
+    if (!deep) { arena_free(&arena); return 3; }
+    char *q = deep;
+    memcpy(q, pre, strlen(pre)); q += strlen(pre);
+    memset(q, '(', depth); q += depth;
+    memcpy(q, mid, strlen(mid)); q += strlen(mid);
+    memset(q, ')', depth); q += depth;
+    memcpy(q, suf, strlen(suf)); q += strlen(suf);
+    *q = '\\0';
+
+    ErrorReporter rep = reporter_new("deep.lceron", deep, total);
+    Lexer lex = lexer_new("deep.lceron", deep, total, &si, &rep);
+    Parser p = parser_new(&lex, &arena, &rep);
+    parse_program(&p);
+    free(deep);
+    bool reported = has_errors(&rep) || p.had_error;
+    arena_free(&arena);
+    return reported ? 0 : 4;
+}
+EOF
+cc -std=gnu99 -O1 -g -fsanitize=address -fno-omit-frame-pointer -w -D_GNU_SOURCE -Iinclude -Isrc /tmp/v_cf002.c src/arena.c src/lexer.c src/parser.c -o /tmp/v_cf002
+ASAN_OPTIONS=detect_leaks=0 /tmp/v_cf002
+rm -f /tmp/v_cf002.c /tmp/v_cf002
+"""
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): compilador-front H-002 (CF-002)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"

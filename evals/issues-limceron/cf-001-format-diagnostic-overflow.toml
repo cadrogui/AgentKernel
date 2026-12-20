@@ -1,0 +1,62 @@
+id = "cf-001-format-diagnostic-overflow"
+role = "dev"
+title = "format_diagnostic desborda el buffer de pila tmp[2048] con líneas largas"
+body = """
+La función pública `format_diagnostic` acumula directamente el valor devuelto por `snprintf` sobre un buffer local `tmp[2048]` sin acotar la posición al tamaño del buffer. Cuando la línea de código fuente que se formatea supera aproximadamente 2000 bytes, `pos` excede la capacidad, `(size_t)(cap - pos)` se envuelve a un entero sin signo enorme y las escrituras posteriores (incluyendo `tmp[pos] = '\\0'`) corrompen la pila.
+
+Dónde ocurre:
+- `src/lexer.c`: función `format_diagnostic` (declarada en `include/lcn.h`).
+
+Cómo reproducirlo:
+- Construir una cadena fuente de una sola línea de 20 000 caracteres `'a'` y llamar a `format_diagnostic` con `loc = { "test.lceron", 1, 5, 4 }` y un buffer de salida de 512 bytes, compilando con AddressSanitizer (`-fsanitize=address,undefined`).
+- En el estado actual se produce un `stack-buffer-overflow` o `SIGSEGV`.
+
+Resultado esperado:
+- `format_diagnostic` maneja líneas fuente arbitrariamente largas sin desbordar memoria (sin errores bajo ASan/UBSan), devuelve un resultado válido no negativo y deja el buffer de salida terminado en NUL con el diagnóstico.
+- Los diagnósticos normales sobre líneas cortas siguen mostrando la línea fuente y el mensaje esperado.
+"""
+verify_cmd = """set -e
+cat <<'EOF' > /tmp/v_cf001.c
+#include "lcn.h"
+#include <stdlib.h>
+#include <string.h>
+
+int main(void) {
+    char out[512];
+    const char *short_src = "let x = 1\\n";
+    SourceLoc sloc = { "short.lceron", 1, 5, 4 };
+    int r1 = format_diagnostic(out, sizeof(out), short_src, strlen(short_src),
+                               "short.lceron", sloc, "bad expr", "check it", false, 1);
+    if (r1 <= 0 || strstr(out, "bad expr") == NULL || strstr(out, "let x = 1") == NULL)
+        return 2;
+
+    size_t lens[2] = { 2100, 20000 };
+    for (int i = 0; i < 2; i++) {
+        size_t len = lens[i];
+        char *long_src = (char *)malloc(len + 1);
+        if (!long_src) return 3;
+        memset(long_src, 'a', len);
+        long_src[len] = '\\0';
+        SourceLoc lloc = { "long.lceron", 1, 5, 4 };
+        int r2 = format_diagnostic(out, sizeof(out), long_src, len,
+                                   "long.lceron", lloc, "line too long", "shorten", false, 3);
+        free(long_src);
+        if (r2 <= 0 || out[0] == '\\0' || strstr(out, "line too long") == NULL)
+            return 4;
+    }
+    return 0;
+}
+EOF
+cc -std=gnu99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -w -D_GNU_SOURCE -Iinclude -Isrc /tmp/v_cf001.c src/arena.c src/lexer.c -o /tmp/v_cf001
+/tmp/v_cf001
+rm -f /tmp/v_cf001.c /tmp/v_cf001
+"""
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): compilador-front H-001 (CF-001)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"

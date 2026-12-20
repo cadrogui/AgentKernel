@@ -1,0 +1,27 @@
+id = "cf-013-uninitialized-port"
+role = "dev"
+title = "Variable port sin inicializar en build_access_policies (src/typecheck.c)"
+body = """
+En `build_access_policies`, la variable local `port` (y `host_buf`) se declara sin inicializar y luego se pasa a `parse_host_port(child->name, host_buf, sizeof(host_buf), &port)`. Si `child->name` es `NULL`, `parse_host_port` retorna sin escribir `*port_out` ni `host_out`, y la asignación posterior `er->port = port` lee un valor indeterminado (comportamiento indefinido).
+
+Dónde ocurre:
+- `src/typecheck.c`: función `build_access_policies` (alrededor de la llamada a `parse_host_port` y `er->port = port`).
+
+Cómo reproducirlo:
+- Compilar `src/typecheck.c` con gcc 14 activando advertencias de variables sin inicializar como error: `cc -std=gnu99 -O2 -Wall -Wextra -Werror=maybe-uninitialized -Werror=uninitialized -Iinclude -Isrc -c src/typecheck.c -o /tmp/typecheck.o`.
+- En el estado actual la compilación falla señalando que `port` puede usarse sin inicializar en `build_access_policies`.
+
+Resultado esperado:
+- `build_access_policies` nunca lee `port` ni `host_buf` sin inicializar (ni cuando `child->name` es `NULL`).
+- `src/typecheck.c` compila limpiamente con `-O2 -Wall -Wextra -Werror=maybe-uninitialized -Werror=uninitialized`.
+"""
+verify_cmd = "cc -std=gnu99 -O2 -Wall -Wextra -Werror=maybe-uninitialized -Werror=uninitialized -Iinclude -Isrc -c src/typecheck.c -o /tmp/v_cf013.o && rm -f /tmp/v_cf013.o"
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): compilador-front H-013 (CF-013)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"
