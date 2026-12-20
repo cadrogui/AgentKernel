@@ -1,0 +1,107 @@
+id = "sg-005-package-install-shell-injection"
+role = "dev"
+title = "Inyección de comandos en package.c al interpolar git_url, rev y path de limceron.toml en system()"
+body = """
+En `src/package.c`, las funciones `resolve_git_dep` (invocada por `lcn_resolve_dependencies`) y `lcn_install_dep` interpolan los campos `dep->git_url`, `dep->git_rev` y `dep->path` (provenientes de `limceron.toml`) entre comillas dobles dentro de cadenas de comando pasadas a `system()` (`git clone ... "%s"` y `cp -r "%s" "%s"`). Cualquier valor con comillas dobles, `;`, `$(...)`, backticks o metacaracteres de shell en `git`, `rev` o `path` ejecuta comandos arbitrarios al resolver o instalar dependencias.
+
+Dónde ocurre:
+- `src/package.c`: `resolve_git_dep` (`lcn_resolve_dependencies`) y `lcn_install_dep`.
+
+Cómo reproducirlo:
+- Parsear un `limceron.toml` cuyas dependencias incluyan metacaracteres de shell en `git`, `rev` y `path` (por ejemplo, `x\"; touch /tmp/v_sg005_m1; #`).
+- Llamar a `lcn_install_dep` y `lcn_resolve_dependencies` sobre esas dependencias.
+- En el estado actual se ejecutan los comandos inyectados y se crean los archivos marcador en `/tmp`.
+
+Resultado esperado:
+- Dependencias con metacaracteres de shell en `git`, `rev` o `path` son rechazadas (ya sea al parsear o en `lcn_install_dep` / `lcn_resolve_dependencies`) y nunca ejecutan comandos inyectados (ningún archivo marcador en `/tmp` se crea).
+- Una dependencia local `path` válida (un directorio existente con su `limceron.toml`) sigue instalándose con éxito mediante `lcn_install_dep`.
+"""
+verify_cmd = """set -e
+cat <<'EOF' > /tmp/v_sg005.c
+#include "package.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+int main(void) {
+    mkdir("/tmp/v_sg005_proj", 0755);
+    mkdir("/tmp/v_sg005_good_dep", 0755);
+    FILE *gf = fopen("/tmp/v_sg005_good_dep/limceron.toml", "w");
+    if (!gf) return 99;
+    fputs("[package]\\nname = \\"good_dep\\"\\nversion = \\"0.1.0\\"\\n", gf);
+    fclose(gf);
+
+    /* 1. Benign local path dependency must still install */
+    LcnDependency good;
+    memset(&good, 0, sizeof(good));
+    strcpy(good.name, "good_dep");
+    good.kind = LCN_DEP_PATH;
+    strcpy(good.path, "/tmp/v_sg005_good_dep");
+    if (!lcn_install_dep("/tmp/v_sg005_proj", &good)) {
+        fprintf(stderr, "FAIL: benign local path dependency failed to install\\n");
+        return 2;
+    }
+
+    /* 2. Malicious git_url, rev, and path must not execute commands */
+    const char *markers[4] = {
+        "/tmp/v_sg005_m1",
+        "/tmp/v_sg005_m2",
+        "/tmp/v_sg005_m3",
+        "/tmp/v_sg005_m4"
+    };
+    for (int i = 0; i < 4; i++) unlink(markers[i]);
+
+    const char *toml =
+        "[package]\\n"
+        "name = \\"evil\\"\\n"
+        "version = \\"0.1.0\\"\\n"
+        "[dependencies]\\n"
+        "a = { git = \\"x\\\\\\"; touch /tmp/v_sg005_m1; #\\" }\\n"
+        "b = { git = \\"https://example.invalid/r\\", rev = \\"main\\\\\\"; touch /tmp/v_sg005_m2; #\\" }\\n"
+        "c = { path = \\"/tmp/noexist\\\\\\"; touch /tmp/v_sg005_m3; #\\" }\\n"
+        "d = { git = \\"$(touch /tmp/v_sg005_m4)\\" }\\n";
+
+    LcnPackage pkg;
+    if (lcn_package_parse(toml, strlen(toml), &pkg)) {
+        for (int i = 0; i < pkg.dep_count; i++) {
+            bool ok = lcn_install_dep("/tmp/v_sg005_proj", &pkg.deps[i]);
+            if (ok) {
+                fprintf(stderr, "FAIL: malicious dep '%s' returned ok=true from lcn_install_dep\\n",
+                        pkg.deps[i].name);
+                return 3;
+            }
+        }
+        LcnResolvedDep resolved[8];
+        int n = lcn_resolve_dependencies(&pkg, "/tmp/v_sg005_proj", resolved, 8);
+        if (n > 0) {
+            fprintf(stderr, "FAIL: malicious deps resolved (%d)\\n", n);
+            return 4;
+        }
+    }
+
+    for (int i = 0; i < 4; i++) {
+        int created = (access(markers[i], F_OK) == 0);
+        unlink(markers[i]);
+        if (created) {
+            fprintf(stderr, "FAIL: command injection created marker %s\\n", markers[i]);
+            return 5 + i;
+        }
+    }
+    return 0;
+}
+EOF
+cc -std=gnu99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -w -D_GNU_SOURCE -Iinclude -Isrc /tmp/v_sg005.c src/package.c -o /tmp/v_sg005
+/tmp/v_sg005
+rm -f /tmp/v_sg005.c /tmp/v_sg005
+"""
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): seguridad H-005 (SG-005)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"

@@ -1,0 +1,65 @@
+id = "sg-019-predictable-tmp-files"
+role = "dev"
+title = "cmd_run y doctor usan archivos temporales predecibles en /tmp sin creación exclusiva"
+body = """
+En `src/main.c`, tanto `cmd_run` (`/tmp/lcn_run_<pid>`) como el autodiagnóstico `doctor` (`/tmp/lcn_doctor_<pid>.c` y `/tmp/lcn_doctor_<pid>`) construyen rutas predecibles directamente en `/tmp` basadas únicamente en el PID y abren o sobrescriben esos archivos sin `O_EXCL` ni un directorio temporal privado. Si existe previamente un enlace simbólico en `/tmp/lcn_doctor_<pid>.c` o `/tmp/lcn_run_<pid>`, `doctor` y `run` siguen el enlace y escriben sobre el archivo destino antes de compilarlo o ejecutarlo.
+
+Dónde ocurre:
+- `src/main.c`: `cmd_run` y el autodiagnóstico de `doctor`.
+
+Cómo reproducirlo:
+- Compilar `build/limceron-stage0`.
+- En una subshell que conserve el PID al ejecutar el binario (`exec`), crear un enlace simbólico `/tmp/lcn_doctor_$$.c -> /tmp/v_sg019_doc_victim` y lanzar `exec ./build/limceron-stage0 doctor`.
+- Hacer lo mismo con `/tmp/lcn_run_$$ -> /tmp/v_sg019_run_victim` y lanzar `exec ./build/limceron-stage0 run /tmp/v_sg019_hi.lceron`.
+- En el estado actual `doctor` sigue el enlace y crea `/tmp/v_sg019_doc_victim`, y `cmd_run` apunta al destino predecible `/tmp/lcn_run_<pid>`.
+
+Resultado esperado:
+- Con un enlace simbólico preexistente en `/tmp/lcn_doctor_<pid>.c`, `limceron-stage0 doctor` no crea ni modifica el archivo destino del enlace y su autodiagnóstico (`Self-test: hello world`) sigue pasando.
+- Con un enlace simbólico preexistente en `/tmp/lcn_run_<pid>`, `limceron-stage0 run` no escribe a través del enlace ni usa la ruta predecible `/tmp/lcn_run_<pid>`.
+"""
+verify_cmd = """set -e
+make CFLAGS='-std=gnu99 -O2 -Wall -D_GNU_SOURCE' stage0
+
+rm -f /tmp/v_sg019_doc_victim /tmp/v_sg019_doc.out /tmp/v_sg019_run_victim /tmp/v_sg019_run.out /tmp/v_sg019_run.err /tmp/v_sg019_pid /tmp/v_sg019_hi.lceron
+
+# 1. doctor must not follow a pre-created symlink at /tmp/lcn_doctor_<pid>.c
+/bin/sh -c 'ln -sf /tmp/v_sg019_doc_victim "/tmp/lcn_doctor_$$.c"; exec ./build/limceron-stage0 doctor >/tmp/v_sg019_doc.out 2>&1' || true
+if [ -e /tmp/v_sg019_doc_victim ]; then
+    echo "FAIL: doctor followed predictable symlink /tmp/lcn_doctor_<pid>.c" >&2
+    exit 1
+fi
+if ! grep -q "Self-test: hello world" /tmp/v_sg019_doc.out; then
+    echo "FAIL: doctor self-test did not succeed" >&2
+    cat /tmp/v_sg019_doc.out >&2
+    exit 2
+fi
+
+# 2. cmd_run must not use predictable /tmp/lcn_run_<pid> or write through symlink
+cat <<'EOF' > /tmp/v_sg019_hi.lceron
+fn main() -> int {
+    return 0
+}
+EOF
+/bin/sh -c 'echo $$ > /tmp/v_sg019_pid; ln -sf /tmp/v_sg019_run_victim "/tmp/lcn_run_$$"; exec ./build/limceron-stage0 run /tmp/v_sg019_hi.lceron >/tmp/v_sg019_run.out 2>/tmp/v_sg019_run.err' || true
+run_pid="$(cat /tmp/v_sg019_pid)"
+rm -f "/tmp/lcn_run_${run_pid}"
+if [ -e /tmp/v_sg019_run_victim ]; then
+    echo "FAIL: cmd_run wrote through predictable symlink /tmp/lcn_run_<pid>" >&2
+    exit 3
+fi
+if grep -q "/tmp/lcn_run_${run_pid}" /tmp/v_sg019_run.err; then
+    echo "FAIL: cmd_run still targets predictable path /tmp/lcn_run_${run_pid}" >&2
+    exit 4
+fi
+
+rm -f /tmp/v_sg019_doc_victim /tmp/v_sg019_doc.out /tmp/v_sg019_run_victim /tmp/v_sg019_run.out /tmp/v_sg019_run.err /tmp/v_sg019_pid /tmp/v_sg019_hi.lceron
+"""
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): seguridad H-019 (SG-019)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"

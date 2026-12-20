@@ -1,0 +1,83 @@
+id = "cb-001-codegen-vsnprintf-overread"
+role = "dev"
+title = "cg_fmt y cg_line copian n bytes desde un buffer de 4096 cuando vsnprintf trunca"
+body = """
+En `src/codegen.c`, las funciones `cg_fmt` y `cg_line` formatean en un buffer local `tmp[4096]` con `vsnprintf(tmp, sizeof(tmp), fmt, ap)` y luego pasan el valor de retorno `n` directamente a `cg_raw(g, tmp, (size_t)n)`. Como `vsnprintf` devuelve la cantidad de bytes que habría escrito sin truncamiento, cuando `n >= 4096` `cg_raw` lee fuera de los límites del arreglo de pila `tmp` (sobrelectura de pila) y emite basura en el C generado.
+
+Dónde ocurre:
+- `src/codegen.c`: funciones `cg_fmt` y `cg_line` (y el mismo patrón de truncamiento en `cg_closure_def_fmt`).
+
+Cómo reproducirlo:
+- Compilar `src/codegen.c` con AddressSanitizer (`-fsanitize=address,undefined -fno-sanitize-recover=all`).
+- Parsear una declaración `tool` con una `description` de 5000 caracteres y llamar a `codegen_generate`.
+- En el estado actual, `cg_tool` llama a `cg_fmt(g, " — %s", description)` y ASan aborta con `stack-buffer-overflow` (lectura de ~5005 bytes sobre `tmp[4096]`).
+
+Resultado esperado:
+- Con una `description` de 5000 caracteres, `codegen_generate` completa sin errores bajo ASan/UBSan, devuelve código C no nulo y conserva íntegra la descripción de 5000 caracteres sin truncarla.
+"""
+verify_cmd = """set -e
+cat <<'EOF' > /tmp/v_cb001.c
+#include "lcn.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+const char *lcn_arch_str(LcnArch a) { (void)a; return "arm64"; }
+const char *lcn_os_str(LcnOS o) { (void)o; return "linux"; }
+
+int main(void) {
+    char desc[5001];
+    memset(desc, 'A', 5000);
+    desc[5000] = '\\0';
+
+    char *src = (char *)malloc(6000);
+    if (!src) return 99;
+    snprintf(src, 6000,
+        "tool big_tool(x: int) -> int {\\n"
+        "    description: \\"%s\\"\\n"
+        "    return x\\n"
+        "}\\n", desc);
+
+    Arena ast_arena = arena_new(8 * 1024 * 1024);
+    Arena intern_arena = arena_new(4 * 1024 * 1024);
+    ErrorReporter rep = reporter_new("t.lceron", src, strlen(src));
+    StringIntern intern = intern_new(&intern_arena);
+    Lexer lex = lexer_new("t.lceron", src, strlen(src), &intern, &rep);
+    Parser p = parser_new(&lex, &ast_arena, &rep);
+    AstNode *prog = parse_program(&p);
+    if (!prog || rep.count > 0) {
+        fprintf(stderr, "FAIL: parse failed (%d)\\n", rep.count);
+        return 2;
+    }
+
+    char *c_code = codegen_generate(prog, "t.lceron", &ast_arena);
+    if (!c_code) {
+        fprintf(stderr, "FAIL: codegen_generate returned NULL\\n");
+        return 3;
+    }
+    if (strstr(c_code, desc) == NULL) {
+        fprintf(stderr, "FAIL: 5000-byte description was truncated in generated C\\n");
+        free(c_code);
+        return 4;
+    }
+
+    free(c_code);
+    free(src);
+    arena_free(&intern_arena);
+    arena_free(&ast_arena);
+    return 0;
+}
+EOF
+cc -std=gnu99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -w -D_GNU_SOURCE -Iinclude -Isrc /tmp/v_cb001.c src/arena.c src/lexer.c src/parser.c src/markdown.c src/codegen.c src/typecheck.c src/l9_infer.c src/wit_load.c -lm -o /tmp/v_cb001
+/tmp/v_cb001
+rm -f /tmp/v_cb001.c /tmp/v_cb001
+"""
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): compilador-back H-001 (CB-001)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"

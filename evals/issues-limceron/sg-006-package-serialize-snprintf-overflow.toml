@@ -1,0 +1,108 @@
+id = "sg-006-package-serialize-snprintf-overflow"
+role = "dev"
+title = "lcn_package_serialize y lcn_lock_serialize avanzan con el retorno de snprintf sin acotar y desbordan buffers de pila"
+body = """
+En `src/package.c`, `lcn_lock_serialize` y `lcn_package_serialize` acumulan el desplazamiento de escritura con `n += snprintf(buf + n, bufsize - (size_t)n, ...)` sin verificar si `snprintf` truncó. Cuando el contenido supera `bufsize`, `n` excede `bufsize`, la siguiente llamada calcula `bufsize - (size_t)n` con subdesbordamiento de `size_t` y escribe fuera de los límites del buffer. Tanto `lcn_lock_save` (`buf[16384]`, hasta 128 entradas) como `lcn_package_save` (`buf[8192]`, hasta 64 dependencias con URLs/rutas de hasta 512 bytes) quedan expuestos a desborde de pila.
+
+Dónde ocurre:
+- `src/package.c`: `lcn_lock_serialize`, `lcn_lock_save`, `lcn_package_serialize` y `lcn_package_save`.
+
+Cómo reproducirlo:
+- Compilar `src/package.c` con AddressSanitizer (`-fsanitize=address,undefined -fno-sanitize-recover=all`).
+- Construir un `LcnLockFile` con 100 entradas (nombres de 120 bytes y hashes de 64 bytes, >19 KB en total) y llamar a `lcn_lock_save`, y un `LcnPackage` con 64 dependencias de `git_url` de 400 bytes y llamar a `lcn_package_save`.
+- En el estado actual ASan aborta con `stack-buffer-overflow` dentro de `lcn_lock_serialize` / `lcn_package_serialize`.
+
+Resultado esperado:
+- Con un `LcnLockFile` grande (>16 KB) y un `LcnPackage` grande (>8 KB), así como al serializar en un buffer pequeño (256 bytes), ni `lcn_lock_serialize`/`lcn_lock_save` ni `lcn_package_serialize`/`lcn_package_save` escriben ni leen fuera de límites bajo ASan/UBSan (ya sea usando buffers dinámicos o acotando/devolviendo error limpio).
+- Con un paquete y un lockfile pequeños normales, `lcn_package_serialize`/`lcn_package_save` y `lcn_lock_serialize`/`lcn_lock_save` siguen funcionando correctamente.
+"""
+verify_cmd = """set -e
+cat <<'EOF' > /tmp/v_sg006.c
+#include "package.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+int main(void) {
+    mkdir("/tmp/v_sg006_dir", 0755);
+
+    /* 1. Normal small package & lock still serialize and save */
+    LcnPackage small_pkg;
+    memset(&small_pkg, 0, sizeof(small_pkg));
+    strcpy(small_pkg.name, "demo");
+    strcpy(small_pkg.version, "0.1.0");
+    small_pkg.dep_count = 1;
+    strcpy(small_pkg.deps[0].name, "dep1");
+    small_pkg.deps[0].kind = LCN_DEP_PATH;
+    strcpy(small_pkg.deps[0].path, "./dep1");
+
+    char out_buf[1024];
+    int pn = lcn_package_serialize(&small_pkg, out_buf, sizeof(out_buf));
+    if (pn <= 0 || strstr(out_buf, "demo") == NULL || strstr(out_buf, "dep1") == NULL) {
+        fprintf(stderr, "FAIL: normal lcn_package_serialize broken (n=%d)\\n", pn);
+        return 2;
+    }
+
+    LcnLockFile small_lock;
+    memset(&small_lock, 0, sizeof(small_lock));
+    small_lock.count = 1;
+    strcpy(small_lock.entries[0].name, "dep1");
+    strcpy(small_lock.entries[0].resolved_version, "1.0.0");
+    strcpy(small_lock.entries[0].hash, "deadbeef");
+
+    int ln = lcn_lock_serialize(&small_lock, out_buf, sizeof(out_buf));
+    if (ln <= 0 || strstr(out_buf, "dep1 1.0.0 deadbeef") == NULL) {
+        fprintf(stderr, "FAIL: normal lcn_lock_serialize broken (n=%d)\\n", ln);
+        return 3;
+    }
+
+    /* 2. Large lockfile (>16384 bytes) must not overflow in serialize or save */
+    LcnLockFile big_lock;
+    memset(&big_lock, 0, sizeof(big_lock));
+    big_lock.count = 100;
+    for (int i = 0; i < big_lock.count; i++) {
+        memset(big_lock.entries[i].name, 'n', 120);
+        snprintf(big_lock.entries[i].resolved_version, LCN_PKG_MAX_VERSION, "1.0.%d", i);
+        memset(big_lock.entries[i].hash, 'a', 64);
+    }
+    char tiny1[256];
+    (void)lcn_lock_serialize(&big_lock, tiny1, sizeof(tiny1));
+    (void)lcn_lock_save("/tmp/v_sg006_dir", &big_lock);
+
+    /* 3. Large package (>8192 bytes) must not overflow in serialize or save */
+    LcnPackage big_pkg;
+    memset(&big_pkg, 0, sizeof(big_pkg));
+    strcpy(big_pkg.name, "big");
+    strcpy(big_pkg.version, "1.0.0");
+    big_pkg.dep_count = 64;
+    for (int i = 0; i < big_pkg.dep_count; i++) {
+        snprintf(big_pkg.deps[i].name, LCN_PKG_MAX_NAME, "dep_%02d", i);
+        big_pkg.deps[i].kind = LCN_DEP_GIT;
+        memset(big_pkg.deps[i].git_url, 'u', 400);
+        strcpy(big_pkg.deps[i].git_rev, "main");
+    }
+    char tiny2[256];
+    (void)lcn_package_serialize(&big_pkg, tiny2, sizeof(tiny2));
+    (void)lcn_package_save("/tmp/v_sg006_dir", &big_pkg);
+
+    unlink("/tmp/v_sg006_dir/limceron.lock");
+    unlink("/tmp/v_sg006_dir/limceron.toml");
+    rmdir("/tmp/v_sg006_dir");
+    return 0;
+}
+EOF
+cc -std=gnu99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -w -D_GNU_SOURCE -Iinclude -Isrc /tmp/v_sg006.c src/package.c -o /tmp/v_sg006
+/tmp/v_sg006
+rm -f /tmp/v_sg006.c /tmp/v_sg006
+"""
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): seguridad H-006 (SG-006)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"
