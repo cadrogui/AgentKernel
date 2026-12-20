@@ -172,6 +172,23 @@ fn r3_without_approval_is_denied_with_reason_approval_required() {
 }
 
 #[test]
+fn r3_for_auditor_is_denied_directly_with_or_without_approval() {
+    let engine = engine();
+    for approval_id in [None, Some("01890000-0000-7000-8000-000000000001")] {
+        let mut req = request("auditor", "dev", RiskClass::R3);
+        req.approval_id = approval_id;
+        let d = engine.decide(&req);
+        assert_eq!(d.decision, Verdict::Deny, "approval_id={approval_id:?}");
+        assert_eq!(d.reason, "r3_not_allowed", "approval_id={approval_id:?}");
+        assert_eq!(
+            d.policies,
+            ["base/r3-denied-auditor"],
+            "approval_id={approval_id:?}"
+        );
+    }
+}
+
+#[test]
 fn r2_in_prod_by_permitted_role_allows_with_canary() {
     let d = engine().decide(&request("sre", "prod", RiskClass::R2));
     assert_eq!(d.decision, Verdict::Allow);

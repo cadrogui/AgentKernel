@@ -2311,3 +2311,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: el charter de un rol que entrega archivos con texto libre dice explícitamente que se escriben con `Write` (nunca con `Bash`), y al revisar un rol nuevo se consulta el PDP también con un here-doc que cite un patrón R3 para dejar el caso en `policies/tests/*.toml`.
 - Trigger: rol o skill nuevos que pidan dejar un informe, hallazgos o cualquier archivo con citas de código o de comandos.
 - Aplicaciones: 1 (T-10d: `roles/auditor.toml` y `policies/tests/base.toml`)
+
+### L-1013 · Un rol de solo lectura rechaza R3 directo en vez de pedir aprobación · 2026-12-20 · estado: ACTIVA
+- Síntoma: la segunda corrida real del `auditor` se cortó por R3 aunque el charter y el issue prohibían los borrados recursivos.
+- Causa raíz: una instrucción en el prompt no es una barrera, y para un rol que nunca va a recibir una aprobación el `approval_required` convierte cualquier falso positivo o desliz en una corrida perdida y una hora de espera.
+- Regla: un rol de solo lectura lleva en la política un `forbid` propio que da `deny` a todo R3 (y se excluye de `r3-requires-approval`), con casos en `policies/tests/*.toml` y un test que compruebe el motivo.
+- Trigger: rol nuevo sin permisos de escritura fuera de sus entregables, o una corrida real que termina en `waiting_approval` por una acción que nadie aprobaría.
+- Aplicaciones: 1 (T-10e: `r3-denied-auditor` en `policies/base.cedar`, fixtures en `policies/tests/base.toml` y tests en `ak-policy`)
