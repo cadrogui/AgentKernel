@@ -6470,6 +6470,20 @@
               "null"
             ],
             "description": "Nombre de la última herramienta pedida; nunca su entrada."
+          },
+          "workspace_repo": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Repositorio gestionado del clon de la corrida (`dueño/repo`, ADR-0074); `null` sin repo."
+          },
+          "saved_commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Commit (40 hexadecimales) guardado en el espejo al cerrar la corrida (ADR-0074 §4)."
           }
         }
       },

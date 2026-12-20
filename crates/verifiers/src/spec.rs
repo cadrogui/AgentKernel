@@ -551,7 +551,8 @@ pub(crate) fn is_relative_dir(dir: &str) -> bool {
 
 /// Las reglas comparan rutas literales (`path_matches`): un glob nunca coincidiría y dejaría la
 /// regla sin efecto, así que se rechaza al cargar. Por lo mismo, una ruta que git nunca escribe
-/// así (`a//b`, `a/./b`, espacios al borde) tampoco coincidiría nunca (QA de E8-S7).
+/// así (`a//b`, `a/./b`, espacios al borde) ni una bajo `.home` en la raíz (excluido por
+/// `DiffCheck` porque aloja el `HOME` de la corrida en modo host; H44) tampoco coincidiría nunca.
 pub(crate) fn is_forbidden_path(path: &str) -> bool {
     let trimmed = path.trim_start_matches("./");
     let body = trimmed.strip_suffix('/').unwrap_or(trimmed);
@@ -560,6 +561,7 @@ pub(crate) fn is_forbidden_path(path: &str) -> bool {
         && path.trim() == path
         && !path.starts_with('/')
         && !path.chars().any(|c| c.is_control() || "*?[\\".contains(c))
+        && body.split('/').next() != Some(".home")
         && body
             .split('/')
             .all(|part| !part.is_empty() && part != "." && part != "..")
@@ -819,6 +821,11 @@ name = "p"
             "a\nb",
             "/etc",
             "",
+            ".home",
+            ".home/",
+            "./.home",
+            "./.home/",
+            ".home/secret",
         ] {
             assert!(parse_role(&spec(bad), "r").is_err(), "{bad:?}");
         }
@@ -827,6 +834,8 @@ name = "p"
             "infra/prod",
             "./infra/prod/",
             ".github/workflows/",
+            "sub/.home/",
+            ".homework",
         ] {
             assert!(parse_role(&spec(good), "r").is_ok(), "{good:?}");
         }

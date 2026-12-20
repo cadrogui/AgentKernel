@@ -3715,3 +3715,63 @@ async fn channel_controls_record_the_key_owner_and_comments_are_deduplicated(poo
     assert_eq!(payload["role"], "dev");
     assert_eq!(payload["issue_id"], issue.id.as_uuid().to_string());
 }
+
+/// T-09e (H42 punto 4): `GET /v1/runs` y `GET /v1/runs/{id}` exponen `workspace_repo` y
+/// `saved_commit` (40 hex o `null`).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn runs_expose_saved_commit_and_workspace_repo(pool: PgPool) {
+    let api = Api::new(&pool).await;
+    let (_issue_saved, run_saved, _) = leased_with_run(&pool, api.tenant, "con guardado").await;
+    let (_issue_plain, run_plain, _) = leased_with_run(&pool, api.tenant, "sin guardado").await;
+    let sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+    {
+        let mut conn = api.app.acquire().await.unwrap();
+        runs::set_workspace_repo(&mut conn, RunId::from_uuid(run_saved), "acme/limceron")
+            .await
+            .unwrap();
+        runs::set_saved_commit(&mut conn, RunId::from_uuid(run_saved), sha)
+            .await
+            .unwrap();
+    }
+
+    let read = api.key(api.tenant, "ana", &[Scope::Read]).await;
+    let (status, one_saved) = api
+        .call(
+            Method::GET,
+            &format!("/v1/runs/{run_saved}"),
+            Some(&read),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{one_saved}");
+    assert_eq!(one_saved["workspace_repo"], "acme/limceron");
+    assert_eq!(one_saved["saved_commit"], sha);
+
+    let (status, one_plain) = api
+        .call(
+            Method::GET,
+            &format!("/v1/runs/{run_plain}"),
+            Some(&read),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{one_plain}");
+    assert!(one_plain["workspace_repo"].is_null(), "{one_plain}");
+    assert!(one_plain["saved_commit"].is_null(), "{one_plain}");
+
+    let (status, list) = api.call(Method::GET, "/v1/runs", Some(&read), None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let items = list["items"].as_array().unwrap();
+    let saved_item = items
+        .iter()
+        .find(|r| r["id"] == run_saved.to_string())
+        .expect("corrida guardada en la lista");
+    assert_eq!(saved_item["workspace_repo"], "acme/limceron");
+    assert_eq!(saved_item["saved_commit"], sha);
+    let plain_item = items
+        .iter()
+        .find(|r| r["id"] == run_plain.to_string())
+        .expect("corrida sin guardado en la lista");
+    assert!(plain_item["workspace_repo"].is_null(), "{plain_item}");
+    assert!(plain_item["saved_commit"].is_null(), "{plain_item}");
+}

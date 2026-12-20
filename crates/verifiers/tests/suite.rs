@@ -1661,3 +1661,147 @@ async fn pushes_that_keep_changing_fail_closed() {
         .await;
     assert!(v.passed, "{v:?}");
 }
+
+/// H44 (T-09e): `.home/` en la raíz del directorio de trabajo no cuenta en ninguna métrica
+/// (archivos, líneas, bytes, binarios, repos anidados) en el árbol de trabajo, `HEAD` ni commits
+/// publicados; en cambio `sub/.home/` y `.homework` sí cuentan.
+#[tokio::test]
+async fn diff_excludes_root_home_dir_across_worktree_head_and_pushes() {
+    let spec = VerifierSpec::Diff {
+        name: "diff".into(),
+        dir: ".".into(),
+        base: "main".into(),
+        forbidden_paths: Vec::new(),
+        max_files: Some(2),
+        max_changed_lines: Some(20),
+        max_changed_bytes: Some(500),
+        repo: None,
+        timeout_secs: None,
+    };
+    let dir = base_repo();
+    let repo = dir.path();
+    let pins = pin(&spec, repo).await;
+
+    // 1. Árbol de trabajo: texto, binario y repo anidado dentro de `.home/` no cuentan.
+    write(repo, ".home/.claude/session.jsonl", &"x".repeat(4000));
+    std::fs::write(repo.join(".home/bin.dat"), vec![0u8; 4096]).unwrap();
+    let nested_in_home = repo.join(".home/subrepo");
+    std::fs::create_dir_all(&nested_in_home).unwrap();
+    git(&nested_in_home, &["init", "-q", "-b", "main"]);
+    write(&nested_in_home, "a.txt", "uno\n");
+    git(&nested_in_home, &["add", "."]);
+    git(&nested_in_home, &["commit", "-q", "-m", "en home"]);
+
+    let v = check(&spec, repo, &pins).await;
+    assert!(v.passed, "{v:?}");
+    assert_eq!(v.checks[0].evidence["files"], 0, "{v:?}");
+    assert_eq!(v.checks[0].evidence["changed_lines"], 0, "{v:?}");
+    assert_eq!(v.checks[0].evidence["changed_bytes"], 0, "{v:?}");
+    assert_eq!(v.checks[0].evidence["binary_bytes"], 0, "{v:?}");
+    assert_eq!(v.checks[0].evidence["nested_repos"], 0, "{v:?}");
+
+    // 2. `HEAD` y commit publicado que incluyen archivos bajo `.home/` tampoco los cuentan
+    //    (incluso si `HEAD` vuelve a la base y el commit solo queda en los pushes).
+    write(repo, ".home/committed.txt", &"y\n".repeat(100));
+    git(repo, &["add", "-f", ".home/committed.txt"]);
+    git(repo, &["commit", "-q", "-m", "commit con home"]);
+    let pushed = git_out(repo, &["rev-parse", "HEAD"]);
+    let published = Published::new(&[pushed.as_str()]);
+    let v = check_published(&spec, repo, &pins, &published).await;
+    assert!(v.passed, "{v:?}");
+    assert_eq!(v.checks[0].evidence["files"], 0, "{v:?}");
+    assert_eq!(v.checks[0].evidence["changed_lines"], 0, "{v:?}");
+    assert_eq!(v.checks[0].evidence["changed_bytes"], 0, "{v:?}");
+
+    git(repo, &["reset", "--hard", "-q", "main"]);
+    let v = check_published(&spec, repo, &pins, &published).await;
+    assert!(v.passed, "{v:?}");
+    assert_eq!(v.checks[0].evidence["files"], 0, "{v:?}");
+
+    // 3. `sub/.home/` y `.homework` SÍ se cuentan.
+    write(repo, "sub/.home/nota.txt", "hola\n");
+    write(repo, ".homework", "tarea\n");
+    let v = check(&spec, repo, &pins).await;
+    assert!(v.passed, "{v:?}");
+    assert_eq!(v.checks[0].evidence["files"], 2, "{v:?}");
+    assert_eq!(v.checks[0].evidence["changed_lines"], 2, "{v:?}");
+}
+
+/// H44 (T-09e): excluir `.home/` no abre una vía de engaño: un enlace simbólico `.home` hacia
+/// otro directorio del repo, un archivo regular `.home` o un gitlink `.home` sí se cuentan.
+#[tokio::test]
+async fn root_home_symlink_file_and_gitlink_still_count() {
+    let spec = VerifierSpec::Diff {
+        name: "diff".into(),
+        dir: ".".into(),
+        base: "main".into(),
+        forbidden_paths: Vec::new(),
+        max_files: Some(0),
+        max_changed_lines: Some(0),
+        max_changed_bytes: Some(0),
+        repo: None,
+        timeout_secs: None,
+    };
+
+    // Caso 1: enlace simbólico `.home` -> `src` (en árbol de trabajo y en HEAD).
+    {
+        let dir = base_repo();
+        let repo = dir.path();
+        let pins = pin(&spec, repo).await;
+        std::os::unix::fs::symlink("src", repo.join(".home")).unwrap();
+        let v = check(&spec, repo, &pins).await;
+        assert_eq!(v.reasons(), vec![FailReason::DiffTooLarge], "{v:?}");
+        assert_eq!(v.checks[0].evidence["files"], 1, "{v:?}");
+
+        git(repo, &["add", ".home"]);
+        git(repo, &["commit", "-q", "-m", "symlink home"]);
+        std::fs::remove_file(repo.join(".home")).unwrap();
+        std::fs::create_dir(repo.join(".home")).unwrap();
+        let v = check(&spec, repo, &pins).await;
+        assert_eq!(v.reasons(), vec![FailReason::DiffTooLarge], "{v:?}");
+        assert_eq!(v.checks[0].evidence["files"], 1, "{v:?}");
+    }
+
+    // Caso 2: archivo regular `.home` (en árbol de trabajo y en HEAD).
+    {
+        let dir = base_repo();
+        let repo = dir.path();
+        let pins = pin(&spec, repo).await;
+        write(repo, ".home", "linea 1\nlinea 2\n");
+        let v = check(&spec, repo, &pins).await;
+        assert_eq!(v.reasons(), vec![FailReason::DiffTooLarge], "{v:?}");
+        assert_eq!(v.checks[0].evidence["files"], 1, "{v:?}");
+        assert_eq!(v.checks[0].evidence["changed_lines"], 2, "{v:?}");
+
+        git(repo, &["add", ".home"]);
+        git(repo, &["commit", "-q", "-m", "file home"]);
+        std::fs::remove_file(repo.join(".home")).unwrap();
+        let v = check(&spec, repo, &pins).await;
+        assert_eq!(v.reasons(), vec![FailReason::DiffTooLarge], "{v:?}");
+        assert_eq!(v.checks[0].evidence["files"], 1, "{v:?}");
+    }
+
+    // Caso 3: gitlink / repo anidado en `.home` (cuenta el gitlink y sus archivos).
+    {
+        let dir = base_repo();
+        let repo = dir.path();
+        let pins = pin(&spec, repo).await;
+        let nested = repo.join(".home");
+        std::fs::create_dir_all(&nested).unwrap();
+        git(&nested, &["init", "-q", "-b", "main"]);
+        for i in 0..5 {
+            write(&nested, &format!("f{i}.txt"), "contenido\n");
+        }
+        git(&nested, &["add", "."]);
+        git(&nested, &["commit", "-q", "-m", "gitlink home"]);
+
+        let v = check(&spec, repo, &pins).await;
+        assert_eq!(v.reasons(), vec![FailReason::DiffTooLarge], "{v:?}");
+        assert_eq!(v.checks[0].evidence["nested_repos"], 1, "{v:?}");
+        assert_eq!(v.checks[0].evidence["files"], 6, "{v:?}");
+        assert!(
+            v.checks[0].evidence["changed_lines"].as_u64().unwrap() >= 5,
+            "{v:?}"
+        );
+    }
+}
