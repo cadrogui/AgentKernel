@@ -1,0 +1,89 @@
+id = "rt-027-json-stringify-ub-nan-inf"
+role = "dev"
+title = "El serializador JSON tiene comportamiento indefinido con valores fuera de rango y emite nan/inf"
+body = """
+En `runtime/json.c`, `stringify_value` evalúa `d == (double)(long long)d && d >= -1e15 && d <= 1e15` antes de comprobar que `d` sea finito y esté en rango. Cuando `d` es `1e300`, `NAN` o `INFINITY`, la conversión `(long long)d` produce comportamiento indefinido (detectado por UBSan como `float-cast-overflow`). Además, para `NAN` e `INFINITY` la rama `else` formatea con `%.17g`, emitiendo `nan` o `inf`, que no son JSON válido.
+
+Dónde ocurre:
+- `runtime/json.c`: función `stringify_value` (rama `LCN_JSON_NUMBER`).
+
+Cómo reproducirlo:
+- Compilar `runtime/json.c` con `-fsanitize=address,undefined -fno-sanitize-recover=all` y llamar a `lcn_json_stringify` sobre valores creados con `lcn_json_number_new(1e300)`, `lcn_json_number_new(NAN)` y `lcn_json_number_new(INFINITY)`.
+- En el estado actual UBSan aborta con `runtime error: 1e+300 is outside the range of representable values of type 'long long'`, y sin UBSan se emiten literales `nan`/`inf` inválidos.
+
+Resultado esperado:
+- `lcn_json_stringify` comprueba finitud y rango antes de convertir a `long long`, ejecutando limpiamente bajo ASan/UBSan (`-fno-sanitize-recover=all`) para `1e300`, `NAN`, `INFINITY` y `-INFINITY`.
+- Para valores no finitos (`NAN`, `INFINITY`, `-INFINITY`) nunca emite `nan` ni `inf`: serializa como `null` (JSON válido) o devuelve error (`NULL`).
+- Los números finitos (`0`, `42`, `-123`, `3.5`, `1e300`) se serializan como JSON válido que `lcn_json_parse` puede volver a leer.
+"""
+verify_cmd = """set -e
+cat <<'EOF' > /tmp/v_rt027.c
+#include "json.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int check_nonfinite(double d) {
+    LcnJsonValue *v = lcn_json_number_new(d);
+    if (!v) return 10;
+    char *s = lcn_json_stringify(v);
+    lcn_json_free(v);
+    if (s != NULL) {
+        if (strcmp(s, "null") != 0) {
+            fprintf(stderr, "FAIL: non-finite serialized as '%s'\\n", s);
+            free(s);
+            return 11;
+        }
+        free(s);
+    }
+    return 0;
+}
+
+int main(void) {
+    /* 1. Large finite double (triggers UB on base) */
+    LcnJsonValue *big = lcn_json_number_new(1e300);
+    if (!big) return 2;
+    char *sb = lcn_json_stringify(big);
+    lcn_json_free(big);
+    if (!sb) return 3;
+    LcnJsonValue *parsed = lcn_json_parse(sb, strlen(sb));
+    free(sb);
+    if (!parsed || parsed->type != LCN_JSON_NUMBER) return 4;
+    lcn_json_free(parsed);
+
+    /* 2. Non-finite values: no UB, never nan/inf */
+    int rc;
+    if ((rc = check_nonfinite(NAN)) != 0) return rc;
+    if ((rc = check_nonfinite(INFINITY)) != 0) return rc;
+    if ((rc = check_nonfinite(-INFINITY)) != 0) return rc;
+
+    /* 3. Normal integers and floats */
+    LcnJsonValue *n1 = lcn_json_number_new(42.0);
+    char *s1 = lcn_json_stringify(n1);
+    lcn_json_free(n1);
+    if (!s1 || strcmp(s1, "42") != 0) { free(s1); return 5; }
+    free(s1);
+
+    LcnJsonValue *n2 = lcn_json_number_new(3.5);
+    char *s2 = lcn_json_stringify(n2);
+    lcn_json_free(n2);
+    if (!s2 || strcmp(s2, "3.5") != 0) { free(s2); return 6; }
+    free(s2);
+
+    return 0;
+}
+EOF
+cc -std=gnu99 -O1 -g -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all -fno-omit-frame-pointer -w -D_GNU_SOURCE -Iruntime /tmp/v_rt027.c runtime/json.c -lm -o /tmp/v_rt027
+/tmp/v_rt027
+rm -f /tmp/v_rt027.c /tmp/v_rt027
+"""
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): runtime H-027 (RT-027)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"

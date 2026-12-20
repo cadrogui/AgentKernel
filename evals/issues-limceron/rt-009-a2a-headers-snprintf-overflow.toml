@@ -1,0 +1,125 @@
+id = "rt-009-a2a-headers-snprintf-overflow"
+role = "dev"
+title = "a2a_build_headers acumula el retorno de snprintf sin acotar y desborda el buffer de pila"
+body = """
+En `runtime/a2a.c`, la función `a2a_build_headers` construye las cabeceras HTTP en un buffer local `buf[4096]` acumulando `pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, ...)` sin comprobar si `snprintf` truncó. Cuando el token de autenticación (`auth_token`) o las cabeceras personalizadas superan los 4096 bytes, `pos` excede `sizeof(buf)`, la siguiente llamada calcula `sizeof(buf) - pos` con subdesbordamiento de `size_t` y escribe fuera de los límites del buffer de pila. Además, `lcn_a2a_add_header` y `lcn_a2a_set_auth` aceptan caracteres CR/LF (`\\r`/`\\n`) sin validación, permitiendo inyección de cabeceras HTTP.
+
+Dónde ocurre:
+- `runtime/a2a.c`: funciones `a2a_build_headers`, `lcn_a2a_add_header`, `lcn_a2a_set_auth` y `lcn_a2a_connect_with_auth`.
+
+Cómo reproducirlo:
+- Compilar `runtime/a2a.c` con AddressSanitizer (`-fsanitize=address,undefined -fno-sanitize-recover=all`), conectar un cliente con un token de 5000 bytes más una cabecera personalizada y llamar a `lcn_a2a_send_full` (usando un stub de transporte HTTP).
+- En el estado actual, ASan detecta `stack-buffer-overflow` dentro de `a2a_build_headers`.
+
+Resultado esperado:
+- Con un token de 5000 bytes y cabeceras adicionales, `lcn_a2a_send_full` no produce ningún desborde ni error bajo ASan/UBSan (ya sea usando un buffer dinámico o fallando/acotando de forma segura).
+- Cabeceras o tokens que contengan `\\r` o `\\n` son rechazados (no se emiten cabeceras inyectadas en `extra_headers`).
+- Con un token y cabeceras normales, `Authorization: Bearer <token>` y las cabeceras personalizadas se envían correctamente.
+"""
+verify_cmd = """set -e
+cat <<'EOF' > /tmp/v_rt009.c
+#include "a2a.h"
+#include "http.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static char *captured_headers = NULL;
+
+LcnHttpResponse *lcn_http_post_with_headers(const char *url, const char *body,
+                                            const char *content_type,
+                                            const char *extra_headers) {
+    (void)url; (void)body; (void)content_type;
+    free(captured_headers);
+    captured_headers = extra_headers ? strdup(extra_headers) : NULL;
+    LcnHttpResponse *r = (LcnHttpResponse *)calloc(1, sizeof(LcnHttpResponse));
+    if (!r) return NULL;
+    r->status_code = 200;
+    r->body = strdup("{\\"status\\":\\"ok\\",\\"result\\":\\"ok\\"}");
+    r->body_len = strlen(r->body);
+    return r;
+}
+
+LcnHttpResponse *lcn_http_get(const char *url) {
+    (void)url;
+    return NULL;
+}
+
+void lcn_http_response_free(LcnHttpResponse *resp) {
+    if (!resp) return;
+    free(resp->body);
+    free(resp->headers);
+    free(resp);
+}
+
+int main(void) {
+    /* 1. Normal headers work */
+    LcnA2AClient *c1 = lcn_a2a_connect_with_auth("http://127.0.0.1:1", "a", "tok123");
+    if (!c1) return 2;
+    lcn_a2a_set_retries(c1, 0, 0);
+    lcn_a2a_add_header(c1, "X-Foo", "bar");
+    LcnA2AResponse *r1 = lcn_a2a_send_full(c1, "hi");
+    lcn_a2a_response_free(r1);
+    lcn_a2a_disconnect(c1);
+    if (!captured_headers ||
+        strstr(captured_headers, "Authorization: Bearer tok123") == NULL ||
+        strstr(captured_headers, "X-Foo: bar") == NULL) {
+        fprintf(stderr, "FAIL: normal headers missing\\n");
+        free(captured_headers);
+        return 3;
+    }
+
+    /* 2. Large auth tokens (4090 and 5000 bytes) + custom header: must not overflow */
+    size_t lens[2] = { 4090, 5000 };
+    for (int i = 0; i < 2; i++) {
+        char *big_tok = (char *)malloc(lens[i] + 1);
+        if (!big_tok) return 4;
+        memset(big_tok, 'A', lens[i]);
+        big_tok[lens[i]] = '\\0';
+        LcnA2AClient *c2 = lcn_a2a_connect_with_auth("http://127.0.0.1:1", "a", big_tok);
+        free(big_tok);
+        if (c2) {
+            lcn_a2a_set_retries(c2, 0, 0);
+            lcn_a2a_add_header(c2, "X-Extra", "val");
+            LcnA2AResponse *r2 = lcn_a2a_send_full(c2, "hi");
+            lcn_a2a_response_free(r2);
+            lcn_a2a_disconnect(c2);
+        }
+    }
+
+    /* 3. CR/LF injection in header or auth token must be rejected */
+    free(captured_headers);
+    captured_headers = NULL;
+    LcnA2AClient *c3 = lcn_a2a_connect("http://127.0.0.1:1");
+    if (!c3) return 5;
+    lcn_a2a_set_retries(c3, 0, 0);
+    lcn_a2a_set_auth(c3, "tok\\r\\nX-Injected-Auth: evil");
+    lcn_a2a_add_header(c3, "X-Good", "ok\\r\\nX-Injected-Hdr: evil");
+    LcnA2AResponse *r3 = lcn_a2a_send_full(c3, "hi");
+    lcn_a2a_response_free(r3);
+    lcn_a2a_disconnect(c3);
+    if (captured_headers &&
+        (strstr(captured_headers, "X-Injected-Auth") != NULL ||
+         strstr(captured_headers, "X-Injected-Hdr") != NULL)) {
+        fprintf(stderr, "FAIL: CR/LF header injection was not rejected\\n");
+        free(captured_headers);
+        return 6;
+    }
+
+    free(captured_headers);
+    return 0;
+}
+EOF
+cc -std=gnu99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -w -D_GNU_SOURCE -Iruntime /tmp/v_rt009.c runtime/a2a.c runtime/json.c -lm -o /tmp/v_rt009
+/tmp/v_rt009
+rm -f /tmp/v_rt009.c /tmp/v_rt009
+"""
+max_attempts = 2
+timeout_secs = 1800
+
+[provenance]
+source = "auditoría C-06 de limceron-lang/limceron (commit ca602961292549402d940f2670f2080518f8adee): runtime H-009 (RT-009)"
+author = "AgentKernel (C-07)"
+# Licencia pendiente de confirmación por Mikel (docs/evals/c07-seleccion.md).
+license = "MIT OR Apache-2.0"
+created = "2026-12-20"
