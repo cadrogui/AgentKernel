@@ -844,4 +844,4 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - Diez tests nuevos, incluido uno de punta a punta que arranca con un temporal huérfano. Validación del coordinador: lint y lint-arch en verde, `just test` 1361 pasados, 0 fallados, 42 ignorados; `just test-sandbox` 41 pasados, 0 fallados.
   - Antes de que este código corra contra el espejo real, el coordinador respaldó `main` y las cinco ramas de la auditoría en `~/ak-entregas-c06/auditoria-ramas.bundle`.
   - Para tener en cuenta al operar: si otro worker tiene tomado el candado de un repo, el arranque espera hasta `AK_REPO_GIT_TIMEOUT_SECS` (300 s por defecto) por ese repo antes de seguir.
-- **Etapa 2, lo que sigue:** T-09d (guardado tras herramienta larga), la última tarea de la etapa. Después, la etapa 3, que empieza por el ADR-0075 de la parada de emergencia. Después C-07; T-09d (guardado tras herramienta larga) antes de activar una tabla de herramientas largas.
+- **Etapa 2, lo que sigue:** T-09d (guardado tras herramienta larga), la última tarea de la etapa. Después, la etapa 3, que empieza por el ADR-0075 de la parada de emergencia.
