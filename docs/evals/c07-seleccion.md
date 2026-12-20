@@ -1,6 +1,6 @@
 # C-07 · Propuesta de selección de hallazgos para el set del baseline
 
-Estado: **propuesta del coordinador, pendiente de que Mikel la ajuste o la vete**. El plan (`docs/status/plan-2026-12-17.md`, C-07) pide elegir 20–30 hallazgos de la auditoría de Limceron y escribirlos como casos en `evals/issues-limceron/` con su `verify_cmd`. Ese set es el del baseline (H1) y el de los experimentos de la etapa 5.
+Estado: **aplicada el 2026-12-20**. Los 30 candidatos se convirtieron en casos de `evals/issues-limceron/` (lotes C-07a, C-07b y C-07c), todos confirmados sobre el commit base; ninguno se reemplazó. Mikel puede pedir cambios: los casos son archivos. Queda pendiente su confirmación de la licencia (H52 de `docs/status/revision-humana.md`). Lo que sigue es la propuesta original. El plan (`docs/status/plan-2026-12-17.md`, C-07) pide elegir 20–30 hallazgos de la auditoría de Limceron y escribirlos como casos en `evals/issues-limceron/` con su `verify_cmd`. Ese set es el del baseline (H1) y el de los experimentos de la etapa 5.
 
 Origen: los 110 hallazgos de C-06 (`docs/evals/auditoria-limceron.md`). Los entregables completos están en las ramas `ak/issue-<id>` del espejo local.
 
@@ -55,7 +55,9 @@ Prefijos: TB tests y build, CF compilador (análisis), CB compilador (generació
 
 Reparto: 4 `critical`, 12 `high`, 11 `medium`, 3 `low`. Por área: 5 de tests y build, 10 de análisis, 4 de generación de código, 5 de runtime, 6 de seguridad.
 
-## Lo que queda por decidir
+## Lo que quedaba por decidir (resuelto al escribir los casos)
+
+Los cuatro de generación de código se reprodujeron y entraron. RT-016 entró con un asignador interpuesto y LeakSanitizer. SG-005 entró acotado a rechazar metacaracteres de shell sin ejecutar nada. La licencia sigue pendiente de Mikel.
 
 - **Los cuatro de generación de código (CB)** salen de un área que no ejecutó nada. Al escribir el caso hay que confirmar el defecto con una reproducción; el que no se confirme se reemplaza.
 - **RT-016** (pérdida de resultados si falla `realloc`) no tiene una verificación automática razonable sin inyectar fallas de memoria. Candidato a salir.

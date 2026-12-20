@@ -121,7 +121,7 @@ El 2026-12-19 Mikel pidió al coordinador revisar esta lista y decidir por su cu
 | H49 | El comentario de una reapertura sin pregunta previa no llega al agente | CERRADO | T-10f |
 | H50 | El handoff de un corte R3 sobrevive al rechazo o al vencimiento | CERRADO | T-10f |
 | H51 | Para el `auditor`, R3 es `deny` directo (archivo protegido `policies/base.cedar`) | DECIDIDO | T-10e |
-| H52 | Licencia y selección de los casos de `evals/issues-limceron/` | MIKEL | C-07 |
+| H52 | Licencia de los casos de `evals/issues-limceron/` | MIKEL | C-07 |
 | D15 | `policies/repos.toml.example` (registro de repos) | CERRADO | — |
 | H11 | Umbrales de cuota y Telegram | MIKEL | RH-12 |
 | H12 | Salida `needs_human` | DECIDIDO | — |
@@ -640,6 +640,7 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 - **Estado:** el primer lote (C-07a, diez casos) está en `main` con `license = "MIT OR Apache-2.0"`, las licencias del árbol de Limceron, y un comentario que dice que falta confirmarla. La propuesta de los treinta candidatos está en `docs/evals/c07-seleccion.md`; el coordinador avanzó con los diez mejor respaldados.
 - **Lo que tiene que decidir Mikel:** (1) si esa licencia vale para los casos, que describen defectos de un repo suyo; (2) si quiere cambiar alguno de los veinte candidatos que faltan (el documento marca tres dudosos: los de generación de código sin reproducir, RT-016 y SG-005).
 - **Efecto de no decidir:** ninguno inmediato; los casos son archivos y la licencia se cambia con un reemplazo de texto. Tiene que quedar resuelto antes de correr el baseline.
+- **Actualización (2026-12-20, cierre de C-07, merge `9159149`):** los 30 candidatos ya son casos; los tres dudosos se confirmaron con una reproducción y entraron. De la selección no queda nada por decidir, salvo que Mikel quiera cambiar algún caso. Sigue pendiente solo la licencia.
 
 #### H11 · Umbrales de cuota y Telegram — MIKEL
 
