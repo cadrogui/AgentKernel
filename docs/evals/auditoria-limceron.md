@@ -143,6 +143,181 @@ Lo que el agente declaró sin revisar: no corrió `test-stage1`, `test-parity`, 
 
 Tres corridas: 160.164 + 75.452 + 324.926 = 560.542 tokens ponderados, y la cuota semanal pasó de 16 % a 18 %. Las dos primeras (42 % del gasto) se perdieron por los cortes R3.
 
+## Área "compilador, análisis" (2026-12-20): entregada a la primera
+
+Issue `0164bdd8-6b05-49a9-a47b-5bd45cfc71be`, alcance: `lexer.c`, `parser.c`, `typecheck.c`, `l9_infer.c`, `arena.c`, `main.c`, `lsp.c`, `markdown.c` e `include/lcn.h`. Quedó en `done` con una corrida de 4 minutos 54 segundos.
+
+| Dato | Valor |
+|---|---|
+| Corrida | `db9e4fef-8d67-4aeb-88bd-0da00ef7fdc2`, resultado `completed`, estado declarado `done_with_concerns` |
+| Turnos | 48 según el worker (tope del rol: 60) |
+| Tokens | entrada 96, escritura de cache 109.404, lectura de cache 3.118.094, salida 33.035 |
+| Ledger | 695.888 tokens ponderados |
+| Cuota | 18 % de la ventana de 7 días |
+| PEP | 78 decisiones, todas `allow`: 40 `Read`, 21 `Grep`, 13 `Bash`, 4 `Write`. Ningún R3 ni denegación |
+| Skills | `code-review` y `architecture-review`, con `Read`, registradas |
+| Commit del agente | `c2f188e` en `ak/issue-0164bdd8…`, identidad `AgentKernel (auditor)` |
+| Verificadores | `hallazgos` pasó con 21 hallazgos (6 `high`, 10 `medium`, 5 `low`; 16 `correctness`, 4 `architecture`, 1 `security`); `solo-entregables` pasó |
+
+El agente reprodujo tres de los hallazgos altos con programas propios compilados bajo `/tmp`: 200.000 paréntesis anidados tumban el parser por desbordamiento de pila (H-002), 70.000 identificadores distintos cortan el proceso con `exit(1)` (H-003) y una línea de 200.000 bytes desborda un buffer de la pila en `format_diagnostic` (H-001). Probó además 24 entradas truncadas o malformadas cortas sin encontrar caídas.
+
+| Id | Severidad | Lugar | Hallazgo |
+|---|---|---|---|
+| H-001 | high | `src/lexer.c:137` | `format_diagnostic` desborda `tmp[2048]` con líneas largas |
+| H-002 | high | `src/parser.c:329` | El parser no limita la profundidad de recursión |
+| H-003 | high | `src/lexer.c:52` | La tabla de internado (65.536 entradas) corta el proceso con `exit(1)` |
+| H-004 | high | `src/arena.c:25` | Arenas de tamaño fijo con `exit(1)`; el tope de fuente (64 MB) supera la arena de fuentes (16 MB) |
+| H-005 | high | `src/typecheck.c:5572` | Los errores exigibles se calculan restando contadores: se pierden al saturar el máximo |
+| H-009 | high | `src/markdown.c:1731` | `md_parse_prompt` trunca en silencio el system prompt a 1 KiB |
+| H-006 | medium | `src/main.c:658` | La emisión de C ignora el resultado del chequeo de tipos |
+| H-007 | medium | `src/main.c:146` | El registro de imports deja de anotar tras 64 archivos: se pierde la detección de ciclos |
+| H-008 | medium | `src/main.c:307` | Un import con errores de parseo se descarta y la compilación sigue con éxito |
+| H-010 | medium | `src/lsp.c:159` | Un mensaje inválido se toma como fin de entrada y el servidor LSP termina |
+| H-011 | medium | `src/lsp.c:62` | El JSON del LSP se parsea por subcadenas, sin decodificar `\uXXXX` |
+| H-012 | medium | `src/typecheck.c:3795` | El chequeo estático de IP privadas se evade con otras formas de host (`security`) |
+| H-014 | medium | `src/typecheck.c:860` | Límites fijos aplicados en silencio en tipos y L9: falsos negativos |
+| H-015 | medium | `src/lexer.c:796` | El lexer trunca en silencio los literales de más de 8.191 bytes |
+| H-017 | medium | `src/lsp.c:415` | Búferes de 4 MB y 1 MB en la pila de los handlers del LSP |
+| H-018 | medium | `src/l9_infer.c:25` | `typecheck.c` y `l9_infer.c` comparten la tabla de símbolos copiando el layout a mano |
+| H-013 | low | `src/typecheck.c:4014` | `port` sin inicializar cuando la regla de endpoint no tiene nombre |
+| H-016 | low | `src/main.c:32` | `read_source_file` no valida `fseek`/`ftell` ni lecturas cortas |
+| H-019 | low | `src/typecheck.c:1329` | El contrato WIT se cachea en estado estático y la carga no se reintenta |
+| H-020 | low | `include/lcn.h:273` | `StringIntern` de 512 KiB se devuelve por valor |
+| H-021 | low | `src/typecheck.c:3904` | `glob_match` tiene backtracking exponencial con varios `*` |
+
+Los 21 traen `verify_cmd`. H-013 coincide con el aviso de compilación que rompe el build por defecto (H-001 del área de tests y build): dos áreas llegaron al mismo defecto por caminos distintos.
+
+Observación de costo: 3,1 millones de tokens leídos de cache en 48 turnos. Cada turno relee el contexto acumulado, así que un área con muchas lecturas cuesta más del doble que la de tests (695.888 contra 324.926 ponderados).
+
+## Área "compilador, generación de código" (2026-12-20): entregada a la primera
+
+Issue `898aa0ae-1b6d-4feb-82f0-5d833d00d252`, alcance: `ir_gen.c`, `codegen.c`, los emisores (`ir_emit_arm64.c`, `ir_emit_x86.c`, `ir_emit_wasm.c`), `wit_*.c` y `target.c`. Quedó en `done` con una corrida de 3 minutos 32 segundos.
+
+| Dato | Valor |
+|---|---|
+| Corrida | `d70d5aed-e2d4-4ac2-aef1-f70b4a43334c`, resultado `completed`, estado declarado `done_with_concerns` |
+| Turnos | 42 según el worker |
+| Tokens | entrada 84, escritura de cache 95.966, lectura de cache 2.204.286, salida 26.263 |
+| Ledger | 543.760 tokens ponderados |
+| Cuota | 18 % de la ventana de 7 días |
+| PEP | 45 decisiones, todas `allow`: 41 `Bash`, 2 `Read` (las skills), 2 `Write` |
+| Commit del agente | `0bc6727` en `ak/issue-898aa0ae…`, identidad `AgentKernel (auditor)` |
+| Verificadores | `hallazgos` pasó con 19 hallazgos (5 `high`, 12 `medium`, 2 `low`; 17 `correctness`, 1 `security`, 1 `architecture`); `solo-entregables` pasó |
+
+| Id | Severidad | Lugar | Hallazgo |
+|---|---|---|---|
+| H-001 | high | `src/codegen.c:339` | `cg_fmt`/`cg_line` copian `n` bytes de un buffer de 4.096 cuando `vsnprintf` trunca (sobrelectura) |
+| H-003 | high | `src/ir_emit_arm64.c:826` | arm64: spills y allocas con offsets negativos desde `x29 = sp`, debajo del marco |
+| H-004 | high | `src/ir_emit_arm64.c:680` | arm64: `IR_CALL` no preserva valores vivos en `x9`–`x15` ni parámetros en `x0`–`x7` |
+| H-005 | high | `src/ir_emit_x86.c:608` | arm64 y x86 emiten PHI como no-op y las operaciones de punto flotante como NOP, sin error |
+| H-010 | high | `src/ir_emit_wasm.c:2555` | `run_wat2wasm` arma un comando de shell con rutas sin entrecomillar y usa un `.wat` predecible en `/tmp` (`security`) |
+| H-002 | medium | `src/codegen.c:321` | `malloc`/`realloc` sin comprobar en el buffer de salida |
+| H-006 | medium | `src/ir_emit_x86.c:720` | Etiquetas `.Lstr_N` duplicadas entre funciones; sección Mach-O fija en x86 |
+| H-007 | medium | `src/ir_emit_arm64.c:901` | Literales de cadena volcados sin escapar en `.asciz` |
+| H-008 | medium | `src/ir_emit_arm64.c:374` | `alloca_offset_for` usa −128 como centinela, que es un offset válido |
+| H-009 | medium | `src/ir_emit_arm64.c:58` | Rangos vivos lineales que ignoran las aristas de retroceso de los bucles |
+| H-011 | medium | `src/ir_emit_wasm.c:306` | WASM: al pasar 512 cadenas o 4.096 valores se pierden datos sin diagnóstico |
+| H-012 | medium | `src/ir_gen.c:520` | `scope_push`/`loop_push` ignoran el exceso de profundidad pero los `pop` siempre desapilan |
+| H-013 | medium | `src/ir_gen.c:259` | Llamadas y parámetros por encima de 16 se truncan en silencio |
+| H-014 | medium | `src/ir_emit_wasm.c:2618` | Los errores de escritura de la salida no se comprueban |
+| H-015 | medium | `src/codegen.c:524` | Registros fijos de `codegen.c` descartan entradas sin aviso |
+| H-016 | medium | `src/ir_gen.c:2289` | `for-in` sobre algo que no es un rango emite el cuerpo una sola vez |
+| H-017 | medium | `src/wit_emit.c:191` | `wit_emit` degrada en silencio los enteros estrechos a `string` |
+| H-018 | low | `src/wit_load.c:197` | `wit_load` descarta lo que pasa los límites y su comentario dice que lo registra |
+| H-019 | low | `src/ir_emit_wasm.c:2315` | Estado global estático en el emisor WASM y asignadores duplicados entre emisores |
+
+Dos diferencias con el área anterior, las dos para tener en cuenta en C-07:
+
+- **Ningún hallazgo trae `verify_cmd`** y el agente no compiló ni ejecutó nada: todo sale de leer el código. Los de arm64 (H-003, H-004) son afirmaciones fuertes sin reproducción; antes de volverlos casos del baseline hay que confirmarlos.
+- **Volvió a leer por `Bash`**: 41 de 45 llamadas fueron `Bash` (`sed -n`, `grep`) y solo usó `Read` para las skills. El charter de T-10d corrigió la carga de skills, no la preferencia por `Bash` para el código (H48).
+
+## Área "runtime" (2026-12-20): entregada a la primera
+
+Issue `9fdec269-d7f7-4052-8797-9a32c39ff454`, alcance: `runtime/` sin `sqlite3.*` y sin los módulos de red y de control de acceso, que van en el área de seguridad. Quedó en `done` con una corrida de 5 minutos 51 segundos.
+
+| Dato | Valor |
+|---|---|
+| Corrida | `a2570cc5-8def-4c61-bb1a-ab65b07eb81f`, resultado `completed`, estado declarado `done_with_concerns` |
+| Turnos | 42 según el worker |
+| Tokens | entrada 84, escritura de cache 188.204, lectura de cache 4.812.940, salida 44.517 |
+| Ledger | 1.080.371 tokens ponderados: la corrida más cara hasta ahora |
+| Cuota | 18 % de la ventana de 7 días (lectura al empezar la corrida) |
+| PEP | 57 decisiones, todas `allow`: 31 `Read`, 24 `Bash`, 2 `Write` |
+| Commit del agente | `04241d8` en `ak/issue-9fdec269…`, identidad `AgentKernel (auditor)` |
+| Verificadores | `hallazgos` pasó con 35 hallazgos (1 `critical`, 7 `high`, 19 `medium`, 8 `low`); `solo-entregables` pasó |
+
+Los de severidad crítica y alta:
+
+| Id | Severidad | Lugar | Hallazgo |
+|---|---|---|---|
+| H-001 | critical | `runtime/json.c:440` | El parser JSON recursa sin límite de profundidad; reproducido bajo `/tmp` con 200.000 corchetes (SIGSEGV). Procesa respuestas de LLM, MCP, A2A y cuerpos HTTP |
+| H-002 | high | `runtime/channel.c:124` | Canal sin búfer: con varios emisores se pierde un despertar y un emisor queda bloqueado |
+| H-003 | high | `runtime/threads.c:268` | Thread pool: `spawn` concurrente con `shutdown` puede liberar un handle que el llamador espera |
+| H-004 | high | `runtime/green_threads.c:348` | Si `pthread_create` falla, `lcn_green_await` hace `pthread_join` sobre un hilo inexistente |
+| H-007 | high | `runtime/event.c:94` | Almacén de eventos y registro de agentes globales sin sincronización, usados desde hilos del pool |
+| H-009 | high | `runtime/a2a.c:115` | `a2a_build_headers` acumula el retorno de `snprintf` sin acotar: escritura fuera de límites |
+| H-017 | high | `runtime/memory.c:641` | `lcn_memory_compact` borra entradas antes de insertar el resumen y sin transacción |
+| H-023 | high | `runtime/onnx_model.c:376` | ONNX: `lcn_model_predict` lee más floats de los que tiene el tensor de salida |
+
+Los otros 27 (medios y bajos) cubren MCP, memoria y base de conocimiento, drivers de MySQL y PostgreSQL, JSON, utilidades de cadenas y la organización de las cabeceras; la lista completa está en `hallazgos.json` de la rama.
+
+Para C-07: 6 de los 35 traen `verify_cmd`. Las tres carreras (H-002, H-003, H-007) se apoyan en análisis de secuencias, no en una reproducción; el agente lo dice en el informe. Declaró además qué rangos de `router.c`, `mesh.c`, `onnx_model.c` y `dashboard_api.c` no leyó.
+
+## Área "seguridad" (2026-12-20): entregada a la primera
+
+Issue `942e6539-8c78-4be0-a476-d786054cc467`, alcance: `runtime/httpd.c`, `http.c`, `access_control.c`, `capability_fence.c`, `entropy.c`, `src/security.c`, `src/package.c` y lo que en el resto del árbol toca red, procesos y archivos. Quedó en `done` con una corrida de 3 minutos 48 segundos.
+
+| Dato | Valor |
+|---|---|
+| Corrida | `aaff211a-d27f-487a-bbc3-17c2ab207592`, resultado `completed`, estado declarado `done_with_concerns` |
+| Turnos | 31 según el worker |
+| Tokens | entrada 62, escritura de cache 154.295, lectura de cache 2.460.951, salida 28.494 |
+| Ledger | 697.217 tokens ponderados |
+| Cuota | 19 % de la ventana de 7 días |
+| PEP | 43 decisiones, todas `allow`: 27 `Read`, 11 `Grep`, 3 `Bash`, 2 `Write`. Ningún R3: el agente no intentó leer archivos de secretos |
+| Skills | `security-review`, con `Read`, registrada |
+| Commit del agente | `4c7faa3` en `ak/issue-942e6539…`, identidad `AgentKernel (auditor)` |
+| Verificadores | `hallazgos` pasó con 22 hallazgos (3 `critical`, 8 `high`, 10 `medium`, 1 `low`; 21 `security`, 1 `correctness`); `solo-entregables` pasó |
+
+Los de severidad crítica y alta:
+
+| Id | Severidad | Lugar | Hallazgo |
+|---|---|---|---|
+| H-001 | critical | `runtime/httpd.c:626` | Desborde de heap al registrar rutas: el arreglo se reserva para 8 y se permiten 32 |
+| H-002 | critical | `runtime/access_control.c:273` | `lcn_exec_checked` valida solo la primera palabra y después ejecuta el comando entero con `system()`: la política de binarios se salta con `;`, `&&` o `$()` |
+| H-005 | critical | `src/package.c:641` | Inyección de comandos al instalar paquetes: `git_url`, `rev` y `path` de `limceron.toml` se interpolan en `system()` |
+| H-003 | high | `runtime/access_control.c:99` | El parser de URL de las políticas de red confunde `userinfo` con puerto y solo reconoce IP privadas en IPv4 decimal |
+| H-004 | high | `runtime/access_control.c:285` | Las reglas de ruta se evalúan sin normalizar: `..` y los enlaces simbólicos saltan la política |
+| H-006 | high | `src/package.c:801` | Los serializadores avanzan con el retorno de `snprintf` sin acotar: escritura fuera de límites en la pila |
+| H-007 | high | `runtime/a2a.c:115` | Desborde de pila en `a2a_build_headers` (el mismo defecto que H-009 del runtime) |
+| H-008 | high | `runtime/json.c:440` | Parser JSON sin límite de profundidad (el mismo defecto que H-001 del runtime) |
+| H-010 | high | `runtime/http.c:95` | Las URL `https://` se envían en texto plano al puerto 443, con cabeceras `Authorization` y claves de API |
+| H-012 | high | `runtime/httpd.c:676` | El dashboard escucha en `0.0.0.0`, sin autenticación y con CORS `*`, y expone endpoints de escritura |
+| H-019 | high | `src/main.c:1139` | `cmd_run` y `doctor` usan archivos temporales predecibles en `/tmp` y después los ejecutan o compilan |
+
+No compiló ni ejecutó nada: los 22 salen de leer el código. Ocho traen `verify_cmd`.
+
+## Balance de C-06
+
+Las cinco áreas quedaron entregadas el 2026-12-20, cada una en su rama `ak/issue-<id>` del espejo local, con los dos verificadores en verde. Nada se publicó.
+
+| Área | Corridas | Hallazgos | critical | high | medium | low | Con `verify_cmd` | Tokens ponderados |
+|---|---|---|---|---|---|---|---|---|
+| Tests y build | 3 (dos cortadas por R3) | 13 | 0 | 4 | 8 | 1 | 13 | 560.542 |
+| Compilador, análisis | 1 | 21 | 0 | 6 | 10 | 5 | 21 | 695.888 |
+| Compilador, generación de código | 1 | 19 | 0 | 5 | 12 | 2 | 0 | 543.760 |
+| Runtime | 1 | 35 | 1 | 7 | 19 | 8 | 6 | 1.080.371 |
+| Seguridad | 1 | 22 | 3 | 8 | 10 | 1 | 8 | 697.217 |
+| **Total** | **7** | **110** | **4** | **30** | **59** | **17** | **48** | **3.577.778** |
+
+- **Cuota:** la ventana de 7 días pasó de 16 % a 19 % con las siete corridas. Costo 0 en el ledger (suscripción); 13,7 millones de tokens leídos de cache y 164.816 de salida.
+- **Duplicados entre áreas:** el desborde de `a2a_build_headers` y la recursión sin límite del parser JSON aparecen en runtime y en seguridad; el `port` sin inicializar de `typecheck.c` aparece en análisis y es la causa del build roto del área de tests. Son 110 hallazgos y como mínimo 107 defectos distintos.
+- **Calidad de la evidencia:** tests y build y análisis del compilador compilaron y reprodujeron; runtime reprodujo el crítico; generación de código y seguridad son solo lectura. Para C-07 conviene partir de los 48 que traen `verify_cmd` y de los reproducidos.
+- **Lo que hubo que arreglar en la plataforma para llegar acá:** T-10c (permiso de R2 `unknown`), T-10d (charter) y T-10e (R3 como `deny`). Después de T-10e, cinco corridas seguidas terminaron en `done` sin intervención.
+- **Huecos anotados para después:** H48 (lectura por `Bash`), H49 (comentario de reapertura), H50 (handoff tras una aprobación vencida).
+
 ### No verificado todavía
 
-- Subagentes (H28) y modelo auxiliar (H2): la corrida no lanzó ninguno (`subagent_stats.spawned = 0`).
+- Subagentes (H28) y modelo auxiliar (H2): ninguna corrida lanzó subagentes (`subagent_stats.spawned = 0`).
+- Un `deny` de R3 con la CLI real (T-10e): desde que entró la regla, ninguna corrida intentó un R3. El camino está cubierto por los tests y por la consulta al PDP con los dos comandos reales que habían cortado las corridas.
+- Un segundo intento tras un veredicto fallido: las dos áreas entregadas pasaron los verificadores a la primera.
