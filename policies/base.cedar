@@ -7,6 +7,9 @@
 // Política base (ADR-0007): autonomía total salvo R3.
 //   R0/R1        -> allow, cualquier rol y entorno.
 //   R2 fuera de prod -> allow para los roles que cambian cosas.
+//   R2 `unknown` fuera de prod -> también allow para `auditor` (compila y
+//                   corre la suite en su copia descartable); no cubre los R2
+//                   de motivo conocido.
 //   R2 en prod   -> allow solo para sre, con la obligación verifiers=[canary].
 //   R3           -> approval_required sin approval_id; con approval_id, allow
 //                   (la saga E6-S3 verifica que la aprobación ate el hash).
@@ -40,6 +43,18 @@ when {
         AgentKernel::Role::"security",
         AgentKernel::Role::"demo"
     ].contains(principal)
+};
+
+@id("allow-r2-unknown-auditor-nonprod")
+permit (
+    principal == AgentKernel::Role::"auditor",
+    action == AgentKernel::Action::"execute",
+    resource
+)
+when {
+    context.risk == 2 &&
+    context.reason == "unknown" &&
+    resource.env != AgentKernel::Env::"prod"
 };
 
 @id("allow-r2-prod-sre")
