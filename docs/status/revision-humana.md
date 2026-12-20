@@ -4,7 +4,7 @@ Este documento reemplaza por completo la lista anterior; la versión vieja queda
 
 - **Fecha:** 2026-12-17. La lista llevaba sin tocarse desde el 2026-10-20.
 - **Quién resolvió:** un agente, por delegación de Mikel del 2026-12-17 ("revísalo y resuélvelo"). Cada ítem se verificó contra `main` (HEAD `14cca6e`) leyendo el código; no se corrieron tests, Docker ni `cargo`.
-- **Recuento (49 ítems el 2026-12-17):** `CERRADO` 3 · `DECIDIDO` 38 · `MIKEL` 8. **Al 2026-12-19 (56 ítems, con H35–H40 y D15):** `CERRADO` 7 · `DECIDIDO` 42 · `MIKEL` 7. **Con H41 y H42 (cierre de T-09b, 58 ítems):** `CERRADO` 8 · `DECIDIDO` 43 · `MIKEL` 7. **Con H40 implementado (cierre de T-09c):** `CERRADO` 9 · `DECIDIDO` 42 · `MIKEL` 7. **Con H43 (cierre de T-10a, 59 ítems):** `CERRADO` 9 · `DECIDIDO` 43 · `MIKEL` 7. **Con H44 y H45 (cierre de T-10b, 61 ítems):** `CERRADO` 10 · `DECIDIDO` 44 · `MIKEL` 7. **Con H46 (preparación de C-06, 62 ítems):** `CERRADO` 10 · `DECIDIDO` 44 · `MIKEL` 8. **Con H46 cerrado (T-10c, 62 ítems):** `CERRADO` 11 · `DECIDIDO` 44 · `MIKEL` 7. Ya no queda nada «a ratificar»: Mikel delegó esas decisiones el 2026-12-19 (sección 2).
+- **Recuento (49 ítems el 2026-12-17):** `CERRADO` 3 · `DECIDIDO` 38 · `MIKEL` 8. **Al 2026-12-19 (56 ítems, con H35–H40 y D15):** `CERRADO` 7 · `DECIDIDO` 42 · `MIKEL` 7. **Con H41 y H42 (cierre de T-09b, 58 ítems):** `CERRADO` 8 · `DECIDIDO` 43 · `MIKEL` 7. **Con H40 implementado (cierre de T-09c):** `CERRADO` 9 · `DECIDIDO` 42 · `MIKEL` 7. **Con H43 (cierre de T-10a, 59 ítems):** `CERRADO` 9 · `DECIDIDO` 43 · `MIKEL` 7. **Con H44 y H45 (cierre de T-10b, 61 ítems):** `CERRADO` 10 · `DECIDIDO` 44 · `MIKEL` 7. **Con H46 (preparación de C-06, 62 ítems):** `CERRADO` 10 · `DECIDIDO` 44 · `MIKEL` 8. **Con H46 cerrado (T-10c, 62 ítems):** `CERRADO` 11 · `DECIDIDO` 44 · `MIKEL` 7. **Con H47 y H48 (T-10d y primera corrida de C-06, 64 ítems):** `CERRADO` 11 · `DECIDIDO` 46 · `MIKEL` 7. Ya no queda nada «a ratificar»: Mikel delegó esas decisiones el 2026-12-19 (sección 2).
 - **Estados:** `CERRADO` = ya está hecho en `main` o quedó obsoleto. `DECIDIDO` = decisión tomada por delegación; si implica cambios, hay una tarea derivada `RH-nn` (lista al final de la sección 4). `MIKEL` = solo él puede hacerlo.
 - **Nada de esto está implementado.** Las tareas `RH-nn` entran al plan de trabajo (`docs/status/plan-2026-12-17.md`, que las ordena y parte las grandes) después del visto bueno de Mikel. Las que tocan `policies/`, `roles/`, `infra/versions.toml` o `.github/CODEOWNERS` entran como PR que Mikel revisa (invariante 7).
 - **Todas las ramas que citaba la lista vieja están en `main`** (`e3s2`, `e6s3-e7s2`, `e7s6`, `e8s5`, `aprob-1020`, `deuda-1020`, `deuda-cache` y las demás). `e10s3` y `e5s4` solo tienen de más un commit de merge de `main` hacia la rama.
@@ -116,6 +116,8 @@ El 2026-12-19 Mikel pidió al coordinador revisar esta lista y decidir por su cu
 | H44 | `DiffCheck` cuenta `.home/` en modo host | DECIDIDO | sin número |
 | H45 | Rol `auditor` y cinco skills (archivos protegidos de T-10b) | CERRADO | T-10b |
 | H46 | La política base no le da R2 al rol `auditor` | CERRADO | T-10c |
+| H47 | Charter del `auditor` ajustado tras la primera corrida real (archivo protegido) | DECIDIDO | T-10d |
+| H48 | El agente real prefiere `Bash` a `Read`: skills sin medir y guarda de `Read` sin efecto | DECIDIDO | sin número |
 | D15 | `policies/repos.toml.example` (registro de repos) | CERRADO | — |
 | H11 | Umbrales de cuota y Telegram | MIKEL | RH-12 |
 | H12 | Salida `needs_human` | DECIDIDO | — |
@@ -587,6 +589,21 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 - **Decide Mikel** (invariante 7: `policies/` entra por PR revisado). Con (a) o (b) la desarrolla Gemini como T-10c, con casos en `policies/tests/base.toml`, y Mikel revisa el diff antes del merge.
 - **Mitigación ya aplicada, sin tocar archivos protegidos:** el cuerpo de cada issue de C-06 pide no usar `rm` (lo que queda bajo `/tmp` se descarta con el contenedor).
 - **Cierre (2026-12-20):** Mikel aprobó la opción (a) ("avancemos con tus recomendaciones"). T-10c la aplicó: política `allow-r2-unknown-auditor-nonprod` en `policies/base.cedar` y diez casos en `policies/tests/base.toml` (commit `ace94cc`, merge `585532e`). El diff de los dos archivos protegidos se le mostró a Mikel en el resumen de la tarea; puede pedir que se revierta. Queda abierto, sin urgencia: el charter de `roles/auditor.toml` sugiere "limpiar todo artefacto", y un `rm -rf` cortaría la corrida a la espera de aprobación; se decide con el resultado de la primera corrida de C-06.
+
+#### H47 · Charter del `auditor` ajustado tras la primera corrida real (archivo protegido) — DECIDIDO
+
+- **Qué es:** T-10d cambió tres viñetas del charter de `roles/auditor.toml` y agregó cinco casos a `policies/tests/base.toml` (invariante 7).
+- **Por qué:** la primera corrida real de C-06 se cortó porque el agente generó `hallazgos.json` con un here-doc por `Bash` cuyo texto citaba un borrado recursivo (R3 por `R3_PATTERNS`). Detalle en `docs/evals/auditoria-limceron.md`.
+- **Cambio:** los entregables se escriben con `Write` y nunca con `Bash`; se compila sobre una copia bajo `/tmp` sin borrar nada (ya no dice "limpiá todo artefacto"); las skills se cargan completas con `Read`. Commit `e6c6773`, merge `68aa696`.
+- **Decisión:** el coordinador lo mergeó tras validar, bajo la forma de trabajo autónoma del 2026-12-20; el diff se le mostró a Mikel en el resumen de la tarea.
+- **Cómo revertir:** `git revert e6c6773` (vuelve el charter anterior y quita los cinco casos; cambia el `l0_hash` del rol).
+
+#### H48 · El agente real prefiere `Bash` a `Read`: skills sin medir y guarda de `Read` sin efecto — DECIDIDO
+
+- **Qué es:** en la primera corrida real del `auditor` las trece llamadas fueron de `Bash` (`cat`, `sed -n`, `grep`); ninguna de `Read`, `Grep` ni `Glob`.
+- **Efecto:** `run_skill_loads` quedó en 0 aunque el agente leyó dos skills con `cat` (y solo sus primeras 80 líneas): la medición de uso de skills (ADR-0065) y la promoción a `preload_skills` subestiman. La guarda de `Read` (ADR-0046, tope de líneas por lectura) no interviene sobre un `cat`; el recorte de esa salida queda a cargo de RTK.
+- **Decisión:** por ahora se corrige con el charter (T-10d pide `Read` para las skills). Se mide en las próximas corridas de C-06; si el agente sigue leyendo por `Bash`, se abre una tarea para que el worker cuente también las lecturas de `/ak/skills` hechas por `Bash` según el log del PEP, o para negar en el PEP un `cat` de esos archivos.
+- **Cómo revertir:** no hay cambio de código que revertir.
 
 #### H11 · Umbrales de cuota y Telegram — MIKEL
 
