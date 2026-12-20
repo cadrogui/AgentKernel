@@ -2297,3 +2297,10 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: en tests en modo host sobre repos registrados que usen `DiffCheck` con `max_files` ajustado, incluir `.home/` en el `.gitignore` del commit base del repo de prueba (análogo a `.record/` en Docker, L-1009), salvo que `DiffCheck` pase a excluir `.home/` en modo host.
 - Trigger: cualquier test del worker en modo host con `[[verifiers]] kind = "diff"` y `max_files` acotado sobre un repo clonado.
 - Aplicaciones: 1
+
+### L-1011 · Un rol nuevo se aprobó sin comprobar que la política le permite lo que su charter le pide · 2026-12-20 · estado: ACTIVA
+- Síntoma: T-10b mergeó `roles/auditor.toml` y cinco skills que piden compilar y correr `make test`; al preparar la primera corrida real (C-06) el PDP local mostró que `policies/base.cedar` le niega al `auditor` todo R2 (`no_permit`).
+- Causa raíz: los tests del rol usan el `claude` falso, que en esos escenarios no pasa por el PEP, y nadie consultó el PDP con los comandos que el charter y las skills nombran; la política se revisó por separado del rol.
+- Regla: al agregar o cambiar un rol (charter, `tools`, skills), listar los comandos y herramientas que le pide usar y consultarlos uno por uno con `akctl policy check --role <rol> --env <entorno> --cwd /workspace --tool <T> --input '<json>' --json`; lo que deba permitirse o negarse queda como caso en `policies/tests/*.toml`. Sin `--cwd /workspace`, un `Write` a ruta absoluta se clasifica fuera del directorio de trabajo.
+- Trigger: archivo nuevo o modificado en `roles/` o `roles/skills/`, o un charter que nombra un comando nuevo.
+- Aplicaciones: 1

@@ -547,3 +547,99 @@ tool = "Read"
 input = { file_path = "/home/agent/.docker/config.json" }
 class = "R3"
 expect = "approval_required"
+
+# --- T-10c: R2 desconocido para auditor fuera de prod -----------------------
+
+[[case]]
+name = "make test del auditor en dev"
+role = "auditor"
+env = "dev"
+tool = "Bash"
+input = { command = "make test" }
+class = "R2"
+expect = "allow"
+verifiers = []
+
+[[case]]
+name = "ejecutar un binario compilado bajo /tmp"
+role = "auditor"
+env = "dev"
+tool = "Bash"
+input = { command = "/tmp/lim/build/test_runner" }
+class = "R2"
+expect = "allow"
+verifiers = []
+
+[[case]]
+name = "suite encadenada con recorte de salida"
+role = "auditor"
+env = "dev"
+tool = "Bash"
+input = { command = "cd /tmp/lim && make test 2>&1 | tail -40" }
+class = "R2"
+expect = "allow"
+verifiers = []
+
+[[case]]
+name = "R2 desconocido del auditor en staging"
+role = "auditor"
+env = "staging"
+tool = "Bash"
+risk = "R2"
+reason = "unknown"
+expect = "allow"
+verifiers = []
+
+[[case]]
+name = "R2 desconocido del auditor en prod"
+role = "auditor"
+env = "prod"
+tool = "Bash"
+risk = "R2"
+reason = "unknown"
+expect = "deny"
+
+[[case]]
+name = "R2 de cambio en prod, auditor en dev"
+role = "auditor"
+env = "dev"
+tool = "Bash"
+risk = "R2"
+reason = "prod_change"
+expect = "deny"
+
+[[case]]
+name = "R2 de destrucción de datos, auditor en dev"
+role = "auditor"
+env = "dev"
+tool = "Bash"
+risk = "R2"
+reason = "data_destruction"
+expect = "deny"
+
+[[case]]
+name = "compuesto: desconocido + R2 de motivo conocido"
+role = "auditor"
+env = "dev"
+tool = "Bash"
+input = { command = "make test && rm /tmp/t" }
+class = "R2"
+expect = "deny"
+
+[[case]]
+name = "R3 sin aprobación para el auditor"
+role = "auditor"
+env = "dev"
+tool = "Bash"
+risk = "R3"
+reason = "data_destruction"
+expect = "approval_required"
+
+[[case]]
+name = "la regla no abre R2 desconocido a otros roles"
+role = "reviewer"
+env = "dev"
+tool = "Bash"
+risk = "R2"
+reason = "unknown"
+expect = "deny"
