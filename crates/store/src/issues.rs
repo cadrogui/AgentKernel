@@ -45,6 +45,10 @@ pub enum BlockReason {
     /// El escaneo previo a publicar detectó secretos o `.home` en la raíz de la rama (T-14,
     /// ADR-0074 §5.2, H53). Solo lo fija la base (`block_verification_secret_detected`).
     SecretDetected,
+    /// La publicación (`git push`) de la rama del issue falló de forma permanente, agotó
+    /// reintentos o la credencial fue denegada (T-16b, ADR-0074 §5.3). Solo lo fija la base
+    /// (`block_verification_push_failed`).
+    PushFailed,
 }
 
 impl BlockReason {
@@ -64,6 +68,7 @@ impl BlockReason {
             Self::RepoUnavailable => "repo_unavailable",
             Self::RepoSaveFailed => "repo_save_failed",
             Self::SecretDetected => "secret_detected",
+            Self::PushFailed => "push_failed",
         }
     }
 
@@ -83,6 +88,7 @@ impl BlockReason {
             "repo_unavailable" => Self::RepoUnavailable,
             "repo_save_failed" => Self::RepoSaveFailed,
             "secret_detected" => Self::SecretDetected,
+            "push_failed" => Self::PushFailed,
             _ => {
                 return Err(StoreError::Corrupt {
                     column: "block_reason",

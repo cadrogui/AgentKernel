@@ -1080,6 +1080,13 @@ pub(crate) struct GitOutput {
     pub stdout_truncated: bool,
 }
 
+pub(crate) struct GitCapture {
+    pub exit_code: Option<i32>,
+    pub success: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
 pub(crate) enum StreamGitError<E> {
     Mirror(RepoMirrorError),
     Cancelled,
@@ -1226,6 +1233,108 @@ pub(crate) fn run_git_bytes(
     Ok(GitOutput {
         stdout: stdout_bytes,
         stdout_truncated,
+    })
+}
+
+/// Ejecuta `git` endurecido capturando `stdout` y `stderr` acotados y devolviendo el estado de
+/// salida (éxito o falla), con corte inmediato del grupo de procesos ante `cancel` o `deadline`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_git_capture_cancellable(
+    git_bin: &Path,
+    operation: &'static str,
+    allow_protocol: &str,
+    extra_env: &[(&str, &OsStr)],
+    args: &[&OsStr],
+    max_stdout_bytes: usize,
+    timeout: Duration,
+    deadline: Instant,
+    cancel: Option<&CancelFlag>,
+) -> Result<GitCapture, StreamGitError<()>> {
+    if cancel.is_some_and(CancelFlag::is_cancelled) {
+        return Err(StreamGitError::Cancelled);
+    }
+    if Instant::now() >= deadline {
+        return Err(StreamGitError::Mirror(RepoMirrorError::Timeout {
+            operation,
+            timeout,
+        }));
+    }
+
+    let mut cmd = hardened_git_command(git_bin, allow_protocol, extra_env, args);
+    let mut child = cmd
+        .spawn()
+        .map_err(|source| StreamGitError::Mirror(RepoMirrorError::Io { operation, source }))?;
+    let pgid = i32::try_from(child.id()).unwrap_or(0);
+
+    let stdout_reader = child
+        .stdout
+        .take()
+        .map(|pipe| thread::spawn(move || read_head(pipe, max_stdout_bytes)));
+    let stderr_reader = child
+        .stderr
+        .take()
+        .map(|pipe| thread::spawn(move || read_tail(pipe, MAX_STDERR_BYTES * 2)));
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if cancel.is_some_and(CancelFlag::is_cancelled) {
+                    kill_group_and_reap(&mut child, pgid);
+                    if let Some(h) = stdout_reader {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_reader {
+                        let _ = h.join();
+                    }
+                    return Err(StreamGitError::Cancelled);
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    kill_group_and_reap(&mut child, pgid);
+                    if let Some(h) = stdout_reader {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_reader {
+                        let _ = h.join();
+                    }
+                    return Err(StreamGitError::Mirror(RepoMirrorError::Timeout {
+                        operation,
+                        timeout,
+                    }));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(PROCESS_POLL_INTERVAL.min(remaining));
+            }
+            Err(source) => {
+                kill_group_and_reap(&mut child, pgid);
+                if let Some(h) = stdout_reader {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_reader {
+                    let _ = h.join();
+                }
+                return Err(StreamGitError::Mirror(RepoMirrorError::Io {
+                    operation,
+                    source,
+                }));
+            }
+        }
+    };
+
+    ak_drivers::kill_group(pgid);
+    let (stdout, _) = stdout_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    Ok(GitCapture {
+        exit_code: status.code(),
+        success: status.success(),
+        stdout,
+        stderr,
     })
 }
 

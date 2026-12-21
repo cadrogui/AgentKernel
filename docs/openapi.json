@@ -4680,7 +4680,8 @@
           "model_unavailable",
           "repo_unavailable",
           "repo_save_failed",
-          "secret_detected"
+          "secret_detected",
+          "push_failed"
         ]
       },
       "Budget": {
@@ -6835,6 +6836,13 @@
               "null"
             ],
             "description": "Commit (40 hexadecimales) guardado en el espejo al cerrar la corrida (ADR-0074 §4)."
+          },
+          "published_commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Commit (40 hexadecimales) publicado en el origen tras el escaneo limpio (T-16b, ADR-0074 §5.3)."
           }
         }
       },

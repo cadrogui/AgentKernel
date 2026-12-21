@@ -3176,3 +3176,186 @@ async fn docker_halt_cuts_running_tool_without_leftovers(pool: PgPool) {
         "quedaron contenedores propios tras cortar ak-tool-*: {leftovers:?}"
     );
 }
+
+/// T-16b (ADR-0074 §5.3): tras una corrida en contenedor Docker real con `publish_credential`,
+/// el contenedor nunca ve el token ni el remoto; el host escanea, pide la credencial, publica el
+/// SHA exacto desde el espejo al remoto bare local, registra `runs.published_commit` y revoca con
+/// `publish_done`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn docker_publishes_from_host_without_token_or_remote_in_container(pool: PgPool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let remote = tmp.path().join("remote.git");
+    let seed = tmp.path().join("seed");
+    let repos_dir = tmp.path().join("mirrors");
+    std::fs::create_dir_all(&remote).unwrap();
+    std::fs::create_dir_all(&seed).unwrap();
+
+    let run_git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.name=ak-test",
+                "-c",
+                "user.email=ak-test@example.invalid",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} falló: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    run_git(
+        &remote,
+        &["init", "--bare", "--quiet", "--initial-branch=main"],
+    );
+    run_git(&seed, &["init", "--quiet", "-b", "main"]);
+    // Ignorar `.record/` que escribe `docker_config` (L-1009).
+    std::fs::write(seed.join(".gitignore"), ".record/\n").unwrap();
+    std::fs::write(seed.join("README.md"), "base docker\n").unwrap();
+    run_git(&seed, &["add", ".gitignore", "README.md"]);
+    run_git(&seed, &["commit", "--quiet", "-m", "inicial"]);
+    run_git(
+        &seed,
+        &["push", "--quiet", remote.to_str().unwrap(), "main:main"],
+    );
+
+    let policies_dir = tmp.path().join("policies");
+    std::fs::create_dir_all(&policies_dir).unwrap();
+    let repo_policies = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policies");
+    for entry in std::fs::read_dir(&repo_policies).unwrap() {
+        let entry = entry.unwrap();
+        if entry.path().is_file() {
+            std::fs::copy(entry.path(), policies_dir.join(entry.file_name())).unwrap();
+        }
+    }
+    let cedar_path = policies_dir.join("credentials.cedar");
+    let cedar = std::fs::read_to_string(&cedar_path).unwrap();
+    std::fs::write(
+        &cedar_path,
+        cedar.replace(
+            r#"["credential:github-dev"].contains(resource.tool)"#,
+            r#"["credential:github-dev", "credential:gh-docker-pub"].contains(resource.tool)"#,
+        ),
+    )
+    .unwrap();
+    {
+        let admin = ak_store::connect_with(
+            ak_store::admin_options_for(&pool.connect_options()).unwrap(),
+            1,
+        )
+        .await
+        .unwrap();
+        let mut conn = admin.acquire().await.unwrap();
+        ak_store::credentials::catalog_set(
+            &mut conn,
+            &ak_store::credentials::CatalogEntry {
+                name: "gh-docker-pub".to_owned(),
+                kind: "github_installation_token".to_owned(),
+                provider: "static".to_owned(),
+                risk: 1,
+                reason: "reversible".to_owned(),
+                ttl_secs: 600,
+                env_var: "GH_TOKEN".to_owned(),
+                scope: serde_json::json!({ "repositories": ["acme/docker-pub"] }),
+            },
+            "ana",
+        )
+        .await
+        .unwrap();
+    }
+
+    let token_val = "ghs_DOCKER_HOST_ONLY_TOKEN_424299";
+    let (s, mut config) = docker_config("success", "256m");
+    let owner = owner_of(&s);
+    let _guard = OwnedContainersGuard {
+        owner: owner.clone(),
+    };
+    config.policies_dir = policies_dir;
+    config
+        .static_credentials
+        .set("AK_CRED_GH_DOCKER_PUB".to_owned(), token_val.to_owned());
+    let toml = format!(
+        "[repos.\"acme/docker-pub\"]\norigin = \"{}\"\ndefault_branch = \"main\"\npublish_credential = \"gh-docker-pub\"\n",
+        remote.display()
+    );
+    config.repos = ak_policy::repos::RepoRegistry::parse(&toml).unwrap();
+    config.repos_dir = Some(repos_dir);
+    config.agent_env.set("FAKE_TOUCH_PATH", "docker-pub.txt");
+    config
+        .agent_env
+        .set("FAKE_TOUCH_TEXT", "hecho en contenedor\n");
+    config.agent_env.set("FAKE_GIT_ACTION", "commit");
+    config
+        .allowed_env
+        .extend(["FAKE_TOUCH_PATH", "FAKE_TOUCH_TEXT", "FAKE_GIT_ACTION"].map(str::to_owned));
+
+    // El verificador corre dentro del contenedor `ak-verify-*` y comprueba ausencia del token,
+    // ausencia de remotos en `/workspace` e inaccesibilidad del remoto del host.
+    let verify_cmd = format!(
+        "test -z \"$(git remote)\" && test ! -e '{}' && ! env | grep -q 'AK_GIT_PUSH_TOKEN\\|GH_TOKEN\\|DOCKER_HOST_ONLY'",
+        remote.display()
+    );
+    let req = ak_store::issues::IssueRequest {
+        tenant_id: ak_domain::TenantId::INTERNAL,
+        role: "dev".into(),
+        title: "Docker publicar desde el host".into(),
+        body: "cuerpo".into(),
+        verify_cmd: Some(verify_cmd),
+        max_attempts: 3,
+        max_pending_reentries: 3,
+        priority: 0,
+        objective_id: None,
+        repo: Some("acme/docker-pub".into()),
+        channel: "akctl",
+        requested_by: "test".into(),
+        event_id: ak_domain::EventId::from_uuid(uuid::Uuid::now_v7()),
+        correlation_id: ak_domain::CorrelationId::from_uuid(uuid::Uuid::now_v7()),
+    };
+    let issue_id = {
+        let mut conn = pool.acquire().await.unwrap();
+        ak_store::issues::request(&mut conn, &req).await.unwrap().id
+    };
+
+    let mut w = worker(&pool, config).await;
+    let tick = w.tick().await.unwrap();
+    assert_eq!(tick.runs.len(), 1, "{tick:?}");
+    let report = &tick.runs[0];
+    assert_eq!(report.issue_state, Some(IssueState::Done), "{report:?}");
+    let published = report
+        .published_commit
+        .as_deref()
+        .expect("published_commit presente");
+    assert_eq!(report.saved_commit.as_deref(), Some(published));
+
+    let full_ref = format!(
+        "refs/heads/{}",
+        ak_worker::repo::issue_branch_name(issue_id)
+    );
+    assert_eq!(run_git(&remote, &["rev-parse", &full_ref]), published);
+
+    let creds: Vec<(bool, Option<String>)> =
+        sqlx::query_as("SELECT publish, revoke_reason FROM credentials_issued WHERE run_id = $1")
+            .bind(report.run_id.as_uuid())
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(creds, vec![(true, Some("publish_done".to_owned()))]);
+
+    let leftovers = docker().owned(&owner).unwrap();
+    assert!(
+        leftovers.is_empty(),
+        "quedaron contenedores propios tras publicar en Docker: {leftovers:?}"
+    );
+}

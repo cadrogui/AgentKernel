@@ -460,6 +460,13 @@ action = "ignore"
 reason = "escaneo de secretos previo a publicar (ADR-0074 §5.2): el worker bloquea el issue en la base (secret_detected); el evento es solo auditoría"
 
 [[rule]]
+name = "repo-push-failed"
+kind = "repo.push_failed"
+source = "internal"
+action = "ignore"
+reason = "publicación de la rama del issue (T-16b, ADR-0074 §5.3): el worker bloquea el issue en la base (push_failed); el evento es solo auditoría"
+
+[[rule]]
 name = "memory"
 kind = "memory.*"
 source = "internal"

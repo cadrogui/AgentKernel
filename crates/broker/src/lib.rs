@@ -16,7 +16,7 @@
 mod catalog;
 mod provider;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -154,9 +154,10 @@ pub struct Broker {
     engine: Arc<PolicyEngine>,
     providers: BTreeMap<String, Arc<dyn CredentialProvider>>,
     env: String,
-    /// Credenciales reservadas para publicación (`repos.toml`): [`Broker::issue`] las rechaza
-    /// durante la corrida para que nunca entren al sandbox aunque Cedar las conceda al rol.
-    publish_only: BTreeSet<String>,
+    /// Mapa `repo -> credencial` de publicación (`repos.toml`): [`Broker::issue`] rechaza cualquier
+    /// nombre presente en los valores del mapa para que nunca entre al sandbox, y
+    /// [`Broker::issue_for_publish`] solo emite la credencial declarada para `runs.workspace_repo`.
+    publish_credentials: BTreeMap<String, String>,
 }
 
 const SQLSTATE_INSUFFICIENT_PRIVILEGE: &str = "42501";
@@ -183,19 +184,24 @@ impl Broker {
             engine,
             providers: BTreeMap::new(),
             env: ak_policy::canonical_env(env).to_owned(),
-            publish_only: BTreeSet::new(),
+            publish_credentials: BTreeMap::new(),
         }
     }
 
-    /// Declara nombres de credenciales reservadas para publicación (`publish_credential` en
-    /// `repos.toml`): [`Broker::issue`] las rechaza con `publish_credential_not_for_run`,
-    /// mientras [`Broker::issue_for_publish`] las sigue evaluando por el camino de publicación.
-    pub fn with_publish_only<I, S>(mut self, names: I) -> Self
+    /// Registra el mapa `repo -> credencial de publicación` del registro (`repos.toml`).
+    ///
+    /// El conjunto de nombres reservados que [`Broker::issue`] rechaza con
+    /// `publish_credential_not_for_run` se deriva de los valores de este mapa, y
+    /// [`Broker::issue_for_publish`] exige que la credencial pedida coincida con la declarada para
+    /// el `runs.workspace_repo` de la corrida.
+    pub fn with_publish_credentials<I, R, C>(mut self, entries: I) -> Self
     where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
+        I: IntoIterator<Item = (R, C)>,
+        R: Into<String>,
+        C: Into<String>,
     {
-        self.publish_only.extend(names.into_iter().map(Into::into));
+        self.publish_credentials
+            .extend(entries.into_iter().map(|(r, c)| (r.into(), c.into())));
         self
     }
 
@@ -261,7 +267,7 @@ impl Broker {
                 .deny(req.run_id, req.name, "run_not_active", empty)
                 .await);
         }
-        if self.publish_only.contains(req.name) {
+        if self.publish_credentials.values().any(|c| c == req.name) {
             return Err(self
                 .deny(
                     req.run_id,
@@ -457,6 +463,23 @@ impl Broker {
         let entry = credentials::catalog_get(&mut conn, name).await?;
         drop(conn);
         let empty = binding.details(run.workspace_repo.as_deref());
+        if matches!(binding, Binding::Publish)
+            && let Some(repo) = run.workspace_repo.as_deref()
+        {
+            match self.publish_credentials.get(repo) {
+                None => {
+                    return Err(self
+                        .deny(run_id, name, "repo_without_publish_credential", empty)
+                        .await);
+                }
+                Some(expected) if expected != name => {
+                    return Err(self
+                        .deny(run_id, name, "publish_credential_mismatch", empty)
+                        .await);
+                }
+                Some(_) => {}
+            }
+        }
         let Some(entry) = entry else {
             return Err(self.deny(run_id, name, "unknown_credential", empty).await);
         };

@@ -38,7 +38,7 @@ fn temp_policies_dir() -> TempDir {
     let cedar = std::fs::read_to_string(&cedar_path).unwrap();
     let updated = cedar.replace(
         r#"["credential:github-dev"].contains(resource.tool)"#,
-        r#"["credential:github-dev", "credential:limceron-push", "credential:limceron-push-short", "credential:limceron-push-r3"].contains(resource.tool)"#,
+        r#"["credential:github-dev", "credential:limceron-push", "credential:limceron-push-short", "credential:limceron-push-r3", "credential:other-push"].contains(resource.tool)"#,
     );
     assert_ne!(
         cedar, updated,
@@ -156,6 +156,19 @@ async fn setup(pool: PgPool) -> Env {
                 "permissions": { "contents": "write" }
             }),
         },
+        CatalogEntry {
+            name: "other-push".to_owned(),
+            kind: "github_installation_token".to_owned(),
+            provider: "static".to_owned(),
+            risk: 1,
+            reason: "reversible".to_owned(),
+            ttl_secs: 600,
+            env_var: "GH_TOKEN".to_owned(),
+            scope: serde_json::json!({
+                "repositories": ["acme/other"],
+                "permissions": { "contents": "write" }
+            }),
+        },
     ];
     for entry in &publish_entries {
         assert!(
@@ -181,7 +194,9 @@ struct VerifyingFixture {
 
 impl Env {
     fn broker(&self, env: &str, provider: Arc<dyn CredentialProvider>) -> Broker {
-        Broker::new(self.app.clone(), self.engine.clone(), env).with_provider(provider)
+        Broker::new(self.app.clone(), self.engine.clone(), env)
+            .with_publish_credentials([("limceron-lang/limceron", "limceron-push")])
+            .with_provider(provider)
     }
 
     async fn verifying_run(
@@ -347,7 +362,10 @@ async fn publish_credential_issued_with_live_lease_and_capped_at_ten_minutes(poo
     assert!(expires_at > issued_at + chrono::Duration::minutes(9));
 
     // Un TTL más corto en el catálogo (120 s) se respeta.
-    let short = broker
+    let broker_short = Broker::new(env.app.clone(), env.engine.clone(), "dev")
+        .with_publish_credentials([("limceron-lang/limceron", "limceron-push-short")])
+        .with_provider(fake.clone());
+    let short = broker_short
         .issue_for_publish(fx.run, "limceron-push-short")
         .await
         .unwrap();
@@ -518,7 +536,9 @@ async fn publish_credential_requires_live_verification_and_workspace_repo(pool: 
 async fn publish_credential_never_allows_r3_in_pdp_or_guard(pool: PgPool) {
     let env = setup(pool).await;
     let fake = Arc::new(FakeProvider::default());
-    let broker = env.broker("dev", fake.clone());
+    let broker = Broker::new(env.app.clone(), env.engine.clone(), "dev")
+        .with_publish_credentials([("limceron-lang/limceron", "limceron-push-r3")])
+        .with_provider(fake.clone());
     let fx = env
         .verifying_run("dev", Some("limceron-lang/limceron"), Some(600))
         .await;
@@ -925,16 +945,14 @@ async fn publish_credential_blocks_app_direct_writes_and_cross_branch_bypass(poo
     assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
 }
 
-/// Defensa en el broker (`with_publish_only`): una credencial reservada para publicación no se
-/// puede emitir por el camino normal de una corrida (`Broker::issue`) aunque Cedar se la conceda
+/// Defensa en el broker (`with_publish_credentials`): una credencial reservada para publicación no
+/// se puede emitir por el camino normal de una corrida (`Broker::issue`) aunque Cedar se la conceda
 /// al rol, mientras `Broker::issue_for_publish` la emite normalmente durante la verificación.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn publish_only_credential_denied_on_normal_run_issue(pool: PgPool) {
     let env = setup(pool).await;
     let fake = Arc::new(FakeProvider::default());
-    let broker = env
-        .broker("dev", fake.clone())
-        .with_publish_only(["limceron-push"]);
+    let broker = env.broker("dev", fake.clone());
 
     // Corrida activa del rol `dev` (al que Cedar sí le concede `limceron-push`).
     let tenant = Uuid::new_v4();
@@ -989,5 +1007,81 @@ async fn publish_only_credential_denied_on_normal_run_issue(pool: PgPool) {
         .issue_for_publish(fx.run, "limceron-push")
         .await
         .unwrap();
+    broker.revoke_publish(&cred).await.unwrap();
+}
+
+/// T-16b (ADR-0074 §5.3): `issue_for_publish` ata la credencial al `runs.workspace_repo` de la
+/// corrida según el mapa del registro. Rechaza y audita (`broker.denied`) cuando:
+/// 1. El repo de la corrida no declara `publish_credential` (`repo_without_publish_credential`).
+/// 2. Se pide la credencial de otro repo (`publish_credential_mismatch`).
+/// 3. Se pide una credencial normal del rol aunque Cedar la conceda (`publish_credential_mismatch`).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn publish_credential_bound_to_run_workspace_repo(pool: PgPool) {
+    let env = setup(pool).await;
+    let fake = Arc::new(FakeProvider::default());
+    let broker = Broker::new(env.app.clone(), env.engine.clone(), "dev")
+        .with_publish_credentials([
+            ("limceron-lang/limceron", "limceron-push"),
+            ("acme/other", "other-push"),
+        ])
+        .with_provider(fake.clone());
+
+    // 1. Repo sin credencial de publicación declarada en el registro.
+    let no_pub = env
+        .verifying_run("dev", Some("acme/readonly"), Some(600))
+        .await;
+    assert_eq!(
+        denied(broker.issue_for_publish(no_pub.run, "limceron-push").await),
+        "repo_without_publish_credential"
+    );
+
+    // 2. Nombre de la credencial de otro repo (`other-push` pedido para `limceron-lang/limceron`).
+    let limceron = env
+        .verifying_run("dev", Some("limceron-lang/limceron"), Some(600))
+        .await;
+    assert_eq!(
+        denied(broker.issue_for_publish(limceron.run, "other-push").await),
+        "publish_credential_mismatch"
+    );
+
+    // 3. Nombre de una credencial normal del rol (`github-dev`, que Cedar sí concede a `dev`).
+    assert_eq!(
+        denied(broker.issue_for_publish(limceron.run, "github-dev").await),
+        "publish_credential_mismatch"
+    );
+
+    assert!(fake.minted.lock().unwrap().is_empty());
+
+    let denied_events = env.events("broker.denied").await;
+    assert_eq!(denied_events.len(), 3);
+    assert_eq!(
+        denied_events[0]["reason"],
+        serde_json::json!("repo_without_publish_credential")
+    );
+    assert_eq!(denied_events[0]["publish"], serde_json::json!(true));
+    assert_eq!(denied_events[0]["repo"], serde_json::json!("acme/readonly"));
+    assert_eq!(
+        denied_events[1]["reason"],
+        serde_json::json!("publish_credential_mismatch")
+    );
+    assert_eq!(
+        denied_events[1]["repo"],
+        serde_json::json!("limceron-lang/limceron")
+    );
+    assert_eq!(
+        denied_events[2]["reason"],
+        serde_json::json!("publish_credential_mismatch")
+    );
+    assert_eq!(denied_events[2]["name"], serde_json::json!("github-dev"));
+
+    // 4. La credencial propia de `acme/other` sí se emite para una corrida de `acme/other`.
+    let other = env
+        .verifying_run("dev", Some("acme/other"), Some(600))
+        .await;
+    let cred = broker
+        .issue_for_publish(other.run, "other-push")
+        .await
+        .unwrap();
+    assert_eq!(cred.name(), "other-push");
     broker.revoke_publish(&cred).await.unwrap();
 }

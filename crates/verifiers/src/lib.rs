@@ -137,6 +137,9 @@ pub enum FailReason {
     /// El escaneo previo a publicar no pudo completarse (binario no escaneable, tope superado,
     /// plazo vencido o error de `git`): falla cerrado (T-14, ADR-0074 §5.2).
     SecretScanFailed,
+    /// La publicación (`git push`) de la rama del issue desde el espejo falló de forma permanente,
+    /// agotó los reintentos o no obtuvo credencial (T-16b, ADR-0074 §5.3).
+    PushFailed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

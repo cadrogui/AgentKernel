@@ -2020,12 +2020,16 @@ async fn runs_show_saved_commit_and_workspace_repo(test_pool: PgPool) {
     let (_issue_saved, run_saved) = leased_with_run(&pool, env.tenant, "con commit").await;
     let (_issue_plain, run_plain) = leased_with_run(&pool, env.tenant, "sin commit").await;
     let sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+    let pub_sha = "11223344556677889900aabbccddeeff00112233";
     {
         let mut conn = pool.acquire().await.unwrap();
         runs::set_workspace_repo(&mut conn, RunId::from_uuid(run_saved), "acme/limceron")
             .await
             .unwrap();
         runs::set_saved_commit(&mut conn, RunId::from_uuid(run_saved), sha)
+            .await
+            .unwrap();
+        runs::set_published_commit(&mut conn, RunId::from_uuid(run_saved), pub_sha)
             .await
             .unwrap();
     }
@@ -2042,7 +2046,11 @@ async fn runs_show_saved_commit_and_workspace_repo(test_pool: PgPool) {
         "línea: {saved_line}"
     );
     assert!(
-        !saved_line.contains(sha),
+        saved_line.contains("pub 112233445566"),
+        "línea: {saved_line}"
+    );
+    assert!(
+        !saved_line.contains(sha) && !saved_line.contains(pub_sha),
         "el texto debe abreviar a 12 caracteres: {saved_line}"
     );
     let plain_line = stdout
@@ -2060,12 +2068,14 @@ async fn runs_show_saved_commit_and_workspace_repo(test_pool: PgPool) {
         .unwrap();
     assert_eq!(saved_item["workspace_repo"], "acme/limceron");
     assert_eq!(saved_item["saved_commit"], sha);
+    assert_eq!(saved_item["published_commit"], pub_sha);
     let plain_item = arr
         .iter()
         .find(|r| r["id"] == run_plain.to_string())
         .unwrap();
     assert!(plain_item["workspace_repo"].is_null(), "{plain_item}");
     assert!(plain_item["saved_commit"].is_null(), "{plain_item}");
+    assert!(plain_item["published_commit"].is_null(), "{plain_item}");
 }
 
 /// T-12 (ADR-0075 §7 y §9): `akctl halt`, `akctl resume-all`, encabezado en `akctl status`

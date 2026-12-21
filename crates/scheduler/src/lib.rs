@@ -782,6 +782,68 @@ impl Scheduler {
         Ok(IssueState::Blocked)
     }
 
+    /// Bloquea una verificación viva cuando la publicación (`git push`) falla de forma permanente,
+    /// agota sus reintentos o el broker deniega la credencial (T-16b, ADR-0074 §5.3).
+    ///
+    /// En una sola transacción (vía `block_verification_push_failed` SECURITY DEFINER): consume el
+    /// lease de verificación, guarda el veredicto en `verifications`, pasa el issue
+    /// `verifying → blocked` con `block_reason = push_failed`, fija `runs.progressed = false` y
+    /// emite `repo.push_failed` (repo, rama, commit, código, intentos; sin texto de git). No
+    /// dispara el breaker.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn block_verification_push_failed(
+        &self,
+        run_id: RunId,
+        issue_id: IssueId,
+        verdict: &serde_json::Value,
+        repo: &str,
+        commit: &str,
+        reason: &str,
+        attempts: u32,
+    ) -> Result<IssueState, SchedulerError> {
+        if !ak_domain::is_safe_project_field(repo) {
+            return Err(SchedulerError::InvalidArgument {
+                field: "repo",
+                value: repo.to_owned(),
+            });
+        }
+        if !is_valid_sha1(commit) {
+            return Err(SchedulerError::InvalidArgument {
+                field: "commit",
+                value: commit.to_owned(),
+            });
+        }
+        if !is_valid_push_failed_code(reason) {
+            return Err(SchedulerError::InvalidArgument {
+                field: "reason",
+                value: reason.to_owned(),
+            });
+        }
+        let attempts_i32 =
+            i32::try_from(attempts).map_err(|_| SchedulerError::InvalidArgument {
+                field: "attempts",
+                value: attempts.to_string(),
+            })?;
+        let mut tx = self.pool.begin().await?;
+        if !verifications::block_for_push_failed(
+            &mut tx,
+            run_id,
+            issue_id,
+            verdict,
+            repo,
+            commit,
+            reason,
+            attempts_i32,
+        )
+        .await?
+        {
+            tx.rollback().await?;
+            return Err(SchedulerError::VerificationLost { run_id });
+        }
+        tx.commit().await?;
+        Ok(IssueState::Blocked)
+    }
+
     async fn passed_in(
         &self,
         mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
@@ -1603,4 +1665,21 @@ pub(crate) fn is_valid_repo_save_code(code: &str) -> bool {
         && bytes[1..]
             .iter()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+/// Código de error estable para `repo.push_failed` (`^[a-z][a-z0-9_]{0,63}$`).
+fn is_valid_push_failed_code(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+fn is_valid_sha1(commit: &str) -> bool {
+    commit.len() == 40
+        && commit
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }

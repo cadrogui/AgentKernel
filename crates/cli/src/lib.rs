@@ -1509,8 +1509,13 @@ fn run_line(r: &Run) -> String {
         (None, Some(commit)) => format!("  commit {}", short_sha(commit)),
         (None, None) => String::new(),
     };
+    let published = r
+        .published_commit
+        .as_deref()
+        .map(|commit| format!("  pub {}", short_sha(commit)))
+        .unwrap_or_default();
     format!(
-        "  {}  issue {}  {:<9} {:<9}{tool} {:<14}{saved}",
+        "  {}  issue {}  {:<9} {:<9}{tool} {:<14}{saved}{published}",
         r.id,
         short(r.issue_id),
         r.role,
