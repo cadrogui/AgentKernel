@@ -834,6 +834,33 @@ pub struct Stats {
     pub by_role: Vec<RoleStats>,
     /// Workers conocidos con su último latido (ADR-0034 §2); globales, no del tenant.
     pub workers: Vec<Worker>,
+    /// Estado de la parada de emergencia del tenant (ADR-0075 §7).
+    pub platform_halt: PlatformHaltStatus,
+}
+
+/// Estado de la parada de emergencia del tenant en `GET /v1/stats` (ADR-0075 §7).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PlatformHaltStatus {
+    pub halted: bool,
+    pub reason: Option<String>,
+    pub by: Option<String>,
+    pub key_prefix: Option<String>,
+    pub since: Option<DateTime<Utc>>,
+}
+
+impl From<Option<ak_store::platform_halts::PlatformHaltRecord>> for PlatformHaltStatus {
+    fn from(record: Option<ak_store::platform_halts::PlatformHaltRecord>) -> Self {
+        match record {
+            Some(r) if r.action == ak_store::platform_halts::PlatformHaltAction::Halt => Self {
+                halted: true,
+                reason: r.reason,
+                by: Some(r.human.as_str().to_owned()),
+                key_prefix: r.key_prefix,
+                since: Some(r.created_at),
+            },
+            _ => Self::default(),
+        }
+    }
 }
 
 /// Métricas de eficiencia de un rol en la ventana de `GET /v1/stats`.
@@ -970,7 +997,12 @@ impl From<AgentState> for AgentStateDto {
 }
 
 impl Stats {
-    pub fn from_store(period: StatsPeriodDto, s: TenantStats, workers: Vec<Heartbeat>) -> Self {
+    pub fn from_store(
+        period: StatsPeriodDto,
+        s: TenantStats,
+        workers: Vec<Heartbeat>,
+        platform_halt: Option<ak_store::platform_halts::PlatformHaltRecord>,
+    ) -> Self {
         let n = |v: i64| u64::try_from(v).unwrap_or(0);
         let counts = |v: Vec<StateCount>| {
             v.into_iter()
@@ -1004,6 +1036,7 @@ impl Stats {
             runs_without_progress: total.runs_without_progress,
             by_role: s.by_role.into_iter().map(Into::into).collect(),
             workers: workers.into_iter().map(Into::into).collect(),
+            platform_halt: PlatformHaltStatus::from(platform_halt),
         }
     }
 }

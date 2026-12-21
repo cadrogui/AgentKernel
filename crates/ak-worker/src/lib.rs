@@ -899,6 +899,7 @@ impl Worker {
     /// roles cargados y no pausados, hasta el tope diario.
     pub async fn tick(&mut self) -> Result<TickReport, WorkerError> {
         self.beat().await;
+        self.refresh_platform_halt_metrics().await;
         let mut report = TickReport {
             recovery: self.recover(false).await?,
             ..TickReport::default()
@@ -1003,6 +1004,32 @@ impl Worker {
         };
         if let Err(err) = beat {
             tracing::error!(error = %err, "no se pudo registrar el latido del worker");
+        }
+    }
+
+    /// Actualiza la métrica `platform_halted{tenant}` en cada vuelta del worker (ADR-0075 §8).
+    async fn refresh_platform_halt_metrics(&self) {
+        let states = match self.pool.acquire().await {
+            Ok(mut conn) => ak_store::platform_halts::current_states(&mut conn).await,
+            Err(err) => Err(err.into()),
+        };
+        match states {
+            Ok(states) => {
+                let metrics = self.scheduler.metrics();
+                let mut saw_own = false;
+                for (tenant, halted) in states {
+                    if tenant == self.config.tenant {
+                        saw_own = true;
+                    }
+                    metrics.set_platform_halted(&tenant.as_uuid().to_string(), halted);
+                }
+                if !saw_own {
+                    metrics.set_platform_halted(&self.config.tenant.as_uuid().to_string(), false);
+                }
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "no se pudo leer el estado de parada de emergencia");
+            }
         }
     }
 

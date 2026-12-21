@@ -7,8 +7,9 @@ use std::process::ExitCode;
 
 use ak_cli::{
     ApiClient, CliError, Command, EXIT_OK, OPERATOR_URL_VAR, Transport, add_hook, budget_report,
-    create_key, disable_hook, parse_args, policy_check, render_budgets, reset_breaker, revoke_key,
-    run_api, set_budget, sync_credentials,
+    create_key, disable_hook, halt_platform_direct, parse_args, policy_check, render_budgets,
+    render_platform_halt, render_platform_resume, reset_breaker, resume_platform_direct,
+    revoke_key, run_api, set_budget, sync_credentials,
 };
 use ak_domain::TenantId;
 use ak_hooks::HooksConfig;
@@ -91,6 +92,34 @@ async fn operator(command: Command, json: bool) -> Result<(), CliError> {
         Command::ResetBreaker { target, actor } => reset_breaker(&pool, tenant, &target, &actor)
             .await
             .map(|text| println!("{text}")),
+        Command::PlatformHalt {
+            reason,
+            actor: Some(actor),
+            ..
+        } => halt_platform_direct(&pool, tenant, &actor, &reason)
+            .await
+            .and_then(|res| {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    print!("{}", render_platform_halt(&res));
+                }
+                Ok(())
+            }),
+        Command::PlatformResume {
+            reason,
+            actor: Some(actor),
+            ..
+        } => resume_platform_direct(&pool, tenant, &actor, reason.as_deref())
+            .await
+            .and_then(|res| {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    print!("{}", render_platform_resume(&res));
+                }
+                Ok(())
+            }),
         other => Err(CliError::Usage(format!(
             "{other:?} no es un comando de operador"
         ))),

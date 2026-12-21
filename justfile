@@ -15,6 +15,10 @@ export AK_APP_DATABASE_URL := if env_var_or_default("AK_APP_DATABASE_URL", "") !
 # Rol administrativo (ADR-0024): solo `akctl key ...`, `db-up` y los tests. NO se exporta a
 # todas las recetas: ak-server y ak-worker nunca deben recibirlo (y abortan si lo ven).
 admin_url := if env_var_or_default("AK_ADMIN_DATABASE_URL", "") != "" { env_var("AK_ADMIN_DATABASE_URL") } else if in_worktree == "true" { error("AK_ADMIN_DATABASE_URL es obligatoria en un worktree de agente (L-251): exporta la URL de tu Postgres propio") } else { "postgres://agentkernel_admin:agentkernel_admin@127.0.0.1:5433/agentkernel" }
+# Rol de operador (ADR-0022, ADR-0060, ADR-0075): presupuestos, breaker, pausas manuales,
+# objetivos y parada de emergencia. NO se exporta a todas las recetas: ak-worker nunca debe
+# recibirlo (y aborta si lo ve).
+operator_url := if env_var_or_default("AK_OPERATOR_DATABASE_URL", "") != "" { env_var("AK_OPERATOR_DATABASE_URL") } else if in_worktree == "true" { error("AK_OPERATOR_DATABASE_URL es obligatoria en un worktree de agente (L-251): exporta la URL de tu Postgres propio") } else { "postgres://agentkernel_op:agentkernel_op@127.0.0.1:5433/agentkernel" }
 
 # Imagen de TEST del sandbox (claude FALSO). Por worktree, para que agentes en paralelo no se
 # pisen la imagen (QA D8); los tests la leen de AK_SANDBOX_TEST_IMAGE.
@@ -34,10 +38,10 @@ dev: migrate
     # El worker no arranca sin AK_CLAUDE_BIN explícito (ADR-0018): sin él, solo el server.
     if [[ -z "${AK_CLAUDE_BIN:-}" ]]; then
         echo "just dev: AK_CLAUDE_BIN no definido; corre solo ak-server (ver README, 'Correr el worker')" >&2
-        env -u AK_ADMIN_DATABASE_URL "$bin/ak-server" serve
+        env -u AK_ADMIN_DATABASE_URL AK_OPERATOR_DATABASE_URL="{{operator_url}}" "$bin/ak-server" serve
         exit $?
     fi
-    env -u AK_ADMIN_DATABASE_URL "$bin/ak-server" serve & server=$!
+    env -u AK_ADMIN_DATABASE_URL AK_OPERATOR_DATABASE_URL="{{operator_url}}" "$bin/ak-server" serve & server=$!
     env -u AK_ADMIN_DATABASE_URL -u AK_OPERATOR_DATABASE_URL "$bin/ak-worker" & worker=$!
     trap 'kill "$server" "$worker" 2>/dev/null || true' INT TERM EXIT
     # bash 3.2 (macOS) no tiene `wait -n`: se sondea hasta que caiga cualquiera de los dos.
@@ -71,7 +75,8 @@ _demo sandbox:
     prefix="${key:3:16}"
     # Server y worker comparten el object store de trazas (E3-S5).
     export AK_TRACES_DIR="$workspaces/.traces"
-    env -u AK_ADMIN_DATABASE_URL AK_HTTP_ADDR="127.0.0.1:$port" RUST_LOG="${RUST_LOG:-warn}" \
+    env -u AK_ADMIN_DATABASE_URL AK_OPERATOR_DATABASE_URL="{{operator_url}}" \
+        AK_HTTP_ADDR="127.0.0.1:$port" RUST_LOG="${RUST_LOG:-warn}" \
         "$bin/ak-server" serve & server=$!
     cleanup() {
         kill -INT "$server" 2>/dev/null && wait "$server" 2>/dev/null || true
@@ -132,7 +137,7 @@ _demo sandbox:
 # Levanta el Postgres 16 de desarrollo, espera a que esté sano y crea el usuario de la aplicación
 db-up:
     {{compose}} up -d --wait postgres
-    @AK_ADMIN_DATABASE_URL="{{admin_url}}" scripts/db-app-user.sh
+    @AK_ADMIN_DATABASE_URL="{{admin_url}}" AK_OPERATOR_DATABASE_URL="{{operator_url}}" scripts/db-app-user.sh
 
 # Apaga los contenedores de desarrollo (los datos quedan en el volumen)
 db-down:
@@ -140,7 +145,7 @@ db-down:
 
 # Compila y corre todos los tests del workspace (los de integración usan el Postgres de db-up)
 test: db-up
-    @AK_ADMIN_DATABASE_URL="{{admin_url}}" cargo test --workspace --all-targets
+    @AK_ADMIN_DATABASE_URL="{{admin_url}}" AK_OPERATOR_DATABASE_URL="{{operator_url}}" cargo test --workspace --all-targets
     # E4-S3 (ADR-0030): `compile_fail` de la medición obligatoria y prueba de mutación del e2e
     cargo test --doc -p ak-drivers
     cargo test -p ak-worker --features mutation-testing --test mutation
@@ -175,7 +180,7 @@ evals profile: db-up
     if [[ "{{profile}}" == fake-docker ]]; then just sandbox-test-image; fi
     # Nunca con la URL administrativa; el `claude` real solo con claude = "cli" en el perfil y
     # AK_EVALS_ALLOW_REAL_MODEL=1 (lo decide el usuario).
-    env -u AK_ADMIN_DATABASE_URL RUST_LOG="${RUST_LOG:-error}" \
+    env -u AK_ADMIN_DATABASE_URL -u AK_OPERATOR_DATABASE_URL RUST_LOG="${RUST_LOG:-error}" \
         "${CARGO_TARGET_DIR:-target}/debug/ak-evals" "{{profile}}"
 
 # Regenera el golden de L0 del rol fixture (crates/context/tests/golden/); revisar el diff antes de commitear

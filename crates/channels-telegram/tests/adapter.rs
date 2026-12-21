@@ -67,6 +67,7 @@ impl Api {
             repos: Arc::default(),
             operator: None,
             traces: None,
+            metrics: None,
         })
         .layer(axum::middleware::from_fn(
             move |request: Request, next: Next| {

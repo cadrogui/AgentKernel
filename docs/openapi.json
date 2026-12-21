@@ -2727,6 +2727,169 @@
         ]
       }
     },
+    "/v1/platform/halt": {
+      "post": {
+        "tags": [
+          "platform"
+        ],
+        "summary": "Parada de emergencia de la plataforma para el tenant de la key (ADR-0075 §7). Idempotente:\nrepetirla responde 200 con `changed: false` sin duplicar fila ni evento.",
+        "operationId": "halt_platform",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlatformHaltRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlatformHaltResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "operate"
+            ]
+          }
+        ]
+      }
+    },
+    "/v1/platform/resume": {
+      "post": {
+        "tags": [
+          "platform"
+        ],
+        "summary": "Reanuda la plataforma para el tenant de la key tras una parada de emergencia (ADR-0075 §7).\nIdempotente: si ya estaba operativa responde 200 con `changed: false`.",
+        "operationId": "resume_platform",
+        "requestBody": {
+          "description": "Motivo y canal opcionales",
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/PlatformResumeRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlatformResumeResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "operate"
+            ]
+          }
+        ]
+      }
+    },
     "/v1/roles": {
       "get": {
         "tags": [
@@ -6143,6 +6306,192 @@
           "closed"
         ]
       },
+      "PlatformHaltRequest": {
+        "type": "object",
+        "description": "Cuerpo de `POST /v1/platform/halt` (ADR-0075 §7).",
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "Motivo obligatorio de la parada (1 a 500 caracteres tras recortar espacios)."
+          },
+          "via": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Via"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "PlatformHaltResponse": {
+        "type": "object",
+        "description": "Respuesta de `POST /v1/platform/halt` (ADR-0075 §7).",
+        "required": [
+          "halted",
+          "changed",
+          "halt_id",
+          "seq",
+          "reason",
+          "by",
+          "at"
+        ],
+        "properties": {
+          "halted": {
+            "type": "boolean"
+          },
+          "changed": {
+            "type": "boolean"
+          },
+          "halt_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "by": {
+            "type": "string"
+          },
+          "key_prefix": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Prefijo de la API key; `null` si la parada activa vino por `--direct`."
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "PlatformHaltStatus": {
+        "type": "object",
+        "description": "Estado de la parada de emergencia del tenant en `GET /v1/stats` (ADR-0075 §7).",
+        "required": [
+          "halted"
+        ],
+        "properties": {
+          "halted": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key_prefix": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "PlatformResumeRequest": {
+        "type": "object",
+        "description": "Cuerpo opcional de `POST /v1/platform/resume` (ADR-0075 §7).",
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Motivo opcional de la reanudación (1 a 500 caracteres si se envía)."
+          },
+          "via": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Via"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "PlatformResumeResponse": {
+        "type": "object",
+        "description": "Respuesta de `POST /v1/platform/resume` (ADR-0075 §7). Idempotente: con `changed == false`\ncuando nunca hubo parada, los campos opcionales quedan en `null`.",
+        "required": [
+          "halted",
+          "changed"
+        ],
+        "properties": {
+          "halted": {
+            "type": "boolean"
+          },
+          "changed": {
+            "type": "boolean"
+          },
+          "halt_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "seq": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key_prefix": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
       "ReopenRequest": {
         "type": "object",
         "description": "Reapertura de un issue `blocked` (ADR-0034 §4). `comment` es la respuesta humana: entra a la\npróxima corrida como dato cercado en L2, nunca como instrucción ni autorización.",
@@ -6684,7 +7033,8 @@
           "rtk_bytes_saved_total",
           "runs_without_progress",
           "by_role",
-          "workers"
+          "workers",
+          "platform_halt"
         ],
         "properties": {
           "period": {
@@ -6789,6 +7139,10 @@
               "$ref": "#/components/schemas/Worker"
             },
             "description": "Workers conocidos con su último latido (ADR-0034 §2); globales, no del tenant."
+          },
+          "platform_halt": {
+            "$ref": "#/components/schemas/PlatformHaltStatus",
+            "description": "Estado de la parada de emergencia del tenant (ADR-0075 §7)."
           }
         }
       },
@@ -7099,6 +7453,10 @@
     {
       "name": "experiments",
       "description": "Experimentos A/B por rol y su análisis (E13-S2)"
+    },
+    {
+      "name": "platform",
+      "description": "Parada de emergencia de la plataforma (ADR-0075)"
     }
   ]
 }

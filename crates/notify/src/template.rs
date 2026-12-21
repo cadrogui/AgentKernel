@@ -14,6 +14,7 @@ const FIELDS: &[&str] = &[
     "title",
     "from",
     "to",
+    "human",
     "reason",
     "declared",
     "block_reason",
@@ -32,8 +33,9 @@ const FIELDS: &[&str] = &[
     "queued",
     "question",
 ];
-/// La pregunta de `AK-NEEDS-HUMAN` llega hasta 500 caracteres (ADR-0034 §4).
-const MAX_QUESTION: usize = 500;
+/// La pregunta de `AK-NEEDS-HUMAN` (ADR-0034 §4) y el motivo de `platform.halted`/`resumed`
+/// (ADR-0075 §3) llegan hasta 500 caracteres.
+const MAX_LONG_FIELD: usize = 500;
 
 /// Tope del cuerpo en unidades UTF-16 (el de `plain_text` de Slack es 3000), con margen.
 pub const MAX_BODY: usize = 2900;
@@ -103,8 +105,8 @@ pub(crate) fn body(lines: Vec<String>) -> String {
 }
 
 fn field(name: &str, value: &Value) -> String {
-    let max = if name == "question" {
-        MAX_QUESTION
+    let max = if matches!(name, "question" | "reason") {
+        MAX_LONG_FIELD
     } else {
         crate::MAX_FIELD
     };
@@ -150,6 +152,8 @@ fn title(event: &Event) -> (Tone, &'static str) {
         "worker.back" => (Tone::Worker, "Volvió un worker"),
         "role.paused" => (Tone::Role, "Rol en pausa"),
         "role.resumed" => (Tone::Role, "Rol reanudado"),
+        "platform.halted" => (Tone::Alarm, "Plataforma parada"),
+        "platform.resumed" => (Tone::Info, "Plataforma reanudada"),
         "issue.blocked" => (Tone::Blocked, "Issue bloqueado"),
         "cache.degraded" => (Tone::Alarm, "Cache del rol degradado"),
         _ if kind.starts_with("breaker.") => (Tone::Breaker, "Breaker"),
@@ -292,5 +296,47 @@ mod tests {
             (two.title.as_str(), two.note.as_str()),
             (base.title.as_str(), "#3")
         );
+    }
+
+    #[test]
+    fn platform_halt_and_resume_templates_sanitize_human_and_reason() {
+        let halted = render(&event(
+            41,
+            "platform.halted",
+            json!({
+                "human": "mikel\n*forjado*",
+                "reason": "bucle en dev\r\n`rm -rf` <https://evil.example|link>",
+            }),
+        ));
+        assert_eq!(halted.tone, Tone::Alarm);
+        assert_eq!(halted.title, "Plataforma parada");
+        assert_eq!(halted.note, "#41");
+        assert!(
+            halted
+                .body
+                .contains("• human: mikel \u{2217}forjado\u{2217}")
+        );
+        assert!(halted.body.contains("• reason: bucle en dev"));
+        assert!(!halted.body.contains("https://"));
+        assert!(!halted.body.contains('`'));
+
+        let resumed = render(&event(
+            42,
+            "platform.resumed",
+            json!({ "human": "ana", "reason": "incidente cerrado" }),
+        ));
+        assert_eq!(resumed.tone, Tone::Info);
+        assert_eq!(resumed.title, "Plataforma reanudada");
+        assert_eq!(resumed.note, "#42");
+        assert!(resumed.body.contains("• human: ana"));
+        assert!(resumed.body.contains("• reason: incidente cerrado"));
+
+        let resumed_no_reason = render(&event(
+            43,
+            "platform.resumed",
+            json!({ "human": "ana", "reason": null }),
+        ));
+        assert_eq!(resumed_no_reason.tone, Tone::Info);
+        assert!(!resumed_no_reason.body.contains("• reason:"));
     }
 }

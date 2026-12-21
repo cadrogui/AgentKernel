@@ -172,4 +172,17 @@ else
     fi
 fi
 
+# 6. Conexión de operador (ADR-0075 §9): definida y capaz de leer `platform_is_halted`, sin
+# imprimir nunca la URL ni la contraseña.
+if [ -z "${AK_OPERATOR_DATABASE_URL:-}" ]; then
+    missing "AK_OPERATOR_DATABASE_URL (necesaria para parada de emergencia y operaciones humanas)"
+elif ! command -v psql >/dev/null 2>&1; then
+    missing "cliente psql para comprobar AK_OPERATOR_DATABASE_URL"
+elif psql "$AK_OPERATOR_DATABASE_URL" -v ON_ERROR_STOP=1 -Atc \
+    "SELECT platform_is_halted('00000000-0000-0000-0000-000000000000'::uuid)" >/dev/null 2>&1; then
+    ok "AK_OPERATOR_DATABASE_URL responde platform_is_halted"
+else
+    missing "AK_OPERATOR_DATABASE_URL no pudo consultar platform_is_halted (verificá el usuario de operador y las migraciones)"
+fi
+
 exit "$failed"

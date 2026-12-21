@@ -359,6 +359,7 @@ impl Api {
             // El dueño hace de operador humano (pausar y reanudar desde `/ak`, E7-S4; ADR-0026).
             operator: Some(pool.clone()),
             traces: None,
+            metrics: None,
         })
         .layer(axum::middleware::from_fn(
             move |request: Request, next: Next| {

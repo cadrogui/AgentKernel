@@ -97,6 +97,24 @@ pub async fn latest(
     row.as_ref().map(decode_record).transpose()
 }
 
+/// Estado actual de parada por cada tenant presente en `platform_halts`.
+pub async fn current_states(conn: &mut PgConnection) -> Result<Vec<(TenantId, bool)>, StoreError> {
+    let rows = sqlx::query(
+        "SELECT DISTINCT ON (tenant_id) tenant_id, action = 'halt' AS halted
+         FROM platform_halts
+         ORDER BY tenant_id, seq DESC",
+    )
+    .fetch_all(conn)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let tenant: Uuid = row.try_get("tenant_id")?;
+        let halted: bool = row.try_get("halted")?;
+        out.push((TenantId::from_uuid(tenant), halted));
+    }
+    Ok(out)
+}
+
 /// Parada de emergencia autenticada con una API key personal (`operate`), vía
 /// `agentkernel_operator`. Idempotente: si el tenant ya está parado devuelve `changed = false`.
 pub async fn halt_with_key(

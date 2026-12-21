@@ -16,7 +16,7 @@ use ak_domain::{
 };
 use ak_ledger::budgets;
 use ak_store::events::{self, AppendOutcome};
-use ak_store::{PgPool, StoreError, issues, pauses, reports};
+use ak_store::{PgPool, StoreError, issues, pauses, platform_halts, reports};
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
@@ -34,6 +34,9 @@ use crate::error::{ApiError, ErrorBody};
 
 /// Tope del texto de un comentario (el mismo que la respuesta de `reopen`).
 pub const MAX_COMMENT_CHARS: usize = 4000;
+
+/// Tope del motivo de parada o reanudación de la plataforma (ADR-0075 §3 y §7).
+pub const MAX_HALT_REASON_CHARS: usize = 500;
 
 /// Canal y persona del canal que originó la acción. Solo auditoría: la autoría la da la key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -601,5 +604,263 @@ fn channel_source(channel: &str) -> EventSource {
     match channel {
         "teams" => EventSource::Teams,
         _ => EventSource::Slack,
+    }
+}
+
+/// Cuerpo de `POST /v1/platform/halt` (ADR-0075 §7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlatformHaltRequest {
+    /// Motivo obligatorio de la parada (1 a 500 caracteres tras recortar espacios).
+    pub reason: String,
+    pub via: Option<Via>,
+}
+
+/// Cuerpo opcional de `POST /v1/platform/resume` (ADR-0075 §7).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlatformResumeRequest {
+    /// Motivo opcional de la reanudación (1 a 500 caracteres si se envía).
+    pub reason: Option<String>,
+    pub via: Option<Via>,
+}
+
+/// Respuesta de `POST /v1/platform/halt` (ADR-0075 §7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PlatformHaltResponse {
+    pub halted: bool,
+    pub changed: bool,
+    pub halt_id: Uuid,
+    pub seq: i64,
+    pub reason: String,
+    pub by: String,
+    /// Prefijo de la API key; `null` si la parada activa vino por `--direct`.
+    pub key_prefix: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+/// Respuesta de `POST /v1/platform/resume` (ADR-0075 §7). Idempotente: con `changed == false`
+/// cuando nunca hubo parada, los campos opcionales quedan en `null`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PlatformResumeResponse {
+    pub halted: bool,
+    pub changed: bool,
+    pub halt_id: Option<Uuid>,
+    pub seq: Option<i64>,
+    pub reason: Option<String>,
+    pub by: Option<String>,
+    pub key_prefix: Option<String>,
+    pub at: Option<DateTime<Utc>>,
+}
+
+/// Mapea errores de `halt_platform_with_key` / `resume_platform_with_key`:
+/// - `42501` por falta de scope `operate` → 403 (`insufficient_scope`);
+/// - `42501` por key inválida o revocada entre la autenticación y la llamada → 401 (`invalid_credentials`);
+/// - `22023` (`invalid_parameter_value`) → 422 (`invalid_body`);
+/// - cualquier otro error de Postgres → 500 (`internal`).
+fn map_platform_halt_sqlstate(code: Option<&str>, message: &str) -> Option<ApiError> {
+    match code {
+        Some("42501") if message.contains("scope operate") => Some(ApiError::Forbidden("operate")),
+        Some("42501") if message.contains("prueba la identidad") => {
+            Some(ApiError::InvalidCredentials)
+        }
+        Some("22023") => Some(ApiError::Unprocessable("parámetro inválido".to_owned())),
+        _ => None,
+    }
+}
+
+fn map_platform_halt_db(err: StoreError) -> ApiError {
+    if let StoreError::Db(ref db) = err
+        && let Some(db_err) = db.as_database_error()
+        && let Some(mapped) = map_platform_halt_sqlstate(db_err.code().as_deref(), db_err.message())
+    {
+        return mapped;
+    }
+    err.into()
+}
+
+/// Parada de emergencia de la plataforma para el tenant de la key (ADR-0075 §7). Idempotente:
+/// repetirla responde 200 con `changed: false` sin duplicar fila ni evento.
+#[utoipa::path(
+    post, path = "/v1/platform/halt", tag = "platform",
+    request_body = PlatformHaltRequest,
+    responses(
+        (status = 200, body = PlatformHaltResponse),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 422, body = ErrorBody),
+        (status = 503, body = ErrorBody),
+    ),
+    security(("api_key" = ["operate"]))
+)]
+pub async fn halt_platform(
+    CanOperate(who): CanOperate,
+    State(state): State<ApiState>,
+    body: Result<Json<PlatformHaltRequest>, JsonRejection>,
+) -> Result<Json<PlatformHaltResponse>, ApiError> {
+    let Json(request) = body.map_err(|e| ApiError::Unprocessable(e.body_text()))?;
+    let reason = request.reason.trim();
+    if reason.is_empty() || reason.chars().count() > MAX_HALT_REASON_CHARS {
+        return Err(ApiError::Unprocessable(format!(
+            "reason es obligatorio (1 a {MAX_HALT_REASON_CHARS} caracteres)"
+        )));
+    }
+    let via = check_via(request.via.as_ref())?;
+    let pool = operator(&state)?;
+    let mut conn = pool.acquire().await?;
+    let outcome =
+        platform_halts::halt_with_key(&mut conn, &who.prefix, who.proof.expose(), reason, &via)
+            .await
+            .map_err(map_platform_halt_db)?;
+    let (active_reason, by, key_prefix) = if outcome.changed {
+        (
+            reason.to_owned(),
+            who.owner.as_str().to_owned(),
+            Some(who.prefix.clone()),
+        )
+    } else {
+        match platform_halts::latest(&mut conn, who.tenant).await? {
+            Some(last) => (
+                last.reason.unwrap_or_else(|| reason.to_owned()),
+                last.human.as_str().to_owned(),
+                last.key_prefix,
+            ),
+            None => (
+                reason.to_owned(),
+                who.owner.as_str().to_owned(),
+                Some(who.prefix.clone()),
+            ),
+        }
+    };
+    if let Some(metrics) = &state.metrics {
+        metrics.set_platform_halted(&who.tenant.as_uuid().to_string(), true);
+    }
+    tracing::info!(
+        key_id = %who.key_id,
+        halt_id = %outcome.halt_id,
+        changed = outcome.changed,
+        "parada de emergencia activada por la API"
+    );
+    Ok(Json(PlatformHaltResponse {
+        halted: true,
+        changed: outcome.changed,
+        halt_id: outcome.halt_id,
+        seq: outcome.seq,
+        reason: active_reason,
+        by,
+        key_prefix,
+        at: outcome.halted_at,
+    }))
+}
+
+/// Reanuda la plataforma para el tenant de la key tras una parada de emergencia (ADR-0075 §7).
+/// Idempotente: si ya estaba operativa responde 200 con `changed: false`.
+#[utoipa::path(
+    post, path = "/v1/platform/resume", tag = "platform",
+    request_body(content = Option<PlatformResumeRequest>, description = "Motivo y canal opcionales"),
+    responses(
+        (status = 200, body = PlatformResumeResponse),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 422, body = ErrorBody),
+        (status = 503, body = ErrorBody),
+    ),
+    security(("api_key" = ["operate"]))
+)]
+pub async fn resume_platform(
+    CanOperate(who): CanOperate,
+    State(state): State<ApiState>,
+    body: Result<Option<Json<PlatformResumeRequest>>, JsonRejection>,
+) -> Result<Json<PlatformResumeResponse>, ApiError> {
+    let request = match body {
+        Ok(Some(Json(req))) => req,
+        Ok(None) => PlatformResumeRequest::default(),
+        Err(rejection) => return Err(ApiError::Unprocessable(rejection.body_text())),
+    };
+    let reason = match request.reason.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > MAX_HALT_REASON_CHARS {
+                return Err(ApiError::Unprocessable(format!(
+                    "reason debe tener entre 1 y {MAX_HALT_REASON_CHARS} caracteres"
+                )));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    let via = check_via(request.via.as_ref())?;
+    let pool = operator(&state)?;
+    let mut conn = pool.acquire().await?;
+    let outcome =
+        platform_halts::resume_with_key(&mut conn, &who.prefix, who.proof.expose(), reason, &via)
+            .await
+            .map_err(map_platform_halt_db)?;
+    let (resumed_reason, by, key_prefix) = if outcome.changed {
+        (
+            reason.map(str::to_owned),
+            Some(who.owner.as_str().to_owned()),
+            Some(who.prefix.clone()),
+        )
+    } else if outcome.halt_id.is_some() {
+        match platform_halts::latest(&mut conn, who.tenant).await? {
+            Some(last) => (
+                last.reason,
+                Some(last.human.as_str().to_owned()),
+                last.key_prefix,
+            ),
+            None => (None, None, None),
+        }
+    } else {
+        (None, None, None)
+    };
+    if let Some(metrics) = &state.metrics {
+        metrics.set_platform_halted(&who.tenant.as_uuid().to_string(), false);
+    }
+    tracing::info!(
+        key_id = %who.key_id,
+        halt_id = ?outcome.halt_id,
+        changed = outcome.changed,
+        "parada de emergencia levantada por la API"
+    );
+    Ok(Json(PlatformResumeResponse {
+        halted: false,
+        changed: outcome.changed,
+        halt_id: outcome.halt_id,
+        seq: outcome.seq,
+        reason: resumed_reason,
+        by,
+        key_prefix,
+        at: outcome.resumed_at,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn platform_halt_sqlstate_maps_42501_and_22023() {
+        assert!(matches!(
+            map_platform_halt_sqlstate(
+                Some("42501"),
+                "halt_platform_with_key: la key no prueba la identidad"
+            ),
+            Some(ApiError::InvalidCredentials)
+        ));
+        assert!(matches!(
+            map_platform_halt_sqlstate(
+                Some("42501"),
+                "resume_platform_with_key: la key no tiene el scope operate"
+            ),
+            Some(ApiError::Forbidden("operate"))
+        ));
+        assert!(matches!(
+            map_platform_halt_sqlstate(Some("22023"), "motivo inválido"),
+            Some(ApiError::Unprocessable(_))
+        ));
+        assert!(
+            map_platform_halt_sqlstate(Some("42501"), "permission denied for function").is_none()
+        );
     }
 }

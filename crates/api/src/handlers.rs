@@ -616,7 +616,8 @@ pub async fn get_stats(
     let mut conn = state.pool.acquire().await?;
     let stats = reports::stats(&mut conn, who.tenant, period.into()).await?;
     let workers = ak_store::workers::list(&mut conn, MAX_WORKERS_LISTED).await?;
-    Ok(Json(Stats::from_store(period, stats, workers)))
+    let halt = ak_store::platform_halts::latest(&mut conn, who.tenant).await?;
+    Ok(Json(Stats::from_store(period, stats, workers, halt)))
 }
 
 #[utoipa::path(

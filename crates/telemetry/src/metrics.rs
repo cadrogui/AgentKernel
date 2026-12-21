@@ -65,6 +65,8 @@ pub struct Metrics {
     pub memory_entries_total: IntCounterVec,
     /// Notas del outbox y entradas de memoria descartadas, por rol y motivo (E10-S5).
     pub memory_dropped_total: IntCounterVec,
+    /// Estado de la parada de emergencia por tenant (ADR-0075 §8): 0 operativa, 1 parada.
+    pub platform_halted: IntGaugeVec,
 }
 
 impl Metrics {
@@ -224,6 +226,13 @@ impl Metrics {
                 ),
                 &["role", "reason"],
             )?,
+            platform_halted: IntGaugeVec::new(
+                Opts::new(
+                    "platform_halted",
+                    "Estado de la parada de emergencia por tenant (0 operativa, 1 parada).",
+                ),
+                &["tenant"],
+            )?,
             registry,
         };
         metrics.register_all()?;
@@ -278,7 +287,15 @@ impl Metrics {
         r.register(Box::new(self.session_decisions_total.clone()))?;
         r.register(Box::new(self.memory_entries_total.clone()))?;
         r.register(Box::new(self.memory_dropped_total.clone()))?;
+        r.register(Box::new(self.platform_halted.clone()))?;
         Ok(())
+    }
+
+    /// Actualiza la métrica `platform_halted{tenant}` (0 operativa, 1 parada).
+    pub fn set_platform_halted(&self, tenant: &str, halted: bool) {
+        self.platform_halted
+            .with_label_values(&[tenant])
+            .set(i64::from(halted));
     }
 
     /// Exposición en formato de texto de Prometheus 0.0.4.

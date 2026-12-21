@@ -67,6 +67,7 @@ async fn api_keys_never_reach_the_logs(pool: PgPool) {
         repos: Arc::default(),
         traces: None,
         operator: None,
+        metrics: None,
     });
     let logs = Captured::default();
     let subscriber = ak_telemetry::subscriber(EnvFilter::new("trace"), logs.clone(), None);

@@ -104,6 +104,7 @@ impl Api {
             repos: Arc::new(repos),
             traces,
             operator: Some(pool.clone()),
+            metrics: None,
         });
         Self {
             router,
@@ -2564,6 +2565,71 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             None,
             403,
         ),
+        // T-12 (ADR-0075): parada de emergencia de la plataforma.
+        (
+            Method::POST,
+            "/v1/platform/halt",
+            "/v1/platform/halt".into(),
+            None,
+            Some(json!({ "reason": "emergencia" })),
+            401,
+        ),
+        (
+            Method::POST,
+            "/v1/platform/halt",
+            "/v1/platform/halt".into(),
+            Some(&read),
+            Some(json!({ "reason": "emergencia" })),
+            403,
+        ),
+        (
+            Method::POST,
+            "/v1/platform/halt",
+            "/v1/platform/halt".into(),
+            Some(&operate),
+            Some(json!({ "reason": "   " })),
+            422,
+        ),
+        (
+            Method::POST,
+            "/v1/platform/halt",
+            "/v1/platform/halt".into(),
+            Some(&operate),
+            Some(json!({ "reason": "emergencia en contrato" })),
+            200,
+        ),
+        (
+            Method::POST,
+            "/v1/platform/resume",
+            "/v1/platform/resume".into(),
+            None,
+            None,
+            401,
+        ),
+        (
+            Method::POST,
+            "/v1/platform/resume",
+            "/v1/platform/resume".into(),
+            Some(&read),
+            None,
+            403,
+        ),
+        (
+            Method::POST,
+            "/v1/platform/resume",
+            "/v1/platform/resume".into(),
+            Some(&operate),
+            Some(json!({ "reason": "   " })),
+            422,
+        ),
+        (
+            Method::POST,
+            "/v1/platform/resume",
+            "/v1/platform/resume".into(),
+            Some(&operate),
+            Some(json!({ "reason": "vuelta a operar" })),
+            200,
+        ),
         (
             Method::POST,
             "/v1/roles/{name}/pause",
@@ -3605,6 +3671,7 @@ async fn objectives_are_human_defined_and_linked_from_issues(pool: PgPool) {
         repos: Arc::default(),
         operator: None,
         traces: None,
+        metrics: None,
     });
     let request = Request::post("/v1/objectives")
         .header("authorization", format!("Bearer {operate}"))
@@ -3674,6 +3741,7 @@ async fn channel_controls_record_the_key_owner_and_comments_are_deduplicated(poo
         repos: Arc::default(),
         traces: None,
         operator: None,
+        metrics: None,
     });
     let request = Request::builder()
         .method(Method::POST)
@@ -3774,4 +3842,258 @@ async fn runs_expose_saved_commit_and_workspace_repo(pool: PgPool) {
         .expect("corrida sin guardado en la lista");
     assert!(plain_item["workspace_repo"].is_null(), "{plain_item}");
     assert!(plain_item["saved_commit"].is_null(), "{plain_item}");
+}
+
+/// T-12 (ADR-0075 §7, §8, §9): parada de emergencia y reanudación por la API v1 usando el usuario
+/// LOGIN de operador (`agentkernel_op`), idempotencia, `platform_halt` en `GET /v1/stats`,
+/// errores 401/403/422/503 y actualización del gauge `platform_halted{tenant}` en `GET /metrics`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn platform_halt_and_resume_via_api_and_metrics(pool: PgPool) {
+    let app = app_pool(&pool).await;
+    let admin = admin_pool(&pool).await;
+    let op_options = ak_store::operator_options_for(&pool.connect_options()).unwrap();
+    let operator = ak_store::connect_with(op_options, 2).await.unwrap();
+    let metrics = ak_telemetry::Metrics::new().unwrap();
+    let router = ak_telemetry::with_observability(
+        ak_api::router(ApiState {
+            pool: app.clone(),
+            roles: Arc::from(Vec::new()),
+            repos: Arc::default(),
+            traces: None,
+            operator: Some(operator),
+            metrics: Some(metrics.clone()),
+        }),
+        metrics,
+    );
+    let tenant = TenantId::from_uuid(Uuid::now_v7());
+    let make_key = |owner: &'static str, scopes: &'static [Scope]| {
+        let admin = admin.clone();
+        async move {
+            let generated = ak_api::generate_key().unwrap();
+            let mut conn = admin.acquire().await.unwrap();
+            api_keys::create(
+                &mut conn,
+                &api_keys::NewApiKey {
+                    tenant_id: tenant,
+                    prefix: generated.prefix.clone(),
+                    secret_sha256: generated.secret_sha256,
+                    owner: owner.to_owned(),
+                    label: "t12".to_owned(),
+                    scopes: scopes.iter().map(|s| s.as_str().to_owned()).collect(),
+                },
+            )
+            .await
+            .unwrap();
+            (generated.prefix, generated.token.expose().clone())
+        }
+    };
+    let (_, read) = make_key("lector", &[Scope::Read]).await;
+    let (op_prefix, operate) = make_key("mikel", &[Scope::Read, Scope::Operate]).await;
+
+    async fn call(
+        router: Router,
+        method: Method,
+        uri: &str,
+        key: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, String) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(key) = key {
+            builder = builder.header("authorization", format!("Bearer {key}"));
+        }
+        let req = match body {
+            Some(v) => builder
+                .header("content-type", "application/json")
+                .body(Body::from(v.to_string()))
+                .unwrap(),
+            None => builder.body(Body::empty()).unwrap(),
+        };
+        let resp = router.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        (status, text)
+    }
+
+    // Sin auth → 401; solo `read` → 403; sin motivo o > 500 chars → 422.
+    let (status, _) = call(
+        router.clone(),
+        Method::POST,
+        "/v1/platform/halt",
+        None,
+        Some(json!({ "reason": "x" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _) = call(
+        router.clone(),
+        Method::POST,
+        "/v1/platform/halt",
+        Some(&read),
+        Some(json!({ "reason": "x" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = call(
+        router.clone(),
+        Method::POST,
+        "/v1/platform/resume",
+        Some(&read),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    for bad_body in [
+        json!({}),
+        json!({ "reason": "   " }),
+        json!({ "reason": "a".repeat(501) }),
+        json!({ "reason": "ok", "extra": 1 }),
+    ] {
+        let (status, text) = call(
+            router.clone(),
+            Method::POST,
+            "/v1/platform/halt",
+            Some(&operate),
+            Some(bad_body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+    }
+
+    // Estado inicial en GET /v1/stats: operativa.
+    let (status, text) = call(router.clone(), Method::GET, "/v1/stats", Some(&read), None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let stats: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(stats["platform_halt"]["halted"], false);
+    assert!(stats["platform_halt"]["reason"].is_null());
+
+    // Reanudar cuando nunca estuvo parada → 200 idempotente con changed = false.
+    let (status, text) = call(
+        router.clone(),
+        Method::POST,
+        "/v1/platform/resume",
+        Some(&operate),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let resumed0: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(resumed0["halted"], false);
+    assert_eq!(resumed0["changed"], false);
+    assert!(resumed0["halt_id"].is_null());
+
+    // Parar → 200 con changed = true.
+    let (status, text) = call(
+        router.clone(),
+        Method::POST,
+        "/v1/platform/halt",
+        Some(&operate),
+        Some(json!({ "reason": "bucle en dev" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let halted1: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(halted1["halted"], true);
+    assert_eq!(halted1["changed"], true);
+    assert_eq!(halted1["reason"], "bucle en dev");
+    assert_eq!(halted1["by"], "mikel");
+    assert_eq!(halted1["key_prefix"], op_prefix);
+
+    // Repetir parar → 200 idempotente con changed = false y mismo halt_id/motivo original.
+    let (status, text) = call(
+        router.clone(),
+        Method::POST,
+        "/v1/platform/halt",
+        Some(&operate),
+        Some(json!({ "reason": "segundo motivo" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let halted2: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(halted2["halted"], true);
+    assert_eq!(halted2["changed"], false);
+    assert_eq!(halted2["halt_id"], halted1["halt_id"]);
+    assert_eq!(halted2["reason"], "bucle en dev");
+
+    // GET /v1/stats refleja la parada.
+    let (status, text) = call(router.clone(), Method::GET, "/v1/stats", Some(&read), None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let stats: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(stats["platform_halt"]["halted"], true);
+    assert_eq!(stats["platform_halt"]["reason"], "bucle en dev");
+    assert_eq!(stats["platform_halt"]["by"], "mikel");
+    assert_eq!(stats["platform_halt"]["key_prefix"], op_prefix);
+    assert!(stats["platform_halt"]["since"].is_string());
+
+    // GET /metrics expone platform_halted{tenant="..."} 1.
+    let (status, metrics_text) = call(router.clone(), Method::GET, "/metrics", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let expected_halted = format!("platform_halted{{tenant=\"{}\"}} 1", tenant.as_uuid());
+    assert!(
+        metrics_text.contains(&expected_halted),
+        "faltó {expected_halted} en:\n{metrics_text}"
+    );
+
+    // Reanudar → 200 con changed = true y métrica vuelve a 0.
+    let (status, text) = call(
+        router.clone(),
+        Method::POST,
+        "/v1/platform/resume",
+        Some(&operate),
+        Some(json!({ "reason": "incidente cerrado" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let resumed1: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(resumed1["halted"], false);
+    assert_eq!(resumed1["changed"], true);
+    assert_eq!(resumed1["reason"], "incidente cerrado");
+    assert_eq!(resumed1["by"], "mikel");
+    assert_eq!(resumed1["key_prefix"], op_prefix);
+
+    let (status, metrics_text) = call(router.clone(), Method::GET, "/metrics", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let expected_resumed = format!("platform_halted{{tenant=\"{}\"}} 0", tenant.as_uuid());
+    assert!(
+        metrics_text.contains(&expected_resumed),
+        "faltó {expected_resumed} en:\n{metrics_text}"
+    );
+
+    // Repetir reanudar → 200 con changed = false.
+    let (status, text) = call(
+        router.clone(),
+        Method::POST,
+        "/v1/platform/resume",
+        Some(&operate),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let resumed2: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(resumed2["halted"], false);
+    assert_eq!(resumed2["changed"], false);
+    assert_eq!(resumed2["halt_id"], resumed1["halt_id"]);
+
+    // Sin AK_OPERATOR_DATABASE_URL → 503 en ambos endpoints.
+    let no_operator = ak_api::router(ApiState {
+        pool: app,
+        roles: Arc::from(Vec::new()),
+        repos: Arc::default(),
+        traces: None,
+        operator: None,
+        metrics: None,
+    });
+    for (uri, body) in [
+        ("/v1/platform/halt", Some(json!({ "reason": "x" }))),
+        ("/v1/platform/resume", None),
+    ] {
+        let (status, text) =
+            call(no_operator.clone(), Method::POST, uri, Some(&operate), body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {text}");
+    }
 }

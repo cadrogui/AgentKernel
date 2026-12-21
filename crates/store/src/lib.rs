@@ -69,6 +69,9 @@ pub const ADMIN_URL_VAR: &str = "AK_ADMIN_DATABASE_URL";
 /// objetivos y parada de emergencia. La aplicación (`agentkernel_app`) nunca pertenece a este rol.
 pub const OPERATOR_ROLE: &str = "agentkernel_operator";
 
+/// Usuario LOGIN miembro de [`OPERATOR_ROLE`] en desarrollo/CI (ADR-0075 §9).
+pub const OPERATOR_USER: &str = "agentkernel_op";
+
 /// Variable con la URL del rol de operador (solo `ak-server` y `akctl`, nunca `ak-worker`).
 pub const OPERATOR_URL_VAR: &str = "AK_OPERATOR_DATABASE_URL";
 
@@ -159,6 +162,12 @@ impl DbConfig {
         Self::from_lookup(ADMIN_URL_VAR, |name| std::env::var(name).ok())
     }
 
+    /// Conexión de operador humano (`ak-server` y `akctl` en modo operador):
+    /// `AK_OPERATOR_DATABASE_URL` (obligatoria).
+    pub fn operator_from_env() -> Result<Self, StoreError> {
+        Self::from_lookup(OPERATOR_URL_VAR, |name| std::env::var(name).ok())
+    }
+
     fn from_lookup(
         url_var: &'static str,
         lookup: impl Fn(&str) -> Option<String>,
@@ -221,6 +230,18 @@ pub fn admin_options_for(owner: &PgConnectOptions) -> Result<PgConnectOptions, S
     Ok(match owner.get_database() {
         Some(database) => admin.database(database),
         None => admin,
+    })
+}
+
+/// Opciones para entrar como el usuario LOGIN de operador a la misma base que `owner` (tests),
+/// con las credenciales de `AK_OPERATOR_DATABASE_URL`.
+pub fn operator_options_for(owner: &PgConnectOptions) -> Result<PgConnectOptions, StoreError> {
+    let operator = DbConfig::operator_from_env()?
+        .url
+        .parse::<PgConnectOptions>()?;
+    Ok(match owner.get_database() {
+        Some(database) => operator.database(database),
+        None => operator,
     })
 }
 
