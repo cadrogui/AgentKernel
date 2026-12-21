@@ -16,7 +16,7 @@
 mod catalog;
 mod provider;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,19 +44,28 @@ pub const MAX_ISSUES_PER_MERGE: i64 = 6;
 /// Emisiones por verificación (E8-S2, ADR-0058); la base aplica el mismo número en
 /// `issue_verification_credential`.
 pub const MAX_ISSUES_PER_VERIFICATION: i64 = 4;
+/// Emisiones de publicación por verificación (T-16a, ADR-0074 §5.3); la base aplica el mismo
+/// número en `issue_publish_credential`. Cubre reintentos acotados de `push` (T-16b) y la
+/// apertura/actualización de PR (T-17b) dentro de una misma verificación.
+pub const MAX_ISSUES_PER_PUBLISH: i64 = 6;
 
 /// A qué se ata una credencial emitida después de la corrida.
 #[derive(Debug, Clone, Copy)]
 enum Binding {
     Merge(Uuid),
     Verification,
+    Publish,
 }
 
 impl Binding {
-    fn details(self) -> serde_json::Value {
+    fn details(self, workspace_repo: Option<&str>) -> serde_json::Value {
         match self {
             Self::Merge(id) => serde_json::json!({ "merge_request_id": id }),
             Self::Verification => serde_json::json!({ "verification": true }),
+            Self::Publish => match workspace_repo {
+                Some(repo) => serde_json::json!({ "publish": true, "repo": repo }),
+                None => serde_json::json!({ "publish": true }),
+            },
         }
     }
 
@@ -64,6 +73,7 @@ impl Binding {
         match self {
             Self::Merge(_) => "merge_cap_exceeded",
             Self::Verification => "verification_cap_exceeded",
+            Self::Publish => "publish_cap_exceeded",
         }
     }
 }
@@ -144,6 +154,9 @@ pub struct Broker {
     engine: Arc<PolicyEngine>,
     providers: BTreeMap<String, Arc<dyn CredentialProvider>>,
     env: String,
+    /// Credenciales reservadas para publicación (`repos.toml`): [`Broker::issue`] las rechaza
+    /// durante la corrida para que nunca entren al sandbox aunque Cedar las conceda al rol.
+    publish_only: BTreeSet<String>,
 }
 
 const SQLSTATE_INSUFFICIENT_PRIVILEGE: &str = "42501";
@@ -170,7 +183,20 @@ impl Broker {
             engine,
             providers: BTreeMap::new(),
             env: ak_policy::canonical_env(env).to_owned(),
+            publish_only: BTreeSet::new(),
         }
+    }
+
+    /// Declara nombres de credenciales reservadas para publicación (`publish_credential` en
+    /// `repos.toml`): [`Broker::issue`] las rechaza con `publish_credential_not_for_run`,
+    /// mientras [`Broker::issue_for_publish`] las sigue evaluando por el camino de publicación.
+    pub fn with_publish_only<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.publish_only.extend(names.into_iter().map(Into::into));
+        self
     }
 
     /// PDP con el que decide (el mismo que registró `policy_versions`).
@@ -233,6 +259,16 @@ impl Broker {
         if !run.active {
             return Err(self
                 .deny(req.run_id, req.name, "run_not_active", empty)
+                .await);
+        }
+        if self.publish_only.contains(req.name) {
+            return Err(self
+                .deny(
+                    req.run_id,
+                    req.name,
+                    "publish_credential_not_for_run",
+                    empty,
+                )
                 .await);
         }
         let Some(entry) = entry else {
@@ -392,6 +428,20 @@ impl Broker {
             .await
     }
 
+    /// Credencial de publicación (T-16a, ADR-0074 §5.3, ADR-0075 §4). La corrida ya terminó y su
+    /// verificación está en curso: el PDP decide igual que en [`Broker::issue`] y la base la ata
+    /// al lease de verificación vivo (`issue_publish_credential`: `runs.workspace_repo` no nulo,
+    /// issue en `verifying`, nunca R3, vida ≤ 10 min, tope [`MAX_ISSUES_PER_PUBLISH`], rechazada
+    /// con `platform_halted` si la plataforma está parada). Quien la usa la revoca con
+    /// [`Broker::revoke_publish`] y, si no, al cerrarse la verificación se revoca en la base.
+    pub async fn issue_for_publish(
+        &self,
+        run_id: RunId,
+        name: &str,
+    ) -> Result<IssuedCredential, BrokerError> {
+        self.issue_after_run(run_id, name, Binding::Publish).await
+    }
+
     async fn issue_after_run(
         &self,
         run_id: RunId,
@@ -406,7 +456,7 @@ impl Broker {
         };
         let entry = credentials::catalog_get(&mut conn, name).await?;
         drop(conn);
-        let empty = binding.details();
+        let empty = binding.details(run.workspace_repo.as_deref());
         let Some(entry) = entry else {
             return Err(self.deny(run_id, name, "unknown_credential", empty).await);
         };
@@ -472,6 +522,16 @@ impl Broker {
                 )
                 .await
             }
+            Binding::Publish => {
+                credentials::issue_publish(
+                    &mut conn,
+                    run_id,
+                    &spec.name,
+                    self.engine.digest(),
+                    &decision.policies,
+                )
+                .await
+            }
         };
         drop(conn);
         let issued = match issued {
@@ -529,6 +589,12 @@ impl Broker {
     pub async fn revoke_verifier(&self, credential: &IssuedCredential) -> Result<(), BrokerError> {
         self.revoke_one(credential, RevokeReason::VerificationDone)
             .await
+    }
+
+    /// Revoca la credencial de publicación apenas terminó de usarse (`publish_done`), en la base y
+    /// en el proveedor (T-16a, ADR-0074 §5.3).
+    pub async fn revoke_publish(&self, credential: &IssuedCredential) -> Result<(), BrokerError> {
+        self.revoke_one(credential, RevokeReason::PublishDone).await
     }
 
     async fn revoke_one(

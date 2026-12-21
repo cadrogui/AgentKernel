@@ -65,3 +65,123 @@ publish_credential = "limceron-push"
         .await
         .expect("sin coincidencia entre publish_credential y roles, el worker arranca");
 }
+
+/// T-16a: si la `publish_credential` aparece como `api_key_credential` de algún perfil del rol,
+/// el worker tampoco arranca.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn publish_credential_in_profile_api_key_prevents_worker_startup(pool: PgPool) {
+    let mut s = setup("success", None);
+    common::write_role(
+        &s.roles,
+        &format!(
+            "name = \"{}\"\n\
+             tools = [\"Bash\", \"Read\", \"Edit\"]\n\
+             [[profiles]]\n\
+             name = \"dev-subscription\"\n\
+             harness = \"claude_code_cli\"\n\
+             provider = \"subscription\"\n\
+             model = \"claude-sonnet-5-5\"\n\
+             max_turns = 30\n\
+             [[profiles]]\n\
+             name = \"dev-api\"\n\
+             harness = \"claude_code_cli\"\n\
+             provider = \"anthropic_api\"\n\
+             model = \"claude-sonnet-5-5\"\n\
+             max_turns = 30\n\
+             api_key_credential = \"limceron-push\"\n",
+            common::ROLE
+        ),
+    );
+    s.config.repos = RepoRegistry::parse(
+        r#"
+[repos."limceron-lang/limceron"]
+origin = "https://github.com/limceron-lang/limceron.git"
+default_branch = "main"
+publish_credential = "limceron-push"
+"#,
+    )
+    .unwrap();
+
+    let app_opts = ak_store::app_options_for(&pool.connect_options()).unwrap();
+    let app_pool = ak_store::connect_with(app_opts, 2).await.unwrap();
+    let err = match Worker::new(s.config, app_pool, Metrics::new().unwrap()).await {
+        Ok(_) => {
+            panic!("el worker no debería arrancar con publish_credential en api_key_credential")
+        }
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            err,
+            WorkerError::Roles { ref message, .. }
+                if message.contains("dev")
+                    && message.contains("limceron-lang/limceron")
+                    && message.contains("limceron-push")
+        ),
+        "error inesperado: {err}"
+    );
+}
+
+/// T-16a: un brazo de experimento no puede introducir la `publish_credential` en `profiles`
+/// (tanto `load_variants` como `check_publish_credentials` impiden arrancar).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn publish_credential_in_experiment_arm_prevents_worker_startup(pool: PgPool) {
+    let mut s = setup("success", None);
+    common::write_role(
+        &s.roles,
+        &format!(
+            "name = \"{}\"\n\
+             tools = [\"Bash\", \"Read\", \"Edit\"]\n\
+             [[profiles]]\n\
+             name = \"dev-subscription\"\n\
+             harness = \"claude_code_cli\"\n\
+             provider = \"subscription\"\n\
+             model = \"claude-sonnet-5-5\"\n\
+             max_turns = 30\n",
+            common::ROLE
+        ),
+    );
+    s.config.experiments = ak_worker::experiments::Experiments::parse(
+        r#"
+[[experiments]]
+id = "exp-publish-cred"
+role = "dev"
+enabled = true
+[[experiments.arms]]
+name = "control"
+weight = 1
+[[experiments.arms]]
+name = "with-publish"
+weight = 1
+[experiments.arms.overrides]
+profiles = [
+  { name = "dev-subscription", harness = "claude_code_cli", provider = "subscription", model = "claude-sonnet-5-5", max_turns = 20 },
+  { name = "dev-api", harness = "claude_code_cli", provider = "anthropic_api", model = "claude-sonnet-5-5", max_turns = 20, api_key_credential = "limceron-push" },
+]
+"#,
+    )
+    .unwrap();
+    s.config.repos = RepoRegistry::parse(
+        r#"
+[repos."limceron-lang/limceron"]
+origin = "https://github.com/limceron-lang/limceron.git"
+default_branch = "main"
+publish_credential = "limceron-push"
+"#,
+    )
+    .unwrap();
+
+    let app_opts = ak_store::app_options_for(&pool.connect_options()).unwrap();
+    let app_pool = ak_store::connect_with(app_opts, 2).await.unwrap();
+    let err = match Worker::new(s.config, app_pool, Metrics::new().unwrap()).await {
+        Ok(_) => panic!("el worker no debería arrancar con publish_credential en un brazo"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            err,
+            WorkerError::Roles { ref message, .. } if message.contains("limceron-push")
+        ),
+        "error inesperado: {err}"
+    );
+}

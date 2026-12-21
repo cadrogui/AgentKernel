@@ -18,6 +18,7 @@ pub struct RunContext {
     pub role: String,
     pub started_at: DateTime<Utc>,
     pub active: bool,
+    pub workspace_repo: Option<String>,
 }
 
 pub async fn run_context(
@@ -25,7 +26,8 @@ pub async fn run_context(
     run_id: RunId,
 ) -> Result<Option<RunContext>, StoreError> {
     let row = sqlx::query(
-        "SELECT tenant_id, role, started_at, ended_at IS NULL AS active FROM runs WHERE id = $1",
+        "SELECT tenant_id, role, started_at, ended_at IS NULL AS active, workspace_repo
+         FROM runs WHERE id = $1",
     )
     .bind(run_id.as_uuid())
     .fetch_optional(conn)
@@ -36,6 +38,7 @@ pub async fn run_context(
             role: r.try_get("role")?,
             started_at: r.try_get("started_at")?,
             active: r.try_get("active")?,
+            workspace_repo: r.try_get("workspace_repo")?,
         })
     })
     .transpose()
@@ -251,6 +254,41 @@ pub async fn issue_verification(
     })
 }
 
+/// Credencial de publicación (T-16a, ADR-0074 §5.3, ADR-0075 §4). La corrida ya terminó y su
+/// verificación está en curso: la base la ata al lease de verificación vivo y exige
+/// `runs.workspace_repo` no nulo, issue en `verifying`, nunca R3, vida ≤ 10 minutos y tenant no
+/// parado (SQLSTATE 55000). Al cerrarse la verificación se revoca lo vigente (`verification_done`).
+/// Solo identificadores.
+pub async fn issue_publish(
+    conn: &mut PgConnection,
+    run_id: RunId,
+    name: &str,
+    policy_digest: &str,
+    policies: &[String],
+) -> Result<IssuedRecord, StoreError> {
+    let row = sqlx::query(
+        "SELECT out_id, out_issued_at, out_expires_at, out_kind, out_provider, out_scope,
+                out_risk, out_env_var
+         FROM issue_publish_credential($1, $2, $3, $4)",
+    )
+    .bind(run_id.as_uuid())
+    .bind(name)
+    .bind(policy_digest)
+    .bind(policies)
+    .fetch_one(conn)
+    .await?;
+    Ok(IssuedRecord {
+        id: row.try_get("out_id")?,
+        issued_at: row.try_get("out_issued_at")?,
+        expires_at: row.try_get("out_expires_at")?,
+        kind: row.try_get("out_kind")?,
+        provider: row.try_get("out_provider")?,
+        scope: row.try_get("out_scope")?,
+        risk: row.try_get("out_risk")?,
+        env_var: row.try_get("out_env_var")?,
+    })
+}
+
 /// Registra `broker.denied`. `reason` es un código (`[a-z0-9_]`); `details`, un objeto sin
 /// secretos.
 pub async fn deny(
@@ -282,6 +320,8 @@ pub enum RevokeReason {
     MergeDone,
     /// La credencial de un verificador ya se usó o su verificación terminó (E8-S2).
     VerificationDone,
+    /// La credencial de publicación ya se usó (T-16a, ADR-0074 §5.3).
+    PublishDone,
 }
 
 impl RevokeReason {
@@ -293,6 +333,7 @@ impl RevokeReason {
             Self::Manual => "manual",
             Self::MergeDone => "merge_done",
             Self::VerificationDone => "verification_done",
+            Self::PublishDone => "publish_done",
         }
     }
 }
