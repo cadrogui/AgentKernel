@@ -383,6 +383,13 @@ reason = "auditoría de ingress; nunca crea trabajo"
 
 # Eventos internos de la plataforma: quedan en el log, no crean trabajo.
 [[rule]]
+name = "issue-fingerprint-linked"
+kind = "issue.fingerprint_linked"
+source = "internal"
+action = "ignore"
+reason = "auditoría de vinculación de huella adicional al issue (T-17a, ADR-0074 §5.4); no es trabajo"
+
+[[rule]]
 name = "issue-lifecycle"
 kind = "issue.*"
 source = "internal"
