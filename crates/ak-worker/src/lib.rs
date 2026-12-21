@@ -77,14 +77,14 @@ pub use spool::RunPaths;
 
 /// Tope del guardado de la rama del issue cuando una corrida fue cortada por parada de
 /// emergencia (T-13a, ADR-0075 §5).
-const HALT_REPO_SAVE_CAP: Duration = Duration::from_secs(30);
+pub(crate) const HALT_REPO_SAVE_CAP: Duration = Duration::from_secs(30);
 
 const HALTED_HANDOFF_SUMMARY: &str = "corrida interrumpida por parada de emergencia de la plataforma; los cambios locales no guardados pudieron perderse";
 const HALTED_HANDOFF_NEXT_STEP: &str =
     "revisar el estado del repositorio antes de seguir y retomar la tarea desde lo pendiente";
 
 /// Aborta una tarea en segundo plano al salir del ámbito, evitando fugas ante un `?`.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -756,6 +756,7 @@ impl Worker {
             repos: config.repos.clone(),
             repos_dir: config.repos_dir.clone(),
             repo_git_timeout: config.repo_git_timeout,
+            halt_poll_interval: config.halt_poll_interval,
         };
         let enrich = ak_enricher::EnrichConfig::new(
             config.prometheus_url.as_deref(),
@@ -997,20 +998,25 @@ impl Worker {
             };
             let tenant = lease.tenant_id;
             let run = self.run_job(lease).await?;
-            // Una corrida cortada por parada no cuenta para el estancamiento de objetivos (ADR-0075 §5).
-            if run.job_outcome != Some(JobOutcome::PlatformHalted) {
+            let verification_halted = run.job_outcome == Some(JobOutcome::Completed)
+                && run.issue_state == Some(IssueState::Queued)
+                && run.verdict.is_none()
+                && !run.lease_lost;
+            // Una corrida o verificación cortada por parada no cuenta para el estancamiento de objetivos (ADR-0075 §5).
+            if run.job_outcome != Some(JobOutcome::PlatformHalted) && !verification_halted {
                 self.recompute_objective_after(run.issue_id).await;
             }
             self.check_cache_after(tenant, &run.role).await;
             // Una falla de infraestructura, cuota diferida o parada de emergencia corta la vuelta (L-071, ADR-0075 §5).
-            let backoff = matches!(
-                run.job_outcome,
-                Some(
-                    JobOutcome::InfraFailure
-                        | JobOutcome::QuotaDeferred
-                        | JobOutcome::PlatformHalted
-                )
-            );
+            let backoff = verification_halted
+                || matches!(
+                    run.job_outcome,
+                    Some(
+                        JobOutcome::InfraFailure
+                            | JobOutcome::QuotaDeferred
+                            | JobOutcome::PlatformHalted
+                    )
+                );
             report.runs.push(run);
             if backoff {
                 break;
@@ -3110,13 +3116,22 @@ impl Worker {
             // worker muere, el reaper del scheduler la cierra y el issue vuelve a la cola.
             // Si el latido pierde el lease, los verificadores en curso se cortan (E8-S8): su
             // veredicto se descartaría igual y no tienen por qué seguir corriendo.
+            // Si hay parada de emergencia (T-13b, ADR-0075 §5), `halt_cancel` (hijo de `lost`)
+            // corta el verificador sin escribir veredicto ni contar intento.
             let lost = CancelFlag::new();
-            let heartbeat = tokio::spawn(verification_heartbeat_loop(
+            let halt_cancel = lost.child();
+            let heartbeat = AbortOnDrop(tokio::spawn(verification_heartbeat_loop(
                 self.scheduler.clone(),
                 lease.clone(),
                 self.scheduler.config().lease.heartbeat_interval(),
                 lost.clone(),
-            ));
+            )));
+            let halt_watch = AbortOnDrop(tokio::spawn(halt_watch_loop(
+                self.pool.clone(),
+                lease.tenant_id,
+                self.config.halt_poll_interval,
+                halt_cancel.clone(),
+            )));
             let verdict = self
                 .verify(
                     &lease,
@@ -3124,11 +3139,39 @@ impl Worker {
                     &result.outcome,
                     verify_command,
                     self.verifier_exec(&lease, &paths, &redactor)
-                        .with_cancel(lost),
+                        .with_cancel(halt_cancel.clone()),
                     &base_pins,
                 )
                 .await;
-            heartbeat.abort();
+            drop(halt_watch);
+            drop(heartbeat);
+            if !lost.is_cancelled() && halt_cancel.is_cancelled() {
+                let state = match self
+                    .scheduler
+                    .abort_verification_for_halt(lease.run_id, lease.issue_id)
+                    .await
+                {
+                    Ok(state) => state,
+                    Err(SchedulerError::VerificationLost { .. }) => {
+                        tracing::warn!(
+                            run_id = %lease.run_id,
+                            issue_id = %lease.issue_id,
+                            "verificación cortada por parada pero el lease ya se había perdido"
+                        );
+                        report.lease_lost = true;
+                        return Ok(report);
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                tracing::warn!(
+                    run_id = %lease.run_id,
+                    issue_id = %lease.issue_id,
+                    issue_state = ?state,
+                    "verificación interrumpida por parada de emergencia: issue devuelto a queued"
+                );
+                report.issue_state = Some(state);
+                return Ok(report);
+            }
             let mut verdict = verdict?;
             // Solo un issue creado por el consumidor `planner` aplica un plan; otro issue del
             // rol se verifica como cualquiera.
@@ -3454,6 +3497,7 @@ impl Worker {
             // El resultado de la herramienta larga es trabajo nuevo de la misma tarea, como un
             // evento (E3-S4).
             Some(issues::RequeueReason::ToolCompleted) => WakeCause::Event,
+            Some(issues::RequeueReason::PlatformHalted) => WakeCause::PlatformHalted,
         };
         let inputs = SessionInputs {
             now: self.scheduler.current_time().await?,
@@ -5418,7 +5462,7 @@ async fn verification_heartbeat_loop(
 /// Sondea la parada de emergencia del tenant durante una corrida viva (T-13a, ADR-0075 §5).
 /// Consulta **antes** del primer `sleep` para cerrar la ventana inmediata tras el lanzamiento.
 /// Un error transitorio de la base se registra y se reintenta en la vuelta siguiente, sin cortar.
-async fn halt_watch_loop(
+pub(crate) async fn halt_watch_loop(
     pool: PgPool,
     tenant_id: TenantId,
     interval: Duration,
@@ -5576,6 +5620,9 @@ fn requeue_text(reason: issues::RequeueReason) -> String {
         issues::RequeueReason::Reset => "reinicio del issue",
         issues::RequeueReason::Reopen => "reapertura por un humano",
         issues::RequeueReason::ToolCompleted => "terminó la herramienta larga que pediste",
+        issues::RequeueReason::PlatformHalted => {
+            "verificación interrumpida por parada de emergencia"
+        }
     }
     .to_owned()
 }

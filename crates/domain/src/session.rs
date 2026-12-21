@@ -18,6 +18,8 @@ pub enum WakeCause {
     /// Reset humano del breaker: se empieza de cero.
     Reset,
     Reopen,
+    /// La verificación anterior se cortó por parada de emergencia (ADR-0075 §5).
+    PlatformHalted,
 }
 
 impl WakeCause {
@@ -28,7 +30,11 @@ impl WakeCause {
     pub const fn carries_handoff(self) -> bool {
         match self {
             Self::Reset => false,
-            Self::Event | Self::ApprovalGranted | Self::RecoverableFailure | Self::Reopen => true,
+            Self::Event
+            | Self::ApprovalGranted
+            | Self::RecoverableFailure
+            | Self::Reopen
+            | Self::PlatformHalted => true,
         }
     }
 }
@@ -220,7 +226,8 @@ pub fn decide(inputs: &SessionInputs<'_>) -> SessionPlan {
         WakeCause::Event
         | WakeCause::ApprovalGranted
         | WakeCause::RecoverableFailure
-        | WakeCause::Reopen => false,
+        | WakeCause::Reopen
+        | WakeCause::PlatformHalted => false,
     };
     if reset {
         return fresh(SessionReason::Reset);
@@ -419,6 +426,8 @@ mod tests {
             (WakeCause::RecoverableFailure, PreviousOutcome::Other, false),
             (WakeCause::Reopen, PreviousOutcome::NeedsHuman, true),
             (WakeCause::Reopen, PreviousOutcome::Other, false),
+            (WakeCause::PlatformHalted, PreviousOutcome::Completed, true),
+            (WakeCause::PlatformHalted, PreviousOutcome::Other, false),
             (WakeCause::Reset, PreviousOutcome::Completed, false),
             (WakeCause::Reset, PreviousOutcome::NeedsHuman, false),
             (WakeCause::Reset, PreviousOutcome::Other, false),
@@ -471,7 +480,38 @@ mod tests {
             PreviousOutcome::parse(Some("timeout")),
             PreviousOutcome::Other
         );
+        assert_eq!(
+            PreviousOutcome::parse(Some("platform_halted")),
+            PreviousOutcome::Other
+        );
         assert_eq!(PreviousOutcome::parse(None), PreviousOutcome::Other);
+    }
+
+    #[test]
+    fn platform_halted_carries_handoff_and_resumes_after_verifying_halt() {
+        assert!(WakeCause::PlatformHalted.carries_handoff());
+        // Tras una verificación cortada, la corrida terminó `completed` y el directorio sigue
+        // intacto: en modo host el wake siguiente puede reanudar con `--resume`.
+        let mut i = inputs(TimeDelta::minutes(1), Some(prev()));
+        i.cause = WakeCause::PlatformHalted;
+        let plan = decide(&i);
+        assert_eq!(
+            plan.decision,
+            SessionDecision::Resume {
+                session: "s-1".into(),
+            }
+        );
+        assert_eq!(plan.reason, SessionReason::WarmSameTask);
+
+        // Tras una corrida cortada en vivo (`driver_outcome = "platform_halted"`), siempre
+        // arranca Fresh llevando el handoff en L2.
+        let mut live_cut = prev();
+        live_cut.outcome = PreviousOutcome::parse(Some("platform_halted"));
+        let mut i2 = inputs(TimeDelta::minutes(1), Some(live_cut));
+        i2.cause = WakeCause::PlatformHalted;
+        let plan2 = decide(&i2);
+        assert_eq!(plan2.decision, SessionDecision::Fresh);
+        assert_eq!(plan2.reason, SessionReason::PreviousFailed);
     }
 
     #[test]

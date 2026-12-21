@@ -664,3 +664,247 @@ async fn a_failed_save_after_a_long_tool_blocks_the_issue_without_waking(pool: P
         "el espejo no debe cambiar ante falla"
     );
 }
+
+/// T-13b (ADR-0075 §5): con la parada puesta, `ToolRunner::start_queued` no arranca las
+/// herramientas en cola del tenant parado y conserva su comando en `pending`; al reanudar,
+/// arranca con su comando y completa (nunca falla con "el worker no tiene el comando").
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn queued_tool_does_not_start_while_halted_and_keeps_command_on_resume(pool: PgPool) {
+    let s = setup("success", None);
+    let id = new_issue(&pool, "herramienta retenida por parada", None, 3).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+    let (_lease, tool_job) = delegate(
+        &pool,
+        &mut w,
+        &s,
+        "echo herramienta-ok",
+        Duration::from_secs(60),
+    )
+    .await;
+
+    {
+        let mut op = pool.acquire().await.unwrap();
+        ak_store::platform_halts::halt(
+            &mut op,
+            ak_domain::TenantId::INTERNAL,
+            &ak_domain::HumanId::new("ana"),
+            "parada antes de arrancar tool",
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    }
+
+    let tick = w.tick().await.unwrap();
+    assert_eq!(tick.tools_live, 0, "no debe arrancar con el tenant parado");
+    assert!(tick.runs.is_empty());
+    let t = tool(&pool, tool_job).await;
+    assert_eq!(t.state, ToolJobState::Queued);
+    assert_eq!(issue(&pool, id).await.state, IssueState::AwaitingTool);
+
+    // Reanudamos: el comando siguió en `ToolRunner::pending`, así que arranca y completa.
+    {
+        let mut op = pool.acquire().await.unwrap();
+        ak_store::platform_halts::resume(
+            &mut op,
+            ak_domain::TenantId::INTERNAL,
+            &ak_domain::HumanId::new("ana"),
+            None,
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    }
+    let reports = w.run_until_idle().await.unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let t = tool(&pool, tool_job).await;
+    assert_eq!((t.state, t.exit_code), (ToolJobState::Completed, Some(0)));
+    assert!(
+        t.summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("herramienta-ok"),
+        "debió correr con su comando original: {:?}",
+        t.summary
+    );
+    assert_eq!(issue(&pool, id).await.state, IssueState::Done);
+}
+
+/// T-13b (ADR-0075 §5): herramienta larga corriendo cortada por la fila de parada disparada desde
+/// un hito. Cierra como `lost` con detalle de parada (nunca `timed_out`), el guardado de rama es
+/// de mejor esfuerzo (incluso con `.git` manipulado nunca llama a `complete_tool_job_save_failed`),
+/// y el issue pasa `awaiting_tool → queued` (`tool_completed`) retenido por el despacho, sin
+/// intento ni breaker.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn running_tool_cut_by_halt_closes_as_lost_and_skips_save_failed(pool: PgPool) {
+    let origin = tempfile::tempdir().unwrap();
+    let repos_dir = tempfile::tempdir().unwrap();
+    init_origin_repo(origin.path());
+    let mut s = setup("success", None);
+    s.config.halt_poll_interval = Duration::from_millis(50);
+    let toml = format!(
+        "[repos.\"acme/demo\"]\norigin = \"{}\"\ndefault_branch = \"main\"\n",
+        origin.path().display()
+    );
+    s.config.repos = ak_policy::repos::RepoRegistry::parse(&toml).unwrap();
+    s.config.repos_dir = Some(repos_dir.path().to_path_buf());
+
+    let marker_dir = tempfile::tempdir().unwrap();
+    let started_marker = marker_dir.path().join("tool_started");
+    // Manipula `.git/objects/info/alternates` (que haría fallar `repo_save`), deja el hito y duerme.
+    let cmd = format!(
+        "mkdir -p .git/objects/info && echo /tmp > .git/objects/info/alternates && touch '{}' && sleep 60",
+        started_marker.display()
+    );
+
+    let id = new_issue_with_repo(&pool, "tool corriendo cortada", Some("acme/demo")).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+    let (_lease, tool_job, tip_before) =
+        delegate_on_cloned_repo(&pool, &mut w, &s, "acme/demo", &cmd).await;
+
+    // Arrancamos la herramienta en segundo plano vía `tick`.
+    let tick = w.tick().await.unwrap();
+    assert_eq!(tick.tools_live, 1);
+
+    // Esperamos el hito de arranque real de la herramienta.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !started_marker.exists() {
+        assert!(Instant::now() < deadline, "la herramienta no dejó su hito");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Disparamos la parada en la base.
+    {
+        let mut op = pool.acquire().await.unwrap();
+        ak_store::platform_halts::halt(
+            &mut op,
+            ak_domain::TenantId::INTERNAL,
+            &ak_domain::HumanId::new("ana"),
+            "parada durante herramienta larga",
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    }
+
+    // Esperamos a que la tarea en segundo plano de la herramienta termine y la cierre.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let t = loop {
+        let t = tool(&pool, tool_job).await;
+        if t.state.is_terminal() {
+            break t;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "la herramienta no se cortó tras la parada: {t:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    assert_eq!(
+        t.state,
+        ToolJobState::Lost,
+        "debe cerrar como lost, nunca timed_out: {t:?}"
+    );
+    assert!(
+        t.detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("parada de emergencia"),
+        "el detalle debe indicar la parada: {:?}",
+        t.detail
+    );
+    assert_eq!(t.saved_commit, None);
+
+    // Nunca llamó a `complete_tool_job_save_failed`: issue en `queued` (`tool_completed`), no
+    // `blocked` (`repo_save_failed`), y sin evento `repo.save_failed`.
+    let iss = issue(&pool, id).await;
+    assert_eq!(iss.state, IssueState::Queued);
+    assert_eq!(
+        iss.requeue_reason,
+        Some(ak_store::issues::RequeueReason::ToolCompleted)
+    );
+    assert_eq!(iss.attempts, 0);
+    let save_failed_events: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE kind = 'repo.save_failed'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(save_failed_events, 0);
+
+    // El espejo quedó intacto y el despacho sigue retenido mientras dura la parada.
+    let mirror = repos_dir.path().join("acme").join("demo.git");
+    let branch = format!("refs/heads/{}", ak_worker::repo::issue_branch_name(id));
+    let tip_after = git_ok(&mirror, &["--git-dir=.", "rev-parse", &branch]);
+    assert_eq!(tip_after, tip_before);
+    let held_tick = w.tick().await.unwrap();
+    assert!(held_tick.runs.is_empty());
+}
+
+/// T-13b (ADR-0075 §5): una parada más larga que el plazo de cola vence las herramientas en cola
+/// como `lost` y devuelve el issue `awaiting_tool → queued` (`tool_completed`), donde queda
+/// retenido por `job_dispatchable` sin intento ni breaker.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn long_halt_expires_queued_tool_as_lost_and_requeues_issue(pool: PgPool) {
+    let s = setup("success", None);
+    let id = new_issue(&pool, "tool vencida durante parada larga", None, 3).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+    let (_lease, tool_job) = delegate(
+        &pool,
+        &mut w,
+        &s,
+        "echo nunca-arranca",
+        Duration::from_secs(60),
+    )
+    .await;
+
+    {
+        let mut op = pool.acquire().await.unwrap();
+        ak_store::platform_halts::halt(
+            &mut op,
+            ak_domain::TenantId::INTERNAL,
+            &ak_domain::HumanId::new("ana"),
+            "parada larga",
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    }
+
+    // Simulamos una parada más larga que `timeout_secs + grace_secs + 3600 s` venciendo
+    // `expires_at` en la base del test (`expire_tool_jobs` usa el reloj `now()` de Postgres y
+    // `tool_jobs_guard` impide editar una fila en `queued` sin cambiar de estado).
+    {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("ALTER TABLE tool_jobs DISABLE TRIGGER tool_jobs_guard")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE tool_jobs SET expires_at = now() - interval '1 second' WHERE id = $1")
+            .bind(tool_job)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("ALTER TABLE tool_jobs ENABLE TRIGGER tool_jobs_guard")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let expired = w.scheduler().expire_tool_jobs().await.unwrap();
+    assert_eq!(expired, vec![tool_job]);
+
+    let t = tool(&pool, tool_job).await;
+    assert_eq!(t.state, ToolJobState::Lost);
+    let iss = issue(&pool, id).await;
+    assert_eq!(iss.state, IssueState::Queued);
+    assert_eq!(
+        iss.requeue_reason,
+        Some(ak_store::issues::RequeueReason::ToolCompleted)
+    );
+    assert_eq!(iss.attempts, 0);
+
+    // Sigue retenido por el despacho mientras el tenant sigue parado.
+    let tick = w.tick().await.unwrap();
+    assert!(tick.runs.is_empty());
+}

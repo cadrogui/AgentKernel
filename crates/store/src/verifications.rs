@@ -1,12 +1,12 @@
 //! Veredictos de los verificadores (E8-S1, ADR-0042): una fila append-only por corrida
 //! verificada. El store no conoce el framework: recibe el JSON ya armado.
 
-use ak_domain::{CorrelationId, IssueId, RunId};
+use ak_domain::{CorrelationId, IssueEvent, IssueId, IssueState, RunId, StateMachine};
 use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::StoreError;
+use crate::{StoreError, issues};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct VerificationRecord {
@@ -206,6 +206,31 @@ pub async fn take_lease(conn: &mut PgConnection, run_id: RunId) -> Result<bool, 
             .rows_affected()
             > 0,
     )
+}
+
+/// Corta una verificación viva por parada de emergencia (T-13b, ADR-0075 §5): en la misma
+/// transacción toma el lock del issue, valida la transición de dominio `Verifying → Queued` por
+/// `ReleaseLease`, y ejecuta `abort_verification_for_halt` (SECURITY DEFINER), que consume el
+/// lease de verificación y devuelve el issue a `queued` con `requeue_reason = 'platform_halted'`
+/// sin contar intento, sin veredicto y dejando `runs.progressed = NULL`.
+///
+/// Devuelve `false` si el lease de verificación ya no existía (el reaper lo cerró antes).
+pub async fn abort_for_halt(
+    conn: &mut PgConnection,
+    run_id: RunId,
+    issue_id: IssueId,
+) -> Result<bool, StoreError> {
+    let issue = issues::get_for_update(conn, issue_id).await?;
+    if issue.state == IssueState::Verifying {
+        let next = issue.state.apply(IssueEvent::ReleaseLease)?;
+        debug_assert_eq!(next, IssueState::Queued);
+    }
+    let aborted: bool = sqlx::query_scalar("SELECT abort_verification_for_halt($1, $2)")
+        .bind(run_id.as_uuid())
+        .bind(issue_id.as_uuid())
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(aborted)
 }
 
 /// Verificación trabada: issue en `verifying` cuya última corrida terminó sin veredicto y

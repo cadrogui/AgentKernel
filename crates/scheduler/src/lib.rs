@@ -711,6 +711,24 @@ impl Scheduler {
         }
     }
 
+    /// Corta una verificación viva por parada de emergencia (T-13b, ADR-0075 §5): consume el
+    /// lease de verificación y devuelve el issue `verifying → queued` con
+    /// `requeue_reason = platform_halted`, sin escribir veredicto, sin contar intento ni breaker
+    /// y dejando `runs.progressed = NULL`. Si el lease ya no está, devuelve `VerificationLost`.
+    pub async fn abort_verification_for_halt(
+        &self,
+        run_id: RunId,
+        issue_id: IssueId,
+    ) -> Result<IssueState, SchedulerError> {
+        let mut tx = self.pool.begin().await?;
+        if !verifications::abort_for_halt(&mut tx, run_id, issue_id).await? {
+            tx.rollback().await?;
+            return Err(SchedulerError::VerificationLost { run_id });
+        }
+        tx.commit().await?;
+        Ok(IssueState::Queued)
+    }
+
     async fn passed_in(
         &self,
         mut tx: sqlx::Transaction<'_, sqlx::Postgres>,

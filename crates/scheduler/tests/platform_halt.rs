@@ -528,3 +528,419 @@ async fn failover_job_halted_redispatches_without_23505_and_audit_skips_halted_t
         "tras reanudar con el tope lleno, audit_failover avisa max_runs_per_hold"
     );
 }
+
+/// T-13b (ADR-0075 §5): `abort_verification_for_halt` consume el lease de verificación, pasa
+/// `verifying → queued` con `requeue_reason = platform_halted`, deja `attempts = 0`, sin
+/// veredicto, `runs.progressed IS NULL` (no cuenta para el breaker ni `role_efficiency`), y la
+/// app no puede fijar `platform_halted` ni salir de `verifying` sin intento/reentrada por fuera.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn abort_verification_for_halt_guards_and_sql_contract(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let t = tenant();
+    let mut cfg = config(Duration::from_secs(60), Duration::from_secs(10), 3);
+    cfg.default_breaker.issue_no_progress_runs = Some(1);
+    cfg.default_breaker.issue_consecutive_failures = Some(1);
+    let scheduler = common::scheduler(app.clone(), cfg);
+
+    // La arista `verifying>queued` está habilitada en `issue_state_edge_allowed`.
+    let allowed: bool = sqlx::query_scalar(
+        "SELECT issue_state_edge_allowed('verifying'::issue_state, 'queued'::issue_state)",
+    )
+    .fetch_one(&app)
+    .await
+    .unwrap();
+    assert!(allowed);
+
+    let issue_id = new_issue(&app, t, ROLE, Severity::Normal, false).await;
+    scheduler.schedule_actionable().await.unwrap();
+    let lease = scheduler
+        .checkout(&WorkerId::new("w"))
+        .await
+        .unwrap()
+        .expect("job listo");
+    scheduler.start_run(&lease).await.unwrap();
+    let finished = scheduler
+        .finish(&lease, JobOutcome::Completed)
+        .await
+        .unwrap();
+    assert_eq!(finished.issue, ak_domain::IssueState::Verifying);
+
+    // 1. La app NO puede fijar `requeue_reason = 'platform_halted'` directamente (42501).
+    let err = sqlx::query(
+        "UPDATE issues SET state = 'queued', requeue_reason = 'platform_halted' WHERE id = $1",
+    )
+    .bind(issue_id.as_uuid())
+    .execute(&app)
+    .await
+    .unwrap_err();
+    let code = err
+        .as_database_error()
+        .and_then(|e| e.code())
+        .map(std::borrow::Cow::into_owned);
+    assert_eq!(code.as_deref(), Some("42501"), "{err}");
+
+    // 2. La app NO puede sacar el issue de `verifying` a `queued` sin contar intento ni reentrada (42501).
+    let err = sqlx::query("UPDATE issues SET state = 'queued' WHERE id = $1")
+        .bind(issue_id.as_uuid())
+        .execute(&app)
+        .await
+        .unwrap_err();
+    let code = err
+        .as_database_error()
+        .and_then(|e| e.code())
+        .map(std::borrow::Cow::into_owned);
+    assert_eq!(code.as_deref(), Some("42501"), "{err}");
+
+    // 3. `issues::apply(Verifying, ReleaseLease)` también se rechaza en Rust.
+    {
+        let mut conn = app.acquire().await.unwrap();
+        let err = issues::apply(&mut conn, issue_id, ak_domain::IssueEvent::ReleaseLease)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("abort_for_halt"), "{err}");
+    }
+
+    // 4. Sin parada activa (ni parada previa durante el lease), la función SQL rechaza con 55000.
+    let err = scheduler
+        .abort_verification_for_halt(lease.run_id, issue_id)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("no tuvo parada"),
+        "esperaba rechazo 55000 sin parada: {err}"
+    );
+
+    // 5. Con la parada activa, la función cierra limpio.
+    {
+        let mut op = pool.acquire().await.unwrap();
+        platform_halts::halt(&mut op, t, &HumanId::new("ana"), "parada", &json!({}))
+            .await
+            .unwrap();
+    }
+    let state = scheduler
+        .abort_verification_for_halt(lease.run_id, issue_id)
+        .await
+        .unwrap();
+    assert_eq!(state, ak_domain::IssueState::Queued);
+
+    let mut conn = app.acquire().await.unwrap();
+    let iss = issues::get(&mut conn, issue_id).await.unwrap().unwrap();
+    assert_eq!(iss.state, ak_domain::IssueState::Queued);
+    assert_eq!(
+        iss.requeue_reason,
+        Some(issues::RequeueReason::PlatformHalted)
+    );
+    assert_eq!(iss.attempts, 0);
+    assert_eq!(iss.pending_reentries, 0);
+    assert_eq!(iss.pause_reason, None);
+
+    let lease_left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM verification_leases WHERE run_id = $1")
+            .bind(lease.run_id.as_uuid())
+            .fetch_one(&app)
+            .await
+            .unwrap();
+    assert_eq!(lease_left, 0);
+
+    let verdicts: i64 = sqlx::query_scalar("SELECT count(*) FROM verifications WHERE run_id = $1")
+        .bind(lease.run_id.as_uuid())
+        .fetch_one(&app)
+        .await
+        .unwrap();
+    assert_eq!(verdicts, 0);
+
+    // `runs.progressed` queda NULL: no cuenta para el breaker ni para `role_efficiency`.
+    let progressed: Option<bool> = sqlx::query_scalar("SELECT progressed FROM runs WHERE id = $1")
+        .bind(lease.run_id.as_uuid())
+        .fetch_one(&app)
+        .await
+        .unwrap();
+    assert_eq!(progressed, None);
+
+    let now = db_now(&pool).await;
+    let eff = ak_store::reports::role_efficiency(
+        &mut conn,
+        t,
+        Some(now - TimeDelta::hours(1)),
+        now + TimeDelta::hours(1),
+    )
+    .await
+    .unwrap();
+    let no_progress: i64 = eff.iter().map(|r| r.runs_without_progress).sum();
+    assert_eq!(no_progress, 0, "NULL no cuenta en role_efficiency: {eff:?}");
+
+    // Llamarla una segunda vez sin lease devuelve `VerificationLost`.
+    let again = scheduler
+        .abort_verification_for_halt(lease.run_id, issue_id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(again, ak_scheduler::SchedulerError::VerificationLost { .. }),
+        "sin lease debe devolver VerificationLost: {again}"
+    );
+}
+
+/// T-13b (ADR-0075 §2 y §5): dentro de `Scheduler::merge_step`, con el tenant parado los pedidos
+/// `Pending` y `AwaitingReview` esperan sin sumar fallas ni evaluar, mientras que uno ya
+/// `Requested` sigue confirmando por `pr.closed`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn merge_step_holds_pending_and_awaiting_review_but_confirms_requested_during_halt(
+    pool: PgPool,
+) {
+    use ak_scheduler::merges::{MergeResolution, MergeStep, MergeTiming};
+    use ak_store::merges::{self, MergeState};
+
+    let app = app_pool(&pool, 4).await;
+    let t = tenant();
+    let clock = ak_scheduler::ManualClock::new(db_now(&pool).await);
+    let cfg = config(Duration::from_secs(60), Duration::from_secs(10), 3);
+    let scheduler =
+        common::scheduler(app.clone(), cfg).with_clock(ak_scheduler::Clock::Manual(clock.clone()));
+    let timing = MergeTiming {
+        poll: Duration::from_secs(15),
+        confirm_timeout: Duration::from_secs(600),
+    };
+
+    let make_merging = |sha: &str| {
+        let app = app.clone();
+        let scheduler = scheduler.clone();
+        let sha = sha.to_owned();
+        async move {
+            let issue_id = new_issue(&app, t, ROLE, Severity::Normal, false).await;
+            scheduler.schedule_actionable().await.unwrap();
+            let lease = scheduler
+                .checkout(&WorkerId::new("w"))
+                .await
+                .unwrap()
+                .expect("job listo");
+            scheduler.start_run(&lease).await.unwrap();
+            scheduler
+                .finish(&lease, JobOutcome::Completed)
+                .await
+                .unwrap();
+            let verdict = json!({"passed": true, "checks": []});
+            let state = scheduler
+                .record_verification_then_merge(
+                    lease.run_id,
+                    issue_id,
+                    &verdict,
+                    Some(("acme/api", sha.as_str())),
+                )
+                .await
+                .unwrap();
+            assert_eq!(state, ak_domain::IssueState::Merging);
+            let mr_id: Uuid = sqlx::query_scalar(
+                "SELECT id FROM merge_requests WHERE issue_id = $1 ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(issue_id.as_uuid())
+            .fetch_one(&app)
+            .await
+            .unwrap();
+            (issue_id, mr_id)
+        }
+    };
+
+    let sha_pending = "1111111111111111111111111111111111111111";
+    let sha_review = "2222222222222222222222222222222222222222";
+    let sha_requested = "3333333333333333333333333333333333333333";
+
+    let (_, pending_id) = make_merging(sha_pending).await;
+    let (_, review_id) = make_merging(sha_review).await;
+    let (requested_issue, requested_id) = make_merging(sha_requested).await;
+
+    // `merge_requests.next_attempt_at` nace con `now()` de la base (L-280): avanzamos el reloj
+    // manual para que queden vencidos.
+    clock.advance(Duration::from_secs(5));
+
+    // Pasamos `review_id` a `AwaitingReview` y `requested_id` a `Requested` antes de la parada.
+    assert!(matches!(
+        scheduler.merge_step(review_id, timing).await.unwrap(),
+        MergeStep::Evaluate(_)
+    ));
+    scheduler
+        .merge_resolve(
+            review_id,
+            MergeResolution::AwaitReview {
+                pr: 20,
+                cursor: 0,
+                decision: json!({}),
+            },
+            timing,
+        )
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        scheduler.merge_step(requested_id, timing).await.unwrap(),
+        MergeStep::Evaluate(_)
+    ));
+    scheduler
+        .merge_resolve(
+            requested_id,
+            MergeResolution::Requested {
+                pr: 30,
+                decision: json!({}),
+            },
+            timing,
+        )
+        .await
+        .unwrap();
+
+    // Ponemos la parada de emergencia y avanzamos el reloj para que venzan los polls.
+    {
+        let mut op = pool.acquire().await.unwrap();
+        platform_halts::halt(&mut op, t, &HumanId::new("ana"), "parada", &json!({}))
+            .await
+            .unwrap();
+    }
+    clock.advance(Duration::from_secs(30));
+
+    // `Pending` y `AwaitingReview` esperan (`Idle`), sin sumar `attempts` ni evaluar.
+    assert!(matches!(
+        scheduler.merge_step(pending_id, timing).await.unwrap(),
+        MergeStep::Idle
+    ));
+    assert!(matches!(
+        scheduler.merge_step(review_id, timing).await.unwrap(),
+        MergeStep::Idle
+    ));
+    {
+        let mut conn = app.acquire().await.unwrap();
+        let p = merges::get(&mut conn, pending_id).await.unwrap().unwrap();
+        let r = merges::get(&mut conn, review_id).await.unwrap().unwrap();
+        assert_eq!((p.state, p.attempts), (MergeState::Pending, 0));
+        assert_eq!((r.state, r.attempts), (MergeState::AwaitingReview, 0));
+    }
+
+    // `Requested` SÍ se confirma con su webhook `pr.closed` (merged = true) durante la parada.
+    {
+        let mut conn = app.acquire().await.unwrap();
+        let mut ev = event(t, "pr.closed");
+        ev.source = ak_domain::EventSource::Github;
+        ev.subject = ak_domain::Subject {
+            repo: Some("acme/api".into()),
+            pr: Some(30),
+            ..ak_domain::Subject::default()
+        };
+        ev.payload = json!({
+            "merged": true,
+            "head_sha": sha_requested,
+        });
+        events::append(&mut conn, &ev).await.unwrap();
+    }
+    let step = scheduler.merge_step(requested_id, timing).await.unwrap();
+    assert!(
+        matches!(
+            step,
+            MergeStep::Settled(id, ak_domain::IssueState::Done) if id == requested_issue
+        ),
+        "Requested debe cerrarse por pr.closed incluso durante la parada: {step:?}"
+    );
+
+    // Al reanudar y vencer el poll, `Pending` vuelve a reclamarse para evaluar.
+    {
+        let mut op = pool.acquire().await.unwrap();
+        platform_halts::resume(&mut op, t, &HumanId::new("ana"), None, &json!({}))
+            .await
+            .unwrap();
+    }
+    clock.advance(Duration::from_secs(30));
+    assert!(matches!(
+        scheduler.merge_step(pending_id, timing).await.unwrap(),
+        MergeStep::Evaluate(_)
+    ));
+}
+
+/// T-13b (ADR-0075 §2): `check_workers` no emite `worker.missing` para un tenant parado (sí para
+/// otro tenant activo), y mantiene `worker.back` para cerrar episodios previos.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn check_workers_suppresses_worker_missing_for_halted_tenant_but_keeps_worker_back(
+    pool: PgPool,
+) {
+    let app = app_pool(&pool, 4).await;
+    let halted_tenant = tenant();
+    let active_tenant = TenantId::from_uuid(Uuid::new_v4());
+    let now = db_now(&pool).await;
+    let clock = ak_scheduler::ManualClock::new(now);
+    let cfg = config(Duration::from_secs(60), Duration::from_secs(10), 3);
+    let scheduler =
+        common::scheduler(app.clone(), cfg).with_clock(ak_scheduler::Clock::Manual(clock.clone()));
+
+    // Ambos tenants tienen un job en cola y no hay ningún worker vivo.
+    new_issue(&app, halted_tenant, ROLE, Severity::Normal, false).await;
+    new_issue(&app, active_tenant, ROLE, Severity::Normal, false).await;
+    scheduler.schedule_actionable().await.unwrap();
+
+    // Paramos solo `halted_tenant`.
+    {
+        let mut op = pool.acquire().await.unwrap();
+        platform_halts::halt(
+            &mut op,
+            halted_tenant,
+            &HumanId::new("ana"),
+            "parada",
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    }
+
+    let report = scheduler
+        .check_workers(Duration::from_secs(120))
+        .await
+        .unwrap();
+    assert_eq!(
+        report.missing,
+        vec![active_tenant],
+        "no debe emitir worker.missing para el tenant parado"
+    );
+    assert!(report.back.is_empty());
+
+    // Si existía un episodio `worker.missing` previo en `halted_tenant`, `worker.back` SÍ sale
+    // al volver un latido aunque el tenant siga parado.
+    {
+        let mut op = pool.acquire().await.unwrap();
+        platform_halts::resume(
+            &mut op,
+            halted_tenant,
+            &HumanId::new("ana"),
+            None,
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    }
+    let opened = scheduler
+        .check_workers(Duration::from_secs(120))
+        .await
+        .unwrap();
+    assert_eq!(opened.missing, vec![halted_tenant]);
+
+    {
+        let mut op = pool.acquire().await.unwrap();
+        platform_halts::halt(
+            &mut op,
+            halted_tenant,
+            &HumanId::new("ana"),
+            "parada de nuevo",
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    }
+    {
+        let mut conn = app.acquire().await.unwrap();
+        ak_store::workers::beat(&mut conn, "w-back", "host", "0.1.0", now)
+            .await
+            .unwrap();
+    }
+    let closed = scheduler
+        .check_workers(Duration::from_secs(120))
+        .await
+        .unwrap();
+    assert!(closed.missing.is_empty());
+    assert!(
+        closed.back.contains(&halted_tenant) && closed.back.contains(&active_tenant),
+        "worker.back debe cerrar el episodio previo incluso con el tenant parado: {closed:?}"
+    );
+}

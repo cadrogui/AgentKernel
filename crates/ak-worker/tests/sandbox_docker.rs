@@ -2887,3 +2887,292 @@ async fn a_long_tool_in_docker_saves_its_files_to_the_mirror_for_the_next_wake(p
     assert_eq!(copied, "contenido-inicial-docker\n");
     assert!(docker().owned(&owner_of(&s)).unwrap().is_empty());
 }
+
+/// Guarda `Drop` para tests de parada de emergencia en Docker (L-081): borra solo los
+/// contenedores con la etiqueta `ak.owner` propia del test, incluso si falla o entra en pánico.
+struct OwnedContainersGuard {
+    owner: String,
+}
+
+impl Drop for OwnedContainersGuard {
+    fn drop(&mut self) {
+        let client = docker();
+        if let Ok(containers) = client.owned(&self.owner) {
+            for c in containers {
+                let _ = client.remove(&c.name);
+            }
+        }
+    }
+}
+
+/// T-13b (ADR-0075 §5 y §11): parada de emergencia en Docker sobre una corrida `hang` en
+/// `ak-run-*`, disparada desde el hito `/workspace/.record/grandchild_pid`. Al terminar no queda
+/// ningún contenedor con el `ak.owner` del test.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn docker_halt_cuts_running_agent_without_leftovers(pool: PgPool) {
+    let (s, mut config) = docker_config("hang", "256m");
+    config.halt_poll_interval = Duration::from_millis(200);
+    let owner = owner_of(&s);
+    let _guard = OwnedContainersGuard {
+        owner: owner.clone(),
+    };
+
+    let issue_id = new_issue(&pool, "Docker hang cortado por parada", None, 3).await;
+    let mut w = worker(&pool, config.clone()).await;
+    let ws_root = s.workspaces.path().to_path_buf();
+
+    let running = tokio::spawn(async move { w.tick().await });
+
+    // Hito: el `claude` falso dentro de `ak-run-*` escribió `.record/grandchild_pid`.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    'wait: loop {
+        if let Ok(entries) = std::fs::read_dir(&ws_root) {
+            for entry in entries.flatten() {
+                let pid_file = entry.path().join(".record/grandchild_pid");
+                if std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|t| t.trim().parse::<i32>().ok())
+                    .is_some()
+                {
+                    break 'wait;
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "el contenedor ak-run-* no dejó su hito grandchild_pid"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    {
+        let mut op = pool.acquire().await.unwrap();
+        ak_store::platform_halts::halt(
+            &mut op,
+            ak_domain::TenantId::INTERNAL,
+            &ak_domain::HumanId::new("ana"),
+            "parada docker corrida",
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    }
+
+    let tick = running.await.unwrap().unwrap();
+    assert_eq!(tick.runs.len(), 1, "{tick:?}");
+    let r = &tick.runs[0];
+    assert_eq!(
+        r.job_outcome,
+        Some(ak_scheduler::JobOutcome::PlatformHalted)
+    );
+    assert_eq!(r.outcome, ak_scheduler::PLATFORM_HALTED_OUTCOME);
+    assert_eq!(issue(&pool, issue_id).await.state, IssueState::Queued);
+    assert_eq!(issue(&pool, issue_id).await.attempts, 0);
+
+    let leftovers = docker().owned(&owner).unwrap();
+    assert!(
+        leftovers.is_empty(),
+        "quedaron contenedores propios tras cortar ak-run-*: {leftovers:?}"
+    );
+}
+
+/// T-13b (ADR-0075 §5 y §11): parada de emergencia en Docker sobre un verificador `command`
+/// colgado en `ak-verify-*`, disparado desde su hito `/workspace/.verify_started`. Al terminar no
+/// queda ningún contenedor con el `ak.owner` del test.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn docker_halt_cuts_hanging_verifier_without_leftovers(pool: PgPool) {
+    let (s, mut config) = docker_config("success", "256m");
+    config.halt_poll_interval = Duration::from_millis(200);
+    let owner = owner_of(&s);
+    let _guard = OwnedContainersGuard {
+        owner: owner.clone(),
+    };
+
+    let issue_id = new_issue(
+        &pool,
+        "Docker verificador colgado",
+        Some("touch /workspace/.verify_started && sleep 120"),
+        3,
+    )
+    .await;
+    let mut w = worker(&pool, config.clone()).await;
+    let ws_root = s.workspaces.path().to_path_buf();
+
+    let running = tokio::spawn(async move { w.tick().await });
+
+    // Hito: el verificador dentro de `ak-verify-*` dejó `/workspace/.verify_started`.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    'wait: loop {
+        if let Ok(entries) = std::fs::read_dir(&ws_root) {
+            for entry in entries.flatten() {
+                if entry.path().join(".verify_started").exists() {
+                    break 'wait;
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "el verificador ak-verify-* no dejó su hito .verify_started"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    {
+        let mut op = pool.acquire().await.unwrap();
+        ak_store::platform_halts::halt(
+            &mut op,
+            ak_domain::TenantId::INTERNAL,
+            &ak_domain::HumanId::new("ana"),
+            "parada docker verificador",
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    }
+
+    let tick = running.await.unwrap().unwrap();
+    assert_eq!(tick.runs.len(), 1, "{tick:?}");
+    let r = &tick.runs[0];
+    assert_eq!(r.issue_state, Some(IssueState::Queued));
+    assert!(r.verdict.is_none());
+    let iss = issue(&pool, issue_id).await;
+    assert_eq!(iss.state, IssueState::Queued);
+    assert_eq!(
+        iss.requeue_reason,
+        Some(ak_store::issues::RequeueReason::PlatformHalted)
+    );
+    assert_eq!(iss.attempts, 0);
+    assert_eq!(count(&pool, "SELECT count(*) FROM verifications").await, 0);
+
+    let leftovers = docker().owned(&owner).unwrap();
+    assert!(
+        leftovers.is_empty(),
+        "quedaron contenedores propios tras cortar ak-verify-*: {leftovers:?}"
+    );
+}
+
+/// T-13b (ADR-0075 §5 y §11): parada de emergencia en Docker sobre una herramienta larga en
+/// `ak-tool-*`, disparada desde su hito `/workspace/.tool_started`. Cierra como `lost` (nunca
+/// `timed_out`) y no deja ningún contenedor con el `ak.owner` del test.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn docker_halt_cuts_running_tool_without_leftovers(pool: PgPool) {
+    let (s, mut config) = docker_config("pep", "256m");
+    config.halt_poll_interval = Duration::from_millis(200);
+    config.agent_env.set("FAKE_TOOL_NAME", "Bash");
+    config
+        .agent_env
+        .set("FAKE_TOOL_INPUT", r#"{"command":"sleep 120"}"#);
+    config
+        .allowed_env
+        .extend(["FAKE_TOOL_NAME".into(), "FAKE_TOOL_INPUT".into()]);
+    config.tools = ak_worker::ToolSettings {
+        long_tools: ak_policy::long_tools::LongTools::parse(
+            "[[tool]]\nname = \"long-sleep\"\nroles = [\"dev\"]\n\
+             command = [\"sleep\"]\ntimeout_secs = 120\n",
+        )
+        .unwrap(),
+        ..ak_worker::ToolSettings::default()
+    };
+    let owner = owner_of(&s);
+    let _guard = OwnedContainersGuard {
+        owner: owner.clone(),
+    };
+
+    let issue_id = new_issue(&pool, "Docker herramienta larga cortada", None, 3).await;
+    let mut w = worker(&pool, config.clone()).await;
+
+    // Primera vuelta: el agente delega la herramienta larga por el PEP real y `run_job` la
+    // arranca en `ak-tool-*`.
+    let first = w.tick().await.unwrap();
+    assert_eq!(first.runs.len(), 1, "{first:?}");
+    let tool_job = first.runs[0].tool_job.expect("herramienta delegada");
+    let container_name =
+        ak_supervisor::tool_container_name(ak_domain::ToolJobId::from_uuid(tool_job));
+
+    // Hito: el contenedor `ak-tool-<id>` existe y está en ejecución bajo el `ak.owner` del test.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let running_owned = docker().owned(&owner).unwrap();
+        if running_owned
+            .iter()
+            .any(|c| c.name == container_name || c.name.contains(&container_name))
+        {
+            break;
+        }
+        // También verificamos por estado `running` en la base por si el nombre viene como id.
+        let state: String = sqlx::query_scalar("SELECT state::text FROM tool_jobs WHERE id = $1")
+            .bind(tool_job)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if state == "running" && !running_owned.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "el contenedor ak-tool-* no arrancó (owned={running_owned:?}, state={state})"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    {
+        let mut op = pool.acquire().await.unwrap();
+        ak_store::platform_halts::halt(
+            &mut op,
+            ak_domain::TenantId::INTERNAL,
+            &ak_domain::HumanId::new("ana"),
+            "parada docker herramienta",
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let t = loop {
+        let mut conn = pool.acquire().await.unwrap();
+        let t = ak_store::tool_jobs::get(&mut conn, tool_job)
+            .await
+            .unwrap()
+            .unwrap();
+        if t.state.is_terminal() {
+            break t;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "la herramienta en Docker no cerró tras la parada: {t:?}"
+        );
+        drop(conn);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+
+    assert_eq!(
+        t.state,
+        ak_store::tool_jobs::ToolJobState::Lost,
+        "debe cerrar como lost, nunca timed_out: {t:?}"
+    );
+    assert!(
+        t.detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("parada de emergencia"),
+        "detalle esperado de parada: {:?}",
+        t.detail
+    );
+    let iss = issue(&pool, issue_id).await;
+    assert_eq!(iss.state, IssueState::Queued);
+    assert_eq!(
+        iss.requeue_reason,
+        Some(ak_store::issues::RequeueReason::ToolCompleted)
+    );
+    assert_eq!(iss.attempts, 0);
+
+    let leftovers = docker().owned(&owner).unwrap();
+    assert!(
+        leftovers.is_empty(),
+        "quedaron contenedores propios tras cortar ak-tool-*: {leftovers:?}"
+    );
+}

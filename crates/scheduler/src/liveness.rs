@@ -67,6 +67,11 @@ impl Scheduler {
         for episode in workers::episodes(&mut tx).await? {
             match (alive, episode.open_since_seq) {
                 (false, None) if episode.queued > 0 => {
+                    // Con el tenant parado no se emite `worker.missing` (ADR-0075 §2);
+                    // `worker.back` sigue saliendo abajo para cerrar episodios previos.
+                    if ak_store::platform_halts::is_halted(&mut tx, episode.tenant_id).await? {
+                        continue;
+                    }
                     emit_internal(
                         &mut tx,
                         episode.tenant_id,

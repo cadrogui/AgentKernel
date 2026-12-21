@@ -236,6 +236,13 @@ impl Scheduler {
                 unreachable!("terminal descartado arriba")
             }
         }
+        // Parada de emergencia (ADR-0075 §2 y §5): los pedidos que todavía no pidieron el merge a
+        // la forja esperan sin sumar fallas ni evaluar; los ya `Requested` siguen cerrando arriba.
+        if ak_store::platform_halts::is_halted(&mut tx, mr.tenant_id).await? {
+            self.wait_in(&mut tx, id, poll, None).await?;
+            tx.commit().await?;
+            return Ok(MergeStep::Idle);
+        }
         if issues::has_pending_work(&mut tx, mr.issue_id).await? {
             merges::update(
                 &mut tx,

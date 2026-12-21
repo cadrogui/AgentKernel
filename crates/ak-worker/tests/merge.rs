@@ -918,3 +918,98 @@ async fn a_merging_issue_is_blocked_when_no_role_merges_any_more(pool: PgPool) {
     assert_eq!(issue(&pool, id).await.state, IssueState::Blocked);
     assert!(c.forge.lock().unwrap().merges.is_empty());
 }
+
+/// T-13b (ADR-0075 §4 y §5): si la parada entra entre `merge_step` (`Evaluate`) y
+/// `Broker::issue_for_merge`, la denegación `platform_halted` del broker es un reintento
+/// transitorio (`MergeResolution::Retry`), nunca `MergeResolution::Block`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn broker_platform_halted_during_merge_retries_instead_of_blocking(pool: PgPool) {
+    let c = ctx(&pool, &["src/lib.rs"]).await;
+    let id = issue_from_pr(&pool, RiskClass::R1).await;
+    let mut w = worker(&pool, c.config.clone()).await;
+
+    // Primera vuelta: corre el agente y pasa a `merging` con un `merge_request` en `Pending`.
+    w.tick().await.unwrap();
+    assert_eq!(issue(&pool, id).await.state, IssueState::Merging);
+    let mr = merge_request(&pool, id).await;
+    assert_eq!(mr.state, MergeState::Pending);
+
+    // Instalamos un trigger de un solo disparo: cuando `merge_step` reclama el pedido para
+    // `Evaluate` (actualiza `next_attempt_at` de `merge_requests`), dispara `halt_platform` en la
+    // base justo antes de que `Merger::evaluate` pida la credencial al broker.
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION test_halt_before_merge_broker() RETURNS trigger
+         LANGUAGE plpgsql
+         SECURITY DEFINER
+         SET search_path = pg_catalog, public, pg_temp AS $$
+         BEGIN
+             IF NEW.state = 'pending' AND NEW.next_attempt_at > OLD.next_attempt_at THEN
+                 PERFORM public.halt_platform(
+                     NEW.tenant_id, 'ana', 'parada justo antes del broker de merge', '{}'::jsonb
+                 );
+             END IF;
+             RETURN NEW;
+         END
+         $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER test_halt_before_merge_broker
+         AFTER UPDATE OF next_attempt_at ON merge_requests
+         FOR EACH ROW EXECUTE FUNCTION test_halt_before_merge_broker()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Segunda vuelta: `merge_step` reclama `Evaluate`, el trigger para el tenant, el PDP permite
+    // y el broker niega con `platform_halted`. `merge.rs` debe reintentar, nunca bloquear.
+    w.tick().await.unwrap();
+
+    sqlx::query("DROP TRIGGER test_halt_before_merge_broker ON merge_requests")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        issue(&pool, id).await.state,
+        IssueState::Merging,
+        "platform_halted del broker nunca debe bloquear el issue"
+    );
+    let mr = merge_request(&pool, id).await;
+    assert_eq!(mr.state, MergeState::Pending);
+    assert!(c.forge.lock().unwrap().merges.is_empty());
+
+    let denied: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events
+         WHERE kind = 'broker.denied' AND payload ->> 'reason' = 'platform_halted'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(denied, 1);
+
+    // Al reanudar y vencer `next_attempt_at`, el merge avanza normalmente.
+    {
+        let mut op = pool.acquire().await.unwrap();
+        ak_store::platform_halts::resume(
+            &mut op,
+            TenantId::INTERNAL,
+            &ak_domain::HumanId::new("ana"),
+            None,
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE merge_requests SET next_attempt_at = now() - interval '1 second'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    w.tick().await.unwrap();
+    assert_eq!(merge_request(&pool, id).await.state, MergeState::Requested);
+    assert_eq!(c.forge.lock().unwrap().merges.len(), 1);
+}

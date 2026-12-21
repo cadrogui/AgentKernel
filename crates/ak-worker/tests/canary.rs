@@ -476,3 +476,68 @@ async fn a_resumed_run_pins_the_canary_again(pool: PgPool) {
         "el segundo rollback va a la revisión de antes de la segunda corrida ({pins:?}): {calls}"
     );
 }
+
+/// T-13b (ADR-0075 §2 y §5): si entra una parada de emergencia durante la ventana del canary, el
+/// verificador se corta por `halt_cancel`, ejecuta `rollout undo` a la revisión fijada (gracias a
+/// la excepción de `issue_verification_credential`) y el issue vuelve `verifying → queued` con
+/// `requeue_reason = platform_halted`, sin veredicto ni intento.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn canary_cut_by_platform_halt_still_rolls_back(pool: PgPool) {
+    let cluster = Cluster::new(3);
+    let (mut s, _prom) = canary_setup_with_window(&pool, &cluster, vec![0.001], 30).await;
+    s.config.halt_poll_interval = std::time::Duration::from_millis(50);
+    let id = new_issue(&pool, "Deploy cortado por parada", None, 3).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+
+    let running = tokio::spawn(async move { w.tick().await });
+
+    // Hito: el canary ya entró a `rollout status` (fase de verificación viva).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !cluster.calls().contains("rollout status") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "el canary no llegó a rollout status; calls: {}",
+            cluster.calls()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    {
+        let mut op = pool.acquire().await.unwrap();
+        ak_store::platform_halts::halt(
+            &mut op,
+            ak_domain::TenantId::INTERNAL,
+            &ak_domain::HumanId::new("ana"),
+            "parada durante canary",
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    }
+
+    let tick = running.await.unwrap().unwrap();
+    assert_eq!(tick.runs.len(), 1, "{tick:?}");
+    let r = &tick.runs[0];
+    assert_eq!(r.issue_state, Some(IssueState::Queued));
+    assert!(r.verdict.is_none(), "sin veredicto al cortar por parada");
+    assert!(!r.lease_lost);
+
+    let calls = cluster.calls();
+    assert!(
+        calls.contains("rollout undo") && calls.contains("--to-revision=3"),
+        "el canary debe revertir a la revisión fijada al cortarse por parada: {calls}"
+    );
+    let iss = issue(&pool, id).await;
+    assert_eq!(iss.state, IssueState::Queued);
+    assert_eq!(
+        iss.requeue_reason,
+        Some(ak_store::issues::RequeueReason::PlatformHalted)
+    );
+    assert_eq!(iss.attempts, 0);
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM verifications").await,
+        0,
+        "no debe quedar veredicto"
+    );
+    assert_credentials_closed(&pool).await;
+}

@@ -198,6 +198,9 @@ impl Merger {
             .await
         {
             Ok(credential) => credential,
+            Err(BrokerError::Denied { reason }) if reason == "platform_halted" => {
+                return Err("broker: plataforma parada (se reintenta al reanudar)".to_owned());
+            }
             Err(BrokerError::Denied { reason }) => {
                 let mut decision = payload;
                 decision["credential_denied"] = serde_json::Value::from(reason);
