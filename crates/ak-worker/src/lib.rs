@@ -333,8 +333,13 @@ pub struct RunReport {
 /// Resultado resumido del escaneo previo a publicar en [`RunReport`]. Nunca incluye contenido.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecretScanSummary {
-    Clean,
+    Clean {
+        commit: String,
+        base_commit: String,
+    },
     Detected {
+        commit: String,
+        base_commit: String,
         classes: Vec<String>,
         total_findings: usize,
     },
@@ -3184,8 +3189,12 @@ impl Worker {
                     .await
                 {
                     PrePublishScan::Skipped => {}
-                    PrePublishScan::Clean => {
-                        report.secret_scan = Some(SecretScanSummary::Clean);
+                    PrePublishScan::Clean(clean) => {
+                        report.secret_scan = Some(SecretScanSummary::Clean {
+                            commit: clean.commit.clone(),
+                            base_commit: clean.base_commit.clone(),
+                        });
+                        verdict = verdict.with_check(secret_scan_clean_check(&clean));
                     }
                     PrePublishScan::Found(scan_report) => {
                         let classes: Vec<String> = scan_report
@@ -3194,6 +3203,8 @@ impl Worker {
                             .map(|c| c.as_str().to_owned())
                             .collect();
                         report.secret_scan = Some(SecretScanSummary::Detected {
+                            commit: scan_report.commit.clone(),
+                            base_commit: scan_report.base_commit.clone(),
                             classes,
                             total_findings: scan_report.total_findings,
                         });
@@ -3495,7 +3506,7 @@ impl Worker {
         })
         .await;
         match outcome {
-            Ok(Ok(secret_scan::ScanOutcome::Clean)) => PrePublishScan::Clean,
+            Ok(Ok(secret_scan::ScanOutcome::Clean(clean))) => PrePublishScan::Clean(clean),
             Ok(Ok(secret_scan::ScanOutcome::Found(scan_report))) => {
                 PrePublishScan::Found(scan_report)
             }
@@ -5645,7 +5656,7 @@ fn head_ref_from(pushes: &[verifications::AgentPush]) -> HeadRef {
 
 enum PrePublishScan {
     Skipped,
-    Clean,
+    Clean(secret_scan::CleanScan),
     Found(secret_scan::ScanReport),
     Cancelled,
     Failed {
@@ -5653,6 +5664,19 @@ enum PrePublishScan {
         branch: String,
         code: &'static str,
     },
+}
+
+fn secret_scan_clean_check(clean: &secret_scan::CleanScan) -> CheckResult {
+    CheckResult::pass(
+        "secret_scan",
+        "secret_scan",
+        serde_json::json!({
+            "repo": clean.repo,
+            "branch": clean.branch,
+            "commit": clean.commit,
+            "base_commit": clean.base_commit,
+        }),
+    )
 }
 
 fn secret_scan_found_check(report: &secret_scan::ScanReport) -> CheckResult {
@@ -5663,6 +5687,8 @@ fn secret_scan_found_check(report: &secret_scan::ScanReport) -> CheckResult {
         serde_json::json!({
             "repo": report.repo,
             "branch": report.branch,
+            "commit": report.commit,
+            "base_commit": report.base_commit,
             "classes": report.classes,
             "total_findings": report.total_findings,
             "truncated": report.truncated,

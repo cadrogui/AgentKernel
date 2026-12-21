@@ -7,18 +7,22 @@
 //! Qué inspecciona para `refs/heads/ak/issue-<id>` contra `refs/heads/<default_branch>`:
 //! 1. H53: presencia de `.home` en la raíz del árbol de la punta de la rama (directorio, archivo,
 //!    enlace simbólico o gitlink).
-//! 2. Mensajes de todos los commits en `<default_branch>..<branch>` (incluido el commit de foto).
-//! 3. Diff completo de todos los commits en `<default_branch>..<branch>` (no solo el diff de la
+//! 2. Cabeceras (autor, committer y cualquier cabecera extra) y mensajes de todos los commits en
+//!    `<default_branch>..<branch>` (incluido el commit de foto), leyendo el formato crudo con `-z`.
+//! 3. Nombres de todos los archivos agregados, modificados o con cambio de tipo en todos los
+//!    commits de `<default_branch>..<branch>` mediante `--name-status -z` (sin entrecomillado).
+//! 4. Diff completo de todos los commits en `<default_branch>..<branch>` (no solo el diff de la
 //!    punta: un secreto agregado en un commit y borrado en el siguiente sigue en la historia y
-//!    cuenta), incluidos los nombres de archivos agregados o modificados.
+//!    cuenta), decodificando también rutas entrecomilladas por `git` para informar la ubicación.
 //!
 //! Criterio de detección: aparición literal de cualquier valor secreto de la corrida
 //! (`secret_values`, mismo criterio `SandboxEnv::redact(s) != s` que `ak_worker::memory`) más
 //! `ak_domain::memory::find_secret`.
 //!
-//! Falla cerrado: cualquier contenido no escaneable (binario agregado/modificado, línea o flujo
-//! por encima de los topes, exceso de commits, plazo vencido o error de `git`) devuelve error y
-//! nunca se toma como limpio. Ningún hallazgo ni error incluye el texto que coincidió ni la línea.
+//! Falla cerrado: cualquier contenido no escaneable (binario agregado/modificado, cabecera de
+//! commit inesperada como `encoding`/`gpgsig`/extra, línea o flujo por encima de los topes, exceso
+//! de commits, plazo vencido o error de `git`) devuelve error y nunca se toma como limpio. Ningún
+//! hallazgo ni error incluye el texto que coincidió ni la línea.
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -150,6 +154,17 @@ impl FindingKind {
     }
 }
 
+/// Campo de cabecera de un commit donde apareció un hallazgo. Nunca contiene el valor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitHeaderField {
+    AuthorName,
+    AuthorEmail,
+    CommitterName,
+    CommitterEmail,
+    ExtraHeader,
+}
+
 /// Dónde apareció un hallazgo. Nunca contiene el texto que coincidió ni la línea.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -162,6 +177,10 @@ pub enum FindingLocation {
     CommitMessage {
         commit: String,
         line: usize,
+    },
+    CommitHeader {
+        commit: String,
+        field: CommitHeaderField,
     },
     /// El propio nombre del archivo coincidió con un secreto; se omite la ruta para no filtrarlo.
     FilePath {
@@ -181,11 +200,26 @@ pub struct Finding {
     pub location: FindingLocation,
 }
 
+/// Resultado de un escaneo limpio: fija qué commit exacto se escaneó y contra qué base.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanScan {
+    pub repo: String,
+    pub branch: String,
+    /// SHA-1 completo (40 hex) del commit escaneado en `refs/heads/ak/issue-<id>`.
+    pub commit: String,
+    /// SHA-1 completo (40 hex) de la base (`default_branch`) contra la que se comparó.
+    pub base_commit: String,
+}
+
 /// Informe acotado cuando el escaneo encontró uno o más secretos o `.home` en la raíz.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanReport {
     pub repo: String,
     pub branch: String,
+    /// SHA-1 completo (40 hex) del commit escaneado en `refs/heads/ak/issue-<id>`.
+    pub commit: String,
+    /// SHA-1 completo (40 hex) de la base (`default_branch`) contra la que se comparó.
+    pub base_commit: String,
     pub findings: Vec<Finding>,
     pub total_findings: usize,
     pub truncated: bool,
@@ -196,7 +230,7 @@ pub struct ScanReport {
 /// Resultado de un escaneo que pudo ejecutarse hasta el final.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScanOutcome {
-    Clean,
+    Clean(CleanScan),
     Found(ScanReport),
 }
 
@@ -215,6 +249,8 @@ pub enum ScanError {
     MissingBranch { repo: String, branch: String },
     #[error("la rama contiene un archivo binario agregado o modificado que no se puede escanear")]
     BinaryFile,
+    #[error("un commit de la rama contiene una cabecera no estándar o no escaneable")]
+    UnexpectedCommitHeader,
     #[error("el escaneo superó el tope de {max} bytes")]
     LimitExceeded { max: u64 },
     #[error("una línea del escaneo superó el tope de {max} bytes")]
@@ -254,6 +290,7 @@ impl ScanError {
             Self::MissingDefaultBranch { .. } => "missing_default_branch",
             Self::MissingBranch { .. } => "missing_branch",
             Self::BinaryFile => "binary_file",
+            Self::UnexpectedCommitHeader => "unexpected_commit_header",
             Self::LimitExceeded { .. } => "limit_exceeded",
             Self::LineTooLong { .. } => "line_too_long",
             Self::TooManyCommits { .. } => "too_many_commits",
@@ -386,10 +423,11 @@ pub fn scan_branch_with_git(
     )?;
 
     let mut remaining_bytes = req.limits.max_total_bytes;
+    let mut saw_unexpected_header = false;
     let mut saw_binary = false;
 
     if commit_count > 0 {
-        let msg_acc = scan_commit_messages(
+        let (obj_acc, unexpected_header) = scan_commit_objects(
             git_bin,
             git_dir_arg.as_os_str(),
             &range,
@@ -400,7 +438,21 @@ pub fn scan_branch_with_git(
             deadline,
             req.cancel,
         )?;
-        acc.merge(msg_acc);
+        acc.merge(obj_acc);
+        saw_unexpected_header = unexpected_header;
+
+        let paths_acc = scan_commit_paths(
+            git_bin,
+            git_dir_arg.as_os_str(),
+            &range,
+            req.secrets,
+            req.limits,
+            &mut remaining_bytes,
+            req.timeout,
+            deadline,
+            req.cancel,
+        )?;
+        acc.merge(paths_acc);
 
         let (diff_acc, diff_binary) = scan_commit_diffs(
             git_bin,
@@ -418,14 +470,25 @@ pub fn scan_branch_with_git(
     }
 
     if acc.total_findings > 0 {
-        return Ok(ScanOutcome::Found(
-            acc.into_report(req.entry.name.clone(), branch),
-        ));
+        return Ok(ScanOutcome::Found(acc.into_report(
+            req.entry.name.clone(),
+            branch,
+            branch_sha,
+            default_sha,
+        )));
+    }
+    if saw_unexpected_header {
+        return Err(ScanError::UnexpectedCommitHeader);
     }
     if saw_binary {
         return Err(ScanError::BinaryFile);
     }
-    Ok(ScanOutcome::Clean)
+    Ok(ScanOutcome::Clean(CleanScan {
+        repo: req.entry.name.clone(),
+        branch,
+        commit: branch_sha,
+        base_commit: default_sha,
+    }))
 }
 
 fn detect_secret(text: &str, secrets: &SandboxEnv) -> Option<SecretRule> {
@@ -490,11 +553,19 @@ impl FindingsAcc {
         }
     }
 
-    fn into_report(self, repo: String, branch: String) -> ScanReport {
+    fn into_report(
+        self,
+        repo: String,
+        branch: String,
+        commit: String,
+        base_commit: String,
+    ) -> ScanReport {
         let truncated = self.total_findings > self.findings.len();
         ScanReport {
             repo,
             branch,
+            commit,
+            base_commit,
             findings: self.findings,
             total_findings: self.total_findings,
             truncated,
@@ -628,7 +699,215 @@ fn count_commits(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scan_commit_messages(
+fn scan_commit_objects(
+    git_bin: &Path,
+    git_dir_arg: &OsStr,
+    range: &str,
+    secrets: &SandboxEnv,
+    limits: ScanLimits,
+    remaining_bytes: &mut u64,
+    timeout: Duration,
+    deadline: Instant,
+    cancel: Option<&CancelFlag>,
+) -> Result<(FindingsAcc, bool), ScanError> {
+    enum ParseState {
+        ExpectCommitHeader,
+        InHeaders,
+        InBody,
+    }
+
+    let secrets_owned = secrets.clone();
+    let budget = *remaining_bytes;
+    let max_total = limits.max_total_bytes;
+    let (acc, saw_unexpected_header, used) = run_git_stream(
+        git_bin,
+        "log-commits",
+        "",
+        &[],
+        &[
+            git_dir_arg,
+            OsStr::new("log"),
+            OsStr::new("--reverse"),
+            OsStr::new("--no-use-mailmap"),
+            OsStr::new("--encoding=none"),
+            OsStr::new("--format=raw"),
+            OsStr::new("-z"),
+            OsStr::new(range),
+        ],
+        timeout,
+        deadline,
+        cancel,
+        move |stdout| {
+            let mut reader = BufReader::new(stdout);
+            let mut buf = Vec::new();
+            let mut acc = FindingsAcc::new(limits.max_reported_findings);
+            let mut used = 0u64;
+            let mut saw_unexpected_header = false;
+            let mut state = ParseState::ExpectCommitHeader;
+            let mut current_commit = String::new();
+            let mut line_no = 0usize;
+
+            loop {
+                buf.clear();
+                let (n, delim) = read_bounded_record(
+                    &mut reader,
+                    &mut buf,
+                    limits.max_line_bytes,
+                    b"\n\0",
+                    "log-commits",
+                )?;
+                if n == 0 {
+                    break;
+                }
+                used = used.saturating_add(n as u64);
+                if used > budget {
+                    return Err(ScanError::LimitExceeded { max: max_total });
+                }
+
+                if !(delim == Some(b'\0') && buf.is_empty()) {
+                    let text = String::from_utf8_lossy(&buf);
+                    let line = text.trim_end_matches('\r');
+                    match state {
+                        ParseState::ExpectCommitHeader => {
+                            if let Some(sha) = line.strip_prefix("commit ")
+                                && is_hex_sha40(sha)
+                            {
+                                current_commit = short_sha(sha);
+                                state = ParseState::InHeaders;
+                            } else if !line.is_empty() {
+                                saw_unexpected_header = true;
+                            }
+                        }
+                        ParseState::InHeaders => {
+                            if line.is_empty() {
+                                state = ParseState::InBody;
+                                line_no = 0;
+                            } else if let Some(sha) = line.strip_prefix("tree ")
+                                && is_hex_sha40(sha)
+                            {
+                                // Validado por fsck como SHA-1 hexadecimal.
+                            } else if let Some(sha) = line.strip_prefix("parent ")
+                                && is_hex_sha40(sha)
+                            {
+                                // Validado por fsck como SHA-1 hexadecimal.
+                            } else if let Some(val) = line.strip_prefix("author ") {
+                                scan_ident_header(
+                                    val,
+                                    &current_commit,
+                                    CommitHeaderField::AuthorName,
+                                    CommitHeaderField::AuthorEmail,
+                                    &secrets_owned,
+                                    &mut acc,
+                                );
+                            } else if let Some(val) = line.strip_prefix("committer ") {
+                                scan_ident_header(
+                                    val,
+                                    &current_commit,
+                                    CommitHeaderField::CommitterName,
+                                    CommitHeaderField::CommitterEmail,
+                                    &secrets_owned,
+                                    &mut acc,
+                                );
+                            } else {
+                                // Cabeceras extra (`encoding`, `gpgsig`, `mergetag`, cabeceras
+                                // personalizadas y sus líneas de continuación): se escanean primero
+                                // por si contienen un secreto detectable y además hacen fallar
+                                // cerrado el escaneo.
+                                saw_unexpected_header = true;
+                                if let Some(rule) = detect_secret(line, &secrets_owned) {
+                                    acc.push(Finding {
+                                        class: rule.into(),
+                                        location: FindingLocation::CommitHeader {
+                                            commit: current_commit.clone(),
+                                            field: CommitHeaderField::ExtraHeader,
+                                        },
+                                    });
+                                }
+                            }
+                        }
+                        ParseState::InBody => {
+                            line_no += 1;
+                            let msg_line = line.strip_prefix("    ").unwrap_or(line);
+                            if let Some(rule) = detect_secret(msg_line, &secrets_owned) {
+                                acc.push(Finding {
+                                    class: rule.into(),
+                                    location: FindingLocation::CommitMessage {
+                                        commit: current_commit.clone(),
+                                        line: line_no,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                }
+
+                if delim == Some(b'\0') {
+                    state = ParseState::ExpectCommitHeader;
+                    current_commit.clear();
+                    line_no = 0;
+                }
+            }
+            Ok((acc, saw_unexpected_header, used))
+        },
+    )
+    .map_err(map_stream_error)?;
+
+    *remaining_bytes = remaining_bytes.saturating_sub(used);
+    Ok((acc, saw_unexpected_header))
+}
+
+fn scan_ident_header(
+    value: &str,
+    commit: &str,
+    name_field: CommitHeaderField,
+    email_field: CommitHeaderField,
+    secrets: &SandboxEnv,
+    acc: &mut FindingsAcc,
+) {
+    if let Some((name, email)) = parse_ident_name_email(value) {
+        if let Some(rule) = detect_secret(name, secrets) {
+            acc.push(Finding {
+                class: rule.into(),
+                location: FindingLocation::CommitHeader {
+                    commit: commit.to_owned(),
+                    field: name_field,
+                },
+            });
+        }
+        if let Some(rule) = detect_secret(email, secrets) {
+            acc.push(Finding {
+                class: rule.into(),
+                location: FindingLocation::CommitHeader {
+                    commit: commit.to_owned(),
+                    field: email_field,
+                },
+            });
+        }
+    } else if let Some(rule) = detect_secret(value, secrets) {
+        acc.push(Finding {
+            class: rule.into(),
+            location: FindingLocation::CommitHeader {
+                commit: commit.to_owned(),
+                field: name_field,
+            },
+        });
+    }
+}
+
+/// Extrae `(nombre, correo)` de una cabecera `author`/`committer` (`<nombre> <<correo>> <ts> <tz>`).
+fn parse_ident_name_email(value: &str) -> Option<(&str, &str)> {
+    let gt = value.rfind('>')?;
+    let lt = value[..gt].rfind('<')?;
+    let name = value[..lt].trim_end();
+    let email = &value[lt + 1..gt];
+    Some((name, email))
+}
+
+/// Escanea todos los nombres de archivos agregados, modificados o con cambio de tipo en cada
+/// commit de `<range>` usando `--name-status -z`, sin entrecomillado ni ambigüedad (cubre
+/// comillas, tabuladores, barras invertidas, saltos de línea, binarios y archivos vacíos).
+#[allow(clippy::too_many_arguments)]
+fn scan_commit_paths(
     git_bin: &Path,
     git_dir_arg: &OsStr,
     range: &str,
@@ -644,14 +923,20 @@ fn scan_commit_messages(
     let max_total = limits.max_total_bytes;
     let (acc, used) = run_git_stream(
         git_bin,
-        "log-messages",
+        "log-paths",
         "",
         &[],
         &[
             git_dir_arg,
             OsStr::new("log"),
             OsStr::new("--reverse"),
-            OsStr::new("--format=%x1e%H%n%B"),
+            OsStr::new("--root"),
+            OsStr::new("-m"),
+            OsStr::new("--no-renames"),
+            OsStr::new("--diff-filter=AMTC"),
+            OsStr::new("-z"),
+            OsStr::new("--name-status"),
+            OsStr::new("--format=%x1e%H"),
             OsStr::new(range),
         ],
         timeout,
@@ -663,15 +948,16 @@ fn scan_commit_messages(
             let mut acc = FindingsAcc::new(limits.max_reported_findings);
             let mut used = 0u64;
             let mut current_commit = String::new();
-            let mut line_no = 0usize;
+            let mut expect_path = false;
 
             loop {
                 buf.clear();
-                let n = read_bounded_line(
+                let (n, _) = read_bounded_record(
                     &mut reader,
                     &mut buf,
                     limits.max_line_bytes,
-                    "log-messages",
+                    b"\0",
+                    "log-paths",
                 )?;
                 if n == 0 {
                     break;
@@ -680,26 +966,32 @@ fn scan_commit_messages(
                 if used > budget {
                     return Err(ScanError::LimitExceeded { max: max_total });
                 }
-                if buf.first() == Some(&RECORD_SEP) {
-                    let candidate = String::from_utf8_lossy(&buf[1..]);
-                    let trimmed = candidate.trim_end_matches(['\r', '\n']);
-                    if is_hex_sha40(trimmed) {
-                        current_commit = short_sha(trimmed);
-                        line_no = 0;
+
+                if expect_path {
+                    expect_path = false;
+                    let path = String::from_utf8_lossy(&buf);
+                    if let Some(rule) = detect_secret(&path, &secrets_owned) {
+                        acc.push(Finding {
+                            class: rule.into(),
+                            location: FindingLocation::FilePath {
+                                commit: current_commit.clone(),
+                            },
+                        });
+                    }
+                    continue;
+                }
+
+                let trimmed_nl = buf.strip_prefix(b"\n").unwrap_or(&buf);
+                if trimmed_nl.first() == Some(&RECORD_SEP) {
+                    let candidate = String::from_utf8_lossy(&trimmed_nl[1..]);
+                    if is_hex_sha40(candidate.as_ref()) {
+                        current_commit = short_sha(candidate.as_ref());
                         continue;
                     }
                 }
-                line_no += 1;
-                let text = String::from_utf8_lossy(&buf);
-                let line = text.trim_end_matches(['\r', '\n']);
-                if let Some(rule) = detect_secret(line, &secrets_owned) {
-                    acc.push(Finding {
-                        class: rule.into(),
-                        location: FindingLocation::CommitMessage {
-                            commit: current_commit.clone(),
-                            line: line_no,
-                        },
-                    });
+
+                if !trimmed_nl.is_empty() {
+                    expect_path = true;
                 }
             }
             Ok((acc, used))
@@ -842,36 +1134,18 @@ fn scan_commit_diffs(
                 let text = String::from_utf8_lossy(&buf);
                 let line = text.trim_end_matches(['\r', '\n']);
 
-                if line.starts_with("diff --git ") {
+                if line.starts_with("diff --git ") || line == "+++ /dev/null" {
                     current_path.clear();
-                } else if let Some(raw_path) = line.strip_prefix("+++ b/") {
-                    if let Some(rule) = detect_secret(raw_path, &secrets_owned) {
-                        acc.push(Finding {
-                            class: rule.into(),
-                            location: FindingLocation::FilePath {
-                                commit: current_commit.clone(),
-                            },
-                        });
-                        current_path = "<redacted>".to_owned();
+                } else if let Some(path) = parse_diff_plus_path(line) {
+                    let sanitized = sanitize_path(&path, &secrets_owned);
+                    current_path = if sanitized.is_empty() {
+                        "<path>".to_owned()
                     } else {
-                        current_path = sanitize_path(raw_path, &secrets_owned);
-                    }
-                } else if line == "+++ /dev/null" {
-                    current_path.clear();
+                        sanitized
+                    };
                 } else if line.starts_with("Binary files ") && line.ends_with(" differ") {
                     if !line.ends_with(" and /dev/null differ") {
                         saw_binary = true;
-                        if let Some((_, rhs)) = line.rsplit_once(" and b/") {
-                            let bin_path = rhs.strip_suffix(" differ").unwrap_or(rhs);
-                            if let Some(rule) = detect_secret(bin_path, &secrets_owned) {
-                                acc.push(Finding {
-                                    class: rule.into(),
-                                    location: FindingLocation::FilePath {
-                                        commit: current_commit.clone(),
-                                    },
-                                });
-                            }
-                        }
                     }
                 } else if line.starts_with("@@ ")
                     && let Some((old_count, new_start, new_count)) = parse_hunk_header(line)
@@ -892,6 +1166,97 @@ fn scan_commit_diffs(
     Ok((acc, saw_binary))
 }
 
+/// Extrae la ruta de una cabecera `+++ b/<ruta>` o `+++ "b/<ruta con escapes C>"`.
+fn parse_diff_plus_path(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("+++ ")?;
+    if rest == "/dev/null" {
+        return None;
+    }
+    if let Some(raw) = rest.strip_prefix("b/") {
+        return Some(raw.to_owned());
+    }
+    if rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2 {
+        let unquoted = unquote_git_c_string(&rest[1..rest.len() - 1]);
+        if let Some(path) = unquoted.strip_prefix("b/") {
+            return Some(path.to_owned());
+        }
+        return Some(unquoted);
+    }
+    Some(rest.to_owned())
+}
+
+/// Decodifica los escapes de C que `git` usa en rutas entrecomilladas (`quote_c_style`).
+fn unquote_git_c_string(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 1;
+            match bytes[i] {
+                b'a' => {
+                    out.push(0x07);
+                    i += 1;
+                }
+                b'b' => {
+                    out.push(0x08);
+                    i += 1;
+                }
+                b'f' => {
+                    out.push(0x0c);
+                    i += 1;
+                }
+                b'n' => {
+                    out.push(b'\n');
+                    i += 1;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 1;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 1;
+                }
+                b'v' => {
+                    out.push(0x0b);
+                    i += 1;
+                }
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 1;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    i += 1;
+                }
+                b'0'..=b'7' => {
+                    let mut val = u16::from(bytes[i] - b'0');
+                    i += 1;
+                    for _ in 0..2 {
+                        if i < bytes.len() && matches!(bytes[i], b'0'..=b'7') {
+                            val = val * 8 + u16::from(bytes[i] - b'0');
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    out.push((val & 0xff) as u8);
+                }
+                other => {
+                    out.push(b'\\');
+                    out.push(other);
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Parsea `@@ -<old_start>[,<old_count>] +<new_start>[,<new_count>] @@...` devolviendo
 /// `(old_count, new_start, new_count)`.
 fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize)> {
@@ -910,6 +1275,41 @@ fn parse_range(part: &str) -> Option<(usize, usize)> {
     match part.split_once(',') {
         Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
         None => Some((part.parse().ok()?, 1)),
+    }
+}
+
+/// Lee un registro terminado en cualquiera de `delims` (o EOF) sin superar `max_bytes`.
+/// Devuelve `(bytes_consumidos, delimitador_encontrado)`; el delimitador no se copia en `out`.
+fn read_bounded_record<R: Read>(
+    reader: &mut BufReader<R>,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+    delims: &[u8],
+    operation: &'static str,
+) -> Result<(usize, Option<u8>), ScanError> {
+    let mut total = 0usize;
+    loop {
+        let available = reader
+            .fill_buf()
+            .map_err(|source| ScanError::Io { operation, source })?;
+        if available.is_empty() {
+            return Ok((total, None));
+        }
+        let delim_pos = available.iter().position(|b| delims.contains(b));
+        let take = delim_pos.map_or(available.len(), |p| p + 1);
+        if total + take > max_bytes {
+            return Err(ScanError::LineTooLong { max: max_bytes });
+        }
+        if let Some(p) = delim_pos {
+            let delim = available[p];
+            out.extend_from_slice(&available[..p]);
+            reader.consume(take);
+            total += take;
+            return Ok((total, Some(delim)));
+        }
+        out.extend_from_slice(available);
+        reader.consume(take);
+        total += take;
     }
 }
 

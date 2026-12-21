@@ -163,7 +163,7 @@ async fn publish_credential_secret_in_diff_blocks_without_leaking_and_reopens(po
     let tmp = tempfile::tempdir().unwrap();
     let origin = tmp.path().join("origin");
     let repos_dir = tmp.path().join("repos");
-    init_origin_repo(&origin);
+    let base_sha = init_origin_repo(&origin);
 
     let secret = fake_token("ghp_", 34);
     s.config.repos = registry_for("acme/api", &origin, "main", Some("gh-publish"));
@@ -193,16 +193,27 @@ async fn publish_credential_secret_in_diff_blocks_without_leaking_and_reopens(po
     assert_eq!(tick.runs.len(), 1);
     let report = &tick.runs[0];
     assert_eq!(report.issue_state, Some(IssueState::Blocked));
+    let saved_sha = report.saved_commit.clone().expect("saved_commit presente");
     assert_eq!(
         report.secret_scan,
         Some(SecretScanSummary::Detected {
+            commit: saved_sha.clone(),
+            base_commit: base_sha.clone(),
             classes: vec!["github_token".to_owned()],
             total_findings: 1,
         })
     );
+    let verdict = report.verdict.as_ref().unwrap();
+    assert_eq!(verdict.reasons(), vec![FailReason::SecretDetected]);
+    let scan_check = verdict
+        .checks
+        .iter()
+        .find(|c| c.name == "secret_scan")
+        .expect("check secret_scan en veredicto");
+    assert_eq!(scan_check.evidence["commit"], serde_json::json!(saved_sha));
     assert_eq!(
-        report.verdict.as_ref().unwrap().reasons(),
-        vec![FailReason::SecretDetected]
+        scan_check.evidence["base_commit"],
+        serde_json::json!(base_sha)
     );
 
     let mut conn = app.acquire().await.unwrap();
@@ -320,7 +331,7 @@ async fn publish_credential_clean_branch_completes_done(pool: PgPool) {
     let tmp = tempfile::tempdir().unwrap();
     let origin = tmp.path().join("origin");
     let repos_dir = tmp.path().join("repos");
-    init_origin_repo(&origin);
+    let base_sha = init_origin_repo(&origin);
 
     s.config.repos = registry_for("acme/api", &origin, "main", Some("gh-publish"));
     s.config.repos_dir = Some(repos_dir);
@@ -340,12 +351,52 @@ async fn publish_credential_clean_branch_completes_done(pool: PgPool) {
         .map(str::to_owned),
     );
 
-    let _issue_id = new_issue_with_repo(&app, "rama limpia", "acme/api").await;
+    let issue_id = new_issue_with_repo(&app, "rama limpia", "acme/api").await;
     let mut w = worker(&app, s.config).await;
     let tick = w.tick().await.unwrap();
     assert_eq!(tick.runs.len(), 1);
-    assert_eq!(tick.runs[0].issue_state, Some(IssueState::Done));
-    assert_eq!(tick.runs[0].secret_scan, Some(SecretScanSummary::Clean));
+    let report = &tick.runs[0];
+    assert_eq!(report.issue_state, Some(IssueState::Done));
+    let saved_sha = report.saved_commit.clone().expect("saved_commit presente");
+    assert_eq!(
+        report.secret_scan,
+        Some(SecretScanSummary::Clean {
+            commit: saved_sha.clone(),
+            base_commit: base_sha.clone(),
+        })
+    );
+    let verdict = report.verdict.as_ref().expect("veredicto presente");
+    let scan_check = verdict
+        .checks
+        .iter()
+        .find(|c| c.name == "secret_scan")
+        .expect("check secret_scan en veredicto limpio");
+    assert!(scan_check.passed);
+    assert_eq!(scan_check.evidence["commit"], serde_json::json!(saved_sha));
+    assert_eq!(
+        scan_check.evidence["base_commit"],
+        serde_json::json!(base_sha)
+    );
+
+    let mut conn = app.acquire().await.unwrap();
+    let stored_ver = verifications::last_for_issue(&mut conn, issue_id)
+        .await
+        .unwrap()
+        .expect("veredicto persistido");
+    let checks = stored_ver.verdict["checks"].as_array().unwrap();
+    let persisted = checks
+        .iter()
+        .find(|c| c["name"] == "secret_scan")
+        .expect("check secret_scan persistido");
+    assert_eq!(persisted["passed"], serde_json::json!(true));
+    assert_eq!(
+        persisted["evidence"]["commit"],
+        serde_json::json!(saved_sha)
+    );
+    assert_eq!(
+        persisted["evidence"]["base_commit"],
+        serde_json::json!(base_sha)
+    );
 }
 
 /// 4. Secreto de `secret_values` en archivo sin seguimiento (commit de foto) → bloquea con
@@ -379,13 +430,17 @@ async fn publish_credential_detects_snapshot_and_secret_values(pool: PgPool) {
     assert_eq!(tick.runs.len(), 1);
     let report = &tick.runs[0];
     assert_eq!(report.issue_state, Some(IssueState::Blocked));
-    assert_eq!(
-        report.secret_scan,
+    assert!(matches!(
+        &report.secret_scan,
         Some(SecretScanSummary::Detected {
-            classes: vec!["environment_value".to_owned()],
+            classes,
             total_findings: 1,
-        })
-    );
+            commit,
+            base_commit,
+        }) if classes == &vec!["environment_value".to_owned()]
+            && commit.len() == 40
+            && base_commit.len() == 40
+    ));
     assert_secret_absent_from_artifacts(&app, &traces_dir, issue_id, report, env_secret).await;
 }
 
