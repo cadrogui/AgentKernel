@@ -916,4 +916,13 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - Ningún rol real ni fixture tuvo que cambiar: hoy ningún rol de `roles/` declara credenciales. La consecuencia para el catálogo real (T-20) quedó en H58.
   - Sin cambios en archivos protegidos.
   - 7 tests nuevos. Validación del coordinador: lint y lint-arch en verde, `just test` 1439 pasados, 0 fallados, 46 ignorados; `just test-sandbox` 45 pasados, 0 fallados.
-- **Etapa 3, lo que sigue:** T-16a y T-16b (credencial de publicación y `push`), T-17a y T-17b (huellas y PR), T-18a y T-18b (verificación en dos fases), T-19 (repos permitidos en el ingress).
+- **T-16a, credencial de publicación en el broker (Gemini 4 Neon medio en una ronda; validó el coordinador; 2026-12-21):** commit `ed13182`, merge `a261d86`.
+  - Qué es: la emisión y la revocación del token con el que la plataforma va a publicar una rama. Nadie la llama todavía: el `push` es T-16b.
+  - Qué exige la base para emitirla (función `issue_publish_credential` y la guarda de `credentials_issued`): la verificación de esa corrida en curso (lease vivo e issue en `verifying`), que la corrida sea de un repo clonado por la plataforma (`runs.workspace_repo`), nunca R3, vida de 10 minutos como máximo, plataforma sin parar y hasta 6 emisiones por verificación.
+  - Revocación: `Broker::revoke_publish` al terminar de usarla (`publish_done`); si queda alguna vigente cuando se cierra la verificación, la base la revoca en la misma transacción.
+  - Durante la corrida no se puede pedir: el worker no arranca si un rol o un brazo de experimento la declara (en `credentials` o como `api_key_credential`), y `Broker::issue` la rechaza aunque Cedar se la conceda al rol.
+  - La guarda se redefinió desde su última versión; el diff contra ella es solo la rama nueva de publicación. Sin cambios en archivos protegidos.
+  - Pendiente que pasa a T-16b: que el broker ate la credencial al repo de la corrida (hoy emite por el camino de publicación cualquier credencial que Cedar le conceda al rol) y que arme el broker aunque ningún rol declare credenciales.
+  - Observación sin tarea: nada impide hoy que un rol declare en `credentials` la credencial de su `[merge]` o la del canary; convendría el mismo rechazo que para la de publicación. Para T-20: decidir si la política Cedar distingue el propósito de una credencial.
+  - 11 tests nuevos. Validación del coordinador: lint y lint-arch en verde, `just test` 1450 pasados, 0 fallados, 46 ignorados; `just test-sandbox` 45 pasados, 0 fallados.
+- **Etapa 3, lo que sigue:** T-16b (`push` desde el espejo), T-17a y T-17b (huellas y PR), T-18a y T-18b (verificación en dos fases), T-19 (repos permitidos en el ingress).
