@@ -160,10 +160,13 @@ pub async fn count_started_since(
     since: DateTime<Utc>,
 ) -> Result<i64, StoreError> {
     Ok(
-        // Las corridas cortadas por la cuota no cuentan para el tope diario (E4-S6).
+        // Las corridas cortadas por la cuota (E4-S6) o por parada de emergencia (ADR-0075 §5)
+        // no cuentan para el tope diario.
         sqlx::query_scalar(
             "SELECT count(*) FROM runs
-             WHERE started_at >= $1 AND driver_outcome IS DISTINCT FROM 'usage_limit'",
+             WHERE started_at >= $1
+               AND driver_outcome IS DISTINCT FROM 'usage_limit'
+               AND driver_outcome IS DISTINCT FROM 'platform_halted'",
         )
         .bind(since)
         .fetch_one(conn)
@@ -881,7 +884,8 @@ pub async fn settle_progress(
 }
 
 /// Progreso y resultado de una corrida terminada, para el breaker (E5-S3). Las cortadas por la
-/// cuota (`driver_outcome = usage_limit`) no llegan acá: no son culpa del agente (ADR-0035).
+/// cuota (`driver_outcome = usage_limit`, ADR-0035) o por parada de emergencia
+/// (`driver_outcome = platform_halted`, ADR-0075 §5) no llegan acá: no son culpa del agente.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunTrace {
     pub progressed: Option<bool>,
@@ -914,6 +918,7 @@ pub async fn recent_for_issue(
         "SELECT progressed, outcome::text AS outcome FROM runs
          WHERE issue_id = $1 AND ended_at IS NOT NULL AND ($2::timestamptz IS NULL OR started_at > $2)
            AND driver_outcome IS DISTINCT FROM 'usage_limit'
+           AND driver_outcome IS DISTINCT FROM 'platform_halted'
          ORDER BY started_at DESC, id DESC
          LIMIT $3",
     )
@@ -938,6 +943,7 @@ pub async fn recent_for_role(
         "SELECT progressed, outcome::text AS outcome FROM runs
          WHERE tenant_id = $1 AND role = $2 AND ended_at IS NOT NULL
            AND driver_outcome IS DISTINCT FROM 'usage_limit'
+           AND driver_outcome IS DISTINCT FROM 'platform_halted'
            AND ($3::timestamptz IS NULL OR started_at > $3)
          ORDER BY ended_at DESC, id DESC
          LIMIT $4",

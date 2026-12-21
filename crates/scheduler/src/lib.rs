@@ -55,6 +55,9 @@ pub use clock::{Clock, ManualClock};
 pub use declared::{AGENT_BLOCKED_OUTCOME, DeclaredNotice};
 pub use efficiency::DigestReport;
 pub use liveness::{NEEDS_HUMAN_OUTCOME, WorkerReport};
+
+/// `runs.driver_outcome` para corridas cortadas por la parada de emergencia (T-13a, ADR-0075 §5).
+pub const PLATFORM_HALTED_OUTCOME: &str = "platform_halted";
 pub use planning::{
     PLANNER_CONSUMER, PlanVerdict, PlannerConsumer, PlanningConfig, PlanningRecorded,
 };
@@ -274,6 +277,10 @@ pub enum JobOutcome {
     /// La cuota de la suscripción cortó la corrida (E4-S6, ADR-0033 §1): el job vuelve a la
     /// cola sin consumir intento ni contar para el breaker; lo retiene el hold del rol.
     QuotaDeferred,
+    /// La parada de emergencia cortó la corrida (T-13a, ADR-0075 §5): el job y el issue vuelven
+    /// a la cola sin consumir intento ni contar para el breaker; `job_dispatchable` los retiene
+    /// hasta que un humano reanude.
+    PlatformHalted,
     /// No se pudo guardar la rama del issue al espejo al cerrar la corrida (T-09b, ADR-0074 §4).
     /// Solo lo informa el worker: el cierre real es `finish_repo_save_failed`.
     RepoSaveFailed,
@@ -1009,6 +1016,23 @@ impl Scheduler {
                     transition,
                     RunEvent::Fail,
                     RunOutcome::InfraFailure,
+                    now,
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(finished);
+            }
+            JobOutcome::PlatformHalted => {
+                // Mismo patrón que `QuotaDeferred` (T-13a, ADR-0075 §5): vuelve a `queued` sin
+                // sumar intento ni breaker, con corrida `cancelled` (`driver_outcome = platform_halted`).
+                jobs::supersede_queued(&mut tx, job.issue_id, Some(job.id)).await?;
+                let transition = jobs::release(&mut tx, job.id, JobEvent::Defer).await?;
+                let finished = end_run(
+                    &mut tx,
+                    &job,
+                    transition,
+                    RunEvent::Fail,
+                    RunOutcome::Cancelled,
                     now,
                 )
                 .await?;
