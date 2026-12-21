@@ -106,6 +106,7 @@ pub enum BlockReasonDto {
     ModelUnavailable,
     RepoUnavailable,
     RepoSaveFailed,
+    SecretDetected,
 }
 
 impl From<BlockReason> for BlockReasonDto {
@@ -124,6 +125,7 @@ impl From<BlockReason> for BlockReasonDto {
             BlockReason::ModelUnavailable => Self::ModelUnavailable,
             BlockReason::RepoUnavailable => Self::RepoUnavailable,
             BlockReason::RepoSaveFailed => Self::RepoSaveFailed,
+            BlockReason::SecretDetected => Self::SecretDetected,
         }
     }
 }

@@ -16,6 +16,7 @@ mod merge;
 pub mod model_router;
 pub mod repo;
 pub mod repo_save;
+pub mod secret_scan;
 pub mod skills;
 pub mod spool;
 pub mod tools;
@@ -324,6 +325,22 @@ pub struct RunReport {
     pub tool_job: Option<Uuid>,
     /// Commit que quedó en `refs/heads/ak/issue-<id>` del espejo al cerrar la corrida (T-09b).
     pub saved_commit: Option<String>,
+    /// Resultado resumido del escaneo de secretos previo a publicar (T-14, ADR-0074 §5.2).
+    /// `None` si el escaneo no aplicó (sin repo o sin `publish_credential`) o no llegó a correr.
+    pub secret_scan: Option<SecretScanSummary>,
+}
+
+/// Resultado resumido del escaneo previo a publicar en [`RunReport`]. Nunca incluye contenido.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretScanSummary {
+    Clean,
+    Detected {
+        classes: Vec<String>,
+        total_findings: usize,
+    },
+    Failed {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2922,6 +2939,7 @@ impl Worker {
             approval_id: None,
             tool_job: None,
             saved_commit,
+            secret_scan: None,
         };
         if lease_lost {
             tracing::warn!(run_id = %lease.run_id, "lease perdido: corrida abortada, el job queda para el reaper");
@@ -3143,12 +3161,88 @@ impl Worker {
                     &base_pins,
                 )
                 .await;
+            if !lost.is_cancelled() && halt_cancel.is_cancelled() {
+                drop(halt_watch);
+                drop(heartbeat);
+                return self.finish_verification_halted(&lease, report).await;
+            }
+            let mut verdict = verdict?;
+            // Paso previo a publicar (T-14, ADR-0074 §5.2): corre tras los verificadores locales
+            // en verde y antes de cerrar la verificación, solo si la corrida tiene
+            // `workspace_repo` y ese repo declara `publish_credential`. T-18a moverá este paso
+            // entre los verificadores locales y `push`/remotos.
+            let mut secret_block: Option<secret_scan::ScanReport> = None;
+            let mut scan_cancelled = false;
+            if verdict.passed && !lost.is_cancelled() && !halt_cancel.is_cancelled() {
+                match self
+                    .pre_publish_secret_scan(
+                        &lease,
+                        workspace_repo.as_deref(),
+                        &secret_values,
+                        &halt_cancel,
+                    )
+                    .await
+                {
+                    PrePublishScan::Skipped => {}
+                    PrePublishScan::Clean => {
+                        report.secret_scan = Some(SecretScanSummary::Clean);
+                    }
+                    PrePublishScan::Found(scan_report) => {
+                        let classes: Vec<String> = scan_report
+                            .classes
+                            .iter()
+                            .map(|c| c.as_str().to_owned())
+                            .collect();
+                        report.secret_scan = Some(SecretScanSummary::Detected {
+                            classes,
+                            total_findings: scan_report.total_findings,
+                        });
+                        verdict = verdict.with_check(secret_scan_found_check(&scan_report));
+                        secret_block = Some(scan_report);
+                    }
+                    PrePublishScan::Cancelled => {
+                        scan_cancelled = true;
+                    }
+                    PrePublishScan::Failed { repo, branch, code } => {
+                        report.secret_scan = Some(SecretScanSummary::Failed {
+                            reason: code.to_owned(),
+                        });
+                        verdict =
+                            verdict.with_check(secret_scan_failed_check(&repo, &branch, code));
+                    }
+                }
+            }
             drop(halt_watch);
             drop(heartbeat);
             if !lost.is_cancelled() && halt_cancel.is_cancelled() {
+                return self.finish_verification_halted(&lease, report).await;
+            }
+            if scan_cancelled && lost.is_cancelled() {
+                tracing::warn!(
+                    run_id = %lease.run_id,
+                    issue_id = %lease.issue_id,
+                    "verificación interrumpida por pérdida de lease durante el escaneo previo a publicar"
+                );
+                report.lease_lost = true;
+                report.verdict = Some(verdict);
+                return Ok(report);
+            }
+            if let Some(scan_report) = secret_block {
+                let classes: Vec<String> = scan_report
+                    .classes
+                    .iter()
+                    .map(|c| c.as_str().to_owned())
+                    .collect();
                 let state = match self
                     .scheduler
-                    .abort_verification_for_halt(lease.run_id, lease.issue_id)
+                    .block_verification_secret_detected(
+                        lease.run_id,
+                        lease.issue_id,
+                        &verdict.to_json(),
+                        &scan_report.repo,
+                        &classes,
+                        scan_report.total_findings,
+                    )
                     .await
                 {
                     Ok(state) => state,
@@ -3156,9 +3250,10 @@ impl Worker {
                         tracing::warn!(
                             run_id = %lease.run_id,
                             issue_id = %lease.issue_id,
-                            "verificación cortada por parada pero el lease ya se había perdido"
+                            "verificación cerrada por el reaper: el bloqueo por secreto tardío se descarta"
                         );
                         report.lease_lost = true;
+                        report.verdict = Some(verdict);
                         return Ok(report);
                     }
                     Err(err) => return Err(err.into()),
@@ -3166,13 +3261,29 @@ impl Worker {
                 tracing::warn!(
                     run_id = %lease.run_id,
                     issue_id = %lease.issue_id,
+                    repo = %scan_report.repo,
+                    branch = %scan_report.branch,
+                    classes = ?classes,
+                    total_findings = scan_report.total_findings,
                     issue_state = ?state,
-                    "verificación interrumpida por parada de emergencia: issue devuelto a queued"
+                    "escaneo previo a publicar detectó secretos: issue bloqueado sin publicar"
                 );
+                if let Some(memory_run) = &memory_run
+                    && let Some(draft) = memory::verdict(&verdict)
+                {
+                    self.store_memory(
+                        &lease,
+                        issue.correlation_id,
+                        &memory_run.project,
+                        vec![("verdict".to_owned(), draft)],
+                        None,
+                    )
+                    .await;
+                }
                 report.issue_state = Some(state);
+                report.verdict = Some(verdict);
                 return Ok(report);
             }
-            let mut verdict = verdict?;
             // Solo un issue creado por el consumidor `planner` aplica un plan; otro issue del
             // rol se verifica como cualquiera.
             let planning_issue = self.is_planner(&lease.role) && {
@@ -3300,6 +3411,125 @@ impl Worker {
             report.verdict = Some(verdict);
         }
         Ok(report)
+    }
+
+    async fn finish_verification_halted(
+        &self,
+        lease: &Lease,
+        mut report: RunReport,
+    ) -> Result<RunReport, WorkerError> {
+        let state = match self
+            .scheduler
+            .abort_verification_for_halt(lease.run_id, lease.issue_id)
+            .await
+        {
+            Ok(state) => state,
+            Err(SchedulerError::VerificationLost { .. }) => {
+                tracing::warn!(
+                    run_id = %lease.run_id,
+                    issue_id = %lease.issue_id,
+                    "verificación cortada por parada pero el lease ya se había perdido"
+                );
+                report.lease_lost = true;
+                return Ok(report);
+            }
+            Err(err) => return Err(err.into()),
+        };
+        tracing::warn!(
+            run_id = %lease.run_id,
+            issue_id = %lease.issue_id,
+            issue_state = ?state,
+            "verificación interrumpida por parada de emergencia: issue devuelto a queued"
+        );
+        report.issue_state = Some(state);
+        Ok(report)
+    }
+
+    /// Paso previo a publicar (T-14, ADR-0074 §5.2): escanea la rama `ak/issue-<id>` en el espejo
+    /// bare del host únicamente si la corrida tiene `workspace_repo` y ese repo declara
+    /// `publish_credential` en el registro.
+    async fn pre_publish_secret_scan(
+        &self,
+        lease: &Lease,
+        workspace_repo: Option<&str>,
+        secret_values: &SandboxEnv,
+        cancel: &CancelFlag,
+    ) -> PrePublishScan {
+        let Some(repo_name) = workspace_repo else {
+            return PrePublishScan::Skipped;
+        };
+        let Some(entry) = self.config.repos.get(repo_name).cloned() else {
+            return PrePublishScan::Skipped;
+        };
+        if entry.publish_credential.is_none() {
+            return PrePublishScan::Skipped;
+        }
+        let branch = repo::issue_branch_name(lease.issue_id);
+        let Some(repos_dir) = self.config.repos_dir.clone() else {
+            tracing::error!(
+                run_id = %lease.run_id,
+                repo = %repo_name,
+                "AK_REPOS_DIR ausente al ejecutar el escaneo previo a publicar"
+            );
+            return PrePublishScan::Failed {
+                repo: repo_name.to_owned(),
+                branch,
+                code: "repos_dir_missing",
+            };
+        };
+        let issue_id = lease.issue_id;
+        let secrets = secret_values.clone();
+        let timeout = self.config.repo_git_timeout;
+        let cancel_flag = cancel.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let req = secret_scan::ScanRequest {
+                repos_dir: &repos_dir,
+                entry: &entry,
+                issue_id,
+                secrets: &secrets,
+                timeout,
+                limits: secret_scan::ScanLimits::default(),
+                cancel: Some(&cancel_flag),
+            };
+            secret_scan::scan_branch(&req)
+        })
+        .await;
+        match outcome {
+            Ok(Ok(secret_scan::ScanOutcome::Clean)) => PrePublishScan::Clean,
+            Ok(Ok(secret_scan::ScanOutcome::Found(scan_report))) => {
+                PrePublishScan::Found(scan_report)
+            }
+            Ok(Err(secret_scan::ScanError::Cancelled)) => PrePublishScan::Cancelled,
+            Ok(Err(err)) => {
+                let code = err.code();
+                tracing::warn!(
+                    run_id = %lease.run_id,
+                    issue_id = %lease.issue_id,
+                    repo = %repo_name,
+                    branch = %branch,
+                    reason = code,
+                    "escaneo previo a publicar no pudo completarse (falla cerrado)"
+                );
+                PrePublishScan::Failed {
+                    repo: repo_name.to_owned(),
+                    branch,
+                    code,
+                }
+            }
+            Err(_) => {
+                tracing::error!(
+                    run_id = %lease.run_id,
+                    issue_id = %lease.issue_id,
+                    repo = %repo_name,
+                    "pánico en spawn_blocking del escaneo previo a publicar (falla cerrado)"
+                );
+                PrePublishScan::Failed {
+                    repo: repo_name.to_owned(),
+                    branch,
+                    code: "scan_panicked",
+                }
+            }
+        }
     }
 
     /// Verificadores de la corrida (E8-S1, ADR-0042): los del rol, el comando del issue (o el
@@ -4381,6 +4611,7 @@ impl Worker {
             approval_id: None,
             tool_job: None,
             saved_commit: None,
+            secret_scan: None,
         };
         match self.scheduler.finish(lease, job_outcome).await {
             Ok(finished) => {
@@ -5410,6 +5641,47 @@ fn head_ref_from(pushes: &[verifications::AgentPush]) -> HeadRef {
         [push] => HeadRef::Pushed(push.after.clone()),
         many => HeadRef::Ambiguous(many.iter().map(|p| p.git_ref.clone()).collect()),
     }
+}
+
+enum PrePublishScan {
+    Skipped,
+    Clean,
+    Found(secret_scan::ScanReport),
+    Cancelled,
+    Failed {
+        repo: String,
+        branch: String,
+        code: &'static str,
+    },
+}
+
+fn secret_scan_found_check(report: &secret_scan::ScanReport) -> CheckResult {
+    CheckResult::fail(
+        "secret_scan",
+        "secret_scan",
+        FailReason::SecretDetected,
+        serde_json::json!({
+            "repo": report.repo,
+            "branch": report.branch,
+            "classes": report.classes,
+            "total_findings": report.total_findings,
+            "truncated": report.truncated,
+            "findings": report.findings,
+        }),
+    )
+}
+
+fn secret_scan_failed_check(repo: &str, branch: &str, code: &str) -> CheckResult {
+    CheckResult::fail(
+        "secret_scan",
+        "secret_scan",
+        FailReason::SecretScanFailed,
+        serde_json::json!({
+            "repo": repo,
+            "branch": branch,
+            "error": code,
+        }),
+    )
 }
 
 #[cfg(test)]

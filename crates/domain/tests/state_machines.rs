@@ -62,6 +62,7 @@ const ISSUE_EDGES: &[(I, IE, I)] = &[
     (I::Verifying, IE::AttemptsExhausted, I::Failed),
     (I::Verifying, IE::PendingEvents, I::Queued),
     (I::Verifying, IE::PendingEventsExhausted, I::Blocked),
+    (I::Verifying, IE::Block, I::Blocked),
     (I::Queued, IE::Pause, I::Paused),
     (I::Leased, IE::Pause, I::Paused),
     (I::Leased, IE::Block, I::Blocked),

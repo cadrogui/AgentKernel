@@ -57,3 +57,4 @@ uuid = { workspace = true, features = ["v7"] }
 tempfile = { workspace = true }
 axum = { workspace = true }
 futures-util = { workspace = true }
+tracing-subscriber = { workspace = true }

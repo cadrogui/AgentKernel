@@ -4679,7 +4679,8 @@
           "tool_limit",
           "model_unavailable",
           "repo_unavailable",
-          "repo_save_failed"
+          "repo_save_failed",
+          "secret_detected"
         ]
       },
       "Budget": {
