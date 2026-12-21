@@ -167,6 +167,9 @@ pub enum RequeueReason {
     /// La herramienta larga que pidió la corrida anterior terminó (E3-S4, ADR-0057). Solo lo
     /// pone la base (`complete_tool_job` y los vencimientos).
     ToolCompleted,
+    /// La verificación de la corrida anterior se cortó por parada de emergencia (T-13b,
+    /// ADR-0075 §5). Solo lo pone la base (`abort_verification_for_halt`).
+    PlatformHalted,
 }
 
 impl RequeueReason {
@@ -177,6 +180,7 @@ impl RequeueReason {
             Self::Reset => "reset",
             Self::Reopen => "reopen",
             Self::ToolCompleted => "tool_completed",
+            Self::PlatformHalted => "platform_halted",
         }
     }
 
@@ -187,6 +191,7 @@ impl RequeueReason {
             "reset" => Self::Reset,
             "reopen" => Self::Reopen,
             "tool_completed" => Self::ToolCompleted,
+            "platform_halted" => Self::PlatformHalted,
             _ => {
                 return Err(StoreError::Corrupt {
                     column: "requeue_reason",
@@ -443,6 +448,11 @@ pub async fn apply(
     if issue.state == IssueState::AwaitingTool && event == IssueEvent::Block {
         return Err(StoreError::Invalid(
             "salir de awaiting_tool es de la herramienta: tool_jobs::complete_save_failed",
+        ));
+    }
+    if issue.state == IssueState::Verifying && event == IssueEvent::ReleaseLease {
+        return Err(StoreError::Invalid(
+            "salir de verifying por parada es de verifications::abort_for_halt",
         ));
     }
     let event = enforce_caps(&issue, event);

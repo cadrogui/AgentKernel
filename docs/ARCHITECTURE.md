@@ -226,7 +226,7 @@ stateDiagram-v2
   awaiting_tool --> queued: la herramienta terminó, venció o se perdió
   awaiting_tool --> blocked: falla al guardar la rama del issue (repo_save_failed, ADR-0074)
   verifying --> done: verificadores ok
-  verifying --> queued: falla recuperable o eventos nuevos durante la corrida
+  verifying --> queued: falla recuperable, eventos nuevos durante la corrida o parada de emergencia (ReleaseLease, ADR-0075)
   verifying --> failed: intentos agotados
   verifying --> blocked: reentradas por eventos pendientes agotadas
   verifying --> merging: verificadores ok y el rol mergea solo (E8-S5)

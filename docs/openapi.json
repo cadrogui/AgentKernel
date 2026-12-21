@@ -6513,7 +6513,8 @@
           "recoverable_failure",
           "reset",
           "reopen",
-          "tool_completed"
+          "tool_completed",
+          "platform_halted"
         ]
       },
       "RiskClass": {

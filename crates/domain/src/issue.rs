@@ -33,7 +33,8 @@ pub enum IssueEvent {
     Lease,
     /// leased → verifying: la corrida terminó (bien o mal; deciden los verificadores).
     RunFinished,
-    /// leased → queued: el lease venció o el job se canceló (ADR-0014, ampliación E0-S3).
+    /// leased | verifying → queued: el lease venció, el job se canceló o la verificación se
+    /// cortó por parada de emergencia (ADR-0014, ampliación E0-S3, ADR-0075 §5).
     ReleaseLease,
     /// leased → waiting_approval: la corrida pidió una acción R3 y salió.
     RequestApproval,
@@ -108,9 +109,9 @@ impl StateMachine for IssueState {
                 | AwaitingTool | Done | Failed => None,
             },
             IssueEvent::ReleaseLease => match self {
-                Leased => Some(Queued),
-                Open | Queued | Verifying | WaitingApproval | Blocked | Paused | Merging
-                | AwaitingTool | Done | Failed => None,
+                Leased | Verifying => Some(Queued),
+                Open | Queued | WaitingApproval | Blocked | Paused | Merging | AwaitingTool
+                | Done | Failed => None,
             },
             IssueEvent::RequestApproval => match self {
                 Leased => Some(WaitingApproval),

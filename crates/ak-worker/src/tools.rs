@@ -17,8 +17,8 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ak_domain::{RunId, ToolJobId};
-use ak_drivers::{Invocation, Launcher, Mount, SandboxEnv, SandboxHandle};
+use ak_domain::{RunId, TenantId, ToolJobId};
+use ak_drivers::{CancelFlag, Invocation, Launcher, Mount, SandboxEnv, SandboxHandle};
 use ak_policy::repos::RepoRegistry;
 use ak_scheduler::Scheduler;
 use ak_store::objects::ObjectStore;
@@ -68,6 +68,8 @@ pub(crate) struct ToolContext {
     pub repos: RepoRegistry,
     pub repos_dir: Option<PathBuf>,
     pub repo_git_timeout: Duration,
+    /// Intervalo de sondeo de parada de emergencia para herramientas en curso (ADR-0075 §5).
+    pub halt_poll_interval: Duration,
 }
 
 /// Herramientas de este worker en curso.
@@ -108,11 +110,52 @@ impl ToolRunner {
                 return 0;
             }
         };
-        let candidates: Vec<ToolJobRecord> = queued
-            .into_iter()
-            .filter(|j| j.state == ToolJobState::Queued && !self.running.contains_key(&j.id))
-            .take(free)
-            .collect();
+        // Filtramos los tenants parados ANTES de tomar cupos (`free`) y ANTES de sacar de
+        // `self.pending`: una herramienta retenida ni consume cupo de otros tenants ni pierde su
+        // comando en memoria al reanudar (T-13b, ADR-0075 §5).
+        let mut halted_tenants: HashMap<TenantId, bool> = HashMap::new();
+        let mut candidates: Vec<ToolJobRecord> = Vec::new();
+        for job in queued {
+            if candidates.len() >= free {
+                break;
+            }
+            if job.state != ToolJobState::Queued || self.running.contains_key(&job.id) {
+                continue;
+            }
+            let halted = match halted_tenants.get(&job.tenant_id) {
+                Some(&h) => h,
+                None => {
+                    let h = match ctx.pool.acquire().await {
+                        Ok(mut conn) => {
+                            ak_store::platform_halts::is_halted(&mut conn, job.tenant_id)
+                                .await
+                                .unwrap_or_else(|err| {
+                                    tracing::error!(
+                                        tenant_id = %job.tenant_id,
+                                        error = %err,
+                                        "herramientas: no se pudo consultar la parada de emergencia; se omite el arranque"
+                                    );
+                                    true
+                                })
+                        }
+                        Err(err) => {
+                            tracing::error!(
+                                tenant_id = %job.tenant_id,
+                                error = %err,
+                                "herramientas: sin conexión para consultar la parada de emergencia; se omite el arranque"
+                            );
+                            true
+                        }
+                    };
+                    halted_tenants.insert(job.tenant_id, h);
+                    h
+                }
+            };
+            if halted {
+                continue;
+            }
+            candidates.push(job);
+        }
         let mut started = 0;
         for mut job in candidates {
             // Sin el comando en memoria no hay qué correr (la base guarda el redactado): se
@@ -170,10 +213,18 @@ async fn run(ctx: ToolContext, job: ToolJobRecord, redactor: SandboxEnv) {
     }
     .unwrap_or(job.run_id);
     let handle_slot: Arc<Mutex<Option<SandboxHandle>>> = Arc::new(Mutex::new(None));
+    let halt_cancel = CancelFlag::new();
+    let halt_watch = crate::AbortOnDrop(tokio::spawn(crate::halt_watch_loop(
+        ctx.pool.clone(),
+        job.tenant_id,
+        ctx.halt_poll_interval,
+        halt_cancel.clone(),
+    )));
     let exec_ctx = ctx.clone();
     let exec_job = job.clone();
     let exec_redactor = redactor.clone();
     let exec_handle = Arc::clone(&handle_slot);
+    let exec_cancel = halt_cancel.clone();
     let (executed, panicked) = match tokio::task::spawn_blocking(move || {
         execute(
             &exec_ctx,
@@ -181,6 +232,7 @@ async fn run(ctx: ToolContext, job: ToolJobRecord, redactor: SandboxEnv) {
             owner_run,
             &exec_redactor,
             &exec_handle,
+            &exec_cancel,
         )
     })
     .await
@@ -191,6 +243,8 @@ async fn run(ctx: ToolContext, job: ToolJobRecord, redactor: SandboxEnv) {
             true,
         ),
     };
+    drop(halt_watch);
+    let halted = halt_cancel.is_cancelled();
     // Antes de guardar la rama, confirmamos que el contenedor o grupo de procesos de la
     // herramienta murió (mismo criterio que en `run_job`): nadie puede seguir escribiendo el
     // directorio mientras se toma la foto.
@@ -242,15 +296,26 @@ async fn run(ctx: ToolContext, job: ToolJobRecord, redactor: SandboxEnv) {
     let mut save_failure: Option<(String, &'static str)> = None;
     if let Some(repo_name) = workspace_repo {
         if sandbox_still_alive {
-            tracing::error!(
-                tool_job = %job.id,
-                run_id = %job.run_id,
-                issue_id = %job.issue_id,
-                repo = %repo_name,
-                code = "sandbox_still_alive",
-                "el sandbox de la herramienta no se confirmó muerto: no se guarda la rama del issue"
-            );
-            save_failure = Some((repo_name, "sandbox_still_alive"));
+            if halted {
+                tracing::warn!(
+                    tool_job = %job.id,
+                    run_id = %job.run_id,
+                    issue_id = %job.issue_id,
+                    repo = %repo_name,
+                    code = "sandbox_still_alive",
+                    "herramienta cortada por parada: el sandbox no se confirmó muerto, se omite el guardado de la rama"
+                );
+            } else {
+                tracing::error!(
+                    tool_job = %job.id,
+                    run_id = %job.run_id,
+                    issue_id = %job.issue_id,
+                    repo = %repo_name,
+                    code = "sandbox_still_alive",
+                    "el sandbox de la herramienta no se confirmó muerto: no se guarda la rama del issue"
+                );
+                save_failure = Some((repo_name, "sandbox_still_alive"));
+            }
         } else if let (Some(entry), Some(repos_dir)) =
             (ctx.repos.get(&repo_name).cloned(), ctx.repos_dir.clone())
         {
@@ -261,7 +326,11 @@ async fn run(ctx: ToolContext, job: ToolJobRecord, redactor: SandboxEnv) {
             let workdir = RunPaths::new(&ctx.workspaces, owner_run).workdir;
             let issue_id = job.issue_id;
             let run_id = job.run_id;
-            let timeout = ctx.repo_git_timeout;
+            let timeout = if halted {
+                ctx.repo_git_timeout.min(crate::HALT_REPO_SAVE_CAP)
+            } else {
+                ctx.repo_git_timeout
+            };
             let saved = tokio::task::spawn_blocking(move || {
                 let req = repo_save::SaveRequest {
                     repos_dir: &repos_dir,
@@ -293,30 +362,64 @@ async fn run(ctx: ToolContext, job: ToolJobRecord, redactor: SandboxEnv) {
                 Ok(Err(err)) => {
                     let code = err.code();
                     let detail = redactor.redact(&err.to_string());
-                    tracing::error!(
-                        tool_job = %job.id,
-                        run_id = %job.run_id,
-                        issue_id = %job.issue_id,
-                        repo = %repo_name,
-                        code,
-                        error = %detail,
-                        "no se pudo guardar la rama del issue tras herramienta larga"
-                    );
-                    save_failure = Some((repo_name, code));
+                    if halted {
+                        // Mejor esfuerzo tras parada (ADR-0075 §5): nunca `complete_tool_job_save_failed`.
+                        tracing::warn!(
+                            tool_job = %job.id,
+                            run_id = %job.run_id,
+                            issue_id = %job.issue_id,
+                            repo = %repo_name,
+                            code,
+                            error = %detail,
+                            "herramienta cortada por parada: falló el guardado de rama de mejor esfuerzo, se omite"
+                        );
+                    } else {
+                        tracing::error!(
+                            tool_job = %job.id,
+                            run_id = %job.run_id,
+                            issue_id = %job.issue_id,
+                            repo = %repo_name,
+                            code,
+                            error = %detail,
+                            "no se pudo guardar la rama del issue tras herramienta larga"
+                        );
+                        save_failure = Some((repo_name, code));
+                    }
                 }
                 Err(err) => {
-                    tracing::error!(
-                        tool_job = %job.id,
-                        run_id = %job.run_id,
-                        issue_id = %job.issue_id,
-                        repo = %repo_name,
-                        code = "save_panicked",
-                        error = %err,
-                        "la tarea de guardado de rama tras herramienta larga entró en pánico"
-                    );
-                    save_failure = Some((repo_name, "save_panicked"));
+                    if halted {
+                        tracing::warn!(
+                            tool_job = %job.id,
+                            run_id = %job.run_id,
+                            issue_id = %job.issue_id,
+                            repo = %repo_name,
+                            code = "save_panicked",
+                            error = %err,
+                            "herramienta cortada por parada: pánico en el guardado de rama de mejor esfuerzo, se omite"
+                        );
+                    } else {
+                        tracing::error!(
+                            tool_job = %job.id,
+                            run_id = %job.run_id,
+                            issue_id = %job.issue_id,
+                            repo = %repo_name,
+                            code = "save_panicked",
+                            error = %err,
+                            "la tarea de guardado de rama tras herramienta larga entró en pánico"
+                        );
+                        save_failure = Some((repo_name, "save_panicked"));
+                    }
                 }
             }
+        } else if halted {
+            tracing::warn!(
+                tool_job = %job.id,
+                run_id = %job.run_id,
+                issue_id = %job.issue_id,
+                repo = %repo_name,
+                code = "repo_not_registered",
+                "herramienta cortada por parada: repositorio ausente para guardado de mejor esfuerzo, se omite"
+            );
         } else {
             tracing::error!(
                 tool_job = %job.id,
@@ -427,6 +530,7 @@ fn execute(
     workdir: RunId,
     redactor: &SandboxEnv,
     handle_slot: &Mutex<Option<SandboxHandle>>,
+    halt_cancel: &CancelFlag,
 ) -> Executed {
     let run_paths = RunPaths::new(&ctx.workspaces, job.run_id);
     let owner_paths = RunPaths::new(&ctx.workspaces, workdir);
@@ -523,11 +627,19 @@ fn execute(
             buf
         })
     });
+    enum ToolStop {
+        Exited(std::process::ExitStatus),
+        TimedOut,
+        Halted,
+    }
     let deadline = Instant::now() + timeout;
-    let status = loop {
+    let stop = loop {
+        if halt_cancel.is_cancelled() {
+            break ToolStop::Halted;
+        }
         match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() >= deadline => break None,
+            Ok(Some(status)) => break ToolStop::Exited(status),
+            Ok(None) if Instant::now() >= deadline => break ToolStop::TimedOut,
             Ok(None) => std::thread::sleep(POLL),
             Err(e) => {
                 ctx.launcher.kill(&handle);
@@ -538,7 +650,7 @@ fn execute(
             }
         }
     };
-    if status.is_none() {
+    if !matches!(stop, ToolStop::Exited(_)) {
         ctx.launcher.kill(&handle);
         let _ = child.kill();
         let _ = child.wait();
@@ -565,13 +677,18 @@ fn execute(
     let summary_file = read_regular(&dir.join("summary.txt"), MAX_SUMMARY_FILE_BYTES);
     let recall_hint = read_regular(&dir.join("recall_hint"), 256)
         .map(|b| String::from_utf8_lossy(&b).into_owned());
-    let (state, exit_code, detail) = match status {
-        None => (
+    let (state, exit_code, detail) = match stop {
+        ToolStop::Halted => (
+            ToolJobState::Lost,
+            None,
+            Some("interrumpida por parada de emergencia".to_owned()),
+        ),
+        ToolStop::TimedOut => (
             ToolJobState::TimedOut,
             None,
             Some(format!("venció el plazo de {} s", timeout.as_secs())),
         ),
-        Some(status) => match (status.code(), &log) {
+        ToolStop::Exited(status) => match (status.code(), &log) {
             // Docker no llegó a correr el script (imagen, montaje, nombre ocupado).
             (Some(125), None) | (None, None) => (
                 ToolJobState::Failed,

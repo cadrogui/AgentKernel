@@ -53,6 +53,7 @@ const ISSUE_EDGES: &[(I, IE, I)] = &[
     (I::Queued, IE::Lease, I::Leased),
     (I::Leased, IE::RunFinished, I::Verifying),
     (I::Leased, IE::ReleaseLease, I::Queued),
+    (I::Verifying, IE::ReleaseLease, I::Queued),
     (I::Leased, IE::RequestApproval, I::WaitingApproval),
     (I::WaitingApproval, IE::ApprovalGranted, I::Queued),
     (I::WaitingApproval, IE::ApprovalDenied, I::Blocked),

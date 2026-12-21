@@ -137,6 +137,7 @@ pub enum RequeueReasonDto {
     Reset,
     Reopen,
     ToolCompleted,
+    PlatformHalted,
 }
 
 impl From<RequeueReason> for RequeueReasonDto {
@@ -147,6 +148,7 @@ impl From<RequeueReason> for RequeueReasonDto {
             RequeueReason::Reset => Self::Reset,
             RequeueReason::Reopen => Self::Reopen,
             RequeueReason::ToolCompleted => Self::ToolCompleted,
+            RequeueReason::PlatformHalted => Self::PlatformHalted,
         }
     }
 }
