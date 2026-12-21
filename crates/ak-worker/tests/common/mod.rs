@@ -366,3 +366,34 @@ pub async fn decide_as_human(
     .await
     .unwrap()
 }
+
+/// Toma el candado exclusivo de un repo en tests reintentando ante `WouldBlock` hasta `timeout`.
+///
+/// En macOS, un `Command::spawn` concurrente de otro hilo del mismo binario de test puede
+/// duplicar momentáneamente el descriptor del candado antes de que el hijo ejecute `exec`
+/// (donde se cierran los `O_CLOEXEC`), dejando el `flock` retenido unos microsegundos después
+/// de que la operación previa soltó su `File`.
+pub fn acquire_repo_lock_for_test(lock_path: &Path, timeout: Duration) -> std::fs::File {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .unwrap_or_else(|e| panic!("abrir candado {}: {e}", lock_path.display()));
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return file,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "venció {timeout:?} esperando el candado {}",
+                    lock_path.display()
+                );
+                std::thread::yield_now();
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                panic!("tomar candado {}: {e}", lock_path.display());
+            }
+        }
+    }
+}

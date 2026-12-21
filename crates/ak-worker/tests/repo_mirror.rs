@@ -3,8 +3,10 @@
 //! Todos los repos de origen se arman desde Rust en un directorio temporal con `git` real
 //! del host y entorno endurecido (sin depender de `~/.gitconfig` ni salir a la red).
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{OpenOptions, Permissions};
+use std::fs::Permissions;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -595,12 +597,7 @@ fn per_repo_lock_serializes_concurrent_calls_and_times_out_when_held() {
     );
 
     let lock_path = repos_dir.join("acme").join("demo.lock");
-    let lock_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .unwrap();
-    lock_file.try_lock().unwrap();
+    let lock_file = common::acquire_repo_lock_for_test(&lock_path, DEFAULT_TIMEOUT);
 
     let err = ensure_mirror(&repos_dir, &entry, Duration::from_millis(150)).unwrap_err();
     assert!(

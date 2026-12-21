@@ -7,7 +7,7 @@
 mod common;
 
 use std::collections::BTreeSet;
-use std::fs::{OpenOptions, Permissions};
+use std::fs::Permissions;
 use std::io::Write;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
@@ -23,7 +23,7 @@ use ak_worker::repo::{
     ensure_mirror, issue_branch_name, maintain_mirror, maintain_mirror_with_git,
     parse_save_temp_run_id, sweep_save_temps,
 };
-use common::{ROLE, app_pool, issue, setup, worker};
+use common::{ROLE, acquire_repo_lock_for_test, app_pool, issue, setup, worker};
 use uuid::Uuid;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -400,12 +400,7 @@ fn sweep_save_temps_skips_when_repo_lock_is_held() {
     std::fs::create_dir_all(&save_dir).unwrap();
 
     // Otro proceso/hilo tiene el candado tomado.
-    let lock_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(owner_dir.join("demo.lock"))
-        .unwrap();
-    lock_file.try_lock().unwrap();
+    let lock_file = acquire_repo_lock_for_test(&owner_dir.join("demo.lock"), DEFAULT_TIMEOUT);
 
     let err =
         sweep_save_temps(&repos_dir, &entry, Duration::from_millis(120), |_| true).unwrap_err();
@@ -729,12 +724,7 @@ async fn worker_startup_lock_held_skips_locked_repo_and_continues_with_next_repo
     std::fs::create_dir_all(&temp_b).unwrap();
 
     // Tomamos el candado de `acme/a` antes de arrancar el worker.
-    let lock_a = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(owner_dir.join("a.lock"))
-        .unwrap();
-    lock_a.try_lock().unwrap();
+    let lock_a = acquire_repo_lock_for_test(&owner_dir.join("a.lock"), DEFAULT_TIMEOUT);
 
     let mut s = setup("success", None);
     s.config.repos = registry_from(&[("acme/a", &origin_a, "main"), ("acme/b", &origin_b, "main")]);
