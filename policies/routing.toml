@@ -454,6 +454,13 @@ action = "ignore"
 reason = "guardado de la rama del issue (ADR-0074 §4): el worker bloquea el issue en la base (repo_save_failed); el evento es solo auditoría; kind reservado"
 
 [[rule]]
+name = "repo-secret-detected"
+kind = "repo.secret_detected"
+source = "internal"
+action = "ignore"
+reason = "escaneo de secretos previo a publicar (ADR-0074 §5.2): el worker bloquea el issue en la base (secret_detected); el evento es solo auditoría"
+
+[[rule]]
 name = "memory"
 kind = "memory.*"
 source = "internal"
