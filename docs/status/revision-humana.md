@@ -4,7 +4,7 @@ Este documento reemplaza por completo la lista anterior; la versión vieja queda
 
 - **Fecha:** 2026-12-17. La lista llevaba sin tocarse desde el 2026-10-20.
 - **Quién resolvió:** un agente, por delegación de Mikel del 2026-12-17 ("revísalo y resuélvelo"). Cada ítem se verificó contra `main` (HEAD `14cca6e`) leyendo el código; no se corrieron tests, Docker ni `cargo`.
-- **Recuento (49 ítems el 2026-12-17):** `CERRADO` 3 · `DECIDIDO` 38 · `MIKEL` 8. **Al 2026-12-19 (56 ítems, con H35–H40 y D15):** `CERRADO` 7 · `DECIDIDO` 42 · `MIKEL` 7. **Con H41 y H42 (cierre de T-09b, 58 ítems):** `CERRADO` 8 · `DECIDIDO` 43 · `MIKEL` 7. **Con H40 implementado (cierre de T-09c):** `CERRADO` 9 · `DECIDIDO` 42 · `MIKEL` 7. **Con H43 (cierre de T-10a, 59 ítems):** `CERRADO` 9 · `DECIDIDO` 43 · `MIKEL` 7. **Con H44 y H45 (cierre de T-10b, 61 ítems):** `CERRADO` 10 · `DECIDIDO` 44 · `MIKEL` 7. **Con H46 (preparación de C-06, 62 ítems):** `CERRADO` 10 · `DECIDIDO` 44 · `MIKEL` 8. **Con H46 cerrado (T-10c, 62 ítems):** `CERRADO` 11 · `DECIDIDO` 44 · `MIKEL` 7. **Con H47 y H48 (T-10d y primera corrida de C-06, 64 ítems):** `CERRADO` 11 · `DECIDIDO` 46 · `MIKEL` 7. **Con H49, H50 y H51 (segunda corrida de C-06 y T-10e, 67 ítems):** `CERRADO` 11 · `DECIDIDO` 49 · `MIKEL` 7. **Con H49 y H50 implementados (T-10f):** `CERRADO` 13 · `DECIDIDO` 47 · `MIKEL` 7. **Con H52 (C-07a, 68 ítems):** `CERRADO` 13 · `DECIDIDO` 47 · `MIKEL` 8. **Con H44 cerrado y H53 (T-09e, 69 ítems):** `CERRADO` 14 · `DECIDIDO` 47 · `MIKEL` 8. **Con H42 cerrado (T-09d, 69 ítems):** `CERRADO` 15 · `DECIDIDO` 46 · `MIKEL` 8. **Con H54 (C-08, 70 ítems):** `CERRADO` 15 · `DECIDIDO` 47 · `MIKEL` 8. **Con H55 (T-11, 71 ítems):** `CERRADO` 15 · `DECIDIDO` 48 · `MIKEL` 8. Ya no queda nada «a ratificar»: Mikel delegó esas decisiones el 2026-12-19 (sección 2).
+- **Recuento (49 ítems el 2026-12-17):** `CERRADO` 3 · `DECIDIDO` 38 · `MIKEL` 8. **Al 2026-12-19 (56 ítems, con H35–H40 y D15):** `CERRADO` 7 · `DECIDIDO` 42 · `MIKEL` 7. **Con H41 y H42 (cierre de T-09b, 58 ítems):** `CERRADO` 8 · `DECIDIDO` 43 · `MIKEL` 7. **Con H40 implementado (cierre de T-09c):** `CERRADO` 9 · `DECIDIDO` 42 · `MIKEL` 7. **Con H43 (cierre de T-10a, 59 ítems):** `CERRADO` 9 · `DECIDIDO` 43 · `MIKEL` 7. **Con H44 y H45 (cierre de T-10b, 61 ítems):** `CERRADO` 10 · `DECIDIDO` 44 · `MIKEL` 7. **Con H46 (preparación de C-06, 62 ítems):** `CERRADO` 10 · `DECIDIDO` 44 · `MIKEL` 8. **Con H46 cerrado (T-10c, 62 ítems):** `CERRADO` 11 · `DECIDIDO` 44 · `MIKEL` 7. **Con H47 y H48 (T-10d y primera corrida de C-06, 64 ítems):** `CERRADO` 11 · `DECIDIDO` 46 · `MIKEL` 7. **Con H49, H50 y H51 (segunda corrida de C-06 y T-10e, 67 ítems):** `CERRADO` 11 · `DECIDIDO` 49 · `MIKEL` 7. **Con H49 y H50 implementados (T-10f):** `CERRADO` 13 · `DECIDIDO` 47 · `MIKEL` 7. **Con H52 (C-07a, 68 ítems):** `CERRADO` 13 · `DECIDIDO` 47 · `MIKEL` 8. **Con H44 cerrado y H53 (T-09e, 69 ítems):** `CERRADO` 14 · `DECIDIDO` 47 · `MIKEL` 8. **Con H42 cerrado (T-09d, 69 ítems):** `CERRADO` 15 · `DECIDIDO` 46 · `MIKEL` 8. **Con H54 (C-08, 70 ítems):** `CERRADO` 15 · `DECIDIDO` 47 · `MIKEL` 8. **Con H55 (T-11, 71 ítems):** `CERRADO` 15 · `DECIDIDO` 48 · `MIKEL` 8. **Con H56 y H57 (T-14, 73 ítems):** `CERRADO` 15 · `DECIDIDO` 50 · `MIKEL` 8. Ya no queda nada «a ratificar»: Mikel delegó esas decisiones el 2026-12-19 (sección 2).
 - **Estados:** `CERRADO` = ya está hecho en `main` o quedó obsoleto. `DECIDIDO` = decisión tomada por delegación; si implica cambios, hay una tarea derivada `RH-nn` (lista al final de la sección 4). `MIKEL` = solo él puede hacerlo.
 - **Nada de esto está implementado.** Las tareas `RH-nn` entran al plan de trabajo (`docs/status/plan-2026-12-17.md`, que las ordena y parte las grandes) después del visto bueno de Mikel. Las que tocan `policies/`, `roles/`, `infra/versions.toml` o `.github/CODEOWNERS` entran como PR que Mikel revisa (invariante 7).
 - **Todas las ramas que citaba la lista vieja están en `main`** (`e3s2`, `e6s3-e7s2`, `e7s6`, `e8s5`, `aprob-1020`, `deuda-1020`, `deuda-cache` y las demás). `e10s3` y `e5s4` solo tienen de más un commit de merge de `main` hacia la rama.
@@ -125,6 +125,8 @@ El 2026-12-19 Mikel pidió al coordinador revisar esta lista y decidir por su cu
 | H53 | Lo que un agente commitea bajo `.home/` no lo cuenta el verificador `diff` | DECIDIDO | T-14 / T-16b |
 | H54 | Decisiones del ADR-0075 (parada de emergencia) | DECIDIDO | T-11, T-12, T-13a, T-13b |
 | H55 | Regla `ignore` para `platform.*` en `policies/routing.toml` | DECIDIDO | T-11 |
+| H56 | Regla `ignore` para `repo.secret_detected` en `policies/routing.toml` | DECIDIDO | T-14 |
+| H57 | Lo que el escaneo previo a publicar no deja publicar | DECIDIDO | T-14 |
 | D15 | `policies/repos.toml.example` (registro de repos) | CERRADO | — |
 | H11 | Umbrales de cuota y Telegram | MIKEL | RH-12 |
 | H12 | Salida `needs_human` | DECIDIDO | — |
@@ -686,6 +688,37 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 - **Verificado (2026-12-21):** el commit `e315377` toca solo ese archivo; el test de cobertura pasa sobre las dos tablas.
 - **Cómo revertir:** `git revert e315377` (y quitar la regla de la copia de los tests, o el test de cobertura falla).
 - **Tarea:** T-11 (merge `796994c`).
+
+#### H56 · Regla `ignore` para `repo.secret_detected` en `policies/routing.toml` — DECIDIDO
+
+- **Qué es:** T-14 agregó una regla a la tabla de ruteo de producción (archivo protegido, invariante 7), mergeada tras la validación del coordinador bajo la autonomía del 2026-12-20:
+
+  ```toml
+  [[rule]]
+  name = "repo-secret-detected"
+  kind = "repo.secret_detected"
+  source = "internal"
+  action = "ignore"
+  reason = "escaneo de secretos previo a publicar (ADR-0074 §5.2): el worker bloquea el issue en la base (secret_detected); el evento es solo auditoría"
+  ```
+
+- **Efecto:** el evento de auditoría del escaneo no crea ni toca issues. Sin la regla, el test de cobertura de kinds falla. La misma regla está en la copia de los tests.
+- **Verificado (2026-12-21):** el commit `d6b2cbb` toca solo ese archivo.
+- **Cómo revertir:** `git revert d6b2cbb` (y quitar la regla de `crates/rules/fixtures/routing.toml`).
+- **Tarea:** T-14 (merge `3e0b792`).
+
+#### H57 · Lo que el escaneo previo a publicar no deja publicar — DECIDIDO
+
+- **Qué es:** el escaneo de T-14 falla cerrado, y eso tiene consecuencias sobre qué ramas va a poder publicar la plataforma cuando exista el `push` (T-16b). Hoy no afecta nada: ningún repo declara `publish_credential`.
+  1. **Binarios:** una rama que agrega o modifica cualquier archivo binario no se publica (tampoco un archivo de texto que el `.gitattributes` del repo marque como binario).
+  2. **Líneas largas:** una rama con una línea agregada de más de 64 KiB tampoco (minificados, datos en una sola línea).
+  3. **Secreto en la historia:** si un secreto quedó en algún commit de `ak/issue-<id>`, reabrir el issue no alcanza: el espejo no admite reescribir la rama y el escaneo lo vuelve a encontrar. Hace falta que una persona descarte esa rama del espejo o abandone el issue.
+  4. **Cabeceras raras:** un commit con cabeceras fuera de las normales (`encoding`, firma, otras) tampoco se publica. Un commit firmado con GPG dentro de la rama cae acá.
+  5. **Fallas de infraestructura:** si el escaneo no puede correr por un plazo vencido o un error de git, la verificación cierra como fallida y le consume un intento al issue.
+- **Decisión:** se acepta para empezar. Limceron es C y no debería necesitar binarios ni líneas de 64 KiB. Lo que queda anotado para tareas futuras: una forma de descartar la rama de un issue (punto 3) y no consumir intentos por fallas de infraestructura (punto 5).
+- **Para Mikel:** si el punto 1 o el 4 molestan en la práctica, se puede cambiar por escanear el contenido del binario o por admitir firmas, pero eso afloja el control; conviene decidirlo con datos de las primeras publicaciones.
+- **Cómo revertir:** es comportamiento del escáner (`crates/ak-worker/src/secret_scan.rs`); cambiar un tope o una regla es una tarea chica.
+- **Tarea:** T-14; seguimiento en T-16b.
 
 #### H11 · Umbrales de cuota y Telegram — MIKEL
 
