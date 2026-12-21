@@ -613,3 +613,10 @@ kind = "bus.*"
 source = "internal"
 action = "ignore"
 reason = "auditoría de consumos del bus (ADR-0031); no se publica, la regla es defensa"
+
+[[rule]]
+name = "platform-halt"
+kind = "platform.*"
+source = "internal"
+action = "ignore"
+reason = "parada y reanudación de emergencia de la plataforma (ADR-0075): aviso en tiempo real al humano; no es trabajo"

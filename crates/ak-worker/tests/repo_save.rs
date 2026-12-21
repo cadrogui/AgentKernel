@@ -4,8 +4,10 @@
 //! `prepare_run_workspace` (T-08) y luego el test actúa como agente (incluyendo entradas hostiles
 //! escritas desde Rust con `std::fs`). Ningún test sale a la red ni usa base de datos ni Docker.
 
+mod common;
+
 use std::collections::BTreeMap;
-use std::fs::{OpenOptions, Permissions};
+use std::fs::Permissions;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1029,12 +1031,7 @@ fn lock_held_times_out_and_missing_mirror_errors() {
     let fx = Fixture::new();
     let refs_before = mirror_refs(&fx.mirror_path);
     let lock_path = fx.repos_dir.join("acme/demo.lock");
-    let lock_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .unwrap();
-    lock_file.try_lock().unwrap();
+    let lock_file = common::acquire_repo_lock_for_test(&lock_path, DEFAULT_TIMEOUT);
 
     let mut req = fx.save_request();
     req.timeout = Duration::from_millis(150);

@@ -1184,3 +1184,199 @@ async fn concurrent_claims_and_dead_approvals_never_reuse(pool: PgPool) {
         "approval_invalid"
     );
 }
+
+/// T-11 (ADR-0075 §4): con la parada de emergencia activa, `issue` e `issue_for_merge` devuelven
+/// `Denied { reason: "platform_halted" }` (SQLSTATE 55000); `issue_for_verification` sigue
+/// emitiendo (excepción de rollback de `canary`).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn platform_halt_denies_run_and_merge_credentials_but_allows_verification(pool: PgPool) {
+    let env = setup(pool).await;
+    let broker = env.broker("dev", Arc::new(Fake::default()));
+
+    // Corrida activa para `issue`.
+    let active_run = env.run("dev", 0).await;
+    let tenant_id: Uuid = sqlx::query_scalar("SELECT tenant_id FROM runs WHERE id = $1")
+        .bind(active_run.as_uuid())
+        .fetch_one(&env.owner)
+        .await
+        .unwrap();
+
+    // Segunda corrida terminada del mismo tenant con un issue en `merging` y pedido pendiente.
+    let merge_issue: Uuid = sqlx::query_scalar(
+        "INSERT INTO issues (tenant_id, title, risk_class, role, correlation_id)
+         VALUES ($1, 'merge', 'R1', 'dev', gen_random_uuid()) RETURNING id",
+    )
+    .bind(tenant_id)
+    .fetch_one(&env.owner)
+    .await
+    .unwrap();
+    for state in ["queued", "leased", "verifying"] {
+        sqlx::query("UPDATE issues SET state = $2::issue_state WHERE id = $1")
+            .bind(merge_issue)
+            .bind(state)
+            .execute(&env.owner)
+            .await
+            .unwrap();
+    }
+    let merge_job: Uuid = sqlx::query_scalar(
+        "INSERT INTO jobs (tenant_id, issue_id, role, max_attempts, state)
+         VALUES ($1, $2, 'dev', 3, 'completed') RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(merge_issue)
+    .fetch_one(&env.owner)
+    .await
+    .unwrap();
+    let merge_run = RunId::from_uuid(
+        sqlx::query_scalar::<_, Uuid>(
+            "INSERT INTO runs (tenant_id, job_id, issue_id, role, worker_id,
+                issue_state_at_start, started_at)
+             VALUES ($1, $2, $3, 'dev', 'w', 'queued', now())
+             RETURNING id",
+        )
+        .bind(tenant_id)
+        .bind(merge_job)
+        .bind(merge_issue)
+        .fetch_one(&env.owner)
+        .await
+        .unwrap(),
+    );
+    env.end_run(merge_run).await;
+    sqlx::query(
+        "INSERT INTO verifications (tenant_id, run_id, issue_id, passed, verdict)
+         VALUES ($1, $2, $3, true, '{\"passed\": true, \"checks\": []}'::jsonb)",
+    )
+    .bind(tenant_id)
+    .bind(merge_run.as_uuid())
+    .bind(merge_issue)
+    .execute(&env.owner)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE issues SET state = 'merging'::issue_state WHERE id = $1")
+        .bind(merge_issue)
+        .execute(&env.owner)
+        .await
+        .unwrap();
+    let merge_request_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO merge_requests (tenant_id, issue_id, run_id, repo, head_sha, state)
+         VALUES ($1, $2, $3, 'acme/api', repeat('a', 40), 'pending')
+         RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(merge_issue)
+    .bind(merge_run.as_uuid())
+    .fetch_one(&env.owner)
+    .await
+    .unwrap();
+
+    // Tercera corrida terminada del mismo tenant cuyo issue está en `verifying` con lease vivo.
+    let verify_issue: Uuid = sqlx::query_scalar(
+        "INSERT INTO issues (tenant_id, title, risk_class, role, correlation_id)
+         VALUES ($1, 'canary', 'R1', 'dev', gen_random_uuid()) RETURNING id",
+    )
+    .bind(tenant_id)
+    .fetch_one(&env.owner)
+    .await
+    .unwrap();
+    for state in ["queued", "leased", "verifying"] {
+        sqlx::query("UPDATE issues SET state = $2::issue_state WHERE id = $1")
+            .bind(verify_issue)
+            .bind(state)
+            .execute(&env.owner)
+            .await
+            .unwrap();
+    }
+    let verify_job: Uuid = sqlx::query_scalar(
+        "INSERT INTO jobs (tenant_id, issue_id, role, max_attempts, state)
+         VALUES ($1, $2, 'dev', 3, 'completed') RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(verify_issue)
+    .fetch_one(&env.owner)
+    .await
+    .unwrap();
+    let verify_run = RunId::from_uuid(
+        sqlx::query_scalar::<_, Uuid>(
+            "INSERT INTO runs (tenant_id, job_id, issue_id, role, worker_id,
+                issue_state_at_start, started_at)
+             VALUES ($1, $2, $3, 'dev', 'w', 'queued', now())
+             RETURNING id",
+        )
+        .bind(tenant_id)
+        .bind(verify_job)
+        .bind(verify_issue)
+        .fetch_one(&env.owner)
+        .await
+        .unwrap(),
+    );
+    env.end_run(verify_run).await;
+    sqlx::query(
+        "INSERT INTO verification_leases (run_id, issue_id, tenant_id, worker_id, lease_until)
+         VALUES ($1, $2, $3, 'w', now() + interval '10 minutes')",
+    )
+    .bind(verify_run.as_uuid())
+    .bind(verify_issue)
+    .bind(tenant_id)
+    .execute(&env.owner)
+    .await
+    .unwrap();
+
+    // Paramos el tenant.
+    {
+        let mut op = env.owner.acquire().await.unwrap();
+        let out = ak_store::platform_halts::halt(
+            &mut op,
+            ak_domain::TenantId::from_uuid(tenant_id),
+            &ak_domain::HumanId::new("ana"),
+            "emergencia",
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert!(out.changed);
+    }
+
+    assert_eq!(
+        denied(broker.issue(&request(active_run, "github-dev", 3600)).await),
+        "platform_halted"
+    );
+    assert_eq!(
+        denied(
+            broker
+                .issue_for_merge(merge_request_id, merge_run, "github-dev")
+                .await
+        ),
+        "platform_halted"
+    );
+    // Excepción de ADR-0075 §4: `issue_for_verification` sigue funcionando durante la parada.
+    let vcred = broker
+        .issue_for_verification(verify_run, "github-dev")
+        .await
+        .unwrap();
+    broker.revoke_verifier(&vcred).await.unwrap();
+
+    // Al reanudar, tanto `issue` como `issue_for_merge` vuelven a emitir.
+    {
+        let mut op = env.owner.acquire().await.unwrap();
+        let out = ak_store::platform_halts::resume(
+            &mut op,
+            ak_domain::TenantId::from_uuid(tenant_id),
+            &ak_domain::HumanId::new("ana"),
+            None,
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert!(out.changed);
+    }
+    let cred = broker
+        .issue(&request(active_run, "github-dev", 3600))
+        .await
+        .unwrap();
+    assert_eq!(cred.name(), "github-dev");
+    let mcred = broker
+        .issue_for_merge(merge_request_id, merge_run, "github-dev")
+        .await
+        .unwrap();
+    broker.revoke_merge(&mcred).await.unwrap();
+}

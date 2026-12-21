@@ -779,6 +779,24 @@ fn worker_binary_refuses_the_admin_url_in_its_environment() {
     assert!(!stderr.contains("agentkernel_admin:x"), "{stderr}");
 }
 
+/// ADR-0075 §3: el worker nunca recibe la URL del operador (parada, pausas, presupuestos).
+#[test]
+fn worker_binary_refuses_the_operator_url_in_its_environment() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ak-worker"))
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env(
+            "AK_OPERATOR_DATABASE_URL",
+            "postgres://agentkernel_op:secreto@127.0.0.1:1/nada",
+        )
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("AK_OPERATOR_DATABASE_URL"), "{stderr}");
+    assert!(!stderr.contains("agentkernel_op:secreto"), "{stderr}");
+}
+
 #[test]
 fn worker_binary_refuses_to_start_without_claude_bin() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_ak-worker"))

@@ -38,7 +38,7 @@ dev: migrate
         exit $?
     fi
     env -u AK_ADMIN_DATABASE_URL "$bin/ak-server" serve & server=$!
-    env -u AK_ADMIN_DATABASE_URL "$bin/ak-worker" & worker=$!
+    env -u AK_ADMIN_DATABASE_URL -u AK_OPERATOR_DATABASE_URL "$bin/ak-worker" & worker=$!
     trap 'kill "$server" "$worker" 2>/dev/null || true' INT TERM EXIT
     # bash 3.2 (macOS) no tiene `wait -n`: se sondea hasta que caiga cualquiera de los dos.
     while kill -0 "$server" 2>/dev/null && kill -0 "$worker" 2>/dev/null; do sleep 1; done
@@ -112,7 +112,7 @@ _demo sandbox:
     AK_AGENT_ENV=FAKE_CLAUDE_SCENARIO \
     FAKE_CLAUDE_SCENARIO="$scenario" \
     RUST_LOG="${RUST_LOG:-warn}" \
-        env -u AK_ADMIN_DATABASE_URL "$bin/ak-worker" --until-idle
+        env -u AK_ADMIN_DATABASE_URL -u AK_OPERATOR_DATABASE_URL "$bin/ak-worker" --until-idle
     AK_API_URL="$api_url" AK_API_KEY="$key" "$bin/akctl" status
     # Traza y ahorro de RTK de la última corrida, por la API (E3-S5, E3-S3).
     auth="Authorization: Bearer $key"

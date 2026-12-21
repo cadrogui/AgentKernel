@@ -149,6 +149,8 @@ pub struct Broker {
 const SQLSTATE_INSUFFICIENT_PRIVILEGE: &str = "42501";
 /// `program_limit_exceeded`: el tope de emisiones por corrida de `issue_credential`.
 const SQLSTATE_LIMIT_EXCEEDED: &str = "54000";
+/// `object_not_in_prerequisite_state`: parada de emergencia activa (ADR-0075 §4).
+const SQLSTATE_PLATFORM_HALTED: &str = "55000";
 
 fn sqlstate_is(err: &StoreError, code: &str) -> bool {
     matches!(err, StoreError::Db(e)
@@ -305,6 +307,11 @@ impl Broker {
         drop(conn);
         let issued = match issued {
             Ok(issued) => issued,
+            Err(err) if sqlstate_is(&err, SQLSTATE_PLATFORM_HALTED) => {
+                return Err(self
+                    .deny(req.run_id, req.name, "platform_halted", details)
+                    .await);
+            }
             Err(err) if sqlstate_is(&err, SQLSTATE_LIMIT_EXCEEDED) => {
                 return Err(self
                     .deny(req.run_id, req.name, "run_cap_exceeded", details)
@@ -469,6 +476,9 @@ impl Broker {
         drop(conn);
         let issued = match issued {
             Ok(issued) => issued,
+            Err(err) if sqlstate_is(&err, SQLSTATE_PLATFORM_HALTED) => {
+                return Err(self.deny(run_id, name, "platform_halted", details).await);
+            }
             Err(err) if sqlstate_is(&err, SQLSTATE_LIMIT_EXCEEDED) => {
                 return Err(self.deny(run_id, name, binding.cap_reason(), details).await);
             }
