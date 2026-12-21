@@ -224,6 +224,7 @@ stateDiagram-v2
   waiting_approval --> blocked: rechazado o timeout
   leased --> awaiting_tool: delegó una herramienta larga (E3-S4)
   awaiting_tool --> queued: la herramienta terminó, venció o se perdió
+  awaiting_tool --> blocked: falla al guardar la rama del issue (repo_save_failed, ADR-0074)
   verifying --> done: verificadores ok
   verifying --> queued: falla recuperable o eventos nuevos durante la corrida
   verifying --> failed: intentos agotados
@@ -258,7 +259,7 @@ Un estado es **terminal** si ninguna transición sale de él. La propiedad que s
 
 | Entidad | Transiciones | Terminales |
 |---|---|---|
-| Issue | diagrama de arriba | `done`, `failed` (`blocked` y `paused` vuelven a `queued`; `merging → done` solo con el evento de la forja, ADR-0052; `awaiting_tool → queued` solo por las funciones de `tool_jobs`, ADR-0057) |
+| Issue | diagrama de arriba | `done`, `failed` (`blocked` y `paused` vuelven a `queued`; `merging → done` solo con el evento de la forja, ADR-0052; `awaiting_tool → queued \| blocked` solo por las funciones de `tool_jobs`, ADR-0057, ADR-0074) |
 | Job | `queued → leased`; `leased → completed \| failed \| cancelled` (`CompleteAwaitingTool`: completado delegando una herramienta larga, ADR-0057); `leased → queued` (lease vencido, `attempts + 1`); `leased → queued` (`Defer`: corrida cortada por la cuota de la suscripción, sin consumir intento; E4-S6, ADR-0033); `leased → failed` (lease agotado); `leased → cancelled` (cancelación humana o presupuesto); `queued → cancelled` (`Supersede`: absorbido por otro job del issue, sin cambiar el issue; ADR-0020) | `completed`, `failed`, `cancelled` |
 | Run | `starting → running`; `running ⇄ awaiting_tool`; `running → finished`; `starting \| running \| awaiting_tool → failed \| aborted_budget` | `finished`, `failed`, `aborted_budget` |
 | Approval | `requested → approved \| rejected \| expired \| superseded`; `approved → superseded \| consumed` | `rejected`, `expired`, `superseded`, `consumed` |

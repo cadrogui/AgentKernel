@@ -314,3 +314,353 @@ fn the_host_revalidates_the_request_of_the_pep() {
         "no_es_larga"
     );
 }
+
+// ---------------------------------------------------------------------------
+// T-09d (ADR-0074 §4): guardado de la rama del issue tras una herramienta larga
+// ---------------------------------------------------------------------------
+
+fn git_ok(dir: &std::path::Path, args: &[&str]) -> String {
+    let mut cmd = std::process::Command::new("git");
+    cmd.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    let out = cmd
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            "-c",
+            "user.name=ak-test",
+            "-c",
+            "user.email=ak-test@example.invalid",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("ejecutar git");
+    assert!(
+        out.status.success(),
+        "git {args:?} falló (código {:?}): {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn init_origin_repo(dir: &std::path::Path) -> String {
+    std::fs::create_dir_all(dir).unwrap();
+    git_ok(dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("README.md"), "repo inicial\n").unwrap();
+    git_ok(dir, &["add", "README.md"]);
+    git_ok(dir, &["commit", "-q", "-m", "inicial"]);
+    git_ok(dir, &["rev-parse", "HEAD"])
+}
+
+async fn new_issue_with_repo(pool: &PgPool, title: &str, repo: Option<&str>) -> ak_domain::IssueId {
+    let req = ak_store::issues::IssueRequest {
+        tenant_id: ak_domain::TenantId::INTERNAL,
+        role: common::ROLE.into(),
+        title: title.into(),
+        body: "Tarea sobre repositorio".into(),
+        verify_cmd: None,
+        max_attempts: 3,
+        max_pending_reentries: 3,
+        priority: 0,
+        objective_id: None,
+        repo: repo.map(str::to_owned),
+        channel: "akctl",
+        requested_by: "test".to_owned(),
+        event_id: ak_domain::EventId::from_uuid(Uuid::now_v7()),
+        correlation_id: ak_domain::CorrelationId::from_uuid(Uuid::now_v7()),
+    };
+    let app = common::app_pool(pool).await;
+    let mut tx = app.begin().await.unwrap();
+    let created = ak_store::issues::request(&mut tx, &req).await.unwrap();
+    tx.commit().await.unwrap();
+    created.id
+}
+
+/// Prepara un clon real del espejo para la corrida que delega la herramienta, guarda el estado
+/// inicial (como `run_job` al cerrar `awaiting_tool`) y delega `command`.
+async fn delegate_on_cloned_repo(
+    pool: &PgPool,
+    w: &mut Worker,
+    s: &Setup,
+    repo_name: &str,
+    command: &str,
+) -> (Lease, Uuid, String) {
+    let scheduler = w.scheduler().clone();
+    scheduler.schedule_actionable().await.unwrap();
+    let lease = scheduler
+        .checkout(&WorkerId::new("worker-e2e"))
+        .await
+        .unwrap()
+        .expect("job listo");
+    scheduler.start_run(&lease).await.unwrap();
+    let paths = RunPaths::new(s.workspaces.path(), lease.run_id);
+    let repos_dir = s.config.repos_dir.as_ref().expect("repos_dir");
+    let entry = s.config.repos.get(repo_name).expect("repo registrado");
+    ak_worker::repo::prepare_run_workspace(
+        repos_dir,
+        entry,
+        lease.issue_id,
+        &paths.workdir,
+        false,
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    paths.create_spool_and_home().unwrap();
+    let initial_saved = ak_worker::repo_save::save_run_branch(&ak_worker::repo_save::SaveRequest {
+        repos_dir,
+        entry,
+        issue_id: lease.issue_id,
+        run_id: lease.run_id,
+        workdir: &paths.workdir,
+        now: chrono::Utc::now(),
+        timeout: Duration::from_secs(60),
+        max_snapshot_bytes: ak_worker::repo_save::MAX_SNAPSHOT_BYTES,
+    })
+    .unwrap();
+    {
+        let app = common::app_pool(pool).await;
+        let mut conn = app.acquire().await.unwrap();
+        runs::set_workspace_repo(&mut conn, lease.run_id, repo_name)
+            .await
+            .unwrap();
+        runs::set_saved_commit(&mut conn, lease.run_id, &initial_saved.commit)
+            .await
+            .unwrap();
+        runs::set_handoff(
+            &mut conn,
+            lease.run_id,
+            &serde_json::json!({ "next_step": "esperar la herramienta" }),
+        )
+        .await
+        .unwrap();
+    }
+    let ToolFinish::Requested { finished, tool_job } = scheduler
+        .finish_awaiting_tool(&lease, &request(command, Duration::from_secs(60)))
+        .await
+        .unwrap()
+    else {
+        panic!("tope inesperado")
+    };
+    assert_eq!(finished.issue, IssueState::AwaitingTool);
+    w.remember_tool(
+        tool_job,
+        command.into(),
+        SandboxEnv::new().with("AK_TEST_SECRET", SECRET),
+    );
+    (lease, tool_job, initial_saved.commit)
+}
+
+/// T-09d (a): una herramienta larga que deja un archivo nuevo en un clon guarda un commit de foto
+/// en el espejo, registra `tool_jobs.saved_commit` y el wake `tool_completed` siguiente ve el
+/// archivo en su clon fresco.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_long_tool_on_a_cloned_repo_saves_its_files_for_the_next_wake(pool: PgPool) {
+    let origin = tempfile::tempdir().unwrap();
+    let repos_dir = tempfile::tempdir().unwrap();
+    init_origin_repo(origin.path());
+    let mut s = setup("success", None);
+    let toml = format!(
+        "[repos.\"acme/demo\"]\norigin = \"{}\"\ndefault_branch = \"main\"\n",
+        origin.path().display()
+    );
+    s.config.repos = ak_policy::repos::RepoRegistry::parse(&toml).unwrap();
+    s.config.repos_dir = Some(repos_dir.path().to_path_buf());
+
+    let id = new_issue_with_repo(&pool, "generar artefacto", Some("acme/demo")).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+    let (_, tool_job, tip_before) = delegate_on_cloned_repo(
+        &pool,
+        &mut w,
+        &s,
+        "acme/demo",
+        "echo generado-por-herramienta > artefacto.txt",
+    )
+    .await;
+
+    let reports = w.run_until_idle().await.unwrap();
+    assert_eq!(reports.len(), 1, "solo el wake tool_completed: {reports:?}");
+    let t = tool(&pool, tool_job).await;
+    assert_eq!((t.state, t.exit_code), (ToolJobState::Completed, Some(0)));
+    let saved = t
+        .saved_commit
+        .clone()
+        .expect("tool_jobs.saved_commit fijado");
+    assert_ne!(saved, tip_before, "debe haber creado commit de foto");
+
+    let mirror = repos_dir.path().join("acme").join("demo.git");
+    let branch = format!("refs/heads/{}", ak_worker::repo::issue_branch_name(id));
+    let tip_after = git_ok(&mirror, &["--git-dir=.", "rev-parse", &branch]);
+    assert_eq!(tip_after, saved);
+    let author = git_ok(
+        &mirror,
+        &["--git-dir=.", "show", "-s", "--format=%an <%ae>", &saved],
+    );
+    assert_eq!(
+        author,
+        format!(
+            "{} <{}>",
+            ak_worker::repo_save::SNAPSHOT_AUTHOR_NAME,
+            ak_worker::repo_save::SNAPSHOT_AUTHOR_EMAIL
+        )
+    );
+    let subject = git_ok(
+        &mirror,
+        &["--git-dir=.", "show", "-s", "--format=%s", &saved],
+    );
+    assert!(
+        subject.starts_with(ak_worker::repo_save::SNAPSHOT_MESSAGE_PREFIX),
+        "{subject}"
+    );
+    let blob = git_ok(
+        &mirror,
+        &["--git-dir=.", "show", &format!("{saved}:artefacto.txt")],
+    );
+    assert_eq!(blob, "generado-por-herramienta");
+
+    // El wake siguiente (`tool_completed`) clonó desde el espejo y ve el archivo generado.
+    let wake_workdir = RunPaths::new(s.workspaces.path(), reports[0].run_id).workdir;
+    let wake_file = std::fs::read_to_string(wake_workdir.join("artefacto.txt"))
+        .expect("el clon del wake siguiente debe tener artefacto.txt");
+    assert_eq!(wake_file, "generado-por-herramienta\n");
+}
+
+/// T-09d (b): si la herramienta no modifica el árbol, no se crea ningún commit nuevo,
+/// `tool_jobs.saved_commit` queda con el commit vigente de la rama y el issue se reencola normal.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_long_tool_without_changes_creates_no_extra_commit_and_wakes_normally(pool: PgPool) {
+    let origin = tempfile::tempdir().unwrap();
+    let repos_dir = tempfile::tempdir().unwrap();
+    init_origin_repo(origin.path());
+    let mut s = setup("success", None);
+    let toml = format!(
+        "[repos.\"acme/demo\"]\norigin = \"{}\"\ndefault_branch = \"main\"\n",
+        origin.path().display()
+    );
+    s.config.repos = ak_policy::repos::RepoRegistry::parse(&toml).unwrap();
+    s.config.repos_dir = Some(repos_dir.path().to_path_buf());
+
+    let id = new_issue_with_repo(&pool, "solo lectura", Some("acme/demo")).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+    let (_, tool_job, tip_before) =
+        delegate_on_cloned_repo(&pool, &mut w, &s, "acme/demo", "echo sin-cambios").await;
+
+    let mirror = repos_dir.path().join("acme").join("demo.git");
+    let branch = format!("refs/heads/{}", ak_worker::repo::issue_branch_name(id));
+    let count_before = git_ok(&mirror, &["--git-dir=.", "rev-list", "--count", &branch]);
+
+    let reports = w.run_until_idle().await.unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let t = tool(&pool, tool_job).await;
+    assert_eq!((t.state, t.exit_code), (ToolJobState::Completed, Some(0)));
+    assert_eq!(t.saved_commit.as_deref(), Some(tip_before.as_str()));
+    let tip_after = git_ok(&mirror, &["--git-dir=.", "rev-parse", &branch]);
+    let count_after = git_ok(&mirror, &["--git-dir=.", "rev-list", "--count", &branch]);
+    assert_eq!(tip_after, tip_before);
+    assert_eq!(count_after, count_before);
+}
+
+/// T-09d (c): sin `runs.workspace_repo`, la plataforma nunca infiere un clon por la existencia de
+/// `.git`: no guarda nada (`tool_jobs.saved_commit = None`) y todo sigue como hoy.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_long_tool_without_workspace_repo_skips_save_even_if_dot_git_exists(pool: PgPool) {
+    let s = setup("success", None);
+    new_issue(&pool, "sin repo registrado", None, 3).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+    let (lease, tool_job) = delegate(
+        &pool,
+        &mut w,
+        &s,
+        "git init -q && echo x > a.txt",
+        Duration::from_secs(60),
+    )
+    .await;
+    let _ = lease;
+
+    let reports = w.run_until_idle().await.unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let t = tool(&pool, tool_job).await;
+    assert_eq!((t.state, t.exit_code), (ToolJobState::Completed, Some(0)));
+    assert_eq!(t.saved_commit, None);
+}
+
+/// T-09d (d): si guardar falla tras la herramienta (`.git` manipulado con `alternates`), el issue
+/// pasa de `awaiting_tool` a `blocked` con `repo_save_failed`, se emite `repo.save_failed`, no hay
+/// wake `tool_completed`, el tool job queda cerrado con su resultado real y el espejo no cambia.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_failed_save_after_a_long_tool_blocks_the_issue_without_waking(pool: PgPool) {
+    let origin = tempfile::tempdir().unwrap();
+    let repos_dir = tempfile::tempdir().unwrap();
+    init_origin_repo(origin.path());
+    let mut s = setup("success", None);
+    let toml = format!(
+        "[repos.\"acme/demo\"]\norigin = \"{}\"\ndefault_branch = \"main\"\n",
+        origin.path().display()
+    );
+    s.config.repos = ak_policy::repos::RepoRegistry::parse(&toml).unwrap();
+    s.config.repos_dir = Some(repos_dir.path().to_path_buf());
+
+    let id = new_issue_with_repo(&pool, "tool hostil", Some("acme/demo")).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+    let (lease, tool_job, tip_before) = delegate_on_cloned_repo(
+        &pool,
+        &mut w,
+        &s,
+        "acme/demo",
+        "mkdir -p .git/objects/info && echo /tmp > .git/objects/info/alternates && echo ok",
+    )
+    .await;
+
+    let reports = w.run_until_idle().await.unwrap();
+    assert!(
+        reports.is_empty(),
+        "no debe despertar con tool_completed cuando falla el guardado: {reports:?}"
+    );
+    let blocked = issue(&pool, id).await;
+    assert_eq!(blocked.state, IssueState::Blocked);
+    assert_eq!(
+        blocked.block_reason,
+        Some(ak_store::issues::BlockReason::RepoSaveFailed)
+    );
+
+    let t = tool(&pool, tool_job).await;
+    assert_eq!((t.state, t.exit_code), (ToolJobState::Completed, Some(0)));
+    assert_eq!(t.saved_commit, None);
+
+    let failed: Vec<serde_json::Value> =
+        sqlx::query_scalar("SELECT payload FROM events WHERE kind = 'repo.save_failed'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["issue_id"], serde_json::json!(id));
+    assert_eq!(failed[0]["run_id"], serde_json::json!(lease.run_id));
+    assert_eq!(failed[0]["job_id"], serde_json::json!(lease.job_id));
+    assert_eq!(failed[0]["role"], serde_json::json!(lease.role));
+    assert_eq!(failed[0]["repo"], serde_json::json!("acme/demo"));
+    assert_eq!(failed[0]["reason"], serde_json::json!("unsafe_git_layout"));
+
+    let mirror = repos_dir.path().join("acme").join("demo.git");
+    let branch = format!("refs/heads/{}", ak_worker::repo::issue_branch_name(id));
+    let tip_after = git_ok(&mirror, &["--git-dir=.", "rev-parse", &branch]);
+    assert_eq!(
+        tip_after, tip_before,
+        "el espejo no debe cambiar ante falla"
+    );
+}

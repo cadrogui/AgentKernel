@@ -99,6 +99,10 @@ pub struct ToolOutcome {
     pub log_truncated: Option<bool>,
     pub recall_hash: Option<String>,
     pub detail: Option<String>,
+    /// Commit que quedó en `refs/heads/ak/issue-<id>` del espejo tras guardar la rama al terminar
+    /// la herramienta (T-09d, ADR-0074 §4). `None` si la corrida no tenía `workspace_repo` o si el
+    /// guardado falló.
+    pub saved_commit: Option<String>,
 }
 
 impl ToolOutcome {
@@ -114,6 +118,7 @@ impl ToolOutcome {
             log_truncated: None,
             recall_hash: None,
             detail: Some(detail.into()),
+            saved_commit: None,
         }
     }
 }
@@ -147,12 +152,13 @@ pub struct ToolJobRecord {
     pub log_truncated: Option<bool>,
     pub recall_hash: Option<String>,
     pub detail: Option<String>,
+    pub saved_commit: Option<String>,
 }
 
 const COLUMNS: &str = "id, tenant_id, issue_id, run_id, role, job_ref, name, command, \
     artifact_hash, rtk_filter, worker_id, spool_ref, timeout_secs, state::text AS state, \
     requested_at, started_at, expires_at, ended_at, container, exit_code, summary, \
-    summary_lines, log_ref, log_bytes, log_truncated, recall_hash, detail";
+    summary_lines, log_ref, log_bytes, log_truncated, recall_hash, detail, saved_commit";
 
 fn record(row: &sqlx::postgres::PgRow) -> Result<ToolJobRecord, StoreError> {
     Ok(ToolJobRecord {
@@ -183,6 +189,7 @@ fn record(row: &sqlx::postgres::PgRow) -> Result<ToolJobRecord, StoreError> {
         log_truncated: row.try_get("log_truncated")?,
         recall_hash: row.try_get("recall_hash")?,
         detail: row.try_get("detail")?,
+        saved_commit: row.try_get("saved_commit")?,
     })
 }
 
@@ -244,24 +251,61 @@ pub async fn complete(
             "tool_jobs::complete exige un estado final",
         ));
     }
-    Ok(
-        sqlx::query_scalar(
-            "SELECT complete_tool_job($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
-        )
-        .bind(id)
-        .bind(worker_id)
-        .bind(outcome.state.as_db())
-        .bind(outcome.exit_code)
-        .bind(outcome.summary.as_deref())
-        .bind(outcome.summary_lines)
-        .bind(outcome.log_ref.as_deref())
-        .bind(outcome.log_bytes)
-        .bind(outcome.log_truncated)
-        .bind(outcome.recall_hash.as_deref())
-        .bind(outcome.detail.as_deref())
-        .fetch_one(conn)
-        .await?,
+    Ok(sqlx::query_scalar(
+        "SELECT complete_tool_job($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
     )
+    .bind(id)
+    .bind(worker_id)
+    .bind(outcome.state.as_db())
+    .bind(outcome.exit_code)
+    .bind(outcome.summary.as_deref())
+    .bind(outcome.summary_lines)
+    .bind(outcome.log_ref.as_deref())
+    .bind(outcome.log_bytes)
+    .bind(outcome.log_truncated)
+    .bind(outcome.recall_hash.as_deref())
+    .bind(outcome.detail.as_deref())
+    .bind(outcome.saved_commit.as_deref())
+    .fetch_one(conn)
+    .await?)
+}
+
+/// Cierre del worker dueño cuando falló guardar la rama del issue tras la herramienta (T-09d,
+/// ADR-0074 §4): cierra la herramienta con su resultado real (`saved_commit = NULL`), bloquea
+/// el issue (`awaiting_tool -> blocked` con `repo_save_failed`, sin reencolar) y emite
+/// `tool.completed` y `repo.save_failed` en una sola transacción. Idempotente: `false` si ya
+/// estaba cerrada.
+pub async fn complete_save_failed(
+    conn: &mut PgConnection,
+    id: Uuid,
+    worker_id: &str,
+    outcome: &ToolOutcome,
+    repo: &str,
+    reason: &str,
+) -> Result<bool, StoreError> {
+    if !outcome.state.is_terminal() {
+        return Err(StoreError::Invalid(
+            "tool_jobs::complete_save_failed exige un estado final",
+        ));
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT complete_tool_job_save_failed($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+    )
+    .bind(id)
+    .bind(worker_id)
+    .bind(outcome.state.as_db())
+    .bind(outcome.exit_code)
+    .bind(outcome.summary.as_deref())
+    .bind(outcome.summary_lines)
+    .bind(outcome.log_ref.as_deref())
+    .bind(outcome.log_bytes)
+    .bind(outcome.log_truncated)
+    .bind(outcome.recall_hash.as_deref())
+    .bind(outcome.detail.as_deref())
+    .bind(repo)
+    .bind(reason)
+    .fetch_one(conn)
+    .await?)
 }
 
 /// Vence lo vivo cuyo `expires_at` pasó (reloj de la base): `lost` y el issue despierta.

@@ -14,19 +14,24 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ak_domain::{RunId, ToolJobId};
-use ak_drivers::{Invocation, Launcher, Mount, SandboxEnv};
+use ak_drivers::{Invocation, Launcher, Mount, SandboxEnv, SandboxHandle};
+use ak_policy::repos::RepoRegistry;
+use ak_scheduler::Scheduler;
 use ak_store::objects::ObjectStore;
+use ak_store::runs::SandboxRef;
 use ak_store::tool_jobs::{self, ToolJobRecord, ToolJobState, ToolOutcome};
 use ak_store::{PgPool, runs};
-use ak_supervisor::CONTAINER_WORKDIR;
+use ak_supervisor::{CONTAINER_WORKDIR, DockerClient, Removal};
+use chrono::Utc;
 use uuid::Uuid;
 
 use crate::config::{SandboxMode, ToolSettings};
-use crate::spool::RunPaths;
+use crate::repo_save;
+use crate::spool::{self, GroupState, RunPaths};
 
 /// Directorio de la herramienta dentro del spool de la corrida que la pidió.
 pub const TOOL_DIR: &str = "tool";
@@ -48,7 +53,9 @@ const COMPLETE_RETRIES: u32 = 5;
 #[derive(Clone)]
 pub(crate) struct ToolContext {
     pub pool: PgPool,
+    pub scheduler: Scheduler,
     pub launcher: Arc<dyn Launcher>,
+    pub docker: DockerClient,
     pub store: Arc<dyn ObjectStore>,
     pub sandbox: SandboxMode,
     pub workspaces: PathBuf,
@@ -56,6 +63,11 @@ pub(crate) struct ToolContext {
     pub settings: ToolSettings,
     /// `PATH` del host (modo host); en docker es el de la imagen.
     pub host_path: Option<String>,
+    /// Registro de repositorios y directorio de espejos para guardar la rama tras la herramienta
+    /// (T-09d, ADR-0074 §4).
+    pub repos: RepoRegistry,
+    pub repos_dir: Option<PathBuf>,
+    pub repo_git_timeout: Duration,
 }
 
 /// Herramientas de este worker en curso.
@@ -145,10 +157,11 @@ impl ToolRunner {
     }
 }
 
-/// Corre la herramienta y la cierra. Nunca entra en pánico hacia afuera: lo que falla queda
-/// como `failed` y, si ni eso se puede informar, la base la vence (`expire_tool_jobs`).
+/// Corre la herramienta, guarda la rama del issue si corresponde (T-09d, ADR-0074 §4) y la
+/// cierra. Nunca entra en pánico hacia afuera: lo que falla queda como `failed` y, si ni eso se
+/// puede informar, la base la vence (`expire_tool_jobs`).
 async fn run(ctx: ToolContext, job: ToolJobRecord, redactor: SandboxEnv) {
-    let workdir = match ctx.pool.acquire().await {
+    let owner_run = match ctx.pool.acquire().await {
         Ok(mut conn) => runs::workspace_owner(&mut conn, job.run_id)
             .await
             .ok()
@@ -156,13 +169,45 @@ async fn run(ctx: ToolContext, job: ToolJobRecord, redactor: SandboxEnv) {
         Err(_) => None,
     }
     .unwrap_or(job.run_id);
+    let handle_slot: Arc<Mutex<Option<SandboxHandle>>> = Arc::new(Mutex::new(None));
     let exec_ctx = ctx.clone();
     let exec_job = job.clone();
     let exec_redactor = redactor.clone();
-    let executed =
-        tokio::task::spawn_blocking(move || execute(&exec_ctx, &exec_job, workdir, &exec_redactor))
-            .await
-            .unwrap_or_else(|e| Executed::failed(format!("la herramienta entró en pánico: {e}")));
+    let exec_handle = Arc::clone(&handle_slot);
+    let (executed, panicked) = match tokio::task::spawn_blocking(move || {
+        execute(
+            &exec_ctx,
+            &exec_job,
+            owner_run,
+            &exec_redactor,
+            &exec_handle,
+        )
+    })
+    .await
+    {
+        Ok(executed) => (executed, false),
+        Err(e) => (
+            Executed::failed(format!("la herramienta entró en pánico: {e}")),
+            true,
+        ),
+    };
+    // Antes de guardar la rama, confirmamos que el contenedor o grupo de procesos de la
+    // herramienta murió (mismo criterio que en `run_job`): nadie puede seguir escribiendo el
+    // directorio mientras se toma la foto.
+    let sandbox_handle = handle_slot.lock().ok().and_then(|g| g.clone());
+    let sandbox_to_check = match sandbox_handle {
+        Some(handle) => Some(crate::sandbox_ref(&handle)),
+        None if panicked && matches!(ctx.sandbox, SandboxMode::Docker(_)) => {
+            Some(SandboxRef::Docker {
+                container: ak_supervisor::tool_container_name(ToolJobId::from_uuid(job.id)),
+            })
+        }
+        None => None,
+    };
+    let sandbox_still_alive = match sandbox_to_check {
+        Some(sref) => ensure_tool_sandbox_dead(&ctx.docker, &sref).await == GroupState::StillAlive,
+        None => false,
+    };
     let mut outcome = executed.outcome;
     if let Some(log) = executed.log {
         let key = tool_jobs::log_key(job.tenant_id, job.id);
@@ -179,14 +224,131 @@ async fn run(ctx: ToolContext, job: ToolJobRecord, redactor: SandboxEnv) {
             }
         }
     }
+    // Guardado de la rama del issue tras la herramienta larga (T-09d, ADR-0074 §4): solo si la
+    // corrida dueña del directorio tiene `runs.workspace_repo` (nunca se infiere por `.git`).
+    let workspace_repo = match lookup_workspace_repo(&ctx.pool, owner_run).await {
+        Ok(repo) => repo,
+        Err(err) => {
+            tracing::error!(
+                tool_job = %job.id,
+                run_id = %job.run_id,
+                owner_run = %owner_run,
+                error = %err,
+                "no se pudo consultar runs.workspace_repo tras la herramienta"
+            );
+            return;
+        }
+    };
+    let mut save_failure: Option<(String, &'static str)> = None;
+    if let Some(repo_name) = workspace_repo {
+        if sandbox_still_alive {
+            tracing::error!(
+                tool_job = %job.id,
+                run_id = %job.run_id,
+                issue_id = %job.issue_id,
+                repo = %repo_name,
+                code = "sandbox_still_alive",
+                "el sandbox de la herramienta no se confirmó muerto: no se guarda la rama del issue"
+            );
+            save_failure = Some((repo_name, "sandbox_still_alive"));
+        } else if let (Some(entry), Some(repos_dir)) =
+            (ctx.repos.get(&repo_name).cloned(), ctx.repos_dir.clone())
+        {
+            let now = match ctx.scheduler.clock() {
+                ak_scheduler::Clock::Manual(clock) => clock.now(),
+                ak_scheduler::Clock::Database => Utc::now(),
+            };
+            let workdir = RunPaths::new(&ctx.workspaces, owner_run).workdir;
+            let issue_id = job.issue_id;
+            let run_id = job.run_id;
+            let timeout = ctx.repo_git_timeout;
+            let saved = tokio::task::spawn_blocking(move || {
+                let req = repo_save::SaveRequest {
+                    repos_dir: &repos_dir,
+                    entry: &entry,
+                    issue_id,
+                    run_id,
+                    workdir: &workdir,
+                    now,
+                    timeout,
+                    max_snapshot_bytes: repo_save::MAX_SNAPSHOT_BYTES,
+                };
+                repo_save::save_run_branch(&req)
+            })
+            .await;
+            match saved {
+                Ok(Ok(saved)) => {
+                    tracing::info!(
+                        tool_job = %job.id,
+                        run_id = %job.run_id,
+                        issue_id = %job.issue_id,
+                        repo = %repo_name,
+                        commit = %saved.commit,
+                        snapshot = saved.snapshot,
+                        previous = ?saved.previous,
+                        "rama del issue guardada en el espejo tras herramienta larga"
+                    );
+                    outcome.saved_commit = Some(saved.commit);
+                }
+                Ok(Err(err)) => {
+                    let code = err.code();
+                    let detail = redactor.redact(&err.to_string());
+                    tracing::error!(
+                        tool_job = %job.id,
+                        run_id = %job.run_id,
+                        issue_id = %job.issue_id,
+                        repo = %repo_name,
+                        code,
+                        error = %detail,
+                        "no se pudo guardar la rama del issue tras herramienta larga"
+                    );
+                    save_failure = Some((repo_name, code));
+                }
+                Err(err) => {
+                    tracing::error!(
+                        tool_job = %job.id,
+                        run_id = %job.run_id,
+                        issue_id = %job.issue_id,
+                        repo = %repo_name,
+                        code = "save_panicked",
+                        error = %err,
+                        "la tarea de guardado de rama tras herramienta larga entró en pánico"
+                    );
+                    save_failure = Some((repo_name, "save_panicked"));
+                }
+            }
+        } else {
+            tracing::error!(
+                tool_job = %job.id,
+                run_id = %job.run_id,
+                issue_id = %job.issue_id,
+                repo = %repo_name,
+                code = "repo_not_registered",
+                "el repositorio ya no está en el registro o falta AK_REPOS_DIR"
+            );
+            save_failure = Some((repo_name, "repo_not_registered"));
+        }
+    }
     for attempt in 0..COMPLETE_RETRIES {
-        let closed = match ctx.pool.acquire().await {
-            Ok(mut conn) => tool_jobs::complete(&mut conn, job.id, &ctx.worker_id, &outcome).await,
-            Err(err) => Err(err.into()),
+        let closed = if let Some((repo_name, code)) = save_failure.as_ref() {
+            ctx.scheduler
+                .complete_tool_job_save_failed(job.id, &ctx.worker_id, &outcome, repo_name, code)
+                .await
+        } else {
+            ctx.scheduler
+                .complete_tool_job(job.id, &ctx.worker_id, &outcome)
+                .await
         };
         match closed {
             Ok(true) => {
-                tracing::info!(tool_job = %job.id, state = outcome.state.as_db(), exit_code = ?outcome.exit_code, "herramienta larga terminada");
+                tracing::info!(
+                    tool_job = %job.id,
+                    state = outcome.state.as_db(),
+                    exit_code = ?outcome.exit_code,
+                    saved_commit = ?outcome.saved_commit,
+                    save_failed = save_failure.is_some(),
+                    "herramienta larga terminada"
+                );
                 return;
             }
             Ok(false) => {
@@ -196,6 +358,48 @@ async fn run(ctx: ToolContext, job: ToolJobRecord, redactor: SandboxEnv) {
             Err(err) => {
                 tracing::error!(tool_job = %job.id, attempt, error = %err, "no se pudo cerrar la herramienta");
                 tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
+            }
+        }
+    }
+}
+
+async fn lookup_workspace_repo(
+    pool: &PgPool,
+    owner_run: RunId,
+) -> Result<Option<String>, ak_store::StoreError> {
+    let mut last_err = None;
+    for attempt in 0..COMPLETE_RETRIES {
+        let res = match pool.acquire().await {
+            Ok(mut conn) => runs::workspace_repo(&mut conn, owner_run).await,
+            Err(err) => Err(err.into()),
+        };
+        match res {
+            Ok(repo) => return Ok(repo),
+            Err(err) => {
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
+            }
+        }
+    }
+    Err(last_err.unwrap_or(ak_store::StoreError::Invalid(
+        "no se pudo consultar workspace_repo",
+    )))
+}
+
+async fn ensure_tool_sandbox_dead(docker: &DockerClient, sandbox: &SandboxRef) -> GroupState {
+    match sandbox {
+        SandboxRef::Host { pgid } => spool::ensure_group_dead(*pgid).await,
+        SandboxRef::Docker { container } => {
+            let docker = docker.clone();
+            let name = container.clone();
+            match tokio::task::spawn_blocking(move || docker.remove(&name)).await {
+                Ok(Ok(Removal::Removed)) => GroupState::Killed,
+                Ok(Ok(Removal::Absent)) => GroupState::NotRunning,
+                Ok(Err(err)) => {
+                    tracing::error!(container = %container, error = %err, "no se pudo eliminar el contenedor de la herramienta");
+                    GroupState::StillAlive
+                }
+                Err(_) => GroupState::StillAlive,
             }
         }
     }
@@ -222,6 +426,7 @@ fn execute(
     job: &ToolJobRecord,
     workdir: RunId,
     redactor: &SandboxEnv,
+    handle_slot: &Mutex<Option<SandboxHandle>>,
 ) -> Executed {
     let run_paths = RunPaths::new(&ctx.workspaces, job.run_id);
     let owner_paths = RunPaths::new(&ctx.workspaces, workdir);
@@ -306,6 +511,9 @@ fn execute(
         Err(e) => return Executed::failed(redactor.redact(&format!("no se pudo lanzar: {e}"))),
     };
     let handle = ctx.launcher.handle(&invocation, &child);
+    if let Ok(mut slot) = handle_slot.lock() {
+        *slot = Some(handle.clone());
+    }
     let stderr = child.stderr.take().map(|mut err| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -411,6 +619,7 @@ fn execute(
             log_truncated: log.as_ref().map(|_| truncated),
             recall_hash,
             detail,
+            saved_commit: None,
         },
         log,
     }

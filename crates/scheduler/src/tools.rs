@@ -124,6 +124,37 @@ impl Scheduler {
         Ok(tool_jobs::complete(&mut conn, id, worker_id, outcome).await?)
     }
 
+    /// Cierre del worker dueño cuando falló guardar la rama del issue tras la herramienta (T-09d,
+    /// ADR-0074 §4). Valida `repo` y `code` antes de tocar la base y ejecuta
+    /// `complete_tool_job_save_failed` en una sola transacción: la herramienta queda cerrada con
+    /// su resultado real (`saved_commit = None`), el issue pasa de `awaiting_tool` a `blocked` con
+    /// `repo_save_failed` sin reencolar y se emiten `tool.completed` y `repo.save_failed`. No
+    /// cuenta para el breaker (la corrida ya cerró `finished`/`awaiting_tool` y el issue quedó
+    /// bloqueado sin volver a despertar).
+    pub async fn complete_tool_job_save_failed(
+        &self,
+        id: Uuid,
+        worker_id: &str,
+        outcome: &ToolOutcome,
+        repo: &str,
+        code: &str,
+    ) -> Result<bool, SchedulerError> {
+        if !ak_domain::is_safe_project_field(repo) {
+            return Err(SchedulerError::InvalidArgument {
+                field: "repo",
+                value: repo.to_owned(),
+            });
+        }
+        if !crate::is_valid_repo_save_code(code) {
+            return Err(SchedulerError::InvalidArgument {
+                field: "code",
+                value: code.to_owned(),
+            });
+        }
+        let mut conn = self.pool.acquire().await?;
+        Ok(tool_jobs::complete_save_failed(&mut conn, id, worker_id, outcome, repo, code).await?)
+    }
+
     /// Vence con la hora de la base lo vivo que pasó su `expires_at` sin informe.
     pub async fn expire_tool_jobs(&self) -> Result<Vec<Uuid>, SchedulerError> {
         let mut conn = self.pool.acquire().await?;
