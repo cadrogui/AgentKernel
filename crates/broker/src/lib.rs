@@ -463,21 +463,33 @@ impl Broker {
         let entry = credentials::catalog_get(&mut conn, name).await?;
         drop(conn);
         let empty = binding.details(run.workspace_repo.as_deref());
-        if matches!(binding, Binding::Publish)
-            && let Some(repo) = run.workspace_repo.as_deref()
-        {
-            match self.publish_credentials.get(repo) {
-                None => {
+        match binding {
+            Binding::Publish => {
+                let Some(repo) = run.workspace_repo.as_deref() else {
                     return Err(self
-                        .deny(run_id, name, "repo_without_publish_credential", empty)
+                        .deny(run_id, name, "run_without_workspace_repo", empty)
+                        .await);
+                };
+                match self.publish_credentials.get(repo) {
+                    None => {
+                        return Err(self
+                            .deny(run_id, name, "repo_without_publish_credential", empty)
+                            .await);
+                    }
+                    Some(expected) if expected != name => {
+                        return Err(self
+                            .deny(run_id, name, "publish_credential_mismatch", empty)
+                            .await);
+                    }
+                    Some(_) => {}
+                }
+            }
+            Binding::Merge(_) | Binding::Verification => {
+                if self.publish_credentials.values().any(|c| c == name) {
+                    return Err(self
+                        .deny(run_id, name, "publish_credential_not_for_run", empty)
                         .await);
                 }
-                Some(expected) if expected != name => {
-                    return Err(self
-                        .deny(run_id, name, "publish_credential_mismatch", empty)
-                        .await);
-                }
-                Some(_) => {}
             }
         }
         let Some(entry) = entry else {

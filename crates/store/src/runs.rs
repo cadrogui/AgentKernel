@@ -724,25 +724,24 @@ pub async fn saved_commit(
 }
 
 /// Registra el commit exacto publicado en `refs/heads/ak/issue-<id>` del origen tras el escaneo
-/// limpio (T-16b, ADR-0074 §5.3; escritura única).
-pub async fn set_published_commit(
+/// limpio (T-16b, ADR-0074 §5.3; escritura única vía `record_published_commit` SECURITY DEFINER).
+///
+/// Exige el lease de verificación vivo de `(id, worker_id)` (`lease_until > now()`). Devuelve
+/// `Ok(true)` si se registró (o ya tenía el mismo SHA, idempotente) y `Ok(false)` si el lease ya
+/// no existe, venció o pertenece a otro worker.
+pub async fn record_published_commit(
     conn: &mut PgConnection,
     id: RunId,
+    worker_id: &str,
     commit: &str,
-) -> Result<(), StoreError> {
-    let updated = sqlx::query("UPDATE runs SET published_commit = $2 WHERE id = $1")
+) -> Result<bool, StoreError> {
+    let recorded: bool = sqlx::query_scalar("SELECT record_published_commit($1, $2, $3)")
         .bind(id.as_uuid())
+        .bind(worker_id)
         .bind(commit)
-        .execute(conn)
-        .await?
-        .rows_affected();
-    if updated == 0 {
-        return Err(StoreError::NotFound {
-            entity: "run",
-            id: id.as_uuid(),
-        });
-    }
-    Ok(())
+        .fetch_one(conn)
+        .await?;
+    Ok(recorded)
 }
 
 /// Lee el commit publicado en el origen para la corrida, si se registró (T-16b).

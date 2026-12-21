@@ -288,6 +288,12 @@ pub fn prepare_run_workspace_with_git(
     result
 }
 
+/// Ruta determinista del directorio temporal de `GIT_ASKPASS` de un repositorio bajo
+/// `<AK_REPOS_DIR>/<dueño>/` (H3, ADR-0074 §5.3). Se crea y limpia siempre bajo `<repo>.lock`.
+pub fn askpass_temp_dir(owner_dir: &Path, repo: &str) -> PathBuf {
+    owner_dir.join(format!(".askpass-{repo}"))
+}
+
 /// Extrae el `RunId` de un nombre de entrada que cumple exactamente `.save-<repo>-<uuid>`
 /// (UUID canónico en minúsculas con guiones, 36 caracteres).
 ///
@@ -1104,6 +1110,9 @@ fn hardened_git_command(
     if let Some(path) = std::env::var_os("PATH") {
         cmd.env("PATH", path);
     }
+    cmd.env("HOME", "/dev/null");
+    cmd.env("XDG_CONFIG_HOME", "/dev/null");
+    cmd.env("XDG_CACHE_HOME", "/dev/null");
     cmd.env("GIT_CONFIG_NOSYSTEM", "1");
     cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
     cmd.env("GIT_NO_REPLACE_OBJECTS", "1");

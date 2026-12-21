@@ -460,11 +460,11 @@ async fn publish_credential_requires_live_verification_and_workspace_repo(pool: 
         "issue_rejected"
     );
 
-    // 4. Corrida sin `workspace_repo`.
+    // 4. Corrida sin `workspace_repo` (H7: denegada antes de consultar catálogo/Cedar/SQL).
     let no_repo = env.verifying_run("dev", None, Some(600)).await;
     assert_eq!(
         denied(broker.issue_for_publish(no_repo.run, "limceron-push").await),
-        "issue_rejected"
+        "run_without_workspace_repo"
     );
 
     // 5. Corrida todavía activa (`ended_at IS NULL`) con `workspace_repo`: ni el broker ni un
@@ -1084,4 +1084,101 @@ async fn publish_credential_bound_to_run_workspace_repo(pool: PgPool) {
         .unwrap();
     assert_eq!(cred.name(), "other-push");
     broker.revoke_publish(&cred).await.unwrap();
+}
+
+/// H7 (ADR-0074 §5.3): una credencial reservada para publicación se deniega con
+/// `publish_credential_not_for_run` también por los caminos de verificación y de merge (incluso
+/// con la plataforma parada), y `issue_for_publish` deniega antes que nada una corrida sin
+/// `workspace_repo` (`run_without_workspace_repo`).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn publish_credential_denied_on_verification_merge_and_null_repo(pool: PgPool) {
+    let env = setup(pool).await;
+    let fake = Arc::new(FakeProvider::default());
+    let broker = env.broker("dev", fake.clone());
+
+    let fx = env
+        .verifying_run("dev", Some("limceron-lang/limceron"), Some(600))
+        .await;
+    // 1. Verificación con el nombre reservado → denegada.
+    assert_eq!(
+        denied(broker.issue_for_verification(fx.run, "limceron-push").await),
+        "publish_credential_not_for_run"
+    );
+
+    // 2. Merge con el nombre reservado → denegada (con pedido de merge vivo).
+    let merge_fx = env
+        .verifying_run("dev", Some("limceron-lang/limceron"), None)
+        .await;
+    sqlx::query(
+        "INSERT INTO verifications (tenant_id, run_id, issue_id, passed, verdict)
+         VALUES ($1, $2, $3, true, '{\"passed\": true, \"checks\": []}'::jsonb)",
+    )
+    .bind(merge_fx.tenant)
+    .bind(merge_fx.run.as_uuid())
+    .bind(merge_fx.issue)
+    .execute(&env.owner)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE issues SET state = 'merging'::issue_state WHERE id = $1")
+        .bind(merge_fx.issue)
+        .execute(&env.owner)
+        .await
+        .unwrap();
+    let mr_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO merge_requests (tenant_id, issue_id, run_id, repo, head_sha, state)
+         VALUES ($1, $2, $3, 'limceron-lang/limceron', repeat('a', 40), 'pending')
+         RETURNING id",
+    )
+    .bind(merge_fx.tenant)
+    .bind(merge_fx.issue)
+    .bind(merge_fx.run.as_uuid())
+    .fetch_one(&env.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        denied(
+            broker
+                .issue_for_merge(mr_id, merge_fx.run, "limceron-push")
+                .await
+        ),
+        "publish_credential_not_for_run"
+    );
+
+    // 3. Con la plataforma parada, verificación y merge siguen denegando el nombre reservado.
+    for tenant in [fx.tenant, merge_fx.tenant] {
+        let mut op = env.owner.acquire().await.unwrap();
+        let out = ak_store::platform_halts::halt(
+            &mut op,
+            TenantId::from_uuid(tenant),
+            &HumanId::new("ana"),
+            "parada H7",
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert!(out.changed);
+    }
+    assert_eq!(
+        denied(broker.issue_for_verification(fx.run, "limceron-push").await),
+        "publish_credential_not_for_run"
+    );
+    assert_eq!(
+        denied(
+            broker
+                .issue_for_merge(mr_id, merge_fx.run, "limceron-push")
+                .await
+        ),
+        "publish_credential_not_for_run"
+    );
+
+    // 4. Publicación con `workspace_repo` nulo → denegada antes de consultar nada más.
+    let no_repo = env.verifying_run("dev", None, Some(600)).await;
+    assert_eq!(
+        denied(broker.issue_for_publish(no_repo.run, "limceron-push").await),
+        "run_without_workspace_repo"
+    );
+
+    assert!(fake.minted.lock().unwrap().is_empty());
+    let denied_events = env.events("broker.denied").await;
+    assert_eq!(denied_events.len(), 5);
 }

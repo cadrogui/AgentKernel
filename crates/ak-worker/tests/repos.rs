@@ -185,3 +185,120 @@ publish_credential = "limceron-push"
         "error inesperado: {err}"
     );
 }
+
+/// H7: si la `publish_credential` de algún repo aparece en un verificador `canary` de algún rol,
+/// el worker no arranca.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn publish_credential_in_canary_verifier_prevents_worker_startup(pool: PgPool) {
+    let mut s = setup("success", None);
+    s.config.prometheus_url = Some("http://127.0.0.1:9090".to_owned());
+    common::write_role(
+        &s.roles,
+        &format!(
+            "name = \"{}\"\n\
+             tools = [\"Bash\", \"Read\", \"Edit\"]\n\
+             [[profiles]]\n\
+             name = \"dev-subscription\"\n\
+             harness = \"claude_code_cli\"\n\
+             provider = \"subscription\"\n\
+             model = \"claude-sonnet-5-5\"\n\
+             max_turns = 30\n\
+             [[verifiers]]\n\
+             name = \"deploy-canary\"\n\
+             kind = \"canary\"\n\
+             namespace = \"prod\"\n\
+             deployment = \"api\"\n\
+             server = \"https://k8s.example.invalid\"\n\
+             credential = \"limceron-push\"\n\
+             window_secs = 30\n\
+             interval_secs = 5\n\
+             rollout_timeout_secs = 60\n\
+             [[verifiers.slo]]\n\
+             name = \"errors\"\n\
+             query = \"up\"\n\
+             max = 0.05\n",
+            common::ROLE
+        ),
+    );
+    s.config.repos = RepoRegistry::parse(
+        r#"
+[repos."limceron-lang/limceron"]
+origin = "https://github.com/limceron-lang/limceron.git"
+default_branch = "main"
+publish_credential = "limceron-push"
+"#,
+    )
+    .unwrap();
+
+    let app_opts = ak_store::app_options_for(&pool.connect_options()).unwrap();
+    let app_pool = ak_store::connect_with(app_opts, 2).await.unwrap();
+    let err = match Worker::new(s.config, app_pool, Metrics::new().unwrap()).await {
+        Ok(_) => panic!("el worker no debería arrancar con publish_credential en canary"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            err,
+            WorkerError::Roles { ref message, .. }
+                if message.contains("canary")
+                    && message.contains("limceron-push")
+                    && message.contains("limceron-lang/limceron")
+        ),
+        "error inesperado: {err}"
+    );
+}
+
+/// H7: si la `publish_credential` de algún repo aparece en `[merge]` de algún rol, el worker no
+/// arranca.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn publish_credential_in_merge_spec_prevents_worker_startup(pool: PgPool) {
+    let mut s = setup("success", None);
+    s.config.github_self_logins = vec!["ak-bot".to_owned()];
+    common::write_role(
+        &s.roles,
+        &format!(
+            "name = \"{}\"\n\
+             tools = [\"Bash\", \"Read\", \"Edit\"]\n\
+             [[profiles]]\n\
+             name = \"dev-subscription\"\n\
+             harness = \"claude_code_cli\"\n\
+             provider = \"subscription\"\n\
+             model = \"claude-sonnet-5-5\"\n\
+             max_turns = 30\n\
+             [[verifiers]]\n\
+             name = \"ci\"\n\
+             kind = \"github_checks\"\n\
+             repo = \"limceron-lang/limceron\"\n\
+             [merge]\n\
+             credential = \"limceron-push\"\n\
+             method = \"squash\"\n",
+            common::ROLE
+        ),
+    );
+    s.config.repos = RepoRegistry::parse(
+        r#"
+[repos."limceron-lang/limceron"]
+origin = "https://github.com/limceron-lang/limceron.git"
+default_branch = "main"
+publish_credential = "limceron-push"
+"#,
+    )
+    .unwrap();
+
+    let app_opts = ak_store::app_options_for(&pool.connect_options()).unwrap();
+    let app_pool = ak_store::connect_with(app_opts, 2).await.unwrap();
+    let err = match Worker::new(s.config, app_pool, Metrics::new().unwrap()).await {
+        Ok(_) => panic!("el worker no debería arrancar con publish_credential en [merge]"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            err,
+            WorkerError::Roles { ref message, .. }
+                if message.contains("[merge]")
+                    && message.contains("limceron-push")
+                    && message.contains("limceron-lang/limceron")
+        ),
+        "error inesperado: {err}"
+    );
+}

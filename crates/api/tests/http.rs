@@ -3801,10 +3801,13 @@ async fn runs_expose_saved_commit_and_workspace_repo(pool: PgPool) {
         runs::set_saved_commit(&mut conn, RunId::from_uuid(run_saved), sha)
             .await
             .unwrap();
-        runs::set_published_commit(&mut conn, RunId::from_uuid(run_saved), pub_sha)
-            .await
-            .unwrap();
     }
+    sqlx::query("UPDATE runs SET published_commit = $2 WHERE id = $1")
+        .bind(run_saved)
+        .bind(pub_sha)
+        .execute(&pool)
+        .await
+        .unwrap();
 
     let read = api.key(api.tenant, "ana", &[Scope::Read]).await;
     let (status, one_saved) = api

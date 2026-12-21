@@ -349,6 +349,9 @@ fn hardened_git_invocation_passes_only_allowed_env_and_required_config_flags() {
         "GIT_CONFIG_NOSYSTEM",
         "GIT_NO_REPLACE_OBJECTS",
         "GIT_TERMINAL_PROMPT",
+        "HOME",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -358,6 +361,15 @@ fn hardened_git_invocation_passes_only_allowed_env_and_required_config_flags() {
     }
     let actual_keys: BTreeSet<String> = env_local.keys().cloned().collect();
     assert_eq!(actual_keys, expected_keys);
+    assert_eq!(env_local.get("HOME").map(String::as_str), Some("/dev/null"));
+    assert_eq!(
+        env_local.get("XDG_CONFIG_HOME").map(String::as_str),
+        Some("/dev/null")
+    );
+    assert_eq!(
+        env_local.get("XDG_CACHE_HOME").map(String::as_str),
+        Some("/dev/null")
+    );
     assert_eq!(
         env_local.get("GIT_CONFIG_NOSYSTEM").map(String::as_str),
         Some("1")

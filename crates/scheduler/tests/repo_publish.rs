@@ -66,7 +66,7 @@ async fn setup_verifying_issue(app: &PgPool, sched: &Scheduler) -> (IssueId, ak_
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn published_commit_is_write_once_and_validates_sha1(pool: PgPool) {
+async fn published_commit_is_write_once_lease_bound_and_validates_sha1(pool: PgPool) {
     let app = app_pool(&pool, 4).await;
     let sched = scheduler_with_tight_breaker(app.clone());
     let (_issue_id, run_id) = setup_verifying_issue(&app, &sched).await;
@@ -77,17 +77,53 @@ async fn published_commit_is_write_once_and_validates_sha1(pool: PgPool) {
         None
     );
 
-    // Formato inválido rechazado por CHECK.
-    let err = runs::set_published_commit(&mut conn, run_id, "no-es-sha")
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("published_commit"), "{err}");
-
     let sha1 = "a".repeat(40);
     let sha2 = "b".repeat(40);
-    runs::set_published_commit(&mut conn, run_id, &sha1)
+
+    // H9: la app NO puede hacer UPDATE directo sobre `runs.published_commit` (42501).
+    let direct_err = sqlx::query("UPDATE runs SET published_commit = $2 WHERE id = $1")
+        .bind(run_id.as_uuid())
+        .bind(&sha1)
+        .execute(&app)
         .await
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(
+        direct_err
+            .as_database_error()
+            .and_then(|d| d.code())
+            .as_deref(),
+        Some("42501"),
+        "{direct_err}"
+    );
+
+    // Formato inválido rechazado por `record_published_commit`.
+    let err = runs::record_published_commit(&mut conn, run_id, "w1", "no-es-sha")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("commit inválido"), "{err}");
+
+    // H9: otro worker (sin lease propio) recibe `false` y no escribe nada.
+    assert!(
+        !runs::record_published_commit(&mut conn, run_id, "otro-worker", &sha1)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        runs::published_commit(&mut conn, run_id).await.unwrap(),
+        None
+    );
+
+    // Con lease vivo de `w1`: escribe `sha1` y repetir el mismo SHA es idempotente.
+    assert!(
+        runs::record_published_commit(&mut conn, run_id, "w1", &sha1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        runs::record_published_commit(&mut conn, run_id, "w1", &sha1)
+            .await
+            .unwrap()
+    );
     assert_eq!(
         runs::published_commit(&mut conn, run_id)
             .await
@@ -99,10 +135,38 @@ async fn published_commit_is_write_once_and_validates_sha1(pool: PgPool) {
     assert_eq!(rec.published_commit.as_deref(), Some(sha1.as_str()));
 
     // Escritura única: cambiar a otro SHA falla.
-    let err = runs::set_published_commit(&mut conn, run_id, &sha2)
+    let err = runs::record_published_commit(&mut conn, run_id, "w1", &sha2)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("escritura única"), "{err}");
+
+    // H9: con lease vencido o borrado, `record_published_commit` devuelve `false` sin escribir.
+    let (_issue2, run2) = setup_verifying_issue(&app, &sched).await;
+    sqlx::query(
+        "UPDATE verification_leases SET lease_until = now() - interval '5 seconds' WHERE run_id = $1",
+    )
+    .bind(run2.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        !runs::record_published_commit(&mut conn, run2, "w1", &sha1)
+            .await
+            .unwrap()
+    );
+    assert_eq!(runs::published_commit(&mut conn, run2).await.unwrap(), None);
+
+    sqlx::query("DELETE FROM verification_leases WHERE run_id = $1")
+        .bind(run2.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        !runs::record_published_commit(&mut conn, run2, "w1", &sha1)
+            .await
+            .unwrap()
+    );
+    assert_eq!(runs::published_commit(&mut conn, run2).await.unwrap(), None);
 
     // INSERT directo con `published_commit` no nulo falla el trigger.
     let err = sqlx::query(
@@ -121,6 +185,68 @@ async fn published_commit_is_write_once_and_validates_sha1(pool: PgPool) {
         err.to_string().contains("published_commit nace vacío"),
         "{err}"
     );
+}
+
+/// H8: `block_verification_push_failed` rechaza bloquear si `p_repo` no coincide con
+/// `runs.workspace_repo` o si la corrida ya tiene `published_commit` registrado.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn block_verification_push_failed_rejects_repo_mismatch_and_already_published(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let sched = scheduler_with_tight_breaker(app.clone());
+    let (issue_id, run_id) = setup_verifying_issue(&app, &sched).await;
+    let commit = "1234567890abcdef1234567890abcdef12345678";
+    let fail_verdict = serde_json::json!({
+        "passed": false,
+        "checks": [{
+            "name": "publish",
+            "kind": "publish",
+            "passed": false,
+            "reason": "push_failed",
+            "evidence": { "error": "non_fast_forward" }
+        }]
+    });
+
+    // 1. `p_repo` distinto de `runs.workspace_repo` (`acme/api`) → error, sin bloquear el issue.
+    let err = sched
+        .block_verification_push_failed(
+            run_id,
+            issue_id,
+            &fail_verdict,
+            "acme/otro",
+            commit,
+            "non_fast_forward",
+            1,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("workspace_repo"), "{err}");
+
+    // 2. Una vez registrado `published_commit`, `block_verification_push_failed` se rechaza.
+    {
+        let mut conn = app.acquire().await.unwrap();
+        assert!(
+            runs::record_published_commit(&mut conn, run_id, "w1", commit)
+                .await
+                .unwrap()
+        );
+    }
+    let err = sched
+        .block_verification_push_failed(
+            run_id,
+            issue_id,
+            &fail_verdict,
+            "acme/api",
+            commit,
+            "non_fast_forward",
+            1,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("published_commit"), "{err}");
+
+    let mut conn = app.acquire().await.unwrap();
+    let stored = issues::get(&mut conn, issue_id).await.unwrap().unwrap();
+    assert_eq!(stored.state, IssueState::Verifying);
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
