@@ -715,3 +715,102 @@ async fn runs_workspace_repo_and_saved_commit_are_write_once_for_app(pool: PgPoo
     let db_err = ins_err.as_database_error().expect("error de Postgres");
     assert_eq!(db_err.code().as_deref(), Some("23514"));
 }
+
+/// T-09d (ADR-0074 §4): un `repo_save_failed` tras una herramienta larga bloquea el issue sin
+/// disparar el breaker del rol: la corrida dueña ya cerró `finished`/`awaiting_tool` y el issue
+/// bloqueado no vuelve a despertar ni a gastar tokens.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn complete_tool_job_save_failed_does_not_trip_role_breaker(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let mut cfg = config(Duration::from_secs(60), Duration::from_secs(10), 3);
+    cfg.default_breaker = BreakerConfig {
+        role_consecutive_failures: Some(1),
+        ..BreakerConfig::disabled()
+    };
+    let scheduler = common::scheduler(app.clone(), cfg);
+    let id = issue_from_event(&app, tenant()).await;
+    scheduler.schedule_actionable().await.unwrap();
+
+    let lease = scheduler
+        .checkout(&WorkerId::new("w"))
+        .await
+        .unwrap()
+        .expect("job listo");
+    scheduler.start_run(&lease).await.unwrap();
+    {
+        let mut conn = app.acquire().await.unwrap();
+        ak_store::runs::set_handoff(
+            &mut conn,
+            lease.run_id,
+            &serde_json::json!({ "next_step": "esperar" }),
+        )
+        .await
+        .unwrap();
+    }
+    let ak_scheduler::tools::ToolFinish::Requested { tool_job, .. } = scheduler
+        .finish_awaiting_tool(
+            &lease,
+            &ak_scheduler::tools::ToolRequest {
+                job_ref: "lt-0123456789abcdef".into(),
+                name: "suite".into(),
+                command: "echo ok".into(),
+                artifact_hash: "0".repeat(64),
+                rtk_filter: None,
+                spool_ref: "host:/ws".into(),
+                timeout: Duration::from_secs(60),
+                grace: Duration::from_secs(60),
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("tope inesperado")
+    };
+    assert!(scheduler.start_tool_job(tool_job, "w").await.unwrap());
+    let outcome = ak_store::tool_jobs::ToolOutcome {
+        state: ak_store::tool_jobs::ToolJobState::Completed,
+        exit_code: Some(0),
+        summary: Some("ok\n".into()),
+        summary_lines: Some(1),
+        log_ref: None,
+        log_bytes: Some(3),
+        log_truncated: Some(false),
+        recall_hash: None,
+        detail: None,
+        saved_commit: None,
+    };
+    assert!(
+        scheduler
+            .complete_tool_job_save_failed(
+                tool_job,
+                "w",
+                &outcome,
+                "acme/demo",
+                "unsafe_git_layout"
+            )
+            .await
+            .unwrap()
+    );
+
+    let blocked = issue(&app, id).await;
+    assert_eq!(
+        (blocked.state, blocked.block_reason),
+        (
+            IssueState::Blocked,
+            Some(ak_store::issues::BlockReason::RepoSaveFailed)
+        )
+    );
+    let role_paused: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM role_pauses WHERE role = $1 AND cleared_at IS NULL)",
+    )
+    .bind(&lease.role)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        !role_paused,
+        "fallar el guardado tras una herramienta no dispara el breaker del rol"
+    );
+    assert!(events_of(&pool, "breaker.tripped").await.is_empty());
+    assert_eq!(events_of(&pool, "repo.save_failed").await.len(), 1);
+}

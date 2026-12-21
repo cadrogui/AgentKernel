@@ -718,13 +718,18 @@ impl Worker {
         };
         let tool_ctx = tools::ToolContext {
             pool: pool.clone(),
+            scheduler: scheduler.clone(),
             launcher: Arc::clone(&launcher),
+            docker: docker.clone(),
             store: Arc::clone(&traces),
             sandbox: config.sandbox.clone(),
             workspaces: config.workspaces_dir.clone(),
             worker_id: config.worker_id.clone(),
             settings: config.tools.clone(),
             host_path: config.agent_env.get("PATH").map(str::to_owned),
+            repos: config.repos.clone(),
+            repos_dir: config.repos_dir.clone(),
+            repo_git_timeout: config.repo_git_timeout,
         };
         let enrich = ak_enricher::EnrichConfig::new(
             config.prometheus_url.as_deref(),
@@ -834,6 +839,7 @@ impl Worker {
     /// entre wakes; ADR-0051).
     pub fn set_clock(&mut self, clock: ak_scheduler::Clock) {
         self.scheduler = self.scheduler.clone().with_clock(clock);
+        self.tool_ctx.scheduler = self.scheduler.clone();
     }
 
     pub fn set_budget_gate(&mut self, gate: Arc<dyn BudgetGate>) {
@@ -4867,7 +4873,7 @@ fn pins_from_json(value: &serde_json::Value) -> BasePins {
         .collect()
 }
 
-fn sandbox_ref(handle: &SandboxHandle) -> SandboxRef {
+pub(crate) fn sandbox_ref(handle: &SandboxHandle) -> SandboxRef {
     match handle {
         SandboxHandle::ProcessGroup(pgid) => SandboxRef::Host { pgid: *pgid },
         SandboxHandle::Container { name, .. } => SandboxRef::Docker {

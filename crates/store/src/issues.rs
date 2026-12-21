@@ -440,6 +440,11 @@ pub async fn apply(
         | IssueEvent::RequestTool => {}
     }
     let issue = get_for_update(conn, id).await?;
+    if issue.state == IssueState::AwaitingTool && event == IssueEvent::Block {
+        return Err(StoreError::Invalid(
+            "salir de awaiting_tool es de la herramienta: tool_jobs::complete_save_failed",
+        ));
+    }
     let event = enforce_caps(&issue, event);
     let next = issue.state.apply(event)?;
     let reentries = match event {

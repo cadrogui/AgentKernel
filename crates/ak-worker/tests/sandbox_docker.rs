@@ -2748,3 +2748,142 @@ async fn docker_real_auditor_role_passes_with_valid_deliverables(pool: PgPool) {
     assert_eq!(issue(&pool, id).await.state, IssueState::Done);
     assert!(docker().owned(&owner_of(&s)).unwrap().is_empty());
 }
+
+/// T-09d (ADR-0074 §4, punta a punta en Docker): una herramienta larga delegada por el PEP real
+/// corre en `ak-tool-<id>` sobre el clon de `/workspace`, deja un archivo nuevo, al morir el
+/// contenedor el worker guarda un commit de foto en el espejo registrando `tool_jobs.saved_commit`
+/// y el wake `tool_completed` siguiente arranca en un clon nuevo que ya contiene ese archivo.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn a_long_tool_in_docker_saves_its_files_to_the_mirror_for_the_next_wake(pool: PgPool) {
+    let origin = tempfile::tempdir().unwrap();
+    let repos_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        origin.path().join("README.md"),
+        "contenido-inicial-docker\n",
+    )
+    .unwrap();
+    let git_origin = |args: &[&str]| {
+        let out = Command::new("git")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.name=ak-test",
+                "-c",
+                "user.email=ak-test@example.invalid",
+            ])
+            .args(args)
+            .current_dir(origin.path())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git_origin(&["init", "-q", "-b", "main"]);
+    git_origin(&["add", "README.md"]);
+    git_origin(&["commit", "-q", "-m", "inicial"]);
+
+    let input = serde_json::json!({ "command": "cp README.md generado_por_tool.txt" });
+    let (s, mut config) = pep_config("dev", "Bash", &input, false);
+    let _cleanup = Cleanup(owner_of(&s));
+    let registry_toml = format!(
+        "[repos.\"acme/docker-tool\"]\norigin = \"{}\"\ndefault_branch = \"main\"\n",
+        origin.path().display()
+    );
+    config.repos = ak_policy::repos::RepoRegistry::parse(&registry_toml).unwrap();
+    config.repos_dir = Some(repos_dir.path().to_path_buf());
+    config.tools = ak_worker::ToolSettings {
+        long_tools: ak_policy::long_tools::LongTools::parse(
+            "[[tool]]\nname = \"copy-artifact\"\nroles = [\"dev\"]\n\
+             command = [\"cp\"]\ntimeout_secs = 120\n",
+        )
+        .unwrap(),
+        ..ak_worker::ToolSettings::default()
+    };
+
+    let req = ak_store::issues::IssueRequest {
+        tenant_id: ak_domain::TenantId::INTERNAL,
+        role: "dev".into(),
+        title: "herramienta larga con clon en docker".into(),
+        body: "Copiar README.md en herramienta larga".into(),
+        verify_cmd: None,
+        max_attempts: 3,
+        max_pending_reentries: 3,
+        priority: 0,
+        objective_id: None,
+        repo: Some("acme/docker-tool".into()),
+        channel: "akctl",
+        requested_by: "test".to_owned(),
+        event_id: ak_domain::EventId::from_uuid(uuid::Uuid::now_v7()),
+        correlation_id: ak_domain::CorrelationId::from_uuid(uuid::Uuid::now_v7()),
+    };
+    let app = common::app_pool(&pool).await;
+    let mut tx = app.begin().await.unwrap();
+    let issue_id = ak_store::issues::request(&mut tx, &req).await.unwrap().id;
+    tx.commit().await.unwrap();
+
+    let mut w = worker(&pool, config.clone()).await;
+    let first = w.tick().await.unwrap().runs[0].clone();
+    assert_eq!(
+        first.job_outcome,
+        Some(ak_scheduler::JobOutcome::AwaitingTool),
+        "{first:?}"
+    );
+    assert_eq!(first.issue_state, Some(IssueState::AwaitingTool));
+    let initial_saved = first
+        .saved_commit
+        .clone()
+        .expect("la corrida inicial guardó la rama");
+    let tool_job = first.tool_job.expect("herramienta delegada");
+
+    // Esperamos que la herramienta termine en su contenedor y el worker guarde la foto.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let t = loop {
+        let mut conn = pool.acquire().await.unwrap();
+        let t = ak_store::tool_jobs::get(&mut conn, tool_job)
+            .await
+            .unwrap()
+            .unwrap();
+        if t.state.is_terminal() {
+            break t;
+        }
+        assert!(Instant::now() < deadline, "la herramienta no terminó");
+        drop(conn);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    };
+    assert_eq!(
+        (t.state, t.exit_code),
+        (ak_store::tool_jobs::ToolJobState::Completed, Some(0))
+    );
+    let saved_after_tool = t
+        .saved_commit
+        .clone()
+        .expect("tool_jobs.saved_commit fijado tras herramienta en Docker");
+    assert_ne!(
+        saved_after_tool, initial_saved,
+        "la herramienta dejó un archivo nuevo y debe crear un commit de foto"
+    );
+    assert_eq!(issue(&pool, issue_id).await.state, IssueState::Queued);
+
+    // El wake siguiente (`tool_completed`) corre en un clon fresco y ve `generado_por_tool.txt`.
+    drop(w);
+    let mut second = config.clone();
+    second.agent_env.set("FAKE_CLAUDE_SCENARIO", "rtk_bash");
+    second
+        .agent_env
+        .set("FAKE_BASH_COMMAND", "cat generado_por_tool.txt");
+    second.allowed_env.push("FAKE_BASH_COMMAND".into());
+    let mut w = worker(&pool, second.clone()).await;
+    let wake = w.tick().await.unwrap().runs[0].clone();
+    assert_ne!(wake.run_id, first.run_id);
+    let wake_workdir = ak_worker::RunPaths::new(s.workspaces.path(), wake.run_id).workdir;
+    let copied = std::fs::read_to_string(wake_workdir.join("generado_por_tool.txt"))
+        .expect("el clon del wake siguiente en Docker debe tener generado_por_tool.txt");
+    assert_eq!(copied, "contenido-inicial-docker\n");
+    assert!(docker().owned(&owner_of(&s)).unwrap().is_empty());
+}

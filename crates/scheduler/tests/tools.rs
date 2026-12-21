@@ -89,6 +89,7 @@ fn completed(exit: i32) -> ToolOutcome {
         log_truncated: Some(false),
         recall_hash: Some("0f49b8bbb463".into()),
         detail: None,
+        saved_commit: None,
     }
 }
 
@@ -231,15 +232,25 @@ async fn only_the_tool_functions_leave_awaiting_tool(pool: PgPool) {
         issues::apply(&mut conn, issue, IssueEvent::ToolReturned).await,
         Err(StoreError::Invalid(_))
     ));
-    let err = sqlx::query("UPDATE issues SET state = 'queued' WHERE id = $1")
-        .bind(issue.as_uuid())
-        .execute(&mut *conn)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        err.as_database_error().and_then(|d| d.code()).as_deref(),
-        Some("42501")
-    );
+    assert!(matches!(
+        issues::apply(&mut conn, issue, IssueEvent::Block).await,
+        Err(StoreError::Invalid(_))
+    ));
+    for sql in [
+        "UPDATE issues SET state = 'queued' WHERE id = $1",
+        "UPDATE issues SET state = 'blocked', block_reason = 'repo_save_failed' WHERE id = $1",
+    ] {
+        let err = sqlx::query(sql)
+            .bind(issue.as_uuid())
+            .execute(&mut *conn)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.as_database_error().and_then(|d| d.code()).as_deref(),
+            Some("42501"),
+            "{sql}"
+        );
+    }
     for sql in [
         "UPDATE tool_jobs SET state = 'completed' WHERE id = $1",
         "DELETE FROM tool_jobs WHERE id = $1",
@@ -375,4 +386,141 @@ async fn finish_refuses_awaiting_tool_without_a_tool(pool: PgPool) {
         Err(SchedulerError::ToolRequestRequired { .. })
     ));
     assert_eq!(issue_state(&app, issue).await.0, IssueState::Leased);
+}
+
+/// T-09d (ADR-0074 §4): `tool_jobs.saved_commit` es de escritura única y valida SHA-1 de 40 hex;
+/// `complete_tool_job_save_failed` valida argumentos, cierra la herramienta con su resultado real
+/// (`saved_commit = None`), bloquea el issue (`awaiting_tool -> blocked`, `repo_save_failed`) sin
+/// reencolar y emite `tool.completed` y `repo.save_failed` en una sola transacción.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn saved_commit_is_write_once_and_complete_save_failed_blocks_atomically(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let s = scheduler(&app);
+    let issue_ok = issue_from_event(&app, tenant()).await;
+    let (_, id_ok) = delegate(&s, &app, Duration::from_secs(600), Duration::from_secs(60)).await;
+    assert!(s.start_tool_job(id_ok, WORKER).await.unwrap());
+    assert_eq!(tool(&app, id_ok).await.saved_commit, None);
+
+    // SHA inválido rechazado por `complete_tool_job`.
+    let mut bad_sha = completed(0);
+    bad_sha.saved_commit = Some("NO-ES-UN-SHA".into());
+    let err = s
+        .complete_tool_job(id_ok, WORKER, &bad_sha)
+        .await
+        .unwrap_err();
+    let SchedulerError::Store(err) = err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(sqlstate(&err).as_deref(), Some("23514"));
+
+    // Cierre feliz con `saved_commit` válido: queda fijado y el dueño tampoco puede mutarlo.
+    let sha1 = "a".repeat(40);
+    let sha2 = "b".repeat(40);
+    let mut ok_outcome = completed(0);
+    ok_outcome.saved_commit = Some(sha1.clone());
+    assert!(
+        s.complete_tool_job(id_ok, WORKER, &ok_outcome)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        tool(&app, id_ok).await.saved_commit.as_deref(),
+        Some(sha1.as_str())
+    );
+    assert_eq!(issue_state(&app, issue_ok).await.0, IssueState::Queued);
+    let mut_err = sqlx::query("UPDATE tool_jobs SET saved_commit = $2 WHERE id = $1")
+        .bind(id_ok)
+        .bind(&sha2)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        mut_err
+            .as_database_error()
+            .and_then(|d| d.code())
+            .as_deref(),
+        Some("23514")
+    );
+    // Drenamos el wake de `issue_ok` para que el próximo `delegate` tome `issue_fail`.
+    assert_eq!(s.schedule_actionable().await.unwrap().len(), 1);
+    let ok_wake = s.checkout(&WorkerId::new(WORKER)).await.unwrap().unwrap();
+    assert_eq!(ok_wake.issue_id, issue_ok);
+    s.cancel_by_human(ok_wake.job_id).await.unwrap();
+
+    // Camino de falla al guardar tras la herramienta:
+    let issue_fail = issue_from_event(&app, tenant()).await;
+    let (lease_fail, id_fail) =
+        delegate(&s, &app, Duration::from_secs(600), Duration::from_secs(60)).await;
+    assert_eq!(lease_fail.issue_id, issue_fail);
+    assert!(s.start_tool_job(id_fail, WORKER).await.unwrap());
+
+    // Argumentos inválidos se rechazan antes de tocar la base.
+    assert!(matches!(
+        s.complete_tool_job_save_failed(id_fail, WORKER, &completed(0), "acme/#bad", "git_failed")
+            .await,
+        Err(SchedulerError::InvalidArgument { field: "repo", .. })
+    ));
+    assert!(matches!(
+        s.complete_tool_job_save_failed(id_fail, WORKER, &completed(0), "acme/demo", "Bad-Code")
+            .await,
+        Err(SchedulerError::InvalidArgument { field: "code", .. })
+    ));
+    assert_eq!(
+        issue_state(&app, issue_fail).await.0,
+        IssueState::AwaitingTool
+    );
+
+    // Otro worker no puede cerrarla.
+    let err = s
+        .complete_tool_job_save_failed(id_fail, "otro", &completed(0), "acme/demo", "git_failed")
+        .await
+        .unwrap_err();
+    let SchedulerError::Store(err) = err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"));
+
+    // Cierre atómico con resultado real de la herramienta + bloqueo del issue + eventos.
+    assert!(
+        s.complete_tool_job_save_failed(
+            id_fail,
+            WORKER,
+            &completed(0),
+            "acme/demo",
+            "unsafe_git_layout"
+        )
+        .await
+        .unwrap()
+    );
+    // Idempotente: repetir devuelve false.
+    assert!(
+        !s.complete_tool_job_save_failed(
+            id_fail,
+            WORKER,
+            &completed(0),
+            "acme/demo",
+            "unsafe_git_layout"
+        )
+        .await
+        .unwrap()
+    );
+    let t = tool(&app, id_fail).await;
+    assert_eq!((t.state, t.exit_code), (ToolJobState::Completed, Some(0)));
+    assert_eq!(t.saved_commit, None);
+    assert_eq!(
+        issue_state(&app, issue_fail).await,
+        (IssueState::Blocked, None, Some("repo_save_failed".into()))
+    );
+    // Sin wake para el issue bloqueado.
+    assert!(s.schedule_actionable().await.unwrap().is_empty());
+    let failed_events = events_of(&pool, "repo.save_failed").await;
+    assert_eq!(failed_events.len(), 1);
+    let obj = failed_events[0].as_object().unwrap();
+    assert_eq!(obj.len(), 6, "misma forma que en run_job: {obj:?}");
+    assert_eq!(obj["issue_id"], json!(issue_fail));
+    assert_eq!(obj["run_id"], json!(lease_fail.run_id));
+    assert_eq!(obj["job_id"], json!(lease_fail.job_id));
+    assert_eq!(obj["role"], json!(lease_fail.role));
+    assert_eq!(obj["repo"], json!("acme/demo"));
+    assert_eq!(obj["reason"], json!("unsafe_git_layout"));
 }

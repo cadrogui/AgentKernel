@@ -73,6 +73,7 @@ const ISSUE_EDGES: &[(I, IE, I)] = &[
     (I::Merging, IE::PendingEventsExhausted, I::Blocked),
     (I::Leased, IE::RequestTool, I::AwaitingTool),
     (I::AwaitingTool, IE::ToolReturned, I::Queued),
+    (I::AwaitingTool, IE::Block, I::Blocked),
 ];
 const ISSUE_TERMINALS: &[I] = &[I::Done, I::Failed];
 

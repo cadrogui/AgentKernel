@@ -1501,7 +1501,7 @@ pub(crate) async fn emit_internal(
 }
 
 /// Código de error estable para `repo.save_failed` (`^[a-z][a-z0-9_]{0,39}$`).
-fn is_valid_repo_save_code(code: &str) -> bool {
+pub(crate) fn is_valid_repo_save_code(code: &str) -> bool {
     let bytes = code.as_bytes();
     (1..=40).contains(&bytes.len())
         && bytes[0].is_ascii_lowercase()
