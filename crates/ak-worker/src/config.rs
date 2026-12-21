@@ -24,6 +24,11 @@ const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 3600;
 const DEFAULT_LEASE_TTL_SECS: u64 = 60;
 const DEFAULT_LEASE_GRACE_SECS: u64 = 10;
 const DEFAULT_POLL_INTERVAL_MS: u64 = 1000;
+/// Cada cuánto sondea la parada de emergencia en corridas vivas (`AK_HALT_POLL_INTERVAL_MS`,
+/// ADR-0075 §5).
+pub const DEFAULT_HALT_POLL_INTERVAL_MS: u64 = 2000;
+const MIN_HALT_POLL_INTERVAL_MS: u64 = 200;
+const MAX_HALT_POLL_INTERVAL_MS: u64 = 10_000;
 const DEFAULT_PRICES_FILE: &str = "policies/prices.toml";
 const DEFAULT_QUOTA_POLICY_FILE: &str = "policies/quota.toml";
 const DEFAULT_ROUTING_FILE: &str = "policies/routing.toml";
@@ -171,6 +176,9 @@ pub struct WorkerConfig {
     pub lease_ttl: Duration,
     pub lease_grace: Duration,
     pub poll_interval: Duration,
+    /// Cada cuánto sondea la parada de emergencia en corridas vivas (`AK_HALT_POLL_INTERVAL_MS`,
+    /// 2000 ms, acotado 200..=10000 ms; ADR-0075 §5). Los tests pueden bajarlo en `WorkerConfig`.
+    pub halt_poll_interval: Duration,
     /// Reintentos del asiento antes de dejarlo en el spool, con espera `base × 2ⁿ`.
     pub ledger_retries: u32,
     pub ledger_retry_base: Duration,
@@ -637,6 +645,14 @@ impl WorkerConfig {
             });
         }
         let repo_git_timeout = Duration::from_secs(repo_git_timeout_secs);
+        let halt_poll_ms = number("AK_HALT_POLL_INTERVAL_MS", DEFAULT_HALT_POLL_INTERVAL_MS)?;
+        if !(MIN_HALT_POLL_INTERVAL_MS..=MAX_HALT_POLL_INTERVAL_MS).contains(&halt_poll_ms) {
+            return Err(ConfigError::Invalid {
+                name: "AK_HALT_POLL_INTERVAL_MS",
+                value: halt_poll_ms.to_string(),
+            });
+        }
+        let halt_poll_interval = Duration::from_millis(halt_poll_ms);
         let experiments = match get("AK_EXPERIMENTS_FILE") {
             None => crate::experiments::Experiments::default(),
             Some(path) => crate::experiments::Experiments::load(std::path::Path::new(&path))
@@ -724,6 +740,7 @@ impl WorkerConfig {
                 "AK_POLL_INTERVAL_MS",
                 DEFAULT_POLL_INTERVAL_MS,
             )?),
+            halt_poll_interval,
             ledger_retries,
             ledger_retry_base: Duration::from_millis(positive(
                 "AK_LEDGER_RETRY_BASE_MS",
@@ -1822,6 +1839,45 @@ mod repo_mirror_config_tests {
                     err,
                     ConfigError::Invalid {
                         name: "AK_REPO_GIT_TIMEOUT_SECS",
+                        ..
+                    }
+                ),
+                "esperaba Invalid para {bad:?}, obtuve {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn halt_poll_interval_default_bounds_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let policies_dir = dir.path().join("policies");
+        std::fs::create_dir_all(&policies_dir).unwrap();
+        let policies_str = policies_dir.to_str().unwrap();
+
+        let cfg = WorkerConfig::from_lookup(lookup(&base_vars(policies_str, &[]))).unwrap();
+        assert_eq!(cfg.halt_poll_interval, Duration::from_millis(2000));
+
+        for (raw, expected) in [("200", 200), ("10000", 10_000), ("500", 500)] {
+            let cfg = WorkerConfig::from_lookup(lookup(&base_vars(
+                policies_str,
+                &[("AK_HALT_POLL_INTERVAL_MS", raw)],
+            )))
+            .unwrap();
+            assert_eq!(cfg.halt_poll_interval, Duration::from_millis(expected));
+        }
+
+        for bad in ["0", "199", "10001", "-1", "abc"] {
+            let err = WorkerConfig::from_lookup(lookup(&base_vars(
+                policies_str,
+                &[("AK_HALT_POLL_INTERVAL_MS", bad)],
+            )))
+            .err()
+            .unwrap();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Invalid {
+                        name: "AK_HALT_POLL_INTERVAL_MS",
                         ..
                     }
                 ),

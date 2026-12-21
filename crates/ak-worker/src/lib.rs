@@ -75,6 +75,32 @@ pub use ak_verifiers::Verdict;
 pub use config::{ConfigError, SandboxMode, ToolSettings, WorkerConfig};
 pub use spool::RunPaths;
 
+/// Tope del guardado de la rama del issue cuando una corrida fue cortada por parada de
+/// emergencia (T-13a, ADR-0075 §5).
+const HALT_REPO_SAVE_CAP: Duration = Duration::from_secs(30);
+
+const HALTED_HANDOFF_SUMMARY: &str = "corrida interrumpida por parada de emergencia de la plataforma; los cambios locales no guardados pudieron perderse";
+const HALTED_HANDOFF_NEXT_STEP: &str =
+    "revisar el estado del repositorio antes de seguir y retomar la tarea desde lo pendiente";
+
+/// Aborta una tarea en segundo plano al salir del ámbito, evitando fugas ante un `?`.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Resultado de pedir al broker las credenciales de una corrida.
+enum IssuedCredentials {
+    Issued(SandboxEnv),
+    Denied(String),
+    /// El broker rechazó por parada de emergencia (`reason == "platform_halted"`): no bloquea el
+    /// issue con `CredentialDenied` sino que difiere con `PlatformHalted` (ADR-0075 §4).
+    PlatformHalted,
+}
+
 /// Cómo se invoca el perfil, en el fondo de la pila de decoradores (ADR-0030). Seam para
 /// tests (p. ej. simular un pánico del driver); en producción es `Profile::run`.
 pub type DriverFn = fn(&Profile, &RunRequest) -> RunResult;
@@ -971,12 +997,19 @@ impl Worker {
             };
             let tenant = lease.tenant_id;
             let run = self.run_job(lease).await?;
-            self.recompute_objective_after(run.issue_id).await;
+            // Una corrida cortada por parada no cuenta para el estancamiento de objetivos (ADR-0075 §5).
+            if run.job_outcome != Some(JobOutcome::PlatformHalted) {
+                self.recompute_objective_after(run.issue_id).await;
+            }
             self.check_cache_after(tenant, &run.role).await;
-            // Una falla de infraestructura no se reintenta en la misma vuelta (L-071).
+            // Una falla de infraestructura, cuota diferida o parada de emergencia corta la vuelta (L-071, ADR-0075 §5).
             let backoff = matches!(
                 run.job_outcome,
-                Some(JobOutcome::InfraFailure | JobOutcome::QuotaDeferred)
+                Some(
+                    JobOutcome::InfraFailure
+                        | JobOutcome::QuotaDeferred
+                        | JobOutcome::PlatformHalted
+                )
             );
             report.runs.push(run);
             if backoff {
@@ -1767,6 +1800,15 @@ impl Worker {
                     id: lease.issue_id.as_uuid(),
                 })?
         };
+        // Primera revalidación pre-lanzamiento (T-13a, ADR-0075 §4): antes de asignar brazo y de
+        // reclamar aprobaciones R3 (un solo uso). Un error de base falla cerrado.
+        let halted_early = {
+            let mut conn = self.pool.acquire().await?;
+            ak_store::platform_halts::is_halted(&mut conn, lease.tenant_id).await?
+        };
+        if halted_early {
+            return self.finish_halted_before_setup(&lease, &role).await;
+        }
         // Experimento A/B del rol (E13-S2, ADR-0073): el brazo sale del hash del issue, queda en la
         // corrida y, si no es `control`, la corrida usa el rol del brazo.
         let role = self.assign_arm(&lease).await?.unwrap_or(role);
@@ -1950,8 +1992,10 @@ impl Worker {
         );
 
         // Credenciales del rol (E3-S2, ADR-0048): las emite el broker antes de lanzar y solo
-        // viajan en el entorno del proceso. Una denegada no se arregla reintentando. Antes del
-        // heartbeat: un error de la base sale con `?` sin dejar el lease sostenido.
+        // viajan en el entorno del proceso. Una denegada no se arregla reintentando, salvo
+        // `platform_halted` que difiere la corrida (ADR-0075 §4). Antes del heartbeat: un error de
+        // la base sale con `?` sin dejar el lease sostenido.
+        let mut broker_halted = false;
         let credentials = if prompt.is_err() {
             Ok(SandboxEnv::new())
         } else if let Some(reason) = failover_mismatch {
@@ -1959,8 +2003,17 @@ impl Worker {
         } else if let Some(reason) = model_unavailable {
             Err(reason)
         } else {
-            self.issue_credentials(&role, &profile_name, &lease, claimed.first())
+            match self
+                .issue_credentials(&role, &profile_name, &lease, claimed.first())
                 .await?
+            {
+                IssuedCredentials::Issued(env) => Ok(env),
+                IssuedCredentials::Denied(reason) => Err(reason),
+                IssuedCredentials::PlatformHalted => {
+                    broker_halted = true;
+                    Err("parada de emergencia activa (broker)".to_owned())
+                }
+            }
         };
         // Repositorio del issue (T-08/T-09b, ADR-0074 §3-4): en wake `Fresh` se lee el origen
         // antes del heartbeat; en `Resume` se hereda `workspace_repo` de la corrida dueña del
@@ -1987,21 +2040,23 @@ impl Worker {
             SessionDecision::Resume { session } => Some(session.clone()),
             SessionDecision::Fresh => None,
         };
-        let cancel = CancelFlag::new();
-        // El heartbeat sostiene el lease durante la corrida y los reintentos del asiento.
-        let heartbeat = tokio::spawn(heartbeat_loop(
+        let lease_cancel = CancelFlag::new();
+        let halt_cancel = lease_cancel.child();
+        // El heartbeat sostiene el lease durante la corrida, los reintentos del asiento y el
+        // cierre limpio previo al guardado de la rama (ADR-0075 §5).
+        let heartbeat = AbortOnDrop(tokio::spawn(heartbeat_loop(
             self.scheduler.clone(),
             lease.clone(),
             self.scheduler.config().lease.heartbeat_interval(),
-            cancel.clone(),
-        ));
+            lease_cancel.clone(),
+        )));
         // Señal de vida desde el stream del spool (E7-S5): como máximo cada 30 s.
-        let activity = tokio::spawn(activity::activity_loop(
+        let activity = AbortOnDrop(tokio::spawn(activity::activity_loop(
             self.pool.clone(),
             lease.run_id,
             activity::Watcher::new(&paths.stream_file()),
             activity::ACTIVITY_INTERVAL,
-        ));
+        )));
         // La aprobación entregada a esta corrida (E6-S3, ADR-0062): el PEP la acepta solo por su
         // hash, antes de `use_by` y una vez.
         let approved = claimed
@@ -2014,7 +2069,7 @@ impl Worker {
             .collect::<Vec<_>>();
         // Un contexto que no compila no se arregla reintentando (E10-S1, re-QA).
         let context_failed = prompt.is_err();
-        let credential_failed = credentials.is_err();
+        let credential_failed = credentials.is_err() && !broker_halted;
         // Redacción de todo texto de la corrida que guarda el worker (invariante 5).
         let mut redactor = self.config.agent_env.clone();
         // Lo que, si aparece en una entrada de memoria, la rechaza entera (E10-S5).
@@ -2144,7 +2199,7 @@ impl Worker {
                         &lease,
                         &prompt,
                         &paths,
-                        cancel.clone(),
+                        halt_cancel.clone(),
                         Grants {
                             credentials,
                             approved: &approved,
@@ -2173,13 +2228,65 @@ impl Worker {
             message
         });
         // La base de los `diff` se fija antes de que el agente toque el repo (ADR-0042).
-        let prepared_ok = prepared.is_ok();
+        let mut prepared = prepared;
+        let mut prepared_ok = prepared.is_ok();
         let base_pins = if prepared_ok {
             self.pin_bases(&lease, &paths, &redactor, session.workspace_run)
                 .await
         } else {
             BasePins::new()
         };
+        // Segunda revalidación pre-lanzamiento (T-13a, ADR-0075 §4): justo antes de lanzar el
+        // driver, por si la parada llegó durante la compilación del contexto, la emisión de
+        // credenciales o el clon. Un error de base falla cerrado (limpiando lo creado).
+        let halted_before_launch = if prepared_ok {
+            let check = match self.pool.acquire().await {
+                Ok(mut conn) => ak_store::platform_halts::is_halted(&mut conn, lease.tenant_id)
+                    .await
+                    .map_err(WorkerError::from),
+                Err(err) => Err(WorkerError::from(err)),
+            };
+            match check {
+                Ok(true) => {
+                    tracing::info!(
+                        run_id = %lease.run_id,
+                        issue_id = %lease.issue_id,
+                        "parada de emergencia activa justo antes de lanzar el driver: se revocan credenciales y no se lanza"
+                    );
+                    if !role.credentials.is_empty()
+                        || api_key_credential(&role, &profile_name).is_some()
+                    {
+                        self.revoke_credentials(lease.run_id).await;
+                    }
+                    // Solo se descarta el directorio de trabajo si lo creó esta corrida (`Fresh`),
+                    // nunca el heredado de un `Resume`.
+                    if session.workspace_run.is_none() {
+                        let _ = std::fs::remove_dir_all(&paths.workdir);
+                    }
+                    prepared = Err("parada de emergencia activa antes de lanzar".to_owned());
+                    prepared_ok = false;
+                    true
+                }
+                Ok(false) => false,
+                Err(err) => {
+                    if !role.credentials.is_empty()
+                        || api_key_credential(&role, &profile_name).is_some()
+                    {
+                        self.revoke_credentials(lease.run_id).await;
+                    }
+                    if session.workspace_run.is_none() {
+                        let _ = std::fs::remove_dir_all(&paths.workdir);
+                    }
+                    if memory_run.is_some() {
+                        memory::remove_snapshot(&paths.input);
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            false
+        };
+        let pre_launch_halted = broker_halted || halted_before_launch;
         let deps = StackDeps {
             ledger: Arc::new(WorkerLedgerSink {
                 writer: self.writer.clone(),
@@ -2203,6 +2310,16 @@ impl Worker {
             redactor.clone(),
             checkpoint_rx,
         ));
+        // Sondeo dedicado de parada de emergencia mientras corre el driver (T-13a, ADR-0075 §5).
+        // Se aborta apenas vuelve el driver para no activar `halt_cancel` durante el cierre.
+        let halt_watch = prepared_ok.then(|| {
+            AbortOnDrop(tokio::spawn(halt_watch_loop(
+                self.pool.clone(),
+                lease.tenant_id,
+                self.config.halt_poll_interval,
+                halt_cancel.clone(),
+            )))
+        });
         let runner = Arc::clone(&role);
         let driver = self.driver;
         let metering_removed = self.metering_removed();
@@ -2233,6 +2350,7 @@ impl Worker {
             }
         })
         .await;
+        drop(halt_watch);
         // El pedido (y con él el aviso) se soltó al terminar el driver.
         let sandbox = recorder.await.ok().flatten();
         let (mut result, ledger) = match joined {
@@ -2294,8 +2412,7 @@ impl Worker {
             }
         };
         tracing::debug!(run_id = %lease.run_id, stored = checkpoints_stored, dropped, "checkpoints de la corrida");
-        heartbeat.abort();
-        activity.abort();
+        drop(activity);
         // Último vistazo antes de cerrar la corrida (después, la base ya no lo acepta).
         activity::record(
             &self.pool,
@@ -2303,7 +2420,11 @@ impl Worker {
             &mut activity::Watcher::new(&paths.stream_file()),
         )
         .await;
-        let mut lease_lost = cancel.is_cancelled();
+        // Precedencia inequívoca (T-13a, ADR-0075 §5): lease perdido > presupuesto agotado > parada.
+        let mut lease_lost = lease_cancel.is_cancelled();
+        let halted = !lease_lost
+            && result.outcome != RunOutcome::AbortedBudget
+            && (pre_launch_halted || halt_cancel.is_cancelled());
         let last_checkpoint_text = last_checkpoint.clone();
 
         // Decisiones del PEP (E6-S5) y pedido de aprobación R3 (E6-S3), antes del handoff: un
@@ -2324,6 +2445,7 @@ impl Worker {
         };
         let approval_request = pep_outcome.request.filter(|_| {
             !lease_lost
+                && !halted
                 && !context_failed
                 && result.retry.is_none()
                 && matches!(result.outcome, RunOutcome::Completed | RunOutcome::MaxTurns)
@@ -2350,6 +2472,7 @@ impl Worker {
         let tool_request = pep_outcome.tool.filter(|_| {
             approval_request.is_none()
                 && !lease_lost
+                && !halted
                 && !context_failed
                 && result.retry.is_none()
                 && matches!(result.outcome, RunOutcome::Completed | RunOutcome::MaxTurns)
@@ -2365,6 +2488,17 @@ impl Worker {
                 "leer su resultado (código de salida y resumen) en el wake que la sigue; no \
                  repetir el comando salvo que haga falta otra corrida"
                     .to_owned(),
+                0,
+            ));
+        }
+        // Parada de emergencia (T-13a, ADR-0075 §5): envuelve siempre cualquier handoff previo
+        // avisando que los cambios locales no guardados pudieron perderse.
+        if halted {
+            result.handoff = Some(ak_drivers::Handoff::interrupted(
+                result.handoff.take(),
+                lease.run_id,
+                HALTED_HANDOFF_SUMMARY.to_owned(),
+                HALTED_HANDOFF_NEXT_STEP.to_owned(),
                 0,
             ));
         }
@@ -2432,12 +2566,19 @@ impl Worker {
         let quota_deferred = self
             .record_quota(&role, &profile_name, &result, &lease, issue.correlation_id)
             .await?;
+        // El latido principal ya sostuvo el cierre de sesión, handoff y cuota; el guardado de la
+        // rama levanta su propio `save_heartbeat` (ADR-0075 §5).
+        drop(heartbeat);
+        if lease_cancel.is_cancelled() {
+            lease_lost = true;
+        }
         // `AK-NEEDS-HUMAN` (ADR-0034 §4): solo de una corrida que terminó bien, sin reintento del
-        // proveedor ni cuota diferida (esos caminos no bloquean el issue), y solo si el rol lo
-        // permite; si no, se ignora y se cuenta.
+        // proveedor ni cuota diferida ni parada (esos caminos no bloquean el issue), y solo si el
+        // rol lo permite; si no, se ignora y se cuenta.
         let needs_human = match result.needs_human.take() {
             Some(question)
-                if !context_failed
+                if !halted
+                    && !context_failed
                     && !quota_deferred
                     && result.retry.is_none()
                     && matches!(result.outcome, RunOutcome::Completed | RunOutcome::MaxTurns) =>
@@ -2458,7 +2599,8 @@ impl Worker {
         };
         // `AK-STATUS` (ADR-0036 §1): con la misma condición que `AK-NEEDS-HUMAN`. El token ya
         // está validado por el driver; el motivo es dato y nunca decide nada.
-        let status_eligible = !context_failed
+        let status_eligible = !halted
+            && !context_failed
             && !quota_deferred
             && result.retry.is_none()
             && matches!(result.outcome, RunOutcome::Completed | RunOutcome::MaxTurns);
@@ -2520,7 +2662,7 @@ impl Worker {
         // instantánea se borra siempre.
         if let Some(memory_run) = &memory_run {
             memory::remove_snapshot(&paths.input);
-            if !lease_lost && !context_failed {
+            if !lease_lost && !halted && !context_failed {
                 let screen = memory::Screen {
                     redactor: &redactor,
                     secrets: &secret_values,
@@ -2571,12 +2713,12 @@ impl Worker {
                     }
                     Heartbeat::Extended { .. } => {
                         let save_cancel = CancelFlag::new();
-                        let save_heartbeat = tokio::spawn(heartbeat_loop(
+                        let save_heartbeat = AbortOnDrop(tokio::spawn(heartbeat_loop(
                             self.scheduler.clone(),
                             lease.clone(),
                             self.scheduler.config().lease.heartbeat_interval(),
                             save_cancel.clone(),
-                        ));
+                        )));
                         let save_outcome: Result<repo_save::SavedBranch, (&'static str, String)> =
                             if let (Some(entry), Some(repos_dir)) = (
                                 self.config.repos.get(repo_name).cloned(),
@@ -2589,7 +2731,13 @@ impl Worker {
                                 let workdir = paths.workdir.clone();
                                 let issue_id = lease.issue_id;
                                 let run_id = lease.run_id;
-                                let timeout = self.config.repo_git_timeout;
+                                // Con parada de emergencia, el guardado es de mejor esfuerzo con
+                                // tope de 30 s (T-13a, ADR-0075 §5).
+                                let timeout = if halted {
+                                    self.config.repo_git_timeout.min(HALT_REPO_SAVE_CAP)
+                                } else {
+                                    self.config.repo_git_timeout
+                                };
                                 match tokio::task::spawn_blocking(move || {
                                     let req = repo_save::SaveRequest {
                                         repos_dir: &repos_dir,
@@ -2620,7 +2768,7 @@ impl Worker {
                                     ),
                                 ))
                             };
-                        save_heartbeat.abort();
+                        drop(save_heartbeat);
                         if save_cancel.is_cancelled() {
                             lease_lost = true;
                         } else {
@@ -2653,30 +2801,54 @@ impl Worker {
                                             let detail = redactor.redact(&format!(
                                                 "no se pudo registrar el commit guardado: {err}"
                                             ));
-                                            tracing::error!(
-                                                run_id = %lease.run_id,
-                                                issue_id = %lease.issue_id,
-                                                repo = %repo_name,
-                                                code = "record_failed",
-                                                error = %detail,
-                                                "no se pudo guardar la rama del issue"
-                                            );
-                                            repo_save_failure =
-                                                Some((repo_name.to_owned(), "record_failed"));
+                                            if halted {
+                                                // Mejor esfuerzo durante parada: nunca `finish_repo_save_failed`.
+                                                tracing::warn!(
+                                                    run_id = %lease.run_id,
+                                                    issue_id = %lease.issue_id,
+                                                    repo = %repo_name,
+                                                    code = "record_failed",
+                                                    error = %detail,
+                                                    "guardado de rama omitido tras parada de emergencia"
+                                                );
+                                            } else {
+                                                tracing::error!(
+                                                    run_id = %lease.run_id,
+                                                    issue_id = %lease.issue_id,
+                                                    repo = %repo_name,
+                                                    code = "record_failed",
+                                                    error = %detail,
+                                                    "no se pudo guardar la rama del issue"
+                                                );
+                                                repo_save_failure =
+                                                    Some((repo_name.to_owned(), "record_failed"));
+                                            }
                                         }
                                     }
                                 }
                                 Err((code, raw_detail)) => {
                                     let detail = redactor.redact(&raw_detail);
-                                    tracing::error!(
-                                        run_id = %lease.run_id,
-                                        issue_id = %lease.issue_id,
-                                        repo = %repo_name,
-                                        code,
-                                        error = %detail,
-                                        "no se pudo guardar la rama del issue"
-                                    );
-                                    repo_save_failure = Some((repo_name.to_owned(), code));
+                                    if halted {
+                                        // Mejor esfuerzo durante parada: nunca `finish_repo_save_failed`.
+                                        tracing::warn!(
+                                            run_id = %lease.run_id,
+                                            issue_id = %lease.issue_id,
+                                            repo = %repo_name,
+                                            code,
+                                            error = %detail,
+                                            "guardado de rama omitido tras parada de emergencia"
+                                        );
+                                    } else {
+                                        tracing::error!(
+                                            run_id = %lease.run_id,
+                                            issue_id = %lease.issue_id,
+                                            repo = %repo_name,
+                                            code,
+                                            error = %detail,
+                                            "no se pudo guardar la rama del issue"
+                                        );
+                                        repo_save_failure = Some((repo_name.to_owned(), code));
+                                    }
                                 }
                             }
                         }
@@ -2684,10 +2856,14 @@ impl Worker {
                 }
             }
         }
-        let driver_outcome = match (&needs_human, &agent_blocked) {
-            (Some(_), _) => ak_scheduler::NEEDS_HUMAN_OUTCOME.to_owned(),
-            (None, Some(_)) => ak_scheduler::AGENT_BLOCKED_OUTCOME.to_owned(),
-            (None, None) => result.outcome.to_string(),
+        let driver_outcome = if halted {
+            ak_scheduler::PLATFORM_HALTED_OUTCOME.to_owned()
+        } else {
+            match (&needs_human, &agent_blocked) {
+                (Some(_), _) => ak_scheduler::NEEDS_HUMAN_OUTCOME.to_owned(),
+                (None, Some(_)) => ak_scheduler::AGENT_BLOCKED_OUTCOME.to_owned(),
+                (None, None) => result.outcome.to_string(),
+            }
         };
         match self.pool.acquire().await {
             Ok(mut conn) => {
@@ -2769,6 +2945,8 @@ impl Worker {
         // por buena: vuelve por infraestructura.
         let job_outcome = if report.ledger_pending && !spooled {
             JobOutcome::InfraFailure
+        } else if halted {
+            JobOutcome::PlatformHalted
         } else if context_failed {
             JobOutcome::ContextError
         } else if routing_failed {
@@ -4048,24 +4226,152 @@ impl Worker {
             .filter(|t| t.state.is_terminal()))
     }
 
-    /// Pide al broker cada credencial que declara el rol (E3-S2, ADR-0048). `Ok(Err(motivo))`
+    /// Cierra una corrida que detectó la parada de emergencia en la primera revalidación de
+    /// `run_job`, antes de asignar brazo, reclamar aprobaciones R3, compilar contexto, emitir
+    /// credenciales o clonar el repo (T-13a, ADR-0075 §4).
+    async fn finish_halted_before_setup(
+        &self,
+        lease: &Lease,
+        role: &Arc<Role>,
+    ) -> Result<RunReport, WorkerError> {
+        tracing::info!(
+            run_id = %lease.run_id,
+            issue_id = %lease.issue_id,
+            role = %lease.role,
+            "parada de emergencia activa antes de preparar la corrida: no se lanza"
+        );
+        let profile_name = first_profile(role).spec().name.clone();
+        let deps = StackDeps {
+            ledger: Arc::new(WorkerLedgerSink {
+                writer: self.writer.clone(),
+                workspaces_dir: self.config.workspaces_dir.clone(),
+                runtime: tokio::runtime::Handle::current(),
+            }),
+            budget: Arc::clone(&self.budget),
+            prices: Arc::clone(&self.writer.prices),
+            cache_hit_ratio: Some(self.scheduler.metrics().cache_hit_ratio.clone()),
+            launcher: Arc::clone(&self.launcher),
+        };
+        let runner = Arc::clone(role);
+        let driver = self.driver;
+        let metering_removed = self.metering_removed();
+        let (tenant_id, run_id, profile) = (lease.tenant_id, lease.run_id, profile_name);
+        let joined = tokio::task::spawn_blocking(move || {
+            let stack = build_stack(
+                &runner,
+                &profile,
+                driver,
+                tenant_id,
+                run_id,
+                &deps,
+                metering_removed,
+            );
+            stack.record_unlaunched("parada de emergencia activa antes de lanzar".to_owned())
+        })
+        .await;
+        let ledger = match joined {
+            Ok(metered) => split(metered).1,
+            Err(err) => {
+                tracing::error!(run_id = %lease.run_id, error = %err, "la pila del driver terminó mal al asentar corrida parada");
+                LedgerStatus::Pending { spooled: false }
+            }
+        };
+        let mut handoff = ak_drivers::Handoff::interrupted(
+            None,
+            lease.run_id,
+            HALTED_HANDOFF_SUMMARY.to_owned(),
+            HALTED_HANDOFF_NEXT_STEP.to_owned(),
+            0,
+        );
+        handoff.issue_id = Some(lease.issue_id);
+        if handoff.fit(ak_drivers::HANDOFF_MAX_TOKENS, |text| {
+            HeuristicEstimator.estimate(text)
+        }) {
+            tracing::warn!(run_id = %lease.run_id, "handoff recortado al tope de tokens");
+        }
+        let stored = match (serde_json::to_value(&handoff), self.pool.acquire().await) {
+            (Ok(json), Ok(mut conn)) => runs::set_handoff(&mut conn, lease.run_id, &json)
+                .await
+                .map_err(|e| e.to_string()),
+            (Err(e), _) => Err(e.to_string()),
+            (_, Err(e)) => Err(e.to_string()),
+        };
+        if let Err(err) = stored {
+            tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo guardar el handoff");
+        }
+        let driver_outcome = ak_scheduler::PLATFORM_HALTED_OUTCOME.to_owned();
+        match self.pool.acquire().await {
+            Ok(mut conn) => {
+                if let Err(err) =
+                    runs::set_driver_outcome(&mut conn, lease.run_id, &driver_outcome).await
+                {
+                    tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo guardar el resultado del driver");
+                }
+            }
+            Err(err) => {
+                tracing::error!(run_id = %lease.run_id, error = %err, "no se pudo guardar el resultado del driver");
+            }
+        }
+        let (ledger_entries, ledger_pending, spooled) = match ledger {
+            LedgerStatus::Recorded { entries } => (entries, false, true),
+            LedgerStatus::Pending { spooled } => (0, true, spooled),
+        };
+        let job_outcome = if ledger_pending && !spooled {
+            JobOutcome::InfraFailure
+        } else {
+            JobOutcome::PlatformHalted
+        };
+        let mut report = RunReport {
+            run_id: lease.run_id,
+            issue_id: lease.issue_id,
+            role: lease.role.clone(),
+            outcome: driver_outcome,
+            job_outcome: Some(job_outcome),
+            issue_state: None,
+            verdict: None,
+            ledger_entries,
+            ledger_pending,
+            lease_lost: false,
+            trace_ref: None,
+            pep_decisions: 0,
+            approval_id: None,
+            tool_job: None,
+            saved_commit: None,
+        };
+        match self.scheduler.finish(lease, job_outcome).await {
+            Ok(finished) => {
+                report.issue_state = Some(finished.issue);
+            }
+            Err(SchedulerError::LeaseLost { .. }) => {
+                tracing::warn!(run_id = %lease.run_id, "lease perdido al cerrar el job");
+                report.lease_lost = true;
+            }
+            Err(err) => return Err(err.into()),
+        }
+        Ok(report)
+    }
+
+    /// Pide al broker cada credencial que declara el rol (E3-S2, ADR-0048). `Ok(Denied(motivo))`
     /// si alguna se niega (catálogo, Cedar, proveedor, tope): la corrida no se lanza y el issue
-    /// queda `blocked` con `credential_denied`. Un error de la base es de infraestructura.
+    /// queda `blocked` con `credential_denied`; `Ok(PlatformHalted)` si el broker negó por parada
+    /// de emergencia (ADR-0075 §4). Un error de la base es de infraestructura.
     async fn issue_credentials(
         &self,
         role: &Role,
         profile_name: &str,
         lease: &Lease,
         claimed: Option<&approvals::ApprovalRecord>,
-    ) -> Result<Result<SandboxEnv, String>, WorkerError> {
+    ) -> Result<IssuedCredentials, WorkerError> {
         let mut env = SandboxEnv::new();
         // La clave de la API (E4-S7, ADR-0059) solo en corridas del perfil API.
         let api_key = api_key_credential(role, profile_name);
         if role.credentials.is_empty() && api_key.is_none() {
-            return Ok(Ok(env));
+            return Ok(IssuedCredentials::Issued(env));
         }
         let Some(broker) = &self.broker else {
-            return Ok(Err("sin broker de credenciales".to_owned()));
+            return Ok(IssuedCredentials::Denied(
+                "sin broker de credenciales".to_owned(),
+            ));
         };
         let run_max = role.run_timeout.unwrap_or(self.config.default_run_timeout);
         // Solo con el PEP en el sandbox una credencial R3 queda atada al artefacto aprobado.
@@ -4082,7 +4388,11 @@ impl Worker {
                     self.revoke_credentials(lease.run_id).await;
                     return Err(err.into());
                 }
-                Err(err) => return Ok(Err(format!("credencial {name}: {err}"))),
+                Err(err) => {
+                    return Ok(IssuedCredentials::Denied(format!(
+                        "credencial {name}: {err}"
+                    )));
+                }
             };
             let approval = match (r3, claimed) {
                 (None, _) => None,
@@ -4108,7 +4418,7 @@ impl Worker {
                     // La redacción no lo taparía (corto o con caracteres que JSON escapa): no
                     // llega al agente; lo emitido se revoca al salir de la corrida.
                     tracing::warn!(run_id = %lease.run_id, credential = %name, "credencial con un secreto que no se puede redactar");
-                    return Ok(Err(format!(
+                    return Ok(IssuedCredentials::Denied(format!(
                         "credencial {name}: el secreto no se puede redactar (menos de {} bytes o caracteres que JSON escapa)",
                         ak_drivers::MIN_REDACTED_LEN
                     )));
@@ -4118,7 +4428,7 @@ impl Worker {
                 {
                     tracing::warn!(run_id = %lease.run_id, credential = %name, kind = %issued.kind(), "la credencial del perfil API no es una clave de la API");
                     self.revoke_credentials(lease.run_id).await;
-                    return Ok(Err(format!(
+                    return Ok(IssuedCredentials::Denied(format!(
                         "credencial {name}: el perfil API exige kind = {}",
                         ak_drivers::API_KEY_CREDENTIAL_KIND
                     )));
@@ -4145,13 +4455,22 @@ impl Worker {
                     self.revoke_credentials(lease.run_id).await;
                     return Err(err.into());
                 }
+                Err(ak_broker::BrokerError::Denied { reason })
+                    if reason == ak_scheduler::PLATFORM_HALTED_OUTCOME =>
+                {
+                    tracing::warn!(run_id = %lease.run_id, credential = %name, "credencial denegada por parada de emergencia");
+                    self.revoke_credentials(lease.run_id).await;
+                    return Ok(IssuedCredentials::PlatformHalted);
+                }
                 Err(err) => {
                     tracing::warn!(run_id = %lease.run_id, credential = %name, error = %err, "credencial denegada");
-                    return Ok(Err(format!("credencial {name}: {err}")));
+                    return Ok(IssuedCredentials::Denied(format!(
+                        "credencial {name}: {err}"
+                    )));
                 }
             }
         }
-        Ok(Ok(env))
+        Ok(IssuedCredentials::Issued(env))
     }
 
     /// Revoca en la base y en el proveedor lo emitido para la corrida. Un fallo se registra:
@@ -5093,6 +5412,36 @@ async fn verification_heartbeat_loop(
                 tracing::error!(run_id = %lease.run_id, error = %err, "latido de verificación con error; se reintenta");
             }
         }
+    }
+}
+
+/// Sondea la parada de emergencia del tenant durante una corrida viva (T-13a, ADR-0075 §5).
+/// Consulta **antes** del primer `sleep` para cerrar la ventana inmediata tras el lanzamiento.
+/// Un error transitorio de la base se registra y se reintenta en la vuelta siguiente, sin cortar.
+async fn halt_watch_loop(
+    pool: PgPool,
+    tenant_id: TenantId,
+    interval: Duration,
+    halt_cancel: CancelFlag,
+) {
+    loop {
+        match pool.acquire().await {
+            Ok(mut conn) => match ak_store::platform_halts::is_halted(&mut conn, tenant_id).await {
+                Ok(true) => {
+                    tracing::warn!(tenant_id = %tenant_id, "parada de emergencia detectada: se corta la corrida viva");
+                    halt_cancel.cancel();
+                    return;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::error!(tenant_id = %tenant_id, error = %err, "error al consultar la parada de emergencia; se reintenta");
+                }
+            },
+            Err(err) => {
+                tracing::error!(tenant_id = %tenant_id, error = %err, "no se pudo obtener conexión para consultar la parada de emergencia; se reintenta");
+            }
+        }
+        tokio::time::sleep(interval).await;
     }
 }
 

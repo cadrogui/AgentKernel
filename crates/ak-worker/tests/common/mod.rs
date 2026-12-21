@@ -112,6 +112,7 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         lease_ttl: Duration::from_secs(30),
         lease_grace: Duration::from_secs(1),
         poll_interval: Duration::from_millis(100),
+        halt_poll_interval: Duration::from_millis(ak_worker::config::DEFAULT_HALT_POLL_INTERVAL_MS),
         ledger_retries: 2,
         ledger_retry_base: Duration::from_millis(50),
         agent_env,

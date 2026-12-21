@@ -232,6 +232,7 @@ pub async fn held_criticals(
              ORDER BY h.seq DESC LIMIT 1
          ) h
          WHERE j.state = 'queued' AND job_severity(j) >= 3
+           AND NOT platform_is_halted(j.tenant_id)
            AND role_held(j.tenant_id, j.role, job_severity(j), $1)
          ORDER BY j.created_at, j.id
          LIMIT $2",
