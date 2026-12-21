@@ -18,11 +18,11 @@ pub const CATALOG_FILE: &str = "credentials.toml";
 /// TTL máximo que acepta la tabla (`credentials_issued_ttl`).
 pub const MAX_TTL_SECS: u32 = 3600;
 
-/// Nombres que una credencial nunca puede ocupar en el sandbox (D12-3, ADR-0048): cambian
+/// Nombres que una credencial nunca puede ocupar en el sandbox (D12-3, ADR-0048, T-15): cambian
 /// cómo arranca un proceso, a dónde sale el tráfico o la identidad de la CLI. La misma lista
-/// vive en la base (`credential_env_var_allowed`, 20261017110100); el test
+/// vive en la base (`credential_env_var_allowed`, 20261222110000); el test
 /// `env_var_blacklist_matches_the_database` comprueba que coinciden.
-pub const ENV_VAR_DENIED_NAMES: [&str; 33] = [
+pub const ENV_VAR_DENIED_NAMES: [&str; 44] = [
     "PATH",
     "HOME",
     "USER",
@@ -56,6 +56,17 @@ pub const ENV_VAR_DENIED_NAMES: [&str; 33] = [
     "SSL_CERT_DIR",
     "CURL_CA_BUNDLE",
     "REQUESTS_CA_BUNDLE",
+    "GLIBC_TUNABLES",
+    "OPENSSL_CONF",
+    "SSLKEYLOGFILE",
+    "AWS_CA_BUNDLE",
+    "AWS_ENDPOINT_URL",
+    "LESSOPEN",
+    "HOSTALIASES",
+    "RES_OPTIONS",
+    "RUSTC_WRAPPER",
+    "PIP_INDEX_URL",
+    "KUBECONFIG",
 ];
 
 /// Prefijos prohibidos: la plataforma (`AK_`), el cargador dinámico (`LD_`, `DYLD_`), la CLI y
@@ -308,6 +319,45 @@ scope = { repositories = ["acme/api"] }
             assert!(Catalog::parse(&OK.replace(from, to)).is_err(), "{to}");
         }
         assert!(Catalog::parse(&format!("{OK}{OK}")).is_err(), "repetido");
+    }
+
+    #[test]
+    fn rejects_t15_hardened_env_vars() {
+        const HARDENED: [&str; 11] = [
+            "GLIBC_TUNABLES",
+            "OPENSSL_CONF",
+            "SSLKEYLOGFILE",
+            "AWS_CA_BUNDLE",
+            "AWS_ENDPOINT_URL",
+            "LESSOPEN",
+            "HOSTALIASES",
+            "RES_OPTIONS",
+            "RUSTC_WRAPPER",
+            "PIP_INDEX_URL",
+            "KUBECONFIG",
+        ];
+        for name in HARDENED {
+            assert!(!env_var_allowed(name), "{name} debe estar prohibida");
+            assert!(
+                Catalog::parse(
+                    &OK.replace("env_var = \"GH_TOKEN\"", &format!("env_var = {name:?}"))
+                )
+                .is_err(),
+                "Catalog::parse debió rechazar {name}"
+            );
+            let mut entry = Catalog::parse(OK)
+                .unwrap()
+                .get("github-dev")
+                .unwrap()
+                .to_entry();
+            entry.env_var = name.to_owned();
+            assert!(
+                CredentialSpec::validate(entry).is_err(),
+                "CredentialSpec::validate debió rechazar {name}"
+            );
+        }
+        assert!(env_var_allowed("AWS_SESSION_TOKEN"));
+        assert!(env_var_allowed("KUBECONFIG_TOKEN"));
     }
 
     #[test]

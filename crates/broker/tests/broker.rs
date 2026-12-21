@@ -814,6 +814,17 @@ async fn env_var_blacklist_matches_the_database(pool: PgPool) {
         "PERL5OPT",
         "RTK_DB_PATH",
         "XDG_CONFIG_HOME",
+        "GLIBC_TUNABLES",
+        "OPENSSL_CONF",
+        "SSLKEYLOGFILE",
+        "AWS_CA_BUNDLE",
+        "AWS_ENDPOINT_URL",
+        "LESSOPEN",
+        "HOSTALIASES",
+        "RES_OPTIONS",
+        "RUSTC_WRAPPER",
+        "PIP_INDEX_URL",
+        "KUBECONFIG",
         "gh_token",
         "",
     ] {
@@ -837,16 +848,36 @@ async fn env_var_blacklist_matches_the_database(pool: PgPool) {
     }
 
     let catalog = Catalog::load_dir(&policies_dir()).unwrap();
-    let mut entry = catalog.get("github-dev").unwrap().to_entry();
-    entry.env_var = "CLAUDE_CODE_OAUTH_TOKEN".to_owned();
+    let base = catalog.get("github-dev").unwrap().to_entry();
     let mut admin = env.admin.acquire().await.unwrap();
-    let err = credentials::catalog_set(&mut admin, &entry, "ana")
-        .await
-        .unwrap_err();
-    let ak_store::StoreError::Db(err) = err else {
-        panic!("{err:?}")
-    };
-    assert_eq!(sqlstate(&err).as_deref(), Some("23514"));
+    for denied in [
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "GLIBC_TUNABLES",
+        "OPENSSL_CONF",
+        "SSLKEYLOGFILE",
+        "AWS_CA_BUNDLE",
+        "AWS_ENDPOINT_URL",
+        "LESSOPEN",
+        "HOSTALIASES",
+        "RES_OPTIONS",
+        "RUSTC_WRAPPER",
+        "PIP_INDEX_URL",
+        "KUBECONFIG",
+    ] {
+        let mut entry = base.clone();
+        entry.env_var = denied.to_owned();
+        assert!(
+            ak_broker::CredentialSpec::validate(entry.clone()).is_err(),
+            "CredentialSpec::validate debió rechazar {denied}"
+        );
+        let err = credentials::catalog_set(&mut admin, &entry, "ana")
+            .await
+            .unwrap_err();
+        let ak_store::StoreError::Db(err) = err else {
+            panic!("{denied}: {err:?}")
+        };
+        assert_eq!(sqlstate(&err).as_deref(), Some("23514"), "{denied}");
+    }
 }
 
 const H21_HASH: &str = "abababababababababababababababababababababababababababababababab";

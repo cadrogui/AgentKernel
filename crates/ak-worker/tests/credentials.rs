@@ -430,3 +430,290 @@ async fn verifier_evidence_never_carries_the_credential(pool: PgPool) {
             .unwrap();
     assert_eq!(leaked, 0);
 }
+
+async fn set_catalog_entry(pool: &PgPool, name: &str, kind: &str, env_var: &str, ttl_secs: i32) {
+    let admin = ak_store::connect_with(
+        ak_store::admin_options_for(&pool.connect_options()).unwrap(),
+        1,
+    )
+    .await
+    .unwrap();
+    let mut conn = admin.acquire().await.unwrap();
+    let entry = ak_store::credentials::CatalogEntry {
+        name: name.to_owned(),
+        kind: kind.to_owned(),
+        provider: "static".to_owned(),
+        risk: 1,
+        reason: "reversible".to_owned(),
+        ttl_secs,
+        env_var: env_var.to_owned(),
+        scope: serde_json::json!({}),
+    };
+    ak_store::credentials::catalog_set(&mut conn, &entry, "test")
+        .await
+        .unwrap();
+}
+
+/// T-15 (H18, RH-06): el worker no arranca si una credencial del rol tiene `ttl_secs` menor que
+/// el tope de tiempo de su corrida (tanto `run_timeout_secs` del rol como `default_run_timeout`
+/// del worker, y también para credenciales R3). El error nombra el rol, la credencial y ambos
+/// números, sin incluir secretos.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn worker_refuses_to_start_when_credential_ttl_is_shorter_than_run_timeout(pool: PgPool) {
+    let mut s = setup("cred_echo", None);
+    s.config
+        .static_credentials
+        .set("AK_CRED_GITHUB_DEV", SECRET);
+    s.config
+        .static_credentials
+        .set("AK_CRED_VAULT_ADMIN", SECRET);
+    load_credential_catalog(&pool).await;
+    // `aws-readonly` tiene ttl_secs = 1800 en `policies/credentials.toml`.
+    write_role_with_credentials_and_timeout(&s, "\"aws-readonly\"", 1801);
+    let err = ak_worker::Worker::new(
+        s.config.clone(),
+        common::app_pool(&pool).await,
+        ak_scheduler::Metrics::new().unwrap(),
+    )
+    .await
+    .err()
+    .expect("no debería arrancar con ttl < run_timeout_secs");
+    let msg = err.to_string();
+    assert!(msg.contains("\"dev\""), "{msg}");
+    assert!(msg.contains("\"aws-readonly\""), "{msg}");
+    assert!(msg.contains("1800"), "{msg}");
+    assert!(msg.contains("1801"), "{msg}");
+    assert!(!msg.contains(SECRET), "{msg}");
+
+    // Sin `run_timeout_secs` en el rol, aplica `default_run_timeout` del worker.
+    write_role_with_credentials(&s.roles, &["aws-readonly"]);
+    s.config.default_run_timeout = Duration::from_secs(2400);
+    let err = ak_worker::Worker::new(
+        s.config.clone(),
+        common::app_pool(&pool).await,
+        ak_scheduler::Metrics::new().unwrap(),
+    )
+    .await
+    .err()
+    .expect("no debería arrancar con ttl < default_run_timeout");
+    let msg = err.to_string();
+    assert!(msg.contains("\"dev\""), "{msg}");
+    assert!(msg.contains("\"aws-readonly\""), "{msg}");
+    assert!(msg.contains("1800"), "{msg}");
+    assert!(msg.contains("2400"), "{msg}");
+    assert!(!msg.contains(SECRET), "{msg}");
+
+    // Credencial R3 (`vault-admin`, ttl_secs = 900) también entra en la regla.
+    write_role_with_credentials_and_timeout(&s, "\"vault-admin\"", 1200);
+    s.config.default_run_timeout = Duration::from_secs(30);
+    let err = ak_worker::Worker::new(
+        s.config.clone(),
+        common::app_pool(&pool).await,
+        ak_scheduler::Metrics::new().unwrap(),
+    )
+    .await
+    .err()
+    .expect("no debería arrancar con credencial R3 más corta que la corrida");
+    let msg = err.to_string();
+    assert!(msg.contains("\"vault-admin\""), "{msg}");
+    assert!(msg.contains("900"), "{msg}");
+    assert!(msg.contains("1200"), "{msg}");
+}
+
+/// T-15 (H18, RH-06): la base acota toda emisión a 60 min (`MAX_TTL_SECS = 3600`); un rol con
+/// credenciales cuyo tope supera 3600 s nunca puede cumplir la regla y el error indica bajar el
+/// tope de la corrida.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn worker_refuses_to_start_when_run_timeout_exceeds_broker_max_ttl(pool: PgPool) {
+    let s = setup("cred_echo", None);
+    load_credential_catalog(&pool).await;
+    write_role_with_credentials_and_timeout(&s, "\"github-dev\"", 3601);
+    let err = ak_worker::Worker::new(
+        s.config.clone(),
+        common::app_pool(&pool).await,
+        ak_scheduler::Metrics::new().unwrap(),
+    )
+    .await
+    .err()
+    .expect("no debería arrancar con run_timeout > MAX_TTL_SECS");
+    let msg = err.to_string();
+    assert!(msg.contains("\"dev\""), "{msg}");
+    assert!(msg.contains("\"github-dev\""), "{msg}");
+    assert!(msg.contains("3601"), "{msg}");
+    assert!(msg.contains("3600"), "{msg}");
+    assert!(msg.contains("bajar run_timeout_secs"), "{msg}");
+}
+
+/// T-15 (H18, RH-06): el worker arranca cuando `ttl_secs` es igual o mayor que el tope de la
+/// corrida, y las credenciales de `[merge]` quedan fuera de esta regla.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn worker_starts_when_credential_ttl_matches_or_exceeds_run_timeout(pool: PgPool) {
+    let s = setup("cred_echo", None);
+    load_credential_catalog(&pool).await;
+    // Igual: `aws-readonly` tiene ttl_secs = 1800 y run_timeout_secs = 1800.
+    write_role_with_credentials_and_timeout(&s, "\"aws-readonly\"", 1800);
+    let _w = worker(&pool, s.config.clone()).await;
+
+    // Mayor: `github-dev` tiene ttl_secs = 3600 y run_timeout_secs = 1800.
+    write_role_with_credentials_and_timeout(&s, "\"github-dev\"", 1800);
+    let _w = worker(&pool, s.config.clone()).await;
+
+    // `[merge]` usa su propio tope (<= 10 min en la base) y queda fuera de esta regla aunque su
+    // credencial tenga ttl_secs menor que `run_timeout_secs` del rol.
+    set_catalog_entry(
+        &pool,
+        "github-merge-short",
+        "github_installation_token",
+        "GH_MERGE_TOKEN",
+        300,
+    )
+    .await;
+    common::write_role(
+        &s.roles,
+        &format!(
+            "name = \"{}\"\n\
+             tools = [\"Bash\", \"Read\", \"Edit\"]\n\
+             run_timeout_secs = 1800\n\
+             [[profiles]]\n\
+             name = \"dev-subscription\"\n\
+             harness = \"claude_code_cli\"\n\
+             provider = \"subscription\"\n\
+             model = \"claude-sonnet-5-5\"\n\
+             max_turns = 30\n\
+             [[verifiers]]\n\
+             name = \"ci\"\n\
+             kind = \"github_checks\"\n\
+             repo = \"acme/api\"\n\
+             [merge]\n\
+             credential = \"github-merge-short\"\n\
+             method = \"squash\"\n",
+            common::ROLE
+        ),
+    );
+    let mut cfg = s.config.clone();
+    cfg.github_self_logins = vec!["ak-bot".to_owned()];
+    let _w = worker(&pool, cfg).await;
+}
+
+/// T-15 (H18, RH-06): la `api_key_credential` de un perfil también se valida contra el tope de
+/// tiempo de la corrida.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn worker_validates_api_key_credential_ttl_against_run_timeout(pool: PgPool) {
+    let s = setup("cred_echo", None);
+    set_catalog_entry(
+        &pool,
+        "anthropic-api-short",
+        "anthropic_api_key",
+        "LLM_API_KEY_HOLDER",
+        600,
+    )
+    .await;
+    let role_toml = |timeout: u64| {
+        format!(
+            "name = \"{}\"\n\
+             tools = [\"Bash\", \"Read\", \"Edit\"]\n\
+             run_timeout_secs = {timeout}\n\
+             [[profiles]]\n\
+             name = \"dev-subscription\"\n\
+             harness = \"claude_code_cli\"\n\
+             provider = \"subscription\"\n\
+             model = \"claude-sonnet-5-5\"\n\
+             max_turns = 30\n\
+             [[profiles]]\n\
+             name = \"dev-api\"\n\
+             harness = \"claude_code_cli\"\n\
+             provider = \"anthropic_api\"\n\
+             model = \"claude-sonnet-5-5\"\n\
+             max_turns = 30\n\
+             api_key_credential = \"anthropic-api-short\"\n",
+            common::ROLE
+        )
+    };
+    common::write_role(&s.roles, &role_toml(900));
+    let err = ak_worker::Worker::new(
+        s.config.clone(),
+        common::app_pool(&pool).await,
+        ak_scheduler::Metrics::new().unwrap(),
+    )
+    .await
+    .err()
+    .expect("no debería arrancar con api_key_credential más corta que la corrida");
+    let msg = err.to_string();
+    assert!(msg.contains("\"dev\""), "{msg}");
+    assert!(msg.contains("\"anthropic-api-short\""), "{msg}");
+    assert!(msg.contains("600"), "{msg}");
+    assert!(msg.contains("900"), "{msg}");
+
+    common::write_role(&s.roles, &role_toml(600));
+    let _w = worker(&pool, s.config.clone()).await;
+}
+
+/// T-15 (H18, RH-06): un rol con experimento A/B activo cuyos brazos cargan una credencial más
+/// corta que la corrida no arranca.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn worker_refuses_to_start_with_experiment_arm_short_credential_ttl(pool: PgPool) {
+    let mut s = setup("cred_echo", None);
+    set_catalog_entry(
+        &pool,
+        "anthropic-arm-short",
+        "anthropic_api_key",
+        "LLM_ARM_KEY_HOLDER",
+        300,
+    )
+    .await;
+    common::write_role(
+        &s.roles,
+        &format!(
+            "name = \"{}\"\n\
+             tools = [\"Bash\", \"Read\", \"Edit\"]\n\
+             run_timeout_secs = 600\n\
+             [[profiles]]\n\
+             name = \"dev-subscription\"\n\
+             harness = \"claude_code_cli\"\n\
+             provider = \"subscription\"\n\
+             model = \"claude-sonnet-5-5\"\n\
+             max_turns = 30\n\
+             [[profiles]]\n\
+             name = \"dev-api\"\n\
+             harness = \"claude_code_cli\"\n\
+             provider = \"anthropic_api\"\n\
+             model = \"claude-sonnet-5-5\"\n\
+             max_turns = 30\n\
+             api_key_credential = \"anthropic-arm-short\"\n",
+            common::ROLE
+        ),
+    );
+    s.config.experiments = ak_worker::experiments::Experiments::parse(
+        r#"
+[[experiments]]
+id = "exp-cred-ttl"
+role = "dev"
+enabled = true
+[[experiments.arms]]
+name = "control"
+weight = 1
+[[experiments.arms]]
+name = "api-only"
+weight = 1
+[experiments.arms.overrides]
+profiles = [
+  { name = "dev-subscription", harness = "claude_code_cli", provider = "subscription", model = "claude-sonnet-5-5", max_turns = 20 },
+  { name = "dev-api", harness = "claude_code_cli", provider = "anthropic_api", model = "claude-sonnet-5-5", max_turns = 20, api_key_credential = "anthropic-arm-short" },
+]
+"#,
+    )
+    .unwrap();
+    let err = ak_worker::Worker::new(
+        s.config.clone(),
+        common::app_pool(&pool).await,
+        ak_scheduler::Metrics::new().unwrap(),
+    )
+    .await
+    .err()
+    .expect("no debería arrancar con brazo de experimento y credencial más corta");
+    let msg = err.to_string();
+    assert!(msg.contains("\"dev\""), "{msg}");
+    assert!(msg.contains("\"anthropic-arm-short\""), "{msg}");
+    assert!(msg.contains("300"), "{msg}");
+    assert!(msg.contains("600"), "{msg}");
+}

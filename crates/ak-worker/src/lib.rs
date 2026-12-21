@@ -685,6 +685,7 @@ impl Worker {
             .map(|s: &ak_verifiers::merge::MergeSpec| s.credential.as_str())
             .chain(canary_credentials.iter().copied())
             .collect();
+        check_credential_ttls(&config, &pool, &roles, &variants).await?;
         let broker = build_broker(&config, &pool, &roles, &platform_credentials).await?;
         let merger = match (&broker, merge_specs.is_empty()) {
             (_, true) => None,
@@ -5646,6 +5647,110 @@ fn check_publish_credentials(
     Ok(())
 }
 
+/// Ningún rol ni brazo de experimento puede arrancar con una credencial (`credentials` o
+/// `api_key_credential` de un perfil) cuyo `ttl_secs` en el catálogo sea menor que el tope de
+/// tiempo de su corrida (H18, RH-06, ADR-0048).
+///
+/// La base acota toda emisión a `least(now() + ttl_secs, started_at + run_max, now() + 60 min)`
+/// y `credential_catalog` restringe `ttl_secs <= MAX_TTL_SECS` (3600 s), así que un rol con
+/// credenciales y tope mayor a 3600 s nunca puede cumplir la regla. Las credenciales que no están
+/// aún en el catálogo mantienen el comportamiento actual (arranca y el broker niega con
+/// `unknown_credential` al emitir), salvo que el tope ya supere el límite del broker.
+async fn check_credential_ttls(
+    config: &WorkerConfig,
+    pool: &PgPool,
+    roles: &BTreeMap<String, Arc<Role>>,
+    variants: &BTreeMap<(String, String), Variant>,
+) -> Result<(), WorkerError> {
+    let any_credentials = roles
+        .values()
+        .map(Arc::as_ref)
+        .chain(variants.values().map(|v| v.role.as_ref()))
+        .any(|role| !role_credentials(role).is_empty());
+    if !any_credentials {
+        return Ok(());
+    }
+    let catalog: BTreeMap<String, i32> = {
+        let mut conn = pool.acquire().await?;
+        ak_store::credentials::catalog_list(&mut conn)
+            .await?
+            .into_iter()
+            .map(|entry| (entry.name, entry.ttl_secs))
+            .collect()
+    };
+    validate_credential_ttls(
+        &config.roles_dir,
+        config.default_run_timeout,
+        roles,
+        variants,
+        &catalog,
+    )
+}
+
+fn validate_credential_ttls(
+    roles_dir: &Path,
+    default_run_timeout: Duration,
+    roles: &BTreeMap<String, Arc<Role>>,
+    variants: &BTreeMap<(String, String), Variant>,
+    catalog_ttls: &BTreeMap<String, i32>,
+) -> Result<(), WorkerError> {
+    let max_broker_ttl = Duration::from_secs(u64::from(ak_broker::MAX_TTL_SECS));
+    let check_one = |subject: String, role: &Role| -> Result<(), WorkerError> {
+        let creds = role_credentials(role);
+        if creds.is_empty() {
+            return Ok(());
+        }
+        let run_max = role.run_timeout.unwrap_or(default_run_timeout);
+        let run_max_secs = run_max.as_secs();
+        for cred_name in creds {
+            if run_max > max_broker_ttl {
+                let catalog_note = catalog_ttls
+                    .get(cred_name)
+                    .map(|ttl| format!(" (en el catálogo tiene ttl_secs = {ttl} s)"))
+                    .unwrap_or_default();
+                return Err(WorkerError::Roles {
+                    path: roles_dir.display().to_string(),
+                    message: format!(
+                        "{subject} declara la credencial {cred_name:?}{catalog_note}, pero el tope \
+                         de corrida es {run_max_secs} s y supera el límite máximo del broker \
+                         ({} s): bajar run_timeout_secs del rol o AK_RUN_TIMEOUT_SECS a <= {} s \
+                         (H18, ADR-0048)",
+                        ak_broker::MAX_TTL_SECS,
+                        ak_broker::MAX_TTL_SECS
+                    ),
+                });
+            }
+            let Some(&raw_ttl) = catalog_ttls.get(cred_name) else {
+                continue;
+            };
+            let ttl_secs = u64::try_from(raw_ttl).unwrap_or(0);
+            if Duration::from_secs(ttl_secs) < run_max {
+                return Err(WorkerError::Roles {
+                    path: roles_dir.display().to_string(),
+                    message: format!(
+                        "{subject} declara la credencial {cred_name:?} con ttl_secs = {raw_ttl} s, \
+                         menor que el tope de corrida de {run_max_secs} s: subir ttl_secs en el \
+                         catálogo (hasta {} s) o bajar run_timeout_secs del rol / \
+                         AK_RUN_TIMEOUT_SECS (H18, ADR-0048)",
+                        ak_broker::MAX_TTL_SECS
+                    ),
+                });
+            }
+        }
+        Ok(())
+    };
+    for role in roles.values() {
+        check_one(format!("el rol {:?}", role.name), role.as_ref())?;
+    }
+    for ((role_name, arm), variant) in variants {
+        check_one(
+            format!("el rol {role_name:?} (brazo {arm:?})"),
+            variant.role.as_ref(),
+        )?;
+    }
+    Ok(())
+}
+
 fn head_ref_from(pushes: &[verifications::AgentPush]) -> HeadRef {
     match pushes {
         [] => HeadRef::Missing,
@@ -6467,5 +6572,76 @@ mod role_loading_tests {
             assert_eq!(plan.loaded.len(), 6);
             assert!(plan.deferred.is_empty());
         }
+    }
+
+    #[test]
+    fn validate_credential_ttls_checks_experiment_variants_independently() {
+        use std::collections::BTreeMap;
+        use std::path::{Path, PathBuf};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use ak_context::{ContextCompiler, RoleContext};
+        use ak_domain::TenantId;
+        use ak_drivers::{FactoryConfig, HostLauncher, ProfileFactory, SandboxEnv};
+
+        let factory = ProfileFactory::new(FactoryConfig {
+            tenant: TenantId::INTERNAL,
+            internal_tenant: TenantId::INTERNAL,
+            claude_bin: PathBuf::from("/usr/bin/true"),
+            launcher: Arc::new(HostLauncher),
+            probe_env: SandboxEnv::new().with("CLAUDE_CODE_OAUTH_TOKEN", "test"),
+            allowed_env: Vec::new(),
+            own_loop: Default::default(),
+        });
+        let base_toml = r#"
+name = "dev"
+tools = ["Bash"]
+run_timeout_secs = 600
+credentials = ["github-dev"]
+[[profiles]]
+name = "sub"
+harness = "claude_code_cli"
+provider = "subscription"
+model = "claude-sonnet-5-5"
+max_turns = 10
+"#;
+        let arm_toml = base_toml.replace("run_timeout_secs = 600", "run_timeout_secs = 1200");
+        let base_role = Arc::new(factory.load_role_str(base_toml, "dev.toml").unwrap());
+        let arm_role = Arc::new(
+            factory
+                .load_role_str(&arm_toml, "dev.toml#exp:long")
+                .unwrap(),
+        );
+        let arm_ctx = RoleContext::parse(&arm_toml, "dev.toml#exp:long").unwrap();
+        let arm_pinned = ContextCompiler::standard().check_role(&arm_ctx).unwrap();
+
+        let mut roles = BTreeMap::new();
+        roles.insert("dev".to_owned(), base_role);
+        let mut variants = BTreeMap::new();
+        variants.insert(
+            ("dev".to_owned(), "long".to_owned()),
+            super::Variant {
+                role: arm_role,
+                context: (arm_ctx, arm_pinned),
+            },
+        );
+        let mut catalog = BTreeMap::new();
+        catalog.insert("github-dev".to_owned(), 900);
+
+        let err = super::validate_credential_ttls(
+            Path::new("roles"),
+            Duration::from_secs(600),
+            &roles,
+            &variants,
+            &catalog,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("\"dev\""), "{err}");
+        assert!(err.contains("brazo \"long\""), "{err}");
+        assert!(err.contains("\"github-dev\""), "{err}");
+        assert!(err.contains("900"), "{err}");
+        assert!(err.contains("1200"), "{err}");
     }
 }

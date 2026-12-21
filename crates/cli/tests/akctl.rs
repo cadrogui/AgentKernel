@@ -1413,6 +1413,18 @@ async fn credentials_sync_needs_the_admin_role(test_pool: PgPool) {
     akctl(&admin_env(&env.admin_url), &sync(bad))
         .await
         .expect(EXIT_USAGE);
+    // T-15 (RH-06): variable de la lista negra ampliada rechazada antes de tocar la base.
+    let denied_env = dir.path().join("denied_env.toml");
+    std::fs::write(
+        &denied_env,
+        text.replacen("env_var = \"GH_TOKEN\"", "env_var = \"KUBECONFIG\"", 1),
+    )
+    .unwrap();
+    let denied_env: &'static str =
+        Box::leak(denied_env.to_str().unwrap().to_owned().into_boxed_str());
+    akctl(&admin_env(&env.admin_url), &sync(denied_env))
+        .await
+        .expect(EXIT_USAGE);
     // Con la URL de la aplicación no se escribe el catálogo (QA D1).
     let out = akctl(&admin_env(&env.app_url), &sync(repo)).await;
     out.expect(EXIT_FAILURE);
