@@ -46,10 +46,12 @@ pub struct ApiState {
     /// responde 501.
     pub traces: Option<Arc<dyn ak_store::objects::ObjectStore>>,
     /// Conexión de operador humano (`AK_OPERATOR_DATABASE_URL`) para definir y cerrar
-    /// objetivos (E8-S3, ADR-0026) y para pausar, reanudar y resetear el breaker (E7-S4,
-    /// ADR-0060): esas funciones no están concedidas a la aplicación. Sin ella, esos endpoints
-    /// responden 503.
+    /// objetivos (E8-S3, ADR-0026), pausar, reanudar y resetear el breaker (E7-S4, ADR-0060) y
+    /// parar o reanudar la plataforma (ADR-0075): esas funciones no están concedidas a la
+    /// aplicación. Sin ella, esos endpoints responden 503.
     pub operator: Option<PgPool>,
+    /// Métricas Prometheus compartidas con `ak-server` (ADR-0075 §8: `platform_halted{tenant}`).
+    pub metrics: Option<ak_telemetry::Metrics>,
 }
 
 #[derive(OpenApi)]
@@ -77,6 +79,8 @@ pub struct ApiState {
         control::pause_role,
         control::resume_role,
         control::reset_role_breaker,
+        control::halt_platform,
+        control::resume_platform,
         control::list_budgets,
         handlers::list_runs,
         handlers::get_run,
@@ -126,6 +130,7 @@ pub struct ApiState {
         (name = "memory", description = "Memoria de los agentes por rol y proyecto (E10-S5)"),
         (name = "world", description = "Modelo del mundo: grafo proyectado del log (E12-S5)"),
         (name = "experiments", description = "Experimentos A/B por rol y su análisis (E13-S2)"),
+        (name = "platform", description = "Parada de emergencia de la plataforma (ADR-0075)"),
     )
 )]
 pub struct ApiDoc;
@@ -191,6 +196,8 @@ pub fn router(state: ApiState) -> Router {
             "/roles/{name}/breaker/reset",
             post(control::reset_role_breaker),
         )
+        .route("/platform/halt", post(control::halt_platform))
+        .route("/platform/resume", post(control::resume_platform))
         .route("/budgets", get(control::list_budgets))
         .route("/approvals", get(approvals::list_approvals))
         .route("/approvals/{id}", get(approvals::get_approval))

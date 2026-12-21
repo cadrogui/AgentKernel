@@ -172,4 +172,134 @@ else
     fi
 fi
 
+# 6. Conexión de operador (ADR-0075 §9): definida y capaz de leer `platform_is_halted`, sin
+# imprimir nunca la URL ni la contraseña ni pasarlas en argumentos de ningún proceso.
+check_operator_db() {
+    local url="$1" rest query authority dbname userinfo hostport
+    local pg_host pg_port pg_user pg_pass pg_sslmode kv
+
+    case "$url" in
+        postgres://*) rest="${url#postgres://}" ;;
+        postgresql://*) rest="${url#postgresql://}" ;;
+        *) return 2 ;;
+    esac
+
+    rest="${rest%%#*}"
+    query=""
+    case "$rest" in
+        *\?*)
+            query="${rest#*\?}"
+            rest="${rest%%\?*}"
+            ;;
+    esac
+
+    case "$rest" in
+        */*)
+            authority="${rest%%/*}"
+            dbname="${rest#*/}"
+            ;;
+        *)
+            return 2
+            ;;
+    esac
+
+    userinfo=""
+    hostport="$authority"
+    case "$authority" in
+        *@*)
+            userinfo="${authority%@*}"
+            hostport="${authority##*@}"
+            ;;
+    esac
+
+    pg_user=""
+    pg_pass=""
+    if [ -n "$userinfo" ]; then
+        case "$userinfo" in
+            *:*)
+                pg_user="${userinfo%%:*}"
+                pg_pass="${userinfo#*:}"
+                ;;
+            *)
+                pg_user="$userinfo"
+                ;;
+        esac
+    fi
+
+    pg_host="$hostport"
+    pg_port=""
+    case "$hostport" in
+        \[*\]:*)
+            pg_host="${hostport#\[}"
+            pg_host="${pg_host%%\]:*}"
+            pg_port="${hostport##*\]:}"
+            ;;
+        \[*\])
+            pg_host="${hostport#\[}"
+            pg_host="${pg_host%\]}"
+            ;;
+        *:*)
+            pg_host="${hostport%%:*}"
+            pg_port="${hostport#*:}"
+            ;;
+    esac
+
+    if [ -z "$pg_host" ] || [ -z "$dbname" ]; then
+        return 2
+    fi
+    if [ -n "$pg_port" ]; then
+        case "$pg_port" in
+            *[!0-9]*) return 2 ;;
+        esac
+    fi
+
+    pg_sslmode=""
+    while [ -n "$query" ]; do
+        case "$query" in
+            *'&'*)
+                kv="${query%%&*}"
+                query="${query#*&}"
+                ;;
+            *)
+                kv="$query"
+                query=""
+                ;;
+        esac
+        case "$kv" in
+            sslmode=*) pg_sslmode="${kv#sslmode=}" ;;
+        esac
+    done
+
+    if (
+        unset PGHOST PGPORT PGDATABASE PGUSER PGPASSWORD PGPASSFILE PGSERVICE PGSSLMODE
+        export PGHOST="$pg_host"
+        if [ -n "$pg_port" ]; then export PGPORT="$pg_port"; fi
+        export PGDATABASE="$dbname"
+        if [ -n "$pg_user" ]; then export PGUSER="$pg_user"; fi
+        if [ -n "$pg_pass" ]; then export PGPASSWORD="$pg_pass"; fi
+        if [ -n "$pg_sslmode" ]; then export PGSSLMODE="$pg_sslmode"; fi
+        exec psql -v ON_ERROR_STOP=1 -Atc \
+            "SELECT platform_is_halted('00000000-0000-0000-0000-000000000000'::uuid)"
+    ) >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
+if [ -z "${AK_OPERATOR_DATABASE_URL:-}" ]; then
+    missing "AK_OPERATOR_DATABASE_URL (necesaria para parada de emergencia y operaciones humanas)"
+elif ! command -v psql >/dev/null 2>&1; then
+    missing "cliente psql para comprobar AK_OPERATOR_DATABASE_URL"
+else
+    op_rc=0
+    check_operator_db "$AK_OPERATOR_DATABASE_URL" || op_rc=$?
+    if [ "$op_rc" -eq 0 ]; then
+        ok "AK_OPERATOR_DATABASE_URL responde platform_is_halted (lanzá ak-worker sin ella: env -u AK_OPERATOR_DATABASE_URL)"
+    elif [ "$op_rc" -eq 2 ]; then
+        missing "AK_OPERATOR_DATABASE_URL con formato inválido (esperaba postgres://usuario:contraseña@host[:puerto]/base)"
+    else
+        missing "AK_OPERATOR_DATABASE_URL no pudo consultar platform_is_halted (verificá el usuario de operador y las migraciones)"
+    fi
+fi
+
 exit "$failed"

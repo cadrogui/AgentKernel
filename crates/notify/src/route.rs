@@ -33,6 +33,9 @@ const REALTIME_KINDS: &[&str] = &[
     // E4-S7 (ADR-0059): un incidente crítico que corre por la API, o que no puede.
     "quota.failover",
     "quota.failover_denied",
+    // T-12 (ADR-0075 §8): parada de emergencia y reanudación (solo con source = internal).
+    "platform.halted",
+    "platform.resumed",
 ];
 
 /// Avisos de estado declarado con clave de fatiga (`payload.fatigue`, la pone la base).
@@ -80,6 +83,13 @@ pub fn route(event: &Event, realtime_prefixes: &[String]) -> Route {
         && event.payload["notify"].as_str() == Some("realtime")
     {
         return Route::Realtime;
+    }
+    if kind.starts_with("platform.") {
+        return if event.source == "internal" && REALTIME_KINDS.contains(&kind) {
+            Route::Realtime
+        } else {
+            Route::Digest
+        };
     }
     if REALTIME_KINDS.contains(&kind)
         || realtime_prefixes
@@ -252,5 +262,30 @@ mod tests {
         };
         assert_eq!(route(&digest("internal"), &p), Route::Realtime);
         assert_eq!(route(&digest("hook"), &p), Route::Digest);
+    }
+
+    #[test]
+    fn platform_halt_events_are_realtime_only_when_internal() {
+        let p = prefixes();
+        let make = |source: &str, kind: &str| Event {
+            id: Uuid::nil(),
+            seq: 1,
+            kind: kind.into(),
+            source: source.into(),
+            payload: json!({ "human": "mikel", "reason": "emergencia", "notify": "realtime" }),
+        };
+        for kind in ["platform.halted", "platform.resumed"] {
+            assert_eq!(
+                route(&make("internal", kind), &p),
+                Route::Realtime,
+                "{kind}"
+            );
+            assert_eq!(route(&make("hook", kind), &p), Route::Digest, "{kind}");
+            assert_eq!(route(&make("", kind), &p), Route::Digest, "{kind}");
+        }
+        assert_eq!(
+            route(&make("internal", "platform.other"), &p),
+            Route::Digest
+        );
     }
 }

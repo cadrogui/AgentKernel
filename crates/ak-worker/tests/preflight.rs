@@ -9,6 +9,9 @@ use tempfile::TempDir;
 
 const TOKEN_SENTINEL: &str = "AK_FAKE_KEYCHAIN_TOKEN_SENTINEL_9911";
 const FILE_TOKEN_SENTINEL: &str = "AK_FAKE_FILE_TOKEN_SENTINEL_7744";
+const OPERATOR_PASS_SENTINEL: &str = "AK_FAKE_OPERATOR_PASS_5588";
+const DEFAULT_OPERATOR_URL: &str =
+    "postgres://agentkernel_op:AK_FAKE_OPERATOR_PASS_5588@127.0.0.1:5433/agentkernel";
 
 enum TokenFileLocation {
     OutsideRepo,
@@ -44,6 +47,8 @@ struct PreflightFixture {
     prices_file_exists: bool,
     git_hash: &'static str,
     git_status: &'static str,
+    operator_url: Option<&'static str>,
+    psql_ok: bool,
 }
 
 impl Default for PreflightFixture {
@@ -59,6 +64,8 @@ impl Default for PreflightFixture {
             prices_file_exists: true,
             git_hash: "68a68e4",
             git_status: "",
+            operator_url: Some(DEFAULT_OPERATOR_URL),
+            psql_ok: true,
         }
     }
 }
@@ -66,6 +73,8 @@ impl Default for PreflightFixture {
 struct RunResult {
     output: Output,
     security_args: String,
+    psql_args: String,
+    psql_env: String,
 }
 
 impl RunResult {
@@ -101,6 +110,8 @@ fn run_preflight(fixture: &PreflightFixture) -> RunResult {
     let work_dir = tmp.path().join("work");
     let home_dir = tmp.path().join("home");
     let security_log = tmp.path().join("security-args.log");
+    let psql_args_log = tmp.path().join("psql-args.log");
+    let psql_env_log = tmp.path().join("psql-env.log");
     fs::create_dir_all(&bin_dir).expect("mkdir bin");
     fs::create_dir_all(&home_dir).expect("mkdir home");
     fs::create_dir_all(work_dir.join("roles")).expect("mkdir roles");
@@ -194,9 +205,26 @@ fn run_preflight(fixture: &PreflightFixture) -> RunResult {
     );
     write_executable(&bin_dir.join("git"), &git_script);
 
+    let psql_script = format!(
+        "#!/usr/bin/env bash\n\
+         printf '%s\\n' \"$@\" >> '{args_log}'\n\
+         printf 'PGHOST=%s\\nPGPORT=%s\\nPGDATABASE=%s\\nPGUSER=%s\\nPGPASSWORD=%s\\nPGSSLMODE=%s\\n' \\\n\
+           \"${{PGHOST:-}}\" \"${{PGPORT:-}}\" \"${{PGDATABASE:-}}\" \"${{PGUSER:-}}\" \"${{PGPASSWORD:-}}\" \"${{PGSSLMODE:-}}\" > '{env_log}'\n\
+         if [ {rc} -eq 0 ]; then\n\
+           printf 'f\\n'\n\
+           exit 0\n\
+         fi\n\
+         printf 'error de conexión con %s\\n' \"${{PGPASSWORD:-}}\" >&2\n\
+         exit 2\n",
+        args_log = psql_args_log.display(),
+        env_log = psql_env_log.display(),
+        rc = if fixture.psql_ok { 0 } else { 2 },
+    );
+    write_executable(&bin_dir.join("psql"), &psql_script);
+
     let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
-    let output = Command::new(script_path())
-        .current_dir(&work_dir)
+    let mut cmd = Command::new(script_path());
+    cmd.current_dir(&work_dir)
         .env("PATH", path_env)
         .env("HOME", &home_dir)
         .env("AK_CLAUDE_TOKEN_FILE", &token_file_path)
@@ -204,13 +232,20 @@ fn run_preflight(fixture: &PreflightFixture) -> RunResult {
         .env_remove("AK_SANDBOX_NETWORK")
         .env_remove("AK_ROLES_DIR")
         .env_remove("AK_PRICES_FILE")
-        .output()
-        .expect("ejecutar preflight-real-run.sh");
+        .env_remove("AK_OPERATOR_DATABASE_URL");
+    if let Some(url) = fixture.operator_url {
+        cmd.env("AK_OPERATOR_DATABASE_URL", url);
+    }
+    let output = cmd.output().expect("ejecutar preflight-real-run.sh");
 
     let security_args = fs::read_to_string(&security_log).unwrap_or_default();
+    let psql_args = fs::read_to_string(&psql_args_log).unwrap_or_default();
+    let psql_env = fs::read_to_string(&psql_env_log).unwrap_or_default();
     RunResult {
         output,
         security_args,
+        psql_args,
+        psql_env,
     }
 }
 
@@ -234,6 +269,23 @@ fn assert_no_token_read(result: &RunResult) {
         !result.stderr().contains(FILE_TOKEN_SENTINEL),
         "el centinela del archivo apareció en stderr: {}",
         result.stderr()
+    );
+    assert!(
+        !result.combined().contains(OPERATOR_PASS_SENTINEL),
+        "la contraseña del operador apareció en la salida: {}",
+        result.combined()
+    );
+    assert!(
+        !result.psql_args.contains(OPERATOR_PASS_SENTINEL),
+        "la contraseña del operador apareció en argv de psql: {}",
+        result.psql_args
+    );
+    assert!(
+        !result.psql_args.contains(DEFAULT_OPERATOR_URL)
+            && !result.psql_args.contains("postgres://")
+            && !result.psql_args.contains("postgresql://"),
+        "la URL del operador apareció en argv de psql: {}",
+        result.psql_args
     );
     let args: Vec<&str> = result.security_args.lines().collect();
     assert!(
@@ -591,5 +643,94 @@ fn invalid_token_file_with_keychain_exits_zero_with_warning() {
         "esperaba ok por el llavero:\n{out}"
     );
     assert!(!out.contains("falta:"), "{out}");
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn missing_operator_url_exits_one() {
+    let result = run_preflight(&PreflightFixture {
+        operator_url: None,
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    assert!(
+        result.stdout().contains("falta: AK_OPERATOR_DATABASE_URL"),
+        "{}",
+        result.stdout()
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn operator_url_psql_failure_exits_one_without_leaking_password() {
+    let result = run_preflight(&PreflightFixture {
+        psql_ok: false,
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    assert!(
+        result
+            .stdout()
+            .contains("falta: AK_OPERATOR_DATABASE_URL no pudo consultar platform_is_halted"),
+        "{}",
+        result.stdout()
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn operator_url_uses_libpq_env_never_argv_and_reminds_worker_unset() {
+    let url_with_ssl = "postgresql://agentkernel_op:AK_FAKE_OPERATOR_PASS_5588@127.0.0.1:5433/agentkernel?sslmode=require";
+    let result = run_preflight(&PreflightFixture {
+        operator_url: Some(url_with_ssl),
+        ..Default::default()
+    });
+    assert!(
+        result.output.status.success(),
+        "esperaba salida 0, salió {:?}:\n{}",
+        result.output.status.code(),
+        result.combined()
+    );
+    assert!(
+        result.stdout().contains("env -u AK_OPERATOR_DATABASE_URL"),
+        "la salida de éxito debe recordar lanzar ak-worker sin la variable:\n{}",
+        result.stdout()
+    );
+    assert!(
+        result.psql_env.contains("PGHOST=127.0.0.1\n")
+            && result.psql_env.contains("PGPORT=5433\n")
+            && result.psql_env.contains("PGDATABASE=agentkernel\n")
+            && result.psql_env.contains("PGUSER=agentkernel_op\n")
+            && result
+                .psql_env
+                .contains(&format!("PGPASSWORD={OPERATOR_PASS_SENTINEL}\n"))
+            && result.psql_env.contains("PGSSLMODE=require\n"),
+        "variables libpq inesperadas:\n{}",
+        result.psql_env
+    );
+    assert!(!result.psql_args.is_empty(), "psql debería haberse llamado");
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn invalid_operator_url_exits_one_without_invoking_psql_or_leaking_password() {
+    let bad_url = "http://agentkernel_op:AK_FAKE_OPERATOR_PASS_5588@127.0.0.1:5433/agentkernel";
+    let result = run_preflight(&PreflightFixture {
+        operator_url: Some(bad_url),
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    assert!(
+        result
+            .stdout()
+            .contains("falta: AK_OPERATOR_DATABASE_URL con formato inválido"),
+        "{}",
+        result.stdout()
+    );
+    assert!(
+        result.psql_args.is_empty(),
+        "no debía llamar a psql con URL inválida: {}",
+        result.psql_args
+    );
     assert_no_token_read(&result);
 }

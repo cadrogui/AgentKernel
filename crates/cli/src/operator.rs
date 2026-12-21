@@ -4,9 +4,10 @@
 
 use std::fmt::Write as _;
 
+use ak_api::control::{PlatformHaltResponse, PlatformResumeResponse};
 use ak_domain::{HumanId, IssueId, IssueState, TenantId};
 use ak_ledger::budgets::{self, BudgetPeriod, BudgetScope, BudgetSpec, BudgetStatus};
-use ak_store::{PgPool, issues, pauses};
+use ak_store::{PgPool, issues, pauses, platform_halts};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use uuid::Uuid;
@@ -311,5 +312,79 @@ pub async fn reset_breaker(
             let cleared = pauses::reset_breaker(&mut conn, tenant, role, &human).await?;
             format!("rol {role}: {cleared} pausa(s) del breaker levantadas por {actor}")
         }
+    })
+}
+
+/// Parada de emergencia directa a Postgres (`--direct --actor`, ADR-0075 §9) cuando `ak-server`
+/// está caído. Usa `halt_platform` con `via = {"channel": "direct_db"}`.
+pub async fn halt_platform_direct(
+    pool: &PgPool,
+    tenant: TenantId,
+    actor: &str,
+    reason: &str,
+) -> Result<PlatformHaltResponse, CliError> {
+    let human = HumanId::new(actor.to_owned());
+    let via = serde_json::json!({ "channel": "direct_db" });
+    let mut conn = pool.acquire().await?;
+    let outcome = platform_halts::halt(&mut conn, tenant, &human, reason, &via).await?;
+    let (active_reason, by, key_prefix) = if outcome.changed {
+        (reason.to_owned(), actor.to_owned(), None)
+    } else {
+        match platform_halts::latest(&mut conn, tenant).await? {
+            Some(last) => (
+                last.reason.unwrap_or_else(|| reason.to_owned()),
+                last.human.as_str().to_owned(),
+                last.key_prefix,
+            ),
+            None => (reason.to_owned(), actor.to_owned(), None),
+        }
+    };
+    Ok(PlatformHaltResponse {
+        halted: true,
+        changed: outcome.changed,
+        halt_id: outcome.halt_id,
+        seq: outcome.seq,
+        reason: active_reason,
+        by,
+        key_prefix,
+        at: outcome.halted_at,
+    })
+}
+
+/// Reanudación directa a Postgres (`--direct --actor`, ADR-0075 §9) cuando `ak-server` está
+/// caído. Usa `resume_platform` con `via = {"channel": "direct_db"}`.
+pub async fn resume_platform_direct(
+    pool: &PgPool,
+    tenant: TenantId,
+    actor: &str,
+    reason: Option<&str>,
+) -> Result<PlatformResumeResponse, CliError> {
+    let human = HumanId::new(actor.to_owned());
+    let via = serde_json::json!({ "channel": "direct_db" });
+    let mut conn = pool.acquire().await?;
+    let outcome = platform_halts::resume(&mut conn, tenant, &human, reason, &via).await?;
+    let (resumed_reason, by, key_prefix) = if outcome.changed {
+        (reason.map(str::to_owned), Some(actor.to_owned()), None)
+    } else if outcome.halt_id.is_some() {
+        match platform_halts::latest(&mut conn, tenant).await? {
+            Some(last) => (
+                last.reason,
+                Some(last.human.as_str().to_owned()),
+                last.key_prefix,
+            ),
+            None => (None, None, None),
+        }
+    } else {
+        (None, None, None)
+    };
+    Ok(PlatformResumeResponse {
+        halted: false,
+        changed: outcome.changed,
+        halt_id: outcome.halt_id,
+        seq: outcome.seq,
+        reason: resumed_reason,
+        by,
+        key_prefix,
+        at: outcome.resumed_at,
     })
 }

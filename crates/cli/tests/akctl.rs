@@ -76,6 +76,7 @@ impl Env {
             repos: Arc::new(repos),
             traces: None,
             operator: Some(pool.clone()),
+            metrics: None,
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2053,4 +2054,196 @@ async fn runs_show_saved_commit_and_workspace_repo(test_pool: PgPool) {
         .unwrap();
     assert!(plain_item["workspace_repo"].is_null(), "{plain_item}");
     assert!(plain_item["saved_commit"].is_null(), "{plain_item}");
+}
+
+/// T-12 (ADR-0075 §7 y §9): `akctl halt`, `akctl resume-all`, encabezado en `akctl status`
+/// (texto saneado y `--json`), idempotencia, códigos de salida (0, 2, 3, 4, 1) y respaldo
+/// `--direct --actor` directo a Postgres sin `ak-server`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn platform_halt_resume_status_and_direct_backup(pool: PgPool) {
+    let pool = own_pool(pool).await;
+    let env = Env::new(&pool).await;
+    let read = env.key("lector", &[Scope::Read]).await;
+    let operate = env.key("mikel", &[Scope::Read, Scope::Operate]).await;
+
+    // Errores de uso (código 2).
+    for bad in [
+        &["halt"][..],
+        &["halt", "--reason", "   "][..],
+        &["halt", "--reason", "ok", "--actor", "mikel"][..],
+        &["halt", "--reason", "ok", "--direct"][..],
+        &["resume-all", "--actor", "mikel"][..],
+        &["resume-all", "--direct"][..],
+        &["resume-all", "--reason", "   "][..],
+    ] {
+        akctl(&[], bad).await.expect(EXIT_USAGE);
+    }
+    let too_long = "x".repeat(501);
+    akctl(&[], &["halt", "--reason", &too_long])
+        .await
+        .expect(EXIT_USAGE);
+
+    // --direct sin AK_OPERATOR_DATABASE_URL → error de configuración (2).
+    akctl(
+        &[],
+        &[
+            "halt",
+            "--reason",
+            "emergencia",
+            "--direct",
+            "--actor",
+            "mikel",
+        ],
+    )
+    .await
+    .expect(EXIT_USAGE);
+
+    // Auth y scopes por la API: 401 → 3, 403 → 4.
+    env.api(Some("ak_invalida_secreto"), &["halt", "--reason", "x"])
+        .await
+        .expect(EXIT_UNAUTHENTICATED);
+    env.api(Some(&read), &["halt", "--reason", "x"])
+        .await
+        .expect(EXIT_FORBIDDEN);
+    env.api(Some(&read), &["resume-all"])
+        .await
+        .expect(EXIT_FORBIDDEN);
+
+    // `resume-all` cuando nunca estuvo parada → idempotente (código 0).
+    let idle_resume = env.api(Some(&operate), &["resume-all"]).await;
+    assert!(
+        idle_resume
+            .expect(EXIT_OK)
+            .stdout
+            .contains("ya estaba operativa"),
+        "{}",
+        idle_resume.stdout
+    );
+
+    // `halt` con secuencias de escape en el motivo → código 0 y salida saneada.
+    let hostile_reason = "bucle\x1b[31m caro\x1b[0m\nen dev";
+    let halted = env
+        .api(Some(&operate), &["halt", "--reason", hostile_reason])
+        .await;
+    let out = &halted.expect(EXIT_OK).stdout;
+    assert!(out.contains("plataforma parada"), "{out}");
+    assert!(out.contains("bucle caro en dev"), "{out}");
+    assert!(!out.contains('\x1b'), "{out:?}");
+
+    // Repetir `halt` → código 0 idempotente.
+    let repeated = env
+        .api(Some(&operate), &["halt", "--reason", "otro", "--json"])
+        .await;
+    let repeated_json = repeated.expect(EXIT_OK).json();
+    assert_eq!(repeated_json["halted"], true);
+    assert_eq!(repeated_json["changed"], false);
+
+    // `akctl status` en texto muestra el encabezado al principio y saneado.
+    let status_text = env.api(Some(&read), &["status"]).await;
+    let first_line = status_text
+        .expect(EXIT_OK)
+        .stdout
+        .lines()
+        .next()
+        .unwrap_or("");
+    assert!(
+        first_line.starts_with("PLATAFORMA PARADA desde "),
+        "primera línea: {first_line:?}"
+    );
+    assert!(
+        first_line.contains("por mikel: bucle caro en dev"),
+        "{first_line:?}"
+    );
+    assert!(!first_line.contains('\x1b'), "{first_line:?}");
+
+    // `akctl status --json` expone `stats.platform_halt`.
+    let status_json = env
+        .api(Some(&read), &["status", "--json"])
+        .await
+        .expect(EXIT_OK)
+        .json();
+    assert_eq!(status_json["stats"]["platform_halt"]["halted"], true);
+    assert_eq!(status_json["stats"]["platform_halt"]["by"], "mikel");
+
+    // `akctl resume-all` levanta la parada (código 0).
+    let resumed = env
+        .api(
+            Some(&operate),
+            &["resume-all", "--reason", "resuelto", "--json"],
+        )
+        .await;
+    let resumed_json = resumed.expect(EXIT_OK).json();
+    assert_eq!(resumed_json["halted"], false);
+    assert_eq!(resumed_json["changed"], true);
+
+    // `akctl status` ya no muestra el encabezado.
+    let status_after = env.api(Some(&read), &["status"]).await;
+    assert!(
+        !status_after
+            .expect(EXIT_OK)
+            .stdout
+            .contains("PLATAFORMA PARADA"),
+        "{}",
+        status_after.stdout
+    );
+
+    // Respaldo `--direct --actor` sin `ak-server` (usando el usuario LOGIN de operador).
+    let op_url = url_for("AK_OPERATOR_DATABASE_URL", &pool);
+    let tenant_str = env.tenant.as_uuid().to_string();
+    let direct_env = [
+        ("AK_OPERATOR_DATABASE_URL", op_url),
+        ("AK_TENANT_ID", tenant_str.clone()),
+    ];
+    let d_halt = akctl(
+        &direct_env,
+        &[
+            "halt",
+            "--reason",
+            "server caído",
+            "--direct",
+            "--actor",
+            "guardia",
+            "--json",
+        ],
+    )
+    .await;
+    let d_halt_json = d_halt.expect(EXIT_OK).json();
+    assert_eq!(d_halt_json["halted"], true);
+    assert_eq!(d_halt_json["changed"], true);
+    assert_eq!(d_halt_json["by"], "guardia");
+    assert!(d_halt_json["key_prefix"].is_null());
+
+    // Verificar en SQL que `via` es `{"channel": "direct_db"}` y `key_id IS NULL`.
+    let (via, key_id): (Value, Option<Uuid>) = sqlx::query_as(
+        "SELECT via, key_id FROM platform_halts WHERE tenant_id = $1 ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(env.tenant.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(via["channel"], "direct_db");
+    assert!(key_id.is_none());
+
+    // Con la URL de la aplicación en `--direct`, Postgres rechaza (42501 → EXIT_FAILURE).
+    let app_direct_env = [
+        ("AK_OPERATOR_DATABASE_URL", env.app_url.clone()),
+        ("AK_TENANT_ID", tenant_str),
+    ];
+    akctl(
+        &app_direct_env,
+        &["resume-all", "--direct", "--actor", "guardia"],
+    )
+    .await
+    .expect(EXIT_FAILURE);
+
+    // Reanudar con `--direct` y el operador real → código 0.
+    let d_resume = akctl(
+        &direct_env,
+        &["resume-all", "--direct", "--actor", "guardia", "--json"],
+    )
+    .await;
+    let d_resume_json = d_resume.expect(EXIT_OK).json();
+    assert_eq!(d_resume_json["halted"], false);
+    assert_eq!(d_resume_json["changed"], true);
+    assert_eq!(d_resume_json["by"], "guardia");
 }

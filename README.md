@@ -90,6 +90,17 @@ akctl breaker reset (--issue <id> | --role <rol>) --actor <humano>
 
 `akctl pause|resume (--role <rol> | --issue <id>)` (E7-S4, ADR-0060) va por la API con una key `operate`: pausa a mano un rol (nadie toma sus jobs) o un issue en cola, y `resume` levanta solo esa pausa (no la del breaker ni la de cuota). El humano que queda en `role.paused`/`issue.paused` es el dueño de la key. El server necesita `AK_OPERATOR_DATABASE_URL`; sin ella responde 503.
 
+Parada de emergencia de la plataforma (ADR-0075): detiene el despacho nuevo del tenant y la emisión de credenciales del broker (excepto `issue_verification_credential` para rollback de `canary`) hasta que un humano la levante. En desarrollo, `just db-up` aprovisiona el usuario LOGIN `agentkernel_op` miembro de `agentkernel_operator` desde `AK_OPERATOR_DATABASE_URL` (por defecto `postgres://agentkernel_op:agentkernel_op@127.0.0.1:5433/agentkernel`); `just dev` y `just demo` la pasan a `ak-server` y la quitan de `ak-worker`.
+
+```text
+akctl halt --reason <motivo> [--json]                       # API (key operate); idempotente (salida 0)
+akctl resume-all [--reason <motivo>] [--json]               # API (key operate); idempotente (salida 0)
+akctl halt --reason <motivo> --direct --actor <humano>      # respaldo directo a Postgres (AK_OPERATOR_DATABASE_URL)
+akctl resume-all [--reason <motivo>] --direct --actor <humano>
+```
+
+Con la plataforma parada, `akctl status` imprime al principio el encabezado `PLATAFORMA PARADA desde <RFC3339> por <humano>: <motivo>` (con el texto saneado) y `akctl status --json` expone `stats.platform_halt`. Los eventos `platform.halted` y `platform.resumed` salen en tiempo real por `ak-notify` y `GET /metrics` expone `platform_halted{tenant}`.
+
 `akctl policy check --role <rol> --env <entorno> --tool Bash --input '{"command":"..."}' [--approval-id <id>] [--json]` decide localmente, sin red, con las políticas Cedar de `policies/` (`AK_POLICIES_DIR`; rol y entorno también por `AK_ROLE`/`AK_ENV`): sale 0 si es allow, 4 si es deny y 8 si requiere aprobación (E6-S2, ADR-0038). `ak-server` valida las mismas políticas al arrancar y no arranca si alguna es inválida. `key create` imprime la key en texto plano a propósito, solo en stdout (con `--json`, `{id, prefix, token}`; el aviso va a stderr): es la única vez que se muestra.
 
 `hooks add` valida la URL como el despachador (https salvo `AK_HOOKS_ALLOW_HTTP=true`, sin credenciales ni fragmento, y una IP literal interna se rechaza salvo `AK_HOOKS_ALLOW_CIDRS`) e imprime la variable donde `ak-server` espera el secreto (`AK_OUTHOOK_SECRET_<NOMBRE>`); los kinds son exactos o `familia.*` de `issue`, `run`, `approval` y `objective`.
@@ -213,8 +224,8 @@ Gasta la suscripción del usuario. Pasos, en orden:
 1. Un rol real revisado por un humano en `roles/<rol>.toml` (copiar `roles/demo.toml.example`; invariante 7, CODEOWNERS). Sin roles el worker no arranca.
 2. Token de la suscripción: correr una vez `claude setup-token` y guardarlo en `~/.config/agentkernel/claude.env` (fuera del repo, permisos `0600`, con una sola línea `CLAUDE_TOKEN=<token>`; asegurarse de pegarlo en una sola línea porque la terminal puede partirlo en dos al copiarlo). Como alternativa, se puede guardar en el llavero de macOS con el nombre de servicio `ak-claude-token`. **Es una credencial (invariante 5): nunca en argv, logs, issues ni commits.** El worker no usa el `HOME` del usuario: cada corrida tiene uno vacío, así que el login llega solo por `CLAUDE_CODE_OAUTH_TOKEN` declarado en `AK_AGENT_ENV`. Al arrancar, el worker corre `claude auth status --json` con un `HOME` aislado y exige `authMethod` `oauth_token` (o `claude.ai`); si no, aborta.
 3. Tabla de precios aprobada (`policies/prices.toml`, aprobada en D3 el 2026-10-16) y sin cambios sin commitear, para que `AK_PRICE_VERSION` coincida con la tabla usada.
-4. Preparar la imagen y la red del sandbox, y comprobar los requisitos previos (debe salir con 0): `just sandbox-build`, `just sandbox-net up` y `just preflight-real-run`.
-5. Lanzar con un tope bajo, la base migrada (`just migrate`, sin `AK_ADMIN_DATABASE_URL` en el entorno) y la ruta explícita del binario fijado en `infra/versions.toml`:
+4. Preparar la imagen y la red del sandbox, y comprobar los requisitos previos (debe salir con 0): `just sandbox-build`, `just sandbox-net up` y `just preflight-real-run` (con `AK_OPERATOR_DATABASE_URL` definida para `ak-server`, `akctl` y el chequeo).
+5. Lanzar con un tope bajo, la base migrada (`just migrate`, sin `AK_ADMIN_DATABASE_URL` ni `AK_OPERATOR_DATABASE_URL` en el entorno: `ak-worker` aborta si ve cualquiera de las dos, así que lanzalo con `env -u AK_OPERATOR_DATABASE_URL`) y la ruta explícita del binario fijado en `infra/versions.toml`:
 
 ```bash
 # El token se carga desde el archivo fuera del repo, sin escribirlo en argv ni en el historial.

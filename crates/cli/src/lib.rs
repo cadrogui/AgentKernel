@@ -21,8 +21,8 @@ mod operator;
 mod policy;
 
 pub use operator::{
-    BreakerTarget, BudgetRequest, BudgetView, OPERATOR_URL_VAR, budget_report, render_budgets,
-    reset_breaker, set_budget,
+    BreakerTarget, BudgetRequest, BudgetView, OPERATOR_URL_VAR, budget_report,
+    halt_platform_direct, render_budgets, reset_breaker, resume_platform_direct, set_budget,
 };
 pub use policy::{EXIT_APPROVAL_REQUIRED, PolicyCheck, run as policy_check};
 
@@ -30,6 +30,10 @@ use std::fmt::Write as _;
 
 use ak_api::Scope;
 use ak_api::approvals::{Approval, ApprovalDecision, ApprovalPage, ApprovalStateDto, ApprovalVia};
+use ak_api::control::{
+    MAX_HALT_REASON_CHARS, PlatformHaltRequest, PlatformHaltResponse, PlatformResumeRequest,
+    PlatformResumeResponse,
+};
 use ak_api::dto::{
     CreateIssue, DeadLetter, DeadLetterPage, Event, EventPage, Issue, IssuePage, IssueStateDto,
     LedgerPage, Run, RunCacheDiagnosis, RunPage, SkillUsageReport, Stats, StatsPeriodDto,
@@ -173,6 +177,10 @@ pub const USAGE: &str = "uso: akctl <subcomando> [--json]
   breaker reset (--issue <id> | --role <rol>) --actor <humano>
   pause (--role <rol> | --issue <id>)      pausa manual (operate): nadie toma sus jobs
   resume (--role <rol> | --issue <id>)     levanta la pausa manual (no la del breaker ni la cuota)
+  halt --reason <motivo> [--direct --actor <humano>]
+                                           parada de emergencia de la plataforma (operate)
+  resume-all [--reason <motivo>] [--direct --actor <humano>]
+                                           levanta la parada de emergencia (operate)
   policy check --tool <t> --input <json> [--role <r>] [--env <e>] [--tenant <t>]
                [--approval-id <id>] [--policies <dir>] [--cwd <dir>]
                                            PDP local, sin red (AK_ROLE, AK_ENV, AK_POLICIES_DIR);
@@ -187,7 +195,7 @@ pub const USAGE: &str = "uso: akctl <subcomando> [--json]
                                            y bajas); vaciarlo exige --allow-empty
 API: AK_API_URL (por defecto http://127.0.0.1:8080) y AK_API_KEY. Keys, hooks add|disable y
 credentials sync: AK_ADMIN_DATABASE_URL.
-Presupuestos y breaker: AK_OPERATOR_DATABASE_URL.
+Presupuestos, breaker y halt/resume-all --direct: AK_OPERATOR_DATABASE_URL.
 Salida: 0 ok, 1 falla, 2 uso, 3 sin auth, 4 sin scope, 5 no existe, 6 conflicto, 7 pendiente.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -339,6 +347,18 @@ pub enum Command {
     },
     /// Purga humana (`operate`): todas las vigentes de (rol, proyecto) o solo `id`.
     MemoryPurge(MemoryPurgeRequest),
+    /// Parada de emergencia de la plataforma (ADR-0075 §7 y §9).
+    PlatformHalt {
+        reason: String,
+        direct: bool,
+        actor: Option<String>,
+    },
+    /// Levanta la parada de emergencia de la plataforma (ADR-0075 §7 y §9).
+    PlatformResume {
+        reason: Option<String>,
+        direct: bool,
+        actor: Option<String>,
+    },
 }
 
 impl Command {
@@ -350,9 +370,11 @@ impl Command {
             | Self::AddHook(_)
             | Self::DisableHook { .. }
             | Self::SyncCredentials { .. } => Transport::AdminDatabase,
-            Self::Budgets | Self::SetBudget(_) | Self::ResetBreaker { .. } => {
-                Transport::OperatorDatabase
-            }
+            Self::Budgets
+            | Self::SetBudget(_)
+            | Self::ResetBreaker { .. }
+            | Self::PlatformHalt { direct: true, .. }
+            | Self::PlatformResume { direct: true, .. } => Transport::OperatorDatabase,
             Self::PolicyCheck(_) => Transport::None,
             Self::Status
             | Self::Issues { .. }
@@ -380,7 +402,9 @@ impl Command {
             | Self::WorldIncidents { .. }
             | Self::ManualPause { .. }
             | Self::Memory { .. }
-            | Self::MemoryPurge(_) => Transport::Api,
+            | Self::MemoryPurge(_)
+            | Self::PlatformHalt { direct: false, .. }
+            | Self::PlatformResume { direct: false, .. } => Transport::Api,
         }
     }
 }
@@ -762,6 +786,8 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, CliError> {
                 ))
             })?,
         },
+        (Some("halt"), _) => parse_platform_halt(&args[1..])?,
+        (Some("resume-all"), _) => parse_platform_resume(&args[1..])?,
         (Some("policy"), Some("check")) => Command::PolicyCheck(
             policy::parse(&flags(&args[2..], policy::FLAGS)?).map_err(|m| usage(&m))?,
         ),
@@ -1012,6 +1038,75 @@ fn parse_hook_add(rest: &[String]) -> Result<HookRequest, CliError> {
         url: required("--url")?,
         kinds,
         by: required("--by")?,
+    })
+}
+
+struct DirectPlatformArgs {
+    direct: bool,
+    reason: Option<String>,
+    actor: Option<String>,
+}
+
+fn parse_direct_and_actor(rest: &[String]) -> Result<DirectPlatformArgs, CliError> {
+    let direct = rest.iter().any(|a| a == "--direct");
+    let filtered: Vec<String> = rest
+        .iter()
+        .filter(|a| a.as_str() != "--direct")
+        .cloned()
+        .collect();
+    let f = flags(&filtered, &["--reason", "--actor"])?;
+    let actor = one(&f, "--actor").map(|a| a.trim().to_owned());
+    if direct {
+        match actor.as_deref() {
+            Some(a) if !a.is_empty() && a.chars().count() <= 200 => {}
+            _ => {
+                return Err(usage(
+                    "con --direct falta --actor (identidad del humano, 1 a 200 caracteres)",
+                ));
+            }
+        }
+    } else if actor.is_some() {
+        return Err(usage("--actor solo se acepta con --direct"));
+    }
+    let reason = one(&f, "--reason").map(|v| v.trim().to_owned());
+    Ok(DirectPlatformArgs {
+        direct,
+        reason,
+        actor,
+    })
+}
+
+fn parse_platform_halt(rest: &[String]) -> Result<Command, CliError> {
+    let parsed = parse_direct_and_actor(rest)?;
+    let reason = parsed
+        .reason
+        .filter(|r| !r.is_empty() && r.chars().count() <= MAX_HALT_REASON_CHARS)
+        .ok_or_else(|| {
+            usage(&format!(
+                "falta --reason (motivo obligatorio, 1 a {MAX_HALT_REASON_CHARS} caracteres)"
+            ))
+        })?;
+    Ok(Command::PlatformHalt {
+        reason,
+        direct: parsed.direct,
+        actor: parsed.actor,
+    })
+}
+
+fn parse_platform_resume(rest: &[String]) -> Result<Command, CliError> {
+    let parsed = parse_direct_and_actor(rest)?;
+    let reason = match parsed.reason {
+        Some(r) if r.is_empty() || r.chars().count() > MAX_HALT_REASON_CHARS => {
+            return Err(usage(&format!(
+                "--reason debe tener entre 1 y {MAX_HALT_REASON_CHARS} caracteres"
+            )));
+        }
+        other => other,
+    };
+    Ok(Command::PlatformResume {
+        reason,
+        direct: parsed.direct,
+        actor: parsed.actor,
     })
 }
 
@@ -1427,8 +1522,98 @@ fn run_line(r: &Run) -> String {
     )
 }
 
+/// Sanea texto humano antes de imprimirlo en una terminal: quita secuencias de escape ANSI
+/// (CSI/OSC) y cualquier carácter de control para que no inyecte comandos ni rompa el formato.
+pub fn sanitize_terminal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('\x40'..='\x7e').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' {
+                            break;
+                        }
+                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if matches!(c, '\r' | '\n' | '\t') {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+            continue;
+        }
+        if c.is_control() {
+            continue;
+        }
+        out.push(c);
+    }
+    out.trim().to_owned()
+}
+
+pub fn render_platform_halt(r: &PlatformHaltResponse) -> String {
+    let by = sanitize_terminal(&r.by);
+    let reason = sanitize_terminal(&r.reason);
+    if r.changed {
+        format!(
+            "plataforma parada (id {}, seq {}) por {by}: {reason}\n",
+            r.halt_id, r.seq
+        )
+    } else {
+        format!(
+            "plataforma: ya estaba parada desde {} por {by}: {reason}\n",
+            r.at.to_rfc3339()
+        )
+    }
+}
+
+pub fn render_platform_resume(r: &PlatformResumeResponse) -> String {
+    if !r.changed {
+        return "plataforma: ya estaba operativa (no había parada activa)\n".to_owned();
+    }
+    let by = sanitize_terminal(r.by.as_deref().unwrap_or("?"));
+    match r.reason.as_deref() {
+        Some(reason) => format!(
+            "plataforma reanudada por {by}: {}\n",
+            sanitize_terminal(reason)
+        ),
+        None => format!("plataforma reanudada por {by}\n"),
+    }
+}
+
 pub fn render_status(report: &StatusReport) -> String {
     let mut out = String::new();
+    if report.stats.platform_halt.halted {
+        let since = report
+            .stats
+            .platform_halt
+            .since
+            .map(|t| t.to_rfc3339())
+            .unwrap_or_else(|| "?".to_owned());
+        let by = sanitize_terminal(report.stats.platform_halt.by.as_deref().unwrap_or("?"));
+        let reason = sanitize_terminal(report.stats.platform_halt.reason.as_deref().unwrap_or("?"));
+        let _ = writeln!(out, "PLATAFORMA PARADA desde {since} por {by}: {reason}\n");
+    }
     let _ = writeln!(out, "Issues por estado:");
     if report.stats.issues_by_state.is_empty() {
         let _ = writeln!(out, "  (ninguno)");
@@ -2107,10 +2292,45 @@ pub async fn run_api(api: &ApiClient, command: &Command, json: bool) -> Result<S
             "la administración de keys, hooks y credenciales va por la base, no por la API"
                 .to_owned(),
         )),
-        Command::Budgets | Command::SetBudget(_) | Command::ResetBreaker { .. } => {
-            Err(CliError::Usage(
-                "presupuestos y breaker van por la base con el rol de operador".to_owned(),
-            ))
+        Command::Budgets
+        | Command::SetBudget(_)
+        | Command::ResetBreaker { .. }
+        | Command::PlatformHalt { direct: true, .. }
+        | Command::PlatformResume { direct: true, .. } => Err(CliError::Usage(
+            "presupuestos, breaker y halt/resume-all --direct van por la base con el rol de operador"
+                .to_owned(),
+        )),
+        Command::PlatformHalt {
+            reason,
+            direct: false,
+            ..
+        } => {
+            let body = PlatformHaltRequest {
+                reason: reason.clone(),
+                via: None,
+            };
+            let result: PlatformHaltResponse = api.post("/v1/platform/halt", &body).await?;
+            if json {
+                to_json(&result)
+            } else {
+                Ok(render_platform_halt(&result))
+            }
+        }
+        Command::PlatformResume {
+            reason,
+            direct: false,
+            ..
+        } => {
+            let body = PlatformResumeRequest {
+                reason: reason.clone(),
+                via: None,
+            };
+            let result: PlatformResumeResponse = api.post("/v1/platform/resume", &body).await?;
+            if json {
+                to_json(&result)
+            } else {
+                Ok(render_platform_resume(&result))
+            }
         }
     }
 }
@@ -2760,5 +2980,13 @@ mod tests {
             let err = parse(list).unwrap_err();
             assert_eq!(err.exit_code(), EXIT_USAGE, "{list:?}");
         }
+    }
+
+    #[test]
+    fn sanitize_terminal_strips_ansi_and_control_chars() {
+        let hostile = "bucle\x1b[31m rojo\x1b[0m\nsegunda\tlinea\x07\x1b]0;titulo\x07\x00 fin";
+        let clean = sanitize_terminal(hostile);
+        assert_eq!(clean, "bucle rojo segunda linea fin");
+        assert!(!clean.chars().any(|c| c.is_control()));
     }
 }

@@ -202,7 +202,15 @@ async fn run() -> Result<(), Box<dyn Error>> {
     axum::serve(
         listener,
         ak_telemetry::with_observability(
-            app(pool, roles, repos, ingress, traces, operator),
+            app(
+                pool,
+                roles,
+                repos,
+                ingress,
+                traces,
+                operator,
+                metrics.clone(),
+            ),
             metrics,
         ),
     )
@@ -285,9 +293,12 @@ fn spawn_liveness(
         }),
         metrics.clone(),
     );
+    let pool = pool.clone();
+    let metrics = metrics.clone();
     let mut rx = stopped.clone();
     tokio::spawn(async move {
         loop {
+            refresh_platform_halt_metrics(&pool, &metrics).await;
             match scheduler.detect_stalled(config.stall).await {
                 Ok(stalled) if !stalled.is_empty() => {
                     tracing::warn!(runs = stalled.len(), "corridas sin actividad: run.stalled");
@@ -337,6 +348,35 @@ fn spawn_liveness(
             }
         }
     })
+}
+
+/// Actualiza el gauge `platform_halted{tenant}` (ADR-0075 §8) para los tenants con historial de
+/// parada y garantiza la serie del tenant interno (0 si nunca se paró).
+async fn refresh_platform_halt_metrics(pool: &PgPool, metrics: &ak_telemetry::Metrics) {
+    let states = match pool.acquire().await {
+        Ok(mut conn) => ak_store::platform_halts::current_states(&mut conn).await,
+        Err(err) => Err(err.into()),
+    };
+    match states {
+        Ok(states) => {
+            let mut saw_internal = false;
+            for (tenant, halted) in states {
+                if tenant == ak_domain::TenantId::INTERNAL {
+                    saw_internal = true;
+                }
+                metrics.set_platform_halted(&tenant.as_uuid().to_string(), halted);
+            }
+            if !saw_internal {
+                metrics.set_platform_halted(
+                    &ak_domain::TenantId::INTERNAL.as_uuid().to_string(),
+                    false,
+                );
+            }
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "no se pudo leer el estado de parada de emergencia");
+        }
+    }
 }
 
 /// Digest diario de eficiencia (E5-S4, ADR-0056): un `efficiency.daily` por tenant con
@@ -516,6 +556,7 @@ fn app(
     ingress: IngressConfig,
     traces: Option<Arc<dyn ObjectStore>>,
     operator: Option<PgPool>,
+    metrics: ak_telemetry::Metrics,
 ) -> Router {
     let api = ak_api::router(ak_api::ApiState {
         pool: pool.clone(),
@@ -523,6 +564,7 @@ fn app(
         repos: Arc::new(repos),
         traces,
         operator,
+        metrics: Some(metrics),
     });
     router(pool, ingress).merge(api)
 }
