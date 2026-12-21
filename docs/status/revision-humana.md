@@ -4,7 +4,7 @@ Este documento reemplaza por completo la lista anterior; la versión vieja queda
 
 - **Fecha:** 2026-12-17. La lista llevaba sin tocarse desde el 2026-10-20.
 - **Quién resolvió:** un agente, por delegación de Mikel del 2026-12-17 ("revísalo y resuélvelo"). Cada ítem se verificó contra `main` (HEAD `14cca6e`) leyendo el código; no se corrieron tests, Docker ni `cargo`.
-- **Recuento (49 ítems el 2026-12-17):** `CERRADO` 3 · `DECIDIDO` 38 · `MIKEL` 8. **Al 2026-12-19 (56 ítems, con H35–H40 y D15):** `CERRADO` 7 · `DECIDIDO` 42 · `MIKEL` 7. **Con H41 y H42 (cierre de T-09b, 58 ítems):** `CERRADO` 8 · `DECIDIDO` 43 · `MIKEL` 7. **Con H40 implementado (cierre de T-09c):** `CERRADO` 9 · `DECIDIDO` 42 · `MIKEL` 7. **Con H43 (cierre de T-10a, 59 ítems):** `CERRADO` 9 · `DECIDIDO` 43 · `MIKEL` 7. **Con H44 y H45 (cierre de T-10b, 61 ítems):** `CERRADO` 10 · `DECIDIDO` 44 · `MIKEL` 7. **Con H46 (preparación de C-06, 62 ítems):** `CERRADO` 10 · `DECIDIDO` 44 · `MIKEL` 8. **Con H46 cerrado (T-10c, 62 ítems):** `CERRADO` 11 · `DECIDIDO` 44 · `MIKEL` 7. **Con H47 y H48 (T-10d y primera corrida de C-06, 64 ítems):** `CERRADO` 11 · `DECIDIDO` 46 · `MIKEL` 7. **Con H49, H50 y H51 (segunda corrida de C-06 y T-10e, 67 ítems):** `CERRADO` 11 · `DECIDIDO` 49 · `MIKEL` 7. **Con H49 y H50 implementados (T-10f):** `CERRADO` 13 · `DECIDIDO` 47 · `MIKEL` 7. **Con H52 (C-07a, 68 ítems):** `CERRADO` 13 · `DECIDIDO` 47 · `MIKEL` 8. **Con H44 cerrado y H53 (T-09e, 69 ítems):** `CERRADO` 14 · `DECIDIDO` 47 · `MIKEL` 8. **Con H42 cerrado (T-09d, 69 ítems):** `CERRADO` 15 · `DECIDIDO` 46 · `MIKEL` 8. **Con H54 (C-08, 70 ítems):** `CERRADO` 15 · `DECIDIDO` 47 · `MIKEL` 8. **Con H55 (T-11, 71 ítems):** `CERRADO` 15 · `DECIDIDO` 48 · `MIKEL` 8. **Con H56 y H57 (T-14, 73 ítems):** `CERRADO` 15 · `DECIDIDO` 50 · `MIKEL` 8. **Con H58 (T-15, 74 ítems):** `CERRADO` 15 · `DECIDIDO` 51 · `MIKEL` 8. **Con H59 y H60 (T-16b, 76 ítems):** `CERRADO` 15 · `DECIDIDO` 53 · `MIKEL` 8. Ya no queda nada «a ratificar»: Mikel delegó esas decisiones el 2026-12-19 (sección 2).
+- **Recuento (49 ítems el 2026-12-17):** `CERRADO` 3 · `DECIDIDO` 38 · `MIKEL` 8. **Al 2026-12-19 (56 ítems, con H35–H40 y D15):** `CERRADO` 7 · `DECIDIDO` 42 · `MIKEL` 7. **Con H41 y H42 (cierre de T-09b, 58 ítems):** `CERRADO` 8 · `DECIDIDO` 43 · `MIKEL` 7. **Con H40 implementado (cierre de T-09c):** `CERRADO` 9 · `DECIDIDO` 42 · `MIKEL` 7. **Con H43 (cierre de T-10a, 59 ítems):** `CERRADO` 9 · `DECIDIDO` 43 · `MIKEL` 7. **Con H44 y H45 (cierre de T-10b, 61 ítems):** `CERRADO` 10 · `DECIDIDO` 44 · `MIKEL` 7. **Con H46 (preparación de C-06, 62 ítems):** `CERRADO` 10 · `DECIDIDO` 44 · `MIKEL` 8. **Con H46 cerrado (T-10c, 62 ítems):** `CERRADO` 11 · `DECIDIDO` 44 · `MIKEL` 7. **Con H47 y H48 (T-10d y primera corrida de C-06, 64 ítems):** `CERRADO` 11 · `DECIDIDO` 46 · `MIKEL` 7. **Con H49, H50 y H51 (segunda corrida de C-06 y T-10e, 67 ítems):** `CERRADO` 11 · `DECIDIDO` 49 · `MIKEL` 7. **Con H49 y H50 implementados (T-10f):** `CERRADO` 13 · `DECIDIDO` 47 · `MIKEL` 7. **Con H52 (C-07a, 68 ítems):** `CERRADO` 13 · `DECIDIDO` 47 · `MIKEL` 8. **Con H44 cerrado y H53 (T-09e, 69 ítems):** `CERRADO` 14 · `DECIDIDO` 47 · `MIKEL` 8. **Con H42 cerrado (T-09d, 69 ítems):** `CERRADO` 15 · `DECIDIDO` 46 · `MIKEL` 8. **Con H54 (C-08, 70 ítems):** `CERRADO` 15 · `DECIDIDO` 47 · `MIKEL` 8. **Con H55 (T-11, 71 ítems):** `CERRADO` 15 · `DECIDIDO` 48 · `MIKEL` 8. **Con H56 y H57 (T-14, 73 ítems):** `CERRADO` 15 · `DECIDIDO` 50 · `MIKEL` 8. **Con H58 (T-15, 74 ítems):** `CERRADO` 15 · `DECIDIDO` 51 · `MIKEL` 8. **Con H59 y H60 (T-16b, 76 ítems):** `CERRADO` 15 · `DECIDIDO` 53 · `MIKEL` 8. **Con H61 (T-17a, 77 ítems):** `CERRADO` 15 · `DECIDIDO` 54 · `MIKEL` 8. Ya no queda nada «a ratificar»: Mikel delegó esas decisiones el 2026-12-19 (sección 2).
 - **Estados:** `CERRADO` = ya está hecho en `main` o quedó obsoleto. `DECIDIDO` = decisión tomada por delegación; si implica cambios, hay una tarea derivada `RH-nn` (lista al final de la sección 4). `MIKEL` = solo él puede hacerlo.
 - **Nada de esto está implementado.** Las tareas `RH-nn` entran al plan de trabajo (`docs/status/plan-2026-12-17.md`, que las ordena y parte las grandes) después del visto bueno de Mikel. Las que tocan `policies/`, `roles/`, `infra/versions.toml` o `.github/CODEOWNERS` entran como PR que Mikel revisa (invariante 7).
 - **Todas las ramas que citaba la lista vieja están en `main`** (`e3s2`, `e6s3-e7s2`, `e7s6`, `e8s5`, `aprob-1020`, `deuda-1020`, `deuda-cache` y las demás). `e10s3` y `e5s4` solo tienen de más un commit de merge de `main` hacia la rama.
@@ -130,6 +130,7 @@ El 2026-12-19 Mikel pidió al coordinador revisar esta lista y decidir por su cu
 | H58 | Lo que la regla de duración de credenciales le exige al catálogo real | DECIDIDO | T-15, T-20 |
 | H59 | Regla `ignore` para `repo.push_failed` en `policies/routing.toml` | DECIDIDO | T-16b |
 | H60 | Decisiones y límites de la publicación de ramas | DECIDIDO | T-16b |
+| H61 | Regla `ignore` para `issue.fingerprint_linked` y alcance de las huellas adicionales | DECIDIDO | T-17a |
 | D15 | `policies/repos.toml.example` (registro de repos) | CERRADO | — |
 | H11 | Umbrales de cuota y Telegram | MIKEL | RH-12 |
 | H12 | Salida `needs_human` | DECIDIDO | — |
@@ -767,6 +768,27 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 - **Para Mikel:** el punto 2 es el que toca a Limceron: mientras su origen sea tu directorio local, publicar crea la rama `ak/issue-<id>` en ese repo y ejecuta sus hooks. Si preferís que publique en GitHub, el registro tiene que apuntar a la URL `https://` (M-04 y T-20).
 - **Cómo revertir:** el paso entero se apaga no declarando `publish_credential`; el código vive en `crates/ak-worker/src/repo_publish.rs` y `Worker::pre_publish_push`.
 - **Tarea:** T-16b (merge `215236d`); seguimiento en T-17b, T-18 y T-20.
+
+#### H61 · Regla `ignore` para `issue.fingerprint_linked` y alcance de las huellas adicionales — DECIDIDO
+
+- **Qué es:** T-17a agregó una regla a la tabla de ruteo de producción (archivo protegido, invariante 7), mergeada tras la validación del coordinador bajo la autonomía del 2026-12-20:
+
+  ```toml
+  [[rule]]
+  name = "issue-fingerprint-linked"
+  kind = "issue.fingerprint_linked"
+  source = "internal"
+  action = "ignore"
+  reason = "auditoría de vinculación de huella adicional al issue (T-17a, ADR-0074 §5.4); no es trabajo"
+  ```
+
+  Va antes del comodín `issue-lifecycle`.
+- **Efecto:** el evento de auditoría de una huella vinculada no crea ni toca issues. La misma regla está en la copia de los tests.
+- **Decisión de diseño tomada en la validación:** vincular huellas quedó restringido al único uso real: la corrida que publicó, con su verificación en curso, vincula la huella del PR de su propio repo. No se puede vincular a mano ninguna otra huella (una alerta, un plan). Si más adelante hace falta otro uso, es una migración a propósito.
+- **Consecuencia a tener presente:** el nombre del repo en el registro (`dueño/repo`) tiene que coincidir con el que manda la forja en sus eventos; si no, la huella del PR no coincide y los eventos del PR crearían un issue aparte.
+- **Verificado (2026-12-21):** el commit `941fb66` toca solo ese archivo.
+- **Cómo revertir:** `git revert 941fb66` (y quitar la regla de `crates/rules/fixtures/routing.toml`).
+- **Tarea:** T-17a (merge `0428771`); la usa T-17b.
 
 #### H11 · Umbrales de cuota y Telegram — MIKEL
 
