@@ -3792,6 +3792,7 @@ async fn runs_expose_saved_commit_and_workspace_repo(pool: PgPool) {
     let (_issue_saved, run_saved, _) = leased_with_run(&pool, api.tenant, "con guardado").await;
     let (_issue_plain, run_plain, _) = leased_with_run(&pool, api.tenant, "sin guardado").await;
     let sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+    let pub_sha = "11223344556677889900aabbccddeeff00112233";
     {
         let mut conn = api.app.acquire().await.unwrap();
         runs::set_workspace_repo(&mut conn, RunId::from_uuid(run_saved), "acme/limceron")
@@ -3801,6 +3802,12 @@ async fn runs_expose_saved_commit_and_workspace_repo(pool: PgPool) {
             .await
             .unwrap();
     }
+    sqlx::query("UPDATE runs SET published_commit = $2 WHERE id = $1")
+        .bind(run_saved)
+        .bind(pub_sha)
+        .execute(&pool)
+        .await
+        .unwrap();
 
     let read = api.key(api.tenant, "ana", &[Scope::Read]).await;
     let (status, one_saved) = api
@@ -3814,6 +3821,7 @@ async fn runs_expose_saved_commit_and_workspace_repo(pool: PgPool) {
     assert_eq!(status, StatusCode::OK, "{one_saved}");
     assert_eq!(one_saved["workspace_repo"], "acme/limceron");
     assert_eq!(one_saved["saved_commit"], sha);
+    assert_eq!(one_saved["published_commit"], pub_sha);
 
     let (status, one_plain) = api
         .call(
@@ -3826,6 +3834,7 @@ async fn runs_expose_saved_commit_and_workspace_repo(pool: PgPool) {
     assert_eq!(status, StatusCode::OK, "{one_plain}");
     assert!(one_plain["workspace_repo"].is_null(), "{one_plain}");
     assert!(one_plain["saved_commit"].is_null(), "{one_plain}");
+    assert!(one_plain["published_commit"].is_null(), "{one_plain}");
 
     let (status, list) = api.call(Method::GET, "/v1/runs", Some(&read), None).await;
     assert_eq!(status, StatusCode::OK, "{list}");
@@ -3836,12 +3845,14 @@ async fn runs_expose_saved_commit_and_workspace_repo(pool: PgPool) {
         .expect("corrida guardada en la lista");
     assert_eq!(saved_item["workspace_repo"], "acme/limceron");
     assert_eq!(saved_item["saved_commit"], sha);
+    assert_eq!(saved_item["published_commit"], pub_sha);
     let plain_item = items
         .iter()
         .find(|r| r["id"] == run_plain.to_string())
         .expect("corrida sin guardado en la lista");
     assert!(plain_item["workspace_repo"].is_null(), "{plain_item}");
     assert!(plain_item["saved_commit"].is_null(), "{plain_item}");
+    assert!(plain_item["published_commit"].is_null(), "{plain_item}");
 }
 
 /// T-12 (ADR-0075 §7, §8, §9): parada de emergencia y reanudación por la API v1 usando el usuario

@@ -88,6 +88,8 @@ pub struct RunRecord {
     pub workspace_repo: Option<String>,
     /// Commit (40 hexadecimales) guardado en el espejo al cerrar la corrida (ADR-0074 §4).
     pub saved_commit: Option<String>,
+    /// Commit (40 hexadecimales) publicado en el origen tras el escaneo limpio (T-16b, ADR-0074 §5.3).
+    pub published_commit: Option<String>,
 }
 
 /// Cómo terminó una corrida: resultado, momento y estado del issue al cerrarla.
@@ -721,6 +723,40 @@ pub async fn saved_commit(
     Ok(row.flatten())
 }
 
+/// Registra el commit exacto publicado en `refs/heads/ak/issue-<id>` del origen tras el escaneo
+/// limpio (T-16b, ADR-0074 §5.3; escritura única vía `record_published_commit` SECURITY DEFINER).
+///
+/// Exige el lease de verificación vivo de `(id, worker_id)` (`lease_until > now()`). Devuelve
+/// `Ok(true)` si se registró (o ya tenía el mismo SHA, idempotente) y `Ok(false)` si el lease ya
+/// no existe, venció o pertenece a otro worker.
+pub async fn record_published_commit(
+    conn: &mut PgConnection,
+    id: RunId,
+    worker_id: &str,
+    commit: &str,
+) -> Result<bool, StoreError> {
+    let recorded: bool = sqlx::query_scalar("SELECT record_published_commit($1, $2, $3)")
+        .bind(id.as_uuid())
+        .bind(worker_id)
+        .bind(commit)
+        .fetch_one(conn)
+        .await?;
+    Ok(recorded)
+}
+
+/// Lee el commit publicado en el origen para la corrida, si se registró (T-16b).
+pub async fn published_commit(
+    conn: &mut PgConnection,
+    id: RunId,
+) -> Result<Option<String>, StoreError> {
+    let row: Option<Option<String>> =
+        sqlx::query_scalar("SELECT published_commit FROM runs WHERE id = $1")
+            .bind(id.as_uuid())
+            .fetch_optional(conn)
+            .await?;
+    Ok(row.flatten())
+}
+
 /// Registra la deriva de L0 que detectó la compilación (escritura única).
 pub async fn set_l0_drift(
     conn: &mut PgConnection,
@@ -1039,7 +1075,8 @@ async fn lock_state(conn: &mut PgConnection, id: RunId) -> Result<RunState, Stor
 pub(crate) const COLUMNS: &str =
     "id, tenant_id, job_id, issue_id, role, worker_id, state::text AS state,
     issue_state_at_start::text AS issue_state_at_start, progressed, started_at, ended_at,
-    outcome::text AS outcome, last_activity_at, current_tool, workspace_repo, saved_commit";
+    outcome::text AS outcome, last_activity_at, current_tool, workspace_repo, saved_commit,
+    published_commit";
 
 pub(crate) fn decode(row: &sqlx::postgres::PgRow) -> Result<RunRecord, StoreError> {
     let state: String = row.try_get("state")?;
@@ -1062,6 +1099,7 @@ pub(crate) fn decode(row: &sqlx::postgres::PgRow) -> Result<RunRecord, StoreErro
         current_tool: row.try_get("current_tool")?,
         workspace_repo: row.try_get("workspace_repo")?,
         saved_commit: row.try_get("saved_commit")?,
+        published_commit: row.try_get("published_commit")?,
     })
 }
 

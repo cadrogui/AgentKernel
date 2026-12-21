@@ -15,6 +15,7 @@ mod memory;
 mod merge;
 pub mod model_router;
 pub mod repo;
+pub mod repo_publish;
 pub mod repo_save;
 pub mod secret_scan;
 pub mod skills;
@@ -325,6 +326,8 @@ pub struct RunReport {
     pub tool_job: Option<Uuid>,
     /// Commit que quedó en `refs/heads/ak/issue-<id>` del espejo al cerrar la corrida (T-09b).
     pub saved_commit: Option<String>,
+    /// Commit exacto publicado en el origen tras el escaneo limpio (T-16b, ADR-0074 §5.3).
+    pub published_commit: Option<String>,
     /// Resultado resumido del escaneo de secretos previo a publicar (T-14, ADR-0074 §5.2).
     /// `None` si el escaneo no aplicó (sin repo o sin `publish_credential`) o no llegó a correr.
     pub secret_scan: Option<SecretScanSummary>,
@@ -377,12 +380,14 @@ pub struct RecoveryReport {
     pub closed: Vec<RunId>,
 }
 
-/// Resumen del barrido de temporales `.save-*` y mantenimiento de espejos al arrancar el worker
-/// (ADR-0074 §2 y §4).
+/// Resumen del barrido de temporales `.save-*` y `.askpass-*` y mantenimiento de espejos al
+/// arrancar el worker (ADR-0074 §2, §4 y §5.3).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StartupRepoMaintenance {
     /// Cantidad de temporales `.save-<repo>-<run_id>` borrados en este arranque.
     pub save_temps_removed: usize,
+    /// Cantidad de temporales `.askpass-<repo>` borrados en este arranque (H3).
+    pub askpass_temps_removed: usize,
     /// Repositorios cuyo espejo se compactó en este arranque.
     pub mirrors_compacted: Vec<String>,
     /// Fallas (candado ocupado, error de E/S o `git`) registradas sin impedir el arranque.
@@ -449,6 +454,12 @@ pub struct Worker {
     /// Herramientas largas en curso (E3-S4, ADR-0057).
     tools: tools::ToolRunner,
     tool_ctx: tools::ToolContext,
+    /// Binario `git` usado al publicar desde el espejo (por defecto `"git"`; sobreescribible en
+    /// tests para inyectar un `git` sustituto sin tocar `PATH`, L-056).
+    publish_git_bin: std::path::PathBuf,
+    /// Espera inicial entre reintentos transitorios de `git push` (por defecto
+    /// `repo_publish::INITIAL_RETRY_BACKOFF`; sobreescribible en tests).
+    publish_retry_backoff: Duration,
     #[cfg(feature = "mutation-testing")]
     unmetered: bool,
 }
@@ -624,7 +635,14 @@ impl Worker {
                 message: "no hay ningún rol (*.toml)".to_owned(),
             });
         }
-        check_publish_credentials(&config.roles_dir, &roles, &variants, &config.repos)?;
+        check_publish_credentials(
+            &config.roles_dir,
+            &roles,
+            &variants,
+            &verifier_specs,
+            &merge_specs,
+            &config.repos,
+        )?;
         if let Some(spec) = config
             .experiments
             .all()
@@ -834,6 +852,8 @@ impl Worker {
             started_at: Utc::now(),
             config,
             pool,
+            publish_git_bin: std::path::PathBuf::from("git"),
+            publish_retry_backoff: repo_publish::INITIAL_RETRY_BACKOFF,
             #[cfg(feature = "mutation-testing")]
             unmetered: false,
         };
@@ -881,6 +901,16 @@ impl Worker {
     /// Reemplaza la invocación del driver (solo tests).
     pub fn set_driver(&mut self, driver: DriverFn) {
         self.driver = driver;
+    }
+
+    /// Reemplaza el binario `git` usado para publicar desde el espejo (solo tests, L-056).
+    pub fn set_publish_git_bin(&mut self, path: std::path::PathBuf) {
+        self.publish_git_bin = path;
+    }
+
+    /// Reemplaza la espera inicial entre reintentos transitorios de `git push` (solo tests).
+    pub fn set_publish_retry_backoff(&mut self, backoff: Duration) {
+        self.publish_retry_backoff = backoff;
     }
 
     /// Presupuesto que consulta la guarda de cada corrida (ADR-0030). Punto de integración de
@@ -1523,6 +1553,22 @@ impl Worker {
                     }
                 }
 
+                let mut askpass_removed = 0usize;
+                let askpass_dir = repo::askpass_temp_dir(&locked.owner_dir, &locked.repo);
+                if std::fs::symlink_metadata(&askpass_dir).is_ok() {
+                    match repo::remove_path_no_follow(&askpass_dir) {
+                        Ok(()) => askpass_removed = 1,
+                        Err(err) => {
+                            errors += 1;
+                            tracing::warn!(
+                                repo = %repo_name_c,
+                                error_kind = ?err.kind(),
+                                "no se pudo borrar temporal de GIT_ASKPASS huérfano"
+                            );
+                        }
+                    }
+                }
+
                 let maint_deadline = Instant::now() + timeout;
                 let compacted = match repo::maintain_mirror_locked(
                     &locked.mirror_path,
@@ -1554,13 +1600,14 @@ impl Worker {
                     }
                 };
                 drop(locked);
-                (removed, compacted, errors)
+                (removed, askpass_removed, compacted, errors)
             })
             .await;
 
             match step {
-                Ok((removed, compacted, errors)) => {
+                Ok((removed, askpass_removed, compacted, errors)) => {
                     report.save_temps_removed += removed;
+                    report.askpass_temps_removed += askpass_removed;
                     report.errors += errors;
                     if compacted {
                         report.mirrors_compacted.push(repo_name);
@@ -2945,6 +2992,7 @@ impl Worker {
             approval_id: None,
             tool_job: None,
             saved_commit,
+            published_commit: None,
             secret_scan: None,
         };
         if lease_lost {
@@ -3178,24 +3226,73 @@ impl Worker {
             // `workspace_repo` y ese repo declara `publish_credential`. T-18a moverá este paso
             // entre los verificadores locales y `push`/remotos.
             let mut secret_block: Option<secret_scan::ScanReport> = None;
+            let mut push_block: Option<PushFailure> = None;
             let mut scan_cancelled = false;
+            let mut publish_lease_lost = false;
+            let mut publish_halted = false;
             if verdict.passed && !lost.is_cancelled() && !halt_cancel.is_cancelled() {
                 match self
                     .pre_publish_secret_scan(
                         &lease,
                         workspace_repo.as_deref(),
+                        report.saved_commit.as_deref(),
                         &secret_values,
                         &halt_cancel,
                     )
                     .await
                 {
                     PrePublishScan::Skipped => {}
+                    PrePublishScan::BranchMovedSinceSave {
+                        repo,
+                        branch,
+                        commit,
+                    } => {
+                        let failure = PushFailure {
+                            repo,
+                            branch,
+                            commit,
+                            code: "branch_moved_since_save".to_owned(),
+                            attempts: 0,
+                        };
+                        verdict = verdict.with_check(publish_failed_check(&failure));
+                        push_block = Some(failure);
+                    }
                     PrePublishScan::Clean(clean) => {
                         report.secret_scan = Some(SecretScanSummary::Clean {
                             commit: clean.commit.clone(),
                             base_commit: clean.base_commit.clone(),
                         });
                         verdict = verdict.with_check(secret_scan_clean_check(&clean));
+                        if !lost.is_cancelled() && !halt_cancel.is_cancelled() {
+                            match self
+                                .pre_publish_push(
+                                    &lease,
+                                    &clean,
+                                    report.saved_commit.as_deref(),
+                                    &lost,
+                                    &halt_cancel,
+                                )
+                                .await?
+                            {
+                                PrePublishPush::Published(outcome) => {
+                                    report.published_commit = Some(outcome.commit.clone());
+                                    verdict = verdict.with_check(publish_passed_check(&outcome));
+                                }
+                                PrePublishPush::Halted { published_commit } => {
+                                    if let Some(sha) = published_commit {
+                                        report.published_commit = Some(sha);
+                                    }
+                                    publish_halted = true;
+                                }
+                                PrePublishPush::LeaseLost => {
+                                    publish_lease_lost = true;
+                                }
+                                PrePublishPush::Failed(failure) => {
+                                    verdict = verdict.with_check(publish_failed_check(&failure));
+                                    push_block = Some(failure);
+                                }
+                            }
+                        }
                     }
                     PrePublishScan::Found(scan_report) => {
                         let classes: Vec<String> = scan_report
@@ -3226,18 +3323,18 @@ impl Worker {
             }
             drop(halt_watch);
             drop(heartbeat);
-            if !lost.is_cancelled() && halt_cancel.is_cancelled() {
-                return self.finish_verification_halted(&lease, report).await;
-            }
-            if scan_cancelled && lost.is_cancelled() {
+            if publish_lease_lost || (scan_cancelled && lost.is_cancelled()) {
                 tracing::warn!(
                     run_id = %lease.run_id,
                     issue_id = %lease.issue_id,
-                    "verificación interrumpida por pérdida de lease durante el escaneo previo a publicar"
+                    "verificación interrumpida por pérdida de lease antes de cerrar la publicación"
                 );
                 report.lease_lost = true;
                 report.verdict = Some(verdict);
                 return Ok(report);
+            }
+            if !lost.is_cancelled() && (halt_cancel.is_cancelled() || publish_halted) {
+                return self.finish_verification_halted(&lease, report).await;
             }
             if let Some(scan_report) = secret_block {
                 let classes: Vec<String> = scan_report
@@ -3279,6 +3376,60 @@ impl Worker {
                     total_findings = scan_report.total_findings,
                     issue_state = ?state,
                     "escaneo previo a publicar detectó secretos: issue bloqueado sin publicar"
+                );
+                if let Some(memory_run) = &memory_run
+                    && let Some(draft) = memory::verdict(&verdict)
+                {
+                    self.store_memory(
+                        &lease,
+                        issue.correlation_id,
+                        &memory_run.project,
+                        vec![("verdict".to_owned(), draft)],
+                        None,
+                    )
+                    .await;
+                }
+                report.issue_state = Some(state);
+                report.verdict = Some(verdict);
+                return Ok(report);
+            }
+            if let Some(failure) = push_block {
+                let state = match self
+                    .scheduler
+                    .block_verification_push_failed(
+                        lease.run_id,
+                        lease.issue_id,
+                        &verdict.to_json(),
+                        &failure.repo,
+                        &failure.commit,
+                        &failure.code,
+                        failure.attempts,
+                    )
+                    .await
+                {
+                    Ok(state) => state,
+                    Err(SchedulerError::VerificationLost { .. }) => {
+                        tracing::warn!(
+                            run_id = %lease.run_id,
+                            issue_id = %lease.issue_id,
+                            "verificación cerrada por el reaper: el bloqueo por falla de publicación tardío se descarta"
+                        );
+                        report.lease_lost = true;
+                        report.verdict = Some(verdict);
+                        return Ok(report);
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                tracing::warn!(
+                    run_id = %lease.run_id,
+                    issue_id = %lease.issue_id,
+                    repo = %failure.repo,
+                    branch = %failure.branch,
+                    commit = %failure.commit,
+                    reason = %failure.code,
+                    attempts = failure.attempts,
+                    issue_state = ?state,
+                    "publicación de la rama del issue falló: issue bloqueado (push_failed)"
                 );
                 if let Some(memory_run) = &memory_run
                     && let Some(draft) = memory::verdict(&verdict)
@@ -3459,11 +3610,13 @@ impl Worker {
 
     /// Paso previo a publicar (T-14, ADR-0074 §5.2): escanea la rama `ak/issue-<id>` en el espejo
     /// bare del host únicamente si la corrida tiene `workspace_repo` y ese repo declara
-    /// `publish_credential` en el registro.
+    /// `publish_credential` en el registro. Exige además que la punta del espejo coincida con
+    /// `saved_commit` (H6).
     async fn pre_publish_secret_scan(
         &self,
         lease: &Lease,
         workspace_repo: Option<&str>,
+        saved_commit: Option<&str>,
         secret_values: &SandboxEnv,
         cancel: &CancelFlag,
     ) -> PrePublishScan {
@@ -3477,6 +3630,20 @@ impl Worker {
             return PrePublishScan::Skipped;
         }
         let branch = repo::issue_branch_name(lease.issue_id);
+        let Some(expected_commit) = saved_commit.map(str::to_owned) else {
+            tracing::warn!(
+                run_id = %lease.run_id,
+                issue_id = %lease.issue_id,
+                repo = %repo_name,
+                branch = %branch,
+                "la corrida no tiene saved_commit al entrar a la publicación (falla cerrado)"
+            );
+            return PrePublishScan::BranchMovedSinceSave {
+                repo: repo_name.to_owned(),
+                branch,
+                commit: "0".repeat(40),
+            };
+        };
         let Some(repos_dir) = self.config.repos_dir.clone() else {
             tracing::error!(
                 run_id = %lease.run_id,
@@ -3490,6 +3657,7 @@ impl Worker {
             };
         };
         let issue_id = lease.issue_id;
+        let expected_for_scan = expected_commit.clone();
         let secrets = secret_values.clone();
         let timeout = self.config.repo_git_timeout;
         let cancel_flag = cancel.clone();
@@ -3498,6 +3666,7 @@ impl Worker {
                 repos_dir: &repos_dir,
                 entry: &entry,
                 issue_id,
+                expected_commit: Some(&expected_for_scan),
                 secrets: &secrets,
                 timeout,
                 limits: secret_scan::ScanLimits::default(),
@@ -3510,6 +3679,21 @@ impl Worker {
             Ok(Ok(secret_scan::ScanOutcome::Clean(clean))) => PrePublishScan::Clean(clean),
             Ok(Ok(secret_scan::ScanOutcome::Found(scan_report))) => {
                 PrePublishScan::Found(scan_report)
+            }
+            Ok(Err(secret_scan::ScanError::BranchMovedSinceSave)) => {
+                tracing::warn!(
+                    run_id = %lease.run_id,
+                    issue_id = %lease.issue_id,
+                    repo = %repo_name,
+                    branch = %branch,
+                    saved_commit = %expected_commit,
+                    "la rama del espejo avanzó desde saved_commit durante la verificación"
+                );
+                PrePublishScan::BranchMovedSinceSave {
+                    repo: repo_name.to_owned(),
+                    branch,
+                    commit: expected_commit,
+                }
             }
             Ok(Err(secret_scan::ScanError::Cancelled)) => PrePublishScan::Cancelled,
             Ok(Err(err)) => {
@@ -3540,6 +3724,191 @@ impl Worker {
                     branch,
                     code: "scan_panicked",
                 }
+            }
+        }
+    }
+
+    /// Publicación de la rama del issue tras verificadores en verde y escaneo limpio (T-16b,
+    /// ADR-0074 §5.3). Pide la credencial al broker (`issue_for_publish`), empuja el SHA exacto
+    /// desde el espejo, revoca siempre la credencial (`revoke_publish`) y registra
+    /// `runs.published_commit` exigiendo el lease de verificación vivo (H8, H9).
+    async fn pre_publish_push(
+        &self,
+        lease: &Lease,
+        clean: &secret_scan::CleanScan,
+        saved_commit: Option<&str>,
+        lost: &CancelFlag,
+        halt_cancel: &CancelFlag,
+    ) -> Result<PrePublishPush, WorkerError> {
+        let make_fail = |code: String, attempts: u32| {
+            PrePublishPush::Failed(PushFailure {
+                repo: clean.repo.clone(),
+                branch: clean.branch.clone(),
+                commit: clean.commit.clone(),
+                code: sanitize_push_code(&code),
+                attempts,
+            })
+        };
+
+        // Defensa en profundidad (H6): el commit a publicar debe ser exactamente el `saved_commit`
+        // de esta corrida, nunca otro commit que haya aparecido en el espejo.
+        if saved_commit != Some(clean.commit.as_str()) {
+            return Ok(make_fail("branch_moved_since_save".to_owned(), 0));
+        }
+
+        let Some(entry) = self.config.repos.get(&clean.repo).cloned() else {
+            return Ok(make_fail("repo_not_registered".to_owned(), 0));
+        };
+        let Some(cred_name) = entry.publish_credential.clone() else {
+            return Ok(make_fail("repo_without_publish_credential".to_owned(), 0));
+        };
+        let Some(repos_dir) = self.config.repos_dir.clone() else {
+            tracing::error!(
+                run_id = %lease.run_id,
+                repo = %clean.repo,
+                "AK_REPOS_DIR ausente al publicar la rama del issue"
+            );
+            return Ok(make_fail("repos_dir_missing".to_owned(), 0));
+        };
+        let Some(broker) = self.broker.as_ref() else {
+            tracing::error!(
+                run_id = %lease.run_id,
+                repo = %clean.repo,
+                "broker ausente al publicar la rama del issue"
+            );
+            return Ok(make_fail("broker_unavailable".to_owned(), 0));
+        };
+
+        if lost.is_cancelled() {
+            return Ok(PrePublishPush::LeaseLost);
+        }
+        if halt_cancel.is_cancelled() {
+            return Ok(PrePublishPush::Halted {
+                published_commit: None,
+            });
+        }
+
+        let cred = match broker.issue_for_publish(lease.run_id, &cred_name).await {
+            Ok(cred) => cred,
+            Err(ak_broker::BrokerError::Denied { reason }) if reason == "platform_halted" => {
+                return Ok(PrePublishPush::Halted {
+                    published_commit: None,
+                });
+            }
+            Err(ak_broker::BrokerError::Denied { reason }) => {
+                tracing::warn!(
+                    run_id = %lease.run_id,
+                    issue_id = %lease.issue_id,
+                    repo = %clean.repo,
+                    branch = %clean.branch,
+                    reason = %reason,
+                    "credencial de publicación denegada por el broker"
+                );
+                return Ok(make_fail(reason, 0));
+            }
+            Err(ak_broker::BrokerError::Provider(_)) => {
+                return Ok(make_fail("provider_error".to_owned(), 0));
+            }
+            Err(ak_broker::BrokerError::Catalog(_)) => {
+                return Ok(make_fail("catalog_invalid".to_owned(), 0));
+            }
+            // H8: una falla de infraestructura de la base al pedir la credencial se propaga como
+            // error del worker (la verificación la recupera el reaper), nunca `push_failed`.
+            Err(ak_broker::BrokerError::Store(err)) => {
+                return Err(WorkerError::Store(err));
+            }
+        };
+
+        let issue_id = lease.issue_id;
+        let commit = clean.commit.clone();
+        let token = cred.secret().clone();
+        let token_expires_at = cred.expires_at();
+        let timeout = self.config.repo_git_timeout;
+        let initial_backoff = self.publish_retry_backoff;
+        let cancel_flag = halt_cancel.clone();
+        let git_bin = self.publish_git_bin.clone();
+
+        let outcome = tokio::task::spawn_blocking(move || {
+            let req = repo_publish::PublishRequest {
+                repos_dir: &repos_dir,
+                entry: &entry,
+                issue_id,
+                commit: &commit,
+                token: &token,
+                token_expires_at,
+                timeout,
+                max_attempts: repo_publish::MAX_PUSH_ATTEMPTS,
+                initial_backoff,
+                cancel: Some(&cancel_flag),
+            };
+            repo_publish::publish_commit_with_git(&req, &git_bin)
+        })
+        .await;
+
+        // Revocación explícita siempre (éxito, error, cancelación o pánico en spawn_blocking).
+        if let Err(err) = broker.revoke_publish(&cred).await {
+            tracing::warn!(
+                run_id = %lease.run_id,
+                credential_id = %cred.id(),
+                error = %err,
+                "no se pudo revocar explícitamente la credencial de publicación"
+            );
+        }
+
+        match outcome {
+            Ok(Ok(published)) => {
+                if lost.is_cancelled() {
+                    return Ok(PrePublishPush::LeaseLost);
+                }
+                // H8 y H9: registrar `published_commit` exigiendo el lease vivo de este worker,
+                // con reintentos cortos ante fallas pasajeras de Postgres y ANTES de devolver un
+                // eventual corte por parada de emergencia.
+                let recorded = record_published_commit_with_retry(
+                    &self.pool,
+                    lease.run_id,
+                    self.worker_id.as_str(),
+                    &published.commit,
+                )
+                .await?;
+                if !recorded {
+                    tracing::warn!(
+                        run_id = %lease.run_id,
+                        issue_id = %lease.issue_id,
+                        repo = %published.repo,
+                        commit = %published.commit,
+                        "lease de verificación perdido antes de registrar runs.published_commit"
+                    );
+                    return Ok(PrePublishPush::LeaseLost);
+                }
+                if halt_cancel.is_cancelled() {
+                    return Ok(PrePublishPush::Halted {
+                        published_commit: Some(published.commit),
+                    });
+                }
+                Ok(PrePublishPush::Published(published))
+            }
+            Ok(Err(err)) if err.is_cancelled() => {
+                if !lost.is_cancelled() && halt_cancel.is_cancelled() {
+                    Ok(PrePublishPush::Halted {
+                        published_commit: None,
+                    })
+                } else {
+                    Ok(PrePublishPush::LeaseLost)
+                }
+            }
+            Ok(Err(err)) => {
+                let code = err.code().to_owned();
+                let attempts = err.attempts();
+                Ok(make_fail(code, attempts))
+            }
+            Err(_) => {
+                tracing::error!(
+                    run_id = %lease.run_id,
+                    issue_id = %lease.issue_id,
+                    repo = %clean.repo,
+                    "pánico en spawn_blocking durante la publicación (falla cerrado)"
+                );
+                Ok(make_fail("publish_panicked".to_owned(), 0))
             }
         }
     }
@@ -4623,6 +4992,7 @@ impl Worker {
             approval_id: None,
             tool_job: None,
             saved_commit: None,
+            published_commit: None,
             secret_scan: None,
         };
         match self.scheduler.finish(lease, job_outcome).await {
@@ -5348,6 +5718,12 @@ async fn build_broker(
             )
         })
         .chain(platform_credentials.iter().copied())
+        .chain(
+            config
+                .repos
+                .iter()
+                .filter_map(|r| r.publish_credential.as_deref()),
+        )
         .collect();
     names.sort_unstable();
     names.dedup();
@@ -5388,12 +5764,11 @@ async fn build_broker(
         "broker de credenciales listo"
     );
     let broker = ak_broker::Broker::new(pool.clone(), Arc::new(engine), &config.policy_env)
-        .with_publish_only(
-            config
-                .repos
-                .iter()
-                .filter_map(|r| r.publish_credential.as_deref()),
-        )
+        .with_publish_credentials(config.repos.iter().filter_map(|r| {
+            r.publish_credential
+                .as_deref()
+                .map(|c| (r.name.as_str(), c))
+        }))
         .with_provider(Arc::new(provider));
     Ok(Some(Arc::new(broker)))
 }
@@ -5625,14 +6000,16 @@ fn reject_self_app_checks(
     Ok(())
 }
 
-/// La credencial de publicación de un repositorio la emite el broker solo en el host: si algún
-/// rol o brazo de experimento la declara en `credentials` o como `api_key_credential` de alguno
-/// de sus perfiles, el worker no arranca para impedir que se pida por el camino normal de una
-/// corrida (ADR-0074 §1, T-16a).
+/// La credencial de publicación de un repositorio la emite el broker solo en el host para
+/// publicar (`issue_for_publish`): si algún rol o brazo de experimento la declara en `credentials`,
+/// como `api_key_credential` de alguno de sus perfiles, en un verificador `canary` o en `[merge]`,
+/// el worker no arranca (ADR-0074 §1, T-16a/T-16b).
 fn check_publish_credentials(
     roles_dir: &Path,
     roles: &BTreeMap<String, Arc<Role>>,
     variants: &BTreeMap<(String, String), Variant>,
+    verifier_specs: &BTreeMap<String, Vec<VerifierSpec>>,
+    merge_specs: &BTreeMap<String, ak_verifiers::merge::MergeSpec>,
     repos: &ak_policy::repos::RepoRegistry,
 ) -> Result<(), WorkerError> {
     let check_one = |subject: String,
@@ -5670,6 +6047,34 @@ fn check_publish_credentials(
                 &repo.name,
                 cred,
             )?;
+        }
+        for (role_name, specs) in verifier_specs {
+            for spec in specs {
+                if let VerifierSpec::Canary { credential, .. } = spec
+                    && credential == cred
+                {
+                    return Err(WorkerError::Roles {
+                        path: roles_dir.display().to_string(),
+                        message: format!(
+                            "el rol {role_name:?} declara la credencial {cred:?} en un verificador \
+                             canary, reservada como publish_credential del repo {:?} (ADR-0074 §1)",
+                            repo.name
+                        ),
+                    });
+                }
+            }
+        }
+        for (role_name, spec) in merge_specs {
+            if spec.credential == cred {
+                return Err(WorkerError::Roles {
+                    path: roles_dir.display().to_string(),
+                    message: format!(
+                        "el rol {role_name:?} declara la credencial {cred:?} en [merge], \
+                         reservada como publish_credential del repo {:?} (ADR-0074 §1)",
+                        repo.name
+                    ),
+                });
+            }
         }
     }
     Ok(())
@@ -5787,8 +6192,51 @@ fn head_ref_from(pushes: &[verifications::AgentPush]) -> HeadRef {
     }
 }
 
+const RECORD_PUBLISHED_COMMIT_ATTEMPTS: u32 = 3;
+const RECORD_PUBLISHED_COMMIT_RETRY_BASE: Duration = Duration::from_millis(50);
+
+/// Registra `runs.published_commit` exigiendo el lease vivo de `(run_id, worker_id)` con
+/// reintentos cortos ante fallas pasajeras de Postgres (H8, H9). Si persiste el error, lo propaga
+/// sin bloquear el issue (el siguiente intento volverá a publicar el mismo commit de forma
+/// idempotente y lo registrará).
+async fn record_published_commit_with_retry(
+    pool: &PgPool,
+    run_id: RunId,
+    worker_id: &str,
+    commit: &str,
+) -> Result<bool, StoreError> {
+    for attempt in 1..=RECORD_PUBLISHED_COMMIT_ATTEMPTS {
+        let res = match pool.acquire().await {
+            Ok(mut conn) => {
+                runs::record_published_commit(&mut conn, run_id, worker_id, commit).await
+            }
+            Err(err) => Err(StoreError::from(err)),
+        };
+        match res {
+            Ok(recorded) => return Ok(recorded),
+            Err(err) if attempt < RECORD_PUBLISHED_COMMIT_ATTEMPTS => {
+                tracing::warn!(
+                    run_id = %run_id,
+                    attempt,
+                    error = %err,
+                    "falló el registro de runs.published_commit; se reintenta"
+                );
+                tokio::time::sleep(RECORD_PUBLISHED_COMMIT_RETRY_BASE.saturating_mul(attempt))
+                    .await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("el bucle 1..=RECORD_PUBLISHED_COMMIT_ATTEMPTS siempre retorna")
+}
+
 enum PrePublishScan {
     Skipped,
+    BranchMovedSinceSave {
+        repo: String,
+        branch: String,
+        commit: String,
+    },
     Clean(secret_scan::CleanScan),
     Found(secret_scan::ScanReport),
     Cancelled,
@@ -5841,6 +6289,64 @@ fn secret_scan_failed_check(repo: &str, branch: &str, code: &str) -> CheckResult
             "error": code,
         }),
     )
+}
+
+enum PrePublishPush {
+    Published(repo_publish::PublishOutcome),
+    Halted { published_commit: Option<String> },
+    LeaseLost,
+    Failed(PushFailure),
+}
+
+struct PushFailure {
+    repo: String,
+    branch: String,
+    commit: String,
+    code: String,
+    attempts: u32,
+}
+
+fn publish_passed_check(outcome: &repo_publish::PublishOutcome) -> CheckResult {
+    CheckResult::pass(
+        "publish",
+        "publish",
+        serde_json::json!({
+            "repo": outcome.repo,
+            "branch": outcome.branch,
+            "commit": outcome.commit,
+            "attempts": outcome.attempts,
+            "already_up_to_date": outcome.already_up_to_date,
+        }),
+    )
+}
+
+fn publish_failed_check(failure: &PushFailure) -> CheckResult {
+    CheckResult::fail(
+        "publish",
+        "publish",
+        FailReason::PushFailed,
+        serde_json::json!({
+            "repo": failure.repo,
+            "branch": failure.branch,
+            "commit": failure.commit,
+            "error": failure.code,
+            "attempts": failure.attempts,
+        }),
+    )
+}
+
+fn sanitize_push_code(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    if (1..=64).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+    {
+        raw.to_owned()
+    } else {
+        "publish_error".to_owned()
+    }
 }
 
 #[cfg(test)]

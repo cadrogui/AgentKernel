@@ -323,7 +323,8 @@ async fn repo_without_publish_credential_skips_secret_scan(pool: PgPool) {
     assert_eq!(stored.state, IssueState::Done);
 }
 
-/// 3. Con `publish_credential` y rama limpia → escaneo en verde (`Clean`) y cierra en `Done`.
+/// 3. Con `publish_credential` y rama limpia → escaneo en verde (`Clean`), publica y cierra en
+///    `Done`.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn publish_credential_clean_branch_completes_done(pool: PgPool) {
     let app = app_pool(&pool).await;
@@ -333,6 +334,57 @@ async fn publish_credential_clean_branch_completes_done(pool: PgPool) {
     let repos_dir = tmp.path().join("repos");
     let base_sha = init_origin_repo(&origin);
 
+    // Copia temporal de policies/ concediendo `gh-publish` al rol `dev`.
+    let policies_dir = tmp.path().join("policies");
+    std::fs::create_dir_all(&policies_dir).unwrap();
+    let repo_policies = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policies");
+    for entry in std::fs::read_dir(&repo_policies).unwrap() {
+        let entry = entry.unwrap();
+        if entry.path().is_file() {
+            std::fs::copy(entry.path(), policies_dir.join(entry.file_name())).unwrap();
+        }
+    }
+    let cedar_path = policies_dir.join("credentials.cedar");
+    let cedar = std::fs::read_to_string(&cedar_path).unwrap();
+    std::fs::write(
+        &cedar_path,
+        cedar.replace(
+            r#"["credential:github-dev"].contains(resource.tool)"#,
+            r#"["credential:github-dev", "credential:gh-publish"].contains(resource.tool)"#,
+        ),
+    )
+    .unwrap();
+    {
+        let admin = ak_store::connect_with(
+            ak_store::admin_options_for(&pool.connect_options()).unwrap(),
+            1,
+        )
+        .await
+        .unwrap();
+        let mut conn = admin.acquire().await.unwrap();
+        ak_store::credentials::catalog_set(
+            &mut conn,
+            &ak_store::credentials::CatalogEntry {
+                name: "gh-publish".to_owned(),
+                kind: "github_installation_token".to_owned(),
+                provider: "static".to_owned(),
+                risk: 1,
+                reason: "reversible".to_owned(),
+                ttl_secs: 600,
+                env_var: "GH_TOKEN".to_owned(),
+                scope: serde_json::json!({ "repositories": ["acme/api"] }),
+            },
+            "ana",
+        )
+        .await
+        .unwrap();
+    }
+
+    s.config.policies_dir = policies_dir;
+    s.config.static_credentials.set(
+        "AK_CRED_GH_PUBLISH".to_owned(),
+        "ghs_test_clean_pub_token_99".to_owned(),
+    );
     s.config.repos = registry_for("acme/api", &origin, "main", Some("gh-publish"));
     s.config.repos_dir = Some(repos_dir);
     s.config.agent_env.set("FAKE_TOUCH_PATH", "src/ok.txt");

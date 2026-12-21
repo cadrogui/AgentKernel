@@ -107,6 +107,7 @@ pub enum BlockReasonDto {
     RepoUnavailable,
     RepoSaveFailed,
     SecretDetected,
+    PushFailed,
 }
 
 impl From<BlockReason> for BlockReasonDto {
@@ -126,6 +127,7 @@ impl From<BlockReason> for BlockReasonDto {
             BlockReason::RepoUnavailable => Self::RepoUnavailable,
             BlockReason::RepoSaveFailed => Self::RepoSaveFailed,
             BlockReason::SecretDetected => Self::SecretDetected,
+            BlockReason::PushFailed => Self::PushFailed,
         }
     }
 }
@@ -324,6 +326,8 @@ pub struct Run {
     pub workspace_repo: Option<String>,
     /// Commit (40 hexadecimales) guardado en el espejo al cerrar la corrida (ADR-0074 §4).
     pub saved_commit: Option<String>,
+    /// Commit (40 hexadecimales) publicado en el origen tras el escaneo limpio (T-16b, ADR-0074 §5.3).
+    pub published_commit: Option<String>,
 }
 
 impl From<RunRecord> for Run {
@@ -344,6 +348,7 @@ impl From<RunRecord> for Run {
             current_tool: r.current_tool,
             workspace_repo: r.workspace_repo,
             saved_commit: r.saved_commit,
+            published_commit: r.published_commit,
         }
     }
 }

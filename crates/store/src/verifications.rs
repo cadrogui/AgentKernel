@@ -268,6 +268,45 @@ pub async fn block_for_secret_detected(
     Ok(blocked)
 }
 
+/// Bloquea un issue en `verifying` cuando la publicación (`git push`) falló de forma permanente,
+/// agotó los reintentos o la credencial fue denegada (T-16b, ADR-0074 §5.3): valida la transición
+/// de dominio `Verifying → Blocked` por `IssueEvent::Block` y ejecuta
+/// `block_verification_push_failed` (SECURITY DEFINER), que en una sola transacción consume el
+/// lease de verificación, escribe el veredicto en `verifications`, bloquea el issue con
+/// `block_reason = 'push_failed'`, fija `runs.progressed = false` y emite `repo.push_failed` sin
+/// texto de git.
+///
+/// Devuelve `false` si el lease de verificación ya no existía (el reaper lo cerró antes).
+#[allow(clippy::too_many_arguments)]
+pub async fn block_for_push_failed(
+    conn: &mut PgConnection,
+    run_id: RunId,
+    issue_id: IssueId,
+    verdict: &serde_json::Value,
+    repo: &str,
+    commit: &str,
+    reason: &str,
+    attempts: i32,
+) -> Result<bool, StoreError> {
+    let issue = issues::get_for_update(conn, issue_id).await?;
+    if issue.state == IssueState::Verifying {
+        let next = issue.state.apply(IssueEvent::Block)?;
+        debug_assert_eq!(next, IssueState::Blocked);
+    }
+    let blocked: bool =
+        sqlx::query_scalar("SELECT block_verification_push_failed($1, $2, $3, $4, $5, $6, $7)")
+            .bind(run_id.as_uuid())
+            .bind(issue_id.as_uuid())
+            .bind(verdict)
+            .bind(repo)
+            .bind(commit)
+            .bind(reason)
+            .bind(attempts)
+            .fetch_one(&mut *conn)
+            .await?;
+    Ok(blocked)
+}
+
 /// Verificación trabada: issue en `verifying` cuya última corrida terminó sin veredicto y
 /// cuyo lease venció antes de `cutoff` (o no tiene lease y terminó antes de `cutoff`).
 #[derive(Debug, Clone, PartialEq, Eq)]

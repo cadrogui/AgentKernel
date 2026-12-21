@@ -80,6 +80,11 @@ pub struct ScanRequest<'a> {
     pub repos_dir: &'a Path,
     pub entry: &'a RepoEntry,
     pub issue_id: IssueId,
+    /// Commit exacto guardado por esta corrida (`runs.saved_commit`, H6). Si está presente, el
+    /// escáner exige bajo `<repo>.lock` que la punta de `refs/heads/ak/issue-<id>` coincida con
+    /// este SHA-1 antes de escanear; si no coincide, falla cerrado con
+    /// [`ScanError::BranchMovedSinceSave`].
+    pub expected_commit: Option<&'a str>,
     /// Valores secretos de la corrida (entorno del agente filtrado por `is_secret_name` más
     /// credenciales emitidas por el broker).
     pub secrets: &'a SandboxEnv,
@@ -247,6 +252,10 @@ pub enum ScanError {
     MissingDefaultBranch { repo: String, branch: String },
     #[error("la rama {branch:?} no existe en el espejo de {repo}")]
     MissingBranch { repo: String, branch: String },
+    #[error(
+        "la punta de la rama en el espejo ya no coincide con el commit guardado por la corrida"
+    )]
+    BranchMovedSinceSave,
     #[error("la rama contiene un archivo binario agregado o modificado que no se puede escanear")]
     BinaryFile,
     #[error("un commit de la rama contiene una cabecera no estándar o no escaneable")]
@@ -289,6 +298,7 @@ impl ScanError {
             Self::MirrorMissing { .. } => "mirror_missing",
             Self::MissingDefaultBranch { .. } => "missing_default_branch",
             Self::MissingBranch { .. } => "missing_branch",
+            Self::BranchMovedSinceSave => "branch_moved_since_save",
             Self::BinaryFile => "binary_file",
             Self::UnexpectedCommitHeader => "unexpected_commit_header",
             Self::LimitExceeded { .. } => "limit_exceeded",
@@ -382,6 +392,12 @@ pub fn scan_branch_with_git(
         repo: req.entry.name.clone(),
         branch: branch.clone(),
     })?;
+
+    if let Some(expected) = req.expected_commit
+        && branch_sha != expected
+    {
+        return Err(ScanError::BranchMovedSinceSave);
+    }
 
     let mut acc = FindingsAcc::new(req.limits.max_reported_findings);
 

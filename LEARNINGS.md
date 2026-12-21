@@ -2332,3 +2332,18 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: ningún test que toma un candado `flock` inmediatamente después de otra operación del mismo proceso usa `try_lock().unwrap()` de un solo intento; debe tomarlo con un helper que reintente ante `WouldBlock` con `thread::yield_now()` acotado contra una constante de timeout ya existente (`DEFAULT_TIMEOUT`), nunca un `sleep` fijo ni un tope inventado.
 - Trigger: cualquier test que llama `try_lock()` sobre un archivo `.lock` en un binario con hilos paralelos que ejecutan `Command::spawn` (p. ej. `git`).
 - Aplicaciones: 1 (T-11 ronda 2: `common::acquire_repo_lock_for_test` en `repo_maintenance.rs`, `repo_mirror.rs` y `repo_save.rs`)
+
+
+### L-1016 · Un `-c core.hooksPath=/dev/null` no llega al lado receptor de un `git push` local · 2026-12-21 · estado: ACTIVA
+- Síntoma: al hacer `git -c core.hooksPath=/dev/null push <ruta-local> ...` con variables de secreto en el entorno (`GIT_ASKPASS`, `AK_GIT_PUSH_TOKEN`), un hook `pre-receive` del repositorio destino se ejecutó igualmente y leyó el token del entorno.
+- Causa raíz: en un `push` local, `git` lanza `git-receive-pack` sobre el repositorio destino y limpia las variables de configuración locales pasadas por `-c` (`GIT_CONFIG_PARAMETERS`), pero conserva las variables de entorno del proceso hijo; por lo tanto los hooks del repo destino corren y heredan el entorno.
+- Regla: con un origen local (`RepoOrigin::Local`), nunca pasar secretos ni `GIT_ASKPASS` en el entorno de `git push`. Si un destino no requiere autenticación de red, el secreto no debe existir en ningún proceso hijo.
+- Trigger: cualquier invocación de `git push` o `git fetch` hacia una ruta local en el host que también soporte autenticación para orígenes remotos.
+- Aplicaciones: 1 (T-16b ronda 2, H1: `crates/ak-worker/src/repo_publish.rs` y `crates/ak-worker/tests/repo_publish.rs`)
+
+### L-1017 · Un entorno limpio (`env_clear`) sin `HOME` no impide que libcurl lea `~/.netrc` · 2026-12-21 · estado: ACTIVA
+- Síntoma: al ejecutar `git` endurecido con `Command::env_clear()` sin definir `HOME`, `git-remote-https` habilita `.netrc` en libcurl y libcurl resuelve el directorio del usuario mediante `getpwuid`, leyendo `~/.netrc` personal del host antes de invocar `GIT_ASKPASS`.
+- Causa raíz: `env_clear()` elimina `HOME` en lugar de fijarlo a un destino inerte; tanto libcurl (`~/.netrc`) como utilidades XDG recurren a `getpwuid` o rutas por defecto del usuario cuando `HOME`/`XDG_*` están ausentes.
+- Regla: todo subproceso `git` endurecido (`hardened_git_command`) fija explícitamente `HOME=/dev/null`, `XDG_CONFIG_HOME=/dev/null` y `XDG_CACHE_HOME=/dev/null` (no cadena vacía ni ausente).
+- Trigger: cualquier helper que ejecute `git`, `curl` u otro cliente HTTP en el host con `env_clear()`.
+- Aplicaciones: 1 (T-16b ronda 2, H4: `crates/ak-worker/src/repo.rs` y `crates/ak-worker/tests/repo_publish.rs`)
