@@ -956,10 +956,10 @@ pub struct LinkFingerprintOutcome {
 pub enum LinkFingerprintError {
     #[error("la huella ya está activa en otro issue del tenant")]
     AlreadyActive,
-    #[error("el issue no existe o no pertenece al tenant")]
-    IssueNotFound,
-    #[error("el issue está cerrado y no admite huellas adicionales")]
-    IssueInactive,
+    #[error("no hay un lease de verificación vivo para esa corrida y worker")]
+    LeaseLost,
+    #[error("el issue no está en verifying y no admite vincular huellas")]
+    IssueNotVerifying,
     #[error(
         "el issue alcanzó el tope de {MAX_ADDITIONAL_FINGERPRINTS_PER_ISSUE} huellas adicionales"
     )]
@@ -970,28 +970,48 @@ pub enum LinkFingerprintError {
     Store(#[from] StoreError),
 }
 
-/// Vincula una huella adicional a un issue activo mediante `link_issue_fingerprint`
-/// (SECURITY DEFINER, idempotente). Emite `issue.fingerprint_linked` cuando `changed = true`.
+/// Vincula una huella de PR (`github:pr:<repo>#<n>` o `gitlab:pr:<repo>#<n>`) al issue de la
+/// corrida en verificación mediante `link_issue_fingerprint` (SECURITY DEFINER, idempotente).
+/// Tenant e issue salen de `run_id`; la función exige lease de verificación vivo de `(run_id,
+/// worker_id)`, issue en `verifying`, `runs.workspace_repo` igual a `<repo>` y `linked_by` con
+/// forma de identificador (`^[a-z][a-z0-9_.:-]{0,63}$`).
+///
+/// Emite `issue.fingerprint_linked` cuando `changed = true`, tomando el contador `event_seq` vía
+/// `append_event_core`. **Contrato de orden de locks:** debe ser la última operación con candados
+/// de su transacción, o ejecutarse en una transacción propia; tomar otros candados después (otra
+/// vinculación, crear un issue, cambiar el estado de otro issue) invierte "`event_seq` siempre
+/// último" y puede interbloquearse con el router.
+///
+/// Envuelve la llamada en un savepoint (`conn.begin()`) para que un error tipado (p. ej.
+/// `AlreadyActive`) no aborte la transacción del llamador.
 pub async fn link_fingerprint(
     conn: &mut PgConnection,
-    tenant_id: TenantId,
-    issue_id: IssueId,
+    run_id: RunId,
+    worker_id: &str,
     fingerprint: &str,
     linked_by: &str,
-    run_id: Option<RunId>,
 ) -> Result<LinkFingerprintOutcome, LinkFingerprintError> {
-    let row = sqlx::query(
+    let mut tx = conn.begin().await.map_err(StoreError::from)?;
+    let row = match sqlx::query(
         "SELECT changed, fingerprint_id, linked_at
-         FROM link_issue_fingerprint($1, $2, $3, $4, $5)",
+         FROM link_issue_fingerprint($1, $2, $3, $4)",
     )
-    .bind(tenant_id.as_uuid())
-    .bind(issue_id.as_uuid())
+    .bind(run_id.as_uuid())
+    .bind(worker_id)
     .bind(fingerprint)
     .bind(linked_by)
-    .bind(run_id.map(|r| r.as_uuid()))
-    .fetch_one(conn)
+    .fetch_one(&mut *tx)
     .await
-    .map_err(map_link_fingerprint_error)?;
+    {
+        Ok(row) => {
+            tx.commit().await.map_err(StoreError::from)?;
+            row
+        }
+        Err(err) => {
+            tx.rollback().await.map_err(StoreError::from)?;
+            return Err(map_link_fingerprint_error(err));
+        }
+    };
     Ok(LinkFingerprintOutcome {
         changed: row.try_get("changed").map_err(StoreError::from)?,
         fingerprint_id: row.try_get("fingerprint_id").map_err(StoreError::from)?,
@@ -1002,9 +1022,11 @@ pub async fn link_fingerprint(
 fn map_link_fingerprint_error(err: sqlx::Error) -> LinkFingerprintError {
     if let Some(db) = err.as_database_error() {
         match db.code().as_deref() {
-            Some("23505") => return LinkFingerprintError::AlreadyActive,
-            Some("P0002") => return LinkFingerprintError::IssueNotFound,
-            Some("55000") => return LinkFingerprintError::IssueInactive,
+            Some("23505") if db.constraint() == Some("issue_active_fingerprints_pkey") => {
+                return LinkFingerprintError::AlreadyActive;
+            }
+            Some("P0002") => return LinkFingerprintError::LeaseLost,
+            Some("55000") => return LinkFingerprintError::IssueNotVerifying,
             Some("54000") => return LinkFingerprintError::LimitExceeded,
             Some("22023") => return LinkFingerprintError::InvalidInput(db.message().to_owned()),
             _ => {}
