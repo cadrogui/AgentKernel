@@ -657,6 +657,7 @@ async fn job_dispatchable_keeps_every_condition(pool: PgPool) {
     .await
     .unwrap();
     for part in [
+        "platform_is_halted",
         "role_is_paused",
         "issue_exhausted_budget",
         "role_held",

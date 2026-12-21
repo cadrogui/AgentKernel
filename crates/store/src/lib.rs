@@ -30,6 +30,7 @@ pub mod objectives;
 pub mod objects;
 pub mod pauses;
 pub mod planning;
+pub mod platform_halts;
 pub mod policies;
 pub mod quota;
 pub mod reports;
@@ -63,6 +64,13 @@ pub const ADMIN_USER: &str = "agentkernel_admin";
 
 /// Variable con la URL del rol administrativo.
 pub const ADMIN_URL_VAR: &str = "AK_ADMIN_DATABASE_URL";
+
+/// Rol de operador (ADR-0022, ADR-0060, ADR-0075): presupuestos, breaker, pausas manuales,
+/// objetivos y parada de emergencia. La aplicación (`agentkernel_app`) nunca pertenece a este rol.
+pub const OPERATOR_ROLE: &str = "agentkernel_operator";
+
+/// Variable con la URL del rol de operador (solo `ak-server` y `akctl`, nunca `ak-worker`).
+pub const OPERATOR_URL_VAR: &str = "AK_OPERATOR_DATABASE_URL";
 
 pub static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
 
@@ -108,6 +116,17 @@ pub enum StoreError {
          administrativa (solo la usa `akctl key`)"
     )]
     AdminUrlInEnv,
+    #[error(
+        "la aplicación se conectó como {0:?}, que pertenece a {OPERATOR_ROLE} o puede ejecutar \
+         operaciones de parada de emergencia: ak-server y ak-worker nunca usan el rol de operador \
+         como conexión de aplicación"
+    )]
+    OperatorAppUser(String),
+    #[error(
+        "{OPERATOR_URL_VAR} está en el entorno: ak-worker no debe recibir la URL del operador \
+         (solo la usan `ak-server` y `akctl`)"
+    )]
+    OperatorUrlInEnv,
     #[error(
         "la URL administrativa se conectó como {0:?}, que no es {ADMIN_USER} o tiene más privilegios"
     )]
@@ -218,6 +237,19 @@ fn forbid_admin_url_in(present: impl Fn(&str) -> bool) -> Result<(), StoreError>
     Ok(())
 }
 
+/// Guarda de arranque de `ak-worker` (ADR-0075 §3): la URL del operador no puede estar en su
+/// entorno (solo la usan `ak-server` y `akctl`). Va antes de conectar.
+pub fn forbid_operator_url_in_env() -> Result<(), StoreError> {
+    forbid_operator_url_in(|name| std::env::var_os(name).is_some())
+}
+
+fn forbid_operator_url_in(present: impl Fn(&str) -> bool) -> Result<(), StoreError> {
+    if present(OPERATOR_URL_VAR) {
+        return Err(StoreError::OperatorUrlInEnv);
+    }
+    Ok(())
+}
+
 const PRIVILEGES_SQL: &str = "SELECT current_user::text,
         r.rolsuper OR pg_has_role(current_user, c.relowner, 'USAGE'),
         has_function_privilege(current_user,
@@ -227,16 +259,27 @@ const PRIVILEGES_SQL: &str = "SELECT current_user::text,
             'public.create_hook_subscription(uuid, text, text, text[], text)', 'EXECUTE')
         OR has_function_privilege(current_user,
             'public.set_credential_spec(text,text,text,smallint,text,integer,text,jsonb,text)',
-            'EXECUTE')
+            'EXECUTE'),
+        pg_has_role(current_user, 'agentkernel_operator', 'USAGE')
+        OR has_function_privilege(current_user,
+            'public.halt_platform(uuid, text, text, jsonb)', 'EXECUTE')
+        OR has_function_privilege(current_user,
+            'public.resume_platform(uuid, text, text, jsonb)', 'EXECUTE')
+        OR has_function_privilege(current_user,
+            'public.halt_platform_with_key(text, text, text, jsonb)', 'EXECUTE')
+        OR has_function_privilege(current_user,
+            'public.resume_platform_with_key(text, text, text, jsonb)', 'EXECUTE')
      FROM pg_roles r, pg_class c
      WHERE r.rolname = current_user AND c.oid = 'public.events'::regclass";
 
-/// La aplicación no debe poder actuar como dueño de las tablas ni administrar API keys: falla si
-/// el usuario conectado es superusuario, puede asumir el rol dueño de `events` (el `SET ROLE` no
-/// es una frontera) o puede crear o revocar keys, registrar destinos de hooks salientes o
-/// escribir el catálogo de credenciales (rol administrativo, ADR-0024, ADR-0032 y ADR-0043).
+/// La aplicación no debe poder actuar como dueño de las tablas, administrar API keys ni operar
+/// con privilegios de `agentkernel_operator`: falla si el usuario conectado es superusuario,
+/// puede asumir el rol dueño de `events` (el `SET ROLE` no es una frontera), puede crear o
+/// revocar keys, registrar destinos de hooks salientes o escribir el catálogo de credenciales
+/// (ADR-0024, ADR-0032 y ADR-0043), o pertenece a `agentkernel_operator` / puede ejecutar la
+/// parada de emergencia (ADR-0075 §3).
 pub async fn verify_app_privileges(pool: &PgPool) -> Result<(), StoreError> {
-    let (user, privileged, admin): (String, bool, bool) =
+    let (user, privileged, admin, operator): (String, bool, bool, bool) =
         sqlx::query_as(PRIVILEGES_SQL).fetch_one(pool).await?;
     if privileged {
         return Err(StoreError::PrivilegedAppUser(user));
@@ -244,15 +287,18 @@ pub async fn verify_app_privileges(pool: &PgPool) -> Result<(), StoreError> {
     if admin {
         return Err(StoreError::AdminAppUser(user));
     }
+    if operator {
+        return Err(StoreError::OperatorAppUser(user));
+    }
     Ok(())
 }
 
 /// `akctl key ...` entra solo como el rol administrativo: ni el dueño ni un superusuario (que
 /// también podrían crear keys, pero no es su trabajo) ni la aplicación (que no puede).
 pub async fn verify_admin_privileges(pool: &PgPool) -> Result<(), StoreError> {
-    let (user, privileged, admin): (String, bool, bool) =
+    let (user, privileged, admin, operator): (String, bool, bool, bool) =
         sqlx::query_as(PRIVILEGES_SQL).fetch_one(pool).await?;
-    if privileged || !admin || user != ADMIN_USER {
+    if privileged || !admin || operator || user != ADMIN_USER {
         return Err(StoreError::NotAdminUser(user));
     }
     Ok(())
@@ -338,5 +384,14 @@ mod tests {
             Err(StoreError::AdminUrlInEnv)
         ));
         assert!(forbid_admin_url_in(|_| false).is_ok());
+    }
+
+    #[test]
+    fn operator_url_in_env_is_refused() {
+        assert!(matches!(
+            forbid_operator_url_in(|name| name == OPERATOR_URL_VAR),
+            Err(StoreError::OperatorUrlInEnv)
+        ));
+        assert!(forbid_operator_url_in(|_| false).is_ok());
     }
 }

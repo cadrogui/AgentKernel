@@ -33,8 +33,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
             );
         }
     };
-    // El worker nunca administra API keys (ADR-0024): ni la URL del rol en el entorno.
+    // El worker nunca administra API keys (ADR-0024) ni opera como `agentkernel_operator`
+    // (ADR-0075 §3): ni esas URLs en el entorno.
     ak_store::forbid_admin_url_in_env()?;
+    ak_store::forbid_operator_url_in_env()?;
     // Sin binario explícito no se toca la base ni se lanza nada.
     let config = WorkerConfig::from_env()?;
     let _telemetry = ak_telemetry::init("ak-worker")?;
