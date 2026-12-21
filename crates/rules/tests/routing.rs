@@ -487,3 +487,412 @@ async fn issue_events_cannot_point_to_a_finished_job(pool: PgPool) {
     assert_eq!(sqlstate(&err).as_deref(), Some("23514"), "{err}");
     assert!(issues::is_actionable(&mut conn, issue_id).await.unwrap());
 }
+
+/// Deja un issue `open` en `verifying` con una corrida terminada (`workspace_repo`) y un lease
+/// de verificación vivo para `"w-1"`.
+async fn enter_verifying(
+    owner: &PgPool,
+    issue_id: ak_domain::IssueId,
+    workspace_repo: &str,
+) -> ak_domain::RunId {
+    let mut tx = owner.begin().await.unwrap();
+    for state in ["queued", "leased", "verifying"] {
+        sqlx::query("UPDATE issues SET state = $2::issue_state WHERE id = $1")
+            .bind(issue_id.as_uuid())
+            .bind(state)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    let job_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO jobs (tenant_id, issue_id, role, state, max_attempts)
+         VALUES ($1, $2, 'dev', 'completed'::job_state, 3) RETURNING id",
+    )
+    .bind(ak_domain::TenantId::INTERNAL.as_uuid())
+    .bind(issue_id.as_uuid())
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    let run_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO runs (
+             tenant_id, job_id, issue_id, role, worker_id, issue_state_at_start, started_at
+         )
+         VALUES ($1, $2, $3, 'dev', 'w-1', 'leased'::issue_state, now() - interval '10 seconds')
+         RETURNING id",
+    )
+    .bind(ak_domain::TenantId::INTERNAL.as_uuid())
+    .bind(job_id)
+    .bind(issue_id.as_uuid())
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE runs SET workspace_repo = $2 WHERE id = $1")
+        .bind(run_id)
+        .bind(workspace_repo)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE runs SET state = 'running'::run_state WHERE id = $1")
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE runs
+         SET state = 'finished'::run_state,
+             outcome = 'completed',
+             ended_at = now()
+         WHERE id = $1",
+    )
+    .bind(run_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO verification_leases (run_id, issue_id, tenant_id, worker_id, lease_until)
+         VALUES ($1, $2, $3, 'w-1', now() + interval '5 minutes')",
+    )
+    .bind(run_id)
+    .bind(issue_id.as_uuid())
+    .bind(ak_domain::TenantId::INTERNAL.as_uuid())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    ak_domain::RunId::from_uuid(run_id)
+}
+
+/// Consumidor con una regla `create_issue` que usa la huella de PR (`github:pr:{subject.repo}#{subject.pr}`)
+/// para probar fusión tras cierre y carreras `create_issue` vs `link_issue_fingerprint`.
+fn pr_create_consumer() -> ak_rules::RouterConsumer {
+    let toml = r#"
+[[rule]]
+name = "pr-opened-create"
+kind = "pr.opened"
+source = "github"
+action = "create_issue"
+role = "dev"
+priority = 50
+risk = "R1"
+class = "review"
+title = "PR #{subject.pr} en {subject.repo}"
+fingerprint = "github:pr:{subject.repo}#{subject.pr}"
+"#;
+    let router = ak_rules::Router::from_toml(toml).unwrap();
+    ak_rules::RouterConsumer::new(std::sync::Arc::new(router))
+}
+
+/// T-17a: eventos por huella original y por huella adicional se enrutan al mismo issue con el
+/// mismo efecto (`issue_events`, severidad, mención humana, anotación y wake).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn routes_by_original_and_additional_fingerprint_to_same_issue(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let router = consumer();
+    let (scheduler, _clock) = scheduler(&app).await;
+
+    let issue_id = issue_with_fingerprint(&app, "alert:orig-1").await;
+    let run_id = enter_verifying(&pool, issue_id, "acme/api").await;
+    {
+        let mut conn = app.acquire().await.unwrap();
+        let linked = issues::link_fingerprint(
+            &mut conn,
+            run_id,
+            "w-1",
+            "github:pr:acme/api#12",
+            "publish_pr",
+        )
+        .await
+        .unwrap();
+        assert!(linked.changed);
+    }
+
+    // Volvemos el issue a `queued` (tras consumir el lease) para comprobar que también despierta un job.
+    {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("DELETE FROM verification_leases WHERE run_id = $1")
+            .bind(run_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE issues SET state = 'queued'::issue_state, requeue_reason = NULL WHERE id = $1",
+        )
+        .bind(issue_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // El evento de auditoría `issue.fingerprint_linked` se ignora por regla propia.
+    let audit_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM events WHERE kind = 'issue.fingerprint_linked'")
+            .fetch_one(&app)
+            .await
+            .unwrap();
+    let Delivery::Processed(audit_outcome) =
+        bus::deliver(&app, &router, ak_domain::EventId::from_uuid(audit_id))
+            .await
+            .unwrap()
+    else {
+        panic!("se esperaba procesar issue.fingerprint_linked");
+    };
+    assert_eq!(audit_outcome["decision"], "ignore");
+    assert_eq!(audit_outcome["rule"], "issue-fingerprint-linked");
+
+    // Revisión de PR por huella adicional → update_issue con mención humana.
+    let review = route(
+        &app,
+        &router,
+        &event(
+            EventSource::Github,
+            "pr_review.submitted",
+            pr_subject(),
+            serde_json::json!({"author": "ana", "state": "changes_requested", "body": "revisar"}),
+        ),
+    )
+    .await;
+    assert_eq!(review["decision"], "update_issue");
+    assert_eq!(issue_from_outcome(&review), Some(issue_id));
+
+    // Alerta crítica por huella original → se suma al mismo issue con severidad crítica.
+    let critical = route(&app, &router, &alert("orig-1", "critical")).await;
+    assert_eq!(critical["decision"], "create_issue");
+    assert_eq!(critical["merged"], true);
+    assert_eq!(issue_from_outcome(&critical), Some(issue_id));
+
+    // Eco del propio agente sobre el PR (huella adicional) → annotate sobre el mismo issue.
+    let echo = route(&app, &router, &own_comment()).await;
+    assert_eq!(echo["decision"], "annotate");
+    assert_eq!(issue_from_outcome(&echo), Some(issue_id));
+
+    let mut conn = app.acquire().await.unwrap();
+    let rows = issue_events::for_issue(&mut conn, issue_id).await.unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].action, Action::Update);
+    assert!(rows[0].human_mention);
+    assert_eq!(rows[1].action, Action::Update);
+    assert_eq!(rows[1].severity, issue_events::Severity::Critical);
+    assert_eq!(rows[2].action, Action::Annotate);
+    assert!(issues::is_actionable(&mut conn, issue_id).await.unwrap());
+    drop(conn);
+
+    // El issue despierta un job.
+    let jobs = scheduler.schedule_actionable().await.unwrap();
+    assert_eq!(jobs.len(), 1);
+}
+
+/// T-17a: cuando el issue dueño de una huella adicional se cierra (`done`), un evento posterior
+/// con esa huella crea un issue nuevo en lugar de reabrir o asociarse al cerrado.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn event_with_closed_issue_additional_fingerprint_creates_new_issue(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let router = pr_create_consumer();
+
+    let closed_id = issue_with_fingerprint(&app, "orig:cerrado").await;
+    let run_id = enter_verifying(&pool, closed_id, "acme/api").await;
+    {
+        let mut conn = app.acquire().await.unwrap();
+        issues::link_fingerprint(
+            &mut conn,
+            run_id,
+            "w-1",
+            "github:pr:acme/api#12",
+            "publish_pr",
+        )
+        .await
+        .unwrap();
+    }
+
+    // Cerramos el issue en `done`.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("DELETE FROM verification_leases WHERE run_id = $1")
+        .bind(run_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE issues SET state = 'done'::issue_state WHERE id = $1")
+        .bind(closed_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let outcome = route(
+        &app,
+        &router,
+        &event(
+            EventSource::Github,
+            "pr.opened",
+            pr_subject(),
+            serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(outcome["decision"], "create_issue");
+    assert_eq!(outcome["merged"], false);
+    let new_id = issue_from_outcome(&outcome).unwrap();
+    assert_ne!(new_id, closed_id);
+    assert_eq!(count(&app, "SELECT count(*) FROM issues").await, 2);
+}
+
+/// T-17a: si el router intenta crear un issue con huella `github:pr:acme/api#12` mientras otra
+/// transacción vincula esa misma huella a un issue existente, el router pierde la carrera
+/// limpiamente (savepoint sobre 23505) y fusiona el evento en el issue ganador.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn router_merges_when_losing_race_against_link_fingerprint(pool: PgPool) {
+    let app = app_pool(&pool, 6).await;
+    let router = pr_create_consumer();
+
+    let existing_id = issue_with_fingerprint(&app, "orig:ganador").await;
+    let run_id = enter_verifying(&pool, existing_id, "acme/api").await;
+    let incoming = event(
+        EventSource::Github,
+        "pr.opened",
+        pr_subject(),
+        serde_json::json!({}),
+    );
+    let event_id = {
+        let mut conn = app.acquire().await.unwrap();
+        events::append(&mut conn, &incoming).await.unwrap().id()
+    };
+
+    // Tx1 vincula `github:pr:acme/api#12` sin commitear todavía.
+    let mut tx1 = app.begin().await.unwrap();
+    issues::link_fingerprint(
+        &mut tx1,
+        run_id,
+        "w-1",
+        "github:pr:acme/api#12",
+        "publish_pr",
+    )
+    .await
+    .unwrap();
+
+    // El router corre en paralelo en otra conexión: no ve todavía la huella, intenta insertar en
+    // `issues`, bloquea en `issue_active_fingerprints_pkey` esperando a Tx1.
+    let app_clone = app.clone();
+    let router_clone = router.clone();
+    let handle = tokio::spawn(async move {
+        bus::deliver(&app_clone, &router_clone, event_id)
+            .await
+            .unwrap()
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database()
+               AND usename = 'agentkernel_app'
+               AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "el router nunca bloqueó esperando el candado de issue_active_fingerprints"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    tx1.commit().await.unwrap();
+
+    let Delivery::Processed(outcome) = handle.await.unwrap() else {
+        panic!("el router debe procesar el evento sin fallar");
+    };
+    assert_eq!(outcome["decision"], "create_issue");
+    assert_eq!(outcome["merged"], true);
+    assert_eq!(issue_from_outcome(&outcome), Some(existing_id));
+    assert_eq!(count(&app, "SELECT count(*) FROM issues").await, 1);
+}
+
+/// T-17a (H1): la forma de huella de PR/MR que produce la tabla de ruteo (`policies/routing.toml`
+/// y `crates/rules/fixtures/routing.toml`) coincide exactamente con la que acepta
+/// `link_issue_fingerprint`. Si alguien cambia una de las dos, este test falla.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn routing_table_pr_fingerprint_format_matches_link_issue_fingerprint(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let issue_id = issue_with_fingerprint(&app, "orig:paridad").await;
+    let run_id = enter_verifying(&pool, issue_id, "acme/api").await;
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let tables = [
+        root.join("policies/routing.toml"),
+        root.join("crates/rules/fixtures/routing.toml"),
+    ];
+
+    // Eventos reales de PR (GitHub) y MR (GitLab) cuyas reglas producen la huella de PR/MR.
+    let probes = [
+        event(
+            EventSource::Github,
+            "check_suite.completed",
+            pr_subject(),
+            serde_json::json!({
+                "failed": true,
+                "conclusion": "failure",
+                "head_sha": "abc",
+                "head_branch": "feat",
+                "checks_url": "https://example.invalid",
+                "check_suite_id": 1
+            }),
+        ),
+        event(
+            EventSource::Gitlab,
+            "check_suite.completed",
+            pr_subject(),
+            serde_json::json!({
+                "failed": true,
+                "conclusion": "failure",
+                "head_sha": "abc",
+                "head_branch": "feat",
+                "checks_url": "https://example.invalid",
+                "check_suite_id": 2,
+                "failed_jobs": []
+            }),
+        ),
+    ];
+
+    let mut conn = app.acquire().await.unwrap();
+    let mut linked_fps = std::collections::BTreeSet::new();
+    for table_path in &tables {
+        let router = ak_rules::Router::load(table_path).unwrap();
+        for ev in &probes {
+            let decision = router.route(ev, 1);
+            let fp = match decision {
+                ak_rules::Decision::UpdateIssue {
+                    target: ak_rules::UpdateTarget::Fingerprint(fp),
+                    ..
+                } => fp,
+                other => panic!(
+                    "en {} se esperaba UpdateIssue con Fingerprint para {:?}/{}, llegó {other:?}",
+                    table_path.display(),
+                    ev.source,
+                    ev.kind.as_str()
+                ),
+            };
+            let out = issues::link_fingerprint(&mut conn, run_id, "w-1", &fp, "publish_pr")
+                .await
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "link_issue_fingerprint rechazó la huella {fp:?} producida por {}: {e}",
+                        table_path.display()
+                    )
+                });
+            if linked_fps.insert(fp.clone()) {
+                assert!(out.changed, "primera vinculación de {fp} debe cambiar");
+            }
+        }
+    }
+    assert_eq!(linked_fps.len(), 2);
+    assert!(linked_fps.contains("github:pr:acme/api#12"));
+    assert!(linked_fps.contains("gitlab:pr:acme/api#12"));
+}

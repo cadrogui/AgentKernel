@@ -2347,3 +2347,11 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: todo subproceso `git` endurecido (`hardened_git_command`) fija explícitamente `HOME=/dev/null`, `XDG_CONFIG_HOME=/dev/null` y `XDG_CACHE_HOME=/dev/null` (no cadena vacía ni ausente).
 - Trigger: cualquier helper que ejecute `git`, `curl` u otro cliente HTTP en el host con `env_clear()`.
 - Aplicaciones: 1 (T-16b ronda 2, H4: `crates/ak-worker/src/repo.rs` y `crates/ak-worker/tests/repo_publish.rs`)
+
+
+### L-1018 · Un envoltorio que traduce errores SQL a errores tipados en `&mut PgConnection` necesita savepoint y filtro de restricción · 2026-12-21 · estado: ACTIVA
+- Síntoma: `issues::link_fingerprint` traducía `23505`/`P0002`/`55000`/`54000`/`22023` a variantes tipadas de `LinkFingerprintError` sin envolver la llamada en un savepoint y convertía cualquier `23505` en `AlreadyActive` sin mirar el nombre de la restricción. Si el llamador pasaba una transacción abierta y continuaba tras capturar `AlreadyActive`, Postgres abortaba la siguiente consulta con `25P02`.
+- Causa raíz: en Postgres todo error SQL dentro de una transacción la marca como abortada hasta `ROLLBACK` o `ROLLBACK TO SAVEPOINT`; además, un mismo SQLSTATE (`23505`) puede provenir de restricciones distintas.
+- Regla: todo envoltorio de `ak-store` que reciba `&mut PgConnection` y traduzca errores SQL recuperables a errores tipados debe envolver la llamada en `conn.begin()` (savepoint si ya hay transacción, tx propia si no), filtrar los `23505` por `db.constraint()` exacto y fijar con un test que la transacción del llamador sigue usable tras el error. Si la función SQL toma `event_seq`, documentar también que debe ser la última operación con candados de la transacción o correr en transacción propia.
+- Trigger: cualquier función nueva en `crates/store/src/` que mapee `sqlx::Error` de una función o sentencia SQL a un enum de errores de dominio/store.
+- Aplicaciones: 1 (T-17a ronda 2, H3: `ak_store::issues::link_fingerprint` y `savepoint_keeps_caller_transaction_usable_after_already_active` en `crates/store/tests/issue_fingerprints.rs`)

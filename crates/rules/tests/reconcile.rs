@@ -358,6 +358,9 @@ async fn app_cannot_append_reserved_kinds_or_dedupe_keys(pool: PgPool) {
         ("nada", format!("platform.halted:{victim}")),
         ("platform.resumed", format!("pr:{victim}")),
         ("nada", format!("platform.resumed:{victim}")),
+        // T-17a (ADR-0074 §5.4): solo `link_issue_fingerprint` emite `issue.fingerprint_linked`.
+        ("issue.fingerprint_linked", format!("ifp:{victim}")),
+        ("nada", format!("issue.fingerprint_linked:{victim}")),
     ] {
         let mut e = unknown(kind);
         e.source = ak_domain::EventSource::Internal;
@@ -375,14 +378,151 @@ async fn app_cannot_append_reserved_kinds_or_dedupe_keys(pool: PgPool) {
              WHERE kind LIKE 'bus.%' OR kind LIKE 'router.%' OR kind LIKE 'agent.%'
                 OR kind LIKE 'credential.%' OR kind LIKE 'broker.%' OR kind LIKE 'approval.%'
                 OR kind LIKE 'tool.%' OR kind = 'memory.purged' OR kind LIKE 'platform.%'
+                OR kind = 'issue.fingerprint_linked'
                 OR dedupe_key LIKE 'router.%' OR dedupe_key LIKE 'agent.%'
                 OR dedupe_key LIKE 'credential.%' OR dedupe_key LIKE 'broker.%'
                 OR dedupe_key LIKE 'approval.%' OR dedupe_key LIKE 'tool.%'
-                OR dedupe_key LIKE 'platform.%'"
+                OR dedupe_key LIKE 'platform.%'
+                OR dedupe_key LIKE 'issue.fingerprint_linked%'"
         )
         .await,
         0
     );
+}
+
+/// Deja un issue `open` en `verifying` con una corrida terminada (`workspace_repo`) y un lease
+/// de verificación vivo para `"w-1"`.
+async fn enter_verifying(
+    owner: &PgPool,
+    issue_id: ak_domain::IssueId,
+    workspace_repo: &str,
+) -> ak_domain::RunId {
+    let mut tx = owner.begin().await.unwrap();
+    for state in ["queued", "leased", "verifying"] {
+        sqlx::query("UPDATE issues SET state = $2::issue_state WHERE id = $1")
+            .bind(issue_id.as_uuid())
+            .bind(state)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    let job_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO jobs (tenant_id, issue_id, role, state, max_attempts)
+         VALUES ($1, $2, 'dev', 'completed'::job_state, 3) RETURNING id",
+    )
+    .bind(ak_domain::TenantId::INTERNAL.as_uuid())
+    .bind(issue_id.as_uuid())
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    let run_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO runs (
+             tenant_id, job_id, issue_id, role, worker_id, issue_state_at_start, started_at
+         )
+         VALUES ($1, $2, $3, 'dev', 'w-1', 'leased'::issue_state, now() - interval '10 seconds')
+         RETURNING id",
+    )
+    .bind(ak_domain::TenantId::INTERNAL.as_uuid())
+    .bind(job_id)
+    .bind(issue_id.as_uuid())
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE runs SET workspace_repo = $2 WHERE id = $1")
+        .bind(run_id)
+        .bind(workspace_repo)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE runs SET state = 'running'::run_state WHERE id = $1")
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE runs
+         SET state = 'finished'::run_state,
+             outcome = 'completed',
+             ended_at = now()
+         WHERE id = $1",
+    )
+    .bind(run_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO verification_leases (run_id, issue_id, tenant_id, worker_id, lease_until)
+         VALUES ($1, $2, $3, 'w-1', now() + interval '5 minutes')",
+    )
+    .bind(run_id)
+    .bind(issue_id.as_uuid())
+    .bind(ak_domain::TenantId::INTERNAL.as_uuid())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    ak_domain::RunId::from_uuid(run_id)
+}
+
+/// T-17a: eventos enrutados por huella adicional (update y annotate sobre PR) más el evento de
+/// auditoría `issue.fingerprint_linked` (ignorado) no marcan discrepancia en el reconciliador.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn reconciler_accepts_events_routed_by_additional_fingerprint(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let router = consumer();
+
+    let issue_id = issue_with_fingerprint(&app, "alert:orig-rec").await;
+    let run_id = enter_verifying(&pool, issue_id, "acme/api").await;
+    {
+        let mut conn = app.acquire().await.unwrap();
+        let linked = ak_store::issues::link_fingerprint(
+            &mut conn,
+            run_id,
+            "w-1",
+            "github:pr:acme/api#12",
+            "publish_pr",
+        )
+        .await
+        .unwrap();
+        assert!(linked.changed);
+        ak_store::issues::link_fingerprint(
+            &mut conn,
+            run_id,
+            "w-1",
+            "gitlab:pr:acme/api#12",
+            "publish_pr",
+        )
+        .await
+        .unwrap();
+    }
+
+    // Consumimos los `agent.state_changed` de la transición a `verifying` y los dos
+    // `issue.fingerprint_linked` emitidos por la base: la tabla los ignora.
+    let report = ak_store::bus::catch_up(&app, &router, 100).await.unwrap();
+    assert_eq!(report.processed, 4);
+
+    // Update por huella adicional (CI de GitHub), create fusionado por huella original (alerta)
+    // y annotate por huella adicional (eco propio en el PR).
+    let ci = route(&app, &router, &ci_failure(1)).await;
+    assert_eq!(ci["decision"], "update_issue");
+    assert_eq!(ak_rules::issue_from_outcome(&ci), Some(issue_id));
+
+    let merged_alert = route(&app, &router, &alert("orig-rec", "warning")).await;
+    assert_eq!(merged_alert["decision"], "create_issue");
+    assert_eq!(merged_alert["merged"], true);
+    assert_eq!(ak_rules::issue_from_outcome(&merged_alert), Some(issue_id));
+
+    let own = route(&app, &router, &own_comment()).await;
+    assert_eq!(own["decision"], "annotate");
+    assert_eq!(ak_rules::issue_from_outcome(&own), Some(issue_id));
+
+    let metrics = Metrics::new().unwrap();
+    let rec = reconcile_once(&app, router.router(), &config(), &metrics)
+        .await
+        .unwrap();
+    assert_eq!(rec.checked, 7);
+    assert!(rec.mismatches.is_empty(), "{:?}", rec.mismatches);
+    assert_eq!(metrics.router_reconcile_mismatches_total.get(), 0);
 }
 
 /// D3 (QA): si el dedupe de la alerta ya lo ocupó una alerta distinta (emitida por la app con

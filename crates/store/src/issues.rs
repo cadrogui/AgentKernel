@@ -2,13 +2,18 @@
 
 use ak_domain::{
     CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, HumanId, IssueEvent,
-    IssueId, IssueState, RawRef, RiskClass, StateMachine, Subject, TenantId,
+    IssueId, IssueState, RawRef, RiskClass, RunId, StateMachine, Subject, TenantId,
 };
 use chrono::{DateTime, Utc};
-use sqlx::{PgConnection, Row};
+use sqlx::{Connection, PgConnection, Row};
 use uuid::Uuid;
 
 use crate::{StoreError, codec, events};
+
+/// Largo máximo (en bytes y caracteres) de una huella adicional (espejo de SQL).
+pub const MAX_FINGERPRINT_LEN: usize = 256;
+/// Tope duro de huellas adicionales por issue (espejo de `c_max_fingerprints` en SQL).
+pub const MAX_ADDITIONAL_FINGERPRINTS_PER_ISSUE: usize = 8;
 
 /// Por qué un issue está `blocked`. Existe si y solo si el estado es `blocked` (CHECK).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,19 +330,46 @@ pub async fn create(conn: &mut PgConnection, issue: &NewIssue) -> Result<IssueRe
 }
 
 /// Como [`create`], salvo que ya haya un issue activo con la misma huella (índice único
-/// `issues_one_active_per_fingerprint`): entonces no crea nada y devuelve `None`. Con dos
-/// transacciones en paralelo, la segunda espera a la primera y no duplica (E2-S1, QA).
+/// `issues_one_active_per_fingerprint` o `issue_active_fingerprints_pkey`): entonces no crea nada
+/// y devuelve `None`. Con dos transacciones en paralelo (creando o vinculando), la segunda espera
+/// a la primera y no duplica (E2-S1, T-17a).
 pub async fn create_unless_fingerprint_active(
     conn: &mut PgConnection,
     issue: &NewIssue,
 ) -> Result<Option<IssueRecord>, StoreError> {
-    insert(
-        conn,
-        issue,
-        "ON CONFLICT (tenant_id, fingerprint)
-            WHERE fingerprint IS NOT NULL AND state NOT IN ('done', 'failed') DO NOTHING",
-    )
-    .await
+    const ON_CONFLICT: &str = "ON CONFLICT (tenant_id, fingerprint)
+            WHERE fingerprint IS NOT NULL AND state NOT IN ('done', 'failed') DO NOTHING";
+    if issue.fingerprint.is_none() {
+        return insert(conn, issue, ON_CONFLICT).await;
+    }
+    // Savepoint (o tx si el llamador no abrió una): si la colisión viene del trigger sobre
+    // `issue_active_fingerprints` (23505), deshace solo este INSERT para que la tx del router
+    // siga sana y pueda sumarse al issue ganador.
+    let mut tx = conn.begin().await?;
+    match insert(&mut tx, issue, ON_CONFLICT).await {
+        Ok(record) => {
+            tx.commit().await?;
+            Ok(record)
+        }
+        Err(StoreError::Db(err)) if is_active_fingerprint_conflict(&err) => {
+            tx.rollback().await?;
+            Ok(None)
+        }
+        Err(err) => {
+            tx.rollback().await?;
+            Err(err)
+        }
+    }
+}
+
+fn is_active_fingerprint_conflict(err: &sqlx::Error) -> bool {
+    err.as_database_error().is_some_and(|db| {
+        db.code().as_deref() == Some("23505")
+            && matches!(
+                db.constraint(),
+                Some("issue_active_fingerprints_pkey" | "issues_one_active_per_fingerprint")
+            )
+    })
 }
 
 async fn insert(
@@ -866,8 +898,9 @@ pub async fn find_by_origin_event(
     row.as_ref().map(decode).transpose()
 }
 
-/// Issue no terminal (ni `done` ni `failed`) con esa huella, bloqueado; el más antiguo si hay
-/// varios. Es el destino de `update_issue` y `annotate` del router (E2-S1).
+/// Issue no terminal (ni `done` ni `failed`) con esa huella —propia en `issues.fingerprint` o
+/// adicional en `issue_fingerprints`—, bloqueado; el más antiguo si hay varios. Es el destino de
+/// `update_issue` y `annotate` del router (E2-S1, T-17a).
 pub async fn find_active_by_fingerprint(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -875,7 +908,15 @@ pub async fn find_active_by_fingerprint(
 ) -> Result<Option<IssueRecord>, StoreError> {
     let row = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM issues
-         WHERE tenant_id = $1 AND fingerprint = $2 AND state NOT IN ('done', 'failed')
+         WHERE id IN (
+             SELECT id FROM issues
+             WHERE tenant_id = $1 AND fingerprint = $2 AND state NOT IN ('done', 'failed')
+             UNION
+             SELECT f.issue_id FROM issue_fingerprints f
+             WHERE f.tenant_id = $1 AND f.fingerprint = $2
+         )
+           AND tenant_id = $1
+           AND state NOT IN ('done', 'failed')
          ORDER BY created_at, id
          LIMIT 1
          FOR UPDATE"
@@ -885,6 +926,145 @@ pub async fn find_active_by_fingerprint(
     .fetch_optional(conn)
     .await?;
     row.as_ref().map(decode).transpose()
+}
+
+/// Huella adicional vinculada a un issue (`issue_fingerprints`, T-17a, ADR-0074 §5.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueFingerprintRecord {
+    pub seq: i64,
+    pub id: Uuid,
+    pub tenant_id: TenantId,
+    pub issue_id: IssueId,
+    pub fingerprint: String,
+    pub linked_by: String,
+    pub run_id: Option<RunId>,
+    pub linked_at: DateTime<Utc>,
+}
+
+/// Resultado de [`link_fingerprint`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkFingerprintOutcome {
+    /// `true` si se registró la fila nueva y se emitió `issue.fingerprint_linked`;
+    /// `false` si la huella ya pertenecía al mismo issue (adicional o `issues.fingerprint`).
+    pub changed: bool,
+    pub fingerprint_id: Option<Uuid>,
+    pub linked_at: Option<DateTime<Utc>>,
+}
+
+/// Errores tipados de [`link_fingerprint`] (T-17a).
+#[derive(Debug, thiserror::Error)]
+pub enum LinkFingerprintError {
+    #[error("la huella ya está activa en otro issue del tenant")]
+    AlreadyActive,
+    #[error("no hay un lease de verificación vivo para esa corrida y worker")]
+    LeaseLost,
+    #[error("el issue no está en verifying y no admite vincular huellas")]
+    IssueNotVerifying,
+    #[error(
+        "el issue alcanzó el tope de {MAX_ADDITIONAL_FINGERPRINTS_PER_ISSUE} huellas adicionales"
+    )]
+    LimitExceeded,
+    #[error("parámetro inválido al vincular huella: {0}")]
+    InvalidInput(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+/// Vincula una huella de PR (`github:pr:<repo>#<n>` o `gitlab:pr:<repo>#<n>`) al issue de la
+/// corrida en verificación mediante `link_issue_fingerprint` (SECURITY DEFINER, idempotente).
+/// Tenant e issue salen de `run_id`; la función exige lease de verificación vivo de `(run_id,
+/// worker_id)`, issue en `verifying`, `runs.workspace_repo` igual a `<repo>` y `linked_by` con
+/// forma de identificador (`^[a-z][a-z0-9_.:-]{0,63}$`).
+///
+/// Emite `issue.fingerprint_linked` cuando `changed = true`, tomando el contador `event_seq` vía
+/// `append_event_core`. **Contrato de orden de locks:** debe ser la última operación con candados
+/// de su transacción, o ejecutarse en una transacción propia; tomar otros candados después (otra
+/// vinculación, crear un issue, cambiar el estado de otro issue) invierte "`event_seq` siempre
+/// último" y puede interbloquearse con el router.
+///
+/// Envuelve la llamada en un savepoint (`conn.begin()`) para que un error tipado (p. ej.
+/// `AlreadyActive`) no aborte la transacción del llamador.
+pub async fn link_fingerprint(
+    conn: &mut PgConnection,
+    run_id: RunId,
+    worker_id: &str,
+    fingerprint: &str,
+    linked_by: &str,
+) -> Result<LinkFingerprintOutcome, LinkFingerprintError> {
+    let mut tx = conn.begin().await.map_err(StoreError::from)?;
+    let row = match sqlx::query(
+        "SELECT changed, fingerprint_id, linked_at
+         FROM link_issue_fingerprint($1, $2, $3, $4)",
+    )
+    .bind(run_id.as_uuid())
+    .bind(worker_id)
+    .bind(fingerprint)
+    .bind(linked_by)
+    .fetch_one(&mut *tx)
+    .await
+    {
+        Ok(row) => {
+            tx.commit().await.map_err(StoreError::from)?;
+            row
+        }
+        Err(err) => {
+            tx.rollback().await.map_err(StoreError::from)?;
+            return Err(map_link_fingerprint_error(err));
+        }
+    };
+    Ok(LinkFingerprintOutcome {
+        changed: row.try_get("changed").map_err(StoreError::from)?,
+        fingerprint_id: row.try_get("fingerprint_id").map_err(StoreError::from)?,
+        linked_at: row.try_get("linked_at").map_err(StoreError::from)?,
+    })
+}
+
+fn map_link_fingerprint_error(err: sqlx::Error) -> LinkFingerprintError {
+    if let Some(db) = err.as_database_error() {
+        match db.code().as_deref() {
+            Some("23505") if db.constraint() == Some("issue_active_fingerprints_pkey") => {
+                return LinkFingerprintError::AlreadyActive;
+            }
+            Some("P0002") => return LinkFingerprintError::LeaseLost,
+            Some("55000") => return LinkFingerprintError::IssueNotVerifying,
+            Some("54000") => return LinkFingerprintError::LimitExceeded,
+            Some("22023") => return LinkFingerprintError::InvalidInput(db.message().to_owned()),
+            _ => {}
+        }
+    }
+    LinkFingerprintError::Store(StoreError::Db(err))
+}
+
+/// Huellas adicionales registradas para un issue, en orden de vinculación (`seq ASC`).
+pub async fn list_fingerprints(
+    conn: &mut PgConnection,
+    issue_id: IssueId,
+) -> Result<Vec<IssueFingerprintRecord>, StoreError> {
+    let rows = sqlx::query(
+        "SELECT seq, id, tenant_id, issue_id, fingerprint, linked_by, run_id, linked_at
+         FROM issue_fingerprints
+         WHERE issue_id = $1
+         ORDER BY seq ASC",
+    )
+    .bind(issue_id.as_uuid())
+    .fetch_all(conn)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(IssueFingerprintRecord {
+            seq: row.try_get("seq")?,
+            id: row.try_get("id")?,
+            tenant_id: TenantId::from_uuid(row.try_get("tenant_id")?),
+            issue_id: IssueId::from_uuid(row.try_get("issue_id")?),
+            fingerprint: row.try_get("fingerprint")?,
+            linked_by: row.try_get("linked_by")?,
+            run_id: row
+                .try_get::<Option<Uuid>, _>("run_id")?
+                .map(RunId::from_uuid),
+            linked_at: row.try_get("linked_at")?,
+        });
+    }
+    Ok(out)
 }
 
 /// El issue `id` del tenant si sigue activo (ni `done` ni `failed`), bloqueado: destino de un
