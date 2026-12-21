@@ -624,7 +624,7 @@ impl Worker {
                 message: "no hay ningún rol (*.toml)".to_owned(),
             });
         }
-        check_publish_credentials(&config.roles_dir, &roles, &config.repos)?;
+        check_publish_credentials(&config.roles_dir, &roles, &variants, &config.repos)?;
         if let Some(spec) = config
             .experiments
             .all()
@@ -5388,6 +5388,12 @@ async fn build_broker(
         "broker de credenciales listo"
     );
     let broker = ak_broker::Broker::new(pool.clone(), Arc::new(engine), &config.policy_env)
+        .with_publish_only(
+            config
+                .repos
+                .iter()
+                .filter_map(|r| r.publish_credential.as_deref()),
+        )
         .with_provider(Arc::new(provider));
     Ok(Some(Arc::new(broker)))
 }
@@ -5620,28 +5626,50 @@ fn reject_self_app_checks(
 }
 
 /// La credencial de publicación de un repositorio la emite el broker solo en el host: si algún
-/// rol la declara en `credentials`, el worker no arranca para impedir que entre al sandbox
-/// (ADR-0074 §1).
+/// rol o brazo de experimento la declara en `credentials` o como `api_key_credential` de alguno
+/// de sus perfiles, el worker no arranca para impedir que se pida por el camino normal de una
+/// corrida (ADR-0074 §1, T-16a).
 fn check_publish_credentials(
     roles_dir: &Path,
     roles: &BTreeMap<String, Arc<Role>>,
+    variants: &BTreeMap<(String, String), Variant>,
     repos: &ak_policy::repos::RepoRegistry,
 ) -> Result<(), WorkerError> {
+    let check_one = |subject: String,
+                     role: &Role,
+                     repo_name: &str,
+                     cred: &str|
+     -> Result<(), WorkerError> {
+        if role_credentials(role).contains(cred) {
+            return Err(WorkerError::Roles {
+                path: roles_dir.display().to_string(),
+                message: format!(
+                    "{subject} declara la credencial {cred:?}, reservada como publish_credential \
+                         del repo {repo_name:?} (ADR-0074 §1)"
+                ),
+            });
+        }
+        Ok(())
+    };
     for repo in repos.iter() {
         let Some(cred) = repo.publish_credential.as_deref() else {
             continue;
         };
         for role in roles.values() {
-            if role.credentials.iter().any(|c| c == cred) {
-                return Err(WorkerError::Roles {
-                    path: roles_dir.display().to_string(),
-                    message: format!(
-                        "el rol {:?} declara la credencial {:?}, reservada como publish_credential \
-                         del repo {:?} (ADR-0074 §1)",
-                        role.name, cred, repo.name
-                    ),
-                });
-            }
+            check_one(
+                format!("el rol {:?}", role.name),
+                role.as_ref(),
+                &repo.name,
+                cred,
+            )?;
+        }
+        for ((role_name, arm), variant) in variants {
+            check_one(
+                format!("el rol {role_name:?} (brazo {arm:?})"),
+                variant.role.as_ref(),
+                &repo.name,
+                cred,
+            )?;
         }
     }
     Ok(())
