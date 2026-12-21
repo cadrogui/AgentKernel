@@ -1,0 +1,1544 @@
+#![forbid(unsafe_code)]
+//! Punta a punta de apertura y vinculación de PR desde `Worker::run_job` (T-17b, ADR-0074 §5.4,
+//! ADR-0075 §5): modo host con el `claude` FALSO, forja GitHub FALSA local (axum), `git`
+//! sustituto que redirige el origen `https://` a un remoto bare local sin salir a la red y
+//! Postgres real.
+//!
+//! Todas las carreras (parada de emergencia y pérdida de lease durante el paso de PR) se
+//! disparan desde hitos deterministas en la forja falsa, nunca con temporizadores.
+
+mod common;
+
+use std::collections::VecDeque;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ak_domain::{
+    CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, HumanId, IssueId,
+    IssueState, RawRef, RiskClass, Subject, TenantId,
+};
+use ak_policy::repos::RepoRegistry;
+use ak_store::issues::{self, BlockReason, RequeueReason};
+use ak_store::objects::{FsObjectStore, ObjectKey, ObjectStore};
+use ak_store::{PgPool, credentials, events, platform_halts};
+use ak_verifiers::FailReason;
+use ak_worker::PublishedPr;
+use ak_worker::repo::issue_branch_name;
+use axum::extract::{Path as AxPath, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::IntoResponse;
+use axum::routing::get;
+use common::{ROLE, app_pool, setup, worker, write_role};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::sync::Notify;
+use uuid::Uuid;
+
+const HTTPS_ORIGIN: &str = "https://github.com/acme/api.git";
+const CI_APP: u64 = 15368;
+
+fn git_cmd(dir: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            "-c",
+            "user.name=ak-test",
+            "-c",
+            "user.email=ak-test@example.invalid",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null());
+    cmd
+}
+
+fn git_ok(dir: &Path, args: &[&str]) -> String {
+    let out = git_cmd(dir, args).output().expect("ejecutar git");
+    assert!(
+        out.status.success(),
+        "git {args:?} falló (código {:?}): {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn init_bare_remote(dir: &Path) -> (PathBuf, String) {
+    let bare = dir.join("remote.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    git_ok(
+        &bare,
+        &["init", "--bare", "--quiet", "--initial-branch=main"],
+    );
+    let seed = dir.join("seed");
+    std::fs::create_dir_all(&seed).unwrap();
+    git_ok(&seed, &["init", "--quiet", "-b", "main"]);
+    std::fs::write(seed.join("README.md"), "base\n").unwrap();
+    git_ok(&seed, &["add", "README.md"]);
+    git_ok(&seed, &["commit", "--quiet", "-m", "inicial"]);
+    let base_sha = git_ok(&seed, &["rev-parse", "HEAD"]);
+    git_ok(
+        &seed,
+        &["push", "--quiet", bare.to_str().unwrap(), "main:main"],
+    );
+    (bare, base_sha)
+}
+
+/// Escribe un `git` sustituto que traduce `HTTPS_ORIGIN` al remoto bare local y habilita el
+/// protocolo `file`, permitiendo probar el flujo completo `RepoOrigin::Https` sin tocar la red.
+fn write_https_git_wrapper(dir: &Path, bare_remote: &Path) -> PathBuf {
+    let wrapper = dir.join("fake-https-git.sh");
+    let script = format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         replaced=0\n\
+         for arg in \"$@\"; do\n\
+           if [ \"$arg\" = \"{HTTPS_ORIGIN}\" ]; then\n\
+             set -- \"$@\" \"{remote}\"\n\
+             replaced=1\n\
+           else\n\
+             set -- \"$@\" \"$arg\"\n\
+           fi\n\
+           shift\n\
+         done\n\
+         if [ \"$replaced\" = \"1\" ]; then\n\
+           export GIT_ALLOW_PROTOCOL=file\n\
+         fi\n\
+         exec git \"$@\"\n",
+        remote = bare_remote.display(),
+    );
+    std::fs::write(&wrapper, script).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    wrapper
+}
+
+fn temp_policies_granting(cred: &str) -> TempDir {
+    let tmp = TempDir::new().unwrap();
+    let repo_policies = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policies");
+    for entry in std::fs::read_dir(&repo_policies).unwrap() {
+        let entry = entry.unwrap();
+        if entry.path().is_file() {
+            std::fs::copy(entry.path(), tmp.path().join(entry.file_name())).unwrap();
+        }
+    }
+    let cedar_path = tmp.path().join("credentials.cedar");
+    let cedar = std::fs::read_to_string(&cedar_path).unwrap();
+    let updated = cedar.replace(
+        r#"["credential:github-dev"].contains(resource.tool)"#,
+        &format!(r#"["credential:github-dev", "credential:{cred}"].contains(resource.tool)"#),
+    );
+    assert_ne!(cedar, updated);
+    std::fs::write(&cedar_path, updated).unwrap();
+    tmp
+}
+
+async fn register_publish_catalog(owner: &PgPool, name: &str, repo: &str) {
+    let admin = ak_store::connect_with(
+        ak_store::admin_options_for(&owner.connect_options()).unwrap(),
+        1,
+    )
+    .await
+    .unwrap();
+    let mut conn = admin.acquire().await.unwrap();
+    credentials::catalog_set(
+        &mut conn,
+        &credentials::CatalogEntry {
+            name: name.to_owned(),
+            kind: "github_installation_token".to_owned(),
+            provider: "static".to_owned(),
+            risk: 1,
+            reason: "reversible".to_owned(),
+            ttl_secs: 600,
+            env_var: "GH_TOKEN".to_owned(),
+            scope: serde_json::json!({
+                "repositories": [repo],
+                "permissions": { "contents": "write", "pull_requests": "write" }
+            }),
+        },
+        "ana",
+    )
+    .await
+    .unwrap();
+}
+
+fn registry_https(repo: &str, cred: &str) -> RepoRegistry {
+    let toml = format!(
+        "[repos.\"{repo}\"]\norigin = \"{HTTPS_ORIGIN}\"\ndefault_branch = \"main\"\npublish_credential = \"{cred}\"\n"
+    );
+    RepoRegistry::parse(&toml).unwrap()
+}
+
+fn registry_local(repo: &str, remote: &Path, cred: &str) -> RepoRegistry {
+    let toml = format!(
+        "[repos.\"{repo}\"]\norigin = \"{}\"\ndefault_branch = \"main\"\npublish_credential = \"{cred}\"\n",
+        remote.display()
+    );
+    RepoRegistry::parse(&toml).unwrap()
+}
+
+async fn new_issue_with_repo(pool: &PgPool, title: &str, body: &str, repo: &str) -> IssueId {
+    let req = issues::IssueRequest {
+        tenant_id: TenantId::INTERNAL,
+        role: ROLE.into(),
+        title: title.into(),
+        body: body.into(),
+        verify_cmd: None,
+        max_attempts: 3,
+        max_pending_reentries: 3,
+        priority: 0,
+        objective_id: None,
+        repo: Some(repo.to_owned()),
+        channel: "akctl",
+        requested_by: "test".into(),
+        event_id: EventId::from_uuid(Uuid::now_v7()),
+        correlation_id: CorrelationId::from_uuid(Uuid::now_v7()),
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    issues::request(&mut conn, &req).await.unwrap().id
+}
+
+#[derive(Clone)]
+struct StoredPr {
+    number: u64,
+    state: String,
+    head: String,
+    base: String,
+    title: String,
+    body: String,
+    sha: String,
+}
+
+#[derive(Default)]
+struct ForgeState {
+    prs: Vec<StoredPr>,
+    next_pr: u64,
+    get_count: usize,
+    post_count: usize,
+    get_script: VecDeque<u16>,
+    /// `(status, custom_body, create_pr_anyway)` para `POST /pulls`.
+    post_script: VecDeque<(u16, Option<Value>, bool)>,
+    last_auth: Option<String>,
+    /// Hito opcional: se notifica cuando llega un `GET /pulls` y espera `gate` antes de responder.
+    on_get_hit: Option<Arc<Notify>>,
+    on_get_gate: Option<Arc<Notify>>,
+    /// Hito opcional para tests de carrera: borra el lease en el primer `POST /pulls`.
+    drop_lease_pool: Option<PgPool>,
+}
+
+type Forge = Arc<Mutex<ForgeState>>;
+
+#[derive(Deserialize)]
+struct ListQuery {
+    head: Option<String>,
+    base: Option<String>,
+}
+
+async fn start_fake_forge(forge: Forge) -> String {
+    async fn check_runs() -> axum::Json<Value> {
+        axum::Json(json!({
+            "total_count": 1,
+            "check_runs": [{
+                "name": "build", "status": "completed", "conclusion": "success",
+                "app": { "id": CI_APP },
+            }],
+        }))
+    }
+
+    async fn list_pulls(
+        State(f): State<Forge>,
+        headers: HeaderMap,
+        Query(q): Query<ListQuery>,
+    ) -> axum::response::Response {
+        let (hit, gate) = {
+            let mut st = f.lock().unwrap();
+            st.get_count += 1;
+            st.last_auth = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            (st.on_get_hit.take(), st.on_get_gate.take())
+        };
+        if let Some(n) = hit {
+            n.notify_one();
+        }
+        if let Some(g) = gate {
+            g.notified().await;
+        }
+
+        let mut st = f.lock().unwrap();
+        if let Some(code) = st.get_script.pop_front()
+            && code != 200
+        {
+            return (
+                StatusCode::from_u16(code).unwrap(),
+                axum::Json(json!({ "message": format!("error {code}") })),
+            )
+                .into_response();
+        }
+        let wanted_head = q
+            .head
+            .as_deref()
+            .and_then(|h| h.split_once(':').map(|(_, b)| b));
+        let wanted_base = q.base.as_deref();
+        let items: Vec<Value> = st
+            .prs
+            .iter()
+            .filter(|p| {
+                p.state == "open"
+                    && wanted_head.is_none_or(|h| p.head == h)
+                    && wanted_base.is_none_or(|b| p.base == b)
+            })
+            .map(|p| {
+                json!({
+                    "number": p.number,
+                    "state": p.state,
+                    "head": {
+                        "ref": p.head,
+                        "sha": p.sha,
+                        "repo": { "full_name": "acme/api" }
+                    },
+                    "base": {
+                        "ref": p.base,
+                        "sha": "0000000000000000000000000000000000000000"
+                    }
+                })
+            })
+            .collect();
+        (StatusCode::OK, axum::Json(Value::Array(items))).into_response()
+    }
+
+    async fn create_pull(
+        State(f): State<Forge>,
+        headers: HeaderMap,
+        axum::Json(body): axum::Json<Value>,
+    ) -> axum::response::Response {
+        let drop_pool = {
+            let mut st = f.lock().unwrap();
+            st.post_count += 1;
+            st.last_auth = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            st.drop_lease_pool.take()
+        };
+
+        if let Some(owner_pool) = drop_pool {
+            sqlx::query("DELETE FROM verification_leases")
+                .execute(&owner_pool)
+                .await
+                .unwrap();
+        }
+
+        let mut st = f.lock().unwrap();
+        let head = body["head"].as_str().unwrap_or("").to_owned();
+        let base = body["base"].as_str().unwrap_or("").to_owned();
+        let title = body["title"].as_str().unwrap_or("").to_owned();
+        let pr_body = body["body"].as_str().unwrap_or("").to_owned();
+
+        if let Some((code, custom, create_anyway)) = st.post_script.pop_front() {
+            if create_anyway {
+                let n = if st.next_pr == 0 { 1 } else { st.next_pr };
+                st.next_pr = n + 1;
+                st.prs.push(StoredPr {
+                    number: n,
+                    state: "open".into(),
+                    head,
+                    base,
+                    title,
+                    body: pr_body,
+                    sha: "1111111111111111111111111111111111111111".into(),
+                });
+            }
+            let payload = custom.unwrap_or_else(|| json!({ "message": format!("error {code}") }));
+            return (StatusCode::from_u16(code).unwrap(), axum::Json(payload)).into_response();
+        }
+
+        let n = if st.next_pr == 0 { 1 } else { st.next_pr };
+        st.next_pr = n + 1;
+        let pr = StoredPr {
+            number: n,
+            state: "open".into(),
+            head: head.clone(),
+            base: base.clone(),
+            title,
+            body: pr_body,
+            sha: "1111111111111111111111111111111111111111".into(),
+        };
+        st.prs.push(pr);
+        (
+            StatusCode::CREATED,
+            axum::Json(json!({
+                "number": n,
+                "state": "open",
+                "head": {
+                    "ref": head,
+                    "sha": "1111111111111111111111111111111111111111",
+                    "repo": { "full_name": "acme/api" }
+                },
+                "base": {
+                    "ref": base,
+                    "sha": "0000000000000000000000000000000000000000"
+                }
+            })),
+        )
+            .into_response()
+    }
+
+    async fn pulls_of_commit(
+        State(f): State<Forge>,
+        AxPath((_, _, sha)): AxPath<(String, String, String)>,
+    ) -> axum::Json<Value> {
+        let st = f.lock().unwrap();
+        let items: Vec<Value> = st
+            .prs
+            .iter()
+            .filter(|p| p.state == "open")
+            .map(|p| {
+                json!({
+                    "number": p.number,
+                    "state": p.state,
+                    "head": { "ref": p.head, "sha": sha },
+                    "base": { "ref": p.base, "sha": "0000000000000000000000000000000000000000" }
+                })
+            })
+            .collect();
+        axum::Json(Value::Array(items))
+    }
+
+    async fn get_pull(
+        State(f): State<Forge>,
+        AxPath((_, _, n)): AxPath<(String, String, u64)>,
+    ) -> axum::Json<Value> {
+        let st = f.lock().unwrap();
+        let pr = st.prs.iter().find(|p| p.number == n).unwrap();
+        axum::Json(json!({
+            "number": pr.number,
+            "state": pr.state,
+            "merged": false,
+            "head": { "ref": pr.head, "sha": pr.sha },
+            "base": { "ref": pr.base, "sha": "0000000000000000000000000000000000000000" }
+        }))
+    }
+
+    async fn pull_files() -> axum::Json<Value> {
+        // Ruta marcada en `policies/merge.toml` → el merge pasa a `awaiting_review` sin mergear.
+        axum::Json(json!([{ "filename": "policies/x.cedar", "status": "modified" }]))
+    }
+
+    async fn pull_reviews() -> axum::Json<Value> {
+        axum::Json(json!([]))
+    }
+
+    let app = axum::Router::new()
+        .route("/repos/{o}/{r}/commits/{sha}/check-runs", get(check_runs))
+        .route("/repos/{o}/{r}/commits/{sha}/pulls", get(pulls_of_commit))
+        .route("/repos/{o}/{r}/pulls", get(list_pulls).post(create_pull))
+        .route("/repos/{o}/{r}/pulls/{n}", get(get_pull))
+        .route("/repos/{o}/{r}/pulls/{n}/files", get(pull_files))
+        .route("/repos/{o}/{r}/pulls/{n}/reviews", get(pull_reviews))
+        .with_state(forge);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+async fn assert_token_absent_everywhere(
+    owner: &PgPool,
+    workspaces_dir: &Path,
+    traces_dir: &Path,
+    repos_dir: &Path,
+    report: &ak_worker::RunReport,
+    token: &str,
+) {
+    let dump: String = sqlx::query_scalar(
+        "SELECT coalesce((SELECT string_agg(row_to_json(e)::text, '') FROM events e), '')
+             || coalesce((SELECT string_agg(row_to_json(v)::text, '') FROM verifications v), '')
+             || coalesce((SELECT string_agg(row_to_json(r)::text, '') FROM runs r), '')
+             || coalesce((SELECT string_agg(row_to_json(c)::text, '') FROM credentials_issued c), '')
+             || coalesce((SELECT string_agg(row_to_json(f)::text, '') FROM issue_fingerprints f), '')",
+    )
+    .fetch_one(owner)
+    .await
+    .unwrap();
+    assert!(!dump.contains(token), "el token apareció en la base");
+
+    if let Some(key) = &report.trace_ref {
+        let store = FsObjectStore::open(traces_dir.to_path_buf()).unwrap();
+        let bytes = store.get(&ObjectKey::parse(key).unwrap()).unwrap().unwrap();
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains(token),
+            "el token apareció en la traza"
+        );
+    }
+
+    for root in [workspaces_dir, repos_dir] {
+        if !root.exists() {
+            continue;
+        }
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = std::fs::symlink_metadata(&path).unwrap();
+                if meta.file_type().is_dir() {
+                    stack.push(path);
+                } else if meta.file_type().is_file() {
+                    let bytes = std::fs::read(&path).unwrap();
+                    assert!(
+                        !String::from_utf8_lossy(&bytes).contains(token),
+                        "el token apareció en {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// 1. Camino feliz: origen HTTPS, PR creado, huella vinculada con `publish_pr`, check del
+///    veredicto y `RunReport::published_pr`, credencial emitida una sola vez y revocada con
+///    `publish_done`, issue `done`, token nunca filtrado.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn happy_path_creates_pr_links_fingerprint_and_revokes_single_credential(pool: PgPool) {
+    let app = app_pool(&pool).await;
+    let mut s = setup("success", None);
+    let tmp = TempDir::new().unwrap();
+    let (remote, _base_sha) = init_bare_remote(tmp.path());
+    let wrapper = write_https_git_wrapper(tmp.path(), &remote);
+    let repos_dir = tmp.path().join("repos");
+    let policies = temp_policies_granting("gh-publish");
+    register_publish_catalog(&pool, "gh-publish", "acme/api").await;
+
+    let forge = Arc::new(Mutex::new(ForgeState::default()));
+    let forge_url = start_fake_forge(Arc::clone(&forge)).await;
+
+    let token = "ghs_PrHappyTokenFalso0123456789abcdef";
+    s.config.policies_dir = policies.path().to_path_buf();
+    s.config.repos = registry_https("acme/api", "gh-publish");
+    s.config.repos_dir = Some(repos_dir.clone());
+    s.config.github_api_url = forge_url;
+    s.config.static_credentials.set("AK_CRED_GH_PUBLISH", token);
+
+    let issue_id = new_issue_with_repo(
+        &app,
+        "Corregir manejo de errores",
+        "CUERPO_PRIVADO_DEL_ISSUE_NO_COPIAR",
+        "acme/api",
+    )
+    .await;
+
+    let mut w = worker(&app, s.config.clone()).await;
+    w.set_repo_git_bin(wrapper.clone());
+    w.set_publish_git_bin(wrapper);
+    w.set_publish_retry_backoff(Duration::from_millis(5));
+
+    let tick = w.tick().await.unwrap();
+    assert_eq!(tick.runs.len(), 1);
+    let report = &tick.runs[0];
+    assert_eq!(report.issue_state, Some(IssueState::Done));
+    let published = report
+        .published_commit
+        .as_deref()
+        .expect("published_commit");
+    assert_eq!(
+        report.published_pr,
+        Some(PublishedPr::Created {
+            number: 1,
+            fingerprint: "github:pr:acme/api#1".to_owned(),
+        })
+    );
+
+    // Check `publish` en el veredicto.
+    let verdict = report.verdict.as_ref().unwrap();
+    let check = verdict.checks.iter().find(|c| c.name == "publish").unwrap();
+    assert!(check.passed);
+    assert_eq!(check.evidence["pr"], 1);
+    assert_eq!(check.evidence["pr_action"], "created");
+    assert_eq!(check.evidence["pr_fingerprint"], "github:pr:acme/api#1");
+
+    // La forja recibió el token en Authorization y el cuerpo fijo (nunca el cuerpo del issue).
+    {
+        let st = forge.lock().unwrap();
+        assert_eq!(st.get_count, 1);
+        assert_eq!(st.post_count, 1);
+        assert_eq!(st.last_auth.as_deref(), Some(&*format!("Bearer {token}")));
+        assert_eq!(st.prs.len(), 1);
+        assert_eq!(st.prs[0].title, "Corregir manejo de errores");
+        assert!(
+            !st.prs[0]
+                .body
+                .contains("CUERPO_PRIVADO_DEL_ISSUE_NO_COPIAR")
+        );
+        assert!(st.prs[0].body.contains(&issue_id.to_string()));
+        assert!(st.prs[0].body.contains(&report.run_id.to_string()));
+        assert!(st.prs[0].body.contains(published));
+    }
+
+    // Huella vinculada con `publish_pr`.
+    let mut conn = app.acquire().await.unwrap();
+    let fps = issues::list_fingerprints(&mut conn, issue_id)
+        .await
+        .unwrap();
+    assert_eq!(fps.len(), 1);
+    assert_eq!(fps[0].fingerprint, "github:pr:acme/api#1");
+    assert_eq!(fps[0].linked_by, "publish_pr");
+
+    // Una sola credencial emitida y revocada con `publish_done`.
+    let creds: Vec<(bool, Option<String>)> =
+        sqlx::query_as("SELECT publish, revoke_reason FROM credentials_issued WHERE run_id = $1")
+            .bind(report.run_id.as_uuid())
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(creds, vec![(true, Some("publish_done".to_owned()))]);
+
+    assert_token_absent_everywhere(
+        &pool,
+        &s.config.workspaces_dir,
+        &s.config.traces_dir,
+        &repos_dir,
+        report,
+        token,
+    )
+    .await;
+}
+
+/// 2. Origen local: publica la rama sin abrir PR; el veredicto dice `skipped_local_origin` y la
+///    forja no recibe peticiones.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn local_origin_publishes_without_pr(pool: PgPool) {
+    let app = app_pool(&pool).await;
+    let mut s = setup("success", None);
+    let tmp = TempDir::new().unwrap();
+    let (remote, _) = init_bare_remote(tmp.path());
+    let repos_dir = tmp.path().join("repos");
+    let policies = temp_policies_granting("gh-publish");
+    register_publish_catalog(&pool, "gh-publish", "acme/api").await;
+
+    let forge = Arc::new(Mutex::new(ForgeState::default()));
+    let forge_url = start_fake_forge(Arc::clone(&forge)).await;
+
+    s.config.policies_dir = policies.path().to_path_buf();
+    s.config.repos = registry_local("acme/api", &remote, "gh-publish");
+    s.config.repos_dir = Some(repos_dir);
+    s.config.github_api_url = forge_url;
+    s.config
+        .static_credentials
+        .set("AK_CRED_GH_PUBLISH", "ghs_LocalNoPrToken0123456789abcdef");
+
+    let _issue_id = new_issue_with_repo(&app, "Solo local", "cuerpo", "acme/api").await;
+    let mut w = worker(&app, s.config).await;
+    let tick = w.tick().await.unwrap();
+    let report = &tick.runs[0];
+    assert_eq!(report.issue_state, Some(IssueState::Done));
+    assert_eq!(report.published_pr, Some(PublishedPr::SkippedLocalOrigin));
+    let check = report
+        .verdict
+        .as_ref()
+        .unwrap()
+        .checks
+        .iter()
+        .find(|c| c.name == "publish")
+        .unwrap();
+    assert!(check.passed);
+    assert_eq!(check.evidence["pr_action"], "skipped_local_origin");
+    assert_eq!(forge.lock().unwrap().get_count, 0);
+    assert_eq!(forge.lock().unwrap().post_count, 0);
+}
+
+/// 3. Falla pasajera en `POST /pulls` donde la creación sí llegó a la forja (500): el reintento
+///    busca primero, encuentra el PR creado y lo reutiliza sin duplicarlo.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn transient_post_error_after_creation_reuses_pr_on_retry(pool: PgPool) {
+    let app = app_pool(&pool).await;
+    let mut s = setup("success", None);
+    let tmp = TempDir::new().unwrap();
+    let (remote, _) = init_bare_remote(tmp.path());
+    let wrapper = write_https_git_wrapper(tmp.path(), &remote);
+    let repos_dir = tmp.path().join("repos");
+    let policies = temp_policies_granting("gh-publish");
+    register_publish_catalog(&pool, "gh-publish", "acme/api").await;
+
+    let forge = Arc::new(Mutex::new(ForgeState {
+        post_script: VecDeque::from([(500, None, true)]),
+        ..ForgeState::default()
+    }));
+    let forge_url = start_fake_forge(Arc::clone(&forge)).await;
+
+    s.config.policies_dir = policies.path().to_path_buf();
+    s.config.repos = registry_https("acme/api", "gh-publish");
+    s.config.repos_dir = Some(repos_dir);
+    s.config.github_api_url = forge_url;
+    s.config
+        .static_credentials
+        .set("AK_CRED_GH_PUBLISH", "ghs_RetryPostLanded0123456789abcdef");
+
+    let _issue_id = new_issue_with_repo(&app, "Reintento seguro", "cuerpo", "acme/api").await;
+    let mut w = worker(&app, s.config).await;
+    w.set_repo_git_bin(wrapper.clone());
+    w.set_publish_git_bin(wrapper);
+    w.set_publish_retry_backoff(Duration::from_millis(5));
+
+    let tick = w.tick().await.unwrap();
+    let report = &tick.runs[0];
+    assert_eq!(report.issue_state, Some(IssueState::Done));
+    assert_eq!(
+        report.published_pr,
+        Some(PublishedPr::Reused {
+            number: 1,
+            fingerprint: "github:pr:acme/api#1".to_owned(),
+        })
+    );
+    let st = forge.lock().unwrap();
+    assert_eq!(st.get_count, 2);
+    assert_eq!(st.post_count, 1);
+    assert_eq!(st.prs.len(), 1);
+}
+
+/// 4. 422 "pull request already exists" en `POST /pulls` → re-busca y reutiliza el PR existente.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn already_exists_422_recovers_by_searching_open_pr(pool: PgPool) {
+    let app = app_pool(&pool).await;
+    let mut s = setup("success", None);
+    let tmp = TempDir::new().unwrap();
+    let (remote, _) = init_bare_remote(tmp.path());
+    let wrapper = write_https_git_wrapper(tmp.path(), &remote);
+    let repos_dir = tmp.path().join("repos");
+    let policies = temp_policies_granting("gh-publish");
+    register_publish_catalog(&pool, "gh-publish", "acme/api").await;
+
+    let already_body = json!({
+        "message": "Validation Failed",
+        "errors": [{"message": "A pull request already exists for acme:ak/issue"}]
+    });
+    let forge = Arc::new(Mutex::new(ForgeState {
+        post_script: VecDeque::from([(422, Some(already_body), true)]),
+        ..ForgeState::default()
+    }));
+    let forge_url = start_fake_forge(Arc::clone(&forge)).await;
+
+    s.config.policies_dir = policies.path().to_path_buf();
+    s.config.repos = registry_https("acme/api", "gh-publish");
+    s.config.repos_dir = Some(repos_dir);
+    s.config.github_api_url = forge_url;
+    s.config
+        .static_credentials
+        .set("AK_CRED_GH_PUBLISH", "ghs_AlreadyExists422Token0123456789");
+
+    let _issue_id = new_issue_with_repo(&app, "Carrera 422", "cuerpo", "acme/api").await;
+    let mut w = worker(&app, s.config).await;
+    w.set_repo_git_bin(wrapper.clone());
+    w.set_publish_git_bin(wrapper);
+    w.set_publish_retry_backoff(Duration::from_millis(5));
+
+    let tick = w.tick().await.unwrap();
+    let report = &tick.runs[0];
+    assert_eq!(report.issue_state, Some(IssueState::Done));
+    assert_eq!(
+        report.published_pr,
+        Some(PublishedPr::Reused {
+            number: 1,
+            fingerprint: "github:pr:acme/api#1".to_owned(),
+        })
+    );
+}
+
+/// 5. Fallas permanentes (401, 403, 404, 422 distinto de "ya existe") y reintentos agotados (503)
+///    → `blocked`/`push_failed` con código `pr_*`, `runs.published_commit` registrado y credencial
+///    revocada con `publish_done`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn permanent_and_exhausted_forge_errors_block_push_failed_with_published_commit(
+    pool: PgPool,
+) {
+    let cases: &[(u16, &str, usize, bool)] = &[
+        (401, "pr_auth_failed", 1, false),
+        (403, "pr_permission_denied", 1, false),
+        (404, "pr_not_found", 1, false),
+        (422, "pr_rejected", 1, true),
+        (503, "pr_server_error", 3, false),
+    ];
+
+    let app = app_pool(&pool).await;
+    let policies = temp_policies_granting("gh-publish");
+    register_publish_catalog(&pool, "gh-publish", "acme/api").await;
+
+    for (status, expected_code, expected_gets, fail_on_post) in cases {
+        let mut s = setup("success", None);
+        let tmp = TempDir::new().unwrap();
+        let (remote, _) = init_bare_remote(tmp.path());
+        let wrapper = write_https_git_wrapper(tmp.path(), &remote);
+        let repos_dir = tmp.path().join("repos");
+
+        let mut st = ForgeState::default();
+        if *fail_on_post {
+            st.post_script.push_back((
+                *status,
+                Some(
+                    json!({"message": "Validation Failed", "errors": [{"message": "No commits"}]}),
+                ),
+                false,
+            ));
+        } else {
+            for _ in 0..*expected_gets {
+                st.get_script.push_back(*status);
+            }
+        }
+        let forge = Arc::new(Mutex::new(st));
+        let forge_url = start_fake_forge(Arc::clone(&forge)).await;
+
+        s.config.policies_dir = policies.path().to_path_buf();
+        s.config.repos = registry_https("acme/api", "gh-publish");
+        s.config.repos_dir = Some(repos_dir);
+        s.config.github_api_url = forge_url;
+        s.config
+            .static_credentials
+            .set("AK_CRED_GH_PUBLISH", "ghs_ErrTokenFalso0123456789abcdef");
+
+        let issue_id = new_issue_with_repo(&app, &format!("Caso {status}"), "b", "acme/api").await;
+        let mut w = worker(&app, s.config).await;
+        w.set_repo_git_bin(wrapper.clone());
+        w.set_publish_git_bin(wrapper);
+        w.set_publish_retry_backoff(Duration::from_millis(5));
+
+        let tick = w.tick().await.unwrap();
+        let report = &tick.runs[0];
+        assert_eq!(
+            report.issue_state,
+            Some(IssueState::Blocked),
+            "caso {status}"
+        );
+        assert!(report.published_commit.is_some(), "caso {status}");
+        assert_eq!(report.published_pr, None, "caso {status}");
+
+        let mut conn = app.acquire().await.unwrap();
+        let stored = issues::get(&mut conn, issue_id).await.unwrap().unwrap();
+        assert_eq!(stored.block_reason, Some(BlockReason::PushFailed));
+
+        let run_published: Option<String> =
+            sqlx::query_scalar("SELECT published_commit FROM runs WHERE id = $1")
+                .bind(report.run_id.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(run_published, report.published_commit);
+
+        let payload: Value = sqlx::query_scalar(
+            "SELECT payload FROM events WHERE kind = 'repo.push_failed' AND dedupe_key = $1",
+        )
+        .bind(format!("repo.push_failed:{}", report.run_id))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(payload["reason"], *expected_code);
+        assert!(payload.get("pr").is_none());
+
+        let revoke: Option<String> =
+            sqlx::query_scalar("SELECT revoke_reason FROM credentials_issued WHERE run_id = $1")
+                .bind(report.run_id.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(revoke.as_deref(), Some("publish_done"));
+        assert_eq!(forge.lock().unwrap().get_count, *expected_gets);
+    }
+}
+
+/// 6. Más de un PR abierto para la rama → `blocked`/`push_failed` con `pr_ambiguous`, sin crear.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn ambiguous_open_prs_block_without_creating(pool: PgPool) {
+    let app = app_pool(&pool).await;
+    let mut s = setup("success", None);
+    let tmp = TempDir::new().unwrap();
+    let (remote, _) = init_bare_remote(tmp.path());
+    let wrapper = write_https_git_wrapper(tmp.path(), &remote);
+    let repos_dir = tmp.path().join("repos");
+    let policies = temp_policies_granting("gh-publish");
+    register_publish_catalog(&pool, "gh-publish", "acme/api").await;
+
+    let issue_id = new_issue_with_repo(&app, "Ambiguo", "b", "acme/api").await;
+    let branch = issue_branch_name(issue_id);
+    let forge = Arc::new(Mutex::new(ForgeState {
+        prs: vec![
+            StoredPr {
+                number: 10,
+                state: "open".into(),
+                head: branch.clone(),
+                base: "main".into(),
+                title: "A".into(),
+                body: String::new(),
+                sha: "1111111111111111111111111111111111111111".into(),
+            },
+            StoredPr {
+                number: 11,
+                state: "open".into(),
+                head: branch,
+                base: "main".into(),
+                title: "B".into(),
+                body: String::new(),
+                sha: "1111111111111111111111111111111111111111".into(),
+            },
+        ],
+        ..ForgeState::default()
+    }));
+    let forge_url = start_fake_forge(Arc::clone(&forge)).await;
+
+    s.config.policies_dir = policies.path().to_path_buf();
+    s.config.repos = registry_https("acme/api", "gh-publish");
+    s.config.repos_dir = Some(repos_dir);
+    s.config.github_api_url = forge_url;
+    s.config
+        .static_credentials
+        .set("AK_CRED_GH_PUBLISH", "ghs_AmbiguousToken0123456789abcdef");
+
+    let mut w = worker(&app, s.config).await;
+    w.set_repo_git_bin(wrapper.clone());
+    w.set_publish_git_bin(wrapper);
+
+    let tick = w.tick().await.unwrap();
+    let report = &tick.runs[0];
+    assert_eq!(report.issue_state, Some(IssueState::Blocked));
+    assert_eq!(forge.lock().unwrap().post_count, 0);
+    let check = report
+        .verdict
+        .as_ref()
+        .unwrap()
+        .checks
+        .iter()
+        .find(|c| c.name == "publish")
+        .unwrap();
+    assert_eq!(check.reason, Some(FailReason::PushFailed));
+    assert_eq!(check.evidence["error"], "pr_ambiguous");
+}
+
+/// 7. Huella ya tomada por otro issue activo (`AlreadyActive`) → `blocked`/`push_failed` con
+///    `pr_fingerprint_in_use` y `"pr"` en `repo.push_failed`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn fingerprint_in_use_by_other_issue_blocks_with_pr_number(pool: PgPool) {
+    let app = app_pool(&pool).await;
+    let mut s = setup("success", None);
+    let tmp = TempDir::new().unwrap();
+    let (remote, _) = init_bare_remote(tmp.path());
+    let wrapper = write_https_git_wrapper(tmp.path(), &remote);
+    let repos_dir = tmp.path().join("repos");
+    let policies = temp_policies_granting("gh-publish");
+    register_publish_catalog(&pool, "gh-publish", "acme/api").await;
+
+    // Otro issue activo ya tiene la huella `github:pr:acme/api#77`.
+    {
+        let mut conn = app.acquire().await.unwrap();
+        issues::create(
+            &mut conn,
+            &issues::NewIssue {
+                tenant_id: TenantId::INTERNAL,
+                objective_id: None,
+                title: "Issue ajeno".into(),
+                body: "ya dueño del PR 77".into(),
+                priority: 0,
+                risk_class: RiskClass::R1,
+                fingerprint: Some("github:pr:acme/api#77".into()),
+                role: ROLE.into(),
+                correlation_id: CorrelationId::from_uuid(Uuid::now_v7()),
+                created_from_event: None,
+                max_attempts: 3,
+                max_pending_reentries: 3,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let forge = Arc::new(Mutex::new(ForgeState {
+        next_pr: 77,
+        ..ForgeState::default()
+    }));
+    let forge_url = start_fake_forge(Arc::clone(&forge)).await;
+
+    s.config.policies_dir = policies.path().to_path_buf();
+    s.config.repos = registry_https("acme/api", "gh-publish");
+    s.config.repos_dir = Some(repos_dir);
+    s.config.github_api_url = forge_url;
+    s.config
+        .static_credentials
+        .set("AK_CRED_GH_PUBLISH", "ghs_CollisionToken0123456789abcdef");
+
+    let issue_id = new_issue_with_repo(&app, "Colisión de huella", "b", "acme/api").await;
+    let mut w = worker(&app, s.config).await;
+    w.set_repo_git_bin(wrapper.clone());
+    w.set_publish_git_bin(wrapper);
+
+    let tick = w.tick().await.unwrap();
+    let report = tick.runs.iter().find(|r| r.issue_id == issue_id).unwrap();
+    assert_eq!(report.issue_state, Some(IssueState::Blocked));
+    assert!(report.published_commit.is_some());
+
+    let payload: Value = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE kind = 'repo.push_failed' AND dedupe_key = $1",
+    )
+    .bind(format!("repo.push_failed:{}", report.run_id))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(payload["reason"], "pr_fingerprint_in_use");
+    assert_eq!(payload["pr"], 77);
+}
+
+/// 8. Tope de 8 huellas adicionales alcanzado → `blocked`/`push_failed` con `pr_fingerprint_limit`
+///    y `"pr"` en `repo.push_failed`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn fingerprint_limit_exceeded_blocks_with_pr_fingerprint_limit(pool: PgPool) {
+    let app = app_pool(&pool).await;
+    let mut s = setup("success", None);
+    let tmp = TempDir::new().unwrap();
+    let (remote, _) = init_bare_remote(tmp.path());
+    let wrapper = write_https_git_wrapper(tmp.path(), &remote);
+    let repos_dir = tmp.path().join("repos");
+    let policies = temp_policies_granting("gh-publish");
+    register_publish_catalog(&pool, "gh-publish", "acme/api").await;
+
+    let issue_id = new_issue_with_repo(&app, "Tope de huellas", "b", "acme/api").await;
+    // Sembramos 8 huellas adicionales ya vinculadas al issue (con el dueño de la base).
+    for n in 101..=108 {
+        let fp = format!("github:pr:acme/api#{n}");
+        sqlx::query(
+            "INSERT INTO issue_active_fingerprints (tenant_id, fingerprint, issue_id)
+             VALUES ($1, $2, $3)",
+        )
+        .bind(TenantId::INTERNAL.as_uuid())
+        .bind(&fp)
+        .bind(issue_id.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO issue_fingerprints (tenant_id, issue_id, fingerprint, linked_by)
+             VALUES ($1, $2, $3, 'seed_test')",
+        )
+        .bind(TenantId::INTERNAL.as_uuid())
+        .bind(issue_id.as_uuid())
+        .bind(&fp)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let forge = Arc::new(Mutex::new(ForgeState {
+        next_pr: 109,
+        ..ForgeState::default()
+    }));
+    let forge_url = start_fake_forge(Arc::clone(&forge)).await;
+
+    s.config.policies_dir = policies.path().to_path_buf();
+    s.config.repos = registry_https("acme/api", "gh-publish");
+    s.config.repos_dir = Some(repos_dir);
+    s.config.github_api_url = forge_url;
+    s.config
+        .static_credentials
+        .set("AK_CRED_GH_PUBLISH", "ghs_LimitTokenFalso0123456789abcdef");
+
+    let mut w = worker(&app, s.config).await;
+    w.set_repo_git_bin(wrapper.clone());
+    w.set_publish_git_bin(wrapper);
+
+    let tick = w.tick().await.unwrap();
+    let report = &tick.runs[0];
+    assert_eq!(report.issue_state, Some(IssueState::Blocked));
+
+    let payload: Value = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE kind = 'repo.push_failed' AND dedupe_key = $1",
+    )
+    .bind(format!("repo.push_failed:{}", report.run_id))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(payload["reason"], "pr_fingerprint_limit");
+    assert_eq!(payload["pr"], 109);
+}
+
+/// 9. Título del issue con saltos de línea, controles o patrón de secreto → título saneado o
+///    título fijo con el id del issue.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn title_with_secret_or_controls_is_sanitized_in_pr(pool: PgPool) {
+    let app = app_pool(&pool).await;
+    let policies = temp_policies_granting("gh-publish");
+    register_publish_catalog(&pool, "gh-publish", "acme/api").await;
+
+    // Caso A: secreto en el título → título fijo `ak: cambios del issue <id>`.
+    {
+        let mut s = setup("success", None);
+        let tmp = TempDir::new().unwrap();
+        let (remote, _) = init_bare_remote(tmp.path());
+        let wrapper = write_https_git_wrapper(tmp.path(), &remote);
+        let repos_dir = tmp.path().join("repos");
+        let forge = Arc::new(Mutex::new(ForgeState::default()));
+        let forge_url = start_fake_forge(Arc::clone(&forge)).await;
+
+        s.config.policies_dir = policies.path().to_path_buf();
+        s.config.repos = registry_https("acme/api", "gh-publish");
+        s.config.repos_dir = Some(repos_dir);
+        s.config.github_api_url = forge_url;
+        s.config
+            .static_credentials
+            .set("AK_CRED_GH_PUBLISH", "ghs_TitleSecretToken0123456789abcdef");
+
+        let issue_id = new_issue_with_repo(
+            &app,
+            "Filtrar ghp_1234567890abcdef1234567890abcdef1234 acá",
+            "cuerpo",
+            "acme/api",
+        )
+        .await;
+        let mut w = worker(&app, s.config).await;
+        w.set_repo_git_bin(wrapper.clone());
+        w.set_publish_git_bin(wrapper);
+        let tick = w.tick().await.unwrap();
+        assert_eq!(tick.runs[0].issue_state, Some(IssueState::Done));
+        assert_eq!(
+            forge.lock().unwrap().prs[0].title,
+            format!("ak: cambios del issue {issue_id}")
+        );
+    }
+
+    // Caso B: saltos de línea y caracteres de control → una línea saneada.
+    {
+        let mut s = setup("success", None);
+        let tmp = TempDir::new().unwrap();
+        let (remote, _) = init_bare_remote(tmp.path());
+        let wrapper = write_https_git_wrapper(tmp.path(), &remote);
+        let repos_dir = tmp.path().join("repos");
+        let forge = Arc::new(Mutex::new(ForgeState::default()));
+        let forge_url = start_fake_forge(Arc::clone(&forge)).await;
+
+        s.config.policies_dir = policies.path().to_path_buf();
+        s.config.repos = registry_https("acme/api", "gh-publish");
+        s.config.repos_dir = Some(repos_dir);
+        s.config.github_api_url = forge_url;
+        s.config
+            .static_credentials
+            .set("AK_CRED_GH_PUBLISH", "ghs_TitleCtrlToken0123456789abcdef");
+
+        let _issue_id = new_issue_with_repo(
+            &app,
+            "Arreglar\r\nparser\t\x07con   espacios",
+            "cuerpo",
+            "acme/api",
+        )
+        .await;
+        let mut w = worker(&app, s.config).await;
+        w.set_repo_git_bin(wrapper.clone());
+        w.set_publish_git_bin(wrapper);
+        let tick = w.tick().await.unwrap();
+        assert_eq!(tick.runs[0].issue_state, Some(IssueState::Done));
+        assert_eq!(
+            forge.lock().unwrap().prs[0].title,
+            "Arreglar parser con espacios"
+        );
+    }
+}
+
+/// 10. Parada de emergencia durante el paso de PR (disparada desde el hito `GET /pulls` en la
+///     forja falsa): corta por verificación cortada (`verifying → queued`, `platform_halted`,
+///     nunca `push_failed`), conserva `published_commit`, revoca credencial; al reanudar, el
+///     paso entero es idempotente (mismo push, mismo PR, misma huella, `done`).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn emergency_halt_during_pr_cuts_verification_and_resumes_idempotently(pool: PgPool) {
+    let app = app_pool(&pool).await;
+    let op = ak_store::connect_with(
+        ak_store::operator_options_for(&pool.connect_options()).unwrap(),
+        1,
+    )
+    .await
+    .unwrap();
+    let mut s = setup("success", None);
+    let tmp = TempDir::new().unwrap();
+    let (remote, _) = init_bare_remote(tmp.path());
+    let wrapper = write_https_git_wrapper(tmp.path(), &remote);
+    let repos_dir = tmp.path().join("repos");
+    let policies = temp_policies_granting("gh-publish");
+    register_publish_catalog(&pool, "gh-publish", "acme/api").await;
+
+    let hit = Arc::new(Notify::new());
+    let gate = Arc::new(Notify::new());
+    let forge = Arc::new(Mutex::new(ForgeState {
+        on_get_hit: Some(Arc::clone(&hit)),
+        on_get_gate: Some(Arc::clone(&gate)),
+        ..ForgeState::default()
+    }));
+    let forge_url = start_fake_forge(Arc::clone(&forge)).await;
+
+    s.config.policies_dir = policies.path().to_path_buf();
+    s.config.repos = registry_https("acme/api", "gh-publish");
+    s.config.repos_dir = Some(repos_dir);
+    s.config.github_api_url = forge_url;
+    s.config.halt_poll_interval = Duration::from_millis(20);
+    s.config
+        .static_credentials
+        .set("AK_CRED_GH_PUBLISH", "ghs_HaltPrTokenFalso0123456789abcdef");
+
+    let issue_id = new_issue_with_repo(&app, "Parada durante PR", "b", "acme/api").await;
+    let mut w = worker(&app, s.config).await;
+    w.set_repo_git_bin(wrapper.clone());
+    w.set_publish_git_bin(wrapper);
+
+    let op_clone = op.clone();
+    let halter = tokio::spawn(async move {
+        // Espera el hito determinista: la forja recibió `GET /pulls`.
+        hit.notified().await;
+        let mut conn = op_clone.acquire().await.unwrap();
+        let human = HumanId::new("ana");
+        let via = json!({});
+        platform_halts::halt(
+            &mut conn,
+            TenantId::INTERNAL,
+            &human,
+            "emergencia durante PR",
+            &via,
+        )
+        .await
+        .unwrap();
+        // Deja a `halt_watch_loop` observar la parada mientras la forja sigue colgada; al
+        // liberarse después (si aún siguiera), la cancelación ya cortó `ensure_open_pr`.
+    });
+
+    let tick1 = w.tick().await.unwrap();
+    halter.await.unwrap();
+    gate.notify_one();
+
+    assert_eq!(tick1.runs.len(), 1);
+    let run1 = &tick1.runs[0];
+    assert_eq!(run1.issue_state, Some(IssueState::Queued));
+    assert!(run1.published_commit.is_some());
+    assert_eq!(run1.published_pr, None);
+
+    let mut conn = app.acquire().await.unwrap();
+    let stored = issues::get(&mut conn, issue_id).await.unwrap().unwrap();
+    assert_eq!(stored.state, IssueState::Queued);
+    assert_eq!(stored.requeue_reason, Some(RequeueReason::PlatformHalted));
+    assert_eq!(stored.block_reason, None);
+    drop(conn);
+
+    // Credencial revocada con `publish_done`.
+    let revoke: Option<String> =
+        sqlx::query_scalar("SELECT revoke_reason FROM credentials_issued WHERE run_id = $1")
+            .bind(run1.run_id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(revoke.as_deref(), Some("publish_done"));
+
+    // Reanudar y correr de nuevo: idempotente, abre el PR y cierra en `done`.
+    {
+        let mut conn = op.acquire().await.unwrap();
+        let human = HumanId::new("ana");
+        let via = json!({});
+        platform_halts::resume(&mut conn, TenantId::INTERNAL, &human, None, &via)
+            .await
+            .unwrap();
+    }
+    let tick2 = w.tick().await.unwrap();
+    assert_eq!(tick2.runs.len(), 1);
+    let run2 = &tick2.runs[0];
+    assert_eq!(run2.issue_state, Some(IssueState::Done));
+    assert_eq!(
+        run2.published_pr,
+        Some(PublishedPr::Created {
+            number: 1,
+            fingerprint: "github:pr:acme/api#1".to_owned(),
+        })
+    );
+    let mut conn = app.acquire().await.unwrap();
+    let fps = issues::list_fingerprints(&mut conn, issue_id)
+        .await
+        .unwrap();
+    assert_eq!(fps.len(), 1);
+}
+
+/// 11. Lease de verificación perdido durante el paso de PR (disparado al llegar `POST /pulls`
+///     en la forja falsa): `link_fingerprint` devuelve `LeaseLost` y el worker corta sin
+///     vincular ni escribir veredicto, revocando la credencial.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn lost_verification_lease_during_pr_aborts_without_linking(pool: PgPool) {
+    let app = app_pool(&pool).await;
+    let mut s = setup("success", None);
+    let tmp = TempDir::new().unwrap();
+    let (remote, _) = init_bare_remote(tmp.path());
+    let wrapper = write_https_git_wrapper(tmp.path(), &remote);
+    let repos_dir = tmp.path().join("repos");
+    let policies = temp_policies_granting("gh-publish");
+    register_publish_catalog(&pool, "gh-publish", "acme/api").await;
+
+    let forge = Arc::new(Mutex::new(ForgeState {
+        drop_lease_pool: Some(pool.clone()),
+        ..ForgeState::default()
+    }));
+    let forge_url = start_fake_forge(Arc::clone(&forge)).await;
+
+    s.config.policies_dir = policies.path().to_path_buf();
+    s.config.repos = registry_https("acme/api", "gh-publish");
+    s.config.repos_dir = Some(repos_dir);
+    s.config.github_api_url = forge_url;
+    s.config
+        .static_credentials
+        .set("AK_CRED_GH_PUBLISH", "ghs_LeaseLostToken0123456789abcdef");
+
+    let issue_id = new_issue_with_repo(&app, "Lease perdido", "b", "acme/api").await;
+    let mut w = worker(&app, s.config).await;
+    w.set_repo_git_bin(wrapper.clone());
+    w.set_publish_git_bin(wrapper);
+
+    let tick = w.tick().await.unwrap();
+    let report = &tick.runs[0];
+    assert!(report.lease_lost);
+    assert_eq!(report.issue_state, Some(IssueState::Verifying));
+    assert!(report.published_commit.is_some());
+
+    // Huella NO vinculada, sin veredicto escrito, credencial revocada.
+    let mut conn = app.acquire().await.unwrap();
+    assert!(
+        issues::list_fingerprints(&mut conn, issue_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let ver_count: i64 = sqlx::query_scalar("SELECT count(*) FROM verifications WHERE run_id = $1")
+        .bind(report.run_id.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ver_count, 0);
+    let revoked: Option<String> =
+        sqlx::query_scalar("SELECT revoke_reason FROM credentials_issued WHERE run_id = $1")
+            .bind(report.run_id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(revoked.is_some());
+}
+
+/// 12. Criterio de aceptación del plan + segundo wake: un issue creado como `akctl issue create
+///     --repo …` publica, abre su PR y pasa a `merging` (activo); un evento `pr_review.submitted`
+///     de ese PR se asocia a **ese** issue sin crear otro, y el segundo wake reutiliza el mismo
+///     PR sin duplicarlo.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn akctl_issue_links_pr_routes_pr_review_to_same_issue_and_second_wake_reuses_pr(
+    pool: PgPool,
+) {
+    let app = app_pool(&pool).await;
+    let mut s = setup("success", None);
+    let tmp = TempDir::new().unwrap();
+    let (remote, _) = init_bare_remote(tmp.path());
+    let wrapper = write_https_git_wrapper(tmp.path(), &remote);
+    let repos_dir = tmp.path().join("repos");
+    let policies = temp_policies_granting("gh-publish");
+    register_publish_catalog(&pool, "gh-publish", "acme/api").await;
+    register_publish_catalog(&pool, "github-dev", "acme/api").await;
+
+    // Rol con `[merge]` (como `merge.rs`) para que el issue siga activo (`merging`) tras abrir
+    // el PR y reciba eventos del PR.
+    write_role(
+        &s.roles,
+        &format!(
+            "name = \"{ROLE}\"\n\
+             tools = [\"Bash\", \"Read\", \"Edit\"]\n\
+             [[verifiers]]\n\
+             name = \"ci\"\n\
+             kind = \"github_checks\"\n\
+             repo = \"acme/api\"\n\
+             timeout_secs = 5\n\
+             required_checks = [{{ name = \"build\", app_id = {CI_APP} }}]\n\
+             [merge]\n\
+             credential = \"github-dev\"\n\
+             method = \"squash\"\n\
+             [[profiles]]\n\
+             name = \"dev-subscription\"\n\
+             harness = \"claude_code_cli\"\n\
+             provider = \"subscription\"\n\
+             model = \"claude-sonnet-5-5\"\n\
+             max_turns = 30\n"
+        ),
+    );
+
+    let forge = Arc::new(Mutex::new(ForgeState::default()));
+    let forge_url = start_fake_forge(Arc::clone(&forge)).await;
+
+    let routing_fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../rules/fixtures/routing.toml");
+    s.config.routing_file = Some(routing_fixture);
+    s.config.policies_dir = policies.path().to_path_buf();
+    s.config.repos = registry_https("acme/api", "gh-publish");
+    s.config.repos_dir = Some(repos_dir);
+    s.config.github_api_url = forge_url;
+    s.config.github_self_logins = vec!["ak-bot".into()];
+    s.config.merge_poll_interval = Duration::ZERO;
+    s.config.push_webhook_grace = Duration::from_secs(600);
+    s.config
+        .static_credentials
+        .set("AK_CRED_GH_PUBLISH", "ghs_E2ePlanToken0123456789abcdef");
+    s.config
+        .static_credentials
+        .set("AK_CRED_GITHUB_DEV", "ghs_MergeToken0123456789abcdef");
+
+    // Emitimos webhooks de push propio mientras corre el verificador `github_checks` (E8-S7).
+    let push_pool = app.clone();
+    let push_task = tokio::spawn(async move {
+        loop {
+            let mut conn = push_pool.acquire().await.unwrap();
+            let ev = CanonicalEvent {
+                id: EventId::from_uuid(Uuid::now_v7()),
+                tenant_id: TenantId::INTERNAL,
+                source: EventSource::Github,
+                kind: EventKind::new("push"),
+                dedupe_key: DedupeKey::new(format!("github:push:{}", Uuid::now_v7())),
+                correlation_id: CorrelationId::from_uuid(Uuid::now_v7()),
+                occurred_at: chrono::Utc::now(),
+                subject: Subject {
+                    repo: Some("acme/api".into()),
+                    self_actor: true,
+                    ..Subject::default()
+                },
+                payload: json!({
+                    "ref": "refs/heads/main",
+                    "after": "1111111111111111111111111111111111111111",
+                }),
+                raw_ref: RawRef::new("github:delivery/push"),
+            };
+            let _ = events::append(&mut conn, &ev).await;
+            drop(conn);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    });
+
+    let issue_id = new_issue_with_repo(&app, "Feature desde akctl", "b", "acme/api").await;
+    let mut w = worker(&app, s.config).await;
+    w.set_repo_git_bin(wrapper.clone());
+    w.set_publish_git_bin(wrapper);
+
+    // Wake 1: crea PR #1, vincula `github:pr:acme/api#1` y pasa a `merging`.
+    let tick1 = w.tick().await.unwrap();
+    assert_eq!(tick1.runs.len(), 1);
+    assert_eq!(tick1.runs[0].issue_state, Some(IssueState::Merging));
+    assert_eq!(
+        tick1.runs[0].published_pr,
+        Some(PublishedPr::Created {
+            number: 1,
+            fingerprint: "github:pr:acme/api#1".to_owned(),
+        })
+    );
+
+    // Llega `pr_review.submitted` (changes_requested) para el PR #1 desde GitHub.
+    {
+        let mut conn = app.acquire().await.unwrap();
+        let review_ev = CanonicalEvent {
+            id: EventId::from_uuid(Uuid::now_v7()),
+            tenant_id: TenantId::INTERNAL,
+            source: EventSource::Github,
+            kind: EventKind::new("pr_review.submitted"),
+            dedupe_key: DedupeKey::new("github:delivery:review-1"),
+            correlation_id: CorrelationId::from_uuid(Uuid::now_v7()),
+            occurred_at: chrono::Utc::now(),
+            subject: Subject {
+                repo: Some("acme/api".into()),
+                pr: Some(1),
+                self_actor: false,
+                ..Subject::default()
+            },
+            payload: json!({
+                "state": "changes_requested",
+                "author": "mikel",
+                "body": "Agregar un test más",
+                "html_url": "https://github.com/acme/api/pull/1#pullrequestreview-1"
+            }),
+            raw_ref: RawRef::new("github:delivery/review-1"),
+        };
+        events::append(&mut conn, &review_ev).await.unwrap();
+    }
+
+    // Wake 2: el router asocia `pr_review.submitted` al MISMO issue (sin crear otro),
+    // `merge_step` reencola por evento pendiente y, una vez vencida la ventana de agrupación de
+    // revisiones, la segunda corrida reutiliza el PR #1.
+    let tick2 = w.tick().await.unwrap();
+    let run2 = if let Some(r) = tick2.runs.first() {
+        r.clone()
+    } else {
+        sqlx::query("UPDATE jobs SET not_before = NULL WHERE issue_id = $1 AND state = 'queued'")
+            .bind(issue_id.as_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let tick3 = w.tick().await.unwrap();
+        assert_eq!(tick3.runs.len(), 1);
+        tick3.runs[0].clone()
+    };
+    push_task.abort();
+
+    let total_issues: i64 = sqlx::query_scalar("SELECT count(*) FROM issues")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        total_issues, 1,
+        "el evento del PR debe asociarse al issue original y no crear otro"
+    );
+
+    assert_eq!(run2.issue_id, issue_id);
+    assert_eq!(
+        run2.published_pr,
+        Some(PublishedPr::Reused {
+            number: 1,
+            fingerprint: "github:pr:acme/api#1".to_owned(),
+        }),
+        "run2={run2:?}"
+    );
+    // `POST /pulls` se llamó una sola vez en toda la vida del issue.
+    assert_eq!(forge.lock().unwrap().post_count, 1);
+
+    let mut conn = app.acquire().await.unwrap();
+    let fps = issues::list_fingerprints(&mut conn, issue_id)
+        .await
+        .unwrap();
+    assert_eq!(fps.len(), 1);
+
+    let review_linked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM issue_events ie
+         JOIN events e ON e.id = ie.event_id
+         WHERE ie.issue_id = $1 AND e.kind = 'pr_review.submitted'",
+    )
+    .bind(issue_id.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(review_linked, 1);
+
+    // El veredicto del segundo wake informa `pr_action = "reused"`.
+    let check = run2
+        .verdict
+        .as_ref()
+        .unwrap()
+        .checks
+        .iter()
+        .find(|c| c.name == "publish")
+        .unwrap();
+    assert_eq!(check.evidence["pr"], 1);
+    assert_eq!(check.evidence["pr_action"], "reused");
+}

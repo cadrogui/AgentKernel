@@ -216,12 +216,14 @@ async fn block_verification_push_failed_rejects_repo_mismatch_and_already_publis
             commit,
             "non_fast_forward",
             1,
+            None,
         )
         .await
         .unwrap_err();
     assert!(err.to_string().contains("workspace_repo"), "{err}");
 
-    // 2. Una vez registrado `published_commit`, `block_verification_push_failed` se rechaza.
+    // 2. Una vez registrado `published_commit`, `block_verification_push_failed` se rechaza para
+    //    motivos que no empiezan con `pr_`.
     {
         let mut conn = app.acquire().await.unwrap();
         assert!(
@@ -239,6 +241,7 @@ async fn block_verification_push_failed_rejects_repo_mismatch_and_already_publis
             commit,
             "non_fast_forward",
             1,
+            None,
         )
         .await
         .unwrap_err();
@@ -296,6 +299,7 @@ async fn block_verification_push_failed_contract_guards_breaker_and_reopen(pool:
                 commit,
                 "non_fast_forward",
                 1,
+                None,
             )
             .await
             .is_err()
@@ -326,6 +330,7 @@ async fn block_verification_push_failed_contract_guards_breaker_and_reopen(pool:
                 "bad-sha",
                 "non_fast_forward",
                 1,
+                None,
             )
             .await,
         Err(SchedulerError::InvalidArgument {
@@ -343,6 +348,7 @@ async fn block_verification_push_failed_contract_guards_breaker_and_reopen(pool:
                 commit,
                 "BAD REASON!",
                 1,
+                None,
             )
             .await,
         Err(SchedulerError::InvalidArgument {
@@ -362,6 +368,7 @@ async fn block_verification_push_failed_contract_guards_breaker_and_reopen(pool:
             commit,
             "non_fast_forward",
             1,
+            None,
         )
         .await
         .unwrap();
@@ -378,6 +385,7 @@ async fn block_verification_push_failed_contract_guards_breaker_and_reopen(pool:
                 commit,
                 "non_fast_forward",
                 1,
+                None,
             )
             .await,
         Err(SchedulerError::VerificationLost { .. })
@@ -468,4 +476,141 @@ async fn block_verification_push_failed_contract_guards_breaker_and_reopen(pool:
     .await
     .unwrap();
     assert_eq!(reopened, IssueState::Queued);
+}
+
+/// T-17b: la redefinición de `block_verification_push_failed` admite bloquear con
+/// `runs.published_commit` ya registrado únicamente cuando el motivo empieza con `pr_` y el
+/// commit coincide, incluyendo `pr` en el payload de `repo.push_failed` si se conoce.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn block_verification_push_failed_allows_pr_reason_after_published_commit(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let sched = scheduler_with_tight_breaker(app.clone());
+    let (issue_id, run_id) = setup_verifying_issue(&app, &sched).await;
+    let commit = "1234567890abcdef1234567890abcdef12345678";
+    let other_commit = "fedcba9876543210fedcba9876543210fedcba98";
+    let fail_verdict = serde_json::json!({
+        "passed": false,
+        "checks": [{
+            "name": "publish",
+            "kind": "publish",
+            "passed": false,
+            "reason": "push_failed",
+            "evidence": {
+                "repo": "acme/api",
+                "branch": format!("ak/issue-{issue_id}"),
+                "commit": commit,
+                "error": "pr_fingerprint_in_use",
+                "pr": 42,
+                "attempts": 1
+            }
+        }]
+    });
+
+    // Registrar `published_commit` primero (simula un `push` ya exitoso).
+    {
+        let mut conn = app.acquire().await.unwrap();
+        assert!(
+            runs::record_published_commit(&mut conn, run_id, "w1", commit)
+                .await
+                .unwrap()
+        );
+    }
+
+    // 1. Motivo que NO empieza con `pr_` (aunque empiece con `pr`) sigue rechazado.
+    let err = sched
+        .block_verification_push_failed(
+            run_id,
+            issue_id,
+            &fail_verdict,
+            "acme/api",
+            commit,
+            "prx_fake",
+            1,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("published_commit"), "{err}");
+
+    // 2. Motivo `pr_*` con commit distinto a `published_commit` se rechaza.
+    let err = sched
+        .block_verification_push_failed(
+            run_id,
+            issue_id,
+            &fail_verdict,
+            "acme/api",
+            other_commit,
+            "pr_open_failed",
+            1,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("published_commit"), "{err}");
+
+    // 3. `pr_number = Some(0)` se rechaza en Rust; `pr_number` con motivo no `pr_*` en SQL.
+    assert!(matches!(
+        sched
+            .block_verification_push_failed(
+                run_id,
+                issue_id,
+                &fail_verdict,
+                "acme/api",
+                commit,
+                "pr_open_failed",
+                1,
+                Some(0),
+            )
+            .await,
+        Err(SchedulerError::InvalidArgument {
+            field: "pr_number",
+            ..
+        })
+    ));
+    let err = sched
+        .block_verification_push_failed(
+            run_id,
+            issue_id,
+            &fail_verdict,
+            "acme/api",
+            commit,
+            "non_fast_forward",
+            1,
+            Some(42),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("pr_number"), "{err}");
+
+    // 4. Motivo `pr_*` con commit coincidente y `pr_number = Some(42)` bloquea y emite evento.
+    let state = sched
+        .block_verification_push_failed(
+            run_id,
+            issue_id,
+            &fail_verdict,
+            "acme/api",
+            commit,
+            "pr_fingerprint_in_use",
+            1,
+            Some(42),
+        )
+        .await
+        .unwrap();
+    assert_eq!(state, IssueState::Blocked);
+
+    let mut conn = app.acquire().await.unwrap();
+    let stored = issues::get(&mut conn, issue_id).await.unwrap().unwrap();
+    assert_eq!(stored.state, IssueState::Blocked);
+    assert_eq!(stored.block_reason, Some(BlockReason::PushFailed));
+
+    let payload: serde_json::Value = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE kind = 'repo.push_failed' AND dedupe_key = $1",
+    )
+    .bind(format!("repo.push_failed:{run_id}"))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(payload["reason"], "pr_fingerprint_in_use");
+    assert_eq!(payload["pr"], 42);
+    assert_eq!(payload["commit"], commit);
 }

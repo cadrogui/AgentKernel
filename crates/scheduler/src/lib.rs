@@ -800,6 +800,7 @@ impl Scheduler {
         commit: &str,
         reason: &str,
         attempts: u32,
+        pr_number: Option<u64>,
     ) -> Result<IssueState, SchedulerError> {
         if !ak_domain::is_safe_project_field(repo) {
             return Err(SchedulerError::InvalidArgument {
@@ -824,6 +825,21 @@ impl Scheduler {
                 field: "attempts",
                 value: attempts.to_string(),
             })?;
+        let pr_i64 = match pr_number {
+            None => None,
+            Some(0) => {
+                return Err(SchedulerError::InvalidArgument {
+                    field: "pr_number",
+                    value: "0".to_owned(),
+                });
+            }
+            Some(n) => Some(
+                i64::try_from(n).map_err(|_| SchedulerError::InvalidArgument {
+                    field: "pr_number",
+                    value: n.to_string(),
+                })?,
+            ),
+        };
         let mut tx = self.pool.begin().await?;
         if !verifications::block_for_push_failed(
             &mut tx,
@@ -834,6 +850,7 @@ impl Scheduler {
             commit,
             reason,
             attempts_i32,
+            pr_i64,
         )
         .await?
         {
