@@ -669,7 +669,9 @@ fn map_platform_halt_sqlstate(code: Option<&str>, message: &str) -> Option<ApiEr
     }
 }
 
-fn map_platform_halt_db(err: StoreError) -> ApiError {
+/// Convierte el error SQL real de `halt_platform_with_key` / `resume_platform_with_key` en
+/// `ApiError`. Pública para que los tests de integración la aten a los errores reales de Postgres.
+pub fn map_platform_halt_db(err: StoreError) -> ApiError {
     if let StoreError::Db(ref db) = err
         && let Some(db_err) = db.as_database_error()
         && let Some(mapped) = map_platform_halt_sqlstate(db_err.code().as_deref(), db_err.message())

@@ -4097,3 +4097,140 @@ async fn platform_halt_and_resume_via_api_and_metrics(pool: PgPool) {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {text}");
     }
 }
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn platform_halt_db_error_mapping_matches_real_sql(pool: PgPool) {
+    use ak_api::control::map_platform_halt_db;
+    use ak_store::{StoreError, platform_halts};
+    use axum::response::IntoResponse;
+
+    let app = app_pool(&pool).await;
+    let admin = admin_pool(&pool).await;
+    let op_options = ak_store::operator_options_for(&pool.connect_options()).unwrap();
+    let operator = ak_store::connect_with(op_options, 2).await.unwrap();
+    let tenant = TenantId::from_uuid(Uuid::now_v7());
+
+    let create_key = |owner: &'static str, scopes: &'static [Scope]| {
+        let admin = admin.clone();
+        async move {
+            let generated = ak_api::generate_key().unwrap();
+            let mut conn = admin.acquire().await.unwrap();
+            api_keys::create(
+                &mut conn,
+                &api_keys::NewApiKey {
+                    tenant_id: tenant,
+                    prefix: generated.prefix.clone(),
+                    secret_sha256: generated.secret_sha256,
+                    owner: owner.to_owned(),
+                    label: "t12-r2".to_owned(),
+                    scopes: scopes.iter().map(|s| s.as_str().to_owned()).collect(),
+                },
+            )
+            .await
+            .unwrap();
+            let secret = generated
+                .token
+                .expose()
+                .rsplit_once('_')
+                .unwrap()
+                .1
+                .to_owned();
+            (generated.prefix, secret)
+        }
+    };
+
+    let (op_prefix, op_secret) = create_key("mikel", &[Scope::Read, Scope::Operate]).await;
+    let (rev_prefix, rev_secret) = create_key("mikel", &[Scope::Read, Scope::Operate]).await;
+    let (read_prefix, read_secret) = create_key("lector", &[Scope::Read]).await;
+
+    {
+        let mut admin_conn = admin.acquire().await.unwrap();
+        assert!(
+            api_keys::revoke(&mut admin_conn, &rev_prefix, "mikel")
+                .await
+                .unwrap()
+        );
+    }
+
+    let via = json!({});
+    let mut op_conn = operator.acquire().await.unwrap();
+    let mut app_conn = app.acquire().await.unwrap();
+
+    // Secreto equivocado → 401; key revocada → 401; sin scope operate → 403.
+    let cases = [
+        (
+            "secreto equivocado",
+            op_prefix.as_str(),
+            "secreto_equivocado",
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "key revocada",
+            rev_prefix.as_str(),
+            rev_secret.as_str(),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "sin scope operate",
+            read_prefix.as_str(),
+            read_secret.as_str(),
+            StatusCode::FORBIDDEN,
+        ),
+    ];
+
+    for (label, prefix, secret, expected) in cases {
+        let halt_err = platform_halts::halt_with_key(&mut op_conn, prefix, secret, "motivo", &via)
+            .await
+            .expect_err(label);
+        assert_eq!(
+            map_platform_halt_db(halt_err).into_response().status(),
+            expected,
+            "halt_with_key ({label})"
+        );
+
+        let resume_err =
+            platform_halts::resume_with_key(&mut op_conn, prefix, secret, Some("motivo"), &via)
+                .await
+                .expect_err(label);
+        assert_eq!(
+            map_platform_halt_db(resume_err).into_response().status(),
+            expected,
+            "resume_with_key ({label})"
+        );
+    }
+
+    // Un 42501 que NO viene de la función (p. ej. conexión sin EXECUTE sobre la función) sigue
+    // siendo 500 interno, nunca 401 ni 403.
+    let assert_42501_internal = |err: StoreError, label: &str| {
+        let code = match &err {
+            StoreError::Db(db) => db
+                .as_database_error()
+                .and_then(|d| d.code())
+                .map(|c| c.into_owned()),
+            _ => None,
+        };
+        assert_eq!(code.as_deref(), Some("42501"), "{label}: esperaba 42501");
+        assert_eq!(
+            map_platform_halt_db(err).into_response().status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{label}: un 42501 ajeno a la función debe ser 500"
+        );
+    };
+
+    let halt_perm_err =
+        platform_halts::halt_with_key(&mut app_conn, &op_prefix, &op_secret, "motivo", &via)
+            .await
+            .expect_err("agentkernel_app no puede ejecutar halt_platform_with_key");
+    assert_42501_internal(halt_perm_err, "halt_with_key sin EXECUTE");
+
+    let resume_perm_err = platform_halts::resume_with_key(
+        &mut app_conn,
+        &op_prefix,
+        &op_secret,
+        Some("motivo"),
+        &via,
+    )
+    .await
+    .expect_err("agentkernel_app no puede ejecutar resume_platform_with_key");
+    assert_42501_internal(resume_perm_err, "resume_with_key sin EXECUTE");
+}

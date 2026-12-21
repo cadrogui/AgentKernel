@@ -224,8 +224,8 @@ Gasta la suscripción del usuario. Pasos, en orden:
 1. Un rol real revisado por un humano en `roles/<rol>.toml` (copiar `roles/demo.toml.example`; invariante 7, CODEOWNERS). Sin roles el worker no arranca.
 2. Token de la suscripción: correr una vez `claude setup-token` y guardarlo en `~/.config/agentkernel/claude.env` (fuera del repo, permisos `0600`, con una sola línea `CLAUDE_TOKEN=<token>`; asegurarse de pegarlo en una sola línea porque la terminal puede partirlo en dos al copiarlo). Como alternativa, se puede guardar en el llavero de macOS con el nombre de servicio `ak-claude-token`. **Es una credencial (invariante 5): nunca en argv, logs, issues ni commits.** El worker no usa el `HOME` del usuario: cada corrida tiene uno vacío, así que el login llega solo por `CLAUDE_CODE_OAUTH_TOKEN` declarado en `AK_AGENT_ENV`. Al arrancar, el worker corre `claude auth status --json` con un `HOME` aislado y exige `authMethod` `oauth_token` (o `claude.ai`); si no, aborta.
 3. Tabla de precios aprobada (`policies/prices.toml`, aprobada en D3 el 2026-10-16) y sin cambios sin commitear, para que `AK_PRICE_VERSION` coincida con la tabla usada.
-4. Preparar la imagen y la red del sandbox, y comprobar los requisitos previos (debe salir con 0): `just sandbox-build`, `just sandbox-net up` y `just preflight-real-run`.
-5. Lanzar con un tope bajo, la base migrada (`just migrate`, sin `AK_ADMIN_DATABASE_URL` en el entorno) y la ruta explícita del binario fijado en `infra/versions.toml`:
+4. Preparar la imagen y la red del sandbox, y comprobar los requisitos previos (debe salir con 0): `just sandbox-build`, `just sandbox-net up` y `just preflight-real-run` (con `AK_OPERATOR_DATABASE_URL` definida para `ak-server`, `akctl` y el chequeo).
+5. Lanzar con un tope bajo, la base migrada (`just migrate`, sin `AK_ADMIN_DATABASE_URL` ni `AK_OPERATOR_DATABASE_URL` en el entorno: `ak-worker` aborta si ve cualquiera de las dos, así que lanzalo con `env -u AK_OPERATOR_DATABASE_URL`) y la ruta explícita del binario fijado en `infra/versions.toml`:
 
 ```bash
 # El token se carga desde el archivo fuera del repo, sin escribirlo en argv ni en el historial.
