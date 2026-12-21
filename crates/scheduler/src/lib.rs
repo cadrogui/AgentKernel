@@ -729,6 +729,59 @@ impl Scheduler {
         Ok(IssueState::Queued)
     }
 
+    /// Bloquea una verificación viva cuando el escaneo previo a publicar detecta secretos o
+    /// `.home` en la raíz de la rama (T-14, ADR-0074 §5.2, H53).
+    ///
+    /// En una sola transacción (vía `block_verification_secret_detected` SECURITY DEFINER):
+    /// consume el lease de verificación, guarda el veredicto en `verifications`, pasa el issue
+    /// `verifying → blocked` con `block_reason = secret_detected`, fija `runs.progressed = false`
+    /// y emite `repo.secret_detected` sin contenido del secreto. No dispara el breaker: la corrida
+    /// ya cerró `finished` en `finish()` y el issue bloqueado no vuelve a despertar sin reapertura
+    /// humana (mismo criterio que `complete_tool_job_save_failed`, T-09d).
+    pub async fn block_verification_secret_detected(
+        &self,
+        run_id: RunId,
+        issue_id: IssueId,
+        verdict: &serde_json::Value,
+        repo: &str,
+        classes: &[String],
+        total_findings: usize,
+    ) -> Result<IssueState, SchedulerError> {
+        if !ak_domain::is_safe_project_field(repo) {
+            return Err(SchedulerError::InvalidArgument {
+                field: "repo",
+                value: repo.to_owned(),
+            });
+        }
+        if classes.is_empty()
+            || classes.len() > 32
+            || !classes.iter().all(|c| is_valid_repo_save_code(c))
+        {
+            return Err(SchedulerError::InvalidArgument {
+                field: "classes",
+                value: format!("{} clases", classes.len()),
+            });
+        }
+        let total = i32::try_from(total_findings)
+            .ok()
+            .filter(|&n| n >= 1)
+            .ok_or_else(|| SchedulerError::InvalidArgument {
+                field: "total_findings",
+                value: total_findings.to_string(),
+            })?;
+        let mut tx = self.pool.begin().await?;
+        if !verifications::block_for_secret_detected(
+            &mut tx, run_id, issue_id, verdict, repo, classes, total,
+        )
+        .await?
+        {
+            tx.rollback().await?;
+            return Err(SchedulerError::VerificationLost { run_id });
+        }
+        tx.commit().await?;
+        Ok(IssueState::Blocked)
+    }
+
     async fn passed_in(
         &self,
         mut tx: sqlx::Transaction<'_, sqlx::Postgres>,

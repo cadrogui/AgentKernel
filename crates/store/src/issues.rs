@@ -42,6 +42,9 @@ pub enum BlockReason {
     RepoUnavailable,
     /// No se pudo guardar la rama del issue al espejo al cerrar una corrida (T-09b, ADR-0074 §4).
     RepoSaveFailed,
+    /// El escaneo previo a publicar detectó secretos o `.home` en la raíz de la rama (T-14,
+    /// ADR-0074 §5.2, H53). Solo lo fija la base (`block_verification_secret_detected`).
+    SecretDetected,
 }
 
 impl BlockReason {
@@ -60,6 +63,7 @@ impl BlockReason {
             Self::ModelUnavailable => "model_unavailable",
             Self::RepoUnavailable => "repo_unavailable",
             Self::RepoSaveFailed => "repo_save_failed",
+            Self::SecretDetected => "secret_detected",
         }
     }
 
@@ -78,6 +82,7 @@ impl BlockReason {
             "model_unavailable" => Self::ModelUnavailable,
             "repo_unavailable" => Self::RepoUnavailable,
             "repo_save_failed" => Self::RepoSaveFailed,
+            "secret_detected" => Self::SecretDetected,
             _ => {
                 return Err(StoreError::Corrupt {
                     column: "block_reason",
@@ -453,6 +458,11 @@ pub async fn apply(
     if issue.state == IssueState::Verifying && event == IssueEvent::ReleaseLease {
         return Err(StoreError::Invalid(
             "salir de verifying por parada es de verifications::abort_for_halt",
+        ));
+    }
+    if issue.state == IssueState::Verifying && event == IssueEvent::Block {
+        return Err(StoreError::Invalid(
+            "bloquear desde verifying es de verifications::block_for_secret_detected",
         ));
     }
     let event = enforce_caps(&issue, event);

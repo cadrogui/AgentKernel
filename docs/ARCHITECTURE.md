@@ -228,7 +228,7 @@ stateDiagram-v2
   verifying --> done: verificadores ok
   verifying --> queued: falla recuperable, eventos nuevos durante la corrida o parada de emergencia (ReleaseLease, ADR-0075)
   verifying --> failed: intentos agotados
-  verifying --> blocked: reentradas por eventos pendientes agotadas
+  verifying --> blocked: reentradas por eventos pendientes agotadas o secreto detectado antes de publicar (Block, ADR-0074 §5.2)
   verifying --> merging: verificadores ok y el rol mergea solo (E8-S5)
   merging --> done: la forja confirma el merge (pr.closed con merged)
   merging --> blocked: PDP niega, forja rechaza, PR cerrado sin merge o sin confirmación

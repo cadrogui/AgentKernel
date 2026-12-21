@@ -131,6 +131,12 @@ pub enum FailReason {
     /// El entregable de auditoría (`hallazgos.json` / `report`) falta, no cumple el formato v1 o
     /// cita archivos o líneas inexistentes (ADR-0042).
     InvalidFindings,
+    /// El escaneo previo a publicar detectó secretos o una entrada `.home` en la raíz de la rama
+    /// del issue (T-14, ADR-0074 §5.2, H53).
+    SecretDetected,
+    /// El escaneo previo a publicar no pudo completarse (binario no escaneable, tope superado,
+    /// plazo vencido o error de `git`): falla cerrado (T-14, ADR-0074 §5.2).
+    SecretScanFailed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

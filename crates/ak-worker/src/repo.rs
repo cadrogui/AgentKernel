@@ -19,10 +19,13 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use ak_domain::{IssueId, RunId};
+use ak_drivers::CancelFlag;
 use ak_policy::repos::{RepoEntry, RepoOrigin};
 use rustix::process::{Pid, test_kill_process_group};
 use uuid::Uuid;
@@ -1012,6 +1015,25 @@ pub(crate) fn acquire_repo_lock(
     timeout: Duration,
     deadline: Instant,
 ) -> Result<File, RepoMirrorError> {
+    match acquire_repo_lock_cancellable(lock_path, repo, timeout, deadline, None) {
+        Ok(file) => Ok(file),
+        Err(StreamGitError::Mirror(err)) => Err(err),
+        Err(StreamGitError::Cancelled | StreamGitError::Consumer(())) => {
+            unreachable!("sin cancelación ni consumidor")
+        }
+    }
+}
+
+pub(crate) fn acquire_repo_lock_cancellable(
+    lock_path: &Path,
+    repo: &str,
+    timeout: Duration,
+    deadline: Instant,
+    cancel: Option<&CancelFlag>,
+) -> Result<File, StreamGitError<()>> {
+    if cancel.is_some_and(CancelFlag::is_cancelled) {
+        return Err(StreamGitError::Cancelled);
+    }
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -1019,30 +1041,35 @@ pub(crate) fn acquire_repo_lock(
         .write(true)
         .mode(0o600)
         .open(lock_path)
-        .map_err(|source| RepoMirrorError::Io {
-            operation: "open_lock",
-            source,
+        .map_err(|source| {
+            StreamGitError::Mirror(RepoMirrorError::Io {
+                operation: "open_lock",
+                source,
+            })
         })?;
 
     loop {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(StreamGitError::Cancelled);
+        }
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(TryLockError::WouldBlock) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    return Err(RepoMirrorError::LockTimeout {
+                    return Err(StreamGitError::Mirror(RepoMirrorError::LockTimeout {
                         repo: repo.to_owned(),
                         timeout,
-                    });
+                    }));
                 }
                 let remaining = deadline.saturating_duration_since(now);
                 thread::sleep(LOCK_POLL_INTERVAL.min(remaining));
             }
             Err(TryLockError::Error(source)) => {
-                return Err(RepoMirrorError::Io {
+                return Err(StreamGitError::Mirror(RepoMirrorError::Io {
                     operation: "lock",
                     source,
-                });
+                }));
             }
         }
     }
@@ -1051,6 +1078,49 @@ pub(crate) fn acquire_repo_lock(
 pub(crate) struct GitOutput {
     pub stdout: Vec<u8>,
     pub stdout_truncated: bool,
+}
+
+pub(crate) enum StreamGitError<E> {
+    Mirror(RepoMirrorError),
+    Cancelled,
+    Consumer(E),
+}
+
+fn hardened_git_command(
+    git_bin: &Path,
+    allow_protocol: &str,
+    extra_env: &[(&str, &OsStr)],
+    args: &[&OsStr],
+) -> Command {
+    let mut cmd = Command::new(git_bin);
+    cmd.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GIT_ALLOW_PROTOCOL", allow_protocol);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+
+    cmd.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "credential.helper=",
+    ]);
+    cmd.args(args);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    // Grupo propio para matar también ayudantes (`git-remote-https`) si vence el plazo.
+    cmd.process_group(0);
+    cmd
 }
 
 fn run_git(
@@ -1089,34 +1159,7 @@ pub(crate) fn run_git_bytes(
         return Err(RepoMirrorError::Timeout { operation, timeout });
     }
 
-    let mut cmd = Command::new(git_bin);
-    cmd.env_clear();
-    if let Some(path) = std::env::var_os("PATH") {
-        cmd.env("PATH", path);
-    }
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1");
-    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
-    cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
-    cmd.env("GIT_ALLOW_PROTOCOL", allow_protocol);
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-
-    cmd.args([
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "credential.helper=",
-    ]);
-    cmd.args(args);
-    cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    // Grupo propio para matar también ayudantes (`git-remote-https`) si vence el plazo.
-    cmd.process_group(0);
+    let mut cmd = hardened_git_command(git_bin, allow_protocol, extra_env, args);
 
     let mut child = cmd
         .spawn()
@@ -1184,6 +1227,141 @@ pub(crate) fn run_git_bytes(
         stdout: stdout_bytes,
         stdout_truncated,
     })
+}
+
+/// Ejecuta `git` endurecido consumiendo su `stdout` en flujo desde un hilo lector, con corte
+/// inmediato si el consumidor aborta (p. ej. tope superado), si se activa `cancel` o si vence
+/// `deadline`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_git_stream<T, E, F>(
+    git_bin: &Path,
+    operation: &'static str,
+    allow_protocol: &str,
+    extra_env: &[(&str, &OsStr)],
+    args: &[&OsStr],
+    timeout: Duration,
+    deadline: Instant,
+    cancel: Option<&CancelFlag>,
+    consumer: F,
+) -> Result<T, StreamGitError<E>>
+where
+    T: Send + 'static,
+    E: Send + 'static,
+    F: FnOnce(std::process::ChildStdout) -> Result<T, E> + Send + 'static,
+{
+    if cancel.is_some_and(CancelFlag::is_cancelled) {
+        return Err(StreamGitError::Cancelled);
+    }
+    if Instant::now() >= deadline {
+        return Err(StreamGitError::Mirror(RepoMirrorError::Timeout {
+            operation,
+            timeout,
+        }));
+    }
+
+    let mut cmd = hardened_git_command(git_bin, allow_protocol, extra_env, args);
+    let mut child = cmd
+        .spawn()
+        .map_err(|source| StreamGitError::Mirror(RepoMirrorError::Io { operation, source }))?;
+    let pgid = i32::try_from(child.id()).unwrap_or(0);
+
+    let abort_early = Arc::new(AtomicBool::new(false));
+    let abort_flag = Arc::clone(&abort_early);
+    let stdout_pipe = child.stdout.take().ok_or_else(|| {
+        kill_group_and_reap(&mut child, pgid);
+        StreamGitError::Mirror(RepoMirrorError::Io {
+            operation,
+            source: std::io::Error::other("stdout pipe ausente"),
+        })
+    })?;
+    let stdout_reader = thread::spawn(move || {
+        let res = consumer(stdout_pipe);
+        if res.is_err() {
+            abort_flag.store(true, Ordering::Release);
+        }
+        res
+    });
+    let stderr_reader = child
+        .stderr
+        .take()
+        .map(|pipe| thread::spawn(move || read_tail(pipe, MAX_STDERR_BYTES * 2)));
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if abort_early.load(Ordering::Acquire) {
+                    kill_group_and_reap(&mut child, pgid);
+                    let consumer_res = stdout_reader.join();
+                    if let Some(h) = stderr_reader {
+                        let _ = h.join();
+                    }
+                    return match consumer_res {
+                        Ok(Err(err)) => Err(StreamGitError::Consumer(err)),
+                        Ok(Ok(val)) => Ok(val),
+                        Err(_) => Err(StreamGitError::Mirror(RepoMirrorError::Io {
+                            operation,
+                            source: std::io::Error::other("pánico en el lector de stdout"),
+                        })),
+                    };
+                }
+                if cancel.is_some_and(CancelFlag::is_cancelled) {
+                    kill_group_and_reap(&mut child, pgid);
+                    let _ = stdout_reader.join();
+                    if let Some(h) = stderr_reader {
+                        let _ = h.join();
+                    }
+                    return Err(StreamGitError::Cancelled);
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    kill_group_and_reap(&mut child, pgid);
+                    let _ = stdout_reader.join();
+                    if let Some(h) = stderr_reader {
+                        let _ = h.join();
+                    }
+                    return Err(StreamGitError::Mirror(RepoMirrorError::Timeout {
+                        operation,
+                        timeout,
+                    }));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(PROCESS_POLL_INTERVAL.min(remaining));
+            }
+            Err(source) => {
+                kill_group_and_reap(&mut child, pgid);
+                let _ = stdout_reader.join();
+                if let Some(h) = stderr_reader {
+                    let _ = h.join();
+                }
+                return Err(StreamGitError::Mirror(RepoMirrorError::Io {
+                    operation,
+                    source,
+                }));
+            }
+        }
+    };
+
+    ak_drivers::kill_group(pgid);
+    let consumer_res = stdout_reader.join().map_err(|_| {
+        StreamGitError::Mirror(RepoMirrorError::Io {
+            operation,
+            source: std::io::Error::other("pánico en el lector de stdout"),
+        })
+    })?;
+    let stderr_bytes = stderr_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    let value = consumer_res.map_err(StreamGitError::Consumer)?;
+    if !status.success() {
+        return Err(StreamGitError::Mirror(RepoMirrorError::GitFailed {
+            operation,
+            exit_code: status.code(),
+            stderr: tail_stderr(&stderr_bytes),
+        }));
+    }
+    Ok(value)
 }
 
 fn kill_group_and_reap(child: &mut std::process::Child, pgid: i32) {

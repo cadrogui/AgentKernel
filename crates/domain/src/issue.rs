@@ -70,9 +70,9 @@ pub enum IssueEvent {
     Reset,
     /// blocked → queued: un humano reabre.
     Reopen,
-    /// leased | awaiting_tool → blocked: cancelación humana, lease agotado o falla al guardar la
-    /// rama del issue (ADR-0014, E2-S3, ADR-0074 §4); hace falta un humano para seguir. Re-encolar
-    /// despertaría a un agente sin trabajo nuevo o perdería lo escrito en el clon.
+    /// leased | verifying | awaiting_tool → blocked: cancelación humana, lease agotado, falla al
+    /// guardar la rama del issue o secreto detectado antes de publicar (ADR-0014, E2-S3, ADR-0074
+    /// §4 y §5.2–5.3); hace falta un humano para seguir.
     Block,
     /// leased → awaiting_tool: la corrida terminó delegando una herramienta larga al sandbox
     /// (E3-S4, ADR-0057).
@@ -184,9 +184,10 @@ impl StateMachine for IssueState {
                 | Done | Failed => None,
             },
             IssueEvent::Block => match self {
-                Leased | AwaitingTool => Some(Blocked),
-                Open | Queued | Verifying | WaitingApproval | Blocked | Paused | Merging | Done
-                | Failed => None,
+                Leased | Verifying | AwaitingTool => Some(Blocked),
+                Open | Queued | WaitingApproval | Blocked | Paused | Merging | Done | Failed => {
+                    None
+                }
             },
             IssueEvent::RequestTool => match self {
                 Leased => Some(AwaitingTool),

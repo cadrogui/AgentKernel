@@ -233,6 +233,41 @@ pub async fn abort_for_halt(
     Ok(aborted)
 }
 
+/// Bloquea un issue en `verifying` cuando el escaneo previo a publicar encontró secretos o `.home`
+/// en la raíz (T-14, ADR-0074 §5.2): valida la transición de dominio `Verifying → Blocked` por
+/// `IssueEvent::Block` y ejecuta `block_verification_secret_detected` (SECURITY DEFINER), que en
+/// una sola transacción consume el lease de verificación, escribe el veredicto en `verifications`,
+/// bloquea el issue con `block_reason = 'secret_detected'`, fija `runs.progressed = false` y emite
+/// `repo.secret_detected` sin contenido del secreto.
+///
+/// Devuelve `false` si el lease de verificación ya no existía (el reaper lo cerró antes).
+pub async fn block_for_secret_detected(
+    conn: &mut PgConnection,
+    run_id: RunId,
+    issue_id: IssueId,
+    verdict: &serde_json::Value,
+    repo: &str,
+    classes: &[String],
+    total_findings: i32,
+) -> Result<bool, StoreError> {
+    let issue = issues::get_for_update(conn, issue_id).await?;
+    if issue.state == IssueState::Verifying {
+        let next = issue.state.apply(IssueEvent::Block)?;
+        debug_assert_eq!(next, IssueState::Blocked);
+    }
+    let blocked: bool =
+        sqlx::query_scalar("SELECT block_verification_secret_detected($1, $2, $3, $4, $5, $6)")
+            .bind(run_id.as_uuid())
+            .bind(issue_id.as_uuid())
+            .bind(verdict)
+            .bind(repo)
+            .bind(classes)
+            .bind(total_findings)
+            .fetch_one(&mut *conn)
+            .await?;
+    Ok(blocked)
+}
+
 /// Verificación trabada: issue en `verifying` cuya última corrida terminó sin veredicto y
 /// cuyo lease venció antes de `cutoff` (o no tiene lease y terminó antes de `cutoff`).
 #[derive(Debug, Clone, PartialEq, Eq)]
