@@ -145,6 +145,7 @@ async fn start_mock(state: Shared) -> String {
 
     let app = axum::Router::new()
         .route("/repos/{o}/{r}/pulls", get(list_pulls).post(create_pull))
+        .route("/repos/{o}/{r}/commits/{sha}/pulls", get(list_pulls))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -585,4 +586,39 @@ async fn forbidden_403_rate_limit_signals_are_transient_others_permanent() {
         .unwrap_err();
     assert_eq!(err, ForgeCallError::Forbidden);
     assert!(!err.is_transient());
+}
+
+/// T-18b H3: `open_prs_for_commit` acepta solo PRs abiertos cuya cabeza está en el mismo repo
+/// (sin distinguir mayúsculas) y descarta PRs de forks o sin `head.repo`.
+#[tokio::test]
+async fn open_prs_for_commit_requires_same_head_repo() {
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let url = start_mock(Arc::clone(&state)).await;
+    let forge = GithubForge::new(&url).unwrap();
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+
+    state.lock().unwrap().get_prs = vec![
+        pr_entry(10, "open", "ak/issue-1", "main", "Acme/Api"),
+        pr_entry(11, "open", "fork-branch", "main", "otro/api"),
+        json!({
+            "number": 12,
+            "state": "open",
+            "head": { "ref": "deleted-fork", "sha": sha, "repo": null },
+            "base": { "ref": "main", "sha": "fedcba9876543210fedcba9876543210fedcba98" }
+        }),
+        json!({
+            "number": 13,
+            "state": "open",
+            "head": { "ref": "missing-repo", "sha": sha },
+            "base": { "ref": "main", "sha": "fedcba9876543210fedcba9876543210fedcba98" }
+        }),
+        pr_entry(14, "closed", "ak/issue-1", "main", "acme/api"),
+    ];
+
+    let found = forge
+        .open_prs_for_commit("acme/api", sha, Some(TOKEN))
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].number, 10);
 }

@@ -1802,8 +1802,10 @@ async fn managed_repo_without_publish_credential_fails_ci_immediately(pool: PgPo
     assert_eq!(ci.evidence["repo"], "acme/api");
 }
 
-/// 14. T-18b: un `push` de la plataforma para OTRO issue del mismo repo durante la corrida no
-/// vuelve ambiguo el CI ni rompe el `diff` de esta corrida.
+/// 14. T-18b: en una corrida gestionada, un `push` de la plataforma para OTRO issue del mismo repo
+/// durante la corrida no rompe el `diff` (que lee `agent_push_commits`) y el CI verifica el
+/// `published_commit` propio de esta corrida. El caso donde el CI sí consulta `agent_pushes`
+/// (corrida no gestionada) se prueba en `unmanaged_ci_ignores_platform_push_from_neighbor_managed_issue`.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn platform_push_for_another_issue_does_not_affect_ci_or_diff(pool: PgPool) {
     let tmp = TempDir::new().unwrap();
@@ -2029,4 +2031,232 @@ async fn agent_own_push_to_managed_repo_is_still_checked_by_diff(pool: PgPool) {
     assert_eq!(diff.reason, Some(FailReason::DiffUnavailable));
     assert_eq!(diff.evidence["error"], "pushed_commit_missing");
     assert_eq!(diff.evidence["pushed"], json!([rogue_sha]));
+}
+
+/// 16. T-18b H5: corrida **no gestionada** (sin `workspace_repo`) con CI sobre `acme/api` donde
+/// el agente empuja con su propia credencial (`agent_sha`), mientras llega dentro de la ventana el
+/// webhook del `push` de la plataforma de un issue vecino gestionado del mismo repo
+/// (`other_published_sha`). El CI pasa por `agent_pushes`, no se vuelve ambiguo y verifica
+/// `agent_sha` cerrando en `done`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn unmanaged_ci_ignores_platform_push_from_neighbor_managed_issue(pool: PgPool) {
+    let tmp = TempDir::new().unwrap();
+    let (bare_remote, _) = init_bare_remote(tmp.path());
+    let wrapper = write_https_git_wrapper(tmp.path(), &bare_remote);
+    let repos_dir = tmp.path().join("mirrors");
+    std::fs::create_dir_all(&repos_dir).unwrap();
+    let policies = temp_policies_granting(PUBLISH_CRED);
+    register_publish_catalog(&pool, PUBLISH_CRED, "acme/api").await;
+
+    let app = app_pool(&pool).await;
+    // 1. Issue vecino gestionado que publica `other_published_sha` en `acme/api`.
+    let neighbor_issue = new_issue_with_repo(
+        &pool,
+        &app,
+        "Issue vecino gestionado",
+        "acme/api",
+        RiskClass::R1,
+    )
+    .await;
+    let neighbor_branch = issue_branch_name(neighbor_issue);
+
+    let forge = Arc::new(Mutex::new(ForgeState::default()));
+    let forge_url = start_fake_forge(Arc::clone(&forge)).await;
+
+    let s = setup("eval_write", None);
+    write_role(
+        &s.roles,
+        &role_toml(
+            "[[verifiers]]\n\
+             name = \"ci\"\n\
+             kind = \"github_checks\"\n\
+             repo = \"acme/api\"\n\
+             timeout_secs = 5\n\
+             [[verifiers.required_checks]]\n\
+             name = \"build\"\n\
+             app_id = 15368\n",
+        ),
+    );
+    let mut cfg1 = configure_managed_worker(&s, &policies, &repos_dir, &forge_url);
+    cfg1.agent_env.set("FAKE_EVAL_PATH", "vecino.txt");
+    cfg1.agent_env
+        .set("FAKE_EVAL_TEXT", "publicado por plataforma\n");
+    let mut w1 = build_managed_worker(&pool, cfg1, &wrapper).await;
+    let r_neighbor = w1
+        .tick()
+        .await
+        .unwrap()
+        .runs
+        .into_iter()
+        .next()
+        .expect("corrida del issue vecino");
+    assert_eq!(r_neighbor.issue_state, Some(IssueState::Done));
+    let other_published_sha = r_neighbor
+        .published_commit
+        .clone()
+        .expect("commit publicado del issue vecino");
+
+    // 2. Issue NO gestionado (`repo: None`) con el mismo rol de CI sobre `acme/api`.
+    let unmanaged_issue = {
+        let mut conn = app.acquire().await.unwrap();
+        issues::request(
+            &mut conn,
+            &issues::IssueRequest {
+                tenant_id: TenantId::INTERNAL,
+                role: ROLE.into(),
+                title: "Corrida no gestionada con push vecino".into(),
+                body: "El agente empuja con su credencial".into(),
+                verify_cmd: None,
+                max_attempts: 3,
+                max_pending_reentries: 3,
+                priority: 0,
+                objective_id: None,
+                repo: None,
+                channel: "akctl",
+                requested_by: "test".into(),
+                event_id: EventId::from_uuid(Uuid::now_v7()),
+                correlation_id: CorrelationId::from_uuid(Uuid::now_v7()),
+            },
+        )
+        .await
+        .unwrap()
+        .id
+    };
+
+    {
+        let mut st = forge.lock().unwrap();
+        st.ci_calls = 0;
+        st.ci_shas.clear();
+    }
+
+    let s2 = setup("success", None);
+    write_role(
+        &s2.roles,
+        &role_toml(
+            "[[verifiers]]\n\
+             name = \"ci\"\n\
+             kind = \"github_checks\"\n\
+             repo = \"acme/api\"\n\
+             timeout_secs = 5\n\
+             [[verifiers.required_checks]]\n\
+             name = \"build\"\n\
+             app_id = 15368\n",
+        ),
+    );
+    let mut cfg2 = s2.config.clone();
+    cfg2.github_api_url = forge_url;
+    cfg2.ci_poll_interval = Duration::from_millis(20);
+    let mut w2 = ak_worker::Worker::new(cfg2, app.clone(), ak_telemetry::Metrics::new().unwrap())
+        .await
+        .unwrap();
+
+    // Hito: apenas aparece la corrida del issue no gestionado en `runs`, inyectamos PRIMERO el
+    // webhook del `push` de la plataforma del issue vecino y luego el push del agente. Así la
+    // primera consulta de `agent_pushes` que ve `agent_sha` también ve `other_published_sha` en
+    // `events` dentro de la ventana y sin la exclusión fallaría con `ambiguous_ref`.
+    let agent_sha = "cafebabe".repeat(5);
+    let app_inject = app.clone();
+    let other_sha_inject = other_published_sha.clone();
+    let agent_sha_inject = agent_sha.clone();
+    let tick_done = Arc::new(Notify::new());
+    let tick_done_watch = Arc::clone(&tick_done);
+    let inject = tokio::spawn(async move {
+        loop {
+            let started: i64 = sqlx::query_scalar("SELECT count(*) FROM runs WHERE issue_id = $1")
+                .bind(unmanaged_issue.as_uuid())
+                .fetch_one(&app_inject)
+                .await
+                .unwrap();
+            if started > 0 {
+                break;
+            }
+            tokio::select! {
+                () = tick_done_watch.notified() => return false,
+                () = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+        append_self_push(
+            &app_inject,
+            "acme/api",
+            &format!("refs/heads/{neighbor_branch}"),
+            &other_sha_inject,
+        )
+        .await;
+        append_self_push(
+            &app_inject,
+            "acme/api",
+            "refs/heads/fix-agente",
+            &agent_sha_inject,
+        )
+        .await;
+        true
+    });
+
+    let report = w2
+        .tick()
+        .await
+        .unwrap()
+        .runs
+        .into_iter()
+        .next()
+        .expect("corrida no gestionada");
+    tick_done.notify_one();
+    assert!(
+        inject.await.unwrap(),
+        "debían inyectarse los dos webhooks tras crearse la corrida"
+    );
+
+    assert_eq!(report.issue_state, Some(IssueState::Done), "{report:?}");
+    assert!(report.published_commit.is_none());
+    assert_eq!(forge.lock().unwrap().ci_shas, vec![agent_sha.clone()]);
+    let verdict = report.verdict.expect("veredicto");
+    assert!(verdict.passed, "{verdict:?}");
+    let ci = verdict
+        .checks
+        .iter()
+        .find(|c| c.name == "ci")
+        .expect("check ci");
+    assert_eq!(ci.evidence["sha"], agent_sha);
+}
+
+/// 17. T-18b H2: al arrancar el worker, un verificador de CI o `diff` cuyo `repo` coincide con
+/// una clave del registro de repos salvo por mayúsculas se rechaza con un mensaje que nombra el
+/// rol y los dos nombres.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn worker_rejects_verifier_repo_differing_only_in_case_from_registry(pool: PgPool) {
+    let app = app_pool(&pool).await;
+    let forge = Arc::new(Mutex::new(ForgeState::default()));
+    let forge_url = start_fake_forge(forge).await;
+
+    for (kind_label, verifier_toml, bad_repo) in [
+        (
+            "github_checks",
+            "[[verifiers]]\nname = \"ci\"\nkind = \"github_checks\"\nrepo = \"Acme/Api\"\n",
+            "Acme/Api",
+        ),
+        (
+            "diff",
+            "[[verifiers]]\nname = \"diff\"\nkind = \"diff\"\nbase = \"main\"\nrepo = \"ACME/API\"\nmax_files = 5\n",
+            "ACME/API",
+        ),
+    ] {
+        let s = setup("success", None);
+        write_role(&s.roles, &role_toml(verifier_toml));
+        let mut cfg = s.config.clone();
+        cfg.repos = RepoRegistry::parse(&format!(
+            "[repos.\"acme/api\"]\norigin = \"{HTTPS_ORIGIN}\"\ndefault_branch = \"main\"\n"
+        ))
+        .unwrap();
+        cfg.github_api_url = forge_url.clone();
+
+        let err = ak_worker::Worker::new(cfg, app.clone(), ak_telemetry::Metrics::new().unwrap())
+            .await
+            .err()
+            .expect("el worker debía rechazar la diferencia de mayúsculas")
+            .to_string();
+        assert!(
+            err.contains(ROLE) && err.contains(bad_repo) && err.contains("acme/api"),
+            "{kind_label}: el error debía nombrar rol, {bad_repo:?} y \"acme/api\": {err}"
+        );
+    }
 }

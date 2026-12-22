@@ -663,6 +663,7 @@ impl Worker {
             &merge_specs,
             &config.repos,
         )?;
+        check_verifier_repo_casing(&config.roles_dir, &verifier_specs, &config.repos)?;
         check_publish_forge_hosts(&config.github_api_url, &config.repos)?;
         if let Some(spec) = config
             .experiments
@@ -3570,14 +3571,32 @@ impl Worker {
                 let merge_spec = self.merger.as_ref().and_then(|m| m.specs.get(&lease.role));
                 match merge_spec {
                     // E8-S5: un rol con `[merge]` no cierra con el veredicto; espera el merge.
+                    // En repos gestionados donde la plataforma abrió o reutilizó un PR (T-18b H3),
+                    // el pedido nace atado a ese número de PR en la misma transacción.
                     Some(spec) if verdict.passed => {
                         let target = ak_verifiers::merge::merge_target(spec, &verdict);
+                        let pr_number = target.as_ref().and_then(|(repo, _)| {
+                            let same_repo = workspace_repo
+                                .as_deref()
+                                .is_some_and(|w| w.eq_ignore_ascii_case(repo));
+                            if !same_repo {
+                                return None;
+                            }
+                            match &report.published_pr {
+                                Some(
+                                    PublishedPr::Created { number, .. }
+                                    | PublishedPr::Reused { number, .. },
+                                ) => i64::try_from(*number).ok(),
+                                Some(PublishedPr::SkippedLocalOrigin) | None => None,
+                            }
+                        });
                         self.scheduler
                             .record_verification_then_merge(
                                 lease.run_id,
                                 lease.issue_id,
                                 &verdict.to_json(),
                                 target.as_ref().map(|(r, s)| (r.as_str(), s.as_str())),
+                                pr_number,
                             )
                             .await
                     }
@@ -6232,7 +6251,11 @@ impl HeadRefSource for AgentPushRef {
     ) -> ak_verifiers::BoxFuture<'a, Result<HeadRef, String>> {
         Box::pin(async move {
             let mut conn = self.pool.acquire().await.map_err(|e| e.to_string())?;
-            if self.workspace_repo.as_deref() == Some(repo) {
+            if self
+                .workspace_repo
+                .as_deref()
+                .is_some_and(|w| w.eq_ignore_ascii_case(repo))
+            {
                 return match runs::published_commit(&mut conn, self.run_id)
                     .await
                     .map_err(|e| e.to_string())?
@@ -6303,6 +6326,49 @@ fn reject_self_app_checks(
                     check.app_id.unwrap_or_default()
                 ),
             });
+        }
+    }
+    Ok(())
+}
+
+/// Rechaza al arrancar (T-18b H2, ADR-0074 §5.5) un verificador de CI (`github_checks`,
+/// `gitlab_checks`) o `diff` cuyo `repo` coincide con una clave del registro de repos salvo por
+/// mayúsculas. Evita diferencias silenciosas de capitalización entre el registro y los roles (y
+/// sus brazos de experimento, que heredan `[[verifiers]]` del rol).
+fn check_verifier_repo_casing(
+    roles_dir: &Path,
+    verifier_specs: &BTreeMap<String, Vec<VerifierSpec>>,
+    repos: &ak_policy::repos::RepoRegistry,
+) -> Result<(), WorkerError> {
+    for (role_name, specs) in verifier_specs {
+        for spec in specs {
+            let (verifier_name, verifier_repo) = match spec {
+                VerifierSpec::GithubChecks { name, repo, .. }
+                | VerifierSpec::GitlabChecks { name, repo, .. } => (name.as_str(), repo.as_str()),
+                VerifierSpec::Diff {
+                    name,
+                    repo: Some(repo),
+                    ..
+                } => (name.as_str(), repo.as_str()),
+                VerifierSpec::Command { .. }
+                | VerifierSpec::Diff { repo: None, .. }
+                | VerifierSpec::Canary { .. }
+                | VerifierSpec::Findings { .. } => continue,
+            };
+            if let Some(entry) = repos
+                .iter()
+                .find(|e| e.name != verifier_repo && e.name.eq_ignore_ascii_case(verifier_repo))
+            {
+                return Err(WorkerError::Roles {
+                    path: roles_dir.display().to_string(),
+                    message: format!(
+                        "el rol {role_name:?} declara el verificador {verifier_name:?} con repo \
+                         {verifier_repo:?}, que solo difiere por mayúsculas de {:?} en el registro \
+                         de repos",
+                        entry.name
+                    ),
+                });
+            }
         }
     }
     Ok(())
@@ -6526,8 +6592,8 @@ fn head_ref_from(pushes: &[verifications::AgentPush]) -> HeadRef {
     }
 }
 
-const RECORD_PUBLISHED_COMMIT_ATTEMPTS: u32 = 3;
-const RECORD_PUBLISHED_COMMIT_RETRY_BASE: Duration = Duration::from_millis(50);
+const RECORD_PUBLISHED_COMMIT_ATTEMPTS: u32 = 4;
+const RECORD_PUBLISHED_COMMIT_RETRY_BASE: Duration = Duration::from_millis(150);
 
 /// Registra `runs.published_commit` exigiendo el lease vivo de `(run_id, worker_id)` con
 /// reintentos cortos ante fallas pasajeras de Postgres (H8, H9). Si persiste el error, lo propaga
@@ -7546,5 +7612,103 @@ max_turns = 10
         assert!(err.contains("\"github-dev\""), "{err}");
         assert!(err.contains("900"), "{err}");
         assert!(err.contains("1200"), "{err}");
+    }
+
+    /// T-18b H2: `AgentPushRef::head_ref` compara `workspace_repo` y el `repo` del verificador
+    /// sin distinguir mayúsculas ASCII: sin publicar devuelve `NotPublished` enseguida y una vez
+    /// registrado `published_commit` devuelve `Pushed(sha)`.
+    #[sqlx::test(migrator = "ak_store::MIGRATOR")]
+    async fn agent_push_ref_matches_workspace_repo_case_insensitively(pool: ak_store::PgPool) {
+        use std::time::Duration;
+
+        use ak_domain::{CorrelationId, EventId, TenantId};
+        use ak_scheduler::{
+            JobOutcome, LeaseConfig, Metrics, Scheduler, SchedulerConfig, WorkerId,
+        };
+        use ak_store::{issues, runs};
+        use ak_verifiers::{Forge, HeadRef, HeadRefSource};
+
+        let app = ak_store::connect_with(
+            ak_store::app_options_for(&pool.connect_options()).unwrap(),
+            2,
+        )
+        .await
+        .unwrap();
+        let sched = Scheduler::new(
+            app.clone(),
+            SchedulerConfig::new(LeaseConfig {
+                ttl: Duration::from_secs(60),
+                grace: Duration::from_secs(10),
+            }),
+            Metrics::new().unwrap(),
+        );
+        {
+            let mut conn = app.acquire().await.unwrap();
+            issues::request(
+                &mut conn,
+                &issues::IssueRequest {
+                    tenant_id: TenantId::INTERNAL,
+                    role: "dev".into(),
+                    title: "H2 head_ref case".into(),
+                    body: "test".into(),
+                    verify_cmd: None,
+                    max_attempts: 3,
+                    max_pending_reentries: 3,
+                    priority: 0,
+                    objective_id: None,
+                    repo: Some("acme/api".into()),
+                    channel: "akctl",
+                    requested_by: "test".into(),
+                    event_id: EventId::from_uuid(uuid::Uuid::now_v7()),
+                    correlation_id: CorrelationId::from_uuid(uuid::Uuid::now_v7()),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        sched.schedule_actionable().await.unwrap();
+        let lease = sched
+            .checkout(&WorkerId::new("w-h2"))
+            .await
+            .unwrap()
+            .expect("lease");
+        sched.start_run(&lease).await.unwrap();
+        {
+            let mut conn = app.acquire().await.unwrap();
+            runs::set_workspace_repo(&mut conn, lease.run_id, "acme/api")
+                .await
+                .unwrap();
+        }
+        sched.finish(&lease, JobOutcome::Completed).await.unwrap();
+
+        let source = super::AgentPushRef {
+            pool: app.clone(),
+            run_id: lease.run_id,
+            workspace_repo: Some("acme/api".to_owned()),
+            grace: Duration::from_secs(60),
+        };
+        assert_eq!(
+            source.head_ref(Forge::Github, "Acme/Api").await.unwrap(),
+            HeadRef::NotPublished
+        );
+
+        let sha = "a".repeat(40);
+        {
+            let mut conn = app.acquire().await.unwrap();
+            assert!(
+                runs::record_published_commit(
+                    &mut conn,
+                    lease.run_id,
+                    lease.worker_id.as_str(),
+                    &sha,
+                )
+                .await
+                .unwrap()
+            );
+        }
+        assert_eq!(
+            source.head_ref(Forge::Github, "Acme/Api").await.unwrap(),
+            HeadRef::Pushed(sha)
+        );
     }
 }
