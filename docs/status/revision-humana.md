@@ -344,7 +344,8 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 - **Qué era:** el secreto del webhook y la identidad del propio agente (`AK_GITHUB_SELF_LOGINS` o `AK_GITHUB_SELF_APP_IDS`).
 - **Verificado:** el server no arranca con el secreto puesto y sin identidad propia (`crates/ingress/src/config.rs:45`).
 - **Resolución:** depende de decisiones que solo Mikel puede tomar: con qué identidad actúa el agente en `limceron-lang/limceron` (se recomienda bot o GitHub App, no su cuenta personal) y cómo llegan los webhooks a una Mac sin dirección pública. Bloquea la corrida sostenida, no la primera corrida.
-- **Tarea:** RH-11.
+- **Sumado el 2026-12-22 (T-19 y H66):** al configurar el webhook hay que definir además `AK_GITHUB_ALLOWED_REPOS=limceron-lang/limceron` (sin esa lista el server no arranca con el secreto puesto). Y la identidad tiene que ser propia de la plataforma (GitHub App o cuenta bot), nunca la cuenta de quien revisa y mergea: ver H66.
+- **Tarea:** RH-11 (la parte de código quedó hecha en T-19; falta la configuración, que es de Mikel).
 
 #### H7 · Uno o dos roles humanos en la base — DECIDIDO
 
@@ -358,6 +359,7 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 - **Qué era:** el ingress acepta cualquier instalación que firme con el secreto.
 - **Verificado:** sigue igual: no hay ninguna lista de instalaciones ni de repos en `crates/ingress/src`.
 - **Resolución:** la app o el webhook se configuran solo en el repo de Limceron y, además, el ingress exige una lista de repos permitidos y falla cerrado.
+- **Hecho (2026-12-22, T-19, merge `e9eb96f`):** el ingress exige `AK_GITHUB_ALLOWED_REPOS` (y `AK_GITLAB_ALLOWED_REPOS`); sin lista no arranca; un webhook firmado de otro repo no crea eventos. Cómo revertir: `git revert -m 1 e9eb96f`.
 - **Tarea:** RH-11.
 
 #### H9 · Configurar Slack de verdad — MIKEL
