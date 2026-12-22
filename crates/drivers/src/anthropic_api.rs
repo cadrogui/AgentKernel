@@ -95,11 +95,24 @@ mod tests {
 
     #[test]
     fn subscription_login_and_provider_switches_never_reach_an_api_run() {
-        let a = AnthropicApiAdapter::new(&["CLAUDE_CODE_OAUTH_TOKEN".into(), "GH_TOKEN".into()]);
+        let a = AnthropicApiAdapter::new(&[
+            "CLAUDE_CODE_OAUTH_TOKEN".into(),
+            "CLAUDE_CODE_OAUTH_REFRESH_TOKEN".into(),
+            "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR".into(),
+            "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR".into(),
+            "CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR".into(),
+            "AK_RELAY_OAUTH_TOKEN".into(),
+            "GH_TOKEN".into(),
+        ]);
         let mut env = SandboxEnv::new()
             .with("PATH", "/usr/bin")
             .with("GH_TOKEN", "ghs_x")
             .with("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat-x")
+            .with("CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "refresh-x")
+            .with("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "3")
+            .with("CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR", "3")
+            .with("CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR", "3")
+            .with("AK_RELAY_OAUTH_TOKEN", "relay-x")
             .with("ANTHROPIC_BASE_URL", "http://otro")
             .with("CLAUDE_CODE_USE_BEDROCK", "1");
         a.prepare_env(&mut env);
@@ -107,8 +120,17 @@ mod tests {
         assert_eq!(keys, ["GH_TOKEN", "PATH"]);
         assert!(a.admits_credential(API_KEY_ENV));
         assert!(a.admits_credential("GH_TOKEN"));
-        assert!(!a.admits_credential("ANTHROPIC_BASE_URL"));
-        assert!(!a.admits_credential("CLAUDE_CODE_OAUTH_TOKEN"));
+        for blocked in [
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+            "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
+            "CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR",
+            "AK_RELAY_OAUTH_TOKEN",
+        ] {
+            assert!(!a.admits_credential(blocked), "{blocked}");
+        }
     }
 
     #[test]

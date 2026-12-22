@@ -365,7 +365,19 @@ fn health_check_passes_with_subscription_login() {
 
 #[test]
 fn health_check_accepts_the_setup_token_login() {
-    let role = factory_for(internal_tenant(), "oauth_token")
+    let factory = ak_drivers::ProfileFactory::new(ak_drivers::FactoryConfig {
+        tenant: internal_tenant(),
+        internal_tenant: internal_tenant(),
+        claude_bin: common::fake_claude(),
+        launcher: std::sync::Arc::new(ak_drivers::HostLauncher),
+        probe_env: base_env().with("FAKE_CLAUDE_AUTH", "oauth_token").with(
+            ak_drivers::OAUTH_TOKEN_ENV,
+            "ak-test-oauth-probe-0123456789",
+        ),
+        allowed_env: common::test_allowed_env(),
+        own_loop: ak_drivers::OwnLoopConfig::default(),
+    });
+    let role = factory
         .load_role_file(&fixtures().join("roles/dev_subscription.toml"))
         .unwrap();
     role.health_check().unwrap();
@@ -853,4 +865,628 @@ fn git_identity_is_not_redacted_in_trace_or_result() {
         "traza redactada: {stream}"
     );
     assert!(!stream.contains("***"), "no debía redactar nada: {stream}");
+}
+
+// --- ADR-0078 (T-21d): entrega del token OAuth por descriptor FD 3 ---
+
+fn subscription_profile_allowing(extra: &[&str]) -> ak_drivers::Profile {
+    let mut allowed = common::test_allowed_env();
+    allowed.extend(extra.iter().map(|s| (*s).to_owned()));
+    let factory = ak_drivers::ProfileFactory::new(ak_drivers::FactoryConfig {
+        tenant: internal_tenant(),
+        internal_tenant: internal_tenant(),
+        claude_bin: common::fake_claude(),
+        launcher: std::sync::Arc::new(ak_drivers::HostLauncher),
+        probe_env: base_env().with("FAKE_CLAUDE_AUTH", "subscription"),
+        allowed_env: allowed,
+        own_loop: ak_drivers::OwnLoopConfig::default(),
+    });
+    factory
+        .load_role_file(&fixtures().join("roles/dev_subscription.toml"))
+        .unwrap()
+        .profiles
+        .into_iter()
+        .next()
+        .unwrap()
+}
+
+/// Criterio de aceptación de T-21 (ADR-0078): el token de la suscripción llega por FD 3
+/// (socket) y no aparece ni por valor ni por nombre en el subproceso hijo (`env`, `printenv`,
+/// `set`, `export -p`).
+#[test]
+fn oauth_token_delivered_by_fd_is_absent_from_env_printenv_set_export() {
+    const OAUTH_VAL: &str = "ak-test-oauth-fd3-token-0123456789";
+    let profile = subscription_profile_allowing(&[
+        ak_drivers::OAUTH_TOKEN_ENV,
+        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+        ak_drivers::OAUTH_RELAY_ENV,
+    ]);
+    let spool = tempfile::tempdir().unwrap();
+    let mut s = common::scenario("oauth_tool_env");
+    s.request.spool_dir = Some(spool.path().to_path_buf());
+    s.request.env.set(ak_drivers::OAUTH_TOKEN_ENV, OAUTH_VAL);
+
+    let result = profile.run(&s.request);
+    assert_eq!(result.outcome, RunOutcome::Completed, "{result:?}");
+    assert_eq!(
+        common::read(&s.record, "oauth_fd").trim(),
+        "received socket"
+    );
+
+    let env_keys = common::read(&s.record, "env_keys");
+    let tool_env = common::read(&s.record, "tool_env");
+    let stream = common::read(&spool, "stream.jsonl");
+    assert!(tool_env.contains("PATH="), "salida vacía: {tool_env}");
+
+    for forbidden in [
+        OAUTH_VAL,
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+        "AK_RELAY_OAUTH_TOKEN",
+    ] {
+        assert!(
+            !env_keys.contains(forbidden),
+            "{forbidden} apareció en env_keys: {env_keys}"
+        );
+        assert!(
+            !tool_env.contains(forbidden),
+            "{forbidden} apareció en env/printenv/set/export del hijo"
+        );
+        assert!(
+            !stream.contains(forbidden),
+            "{forbidden} apareció en stream.jsonl"
+        );
+    }
+}
+
+/// ADR-0078 §6: aunque el token viaje por FD 3 y no en `invocation.env`, el redactor se arma
+/// antes de extraerlo y sigue tapando el valor en `stream.jsonl`, `stderr_tail` y `RunOutcome`.
+#[test]
+fn oauth_token_remains_redacted_in_trace_stderr_and_errors_when_delivered_by_fd() {
+    const OAUTH_VAL: &str = "ak-test-oauth-redact-fd3-9876543210";
+    let profile = subscription_profile_allowing(&[ak_drivers::OAUTH_TOKEN_ENV, "FAKE_LEAK_FAIL"]);
+
+    // 1. Corrida exitosa con el falso filtrando el token en stdout y resultado.
+    let spool = tempfile::tempdir().unwrap();
+    let mut s = common::scenario("leaky_oauth_fd");
+    s.request.spool_dir = Some(spool.path().to_path_buf());
+    s.request.env.set(ak_drivers::OAUTH_TOKEN_ENV, OAUTH_VAL);
+    let ok_res = profile.run(&s.request);
+    assert_eq!(ok_res.outcome, RunOutcome::Completed, "{ok_res:?}");
+    assert_eq!(
+        common::read(&s.record, "oauth_fd").trim(),
+        "received socket"
+    );
+    let stream = common::read(&spool, "stream.jsonl");
+    assert!(!stream.contains(OAUTH_VAL), "token en traza: {stream}");
+    assert!(stream.contains("***"), "faltó redacción en traza: {stream}");
+    let rendered = format!("{ok_res:?}");
+    assert!(
+        !rendered.contains(OAUTH_VAL),
+        "token en resultado: {rendered}"
+    );
+    assert!(
+        rendered.contains("***"),
+        "faltó redacción en resultado: {rendered}"
+    );
+
+    // 2. Corrida fallida con error de resultado que incluye el token.
+    let mut s_err = common::scenario("leaky_oauth_fd");
+    s_err
+        .request
+        .env
+        .set(ak_drivers::OAUTH_TOKEN_ENV, OAUTH_VAL)
+        .set("FAKE_LEAK_FAIL", "1");
+    let err_res = profile.run(&s_err.request);
+    let err_dbg = format!("{:?}", err_res.outcome);
+    assert!(
+        !err_dbg.contains(OAUTH_VAL),
+        "token en RunOutcome: {err_dbg}"
+    );
+    assert!(
+        err_dbg.contains("***"),
+        "faltó redacción en RunOutcome: {err_dbg}"
+    );
+
+    // 3. Salida sin `result` donde `stderr_tail` trae el token.
+    let mut s_stderr = common::scenario("leaky_oauth_fd");
+    s_stderr
+        .request
+        .env
+        .set(ak_drivers::OAUTH_TOKEN_ENV, OAUTH_VAL)
+        .set("FAKE_LEAK_FAIL", "missing");
+    let stderr_res = profile.run(&s_stderr.request);
+    let RunOutcome::Failed(FailureKind::MissingResult { stderr_tail, .. }) = &stderr_res.outcome
+    else {
+        panic!("se esperaba MissingResult, llegó {:?}", stderr_res.outcome);
+    };
+    assert!(
+        !stderr_tail.contains(OAUTH_VAL),
+        "token en stderr_tail: {stderr_tail}"
+    );
+    assert!(
+        stderr_tail.contains("***"),
+        "faltó redacción en stderr_tail: {stderr_tail}"
+    );
+}
+
+/// Lanzador de prueba que simula un defecto que pierde `Invocation::oauth_token` antes de lanzar
+/// el proceso, sin volver a inyectar `CLAUDE_CODE_OAUTH_TOKEN` en el entorno.
+#[derive(Debug)]
+struct DroppingOAuthLauncher;
+
+impl ak_drivers::Launcher for DroppingOAuthLauncher {
+    fn command(
+        &self,
+        invocation: &ak_drivers::Invocation<'_>,
+    ) -> std::io::Result<std::process::Command> {
+        let stripped = ak_drivers::Invocation {
+            program: invocation.program,
+            args: invocation.args.clone(),
+            env: invocation.env,
+            cwd: invocation.cwd,
+            mounts: invocation.mounts,
+            run_id: invocation.run_id,
+            verifier: invocation.verifier,
+            tool_job: invocation.tool_job,
+            oauth_token: None,
+        };
+        ak_drivers::HostLauncher.command(&stripped)
+    }
+
+    fn handle(
+        &self,
+        invocation: &ak_drivers::Invocation<'_>,
+        child: &std::process::Child,
+    ) -> ak_drivers::SandboxHandle {
+        ak_drivers::HostLauncher.handle(invocation, child)
+    }
+
+    fn kill(&self, handle: &ak_drivers::SandboxHandle) {
+        ak_drivers::HostLauncher.kill(handle);
+    }
+
+    fn finish(&self, handle: &ak_drivers::SandboxHandle) -> ak_drivers::SandboxExit {
+        ak_drivers::HostLauncher.finish(handle)
+    }
+}
+
+/// ADR-0078 §8: falla cerrada sin caer jamás en `CLAUDE_CODE_OAUTH_TOKEN` por entorno.
+#[test]
+fn oauth_token_fd_failure_fails_closed_without_env_fallback() {
+    let profile = subscription_profile_allowing(&[ak_drivers::OAUTH_TOKEN_ENV]);
+
+    // 1. Token > 4096 bytes o con carácter de control: el trampolín sale con 126 sin ejecutar el
+    // binario ni dejar la variable en el entorno.
+    for (label, bad_token) in [
+        (
+            "4097 bytes",
+            "x".repeat(ak_drivers::OAUTH_TOKEN_MAX_BYTES + 1),
+        ),
+        ("control ASCII", "ak-test-con\nsalto-0123456789".to_owned()),
+    ] {
+        let mut s = common::scenario("success");
+        s.request.env.set(ak_drivers::OAUTH_TOKEN_ENV, bad_token);
+        let result = profile.run(&s.request);
+        assert!(
+            matches!(
+                result.outcome,
+                RunOutcome::Failed(FailureKind::MissingResult {
+                    exit_code: Some(126),
+                    ..
+                })
+            ),
+            "{label}: se esperaba MissingResult(126), llegó {:?}",
+            result.outcome
+        );
+        assert!(
+            !s.record.path().join("env_keys").exists(),
+            "{label}: el binario no debía ejecutarse"
+        );
+    }
+
+    // 2. Si el falso exige FD 3 (`FAKE_CLAUDE_AUTH=oauth_token`) y no llegó token, la corrida
+    // falla como `NotLoggedIn` y `CLAUDE_CODE_OAUTH_TOKEN` nunca aparece en el entorno.
+    let mut s = common::scenario("success");
+    s.request.env.set("FAKE_CLAUDE_AUTH", "oauth_token");
+    let result = profile.run(&s.request);
+    assert!(
+        matches!(
+            result.outcome,
+            RunOutcome::Failed(FailureKind::NotLoggedIn { .. })
+        ),
+        "se esperaba NotLoggedIn, llegó {:?}",
+        result.outcome
+    );
+    let keys = common::read(&s.record, "env_keys");
+    assert!(
+        !keys.lines().any(|k| k == "CLAUDE_CODE_OAUTH_TOKEN"),
+        "{keys}"
+    );
+    assert_eq!(common::read(&s.record, "oauth_fd").trim(), "absent none");
+
+    // 3. Con el token presente en el pedido pero un lanzador defectuoso que pierde el descriptor
+    // (`DroppingOAuthLauncher`), la corrida falla cerrada (`NotLoggedIn`), sin volver a
+    // `CLAUDE_CODE_OAUTH_TOKEN` en el entorno.
+    const DROPPED_VAL: &str = "ak-test-oauth-dropped-fd-0123456789";
+    let mut allowed = common::test_allowed_env();
+    allowed.push(ak_drivers::OAUTH_TOKEN_ENV.into());
+    let dropping_profile = ak_drivers::ProfileFactory::new(ak_drivers::FactoryConfig {
+        tenant: internal_tenant(),
+        internal_tenant: internal_tenant(),
+        claude_bin: common::fake_claude(),
+        launcher: std::sync::Arc::new(DroppingOAuthLauncher),
+        probe_env: base_env(),
+        allowed_env: allowed,
+        own_loop: ak_drivers::OwnLoopConfig::default(),
+    })
+    .load_role_file(&fixtures().join("roles/dev_subscription.toml"))
+    .unwrap()
+    .profiles
+    .into_iter()
+    .next()
+    .unwrap();
+
+    let mut s_drop = common::scenario("success");
+    s_drop
+        .request
+        .env
+        .set("FAKE_CLAUDE_AUTH", "oauth_token")
+        .set(ak_drivers::OAUTH_TOKEN_ENV, DROPPED_VAL);
+    let drop_result = dropping_profile.run(&s_drop.request);
+    assert!(
+        matches!(
+            drop_result.outcome,
+            RunOutcome::Failed(FailureKind::NotLoggedIn { .. })
+        ),
+        "se esperaba NotLoggedIn con DroppingOAuthLauncher, llegó {:?}",
+        drop_result.outcome
+    );
+    let drop_keys = common::read(&s_drop.record, "env_keys");
+    assert!(
+        !drop_keys.lines().any(|k| k == "CLAUDE_CODE_OAUTH_TOKEN"),
+        "CLAUDE_CODE_OAUTH_TOKEN cayó al entorno: {drop_keys}"
+    );
+    assert_eq!(
+        common::read(&s_drop.record, "oauth_fd").trim(),
+        "absent none"
+    );
+}
+
+/// ADR-0078 §6/§11: la sonda `health_check` (`claude auth status --json`) entrega el token por
+/// FD 3 y falla cerrado si el descriptor no llega.
+#[test]
+fn auth_status_probe_delivers_oauth_token_by_fd() {
+    const OAUTH_VAL: &str = "ak-test-auth-probe-fd3-0123456789";
+    let role_path = fixtures().join("roles/dev_subscription.toml");
+
+    // Camino feliz: con token en `probe_env`, la sonda entrega por FD 3 y autentica.
+    let ok_factory = ak_drivers::ProfileFactory::new(ak_drivers::FactoryConfig {
+        tenant: internal_tenant(),
+        internal_tenant: internal_tenant(),
+        claude_bin: common::fake_claude(),
+        launcher: std::sync::Arc::new(ak_drivers::HostLauncher),
+        probe_env: base_env()
+            .with("FAKE_CLAUDE_AUTH", "oauth_token")
+            .with(ak_drivers::OAUTH_TOKEN_ENV, OAUTH_VAL),
+        allowed_env: common::test_allowed_env(),
+        own_loop: ak_drivers::OwnLoopConfig::default(),
+    });
+    ok_factory
+        .load_role_file(&role_path)
+        .unwrap()
+        .health_check()
+        .unwrap();
+
+    // Control negativo (defecto simulado que pierde `oauth_token`): la sonda falla con NotLoggedIn.
+    let broken_factory = ak_drivers::ProfileFactory::new(ak_drivers::FactoryConfig {
+        tenant: internal_tenant(),
+        internal_tenant: internal_tenant(),
+        claude_bin: common::fake_claude(),
+        launcher: std::sync::Arc::new(DroppingOAuthLauncher),
+        probe_env: base_env()
+            .with("FAKE_CLAUDE_AUTH", "oauth_token")
+            .with(ak_drivers::OAUTH_TOKEN_ENV, OAUTH_VAL),
+        allowed_env: common::test_allowed_env(),
+        own_loop: ak_drivers::OwnLoopConfig::default(),
+    });
+    let err = broken_factory
+        .load_role_file(&role_path)
+        .unwrap()
+        .health_check()
+        .unwrap_err();
+    assert!(
+        matches!(err, HealthError::NotLoggedIn { .. }),
+        "se esperaba NotLoggedIn, llegó {err:?}"
+    );
+}
+
+/// ADR-0078 §6 (H3): si `claude auth status --json` sale con 0 pero devuelve JSON inválido o un
+/// `authMethod` que contenga el token, `HealthError` lo redacta y nunca expone el valor.
+#[test]
+fn auth_status_probe_redacts_oauth_token_in_invalid_json_and_auth_method() {
+    const OAUTH_VAL: &str = "ak-test-auth-probe-leak-0123456789";
+    let role_path = fixtures().join("roles/dev_subscription.toml");
+
+    // 1. JSON inválido con el token embebido (error de `serde_json` en `HealthError::Probe`).
+    let corrupt_factory = ak_drivers::ProfileFactory::new(ak_drivers::FactoryConfig {
+        tenant: internal_tenant(),
+        internal_tenant: internal_tenant(),
+        claude_bin: common::fake_claude(),
+        launcher: std::sync::Arc::new(ak_drivers::HostLauncher),
+        probe_env: base_env()
+            .with("FAKE_CLAUDE_AUTH", "oauth_corrupt_leak")
+            .with(ak_drivers::OAUTH_TOKEN_ENV, OAUTH_VAL),
+        allowed_env: common::test_allowed_env(),
+        own_loop: ak_drivers::OwnLoopConfig::default(),
+    });
+    let err = corrupt_factory
+        .load_role_file(&role_path)
+        .unwrap()
+        .health_check()
+        .unwrap_err();
+    let HealthError::Probe { message, .. } = &err else {
+        panic!("se esperaba HealthError::Probe, llegó {err:?}");
+    };
+    assert!(
+        !message.contains(OAUTH_VAL),
+        "HealthError::Probe filtró el token: {message}"
+    );
+    assert!(
+        message.contains("***"),
+        "HealthError::Probe debía contener el marcador de redacción: {message}"
+    );
+
+    // 2. `authMethod` inesperado con el token embebido (`HealthError::NotSubscription`).
+    let method_factory = ak_drivers::ProfileFactory::new(ak_drivers::FactoryConfig {
+        tenant: internal_tenant(),
+        internal_tenant: internal_tenant(),
+        claude_bin: common::fake_claude(),
+        launcher: std::sync::Arc::new(ak_drivers::HostLauncher),
+        probe_env: base_env()
+            .with("FAKE_CLAUDE_AUTH", "oauth_method_leak")
+            .with(ak_drivers::OAUTH_TOKEN_ENV, OAUTH_VAL),
+        allowed_env: common::test_allowed_env(),
+        own_loop: ak_drivers::OwnLoopConfig::default(),
+    });
+    let err = method_factory
+        .load_role_file(&role_path)
+        .unwrap()
+        .health_check()
+        .unwrap_err();
+    let HealthError::NotSubscription { auth_method, .. } = &err else {
+        panic!("se esperaba HealthError::NotSubscription, llegó {err:?}");
+    };
+    assert!(
+        !auth_method.contains(OAUTH_VAL),
+        "HealthError::NotSubscription filtró el token: {auth_method}"
+    );
+    assert!(
+        auth_method.contains("***"),
+        "HealthError::NotSubscription debía contener el marcador de redacción: {auth_method}"
+    );
+}
+
+/// ADR-0078 §7: con `CLAUDE_CODE_OAUTH_TOKEN` presente en el entorno, un perfil `claude_cli` con
+/// `anthropic_api`, `own_loop` con `anthropic_api` y la sonda `--version` nunca reciben ni FD 3
+/// ni las variables del token.
+#[test]
+fn non_subscription_profiles_and_version_probe_never_receive_oauth_fd_or_env() {
+    const OAUTH_VAL: &str = "ak-test-oauth-non-sub-0123456789";
+
+    // 1. Perfil `claude_cli` + `anthropic_api` (perfil secundario de failover, ADR-0059).
+    let api_role_toml = r#"
+name = "api-only"
+tools = ["Bash"]
+[[profiles]]
+name = "sub-cli"
+harness = "claude_code_cli"
+provider = "subscription"
+model = "claude-sonnet-5-5"
+max_turns = 5
+[[profiles]]
+name = "api-cli"
+harness = "claude_code_cli"
+provider = "anthropic_api"
+api_key_credential = "anthropic-api"
+model = "claude-sonnet-5-5"
+max_turns = 5
+"#;
+    let mut allowed = common::test_allowed_env();
+    allowed.push(ak_drivers::OAUTH_TOKEN_ENV.into());
+    let factory = ak_drivers::ProfileFactory::new(ak_drivers::FactoryConfig {
+        tenant: internal_tenant(),
+        internal_tenant: internal_tenant(),
+        claude_bin: common::fake_claude(),
+        launcher: std::sync::Arc::new(ak_drivers::HostLauncher),
+        probe_env: base_env(),
+        allowed_env: allowed,
+        own_loop: ak_drivers::OwnLoopConfig::default(),
+    });
+    let api_profile = factory
+        .load_role_str(api_role_toml, "api-only.toml")
+        .unwrap()
+        .profiles
+        .into_iter()
+        .nth(1)
+        .unwrap();
+    let mut s = common::scenario("oauth_tool_env");
+    s.request.env.set(ak_drivers::OAUTH_TOKEN_ENV, OAUTH_VAL);
+    let res = api_profile.run(&s.request);
+    assert_eq!(res.outcome, RunOutcome::Completed, "{res:?}");
+    assert_eq!(common::read(&s.record, "oauth_fd").trim(), "absent none");
+    let tool_env = common::read(&s.record, "tool_env");
+    for forbidden in [
+        OAUTH_VAL,
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+        "AK_RELAY_OAUTH_TOKEN",
+    ] {
+        assert!(!tool_env.contains(forbidden), "api_cli filtró {forbidden}");
+    }
+
+    // 2. Perfil `own_loop` + `anthropic_api`: con las tres variables OAuth/descriptor/relay en la
+    // lista permitida (`AK_AGENT_ENV`) y en el entorno del pedido, solo `is_blocked` las frena.
+    // La herramienta vuelca su entorno crudo a disco (sin pasar por el redactor) y comprueba que
+    // FD 3 esté cerrado; además el pedido a la API falsa no debe contener `***` (señal de que algo
+    // se habría redactado por haber llegado a la herramienta).
+    const FAKE_API_KEY: &str = "ak-test-api-key-0123456789";
+    const RELAY_VAL: &str = "ak-test-relay-non-sub-0123456789";
+    const OWN_DUMP_FILE: &str = "own_env_dump.txt";
+    let bash_cmd = format!(
+        "{{ env; printenv; set; export -p; if (true <&3) 2>/dev/null; then echo OWN_FD3_OPEN; else echo OWN_FD3_CLOSED; fi; }} > {OWN_DUMP_FILE} && env | grep -v '^PATH='"
+    );
+    let api =
+        common::fake_anthropic::FakeAnthropic::start(FAKE_API_KEY, move |turn, _| match turn {
+            0 => common::fake_anthropic::Reply::tool(
+                "t1",
+                "Bash",
+                serde_json::json!({ "command": bash_cmd }),
+            ),
+            _ => common::fake_anthropic::Reply::text("Listo."),
+        });
+    let own_role_toml = r#"
+name = "own-only"
+tools = ["Bash"]
+[[profiles]]
+name = "own-api"
+harness = "own_loop"
+provider = "anthropic_api"
+api_key_credential = "anthropic-api"
+model = "claude-sonnet-5-5"
+max_turns = 5
+"#;
+    let mut own_allowed = common::test_allowed_env();
+    own_allowed.extend([
+        ak_drivers::OAUTH_TOKEN_ENV.into(),
+        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR".into(),
+        ak_drivers::OAUTH_RELAY_ENV.into(),
+    ]);
+    let own_factory = ak_drivers::ProfileFactory::new(ak_drivers::FactoryConfig {
+        tenant: internal_tenant(),
+        internal_tenant: internal_tenant(),
+        claude_bin: common::fake_claude(),
+        launcher: std::sync::Arc::new(ak_drivers::HostLauncher),
+        probe_env: base_env(),
+        allowed_env: own_allowed,
+        own_loop: ak_drivers::OwnLoopConfig {
+            enabled: true,
+            api_url: api.url.clone(),
+            tool_timeout_secs: 20,
+            ..ak_drivers::OwnLoopConfig::default()
+        },
+    });
+    let own_profile = own_factory
+        .load_role_str(own_role_toml, "own-only.toml")
+        .unwrap()
+        .profiles
+        .into_iter()
+        .next()
+        .unwrap();
+    let l0 = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(l0.path(), "Sistema de prueba").unwrap();
+    let own_spool = tempfile::tempdir().unwrap();
+    std::fs::create_dir(own_spool.path().join("pep")).unwrap();
+    let mut s_own = common::scenario("success");
+    let own_cwd = std::fs::canonicalize(s_own.workdir.path()).unwrap();
+    s_own.request.cwd = own_cwd.clone();
+    s_own.request.system_prompt_file = l0.path().to_path_buf();
+    s_own.request.tools = vec!["Bash".into()];
+    s_own.request.pep = Some(ak_policy::pep::PepConfig {
+        role: "dev".into(),
+        env: "dev".into(),
+        tenant: internal_tenant().to_string(),
+        policies_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../policies")
+            .display()
+            .to_string(),
+        cwd: own_cwd.display().to_string(),
+        log_file: own_spool
+            .path()
+            .join("pep/decisions.jsonl")
+            .display()
+            .to_string(),
+        approvals: Vec::new(),
+        long_tools: Vec::new(),
+    });
+    s_own.request.env = base_env()
+        .with(ak_drivers::OAUTH_TOKEN_ENV, OAUTH_VAL)
+        .with("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "3")
+        .with(ak_drivers::OAUTH_RELAY_ENV, RELAY_VAL);
+    s_own
+        .request
+        .credentials
+        .set(ak_drivers::API_KEY_ENV, FAKE_API_KEY);
+    let own_res = own_profile.run(&s_own.request);
+    assert_eq!(own_res.outcome, RunOutcome::Completed, "{own_res:?}");
+
+    let raw_dump = std::fs::read_to_string(own_cwd.join(OWN_DUMP_FILE))
+        .expect("la herramienta Bash debía dejar own_env_dump.txt en el cwd");
+    assert!(
+        raw_dump.contains("PATH="),
+        "volcado crudo vacío: {raw_dump}"
+    );
+    assert!(
+        raw_dump.lines().any(|l| l == "OWN_FD3_CLOSED")
+            && !raw_dump.lines().any(|l| l == "OWN_FD3_OPEN"),
+        "FD 3 no debía estar abierto en la herramienta: {raw_dump}"
+    );
+    for forbidden in [
+        OAUTH_VAL,
+        RELAY_VAL,
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+        "AK_RELAY_OAUTH_TOKEN",
+    ] {
+        assert!(
+            !raw_dump.contains(forbidden),
+            "own_loop filtró {forbidden} en volcado crudo"
+        );
+    }
+
+    let seen = api.seen();
+    assert_eq!(seen.bodies.len(), 2, "{:?}", seen.bodies);
+    let second_body = serde_json::to_string(&seen.bodies[1]).unwrap();
+    assert!(
+        !second_body.contains("***"),
+        "own_loop redactó un secreto en tool_result (llegó a la herramienta): {second_body}"
+    );
+    for forbidden in [
+        OAUTH_VAL,
+        RELAY_VAL,
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+        "AK_RELAY_OAUTH_TOKEN",
+    ] {
+        assert!(
+            !second_body.contains(forbidden),
+            "own_loop filtró {forbidden} en tool_result"
+        );
+    }
+
+    // 3. Sonda `--version`: tampoco recibe FD 3 ni variables OAuth aunque estén en `env`.
+    let ver_record = tempfile::tempdir().unwrap();
+    let ver_env = base_env()
+        .with("FAKE_CLAUDE_RECORD", ver_record.path().to_str().unwrap())
+        .with(ak_drivers::OAUTH_TOKEN_ENV, OAUTH_VAL)
+        .with("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "3")
+        .with(ak_drivers::OAUTH_RELAY_ENV, OAUTH_VAL);
+    let cli = ClaudeCodeCli::new(common::fake_claude());
+    let version = cli.version(&ver_env).unwrap();
+    assert_eq!(version, "2.1.285");
+    let ver_keys = common::read(&ver_record, "version_env_keys");
+    for forbidden in [
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+        "AK_RELAY_OAUTH_TOKEN",
+    ] {
+        assert!(
+            !ver_keys.lines().any(|k| k == forbidden),
+            "--version recibió {forbidden}: {ver_keys}"
+        );
+    }
+    assert_eq!(
+        common::read(&ver_record, "version_oauth_fd").trim(),
+        "unset"
+    );
 }

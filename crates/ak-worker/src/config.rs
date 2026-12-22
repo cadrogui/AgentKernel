@@ -93,6 +93,24 @@ pub enum ConfigError {
     /// Variable de URL inválida: nunca incluye el valor porque puede traer credenciales embebidas.
     #[error("URL inválida en {name}")]
     InvalidUrl { name: &'static str },
+    /// Token OAuth inválido: nunca incluye el valor ni su largo (ADR-0078 §6/§8).
+    #[error(
+        "valor inválido en CLAUDE_CODE_OAUTH_TOKEN: debe ser redactable (al menos 8 bytes, sin \
+         comillas, barra invertida ni caracteres de control) y no superar 4096 bytes"
+    )]
+    InvalidOAuthToken,
+}
+
+/// Valida `CLAUDE_CODE_OAUTH_TOKEN` si está presente en el entorno del agente (ADR-0078 §6/§8):
+/// debe ser redactable y no superar [`ak_drivers::OAUTH_TOKEN_MAX_BYTES`]. El error nunca incluye
+/// el valor ni su largo.
+pub fn validate_oauth_token(env: &SandboxEnv) -> Result<(), ConfigError> {
+    if let Some(token) = env.get(ak_drivers::OAUTH_TOKEN_ENV)
+        && (!ak_drivers::redactable(token) || token.len() > ak_drivers::OAUTH_TOKEN_MAX_BYTES)
+    {
+        return Err(ConfigError::InvalidOAuthToken);
+    }
+    Ok(())
 }
 
 /// Dónde corre la CLI de cada corrida (ADR-0019, `AK_SANDBOX`).
@@ -478,6 +496,7 @@ impl WorkerConfig {
                 agent_env.set(name, value);
             }
         }
+        validate_oauth_token(&agent_env)?;
 
         let sandbox = match get("AK_SANDBOX").as_deref().map(str::trim) {
             None => return Err(ConfigError::Missing("AK_SANDBOX")),
@@ -1046,6 +1065,59 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn non_redactable_or_oversized_oauth_token_is_rejected_without_leaking_value() {
+        let oversized = "a".repeat(ak_drivers::OAUTH_TOKEN_MAX_BYTES + 1);
+        let cases: [(&str, &str); 6] = [
+            ("vacío", ""),
+            ("corto (< 8 bytes)", "corto77"),
+            ("con comilla doble", "ak-test-\"comilla-0123"),
+            ("con barra invertida", "ak-test-\\barra-0123"),
+            ("con control ASCII", "ak-test-\ncontrol-0123"),
+            ("supera 4096 bytes", &oversized),
+        ];
+        for (label, bad) in cases {
+            let mut vars = MINIMAL.to_vec();
+            vars.extend([
+                ("AK_AGENT_ENV", "CLAUDE_CODE_OAUTH_TOKEN"),
+                ("CLAUDE_CODE_OAUTH_TOKEN", bad),
+            ]);
+            let err = WorkerConfig::from_lookup(lookup(&vars)).err().unwrap();
+            assert_eq!(err, ConfigError::InvalidOAuthToken, "{label}");
+            let msg = err.to_string();
+            if !bad.is_empty() {
+                assert!(
+                    !msg.contains(bad),
+                    "{label}: el mensaje filtró el valor del token: {msg}"
+                );
+                assert!(
+                    !msg.contains(&bad.len().to_string()),
+                    "{label}: el mensaje filtró el largo del token: {msg}"
+                );
+            }
+        }
+
+        // Borde mínimo exacto de 8 bytes redactable: permitido.
+        let mut min_ok_vars = MINIMAL.to_vec();
+        min_ok_vars.extend([
+            ("AK_AGENT_ENV", "CLAUDE_CODE_OAUTH_TOKEN"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "abcdefgh"),
+        ]);
+        assert!(WorkerConfig::from_lookup(lookup(&min_ok_vars)).is_ok());
+
+        // Borde máximo exacto de 4096 bytes redactable: permitido.
+        let exact_max = "b".repeat(ak_drivers::OAUTH_TOKEN_MAX_BYTES);
+        let mut ok_vars = MINIMAL.to_vec();
+        ok_vars.extend([
+            ("AK_AGENT_ENV", "CLAUDE_CODE_OAUTH_TOKEN"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", &exact_max),
+        ]);
+        assert!(WorkerConfig::from_lookup(lookup(&ok_vars)).is_ok());
+
+        // Sin token: permitido.
+        assert!(WorkerConfig::from_lookup(lookup(&MINIMAL)).is_ok());
     }
 
     #[test]

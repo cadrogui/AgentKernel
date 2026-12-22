@@ -82,12 +82,16 @@ fn fixtures() -> PathBuf {
 }
 
 fn role(launcher: Arc<DockerLauncher>, auth: &str) -> Role {
+    let mut probe_env = SandboxEnv::new().with("FAKE_CLAUDE_AUTH", auth);
+    if auth == "oauth_token" {
+        probe_env.set("CLAUDE_CODE_OAUTH_TOKEN", TOKEN);
+    }
     let factory = ProfileFactory::new(FactoryConfig {
         tenant: TenantId::INTERNAL,
         internal_tenant: TenantId::INTERNAL,
         claude_bin: FAKE.into(),
         launcher,
-        probe_env: SandboxEnv::new().with("FAKE_CLAUDE_AUTH", auth),
+        probe_env,
         allowed_env: [
             "FAKE_CLAUDE_SCENARIO",
             "FAKE_CLAUDE_RECORD",
@@ -221,11 +225,15 @@ fn runs_in_its_own_container_as_agent_and_leaves_nothing_behind() {
     assert_eq!(r.record("cwd").trim(), CONTAINER_WORKDIR);
     assert_eq!(r.record("home").trim(), "/home/agent");
     let keys = r.record("env_keys");
-    assert!(
-        keys.lines().any(|k| k == "CLAUDE_CODE_OAUTH_TOKEN"),
-        "{keys}"
-    );
-    assert!(!keys.lines().any(|k| k == "DATABASE_URL"), "{keys}");
+    for absent in [
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+        "AK_RELAY_OAUTH_TOKEN",
+        "DATABASE_URL",
+    ] {
+        assert!(!keys.lines().any(|k| k == absent), "{absent} en {keys}");
+    }
+    assert_eq!(r.record("oauth_fd").trim(), "received socket");
     // El prompt llega por el montaje de solo lectura, nunca la ruta del host.
     let argv = r.record("argv");
     assert!(argv.contains("/ak/l0_l1.txt"), "{argv}");
@@ -683,6 +691,135 @@ close($f);
         bad_out.stdout.is_empty(),
         "con token inválido stdout debía quedar vacío: {}",
         String::from_utf8_lossy(&bad_out.stdout)
+    );
+    assert!(client().owned(&owner.0).unwrap().is_empty());
+}
+
+/// ADR-0078 (T-21d): corrida completa con `ClaudeCodeCli` + `SubscriptionAdapter` + `DockerLauncher`:
+/// FD 3 recibido como socket, subproceso hijo (`env; printenv; set; export -p` y
+/// `/proc/self/environ`) limpio, `/proc/1/environ` → `EACCES`, `open(/proc/<cli>/fd/3)` →
+/// `ENOENT`/`ENXIO`, `CapEff == 0`.
+#[test]
+#[ignore = "requiere Docker y la imagen ak-sandbox-test (just test-sandbox)"]
+fn docker_sandbox_oauth_token_absent_from_agent_env_and_proc_environ() {
+    let owner = Owner::new();
+    let role = role(
+        launcher(&owner, settings("256m", "none", None)),
+        "oauth_token",
+    );
+    let r = run("oauth_tool_env", &[], Duration::from_secs(60));
+
+    let result = first(&role).run(&r.request);
+    assert_eq!(result.outcome, RunOutcome::Completed, "{result:?}");
+    assert_eq!(r.record("oauth_fd").trim(), "received socket");
+
+    let env_keys = r.record("env_keys");
+    let tool_env = r.record("tool_env");
+    let proc_checks = r.record("proc_checks");
+    let stream = r.stream();
+    assert!(tool_env.contains("PATH="), "tool_env vacío: {tool_env}");
+
+    for forbidden in [
+        TOKEN,
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+        "AK_RELAY_OAUTH_TOKEN",
+    ] {
+        assert!(!env_keys.contains(forbidden), "{forbidden} en env_keys");
+        assert!(!tool_env.contains(forbidden), "{forbidden} en tool_env");
+        assert!(
+            !proc_checks.contains(forbidden),
+            "{forbidden} en /proc/self/environ"
+        );
+        assert!(!stream.contains(forbidden), "{forbidden} en stream.jsonl");
+    }
+
+    assert!(
+        proc_checks.contains("PROC_1_ENVIRON=EACCES"),
+        "esperaba PROC_1_ENVIRON=EACCES: {proc_checks}"
+    );
+    assert!(
+        proc_checks.contains("PARENT_FD3=ENOENT")
+            || proc_checks.contains("PARENT_FD3=ENXIO")
+            || proc_checks.contains("PARENT_FD3=EACCES"),
+        "FD 3 del padre no debía poderse abrir: {proc_checks}"
+    );
+    assert!(
+        proc_checks.contains("CAP_EFF=0000000000000000"),
+        "CapEff debía ser 0: {proc_checks}"
+    );
+    assert!(client().owned(&owner.0).unwrap().is_empty());
+}
+
+/// ADR-0078 (T-21d): un token OAuth inválido en corrida Docker falla cerrado con salida `126`
+/// sin ejecutar `fake-claude` y limpia el contenedor.
+#[test]
+#[ignore = "requiere Docker y la imagen ak-sandbox-test (just test-sandbox)"]
+fn docker_sandbox_oauth_token_invalid_fails_closed_exit_126() {
+    let owner = Owner::new();
+    let role = role(
+        launcher(&owner, settings("256m", "none", None)),
+        "oauth_token",
+    );
+    let oversized = "x".repeat(ak_drivers::OAUTH_TOKEN_MAX_BYTES + 1);
+    for (label, bad) in [
+        ("4097 bytes", oversized.as_str()),
+        ("control ASCII", "ak-test-con\nsalto-0123456789"),
+    ] {
+        let r = run(
+            "success",
+            &[("CLAUDE_CODE_OAUTH_TOKEN", bad)],
+            Duration::from_secs(60),
+        );
+        let result = first(&role).run(&r.request);
+        assert!(
+            matches!(
+                result.outcome,
+                RunOutcome::Failed(FailureKind::MissingResult {
+                    exit_code: Some(126),
+                    ..
+                })
+            ),
+            "{label}: se esperaba MissingResult(126), llegó {:?}",
+            result.outcome
+        );
+        assert!(
+            r.record("env_keys").is_empty(),
+            "{label}: fake-claude no debía haberse ejecutado"
+        );
+        assert!(client().owned(&owner.0).unwrap().is_empty());
+    }
+}
+
+/// ADR-0078 (T-21d): la sonda `health_check` en Docker entrega el token por FD 3 y falla cerrado
+/// si falta.
+#[test]
+#[ignore = "requiere Docker y la imagen ak-sandbox-test (just test-sandbox)"]
+fn docker_sandbox_auth_status_probe_works_via_fd() {
+    let owner = Owner::new();
+    let l = launcher(&owner, settings("256m", "none", None));
+
+    // Camino feliz: con token en `probe_env`, la sonda autentica por FD 3.
+    let ok_role = role(Arc::clone(&l), "oauth_token");
+    ok_role.health_check().unwrap();
+
+    // Control negativo: `FAKE_CLAUDE_AUTH=oauth_token` sin token en `probe_env` falla cerrado.
+    let bad_factory = ProfileFactory::new(FactoryConfig {
+        tenant: TenantId::INTERNAL,
+        internal_tenant: TenantId::INTERNAL,
+        claude_bin: FAKE.into(),
+        launcher: l,
+        probe_env: SandboxEnv::new().with("FAKE_CLAUDE_AUTH", "oauth_token"),
+        allowed_env: vec!["FAKE_CLAUDE_AUTH".into()],
+        own_loop: ak_drivers::OwnLoopConfig::default(),
+    });
+    let bad_role = bad_factory
+        .load_role_file(&fixtures().join("roles/dev_subscription.toml"))
+        .unwrap();
+    let err = bad_role.health_check().unwrap_err();
+    assert!(
+        matches!(err, ak_drivers::HealthError::NotLoggedIn { .. }),
+        "se esperaba NotLoggedIn, llegó {err:?}"
     );
     assert!(client().owned(&owner.0).unwrap().is_empty());
 }

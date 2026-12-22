@@ -61,7 +61,7 @@ pub use port::{
     CancelFlag, ExecutionPort, FailureKind, GitIdentity, Harness, HealthError, Notification,
     PauseReason, ProviderAdapter, RoleDirective, RunOutcome, RunRequest, RunResult,
 };
-pub use subscription::SubscriptionAdapter;
+pub use subscription::{OAUTH_TOKEN_ENV, SubscriptionAdapter};
 
 /// Tope del texto final que guarda el [`RunResult`] (E8-S4): un plan de 25 issues entra holgado.
 pub const MAX_FINAL_TEXT_BYTES: usize = 64 * 1024;

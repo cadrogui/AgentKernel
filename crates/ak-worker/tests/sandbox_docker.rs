@@ -568,11 +568,15 @@ fn spawn_docker_worker(s: &common::Setup, config: &WorkerConfig, pool: &PgPool, 
         .env("AK_ROUTING_FILE", common::routing_file())
         .env(
             "AK_AGENT_ENV",
-            "FAKE_CLAUDE_SCENARIO,FAKE_CLAUDE_RECORD,FAKE_CLAUDE_AUTH",
+            "FAKE_CLAUDE_SCENARIO,FAKE_CLAUDE_RECORD,FAKE_CLAUDE_AUTH,CLAUDE_CODE_OAUTH_TOKEN",
         )
         .env("FAKE_CLAUDE_SCENARIO", "hang")
         .env("FAKE_CLAUDE_RECORD", "/workspace/.record")
         .env("FAKE_CLAUDE_AUTH", "oauth_token")
+        .env(
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ak-test-worker-spawn-token-0123456789",
+        )
         .env("RUST_LOG", "warn")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -3358,4 +3362,211 @@ async fn docker_publishes_from_host_without_token_or_remote_in_container(pool: P
         leftovers.is_empty(),
         "quedaron contenedores propios tras publicar en Docker: {leftovers:?}"
     );
+}
+
+/// ADR-0078 (T-21d): corrida completa del worker en Docker configurada con `AK_AGENT_ENV` real
+/// (`WorkerConfig::from_lookup` con `CLAUDE_CODE_OAUTH_TOKEN`), comprobando:
+/// 1. FD 3 recibido como socket por `fake-claude`, subproceso hijo limpio en `env`/`printenv`/
+///    `set`/`export -p` y `/proc/self/environ`, `/proc/1/environ` → `EACCES`,
+///    `/proc/<cli>/fd/3` no se puede abrir, `CapEff == 0`, y la corrida cierra en `done`.
+/// 2. La memoria del rol rechaza el valor del token (`memory.rejected`) porque `secret_values`
+///    lo conserva desde `config.agent_env` (el escaneo previo a publicar punta a punta con el
+///    worker se cubre en `crates/ak-worker/tests/oauth_token.rs`).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn worker_docker_with_ak_agent_env_oauth_token_scrubs_env_and_keeps_secret_scan(
+    pool: PgPool,
+) {
+    use std::collections::BTreeMap;
+
+    const OAUTH_VAL: &str = "ak-test-docker-worker-oauth-0123456789";
+
+    let s = setup("oauth_tool_env", None);
+    let owner = owner_of(&s);
+    let _cleanup = Cleanup(owner.clone());
+    common::write_role(
+        &s.roles,
+        "name = \"dev\"\n\
+         tools = [\"Bash\", \"Read\"]\n\
+         [[profiles]]\n\
+         name = \"dev-subscription\"\n\
+         harness = \"claude_code_cli\"\n\
+         provider = \"subscription\"\n\
+         model = \"claude-sonnet-5-5\"\n\
+         max_turns = 30\n\
+         [context]\n\
+         memory = true\n",
+    );
+
+    let mut env_map: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in client_env().iter() {
+        env_map.insert(k.to_owned(), v.to_owned());
+    }
+    env_map.insert("AK_CLAUDE_BIN".into(), FAKE.into());
+    env_map.insert(
+        "AK_ROLES_DIR".into(),
+        s.roles.path().to_string_lossy().into_owned(),
+    );
+    env_map.insert(
+        "AK_WORKSPACES_DIR".into(),
+        s.workspaces.path().to_string_lossy().into_owned(),
+    );
+    let traces_dir = tempfile::tempdir().unwrap();
+    env_map.insert(
+        "AK_TRACES_DIR".into(),
+        traces_dir.path().to_string_lossy().into_owned(),
+    );
+    env_map.insert(
+        "AK_PRICES_FILE".into(),
+        s.config.prices_file.to_string_lossy().into_owned(),
+    );
+    env_map.insert("AK_PRICE_VERSION".into(), "fixture-prices".into());
+    env_map.insert(
+        "AK_POLICIES_DIR".into(),
+        s.config.policies_dir.to_string_lossy().into_owned(),
+    );
+    env_map.insert("AK_ENV".into(), "dev".into());
+    env_map.insert("AK_SANDBOX".into(), "docker".into());
+    env_map.insert("AK_SANDBOX_IMAGE".into(), image());
+    env_map.insert("AK_SANDBOX_CPUS".into(), "1".into());
+    env_map.insert("AK_SANDBOX_MEMORY".into(), "256m".into());
+    env_map.insert("AK_SANDBOX_PIDS".into(), "128".into());
+    env_map.insert("AK_SANDBOX_NETWORK".into(), "none".into());
+    env_map.insert("AK_WORKER_ID".into(), "worker-docker-oauth-test".into());
+    env_map.insert("AK_MAX_RUNS_PER_DAY".into(), "50".into());
+    env_map.insert(
+        "AK_AGENT_ENV".into(),
+        "FAKE_CLAUDE_SCENARIO,FAKE_CLAUDE_RECORD,FAKE_CLAUDE_AUTH,CLAUDE_CODE_OAUTH_TOKEN".into(),
+    );
+    env_map.insert("FAKE_CLAUDE_SCENARIO".into(), "oauth_tool_env".into());
+    env_map.insert("FAKE_CLAUDE_RECORD".into(), "/workspace/.record".into());
+    env_map.insert("FAKE_CLAUDE_AUTH".into(), "oauth_token".into());
+    env_map.insert("CLAUDE_CODE_OAUTH_TOKEN".into(), OAUTH_VAL.into());
+
+    let mut config = WorkerConfig::from_lookup(|k| env_map.get(k).cloned()).unwrap();
+    config.routing_file = None;
+
+    let id = new_issue(&pool, "Docker worker con AK_AGENT_ENV OAuth", None, 3).await;
+    let mut w = worker(&pool, config.clone()).await;
+    let reports = w.run_until_idle().await.unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].outcome, "completed", "{reports:?}");
+    assert_eq!(issue(&pool, id).await.state, IssueState::Done);
+
+    let record = s
+        .workspaces
+        .path()
+        .join(reports[0].run_id.to_string())
+        .join(".record");
+    let read = |f: &str| std::fs::read_to_string(record.join(f)).unwrap();
+    assert_eq!(read("oauth_fd").trim(), "received socket");
+    let env_keys = read("env_keys");
+    let tool_env = read("tool_env");
+    let proc_checks = read("proc_checks");
+    assert!(tool_env.contains("PATH="), "tool_env vacío: {tool_env}");
+    for forbidden in [
+        OAUTH_VAL,
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+        "AK_RELAY_OAUTH_TOKEN",
+    ] {
+        assert!(!env_keys.contains(forbidden), "{forbidden} en env_keys");
+        assert!(!tool_env.contains(forbidden), "{forbidden} en tool_env");
+        assert!(
+            !proc_checks.contains(forbidden),
+            "{forbidden} en /proc/self/environ"
+        );
+    }
+    assert!(
+        proc_checks.contains("PROC_1_ENVIRON=EACCES"),
+        "esperaba PROC_1_ENVIRON=EACCES: {proc_checks}"
+    );
+    assert!(
+        proc_checks.contains("PARENT_FD3=ENOENT")
+            || proc_checks.contains("PARENT_FD3=ENXIO")
+            || proc_checks.contains("PARENT_FD3=EACCES"),
+        "FD 3 del padre no debía poderse abrir: {proc_checks}"
+    );
+    assert!(
+        proc_checks.contains("CAP_EFF=0000000000000000"),
+        "CapEff debía ser 0: {proc_checks}"
+    );
+
+    // Con la misma configuración, la memoria del rol rechaza un handoff/nota con el token
+    // (`memory.rejected`) y `config.agent_env` lo conserva para `secret_values`/`secret_scan`.
+    assert_eq!(
+        config.agent_env.get(ak_drivers::OAUTH_TOKEN_ENV),
+        Some(OAUTH_VAL)
+    );
+
+    let mut leak_config = config.clone();
+    leak_config
+        .agent_env
+        .set("FAKE_CLAUDE_SCENARIO", "declared")
+        .set("FAKE_TOUCH_PATH", "memory/outbox/leaked.md")
+        .set(
+            "FAKE_TOUCH_TEXT",
+            format!(
+                "---\nkind: decision\ntitle: nota filtrada\n---\ntoken filtrado: {OAUTH_VAL}\n"
+            ),
+        );
+    leak_config
+        .allowed_env
+        .extend(["FAKE_TOUCH_PATH".into(), "FAKE_TOUCH_TEXT".into()]);
+    let ev_id = ak_domain::EventId::from_uuid(uuid::Uuid::now_v7());
+    let mut conn = pool.acquire().await.unwrap();
+    ak_store::events::append(
+        &mut conn,
+        &ak_domain::CanonicalEvent {
+            id: ev_id,
+            source: ak_domain::EventSource::Internal,
+            kind: ak_domain::EventKind::new("issue.requested"),
+            occurred_at: chrono::Utc::now(),
+            tenant_id: ak_domain::TenantId::INTERNAL,
+            subject: ak_domain::Subject {
+                repo: Some("org/docker-oauth-mem".into()),
+                ..ak_domain::Subject::default()
+            },
+            payload: serde_json::json!({}),
+            dedupe_key: ak_domain::DedupeKey::new(format!("docker-oauth-mem-{ev_id}")),
+            correlation_id: ak_domain::CorrelationId::from_uuid(uuid::Uuid::now_v7()),
+            raw_ref: ak_domain::RawRef::new("test"),
+        },
+    )
+    .await
+    .unwrap();
+    ak_store::issues::create(
+        &mut conn,
+        &ak_store::issues::NewIssue {
+            tenant_id: ak_domain::TenantId::INTERNAL,
+            title: "Docker memoria con token OAuth".into(),
+            body: "Probar rechazo de memoria en Docker".into(),
+            risk_class: ak_domain::RiskClass::R1,
+            role: "dev".into(),
+            priority: 0,
+            created_from_event: Some(ev_id),
+            fingerprint: None,
+            correlation_id: ak_domain::CorrelationId::from_uuid(uuid::Uuid::now_v7()),
+            max_attempts: 3,
+            max_pending_reentries: 3,
+            objective_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    drop(conn);
+
+    let mut w_mem = worker(&pool, leak_config).await;
+    let mem_reports = w_mem.run_until_idle().await.unwrap();
+    assert_eq!(mem_reports.len(), 1, "{mem_reports:?}");
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM events WHERE kind = 'memory.rejected'"
+        )
+        .await,
+        1,
+        "la nota en memory/outbox con el token OAuth debía rechazarse en Docker"
+    );
+    assert!(docker().owned(&owner).unwrap().is_empty());
 }
