@@ -182,4 +182,328 @@ mod tests {
         assert!(history.contains("rtk git status"), "{history}");
         assert!(history.contains("\"x\" \\"), "{history}");
     }
+
+    const TEST_OAUTH_TOKEN: &str = "ak-test-relay-fixture-0123456789";
+
+    fn write_fake_rtk(bin_dir: &std::path::Path, script: &str) {
+        let rtk = bin_dir.join("rtk");
+        std::fs::write(&rtk, script).unwrap();
+        std::fs::set_permissions(&rtk, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+    }
+
+    /// Lanza el relay tras cerrar cualquier descriptor ajeno (3..63) heredado del proceso de
+    /// tests, para comprobar con certeza qué descriptores deja abiertos el propio relay.
+    fn relay_command_clean_fds() -> Command {
+        let mut cmd = Command::new("perl");
+        cmd.arg("-e")
+            .arg("use POSIX (); POSIX::close($_) for 3..63; exec { $ARGV[0] } @ARGV or die $!;")
+            .arg("--")
+            .arg("perl")
+            .arg("-e")
+            .arg(RELAY)
+            .arg("--");
+        cmd
+    }
+
+    #[test]
+    fn relay_delivers_oauth_token_on_fd3_and_scrubs_relay_and_claude_oauth_vars() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        write_fake_rtk(
+            &bin,
+            "#!/bin/bash\nif [ \"$2\" = \"--format\" ]; then printf '{\"summary\":{\"total_saved\":5}}\\n'; \
+             else printf 'history-ok\\n'; fi\n",
+        );
+
+        let reader = r#"
+use strict;
+use warnings;
+use POSIX ();
+die "fd_env=" . ($ENV{CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR} // '<undef>')
+    unless ($ENV{CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR} // '') eq '3';
+die "relay_present" if exists $ENV{AK_RELAY_OAUTH_TOKEN};
+die "claude_oauth_present" if exists $ENV{CLAUDE_CODE_OAUTH_TOKEN};
+for my $fd (4..31) {
+    if (open(my $leaked, '<&=', $fd)) {
+        close($leaked);
+        die "leaked_fd=$fd";
+    }
+    die "unexpected_errno_fd_$fd=$!" unless $! == POSIX::EBADF;
+}
+open(my $fh, '<&=', 3) or die "open_fd3: $!";
+die "fd3_not_socket" unless -S $fh;
+local $SIG{ALRM} = sub { die "eof_timeout_write_end_open\n" };
+alarm(2);
+local $/;
+my $data = <$fh>;
+alarm(0);
+close($fh);
+die "no_newline" unless defined($data) && $data =~ s/\n\z//;
+print $data . "\n";
+exit 7;
+"#;
+
+        let multibyte_4096 = "é".repeat(ak_drivers::OAUTH_TOKEN_MAX_BYTES / 2);
+        assert_eq!(multibyte_4096.len(), ak_drivers::OAUTH_TOKEN_MAX_BYTES);
+        assert_eq!(
+            multibyte_4096.chars().count(),
+            ak_drivers::OAUTH_TOKEN_MAX_BYTES / 2
+        );
+
+        for expected in [
+            TEST_OAUTH_TOKEN.to_owned(),
+            "x".repeat(ak_drivers::OAUTH_TOKEN_MAX_BYTES),
+            multibyte_4096,
+        ] {
+            let out = relay_command_clean_fds()
+                .arg("perl")
+                .arg("-e")
+                .arg(reader)
+                .env_clear()
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env(ak_drivers::OAUTH_RELAY_ENV, &expected)
+                .env("CLAUDE_CODE_OAUTH_TOKEN", "ak-test-debe-borrarse")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(7),
+                "len={} falló con {:?}: stderr={}",
+                expected.len(),
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let lines: Vec<&str> = stdout.lines().collect();
+            assert_eq!(lines.len(), 2, "len={}: {stdout}", expected.len());
+            assert_eq!(lines[0], expected);
+            let gain: serde_json::Value = serde_json::from_str(lines[1]).expect(lines[1]);
+            assert_eq!(gain["type"], "ak_rtk_gain");
+            assert!(!lines[1].contains(&expected));
+        }
+    }
+
+    #[test]
+    fn relay_fails_closed_exit_126_on_empty_oversized_or_control_char_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = dir.path().join("no-debe-crearse");
+        let marker = r#"
+open(my $f, '>', $ARGV[0]) or die $!;
+print $f "ran\n";
+close($f);
+"#;
+        let multibyte_4097 = format!("{}a", "é".repeat(ak_drivers::OAUTH_TOKEN_MAX_BYTES / 2));
+        assert_eq!(multibyte_4097.len(), ak_drivers::OAUTH_TOKEN_MAX_BYTES + 1);
+        assert_eq!(
+            multibyte_4097.chars().count(),
+            ak_drivers::OAUTH_TOKEN_MAX_BYTES / 2 + 1
+        );
+
+        let invalid_cases: Vec<(&str, String)> = vec![
+            ("vacío", String::new()),
+            (
+                "4097 bytes ASCII",
+                "y".repeat(ak_drivers::OAUTH_TOKEN_MAX_BYTES + 1),
+            ),
+            ("4097 bytes UTF-8 multibyte", multibyte_4097),
+            ("salto de línea", "ak-test-con\nsalto".into()),
+            ("retorno de carro", "ak-test-con\rretorno".into()),
+            ("tabulador", "ak-test-con\ttab".into()),
+            ("DEL 0x7f", "ak-test-con\x7fdel".into()),
+        ];
+
+        for (label, bad_token) in invalid_cases {
+            let _ = std::fs::remove_file(&sentinel);
+            let out = Command::new("perl")
+                .arg("-e")
+                .arg(RELAY)
+                .arg("--")
+                .arg("perl")
+                .arg("-e")
+                .arg(marker)
+                .arg(&sentinel)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env(ak_drivers::OAUTH_RELAY_ENV, &bad_token)
+                .env("CLAUDE_CODE_OAUTH_TOKEN", "ak-test-debe-borrarse")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(126),
+                "caso '{label}' debía salir con 126, salió con {:?} (stderr={})",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                !sentinel.exists(),
+                "caso '{label}' no debía ejecutar el programa"
+            );
+            assert!(
+                out.stdout.is_empty(),
+                "caso '{label}' no debía escribir en stdout: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            if !bad_token.is_empty() {
+                assert!(
+                    !String::from_utf8_lossy(&out.stderr).contains(&bad_token),
+                    "caso '{label}' filtró el valor en stderr"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn relay_without_oauth_var_preserves_legacy_behavior() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        write_fake_rtk(
+            &bin,
+            "#!/bin/bash\nif [ \"$2\" = \"--format\" ]; then printf '{\"ok\":true}\\n'; else printf 'h\\n'; fi\n",
+        );
+        let legacy_val = "ak-test-legado-sin-variable-interna";
+        let check = r#"
+use strict;
+use warnings;
+use POSIX ();
+die "fd_env_present" if exists $ENV{CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR};
+die "relay_present" if exists $ENV{AK_RELAY_OAUTH_TOKEN};
+die "claude_oauth_missing" unless ($ENV{CLAUDE_CODE_OAUTH_TOKEN} // '') eq $ARGV[0];
+for my $fd (3..31) {
+    if (open(my $leaked, '<&=', $fd)) {
+        close($leaked);
+        die "leaked_fd=$fd";
+    }
+    die "unexpected_errno_fd_$fd=$!" unless $! == POSIX::EBADF;
+}
+print "legacy-ok\n";
+"#;
+        let out = relay_command_clean_fds()
+            .arg("perl")
+            .arg("-e")
+            .arg(check)
+            .arg(legacy_val)
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("CLAUDE_CODE_OAUTH_TOKEN", legacy_val)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "falló con {:?}: stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 2, "{stdout}");
+        assert_eq!(lines[0], "legacy-ok");
+        let gain: serde_json::Value = serde_json::from_str(lines[1]).expect(lines[1]);
+        assert_eq!(gain["type"], "ak_rtk_gain");
+    }
+
+    #[test]
+    fn relay_never_leaks_oauth_token_on_child_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        write_fake_rtk(
+            &bin,
+            "#!/bin/bash\nif [ \"$2\" = \"--format\" ]; then printf '{\"ok\":true}\\n'; else printf 'hist\\n'; fi\n",
+        );
+        let out = Command::new("perl")
+            .arg("-e")
+            .arg(RELAY)
+            .arg("--")
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg("echo 'fallo-stdout'; echo 'fallo-stderr' >&2; exit 42")
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env(ak_drivers::OAUTH_RELAY_ENV, TEST_OAUTH_TOKEN)
+            .env("CLAUDE_CODE_OAUTH_TOKEN", "ak-test-legado-no-filtrar")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(42));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stdout.contains(TEST_OAUTH_TOKEN),
+            "el token apareció en stdout: {stdout}"
+        );
+        assert!(
+            !stderr.contains(TEST_OAUTH_TOKEN),
+            "el token apareció en stderr: {stderr}"
+        );
+        assert!(stdout.contains("ak_rtk_gain"), "{stdout}");
+    }
+
+    #[test]
+    fn relay_scrubs_oauth_vars_and_fd3_for_rtk_gain_subprocesses() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let log_file = dir.path().join("rtk-checks.log");
+        let rtk_script = format!(
+            r#"#!/usr/bin/env perl
+use strict;
+use warnings;
+use POSIX ();
+die "relay_present" if exists $ENV{{AK_RELAY_OAUTH_TOKEN}};
+die "claude_oauth_present" if exists $ENV{{CLAUDE_CODE_OAUTH_TOKEN}};
+die "fd_env_present" if exists $ENV{{CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR}};
+for my $fd (3..31) {{
+    if (open(my $leaked, '<&=', $fd)) {{
+        close($leaked);
+        die "leaked_fd=$fd";
+    }}
+    die "unexpected_errno_fd_$fd=$!" unless $! == POSIX::EBADF;
+}}
+open(my $log, '>>', '{}') or die $!;
+print $log join(' ', @ARGV) . "\n";
+close($log);
+if (($ARGV[1] // '') eq '--format') {{
+    print "{{\"summary\":{{\"total_saved\":1}}}}\n";
+}} else {{
+    print "hist-ok\n";
+}}
+"#,
+            log_file.display()
+        );
+        write_fake_rtk(&bin, &rtk_script);
+
+        let out = relay_command_clean_fds()
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg("echo 'cli-ok'")
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env(ak_drivers::OAUTH_RELAY_ENV, TEST_OAUTH_TOKEN)
+            .env("CLAUDE_CODE_OAUTH_TOKEN", "ak-test-debe-borrarse")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "falló con {:?}: stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 2, "{stdout}");
+        let gain: serde_json::Value = serde_json::from_str(lines[1]).expect(lines[1]);
+        assert_eq!(gain["type"], "ak_rtk_gain");
+
+        let logged = std::fs::read_to_string(&log_file).expect("rtk falso debía ejecutarse");
+        assert!(logged.contains("gain --format json"), "{logged}");
+        assert!(logged.contains("gain --history"), "{logged}");
+    }
 }

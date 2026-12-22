@@ -547,3 +547,142 @@ print $data;
         bad_out.status.code()
     );
 }
+
+#[test]
+#[ignore = "requiere Docker y la imagen ak-sandbox-test (just test-sandbox)"]
+fn docker_run_relay_delivers_oauth_token_on_fd3_and_blocks_proc_1_environ() {
+    use ak_drivers::{Invocation, Launcher, OAuthToken};
+    use std::process::Stdio;
+
+    let owner = Owner::new();
+    let l = launcher(&owner, settings("256m", "none", None));
+    let token = "ak-test-docker-relay-fd3-0123456789";
+    let reader = r#"
+use strict;
+use warnings;
+use POSIX ();
+die "running_as_root:$>/$<" if $> == 0 || $< == 0;
+die "expected_agent_uid:$>/$<" unless $> == 10001 && $< == 10001;
+die "fd_env=" . ($ENV{CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR} // '<undef>')
+    unless ($ENV{CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR} // '') eq '3';
+die "relay_present" if exists $ENV{AK_RELAY_OAUTH_TOKEN};
+die "claude_oauth_present" if exists $ENV{CLAUDE_CODE_OAUTH_TOKEN};
+for my $fd (4..31) {
+    if (open(my $leaked, '<&=', $fd)) {
+        close($leaked);
+        die "leaked_fd=$fd";
+    }
+    die "unexpected_errno_fd_$fd=$!" unless $! == POSIX::EBADF;
+}
+if (open(my $p1, '<', '/proc/1/environ')) {
+    close($p1);
+    die "proc_1_environ_readable";
+}
+die "proc_1_environ_errno=$!" unless $! == POSIX::EACCES;
+open(my $fh, '<&=', 3) or die "open_fd3: $!";
+die "fd3_not_socket" unless -S $fh;
+local $SIG{ALRM} = sub { die "eof_timeout_write_end_open\n" };
+alarm(2);
+local $/;
+my $data = <$fh>;
+alarm(0);
+close($fh);
+die "no_newline" unless defined($data) && $data =~ s/\n\z//;
+print $data . "\n";
+"#;
+    let env = SandboxEnv::new().with("CLAUDE_CODE_OAUTH_TOKEN", "ak-test-debe-borrarse");
+    let run_id = RunId::from_uuid(Uuid::from_u128(unique()));
+    let inv = Invocation {
+        program: Path::new("/usr/bin/perl"),
+        args: vec!["-e".into(), reader.into()],
+        env: &env,
+        cwd: None,
+        mounts: &[],
+        run_id: Some(run_id),
+        verifier: false,
+        tool_job: None,
+        oauth_token: Some(OAuthToken::new(token)),
+    };
+    let child = l
+        .command(&inv)
+        .unwrap()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let handle = l.handle(&inv, &child);
+    let out = child.wait_with_output().unwrap();
+    l.finish(&handle);
+    assert!(
+        out.status.success(),
+        "corrida Docker con relay falló con {:?}: stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let first_line = stdout.lines().next().unwrap_or("");
+    assert_eq!(first_line, token, "stdout={stdout}");
+    assert!(
+        !client().exists(&container_name(run_id)).unwrap(),
+        "el contenedor de la corrida debía eliminarse"
+    );
+
+    // Control negativo: token inválido sale con 126 sin ejecutar el lector ni emitir stdout.
+    let workdir = tempfile::tempdir().unwrap();
+    let sentinel_host = workdir.path().join("no-debe-crearse");
+    let marker = r#"
+open(my $f, '>', $ARGV[0]) or die $!;
+print $f "ran\n";
+close($f);
+"#;
+    let bad_run_id = RunId::from_uuid(Uuid::from_u128(unique()));
+    let mounts = [Mount {
+        host: workdir.path().to_path_buf(),
+        target: CONTAINER_WORKDIR.into(),
+        read_only: false,
+    }];
+    let bad_inv = Invocation {
+        program: Path::new("/usr/bin/perl"),
+        args: vec![
+            "-e".into(),
+            marker.into(),
+            format!("{CONTAINER_WORKDIR}/no-debe-crearse").into(),
+        ],
+        env: &env,
+        cwd: Some(Path::new(CONTAINER_WORKDIR)),
+        mounts: &mounts,
+        run_id: Some(bad_run_id),
+        verifier: false,
+        tool_job: None,
+        oauth_token: Some(OAuthToken::new("ak-test-con\nsalto")),
+    };
+    let bad_child = l
+        .command(&bad_inv)
+        .unwrap()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let bad_handle = l.handle(&bad_inv, &bad_child);
+    let bad_out = bad_child.wait_with_output().unwrap();
+    l.finish(&bad_handle);
+    assert_eq!(
+        bad_out.status.code(),
+        Some(126),
+        "token inválido en corrida Docker debía salir 126, salió {:?} (stderr={})",
+        bad_out.status.code(),
+        String::from_utf8_lossy(&bad_out.stderr)
+    );
+    assert!(
+        !sentinel_host.exists(),
+        "con token inválido el programa no debía ejecutarse"
+    );
+    assert!(
+        bad_out.stdout.is_empty(),
+        "con token inválido stdout debía quedar vacío: {}",
+        String::from_utf8_lossy(&bad_out.stdout)
+    );
+    assert!(client().owned(&owner.0).unwrap().is_empty());
+}
