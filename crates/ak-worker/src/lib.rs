@@ -497,6 +497,7 @@ impl Worker {
         pool: PgPool,
         metrics: Metrics,
     ) -> Result<Self, WorkerError> {
+        config::validate_oauth_token(&config.agent_env)?;
         let prices = load_prices(&config.prices_file, &config.price_version)?;
         // Una regla inválida impide arrancar (E2-S1).
         let router = match &config.routing_file {

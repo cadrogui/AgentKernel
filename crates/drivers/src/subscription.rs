@@ -9,9 +9,15 @@ use crate::capabilities::Capabilities;
 use crate::claude_cli::{ClaudeCodeCli, limit_reset_epoch};
 use crate::env::SandboxEnv;
 use crate::kinds::ProviderKind;
+use crate::launcher::{OAUTH_RELAY_ENV, OAuthToken};
 use crate::port::{
     FailureKind, HealthError, Notification, PauseReason, ProviderAdapter, RoleDirective, RunOutcome,
 };
+
+/// Variable de entorno desde la que el operador entrega el token de la suscripción (`AK_AGENT_ENV`).
+/// El arnés la extrae antes de `prepare_env` para enviarla por descriptor (FD 3, ADR-0078) y
+/// `BLOCKED_NAMES` impide que llegue al entorno del proceso lanzado.
+pub const OAUTH_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 
 /// Lista blanca por defecto del entorno de la CLI con suscripción. Todo lo demás se quita
 /// antes de lanzar el proceso; el operador puede sumar nombres con
@@ -36,8 +42,18 @@ pub const DEFAULT_ALLOWED_ENV: [&str; 14] = [
 /// Prefijos que cambian de proveedor, de credencial o de endpoint (y harían facturar por
 /// token o mandar el tráfico a otro lado). Se bloquean aunque estén en la lista blanca.
 const BLOCKED_PREFIXES: [&str; 3] = ["ANTHROPIC_", "CLAUDE_CODE_USE_", "AWS_"];
-/// Nombres sueltos con el mismo efecto que no caen en los prefijos.
-const BLOCKED_NAMES: [&str; 1] = ["CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR"];
+/// Nombres sueltos con el mismo efecto que no caen en los prefijos, más las variables de entrega
+/// del token OAuth y los descriptores de credenciales (ADR-0078 §2): nunca llegan al entorno del
+/// proceso lanzado por ningún camino.
+const BLOCKED_NAMES: [&str; 7] = [
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+    OAUTH_TOKEN_ENV,
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR",
+    OAUTH_RELAY_ENV,
+];
 
 pub(crate) fn is_blocked(name: &str) -> bool {
     BLOCKED_PREFIXES.iter().any(|p| name.starts_with(p)) || BLOCKED_NAMES.contains(&name)
@@ -147,14 +163,17 @@ impl ProviderAdapter for SubscriptionAdapter {
 
     fn health_check(&self, profile: &str) -> Result<(), HealthError> {
         let mut env = self.probe_env.clone();
+        // Extraer el token antes de `prepare_env` (ADR-0078 §6): `BLOCKED_NAMES` y la lista blanca
+        // lo descartan del entorno; el redactor de errores sigue usando `&self.probe_env` completo.
+        let oauth_token = env.remove(OAUTH_TOKEN_ENV).map(OAuthToken::new);
         self.prepare_env(&mut env);
-        let (exit_ok, stdout) =
-            self.probe
-                .auth_status(&env)
-                .map_err(|message| HealthError::Probe {
-                    profile: profile.to_owned(),
-                    message,
-                })?;
+        let (exit_ok, stdout) = self
+            .probe
+            .auth_status(&env, oauth_token, &self.probe_env)
+            .map_err(|message| HealthError::Probe {
+                profile: profile.to_owned(),
+                message,
+            })?;
         let status: AuthStatus = match serde_json::from_str(stdout.trim()) {
             Ok(s) => s,
             // Sin JSON legible: si además salió con error, se asume sin login.
@@ -189,7 +208,7 @@ impl ProviderAdapter for SubscriptionAdapter {
 mod tests {
     use super::*;
 
-    const SWITCHERS: [&str; 17] = [
+    const SWITCHERS: [&str; 23] = [
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
         "ANTHROPIC_BASE_URL",
@@ -207,6 +226,12 @@ mod tests {
         "CLAUDE_CODE_USE_GATEWAY",
         "CLAUDE_CODE_USE_MANTLE",
         "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+        "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
+        "CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR",
+        "AK_RELAY_OAUTH_TOKEN",
     ];
 
     fn adapter(extra: &[&str]) -> SubscriptionAdapter {

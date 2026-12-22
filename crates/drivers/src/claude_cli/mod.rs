@@ -17,9 +17,10 @@ use crate::declared::{CheckpointLimiter, Declared};
 use crate::env::SandboxEnv;
 use crate::factory::ProfileSpec;
 use crate::handoff::Handoff;
-use crate::kinds::HarnessKind;
-use crate::launcher::{HostLauncher, Invocation, Launcher};
+use crate::kinds::{HarnessKind, ProviderKind};
+use crate::launcher::{HostLauncher, Invocation, Launcher, OAuthToken};
 use crate::port::{FailureKind, Harness, ProviderAdapter, RunOutcome, RunRequest, RunResult};
+use crate::subscription::{OAUTH_TOKEN_ENV, is_blocked};
 use crate::trace::TraceWriter;
 use crate::usage::{RunUsage, TurnUsage};
 
@@ -119,7 +120,15 @@ impl ClaudeCodeCli {
     }
 
     /// Sonda sin corrida (`--version`, `auth status`), en el mismo sandbox que las corridas.
-    fn probe(&self, env: &SandboxEnv, args: &[&str]) -> Result<Output, String> {
+    /// `redactor` es el entorno completo sin filtrar (incluye el token OAuth aunque haya salido
+    /// del entorno del proceso).
+    fn probe(
+        &self,
+        env: &SandboxEnv,
+        args: &[&str],
+        oauth_token: Option<OAuthToken>,
+        redactor: &SandboxEnv,
+    ) -> Result<Output, String> {
         let invocation = Invocation {
             program: &self.bin,
             args: args.iter().map(OsString::from).collect(),
@@ -129,17 +138,20 @@ impl ClaudeCodeCli {
             run_id: None,
             verifier: false,
             tool_job: None,
-            oauth_token: None,
+            oauth_token,
         };
         self.launcher
             .command(&invocation)
             .and_then(|mut cmd| cmd.stdin(Stdio::null()).output())
-            .map_err(|e| env.redact(&e.to_string()))
+            .map_err(|e| redactor.redact(&e.to_string()))
     }
 
     /// `claude --version`, para comparar con `infra/versions.toml` (L-001).
+    /// Nunca recibe el token OAuth ni variables bloqueadas, aunque vengan en `env`.
     pub fn version(&self, env: &SandboxEnv) -> Result<String, String> {
-        let out = self.probe(env, &["--version"])?;
+        let mut probe_env = env.clone();
+        probe_env.retain(|name| !is_blocked(name));
+        let out = self.probe(&probe_env, &["--version"], None, env)?;
         if !out.status.success() {
             return Err(format!("claude --version salió con {}", out.status));
         }
@@ -153,8 +165,13 @@ impl ClaudeCodeCli {
 
     /// `claude auth status --json`: devuelve (exit ok, stdout). Lo usa la verificación de
     /// login del proveedor suscripción. stdout incluye el email: no se guarda ni se loguea.
-    pub(crate) fn auth_status(&self, env: &SandboxEnv) -> Result<(bool, String), String> {
-        let out = self.probe(env, &["auth", "status", "--json"])?;
+    pub(crate) fn auth_status(
+        &self,
+        env: &SandboxEnv,
+        oauth_token: Option<OAuthToken>,
+        redactor: &SandboxEnv,
+    ) -> Result<(bool, String), String> {
+        let out = self.probe(env, &["auth", "status", "--json"], oauth_token, redactor)?;
         Ok((
             out.status.success(),
             String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -168,6 +185,7 @@ impl ClaudeCodeCli {
         spec: &ProfileSpec,
         request: &RunRequest,
         env: &SandboxEnv,
+        oauth_token: Option<OAuthToken>,
         redactor: &SandboxEnv,
     ) -> RunResult {
         let failed = |kind: FailureKind| RunResult {
@@ -191,7 +209,7 @@ impl ClaudeCodeCli {
             run_id: Some(request.run_id),
             verifier: false,
             tool_job: None,
-            oauth_token: None,
+            oauth_token,
         };
         // El launcher da grupo de procesos propio (host) o contenedor propio (Docker): al
         // vencer el tope se mata todo, incluidos los nietos que retendrían el pipe.
@@ -487,7 +505,16 @@ impl Harness for ClaudeCodeCli {
         provider: &dyn ProviderAdapter,
         request: &RunRequest,
     ) -> RunResult {
+        // El redactor se arma primero con el entorno completo del pedido (incluido el token
+        // OAuth) antes de extraerlo del entorno (ADR-0078 §6).
+        let redactor = request.redactor();
         let mut env = request.env.clone();
+        // Extraer el token antes de `prepare_env` (que lo descarta por `BLOCKED_NAMES` y lista
+        // blanca), solo para el proveedor de suscripción (ADR-0078 §2/§6).
+        let oauth_token = (provider.kind() == ProviderKind::Subscription)
+            .then(|| env.remove(OAUTH_TOKEN_ENV))
+            .flatten()
+            .map(OAuthToken::new);
         provider.prepare_env(&mut env);
         // Las credenciales del broker entran después del filtro del proveedor: la lista negra
         // de nombres la aplica el catálogo (ADR-0048) y, además, el proveedor (ADR-0059).
@@ -507,8 +534,7 @@ impl Harness for ClaudeCodeCli {
         // búsqueda si la variable no está. Sin verificarlo con la CLI real, viaja exactamente
         // `--tools` (ADR-0066); ni el agente, ni `AK_AGENT_ENV`, ni una credencial lo cambian.
         env.set(TOOL_SEARCH_ENV, "false");
-        let redactor = request.redactor();
-        let mut result = self.execute(spec, request, &env, &redactor);
+        let mut result = self.execute(spec, request, &env, oauth_token, &redactor);
         // Se redacta con el entorno completo del pedido, también lo que el proveedor quitó:
         // todo texto del proceso pasa por aquí antes de quedar en el resultado (invariante 5).
         result.outcome = provider.refine_outcome(result.outcome).redacted(&redactor);

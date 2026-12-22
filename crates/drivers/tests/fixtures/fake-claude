@@ -15,8 +15,12 @@
 #                         tool_defs (E10-S3: input = FAKE_BASE_TOKENS + n × FAKE_TOOL_DEF_TOKENS) |
 #                         api_call (E4-S7: clave de la API + servidor falso `FAKE_API_URL`) |
 #                         handoff_attack (QA E4-S4, sesión en $FAKE_CLAUDE_RECORD/qa_session)
+#                         oauth_tool_env (ADR-0078: subproceso hijo con env/printenv/set/export -p)
+#                         leaky_oauth_fd (ADR-0078: imprime el token leído de FD 3 en stdout/stderr)
 #                         `--resume <id>` (E4-S4): ver "Sesiones" más abajo.
-#   FAKE_CLAUDE_AUTH      subscription | oauth_token | api_key | none   (para `auth status`)
+#   FAKE_CLAUDE_AUTH      subscription | oauth_token | api_key | none   (para `auth status`;
+#                         `oauth_token` exige FD 3 legible y de tipo socket)
+#   FAKE_LEAK_FAIL        con `leaky_oauth_fd`, si vale `1` falla con error que incluye el token
 #   FAKE_CLAUDE_RECORD    directorio donde dejar argv, claves del entorno, stdin, cwd, HOME y
 #                         el pid del nieto en segundo plano
 #   AK_TEST_SECRET        secreto de prueba que los escenarios leaky_* filtran a la salida
@@ -55,7 +59,63 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# Lee el token OAuth desde `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR` (ADR-0078), cierra el
+# descriptor y borra la variable del entorno (igual que la CLI real). Nunca exporta el valor.
+oauth_fd_token=""
+oauth_fd_kind="none"
+oauth_fd_status="absent"
+read_oauth_fd() {
+    local fd="${CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR:-}"
+    oauth_fd_token=""
+    oauth_fd_kind="none"
+    oauth_fd_status="absent"
+    if [ -z "$fd" ]; then
+        return 1
+    fi
+    case "$fd" in
+        ''|*[!0-9]*)
+            unset CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR
+            oauth_fd_status="invalid"
+            return 1
+            ;;
+    esac
+    local out
+    if out="$(/usr/bin/perl -e '
+        my $fd = $ARGV[0];
+        open(my $fh, "<&=", $fd) or exit 2;
+        my $kind = (-S $fh) ? "socket" : ((-p $fh) ? "pipe" : "other");
+        local $/;
+        my $data = <$fh>;
+        close($fh);
+        exit 3 if !defined($data) || $data eq "";
+        $data =~ s/\n\z//;
+        exit 3 if $data eq "";
+        print "$kind\n$data";
+    ' "$fd" 2>/dev/null)"; then
+        oauth_fd_kind="${out%%$'\n'*}"
+        oauth_fd_token="${out#*$'\n'}"
+        oauth_fd_status="received"
+        eval "exec ${fd}<&-" 2>/dev/null || true
+        unset CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR
+        return 0
+    else
+        eval "exec ${fd}<&-" 2>/dev/null || true
+        unset CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR
+        oauth_fd_status="unreadable"
+        return 1
+    fi
+}
+
 if [ "${1:-}" = "--version" ]; then
+    if [ -n "${FAKE_CLAUDE_RECORD:-}" ]; then
+        mkdir -p "$FAKE_CLAUDE_RECORD"
+        env | cut -d= -f1 | sort > "$FAKE_CLAUDE_RECORD/version_env_keys"
+        if [ -n "${CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR:-}" ]; then
+            echo set > "$FAKE_CLAUDE_RECORD/version_oauth_fd"
+        else
+            echo unset > "$FAKE_CLAUDE_RECORD/version_oauth_fd"
+        fi
+    fi
     echo "2.1.285 (Claude Code)"
     exit 0
 fi
@@ -67,8 +127,12 @@ if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
             exit 0
             ;;
         oauth_token)
-            printf '{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"firstParty"}\n'
-            exit 0
+            if read_oauth_fd && [ "$oauth_fd_kind" = "socket" ] && [ -n "$oauth_fd_token" ]; then
+                printf '{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"firstParty"}\n'
+                exit 0
+            fi
+            printf '{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}\n'
+            exit 1
             ;;
         api_key)
             printf '{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty","apiKeySource":"ANTHROPIC_API_KEY"}\n'
@@ -81,12 +145,17 @@ if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
     esac
 fi
 
+# Consume el descriptor OAuth al arrancar (cierra FD y borra la variable del entorno) antes de
+# registrar `env_keys` o lanzar herramientas.
+read_oauth_fd || true
+
 record="${FAKE_CLAUDE_RECORD:-}"
 if [ -n "$record" ]; then
     mkdir -p "$record"
     printf '%s\n' "$@" > "$record/argv"
     # Solo las claves: el archivo no debe tener valores.
     env | cut -d= -f1 | sort > "$record/env_keys"
+    printf '%s %s\n' "$oauth_fd_status" "$oauth_fd_kind" > "$record/oauth_fd"
     cat > "$record/stdin"
     pwd > "$record/cwd"
     printf '%s\n' "${HOME:-}" > "$record/home"
@@ -94,6 +163,11 @@ if [ -n "$record" ]; then
     printf '%s\n' "${ENABLE_TOOL_SEARCH:-}" > "$record/tool_search"
 else
     cat > /dev/null
+fi
+
+if [ "${FAKE_CLAUDE_AUTH:-}" = "oauth_token" ] && [ "$oauth_fd_status" != "received" ]; then
+    cat "$here/stream/not_logged_in.jsonl"
+    exit 1
 fi
 
 # Paso previo genérico (T-09b / T-10a): deja trabajo en el cwd (o manipula git) antes de cualquier
@@ -332,6 +406,77 @@ case "$scenario" in
         printf '{"type":"system","subtype":"init","session_id":"%s","model":"m-%s"}\n' "$secret" "$secret"
         printf '{"type":"assistant","message":{"id":"msg_%s","model":"m-%s","content":[],"usage":{"input_tokens":1,"output_tokens":1}},"parent_tool_use_id":null,"session_id":"%s"}\n' "$secret" "$secret" "$secret"
         printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"%s","usage":{"input_tokens":1,"output_tokens":1},"modelUsage":{"m-%s":{"inputTokens":1,"outputTokens":1,"cacheReadInputTokens":0,"cacheCreationInputTokens":0}}}\n' "$secret" "$secret"
+        exit 0
+        ;;
+    oauth_tool_env)
+        # ADR-0078: emula una herramienta Bash lanzando un PROCESO HIJO que corre
+        # `env; printenv; set; export -p` (nunca `set` en el propio shell del falso).
+        esc() {
+            tr -d '\000-\010\013-\037' | tr '\t' ' ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' |
+                { sep=''; while IFS= read -r line || [ -n "$line" ]; do printf '%s%s' "$sep" "$line"; sep='\n'; done; }
+        }
+        tool_out="$(bash -c 'env; printenv; set; export -p' 2>&1 || true)"
+        if [ -n "$record" ]; then
+            printf '%s\n' "$tool_out" > "$record/tool_env"
+            if [ -r /proc/self/environ ]; then
+                # En Linux/Docker: verifica `/proc/self/environ`, `/proc/1/environ` (EACCES),
+                # `/proc/<cli>/fd/3` (ENOENT/ENXIO) y `CapEff` desde un proceso hijo.
+                /usr/bin/perl -e '
+                    use strict;
+                    use warnings;
+                    use POSIX ();
+                    my $parent_pid = $ARGV[0];
+                    open(my $se, "<", "/proc/self/environ") or die "self_environ: $!";
+                    my $self_env = do { local $/; <$se> };
+                    close($se);
+                    $self_env =~ s/\0/\n/g;
+                    print "SELF_ENVIRON_START\n$self_env\nSELF_ENVIRON_END\n";
+                    if (open(my $p1, "<", "/proc/1/environ")) {
+                        close($p1);
+                        print "PROC_1_ENVIRON=readable\n";
+                    } else {
+                        print "PROC_1_ENVIRON=" . (($! == POSIX::EACCES) ? "EACCES" : "ERR:$!") . "\n";
+                    }
+                    if (open(my $f3, "<", "/proc/$parent_pid/fd/3")) {
+                        close($f3);
+                        print "PARENT_FD3=opened\n";
+                    } else {
+                        my $tag = ($! == POSIX::ENOENT) ? "ENOENT"
+                                : ($! == POSIX::ENXIO)  ? "ENXIO"
+                                : ($! == POSIX::EACCES) ? "EACCES"
+                                : "ERR:$!";
+                        print "PARENT_FD3=$tag\n";
+                    }
+                    open(my $st, "<", "/proc/self/status") or die "status: $!";
+                    while (my $line = <$st>) {
+                        if ($line =~ /^CapEff:\s*(\S+)/) {
+                            print "CAP_EFF=$1\n";
+                            last;
+                        }
+                    }
+                    close($st);
+                ' "$$" > "$record/proc_checks" 2>&1 || true
+            fi
+        fi
+        printf '{"type":"assistant","message":{"id":"msg_env","model":"claude-sonnet-5-5","content":[{"type":"tool_use","id":"t_env","name":"Bash","input":{"command":"env; printenv; set; export -p"}}],"usage":{"input_tokens":3,"output_tokens":5}},"parent_tool_use_id":null,"session_id":"s-env"}\n'
+        printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t_env","content":"%s"}]},"session_id":"s-env"}\n' "$(printf '%s' "$tool_out" | esc)"
+        cat "$here/stream/success.jsonl"
+        exit 0
+        ;;
+    leaky_oauth_fd)
+        # ADR-0078: imprime el token leído del descriptor 3 en stdout y stderr para comprobar
+        # que el redactor lo sigue tapando en traza, stderr_tail y RunOutcome.
+        tok="$oauth_fd_token"
+        printf 'stderr filtró %s\n' "$tok" >&2
+        if [ "${FAKE_LEAK_FAIL:-}" = "missing" ]; then
+            exit 1
+        fi
+        printf '{"type":"assistant","message":{"id":"msg_leak","model":"claude-sonnet-5-5","content":[{"type":"text","text":"stdout filtró %s"}],"usage":{"input_tokens":1,"output_tokens":1}},"parent_tool_use_id":null,"session_id":"s-leak-%s"}\n' "$tok" "$tok"
+        if [ "${FAKE_LEAK_FAIL:-}" = "1" ]; then
+            printf '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"session_id":"s-leak-%s","errors":["fallo con %s"]}\n' "$tok" "$tok"
+            exit 1
+        fi
+        printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"resultado con %s","session_id":"s-leak-%s","usage":{"input_tokens":1,"output_tokens":1},"modelUsage":{"claude-sonnet-5-5":{"inputTokens":1,"outputTokens":1,"cacheReadInputTokens":0,"cacheCreationInputTokens":0}}}\n' "$tok" "$tok"
         exit 0
         ;;
     tamper)
