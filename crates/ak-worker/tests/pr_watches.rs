@@ -1721,9 +1721,10 @@ async fn error_on_one_pr_watch_item_does_not_block_remaining_items(pool: PgPool)
         Some(PublishedPr::Created { number, .. }) => *number,
         other => panic!("esperaba PR para issue2: {other:?}"),
     };
-    // El que recibió el PR #1 choca contra `pr_watches_unique_confirm_event` al intentar confirmar
-    // con el mismo `pr.closed` ya usado por `issue0`; el que recibió el PR #2 tiene su propio
-    // `pr.closed` y debe cerrar en `done` en la misma vuelta.
+    // El choque se fabrica reutilizando un número de PR (en GitHub real solo pasaría si se borra
+    // y recrea el repositorio con el mismo nombre): el que recibió el PR #1 choca contra
+    // `pr_watches_unique_confirm_event` al intentar confirmar con el mismo `pr.closed` ya usado
+    // por `issue0`; el que recibió el PR #2 tiene su propio `pr.closed` y debe cerrar en `done`.
     let (failing_issue, ok_issue, ok_pr) = if pr1 == 1 {
         (issue1, issue2, pr2)
     } else {
@@ -1732,28 +1733,97 @@ async fn error_on_one_pr_watch_item_does_not_block_remaining_items(pool: PgPool)
     append_pr_closed(&app, "acme/api", ok_pr, true, false, &"e".repeat(40)).await;
     clock.advance(Duration::from_secs(20));
 
+    // H3: comprobamos antes de la vuelta que `pr_watch_step` efectivamente devuelve `Err` sobre
+    // la espera rota (evita un falso positivo si dejara de fallar).
+    let failing_watch_id = {
+        let mut conn = app.acquire().await.unwrap();
+        pr_watches::last_for_issue(&mut conn, failing_issue)
+            .await
+            .unwrap()
+            .unwrap()
+            .id
+    };
+    let sched = ak_scheduler::Scheduler::new(
+        app.clone(),
+        ak_scheduler::SchedulerConfig::new(ak_scheduler::LeaseConfig {
+            ttl: Duration::from_secs(30),
+            grace: Duration::from_secs(1),
+        }),
+        ak_telemetry::Metrics::new().unwrap(),
+    )
+    .with_clock(Clock::Manual(clock.clone()));
+    let timing = ak_scheduler::pr_watches::PrWatchTiming::default();
+    let direct_err = sched
+        .pr_watch_step(failing_watch_id, timing)
+        .await
+        .expect_err("la espera rota debía devolver Err antes de la vuelta del worker");
+    assert!(
+        matches!(
+            direct_err,
+            ak_scheduler::SchedulerError::Store(ak_store::StoreError::Db(ref db_err))
+                if db_err.as_database_error().and_then(|d| d.code()).as_deref() == Some("23505")
+        ),
+        "esperaba 23505 en la espera rota, llegó: {direct_err:?}"
+    );
+
     let t2 = w.tick().await.unwrap();
     assert_eq!(
         t2.pr_watches_settled, 1,
         "el otro ítem debía resolverse pese al error del primero"
     );
 
+    let rescheduled_next_check = {
+        let mut conn = app.acquire().await.unwrap();
+        assert_eq!(
+            issues::get(&mut conn, ok_issue)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            IssueState::Done
+        );
+        assert_eq!(
+            issues::get(&mut conn, failing_issue)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            IssueState::AwaitingPr
+        );
+        let watch = pr_watches::get(&mut conn, failing_watch_id)
+            .await
+            .unwrap()
+            .unwrap();
+        // H2: tras el error, el worker reprogramó la espera hacia adelante para no reintentarla
+        // en cada vuelta.
+        assert!(
+            watch.next_check_at > clock.now(),
+            "next_check_at ({}) debía quedar en el futuro del reloj manual ({})",
+            watch.next_check_at,
+            clock.now()
+        );
+        watch.next_check_at
+    };
+
+    // Una vuelta inmediata sin avanzar el reloj no vuelve a listar ni reintentar la espera rota.
+    assert!(
+        !sched
+            .due_pr_watches(64)
+            .await
+            .unwrap()
+            .contains(&failing_watch_id),
+        "la espera rota no debía quedar vencida justo después del error"
+    );
+    let t3 = w.tick().await.unwrap();
+    assert_eq!(t3.pr_watches_settled, 0);
     let mut conn = app.acquire().await.unwrap();
     assert_eq!(
-        issues::get(&mut conn, ok_issue)
+        pr_watches::get(&mut conn, failing_watch_id)
             .await
             .unwrap()
             .unwrap()
-            .state,
-        IssueState::Done
-    );
-    assert_eq!(
-        issues::get(&mut conn, failing_issue)
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
-        IssueState::AwaitingPr
+            .next_check_at,
+        rescheduled_next_check
     );
 }
 

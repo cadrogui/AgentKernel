@@ -552,9 +552,10 @@ async fn build_managed_worker(
 }
 
 /// 1. Orden completo en repo gestionado con CI: al llegar la primera consulta al CI falso, la
-/// rama ya está en el remoto y el PR ya está abierto; cierra en `done` con los checks en orden.
+/// rama ya está en el remoto y el PR ya está abierto; queda en `awaiting_pr` con los checks en
+/// orden.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn full_order_pushes_and_opens_pr_before_first_ci_query_and_closes_done(pool: PgPool) {
+async fn full_order_pushes_and_opens_pr_before_first_ci_query_and_awaits_pr(pool: PgPool) {
     let tmp = TempDir::new().unwrap();
     let (bare_remote, base_sha) = init_bare_remote(tmp.path());
     let wrapper = write_https_git_wrapper(tmp.path(), &bare_remote);
@@ -933,9 +934,9 @@ async fn push_failure_skips_ci(pool: PgPool) {
     assert_eq!(st.pr_post_count, 0);
 }
 
-/// 6. Rol sin verificador remoto: publica, abre PR y cierra en `done` igual que hoy.
+/// 6. Rol sin verificador remoto: publica, abre PR y queda en `awaiting_pr`.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn role_without_ci_publishes_and_closes_done(pool: PgPool) {
+async fn role_without_ci_publishes_and_awaits_pr(pool: PgPool) {
     let tmp = TempDir::new().unwrap();
     let (bare_remote, base_sha) = init_bare_remote(tmp.path());
     let wrapper = write_https_git_wrapper(tmp.path(), &bare_remote);
@@ -1404,9 +1405,9 @@ async fn lost_lease_between_phases_marks_report_verdict_failed(pool: PgPool) {
 /// 10. Caso central (H3): CI en rojo después de publicar → veredicto fallido registrado, issue
 /// de vuelta en la cola con un intento contado y `published_commit` registrado → segundo wake con
 /// un cambio nuevo → `push` avanza la rama, PR #1 reutilizado (cero PR nuevos) → CI en verde →
-/// `done`.
+/// `awaiting_pr`.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn red_ci_after_publish_requeues_and_second_wake_reuses_pr_and_closes_done(pool: PgPool) {
+async fn red_ci_after_publish_requeues_and_second_wake_reuses_pr_and_awaits_pr(pool: PgPool) {
     let tmp = TempDir::new().unwrap();
     let (bare_remote, base_sha) = init_bare_remote(tmp.path());
     let wrapper = write_https_git_wrapper(tmp.path(), &bare_remote);

@@ -2498,3 +2498,193 @@ async fn settle_closure_without_merge_and_self_actor_in_leased_and_verifying(poo
         assert_eq!(driver_outcome.as_deref(), Some("pr_settled"));
     }
 }
+
+/// H1 (T-18c-4 r2, L-190): un error en `pr_watch_step` después de tomar candados (`issues FOR
+/// UPDATE` y `pr_watches FOR UPDATE SKIP LOCKED`) debe ejecutar `rollback().await` explícito y
+/// soltar los candados de inmediato; sin él, la conexión devuelta ociosa al pool retiene los
+/// candados hasta ser reutilizada.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn pr_watch_step_error_releases_locks_explicitly(pool: PgPool) {
+    let app = app_pool(&pool, 1).await;
+    let t = tenant();
+    let clock = ManualClock::new(db_now(&pool).await);
+    let sched = scheduler_with_clock(app.clone(), clock.clone());
+    let timing = PrWatchTiming::default();
+
+    // Issue 0 abre PR #1 y lo cierra en `done` con un evento `pr.closed` mergeado.
+    let (issue0, run0) = drive_to_verifying(&pool, &app, &sched, t, REPO, Some(1), SHA_A).await;
+    sched
+        .record_verification_awaiting_pr(
+            run0,
+            issue0,
+            &json!({"passed": true, "checks": []}),
+            REPO,
+            1,
+            SHA_A,
+        )
+        .await
+        .unwrap();
+    let watch0 = {
+        let mut conn = pool.acquire().await.unwrap();
+        pr_watches::last_for_issue(&mut conn, issue0)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    append_github_pr_event(
+        &pool,
+        t,
+        "pr.closed",
+        REPO,
+        1,
+        Some(true),
+        Some(SHA_A),
+        false,
+    )
+    .await;
+    advance_to(&clock, db_now(&pool).await + TimeDelta::seconds(20));
+    assert_eq!(
+        sched.pr_watch_step(watch0.id, timing).await.unwrap(),
+        PrWatchStep::Settled(issue0, IssueState::Done)
+    );
+
+    // Issue 1 reutiliza el número de PR #1 (ya libre en `issue_active_fingerprints`) para fabricar
+    // un choque de unicidad (`23505` en `pr_watches_unique_confirm_event`) en `pr_watch_step`.
+    let (issue1, run1) = drive_to_verifying(&pool, &app, &sched, t, REPO, Some(1), SHA_B).await;
+    sched
+        .record_verification_awaiting_pr(
+            run1,
+            issue1,
+            &json!({"passed": true, "checks": []}),
+            REPO,
+            1,
+            SHA_B,
+        )
+        .await
+        .unwrap();
+    let watch1 = {
+        let mut conn = pool.acquire().await.unwrap();
+        pr_watches::last_for_issue(&mut conn, issue1)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    advance_to(&clock, db_now(&pool).await + TimeDelta::seconds(40));
+
+    // Caso A: error SQL (`23505` en `pr_watches_unique_confirm_event`) tras tomar los candados.
+    // Corremos el paso en un runtime `current_thread` dedicado: al volver `block_on`, ningún
+    // `ROLLBACK` diferido del `Drop` de sqlx puede correr en segundo plano. Sin `rollback().await`
+    // explícito, la conexión queda en `idle in transaction (aborted)`.
+    //
+    // Caso B: error en Rust (`Duration::MAX` en `self.delta(...)`) tras tomar `issues FOR UPDATE`
+    // y `pr_watches FOR UPDATE SKIP LOCKED`, con la transacción todavía viva (`idle in
+    // transaction`). Sin `rollback().await` explícito, el candado sobre la fila del issue sigue
+    // tomado y `FOR UPDATE NOWAIT` desde otra conexión falla con `55P03`.
+    let app_opts = ak_store::app_options_for(&pool.connect_options()).unwrap();
+    let probe_opts = (*pool.connect_options()).clone();
+    let target_issue = issue1.as_uuid();
+    let watch1_id = watch1.id;
+    let clock_clone = clock.clone();
+
+    std::thread::spawn(move || {
+        // Caso A: error 23505 de la base.
+        {
+            let rt_sched = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let (_app_single, err) = rt_sched.block_on({
+                let app_opts = app_opts.clone();
+                let clock_clone = clock_clone.clone();
+                async move {
+                    let app_single = ak_store::connect_with(app_opts, 1).await.unwrap();
+                    let sched_single = scheduler_with_clock(app_single.clone(), clock_clone);
+                    let err = sched_single
+                        .pr_watch_step(watch1_id, timing)
+                        .await
+                        .expect_err("esperaba error 23505 por confirm_event_id repetido");
+                    (app_single, err)
+                }
+            });
+            let is_unique = matches!(
+                err,
+                SchedulerError::Store(StoreError::Db(ref db_err))
+                    if db_err.as_database_error().and_then(|d| d.code()).as_deref() == Some("23505")
+            );
+            assert!(is_unique, "esperaba 23505, llegó: {err:?}");
+
+            let rt_probe = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt_probe.block_on({
+                let probe_opts = probe_opts.clone();
+                async move {
+                    use sqlx::Connection;
+                    let mut conn = sqlx::PgConnection::connect_with(&probe_opts).await.unwrap();
+                    let in_tx: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM pg_stat_activity \
+                         WHERE datname = current_database() AND pid <> pg_backend_pid() \
+                           AND state LIKE 'idle in transaction%'",
+                    )
+                    .fetch_one(&mut conn)
+                    .await
+                    .unwrap();
+                    assert_eq!(
+                        in_tx, 0,
+                        "quedó una transacción abierta (idle in transaction) tras el error 23505"
+                    );
+                }
+            });
+        }
+
+        // Caso B: error en Rust tras tomar `issues FOR UPDATE` y `pr_watches FOR UPDATE SKIP LOCKED`.
+        {
+            let bad_timing = PrWatchTiming {
+                min_review_interval: Duration::MAX,
+                ..timing
+            };
+            let rt_sched = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let (_app_single, err) = rt_sched.block_on(async move {
+                let app_single = ak_store::connect_with(app_opts, 1).await.unwrap();
+                let sched_single = scheduler_with_clock(app_single.clone(), clock_clone);
+                let err = sched_single
+                    .pr_watch_step(watch1_id, bad_timing)
+                    .await
+                    .expect_err("esperaba error de intervalo fuera de rango");
+                (app_single, err)
+            });
+            assert!(
+                matches!(err, SchedulerError::DurationOutOfRange(_)),
+                "esperaba DurationOutOfRange, llegó: {err:?}"
+            );
+
+            let rt_probe = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let locked_id: Uuid = rt_probe.block_on(async move {
+                use sqlx::Connection;
+                let mut conn = sqlx::PgConnection::connect_with(&probe_opts).await.unwrap();
+                let mut probe = conn.begin().await.unwrap();
+                let id: Uuid = sqlx::query_scalar(
+                    "SELECT id FROM issues WHERE id = $1 FOR UPDATE NOWAIT",
+                )
+                .bind(target_issue)
+                .fetch_one(&mut *probe)
+                .await
+                .expect(
+                    "el candado de la fila del issue quedó tomado tras el error de pr_watch_step",
+                );
+                probe.rollback().await.unwrap();
+                id
+            });
+            assert_eq!(locked_id, target_issue);
+        }
+    })
+    .join()
+    .unwrap();
+}

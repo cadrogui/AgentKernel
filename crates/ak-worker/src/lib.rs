@@ -1350,6 +1350,17 @@ impl Worker {
                                 error = %err,
                                 "espera de PR con error"
                             );
+                            if let Err(reschedule_err) = self
+                                .scheduler
+                                .reschedule_pr_watch_after_error(id, timing)
+                                .await
+                            {
+                                tracing::warn!(
+                                    pr_watch = %id,
+                                    error = %reschedule_err,
+                                    "no se pudo reprogramar la espera de PR tras el error"
+                                );
+                            }
                         }
                     }
                 }
