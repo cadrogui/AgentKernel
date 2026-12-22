@@ -311,3 +311,88 @@ fn self_actor_is_never_copied_from_the_payload() {
             .is_none()
     );
 }
+
+#[test]
+fn ci_events_ignore_pull_requests_from_other_base_repos() {
+    for (event_name, fixture_name, container) in [
+        (
+            "check_suite",
+            "check_suite.completed_failure.json",
+            "check_suite",
+        ),
+        ("check_run", "check_run.completed_failure.json", "check_run"),
+        (
+            "workflow_run",
+            "workflow_run.completed_failure.json",
+            "workflow_run",
+        ),
+    ] {
+        let base: Value =
+            serde_json::from_slice(&std::fs::read(fixtures().join(fixture_name)).unwrap()).unwrap();
+
+        // PR cuyo `base.repo.id` pertenece a otro repositorio → se descarta.
+        let mut other_base = base.clone();
+        other_base[container]["pull_requests"][0]["base"]["repo"]["id"] =
+            serde_json::json!(999_999_999_u64);
+        let e = normalize_github(
+            event_name,
+            "d-other-base",
+            &serde_json::to_vec(&other_base).unwrap(),
+            &identity(),
+            &ctx(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(e.subject.pr, None, "{event_name} con otro base.repo.id");
+        assert_eq!(
+            e.payload["pull_requests"],
+            serde_json::json!([]),
+            "{event_name}"
+        );
+
+        // Sin `base.repo.id` → no cuenta (falla cerrado).
+        let mut missing_base = base.clone();
+        missing_base[container]["pull_requests"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("base");
+        let e = normalize_github(
+            event_name,
+            "d-missing-base",
+            &serde_json::to_vec(&missing_base).unwrap(),
+            &identity(),
+            &ctx(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(e.subject.pr, None, "{event_name} sin base");
+        assert_eq!(
+            e.payload["pull_requests"],
+            serde_json::json!([]),
+            "{event_name}"
+        );
+
+        // Lista mixta: el primero de otro repo y el segundo del mismo repo → conserva solo el segundo.
+        let mut mixed = base.clone();
+        let mut foreign = mixed[container]["pull_requests"][0].clone();
+        foreign["number"] = serde_json::json!(77);
+        foreign["base"]["repo"]["id"] = serde_json::json!(999_999_999_u64);
+        let local = mixed[container]["pull_requests"][0].clone();
+        mixed[container]["pull_requests"] = serde_json::json!([foreign, local]);
+        let e = normalize_github(
+            event_name,
+            "d-mixed",
+            &serde_json::to_vec(&mixed).unwrap(),
+            &identity(),
+            &ctx(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(e.subject.pr, Some(42), "{event_name} mixto");
+        assert_eq!(
+            e.payload["pull_requests"],
+            serde_json::json!([42]),
+            "{event_name}"
+        );
+    }
+}

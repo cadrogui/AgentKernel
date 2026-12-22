@@ -264,6 +264,13 @@ impl Metrics {
         metrics.status_mismatch_total.with_label_values(&[NO_ROLE]);
         metrics.agent_blocked_total.with_label_values(&[NO_ROLE]);
         metrics.run_concerns_total.with_label_values(&[NO_ROLE]);
+        for source in ["github", "gitlab"] {
+            for reason in ["repo_not_allowed", "missing_repo"] {
+                metrics
+                    .ingress_rejected_total
+                    .with_label_values(&[source, reason]);
+            }
+        }
         Ok(metrics)
     }
 

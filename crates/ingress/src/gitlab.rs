@@ -66,7 +66,8 @@ fn validate_object_kind(object_kind: &str) -> Result<(), GitlabError> {
     Ok(())
 }
 
-/// Extrae `object_kind` y la ruta del proyecto antes de normalizar el cuerpo completo.
+/// Extrae el tipo de evento (`object_kind` o `event_name`) y la ruta del proyecto con un sobre
+/// mínimo antes de normalizar el cuerpo completo.
 pub(crate) fn inspect_target(
     event_header: &str,
     delivery: &str,
@@ -74,11 +75,15 @@ pub(crate) fn inspect_target(
 ) -> Result<GitlabTarget, GitlabError> {
     validate_headers(event_header, delivery)?;
     let parse = Parser { event_header, body };
-    let common: Common = parse.json()?;
-    validate_object_kind(&common.object_kind)?;
+    let envelope: TargetEnvelope = parse.json()?;
+    let object_kind = envelope
+        .object_kind
+        .or(envelope.event_name)
+        .ok_or_else(|| GitlabError::InvalidObjectKind(String::new()))?;
+    validate_object_kind(&object_kind)?;
     Ok(GitlabTarget {
-        object_kind: common.object_kind,
-        repo: common.project.map(|p| p.path_with_namespace),
+        object_kind,
+        repo: envelope.project.and_then(|p| p.path_with_namespace),
     })
 }
 
@@ -209,6 +214,18 @@ impl Normalized {
             payload,
         }
     }
+}
+
+#[derive(Deserialize)]
+struct TargetEnvelope {
+    object_kind: Option<String>,
+    event_name: Option<String>,
+    project: Option<TargetProject>,
+}
+
+#[derive(Deserialize)]
+struct TargetProject {
+    path_with_namespace: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -606,6 +623,7 @@ struct Pipeline {
 #[derive(Deserialize)]
 struct MrRef {
     iid: u64,
+    target_project_id: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -653,7 +671,15 @@ fn pipeline(e: PipelineEvent, common: &Common) -> Normalized {
         })
         .collect();
     let action = if finished { "completed" } else { "requested" };
-    let pull_requests: Vec<u64> = e.merge_request.iter().map(|m| m.iid).collect();
+    // Un pipeline de MR desde un fork corre en el proyecto origen pero trae el MR del destino:
+    // solo se conserva si el proyecto destino coincide con el del webhook.
+    let project_id = common.project.as_ref().map(|p| p.id);
+    let pull_requests: Vec<u64> = e
+        .merge_request
+        .iter()
+        .filter(|m| m.target_project_id.is_some() && m.target_project_id == project_id)
+        .map(|m| m.iid)
+        .collect();
     let mut n = Normalized::new(
         format!("check_suite.{action}"),
         json!({

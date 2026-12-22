@@ -2379,3 +2379,11 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: (a) toda comparación de nombres `dueño/repo` en SQL (`lower(...) = lower(...)`) o en Rust (`eq_ignore_ascii_case`) debe ignorar mayúsculas ASCII, y el arranque del worker debe rechazar diferencias de capitalización entre roles y `RepoRegistry`; (b) toda exención (como excluir `published_commit` de `OWN_PUSH`) debe acotarse al mismo repo donde se verificó; (c) cuando la plataforma crea o reutiliza un recurso externo (como un PR), los pasos posteriores (como `merge_requests`) deben nacer atados a su identificador exacto en la misma transacción.
 - Trigger: cualquier consulta o guarda sobre `workspace_repo`, `subject ->> 'repo'`, `head.repo` o el pasaje de un recurso publicado hacia verificación o merge.
 - Aplicaciones: 1 (T-18b ronda 2, H1–H3: `crates/store/src/verifications.rs`, `crates/verifiers/src/forge.rs`, `crates/scheduler/src/merges.rs` y `crates/ak-worker/src/lib.rs`)
+
+
+### L-1022 · Un test de webhook usa un cuerpo real de la forja, y el filtro previo lee solo un sobre mínimo · 2026-12-22 · estado: ACTIVA
+- Síntoma: en T-19 ronda 1, `gitlab::inspect_target` deserializaba el struct completo `Common` (con `object_kind` obligatorio), por lo que los webhooks reales de grupo y de sistema de GitLab (que traen `event_name` sin `object_kind`) y los eventos de forma desconocida de repos no permitidos respondían 400 antes de llegar al filtro. El test pasaba porque enviaba un cuerpo inventado (`{"object_kind": "subgroup"}`) con la forma que el código esperaba en vez de la que emite GitLab.
+- Causa raíz: acoplar el filtro de admisión al struct de normalización y escribir el test contra las suposiciones del código en lugar de la forma real del webhook de la forja.
+- Regla: todo filtro previo a la normalización en ingress deserializa un sobre mínimo y tolerante con solo los campos que necesita; y todo test de webhook usa un cuerpo con la forma real de la forja (incluidos `event_name` sin `object_kind` en hooks de grupo/sistema de GitLab), nunca un JSON inventado a medida del parser.
+- Trigger: cualquier cambio en `inspect_target`, filtros de webhooks o tests de `crates/ingress/tests/`.
+- Aplicaciones: 1 (T-19 ronda 2, H1: `crates/ingress/src/gitlab.rs`, `crates/ingress/src/github.rs` y `crates/ingress/tests/http.rs`)

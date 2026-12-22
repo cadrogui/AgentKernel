@@ -975,6 +975,34 @@ async fn github_allowed_repos_filter_canonicalization_and_missing_repo(pool: PgP
         1
     );
 
+    // 2b. Evento de forma desconocida de un repo no permitido (campos con tipos inesperados) →
+    // 200 y `repo_not_allowed`, nunca 400.
+    let unknown_shape = serde_json::to_vec(&json!({
+        "action": 123,
+        "sender": "no-es-un-objeto",
+        "repository": { "full_name": "other/repo", "html_url": 42 },
+    }))
+    .unwrap();
+    let reply = send(
+        &app,
+        github(
+            "custom_event",
+            "d-unknown-shape",
+            &unknown_shape,
+            Some(GITHUB_SECRET),
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    assert_eq!(reply.body["events"], json!([]));
+    assert_eq!(
+        metrics
+            .ingress_rejected_total
+            .with_label_values(&["github", "repo_not_allowed"])
+            .get(),
+        2
+    );
+
     // 3. Firma inválida de un repo no permitido → 401 igual que hoy, sin tocar la métrica.
     let bad_sig = send(
         &app,
@@ -992,7 +1020,7 @@ async fn github_allowed_repos_filter_canonicalization_and_missing_repo(pool: PgP
             .ingress_rejected_total
             .with_label_values(&["github", "repo_not_allowed"])
             .get(),
-        1
+        2
     );
 
     // 4. Evento sin `repository` (p. ej. `installation` u `organization`) → 200, sin evento.
@@ -1089,6 +1117,35 @@ async fn gitlab_allowed_repos_subgroups_canonicalization_and_filter(pool: PgPool
         1
     );
 
+    // 2b. Evento de forma desconocida de un repo no permitido (campos con tipos inesperados, sin
+    // `project.id`) → 200 y `repo_not_allowed`, nunca 400.
+    let unknown_shape = serde_json::to_vec(&json!({
+        "object_kind": "custom_hook",
+        "user": "no-es-un-objeto",
+        "object_attributes": ["inesperado"],
+        "project": { "path_with_namespace": "other/platform/api" },
+    }))
+    .unwrap();
+    let reply = send(
+        &app,
+        gitlab(
+            "Custom Hook",
+            "gl-unknown-shape",
+            &unknown_shape,
+            Some(GITLAB_TOKEN),
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    assert_eq!(reply.body["events"], json!([]));
+    assert_eq!(
+        metrics
+            .ingress_rejected_total
+            .with_label_values(&["gitlab", "repo_not_allowed"])
+            .get(),
+        2
+    );
+
     // 3. Token inválido para un repo no permitido → 401, sin tocar la métrica.
     let bad_tok = send(
         &app,
@@ -1106,12 +1163,23 @@ async fn gitlab_allowed_repos_subgroups_canonicalization_and_filter(pool: PgPool
             .ingress_rejected_total
             .with_label_values(&["gitlab", "repo_not_allowed"])
             .get(),
-        1
+        2
     );
 
-    // 4. Webhook sin `project` (p. ej. group/system hook) → 200, sin evento, suma métrica.
-    let no_project = serde_json::to_vec(&json!({
-        "object_kind": "subgroup",
+    // 4. Webhook real de grupo de GitLab sin `project` ni `object_kind` (trae `event_name`) →
+    // 200, sin evento, suma métrica `missing_repo`.
+    let group_hook = serde_json::to_vec(&json!({
+        "created_at": "2026-10-06T13:45:00Z",
+        "updated_at": "2026-10-06T13:45:00Z",
+        "event_name": "subgroup_create",
+        "name": "payments",
+        "path": "payments",
+        "full_path": "acme/payments",
+        "group_id": 42,
+        "parent_group_id": 10,
+        "parent_name": "acme",
+        "parent_path": "acme",
+        "parent_full_path": "acme",
     }))
     .unwrap();
     let reply = send(
@@ -1119,12 +1187,13 @@ async fn gitlab_allowed_repos_subgroups_canonicalization_and_filter(pool: PgPool
         gitlab(
             "Subgroup Hook",
             "gl-no-proj",
-            &no_project,
+            &group_hook,
             Some(GITLAB_TOKEN),
         ),
     )
     .await;
     assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    assert_eq!(reply.body["events"], json!([]));
     assert_eq!(
         metrics
             .ingress_rejected_total
@@ -1133,5 +1202,109 @@ async fn gitlab_allowed_repos_subgroups_canonicalization_and_filter(pool: PgPool
         1
     );
 
+    // 5. Cuerpo sin `object_kind` ni `event_name` → 400 como antes.
+    let missing_kind = serde_json::to_vec(&json!({ "name": "payments" })).unwrap();
+    let reply = send(
+        &app,
+        gitlab(
+            "Subgroup Hook",
+            "gl-no-kind",
+            &missing_kind,
+            Some(GITLAB_TOKEN),
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{:?}", reply.body);
+
     assert_eq!(count(&pool).await, 1);
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn redelivering_a_rejected_delivery_after_allowing_the_repo_is_accepted(pool: PgPool) {
+    let denied = app_with(
+        &pool,
+        config(&[
+            ("AK_GITHUB_ALLOWED_REPOS", "other/repo"),
+            ("AK_GITLAB_ALLOWED_REPOS", "other/repo"),
+        ]),
+    )
+    .await;
+
+    let gh_body = fixture("github/pull_request.opened.json");
+    let gl_body = fixture("gitlab/merge_request.opened.json");
+
+    let gh_rejected = send(
+        &denied,
+        github(
+            "pull_request",
+            "d-redeliver-gh",
+            &gh_body,
+            Some(GITHUB_SECRET),
+        ),
+    )
+    .await;
+    assert_eq!(gh_rejected.status, StatusCode::OK);
+    assert_eq!(gh_rejected.body["events"], json!([]));
+
+    let gl_rejected = send(
+        &denied,
+        gitlab(
+            "Merge Request Hook",
+            "d-redeliver-gl",
+            &gl_body,
+            Some(GITLAB_TOKEN),
+        ),
+    )
+    .await;
+    assert_eq!(gl_rejected.status, StatusCode::OK);
+    assert_eq!(gl_rejected.body["events"], json!([]));
+    assert_eq!(count(&pool).await, 0);
+
+    // Se agrega `acme/api` a la lista y la forja reenvía la misma entrega (mismo id de entrega).
+    let allowed = app_with(
+        &pool,
+        config(&[
+            ("AK_GITHUB_ALLOWED_REPOS", "acme/api"),
+            ("AK_GITLAB_ALLOWED_REPOS", "acme/api"),
+        ]),
+    )
+    .await;
+
+    let gh_accepted = send(
+        &allowed,
+        github(
+            "pull_request",
+            "d-redeliver-gh",
+            &gh_body,
+            Some(GITHUB_SECRET),
+        ),
+    )
+    .await;
+    assert_eq!(
+        gh_accepted.status,
+        StatusCode::ACCEPTED,
+        "{:?}",
+        gh_accepted.body
+    );
+    assert_eq!(gh_accepted.body["events"][0]["duplicate"], false);
+
+    let gl_accepted = send(
+        &allowed,
+        gitlab(
+            "Merge Request Hook",
+            "d-redeliver-gl",
+            &gl_body,
+            Some(GITLAB_TOKEN),
+        ),
+    )
+    .await;
+    assert_eq!(
+        gl_accepted.status,
+        StatusCode::ACCEPTED,
+        "{:?}",
+        gl_accepted.body
+    );
+    assert_eq!(gl_accepted.body["events"][0]["duplicate"], false);
+
+    assert_eq!(count(&pool).await, 2);
 }
