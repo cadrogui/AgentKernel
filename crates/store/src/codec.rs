@@ -1,7 +1,7 @@
 //! Traducción entre los enums del dominio y los enums de Postgres. Exhaustiva en ambos
 //! sentidos: un valor desconocido en la base es `StoreError::Corrupt`, nunca un default.
 
-use ak_domain::{EventSource, IssueState, JobState, RiskClass, RunState};
+use ak_domain::{EventSource, IssueState, JobState, PrWatchState, RiskClass, RunState};
 
 use crate::StoreError;
 
@@ -137,6 +137,28 @@ pub(crate) fn parse_event_source(value: &str) -> Result<EventSource, StoreError>
     })
 }
 
+#[allow(dead_code)]
+pub(crate) const fn pr_watch_state(state: PrWatchState) -> &'static str {
+    match state {
+        PrWatchState::Waiting => "waiting",
+        PrWatchState::Merged => "merged",
+        PrWatchState::Closed => "closed",
+        PrWatchState::Superseded => "superseded",
+        PrWatchState::Blocked => "blocked",
+    }
+}
+
+pub(crate) fn parse_pr_watch_state(value: &str) -> Result<PrWatchState, StoreError> {
+    Ok(match value {
+        "waiting" => PrWatchState::Waiting,
+        "merged" => PrWatchState::Merged,
+        "closed" => PrWatchState::Closed,
+        "superseded" => PrWatchState::Superseded,
+        "blocked" => PrWatchState::Blocked,
+        _ => return Err(corrupt("pr_watches.state", value)),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,5 +224,15 @@ mod tests {
         for class in [RiskClass::R0, RiskClass::R1, RiskClass::R2, RiskClass::R3] {
             assert_eq!(parse_risk_class(risk_class(class)).unwrap(), class);
         }
+        for state in [
+            PrWatchState::Waiting,
+            PrWatchState::Merged,
+            PrWatchState::Closed,
+            PrWatchState::Superseded,
+            PrWatchState::Blocked,
+        ] {
+            assert_eq!(parse_pr_watch_state(pr_watch_state(state)).unwrap(), state);
+        }
+        assert!(parse_pr_watch_state("pending").is_err());
     }
 }

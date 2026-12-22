@@ -32,6 +32,7 @@ pub mod pauses;
 pub mod planning;
 pub mod platform_halts;
 pub mod policies;
+pub mod pr_watches;
 pub mod quota;
 pub mod reports;
 pub mod runs;

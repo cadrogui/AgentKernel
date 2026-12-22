@@ -15,6 +15,7 @@ pub mod memory;
 pub mod model_routing;
 mod objective;
 mod planning;
+pub mod pr_watch;
 mod prefix;
 mod procedure;
 mod quota;
@@ -45,6 +46,9 @@ pub use planning::{
     MAX_DEPTH as MAX_PLANNING_DEPTH, MAX_ISSUES_CEILING, MAX_PLANS_CEILING, PlanRules, PlanTrigger,
     PlannedIssue, PlanningDecision, PlanningHistory, PlanningLimits, SkipReason, ValidPlan,
     decide_planning, key_result_regressed, parse_plan,
+};
+pub use pr_watch::{
+    PrClosureObservation, PrWatchDecision, PrWatchState, PrWatchStepInputs, decide_pr_watch_step,
 };
 pub use prefix::{PrefixDivergence, PrefixLayer, PrefixSpan, first_divergence};
 pub use procedure::{Procedure, ProcedureEvent, ProcedureState};
