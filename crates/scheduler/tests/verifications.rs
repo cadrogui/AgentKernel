@@ -473,6 +473,105 @@ async fn every_pushed_commit_of_the_run_is_listed(pool: PgPool) {
     );
 }
 
+/// T-18b (ADR-0074 §5.5): un `push` cuyo `after` es el `runs.published_commit` de alguna corrida
+/// del mismo tenant lo publicó la plataforma y no cuenta ni en `agent_pushes` ni en
+/// `agent_push_commits`; uno publicado por otro tenant sí cuenta; un push propio cualquiera del
+/// agente sigue apareciendo.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn platform_published_commit_is_excluded_from_agent_pushes_same_tenant(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let s = scheduler(&app);
+    let t1 = tenant();
+    let t2 = tenant();
+
+    // Corrida bajo prueba en `t1`, otra corrida en `t1` que publicó `same_tenant_sha` y una
+    // corrida en `t2` que publicó `other_tenant_sha`.
+    let lease = verifying(&s, &app, t1).await;
+    let peer_t1 = verifying(&s, &app, t1).await;
+    let peer_t2 = verifying(&s, &app, t2).await;
+
+    let same_tenant_sha = "1".repeat(40);
+    let other_tenant_sha = "2".repeat(40);
+    let own_agent_sha = "3".repeat(40);
+
+    // Registramos `published_commit` en las corridas vecinas mediante la función SECURITY DEFINER
+    // (`runs::record_published_commit` exige el lease de verificación vivo).
+    {
+        let mut conn = app.acquire().await.unwrap();
+        assert!(
+            ak_store::runs::record_published_commit(
+                &mut conn,
+                peer_t1.run_id,
+                peer_t1.worker_id.as_str(),
+                &same_tenant_sha,
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            ak_store::runs::record_published_commit(
+                &mut conn,
+                peer_t2.run_id,
+                peer_t2.worker_id.as_str(),
+                &other_tenant_sha,
+            )
+            .await
+            .unwrap()
+        );
+    }
+
+    // Llegan tres webhooks de `push` con `self_actor = true` al tenant `t1` dentro de la ventana:
+    // 1. El publicado por otra corrida del mismo tenant → excluido.
+    push(
+        &app,
+        t1,
+        REPO,
+        "refs/heads/ak/issue-otro",
+        &same_tenant_sha,
+        true,
+    )
+    .await;
+    // 2. El mismo SHA que publicó una corrida de OTRO tenant → sigue contando para `t1`.
+    push(
+        &app,
+        t1,
+        REPO,
+        "refs/heads/fix-otro-tenant",
+        &other_tenant_sha,
+        true,
+    )
+    .await;
+    // 3. Un push propio del agente (no está en `published_commit`) → sigue contando.
+    push(
+        &app,
+        t1,
+        REPO,
+        "refs/heads/fix-propio",
+        &own_agent_sha,
+        true,
+    )
+    .await;
+
+    assert_eq!(
+        pushes(&app, &lease).await,
+        vec![
+            (
+                "refs/heads/fix-otro-tenant".to_owned(),
+                other_tenant_sha.clone(),
+            ),
+            ("refs/heads/fix-propio".to_owned(), own_agent_sha.clone()),
+        ]
+    );
+    assert_eq!(
+        commits(&app, &lease, Some(REPO), PUSH_GRACE).await,
+        vec![other_tenant_sha.clone(), own_agent_sha.clone()]
+    );
+    assert_eq!(
+        commits(&app, &lease, None, PUSH_GRACE).await,
+        vec![other_tenant_sha, own_agent_sha]
+    );
+}
+
 /// D4: la clase del cambio para la verificación incluye lo que la política permitió en la
 /// correlación (solo decisiones `allow` con una clase válida).
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]

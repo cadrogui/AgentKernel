@@ -141,13 +141,18 @@ impl ChecksSource for GithubApi {
     }
 }
 
-/// Commit que empujó el agente en esta corrida, según la forja.
+/// Commit a verificar en la forja para esta corrida.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeadRef {
-    /// `after` del último `push` de la identidad del agente al repo desde que empezó la corrida.
+    /// `after` del último `push` de la identidad del agente al repo desde que empezó la corrida,
+    /// o `runs.published_commit` de la corrida en un repo gestionado (T-18b, ADR-0074 §5.5).
     Pushed(String),
     /// Todavía no llegó (o nunca hubo) un push propio: el webhook puede tardar.
     Missing,
+    /// La corrida corre sobre un repo gestionado por la plataforma pero no publicó ningún commit
+    /// (p. ej. sin `publish_credential`): falla enseguida y cerrado sin esperar `timeout_secs`
+    /// (T-18b, ADR-0074 §5.5).
+    NotPublished,
     /// Pushes propios a más de una rama desde que empezó la corrida (otra corrida concurrente
     /// en el mismo repo, por ejemplo): no se sabe cuál es el de esta corrida.
     Ambiguous(Vec<String>),
@@ -341,6 +346,10 @@ impl Verifier for ForgeChecks {
                     FailReason::MissingRef,
                     serde_json::json!({ "repo": self.repo, "sha": sha, "error": "push_changed" }),
                 ),
+                Ok(HeadRef::NotPublished) => self.fail(
+                    FailReason::MissingRef,
+                    serde_json::json!({ "repo": self.repo, "sha": sha, "error": "not_published" }),
+                ),
                 Err(error) => self.fail(
                     FailReason::MissingRef,
                     serde_json::json!({ "repo": self.repo, "sha": sha, "error": error }),
@@ -385,6 +394,12 @@ impl Verifier for ForgeChecks {
                         );
                     }
                     Ok(Ok(HeadRef::Missing)) => {}
+                    Ok(Ok(HeadRef::NotPublished)) => {
+                        return self.fail(
+                            FailReason::MissingRef,
+                            serde_json::json!({ "repo": self.repo, "error": "not_published" }),
+                        );
+                    }
                     Ok(Err(error)) => last_error = Some(error),
                     Err(_) => {}
                 }

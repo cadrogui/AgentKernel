@@ -3250,6 +3250,7 @@ impl Worker {
             let head_ref = AgentPushRef {
                 pool: self.pool.clone(),
                 run_id: lease.run_id,
+                workspace_repo: workspace_repo.clone(),
                 grace: self.config.push_webhook_grace,
             };
             let ctx = VerifyContext {
@@ -6208,12 +6209,18 @@ fn split(metered: MeteredRun) -> (RunResult, LedgerStatus) {
     (metered.into_result(), ledger)
 }
 
-/// Commit que empujó el agente durante la corrida (E8-S7): el último `push` firmado de su
-/// identidad al repo del verificador dentro de la ventana de la corrida (E8-S8). Pushes a más de
-/// una rama son ambiguos (falla cerrado).
+/// Fuente del commit a verificar en la forja (E8-S7, E8-S8, T-18b):
+/// - Si el repo del verificador coincide con `runs.workspace_repo` de la corrida (repo gestionado
+///   por la plataforma), lee directamente `runs.published_commit` de esa corrida sin mirar
+///   ventanas ni webhooks; si la corrida no publicó nada, devuelve [`HeadRef::NotPublished`] para
+///   fallar enseguida y cerrado.
+/// - Para otro repo, o en una corrida sin `workspace_repo`, toma el último `push` firmado de la
+///   identidad del agente al repo dentro de la ventana de la corrida (excluyendo pushes ya
+///   publicados por la plataforma). Pushes a más de una rama son ambiguos (falla cerrado).
 struct AgentPushRef {
     pool: PgPool,
     run_id: RunId,
+    workspace_repo: Option<String>,
     grace: Duration,
 }
 
@@ -6225,6 +6232,15 @@ impl HeadRefSource for AgentPushRef {
     ) -> ak_verifiers::BoxFuture<'a, Result<HeadRef, String>> {
         Box::pin(async move {
             let mut conn = self.pool.acquire().await.map_err(|e| e.to_string())?;
+            if self.workspace_repo.as_deref() == Some(repo) {
+                return match runs::published_commit(&mut conn, self.run_id)
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    Some(sha) => Ok(HeadRef::Pushed(sha)),
+                    None => Ok(HeadRef::NotPublished),
+                };
+            }
             let pushes = verifications::agent_pushes(
                 &mut conn,
                 self.run_id,

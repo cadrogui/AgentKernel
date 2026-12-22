@@ -2591,3 +2591,102 @@ async fn cancellation_before_or_during_recheck_never_returns_green() {
         vec![FailReason::VerificationLost, FailReason::VerificationLost]
     );
 }
+
+/// T-18b (ADR-0074 §5.5): en un repo gestionado sin publicación (`HeadRef::NotPublished`),
+/// `ForgeChecks::verify` falla enseguida y cerrado (`FailReason::MissingRef`, `not_published`)
+/// sin consultar la forja ni esperar `timeout_secs`, y `recheck` también falla cerrado.
+#[tokio::test]
+async fn forge_checks_not_published_fails_immediately_without_calling_ci() {
+    struct NotPublishedRef;
+    impl ak_verifiers::HeadRefSource for NotPublishedRef {
+        fn head_ref<'a>(
+            &'a self,
+            _forge: ak_verifiers::Forge,
+            _repo: &'a str,
+        ) -> ak_verifiers::BoxFuture<'a, Result<ak_verifiers::HeadRef, String>> {
+            Box::pin(async move { Ok(ak_verifiers::HeadRef::NotPublished) })
+        }
+
+        fn pushed_commits<'a>(
+            &'a self,
+            _repo: Option<&'a str>,
+        ) -> ak_verifiers::BoxFuture<'a, Result<Vec<String>, String>> {
+            Box::pin(async move { Ok(Vec::new()) })
+        }
+    }
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let sandbox = sandbox(dir.path());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let checks = Arc::new(CountingChecks {
+        calls: Arc::clone(&calls),
+        runs: green_check_runs(),
+        notify_first: None,
+    });
+    let suite_deps = deps_with_sources(
+        checks,
+        Arc::new(CountingChecks {
+            calls: Arc::new(AtomicUsize::new(0)),
+            runs: Vec::new(),
+            notify_first: None,
+        }),
+        Duration::from_secs(10),
+    );
+    let suite = Suite::from_specs(
+        &[VerifierSpec::GithubChecks {
+            name: "ci".into(),
+            repo: "acme/api".into(),
+            required_checks: Vec::new(),
+            timeout_secs: Some(60),
+        }],
+        &suite_deps,
+    );
+    let head = NotPublishedRef;
+    let pins = BasePins::new();
+    let ctx = VerifyContext {
+        sandbox: &sandbox,
+        head_ref: &head,
+        base_pins: &pins,
+    };
+
+    let started = std::time::Instant::now();
+    let verdict = suite.run(&RunOutcome::Completed, &ctx).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "NotPublished no debe esperar timeout_secs: tardó {:?}",
+        started.elapsed()
+    );
+    assert!(!verdict.passed, "{verdict:?}");
+    assert_eq!(verdict.reasons(), vec![FailReason::MissingRef]);
+    assert_eq!(verdict.checks[0].evidence["error"], "not_published");
+    assert_eq!(verdict.checks[0].evidence["repo"], "acme/api");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "no debe consultar al CI si la corrida no publicó"
+    );
+
+    // También en `recheck`: si la fuente pasa de `Pushed` a `NotPublished`, falla cerrado.
+    let verifier = ak_verifiers::ForgeChecks {
+        name: "ci".into(),
+        forge: ak_verifiers::Forge::Github,
+        repo: "acme/api".into(),
+        required_checks: Vec::new(),
+        source: Arc::new(CountingChecks {
+            calls: Arc::new(AtomicUsize::new(0)),
+            runs: green_check_runs(),
+            notify_first: None,
+        }),
+        timeout: Duration::from_secs(5),
+        poll_interval: Duration::from_millis(50),
+    };
+    let green = ak_verifiers::CheckResult::pass(
+        "ci",
+        "github_checks",
+        serde_json::json!({ "repo": "acme/api", "sha": SHA, "checks": 1 }),
+    );
+    let rechecked = ak_verifiers::Verifier::recheck(&verifier, green, &ctx).await;
+    assert!(!rechecked.passed, "{rechecked:?}");
+    assert_eq!(rechecked.reason, Some(FailReason::MissingRef));
+    assert_eq!(rechecked.evidence["error"], "not_published");
+}
