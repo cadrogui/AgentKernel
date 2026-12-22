@@ -2272,3 +2272,89 @@ async fn platform_halt_resume_status_and_direct_backup(pool: PgPool) {
     assert_eq!(d_resume_json["changed"], true);
     assert_eq!(d_resume_json["by"], "guardia");
 }
+
+/// T-18c-1 (ADR-0077 §7): `akctl issues --state awaiting_pr` filtra el estado nuevo y el error
+/// de uso para un estado inválido menciona `awaiting_pr`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn akctl_issues_filters_awaiting_pr_and_help_mentions_it(pool: PgPool) {
+    let env = Env::new(&pool).await;
+    let read = env.key("ana", &[Scope::Read]).await;
+
+    let issue_id = new_issue(&pool, env.tenant, "esperando revision PR")
+        .await
+        .id
+        .as_uuid();
+    for next in ["queued", "leased", "verifying"] {
+        sqlx::query("UPDATE issues SET state = $2::issue_state WHERE id = $1")
+            .bind(issue_id)
+            .bind(next)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let job_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO jobs (tenant_id, issue_id, role, state, max_attempts)
+         VALUES ($1, $2, 'dev', 'completed', 3)
+         RETURNING id",
+    )
+    .bind(env.tenant.as_uuid())
+    .bind(issue_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let run_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO runs (tenant_id, job_id, issue_id, role, worker_id, issue_state_at_start,
+             started_at)
+         VALUES ($1, $2, $3, 'dev', 'w-1', 'leased', now())
+         RETURNING id",
+    )
+    .bind(env.tenant.as_uuid())
+    .bind(job_id)
+    .bind(issue_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE runs SET state = 'finished', outcome = 'completed', ended_at = now() WHERE id = $1",
+    )
+    .bind(run_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO verifications (run_id, issue_id, passed, verdict)
+         VALUES ($1, $2, true, '{\"passed\": true, \"checks\": []}'::jsonb)",
+    )
+    .bind(run_id)
+    .bind(issue_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE issues SET state = 'awaiting_pr' WHERE id = $1")
+        .bind(issue_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let filtered = env
+        .api(Some(&read), &["issues", "--state", "awaiting_pr", "--json"])
+        .await
+        .expect(EXIT_OK)
+        .json();
+    let arr = filtered.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["id"], issue_id.to_string());
+    assert_eq!(arr[0]["state"], "awaiting_pr");
+    assert_eq!(arr[0]["pr_review_rounds"], 0);
+    assert_eq!(arr[0]["max_pr_review_rounds"], 5);
+
+    let invalid = env
+        .api(Some(&read), &["issues", "--state", "dormido"])
+        .await;
+    assert_eq!(invalid.code, EXIT_USAGE);
+    assert!(
+        invalid.stderr.contains("awaiting_pr"),
+        "stderr debe mencionar awaiting_pr: {}",
+        invalid.stderr
+    );
+}

@@ -358,6 +358,82 @@ async fn platform_halted_outcome_defers_without_attempt_breaker_or_historical_co
         eff[0].runs_without_progress, 0,
         "role_efficiency excluye platform_halted de runs_without_progress"
     );
+
+    // Mismo tratamiento para `driver_outcome = 'pr_settled'` (ADR-0077 §4.2.4): una corrida
+    // cortada antes de lanzar al agente tampoco cuenta en tope diario, breaker, router ni
+    // `role_efficiency` (ni en `runs` ni en `runs_without_progress`).
+    let pr_settled_job: Uuid = sqlx::query_scalar(
+        "INSERT INTO jobs (tenant_id, issue_id, role, state, max_attempts)
+         VALUES ($1, $2, $3, 'cancelled', 3)
+         RETURNING id",
+    )
+    .bind(t.as_uuid())
+    .bind(issue_id.as_uuid())
+    .bind(ROLE)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let pr_settled_run: Uuid = sqlx::query_scalar(
+        "INSERT INTO runs (tenant_id, job_id, issue_id, role, worker_id, issue_state_at_start,
+             started_at)
+         VALUES ($1, $2, $3, $4, 'w', 'queued', now())
+         RETURNING id",
+    )
+    .bind(t.as_uuid())
+    .bind(pr_settled_job)
+    .bind(issue_id.as_uuid())
+    .bind(ROLE)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE runs
+         SET state = 'failed', outcome = 'cancelled', driver_outcome = 'pr_settled',
+             ended_at = now(), progressed = false
+         WHERE id = $1",
+    )
+    .bind(pr_settled_run)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        ak_store::runs::count_started_since(&mut conn, day_start)
+            .await
+            .unwrap(),
+        0,
+        "pr_settled excluido de count_started_since"
+    );
+    assert!(
+        ak_store::runs::recent_for_issue(&mut conn, issue_id, None, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "pr_settled excluido de recent_for_issue"
+    );
+    assert!(
+        ak_store::runs::recent_for_role(&mut conn, t, ROLE, None, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "pr_settled excluido de recent_for_role"
+    );
+    assert!(
+        ak_store::model_routing::failure_traces(&mut conn, issue_id, None)
+            .await
+            .unwrap()
+            .is_empty(),
+        "pr_settled excluido de failure_traces"
+    );
+    let now2 = db_now(&app).await + TimeDelta::minutes(1);
+    let eff2 = ak_store::reports::role_efficiency(&mut conn, t, Some(day_start), now2)
+        .await
+        .unwrap();
+    assert_eq!(eff2.len(), 1);
+    assert_eq!(eff2[0].runs, 3, "pr_settled no suma a role_efficiency.runs");
+    assert_eq!(
+        eff2[0].runs_without_progress, 0,
+        "pr_settled no suma a role_efficiency.runs_without_progress"
+    );
 }
 
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]

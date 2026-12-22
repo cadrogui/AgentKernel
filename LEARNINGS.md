@@ -2387,3 +2387,19 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: todo filtro previo a la normalización en ingress deserializa un sobre mínimo y tolerante con solo los campos que necesita; y todo test de webhook usa un cuerpo con la forma real de la forja (incluidos `event_name` sin `object_kind` en hooks de grupo/sistema de GitLab), nunca un JSON inventado a medida del parser.
 - Trigger: cualquier cambio en `inspect_target`, filtros de webhooks o tests de `crates/ingress/tests/`.
 - Aplicaciones: 1 (T-19 ronda 2, H1: `crates/ingress/src/gitlab.rs`, `crates/ingress/src/github.rs` y `crates/ingress/tests/http.rs`)
+
+
+### L-1023 · Una guarda de "existe una fila que lo prueba" necesita atar esa fila al cierre en la misma transacción · 2026-12-22 · estado: ACTIVA
+- Síntoma: en T-18c-1 ronda 1, `issues_guard` solo exigía `EXISTS (SELECT 1 FROM pr_watches WHERE issue_id = NEW.id AND state = 'merged')` para permitir `awaiting_pr|leased|blocked → done`, y `leased|blocked → done` estaban abiertos a `agentkernel_app`. Así, la aplicación podía marcar una espera como `merged` sin cerrar el issue, devolverlo a `queued` y reutilizar esa fila `merged` vieja más tarde para cerrar el issue desde `leased`, `blocked` o un segundo PR sin mergear.
+- Causa raíz: comprobar únicamente la existencia histórica de una fila de prueba sin impedir que esa fila sobreviva sobre un recurso todavía vivo permite reciclar pruebas viejas en transiciones futuras.
+- Regla: toda guarda SQL que habilita una transición terminal con `EXISTS (<tabla de prueba>)` debe ir acompañada de (a) un `CONSTRAINT TRIGGER … DEFERRABLE INITIALLY DEFERRED` que garantice que al confirmar la transacción la fila de prueba no queda viva sobre un recurso no terminal, (b) el cierre obligatorio de toda espera activa al salir del estado de espera, y (c) restricción al lado dueño (`v_owner_side` / función `SECURITY DEFINER`) para las aristas que saltan estados con limpieza asociada (`leased|blocked → done`).
+- Trigger: cualquier nueva tabla de espera o confirmación (`*_watches`, `merge_requests`, `approvals`, `tool_jobs`) que habilite transiciones en `issues_guard`.
+- Aplicaciones: 1 (T-18c-1 ronda 2, H1: `migrations/20261222190200_pr_watches_hardening.sql` y `crates/store/tests/pr_watches.rs`)
+
+
+### L-1024 · Un test de "X no pasa" tiene que fallar al quitar el código que prueba · 2026-12-22 · estado: ACTIVA
+- Síntoma: en T-18c-1 ronda 1, `objective_with_awaiting_pr_issue_is_not_exhausted` pasaba incluso si se borraba `'awaiting_pr'` de `planning::has_live_work`, porque el issue de planificación inicial del objetivo seguía en `open` con trabajo pendiente y alcanzaba por sí solo para devolver `true`.
+- Causa raíz: dejar otra fuente de trabajo vivo en el escenario del test hace que la aserción negativa ("no se agota") se cumpla por una causa ajena a la condición bajo prueba.
+- Regla: antes de dar por bueno un test que verifica que una condición impide un efecto (p. ej. "no se declara agotado", "no dispara breaker", "no se rechaza"), cerrar o neutralizar todas las demás fuentes que podrían producir el mismo resultado y comprobar a mano que el test falla al quitar la condición probada.
+- Trigger: cualquier test negativo o de retención sobre `planning::has_live_work`, breakers, pausas o filtros de estado.
+- Aplicaciones: 1 (T-18c-1 ronda 2, H6: `crates/scheduler/tests/planning.rs`)

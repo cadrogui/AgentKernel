@@ -7,6 +7,8 @@ use crate::risk::RiskClass;
 /// Estado de negocio del issue (diagrama de `docs/ARCHITECTURE.md §6`, ADR-0014).
 /// Terminales: `done` y `failed`. `blocked` y `paused` vuelven a `queued`. `merging` (E8-S5,
 /// ADR-0052): verificado, espera el merge en la forja; solo un evento de la forja lo cierra.
+/// `awaiting_pr` (T-18c, ADR-0077): verificado con PR abierto en un rol sin `[merge]`, espera
+/// revisión o cierre del PR en la forja.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IssueState {
@@ -21,6 +23,9 @@ pub enum IssueState {
     /// La corrida terminó delegando una herramienta larga (E3-S4, ADR-0057): nadie despierta
     /// hasta que la herramienta termina (`tool.completed`) o vence su plazo.
     AwaitingTool,
+    /// Verificado con PR abierto en un rol sin `[merge]` (T-18c, ADR-0077): espera revisión
+    /// humana o el cierre del PR en la forja.
+    AwaitingPr,
     Done,
     Failed,
 }
@@ -80,6 +85,21 @@ pub enum IssueEvent {
     /// awaiting_tool → queued: la herramienta terminó (o venció): su resultado es el trabajo
     /// del próximo wake. Solo lo hace la base (`complete_tool_job`).
     ToolReturned,
+    /// verifying → awaiting_pr: verificadores en verde y PR abierto/reutilizado en un rol sin
+    /// `[merge]` (T-18c, ADR-0077 §4.1).
+    PrPublished,
+    /// awaiting_pr | leased | verifying | blocked → done: el PR fue mergeado por una persona
+    /// (`pr.closed` con `merged = true` y `self_actor = false`; ADR-0077 §4.2).
+    PrMerged,
+    /// awaiting_pr | leased | verifying → blocked: el PR se cerró sin mergear o fue mergeado por
+    /// `self_actor` fuera de la plataforma (`block_reason = pr_closed`; ADR-0077 §4.2).
+    PrClosed,
+    /// awaiting_pr → queued: llegó una revisión confiable o falla de CI sobre el PR
+    /// (`pr_review_rounds + 1`; ADR-0077 §4.4–4.5).
+    PrReviewRequested,
+    /// awaiting_pr → blocked: se alcanzó el tope `max_pr_review_rounds` de vueltas de revisión
+    /// (`block_reason = pr_review_limit`; ADR-0077 §4.5).
+    PrReviewLimitExhausted,
 }
 
 impl StateMachine for IssueState {
@@ -89,115 +109,139 @@ impl StateMachine for IssueState {
 
     fn apply(self, event: IssueEvent) -> Result<Self, InvalidTransition<Self, IssueEvent>> {
         use IssueState::{
-            AwaitingTool, Blocked, Done, Failed, Leased, Merging, Open, Paused, Queued, Verifying,
-            WaitingApproval,
+            AwaitingPr, AwaitingTool, Blocked, Done, Failed, Leased, Merging, Open, Paused, Queued,
+            Verifying, WaitingApproval,
         };
         let next = match event {
             IssueEvent::MarkActionable => match self {
                 Open => Some(Queued),
                 Queued | Leased | Verifying | WaitingApproval | Blocked | Paused | Merging
-                | AwaitingTool | Done | Failed => None,
+                | AwaitingTool | AwaitingPr | Done | Failed => None,
             },
             IssueEvent::Lease => match self {
                 Queued => Some(Leased),
                 Open | Leased | Verifying | WaitingApproval | Blocked | Paused | Merging
-                | AwaitingTool | Done | Failed => None,
+                | AwaitingTool | AwaitingPr | Done | Failed => None,
             },
             IssueEvent::RunFinished => match self {
                 Leased => Some(Verifying),
                 Open | Queued | Verifying | WaitingApproval | Blocked | Paused | Merging
-                | AwaitingTool | Done | Failed => None,
+                | AwaitingTool | AwaitingPr | Done | Failed => None,
             },
             IssueEvent::ReleaseLease => match self {
                 Leased | Verifying => Some(Queued),
                 Open | Queued | WaitingApproval | Blocked | Paused | Merging | AwaitingTool
-                | Done | Failed => None,
+                | AwaitingPr | Done | Failed => None,
             },
             IssueEvent::RequestApproval => match self {
                 Leased => Some(WaitingApproval),
                 Open | Queued | Verifying | WaitingApproval | Blocked | Paused | Merging
-                | AwaitingTool | Done | Failed => None,
+                | AwaitingTool | AwaitingPr | Done | Failed => None,
             },
             IssueEvent::ApprovalGranted => match self {
                 WaitingApproval => Some(Queued),
                 Open | Queued | Leased | Verifying | Blocked | Paused | Merging | AwaitingTool
-                | Done | Failed => None,
+                | AwaitingPr | Done | Failed => None,
             },
             IssueEvent::ApprovalDenied => match self {
                 WaitingApproval => Some(Blocked),
                 Open | Queued | Leased | Verifying | Blocked | Paused | Merging | AwaitingTool
-                | Done | Failed => None,
+                | AwaitingPr | Done | Failed => None,
             },
             IssueEvent::VerificationPassed => match self {
                 Verifying => Some(Done),
                 Open | Queued | Leased | WaitingApproval | Blocked | Paused | Merging
-                | AwaitingTool | Done | Failed => None,
+                | AwaitingTool | AwaitingPr | Done | Failed => None,
             },
             IssueEvent::RecoverableFailure => match self {
                 Verifying => Some(Queued),
                 Open | Queued | Leased | WaitingApproval | Blocked | Paused | Merging
-                | AwaitingTool | Done | Failed => None,
+                | AwaitingTool | AwaitingPr | Done | Failed => None,
             },
             IssueEvent::PendingEvents => match self {
                 Verifying | Merging => Some(Queued),
-                AwaitingTool | Open | Queued | Leased | WaitingApproval | Blocked | Paused
-                | Done | Failed => None,
+                AwaitingTool | AwaitingPr | Open | Queued | Leased | WaitingApproval | Blocked
+                | Paused | Done | Failed => None,
             },
             IssueEvent::MergeRequested => match self {
                 Verifying => Some(Merging),
                 Open | Queued | Leased | WaitingApproval | Blocked | Paused | Merging
-                | AwaitingTool | Done | Failed => None,
+                | AwaitingTool | AwaitingPr | Done | Failed => None,
             },
             IssueEvent::MergeConfirmed => match self {
                 Merging => Some(Done),
-                AwaitingTool | Open | Queued | Leased | Verifying | WaitingApproval | Blocked
-                | Paused | Done | Failed => None,
+                AwaitingTool | AwaitingPr | Open | Queued | Leased | Verifying
+                | WaitingApproval | Blocked | Paused | Done | Failed => None,
             },
             IssueEvent::MergeBlocked => match self {
                 Merging => Some(Blocked),
-                AwaitingTool | Open | Queued | Leased | Verifying | WaitingApproval | Blocked
-                | Paused | Done | Failed => None,
+                AwaitingTool | AwaitingPr | Open | Queued | Leased | Verifying
+                | WaitingApproval | Blocked | Paused | Done | Failed => None,
             },
             IssueEvent::AttemptsExhausted => match self {
                 Verifying => Some(Failed),
                 Open | Queued | Leased | WaitingApproval | Blocked | Paused | Merging
-                | AwaitingTool | Done | Failed => None,
+                | AwaitingTool | AwaitingPr | Done | Failed => None,
             },
             IssueEvent::Pause => match self {
                 Queued | Leased => Some(Paused),
                 Open | Verifying | WaitingApproval | Blocked | Paused | Merging | AwaitingTool
-                | Done | Failed => None,
+                | AwaitingPr | Done | Failed => None,
             },
             IssueEvent::Reset => match self {
                 Paused => Some(Queued),
                 Open | Queued | Leased | Verifying | WaitingApproval | Blocked | Merging
-                | AwaitingTool | Done | Failed => None,
+                | AwaitingTool | AwaitingPr | Done | Failed => None,
             },
             IssueEvent::Reopen => match self {
                 Blocked => Some(Queued),
                 Open | Queued | Leased | Verifying | WaitingApproval | Paused | Merging
-                | AwaitingTool | Done | Failed => None,
+                | AwaitingTool | AwaitingPr | Done | Failed => None,
             },
             IssueEvent::PendingEventsExhausted => match self {
                 Verifying | Merging => Some(Blocked),
-                AwaitingTool | Open | Queued | Leased | WaitingApproval | Blocked | Paused
-                | Done | Failed => None,
+                AwaitingTool | AwaitingPr | Open | Queued | Leased | WaitingApproval | Blocked
+                | Paused | Done | Failed => None,
             },
             IssueEvent::Block => match self {
                 Leased | Verifying | AwaitingTool => Some(Blocked),
-                Open | Queued | WaitingApproval | Blocked | Paused | Merging | Done | Failed => {
-                    None
-                }
+                Open | Queued | WaitingApproval | Blocked | Paused | Merging | AwaitingPr
+                | Done | Failed => None,
             },
             IssueEvent::RequestTool => match self {
                 Leased => Some(AwaitingTool),
                 Open | Queued | Verifying | WaitingApproval | Blocked | Paused | Merging
-                | AwaitingTool | Done | Failed => None,
+                | AwaitingTool | AwaitingPr | Done | Failed => None,
             },
             IssueEvent::ToolReturned => match self {
                 AwaitingTool => Some(Queued),
                 Open | Queued | Leased | Verifying | WaitingApproval | Blocked | Paused
-                | Merging | Done | Failed => None,
+                | Merging | AwaitingPr | Done | Failed => None,
+            },
+            IssueEvent::PrPublished => match self {
+                Verifying => Some(AwaitingPr),
+                Open | Queued | Leased | WaitingApproval | Blocked | Paused | Merging
+                | AwaitingTool | AwaitingPr | Done | Failed => None,
+            },
+            IssueEvent::PrMerged => match self {
+                AwaitingPr | Leased | Verifying | Blocked => Some(Done),
+                Open | Queued | WaitingApproval | Paused | Merging | AwaitingTool | Done
+                | Failed => None,
+            },
+            IssueEvent::PrClosed => match self {
+                AwaitingPr | Leased | Verifying => Some(Blocked),
+                Open | Queued | WaitingApproval | Blocked | Paused | Merging | AwaitingTool
+                | Done | Failed => None,
+            },
+            IssueEvent::PrReviewRequested => match self {
+                AwaitingPr => Some(Queued),
+                Open | Queued | Leased | Verifying | WaitingApproval | Blocked | Paused
+                | Merging | AwaitingTool | Done | Failed => None,
+            },
+            IssueEvent::PrReviewLimitExhausted => match self {
+                AwaitingPr => Some(Blocked),
+                Open | Queued | Leased | Verifying | WaitingApproval | Blocked | Paused
+                | Merging | AwaitingTool | Done | Failed => None,
             },
         };
         step(self, event, next)
@@ -214,7 +258,8 @@ impl StateMachine for IssueState {
             | Self::Blocked
             | Self::Paused
             | Self::Merging
-            | Self::AwaitingTool => false,
+            | Self::AwaitingTool
+            | Self::AwaitingPr => false,
         }
     }
 }

@@ -162,13 +162,14 @@ pub async fn count_started_since(
     since: DateTime<Utc>,
 ) -> Result<i64, StoreError> {
     Ok(
-        // Las corridas cortadas por la cuota (E4-S6) o por parada de emergencia (ADR-0075 §5)
-        // no cuentan para el tope diario.
+        // Las corridas cortadas por la cuota (E4-S6), por parada de emergencia (ADR-0075 §5)
+        // o por cierre de PR previo al lanzamiento (ADR-0077 §4.2.4) no cuentan para el tope diario.
         sqlx::query_scalar(
             "SELECT count(*) FROM runs
              WHERE started_at >= $1
                AND driver_outcome IS DISTINCT FROM 'usage_limit'
-               AND driver_outcome IS DISTINCT FROM 'platform_halted'",
+               AND driver_outcome IS DISTINCT FROM 'platform_halted'
+               AND driver_outcome IS DISTINCT FROM 'pr_settled'",
         )
         .bind(since)
         .fetch_one(conn)
@@ -920,8 +921,9 @@ pub async fn settle_progress(
 }
 
 /// Progreso y resultado de una corrida terminada, para el breaker (E5-S3). Las cortadas por la
-/// cuota (`driver_outcome = usage_limit`, ADR-0035) o por parada de emergencia
-/// (`driver_outcome = platform_halted`, ADR-0075 §5) no llegan acá: no son culpa del agente.
+/// cuota (`driver_outcome = usage_limit`, ADR-0035), por parada de emergencia
+/// (`driver_outcome = platform_halted`, ADR-0075 §5) o por cierre de PR previo al lanzamiento
+/// (`driver_outcome = pr_settled`, ADR-0077 §4.2.4) no llegan acá: no son culpa del agente.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunTrace {
     pub progressed: Option<bool>,
@@ -955,6 +957,7 @@ pub async fn recent_for_issue(
          WHERE issue_id = $1 AND ended_at IS NOT NULL AND ($2::timestamptz IS NULL OR started_at > $2)
            AND driver_outcome IS DISTINCT FROM 'usage_limit'
            AND driver_outcome IS DISTINCT FROM 'platform_halted'
+           AND driver_outcome IS DISTINCT FROM 'pr_settled'
          ORDER BY started_at DESC, id DESC
          LIMIT $3",
     )
@@ -980,6 +983,7 @@ pub async fn recent_for_role(
          WHERE tenant_id = $1 AND role = $2 AND ended_at IS NOT NULL
            AND driver_outcome IS DISTINCT FROM 'usage_limit'
            AND driver_outcome IS DISTINCT FROM 'platform_halted'
+           AND driver_outcome IS DISTINCT FROM 'pr_settled'
            AND ($3::timestamptz IS NULL OR started_at > $3)
          ORDER BY ended_at DESC, id DESC
          LIMIT $4",

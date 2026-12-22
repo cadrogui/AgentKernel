@@ -216,7 +216,8 @@ stateDiagram-v2
   open --> queued: accionable
   queued --> leased: lease
   leased --> queued: lease vencido o falla de infraestructura
-  leased --> blocked: cancelación humana o lease agotado
+  leased --> blocked: cancelación humana, lease agotado o PR cerrado en vuelta de revisión (ADR-0077)
+  leased --> done: PR mergeado por humano durante vuelta de revisión (ADR-0077)
   leased --> paused: presupuesto agotado en la corrida
   leased --> verifying: run terminó
   leased --> waiting_approval: R3 solicitado
@@ -225,18 +226,23 @@ stateDiagram-v2
   leased --> awaiting_tool: delegó una herramienta larga (E3-S4)
   awaiting_tool --> queued: la herramienta terminó, venció o se perdió
   awaiting_tool --> blocked: falla al guardar la rama del issue (repo_save_failed, ADR-0074)
-  verifying --> done: verificadores ok
+  verifying --> done: verificadores ok o PR mergeado por humano antes de publicar (ADR-0077)
   verifying --> queued: falla recuperable, eventos nuevos durante la corrida o parada de emergencia (ReleaseLease, ADR-0075)
   verifying --> failed: intentos agotados
-  verifying --> blocked: reentradas por eventos pendientes agotadas o secreto detectado antes de publicar (Block, ADR-0074 §5.2)
+  verifying --> blocked: reentradas por eventos pendientes agotadas, secreto detectado, falla de push o PR cerrado (ADR-0074, ADR-0077)
   verifying --> merging: verificadores ok y el rol mergea solo (E8-S5)
+  verifying --> awaiting_pr: verificadores ok y PR abierto en rol sin [merge] (ADR-0077)
   merging --> done: la forja confirma el merge (pr.closed con merged)
   merging --> blocked: PDP niega, forja rechaza, PR cerrado sin merge o sin confirmación
   merging --> queued: eventos nuevos mientras espera el merge
   merging --> blocked: reentradas por eventos pendientes agotadas
+  awaiting_pr --> done: PR mergeado por humano (pr.closed con merged y self_actor = false)
+  awaiting_pr --> blocked: PR cerrado sin merge, mergeado por self_actor o tope de vueltas de revisión
+  awaiting_pr --> queued: revisión confiable o CI fallido (pr_review_rounds + 1)
   queued --> paused: breaker o presupuesto
   paused --> queued: reset
   blocked --> queued: humano reabre
+  blocked --> done: PR reabierto y mergeado por humano tras pr_closed (ADR-0077)
 ```
 
 ```mermaid
@@ -259,7 +265,7 @@ Un estado es **terminal** si ninguna transición sale de él. La propiedad que s
 
 | Entidad | Transiciones | Terminales |
 |---|---|---|
-| Issue | diagrama de arriba | `done`, `failed` (`blocked` y `paused` vuelven a `queued`; `merging → done` solo con el evento de la forja, ADR-0052; `awaiting_tool → queued \| blocked` solo por las funciones de `tool_jobs`, ADR-0057, ADR-0074) |
+| Issue | diagrama de arriba | `done`, `failed` (`blocked` y `paused` vuelven a `queued`; `merging → done` solo con el evento de la forja, ADR-0052; `awaiting_tool → queued \| blocked` solo por las funciones de `tool_jobs`, ADR-0057, ADR-0074; `awaiting_pr \| leased \| blocked → done` solo con un `pr_watch` confirmado por merge humano, ADR-0077) |
 | Job | `queued → leased`; `leased → completed \| failed \| cancelled` (`CompleteAwaitingTool`: completado delegando una herramienta larga, ADR-0057); `leased → queued` (lease vencido, `attempts + 1`); `leased → queued` (`Defer`: corrida cortada por la cuota de la suscripción, sin consumir intento; E4-S6, ADR-0033); `leased → failed` (lease agotado); `leased → cancelled` (cancelación humana o presupuesto); `queued → cancelled` (`Supersede`: absorbido por otro job del issue, sin cambiar el issue; ADR-0020) | `completed`, `failed`, `cancelled` |
 | Run | `starting → running`; `running ⇄ awaiting_tool`; `running → finished`; `starting \| running \| awaiting_tool → failed \| aborted_budget` | `finished`, `failed`, `aborted_budget` |
 | Approval | `requested → approved \| rejected \| expired \| superseded`; `approved → superseded \| consumed` | `rejected`, `expired`, `superseded`, `consumed` |

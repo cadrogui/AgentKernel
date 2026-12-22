@@ -169,8 +169,8 @@ pub async fn active_linked_issues(
 }
 
 /// ¿Queda algo del objetivo que pueda avanzar sin intervención? Un issue en cola, corriendo,
-/// verificando, esperando aprobación, el merge (E8-S5) o una herramienta larga (E3-S4) o pausado
-/// (se reanuda solo), uno abierto con un evento
+/// verificando, esperando aprobación, el merge (E8-S5), una herramienta larga (E3-S4), revisión
+/// de su PR (T-18c, ADR-0077) o pausado (se reanuda solo), uno abierto con un evento
 /// pendiente o uno planificado que espera dependencias que todavía pueden terminar (su
 /// liberación la hace el consumidor, después). Un issue `blocked` espera a un humano y uno que
 /// depende de un `failed` o `blocked` no va a despertar: ninguno cuenta.
@@ -183,7 +183,7 @@ pub async fn has_live_work(
             SELECT 1 FROM issues i
             WHERE i.objective_id = $1 AND (
                 i.state IN ('queued', 'leased', 'verifying', 'waiting_approval', 'paused', 'merging',
-                            'awaiting_tool')
+                            'awaiting_tool', 'awaiting_pr')
                 OR (i.state = 'open' AND (i.last_event_seq > i.handled_seq OR EXISTS (
                     SELECT 1 FROM issue_events ie
                     WHERE ie.issue_id = i.id AND ie.job_id IS NULL AND ie.action <> 'annotate'

@@ -504,7 +504,7 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, CliError> {
                             &s,
                             "--state",
                             "open, queued, leased, verifying, waiting_approval, blocked, \
-                             paused, merging, done y failed",
+                             paused, merging, awaiting_tool, awaiting_pr, done y failed",
                         )
                     })
                     .transpose()?,
