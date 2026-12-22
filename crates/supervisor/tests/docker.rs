@@ -823,3 +823,45 @@ fn docker_sandbox_auth_status_probe_works_via_fd() {
     );
     assert!(client().owned(&owner.0).unwrap().is_empty());
 }
+
+/// ADR-0078 (T-21e): `DockerLauncher::check_cli_non_dumpable` aprueba el binario real `0711`
+/// (`/usr/local/bin/claude`) e informa permisos + `/proc` abiertos para el `claude` falso legible.
+#[test]
+#[ignore = "requiere Docker y la imagen ak-sandbox-test (just test-sandbox)"]
+fn docker_launcher_check_enforces_non_dumpable_cli_in_prod_and_warns_in_dev() {
+    use ak_supervisor::{CliNonDumpableIssue, CliNonDumpableStatus};
+
+    let owner = Owner::new();
+    let l = launcher(&owner, settings("256m", "none", None));
+
+    // Binario real de la imagen (0711 root:root): pasa las tres condiciones sin correr sesión.
+    let real_status = l
+        .check_cli_non_dumpable(Path::new("/usr/local/bin/claude"))
+        .unwrap();
+    assert_eq!(real_status, CliNonDumpableStatus::Protected);
+
+    // Binario falso legible (script 0755): informa permisos y prueba negativa abierta.
+    let fake_status = l.check_cli_non_dumpable(Path::new(FAKE)).unwrap();
+    let CliNonDumpableStatus::Unprotected(issues) = fake_status else {
+        panic!("se esperaba Unprotected para {FAKE}, llegó {fake_status:?}");
+    };
+    assert!(
+        issues
+            .iter()
+            .any(|i| matches!(i, CliNonDumpableIssue::BinaryPermissions { .. })),
+        "debía informar BinaryPermissions: {issues:?}"
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|i| matches!(i, CliNonDumpableIssue::ProcReadable { .. })),
+        "debía informar ProcReadable: {issues:?}"
+    );
+    assert!(
+        !issues
+            .iter()
+            .any(|i| matches!(i, CliNonDumpableIssue::SuidDumpable { .. })),
+        "fs.suid_dumpable debía ser 0: {issues:?}"
+    );
+    assert!(client().owned(&owner.0).unwrap().is_empty());
+}

@@ -1243,19 +1243,91 @@ async fn r1_in_non_prod_is_allowed_under_100_ms(pool: PgPool) {
     assert!(run.decided[0]["elapsed_us"].as_u64().unwrap() < 100_000);
 }
 
+/// Imagen temporal derivada de `image()` con un envoltorio C `0711 root:root` que ejecuta
+/// `/opt/fake-claude/fake-claude` en un hijo manteniendo el proceso padre no volcable vivo.
+/// Permite correr `AK_ENV=prod` con `fake-claude` sin aflojar la comprobación de ADR-0078 §1b.
+struct EphemeralImage(String);
+
+impl Drop for EphemeralImage {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["rmi", "-f", &self.0])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn build_non_dumpable_fake_claude_image() -> (EphemeralImage, &'static str) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tag = format!("ak-sandbox-test:t21e-prod-wrapper-{nanos}-{n}");
+    let dir = tempfile::tempdir().unwrap();
+    let wrapper_c = r#"
+#include <stdlib.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    (void)argc;
+    if (getenv("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR") && !getenv("FAKE_CLAUDE_AUTH")) {
+        setenv("FAKE_CLAUDE_AUTH", "oauth_token", 0);
+    }
+    pid_t pid = fork();
+    if (pid < 0) return 127;
+    if (pid == 0) {
+        argv[0] = "/opt/fake-claude/fake-claude";
+        execv("/opt/fake-claude/fake-claude", argv);
+        _exit(127);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) return 127;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return 1;
+}
+"#;
+    let dockerfile = format!(
+        "FROM {}\nUSER root\nCOPY wrapper.c /tmp/wrapper.c\nRUN cc -O2 -o /opt/fake-claude/fake-claude-nodump /tmp/wrapper.c && rm -f /tmp/wrapper.c && chown root:root /opt/fake-claude/fake-claude-nodump && chmod 0711 /opt/fake-claude/fake-claude-nodump\nUSER agent\n",
+        image()
+    );
+    std::fs::write(dir.path().join("wrapper.c"), wrapper_c).unwrap();
+    std::fs::write(dir.path().join("Dockerfile"), dockerfile).unwrap();
+    let out = Command::new("docker")
+        .args(["build", "-q", "-t", &tag, "."])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "docker build del envoltorio 0711 falló: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (EphemeralImage(tag), "/opt/fake-claude/fake-claude-nodump")
+}
+
 /// Un R2 en prod para `dev` es deny: bloquea con código 2 (el agente recibe el motivo) y la
-/// corrida sigue (no hay nada que aprobar).
+/// corrida sigue (no hay nada que aprobar). Usa un envoltorio C `0711 root:root` sobre
+/// `fake-claude` para satisfacer la guarda de proceso no volcable de `AK_ENV=prod` (ADR-0078 §1b).
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 #[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
 async fn r2_in_prod_without_permission_is_denied(pool: PgPool) {
-    let run = pep_run(
-        &pool,
-        "prod",
-        "Bash",
-        serde_json::json!({ "command": "kubectl apply -f deploy.yaml" }),
-        true,
-    )
-    .await;
+    let (ephemeral, wrapper_bin) = build_non_dumpable_fake_claude_image();
+    let input = serde_json::json!({ "command": "kubectl apply -f deploy.yaml" });
+    let (s, mut config) = pep_config("prod", "Bash", &input, true);
+    config.claude_bin = wrapper_bin.into();
+    if let SandboxMode::Docker(ref mut settings) = config.sandbox {
+        settings.image = ephemeral.0.clone();
+    }
+    new_issue(&pool, "PEP", None, 3).await;
+    let mut w = worker(&pool, config.clone()).await;
+    let report = w.tick().await.unwrap().runs[0].clone();
+    let run = pep_result(&pool, &s, &config, report).await;
     assert_eq!(run.ran, "(bloqueado por un hook)");
     assert!(!run.stopped);
     assert!(
@@ -3569,4 +3641,60 @@ async fn worker_docker_with_ak_agent_env_oauth_token_scrubs_env_and_keeps_secret
         "la nota en memory/outbox con el token OAuth debía rechazarse en Docker"
     );
     assert!(docker().owned(&owner).unwrap().is_empty());
+}
+
+/// ADR-0078 (T-21e): con el binario falso legible (`/opt/fake-claude/fake-claude`), `Worker::new`
+/// falla cerrado en `AK_ENV=prod` y `AK_ENV=staging` informando qué falló y cómo arreglarlo; con
+/// `/usr/local/bin/claude` (`0711 root:root`) y un valor inventado (solo `--version` y `auth
+/// status --json` sin red, nunca `-p`), `Worker::new` arranca también en `prod`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn worker_docker_enforces_non_dumpable_cli_in_prod_and_staging(pool: PgPool) {
+    for strict_env in ["prod", "staging"] {
+        let (_s, mut config) = docker_config("success", "256m");
+        config.policy_env = strict_env.into();
+        let err = match ak_worker::Worker::new(
+            config,
+            common::app_pool(&pool).await,
+            ak_telemetry::Metrics::new().unwrap(),
+        )
+        .await
+        {
+            Ok(_) => panic!("en {strict_env} el worker no debía arrancar con fake-claude legible"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains(&format!("AK_ENV={strict_env}")),
+            "{strict_env}: {err}"
+        );
+        assert!(
+            err.contains("just sandbox-build"),
+            "{strict_env}: falta remediación: {err}"
+        );
+        assert!(
+            err.contains("permisos del binario de la CLI"),
+            "{strict_env}: falta condición de permisos: {err}"
+        );
+        assert!(
+            err.contains("/proc/<pid>/{mem,environ,fd}"),
+            "{strict_env}: falta condición de prueba negativa: {err}"
+        );
+    }
+
+    // Con el binario real 0711 de la imagen (sin red y valor inventado: solo --version y auth status).
+    let (_s, mut real_cfg) = docker_config("success", "256m");
+    real_cfg.policy_env = "prod".into();
+    real_cfg.claude_bin = "/usr/local/bin/claude".into();
+    real_cfg.agent_env = SandboxEnv::new().with(
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ak-verify-worker-startup-0123456789",
+    );
+    real_cfg.allowed_env = vec!["CLAUDE_CODE_OAUTH_TOKEN".into()];
+    ak_worker::Worker::new(
+        real_cfg,
+        common::app_pool(&pool).await,
+        ak_telemetry::Metrics::new().unwrap(),
+    )
+    .await
+    .expect("con /usr/local/bin/claude 0711 root:root, Worker::new debe arrancar en prod");
 }
