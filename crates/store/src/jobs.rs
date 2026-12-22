@@ -373,6 +373,20 @@ pub async fn set_not_before(
     Ok(())
 }
 
+/// El job arrendado del issue (a lo sumo uno), bloqueado.
+pub async fn lock_leased_for_issue(
+    conn: &mut PgConnection,
+    issue_id: IssueId,
+) -> Result<Option<JobRecord>, StoreError> {
+    let row = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM jobs j WHERE j.issue_id = $1 AND j.state = 'leased' FOR UPDATE"
+    ))
+    .bind(issue_id.as_uuid())
+    .fetch_optional(conn)
+    .await?;
+    row.as_ref().map(decode).transpose()
+}
+
 /// El job en cola del issue (a lo sumo uno), bloqueado.
 pub async fn lock_queued_for_issue(
     conn: &mut PgConnection,

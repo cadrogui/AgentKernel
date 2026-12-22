@@ -277,6 +277,21 @@ pub async fn has_pending(conn: &mut PgConnection, issue_id: IssueId) -> Result<b
     .await?)
 }
 
+/// Marca de tiempo (`attached_at`) del primer evento pendiente del issue (sin job y distinto de
+/// `annotate`), usando el índice `issue_events_pending`. `None` si no hay ninguno (ADR-0077 §4.5).
+pub async fn first_pending_attached_at(
+    conn: &mut PgConnection,
+    issue_id: IssueId,
+) -> Result<Option<DateTime<Utc>>, StoreError> {
+    Ok(sqlx::query_scalar(
+        "SELECT min(attached_at) FROM issue_events
+         WHERE issue_id = $1 AND job_id IS NULL AND action <> 'annotate'",
+    )
+    .bind(issue_id.as_uuid())
+    .fetch_one(conn)
+    .await?)
+}
+
 /// Eventos que cubre el job, en orden de `seq`: el contenido agregado de la ventana.
 pub async fn for_job(
     conn: &mut PgConnection,

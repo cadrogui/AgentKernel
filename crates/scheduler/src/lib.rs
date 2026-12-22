@@ -22,6 +22,7 @@ mod liveness;
 pub mod merges;
 pub mod objectives;
 pub mod planning;
+pub mod pr_watches;
 pub mod quota;
 pub mod tools;
 pub mod world;

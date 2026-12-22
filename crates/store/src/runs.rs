@@ -297,7 +297,8 @@ pub async fn declared_notice_fatigue(
 }
 
 /// `driver_outcome` de la última corrida terminada del issue, sin contar `exclude` (la corrida
-/// en curso). `None` si no hay o si no lo registró.
+/// en curso) ni las corridas cortadas por cierre de PR previo al lanzamiento (`pr_settled`).
+/// `None` si no hay o si no lo registró.
 pub async fn previous_driver_outcome(
     conn: &mut PgConnection,
     issue: IssueId,
@@ -306,6 +307,7 @@ pub async fn previous_driver_outcome(
     let previous: Option<Option<String>> = sqlx::query_scalar(
         "SELECT driver_outcome FROM runs
          WHERE issue_id = $1 AND id <> $2 AND ended_at IS NOT NULL
+           AND driver_outcome IS DISTINCT FROM 'pr_settled'
          ORDER BY started_at DESC, id DESC LIMIT 1",
     )
     .bind(issue.as_uuid())
@@ -396,8 +398,9 @@ pub struct PreviousRunRecord {
     pub wrote_1h_cache: bool,
 }
 
-/// La última corrida terminada del issue (distinta de `exclude`). Solo la inmediata anterior:
-/// su handoff y su sesión son los que valen para este wake (L-370).
+/// La última corrida terminada del issue (distinta de `exclude` y excluyendo corridas cortadas
+/// por cierre de PR previo al lanzamiento `pr_settled`, que nunca lanzaron al agente). Solo la
+/// inmediata anterior: su handoff y su sesión son los que valen para este wake (L-370).
 pub async fn previous_for_issue(
     conn: &mut PgConnection,
     issue: IssueId,
@@ -412,6 +415,7 @@ pub async fn previous_for_issue(
                           AND l.cache_write_tokens > 0) AS wrote_1h_cache
          FROM runs r
          WHERE r.issue_id = $1 AND r.id <> $2 AND r.ended_at IS NOT NULL
+           AND r.driver_outcome IS DISTINCT FROM 'pr_settled'
          ORDER BY r.started_at DESC, r.id DESC LIMIT 1",
     )
     .bind(issue.as_uuid())
@@ -533,7 +537,7 @@ pub async fn set_handoff(
 }
 
 /// Perfil que pidió el plan de reintento de la última corrida terminada del issue, si lo
-/// hubo (`handoff.retry.profile`, ADR-0030).
+/// hubo (`handoff.retry.profile`, ADR-0030), excluyendo corridas cortadas `pr_settled`.
 pub async fn retry_profile_for_issue(
     conn: &mut PgConnection,
     issue_id: IssueId,
@@ -541,6 +545,7 @@ pub async fn retry_profile_for_issue(
     Ok(sqlx::query_scalar(
         "SELECT handoff->'retry'->>'profile' FROM runs
          WHERE issue_id = $1 AND ended_at IS NOT NULL
+           AND driver_outcome IS DISTINCT FROM 'pr_settled'
          ORDER BY started_at DESC, id DESC LIMIT 1",
     )
     .bind(issue_id.as_uuid())
@@ -812,6 +817,7 @@ pub async fn recovery_candidates(
          WHERE r.spool_ref = $1
            AND (r.ended_at IS NULL
                 OR (r.started_at > now() - interval '7 days'
+                    AND r.driver_outcome IS DISTINCT FROM 'pr_settled'
                     AND NOT EXISTS (SELECT 1 FROM ledger_entries l WHERE l.run_id = r.id))
                 OR (r.outcome = 'lease_expired' AND r.ended_at > now() - interval '1 hour')
                 OR (r.sandbox IS NOT NULL AND r.sandbox_released_at IS NULL
