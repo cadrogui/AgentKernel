@@ -283,10 +283,24 @@ pub struct VerifyContext<'a> {
     pub base_pins: &'a BasePins,
 }
 
+/// Fase de ejecución de un verificador (T-18a, ADR-0074 §5.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyPhase {
+    /// Corre antes de escanear y publicar (`command`, `diff`, `findings`, `canary`).
+    Local,
+    /// Corre después de publicar la rama y abrir el PR (`github_checks`, `gitlab_checks`).
+    Remote,
+}
+
 pub trait Verifier: Send + Sync {
     fn name(&self) -> &str;
     fn kind(&self) -> &'static str;
     fn verify<'a>(&'a self, ctx: &'a VerifyContext<'a>) -> BoxFuture<'a, CheckResult>;
+
+    /// Fase en la que corre el verificador: local por defecto; remota solo el CI de la forja.
+    fn phase(&self) -> VerifyPhase {
+        VerifyPhase::Local
+    }
 
     /// Lo que el verificador necesita fijar ANTES de que corra el agente (la base de un
     /// `diff`). `host_root` es el directorio de la corrida visto desde el worker.
@@ -493,10 +507,48 @@ impl Suite {
         self.verifiers.is_empty() && self.obligations.is_empty()
     }
 
-    /// Si la corrida falló no se verifica nada. Sin verificadores, pasa solo `completed`.
-    /// Con verificadores corren todos, en orden, aunque uno falle (la evidencia completa va
-    /// al wake siguiente).
-    pub async fn run(&self, outcome: &RunOutcome, ctx: &VerifyContext<'_>) -> Verdict {
+    /// Indica si la suite contiene al menos un verificador remoto (CI de la forja).
+    pub fn has_remote(&self) -> bool {
+        self.verifiers
+            .iter()
+            .any(|v| v.phase() == VerifyPhase::Remote)
+    }
+
+    /// Segunda mirada (E8-S8): primero el CI (¿sigue siendo ese el push?) y después los diffs
+    /// (¿apareció un push que no compararon?), para que un push que llegó mientras se esperaba
+    /// el CI también pase por el diff.
+    async fn run_rechecks(&self, checks: &mut [CheckResult], ctx: &VerifyContext<'_>) {
+        for diffs in [false, true] {
+            for verifier in &self.verifiers {
+                if (verifier.kind() == "diff") != diffs || ctx.sandbox.is_cancelled() {
+                    continue;
+                }
+                let Some(idx) = checks
+                    .iter()
+                    .position(|c| c.name == verifier.name() && c.kind == verifier.kind())
+                else {
+                    continue;
+                };
+                let result = std::mem::replace(
+                    &mut checks[idx],
+                    CheckResult::pass("", "", serde_json::Value::Null),
+                );
+                let mut rechecked = verifier.recheck(result, ctx).await;
+                redact_json(&mut rechecked.evidence, ctx.sandbox);
+                checks[idx] = rechecked;
+            }
+        }
+    }
+
+    /// Fase local (T-18a, ADR-0074 §5.1): valida el resultado de la corrida, la suite vacía, las
+    /// obligaciones de la política (cubiertas por cualquier verificador de la suite, local o
+    /// remoto) y `check_risk` de todos los verificadores (incluidos los remotos, para fallar antes
+    /// de publicar), y corre los verificadores locales en orden.
+    ///
+    /// Si la suite no tiene verificadores remotos o si la fase local ya falló, ejecuta también la
+    /// segunda mirada (`recheck`) al final de esta fase; en caso contrario, queda para el final de
+    /// [`Self::run_remote`].
+    pub async fn run_local(&self, outcome: &RunOutcome, ctx: &VerifyContext<'_>) -> Verdict {
         let failed_run = match outcome {
             RunOutcome::Failed(kind) => Some(kind.reason().to_owned()),
             RunOutcome::AbortedBudget => Some("aborted_budget".to_owned()),
@@ -538,6 +590,59 @@ impl Suite {
         }
         let first = checks.len();
         for verifier in &self.verifiers {
+            match verifier.phase() {
+                VerifyPhase::Local => {
+                    let result = if ctx.sandbox.is_cancelled() {
+                        cancelled(verifier.name(), verifier.kind())
+                    } else if let Some(result) = verifier.check_risk(self.risk) {
+                        result
+                    } else {
+                        verifier.verify(ctx).await
+                    };
+                    checks.push(result);
+                }
+                VerifyPhase::Remote => {
+                    // `check_risk` se evalúa también para remotos en fase local para fallar antes
+                    // de escanear o publicar si el verificador no alcanza para la clase de riesgo.
+                    if !ctx.sandbox.is_cancelled()
+                        && let Some(result) = verifier.check_risk(self.risk)
+                    {
+                        checks.push(result);
+                    }
+                }
+            }
+        }
+        let local_passed = checks.iter().all(|c| c.passed);
+        if !self.has_remote() || !local_passed {
+            self.run_rechecks(&mut checks, ctx).await;
+        }
+        for result in &mut checks[first..] {
+            redact_json(&mut result.evidence, ctx.sandbox);
+            tracing::info!(
+                verifier = %result.name,
+                kind = %result.kind,
+                passed = result.passed,
+                reason = ?result.reason,
+                "verificador"
+            );
+        }
+        Verdict::from_checks(checks)
+    }
+
+    /// Fase remota (T-18a, ADR-0074 §5.1): recibe el veredicto acumulado (tras fase local y, si
+    /// aplica, escaneo y publicación), corre los verificadores remotos en orden y ejecuta la
+    /// segunda mirada (`recheck`, primero CI y después `diff`) una sola vez al final.
+    pub async fn run_remote(&self, verdict: Verdict, ctx: &VerifyContext<'_>) -> Verdict {
+        if !verdict.passed || !self.has_remote() {
+            return verdict;
+        }
+        let mut checks = verdict.checks;
+        let first_remote = checks.len();
+        for verifier in self
+            .verifiers
+            .iter()
+            .filter(|v| v.phase() == VerifyPhase::Remote)
+        {
             let result = if ctx.sandbox.is_cancelled() {
                 cancelled(verifier.name(), verifier.kind())
             } else if let Some(result) = verifier.check_risk(self.risk) {
@@ -547,31 +652,28 @@ impl Suite {
             };
             checks.push(result);
         }
-        // Segunda mirada (E8-S8): primero el CI (¿sigue siendo ese el push?) y después los diffs
-        // (¿apareció un push que no compararon?), para que un push que llegó mientras se esperaba
-        // el CI también pase por el diff.
-        for diffs in [false, true] {
-            for (i, verifier) in self.verifiers.iter().enumerate() {
-                if (verifier.kind() == "diff") != diffs || ctx.sandbox.is_cancelled() {
-                    continue;
-                }
-                let result = std::mem::replace(
-                    &mut checks[first + i],
-                    CheckResult::pass("", "", serde_json::Value::Null),
-                );
-                checks[first + i] = verifier.recheck(result, ctx).await;
-            }
-        }
-        for (verifier, result) in self.verifiers.iter().zip(&mut checks[first..]) {
+        self.run_rechecks(&mut checks, ctx).await;
+        for result in &mut checks[first_remote..] {
             redact_json(&mut result.evidence, ctx.sandbox);
             tracing::info!(
-                verifier = verifier.name(),
-                kind = verifier.kind(),
+                verifier = %result.name,
+                kind = %result.kind,
                 passed = result.passed,
                 reason = ?result.reason,
                 "verificador"
             );
         }
         Verdict::from_checks(checks)
+    }
+
+    /// Composición de ambas fases: corre la fase local y, solo si pasó y hay verificadores
+    /// remotos, corre la fase remota. Si un verificador local falla, el CI no se consulta.
+    pub async fn run(&self, outcome: &RunOutcome, ctx: &VerifyContext<'_>) -> Verdict {
+        let local = self.run_local(outcome, ctx).await;
+        if local.passed && self.has_remote() {
+            self.run_remote(local, ctx).await
+        } else {
+            local
+        }
     }
 }
