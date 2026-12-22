@@ -137,5 +137,10 @@
   {"source": "internal", "kind": "pr_watch.closed", "payload": {"repo": "acme/api", "pr": 12, "reason": "pr_closed"}},
   {"source": "internal", "kind": "pr_watch.blocked", "payload": {"repo": "acme/api", "pr": 12, "reason": "review_limit"}},
   {"source": "internal", "kind": "pr_watch.superseded", "payload": {"repo": "acme/api", "pr": 12, "reason": "pending_events"}},
-  {"source": "internal", "kind": "pr_watch.stale", "payload": {"pr_watch_id": "0193a000-0000-7000-8000-000000000020", "issue_id": "0193a000-0000-7000-8000-000000000001", "role": "dev", "repo": "acme/api", "pr": 12, "waiting_since": "2026-10-06T12:00:00Z"}}
+  {"source": "internal", "kind": "pr_watch.stale", "payload": {"pr_watch_id": "0193a000-0000-7000-8000-000000000020", "issue_id": "0193a000-0000-7000-8000-000000000001", "role": "dev", "repo": "acme/api", "pr": 12, "waiting_since": "2026-10-06T12:00:00Z"}},
+  {"source": "internal", "kind": "budget.set", "payload": {"budget_id": "0193a000-0000-7000-8000-000000000030", "scope": "role", "scope_id": "dev", "period": "day", "actor": "ana"}},
+  {"source": "internal", "kind": "budget.soft_threshold", "payload": {"budget_id": "0193a000-0000-7000-8000-000000000030", "scope_kind": "role", "scope_id": "dev", "period": "day", "soft_pct": 80}},
+  {"source": "internal", "kind": "budget.exhausted", "payload": {"budget_id": "0193a000-0000-7000-8000-000000000030", "scope_kind": "role", "scope_id": "dev", "period": "day", "hard_pct": 100}},
+  {"source": "internal", "kind": "breaker.tripped", "payload": {"scope": "issue", "issue_id": "0193a000-0000-7000-8000-000000000001", "role": "dev", "reason": "no_progress"}},
+  {"source": "internal", "kind": "breaker.reset", "payload": {"scope": "issue", "issue_id": "0193a000-0000-7000-8000-000000000001", "actor": "ana"}}
 ]

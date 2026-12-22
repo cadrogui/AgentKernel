@@ -581,10 +581,16 @@ fn pr_review_routing_follows_adr_0077_table() {
             "{label} empty comment"
         );
 
-        // Revisión confiable con `changes_requested` o `commented` con cuerpo → despierta.
-        for (state, body) in [
-            ("changes_requested", "falta un test"),
-            ("commented", "revisar timeout"),
+        // Revisión confiable con `changes_requested` (con o sin cuerpo general) o `commented`
+        // con cuerpo → despierta por `pr-review`.
+        for (state, body_empty, body) in [
+            (
+                "changes_requested",
+                false,
+                serde_json::json!("falta un test"),
+            ),
+            ("changes_requested", true, serde_json::Value::Null),
+            ("commented", false, serde_json::json!("revisar timeout")),
         ] {
             let trusted = event(
                 EventSource::Github,
@@ -593,7 +599,7 @@ fn pr_review_routing_follows_adr_0077_table() {
                 serde_json::json!({
                     "author": "ana",
                     "author_trusted": true,
-                    "body_empty": false,
+                    "body_empty": body_empty,
                     "state": state,
                     "body": body,
                     "html_url": "https://github.com/acme/api/pull/12#r4"
@@ -608,7 +614,7 @@ fn pr_review_routing_follows_adr_0077_table() {
                 ..
             } = router.route(&trusted, 4)
             else {
-                panic!("{label} {state}: se esperaba update_issue");
+                panic!("{label} {state} body_empty={body_empty}: se esperaba update_issue");
             };
             assert_eq!(rule, "pr-review");
             assert_eq!(target.fingerprint(), Some("github:pr:acme/api#12"));
@@ -795,6 +801,41 @@ fn pr_review_comment_routing_follows_adr_0077_table() {
             "https://github.com/acme/api/pull/12#discussion_r2"
         );
 
+        // Comentario sobre el archivo entero (sin línea ni diff_hunk) de autor confiable →
+        // despierta por `pr-inline-comment`.
+        let file_level = event(
+            EventSource::Github,
+            "pr_review_comment.created",
+            pr_subject(),
+            serde_json::json!({
+                "author": "ana",
+                "author_trusted": true,
+                "path": "src/payments/client.rs",
+                "line": null,
+                "diff_hunk": null,
+                "body": "dividir este módulo",
+                "html_url": "https://github.com/acme/api/pull/12#discussion_r2b"
+            }),
+        );
+        let Decision::UpdateIssue {
+            rule,
+            target,
+            role,
+            class,
+            human_mention,
+            summary,
+            ..
+        } = router.route(&file_level, 20)
+        else {
+            panic!("{label} file-level: se esperaba update_issue");
+        };
+        assert_eq!(rule, "pr-inline-comment");
+        assert_eq!(target.fingerprint(), Some("github:pr:acme/api#12"));
+        assert_eq!((role.as_str(), class.as_str()), ("dev", "review"));
+        assert!(human_mention);
+        assert_eq!(summary["fields"]["payload.path"], "src/payments/client.rs");
+        assert_eq!(summary["fields"]["payload.body"], "dividir este módulo");
+
         let missing = event(
             EventSource::Github,
             "pr_review_comment.created",
@@ -898,5 +939,87 @@ fn pr_watch_internal_events_are_ignored() {
             serde_json::json!({"repo": "acme/api", "pr": 12}),
         );
         assert_eq!(router.route(&external, 2), Decision::Unmatched, "{label}");
+    }
+}
+
+/// H3 (ADR-0077 §4.3): `review.state = "APPROVED"` en mayúsculas se normaliza a `"approved"`
+/// en ingress y gana `pr-review-approved` (anota, no despierta) en ambas tablas.
+#[test]
+fn github_uppercase_approved_review_normalizes_and_annotates() {
+    let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../ingress/fixtures/github/pull_request_review.submitted.json");
+    let mut body: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixture_path).unwrap()).unwrap();
+    body["review"]["state"] = serde_json::json!("APPROVED");
+    let normalized = ak_ingress::normalize_github(
+        "pull_request_review",
+        "delivery-approved-upper",
+        &serde_json::to_vec(&body).unwrap(),
+        &ak_ingress::SelfIdentity::new(["agentkernel[bot]".to_string()], vec![777_777]),
+        &ak_ingress::EventContext {
+            id: EventId::from_uuid(Uuid::new_v4()),
+            tenant: TenantId::INTERNAL,
+            correlation_id: CorrelationId::from_uuid(Uuid::new_v4()),
+            received_at: DateTime::from_timestamp(1_791_460_800, 0).unwrap(),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(normalized.payload["state"], "approved");
+
+    for (path, router) in both_tables() {
+        let label = path.display();
+        assert!(
+            matches!(
+                router.route(&normalized, 1),
+                Decision::Annotate {
+                    rule: Some(ref r),
+                    own_actor: false,
+                    ..
+                } if r == "pr-review-approved"
+            ),
+            "{label} APPROVED"
+        );
+    }
+}
+
+/// H4 (ADR-0022): `budget.*` y `breaker.*` internos se ignoran en ambas tablas; externos no coinciden.
+#[test]
+fn budget_and_breaker_internal_events_are_ignored() {
+    for (path, router) in both_tables() {
+        let label = path.display();
+        for (kind, expected_rule) in [
+            ("budget.set", "budgets"),
+            ("budget.soft_threshold", "budgets"),
+            ("budget.exhausted", "budgets"),
+            ("breaker.tripped", "breakers"),
+            ("breaker.reset", "breakers"),
+        ] {
+            let internal = event(
+                EventSource::Internal,
+                kind,
+                Subject::default(),
+                serde_json::json!({"scope": "role", "role": "dev"}),
+            );
+            assert!(
+                matches!(
+                    router.route(&internal, 1),
+                    Decision::Ignore { ref rule, .. } if rule == expected_rule
+                ),
+                "{label} {kind} => {:?}",
+                router.route(&internal, 1)
+            );
+            let external = event(
+                EventSource::Hook,
+                kind,
+                Subject::default(),
+                serde_json::json!({"scope": "role", "role": "dev"}),
+            );
+            assert_eq!(
+                router.route(&external, 2),
+                Decision::Unmatched,
+                "{label} externo {kind}"
+            );
+        }
     }
 }

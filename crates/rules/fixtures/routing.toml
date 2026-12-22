@@ -755,3 +755,17 @@ kind = "platform.*"
 source = "internal"
 action = "ignore"
 reason = "parada y reanudación de emergencia de la plataforma (ADR-0075): aviso en tiempo real al humano; no es trabajo"
+
+[[rule]]
+name = "budgets"
+kind = "budget.*"
+source = "internal"
+action = "ignore"
+reason = "presupuestos (ADR-0022): alta y alertas para el scheduler y el canal; no es trabajo"
+
+[[rule]]
+name = "breakers"
+kind = "breaker.*"
+source = "internal"
+action = "ignore"
+reason = "circuit breaker (ADR-0022): disparo y reset para el scheduler y el canal; no es trabajo"

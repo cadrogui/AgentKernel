@@ -211,14 +211,18 @@ struct Account {
     account_type: Option<String>,
 }
 
-fn is_bot(account: &Account) -> bool {
-    account.account_type.as_deref() == Some("Bot") || account.login.ends_with("[bot]")
+/// Lista blanca: una cuenta es humana solo si `type` es exactamente `"User"` y su login
+/// (en minúsculas ASCII) no termina en `[bot]`. Tipo ausente o desconocido falla cerrado.
+fn is_human_account(account: &Account) -> bool {
+    account.account_type.as_deref() == Some("User")
+        && !account.login.to_ascii_lowercase().ends_with("[bot]")
 }
 
 /// Solo cuentas humanas con asociación de confianza del repositorio pueden despertar al agente
 /// (ADR-0077 §4.3); nunca se copia un campo ya calculado del cuerpo del webhook.
 fn is_author_trusted(account: &Account, author_association: Option<&str>) -> bool {
-    !is_bot(account) && author_association.is_some_and(|a| TRUSTED_ASSOCIATIONS.contains(&a))
+    is_human_account(account)
+        && author_association.is_some_and(|a| TRUSTED_ASSOCIATIONS.contains(&a))
 }
 
 #[derive(Deserialize)]
@@ -361,13 +365,14 @@ struct PrLink {
 fn pull_request_review(e: PullRequestReviewEvent, sender_is_self: bool) -> Normalized {
     let body_empty = e.review.body.as_deref().is_none_or(|b| b.trim().is_empty());
     let author_trusted = is_author_trusted(&e.review.user, e.review.author_association.as_deref());
+    let state = e.review.state.to_ascii_lowercase();
     let (body, body_truncated) = text(e.review.body.as_deref(), MAX_BODY_CHARS);
     let mut n = Normalized::new(
         kind("pr_review", &e.action),
         json!({
             "action": e.action,
             "review_id": e.review.id,
-            "state": e.review.state,
+            "state": state,
             "html_url": e.review.html_url,
             "author": e.review.user.login,
             "author_association": e.review.author_association,

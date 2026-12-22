@@ -624,3 +624,101 @@ fn pull_request_review_comment_normalizes_truncates_and_handles_other_actions() 
         assert_eq!(e.payload["action"], action);
     }
 }
+
+#[test]
+fn author_trust_requires_explicit_human_user_account_type() {
+    let cases = [
+        (
+            "pull_request_review",
+            "pull_request_review.submitted",
+            "review",
+        ),
+        ("issue_comment", "issue_comment.created_on_pr", "comment"),
+        (
+            "pull_request_review_comment",
+            "pull_request_review_comment.created",
+            "comment",
+        ),
+    ];
+
+    for (event_name, fixture_name, container) in cases {
+        let base = fixture_json(fixture_name);
+
+        // Con asociación MEMBER pero sin `user.type` → no confiable (falla cerrado).
+        let mut missing_type = base.clone();
+        missing_type[container]["user"]
+            .as_object_mut()
+            .unwrap()
+            .remove("type");
+        missing_type[container]["user"]["login"] = serde_json::json!("ana");
+        missing_type[container]["author_association"] = serde_json::json!("MEMBER");
+        let e = normalize_value(event_name, &missing_type);
+        assert_eq!(
+            e.payload["author_trusted"], false,
+            "{event_name} type ausente"
+        );
+
+        // Tipos no humanos o con otra capitalización → no confiables.
+        for account_type in ["Organization", "Mannequin", "bot", "user"] {
+            let mut body = base.clone();
+            body[container]["user"]["type"] = serde_json::json!(account_type);
+            body[container]["user"]["login"] = serde_json::json!("ana");
+            body[container]["author_association"] = serde_json::json!("MEMBER");
+            let e = normalize_value(event_name, &body);
+            assert_eq!(
+                e.payload["author_trusted"], false,
+                "{event_name} type={account_type}"
+            );
+        }
+
+        // `type = "User"` pero sufijo `[BOT]` en mayúsculas → no confiable.
+        let mut upper_bot = base.clone();
+        upper_bot[container]["user"]["type"] = serde_json::json!("User");
+        upper_bot[container]["user"]["login"] = serde_json::json!("ci-helper[BOT]");
+        upper_bot[container]["author_association"] = serde_json::json!("MEMBER");
+        let e = normalize_value(event_name, &upper_bot);
+        assert_eq!(
+            e.payload["author_trusted"], false,
+            "{event_name} sufijo [BOT]"
+        );
+
+        // `type = "User"` normal con asociación MEMBER → confiable.
+        let mut human = base.clone();
+        human[container]["user"]["type"] = serde_json::json!("User");
+        human[container]["user"]["login"] = serde_json::json!("ana");
+        human[container]["author_association"] = serde_json::json!("MEMBER");
+        let e = normalize_value(event_name, &human);
+        assert_eq!(e.payload["author_trusted"], true, "{event_name} User");
+    }
+}
+
+#[test]
+fn pull_request_review_normalizes_state_to_ascii_lowercase() {
+    let base = fixture_json("pull_request_review.submitted");
+    for (raw, expected) in [
+        ("APPROVED", "approved"),
+        ("CHANGES_REQUESTED", "changes_requested"),
+        ("COMMENTED", "commented"),
+    ] {
+        let mut body = base.clone();
+        body["review"]["state"] = serde_json::json!(raw);
+        let e = normalize_value("pull_request_review", &body);
+        assert_eq!(e.payload["state"], expected, "raw={raw}");
+    }
+}
+
+#[test]
+fn pull_request_review_comment_without_line_or_diff_hunk_normalizes() {
+    let mut body = fixture_json("pull_request_review_comment.created");
+    body["comment"]["line"] = Value::Null;
+    body["comment"]["original_line"] = Value::Null;
+    body["comment"]["diff_hunk"] = Value::Null;
+    let e = normalize_value("pull_request_review_comment", &body);
+    assert_eq!(e.kind.as_str(), "pr_review_comment.created");
+    assert_eq!(e.subject.pr, Some(42));
+    assert_eq!(e.payload["author_trusted"], true);
+    assert_eq!(e.payload["path"], "src/payments/client.rs");
+    assert_eq!(e.payload["line"], Value::Null);
+    assert_eq!(e.payload["diff_hunk"], Value::Null);
+    assert_eq!(e.payload["diff_hunk_truncated"], false);
+}
