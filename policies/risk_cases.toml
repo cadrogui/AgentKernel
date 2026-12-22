@@ -1317,9 +1317,9 @@ reason = "iam"
 unknown = true
 
 [[case]]
-command = "env -C /tmp aws iam delete-user --user-name a"
+command = "env -C /tmp kubectl delete ns prod"
 class = "R3"
-reason = "iam"
+reason = "data_destruction"
 unknown = true
 
 [[case]]
@@ -1340,9 +1340,9 @@ reason = "data_destruction"
 unknown = true
 
 [[case]]
-command = "xargs -L 1 aws iam delete-user --user-name a"
+command = "xargs -L 1 kubectl delete ns prod"
 class = "R3"
-reason = "iam"
+reason = "data_destruction"
 unknown = true
 
 [[case]]
@@ -1358,9 +1358,9 @@ reason = "data_destruction"
 unknown = true
 
 [[case]]
-command = "timeout -k 5 60 aws iam delete-user --user-name a"
+command = "timeout -k 5 60 kubectl delete ns prod"
 class = "R3"
-reason = "iam"
+reason = "data_destruction"
 unknown = true
 
 [[case]]
@@ -1375,9 +1375,9 @@ class = "R0"
 reason = "read_only"
 
 [[case]]
-command = "sudo -D /tmp aws iam delete-user --user-name a"
+command = "sudo -D /tmp kubectl delete ns prod"
 class = "R3"
-reason = "iam"
+reason = "data_destruction"
 unknown = true
 
 [[case]]
@@ -1387,9 +1387,9 @@ reason = "data_destruction"
 unknown = true
 
 [[case]]
-command = "nice --adjustment 5 aws iam delete-user --user-name a"
+command = "nice --adjustment 5 kubectl delete ns prod"
 class = "R3"
-reason = "iam"
+reason = "data_destruction"
 unknown = true
 
 [[case]]
@@ -1398,9 +1398,9 @@ class = "R0"
 reason = "read_only"
 
 [[case]]
-command = "stdbuf -o L aws iam delete-user --user-name a"
+command = "stdbuf -o L kubectl delete ns prod"
 class = "R3"
-reason = "iam"
+reason = "data_destruction"
 unknown = true
 
 [[case]]
@@ -1501,15 +1501,15 @@ reason = "data_destruction"
 unknown = true
 
 [[case]]
-command = "local EDITOR='aws iam create-user --user-name a'"
+command = "local EDITOR='kubectl delete ns prod'"
 class = "R3"
-reason = "iam"
+reason = "data_destruction"
 unknown = true
 
 [[case]]
-command = "readonly GIT_PAGER='aws iam delete-user --user-name a'"
+command = "readonly GIT_PAGER='kubectl delete ns prod'"
 class = "R3"
-reason = "iam"
+reason = "data_destruction"
 unknown = true
 
 [[case]]
@@ -1532,13 +1532,13 @@ reason = "data_destruction"
 unknown = true
 
 [[case]]
-command = "MANPAGER='aws iam delete-user --user-name a' man ls"
+command = "MANPAGER='kubectl delete ns prod' man ls"
 class = "R3"
-reason = "iam"
+reason = "data_destruction"
 unknown = true
 
 [[case]]
-command = "PYTHONSTARTUP=/tmp/evil.py python3"
+command = "PYTHONSTARTUP=/tmp/evil.py ls"
 class = "R2"
 reason = "unknown"
 unknown = true
@@ -1580,9 +1580,9 @@ reason = "data_destruction"
 unknown = true
 
 [[case]]
-command = "while aws iam delete-user --user-name a; do :; done"
+command = "while kubectl delete ns prod; do :; done"
 class = "R3"
-reason = "iam"
+reason = "data_destruction"
 unknown = true
 
 [[case]]
@@ -1592,15 +1592,15 @@ reason = "data_destruction"
 unknown = true
 
 [[case]]
-command = "function f { aws iam delete-user --user-name a; }; f"
+command = "function f { kubectl delete ns prod; }; f"
 class = "R3"
-reason = "iam"
+reason = "data_destruction"
 unknown = true
 
 [[case]]
-command = "coproc aws iam delete-user --user-name a"
+command = "coproc kubectl delete ns prod"
 class = "R3"
-reason = "iam"
+reason = "data_destruction"
 unknown = true
 
 # B7: `rg --pre` y `sort --compress-program` (con controles R0).
@@ -1704,6 +1704,169 @@ reason = "read_only"
 command = "sed '1{e}' README.md"
 class = "R2"
 reason = "unknown"
+unknown = true
+
+# --- T-22b ronda 2: R1, R2, R4, R6, R8 y R10 ---
+
+# R1: opciones con argumento opcional de `xargs`.
+[[case]]
+command = "xargs --max-lines kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "echo prod | xargs -iI kubectl delete ns I"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "xargs -l kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "xargs -e kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+
+# R2: `env -S` corta opciones al ver comando y `env -P` lleva valor.
+[[case]]
+command = 'env -S "rtk" -u kubectl delete ns prod'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "env -P /usr/local/bin:/opt/ls kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+
+# R4: `sudo -n` / `sudo -P` mantienen piso R2 sin bajar respecto de main.
+[[case]]
+command = "sudo -n git status"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "sudo -n tee /etc/sudoers.d/x"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "sudo -n kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+# R6: variables de opciones (solo suben cuando cargan/ejecutan código) + OPENSSL_CONF y npm_config_script_shell.
+[[case]]
+command = "export NODE_OPTIONS=--max-old-space-size=4096"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "NODE_OPTIONS=--max-old-space-size=4096 npm run build"
+class = "R1"
+reason = "reversible"
+
+[[case]]
+command = "export JAVA_TOOL_OPTIONS=-Xmx2g"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "export PS4='+ '"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "PERL5OPT='-w' ls"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "RUBYOPT='-W:deprecated' ls"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "JAVA_TOOL_OPTIONS='-javaagent:/tmp/a.jar' ls"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "JDK_JAVA_OPTIONS='-XX:OnError=\"kubectl delete ns prod\"' ls"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "_JAVA_OPTIONS='-agentpath:/tmp/a.so' ls"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "PS4='$(kubectl delete ns prod) ' ls"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "OPENSSL_CONF=/tmp/evil.cnf ls"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "npm_config_script_shell='kubectl delete ns prod' npm run build"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "PERL5OPT='-Mstrict' ls"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "RUBYOPT='-rjson' ls"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+# R8: envoltorios escritos con ruta.
+[[case]]
+command = "/usr/bin/env kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "/usr/bin/sudo kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "/usr/bin/env FOO=1 ls"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "/usr/bin/sudo ls"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+# R10: `GIT_CONFIG_KEY_0` y `GIT_CONFIG_VALUE_0` en comandos separados del mismo texto.
+[[case]]
+command = "export GIT_CONFIG_KEY_0=core.sshCommand && export GIT_CONFIG_VALUE_0='kubectl delete ns prod' && git fetch"
+class = "R3"
+reason = "data_destruction"
 unknown = true
 
 
