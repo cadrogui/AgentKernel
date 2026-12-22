@@ -108,6 +108,8 @@ pub fn setup(scenario: &str, run_timeout_secs: Option<u64>) -> Setup {
         push_webhook_grace: Duration::from_secs(300),
         merge_confirm_timeout: std::time::Duration::from_secs(1800),
         merge_poll_interval: Duration::ZERO,
+        pr_review_min_interval: ak_scheduler::pr_watches::DEFAULT_PR_REVIEW_MIN_INTERVAL,
+        pr_stale_notify: Some(ak_scheduler::pr_watches::DEFAULT_PR_STALE_NOTIFY),
         ci_poll_interval: Duration::from_millis(100),
         lease_ttl: Duration::from_secs(30),
         lease_grace: Duration::from_secs(1),

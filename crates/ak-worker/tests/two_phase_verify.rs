@@ -552,9 +552,10 @@ async fn build_managed_worker(
 }
 
 /// 1. Orden completo en repo gestionado con CI: al llegar la primera consulta al CI falso, la
-/// rama ya está en el remoto y el PR ya está abierto; cierra en `done` con los checks en orden.
+/// rama ya está en el remoto y el PR ya está abierto; queda en `awaiting_pr` con los checks en
+/// orden.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn full_order_pushes_and_opens_pr_before_first_ci_query_and_closes_done(pool: PgPool) {
+async fn full_order_pushes_and_opens_pr_before_first_ci_query_and_awaits_pr(pool: PgPool) {
     let tmp = TempDir::new().unwrap();
     let (bare_remote, base_sha) = init_bare_remote(tmp.path());
     let wrapper = write_https_git_wrapper(tmp.path(), &bare_remote);
@@ -612,7 +613,11 @@ async fn full_order_pushes_and_opens_pr_before_first_ci_query_and_closes_done(po
         .next()
         .expect("reporte de corrida");
 
-    assert_eq!(report.issue_state, Some(IssueState::Done), "{report:?}");
+    assert_eq!(
+        report.issue_state,
+        Some(IssueState::AwaitingPr),
+        "{report:?}"
+    );
     let published_sha = report.published_commit.clone().expect("commit publicado");
     assert_ne!(published_sha, base_sha);
     assert!(matches!(
@@ -929,9 +934,9 @@ async fn push_failure_skips_ci(pool: PgPool) {
     assert_eq!(st.pr_post_count, 0);
 }
 
-/// 6. Rol sin verificador remoto: publica, abre PR y cierra en `done` igual que hoy.
+/// 6. Rol sin verificador remoto: publica, abre PR y queda en `awaiting_pr`.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn role_without_ci_publishes_and_closes_done(pool: PgPool) {
+async fn role_without_ci_publishes_and_awaits_pr(pool: PgPool) {
     let tmp = TempDir::new().unwrap();
     let (bare_remote, base_sha) = init_bare_remote(tmp.path());
     let wrapper = write_https_git_wrapper(tmp.path(), &bare_remote);
@@ -972,7 +977,11 @@ async fn role_without_ci_publishes_and_closes_done(pool: PgPool) {
         .next()
         .expect("reporte de corrida");
 
-    assert_eq!(report.issue_state, Some(IssueState::Done), "{report:?}");
+    assert_eq!(
+        report.issue_state,
+        Some(IssueState::AwaitingPr),
+        "{report:?}"
+    );
     let published = report.published_commit.expect("commit publicado");
     assert_ne!(published, base_sha);
     assert_eq!(remote_branch_sha(&bare_remote, &branch), Some(published));
@@ -1138,7 +1147,7 @@ async fn emergency_halt_during_ci_wait_cuts_verification_and_resumes_idempotentl
         .next()
         .expect("segundo reporte");
 
-    assert_eq!(report2.issue_state, Some(IssueState::Done));
+    assert_eq!(report2.issue_state, Some(IssueState::AwaitingPr));
     assert!(matches!(
         report2.published_pr,
         Some(PublishedPr::Reused { number: 1, .. })
@@ -1396,9 +1405,9 @@ async fn lost_lease_between_phases_marks_report_verdict_failed(pool: PgPool) {
 /// 10. Caso central (H3): CI en rojo después de publicar → veredicto fallido registrado, issue
 /// de vuelta en la cola con un intento contado y `published_commit` registrado → segundo wake con
 /// un cambio nuevo → `push` avanza la rama, PR #1 reutilizado (cero PR nuevos) → CI en verde →
-/// `done`.
+/// `awaiting_pr`.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-async fn red_ci_after_publish_requeues_and_second_wake_reuses_pr_and_closes_done(pool: PgPool) {
+async fn red_ci_after_publish_requeues_and_second_wake_reuses_pr_and_awaits_pr(pool: PgPool) {
     let tmp = TempDir::new().unwrap();
     let (bare_remote, base_sha) = init_bare_remote(tmp.path());
     let wrapper = write_https_git_wrapper(tmp.path(), &bare_remote);
@@ -1504,7 +1513,11 @@ async fn red_ci_after_publish_requeues_and_second_wake_reuses_pr_and_closes_done
         .next()
         .expect("reporte wake 2");
 
-    assert_eq!(report2.issue_state, Some(IssueState::Done), "{report2:?}");
+    assert_eq!(
+        report2.issue_state,
+        Some(IssueState::AwaitingPr),
+        "{report2:?}"
+    );
     let sha2 = report2.published_commit.clone().expect("commit wake 2");
     assert_ne!(
         sha2, sha1,
@@ -1590,7 +1603,11 @@ async fn managed_ci_passes_when_local_phase_exceeds_push_webhook_grace(pool: PgP
         .next()
         .expect("reporte de corrida");
 
-    assert_eq!(report.issue_state, Some(IssueState::Done), "{report:?}");
+    assert_eq!(
+        report.issue_state,
+        Some(IssueState::AwaitingPr),
+        "{report:?}"
+    );
     let published = report.published_commit.clone().expect("commit publicado");
     assert_ne!(published, base_sha);
     {
@@ -1704,7 +1721,11 @@ async fn managed_diff_and_ci_ignores_platform_push_webhook_inside_window(pool: P
         .unwrap()
         .expect("el hito de CI debió inyectar el webhook del push de la plataforma");
 
-    assert_eq!(report.issue_state, Some(IssueState::Done), "{report:?}");
+    assert_eq!(
+        report.issue_state,
+        Some(IssueState::AwaitingPr),
+        "{report:?}"
+    );
     let published = report.published_commit.expect("commit publicado");
     assert_ne!(published, base_sha);
     assert_eq!(injected_sha, published);
@@ -1855,7 +1876,7 @@ async fn platform_push_for_another_issue_does_not_affect_ci_or_diff(pool: PgPool
         .into_iter()
         .next()
         .expect("corrida del issue vecino");
-    assert_eq!(r_other.issue_state, Some(IssueState::Done));
+    assert_eq!(r_other.issue_state, Some(IssueState::AwaitingPr));
     let other_published_sha = r_other
         .published_commit
         .clone()
@@ -1919,7 +1940,11 @@ async fn platform_push_for_another_issue_does_not_affect_ci_or_diff(pool: PgPool
     tick_done.notify_one();
     assert!(inject.await.unwrap(), "debía inyectarse el push vecino");
 
-    assert_eq!(report.issue_state, Some(IssueState::Done), "{report:?}");
+    assert_eq!(
+        report.issue_state,
+        Some(IssueState::AwaitingPr),
+        "{report:?}"
+    );
     let this_sha = report.published_commit.expect("commit publicado actual");
     assert_ne!(this_sha, other_published_sha);
     assert_eq!(forge.lock().unwrap().ci_shas, vec![this_sha]);
@@ -2090,7 +2115,7 @@ async fn unmanaged_ci_ignores_platform_push_from_neighbor_managed_issue(pool: Pg
         .into_iter()
         .next()
         .expect("corrida del issue vecino");
-    assert_eq!(r_neighbor.issue_state, Some(IssueState::Done));
+    assert_eq!(r_neighbor.issue_state, Some(IssueState::AwaitingPr));
     let other_published_sha = r_neighbor
         .published_commit
         .clone()

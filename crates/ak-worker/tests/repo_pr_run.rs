@@ -573,7 +573,7 @@ async fn happy_path_creates_pr_links_fingerprint_and_revokes_single_credential(p
     let tick = w.tick().await.unwrap();
     assert_eq!(tick.runs.len(), 1);
     let report = &tick.runs[0];
-    assert_eq!(report.issue_state, Some(IssueState::Done));
+    assert_eq!(report.issue_state, Some(IssueState::AwaitingPr));
     let published = report
         .published_commit
         .as_deref()
@@ -719,7 +719,7 @@ async fn transient_post_error_after_creation_reuses_pr_on_retry(pool: PgPool) {
 
     let tick = w.tick().await.unwrap();
     let report = &tick.runs[0];
-    assert_eq!(report.issue_state, Some(IssueState::Done));
+    assert_eq!(report.issue_state, Some(IssueState::AwaitingPr));
     assert_eq!(
         report.published_pr,
         Some(PublishedPr::Reused {
@@ -771,7 +771,7 @@ async fn already_exists_422_recovers_by_searching_open_pr(pool: PgPool) {
 
     let tick = w.tick().await.unwrap();
     let report = &tick.runs[0];
-    assert_eq!(report.issue_state, Some(IssueState::Done));
+    assert_eq!(report.issue_state, Some(IssueState::AwaitingPr));
     assert_eq!(
         report.published_pr,
         Some(PublishedPr::Reused {
@@ -1089,7 +1089,16 @@ async fn fingerprint_limit_exceeded_blocks_with_pr_fingerprint_limit(pool: PgPoo
     .await
     .unwrap();
     assert_eq!(payload["reason"], "pr_fingerprint_limit");
-    assert_eq!(payload["pr"], 109);
+    assert!(
+        payload.get("pr").is_none(),
+        "no debe haber número de PR al fallar antes de crear: {payload}"
+    );
+    let st = forge.lock().unwrap();
+    assert_eq!(
+        st.post_count, 0,
+        "no debe llamar a POST /pulls al alcanzar el tope de huellas"
+    );
+    assert!(st.prs.is_empty());
 }
 
 /// 9. Título del issue con saltos de línea, controles o patrón de secreto → título saneado o
@@ -1129,7 +1138,7 @@ async fn title_with_secret_or_controls_is_sanitized_in_pr(pool: PgPool) {
         w.set_repo_git_bin(wrapper.clone());
         w.set_publish_git_bin(wrapper);
         let tick = w.tick().await.unwrap();
-        assert_eq!(tick.runs[0].issue_state, Some(IssueState::Done));
+        assert_eq!(tick.runs[0].issue_state, Some(IssueState::AwaitingPr));
         assert_eq!(
             forge.lock().unwrap().prs[0].title,
             format!("ak: cambios del issue {issue_id}")
@@ -1143,7 +1152,12 @@ async fn title_with_secret_or_controls_is_sanitized_in_pr(pool: PgPool) {
         let (remote, _) = init_bare_remote(tmp.path());
         let wrapper = write_https_git_wrapper(tmp.path(), &remote);
         let repos_dir = tmp.path().join("repos");
-        let forge = Arc::new(Mutex::new(ForgeState::default()));
+        // Caso A quedó en `AwaitingPr` con la huella `github:pr:acme/api#1` todavía activa,
+        // así que la forja falsa del Caso B numera desde el PR 2.
+        let forge = Arc::new(Mutex::new(ForgeState {
+            next_pr: 2,
+            ..ForgeState::default()
+        }));
         let forge_url = start_fake_forge(Arc::clone(&forge)).await;
 
         s.config.policies_dir = policies.path().to_path_buf();
@@ -1165,7 +1179,7 @@ async fn title_with_secret_or_controls_is_sanitized_in_pr(pool: PgPool) {
         w.set_repo_git_bin(wrapper.clone());
         w.set_publish_git_bin(wrapper);
         let tick = w.tick().await.unwrap();
-        assert_eq!(tick.runs[0].issue_state, Some(IssueState::Done));
+        assert_eq!(tick.runs[0].issue_state, Some(IssueState::AwaitingPr));
         assert_eq!(
             forge.lock().unwrap().prs[0].title,
             "Arreglar parser con espacios"
@@ -1263,7 +1277,7 @@ async fn emergency_halt_during_pr_cuts_verification_and_resumes_idempotently(poo
             .unwrap();
     assert_eq!(revoke.as_deref(), Some("publish_done"));
 
-    // Reanudar y correr de nuevo: idempotente, abre el PR y cierra en `done`.
+    // Reanudar y correr de nuevo: idempotente, abre el PR y pasa a `awaiting_pr`.
     {
         let mut conn = op.acquire().await.unwrap();
         let human = HumanId::new("ana");
@@ -1275,7 +1289,7 @@ async fn emergency_halt_during_pr_cuts_verification_and_resumes_idempotently(poo
     let tick2 = w.tick().await.unwrap();
     assert_eq!(tick2.runs.len(), 1);
     let run2 = &tick2.runs[0];
-    assert_eq!(run2.issue_state, Some(IssueState::Done));
+    assert_eq!(run2.issue_state, Some(IssueState::AwaitingPr));
     assert_eq!(
         run2.published_pr,
         Some(PublishedPr::Created {
@@ -1839,7 +1853,7 @@ async fn forbidden_403_rate_limit_retries_and_succeeds(pool: PgPool) {
 
     let tick = w.tick().await.unwrap();
     assert_eq!(tick.runs.len(), 1);
-    assert_eq!(tick.runs[0].issue_state, Some(IssueState::Done));
+    assert_eq!(tick.runs[0].issue_state, Some(IssueState::AwaitingPr));
     assert_eq!(
         tick.runs[0].published_pr,
         Some(PublishedPr::Created {
