@@ -865,3 +865,236 @@ fn docker_launcher_check_enforces_non_dumpable_cli_in_prod_and_warns_in_dev() {
     );
     assert!(client().owned(&owner.0).unwrap().is_empty());
 }
+
+fn seccomp_probe_fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+const SECCOMP_PROBE_CMD: &str =
+    "cc -O2 -Wall -Wextra -Werror /ak/seccomp_probe.c -o /tmp/seccomp_probe && /tmp/seccomp_probe";
+
+struct SeccompProbeOutput {
+    uid_line: String,
+    seccomp_mode: String,
+    ptrace: String,
+    process_vm_readv: String,
+    process_vm_writev: String,
+    pidfd_getfd: String,
+}
+
+fn parse_seccomp_probe_output(stdout: &str) -> SeccompProbeOutput {
+    let find = |prefix: &str| {
+        stdout
+            .lines()
+            .find(|l| l.starts_with(prefix))
+            .unwrap_or_else(|| panic!("falta línea '{prefix}' en salida de sonda:\n{stdout}"))
+            .to_owned()
+    };
+    SeccompProbeOutput {
+        uid_line: find("uid="),
+        seccomp_mode: find("seccomp_mode="),
+        ptrace: find("ptrace "),
+        process_vm_readv: find("process_vm_readv "),
+        process_vm_writev: find("process_vm_writev "),
+        pidfd_getfd: find("pidfd_getfd "),
+    }
+}
+
+fn run_seccomp_probe_with_launcher(
+    l: &DockerLauncher,
+    run_id: Option<RunId>,
+    verifier: bool,
+    tool_job: Option<ak_domain::ToolJobId>,
+) -> String {
+    use ak_drivers::{Invocation, Launcher};
+    use std::process::Stdio;
+
+    let env = SandboxEnv::new();
+    let mounts = [Mount {
+        host: seccomp_probe_fixture_dir(),
+        target: CONTAINER_INPUT.into(),
+        read_only: true,
+    }];
+    let inv = Invocation {
+        program: Path::new("/bin/sh"),
+        args: vec!["-c".into(), SECCOMP_PROBE_CMD.into()],
+        env: &env,
+        cwd: None,
+        mounts: &mounts,
+        run_id,
+        verifier,
+        tool_job,
+        oauth_token: None,
+    };
+    let child = l
+        .command(&inv)
+        .unwrap()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let handle = l.handle(&inv, &child);
+    let out = child.wait_with_output().unwrap();
+    l.finish(&handle);
+    assert!(
+        out.status.success(),
+        "sonda seccomp falló con {:?}: stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// RH-10 (T-23, ADR-0029, ADR-0078 §3): el perfil `infra/sandbox/seccomp.json` aplicado por
+/// `DockerLauncher` niega con `EPERM` (`errno=1`) `ptrace`, `process_vm_readv`,
+/// `process_vm_writev` y `pidfd_getfd` y activa `Seccomp: 2` en las cuatro formas de lanzar
+/// (corrida del agente bajo relay, verificador, herramienta larga y sonda).
+#[test]
+#[ignore = "requiere Docker y la imagen ak-sandbox-test (just test-sandbox)"]
+fn docker_seccomp_profile_denies_ptrace_vm_io_and_pidfd_getfd_across_launch_modes() {
+    let owner = Owner::new();
+    let l = launcher(&owner, settings("256m", "none", None));
+
+    let modes: [(&str, Option<RunId>, bool, Option<ak_domain::ToolJobId>); 4] = [
+        (
+            "corrida del agente",
+            Some(RunId::from_uuid(Uuid::from_u128(unique()))),
+            false,
+            None,
+        ),
+        (
+            "verificador",
+            Some(RunId::from_uuid(Uuid::from_u128(unique()))),
+            true,
+            None,
+        ),
+        (
+            "herramienta larga",
+            Some(RunId::from_uuid(Uuid::from_u128(unique()))),
+            false,
+            Some(ak_domain::ToolJobId::from_uuid(Uuid::from_u128(unique()))),
+        ),
+        ("sonda", None, false, None),
+    ];
+
+    for (label, run_id, verifier, tool_job) in modes {
+        let stdout = run_seccomp_probe_with_launcher(&l, run_id, verifier, tool_job);
+        let parsed = parse_seccomp_probe_output(&stdout);
+        assert_eq!(parsed.uid_line, "uid=10001 euid=10001", "{label}: {stdout}");
+        assert_eq!(parsed.seccomp_mode, "seccomp_mode=2", "{label}: {stdout}");
+        assert_eq!(
+            parsed.ptrace, "ptrace ret=-1 errno=1 (EPERM)",
+            "{label}: {stdout}"
+        );
+        assert_eq!(
+            parsed.process_vm_readv, "process_vm_readv ret=-1 errno=1 (EPERM) match=0",
+            "{label}: {stdout}"
+        );
+        assert_eq!(
+            parsed.process_vm_writev, "process_vm_writev ret=-1 errno=1 (EPERM) match=0",
+            "{label}: {stdout}"
+        );
+        assert_eq!(
+            parsed.pidfd_getfd, "pidfd_getfd ret=-1 errno=1 (EPERM)",
+            "{label}: {stdout}"
+        );
+    }
+    assert!(client().owned(&owner.0).unwrap().is_empty());
+}
+
+/// Control positivo de RH-10 (L-1031): el mismo programa en la misma imagen como `agent`, sin
+/// nuestro perfil seccomp:
+/// - Con el perfil por defecto de Docker (`seccomp_mode=2`): `ptrace`, `process_vm_readv` y
+///   `process_vm_writev` tienen éxito (`errno=0`), demostrando que nuestro perfil es el que las
+///   niega. `pidfd_getfd` ya devuelve `EPERM` bajo el perfil por defecto de Docker sin
+///   `CAP_SYS_PTRACE` (ningún uso sin esa capacidad distingue ambos perfiles).
+/// - Con `seccomp=unconfined` (`seccomp_mode=0`): las cuatro llamadas (incluida `pidfd_getfd`)
+///   tienen éxito (`errno=0`), demostrando que el uso de `pidfd_getfd` es válido en este kernel
+///   y que la denegación proviene de seccomp.
+#[test]
+#[ignore = "requiere Docker y la imagen ak-sandbox-test (just test-sandbox)"]
+fn docker_seccomp_positive_control_allows_syscalls_without_custom_profile() {
+    let owner = Owner::new();
+    let mount = format!(
+        "type=bind,source={},target={CONTAINER_INPUT},readonly",
+        seccomp_probe_fixture_dir().display()
+    );
+    let run_manual = |extra_args: &[&str]| -> String {
+        let out = std::process::Command::new("docker")
+            .args([
+                "run",
+                "--rm",
+                "--init",
+                "--pull",
+                "never",
+                "--log-driver",
+                "none",
+                "--user",
+                "agent",
+                "--cap-drop",
+                "ALL",
+                "--security-opt",
+                "no-new-privileges",
+                "--network",
+                "none",
+                "--label",
+                &format!("ak.owner={}", owner.0),
+                "--mount",
+                &mount,
+            ])
+            .args(extra_args)
+            .args([&image(), "/bin/sh", "-c", SECCOMP_PROBE_CMD])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "control positivo ({extra_args:?}) falló con {:?}: stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // 1. Perfil por defecto de Docker: ptrace, process_vm_readv y process_vm_writev funcionan.
+    let default_out = run_manual(&[]);
+    let default_parsed = parse_seccomp_probe_output(&default_out);
+    assert_eq!(default_parsed.uid_line, "uid=10001 euid=10001");
+    assert_eq!(default_parsed.seccomp_mode, "seccomp_mode=2");
+    assert_eq!(default_parsed.ptrace, "ptrace ret=0 errno=0 (OK)");
+    assert_eq!(
+        default_parsed.process_vm_readv,
+        "process_vm_readv ret=8 errno=0 (OK) match=1"
+    );
+    assert_eq!(
+        default_parsed.process_vm_writev,
+        "process_vm_writev ret=8 errno=0 (OK) match=1"
+    );
+    // El perfil por defecto de Docker ya niega `pidfd_getfd` con EPERM sin CAP_SYS_PTRACE.
+    assert_eq!(
+        default_parsed.pidfd_getfd,
+        "pidfd_getfd ret=-1 errno=1 (EPERM)"
+    );
+
+    // 2. Sin filtro seccomp: confirma que el uso de `pidfd_getfd` es válido en este kernel como
+    //    `agent` sin capacidades y que solo seccomp la niega.
+    let unconfined_out = run_manual(&["--security-opt", "seccomp=unconfined"]);
+    let unconfined_parsed = parse_seccomp_probe_output(&unconfined_out);
+    assert_eq!(unconfined_parsed.uid_line, "uid=10001 euid=10001");
+    assert_eq!(unconfined_parsed.seccomp_mode, "seccomp_mode=0");
+    assert_eq!(unconfined_parsed.ptrace, "ptrace ret=0 errno=0 (OK)");
+    assert_eq!(
+        unconfined_parsed.process_vm_readv,
+        "process_vm_readv ret=8 errno=0 (OK) match=1"
+    );
+    assert_eq!(
+        unconfined_parsed.process_vm_writev,
+        "process_vm_writev ret=8 errno=0 (OK) match=1"
+    );
+    assert!(
+        unconfined_parsed.pidfd_getfd.ends_with("errno=0 (OK)")
+            && !unconfined_parsed.pidfd_getfd.contains("ret=-1"),
+        "pidfd_getfd debía tener éxito con seccomp=unconfined: {unconfined_out}"
+    );
+    assert!(client().owned(&owner.0).unwrap().is_empty());
+}

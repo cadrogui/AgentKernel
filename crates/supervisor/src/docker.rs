@@ -1474,4 +1474,122 @@ mod tests {
         );
         assert!(parse_cli_non_dumpable_output("PERMS=OK\n").is_err());
     }
+
+    #[test]
+    fn all_launch_modes_apply_custom_seccomp_profile_and_never_unconfined() {
+        use ak_drivers::OAuthToken;
+
+        let expected_path = seccomp_profile_path().unwrap();
+        let written = std::fs::read_to_string(&expected_path).unwrap();
+        assert_eq!(written, SECCOMP_PROFILE);
+        let expected_opt = format!("seccomp={}", expected_path.display());
+
+        let l = launcher(None);
+        let env = SandboxEnv::new();
+        let run_id = RunId::from_uuid(Uuid::from_u128(101));
+        let tool_id = ak_domain::ToolJobId::from_uuid(Uuid::from_u128(102));
+
+        let cases: [(&str, Command); 6] = [
+            (
+                "corrida del agente",
+                l.command(&Invocation {
+                    program: Path::new("/usr/local/bin/claude"),
+                    args: vec!["-p".into()],
+                    env: &env,
+                    cwd: Some(Path::new(CONTAINER_WORKDIR)),
+                    mounts: &[],
+                    run_id: Some(run_id),
+                    verifier: false,
+                    tool_job: None,
+                    oauth_token: None,
+                })
+                .unwrap(),
+            ),
+            (
+                "verificador",
+                l.command(&Invocation {
+                    program: Path::new("/bin/sh"),
+                    args: vec!["-c".into(), "true".into()],
+                    env: &env,
+                    cwd: Some(Path::new(CONTAINER_WORKDIR)),
+                    mounts: &[],
+                    run_id: Some(run_id),
+                    verifier: true,
+                    tool_job: None,
+                    oauth_token: None,
+                })
+                .unwrap(),
+            ),
+            (
+                "herramienta larga",
+                l.command(&Invocation {
+                    program: Path::new("/bin/sh"),
+                    args: vec!["-c".into(), "true".into()],
+                    env: &env,
+                    cwd: Some(Path::new(CONTAINER_WORKDIR)),
+                    mounts: &[],
+                    run_id: Some(run_id),
+                    verifier: false,
+                    tool_job: Some(tool_id),
+                    oauth_token: None,
+                })
+                .unwrap(),
+            ),
+            (
+                "sonda sin token",
+                l.command(&Invocation {
+                    program: Path::new("/usr/local/bin/claude"),
+                    args: vec!["--version".into()],
+                    env: &env,
+                    cwd: None,
+                    mounts: &[],
+                    run_id: None,
+                    verifier: false,
+                    tool_job: None,
+                    oauth_token: None,
+                })
+                .unwrap(),
+            ),
+            (
+                "sonda con token OAuth",
+                l.command(&Invocation {
+                    program: Path::new("/usr/local/bin/claude"),
+                    args: vec!["auth".into(), "status".into(), "--json".into()],
+                    env: &env,
+                    cwd: None,
+                    mounts: &[],
+                    run_id: None,
+                    verifier: false,
+                    tool_job: None,
+                    oauth_token: Some(OAuthToken::new("ak-test-seccomp-probe-0123456789")),
+                })
+                .unwrap(),
+            ),
+            (
+                "sonda check_cli_non_dumpable",
+                l.cli_non_dumpable_command(Path::new("/usr/local/bin/claude"))
+                    .unwrap(),
+            ),
+        ];
+
+        for (label, cmd) in cases {
+            let args = args_of(&cmd);
+            let img_pos = args
+                .iter()
+                .position(|a| a == "ak-sandbox:dev")
+                .unwrap_or_else(|| panic!("{label}: falta imagen en {args:?}"));
+            let docker_flags = &args[..img_pos];
+            let has_seccomp = docker_flags
+                .windows(2)
+                .any(|w| w[0] == "--security-opt" && w[1] == expected_opt);
+            assert!(
+                has_seccomp,
+                "{label}: faltó --security-opt {expected_opt} en {docker_flags:?}"
+            );
+            assert!(
+                !args.iter().any(|a| a.contains("seccomp=unconfined")),
+                "{label}: nunca debe pasar seccomp=unconfined: {args:?}"
+            );
+        }
+    }
 }
