@@ -496,6 +496,7 @@ die "fd_env=" . ($ENV{CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR} // '<undef>')
 die "relay_present" if exists $ENV{AK_RELAY_OAUTH_TOKEN};
 die "claude_oauth_present" if exists $ENV{CLAUDE_CODE_OAUTH_TOKEN};
 open(my $fh, '<&=', 3) or die "open_fd3: $!";
+die "fd3_not_socket" unless -S $fh;
 local $/;
 my $data = <$fh>;
 close($fh);

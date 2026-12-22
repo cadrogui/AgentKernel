@@ -5,6 +5,8 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -93,8 +95,9 @@ POSIX::_exit(126);
 
 const REDACTED_TOKEN: &str = "<redacted>";
 
-/// Token OAuth opaco que viaja por descriptor (ADR-0078 §2, invariante 5). Ni `Debug` ni
-/// `Display` imprimen el valor; para pasarlo al proceso hijo se usa [`Self::expose`].
+/// Token OAuth opaco que viaja por descriptor (ADR-0078 §2, invariante 5). `Debug` nunca
+/// imprime el valor y el tipo no implementa `Display` para evitar `to_string()` accidentales;
+/// los lanzadores leen el valor listo para el entorno interno mediante [`Self::relay_env_value`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct OAuthToken(String);
 
@@ -103,19 +106,16 @@ impl OAuthToken {
         Self(value.into())
     }
 
-    /// Acceso explícito al valor; solo para el entorno del proceso lanzador, nunca para logs.
-    pub fn expose(&self) -> &str {
-        &self.0
+    /// Valor listo para la variable interna [`OAUTH_RELAY_ENV`]. POSIX `execve` no admite NUL en
+    /// el entorno (`Command::spawn` fallaría con `InvalidInput`): si el token trae `\0`, devuelve
+    /// cadena vacía para que el trampolín o el relay rechacen con código 126 sin ejecutar el
+    /// programa (ADR-0078 §1/§8).
+    pub fn relay_env_value(&self) -> &str {
+        if self.0.contains('\0') { "" } else { &self.0 }
     }
 }
 
 impl fmt::Debug for OAuthToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(REDACTED_TOKEN)
-    }
-}
-
-impl fmt::Display for OAuthToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(REDACTED_TOKEN)
     }
@@ -186,21 +186,34 @@ pub trait Launcher: Send + Sync + fmt::Debug {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HostLauncher;
 
+/// Si `program` es una ruta (contiene `/`), verifica antes de envolver con el trampolín que
+/// exista, no sea un directorio y tenga al menos un bit de ejecución, conservando el mismo
+/// error de lanzamiento (`FailureKind::Spawn`) que el `exec` directo (ADR-0078 §2).
+fn check_program_executable(program: &Path, cwd: Option<&Path>) -> io::Result<()> {
+    if !program.as_os_str().as_bytes().contains(&b'/') {
+        return Ok(());
+    }
+    let candidate = if program.is_absolute() {
+        program.to_path_buf()
+    } else if let Some(cwd) = cwd {
+        cwd.join(program)
+    } else {
+        program.to_path_buf()
+    };
+    let meta = std::fs::metadata(&candidate)?;
+    if meta.is_dir() || (meta.permissions().mode() & 0o111 == 0) {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    Ok(())
+}
+
 impl Launcher for HostLauncher {
     fn command(&self, invocation: &Invocation<'_>) -> io::Result<Command> {
-        let mut cmd = if let Some(token) = &invocation.oauth_token {
-            // Si el programa es una ruta y no existe, devolver el error de lanzamiento antes
-            // de envolver con `perl` para conservar `FailureKind::Spawn` (ADR-0078 §2).
-            if invocation.program.is_absolute() || invocation.program.components().count() > 1 {
-                let candidate = if invocation.program.is_absolute() {
-                    invocation.program.to_path_buf()
-                } else if let Some(cwd) = invocation.cwd {
-                    cwd.join(invocation.program)
-                } else {
-                    invocation.program.to_path_buf()
-                };
-                std::fs::metadata(&candidate)?;
-            }
+        // Verificadores y herramientas largas nunca reciben el token ni el trampolín, aunque el
+        // campo viniera en `Some` por error (paridad con `DockerLauncher`, ADR-0078 §7).
+        let allow_oauth = !invocation.verifier && invocation.tool_job.is_none();
+        let mut cmd = if allow_oauth && let Some(token) = &invocation.oauth_token {
+            check_program_executable(invocation.program, invocation.cwd)?;
             let mut cmd = Command::new(DEFAULT_PERL);
             cmd.env_clear();
             for (k, v) in invocation.env.iter() {
@@ -209,15 +222,7 @@ impl Launcher for HostLauncher {
                 }
                 cmd.env(k, v);
             }
-            // POSIX `execve` no admite NUL en el entorno (`Command::spawn` fallaría con
-            // `InvalidInput`): si el token trae `\0`, pasar cadena vacía para que el trampolín
-            // rechace y salga con código 126 sin ejecutar el programa.
-            let relay_value = if token.expose().contains('\0') {
-                ""
-            } else {
-                token.expose()
-            };
-            cmd.env(OAUTH_RELAY_ENV, relay_value);
+            cmd.env(OAUTH_RELAY_ENV, token.relay_env_value());
             cmd.arg("-e");
             cmd.arg(OAUTH_FD_TRAMPOLINE);
             cmd.arg("--");
@@ -228,6 +233,9 @@ impl Launcher for HostLauncher {
             let mut cmd = Command::new(invocation.program);
             cmd.env_clear();
             for (k, v) in invocation.env.iter() {
+                if k == OAUTH_RELAY_ENV {
+                    continue;
+                }
                 cmd.env(k, v);
             }
             cmd.args(&invocation.args);
@@ -296,8 +304,7 @@ mod tests {
         let dbg_inv = format!("{inv:?}");
         let dbg_inv_pretty = format!("{inv:#?}");
         let dbg_tok = format!("{tok:?}");
-        let disp_tok = format!("{tok}");
-        for rendered in [&dbg_inv, &dbg_inv_pretty, &dbg_tok, &disp_tok] {
+        for rendered in [&dbg_inv, &dbg_inv_pretty, &dbg_tok] {
             assert!(
                 !rendered.contains(TEST_TOKEN),
                 "el valor del token se filtró en: {rendered}"
@@ -310,10 +317,17 @@ mod tests {
     }
 
     #[test]
+    fn oauth_token_relay_env_value_sanitizes_nul() {
+        assert_eq!(OAuthToken::new(TEST_TOKEN).relay_env_value(), TEST_TOKEN);
+        assert_eq!(OAuthToken::new("ak-test\0nulo").relay_env_value(), "");
+    }
+
+    #[test]
     fn host_launcher_without_oauth_token_matches_direct_command() {
         let env = SandboxEnv::new()
             .with("PATH", "/usr/bin")
-            .with("AK_TEST_VAR", "valor-visible");
+            .with("AK_TEST_VAR", "valor-visible")
+            .with(OAUTH_RELAY_ENV, "ak-test-no-debe-pasar");
         let inv = Invocation {
             program: Path::new("/usr/bin/env"),
             args: vec!["--arg1".into(), "val2".into()],
@@ -351,6 +365,62 @@ mod tests {
     }
 
     #[test]
+    fn host_launcher_verifier_and_long_tool_never_receive_oauth_token_or_trampoline() {
+        let env = SandboxEnv::new()
+            .with("PATH", "/usr/bin")
+            .with(OAUTH_RELAY_ENV, "ak-test-inyectado-por-env");
+        let verifier_inv = Invocation {
+            program: Path::new("/usr/bin/env"),
+            args: vec!["--flag".into()],
+            env: &env,
+            cwd: None,
+            mounts: &[],
+            run_id: Some(RunId::from_uuid(uuid::Uuid::from_u128(1))),
+            verifier: true,
+            tool_job: None,
+            oauth_token: Some(OAuthToken::new(TEST_TOKEN)),
+        };
+        let tool_inv = Invocation {
+            program: Path::new("/usr/bin/env"),
+            args: vec!["--flag".into()],
+            env: &env,
+            cwd: None,
+            mounts: &[],
+            run_id: Some(RunId::from_uuid(uuid::Uuid::from_u128(2))),
+            verifier: false,
+            tool_job: Some(ak_domain::ToolJobId::from_uuid(uuid::Uuid::from_u128(3))),
+            oauth_token: Some(OAuthToken::new(TEST_TOKEN)),
+        };
+
+        for inv in [&verifier_inv, &tool_inv] {
+            let cmd = HostLauncher.command(inv).unwrap();
+            assert_eq!(cmd.get_program(), Path::new("/usr/bin/env"));
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(args, vec!["--flag"]);
+            let envs: Vec<(String, Option<String>)> = cmd
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|v| v.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect();
+            assert!(
+                !envs.iter().any(|(k, _)| k == OAUTH_RELAY_ENV),
+                "la variable interna no debe llegar a verificadores ni herramientas largas: {envs:?}"
+            );
+            assert!(
+                !envs.iter().any(|(_, v)| v.as_deref() == Some(TEST_TOKEN)),
+                "el valor del token no debe aparecer en el entorno: {envs:?}"
+            );
+        }
+    }
+
+    #[test]
     fn host_launcher_delivers_oauth_token_on_fd3_up_to_4096_bytes_and_scrubs_env() {
         let reader = r#"
 use strict;
@@ -360,6 +430,7 @@ die "fd_env=" . ($ENV{CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR} // '<undef>')
 die "relay_present" if exists $ENV{AK_RELAY_OAUTH_TOKEN};
 die "claude_oauth_present" if exists $ENV{CLAUDE_CODE_OAUTH_TOKEN};
 open(my $fh, '<&=', 3) or die "open_fd3: $!";
+die "fd3_not_socket" unless -S $fh;
 local $/;
 my $data = <$fh>;
 close($fh);
@@ -372,7 +443,17 @@ print $data;
             .with("PATH", "/usr/bin:/bin")
             .with("CLAUDE_CODE_OAUTH_TOKEN", "ak-test-debe-borrarse-del-env");
 
-        for expected in [TEST_TOKEN.to_owned(), "x".repeat(OAUTH_TOKEN_MAX_BYTES)] {
+        // Borde exacto de 4096 bytes en UTF-8 multibyte (2048 caracteres de 2 bytes cada uno):
+        // demuestra que el trampolín mide bytes y no caracteres.
+        let multibyte_4096 = "é".repeat(OAUTH_TOKEN_MAX_BYTES / 2);
+        assert_eq!(multibyte_4096.len(), OAUTH_TOKEN_MAX_BYTES);
+        assert_eq!(multibyte_4096.chars().count(), OAUTH_TOKEN_MAX_BYTES / 2);
+
+        for expected in [
+            TEST_TOKEN.to_owned(),
+            "x".repeat(OAUTH_TOKEN_MAX_BYTES),
+            multibyte_4096,
+        ] {
             let inv = Invocation {
                 program: Path::new(DEFAULT_PERL),
                 args: vec!["-e".into(), reader.into()],
@@ -408,9 +489,18 @@ open(my $f, '>', $ARGV[0]) or die $!;
 print $f "ran\n";
 close($f);
 "#;
+        // 4097 bytes con menos de 4097 caracteres (2048 × "é" + "a" = 2049 chars, 4097 bytes).
+        let multibyte_4097 = format!("{}a", "é".repeat(OAUTH_TOKEN_MAX_BYTES / 2));
+        assert_eq!(multibyte_4097.len(), OAUTH_TOKEN_MAX_BYTES + 1);
+        assert_eq!(
+            multibyte_4097.chars().count(),
+            OAUTH_TOKEN_MAX_BYTES / 2 + 1
+        );
+
         let invalid_cases: Vec<(&str, String)> = vec![
             ("vacío", String::new()),
-            ("4097 bytes", "y".repeat(OAUTH_TOKEN_MAX_BYTES + 1)),
+            ("4097 bytes ASCII", "y".repeat(OAUTH_TOKEN_MAX_BYTES + 1)),
+            ("4097 bytes UTF-8 multibyte", multibyte_4097),
             ("salto de línea", "ak-test-con\nsalto".into()),
             ("retorno de carro", "ak-test-con\rretorno".into()),
             ("tabulador", "ak-test-con\ttab".into()),
@@ -638,5 +728,209 @@ sleep 60;
             rustix::process::test_kill_process(grandchild).is_err(),
             "matar el grupo del hijo debió matar también al nieto {grandchild_raw}"
         );
+    }
+
+    #[test]
+    fn host_launcher_trampoline_handles_occupied_fd3_and_closes_intermediate_fds() {
+        let reader = r#"
+use strict;
+use warnings;
+use POSIX ();
+die "fd_env=" . ($ENV{CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR} // '<undef>')
+    unless ($ENV{CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR} // '') eq '3';
+die "relay_present" if exists $ENV{AK_RELAY_OAUTH_TOKEN};
+die "claude_oauth_present" if exists $ENV{CLAUDE_CODE_OAUTH_TOKEN};
+open(my $fh, '<&=', 3) or die "open_fd3: $!";
+die "fd3_not_socket" unless -S $fh;
+for my $fd (4..15) {
+    if (open(my $leaked, '<&=', $fd)) {
+        close($leaked);
+        die "leaked_fd=$fd";
+    }
+    die "unexpected_errno_fd_$fd=$!" unless $! == POSIX::EBADF;
+}
+local $/;
+my $data = <$fh>;
+close($fh);
+die "no_newline" unless defined($data) && $data =~ s/\n\z//;
+print $data;
+"#;
+        let env = SandboxEnv::new()
+            .with("PATH", "/usr/bin:/bin")
+            .with("CLAUDE_CODE_OAUTH_TOKEN", "ak-test-debe-borrarse-del-env");
+        let inv = Invocation {
+            program: Path::new(DEFAULT_PERL),
+            args: vec!["-e".into(), reader.into()],
+            env: &env,
+            cwd: None,
+            mounts: &[],
+            run_id: None,
+            verifier: false,
+            tool_job: None,
+            oauth_token: Some(OAuthToken::new(TEST_TOKEN)),
+        };
+        let inner = HostLauncher.command(&inv).unwrap();
+
+        // Perl externo: ocupa FD 3 con `/dev/null` sin `FD_CLOEXEC` y hace `exec` del comando
+        // armado por `HostLauncher`, forzando que `socketpair` caiga en FD >= 4 y ejecute la
+        // rama `POSIX::dup2($rfd, 3)` + `close($tok_r)` del trampolín.
+        let occupy_fd3 = r#"
+use strict;
+use warnings;
+use Fcntl qw(F_GETFD F_SETFD FD_CLOEXEC);
+use POSIX ();
+open(my $occ, '<', '/dev/null') or die "open_devnull: $!";
+my $ofd = fileno($occ);
+if ($ofd == 3) {
+    my $flags = fcntl($occ, F_GETFD, 0);
+    die "getfd: $!" unless defined $flags;
+    fcntl($occ, F_SETFD, $flags & ~FD_CLOEXEC) or die "setfd: $!";
+} else {
+    my $d = POSIX::dup2($ofd, 3);
+    die "dup2: $!" unless defined($d) && $d == 3;
+    close($occ);
+}
+# Cierra cualquier descriptor ajeno heredado del entorno de ejecución para que el lector
+# pueda comprobar con certeza que el trampolín no dejó abiertos los fds del socketpair.
+POSIX::close($_) for 4..15;
+exec { $ARGV[0] } @ARGV or die "exec: $!";
+"#;
+        let mut outer = Command::new(DEFAULT_PERL);
+        outer.env_clear();
+        for (k, v) in inner.get_envs() {
+            if let Some(val) = v {
+                outer.env(k, val);
+            }
+        }
+        outer.arg("-e").arg(occupy_fd3).arg("--");
+        outer.arg(inner.get_program());
+        outer.args(inner.get_args());
+
+        let out = outer.stdin(Stdio::null()).output().unwrap();
+        assert!(
+            out.status.success(),
+            "trampolín con FD 3 ocupado falló con {:?}: stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), TEST_TOKEN);
+    }
+
+    #[test]
+    fn host_launcher_non_executable_and_directory_preserve_spawn_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let no_exec = tmp.path().join("no-exec.sh");
+        std::fs::write(&no_exec, "#!/bin/sh\necho ran\n").unwrap();
+        std::fs::set_permissions(&no_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let dir = tmp.path().join("un-directorio");
+        std::fs::create_dir(&dir).unwrap();
+        // Ruta con barra al final (`un-directorio/`): tiene un solo componente pero contiene `/`.
+        let dir_trailing_slash = PathBuf::from("un-directorio/");
+
+        let env = SandboxEnv::new().with("PATH", "/usr/bin:/bin");
+        let cases: [(&str, &Path, Option<&Path>); 3] = [
+            ("archivo sin permiso de ejecución", &no_exec, None),
+            ("directorio", &dir, None),
+            (
+                "directorio relativo con barra final",
+                &dir_trailing_slash,
+                Some(tmp.path()),
+            ),
+        ];
+
+        for (label, program, cwd) in cases {
+            let inv_with_token = Invocation {
+                program,
+                args: vec![],
+                env: &env,
+                cwd,
+                mounts: &[],
+                run_id: None,
+                verifier: false,
+                tool_job: None,
+                oauth_token: Some(OAuthToken::new(TEST_TOKEN)),
+            };
+            let err_with_token = HostLauncher
+                .command(&inv_with_token)
+                .expect_err(&format!("{label}: debía fallar antes del trampolín"));
+
+            let inv_without_token = Invocation {
+                oauth_token: None,
+                ..inv_with_token
+            };
+            let err_direct = HostLauncher
+                .command(&inv_without_token)
+                .unwrap()
+                .spawn()
+                .expect_err(&format!("{label}: el lanzamiento directo debía fallar"));
+
+            assert_eq!(
+                err_with_token.kind(),
+                io::ErrorKind::PermissionDenied,
+                "{label}: {err_with_token}"
+            );
+            assert_eq!(
+                err_with_token.kind(),
+                err_direct.kind(),
+                "{label}: el error con token debe coincidir con el lanzamiento directo"
+            );
+        }
+    }
+
+    #[test]
+    fn host_launcher_relative_program_with_cwd_and_oauth_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+
+        let script_path = bin_dir.join("reader.pl");
+        let script = format!(
+            "#!{DEFAULT_PERL}\n\
+use strict;\n\
+use warnings;\n\
+open(my $fh, '<&=', 3) or die \"open_fd3: $!\";\n\
+die \"fd3_not_socket\" unless -S $fh;\n\
+local $/;\n\
+my $data = <$fh>;\n\
+close($fh);\n\
+die \"no_newline\" unless defined($data) && $data =~ s/\\n\\z//;\n\
+print $data;\n"
+        );
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = SandboxEnv::new().with("PATH", "/usr/bin:/bin");
+        let ok_inv = Invocation {
+            program: Path::new("bin/reader.pl"),
+            args: vec![],
+            env: &env,
+            cwd: Some(tmp.path()),
+            mounts: &[],
+            run_id: None,
+            verifier: false,
+            tool_job: None,
+            oauth_token: Some(OAuthToken::new(TEST_TOKEN)),
+        };
+        let out = HostLauncher
+            .command(&ok_inv)
+            .unwrap()
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "ruta relativa con cwd falló con {:?}: stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), TEST_TOKEN);
+
+        let missing_inv = Invocation {
+            program: Path::new("bin/no-existe.pl"),
+            ..ok_inv
+        };
+        let err = HostLauncher.command(&missing_inv).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
     }
 }

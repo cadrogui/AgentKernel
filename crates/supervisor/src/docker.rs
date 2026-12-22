@@ -567,12 +567,7 @@ impl DockerLauncher {
         if pass_oauth_relay && let Some(token) = &invocation.oauth_token {
             args.push("-e".into());
             args.push(OAUTH_RELAY_ENV.into());
-            let relay_value = if token.expose().contains('\0') {
-                ""
-            } else {
-                token.expose()
-            };
-            passed.set(OAUTH_RELAY_ENV, relay_value);
+            passed.set(OAUTH_RELAY_ENV, token.relay_env_value());
         }
         args.push(s.image.clone().into());
         if agent_run {
