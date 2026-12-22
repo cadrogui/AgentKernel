@@ -1,6 +1,6 @@
 # ADR-0078 · El token de la suscripción fuera del alcance de las herramientas
 
-Estado: propuesta (ronda 2) · Fecha: 2026-12-22 · Plan: T-21a (`docs/status/plan-2026-12-17.md`, Etapa 3 · RH-08 (c), H15) · Extiende ADR-0018, ADR-0019, ADR-0029, ADR-0045, ADR-0046, ADR-0048 y ADR-0051
+Estado: aceptada (2026-12-22) · Fecha: 2026-12-22 · Plan: T-21a (`docs/status/plan-2026-12-17.md`, Etapa 3 · RH-08 (c), H15) · Extiende ADR-0018, ADR-0019, ADR-0029, ADR-0045, ADR-0046, ADR-0048 y ADR-0051
 
 ## Contexto
 
