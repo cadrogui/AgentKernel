@@ -1008,4 +1008,13 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
     - Dos tests no probaban lo que decían; un índice nuevo que las guardas no podían usar; restricciones y casos negativos que faltaban.
   - 14 tests nuevos. Validación del coordinador: lint y lint-arch en verde, `just test` 1588 pasados, 0 fallados, 47 ignorados; `just test-sandbox` 46 pasados, 0 fallados; el binario con la carrera de candados, 10 de 10.
   - Reglas nuevas L-1023 y L-1024. Decisiones anotadas en H67.
-- **Etapa 3, lo que sigue:** T-18c-2 (ingress y reglas de ruteo, archivo protegido), T-18c-3 (store y scheduler de las esperas) y T-18c-4 (enganche en el worker).
+- **T-18c-2, quién puede despertar al agente desde un PR (Gemini 4 Neon medio, dos rondas; validó el coordinador con una segunda mirada de Gemini 4 Carbon; 2026-12-22):** commits `ae9c101`, `a16a09e`, `19c5ca8` y `fc0105e`, merge `b2abef7`. Segunda de las cuatro tareas de ADR-0077.
+  - Qué es: el ingress de GitHub marca si el autor de una revisión o de un comentario de PR es de confianza (cuenta de persona, no bot, con asociación de dueño, miembro o colaborador), y las reglas de ruteo dejan de despertar al agente por el resto: se anota y nada más.
+  - Los comentarios sobre líneas del diff ahora se leen (antes caían sin regla), con topes de tamaño, y despiertan al agente si el autor es de confianza.
+  - Falla cerrado: si el evento no trae el dato de confianza, una regla de respaldo lo anota. Una revisión que solo comenta y no trae texto general se anota (sus comentarios por línea despiertan aparte).
+  - Cambia comportamiento en ejecución. **Archivo protegido tocado: `policies/routing.toml`** (dos commits propios, `a16a09e` y `19c5ca8`): detalle y cómo revertir en H68.
+  - Ronda 2, por la segunda mirada (nada grave): "persona" pasa a lista blanca (tipo de cuenta `User`; si falta el dato, no es de confianza); el estado de la revisión se normaliza a minúsculas; tests que faltaban.
+  - De paso (arrastre): los eventos internos de presupuesto y breaker no tenían regla y generaban un evento "sin regla" cada uno; ahora se ignoran.
+  - Sin migraciones. 13 tests nuevos. Validación del coordinador: lint y lint-arch en verde, `just test` 1601 pasados, 0 fallados, 47 ignorados; `just test-sandbox` 46 pasados, 0 fallados.
+  - Reglas nuevas L-1025 (una comprobación de confianza se escribe como lista blanca) y L-1026 (un kind nuevo se suma a la lista de cobertura en la misma tarea).
+- **Etapa 3, lo que sigue:** T-18c-3 (store y scheduler de las esperas) y T-18c-4 (enganche en el worker).
