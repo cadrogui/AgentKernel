@@ -81,6 +81,9 @@ pub enum ConfigError {
     Missing(&'static str),
     #[error("valor inválido en {name}: {value:?}")]
     Invalid { name: &'static str, value: String },
+    /// Variable de URL inválida: nunca incluye el valor porque puede traer credenciales embebidas.
+    #[error("URL inválida en {name}")]
+    InvalidUrl { name: &'static str },
 }
 
 /// Dónde corre la CLI de cada corrida (ADR-0019, `AK_SANDBOX`).
@@ -707,9 +710,8 @@ impl WorkerConfig {
                 let url =
                     get("AK_GITHUB_API_URL").unwrap_or_else(|| "https://api.github.com".to_owned());
                 if ak_verifiers::forge::validate_base_url(&url).is_err() {
-                    return Err(ConfigError::Invalid {
+                    return Err(ConfigError::InvalidUrl {
                         name: "AK_GITHUB_API_URL",
-                        value: url,
                     });
                 }
                 url
@@ -1928,8 +1930,8 @@ mod repo_mirror_config_tests {
         for bad in [
             "http://api.github.com",
             "http://10.0.0.1:8080",
-            "https://user:pass@api.github.com",
-            "https://api.github.com?x=1",
+            "https://usuario-secreto:clave-secreta-123@api.github.com",
+            "https://api.github.com?token=secreto-query",
             "https://api.github.com#frag",
             "https://api.github.com/with space",
         ] {
@@ -1939,16 +1941,30 @@ mod repo_mirror_config_tests {
             )))
             .err()
             .unwrap();
-            assert!(
-                matches!(
-                    err,
-                    ConfigError::Invalid {
-                        name: "AK_GITHUB_API_URL",
-                        ..
-                    }
-                ),
-                "esperaba Invalid para {bad:?}, obtuve {err:?}"
+            assert_eq!(
+                err,
+                ConfigError::InvalidUrl {
+                    name: "AK_GITHUB_API_URL",
+                },
+                "esperaba InvalidUrl para {bad:?}, obtuve {err:?}"
             );
+            let display = err.to_string();
+            let debug = format!("{err:?}");
+            assert!(
+                !display.contains(bad),
+                "Display no debe filtrar la URL: {display}"
+            );
+            assert!(
+                !debug.contains(bad),
+                "Debug no debe filtrar la URL: {debug}"
+            );
+            for secret in ["usuario-secreto", "clave-secreta-123", "secreto-query"] {
+                assert!(
+                    !display.contains(secret),
+                    "Display filtró {secret}: {display}"
+                );
+                assert!(!debug.contains(secret), "Debug filtró {secret}: {debug}");
+            }
         }
     }
 
