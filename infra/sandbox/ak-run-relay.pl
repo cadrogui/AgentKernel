@@ -14,6 +14,7 @@
 # Si no corre como root (tests en el host), no cambia de usuario.
 use strict;
 use warnings;
+use Fcntl qw(F_GETFD F_SETFD FD_CLOEXEC F_SETFL O_NONBLOCK);
 use Socket;
 use IO::Select;
 use POSIX ();
@@ -67,6 +68,29 @@ sub esc {
 
 socketpair(my $out_r, my $out_w, AF_UNIX, SOCK_STREAM, PF_UNSPEC) or die "socketpair: $!\n";
 socketpair(my $err_r, my $err_w, AF_UNIX, SOCK_STREAM, PF_UNSPEC) or die "socketpair: $!\n";
+my $tok_r;
+if (exists $ENV{AK_RELAY_OAUTH_TOKEN}) {
+    my $oauth_tok = delete $ENV{AK_RELAY_OAUTH_TOKEN};
+    delete $ENV{CLAUDE_CODE_OAUTH_TOKEN};
+    if (!defined($oauth_tok) || length($oauth_tok) < 1 || length($oauth_tok) > 4096 || $oauth_tok =~ /[\x00-\x1f\x7f]/) {
+        POSIX::_exit(126);
+    }
+    socketpair($tok_r, my $tok_w, AF_UNIX, SOCK_STREAM, PF_UNSPEC) or POSIX::_exit(126);
+    fcntl($tok_w, F_SETFL, O_NONBLOCK) or POSIX::_exit(126);
+    my $buf = "$oauth_tok\n";
+    my $off = 0;
+    my $len = length($buf);
+    while ($off < $len) {
+        my $n = syswrite($tok_w, $buf, $len - $off, $off);
+        if (!defined($n)) {
+            next if $! == POSIX::EINTR;
+            POSIX::_exit(126);
+        }
+        POSIX::_exit(126) if $n <= 0;
+        $off += $n;
+    }
+    close($tok_w) or POSIX::_exit(126);
+}
 my $cli = fork();
 die "fork: $!\n" unless defined $cli;
 if (!$cli) {
@@ -76,11 +100,26 @@ if (!$cli) {
     open(STDERR, ">&", $err_w) or POSIX::_exit(127);
     close $out_w;
     close $err_w;
+    if (defined $tok_r) {
+        my $rfd = fileno($tok_r);
+        defined $rfd or POSIX::_exit(126);
+        if ($rfd == 3) {
+            my $flags = fcntl($tok_r, F_GETFD, 0);
+            defined $flags or POSIX::_exit(126);
+            fcntl($tok_r, F_SETFD, $flags & ~FD_CLOEXEC) or POSIX::_exit(126);
+        } else {
+            my $d = POSIX::dup2($rfd, 3);
+            (defined $d && $d == 3) or POSIX::_exit(126);
+            close $tok_r;
+        }
+        $ENV{CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR} = "3";
+    }
     drop();
     exec { $ARGV[0] } @ARGV or POSIX::_exit(127);
 }
 close $out_w;
 close $err_w;
+close $tok_r if defined $tok_r;
 
 my $sel = IO::Select->new($out_r, $err_r);
 my $status;
