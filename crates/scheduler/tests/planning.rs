@@ -608,18 +608,25 @@ async fn the_database_bounds_plans_and_depth_for_the_app(pool: PgPool) {
 }
 
 /// T-18c-1 (ADR-0077 §4.1 y §7): un objetivo cuyo issue planificado está en `awaiting_pr`
-/// sigue teniendo trabajo vivo (`planning::has_live_work == true`) y no se declara agotado.
+/// sigue teniendo trabajo vivo (`planning::has_live_work == true`) y no emite
+/// `objective.exhausted` al recalcular; al pasar a `blocked/pr_closed`, sí se agota.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn objective_with_awaiting_pr_issue_is_not_exhausted(pool: PgPool) {
     let h = Harness::new(pool.clone(), PlanningLimits::new(3600, 5, 10).unwrap()).await;
     let objective = h.objective(2.0, 30).await;
     h.pump().await;
 
-    let issue = linked_issue(&h.app, objective, DEV, 1).await;
-    // Llevamos el issue a `awaiting_pr` con una verificación en verde.
+    // Cerrar la planificación inicial para que el único trabajo posible del objetivo sea el
+    // issue planificado.
+    let recorded = h.run_planner(&plan(vec![issue("Uno", vec![])])).await;
+    assert_eq!(recorded.state, ak_domain::IssueState::Done);
+    assert_eq!(recorded.created.len(), 1);
+    let planned_issue = recorded.created[0];
+
+    // Llevamos el issue planificado a `awaiting_pr` con una verificación en verde.
     for next in ["queued", "leased", "verifying"] {
         sqlx::query("UPDATE issues SET state = $2::issue_state WHERE id = $1")
-            .bind(issue.as_uuid())
+            .bind(planned_issue.as_uuid())
             .bind(next)
             .execute(&pool)
             .await
@@ -631,7 +638,7 @@ async fn objective_with_awaiting_pr_issue_is_not_exhausted(pool: PgPool) {
          RETURNING id",
     )
     .bind(TenantId::INTERNAL.as_uuid())
-    .bind(issue.as_uuid())
+    .bind(planned_issue.as_uuid())
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -643,7 +650,7 @@ async fn objective_with_awaiting_pr_issue_is_not_exhausted(pool: PgPool) {
     )
     .bind(TenantId::INTERNAL.as_uuid())
     .bind(job_id)
-    .bind(issue.as_uuid())
+    .bind(planned_issue.as_uuid())
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -659,12 +666,12 @@ async fn objective_with_awaiting_pr_issue_is_not_exhausted(pool: PgPool) {
          VALUES ($1, $2, true, '{\"passed\": true, \"checks\": []}'::jsonb)",
     )
     .bind(run_id)
-    .bind(issue.as_uuid())
+    .bind(planned_issue.as_uuid())
     .execute(&pool)
     .await
     .unwrap();
     sqlx::query("UPDATE issues SET state = 'awaiting_pr' WHERE id = $1")
-        .bind(issue.as_uuid())
+        .bind(planned_issue.as_uuid())
         .execute(&pool)
         .await
         .unwrap();
@@ -675,5 +682,32 @@ async fn objective_with_awaiting_pr_issue_is_not_exhausted(pool: PgPool) {
             .await
             .unwrap(),
         "un issue en awaiting_pr cuenta como trabajo vivo del objetivo"
+    );
+    h.tracker.recompute_active().await.unwrap();
+    assert_eq!(
+        h.scalar("SELECT count(*) FROM events WHERE kind = 'objective.exhausted'")
+            .await,
+        0,
+        "con un issue en awaiting_pr no se emite objective.exhausted"
+    );
+
+    // Al pasar a `blocked/pr_closed`, deja de haber trabajo vivo y el objetivo se declara agotado.
+    sqlx::query("UPDATE issues SET state = 'blocked', block_reason = 'pr_closed' WHERE id = $1")
+        .bind(planned_issue.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        !planning::has_live_work(&mut app_conn, objective)
+            .await
+            .unwrap(),
+        "un issue en blocked/pr_closed ya no cuenta como trabajo vivo"
+    );
+    h.tracker.recompute_active().await.unwrap();
+    assert_eq!(
+        h.scalar("SELECT count(*) FROM events WHERE kind = 'objective.exhausted'")
+            .await,
+        1,
+        "al bloquear el único issue vivo se emite objective.exhausted"
     );
 }

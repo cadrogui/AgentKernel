@@ -4330,4 +4330,23 @@ async fn issues_api_exposes_awaiting_pr_review_rounds_and_block_reasons(pool: Pg
     assert_eq!(status, StatusCode::OK, "{blocked}");
     assert_eq!(blocked["state"], "blocked");
     assert_eq!(blocked["block_reason"], "pr_review_limit");
+
+    let (issue2, _, _) = leased_with_run(&pool, api.tenant, "PR cerrado sin merge").await;
+    let issue2_id = issue2.id.as_uuid();
+    sqlx::query("UPDATE issues SET state = 'blocked', block_reason = 'pr_closed' WHERE id = $1")
+        .bind(issue2_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, blocked_closed) = api
+        .call(
+            Method::GET,
+            &format!("/v1/issues/{issue2_id}"),
+            Some(&read),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{blocked_closed}");
+    assert_eq!(blocked_closed["state"], "blocked");
+    assert_eq!(blocked_closed["block_reason"], "pr_closed");
 }

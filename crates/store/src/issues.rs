@@ -535,6 +535,13 @@ pub async fn apply(
             "bloquear desde verifying es de verifications::block_for_secret_detected",
         ));
     }
+    if issue.state != IssueState::AwaitingPr
+        && matches!(event, IssueEvent::PrMerged | IssueEvent::PrClosed)
+    {
+        return Err(StoreError::Invalid(
+            "cerrar un issue por PR fuera de awaiting_pr es de settle_pr_closure_for_issue",
+        ));
+    }
     let event = enforce_caps(&issue, event);
     let next = issue.state.apply(event)?;
     let reentries = match event {

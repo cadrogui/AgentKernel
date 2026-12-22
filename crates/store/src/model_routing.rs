@@ -35,6 +35,7 @@ pub async fn failure_traces(
            AND ($2::timestamptz IS NULL OR started_at > $2)
            AND driver_outcome IS DISTINCT FROM 'usage_limit'
            AND driver_outcome IS DISTINCT FROM 'platform_halted'
+           AND driver_outcome IS DISTINCT FROM 'pr_settled'
            AND profile->>'reason' IS DISTINCT FROM 'model_unavailable'
          ORDER BY started_at DESC, id DESC
          LIMIT $3",
@@ -67,6 +68,7 @@ pub async fn profile_success(
                AND outcome IN ('completed', 'failed')
                AND driver_outcome IS DISTINCT FROM 'usage_limit'
                AND driver_outcome IS DISTINCT FROM 'platform_halted'
+               AND driver_outcome IS DISTINCT FROM 'pr_settled'
                AND profile->>'reason' IS DISTINCT FROM 'model_unavailable'
              ORDER BY ended_at DESC, id DESC
              LIMIT $4
