@@ -36,6 +36,8 @@ const REALTIME_KINDS: &[&str] = &[
     // T-12 (ADR-0075 §8): parada de emergencia y reanudación (solo con source = internal).
     "platform.halted",
     "platform.resumed",
+    // T-18c (ADR-0077 §4.6): PR esperando revisión sin atención (solo con source = internal).
+    "pr_watch.stale",
 ];
 
 /// Avisos de estado declarado con clave de fatiga (`payload.fatigue`, la pone la base).
@@ -84,7 +86,7 @@ pub fn route(event: &Event, realtime_prefixes: &[String]) -> Route {
     {
         return Route::Realtime;
     }
-    if kind.starts_with("platform.") {
+    if kind.starts_with("platform.") || kind.starts_with("pr_watch.") {
         return if event.source == "internal" && REALTIME_KINDS.contains(&kind) {
             Route::Realtime
         } else {
@@ -285,6 +287,33 @@ mod tests {
         }
         assert_eq!(
             route(&make("internal", "platform.other"), &p),
+            Route::Digest
+        );
+    }
+
+    #[test]
+    fn pr_watch_stale_is_realtime_only_when_internal() {
+        let p = prefixes();
+        let make = |source: &str, kind: &str| Event {
+            id: Uuid::nil(),
+            seq: 1,
+            kind: kind.into(),
+            source: source.into(),
+            payload: json!({ "repo": "acme/app", "pr": 7, "waiting_since": "2026-12-19T00:00:00Z" }),
+        };
+        assert_eq!(
+            route(&make("internal", "pr_watch.stale"), &p),
+            Route::Realtime
+        );
+        assert_eq!(route(&make("hook", "pr_watch.stale"), &p), Route::Digest);
+        assert_eq!(route(&make("github", "pr_watch.stale"), &p), Route::Digest);
+        assert_eq!(route(&make("", "pr_watch.stale"), &p), Route::Digest);
+        assert_eq!(
+            route(&make("internal", "pr_watch.waiting"), &p),
+            Route::Digest
+        );
+        assert_eq!(
+            route(&make("internal", "pr_watch.merged"), &p),
             Route::Digest
         );
     }

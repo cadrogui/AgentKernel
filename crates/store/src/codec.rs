@@ -23,6 +23,7 @@ pub(crate) const fn issue_state(state: IssueState) -> &'static str {
         IssueState::Paused => "paused",
         IssueState::Merging => "merging",
         IssueState::AwaitingTool => "awaiting_tool",
+        IssueState::AwaitingPr => "awaiting_pr",
         IssueState::Done => "done",
         IssueState::Failed => "failed",
     }
@@ -39,6 +40,7 @@ pub(crate) fn parse_issue_state(value: &str) -> Result<IssueState, StoreError> {
         "paused" => IssueState::Paused,
         "merging" => IssueState::Merging,
         "awaiting_tool" => IssueState::AwaitingTool,
+        "awaiting_pr" => IssueState::AwaitingPr,
         "done" => IssueState::Done,
         "failed" => IssueState::Failed,
         _ => return Err(corrupt("issue_state", value)),
@@ -149,6 +151,9 @@ mod tests {
             IssueState::WaitingApproval,
             IssueState::Blocked,
             IssueState::Paused,
+            IssueState::Merging,
+            IssueState::AwaitingTool,
+            IssueState::AwaitingPr,
             IssueState::Done,
             IssueState::Failed,
         ] {

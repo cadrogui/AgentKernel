@@ -12,7 +12,7 @@ use ak_domain::{
 use proptest::prelude::*;
 use proptest::sample::select;
 
-const ISSUE_STATES: [I; 11] = [
+const ISSUE_STATES: [I; 12] = [
     I::Open,
     I::Queued,
     I::Leased,
@@ -22,10 +22,11 @@ const ISSUE_STATES: [I; 11] = [
     I::Paused,
     I::Merging,
     I::AwaitingTool,
+    I::AwaitingPr,
     I::Done,
     I::Failed,
 ];
-const ISSUE_EVENTS: [IE; 21] = [
+const ISSUE_EVENTS: [IE; 26] = [
     IE::MarkActionable,
     IE::Lease,
     IE::RunFinished,
@@ -47,6 +48,11 @@ const ISSUE_EVENTS: [IE; 21] = [
     IE::MergeBlocked,
     IE::RequestTool,
     IE::ToolReturned,
+    IE::PrPublished,
+    IE::PrMerged,
+    IE::PrClosed,
+    IE::PrReviewRequested,
+    IE::PrReviewLimitExhausted,
 ];
 const ISSUE_EDGES: &[(I, IE, I)] = &[
     (I::Open, IE::MarkActionable, I::Queued),
@@ -76,6 +82,16 @@ const ISSUE_EDGES: &[(I, IE, I)] = &[
     (I::Leased, IE::RequestTool, I::AwaitingTool),
     (I::AwaitingTool, IE::ToolReturned, I::Queued),
     (I::AwaitingTool, IE::Block, I::Blocked),
+    (I::Verifying, IE::PrPublished, I::AwaitingPr),
+    (I::AwaitingPr, IE::PrMerged, I::Done),
+    (I::Leased, IE::PrMerged, I::Done),
+    (I::Verifying, IE::PrMerged, I::Done),
+    (I::Blocked, IE::PrMerged, I::Done),
+    (I::AwaitingPr, IE::PrClosed, I::Blocked),
+    (I::Leased, IE::PrClosed, I::Blocked),
+    (I::Verifying, IE::PrClosed, I::Blocked),
+    (I::AwaitingPr, IE::PrReviewRequested, I::Queued),
+    (I::AwaitingPr, IE::PrReviewLimitExhausted, I::Blocked),
 ];
 const ISSUE_TERMINALS: &[I] = &[I::Done, I::Failed];
 
@@ -397,6 +413,7 @@ fn issue_after_completed_job(issue: I) -> I {
         | I::Blocked
         | I::Paused
         | I::Merging
+        | I::AwaitingPr
         | I::Done
         | I::Failed => {
             panic!("job completado con issue en {issue:?}")

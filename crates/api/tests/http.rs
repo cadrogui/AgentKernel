@@ -4245,3 +4245,89 @@ async fn platform_halt_db_error_mapping_matches_real_sql(pool: PgPool) {
     .expect_err("agentkernel_app no puede ejecutar resume_platform_with_key");
     assert_42501_internal(resume_perm_err, "resume_with_key sin EXECUTE");
 }
+
+/// T-18c-1 (ADR-0077 §7): `GET /v1/issues?state=awaiting_pr` y `GET /v1/issues/{id}` exponen
+/// `state = awaiting_pr`, `agent_state = waiting/review`, `pr_review_rounds`,
+/// `max_pr_review_rounds` y los nuevos motivos de bloqueo `pr_closed` y `pr_review_limit`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn issues_api_exposes_awaiting_pr_review_rounds_and_block_reasons(pool: PgPool) {
+    let api = Api::new(&pool).await;
+    let read = api.key(api.tenant, "ana", &[Scope::Read]).await;
+
+    let (issue, run_id, _) = leased_with_run(&pool, api.tenant, "esperando PR").await;
+    let issue_id = issue.id.as_uuid();
+    sqlx::query("UPDATE issues SET state = 'verifying' WHERE id = $1")
+        .bind(issue_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE runs SET state = 'finished', outcome = 'completed', ended_at = now() WHERE id = $1",
+    )
+    .bind(run_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO verifications (run_id, issue_id, passed, verdict)
+         VALUES ($1, $2, true, '{\"passed\": true, \"checks\": []}'::jsonb)",
+    )
+    .bind(run_id)
+    .bind(issue_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE issues SET state = 'awaiting_pr' WHERE id = $1")
+        .bind(issue_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (status, one) = api
+        .call(
+            Method::GET,
+            &format!("/v1/issues/{issue_id}"),
+            Some(&read),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{one}");
+    assert_eq!(one["state"], "awaiting_pr");
+    assert_eq!(one["agent_state"]["state"], "waiting");
+    assert_eq!(one["agent_state"]["reason"], "review");
+    assert_eq!(one["pr_review_rounds"], 0);
+    assert_eq!(one["max_pr_review_rounds"], 5);
+
+    let (status, list) = api
+        .call(
+            Method::GET,
+            "/v1/issues?state=awaiting_pr",
+            Some(&read),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], issue_id.to_string());
+
+    // Bloqueo con `pr_review_limit` y con `pr_closed` serializados por la API.
+    sqlx::query(
+        "UPDATE issues SET state = 'blocked', block_reason = 'pr_review_limit' WHERE id = $1",
+    )
+    .bind(issue_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (status, blocked) = api
+        .call(
+            Method::GET,
+            &format!("/v1/issues/{issue_id}"),
+            Some(&read),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{blocked}");
+    assert_eq!(blocked["state"], "blocked");
+    assert_eq!(blocked["block_reason"], "pr_review_limit");
+}

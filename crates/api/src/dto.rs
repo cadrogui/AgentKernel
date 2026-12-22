@@ -29,6 +29,7 @@ pub enum IssueStateDto {
     Paused,
     Merging,
     AwaitingTool,
+    AwaitingPr,
     Done,
     Failed,
 }
@@ -45,6 +46,7 @@ impl From<IssueState> for IssueStateDto {
             IssueState::Paused => Self::Paused,
             IssueState::Merging => Self::Merging,
             IssueState::AwaitingTool => Self::AwaitingTool,
+            IssueState::AwaitingPr => Self::AwaitingPr,
             IssueState::Done => Self::Done,
             IssueState::Failed => Self::Failed,
         }
@@ -63,6 +65,7 @@ impl From<IssueStateDto> for IssueState {
             IssueStateDto::Paused => Self::Paused,
             IssueStateDto::Merging => Self::Merging,
             IssueStateDto::AwaitingTool => Self::AwaitingTool,
+            IssueStateDto::AwaitingPr => Self::AwaitingPr,
             IssueStateDto::Done => Self::Done,
             IssueStateDto::Failed => Self::Failed,
         }
@@ -108,6 +111,8 @@ pub enum BlockReasonDto {
     RepoSaveFailed,
     SecretDetected,
     PushFailed,
+    PrClosed,
+    PrReviewLimit,
 }
 
 impl From<BlockReason> for BlockReasonDto {
@@ -128,6 +133,8 @@ impl From<BlockReason> for BlockReasonDto {
             BlockReason::RepoSaveFailed => Self::RepoSaveFailed,
             BlockReason::SecretDetected => Self::SecretDetected,
             BlockReason::PushFailed => Self::PushFailed,
+            BlockReason::PrClosed => Self::PrClosed,
+            BlockReason::PrReviewLimit => Self::PrReviewLimit,
         }
     }
 }
@@ -172,6 +179,8 @@ pub struct Issue {
     pub max_attempts: i32,
     pub pending_reentries: i32,
     pub max_pending_reentries: i32,
+    pub pr_review_rounds: i32,
+    pub max_pr_review_rounds: i32,
     /// Solo con `state = blocked`.
     pub block_reason: Option<BlockReasonDto>,
     /// Motivo de la última vuelta a `queued` todavía no consumido por un job.
@@ -204,6 +213,8 @@ impl From<IssueRow> for Issue {
             max_attempts: i.max_attempts,
             pending_reentries: i.pending_reentries,
             max_pending_reentries: i.max_pending_reentries,
+            pr_review_rounds: i.pr_review_rounds,
+            max_pr_review_rounds: i.max_pr_review_rounds,
             block_reason: i.block_reason.map(Into::into),
             requeue_reason: i.requeue_reason.map(Into::into),
             agent_state: row.agent_state.map(Into::into),
@@ -968,6 +979,7 @@ pub enum WaitReasonDto {
     Human,
     NoWorker,
     Merge,
+    Review,
 }
 
 impl From<WaitReason> for WaitReasonDto {
@@ -980,6 +992,7 @@ impl From<WaitReason> for WaitReasonDto {
             WaitReason::Human => Self::Human,
             WaitReason::NoWorker => Self::NoWorker,
             WaitReason::Merge => Self::Merge,
+            WaitReason::Review => Self::Review,
         }
     }
 }

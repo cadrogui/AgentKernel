@@ -20,6 +20,9 @@ pub enum WaitReason {
     /// Verificado; espera el merge en la forja (revisión humana de rutas marcadas o la
     /// confirmación del merge, E8-S5).
     Merge,
+    /// Verificado con PR abierto en un rol sin `[merge]`; espera revisión o cierre del PR
+    /// (T-18c, ADR-0077).
+    Review,
 }
 
 impl WaitReason {
@@ -32,6 +35,7 @@ impl WaitReason {
             Self::Human => "human",
             Self::NoWorker => "no_worker",
             Self::Merge => "merge",
+            Self::Review => "review",
         }
     }
 }
@@ -76,6 +80,7 @@ impl AgentState {
             IssueState::WaitingApproval => Self::Waiting(WaitReason::Approval),
             IssueState::Blocked => Self::Waiting(WaitReason::Human),
             IssueState::Merging => Self::Waiting(WaitReason::Merge),
+            IssueState::AwaitingPr => Self::Waiting(WaitReason::Review),
             IssueState::Paused => match pause {
                 Some(PauseCause::Budget) => Self::Waiting(WaitReason::Budget),
                 Some(PauseCause::Manual) => Self::Waiting(WaitReason::Human),
@@ -135,6 +140,11 @@ mod tests {
             ),
             (Blocked, None, Some(AgentState::Waiting(WaitReason::Human))),
             (Merging, None, Some(AgentState::Waiting(WaitReason::Merge))),
+            (
+                AwaitingPr,
+                None,
+                Some(AgentState::Waiting(WaitReason::Review)),
+            ),
             (AwaitingTool, None, Some(AgentState::Working)),
             (
                 Paused,

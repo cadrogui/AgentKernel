@@ -32,6 +32,9 @@ const FIELDS: &[&str] = &[
     "last_activity_at",
     "queued",
     "question",
+    "repo",
+    "pr",
+    "waiting_since",
 ];
 /// La pregunta de `AK-NEEDS-HUMAN` (ADR-0034 §4) y el motivo de `platform.halted`/`resumed`
 /// (ADR-0075 §3) llegan hasta 500 caracteres.
@@ -125,6 +128,7 @@ fn wait_title(reason: Option<&str>) -> &'static str {
         Some("human") => "Agente esperando a un humano",
         Some("no_worker") => "Agente sin worker",
         Some("merge") => "Agente esperando el merge",
+        Some("review") => "Agente esperando revisión del PR",
         _ => "Agente esperando",
     }
 }
@@ -156,6 +160,7 @@ fn title(event: &Event) -> (Tone, &'static str) {
         "platform.resumed" => (Tone::Info, "Plataforma reanudada"),
         "issue.blocked" => (Tone::Blocked, "Issue bloqueado"),
         "cache.degraded" => (Tone::Alarm, "Cache del rol degradado"),
+        "pr_watch.stale" => (Tone::Waiting, "PR esperando revisión"),
         _ if kind.starts_with("breaker.") => (Tone::Breaker, "Breaker"),
         _ if kind.starts_with("incident.") => (Tone::Incident, "Incidente"),
         _ if kind.starts_with("approval.") => (Tone::Approval, "Aprobación"),
@@ -338,5 +343,39 @@ mod tests {
         ));
         assert_eq!(resumed_no_reason.tone, Tone::Info);
         assert!(!resumed_no_reason.body.contains("• reason:"));
+    }
+
+    #[test]
+    fn awaiting_pr_review_and_pr_watch_stale_templates() {
+        let waiting_review = render(&event(
+            50,
+            "agent.state_changed",
+            json!({ "to": "waiting", "reason": "review", "from": "working", "role": "dev" }),
+        ));
+        assert_eq!(waiting_review.tone, Tone::Waiting);
+        assert_eq!(waiting_review.title, "Agente esperando revisión del PR");
+        assert!(waiting_review.body.contains("• reason: review"));
+
+        let stale = render(&event(
+            51,
+            "pr_watch.stale",
+            json!({
+                "issue_id": Uuid::nil(),
+                "role": "dev",
+                "repo": "acme/limceron\n*forjado*",
+                "pr": 42,
+                "waiting_since": "2026-12-19T00:00:00Z",
+            }),
+        ));
+        assert_eq!(stale.tone, Tone::Waiting);
+        assert_eq!(stale.title, "PR esperando revisión");
+        assert_eq!(stale.note, "#51");
+        assert!(
+            stale
+                .body
+                .contains("• repo: acme/limceron \u{2217}forjado\u{2217}")
+        );
+        assert!(stale.body.contains("• pr: 42"));
+        assert!(stale.body.contains("• waiting_since: 2026-12-19T00:00:00Z"));
     }
 }

@@ -457,3 +457,17 @@ Cuatro tareas ordenadas para mergear de a una dejando `main` siempre en verde:
 2. **Aviso de PR sin atender (`pr_watch.stale`):** a los **3 días** (`AK_PR_STALE_NOTIFY_SECS = 259_200`), una sola vez por espera, entregado en **tiempo real** (§4.6).
 3. **Topes de revisión:** **5** vueltas de revisión por issue (`max_pr_review_rounds = 5`) y **5 minutos** (`AK_PR_REVIEW_MIN_INTERVAL_SECS = 300`) de intervalo mínimo y agrupación medidos desde `GREATEST(w.created_at, first_pending_event_at)` (§4.5).
 4. **Comentarios sobre líneas del diff (`pull_request_review_comment`):** incluidos desde el primer día (§4.3, T-18c-2).
+
+---
+
+## Nota de implementación · T-18c-1 (2026-12-22)
+
+- **Alcance implementado:**
+  - Dominio (`crates/domain`): `IssueState::AwaitingPr`, eventos `IssueEvent::{PrPublished, PrMerged, PrClosed, PrReviewRequested, PrReviewLimitExhausted}` con `apply` total, `WaitReason::Review` en `AgentState::derive`, tabla exhaustiva en `crates/domain/tests/state_machines.rs` y diagrama/tabla en `docs/ARCHITECTURE.md §6`.
+  - Migraciones: `migrations/20261222190000_pr_watches_enums.sql` (enums `issue_state`, `block_reason`, `pr_watch_state`) y `migrations/20261222190100_pr_watches.sql` (columnas `pr_review_rounds`/`max_pr_review_rounds` con `GRANT UPDATE (pr_review_rounds)` aditivo, índices `events_github_pr_ci` e `issues_blocked_pr_closed`, tabla `pr_watches`, `pr_watch_confirmation_matches`/`pr_watch_closure_matches`, `pr_watches_guard`/`pr_watches_no_truncate`, redefiniciones de `issue_state_edge_allowed`, `issues_insert_guard`, `issues_guard`, `reopen_issue`, `reopen_issue_with_key` y `agent_visible_state`, y función SECURITY DEFINER `settle_pr_closure_for_issue`).
+  - Store, API, OpenAPI, CLI y avisos: `codec.rs`, `BlockReason::{PrClosed, PrReviewLimit}`, campos y transiciones en `issues.rs`, `'awaiting_pr'` en `planning::has_live_work`, DTOs y `docs/openapi.json`, ayuda/filtro `--state awaiting_pr` en `akctl issues`, y campos/plantillas/ruteo en tiempo real de `waiting/review` y `pr_watch.stale` en `ak-notify`.
+  - Sin cambios de comportamiento en ejecución: ningún camino del worker ni del scheduler lleva issues a `awaiting_pr` ni escribe en `pr_watches`.
+- **Desvíos menores respecto de §6:**
+  1. En `issues_guard`, `v_reset` incluye también `'leased'` (`OLD.state IN ('verifying', 'merging', 'awaiting_pr', 'blocked', 'leased') AND NEW.state = 'done'`) para permitir reiniciar `pr_review_rounds` y `pending_reentries` a 0 en el cierre `leased → done` de §4.2.4; §6 listaba solo `('verifying', 'merging', 'awaiting_pr', 'blocked')`.
+  2. Se redefinió también `issues_insert_guard` (desde `20261007130000_budgets_and_breaker.sql`) para exigir `NEW.pr_review_rounds = 0` al crear un issue (no listado explícitamente en §6).
+  3. En `crates/cli/src/lib.rs`, la ayuda de `akctl issues --state` sumó `awaiting_tool` junto con `awaiting_pr` (faltaba `awaiting_tool` en el texto previo).

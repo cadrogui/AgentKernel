@@ -54,6 +54,12 @@ pub enum BlockReason {
     /// reintentos o la credencial fue denegada (T-16b, ADR-0074 §5.3). Solo lo fija la base
     /// (`block_verification_push_failed`).
     PushFailed,
+    /// El PR del issue se cerró sin mergear o fue mergeado por `self_actor` fuera de la
+    /// plataforma (T-18c, ADR-0077 §4.2).
+    PrClosed,
+    /// Se alcanzó el tope `max_pr_review_rounds` de vueltas de revisión sobre el PR (T-18c,
+    /// ADR-0077 §4.5).
+    PrReviewLimit,
 }
 
 impl BlockReason {
@@ -74,6 +80,8 @@ impl BlockReason {
             Self::RepoSaveFailed => "repo_save_failed",
             Self::SecretDetected => "secret_detected",
             Self::PushFailed => "push_failed",
+            Self::PrClosed => "pr_closed",
+            Self::PrReviewLimit => "pr_review_limit",
         }
     }
 
@@ -94,6 +102,8 @@ impl BlockReason {
             "repo_save_failed" => Self::RepoSaveFailed,
             "secret_detected" => Self::SecretDetected,
             "push_failed" => Self::PushFailed,
+            "pr_closed" => Self::PrClosed,
+            "pr_review_limit" => Self::PrReviewLimit,
             _ => {
                 return Err(StoreError::Corrupt {
                     column: "block_reason",
@@ -110,10 +120,15 @@ impl BlockReason {
             IssueEvent::PendingEventsExhausted => Some(Self::PendingEventsLimit),
             IssueEvent::Block => Some(Self::HumanCancel),
             IssueEvent::MergeBlocked => Some(Self::MergeBlocked),
+            IssueEvent::PrClosed => Some(Self::PrClosed),
+            IssueEvent::PrReviewLimitExhausted => Some(Self::PrReviewLimit),
             IssueEvent::MergeRequested
             | IssueEvent::MergeConfirmed
             | IssueEvent::RequestTool
             | IssueEvent::ToolReturned
+            | IssueEvent::PrPublished
+            | IssueEvent::PrMerged
+            | IssueEvent::PrReviewRequested
             | IssueEvent::MarkActionable
             | IssueEvent::Lease
             | IssueEvent::RunFinished
@@ -229,6 +244,11 @@ impl RequeueReason {
             | IssueEvent::MergeBlocked
             | IssueEvent::RequestTool
             | IssueEvent::ToolReturned
+            | IssueEvent::PrPublished
+            | IssueEvent::PrMerged
+            | IssueEvent::PrClosed
+            | IssueEvent::PrReviewRequested
+            | IssueEvent::PrReviewLimitExhausted
             | IssueEvent::MarkActionable
             | IssueEvent::Lease
             | IssueEvent::RunFinished
@@ -253,6 +273,11 @@ impl RequeueReason {
             | IssueEvent::MergeBlocked
             | IssueEvent::RequestTool
             | IssueEvent::ToolReturned
+            | IssueEvent::PrPublished
+            | IssueEvent::PrMerged
+            | IssueEvent::PrClosed
+            | IssueEvent::PrReviewRequested
+            | IssueEvent::PrReviewLimitExhausted
             | IssueEvent::MarkActionable
             | IssueEvent::Lease
             | IssueEvent::RunFinished
@@ -313,6 +338,8 @@ pub struct IssueRecord {
     pub max_attempts: i32,
     pub pending_reentries: i32,
     pub max_pending_reentries: i32,
+    pub pr_review_rounds: i32,
+    pub max_pr_review_rounds: i32,
     pub block_reason: Option<BlockReason>,
     pub pause_reason: Option<PauseReason>,
     /// Último reset humano del breaker: las corridas anteriores no cuentan para dispararlo.
@@ -485,7 +512,12 @@ pub async fn apply(
         | IssueEvent::MergeRequested
         | IssueEvent::MergeConfirmed
         | IssueEvent::MergeBlocked
-        | IssueEvent::RequestTool => {}
+        | IssueEvent::RequestTool
+        | IssueEvent::PrPublished
+        | IssueEvent::PrMerged
+        | IssueEvent::PrClosed
+        | IssueEvent::PrReviewRequested
+        | IssueEvent::PrReviewLimitExhausted => {}
     }
     let issue = get_for_update(conn, id).await?;
     if issue.state == IssueState::AwaitingTool && event == IssueEvent::Block {
@@ -507,11 +539,15 @@ pub async fn apply(
     let next = issue.state.apply(event)?;
     let reentries = match event {
         IssueEvent::PendingEvents => issue.pending_reentries + 1,
-        IssueEvent::VerificationPassed | IssueEvent::MergeConfirmed => 0,
+        IssueEvent::VerificationPassed | IssueEvent::MergeConfirmed | IssueEvent::PrMerged => 0,
         IssueEvent::MergeRequested
         | IssueEvent::MergeBlocked
         | IssueEvent::RequestTool
-        | IssueEvent::ToolReturned => issue.pending_reentries,
+        | IssueEvent::ToolReturned
+        | IssueEvent::PrPublished
+        | IssueEvent::PrClosed
+        | IssueEvent::PrReviewRequested
+        | IssueEvent::PrReviewLimitExhausted => issue.pending_reentries,
         IssueEvent::MarkActionable
         | IssueEvent::Lease
         | IssueEvent::RunFinished
@@ -527,6 +563,32 @@ pub async fn apply(
         | IssueEvent::Reopen
         | IssueEvent::Block => issue.pending_reentries,
     };
+    let pr_review_rounds = match event {
+        IssueEvent::PrReviewRequested => issue.pr_review_rounds + 1,
+        IssueEvent::VerificationPassed | IssueEvent::MergeConfirmed | IssueEvent::PrMerged => 0,
+        IssueEvent::MergeRequested
+        | IssueEvent::MergeBlocked
+        | IssueEvent::RequestTool
+        | IssueEvent::ToolReturned
+        | IssueEvent::PrPublished
+        | IssueEvent::PrClosed
+        | IssueEvent::PrReviewLimitExhausted
+        | IssueEvent::MarkActionable
+        | IssueEvent::Lease
+        | IssueEvent::RunFinished
+        | IssueEvent::ReleaseLease
+        | IssueEvent::RequestApproval
+        | IssueEvent::ApprovalGranted
+        | IssueEvent::ApprovalDenied
+        | IssueEvent::RecoverableFailure
+        | IssueEvent::AttemptsExhausted
+        | IssueEvent::PendingEvents
+        | IssueEvent::PendingEventsExhausted
+        | IssueEvent::Pause
+        | IssueEvent::Reset
+        | IssueEvent::Reopen
+        | IssueEvent::Block => issue.pr_review_rounds,
+    };
     let block_reason = match next {
         IssueState::Blocked => BlockReason::from_issue_event(event),
         IssueState::Open
@@ -537,6 +599,7 @@ pub async fn apply(
         | IssueState::Paused
         | IssueState::Merging
         | IssueState::AwaitingTool
+        | IssueState::AwaitingPr
         | IssueState::Done
         | IssueState::Failed => None,
     };
@@ -544,7 +607,8 @@ pub async fn apply(
         "UPDATE issues SET state = $2::issue_state,
             requeue_reason = COALESCE($3::requeue_reason, requeue_reason),
             attempts = attempts + $4, pending_reentries = $5,
-            block_reason = $6::block_reason, updated_at = now()
+            pr_review_rounds = $6,
+            block_reason = $7::block_reason, updated_at = now()
          WHERE id = $1",
     )
     .bind(id.as_uuid())
@@ -552,6 +616,7 @@ pub async fn apply(
     .bind(RequeueReason::from_event(event).map(RequeueReason::as_db))
     .bind(i32::from(RequeueReason::counts_attempt(event)))
     .bind(reentries)
+    .bind(pr_review_rounds)
     .bind(block_reason.map(BlockReason::as_db))
     .execute(&mut *conn)
     .await?;
@@ -560,6 +625,12 @@ pub async fn apply(
     }
     if event == IssueEvent::MergeBlocked {
         emit_blocked(conn, &issue, BlockReason::MergeBlocked).await?;
+    }
+    if event == IssueEvent::PrClosed {
+        emit_blocked(conn, &issue, BlockReason::PrClosed).await?;
+    }
+    if event == IssueEvent::PrReviewLimitExhausted {
+        emit_blocked(conn, &issue, BlockReason::PrReviewLimit).await?;
     }
     if next == IssueState::Done && issue.state != IssueState::Done {
         emit_done(conn, &issue).await?;
@@ -601,6 +672,9 @@ fn enforce_caps(issue: &IssueRecord, event: IssueEvent) -> IssueEvent {
         IssueEvent::PendingEvents if issue.pending_reentries >= issue.max_pending_reentries => {
             IssueEvent::PendingEventsExhausted
         }
+        IssueEvent::PrReviewRequested if issue.pr_review_rounds >= issue.max_pr_review_rounds => {
+            IssueEvent::PrReviewLimitExhausted
+        }
         IssueEvent::MarkActionable
         | IssueEvent::Lease
         | IssueEvent::RunFinished
@@ -621,7 +695,12 @@ fn enforce_caps(issue: &IssueRecord, event: IssueEvent) -> IssueEvent {
         | IssueEvent::MergeConfirmed
         | IssueEvent::MergeBlocked
         | IssueEvent::RequestTool
-        | IssueEvent::ToolReturned => event,
+        | IssueEvent::ToolReturned
+        | IssueEvent::PrPublished
+        | IssueEvent::PrMerged
+        | IssueEvent::PrClosed
+        | IssueEvent::PrReviewRequested
+        | IssueEvent::PrReviewLimitExhausted => event,
     }
 }
 
@@ -1297,7 +1376,8 @@ pub(crate) const COLUMNS: &str =
     "id, tenant_id, objective_id, title, body, state::text AS state, priority,
     risk_class::text AS risk_class, fingerprint, role, attempts, created_from_event,
     correlation_id, last_event_seq, handled_seq, requeue_reason::text AS requeue_reason,
-    max_attempts, pending_reentries, max_pending_reentries, block_reason::text AS block_reason,
+    max_attempts, pending_reentries, max_pending_reentries, pr_review_rounds,
+    max_pr_review_rounds, block_reason::text AS block_reason,
     pause_reason::text AS pause_reason, breaker_reset_at, needs_human_question, human_answer";
 
 pub(crate) fn decode(row: &sqlx::postgres::PgRow) -> Result<IssueRecord, StoreError> {
@@ -1329,6 +1409,8 @@ pub(crate) fn decode(row: &sqlx::postgres::PgRow) -> Result<IssueRecord, StoreEr
         max_attempts: row.try_get("max_attempts")?,
         pending_reentries: row.try_get("pending_reentries")?,
         max_pending_reentries: row.try_get("max_pending_reentries")?,
+        pr_review_rounds: row.try_get("pr_review_rounds")?,
+        max_pr_review_rounds: row.try_get("max_pr_review_rounds")?,
         block_reason: row
             .try_get::<Option<String>, _>("block_reason")?
             .as_deref()

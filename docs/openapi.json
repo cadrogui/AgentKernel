@@ -4681,7 +4681,9 @@
           "repo_unavailable",
           "repo_save_failed",
           "secret_detected",
-          "push_failed"
+          "push_failed",
+          "pr_closed",
+          "pr_review_limit"
         ]
       },
       "Budget": {
@@ -5637,6 +5639,8 @@
           "max_attempts",
           "pending_reentries",
           "max_pending_reentries",
+          "pr_review_rounds",
+          "max_pr_review_rounds",
           "correlation_id",
           "created_at",
           "updated_at"
@@ -5691,6 +5695,14 @@
             "format": "int32"
           },
           "max_pending_reentries": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "pr_review_rounds": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "max_pr_review_rounds": {
             "type": "integer",
             "format": "int32"
           },
@@ -5788,6 +5800,7 @@
           "paused",
           "merging",
           "awaiting_tool",
+          "awaiting_pr",
           "done",
           "failed"
         ]
@@ -7213,7 +7226,8 @@
           "breaker",
           "human",
           "no_worker",
-          "merge"
+          "merge",
+          "review"
         ]
       },
       "WhoAmI": {
