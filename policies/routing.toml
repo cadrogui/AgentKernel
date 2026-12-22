@@ -180,10 +180,25 @@ class = "review"
 fingerprint = "github:pr:{subject.repo}#{subject.pr}"
 summary = ["payload.author", "payload.body", "payload.html_url"]
 
+# Solo autores de confianza del repositorio despiertan al agente en un PR (ADR-0077 §4.3):
+# las reglas que anotan van antes de las que despiertan, y el respaldo sin condición falla cerrado.
+[[rule]]
+name = "pr-comment-untrusted"
+kind = "pr_comment.created"
+source = "github"
+when = { "payload.author_trusted" = "false" }
+action = "annotate"
+role = "dev"
+priority = 40
+risk = "R1"
+class = "review"
+fingerprint = "github:pr:{subject.repo}#{subject.pr}"
+
 [[rule]]
 name = "pr-review-comment"
 kind = "pr_comment.created"
 source = "github"
+when = { "payload.author_trusted" = "true" }
 action = "update_issue"
 role = "dev"
 priority = 40
@@ -191,6 +206,17 @@ risk = "R1"
 class = "review"
 fingerprint = "github:pr:{subject.repo}#{subject.pr}"
 summary = ["payload.author", "payload.body", "payload.html_url"]
+
+[[rule]]
+name = "pr-comment-fallback"
+kind = "pr_comment.created"
+source = "github"
+action = "annotate"
+role = "dev"
+priority = 40
+risk = "R1"
+class = "review"
+fingerprint = "github:pr:{subject.repo}#{subject.pr}"
 
 # Una aprobación no es trabajo para el agente: se anota en el issue y destraba el merge que
 # espera revisión humana (E8-S5, ADR-0052; el merge lee la forja, no esta anotación).
@@ -207,9 +233,34 @@ class = "review"
 fingerprint = "github:pr:{subject.repo}#{subject.pr}"
 
 [[rule]]
+name = "pr-review-untrusted"
+kind = "pr_review.submitted"
+source = "github"
+when = { "payload.author_trusted" = "false" }
+action = "annotate"
+role = "dev"
+priority = 40
+risk = "R1"
+class = "review"
+fingerprint = "github:pr:{subject.repo}#{subject.pr}"
+
+[[rule]]
+name = "pr-review-empty-comment"
+kind = "pr_review.submitted"
+source = "github"
+when = { "payload.state" = "commented", "payload.body_empty" = "true" }
+action = "annotate"
+role = "dev"
+priority = 40
+risk = "R1"
+class = "review"
+fingerprint = "github:pr:{subject.repo}#{subject.pr}"
+
+[[rule]]
 name = "pr-review"
 kind = "pr_review.submitted"
 source = "github"
+when = { "payload.author_trusted" = "true" }
 action = "update_issue"
 role = "dev"
 priority = 40
@@ -219,6 +270,56 @@ class = "review"
 human_mention = true
 fingerprint = "github:pr:{subject.repo}#{subject.pr}"
 summary = ["payload.author", "payload.state", "payload.body", "payload.html_url"]
+
+[[rule]]
+name = "pr-review-fallback"
+kind = "pr_review.submitted"
+source = "github"
+action = "annotate"
+role = "dev"
+priority = 40
+risk = "R1"
+class = "review"
+fingerprint = "github:pr:{subject.repo}#{subject.pr}"
+
+# Comentarios sobre líneas del diff en GitHub (ADR-0077 §4.3): solo autores de confianza
+# despiertan al agente; el respaldo falla cerrado.
+[[rule]]
+name = "pr-inline-comment-untrusted"
+kind = "pr_review_comment.created"
+source = "github"
+when = { "payload.author_trusted" = "false" }
+action = "annotate"
+role = "dev"
+priority = 40
+risk = "R1"
+class = "review"
+fingerprint = "github:pr:{subject.repo}#{subject.pr}"
+
+[[rule]]
+name = "pr-inline-comment"
+kind = "pr_review_comment.created"
+source = "github"
+when = { "payload.author_trusted" = "true" }
+action = "update_issue"
+role = "dev"
+priority = 40
+risk = "R1"
+class = "review"
+human_mention = true
+fingerprint = "github:pr:{subject.repo}#{subject.pr}"
+summary = ["payload.author", "payload.path", "payload.line", "payload.diff_hunk", "payload.body", "payload.html_url"]
+
+[[rule]]
+name = "pr-inline-comment-fallback"
+kind = "pr_review_comment.created"
+source = "github"
+action = "annotate"
+role = "dev"
+priority = 40
+risk = "R1"
+class = "review"
+fingerprint = "github:pr:{subject.repo}#{subject.pr}"
 
 [[rule]]
 name = "gitlab-mr-comment"
@@ -261,6 +362,13 @@ name = "pr-reviews-other"
 kind = "pr_review.*"
 action = "ignore"
 reason = "editar o descartar una revisión no es trabajo nuevo"
+
+[[rule]]
+name = "pr-review-comment-other"
+kind = "pr_review_comment.*"
+source = "github"
+action = "ignore"
+reason = "editar o borrar un comentario en el diff no es trabajo nuevo"
 
 [[rule]]
 name = "github-issues"
@@ -487,6 +595,13 @@ kind = "merge.*"
 source = "internal"
 action = "ignore"
 reason = "ciclo del merge autónomo (E8-S5): lo maneja el worker; el cierre lo confirma la forja"
+
+[[rule]]
+name = "pr-watches"
+kind = "pr_watch.*"
+source = "internal"
+action = "ignore"
+reason = "seguimiento de PR en modo manual (ADR-0077): lo maneja el scheduler; pr_watch.stale va al canal"
 
 [[rule]]
 name = "deploys"
