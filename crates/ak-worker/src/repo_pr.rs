@@ -51,6 +51,9 @@ pub struct EnsurePrRequest<'a> {
     pub max_attempts: u32,
     pub initial_backoff: Duration,
     pub cancel: Option<&'a CancelFlag>,
+    /// Si es `false`, no se invoca `POST /pulls` cuando no hay PR abierto que reutilizar y se
+    /// falla cerrado con [`PrError::FingerprintLimit`] (`pr_fingerprint_limit`; ADR-0077 §4.4).
+    pub allow_create: bool,
 }
 
 /// Si el PR se creó en esta corrida o ya estaba abierto y se reutilizó.
@@ -88,6 +91,8 @@ pub enum PrError {
     Timeout { attempts: u32 },
     #[error("hay más de un PR abierto para la rama del issue")]
     Ambiguous { attempts: u32 },
+    #[error("el issue alcanzó el tope de huellas adicionales antes de crear un PR")]
+    FingerprintLimit { attempts: u32 },
     #[error("falla permanente al abrir el PR ({code}) tras {attempts} intento(s)")]
     Permanent { code: &'static str, attempts: u32 },
     #[error("falla transitoria al abrir el PR ({code}) tras agotar {attempts} intento(s)")]
@@ -102,6 +107,7 @@ impl PrError {
             Self::CredentialExpired => "pr_credential_expired",
             Self::Timeout { .. } => "pr_timeout",
             Self::Ambiguous { .. } => "pr_ambiguous",
+            Self::FingerprintLimit { .. } => "pr_fingerprint_limit",
             Self::Permanent { code, .. } | Self::TransientExhausted { code, .. } => code,
         }
     }
@@ -110,6 +116,7 @@ impl PrError {
         match self {
             Self::Timeout { attempts }
             | Self::Ambiguous { attempts }
+            | Self::FingerprintLimit { attempts }
             | Self::Permanent { attempts, .. }
             | Self::TransientExhausted { attempts, .. } => *attempts,
             Self::Cancelled | Self::CredentialExpired => 0,
@@ -241,6 +248,9 @@ pub async fn ensure_open_pr(req: &EnsurePrRequest<'_>) -> Result<EnsurePrOutcome
                     });
                 }
                 [] => {
+                    if !req.allow_create {
+                        return Err(PrError::FingerprintLimit { attempts: attempt });
+                    }
                     let create_res = run_cancellable(
                         req.forge.create_pr(
                             req.repo,

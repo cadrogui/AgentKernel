@@ -50,6 +50,7 @@ use ak_ledger::{EntryDraft, LedgerError, LedgerRepository, PriceTable, PriceVers
 use ak_rules::{ConfigError as RoutingError, Router, RouterConsumer};
 use ak_scheduler::merges::MergeStep;
 use ak_scheduler::objectives::{MetricSources, ObjectiveTracker};
+use ak_scheduler::pr_watches::{PrClosureSettlement, PrWatchStep};
 use ak_scheduler::quota::{QuotaRun, UsageLimitSignal};
 use ak_scheduler::{
     BreakerConfig, Checkout, DeclaredNotice, Heartbeat, JobOutcome, Lease, LeaseConfig, Metrics,
@@ -377,6 +378,9 @@ pub struct TickReport {
     /// Pedidos de merge que se cerraron en esta vuelta (confirmados, bloqueados o devueltos a
     /// la cola; E8-S5).
     pub merges_settled: usize,
+    /// Esperas de PR en modo manual que cerraron o despertaron un issue en esta vuelta (incluido
+    /// cierre tardío desde `blocked`/`pr_closed`; T-18c-4, ADR-0077 §4.7).
+    pub pr_watches_settled: usize,
     /// Herramientas largas de este worker que siguen corriendo o en cola al final de la vuelta
     /// (E3-S4): con alguna, `--until-idle` no termina.
     pub tools_live: usize,
@@ -1024,6 +1028,7 @@ impl Worker {
         self.purge_traces().await;
         report.routed = self.route_pending().await?;
         report.merges_settled = self.process_merges().await;
+        report.pr_watches_settled = self.process_pr_watches().await;
         let reaped = self.scheduler.reap_expired().await?;
         if !reaped.requeued.is_empty() || !reaped.failed.is_empty() {
             tracing::warn!(
@@ -1308,6 +1313,99 @@ impl Worker {
         settled
     }
 
+    /// Esperas de PR en modo manual vencidas y cierres tardíos desde `blocked`/`pr_closed`
+    /// (T-18c-4, ADR-0077 §4.7). Un error en un ítem se registra y no frena a los demás ni la
+    /// vuelta.
+    async fn process_pr_watches(&self) -> usize {
+        let timing = self.config.pr_watch_timing();
+        let mut settled = 0;
+
+        match self.scheduler.due_pr_watches(i64::from(BUS_BATCH)).await {
+            Ok(ids) => {
+                for id in ids {
+                    match self.scheduler.pr_watch_step(id, timing).await {
+                        Ok(PrWatchStep::Idle) => {}
+                        Ok(PrWatchStep::StaleNotified(issue_id)) => {
+                            tracing::info!(
+                                pr_watch = %id,
+                                %issue_id,
+                                "aviso de PR esperando revisión emitido"
+                            );
+                        }
+                        Ok(PrWatchStep::Settled(issue_id, state)) => {
+                            tracing::info!(
+                                pr_watch = %id,
+                                %issue_id,
+                                issue_state = ?state,
+                                "espera de PR resuelta"
+                            );
+                            settled += 1;
+                            if matches!(state, IssueState::Done | IssueState::Blocked) {
+                                self.recompute_objective_after(issue_id).await;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::error!(
+                                pr_watch = %id,
+                                error = %err,
+                                "espera de PR con error"
+                            );
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "no se pudieron listar las esperas de PR");
+            }
+        }
+
+        match self
+            .scheduler
+            .due_blocked_pr_closed(i64::from(BUS_BATCH))
+            .await
+        {
+            Ok(issue_ids) => {
+                for issue_id in issue_ids {
+                    match self.scheduler.settle_pr_closure_if_closed(issue_id).await {
+                        Ok(PrClosureSettlement::Open) => {}
+                        Ok(PrClosureSettlement::Settled {
+                            watch_id,
+                            watch_state,
+                            issue_state,
+                        }) => {
+                            tracing::info!(
+                                pr_watch = %watch_id,
+                                %issue_id,
+                                watch_state = ?watch_state,
+                                issue_state = ?issue_state,
+                                "cierre tardío de PR resuelto desde blocked"
+                            );
+                            settled += 1;
+                            if matches!(issue_state, IssueState::Done | IssueState::Blocked) {
+                                self.recompute_objective_after(issue_id).await;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::error!(
+                                %issue_id,
+                                error = %err,
+                                "cierre tardío de PR con error"
+                            );
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "no se pudieron listar los issues bloqueados por PR cerrado"
+                );
+            }
+        }
+
+        settled
+    }
+
     /// Recomputa el objetivo del issue tras su corrida (E8-S3). Un error se registra y no corta
     /// la vuelta: medir no es parte de la corrida ni de su asiento.
     async fn recompute_objective_after(&self, issue: IssueId) {
@@ -1351,7 +1449,8 @@ impl Worker {
         let mut all = Vec::new();
         loop {
             let report = self.tick().await?;
-            let quiet = report.runs.is_empty() && report.scheduled == 0;
+            let quiet =
+                report.runs.is_empty() && report.scheduled == 0 && report.pr_watches_settled == 0;
             all.extend(report.runs);
             if quiet && report.tools_live == 0 {
                 return Ok(all);
@@ -1921,6 +2020,63 @@ impl Worker {
         };
         if halted_early {
             return self.finish_halted_before_setup(&lease, &role).await;
+        }
+        // Solo un issue creado por el consumidor `planner` aplica un plan; otro issue del rol se
+        // verifica como cualquiera. Se calcula acá para acotar también el cierre por PR (ADR-0077
+        // §4.2.4).
+        let has_merge = self
+            .merger
+            .as_ref()
+            .is_some_and(|m| m.specs.contains_key(&lease.role));
+        let planning_issue = self.is_planner(&lease.role) && {
+            let mut conn = self.pool.acquire().await?;
+            ak_store::planning::is_planning_issue(&mut conn, lease.issue_id).await?
+        };
+        let check_pr_closure = !has_merge && !planning_issue;
+        // Primera consulta de cierre de PR (T-18c-4, ADR-0077 §4.2.4): antes de asignar brazo,
+        // reclamar aprobaciones R3, pedir credenciales o preparar el directorio de trabajo.
+        if check_pr_closure {
+            match self
+                .scheduler
+                .settle_pr_closure_if_closed(lease.issue_id)
+                .await?
+            {
+                PrClosureSettlement::Open => {}
+                PrClosureSettlement::Settled {
+                    watch_id,
+                    watch_state,
+                    issue_state,
+                } => {
+                    tracing::info!(
+                        run_id = %lease.run_id,
+                        issue_id = %lease.issue_id,
+                        pr_watch = %watch_id,
+                        watch_state = ?watch_state,
+                        issue_state = ?issue_state,
+                        "PR cerrado antes de lanzar al agente: corrida cerrada sin ejecutar"
+                    );
+                    return Ok(RunReport {
+                        run_id: lease.run_id,
+                        issue_id: lease.issue_id,
+                        role: lease.role,
+                        outcome: "pr_settled".to_owned(),
+                        job_outcome: None,
+                        issue_state: Some(issue_state),
+                        verdict: None,
+                        ledger_entries: 0,
+                        ledger_pending: false,
+                        lease_lost: false,
+                        trace_ref: None,
+                        pep_decisions: 0,
+                        approval_id: None,
+                        tool_job: None,
+                        saved_commit: None,
+                        published_commit: None,
+                        published_pr: None,
+                        secret_scan: None,
+                    });
+                }
+            }
         }
         // Experimento A/B del rol (E13-S2, ADR-0073): el brazo sale del hash del issue, queda en la
         // corrida y, si no es `control`, la corrida usa el rol del brazo.
@@ -3304,6 +3460,36 @@ impl Worker {
                         });
                         verdict = verdict.with_check(secret_scan_clean_check(&clean));
                         if !lost.is_cancelled() && !halt_cancel.is_cancelled() {
+                            // Segunda consulta de cierre de PR (T-18c-4, ADR-0077 §4.2.4): justo
+                            // antes de publicar, para no empujar ni abrir un segundo PR si el PR
+                            // ya se cerró durante la corrida o la verificación local.
+                            if check_pr_closure {
+                                match self
+                                    .scheduler
+                                    .settle_pr_closure_if_closed(lease.issue_id)
+                                    .await?
+                                {
+                                    PrClosureSettlement::Open => {}
+                                    PrClosureSettlement::Settled {
+                                        watch_id,
+                                        watch_state,
+                                        issue_state,
+                                    } => {
+                                        drop(halt_watch);
+                                        drop(heartbeat);
+                                        tracing::info!(
+                                            run_id = %lease.run_id,
+                                            issue_id = %lease.issue_id,
+                                            pr_watch = %watch_id,
+                                            watch_state = ?watch_state,
+                                            issue_state = ?issue_state,
+                                            "PR cerrado antes de publicar: verificación cerrada sin empujar"
+                                        );
+                                        report.issue_state = Some(issue_state);
+                                        return Ok(report);
+                                    }
+                                }
+                            }
                             match self
                                 .pre_publish_push(
                                     &lease,
@@ -3515,12 +3701,6 @@ impl Worker {
                 report.verdict = Some(verdict);
                 return Ok(report);
             }
-            // Solo un issue creado por el consumidor `planner` aplica un plan; otro issue del
-            // rol se verifica como cualquiera.
-            let planning_issue = self.is_planner(&lease.role) && {
-                let mut conn = self.pool.acquire().await?;
-                ak_store::planning::is_planning_issue(&mut conn, lease.issue_id).await?
-            };
             let recorded = if planning_issue {
                 // Planner (E8-S4): la salida estructurada es un check más; los issues se crean
                 // en la misma transacción que cierra la planificación.
@@ -3600,6 +3780,48 @@ impl Worker {
                             )
                             .await
                     }
+                    // T-18c-4 (ADR-0077 §4.1): rol sin `[merge]` con PR abierto o reutilizado en
+                    // verde → `awaiting_pr` (o `queued` si llegó trabajo pendiente).
+                    None if verdict.passed => {
+                        let published_pr = match (
+                            workspace_repo.as_deref(),
+                            report.published_commit.as_deref(),
+                            &report.published_pr,
+                        ) {
+                            (
+                                Some(repo),
+                                Some(head_sha),
+                                Some(
+                                    PublishedPr::Created { number, .. }
+                                    | PublishedPr::Reused { number, .. },
+                                ),
+                            ) => i64::try_from(*number)
+                                .ok()
+                                .map(|pr_number| (repo, pr_number, head_sha)),
+                            _ => None,
+                        };
+                        if let Some((repo, pr_number, head_sha)) = published_pr {
+                            self.scheduler
+                                .record_verification_awaiting_pr(
+                                    lease.run_id,
+                                    lease.issue_id,
+                                    &verdict.to_json(),
+                                    repo,
+                                    pr_number,
+                                    head_sha,
+                                )
+                                .await
+                        } else {
+                            self.scheduler
+                                .record_verification(
+                                    lease.run_id,
+                                    lease.issue_id,
+                                    verdict.passed,
+                                    &verdict.to_json(),
+                                )
+                                .await
+                        }
+                    }
                     Some(_) | None => {
                         self.scheduler
                             .record_verification(
@@ -3624,7 +3846,15 @@ impl Worker {
                     report.verdict = Some(verdict);
                     return Ok(report);
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => {
+                    tracing::error!(
+                        run_id = %lease.run_id,
+                        issue_id = %lease.issue_id,
+                        error = %err,
+                        "no se pudo cerrar la verificación"
+                    );
+                    return Err(err.into());
+                }
             };
             tracing::info!(
                 run_id = %lease.run_id,
@@ -4096,6 +4326,16 @@ impl Worker {
             return Ok(make_pr_fail("pr_forge_host_mismatch", 0, None));
         }
 
+        // T-18c-4 (ADR-0077 §4.4): evaluar el tope de huellas adicionales antes de llamar a
+        // `POST /pulls` cuando no hay PR abierto que reutilizar, para no dejar un PR huérfano.
+        let allow_create = {
+            let mut conn = self.pool.acquire().await?;
+            issues::list_fingerprints(&mut conn, lease.issue_id)
+                .await?
+                .len()
+                < issues::MAX_ADDITIONAL_FINGERPRINTS_PER_ISSUE
+        };
+
         let pr_title = repo_pr::build_pr_title(lease.issue_id, issue_title, redactor);
         let pr_body = repo_pr::build_pr_body(lease.issue_id, lease.run_id, &published.commit);
         let pr_req = repo_pr::EnsurePrRequest {
@@ -4111,6 +4351,7 @@ impl Worker {
             max_attempts: repo_pr::MAX_PR_ATTEMPTS,
             initial_backoff: self.publish_retry_backoff,
             cancel: Some(halt_cancel),
+            allow_create,
         };
         let pr_outcome = match repo_pr::ensure_open_pr(&pr_req).await {
             Ok(outcome) => outcome,

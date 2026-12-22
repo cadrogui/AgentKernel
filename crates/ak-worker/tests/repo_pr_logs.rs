@@ -263,7 +263,7 @@ async fn publish_pr_token_never_appears_in_captured_tracing_logs(pool: PgPool) {
         .unwrap();
     }
     let tick1 = w.tick().await.unwrap();
-    assert_eq!(tick1.runs[0].issue_state, Some(IssueState::Done));
+    assert_eq!(tick1.runs[0].issue_state, Some(IssueState::AwaitingPr));
 
     // 2. Camino de falla (401 de la forja con el token en el cuerpo de respuesta).
     *fail_flag.lock().unwrap() = true;

@@ -61,6 +61,15 @@ const MAX_RESUME_MAX_CONTEXT_TOKENS: u64 = 1_000_000;
 pub const DEFAULT_REPO_GIT_TIMEOUT_SECS: u64 = 300;
 const MIN_REPO_GIT_TIMEOUT_SECS: u64 = 10;
 const MAX_REPO_GIT_TIMEOUT_SECS: u64 = 3600;
+/// Intervalo mínimo por defecto entre wakes de revisión de un PR (`AK_PR_REVIEW_MIN_INTERVAL_SECS`,
+/// ADR-0077 §4.5).
+pub const DEFAULT_PR_REVIEW_MIN_INTERVAL_SECS: u64 = 300;
+pub const MAX_PR_REVIEW_MIN_INTERVAL_SECS: u64 = 3600;
+/// Plazo por defecto para emitir el aviso único `pr_watch.stale` (`AK_PR_STALE_NOTIFY_SECS`,
+/// 3 días; `0` apaga el aviso; ADR-0077 §4.6).
+pub const DEFAULT_PR_STALE_NOTIFY_SECS: u64 = 259_200;
+/// Techo de `AK_PR_STALE_NOTIFY_SECS` (90 días): un valor mayor es casi seguro un error de tipeo.
+pub const MAX_PR_STALE_NOTIFY_SECS: u64 = 90 * 24 * 3600;
 /// Largo máximo de `AK_WORKER_ID` (coincide con `verification_leases` y `link_issue_fingerprint`).
 const MAX_WORKER_ID_CHARS: usize = 200;
 
@@ -178,6 +187,12 @@ pub struct WorkerConfig {
     pub merge_confirm_timeout: Duration,
     /// Cada cuánto se revisa un merge en espera (`AK_MERGE_POLL_SECS`, 15; solo base).
     pub merge_poll_interval: Duration,
+    /// Intervalo mínimo entre wakes de revisión y ventana de agrupación para PRs en espera
+    /// (`AK_PR_REVIEW_MIN_INTERVAL_SECS`, 300, 0..=3600; ADR-0077 §4.5).
+    pub pr_review_min_interval: Duration,
+    /// Plazo para emitir el aviso único `pr_watch.stale` (`AK_PR_STALE_NOTIFY_SECS`, 259200 =
+    /// 3 días; `0` lo apaga → `None`; techo 90 días; ADR-0077 §4.6).
+    pub pr_stale_notify: Option<Duration>,
     pub lease_ttl: Duration,
     pub lease_grace: Duration,
     pub poll_interval: Duration,
@@ -664,6 +679,26 @@ impl WorkerConfig {
             });
         }
         let halt_poll_interval = Duration::from_millis(halt_poll_ms);
+        let pr_review_min_interval_secs = number(
+            "AK_PR_REVIEW_MIN_INTERVAL_SECS",
+            DEFAULT_PR_REVIEW_MIN_INTERVAL_SECS,
+        )?;
+        if pr_review_min_interval_secs > MAX_PR_REVIEW_MIN_INTERVAL_SECS {
+            return Err(ConfigError::Invalid {
+                name: "AK_PR_REVIEW_MIN_INTERVAL_SECS",
+                value: pr_review_min_interval_secs.to_string(),
+            });
+        }
+        let pr_review_min_interval = Duration::from_secs(pr_review_min_interval_secs);
+        let pr_stale_notify_secs = number("AK_PR_STALE_NOTIFY_SECS", DEFAULT_PR_STALE_NOTIFY_SECS)?;
+        if pr_stale_notify_secs > MAX_PR_STALE_NOTIFY_SECS {
+            return Err(ConfigError::Invalid {
+                name: "AK_PR_STALE_NOTIFY_SECS",
+                value: pr_stale_notify_secs.to_string(),
+            });
+        }
+        let pr_stale_notify =
+            (pr_stale_notify_secs > 0).then(|| Duration::from_secs(pr_stale_notify_secs));
         let experiments = match get("AK_EXPERIMENTS_FILE") {
             None => crate::experiments::Experiments::default(),
             Some(path) => crate::experiments::Experiments::load(std::path::Path::new(&path))
@@ -758,6 +793,8 @@ impl WorkerConfig {
                 1800,
             )?),
             merge_poll_interval: Duration::from_secs(positive("AK_MERGE_POLL_SECS", 15)?),
+            pr_review_min_interval,
+            pr_stale_notify,
             lease_ttl: Duration::from_secs(positive("AK_LEASE_TTL_SECS", DEFAULT_LEASE_TTL_SECS)?),
             lease_grace: Duration::from_secs(number(
                 "AK_LEASE_GRACE_SECS",
@@ -800,6 +837,16 @@ impl WorkerConfig {
                 .map_err(|(name, value)| ConfigError::Invalid { name, value })?,
             checkpoint_interval: ak_drivers::CHECKPOINT_MIN_INTERVAL,
         })
+    }
+
+    /// Tiempos de seguimiento de PRs en modo manual (ADR-0077 §4.5–§4.6). El intervalo de sondeo
+    /// en la base queda en su constante por defecto.
+    pub fn pr_watch_timing(&self) -> ak_scheduler::pr_watches::PrWatchTiming {
+        ak_scheduler::pr_watches::PrWatchTiming {
+            poll: ak_scheduler::pr_watches::DEFAULT_PR_WATCH_POLL,
+            min_review_interval: self.pr_review_min_interval,
+            stale_after: self.pr_stale_notify,
+        }
     }
 }
 
@@ -2071,5 +2118,70 @@ mod repo_mirror_config_tests {
             ),
             "esperaba Invalid para AK_WORKER_ID de 201 caracteres, obtuve {err:?}"
         );
+    }
+
+    #[test]
+    fn pr_watch_timing_defaults_and_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let policies_dir = dir.path().join("policies");
+        std::fs::create_dir_all(&policies_dir).unwrap();
+        let policies_str = policies_dir.to_str().unwrap();
+
+        let cfg = WorkerConfig::from_lookup(lookup(&base_vars(policies_str, &[]))).unwrap();
+        assert_eq!(cfg.pr_review_min_interval, Duration::from_secs(300));
+        assert_eq!(cfg.pr_stale_notify, Some(Duration::from_secs(259_200)));
+        assert_eq!(
+            cfg.pr_watch_timing(),
+            ak_scheduler::pr_watches::PrWatchTiming::default()
+        );
+
+        let cfg_zero = WorkerConfig::from_lookup(lookup(&base_vars(
+            policies_str,
+            &[
+                ("AK_PR_REVIEW_MIN_INTERVAL_SECS", "0"),
+                ("AK_PR_STALE_NOTIFY_SECS", "0"),
+            ],
+        )))
+        .unwrap();
+        assert_eq!(cfg_zero.pr_review_min_interval, Duration::ZERO);
+        assert_eq!(cfg_zero.pr_stale_notify, None);
+        assert_eq!(cfg_zero.pr_watch_timing().stale_after, None);
+
+        let cfg_max = WorkerConfig::from_lookup(lookup(&base_vars(
+            policies_str,
+            &[
+                ("AK_PR_REVIEW_MIN_INTERVAL_SECS", "3600"),
+                (
+                    "AK_PR_STALE_NOTIFY_SECS",
+                    &MAX_PR_STALE_NOTIFY_SECS.to_string(),
+                ),
+            ],
+        )))
+        .unwrap();
+        assert_eq!(cfg_max.pr_review_min_interval, Duration::from_secs(3600));
+        assert_eq!(
+            cfg_max.pr_stale_notify,
+            Some(Duration::from_secs(MAX_PR_STALE_NOTIFY_SECS))
+        );
+
+        for (var, bad) in [
+            ("AK_PR_REVIEW_MIN_INTERVAL_SECS", "3601"),
+            ("AK_PR_REVIEW_MIN_INTERVAL_SECS", "-1"),
+            ("AK_PR_REVIEW_MIN_INTERVAL_SECS", "abc"),
+            (
+                "AK_PR_STALE_NOTIFY_SECS",
+                &(MAX_PR_STALE_NOTIFY_SECS + 1).to_string(),
+            ),
+            ("AK_PR_STALE_NOTIFY_SECS", "-5"),
+            ("AK_PR_STALE_NOTIFY_SECS", "tres-dias"),
+        ] {
+            let err = WorkerConfig::from_lookup(lookup(&base_vars(policies_str, &[(var, bad)])))
+                .err()
+                .unwrap();
+            assert!(
+                matches!(err, ConfigError::Invalid { name, .. } if name == var),
+                "esperaba Invalid para {var}={bad:?}, obtuve {err:?}"
+            );
+        }
     }
 }
