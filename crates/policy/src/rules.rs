@@ -9,7 +9,7 @@ use crate::{Classification, simple_commands};
 type C = Classification;
 
 /// Programas de solo lectura: ver archivos, procesos, red o texto.
-const READ_ONLY: &[&str] = &[
+pub(crate) const READ_ONLY: &[&str] = &[
     "ls",
     "cat",
     "head",
@@ -91,7 +91,7 @@ const LOCAL_WRITE: &[&str] = &[
 ];
 
 /// Intérpretes: con código en línea o un script, lo que corren no se ve desde el comando.
-const INTERPRETERS: &[&str] = &[
+pub(crate) const INTERPRETERS: &[&str] = &[
     "python",
     "python3",
     "python2",
@@ -154,7 +154,7 @@ const WRAPPERS: &[&str] = &[
 ];
 
 /// Variables de entorno cuyo valor se ejecuta o se carga como código.
-const EXEC_ENV_VARS: &[&str] = &[
+pub(crate) const EXEC_ENV_VARS: &[&str] = &[
     "GIT_SSH_COMMAND",
     "GIT_SSH",
     "GIT_PAGER",
@@ -372,7 +372,7 @@ fn opaque(text: &str, subject: &str) -> C {
     worst
 }
 
-fn quoted_strings(text: &str) -> Vec<String> {
+pub(crate) fn quoted_strings(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for quote in ['\'', '"', '`'] {
         let parts: Vec<&str> = text.split(quote).collect();
@@ -451,7 +451,7 @@ fn shell_c(args: &[&str], subject: &str) -> C {
     }
 }
 
-fn has_flag(args: &[&str], flags: &[&str]) -> bool {
+pub(crate) fn has_flag(args: &[&str], flags: &[&str]) -> bool {
     args.iter().any(|a| {
         flags
             .iter()
@@ -460,7 +460,7 @@ fn has_flag(args: &[&str], flags: &[&str]) -> bool {
 }
 
 /// Palabras que no son opciones, salteando el valor de las opciones que lo llevan.
-fn positionals<'a>(args: &[&'a str], valued: &[&str]) -> Vec<&'a str> {
+pub(crate) fn positionals<'a>(args: &[&'a str], valued: &[&str]) -> Vec<&'a str> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -477,6 +477,11 @@ fn positionals<'a>(args: &[&'a str], valued: &[&str]) -> Vec<&'a str> {
 
 fn starts_with_any(op: &str, prefixes: &[&str]) -> bool {
     prefixes.iter().any(|p| op.starts_with(p))
+}
+
+/// Una palabra que el shell puede expandir (variable, sustitución o patrón).
+fn has_expansion(word: &str) -> bool {
+    word.starts_with('~') || word.contains(['$', '*', '?', '[', '{'])
 }
 
 type Rule = Option<(ak_domain::RiskClass, crate::RiskReason)>;
@@ -588,6 +593,9 @@ const KUBECTL_VALUED: &[&str] = &[
 fn kubectl(args: &[&str]) -> Rule {
     let pos = positionals(args, KUBECTL_VALUED);
     let verb = *pos.first()?;
+    if has_expansion(verb) {
+        return Some((R3, Iam));
+    }
     let kinds: Vec<String> = pos
         .get(1)
         .map(|k| {
@@ -596,6 +604,7 @@ fn kubectl(args: &[&str]) -> Rule {
                 .collect()
         })
         .unwrap_or_default();
+    let kind_expands = kinds.iter().any(|k| has_expansion(k));
     let any = |names: &[&str]| kinds.iter().any(|k| names.contains(&k.as_str()));
     const SECRETS: &[&str] = &["secret", "secrets"];
     const RBAC: &[&str] = &[
@@ -631,7 +640,9 @@ fn kubectl(args: &[&str]) -> Rule {
         "customresourcedefinitions",
     ];
     Some(match verb {
-        "get" if any(SECRETS) && has_flag(args, &["-o", "--output"]) => (R3, Secrets),
+        "get" if kind_expands || (any(SECRETS) && has_flag(args, &["-o", "--output"])) => {
+            (R3, Secrets)
+        }
         "get" | "describe" | "logs" | "top" | "explain" | "api-resources" | "api-versions"
         | "version" | "cluster-info" | "diff" | "events" | "wait" | "auth" => (R0, ReadOnly),
         "rollout" if matches!(pos.get(1), Some(&"status" | &"history")) => (R0, ReadOnly),
@@ -641,11 +652,13 @@ fn kubectl(args: &[&str]) -> Rule {
             }
             _ => (R1, Reversible),
         },
+        "delete" if kind_expands => (R3, Iam),
         "delete" if any(DATA) => (R3, DataDestruction),
         "delete" if any(SECRETS) => (R3, Secrets),
         "delete" if any(RBAC) => (R3, Iam),
         // Lo que borra un manifiesto no se sabe desde el comando.
         "delete" if kinds.is_empty() => return None,
+        "create" if kind_expands => (R3, Iam),
         "create" if any(SECRETS) => (R3, Secrets),
         "create" if any(RBAC) => (R3, Iam),
         "delete" | "create" | "apply" | "patch" | "replace" | "edit" | "set" | "scale"
@@ -693,7 +706,20 @@ const AWS_DATA_SERVICES: &[&str] = &[
 fn aws(args: &[&str]) -> Rule {
     let pos = positionals(args, AWS_VALUED);
     let service = *pos.first()?;
+    if has_expansion(service) {
+        return Some((R3, Iam));
+    }
     let op = pos.get(1).copied().unwrap_or("");
+    if has_expansion(op) {
+        return Some(match service {
+            "iam" | "identitystore" | "sso-admin" | "organizations" | "sts" | "s3api" => (R3, Iam),
+            "secretsmanager" | "ssm" | "kms" => (R3, Secrets),
+            "s3" | "ec2" => (R3, DataDestruction),
+            s if AWS_DATA_SERVICES.contains(&s) => (R3, DataDestruction),
+            "help" | "--version" => (R0, ReadOnly),
+            _ => (R2, ProdChange),
+        });
+    }
     let read = starts_with_any(
         op,
         &[
@@ -779,6 +805,12 @@ fn gcloud(args: &[&str]) -> Rule {
         ],
     );
     let group = *pos.first()?;
+    if has_expansion(group)
+        || (!matches!(group, "version" | "info" | "help")
+            && pos.get(1).is_some_and(|p| has_expansion(p)))
+    {
+        return Some((R3, Iam));
+    }
     let has = |w: &str| pos.contains(&w);
     let read = pos.iter().any(|p| GCLOUD_READ.contains(p));
     let mutating_iam = pos.iter().any(|p| {
@@ -1213,7 +1245,7 @@ const GIT_EXEC_KEYS: &[&str] = &[
     "receive.procreceiverefs",
 ];
 
-fn git_exec_key(key: &str, value: Option<&str>) -> bool {
+pub(crate) fn git_exec_key(key: &str, value: Option<&str>) -> bool {
     let key = key.to_ascii_lowercase();
     GIT_EXEC_KEYS.contains(&key.as_str())
         || key.starts_with("filter.")
@@ -1508,6 +1540,19 @@ fn sed_effects(script: &str) -> Vec<SedEffect> {
         }
     }
     effects
+}
+
+/// `sed`: textos que el script ejecuta con el shell (`e` como comando o bandera de `s`).
+pub(crate) fn sed_exec_texts(args: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for script in sed_scripts(args) {
+        for effect in sed_effects(&script) {
+            if let SedEffect::Executes(text) = effect {
+                out.push(text);
+            }
+        }
+    }
+    out
 }
 
 fn sed(args: &[&str], subject: &str) -> C {

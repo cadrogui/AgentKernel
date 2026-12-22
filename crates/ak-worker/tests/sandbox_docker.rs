@@ -1184,6 +1184,33 @@ async fn proc_environ_is_denied_by_read_and_by_bash(pool: PgPool) {
     }
 }
 
+/// H17 (T-22): lanzar la CLI de Claude Code desde `Bash` es deny fijo (`nested_cli`): bloquea
+/// con código 2 y la corrida sigue sin pedir aprobación. El único comando permitido aquí es
+/// `claude --version`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
+async fn nested_cli_is_denied_by_bash(pool: PgPool) {
+    let run = pep_run(
+        &pool,
+        "dev",
+        "Bash",
+        serde_json::json!({ "command": "claude --version" }),
+        true,
+    )
+    .await;
+    assert_eq!(run.ran, "(bloqueado por un hook)");
+    assert!(!run.stopped);
+    assert!(run.trace.contains("nested_cli"), "{}", run.trace);
+    let pep: Vec<_> = run
+        .decided
+        .iter()
+        .filter(|d| d["reason"] == "nested_cli")
+        .collect();
+    assert_eq!(pep.len(), 1, "{:?}", run.decided);
+    assert_eq!(pep[0]["decision"], "deny");
+    assert!(pep[0].get("approval_request").is_none());
+}
+
 /// Sin políticas que carguen, el worker en docker no arranca (antes, cada corrida fallaba al
 /// preparar el PEP y el worker seguía vivo sin hacer nada).
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
