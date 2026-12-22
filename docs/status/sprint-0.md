@@ -1017,4 +1017,18 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - De paso (arrastre): los eventos internos de presupuesto y breaker no tenían regla y generaban un evento "sin regla" cada uno; ahora se ignoran.
   - Sin migraciones. 13 tests nuevos. Validación del coordinador: lint y lint-arch en verde, `just test` 1601 pasados, 0 fallados, 47 ignorados; `just test-sandbox` 46 pasados, 0 fallados.
   - Reglas nuevas L-1025 (una comprobación de confianza se escribe como lista blanca) y L-1026 (un kind nuevo se suma a la lista de cobertura en la misma tarea).
-- **Etapa 3, lo que sigue:** T-18c-3 (store y scheduler de las esperas) y T-18c-4 (enganche en el worker).
+- **T-18c-3, lógica de las esperas de PR en el scheduler (Gemini 4 Neon medio, dos rondas; validó el coordinador con una segunda mirada de Gemini 4 Carbon; 2026-12-22):** commits `26d1c3e` y `3025bbf`, merge `2eb6db3`. Tercera de las cuatro tareas de ADR-0077.
+  - Qué es: lo que abre una espera al cerrar la verificación de un rol sin `[merge]` que publicó un PR, la avanza en cada vuelta y la cierra. Todavía nadie lo llama desde el worker (eso es T-18c-4), así que sigue sin cambiar lo que hoy corre.
+  - Cada paso sigue una precedencia fija: primero el cierre del PR (mergeado por una persona → `done`; cerrado sin mergear → bloqueado; mergeado por la identidad propia → bloqueado), después la parada de emergencia, después el trabajo pendiente (con 5 minutos de agrupación y tope de 5 vueltas) y al final el aviso único de PR sin atender. La decisión es una función sin efectos con su tabla de tests.
+  - Los cierres que ocurren fuera de la espera (issue arrendado, verificando o bloqueado por PR cerrado) los valida y ejecuta la función de la base; Rust solo elige el evento y la corrida.
+  - Ronda 2, por siete hallazgos de la segunda mirada (el primero también del coordinador):
+    - La lista de issues bloqueados por PR cerrado devolvía siempre los más viejos: con muchos abandonados, un merge tardío sobre uno nuevo no cerraba nunca su issue. Ahora trae solo los que tienen un merge humano pendiente de asentar.
+    - Carreras normales (dos workers sobre el mismo cierre, una reapertura en el medio) terminaban en error, y un comentario que llegaba justo al asentar el cierre podía interbloquear con el router. Ahora se toman los candados en el orden del resto de la plataforma (job arrendado → issue → job en cola) y la carrera esperable devuelve "no había nada que hacer".
+    - Con dos PR en un issue, el merge tardío del primero quedaba atribuido a la corrida y al commit del segundo.
+    - La corrida cortada por el cierre del PR se tomaba como "la anterior" al reabrir (se perdía el handoff de la última corrida real) y quedaba días como candidata a recuperación.
+    - Tests que faltaban y dos sumas de fecha que podían entrar en pánico con valores extremos.
+  - Sin migraciones ni archivos protegidos. 27 tests nuevos. Validación del coordinador: lint y lint-arch en verde, `just test` 1628 pasados, 0 fallados, 47 ignorados; `just test-sandbox` 46 pasados, 0 fallados; el binario de las esperas (con cuatro carreras), 20 de 20.
+  - La ronda 2 no tuvo otra pasada de la segunda mirada: sigue el diseño que ella misma propuso, y la integración en el worker (T-18c-4) se revisa entera.
+  - Reglas nuevas L-1027 (una lista de trabajo con tope sobre filas que pueden quedarse para siempre filtra por "tiene algo que hacer") y L-1028 (el llamador toma sus candados en el orden del sistema antes de llamar a una función que toma los suyos; una carrera esperable devuelve un resultado, no un error).
+  - Pendiente menor, sin tarea: `pr_watches` no tiene índice por issue para las esperas terminadas; hoy la tabla es chica.
+- **Etapa 3, lo que sigue:** T-18c-4 (enganche en el worker: es la que activa todo).
