@@ -657,6 +657,10 @@ impl Verifier for DiffCheck {
     /// E8-S8 (D1): el webhook de un push puede llegar después de que corrió el diff (el CI lo
     /// espera; el diff no). Si ahora hay commits empujados que no comparó, se repite una vez;
     /// si después vuelven a cambiar, falla cerrado.
+    fn needs_recheck(&self) -> bool {
+        true
+    }
+
     fn recheck<'a>(
         &'a self,
         result: CheckResult,

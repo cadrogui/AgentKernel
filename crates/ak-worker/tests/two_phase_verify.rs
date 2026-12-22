@@ -13,7 +13,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ak_domain::{
     CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, HumanId, IssueId,
@@ -40,6 +40,13 @@ const HTTPS_ORIGIN: &str = "https://github.com/acme/api.git";
 const CI_APP: u64 = 15368;
 const PUBLISH_CRED: &str = "github-publish";
 const FAKE_PUSH_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+/// Tope e intervalo largos para los tests de corte durante la espera del CI (H3): si la espera
+/// cancelable no funcionara, el test tardaría al menos un intervalo completo (60 s) en vez de
+/// volver enseguida. El tope es mayor al intervalo para que `ForgeChecks::verify` entre en la
+/// espera entre sondeos.
+const LONG_CI_POLL_SECS: u64 = 60;
+const LONG_CI_TIMEOUT_SECS: u64 = 120;
+const LONG_CI_POLL: Duration = Duration::from_secs(LONG_CI_POLL_SECS);
 
 fn git_cmd(dir: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
@@ -307,6 +314,7 @@ struct StoredPr {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CiMode {
     Green,
+    Red,
     Pending,
 }
 
@@ -323,6 +331,8 @@ struct ForgeState {
     pr_count_at_first_ci: Option<usize>,
     /// Hito: se notifica al recibir la primera consulta de CI.
     on_first_ci_hit: Option<Arc<Notify>>,
+    /// Hito (hit, resume): en la primera llamada a `GET /pulls`, notifica `hit` y espera `resume`.
+    on_first_pr_list: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 
 impl Default for ForgeState {
@@ -338,6 +348,7 @@ impl Default for ForgeState {
             remote_sha_at_first_ci: None,
             pr_count_at_first_ci: None,
             on_first_ci_hit: None,
+            on_first_pr_list: None,
         }
     }
 }
@@ -382,6 +393,12 @@ async fn start_fake_forge(forge: Forge) -> String {
                 "conclusion": "success",
                 "app": { "id": CI_APP },
             }]),
+            CiMode::Red => json!([{
+                "name": "build",
+                "status": "completed",
+                "conclusion": "failure",
+                "app": { "id": CI_APP },
+            }]),
             CiMode::Pending => json!([{
                 "name": "build",
                 "status": "in_progress",
@@ -396,8 +413,21 @@ async fn start_fake_forge(forge: Forge) -> String {
         State(f): State<Forge>,
         Query(q): Query<ListQuery>,
     ) -> axum::response::Response {
-        let mut st = f.lock().unwrap();
-        st.pr_get_count += 1;
+        let pr_hook = {
+            let mut st = f.lock().unwrap();
+            let is_first = st.pr_get_count == 0;
+            st.pr_get_count += 1;
+            if is_first {
+                st.on_first_pr_list.take()
+            } else {
+                None
+            }
+        };
+        if let Some((hit, resume)) = pr_hook {
+            hit.notify_one();
+            resume.notified().await;
+        }
+        let st = f.lock().unwrap();
         let wanted_head = q
             .head
             .as_deref()
@@ -979,7 +1009,7 @@ async fn emergency_halt_during_ci_wait_cuts_verification_and_resumes_idempotentl
     let s = setup("eval_write", None);
     write_role(
         &s.roles,
-        &role_toml(
+        &role_toml(&format!(
             "[[verifiers]]\n\
              name = \"local-ok\"\n\
              kind = \"command\"\n\
@@ -988,10 +1018,11 @@ async fn emergency_halt_during_ci_wait_cuts_verification_and_resumes_idempotentl
              name = \"ci\"\n\
              kind = \"github_checks\"\n\
              repo = \"acme/api\"\n\
-             timeout_secs = 30\n",
-        ),
+             timeout_secs = {LONG_CI_TIMEOUT_SECS}\n"
+        )),
     );
     let mut cfg = configure_managed_worker(&s, &policies, &repos_dir, &forge_url);
+    cfg.ci_poll_interval = LONG_CI_POLL;
     cfg.halt_poll_interval = Duration::from_millis(50);
     cfg.agent_env.set("FAKE_EVAL_PATH", "cambio.txt");
     cfg.agent_env.set("FAKE_EVAL_TEXT", "parada\n");
@@ -1005,8 +1036,16 @@ async fn emergency_halt_during_ci_wait_cuts_verification_and_resumes_idempotentl
     )
     .await
     .unwrap();
+    let tick_done = Arc::new(Notify::new());
+    let tick_done_watch = Arc::clone(&tick_done);
     let halt_trigger = tokio::spawn(async move {
-        ci_hit.notified().await;
+        let hit = tokio::select! {
+            () = ci_hit.notified() => true,
+            () = tick_done_watch.notified() => false,
+        };
+        if !hit {
+            return false;
+        }
         let mut conn = op_pool.acquire().await.unwrap();
         let outcome = platform_halts::halt(
             &mut conn,
@@ -1018,8 +1057,10 @@ async fn emergency_halt_during_ci_wait_cuts_verification_and_resumes_idempotentl
         .await
         .unwrap();
         assert!(outcome.changed, "la parada tenía que hacer efecto");
+        true
     });
 
+    let started = Instant::now();
     let report1 = w
         .tick()
         .await
@@ -1028,7 +1069,16 @@ async fn emergency_halt_during_ci_wait_cuts_verification_and_resumes_idempotentl
         .into_iter()
         .next()
         .expect("primer reporte");
-    halt_trigger.await.unwrap();
+    let elapsed = started.elapsed();
+    tick_done.notify_one();
+    assert!(
+        halt_trigger.await.unwrap(),
+        "el hito de la primera consulta al CI nunca ocurrió antes de que tick() volviera"
+    );
+    assert!(
+        elapsed < LONG_CI_POLL / 4,
+        "la parada tardó {elapsed:?} (intervalo {LONG_CI_POLL:?}): no cortó la espera cancelable del CI"
+    );
 
     assert_eq!(report1.issue_state, Some(IssueState::Queued));
     assert!(report1.verdict.is_none());
@@ -1128,7 +1178,7 @@ async fn lost_lease_during_ci_wait_aborts_without_recording_verdict(pool: PgPool
     let s = setup("eval_write", None);
     write_role(
         &s.roles,
-        &role_toml(
+        &role_toml(&format!(
             "[[verifiers]]\n\
              name = \"local-ok\"\n\
              kind = \"command\"\n\
@@ -1137,11 +1187,14 @@ async fn lost_lease_during_ci_wait_aborts_without_recording_verdict(pool: PgPool
              name = \"ci\"\n\
              kind = \"github_checks\"\n\
              repo = \"acme/api\"\n\
-             timeout_secs = 30\n",
-        ),
+             timeout_secs = {LONG_CI_TIMEOUT_SECS}\n"
+        )),
     );
     let mut cfg = configure_managed_worker(&s, &policies, &repos_dir, &forge_url);
-    cfg.lease_ttl = Duration::from_secs(1);
+    cfg.ci_poll_interval = LONG_CI_POLL;
+    // Lease holgado para que no venza solo durante escaneo/push/PR; el latido corre cada ttl/3 (3 s)
+    // y detecta la eliminación del lease en una fracción clara de `LONG_CI_WAIT`.
+    cfg.lease_ttl = Duration::from_secs(9);
     cfg.agent_env.set("FAKE_EVAL_PATH", "cambio.txt");
     cfg.agent_env.set("FAKE_EVAL_TEXT", "lease\n");
 
@@ -1149,8 +1202,16 @@ async fn lost_lease_during_ci_wait_aborts_without_recording_verdict(pool: PgPool
     let mut w = build_managed_worker(&pool, cfg, &wrapper).await;
 
     let owner_pool = pool.clone();
+    let tick_done = Arc::new(Notify::new());
+    let tick_done_watch = Arc::clone(&tick_done);
     let steal_lease = tokio::spawn(async move {
-        ci_hit.notified().await;
+        let hit = tokio::select! {
+            () = ci_hit.notified() => true,
+            () = tick_done_watch.notified() => false,
+        };
+        if !hit {
+            return false;
+        }
         let deleted = sqlx::query("DELETE FROM verification_leases")
             .execute(&owner_pool)
             .await
@@ -1160,8 +1221,10 @@ async fn lost_lease_during_ci_wait_aborts_without_recording_verdict(pool: PgPool
             deleted, 1,
             "debía existir exactamente un lease de verificación vivo al entrar al CI"
         );
+        true
     });
 
+    let started = Instant::now();
     let report = w
         .tick()
         .await
@@ -1170,10 +1233,29 @@ async fn lost_lease_during_ci_wait_aborts_without_recording_verdict(pool: PgPool
         .into_iter()
         .next()
         .expect("reporte");
-    steal_lease.await.unwrap();
+    let elapsed = started.elapsed();
+    tick_done.notify_one();
+    let stole = steal_lease.await.unwrap();
     push_task.abort();
 
+    assert!(
+        stole,
+        "el hito de la primera consulta al CI nunca ocurrió antes de que tick() volviera"
+    );
+    assert!(
+        elapsed < LONG_CI_POLL / 4,
+        "la pérdida de lease tardó {elapsed:?} (intervalo {LONG_CI_POLL:?}): no cortó la espera cancelable del CI"
+    );
     assert!(report.lease_lost, "debía marcar lease_lost: {report:?}");
+    let verdict = report.verdict.as_ref().expect("veredicto en el reporte");
+    assert!(
+        !verdict.passed,
+        "veredicto con lease perdido no puede estar en verde: {verdict:?}"
+    );
+    assert!(
+        verdict.reasons().contains(&FailReason::VerificationLost),
+        "el veredicto debía llevar VerificationLost: {verdict:?}"
+    );
     assert!(report.published_commit.is_some());
     assert!(matches!(
         report.published_pr,
@@ -1190,4 +1272,259 @@ async fn lost_lease_during_ci_wait_aborts_without_recording_verdict(pool: PgPool
     let mut conn = app.acquire().await.unwrap();
     let rec = issues::get(&mut conn, issue_id).await.unwrap().unwrap();
     assert_eq!(rec.state, IssueState::Verifying);
+}
+
+/// 9. Lease perdido entre fases (durante `push`/PR, antes de entrar a la fase remota; H1):
+/// el CI no recibe consultas, no se escribe veredicto en la base y `report.verdict` no queda en
+/// verde (`passed == false`, con `FailReason::VerificationLost`).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn lost_lease_between_phases_marks_report_verdict_failed(pool: PgPool) {
+    let tmp = TempDir::new().unwrap();
+    let (bare_remote, _) = init_bare_remote(tmp.path());
+    let wrapper = write_https_git_wrapper(tmp.path(), &bare_remote);
+    let repos_dir = tmp.path().join("mirrors");
+    std::fs::create_dir_all(&repos_dir).unwrap();
+    let policies = temp_policies_granting(PUBLISH_CRED);
+    register_publish_catalog(&pool, PUBLISH_CRED, "acme/api").await;
+
+    let app = app_pool(&pool).await;
+    let issue_id = new_issue_with_repo(
+        &pool,
+        &app,
+        "Lease perdido entre fases",
+        "acme/api",
+        RiskClass::R1,
+    )
+    .await;
+
+    let pr_hit = Arc::new(Notify::new());
+    let pr_resume = Arc::new(Notify::new());
+    let forge = Arc::new(Mutex::new(ForgeState {
+        on_first_pr_list: Some((Arc::clone(&pr_hit), Arc::clone(&pr_resume))),
+        ..ForgeState::default()
+    }));
+    let forge_url = start_fake_forge(Arc::clone(&forge)).await;
+
+    let s = setup("eval_write", None);
+    write_role(
+        &s.roles,
+        &role_toml(
+            "[[verifiers]]\n\
+             name = \"local-ok\"\n\
+             kind = \"command\"\n\
+             run = \"true\"\n\
+             [[verifiers]]\n\
+             name = \"ci\"\n\
+             kind = \"github_checks\"\n\
+             repo = \"acme/api\"\n\
+             timeout_secs = 5\n",
+        ),
+    );
+    let mut cfg = configure_managed_worker(&s, &policies, &repos_dir, &forge_url);
+    cfg.lease_ttl = Duration::from_secs(30);
+    cfg.agent_env.set("FAKE_EVAL_PATH", "cambio.txt");
+    cfg.agent_env.set("FAKE_EVAL_TEXT", "entre fases\n");
+
+    let mut w = build_managed_worker(&pool, cfg, &wrapper).await;
+
+    let owner_pool = pool.clone();
+    let tick_done = Arc::new(Notify::new());
+    let tick_done_watch = Arc::clone(&tick_done);
+    let steal_between_phases = tokio::spawn(async move {
+        let hit = tokio::select! {
+            () = pr_hit.notified() => true,
+            () = tick_done_watch.notified() => false,
+        };
+        if !hit {
+            return false;
+        }
+        let deleted = sqlx::query("DELETE FROM verification_leases")
+            .execute(&owner_pool)
+            .await
+            .unwrap()
+            .rows_affected();
+        assert_eq!(
+            deleted, 1,
+            "debía existir exactamente un lease de verificación vivo durante la apertura del PR"
+        );
+        pr_resume.notify_one();
+        true
+    });
+
+    let report = w
+        .tick()
+        .await
+        .unwrap()
+        .runs
+        .into_iter()
+        .next()
+        .expect("reporte");
+    tick_done.notify_one();
+    assert!(
+        steal_between_phases.await.unwrap(),
+        "el hito de GET /pulls nunca ocurrió antes de que tick() volviera"
+    );
+
+    assert!(report.lease_lost, "debía marcar lease_lost: {report:?}");
+    let verdict = report.verdict.as_ref().expect("veredicto en el reporte");
+    assert!(
+        !verdict.passed,
+        "report.verdict no puede quedar en verde con la fase remota pendiente: {verdict:?}"
+    );
+    assert!(
+        verdict.reasons().contains(&FailReason::VerificationLost),
+        "report.verdict debía incluir VerificationLost: {verdict:?}"
+    );
+    assert_eq!(
+        forge.lock().unwrap().ci_calls,
+        0,
+        "el CI no debe consultarse si el lease se perdió entre fases"
+    );
+    let verifications_count: i64 = sqlx::query_scalar("SELECT count(*) FROM verifications")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(verifications_count, 0);
+    let mut conn = app.acquire().await.unwrap();
+    let rec = issues::get(&mut conn, issue_id).await.unwrap().unwrap();
+    assert_eq!(rec.state, IssueState::Verifying);
+}
+
+/// 10. Caso central (H3): CI en rojo después de publicar → veredicto fallido registrado, issue
+/// de vuelta en la cola con un intento contado y `published_commit` registrado → segundo wake con
+/// un cambio nuevo → `push` avanza la rama, PR #1 reutilizado (cero PR nuevos) → CI en verde →
+/// `done`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn red_ci_after_publish_requeues_and_second_wake_reuses_pr_and_closes_done(pool: PgPool) {
+    let tmp = TempDir::new().unwrap();
+    let (bare_remote, base_sha) = init_bare_remote(tmp.path());
+    let wrapper = write_https_git_wrapper(tmp.path(), &bare_remote);
+    let repos_dir = tmp.path().join("mirrors");
+    std::fs::create_dir_all(&repos_dir).unwrap();
+    let policies = temp_policies_granting(PUBLISH_CRED);
+    register_publish_catalog(&pool, PUBLISH_CRED, "acme/api").await;
+
+    let app = app_pool(&pool).await;
+    let issue_id = new_issue_with_repo(
+        &pool,
+        &app,
+        "CI en rojo y segundo wake",
+        "acme/api",
+        RiskClass::R1,
+    )
+    .await;
+    let branch = issue_branch_name(issue_id);
+
+    let forge = Arc::new(Mutex::new(ForgeState {
+        ci_mode: CiMode::Red,
+        ..ForgeState::default()
+    }));
+    let forge_url = start_fake_forge(Arc::clone(&forge)).await;
+
+    let s = setup("eval_write", None);
+    write_role(
+        &s.roles,
+        &role_toml(
+            "[[verifiers]]\n\
+             name = \"local-ok\"\n\
+             kind = \"command\"\n\
+             run = \"test -f cambio.txt\"\n\
+             [[verifiers]]\n\
+             name = \"ci\"\n\
+             kind = \"github_checks\"\n\
+             repo = \"acme/api\"\n\
+             timeout_secs = 5\n\
+             [[verifiers.required_checks]]\n\
+             name = \"build\"\n\
+             app_id = 15368\n",
+        ),
+    );
+    let mut cfg1 = configure_managed_worker(&s, &policies, &repos_dir, &forge_url);
+    cfg1.agent_env.set("FAKE_EVAL_PATH", "cambio.txt");
+    cfg1.agent_env.set("FAKE_EVAL_TEXT", "primer intento\n");
+
+    let push_task = spawn_agent_push_webhooks(app.clone(), "acme/api".into(), FAKE_PUSH_SHA.into());
+
+    // Wake 1: locales en verde → push + PR #1 → CI en rojo → veredicto fallido, issue a `queued`
+    // con 1 intento contado y `published_commit` registrado en la base.
+    let mut w1 = build_managed_worker(&pool, cfg1.clone(), &wrapper).await;
+    let report1 = w1
+        .tick()
+        .await
+        .unwrap()
+        .runs
+        .into_iter()
+        .next()
+        .expect("reporte wake 1");
+
+    assert_eq!(report1.issue_state, Some(IssueState::Queued), "{report1:?}");
+    let sha1 = report1.published_commit.clone().expect("commit wake 1");
+    assert_ne!(sha1, base_sha);
+    assert_eq!(remote_branch_sha(&bare_remote, &branch), Some(sha1.clone()));
+    assert!(matches!(
+        report1.published_pr,
+        Some(PublishedPr::Created { number: 1, .. })
+    ));
+    let verdict1 = report1.verdict.expect("veredicto wake 1");
+    assert!(!verdict1.passed, "{verdict1:?}");
+    assert_eq!(verdict1.reasons(), vec![FailReason::CiFailed]);
+    {
+        let mut conn = app.acquire().await.unwrap();
+        let rec = issues::get(&mut conn, issue_id).await.unwrap().unwrap();
+        assert_eq!(rec.state, IssueState::Queued);
+        assert_eq!(rec.attempts, 1, "el fallo de CI debe contar un intento");
+    }
+    let db_published_1: Option<String> =
+        sqlx::query_scalar("SELECT published_commit FROM runs WHERE id = $1")
+            .bind(report1.run_id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(db_published_1.as_deref(), Some(sha1.as_str()));
+    let verifications_after_1: i64 = sqlx::query_scalar("SELECT count(*) FROM verifications")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(verifications_after_1, 1);
+
+    // Wake 2: nuevo cambio en la rama + CI en verde → push avanza la rama, PR #1 reutilizado
+    // (cero PR nuevos) → `done`.
+    forge.lock().unwrap().ci_mode = CiMode::Green;
+    let mut cfg2 = cfg1;
+    cfg2.agent_env
+        .set("FAKE_EVAL_TEXT", "segundo intento arreglado\n");
+    let mut w2 = build_managed_worker(&pool, cfg2, &wrapper).await;
+    let report2 = w2
+        .tick()
+        .await
+        .unwrap()
+        .runs
+        .into_iter()
+        .next()
+        .expect("reporte wake 2");
+    push_task.abort();
+
+    assert_eq!(report2.issue_state, Some(IssueState::Done), "{report2:?}");
+    let sha2 = report2.published_commit.clone().expect("commit wake 2");
+    assert_ne!(
+        sha2, sha1,
+        "el segundo wake debía avanzar la rama con un commit nuevo"
+    );
+    assert_eq!(remote_branch_sha(&bare_remote, &branch), Some(sha2.clone()));
+    assert!(
+        matches!(
+            report2.published_pr,
+            Some(PublishedPr::Reused { number: 1, .. })
+        ),
+        "el segundo wake debía reutilizar el PR #1: {:?}",
+        report2.published_pr
+    );
+    let verdict2 = report2.verdict.expect("veredicto wake 2");
+    assert!(verdict2.passed, "{verdict2:?}");
+    let st = forge.lock().unwrap();
+    assert_eq!(st.prs.len(), 1, "no debe crear un segundo PR");
+    assert_eq!(
+        st.pr_post_count, 1,
+        "cero POST /pulls nuevos en el segundo wake"
+    );
 }

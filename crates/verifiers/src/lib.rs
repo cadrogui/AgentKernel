@@ -182,12 +182,13 @@ pub struct Verdict {
 }
 
 impl Verdict {
-    fn from_checks(mut checks: Vec<CheckResult>) -> Self {
-        bound_evidence(&mut checks, MAX_VERDICT_BYTES);
-        Self {
+    fn from_checks(checks: Vec<CheckResult>) -> Self {
+        let mut verdict = Self {
             passed: checks.iter().all(|c| c.passed),
             checks,
-        }
+        };
+        bound_evidence(&mut verdict, MAX_VERDICT_BYTES);
+        verdict
     }
 
     /// Suma un check calculado fuera de la suite (el plan del planner, E8-S4) y recalcula el
@@ -235,10 +236,12 @@ fn json_len(value: &impl Serialize) -> usize {
 }
 
 /// Reemplaza la evidencia más grande por `{"ak_truncated": true, "original_bytes": n}` hasta
-/// que el veredicto entra en `max` (el motivo y el nombre de cada check se conservan).
-fn bound_evidence(checks: &mut [CheckResult], max: usize) {
-    while json_len(&checks) > max {
-        let Some((i, bytes)) = checks
+/// que el veredicto completo (`{"passed":…,"checks":…}`) entra en `max` (el motivo y el nombre
+/// de cada check se conservan).
+fn bound_evidence(verdict: &mut Verdict, max: usize) {
+    while json_len(verdict) > max {
+        let Some((i, bytes)) = verdict
+            .checks
             .iter()
             .enumerate()
             .filter(|(_, c)| c.evidence.get("ak_truncated").is_none())
@@ -247,7 +250,8 @@ fn bound_evidence(checks: &mut [CheckResult], max: usize) {
         else {
             return;
         };
-        checks[i].evidence = serde_json::json!({ "ak_truncated": true, "original_bytes": bytes });
+        verdict.checks[i].evidence =
+            serde_json::json!({ "ak_truncated": true, "original_bytes": bytes });
     }
 }
 
@@ -316,6 +320,12 @@ pub trait Verifier: Send + Sync {
     /// (E8-S8: `github_checks` sin `required_checks` en R2).
     fn check_risk(&self, _risk: RiskClass) -> Option<CheckResult> {
         None
+    }
+
+    /// Indica si el verificador realiza una segunda mirada (`recheck`, E8-S8): `false` por defecto;
+    /// `true` en `diff` y el CI de la forja (`github_checks`, `gitlab_checks`).
+    fn needs_recheck(&self) -> bool {
+        false
     }
 
     /// Segunda mirada cuando ya corrieron todos: lo que el verificador vio pudo cambiar mientras
@@ -516,11 +526,13 @@ impl Suite {
 
     /// Segunda mirada (E8-S8): primero el CI (¿sigue siendo ese el push?) y después los diffs
     /// (¿apareció un push que no compararon?), para que un push que llegó mientras se esperaba
-    /// el CI también pase por el diff.
+    /// el CI también pase por el diff. Si el sandbox se corta antes o durante la segunda mirada,
+    /// todo verificador que estaba en verde pasa a `cancelled` (`VerificationLost`) para fallar
+    /// cerrado.
     async fn run_rechecks(&self, checks: &mut [CheckResult], ctx: &VerifyContext<'_>) {
         for diffs in [false, true] {
             for verifier in &self.verifiers {
-                if (verifier.kind() == "diff") != diffs || ctx.sandbox.is_cancelled() {
+                if !verifier.needs_recheck() || (verifier.kind() == "diff") != diffs {
                     continue;
                 }
                 let Some(idx) = checks
@@ -529,11 +541,20 @@ impl Suite {
                 else {
                     continue;
                 };
+                if ctx.sandbox.is_cancelled() {
+                    if checks[idx].passed {
+                        checks[idx] = cancelled(verifier.name(), verifier.kind());
+                    }
+                    continue;
+                }
                 let result = std::mem::replace(
                     &mut checks[idx],
                     CheckResult::pass("", "", serde_json::Value::Null),
                 );
                 let mut rechecked = verifier.recheck(result, ctx).await;
+                if ctx.sandbox.is_cancelled() && rechecked.passed {
+                    rechecked = cancelled(verifier.name(), verifier.kind());
+                }
                 redact_json(&mut rechecked.evidence, ctx.sandbox);
                 checks[idx] = rechecked;
             }
@@ -547,7 +568,7 @@ impl Suite {
     ///
     /// Si la suite no tiene verificadores remotos o si la fase local ya falló, ejecuta también la
     /// segunda mirada (`recheck`) al final de esta fase; en caso contrario, queda para el final de
-    /// [`Self::run_remote`].
+    /// [`Self::run_remote`]. Con el sandbox cortado nunca devuelve `passed: true`.
     pub async fn run_local(&self, outcome: &RunOutcome, ctx: &VerifyContext<'_>) -> Verdict {
         let failed_run = match outcome {
             RunOutcome::Failed(kind) => Some(kind.reason().to_owned()),
@@ -570,6 +591,9 @@ impl Suite {
                     FailReason::Unverifiable,
                     serde_json::json!({ "outcome": "max_turns" }),
                 )]),
+                _ if ctx.sandbox.is_cancelled() => {
+                    Verdict::from_checks(vec![cancelled("suite", "suite")])
+                }
                 _ => Verdict::from_checks(Vec::new()),
             };
         }
@@ -602,13 +626,26 @@ impl Suite {
                     checks.push(result);
                 }
                 VerifyPhase::Remote => {
-                    // `check_risk` se evalúa también para remotos en fase local para fallar antes
-                    // de escanear o publicar si el verificador no alcanza para la clase de riesgo.
-                    if !ctx.sandbox.is_cancelled()
-                        && let Some(result) = verifier.check_risk(self.risk)
-                    {
+                    // `check_risk` es puro: se evalúa siempre para remotos en fase local para
+                    // fallar antes de escanear o publicar si el verificador no alcanza para la
+                    // clase de riesgo.
+                    if let Some(result) = verifier.check_risk(self.risk) {
                         checks.push(result);
                     }
+                }
+            }
+        }
+        if ctx.sandbox.is_cancelled() {
+            for verifier in self
+                .verifiers
+                .iter()
+                .filter(|v| v.phase() == VerifyPhase::Remote)
+            {
+                let already = checks
+                    .iter()
+                    .any(|c| c.name == verifier.name() && c.kind == verifier.kind());
+                if !already {
+                    checks.push(cancelled(verifier.name(), verifier.kind()));
                 }
             }
         }
@@ -626,15 +663,28 @@ impl Suite {
                 "verificador"
             );
         }
-        Verdict::from_checks(checks)
+        let verdict = Verdict::from_checks(checks);
+        if ctx.sandbox.is_cancelled() && verdict.passed {
+            verdict.with_check(cancelled("suite", "suite"))
+        } else {
+            verdict
+        }
     }
 
     /// Fase remota (T-18a, ADR-0074 §5.1): recibe el veredicto acumulado (tras fase local y, si
     /// aplica, escaneo y publicación), corre los verificadores remotos en orden y ejecuta la
-    /// segunda mirada (`recheck`, primero CI y después `diff`) una sola vez al final.
+    /// segunda mirada (`recheck`, primero CI y después `diff`) una sola vez al final. Con el
+    /// sandbox cortado nunca devuelve `passed: true`.
     pub async fn run_remote(&self, verdict: Verdict, ctx: &VerifyContext<'_>) -> Verdict {
-        if !verdict.passed || !self.has_remote() {
+        if !verdict.passed {
             return verdict;
+        }
+        if !self.has_remote() {
+            return if ctx.sandbox.is_cancelled() {
+                verdict.with_check(cancelled("suite", "suite"))
+            } else {
+                verdict
+            };
         }
         let mut checks = verdict.checks;
         let first_remote = checks.len();
@@ -663,7 +713,12 @@ impl Suite {
                 "verificador"
             );
         }
-        Verdict::from_checks(checks)
+        let verdict = Verdict::from_checks(checks);
+        if ctx.sandbox.is_cancelled() && verdict.passed {
+            verdict.with_check(cancelled("suite", "suite"))
+        } else {
+            verdict
+        }
     }
 
     /// Composición de ambas fases: corre la fase local y, solo si pasó y hay verificadores
@@ -675,5 +730,43 @@ impl Suite {
         } else {
             local
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// T-18a (H5): `bound_evidence` mide el veredicto completo (incluida la envoltura
+    /// `{"passed":…,"checks":…}`), de modo que el JSON final nunca supera `MAX_VERDICT_BYTES`.
+    #[test]
+    fn bound_evidence_counts_verdict_envelope() {
+        let probe = vec![CheckResult::pass(
+            "big",
+            "command",
+            serde_json::json!({ "stdout": "" }),
+        )];
+        let base_checks_len = json_len(&probe);
+        // Elegimos un relleno tal que la lista `checks` sola entra por 5 bytes en
+        // `MAX_VERDICT_BYTES`, pero el `Verdict` completo (envoltura de 26 bytes) lo supera.
+        let pad_len = MAX_VERDICT_BYTES - base_checks_len - 5;
+        let checks = vec![CheckResult::pass(
+            "big",
+            "command",
+            serde_json::json!({ "stdout": "a".repeat(pad_len) }),
+        )];
+        assert!(json_len(&checks) <= MAX_VERDICT_BYTES);
+        let verdict = Verdict::from_checks(checks);
+        let serialized_len = serde_json::to_vec(&verdict).unwrap().len();
+        let json_str_len = verdict.to_json().to_string().len();
+        assert!(
+            serialized_len <= MAX_VERDICT_BYTES,
+            "veredicto serializado superó MAX_VERDICT_BYTES: {serialized_len} > {MAX_VERDICT_BYTES}"
+        );
+        assert!(
+            json_str_len <= MAX_VERDICT_BYTES,
+            "Verdict::to_json superó MAX_VERDICT_BYTES: {json_str_len} > {MAX_VERDICT_BYTES}"
+        );
+        assert_eq!(verdict.checks[0].evidence["ak_truncated"], true);
     }
 }

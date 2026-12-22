@@ -299,6 +299,10 @@ impl Verifier for ForgeChecks {
         })
     }
 
+    fn needs_recheck(&self) -> bool {
+        true
+    }
+
     /// Antes de declarar verde se vuelve a consultar el push (E8-S8, D3): si cambió de commit o
     /// apareció otra rama mientras se esperaba el CI, el verde es de otro commit.
     fn recheck<'a>(

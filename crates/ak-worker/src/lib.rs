@@ -3386,6 +3386,14 @@ impl Worker {
                     issue_id = %lease.issue_id,
                     "verificación interrumpida por pérdida de lease"
                 );
+                if verdict.passed {
+                    verdict = verdict.with_check(ak_verifiers::CheckResult::fail(
+                        "verification",
+                        "verification",
+                        ak_verifiers::FailReason::VerificationLost,
+                        serde_json::json!({ "error": "cancelled" }),
+                    ));
+                }
                 report.lease_lost = true;
                 report.verdict = Some(verdict);
                 return Ok(report);
