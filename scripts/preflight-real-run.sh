@@ -4,6 +4,7 @@
 set -euo pipefail
 
 image="${AK_SANDBOX_IMAGE:-ak-sandbox:dev}"
+cli_bin="${AK_CLAUDE_BIN:-/usr/local/bin/claude}"
 network="${AK_SANDBOX_NETWORK:-ak-sandbox}"
 proxy="${network}-egress"
 roles_dir="${AK_ROLES_DIR:-roles}"
@@ -32,6 +33,51 @@ if docker info >/dev/null 2>&1; then
     docker_ok=1
     if docker image inspect "$image" >/dev/null 2>&1; then
         ok "docker responde y existe la imagen ${image}"
+        nodump_out=""
+        if nodump_out="$(docker run --rm --network none --user agent "$image" perl -e '
+            my $bin = $ARGV[0];
+            my @st = stat($bin);
+            if (!@st) {
+                print "PERMS=FAIL:stat($bin) falló: $!\n";
+            } else {
+                my $mode = $st[2] & 07777;
+                my ($uid, $gid) = @st[4, 5];
+                if ($mode == 0711 && $uid == 0 && $gid == 0) {
+                    print "PERMS=OK\n";
+                } else {
+                    printf "PERMS=FAIL:modo %04o dueño %d:%d (esperado 0711 0:0)\n", $mode, $uid, $gid;
+                }
+            }
+            if (open(my $fh, "<", "/proc/sys/fs/suid_dumpable")) {
+                my $v = <$fh> // "";
+                close $fh;
+                chomp $v;
+                if ($v eq "0") {
+                    print "SUID=OK\n";
+                } else {
+                    print "SUID=FAIL:fs.suid_dumpable=$v (esperado 0)\n";
+                }
+            } else {
+                print "SUID=FAIL:no se pudo leer /proc/sys/fs/suid_dumpable: $!\n";
+            }
+        ' -- "$cli_bin" 2>&1)"; then
+            perms_line="$(printf '%s\n' "$nodump_out" | sed -n 's/^PERMS=//p' | head -n 1)"
+            suid_line="$(printf '%s\n' "$nodump_out" | sed -n 's/^SUID=//p' | head -n 1)"
+            if [ "$perms_line" = "OK" ] && [ "$suid_line" = "OK" ]; then
+                ok "binario ${cli_bin} en ${image} es 0711 root:root y fs.suid_dumpable=0"
+            else
+                if [ "$perms_line" != "OK" ]; then
+                    perms_detail="${perms_line#FAIL:}"
+                    missing "binario ${cli_bin} en ${image} no es 0711 root:root (${perms_detail:-salida inesperada}; reconstruí la imagen con 'just sandbox-build')"
+                fi
+                if [ "$suid_line" != "OK" ]; then
+                    suid_detail="${suid_line#FAIL:}"
+                    missing "fs.suid_dumpable en ${image} no vale 0 (${suid_detail:-salida inesperada}; ajustá fs.suid_dumpable=0 en el kernel del host Docker)"
+                fi
+            fi
+        else
+            missing "no se pudo comprobar ${cli_bin} y fs.suid_dumpable en ${image} (reconstruí la imagen con 'just sandbox-build')"
+        fi
     else
         missing "imagen Docker ${image} (corre 'just sandbox-build')"
     fi

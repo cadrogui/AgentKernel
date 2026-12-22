@@ -1402,7 +1402,7 @@ mod tests {
     #[test]
     fn cli_non_dumpable_command_runs_isolated_without_network_or_secrets() {
         let cmd = launcher(Some("http://proxy:3128"))
-            .cli_non_dumpable_command(Path::new("/usr/local/bin/claude"))
+            .cli_non_dumpable_command(Path::new("/opt/otra/claude"))
             .unwrap();
         let args = args_of(&cmd);
         let joined = args.join(" ");
@@ -1411,6 +1411,7 @@ mod tests {
             "--user agent",
             "--cap-drop ALL",
             "--security-opt no-new-privileges",
+            "--security-opt seccomp=",
             "--ulimit core=0",
             "--network none",
             "ak-sandbox:dev perl -e",
@@ -1418,8 +1419,9 @@ mod tests {
             assert!(joined.contains(expected), "{expected}: {joined}");
         }
         assert_eq!(
-            args.last().map(String::as_str),
-            Some("/usr/local/bin/claude")
+            &args[args.len() - 2..],
+            ["--", "/opt/otra/claude"],
+            "se esperaba el separador -- seguido de la ruta pasada: {args:?}"
         );
         assert!(!joined.contains("HTTPS_PROXY"), "{joined}");
         assert!(!joined.contains(OAUTH_RELAY_ENV), "{joined}");

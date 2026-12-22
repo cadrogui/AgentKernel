@@ -159,7 +159,7 @@ Para sacar `CLAUDE_CODE_OAUTH_TOKEN` del entorno de las herramientas (H15, ADR-0
 - Que en tiempo de ejecución ni las herramientas `Bash` ni los hooks `PreToolUse` reciban el token ni vean FD 3 abierto (inspeccionado desde el host con `docker exec` mientras el contenedor vive).
 - Que una sesión completa `claude -p` (o `--resume`) no escriba el token ni derivados en `$HOME/.claude/projects/.../*.jsonl`, `$HOME/.claude/shell-snapshots/` ni `$HOME/.claude.json`.
 
-**Regla en bumps de versión (L-001):** en cada bump de `infra/versions.toml`, comprobar junto con las flags ocultas (`--system-prompt-file`, `--append-system-prompt-file`, `--max-turns`, `--system-prompt-snapshot`): (1) el contrato del descriptor `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR=3` sobre `socketpair` (positivo y negativo, nunca en `--help`), y (2) el arranque y la protección no volcable con `/usr/local/bin/claude` en modo `0711 root:root` (`just sandbox-verify`, sección 6, ADR-0078 §11).
+**Regla en bumps de versión (L-001):** en cada bump de `infra/versions.toml`, comprobar junto con las flags ocultas (`--system-prompt-file`, `--append-system-prompt-file`, `--max-turns`, `--system-prompt-snapshot`): (1) el contrato del descriptor `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR=3` sobre `socketpair` (positivo y negativo, nunca en `--help`), (2) el arranque y la protección no volcable con `/usr/local/bin/claude` en modo `0711 root:root`, y (3) que la CLI no cargue `bunfig.toml` (`preload`) ni `.env`/`.env.local` del directorio de trabajo (`just sandbox-verify`, sección 6, ADR-0078 §11, L-1034).
 
 ## Qué no controla la plataforma con este arnés
 

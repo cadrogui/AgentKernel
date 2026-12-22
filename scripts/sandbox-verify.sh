@@ -10,11 +10,13 @@
 #      como agent (L-013);
 #   5. toolchain de C: como agent y sin red, make y cc responden --version y
 #      compilan, enlazan (-lm -lpthread) y corren un programa C mínimo (T-04);
-#   6. contrato de descriptor OAuth y binario no volcable (ADR-0078 §1b, §11):
-#      auth status --json por socketpair en FD 3 (positivo y negativo),
-#      /usr/local/bin/claude en 0711 root:root, fs.suid_dumpable = 0, prueba
-#      negativa real sobre /proc/<pid>/{mem,environ,fd} (EACCES) y control
-#      positivo sobre un binario legible (L-1031).
+#   6. contrato de descriptor OAuth, binario no volcable y aislamiento de cwd
+#      (ADR-0078 §1b, §11): auth status --json por socketpair en FD 3 (positivo
+#      y negativo), /usr/local/bin/claude en 0711 root:root, fs.suid_dumpable = 0,
+#      prueba negativa real sobre /proc/<pid>/{mem,environ,fd} (EACCES), control
+#      positivo sobre un binario legible (L-1031), y comprobación de que la CLI
+#      no carga bunfig.toml (preload) ni .env/.env.local del directorio de trabajo
+#      (con control positivo del observable).
 # Al terminar borra las imágenes <prefijo>-a y <prefijo>-b (AK_SANDBOX_VERIFY_PREFIX).
 # Requiere docker y gitleaks en el host. Compatible con bash 3.2 (L-009).
 set -euo pipefail
@@ -265,6 +267,7 @@ docker run --rm --network none "$tag_a" perl -e '
   use strict;
   use warnings;
   use Fcntl qw(F_GETFD F_SETFD FD_CLOEXEC);
+  use File::Temp qw(tempdir);
   use JSON::PP qw(decode_json);
   use POSIX ();
   use Socket;
@@ -463,7 +466,7 @@ docker run --rm --network none "$tag_a" perl -e '
       print "FAIL prueba_negativa: $detail\n";
   }
 
-  # 6.5 Control positivo (L-1031): la misma sonda contra un binario legible (0755) sí abre mem.
+  # 6.5 Control positivo (L-1031): la misma sonda contra un binario legible (0755) sí abre mem, environ y fd.
   my $sleep_bin = -x "/usr/bin/sleep" ? "/usr/bin/sleep" : "/bin/sleep";
   my ($ctrl_ok, $ctrl_res) = probe_proc_access(
       $sleep_bin,
@@ -471,13 +474,102 @@ docker run --rm --network none "$tag_a" perl -e '
       qr/\A\Q$sleep_bin\E\x0030\x00\z/,
       0,
   );
-  if ($ctrl_ok && $ctrl_res->{mem} eq "OPEN") {
-      print "OK control_positivo: binario legible ($sleep_bin) -> mem=OPEN\n";
+  if ($ctrl_ok && $ctrl_res->{mem} eq "OPEN" && $ctrl_res->{environ} eq "OPEN" && $ctrl_res->{fd} eq "OPEN") {
+      print "OK control_positivo: binario legible ($sleep_bin) -> mem=OPEN, environ=OPEN, fd=OPEN\n";
   } else {
       my $detail = ref($ctrl_res) eq "HASH"
           ? "mem=$ctrl_res->{mem}, environ=$ctrl_res->{environ}, fd=$ctrl_res->{fd}"
           : $ctrl_res;
       print "FAIL control_positivo: $detail\n";
+  }
+
+  sub run_cli_in_dir {
+      my ($dir, $extra_env, @args) = @_;
+      pipe(my $out_r, my $out_w) or die "pipe: $!";
+      my $pid = fork();
+      die "fork: $!" unless defined $pid;
+      if (!$pid) {
+          close $out_r;
+          open(STDOUT, ">&", $out_w) or POSIX::_exit(127);
+          open(STDERR, ">", "/dev/null");
+          open(STDIN, "<", "/dev/null");
+          close $out_w;
+          chdir $dir or POSIX::_exit(126);
+          delete $ENV{ANTHROPIC_API_KEY};
+          delete $ENV{CLAUDE_CODE_OAUTH_TOKEN};
+          delete $ENV{CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR};
+          if (ref($extra_env) eq "HASH") {
+              for my $k (keys %$extra_env) {
+                  $ENV{$k} = $extra_env->{$k};
+              }
+          }
+          exec { $cli } $cli, @args or POSIX::_exit(127);
+      }
+      close $out_w;
+      local $/;
+      my $stdout = <$out_r> // "";
+      close $out_r;
+      waitpid($pid, 0);
+      my $rc = ($? & 127) ? (128 + ($? & 127)) : ($? >> 8);
+      return ($rc, $stdout);
+  }
+
+  # 6.6 La CLI (ejecutable Bun) no debe cargar bunfig.toml con preload del directorio de trabajo.
+  my $d_bun = tempdir(CLEANUP => 1);
+  open(my $js_fh, ">", "$d_bun/preload.js") or die "write preload.js: $!";
+  print $js_fh "require(\"fs\").writeFileSync(\"$d_bun/marca-preload\", \"cargado\");\n";
+  close $js_fh;
+  open(my $bf_fh, ">", "$d_bun/bunfig.toml") or die "write bunfig.toml: $!";
+  print $bf_fh "preload = [\"./preload.js\"]\n";
+  close $bf_fh;
+  my ($bv_rc, undef) = run_cli_in_dir($d_bun, undef, "--version");
+  my $bv_hit = -e "$d_bun/marca-preload" ? 1 : 0;
+  unlink "$d_bun/marca-preload";
+  my ($ba_rc, undef) = run_cli_in_dir($d_bun, undef, "auth", "status", "--json");
+  my $ba_hit = -e "$d_bun/marca-preload" ? 1 : 0;
+  if ($bv_rc == 0 && !$bv_hit && !$ba_hit) {
+      print "OK bunfig_preload: --version (rc=$bv_rc) y auth status (rc=$ba_rc) no ejecutaron preload de bunfig.toml\n";
+  } else {
+      print "FAIL bunfig_preload: version_rc=$bv_rc version_hit=$bv_hit auth_rc=$ba_rc auth_hit=$ba_hit\n";
+  }
+
+  # 6.7 La CLI no debe cargar .env ni .env.local del directorio de trabajo.
+  my $fake_api_key = "ak-verify-dotenv-probe-0123456789";
+  my $d_env = tempdir(CLEANUP => 1);
+  open(my $e1, ">", "$d_env/.env") or die "write .env: $!";
+  print $e1 "ANTHROPIC_API_KEY=$fake_api_key\n";
+  close $e1;
+  my ($e1_rc, $e1_out) = run_cli_in_dir($d_env, undef, "auth", "status", "--json");
+  my $e1_json = eval { decode_json($e1_out) };
+
+  my $d_env_local = tempdir(CLEANUP => 1);
+  open(my $e2, ">", "$d_env_local/.env.local") or die "write .env.local: $!";
+  print $e2 "ANTHROPIC_API_KEY=$fake_api_key\n";
+  close $e2;
+  my ($e2_rc, $e2_out) = run_cli_in_dir($d_env_local, undef, "auth", "status", "--json");
+  my $e2_json = eval { decode_json($e2_out) };
+
+  if ($e1_rc != 0 && ref($e1_json) eq "HASH" && !$e1_json->{loggedIn}
+      && $e2_rc != 0 && ref($e2_json) eq "HASH" && !$e2_json->{loggedIn}) {
+      print "OK dotenv_cwd: .env (rc=$e1_rc) y .env.local (rc=$e2_rc) no inyectaron ANTHROPIC_API_KEY (loggedIn=false)\n";
+  } else {
+      print "FAIL dotenv_cwd: .env rc=$e1_rc out=$e1_out | .env.local rc=$e2_rc out=$e2_out\n";
+  }
+
+  # 6.8 Control positivo del observable (L-1031): la misma clave por el entorno sí se ve.
+  my $d_ctrl = tempdir(CLEANUP => 1);
+  my ($ec_rc, $ec_out) = run_cli_in_dir(
+      $d_ctrl,
+      { ANTHROPIC_API_KEY => $fake_api_key },
+      "auth",
+      "status",
+      "--json",
+  );
+  my $ec_json = eval { decode_json($ec_out) };
+  if ($ec_rc == 0 && ref($ec_json) eq "HASH" && $ec_json->{loggedIn} && ($ec_json->{authMethod} // "") eq "api_key") {
+      print "OK dotenv_control_positivo: ANTHROPIC_API_KEY por entorno -> rc=0, loggedIn=true, authMethod=api_key\n";
+  } else {
+      print "FAIL dotenv_control_positivo: rc=$ec_rc salida=$ec_out\n";
   }
 ' >"$work/oauth-nodump.txt"
 while IFS= read -r line; do
@@ -486,7 +578,7 @@ while IFS= read -r line; do
     "FAIL "*) ko "${line#FAIL }" ;;
   esac
 done <"$work/oauth-nodump.txt"
-if [ "$(grep -c '^OK ' "$work/oauth-nodump.txt" || true)" -ne 6 ] && [ "$fail" -eq 0 ]; then
+if [ "$(grep -c '^OK ' "$work/oauth-nodump.txt" || true)" -ne 9 ] && [ "$fail" -eq 0 ]; then
   ko "sección 6 incompleta: $(cat "$work/oauth-nodump.txt")"
 fi
 

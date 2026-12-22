@@ -167,7 +167,7 @@ Cada corrida pasa por una pila fija sobre el perfil (`ak_drivers::ExecutionStack
 
 Con `AK_SANDBOX=docker` cada corrida es un contenedor `ak-run-<run_id>` de la imagen de E0-S6, como usuario `agent` (uid 10001), con `--cpus`, `--memory` (sin swap), `--pids-limit`, `--cap-drop ALL`, `no-new-privileges` y sin red (`--network none`) o en una red interna cuya única salida es un proxy con lista blanca. Solo el `cwd` de la corrida (en `/workspace`) y su `input/` (en `/ak`, de solo lectura) están montados; el spool y el `HOME` del worker quedan fuera. `AK_CLAUDE_BIN` es la ruta dentro de la imagen (`/usr/local/bin/claude`). El tope de tiempo y la cancelación hacen `docker kill`; un OOM termina la corrida `failed` con motivo `oom` (`runs.driver_outcome`). El reconciliador elimina los contenedores propios (etiqueta `ak.owner`) sin corrida viva.
 
-- `just sandbox-test-image`: imagen de test `ak-sandbox-test:dev` (la base más el `claude` FALSO en `/opt/fake-claude`).
+- `just sandbox-test-image`: imagen de test `ak-sandbox-test:dev` (la base más el `claude` FALSO en `/opt/fake-claude`). Solo construye la imagen base si no existe; después de cualquier cambio en `infra/sandbox/Dockerfile`, reconstruí primero la base con `just sandbox-build` antes de correr `just test-sandbox`.
 - `just demo-docker`: el demo con cada corrida en su contenedor (claude FALSO, sin red).
 - `just test-sandbox`: tests con Docker real (contenedor, OOM, timeout, red, proxy, reconciliador con 5 workers muertos).
 - `just sandbox-net [up|down] [red]`: red interna `ak-sandbox` y proxy `ak-sandbox-egress` (tinyproxy, `infra/egress/allowlist`). Usarla con `AK_SANDBOX_NETWORK=ak-sandbox AK_SANDBOX_PROXY=http://ak-sandbox-egress:3128`.
