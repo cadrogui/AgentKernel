@@ -978,4 +978,13 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - Sin archivos protegidos ni migraciones. `LEARNINGS.md`: L-1021. Decisiones y bordes anotados en H65.
   - 16 tests nuevos entre las dos rondas. Validación del coordinador: lint y lint-arch en verde, `just test` 1561 pasados, 0 fallados, 47 ignorados; `just test-sandbox` 46 pasados, 0 fallados; cinco binarios con carreras en bucle sin fallas.
   - Observación sin tarea: falta un índice sobre el commit publicado en `runs`; con el volumen actual no hace falta.
-- **Etapa 3, lo que sigue:** T-18c (el issue espera el desenlace de su PR; primero el diseño, ADR-0077), T-19 (repos permitidos en el ingress).
+- **T-18c, diseño: el issue espera el desenlace de su PR (ADR-0077; Gemini 4 Neon medio en dos rondas; decidió el coordinador con una segunda mirada de Gemini 4 Carbon; 2026-12-22):** commits `e08334c` y `93f4e51`, merge `83cf899`. Solo documento.
+  - Decisión: estado propio del issue, `awaiting_pr`, con una tabla chica (`pr_watches`) que observa el cierre del PR. Se descartó reutilizar la maquinaria del merge autónomo para no tocar sus guardas.
+  - Cierre: PR mergeado por una persona → `done`; cerrado sin mergear → `blocked` (reabrible); cerrado, reabierto y mergeado → `done` sin correr nada.
+  - Wake: una revisión con cambios pedidos, un comentario o un CI fallido devuelven el issue a la cola, sobre la misma rama y el mismo PR. Solo despiertan los autores de confianza del repo (dueño, miembro o colaborador, y que no sea bot); el resto se anota.
+  - Los comentarios sobre líneas del diff entran al contexto del agente desde el primer día (hoy se descartan).
+  - Topes: 5 vueltas de revisión por issue; 5 minutos de agrupación antes de cada wake; aviso único de PR sin atender a los 3 días; nunca se bloquea solo por tiempo.
+  - Cambios pedidos por la revisión e incorporados: quién puede despertar; guardas en la base para que un issue no se cierre con el merge de otro PR ni se salte el tope; detectar el merge antes de lanzar y antes de publicar, para no abrir un segundo PR; estados "vivos" de la planificación; intervalo medido desde el primer comentario de cada tanda.
+  - Plan de implementación en cuatro tareas: T-18c-1 (dominio, migraciones y contratos), T-18c-2 (ingress y reglas de ruteo, archivo protegido), T-18c-3 (store y scheduler), T-18c-4 (enganche en el worker).
+  - Requisito de despliegue y valores ajustables anotados en H66.
+- **Etapa 3, lo que sigue:** T-19 (repos permitidos en el ingress), T-18c-1 a T-18c-4 (implementación de ADR-0077).
