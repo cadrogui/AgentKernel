@@ -131,10 +131,10 @@ impl OwnLoopConfig {
 
     pub fn validate(&self) -> Result<(), String> {
         if !api_url_allowed(&self.api_url) {
-            return Err(format!(
-                "api_url {:?}: tiene que ser https://, o http:// a 127.0.0.1, localhost o [::1]",
-                self.api_url
-            ));
+            return Err(
+                "api_url inválida: tiene que ser https://, o http:// a 127.0.0.1, localhost o [::1] sin credenciales ni espacios"
+                    .into(),
+            );
         }
         if !(1..=128_000).contains(&self.max_tokens) {
             return Err("max_tokens fuera de 1..=128000".into());
@@ -899,6 +899,15 @@ mod tests {
             )
             .is_err()
         );
+        let leaky_url = "https://usuario-secreto:clave-secreta-123@api.anthropic.com";
+        let err = OwnLoopConfig::from_toml_str(&format!(
+            "[own_loop]\nenabled = true\napi_url = {leaky_url:?}\n"
+        ))
+        .unwrap_err();
+        assert!(err.contains("api_url"), "{err}");
+        for leaked in [leaky_url, "usuario-secreto", "clave-secreta-123"] {
+            assert!(!err.contains(leaked), "error filtró {leaked}: {err}");
+        }
         assert!(OwnLoopConfig::from_toml_str("[own_loop]\nmax_tokens = 0\n").is_err());
         assert!(OwnLoopConfig::from_toml_str("[own_loop]\nnope = 1\n").is_err());
         assert!(

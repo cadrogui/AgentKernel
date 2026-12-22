@@ -422,7 +422,7 @@ pub fn parse_role(src: &str, origin: &str) -> Result<Vec<VerifierSpec>, SpecErro
                 }
                 if !is_https_url(server) {
                     return Err(invalid(format!(
-                        "{name}: server {server:?} tiene que ser https://host[:puerto][/ruta]"
+                        "{name}: server tiene que ser https://host[:puerto][/ruta]"
                     )));
                 }
                 if let Some(ca) = ca_data
@@ -941,5 +941,27 @@ name = "p"
         assert!(is_safe_path(".github/workflows/ci.yml"));
         assert!(!is_safe_path(".git"));
         assert!(!is_safe_path(".home"));
+    }
+
+    #[test]
+    fn canary_invalid_server_error_never_leaks_value_or_credentials() {
+        let bad = "https://usuario-secreto:clave-secreta-123@k8s.example:6443";
+        let src = format!(
+            "[[verifiers]]\nname = \"canary\"\nkind = \"canary\"\nnamespace = \"prod\"\n\
+             deployment = \"api\"\nserver = {bad:?}\ncredential = \"k8s-prod\"\n\
+             window_secs = 600\n\
+             slo = [{{ name = \"errors\", query = \"sum(rate(x[1m]))\", max = 0.01 }}]\n"
+        );
+        let err = parse_role(&src, "sre.toml").unwrap_err();
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        assert!(display.contains("server"), "{display}");
+        for leaked in [bad, "usuario-secreto", "clave-secreta-123"] {
+            assert!(
+                !display.contains(leaked),
+                "Display filtró {leaked}: {display}"
+            );
+            assert!(!debug.contains(leaked), "Debug filtró {leaked}: {debug}");
+        }
     }
 }

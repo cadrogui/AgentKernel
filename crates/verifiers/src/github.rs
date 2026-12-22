@@ -65,7 +65,9 @@ pub struct GithubApi {
 
 impl GithubApi {
     pub fn new(base_url: &str, token: Option<String>) -> Result<Self, String> {
+        crate::forge::validate_base_url(base_url)?;
         let client = reqwest::Client::builder()
+            .no_proxy()
             .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .user_agent("agentkernel-verifiers")
@@ -583,5 +585,17 @@ mod tests {
         let mut forged_red = forged;
         forged_red.conclusion = Some("failure".into());
         assert!(matches!(assess(&[forged_red], &required), Ci::Red(_)));
+    }
+
+    #[test]
+    fn github_api_validates_base_url_without_leaking_credentials() {
+        assert!(GithubApi::new("https://api.github.com", None).is_ok());
+        assert!(GithubApi::new("http://127.0.0.1:8080", None).is_ok());
+        assert!(GithubApi::new("http://api.github.com", None).is_err());
+        let bad = "https://usuario-secreto:clave-secreta-123@api.github.com";
+        let err = GithubApi::new(bad, None).err().unwrap();
+        for leaked in [bad, "usuario-secreto", "clave-secreta-123"] {
+            assert!(!err.contains(leaked), "error filtró {leaked}: {err}");
+        }
     }
 }

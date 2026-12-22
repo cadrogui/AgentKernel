@@ -717,8 +717,16 @@ impl WorkerConfig {
                 url
             },
             github_token: get("AK_GITHUB_TOKEN"),
-            gitlab_api_url: get("AK_GITLAB_API_URL")
-                .unwrap_or_else(|| "https://gitlab.com/api/v4".to_owned()),
+            gitlab_api_url: {
+                let url = get("AK_GITLAB_API_URL")
+                    .unwrap_or_else(|| "https://gitlab.com/api/v4".to_owned());
+                if ak_verifiers::forge::validate_base_url(&url).is_err() {
+                    return Err(ConfigError::InvalidUrl {
+                        name: "AK_GITLAB_API_URL",
+                    });
+                }
+                url
+            },
             gitlab_token: get("AK_GITLAB_TOKEN"),
             ci_poll_interval: Duration::from_secs(positive("AK_CI_POLL_SECS", 15)?),
             github_self_app_ids: match get("AK_GITHUB_SELF_APP_IDS") {
@@ -1945,6 +1953,69 @@ mod repo_mirror_config_tests {
                 err,
                 ConfigError::InvalidUrl {
                     name: "AK_GITHUB_API_URL",
+                },
+                "esperaba InvalidUrl para {bad:?}, obtuve {err:?}"
+            );
+            let display = err.to_string();
+            let debug = format!("{err:?}");
+            assert!(
+                !display.contains(bad),
+                "Display no debe filtrar la URL: {display}"
+            );
+            assert!(
+                !debug.contains(bad),
+                "Debug no debe filtrar la URL: {debug}"
+            );
+            for secret in ["usuario-secreto", "clave-secreta-123", "secreto-query"] {
+                assert!(
+                    !display.contains(secret),
+                    "Display filtró {secret}: {display}"
+                );
+                assert!(!debug.contains(secret), "Debug filtró {secret}: {debug}");
+            }
+        }
+    }
+
+    #[test]
+    fn gitlab_api_url_validation_rejects_non_loopback_http_and_malformed_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let policies_dir = dir.path().join("policies");
+        std::fs::create_dir_all(&policies_dir).unwrap();
+        let policies_str = policies_dir.to_str().unwrap();
+
+        for good in [
+            "https://gitlab.com/api/v4",
+            "https://gitlab.example.com/api/v4",
+            "http://127.0.0.1:8080/api/v4",
+            "http://localhost:8080/api/v4",
+            "http://[::1]:8080/api/v4",
+        ] {
+            let cfg = WorkerConfig::from_lookup(lookup(&base_vars(
+                policies_str,
+                &[("AK_GITLAB_API_URL", good)],
+            )))
+            .unwrap();
+            assert_eq!(cfg.gitlab_api_url, good);
+        }
+
+        for bad in [
+            "http://gitlab.com/api/v4",
+            "http://10.0.0.1:8080/api/v4",
+            "https://usuario-secreto:clave-secreta-123@gitlab.com/api/v4",
+            "https://gitlab.com/api/v4?token=secreto-query",
+            "https://gitlab.com/api/v4#frag",
+            "https://gitlab.com/api/v4 con espacio",
+        ] {
+            let err = WorkerConfig::from_lookup(lookup(&base_vars(
+                policies_str,
+                &[("AK_GITLAB_API_URL", bad)],
+            )))
+            .err()
+            .unwrap();
+            assert_eq!(
+                err,
+                ConfigError::InvalidUrl {
+                    name: "AK_GITLAB_API_URL",
                 },
                 "esperaba InvalidUrl para {bad:?}, obtuve {err:?}"
             );

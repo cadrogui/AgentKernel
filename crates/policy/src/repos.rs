@@ -88,7 +88,9 @@ impl RepoRegistry {
                 )));
             }
             let origin = parse_origin(&raw.origin).ok_or_else(|| {
-                ReposError::Invalid(format!("{name}: campo origin inválido {:?}", raw.origin))
+                ReposError::Invalid(format!(
+                    "{name}: campo origin inválido (debe ser ruta absoluta sin `..` ni controles, o https://host/ruta sin credenciales, query ni fragmento)"
+                ))
             })?;
             if !valid_default_branch(&raw.default_branch) {
                 return Err(ReposError::Invalid(format!(
@@ -386,6 +388,23 @@ default_branch = "release/v1.0"
                 matches!(err, ReposError::Invalid(ref msg) if msg.contains("org/repo") && msg.contains("origin")),
                 "{bad:?}: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn invalid_origin_error_never_leaks_value_or_credentials() {
+        let bad = "https://usuario-secreto:clave-secreta-123@github.com/o/r.git";
+        let text = format!("[repos.\"org/repo\"]\norigin = {bad:?}\ndefault_branch = \"main\"\n");
+        let err = RepoRegistry::parse(&text).unwrap_err();
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        assert!(display.contains("org/repo") && display.contains("origin"));
+        for leaked in [bad, "usuario-secreto", "clave-secreta-123"] {
+            assert!(
+                !display.contains(leaked),
+                "Display filtró {leaked}: {display}"
+            );
+            assert!(!debug.contains(leaked), "Debug filtró {leaked}: {debug}");
         }
     }
 
