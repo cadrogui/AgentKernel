@@ -111,6 +111,7 @@ impl ToolServer {
             run_id: Some(request.run_id),
             verifier: false,
             tool_job: None,
+            oauth_token: None,
         };
         let mut child = launcher
             .command(&invocation)

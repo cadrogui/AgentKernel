@@ -50,7 +50,8 @@ pub use handoff::{
 };
 pub use kinds::{HarnessKind, ProviderKind};
 pub use launcher::{
-    HostLauncher, Invocation, Launcher, Mount, SandboxExit, SandboxHandle, kill_group,
+    HostLauncher, Invocation, Launcher, Mount, OAUTH_FD_TRAMPOLINE, OAUTH_RELAY_ENV,
+    OAUTH_TOKEN_MAX_BYTES, OAuthToken, SandboxExit, SandboxHandle, kill_group,
 };
 pub use own_loop::{
     ANTHROPIC_VERSION, DEFAULT_API_URL, DEFAULT_PERL, OWN_LOOP_TOOL_SERVER, OWN_LOOP_TOOLS,

@@ -10,7 +10,10 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use ak_domain::RunId;
-use ak_drivers::{Invocation, Launcher, SandboxEnv, SandboxExit, SandboxHandle, kill_group};
+use ak_drivers::{
+    Invocation, Launcher, OAUTH_FD_TRAMPOLINE, OAUTH_RELAY_ENV, SandboxEnv, SandboxExit,
+    SandboxHandle, kill_group,
+};
 
 /// `cwd` del agente dentro del contenedor: el directorio de la corrida del host, montado.
 pub const CONTAINER_WORKDIR: &str = "/workspace";
@@ -424,6 +427,7 @@ impl DockerLauncher {
             run_id: None,
             verifier: false,
             tool_job: None,
+            oauth_token: None,
         };
         let failed = |stderr: String| DockerError::Failed {
             command: "run (sonda del hook)".to_owned(),
@@ -455,6 +459,8 @@ impl DockerLauncher {
         // tiene más privilegios que el agente (ADR-0042).
         let agent_run =
             invocation.run_id.is_some() && !invocation.verifier && invocation.tool_job.is_none();
+        let is_probe =
+            invocation.run_id.is_none() && !invocation.verifier && invocation.tool_job.is_none();
         let mut args: Vec<OsString> = Vec::new();
         let mut push = |a: &str| args.push(a.into());
         push("run");
@@ -491,6 +497,9 @@ impl DockerLauncher {
         push(&s.memory);
         push("--pids-limit");
         push(&s.pids_limit.to_string());
+        // Sin core dumps en ningún contenedor (ADR-0078 §1b).
+        push("--ulimit");
+        push("core=0");
         push("--network");
         push(&s.network);
         push("--label");
@@ -544,19 +553,40 @@ impl DockerLauncher {
         // existe; se elimina al terminar la corrida, ADR-0019).
         let mut passed = SandboxEnv::new();
         for (name, value) in invocation.env.iter() {
-            if CLIENT_ENV.contains(&name) || name.starts_with("DOCKER_") {
+            if CLIENT_ENV.contains(&name) || name.starts_with("DOCKER_") || name == OAUTH_RELAY_ENV
+            {
                 continue;
             }
             args.push("-e".into());
             args.push(name.into());
             passed.set(name, value);
         }
+        // Verificadores y herramientas largas nunca reciben la variable interna, aunque el campo
+        // viniera en `Some` por error (ADR-0078 §7).
+        let pass_oauth_relay = (agent_run || is_probe) && invocation.oauth_token.is_some();
+        if pass_oauth_relay && let Some(token) = &invocation.oauth_token {
+            args.push("-e".into());
+            args.push(OAUTH_RELAY_ENV.into());
+            let relay_value = if token.expose().contains('\0') {
+                ""
+            } else {
+                token.expose()
+            };
+            passed.set(OAUTH_RELAY_ENV, relay_value);
+        }
         args.push(s.image.clone().into());
         if agent_run {
             // Corrida: la CLI bajo el relay (canal propio, `rtk gain` al terminar).
+            // T-21c enseña al relay a consumir `AK_RELAY_OAUTH_TOKEN`; en T-21b nadie pasa `Some`.
             args.push("perl".into());
             args.push("-e".into());
             args.push(crate::rtk::RELAY.into());
+            args.push("--".into());
+        } else if is_probe && invocation.oauth_token.is_some() {
+            // Sonda con token OAuth: el relay no interviene; se envuelve con el trampolín FD 3.
+            args.push("perl".into());
+            args.push("-e".into());
+            args.push(OAUTH_FD_TRAMPOLINE.into());
             args.push("--".into());
         }
         args.push(invocation.program.into());
@@ -710,6 +740,7 @@ mod tests {
             run_id: Some(run_id),
             verifier: false,
             tool_job: None,
+            oauth_token: None,
         };
         let cmd = launcher(None).command(&inv).unwrap();
         let args = args_of(&cmd);
@@ -778,6 +809,7 @@ mod tests {
             run_id: None,
             verifier: false,
             tool_job: None,
+            oauth_token: None,
         };
         let cmd = launcher(Some("http://ak-sandbox-egress:3128"))
             .command(&inv)
@@ -815,6 +847,7 @@ mod tests {
             run_id: Some(run_id),
             verifier: true,
             tool_job: None,
+            oauth_token: None,
         };
         let l = launcher(None);
         let cmd = l.command(&inv).unwrap();
@@ -872,6 +905,7 @@ mod tests {
             run_id: Some(run_id),
             verifier: false,
             tool_job: Some(tool),
+            oauth_token: None,
         };
         let l = launcher(None);
         let joined = args_of(&l.command(&inv).unwrap()).join(" ");
@@ -922,7 +956,148 @@ mod tests {
             run_id: None,
             verifier: false,
             tool_job: None,
+            oauth_token: None,
         };
         assert!(launcher(None).command(&inv).is_err());
+    }
+
+    #[test]
+    fn docker_run_args_pass_relay_var_by_name_never_value_and_ulimit_core_zero() {
+        use ak_drivers::OAuthToken;
+
+        let token = "ak-test-fixture-oauth-0123456789";
+        let env = SandboxEnv::new().with("PATH", "/usr/local/bin");
+        let run_id = RunId::from_uuid(Uuid::from_u128(42));
+        let inv = Invocation {
+            program: Path::new("/usr/local/bin/claude"),
+            args: vec!["-p".into()],
+            env: &env,
+            cwd: Some(Path::new(CONTAINER_WORKDIR)),
+            mounts: &[],
+            run_id: Some(run_id),
+            verifier: false,
+            tool_job: None,
+            oauth_token: Some(OAuthToken::new(token)),
+        };
+        let cmd = launcher(None).command(&inv).unwrap();
+        let joined = args_of(&cmd).join(" ");
+        assert!(joined.contains("--ulimit core=0"), "{joined}");
+        assert!(
+            joined.contains(&format!("-e {OAUTH_RELAY_ENV} ")),
+            "{joined}"
+        );
+        assert!(!joined.contains(token), "{joined}");
+        assert!(!joined.contains("-e CLAUDE_CODE_OAUTH_TOKEN"), "{joined}");
+        assert!(
+            joined.ends_with(&format!(
+                "ak-sandbox:dev perl -e {} -- /usr/local/bin/claude -p",
+                crate::rtk::RELAY
+            )),
+            "{joined}"
+        );
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(envs.contains(&(OAUTH_RELAY_ENV.into(), Some(token.into()))));
+        assert!(!envs.iter().any(|(k, _)| k == "CLAUDE_CODE_OAUTH_TOKEN"));
+    }
+
+    #[test]
+    fn docker_probe_with_oauth_token_uses_perl_fd_trampoline() {
+        use ak_drivers::OAuthToken;
+
+        let token = "ak-test-fixture-probe-0123456789";
+        let env = SandboxEnv::new();
+        let inv = Invocation {
+            program: Path::new("/usr/local/bin/claude"),
+            args: vec!["auth".into(), "status".into(), "--json".into()],
+            env: &env,
+            cwd: None,
+            mounts: &[],
+            run_id: None,
+            verifier: false,
+            tool_job: None,
+            oauth_token: Some(OAuthToken::new(token)),
+        };
+        let cmd = launcher(None).command(&inv).unwrap();
+        let joined = args_of(&cmd).join(" ");
+        assert!(joined.contains("--rm"), "{joined}");
+        assert!(joined.contains("--user agent"), "{joined}");
+        assert!(joined.contains("--ulimit core=0"), "{joined}");
+        assert!(
+            joined.contains(&format!("-e {OAUTH_RELAY_ENV} ")),
+            "{joined}"
+        );
+        assert!(!joined.contains(token), "{joined}");
+        assert!(!joined.contains("-e CLAUDE_CODE_OAUTH_TOKEN"), "{joined}");
+        assert!(
+            joined.ends_with(&format!(
+                "ak-sandbox:dev perl -e {OAUTH_FD_TRAMPOLINE} -- /usr/local/bin/claude auth status --json"
+            )),
+            "{joined}"
+        );
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(envs.contains(&(OAUTH_RELAY_ENV.into(), Some(token.into()))));
+    }
+
+    #[test]
+    fn docker_verifier_and_long_tool_never_receive_oauth_relay_var() {
+        use ak_drivers::OAuthToken;
+
+        let token = "ak-test-fixture-never-verifier-0123";
+        let env = SandboxEnv::new().with(OAUTH_RELAY_ENV, "ak-test-injected-via-env");
+        let run_id = RunId::from_uuid(Uuid::from_u128(77));
+        let tool_id = ak_domain::ToolJobId::from_uuid(Uuid::from_u128(78));
+
+        let verifier_inv = Invocation {
+            program: Path::new("/bin/sh"),
+            args: vec!["-c".into(), "cargo test".into()],
+            env: &env,
+            cwd: Some(Path::new(CONTAINER_WORKDIR)),
+            mounts: &[],
+            run_id: Some(run_id),
+            verifier: true,
+            tool_job: None,
+            oauth_token: Some(OAuthToken::new(token)),
+        };
+        let tool_inv = Invocation {
+            program: Path::new("/bin/sh"),
+            args: vec!["-c".into(), "cargo test".into()],
+            env: &env,
+            cwd: Some(Path::new(CONTAINER_WORKDIR)),
+            mounts: &[],
+            run_id: Some(run_id),
+            verifier: false,
+            tool_job: Some(tool_id),
+            oauth_token: Some(OAuthToken::new(token)),
+        };
+
+        for inv in [&verifier_inv, &tool_inv] {
+            let cmd = launcher(None).command(inv).unwrap();
+            let joined = args_of(&cmd).join(" ");
+            assert!(joined.contains("--ulimit core=0"), "{joined}");
+            assert!(!joined.contains(OAUTH_RELAY_ENV), "{joined}");
+            assert!(!joined.contains(token), "{joined}");
+            assert!(!joined.contains("perl"), "{joined}");
+            let envs: Vec<String> = cmd
+                .get_envs()
+                .map(|(k, _)| k.to_string_lossy().into_owned())
+                .collect();
+            assert!(!envs.iter().any(|k| k == OAUTH_RELAY_ENV), "{envs:?}");
+        }
     }
 }

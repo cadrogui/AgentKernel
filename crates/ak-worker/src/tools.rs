@@ -603,6 +603,7 @@ fn execute(
         run_id: Some(job.run_id),
         verifier: false,
         tool_job: Some(ToolJobId::from_uuid(job.id)),
+        oauth_token: None,
     };
     let spawned = ctx.launcher.command(&invocation).and_then(|mut cmd| {
         cmd.stdin(Stdio::null())

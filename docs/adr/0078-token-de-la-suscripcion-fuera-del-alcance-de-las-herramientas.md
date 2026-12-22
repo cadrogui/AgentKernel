@@ -361,3 +361,18 @@ Una vez implementadas T-21b a T-21e, el coordinador ejecuta una corrida mínima 
 - **A6 (§14):** corregidas las comprobaciones 3 y 5 para observarlas desde el host con `docker exec` mientras el contenedor vive, precisada la señal por nombres de variables en el punto 2 y sumada la verificación de A4 en corrida viva.
 - **A7 (§7, Consecuencias):** aclarado que `ss()` no filtra `ANTHROPIC_API_KEY` (más expuesta que el token OAuth, y `0711` no cubre `env`), desligado de `RH-25` y redactado el requisito propio para anotar en `revision-humana.md` antes de activar `critical_to_api = true`.
 - **A8–A13 (Contexto, §1, §2, §4, §6, §8, `docs/reference/claude-code-headless.md`):** matizado Contexto vs `ss()` y corregidas las cuatro asignaciones en §4 (A8); ampliado rechazo a todos los controles ASCII `[\x00-\x1f\x7f]` y falla de arranque si el token no es `redactable` (A9); preservado `FailureKind::Spawn` en host cuando falta `AK_CLAUDE_BIN` (A10); documentados `65536` y alcances OAuth `RK` en la referencia (A11); aclarado PID 1 como `agent` en sondas Docker (A12); corregida la descripción de memoria del relay y del hijo de barrido con `fs.suid_dumpable = 0` (A13).
+
+---
+
+## Notas de implementación
+
+### T-21b (plomería sin activar)
+
+- **Qué quedó:**
+  - `ak_drivers::OAuthToken` (tipo opaco en `crates/drivers/src/launcher.rs` cuyo `Debug` y `Display` imprimen `"<redacted>"`), campo `Invocation::oauth_token: Option<OAuthToken>` inicializado en `None` en todos los sitios del workspace (`claude_cli/mod.rs`, `own_loop/server.rs`, `ak-worker/src/tools.rs`, `verifiers/src/sandbox.rs`, `supervisor/src/docker.rs`).
+  - Constantes compartidas `OAUTH_RELAY_ENV` (`"AK_RELAY_OAUTH_TOKEN"`), `OAUTH_TOKEN_MAX_BYTES` (`4096`) y `OAUTH_FD_TRAMPOLINE` en `crates/drivers/src/launcher.rs`, reutilizadas sin duplicación por `HostLauncher` y por las sondas de `DockerLauncher`.
+  - `HostLauncher::command`: con `oauth_token: None` no cambia nada; con `Some`, comprueba primero `std::fs::metadata` cuando el programa es una ruta (conservando `ErrorKind::NotFound` → `FailureKind::Spawn`) y luego envuelve con `/usr/bin/perl -e <OAUTH_FD_TRAMPOLINE> -- <program> <args...>`.
+  - `DockerLauncher::run_args`: agrega `--ulimit core=0` a todos los contenedores (corridas, sondas, verificadores y herramientas largas), pasa `-e AK_RELAY_OAUTH_TOKEN` solo por nombre (valor en entorno del cliente `docker`) en corridas y sondas con `oauth_token: Some`, envuelve las sondas con `perl -e <OAUTH_FD_TRAMPOLINE> --`, y excluye explícitamente la variable interna de verificadores y herramientas largas (y del recorrido general de `invocation.env`).
+- **Desvíos y precisiones respecto del texto del ADR:**
+  1. **Lista de archivos de T-21b:** el apartado T-21b del plan omitió `crates/verifiers/src/sandbox.rs` y la sonda interna `DockerLauncher::probe` en `crates/supervisor/src/docker.rs`, donde también se construye `Invocation` (ambos inicializados en `oauth_token: None`).
+  2. **Byte NUL (`\0`) en variables de entorno POSIX:** `std::process::Command::spawn` rechaza con `io::ErrorKind::InvalidInput` cualquier variable de entorno que contenga `\0` antes de lanzar `perl`. Para que un `OAuthToken` con `\0` salga con código `126` sin ejecutar el programa (como exige §1/§8 y el test de T-21b) en lugar de fallar como `FailureKind::Spawn`, `HostLauncher` y `DockerLauncher` sustituyen un valor con `\0` por `""` al fijar `AK_RELAY_OAUTH_TOKEN` en el entorno del hijo; el trampolín mantiene además `\x00` en su regex `/[\x00-\x1f\x7f]/`. (Nota para T-21c: un test en Rust sobre `ak-run-relay.pl` enfrentará el mismo comportamiento de `Command::env` con `\0`.)

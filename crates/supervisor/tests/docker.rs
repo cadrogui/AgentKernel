@@ -478,3 +478,71 @@ fn a_foreign_container_on_the_sandbox_network_stops_the_worker() {
     drop(other);
     drop(me);
 }
+
+#[test]
+#[ignore = "requiere Docker y la imagen ak-sandbox-test (just test-sandbox)"]
+fn docker_probe_delivers_oauth_token_on_fd3_and_scrubs_relay_var() {
+    use ak_drivers::{Invocation, Launcher, OAuthToken};
+    use std::process::Stdio;
+
+    let owner = Owner::new();
+    let l = launcher(&owner, settings("256m", "none", None));
+    let token = "ak-test-docker-probe-fd3-0123456789";
+    let reader = r#"
+use strict;
+use warnings;
+die "fd_env=" . ($ENV{CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR} // '<undef>')
+    unless ($ENV{CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR} // '') eq '3';
+die "relay_present" if exists $ENV{AK_RELAY_OAUTH_TOKEN};
+die "claude_oauth_present" if exists $ENV{CLAUDE_CODE_OAUTH_TOKEN};
+open(my $fh, '<&=', 3) or die "open_fd3: $!";
+local $/;
+my $data = <$fh>;
+close($fh);
+die "no_newline" unless defined($data) && $data =~ s/\n\z//;
+print $data;
+"#;
+    let env = SandboxEnv::new().with("CLAUDE_CODE_OAUTH_TOKEN", "ak-test-debe-borrarse");
+    let inv = Invocation {
+        program: Path::new("/usr/bin/perl"),
+        args: vec!["-e".into(), reader.into()],
+        env: &env,
+        cwd: None,
+        mounts: &[],
+        run_id: None,
+        verifier: false,
+        tool_job: None,
+        oauth_token: Some(OAuthToken::new(token)),
+    };
+    let out = l
+        .command(&inv)
+        .unwrap()
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "sonda Docker falló con {:?}: stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), token);
+
+    // Control negativo: token inválido con carácter de control sale con 126.
+    let bad_inv = Invocation {
+        oauth_token: Some(OAuthToken::new("ak-test-con\nsalto")),
+        ..inv
+    };
+    let bad_out = l
+        .command(&bad_inv)
+        .unwrap()
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        bad_out.status.code(),
+        Some(126),
+        "token inválido debía salir 126, salió {:?}",
+        bad_out.status.code()
+    );
+}
