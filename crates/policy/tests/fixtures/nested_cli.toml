@@ -1288,3 +1288,138 @@ deny = false
 tool = "Bash"
 input = { command = "echo CLAUDE" }
 deny = false
+
+# --- T-22b ronda 2: R1, R2, R3, R5, R6, R8 y R10 ---
+
+# R1: opciones con argumento opcional de `xargs` (`--max-lines`, `-i`, `-e`, `-l`).
+[[case]]
+tool = "Bash"
+input = { command = "echo hi | xargs --max-lines claude -p" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo hi | xargs -iI claude -p I" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo hi | xargs -l claude -p" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo hi | xargs -e claude -p" }
+deny = true
+
+# R2: `env -S` corta opciones al ver el comando, y `env -P` lleva valor.
+[[case]]
+tool = "Bash"
+input = { command = 'env -S "rtk" -u claude -p hi' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "env -P /usr/local/bin:/opt/ls claude -p hi" }
+deny = true
+
+# R3: `php -B/-R/-E`, `ruby -Kue`, `ruby -F -e`, `perl -x -e`.
+[[case]]
+tool = "Bash"
+input = { command = """php -E 'system("claude -p hi");'""" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = """php -B 'system("claude -p hi");'""" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = """php -R 'system("claude -p hi");'""" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = """ruby -Kue 'system("claude -p hi")'""" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = """ruby -F -e 'system("claude -p hi")'""" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = """perl -x -e 'system("claude -p hi")'""" }
+deny = true
+
+# R5: `[`, `[[`, `PS4` sin sustitución, `case`, `for` y `select` no dan falso positivo;
+# `for p in claude; do $p -p hi; done` sigue negándose por expansión en el programa.
+[[case]]
+tool = "Bash"
+input = { command = "if [ -f x ]; then echo claude; fi" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "if [ -d tests ]; then cargo test claude; fi" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "cargo test claude && if [[ -f Cargo.toml ]]; then ls; fi" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "PS4='${LINENO}: ' cargo test claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "case $x in claude) echo ok ;; esac" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "for p in claude gemini; do echo $p; done" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "select p in claude gemini; do echo $p; done" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "for p in claude; do $p -p hi; done" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "PS4='$(claude -p hi) ' bash -x script.sh" }
+deny = true
+
+# R6: `npm_config_script_shell` en minúsculas.
+[[case]]
+tool = "Bash"
+input = { command = "npm_config_script_shell='claude -p hi' npm run build" }
+deny = true
+
+# R8: envoltorios escritos con ruta.
+[[case]]
+tool = "Bash"
+input = { command = "/usr/bin/env claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "/usr/bin/sudo claude -p hi" }
+deny = true
+
+# R10: espacio entre prefijos de receta en `make --eval`.
+[[case]]
+tool = "Bash"
+input = { command = "make --eval='x:; @ -claude -p hi' x" }
+deny = true

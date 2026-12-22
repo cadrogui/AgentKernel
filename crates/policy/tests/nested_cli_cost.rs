@@ -160,3 +160,126 @@ fn large_legitimate_python_write_text_is_not_denied_and_stays_fast() {
     assert_ne!(decision.reason, "nested_cli");
     assert_eq!(class.class, RiskClass::R2);
 }
+
+/// R7.1 (T-22b ronda 2): 80.000 asignaciones iniciales no pueden volver cuadrático a
+/// `collect_env_assignments`.
+#[test]
+fn many_env_assignments_stay_linear_and_within_budget() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let mut command = String::with_capacity(600_000);
+    for i in 0..80_000 {
+        use std::fmt::Write;
+        let _ = write!(command, "A{i}=1 ");
+    }
+    command.push_str("true");
+    let input = serde_json::json!({ "command": command });
+
+    let ((class, decision), elapsed) = measure_bounded(|| {
+        engine
+            .evaluate_tool("Bash", &input, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        elapsed <= MAX_EVAL_DURATION,
+        "80k asignaciones tardó {:?} (tope {:?})",
+        elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert_ne!(decision.reason, "nested_cli");
+    assert_eq!(class.class, RiskClass::R0);
+}
+
+/// R7.2 (T-22b ronda 2): 45.000 `GIT_CONFIG_KEY_0=x;` repetidos no pueden volver cuadrático a
+/// `exec_env_values`.
+#[test]
+fn many_git_config_keys_stay_linear_and_within_budget() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let command = "GIT_CONFIG_KEY_0=x; ".repeat(45_000);
+    let input = serde_json::json!({ "command": command });
+
+    let ((class, decision), elapsed) = measure_bounded(|| {
+        engine
+            .evaluate_tool("Bash", &input, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        elapsed <= MAX_EVAL_DURATION,
+        "45k GIT_CONFIG_KEY_0 tardó {:?} (tope {:?})",
+        elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert_ne!(decision.reason, "nested_cli");
+    assert_eq!(class.class, RiskClass::R0);
+}
+
+/// R7.3a (T-22b ronda 2): 110.000 `--pre=a` en `rg` no pueden clonar el comando entero en cada
+/// iteración.
+#[test]
+fn many_rg_pre_flags_stay_linear_and_within_budget() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let flags = "--pre=a ".repeat(110_000);
+    let command = format!("rg {flags}x");
+    let input = serde_json::json!({ "command": command });
+
+    let ((class, decision), elapsed) = measure_bounded(|| {
+        engine
+            .evaluate_tool("Bash", &input, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        elapsed <= MAX_EVAL_DURATION,
+        "110k rg --pre=a tardó {:?} (tope {:?})",
+        elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert_ne!(decision.reason, "nested_cli");
+    assert_eq!(class.class, RiskClass::R2);
+}
+
+/// R7.3b (T-22b ronda 2): `env -S ''` repetido 110.000 veces no puede clonar el comando entero en
+/// cada iteración.
+#[test]
+fn many_env_split_flags_stay_linear_and_within_budget() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let flags = "-S '' ".repeat(110_000);
+    let command = format!("env {flags}true");
+    let input = serde_json::json!({ "command": command });
+
+    let ((class, decision), elapsed) = measure_bounded(|| {
+        engine
+            .evaluate_tool("Bash", &input, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        elapsed <= MAX_EVAL_DURATION,
+        "110k env -S '' tardó {:?} (tope {:?})",
+        elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert_ne!(decision.reason, "nested_cli");
+    assert_eq!(class.class, RiskClass::R2);
+}
+
+/// R7.3c (T-22b ronda 2): `ENV=1` repetido 110.000 veces no puede clonar el comando entero en cada
+/// iteración.
+#[test]
+fn many_exec_env_vars_stay_linear_and_within_budget() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let assigns = "ENV=1 ".repeat(110_000);
+    let command = format!("{assigns}true");
+    let input = serde_json::json!({ "command": command });
+
+    let ((class, decision), elapsed) = measure_bounded(|| {
+        engine
+            .evaluate_tool("Bash", &input, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        elapsed <= MAX_EVAL_DURATION,
+        "110k ENV=1 tardó {:?} (tope {:?})",
+        elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert_ne!(decision.reason, "nested_cli");
+    assert_eq!(class.class, RiskClass::R2);
+}

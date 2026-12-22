@@ -1,6 +1,8 @@
 //! Reglas por programa (tabla de decisión de `ARCHITECTURE.md §10.1`). Cada regla mira las
 //! palabras de un comando simple; lo que ninguna reconoce es R2 `unknown`.
 
+use std::collections::{HashMap, HashSet};
+
 use ak_domain::RiskClass::{R0, R1, R2, R3};
 
 use crate::RiskReason::{DataDestruction, Iam, ProdChange, ReadOnly, Reversible, Secrets};
@@ -167,7 +169,10 @@ const FLOOR_WRAPPERS: &[&str] = &[
 /// Builtins del shell que declaran o exportan variables de entorno (B4).
 const VAR_BUILTINS: &[&str] = &["export", "declare", "typeset", "local", "readonly"];
 
-/// Variables de entorno cuyo valor se ejecuta o se carga como código.
+/// Variables de entorno cuyo valor se ejecuta o se carga como código (incondicional).
+/// Las variables que llevan opciones de un runtime (`NODE_OPTIONS`, `JAVA_TOOL_OPTIONS`,
+/// `JDK_JAVA_OPTIONS`, `_JAVA_OPTIONS`, `PERL5OPT`, `RUBYOPT`, `PS4`) se filtran por valor en
+/// `exec_env_values` (R6).
 pub(crate) const EXEC_ENV_VARS: &[&str] = &[
     "GIT_SSH_COMMAND",
     "GIT_SSH",
@@ -190,15 +195,12 @@ pub(crate) const EXEC_ENV_VARS: &[&str] = &[
     "BASH_ENV",
     "ENV",
     "PROMPT_COMMAND",
-    "PS4",
     "PYTHONSTARTUP",
-    "PERL5OPT",
-    "RUBYOPT",
-    "NODE_OPTIONS",
+    "OPENSSL_CONF",
     "NPM_CONFIG_SCRIPT_SHELL",
+    "npm_config_script_shell",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
-    "JAVA_TOOL_OPTIONS",
 ];
 
 /// Resultado de quitar palabras clave, asignaciones y envoltorios de un comando simple.
@@ -226,7 +228,7 @@ fn parse_assignment(word: &str) -> Option<(&str, &str)> {
 /// Asignaciones de entorno del comando simple: prefijo directo, detrás de `env`/`sudo`, y
 /// argumentos de `export`/`declare`/`typeset`/`local`/`readonly` (B4).
 pub(crate) fn collect_env_assignments<'a>(
-    words: &'a [String],
+    _words: &'a [String],
     unwrapped: &Unwrapped<'a>,
 ) -> Vec<(&'a str, &'a str)> {
     let mut assigns = unwrapped.env_assigns.clone();
@@ -248,49 +250,146 @@ pub(crate) fn collect_env_assignments<'a>(
             }
         }
     }
-    // Preserva también asignaciones iniciales aunque no se hayan desenvuelto.
-    for w in words.iter().take_while(|w| parse_assignment(w).is_some()) {
-        if let Some(pair) = parse_assignment(w)
-            && !assigns.contains(&pair)
-        {
-            assigns.push(pair);
-        }
-    }
     assigns
 }
 
-/// Valores de variables ejecutables presentes en `assigns` (B5: `EXEC_ENV_VARS`, `BASH_FUNC_*`,
-/// `GIT_CONFIG_PARAMETERS` y `GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>` con claves ejecutables).
+/// `NODE_OPTIONS` solo carga o ejecuta código con estas opciones (R6).
+fn node_options_executes(value: &str) -> bool {
+    const LONG_EXEC: &[&str] = &[
+        "--require",
+        "--import",
+        "--loader",
+        "--experimental-loader",
+        "--openssl-config",
+    ];
+    simple_commands(value).iter().any(|cmd| {
+        cmd.iter().any(|tok| {
+            tok == "-r"
+                || LONG_EXEC.iter().any(|f| {
+                    tok == f
+                        || tok
+                            .strip_prefix(f)
+                            .is_some_and(|rest| rest.starts_with('='))
+                })
+        })
+    })
+}
+
+/// `JAVA_TOOL_OPTIONS` / `JDK_JAVA_OPTIONS` / `_JAVA_OPTIONS` solo cargan o ejecutan código con
+/// agentes nativos/Java o hooks de error (R6).
+fn java_options_executes(value: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "-javaagent:",
+        "-agentpath:",
+        "-agentlib:",
+        "-XX:OnError=",
+        "-XX:OnOutOfMemoryError=",
+    ];
+    simple_commands(value).iter().any(|cmd| {
+        cmd.iter()
+            .any(|tok| PREFIXES.iter().any(|p| tok.starts_with(p)))
+    })
+}
+
+/// `PERL5OPT` solo carga o ejecuta código con `-M`, `-m`, `-I`, `-d` (o `-e`/`-E`) (R6).
+fn perl5opt_executes(value: &str) -> bool {
+    simple_commands(value).iter().any(|cmd| {
+        cmd.iter().any(|tok| {
+            let Some(shorts) = tok.strip_prefix('-').filter(|s| !s.starts_with('-')) else {
+                return false;
+            };
+            for ch in shorts.chars() {
+                if matches!(ch, 'M' | 'm' | 'I' | 'd' | 'e' | 'E') {
+                    return true;
+                }
+                if matches!(ch, 'C' | 'D' | 'i' | 'F') {
+                    break;
+                }
+            }
+            false
+        })
+    })
+}
+
+/// `RUBYOPT` solo carga o ejecuta código con `-r`/`--require`, `-I` (o `-e`) (R6).
+fn rubyopt_executes(value: &str) -> bool {
+    simple_commands(value).iter().any(|cmd| {
+        cmd.iter().any(|tok| {
+            if tok == "--require" || tok.starts_with("--require=") {
+                return true;
+            }
+            let Some(shorts) = tok.strip_prefix('-').filter(|s| !s.starts_with('-')) else {
+                return false;
+            };
+            let mut chars = shorts.chars();
+            while let Some(ch) = chars.next() {
+                if matches!(ch, 'r' | 'I' | 'e') {
+                    return true;
+                }
+                if ch == 'K' {
+                    let _ = chars.next();
+                    continue;
+                }
+                if matches!(ch, 'W' | 'E' | 'F' | 'C' | 'T' | 'x') {
+                    break;
+                }
+            }
+            false
+        })
+    })
+}
+
+/// Valores de variables ejecutables presentes en `assigns` (B5, R6, R7: `EXEC_ENV_VARS`,
+/// variables de opciones cuando cargan código, `BASH_FUNC_*`, `GIT_CONFIG_PARAMETERS` y
+/// `GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>` con claves ejecutables).
 pub(crate) fn exec_env_values(assigns: &[(&str, &str)]) -> Vec<String> {
     let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_unique = |val: String| {
+        if seen.insert(val.clone()) {
+            out.push(val);
+        }
+    };
+    let mut git_config_values: Option<HashMap<&str, &str>> = None;
     for &(name, value) in assigns {
         if EXEC_ENV_VARS.contains(&name) || name.starts_with("BASH_FUNC_") {
             if matches!(name, "LESSOPEN" | "LESSCLOSE") {
                 let trimmed = value.trim_start_matches('|');
                 let trimmed = trimmed.strip_prefix('-').unwrap_or(trimmed);
-                out.push(trimmed.to_owned());
+                push_unique(trimmed.to_owned());
             } else {
-                out.push(value.to_owned());
+                push_unique(value.to_owned());
             }
+        } else if (name == "NODE_OPTIONS" && node_options_executes(value))
+            || (matches!(
+                name,
+                "JAVA_TOOL_OPTIONS" | "JDK_JAVA_OPTIONS" | "_JAVA_OPTIONS"
+            ) && java_options_executes(value))
+            || (name == "PS4" && (value.contains("$(") || value.contains('`')))
+            || (name == "PERL5OPT" && perl5opt_executes(value))
+            || (name == "RUBYOPT" && rubyopt_executes(value))
+        {
+            push_unique(value.to_owned());
         } else if name == "GIT_CONFIG_PARAMETERS" {
             for cmd in simple_commands(value) {
                 for word in cmd {
                     if let Some((key, val)) = word.split_once('=')
                         && git_exec_key(key, Some(val))
                     {
-                        out.push(val.to_owned());
+                        push_unique(val.to_owned());
                     }
                 }
             }
         } else if let Some(idx) = name.strip_prefix("GIT_CONFIG_KEY_") {
-            let val_name = format!("GIT_CONFIG_VALUE_{idx}");
-            let matching_val = assigns
-                .iter()
-                .rev()
-                .find(|(k, _)| *k == val_name)
-                .map(|(_, v)| *v);
+            let values = git_config_values.get_or_insert_with(|| {
+                assigns
+                    .iter()
+                    .filter_map(|&(k, v)| k.strip_prefix("GIT_CONFIG_VALUE_").map(|i| (i, v)))
+                    .collect()
+            });
+            let matching_val = values.get(idx).copied();
             if git_exec_key(value, matching_val) {
-                out.push(matching_val.unwrap_or("").to_owned());
+                push_unique(matching_val.unwrap_or("").to_owned());
             }
         }
     }
@@ -306,6 +405,45 @@ fn opaque_env_value(value: &str, subject: &str) -> C {
     }
 }
 
+fn fill_subject(mut c: C, subject: &str) -> C {
+    if c.subject.is_empty() {
+        c.subject = subject.to_owned();
+    }
+    c
+}
+
+/// Clasifica un conjunto de comandos simples del mismo texto compartiendo las asignaciones de
+/// entorno entre ellos (R10: `export GIT_CONFIG_KEY_0=... && export GIT_CONFIG_VALUE_0=...`).
+pub(crate) fn classify_commands(cmds: &[Vec<String>], fallback_subject: &str) -> C {
+    if cmds.is_empty() {
+        return C::unknown(fallback_subject);
+    }
+    let unwrapped_all: Vec<Unwrapped<'_>> = cmds
+        .iter()
+        .map(|words| strip_wrappers_inner(words, true))
+        .collect();
+    let all_assigns: Vec<(&str, &str)> = cmds
+        .iter()
+        .zip(&unwrapped_all)
+        .flat_map(|(words, u)| collect_env_assignments(words, u))
+        .collect();
+    let base = cmds
+        .iter()
+        .zip(&unwrapped_all)
+        .map(|(words, u)| classify_base_unwrapped(words, u, &all_assigns))
+        .reduce(C::max)
+        .unwrap_or_else(|| C::unknown(fallback_subject));
+    let exec_env = exec_env_values(&all_assigns)
+        .into_iter()
+        .map(|value| opaque_env_value(&value, ""))
+        .reduce(C::max)
+        .map(|c| fill_subject(c, &base.subject));
+    match exec_env {
+        Some(env) => base.max(env),
+        None => base,
+    }
+}
+
 pub(crate) fn classify_simple(words: &[String]) -> C {
     let unwrapped = strip_wrappers_inner(words, true);
     let assigns = collect_env_assignments(words, &unwrapped);
@@ -313,8 +451,9 @@ pub(crate) fn classify_simple(words: &[String]) -> C {
     // Asignaciones que el programa va a ejecutar (`GIT_SSH_COMMAND='…'`, `export ...`, `LESSOPEN`, etc.).
     let exec_env = exec_env_values(&assigns)
         .into_iter()
-        .map(|value| opaque_env_value(&value, &base.subject))
-        .reduce(C::max);
+        .map(|value| opaque_env_value(&value, ""))
+        .reduce(C::max)
+        .map(|c| fill_subject(c, &base.subject));
     match exec_env {
         Some(env) => base.max(env),
         None => base,
@@ -330,16 +469,17 @@ fn classify_base_unwrapped(
     let mut split_worst = unwrapped
         .env_split_cmds
         .iter()
-        .map(|cmd| nested(cmd, &original))
+        .map(|cmd| nested(cmd, ""))
         .reduce(C::max);
     if let (Some(last), false) = (unwrapped.env_split_cmds.last(), unwrapped.words.is_empty()) {
         let combined = format!("{last} {}", unwrapped.words.join(" "));
-        let c = nested(&combined, &original);
+        let c = nested(&combined, "");
         split_worst = Some(match split_worst {
             Some(w) => w.max(c),
             None => c,
         });
     }
+    let split_worst = split_worst.map(|c| fill_subject(c, &original));
     let Some(first) = unwrapped.words.first() else {
         // B3: si se quitó algún envoltorio o palabra clave con piso y no quedó nada, nunca es R0.
         // Solo palabras clave heredadas (`}`, `done`) o asignaciones puras: R0.
@@ -405,24 +545,39 @@ fn classify_unwrapped(
         },
         "tar" => {
             let base = C::new(R1, Reversible, subject);
-            return tar_exec_commands(&args)
+            let worst = tar_exec_commands(&args)
                 .into_iter()
-                .map(|cmd| nested(cmd, subject))
-                .fold(base, C::max);
+                .map(|cmd| nested(cmd, ""))
+                .reduce(C::max)
+                .map(|c| fill_subject(c, subject));
+            return match worst {
+                Some(c) => base.max(c),
+                None => base,
+            };
         }
         "rg" => {
             let base = C::new(R0, ReadOnly, subject);
-            return rg_exec_commands(&args)
+            let worst = rg_exec_commands(&args)
                 .into_iter()
-                .map(|cmd| nested(cmd, subject).max(C::unknown(subject)))
-                .fold(base, C::max);
+                .map(|cmd| nested(cmd, "").max(C::unknown("")))
+                .reduce(C::max)
+                .map(|c| fill_subject(c, subject));
+            return match worst {
+                Some(c) => base.max(c),
+                None => base,
+            };
         }
         "sort" => {
             let base = C::new(R0, ReadOnly, subject);
-            return sort_exec_commands(&args)
+            let worst = sort_exec_commands(&args)
                 .into_iter()
-                .map(|cmd| nested(cmd, subject).max(C::unknown(subject)))
-                .fold(base, C::max);
+                .map(|cmd| nested(cmd, "").max(C::unknown("")))
+                .reduce(C::max)
+                .map(|c| fill_subject(c, subject));
+            return match worst {
+                Some(c) => base.max(c),
+                None => base,
+            };
         }
         p if INTERPRETERS.contains(&p) => return inline_code(p, &args, subject),
         p if RUNNERS.contains(&p) => return runner(&args, subject),
@@ -722,6 +877,7 @@ pub(crate) fn make_eval_texts<'a>(args: &[&'a str]) -> Vec<&'a str> {
 /// Comandos que `rg` ejecuta por `--pre` o `--hostname-bin` (B7).
 pub(crate) fn rg_exec_commands<'a>(args: &[&'a str]) -> Vec<&'a str> {
     let mut out = Vec::new();
+    let mut seen: HashSet<&'a str> = HashSet::new();
     let mut i = 0;
     while i < args.len() {
         let a = args[i];
@@ -729,7 +885,9 @@ pub(crate) fn rg_exec_commands<'a>(args: &[&'a str]) -> Vec<&'a str> {
             break;
         }
         if matches!(a, "--pre" | "--hostname-bin") {
-            if let Some(&val) = args.get(i + 1) {
+            if let Some(&val) = args.get(i + 1)
+                && seen.insert(val)
+            {
                 out.push(val);
             }
             i += 2;
@@ -738,6 +896,7 @@ pub(crate) fn rg_exec_commands<'a>(args: &[&'a str]) -> Vec<&'a str> {
         if let Some(val) = a
             .strip_prefix("--pre=")
             .or_else(|| a.strip_prefix("--hostname-bin="))
+            && seen.insert(val)
         {
             out.push(val);
         }
@@ -749,6 +908,7 @@ pub(crate) fn rg_exec_commands<'a>(args: &[&'a str]) -> Vec<&'a str> {
 /// Comandos que `sort` ejecuta por `--compress-program` (B7).
 pub(crate) fn sort_exec_commands<'a>(args: &[&'a str]) -> Vec<&'a str> {
     let mut out = Vec::new();
+    let mut seen: HashSet<&'a str> = HashSet::new();
     let mut i = 0;
     while i < args.len() {
         let a = args[i];
@@ -756,13 +916,17 @@ pub(crate) fn sort_exec_commands<'a>(args: &[&'a str]) -> Vec<&'a str> {
             break;
         }
         if a == "--compress-program" {
-            if let Some(&val) = args.get(i + 1) {
+            if let Some(&val) = args.get(i + 1)
+                && seen.insert(val)
+            {
                 out.push(val);
             }
             i += 2;
             continue;
         }
-        if let Some(val) = a.strip_prefix("--compress-program=") {
+        if let Some(val) = a.strip_prefix("--compress-program=")
+            && seen.insert(val)
+        {
             out.push(val);
         }
         i += 1;
@@ -770,20 +934,44 @@ pub(crate) fn sort_exec_commands<'a>(args: &[&'a str]) -> Vec<&'a str> {
     out
 }
 
-/// Evalúa un grupo de opciones cortas (`-abc`) contra las banderas cortas que llevan valor.
-/// Devuelve `Some(c)` si la última letra del grupo es la primera bandera con valor (consume la
-/// palabra siguiente), o `None` si el valor viene pegado o ninguna letra lleva valor.
-pub(crate) fn short_group_valued_flag(flag: &str, valued_shorts: &[char]) -> Option<char> {
+/// Evalúa un grupo de opciones cortas (`-abc`) contra las banderas cortas con valor obligatorio
+/// (`valued_shorts`) y las que solo aceptan argumento pegado/opcional (`attached_shorts`, R1).
+/// Devuelve `Some(c)` si una bandera de `valued_shorts` aparece al final del grupo (consume la
+/// palabra siguiente), o `None` si el valor viene pegado, si antes apareció una bandera de
+/// `attached_shorts` (el resto del grupo es su argumento pegado y no consume la palabra siguiente),
+/// o si ninguna letra lleva valor.
+fn short_group_takes_next(
+    flag: &str,
+    valued_shorts: &[char],
+    attached_shorts: &[char],
+) -> Option<char> {
     if !flag.starts_with('-') || flag.starts_with("--") || flag.len() <= 1 {
         return None;
     }
     let shorts = &flag[1..];
     for (idx, ch) in shorts.char_indices() {
+        if attached_shorts.contains(&ch) {
+            return None;
+        }
         if valued_shorts.contains(&ch) {
             return (idx + ch.len_utf8() == shorts.len()).then_some(ch);
         }
     }
     None
+}
+
+pub(crate) fn short_group_valued_flag(flag: &str, valued_shorts: &[char]) -> Option<char> {
+    short_group_takes_next(flag, valued_shorts, &[])
+}
+
+/// Comprueba si el texto pasado a `env -S`/`--split-string` ya contiene el nombre del comando
+/// (una palabra que no empieza con `-` ni es una asignación `VAR=val`), en cuyo caso `env` deja
+/// de interpretar opciones propias y lo que sigue pasa al comando (R2).
+fn env_split_has_command(text: &str) -> bool {
+    simple_commands(text).iter().any(|cmd| {
+        cmd.iter()
+            .any(|w| !w.starts_with('-') && parse_assignment(w).is_none())
+    })
 }
 
 pub(crate) fn strip_wrappers(words: &[String]) -> &[String] {
@@ -833,6 +1021,8 @@ fn strip_wrappers_inner(words: &[String], unwrap_command_lookup: bool) -> Unwrap
             }
             continue;
         }
+        let base = w.rsplit('/').next().unwrap_or(w);
+        let has_path = w.contains('/');
         if let Some(pair) = parse_assignment(w) {
             env_assigns.push(pair);
             i += 1;
@@ -856,9 +1046,9 @@ fn strip_wrappers_inner(words: &[String], unwrap_command_lookup: bool) -> Unwrap
             }
             stripped_wrapper = true;
             i = j;
-        } else if WRAPPERS.contains(&w) || (w == "env" && i + 1 < words.len()) {
+        } else if WRAPPERS.contains(&base) || (base == "env" && i + 1 < words.len()) {
             stripped_wrapper = true;
-            if FLOOR_WRAPPERS.contains(&w) {
+            if FLOOR_WRAPPERS.contains(&base) || (has_path && base != "env") {
                 has_floor = true;
             }
             i += 1;
@@ -870,44 +1060,59 @@ fn strip_wrappers_inner(words: &[String], unwrap_command_lookup: bool) -> Unwrap
                     i += 1;
                     break;
                 }
-                if w == "env" {
+                if base == "env" {
                     if flag == "--split-string" {
                         has_floor = true;
+                        let mut stop = false;
                         if let Some(val) = words.get(i + 1) {
+                            stop = env_split_has_command(val);
                             env_split_cmds.push(val.clone());
                         }
                         i += 2;
+                        if stop {
+                            break;
+                        }
                         continue;
                     }
                     if let Some(val) = flag.strip_prefix("--split-string=") {
                         has_floor = true;
+                        let stop = env_split_has_command(val);
                         env_split_cmds.push(val.to_owned());
                         i += 1;
+                        if stop {
+                            break;
+                        }
                         continue;
                     }
                     if flag.starts_with('-') && !flag.starts_with("--") && flag.len() > 1 {
                         let shorts = &flag[1..];
                         if let Some((idx, ch)) = shorts
                             .char_indices()
-                            .find(|&(_, c)| matches!(c, 'u' | 'C' | 'a' | 'S'))
+                            .find(|&(_, c)| matches!(c, 'u' | 'C' | 'a' | 'P' | 'S'))
                         {
                             if ch == 'S' {
                                 has_floor = true;
                                 let rest = &shorts[idx + 1..];
+                                let mut stop = false;
                                 if rest.is_empty() {
                                     if let Some(val) = words.get(i + 1) {
+                                        stop = env_split_has_command(val);
                                         env_split_cmds.push(val.clone());
                                     }
                                     i += 2;
                                 } else {
+                                    stop = env_split_has_command(rest);
                                     env_split_cmds.push(rest.to_owned());
                                     i += 1;
+                                }
+                                if stop {
+                                    break;
                                 }
                                 continue;
                             }
                             let at_end = idx + ch.len_utf8() == shorts.len();
                             if at_end {
-                                if ch != 'u' || flag != "-u" {
+                                if !matches!(flag, "-u" | "-P") {
                                     has_floor = true;
                                 }
                                 i += 2;
@@ -922,24 +1127,28 @@ fn strip_wrappers_inner(words: &[String], unwrap_command_lookup: bool) -> Unwrap
                         i += 2;
                         continue;
                     }
+                    if matches!(flag, "-n" | "-g" | "-I") {
+                        has_floor = true;
+                    }
                     i += 1;
                     continue;
                 }
                 let is_short_group =
                     flag.starts_with('-') && !flag.starts_with("--") && flag.len() > 1;
-                if (w == "taskset"
+                if (base == "taskset"
                     && (matches!(flag, "-c" | "--cpu-list" | "-p" | "--pid")
                         || flag.starts_with("--cpu-list=")
                         || flag.starts_with("--pid=")
                         || (is_short_group && flag[1..].contains(['c', 'p']))))
-                    || (w == "chrt"
+                    || (base == "chrt"
                         && (matches!(flag, "-p" | "--pid")
                             || flag.starts_with("--pid=")
                             || (is_short_group && flag[1..].contains('p'))))
                 {
                     has_cpu_or_pid = true;
                 }
-                let (takes_value, new_b1_opt) = match w {
+                let old_valued = matches!(flag, "-u" | "-n" | "-g" | "-I" | "-P");
+                let (takes_value, changed_vs_main) = match base {
                     "ionice" => (matches!(flag, "-c" | "-n" | "-p" | "-P" | "-u"), false),
                     "taskset" => (
                         matches!(flag, "-c" | "--cpu-list" | "-p" | "--pid")
@@ -986,25 +1195,26 @@ fn strip_wrappers_inner(words: &[String], unwrap_command_lookup: bool) -> Unwrap
                     "prlimit" => (matches!(flag, "-p" | "--pid" | "-o" | "--output"), false),
                     "exec" => {
                         let tv = short_group_valued_flag(flag, &['a']).is_some();
-                        (tv, tv)
+                        (tv, tv != old_valued)
                     }
                     "xargs" => {
+                        // R1: `--max-lines`, `-i`, `-e` y `-l` tienen argumento opcional (solo
+                        // pegado); nunca consumen la palabra siguiente.
                         let tv = matches!(
                             flag,
                             "--max-args"
                                 | "--max-procs"
-                                | "--max-lines"
                                 | "--max-chars"
                                 | "--arg-file"
                                 | "--delimiter"
                                 | "--process-slot-var"
-                        ) || short_group_valued_flag(
+                        ) || short_group_takes_next(
                             flag,
                             &['I', 'P', 'n', 'L', 's', 'E', 'a', 'd'],
+                            &['i', 'e', 'l'],
                         )
                         .is_some();
-                        let old = matches!(flag, "-u" | "-n" | "-g" | "-I" | "-P");
-                        (tv, tv && !old)
+                        (tv, tv != old_valued)
                     }
                     "sudo" => {
                         let tv = matches!(
@@ -1025,33 +1235,34 @@ fn strip_wrappers_inner(words: &[String], unwrap_command_lookup: bool) -> Unwrap
                             &['u', 'g', 'C', 'D', 'h', 'p', 'r', 't', 'T', 'U', 'R'],
                         )
                         .is_some();
-                        let old = matches!(flag, "-u" | "-n" | "-g" | "-I" | "-P");
-                        (tv, tv && !old)
+                        (tv, tv != old_valued)
                     }
                     "nice" => {
                         let tv = flag == "--adjustment"
                             || short_group_valued_flag(flag, &['n']).is_some();
-                        let old = flag == "-n";
-                        (tv, tv && !old)
+                        (tv, tv != old_valued)
                     }
                     "stdbuf" => {
                         let tv = matches!(flag, "--input" | "--output" | "--error")
                             || short_group_valued_flag(flag, &['i', 'o', 'e']).is_some();
-                        (tv, tv)
+                        (tv, tv != old_valued)
                     }
-                    _ => (matches!(flag, "-u" | "-n" | "-g" | "-I" | "-P"), false),
+                    _ => (old_valued, false),
                 };
-                if new_b1_opt {
+                if changed_vs_main {
                     has_floor = true;
                 }
                 i += if takes_value { 2 } else { 1 };
             }
             // Posicional obligatorio antes del comando en `taskset <mask>` y `chrt <prio>`.
-            if matches!(w, "taskset" | "chrt") && !has_cpu_or_pid && i + 1 < words.len() {
+            if matches!(base, "taskset" | "chrt") && !has_cpu_or_pid && i + 1 < words.len() {
                 i += 1;
             }
-        } else if w == "timeout" {
+        } else if base == "timeout" {
             stripped_wrapper = true;
+            if has_path {
+                has_floor = true;
+            }
             i += 1;
             while i < words.len() && words[i].starts_with('-') {
                 let flag = words[i].as_str();
@@ -1176,52 +1387,143 @@ fn quoted_strings(text: &str) -> Vec<String> {
     out
 }
 
-/// Extrae el código en línea de un intérprete según sus banderas reales (B9.1):
-/// - Python: `-c` (`-W`, `-X`, `-m` llevan valor y no son código en línea).
-/// - Node/Bun: `-e`, `-p`, `--eval`, `--print` (`-r` es `--require`).
-/// - Ruby: `-e` (`-r` es require, `-p` es bucle).
-/// - Perl: `-e`, `-E`.
-/// - PHP: `-r`.
+/// Extrae el código en línea de un intérprete según sus banderas reales (B9.1, R3):
+/// - Python: `-c` (`-W`, `-X`, `-m` llevan valor obligatorio).
+/// - Node/Bun: `-e`, `-p`, `--eval`, `--print` (`-r`/`-C` llevan valor obligatorio).
+/// - Ruby: `-e` (`-r`, `-I`, `-C`, `-E` llevan valor obligatorio; `-F`, `-W`, `-x`, `-i`, `-T`
+///   solo pegado; `-K` consume a lo sumo 1 carácter pegado).
+/// - Perl: `-e`, `-E` (`-I` lleva valor obligatorio; `-x`, `-M`, `-m`, `-F`, `-i`, `-d`, `-D`,
+///   `-C` solo pegado).
+/// - PHP: `-r`, `-B`, `-R`, `-E` y sus formas largas `--run`, `--process-begin`, `--process-code`,
+///   `--process-end`.
 /// - Lua / osascript: `-e`.
 /// - Deno: subcomando `eval` o `-e`/`--eval`.
 /// - PowerShell (`pwsh`/`powershell`): `-c`, `-Command`, `--command`.
+struct InterpreterFlags {
+    inline_shorts: &'static [char],
+    valued_shorts: &'static [char],
+    attached_shorts: &'static [char],
+    single_char_shorts: &'static [char],
+    long_flags: &'static [&'static str],
+    long_valued: &'static [&'static str],
+}
+
 pub(crate) fn interpreter_inline_code(program: &str, args: &[&str]) -> Option<String> {
-    let (inline_shorts, valued_shorts, long_flags, long_valued): (
-        &[char],
-        &[char],
-        &[&str],
-        &[&str],
-    ) = match program {
-        "python" | "python3" | "python2" => (&['c'], &['W', 'X', 'm'], &[], &[]),
-        "node" | "nodejs" | "bun" => (
-            &['e', 'p'],
-            &['r', 'C'],
-            &["--eval", "--print"],
-            &["--require", "--import", "--loader", "--conditions"],
-        ),
-        "ruby" => (
-            &['e'],
-            &['r', 'I', 'C', 'E', 'F', 'K'],
-            &[],
-            &["--encoding"],
-        ),
-        "perl" => (&['e', 'E'], &['I', 'M', 'm', 'x'], &[], &[]),
-        "php" => (&['r'], &['c', 'd', 'f', 'z'], &[], &[]),
-        "lua" => (&['e'], &['l'], &[], &[]),
-        "osascript" => (&['e'], &['l', 's'], &[], &[]),
+    let InterpreterFlags {
+        inline_shorts,
+        valued_shorts,
+        attached_shorts,
+        single_char_shorts,
+        long_flags,
+        long_valued,
+    } = match program {
+        "python" | "python3" | "python2" => InterpreterFlags {
+            inline_shorts: &['c'],
+            valued_shorts: &['W', 'X', 'm'],
+            attached_shorts: &[],
+            single_char_shorts: &[],
+            long_flags: &[],
+            long_valued: &["--check-hash-based-pycs"],
+        },
+        "node" | "nodejs" | "bun" => InterpreterFlags {
+            inline_shorts: &['e', 'p'],
+            valued_shorts: &['r', 'C'],
+            attached_shorts: &[],
+            single_char_shorts: &[],
+            long_flags: &["--eval", "--print"],
+            long_valued: &[
+                "--require",
+                "--import",
+                "--loader",
+                "--experimental-loader",
+                "--conditions",
+                "--openssl-config",
+                "--env-file",
+                "--env-file-if-exists",
+                "--input-type",
+                "--title",
+            ],
+        },
+        "ruby" => InterpreterFlags {
+            inline_shorts: &['e'],
+            valued_shorts: &['r', 'I', 'C', 'E'],
+            attached_shorts: &['F', 'W', 'x', 'i', 'T'],
+            single_char_shorts: &['K'],
+            long_flags: &[],
+            long_valued: &["--encoding", "--external-encoding", "--internal-encoding"],
+        },
+        "perl" => InterpreterFlags {
+            inline_shorts: &['e', 'E'],
+            valued_shorts: &['I'],
+            attached_shorts: &['x', 'M', 'm', 'F', 'i', 'd', 'D', 'C'],
+            single_char_shorts: &[],
+            long_flags: &[],
+            long_valued: &[],
+        },
+        "php" => InterpreterFlags {
+            inline_shorts: &['r', 'B', 'R', 'E'],
+            valued_shorts: &['c', 'd', 'f', 'F', 'z', 'S', 't'],
+            attached_shorts: &[],
+            single_char_shorts: &[],
+            long_flags: &[
+                "--run",
+                "--process-begin",
+                "--process-code",
+                "--process-end",
+            ],
+            long_valued: &[
+                "--php-ini",
+                "--define",
+                "--file",
+                "--process-file",
+                "--zend-extension",
+            ],
+        },
+        "lua" => InterpreterFlags {
+            inline_shorts: &['e'],
+            valued_shorts: &['l'],
+            attached_shorts: &[],
+            single_char_shorts: &[],
+            long_flags: &[],
+            long_valued: &[],
+        },
+        "osascript" => InterpreterFlags {
+            inline_shorts: &['e'],
+            valued_shorts: &['l', 's'],
+            attached_shorts: &[],
+            single_char_shorts: &[],
+            long_flags: &[],
+            long_valued: &[],
+        },
         "deno" => {
             if args.first() == Some(&"eval") {
                 return (args.len() > 1).then(|| args[1..].join(" "));
             }
-            (&['e'], &[], &["--eval"], &[])
+            InterpreterFlags {
+                inline_shorts: &['e'],
+                valued_shorts: &[],
+                attached_shorts: &[],
+                single_char_shorts: &[],
+                long_flags: &["--eval"],
+                long_valued: &[],
+            }
         }
-        "pwsh" | "powershell" => (
-            &['c'],
-            &[],
-            &["--command", "-Command", "-command"],
-            &["-File", "-file"],
-        ),
-        _ => (&['c', 'e'], &[], &["--eval", "--print"], &[]),
+        "pwsh" | "powershell" => InterpreterFlags {
+            inline_shorts: &['c'],
+            valued_shorts: &['f'],
+            attached_shorts: &[],
+            single_char_shorts: &[],
+            long_flags: &["--command", "-Command", "-command"],
+            long_valued: &["-File", "-file"],
+        },
+        _ => InterpreterFlags {
+            inline_shorts: &['c', 'e'],
+            valued_shorts: &[],
+            attached_shorts: &[],
+            single_char_shorts: &[],
+            long_flags: &["--eval", "--print"],
+            long_valued: &[],
+        },
     };
 
     let mut i = 0;
@@ -1249,7 +1551,8 @@ pub(crate) fn interpreter_inline_code(program: &str, args: &[&str]) -> Option<St
         if a.starts_with('-') && !a.starts_with("--") && a.len() >= 2 {
             let flags = &a[1..];
             let mut consumed_next = false;
-            for (idx, ch) in flags.char_indices() {
+            let mut chars = flags.char_indices();
+            while let Some((idx, ch)) = chars.next() {
                 if inline_shorts.contains(&ch) {
                     let rest = &flags[idx + ch.len_utf8()..];
                     if rest.is_empty() {
@@ -1260,6 +1563,13 @@ pub(crate) fn interpreter_inline_code(program: &str, args: &[&str]) -> Option<St
                     } else {
                         rest.to_owned()
                     });
+                }
+                if single_char_shorts.contains(&ch) {
+                    let _ = chars.next();
+                    continue;
+                }
+                if attached_shorts.contains(&ch) {
+                    break;
                 }
                 if valued_shorts.contains(&ch) {
                     if idx + ch.len_utf8() == flags.len() {
@@ -1295,8 +1605,9 @@ fn runner(args: &[&str], subject: &str) -> C {
 fn alias(args: &[&str], subject: &str) -> C {
     args.iter()
         .filter_map(|a| a.split_once('=').map(|(_, body)| body))
-        .map(|body| nested(body, subject))
+        .map(|body| nested(body, ""))
         .reduce(C::max)
+        .map(|c| fill_subject(c, subject))
         .unwrap_or_else(|| C::new(R0, ReadOnly, subject))
 }
 
@@ -1320,11 +1631,7 @@ fn ssh(args: &[&str], subject: &str) -> C {
 }
 
 fn nested(src: &str, subject: &str) -> C {
-    simple_commands(src)
-        .iter()
-        .map(|w| classify_simple(w))
-        .reduce(C::max)
-        .unwrap_or_else(|| C::unknown(subject))
+    classify_commands(&simple_commands(src), subject)
 }
 
 /// `sh -c`, también dentro de un grupo de opciones cortas (`-lc`, `-ec`, `-xc`) y con `--`
@@ -2450,14 +2757,15 @@ fn git_exec_config(args: &[&str], env_assigns: &[(&str, &str)], subject: &str) -
     git_exec_entries(args)
         .into_iter()
         .map(|entry| match entry {
-            GitExecEntry::Value(val) => opaque(&val, subject),
+            GitExecEntry::Value(val) => opaque(&val, ""),
             GitExecEntry::EnvVar(var) => env_assigns
                 .iter()
                 .rev()
                 .find(|(k, _)| *k == var)
-                .map_or_else(|| C::unknown(subject), |(_, v)| opaque(v, subject)),
+                .map_or_else(|| C::unknown(""), |(_, v)| opaque(v, "")),
         })
         .reduce(C::max)
+        .map(|c| fill_subject(c, subject))
 }
 
 const DOCKER_VALUED: &[&str] = &[
@@ -2764,13 +3072,17 @@ fn sed(args: &[&str], subject: &str) -> C {
     } else {
         C::new(R0, ReadOnly, subject)
     };
-    for script in sed_scripts(args) {
-        for effect in sed_effects(&script) {
-            worst = worst.max(match effect {
-                SedEffect::Executes(text) => opaque(&text, subject),
-                SedEffect::WritesOutside => C::unknown(subject),
-            });
-        }
+    let effect_worst = sed_scripts(args)
+        .into_iter()
+        .flat_map(|script| sed_effects(&script))
+        .map(|effect| match effect {
+            SedEffect::Executes(text) => opaque(&text, ""),
+            SedEffect::WritesOutside => C::unknown(""),
+        })
+        .reduce(C::max)
+        .map(|c| fill_subject(c, subject));
+    if let Some(c) = effect_worst {
+        worst = worst.max(c);
     }
     worst
 }
@@ -2816,6 +3128,30 @@ mod tests {
         assert_eq!(
             interpreter_inline_code("php", &["-r", "echo 1;"]),
             Some("echo 1;".to_owned())
+        );
+        assert_eq!(
+            interpreter_inline_code("php", &["-E", "echo 1;"]),
+            Some("echo 1;".to_owned())
+        );
+        assert_eq!(
+            interpreter_inline_code("php", &["-B", "echo 1;"]),
+            Some("echo 1;".to_owned())
+        );
+        assert_eq!(
+            interpreter_inline_code("php", &["-R", "echo 1;"]),
+            Some("echo 1;".to_owned())
+        );
+        assert_eq!(
+            interpreter_inline_code("ruby", &["-Kue", "puts 1"]),
+            Some("puts 1".to_owned())
+        );
+        assert_eq!(
+            interpreter_inline_code("ruby", &["-F", "-e", "puts 1"]),
+            Some("puts 1".to_owned())
+        );
+        assert_eq!(
+            interpreter_inline_code("perl", &["-x", "-e", "print 1"]),
+            Some("print 1".to_owned())
         );
     }
 }

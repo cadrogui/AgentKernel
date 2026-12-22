@@ -20,7 +20,7 @@
 //! Decide sobre `Bash` y `Monitor` (los dos corren un comando de shell).
 //! Es una lista negra: reduce el riesgo, no lo elimina (p. ej. `x=aws; $x iam …`).
 
-use crate::rules::{classify_simple, r3_pattern, strip_wrappers};
+use crate::rules::{classify_simple, r3_pattern, strip_wrappers, strip_wrappers_detail};
 use crate::shell::simple_commands;
 use ak_domain::RiskClass;
 
@@ -54,8 +54,21 @@ pub fn check_command(command: &str) -> HostVerdict {
     }
     let mut unknown_text = Vec::new();
     for words in &commands {
-        // `env -S "…"` deja todo el comando en una sola palabra: se revisa como comando.
-        let unwrapped = strip_wrappers(words);
+        // `env -S "…"` / `env -S'…'` / `--split-string=…`: se revisa cada comando partido y
+        // también combinado con el resto de palabras (R2).
+        let detail = strip_wrappers_detail(words);
+        let unwrapped = detail.words;
+        for split_cmd in &detail.env_split_cmds {
+            if let HostVerdict::Deny(reason) = check_command(split_cmd) {
+                return HostVerdict::Deny(reason);
+            }
+        }
+        if let (Some(last), false) = (detail.env_split_cmds.last(), unwrapped.is_empty()) {
+            let combined = format!("{last} {}", unwrapped.join(" "));
+            if let HostVerdict::Deny(reason) = check_command(&combined) {
+                return HostVerdict::Deny(reason);
+            }
+        }
         if unwrapped
             .first()
             .is_some_and(|w| w.contains(char::is_whitespace))

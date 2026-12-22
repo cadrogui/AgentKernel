@@ -90,6 +90,11 @@ const NON_LAUNCHER_PROGRAMS: &[&str] = &[
     "rake",
     // Consulta de PATH (`type` no ejecuta su argumento; `command -v`/`-V` se filtra arriba).
     "type",
+    // Estructuras de control del shell cuyos argumentos son listas de valores o patrones, no
+    // comandos (`for p in claude; do $p -p hi; done` sigue cayendo por expansión en `$p`, R5).
+    "for",
+    "case",
+    "select",
     // Red, forja y clientes SQL.
     "gh",
     "curl",
@@ -310,13 +315,14 @@ fn nested_cli_text(src: &str, depth: usize, allow_arg_rule: bool, ctx: &mut Scan
     }
 
     cmds.iter()
-        .any(|words| nested_cli_simple(words, depth, allow_arg_rule, &assigns, ctx))
+        .any(|words| nested_cli_simple(words, depth, allow_arg_rule, false, &assigns, ctx))
 }
 
 fn nested_cli_simple(
     words: &[String],
     depth: usize,
     allow_arg_rule: bool,
+    check_local_assigns: bool,
     assigns: &[(&str, &str)],
     ctx: &mut ScanCtx<'_>,
 ) -> bool {
@@ -345,11 +351,14 @@ fn nested_cli_simple(
         }
     }
 
-    // Variables de entorno que ejecutan comandos (`GIT_SSH_COMMAND='…'`, `export ...`, `LESSOPEN`).
-    let local_assigns = collect_env_assignments(words, &detail);
-    for value in exec_env_values(&local_assigns) {
-        if opaque_hits_claude(&value, depth, false, ctx) {
-            return true;
+    // Variables de entorno que ejecutan comandos (cuando no vienen ya evaluadas por
+    // `nested_cli_text`, p. ej. tras desenvolver `rtk`, `flock` o `find -exec`).
+    if check_local_assigns {
+        let local_assigns = collect_env_assignments(words, &detail);
+        for value in exec_env_values(&local_assigns) {
+            if opaque_hits_claude(&value, depth, false, ctx) {
+                return true;
+            }
         }
     }
 
@@ -387,7 +396,7 @@ fn nested_cli_simple(
             RtkCommand::Exec(inner) => {
                 let owned: Vec<String> = inner.iter().map(|s| (*s).to_owned()).collect();
                 depth < MAX_NESTED_DEPTH
-                    && nested_cli_simple(&owned, depth + 1, allow_arg_rule, assigns, ctx)
+                    && nested_cli_simple(&owned, depth + 1, allow_arg_rule, true, assigns, ctx)
             }
             RtkCommand::Shell(cmd) => {
                 depth < MAX_NESTED_DEPTH && nested_cli_text(cmd, depth + 1, true, ctx)
@@ -402,7 +411,7 @@ fn nested_cli_simple(
             FlockCommand::Exec(inner) => {
                 let owned: Vec<String> = inner.iter().map(|s| (*s).to_owned()).collect();
                 depth < MAX_NESTED_DEPTH
-                    && nested_cli_simple(&owned, depth + 1, allow_arg_rule, assigns, ctx)
+                    && nested_cli_simple(&owned, depth + 1, allow_arg_rule, true, assigns, ctx)
             }
             FlockCommand::Shell(cmd) => {
                 depth < MAX_NESTED_DEPTH && nested_cli_text(cmd, depth + 1, true, ctx)
@@ -538,9 +547,13 @@ fn is_claude_arg(word: &str) -> bool {
 }
 
 /// El nombre del programa (último componente de ruta, sin contar `~` inicial) contiene una
-/// expansión del shell (`$`, `*`, `?`, `[`, `{`).
+/// expansión del shell (`$`, `*`, `?`, `[`, `{`). `[` y `[[` son builtins de prueba, no
+/// expansiones (R5).
 fn program_has_expansion(first: &str) -> bool {
     let program = first.rsplit('/').next().unwrap_or(first);
+    if matches!(program, "[" | "[[") {
+        return false;
+    }
     program.contains(['$', '*', '?', '[', '{'])
 }
 
@@ -1065,7 +1078,7 @@ fn find_exec_hits_claude(
             }
             if !inner.is_empty()
                 && depth < MAX_NESTED_DEPTH
-                && nested_cli_simple(&inner, depth + 1, true, assigns, ctx)
+                && nested_cli_simple(&inner, depth + 1, true, true, assigns, ctx)
             {
                 return true;
             }
@@ -1105,13 +1118,17 @@ fn git_exec_hits_claude(
     false
 }
 
-/// Quita los prefijos de receta de `make` (`@`, `-`, `+`) al inicio de cada línea o segmento
-/// tras `;` en `--eval` (B9.4: `make --eval='x:; @claude -p hi' x`).
+/// Quita los prefijos de receta de `make` (`@`, `-`, `+`) y espacios intercalados al inicio de
+/// cada línea o segmento tras `;` en `--eval` (B9.4, R10: `make --eval='x:; @ -claude -p hi' x`).
 fn strip_make_recipe_prefixes(text: &str) -> String {
     text.split('\n')
         .map(|line| {
             line.split(';')
-                .map(|seg| seg.trim_start().trim_start_matches(['@', '-', '+']))
+                .map(|seg| {
+                    seg.trim_start_matches(|c: char| {
+                        c.is_whitespace() || matches!(c, '@' | '-' | '+')
+                    })
+                })
                 .collect::<Vec<_>>()
                 .join("; ")
         })

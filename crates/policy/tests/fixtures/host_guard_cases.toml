@@ -472,3 +472,25 @@ note = "QA: montar $PWD sigue permitido"
 command = 'docker run --rm --network none -it -v /private/tmp/ak-casos:/work:ro alpine true'
 expect = "allow"
 note = "QA: -it suelto no se confunde con -v"
+
+# --- T-22b ronda 2 (R2): env -S con herramientas de nube o escapes de contenedor ------------
+
+[[case]]
+command = 'env -S "aws s3 ls"'
+expect = "deny"
+note = "R2: env -S con aws de solo lectura (credenciales reales del host)"
+
+[[case]]
+command = 'env -S "kubectl get pods -A"'
+expect = "deny"
+note = "R2: env -S con kubectl de solo lectura"
+
+[[case]]
+command = 'env -S "docker run --rm --network none -v ~/:/h alpine ls /h"'
+expect = "deny"
+note = "R2: env -S con montaje de ~ en contenedor"
+
+[[case]]
+command = "env -S'aws s3 ls'"
+expect = "deny"
+note = "R2: env -S pegado con aws"

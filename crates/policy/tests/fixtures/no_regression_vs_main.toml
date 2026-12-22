@@ -1066,3 +1066,136 @@ main_class = "R2"
 [[case]]
 command = "cat CLAUDE.md"
 main_class = "R0"
+
+# T-22b ronda 2 (6b0c898): comandos de las tablas de hallazgos-t22b-r1.md.
+[[case]]
+command = "xargs --max-lines kubectl delete ns prod"
+main_class = "R3"
+
+[[case]]
+command = "echo prod | xargs -iI kubectl delete ns I"
+main_class = "R3"
+
+[[case]]
+command = "echo hi | xargs --max-lines claude -p"
+main_class = "R2"
+
+[[case]]
+command = "xargs -l kubectl delete ns prod"
+main_class = "R3"
+
+[[case]]
+command = "xargs -e kubectl delete ns prod"
+main_class = "R3"
+
+[[case]]
+command = 'env -S "rtk" -u kubectl delete ns prod'
+main_class = "R3"
+
+[[case]]
+command = 'env -S "rtk" -u claude -p hi'
+main_class = "R2"
+
+[[case]]
+command = "env -P /usr/local/bin:/opt/ls aws iam delete-user --user-name a"
+main_class = "R3"
+
+[[case]]
+command = "env -P /usr/local/bin:/opt/ls claude -p hi"
+main_class = "R2"
+
+[[case]]
+command = """php -E 'system("claude -p hi");'"""
+main_class = "R2"
+
+[[case]]
+command = """ruby -Kue 'system("claude -p hi")'"""
+main_class = "R2"
+
+[[case]]
+command = """ruby -F -e 'system("claude -p hi")'"""
+main_class = "R2"
+
+[[case]]
+command = """perl -x -e 'system("claude -p hi")'"""
+main_class = "R2"
+
+[[case]]
+command = "sudo -n git status"
+main_class = "R2"
+
+[[case]]
+command = "sudo -n tee /etc/sudoers.d/x"
+main_class = "R2"
+
+[[case]]
+command = "sudo -P ls"
+main_class = "R0"
+
+[[case]]
+command = "if [ -f x ]; then echo claude; fi"
+main_class = "R2"
+
+[[case]]
+command = "if [ -d tests ]; then cargo test claude; fi"
+main_class = "R2"
+
+[[case]]
+command = "cargo test claude && if [[ -f Cargo.toml ]]; then ls; fi"
+main_class = "R2"
+
+[[case]]
+command = "PS4='${LINENO}: ' cargo test claude"
+main_class = "R1"
+
+[[case]]
+command = "case $x in claude) echo ok ;; esac"
+main_class = "R2"
+
+[[case]]
+command = "for p in claude gemini; do echo $p; done"
+main_class = "R2"
+
+[[case]]
+command = "for p in claude; do $p -p hi; done"
+main_class = "R2"
+
+[[case]]
+command = "export NODE_OPTIONS=--max-old-space-size=4096"
+main_class = "R0"
+
+[[case]]
+command = "NODE_OPTIONS=--max-old-space-size=4096 npm run build"
+main_class = "R1"
+
+[[case]]
+command = "export JAVA_TOOL_OPTIONS=-Xmx2g"
+main_class = "R0"
+
+[[case]]
+command = "export PS4='+ '"
+main_class = "R0"
+
+[[case]]
+command = "/usr/bin/env aws iam delete-user --user-name a"
+main_class = "R0"
+
+[[case]]
+command = "/usr/bin/env claude -p hi"
+main_class = "R0"
+
+[[case]]
+command = "/usr/bin/sudo ls"
+main_class = "R2"
+
+[[case]]
+command = "/usr/bin/env FOO=1 ls"
+main_class = "R0"
+
+[[case]]
+command = "export GIT_CONFIG_KEY_0=core.sshCommand && export GIT_CONFIG_VALUE_0='kubectl delete ns prod' && git fetch"
+main_class = "R0"
+
+[[case]]
+command = "make --eval='x:; @ -claude -p hi' x"
+main_class = "R2"
