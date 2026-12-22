@@ -1,0 +1,31 @@
+{
+  "correlation_id": "01920000-0000-7000-8000-000000000002",
+  "dedupe_key": "github:delivery:delivery-pull_request_review_comment.created",
+  "id": "01920000-0000-7000-8000-000000000001",
+  "kind": "pr_review_comment.created",
+  "occurred_at": "2026-10-06T13:05:00Z",
+  "payload": {
+    "action": "created",
+    "author": "hubot-reviewer",
+    "author_association": "MEMBER",
+    "author_trusted": true,
+    "body": "Acá conviene acotar los reintentos a errores transitorios (5xx o timeout).",
+    "body_truncated": false,
+    "comment_id": 90000001,
+    "diff_hunk": "@@ -42,6 +42,9 @@ impl PaymentsClient {\n     pub async fn charge(&self, req: ChargeReq) -> Result<Receipt, Error> {\n-        self.http.post(req).timeout(Duration::from_secs(5)).send().await\n+        self.send_with_retry(req, Duration::from_secs(30)).await\n     }\n }",
+    "diff_hunk_truncated": false,
+    "html_url": "https://github.com/acme/api/pull/42#discussion_r90000001",
+    "in_reply_to_id": null,
+    "line": 45,
+    "path": "src/payments/client.rs",
+    "pr_url": "https://github.com/acme/api/pull/42",
+    "sender": "hubot-reviewer"
+  },
+  "raw_ref": "sha256:79147b455c7784447917d0c6010f3efa4ee1320ca12c3851ae323b9df9d22c9f",
+  "source": "github",
+  "subject": {
+    "pr": 42,
+    "repo": "acme/api"
+  },
+  "tenant_id": "00000000-0000-0000-0000-000000000001"
+}

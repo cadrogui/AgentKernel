@@ -7,6 +7,8 @@
   "payload": {
     "action": "created",
     "author": "agentkernel[bot]",
+    "author_association": "MEMBER",
+    "author_trusted": false,
     "body": "Agregué el test `retry_exhausted` en 4e5f6a7.",
     "body_truncated": false,
     "comment_id": 5000000002,

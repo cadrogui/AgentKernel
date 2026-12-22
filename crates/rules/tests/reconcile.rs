@@ -224,7 +224,13 @@ async fn router_records_severity_and_human_mention(pool: PgPool) {
             ak_domain::EventSource::Github,
             "pr_review.submitted",
             pr_subject(),
-            serde_json::json!({"author": "ana", "state": "changes_requested", "body": "no"}),
+            serde_json::json!({
+                "author": "ana",
+                "author_trusted": true,
+                "body_empty": false,
+                "state": "changes_requested",
+                "body": "no"
+            }),
         ),
     )
     .await;

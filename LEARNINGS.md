@@ -2403,3 +2403,19 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: antes de dar por bueno un test que verifica que una condición impide un efecto (p. ej. "no se declara agotado", "no dispara breaker", "no se rechaza"), cerrar o neutralizar todas las demás fuentes que podrían producir el mismo resultado y comprobar a mano que el test falla al quitar la condición probada.
 - Trigger: cualquier test negativo o de retención sobre `planning::has_live_work`, breakers, pausas o filtros de estado.
 - Aplicaciones: 1 (T-18c-1 ronda 2, H6: `crates/scheduler/tests/planning.rs`)
+
+
+### L-1025 · Una comprobación de confianza se escribe como lista blanca: el valor ausente o desconocido no es de confianza · 2026-12-22 · estado: ACTIVA
+- Síntoma: en T-18c-2 ronda 1, `is_bot` rechazaba solo `type == Some("Bot")` y el sufijo `[bot]` sensible a mayúsculas, de modo que una cuenta con `type` ausente, `"Organization"`, `"Mannequin"`, `"bot"` en minúsculas o login `ci-helper[BOT]` pasaba como humana y podía quedar con `author_trusted = true`.
+- Causa raíz: escribir un filtro de seguridad por lista negra (`!is_bot`) hace que cualquier valor omitido, con distinta capitalización o de una categoría nueva falle abierto.
+- Regla: toda comprobación de confianza o procedencia en ingress se escribe como lista blanca explícita (p. ej. `type == Some("User")` y login en minúsculas ASCII sin sufijo `[bot]`), de modo que cualquier campo ausente o valor desconocido falle cerrado, y se fija con tests para tipo ausente, tipos no humanos y variaciones de mayúsculas.
+- Trigger: cualquier predicado de seguridad (`is_*`, `trusted`, `allowed`) sobre campos de webhooks o payloads externos.
+- Aplicaciones: 1 (T-18c-2 ronda 2, H1: `crates/ingress/src/github.rs` y `crates/ingress/tests/github_normalize.rs`)
+
+
+### L-1026 · El test de cobertura de kinds parte de una lista escrita a mano: un kind nuevo se agrega a esa lista en la misma tarea · 2026-12-22 · estado: ACTIVA
+- Síntoma: en T-18c-2 ronda 2 (H4), los eventos internos `budget.set`, `budget.soft_threshold`, `budget.exhausted`, `breaker.tripped` y `breaker.reset` (emitidos por `crates/scheduler/src` y las migraciones de ADR-0022) no tenían regla ni `ignore` en ninguna de las dos tablas de ruteo y generaban `rules.unmatched` espurios; el test `every_known_kind_has_a_rule_or_an_explicit_exclusion` pasaba igual porque nunca habían entrado en `known_events.json`.
+- Causa raíz: el test de cobertura solo verifica los eventos listados manualmente en `crates/rules/fixtures/known_events.json` (extensión de L-650 a emisores tanto en Rust como en SQL).
+- Regla: cada vez que una tarea agrega un `kind` nuevo en Rust (`emit_internal`, `EventKind::new`) o en una migración (`append_event`), agregar en la misma tarea su ejemplo a `crates/rules/fixtures/known_events.json` y su regla o `ignore` en ambas tablas de ruteo (`policies/routing.toml` y `crates/rules/fixtures/routing.toml`).
+- Trigger: cualquier emisor nuevo de eventos internos en `crates/` o `migrations/*.sql`.
+- Aplicaciones: 1 (T-18c-2 ronda 2, H4: `policies/routing.toml`, `crates/rules/fixtures/{routing.toml,known_events.json}` y `crates/rules/tests/router.rs`)

@@ -7,7 +7,10 @@
   "payload": {
     "action": "submitted",
     "author": "hubot-reviewer",
+    "author_association": "MEMBER",
+    "author_trusted": true,
     "body": "Falta cubrir el caso de reintento agotado.",
+    "body_empty": false,
     "body_truncated": false,
     "html_url": "https://github.com/acme/api/pull/42#pullrequestreview-80000001",
     "pr_url": "https://github.com/acme/api/pull/42",

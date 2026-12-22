@@ -1482,6 +1482,8 @@ async fn akctl_issue_links_pr_routes_pr_review_to_same_issue_and_second_wake_reu
             payload: json!({
                 "state": "changes_requested",
                 "author": "mikel",
+                "author_trusted": true,
+                "body_empty": false,
                 "body": "Agregar un test más",
                 "html_url": "https://github.com/acme/api/pull/1#pullrequestreview-1"
             }),
