@@ -238,6 +238,10 @@ struct ForgeState {
     get_script: VecDeque<u16>,
     /// `(status, custom_body, create_pr_anyway)` para `POST /pulls`.
     post_script: VecDeque<(u16, Option<Value>, bool)>,
+    /// Cabeceras extra opcionales para cada respuesta scripted de `POST /pulls`.
+    post_headers: VecDeque<Vec<(String, String)>>,
+    /// PRs crudos extra que se devuelven en `GET /pulls` (p. ej. `head.repo = null`).
+    raw_foreign_prs: Vec<Value>,
     last_auth: Option<String>,
     /// Hito opcional: se notifica cuando llega un `GET /pulls` y espera `gate` antes de responder.
     on_get_hit: Option<Arc<Notify>>,
@@ -301,7 +305,7 @@ async fn start_fake_forge(forge: Forge) -> String {
             .as_deref()
             .and_then(|h| h.split_once(':').map(|(_, b)| b));
         let wanted_base = q.base.as_deref();
-        let items: Vec<Value> = st
+        let mut items: Vec<Value> = st
             .prs
             .iter()
             .filter(|p| {
@@ -325,6 +329,7 @@ async fn start_fake_forge(forge: Forge) -> String {
                 })
             })
             .collect();
+        items.extend(st.raw_foreign_prs.clone());
         (StatusCode::OK, axum::Json(Value::Array(items))).into_response()
     }
 
@@ -371,7 +376,17 @@ async fn start_fake_forge(forge: Forge) -> String {
                 });
             }
             let payload = custom.unwrap_or_else(|| json!({ "message": format!("error {code}") }));
-            return (StatusCode::from_u16(code).unwrap(), axum::Json(payload)).into_response();
+            let mut resp =
+                (StatusCode::from_u16(code).unwrap(), axum::Json(payload)).into_response();
+            if let Some(extra) = st.post_headers.pop_front() {
+                for (k, v) in extra {
+                    resp.headers_mut().insert(
+                        axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                        axum::http::HeaderValue::from_str(&v).unwrap(),
+                    );
+                }
+            }
+            return resp;
         }
 
         let n = if st.next_pr == 0 { 1 } else { st.next_pr };
@@ -1541,4 +1556,293 @@ async fn akctl_issue_links_pr_routes_pr_review_to_same_issue_and_second_wake_reu
         .unwrap();
     assert_eq!(check.evidence["pr"], 1);
     assert_eq!(check.evidence["pr_action"], "reused");
+}
+
+/// H2: `Worker::new` rechaza al arrancar si algún repo con `publish_credential` y origen `https://`
+/// no corresponde al host de `AK_GITHUB_API_URL`, y acepta los tres casos válidos (loopback, mismo
+/// host GHE y `api.` + host del origen).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn worker_new_rejects_mismatched_forge_host_and_accepts_valid_three_cases(pool: PgPool) {
+    let app = app_pool(&pool).await;
+    let policies = temp_policies_granting("gh-publish");
+    register_publish_catalog(&pool, "gh-publish", "acme/api").await;
+
+    let make_registry = |origin: &str| {
+        let toml = format!(
+            "[repos.\"acme/api\"]\n\
+             origin = \"{origin}\"\n\
+             default_branch = \"main\"\n\
+             publish_credential = \"gh-publish\"\n"
+        );
+        RepoRegistry::parse(&toml).unwrap()
+    };
+
+    // 1. Mismatch: origen de otra forja vs `https://api.github.com` → rechazado al arrancar.
+    let tmp = TempDir::new().unwrap();
+    let mut s = setup("success", None);
+    s.config.policies_dir = policies.path().to_path_buf();
+    s.config.repos = make_registry("https://gitlab.example.com/acme/api.git");
+    s.config.repos_dir = Some(tmp.path().join("repos"));
+    s.config.github_api_url = "https://api.github.com".to_owned();
+    let err = ak_worker::Worker::new(s.config, app.clone(), ak_scheduler::Metrics::new().unwrap())
+        .await
+        .err()
+        .expect("debe rechazar host incompatible al arrancar");
+    assert!(
+        err.to_string().contains("no corresponde al origen"),
+        "error inesperado: {err}"
+    );
+
+    // 2. Los tres casos válidos arrancan sin error:
+    //    (a) loopback; (b) mismo host (GHE); (c) `api.` + host del origen.
+    for (origin, api_url) in [
+        (
+            "https://gitlab.example.com/acme/api.git",
+            "http://127.0.0.1:9",
+        ),
+        (
+            "https://ghe.example.com/acme/api.git",
+            "https://ghe.example.com/api/v3",
+        ),
+        ("https://github.com/acme/api.git", "https://api.github.com"),
+    ] {
+        let sub = TempDir::new().unwrap();
+        let mut s_ok = setup("success", None);
+        s_ok.config.policies_dir = policies.path().to_path_buf();
+        s_ok.config.repos = make_registry(origin);
+        s_ok.config.repos_dir = Some(sub.path().join("repos"));
+        s_ok.config.github_api_url = api_url.to_owned();
+        assert!(
+            ak_worker::Worker::new(
+                s_ok.config,
+                app.clone(),
+                ak_scheduler::Metrics::new().unwrap()
+            )
+            .await
+            .is_ok(),
+            "debe aceptar origin={origin} con api_url={api_url}"
+        );
+    }
+}
+
+/// H2 en la corrida: si el host de la forja configurada en el worker no corresponde al origen del
+/// repo, tras el `push` no se envía el token a la forja y el issue se bloquea con
+/// `push_failed` / `pr_forge_host_mismatch` (con `published_commit` ya registrado).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn runtime_forge_host_mismatch_blocks_without_calling_forge(pool: PgPool) {
+    let app = app_pool(&pool).await;
+    let mut s = setup("success", None);
+    let tmp = TempDir::new().unwrap();
+    let (remote, _base_sha) = init_bare_remote(tmp.path());
+    let wrapper = write_https_git_wrapper(tmp.path(), &remote);
+    let repos_dir = tmp.path().join("repos");
+    let policies = temp_policies_granting("gh-publish");
+    register_publish_catalog(&pool, "gh-publish", "acme/api").await;
+
+    let forge = Arc::new(Mutex::new(ForgeState::default()));
+    let forge_url = start_fake_forge(Arc::clone(&forge)).await;
+
+    let token = "ghs_PrHostMismatchToken0123456789abcdef";
+    s.config.policies_dir = policies.path().to_path_buf();
+    s.config.repos = registry_https("acme/api", "gh-publish");
+    s.config.repos_dir = Some(repos_dir);
+    s.config.github_api_url = forge_url;
+    s.config.static_credentials.set("AK_CRED_GH_PUBLISH", token);
+
+    let issue_id =
+        new_issue_with_repo(&app, "Fix con host incompatible", "cuerpo", "acme/api").await;
+
+    let mut w = worker(&app, s.config.clone()).await;
+    w.set_repo_git_bin(wrapper.clone());
+    w.set_publish_git_bin(wrapper);
+    w.set_publish_retry_backoff(Duration::from_millis(5));
+    // Forja que apunta a otro host (no coincide con `github.com`): debe fallar antes de salir a red.
+    w.set_publish_forge(
+        ak_verifiers::forge::GithubForge::new("https://api.otra-forja.invalid").unwrap(),
+    );
+
+    let tick = w.tick().await.unwrap();
+    assert_eq!(tick.runs.len(), 1);
+    let rep = &tick.runs[0];
+    assert_eq!(rep.issue_state, Some(IssueState::Blocked));
+    assert!(rep.published_commit.is_some());
+    assert_eq!(rep.published_pr, None);
+
+    // La forja falsa no recibió ninguna petición.
+    assert_eq!(forge.lock().unwrap().get_count, 0);
+    assert_eq!(forge.lock().unwrap().post_count, 0);
+
+    let mut conn = app.acquire().await.unwrap();
+    let stored = issues::get(&mut conn, issue_id).await.unwrap().unwrap();
+    assert_eq!(stored.block_reason, Some(BlockReason::PushFailed));
+    let payload: Value = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE kind = 'repo.push_failed' AND dedupe_key = $1",
+    )
+    .bind(format!("repo.push_failed:{}", rep.run_id))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(payload["reason"], "pr_forge_host_mismatch");
+    assert_eq!(payload["attempts"], 0);
+    assert_eq!(payload["commit"].as_str(), rep.published_commit.as_deref());
+
+    // Credencial revocada igualmente.
+    let revoked_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM credentials_issued WHERE run_id = $1 AND revoked_at IS NOT NULL",
+    )
+    .bind(rep.run_id.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(revoked_count, 1);
+}
+
+/// H3: un PR abierto con `head.repo = null` (fork borrado) NO se adopta: el worker crea el propio;
+/// y si la forja responde 422 "already exists" sin ningún PR válido del repo, falla cerrado con
+/// `pr_open_failed`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn foreign_pr_with_null_head_repo_is_not_adopted(pool: PgPool) {
+    let app = app_pool(&pool).await;
+    let mut s = setup("success", None);
+    let tmp = TempDir::new().unwrap();
+    let (remote, _base_sha) = init_bare_remote(tmp.path());
+    let wrapper = write_https_git_wrapper(tmp.path(), &remote);
+    let repos_dir = tmp.path().join("repos");
+    let policies = temp_policies_granting("gh-publish");
+    register_publish_catalog(&pool, "gh-publish", "acme/api").await;
+
+    let forge = Arc::new(Mutex::new(ForgeState::default()));
+    let forge_url = start_fake_forge(Arc::clone(&forge)).await;
+
+    let token = "ghs_PrNullHeadRepoToken0123456789abcdef";
+    s.config.policies_dir = policies.path().to_path_buf();
+    s.config.repos = registry_https("acme/api", "gh-publish");
+    s.config.repos_dir = Some(repos_dir);
+    s.config.github_api_url = forge_url;
+    s.config.static_credentials.set("AK_CRED_GH_PUBLISH", token);
+
+    let mut w = worker(&app, s.config.clone()).await;
+    w.set_repo_git_bin(wrapper.clone());
+    w.set_publish_git_bin(wrapper);
+    w.set_publish_retry_backoff(Duration::from_millis(5));
+
+    // Caso A: hay un PR #999 con `head.repo = null` → NO se adopta, se crea el PR #1 propio.
+    let issue_a = new_issue_with_repo(&app, "No adoptar fork borrado", "cuerpo", "acme/api").await;
+    forge.lock().unwrap().raw_foreign_prs.push(json!({
+        "number": 999,
+        "state": "open",
+        "head": {
+            "ref": format!("ak/issue-{issue_a}"),
+            "sha": "1111111111111111111111111111111111111111",
+            "repo": null
+        },
+        "base": { "ref": "main", "sha": "0000000000000000000000000000000000000000" }
+    }));
+
+    let tick_a = w.tick().await.unwrap();
+    assert_eq!(tick_a.runs.len(), 1);
+    assert_eq!(
+        tick_a.runs[0].published_pr,
+        Some(PublishedPr::Created {
+            number: 1,
+            fingerprint: "github:pr:acme/api#1".to_owned(),
+        })
+    );
+    assert_eq!(forge.lock().unwrap().post_count, 1);
+
+    // Caso B: `head.repo = null` y `POST /pulls` responde 422 "already exists" → falla cerrado.
+    let issue_b = new_issue_with_repo(
+        &app,
+        "Fork borrado + 422 already exists",
+        "cuerpo",
+        "acme/api",
+    )
+    .await;
+    {
+        let mut st = forge.lock().unwrap();
+        st.raw_foreign_prs = vec![json!({
+            "number": 888,
+            "state": "open",
+            "head": {
+                "ref": format!("ak/issue-{issue_b}"),
+                "sha": "1111111111111111111111111111111111111111",
+                "repo": null
+            },
+            "base": { "ref": "main", "sha": "0000000000000000000000000000000000000000" }
+        })];
+        st.post_script.push_back((
+            422,
+            Some(json!({
+                "message": "Validation Failed",
+                "errors": [{ "message": "A pull request already exists" }]
+            })),
+            false,
+        ));
+    }
+    let tick_b = w.tick().await.unwrap();
+    assert_eq!(tick_b.runs.len(), 1);
+    assert_eq!(tick_b.runs[0].issue_state, Some(IssueState::Blocked));
+    assert_eq!(tick_b.runs[0].published_pr, None);
+    let payload: Value = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE kind = 'repo.push_failed' AND dedupe_key = $1",
+    )
+    .bind(format!("repo.push_failed:{}", tick_b.runs[0].run_id))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(payload["reason"], "pr_open_failed");
+}
+
+/// H5: un 403 con `x-ratelimit-remaining: 0` se reintenta como falla pasajera y termina creando
+/// el PR en el intento siguiente.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn forbidden_403_rate_limit_retries_and_succeeds(pool: PgPool) {
+    let app = app_pool(&pool).await;
+    let mut s = setup("success", None);
+    let tmp = TempDir::new().unwrap();
+    let (remote, _base_sha) = init_bare_remote(tmp.path());
+    let wrapper = write_https_git_wrapper(tmp.path(), &remote);
+    let repos_dir = tmp.path().join("repos");
+    let policies = temp_policies_granting("gh-publish");
+    register_publish_catalog(&pool, "gh-publish", "acme/api").await;
+
+    let forge = Arc::new(Mutex::new(ForgeState::default()));
+    {
+        let mut st = forge.lock().unwrap();
+        st.post_script.push_back((
+            403,
+            Some(json!({ "message": "API rate limit exceeded" })),
+            false,
+        ));
+        st.post_headers
+            .push_back(vec![("x-ratelimit-remaining".into(), "0".into())]);
+    }
+    let forge_url = start_fake_forge(Arc::clone(&forge)).await;
+
+    let token = "ghs_PrRateLimit403Token0123456789abcdef";
+    s.config.policies_dir = policies.path().to_path_buf();
+    s.config.repos = registry_https("acme/api", "gh-publish");
+    s.config.repos_dir = Some(repos_dir);
+    s.config.github_api_url = forge_url;
+    s.config.static_credentials.set("AK_CRED_GH_PUBLISH", token);
+
+    let _issue_id =
+        new_issue_with_repo(&app, "Reintentar 403 rate limit", "cuerpo", "acme/api").await;
+
+    let mut w = worker(&app, s.config.clone()).await;
+    w.set_repo_git_bin(wrapper.clone());
+    w.set_publish_git_bin(wrapper);
+    w.set_publish_retry_backoff(Duration::from_millis(5));
+
+    let tick = w.tick().await.unwrap();
+    assert_eq!(tick.runs.len(), 1);
+    assert_eq!(tick.runs[0].issue_state, Some(IssueState::Done));
+    assert_eq!(
+        tick.runs[0].published_pr,
+        Some(PublishedPr::Created {
+            number: 1,
+            fingerprint: "github:pr:acme/api#1".to_owned(),
+        })
+    );
+    assert_eq!(forge.lock().unwrap().post_count, 2);
 }

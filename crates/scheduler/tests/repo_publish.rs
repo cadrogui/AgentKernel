@@ -506,6 +506,42 @@ async fn block_verification_push_failed_allows_pr_reason_after_published_commit(
         }]
     });
 
+    // 0. H6: sin `published_commit` registrado, un motivo `pr_*` (con o sin `pr_number`) es
+    //    rechazado y el issue permanece en `verifying`.
+    let err = sched
+        .block_verification_push_failed(
+            run_id,
+            issue_id,
+            &fail_verdict,
+            "acme/api",
+            commit,
+            "pr_open_failed",
+            1,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("published_commit"), "{err}");
+    let err = sched
+        .block_verification_push_failed(
+            run_id,
+            issue_id,
+            &fail_verdict,
+            "acme/api",
+            commit,
+            "pr_fingerprint_in_use",
+            1,
+            Some(42),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("published_commit"), "{err}");
+    {
+        let mut conn = app.acquire().await.unwrap();
+        let stored = issues::get(&mut conn, issue_id).await.unwrap().unwrap();
+        assert_eq!(stored.state, IssueState::Verifying);
+    }
+
     // Registrar `published_commit` primero (simula un `push` ya exitoso).
     {
         let mut conn = app.acquire().await.unwrap();

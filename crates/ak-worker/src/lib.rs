@@ -663,6 +663,7 @@ impl Worker {
             &merge_specs,
             &config.repos,
         )?;
+        check_publish_forge_hosts(&config.github_api_url, &config.repos)?;
         if let Some(spec) = config
             .experiments
             .all()
@@ -936,6 +937,11 @@ impl Worker {
     /// Reemplaza el binario `git` usado para publicar desde el espejo (solo tests, L-056).
     pub fn set_publish_git_bin(&mut self, path: std::path::PathBuf) {
         self.publish_git_bin = path;
+    }
+
+    /// Reemplaza el cliente de la forja usado al abrir PRs tras el `push` (solo tests, L-056).
+    pub fn set_publish_forge(&mut self, forge: ak_verifiers::forge::GithubForge) {
+        self.publish_forge = forge;
     }
 
     /// Reemplaza la espera inicial entre reintentos transitorios de `git push` (solo tests).
@@ -3260,7 +3266,6 @@ impl Worker {
             // entre los verificadores locales y `push`/remotos.
             let mut secret_block: Option<secret_scan::ScanReport> = None;
             let mut push_block: Option<PushFailure> = None;
-            let mut scan_cancelled = false;
             let mut publish_lease_lost = false;
             let mut publish_halted = false;
             if verdict.passed && !lost.is_cancelled() && !halt_cancel.is_cancelled() {
@@ -3353,9 +3358,7 @@ impl Worker {
                         verdict = verdict.with_check(secret_scan_found_check(&scan_report));
                         secret_block = Some(scan_report);
                     }
-                    PrePublishScan::Cancelled => {
-                        scan_cancelled = true;
-                    }
+                    PrePublishScan::Cancelled => {}
                     PrePublishScan::Failed { repo, branch, code } => {
                         report.secret_scan = Some(SecretScanSummary::Failed {
                             reason: code.to_owned(),
@@ -3367,7 +3370,7 @@ impl Worker {
             }
             drop(halt_watch);
             drop(heartbeat);
-            if publish_lease_lost || (scan_cancelled && lost.is_cancelled()) {
+            if publish_lease_lost || lost.is_cancelled() {
                 tracing::warn!(
                     run_id = %lease.run_id,
                     issue_id = %lease.issue_id,
@@ -4021,12 +4024,15 @@ impl Worker {
         }
 
         // Con origen local no hay forja: la rama queda publicada sin abrir PR.
-        if matches!(entry.origin, ak_policy::repos::RepoOrigin::Local(_)) {
-            return Ok(PrePublishPush::Published {
-                push: published,
-                pr: PublishedPr::SkippedLocalOrigin,
-            });
-        }
+        let origin_url = match &entry.origin {
+            ak_policy::repos::RepoOrigin::Local(_) => {
+                return Ok(PrePublishPush::Published {
+                    push: published,
+                    pr: PublishedPr::SkippedLocalOrigin,
+                });
+            }
+            ak_policy::repos::RepoOrigin::Https(url) => url.as_str(),
+        };
 
         let make_pr_fail = |code: &str, attempts: u32, pr_number: Option<u64>| {
             PrePublishPush::Failed(PushFailure {
@@ -4039,6 +4045,18 @@ impl Worker {
                 commit_published: true,
             })
         };
+
+        // H2: antes de enviar el token a la forja, verificar que el host de la API corresponde al
+        // host del origen del repo (loopback, mismo host, o `api.` + host).
+        if !self.publish_forge.host_matches_origin(origin_url) {
+            tracing::warn!(
+                run_id = %lease.run_id,
+                issue_id = %lease.issue_id,
+                repo = %published.repo,
+                "el host de la API de la forja no corresponde al origen del repositorio; no se envía el token"
+            );
+            return Ok(make_pr_fail("pr_forge_host_mismatch", 0, None));
+        }
 
         let pr_title = repo_pr::build_pr_title(lease.issue_id, issue_title, redactor);
         let pr_body = repo_pr::build_pr_body(lease.issue_id, lease.run_id, &published.commit);
@@ -6266,6 +6284,32 @@ fn reject_self_app_checks(
                     check.app_id.unwrap_or_default()
                 ),
             });
+        }
+    }
+    Ok(())
+}
+
+/// Comprueba al arrancar (H2) que `AK_GITHUB_API_URL` es válida y que su host corresponde al
+/// origen `https://` de todo repositorio registrado con `publish_credential` (loopback, mismo
+/// host o `api.` + host del origen). Así se rechaza una configuración incompatible antes de
+/// publicar ninguna rama.
+fn check_publish_forge_hosts(
+    github_api_url: &str,
+    repos: &ak_policy::repos::RepoRegistry,
+) -> Result<(), WorkerError> {
+    let api_host =
+        ak_verifiers::forge::validate_base_url(github_api_url).map_err(WorkerError::Github)?;
+    for entry in repos.iter() {
+        if entry.publish_credential.is_none() {
+            continue;
+        }
+        if let ak_policy::repos::RepoOrigin::Https(origin_url) = &entry.origin
+            && !ak_verifiers::forge::api_host_matches_origin(&api_host, origin_url)
+        {
+            return Err(WorkerError::Github(format!(
+                "el host de AK_GITHUB_API_URL ({api_host}) no corresponde al origen del repositorio {}",
+                entry.name
+            )));
         }
     }
     Ok(())

@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use reqwest::header::{AUTHORIZATION, HeaderValue};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER};
 use serde::Deserialize;
 
 use crate::merge::MergeMethod;
@@ -50,8 +50,8 @@ pub enum ForgeCallError {
     /// Falla de transporte, conexión o timeout (transitoria).
     #[error("error de red contra la forja")]
     Network,
-    /// Límite de frecuencia HTTP 429 (transitoria).
-    #[error("la forja respondió 429 (límite de frecuencia)")]
+    /// Límite de frecuencia HTTP 429 o 403 de rate limit (transitoria).
+    #[error("la forja respondió límite de frecuencia")]
     RateLimited,
     /// Error 5xx del servidor de la forja (transitoria).
     #[error("la forja respondió {status}")]
@@ -109,6 +109,7 @@ pub enum MergeOutcome {
 #[derive(Clone)]
 pub struct GithubForge {
     base_url: String,
+    host: String,
     client: reqwest::Client,
 }
 
@@ -185,10 +186,132 @@ fn is_pr_already_exists_422(body: &[u8]) -> bool {
             .any(matches_msg)
 }
 
-fn map_error_status(status: u16, body: &[u8], check_already_exists: bool) -> ForgeCallError {
+/// Devuelve `true` si `host` (en minúsculas, sin puerto) es una dirección de loopback local.
+pub fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "[::1]"
+    )
+}
+
+/// Valida la URL base de la API de la forja (H1): exige `https://<autoridad>[/ruta]` o `http://`
+/// únicamente hacia loopback (`127.0.0.1`, `localhost`, `[::1]`), sin credenciales (`@`), query
+/// (`?`), fragmento (`#`), espacios ni caracteres de control. Devuelve el host normalizado en
+/// minúsculas y sin puerto.
+pub fn validate_base_url(url: &str) -> Result<String, String> {
+    if url.is_empty()
+        || url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '?' | '#'))
+    {
+        return Err(
+            "URL base de la forja inválida (sin espacios, controles, @, ? ni #)".to_owned(),
+        );
+    }
+    let is_http = if url.starts_with("https://") {
+        false
+    } else if url.starts_with("http://") {
+        true
+    } else {
+        return Err(
+            "URL base de la forja inválida: debe usar https:// o http:// a loopback".into(),
+        );
+    };
+    let parsed =
+        reqwest::Url::parse(url).map_err(|_| "URL base de la forja inválida".to_owned())?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(
+            "URL base de la forja inválida (no admite credenciales, query ni fragmento)".into(),
+        );
+    }
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return Err("URL base de la forja sin host".to_owned());
+    };
+    let host_lower = host.to_ascii_lowercase();
+    if is_http && !is_loopback_host(&host_lower) {
+        return Err(
+            "URL base de la forja con http:// solo se permite hacia 127.0.0.1, localhost o [::1]"
+                .to_owned(),
+        );
+    }
+    Ok(host_lower)
+}
+
+/// Comprueba que el host de la API de la forja (`api_host`, normalizado sin puerto) corresponde
+/// al host del origen `https://` de un repositorio (H2):
+/// 1. `api_host` es loopback (`127.0.0.1`, `localhost`, `[::1]`);
+/// 2. `api_host` es igual al host del origen (p. ej. GitHub Enterprise Server);
+/// 3. `api_host` es `api.` + el host del origen (`api.github.com` ↔ `github.com`).
+pub fn api_host_matches_origin(api_host: &str, origin_url: &str) -> bool {
+    let api = api_host.to_ascii_lowercase();
+    if api.is_empty() {
+        return false;
+    }
+    if is_loopback_host(&api) {
+        return true;
+    }
+    if !origin_url.starts_with("https://") {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(origin_url) else {
+        return false;
+    };
+    let Some(origin_host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let origin = origin_host.to_ascii_lowercase();
+    api == origin || api.strip_prefix("api.") == Some(origin.as_str())
+}
+
+fn valid_pr_number(number: u64) -> bool {
+    number > 0 && i64::try_from(number).is_ok()
+}
+
+fn mentions_rate_limit(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("rate limit") || lower.contains("abuse detection")
+}
+
+fn is_rate_limited_403(headers: &HeaderMap, body: &[u8]) -> bool {
+    if headers.contains_key(RETRY_AFTER) {
+        return true;
+    }
+    if headers
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "0")
+    {
+        return true;
+    }
+    if let Ok(parsed) = serde_json::from_slice::<ValidationErrorBody>(body) {
+        if parsed.message.as_deref().is_some_and(mentions_rate_limit)
+            || parsed
+                .errors
+                .iter()
+                .filter_map(|e| e.message.as_deref())
+                .any(mentions_rate_limit)
+        {
+            return true;
+        }
+        return false;
+    }
+    mentions_rate_limit(&String::from_utf8_lossy(body))
+}
+
+fn map_error_status(
+    status: u16,
+    headers: &HeaderMap,
+    body: &[u8],
+    check_already_exists: bool,
+) -> ForgeCallError {
     match status {
         300..=399 => ForgeCallError::Redirect { status },
         401 => ForgeCallError::Unauthorized,
+        403 if is_rate_limited_403(headers, body) => ForgeCallError::RateLimited,
         403 => ForgeCallError::Forbidden,
         404 => ForgeCallError::NotFound,
         422 if check_already_exists && is_pr_already_exists_422(body) => {
@@ -213,7 +336,9 @@ fn auth(token: Option<&str>) -> Result<Option<HeaderValue>, String> {
 
 impl GithubForge {
     pub fn new(base_url: &str) -> Result<Self, String> {
+        let host = validate_base_url(base_url)?;
         let client = reqwest::Client::builder()
+            .no_proxy()
             .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .user_agent("agentkernel-merge")
@@ -221,8 +346,19 @@ impl GithubForge {
             .map_err(|e| e.without_url().to_string())?;
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_owned(),
+            host,
             client,
         })
+    }
+
+    /// Host normalizado (en minúsculas, sin puerto) de la URL base de esta forja.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// Comprueba si el host de esta forja corresponde al origen `https://` dado (H2).
+    pub fn host_matches_origin(&self, origin_url: &str) -> bool {
+        api_host_matches_origin(&self.host, origin_url)
     }
 
     async fn send(
@@ -400,7 +536,7 @@ impl GithubForge {
         &self,
         request: reqwest::RequestBuilder,
         token: &str,
-    ) -> Result<(u16, Vec<u8>), ForgeCallError> {
+    ) -> Result<(u16, HeaderMap, Vec<u8>), ForgeCallError> {
         let auth_value = auth(Some(token))
             .map_err(|_| ForgeCallError::InvalidInput)?
             .ok_or(ForgeCallError::InvalidInput)?;
@@ -412,6 +548,7 @@ impl GithubForge {
             .await
             .map_err(|_| ForgeCallError::Network)?;
         let status = response.status().as_u16();
+        let headers = response.headers().clone();
         let mut body = Vec::new();
         while let Some(chunk) = response
             .chunk()
@@ -423,7 +560,7 @@ impl GithubForge {
             }
             body.extend_from_slice(&chunk);
         }
-        Ok((status, body))
+        Ok((status, headers, body))
     }
 
     /// Busca los PRs **abiertos** cuya rama de origen es `head_branch` del mismo `repo` y cuya
@@ -447,23 +584,25 @@ impl GithubForge {
             ("base", base_branch),
             ("per_page", "100"),
         ]);
-        let (status, body) = self.send_typed(req, token).await?;
+        let (status, headers, body) = self.send_typed(req, token).await?;
         if !(200..300).contains(&status) {
-            return Err(map_error_status(status, &body, false));
+            return Err(map_error_status(status, &headers, &body, false));
         }
         let prs: Vec<ForgePr> =
             serde_json::from_slice(&body).map_err(|_| ForgeCallError::InvalidResponse)?;
+        if prs.iter().any(|p| !valid_pr_number(p.number)) {
+            return Err(ForgeCallError::InvalidResponse);
+        }
         Ok(prs
             .into_iter()
             .filter(|p| {
-                p.number > 0
-                    && p.state == "open"
+                p.state == "open"
                     && p.head.git_ref == head_branch
                     && p.base.git_ref == base_branch
                     && p.head
                         .repo
                         .as_ref()
-                        .is_none_or(|r| r.full_name.eq_ignore_ascii_case(repo))
+                        .is_some_and(|r| r.full_name.eq_ignore_ascii_case(repo))
             })
             .collect())
     }
@@ -490,15 +629,23 @@ impl GithubForge {
             "head": head_branch,
             "base": base_branch,
         });
-        let (status, resp_body) = self
+        let (status, headers, resp_body) = self
             .send_typed(self.client.post(url).json(&payload), token)
             .await?;
         if !(200..300).contains(&status) {
-            return Err(map_error_status(status, &resp_body, true));
+            return Err(map_error_status(status, &headers, &resp_body, true));
         }
         let pr: ForgePr =
             serde_json::from_slice(&resp_body).map_err(|_| ForgeCallError::InvalidResponse)?;
-        if pr.number == 0 {
+        if !valid_pr_number(pr.number) {
+            return Err(ForgeCallError::InvalidResponse);
+        }
+        if pr
+            .head
+            .repo
+            .as_ref()
+            .is_some_and(|r| !r.full_name.eq_ignore_ascii_case(repo))
+        {
             return Err(ForgeCallError::InvalidResponse);
         }
         Ok(pr)

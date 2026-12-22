@@ -126,9 +126,11 @@ pub fn fallback_pr_title(issue_id: IssueId) -> String {
     format!("ak: cambios del issue {issue_id}")
 }
 
-/// Arma el título del PR a partir del título del issue: una sola línea, sin caracteres de control,
-/// largo acotado, pasado por el redactor de la corrida y por `ak_domain::memory::find_secret`.
-/// Si queda vacío o cualquiera de los dos detecta un secreto, devuelve [`fallback_pr_title`].
+/// Arma el título del PR a partir del título del issue: una sola línea, sin caracteres de control
+/// ni invisibles (`ak_domain::memory::is_invisible`), largo acotado, pasado por el redactor de la
+/// corrida y por `ak_domain::memory::find_secret` sobre el original, el texto saneado completo
+/// (antes de recortar) y el texto recortado. Si queda vacío o cualquiera detecta un secreto,
+/// devuelve [`fallback_pr_title`].
 pub fn build_pr_title(issue_id: IssueId, raw_title: &str, redactor: &SandboxEnv) -> String {
     if ak_domain::memory::find_secret(raw_title).is_some() {
         return fallback_pr_title(issue_id);
@@ -137,12 +139,12 @@ pub fn build_pr_title(issue_id: IssueId, raw_title: &str, redactor: &SandboxEnv)
         return fallback_pr_title(issue_id);
     }
 
-    let mut collapsed = String::with_capacity(raw_title.len().min(MAX_PR_TITLE_CHARS));
+    let mut collapsed = String::with_capacity(raw_title.len());
     let mut prev_space = true;
     for ch in raw_title.chars() {
         let mapped = match ch {
             '\r' | '\n' | '\t' => ' ',
-            c if c.is_control() => continue,
+            c if c.is_control() || ak_domain::memory::is_invisible(c) => continue,
             c if c.is_whitespace() => ' ',
             c => c,
         };
@@ -156,8 +158,15 @@ pub fn build_pr_title(issue_id: IssueId, raw_title: &str, redactor: &SandboxEnv)
             prev_space = false;
         }
     }
-    let truncated: String = collapsed
-        .trim()
+    let sanitized = collapsed.trim();
+    if sanitized.is_empty()
+        || ak_domain::memory::find_secret(sanitized).is_some()
+        || redactor.redact(sanitized) != sanitized
+    {
+        return fallback_pr_title(issue_id);
+    }
+
+    let truncated: String = sanitized
         .chars()
         .take(MAX_PR_TITLE_CHARS)
         .collect::<String>()
@@ -457,6 +466,26 @@ mod tests {
             build_pr_title(id, "Fix ghp_\x001234567890abcdef1234567890abcdef1234", &env),
             fallback
         );
+        // H4: secreto con carácter de control intercalado que cruza la columna 200 (el recorte
+        // solo le corta el final; el escaneo previo al recorte debe atraparlo).
+        let crossing_200 = format!(
+            "{} ghp_\x001234567890abcdef1234567890abcdef1234",
+            "x".repeat(185)
+        );
+        assert_eq!(build_pr_title(id, &crossing_200, &env), fallback);
+        // H4: token con espacio de ancho cero (`\u{200B}`) intercalado.
+        assert_eq!(
+            build_pr_title(
+                id,
+                "Fix ghp_\u{200B}1234567890abcdef1234567890abcdef1234",
+                &env
+            ),
+            fallback
+        );
+        // H4: caracteres invisibles y de dirección se quitan también en títulos limpios.
+        let cleaned = build_pr_title(id, "Arreglar\u{200B} \u{202E}parser\u{FEFF}", &env);
+        assert_eq!(cleaned, "Arreglar parser");
+        assert!(!cleaned.chars().any(ak_domain::memory::is_invisible));
     }
 
     #[test]
