@@ -996,4 +996,16 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - De paso (commit aparte): el test `each_run_records_the_arm_of_its_issue` de experimentos fallaba por azar; ahora crea issues hasta cubrir los tres brazos. Regla nueva L-1022 (un test de webhook usa un cuerpo real de la forja).
   - 13 tests nuevos. Validación del coordinador: lint y lint-arch en verde, `just test` 1574 pasados, 0 fallados, 47 ignorados; `just test-sandbox` 46 pasados, 0 fallados.
   - Para Mikel (H6): al configurar el webhook de Limceron hay que definir también `AK_GITHUB_ALLOWED_REPOS=limceron-lang/limceron`.
-- **Etapa 3, lo que sigue:** T-18c-1 a T-18c-4 (implementación de ADR-0077: el issue espera el desenlace de su PR).
+- **T-18c-1, el issue espera su PR: estado, tablas y guardas (Gemini 4 Neon medio, dos rondas; validó el coordinador con una segunda mirada de Gemini 4 Carbon; 2026-12-22):** commits `2bddc18` y `4b40741`, merge `d44de13`. Primera de las cuatro tareas de ADR-0077.
+  - Qué es: el estado nuevo del issue (`awaiting_pr`), la tabla que observa el cierre del PR (`pr_watches`) con sus guardas en la base, la función que cierra un issue cuando su PR se mergea o se cierra fuera de la espera (`settle_pr_closure_for_issue`) y los contratos de API, `akctl` y avisos.
+  - No cambia nada de lo que hoy corre: ningún camino del worker lleva todavía un issue a `awaiting_pr`.
+  - Tres migraciones: `20261222190000` (enums), `20261222190100` (tabla, guardas, función) y `20261222190200` (correcciones de la ronda 2). Sin archivos protegidos.
+  - Ronda 2, por siete hallazgos de la segunda mirada (uno también del coordinador):
+    - Un issue podía cerrarse en `done` con una confirmación de merge vieja. Ahora la confirmación y el cierre van en la misma transacción, y `leased → done` y `blocked → done` solo los hace la función de cierre.
+    - La corrida que se corta cuando una persona mergea o cierra el PR contaba contra el agente (tope diario, breaker, eficiencia, experimentos). Ahora lleva `driver_outcome = 'pr_settled'` y se excluye igual que las cortadas por cuota o por parada de emergencia.
+    - La función de cierre tomaba los candados en orden inverso al resto de la plataforma (riesgo de interbloqueo). Quedó: jobs → issue → corridas → `pr_watches` → eventos.
+    - Con dos PR vinculados, el cierre del viejo podía cortar el trabajo sobre el nuevo. En `leased` y `verifying` solo vale el último PR vinculado.
+    - Dos tests no probaban lo que decían; un índice nuevo que las guardas no podían usar; restricciones y casos negativos que faltaban.
+  - 14 tests nuevos. Validación del coordinador: lint y lint-arch en verde, `just test` 1588 pasados, 0 fallados, 47 ignorados; `just test-sandbox` 46 pasados, 0 fallados; el binario con la carrera de candados, 10 de 10.
+  - Reglas nuevas L-1023 y L-1024. Decisiones anotadas en H67.
+- **Etapa 3, lo que sigue:** T-18c-2 (ingress y reglas de ruteo, archivo protegido), T-18c-3 (store y scheduler de las esperas) y T-18c-4 (enganche en el worker).
