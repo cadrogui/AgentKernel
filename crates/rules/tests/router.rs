@@ -487,3 +487,416 @@ fn issue_target_is_only_for_update_issue_and_excludes_fingerprint() {
         );
     }
 }
+
+fn both_tables() -> [(PathBuf, Router); 2] {
+    [fixtures().join("routing.toml"), production_table_path()].map(|path| {
+        let router = Router::load(&path).unwrap();
+        (path, router)
+    })
+}
+
+/// ADR-0077 §4.3: orden y precedencia de `pr_review.submitted` en ambas tablas.
+#[test]
+fn pr_review_routing_follows_adr_0077_table() {
+    for (path, router) in both_tables() {
+        let label = path.display();
+
+        // Aprobación siempre gana sobre las demás reglas (confiable o no).
+        for trusted in [true, false] {
+            let approved = event(
+                EventSource::Github,
+                "pr_review.submitted",
+                pr_subject(),
+                serde_json::json!({
+                    "author": "ana",
+                    "author_trusted": trusted,
+                    "body_empty": true,
+                    "state": "approved",
+                    "body": null,
+                    "html_url": "https://github.com/acme/api/pull/12#r1"
+                }),
+            );
+            assert!(
+                matches!(
+                    router.route(&approved, 1),
+                    Decision::Annotate {
+                        rule: Some(ref r),
+                        own_actor: false,
+                        ..
+                    } if r == "pr-review-approved"
+                ),
+                "{label} approved trusted={trusted}"
+            );
+        }
+
+        // Autor no confiable o bot → anota (`pr-review-untrusted`), no despierta.
+        let untrusted = event(
+            EventSource::Github,
+            "pr_review.submitted",
+            pr_subject(),
+            serde_json::json!({
+                "author": "externo",
+                "author_trusted": false,
+                "body_empty": false,
+                "state": "changes_requested",
+                "body": "cambiar esto",
+                "html_url": "https://github.com/acme/api/pull/12#r2"
+            }),
+        );
+        assert!(
+            matches!(
+                router.route(&untrusted, 2),
+                Decision::Annotate {
+                    rule: Some(ref r),
+                    own_actor: false,
+                    ..
+                } if r == "pr-review-untrusted"
+            ),
+            "{label} untrusted"
+        );
+
+        // Revisión `commented` sin cuerpo de autor confiable → anota (`pr-review-empty-comment`).
+        let empty_comment = event(
+            EventSource::Github,
+            "pr_review.submitted",
+            pr_subject(),
+            serde_json::json!({
+                "author": "ana",
+                "author_trusted": true,
+                "body_empty": true,
+                "state": "commented",
+                "body": "",
+                "html_url": "https://github.com/acme/api/pull/12#r3"
+            }),
+        );
+        assert!(
+            matches!(
+                router.route(&empty_comment, 3),
+                Decision::Annotate {
+                    rule: Some(ref r),
+                    own_actor: false,
+                    ..
+                } if r == "pr-review-empty-comment"
+            ),
+            "{label} empty comment"
+        );
+
+        // Revisión confiable con `changes_requested` o `commented` con cuerpo → despierta.
+        for (state, body) in [
+            ("changes_requested", "falta un test"),
+            ("commented", "revisar timeout"),
+        ] {
+            let trusted = event(
+                EventSource::Github,
+                "pr_review.submitted",
+                pr_subject(),
+                serde_json::json!({
+                    "author": "ana",
+                    "author_trusted": true,
+                    "body_empty": false,
+                    "state": state,
+                    "body": body,
+                    "html_url": "https://github.com/acme/api/pull/12#r4"
+                }),
+            );
+            let Decision::UpdateIssue {
+                rule,
+                target,
+                role,
+                class,
+                human_mention,
+                ..
+            } = router.route(&trusted, 4)
+            else {
+                panic!("{label} {state}: se esperaba update_issue");
+            };
+            assert_eq!(rule, "pr-review");
+            assert_eq!(target.fingerprint(), Some("github:pr:acme/api#12"));
+            assert_eq!((role.as_str(), class.as_str()), ("dev", "review"));
+            assert!(human_mention);
+        }
+
+        // Sin `author_trusted` → falla cerrado en `pr-review-fallback`.
+        let missing = event(
+            EventSource::Github,
+            "pr_review.submitted",
+            pr_subject(),
+            serde_json::json!({
+                "author": "ana",
+                "state": "changes_requested",
+                "body": "sin campo de confianza",
+                "html_url": "https://github.com/acme/api/pull/12#r5"
+            }),
+        );
+        assert!(
+            matches!(
+                router.route(&missing, 5),
+                Decision::Annotate {
+                    rule: Some(ref r),
+                    own_actor: false,
+                    ..
+                } if r == "pr-review-fallback"
+            ),
+            "{label} fallback"
+        );
+    }
+}
+
+/// ADR-0077 §4.3: orden y respaldo fail-closed de `pr_comment.created` en ambas tablas.
+#[test]
+fn pr_comment_routing_follows_adr_0077_table() {
+    for (path, router) in both_tables() {
+        let label = path.display();
+
+        let untrusted = event(
+            EventSource::Github,
+            "pr_comment.created",
+            pr_subject(),
+            serde_json::json!({
+                "author": "externo",
+                "author_trusted": false,
+                "body": "hola",
+                "html_url": "https://github.com/acme/api/pull/12#c1"
+            }),
+        );
+        assert!(
+            matches!(
+                router.route(&untrusted, 1),
+                Decision::Annotate {
+                    rule: Some(ref r),
+                    own_actor: false,
+                    ..
+                } if r == "pr-comment-untrusted"
+            ),
+            "{label} untrusted"
+        );
+
+        let trusted = event(
+            EventSource::Github,
+            "pr_comment.created",
+            pr_subject(),
+            serde_json::json!({
+                "author": "ana",
+                "author_trusted": true,
+                "body": "agregar test",
+                "html_url": "https://github.com/acme/api/pull/12#c2"
+            }),
+        );
+        let Decision::UpdateIssue {
+            rule,
+            target,
+            role,
+            class,
+            ..
+        } = router.route(&trusted, 2)
+        else {
+            panic!("{label} trusted: se esperaba update_issue");
+        };
+        assert_eq!(rule, "pr-review-comment");
+        assert_eq!(target.fingerprint(), Some("github:pr:acme/api#12"));
+        assert_eq!((role.as_str(), class.as_str()), ("dev", "review"));
+
+        let missing = event(
+            EventSource::Github,
+            "pr_comment.created",
+            pr_subject(),
+            serde_json::json!({
+                "author": "ana",
+                "body": "sin campo de confianza",
+                "html_url": "https://github.com/acme/api/pull/12#c3"
+            }),
+        );
+        assert!(
+            matches!(
+                router.route(&missing, 3),
+                Decision::Annotate {
+                    rule: Some(ref r),
+                    own_actor: false,
+                    ..
+                } if r == "pr-comment-fallback"
+            ),
+            "{label} fallback"
+        );
+    }
+}
+
+/// ADR-0077 §4.3: comentarios inline `pr_review_comment.*` en ambas tablas.
+#[test]
+fn pr_review_comment_routing_follows_adr_0077_table() {
+    for (path, router) in both_tables() {
+        let label = path.display();
+
+        let untrusted = event(
+            EventSource::Github,
+            "pr_review_comment.created",
+            pr_subject(),
+            serde_json::json!({
+                "author": "externo",
+                "author_trusted": false,
+                "path": "src/lib.rs",
+                "line": 45,
+                "diff_hunk": "@@ -42,3 +42,4 @@",
+                "body": "nit",
+                "html_url": "https://github.com/acme/api/pull/12#discussion_r1"
+            }),
+        );
+        assert!(
+            matches!(
+                router.route(&untrusted, 1),
+                Decision::Annotate {
+                    rule: Some(ref r),
+                    own_actor: false,
+                    ..
+                } if r == "pr-inline-comment-untrusted"
+            ),
+            "{label} untrusted"
+        );
+
+        let trusted = event(
+            EventSource::Github,
+            "pr_review_comment.created",
+            pr_subject(),
+            serde_json::json!({
+                "author": "ana",
+                "author_trusted": true,
+                "path": "src/payments/client.rs",
+                "line": 45,
+                "diff_hunk": "@@ -42,3 +42,4 @@\n+retry()",
+                "body": "acotar reintentos a 5xx",
+                "html_url": "https://github.com/acme/api/pull/12#discussion_r2"
+            }),
+        );
+        let Decision::UpdateIssue {
+            rule,
+            target,
+            role,
+            class,
+            human_mention,
+            summary,
+            ..
+        } = router.route(&trusted, 2)
+        else {
+            panic!("{label} trusted: se esperaba update_issue");
+        };
+        assert_eq!(rule, "pr-inline-comment");
+        assert_eq!(target.fingerprint(), Some("github:pr:acme/api#12"));
+        assert_eq!((role.as_str(), class.as_str()), ("dev", "review"));
+        assert!(human_mention);
+        assert_eq!(summary["fields"]["payload.author"], "ana");
+        assert_eq!(summary["fields"]["payload.path"], "src/payments/client.rs");
+        assert_eq!(summary["fields"]["payload.line"], 45);
+        assert_eq!(
+            summary["fields"]["payload.diff_hunk"],
+            "@@ -42,3 +42,4 @@\n+retry()"
+        );
+        assert_eq!(summary["fields"]["payload.body"], "acotar reintentos a 5xx");
+        assert_eq!(
+            summary["fields"]["payload.html_url"],
+            "https://github.com/acme/api/pull/12#discussion_r2"
+        );
+
+        let missing = event(
+            EventSource::Github,
+            "pr_review_comment.created",
+            pr_subject(),
+            serde_json::json!({
+                "author": "ana",
+                "path": "src/lib.rs",
+                "line": 10,
+                "diff_hunk": "@@ -1 +1 @@",
+                "body": "sin campo de confianza",
+                "html_url": "https://github.com/acme/api/pull/12#discussion_r3"
+            }),
+        );
+        assert!(
+            matches!(
+                router.route(&missing, 3),
+                Decision::Annotate {
+                    rule: Some(ref r),
+                    own_actor: false,
+                    ..
+                } if r == "pr-inline-comment-fallback"
+            ),
+            "{label} fallback"
+        );
+
+        for kind in ["pr_review_comment.edited", "pr_review_comment.deleted"] {
+            let other = event(
+                EventSource::Github,
+                kind,
+                pr_subject(),
+                serde_json::json!({"author": "ana", "author_trusted": true}),
+            );
+            assert!(
+                matches!(
+                    router.route(&other, 4),
+                    Decision::Ignore { ref rule, .. } if rule == "pr-review-comment-other"
+                ),
+                "{label} {kind}"
+            );
+        }
+
+        // Eco propio en comentario inline → se anota con own_actor = true.
+        let mut own = pr_subject();
+        own.self_actor = true;
+        let echo = event(
+            EventSource::Github,
+            "pr_review_comment.created",
+            own,
+            serde_json::json!({
+                "author": "agentkernel[bot]",
+                "author_trusted": false,
+                "path": "src/lib.rs",
+                "line": 10,
+                "body": "resuelto"
+            }),
+        );
+        assert!(
+            matches!(
+                router.route(&echo, 5),
+                Decision::Annotate {
+                    own_actor: true,
+                    ..
+                }
+            ),
+            "{label} own_actor"
+        );
+    }
+}
+
+/// ADR-0077 §5: `pr_watch.*` internos se ignoran; externos no coinciden.
+#[test]
+fn pr_watch_internal_events_are_ignored() {
+    for (path, router) in both_tables() {
+        let label = path.display();
+        for kind in [
+            "pr_watch.waiting",
+            "pr_watch.merged",
+            "pr_watch.closed",
+            "pr_watch.blocked",
+            "pr_watch.superseded",
+            "pr_watch.stale",
+        ] {
+            let internal = event(
+                EventSource::Internal,
+                kind,
+                Subject::default(),
+                serde_json::json!({"repo": "acme/api", "pr": 12}),
+            );
+            assert!(
+                matches!(
+                    router.route(&internal, 1),
+                    Decision::Ignore { ref rule, .. } if rule == "pr-watches"
+                ),
+                "{label} {kind}"
+            );
+        }
+        let external = event(
+            EventSource::Hook,
+            "pr_watch.stale",
+            Subject::default(),
+            serde_json::json!({"repo": "acme/api", "pr": 12}),
+        );
+        assert_eq!(router.route(&external, 2), Decision::Unmatched, "{label}");
+    }
+}

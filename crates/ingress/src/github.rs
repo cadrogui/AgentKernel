@@ -15,7 +15,10 @@ use crate::config::SelfIdentity;
 use crate::{EventContext, raw_ref, safe_token, truncate};
 
 const MAX_BODY_CHARS: usize = 2000;
+const MAX_DIFF_HUNK_CHARS: usize = 1000;
 const MAX_TITLE_CHARS: usize = 300;
+const MAX_PATH_CHARS: usize = 300;
+const TRUSTED_ASSOCIATIONS: [&str; 3] = ["OWNER", "MEMBER", "COLLABORATOR"];
 
 #[derive(Debug, thiserror::Error)]
 pub enum GithubError {
@@ -99,6 +102,9 @@ pub(crate) fn normalize_with_repo(
         "ping" => return Ok(None),
         "pull_request" => pull_request(parse.json()?, sender_is_self),
         "pull_request_review" => pull_request_review(parse.json()?, sender_is_self),
+        "pull_request_review_comment" => {
+            pull_request_review_comment(parse.json()?, sender_is_self, identity)
+        }
         "issue_comment" => issue_comment(parse.json()?, sender_is_self, identity),
         "issues" => issues(parse.json()?, sender_is_self, identity),
         "push" => push(parse.json()?, sender_is_self, identity),
@@ -201,6 +207,18 @@ struct Repository {
 #[derive(Deserialize)]
 struct Account {
     login: String,
+    #[serde(rename = "type")]
+    account_type: Option<String>,
+}
+
+fn is_bot(account: &Account) -> bool {
+    account.account_type.as_deref() == Some("Bot") || account.login.ends_with("[bot]")
+}
+
+/// Solo cuentas humanas con asociación de confianza del repositorio pueden despertar al agente
+/// (ADR-0077 §4.3); nunca se copia un campo ya calculado del cuerpo del webhook.
+fn is_author_trusted(account: &Account, author_association: Option<&str>) -> bool {
+    !is_bot(account) && author_association.is_some_and(|a| TRUSTED_ASSOCIATIONS.contains(&a))
 }
 
 #[derive(Deserialize)]
@@ -330,6 +348,7 @@ struct Review {
     html_url: String,
     user: Account,
     body: Option<String>,
+    author_association: Option<String>,
     submitted_at: Option<DateTime<Utc>>,
 }
 
@@ -340,6 +359,8 @@ struct PrLink {
 }
 
 fn pull_request_review(e: PullRequestReviewEvent, sender_is_self: bool) -> Normalized {
+    let body_empty = e.review.body.as_deref().is_none_or(|b| b.trim().is_empty());
+    let author_trusted = is_author_trusted(&e.review.user, e.review.author_association.as_deref());
     let (body, body_truncated) = text(e.review.body.as_deref(), MAX_BODY_CHARS);
     let mut n = Normalized::new(
         kind("pr_review", &e.action),
@@ -349,14 +370,83 @@ fn pull_request_review(e: PullRequestReviewEvent, sender_is_self: bool) -> Norma
             "state": e.review.state,
             "html_url": e.review.html_url,
             "author": e.review.user.login,
+            "author_association": e.review.author_association,
+            "author_trusted": author_trusted,
             "body": body,
             "body_truncated": body_truncated,
+            "body_empty": body_empty,
             "pr_url": e.pull_request.html_url,
         }),
     );
     n.pr = Some(e.pull_request.number);
     n.is_self = sender_is_self;
     n.occurred_at = e.review.submitted_at;
+    n
+}
+
+// --- pull_request_review_comment ------------------------------------------------------
+
+#[derive(Deserialize)]
+struct PullRequestReviewCommentEvent {
+    action: String,
+    comment: ReviewComment,
+    pull_request: PrLink,
+}
+
+#[derive(Deserialize)]
+struct ReviewComment {
+    id: u64,
+    html_url: String,
+    user: Account,
+    body: String,
+    path: String,
+    line: Option<u64>,
+    original_line: Option<u64>,
+    diff_hunk: Option<String>,
+    in_reply_to_id: Option<u64>,
+    author_association: Option<String>,
+    updated_at: Option<DateTime<Utc>>,
+    created_at: Option<DateTime<Utc>>,
+    performed_via_github_app: Option<AppRef>,
+}
+
+fn pull_request_review_comment(
+    e: PullRequestReviewCommentEvent,
+    sender_is_self: bool,
+    identity: &SelfIdentity,
+) -> Normalized {
+    let author_trusted =
+        is_author_trusted(&e.comment.user, e.comment.author_association.as_deref());
+    let (path, _) = text(Some(&e.comment.path), MAX_PATH_CHARS);
+    let (diff_hunk, diff_hunk_truncated) =
+        text(e.comment.diff_hunk.as_deref(), MAX_DIFF_HUNK_CHARS);
+    let (body, body_truncated) = text(Some(&e.comment.body), MAX_BODY_CHARS);
+    let line = e.comment.line.or(e.comment.original_line);
+    let mut n = Normalized::new(
+        kind("pr_review_comment", &e.action),
+        json!({
+            "action": e.action,
+            "comment_id": e.comment.id,
+            "html_url": e.comment.html_url,
+            "author": e.comment.user.login,
+            "author_association": e.comment.author_association,
+            "author_trusted": author_trusted,
+            "path": path,
+            "line": line,
+            "diff_hunk": diff_hunk,
+            "diff_hunk_truncated": diff_hunk_truncated,
+            "body": body,
+            "body_truncated": body_truncated,
+            "in_reply_to_id": e.comment.in_reply_to_id,
+            "pr_url": e.pull_request.html_url,
+        }),
+    );
+    n.pr = Some(e.pull_request.number);
+    n.is_self = sender_is_self
+        || e.comment
+            .performed_via_github_app
+            .is_some_and(|app| identity.is_app(app.id));
+    n.occurred_at = e.comment.updated_at.or(e.comment.created_at);
     n
 }
 
@@ -384,6 +474,7 @@ struct Comment {
     html_url: String,
     user: Account,
     body: String,
+    author_association: Option<String>,
     updated_at: Option<DateTime<Utc>>,
     performed_via_github_app: Option<AppRef>,
 }
@@ -396,21 +487,35 @@ fn issue_comment(
     let on_pr = e.issue.pull_request.is_some();
     let (body, body_truncated) = text(Some(&e.comment.body), MAX_BODY_CHARS);
     let (title, _) = text(Some(&e.issue.title), MAX_TITLE_CHARS);
+    let mut payload = json!({
+        "action": e.action,
+        "comment_id": e.comment.id,
+        "html_url": e.comment.html_url,
+        "author": e.comment.user.login,
+        "body": body,
+        "body_truncated": body_truncated,
+        "title": title,
+        "issue_url": e.issue.html_url,
+    });
+    if on_pr {
+        let author_trusted =
+            is_author_trusted(&e.comment.user, e.comment.author_association.as_deref());
+        if let Value::Object(map) = &mut payload {
+            map.insert(
+                "author_association".into(),
+                e.comment
+                    .author_association
+                    .map_or(Value::Null, Value::String),
+            );
+            map.insert("author_trusted".into(), Value::Bool(author_trusted));
+        }
+    }
     let mut n = Normalized::new(
         kind(
             if on_pr { "pr_comment" } else { "issue_comment" },
             &e.action,
         ),
-        json!({
-            "action": e.action,
-            "comment_id": e.comment.id,
-            "html_url": e.comment.html_url,
-            "author": e.comment.user.login,
-            "body": body,
-            "body_truncated": body_truncated,
-            "title": title,
-            "issue_url": e.issue.html_url,
-        }),
+        payload,
     );
     if on_pr {
         n.pr = Some(e.issue.number);

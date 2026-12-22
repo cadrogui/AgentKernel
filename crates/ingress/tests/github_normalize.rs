@@ -94,6 +94,7 @@ fn subject_has_repo_and_pr() {
     for name in [
         "pull_request.opened",
         "pull_request_review.submitted",
+        "pull_request_review_comment.created",
         "issue_comment.created_on_pr",
         "check_suite.completed_failure",
         "check_run.completed_failure",
@@ -122,6 +123,10 @@ fn kinds() {
         ("pull_request.opened", "pr.opened"),
         ("pull_request.closed_merged_by_human", "pr.closed"),
         ("pull_request_review.submitted", "pr_review.submitted"),
+        (
+            "pull_request_review_comment.created",
+            "pr_review_comment.created",
+        ),
         ("issue_comment.created_on_pr", "pr_comment.created"),
         ("issues.opened", "issue.opened"),
         ("push.by_agent", "push"),
@@ -161,6 +166,7 @@ fn platform_actions_are_marked_self() {
         "pull_request.opened",
         "pull_request.closed_merged_by_human",
         "pull_request_review.submitted",
+        "pull_request_review_comment.created",
         "issue_comment.created_on_pr",
         "issues.opened",
         "deployment_status.failure",
@@ -394,5 +400,227 @@ fn ci_events_ignore_pull_requests_from_other_base_repos() {
             serde_json::json!([42]),
             "{event_name}"
         );
+    }
+}
+
+fn fixture_json(name: &str) -> Value {
+    serde_json::from_slice(&std::fs::read(fixtures().join(format!("{name}.json"))).unwrap())
+        .unwrap()
+}
+
+fn normalize_value(event_name: &str, body: &Value) -> CanonicalEvent {
+    normalize_github(
+        event_name,
+        "d-custom",
+        &serde_json::to_vec(body).unwrap(),
+        &identity(),
+        &ctx(),
+    )
+    .unwrap()
+    .unwrap()
+}
+
+#[test]
+fn author_trust_covers_associations_bots_and_ignores_parent_association() {
+    let cases = [
+        (
+            "pull_request_review",
+            "pull_request_review.submitted",
+            "review",
+            "pull_request",
+        ),
+        (
+            "issue_comment",
+            "issue_comment.created_on_pr",
+            "comment",
+            "issue",
+        ),
+        (
+            "pull_request_review_comment",
+            "pull_request_review_comment.created",
+            "comment",
+            "pull_request",
+        ),
+    ];
+
+    for (event_name, fixture_name, container, parent) in cases {
+        let base = fixture_json(fixture_name);
+
+        // Asociaciones de confianza con cuenta humana → author_trusted = true.
+        for assoc in ["OWNER", "MEMBER", "COLLABORATOR"] {
+            let mut body = base.clone();
+            body[container]["user"]["type"] = serde_json::json!("User");
+            body[container]["user"]["login"] = serde_json::json!("ana");
+            body[container]["author_association"] = serde_json::json!(assoc);
+            let e = normalize_value(event_name, &body);
+            assert_eq!(
+                e.payload["author_association"], assoc,
+                "{event_name} {assoc}"
+            );
+            assert_eq!(e.payload["author_trusted"], true, "{event_name} {assoc}");
+        }
+
+        // Asociaciones externas o desconocidas → author_trusted = false, incluso si el PR/issue
+        // padre tiene asociación OWNER.
+        for assoc in [
+            "NONE",
+            "CONTRIBUTOR",
+            "FIRST_TIME_CONTRIBUTOR",
+            "DESCONOCIDA",
+        ] {
+            let mut body = base.clone();
+            body[parent]["author_association"] = serde_json::json!("OWNER");
+            body[container]["user"]["type"] = serde_json::json!("User");
+            body[container]["user"]["login"] = serde_json::json!("externo");
+            body[container]["author_association"] = serde_json::json!(assoc);
+            let e = normalize_value(event_name, &body);
+            assert_eq!(
+                e.payload["author_association"], assoc,
+                "{event_name} {assoc}"
+            );
+            assert_eq!(e.payload["author_trusted"], false, "{event_name} {assoc}");
+        }
+
+        // Asociación ausente → null y false (falla cerrado).
+        let mut missing = base.clone();
+        missing[parent]["author_association"] = serde_json::json!("OWNER");
+        missing[container]
+            .as_object_mut()
+            .unwrap()
+            .remove("author_association");
+        let e = normalize_value(event_name, &missing);
+        assert_eq!(
+            e.payload["author_association"],
+            Value::Null,
+            "{event_name} ausente"
+        );
+        assert_eq!(e.payload["author_trusted"], false, "{event_name} ausente");
+
+        // Bot por tipo de cuenta con asociación MEMBER → nunca confiable.
+        let mut bot_type = base.clone();
+        bot_type[container]["user"]["type"] = serde_json::json!("Bot");
+        bot_type[container]["user"]["login"] = serde_json::json!("dependabot");
+        bot_type[container]["author_association"] = serde_json::json!("MEMBER");
+        let e = normalize_value(event_name, &bot_type);
+        assert_eq!(
+            e.payload["author_association"], "MEMBER",
+            "{event_name} bot type"
+        );
+        assert_eq!(e.payload["author_trusted"], false, "{event_name} bot type");
+
+        // Bot por sufijo [bot] aunque el tipo sea User y la asociación OWNER → nunca confiable.
+        let mut bot_suffix = base.clone();
+        bot_suffix[container]["user"]["type"] = serde_json::json!("User");
+        bot_suffix[container]["user"]["login"] = serde_json::json!("ci-helper[bot]");
+        bot_suffix[container]["author_association"] = serde_json::json!("OWNER");
+        let e = normalize_value(event_name, &bot_suffix);
+        assert_eq!(
+            e.payload["author_trusted"], false,
+            "{event_name} bot suffix"
+        );
+    }
+
+    // Comentario sobre un issue (no PR): no emite author_trusted ni author_association.
+    let mut on_issue = fixture_json("issue_comment.created_on_pr");
+    on_issue["issue"]
+        .as_object_mut()
+        .unwrap()
+        .remove("pull_request");
+    let e = normalize_value("issue_comment", &on_issue);
+    assert_eq!(e.kind.as_str(), "issue_comment.created");
+    assert!(e.payload.get("author_trusted").is_none());
+    assert!(e.payload.get("author_association").is_none());
+}
+
+#[test]
+fn author_trusted_is_never_copied_from_webhook_body() {
+    for (event_name, fixture_name, container) in [
+        (
+            "pull_request_review",
+            "pull_request_review.submitted",
+            "review",
+        ),
+        ("issue_comment", "issue_comment.created_on_pr", "comment"),
+        (
+            "pull_request_review_comment",
+            "pull_request_review_comment.created",
+            "comment",
+        ),
+    ] {
+        let mut body = fixture_json(fixture_name);
+        body["author_trusted"] = serde_json::json!(true);
+        body[container]["author_trusted"] = serde_json::json!(true);
+        body[container]["user"]["author_trusted"] = serde_json::json!(true);
+        body[container]["author_association"] = serde_json::json!("NONE");
+        let e = normalize_value(event_name, &body);
+        assert_eq!(e.payload["author_trusted"], false, "{event_name}");
+    }
+}
+
+#[test]
+fn pull_request_review_emits_body_empty_flag() {
+    let base = fixture_json("pull_request_review.submitted");
+
+    let mut commented_with_body = base.clone();
+    commented_with_body["review"]["state"] = serde_json::json!("commented");
+    commented_with_body["review"]["body"] = serde_json::json!("Mirá el borde del timeout.");
+    let e = normalize_value("pull_request_review", &commented_with_body);
+    assert_eq!(e.payload["body_empty"], false);
+
+    for empty in [
+        Value::Null,
+        serde_json::json!(""),
+        serde_json::json!("  \n\t "),
+    ] {
+        let mut body = base.clone();
+        body["review"]["state"] = serde_json::json!("commented");
+        body["review"]["body"] = empty.clone();
+        let e = normalize_value("pull_request_review", &body);
+        assert_eq!(e.payload["body_empty"], true, "body={empty:?}");
+    }
+}
+
+#[test]
+fn pull_request_review_comment_normalizes_truncates_and_handles_other_actions() {
+    let base = fixture_json("pull_request_review_comment.created");
+
+    // Recorte de body (2000), diff_hunk (1000) y path (300) por caracteres, y fallback a original_line.
+    let mut long = base.clone();
+    long["comment"]["body"] = serde_json::json!("ñ".repeat(2500));
+    long["comment"]["diff_hunk"] = serde_json::json!("á".repeat(1200));
+    long["comment"]["path"] = serde_json::json!("a/".repeat(200));
+    long["comment"]["line"] = Value::Null;
+    long["comment"]["original_line"] = serde_json::json!(38);
+    long["comment"]["in_reply_to_id"] = serde_json::json!(89_999_999);
+    let e = normalize_value("pull_request_review_comment", &long);
+    assert_eq!(e.kind.as_str(), "pr_review_comment.created");
+    assert_eq!(e.subject.pr, Some(42));
+    assert_eq!(e.payload["body"].as_str().unwrap().chars().count(), 2000);
+    assert_eq!(e.payload["body_truncated"], true);
+    assert_eq!(
+        e.payload["diff_hunk"].as_str().unwrap().chars().count(),
+        1000
+    );
+    assert_eq!(e.payload["diff_hunk_truncated"], true);
+    assert_eq!(e.payload["path"].as_str().unwrap().chars().count(), 300);
+    assert_eq!(e.payload["line"], 38);
+    assert_eq!(e.payload["in_reply_to_id"], 89_999_999);
+
+    // self_actor por performed_via_github_app aunque sender no sea propio.
+    let mut by_app = base.clone();
+    by_app["comment"]["performed_via_github_app"] = serde_json::json!({
+        "id": 777_777,
+        "slug": "agentkernel"
+    });
+    let e = normalize_value("pull_request_review_comment", &by_app);
+    assert!(e.subject.self_actor);
+
+    // Otras acciones: edited y deleted.
+    for action in ["edited", "deleted"] {
+        let mut other = base.clone();
+        other["action"] = serde_json::json!(action);
+        let e = normalize_value("pull_request_review_comment", &other);
+        assert_eq!(e.kind.as_str(), format!("pr_review_comment.{action}"));
+        assert_eq!(e.payload["action"], action);
     }
 }

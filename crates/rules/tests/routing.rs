@@ -648,7 +648,13 @@ async fn routes_by_original_and_additional_fingerprint_to_same_issue(pool: PgPoo
             EventSource::Github,
             "pr_review.submitted",
             pr_subject(),
-            serde_json::json!({"author": "ana", "state": "changes_requested", "body": "revisar"}),
+            serde_json::json!({
+                "author": "ana",
+                "author_trusted": true,
+                "body_empty": false,
+                "state": "changes_requested",
+                "body": "revisar"
+            }),
         ),
     )
     .await;

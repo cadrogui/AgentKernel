@@ -76,8 +76,11 @@
   {"source": "alertmanager", "kind": "alert.resolved", "subject": {"service": "api", "fingerprint": "f1"}, "payload": {"alertname": "HighLatency", "summary": "ok"}},
   {"source": "grafana", "kind": "alert.firing", "subject": {"service": "web", "fingerprint": "g1"}, "payload": {"alertname": "Errors", "severity": "warning", "summary": "5xx"}},
   {"source": "hook", "kind": "hook.rejected", "payload": {"reason": "stale"}},
-  {"source": "github", "kind": "pr_review.submitted", "subject": {"repo": "acme/api", "pr": 12}, "payload": {"author": "ana", "state": "changes_requested", "body": "ver", "url": "u"}},
-  {"source": "github", "kind": "pr_comment.created", "subject": {"repo": "acme/api", "pr": 12}, "payload": {"author": "ana", "body": "nit", "url": "u"}},
+  {"source": "github", "kind": "pr_review.submitted", "subject": {"repo": "acme/api", "pr": 12}, "payload": {"author": "ana", "author_trusted": true, "body_empty": false, "state": "changes_requested", "body": "ver", "url": "u"}},
+  {"source": "github", "kind": "pr_comment.created", "subject": {"repo": "acme/api", "pr": 12}, "payload": {"author": "ana", "author_trusted": true, "body": "nit", "url": "u"}},
+  {"source": "github", "kind": "pr_review_comment.created", "subject": {"repo": "acme/api", "pr": 12}, "payload": {"author": "ana", "author_trusted": true, "path": "src/lib.rs", "line": 42, "diff_hunk": "@@ -40,2 +40,3 @@", "body": "revisar borde", "html_url": "https://github.com/acme/api/pull/12#discussion_r1"}},
+  {"source": "github", "kind": "pr_review_comment.edited", "subject": {"repo": "acme/api", "pr": 12}, "payload": {"action": "edited", "author": "ana", "author_trusted": true}},
+  {"source": "github", "kind": "pr_review_comment.deleted", "subject": {"repo": "acme/api", "pr": 12}, "payload": {"action": "deleted", "author": "ana", "author_trusted": true}},
   {"source": "github", "kind": "issue.opened", "subject": {"repo": "acme/api"}, "payload": {"title": "bug"}},
   {"source": "github", "kind": "check_run.completed", "subject": {"repo": "acme/api", "pr": 12}, "payload": {"conclusion": "success", "check_suite_id": 9}},
   {"source": "github", "kind": "workflow_run.completed", "subject": {"repo": "acme/api", "pr": 12}, "payload": {"conclusion": "failure"}},
@@ -128,5 +131,11 @@
   {"source": "internal", "kind": "world.asserted", "payload": {"issue_id": "0193a000-0000-7000-8000-000000000001", "run_id": "0193a000-0000-7000-8000-000000000002", "role": "sre", "index": 1, "fact": {"fact": "depends_on", "service": "api", "on": "db"}}},
   {"source": "internal", "kind": "world.assert_rejected", "payload": {"issue_id": "0193a000-0000-7000-8000-000000000001", "run_id": "0193a000-0000-7000-8000-000000000002", "role": "sre", "index": 2, "reason": "schema"}},
   {"source": "internal", "kind": "platform.halted", "payload": {"halt_id": "0193a000-0000-7000-8000-000000000010", "seq": 1, "human": "mikel", "key_id": null, "key_prefix": null, "reason": "incidente en producción", "via": {"channel": "direct_db"}, "notify": "realtime"}},
-  {"source": "internal", "kind": "platform.resumed", "payload": {"halt_id": "0193a000-0000-7000-8000-000000000011", "seq": 2, "human": "mikel", "key_id": null, "key_prefix": null, "reason": "resuelto", "via": {}, "notify": "realtime"}}
+  {"source": "internal", "kind": "platform.resumed", "payload": {"halt_id": "0193a000-0000-7000-8000-000000000011", "seq": 2, "human": "mikel", "key_id": null, "key_prefix": null, "reason": "resuelto", "via": {}, "notify": "realtime"}},
+  {"source": "internal", "kind": "pr_watch.waiting", "payload": {"repo": "acme/api", "pr": 12, "head_sha": "abc"}},
+  {"source": "internal", "kind": "pr_watch.merged", "payload": {"repo": "acme/api", "pr": 12, "head_sha": "abc", "merged_head_sha": "abc"}},
+  {"source": "internal", "kind": "pr_watch.closed", "payload": {"repo": "acme/api", "pr": 12, "reason": "pr_closed"}},
+  {"source": "internal", "kind": "pr_watch.blocked", "payload": {"repo": "acme/api", "pr": 12, "reason": "review_limit"}},
+  {"source": "internal", "kind": "pr_watch.superseded", "payload": {"repo": "acme/api", "pr": 12, "reason": "pending_events"}},
+  {"source": "internal", "kind": "pr_watch.stale", "payload": {"pr_watch_id": "0193a000-0000-7000-8000-000000000020", "issue_id": "0193a000-0000-7000-8000-000000000001", "role": "dev", "repo": "acme/api", "pr": 12, "waiting_since": "2026-10-06T12:00:00Z"}}
 ]
