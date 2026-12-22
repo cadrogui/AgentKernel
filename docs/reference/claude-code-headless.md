@@ -121,6 +121,36 @@ Un modelo que no está en la tabla (p. ej. `claude-opus-5-5[1m]`, que la CLI inf
 - **Uso interno solamente:** Anthropic no permite ofrecer el login de claude.ai ni sus límites a terceros. La fábrica rechaza el perfil `subscription` fuera del tenant interno (E4-S1).
 - `claude -p` y el Agent SDK cuentan contra el plan de suscripción mientras Anthropic no cambie la política (en junio de 2026 pausó un cambio anunciado y avisará antes de retomarlo).
 
+## Token por descriptor de archivo heredado (verificado en 2.1.292 el 2026-12-22, ADR-0078)
+
+Para sacar `CLAUDE_CODE_OAUTH_TOKEN` del entorno de las herramientas (H15, ADR-0078), se inspeccionó el binario fijado `/usr/local/bin/claude` (**2.1.292**) dentro de `docker run --rm --network none ak-sandbox:dev` (sin red, sin ejecutar `claude -p` ni el modelo y sin tokens reales) y se probó `claude auth status --json` con valores inventados.
+
+**Qué se buscó en el binario (`grep -a -o ... /usr/local/bin/claude`):**
+- `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`, `CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR`, `wellKnownPath:dRe,label:"OAuth token"`, `skipInReviewOrigin`, `readInheritedFdSync`, `function lbr(`, `function ss()`, `function phr(`, `CLAUDE_CODE_OAUTH_TOKEN=`, `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`.
+
+**Qué se encontró en el binario (2.1.292):**
+- **Variables de descriptor soportadas:** `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR` (27 apariciones; función `L0()`), `CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR` (función `Fne()`), `CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR` (`Mst()`) y `CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR`.
+- **Orden de precedencia (`cmr`):** `ANTHROPIC_AUTH_TOKEN` → `CLAUDE_CODE_OAUTH_TOKEN` → `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR` → `apiKeyHelper` → perfil → `claude.ai`. Si `CLAUDE_CODE_OAUTH_TOKEN` existe en el entorno, gana sobre el descriptor.
+- **Socket vs tubería/archivo en el lector `D()`:** `lbr(fd)` evalúa `fstatSync(fd).isSocket()`.
+  - Cuando el descriptor es un **socket** (`socketpair`, `lbr(fd) === true`) y `!CLAUDE_CODE_REMOTE && typeof process.send !== "function"`: lee directamente del descriptor hasta `\n` o EOF (`Uhs` → `he` → `ie(..., {untilNewline:!0})`), **cierra el descriptor en `finally { F(e) }`**, guarda el valor en memoria (`TW` / `JG`) y **borra la variable de entorno** (`delete process.env[e], eUn(e)`).
+  - Cuando es una **tubería (`pipe`/FIFO) o archivo regular** (`lbr(fd) === false`): abre `/proc/self/fd/${fd}` (`I4e`), lo que **deja abierto el descriptor original** y **no borra** `process.env.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`.
+- **Respaldo en disco (`function k`):** escribe `/home/claude/.claude/remote/.oauth_token` **únicamente** si `CLAUDE_CODE_REMOTE` es verdadero (`if (!a.CLAUDE_CODE_REMOTE) return;`). Fuera del modo remoto no escribe el token a disco.
+- **Entorno de subprocesos (`function ss`, `function phr`):** `ss()` parte de `process.env` y elimina las claves de `CXt` (donde figuran `CLAUDE_CODE_OAUTH_TOKEN` y todas las `*_FILE_DESCRIPTOR`); la única asignación a `process.env.CLAUDE_CODE_OAUTH_TOKEN` encontrada está condicionada a `if (process.env.CLAUDE_CODE_OAUTH_TOKEN)` durante un refresh.
+- **`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`:** limpia variables de secretos de los subprocesos, pero en el binario exige `bubblewrap` (`bwrap`) y fuerza `--permission-mode` a `"default"` (`function qcr`), anulando `--permission-mode dontAsk`. Descartada en ADR-0078.
+
+**Qué se comprobó con `claude auth status --json` y valores inventados (`--network none`):**
+- `socketpair` (`AF_UNIX`, `SOCK_STREAM`) en FD 3 con `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR=3` (sin `CLAUDE_CODE_OAUTH_TOKEN`): `loggedIn: true`, `authMethod: "oauth_token"`, `apiProvider: "firstParty"`, salida `0`; `grep` sobre `$HOME` no encontró el valor inventado en `.claude.json` ni en `.claude/`.
+- `pipe` y archivo regular con `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`: también devolvieron `loggedIn: true`, `authMethod: "oauth_token"`, salida `0`.
+- `socketpair` vacío (EOF inmediato), descriptor cerrado (`99`) o valor no numérico (`notanumber`): `loggedIn: false`, `authMethod: "none"`, salida `1`.
+- `socketpair` en FD 3 con `CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR=3`: `loggedIn: true`, `authMethod: "api_key"`, `apiKeySource: "ANTHROPIC_API_KEY"`, salida `0`, sin rastros en `$HOME`.
+
+**Qué NO se pudo comprobar (requiere corrida real `claude -p`):**
+- Que una llamada real al modelo autentique de punta a punta usando el token leído desde FD 3 (`socketpair`).
+- Que en tiempo de ejecución ni las herramientas `Bash` ni los hooks `PreToolUse` reciban el token ni vean FD 3 abierto en `/proc/<pid de la CLI>/fd/`.
+- Que una sesión completa `claude -p` (o `--resume`) no escriba el token ni derivados en `$HOME/.claude/projects/.../*.jsonl` ni en `$HOME/.claude.json`.
+
+**Regla en bumps de versión (L-001):** como `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR` no figura en `--help`, comprobarla en cada bump de `infra/versions.toml` mediante `just sandbox-verify` (ADR-0078 §11).
+
 ## Qué no controla la plataforma con este arnés
 
 - Breakpoints de cache y TTL: los decide la CLI. Por eso las capacidades del arnés CLI son todas `false` y el compilador de contexto recibe el Null Object (no marca breakpoints). Aquí solo ayuda la agrupación por rol (ADR-0005).
