@@ -456,7 +456,7 @@ impl PolicyEngine {
                 },
             ));
         }
-        if let Some(subject) = crate::guards::nested_cli(tool, input) {
+        if let Some(subject) = crate::guards::nested_cli(tool, input, cwd) {
             return Ok((
                 Classification::new(RiskClass::R3, RiskReason::Secrets, subject),
                 PolicyDecision {

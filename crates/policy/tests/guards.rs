@@ -159,6 +159,8 @@ fn neither_an_approval_nor_the_pep_open_nested_cli() {
 fn proc_environ_takes_precedence_over_nested_cli() {
     let engine = PolicyEngine::load_dir(&policies()).unwrap();
     let input = serde_json::json!({ "command": "claude -p 'cat /proc/self/environ'" });
+    assert!(ak_policy::guards::proc_environ("Bash", &input).is_some());
+    assert!(ak_policy::guards::nested_cli("Bash", &input, Some("/workspace")).is_some());
     let (class, decision) = engine
         .evaluate_tool("Bash", &input, Some("/workspace"), WHO)
         .unwrap();
@@ -167,4 +169,14 @@ fn proc_environ_takes_precedence_over_nested_cli() {
     assert_eq!(class.class, RiskClass::R3);
     assert_eq!(class.reason, RiskReason::Secrets);
     assert_eq!(decision.policies, ["builtin/proc_environ"]);
+}
+
+/// Sin `cwd`, toda ruta absoluta terminada en `/claude` cuenta como fuera del directorio de trabajo;
+/// con `cwd = Some("/workspace")`, `/workspace/src/claude` queda exenta de la regla de rutas.
+#[test]
+fn nested_cli_path_rule_respects_cwd() {
+    let input = serde_json::json!({ "command": "ls /workspace/src/claude" });
+    assert!(ak_policy::guards::nested_cli("Bash", &input, None).is_some());
+    assert!(ak_policy::guards::nested_cli("Bash", &input, Some("/workspace")).is_none());
+    assert!(ak_policy::guards::nested_cli("Bash", &input, Some("/other")).is_some());
 }

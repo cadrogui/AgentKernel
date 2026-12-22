@@ -1208,6 +1208,12 @@ async fn nested_cli_is_denied_by_bash(pool: PgPool) {
         .collect();
     assert_eq!(pep.len(), 1, "{:?}", run.decided);
     assert_eq!(pep[0]["decision"], "deny");
+    assert_eq!(pep[0]["risk"], "R3");
+    assert_eq!(pep[0]["risk_reason"], "secrets");
+    assert_eq!(
+        pep[0]["policies"],
+        serde_json::json!(["builtin/nested_cli"])
+    );
     assert!(pep[0].get("approval_request").is_none());
 }
 

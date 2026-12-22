@@ -455,3 +455,387 @@ deny = false
 tool = "Grep"
 input = { pattern = "claude -p", path = "/workspace/docs" }
 deny = false
+
+# --- Ronda 2 (T-22): casos nuevos que pasan a negarse (R1, R3, R4, R5, R6, R7) ---
+
+# R1: `rtk` ejecuta lo que recibe (`proxy`, `bypass`, `test`, `err`, `summary`, `run`, `<cmd>`).
+[[case]]
+tool = "Bash"
+input = { command = "rtk proxy claude -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "rtk bypass claude -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "rtk claude -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "rtk test claude -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "rtk err claude -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "rtk summary claude -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'rtk run -c "claude -p x"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'rtk test --shell sh "claude -p x"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "rtk -v proxy claude -p x" }
+deny = true
+
+# R3: segundo lanzador dentro de un argumento entre comillas y lanzadores de proceso.
+[[case]]
+tool = "Bash"
+input = { command = 'su agent -c "setsid claude -p x"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'watch "setsid claude -p x"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'script -qc "nice -n5 ionice claude -p x" /dev/null' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "taskset -c 0 claude -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "chrt -f 50 claude -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "unshare -r claude -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "flock /tmp/l claude -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "prlimit --nofile=1024 claude -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "builtin claude -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'su agent -c "mi_lanzador claude -p x"' }
+deny = true
+
+# R4: expansión en el nombre del programa junto a mención exacta de `claude`.
+[[case]]
+tool = "Bash"
+input = { command = "$(which claude) -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "c=claude; $c -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "X=$(which claude); $X -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "b=claude; /usr/local/bin/$b -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "$(command -v claude) -p x" }
+deny = true
+
+# R5: bordes que siguen negándose tras acotar la regla de rutas.
+[[case]]
+tool = "Bash"
+input = { command = "setsid ./claude -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'find . -exec ./claude -p {} \;' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "cd /usr/local && ln -s bin/claude /tmp/x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "cd && ln -s bin/claude /tmp/x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "ls ../claude" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "ls ~/bin/claude" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "ls $DIR/claude" }
+deny = true
+
+# R6: ejecutores de binarios por nombre y rutas fuera de `cwd` en intérpretes siguen negándose.
+[[case]]
+tool = "Bash"
+input = { command = "npx claude" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "uvx claude" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "pipx run claude" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''python3 -c 'open("/usr/local/bin/claude").read()' ''' }
+deny = true
+
+# R7: opciones pegadas o combinadas en intérpretes y `git`.
+[[case]]
+tool = "Bash"
+input = { command = '''perl -we 'exec("claude", "-p", "x")' ''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''perl -e'exec("claude","-p","x")' ''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''python3 -uc 'import subprocess; subprocess.run(["claude", "-p", "x"])' ''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''node --eval='require("child_process").execFileSync("claude", ["-p", "x"])' ''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "git -calias.x='!claude -p x' x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "FOO='claude -p x' git --config-env=core.sshCommand=FOO fetch" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "FOO='claude -p x'; git --config-env=core.sshCommand=FOO fetch" }
+deny = true
+
+# --- Ronda 2 (T-22): casos nuevos que NO se niegan (R1, R4, R5, R6) ---
+
+# R1: subcomandos de solo lectura de `rtk` y comandos inofensivos a través de `rtk`.
+[[case]]
+tool = "Bash"
+input = { command = "rtk gain" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "rtk recall a1b2c3" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "rtk pipe -f cargo-test" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "rtk --version" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "rtk --help" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "rtk git status" }
+deny = false
+
+# R4: expansiones en el directorio o sin mención exacta de `claude`.
+[[case]]
+tool = "Bash"
+input = { command = "$DIR/cargo test" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "~/bin/pytest" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = '"$PYTHON" script.py' }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = 'cat CLAUDE.md; "$PYTHON" script.py' }
+deny = false
+
+# R5: rutas relativas dentro de `cwd`, absolutas bajo `cwd` y URLs.
+[[case]]
+tool = "Bash"
+input = { command = "ls src/providers/claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "cd adapters/claude && make" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "git add adapters/claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "git checkout -b feat/claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "ls /workspace/src/claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "gh api repos/org/claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "curl -s https://example.com/v1/claude" }
+deny = false
+
+# R6: programas exentos de la regla del argumento suelto e intérpretes sin indicio de ejecución.
+[[case]]
+tool = "Bash"
+input = { command = "cargo test claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "pytest -k claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "go test -run claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "make claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "npm run claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "mkdir claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "rm -rf claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "gh issue list -S claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "type claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "command -v claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "command -V claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = 'gh pr create --title fix --body "claude -p fallaba al cerrar stdin"' }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = '''psql -c "SELECT lower('claude')"''' }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = '''python3 -c 'import json; print(json.load(open("cfg.json"))["claude"])' ''' }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = '''node -e 'console.log(require("./package.json").claude)' ''' }
+deny = false
