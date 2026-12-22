@@ -287,6 +287,7 @@ pub async fn block_for_push_failed(
     commit: &str,
     reason: &str,
     attempts: i32,
+    pr_number: Option<i64>,
 ) -> Result<bool, StoreError> {
     let issue = issues::get_for_update(conn, issue_id).await?;
     if issue.state == IssueState::Verifying {
@@ -294,7 +295,7 @@ pub async fn block_for_push_failed(
         debug_assert_eq!(next, IssueState::Blocked);
     }
     let blocked: bool =
-        sqlx::query_scalar("SELECT block_verification_push_failed($1, $2, $3, $4, $5, $6, $7)")
+        sqlx::query_scalar("SELECT block_verification_push_failed($1, $2, $3, $4, $5, $6, $7, $8)")
             .bind(run_id.as_uuid())
             .bind(issue_id.as_uuid())
             .bind(verdict)
@@ -302,6 +303,7 @@ pub async fn block_for_push_failed(
             .bind(commit)
             .bind(reason)
             .bind(attempts)
+            .bind(pr_number)
             .fetch_one(&mut *conn)
             .await?;
     Ok(blocked)

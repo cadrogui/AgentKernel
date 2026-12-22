@@ -61,6 +61,8 @@ const MAX_RESUME_MAX_CONTEXT_TOKENS: u64 = 1_000_000;
 pub const DEFAULT_REPO_GIT_TIMEOUT_SECS: u64 = 300;
 const MIN_REPO_GIT_TIMEOUT_SECS: u64 = 10;
 const MAX_REPO_GIT_TIMEOUT_SECS: u64 = 3600;
+/// Largo máximo de `AK_WORKER_ID` (coincide con `verification_leases` y `link_issue_fingerprint`).
+const MAX_WORKER_ID_CHARS: usize = 200;
 
 /// Variable que siempre pasa del worker al agente. `HOME` no: cada corrida tiene el suyo,
 /// vacío (`<run>/.home`), y el login llega por `CLAUDE_CODE_OAUTH_TOKEN` en `AK_AGENT_ENV`.
@@ -523,6 +525,12 @@ impl WorkerConfig {
             (None, SandboxMode::Docker(_)) => return Err(ConfigError::Missing("AK_WORKER_ID")),
             (None, SandboxMode::Host) => format!("ak-worker-{}", std::process::id()),
         };
+        if worker_id.is_empty() || worker_id.chars().count() > MAX_WORKER_ID_CHARS {
+            return Err(ConfigError::Invalid {
+                name: "AK_WORKER_ID",
+                value: worker_id,
+            });
+        }
         let max_total = positive("AK_TRACE_MAX_BYTES", TraceLimits::DEFAULT_MAX_TOTAL_BYTES)?;
         let max_line = number(
             "AK_TRACE_MAX_LINE_BYTES",
@@ -695,8 +703,17 @@ impl WorkerConfig {
                 "AK_VERIFY_TIMEOUT_SECS",
                 DEFAULT_VERIFY_TIMEOUT_SECS,
             )?),
-            github_api_url: get("AK_GITHUB_API_URL")
-                .unwrap_or_else(|| "https://api.github.com".to_owned()),
+            github_api_url: {
+                let url =
+                    get("AK_GITHUB_API_URL").unwrap_or_else(|| "https://api.github.com".to_owned());
+                if ak_verifiers::forge::validate_base_url(&url).is_err() {
+                    return Err(ConfigError::Invalid {
+                        name: "AK_GITHUB_API_URL",
+                        value: url,
+                    });
+                }
+                url
+            },
             github_token: get("AK_GITHUB_TOKEN"),
             gitlab_api_url: get("AK_GITLAB_API_URL")
                 .unwrap_or_else(|| "https://gitlab.com/api/v4".to_owned()),
@@ -1884,5 +1901,88 @@ mod repo_mirror_config_tests {
                 "esperaba Invalid para {bad:?}, obtuve {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn github_api_url_validation_rejects_non_loopback_http_and_malformed_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let policies_dir = dir.path().join("policies");
+        std::fs::create_dir_all(&policies_dir).unwrap();
+        let policies_str = policies_dir.to_str().unwrap();
+
+        for good in [
+            "https://api.github.com",
+            "https://ghe.example.com/api/v3",
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ] {
+            let cfg = WorkerConfig::from_lookup(lookup(&base_vars(
+                policies_str,
+                &[("AK_GITHUB_API_URL", good)],
+            )))
+            .unwrap();
+            assert_eq!(cfg.github_api_url, good);
+        }
+
+        for bad in [
+            "http://api.github.com",
+            "http://10.0.0.1:8080",
+            "https://user:pass@api.github.com",
+            "https://api.github.com?x=1",
+            "https://api.github.com#frag",
+            "https://api.github.com/with space",
+        ] {
+            let err = WorkerConfig::from_lookup(lookup(&base_vars(
+                policies_str,
+                &[("AK_GITHUB_API_URL", bad)],
+            )))
+            .err()
+            .unwrap();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Invalid {
+                        name: "AK_GITHUB_API_URL",
+                        ..
+                    }
+                ),
+                "esperaba Invalid para {bad:?}, obtuve {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_id_length_is_bounded_to_200_chars() {
+        let dir = tempfile::tempdir().unwrap();
+        let policies_dir = dir.path().join("policies");
+        std::fs::create_dir_all(&policies_dir).unwrap();
+        let policies_str = policies_dir.to_str().unwrap();
+
+        let exact_200 = "w".repeat(200);
+        let cfg = WorkerConfig::from_lookup(lookup(&base_vars(
+            policies_str,
+            &[("AK_WORKER_ID", &exact_200)],
+        )))
+        .unwrap();
+        assert_eq!(cfg.worker_id, exact_200);
+
+        let too_long = "w".repeat(201);
+        let err = WorkerConfig::from_lookup(lookup(&base_vars(
+            policies_str,
+            &[("AK_WORKER_ID", &too_long)],
+        )))
+        .err()
+        .unwrap();
+        assert!(
+            matches!(
+                err,
+                ConfigError::Invalid {
+                    name: "AK_WORKER_ID",
+                    ..
+                }
+            ),
+            "esperaba Invalid para AK_WORKER_ID de 201 caracteres, obtuve {err:?}"
+        );
     }
 }
