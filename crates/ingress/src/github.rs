@@ -30,14 +30,12 @@ pub enum GithubError {
     },
 }
 
-/// Normaliza una entrega. `Ok(None)` para `ping`, que no es un evento del dominio.
-pub fn normalize(
-    event_name: &str,
-    delivery: &str,
-    body: &[u8],
-    identity: &SelfIdentity,
-    ctx: &EventContext,
-) -> Result<Option<CanonicalEvent>, GithubError> {
+pub(crate) enum GithubTarget {
+    Ping,
+    Event { repo: Option<String> },
+}
+
+fn validate_headers(event_name: &str, delivery: &str) -> Result<(), GithubError> {
     if !(1..=64).contains(&event_name.len())
         || !event_name
             .bytes()
@@ -48,9 +46,51 @@ pub fn normalize(
     if !safe_token(delivery, 1, 128) {
         return Err(GithubError::InvalidDelivery);
     }
+    Ok(())
+}
+
+/// Extrae el destino (`ping` o el nombre de repositorio) antes de normalizar el cuerpo completo.
+pub(crate) fn inspect_target(
+    event_name: &str,
+    delivery: &str,
+    body: &[u8],
+) -> Result<GithubTarget, GithubError> {
+    validate_headers(event_name, delivery)?;
     let parse = Parser { event_name, body };
     let common: Common = parse.json()?;
-    let repo = common.repository.as_ref().map(|r| r.full_name.clone());
+    if event_name == "ping" {
+        return Ok(GithubTarget::Ping);
+    }
+    Ok(GithubTarget::Event {
+        repo: common.repository.map(|r| r.full_name),
+    })
+}
+
+/// Normaliza una entrega. `Ok(None)` para `ping`, que no es un evento del dominio.
+pub fn normalize(
+    event_name: &str,
+    delivery: &str,
+    body: &[u8],
+    identity: &SelfIdentity,
+    ctx: &EventContext,
+) -> Result<Option<CanonicalEvent>, GithubError> {
+    normalize_with_repo(event_name, delivery, body, identity, None, ctx)
+}
+
+pub(crate) fn normalize_with_repo(
+    event_name: &str,
+    delivery: &str,
+    body: &[u8],
+    identity: &SelfIdentity,
+    canonical_repo: Option<&str>,
+    ctx: &EventContext,
+) -> Result<Option<CanonicalEvent>, GithubError> {
+    validate_headers(event_name, delivery)?;
+    let parse = Parser { event_name, body };
+    let common: Common = parse.json()?;
+    let repo = canonical_repo
+        .map(str::to_owned)
+        .or_else(|| common.repository.as_ref().map(|r| r.full_name.clone()));
     let sender = common.sender.as_ref().map(|s| s.login.clone());
     let sender_is_self = sender.as_deref().is_some_and(|s| identity.is_login(s));
 

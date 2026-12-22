@@ -12,13 +12,20 @@ use crate::hooks::SchemaRegistry;
 
 pub const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_HOOK_SCHEMAS_DIR: &str = "policies/hooks";
+/// Tope de repositorios permitidos por forja (igual que `ak_policy::repos::MAX_REPOS`).
+pub const MAX_ALLOWED_REPOS: usize = 64;
+/// Tope de largo en bytes de `dueño/repo` en GitHub (igual que `ak_policy::repos::MAX_NAME_BYTES`).
+pub const MAX_GITHUB_REPO_NAME_BYTES: usize = 100;
+const MAX_GITLAB_PATH_SEGMENTS: usize = 20;
 
 const GITHUB_SECRET: &str = "AK_GITHUB_WEBHOOK_SECRET";
 const GITHUB_SELF_LOGINS: &str = "AK_GITHUB_SELF_LOGINS";
 const GITHUB_SELF_APP_IDS: &str = "AK_GITHUB_SELF_APP_IDS";
+const GITHUB_ALLOWED_REPOS: &str = "AK_GITHUB_ALLOWED_REPOS";
 const GITLAB_TOKEN: &str = "AK_GITLAB_WEBHOOK_TOKEN";
 const GITLAB_SELF_USERNAMES: &str = "AK_GITLAB_SELF_USERNAMES";
 const GITLAB_SELF_USER_IDS: &str = "AK_GITLAB_SELF_USER_IDS";
+const GITLAB_ALLOWED_REPOS: &str = "AK_GITLAB_ALLOWED_REPOS";
 const HOOK_SECRET_PREFIX: &str = "AK_HOOK_SECRET_";
 const HOOK_SCHEMAS_DIR: &str = "AK_HOOK_SCHEMAS_DIR";
 const ALERTMANAGER_TOKEN: &str = "AK_ALERTMANAGER_TOKEN";
@@ -51,6 +58,40 @@ pub enum ConfigError {
          {GITLAB_SELF_USER_IDS}): sin ella los ecos del agente despertarían agentes (ADR-0071)"
     )]
     MissingGitlabSelfIdentity,
+    #[error(
+        "{GITHUB_SECRET} está definido pero falta la lista de repos permitidos \
+         ({GITHUB_ALLOWED_REPOS}): sin ella el server no arranca (ADR-0023)"
+    )]
+    MissingGithubAllowedRepos,
+    #[error(
+        "{GITLAB_TOKEN} está definido pero falta la lista de repos permitidos \
+         ({GITLAB_ALLOWED_REPOS}): sin ella el server no arranca (ADR-0071)"
+    )]
+    MissingGitlabAllowedRepos,
+    #[error("{list_var} está definida pero falta {secret_var}")]
+    AllowedReposWithoutSecret {
+        list_var: &'static str,
+        secret_var: &'static str,
+    },
+    #[error("repositorio inválido en {var}: {repo:?}")]
+    InvalidAllowedRepo { var: String, repo: String },
+    #[error("repositorio duplicado en {var}: {duplicate:?} coincide con {first:?}")]
+    DuplicateAllowedRepo {
+        var: String,
+        first: String,
+        duplicate: String,
+    },
+    #[error("{var} supera el tope de {max} repositorios")]
+    TooManyAllowedRepos { var: String, max: usize },
+    #[error(
+        "{var} lista {allowed:?}, que solo difiere por mayúsculas de {registered:?} en el \
+         registro de repos (AK_REPOS_FILE)"
+    )]
+    RepoCasingMismatch {
+        var: &'static str,
+        allowed: String,
+        registered: String,
+    },
     #[error("schema de hook inválido en {path}: {message}")]
     Schema { path: PathBuf, message: String },
 }
@@ -120,15 +161,90 @@ impl GitlabIdentity {
     }
 }
 
+/// Lista explícita de repositorios permitidos para una forja (T-19, ADR-0023, ADR-0071).
+///
+/// La búsqueda no distingue mayúsculas ASCII, pero devuelve siempre la grafía declarada en la
+/// lista para escribir `subject.repo` de forma canónica.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowedRepos {
+    canonical_by_lower: BTreeMap<String, String>,
+}
+
+impl AllowedRepos {
+    pub fn parse_github(raw: &str) -> Result<Self, ConfigError> {
+        Self::parse(GITHUB_ALLOWED_REPOS, raw, false)
+    }
+
+    pub fn parse_gitlab(raw: &str) -> Result<Self, ConfigError> {
+        Self::parse(GITLAB_ALLOWED_REPOS, raw, true)
+    }
+
+    fn parse(var: &'static str, raw: &str, allow_subgroups: bool) -> Result<Self, ConfigError> {
+        let mut canonical_by_lower: BTreeMap<String, String> = BTreeMap::new();
+        for item in raw.split(',').map(str::trim).filter(|v| !v.is_empty()) {
+            if !valid_repo_name(item, allow_subgroups) {
+                return Err(ConfigError::InvalidAllowedRepo {
+                    var: var.to_string(),
+                    repo: item.to_string(),
+                });
+            }
+            let lower = item.to_ascii_lowercase();
+            if let Some(existing) = canonical_by_lower.get(&lower) {
+                return Err(ConfigError::DuplicateAllowedRepo {
+                    var: var.to_string(),
+                    first: existing.clone(),
+                    duplicate: item.to_string(),
+                });
+            }
+            if canonical_by_lower.len() >= MAX_ALLOWED_REPOS {
+                return Err(ConfigError::TooManyAllowedRepos {
+                    var: var.to_string(),
+                    max: MAX_ALLOWED_REPOS,
+                });
+            }
+            canonical_by_lower.insert(lower, item.to_string());
+        }
+        if canonical_by_lower.is_empty() {
+            return Err(if allow_subgroups {
+                ConfigError::MissingGitlabAllowedRepos
+            } else {
+                ConfigError::MissingGithubAllowedRepos
+            });
+        }
+        Ok(Self { canonical_by_lower })
+    }
+
+    /// Devuelve la grafía canónica de la lista si `repo` está permitido (sin distinguir mayúsculas).
+    pub fn canonical(&self, repo: &str) -> Option<&str> {
+        self.canonical_by_lower
+            .get(&repo.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    pub fn len(&self) -> usize {
+        self.canonical_by_lower.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.canonical_by_lower.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.canonical_by_lower.values().map(String::as_str)
+    }
+}
+
 pub struct GitlabConfig {
     /// Token secreto del webhook (`X-Gitlab-Token`): GitLab no firma, manda el token tal cual.
     pub token: Secret<String>,
     pub self_identity: GitlabIdentity,
+    pub allowed_repos: AllowedRepos,
 }
 
 pub struct GithubConfig {
     pub secret: Secret<Vec<u8>>,
     pub self_identity: SelfIdentity,
+    pub allowed_repos: AllowedRepos,
 }
 
 pub struct HooksConfig {
@@ -174,7 +290,18 @@ impl IngressConfig {
         };
 
         let github = match secret(&vars, GITHUB_SECRET)? {
-            None => None,
+            None => {
+                if vars
+                    .get(GITHUB_ALLOWED_REPOS)
+                    .is_some_and(|v| !v.trim().is_empty())
+                {
+                    return Err(ConfigError::AllowedReposWithoutSecret {
+                        list_var: GITHUB_ALLOWED_REPOS,
+                        secret_var: GITHUB_SECRET,
+                    });
+                }
+                None
+            }
             Some(secret) => {
                 let logins = vars
                     .get(GITHUB_SELF_LOGINS)
@@ -185,15 +312,31 @@ impl IngressConfig {
                 if self_identity.is_empty() {
                     return Err(ConfigError::MissingSelfIdentity);
                 }
+                let raw_allowed = vars
+                    .get(GITHUB_ALLOWED_REPOS)
+                    .ok_or(ConfigError::MissingGithubAllowedRepos)?;
+                let allowed_repos = AllowedRepos::parse_github(raw_allowed)?;
                 Some(GithubConfig {
                     secret: Secret::new(secret.expose().as_bytes().to_vec()),
                     self_identity,
+                    allowed_repos,
                 })
             }
         };
 
         let gitlab = match secret(&vars, GITLAB_TOKEN)? {
-            None => None,
+            None => {
+                if vars
+                    .get(GITLAB_ALLOWED_REPOS)
+                    .is_some_and(|v| !v.trim().is_empty())
+                {
+                    return Err(ConfigError::AllowedReposWithoutSecret {
+                        list_var: GITLAB_ALLOWED_REPOS,
+                        secret_var: GITLAB_TOKEN,
+                    });
+                }
+                None
+            }
             Some(token) => {
                 let usernames = vars
                     .get(GITLAB_SELF_USERNAMES)
@@ -204,9 +347,14 @@ impl IngressConfig {
                 if self_identity.is_empty() {
                     return Err(ConfigError::MissingGitlabSelfIdentity);
                 }
+                let raw_allowed = vars
+                    .get(GITLAB_ALLOWED_REPOS)
+                    .ok_or(ConfigError::MissingGitlabAllowedRepos)?;
+                let allowed_repos = AllowedRepos::parse_gitlab(raw_allowed)?;
                 Some(GitlabConfig {
                     token,
                     self_identity,
+                    allowed_repos,
                 })
             }
         };
@@ -251,14 +399,53 @@ impl IngressConfig {
         })
     }
 
+    /// Verifica coherencia de mayúsculas entre las listas permitidas y el registro de repos
+    /// (`AK_REPOS_FILE`). Si un nombre coincide salvo por mayúsculas, devuelve error nombrando
+    /// ambos.
+    pub fn check_repo_casing<'a>(
+        &self,
+        registered: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), ConfigError> {
+        let registered: Vec<&'a str> = registered.into_iter().collect();
+        for (var, allowed_repos) in [
+            (
+                GITHUB_ALLOWED_REPOS,
+                self.github.as_ref().map(|g| &g.allowed_repos),
+            ),
+            (
+                GITLAB_ALLOWED_REPOS,
+                self.gitlab.as_ref().map(|g| &g.allowed_repos),
+            ),
+        ] {
+            let Some(allowed_repos) = allowed_repos else {
+                continue;
+            };
+            for allowed in allowed_repos.iter() {
+                if let Some(reg) = registered
+                    .iter()
+                    .find(|r| **r != allowed && r.eq_ignore_ascii_case(allowed))
+                {
+                    return Err(ConfigError::RepoCasingMismatch {
+                        var,
+                        allowed: allowed.to_string(),
+                        registered: (*reg).to_string(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Resumen sin secretos para el log de arranque.
     pub fn summary(&self) -> String {
         let mut sources: Vec<&str> = self.hooks.secrets.keys().map(String::as_str).collect();
         sources.sort_unstable();
         format!(
-            "github={} gitlab={} hooks=[{}] hook_kinds={} alertmanager={} grafana={} max_body_bytes={}",
+            "github={} github_allowed_repos={} gitlab={} gitlab_allowed_repos={} hooks=[{}] hook_kinds={} alertmanager={} grafana={} max_body_bytes={}",
             self.github.is_some(),
+            self.github.as_ref().map_or(0, |g| g.allowed_repos.len()),
             self.gitlab.is_some(),
+            self.gitlab.as_ref().map_or(0, |g| g.allowed_repos.len()),
             sources.join(","),
             self.hooks.schemas.len(),
             self.alertmanager_token.is_some(),
@@ -266,6 +453,33 @@ impl IngressConfig {
             self.max_body_bytes,
         )
     }
+}
+
+/// Misma validación de formato que `ak_policy::repos` (`dueño/repo` en GitHub; en GitLab admite
+/// subgrupos `grupo/[subgrupos/]proyecto`). Rechaza comodines (`*`), espacios, controles y
+/// segmentos que empiecen con `-` o `.`.
+fn valid_repo_name(name: &str, allow_subgroups: bool) -> bool {
+    if !ak_domain::is_safe_project_field(name) {
+        return false;
+    }
+    if !allow_subgroups && name.len() > MAX_GITHUB_REPO_NAME_BYTES {
+        return false;
+    }
+    let parts: Vec<&str> = name.split('/').collect();
+    let valid_len = if allow_subgroups {
+        (2..=MAX_GITLAB_PATH_SEGMENTS).contains(&parts.len())
+    } else {
+        parts.len() == 2
+    };
+    valid_len && parts.iter().all(|part| valid_name_part(part))
+}
+
+fn valid_name_part(part: &str) -> bool {
+    !part.is_empty()
+        && !part.starts_with(['-', '.'])
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// Lista de ids numéricos separados por coma (`AK_GITHUB_SELF_APP_IDS`, `AK_GITLAB_SELF_USER_IDS`).
@@ -358,13 +572,16 @@ mod tests {
             (GITHUB_SECRET, "s"),
             (GITHUB_SELF_LOGINS, " AgentKernel-Bot , agentkernel[bot]"),
             (GITHUB_SELF_APP_IDS, "123,456"),
+            (GITHUB_ALLOWED_REPOS, " Acme/API "),
         ]))
         .unwrap();
-        let identity = config.github.unwrap().self_identity;
+        let github = config.github.unwrap();
+        let identity = github.self_identity;
         assert!(identity.is_login("agentkernel-bot"));
         assert!(identity.is_login("AgentKernel[bot]"));
         assert!(!identity.is_login("octocat"));
         assert!(identity.is_app(456));
+        assert_eq!(github.allowed_repos.canonical("acme/api"), Some("Acme/API"));
     }
 
     #[test]
@@ -381,6 +598,7 @@ mod tests {
             (file_var.as_str(), path.to_str().unwrap()),
             (GITLAB_SELF_USERNAMES, " Project_15_Bot_abc "),
             (GITLAB_SELF_USER_IDS, "4242"),
+            (GITLAB_ALLOWED_REPOS, " acme/platform/api "),
         ]))
         .unwrap();
         assert!(config.summary().contains("gitlab=true"));
@@ -393,6 +611,10 @@ mod tests {
         );
         assert!(gitlab.self_identity.is_user(Some(4242), None));
         assert!(!gitlab.self_identity.is_user(Some(1), Some("root")));
+        assert_eq!(
+            gitlab.allowed_repos.canonical("ACME/PLATFORM/API"),
+            Some("acme/platform/api")
+        );
         let err =
             IngressConfig::from_vars(vars(&[(GITLAB_TOKEN, "s"), (GITLAB_SELF_USER_IDS, "x")]))
                 .err()
@@ -405,6 +627,187 @@ mod tests {
         .err()
         .unwrap();
         assert!(matches!(err, ConfigError::BothValueAndFile(_)));
+    }
+
+    #[test]
+    fn github_and_gitlab_require_allowed_repos() {
+        for raw in [None, Some(""), Some("   "), Some(" , , ")] {
+            let mut gh_vars = vec![(GITHUB_SECRET, "s"), (GITHUB_SELF_LOGINS, "bot")];
+            if let Some(raw) = raw {
+                gh_vars.push((GITHUB_ALLOWED_REPOS, raw));
+            }
+            let err = IngressConfig::from_vars(vars(&gh_vars)).err().unwrap();
+            assert!(
+                matches!(err, ConfigError::MissingGithubAllowedRepos),
+                "github {raw:?}: {err}"
+            );
+
+            let mut gl_vars = vec![(GITLAB_TOKEN, "t"), (GITLAB_SELF_USER_IDS, "42")];
+            if let Some(raw) = raw {
+                gl_vars.push((GITLAB_ALLOWED_REPOS, raw));
+            }
+            let err = IngressConfig::from_vars(vars(&gl_vars)).err().unwrap();
+            assert!(
+                matches!(err, ConfigError::MissingGitlabAllowedRepos),
+                "gitlab {raw:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn allowed_repos_without_secret_is_rejected_unless_empty() {
+        let err = IngressConfig::from_vars(vars(&[(GITHUB_ALLOWED_REPOS, "acme/api")]))
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err,
+            ConfigError::AllowedReposWithoutSecret {
+                list_var: GITHUB_ALLOWED_REPOS,
+                secret_var: GITHUB_SECRET
+            }
+        ));
+        let err = IngressConfig::from_vars(vars(&[(GITLAB_ALLOWED_REPOS, "acme/api")]))
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err,
+            ConfigError::AllowedReposWithoutSecret {
+                list_var: GITLAB_ALLOWED_REPOS,
+                secret_var: GITLAB_TOKEN
+            }
+        ));
+        // Una variable vacía sin secreto equivale a forja desactivada.
+        let cfg = IngressConfig::from_vars(vars(&[
+            (GITHUB_ALLOWED_REPOS, "  "),
+            (GITLAB_ALLOWED_REPOS, ""),
+        ]))
+        .unwrap();
+        assert!(cfg.github.is_none());
+        assert!(cfg.gitlab.is_none());
+    }
+
+    #[test]
+    fn allowed_repos_rejects_invalid_wildcards_duplicates_and_limit() {
+        let too_long = format!("org/{}", "a".repeat(MAX_GITHUB_REPO_NAME_BYTES));
+        for bad in [
+            "acme/*",
+            "*/api",
+            "*",
+            "sin-barra",
+            "a/b/c",
+            "/repo",
+            "org/",
+            "-org/repo",
+            ".org/repo",
+            "org/-repo",
+            "org/.repo",
+            "org/re po",
+            "org/re:po",
+            "org/re\u{202E}po",
+            "org/año",
+            too_long.as_str(),
+        ] {
+            let err = AllowedRepos::parse_github(bad).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::InvalidAllowedRepo { .. }),
+                "github {bad:?}: {err}"
+            );
+        }
+
+        // GitLab admite subgrupos, pero rechaza comodines y segmentos inválidos.
+        let gl = AllowedRepos::parse_gitlab(" acme/platform/sub/api , other/repo ").unwrap();
+        assert_eq!(gl.len(), 2);
+        assert_eq!(
+            gl.canonical("ACME/Platform/Sub/API"),
+            Some("acme/platform/sub/api")
+        );
+        for bad in [
+            "acme/*",
+            "acme/*/api",
+            "acme//api",
+            "acme/.hidden/api",
+            "acme/-bad/api",
+            "sin-barra",
+        ] {
+            let err = AllowedRepos::parse_gitlab(bad).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::InvalidAllowedRepo { .. }),
+                "gitlab {bad:?}: {err}"
+            );
+        }
+
+        // Duplicados exactos o solo por mayúsculas.
+        assert!(matches!(
+            AllowedRepos::parse_github("acme/api, acme/api").unwrap_err(),
+            ConfigError::DuplicateAllowedRepo { .. }
+        ));
+        assert!(matches!(
+            AllowedRepos::parse_github("acme/api, Acme/API").unwrap_err(),
+            ConfigError::DuplicateAllowedRepo { .. }
+        ));
+        assert!(matches!(
+            AllowedRepos::parse_gitlab("acme/sub/api, ACME/SUB/API").unwrap_err(),
+            ConfigError::DuplicateAllowedRepo { .. }
+        ));
+
+        // Tope de 64 entradas.
+        let exact: Vec<String> = (0..MAX_ALLOWED_REPOS)
+            .map(|i| format!("org/repo-{i}"))
+            .collect();
+        assert_eq!(
+            AllowedRepos::parse_github(&exact.join(",")).unwrap().len(),
+            MAX_ALLOWED_REPOS
+        );
+        let mut over = exact;
+        over.push("org/repo-extra".to_string());
+        assert!(matches!(
+            AllowedRepos::parse_github(&over.join(",")).unwrap_err(),
+            ConfigError::TooManyAllowedRepos {
+                max: MAX_ALLOWED_REPOS,
+                ..
+            }
+        ));
+        assert!(matches!(
+            AllowedRepos::parse_gitlab(&over.join(",")).unwrap_err(),
+            ConfigError::TooManyAllowedRepos {
+                max: MAX_ALLOWED_REPOS,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn check_repo_casing_rejects_mismatch_naming_both() {
+        let cfg = IngressConfig::from_vars(vars(&[
+            (GITHUB_SECRET, "s"),
+            (GITHUB_SELF_LOGINS, "bot"),
+            (GITHUB_ALLOWED_REPOS, "Acme/API"),
+            (GITLAB_TOKEN, "t"),
+            (GITLAB_SELF_USER_IDS, "1"),
+            (GITLAB_ALLOWED_REPOS, "org/Service"),
+        ]))
+        .unwrap();
+
+        cfg.check_repo_casing(["Acme/API", "org/Service", "other/repo"])
+            .unwrap();
+
+        let err = cfg.check_repo_casing(["acme/api"]).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::RepoCasingMismatch { .. }));
+        assert!(
+            msg.contains("Acme/API") && msg.contains("acme/api"),
+            "{msg}"
+        );
+
+        let err = cfg
+            .check_repo_casing(["Acme/API", "org/service"])
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::RepoCasingMismatch { .. }));
+        assert!(
+            msg.contains("org/Service") && msg.contains("org/service"),
+            "{msg}"
+        );
     }
 
     #[test]

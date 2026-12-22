@@ -36,15 +36,12 @@ pub enum GitlabError {
     InvalidObjectKind(String),
 }
 
-/// Normaliza una entrega. `delivery` es el `Idempotency-Key` (constante entre reintentos) o, si
-/// la versión de GitLab no lo manda, el `X-Gitlab-Event-UUID`.
-pub fn normalize(
-    event_header: &str,
-    delivery: &str,
-    body: &[u8],
-    identity: &GitlabIdentity,
-    ctx: &EventContext,
-) -> Result<CanonicalEvent, GitlabError> {
+pub(crate) struct GitlabTarget {
+    pub object_kind: String,
+    pub repo: Option<String>,
+}
+
+fn validate_headers(event_header: &str, delivery: &str) -> Result<(), GitlabError> {
     if !(1..=64).contains(&event_header.len())
         || !event_header
             .bytes()
@@ -55,20 +52,67 @@ pub fn normalize(
     if !safe_token(delivery, 1, 128) {
         return Err(GitlabError::InvalidDelivery);
     }
-    let parse = Parser { event_header, body };
-    let common: Common = parse.json()?;
-    let object_kind = common.object_kind.clone();
+    Ok(())
+}
+
+fn validate_object_kind(object_kind: &str) -> Result<(), GitlabError> {
     if !(1..=64).contains(&object_kind.len())
         || !object_kind
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b == b'_')
     {
-        return Err(GitlabError::InvalidObjectKind(object_kind));
+        return Err(GitlabError::InvalidObjectKind(object_kind.to_string()));
     }
-    let repo = common
-        .project
-        .as_ref()
-        .map(|p| p.path_with_namespace.clone());
+    Ok(())
+}
+
+/// Extrae `object_kind` y la ruta del proyecto antes de normalizar el cuerpo completo.
+pub(crate) fn inspect_target(
+    event_header: &str,
+    delivery: &str,
+    body: &[u8],
+) -> Result<GitlabTarget, GitlabError> {
+    validate_headers(event_header, delivery)?;
+    let parse = Parser { event_header, body };
+    let common: Common = parse.json()?;
+    validate_object_kind(&common.object_kind)?;
+    Ok(GitlabTarget {
+        object_kind: common.object_kind,
+        repo: common.project.map(|p| p.path_with_namespace),
+    })
+}
+
+/// Normaliza una entrega. `delivery` es el `Idempotency-Key` (constante entre reintentos) o, si
+/// la versión de GitLab no lo manda, el `X-Gitlab-Event-UUID`.
+pub fn normalize(
+    event_header: &str,
+    delivery: &str,
+    body: &[u8],
+    identity: &GitlabIdentity,
+    ctx: &EventContext,
+) -> Result<CanonicalEvent, GitlabError> {
+    normalize_with_repo(event_header, delivery, body, identity, None, ctx)
+}
+
+pub(crate) fn normalize_with_repo(
+    event_header: &str,
+    delivery: &str,
+    body: &[u8],
+    identity: &GitlabIdentity,
+    canonical_repo: Option<&str>,
+    ctx: &EventContext,
+) -> Result<CanonicalEvent, GitlabError> {
+    validate_headers(event_header, delivery)?;
+    let parse = Parser { event_header, body };
+    let common: Common = parse.json()?;
+    let object_kind = common.object_kind.clone();
+    validate_object_kind(&object_kind)?;
+    let repo = canonical_repo.map(str::to_owned).or_else(|| {
+        common
+            .project
+            .as_ref()
+            .map(|p| p.path_with_namespace.clone())
+    });
     let actor = common.user.as_ref().map(|u| u.username.clone());
     let actor_is_self = common
         .user
