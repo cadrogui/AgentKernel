@@ -12,9 +12,10 @@
 //!   nombre armado por partes (`c=cla; ${c}ude`) ni base64.
 
 use crate::rules::{
-    EXEC_ENV_VARS, FlockCommand, GitExecEntry, INTERPRETERS, READ_ONLY, RtkCommand,
-    git_exec_entries, interpreter_inline_code, make_eval_texts, positionals, sed_exec_texts,
-    strip_wrappers, tar_exec_commands, unwrap_flock, unwrap_rtk,
+    FlockCommand, GitExecEntry, INTERPRETERS, READ_ONLY, RtkCommand, collect_env_assignments,
+    exec_env_values, git_exec_entries, interpreter_inline_code, make_eval_texts, positionals,
+    rg_exec_commands, sed_exec_texts, short_group_valued_flag, sort_exec_commands, strip_wrappers,
+    strip_wrappers_detail, tar_exec_commands, unwrap_flock, unwrap_rtk,
 };
 use crate::shell::simple_commands;
 use crate::tools::canonical_tool;
@@ -291,16 +292,22 @@ fn nested_cli_text(src: &str, depth: usize, allow_arg_rule: bool, ctx: &mut Scan
         ctx.saw_claude = true;
     }
 
-    // Asignaciones presentes en el texto (`FOO='claude -p x'; git --config-env=...`).
+    // Asignaciones presentes en el texto (`FOO='claude -p x'; git --config-env=...`, `export ...`).
     let assigns: Vec<(&str, &str)> = cmds
         .iter()
         .flat_map(|words| {
-            words
-                .iter()
-                .take_while(|w| w.contains('=') && !w.starts_with('-'))
-                .filter_map(|w| w.split_once('='))
+            let detail = strip_wrappers_detail(words);
+            collect_env_assignments(words, &detail)
         })
         .collect();
+
+    // Variables de entorno ejecutables a nivel de texto (incluye pares `GIT_CONFIG_KEY_0` +
+    // `GIT_CONFIG_VALUE_0` repartidos entre comandos simples del mismo script, B5).
+    for value in exec_env_values(&assigns) {
+        if opaque_hits_claude(&value, depth, false, ctx) {
+            return true;
+        }
+    }
 
     cmds.iter()
         .any(|words| nested_cli_simple(words, depth, allow_arg_rule, &assigns, ctx))
@@ -313,7 +320,8 @@ fn nested_cli_simple(
     assigns: &[(&str, &str)],
     ctx: &mut ScanCtx<'_>,
 ) -> bool {
-    let unwrapped = strip_wrappers(words);
+    let detail = strip_wrappers_detail(words);
+    let unwrapped = detail.words;
     let non_path_indices = non_path_word_indices(words, unwrapped);
 
     // Regla 4: cualquier ruta cuyo último componente es `claude` y no queda léxicamente en `cwd`.
@@ -324,14 +332,23 @@ fn nested_cli_simple(
         return true;
     }
 
-    // Variables de entorno que ejecutan comandos (`GIT_SSH_COMMAND='claude -p x' git fetch`).
-    for (_, value) in words
-        .iter()
-        .take_while(|w| w.contains('=') && !w.starts_with('-'))
-        .filter_map(|w| w.split_once('='))
-        .filter(|(name, _)| EXEC_ENV_VARS.contains(name))
-    {
-        if opaque_hits_claude(value, depth, false, ctx) {
+    // `env -S'…'` / `env --split-string='…'` (pegado o separado, B2).
+    for split_cmd in &detail.env_split_cmds {
+        if depth < MAX_NESTED_DEPTH && nested_cli_text(split_cmd, depth + 1, true, ctx) {
+            return true;
+        }
+    }
+    if let (Some(last), false) = (detail.env_split_cmds.last(), unwrapped.is_empty()) {
+        let combined = format!("{last} {}", unwrapped.join(" "));
+        if depth < MAX_NESTED_DEPTH && nested_cli_text(&combined, depth + 1, true, ctx) {
+            return true;
+        }
+    }
+
+    // Variables de entorno que ejecutan comandos (`GIT_SSH_COMMAND='…'`, `export ...`, `LESSOPEN`).
+    let local_assigns = collect_env_assignments(words, &detail);
+    for value in exec_env_values(&local_assigns) {
+        if opaque_hits_claude(&value, depth, false, ctx) {
             return true;
         }
     }
@@ -358,8 +375,8 @@ fn nested_cli_simple(
     let program = first.rsplit('/').next().unwrap_or(first);
     let args: Vec<&str> = unwrapped[1..].iter().map(String::as_str).collect();
 
-    // Regla 1: el programa es `claude`.
-    if program == "claude" {
+    // Regla 1: el programa es `claude` (sin distinguir mayúsculas por macOS case-insensitive, B10).
+    if program.eq_ignore_ascii_case("claude") {
         return true;
     }
 
@@ -421,7 +438,7 @@ fn nested_cli_simple(
                 .filter_map(|a| a.split_once('=').map(|(_, body)| body))
                 .any(|body| nested_cli_text(body, depth + 1, true, ctx));
     } else if INTERPRETERS.contains(&program) || program == "nodejs" {
-        if let Some(code) = interpreter_inline_code(&args)
+        if let Some(code) = interpreter_inline_code(program, &args)
             && opaque_hits_claude(&code, depth, true, ctx)
         {
             return true;
@@ -446,11 +463,28 @@ fn nested_cli_simple(
             && tar_exec_commands(&args)
                 .into_iter()
                 .any(|cmd| nested_cli_text(cmd, depth + 1, true, ctx));
+    } else if program == "rg" {
+        if depth < MAX_NESTED_DEPTH
+            && rg_exec_commands(&args)
+                .into_iter()
+                .any(|cmd| nested_cli_text(cmd, depth + 1, true, ctx))
+        {
+            return true;
+        }
+    } else if program == "sort" {
+        if depth < MAX_NESTED_DEPTH
+            && sort_exec_commands(&args)
+                .into_iter()
+                .any(|cmd| nested_cli_text(cmd, depth + 1, true, ctx))
+        {
+            return true;
+        }
     } else if program == "make" {
         return depth < MAX_NESTED_DEPTH
-            && make_eval_texts(&args)
-                .into_iter()
-                .any(|text| opaque_hits_claude(text, depth, false, ctx));
+            && make_eval_texts(&args).into_iter().any(|text| {
+                let normalized = strip_make_recipe_prefixes(text);
+                opaque_hits_claude(&normalized, depth, false, ctx)
+            });
     }
 
     // Regla 3: lanzadores desconocidos y ejecutores de binarios (`npx`, `uvx`, `npm/pnpm/yarn/bun
@@ -595,10 +629,39 @@ fn leaves_cwd(cmds: &[Vec<String>], cwd: Option<&str>) -> bool {
         }
         if program == "ln" {
             let args: Vec<&str> = unwrapped[1..].iter().map(String::as_str).collect();
-            let pos = positionals(&args, &["-t", "--target-directory", "-S", "--suffix"]);
-            return pos
-                .first()
-                .is_some_and(|src| !is_lexically_inside_cwd(src, cwd));
+            let mut pos = Vec::new();
+            let mut has_target_dir = false;
+            let mut opts_done = false;
+            let mut i = 0;
+            while i < args.len() {
+                let a = args[i];
+                if !opts_done && a == "--" {
+                    opts_done = true;
+                    i += 1;
+                    continue;
+                }
+                if !opts_done && a.starts_with('-') && a.len() > 1 {
+                    if a == "--target-directory"
+                        || a.starts_with("--target-directory=")
+                        || short_group_valued_flag(a, &['t', 'S']) == Some('t')
+                        || (!a.starts_with("--") && a[1..].contains('t'))
+                    {
+                        has_target_dir = true;
+                    }
+                    let takes_value = matches!(a, "--target-directory" | "--suffix")
+                        || short_group_valued_flag(a, &['t', 'S']).is_some();
+                    i += if takes_value { 2 } else { 1 };
+                    continue;
+                }
+                pos.push(a);
+                i += 1;
+            }
+            let sources = if has_target_dir || pos.len() <= 1 {
+                &pos[..]
+            } else {
+                &pos[..pos.len() - 1]
+            };
+            return sources.iter().any(|src| !is_lexically_inside_cwd(src, cwd));
         }
         false
     })
@@ -1040,6 +1103,20 @@ fn git_exec_hits_claude(
         }
     }
     false
+}
+
+/// Quita los prefijos de receta de `make` (`@`, `-`, `+`) al inicio de cada línea o segmento
+/// tras `;` en `--eval` (B9.4: `make --eval='x:; @claude -p hi' x`).
+fn strip_make_recipe_prefixes(text: &str) -> String {
+    text.split('\n')
+        .map(|line| {
+            line.split(';')
+                .map(|seg| seg.trim_start().trim_start_matches(['@', '-', '+']))
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn awk_hits_claude(args: &[&str], depth: usize, ctx: &mut ScanCtx<'_>) -> bool {
