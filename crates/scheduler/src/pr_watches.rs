@@ -10,8 +10,10 @@
 //! - `record_verification_awaiting_pr`: `issues (FOR UPDATE)` → `verification_leases` →
 //!   `verifications` → `pr_watches` → `runs` → `event_seq`.
 //! - `pr_watch_step`: `issues (FOR UPDATE)` → `pr_watches (FOR UPDATE SKIP LOCKED)` → `event_seq`.
-//! - `settle_pr_closure_if_closed`: lectura sin candado para elegir candidato y luego
-//!   `settle_pr_closure_for_issue` (`jobs` → `issues` → `runs` → `pr_watches` → `event_seq`).
+//! - `settle_pr_closure_if_closed`: `job arrendado (FOR UPDATE, si existe)` →
+//!   `issues (FOR UPDATE)` → `settle_pr_closure_for_issue` (`job en cola` → `runs` → `pr_watches` →
+//!   `event_seq`). Coincide con `jobs::lock_leased` (`job arrendado → issue`) y con el router
+//!   (`issue → job en cola`) para evitar interbloqueos.
 
 use std::time::Duration;
 
@@ -20,10 +22,17 @@ use ak_domain::{
     decide_pr_watch_step,
 };
 use ak_store::issues::BlockReason;
-use ak_store::{StoreError, issue_events, issues, platform_halts, pr_watches, runs, verifications};
+use ak_store::{
+    StoreError, issue_events, issues, jobs, platform_halts, pr_watches, runs, verifications,
+};
+use sqlx::Acquire;
 use uuid::Uuid;
 
 use crate::{Scheduler, SchedulerError};
+
+/// Reintentos máximos cuando un issue entra a `leased` entre `lock_leased_for_issue` y
+/// `issues::get_for_update`.
+const MAX_LEASED_LOCK_RETRIES: usize = 4;
 
 /// Intervalo de sondeo por defecto en la base para esperas de PR activas (ADR-0077 §4.5).
 pub const DEFAULT_PR_WATCH_POLL: Duration = Duration::from_secs(15);
@@ -340,24 +349,39 @@ impl Scheduler {
 
     /// Resuelve un cierre vigente de PR para un issue en `leased`, `verifying` (ADR-0077 §4.2.4,
     /// solo el último PR vinculado) o `blocked`/`pr_closed` (§4.2.3, cualquier PR vinculado con
-    /// merge humano posterior al cierre previo). No duplica las reglas de validación: elige el
-    /// evento candidato y la corrida publicada, y delega la validación y el cierre atómico en
-    /// `settle_pr_closure_for_issue` (sin tomar candados antes para respetar su orden interno
-    /// `jobs → issues → runs → pr_watches → event_seq`).
+    /// merge humano posterior al cierre previo).
+    ///
+    /// Toma primero los candados en el orden del resto del sistema (`job arrendado` → `issue`),
+    /// elige el candidato bajo el candado y llama a `settle_pr_closure_for_issue` dentro de un
+    /// savepoint. Si un evento de la forja (p. ej. `pr.reopened`) entró entre la lectura y la
+    /// llamada SQL, deshace el savepoint, revalida el cierre vigente y devuelve `Open` en vez de
+    /// propagar una violación de restricción (H2).
     pub async fn settle_pr_closure_if_closed(
         &self,
         issue_id: IssueId,
     ) -> Result<PrClosureSettlement, SchedulerError> {
-        let mut tx = self.pool.begin().await?;
-        let issue = issues::get(&mut tx, issue_id)
-            .await?
-            .ok_or(StoreError::NotFound {
-                entity: "issue",
-                id: issue_id.as_uuid(),
-            })?;
+        for _ in 0..MAX_LEASED_LOCK_RETRIES {
+            let mut tx = self.pool.begin().await?;
+            let leased_job = jobs::lock_leased_for_issue(&mut tx, issue_id).await?;
+            let issue = issues::get_for_update(&mut tx, issue_id).await?;
 
-        let candidate = match issue.state {
-            IssueState::Leased | IssueState::Verifying => {
+            // Si alguien arrendó el job entre las dos lecturas, reintentamos tomando el job
+            // arrendado antes del issue para preservar el orden de candados.
+            if issue.state == IssueState::Leased && leased_job.is_none() {
+                tx.rollback().await?;
+                continue;
+            }
+
+            let same_pr_only = match issue.state {
+                IssueState::Leased | IssueState::Verifying => true,
+                IssueState::Blocked if issue.block_reason == Some(BlockReason::PrClosed) => false,
+                _ => {
+                    tx.rollback().await?;
+                    return Ok(PrClosureSettlement::Open);
+                }
+            };
+
+            let candidate = if same_pr_only {
                 let linked = pr_watches::linked_github_prs(&mut tx, issue_id).await?;
                 if let Some(pr) = linked.first() {
                     if let Some(closure) = pr_watches::unsettled_pr_closure(
@@ -370,69 +394,130 @@ impl Scheduler {
                     )
                     .await?
                     {
-                        pr_watches::latest_published_run_for_repo(&mut tx, issue_id, &pr.repo)
-                            .await?
-                            .map(|pub_run| (pr.clone(), pub_run, closure))
+                        pr_watches::published_run_for_pr(
+                            &mut tx,
+                            issue_id,
+                            &pr.repo,
+                            pr.pr_number,
+                            pr.run_id,
+                        )
+                        .await?
+                        .map(|pub_run| (pr.clone(), pub_run, closure))
                     } else {
                         None
                     }
                 } else {
                     None
                 }
-            }
-            IssueState::Blocked if issue.block_reason == Some(BlockReason::PrClosed) => {
+            } else {
                 let linked = pr_watches::linked_github_prs(&mut tx, issue_id).await?;
                 let mut found = None;
                 for pr in linked {
-                    if let Some(closure) = pr_watches::unsettled_pr_closure(
+                    let Some(closure) =
+                        pr_watches::pr_closure(&mut tx, issue.tenant_id, &pr.repo, pr.pr_number)
+                            .await?
+                    else {
+                        continue;
+                    };
+                    // H6: desde `blocked`/`pr_closed` solo cierra un merge humano; descartar
+                    // antes de consultar `pr_watches`.
+                    if !closure.merged || closure.self_actor {
+                        continue;
+                    }
+                    if !pr_watches::is_closure_unsettled(
                         &mut tx,
-                        issue.tenant_id,
                         issue_id,
                         &pr.repo,
                         pr.pr_number,
+                        &closure,
                         false,
                     )
                     .await?
                     {
-                        // Desde `blocked`/`pr_closed` solo cierra un merge humano posterior.
-                        if !closure.merged || closure.self_actor {
-                            continue;
-                        }
-                        if let Some(pub_run) =
-                            pr_watches::latest_published_run_for_repo(&mut tx, issue_id, &pr.repo)
-                                .await?
-                        {
-                            found = Some((pr, pub_run, closure));
-                            break;
-                        }
+                        continue;
+                    }
+                    if let Some(pub_run) = pr_watches::published_run_for_pr(
+                        &mut tx,
+                        issue_id,
+                        &pr.repo,
+                        pr.pr_number,
+                        pr.run_id,
+                    )
+                    .await?
+                    {
+                        found = Some((pr, pub_run, closure));
+                        break;
                     }
                 }
                 found
+            };
+
+            let Some((pr, pub_run, closure)) = candidate else {
+                tx.rollback().await?;
+                return Ok(PrClosureSettlement::Open);
+            };
+
+            let mut sp = tx.begin().await?;
+            match pr_watches::settle_closure(
+                &mut sp,
+                issue_id,
+                pub_run.run_id,
+                &pr.source,
+                &pub_run.repo,
+                pr.pr_number,
+                &pub_run.head_sha,
+                closure.event_id,
+            )
+            .await
+            {
+                Ok(settled) => {
+                    sp.commit().await?;
+                    tx.commit().await?;
+                    return Ok(PrClosureSettlement::Settled {
+                        watch_id: settled.watch_id,
+                        watch_state: settled.watch_state,
+                        issue_state: settled.issue_state,
+                    });
+                }
+                Err(err) if is_check_violation(&err) => {
+                    sp.rollback().await?;
+                    // Un evento de la forja (p. ej. `pr.reopened`) pudo entrar entre la lectura
+                    // del candidato y la llamada SQL porque el ingress no toma el candado del
+                    // issue. Revalidamos bajo el mismo candado: solo devolvemos `Open` si el
+                    // cierre vigente desapareció o cambió.
+                    let still_same = matches!(
+                        pr_watches::unsettled_pr_closure(
+                            &mut tx,
+                            issue.tenant_id,
+                            issue_id,
+                            &pr.repo,
+                            pr.pr_number,
+                            same_pr_only,
+                        )
+                        .await?,
+                        Some(ref current) if current.event_id == closure.event_id
+                    );
+                    tx.rollback().await?;
+                    if !still_same {
+                        return Ok(PrClosureSettlement::Open);
+                    }
+                    return Err(err.into());
+                }
+                Err(err) => {
+                    sp.rollback().await?;
+                    tx.rollback().await?;
+                    return Err(err.into());
+                }
             }
-            _ => None,
-        };
-
-        let Some((pr, pub_run, closure)) = candidate else {
-            tx.rollback().await?;
-            return Ok(PrClosureSettlement::Open);
-        };
-
-        let settled = pr_watches::settle_closure(
-            &mut tx,
-            issue_id,
-            pub_run.run_id,
-            &pr.source,
-            &pub_run.repo,
-            pr.pr_number,
-            &pub_run.head_sha,
-            closure.event_id,
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(PrClosureSettlement::Settled {
-            watch_id: settled.watch_id,
-            watch_state: settled.watch_state,
-            issue_state: settled.issue_state,
-        })
+        }
+        Ok(PrClosureSettlement::Open)
     }
+}
+
+fn is_check_violation(err: &StoreError) -> bool {
+    matches!(
+        err,
+        StoreError::Db(db_err)
+            if db_err.as_database_error().and_then(|d| d.code()).as_deref() == Some("23514")
+    )
 }

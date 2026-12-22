@@ -135,7 +135,10 @@ pub fn decide_pr_watch_step(inputs: &PrWatchStepInputs) -> PrWatchDecision {
             _ => inputs.created_at,
         };
         let min_interval = inputs.min_review_interval.max(TimeDelta::zero());
-        if inputs.now < anchor + min_interval {
+        let Some(wake_at) = anchor.checked_add_signed(min_interval) else {
+            return PrWatchDecision::Wait;
+        };
+        if inputs.now < wake_at {
             return PrWatchDecision::Wait;
         }
         return if inputs.pr_review_rounds >= inputs.max_pr_review_rounds {
@@ -149,7 +152,8 @@ pub fn decide_pr_watch_step(inputs: &PrWatchStepInputs) -> PrWatchDecision {
     if inputs.stale_notified_at.is_none()
         && let Some(stale_after) = inputs.stale_after
         && stale_after > TimeDelta::zero()
-        && inputs.now >= inputs.created_at + stale_after
+        && let Some(stale_at) = inputs.created_at.checked_add_signed(stale_after)
+        && inputs.now >= stale_at
     {
         return PrWatchDecision::NotifyStale;
     }
@@ -361,6 +365,22 @@ mod tests {
         assert_eq!(decide_pr_watch_step(&inp), PrWatchDecision::Wait);
 
         inp.stale_after = Some(TimeDelta::zero());
+        assert_eq!(decide_pr_watch_step(&inp), PrWatchDecision::Wait);
+    }
+
+    #[test]
+    fn min_interval_overflow_treats_as_not_ready() {
+        let mut inp = base_inputs();
+        inp.has_pending_work = true;
+        inp.min_review_interval = TimeDelta::MAX;
+        assert_eq!(decide_pr_watch_step(&inp), PrWatchDecision::Wait);
+    }
+
+    #[test]
+    fn stale_after_overflow_does_not_notify() {
+        let mut inp = base_inputs();
+        inp.has_pending_work = false;
+        inp.stale_after = Some(TimeDelta::MAX);
         assert_eq!(decide_pr_watch_step(&inp), PrWatchDecision::Wait);
     }
 }

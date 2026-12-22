@@ -585,8 +585,9 @@ async fn closure_human_merge_same_and_other_head_self_actor_and_closed_without_m
     assert_eq!(closed_events.len(), 1);
     assert_eq!(closed_events[0].1["close_event_id"], ev_d.to_string());
 
+    // Sin un merge humano posterior, un issue `blocked`/`pr_closed` no ocupa lugar en el lote (H1).
     let candidates = sched.due_blocked_pr_closed(10).await.unwrap();
-    assert!(candidates.contains(&issue_d));
+    assert!(!candidates.contains(&issue_d));
 }
 
 /// 3. `pr.reopened` antes de procesar el cierre (sigue esperando) y después de bloquear (no saca
@@ -1526,11 +1527,34 @@ async fn no_idle_wakes_while_awaiting_pr(pool: PgPool) {
             .state,
         IssueState::AwaitingPr
     );
+    assert_eq!(sched.metrics().wakes_idle_total.get(), 0);
+
+    // H5: tras un wake real (`awaiting_pr → queued → schedule_actionable → checkout`), la métrica
+    // de wakes ociosos sigue en cero.
+    attach_review_comment(&app, t, issue_id, REPO, 901).await;
+    let wake_target = (db_now(&pool).await
+        + TimeDelta::from_std(DEFAULT_PR_REVIEW_MIN_INTERVAL).unwrap()
+        + TimeDelta::seconds(30))
+    .max(clock.now() + TimeDelta::seconds(30));
+    advance_to(&clock, wake_target);
+    assert_eq!(
+        sched.pr_watch_step(watch.id, timing).await.unwrap(),
+        PrWatchStep::Settled(issue_id, IssueState::Queued)
+    );
+    let scheduled = sched.schedule_actionable().await.unwrap();
+    assert_eq!(scheduled.len(), 1);
+    let lease = sched
+        .checkout(&WorkerId::new(WORKER))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.issue_id, issue_id);
+    assert_eq!(sched.metrics().wakes_idle_total.get(), 0);
 }
 
-/// 11. Comprobación de planes (`EXPLAIN`): las consultas sobre `events` usan `events_github_pr_ci`,
-/// las de esperas vencidas usan `pr_watches_due` y las de `blocked`/`pr_closed` usan
-/// `issues_blocked_pr_closed`.
+/// 11. Comprobación de planes (`EXPLAIN`) sobre las consultas reales del store (H1):
+/// `pr_closure` usa `events_github_pr_ci`, `due_ids` usa `pr_watches_due` y
+/// `blocked_pr_closed_issue_ids` usa `issues_blocked_pr_closed` y `events_github_pr_ci`.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn queries_use_partial_indexes(pool: PgPool) {
     // En una base recién creada con 0 filas Postgres puede preferir Seq Scan por costo mínimo;
@@ -1543,67 +1567,934 @@ async fn queries_use_partial_indexes(pool: PgPool) {
         .unwrap();
 
     let t = tenant();
-    let plan_events: Vec<String> = sqlx::query_scalar(
-        "EXPLAIN (FORMAT TEXT)
-         SELECT e.id, e.seq, e.kind,
-                (e.payload -> 'merged') = 'true'::jsonb,
-                e.payload ->> 'head_sha',
-                (e.subject -> 'self_actor') = 'true'::jsonb
-         FROM events e
-         WHERE e.tenant_id = $1
-           AND e.source = 'github'
-           AND e.kind IN ('pr.closed', 'pr.reopened')
-           AND lower(e.subject ->> 'repo') = lower($2)
-           AND e.subject -> 'pr' = to_jsonb($3::bigint)
-         ORDER BY e.seq DESC
-         LIMIT 1",
-    )
-    .bind(t.as_uuid())
-    .bind(REPO)
-    .bind(42_i64)
-    .fetch_all(&mut *tx)
-    .await
-    .unwrap();
+    let explain_events = format!("EXPLAIN (FORMAT TEXT)\n{}", pr_watches::PR_CLOSURE_SQL);
+    let plan_events: Vec<String> = sqlx::query_scalar(&explain_events)
+        .bind(t.as_uuid())
+        .bind(REPO)
+        .bind(42_i64)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
     let plan_events_text = plan_events.join("\n");
     assert!(
         plan_events_text.contains("events_github_pr_ci"),
         "la consulta de pr_closure no usó events_github_pr_ci:\n{plan_events_text}"
     );
 
-    let plan_due: Vec<String> = sqlx::query_scalar(
-        "EXPLAIN (FORMAT TEXT)
-         SELECT id FROM pr_watches
-         WHERE state = 'waiting' AND next_check_at <= $1
-         ORDER BY next_check_at, id
-         LIMIT $2",
-    )
-    .bind(common::start())
-    .bind(50_i64)
-    .fetch_all(&mut *tx)
-    .await
-    .unwrap();
+    let explain_due = format!("EXPLAIN (FORMAT TEXT)\n{}", pr_watches::DUE_IDS_SQL);
+    let plan_due: Vec<String> = sqlx::query_scalar(&explain_due)
+        .bind(common::start())
+        .bind(50_i64)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
     let plan_due_text = plan_due.join("\n");
     assert!(
         plan_due_text.contains("pr_watches_due"),
         "la consulta de due_ids no usó pr_watches_due:\n{plan_due_text}"
     );
 
-    let plan_blocked: Vec<String> = sqlx::query_scalar(
-        "EXPLAIN (FORMAT TEXT)
-         SELECT id FROM issues
-         WHERE state = 'blocked' AND block_reason = 'pr_closed'
-         ORDER BY updated_at ASC, id ASC
-         LIMIT $1",
-    )
-    .bind(50_i64)
-    .fetch_all(&mut *tx)
-    .await
-    .unwrap();
+    let explain_blocked = format!(
+        "EXPLAIN (FORMAT TEXT)\n{}",
+        pr_watches::BLOCKED_PR_CLOSED_ISSUE_IDS_SQL
+    );
+    let plan_blocked: Vec<String> = sqlx::query_scalar(&explain_blocked)
+        .bind(50_i64)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
     let plan_blocked_text = plan_blocked.join("\n");
     assert!(
         plan_blocked_text.contains("issues_blocked_pr_closed"),
         "la consulta de blocked_pr_closed_issue_ids no usó issues_blocked_pr_closed:\n{plan_blocked_text}"
     );
+    assert!(
+        plan_blocked_text.contains("events_github_pr_ci"),
+        "la consulta de blocked_pr_closed_issue_ids no usó events_github_pr_ci:\n{plan_blocked_text}"
+    );
 
     tx.rollback().await.unwrap();
+}
+
+/// 12. H1: `due_blocked_pr_closed` devuelve solo los issues `blocked`/`pr_closed` con un merge
+/// humano sin asentar; los bloqueados sin novedad no tapan a los nuevos aunque superen el `LIMIT`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn due_blocked_pr_closed_filters_to_unsettled_human_merges_only(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let now = db_now(&pool).await;
+    let clock = ManualClock::new(now + TimeDelta::seconds(5));
+    let sched = scheduler_with_clock(app.clone(), clock.clone());
+    let t = tenant();
+    let timing = PrWatchTiming::default();
+    let mut conn = app.acquire().await.unwrap();
+
+    // Creamos 3 issues `blocked`/`pr_closed` en orden creciente de `updated_at`.
+    let mut blocked_issues = Vec::new();
+    for (idx, pr_num) in [(0, 1101_i64), (1, 1102_i64), (2, 1103_i64)] {
+        if idx > 0 {
+            sqlx::query("SELECT pg_sleep(0.02)")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let (issue_id, run_id) =
+            drive_to_verifying(&pool, &app, &sched, t, REPO, Some(pr_num), SHA_A).await;
+        sched
+            .record_verification_awaiting_pr(
+                run_id,
+                issue_id,
+                &json!({"passed": true, "checks": []}),
+                REPO,
+                pr_num,
+                SHA_A,
+            )
+            .await
+            .unwrap();
+        let watch = pr_watches::last_for_issue(&mut conn, issue_id)
+            .await
+            .unwrap()
+            .unwrap();
+        append_github_pr_event(
+            &pool,
+            t,
+            "pr.closed",
+            REPO,
+            pr_num,
+            Some(false),
+            Some(SHA_A),
+            false,
+        )
+        .await;
+        advance_to(&clock, db_now(&pool).await + TimeDelta::seconds(30));
+        assert_eq!(
+            sched.pr_watch_step(watch.id, timing).await.unwrap(),
+            PrWatchStep::Settled(issue_id, IssueState::Blocked)
+        );
+        blocked_issues.push(issue_id);
+    }
+    let [issue_1, issue_2, issue_3] = [blocked_issues[0], blocked_issues[1], blocked_issues[2]];
+
+    // Ninguno tiene merge humano pendiente: la lista con lote 2 está vacía.
+    assert!(sched.due_blocked_pr_closed(2).await.unwrap().is_empty());
+
+    // Issue 1: su último evento es `pr.reopened` → no aparece.
+    append_github_pr_event(
+        &pool,
+        t,
+        "pr.closed",
+        REPO,
+        1101,
+        Some(true),
+        Some(SHA_A),
+        false,
+    )
+    .await;
+    append_github_pr_event(&pool, t, "pr.reopened", REPO, 1101, None, None, false).await;
+
+    // Issue 2: merge de la identidad propia (`self_actor = true`) → no aparece.
+    append_github_pr_event(
+        &pool,
+        t,
+        "pr.closed",
+        REPO,
+        1102,
+        Some(true),
+        Some(SHA_A),
+        true,
+    )
+    .await;
+
+    // Issue 3 (el de `updated_at` más nuevo, más allá del lote de 2): merge humano → aparece solo
+    // él y cierra.
+    append_github_pr_event(
+        &pool,
+        t,
+        "pr.closed",
+        "acme/limceron",
+        1103,
+        Some(true),
+        Some(SHA_B),
+        false,
+    )
+    .await;
+
+    let due = sched.due_blocked_pr_closed(2).await.unwrap();
+    assert_eq!(due, vec![issue_3]);
+    assert!(!due.contains(&issue_1));
+    assert!(!due.contains(&issue_2));
+
+    let settled = sched.settle_pr_closure_if_closed(issue_3).await.unwrap();
+    assert!(matches!(
+        settled,
+        PrClosureSettlement::Settled {
+            watch_state: PrWatchState::Merged,
+            issue_state: IssueState::Done,
+            ..
+        }
+    ));
+    // Una vez cerrado, sale solo de la lista.
+    assert!(sched.due_blocked_pr_closed(2).await.unwrap().is_empty());
+}
+
+/// 13. H2a: dos llamadas concurrentes a `settle_pr_closure_if_closed` sobre un issue
+/// `blocked`/`pr_closed` con merge humano pendiente → una devuelve `Settled`, la otra `Open`,
+/// ninguna `Err`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn concurrent_settle_pr_closure_on_blocked_only_one_settles(pool: PgPool) {
+    let app = app_pool(&pool, 6).await;
+    let now = db_now(&pool).await;
+    let clock = ManualClock::new(now + TimeDelta::seconds(5));
+    let sched_a = Arc::new(scheduler_with_clock(app.clone(), clock.clone()));
+    let sched_b = Arc::new(scheduler_with_clock(app.clone(), clock));
+    let t = tenant();
+    let timing = PrWatchTiming::default();
+
+    let (issue_id, run_id) =
+        drive_to_verifying(&pool, &app, &sched_a, t, REPO, Some(1201), SHA_A).await;
+    sched_a
+        .record_verification_awaiting_pr(
+            run_id,
+            issue_id,
+            &json!({"passed": true, "checks": []}),
+            REPO,
+            1201,
+            SHA_A,
+        )
+        .await
+        .unwrap();
+    let mut conn = app.acquire().await.unwrap();
+    let watch = pr_watches::last_for_issue(&mut conn, issue_id)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(conn);
+
+    // Cerrar sin merge → `blocked`/`pr_closed`, luego merge humano tardío.
+    append_github_pr_event(
+        &pool,
+        t,
+        "pr.closed",
+        REPO,
+        1201,
+        Some(false),
+        Some(SHA_A),
+        false,
+    )
+    .await;
+    assert_eq!(
+        sched_a.pr_watch_step(watch.id, timing).await.unwrap(),
+        PrWatchStep::Settled(issue_id, IssueState::Blocked)
+    );
+    append_github_pr_event(
+        &pool,
+        t,
+        "pr.closed",
+        REPO,
+        1201,
+        Some(true),
+        Some(SHA_B),
+        false,
+    )
+    .await;
+
+    // Retenemos el candado del issue para que ambas llamadas se encolen y compitan a la vez.
+    let mut hold_tx = app.begin().await.unwrap();
+    issues::get_for_update(&mut hold_tx, issue_id)
+        .await
+        .unwrap();
+
+    let started_a = Arc::new(Notify::new());
+    let started_b = Arc::new(Notify::new());
+
+    let sa = sched_a.clone();
+    let na = started_a.clone();
+    let task_a = tokio::spawn(async move {
+        na.notify_one();
+        sa.settle_pr_closure_if_closed(issue_id).await
+    });
+
+    let sb = sched_b.clone();
+    let nb = started_b.clone();
+    let task_b = tokio::spawn(async move {
+        nb.notify_one();
+        sb.settle_pr_closure_if_closed(issue_id).await
+    });
+
+    started_a.notified().await;
+    started_b.notified().await;
+
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database()
+               AND wait_event_type = 'Lock'
+               AND state = 'active'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting >= 2 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    hold_tx.commit().await.unwrap();
+
+    let (res_a, res_b) = tokio::join!(task_a, task_b);
+    let outcomes = [res_a.unwrap().unwrap(), res_b.unwrap().unwrap()];
+    let settled = outcomes
+        .iter()
+        .filter(|o| {
+            matches!(
+                o,
+                PrClosureSettlement::Settled {
+                    watch_state: PrWatchState::Merged,
+                    issue_state: IssueState::Done,
+                    ..
+                }
+            )
+        })
+        .count();
+    let open = outcomes
+        .iter()
+        .filter(|o| matches!(o, PrClosureSettlement::Open))
+        .count();
+    assert_eq!(settled, 1, "outcomes={outcomes:?}");
+    assert_eq!(open, 1, "outcomes={outcomes:?}");
+}
+
+/// 14. H2b: issue en `verifying` con un job en cola y un `pr.closed`: una transacción toma el
+/// issue (como el router) y después toca el job en cola mientras `settle_pr_closure_if_closed`
+/// corre → termina sin interbloqueo (`40P01` no aparece) y el cierre queda asentado.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn settle_pr_closure_does_not_deadlock_with_router_on_queued_job(pool: PgPool) {
+    let app = app_pool(&pool, 6).await;
+    let now = db_now(&pool).await;
+    let clock = ManualClock::new(now);
+    let sched = Arc::new(scheduler_with_clock(app.clone(), clock));
+    let t = tenant();
+
+    let (issue_id, _run_id) =
+        drive_to_verifying(&pool, &app, &sched, t, REPO, Some(1202), SHA_A).await;
+
+    // Creamos un job en cola sobre el issue en `verifying` (escenario de evento llegado en medio).
+    let mut setup_conn = app.acquire().await.unwrap();
+    let issue_rec = issues::get(&mut setup_conn, issue_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let queued_job = ak_store::jobs::insert(
+        &mut setup_conn,
+        &ak_store::jobs::NewJob {
+            tenant_id: t,
+            issue_id,
+            role: issue_rec.role.clone(),
+            priority: issue_rec.priority,
+            max_attempts: 3,
+            not_before: None,
+            coalesce_key: None,
+        },
+    )
+    .await
+    .unwrap()
+    .expect("debe crearse un job en cola");
+    assert_eq!(queued_job.state, ak_domain::JobState::Queued);
+    drop(setup_conn);
+
+    // Preparamos el evento que el router adjuntará bajo el candado del issue.
+    let router_ev_id = {
+        let mut c = app.acquire().await.unwrap();
+        let ev = event(t, "pr_comment.created");
+        events::append(&mut c, &ev).await.unwrap().id()
+    };
+
+    // Llega el `pr.closed` mergeado por humano.
+    append_github_pr_event(
+        &pool,
+        t,
+        "pr.closed",
+        REPO,
+        1202,
+        Some(true),
+        Some(SHA_A),
+        false,
+    )
+    .await;
+
+    // El router toma primero `issues FOR UPDATE`.
+    let mut router_tx = app.begin().await.unwrap();
+    issues::get_for_update(&mut router_tx, issue_id)
+        .await
+        .unwrap();
+
+    let started = Arc::new(Notify::new());
+    let s = sched.clone();
+    let n = started.clone();
+    let settle_task = tokio::spawn(async move {
+        n.notify_one();
+        s.settle_pr_closure_if_closed(issue_id).await
+    });
+    started.notified().await;
+
+    // Hito de la base: `settle_pr_closure_if_closed` bloqueado esperando el candado de `issues`.
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database()
+               AND wait_event_type = 'Lock'
+               AND state = 'active'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting >= 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    // Ahora el router actualiza el job en cola (`issue_events::attach`), tomando el candado sobre
+    // `jobs (state = 'queued')` DESPUÉS de `issues`. Sin el orden de candados de H2, esto dispara
+    // un interbloqueo `40P01`.
+    let attached = issue_events::attach(
+        &mut router_tx,
+        &Attach {
+            issue_id,
+            event_id: router_ev_id,
+            action: Action::Update,
+            rule: "pr-review-comment".into(),
+            coalesce_key: None,
+            window_secs: 0,
+            summary: json!({ "body": "comentario concurrente" }),
+            severity: Severity::Normal,
+            human_mention: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(attached, issue_events::Attached::Coalesced { .. }));
+    router_tx.commit().await.unwrap();
+
+    let settled = settle_task.await.unwrap().unwrap();
+    assert!(matches!(
+        settled,
+        PrClosureSettlement::Settled {
+            watch_state: PrWatchState::Merged,
+            issue_state: IssueState::Done,
+            ..
+        }
+    ));
+}
+
+/// 15. H2c: un `pr.reopened` que entra entre la elección del candidato y la llamada SQL hace que
+/// `settle_pr_closure_if_closed` deshaga el savepoint, revalide y devuelva `Open` sin error.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn settle_pr_closure_returns_open_when_pr_reopened_races_before_sql_call(pool: PgPool) {
+    let app = app_pool(&pool, 6).await;
+    let now = db_now(&pool).await;
+    let clock = ManualClock::new(now);
+    let sched = Arc::new(scheduler_with_clock(app.clone(), clock));
+    let t = tenant();
+
+    let (issue_id, run_id) =
+        drive_to_verifying(&pool, &app, &sched, t, REPO, Some(1203), SHA_A).await;
+    append_github_pr_event(
+        &pool,
+        t,
+        "pr.closed",
+        REPO,
+        1203,
+        Some(true),
+        Some(SHA_A),
+        false,
+    )
+    .await;
+
+    // Retenemos solo el candado de la corrida (`runs` con `progressed IS NULL`), sin tocar
+    // `issues`: `settle_pr_closure_if_closed` tomará `issues`, elegirá el candidato `pr.closed`,
+    // abrirá el savepoint y se detendrá dentro de `settle_pr_closure_for_issue` antes de verificar
+    // `pr.reopened`.
+    let mut hold_run_tx = app.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM runs WHERE id = $1 FOR UPDATE")
+        .bind(run_id.as_uuid())
+        .execute(&mut *hold_run_tx)
+        .await
+        .unwrap();
+
+    let started = Arc::new(Notify::new());
+    let s = sched.clone();
+    let n = started.clone();
+    let settle_task = tokio::spawn(async move {
+        n.notify_one();
+        s.settle_pr_closure_if_closed(issue_id).await
+    });
+    started.notified().await;
+
+    // Hito de la base: la llamada SQL ya arrancó y espera el candado de `runs`.
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database()
+               AND wait_event_type = 'Lock'
+               AND state = 'active'
+               AND query LIKE '%settle_pr_closure_for_issue%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting >= 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    // Entra `pr.reopened` desde ingress mientras el savepoint ya tiene el candidato elegido.
+    append_github_pr_event(&pool, t, "pr.reopened", REPO, 1203, None, None, false).await;
+
+    // Soltamos el candado de `runs`: la función SQL rechaza con 23514, Rust deshace el savepoint,
+    // revalida y devuelve `Open`.
+    hold_run_tx.commit().await.unwrap();
+
+    let res = settle_task.await.unwrap().unwrap();
+    assert_eq!(res, PrClosureSettlement::Open);
+
+    let mut conn = app.acquire().await.unwrap();
+    assert_eq!(
+        issues::get(&mut conn, issue_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        IssueState::Verifying
+    );
+}
+
+/// 16. H3: desde `blocked`/`pr_closed`, si el issue tuvo dos PR (#10 con `run_1`/`SHA_A` y #11 con
+/// `run_2`/`SHA_B`) y una persona reabre y mergea el #10, el registro y el evento `pr_watch.merged`
+/// llevan la corrida y el commit del #10 (`run_1`, `SHA_A`), no los del #11.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn late_merge_of_earlier_pr_attributes_its_own_run_and_commit(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let now = db_now(&pool).await;
+    let clock = ManualClock::new(now + TimeDelta::seconds(5));
+    let sched = scheduler_with_clock(app.clone(), clock.clone());
+    let t = tenant();
+    let timing = PrWatchTiming::default();
+    let mut conn = app.acquire().await.unwrap();
+
+    // PR #10 publicado en `run_1` con `SHA_A`, cerrado sin merge → `blocked`/`pr_closed`.
+    let (issue_id, run_1) = drive_to_verifying(&pool, &app, &sched, t, REPO, Some(10), SHA_A).await;
+    sched
+        .record_verification_awaiting_pr(
+            run_1,
+            issue_id,
+            &json!({"passed": true, "checks": []}),
+            REPO,
+            10,
+            SHA_A,
+        )
+        .await
+        .unwrap();
+    let watch_1 = pr_watches::last_for_issue(&mut conn, issue_id)
+        .await
+        .unwrap()
+        .unwrap();
+    append_github_pr_event(
+        &pool,
+        t,
+        "pr.closed",
+        REPO,
+        10,
+        Some(false),
+        Some(SHA_A),
+        false,
+    )
+    .await;
+    assert_eq!(
+        sched.pr_watch_step(watch_1.id, timing).await.unwrap(),
+        PrWatchStep::Settled(issue_id, IssueState::Blocked)
+    );
+
+    // Reabrimos el issue y en `run_2` publicamos `SHA_B` en un segundo PR #11, también cerrado sin
+    // mergear → `blocked`/`pr_closed`.
+    sqlx::query("SELECT reopen_issue($1, 'ana')")
+        .bind(issue_id.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let run_2 = next_round_to_verifying(&pool, &app, &sched, issue_id, REPO, Some(11), SHA_B).await;
+    sched
+        .record_verification_awaiting_pr(
+            run_2,
+            issue_id,
+            &json!({"passed": true, "checks": []}),
+            REPO,
+            11,
+            SHA_B,
+        )
+        .await
+        .unwrap();
+    let watch_2 = pr_watches::last_for_issue(&mut conn, issue_id)
+        .await
+        .unwrap()
+        .unwrap();
+    append_github_pr_event(
+        &pool,
+        t,
+        "pr.closed",
+        REPO,
+        11,
+        Some(false),
+        Some(SHA_B),
+        false,
+    )
+    .await;
+    advance_to(&clock, db_now(&pool).await + TimeDelta::seconds(30));
+    assert_eq!(
+        sched.pr_watch_step(watch_2.id, timing).await.unwrap(),
+        PrWatchStep::Settled(issue_id, IssueState::Blocked)
+    );
+
+    // Una persona reabre y mergea el PR #10 (con commit mergeado `SHA_A`).
+    append_github_pr_event(&pool, t, "pr.reopened", REPO, 10, None, None, false).await;
+    append_github_pr_event(
+        &pool,
+        t,
+        "pr.closed",
+        REPO,
+        10,
+        Some(true),
+        Some(SHA_A),
+        false,
+    )
+    .await;
+
+    let settled = sched.settle_pr_closure_if_closed(issue_id).await.unwrap();
+    let watch_id = match settled {
+        PrClosureSettlement::Settled {
+            watch_id,
+            watch_state: PrWatchState::Merged,
+            issue_state: IssueState::Done,
+        } => watch_id,
+        other => panic!("esperaba cierre a done del PR #10, llegó {other:?}"),
+    };
+
+    let settled_watch = pr_watches::get(&mut conn, watch_id).await.unwrap().unwrap();
+    assert_eq!(settled_watch.pr_number, 10);
+    assert_eq!(settled_watch.run_id, run_1);
+    assert_eq!(settled_watch.head_sha, SHA_A);
+
+    let merged_events = events_of_kind(&pool, "pr_watch.merged").await;
+    assert_eq!(merged_events.len(), 1);
+    assert_eq!(merged_events[0].1["pr"], 10);
+    assert_eq!(merged_events[0].1["run_id"], run_1.to_string());
+    assert_eq!(merged_events[0].1["head_sha"], SHA_A);
+}
+
+/// 17. H4: una corrida cortada con `driver_outcome = 'pr_settled'` queda excluida de
+/// `previous_for_issue`, `previous_driver_outcome`, `retry_profile_for_issue` y
+/// `recovery_candidates`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn pr_settled_run_excluded_from_previous_and_recovery_candidates(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let now = db_now(&pool).await;
+    let clock = ManualClock::new(now);
+    let sched = scheduler_with_clock(app.clone(), clock.clone());
+    let t = tenant();
+    let timing = PrWatchTiming {
+        poll: Duration::from_secs(1),
+        min_review_interval: Duration::from_secs(0),
+        stale_after: None,
+    };
+    let mut conn = app.acquire().await.unwrap();
+
+    // Corrida 1 real: deja handoff (con `retry.profile`) y `driver_outcome = 'completed'`.
+    let (issue_id, run_1) =
+        drive_to_verifying(&pool, &app, &sched, t, REPO, Some(1301), SHA_A).await;
+    let handoff_1 = json!({
+        "summary": "implementación completa del endpoint",
+        "next_step": "atender comentarios de revisión",
+        "retry": { "profile": "sonnet-fallback" }
+    });
+    sqlx::query("UPDATE runs SET handoff = $2, driver_outcome = 'completed' WHERE id = $1")
+        .bind(run_1.as_uuid())
+        .bind(&handoff_1)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    sched
+        .record_verification_awaiting_pr(
+            run_1,
+            issue_id,
+            &json!({"passed": true, "checks": []}),
+            REPO,
+            1301,
+            SHA_A,
+        )
+        .await
+        .unwrap();
+    let watch = pr_watches::last_for_issue(&mut conn, issue_id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Comentario de revisión despierta al issue → corrida 2 en `leased` con `spool_ref`.
+    attach_review_comment(&app, t, issue_id, REPO, 1301).await;
+    advance_to(&clock, db_now(&pool).await + TimeDelta::seconds(5));
+    assert_eq!(
+        sched.pr_watch_step(watch.id, timing).await.unwrap(),
+        PrWatchStep::Settled(issue_id, IssueState::Queued)
+    );
+    sched.schedule_actionable().await.unwrap();
+    let lease_2 = sched
+        .checkout(&WorkerId::new(WORKER))
+        .await
+        .unwrap()
+        .unwrap();
+    let run_2 = lease_2.run_id;
+    let spool_ref = "host-h4:/tmp/spool-h4";
+    runs::set_spool_ref(&mut conn, run_2, spool_ref)
+        .await
+        .unwrap();
+
+    // Se cierra el PR sin mergear en `leased`: `run_2` queda cortada con `pr_settled`.
+    append_github_pr_event(
+        &pool,
+        t,
+        "pr.closed",
+        REPO,
+        1301,
+        Some(false),
+        Some(SHA_A),
+        false,
+    )
+    .await;
+    let settled = sched.settle_pr_closure_if_closed(issue_id).await.unwrap();
+    assert!(matches!(
+        settled,
+        PrClosureSettlement::Settled {
+            watch_state: PrWatchState::Closed,
+            issue_state: IssueState::Blocked,
+            ..
+        }
+    ));
+
+    // `run_2` tiene `spool_ref` y no tiene asiento en `ledger_entries`, pero NO aparece en
+    // `recovery_candidates`.
+    let candidates = runs::recovery_candidates(&mut conn, spool_ref, 10)
+        .await
+        .unwrap();
+    assert!(
+        candidates.is_empty(),
+        "la corrida pr_settled no debe aparecer en recovery_candidates: {candidates:?}"
+    );
+
+    // Reabrimos el issue y arrancamos corrida 3: la "anterior" sigue siendo `run_1` con su
+    // handoff, su `driver_outcome` y su `retry_profile`.
+    sqlx::query("SELECT reopen_issue($1, 'ana')")
+        .bind(issue_id.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sched.schedule_actionable().await.unwrap();
+    let lease_3 = sched
+        .checkout(&WorkerId::new(WORKER))
+        .await
+        .unwrap()
+        .unwrap();
+    let run_3 = lease_3.run_id;
+
+    let prev = runs::previous_for_issue(&mut conn, issue_id, run_3)
+        .await
+        .unwrap()
+        .expect("debe encontrar run_1 como corrida anterior");
+    assert_eq!(prev.id, run_1);
+    assert_eq!(prev.handoff, Some(handoff_1));
+
+    let prev_outcome = runs::previous_driver_outcome(&mut conn, issue_id, run_3)
+        .await
+        .unwrap();
+    assert_eq!(prev_outcome.as_deref(), Some("completed"));
+
+    let retry_profile = runs::retry_profile_for_issue(&mut conn, issue_id)
+        .await
+        .unwrap();
+    assert_eq!(retry_profile.as_deref(), Some("sonnet-fallback"));
+}
+
+/// 18. H5: cierre sin merge y merge por identidad propia (`self_actor = true`) durante `leased` y
+/// durante `verifying`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn settle_closure_without_merge_and_self_actor_in_leased_and_verifying(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let now = db_now(&pool).await;
+    let clock = ManualClock::new(now);
+    let sched = scheduler_with_clock(app.clone(), clock.clone());
+    let t = tenant();
+    let timing = PrWatchTiming {
+        poll: Duration::from_secs(1),
+        min_review_interval: Duration::from_secs(0),
+        stale_after: None,
+    };
+    let mut conn = app.acquire().await.unwrap();
+
+    // Caso 1: `verifying` + cierre sin merge → `watch: Closed`, `issue: Blocked/pr_closed`.
+    let (issue_ver_closed, _) =
+        drive_to_verifying(&pool, &app, &sched, t, REPO, Some(1401), SHA_A).await;
+    append_github_pr_event(
+        &pool,
+        t,
+        "pr.closed",
+        REPO,
+        1401,
+        Some(false),
+        Some(SHA_A),
+        false,
+    )
+    .await;
+    assert!(matches!(
+        sched
+            .settle_pr_closure_if_closed(issue_ver_closed)
+            .await
+            .unwrap(),
+        PrClosureSettlement::Settled {
+            watch_state: PrWatchState::Closed,
+            issue_state: IssueState::Blocked,
+            ..
+        }
+    ));
+    assert_eq!(
+        issues::get(&mut conn, issue_ver_closed)
+            .await
+            .unwrap()
+            .unwrap()
+            .block_reason,
+        Some(BlockReason::PrClosed)
+    );
+
+    // Caso 2: `verifying` + merge por identidad propia (`self_actor = true`) → `watch: Blocked`
+    // (`merged_outside_platform`), `issue: Blocked/pr_closed`.
+    let (issue_ver_self, _) =
+        drive_to_verifying(&pool, &app, &sched, t, REPO, Some(1402), SHA_A).await;
+    append_github_pr_event(
+        &pool,
+        t,
+        "pr.closed",
+        REPO,
+        1402,
+        Some(true),
+        Some(SHA_A),
+        true,
+    )
+    .await;
+    let watch_ver_self = match sched
+        .settle_pr_closure_if_closed(issue_ver_self)
+        .await
+        .unwrap()
+    {
+        PrClosureSettlement::Settled {
+            watch_id,
+            watch_state: PrWatchState::Blocked,
+            issue_state: IssueState::Blocked,
+        } => watch_id,
+        other => panic!("esperaba bloqueo por self_actor en verifying, llegó {other:?}"),
+    };
+    assert_eq!(
+        pr_watches::get(&mut conn, watch_ver_self)
+            .await
+            .unwrap()
+            .unwrap()
+            .reason
+            .as_deref(),
+        Some("merged_outside_platform")
+    );
+
+    // Casos 3 y 4: en `leased` (vuelta de revisión), cierre sin merge y merge por identidad propia.
+    for (pr_num, merged, self_actor, expected_watch_state, expected_reason) in [
+        (1403_i64, false, false, PrWatchState::Closed, "pr_closed"),
+        (
+            1404_i64,
+            true,
+            true,
+            PrWatchState::Blocked,
+            "merged_outside_platform",
+        ),
+    ] {
+        let (issue_id, run_1) =
+            drive_to_verifying(&pool, &app, &sched, t, REPO, Some(pr_num), SHA_A).await;
+        sched
+            .record_verification_awaiting_pr(
+                run_1,
+                issue_id,
+                &json!({"passed": true, "checks": []}),
+                REPO,
+                pr_num,
+                SHA_A,
+            )
+            .await
+            .unwrap();
+        let watch = pr_watches::last_for_issue(&mut conn, issue_id)
+            .await
+            .unwrap()
+            .unwrap();
+        attach_review_comment(&app, t, issue_id, REPO, pr_num).await;
+        advance_to(&clock, db_now(&pool).await + TimeDelta::seconds(5));
+        assert_eq!(
+            sched.pr_watch_step(watch.id, timing).await.unwrap(),
+            PrWatchStep::Settled(issue_id, IssueState::Queued)
+        );
+        sched.schedule_actionable().await.unwrap();
+        let lease = sched
+            .checkout(&WorkerId::new(WORKER))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.issue_id, issue_id);
+
+        append_github_pr_event(
+            &pool,
+            t,
+            "pr.closed",
+            REPO,
+            pr_num,
+            Some(merged),
+            Some(SHA_A),
+            self_actor,
+        )
+        .await;
+        let settled_watch_id = match sched.settle_pr_closure_if_closed(issue_id).await.unwrap() {
+            PrClosureSettlement::Settled {
+                watch_id,
+                watch_state,
+                issue_state: IssueState::Blocked,
+            } if watch_state == expected_watch_state => watch_id,
+            other => panic!("caso leased PR #{pr_num}: resultado inesperado {other:?}"),
+        };
+        assert_eq!(
+            pr_watches::get(&mut conn, settled_watch_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some(expected_reason)
+        );
+        assert_eq!(
+            issues::get(&mut conn, issue_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .block_reason,
+            Some(BlockReason::PrClosed)
+        );
+        let driver_outcome: Option<String> =
+            sqlx::query_scalar("SELECT driver_outcome FROM runs WHERE id = $1")
+                .bind(lease.run_id.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(driver_outcome.as_deref(), Some("pr_settled"));
+    }
 }

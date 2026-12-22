@@ -126,39 +126,104 @@ pub async fn last_for_issue(
     row.as_ref().map(decode).transpose()
 }
 
+/// Consulta de esperas vencidas (`due_ids`). Exportada para que los tests de `EXPLAIN`
+/// verifiquen exactamente el SQL de producción.
+pub const DUE_IDS_SQL: &str = "SELECT id FROM pr_watches
+ WHERE state = 'waiting' AND next_check_at <= $1
+ ORDER BY next_check_at, id
+ LIMIT $2";
+
+/// Consulta de issues `blocked`/`pr_closed` con un merge humano pendiente de asentar
+/// (`blocked_pr_closed_issue_ids`, H1). Exportada para que los tests de `EXPLAIN` verifiquen
+/// exactamente el SQL de producción.
+///
+/// Usa `issues_blocked_pr_closed` sobre `issues` y `events_github_pr_ci` sobre `events`
+/// (`source = 'github'` literal, `lower(...)` sobre repo y `to_jsonb(<bigint>)` sobre PR).
+/// El patrón de la huella acota el número de PR a 1..18 dígitos para evitar desbordes de `bigint`.
+pub const BLOCKED_PR_CLOSED_ISSUE_IDS_SQL: &str = "SELECT i.id
+ FROM issues i
+ WHERE i.state = 'blocked'
+   AND i.block_reason = 'pr_closed'
+   AND EXISTS (
+       SELECT 1
+       FROM issue_fingerprints f
+       CROSS JOIN LATERAL (
+           SELECT substring(f.fingerprint FROM '^github:pr:([^[:cntrl:][:space:]#]+)#[1-9][0-9]{0,17}$') AS repo,
+                  substring(f.fingerprint FROM '^github:pr:[^[:cntrl:][:space:]#]+#([1-9][0-9]{0,17})$')::bigint AS pr_number
+       ) pr
+       CROSS JOIN LATERAL (
+           SELECT e.id, e.seq, e.kind, e.payload, e.subject
+           FROM events e
+           WHERE e.tenant_id = i.tenant_id
+             AND e.source = 'github'
+             AND e.kind IN ('pr.closed', 'pr.reopened')
+             AND lower(e.subject ->> 'repo') = lower(pr.repo)
+             AND e.subject -> 'pr' = to_jsonb(pr.pr_number)
+           ORDER BY e.seq DESC
+           LIMIT 1
+       ) last_ev
+       WHERE f.tenant_id = i.tenant_id
+         AND f.issue_id = i.id
+         AND f.fingerprint ~ '^github:pr:[^[:cntrl:][:space:]#]+#[1-9][0-9]{0,17}$'
+         AND last_ev.kind = 'pr.closed'
+         AND (last_ev.payload -> 'merged') = 'true'::jsonb
+         AND COALESCE((last_ev.subject -> 'self_actor') = 'true'::jsonb, false) = false
+         AND NOT EXISTS (
+             SELECT 1
+             FROM pr_watches pw
+             WHERE pw.issue_id = i.id
+               AND (pw.confirm_event_id = last_ev.id OR pw.close_event_id = last_ev.id)
+         )
+         AND last_ev.seq > COALESCE(
+             (SELECT max(ce.seq)
+              FROM pr_watches pw
+              JOIN events ce ON ce.id = pw.close_event_id
+              WHERE pw.issue_id = i.id),
+             0
+         )
+   )
+ ORDER BY i.updated_at ASC, i.id ASC
+ LIMIT $1";
+
+/// Consulta del último evento de cierre o reapertura de un PR (`pr_closure`). Exportada para
+/// que los tests de `EXPLAIN` verifiquen exactamente el SQL de producción.
+pub const PR_CLOSURE_SQL: &str = "SELECT e.id, e.seq, e.kind,
+        (e.payload -> 'merged') = 'true'::jsonb,
+        e.payload ->> 'head_sha',
+        (e.subject -> 'self_actor') = 'true'::jsonb
+ FROM events e
+ WHERE e.tenant_id = $1
+   AND e.source = 'github'
+   AND e.kind IN ('pr.closed', 'pr.reopened')
+   AND lower(e.subject ->> 'repo') = lower($2)
+   AND e.subject -> 'pr' = to_jsonb($3::bigint)
+ ORDER BY e.seq DESC
+ LIMIT 1";
+
 /// Esperas activas (`waiting`) vencidas para sondear en esta vuelta, usando `pr_watches_due`.
 pub async fn due_ids(
     conn: &mut PgConnection,
     now: DateTime<Utc>,
     limit: i64,
 ) -> Result<Vec<Uuid>, StoreError> {
-    Ok(sqlx::query_scalar(
-        "SELECT id FROM pr_watches
-         WHERE state = 'waiting' AND next_check_at <= $1
-         ORDER BY next_check_at, id
-         LIMIT $2",
-    )
-    .bind(now)
-    .bind(limit)
-    .fetch_all(conn)
-    .await?)
+    Ok(sqlx::query_scalar(DUE_IDS_SQL)
+        .bind(now)
+        .bind(limit)
+        .fetch_all(conn)
+        .await?)
 }
 
-/// Issues `blocked`/`pr_closed` candidatos a cierre tardío ante un merge humano posterior
-/// (ADR-0077 §4.2.3), usando el índice parcial `issues_blocked_pr_closed`.
+/// Issues `blocked`/`pr_closed` que tienen un merge humano pendiente de asentar (ADR-0077
+/// §4.2.3, H1): filtra en SQL para que los issues bloqueados sin novedad no ocupen lugar en el
+/// lote ni tapen a los nuevos.
 pub async fn blocked_pr_closed_issue_ids(
     conn: &mut PgConnection,
     limit: i64,
 ) -> Result<Vec<IssueId>, StoreError> {
-    let ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM issues
-         WHERE state = 'blocked' AND block_reason = 'pr_closed'
-         ORDER BY updated_at ASC, id ASC
-         LIMIT $1",
-    )
-    .bind(limit)
-    .fetch_all(conn)
-    .await?;
+    let ids: Vec<Uuid> = sqlx::query_scalar(BLOCKED_PR_CLOSED_ISSUE_IDS_SQL)
+        .bind(limit)
+        .fetch_all(conn)
+        .await?;
     Ok(ids.into_iter().map(IssueId::from_uuid).collect())
 }
 
@@ -315,25 +380,12 @@ pub async fn pr_closure(
     repo: &str,
     pr_number: i64,
 ) -> Result<Option<PrClosure>, StoreError> {
-    let row: Option<ClosureRow> = sqlx::query_as(
-        "SELECT e.id, e.seq, e.kind,
-                (e.payload -> 'merged') = 'true'::jsonb,
-                e.payload ->> 'head_sha',
-                (e.subject -> 'self_actor') = 'true'::jsonb
-         FROM events e
-         WHERE e.tenant_id = $1
-           AND e.source = 'github'
-           AND e.kind IN ('pr.closed', 'pr.reopened')
-           AND lower(e.subject ->> 'repo') = lower($2)
-           AND e.subject -> 'pr' = to_jsonb($3::bigint)
-         ORDER BY e.seq DESC
-         LIMIT 1",
-    )
-    .bind(tenant_id.as_uuid())
-    .bind(repo)
-    .bind(pr_number)
-    .fetch_optional(conn)
-    .await?;
+    let row: Option<ClosureRow> = sqlx::query_as(PR_CLOSURE_SQL)
+        .bind(tenant_id.as_uuid())
+        .bind(repo)
+        .bind(pr_number)
+        .fetch_optional(conn)
+        .await?;
     Ok(match row {
         Some((id, seq, kind, merged, head_sha, self_actor)) if kind == "pr.closed" => {
             Some(PrClosure {
@@ -348,21 +400,18 @@ pub async fn pr_closure(
     })
 }
 
-/// Último cierre vigente del PR descartando cierres ya asentados para el issue (mismo `event_id`
-/// o `seq <= max_settled_close_seq`). Cuando `same_pr_only` es `true`, el máximo se acota al
-/// mismo `(repo, pr_number)`; cuando es `false` (caso `blocked`/`pr_closed`), abarca todo el
-/// issue, reflejando la regla de `settle_pr_closure_for_issue` (ADR-0077 §4.2.3 y §4.2.4).
-pub async fn unsettled_pr_closure(
+/// Comprueba si un cierre ya observado (`closure`) sigue sin asentar para el issue (ni su
+/// `event_id` figura en `pr_watches` ni su `seq` es menor o igual al último cierre asentado).
+/// Cuando `same_pr_only` es `true`, el máximo se acota al mismo `(repo, pr_number)`; cuando es
+/// `false` (caso `blocked`/`pr_closed`), abarca todo el issue (ADR-0077 §4.2.3 y §4.2.4).
+pub async fn is_closure_unsettled(
     conn: &mut PgConnection,
-    tenant_id: TenantId,
     issue_id: IssueId,
     repo: &str,
     pr_number: i64,
+    closure: &PrClosure,
     same_pr_only: bool,
-) -> Result<Option<PrClosure>, StoreError> {
-    let Some(closure) = pr_closure(conn, tenant_id, repo, pr_number).await? else {
-        return Ok(None);
-    };
+) -> Result<bool, StoreError> {
     let already_settled: bool = sqlx::query_scalar(
         "SELECT EXISTS (
              SELECT 1 FROM pr_watches pw
@@ -375,7 +424,7 @@ pub async fn unsettled_pr_closure(
     .fetch_one(&mut *conn)
     .await?;
     if already_settled {
-        return Ok(None);
+        return Ok(false);
     }
     let max_settled_seq: i64 = if same_pr_only {
         sqlx::query_scalar(
@@ -402,7 +451,25 @@ pub async fn unsettled_pr_closure(
         .fetch_one(&mut *conn)
         .await?
     };
-    if closure.seq <= max_settled_seq {
+    Ok(closure.seq > max_settled_seq)
+}
+
+/// Último cierre vigente del PR descartando cierres ya asentados para el issue (mismo `event_id`
+/// o `seq <= max_settled_close_seq`). Cuando `same_pr_only` es `true`, el máximo se acota al
+/// mismo `(repo, pr_number)`; cuando es `false` (caso `blocked`/`pr_closed`), abarca todo el
+/// issue, reflejando la regla de `settle_pr_closure_for_issue` (ADR-0077 §4.2.3 y §4.2.4).
+pub async fn unsettled_pr_closure(
+    conn: &mut PgConnection,
+    tenant_id: TenantId,
+    issue_id: IssueId,
+    repo: &str,
+    pr_number: i64,
+    same_pr_only: bool,
+) -> Result<Option<PrClosure>, StoreError> {
+    let Some(closure) = pr_closure(conn, tenant_id, repo, pr_number).await? else {
+        return Ok(None);
+    };
+    if !is_closure_unsettled(conn, issue_id, repo, pr_number, &closure, same_pr_only).await? {
         return Ok(None);
     }
     Ok(Some(closure))
@@ -467,6 +534,73 @@ pub struct PublishedRun {
     pub run_id: RunId,
     pub repo: String,
     pub head_sha: String,
+}
+
+/// Elige la corrida publicada asociada al PR en cuestión (ADR-0077 §4.2.3 y §4.2.4, H3):
+/// 1. la corrida de la última fila de `pr_watches` de ese `(issue, repo, pr_number)` con
+///    `workspace_repo` coincidente y `published_commit` no nulo;
+/// 2. si no hay, la corrida que vinculó la huella del PR (`linked_run_id`) si pertenece al issue,
+///    coincide en `workspace_repo` y tiene `published_commit` no nulo;
+/// 3. solo como último recurso, la última corrida publicada del issue en ese `repo`.
+pub async fn published_run_for_pr(
+    conn: &mut PgConnection,
+    issue_id: IssueId,
+    repo: &str,
+    pr_number: i64,
+    linked_run_id: Option<RunId>,
+) -> Result<Option<PublishedRun>, StoreError> {
+    let from_watch = sqlx::query(
+        "SELECT r.id, r.workspace_repo, r.published_commit
+         FROM pr_watches pw
+         JOIN runs r ON r.id = pw.run_id
+         WHERE pw.issue_id = $1
+           AND lower(pw.repo) = lower($2)
+           AND pw.pr_number = $3
+           AND r.issue_id = $1
+           AND r.workspace_repo IS NOT NULL
+           AND lower(r.workspace_repo) = lower($2)
+           AND r.published_commit IS NOT NULL
+         ORDER BY pw.created_at DESC, pw.id DESC
+         LIMIT 1",
+    )
+    .bind(issue_id.as_uuid())
+    .bind(repo)
+    .bind(pr_number)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(r) = from_watch {
+        return Ok(Some(PublishedRun {
+            run_id: RunId::from_uuid(r.try_get("id")?),
+            repo: r.try_get("workspace_repo")?,
+            head_sha: r.try_get("published_commit")?,
+        }));
+    }
+
+    if let Some(run_id) = linked_run_id {
+        let from_fp = sqlx::query(
+            "SELECT r.id, r.workspace_repo, r.published_commit
+             FROM runs r
+             WHERE r.id = $1
+               AND r.issue_id = $2
+               AND r.workspace_repo IS NOT NULL
+               AND lower(r.workspace_repo) = lower($3)
+               AND r.published_commit IS NOT NULL",
+        )
+        .bind(run_id.as_uuid())
+        .bind(issue_id.as_uuid())
+        .bind(repo)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(r) = from_fp {
+            return Ok(Some(PublishedRun {
+                run_id: RunId::from_uuid(r.try_get("id")?),
+                repo: r.try_get("workspace_repo")?,
+                head_sha: r.try_get("published_commit")?,
+            }));
+        }
+    }
+
+    latest_published_run_for_repo(conn, issue_id, repo).await
 }
 
 /// Busca la corrida más reciente del issue con `published_commit` no nulo sobre `repo` (sin

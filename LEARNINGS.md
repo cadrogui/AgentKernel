@@ -2419,3 +2419,19 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: cada vez que una tarea agrega un `kind` nuevo en Rust (`emit_internal`, `EventKind::new`) o en una migración (`append_event`), agregar en la misma tarea su ejemplo a `crates/rules/fixtures/known_events.json` y su regla o `ignore` en ambas tablas de ruteo (`policies/routing.toml` y `crates/rules/fixtures/routing.toml`).
 - Trigger: cualquier emisor nuevo de eventos internos en `crates/` o `migrations/*.sql`.
 - Aplicaciones: 1 (T-18c-2 ronda 2, H4: `policies/routing.toml`, `crates/rules/fixtures/{routing.toml,known_events.json}` y `crates/rules/tests/router.rs`)
+
+
+### L-1027 · Una lista de trabajo con `LIMIT` sobre filas que pueden quedar indefinidamente debe filtrar por "tiene algo que hacer" o rotar · 2026-12-22 · estado: ACTIVA
+- Síntoma: en T-18c-3 ronda 1 (H1), `blocked_pr_closed_issue_ids` devolvía los issues `blocked`/`pr_closed` ordenados por `updated_at ASC LIMIT $1`. Como revisar un issue sin novedad no modifica su `updated_at`, en cuanto se acumulaban más issues abandonados que el tamaño del lote, los más nuevos quedaban fuera para siempre y nunca recibían su cierre tardío ante un merge humano.
+- Causa raíz: paginar por una marca de tiempo fija (`updated_at` o `created_at`) sobre filas que permanecen en el mismo estado indefinidamente convierte a las filas inactivas en un tapón permanente delante del `LIMIT`.
+- Regla: toda consulta de sondeo con `LIMIT` sobre filas que pueden quedarse en ese estado indefinidamente debe filtrar en SQL por la condición concreta de trabajo pendiente (usando los índices parciales del caso y compartiendo la consulta literal con el test de `EXPLAIN`) o rotar explícitamente un cursor/próxima revisión (`next_check_at`).
+- Trigger: cualquier consulta `due_*` o `*_candidates` con `ORDER BY ... LIMIT $n` sobre estados que no avanzan cuando no hay novedad.
+- Aplicaciones: 1 (T-18c-3 ronda 2, H1: `crates/store/src/pr_watches.rs` y `crates/scheduler/tests/pr_watches.rs`)
+
+
+### L-1028 · Antes de llamar a una función SQL que toma candados, el llamador toma los suyos en el orden del sistema y convierte carreras esperables en resultado · 2026-12-22 · estado: ACTIVA
+- Síntoma: en T-18c-3 ronda 1 (H2), `settle_pr_closure_if_closed` leía sin candado y llamaba a `settle_pr_closure_for_issue`, que toma `jobs (leased, queued)` antes de `issues`; ante un comentario concurrente del router (`issue → job en cola`) podía producirse un interbloqueo (`40P01`), y dos llamadas concurrentes o un `pr.reopened` en medio terminaban devolviendo `Err` (`23514`) en lugar de `Open`.
+- Causa raíz: delegar el primer candado a una función SQL con un orden más amplio que el del resto del sistema invierte la jerarquía `job arrendado → issue → job en cola`, y leer el candidato fuera de candado expone carreras normales como errores indistinguibles de una caída.
+- Regla: cuando una operación llama a una función SQL que bloquea varias tablas, el llamador debe tomar primero sus candados en el orden global del sistema (`job arrendado → issue` antes de tocar `job en cola`), elegir el candidato bajo candado y ejecutar la llamada dentro de un savepoint que revalide el estado ante una violación de restricción por carrera esperable (p. ej. un evento de ingress concurrente), devolviendo un resultado limpio (`Open`/`Idle`) sin tragar otros errores.
+- Trigger: cualquier envoltura Rust sobre una función SQL `SECURITY DEFINER` que modifique `issues`, `jobs` o tablas de espera, o cualquier carrera entre ingress y scheduler.
+- Aplicaciones: 1 (T-18c-3 ronda 2, H2: `crates/store/src/jobs.rs`, `crates/scheduler/src/pr_watches.rs` y `crates/scheduler/tests/pr_watches.rs`)
