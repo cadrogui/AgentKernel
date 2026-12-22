@@ -1086,12 +1086,12 @@ unknown = true
 [[case]]
 command = "OP=delete; gcloud sql instances $OP prod-db"
 class = "R3"
-reason = "iam"
+reason = "data_destruction"
 
 [[case]]
 command = "OP=delete; gcloud compute disks $OP disk-1"
 class = "R3"
-reason = "iam"
+reason = "data_destruction"
 
 [[case]]
 command = "OP=set-iam-policy; gcloud compute instances $OP vm-1 p.json"
@@ -1101,7 +1101,7 @@ reason = "iam"
 [[case]]
 command = "gcloud alpha sql instances $OP prod-db"
 class = "R3"
-reason = "iam"
+reason = "data_destruction"
 
 [[case]]
 command = "gcloud secrets $SUB foo"
@@ -1157,5 +1157,79 @@ reason = "secrets"
 command = "aws ssm get-parameter$X --name /db/pass"
 class = "R3"
 reason = "secrets"
+
+# --- T-22 ronda 3: H1 (quoted_strings de main), H2, H3, H4 y H8 ---
+
+[[case]]
+command = '''node -e 'console.log(`out: ${execSync("aws s3 rb s3://prod")}`)' '''
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = """python3 -c "# it's 1
+import os; os.system(\\"kubectl delete ns prod\\") # don't" """
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'flock /tmp/l -c "aws iam delete-user --user-name a"'
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "sed -n 'p; e true; aws iam delete-user --user-name a' README.md"
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = "rtk cc-economics"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "rtk --opt gain"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "rtk --opt git status"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "rtk -u gain"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "tar -cf /tmp/a.tar . --checkpoint=1 --checkpoint-action=exec='aws iam delete-user --user-name a'"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "tar -xf /tmp/a.tar --to-command='aws iam delete-user --user-name a'"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "tar -I 'aws iam delete-user --user-name a' -cf /tmp/a.tar ."
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "gcloud storage cp $FILE gs://bucket/x"
+class = "R2"
+reason = "prod_change"
+
+[[case]]
+command = "gcloud container clusters get-credentials $CLUSTER --zone $Z"
+class = "R2"
+reason = "prod_change"
 
 
