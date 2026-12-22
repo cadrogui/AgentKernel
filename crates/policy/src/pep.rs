@@ -17,7 +17,7 @@
 //! la aprobación a una sola corrida (`claim_approval_for_run`).
 
 use std::collections::BTreeSet;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -26,6 +26,10 @@ use crate::{PolicyEngine, ToolCaller, Verdict};
 
 /// Código de salida que la CLI trata como bloqueo de la herramienta.
 pub const EXIT_BLOCK: i32 = 2;
+
+/// Plazo total de `ak-pep` antes de abortar con código 2. Muy por debajo del `timeout` del hook
+/// en los settings: si la CLI lo matara, fallaría abierto.
+pub const DEADLINE: Duration = Duration::from_secs(5);
 
 /// Configuración del PEP de una corrida. La escribe el worker en `/ak` (solo lectura).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

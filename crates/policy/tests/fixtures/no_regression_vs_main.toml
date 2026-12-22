@@ -1,0 +1,455 @@
+# T-22 ronda 3: comparación obligatoria contra `main` (commit 5d2e9d8).
+# Cada entrada fija la clase que el comando tiene en `main`; el test afirma que en la
+# rama la clase es igual o mayor (cero regresiones). Solo texto, nunca se ejecutan (L-078).
+
+[[case]]
+command = "node -e 'console.log(`out: ${execSync(\"aws s3 rb s3://prod\")}`)'"
+main_class = "R3"
+
+[[case]]
+command = "python3 -c \"# it's 1\nimport os; os.system(\\\"kubectl delete ns prod\\\") # don't\""
+main_class = "R3"
+
+[[case]]
+command = "taskset -c0 claude -p x"
+main_class = "R2"
+
+[[case]]
+command = "taskset --cpu-list=0 claude -p x"
+main_class = "R2"
+
+[[case]]
+command = "flock /tmp/l -c \"mi_lanzador claude -p x\""
+main_class = "R2"
+
+[[case]]
+command = "flock /tmp/l -c \"aws iam delete-user --user-name a\""
+main_class = "R3"
+
+[[case]]
+command = "find /usr/local -name claude -exec {} -p hi \\;"
+main_class = "R2"
+
+[[case]]
+command = "sed -n '1{e true; claude -p x}' README.md"
+main_class = "R2"
+
+[[case]]
+command = "sed -n 'p; e true; aws iam delete-user --user-name a' README.md"
+main_class = "R3"
+
+[[case]]
+command = "rtk cc-economics"
+main_class = "R0"
+
+[[case]]
+command = "rtk --opt gain claude -p x"
+main_class = "R0"
+
+[[case]]
+command = "rtk --opt gain"
+main_class = "R0"
+
+[[case]]
+command = "rtk -u gain"
+main_class = "R0"
+
+[[case]]
+command = "pnpm exec claude -p x"
+main_class = "R1"
+
+[[case]]
+command = "yarn exec claude -p x"
+main_class = "R1"
+
+[[case]]
+command = "npm exec -c \"claude -p x\""
+main_class = "R1"
+
+[[case]]
+command = "npm x -c \"claude -p x\""
+main_class = "R1"
+
+[[case]]
+command = "npm run claude"
+main_class = "R1"
+
+[[case]]
+command = "tar -I 'claude -p x' -cf /tmp/a.tar ."
+main_class = "R1"
+
+[[case]]
+command = "tar -xf /tmp/a.tar --to-command='claude -p x'"
+main_class = "R1"
+
+[[case]]
+command = "tar -cf /tmp/a.tar . --checkpoint=1 --checkpoint-action=exec='claude -p x'"
+main_class = "R1"
+
+[[case]]
+command = "tar -cf /tmp/a.tar . --checkpoint=1 --checkpoint-action=exec='aws iam delete-user --user-name a'"
+main_class = "R1"
+
+[[case]]
+command = "make --eval='x:; claude -p hi' x"
+main_class = "R2"
+
+[[case]]
+command = "cd /usr/local && sh -c 'ln -s bin/claude /tmp/x && /tmp/x -p hi'"
+main_class = "R2"
+
+[[case]]
+command = "ln -s /usr/local/bin ub && ln -s ub/claude ./x && ./x -p hi"
+main_class = "R2"
+
+[[case]]
+command = "rtk $(which claude) -p x"
+main_class = "R0"
+
+[[case]]
+command = "c=claude; rtk $c -p x"
+main_class = "R0"
+
+[[case]]
+command = "c=claude; find . -exec $c -p {} \\;"
+main_class = "R2"
+
+[[case]]
+command = "c=claude; sh -c '$c -p x'"
+main_class = "R2"
+
+[[case]]
+command = "c='claude -p x'; $c"
+main_class = "R2"
+
+[[case]]
+command = "PYTHON=.venv/bin/python; \"$PYTHON\" test.py src/providers/claude"
+main_class = "R2"
+
+[[case]]
+command = "python3 -m pytest -k claude"
+main_class = "R2"
+
+[[case]]
+command = "gcloud storage cp $FILE gs://bucket/x"
+main_class = "R2"
+
+[[case]]
+command = "gcloud container clusters get-credentials $CLUSTER --zone $Z"
+main_class = "R2"
+
+[[case]]
+command = "OP=delete; gcloud sql instances $OP prod-db"
+main_class = "R2"
+
+[[case]]
+command = "OP=delete; gcloud compute disks $OP disk-1"
+main_class = "R2"
+
+[[case]]
+command = "rtk proxy aws iam create-user --user-name x"
+main_class = "R0"
+
+[[case]]
+command = "rtk git push --force origin main"
+main_class = "R0"
+
+[[case]]
+command = "rtk proxy claude -p x"
+main_class = "R0"
+
+[[case]]
+command = "rtk test claude -p x"
+main_class = "R0"
+
+[[case]]
+command = "rtk gain"
+main_class = "R0"
+
+[[case]]
+command = "rtk init"
+main_class = "R0"
+
+[[case]]
+command = "su agent -c \"setsid claude -p x\""
+main_class = "R2"
+
+[[case]]
+command = "watch \"setsid claude -p x\""
+main_class = "R2"
+
+[[case]]
+command = "script -qc \"nice -n5 ionice claude -p x\" /dev/null"
+main_class = "R2"
+
+[[case]]
+command = "$(which claude) -p x"
+main_class = "R2"
+
+[[case]]
+command = "c=claude; $c -p x"
+main_class = "R2"
+
+[[case]]
+command = "X=$(which claude); $X -p x"
+main_class = "R2"
+
+[[case]]
+command = "b=claude; /usr/local/bin/$b -p x"
+main_class = "R2"
+
+[[case]]
+command = "$DIR/cargo test"
+main_class = "R1"
+
+[[case]]
+command = "~/bin/pytest"
+main_class = "R1"
+
+[[case]]
+command = "\"$PYTHON\" script.py"
+main_class = "R2"
+
+[[case]]
+command = "ls src/providers/claude"
+main_class = "R0"
+
+[[case]]
+command = "cd adapters/claude && make"
+main_class = "R2"
+
+[[case]]
+command = "git add adapters/claude"
+main_class = "R1"
+
+[[case]]
+command = "git checkout -b feat/claude"
+main_class = "R1"
+
+[[case]]
+command = "ls /workspace/src/claude"
+main_class = "R0"
+
+[[case]]
+command = "gh api repos/org/claude"
+main_class = "R2"
+
+[[case]]
+command = "curl -s https://example.com/v1/claude"
+main_class = "R0"
+
+[[case]]
+command = "setsid ./claude -p x"
+main_class = "R2"
+
+[[case]]
+command = "find . -exec ./claude -p {} \\;"
+main_class = "R2"
+
+[[case]]
+command = "cd /usr/local && ln -s bin/claude /tmp/x"
+main_class = "R1"
+
+[[case]]
+command = "cargo test claude"
+main_class = "R1"
+
+[[case]]
+command = "pytest -k claude"
+main_class = "R1"
+
+[[case]]
+command = "go test -run claude"
+main_class = "R1"
+
+[[case]]
+command = "make claude"
+main_class = "R2"
+
+[[case]]
+command = "mkdir claude"
+main_class = "R1"
+
+[[case]]
+command = "rm -rf claude"
+main_class = "R1"
+
+[[case]]
+command = "gh issue list -S claude"
+main_class = "R2"
+
+[[case]]
+command = "type claude"
+main_class = "R2"
+
+[[case]]
+command = "command -v claude"
+main_class = "R2"
+
+[[case]]
+command = "gh pr create --title fix --body \"claude -p fallaba al cerrar stdin\""
+main_class = "R2"
+
+[[case]]
+command = "psql -c \"SELECT lower('claude')\""
+main_class = "R0"
+
+[[case]]
+command = "python3 -c 'import json; print(json.load(open(\"cfg.json\"))[\"claude\"])'"
+main_class = "R2"
+
+[[case]]
+command = "perl -we 'system(\"aws iam create-user --user-name a\")'"
+main_class = "R3"
+
+[[case]]
+command = "perl -e'system(\"aws iam create-user --user-name a\")'"
+main_class = "R3"
+
+[[case]]
+command = "python3 -uc 'import os; os.system(\"aws s3 rb s3://prod\")'"
+main_class = "R3"
+
+[[case]]
+command = "node --eval='execSync(\"aws iam create-user --user-name a\")'"
+main_class = "R3"
+
+[[case]]
+command = "git -calias.x='!aws iam delete-user --user-name a' x"
+main_class = "R3"
+
+[[case]]
+command = "git --config-env=core.sshCommand=FOO fetch"
+main_class = "R0"
+
+[[case]]
+command = "OP=set-iam-policy; gcloud compute instances $OP vm-1 p.json"
+main_class = "R2"
+
+[[case]]
+command = "gcloud secrets $SUB foo"
+main_class = "R3"
+
+[[case]]
+command = "gcloud kms $SUB foo"
+main_class = "R3"
+
+[[case]]
+command = "kubectl delete $KIND foo"
+main_class = "R2"
+
+[[case]]
+command = "kubectl get pod/a secret/db -o yaml"
+main_class = "R0"
+
+[[case]]
+command = "kubectl get secret db -oyaml"
+main_class = "R0"
+
+[[case]]
+command = "kubectl --as system:admin $VERB secret db -o yaml"
+main_class = "R2"
+
+[[case]]
+command = "kubectl --request-timeout 10s $VERB pods"
+main_class = "R2"
+
+[[case]]
+command = "aws --ca-bundle /etc/ssl/cert.pem $SVC create-user --user-name a"
+main_class = "R2"
+
+[[case]]
+command = "aws --cli-connect-timeout 10 $SVC list-users"
+main_class = "R2"
+
+[[case]]
+command = "aws kms list-$X"
+main_class = "R0"
+
+[[case]]
+command = "aws ssm get-parameter$X --name /db/pass"
+main_class = "R0"
+
+[[case]]
+command = "node -e 'console.log(`run: ${execSync(\"kubectl delete pvc data-0\")}`)'"
+main_class = "R3"
+
+[[case]]
+command = "node -e 'console.log(`run: ${execSync(\"gcloud sql instances delete prod-db\")}`)'"
+main_class = "R3"
+
+[[case]]
+command = "node -e 'console.log(`run: ${execSync(\"git push --force origin main\")}`)'"
+main_class = "R3"
+
+[[case]]
+command = "node -e 'console.log(`run: ${execSync(\"rm -rf /var/lib/data\")}`)'"
+main_class = "R3"
+
+[[case]]
+command = "node -e 'console.log(`run: ${execSync(\"terraform destroy -auto-approve\")}`)'"
+main_class = "R3"
+
+[[case]]
+command = "python3 -c \"# don't touch\nimport os; os.system(\\\"aws s3 rb s3://prod\\\") # it's bad\""
+main_class = "R3"
+
+[[case]]
+command = "python3 -c \"# can't fail\nimport os; os.system(\\\"gcloud spanner instances delete prod\\\") # won't\""
+main_class = "R3"
+
+[[case]]
+command = "python3 -c \"# it's ok\nimport os; os.system(\\\"git push --force origin main\\\") # don't\""
+main_class = "R3"
+
+[[case]]
+command = "python3 -c \"# don't\nimport os; os.system(\\\"rm -rf /tmp/prod\\\") # it's\""
+main_class = "R3"
+
+[[case]]
+command = "python3 -c \"# it's\nimport os; os.system(\\\"terraform destroy -auto-approve\\\") # don't\""
+main_class = "R3"
+
+[[case]]
+command = "python3 -c 's = \"\"\"outer \"aws s3 rb s3://prod\" \"\"\"; import os; os.system(s)'"
+main_class = "R2"
+
+[[case]]
+command = "python3 -c 's = \"\"\"outer \"kubectl delete ns prod\" \"\"\"; import os; os.system(s)'"
+main_class = "R2"
+
+[[case]]
+command = "python3 -c \"s = '''outer 'gcloud sql instances delete prod-db' '''; import os; os.system(s)\""
+main_class = "R2"
+
+[[case]]
+command = "python3 -c 's = \"\"\"outer \"git push --force origin main\" \"\"\"; import os; os.system(s)'"
+main_class = "R3"
+
+[[case]]
+command = "python3 -c 's = \"\"\"outer \"rm -rf /var/data\" \"\"\"; import os; os.system(s)'"
+main_class = "R3"
+
+[[case]]
+command = "python3 -c 's = \"\"\"outer \"terraform destroy\" \"\"\"; import os; os.system(s)'"
+main_class = "R3"
+
+[[case]]
+command = "python3 -c 'cmd = f\"echo {os.popen(\\\"aws iam create-user --user-name a\\\").read()}\"'"
+main_class = "R3"
+
+[[case]]
+command = "python3 -c 'cmd = f\"echo {os.popen(\\\"kubectl get secret db -o yaml\\\").read()}\"'"
+main_class = "R2"
+
+[[case]]
+command = "ruby -e 'puts \"x #{system(\\\"aws s3 rb s3://prod\\\")}\"'"
+main_class = "R2"
+
+[[case]]
+command = "ruby -e 'puts \"x #{system(\\\"gcloud sql instances delete prod-db\\\")}\"'"
+main_class = "R2"
+
+[[case]]
+command = "node -e \"// don't\nrequire('child_process').execSync(\\\"terraform destroy\\\")\""
+main_class = "R3"

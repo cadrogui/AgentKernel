@@ -839,3 +839,178 @@ deny = false
 tool = "Bash"
 input = { command = '''node -e 'console.log(require("./package.json").claude)' ''' }
 deny = false
+
+# --- Ronda 3 (T-22): H2, H3, H4, H5, H6 y H8 ---
+
+# H2a: `taskset`/`chrt`/`flock` con opciones pegadas y `-c`/`--command` tras el archivo.
+[[case]]
+tool = "Bash"
+input = { command = "taskset -c0 claude -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "taskset --cpu-list=0 claude -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "taskset -ac 0 claude -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "chrt --pid=123 claude -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'flock /tmp/l -c "mi_lanzador claude -p x"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'flock /tmp/l --command="mi_lanzador claude -p x"' }
+deny = true
+
+# H2b: `find … -exec {}` cuando `{}` está en la posición del programa.
+[[case]]
+tool = "Bash"
+input = { command = 'find /usr/local -name claude -exec {} -p hi \;' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'find /usr/local -name foo -exec {} -p hi \;' }
+deny = false
+
+# H2c: `sed` con `e` después de otro comando en la misma línea.
+[[case]]
+tool = "Bash"
+input = { command = "sed -n '1{e true; claude -p x}' README.md" }
+deny = true
+
+# H3: `rtk` con opción global desconocida antes de subcomando de lista blanca, y opciones conocidas.
+[[case]]
+tool = "Bash"
+input = { command = "rtk --opt gain claude -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "rtk -u gain" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "rtk --ultra-compact gain" }
+deny = false
+
+# H4: `npm`/`pnpm`/`yarn`/`bun` con `exec`/`x`/`dlx`, `tar` y `make --eval`.
+[[case]]
+tool = "Bash"
+input = { command = "pnpm exec claude -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "yarn exec claude -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'npm exec -c "claude -p x"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'npm x -c "claude -p x"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "bun x claude -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "tar -I 'claude -p x' -cf /tmp/a.tar ." }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "tar -xf /tmp/a.tar --to-command='claude -p x'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "tar -cf /tmp/a.tar . --checkpoint=1 --checkpoint-action=exec='claude -p x'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "make --eval='x:; claude -p hi' x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "make -f claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "tar -cf claude.tar claude" }
+deny = false
+
+# H5: `cd`/`pushd` heredado en shells anidados y `ln` con origen fuera de `cwd`.
+[[case]]
+tool = "Bash"
+input = { command = "cd /usr/local && sh -c 'ln -s bin/claude /tmp/x && /tmp/x -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "ln -s /usr/local/bin ub && ln -s ub/claude ./x && ./x -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "ln -s ./src ub && ls ub/claude" }
+deny = false
+
+# H6: expansión en el nombre del programa acumulada y desenvuelta; falso positivo quitado.
+[[case]]
+tool = "Bash"
+input = { command = "rtk $(which claude) -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "c=claude; rtk $c -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'c=claude; find . -exec $c -p {} \;' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "c=claude; sh -c '$c -p x'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "c='claude -p x'; $c" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'PYTHON=.venv/bin/python; "$PYTHON" test.py src/providers/claude' }
+deny = false
+
+# H8: intérpretes sin código en línea exentos de la regla del argumento suelto.
+[[case]]
+tool = "Bash"
+input = { command = "python3 -m pytest -k claude" }
+deny = false

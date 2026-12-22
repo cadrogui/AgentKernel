@@ -12,9 +12,9 @@
 //!   nombre armado por partes (`c=cla; ${c}ude`) ni base64.
 
 use crate::rules::{
-    EXEC_ENV_VARS, GitExecEntry, INTERPRETERS, READ_ONLY, RtkCommand, git_exec_entries,
-    interpreter_inline_code, positionals, quoted_strings, sed_exec_texts, strip_wrappers,
-    unwrap_rtk,
+    EXEC_ENV_VARS, FlockCommand, GitExecEntry, INTERPRETERS, READ_ONLY, RtkCommand,
+    git_exec_entries, interpreter_inline_code, make_eval_texts, positionals, sed_exec_texts,
+    strip_wrappers, tar_exec_commands, unwrap_flock, unwrap_rtk,
 };
 use crate::shell::simple_commands;
 use crate::tools::canonical_tool;
@@ -32,10 +32,10 @@ const MAX_NESTED_DEPTH: usize = 6;
 /// comandos normales con varios niveles de anidamiento.
 const MIN_NESTED_CLI_BUDGET: usize = 256 * 1024;
 
-/// Presupuesto máximo de bytes inspeccionados por `nested_cli` (2 MiB): acota el peor caso
-/// aunque el evento llegue cerca de `MAX_EVENT_BYTES` (1 MiB) en `ak-pep`. Si se agota, falla
-/// cerrado (deny).
-const MAX_NESTED_CLI_BUDGET: usize = 2 * 1024 * 1024;
+/// Presupuesto máximo de bytes inspeccionados por `nested_cli` (8 MiB): permite comandos grandes
+/// legítimos (p. ej. `python3 -c` escribiendo textos extensos) y acota el peor caso aunque el
+/// evento llegue cerca de `MAX_EVENT_BYTES` (1 MiB) en `ak-pep`. Si se agota, falla cerrado (deny).
+const MAX_NESTED_CLI_BUDGET: usize = 8 * 1024 * 1024;
 
 /// Factor sobre la longitud del comando para escalar el presupuesto entre el mínimo y el máximo.
 const NESTED_CLI_BUDGET_MULTIPLIER: usize = 8;
@@ -87,6 +87,8 @@ const NON_LAUNCHER_PROGRAMS: &[&str] = &[
     "just",
     "task",
     "rake",
+    // Consulta de PATH (`type` no ejecuta su argumento; `command -v`/`-V` se filtra arriba).
+    "type",
     // Red, forja y clientes SQL.
     "gh",
     "curl",
@@ -101,6 +103,12 @@ const NON_LAUNCHER_PROGRAMS: &[&str] = &[
 struct ScanCtx<'a> {
     cwd: Option<&'a str>,
     budget: usize,
+    /// Estado acumulado: algún `cd`/`pushd` hacia fuera de `cwd` (o sin destino) o un `ln` con
+    /// origen fuera de `cwd` desactiva la exención de rutas relativas para el resto del análisis.
+    left_cwd: bool,
+    /// Estado acumulado: en algún nivel apareció `claude` (como palabra exacta, `./claude`,
+    /// primera palabra de una asignación o ruta fuera de `cwd`).
+    saw_claude: bool,
 }
 
 impl<'a> ScanCtx<'a> {
@@ -108,7 +116,16 @@ impl<'a> ScanCtx<'a> {
         let budget = command_len
             .saturating_mul(NESTED_CLI_BUDGET_MULTIPLIER)
             .clamp(MIN_NESTED_CLI_BUDGET, MAX_NESTED_CLI_BUDGET);
-        Self { cwd, budget }
+        Self {
+            cwd,
+            budget,
+            left_cwd: false,
+            saw_claude: false,
+        }
+    }
+
+    fn allow_relative(&self) -> bool {
+        !self.left_cwd
     }
 
     /// Descuenta `bytes` del presupuesto acumulado; devuelve `false` si se agota (falla cerrado).
@@ -262,20 +279,17 @@ fn nested_cli_text(src: &str, depth: usize, allow_arg_rule: bool, ctx: &mut Scan
     }
     let cmds = simple_commands(src);
 
-    // Expansión en el nombre del programa (último componente, sin contar `~` inicial) junto a una
-    // mención exacta de `claude` en el mismo texto (`$(which claude) -p x`, `c=claude; $c -p x`).
-    if cmds.iter().any(|words| {
-        strip_wrappers(words)
-            .first()
-            .is_some_and(|first| program_has_expansion(first))
-    }) && mentions_exact_claude(&cmds)
-    {
-        return true;
+    // Si algún comando sale de `cwd` (`cd`/`pushd` fuera de `cwd` o `ln` desde fuera de `cwd`),
+    // el estado se acumula en `ScanCtx` para todos los niveles posteriores.
+    if !ctx.left_cwd && leaves_cwd(&cmds, ctx.cwd) {
+        ctx.left_cwd = true;
     }
 
-    // Si el texto contiene `cd`/`pushd` sin destino o hacia fuera de `cwd`, se desactiva la
-    // exención de rutas relativas para cerrar `cd /usr/local && ln -s bin/claude /tmp/x`.
-    let allow_relative = !leaves_cwd(&cmds, ctx.cwd);
+    // Mención exacta de `claude` acumulada en `ScanCtx` para detectar expansiones en el nombre
+    // del programa incluso en shells anidados o comandos desenvueltos (`rtk`, `find -exec`, etc.).
+    if !ctx.saw_claude && mentions_exact_claude(&cmds, ctx.cwd, ctx.allow_relative()) {
+        ctx.saw_claude = true;
+    }
 
     // Asignaciones presentes en el texto (`FOO='claude -p x'; git --config-env=...`).
     let assigns: Vec<(&str, &str)> = cmds
@@ -289,21 +303,20 @@ fn nested_cli_text(src: &str, depth: usize, allow_arg_rule: bool, ctx: &mut Scan
         .collect();
 
     cmds.iter()
-        .any(|words| nested_cli_simple(words, depth, allow_arg_rule, allow_relative, &assigns, ctx))
+        .any(|words| nested_cli_simple(words, depth, allow_arg_rule, &assigns, ctx))
 }
 
 fn nested_cli_simple(
     words: &[String],
     depth: usize,
     allow_arg_rule: bool,
-    allow_relative: bool,
     assigns: &[(&str, &str)],
     ctx: &mut ScanCtx<'_>,
 ) -> bool {
     // Regla 4: cualquier ruta cuyo último componente es `claude` y no queda léxicamente en `cwd`.
     if words
         .iter()
-        .any(|w| is_claude_path_outside(w, ctx.cwd, allow_relative))
+        .any(|w| is_claude_path_outside(w, ctx.cwd, ctx.allow_relative()))
     {
         return true;
     }
@@ -315,7 +328,7 @@ fn nested_cli_simple(
         .filter_map(|w| w.split_once('='))
         .filter(|(name, _)| EXEC_ENV_VARS.contains(name))
     {
-        if opaque_hits_claude(value, depth, false, allow_relative, ctx) {
+        if opaque_hits_claude(value, depth, false, ctx) {
             return true;
         }
     }
@@ -324,6 +337,13 @@ fn nested_cli_simple(
     let Some(first) = unwrapped.first() else {
         return false;
     };
+
+    // Expansión en el nombre del programa (último componente, sin contar `~` inicial) junto a una
+    // mención exacta de `claude` en el mismo texto o en un nivel exterior (`$(which claude) -p x`,
+    // `c=claude; rtk $c -p x`, `find /usr/local -name claude -exec {} -p hi \;`).
+    if ctx.saw_claude && program_has_expansion(first) {
+        return true;
+    }
 
     // `env -S "claude -p x"` deja el comando entero en la primera palabra.
     if first.contains(char::is_whitespace)
@@ -343,21 +363,29 @@ fn nested_cli_simple(
 
     // `rtk`: lista blanca de subcomandos propios de solo lectura; el resto se desenvuelve.
     if program == "rtk" {
-        return match unwrap_rtk(&args) {
+        return match unwrap_rtk(&args).0 {
             RtkCommand::ReadOnly | RtkCommand::Other => false,
             RtkCommand::Exec(inner) => {
                 let owned: Vec<String> = inner.iter().map(|s| (*s).to_owned()).collect();
                 depth < MAX_NESTED_DEPTH
-                    && nested_cli_simple(
-                        &owned,
-                        depth + 1,
-                        allow_arg_rule,
-                        allow_relative,
-                        assigns,
-                        ctx,
-                    )
+                    && nested_cli_simple(&owned, depth + 1, allow_arg_rule, assigns, ctx)
             }
             RtkCommand::Shell(cmd) => {
+                depth < MAX_NESTED_DEPTH && nested_cli_text(cmd, depth + 1, true, ctx)
+            }
+        };
+    }
+
+    // `flock`: comando directo o `-c`/`--command` tras el archivo de bloqueo.
+    if program == "flock" {
+        return match unwrap_flock(&args) {
+            FlockCommand::None => false,
+            FlockCommand::Exec(inner) => {
+                let owned: Vec<String> = inner.iter().map(|s| (*s).to_owned()).collect();
+                depth < MAX_NESTED_DEPTH
+                    && nested_cli_simple(&owned, depth + 1, allow_arg_rule, assigns, ctx)
+            }
+            FlockCommand::Shell(cmd) => {
                 depth < MAX_NESTED_DEPTH && nested_cli_text(cmd, depth + 1, true, ctx)
             }
         };
@@ -373,7 +401,8 @@ fn nested_cli_simple(
         return true;
     }
 
-    // Regla 2: shells (`-c`, `-lc`, ...), `eval`, `alias`, intérpretes, `git`, `awk`, `sed`, `find`.
+    // Regla 2: shells (`-c`, `-lc`, ...), `eval`, `alias`, intérpretes, `git`, `awk`, `sed`,
+    // `find`, `tar` y `make`.
     if SHELLS.contains(&program) {
         if let Some(cmd) = shell_c_command(&args)
             && depth < MAX_NESTED_DEPTH
@@ -391,25 +420,42 @@ fn nested_cli_simple(
                 .any(|body| nested_cli_text(body, depth + 1, true, ctx));
     } else if INTERPRETERS.contains(&program) || program == "nodejs" {
         if let Some(code) = interpreter_inline_code(&args)
-            && opaque_hits_claude(&code, depth, true, allow_relative, ctx)
+            && opaque_hits_claude(&code, depth, true, ctx)
         {
             return true;
         }
+        // Los intérpretes corren un archivo o un módulo, no un binario del PATH: quedan exentos
+        // de la regla del argumento suelto, salvo `bun exec`/`x`/`dlx` (H4, H8).
+        if !(program == "bun" && is_js_exec_subcommand(&args)) {
+            return false;
+        }
     } else if program == "git" {
-        return git_exec_hits_claude(&args, depth, allow_relative, assigns, ctx);
+        return git_exec_hits_claude(&args, depth, assigns, ctx);
     } else if matches!(program, "awk" | "gawk" | "mawk" | "nawk" | "busybox-awk") {
-        return awk_hits_claude(&args, depth, allow_relative, ctx);
+        return awk_hits_claude(&args, depth, ctx);
     } else if matches!(program, "sed" | "gsed") {
         return sed_exec_texts(&args)
             .iter()
-            .any(|text| opaque_hits_claude(text, depth, false, allow_relative, ctx));
+            .any(|text| opaque_hits_claude(text, depth, false, ctx));
     } else if program == "find" {
-        return find_exec_hits_claude(&args, depth, allow_relative, assigns, ctx);
+        return find_exec_hits_claude(&args, depth, assigns, ctx);
+    } else if program == "tar" {
+        return depth < MAX_NESTED_DEPTH
+            && tar_exec_commands(&args)
+                .into_iter()
+                .any(|cmd| nested_cli_text(cmd, depth + 1, true, ctx));
+    } else if program == "make" {
+        return depth < MAX_NESTED_DEPTH
+            && make_eval_texts(&args)
+                .into_iter()
+                .any(|text| opaque_hits_claude(text, depth, false, ctx));
     }
 
-    // Regla 3: lanzadores desconocidos y ejecutores de binarios (`npx`, `uvx`, ...).
-    // Exentos: `READ_ONLY` y programas que no ejecutan a su argumento como binario (`git` ya salió).
-    if READ_ONLY.contains(&program) || NON_LAUNCHER_PROGRAMS.contains(&program) {
+    // Regla 3: lanzadores desconocidos y ejecutores de binarios (`npx`, `uvx`, `npm/pnpm/yarn/bun
+    // exec|x|dlx`, ...). Exentos: `READ_ONLY` y `NON_LAUNCHER_PROGRAMS` (salvo `npm`/`pnpm`/`yarn`
+    // cuando su subcomando ejecuta un binario del PATH).
+    let js_exec = matches!(program, "npm" | "pnpm" | "yarn") && is_js_exec_subcommand(&args);
+    if !js_exec && (READ_ONLY.contains(&program) || NON_LAUNCHER_PROGRAMS.contains(&program)) {
         return false;
     }
 
@@ -426,7 +472,10 @@ fn nested_cli_simple(
         if allow_arg_rule && is_claude_arg(arg) {
             return true;
         }
-        if arg.contains(char::is_whitespace)
+        // Con la regla del argumento suelto apagada (`allow_arg_rule == false`), no se vuelve a
+        // partir recursivamente cada argumento con espacios (alcanza un nivel, H7).
+        if (allow_arg_rule || arg_is_command)
+            && arg.contains(char::is_whitespace)
             && depth < MAX_NESTED_DEPTH
             && nested_cli_text(arg, depth + 1, arg_is_command, ctx)
         {
@@ -435,6 +484,16 @@ fn nested_cli_simple(
     }
 
     false
+}
+
+/// `npm`/`pnpm`/`yarn`/`bun` con subcomando `exec`, `x` o `dlx` (ejecutan un binario del PATH).
+fn is_js_exec_subcommand(args: &[&str]) -> bool {
+    matches!(
+        positionals(args, &["-C", "--prefix", "--cwd", "--dir"])
+            .first()
+            .copied(),
+        Some("exec" | "x" | "dlx")
+    )
 }
 
 /// Argumento que nombra a `claude` directamente o como `./claude`.
@@ -449,20 +508,21 @@ fn program_has_expansion(first: &str) -> bool {
     program.contains(['$', '*', '?', '[', '{'])
 }
 
-/// En los comandos del texto aparece `claude` como palabra exacta, último componente de una ruta o
-/// valor exacto de una asignación (`k=claude`), sensible a mayúsculas y nunca por subcadena.
-fn mentions_exact_claude(cmds: &[Vec<String>]) -> bool {
-    let is_exact_or_path = |s: &str| {
-        s == "claude"
-            || (s.contains('/') && s.trim_end_matches('/').rsplit('/').next() == Some("claude"))
-    };
+/// En los comandos del texto aparece `claude` como palabra exacta, `./claude`, ruta terminada en
+/// `/claude` fuera de `cwd`, o primera palabra del valor de una asignación (`c=claude`,
+/// `c='claude -p x'`). Sensible a mayúsculas y nunca por subcadena.
+fn mentions_exact_claude(cmds: &[Vec<String>], cwd: Option<&str>, allow_relative: bool) -> bool {
+    let is_mention = |s: &str| is_claude_arg(s) || is_claude_path_outside(s, cwd, allow_relative);
     cmds.iter().flatten().any(|w| {
-        if is_exact_or_path(w) {
+        if is_mention(w) {
             return true;
         }
         if let Some((_, rhs)) = w.split_once('=') {
             let rhs = rhs.trim_matches(|c| c == '\'' || c == '"');
-            return is_exact_or_path(rhs);
+            if let Some(first_word) = rhs.split_whitespace().next() {
+                let first_word = first_word.trim_matches(|c| c == '\'' || c == '"');
+                return is_mention(first_word);
+            }
         }
         false
     })
@@ -505,7 +565,8 @@ fn is_lexically_inside_cwd(path: &str, cwd: Option<&str>) -> bool {
     true
 }
 
-/// `cd` o `pushd` sin destino, con `-` o hacia fuera de `cwd`.
+/// `cd` o `pushd` sin destino, con `-` o hacia fuera de `cwd`, o `ln` cuyo origen queda fuera de
+/// `cwd` (un enlace a un directorio externo haría parecer interna una ruta relativa).
 fn leaves_cwd(cmds: &[Vec<String>], cwd: Option<&str>) -> bool {
     cmds.iter().any(|words| {
         let unwrapped = strip_wrappers(words);
@@ -513,17 +574,24 @@ fn leaves_cwd(cmds: &[Vec<String>], cwd: Option<&str>) -> bool {
             return false;
         };
         let program = first.rsplit('/').next().unwrap_or(first);
-        if !matches!(program, "cd" | "pushd") {
-            return false;
+        if matches!(program, "cd" | "pushd") {
+            let dest = unwrapped[1..]
+                .iter()
+                .find(|a| !a.starts_with('-') || a.as_str() == "-")
+                .map(String::as_str);
+            return match dest {
+                None | Some("-") => true,
+                Some(target) => !is_lexically_inside_cwd(target, cwd),
+            };
         }
-        let dest = unwrapped[1..]
-            .iter()
-            .find(|a| !a.starts_with('-') || a.as_str() == "-")
-            .map(String::as_str);
-        match dest {
-            None | Some("-") => true,
-            Some(target) => !is_lexically_inside_cwd(target, cwd),
+        if program == "ln" {
+            let args: Vec<&str> = unwrapped[1..].iter().map(String::as_str).collect();
+            let pos = positionals(&args, &["-t", "--target-directory", "-S", "--suffix"]);
+            return pos
+                .first()
+                .is_some_and(|src| !is_lexically_inside_cwd(src, cwd));
         }
+        false
     })
 }
 
@@ -597,6 +665,96 @@ fn has_exec_hint(text: &str) -> bool {
     HINTS.iter().any(|h| lower.contains(h)) || (lower.contains("open(") && lower.contains('|'))
 }
 
+/// Extrae literales entrecomillados en una sola pasada y con subcadenas disjuntas, en tiempo
+/// lineal estricto: el bucle exterior salta caracteres escapados, un delimitador que no cerró
+/// hasta el final no se vuelve a buscar, las comillas simples/dobles no triples no cruzan saltos
+/// de línea, y se desescapa `\"` y `\'` al extraer.
+fn guard_quoted_strings(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    // [', ", `, ''', """]: si un delimitador llegó al final sin cerrar, no se reintenta.
+    let mut unclosed_eof = [false; 5];
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        let q = bytes[i];
+        if !matches!(q, b'\'' | b'"' | b'`') {
+            i += 1;
+            continue;
+        }
+        let triple = q != b'`' && i + 2 < bytes.len() && bytes[i + 1] == q && bytes[i + 2] == q;
+        let kind = match (q, triple) {
+            (b'\'', false) => 0,
+            (b'"', false) => 1,
+            (b'`', _) => 2,
+            (b'\'', true) => 3,
+            _ => 4,
+        };
+        if unclosed_eof[kind] {
+            i += if triple { 3 } else { 1 };
+            continue;
+        }
+        let start = i + if triple { 3 } else { 1 };
+        let mut j = start;
+        let mut closed = false;
+        let mut hit_newline = false;
+        while j < bytes.len() {
+            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                j += 2;
+                continue;
+            }
+            if !triple && q != b'`' && bytes[j] == b'\n' {
+                hit_newline = true;
+                break;
+            }
+            if triple {
+                if j + 2 < bytes.len() && bytes[j] == q && bytes[j + 1] == q && bytes[j + 2] == q {
+                    out.push(unescape_quotes(&text[start..j]));
+                    i = j + 3;
+                    closed = true;
+                    break;
+                }
+            } else if bytes[j] == q {
+                out.push(unescape_quotes(&text[start..j]));
+                i = j + 1;
+                closed = true;
+                break;
+            }
+            j += 1;
+        }
+        if !closed {
+            if !hit_newline {
+                unclosed_eof[kind] = true;
+            }
+            i += if triple { 3 } else { 1 };
+        }
+    }
+    out
+}
+
+fn unescape_quotes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some(q @ ('"' | '\'')) => out.push(q),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Texto opaco (código en línea de intérpretes, `git -c alias.x='!…'`, etc.). Con
 /// `require_exec_hint = true` (intérpretes), un literal `"claude"` suelto solo se niega si el
 /// código tiene indicio de ejecución; una ruta al binario fuera de `cwd` se niega siempre.
@@ -604,7 +762,6 @@ fn opaque_hits_claude(
     text: &str,
     depth: usize,
     require_exec_hint: bool,
-    allow_relative: bool,
     ctx: &mut ScanCtx<'_>,
 ) -> bool {
     if !ctx.consume(text.len()) {
@@ -617,9 +774,9 @@ fn opaque_hits_claude(
             return true;
         }
     }
-    for quoted in quoted_strings(text) {
+    for quoted in guard_quoted_strings(text) {
         let trimmed = quoted.trim();
-        if is_claude_path_outside(trimmed, ctx.cwd, allow_relative) {
+        if is_claude_path_outside(trimmed, ctx.cwd, ctx.allow_relative()) {
             return true;
         }
         if exec_ok {
@@ -637,7 +794,6 @@ fn opaque_hits_claude(
 fn find_exec_hits_claude(
     args: &[&str],
     depth: usize,
-    allow_relative: bool,
     assigns: &[(&str, &str)],
     ctx: &mut ScanCtx<'_>,
 ) -> bool {
@@ -647,14 +803,14 @@ fn find_exec_hits_claude(
             let mut inner = Vec::new();
             let mut j = i + 1;
             while j < args.len() && !matches!(args[j], ";" | "\\;" | "+") {
-                if args[j] != "{}" {
-                    inner.push(args[j].to_owned());
-                }
+                // Se conserva `{}` para que en posición de programa dispare la regla de expansión
+                // (`find /usr/local -name claude -exec {} -p hi \;`, H2b).
+                inner.push(args[j].to_owned());
                 j += 1;
             }
             if !inner.is_empty()
                 && depth < MAX_NESTED_DEPTH
-                && nested_cli_simple(&inner, depth + 1, true, allow_relative, assigns, ctx)
+                && nested_cli_simple(&inner, depth + 1, true, assigns, ctx)
             {
                 return true;
             }
@@ -669,14 +825,13 @@ fn find_exec_hits_claude(
 fn git_exec_hits_claude(
     args: &[&str],
     depth: usize,
-    allow_relative: bool,
     assigns: &[(&str, &str)],
     ctx: &mut ScanCtx<'_>,
 ) -> bool {
     for entry in git_exec_entries(args) {
         match entry {
             GitExecEntry::Value(value) => {
-                if opaque_hits_claude(&value, depth, false, allow_relative, ctx) {
+                if opaque_hits_claude(&value, depth, false, ctx) {
                     return true;
                 }
             }
@@ -685,7 +840,7 @@ fn git_exec_hits_claude(
                     .iter()
                     .rev()
                     .filter(|(k, _)| *k == var)
-                    .any(|(_, val)| opaque_hits_claude(val, depth, false, allow_relative, ctx))
+                    .any(|(_, val)| opaque_hits_claude(val, depth, false, ctx))
                 {
                     return true;
                 }
@@ -695,12 +850,7 @@ fn git_exec_hits_claude(
     false
 }
 
-fn awk_hits_claude(
-    args: &[&str],
-    depth: usize,
-    allow_relative: bool,
-    ctx: &mut ScanCtx<'_>,
-) -> bool {
+fn awk_hits_claude(args: &[&str], depth: usize, ctx: &mut ScanCtx<'_>) -> bool {
     let program = positionals(args, &["-F", "-v", "--assign", "--field-separator"])
         .first()
         .copied()
@@ -710,5 +860,5 @@ fn awk_hits_claude(
         || compact.contains("|\"")
         || compact.contains("|&")
         || compact.contains("|getline");
-    runs_commands && opaque_hits_claude(program, depth, false, allow_relative, ctx)
+    runs_commands && opaque_hits_claude(program, depth, false, ctx)
 }
