@@ -47,9 +47,23 @@ async fn each_run_records_the_arm_of_its_issue(pool: PgPool) {
     let s = with_experiments(EXPERIMENT);
     let spec = s.config.experiments.active_for("dev").unwrap().clone();
     let mut issues = Vec::new();
-    for n in 0..12 {
-        issues.push(new_issue(&pool, &format!("Issue {n}"), Some("true"), 1).await);
+    let mut seen_arms = std::collections::BTreeSet::new();
+    // `new_issue` genera UUIDs v7 con bits aleatorios; creamos al menos 12 issues y seguimos
+    // hasta cubrir los tres brazos con la misma función de asignación del dominio.
+    const MAX_ATTEMPTS: usize = 48;
+    for n in 0..MAX_ATTEMPTS {
+        let issue = new_issue(&pool, &format!("Issue {n}"), Some("true"), 1).await;
+        seen_arms.insert(spec.assignment.assign(issue));
+        issues.push(issue);
+        if issues.len() >= 12 && seen_arms.len() == 3 {
+            break;
+        }
     }
+    assert_eq!(
+        seen_arms.len(),
+        3,
+        "no se cubrieron los tres brazos tras {MAX_ATTEMPTS} issues: {seen_arms:?}"
+    );
     let mut w = worker(&pool, s.config.clone()).await;
     let reports = w.run_until_idle().await.unwrap();
     assert_eq!(reports.len(), issues.len(), "{reports:?}");
@@ -72,7 +86,6 @@ async fn each_run_records_the_arm_of_its_issue(pool: PgPool) {
             .or_default()
             .push(l0.clone().unwrap());
     }
-    // Con 12 issues los tres brazos salen (la asignación es fija: el test no es aleatorio).
     assert_eq!(l0_by_arm.len(), 3, "{l0_by_arm:?}");
     let one = |arm: &str| {
         let hashes = &l0_by_arm[arm];
@@ -98,7 +111,7 @@ async fn each_run_records_the_arm_of_its_issue(pool: PgPool) {
     assert_eq!(facts.len(), issues.len());
     let analysis = analyze("world-dev", &facts, Params::default());
     let settled: u64 = analysis.arms.iter().map(|a| a.settled_issues).sum();
-    assert_eq!(settled, 12);
+    assert_eq!(settled, issues.len() as u64);
     assert!(analysis.arms.iter().all(|a| a.success_rate == Some(1.0)));
     assert!(
         analysis
@@ -117,7 +130,7 @@ async fn each_run_records_the_arm_of_its_issue(pool: PgPool) {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].experiment, "world-dev");
     assert_eq!(listed[0].role, "dev");
-    assert_eq!(listed[0].runs, 12);
+    assert_eq!(listed[0].runs, issues.len() as i64);
 
     // El brazo de una corrida no se reescribe (trigger).
     let err = sqlx::query("UPDATE runs SET experiment_arm = 'otro' WHERE experiment IS NOT NULL")
