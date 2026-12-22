@@ -66,7 +66,8 @@ use ak_store::{
     traces, verifications, workers,
 };
 use ak_supervisor::{
-    CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerLauncher, Removal, pep, read_guard, rtk,
+    CONTAINER_INPUT, CONTAINER_WORKDIR, CliNonDumpableIssue, CliNonDumpableStatus, DockerClient,
+    DockerError, DockerLauncher, Removal, pep, read_guard, rtk,
 };
 use ak_verifiers::{
     BasePin, BasePins, CheckResult, FailReason, GithubApi, HeadRef, HeadRefSource, SandboxExec,
@@ -540,7 +541,31 @@ impl Worker {
             SandboxMode::Docker(settings) => {
                 let launcher = DockerLauncher::new(docker.clone(), settings.clone(), &spool_ref);
                 let check = launcher.clone();
-                tokio::task::spawn_blocking(move || check.check()).await??;
+                let claude_bin = config.claude_bin.clone();
+                let cli_status = tokio::task::spawn_blocking(
+                    move || -> Result<CliNonDumpableStatus, DockerError> {
+                        check.check()?;
+                        check.check_cli_non_dumpable(&claude_bin)
+                    },
+                )
+                .await??;
+                match decide_cli_non_dumpable(
+                    &config.policy_env,
+                    &settings.image,
+                    &config.claude_bin,
+                    &cli_status,
+                ) {
+                    CliNonDumpableDecision::Allow => {}
+                    CliNonDumpableDecision::Warn(msg) => {
+                        tracing::warn!("{msg}");
+                    }
+                    CliNonDumpableDecision::Reject(msg) => {
+                        return Err(WorkerError::Sandbox(DockerError::Failed {
+                            command: "run (sonda de CLI no volcable)".to_owned(),
+                            stderr: msg,
+                        }));
+                    }
+                }
                 // Las políticas del PEP (E6-S5) se validan al arrancar: si no cargan, ninguna
                 // corrida en docker podría empezar y el worker no debe quedar vivo sin decirlo.
                 ak_policy::PolicyEngine::load_dir(&config.policies_dir).map_err(|e| {
@@ -6338,13 +6363,82 @@ async fn build_broker(
     Ok(Some(Arc::new(broker)))
 }
 
-/// HEAD del repo que contiene las políticas, o `unknown` (como `ak-server`; el digest
-/// identifica igual lo cargado).
+/// Decisión del worker frente al resultado de comprobar que la CLI Docker corre como proceso no
+/// volcable (ADR-0078 §1b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CliNonDumpableDecision {
+    /// Protegido (`0711 root:root`, `fs.suid_dumpable = 0` y `EACCES` real): continuar sin avisos.
+    Allow,
+    /// `AK_ENV=dev` con protección ausente: emitir un único aviso y continuar.
+    Warn(String),
+    /// `AK_ENV=prod`/`staging` (o cualquier entorno distinto de `dev`): impedir el arranque.
+    Reject(String),
+}
+
+fn decide_cli_non_dumpable(
+    policy_env: &str,
+    image: &str,
+    cli_bin: &Path,
+    status: &CliNonDumpableStatus,
+) -> CliNonDumpableDecision {
+    let issues = match status {
+        CliNonDumpableStatus::Protected => return CliNonDumpableDecision::Allow,
+        CliNonDumpableStatus::Unprotected(issues) => issues,
+    };
+    let details = issues
+        .iter()
+        .map(CliNonDumpableIssue::describe)
+        .collect::<Vec<_>>()
+        .join("; ");
+    if policy_env == "dev" {
+        CliNonDumpableDecision::Warn(format!(
+            "la memoria de la CLI ({}) en la imagen {} es legible por las herramientas del agente \
+             en este entorno (AK_ENV=dev): {details}",
+            cli_bin.display(),
+            image,
+        ))
+    } else {
+        CliNonDumpableDecision::Reject(format!(
+            "el binario de la CLI ({}) en la imagen {} no cumple la protección no volcable \
+             exigida en AK_ENV={policy_env} (ADR-0078 §1b): {details}",
+            cli_bin.display(),
+            image,
+        ))
+    }
+}
+
+/// Comando `git` con entorno limpio y sin configuración global ni del sistema para leer el HEAD
+/// del directorio de políticas (evita heredar tokens o URLs del entorno del worker).
+fn policies_git_sha_command_with(bin: &Path, dir: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    cmd.env("HOME", "/dev/null");
+    cmd.env("XDG_CONFIG_HOME", "/dev/null");
+    cmd.env("XDG_CACHE_HOME", "/dev/null");
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "credential.helper=",
+    ]);
+    cmd.arg("-C").arg(dir).args(["rev-parse", "HEAD"]);
+    cmd.stdin(std::process::Stdio::null());
+    cmd
+}
+
+/// HEAD del repo que contiene las políticas, o `unknown` si no hay repo o falla `git`
+/// (el digest identifica igual lo cargado; a diferencia de `ak-server`, no lee `AK_POLICIES_GIT_SHA`).
 fn policies_git_sha(dir: &Path) -> String {
-    std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["rev-parse", "HEAD"])
+    policies_git_sha_command_with(Path::new("git"), dir)
         .output()
         .ok()
         .filter(|out| out.status.success())
@@ -7963,5 +8057,170 @@ max_turns = 10
             source.head_ref(Forge::Github, "Acme/Api").await.unwrap(),
             HeadRef::Pushed(sha)
         );
+    }
+
+    #[test]
+    fn decide_cli_non_dumpable_matrix_by_env_and_condition() {
+        use ak_supervisor::{CliNonDumpableIssue, CliNonDumpableStatus};
+
+        let bin = std::path::Path::new("/usr/local/bin/claude");
+        for env in ["dev", "staging", "prod"] {
+            assert_eq!(
+                super::decide_cli_non_dumpable(
+                    env,
+                    "ak-sandbox:t21e",
+                    bin,
+                    &CliNonDumpableStatus::Protected,
+                ),
+                super::CliNonDumpableDecision::Allow,
+                "{env}"
+            );
+        }
+
+        let cases = [
+            (
+                CliNonDumpableIssue::BinaryPermissions {
+                    detail: "modo 0755 dueño 0:0".into(),
+                },
+                "just sandbox-build",
+            ),
+            (
+                CliNonDumpableIssue::SuidDumpable {
+                    detail: "valor actual 1 (esperado 0)".into(),
+                },
+                "fs.suid_dumpable = 0",
+            ),
+            (
+                CliNonDumpableIssue::ProcReadable {
+                    detail: "mem=OPEN, environ=OPEN, fd=OPEN".into(),
+                },
+                "/proc/<pid>/{mem,environ,fd}",
+            ),
+        ];
+
+        for (issue, expected_fragment) in cases {
+            let status = CliNonDumpableStatus::Unprotected(vec![issue]);
+            match super::decide_cli_non_dumpable("dev", "ak-sandbox:t21e", bin, &status) {
+                super::CliNonDumpableDecision::Warn(msg) => {
+                    assert!(msg.contains("la memoria de la CLI"), "{msg}");
+                    assert!(msg.contains(expected_fragment), "{msg}");
+                }
+                other => panic!("en dev se esperaba Warn, llegó {other:?}"),
+            }
+            for strict_env in ["staging", "prod"] {
+                match super::decide_cli_non_dumpable(strict_env, "ak-sandbox:t21e", bin, &status) {
+                    super::CliNonDumpableDecision::Reject(msg) => {
+                        assert!(msg.contains(&format!("AK_ENV={strict_env}")), "{msg}");
+                        assert!(msg.contains(expected_fragment), "{msg}");
+                    }
+                    other => panic!("en {strict_env} se esperaba Reject, llegó {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn policies_git_sha_command_clears_parent_env_and_isolates_git_config() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(
+            std::env::var_os("CARGO_MANIFEST_DIR").is_some(),
+            "cargo test siempre define CARGO_MANIFEST_DIR en el padre (L-056)"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let probe = tmp.path().join("fake-git.sh");
+        std::fs::write(&probe, "#!/bin/sh\nenv\n").unwrap();
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cmd = super::policies_git_sha_command_with(&probe, tmp.path());
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                OsStr::new("-c"),
+                OsStr::new("core.hooksPath=/dev/null"),
+                OsStr::new("-c"),
+                OsStr::new("core.fsmonitor=false"),
+                OsStr::new("-c"),
+                OsStr::new("credential.helper="),
+                OsStr::new("-C"),
+                tmp.path().as_os_str(),
+                OsStr::new("rev-parse"),
+                OsStr::new("HEAD"),
+            ]
+        );
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{:?}", out.status);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.lines().any(|l| l.starts_with("CARGO_MANIFEST_DIR=")),
+            "el hijo heredó CARGO_MANIFEST_DIR del worker:\n{stdout}"
+        );
+        for expected in [
+            "HOME=/dev/null",
+            "XDG_CONFIG_HOME=/dev/null",
+            "XDG_CACHE_HOME=/dev/null",
+            "GIT_CONFIG_NOSYSTEM=1",
+            "GIT_CONFIG_GLOBAL=/dev/null",
+            "GIT_NO_REPLACE_OBJECTS=1",
+            "GIT_TERMINAL_PROMPT=0",
+        ] {
+            assert!(
+                stdout.lines().any(|l| l == expected),
+                "falta {expected} en entorno del git de políticas:\n{stdout}"
+            );
+        }
+
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let run_git = |git_args: &[&str]| -> String {
+            let mut g = std::process::Command::new("git");
+            g.env_clear();
+            if let Some(path) = std::env::var_os("PATH") {
+                g.env("PATH", path);
+            }
+            g.env("HOME", "/dev/null")
+                .env("XDG_CONFIG_HOME", "/dev/null")
+                .env("XDG_CACHE_HOME", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_NO_REPLACE_OBJECTS", "1")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "credential.helper=",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                    "-c",
+                    "user.name=ak-test",
+                    "-c",
+                    "user.email=ak-test@example.invalid",
+                ])
+                .args(git_args)
+                .current_dir(&repo_dir)
+                .stdin(std::process::Stdio::null());
+            let o = g.output().expect("ejecutar git");
+            assert!(
+                o.status.success(),
+                "git {git_args:?} falló: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            String::from_utf8_lossy(&o.stdout).trim().to_owned()
+        };
+        run_git(&["init", "--quiet"]);
+        std::fs::write(repo_dir.join("policy.cedar"), "// test\n").unwrap();
+        run_git(&["add", "policy.cedar"]);
+        run_git(&["commit", "--quiet", "-m", "init"]);
+        let expected_sha = run_git(&["rev-parse", "HEAD"]);
+
+        let sha = super::policies_git_sha(&repo_dir);
+        assert_eq!(sha, expected_sha);
     }
 }

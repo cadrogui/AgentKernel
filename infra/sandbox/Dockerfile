@@ -47,7 +47,6 @@ RUN : "${CLAUDE_CODE_VERSION:?}" "${CLAUDE_CODE_SHA256:?}" "${RTK_VERSION:?}" "$
     fetch terraform.zip "https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}/terraform_${TERRAFORM_VERSION}_linux_${TARGETARCH}.zip" "$TERRAFORM_SHA256"; \
     fetch kubectl "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl" "$KUBECTL_SHA256"; \
     mkdir out; \
-    install -m 0755 claude out/claude; \
     install -m 0755 kubectl out/kubectl; \
     tar --no-same-owner -xzf rtk.tar.gz -C out rtk; \
     tar --no-same-owner -xzf gh.tar.gz -C out --strip-components=2 "gh_${GH_VERSION}_linux_${TARGETARCH}/bin/gh"; \
@@ -95,6 +94,7 @@ RUN apt-get update \
  && useradd --create-home --uid 10001 --user-group --shell /bin/bash agent \
  && install -d -o agent -g agent /workspace
 COPY --from=fetch /dl/out/ /usr/local/bin/
+COPY --from=fetch --chown=root:root --chmod=0711 /dl/claude /usr/local/bin/claude
 COPY --from=hook --chmod=0755 /out/ak-sandbox-hook /usr/local/bin/ak-sandbox-hook
 COPY --from=pep --chmod=0755 /out/ak-pep /usr/local/bin/ak-pep
 COPY --chmod=0444 infra/sandbox/rtk/terraform-plan.toml /home/agent/.config/rtk/filters.toml

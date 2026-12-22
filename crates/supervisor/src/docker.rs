@@ -80,6 +80,232 @@ pub enum DockerError {
     Failed { command: String, stderr: String },
 }
 
+/// Condición de protección no volcable de la CLI que falló en la imagen Docker (ADR-0078 §1b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliNonDumpableIssue {
+    /// El binario configurado no es `0711` de `root:root` (o no existe).
+    BinaryPermissions { detail: String },
+    /// `fs.suid_dumpable` en el kernel del contenedor no vale `0` (o no se pudo leer).
+    SuidDumpable { detail: String },
+    /// Un proceso hermano de `agent` pudo abrir `/proc/<pid>/{mem,environ,fd}` de la CLI viva
+    /// (o la sonda no pudo confirmar `EACCES` con el proceso vivo).
+    ProcReadable { detail: String },
+}
+
+impl CliNonDumpableIssue {
+    /// Descripción operativa de la condición fallida y cómo corregirla (sin datos sensibles).
+    pub fn describe(&self) -> String {
+        match self {
+            Self::BinaryPermissions { detail } => format!(
+                "permisos del binario de la CLI ({detail}): reconstruí la imagen con `just sandbox-build` para instalarlo como 0711 root:root"
+            ),
+            Self::SuidDumpable { detail } => format!(
+                "ajuste del kernel fs.suid_dumpable ({detail}): configurá fs.suid_dumpable = 0 en el kernel del host o VM de Docker"
+            ),
+            Self::ProcReadable { detail } => format!(
+                "prueba negativa sobre /proc/<pid>/{{mem,environ,fd}} ({detail}): reconstruí la imagen con `just sandbox-build` (binario 0711 root:root) y verificá fs.suid_dumpable = 0 en el kernel"
+            ),
+        }
+    }
+}
+
+/// Resultado de comprobar que la CLI corre como proceso no volcable en la imagen Docker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliNonDumpableStatus {
+    /// Las tres condiciones pasaron (`0711 root:root`, `fs.suid_dumpable = 0` y `EACCES` real).
+    Protected,
+    /// Falló al menos una condición; el worker decide según `AK_ENV`.
+    Unprotected(Vec<CliNonDumpableIssue>),
+}
+
+/// Sonda Perl ejecutada dentro de un contenedor desechable `--rm --network none` como `agent`
+/// para comprobar la protección no volcable del binario de la CLI (ADR-0078 §1b).
+///
+/// Mantiene viva la CLI sin modelo ni token real: crea un `socketpair` en FD 3 cuyo extremo de
+/// escritura queda abierto y vacío, de modo que `auth status --json` bloquea leyendo FD 3 tras
+/// completar `execve`. Cuando `/proc/<pid>/cmdline` confirma el `execve`, el padre intenta abrir
+/// `/proc/<pid>/{mem,environ,fd}` y verifica `errno == EACCES` con el hijo aún vivo.
+const CLI_NON_DUMPABLE_PROBE: &str = r#"
+use strict;
+use warnings;
+use Fcntl qw(F_GETFD F_SETFD FD_CLOEXEC);
+use POSIX ();
+use Socket;
+use Time::HiRes qw(time);
+
+my $bin = $ARGV[0];
+defined $bin && length $bin or die "falta ruta de binario\n";
+
+my @st = stat($bin);
+if (!@st) {
+    print "PERMS=FAIL:no se pudo leer stat de $bin ($!)\n";
+} else {
+    my $mode = $st[2] & 07777;
+    my ($uid, $gid) = @st[4, 5];
+    if ($mode == 0711 && $uid == 0 && $gid == 0) {
+        print "PERMS=OK\n";
+    } else {
+        printf "PERMS=FAIL:modo %04o dueño %d:%d (esperado 0711 0:0)\n", $mode, $uid, $gid;
+    }
+}
+
+if (open(my $sd, "<", "/proc/sys/fs/suid_dumpable")) {
+    my $v = <$sd> // "";
+    close $sd;
+    chomp $v;
+    if ($v eq "0") {
+        print "SUID=OK\n";
+    } else {
+        print "SUID=FAIL:valor actual $v (esperado 0)\n";
+    }
+} else {
+    print "SUID=FAIL:no se pudo leer /proc/sys/fs/suid_dumpable ($!)\n";
+}
+
+socketpair(my $r, my $w, AF_UNIX, SOCK_STREAM, PF_UNSPEC) or do {
+    print "PROC=FAIL:socketpair falló ($!)\n";
+    exit 0;
+};
+my $pid = fork();
+if (!defined $pid) {
+    close $r;
+    close $w;
+    print "PROC=FAIL:fork falló ($!)\n";
+    exit 0;
+}
+if (!$pid) {
+    POSIX::setpgid(0, 0);
+    close $w;
+    open(STDIN, "<", "/dev/null");
+    open(STDOUT, ">", "/dev/null");
+    open(STDERR, ">", "/dev/null");
+    my $rfd = fileno($r);
+    defined $rfd or POSIX::_exit(126);
+    if ($rfd == 3) {
+        my $fl = fcntl($r, F_GETFD, 0);
+        defined $fl or POSIX::_exit(126);
+        fcntl($r, F_SETFD, $fl & ~FD_CLOEXEC) or POSIX::_exit(126);
+    } else {
+        my $d = POSIX::dup2($rfd, 3);
+        (defined $d && $d == 3) or POSIX::_exit(126);
+        close $r;
+    }
+    $ENV{CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR} = "3";
+    delete $ENV{CLAUDE_CODE_OAUTH_TOKEN};
+    exec { $bin } $bin, "auth", "status", "--json" or POSIX::_exit(127);
+}
+close $r;
+
+my $re = qr/(?:\A|\x00)\Q$bin\E\x00auth\x00status\x00--json\x00\z/;
+my $deadline = time() + 5.0;
+my $seen = 0;
+while (time() < $deadline) {
+    if (waitpid($pid, POSIX::WNOHANG()) == $pid) {
+        close $w;
+        print "PROC=FAIL:la CLI terminó antes de observar exec (estado=$?)\n";
+        exit 0;
+    }
+    if (open(my $cf, "<", "/proc/$pid/cmdline")) {
+        local $/;
+        my $cl = <$cf> // "";
+        close $cf;
+        if ($cl =~ $re) {
+            $seen = 1;
+            last;
+        }
+    }
+    select(undef, undef, undef, 0.005);
+}
+if (!$seen) {
+    kill "KILL", -$pid;
+    kill "KILL", $pid;
+    close $w;
+    waitpid($pid, 0);
+    print "PROC=FAIL:tiempo agotado esperando exec de $bin\n";
+    exit 0;
+}
+
+my %res;
+for my $f ("mem", "environ") {
+    if (open(my $fh, "<", "/proc/$pid/$f")) {
+        close $fh;
+        $res{$f} = "OPEN";
+    } else {
+        my $err = $! + 0;
+        $res{$f} = ($err == POSIX::EACCES) ? "EACCES" : "ERR($err:$!)";
+    }
+}
+if (opendir(my $dh, "/proc/$pid/fd")) {
+    closedir $dh;
+    $res{fd} = "OPEN";
+} else {
+    my $err = $! + 0;
+    $res{fd} = ($err == POSIX::EACCES) ? "EACCES" : "ERR($err:$!)";
+}
+
+my $alive = (waitpid($pid, POSIX::WNOHANG()) == 0) ? 1 : 0;
+kill "KILL", -$pid;
+kill "KILL", $pid;
+close $w;
+waitpid($pid, 0);
+
+if (!$alive) {
+    print "PROC=FAIL:el proceso murió antes de completar la lectura de /proc\n";
+} elsif ($res{mem} eq "EACCES" && $res{environ} eq "EACCES" && $res{fd} eq "EACCES") {
+    print "PROC=OK\n";
+} else {
+    print "PROC=FAIL:mem=$res{mem}, environ=$res{environ}, fd=$res{fd}\n";
+}
+"#;
+
+fn parse_cli_non_dumpable_output(stdout: &str) -> Result<CliNonDumpableStatus, String> {
+    let mut perms: Option<&str> = None;
+    let mut suid: Option<&str> = None;
+    let mut proc_check: Option<&str> = None;
+    for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(rest) = line.strip_prefix("PERMS=") {
+            perms = Some(rest);
+        } else if let Some(rest) = line.strip_prefix("SUID=") {
+            suid = Some(rest);
+        } else if let Some(rest) = line.strip_prefix("PROC=") {
+            proc_check = Some(rest);
+        }
+    }
+    let (Some(perms), Some(suid), Some(proc_check)) = (perms, suid, proc_check) else {
+        return Err(format!(
+            "salida incompleta de la sonda de CLI no volcable: {}",
+            stdout.trim()
+        ));
+    };
+    let mut issues = Vec::new();
+    match perms {
+        "OK" => {}
+        other => {
+            let detail = other.strip_prefix("FAIL:").unwrap_or(other).to_owned();
+            issues.push(CliNonDumpableIssue::BinaryPermissions { detail });
+        }
+    }
+    match suid {
+        "OK" => {}
+        other => {
+            let detail = other.strip_prefix("FAIL:").unwrap_or(other).to_owned();
+            issues.push(CliNonDumpableIssue::SuidDumpable { detail });
+        }
+    }
+    match proc_check {
+        "OK" => {}
+        other => {
+            let detail = other.strip_prefix("FAIL:").unwrap_or(other).to_owned();
+            issues.push(CliNonDumpableIssue::ProcReadable { detail });
+        }
+    }
+    if issues.is_empty() {
+        Ok(CliNonDumpableStatus::Protected)
+    } else {
+        Ok(CliNonDumpableStatus::Unprotected(issues))
+    }
+}
+
 /// Cliente `docker` con un entorno propio (solo [`CLIENT_ENV`] del worker).
 #[derive(Debug, Clone)]
 pub struct DockerClient {
@@ -414,6 +640,83 @@ impl DockerLauncher {
     pub fn check_hook(&self) -> Result<(), DockerError> {
         self.probe(crate::read_guard::HOOK_BIN, "ak-sandbox-hook ")?;
         self.probe(crate::pep::PEP_BIN, "ak-pep ")
+    }
+
+    fn cli_non_dumpable_command(&self, cli_bin: &Path) -> io::Result<Command> {
+        let s = &self.settings;
+        let seccomp = seccomp_profile_path()?;
+        let mut cmd = self.client.command();
+        cmd.args([
+            "run",
+            "--rm",
+            "--init",
+            "--pull",
+            "never",
+            "--log-driver",
+            "none",
+            "--user",
+            "agent",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--security-opt",
+            &format!("seccomp={}", seccomp.display()),
+            "--cpus",
+            &s.cpus,
+            "--memory",
+            &s.memory,
+            "--memory-swap",
+            &s.memory,
+            "--pids-limit",
+            &s.pids_limit.to_string(),
+            "--ulimit",
+            "core=0",
+            "--network",
+            "none",
+            "--label",
+            &format!("{LABEL_OWNER}={}", self.owner),
+            &s.image,
+            "perl",
+            "-e",
+            CLI_NON_DUMPABLE_PROBE,
+            "--",
+        ]);
+        cmd.arg(cli_bin);
+        Ok(cmd)
+    }
+
+    /// Comprueba en un contenedor desechable `--rm --network none` que `cli_bin` corre como
+    /// proceso no volcable (ADR-0078 §1b): `0711 root:root`, `fs.suid_dumpable = 0` y prueba
+    /// negativa real sobre `/proc/<pid>/{mem,environ,fd}` desde un hermano `agent`.
+    ///
+    /// El incumplimiento de alguna condición se devuelve en `Ok(CliNonDumpableStatus::Unprotected)`
+    /// para que el worker aplique la regla según `AK_ENV` (`prod`/`staging` fallan cerrado, `dev`
+    /// emite un único aviso). `Err` se reserva a errores al lanzar el contenedor o parsear su salida.
+    pub fn check_cli_non_dumpable(
+        &self,
+        cli_bin: &Path,
+    ) -> Result<CliNonDumpableStatus, DockerError> {
+        let failed = |stderr: String| DockerError::Failed {
+            command: "run (sonda de CLI no volcable)".to_owned(),
+            stderr: format!(
+                "no se pudo comprobar la protección no volcable de {} en {}: {stderr}",
+                cli_bin.display(),
+                self.settings.image,
+            ),
+        };
+        let out = self
+            .cli_non_dumpable_command(cli_bin)
+            .map_err(|e| failed(e.to_string()))?
+            .output()
+            .map_err(|e| failed(e.to_string()))?;
+        if !out.status.success() {
+            return Err(failed(
+                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        parse_cli_non_dumpable_output(&stdout).map_err(failed)
     }
 
     fn probe(&self, program: &str, expected: &str) -> Result<(), DockerError> {
@@ -1094,5 +1397,81 @@ mod tests {
                 .collect();
             assert!(!envs.iter().any(|k| k == OAUTH_RELAY_ENV), "{envs:?}");
         }
+    }
+
+    #[test]
+    fn cli_non_dumpable_command_runs_isolated_without_network_or_secrets() {
+        let cmd = launcher(Some("http://proxy:3128"))
+            .cli_non_dumpable_command(Path::new("/opt/otra/claude"))
+            .unwrap();
+        let args = args_of(&cmd);
+        let joined = args.join(" ");
+        for expected in [
+            "run --rm --init --pull never --log-driver none",
+            "--user agent",
+            "--cap-drop ALL",
+            "--security-opt no-new-privileges",
+            "--security-opt seccomp=",
+            "--ulimit core=0",
+            "--network none",
+            "ak-sandbox:dev perl -e",
+        ] {
+            assert!(joined.contains(expected), "{expected}: {joined}");
+        }
+        assert_eq!(
+            &args[args.len() - 2..],
+            ["--", "/opt/otra/claude"],
+            "se esperaba el separador -- seguido de la ruta pasada: {args:?}"
+        );
+        assert!(!joined.contains("HTTPS_PROXY"), "{joined}");
+        assert!(!joined.contains(OAUTH_RELAY_ENV), "{joined}");
+        let img_pos = args.iter().position(|a| a == "ak-sandbox:dev").unwrap();
+        assert!(
+            !args[..img_pos].iter().any(|a| a == "-e"),
+            "docker run no debe pasar variables -e en la sonda: {:?}",
+            &args[..img_pos]
+        );
+        let envs: Vec<String> = cmd
+            .get_envs()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !envs
+                .iter()
+                .any(|k| k == OAUTH_RELAY_ENV || k == "CLAUDE_CODE_OAUTH_TOKEN"),
+            "{envs:?}"
+        );
+    }
+
+    #[test]
+    fn parse_cli_non_dumpable_output_classifies_all_conditions() {
+        assert_eq!(
+            parse_cli_non_dumpable_output("PERMS=OK\nSUID=OK\nPROC=OK\n").unwrap(),
+            CliNonDumpableStatus::Protected
+        );
+        assert_eq!(
+            parse_cli_non_dumpable_output(
+                "PERMS=FAIL:modo 0755 dueño 0:0 (esperado 0711 0:0)\nSUID=OK\nPROC=FAIL:mem=OPEN, environ=OPEN, fd=OPEN\n"
+            )
+            .unwrap(),
+            CliNonDumpableStatus::Unprotected(vec![
+                CliNonDumpableIssue::BinaryPermissions {
+                    detail: "modo 0755 dueño 0:0 (esperado 0711 0:0)".into(),
+                },
+                CliNonDumpableIssue::ProcReadable {
+                    detail: "mem=OPEN, environ=OPEN, fd=OPEN".into(),
+                },
+            ])
+        );
+        assert_eq!(
+            parse_cli_non_dumpable_output(
+                "PERMS=OK\nSUID=FAIL:valor actual 1 (esperado 0)\nPROC=OK\n"
+            )
+            .unwrap(),
+            CliNonDumpableStatus::Unprotected(vec![CliNonDumpableIssue::SuidDumpable {
+                detail: "valor actual 1 (esperado 0)".into(),
+            }])
+        );
+        assert!(parse_cli_non_dumpable_output("PERMS=OK\n").is_err());
     }
 }

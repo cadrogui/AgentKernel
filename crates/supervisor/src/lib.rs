@@ -16,7 +16,7 @@ pub mod read_guard;
 pub mod rtk;
 
 pub use docker::{
-    CLIENT_ENV, CONTAINER_INPUT, CONTAINER_WORKDIR, DockerClient, DockerError, DockerLauncher,
-    DockerSettings, OwnedContainer, Removal, SECCOMP_PROFILE, container_name, tool_container_name,
-    verifier_container_name,
+    CLIENT_ENV, CONTAINER_INPUT, CONTAINER_WORKDIR, CliNonDumpableIssue, CliNonDumpableStatus,
+    DockerClient, DockerError, DockerLauncher, DockerSettings, OwnedContainer, Removal,
+    SECCOMP_PROFILE, container_name, tool_container_name, verifier_container_name,
 };

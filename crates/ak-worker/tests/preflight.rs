@@ -39,6 +39,8 @@ impl TokenFileFixture {
 struct PreflightFixture {
     docker_info_ok: bool,
     docker_image_ok: bool,
+    docker_cli_perms_ok: bool,
+    docker_suid_dumpable_ok: bool,
     docker_network_ok: bool,
     docker_proxy_running: bool,
     real_role_exists: bool,
@@ -56,6 +58,8 @@ impl Default for PreflightFixture {
         Self {
             docker_info_ok: true,
             docker_image_ok: true,
+            docker_cli_perms_ok: true,
+            docker_suid_dumpable_ok: true,
             docker_network_ok: true,
             docker_proxy_running: true,
             real_role_exists: true,
@@ -72,6 +76,7 @@ impl Default for PreflightFixture {
 
 struct RunResult {
     output: Output,
+    docker_run_args: String,
     security_args: String,
     psql_args: String,
     psql_env: String,
@@ -109,6 +114,7 @@ fn run_preflight(fixture: &PreflightFixture) -> RunResult {
     let bin_dir = tmp.path().join("bin");
     let work_dir = tmp.path().join("work");
     let home_dir = tmp.path().join("home");
+    let docker_run_log = tmp.path().join("docker-run-args.log");
     let security_log = tmp.path().join("security-args.log");
     let psql_args_log = tmp.path().join("psql-args.log");
     let psql_env_log = tmp.path().join("psql-env.log");
@@ -154,6 +160,19 @@ fn run_preflight(fixture: &PreflightFixture) -> RunResult {
          case \"$1\" in\n\
            info) exit {info_rc} ;;\n\
            image) exit {image_rc} ;;\n\
+           run)\n\
+             printf '%s\\n' \"$@\" >> '{run_log}'\n\
+             if [ {perms_ok} -eq 1 ]; then\n\
+               printf 'PERMS=OK\\n'\n\
+             else\n\
+               printf 'PERMS=FAIL:modo 0755 dueño 0:0 (esperado 0711 0:0)\\n'\n\
+             fi\n\
+             if [ {suid_ok} -eq 1 ]; then\n\
+               printf 'SUID=OK\\n'\n\
+             else\n\
+               printf 'SUID=FAIL:fs.suid_dumpable=1 (esperado 0)\\n'\n\
+             fi\n\
+             exit 0 ;;\n\
            network) exit {net_rc} ;;\n\
            container)\n\
              if [ {proxy_running} -eq 1 ]; then\n\
@@ -167,6 +186,13 @@ fn run_preflight(fixture: &PreflightFixture) -> RunResult {
          esac\n",
         info_rc = if fixture.docker_info_ok { 0 } else { 1 },
         image_rc = if fixture.docker_image_ok { 0 } else { 1 },
+        run_log = docker_run_log.display(),
+        perms_ok = if fixture.docker_cli_perms_ok { 1 } else { 0 },
+        suid_ok = if fixture.docker_suid_dumpable_ok {
+            1
+        } else {
+            0
+        },
         net_rc = if fixture.docker_network_ok { 0 } else { 1 },
         proxy_running = if fixture.docker_proxy_running { 1 } else { 0 },
     );
@@ -229,6 +255,7 @@ fn run_preflight(fixture: &PreflightFixture) -> RunResult {
         .env("HOME", &home_dir)
         .env("AK_CLAUDE_TOKEN_FILE", &token_file_path)
         .env_remove("AK_SANDBOX_IMAGE")
+        .env_remove("AK_CLAUDE_BIN")
         .env_remove("AK_SANDBOX_NETWORK")
         .env_remove("AK_ROLES_DIR")
         .env_remove("AK_PRICES_FILE")
@@ -238,11 +265,13 @@ fn run_preflight(fixture: &PreflightFixture) -> RunResult {
     }
     let output = cmd.output().expect("ejecutar preflight-real-run.sh");
 
+    let docker_run_args = fs::read_to_string(&docker_run_log).unwrap_or_default();
     let security_args = fs::read_to_string(&security_log).unwrap_or_default();
     let psql_args = fs::read_to_string(&psql_args_log).unwrap_or_default();
     let psql_env = fs::read_to_string(&psql_env_log).unwrap_or_default();
     RunResult {
         output,
+        docker_run_args,
         security_args,
         psql_args,
         psql_env,
@@ -312,6 +341,53 @@ fn all_requirements_present_exits_zero_and_never_reads_token() {
         result.combined()
     );
     assert!(!result.stdout().contains("falta:"), "{}", result.stdout());
+    assert!(
+        result
+            .stdout()
+            .contains("0711 root:root y fs.suid_dumpable=0"),
+        "{}",
+        result.stdout()
+    );
+    let run_args: Vec<&str> = result.docker_run_args.lines().collect();
+    assert!(
+        run_args.contains(&"--rm")
+            && run_args.contains(&"--network")
+            && run_args.contains(&"none")
+            && run_args.contains(&"ak-sandbox:dev")
+            && run_args.contains(&"/usr/local/bin/claude"),
+        "docker run debe correr aislado sobre la imagen configurada: {run_args:?}"
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn stale_sandbox_image_with_readable_cli_exits_one() {
+    let result = run_preflight(&PreflightFixture {
+        docker_cli_perms_ok: false,
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    let out = result.stdout();
+    assert!(
+        out.contains("falta: binario /usr/local/bin/claude en ak-sandbox:dev no es 0711 root:root")
+            && out.contains("just sandbox-build"),
+        "esperaba falla por permisos del binario con instrucción de reconstruir:\n{out}"
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn nonzero_suid_dumpable_in_sandbox_image_exits_one() {
+    let result = run_preflight(&PreflightFixture {
+        docker_suid_dumpable_ok: false,
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    let out = result.stdout();
+    assert!(
+        out.contains("falta: fs.suid_dumpable en ak-sandbox:dev no vale 0"),
+        "esperaba falla por fs.suid_dumpable != 0:\n{out}"
+    );
     assert_no_token_read(&result);
 }
 

@@ -227,6 +227,37 @@ async fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Comando `git` con entorno limpio y sin configuración global ni del sistema para leer el HEAD
+/// del directorio de políticas (paridad con `ak-worker`, sin heredar secretos ni URLs del server).
+fn policies_git_sha_command_with(
+    bin: &std::path::Path,
+    dir: &std::path::Path,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    cmd.env("HOME", "/dev/null");
+    cmd.env("XDG_CONFIG_HOME", "/dev/null");
+    cmd.env("XDG_CACHE_HOME", "/dev/null");
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "credential.helper=",
+    ]);
+    cmd.arg("-C").arg(dir).args(["rev-parse", "HEAD"]);
+    cmd.stdin(std::process::Stdio::null());
+    cmd
+}
+
 /// `AK_POLICIES_GIT_SHA` si viene (imagen sin `.git`); si no, el HEAD del repo que contiene las
 /// políticas; si tampoco, `unknown` (el digest identifica igual lo cargado).
 fn policies_git_sha(dir: &std::path::Path) -> String {
@@ -235,10 +266,7 @@ fn policies_git_sha(dir: &std::path::Path) -> String {
     {
         return sha.trim().to_owned();
     }
-    std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["rev-parse", "HEAD"])
+    policies_git_sha_command_with(std::path::Path::new("git"), dir)
         .output()
         .ok()
         .filter(|out| out.status.success())
@@ -639,5 +667,110 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn policies_git_sha_command_clears_parent_env_and_isolates_git_config() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(
+            std::env::var_os("CARGO_MANIFEST_DIR").is_some(),
+            "cargo test siempre define CARGO_MANIFEST_DIR en el padre (L-056)"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let probe = tmp.path().join("fake-git.sh");
+        std::fs::write(&probe, "#!/bin/sh\nenv\n").unwrap();
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cmd = super::policies_git_sha_command_with(&probe, tmp.path());
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                OsStr::new("-c"),
+                OsStr::new("core.hooksPath=/dev/null"),
+                OsStr::new("-c"),
+                OsStr::new("core.fsmonitor=false"),
+                OsStr::new("-c"),
+                OsStr::new("credential.helper="),
+                OsStr::new("-C"),
+                tmp.path().as_os_str(),
+                OsStr::new("rev-parse"),
+                OsStr::new("HEAD"),
+            ]
+        );
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{:?}", out.status);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.lines().any(|l| l.starts_with("CARGO_MANIFEST_DIR=")),
+            "el hijo heredó CARGO_MANIFEST_DIR del server:\n{stdout}"
+        );
+        for expected in [
+            "HOME=/dev/null",
+            "XDG_CONFIG_HOME=/dev/null",
+            "XDG_CACHE_HOME=/dev/null",
+            "GIT_CONFIG_NOSYSTEM=1",
+            "GIT_CONFIG_GLOBAL=/dev/null",
+            "GIT_NO_REPLACE_OBJECTS=1",
+            "GIT_TERMINAL_PROMPT=0",
+        ] {
+            assert!(
+                stdout.lines().any(|l| l == expected),
+                "falta {expected} en entorno del git de políticas:\n{stdout}"
+            );
+        }
+
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let run_git = |git_args: &[&str]| -> String {
+            let mut g = std::process::Command::new("git");
+            g.env_clear();
+            if let Some(path) = std::env::var_os("PATH") {
+                g.env("PATH", path);
+            }
+            g.env("HOME", "/dev/null")
+                .env("XDG_CONFIG_HOME", "/dev/null")
+                .env("XDG_CACHE_HOME", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_NO_REPLACE_OBJECTS", "1")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "credential.helper=",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                    "-c",
+                    "user.name=ak-test",
+                    "-c",
+                    "user.email=ak-test@example.invalid",
+                ])
+                .args(git_args)
+                .current_dir(&repo_dir)
+                .stdin(std::process::Stdio::null());
+            let o = g.output().expect("ejecutar git");
+            assert!(
+                o.status.success(),
+                "git {git_args:?} falló: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            String::from_utf8_lossy(&o.stdout).trim().to_owned()
+        };
+        run_git(&["init", "--quiet"]);
+        std::fs::write(repo_dir.join("policy.cedar"), "// test\n").unwrap();
+        run_git(&["add", "policy.cedar"]);
+        run_git(&["commit", "--quiet", "-m", "init"]);
+        let expected_sha = run_git(&["rev-parse", "HEAD"]);
+
+        let sha = super::policies_git_sha(&repo_dir);
+        assert_eq!(sha, expected_sha);
     }
 }
