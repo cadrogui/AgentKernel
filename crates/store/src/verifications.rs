@@ -74,7 +74,11 @@ pub struct AgentPush {
 /// ventana `[started_at, ended_at + gracia]` con la hora de la base en los dos lados (E8-S8, D3:
 /// antes no tenía tope y el push de una corrida posterior contaba). La gracia cubre el webhook que
 /// llega después de que terminó la corrida; mientras la corrida no terminó, el tope es `now()`.
-/// `$1` es la corrida y `$3` la gracia en segundos.
+///
+/// T-18b (ADR-0074 §5.5): un `push` cuyo `after` es el `runs.published_commit` de alguna corrida
+/// del mismo tenant **en el mismo repo** (comparado sin distinguir mayúsculas) lo publicó la
+/// plataforma (ya verificado por su propia corrida) y no cuenta como push del agente. `$1` es la
+/// corrida y `$3` la gracia en segundos.
 const OWN_PUSH: &str = "FROM runs r JOIN events e ON e.tenant_id = r.tenant_id
          WHERE r.id = $1
            AND e.source IN ('github', 'gitlab') AND e.kind = 'push'
@@ -85,7 +89,13 @@ const OWN_PUSH: &str = "FROM runs r JOIN events e ON e.tenant_id = r.tenant_id
            AND jsonb_typeof(e.payload -> 'after') = 'string'
            AND e.payload ->> 'after' ~ '^([0-9a-f]{40}|[0-9a-f]{64})$'
            AND e.payload ->> 'after' !~ '^0+$'
-           AND e.payload -> 'deleted' IS DISTINCT FROM 'true'::jsonb";
+           AND e.payload -> 'deleted' IS DISTINCT FROM 'true'::jsonb
+           AND NOT EXISTS (
+               SELECT 1 FROM runs pub
+               WHERE pub.tenant_id = r.tenant_id
+                 AND lower(pub.workspace_repo) = lower(e.subject ->> 'repo')
+                 AND pub.published_commit = e.payload ->> 'after'
+           )";
 
 /// Último push de cada rama hecho por la identidad del agente en `repo` de la forja `source`
 /// durante la corrida ([`OWN_PUSH`]). El commit lo dice la forja, no el agente, y un evento que
@@ -101,7 +111,7 @@ pub async fn agent_pushes(
 ) -> Result<Vec<AgentPush>, StoreError> {
     let rows: Vec<(String, String)> = sqlx::query_as(&format!(
         "SELECT DISTINCT ON (e.payload ->> 'ref') e.payload ->> 'ref', e.payload ->> 'after'
-         {OWN_PUSH} AND e.subject ->> 'repo' = $2 AND e.source = $4::event_source
+         {OWN_PUSH} AND lower(e.subject ->> 'repo') = lower($2) AND e.source = $4::event_source
          ORDER BY e.payload ->> 'ref', e.seq DESC"
     ))
     .bind(run_id.as_uuid())
@@ -128,7 +138,7 @@ pub async fn agent_push_commits(
     Ok(sqlx::query_scalar(&format!(
         "SELECT after FROM (
              SELECT e.payload ->> 'after' AS after, min(e.seq) AS first
-             {OWN_PUSH} AND ($2::text IS NULL OR e.subject ->> 'repo' = $2)
+             {OWN_PUSH} AND ($2::text IS NULL OR lower(e.subject ->> 'repo') = lower($2))
              GROUP BY 1
          ) p ORDER BY first"
     ))

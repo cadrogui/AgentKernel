@@ -422,9 +422,10 @@ async fn start_fake_forge(forge: Forge) -> String {
 
     async fn pulls_of_commit(
         State(f): State<Forge>,
-        AxPath((_, _, sha)): AxPath<(String, String, String)>,
+        AxPath((o, r, sha)): AxPath<(String, String, String)>,
     ) -> axum::Json<Value> {
         let st = f.lock().unwrap();
+        let repo = format!("{o}/{r}");
         let items: Vec<Value> = st
             .prs
             .iter()
@@ -433,7 +434,7 @@ async fn start_fake_forge(forge: Forge) -> String {
                 json!({
                     "number": p.number,
                     "state": p.state,
-                    "head": { "ref": p.head, "sha": sha },
+                    "head": { "ref": p.head, "sha": sha, "repo": { "full_name": repo } },
                     "base": { "ref": p.base, "sha": "0000000000000000000000000000000000000000" }
                 })
             })

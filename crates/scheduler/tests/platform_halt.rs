@@ -725,6 +725,7 @@ async fn merge_step_holds_pending_and_awaiting_review_but_confirms_requested_dur
                     issue_id,
                     &verdict,
                     Some(("acme/api", sha.as_str())),
+                    None,
                 )
                 .await
                 .unwrap();

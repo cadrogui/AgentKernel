@@ -89,14 +89,18 @@ fn backoff(attempts: i32) -> Duration {
 impl Scheduler {
     /// Veredicto en verde de un rol con `[merge]`: registra la verificación y, si no llegó
     /// trabajo nuevo, pasa el issue a `merging` y abre el pedido con el repo y el commit del
-    /// verificador de CI. Sin `target` (el veredicto no trae el commit verificado) el issue
-    /// queda bloqueado: sin CI verificado no hay merge, y tampoco `done`.
+    /// verificador de CI. Si `pr_number` es `Some(pr)` (repo gestionado con PR abierto o
+    /// reutilizado por la plataforma, T-18b H3), el pedido nace ya atado a ese número de PR en la
+    /// misma transacción, de modo que el merger no pueda adoptar otro PR. Sin `target` (el
+    /// veredicto no trae el commit verificado) el issue queda bloqueado: sin CI verificado no hay
+    /// merge, y tampoco `done`.
     pub async fn record_verification_then_merge(
         &self,
         run_id: RunId,
         issue_id: IssueId,
         verdict: &serde_json::Value,
         target: Option<(&str, &str)>,
+        pr_number: Option<i64>,
     ) -> Result<IssueState, SchedulerError> {
         let mut tx = self.pool.begin().await?;
         issues::get_for_update(&mut tx, issue_id).await?;
@@ -118,7 +122,18 @@ impl Scheduler {
         issues::apply(&mut tx, issue_id, IssueEvent::MergeRequested).await?;
         let state = match target {
             Some((repo, sha)) => {
-                let mr = merges::create(&mut tx, issue_id, run_id, repo, sha).await?;
+                let mut mr = merges::create(&mut tx, issue_id, run_id, repo, sha).await?;
+                if let Some(pr) = pr_number {
+                    mr = merges::update(
+                        &mut tx,
+                        mr.id,
+                        &MergeUpdate {
+                            pr_number: Some(pr),
+                            ..MergeUpdate::default()
+                        },
+                    )
+                    .await?;
+                }
                 merges::emit(&mut tx, &mr, "pending", serde_json::json!({})).await?;
                 IssueState::Merging
             }

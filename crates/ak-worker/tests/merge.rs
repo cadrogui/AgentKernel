@@ -36,6 +36,8 @@ struct ForgeState {
     /// Renombrados (ruta nueva, ruta anterior).
     renames: Vec<(String, String)>,
     reviews: Vec<Value>,
+    /// PRs adicionales que devuelve `/commits/{sha}/pulls` (p. ej. un PR de un fork, T-18b H3).
+    extra_commit_prs: Vec<Value>,
     /// Status del PUT de merge (200 por defecto).
     merge_status: u16,
     /// (Authorization, cuerpo) de cada PUT de merge.
@@ -49,7 +51,7 @@ fn pr_json(f: &ForgeState) -> Value {
         "number": PR,
         "state": f.state,
         "merged": f.merged,
-        "head": {"ref": "agente/fix", "sha": f.head},
+        "head": {"ref": "agente/fix", "sha": f.head, "repo": {"full_name": "acme/api"}},
         "base": {"ref": "main", "sha": OTHER_SHA},
     })
 }
@@ -69,11 +71,12 @@ async fn fake_forge(forge: Forge) -> String {
         Path((_, _, sha)): Path<(String, String, String)>,
     ) -> axum::Json<Value> {
         let f = f.lock().unwrap();
-        axum::Json(if f.head == sha {
-            json!([pr_json(&f)])
-        } else {
-            json!([])
-        })
+        let mut items = Vec::new();
+        if f.head == sha {
+            items.push(pr_json(&f));
+        }
+        items.extend(f.extra_commit_prs.iter().cloned());
+        axum::Json(Value::Array(items))
     }
     async fn pull(State(f): State<Forge>) -> axum::Json<Value> {
         axum::Json(pr_json(&f.lock().unwrap()))
@@ -1012,4 +1015,1000 @@ async fn broker_platform_halted_during_merge_retries_instead_of_blocking(pool: P
     w.tick().await.unwrap();
     assert_eq!(merge_request(&pool, id).await.state, MergeState::Requested);
     assert_eq!(c.forge.lock().unwrap().merges.len(), 1);
+}
+
+/// T-18b (ADR-0074 §5.5, ADR-0052): merge autónomo de punta a punta sobre un repo gestionado:
+/// publica → abre el PR y vincula la huella `github:pr:acme/api#1` → CI en verde sobre el
+/// `published_commit` exacto (sin simular webhook de `push`) → `merging` → merge con ese `sha` →
+/// webhook `pr.closed` (enrutado también por la tabla de ruteo) → `done` sin despertar un job de
+/// más y liberando la huella activa.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn managed_repo_publishes_opens_pr_verifies_ci_merges_and_closes_done_without_extra_wake(
+    pool: PgPool,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path as FsPath;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    use ak_policy::repos::RepoRegistry;
+    use ak_store::credentials;
+    use ak_worker::PublishedPr;
+    use ak_worker::repo::issue_branch_name;
+    use axum::extract::Query;
+    use serde::Deserialize;
+    use tempfile::TempDir;
+
+    const HTTPS_ORIGIN: &str = "https://github.com/acme/api.git";
+    const PUBLISH_CRED: &str = "github-publish";
+
+    fn git_ok(dir: &FsPath, args: &[&str]) -> String {
+        let mut cmd = Command::new("git");
+        cmd.env_clear();
+        if let Some(path) = std::env::var_os("PATH") {
+            cmd.env("PATH", path);
+        }
+        let out = cmd
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "credential.helper=",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+                "-c",
+                "user.name=ak-test",
+                "-c",
+                "user.email=ak-test@example.invalid",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .output()
+            .expect("ejecutar git");
+        assert!(
+            out.status.success(),
+            "git {args:?} falló: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let bare_remote = tmp.path().join("remote.git");
+    std::fs::create_dir_all(&bare_remote).unwrap();
+    git_ok(
+        &bare_remote,
+        &["init", "--bare", "--quiet", "--initial-branch=main"],
+    );
+    let seed = tmp.path().join("seed");
+    std::fs::create_dir_all(&seed).unwrap();
+    git_ok(&seed, &["init", "--quiet", "-b", "main"]);
+    std::fs::write(seed.join("README.md"), "base\n").unwrap();
+    git_ok(&seed, &["add", "README.md"]);
+    git_ok(&seed, &["commit", "--quiet", "-m", "inicial"]);
+    let base_sha = git_ok(&seed, &["rev-parse", "HEAD"]);
+    git_ok(
+        &seed,
+        &[
+            "push",
+            "--quiet",
+            bare_remote.to_str().unwrap(),
+            "main:main",
+        ],
+    );
+
+    let wrapper = tmp.path().join("fake-https-git.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             replaced=0\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$arg\" = \"{HTTPS_ORIGIN}\" ]; then\n\
+                 set -- \"$@\" \"{remote}\"\n\
+                 replaced=1\n\
+               else\n\
+                 set -- \"$@\" \"$arg\"\n\
+               fi\n\
+               shift\n\
+             done\n\
+             if [ \"$replaced\" = \"1\" ]; then\n\
+               export GIT_ALLOW_PROTOCOL=file\n\
+             fi\n\
+             exec git \"$@\"\n",
+            remote = bare_remote.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Políticas temporales que habilitan `github-publish` junto a `github-dev`.
+    let policies = TempDir::new().unwrap();
+    let repo_policies = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../../policies");
+    for entry in std::fs::read_dir(&repo_policies).unwrap() {
+        let entry = entry.unwrap();
+        if entry.path().is_file() {
+            std::fs::copy(entry.path(), policies.path().join(entry.file_name())).unwrap();
+        }
+    }
+    let cedar_path = policies.path().join("credentials.cedar");
+    let cedar = std::fs::read_to_string(&cedar_path).unwrap();
+    let updated = cedar.replace(
+        r#"["credential:github-dev"].contains(resource.tool)"#,
+        r#"["credential:github-dev", "credential:github-publish"].contains(resource.tool)"#,
+    );
+    assert_ne!(cedar, updated);
+    std::fs::write(&cedar_path, updated).unwrap();
+
+    // Catálogo de credenciales: `github-dev` (merge) y `github-publish` (publicación).
+    load_credential_catalog(&pool).await;
+    {
+        let admin = ak_store::connect_with(
+            ak_store::admin_options_for(&pool.connect_options()).unwrap(),
+            1,
+        )
+        .await
+        .unwrap();
+        let mut conn = admin.acquire().await.unwrap();
+        credentials::catalog_set(
+            &mut conn,
+            &credentials::CatalogEntry {
+                name: PUBLISH_CRED.to_owned(),
+                kind: "github_installation_token".to_owned(),
+                provider: "static".to_owned(),
+                risk: 1,
+                reason: "reversible".to_owned(),
+                ttl_secs: 600,
+                env_var: "GH_TOKEN".to_owned(),
+                scope: json!({
+                    "repositories": ["acme/api"],
+                    "permissions": { "contents": "write", "pull_requests": "write" }
+                }),
+            },
+            "ana",
+        )
+        .await
+        .unwrap();
+    }
+
+    #[derive(Default)]
+    struct ManagedForgeState {
+        bare_remote: std::path::PathBuf,
+        pr_number: Option<u64>,
+        pr_head_branch: String,
+        pr_head_sha: String,
+        pr_state: String,
+        pr_merged: bool,
+        ci_shas: Vec<String>,
+        merges: Vec<(String, Value)>,
+    }
+    type ManagedForge = Arc<Mutex<ManagedForgeState>>;
+
+    let mf: ManagedForge = Arc::new(Mutex::new(ManagedForgeState {
+        bare_remote: bare_remote.clone(),
+        ..ManagedForgeState::default()
+    }));
+
+    #[derive(Deserialize)]
+    struct ListQuery {
+        head: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct CreatePrBody {
+        head: String,
+        base: String,
+    }
+
+    async fn m_check_runs(
+        State(f): State<ManagedForge>,
+        Path((_, _, sha)): Path<(String, String, String)>,
+    ) -> axum::Json<Value> {
+        f.lock().unwrap().ci_shas.push(sha);
+        axum::Json(json!({
+            "total_count": 1,
+            "check_runs": [{
+                "name": "build", "status": "completed", "conclusion": "success",
+                "app": { "id": CI_APP },
+            }],
+        }))
+    }
+    async fn m_list_pulls(
+        State(f): State<ManagedForge>,
+        Query(q): Query<ListQuery>,
+    ) -> axum::Json<Value> {
+        let st = f.lock().unwrap();
+        let wanted = q
+            .head
+            .as_deref()
+            .and_then(|h| h.split_once(':').map(|(_, b)| b));
+        if let Some(n) = st.pr_number
+            && st.pr_state == "open"
+            && wanted.is_none_or(|b| b == st.pr_head_branch)
+        {
+            return axum::Json(json!([{
+                "number": n,
+                "state": st.pr_state,
+                "merged": st.pr_merged,
+                "head": {
+                    "ref": st.pr_head_branch,
+                    "sha": st.pr_head_sha,
+                    "repo": { "full_name": "acme/api" },
+                },
+                "base": { "ref": "main", "sha": OTHER_SHA },
+            }]));
+        }
+        axum::Json(json!([]))
+    }
+    async fn m_create_pull(
+        State(f): State<ManagedForge>,
+        axum::Json(body): axum::Json<CreatePrBody>,
+    ) -> (StatusCode, axum::Json<Value>) {
+        let mut st = f.lock().unwrap();
+        let sha = git_ok(
+            &st.bare_remote,
+            &[
+                "--git-dir",
+                st.bare_remote.to_str().unwrap(),
+                "rev-parse",
+                &format!("refs/heads/{}^{{commit}}", body.head),
+            ],
+        );
+        st.pr_number = Some(1);
+        st.pr_head_branch = body.head.clone();
+        st.pr_head_sha = sha.clone();
+        st.pr_state = "open".into();
+        st.pr_merged = false;
+        (
+            StatusCode::CREATED,
+            axum::Json(json!({
+                "number": 1,
+                "state": "open",
+                "merged": false,
+                "head": {
+                    "ref": body.head,
+                    "sha": sha,
+                    "repo": { "full_name": "acme/api" },
+                },
+                "base": { "ref": body.base, "sha": OTHER_SHA },
+            })),
+        )
+    }
+    async fn m_pulls_of_commit(
+        State(f): State<ManagedForge>,
+        Path((_, _, sha)): Path<(String, String, String)>,
+    ) -> axum::Json<Value> {
+        let st = f.lock().unwrap();
+        if let Some(n) = st.pr_number
+            && st.pr_head_sha == sha
+        {
+            return axum::Json(json!([{
+                "number": n,
+                "state": st.pr_state,
+                "merged": st.pr_merged,
+                "head": {
+                    "ref": st.pr_head_branch,
+                    "sha": st.pr_head_sha,
+                    "repo": { "full_name": "acme/api" },
+                },
+                "base": { "ref": "main", "sha": OTHER_SHA },
+            }]));
+        }
+        axum::Json(json!([]))
+    }
+    async fn m_pull(State(f): State<ManagedForge>) -> axum::Json<Value> {
+        let st = f.lock().unwrap();
+        axum::Json(json!({
+            "number": st.pr_number.unwrap_or(1),
+            "state": st.pr_state,
+            "merged": st.pr_merged,
+            "head": {
+                "ref": st.pr_head_branch,
+                "sha": st.pr_head_sha,
+                "repo": { "full_name": "acme/api" },
+            },
+            "base": { "ref": "main", "sha": OTHER_SHA },
+        }))
+    }
+    async fn m_files() -> axum::Json<Value> {
+        axum::Json(json!([{ "filename": "src/cambio.txt", "status": "added" }]))
+    }
+    async fn m_reviews() -> axum::Json<Value> {
+        axum::Json(json!([]))
+    }
+    async fn m_merge(
+        State(f): State<ManagedForge>,
+        headers: HeaderMap,
+        axum::Json(body): axum::Json<Value>,
+    ) -> (StatusCode, axum::Json<Value>) {
+        let mut st = f.lock().unwrap();
+        let auth = headers
+            .get("authorization")
+            .map(|v| v.to_str().unwrap().to_owned())
+            .unwrap_or_default();
+        st.merges.push((auth, body));
+        st.pr_merged = true;
+        st.pr_state = "closed".into();
+        (
+            StatusCode::OK,
+            axum::Json(json!({ "merged": true, "sha": OTHER_SHA })),
+        )
+    }
+
+    let forge_app = axum::Router::new()
+        .route("/repos/{o}/{r}/commits/{sha}/check-runs", get(m_check_runs))
+        .route("/repos/{o}/{r}/commits/{sha}/pulls", get(m_pulls_of_commit))
+        .route(
+            "/repos/{o}/{r}/pulls",
+            get(m_list_pulls).post(m_create_pull),
+        )
+        .route("/repos/{o}/{r}/pulls/{n}", get(m_pull))
+        .route("/repos/{o}/{r}/pulls/{n}/files", get(m_files))
+        .route("/repos/{o}/{r}/pulls/{n}/reviews", get(m_reviews))
+        .route("/repos/{o}/{r}/pulls/{n}/merge", put(m_merge))
+        .with_state(Arc::clone(&mf));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, forge_app).await.unwrap() });
+    let forge_url = format!("http://{addr}");
+
+    let repos_dir = tmp.path().join("mirrors");
+    std::fs::create_dir_all(&repos_dir).unwrap();
+
+    let s = setup("eval_write", None);
+    write_role(
+        &s.roles,
+        &format!(
+            "name = \"{ROLE}\"\n\
+             tools = [\"Bash\", \"Read\", \"Write\", \"Edit\"]\n\
+             [[verifiers]]\n\
+             name = \"diff\"\n\
+             kind = \"diff\"\n\
+             base = \"main\"\n\
+             repo = \"acme/api\"\n\
+             max_files = 5\n\
+             [[verifiers]]\n\
+             name = \"ci\"\n\
+             kind = \"github_checks\"\n\
+             repo = \"acme/api\"\n\
+             timeout_secs = 5\n\
+             required_checks = [{{ name = \"build\", app_id = {CI_APP} }}]\n\
+             {MERGE}\n\
+             [[profiles]]\n\
+             name = \"dev-subscription\"\n\
+             harness = \"claude_code_cli\"\n\
+             provider = \"subscription\"\n\
+             model = \"claude-sonnet-5-5\"\n\
+             max_turns = 10\n"
+        ),
+    );
+    let mut cfg = s.config.clone();
+    cfg.policies_dir = policies.path().to_path_buf();
+    cfg.repos = RepoRegistry::parse(&format!(
+        "[repos.\"acme/api\"]\norigin = \"{HTTPS_ORIGIN}\"\ndefault_branch = \"main\"\npublish_credential = \"{PUBLISH_CRED}\"\n"
+    ))
+    .unwrap();
+    cfg.repos_dir = Some(repos_dir);
+    cfg.github_api_url = forge_url;
+    cfg.github_self_logins = vec!["ak-bot".into()];
+    cfg.static_credentials.set("AK_CRED_GITHUB_DEV", SECRET);
+    cfg.static_credentials
+        .set("AK_CRED_GITHUB_PUBLISH", "ghs_publish_merge_t18b_token");
+    cfg.allowed_env.push("FAKE_EVAL_PATH".to_owned());
+    cfg.allowed_env.push("FAKE_EVAL_TEXT".to_owned());
+    cfg.agent_env.set("FAKE_EVAL_PATH", "src/cambio.txt");
+    cfg.agent_env.set("FAKE_EVAL_TEXT", "cambio para merge\n");
+
+    let app = app_pool(&pool).await;
+    let id = {
+        let mut conn = app.acquire().await.unwrap();
+        issues::request(
+            &mut conn,
+            &issues::IssueRequest {
+                tenant_id: TenantId::INTERNAL,
+                role: ROLE.into(),
+                title: "Merge autónomo en repo gestionado".into(),
+                body: "Publicar, verificar CI y mergear".into(),
+                verify_cmd: None,
+                max_attempts: 3,
+                max_pending_reentries: 3,
+                priority: 0,
+                objective_id: None,
+                repo: Some("acme/api".into()),
+                channel: "akctl",
+                requested_by: "test".into(),
+                event_id: EventId::from_uuid(uuid::Uuid::now_v7()),
+                correlation_id: CorrelationId::from_uuid(uuid::Uuid::now_v7()),
+            },
+        )
+        .await
+        .unwrap()
+        .id
+    };
+
+    let mut w = worker(&pool, cfg).await;
+    w.set_repo_git_bin(wrapper.clone());
+    w.set_publish_git_bin(wrapper);
+    w.set_publish_retry_backoff(Duration::from_millis(5));
+
+    // Vuelta 1: publica → abre PR #1 y vincula `github:pr:acme/api#1` → CI en verde sobre el
+    // commit publicado → `merging` con `merge_requests.head_sha = published_commit`.
+    let tick1 = w.tick().await.unwrap();
+    let report = tick1.runs.into_iter().next().expect("corrida 1");
+    let published_sha = report.published_commit.clone().expect("commit publicado");
+    assert_ne!(published_sha, base_sha);
+    assert!(matches!(
+        report.published_pr,
+        Some(PublishedPr::Created { number: 1, .. })
+    ));
+    assert_eq!(report.issue_state, Some(IssueState::Merging));
+    assert_eq!(issue(&pool, id).await.state, IssueState::Merging);
+    assert_eq!(mf.lock().unwrap().ci_shas, vec![published_sha.clone()]);
+    assert_eq!(mf.lock().unwrap().pr_head_branch, issue_branch_name(id));
+
+    let mr = merge_request(&pool, id).await;
+    assert_eq!(mr.repo, "acme/api");
+    assert_eq!(mr.head_sha, published_sha);
+    assert_eq!(
+        mr.pr_number,
+        Some(1),
+        "en repo gestionado el pedido de merge nace atado al PR de la plataforma"
+    );
+
+    let linked_active: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM issue_active_fingerprints
+         WHERE issue_id = $1 AND fingerprint = 'github:pr:acme/api#1'",
+    )
+    .bind(id.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(linked_active, 1, "la huella del PR debía quedar activa");
+
+    // Vuelta 2: `merge_step` + `Merger::evaluate` encuentra PR #1 por `published_sha` y hace PUT
+    // `/pulls/1/merge` fijando ese `sha`.
+    w.tick().await.unwrap();
+    let mr = merge_request(&pool, id).await;
+    assert_eq!(mr.state, MergeState::Requested);
+    assert_eq!(mr.pr_number, Some(1));
+    {
+        let st = mf.lock().unwrap();
+        assert_eq!(st.merges.len(), 1);
+        assert_eq!(st.merges[0].0, format!("Bearer {SECRET}"));
+        assert_eq!(st.merges[0].1["sha"], published_sha);
+        assert_eq!(st.merges[0].1["merge_method"], "squash");
+    }
+
+    // Llega el webhook `pr.closed` (merged, mismo commit) — ahora el issue también tiene vinculada
+    // la huella `github:pr:acme/api#1`. El router corre en la misma vuelta y debe ignorar `pr.*`
+    // sin encolar ningún wake adicional mientras `merge_step` confirma el cierre en `done`.
+    webhook(
+        &pool,
+        github_event(
+            "pr.closed",
+            Subject {
+                repo: Some("acme/api".into()),
+                pr: Some(1),
+                ..Subject::default()
+            },
+            json!({ "number": 1, "merged": true, "head_sha": published_sha }),
+            true,
+        ),
+    )
+    .await;
+    sqlx::query("UPDATE merge_requests SET next_attempt_at = now() - interval '1 second'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let tick3 = w.tick().await.unwrap();
+    assert!(
+        tick3.runs.is_empty(),
+        "la confirmación del merge no debe lanzar otra corrida"
+    );
+    assert_eq!(merge_request(&pool, id).await.state, MergeState::Merged);
+    assert_eq!(issue(&pool, id).await.state, IssueState::Done);
+
+    // La huella activa se liberó al pasar a `done` y no quedó ningún job adicional en cola.
+    let active_after_done: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM issue_active_fingerprints WHERE issue_id = $1")
+            .bind(id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(active_after_done, 0);
+    let total_jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE issue_id = $1")
+        .bind(id.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        total_jobs, 1,
+        "no debe quedar ningún wake de más tras pr.closed"
+    );
+
+    // Una vuelta más confirma que no hay trabajo pendiente ni reentradas.
+    let tick4 = w.tick().await.unwrap();
+    assert!(tick4.runs.is_empty());
+    assert_eq!(issue(&pool, id).await.state, IssueState::Done);
+}
+
+/// T-18b H3: en un repo no gestionado (donde el pedido de merge nace sin `pr_number` y busca por
+/// commit en `open_prs_for_commit`), un PR extra abierto desde un fork con el mismo `head.sha` se
+/// ignora y no vuelve ambiguo el pedido (`ambiguous_pr`).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn extra_pr_from_fork_does_not_make_merge_ambiguous(pool: PgPool) {
+    let c = ctx(&pool, &["src/lib.rs"]).await;
+    c.forge.lock().unwrap().extra_commit_prs.push(json!({
+        "number": 99,
+        "state": "open",
+        "merged": false,
+        "head": {
+            "ref": "rama-fork",
+            "sha": SHA,
+            "repo": { "full_name": "atacante/api" },
+        },
+        "base": { "ref": "main", "sha": OTHER_SHA },
+    }));
+    let id = issue_from_pr(&pool, RiskClass::R1).await;
+    let mut w = worker(&pool, c.config.clone()).await;
+
+    // Vuelta 1: pasa CI y entra en `merging` sin `pr_number` (repo no gestionado).
+    w.tick().await.unwrap();
+    assert_eq!(issue(&pool, id).await.state, IssueState::Merging);
+    let mr = merge_request(&pool, id).await;
+    assert_eq!(mr.pr_number, None);
+
+    // Vuelta 2: `open_prs_for_commit` descarta el PR #99 del fork y mergea el PR #12 del repo.
+    w.tick().await.unwrap();
+    let mr = merge_request(&pool, id).await;
+    assert_eq!(mr.state, MergeState::Requested);
+    assert_eq!(mr.pr_number, Some(i64::try_from(PR).unwrap()));
+    assert_eq!(c.forge.lock().unwrap().merges.len(), 1);
+}
+
+/// T-18b H3: en un repo gestionado, el pedido de merge nace atado al número de PR que abrió la
+/// plataforma (`pr_number = Some(1)`). Si alguien cierra ese PR y queda abierto otro PR (#2) con
+/// la misma cabeza hacia otra rama base, el merger **no** adopta ni mergea el PR #2: el pedido
+/// queda `blocked` con motivo `pr_closed` (atado al PR #1) y el issue queda `blocked`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn managed_merge_blocks_when_platform_pr_is_closed_even_if_another_pr_has_same_head(
+    pool: PgPool,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path as FsPath;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    use ak_policy::repos::RepoRegistry;
+    use ak_store::credentials;
+    use ak_worker::PublishedPr;
+    use axum::extract::Query;
+    use serde::Deserialize;
+    use tempfile::TempDir;
+
+    const HTTPS_ORIGIN: &str = "https://github.com/acme/api.git";
+    const PUBLISH_CRED: &str = "github-publish";
+
+    fn git_ok(dir: &FsPath, args: &[&str]) -> String {
+        let mut cmd = Command::new("git");
+        cmd.env_clear();
+        if let Some(path) = std::env::var_os("PATH") {
+            cmd.env("PATH", path);
+        }
+        let out = cmd
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "credential.helper=",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+                "-c",
+                "user.name=ak-test",
+                "-c",
+                "user.email=ak-test@example.invalid",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .output()
+            .expect("ejecutar git");
+        assert!(
+            out.status.success(),
+            "git {args:?} falló: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let bare_remote = tmp.path().join("remote.git");
+    std::fs::create_dir_all(&bare_remote).unwrap();
+    git_ok(
+        &bare_remote,
+        &["init", "--bare", "--quiet", "--initial-branch=main"],
+    );
+    let seed = tmp.path().join("seed");
+    std::fs::create_dir_all(&seed).unwrap();
+    git_ok(&seed, &["init", "--quiet", "-b", "main"]);
+    std::fs::write(seed.join("README.md"), "base\n").unwrap();
+    git_ok(&seed, &["add", "README.md"]);
+    git_ok(&seed, &["commit", "--quiet", "-m", "inicial"]);
+    git_ok(
+        &seed,
+        &[
+            "push",
+            "--quiet",
+            bare_remote.to_str().unwrap(),
+            "main:main",
+        ],
+    );
+
+    let wrapper = tmp.path().join("fake-https-git.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             replaced=0\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$arg\" = \"{HTTPS_ORIGIN}\" ]; then\n\
+                 set -- \"$@\" \"{remote}\"\n\
+                 replaced=1\n\
+               else\n\
+                 set -- \"$@\" \"$arg\"\n\
+               fi\n\
+               shift\n\
+             done\n\
+             if [ \"$replaced\" = \"1\" ]; then\n\
+               export GIT_ALLOW_PROTOCOL=file\n\
+             fi\n\
+             exec git \"$@\"\n",
+            remote = bare_remote.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let policies = TempDir::new().unwrap();
+    let repo_policies = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../../policies");
+    for entry in std::fs::read_dir(&repo_policies).unwrap() {
+        let entry = entry.unwrap();
+        if entry.path().is_file() {
+            std::fs::copy(entry.path(), policies.path().join(entry.file_name())).unwrap();
+        }
+    }
+    let cedar_path = policies.path().join("credentials.cedar");
+    let cedar = std::fs::read_to_string(&cedar_path).unwrap();
+    let updated = cedar.replace(
+        r#"["credential:github-dev"].contains(resource.tool)"#,
+        r#"["credential:github-dev", "credential:github-publish"].contains(resource.tool)"#,
+    );
+    std::fs::write(&cedar_path, updated).unwrap();
+
+    load_credential_catalog(&pool).await;
+    {
+        let admin = ak_store::connect_with(
+            ak_store::admin_options_for(&pool.connect_options()).unwrap(),
+            1,
+        )
+        .await
+        .unwrap();
+        let mut conn = admin.acquire().await.unwrap();
+        credentials::catalog_set(
+            &mut conn,
+            &credentials::CatalogEntry {
+                name: PUBLISH_CRED.to_owned(),
+                kind: "github_installation_token".to_owned(),
+                provider: "static".to_owned(),
+                risk: 1,
+                reason: "reversible".to_owned(),
+                ttl_secs: 600,
+                env_var: "GH_TOKEN".to_owned(),
+                scope: json!({
+                    "repositories": ["acme/api"],
+                    "permissions": { "contents": "write", "pull_requests": "write" }
+                }),
+            },
+            "ana",
+        )
+        .await
+        .unwrap();
+    }
+
+    #[derive(Clone)]
+    struct PrRecord {
+        number: u64,
+        state: String,
+        merged: bool,
+        head_branch: String,
+        head_sha: String,
+        base_branch: String,
+    }
+    #[derive(Default)]
+    struct ClosedPlatformPrForgeState {
+        bare_remote: std::path::PathBuf,
+        prs: Vec<PrRecord>,
+        commit_pulls_calls: usize,
+        merges: Vec<(u64, Value)>,
+    }
+    type ClosedForge = Arc<Mutex<ClosedPlatformPrForgeState>>;
+
+    let cf: ClosedForge = Arc::new(Mutex::new(ClosedPlatformPrForgeState {
+        bare_remote: bare_remote.clone(),
+        ..ClosedPlatformPrForgeState::default()
+    }));
+
+    #[derive(Deserialize)]
+    struct ListQuery {
+        head: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct CreatePrBody {
+        head: String,
+        base: String,
+    }
+
+    fn pr_value(p: &PrRecord) -> Value {
+        json!({
+            "number": p.number,
+            "state": p.state,
+            "merged": p.merged,
+            "head": {
+                "ref": p.head_branch,
+                "sha": p.head_sha,
+                "repo": { "full_name": "acme/api" },
+            },
+            "base": { "ref": p.base_branch, "sha": OTHER_SHA },
+        })
+    }
+
+    async fn cf_check_runs() -> axum::Json<Value> {
+        axum::Json(json!({
+            "total_count": 1,
+            "check_runs": [{
+                "name": "build", "status": "completed", "conclusion": "success",
+                "app": { "id": CI_APP },
+            }],
+        }))
+    }
+    async fn cf_list_pulls(
+        State(f): State<ClosedForge>,
+        Query(q): Query<ListQuery>,
+    ) -> axum::Json<Value> {
+        let st = f.lock().unwrap();
+        let wanted = q
+            .head
+            .as_deref()
+            .and_then(|h| h.split_once(':').map(|(_, b)| b));
+        let items: Vec<Value> = st
+            .prs
+            .iter()
+            .filter(|p| p.state == "open" && wanted.is_none_or(|b| b == p.head_branch))
+            .map(pr_value)
+            .collect();
+        axum::Json(Value::Array(items))
+    }
+    async fn cf_create_pull(
+        State(f): State<ClosedForge>,
+        axum::Json(body): axum::Json<CreatePrBody>,
+    ) -> (StatusCode, axum::Json<Value>) {
+        let mut st = f.lock().unwrap();
+        let sha = git_ok(
+            &st.bare_remote,
+            &[
+                "--git-dir",
+                st.bare_remote.to_str().unwrap(),
+                "rev-parse",
+                &format!("refs/heads/{}^{{commit}}", body.head),
+            ],
+        );
+        let pr = PrRecord {
+            number: 1,
+            state: "open".into(),
+            merged: false,
+            head_branch: body.head,
+            head_sha: sha,
+            base_branch: body.base,
+        };
+        let resp = pr_value(&pr);
+        st.prs.push(pr);
+        (StatusCode::CREATED, axum::Json(resp))
+    }
+    async fn cf_pulls_of_commit(
+        State(f): State<ClosedForge>,
+        Path((_, _, sha)): Path<(String, String, String)>,
+    ) -> axum::Json<Value> {
+        let mut st = f.lock().unwrap();
+        st.commit_pulls_calls += 1;
+        let items: Vec<Value> = st
+            .prs
+            .iter()
+            .filter(|p| p.state == "open" && p.head_sha == sha)
+            .map(pr_value)
+            .collect();
+        axum::Json(Value::Array(items))
+    }
+    async fn cf_pull(
+        State(f): State<ClosedForge>,
+        Path((_, _, n)): Path<(String, String, u64)>,
+    ) -> axum::Json<Value> {
+        let st = f.lock().unwrap();
+        let pr = st.prs.iter().find(|p| p.number == n).expect("PR existente");
+        axum::Json(pr_value(pr))
+    }
+    async fn cf_files() -> axum::Json<Value> {
+        axum::Json(json!([{ "filename": "src/cambio.txt", "status": "added" }]))
+    }
+    async fn cf_reviews() -> axum::Json<Value> {
+        axum::Json(json!([]))
+    }
+    async fn cf_merge(
+        State(f): State<ClosedForge>,
+        Path((_, _, n)): Path<(String, String, u64)>,
+        axum::Json(body): axum::Json<Value>,
+    ) -> (StatusCode, axum::Json<Value>) {
+        f.lock().unwrap().merges.push((n, body));
+        (
+            StatusCode::OK,
+            axum::Json(json!({ "merged": true, "sha": OTHER_SHA })),
+        )
+    }
+
+    let forge_app = axum::Router::new()
+        .route(
+            "/repos/{o}/{r}/commits/{sha}/check-runs",
+            get(cf_check_runs),
+        )
+        .route(
+            "/repos/{o}/{r}/commits/{sha}/pulls",
+            get(cf_pulls_of_commit),
+        )
+        .route(
+            "/repos/{o}/{r}/pulls",
+            get(cf_list_pulls).post(cf_create_pull),
+        )
+        .route("/repos/{o}/{r}/pulls/{n}", get(cf_pull))
+        .route("/repos/{o}/{r}/pulls/{n}/files", get(cf_files))
+        .route("/repos/{o}/{r}/pulls/{n}/reviews", get(cf_reviews))
+        .route("/repos/{o}/{r}/pulls/{n}/merge", put(cf_merge))
+        .with_state(Arc::clone(&cf));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, forge_app).await.unwrap() });
+    let forge_url = format!("http://{addr}");
+
+    let repos_dir = tmp.path().join("mirrors");
+    std::fs::create_dir_all(&repos_dir).unwrap();
+
+    let s = setup("eval_write", None);
+    write_role(
+        &s.roles,
+        &format!(
+            "name = \"{ROLE}\"\n\
+             tools = [\"Bash\", \"Read\", \"Write\", \"Edit\"]\n\
+             [[verifiers]]\n\
+             name = \"ci\"\n\
+             kind = \"github_checks\"\n\
+             repo = \"acme/api\"\n\
+             timeout_secs = 5\n\
+             required_checks = [{{ name = \"build\", app_id = {CI_APP} }}]\n\
+             {MERGE}\n\
+             [[profiles]]\n\
+             name = \"dev-subscription\"\n\
+             harness = \"claude_code_cli\"\n\
+             provider = \"subscription\"\n\
+             model = \"claude-sonnet-5-5\"\n\
+             max_turns = 10\n"
+        ),
+    );
+    let mut cfg = s.config.clone();
+    cfg.policies_dir = policies.path().to_path_buf();
+    cfg.repos = RepoRegistry::parse(&format!(
+        "[repos.\"acme/api\"]\norigin = \"{HTTPS_ORIGIN}\"\ndefault_branch = \"main\"\npublish_credential = \"{PUBLISH_CRED}\"\n"
+    ))
+    .unwrap();
+    cfg.repos_dir = Some(repos_dir);
+    cfg.github_api_url = forge_url;
+    cfg.github_self_logins = vec!["ak-bot".into()];
+    cfg.static_credentials.set("AK_CRED_GITHUB_DEV", SECRET);
+    cfg.static_credentials
+        .set("AK_CRED_GITHUB_PUBLISH", "ghs_publish_closed_pr_h3_token");
+    cfg.allowed_env.push("FAKE_EVAL_PATH".to_owned());
+    cfg.allowed_env.push("FAKE_EVAL_TEXT".to_owned());
+    cfg.agent_env.set("FAKE_EVAL_PATH", "src/cambio.txt");
+    cfg.agent_env.set("FAKE_EVAL_TEXT", "cambio h3\n");
+
+    let app = app_pool(&pool).await;
+    let id = {
+        let mut conn = app.acquire().await.unwrap();
+        issues::request(
+            &mut conn,
+            &issues::IssueRequest {
+                tenant_id: TenantId::INTERNAL,
+                role: ROLE.into(),
+                title: "PR de plataforma cerrado con otro PR abierto".into(),
+                body: "El merger no debe adoptar otro PR".into(),
+                verify_cmd: None,
+                max_attempts: 3,
+                max_pending_reentries: 3,
+                priority: 0,
+                objective_id: None,
+                repo: Some("acme/api".into()),
+                channel: "akctl",
+                requested_by: "test".into(),
+                event_id: EventId::from_uuid(uuid::Uuid::now_v7()),
+                correlation_id: CorrelationId::from_uuid(uuid::Uuid::now_v7()),
+            },
+        )
+        .await
+        .unwrap()
+        .id
+    };
+
+    let mut w = worker(&pool, cfg).await;
+    w.set_repo_git_bin(wrapper.clone());
+    w.set_publish_git_bin(wrapper);
+    w.set_publish_retry_backoff(Duration::from_millis(5));
+
+    // Vuelta 1: publica → abre PR #1 → CI en verde → `merging` con el pedido atado al PR #1.
+    let tick1 = w.tick().await.unwrap();
+    let report = tick1.runs.into_iter().next().expect("corrida 1");
+    let published_sha = report.published_commit.clone().expect("commit publicado");
+    assert!(matches!(
+        report.published_pr,
+        Some(PublishedPr::Created { number: 1, .. })
+    ));
+    assert_eq!(issue(&pool, id).await.state, IssueState::Merging);
+    let mr = merge_request(&pool, id).await;
+    assert_eq!(mr.pr_number, Some(1));
+    assert_eq!(mr.state, MergeState::Pending);
+
+    // Alguien cierra el PR #1 de la plataforma y abre otro PR (#2) con exactamente el mismo commit
+    // de cabeza hacia otra rama base (`release`).
+    {
+        let mut st = cf.lock().unwrap();
+        st.prs[0].state = "closed".into();
+        st.prs.push(PrRecord {
+            number: 2,
+            state: "open".into(),
+            merged: false,
+            head_branch: "otra-rama".into(),
+            head_sha: published_sha,
+            base_branch: "release".into(),
+        });
+    }
+
+    // Vuelta 2: el merger consulta directo el PR #1 (ni siquiera busca por commit), ve que está
+    // cerrado, NO mergea el PR #2 y bloquea el pedido (`pr_closed`) y el issue (`blocked`).
+    w.tick().await.unwrap();
+    let mr = merge_request(&pool, id).await;
+    assert_eq!(mr.state, MergeState::Blocked);
+    assert_eq!(mr.pr_number, Some(1));
+    assert_eq!(mr.reason.as_deref(), Some("pr_closed"));
+    assert_eq!(issue(&pool, id).await.state, IssueState::Blocked);
+    let st = cf.lock().unwrap();
+    assert!(st.merges.is_empty(), "el PR #2 no debe haberse mergeado");
+    assert_eq!(
+        st.commit_pulls_calls, 0,
+        "con pr_number fijado al nacer, el merger no busca PRs por commit"
+    );
 }

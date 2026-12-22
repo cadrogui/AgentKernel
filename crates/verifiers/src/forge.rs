@@ -404,7 +404,9 @@ impl GithubForge {
         serde_json::from_slice(&body).map_err(|e| format!("respuesta inválida: {e}"))
     }
 
-    /// PRs abiertos cuya cabeza es `sha` (`GET /repos/{repo}/commits/{sha}/pulls`).
+    /// PRs abiertos del mismo `repo` cuya cabeza es `sha` (`GET /repos/{repo}/commits/{sha}/pulls`).
+    /// Descarta PRs cuya cabeza viene de otro repo (forks) o sin `head.repo` (fork borrado),
+    /// igual que [`Self::open_prs_for_branch`].
     pub async fn open_prs_for_commit(
         &self,
         repo: &str,
@@ -419,7 +421,14 @@ impl GithubForge {
             .await?;
         Ok(prs
             .into_iter()
-            .filter(|p| p.state == "open" && p.head.sha == sha)
+            .filter(|p| {
+                p.state == "open"
+                    && p.head.sha == sha
+                    && p.head
+                        .repo
+                        .as_ref()
+                        .is_some_and(|r| r.full_name.eq_ignore_ascii_case(repo))
+            })
             .collect())
     }
 

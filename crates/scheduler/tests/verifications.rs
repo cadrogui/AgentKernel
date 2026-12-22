@@ -24,10 +24,26 @@ fn scheduler(app: &PgPool) -> Scheduler {
 
 /// Issue en `verifying` con su corrida terminada.
 async fn verifying(s: &Scheduler, app: &PgPool, tenant: TenantId) -> Lease {
+    verifying_in_repo(s, app, tenant, None).await
+}
+
+/// Issue en `verifying` con su corrida terminada y `workspace_repo` opcional fijado en la corrida.
+async fn verifying_in_repo(
+    s: &Scheduler,
+    app: &PgPool,
+    tenant: TenantId,
+    repo: Option<&str>,
+) -> Lease {
     issue_from_event(app, tenant).await;
     s.schedule_actionable().await.unwrap();
     let lease = s.checkout(&WorkerId::new("w")).await.unwrap().unwrap();
     s.start_run(&lease).await.unwrap();
+    if let Some(repo) = repo {
+        let mut conn = app.acquire().await.unwrap();
+        ak_store::runs::set_workspace_repo(&mut conn, lease.run_id, repo)
+            .await
+            .unwrap();
+    }
     s.finish(&lease, JobOutcome::Completed).await.unwrap();
     lease
 }
@@ -470,6 +486,229 @@ async fn every_pushed_commit_of_the_run_is_listed(pool: PgPool) {
             ("refs/heads/fix".to_owned(), "a".repeat(40)),
             ("refs/heads/otra".to_owned(), "c".repeat(40)),
         ]
+    );
+}
+
+/// T-18b (ADR-0074 §5.5): un `push` cuyo `after` es el `runs.published_commit` de alguna corrida
+/// del mismo tenant en el mismo repo lo publicó la plataforma y no cuenta ni en `agent_pushes` ni
+/// en `agent_push_commits`; uno publicado por otro tenant sí cuenta; un push propio cualquiera del
+/// agente sigue apareciendo.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn platform_published_commit_is_excluded_from_agent_pushes_same_tenant(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let s = scheduler(&app);
+    let t1 = tenant();
+    let t2 = tenant();
+
+    // Corrida bajo prueba en `t1`, otra corrida en `t1` que publicó `same_tenant_sha` en `REPO` y
+    // una corrida en `t2` que publicó `other_tenant_sha` en `REPO`.
+    let lease = verifying(&s, &app, t1).await;
+    let peer_t1 = verifying_in_repo(&s, &app, t1, Some(REPO)).await;
+    let peer_t2 = verifying_in_repo(&s, &app, t2, Some(REPO)).await;
+
+    let same_tenant_sha = "1".repeat(40);
+    let other_tenant_sha = "2".repeat(40);
+    let own_agent_sha = "3".repeat(40);
+
+    // Registramos `published_commit` en las corridas vecinas mediante la función SECURITY DEFINER
+    // (`runs::record_published_commit` exige el lease de verificación vivo).
+    {
+        let mut conn = app.acquire().await.unwrap();
+        assert!(
+            ak_store::runs::record_published_commit(
+                &mut conn,
+                peer_t1.run_id,
+                peer_t1.worker_id.as_str(),
+                &same_tenant_sha,
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            ak_store::runs::record_published_commit(
+                &mut conn,
+                peer_t2.run_id,
+                peer_t2.worker_id.as_str(),
+                &other_tenant_sha,
+            )
+            .await
+            .unwrap()
+        );
+    }
+
+    // Llegan tres webhooks de `push` con `self_actor = true` al tenant `t1` dentro de la ventana:
+    // 1. El publicado por otra corrida del mismo tenant en el mismo repo → excluido.
+    push(
+        &app,
+        t1,
+        REPO,
+        "refs/heads/ak/issue-otro",
+        &same_tenant_sha,
+        true,
+    )
+    .await;
+    // 2. El mismo SHA que publicó una corrida de OTRO tenant → sigue contando para `t1`.
+    push(
+        &app,
+        t1,
+        REPO,
+        "refs/heads/fix-otro-tenant",
+        &other_tenant_sha,
+        true,
+    )
+    .await;
+    // 3. Un push propio del agente (no está en `published_commit`) → sigue contando.
+    push(
+        &app,
+        t1,
+        REPO,
+        "refs/heads/fix-propio",
+        &own_agent_sha,
+        true,
+    )
+    .await;
+
+    assert_eq!(
+        pushes(&app, &lease).await,
+        vec![
+            (
+                "refs/heads/fix-otro-tenant".to_owned(),
+                other_tenant_sha.clone(),
+            ),
+            ("refs/heads/fix-propio".to_owned(), own_agent_sha.clone()),
+        ]
+    );
+    assert_eq!(
+        commits(&app, &lease, Some(REPO), PUSH_GRACE).await,
+        vec![other_tenant_sha.clone(), own_agent_sha.clone()]
+    );
+    assert_eq!(
+        commits(&app, &lease, None, PUSH_GRACE).await,
+        vec![other_tenant_sha, own_agent_sha]
+    );
+}
+
+/// T-18b H1: la exclusión de `OWN_PUSH` vale solo para el mismo repo (sin distinguir mayúsculas):
+/// un commit publicado en `acme/otro` **sí** cuenta como push del agente si llega un webhook hacia
+/// `acme/api`; en cambio un commit publicado en `acme/api` se excluye igual si el webhook llega
+/// con otra capitalización (`Acme/Api`).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn platform_published_commit_exclusion_is_scoped_to_repo_and_case_insensitive(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let s = scheduler(&app);
+    let t = tenant();
+
+    let lease = verifying(&s, &app, t).await;
+    let peer_other_repo = verifying_in_repo(&s, &app, t, Some("acme/otro")).await;
+    let peer_same_repo = verifying_in_repo(&s, &app, t, Some(REPO)).await;
+
+    let other_repo_sha = "4".repeat(40);
+    let same_repo_sha = "5".repeat(40);
+    {
+        let mut conn = app.acquire().await.unwrap();
+        assert!(
+            ak_store::runs::record_published_commit(
+                &mut conn,
+                peer_other_repo.run_id,
+                peer_other_repo.worker_id.as_str(),
+                &other_repo_sha,
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            ak_store::runs::record_published_commit(
+                &mut conn,
+                peer_same_repo.run_id,
+                peer_same_repo.worker_id.as_str(),
+                &same_repo_sha,
+            )
+            .await
+            .unwrap()
+        );
+    }
+
+    // Webhook hacia `acme/api` con el SHA publicado en `acme/otro` → sí cuenta como push propio.
+    push(
+        &app,
+        t,
+        REPO,
+        "refs/heads/desde-otro-repo",
+        &other_repo_sha,
+        true,
+    )
+    .await;
+    // Webhook hacia `Acme/Api` (otra capitalización) con el SHA publicado en `acme/api` → excluido.
+    push(
+        &app,
+        t,
+        "Acme/Api",
+        "refs/heads/ak/issue-mismo-repo",
+        &same_repo_sha,
+        true,
+    )
+    .await;
+
+    assert_eq!(
+        pushes(&app, &lease).await,
+        vec![(
+            "refs/heads/desde-otro-repo".to_owned(),
+            other_repo_sha.clone()
+        )]
+    );
+    assert_eq!(
+        commits(&app, &lease, Some(REPO), PUSH_GRACE).await,
+        vec![other_repo_sha.clone()]
+    );
+    assert_eq!(
+        commits(&app, &lease, None, PUSH_GRACE).await,
+        vec![other_repo_sha]
+    );
+}
+
+/// T-18b H2: `agent_pushes` y `agent_push_commits` comparan el nombre del repo sin distinguir
+/// mayúsculas en los dos lados.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn agent_pushes_and_commits_match_repo_case_insensitively(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let s = scheduler(&app);
+    let t = tenant();
+
+    let lease = verifying(&s, &app, t).await;
+    let sha_mixed = "6".repeat(40);
+    let sha_lower = "7".repeat(40);
+
+    push(&app, t, "Acme/Api", "refs/heads/rama-a", &sha_mixed, true).await;
+    push(&app, t, "acme/api", "refs/heads/rama-b", &sha_lower, true).await;
+
+    let mut conn = app.acquire().await.unwrap();
+    let from_upper = verifications::agent_pushes(
+        &mut conn,
+        lease.run_id,
+        EventSource::Github,
+        "ACME/API",
+        PUSH_GRACE,
+    )
+    .await
+    .unwrap();
+    let pairs: Vec<(String, String)> = from_upper
+        .into_iter()
+        .map(|p| (p.git_ref, p.after))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("refs/heads/rama-a".to_owned(), sha_mixed.clone()),
+            ("refs/heads/rama-b".to_owned(), sha_lower.clone()),
+        ]
+    );
+    assert_eq!(
+        commits(&app, &lease, Some("ACME/API"), PUSH_GRACE).await,
+        vec![sha_mixed.clone(), sha_lower.clone()]
+    );
+    assert_eq!(
+        commits(&app, &lease, Some("acme/api"), PUSH_GRACE).await,
+        vec![sha_mixed, sha_lower]
     );
 }
 
