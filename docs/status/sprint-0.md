@@ -955,4 +955,18 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - 31 tests nuevos entre las dos rondas. Validación del coordinador: lint y lint-arch en verde, `just test` 1520 pasados, 0 fallados, 47 ignorados; `just test-sandbox` 46 pasados, 0 fallados; los binarios con carreras en bucle sin fallas.
   - Decisiones y límites anotados en H62. Hueco de diseño encontrado en la validación (el issue se cierra antes de conocer el desenlace de su PR): H63, tarea nueva T-18c.
   - Observación para una tarea futura: el error de arranque por `AK_GITHUB_API_URL` inválida imprime el valor (va en T-18a); el merge autónomo manda su credencial a la misma API sin la comprobación de hosts que ahora tiene la publicación.
-- **Etapa 3, lo que sigue:** T-18a y T-18b (verificación en dos fases), T-18c (el issue espera el desenlace de su PR; primero el diseño), T-19 (repos permitidos en el ingress).
+- **T-18a, verificación en dos fases (Gemini 4 Neon medio, en dos rondas; validó el coordinador con una segunda mirada de Gemini 4 Carbon; 2026-12-21):** commits `7e4c771`, `a6b07be`, `c5237e7`, `9ef2eb8`, `d31f2d3` y `ac0500c`, merge `982d521`.
+  - Qué es: la verificación ahora corre en este orden: verificadores locales → escaneo de secretos → `push` y PR → CI de la forja → cierre. Antes el CI se consultaba antes de publicar, lo que no sirve para un repo que publica la plataforma.
+  - Si un verificador local falla, no se escanea, no se pide credencial, no se publica y el CI no se consulta. Un verificador de CI que no alcanza para la clase de riesgo del cambio falla en la fase local, antes de publicar.
+  - Todo el flujo corre bajo el mismo lease de verificación y la misma vigilancia de parada. Una parada o un lease perdido durante la espera del CI cortan por los caminos de siempre; el commit publicado y el PR quedan y el intento siguiente los reutiliza.
+  - La segunda mirada (CI primero, `diff` después) corre una sola vez, al final de la última fase.
+  - Cambio de comportamiento aceptado: con un local fallido ya no hay evidencia del CI en el veredicto.
+  - Arrastre de T-17b: el error de arranque por `AK_GITHUB_API_URL` inválida ya no imprime el valor.
+  - Límite hasta T-18b: en un repo gestionado, el CI todavía busca el webhook del `push` dentro de la ventana de la corrida.
+  - Sin archivos protegidos ni migraciones.
+  - Hallazgos de la segunda mirada, corregidos en la segunda ronda: la suite de verificadores podía devolver un veredicto en verde estando cortada (ahora falla cerrado por sí sola, sin depender de que el worker revise la bandera); tres errores de arranque imprimían una URL rechazada (origen de un repo, URL del loop propio, servidor del canary); los clientes de GitLab y de checks de GitHub no validaban su URL ni ignoraban el proxy del entorno; los tests de corte durante la espera del CI no probaban la espera cancelable y uno podía colgarse; faltaba el test de CI en rojo después de publicar; el tope del veredicto no contaba la envoltura del JSON.
+  - Regla nueva al cargar roles: un `canary` declarado después de un verificador de CI se rechaza (el canary corre antes de publicar y solo observa deploys hechos durante la corrida). Ningún rol real la usa.
+  - `LEARNINGS.md`: L-1020. Decisiones anotadas en H64.
+  - Observaciones sin tarea: los clientes de Prometheus y de Loki siguen sin validar su URL ni ignorar el proxy; la segunda mirada depende de que cada verificador declare aparte que la necesita (`needs_recheck`), y uno futuro que lo olvide la perdería en silencio.
+  - 25 tests nuevos. Validación del coordinador: lint y lint-arch en verde, `just test` 1545 pasados, 0 fallados, 47 ignorados; `just test-sandbox` 46 pasados, 0 fallados; cinco binarios con carreras en bucle sin fallas.
+- **Etapa 3, lo que sigue:** T-18b (el CI verifica el commit publicado), T-18c (el issue espera el desenlace de su PR; primero el diseño), T-19 (repos permitidos en el ingress).
