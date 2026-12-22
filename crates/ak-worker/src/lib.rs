@@ -3243,27 +3243,25 @@ impl Worker {
                 self.config.halt_poll_interval,
                 halt_cancel.clone(),
             )));
-            let verdict = self
-                .verify(
-                    &lease,
-                    &issue,
-                    &result.outcome,
-                    verify_command,
-                    self.verifier_exec(&lease, &paths, &redactor)
-                        .with_cancel(halt_cancel.clone()),
-                    &base_pins,
-                )
-                .await;
-            if !lost.is_cancelled() && halt_cancel.is_cancelled() {
-                drop(halt_watch);
-                drop(heartbeat);
-                return self.finish_verification_halted(&lease, report).await;
-            }
-            let mut verdict = verdict?;
-            // Paso previo a publicar (T-14, ADR-0074 §5.2): corre tras los verificadores locales
-            // en verde y antes de cerrar la verificación, solo si la corrida tiene
-            // `workspace_repo` y ese repo declara `publish_credential`. T-18a moverá este paso
-            // entre los verificadores locales y `push`/remotos.
+            let suite = self.build_suite(&lease, &issue, verify_command).await?;
+            let exec = self
+                .verifier_exec(&lease, &paths, &redactor)
+                .with_cancel(halt_cancel.clone());
+            let head_ref = AgentPushRef {
+                pool: self.pool.clone(),
+                run_id: lease.run_id,
+                grace: self.config.push_webhook_grace,
+            };
+            let ctx = VerifyContext {
+                sandbox: &exec,
+                head_ref: &head_ref,
+                base_pins: &base_pins,
+            };
+            // Verificación en dos fases (T-18a, ADR-0074 §5.1):
+            // 1. Fase local (incluye obligaciones y `check_risk` de todos los verificadores).
+            let mut verdict = suite.run_local(&result.outcome, &ctx).await;
+            // 2. Escaneo de secretos y publicación (`push` + PR), solo si la fase local quedó en
+            //    verde y la corrida tiene `workspace_repo` con `publish_credential`.
             let mut secret_block: Option<secret_scan::ScanReport> = None;
             let mut push_block: Option<PushFailure> = None;
             let mut publish_lease_lost = false;
@@ -3368,14 +3366,34 @@ impl Worker {
                     }
                 }
             }
+            // 3. Fase remota (CI de la forja), solo si todo lo anterior quedó en verde (fase
+            //    local, escaneo limpio o no aplicable, publicación exitosa o no aplicable) y sin
+            //    parada de emergencia ni pérdida de lease.
+            if verdict.passed
+                && suite.has_remote()
+                && !publish_lease_lost
+                && !publish_halted
+                && !lost.is_cancelled()
+                && !halt_cancel.is_cancelled()
+            {
+                verdict = suite.run_remote(verdict, &ctx).await;
+            }
             drop(halt_watch);
             drop(heartbeat);
             if publish_lease_lost || lost.is_cancelled() {
                 tracing::warn!(
                     run_id = %lease.run_id,
                     issue_id = %lease.issue_id,
-                    "verificación interrumpida por pérdida de lease antes de cerrar la publicación"
+                    "verificación interrumpida por pérdida de lease"
                 );
+                if verdict.passed {
+                    verdict = verdict.with_check(ak_verifiers::CheckResult::fail(
+                        "verification",
+                        "verification",
+                        ak_verifiers::FailReason::VerificationLost,
+                        serde_json::json!({ "error": "cancelled" }),
+                    ));
+                }
                 report.lease_lost = true;
                 report.verdict = Some(verdict);
                 return Ok(report);
@@ -4201,18 +4219,14 @@ impl Worker {
         })
     }
 
-    /// Verificadores de la corrida (E8-S1, ADR-0042): los del rol, el comando del issue (o el
-    /// `verify_command` del rol) y las obligaciones de la política. Corren en el mismo sandbox
-    /// que el agente, con menos privilegios y sin sus credenciales.
-    async fn verify(
+    /// Arma la [`Suite`] de verificadores del rol (y el `verify_cmd` del issue o `verify_command`
+    /// del rol) con las obligaciones de la política y la clase de riesgo efectiva de la corrida.
+    async fn build_suite(
         &self,
         lease: &Lease,
         issue: &issues::IssueRecord,
-        outcome: &RunOutcome,
         verify_command: Option<String>,
-        exec: SandboxExec,
-        base_pins: &BasePins,
-    ) -> Result<Verdict, WorkerError> {
+    ) -> Result<Suite, WorkerError> {
         let mut specs = self
             .verifier_specs
             .get(&lease.role)
@@ -4234,20 +4248,9 @@ impl Worker {
             .as_deref()
             .and_then(parse_risk)
             .map_or(issue.risk_class, |decided| decided.max(issue.risk_class));
-        let head_ref = AgentPushRef {
-            pool: self.pool.clone(),
-            run_id: lease.run_id,
-            grace: self.config.push_webhook_grace,
-        };
-        let ctx = VerifyContext {
-            sandbox: &exec,
-            head_ref: &head_ref,
-            base_pins,
-        };
-        let suite = Suite::from_specs(&specs, &self.suite_deps)
+        Ok(Suite::from_specs(&specs, &self.suite_deps)
             .with_obligations(obligations)
-            .with_risk(risk);
-        Ok(suite.run(outcome, &ctx).await)
+            .with_risk(risk))
     }
 
     /// Sandbox de los verificadores: el mismo `Launcher` que el agente con `verifier = true`,

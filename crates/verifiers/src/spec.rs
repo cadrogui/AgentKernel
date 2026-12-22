@@ -294,6 +294,7 @@ pub fn parse_role(src: &str, origin: &str) -> Result<Vec<VerifierSpec>, SpecErro
         return Err(invalid(format!("más de {MAX_VERIFIERS} verificadores")));
     }
     let mut names = BTreeSet::new();
+    let mut saw_ci = false;
     for spec in &file.verifiers {
         let name = spec.name();
         if !is_name(name) {
@@ -364,6 +365,7 @@ pub fn parse_role(src: &str, origin: &str) -> Result<Vec<VerifierSpec>, SpecErro
                 required_checks,
                 ..
             } => {
+                saw_ci = true;
                 if !is_repo(repo) {
                     return Err(invalid(format!("{name}: repo {repo:?} no es owner/nombre")));
                 }
@@ -386,6 +388,7 @@ pub fn parse_role(src: &str, origin: &str) -> Result<Vec<VerifierSpec>, SpecErro
                 required_jobs,
                 ..
             } => {
+                saw_ci = true;
                 if !is_gitlab_path(repo) {
                     return Err(invalid(format!(
                         "{name}: repo {repo:?} no es grupo/[subgrupos/]proyecto"
@@ -414,6 +417,12 @@ pub fn parse_role(src: &str, origin: &str) -> Result<Vec<VerifierSpec>, SpecErro
                 slo,
                 ..
             } => {
+                if saw_ci {
+                    return Err(invalid(format!(
+                        "{name}: un canary no puede declararse después de un verificador de CI \
+                         (corre antes de publicar y solo observa deploys hechos durante la corrida)"
+                    )));
+                }
                 if !is_k8s_name(namespace, 63, false) || !is_k8s_name(deployment, 253, true) {
                     return Err(invalid(format!(
                         "{name}: namespace y deployment son nombres de Kubernetes ([a-z0-9-], el \
@@ -422,7 +431,7 @@ pub fn parse_role(src: &str, origin: &str) -> Result<Vec<VerifierSpec>, SpecErro
                 }
                 if !is_https_url(server) {
                     return Err(invalid(format!(
-                        "{name}: server {server:?} tiene que ser https://host[:puerto][/ruta]"
+                        "{name}: server tiene que ser https://host[:puerto][/ruta]"
                     )));
                 }
                 if let Some(ca) = ca_data
@@ -941,5 +950,56 @@ name = "p"
         assert!(is_safe_path(".github/workflows/ci.yml"));
         assert!(!is_safe_path(".git"));
         assert!(!is_safe_path(".home"));
+    }
+
+    #[test]
+    fn canary_invalid_server_error_never_leaks_value_or_credentials() {
+        let bad = "https://usuario-secreto:clave-secreta-123@k8s.example:6443";
+        let src = format!(
+            "[[verifiers]]\nname = \"canary\"\nkind = \"canary\"\nnamespace = \"prod\"\n\
+             deployment = \"api\"\nserver = {bad:?}\ncredential = \"k8s-prod\"\n\
+             window_secs = 600\n\
+             slo = [{{ name = \"errors\", query = \"sum(rate(x[1m]))\", max = 0.01 }}]\n"
+        );
+        let err = parse_role(&src, "sre.toml").unwrap_err();
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        assert!(display.contains("server"), "{display}");
+        for leaked in [bad, "usuario-secreto", "clave-secreta-123"] {
+            assert!(
+                !display.contains(leaked),
+                "Display filtró {leaked}: {display}"
+            );
+            assert!(!debug.contains(leaked), "Debug filtró {leaked}: {debug}");
+        }
+    }
+
+    /// T-18a (H4): `canary` corre en la fase local (antes de publicar), así que declararlo
+    /// después de un verificador de CI se rechaza al cargar el rol.
+    #[test]
+    fn canary_after_ci_verifier_is_rejected_while_canary_before_ci_is_allowed() {
+        let canary = "[[verifiers]]\nname = \"canary\"\nkind = \"canary\"\nnamespace = \"prod\"\n\
+                      deployment = \"api\"\nserver = \"https://k8s.example:6443\"\n\
+                      credential = \"k8s-prod\"\nwindow_secs = 60\n\
+                      slo = [{ name = \"errors\", query = \"sum(rate(x[1m]))\", max = 0.01 }]\n";
+        let gh_ci = "[[verifiers]]\nname = \"ci\"\nkind = \"github_checks\"\nrepo = \"acme/api\"\n";
+        let gl_ci = "[[verifiers]]\nname = \"ci\"\nkind = \"gitlab_checks\"\nrepo = \"acme/api\"\n";
+
+        for (label, ci) in [("github_checks", gh_ci), ("gitlab_checks", gl_ci)] {
+            let after = format!("{ci}{canary}");
+            let err = parse_role(&after, "sre.toml").unwrap_err().to_string();
+            assert!(
+                err.contains("canary")
+                    && err.contains("antes de publicar")
+                    && err.contains("durante la corrida"),
+                "{label}: mensaje inesperado: {err}"
+            );
+
+            let before = format!("{canary}{ci}");
+            assert!(
+                parse_role(&before, "sre.toml").is_ok(),
+                "{label}: canary antes de CI debía aceptarse"
+            );
+        }
     }
 }

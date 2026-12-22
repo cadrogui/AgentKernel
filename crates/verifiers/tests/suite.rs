@@ -589,7 +589,9 @@ async fn an_oversized_verdict_is_bounded_before_reaching_the_database() {
         .run(&RunOutcome::Completed, &ctx)
         .await;
     let bytes = v.to_json().to_string().len();
+    let vec_bytes = serde_json::to_vec(&v).unwrap().len();
     assert!(bytes <= ak_verifiers::MAX_VERDICT_BYTES, "{bytes}");
+    assert!(vec_bytes <= ak_verifiers::MAX_VERDICT_BYTES, "{vec_bytes}");
     assert_eq!(
         v.reasons(),
         vec![
@@ -1804,4 +1806,788 @@ async fn root_home_symlink_file_and_gitlink_still_count() {
             "{v:?}"
         );
     }
+}
+
+/// Fuente de checks en memoria con contador de llamadas y respuesta configurable (T-18a).
+struct CountingChecks {
+    calls: Arc<AtomicUsize>,
+    runs: Vec<ak_verifiers::CheckRun>,
+    notify_first: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl ak_verifiers::ChecksSource for CountingChecks {
+    fn check_runs<'a>(
+        &'a self,
+        _repo: &'a str,
+        _sha: &'a str,
+    ) -> ak_verifiers::BoxFuture<'a, Result<Vec<ak_verifiers::CheckRun>, String>> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        if n == 0
+            && let Some(notify) = &self.notify_first
+        {
+            notify.notify_one();
+        }
+        let runs = self.runs.clone();
+        Box::pin(async move { Ok(runs) })
+    }
+}
+
+fn green_check_runs() -> Vec<ak_verifiers::CheckRun> {
+    vec![ak_verifiers::CheckRun {
+        name: "build".into(),
+        status: "completed".into(),
+        conclusion: Some("success".into()),
+        app: Some(ak_verifiers::CheckApp { id: CI_APP }),
+    }]
+}
+
+fn deps_with_sources(
+    github: Arc<dyn ak_verifiers::ChecksSource>,
+    gitlab: Arc<dyn ak_verifiers::ChecksSource>,
+    ci_poll_interval: Duration,
+) -> SuiteDeps {
+    SuiteDeps {
+        default_timeout: Duration::from_secs(10),
+        checks: github,
+        gitlab_checks: gitlab,
+        ci_poll_interval,
+        slo: None,
+        credentials: None,
+        deploys: None,
+    }
+}
+
+/// T-18a: los remotos (`github_checks`/`gitlab_checks`) no corren en `run_local`, y ni `Suite::run`
+/// ni `run_remote` los ejecutan si la fase local falló.
+#[tokio::test]
+async fn phases_keep_remote_out_of_local_and_skip_remote_when_local_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = sandbox(dir.path());
+    let head = Some(SHA.to_owned());
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &head,
+        base_pins: &BasePins::new(),
+    };
+    let gh_calls = Arc::new(AtomicUsize::new(0));
+    let gl_calls = Arc::new(AtomicUsize::new(0));
+    let suite_deps = deps_with_sources(
+        Arc::new(CountingChecks {
+            calls: Arc::clone(&gh_calls),
+            runs: green_check_runs(),
+            notify_first: None,
+        }),
+        Arc::new(CountingChecks {
+            calls: Arc::clone(&gl_calls),
+            runs: green_check_runs(),
+            notify_first: None,
+        }),
+        Duration::from_millis(20),
+    );
+
+    let local_only = Suite::from_specs(&[command("tests", "true")], &suite_deps);
+    assert!(!local_only.has_remote());
+
+    let mixed_specs = vec![
+        command("tests", "true"),
+        VerifierSpec::GithubChecks {
+            name: "gh-ci".into(),
+            repo: "acme/api".into(),
+            required_checks: Vec::new(),
+            timeout_secs: Some(5),
+        },
+        VerifierSpec::GitlabChecks {
+            name: "gl-ci".into(),
+            repo: "acme/api".into(),
+            required_jobs: Vec::new(),
+            timeout_secs: Some(5),
+        },
+    ];
+    let suite = Suite::from_specs(&mixed_specs, &suite_deps);
+    assert!(suite.has_remote());
+
+    let local = suite.run_local(&RunOutcome::Completed, &ctx).await;
+    assert!(local.passed, "{local:?}");
+    assert_eq!(local.checks.len(), 1);
+    assert_eq!(local.checks[0].name, "tests");
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(gl_calls.load(Ordering::SeqCst), 0);
+
+    let combined = suite.run_remote(local, &ctx).await;
+    assert!(combined.passed, "{combined:?}");
+    let names: Vec<&str> = combined.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["tests", "gh-ci", "gl-ci"]);
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(gl_calls.load(Ordering::SeqCst), 1);
+
+    // Si un verificador local falla, ni `Suite::run` ni `run_remote` consultan el CI.
+    gh_calls.store(0, Ordering::SeqCst);
+    gl_calls.store(0, Ordering::SeqCst);
+    let failing_specs = vec![
+        command("tests", "exit 1"),
+        VerifierSpec::GithubChecks {
+            name: "gh-ci".into(),
+            repo: "acme/api".into(),
+            required_checks: Vec::new(),
+            timeout_secs: Some(5),
+        },
+        VerifierSpec::GitlabChecks {
+            name: "gl-ci".into(),
+            repo: "acme/api".into(),
+            required_jobs: Vec::new(),
+            timeout_secs: Some(5),
+        },
+    ];
+    let failing_suite = Suite::from_specs(&failing_specs, &suite_deps);
+    let v = failing_suite.run(&RunOutcome::Completed, &ctx).await;
+    assert!(!v.passed);
+    assert_eq!(v.reasons(), vec![FailReason::ExitCode]);
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(gl_calls.load(Ordering::SeqCst), 0);
+
+    let after_remote = failing_suite.run_remote(v, &ctx).await;
+    assert!(!after_remote.passed);
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(gl_calls.load(Ordering::SeqCst), 0);
+}
+
+/// T-18a: `check_risk` de un verificador remoto (`github_checks` y `gitlab_checks`) se evalúa en
+/// la fase local para fallar antes de escanear o publicar, sin consultar la forja.
+#[tokio::test]
+async fn remote_check_risk_fails_during_local_phase_without_calling_ci() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = sandbox(dir.path());
+    let head = Some(SHA.to_owned());
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &head,
+        base_pins: &BasePins::new(),
+    };
+    let gh_calls = Arc::new(AtomicUsize::new(0));
+    let gl_calls = Arc::new(AtomicUsize::new(0));
+    let suite_deps = deps_with_sources(
+        Arc::new(CountingChecks {
+            calls: Arc::clone(&gh_calls),
+            runs: green_check_runs(),
+            notify_first: None,
+        }),
+        Arc::new(CountingChecks {
+            calls: Arc::clone(&gl_calls),
+            runs: green_check_runs(),
+            notify_first: None,
+        }),
+        Duration::from_millis(20),
+    );
+    let specs = vec![
+        command("tests", "true"),
+        VerifierSpec::GithubChecks {
+            name: "gh-ci".into(),
+            repo: "acme/api".into(),
+            required_checks: Vec::new(),
+            timeout_secs: Some(5),
+        },
+        VerifierSpec::GitlabChecks {
+            name: "gl-ci".into(),
+            repo: "acme/api".into(),
+            required_jobs: Vec::new(),
+            timeout_secs: Some(5),
+        },
+    ];
+    let suite = Suite::from_specs(&specs, &suite_deps).with_risk(ak_domain::RiskClass::R2);
+    let local = suite.run_local(&RunOutcome::Completed, &ctx).await;
+    assert!(!local.passed, "{local:?}");
+    assert_eq!(
+        local.reasons(),
+        vec![FailReason::Unverifiable, FailReason::Unverifiable]
+    );
+    assert_eq!(local.checks[0].name, "tests");
+    assert!(local.checks[0].passed);
+    assert_eq!(local.checks[1].name, "gh-ci");
+    assert_eq!(local.checks[1].evidence["error"], "required_checks_missing");
+    assert_eq!(local.checks[2].name, "gl-ci");
+    assert_eq!(local.checks[2].evidence["error"], "required_checks_missing");
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(gl_calls.load(Ordering::SeqCst), 0);
+}
+
+/// T-18a: las obligaciones de la política pueden cubrirse con un verificador remoto; una
+/// obligación sin cubrir falla en la fase local y nunca consulta el CI.
+#[tokio::test]
+async fn policy_obligation_can_be_fulfilled_by_a_remote_verifier() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = sandbox(dir.path());
+    let head = Some(SHA.to_owned());
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &head,
+        base_pins: &BasePins::new(),
+    };
+    let gh_calls = Arc::new(AtomicUsize::new(0));
+    let suite_deps = deps_with_sources(
+        Arc::new(CountingChecks {
+            calls: Arc::clone(&gh_calls),
+            runs: green_check_runs(),
+            notify_first: None,
+        }),
+        Arc::new(CountingChecks {
+            calls: Arc::new(AtomicUsize::new(0)),
+            runs: Vec::new(),
+            notify_first: None,
+        }),
+        Duration::from_millis(20),
+    );
+    let specs = vec![
+        command("tests", "true"),
+        VerifierSpec::GithubChecks {
+            name: "ci".into(),
+            repo: "acme/api".into(),
+            required_checks: Vec::new(),
+            timeout_secs: Some(5),
+        },
+    ];
+    let covered = Suite::from_specs(&specs, &suite_deps)
+        .with_obligations(vec!["github_checks".into(), "ci".into()]);
+    let local = covered.run_local(&RunOutcome::Completed, &ctx).await;
+    assert!(local.passed, "{local:?}");
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 0);
+    let combined = covered.run_remote(local, &ctx).await;
+    assert!(combined.passed, "{combined:?}");
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 1);
+
+    gh_calls.store(0, Ordering::SeqCst);
+    let missing = Suite::from_specs(&specs, &suite_deps).with_obligations(vec!["canary".into()]);
+    let v = missing.run(&RunOutcome::Completed, &ctx).await;
+    assert!(!v.passed);
+    assert_eq!(v.reasons(), vec![FailReason::UnfulfilledObligation]);
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 0);
+}
+
+/// Fuente de `HeadRef` que registra el orden exacto de cada llamada (`head_ref` vs
+/// `pushed_commits`) y entrega un push tardío recién en la segunda mirada (T-18a).
+struct TracingHeadRef {
+    head_sha: String,
+    late_push: String,
+    log: std::sync::Mutex<Vec<&'static str>>,
+    pushed_calls: AtomicUsize,
+}
+
+impl ak_verifiers::HeadRefSource for TracingHeadRef {
+    fn head_ref<'a>(
+        &'a self,
+        _forge: ak_verifiers::Forge,
+        _repo: &'a str,
+    ) -> ak_verifiers::BoxFuture<'a, Result<ak_verifiers::HeadRef, String>> {
+        self.log.lock().unwrap().push("head_ref");
+        let sha = self.head_sha.clone();
+        Box::pin(async move { Ok(ak_verifiers::HeadRef::Pushed(sha)) })
+    }
+
+    fn pushed_commits<'a>(
+        &'a self,
+        _repo: Option<&'a str>,
+    ) -> ak_verifiers::BoxFuture<'a, Result<Vec<String>, String>> {
+        self.log.lock().unwrap().push("pushed_commits");
+        let n = self.pushed_calls.fetch_add(1, Ordering::SeqCst);
+        let commits = if n == 0 {
+            Vec::new()
+        } else {
+            vec![self.late_push.clone()]
+        };
+        Box::pin(async move { Ok(commits) })
+    }
+}
+
+/// T-18a: la segunda mirada (`recheck`) corre una sola vez al final de la última fase y en el
+/// orden CI → `diff`; sin remotos, corre una sola vez al final de la fase local.
+#[tokio::test]
+async fn recheck_runs_once_at_end_of_last_phase_in_ci_then_diff_order() {
+    let dir = base_repo();
+    let repo = dir.path();
+    let diff_spec = VerifierSpec::Diff {
+        name: "diff".into(),
+        dir: ".".into(),
+        base: "main".into(),
+        forbidden_paths: vec!["infra/prod/".into()],
+        max_files: None,
+        max_changed_lines: None,
+        max_changed_bytes: None,
+        repo: Some("acme/api".into()),
+        timeout_secs: Some(10),
+    };
+    let pins = pin(&diff_spec, repo).await;
+    // Commit prohibido en otra rama (para simular un push tardío que el agente ocultó de HEAD).
+    git(repo, &["checkout", "-q", "-b", "tardio"]);
+    write(repo, "infra/prod/main.tf", "recurso = 1\n");
+    git(repo, &["add", "infra/prod/main.tf"]);
+    git(repo, &["commit", "-q", "-m", "tardio"]);
+    let late_sha = git_out(repo, &["rev-parse", "HEAD"]);
+    git(repo, &["checkout", "-q", "main"]);
+
+    let exec = sandbox(repo);
+    let suite_deps = deps_with_sources(
+        Arc::new(CountingChecks {
+            calls: Arc::new(AtomicUsize::new(0)),
+            runs: green_check_runs(),
+            notify_first: None,
+        }),
+        Arc::new(CountingChecks {
+            calls: Arc::new(AtomicUsize::new(0)),
+            runs: Vec::new(),
+            notify_first: None,
+        }),
+        Duration::from_millis(20),
+    );
+
+    // Con verificador remoto: `run_local` NO corre `recheck`; `run_remote` corre `recheck` una
+    // vez con CI (`head_ref`) antes que `diff` (`pushed_commits`), y el `diff` atrapa el push.
+    let tracer = TracingHeadRef {
+        head_sha: late_sha.clone(),
+        late_push: late_sha.clone(),
+        log: std::sync::Mutex::new(Vec::new()),
+        pushed_calls: AtomicUsize::new(0),
+    };
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &tracer,
+        base_pins: &pins,
+    };
+    let specs = vec![
+        diff_spec.clone(),
+        VerifierSpec::GithubChecks {
+            name: "ci".into(),
+            repo: "acme/api".into(),
+            required_checks: Vec::new(),
+            timeout_secs: Some(5),
+        },
+    ];
+    let suite = Suite::from_specs(&specs, &suite_deps);
+    let local = suite.run_local(&RunOutcome::Completed, &ctx).await;
+    assert!(local.passed, "{local:?}");
+    assert_eq!(*tracer.log.lock().unwrap(), vec!["pushed_commits"]);
+
+    let combined = suite.run_remote(local, &ctx).await;
+    assert!(!combined.passed, "{combined:?}");
+    assert_eq!(combined.reasons(), vec![FailReason::ForbiddenPath]);
+    // Secuencia:
+    // 1. `diff.verify` -> `pushed_commits`
+    // 2. `ci.verify` -> `head_ref`
+    // 3. `ci.recheck` -> `head_ref` (primero CI)
+    // 4. `diff.recheck` -> `pushed_commits` (detecta push nuevo) + `diff.verify` (`pushed_commits`)
+    //    + revalidación (`pushed_commits`)
+    let log = tracer.log.lock().unwrap().clone();
+    assert_eq!(log[0], "pushed_commits");
+    assert_eq!(log[1], "head_ref");
+    assert_eq!(log[2], "head_ref");
+    assert_eq!(log[3], "pushed_commits");
+
+    // Sin verificador remoto: `run_local` corre `diff` y su `recheck` una sola vez.
+    let local_tracer = TracingHeadRef {
+        head_sha: late_sha.clone(),
+        late_push: late_sha,
+        log: std::sync::Mutex::new(Vec::new()),
+        pushed_calls: AtomicUsize::new(0),
+    };
+    let local_ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &local_tracer,
+        base_pins: &pins,
+    };
+    let local_suite = Suite::from_specs(&[diff_spec], &suite_deps);
+    let v = local_suite
+        .run_local(&RunOutcome::Completed, &local_ctx)
+        .await;
+    assert!(!v.passed, "{v:?}");
+    assert_eq!(v.reasons(), vec![FailReason::ForbiddenPath]);
+}
+
+/// T-18a: redacción de secretos y tope `MAX_VERDICT_BYTES` sobre el veredicto combinado entre
+/// fase local, checks intermedios del worker y fase remota.
+#[tokio::test]
+async fn combined_verdict_redacts_secrets_and_bounds_size_across_phases() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = sandbox(dir.path());
+    let head = Some(SHA.to_owned());
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &head,
+        base_pins: &BasePins::new(),
+    };
+    let leaky_check_name = format!("ci-con-{SECRET}-y-{}", "x".repeat(30_000));
+    let suite_deps = deps_with_sources(
+        Arc::new(CountingChecks {
+            calls: Arc::new(AtomicUsize::new(0)),
+            runs: vec![ak_verifiers::CheckRun {
+                name: leaky_check_name,
+                status: "completed".into(),
+                conclusion: Some("failure".into()),
+                app: Some(ak_verifiers::CheckApp { id: CI_APP }),
+            }],
+            notify_first: None,
+        }),
+        Arc::new(CountingChecks {
+            calls: Arc::new(AtomicUsize::new(0)),
+            runs: Vec::new(),
+            notify_first: None,
+        }),
+        Duration::from_millis(20),
+    );
+    let specs = vec![
+        command("local", &format!("echo '{SECRET}'")),
+        VerifierSpec::GithubChecks {
+            name: "ci".into(),
+            repo: "acme/api".into(),
+            required_checks: Vec::new(),
+            timeout_secs: Some(5),
+        },
+    ];
+    let suite = Suite::from_specs(&specs, &suite_deps);
+    let local = suite.run_local(&RunOutcome::Completed, &ctx).await;
+    assert!(local.passed, "{local:?}");
+    assert!(!local.to_json().to_string().contains(SECRET));
+
+    // Simula un check intermedio grande (como `secret_scan`/`publish`) antes de `run_remote`.
+    let mid = local.with_check(ak_verifiers::CheckResult::pass(
+        "publish",
+        "publish",
+        serde_json::json!({ "pad": "p".repeat(30_000) }),
+    ));
+    let combined = suite.run_remote(mid, &ctx).await;
+    assert!(!combined.passed);
+    assert_eq!(combined.reasons(), vec![FailReason::CiFailed]);
+    let json = combined.to_json().to_string();
+    assert!(
+        !json.contains(SECRET),
+        "secreto filtrado en el veredicto combinado"
+    );
+    assert!(
+        json.len() <= ak_verifiers::MAX_VERDICT_BYTES,
+        "veredicto superó MAX_VERDICT_BYTES: {} > {}",
+        json.len(),
+        ak_verifiers::MAX_VERDICT_BYTES
+    );
+}
+
+/// T-18a: cancelar entre fase local y fase remota (o en medio de la espera del CI) corta sin
+/// esperar el intervalo de sondeo ni el timeout.
+#[tokio::test]
+async fn cancellation_between_phases_and_mid_ci_poll_stops_remote_verifiers() {
+    let dir = tempfile::tempdir().unwrap();
+    let head = Some(SHA.to_owned());
+
+    // 1. Corte entre `run_local` y `run_remote`: cero consultas al CI.
+    let cancel = ak_drivers::CancelFlag::new();
+    let exec = sandbox(dir.path()).with_cancel(cancel.clone());
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &head,
+        base_pins: &BasePins::new(),
+    };
+    let gh_calls = Arc::new(AtomicUsize::new(0));
+    let suite_deps = deps_with_sources(
+        Arc::new(CountingChecks {
+            calls: Arc::clone(&gh_calls),
+            runs: green_check_runs(),
+            notify_first: None,
+        }),
+        Arc::new(CountingChecks {
+            calls: Arc::new(AtomicUsize::new(0)),
+            runs: Vec::new(),
+            notify_first: None,
+        }),
+        Duration::from_secs(30),
+    );
+    let specs = vec![
+        command("tests", "true"),
+        VerifierSpec::GithubChecks {
+            name: "ci".into(),
+            repo: "acme/api".into(),
+            required_checks: Vec::new(),
+            timeout_secs: Some(60),
+        },
+    ];
+    let suite = Suite::from_specs(&specs, &suite_deps);
+    let local = suite.run_local(&RunOutcome::Completed, &ctx).await;
+    assert!(local.passed);
+    cancel.cancel();
+    let combined = suite.run_remote(local, &ctx).await;
+    assert!(!combined.passed);
+    assert_eq!(combined.reasons(), vec![FailReason::VerificationLost]);
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Corte en medio de la espera del CI (intervalo 30 s) disparado desde el hito de la
+    //    primera consulta: corta enseguida sin esperar los 30 s.
+    let cancel2 = ak_drivers::CancelFlag::new();
+    let exec2 = sandbox(dir.path()).with_cancel(cancel2.clone());
+    let ctx2 = VerifyContext {
+        sandbox: &exec2,
+        head_ref: &head,
+        base_pins: &BasePins::new(),
+    };
+    let first_hit = Arc::new(tokio::sync::Notify::new());
+    let pending_deps = deps_with_sources(
+        Arc::new(CountingChecks {
+            calls: Arc::new(AtomicUsize::new(0)),
+            runs: vec![ak_verifiers::CheckRun {
+                name: "build".into(),
+                status: "in_progress".into(),
+                conclusion: None,
+                app: Some(ak_verifiers::CheckApp { id: CI_APP }),
+            }],
+            notify_first: Some(Arc::clone(&first_hit)),
+        }),
+        Arc::new(CountingChecks {
+            calls: Arc::new(AtomicUsize::new(0)),
+            runs: Vec::new(),
+            notify_first: None,
+        }),
+        Duration::from_secs(30),
+    );
+    let pending_suite = Suite::from_specs(&specs, &pending_deps);
+    let local2 = pending_suite.run_local(&RunOutcome::Completed, &ctx2).await;
+    assert!(local2.passed);
+    let trigger = tokio::spawn(async move {
+        first_hit.notified().await;
+        cancel2.cancel();
+    });
+    let started = Instant::now();
+    let combined2 = pending_suite.run_remote(local2, &ctx2).await;
+    trigger.await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5), "{combined2:?}");
+    assert!(!combined2.passed);
+    assert_eq!(combined2.reasons(), vec![FailReason::VerificationLost]);
+}
+
+/// T-18a (H1, H3): suite solo con verificadores remotos (camino feliz y cortada antes de
+/// `run_local`). También comprueba que `check_risk` de remotos se evalúa incluso con corte.
+#[tokio::test]
+async fn remote_only_suite_happy_path_and_cancelled_before_local_phase() {
+    let dir = tempfile::tempdir().unwrap();
+    let head = Some(SHA.to_owned());
+    let gh_calls = Arc::new(AtomicUsize::new(0));
+    let suite_deps = deps_with_sources(
+        Arc::new(CountingChecks {
+            calls: Arc::clone(&gh_calls),
+            runs: green_check_runs(),
+            notify_first: None,
+        }),
+        Arc::new(CountingChecks {
+            calls: Arc::new(AtomicUsize::new(0)),
+            runs: Vec::new(),
+            notify_first: None,
+        }),
+        Duration::from_millis(20),
+    );
+    let specs = vec![VerifierSpec::GithubChecks {
+        name: "ci".into(),
+        repo: "acme/api".into(),
+        required_checks: Vec::new(),
+        timeout_secs: Some(5),
+    }];
+    let suite = Suite::from_specs(&specs, &suite_deps);
+    assert!(suite.has_remote());
+
+    // 1. Camino feliz: `run_local` pasa sin consultar CI; `run_remote` consulta una vez y pasa.
+    let exec = sandbox(dir.path());
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &head,
+        base_pins: &BasePins::new(),
+    };
+    let local = suite.run_local(&RunOutcome::Completed, &ctx).await;
+    assert!(local.passed, "{local:?}");
+    assert!(local.checks.is_empty());
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 0);
+
+    let combined = suite.run_remote(local, &ctx).await;
+    assert!(combined.passed, "{combined:?}");
+    assert_eq!(combined.checks.len(), 1);
+    assert_eq!(combined.checks[0].name, "ci");
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Cortada antes de entrar a `run_local`: nunca sale en verde, lleva `VerificationLost`
+    //    y no consulta el CI.
+    gh_calls.store(0, Ordering::SeqCst);
+    let cancel = ak_drivers::CancelFlag::new();
+    cancel.cancel();
+    let exec_cancelled = sandbox(dir.path()).with_cancel(cancel.clone());
+    let ctx_cancelled = VerifyContext {
+        sandbox: &exec_cancelled,
+        head_ref: &head,
+        base_pins: &BasePins::new(),
+    };
+    let cut_local = suite
+        .run_local(&RunOutcome::Completed, &ctx_cancelled)
+        .await;
+    assert!(
+        !cut_local.passed,
+        "una suite cortada nunca sale en verde: {cut_local:?}"
+    );
+    assert_eq!(cut_local.reasons(), vec![FailReason::VerificationLost]);
+    assert_eq!(cut_local.checks[0].name, "ci");
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 0);
+
+    // 3. `check_risk` es puro: se evalúa para remotos en `run_local` aun con el sandbox cortado.
+    let r2_suite = Suite::from_specs(&specs, &suite_deps).with_risk(ak_domain::RiskClass::R2);
+    let r2_cut = r2_suite
+        .run_local(&RunOutcome::Completed, &ctx_cancelled)
+        .await;
+    assert!(!r2_cut.passed, "{r2_cut:?}");
+    assert_eq!(r2_cut.reasons(), vec![FailReason::Unverifiable]);
+    assert_eq!(
+        r2_cut.checks[0].evidence["error"],
+        "required_checks_missing"
+    );
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 0);
+}
+
+/// Fuente de `HeadRef` que activa `cancel` en la llamada indicada (hito determinista para probar
+/// el corte justo antes o durante `run_rechecks`, T-18a H1).
+struct CancellingHeadRef {
+    sha: String,
+    cancel: ak_drivers::CancelFlag,
+    cancel_on_pushed_call: Option<usize>,
+    pushed_calls: AtomicUsize,
+}
+
+impl ak_verifiers::HeadRefSource for CancellingHeadRef {
+    fn head_ref<'a>(
+        &'a self,
+        _forge: ak_verifiers::Forge,
+        _repo: &'a str,
+    ) -> ak_verifiers::BoxFuture<'a, Result<ak_verifiers::HeadRef, String>> {
+        let sha = self.sha.clone();
+        Box::pin(async move { Ok(ak_verifiers::HeadRef::Pushed(sha)) })
+    }
+
+    fn pushed_commits<'a>(
+        &'a self,
+        _repo: Option<&'a str>,
+    ) -> ak_verifiers::BoxFuture<'a, Result<Vec<String>, String>> {
+        let n = self.pushed_calls.fetch_add(1, Ordering::SeqCst);
+        if self.cancel_on_pushed_call == Some(n) {
+            self.cancel.cancel();
+        }
+        Box::pin(async move { Ok(Vec::new()) })
+    }
+}
+
+/// Fuente de CI que activa `cancel` al devolver verde en su primera consulta, para que el corte
+/// caiga exactamente entre la primera pasada y la segunda mirada (`run_rechecks`, T-18a H1).
+struct CancellingChecks {
+    cancel: ak_drivers::CancelFlag,
+    runs: Vec<ak_verifiers::CheckRun>,
+}
+
+impl ak_verifiers::ChecksSource for CancellingChecks {
+    fn check_runs<'a>(
+        &'a self,
+        _repo: &'a str,
+        _sha: &'a str,
+    ) -> ak_verifiers::BoxFuture<'a, Result<Vec<ak_verifiers::CheckRun>, String>> {
+        self.cancel.cancel();
+        let runs = self.runs.clone();
+        Box::pin(async move { Ok(runs) })
+    }
+}
+
+/// T-18a (H1): un corte justo antes o durante la segunda mirada (`run_rechecks`) nunca conserva
+/// el `pass` de la primera pasada; todo verificador sin segunda mirada sale con
+/// `FailReason::VerificationLost`.
+#[tokio::test]
+async fn cancellation_before_or_during_recheck_never_returns_green() {
+    let dir = base_repo();
+    let repo = dir.path();
+    let diff_spec = VerifierSpec::Diff {
+        name: "diff".into(),
+        dir: ".".into(),
+        base: "main".into(),
+        forbidden_paths: vec!["infra/prod/".into()],
+        max_files: None,
+        max_changed_lines: None,
+        max_changed_bytes: None,
+        repo: Some("acme/api".into()),
+        timeout_secs: Some(10),
+    };
+    let pins = pin(&diff_spec, repo).await;
+
+    // 1. Suite solo local con `diff`: la fuente de commits activa `cancel` en la segunda consulta
+    //    (justo al entrar a `diff.recheck`), tras haber pasado la primera pasada.
+    let cancel_local = ak_drivers::CancelFlag::new();
+    let exec_local = sandbox(repo).with_cancel(cancel_local.clone());
+    let head_local = CancellingHeadRef {
+        sha: SHA.to_owned(),
+        cancel: cancel_local,
+        cancel_on_pushed_call: Some(1),
+        pushed_calls: AtomicUsize::new(0),
+    };
+    let ctx_local = VerifyContext {
+        sandbox: &exec_local,
+        head_ref: &head_local,
+        base_pins: &pins,
+    };
+    let local_suite = Suite::from_specs(
+        std::slice::from_ref(&diff_spec),
+        &deps("http://127.0.0.1:9"),
+    );
+    let v_local = local_suite
+        .run_local(&RunOutcome::Completed, &ctx_local)
+        .await;
+    assert!(
+        !v_local.passed,
+        "un corte durante la segunda mirada local nunca puede salir en verde: {v_local:?}"
+    );
+    assert_eq!(v_local.reasons(), vec![FailReason::VerificationLost]);
+    assert_eq!(v_local.checks[0].name, "diff");
+
+    // 2. Suite con `diff` + `github_checks`: el CI devuelve verde y activa `cancel` en ese hito,
+    //    justo antes de `run_rechecks`. Ni `diff` ni `ci` pueden quedar en verde.
+    let cancel_remote = ak_drivers::CancelFlag::new();
+    let exec_remote = sandbox(repo).with_cancel(cancel_remote.clone());
+    let head_remote = CancellingHeadRef {
+        sha: SHA.to_owned(),
+        cancel: cancel_remote.clone(),
+        cancel_on_pushed_call: None,
+        pushed_calls: AtomicUsize::new(0),
+    };
+    let ctx_remote = VerifyContext {
+        sandbox: &exec_remote,
+        head_ref: &head_remote,
+        base_pins: &pins,
+    };
+    let remote_deps = deps_with_sources(
+        Arc::new(CancellingChecks {
+            cancel: cancel_remote,
+            runs: green_check_runs(),
+        }),
+        Arc::new(CountingChecks {
+            calls: Arc::new(AtomicUsize::new(0)),
+            runs: Vec::new(),
+            notify_first: None,
+        }),
+        Duration::from_millis(20),
+    );
+    let specs = vec![
+        diff_spec,
+        VerifierSpec::GithubChecks {
+            name: "ci".into(),
+            repo: "acme/api".into(),
+            required_checks: Vec::new(),
+            timeout_secs: Some(5),
+        },
+    ];
+    let remote_suite = Suite::from_specs(&specs, &remote_deps);
+    let local_ok = remote_suite
+        .run_local(&RunOutcome::Completed, &ctx_remote)
+        .await;
+    assert!(local_ok.passed, "{local_ok:?}");
+
+    let v_remote = remote_suite.run_remote(local_ok, &ctx_remote).await;
+    assert!(
+        !v_remote.passed,
+        "un corte antes de la segunda mirada remota nunca puede salir en verde: {v_remote:?}"
+    );
+    assert_eq!(
+        v_remote.reasons(),
+        vec![FailReason::VerificationLost, FailReason::VerificationLost]
+    );
 }

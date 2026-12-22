@@ -30,7 +30,9 @@ pub(crate) struct Client {
 
 impl Client {
     pub(crate) fn new(base_url: &str, user_agent: &str) -> Result<Self, String> {
+        crate::forge::validate_base_url(base_url)?;
         let client = reqwest::Client::builder()
+            .no_proxy()
             .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(user_agent)
@@ -226,5 +228,17 @@ mod tests {
         assert_eq!(job("created", false).conclusion, None);
         assert!(job("success", false).app.is_none());
         assert_eq!(project_id("acme/payments/api"), "acme%2Fpayments%2Fapi");
+    }
+
+    #[test]
+    fn gitlab_api_validates_base_url_without_leaking_credentials() {
+        assert!(GitlabApi::new("https://gitlab.com/api/v4", None).is_ok());
+        assert!(GitlabApi::new("http://127.0.0.1:8080/api/v4", None).is_ok());
+        assert!(GitlabApi::new("http://gitlab.com/api/v4", None).is_err());
+        let bad = "https://usuario-secreto:clave-secreta-123@gitlab.com/api/v4";
+        let err = GitlabApi::new(bad, None).err().unwrap();
+        for leaked in [bad, "usuario-secreto", "clave-secreta-123"] {
+            assert!(!err.contains(leaked), "error filtró {leaked}: {err}");
+        }
     }
 }

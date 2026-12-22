@@ -2363,3 +2363,11 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: todo cliente HTTP de la plataforma que envíe credenciales debe construirse con `.no_proxy()`, `.redirect(Policy::none())` y una URL base validada (`https://` o `http://` solo a loopback, sin `@`, `?`, `#`, espacios ni controles), y cuando el token pertenece a un recurso con origen propio (como un repo) verificar la correspondencia de hosts tanto al arrancar como antes de enviar el token.
 - Trigger: cualquier cliente `reqwest` nuevo o extendido que envíe headers `Authorization` o tokens en el host.
 - Aplicaciones: 1 (T-17b ronda 2, H1/H2: `ak_verifiers::forge::{validate_base_url, api_host_matches_origin, GithubForge::new}` y `ak_worker::check_publish_forge_hosts`)
+
+
+### L-1020 · Una API que devuelve un veredicto falla cerrado por sí sola ante cancelación, sin depender de que el llamador revise la bandera de corte · 2026-12-21 · estado: ACTIVA
+- Síntoma: una `Suite` solo con verificadores remotos cortada antes de `run_local` devolvía `Verdict { passed: true, checks: [] }`, `run_rechecks` salteaba con `continue` los verificadores cuando el sandbox estaba cortado conservando el `pass` de la primera pasada, y en el worker una pérdida de lease entre fases dejaba `report.verdict` en verde aunque la fase remota nunca corrió.
+- Causa raíz: se confiaba en que el llamador (`Worker::run_job`) revisara las banderas de corte después de recibir el `Verdict`, en lugar de hacer que `Suite` y el propio `RunReport` garanticen por construcción que un corte nunca produce `passed: true`.
+- Regla: toda API pública que calcula o ensambla un `Verdict` debe fallar cerrado por sí sola cuando el contexto está cancelado: marcar con `cancelled` (`FailReason::VerificationLost`) todo verificador que quedó sin correr o sin su segunda mirada, y garantizar con una guarda final que nunca devuelve `passed: true` si la bandera de corte está activa.
+- Trigger: cualquier cambio en `Suite` (`run_local`, `run_remote`, `run_rechecks`) o en la construcción de `RunReport::verdict` alrededor de `CancelFlag`/lease/parada.
+- Aplicaciones: 1 (T-18a ronda 2, H1: `crates/verifiers/src/lib.rs`, `crates/ak-worker/src/lib.rs`, `crates/verifiers/tests/suite.rs` y `crates/ak-worker/tests/two_phase_verify.rs`)

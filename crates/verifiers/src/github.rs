@@ -11,7 +11,7 @@ use ak_domain::RiskClass;
 use serde::Deserialize;
 
 use crate::spec::RequiredCheck;
-use crate::{BoxFuture, CheckResult, FailReason, Forge, Verifier, VerifyContext};
+use crate::{BoxFuture, CheckResult, FailReason, Forge, Verifier, VerifyContext, VerifyPhase};
 
 /// Tope del cuerpo de una respuesta (100 check runs entran holgados).
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -65,7 +65,9 @@ pub struct GithubApi {
 
 impl GithubApi {
     pub fn new(base_url: &str, token: Option<String>) -> Result<Self, String> {
+        crate::forge::validate_base_url(base_url)?;
         let client = reqwest::Client::builder()
+            .no_proxy()
             .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .user_agent("agentkernel-verifiers")
@@ -278,6 +280,10 @@ impl Verifier for ForgeChecks {
         self.forge.checks_kind()
     }
 
+    fn phase(&self) -> VerifyPhase {
+        VerifyPhase::Remote
+    }
+
     /// E8-S8: para un cambio R2 o más, basta un `success` no alcanza (un check rápido verde
     /// antes de que el CI encole el resto daba verde): el rol tiene que declarar los requeridos.
     fn check_risk(&self, risk: RiskClass) -> Option<CheckResult> {
@@ -291,6 +297,10 @@ impl Verifier for ForgeChecks {
                 }),
             )
         })
+    }
+
+    fn needs_recheck(&self) -> bool {
+        true
     }
 
     /// Antes de declarar verde se vuelve a consultar el push (E8-S8, D3): si cambió de commit o
@@ -425,7 +435,18 @@ impl Verifier for ForgeChecks {
                 if tokio::time::Instant::now() + self.poll_interval >= deadline {
                     break;
                 }
-                tokio::time::sleep(self.poll_interval).await;
+                // Espera cancelable en pasos cortos para cortar enseguida ante parada o pérdida de
+                // lease aunque `AK_CI_POLL_SECS` sea largo (T-18a).
+                let wake_at = tokio::time::Instant::now() + self.poll_interval;
+                while tokio::time::Instant::now() < wake_at {
+                    if ctx.sandbox.is_cancelled() {
+                        return crate::cancelled(&self.name, self.kind());
+                    }
+                    let step = wake_at
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .min(Duration::from_millis(50));
+                    tokio::time::sleep(step).await;
+                }
             }
             let Some(sha) = sha else {
                 return self.fail(
@@ -568,5 +589,17 @@ mod tests {
         let mut forged_red = forged;
         forged_red.conclusion = Some("failure".into());
         assert!(matches!(assess(&[forged_red], &required), Ci::Red(_)));
+    }
+
+    #[test]
+    fn github_api_validates_base_url_without_leaking_credentials() {
+        assert!(GithubApi::new("https://api.github.com", None).is_ok());
+        assert!(GithubApi::new("http://127.0.0.1:8080", None).is_ok());
+        assert!(GithubApi::new("http://api.github.com", None).is_err());
+        let bad = "https://usuario-secreto:clave-secreta-123@api.github.com";
+        let err = GithubApi::new(bad, None).err().unwrap();
+        for leaked in [bad, "usuario-secreto", "clave-secreta-123"] {
+            assert!(!err.contains(leaked), "error filtró {leaked}: {err}");
+        }
     }
 }
