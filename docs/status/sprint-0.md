@@ -969,4 +969,13 @@ El análisis original del 2026-10-05 sigue abajo como referencia.
   - `LEARNINGS.md`: L-1020. Decisiones anotadas en H64.
   - Observaciones sin tarea: los clientes de Prometheus y de Loki siguen sin validar su URL ni ignorar el proxy; la segunda mirada depende de que cada verificador declare aparte que la necesita (`needs_recheck`), y uno futuro que lo olvide la perdería en silencio.
   - 25 tests nuevos. Validación del coordinador: lint y lint-arch en verde, `just test` 1545 pasados, 0 fallados, 47 ignorados; `just test-sandbox` 46 pasados, 0 fallados; cinco binarios con carreras en bucle sin fallas.
-- **Etapa 3, lo que sigue:** T-18b (el CI verifica el commit publicado), T-18c (el issue espera el desenlace de su PR; primero el diseño), T-19 (repos permitidos en el ingress).
+- **T-18b, el CI verifica el commit publicado (Gemini 4 Neon medio en dos rondas; validó el coordinador con una segunda mirada de Gemini 4 Carbon; 2026-12-22):** commits `69a3475`, `cefed97`, `0e84d7c` y `09d0385`, merge `f9825ce`.
+  - Qué es: en un repo que publica la plataforma, el CI de la forja verifica exactamente `runs.published_commit` de la corrida, sin depender de ventanas ni de avisos de `push`. Si la corrida no publicó nada, el CI falla enseguida (`not_published`) en vez de esperar su tope.
+  - Un `push` de la plataforma ya no cuenta como push del agente: ni vuelve ambiguo el CI de una corrida vecina ni rompe la segunda mirada del `diff`. La exención vale solo en el repo donde se publicó. Los pushes que haga el agente con una credencial propia se siguen comparando.
+  - Los nombres `dueño/repo` se comparan sin distinguir mayúsculas, y el worker rechaza al arrancar un rol cuyo verificador nombra un repo del registro con otra capitalización.
+  - Merge autónomo: el pedido nace atado al PR que abrió la plataforma, y el merger solo considera PR cuya cabeza está en el mismo repo (un PR desde un fork con el mismo commit ya no lo confunde ni lo bloquea). Probado de punta a punta sobre un repo gestionado.
+  - Hallazgos de la validación, corregidos en la segunda ronda: la exención era por tenant y no por repo; una diferencia de mayúsculas desactivaba la regla nueva sin avisar; el merger podía adoptar un PR ajeno con la misma cabeza; pocos reintentos al registrar el commit publicado; un test que no probaba lo que decía.
+  - Sin archivos protegidos ni migraciones. `LEARNINGS.md`: L-1021. Decisiones y bordes anotados en H65.
+  - 16 tests nuevos entre las dos rondas. Validación del coordinador: lint y lint-arch en verde, `just test` 1561 pasados, 0 fallados, 47 ignorados; `just test-sandbox` 46 pasados, 0 fallados; cinco binarios con carreras en bucle sin fallas.
+  - Observación sin tarea: falta un índice sobre el commit publicado en `runs`; con el volumen actual no hace falta.
+- **Etapa 3, lo que sigue:** T-18c (el issue espera el desenlace de su PR; primero el diseño, ADR-0077), T-19 (repos permitidos en el ingress).
