@@ -1262,6 +1262,38 @@ async fn policy_check_decides_locally_and_fast() {
     .expect(EXIT_USAGE);
 }
 
+/// H17 (T-22): `akctl policy check` niega la CLI anidada con código 4 (deny) y motivo `nested_cli`.
+#[tokio::test]
+async fn policy_check_denies_nested_cli() {
+    let dir = format!("{}/../../policies", env!("CARGO_MANIFEST_DIR"));
+    let env = [("AK_POLICIES_DIR", dir)];
+    let args = [
+        "policy",
+        "check",
+        "--role",
+        "dev",
+        "--env",
+        "dev",
+        "--tool",
+        "Bash",
+        "--input",
+        r#"{"command":"claude --version"}"#,
+    ];
+    assert_eq!(EXIT_FORBIDDEN, 4);
+    let run = akctl(&env, &args).await;
+    let out = run.expect(EXIT_FORBIDDEN);
+    assert!(out.stdout.contains("nested_cli"), "{}", out.stdout);
+
+    let mut json_args = args.to_vec();
+    json_args.push("--json");
+    let run = akctl(&env, &json_args).await;
+    let out = run.expect(EXIT_FORBIDDEN);
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["decision"].as_str(), Some("deny"));
+    assert_eq!(v["reason"].as_str(), Some("nested_cli"));
+    assert_eq!(v["risk"].as_str(), Some("R3"));
+}
+
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn key_create_and_revoke_need_the_admin_role(test_pool: PgPool) {
     let pool = own_pool(test_pool).await;

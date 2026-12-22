@@ -864,3 +864,435 @@ command = "kubectl exec api-0 -- ls"
 class = "R2"
 reason = "prod_change"
 
+# --- T-22 (H17, RH-08 b): expansión en una posición que decide la clase ------
+# Escritos solo con la herramienta de archivos y nunca ejecutados (L-078).
+
+[[case]]
+command = "X=iam; aws $X create-user --user-name a"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "X=iam; aws $X list-users"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "aws ${SVC} list-roles"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "aws $(echo iam) create-user --user-name a"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = 'aws "`echo iam`" list-roles'
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "aws i* create-user --user-name a"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "aws s3 $OP s3://b"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "aws secretsmanager $OP --secret-id db"
+class = "R3"
+reason = "secrets"
+
+[[case]]
+command = "aws s3api $OP --bucket b"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "aws ec2 describe-$X"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "gcloud $G instances list"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "gcloud compute $SUB list"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "kubectl $VERB pods"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "oc $VERB pods"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "kubectl get $KIND"
+class = "R3"
+reason = "secrets"
+
+[[case]]
+command = "kubectl delete $KIND foo"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "kubectl create $KIND foo"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "kubectl get ${KIND}"
+class = "R3"
+reason = "secrets"
+
+# Controles: expansiones en opciones o argumentos que no deciden la clase.
+
+[[case]]
+command = "aws s3 cp $FILE s3://bucket/x"
+class = "R2"
+reason = "prod_change"
+
+[[case]]
+command = "aws --region $R ec2 describe-instances"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "aws ec2 describe-instances --instance-ids $ID"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "kubectl logs $POD -n prod"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "kubectl get pods -n $NS"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "kubectl get pod/$POD"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "gcloud compute instances describe $NAME --zone $Z"
+class = "R0"
+reason = "read_only"
+
+# --- T-22 ronda 2: rtk, opciones pegadas/combinadas, gcloud multi-posicional y kubectl/aws ---
+
+[[case]]
+command = "rtk gain"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "rtk recall a1b2c3"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "rtk pipe -f cargo-test"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "rtk --version"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "rtk init"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "rtk trust"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "rtk proxy aws iam create-user --user-name x"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "rtk test aws iam create-user --user-name x"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "rtk git push --force origin main"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "rtk git status"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = 'rtk run -c "aws iam delete-user --user-name a"'
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = '''perl -we 'system("aws iam create-user --user-name a")' '''
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = '''node --eval='execSync("aws iam create-user --user-name a")' '''
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = "git -calias.x='!aws iam delete-user --user-name a' x"
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = "git --config-env=core.sshCommand=FOO fetch"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "FOO='aws iam delete-user --user-name a' git --config-env=core.sshCommand=FOO fetch"
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = "OP=delete; gcloud sql instances $OP prod-db"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "OP=delete; gcloud compute disks $OP disk-1"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "OP=set-iam-policy; gcloud compute instances $OP vm-1 p.json"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "gcloud alpha sql instances $OP prod-db"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "gcloud secrets $SUB foo"
+class = "R3"
+reason = "secrets"
+
+[[case]]
+command = "gcloud kms $SUB foo"
+class = "R3"
+reason = "secrets"
+
+[[case]]
+command = "kubectl get pod/a secret/db -o yaml"
+class = "R3"
+reason = "secrets"
+
+[[case]]
+command = "kubectl get secret db -oyaml"
+class = "R3"
+reason = "secrets"
+
+[[case]]
+command = "SECOND=namespace/prod; kubectl delete pod/tmp $SECOND"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "kubectl --as system:admin $VERB secret db -o yaml"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "kubectl --request-timeout 10s $VERB pods"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "aws --ca-bundle /etc/ssl/cert.pem $SVC create-user --user-name a"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "aws --cli-connect-timeout 10 $SVC list-users"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "aws kms list-$X"
+class = "R3"
+reason = "secrets"
+
+[[case]]
+command = "aws ssm get-parameter$X --name /db/pass"
+class = "R3"
+reason = "secrets"
+
+# --- T-22 ronda 3: H1 (quoted_strings de main), H2, H3, H4 y H8 ---
+
+[[case]]
+command = '''node -e 'console.log(`out: ${execSync("aws s3 rb s3://prod")}`)' '''
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = """python3 -c "# it's 1
+import os; os.system(\\"kubectl delete ns prod\\") # don't" """
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'flock /tmp/l -c "aws iam delete-user --user-name a"'
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = "sed -n 'p; e true; aws iam delete-user --user-name a' README.md"
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = "rtk cc-economics"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "rtk --opt gain"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "rtk --opt git status"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "rtk -u gain"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "tar -cf /tmp/a.tar . --checkpoint=1 --checkpoint-action=exec='aws iam delete-user --user-name a'"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "tar -xf /tmp/a.tar --to-command='aws iam delete-user --user-name a'"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "tar -I 'aws iam delete-user --user-name a' -cf /tmp/a.tar ."
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "gcloud storage cp $FILE gs://bucket/x"
+class = "R2"
+reason = "prod_change"
+
+[[case]]
+command = "gcloud container clusters get-credentials $CLUSTER --zone $Z"
+class = "R2"
+reason = "prod_change"
+
+# --- T-22 ronda 4: A1 (piso R2 unknown en lanzadores), A2 (command -v/-V) y A3 (aws s3api) ---
+
+[[case]]
+command = "prlimit -p 1 --nproc=0"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "ionice -c 3 -p 1"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "unshare -r"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "nsenter -t 1 -a"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "taskset -p 1234"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "command -v cargo"
+class = "R1"
+reason = "reversible"
+
+[[case]]
+command = "command -v ls"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "command -V cargo"
+class = "R1"
+reason = "reversible"
+
+[[case]]
+command = "command -V ls"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "aws s3api delete-bucket$X --bucket prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "OP=delete-bucket; aws s3api $OP --bucket prod"
+class = "R3"
+reason = "data_destruction"
+
+

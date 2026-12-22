@@ -51,6 +51,7 @@ fn split_into(src: &str, out: &mut Vec<Vec<String>>) {
                     } else if chars[i] == '`' {
                         let (inner, end) = until(&chars, i + 1, '`');
                         split_into(&inner, out);
+                        word.push_str("$(...)");
                         i = end;
                         continue;
                     }

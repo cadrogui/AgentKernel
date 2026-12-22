@@ -9,7 +9,7 @@ use crate::{Classification, simple_commands};
 type C = Classification;
 
 /// Programas de solo lectura: ver archivos, procesos, red o texto.
-const READ_ONLY: &[&str] = &[
+pub(crate) const READ_ONLY: &[&str] = &[
     "ls",
     "cat",
     "head",
@@ -79,7 +79,6 @@ const READ_ONLY: &[&str] = &[
     "cd",
     "export",
     "env",
-    "rtk",
 ];
 
 /// Programas que cambian el workspace de la corrida (versionado o descartable). Nada que
@@ -91,7 +90,7 @@ const LOCAL_WRITE: &[&str] = &[
 ];
 
 /// Intérpretes: con código en línea o un script, lo que corren no se ve desde el comando.
-const INTERPRETERS: &[&str] = &[
+pub(crate) const INTERPRETERS: &[&str] = &[
     "python",
     "python3",
     "python2",
@@ -150,11 +149,19 @@ const SHELL_KEYWORDS: &[&str] = &["{", "}", "then", "do", "else", "elif", "!", "
 
 /// Envoltorios que no cambian el riesgo del comando que lanzan.
 const WRAPPERS: &[&str] = &[
-    "sudo", "time", "nohup", "nice", "command", "exec", "xargs", "stdbuf",
+    "sudo", "time", "nohup", "nice", "command", "exec", "xargs", "stdbuf", "setsid", "ionice",
+    "taskset", "chrt", "unshare", "nsenter", "prlimit", "builtin",
+];
+
+/// Lanzadores sumados en T-22 que en `main` no tenían regla (`R2 unknown`) y que sin comando
+/// envuelto pueden actuar sobre procesos, espacios de nombres o abrir un shell: en el clasificador
+/// imponen piso `R2 unknown` (A1). `flock` aplica el mismo piso en su rama de `classify_unwrapped`.
+const FLOOR_WRAPPERS: &[&str] = &[
+    "setsid", "ionice", "taskset", "chrt", "unshare", "nsenter", "prlimit", "builtin",
 ];
 
 /// Variables de entorno cuyo valor se ejecuta o se carga como código.
-const EXEC_ENV_VARS: &[&str] = &[
+pub(crate) const EXEC_ENV_VARS: &[&str] = &[
     "GIT_SSH_COMMAND",
     "GIT_SSH",
     "GIT_PAGER",
@@ -191,21 +198,72 @@ pub(crate) fn classify_simple(words: &[String]) -> C {
 
 fn classify_base(words: &[String]) -> C {
     let original = words.join(" ");
-    let words = strip_wrappers(words);
+    let env_assigns: Vec<(&str, &str)> = words
+        .iter()
+        .take_while(|w| w.contains('=') && !w.starts_with('-'))
+        .filter_map(|w| w.split_once('='))
+        .collect();
+    let (words, has_floor) = strip_wrappers_inner(words, true);
     let Some(first) = words.first() else {
+        // Si se quitó uno de los lanzadores con piso (A1) y no quedó nada, nunca es R0.
         // Solo palabras clave del shell (`}`, `done`): no hacen nada por sí mismas.
-        return C::new(R0, ReadOnly, original);
+        return if has_floor {
+            C::unknown(original)
+        } else {
+            C::new(R0, ReadOnly, original)
+        };
     };
-    let subject = words.join(" ");
+    let result = classify_unwrapped(first, &words[1..], &words.join(" "), &env_assigns);
+    if has_floor {
+        result.max(C::unknown(original))
+    } else {
+        result
+    }
+}
+
+fn classify_unwrapped(
+    first: &str,
+    rest: &[String],
+    subject: &str,
+    env_assigns: &[(&str, &str)],
+) -> C {
     let program = first.rsplit('/').next().unwrap_or(first).to_owned();
-    let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+    let args: Vec<&str> = rest.iter().map(String::as_str).collect();
     let rule = match program.as_str() {
-        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" => return shell_c(&args, &subject),
-        "eval" => return nested(&args.join(" "), &subject),
-        "alias" => return alias(&args, &subject),
-        "ssh" => return ssh(&args, &subject),
-        p if INTERPRETERS.contains(&p) => return inline_code(&args, &subject),
-        p if RUNNERS.contains(&p) => return runner(&args, &subject),
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" => return shell_c(&args, subject),
+        "eval" => return nested(&args.join(" "), subject),
+        "alias" => return alias(&args, subject),
+        "ssh" => return ssh(&args, subject),
+        "rtk" => {
+            let (cmd, unknown_opt) = unwrap_rtk(&args);
+            let floor = |c: C| {
+                if unknown_opt {
+                    c.max(C::unknown(subject))
+                } else {
+                    c
+                }
+            };
+            match cmd {
+                RtkCommand::ReadOnly => Some((R0, ReadOnly)),
+                RtkCommand::Exec(inner) => return floor(words_of(inner)),
+                RtkCommand::Shell(cmd) => return floor(nested(cmd, subject)),
+                RtkCommand::Other => None,
+            }
+        }
+        "flock" => match unwrap_flock(&args) {
+            FlockCommand::Exec(inner) => return words_of(inner).max(C::unknown(subject)),
+            FlockCommand::Shell(cmd) => return nested(cmd, subject).max(C::unknown(subject)),
+            FlockCommand::None => None,
+        },
+        "tar" => {
+            let base = C::new(R1, Reversible, subject);
+            return tar_exec_commands(&args)
+                .into_iter()
+                .map(|cmd| nested(cmd, subject))
+                .fold(base, C::max);
+        }
+        p if INTERPRETERS.contains(&p) => return inline_code(&args, subject),
+        p if RUNNERS.contains(&p) => return runner(&args, subject),
         p if p.starts_with("mkfs") || DISK_DESTROYERS.contains(&p) => Some((R3, DataDestruction)),
         "dd" => Some(
             if args
@@ -219,14 +277,14 @@ fn classify_base(words: &[String]) -> C {
         ),
         "git" => {
             let rule = git(&args);
-            return match git_exec_config(&args, &subject) {
-                Some(exec) => from_rule(rule, &subject).max(exec),
-                None => from_rule(rule, &subject),
+            return match git_exec_config(&args, env_assigns, subject) {
+                Some(exec) => from_rule(rule, subject).max(exec),
+                None => from_rule(rule, subject),
             };
         }
         "kubectl" | "oc" => {
             // `kubectl exec|run|debug ... -- comando`: se clasifica el comando (C5).
-            let rule = from_rule(kubectl(&args), &subject);
+            let rule = from_rule(kubectl(&args), subject);
             return match args.iter().position(|a| *a == "--") {
                 Some(i) if i + 1 < args.len() => rule.max(words_of(&args[i + 1..])),
                 _ => rule,
@@ -235,9 +293,9 @@ fn classify_base(words: &[String]) -> C {
         "docker" | "podman" | "nerdctl"
             if matches!(docker_sub(&args), Some("run" | "exec" | "create")) =>
         {
-            return container_command(&args, &subject);
+            return container_command(&args, subject);
         }
-        "awk" | "gawk" | "mawk" | "nawk" | "busybox-awk" => return awk(&args, &subject),
+        "awk" | "gawk" | "mawk" | "nawk" | "busybox-awk" => return awk(&args, subject),
         "aws" => aws(&args),
         "gcloud" => gcloud(&args),
         "gsutil" => gsutil(&args),
@@ -251,8 +309,8 @@ fn classify_base(words: &[String]) -> C {
         "redis-cli" => redis(&args),
         "curl" => curl(&args),
         "rm" => rm(&args),
-        "find" => return find(&args, &subject),
-        "sed" | "gsed" => return sed(&args, &subject),
+        "find" => return find(&args, subject),
+        "sed" | "gsed" => return sed(&args, subject),
         p if READ_ONLY.contains(&p) => Some((R0, ReadOnly)),
         p if LOCAL_WRITE.contains(&p) => Some((R1, Reversible)),
         _ => None,
@@ -263,8 +321,253 @@ fn classify_base(words: &[String]) -> C {
     }
 }
 
-pub(crate) fn strip_wrappers(words: &[String]) -> &[String] {
+/// Resultado de desenvolver una invocación de `rtk` (versión `rtk-oss` fijada en la imagen).
+pub(crate) enum RtkCommand<'a> {
+    /// Subcomando propio de RTK que solo lee o transforma stdin sin ejecutar comandos.
+    ReadOnly,
+    /// Subcomando que ejecuta un comando directo (`rtk proxy`, `rtk test`, `rtk git`, `rtk <cmd>`).
+    Exec(&'a [&'a str]),
+    /// Subcomando que ejecuta una cadena por un shell (`rtk run -c`, `rtk test --shell ...`).
+    Shell(&'a str),
+    /// Subcomando que cambia configuración (`init`, `trust`, `config`, ...) o invocación vacía.
+    Other,
+}
+
+/// Lista blanca cerrada de subcomandos propios de `rtk` 1.0.1 que no ejecutan comandos externos
+/// ni modifican configuración.
+const RTK_READ_ONLY: &[&str] = &[
+    "gain",
+    "recall",
+    "pipe",
+    "help",
+    "discover",
+    "session",
+    "hook-audit",
+    "rewrite",
+];
+
+/// Subcomandos propios de `rtk` que no deben clasificarse como `R0` ni desenvolver sus argumentos
+/// como un comando arbitrario (`cc-economics` lanza `ccusage`/`npx`).
+const RTK_CONFIG_OR_OTHER: &[&str] = &[
+    "init",
+    "trust",
+    "untrust",
+    "config",
+    "telemetry",
+    "verify",
+    "learn",
+    "llm-proxy",
+    "hook",
+    "cc-economics",
+];
+
+/// Subcomandos de `rtk` que lanzan un comando arbitrario recibido en sus argumentos.
+const RTK_EXEC_WRAPPERS: &[&str] = &["proxy", "bypass", "test", "err", "summary", "run"];
+
+/// Desenvuelve `rtk` devolviendo el comando interno y si hubo alguna opción global desconocida
+/// antes del subcomando (en cuyo caso nunca puede clasificarse como `ReadOnly`).
+pub(crate) fn unwrap_rtk<'a>(args: &'a [&'a str]) -> (RtkCommand<'a>, bool) {
     let mut i = 0;
+    let mut unknown_opt = false;
+    while i < args.len() {
+        match args[i] {
+            "-h" | "--help" | "-V" | "--version" if !unknown_opt => {
+                return (RtkCommand::ReadOnly, false);
+            }
+            "--skip-env" | "--verbose" | "-u" | "--ultra-compact" => i += 1,
+            a if a.starts_with("-v") && a[1..].bytes().all(|b| b == b'v') => i += 1,
+            "--" => {
+                i += 1;
+                break;
+            }
+            a if a.starts_with('-') => {
+                unknown_opt = true;
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    let Some(&sub) = args.get(i) else {
+        return (RtkCommand::Other, unknown_opt);
+    };
+    if RTK_READ_ONLY.contains(&sub) {
+        return if unknown_opt {
+            (RtkCommand::Exec(&args[i..]), true)
+        } else {
+            (RtkCommand::ReadOnly, false)
+        };
+    }
+    if RTK_CONFIG_OR_OTHER.contains(&sub) {
+        return (RtkCommand::Other, unknown_opt);
+    }
+    if RTK_EXEC_WRAPPERS.contains(&sub) {
+        i += 1;
+        let mut uses_shell = false;
+        while i < args.len() && args[i].starts_with('-') {
+            let a = args[i];
+            if a == "--" {
+                i += 1;
+                break;
+            }
+            if a == "--shell" {
+                uses_shell = true;
+                i += 2;
+            } else if a.starts_with("--shell=") {
+                uses_shell = true;
+                i += 1;
+            } else if a == "-c" || a == "--command" {
+                return (
+                    args.get(i + 1)
+                        .map_or(RtkCommand::Other, |cmd| RtkCommand::Shell(cmd)),
+                    unknown_opt,
+                );
+            } else if let Some(cmd) = a.strip_prefix("--command=") {
+                return (RtkCommand::Shell(cmd), unknown_opt);
+            } else if let Some(cmd) = a.strip_prefix("-c").filter(|c| !c.is_empty()) {
+                return (RtkCommand::Shell(cmd), unknown_opt);
+            } else {
+                i += 1;
+            }
+        }
+        let Some(&next) = args.get(i) else {
+            return (RtkCommand::Other, unknown_opt);
+        };
+        return (
+            if uses_shell {
+                RtkCommand::Shell(next)
+            } else {
+                RtkCommand::Exec(&args[i..])
+            },
+            unknown_opt,
+        );
+    }
+    (RtkCommand::Exec(&args[i..]), unknown_opt)
+}
+
+/// Resultado de desenvolver una invocación de `flock`.
+pub(crate) enum FlockCommand<'a> {
+    Exec(&'a [&'a str]),
+    Shell(&'a str),
+    None,
+}
+
+fn flock_shell_flag<'a>(args: &'a [&'a str], i: usize) -> Option<FlockCommand<'a>> {
+    let flag = args.get(i).copied()?;
+    if matches!(flag, "-c" | "--command") {
+        return Some(
+            args.get(i + 1)
+                .map_or(FlockCommand::None, |cmd| FlockCommand::Shell(cmd)),
+        );
+    }
+    if let Some(cmd) = flag.strip_prefix("--command=") {
+        return Some(FlockCommand::Shell(cmd));
+    }
+    if let Some(cmd) = flag.strip_prefix("-c").filter(|c| !c.is_empty()) {
+        return Some(FlockCommand::Shell(cmd));
+    }
+    None
+}
+
+pub(crate) fn unwrap_flock<'a>(args: &'a [&'a str]) -> FlockCommand<'a> {
+    let mut i = 0;
+    while i < args.len() && args[i].starts_with('-') {
+        let flag = args[i];
+        if flag == "--" {
+            i += 1;
+            break;
+        }
+        if let Some(cmd) = flock_shell_flag(args, i) {
+            return cmd;
+        }
+        let takes_value = matches!(flag, "-w" | "--timeout" | "-E" | "--conflict-exit-code");
+        i += if takes_value { 2 } else { 1 };
+    }
+    // Posicional obligatorio `<file|dir>` cuando hay un comando detrás.
+    if i + 1 >= args.len() {
+        return FlockCommand::None;
+    }
+    i += 1;
+    if let Some(cmd) = flock_shell_flag(args, i) {
+        return cmd;
+    }
+    FlockCommand::Exec(&args[i..])
+}
+
+/// Comandos que `tar` ejecuta por `-I`/`--use-compress-program`, `--to-command` o
+/// `--checkpoint-action=exec=...`.
+pub(crate) fn tar_exec_commands<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a == "--" {
+            break;
+        }
+        if matches!(a, "-I" | "--use-compress-program" | "--to-command") {
+            if let Some(&val) = args.get(i + 1) {
+                out.push(val);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = a
+            .strip_prefix("--use-compress-program=")
+            .or_else(|| a.strip_prefix("--to-command="))
+            .or_else(|| a.strip_prefix("--checkpoint-action=exec="))
+        {
+            out.push(val);
+        } else if a == "--checkpoint-action" {
+            if let Some(val) = args.get(i + 1).and_then(|v| v.strip_prefix("exec=")) {
+                out.push(val);
+            }
+            i += 2;
+            continue;
+        } else if let Some(val) = a.strip_prefix("-I").filter(|s| !s.is_empty()) {
+            out.push(val);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Textos que `make` evalúa por `-E` / `--eval`.
+pub(crate) fn make_eval_texts<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a == "--" {
+            break;
+        }
+        if matches!(a, "-E" | "--eval") {
+            if let Some(&val) = args.get(i + 1) {
+                out.push(val);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = a
+            .strip_prefix("--eval=")
+            .or_else(|| a.strip_prefix("-E").filter(|s| !s.is_empty()))
+        {
+            out.push(val);
+        }
+        i += 1;
+    }
+    out
+}
+
+pub(crate) fn strip_wrappers(words: &[String]) -> &[String] {
+    strip_wrappers_inner(words, false).0
+}
+
+/// Quita palabras clave de shell, asignaciones y envoltorios. Devuelve el resto y si se quitó
+/// alguno de los lanzadores con piso `R2 unknown` (A1). Con `unwrap_command_lookup = true`
+/// (clasificador), `command -v`/`-V` se desenvuelve como en `main` (A2); con `false` (guarda),
+/// se conserva `command` para que la consulta no dispare `nested_cli`.
+fn strip_wrappers_inner(words: &[String], unwrap_command_lookup: bool) -> (&[String], bool) {
+    let mut i = 0;
+    let mut has_floor = false;
     while i < words.len() {
         let w = words[i].as_str();
         if SHELL_KEYWORDS.contains(&w) {
@@ -274,12 +577,98 @@ pub(crate) fn strip_wrappers(words: &[String]) -> &[String] {
         let is_assignment = w.contains('=') && !w.starts_with('-') && !w.starts_with('=');
         if is_assignment {
             i += 1;
+        } else if w == "command" {
+            // `command -v` / `command -V` consulta el PATH sin ejecutar el argumento.
+            let mut j = i + 1;
+            let mut lookup = false;
+            while j < words.len() && words[j].starts_with('-') {
+                let flag = words[j].as_str();
+                if flag == "--" {
+                    j += 1;
+                    break;
+                }
+                if !flag.starts_with("--") && flag[1..].contains(['v', 'V']) {
+                    lookup = true;
+                }
+                j += 1;
+            }
+            if !unwrap_command_lookup && (lookup || j >= words.len()) {
+                break;
+            }
+            i = j;
         } else if WRAPPERS.contains(&w) || (w == "env" && i + 1 < words.len()) {
+            if FLOOR_WRAPPERS.contains(&w) {
+                has_floor = true;
+            }
             i += 1;
-            // Opciones del envoltorio (`sudo -u x`, `nice -n 5`, `xargs -0`).
+            let mut has_cpu_or_pid = false;
+            // Opciones del envoltorio (`sudo -u x`, `nice -n 5`, `xargs -0`, lanzadores de proceso).
             while i < words.len() && words[i].starts_with('-') {
-                let takes_value = matches!(words[i].as_str(), "-u" | "-n" | "-g" | "-I" | "-P");
+                let flag = words[i].as_str();
+                if flag == "--" {
+                    i += 1;
+                    break;
+                }
+                let is_short_group =
+                    flag.starts_with('-') && !flag.starts_with("--") && flag.len() > 1;
+                if (w == "taskset"
+                    && (matches!(flag, "-c" | "--cpu-list" | "-p" | "--pid")
+                        || flag.starts_with("--cpu-list=")
+                        || flag.starts_with("--pid=")
+                        || (is_short_group && flag[1..].contains(['c', 'p']))))
+                    || (w == "chrt"
+                        && (matches!(flag, "-p" | "--pid")
+                            || flag.starts_with("--pid=")
+                            || (is_short_group && flag[1..].contains('p'))))
+                {
+                    has_cpu_or_pid = true;
+                }
+                let takes_value = match w {
+                    "ionice" => matches!(flag, "-c" | "-n" | "-p" | "-P" | "-u"),
+                    "taskset" => {
+                        matches!(flag, "-c" | "--cpu-list" | "-p" | "--pid")
+                            || (is_short_group && flag.ends_with(['c', 'p']))
+                    }
+                    "chrt" => {
+                        matches!(flag, "-p" | "--pid") || (is_short_group && flag.ends_with('p'))
+                    }
+                    "unshare" => matches!(
+                        flag,
+                        "-R" | "--root"
+                            | "-w"
+                            | "--wd"
+                            | "-S"
+                            | "--setuid"
+                            | "-G"
+                            | "--setgid"
+                            | "--propagation"
+                            | "--map-user"
+                            | "--map-group"
+                            | "--map-users"
+                            | "--map-groups"
+                    ),
+                    "nsenter" => {
+                        matches!(
+                            flag,
+                            "-t" | "--target"
+                                | "-S"
+                                | "--setuid"
+                                | "-G"
+                                | "--setgid"
+                                | "-r"
+                                | "--root"
+                                | "-w"
+                                | "--wd"
+                        )
+                    }
+                    "prlimit" => matches!(flag, "-p" | "--pid" | "-o" | "--output"),
+                    _ => matches!(flag, "-u" | "-n" | "-g" | "-I" | "-P"),
+                };
                 i += if takes_value { 2 } else { 1 };
+            }
+            // Posicional obligatorio antes del comando en `taskset <mask>` y `chrt <prio>`.
+            if matches!(w, "taskset" | "chrt") && !has_cpu_or_pid && i + 1 < words.len() {
+                i += 1;
             }
         } else if w == "timeout" {
             i += 1;
@@ -291,7 +680,7 @@ pub(crate) fn strip_wrappers(words: &[String]) -> &[String] {
             break;
         }
     }
-    &words[i.min(words.len())..]
+    (&words[i.min(words.len())..], has_floor)
 }
 
 /// Patrones de texto que delatan una acción R3 dentro de código en línea o de un texto que
@@ -360,7 +749,12 @@ fn opaque(text: &str, subject: &str) -> C {
         worst = worst.max(hit);
     }
     // Comandos escritos entre comillas dentro del código (`execSync('aws iam ...')`).
+    // Se omiten fragmentos sin caracteres alfanuméricos (p. ej. `\` repetido en `\"\"...`), que
+    // nunca pueden disparar una regla R3 y evitan trabajo ocioso en entradas sintéticas grandes.
     for quoted in quoted_strings(text) {
+        if !quoted.bytes().any(|b| b.is_ascii_alphanumeric()) {
+            continue;
+        }
         let inner = crate::Classifier::classify_text(&quoted);
         if inner.class == R3 {
             worst = worst.max(C {
@@ -372,6 +766,8 @@ fn opaque(text: &str, subject: &str) -> C {
     worst
 }
 
+/// Extrae trozos impares para cada tipo de comilla (comportamiento exacto de `main`, O(N) por
+/// tipo de comilla): ve literales internos en plantillas JS y en comentarios con apóstrofos.
 fn quoted_strings(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for quote in ['\'', '"', '`'] {
@@ -381,14 +777,52 @@ fn quoted_strings(text: &str) -> Vec<String> {
     out
 }
 
+/// Extrae el código en línea de un intérprete (`-c`, `-e`, `-E`, `-r`, `-p`, grupos combinados
+/// como `-we`/`-uc`, pegados como `-e'...'`, o `--eval[=...]` / `--print[=...]`).
+pub(crate) fn interpreter_inline_code(args: &[&str]) -> Option<String> {
+    for (i, &a) in args.iter().enumerate() {
+        if a == "--" {
+            break;
+        }
+        if matches!(a, "--eval" | "--print") {
+            return (i + 1 < args.len()).then(|| args[i + 1..].join(" "));
+        }
+        if let Some(rest) = a
+            .strip_prefix("--eval=")
+            .or_else(|| a.strip_prefix("--print="))
+        {
+            return Some(if i + 1 < args.len() {
+                format!("{rest} {}", args[i + 1..].join(" "))
+            } else {
+                rest.to_owned()
+            });
+        }
+        if a.starts_with('-') && !a.starts_with("--") && a.len() >= 2 {
+            let flags = &a[1..];
+            if let Some((idx, ch)) = flags
+                .char_indices()
+                .find(|&(_, c)| matches!(c, 'c' | 'e' | 'E' | 'r' | 'p'))
+            {
+                let rest = &flags[idx + ch.len_utf8()..];
+                if rest.is_empty() {
+                    return (i + 1 < args.len()).then(|| args[i + 1..].join(" "));
+                }
+                return Some(if i + 1 < args.len() {
+                    format!("{rest} {}", args[i + 1..].join(" "))
+                } else {
+                    rest.to_owned()
+                });
+            }
+        }
+    }
+    None
+}
+
 fn inline_code(args: &[&str], subject: &str) -> C {
-    match args
-        .iter()
-        .position(|a| matches!(*a, "-c" | "-e" | "-E" | "--eval" | "-r" | "-p" | "--print"))
-    {
-        Some(i) if i + 1 < args.len() => opaque(&args[i + 1..].join(" "), subject),
+    match interpreter_inline_code(args) {
+        Some(code) => opaque(&code, subject),
         // Un script o un REPL: no se sabe qué corre.
-        _ => opaque(&args.join(" "), subject),
+        None => opaque(&args.join(" "), subject),
     }
 }
 
@@ -451,7 +885,7 @@ fn shell_c(args: &[&str], subject: &str) -> C {
     }
 }
 
-fn has_flag(args: &[&str], flags: &[&str]) -> bool {
+pub(crate) fn has_flag(args: &[&str], flags: &[&str]) -> bool {
     args.iter().any(|a| {
         flags
             .iter()
@@ -460,7 +894,7 @@ fn has_flag(args: &[&str], flags: &[&str]) -> bool {
 }
 
 /// Palabras que no son opciones, salteando el valor de las opciones que lo llevan.
-fn positionals<'a>(args: &[&'a str], valued: &[&str]) -> Vec<&'a str> {
+pub(crate) fn positionals<'a>(args: &[&'a str], valued: &[&str]) -> Vec<&'a str> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -479,10 +913,18 @@ fn starts_with_any(op: &str, prefixes: &[&str]) -> bool {
     prefixes.iter().any(|p| op.starts_with(p))
 }
 
+/// Una palabra que el shell puede expandir (variable, sustitución o patrón).
+fn has_expansion(word: &str) -> bool {
+    word.starts_with('~') || word.contains(['$', '*', '?', '[', '{'])
+}
+
 type Rule = Option<(ak_domain::RiskClass, crate::RiskReason)>;
 
 fn git(args: &[&str]) -> Rule {
-    let pos = positionals(args, &["-C", "-c", "--git-dir", "--work-tree"]);
+    let pos = positionals(
+        args,
+        &["-C", "-c", "--config-env", "--git-dir", "--work-tree"],
+    );
     let sub = *pos.first()?;
     let rest = &pos[1..];
     Some(match sub {
@@ -583,20 +1025,51 @@ const KUBECTL_VALUED: &[&str] = &[
     "--serviceaccount",
     "--verb",
     "--resource",
+    "--as",
+    "--as-group",
+    "--as-uid",
+    "--request-timeout",
+    "-s",
+    "--server",
+    "--token",
+    "--certificate-authority",
+    "--client-certificate",
+    "--client-key",
+    "--tls-server-name",
+    "--cache-dir",
+    "-v",
+    "--v",
+    "--username",
+    "--password",
+    "--proxy-url",
 ];
 
 fn kubectl(args: &[&str]) -> Rule {
     let pos = positionals(args, KUBECTL_VALUED);
     let verb = *pos.first()?;
-    let kinds: Vec<String> = pos
-        .get(1)
-        .map(|k| {
-            k.split(',')
-                .map(|s| s.split('/').next().unwrap_or(s).to_ascii_lowercase())
-                .collect()
-        })
-        .unwrap_or_default();
+    if has_expansion(verb) {
+        return Some((R3, Iam));
+    }
+    let mut kinds: Vec<String> = Vec::new();
+    if let Some(&first_kind) = pos.get(1) {
+        let mut push_kind = |spec: &str| {
+            for item in spec.split(',') {
+                kinds.push(item.split('/').next().unwrap_or(item).to_ascii_lowercase());
+            }
+        };
+        push_kind(first_kind);
+        // Con formato `tipo/nombre` en el primer recurso, los posicionales siguientes también
+        // pueden nombrar otros recursos (`kubectl get pod/a secret/db -o yaml`).
+        if first_kind.contains('/') {
+            for &extra in &pos[2..] {
+                push_kind(extra);
+            }
+        }
+    }
+    let kind_expands = kinds.iter().any(|k| has_expansion(k));
     let any = |names: &[&str]| kinds.iter().any(|k| names.contains(&k.as_str()));
+    let has_output = has_flag(args, &["-o", "--output"])
+        || args.iter().any(|a| a.starts_with("-o") && a.len() > 2);
     const SECRETS: &[&str] = &["secret", "secrets"];
     const RBAC: &[&str] = &[
         "clusterrole",
@@ -631,7 +1104,7 @@ fn kubectl(args: &[&str]) -> Rule {
         "customresourcedefinitions",
     ];
     Some(match verb {
-        "get" if any(SECRETS) && has_flag(args, &["-o", "--output"]) => (R3, Secrets),
+        "get" if kind_expands || (any(SECRETS) && has_output) => (R3, Secrets),
         "get" | "describe" | "logs" | "top" | "explain" | "api-resources" | "api-versions"
         | "version" | "cluster-info" | "diff" | "events" | "wait" | "auth" => (R0, ReadOnly),
         "rollout" if matches!(pos.get(1), Some(&"status" | &"history")) => (R0, ReadOnly),
@@ -641,11 +1114,13 @@ fn kubectl(args: &[&str]) -> Rule {
             }
             _ => (R1, Reversible),
         },
+        "delete" if kind_expands => (R3, DataDestruction),
         "delete" if any(DATA) => (R3, DataDestruction),
         "delete" if any(SECRETS) => (R3, Secrets),
         "delete" if any(RBAC) => (R3, Iam),
         // Lo que borra un manifiesto no se sabe desde el comando.
         "delete" if kinds.is_empty() => return None,
+        "create" if kind_expands => (R3, Iam),
         "create" if any(SECRETS) => (R3, Secrets),
         "create" if any(RBAC) => (R3, Iam),
         "delete" | "create" | "apply" | "patch" | "replace" | "edit" | "set" | "scale"
@@ -665,6 +1140,12 @@ const AWS_VALUED: &[&str] = &[
     "--query",
     "--color",
     "--cli-read-timeout",
+    "--cli-connect-timeout",
+    "--ca-bundle",
+    "--cli-binary-format",
+    "--page-size",
+    "--max-items",
+    "--starting-token",
 ];
 
 /// Servicios de AWS donde borrar es destruir datos.
@@ -693,7 +1174,20 @@ const AWS_DATA_SERVICES: &[&str] = &[
 fn aws(args: &[&str]) -> Rule {
     let pos = positionals(args, AWS_VALUED);
     let service = *pos.first()?;
+    if has_expansion(service) {
+        return Some((R3, Iam));
+    }
     let op = pos.get(1).copied().unwrap_or("");
+    if has_expansion(op) {
+        return Some(match service {
+            "iam" | "identitystore" | "sso-admin" | "organizations" | "sts" => (R3, Iam),
+            "secretsmanager" | "ssm" | "kms" => (R3, Secrets),
+            "s3" | "s3api" | "ec2" => (R3, DataDestruction),
+            s if AWS_DATA_SERVICES.contains(&s) => (R3, DataDestruction),
+            "help" | "--version" => (R0, ReadOnly),
+            _ => (R2, ProdChange),
+        });
+    }
     let read = starts_with_any(
         op,
         &[
@@ -766,6 +1260,101 @@ const GCLOUD_READ: &[&str] = &[
     "version",
 ];
 
+/// Grupos de datos de `gcloud` donde borrar destruye datos (`data_destruction`).
+const GCLOUD_DATA_GROUPS: &[&str] = &[
+    "sql",
+    "spanner",
+    "firestore",
+    "bigtable",
+    "filestore",
+    "redis",
+    "storage",
+    "alloydb",
+];
+
+/// Verbos conocidos de `gcloud` para detectar el fin de los posicionales de grupo/subgrupo.
+const GCLOUD_VERBS: &[&str] = &[
+    "list",
+    "describe",
+    "get-iam-policy",
+    "get",
+    "read",
+    "get-value",
+    "info",
+    "version",
+    "ls",
+    "cat",
+    "cp",
+    "mv",
+    "rsync",
+    "du",
+    "stat",
+    "tail",
+    "hash",
+    "sign-url",
+    "get-credentials",
+    "delete",
+    "rm",
+    "create",
+    "update",
+    "patch",
+    "set",
+    "set-value",
+    "unset",
+    "add",
+    "remove",
+    "access",
+    "destroy",
+    "enable",
+    "disable",
+    "start",
+    "stop",
+    "reset",
+    "restart",
+    "suspend",
+    "resume",
+    "resize",
+    "upgrade",
+    "rollback",
+    "cancel",
+    "failover",
+    "promote",
+    "ssh",
+    "scp",
+    "deploy",
+    "submit",
+    "import",
+    "export",
+    "clone",
+    "restore",
+    "publish",
+    "pull",
+    "ack",
+    "call",
+    "login",
+    "revoke",
+    "activate-service-account",
+    "print-access-token",
+    "print-identity-token",
+    "configure-docker",
+    "attach-disk",
+    "detach-disk",
+    "add-metadata",
+    "remove-metadata",
+    "add-labels",
+    "remove-labels",
+    "add-tags",
+    "remove-tags",
+    "add-iam-policy-binding",
+    "remove-iam-policy-binding",
+    "set-iam-policy",
+    "encrypt",
+    "decrypt",
+    "sign",
+    "asymmetric-sign",
+    "asymmetric-decrypt",
+];
+
 fn gcloud(args: &[&str]) -> Rule {
     let pos = positionals(
         args,
@@ -778,7 +1367,32 @@ fn gcloud(args: &[&str]) -> Rule {
             "--account",
         ],
     );
+    let pos = match pos.first().copied() {
+        Some("alpha" | "beta") => &pos[1..],
+        _ => &pos[..],
+    };
     let group = *pos.first()?;
+    if !matches!(group, "version" | "info" | "help") {
+        // Recorre los posicionales hasta el primer verbo conocido: toda expansión antes del verbo
+        // o en su lugar sube a R3 (`secrets` para `secrets`/`kms`, `data_destruction` en grupos
+        // de datos y `compute disks`/`snapshots`, `iam` en el resto).
+        for &p in pos {
+            if has_expansion(p) {
+                let reason = match group {
+                    "secrets" | "kms" => Secrets,
+                    g if GCLOUD_DATA_GROUPS.contains(&g) => DataDestruction,
+                    "compute" if pos.iter().any(|w| matches!(*w, "disks" | "snapshots")) => {
+                        DataDestruction
+                    }
+                    _ => Iam,
+                };
+                return Some((R3, reason));
+            }
+            if GCLOUD_VERBS.contains(&p) {
+                break;
+            }
+        }
+    }
     let has = |w: &str| pos.contains(&w);
     let read = pos.iter().any(|p| GCLOUD_READ.contains(p));
     let mutating_iam = pos.iter().any(|p| {
@@ -804,10 +1418,7 @@ fn gcloud(args: &[&str]) -> Rule {
                 (R3, Secrets)
             }
         }
-        "sql" | "spanner" | "firestore" | "bigtable" | "filestore" | "redis" | "storage"
-        | "alloydb"
-            if has("delete") || has("rm") =>
-        {
+        g if GCLOUD_DATA_GROUPS.contains(&g) && (has("delete") || has("rm")) => {
             (R3, DataDestruction)
         }
         "compute" if (has("disks") || has("snapshots")) && has("delete") => (R3, DataDestruction),
@@ -1213,7 +1824,7 @@ const GIT_EXEC_KEYS: &[&str] = &[
     "receive.procreceiverefs",
 ];
 
-fn git_exec_key(key: &str, value: Option<&str>) -> bool {
+pub(crate) fn git_exec_key(key: &str, value: Option<&str>) -> bool {
     let key = key.to_ascii_lowercase();
     GIT_EXEC_KEYS.contains(&key.as_str())
         || key.starts_with("filter.")
@@ -1226,24 +1837,65 @@ fn git_exec_key(key: &str, value: Option<&str>) -> bool {
         || (key.starts_with("alias.") && value.is_none_or(|v| v.trim_start().starts_with('!')))
 }
 
-/// `git config <clave> <valor>` y `git -c clave=valor` sobre claves que ejecutan comandos:
-/// el valor se clasifica como código opaco (R2 `unknown` como mínimo, R3 si lo es).
-fn git_exec_config(args: &[&str], subject: &str) -> Option<C> {
-    let mut hits: Vec<C> = Vec::new();
-    for window in args.windows(2) {
-        if window[0] == "-c"
-            && let Some((key, value)) = window[1].split_once('=')
+/// Entrada ejecutable de configuración de `git` (`-c`, `-c<clave>=<valor>`, `--config-env`, `config`).
+pub(crate) enum GitExecEntry<'a> {
+    /// Valor literal de una clave ejecutable.
+    Value(String),
+    /// Clave ejecutable cuyo valor proviene de una variable de entorno (`--config-env`).
+    EnvVar(&'a str),
+}
+
+pub(crate) fn git_exec_entries<'a>(args: &[&'a str]) -> Vec<GitExecEntry<'a>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a == "-c" {
+            if let Some(&kv) = args.get(i + 1)
+                && let Some((key, value)) = kv.split_once('=')
+                && git_exec_key(key, Some(value))
+            {
+                out.push(GitExecEntry::Value(value.to_owned()));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(kv) = a.strip_prefix("-c").filter(|s| !s.is_empty())
+            && let Some((key, value)) = kv.split_once('=')
             && git_exec_key(key, Some(value))
         {
-            hits.push(opaque(value, subject));
+            out.push(GitExecEntry::Value(value.to_owned()));
+        } else if a == "--config-env" {
+            if let Some(&spec) = args.get(i + 1)
+                && let Some((key, envvar)) = spec.split_once('=')
+                && git_exec_key(key, None)
+            {
+                out.push(GitExecEntry::EnvVar(envvar));
+            }
+            i += 2;
+            continue;
+        } else if let Some(spec) = a.strip_prefix("--config-env=")
+            && let Some((key, envvar)) = spec.split_once('=')
+            && git_exec_key(key, None)
+        {
+            out.push(GitExecEntry::EnvVar(envvar));
         }
+        i += 1;
     }
     let pos = positionals(
         args,
-        &["-C", "-c", "--git-dir", "--work-tree", "--file", "-f"],
+        &[
+            "-C",
+            "-c",
+            "--config-env",
+            "--git-dir",
+            "--work-tree",
+            "--file",
+            "-f",
+        ],
     );
     if pos.first() == Some(&"config") {
-        let rest: Vec<&str> = pos[1..].to_vec();
+        let rest = &pos[1..];
         let reading = has_flag(
             args,
             &[
@@ -1260,10 +1912,27 @@ fn git_exec_config(args: &[&str], subject: &str) -> Option<C> {
             && rest.len() >= 2
             && git_exec_key(key, rest.get(1).copied())
         {
-            hits.push(opaque(&rest[1..].join(" "), subject));
+            out.push(GitExecEntry::Value(rest[1..].join(" ")));
         }
     }
-    hits.into_iter().reduce(C::max)
+    out
+}
+
+/// `git config <clave> <valor>`, `git -c clave=valor` (separado o pegado) y `git --config-env`
+/// sobre claves que ejecutan comandos: el valor se clasifica como código opaco (R2 `unknown` como
+/// mínimo, R3 si lo es).
+fn git_exec_config(args: &[&str], env_assigns: &[(&str, &str)], subject: &str) -> Option<C> {
+    git_exec_entries(args)
+        .into_iter()
+        .map(|entry| match entry {
+            GitExecEntry::Value(val) => opaque(&val, subject),
+            GitExecEntry::EnvVar(var) => env_assigns
+                .iter()
+                .rev()
+                .find(|(k, _)| *k == var)
+                .map_or_else(|| C::unknown(subject), |(_, v)| opaque(v, subject)),
+        })
+        .reduce(C::max)
 }
 
 const DOCKER_VALUED: &[&str] = &[
@@ -1472,42 +2141,87 @@ fn skip_sed_address(cmd: &str) -> &str {
 
 fn sed_effects(script: &str) -> Vec<SedEffect> {
     let mut effects = Vec::new();
-    for raw in script.split(['\n', ';', '{', '}']) {
-        let cmd = skip_sed_address(raw);
-        let mut chars = cmd.chars();
-        match chars.next() {
-            Some('e') if cmd.len() == 1 || cmd[1..].starts_with(char::is_whitespace) => {
-                // `e comando` ejecuta el comando; `e` solo ejecuta el espacio de patrón.
-                let rest = script[script.find(cmd).map_or(0, |p| p + 1)..]
-                    .trim()
-                    .to_owned();
-                effects.push(SedEffect::Executes(rest));
-            }
-            Some('w' | 'W') if cmd[1..].starts_with(char::is_whitespace) => {
-                if outside_cwd(cmd[1..].trim()) {
-                    effects.push(SedEffect::WritesOutside);
-                }
-            }
-            Some('s') => {
-                let Some(delim) = chars.next() else { continue };
-                let body: Vec<&str> = cmd[1 + delim.len_utf8()..].splitn(3, delim).collect();
-                if let Some(flags) = body.get(2) {
-                    let (flag_part, file) = match flags.find('w') {
-                        Some(p) => (&flags[..p], Some(flags[p + 1..].trim())),
-                        None => (*flags, None),
-                    };
-                    if flag_part.contains('e') {
-                        effects.push(SedEffect::Executes(cmd.to_owned()));
+    let mut saw_empty_exec = false;
+    for line in script.split('\n') {
+        let mut pos = 0;
+        while pos < line.len() {
+            let rest_of_line = &line[pos..];
+            let next_sep = rest_of_line
+                .find([';', '{', '}'])
+                .unwrap_or(rest_of_line.len());
+            let raw = &rest_of_line[..next_sep];
+            let cmd = skip_sed_address(raw);
+            let mut chars = cmd.chars();
+            match chars.next() {
+                Some('e') if cmd.len() == 1 || cmd[1..].starts_with(char::is_whitespace) => {
+                    let trimmed_raw = cmd[1..].trim();
+                    if trimmed_raw.is_empty()
+                        && next_sep < rest_of_line.len()
+                        && rest_of_line.as_bytes()[next_sep] == b';'
+                    {
+                        // `e;` sin comando ejecuta el espacio de patrón sin consumir lo siguiente.
+                        if !saw_empty_exec {
+                            saw_empty_exec = true;
+                            effects.push(SedEffect::Executes(String::new()));
+                        }
+                    } else {
+                        // En GNU sed, `e <comando>` consume hasta el fin de línea, incluidos `;` y `}`.
+                        let cmd_offset = raw.len() - cmd.len();
+                        let full = rest_of_line[cmd_offset + 1..].trim();
+                        if full.is_empty() {
+                            if !saw_empty_exec {
+                                saw_empty_exec = true;
+                                effects.push(SedEffect::Executes(String::new()));
+                            }
+                        } else {
+                            effects.push(SedEffect::Executes(full.to_owned()));
+                        }
+                        break;
                     }
-                    if file.is_some_and(outside_cwd) {
+                }
+                Some('w' | 'W') if cmd[1..].starts_with(char::is_whitespace) => {
+                    if outside_cwd(cmd[1..].trim()) {
                         effects.push(SedEffect::WritesOutside);
                     }
                 }
+                Some('s') => {
+                    let Some(delim) = chars.next() else {
+                        pos += next_sep + 1;
+                        continue;
+                    };
+                    let body: Vec<&str> = cmd[1 + delim.len_utf8()..].splitn(3, delim).collect();
+                    if let Some(flags) = body.get(2) {
+                        let (flag_part, file) = match flags.find('w') {
+                            Some(p) => (&flags[..p], Some(flags[p + 1..].trim())),
+                            None => (*flags, None),
+                        };
+                        if flag_part.contains('e') {
+                            effects.push(SedEffect::Executes(cmd.to_owned()));
+                        }
+                        if file.is_some_and(outside_cwd) {
+                            effects.push(SedEffect::WritesOutside);
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+            pos += next_sep + 1;
         }
     }
     effects
+}
+
+/// `sed`: textos que el script ejecuta con el shell (`e` como comando o bandera de `s`).
+pub(crate) fn sed_exec_texts(args: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for script in sed_scripts(args) {
+        for effect in sed_effects(&script) {
+            if let SedEffect::Executes(text) = effect {
+                out.push(text);
+            }
+        }
+    }
+    out
 }
 
 fn sed(args: &[&str], subject: &str) -> C {

@@ -265,7 +265,7 @@ Como `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR` es una variable no documentada y 
 - `infra/sandbox/Dockerfile` (protegido, commit propio en T-21e) instala `/usr/local/bin/claude` en modo `0711 root:root`, y `scripts/sandbox-verify.sh` ajusta `fingerprint()` para ejecutar `sha256sum` con `--user 0`.
 - `just sandbox-verify`, `DockerLauncher::check` y `SubscriptionAdapter::health_check` detectan automáticamente cualquier versión futura de `claude-code` o configuración de kernel que rompa el descriptor o la protección no volcable.
 - Queda una dependencia explícita en una variable no documentada de la CLI (`CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`) y en que la CLI no necesite leer su propio binario en `claude -p`, acotada por §11 y §14.
-- Sigue pendiente **T-23 (RH-10)** para probar negativamente `seccomp.json` (`ptrace`, `process_vm_readv`, `pidfd_getfd`), y se solicita al coordinador anotar en `docs/status/revision-humana.md` el requisito propio de §7 (`CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR`) antes de encender `critical_to_api = true`.
+- **T-23 (RH-10)** quedó cerrada el 2026-12-22 (merge `6edcc8d`) con la verificación negativa de `seccomp.json` (`ptrace`, `process_vm_readv`, `pidfd_getfd`), y se solicita al coordinador anotar en `docs/status/revision-humana.md` el requisito propio de §7 (`CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR`) antes de encender `critical_to_api = true`.
 
 ---
 

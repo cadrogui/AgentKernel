@@ -437,7 +437,7 @@ impl PolicyEngine {
 
     /// Clasifica y decide una llamada a herramienta: lo que usan el PEP del sandbox y
     /// `akctl policy check`. Antes de Cedar van las denegaciones fijas de [`crate::guards`]
-    /// (H15: el entorno de un proceso por `/proc`), que ninguna política puede abrir.
+    /// (H15: `/proc/*/environ`; H17: CLI anidada), que ninguna política puede abrir.
     pub fn evaluate_tool(
         &self,
         tool: &str,
@@ -453,6 +453,17 @@ impl PolicyEngine {
                     reason: crate::guards::PROC_ENVIRON.to_owned(),
                     verifiers: Vec::new(),
                     policies: vec![format!("builtin/{}", crate::guards::PROC_ENVIRON)],
+                },
+            ));
+        }
+        if let Some(subject) = crate::guards::nested_cli(tool, input, cwd) {
+            return Ok((
+                Classification::new(RiskClass::R3, RiskReason::Secrets, subject),
+                PolicyDecision {
+                    decision: Verdict::Deny,
+                    reason: crate::guards::NESTED_CLI.to_owned(),
+                    verifiers: Vec::new(),
+                    policies: vec![format!("builtin/{}", crate::guards::NESTED_CLI)],
                 },
             ));
         }

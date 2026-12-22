@@ -11,12 +11,10 @@ use std::process::ExitCode;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use ak_policy::pep::{EXIT_BLOCK, HookResponse, PepConfig, decide_hook};
+use ak_policy::pep::{DEADLINE, EXIT_BLOCK, HookResponse, PepConfig, decide_hook};
 
 const MAX_EVENT_BYTES: u64 = 1 << 20;
 const STDIN_TIMEOUT: Duration = Duration::from_secs(2);
-/// Muy por debajo del `timeout` del hook en los settings: si la CLI lo matara, fallaría abierto.
-const DEADLINE: Duration = Duration::from_secs(5);
 
 fn block(message: &str) -> ExitCode {
     eprintln!("AgentKernel PEP: {message}; por seguridad la herramienta no se ejecuta.");
