@@ -18,9 +18,13 @@
 #                         oauth_tool_env (ADR-0078: subproceso hijo con env/printenv/set/export -p)
 #                         leaky_oauth_fd (ADR-0078: imprime el token leído de FD 3 en stdout/stderr)
 #                         `--resume <id>` (E4-S4): ver "Sesiones" más abajo.
-#   FAKE_CLAUDE_AUTH      subscription | oauth_token | api_key | none   (para `auth status`;
-#                         `oauth_token` exige FD 3 legible y de tipo socket)
-#   FAKE_LEAK_FAIL        con `leaky_oauth_fd`, si vale `1` falla con error que incluye el token
+#   FAKE_CLAUDE_AUTH      subscription | oauth_token | oauth_corrupt_leak | oauth_method_leak |
+#                         api_key | none   (para `auth status`; `oauth_token` exige FD 3 legible y
+#                         de tipo socket tanto en `auth status` como en corridas; `oauth_corrupt_leak`
+#                         y `oauth_method_leak` salen con 0 e incluyen el token leído de FD 3 en JSON
+#                         inválido o en `authMethod` para probar redacción de la sonda)
+#   FAKE_LEAK_FAIL        con `leaky_oauth_fd`: `1` falla con error de resultado que incluye el
+#                         token; `missing` sale con 1 sin línea `result`, dejando el token en stderr
 #   FAKE_CLAUDE_RECORD    directorio donde dejar argv, claves del entorno, stdin, cwd, HOME y
 #                         el pid del nieto en segundo plano
 #   AK_TEST_SECRET        secreto de prueba que los escenarios leaky_* filtran a la salida
@@ -72,13 +76,15 @@ read_oauth_fd() {
     if [ -z "$fd" ]; then
         return 1
     fi
-    case "$fd" in
-        ''|*[!0-9]*)
-            unset CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR
-            oauth_fd_status="invalid"
-            return 1
-            ;;
-    esac
+    if [ "$fd" != "3" ]; then
+        case "$fd" in
+            ''|*[!0-9]*) ;;
+            *) eval "exec ${fd}<&-" 2>/dev/null || true ;;
+        esac
+        unset CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR
+        oauth_fd_status="invalid"
+        return 1
+    fi
     local out
     if out="$(/usr/bin/perl -e '
         my $fd = $ARGV[0];
@@ -134,6 +140,22 @@ if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
             printf '{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}\n'
             exit 1
             ;;
+        oauth_corrupt_leak)
+            if read_oauth_fd && [ "$oauth_fd_kind" = "socket" ] && [ -n "$oauth_fd_token" ]; then
+                printf '{"loggedIn":"%s","authMethod":"oauth_token","apiProvider":"firstParty"}\n' "$oauth_fd_token"
+                exit 0
+            fi
+            printf '{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}\n'
+            exit 1
+            ;;
+        oauth_method_leak)
+            if read_oauth_fd && [ "$oauth_fd_kind" = "socket" ] && [ -n "$oauth_fd_token" ]; then
+                printf '{"loggedIn":true,"authMethod":"%s","apiProvider":"firstParty"}\n' "$oauth_fd_token"
+                exit 0
+            fi
+            printf '{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}\n'
+            exit 1
+            ;;
         api_key)
             printf '{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty","apiKeySource":"ANTHROPIC_API_KEY"}\n'
             exit 0
@@ -165,7 +187,7 @@ else
     cat > /dev/null
 fi
 
-if [ "${FAKE_CLAUDE_AUTH:-}" = "oauth_token" ] && [ "$oauth_fd_status" != "received" ]; then
+if [ "${FAKE_CLAUDE_AUTH:-}" = "oauth_token" ] && { [ "$oauth_fd_status" != "received" ] || [ "$oauth_fd_kind" != "socket" ]; }; then
     cat "$here/stream/not_logged_in.jsonl"
     exit 1
 fi

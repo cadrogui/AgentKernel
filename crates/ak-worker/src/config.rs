@@ -1070,7 +1070,8 @@ mod tests {
     #[test]
     fn non_redactable_or_oversized_oauth_token_is_rejected_without_leaking_value() {
         let oversized = "a".repeat(ak_drivers::OAUTH_TOKEN_MAX_BYTES + 1);
-        let cases: [(&str, &str); 5] = [
+        let cases: [(&str, &str); 6] = [
+            ("vacío", ""),
             ("corto (< 8 bytes)", "corto77"),
             ("con comilla doble", "ak-test-\"comilla-0123"),
             ("con barra invertida", "ak-test-\\barra-0123"),
@@ -1086,17 +1087,27 @@ mod tests {
             let err = WorkerConfig::from_lookup(lookup(&vars)).err().unwrap();
             assert_eq!(err, ConfigError::InvalidOAuthToken, "{label}");
             let msg = err.to_string();
-            assert!(
-                !msg.contains(bad),
-                "{label}: el mensaje filtró el valor del token: {msg}"
-            );
-            assert!(
-                !msg.contains(&bad.len().to_string()),
-                "{label}: el mensaje filtró el largo del token: {msg}"
-            );
+            if !bad.is_empty() {
+                assert!(
+                    !msg.contains(bad),
+                    "{label}: el mensaje filtró el valor del token: {msg}"
+                );
+                assert!(
+                    !msg.contains(&bad.len().to_string()),
+                    "{label}: el mensaje filtró el largo del token: {msg}"
+                );
+            }
         }
 
-        // Borde exacto de 4096 bytes redactable: permitido.
+        // Borde mínimo exacto de 8 bytes redactable: permitido.
+        let mut min_ok_vars = MINIMAL.to_vec();
+        min_ok_vars.extend([
+            ("AK_AGENT_ENV", "CLAUDE_CODE_OAUTH_TOKEN"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "abcdefgh"),
+        ]);
+        assert!(WorkerConfig::from_lookup(lookup(&min_ok_vars)).is_ok());
+
+        // Borde máximo exacto de 4096 bytes redactable: permitido.
         let exact_max = "b".repeat(ak_drivers::OAUTH_TOKEN_MAX_BYTES);
         let mut ok_vars = MINIMAL.to_vec();
         ok_vars.extend([

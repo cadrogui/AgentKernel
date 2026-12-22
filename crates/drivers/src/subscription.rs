@@ -185,7 +185,10 @@ impl ProviderAdapter for SubscriptionAdapter {
             Err(e) => {
                 return Err(HealthError::Probe {
                     profile: profile.to_owned(),
-                    message: format!("salida de `claude auth status` ilegible: {e}"),
+                    message: format!(
+                        "salida de `claude auth status` ilegible: {}",
+                        self.probe_env.redact(&e.to_string())
+                    ),
                 });
             }
         };
@@ -198,7 +201,7 @@ impl ProviderAdapter for SubscriptionAdapter {
             Some(method) if SUBSCRIPTION_AUTH_METHODS.contains(&method) => Ok(()),
             other => Err(HealthError::NotSubscription {
                 profile: profile.to_owned(),
-                auth_method: other.unwrap_or("desconocido").to_owned(),
+                auth_method: self.probe_env.redact(other.unwrap_or("desconocido")),
             }),
         }
     }

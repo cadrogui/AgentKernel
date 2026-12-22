@@ -3367,10 +3367,11 @@ async fn docker_publishes_from_host_without_token_or_remote_in_container(pool: P
 /// ADR-0078 (T-21d): corrida completa del worker en Docker configurada con `AK_AGENT_ENV` real
 /// (`WorkerConfig::from_lookup` con `CLAUDE_CODE_OAUTH_TOKEN`), comprobando:
 /// 1. FD 3 recibido como socket por `fake-claude`, subproceso hijo limpio en `env`/`printenv`/
-///    `set`/`export -p` y `/proc/self/environ`, `/proc/1/environ` → `EACCES`, `CapEff == 0`, y
-///    la corrida cierra en `done`.
-/// 2. La memoria del rol rechaza el valor del token (`memory.rejected`) y `secret_values` lo
-///    conserva para el escaneo previo a publicar.
+///    `set`/`export -p` y `/proc/self/environ`, `/proc/1/environ` → `EACCES`,
+///    `/proc/<cli>/fd/3` no se puede abrir, `CapEff == 0`, y la corrida cierra en `done`.
+/// 2. La memoria del rol rechaza el valor del token (`memory.rejected`) porque `secret_values`
+///    lo conserva desde `config.agent_env` (el escaneo previo a publicar punta a punta con el
+///    worker se cubre en `crates/ak-worker/tests/oauth_token.rs`).
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 #[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
 async fn worker_docker_with_ak_agent_env_oauth_token_scrubs_env_and_keeps_secret_scan(
@@ -3479,6 +3480,12 @@ async fn worker_docker_with_ak_agent_env_oauth_token_scrubs_env_and_keeps_secret
     assert!(
         proc_checks.contains("PROC_1_ENVIRON=EACCES"),
         "esperaba PROC_1_ENVIRON=EACCES: {proc_checks}"
+    );
+    assert!(
+        proc_checks.contains("PARENT_FD3=ENOENT")
+            || proc_checks.contains("PARENT_FD3=ENXIO")
+            || proc_checks.contains("PARENT_FD3=EACCES"),
+        "FD 3 del padre no debía poderse abrir: {proc_checks}"
     );
     assert!(
         proc_checks.contains("CAP_EFF=0000000000000000"),

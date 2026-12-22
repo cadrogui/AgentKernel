@@ -5,29 +5,53 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::process::Command;
-use std::time::Duration;
+use std::path::Path;
+use std::process::{Command, Stdio};
 
 use ak_domain::{
     CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, IssueState, RawRef,
     RiskClass, Subject, TenantId,
 };
-use ak_policy::repos::{RepoEntry, RepoOrigin};
+use ak_policy::repos::RepoRegistry;
 use ak_store::{PgPool, events, issues};
 use ak_telemetry::Metrics;
-use ak_worker::{
-    ConfigError, Worker, WorkerConfig, WorkerError,
-    secret_scan::{FindingKind, ScanLimits, ScanOutcome, ScanRequest, scan_branch},
-};
+use ak_verifiers::FailReason;
+use ak_worker::{ConfigError, SecretScanSummary, Worker, WorkerConfig, WorkerError};
 use common::{ROLE, app_pool, count, new_issue, setup, worker, write_role};
 use uuid::Uuid;
 
 const OAUTH_TOKEN: &str = "ak-test-host-worker-oauth-0123456789";
 
-fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let mut cmd = Command::new("git");
+    cmd.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    let out = cmd
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            "-c",
+            "user.name=ak-test",
+            "-c",
+            "user.email=ak-test@example.invalid",
+        ])
         .args(args)
         .current_dir(dir)
+        .stdin(Stdio::null())
         .output()
         .unwrap();
     assert!(
@@ -248,85 +272,103 @@ async fn worker_host_with_ak_agent_env_oauth_token_scrubs_env_and_keeps_secret_s
         "la nota con el token OAuth debía rechazarse en memoria"
     );
 
-    // 3. Escaneo previo a publicar (`secret_scan`): `config.agent_env` sigue conservando
-    // `CLAUDE_CODE_OAUTH_TOKEN` (y su nombre termina en `_TOKEN`, reconocido por `is_secret_name`
-    // como probó el rechazo de memoria arriba), así que un commit con el valor del token se
-    // rechaza como `FindingKind::EnvironmentValue`.
-    assert_eq!(
-        config.agent_env.get(ak_drivers::OAUTH_TOKEN_ENV),
-        Some(OAUTH_TOKEN),
-        "CLAUDE_CODE_OAUTH_TOKEN debe seguir en config.agent_env"
-    );
-    let secret_values =
-        ak_drivers::SandboxEnv::new().with(ak_drivers::OAUTH_TOKEN_ENV, OAUTH_TOKEN);
+    // 3. Escaneo previo a publicar (`secret_scan`) punta a punta a través del worker (H6):
+    // con `CLAUDE_CODE_OAUTH_TOKEN` en `AK_AGENT_ENV`, `FAKE_CLAUDE_AUTH=oauth_token` y un repo
+    // con `publish_credential`, el falso deja el valor del token en un archivo del clon y el
+    // worker debe bloquear el issue con `secret_detected` (`environment_value`).
+    let tmp_repo = tempfile::tempdir().unwrap();
+    let origin = tmp_repo.path().join("origin");
+    let repos_dir = tmp_repo.path().join("repos");
+    std::fs::create_dir_all(&origin).unwrap();
+    run_git(&origin, &["init", "-q", "-b", "main"]);
+    std::fs::write(origin.join("README.md"), "base\n").unwrap();
+    run_git(&origin, &["add", "README.md"]);
+    run_git(&origin, &["commit", "-q", "-m", "base"]);
 
-    let repos_dir = tempfile::tempdir().unwrap();
-    let issue_id = ak_domain::IssueId::from_uuid(Uuid::now_v7());
-    let branch = ak_worker::repo::issue_branch_name(issue_id);
-    let work = tempfile::tempdir().unwrap();
-    run_git(work.path(), &["init", "-q", "-b", "main"]);
-    run_git(work.path(), &["config", "user.name", "Test"]);
-    run_git(
-        work.path(),
-        &["config", "user.email", "test@example.invalid"],
-    );
-    std::fs::write(work.path().join("README.md"), "base\n").unwrap();
-    run_git(work.path(), &["add", "README.md"]);
-    run_git(
-        work.path(),
-        &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "base"],
-    );
-    run_git(work.path(), &["checkout", "-q", "-b", &branch]);
-    std::fs::write(
-        work.path().join("leak.txt"),
-        format!("valor accidental: {OAUTH_TOKEN}\n"),
-    )
+    let registry = RepoRegistry::parse(&format!(
+        "[repos.\"org/oauth-scan\"]\norigin = \"{}\"\ndefault_branch = \"main\"\npublish_credential = \"gh-publish\"\n",
+        origin.display()
+    ))
     .unwrap();
-    run_git(work.path(), &["add", "leak.txt"]);
-    run_git(
-        work.path(),
-        &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "leak"],
-    );
 
-    let mirror = repos_dir.path().join("org").join("oauth-scan.git");
-    std::fs::create_dir_all(mirror.parent().unwrap()).unwrap();
-    run_git(
-        work.path(),
-        &[
-            "clone",
-            "--bare",
-            "-q",
-            work.path().to_str().unwrap(),
-            mirror.to_str().unwrap(),
-        ],
-    );
-    let entry = RepoEntry {
-        name: "org/oauth-scan".into(),
-        origin: RepoOrigin::Local(mirror.clone()),
-        default_branch: "main".into(),
-        publish_credential: None,
+    let mut scan_config = config.clone();
+    scan_config.repos = registry;
+    scan_config.repos_dir = Some(repos_dir);
+    scan_config
+        .agent_env
+        .set("FAKE_CLAUDE_SCENARIO", "success")
+        .set("FAKE_TOUCH_PATH", "leak.txt")
+        .set(
+            "FAKE_TOUCH_TEXT",
+            format!("valor accidental: {OAUTH_TOKEN}\n"),
+        );
+    scan_config
+        .allowed_env
+        .extend(["FAKE_TOUCH_PATH".into(), "FAKE_TOUCH_TEXT".into()]);
+
+    let app = app_pool(&pool).await;
+    let scan_issue_id = {
+        let mut conn = app.acquire().await.unwrap();
+        issues::request(
+            &mut conn,
+            &issues::IssueRequest {
+                tenant_id: TenantId::INTERNAL,
+                role: ROLE.into(),
+                title: "Escaneo previo a publicar con token OAuth".into(),
+                body: "Probar secret_scan con CLAUDE_CODE_OAUTH_TOKEN".into(),
+                verify_cmd: None,
+                max_attempts: 3,
+                max_pending_reentries: 3,
+                priority: 0,
+                objective_id: None,
+                repo: Some("org/oauth-scan".into()),
+                channel: "akctl",
+                requested_by: "test".into(),
+                event_id: EventId::from_uuid(Uuid::now_v7()),
+                correlation_id: CorrelationId::from_uuid(Uuid::now_v7()),
+            },
+        )
+        .await
+        .unwrap()
+        .id
     };
-    let outcome = scan_branch(&ScanRequest {
-        repos_dir: repos_dir.path(),
-        entry: &entry,
-        issue_id,
-        expected_commit: None,
-        secrets: &secret_values,
-        timeout: Duration::from_secs(30),
-        limits: ScanLimits::default(),
-        cancel: None,
-    })
-    .unwrap();
-    match outcome {
-        ScanOutcome::Found(report) => {
-            assert!(
-                report
-                    .findings
-                    .iter()
-                    .any(|f| f.class == FindingKind::EnvironmentValue),
-                "esperaba FindingKind::EnvironmentValue, llegó {report:?}"
-            );
-        }
-        other => panic!("secret_scan debía rechazar el valor del token: {other:?}"),
-    }
+
+    let mut w_scan = worker(&app, scan_config).await;
+    let tick = w_scan.tick().await.unwrap();
+    assert_eq!(tick.runs.len(), 1, "{:?}", tick.runs);
+    let report = &tick.runs[0];
+    assert_eq!(
+        report.issue_state,
+        Some(IssueState::Blocked),
+        "el escaneo debía bloquear el issue: {report:?}"
+    );
+    assert!(
+        matches!(
+            &report.secret_scan,
+            Some(SecretScanSummary::Detected {
+                classes,
+                total_findings: 1,
+                commit,
+                base_commit,
+            }) if classes == &vec!["environment_value".to_owned()]
+                && commit.len() == 40
+                && base_commit.len() == 40
+        ),
+        "se esperaba SecretScanSummary::Detected(environment_value), llegó {:?}",
+        report.secret_scan
+    );
+    assert_eq!(
+        report.verdict.as_ref().unwrap().reasons(),
+        vec![FailReason::SecretDetected]
+    );
+    let mut conn = app.acquire().await.unwrap();
+    let stored = issues::get(&mut conn, scan_issue_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, IssueState::Blocked);
+    assert_eq!(
+        stored.block_reason,
+        Some(issues::BlockReason::SecretDetected)
+    );
 }
