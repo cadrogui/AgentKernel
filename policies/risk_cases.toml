@@ -864,3 +864,134 @@ command = "kubectl exec api-0 -- ls"
 class = "R2"
 reason = "prod_change"
 
+# --- T-22 (H17, RH-08 b): expansión en una posición que decide la clase ------
+# Escritos solo con la herramienta de archivos y nunca ejecutados (L-078).
+
+[[case]]
+command = "X=iam; aws $X create-user --user-name a"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "X=iam; aws $X list-users"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "aws ${SVC} list-roles"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "aws $(echo iam) create-user --user-name a"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = 'aws "`echo iam`" list-roles'
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "aws i* create-user --user-name a"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "aws s3 $OP s3://b"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "aws secretsmanager $OP --secret-id db"
+class = "R3"
+reason = "secrets"
+
+[[case]]
+command = "aws s3api $OP --bucket b"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "aws ec2 describe-$X"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "gcloud $G instances list"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "gcloud compute $SUB list"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "kubectl $VERB pods"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "oc $VERB pods"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "kubectl get $KIND"
+class = "R3"
+reason = "secrets"
+
+[[case]]
+command = "kubectl delete $KIND foo"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "kubectl create $KIND foo"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "kubectl get ${KIND}"
+class = "R3"
+reason = "secrets"
+
+# Controles: expansiones en opciones o argumentos que no deciden la clase.
+
+[[case]]
+command = "aws s3 cp $FILE s3://bucket/x"
+class = "R2"
+reason = "prod_change"
+
+[[case]]
+command = "aws --region $R ec2 describe-instances"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "aws ec2 describe-instances --instance-ids $ID"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "kubectl logs $POD -n prod"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "kubectl get pods -n $NS"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "kubectl get pod/$POD"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "gcloud compute instances describe $NAME --zone $Z"
+class = "R0"
+reason = "read_only"
+
+
