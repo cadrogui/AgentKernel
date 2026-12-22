@@ -11,7 +11,7 @@ use std::time::SystemTime;
 use ak_domain::{CanonicalEvent, EventId, EventSource};
 use ak_store::PgPool;
 use ak_store::events::{self, AppendOutcome};
-use ak_telemetry::CorrelationId;
+use ak_telemetry::{CorrelationId, Metrics};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Extension, Path, State};
 use axum::http::header::AUTHORIZATION;
@@ -39,23 +39,68 @@ const GITLAB_EVENT_UUID: &str = "x-gitlab-event-uuid";
 /// GitLab ≥ 17.4: constante entre reintentos de la misma entrega; se prefiere al UUID.
 const GITLAB_IDEMPOTENCY: &str = "idempotency-key";
 
+const MAX_LOG_REPO_CHARS: usize = 100;
+
 #[derive(Clone)]
 pub struct IngressState(Arc<Inner>);
 
 struct Inner {
     pool: PgPool,
     config: IngressConfig,
+    metrics: Option<Metrics>,
 }
 
 impl IngressState {
     /// `pool` es el de la aplicación: escribe solo con `append_event`.
     pub fn new(pool: PgPool, config: IngressConfig) -> Self {
-        Self(Arc::new(Inner { pool, config }))
+        Self(Arc::new(Inner {
+            pool,
+            config,
+            metrics: None,
+        }))
+    }
+
+    pub fn with_metrics(pool: PgPool, config: IngressConfig, metrics: Metrics) -> Self {
+        Self(Arc::new(Inner {
+            pool,
+            config,
+            metrics: Some(metrics),
+        }))
     }
 
     fn config(&self) -> &IngressConfig {
         &self.0.config
     }
+
+    fn record_rejected(&self, source: &'static str, reason: &'static str) {
+        if let Some(metrics) = &self.0.metrics {
+            metrics
+                .ingress_rejected_total
+                .with_label_values(&[source, reason])
+                .inc();
+        }
+    }
+}
+
+/// Sanea y acota un nombre de repositorio proveniente de un tercero antes de registrarlo en logs.
+fn sanitize_repo_for_log(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_LOG_REPO_CHARS + 3));
+    let mut chars = raw.chars();
+    for ch in chars.by_ref().take(MAX_LOG_REPO_CHARS) {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '/') {
+            out.push(ch);
+        } else {
+            out.push('?');
+        }
+    }
+    if chars.next().is_some() {
+        out.push_str("...");
+    }
+    out
+}
+
+fn empty_ok() -> Response {
+    (StatusCode::OK, Json(json!({ "events": [] }))).into_response()
 }
 
 /// Rutas relativas (`/github`, `/gitlab`, `/generic/{source}`, `/alertmanager`, `/grafana`).
@@ -250,10 +295,43 @@ async fn github_inner(
         .ok_or_else(|| Rejection::BadRequest("falta X-GitHub-Event".into()))?;
     let delivery = header(headers, GITHUB_DELIVERY)
         .ok_or_else(|| Rejection::BadRequest("falta X-GitHub-Delivery".into()))?;
-    let event = github::normalize(event_name, delivery, body, &config.self_identity, ctx)
+    let target = github::inspect_target(event_name, delivery, body)
         .map_err(|err| Rejection::BadRequest(err.to_string()))?;
+    let raw_repo = match target {
+        github::GithubTarget::Ping => return Ok(empty_ok()),
+        github::GithubTarget::Event { repo: Some(repo) } => repo,
+        github::GithubTarget::Event { repo: None } => {
+            state.record_rejected("github", "missing_repo");
+            tracing::warn!(
+                reason = "missing_repo",
+                event = event_name,
+                "webhook ignorado: sin repositorio"
+            );
+            return Ok(empty_ok());
+        }
+    };
+    let Some(canonical_repo) = config.allowed_repos.canonical(&raw_repo) else {
+        state.record_rejected("github", "repo_not_allowed");
+        let safe_repo = sanitize_repo_for_log(&raw_repo);
+        tracing::warn!(
+            reason = "repo_not_allowed",
+            repo = %safe_repo,
+            event = event_name,
+            "webhook ignorado: repositorio no permitido"
+        );
+        return Ok(empty_ok());
+    };
+    let event = github::normalize_with_repo(
+        event_name,
+        delivery,
+        body,
+        &config.self_identity,
+        Some(canonical_repo),
+        ctx,
+    )
+    .map_err(|err| Rejection::BadRequest(err.to_string()))?;
     let Some(event) = event else {
-        return Ok((StatusCode::OK, Json(json!({ "events": [] }))).into_response());
+        return Ok(empty_ok());
     };
     let span = tracing::Span::current();
     span.record("kind", event.kind.as_str());
@@ -310,8 +388,37 @@ async fn gitlab_inner(
     let delivery = header(headers, GITLAB_IDEMPOTENCY)
         .or_else(|| header(headers, GITLAB_EVENT_UUID))
         .ok_or_else(|| Rejection::BadRequest("falta X-Gitlab-Event-UUID".into()))?;
-    let event = gitlab::normalize(event_name, delivery, body, &config.self_identity, ctx)
+    let target = gitlab::inspect_target(event_name, delivery, body)
         .map_err(|err| Rejection::BadRequest(err.to_string()))?;
+    let Some(raw_repo) = target.repo else {
+        state.record_rejected("gitlab", "missing_repo");
+        tracing::warn!(
+            reason = "missing_repo",
+            object_kind = %target.object_kind,
+            "webhook ignorado: sin repositorio"
+        );
+        return Ok(empty_ok());
+    };
+    let Some(canonical_repo) = config.allowed_repos.canonical(&raw_repo) else {
+        state.record_rejected("gitlab", "repo_not_allowed");
+        let safe_repo = sanitize_repo_for_log(&raw_repo);
+        tracing::warn!(
+            reason = "repo_not_allowed",
+            repo = %safe_repo,
+            object_kind = %target.object_kind,
+            "webhook ignorado: repositorio no permitido"
+        );
+        return Ok(empty_ok());
+    };
+    let event = gitlab::normalize_with_repo(
+        event_name,
+        delivery,
+        body,
+        &config.self_identity,
+        Some(canonical_repo),
+        ctx,
+    )
+    .map_err(|err| Rejection::BadRequest(err.to_string()))?;
     let span = tracing::Span::current();
     span.record("kind", event.kind.as_str());
     span.record("dedupe_key", event.dedupe_key.as_str());
@@ -515,5 +622,18 @@ mod tests {
 
         let (generated, shown) = correlation_uuid(None);
         assert_eq!(generated.to_string(), shown);
+    }
+
+    #[test]
+    fn sanitize_repo_for_log_strips_controls_and_bounds_length() {
+        assert_eq!(sanitize_repo_for_log("acme/api-1.0_x"), "acme/api-1.0_x");
+        assert_eq!(
+            sanitize_repo_for_log("evil/repo\nFAKE\u{202E}log"),
+            "evil/repo?FAKE?log"
+        );
+        let long = format!("org/{}", "a".repeat(MAX_LOG_REPO_CHARS + 20));
+        let sanitized = sanitize_repo_for_log(&long);
+        assert!(sanitized.ends_with("..."));
+        assert_eq!(sanitized.len(), MAX_LOG_REPO_CHARS + 3);
     }
 }

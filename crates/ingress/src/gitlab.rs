@@ -36,15 +36,12 @@ pub enum GitlabError {
     InvalidObjectKind(String),
 }
 
-/// Normaliza una entrega. `delivery` es el `Idempotency-Key` (constante entre reintentos) o, si
-/// la versión de GitLab no lo manda, el `X-Gitlab-Event-UUID`.
-pub fn normalize(
-    event_header: &str,
-    delivery: &str,
-    body: &[u8],
-    identity: &GitlabIdentity,
-    ctx: &EventContext,
-) -> Result<CanonicalEvent, GitlabError> {
+pub(crate) struct GitlabTarget {
+    pub object_kind: String,
+    pub repo: Option<String>,
+}
+
+fn validate_headers(event_header: &str, delivery: &str) -> Result<(), GitlabError> {
     if !(1..=64).contains(&event_header.len())
         || !event_header
             .bytes()
@@ -55,20 +52,72 @@ pub fn normalize(
     if !safe_token(delivery, 1, 128) {
         return Err(GitlabError::InvalidDelivery);
     }
-    let parse = Parser { event_header, body };
-    let common: Common = parse.json()?;
-    let object_kind = common.object_kind.clone();
+    Ok(())
+}
+
+fn validate_object_kind(object_kind: &str) -> Result<(), GitlabError> {
     if !(1..=64).contains(&object_kind.len())
         || !object_kind
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b == b'_')
     {
-        return Err(GitlabError::InvalidObjectKind(object_kind));
+        return Err(GitlabError::InvalidObjectKind(object_kind.to_string()));
     }
-    let repo = common
-        .project
-        .as_ref()
-        .map(|p| p.path_with_namespace.clone());
+    Ok(())
+}
+
+/// Extrae el tipo de evento (`object_kind` o `event_name`) y la ruta del proyecto con un sobre
+/// mínimo antes de normalizar el cuerpo completo.
+pub(crate) fn inspect_target(
+    event_header: &str,
+    delivery: &str,
+    body: &[u8],
+) -> Result<GitlabTarget, GitlabError> {
+    validate_headers(event_header, delivery)?;
+    let parse = Parser { event_header, body };
+    let envelope: TargetEnvelope = parse.json()?;
+    let object_kind = envelope
+        .object_kind
+        .or(envelope.event_name)
+        .ok_or_else(|| GitlabError::InvalidObjectKind(String::new()))?;
+    validate_object_kind(&object_kind)?;
+    Ok(GitlabTarget {
+        object_kind,
+        repo: envelope.project.and_then(|p| p.path_with_namespace),
+    })
+}
+
+/// Normaliza una entrega. `delivery` es el `Idempotency-Key` (constante entre reintentos) o, si
+/// la versión de GitLab no lo manda, el `X-Gitlab-Event-UUID`.
+pub fn normalize(
+    event_header: &str,
+    delivery: &str,
+    body: &[u8],
+    identity: &GitlabIdentity,
+    ctx: &EventContext,
+) -> Result<CanonicalEvent, GitlabError> {
+    normalize_with_repo(event_header, delivery, body, identity, None, ctx)
+}
+
+pub(crate) fn normalize_with_repo(
+    event_header: &str,
+    delivery: &str,
+    body: &[u8],
+    identity: &GitlabIdentity,
+    canonical_repo: Option<&str>,
+    ctx: &EventContext,
+) -> Result<CanonicalEvent, GitlabError> {
+    validate_headers(event_header, delivery)?;
+    let parse = Parser { event_header, body };
+    let common: Common = parse.json()?;
+    let object_kind = common.object_kind.clone();
+    validate_object_kind(&object_kind)?;
+    let repo = canonical_repo.map(str::to_owned).or_else(|| {
+        common
+            .project
+            .as_ref()
+            .map(|p| p.path_with_namespace.clone())
+    });
     let actor = common.user.as_ref().map(|u| u.username.clone());
     let actor_is_self = common
         .user
@@ -165,6 +214,18 @@ impl Normalized {
             payload,
         }
     }
+}
+
+#[derive(Deserialize)]
+struct TargetEnvelope {
+    object_kind: Option<String>,
+    event_name: Option<String>,
+    project: Option<TargetProject>,
+}
+
+#[derive(Deserialize)]
+struct TargetProject {
+    path_with_namespace: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -562,6 +623,7 @@ struct Pipeline {
 #[derive(Deserialize)]
 struct MrRef {
     iid: u64,
+    target_project_id: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -609,7 +671,15 @@ fn pipeline(e: PipelineEvent, common: &Common) -> Normalized {
         })
         .collect();
     let action = if finished { "completed" } else { "requested" };
-    let pull_requests: Vec<u64> = e.merge_request.iter().map(|m| m.iid).collect();
+    // Un pipeline de MR desde un fork corre en el proyecto origen pero trae el MR del destino:
+    // solo se conserva si el proyecto destino coincide con el del webhook.
+    let project_id = common.project.as_ref().map(|p| p.id);
+    let pull_requests: Vec<u64> = e
+        .merge_request
+        .iter()
+        .filter(|m| m.target_project_id.is_some() && m.target_project_id == project_id)
+        .map(|m| m.iid)
+        .collect();
     let mut n = Normalized::new(
         format!("check_suite.{action}"),
         json!({

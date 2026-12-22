@@ -277,6 +277,10 @@ async fn metrics_endpoint_exposes_base_metrics_from_startup() {
         "jobs_leased{role=\"none\"} 0",
         "router_reconcile_checked_total 0",
         "router_reconcile_mismatches_total 0",
+        "ingress_rejected_total{reason=\"missing_repo\",source=\"github\"} 0",
+        "ingress_rejected_total{reason=\"repo_not_allowed\",source=\"github\"} 0",
+        "ingress_rejected_total{reason=\"missing_repo\",source=\"gitlab\"} 0",
+        "ingress_rejected_total{reason=\"repo_not_allowed\",source=\"gitlab\"} 0",
     ] {
         assert!(
             body.lines().any(|l| l == line),

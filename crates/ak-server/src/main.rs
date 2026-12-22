@@ -117,6 +117,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .map(PathBuf::from);
     let repos = ak_policy::repos::RepoRegistry::load(repos_file.as_deref(), &policies_dir)
         .map_err(|e| format!("AK_REPOS_FILE: {e}"))?;
+    // Configuración inválida (secreto ambiguo, schema roto, GitHub o GitLab sin identidad propia
+    // o sin lista de repos permitidos, o incoherencia de mayúsculas con el registro) impide
+    // arrancar; una fuente sin secreto responde 401.
+    let ingress = IngressConfig::from_env()?;
+    ingress.check_repo_casing(repos.iter().map(|entry| entry.name.as_str()))?;
+    tracing::info!(config = %ingress.summary(), "ingress configurado");
     // Trazas de corridas (E3-S5): el mismo directorio que AK_TRACES_DIR del worker.
     let traces: Option<Arc<dyn ObjectStore>> = match std::env::var("AK_TRACES_DIR") {
         Ok(dir) if !dir.trim().is_empty() => Some(Arc::new(FsObjectStore::open(dir)?)),
@@ -145,10 +151,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
         ),
         _ => None,
     };
-    // Configuración inválida (secreto ambiguo, schema roto, GitHub o GitLab sin identidad propia)
-    // impide arrancar; una fuente sin secreto responde 401.
-    let ingress = IngressConfig::from_env()?;
-    tracing::info!(config = %ingress.summary(), "ingress configurado");
     // Hooks salientes: un secreto ambiguo o un valor inválido impide arrancar.
     let hooks = HooksConfig::from_env()?;
     // Planificación por objetivo (E8-S4, ADR-0054): opcional; un tope inválido impide arrancar.
@@ -564,13 +566,17 @@ fn app(
         repos: Arc::new(repos),
         traces,
         operator,
-        metrics: Some(metrics),
+        metrics: Some(metrics.clone()),
     });
-    router(pool, ingress).merge(api)
+    router(pool, ingress, Some(metrics)).merge(api)
 }
 
-fn router(pool: PgPool, ingress: IngressConfig) -> Router {
-    let hooks = ak_ingress::router(IngressState::new(pool.clone(), ingress));
+fn router(pool: PgPool, ingress: IngressConfig, metrics: Option<ak_telemetry::Metrics>) -> Router {
+    let state = match metrics {
+        Some(metrics) => IngressState::with_metrics(pool.clone(), ingress, metrics),
+        None => IngressState::new(pool.clone(), ingress),
+    };
+    let hooks = ak_ingress::router(state);
     Router::new()
         .route("/health", get(health))
         .with_state(pool)
@@ -608,7 +614,7 @@ mod tests {
             "/hooks/alertmanager",
             "/hooks/grafana",
         ] {
-            let response = router(pool.clone(), empty_ingress())
+            let response = router(pool.clone(), empty_ingress(), None)
                 .oneshot(Request::post(path).body(Body::from("{}")).unwrap())
                 .await
                 .unwrap();
@@ -618,7 +624,7 @@ mod tests {
 
     #[sqlx::test(migrations = false)]
     async fn health_is_ok_with_database(pool: PgPool) {
-        let response = router(pool, empty_ingress())
+        let response = router(pool, empty_ingress(), None)
             .oneshot(Request::get("/health").body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -628,7 +634,7 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn health_is_unavailable_without_database(pool: PgPool) {
         pool.close().await;
-        let response = router(pool, empty_ingress())
+        let response = router(pool, empty_ingress(), None)
             .oneshot(Request::get("/health").body(Body::empty()).unwrap())
             .await
             .unwrap();

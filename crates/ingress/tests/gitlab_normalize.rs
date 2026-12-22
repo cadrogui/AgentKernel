@@ -418,3 +418,42 @@ fn self_actor_is_never_copied_from_the_payload() {
             .is_none()
     );
 }
+
+#[test]
+fn pipeline_ignores_merge_request_from_another_target_project() {
+    let base: Value = serde_json::from_slice(&body("pipeline.failed")).unwrap();
+
+    // Caso normal: `target_project_id` coincide con `project.id` (15).
+    let normal = normalize_body(
+        "pipeline.failed",
+        &serde_json::to_vec(&base).unwrap(),
+        &identity(),
+    );
+    assert_eq!(normal.subject.pr, Some(42));
+    assert_eq!(normal.payload["pull_requests"], json!([42]));
+
+    // Pipeline corrido en el proyecto origen (fork) cuyo MR apunta a otro proyecto destino.
+    let mut other_target = base.clone();
+    other_target["merge_request"]["target_project_id"] = json!(999);
+    let e = normalize_body(
+        "pipeline.failed",
+        &serde_json::to_vec(&other_target).unwrap(),
+        &identity(),
+    );
+    assert_eq!(e.subject.pr, None);
+    assert_eq!(e.payload["pull_requests"], json!([]));
+
+    // Sin `target_project_id` → no cuenta (falla cerrado).
+    let mut missing_target = base;
+    missing_target["merge_request"]
+        .as_object_mut()
+        .unwrap()
+        .remove("target_project_id");
+    let e = normalize_body(
+        "pipeline.failed",
+        &serde_json::to_vec(&missing_target).unwrap(),
+        &identity(),
+    );
+    assert_eq!(e.subject.pr, None);
+    assert_eq!(e.payload["pull_requests"], json!([]));
+}

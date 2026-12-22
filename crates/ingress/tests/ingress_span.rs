@@ -26,6 +26,10 @@ async fn app(pool: &PgPool) -> Router {
             "agentkernel[bot]".to_string(),
         ),
         (
+            "AK_GITHUB_ALLOWED_REPOS".to_string(),
+            "acme/api".to_string(),
+        ),
+        (
             "AK_HOOK_SCHEMAS_DIR".to_string(),
             "/nonexistent".to_string(),
         ),
@@ -137,4 +141,43 @@ async fn ingress_span_carries_the_correlation_id(pool: PgPool) {
         .map(|s| s["name"].as_str().unwrap())
         .collect();
     assert_eq!(chain, ["request", "ingress"]);
+}
+
+/// T-19: un webhook de repo no permitido deja un log con el repo saneado y sin el cuerpo.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn disallowed_repo_log_omits_body_and_sanitizes_repo(pool: PgPool) {
+    let logs = Captured::default();
+    let subscriber = ak_telemetry::subscriber(
+        tracing_subscriber::EnvFilter::new("info"),
+        logs.clone(),
+        None,
+    );
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let app = app(&pool).await;
+    let body = serde_json::to_vec(&serde_json::json!({
+        "action": "opened",
+        "repository": { "full_name": "evil/repo\nFAKE_LOG\u{202E}" },
+        "secret_body_marker": "SENTINEL_BODY_MUST_NOT_APPEAR",
+    }))
+    .unwrap();
+    let request = github(
+        "pull_request",
+        "d-disallowed-log",
+        &body,
+        Some(GITHUB_SECRET),
+    );
+    assert_eq!(send(&app, request).await.status, StatusCode::OK);
+
+    let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        !text.contains("SENTINEL_BODY_MUST_NOT_APPEAR"),
+        "el cuerpo apareció en los logs: {text}"
+    );
+    let line: Value = text
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|l| l["reason"] == "repo_not_allowed")
+        .unwrap_or_else(|| panic!("sin log de repo_not_allowed: {text}"));
+    assert_eq!(line["repo"], "evil/repo?FAKE_LOG?");
+    assert_eq!(line["span"]["name"], "ingress");
 }

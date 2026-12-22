@@ -22,8 +22,9 @@ pub use alerts::{
     stable_fingerprint,
 };
 pub use config::{
-    ConfigError, DEFAULT_HOOK_SCHEMAS_DIR, DEFAULT_MAX_BODY_BYTES, GithubConfig, GitlabConfig,
-    GitlabIdentity, HooksConfig, IngressConfig, SelfIdentity,
+    AllowedRepos, ConfigError, DEFAULT_HOOK_SCHEMAS_DIR, DEFAULT_MAX_BODY_BYTES, GithubConfig,
+    GitlabConfig, GitlabIdentity, HooksConfig, IngressConfig, MAX_ALLOWED_REPOS,
+    MAX_GITHUB_REPO_NAME_BYTES, SelfIdentity,
 };
 pub use github::{GithubError, normalize as normalize_github};
 pub use gitlab::{GitlabError, normalize as normalize_gitlab};

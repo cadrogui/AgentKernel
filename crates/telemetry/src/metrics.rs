@@ -67,6 +67,8 @@ pub struct Metrics {
     pub memory_dropped_total: IntCounterVec,
     /// Estado de la parada de emergencia por tenant (ADR-0075 §8): 0 operativa, 1 parada.
     pub platform_halted: IntGaugeVec,
+    /// Webhooks autenticados descartados en ingress antes de normalizar (T-19, ADR-0023), por fuente y motivo.
+    pub ingress_rejected_total: IntCounterVec,
 }
 
 impl Metrics {
@@ -233,6 +235,13 @@ impl Metrics {
                 ),
                 &["tenant"],
             )?,
+            ingress_rejected_total: IntCounterVec::new(
+                Opts::new(
+                    "ingress_rejected_total",
+                    "Webhooks autenticados descartados en ingress antes de normalizar, por fuente y motivo.",
+                ),
+                &["source", "reason"],
+            )?,
             registry,
         };
         metrics.register_all()?;
@@ -255,6 +264,13 @@ impl Metrics {
         metrics.status_mismatch_total.with_label_values(&[NO_ROLE]);
         metrics.agent_blocked_total.with_label_values(&[NO_ROLE]);
         metrics.run_concerns_total.with_label_values(&[NO_ROLE]);
+        for source in ["github", "gitlab"] {
+            for reason in ["repo_not_allowed", "missing_repo"] {
+                metrics
+                    .ingress_rejected_total
+                    .with_label_values(&[source, reason]);
+            }
+        }
         Ok(metrics)
     }
 
@@ -288,6 +304,7 @@ impl Metrics {
         r.register(Box::new(self.memory_entries_total.clone()))?;
         r.register(Box::new(self.memory_dropped_total.clone()))?;
         r.register(Box::new(self.platform_halted.clone()))?;
+        r.register(Box::new(self.ingress_rejected_total.clone()))?;
         Ok(())
     }
 

@@ -30,14 +30,12 @@ pub enum GithubError {
     },
 }
 
-/// Normaliza una entrega. `Ok(None)` para `ping`, que no es un evento del dominio.
-pub fn normalize(
-    event_name: &str,
-    delivery: &str,
-    body: &[u8],
-    identity: &SelfIdentity,
-    ctx: &EventContext,
-) -> Result<Option<CanonicalEvent>, GithubError> {
+pub(crate) enum GithubTarget {
+    Ping,
+    Event { repo: Option<String> },
+}
+
+fn validate_headers(event_name: &str, delivery: &str) -> Result<(), GithubError> {
     if !(1..=64).contains(&event_name.len())
         || !event_name
             .bytes()
@@ -48,9 +46,52 @@ pub fn normalize(
     if !safe_token(delivery, 1, 128) {
         return Err(GithubError::InvalidDelivery);
     }
+    Ok(())
+}
+
+/// Extrae el destino (`ping` o el nombre de repositorio) con un sobre mínimo antes de
+/// normalizar el cuerpo completo.
+pub(crate) fn inspect_target(
+    event_name: &str,
+    delivery: &str,
+    body: &[u8],
+) -> Result<GithubTarget, GithubError> {
+    validate_headers(event_name, delivery)?;
+    let parse = Parser { event_name, body };
+    let envelope: TargetEnvelope = parse.json()?;
+    if event_name == "ping" {
+        return Ok(GithubTarget::Ping);
+    }
+    Ok(GithubTarget::Event {
+        repo: envelope.repository.and_then(|r| r.full_name),
+    })
+}
+
+/// Normaliza una entrega. `Ok(None)` para `ping`, que no es un evento del dominio.
+pub fn normalize(
+    event_name: &str,
+    delivery: &str,
+    body: &[u8],
+    identity: &SelfIdentity,
+    ctx: &EventContext,
+) -> Result<Option<CanonicalEvent>, GithubError> {
+    normalize_with_repo(event_name, delivery, body, identity, None, ctx)
+}
+
+pub(crate) fn normalize_with_repo(
+    event_name: &str,
+    delivery: &str,
+    body: &[u8],
+    identity: &SelfIdentity,
+    canonical_repo: Option<&str>,
+    ctx: &EventContext,
+) -> Result<Option<CanonicalEvent>, GithubError> {
+    validate_headers(event_name, delivery)?;
     let parse = Parser { event_name, body };
     let common: Common = parse.json()?;
-    let repo = common.repository.as_ref().map(|r| r.full_name.clone());
+    let repo = canonical_repo
+        .map(str::to_owned)
+        .or_else(|| common.repository.as_ref().map(|r| r.full_name.clone()));
     let sender = common.sender.as_ref().map(|s| s.login.clone());
     let sender_is_self = sender.as_deref().is_some_and(|s| identity.is_login(s));
 
@@ -62,8 +103,8 @@ pub fn normalize(
         "issues" => issues(parse.json()?, sender_is_self, identity),
         "push" => push(parse.json()?, sender_is_self, identity),
         "check_suite" => check_suite(parse.json()?, &common, identity),
-        "check_run" => check_run(parse.json()?, identity),
-        "workflow_run" => workflow_run(parse.json()?),
+        "check_run" => check_run(parse.json()?, &common, identity),
+        "workflow_run" => workflow_run(parse.json()?, &common),
         "deployment_status" => deployment_status(parse.json()?, sender_is_self),
         other => generic(other, &common, sender_is_self),
     };
@@ -134,6 +175,16 @@ impl Normalized {
 }
 
 #[derive(Deserialize)]
+struct TargetEnvelope {
+    repository: Option<TargetRepository>,
+}
+
+#[derive(Deserialize)]
+struct TargetRepository {
+    full_name: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct Common {
     action: Option<String>,
     repository: Option<Repository>,
@@ -142,6 +193,7 @@ struct Common {
 
 #[derive(Deserialize)]
 struct Repository {
+    id: Option<u64>,
     full_name: String,
     html_url: Option<String>,
 }
@@ -160,6 +212,17 @@ struct AppRef {
 #[derive(Deserialize)]
 struct PrRef {
     number: u64,
+    base: Option<PrBase>,
+}
+
+#[derive(Deserialize)]
+struct PrBase {
+    repo: Option<RepoId>,
+}
+
+#[derive(Deserialize)]
+struct RepoId {
+    id: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -187,8 +250,21 @@ fn first_line(message: &str) -> &str {
     message.lines().next().unwrap_or("")
 }
 
-fn pr_numbers(prs: &[PrRef]) -> Vec<u64> {
-    prs.iter().map(|p| p.number).collect()
+/// Conserva solo los PR cuyo repo base coincide por id con el repo del webhook.
+fn same_repo_pr_numbers(prs: &[PrRef], repo_id: Option<u64>) -> Vec<u64> {
+    let Some(repo_id) = repo_id else {
+        return Vec::new();
+    };
+    prs.iter()
+        .filter(|p| {
+            p.base
+                .as_ref()
+                .and_then(|b| b.repo.as_ref())
+                .and_then(|r| r.id)
+                == Some(repo_id)
+        })
+        .map(|p| p.number)
+        .collect()
 }
 
 // --- pull_request ---------------------------------------------------------------------
@@ -500,6 +576,8 @@ struct CheckSuite {
 fn check_suite(e: CheckSuiteEvent, common: &Common, identity: &SelfIdentity) -> Normalized {
     let suite = e.check_suite;
     let failed = is_failure(suite.conclusion.as_deref());
+    let repo_id = common.repository.as_ref().and_then(|r| r.id);
+    let prs = same_repo_pr_numbers(&suite.pull_requests, repo_id);
     // El webhook de check_suite no trae las corridas: la lista de checks fallidos llega en
     // los `check_run.completed` del mismo `check_suite_id`; acá va solo la URL de la vista.
     let checks_url = common
@@ -517,12 +595,12 @@ fn check_suite(e: CheckSuiteEvent, common: &Common, identity: &SelfIdentity) -> 
             "failed": failed,
             "head_sha": suite.head_sha,
             "head_branch": suite.head_branch,
-            "pull_requests": pr_numbers(&suite.pull_requests),
+            "pull_requests": prs,
             "app": suite.app.as_ref().and_then(|a| a.slug.clone()),
             "checks_url": checks_url,
         }),
     );
-    n.pr = suite.pull_requests.first().map(|p| p.number);
+    n.pr = prs.first().copied();
     n.is_self = suite.app.is_some_and(|app| identity.is_app(app.id));
     n.occurred_at = suite.updated_at;
     n
@@ -563,8 +641,10 @@ struct SuiteRef {
     id: u64,
 }
 
-fn check_run(e: CheckRunEvent, identity: &SelfIdentity) -> Normalized {
+fn check_run(e: CheckRunEvent, common: &Common, identity: &SelfIdentity) -> Normalized {
     let run = e.check_run;
+    let repo_id = common.repository.as_ref().and_then(|r| r.id);
+    let prs = same_repo_pr_numbers(&run.pull_requests, repo_id);
     let (title, _) = text(
         run.output.as_ref().and_then(|o| o.title.as_deref()),
         MAX_TITLE_CHARS,
@@ -583,10 +663,10 @@ fn check_run(e: CheckRunEvent, identity: &SelfIdentity) -> Normalized {
             "head_sha": run.head_sha,
             "output_title": title,
             "check_suite_id": run.check_suite.map(|s| s.id),
-            "pull_requests": pr_numbers(&run.pull_requests),
+            "pull_requests": prs,
         }),
     );
-    n.pr = run.pull_requests.first().map(|p| p.number);
+    n.pr = prs.first().copied();
     n.is_self = run.app.is_some_and(|app| identity.is_app(app.id));
     n.occurred_at = run.completed_at.or(run.started_at);
     n
@@ -614,8 +694,10 @@ struct WorkflowRun {
     updated_at: Option<DateTime<Utc>>,
 }
 
-fn workflow_run(e: WorkflowRunEvent) -> Normalized {
+fn workflow_run(e: WorkflowRunEvent, common: &Common) -> Normalized {
     let run = e.workflow_run;
+    let repo_id = common.repository.as_ref().and_then(|r| r.id);
+    let prs = same_repo_pr_numbers(&run.pull_requests, repo_id);
     let mut n = Normalized::new(
         kind("workflow_run", &e.action),
         json!({
@@ -630,10 +712,10 @@ fn workflow_run(e: WorkflowRunEvent) -> Normalized {
             "head_branch": run.head_branch,
             "run_attempt": run.run_attempt,
             "trigger": run.event,
-            "pull_requests": pr_numbers(&run.pull_requests),
+            "pull_requests": prs,
         }),
     );
-    n.pr = run.pull_requests.first().map(|p| p.number);
+    n.pr = prs.first().copied();
     n.occurred_at = run.updated_at;
     n
 }
