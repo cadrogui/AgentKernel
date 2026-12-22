@@ -8,7 +8,7 @@ Control plane para agentes de IA 100% autónomos, con el ahorro de tokens como r
 - Python 3.12: solo `python/teams-adapter` (Microsoft 365 Agents SDK) y, si se necesita, `python/agent-sdk-harness`. Nada más vive en Python.
 - TypeScript estricto: solo `ui/` (fase 3).
 - Postgres 16: única base (event log, jobs, ledger, políticas, modelo del mundo).
-- Git: repo local (`main`), sin remoto por decisión del usuario (2026-10-05).
+- Git: rama `main`. Hasta el 2026-12-22 el repo no tuvo remoto (decisión del usuario del 2026-10-05); ese día Mikel agregó `origin`. Nada se publica sin su instrucción expresa: ni agentes ni coordinador hacen `git push`.
 - Herramientas externas, versiones fijadas en `infra/versions.toml`: Claude Code CLI (headless, canal `stable`), RTK (edición `rtk-oss`, Apache-2.0: desde 1.0 el binario por defecto enlaza un motor BUSL-1.1), gh, Terraform (1.5.7, última MPL), kubectl, Graphify, Limceron.
 
 ## Invariantes (no se negocian en código ni en PRs)
@@ -209,7 +209,7 @@ Para cualquier tarea no trivial, seguir este flujo:
 **Siempre pedir confirmación antes de:**
 - `git push --force`, `git reset --hard`, `git rebase` interactivo
 - Borrar branches/tags
-- `git push` a cualquier remoto (por ahora el historial git es solo local)
+- `git push` a cualquier remoto (existe `origin` desde el 2026-12-22; publicar es decisión de Mikel, cada vez)
 - Editar una migración ya aplicada (las migraciones son versionadas y append-only)
 - Cambios en `policies/`, `roles/` o `infra/versions.toml` (invariante 7: PR revisado por humano)
 - Downgrade de dependencias en `Cargo.toml`, `pyproject.toml` o `package.json`
