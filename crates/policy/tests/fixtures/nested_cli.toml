@@ -1014,3 +1014,40 @@ deny = false
 tool = "Bash"
 input = { command = "python3 -m pytest -k claude" }
 deny = false
+
+# --- Ronda 4 (T-22): A4 (texto libre con espacios y scripts de sed / patrones de grep/rg) ---
+
+[[case]]
+tool = "Bash"
+input = { command = 'git commit -m "[T-22] fix adapters/claude"' }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "sed 's/foo.*/claude/' a.txt" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "sed 's/^old$/claude/' a.txt" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "rg 'src/.*/claude' crates/" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "grep -E 'src/.*/claude' crates/" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "sed 's/a/b/' /usr/local/bin/claude" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "rg 'foo' /usr/local/bin/claude" }
+deny = true

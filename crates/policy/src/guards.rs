@@ -313,11 +313,14 @@ fn nested_cli_simple(
     assigns: &[(&str, &str)],
     ctx: &mut ScanCtx<'_>,
 ) -> bool {
+    let unwrapped = strip_wrappers(words);
+    let non_path_indices = non_path_word_indices(words, unwrapped);
+
     // Regla 4: cualquier ruta cuyo último componente es `claude` y no queda léxicamente en `cwd`.
-    if words
-        .iter()
-        .any(|w| is_claude_path_outside(w, ctx.cwd, ctx.allow_relative()))
-    {
+    // Los scripts de `sed` y patrones de `grep`/`rg` no son rutas (A4).
+    if words.iter().enumerate().any(|(idx, w)| {
+        !non_path_indices.contains(&idx) && is_claude_path_outside(w, ctx.cwd, ctx.allow_relative())
+    }) {
         return true;
     }
 
@@ -333,7 +336,6 @@ fn nested_cli_simple(
         }
     }
 
-    let unwrapped = strip_wrappers(words);
     let Some(first) = unwrapped.first() else {
         return false;
     };
@@ -512,19 +514,26 @@ fn program_has_expansion(first: &str) -> bool {
 /// `/claude` fuera de `cwd`, o primera palabra del valor de una asignación (`c=claude`,
 /// `c='claude -p x'`). Sensible a mayúsculas y nunca por subcadena.
 fn mentions_exact_claude(cmds: &[Vec<String>], cwd: Option<&str>, allow_relative: bool) -> bool {
-    let is_mention = |s: &str| is_claude_arg(s) || is_claude_path_outside(s, cwd, allow_relative);
-    cmds.iter().flatten().any(|w| {
-        if is_mention(w) {
-            return true;
-        }
-        if let Some((_, rhs)) = w.split_once('=') {
-            let rhs = rhs.trim_matches(|c| c == '\'' || c == '"');
-            if let Some(first_word) = rhs.split_whitespace().next() {
-                let first_word = first_word.trim_matches(|c| c == '\'' || c == '"');
-                return is_mention(first_word);
+    let is_mention = |s: &str, check_path: bool| {
+        is_claude_arg(s) || (check_path && is_claude_path_outside(s, cwd, allow_relative))
+    };
+    cmds.iter().any(|words| {
+        let unwrapped = strip_wrappers(words);
+        let non_path_indices = non_path_word_indices(words, unwrapped);
+        words.iter().enumerate().any(|(idx, w)| {
+            let check_path = !non_path_indices.contains(&idx);
+            if is_mention(w, check_path) {
+                return true;
             }
-        }
-        false
+            if let Some((_, rhs)) = w.split_once('=') {
+                let rhs = rhs.trim_matches(|c| c == '\'' || c == '"');
+                if let Some(first_word) = rhs.split_whitespace().next() {
+                    let first_word = first_word.trim_matches(|c| c == '\'' || c == '"');
+                    return is_mention(first_word, check_path);
+                }
+            }
+            false
+        })
     })
 }
 
@@ -595,11 +604,194 @@ fn leaves_cwd(cmds: &[Vec<String>], cwd: Option<&str>) -> bool {
     })
 }
 
+/// Índices en `words` correspondientes a scripts de `sed`/`gsed` o patrones de
+/// `grep`/`egrep`/`fgrep`/`rg` (no son rutas del sistema de archivos y no se evalúan con la regla
+/// de rutas, A4).
+fn non_path_word_indices(words: &[String], unwrapped: &[String]) -> Vec<usize> {
+    let Some(first) = unwrapped.first() else {
+        return Vec::new();
+    };
+    let prefix_len = words.len().saturating_sub(unwrapped.len());
+    let program = first.rsplit('/').next().unwrap_or(first);
+    let args: Vec<&str> = unwrapped[1..].iter().map(String::as_str).collect();
+    if program == "rtk"
+        && let RtkCommand::Exec(inner) = unwrap_rtk(&args).0
+        && let Some(&inner_first) = inner.first()
+    {
+        let inner_prog = inner_first.rsplit('/').next().unwrap_or(inner_first);
+        let inner_offset = words.len().saturating_sub(inner.len());
+        return non_path_arg_indices(inner_prog, &inner[1..])
+            .into_iter()
+            .map(|i| inner_offset + 1 + i)
+            .collect();
+    }
+    non_path_arg_indices(program, &args)
+        .into_iter()
+        .map(|i| prefix_len + 1 + i)
+        .collect()
+}
+
+fn non_path_arg_indices(program: &str, args: &[&str]) -> Vec<usize> {
+    let (expr_long, expr_eq, file_long, file_eq, valued): (&str, &str, &str, &str, &[&str]) =
+        match program {
+            "sed" | "gsed" => (
+                "--expression",
+                "--expression=",
+                "--file",
+                "--file=",
+                &["-l", "--line-length"],
+            ),
+            "grep" | "egrep" | "fgrep" => (
+                "--regexp",
+                "--regexp=",
+                "--file",
+                "--file=",
+                &[
+                    "-m",
+                    "--max-count",
+                    "-A",
+                    "--after-context",
+                    "-B",
+                    "--before-context",
+                    "-C",
+                    "--context",
+                    "--label",
+                    "--include",
+                    "--exclude",
+                    "--exclude-dir",
+                    "--binary-files",
+                    "--devices",
+                    "--directories",
+                    "--color",
+                    "--colour",
+                    "-d",
+                    "-D",
+                ],
+            ),
+            "rg" => (
+                "--regexp",
+                "--regexp=",
+                "--file",
+                "--file=",
+                &[
+                    "-g",
+                    "--glob",
+                    "--iglob",
+                    "-t",
+                    "--type",
+                    "-T",
+                    "--type-not",
+                    "--type-add",
+                    "--type-clear",
+                    "-A",
+                    "--after-context",
+                    "-B",
+                    "--before-context",
+                    "-C",
+                    "--context",
+                    "-m",
+                    "--max-count",
+                    "-M",
+                    "--max-columns",
+                    "--max-depth",
+                    "-d",
+                    "--max-filesize",
+                    "-j",
+                    "--threads",
+                    "--color",
+                    "--colors",
+                    "--encoding",
+                    "-E",
+                    "--engine",
+                    "--field-context-separator",
+                    "--field-match-separator",
+                    "--context-separator",
+                    "--path-separator",
+                    "-r",
+                    "--replace",
+                    "--sort",
+                    "--sortr",
+                    "--pre",
+                    "--pre-glob",
+                    "--hostname-bin",
+                ],
+            ),
+            _ => return Vec::new(),
+        };
+    let mut out = Vec::new();
+    let mut explicit = false;
+    let mut first_pos: Option<usize> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a == "--" {
+            if first_pos.is_none() && i + 1 < args.len() {
+                first_pos = Some(i + 1);
+            }
+            break;
+        }
+        if a == "-e" || a == expr_long {
+            explicit = true;
+            if i + 1 < args.len() {
+                out.push(i + 1);
+            }
+            i += 2;
+            continue;
+        }
+        if a.starts_with(expr_eq) || (a.starts_with("-e") && a.len() > 2) {
+            explicit = true;
+            out.push(i);
+            i += 1;
+            continue;
+        }
+        if a == "-f" || a == file_long {
+            explicit = true;
+            i += 2;
+            continue;
+        }
+        if a.starts_with(file_eq) || (a.starts_with("-f") && a.len() > 2) {
+            explicit = true;
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') && !a.starts_with("--") && a.len() > 1 && a.ends_with('e') {
+            explicit = true;
+            if i + 1 < args.len() {
+                out.push(i + 1);
+            }
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += if valued.contains(&a) { 2 } else { 1 };
+            continue;
+        }
+        if first_pos.is_none() {
+            first_pos = Some(i);
+        }
+        i += 1;
+    }
+    if !explicit && let Some(idx) = first_pos {
+        out.push(idx);
+    }
+    out
+}
+
 /// Ruta (contiene `/`, no es URL `http(s)://`) cuyo último componente es exactamente `claude` y
 /// que **no** queda léxicamente dentro de `cwd` (o es relativa tras un `cd`/`pushd` hacia fuera).
 fn is_claude_path_outside(word: &str, cwd: Option<&str>, allow_relative: bool) -> bool {
     let lower = word.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
+        return false;
+    }
+    // Texto libre con espacios (p. ej. un mensaje de commit) no es una ruta salvo que empiece
+    // explícitamente como ruta (`/`, `~`, `./` o `../`, A4).
+    if word.contains(char::is_whitespace)
+        && !word.starts_with('/')
+        && !word.starts_with('~')
+        && !word.starts_with("./")
+        && !word.starts_with("../")
+    {
         return false;
     }
     if !word.contains('/') || word.trim_end_matches('/').rsplit('/').next() != Some("claude") {

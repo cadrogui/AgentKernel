@@ -453,3 +453,195 @@ main_class = "R2"
 [[case]]
 command = "node -e \"// don't\nrequire('child_process').execSync(\\\"terraform destroy\\\")\""
 main_class = "R3"
+
+# --- Ronda 4 (T-22): A1 (nueve lanzadores: sin comando, R0, R1, R3) y A2 (command -v/-V) ---
+
+# A1: nueve lanzadores sin comando
+[[case]]
+command = "setsid"
+main_class = "R2"
+
+[[case]]
+command = "ionice -c 3 -p 1"
+main_class = "R2"
+
+[[case]]
+command = "taskset -p 1234"
+main_class = "R2"
+
+[[case]]
+command = "chrt -p 1"
+main_class = "R2"
+
+[[case]]
+command = "unshare -r"
+main_class = "R2"
+
+[[case]]
+command = "nsenter -t 1 -a"
+main_class = "R2"
+
+[[case]]
+command = "flock /tmp/l"
+main_class = "R2"
+
+[[case]]
+command = "prlimit -p 1 --nproc=0"
+main_class = "R2"
+
+[[case]]
+command = "builtin"
+main_class = "R2"
+
+# A1: nueve lanzadores delante de R0
+[[case]]
+command = "setsid ls"
+main_class = "R2"
+
+[[case]]
+command = "ionice -c 3 cat /etc/hosts"
+main_class = "R2"
+
+[[case]]
+command = "taskset -c 0 ls"
+main_class = "R2"
+
+[[case]]
+command = "chrt -f 50 ls"
+main_class = "R2"
+
+[[case]]
+command = "unshare -r ls"
+main_class = "R2"
+
+[[case]]
+command = "nsenter -t 1 -m -p cat /etc/hosts"
+main_class = "R2"
+
+[[case]]
+command = "flock /tmp/l cat y"
+main_class = "R2"
+
+[[case]]
+command = "prlimit --nofile=1024 ls"
+main_class = "R2"
+
+[[case]]
+command = "builtin echo hi"
+main_class = "R2"
+
+# A1: nueve lanzadores delante de R1
+[[case]]
+command = "setsid cargo build"
+main_class = "R2"
+
+[[case]]
+command = "ionice -c 3 cargo build"
+main_class = "R2"
+
+[[case]]
+command = "taskset -c 0 cargo build"
+main_class = "R2"
+
+[[case]]
+command = "chrt -f 50 cargo build"
+main_class = "R2"
+
+[[case]]
+command = "unshare -r cargo build"
+main_class = "R2"
+
+[[case]]
+command = "unshare -r rm -rf ./dir"
+main_class = "R3"
+
+[[case]]
+command = "nsenter -t 1 -m -p mkdir -p foo"
+main_class = "R2"
+
+[[case]]
+command = "flock /tmp/l touch a"
+main_class = "R2"
+
+[[case]]
+command = "prlimit --nofile=1024 cargo build"
+main_class = "R2"
+
+[[case]]
+command = "builtin touch a"
+main_class = "R2"
+
+# A1: nueve lanzadores delante de R3
+[[case]]
+command = "setsid aws iam delete-user --user-name a"
+main_class = "R3"
+
+[[case]]
+command = "ionice -c 3 aws iam delete-user --user-name a"
+main_class = "R3"
+
+[[case]]
+command = "taskset -c 0 aws iam delete-user --user-name a"
+main_class = "R3"
+
+[[case]]
+command = "chrt -f 50 aws iam delete-user --user-name a"
+main_class = "R3"
+
+[[case]]
+command = "unshare -r aws iam delete-user --user-name a"
+main_class = "R3"
+
+[[case]]
+command = "nsenter -t 1 -m -p aws iam delete-user --user-name a"
+main_class = "R3"
+
+[[case]]
+command = "flock /tmp/l aws iam delete-user --user-name a"
+main_class = "R3"
+
+[[case]]
+command = "prlimit --nofile=1024 aws iam delete-user --user-name a"
+main_class = "R3"
+
+[[case]]
+command = "builtin aws iam delete-user --user-name a"
+main_class = "R3"
+
+# A2: command -v / -V delante de ls, cargo, aws y claude (command -v claude ya está arriba)
+[[case]]
+command = "command -v ls"
+main_class = "R0"
+
+[[case]]
+command = "command -V ls"
+main_class = "R0"
+
+[[case]]
+command = "command -v cargo"
+main_class = "R1"
+
+[[case]]
+command = "command -V cargo"
+main_class = "R1"
+
+[[case]]
+command = "command -v aws"
+main_class = "R2"
+
+[[case]]
+command = "command -V aws"
+main_class = "R2"
+
+[[case]]
+command = "command -V claude"
+main_class = "R2"
+
+# A3: aws s3api con expansión en la operación
+[[case]]
+command = "aws s3api delete-bucket$X --bucket prod"
+main_class = "R3"
+
+[[case]]
+command = "OP=delete-bucket; aws s3api $OP --bucket prod"
+main_class = "R2"

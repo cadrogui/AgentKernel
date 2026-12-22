@@ -153,6 +153,13 @@ const WRAPPERS: &[&str] = &[
     "taskset", "chrt", "unshare", "nsenter", "prlimit", "builtin",
 ];
 
+/// Lanzadores sumados en T-22 que en `main` no tenían regla (`R2 unknown`) y que sin comando
+/// envuelto pueden actuar sobre procesos, espacios de nombres o abrir un shell: en el clasificador
+/// imponen piso `R2 unknown` (A1). `flock` aplica el mismo piso en su rama de `classify_unwrapped`.
+const FLOOR_WRAPPERS: &[&str] = &[
+    "setsid", "ionice", "taskset", "chrt", "unshare", "nsenter", "prlimit", "builtin",
+];
+
 /// Variables de entorno cuyo valor se ejecuta o se carga como código.
 pub(crate) const EXEC_ENV_VARS: &[&str] = &[
     "GIT_SSH_COMMAND",
@@ -196,24 +203,42 @@ fn classify_base(words: &[String]) -> C {
         .take_while(|w| w.contains('=') && !w.starts_with('-'))
         .filter_map(|w| w.split_once('='))
         .collect();
-    let words = strip_wrappers(words);
+    let (words, has_floor) = strip_wrappers_inner(words, true);
     let Some(first) = words.first() else {
+        // Si se quitó uno de los lanzadores con piso (A1) y no quedó nada, nunca es R0.
         // Solo palabras clave del shell (`}`, `done`): no hacen nada por sí mismas.
-        return C::new(R0, ReadOnly, original);
+        return if has_floor {
+            C::unknown(original)
+        } else {
+            C::new(R0, ReadOnly, original)
+        };
     };
-    let subject = words.join(" ");
+    let result = classify_unwrapped(first, &words[1..], &words.join(" "), &env_assigns);
+    if has_floor {
+        result.max(C::unknown(original))
+    } else {
+        result
+    }
+}
+
+fn classify_unwrapped(
+    first: &str,
+    rest: &[String],
+    subject: &str,
+    env_assigns: &[(&str, &str)],
+) -> C {
     let program = first.rsplit('/').next().unwrap_or(first).to_owned();
-    let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+    let args: Vec<&str> = rest.iter().map(String::as_str).collect();
     let rule = match program.as_str() {
-        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" => return shell_c(&args, &subject),
-        "eval" => return nested(&args.join(" "), &subject),
-        "alias" => return alias(&args, &subject),
-        "ssh" => return ssh(&args, &subject),
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" => return shell_c(&args, subject),
+        "eval" => return nested(&args.join(" "), subject),
+        "alias" => return alias(&args, subject),
+        "ssh" => return ssh(&args, subject),
         "rtk" => {
             let (cmd, unknown_opt) = unwrap_rtk(&args);
             let floor = |c: C| {
                 if unknown_opt {
-                    c.max(C::unknown(&subject))
+                    c.max(C::unknown(subject))
                 } else {
                     c
                 }
@@ -221,24 +246,24 @@ fn classify_base(words: &[String]) -> C {
             match cmd {
                 RtkCommand::ReadOnly => Some((R0, ReadOnly)),
                 RtkCommand::Exec(inner) => return floor(words_of(inner)),
-                RtkCommand::Shell(cmd) => return floor(nested(cmd, &subject)),
+                RtkCommand::Shell(cmd) => return floor(nested(cmd, subject)),
                 RtkCommand::Other => None,
             }
         }
         "flock" => match unwrap_flock(&args) {
-            FlockCommand::Exec(inner) => return words_of(inner),
-            FlockCommand::Shell(cmd) => return nested(cmd, &subject),
+            FlockCommand::Exec(inner) => return words_of(inner).max(C::unknown(subject)),
+            FlockCommand::Shell(cmd) => return nested(cmd, subject).max(C::unknown(subject)),
             FlockCommand::None => None,
         },
         "tar" => {
-            let base = C::new(R1, Reversible, &subject);
+            let base = C::new(R1, Reversible, subject);
             return tar_exec_commands(&args)
                 .into_iter()
-                .map(|cmd| nested(cmd, &subject))
+                .map(|cmd| nested(cmd, subject))
                 .fold(base, C::max);
         }
-        p if INTERPRETERS.contains(&p) => return inline_code(&args, &subject),
-        p if RUNNERS.contains(&p) => return runner(&args, &subject),
+        p if INTERPRETERS.contains(&p) => return inline_code(&args, subject),
+        p if RUNNERS.contains(&p) => return runner(&args, subject),
         p if p.starts_with("mkfs") || DISK_DESTROYERS.contains(&p) => Some((R3, DataDestruction)),
         "dd" => Some(
             if args
@@ -252,14 +277,14 @@ fn classify_base(words: &[String]) -> C {
         ),
         "git" => {
             let rule = git(&args);
-            return match git_exec_config(&args, &env_assigns, &subject) {
-                Some(exec) => from_rule(rule, &subject).max(exec),
-                None => from_rule(rule, &subject),
+            return match git_exec_config(&args, env_assigns, subject) {
+                Some(exec) => from_rule(rule, subject).max(exec),
+                None => from_rule(rule, subject),
             };
         }
         "kubectl" | "oc" => {
             // `kubectl exec|run|debug ... -- comando`: se clasifica el comando (C5).
-            let rule = from_rule(kubectl(&args), &subject);
+            let rule = from_rule(kubectl(&args), subject);
             return match args.iter().position(|a| *a == "--") {
                 Some(i) if i + 1 < args.len() => rule.max(words_of(&args[i + 1..])),
                 _ => rule,
@@ -268,9 +293,9 @@ fn classify_base(words: &[String]) -> C {
         "docker" | "podman" | "nerdctl"
             if matches!(docker_sub(&args), Some("run" | "exec" | "create")) =>
         {
-            return container_command(&args, &subject);
+            return container_command(&args, subject);
         }
-        "awk" | "gawk" | "mawk" | "nawk" | "busybox-awk" => return awk(&args, &subject),
+        "awk" | "gawk" | "mawk" | "nawk" | "busybox-awk" => return awk(&args, subject),
         "aws" => aws(&args),
         "gcloud" => gcloud(&args),
         "gsutil" => gsutil(&args),
@@ -284,8 +309,8 @@ fn classify_base(words: &[String]) -> C {
         "redis-cli" => redis(&args),
         "curl" => curl(&args),
         "rm" => rm(&args),
-        "find" => return find(&args, &subject),
-        "sed" | "gsed" => return sed(&args, &subject),
+        "find" => return find(&args, subject),
+        "sed" | "gsed" => return sed(&args, subject),
         p if READ_ONLY.contains(&p) => Some((R0, ReadOnly)),
         p if LOCAL_WRITE.contains(&p) => Some((R1, Reversible)),
         _ => None,
@@ -533,7 +558,16 @@ pub(crate) fn make_eval_texts<'a>(args: &[&'a str]) -> Vec<&'a str> {
 }
 
 pub(crate) fn strip_wrappers(words: &[String]) -> &[String] {
+    strip_wrappers_inner(words, false).0
+}
+
+/// Quita palabras clave de shell, asignaciones y envoltorios. Devuelve el resto y si se quitó
+/// alguno de los lanzadores con piso `R2 unknown` (A1). Con `unwrap_command_lookup = true`
+/// (clasificador), `command -v`/`-V` se desenvuelve como en `main` (A2); con `false` (guarda),
+/// se conserva `command` para que la consulta no dispare `nested_cli`.
+fn strip_wrappers_inner(words: &[String], unwrap_command_lookup: bool) -> (&[String], bool) {
     let mut i = 0;
+    let mut has_floor = false;
     while i < words.len() {
         let w = words[i].as_str();
         if SHELL_KEYWORDS.contains(&w) {
@@ -558,11 +592,14 @@ pub(crate) fn strip_wrappers(words: &[String]) -> &[String] {
                 }
                 j += 1;
             }
-            if lookup || j >= words.len() {
+            if !unwrap_command_lookup && (lookup || j >= words.len()) {
                 break;
             }
             i = j;
         } else if WRAPPERS.contains(&w) || (w == "env" && i + 1 < words.len()) {
+            if FLOOR_WRAPPERS.contains(&w) {
+                has_floor = true;
+            }
             i += 1;
             let mut has_cpu_or_pid = false;
             // Opciones del envoltorio (`sudo -u x`, `nice -n 5`, `xargs -0`, lanzadores de proceso).
@@ -643,7 +680,7 @@ pub(crate) fn strip_wrappers(words: &[String]) -> &[String] {
             break;
         }
     }
-    &words[i.min(words.len())..]
+    (&words[i.min(words.len())..], has_floor)
 }
 
 /// Patrones de texto que delatan una acción R3 dentro de código en línea o de un texto que
@@ -1143,9 +1180,9 @@ fn aws(args: &[&str]) -> Rule {
     let op = pos.get(1).copied().unwrap_or("");
     if has_expansion(op) {
         return Some(match service {
-            "iam" | "identitystore" | "sso-admin" | "organizations" | "sts" | "s3api" => (R3, Iam),
+            "iam" | "identitystore" | "sso-admin" | "organizations" | "sts" => (R3, Iam),
             "secretsmanager" | "ssm" | "kms" => (R3, Secrets),
-            "s3" | "ec2" => (R3, DataDestruction),
+            "s3" | "s3api" | "ec2" => (R3, DataDestruction),
             s if AWS_DATA_SERVICES.contains(&s) => (R3, DataDestruction),
             "help" | "--version" => (R0, ReadOnly),
             _ => (R2, ProdChange),
