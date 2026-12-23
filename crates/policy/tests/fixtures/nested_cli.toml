@@ -1767,3 +1767,167 @@ deny = false
 tool = "Bash"
 input = { command = "make --ev='x:; echo claude' x" }
 deny = false
+
+# --- Ronda 2 (T-22c-1): hallazgo 1 (eval repetido y tope de profundidad cerrado) ---
+
+# eval × 7, 8, 12, 31, 32, 40 + 'env /usr/local/bin/claude -p hi'
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval 'env /usr/local/bin/claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval eval 'env /usr/local/bin/claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval eval eval eval eval eval 'env /usr/local/bin/claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval 'env /usr/local/bin/claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval 'env /usr/local/bin/claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval 'env /usr/local/bin/claude -p hi'" }
+deny = true
+
+# eval × 7, 8, 12, 31, 32, 40 + '"/usr/local/bin/claude"' -p hi
+[[case]]
+tool = "Bash"
+input = { command = '''eval eval eval eval eval eval eval '"/usr/local/bin/claude"' -p hi''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''eval eval eval eval eval eval eval eval '"/usr/local/bin/claude"' -p hi''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''eval eval eval eval eval eval eval eval eval eval eval eval '"/usr/local/bin/claude"' -p hi''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval '"/usr/local/bin/claude"' -p hi''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval '"/usr/local/bin/claude"' -p hi''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval '"/usr/local/bin/claude"' -p hi''' }
+deny = true
+
+# eval × 7, 8, 12, 31, 32, 40 + '"claude"'; $x -p hi
+[[case]]
+tool = "Bash"
+input = { command = '''eval eval eval eval eval eval eval '"claude"'; $x -p hi''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''eval eval eval eval eval eval eval eval '"claude"'; $x -p hi''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''eval eval eval eval eval eval eval eval eval eval eval eval '"claude"'; $x -p hi''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval '"claude"'; $x -p hi''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval '"claude"'; $x -p hi''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval '"claude"'; $x -p hi''' }
+deny = true
+
+# eval × 7, 8, 40 + 'claude -p hi' y + claude -p hi
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval eval 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval eval claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval claude -p hi" }
+deny = true
+
+# rtk × 8 y × 40 + claude -p hi
+[[case]]
+tool = "Bash"
+input = { command = "rtk rtk rtk rtk rtk rtk rtk rtk claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk claude -p hi" }
+deny = true
+
+# bash -c anidado 8 veces con claude -p hi adentro
+[[case]]
+tool = "Bash"
+input = { command = '''bash -c "bash -c \"bash -c \\\"bash -c \\\\\\\"bash -c \\\\\\\\\\\\\\\"bash -c \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"bash -c \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"bash -c 'claude -p hi'\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\"\\\\\\\"\\\"\""''' }
+deny = true
+
+# Controles que NO deben negarse en nested_cli
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval eval 'ls -la'" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval eval 'kubectl get pods'" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = 'eval "$(ssh-agent)"' }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = 'eval "$(direnv hook bash)"' }
+deny = false

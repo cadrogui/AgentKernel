@@ -20,11 +20,14 @@ pub fn confirmation_target(
     class: &Classification,
 ) -> Option<String> {
     let destroyed: Vec<Classification> = match (tool, input.get("command")) {
-        ("Bash", Some(serde_json::Value::String(command))) => simple_commands(command)
-            .iter()
-            .map(|words| rules::classify_simple(words))
-            .filter(|c| c.reason == RiskReason::DataDestruction)
-            .collect(),
+        ("Bash", Some(serde_json::Value::String(command))) => {
+            let mut ctx = rules::ClassifyCtx::new(command.len());
+            simple_commands(command)
+                .iter()
+                .map(|words| rules::classify_simple_ctx(words, &mut ctx))
+                .filter(|c| c.reason == RiskReason::DataDestruction)
+                .collect()
+        }
         _ => Vec::new(),
     };
     if class.reason != RiskReason::DataDestruction && destroyed.is_empty() {

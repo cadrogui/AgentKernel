@@ -21,7 +21,7 @@
 //! Es una lista negra: reduce el riesgo, no lo elimina (p. ej. `x=aws; $x iam …`).
 
 use crate::rules::{
-    EnvSplitReadings, classify_simple, normalize_env_split_readings, r3_pattern,
+    ClassifyCtx, EnvSplitReadings, classify_simple_ctx, normalize_env_split_readings, r3_pattern,
     strip_wrappers_detail, strip_wrappers_detail_readings, tar_exec_commands, words_byte_len,
 };
 use crate::shell::simple_commands;
@@ -35,9 +35,9 @@ const NESTED_DEPTH_EXHAUSTED_REASON: &str =
 const BUDGET_EXHAUSTED_REASON: &str =
     "presupuesto de análisis agotado; la guarda falla cerrado en el host";
 const MIN_HOST_BUDGET: usize = 64 * 1024;
-const MAX_HOST_BUDGET: usize = 16 * 1024 * 1024;
-const HOST_BUDGET_MULTIPLIER: usize = 12;
-const HOST_CALL_COST: usize = 16;
+const MAX_HOST_BUDGET: usize = 48 * 1024 * 1024;
+const HOST_BUDGET_MULTIPLIER: usize = 32;
+const HOST_CALL_COST: usize = 2;
 
 struct HostBudget {
     remaining: usize,
@@ -84,14 +84,21 @@ pub enum HostVerdict {
 /// Decide sobre un comando completo, tal como lo pidió el agente.
 pub fn check_command(command: &str) -> HostVerdict {
     let mut budget = HostBudget::new(command.len());
-    check_command_depth(command, 0, &mut budget)
+    let mut classify_ctx = ClassifyCtx::new(command.len());
+    check_command_depth(command, 0, &mut budget, &mut classify_ctx)
 }
 
-fn check_command_depth(command: &str, depth: usize, budget: &mut HostBudget) -> HostVerdict {
+fn check_command_depth(
+    command: &str,
+    depth: usize,
+    budget: &mut HostBudget,
+    classify_ctx: &mut ClassifyCtx,
+) -> HostVerdict {
     if depth > MAX_NESTED_DEPTH {
         return HostVerdict::Deny(NESTED_DEPTH_EXHAUSTED_REASON.to_owned());
     }
-    if !budget.consume(HOST_CALL_COST.saturating_add(command.len())) {
+    if classify_ctx.is_exhausted() || !budget.consume(HOST_CALL_COST.saturating_add(command.len()))
+    {
         return HostVerdict::Deny(BUDGET_EXHAUSTED_REASON.to_owned());
     }
     let raw_commands = simple_commands(command);
@@ -114,13 +121,19 @@ fn check_command_depth(command: &str, depth: usize, budget: &mut HostBudget) -> 
     let mut unknown_text = Vec::new();
     for (raw, norm) in raw_commands.iter().zip(&norms) {
         let any_expanded = !norm.expanded.is_empty();
-        if let Some(reason) =
-            check_single_reading(raw, any_expanded, depth, budget, &mut unknown_text)
-        {
+        if let Some(reason) = check_single_reading(
+            raw,
+            any_expanded,
+            depth,
+            budget,
+            classify_ctx,
+            &mut unknown_text,
+        ) {
             return HostVerdict::Deny(reason);
         }
         for exp in &norm.expanded {
-            if let Some(reason) = check_single_reading(exp, true, depth, budget, &mut unknown_text)
+            if let Some(reason) =
+                check_single_reading(exp, true, depth, budget, classify_ctx, &mut unknown_text)
             {
                 return HostVerdict::Deny(reason);
             }
@@ -144,9 +157,12 @@ fn check_single_reading(
     force_unknown_text: bool,
     depth: usize,
     budget: &mut HostBudget,
+    classify_ctx: &mut ClassifyCtx,
     unknown_text: &mut Vec<String>,
 ) -> Option<String> {
-    if !budget.consume(HOST_CALL_COST.saturating_add(words_byte_len(words))) {
+    if classify_ctx.is_exhausted()
+        || !budget.consume(HOST_CALL_COST.saturating_add(words_byte_len(words)))
+    {
         return Some(BUDGET_EXHAUSTED_REASON.to_owned());
     }
     let (u0, u1) = strip_wrappers_detail_readings(words);
@@ -155,7 +171,7 @@ fn check_single_reading(
             .first()
             .is_some_and(|w| w.contains(char::is_whitespace))
             && let HostVerdict::Deny(reason) =
-                check_command_depth(&u.words.join(" "), depth + 1, budget)
+                check_command_depth(&u.words.join(" "), depth + 1, budget, classify_ctx)
         {
             return Some(reason);
         }
@@ -178,7 +194,10 @@ fn check_single_reading(
     {
         return Some(reason);
     }
-    let class = classify_simple(words);
+    let class = classify_simple_ctx(words, classify_ctx);
+    if classify_ctx.is_exhausted() {
+        return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+    }
     if class.class == RiskClass::R3 && !routine_cleanup(words) {
         return Some(format!(
             "R3 ({}): {}",

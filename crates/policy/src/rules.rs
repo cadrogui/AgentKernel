@@ -438,27 +438,35 @@ pub(crate) fn exec_env_values<'a>(assigns: &[(&'a str, &'a str)]) -> Vec<Cow<'a,
 const MAX_CLASSIFY_DEPTH: usize = 32;
 
 /// Presupuesto mínimo de unidades de trabajo por clasificación de nivel superior (64 KiB): cubre
-/// comandos pequeños con varias capas legítimas y acota árboles exponenciales en pocos milisegundos.
+/// comandos pequeños con varias capas legítimas y acota árboles no memoizables en pocos ms.
 const MIN_CLASSIFY_BUDGET: usize = 64 * 1024;
 
-/// Presupuesto máximo de unidades de trabajo por clasificación de nivel superior (8 MiB): ningún
-/// comando lineal de hasta 1 MiB lo agota (con margen >1,6× en `rtk git status;` repetido) y
-/// acota cadenas largas muy por debajo de la mitad de `DEADLINE / 5`.
-const MAX_CLASSIFY_BUDGET: usize = 8 * 1024 * 1024;
+/// Presupuesto máximo de unidades de trabajo por clasificación de nivel superior (32 MiB): ningún
+/// comando lineal de hasta 1 MiB (incluso `:;` o 3 niveles de `bash -c`) lo agota.
+const MAX_CLASSIFY_BUDGET: usize = 32 * 1024 * 1024;
 
 /// Factor sobre la longitud de entrada (en bytes) para escalar el presupuesto entre mínimo y máximo.
-const CLASSIFY_BUDGET_MULTIPLIER: usize = 6;
+const CLASSIFY_BUDGET_MULTIPLIER: usize = 24;
 
-/// Costo mínimo por llamada/lectura en el clasificador: aun con hojas de pocos bytes (`ls`), un
-/// árbol exponencial agota el presupuesto en miles de nodos.
-const CALL_WORK_COST: usize = 16;
+/// Costo fijo por lectura evaluada en el clasificador (chico frente al mínimo de 2 bytes de `:;`).
+const CALL_WORK_COST: usize = 2;
 
-/// Contexto compartido (presupuesto de trabajo y profundidad de recursión) de una clasificación
-/// de nivel superior. Al agotarse cualquiera de los dos, falla cerrado a `R3 unknown`.
+/// Tope de memoria acumulada para las cachés de memoización por clasificación (4 MiB).
+const MAX_MEMO_BYTES: usize = 4 * 1024 * 1024;
+
+/// Largo máximo de una clave individual en las cachés de memoización (64 KiB).
+const MAX_MEMO_KEY_BYTES: usize = 64 * 1024;
+
+/// Contexto compartido (presupuesto de trabajo, profundidad de recursión y memoización de restos)
+/// de una clasificación de nivel superior. Al agotarse presupuesto o profundidad, falla cerrado a
+/// `R3 unknown`.
 pub(crate) struct ClassifyCtx {
     budget: usize,
     depth: usize,
     exhausted: bool,
+    simple_cache: HashMap<Vec<String>, C>,
+    nested_cache: HashMap<String, C>,
+    memo_bytes: usize,
 }
 
 impl ClassifyCtx {
@@ -470,6 +478,9 @@ impl ClassifyCtx {
             budget,
             depth: 0,
             exhausted: false,
+            simple_cache: HashMap::new(),
+            nested_cache: HashMap::new(),
+            memo_bytes: 0,
         }
     }
 
@@ -488,12 +499,9 @@ impl ClassifyCtx {
         }
     }
 
-    fn enter(&mut self, work: usize) -> bool {
+    fn enter(&mut self) -> bool {
         if self.exhausted || self.depth >= MAX_CLASSIFY_DEPTH {
             self.exhausted = true;
-            return false;
-        }
-        if !self.charge(work) {
             return false;
         }
         self.depth += 1;
@@ -504,7 +512,7 @@ impl ClassifyCtx {
         self.depth = self.depth.saturating_sub(1);
     }
 
-    fn is_exhausted(&self) -> bool {
+    pub(crate) fn is_exhausted(&self) -> bool {
         self.exhausted
     }
 
@@ -513,11 +521,46 @@ impl ClassifyCtx {
         self.exhausted = true;
     }
 
-    fn with_frame<F>(&mut self, work: usize, subject: impl FnOnce() -> String, f: F) -> C
+    fn get_simple(&self, words: &[String]) -> Option<C> {
+        self.simple_cache.get(words).cloned()
+    }
+
+    fn put_simple(&mut self, words: &[String], value: &C) {
+        let key_bytes = words_byte_len(words);
+        let entry_bytes = key_bytes.saturating_add(value.subject.len());
+        if key_bytes > MAX_MEMO_KEY_BYTES
+            || self.memo_bytes.saturating_add(entry_bytes) > MAX_MEMO_BYTES
+        {
+            return;
+        }
+        if !self.simple_cache.contains_key(words) {
+            self.simple_cache.insert(words.to_vec(), value.clone());
+            self.memo_bytes = self.memo_bytes.saturating_add(entry_bytes);
+        }
+    }
+
+    fn get_nested(&self, src: &str) -> Option<C> {
+        self.nested_cache.get(src).cloned()
+    }
+
+    fn put_nested(&mut self, src: &str, value: &C) {
+        let entry_bytes = src.len().saturating_add(value.subject.len());
+        if src.len() > MAX_MEMO_KEY_BYTES
+            || self.memo_bytes.saturating_add(entry_bytes) > MAX_MEMO_BYTES
+        {
+            return;
+        }
+        if !self.nested_cache.contains_key(src) {
+            self.nested_cache.insert(src.to_owned(), value.clone());
+            self.memo_bytes = self.memo_bytes.saturating_add(entry_bytes);
+        }
+    }
+
+    fn with_frame<F>(&mut self, subject: impl FnOnce() -> String, f: F) -> C
     where
         F: FnOnce(&mut Self) -> C,
     {
-        if !self.enter(work) {
+        if !self.enter() {
             return C::new(R3, crate::RiskReason::Unknown, subject());
         }
         let res = f(self);
@@ -590,7 +633,6 @@ pub(crate) fn classify_commands_ctx(
         return C::unknown(fallback_subject);
     }
     ctx.with_frame(
-        CALL_WORK_COST,
         || fallback_subject.to_owned(),
         |ctx| {
             let norms: Vec<EnvSplitReadings> = cmds
@@ -677,14 +719,15 @@ pub(crate) fn classify_commands_ctx(
     )
 }
 
-pub(crate) fn classify_simple(words: &[String]) -> C {
-    let mut ctx = ClassifyCtx::new(words_byte_len(words));
-    classify_simple_ctx(words, &mut ctx)
-}
-
-fn classify_simple_ctx(words: &[String], ctx: &mut ClassifyCtx) -> C {
-    ctx.with_frame(
-        CALL_WORK_COST,
+pub(crate) fn classify_simple_ctx(words: &[String], ctx: &mut ClassifyCtx) -> C {
+    if ctx.is_exhausted() || ctx.depth >= MAX_CLASSIFY_DEPTH {
+        ctx.exhaust();
+        return C::new(R3, crate::RiskReason::Unknown, words.join(" "));
+    }
+    if let Some(cached) = ctx.get_simple(words) {
+        return cached;
+    }
+    let result = ctx.with_frame(
         || words.join(" "),
         |ctx| {
             let norm = normalize_env_split_readings(words, true);
@@ -756,7 +799,11 @@ fn classify_simple_ctx(words: &[String], ctx: &mut ClassifyCtx) -> C {
                 None => base,
             }
         },
-    )
+    );
+    if !ctx.is_exhausted() {
+        ctx.put_simple(words, &result);
+    }
+    result
 }
 
 fn classify_base_unwrapped(
@@ -775,13 +822,12 @@ fn classify_base_unwrapped(
             C::new(R0, ReadOnly, original)
         };
     };
-    let result = classify_unwrapped(
-        first,
-        &unwrapped.words[1..],
-        &unwrapped.words.join(" "),
-        env_index,
-        ctx,
-    );
+    let subject: Cow<'_, str> = if unwrapped.words.len() == 1 {
+        Cow::Borrowed(first.as_str())
+    } else {
+        Cow::Owned(unwrapped.words.join(" "))
+    };
+    let result = classify_unwrapped(first, &unwrapped.words[1..], &subject, env_index, ctx);
     if unwrapped.has_floor {
         result.max(C::unknown(original_words.join(" ")))
     } else {
@@ -796,9 +842,9 @@ fn classify_unwrapped(
     env_index: &mut EnvAssignIndex<'_>,
     ctx: &mut ClassifyCtx,
 ) -> C {
-    let program = first.rsplit('/').next().unwrap_or(first).to_owned();
+    let program = first.rsplit('/').next().unwrap_or(first);
     let args: Vec<&str> = rest.iter().map(String::as_str).collect();
-    let rule = match program.as_str() {
+    let rule = match program {
         "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" => return shell_c(&args, subject, ctx),
         "eval" => {
             if args.len() >= MAX_CLASSIFY_DEPTH
@@ -951,7 +997,7 @@ fn classify_unwrapped(
         "helm" => helm(&args),
         "docker" | "podman" => docker(&args),
         "psql" | "mysql" | "mariadb" | "sqlite3" | "clickhouse-client" => {
-            sql_client(&program, &args)
+            sql_client(program, &args)
         }
         "redis-cli" => redis(&args),
         "curl" => curl(&args),
@@ -2442,10 +2488,18 @@ fn ssh(args: &[&str], subject: &str, ctx: &mut ClassifyCtx) -> C {
 }
 
 fn nested(src: &str, subject: &str, ctx: &mut ClassifyCtx) -> C {
-    if ctx.is_exhausted() {
+    if ctx.is_exhausted() || ctx.depth >= MAX_CLASSIFY_DEPTH {
+        ctx.exhaust();
         return C::new(R3, crate::RiskReason::Unknown, subject);
     }
-    classify_commands_ctx(&simple_commands(src), subject, ctx)
+    if let Some(cached) = ctx.get_nested(src) {
+        return fill_subject(cached, subject);
+    }
+    let res = classify_commands_ctx(&simple_commands(src), "", ctx);
+    if !ctx.is_exhausted() {
+        ctx.put_nested(src, &res);
+    }
+    fill_subject(res, subject)
 }
 
 /// `sh -c`, también dentro de un grupo de opciones cortas (`-lc`, `-ec`, `-xc`) y con `--`

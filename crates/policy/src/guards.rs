@@ -112,6 +112,20 @@ const NON_LAUNCHER_PROGRAMS: &[&str] = &[
     "clickhouse-client",
 ];
 
+/// Tope de memoria para la caché de memoización de `nested_cli_simple` (2 MiB).
+const MAX_SCAN_MEMO_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SCAN_MEMO_KEY_BYTES: usize = 16 * 1024;
+
+#[derive(Hash, PartialEq, Eq)]
+struct SimpleMemoKey {
+    words: Vec<String>,
+    depth: usize,
+    allow_arg_rule: bool,
+    check_local_assigns: bool,
+    left_cwd: bool,
+    saw_claude: bool,
+}
+
 struct ScanCtx<'a> {
     cwd: Option<&'a str>,
     budget: usize,
@@ -121,6 +135,10 @@ struct ScanCtx<'a> {
     /// Estado acumulado: en algún nivel apareció `claude` (como palabra exacta, `./claude`,
     /// primera palabra de una asignación o ruta fuera de `cwd`).
     saw_claude: bool,
+    /// Restos ya comprobados como seguros (`false` sin mutar `left_cwd`/`saw_claude`), evita
+    /// recomputar el mismo sufijo tras múltiples lecturas (`env --u rtk rtk`).
+    safe_simple: HashSet<SimpleMemoKey>,
+    memo_bytes: usize,
 }
 
 impl<'a> ScanCtx<'a> {
@@ -133,6 +151,55 @@ impl<'a> ScanCtx<'a> {
             budget,
             left_cwd: false,
             saw_claude: false,
+            safe_simple: HashSet::new(),
+            memo_bytes: 0,
+        }
+    }
+
+    fn is_safe_simple(
+        &self,
+        words: &[String],
+        depth: usize,
+        allow_arg_rule: bool,
+        check_local_assigns: bool,
+    ) -> bool {
+        if self.safe_simple.is_empty() || words_byte_len(words) > MAX_SCAN_MEMO_KEY_BYTES {
+            return false;
+        }
+        let key = SimpleMemoKey {
+            words: words.to_vec(),
+            depth,
+            allow_arg_rule,
+            check_local_assigns,
+            left_cwd: self.left_cwd,
+            saw_claude: self.saw_claude,
+        };
+        self.safe_simple.contains(&key)
+    }
+
+    fn mark_safe_simple(
+        &mut self,
+        words: &[String],
+        depth: usize,
+        allow_arg_rule: bool,
+        check_local_assigns: bool,
+    ) {
+        let key_bytes = words_byte_len(words);
+        if key_bytes > MAX_SCAN_MEMO_KEY_BYTES
+            || self.memo_bytes.saturating_add(key_bytes) > MAX_SCAN_MEMO_BYTES
+        {
+            return;
+        }
+        let key = SimpleMemoKey {
+            words: words.to_vec(),
+            depth,
+            allow_arg_rule,
+            check_local_assigns,
+            left_cwd: self.left_cwd,
+            saw_claude: self.saw_claude,
+        };
+        if self.safe_simple.insert(key) {
+            self.memo_bytes = self.memo_bytes.saturating_add(key_bytes);
         }
     }
 
@@ -371,6 +438,53 @@ fn nested_cli_text(src: &str, depth: usize, allow_arg_rule: bool, ctx: &mut Scan
         })
 }
 
+fn contains_claude_ci(text: &str) -> bool {
+    text.as_bytes()
+        .windows(6)
+        .any(|w| w.eq_ignore_ascii_case(b"claude"))
+}
+
+fn words_contain_claude_ci(words: &[String]) -> bool {
+    words.iter().any(|w| contains_claude_ci(w))
+}
+
+/// Desciende a `nested_cli_text` o falla cerrado al alcanzar `MAX_NESTED_DEPTH` si el texto
+/// restante menciona `claude` (sin distinguir mayúsculas).
+fn nested_cli_text_nested(
+    src: &str,
+    depth: usize,
+    allow_arg_rule: bool,
+    ctx: &mut ScanCtx<'_>,
+) -> bool {
+    if depth >= MAX_NESTED_DEPTH {
+        return contains_claude_ci(src);
+    }
+    nested_cli_text(src, depth + 1, allow_arg_rule, ctx)
+}
+
+/// Desciende a `nested_cli_simple` o falla cerrado al alcanzar `MAX_NESTED_DEPTH` si las palabras
+/// restantes mencionan `claude` (sin distinguir mayúsculas).
+fn nested_cli_simple_nested(
+    words: &[String],
+    depth: usize,
+    allow_arg_rule: bool,
+    check_local_assigns: bool,
+    assigns: &mut AssignIndex<'_>,
+    ctx: &mut ScanCtx<'_>,
+) -> bool {
+    if depth >= MAX_NESTED_DEPTH {
+        return words_contain_claude_ci(words);
+    }
+    nested_cli_simple(
+        words,
+        depth + 1,
+        allow_arg_rule,
+        check_local_assigns,
+        assigns,
+        ctx,
+    )
+}
+
 fn nested_cli_simple(
     words: &[String],
     depth: usize,
@@ -379,9 +493,13 @@ fn nested_cli_simple(
     assigns: &mut AssignIndex<'_>,
     ctx: &mut ScanCtx<'_>,
 ) -> bool {
-    if !ctx.consume(16usize.saturating_add(words_byte_len(words))) {
+    if ctx.is_safe_simple(words, depth, allow_arg_rule, check_local_assigns) {
+        return false;
+    }
+    if !ctx.consume(2usize.saturating_add(words_byte_len(words))) {
         return true;
     }
+    let state_before = (ctx.left_cwd, ctx.saw_claude);
     let norm = normalize_env_split_readings(words, false);
     if norm.exhausted {
         return true;
@@ -412,6 +530,9 @@ fn nested_cli_simple(
         if check_pair(exp) {
             return true;
         }
+    }
+    if (ctx.left_cwd, ctx.saw_claude) == state_before {
+        ctx.mark_safe_simple(words, depth, allow_arg_rule, check_local_assigns);
     }
     false
 }
@@ -461,8 +582,7 @@ fn nested_cli_simple_prepared(
 
     // `env -S "claude -p x"` deja el comando entero en la primera palabra.
     if first.contains(char::is_whitespace)
-        && depth < MAX_NESTED_DEPTH
-        && nested_cli_text(&unwrapped.join(" "), depth + 1, allow_arg_rule, ctx)
+        && nested_cli_text_nested(&unwrapped.join(" "), depth, allow_arg_rule, ctx)
     {
         return true;
     }
@@ -484,7 +604,7 @@ fn nested_cli_simple_prepared(
                 RtkCommand::ReadOnly | RtkCommand::Other => return false,
                 RtkCommand::Exec(inner) => {
                     if cur_depth >= MAX_NESTED_DEPTH {
-                        return false;
+                        return inner.iter().any(|w| contains_claude_ci(w));
                     }
                     cur_depth += 1;
                     if inner
@@ -505,8 +625,7 @@ fn nested_cli_simple_prepared(
                     );
                 }
                 RtkCommand::Shell(cmd) => {
-                    return cur_depth < MAX_NESTED_DEPTH
-                        && nested_cli_text(cmd, cur_depth + 1, true, ctx);
+                    return nested_cli_text_nested(cmd, cur_depth, true, ctx);
                 }
             }
         }
@@ -518,19 +637,16 @@ fn nested_cli_simple_prepared(
             FlockCommand::None => false,
             FlockCommand::Exec(inner) => {
                 let offset = unwrapped.len() - inner.len();
-                depth < MAX_NESTED_DEPTH
-                    && nested_cli_simple(
-                        &unwrapped[offset..],
-                        depth + 1,
-                        allow_arg_rule,
-                        true,
-                        assigns,
-                        ctx,
-                    )
+                nested_cli_simple_nested(
+                    &unwrapped[offset..],
+                    depth,
+                    allow_arg_rule,
+                    true,
+                    assigns,
+                    ctx,
+                )
             }
-            FlockCommand::Shell(cmd) => {
-                depth < MAX_NESTED_DEPTH && nested_cli_text(cmd, depth + 1, true, ctx)
-            }
+            FlockCommand::Shell(cmd) => nested_cli_text_nested(cmd, depth, true, ctx),
         };
     }
 
@@ -546,29 +662,24 @@ fn nested_cli_simple_prepared(
 
     // Regla 2: shells (`-c`, `-lc`, ...), `eval`, `alias`, intérpretes, `git`, `awk`, `sed`,
     // `find`, `tar` y `make`.
+    let mut scanned_c_cmd: Option<&str> = None;
     if SHELLS.contains(&program) {
-        if let Some(cmd) = shell_c_command(&args)
-            && depth < MAX_NESTED_DEPTH
-            && nested_cli_text(cmd, depth + 1, true, ctx)
-        {
-            return true;
+        if let Some(cmd) = shell_c_command(&args) {
+            if nested_cli_text_nested(cmd, depth, true, ctx) {
+                return true;
+            }
+            scanned_c_cmd = Some(cmd);
         }
     } else if program == "eval" {
-        if args.len() > MAX_NESTED_DEPTH
-            && args[..=MAX_NESTED_DEPTH].iter().all(|&a| a == "eval")
-            && !args
-                .iter()
-                .any(|a| a.contains([';', '|', '&', '\n', '`', '$', '(', ')', '<', '>']))
-        {
-            return false;
+        if depth >= MAX_NESTED_DEPTH {
+            return args.iter().any(|a| contains_claude_ci(a));
         }
-        return depth < MAX_NESTED_DEPTH && nested_cli_text(&args.join(" "), depth + 1, true, ctx);
+        return nested_cli_text(&args.join(" "), depth + 1, true, ctx);
     } else if program == "alias" {
-        return depth < MAX_NESTED_DEPTH
-            && args
-                .iter()
-                .filter_map(|a| a.split_once('=').map(|(_, body)| body))
-                .any(|body| nested_cli_text(body, depth + 1, true, ctx));
+        return args
+            .iter()
+            .filter_map(|a| a.split_once('=').map(|(_, body)| body))
+            .any(|body| nested_cli_text_nested(body, depth, true, ctx));
     } else if INTERPRETERS.contains(&program) || program == "nodejs" {
         if let Some(code) = interpreter_inline_code(program, &args)
             && opaque_hits_claude(&code, depth, true, ctx)
@@ -591,32 +702,32 @@ fn nested_cli_simple_prepared(
     } else if program == "find" {
         return find_exec_hits_claude(&args, depth, assigns, ctx);
     } else if program == "tar" {
-        return depth < MAX_NESTED_DEPTH
-            && tar_exec_commands(&args)
-                .into_iter()
-                .any(|cmd| nested_cli_text(cmd, depth + 1, true, ctx));
+        return tar_exec_commands(&args)
+            .into_iter()
+            .any(|cmd| nested_cli_text_nested(cmd, depth, true, ctx));
     } else if program == "rg" {
-        if depth < MAX_NESTED_DEPTH
-            && rg_exec_commands(&args)
-                .into_iter()
-                .any(|cmd| nested_cli_text(cmd, depth + 1, true, ctx))
+        if rg_exec_commands(&args)
+            .into_iter()
+            .any(|cmd| nested_cli_text_nested(cmd, depth, true, ctx))
         {
             return true;
         }
     } else if program == "sort" {
-        if depth < MAX_NESTED_DEPTH
-            && sort_exec_commands(&args)
-                .into_iter()
-                .any(|cmd| nested_cli_text(cmd, depth + 1, true, ctx))
+        if sort_exec_commands(&args)
+            .into_iter()
+            .any(|cmd| nested_cli_text_nested(cmd, depth, true, ctx))
         {
             return true;
         }
     } else if program == "make" {
-        return depth < MAX_NESTED_DEPTH
-            && make_eval_texts(&args).into_iter().any(|text| {
-                let normalized = strip_make_recipe_prefixes(text);
+        return make_eval_texts(&args).into_iter().any(|text| {
+            let normalized = strip_make_recipe_prefixes(text);
+            if depth >= MAX_NESTED_DEPTH {
+                contains_claude_ci(&normalized)
+            } else {
                 opaque_hits_claude(&normalized, depth, false, ctx)
-            });
+            }
+        });
     }
 
     // Regla 3: lanzadores desconocidos y ejecutores de binarios (`npx`, `uvx`, `npm/pnpm/yarn/bun
@@ -628,11 +739,13 @@ fn nested_cli_simple_prepared(
     }
 
     // Si el argumento es explícitamente un comando (`-c`/`--command`), mantener `allow_arg_rule`.
-    if let Some(cmd) = shell_c_command(&args)
-        && depth < MAX_NESTED_DEPTH
-        && nested_cli_text(cmd, depth + 1, true, ctx)
+    if scanned_c_cmd.is_none()
+        && let Some(cmd) = shell_c_command(&args)
     {
-        return true;
+        if nested_cli_text_nested(cmd, depth, true, ctx) {
+            return true;
+        }
+        scanned_c_cmd = Some(cmd);
     }
 
     let arg_is_command = matches!(program, "watch" | "trap");
@@ -641,11 +754,12 @@ fn nested_cli_simple_prepared(
             return true;
         }
         // Con la regla del argumento suelto apagada (`allow_arg_rule == false`), no se vuelve a
-        // partir recursivamente cada argumento con espacios (alcanza un nivel, H7).
+        // partir recursivamente cada argumento con espacios (alcanza un nivel, H7). Tampoco se
+        // reescanea el argumento ya inspeccionado por `-c`/`--command` (evita 3^k en `bash -c`).
         if (allow_arg_rule || arg_is_command)
+            && Some(*arg) != scanned_c_cmd
             && arg.contains(char::is_whitespace)
-            && depth < MAX_NESTED_DEPTH
-            && nested_cli_text(arg, depth + 1, arg_is_command, ctx)
+            && nested_cli_text_nested(arg, depth, arg_is_command, ctx)
         {
             return true;
         }
@@ -1011,8 +1125,16 @@ fn non_path_arg_indices(program: &str, args: &[&str]) -> Vec<usize> {
 /// Ruta (contiene `/`, no es URL `http(s)://`) cuyo último componente es exactamente `claude` y
 /// que **no** queda léxicamente dentro de `cwd` (o es relativa tras un `cd`/`pushd` hacia fuera).
 fn is_claude_path_outside(word: &str, cwd: Option<&str>, allow_relative: bool) -> bool {
-    let lower = word.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
+    if !word.contains('/') || word.trim_end_matches('/').rsplit('/').next() != Some("claude") {
+        return false;
+    }
+    if word
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || word
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
         return false;
     }
     // Texto libre con espacios (p. ej. un mensaje de commit) no es una ruta salvo que empiece
@@ -1023,9 +1145,6 @@ fn is_claude_path_outside(word: &str, cwd: Option<&str>, allow_relative: bool) -
         && !word.starts_with("./")
         && !word.starts_with("../")
     {
-        return false;
-    }
-    if !word.contains('/') || word.trim_end_matches('/').rsplit('/').next() != Some("claude") {
         return false;
     }
     if !word.starts_with('/') && !word.starts_with('~') && !allow_relative {
@@ -1201,7 +1320,7 @@ fn opaque_hits_claude(
     let exec_ok = !require_exec_hint || has_exec_hint(text);
     if exec_ok {
         let stripped = text.trim_start().trim_start_matches('!');
-        if depth < MAX_NESTED_DEPTH && nested_cli_text(stripped, depth + 1, true, ctx) {
+        if nested_cli_text_nested(stripped, depth, true, ctx) {
             return true;
         }
     }
@@ -1214,7 +1333,7 @@ fn opaque_hits_claude(
             if is_claude_arg(trimmed) {
                 return true;
             }
-            if depth < MAX_NESTED_DEPTH && nested_cli_text(trimmed, depth + 1, false, ctx) {
+            if nested_cli_text_nested(trimmed, depth, false, ctx) {
                 return true;
             }
         }
@@ -1240,8 +1359,7 @@ fn find_exec_hits_claude(
                 j += 1;
             }
             if !inner.is_empty()
-                && depth < MAX_NESTED_DEPTH
-                && nested_cli_simple(&inner, depth + 1, true, true, assigns, ctx)
+                && nested_cli_simple_nested(&inner, depth, true, true, assigns, ctx)
             {
                 return true;
             }
