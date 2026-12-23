@@ -1426,3 +1426,199 @@ fn t22c2b1_piped_stdin_cost_and_cap_stay_bounded() {
     let sh_here = unit.repeat((1024 * 1024 - 16) / unit.len());
     check_case("sh <<< 'x'; repeated ~1MiB", &sh_here, false);
 }
+
+/// T-22c-2b-1 ronda 2 (D1 y D2): sin comportamiento cuadrático en `with_piped_stdin_in_place` y
+/// cota de elementos sintéticos cortos (`max(largo, 16)`).
+#[test]
+fn t22c2b1_r2_dedup_linear_and_short_synthetic_cap() {
+    use std::fmt::Write;
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let limit = Duration::from_secs(2);
+
+    let check_case = |label: &str, cmd: &str, expect_fail_closed: bool| {
+        let input = serde_json::json!({ "command": cmd });
+
+        let (class, elapsed_cls) = measure_bounded_limit(limit, || {
+            engine
+                .classify_tool("Bash", &input, Some("/workspace"))
+                .unwrap()
+        });
+        assert!(
+            elapsed_cls <= limit,
+            "{label} (classify, {} B) tardó {:?} (tope {:?})",
+            cmd.len(),
+            elapsed_cls,
+            limit
+        );
+
+        let (guard, elapsed_guard) = measure_bounded_limit(limit, || {
+            ak_policy::guards::nested_cli("Bash", &input, Some("/workspace"))
+        });
+        assert!(
+            elapsed_guard <= limit,
+            "{label} (nested_cli, {} B) tardó {:?} (tope {:?})",
+            cmd.len(),
+            elapsed_guard,
+            limit
+        );
+
+        let (host, elapsed_host) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(cmd));
+        assert!(
+            elapsed_host <= limit,
+            "{label} (host_guard, {} B) tardó {:?} (tope {:?})",
+            cmd.len(),
+            elapsed_host,
+            limit
+        );
+
+        if expect_fail_closed {
+            assert_eq!(class.class, RiskClass::R3, "{label} debe fallar cerrado R3");
+            assert!(guard.is_some(), "{label} debe fallar cerrado en nested_cli");
+            assert!(
+                matches!(host, ak_policy::host_guard::HostVerdict::Deny(_)),
+                "{label} debe fallar cerrado en host_guard"
+            );
+        }
+    };
+
+    // D1.1: `cat` con 20 000 `<<<` cortos | tee x6 (149 KB).
+    let mut cat20k = String::from("cat ");
+    for i in 0..20_000 {
+        let _ = write!(cat20k, "<<<{i}");
+    }
+    for _ in 0..6 {
+        cat20k.push_str(" | tee");
+    }
+    check_case("D1: cat 20k <<< | tee x6", &cat20k, true);
+
+    // D1.2: `cat` con 80 000 `<<<` cortos | tee x6 (629 KB).
+    let mut cat80k = String::from("cat ");
+    for i in 0..80_000 {
+        let _ = write!(cat80k, "<<<{i}");
+    }
+    for _ in 0..6 {
+        cat80k.push_str(" | tee");
+    }
+    check_case("D1: cat 80k <<< | tee x6", &cat80k, true);
+
+    // D1.3: `cat` con 40 000 `<<<` | `cat` con los mismos 40 000 `<<<` (618 KB).
+    let mut hs40k = String::new();
+    for i in 0..40_000 {
+        let _ = write!(hs40k, "<<<{i}");
+    }
+    let cat40k_dup = format!("cat {hs40k} | cat {hs40k}");
+    check_case("D1: cat 40k <<< | cat same 40k <<<", &cat40k_dup, false);
+
+    // D2: `echo a` seguido de 500 000 etapas `|x` (~1 MiB); falla cerrado rápido por el tope.
+    let mut half_m_pipes = String::with_capacity(1_000_010);
+    half_m_pipes.push_str("echo a");
+    for _ in 0..500_000 {
+        half_m_pipes.push_str("|x");
+    }
+    let input = serde_json::json!({ "command": half_m_pipes });
+    let (class, elapsed_cls) = measure_bounded_limit(DEADLINE, || {
+        engine
+            .classify_tool("Bash", &input, Some("/workspace"))
+            .unwrap()
+    });
+    assert!(
+        elapsed_cls <= DEADLINE,
+        "D2 classify tardó {:?} (tope {:?})",
+        elapsed_cls,
+        DEADLINE
+    );
+    assert_eq!(class.class, RiskClass::R3, "D2 debe fallar cerrado R3");
+
+    let (guard, elapsed_guard) = measure_bounded_limit(DEADLINE, || {
+        ak_policy::guards::nested_cli("Bash", &input, Some("/workspace"))
+    });
+    assert!(
+        elapsed_guard <= DEADLINE,
+        "D2 nested_cli tardó {:?} (tope {:?})",
+        elapsed_guard,
+        DEADLINE
+    );
+    assert!(guard.is_some(), "D2 debe fallar cerrado en nested_cli");
+
+    let (host, elapsed_host) = measure_bounded_limit(DEADLINE, || {
+        ak_policy::host_guard::check_command(&half_m_pipes)
+    });
+    assert!(
+        elapsed_host <= DEADLINE,
+        "D2 host_guard tardó {:?} (tope {:?})",
+        elapsed_host,
+        DEADLINE
+    );
+    assert!(
+        matches!(host, ak_policy::host_guard::HostVerdict::Deny(_)),
+        "D2 debe fallar cerrado en host_guard"
+    );
+}
+
+/// T-22c-2b-1 ronda 2 (D3): la tercera lectura en entradas grandes de 1 MiB con un productor
+/// delante (`echo x | true; `) tarda como mucho el doble que la misma entrada sin productor, en
+/// los tres motores (cota de proporción, sin optimización extra).
+#[test]
+fn t22c2b1_r2_third_reading_ratio_at_most_2x_on_1mib_nested() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let inner = ":;".repeat(500_000);
+    let base = format!("bash -c 'bash -c \"bash -c \\\"{inner}\\\"\"'");
+    let with_prod = format!("echo x | true; {base}");
+    let base_input = serde_json::json!({ "command": base });
+    let prod_input = serde_json::json!({ "command": with_prod });
+
+    fn min_of_three(mut f: impl FnMut()) -> Duration {
+        f();
+        let mut best = Duration::MAX;
+        for _ in 0..3 {
+            let start = Instant::now();
+            f();
+            let dt = start.elapsed();
+            if dt < best {
+                best = dt;
+            }
+        }
+        best
+    }
+
+    let t_cls_base = min_of_three(|| {
+        let _ = engine
+            .classify_tool("Bash", &base_input, Some("/workspace"))
+            .unwrap();
+    });
+    let t_cls_prod = min_of_three(|| {
+        let _ = engine
+            .classify_tool("Bash", &prod_input, Some("/workspace"))
+            .unwrap();
+    });
+    println!("  D3 classify: base={t_cls_base:?}, prod={t_cls_prod:?}");
+    assert!(
+        t_cls_prod <= t_cls_base.saturating_mul(2),
+        "D3 classify: con productor ({t_cls_prod:?}) supera 2x sin productor ({t_cls_base:?})"
+    );
+
+    let t_grd_base = min_of_three(|| {
+        let _ = ak_policy::guards::nested_cli("Bash", &base_input, Some("/workspace"));
+    });
+    let t_grd_prod = min_of_three(|| {
+        let _ = ak_policy::guards::nested_cli("Bash", &prod_input, Some("/workspace"));
+    });
+    println!("  D3 nested_cli: base={t_grd_base:?}, prod={t_grd_prod:?}");
+    assert!(
+        t_grd_prod <= t_grd_base.saturating_mul(2),
+        "D3 nested_cli: con productor ({t_grd_prod:?}) supera 2x sin productor ({t_grd_base:?})"
+    );
+
+    let t_hg_base = min_of_three(|| {
+        let _ = ak_policy::host_guard::check_command(&base);
+    });
+    let t_hg_prod = min_of_three(|| {
+        let _ = ak_policy::host_guard::check_command(&with_prod);
+    });
+    println!("  D3 host_guard: base={t_hg_base:?}, prod={t_hg_prod:?}");
+    assert!(
+        t_hg_prod <= t_hg_base.saturating_mul(2),
+        "D3 host_guard: con productor ({t_hg_prod:?}) supera 2x sin productor ({t_hg_base:?})"
+    );
+}

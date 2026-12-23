@@ -210,6 +210,7 @@ pub(crate) struct Unwrapped<'a> {
     pub(crate) words: &'a [String],
     pub(crate) has_floor: bool,
     pub(crate) stripped_wrapper: bool,
+    pub(crate) spawns_shell_when_empty: bool,
     pub(crate) saw_abbr_valued: bool,
     pub(crate) env_assigns: Vec<(&'a str, &'a str)>,
 }
@@ -560,6 +561,11 @@ impl ClassifyCtx {
 
     pub(crate) fn saw_piped_producer(&self) -> bool {
         self.saw_piped_producer
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_piped_stdin(&mut self, piped_stdin: bool) {
+        self.piped_stdin = piped_stdin;
     }
 
     fn note_parsed(&mut self, parsed: &shell::Parsed) {
@@ -974,17 +980,20 @@ fn classify_base_unwrapped(
 ) -> C {
     let Some(first) = unwrapped.words.first() else {
         // B3: si se quitó algún envoltorio o palabra clave con piso y no quedó nada, nunca es R0.
-        // T-22c-2b-1 D3: `sudo -s`, `sudo -i`, `unshare -r` y demás envoltorios sin comando
-        // evalúan sus here-strings (reales o sintéticos) igual que `shell_c`.
+        // T-22c-2b-1 D3 + B2: solo los envoltorios que sin comando arrancan un shell
+        // (`sudo -s|-i|--shell|--login`, `unshare`, `nsenter`) evalúan sus here-strings igual que
+        // `shell_c`; el resto queda como en `main`.
         // Solo palabras clave heredadas (`}`, `done`) o asignaciones puras: R0.
         let original = original_words.join(" ");
         return if unwrapped.has_floor || unwrapped.stripped_wrapper {
             let mut worst = C::unknown(original.clone());
-            for r in redirects {
-                if r.op == RedirectOp::HereString {
-                    worst = worst
-                        .max(nested(&r.target, &original, ctx))
-                        .max(opaque(&r.target, &original, ctx));
+            if unwrapped.spawns_shell_when_empty {
+                for r in redirects {
+                    if r.op == RedirectOp::HereString {
+                        worst = worst
+                            .max(nested(&r.target, &original, ctx))
+                            .max(opaque(&r.target, &original, ctx));
+                    }
                 }
             }
             worst
@@ -2038,6 +2047,26 @@ pub(crate) fn strip_wrappers_detail_readings(
     strip_wrappers_readings(words, false, mode)
 }
 
+fn sudo_flag_spawns_shell(flag: &str) -> bool {
+    if matches!(flag, "--shell" | "--login") {
+        return true;
+    }
+    if flag.starts_with('-') && !flag.starts_with("--") && flag.len() > 1 {
+        for ch in flag[1..].chars() {
+            if matches!(ch, 's' | 'i') {
+                return true;
+            }
+            if matches!(
+                ch,
+                'u' | 'g' | 'C' | 'D' | 'h' | 'p' | 'r' | 't' | 'T' | 'U' | 'R'
+            ) {
+                break;
+            }
+        }
+    }
+    false
+}
+
 fn strip_wrappers_scan(
     words: &[String],
     unwrap_command_lookup: bool,
@@ -2048,6 +2077,7 @@ fn strip_wrappers_scan(
     let mut i = 0;
     let mut has_floor = false;
     let mut stripped_wrapper = false;
+    let mut spawns_shell_when_empty = false;
     let mut saw_abbr_valued = false;
     let mut env_assigns = Vec::new();
     while i < words.len() {
@@ -2116,6 +2146,7 @@ fn strip_wrappers_scan(
                 has_floor = true;
             }
             stripped_wrapper = true;
+            spawns_shell_when_empty = false;
             i = j;
         } else if WRAPPERS.contains(&base) || (base == "env" && i + 1 < words.len()) {
             if stop_before_env_split
@@ -2125,6 +2156,7 @@ fn strip_wrappers_scan(
                 break;
             }
             stripped_wrapper = true;
+            spawns_shell_when_empty = matches!(base, "unshare" | "nsenter");
             if FLOOR_WRAPPERS.contains(&base) || (has_path && base != "env") {
                 has_floor = true;
             }
@@ -2136,6 +2168,9 @@ fn strip_wrappers_scan(
                 if flag == "--" {
                     i += 1;
                     break;
+                }
+                if base == "sudo" && sudo_flag_spawns_shell(flag) {
+                    spawns_shell_when_empty = true;
                 }
                 if base == "env" {
                     // En la lectura literal (como en `main`), `-S`/`--split-string` (o prefijo) no
@@ -2304,6 +2339,7 @@ fn strip_wrappers_scan(
             }
         } else if base == "timeout" {
             stripped_wrapper = true;
+            spawns_shell_when_empty = false;
             if has_path {
                 has_floor = true;
             }
@@ -2337,6 +2373,7 @@ fn strip_wrappers_scan(
         words: &words[i.min(words.len())..],
         has_floor,
         stripped_wrapper,
+        spawns_shell_when_empty,
         saw_abbr_valued,
         env_assigns,
     }
@@ -2472,15 +2509,8 @@ struct InterpreterFlags {
     long_valued: &'static [&'static str],
 }
 
-pub(crate) fn interpreter_inline_code(program: &str, args: &[&str]) -> Option<String> {
-    let InterpreterFlags {
-        inline_shorts,
-        valued_shorts,
-        attached_shorts,
-        single_char_shorts,
-        long_flags,
-        long_valued,
-    } = match program {
+fn interpreter_flags(program: &str) -> InterpreterFlags {
+    match program {
         "python" | "python3" | "python2" => InterpreterFlags {
             inline_shorts: &['c'],
             valued_shorts: &['W', 'X', 'm'],
@@ -2559,19 +2589,14 @@ pub(crate) fn interpreter_inline_code(program: &str, args: &[&str]) -> Option<St
             long_flags: &[],
             long_valued: &[],
         },
-        "deno" => {
-            if args.first() == Some(&"eval") {
-                return (args.len() > 1).then(|| args[1..].join(" "));
-            }
-            InterpreterFlags {
-                inline_shorts: &['e'],
-                valued_shorts: &[],
-                attached_shorts: &[],
-                single_char_shorts: &[],
-                long_flags: &["--eval"],
-                long_valued: &[],
-            }
-        }
+        "deno" => InterpreterFlags {
+            inline_shorts: &['e'],
+            valued_shorts: &[],
+            attached_shorts: &[],
+            single_char_shorts: &[],
+            long_flags: &["--eval"],
+            long_valued: &[],
+        },
         "pwsh" | "powershell" => InterpreterFlags {
             inline_shorts: &['c'],
             valued_shorts: &['f'],
@@ -2588,7 +2613,21 @@ pub(crate) fn interpreter_inline_code(program: &str, args: &[&str]) -> Option<St
             long_flags: &["--eval", "--print"],
             long_valued: &[],
         },
-    };
+    }
+}
+
+pub(crate) fn interpreter_inline_code(program: &str, args: &[&str]) -> Option<String> {
+    if program == "deno" && args.first() == Some(&"eval") {
+        return (args.len() > 1).then(|| args[1..].join(" "));
+    }
+    let InterpreterFlags {
+        inline_shorts,
+        valued_shorts,
+        attached_shorts,
+        single_char_shorts,
+        long_flags,
+        long_valued,
+    } = interpreter_flags(program);
 
     let mut i = 0;
     while i < args.len() {
@@ -2650,6 +2689,82 @@ pub(crate) fn interpreter_inline_code(program: &str, args: &[&str]) -> Option<St
     None
 }
 
+/// Verdadero si el intérprete lee su programa de la entrada estándar: sin código en línea,
+/// sin `-m` (Python), sin opción de archivo (`-f`/`--file` en PHP/PowerShell) y sin operando
+/// posicional distinto de `-` (T-22c-2b-1 ronda 2, B1).
+pub(crate) fn interpreter_reads_stdin(program: &str, args: &[&str]) -> bool {
+    if interpreter_inline_code(program, args).is_some() {
+        return false;
+    }
+    let InterpreterFlags {
+        valued_shorts,
+        attached_shorts,
+        single_char_shorts,
+        long_valued,
+        ..
+    } = interpreter_flags(program);
+    let is_python = matches!(program, "python" | "python3" | "python2");
+    let is_php_or_pwsh = matches!(program, "php" | "pwsh" | "powershell");
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a == "--" {
+            return match args.get(i + 1) {
+                None | Some(&"-") => true,
+                Some(_) => false,
+            };
+        }
+        if a == "-" {
+            return true;
+        }
+        if long_valued.contains(&a) {
+            if matches!(a, "--file" | "--process-file" | "-File" | "-file") {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--") {
+            if a.starts_with("--file=") || a.starts_with("--process-file=") {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') && a.len() >= 2 {
+            let flags = &a[1..];
+            let mut consumed_next = false;
+            let mut chars = flags.char_indices();
+            while let Some((idx, ch)) = chars.next() {
+                if is_python && ch == 'm' {
+                    return false;
+                }
+                if is_php_or_pwsh && matches!(ch, 'f' | 'F') {
+                    return false;
+                }
+                if single_char_shorts.contains(&ch) {
+                    let _ = chars.next();
+                    continue;
+                }
+                if attached_shorts.contains(&ch) {
+                    break;
+                }
+                if valued_shorts.contains(&ch) {
+                    if idx + ch.len_utf8() == flags.len() {
+                        consumed_next = true;
+                    }
+                    break;
+                }
+            }
+            i += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+        // Operando posicional distinto de `-`: es un script o subcomando, la entrada son datos.
+        return false;
+    }
+    true
+}
+
 fn inline_code(
     program: &str,
     args: &[&str],
@@ -2662,9 +2777,11 @@ fn inline_code(
         // Un script o un REPL: no se sabe qué corre.
         None => opaque(&args.join(" "), subject, ctx),
     };
-    // D2.2 y T-22c-2b-1 D3: here-string (real o sintético) y cuerpo de here-doc hacia un intérprete.
+    let reads_stdin = interpreter_reads_stdin(program, args);
+    // D2.2 y T-22c-2b-1 D3 + B1: here-string (sintético solo si el intérprete lee su programa de
+    // stdin; real como en `main`) y cuerpo de here-doc hacia un intérprete.
     for r in redirects {
-        if r.op == RedirectOp::HereString {
+        if r.op == RedirectOp::HereString && (!r.synthetic || reads_stdin) {
             worst = worst.max(opaque(&r.target, subject, ctx));
         }
         if let Some(hd) = &r.heredoc
@@ -3640,15 +3757,20 @@ fn sql_client(program: &str, args: &[&str], redirects: &[Redirect], mode: LexMod
             if let Some(text) = sql_text(args) {
                 consider(&text);
             }
+            let mut real_here_strings: Vec<&str> = Vec::new();
             for r in redirects {
                 if r.op == RedirectOp::HereString && !r.synthetic {
                     consider(&r.target);
+                    real_here_strings.push(&r.target);
                 }
                 if let Some(hd) = &r.heredoc
                     && !hd.body.is_empty()
                 {
                     consider(&hd.body);
                 }
+            }
+            if real_here_strings.len() >= 2 {
+                consider(&real_here_strings.join(" "));
             }
             if let Some(pos_sql) = positional_sql {
                 consider(&pos_sql);
@@ -4441,5 +4563,40 @@ mod tests {
             interpreter_inline_code("perl", &["-x", "-e", "print 1"]),
             Some("print 1".to_owned())
         );
+    }
+
+    #[test]
+    fn interpreter_reads_stdin_distinguishes_code_from_data() {
+        assert!(interpreter_reads_stdin("python3", &[]));
+        assert!(interpreter_reads_stdin("python3", &["-"]));
+        assert!(interpreter_reads_stdin("python3", &["-u"]));
+        assert!(interpreter_reads_stdin("python3", &["-i"]));
+        assert!(interpreter_reads_stdin("python3", &["-W", "ignore"]));
+        assert!(!interpreter_reads_stdin("python3", &["-m", "json.tool"]));
+        assert!(!interpreter_reads_stdin("python3", &["-um", "json.tool"]));
+        assert!(!interpreter_reads_stdin("python3", &["-c", "print(1)"]));
+        assert!(!interpreter_reads_stdin("python3", &["scripts/leer.py"]));
+        assert!(!interpreter_reads_stdin(
+            "node",
+            &["-e", "process.stdin.pipe(process.stdout)"]
+        ));
+        assert!(!interpreter_reads_stdin("node", &["scripts/leer.js"]));
+        assert!(interpreter_reads_stdin("node", &["-r", "dotenv/config"]));
+        assert!(!interpreter_reads_stdin("ruby", &["script.rb"]));
+        assert!(!interpreter_reads_stdin("perl", &["-ne", "print"]));
+        assert!(interpreter_reads_stdin("ruby", &[]));
+    }
+
+    #[test]
+    fn sudo_flag_spawns_shell_handles_short_and_long_flags() {
+        assert!(sudo_flag_spawns_shell("-s"));
+        assert!(sudo_flag_spawns_shell("-i"));
+        assert!(sudo_flag_spawns_shell("-Es"));
+        assert!(sudo_flag_spawns_shell("--shell"));
+        assert!(sudo_flag_spawns_shell("--login"));
+        assert!(!sudo_flag_spawns_shell("-u"));
+        assert!(!sudo_flag_spawns_shell("-us"));
+        assert!(!sudo_flag_spawns_shell("-ui"));
+        assert!(!sudo_flag_spawns_shell("-E"));
     }
 }

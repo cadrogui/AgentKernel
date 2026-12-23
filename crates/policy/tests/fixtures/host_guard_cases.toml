@@ -1348,3 +1348,124 @@ command = "python3 - <<'EOF'\nprint(1 + 2)\nEOF"
 expect = "allow"
 note = "T-22c-2b-1 control: python3 here-doc inofensivo"
 
+# T-22c-2b-1 ronda 2: A, B1, B2 y C.
+[[case]]
+command = "psql <<< 'DROP' <<< 'TABLE users'"
+expect = "deny"
+note = "T-22c-2b-1 r2 A: psql con dos here-strings reales"
+
+[[case]]
+command = "psql <<< 'DELETE' <<< 'FROM users'"
+expect = "deny"
+note = "T-22c-2b-1 r2 A: psql DELETE con dos here-strings reales"
+
+[[case]]
+command = "sqlite3 db <<< 'DROP' <<< 'TABLE users'"
+expect = "deny"
+note = "T-22c-2b-1 r2 A: sqlite3 con dos here-strings reales"
+
+[[case]]
+command = """echo '{"cmd": "kubectl delete ns prod"}' | python3 -m json.tool"""
+expect = "allow"
+note = "T-22c-2b-1 r2 B1: datos JSON a python3 -m json.tool"
+
+[[case]]
+command = """echo '{"cmd": "kubectl delete ns prod"}' | python3 -c 'import json,sys; print(json.load(sys.stdin))'"""
+expect = "allow"
+note = "T-22c-2b-1 r2 B1: datos JSON a python3 -c"
+
+[[case]]
+command = """echo '{"cmd": "kubectl delete ns prod"}' | node -e 'process.stdin.pipe(process.stdout)'"""
+expect = "allow"
+note = "T-22c-2b-1 r2 B1: datos JSON a node -e"
+
+[[case]]
+command = """echo '{"cmd": "kubectl delete ns prod"}' | ruby script.rb"""
+expect = "allow"
+note = "T-22c-2b-1 r2 B1: datos JSON a ruby script.rb"
+
+[[case]]
+command = """echo "import os; os.system('kubectl delete ns prod')" | python3 -"""
+expect = "deny"
+note = "T-22c-2b-1 r2 B1: código por stdin a python3 -"
+
+[[case]]
+command = """echo "import os; os.system('kubectl delete ns prod')" | python3 -u"""
+expect = "deny"
+note = "T-22c-2b-1 r2 B1: código por stdin a python3 -u"
+
+[[case]]
+command = """echo "import os; os.system('kubectl delete ns prod')" | python3 -i"""
+expect = "deny"
+note = "T-22c-2b-1 r2 B1: código por stdin a python3 -i"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | xargs"
+expect = "allow"
+note = "T-22c-2b-1 r2 B2: xargs sin comando no ejecuta shell"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | nohup"
+expect = "allow"
+note = "T-22c-2b-1 r2 B2: nohup sin comando"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | timeout 5"
+expect = "allow"
+note = "T-22c-2b-1 r2 B2: timeout sin comando"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | exec"
+expect = "allow"
+note = "T-22c-2b-1 r2 B2: exec sin comando"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | time"
+expect = "allow"
+note = "T-22c-2b-1 r2 B2: time sin comando"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | sudo"
+expect = "allow"
+note = "T-22c-2b-1 r2 B2: sudo sin -s/-i ni comando"
+
+[[case]]
+command = "xargs <<< 'kubectl delete ns prod'"
+expect = "allow"
+note = "T-22c-2b-1 r2 B2: xargs con here-string real queda como en main"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | sudo -s"
+expect = "deny"
+note = "T-22c-2b-1 r2 B2: sudo -s sigue subiendo"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | unshare -r"
+expect = "deny"
+note = "T-22c-2b-1 r2 B2: unshare -r sigue subiendo"
+
+[[case]]
+command = "A=1 echo 'kubectl delete ns prod' | sh"
+expect = "deny"
+note = "T-22c-2b-1 r2 C: asignación delante del productor"
+
+[[case]]
+command = "time -p echo 'kubectl delete ns prod' | sh"
+expect = "deny"
+note = "T-22c-2b-1 r2 C: time -p delante del productor"
+
+[[case]]
+command = "command -p echo 'kubectl delete ns prod' | sh"
+expect = "deny"
+note = "T-22c-2b-1 r2 C: command -p delante del productor"
+
+[[case]]
+command = "printf 'git push --mirror\\n' | sh"
+expect = "deny"
+note = "T-22c-2b-1 r2 C: printf con \\n en el formato"
+
+[[case]]
+command = "printf -- '%s\\n' 'kubectl delete ns prod' | sh"
+expect = "deny"
+note = "T-22c-2b-1 r2 C: printf con -- inicial"
+

@@ -2602,3 +2602,54 @@ tool = "Bash"
 input = { command = "echo 'claude -p hi' | mytool" }
 deny = false
 
+# T-22c-2b-1 ronda 2: B1 (intérpretes con programa vs stdin), B2 (envoltorios sin comando), C (printf).
+[[case]]
+tool = "Bash"
+input = { command = """echo '{"system": "hola", "model": "claude"}' | python3 -m json.tool""" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "echo 'ver `claude` en docs' | python3 -c 'import sys; print(len(sys.stdin.read()))'" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = """echo "import os; os.system('claude -p hi')" | python3""" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = """echo "import os; os.system('claude -p hi')" | python3 -""" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo claude | xargs -n1" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "echo claude | xargs" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "echo 'claude -p hi' | sudo -s" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo 'claude -p hi' | unshare -r" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "printf 'claude\\n' | sh" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "printf -- 'claude -p hi\\n' | sh" }
+deny = true
+

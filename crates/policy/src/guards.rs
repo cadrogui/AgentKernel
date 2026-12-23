@@ -17,9 +17,10 @@ use std::collections::{HashMap, HashSet};
 use crate::rules::{
     FlockCommand, GitExecEntry, INTERPRETERS, READ_ONLY, RtkCommand, Unwrapped,
     collect_env_assignments, exec_env_values, git_exec_entries, interpreter_inline_code,
-    make_eval_texts, normalize_env_split_readings, positionals, rg_exec_commands, sed_exec_texts,
-    short_group_valued_flag, sort_exec_commands, strip_make_recipe_prefixes,
-    strip_wrappers_detail_readings, tar_exec_commands, unwrap_flock, unwrap_rtk, words_byte_len,
+    interpreter_reads_stdin, make_eval_texts, normalize_env_split_readings, positionals,
+    rg_exec_commands, sed_exec_texts, short_group_valued_flag, sort_exec_commands,
+    strip_make_recipe_prefixes, strip_wrappers_detail_readings, tar_exec_commands, unwrap_flock,
+    unwrap_rtk, words_byte_len,
 };
 use crate::shell::{self, LexMode, Redirect, RedirectOp, TRUNCATED_SENTINEL};
 use crate::tools::canonical_tool;
@@ -814,14 +815,12 @@ fn nested_cli_simple_prepared(
     #[cfg(not(test))]
     let use_c_shortcut = true;
 
-    // B.1 y T-22c-2b-1 D3: si tras desenvolver los envoltorios no queda programa (`sudo -s <<< …`,
-    // `sudo -i <<< …`, `unshare -r <<< …`), se revisan aquí los here-strings del comando antes de
-    // salir (como texto de comando si se quitó un envoltorio o palabra con piso). Si hay programa,
-    // los here-strings reales se revisan abajo junto con los argumentos con espacios, después de
-    // las exenciones de programas que no lanzan nada (`READ_ONLY`, `NON_LAUNCHER_PROGRAMS`, `git`,
-    // intérpretes con su propia regla).
+    // B.1 y T-22c-2b-1 D3 + B2: si tras desenvolver los envoltorios no queda programa y el
+    // envoltorio arranca un shell (`sudo -s|-i|--shell|--login`, `unshare`, `nsenter`), se
+    // revisan aquí los here-strings (reales o sintéticos) como texto de comando; el resto queda
+    // como en `main` (solo here-strings reales con `here_strings_hit_claude`).
     let Some(first) = unwrapped.first() else {
-        if (detail.has_floor || detail.stripped_wrapper)
+        if detail.spawns_shell_when_empty
             && shell_here_strings_hit_claude(redirects, depth, use_c_shortcut, ctx)
         {
             return true;
@@ -967,10 +966,13 @@ fn nested_cli_simple_prepared(
         {
             return true;
         }
-        // D2.2 y punto 6c: here-string y cuerpo de here-doc hacia un intérprete (`python3 <<< "..."`,
-        // `lua <<'EOF' ...`).
+        // D2.2, punto 6c y T-22c-2b-1 B1: here-string (sintético solo si el intérprete lee su
+        // programa de stdin; real como en `main`) y cuerpo de here-doc hacia un intérprete.
+        let reads_stdin = interpreter_reads_stdin(program, &args);
         if redirects.iter().any(|r| {
-            (r.op == RedirectOp::HereString && opaque_hits_claude(&r.target, depth, true, ctx))
+            (r.op == RedirectOp::HereString
+                && (!r.synthetic || reads_stdin)
+                && opaque_hits_claude(&r.target, depth, true, ctx))
                 || r.heredoc
                     .as_ref()
                     .is_some_and(|hd| opaque_hits_claude(&hd.body, depth, true, ctx))

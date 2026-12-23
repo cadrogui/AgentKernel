@@ -273,23 +273,63 @@ pub(crate) fn has_piped_producer(commands: &[SimpleCommand]) -> bool {
         .any(|cmd| cmd.piped_to_next && is_literal_producer(cmd))
 }
 
-fn is_literal_producer(cmd: &SimpleCommand) -> bool {
+fn is_shell_var_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Devuelve `(nombre_base, args)` del comando tras saltear palabras clave del shell, asignaciones
+/// iniciales (`NOMBRE=valor`) y los prefijos `time [-p]`, `command [-p]` y `builtin`.
+fn producer_command(cmd: &SimpleCommand) -> Option<(&str, &[String])> {
     let mut i = 0;
     while let Some(w) = cmd.words.get(i) {
+        let s = w.as_str();
         if matches!(
-            w.as_str(),
-            "{" | "(" | "!" | "then" | "do" | "else" | "elif" | "time" | "command" | "builtin"
-        ) {
+            s,
+            "{" | "(" | "!" | "then" | "do" | "else" | "elif" | "builtin"
+        ) || is_shell_var_assignment(s)
+        {
             i += 1;
+        } else if matches!(s, "time" | "command") {
+            i += 1;
+            if cmd.words.get(i).map(String::as_str) == Some("-p") {
+                i += 1;
+            }
         } else {
             break;
         }
     }
-    let Some(first) = cmd.words.get(i) else {
+    let first = cmd.words.get(i)?;
+    let base = first.rsplit('/').next().unwrap_or(first);
+    Some((base, &cmd.words[i + 1..]))
+}
+
+/// Reemplaza en el formato de `printf` únicamente las secuencias `\n`, `\t` y `\r` por un espacio.
+fn replace_printf_ws_escapes(fmt: &str) -> String {
+    let mut out = String::with_capacity(fmt.len());
+    let mut chars = fmt.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && matches!(chars.as_str().as_bytes().first(), Some(b'n' | b't' | b'r')) {
+            let _ = chars.next();
+            out.push(' ');
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn is_literal_producer(cmd: &SimpleCommand) -> bool {
+    let Some((base, args)) = producer_command(cmd) else {
         return false;
     };
-    let base = first.rsplit('/').next().unwrap_or(first);
-    let args = &cmd.words[i + 1..];
     match base {
         "echo" | "printf" => true,
         "cat" => {
@@ -321,20 +361,7 @@ fn is_literal_producer(cmd: &SimpleCommand) -> bool {
 /// `Some(texts)` si sí lo es (aunque `texts` esté vacío, p. ej. `echo` sin argumentos, para que
 /// corte la propagación de tuberías previas).
 fn literal_producer_texts(cmd: &SimpleCommand) -> Option<Vec<String>> {
-    let mut i = 0;
-    while let Some(w) = cmd.words.get(i) {
-        if matches!(
-            w.as_str(),
-            "{" | "(" | "!" | "then" | "do" | "else" | "elif" | "time" | "command" | "builtin"
-        ) {
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    let first = cmd.words.get(i)?;
-    let base = first.rsplit('/').next().unwrap_or(first);
-    let args = &cmd.words[i + 1..];
+    let (base, args) = producer_command(cmd)?;
     match base {
         "echo" => {
             let mut start = 0;
@@ -356,11 +383,26 @@ fn literal_producer_texts(cmd: &SimpleCommand) -> Option<Vec<String>> {
             }
         }
         "printf" => {
+            let args = if args.first().map(String::as_str) == Some("--") {
+                &args[1..]
+            } else {
+                args
+            };
             if args.is_empty() {
                 return Some(Vec::new());
             }
+            let fmt = replace_printf_ws_escapes(&args[0]);
             let mut out = Vec::with_capacity(2);
-            let all = args.join(" ");
+            let all = if args.len() == 1 {
+                fmt
+            } else {
+                let mut s = fmt;
+                for a in &args[1..] {
+                    s.push(' ');
+                    s.push_str(a);
+                }
+                s
+            };
             if !all.is_empty() {
                 out.push(all);
             }
@@ -410,12 +452,17 @@ fn literal_producer_texts(cmd: &SimpleCommand) -> Option<Vec<String>> {
     }
 }
 
+/// Costo mínimo por redirección sintética para acotar la cantidad total de elementos bajo el tope
+/// en bytes (`echo a | x | x ...` con textos de 1 byte).
+const MIN_SYNTHETIC_REDIRECT_COST: usize = 16;
+
 /// Agrega here-strings sintéticos (`Redirect.synthetic = true`) a cada comando que recibe entrada
 /// por tubería desde productores literales (`echo`, `printf`, `cat` con here-string/here-doc),
 /// atravesando filtros intermedios (`tee`, `sed`, `cat archivo`) y cortando en productores cuyo
 /// terminador es `|` o `|&` (sin cortar entre hermanos de un grupo `{ …; } |` o `( … ) |`).
 ///
-/// Devuelve `(comandos, true)` si la suma de bytes sintéticos supera `4 * input_bytes + 4096`.
+/// Devuelve `(comandos, true)` si la suma de costos sintéticos (`max(largo, 16)` por redirección)
+/// supera `4 * input_bytes + 4096`.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn with_piped_stdin(
     commands: &[SimpleCommand],
@@ -439,15 +486,37 @@ fn with_piped_stdin_in_place(commands: &mut [SimpleCommand], input_bytes: usize)
             None
         };
         if !flowing.is_empty() {
+            let orig_len = cmd.redirects.len();
+            let orig_here_count = cmd.redirects[..orig_len]
+                .iter()
+                .filter(|r| r.op == RedirectOp::HereString)
+                .count();
+            let orig_here_set: Option<HashSet<String>> = if orig_here_count > 4 {
+                Some(
+                    cmd.redirects[..orig_len]
+                        .iter()
+                        .filter(|r| r.op == RedirectOp::HereString)
+                        .map(|r| r.target.clone())
+                        .collect(),
+                )
+            } else {
+                None
+            };
             for text in &flowing {
-                if cmd
-                    .redirects
-                    .iter()
-                    .any(|r| r.op == RedirectOp::HereString && r.target == *text)
-                {
+                let already_present = if orig_here_count == 0 {
+                    false
+                } else if let Some(set) = &orig_here_set {
+                    set.contains(text.as_str())
+                } else {
+                    cmd.redirects[..orig_len]
+                        .iter()
+                        .any(|r| r.op == RedirectOp::HereString && r.target == *text)
+                };
+                if already_present {
                     continue;
                 }
-                total_synthetic_bytes = total_synthetic_bytes.saturating_add(text.len());
+                total_synthetic_bytes = total_synthetic_bytes
+                    .saturating_add(text.len().max(MIN_SYNTHETIC_REDIRECT_COST));
                 if total_synthetic_bytes > cap {
                     return true;
                 }
@@ -3919,16 +3988,35 @@ mod tests {
             vec!["foo bar"]
         );
         assert_eq!(synthetic_targets("command echo hi | sh", 1), vec!["hi"]);
+        assert_eq!(synthetic_targets("command -p echo hi | sh", 1), vec!["hi"]);
+        assert_eq!(synthetic_targets("time -p echo hi | sh", 1), vec!["hi"]);
+        assert_eq!(synthetic_targets("A=1 echo hi | sh", 1), vec!["hi"]);
+        assert_eq!(
+            synthetic_targets("A=1 B=2 time -p echo hi | sh", 1),
+            vec!["hi"]
+        );
         assert_eq!(synthetic_targets("builtin echo hi | sh", 1), vec!["hi"]);
 
-        // `printf` con uno y con varios argumentos.
+        // `printf` con uno y con varios argumentos, con `--` inicial y reemplazo de `\n`/`\t`/`\r`.
         assert_eq!(
             synthetic_targets("printf 'kubectl delete ns prod\\n' | sh", 1),
-            vec!["kubectl delete ns prod\\n"]
+            vec!["kubectl delete ns prod "]
+        );
+        assert_eq!(
+            synthetic_targets("printf 'a\\tb\\rc\\n' | sh", 1),
+            vec!["a b c "]
         );
         assert_eq!(
             synthetic_targets("printf '%s\\n' 'kubectl delete ns prod' | bash", 1),
-            vec!["%s\\n kubectl delete ns prod", "kubectl delete ns prod"]
+            vec!["%s  kubectl delete ns prod", "kubectl delete ns prod"]
+        );
+        assert_eq!(
+            synthetic_targets("printf -- '%s\\n' 'kubectl delete ns prod' | sh", 1),
+            vec!["%s  kubectl delete ns prod", "kubectl delete ns prod"]
+        );
+        assert_eq!(
+            synthetic_targets("printf -- 'kubectl delete ns prod\\n' | sh", 1),
+            vec!["kubectl delete ns prod "]
         );
 
         // `cat` con here-string y con here-doc; `cat archivo` no es productor.

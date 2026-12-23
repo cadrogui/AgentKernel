@@ -986,12 +986,12 @@ mod legacy_veto_tests {
         assert!(guards::nested_cli("Bash", &input_cli, Some("/workspace")).is_some());
     }
 
-    /// T-22c-2b-1 (Tests 4a y 4b): propiedad sobre >= 2000 textos generados con vocabulario que
-    /// incluye tuberías, `|&`, `<<<`, comillas, `echo`, `printf`, `cat`, `sh`, `bash -c`, `sudo`,
-    /// `tee`, grupos y cargas de riesgo:
+    /// T-22c-2b-1 (Tests 4a y 4b, ronda 2 E.3): propiedad con generador por plantillas dentro de
+    /// la región `<productor> <carga> <tubería> [<filtro> <tubería>] <consumidor>` (L-1060):
     /// (a) el resultado final de cada motor es >= que `New` sola, >= que `New` con `piped_stdin`
-    ///     sola (también verifica que `saw_piped_producer` nunca omite un caso que sube), y >= que
-    ///     `Legacy` sola (veto);
+    ///     sola (verifica que `saw_piped_producer` nunca omite un caso que sube) y >= que `Legacy`
+    ///     sola (veto), afirmando además un mínimo de casos (>= 300) donde la lectura 3 da más que
+    ///     la lectura 1 y un mínimo (>= 300) donde un productor está presente y da lo mismo;
     /// (b) sobre textos con `is_legacy_equivalent == true`, la lectura 3 da lo mismo que la 1 en
     ///     los tres motores.
     #[test]
@@ -1009,39 +1009,57 @@ mod legacy_veto_tests {
             "SELECT 1",
             "ls -la",
             "cargo test",
+            r#"{"model": "claude"}"#,
+            r#"{"cmd": "kubectl delete ns prod"}"#,
+            "import os; os.system('kubectl delete ns prod')",
+            "import os; os.system('claude -p hi')",
         ];
-        const FRAG: &[&str] = &[
-            " ",
-            " | ",
-            " |& ",
-            " <<< ",
-            "; ",
-            " && ",
-            " || ",
-            "'",
-            "\"",
-            "echo ",
-            "echo -n ",
-            "printf '%s\\n' ",
-            "cat <<< ",
+        const FILTERS: &[&str] = &[
+            "",
+            "",
+            "",
+            "tee /tmp/x | ",
+            "cat | ",
+            "sed s/a/b/ | ",
+            "echo x | ",
+        ];
+        const CONSUMERS: &[&str] = &[
             "sh",
+            "sh",
+            "bash",
             "bash -s",
-            "bash -c ",
-            "sudo ",
+            "zsh",
+            "dash",
+            "/bin/sh",
+            "sudo sh",
             "sudo -s",
-            "tee /tmp/x",
-            "{ ",
-            "; }",
-            "( ",
-            " )",
-            "grep x",
-            "mytool",
+            "sudo -i",
+            "env sh",
+            "nohup sh",
+            "timeout 5 sh",
+            "rtk sh",
+            "unshare -r",
             "python3",
+            "python3 -",
+            "python3 -u",
+            "node",
+            "python3 -m json.tool",
+            "python3 -c 'import sys; print(len(sys.stdin.read()))'",
+            "python3 scripts/leer.py",
+            "node -e 'process.stdin.pipe(process.stdout)'",
+            "ruby script.rb",
             "ssh host",
             "psql",
-            "sqlite3 prod.db ",
-            "rtk ",
-            "env ",
+            "sqlite3 db",
+            "xargs",
+            "xargs -n1",
+            "nohup",
+            "timeout 5",
+            "sudo",
+            "grep x",
+            "tee notas.md",
+            "wc -c",
+            "mytool",
         ];
 
         struct Lcg(u64);
@@ -1058,13 +1076,53 @@ mod legacy_veto_tests {
             }
         }
 
-        let mut rng = Lcg(0x5eed_22c2_b001);
+        let quote = |rng: &mut Lcg, text: &str| -> String {
+            let r = rng.pick(10);
+            if r < 5 && !text.contains('\'') {
+                format!("'{text}'")
+            } else if r < 8 && !text.contains('"') && !text.contains('$') && !text.contains('`') {
+                format!("\"{text}\"")
+            } else {
+                text.to_owned()
+            }
+        };
+
+        let mut rng = Lcg(0x5eed_22c2_b002);
+        let mut piped_strictly_higher = 0usize;
+        let mut producer_same_result = 0usize;
+
         for _ in 0..2500 {
-            let n_frags = 2 + rng.pick(7);
-            let mut parts: Vec<&str> = (0..n_frags).map(|_| FRAG[rng.pick(FRAG.len())]).collect();
-            let pos = rng.pick(parts.len() + 1);
-            parts.insert(pos, PAYLOADS[rng.pick(PAYLOADS.len())]);
-            let cmd = parts.concat();
+            let payload = PAYLOADS[rng.pick(PAYLOADS.len())];
+            let q = quote(&mut rng, payload);
+            let producer = match rng.pick(12) {
+                0 | 1 => format!("echo {q}"),
+                2 => format!("echo -n {q}"),
+                3 => format!("printf '%s\\n' {q}"),
+                4 => format!("printf {}", quote(&mut rng, &format!("{payload}\\n"))),
+                5 => format!("printf -- '%s\\n' {q}"),
+                6 => format!("cat <<< {q}"),
+                7 => format!("A=1 echo {q}"),
+                8 => format!("time -p echo {q}"),
+                9 => format!("command -p echo {q}"),
+                10 => format!("{{ echo {q}; }}"),
+                _ => format!("( echo {q} )"),
+            };
+            let pipe = if rng.pick(12) == 0 { " |& " } else { " | " };
+            let filter = FILTERS[rng.pick(FILTERS.len())];
+            let consumer = CONSUMERS[rng.pick(CONSUMERS.len())];
+            let core = format!("{producer}{pipe}{filter}{consumer}");
+            let cmd = match rng.pick(8) {
+                0..=3 => core,
+                4 => format!("true && {core}"),
+                5 => format!("{core}; echo listo"),
+                6 if !core.contains('"') && !core.contains('$') && !core.contains('\\') => {
+                    format!("bash -c \"{core}\"")
+                }
+                7 if !core.contains('"') && !core.contains('$') && !core.contains('\\') => {
+                    format!("eval \"{core}\"")
+                }
+                _ => core,
+            };
 
             // Classifier: final >= New, final >= New+piped, y Legacy R3 => final R3.
             let c_final = Classifier::classify_text(&cmd);
@@ -1145,7 +1203,24 @@ mod legacy_veto_tests {
                 h_final >= h_new && h_final >= h_piped && h_final >= h_leg,
                 "host_guard final={h_final} < (new={h_new}, piped={h_piped}, leg={h_leg}): {cmd:?}"
             );
+
+            if c_piped.class > c_new.class || (g_piped && !g_new) || (h_piped && !h_new) {
+                piped_strictly_higher += 1;
+            } else if c_piped.class == c_new.class && g_piped == g_new && h_piped == h_new {
+                producer_same_result += 1;
+            }
         }
+        println!(
+            "piped_stdin_property: total=2500 piped_strictly_higher={piped_strictly_higher} producer_same_result={producer_same_result}"
+        );
+        assert!(
+            piped_strictly_higher >= 300,
+            "pocos casos donde lectura 3 da más que lectura 1: {piped_strictly_higher}"
+        );
+        assert!(
+            producer_same_result >= 300,
+            "pocos casos con productor donde lectura 3 da lo mismo: {producer_same_result}"
+        );
 
         // (b) Sobre textos con `is_legacy_equivalent == true`, la lectura 3 da lo mismo que la 1.
         const PLAIN_FRAG: &[&str] = &[

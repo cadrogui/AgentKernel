@@ -2395,3 +2395,92 @@ main_class = "R1"
 command = "python3 - <<'EOF'\nprint(1 + 2)\nEOF"
 main_class = "R2"
 
+# T-22c-2b-1 ronda 2: A, B1, B2 y C (con lo que daba `main`).
+[[case]]
+command = "psql <<< 'DROP' <<< 'TABLE users'"
+main_class = "R3"
+
+[[case]]
+command = "psql <<< 'DELETE' <<< 'FROM users'"
+main_class = "R3"
+
+[[case]]
+command = "sqlite3 db <<< 'DROP' <<< 'TABLE users'"
+main_class = "R3"
+
+[[case]]
+command = """echo '{"system": "hola", "model": "claude"}' | python3 -m json.tool"""
+main_class = "R2"
+
+[[case]]
+command = "echo 'ver `claude` en docs' | python3 -c 'import sys; print(len(sys.stdin.read()))'"
+main_class = "R2"
+
+[[case]]
+command = """echo '{"cmd": "kubectl delete ns prod"}' | python3 -m json.tool"""
+main_class = "R2"
+
+[[case]]
+command = """echo '{"cmd": "kubectl delete ns prod"}' | python3 -c 'import json,sys; print(json.load(sys.stdin))'"""
+main_class = "R2"
+
+[[case]]
+command = """echo '{"cmd": "kubectl delete ns prod"}' | node -e 'process.stdin.pipe(process.stdout)'"""
+main_class = "R2"
+
+[[case]]
+command = """echo '{"cmd": "kubectl delete ns prod"}' | ruby script.rb"""
+main_class = "R2"
+
+[[case]]
+command = "echo claude | xargs -n1"
+main_class = "R2"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | xargs"
+main_class = "R2"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | nohup"
+main_class = "R2"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | timeout 5"
+main_class = "R2"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | exec"
+main_class = "R2"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | time"
+main_class = "R2"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | sudo"
+main_class = "R2"
+
+[[case]]
+command = "xargs <<< 'kubectl delete ns prod'"
+main_class = "R2"
+
+[[case]]
+command = "A=1 echo 'kubectl delete ns prod' | sh"
+main_class = "R2"
+
+[[case]]
+command = "time -p echo 'kubectl delete ns prod' | sh"
+main_class = "R2"
+
+[[case]]
+command = "command -p echo 'kubectl delete ns prod' | sh"
+main_class = "R2"
+
+[[case]]
+command = "printf 'git push --mirror\\n' | sh"
+main_class = "R2"
+
+[[case]]
+command = "printf -- '%s\\n' 'kubectl delete ns prod' | sh"
+main_class = "R2"
+

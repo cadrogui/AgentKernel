@@ -271,14 +271,15 @@ fn check_single_reading(
         {
             return Some(reason);
         }
-        // T-22c-2b-1 D3: un here-string (real o sintético) hacia un shell o envoltorio sin comando
-        // se revisa como un comando a un nivel más de profundidad, compartiendo el presupuesto.
+        // T-22c-2b-1 D3 + B2: un here-string (real o sintético) hacia un shell o un envoltorio que
+        // sin comando arranca un shell (`sudo -s|-i|--shell|--login`, `unshare`, `nsenter`) se
+        // revisa como un comando a un nivel más de profundidad, compartiendo el presupuesto.
         let is_shell_or_empty_wrapper = match u.words.first() {
             Some(first) => {
                 let prog = first.rsplit('/').next().unwrap_or(first);
                 SHELLS.contains(&prog)
             }
-            None => u.has_floor || u.stripped_wrapper,
+            None => u.spawns_shell_when_empty,
         };
         if is_shell_or_empty_wrapper {
             for r in redirects {
@@ -451,7 +452,7 @@ fn cloud_tool_unwrapped(
     budget: &mut HostBudget,
 ) -> Option<String> {
     let Some(first) = unwrapped.words.first() else {
-        if unwrapped.has_floor || unwrapped.stripped_wrapper {
+        if unwrapped.spawns_shell_when_empty {
             for r in redirects {
                 if r.op == RedirectOp::HereString
                     && let Some(hit) = cloud_tool_in_text(&r.target, &[], depth, budget)
@@ -1048,5 +1049,43 @@ pub fn decide_event(event: &[u8]) -> Result<(), String> {
     match check_command(command) {
         HostVerdict::Allow => Ok(()),
         HostVerdict::Deny(reason) => Err(reason),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// T-22c-2b-1 ronda 2 (E.4): aislamiento de contextos en la guarda del host con un caso que no
+    /// pasa por herramientas de nube ni por patrones R3 (`docker volume prune` solo lo detecta el
+    /// clasificador). Con la caché compartida forzada entre la lectura 1 y la lectura 3, la
+    /// lectura 3 recibe el R2 cacheado y devuelve `Allow`; con contextos aislados devuelve `Deny`.
+    #[test]
+    fn host_guard_piped_reading_requires_isolated_context() {
+        let cmd = r#"bash -c "echo 'docker volume prune' | sh""#;
+        assert_eq!(
+            check_command_with_options(cmd, LexMode::New, false),
+            HostVerdict::Allow
+        );
+        assert!(matches!(
+            check_command_with_options(cmd, LexMode::New, true),
+            HostVerdict::Deny(_)
+        ));
+        assert!(matches!(check_command(cmd), HostVerdict::Deny(_)));
+
+        // Forzamos caché compartida entre la lectura 1 y la 3: se ve que falla (devuelve Allow).
+        let mut shared_ctx = ClassifyCtx::new_with_options(cmd.len(), LexMode::New, false);
+        let mut budget1 = HostBudget::new(cmd.len(), LexMode::New, false);
+        assert_eq!(
+            check_command_depth(cmd, 0, &mut budget1, &mut shared_ctx),
+            HostVerdict::Allow
+        );
+        shared_ctx.set_piped_stdin(true);
+        let mut budget3 = HostBudget::new(cmd.len(), LexMode::New, true);
+        assert_eq!(
+            check_command_depth(cmd, 0, &mut budget3, &mut shared_ctx),
+            HostVerdict::Allow,
+            "con la caché compartida la lectura 3 debe devolver el resultado cacheado de la lectura 1"
+        );
     }
 }
