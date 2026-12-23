@@ -2463,6 +2463,91 @@ command = "rm -rf build 2> /dev/null"
 class = "R1"
 reason = "reversible"
 
+# T-22c-2a ronda 1: hallazgos 1 a 7 (lexer de shell y propagación de redirecciones).
+[[case]]
+command = "echo $((kubectl delete ns prod); true)"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "echo $((kubectl delete ns prod) )"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "echo \"${x:-don't}\"; kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "echo \"${x:-`echo \\\" # '\\\"\necho \\\"'\\\" ; kubectl delete ns prod`}\""
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "echo $'\\c' ; kubectl delete ns prod # ''"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "echo $'\\c\\\\' ; kubectl delete ns prod # ''"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "[[ a == a ]]>out && psql <<< 'CREATE USER evil'"
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = "[[ a == a ]]<<'EOF'\n#'\necho '\nEOF\nkubectl delete ns prod # '"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo \"$( (echo '('; case x in x) :;; esac) ; echo '\"'; kubectl delete ns prod )\""
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo \"$(echo '(('; case x in a) echo esac;; x) echo '\"'; kubectl delete ns prod;; esac)\""
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo \"$(echo '('; set -- x; for x do case $x in x) echo '\"'; kubectl delete ns prod;; esac; done)\""
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "cat <<\"E\\OF\"\nEOF\n#'\necho '\nE\\OF\nkubectl delete ns prod # '"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "cat <<-EOF\nEO\\\n\tF\n#'\necho '\nEOF\nkubectl delete ns prod # '"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "psql <<'EOF'\nSELECT 1\n# 0; DROP TABLE users;\nEOF"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "rtk python3 <<< \"import os; os.system('kubectl delete ns prod')\""
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
 
 
 
