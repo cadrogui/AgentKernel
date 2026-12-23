@@ -1699,11 +1699,11 @@ command = "terraform plan -var-file=$F"
 class = "R0"
 reason = "read_only"
 
-# B9.3: `sed '1{e}'` antes de `}`.
+# B9.3: `sed '1{e}'` antes de `}` (ronda 3 E: con comando R3 después de `}` para que falle si se revierte).
 [[case]]
-command = "sed '1{e}' README.md"
-class = "R2"
-reason = "unknown"
+command = "sed '1{e}; e kubectl delete ns prod' README.md"
+class = "R3"
+reason = "data_destruction"
 unknown = true
 
 # --- T-22b ronda 2: R1, R2, R4, R6, R8 y R10 ---
@@ -1867,6 +1867,84 @@ unknown = true
 command = "export GIT_CONFIG_KEY_0=core.sshCommand && export GIT_CONFIG_VALUE_0='kubectl delete ns prod' && git fetch"
 class = "R3"
 reason = "data_destruction"
+unknown = true
+
+# --- T-22b ronda 3: A, B, C y E ---
+
+# A: normalización previa de `env -S` conserva límites de argumentos y piso R2.
+[[case]]
+command = 'env -S "bash" -c "kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env -S "-u" ls kubectl delete ns prod'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env -S "sh -c" "kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "env -S'aws s3 ls'"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+# B: GNU `time` con `-o`/`-f` y `command` con ruta.
+[[case]]
+command = "/usr/bin/time -o cargo kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "/usr/bin/time -f cargo kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "/usr/bin/command kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+# C: la última asignación no pisa a las anteriores.
+[[case]]
+command = "GIT_CONFIG_KEY_0=core.sshCommand GIT_CONFIG_VALUE_0='kubectl delete ns prod' git fetch && GIT_CONFIG_VALUE_0=true true"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "S='kubectl delete ns prod' git --config-env=core.sshCommand=S fetch && S=ssh git status"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+# E: `NODE_OPTIONS` (`-r` pegado, `--experimental_loader`) y `JDK_JAVA_OPTIONS` (`@archivo`).
+[[case]]
+command = "export NODE_OPTIONS='-r./evil.js'"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "export NODE_OPTIONS='--experimental_loader=./evil.js'"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "export JDK_JAVA_OPTIONS='@/tmp/jvm.opts'"
+class = "R2"
+reason = "unknown"
 unknown = true
 
 
