@@ -1951,8 +1951,8 @@ mod tests {
     fn run_bash_probe(dir: &std::path::Path, script: &str) -> Vec<Vec<String>> {
         let harness = format!(
             "exec 9>&1\n\
-             p1() {{ printf 'CMD\\0p1\\0%d\\0' \"$#\" >&9; if [ \"$#\" -gt 0 ]; then printf '%s\\0' \"$@\" >&9; fi; }}\n\
-             p2() {{ printf 'CMD\\0p2\\0%d\\0' \"$#\" >&9; if [ \"$#\" -gt 0 ]; then printf '%s\\0' \"$@\" >&9; fi; }}\n\
+             p1() {{ printf '%s\\0' CMD p1 \"$#\" \"$@\" >&9; }}\n\
+             p2() {{ printf '%s\\0' CMD p2 \"$#\" \"$@\" >&9; }}\n\
              {script}\n"
         );
         let out = Command::new("bash")

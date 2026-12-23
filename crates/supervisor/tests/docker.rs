@@ -1161,8 +1161,8 @@ fn shell_lexer_conformance_matches_bash_5_in_sandbox() {
     let mut full_script = String::from(
         "set -u\n\
          exec 9>&1\n\
-         p1() { printf 'CMD\\0p1\\0%d\\0' \"$#\" >&9; if [ \"$#\" -gt 0 ]; then printf '%s\\0' \"$@\" >&9; fi; }\n\
-         p2() { printf 'CMD\\0p2\\0%d\\0' \"$#\" >&9; if [ \"$#\" -gt 0 ]; then printf '%s\\0' \"$@\" >&9; fi; }\n\
+         p1() { printf '%s\\0' CMD p1 \"$#\" \"$@\" >&9; }\n\
+         p2() { printf '%s\\0' CMD p2 \"$#\" \"$@\" >&9; }\n\
          d=$(mktemp -d)\n\
          cd \"$d\"\n",
     );
