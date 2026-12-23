@@ -12,7 +12,7 @@
 //!   nombre armado por partes (`c=cla; ${c}ude`) ni base64.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::rules::{
     FlockCommand, GitExecEntry, INTERPRETERS, READ_ONLY, RtkCommand, Unwrapped,
@@ -290,15 +290,22 @@ fn nested_cli_text(src: &str, depth: usize, allow_arg_rule: bool, ctx: &mut Scan
         return true;
     }
     let raw_cmds = simple_commands(src);
-    let norm_cmds: Vec<Cow<'_, [String]>> = raw_cmds
-        .iter()
-        .map(|words| normalize_env_split(words).0)
-        .collect();
-    let details: Vec<Unwrapped<'_>> = norm_cmds
+    let mut all_cmds: Vec<Cow<'_, [String]>> = Vec::with_capacity(raw_cmds.len());
+    for words in &raw_cmds {
+        let norm = normalize_env_split(words, false);
+        if norm.exhausted {
+            return true;
+        }
+        all_cmds.push(Cow::Borrowed(words.as_slice()));
+        if norm.expanded {
+            all_cmds.push(norm.words);
+        }
+    }
+    let details: Vec<Unwrapped<'_>> = all_cmds
         .iter()
         .map(|words| strip_wrappers_detail(words))
         .collect();
-    let non_path_masks: Vec<NonPathMask> = norm_cmds
+    let non_path_masks: Vec<NonPathMask> = all_cmds
         .iter()
         .zip(&details)
         .map(|(words, detail)| non_path_word_mask(words, detail.words))
@@ -313,13 +320,13 @@ fn nested_cli_text(src: &str, depth: usize, allow_arg_rule: bool, ctx: &mut Scan
     // Mención exacta de `claude` acumulada en `ScanCtx` para detectar expansiones en el nombre
     // del programa incluso en shells anidados o comandos desenvueltos (`rtk`, `find -exec`, etc.).
     if !ctx.saw_claude
-        && mentions_exact_claude(&norm_cmds, &non_path_masks, ctx.cwd, ctx.allow_relative())
+        && mentions_exact_claude(&all_cmds, &non_path_masks, ctx.cwd, ctx.allow_relative())
     {
         ctx.saw_claude = true;
     }
 
     // Asignaciones presentes en el texto (`FOO='claude -p x'; git --config-env=...`, `export ...`).
-    let assigns: Vec<(&str, &str)> = norm_cmds
+    let assigns: Vec<(&str, &str)> = all_cmds
         .iter()
         .zip(&details)
         .flat_map(|(words, detail)| collect_env_assignments(words, detail))
@@ -333,7 +340,7 @@ fn nested_cli_text(src: &str, depth: usize, allow_arg_rule: bool, ctx: &mut Scan
         }
     }
 
-    norm_cmds
+    all_cmds
         .iter()
         .zip(&details)
         .zip(&non_path_masks)
@@ -359,19 +366,39 @@ fn nested_cli_simple(
     assigns: &[(&str, &str)],
     ctx: &mut ScanCtx<'_>,
 ) -> bool {
-    let (norm, _) = normalize_env_split(words);
-    let detail = strip_wrappers_detail(&norm);
-    let mask = non_path_word_mask(&norm, detail.words);
-    nested_cli_simple_prepared(
-        &norm,
-        &detail,
-        &mask,
+    let norm = normalize_env_split(words, false);
+    if norm.exhausted {
+        return true;
+    }
+    let lit_detail = strip_wrappers_detail(words);
+    let lit_mask = non_path_word_mask(words, lit_detail.words);
+    if nested_cli_simple_prepared(
+        words,
+        &lit_detail,
+        &lit_mask,
         depth,
         allow_arg_rule,
         check_local_assigns,
         assigns,
         ctx,
-    )
+    ) {
+        return true;
+    }
+    if norm.expanded {
+        let norm_detail = strip_wrappers_detail(&norm.words);
+        let norm_mask = non_path_word_mask(&norm.words, norm_detail.words);
+        return nested_cli_simple_prepared(
+            &norm.words,
+            &norm_detail,
+            &norm_mask,
+            depth,
+            allow_arg_rule,
+            check_local_assigns,
+            assigns,
+            ctx,
+        );
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1111,6 +1138,14 @@ fn opaque_hits_claude(
     if !ctx.consume(text.len()) {
         return true;
     }
+    if !text.is_empty()
+        && !matches!(text, "cd" | "pushd")
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return !require_exec_hint && text.eq_ignore_ascii_case("claude");
+    }
     let exec_ok = !require_exec_hint || has_exec_hint(text);
     if exec_ok {
         let stripped = text.trim_start().trim_start_matches('!');
@@ -1176,6 +1211,13 @@ fn git_exec_hits_claude(
     if entries.is_empty() {
         return false;
     }
+    let needed_vars: HashSet<&str> = entries
+        .iter()
+        .filter_map(|e| match e {
+            GitExecEntry::EnvVar(v) => Some(*v),
+            GitExecEntry::Value(_) => None,
+        })
+        .collect();
     let mut assign_map: Option<HashMap<&str, Vec<&str>>> = None;
     for entry in entries {
         match entry {
@@ -1187,10 +1229,10 @@ fn git_exec_hits_claude(
             GitExecEntry::EnvVar(var) => {
                 let map = assign_map.get_or_insert_with(|| {
                     let mut m: HashMap<&str, Vec<&str>> = HashMap::new();
+                    let mut seen: HashSet<(&str, &str)> = HashSet::new();
                     for &(k, v) in assigns {
-                        let vals = m.entry(k).or_default();
-                        if !vals.contains(&v) {
-                            vals.push(v);
+                        if needed_vars.contains(k) && seen.insert((k, v)) {
+                            m.entry(k).or_default().push(v);
                         }
                     }
                     m

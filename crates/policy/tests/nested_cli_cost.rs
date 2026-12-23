@@ -333,3 +333,60 @@ fn many_assigns_with_many_git_config_env_stay_linear_and_within_budget() {
     assert_ne!(decision.reason, "nested_cli");
     assert_eq!(class.class, RiskClass::R2);
 }
+
+/// B1 (T-22b ronda 4): 80.000 asignaciones distintas a la misma variable `A=0..A=79999` seguidas
+/// de `git --config-env=core.sshCommand=X status` no pueden volverse cuadráticas al deduplicar.
+#[test]
+fn many_distinct_assigns_same_var_with_git_config_env_stay_linear() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let mut command = String::with_capacity(650_000);
+    for i in 0..80_000 {
+        use std::fmt::Write;
+        let _ = write!(command, "A={i} ");
+    }
+    command.push_str("git --config-env=core.sshCommand=X status");
+    let input = serde_json::json!({ "command": command });
+
+    let ((class, decision), elapsed) = measure_bounded(|| {
+        engine
+            .evaluate_tool("Bash", &input, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        elapsed <= MAX_EVAL_DURATION,
+        "80k A=i + git --config-env tardó {:?} (tope {:?})",
+        elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert_ne!(decision.reason, "nested_cli");
+    assert_eq!(class.class, RiskClass::R2);
+}
+
+/// B2 (T-22b ronda 4): 35.000 `GIT_CONFIG_VALUE_0` con valores distintos no pueden volverse
+/// cuadráticos al deduplicar en `exec_env_values`.
+#[test]
+fn many_distinct_git_config_values_stay_linear() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let mut command = String::with_capacity(900_000);
+    command.push_str("GIT_CONFIG_KEY_0=core.sshCommand ");
+    for i in 0..35_000 {
+        use std::fmt::Write;
+        let _ = write!(command, "GIT_CONFIG_VALUE_0={i} ");
+    }
+    command.push_str("git fetch");
+    let input = serde_json::json!({ "command": command });
+
+    let ((class, decision), elapsed) = measure_bounded(|| {
+        engine
+            .evaluate_tool("Bash", &input, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        elapsed <= MAX_EVAL_DURATION,
+        "35k GIT_CONFIG_VALUE_0 distintos tardó {:?} (tope {:?})",
+        elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert_ne!(decision.reason, "nested_cli");
+    assert_eq!(class.class, RiskClass::R2);
+}

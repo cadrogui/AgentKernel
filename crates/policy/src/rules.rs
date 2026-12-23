@@ -402,12 +402,12 @@ pub(crate) fn exec_env_values<'a>(assigns: &[(&'a str, &'a str)]) -> Vec<Cow<'a,
             }
             let values = git_config_values.get_or_insert_with(|| {
                 let mut map: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+                let mut seen: HashSet<(&'a str, &'a str)> = HashSet::new();
                 for &(k, v) in assigns {
-                    if let Some(i) = k.strip_prefix("GIT_CONFIG_VALUE_") {
-                        let entry = map.entry(i).or_default();
-                        if !entry.contains(&v) {
-                            entry.push(v);
-                        }
+                    if let Some(i) = k.strip_prefix("GIT_CONFIG_VALUE_")
+                        && seen.insert((i, v))
+                    {
+                        map.entry(i).or_default().push(v);
                     }
                 }
                 map
@@ -433,7 +433,13 @@ pub(crate) fn exec_env_values<'a>(assigns: &[(&'a str, &'a str)]) -> Vec<Cow<'a,
 
 fn opaque_env_value(value: &str, subject: &str) -> C {
     let base = opaque(value, subject);
-    if value.trim().is_empty() {
+    if value.trim().is_empty()
+        || (value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            && !value.starts_with("mkfs")
+            && !DISK_DESTROYERS.contains(&value))
+    {
         base
     } else {
         base.max(nested(value, subject))
@@ -449,35 +455,49 @@ fn fill_subject(mut c: C, subject: &str) -> C {
 
 /// Clasifica un conjunto de comandos simples del mismo texto compartiendo las asignaciones de
 /// entorno entre ellos (R10: `export GIT_CONFIG_KEY_0=... && export GIT_CONFIG_VALUE_0=...`).
+/// Cuando hay `env -S`/`--split-string`, se evalúan la lectura literal y la normalizada y vale
+/// la peor (A ronda 4); si se agota `MAX_ENV_SPLIT_PASSES`, falla cerrado (`R3 unknown`).
 pub(crate) fn classify_commands(cmds: &[Vec<String>], fallback_subject: &str) -> C {
     if cmds.is_empty() {
         return C::unknown(fallback_subject);
     }
-    let normalized: Vec<(Cow<'_, [String]>, bool)> = cmds
+    let norms: Vec<EnvSplitNorm<'_>> = cmds
         .iter()
-        .map(|words| normalize_env_split(words))
+        .map(|words| normalize_env_split(words, true))
         .collect();
-    let unwrapped_all: Vec<Unwrapped<'_>> = normalized
+    let mut readings: Vec<(&[String], Unwrapped<'_>)> = Vec::with_capacity(cmds.len());
+    let mut exhausted_floor: Option<C> = None;
+    for (raw, norm) in cmds.iter().zip(&norms) {
+        let mut lit_u = strip_wrappers_inner(raw, true);
+        if norm.expanded {
+            lit_u.has_floor = true;
+        }
+        readings.push((raw.as_slice(), lit_u));
+        if norm.expanded {
+            let mut norm_u = strip_wrappers_inner(norm.words.as_ref(), true);
+            norm_u.has_floor = true;
+            readings.push((norm.words.as_ref(), norm_u));
+        }
+        if norm.exhausted {
+            let fail = C::new(R3, crate::RiskReason::Unknown, raw.join(" "));
+            exhausted_floor = Some(match exhausted_floor {
+                Some(prev) => prev.max(fail),
+                None => fail,
+            });
+        }
+    }
+    let all_assigns: Vec<(&str, &str)> = readings
         .iter()
-        .map(|(words, had_split)| {
-            let mut u = strip_wrappers_inner(words, true);
-            if *had_split {
-                u.has_floor = true;
-            }
-            u
-        })
+        .flat_map(|(words, u)| collect_env_assignments(words, u))
         .collect();
-    let all_assigns: Vec<(&str, &str)> = normalized
+    let mut base = readings
         .iter()
-        .zip(&unwrapped_all)
-        .flat_map(|((words, _), u)| collect_env_assignments(words, u))
-        .collect();
-    let base = normalized
-        .iter()
-        .zip(&unwrapped_all)
-        .map(|((words, _), u)| classify_base_unwrapped(words, u, &all_assigns))
+        .map(|(words, u)| classify_base_unwrapped(words, u, &all_assigns))
         .reduce(C::max)
         .unwrap_or_else(|| C::unknown(fallback_subject));
+    if let Some(fail) = exhausted_floor {
+        base = base.max(fail);
+    }
     let exec_env = exec_env_values(&all_assigns)
         .into_iter()
         .map(|value| opaque_env_value(&value, ""))
@@ -490,13 +510,29 @@ pub(crate) fn classify_commands(cmds: &[Vec<String>], fallback_subject: &str) ->
 }
 
 pub(crate) fn classify_simple(words: &[String]) -> C {
-    let (norm, had_split) = normalize_env_split(words);
-    let mut unwrapped = strip_wrappers_inner(&norm, true);
-    if had_split {
-        unwrapped.has_floor = true;
+    let norm = normalize_env_split(words, true);
+    let mut lit_u = strip_wrappers_inner(words, true);
+    if norm.expanded {
+        lit_u.has_floor = true;
     }
-    let assigns = collect_env_assignments(&norm, &unwrapped);
-    let base = classify_base_unwrapped(&norm, &unwrapped, &assigns);
+    let norm_u = if norm.expanded {
+        let mut u = strip_wrappers_inner(norm.words.as_ref(), true);
+        u.has_floor = true;
+        Some(u)
+    } else {
+        None
+    };
+    let mut assigns = collect_env_assignments(words, &lit_u);
+    if let Some(ref u) = norm_u {
+        assigns.extend(collect_env_assignments(norm.words.as_ref(), u));
+    }
+    let mut base = classify_base_unwrapped(words, &lit_u, &assigns);
+    if let Some(ref u) = norm_u {
+        base = base.max(classify_base_unwrapped(norm.words.as_ref(), u, &assigns));
+    }
+    if norm.exhausted {
+        base = base.max(C::new(R3, crate::RiskReason::Unknown, words.join(" ")));
+    }
     // Asignaciones que el programa va a ejecutar (`GIT_SSH_COMMAND='…'`, `export ...`, `LESSOPEN`, etc.).
     let exec_env = exec_env_values(&assigns)
         .into_iter()
@@ -995,19 +1031,152 @@ pub(crate) fn short_group_valued_flag(flag: &str, valued_shorts: &[char]) -> Opt
 /// Tope de pasadas de normalización para `env -S` / `--split-string` anidados.
 const MAX_ENV_SPLIT_PASSES: usize = 8;
 
+/// Resultado de normalizar `env -S` / `--split-string` en una lista de palabras.
+pub(crate) struct EnvSplitNorm<'a> {
+    pub(crate) words: Cow<'a, [String]>,
+    pub(crate) expanded: bool,
+    pub(crate) exhausted: bool,
+}
+
+/// Parte el argumento de `env -S` / `--split-string` siguiendo las reglas de GNU coreutils 9.7
+/// (`env --help` y `env -v -S`):
+/// - Fuera de comillas: separa por espacios en blanco y por `\_`; `#` al inicio de palabra y `\c`
+///   cortan hasta el final; comillas simples y dobles abren regiones entrecomilladas; `;`, `|`,
+///   `&`, `(`, `)` y la comilla invertida son caracteres comunes.
+/// - Comillas simples: `\\` y `\'` se desescapan; el resto es literal.
+/// - Comillas dobles: `\_` produce un espacio literal (sin partir), y `\t`/`\n`/`\r`/`\f`/`\v`/
+///   `\\`/`\"`/`\'`/`\$`/`\#` se desescapan.
+///
+/// Una sola pasada, estrictamente lineal en `val.len()`.
 fn split_env_string(val: &str) -> Vec<String> {
-    if val.trim().is_empty() {
-        return Vec::new();
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = val.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else if ch == '\\' {
+                match chars.peek().copied() {
+                    Some('\\' | '\'') => {
+                        if let Some(escaped) = chars.next() {
+                            cur.push(escaped);
+                        }
+                    }
+                    _ => cur.push('\\'),
+                }
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' {
+                match chars.next() {
+                    Some('_') => cur.push(' '),
+                    Some('t') => cur.push('\t'),
+                    Some('n') => cur.push('\n'),
+                    Some('r') => cur.push('\r'),
+                    Some('f') => cur.push('\x0c'),
+                    Some('v') => cur.push('\x0b'),
+                    Some(c @ ('\\' | '"' | '\'' | '$' | '#')) => cur.push(c),
+                    Some(other) => {
+                        cur.push('\\');
+                        cur.push(other);
+                    }
+                    None => cur.push('\\'),
+                }
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if in_word {
+                out.push(std::mem::take(&mut cur));
+                in_word = false;
+            }
+            continue;
+        }
+        if ch == '#' && !in_word {
+            break;
+        }
+        if ch == '\'' {
+            in_single = true;
+            in_word = true;
+            continue;
+        }
+        if ch == '"' {
+            in_double = true;
+            in_word = true;
+            continue;
+        }
+        if ch == '\\' {
+            match chars.next() {
+                Some('_') => {
+                    if in_word {
+                        out.push(std::mem::take(&mut cur));
+                        in_word = false;
+                    }
+                }
+                Some('c') => break,
+                Some('t') => {
+                    cur.push('\t');
+                    in_word = true;
+                }
+                Some('n') => {
+                    cur.push('\n');
+                    in_word = true;
+                }
+                Some('r') => {
+                    cur.push('\r');
+                    in_word = true;
+                }
+                Some('f') => {
+                    cur.push('\x0c');
+                    in_word = true;
+                }
+                Some('v') => {
+                    cur.push('\x0b');
+                    in_word = true;
+                }
+                Some(c @ ('\\' | '"' | '\'' | '$' | '#')) => {
+                    cur.push(c);
+                    in_word = true;
+                }
+                Some(other) => {
+                    cur.push(other);
+                    in_word = true;
+                }
+                None => {
+                    cur.push('\\');
+                    in_word = true;
+                }
+            }
+            continue;
+        }
+        cur.push(ch);
+        in_word = true;
     }
-    simple_commands(val).into_iter().flatten().collect()
+    if in_word {
+        out.push(cur);
+    }
+    out
 }
 
 /// Comprueba si las opciones de un `env` incluyen `-S` o `--split-string`.
+/// `-` suelto cuenta como opción (como `-i` en BSD/macOS) para no perder `env - -S …`.
 fn env_has_split_option(args: &[String]) -> bool {
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
-        if !flag.starts_with('-') || flag == "-" || flag == "--" {
+        if !flag.starts_with('-') || flag == "--" {
             return false;
         }
         if flag == "--split-string" || flag.starts_with("--split-string=") {
@@ -1052,7 +1221,7 @@ fn expand_leading_env_split(words: &[String]) -> Option<Vec<String>> {
     let mut i = 1;
     while i < words.len() {
         let flag = words[i].as_str();
-        if !flag.starts_with('-') || flag == "-" {
+        if !flag.starts_with('-') {
             break;
         }
         if flag == "--" {
@@ -1147,19 +1316,31 @@ fn expand_leading_env_split(words: &[String]) -> Option<Vec<String>> {
 }
 
 /// Normaliza `env -S` / `--split-string` en posición de envoltorio (también detrás de otros
-/// envoltorios o palabras clave) hasta `MAX_ENV_SPLIT_PASSES` pasadas (A). Devuelve las palabras
-/// normalizadas y `true` si hubo al menos una expansión.
-pub(crate) fn normalize_env_split(words: &[String]) -> (Cow<'_, [String]>, bool) {
+/// envoltorios o palabras clave) hasta `MAX_ENV_SPLIT_PASSES` pasadas (A). Usa el mismo criterio
+/// `unwrap_command_lookup` que quien la llama (`true` en el clasificador, `false` en guardas).
+/// Marca `exhausted = true` si tras agotar el tope sigue quedando un `env` con `-S`.
+pub(crate) fn normalize_env_split(
+    words: &[String],
+    unwrap_command_lookup: bool,
+) -> EnvSplitNorm<'_> {
     if !words.iter().any(|w| w.rsplit('/').next() == Some("env")) {
-        return (Cow::Borrowed(words), false);
+        return EnvSplitNorm {
+            words: Cow::Borrowed(words),
+            expanded: false,
+            exhausted: false,
+        };
     }
     let mut current: Cow<'_, [String]> = Cow::Borrowed(words);
     let mut expanded = false;
     for _ in 0..MAX_ENV_SPLIT_PASSES {
-        let detail = strip_wrappers_scan(&current, false, true);
+        let detail = strip_wrappers_scan(&current, unwrap_command_lookup, true);
         let prefix_len = current.len().saturating_sub(detail.words.len());
         let Some(rewritten) = expand_leading_env_split(detail.words) else {
-            break;
+            return EnvSplitNorm {
+                words: current,
+                expanded,
+                exhausted: false,
+            };
         };
         let mut next = Vec::with_capacity(prefix_len + rewritten.len());
         next.extend_from_slice(&current[..prefix_len]);
@@ -1167,7 +1348,17 @@ pub(crate) fn normalize_env_split(words: &[String]) -> (Cow<'_, [String]>, bool)
         current = Cow::Owned(next);
         expanded = true;
     }
-    (current, expanded)
+    let detail = strip_wrappers_scan(&current, unwrap_command_lookup, true);
+    let exhausted = detail
+        .words
+        .first()
+        .is_some_and(|w| w.rsplit('/').next() == Some("env"))
+        && env_has_split_option(&detail.words[1..]);
+    EnvSplitNorm {
+        words: current,
+        expanded,
+        exhausted,
+    }
 }
 
 pub(crate) fn strip_wrappers(words: &[String]) -> &[String] {
@@ -1270,12 +1461,9 @@ fn strip_wrappers_scan(
                     break;
                 }
                 if base == "env" {
-                    if flag == "--split-string" {
-                        has_floor = true;
-                        i += 2;
-                        continue;
-                    }
-                    if flag.starts_with("--split-string=") {
+                    // En la lectura literal (como en `main`), `-S`/`--split-string` no salta la
+                    // palabra siguiente: queda expuesta para el clasificador y las guardas.
+                    if flag == "--split-string" || flag.starts_with("--split-string=") {
                         has_floor = true;
                         i += 1;
                         continue;
@@ -1286,12 +1474,12 @@ fn strip_wrappers_scan(
                             .char_indices()
                             .find(|&(_, c)| matches!(c, 'u' | 'C' | 'a' | 'P' | 'S'))
                         {
-                            let at_end = idx + ch.len_utf8() == shorts.len();
                             if ch == 'S' {
                                 has_floor = true;
-                                i += if at_end { 2 } else { 1 };
+                                i += 1;
                                 continue;
                             }
+                            let at_end = idx + ch.len_utf8() == shorts.len();
                             if at_end {
                                 if !matches!(flag, "-u" | "-P") {
                                     has_floor = true;
@@ -1530,6 +1718,9 @@ const R3_PATTERNS: &[(&str, crate::RiskReason)] = &[
 ];
 
 pub(crate) fn r3_pattern(text: &str, subject: &str) -> Option<C> {
+    if text.len() < 3 || !text.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
     let lower = text.to_ascii_lowercase();
     R3_PATTERNS
         .iter()
@@ -1567,6 +1758,9 @@ fn opaque(text: &str, subject: &str) -> C {
 fn quoted_strings(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for quote in ['\'', '"', '`'] {
+        if !text.contains(quote) {
+            continue;
+        }
         let parts: Vec<&str> = text.split(quote).collect();
         out.extend(parts.iter().skip(1).step_by(2).map(|s| (*s).to_owned()));
     }
@@ -2962,6 +3156,13 @@ fn git_exec_config(args: &[&str], env_assigns: &[(&str, &str)], subject: &str) -
     if entries.is_empty() {
         return None;
     }
+    let needed_vars: HashSet<&str> = entries
+        .iter()
+        .filter_map(|e| match e {
+            GitExecEntry::EnvVar(v) => Some(*v),
+            GitExecEntry::Value(_) => None,
+        })
+        .collect();
     let mut assign_map: Option<HashMap<&str, Vec<&str>>> = None;
     entries
         .into_iter()
@@ -2970,10 +3171,10 @@ fn git_exec_config(args: &[&str], env_assigns: &[(&str, &str)], subject: &str) -
             GitExecEntry::EnvVar(var) => {
                 let map = assign_map.get_or_insert_with(|| {
                     let mut m: HashMap<&str, Vec<&str>> = HashMap::new();
+                    let mut seen: HashSet<(&str, &str)> = HashSet::new();
                     for &(k, v) in env_assigns {
-                        let vals = m.entry(k).or_default();
-                        if !vals.contains(&v) {
-                            vals.push(v);
+                        if needed_vars.contains(k) && seen.insert((k, v)) {
+                            m.entry(k).or_default().push(v);
                         }
                     }
                     m

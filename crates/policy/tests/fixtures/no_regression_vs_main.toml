@@ -1265,3 +1265,73 @@ main_class = "R0"
 [[case]]
 command = "sed '1{e}; e kubectl delete ns prod' README.md"
 main_class = "R2"
+
+# --- T-22b ronda 4 (A): dos lecturas de env -S, partidor propio, env -, tope cerrado -------
+
+[[case]]
+command = 'env -S "FOO=a;true" kubectl delete ns prod'
+main_class = "R3"
+
+[[case]]
+command = 'env -S "FOO=a;true" claude -p hi'
+main_class = "R2"
+
+[[case]]
+command = """env -S 'sh -c "`true` `claude -p hi`"'"""
+main_class = "R2"
+
+[[case]]
+command = """env -S 'bash -c true;"npx claude"'"""
+main_class = "R2"
+
+[[case]]
+command = 'env -S "-u #c" ls claude -p hi'
+main_class = "R0"
+
+[[case]]
+command = """env -S 'kubectl\\_delete\\_ns\\_prod'"""
+main_class = "R2"
+
+[[case]]
+command = 'env -S -i -S -i -S -i -S -i -S -i -S -i -S -i -S -i -S "claude -p hi"'
+main_class = "R2"
+
+[[case]]
+command = 'env -S -i -S -i -S -i -S -i -S -i -S -i -S -i -S -i -S "bash" -c "kubectl delete ns prod"'
+main_class = "R3"
+
+[[case]]
+command = 'env - -S "claude -p hi"'
+main_class = "R2"
+
+[[case]]
+command = 'env - -S "bash" -c "kubectl delete ns prod"'
+main_class = "R3"
+
+[[case]]
+command = 'command -v env -S "bash" -c "kubectl delete ns prod"'
+main_class = "R3"
+
+[[case]]
+command = 'env -S "FOO=a;true" aws s3 ls'
+main_class = "R0"
+
+[[case]]
+command = 'env -S "FOO=a;true" rm -rf /'
+main_class = "R3"
+
+[[case]]
+command = """env -S 'sh -c true;"aws s3 ls"'"""
+main_class = "R2"
+
+[[case]]
+command = 'env - -S "aws s3 ls"'
+main_class = "R2"
+
+[[case]]
+command = 'env -S "echo aws iam create-user --user-name x" | sh'
+main_class = "R3"
+
+[[case]]
+command = 'env -S "echo DROP TABLE users" | psql $DB'
+main_class = "R3"

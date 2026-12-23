@@ -1494,3 +1494,50 @@ deny = false
 tool = "Bash"
 input = { command = "[[ $x == claude ]] && echo ok" }
 deny = false
+
+# --- T-22b ronda 4 (A): dos lecturas de env -S, partidor propio, env -, tope cerrado -------
+
+[[case]]
+tool = "Bash"
+input = { command = 'env -S "FOO=a;true" claude -p hi' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = """env -S 'sh -c "`true` `claude -p hi`"'""" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = """env -S 'bash -c true;"npx claude"'""" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env -S "-u #c" ls claude -p hi' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env -S -i -S -i -S -i -S -i -S -i -S -i -S -i -S -i -S "claude -p hi"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env -S -i -S -i -S -i -S -i -S -i -S -i -S -i -S -i -S "echo hi"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env - -S "claude -p hi"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "env - claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env -S "echo ok"' }
+deny = false
