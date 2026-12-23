@@ -2683,3 +2683,11 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: todo dato derivado de una clasificación con doble lectura (`confirmation_target` y equivalentes) se construye uniendo las dos lecturas: las partes de `Legacy` en su orden más las de `New` no contenidas como subcadena en ninguna de `Legacy` (usando solo `New` cuando el texto es equivalente o `Legacy` se trunca, y `None` si `New` se trunca).
 - Trigger: cualquier cambio en `crates/policy/src/approval.rs` o en funciones que reanalicen un comando tras `Classifier::classify_text`.
 - Aplicaciones: 1 (T-22c-2a ronda 5: `destruction_targets` y unión de lecturas en `crates/policy/src/approval.rs`)
+
+
+### L-1060 · Una comparación al azar solo encuentra lo que su vocabulario puede armar; cero hallazgos no dice nada de la región que no genera · 2026-12-23 · estado: ACTIVA
+- Síntoma: en la validación de la ronda 4 de T-22c-2a, la comparación al azar del coordinador (`t22c2a-fuzz.py`, `main` contra la rama) dio 0 violaciones sobre unos 11 500 textos, y aun después de sumarle palabras clave partidas con comillas siguió en 0. La segunda mirada de Carbon encontró leyendo el código que `f""or x do …` salteaba la lectura heredada. Con un modo que arma textos solo con caracteres que el atajo acepta, la misma herramienta dio 18 violaciones en 3999 textos.
+- Causa raíz: el vocabulario mezclaba todo tipo de fragmentos (`$`, `<`, `#`, `|`), así que casi ningún texto caía en la región angosta donde el atajo se activa. El resultado "0 violaciones" medía la región que el generador visitaba, no la que el cambio había agregado.
+- Regla: por cada atajo, caché o condición que saltee una revisión, el coordinador agrega a su comparación al azar un modo cuyo vocabulario cae **dentro** de la región que esa condición acepta, y antes de dar por buena la herramienta comprueba que encuentra un defecto conocido (o uno plantado). La lectura atenta de una segunda mirada no se reemplaza por más textos al azar.
+- Trigger: una rama que agrega un atajo de costo o una condición de equivalencia en `crates/policy`; un "0 violaciones" de una herramienta que nunca encontró nada.
+- Aplicaciones: 1 (T-22c-2a ronda 5: modos `AK_FUZZ_PLAIN=1` y `=2` de `t22c2a-fuzz.py`)
