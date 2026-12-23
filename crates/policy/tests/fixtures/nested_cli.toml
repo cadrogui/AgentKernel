@@ -1931,3 +1931,66 @@ deny = false
 tool = "Bash"
 input = { command = 'eval "$(direnv hook bash)"' }
 deny = false
+
+# --- T-22c-1 ronda 3: hallazgo 1 (`safe_simple` con ámbitos de asignación) y hallazgo 2 (`scanned_c_cmd`) ---
+
+[[case]]
+tool = "Bash"
+input = { command = '''bash -c "S=x rtk git --config-env=core.sshCommand=S fetch"; bash -c "S='env claude -p hi' rtk git --config-env=core.sshCommand=S fetch"''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''bash -c "export S=x; rtk git --config-env=core.sshCommand=S fetch"; bash -c "export S='env claude -p hi'; rtk git --config-env=core.sshCommand=S fetch"''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''bash -c "S=x rtk git --config-env=alias.x=S x"; bash -c "S='!env claude -p hi' rtk git --config-env=alias.x=S x"''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''bash -c "S=x flock lock git --config-env=core.sshCommand=S fetch"; bash -c "S='env claude -p hi' flock lock git --config-env=core.sshCommand=S fetch"''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''bash -c "S=x find . -exec git --config-env=core.sshCommand=S fetch \;"; bash -c "S='env claude -p hi' find . -exec git --config-env=core.sshCommand=S fetch \;"''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sh -c 'S=x rtk git --config-env=core.sshCommand=S fetch' && sh -c 'S=\"nice claude -p hi\" rtk git --config-env=core.sshCommand=S fetch'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "watch 'x=claude; true;' -c 'true; ${x:-echo} -p hi;'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "watch -c 'true; ${x:-echo} -p hi;' 'x=claude; true;' 'true; ${x:-echo} -p hi;'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "watch 'cd /tmp; true;' -c 'python3 ./sub/claude;'" }
+deny = true
+
+# Controles de ronda 3 que NO deben negarse
+[[case]]
+tool = "Bash"
+input = { command = '''bash -c "S=x rtk git --config-env=core.sshCommand=S fetch"; bash -c "S=ssh rtk git --config-env=core.sshCommand=S fetch"''' }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "watch -c 'true; ${x:-echo} -p hi;'" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "watch -n 5 'ls -la'" }
+deny = false

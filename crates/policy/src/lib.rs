@@ -191,3 +191,213 @@ impl Classifier {
         terraform::classify_plan(&self.config.terraform, plan)
     }
 }
+
+#[cfg(test)]
+mod cache_tests {
+    use std::time::{Duration, Instant};
+
+    use ak_domain::RiskClass;
+    use serde::Deserialize;
+
+    use crate::{Classifier, RiskReason, guards, rules};
+
+    #[derive(Deserialize)]
+    struct NestedCliFixture {
+        case: Vec<NestedCliCase>,
+    }
+
+    #[derive(Deserialize)]
+    struct NestedCliCase {
+        tool: String,
+        input: serde_json::Value,
+        deny: bool,
+    }
+
+    #[derive(Deserialize)]
+    struct CommandFixture {
+        case: Vec<CommandCase>,
+    }
+
+    #[derive(Deserialize)]
+    struct CommandCase {
+        command: String,
+    }
+
+    fn classify_without_cache(command: &str) -> crate::Classification {
+        let mut ctx = rules::ClassifyCtx::new_without_cache(command.len());
+        rules::classify_text_ctx(command, &mut ctx)
+    }
+
+    fn replace_claude_ci(s: &str, replacement: &str) -> String {
+        let bytes = s.as_bytes();
+        let mut out = String::with_capacity(s.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if i + 6 <= bytes.len() && bytes[i..i + 6].eq_ignore_ascii_case(b"claude") {
+                out.push_str(replacement);
+                i += 6;
+            } else {
+                let ch = s[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        out
+    }
+
+    fn assert_cache_equivalent(label: &str, cmd: &str) {
+        let input = serde_json::json!({ "command": cmd });
+        let cached_guard = guards::nested_cli("Bash", &input, Some("/workspace"));
+        let uncached_guard = guards::nested_cli_without_cache("Bash", &input, Some("/workspace"));
+        assert_eq!(
+            cached_guard, uncached_guard,
+            "divergencia en nested_cli ({label}): {cmd}"
+        );
+
+        let cached_class = Classifier::classify_text(cmd);
+        let uncached_class = classify_without_cache(cmd);
+        assert_eq!(
+            cached_class, uncached_class,
+            "divergencia en classify_command ({label}): {cmd}"
+        );
+    }
+
+    /// Compara `nested_cli` y `classify_command` con caché y sin caché sobre todos los fixtures
+    /// (`nested_cli.toml`, `no_regression_vs_main.toml`, `policies/risk_cases.toml`) y sobre pares
+    /// `A; B` y `bash -c "<A>"; bash -c "<B>"` armados desde el test.
+    #[test]
+    fn caches_match_uncached_on_all_fixtures_and_pairs() {
+        let nested_fixture: NestedCliFixture =
+            toml::from_str(include_str!("../tests/fixtures/nested_cli.toml")).unwrap();
+        let no_reg_fixture: CommandFixture =
+            toml::from_str(include_str!("../tests/fixtures/no_regression_vs_main.toml")).unwrap();
+        let risk_fixture: CommandFixture =
+            toml::from_str(include_str!("../../../policies/risk_cases.toml")).unwrap();
+
+        let mut fixture_count = 0usize;
+        let mut short_denies: Vec<&str> = Vec::new();
+        let mut sample_allows: Vec<&str> = Vec::new();
+
+        for case in &nested_fixture.case {
+            if case.tool != "Bash" {
+                continue;
+            }
+            let Some(cmd) = case
+                .input
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            assert_cache_equivalent("nested_cli.toml", cmd);
+            fixture_count += 1;
+            if case.deny && cmd.len() <= 160 {
+                short_denies.push(cmd);
+            } else if !case.deny
+                && cmd.len() <= 120
+                && !cmd.contains('"')
+                && !cmd.contains('$')
+                && sample_allows.len() < 6
+            {
+                sample_allows.push(cmd);
+            }
+        }
+
+        for case in &no_reg_fixture.case {
+            assert_cache_equivalent("no_regression_vs_main.toml", &case.command);
+            fixture_count += 1;
+        }
+
+        for case in &risk_fixture.case {
+            assert_cache_equivalent("risk_cases.toml", &case.command);
+            fixture_count += 1;
+        }
+
+        assert!(fixture_count >= 500, "pocos comandos: {fixture_count}");
+        assert!(!short_denies.is_empty());
+        assert_eq!(sample_allows.len(), 6);
+
+        let mut pair_count = 0usize;
+        for &b in &short_denies {
+            let harmless_b = replace_claude_ci(b, "x");
+            let mut prefixes: Vec<&str> = Vec::with_capacity(1 + sample_allows.len());
+            if harmless_b != b {
+                prefixes.push(harmless_b.as_str());
+            }
+            prefixes.extend(sample_allows.iter().copied());
+
+            for a in prefixes {
+                let seq = format!("{a}; {b}");
+                assert_cache_equivalent("par A; B", &seq);
+                pair_count += 1;
+
+                if !a.contains('"') && !a.contains('$') && !b.contains('"') && !b.contains('$') {
+                    let wrapped = format!("bash -c \"{a}\"; bash -c \"{b}\"");
+                    assert_cache_equivalent("par bash -c", &wrapped);
+                    pair_count += 1;
+                }
+            }
+        }
+        assert!(pair_count >= 500, "pocos pares: {pair_count}");
+        eprintln!(
+            "cache_equivalence: {fixture_count} comandos de fixtures y {pair_count} pares comparados"
+        );
+    }
+
+    /// Hallazgo 3 (T-22c-1 ronda 3): al llenar `MAX_MEMO_BYTES` (4 MiB) desde una entrada de menos
+    /// de 1 MiB, la caché del clasificador se vacía y vuelve a guardar, manteniendo memoizado el
+    /// árbol `env -S eval ` × 22 + `:` siguiente dentro del tope de tiempo y sin agotar presupuesto.
+    #[test]
+    fn classifier_cache_eviction_keeps_tree_memoized() {
+        let mut cmd = String::with_capacity(700 * 1024);
+        // 4 cadenas de `flock a ` × 30 + palabra de 30 KiB (~120 KiB) superan los 4 MiB de
+        // `MAX_MEMO_BYTES` (~60 KiB por nivel × 30 niveles × 4 cadenas ≈ 7,2 MiB). Un comando
+        // relleno de 500 KiB lleva el tamaño total a ~620 KiB (< 1 MiB) y el presupuesto a
+        // ~14,9 MiB, de modo que el relleno no agota el presupuesto por sí solo.
+        cmd.push_str(": ");
+        for _ in 0..500_000 {
+            cmd.push('p');
+        }
+        cmd.push_str("; ");
+        for j in 0..4 {
+            for _ in 0..30 {
+                cmd.push_str("flock a ");
+            }
+            cmd.push_str(&format!("w{j}_"));
+            for _ in 0..30_000 {
+                cmd.push('a');
+            }
+            cmd.push_str("; ");
+        }
+        for _ in 0..22 {
+            cmd.push_str("env -S eval ");
+        }
+        cmd.push(':');
+        assert!(
+            cmd.len() < 1024 * 1024,
+            "entrada demasiado grande: {} B",
+            cmd.len()
+        );
+
+        let started = Instant::now();
+        let mut ctx = rules::ClassifyCtx::new(cmd.len());
+        let class = rules::classify_text_ctx(&cmd, &mut ctx);
+        let elapsed = started.elapsed();
+
+        assert!(
+            ctx.memo_clears() > 0,
+            "la caché no alcanzó el tope MAX_MEMO_BYTES (memo_clears = 0)"
+        );
+        assert!(
+            !ctx.is_exhausted(),
+            "el presupuesto se agotó tras vaciar la caché"
+        );
+        assert_eq!(class.class, RiskClass::R2);
+        assert_eq!(class.reason, RiskReason::Unknown);
+        assert!(
+            elapsed <= Duration::from_secs(2),
+            "clasificación tardó {:?} (tope 2s)",
+            elapsed
+        );
+    }
+}

@@ -116,12 +116,32 @@ const NON_LAUNCHER_PROGRAMS: &[&str] = &[
 const MAX_SCAN_MEMO_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SCAN_MEMO_KEY_BYTES: usize = 16 * 1024;
 
+/// Clave de memoización para `nested_cli_simple` (solo resultados `false` que no mutan `ScanCtx`).
+///
+/// Auditoría de todo lo que leen `nested_cli_simple` y `nested_cli_simple_prepared`:
+/// - `words`: en la clave; determina las lecturas de `normalize_env_split_readings` y
+///   `strip_wrappers_detail_readings` (y por tanto `detail` y `non_path_mask`).
+/// - `depth`: en la clave; controla el tope `MAX_NESTED_DEPTH` (falla cerrado si hay `claude`).
+/// - `allow_arg_rule`: en la clave; habilita la regla amplia de argumento suelto y re-partido de
+///   argumentos con espacios en la regla 3.
+/// - `check_local_assigns`: en la clave; activa la comprobación de `exec_env_values` sobre las
+///   asignaciones locales del comando desenvuelto.
+/// - `assigns` (`AssignIndex`): en la clave mediante `assign_scope` (`0` si no hay asignaciones
+///   visibles en el texto; identificador monótono único por cada `AssignIndex` no vacío), porque
+///   `git --config-env` consulta `assigns.var_hits_claude`.
+/// - `ctx.left_cwd` y `ctx.saw_claude`: en la clave; además solo se inserta en `safe_simple` si
+///   ambos permanecieron intactos tras comprobar el comando.
+/// - `ctx.cwd`: no hace falta en la clave porque es inmutable durante toda la vida de `ScanCtx`.
+/// - `ctx.budget`: no hace falta en la clave; si se agota, la comprobación devuelve `true` y no se
+///   inserta en `safe_simple`, mientras que reutilizar un `false` ya verificado preserva el
+///   veredicto semántico y evita recomputar sufijos repetidos.
 #[derive(Hash, PartialEq, Eq)]
 struct SimpleMemoKey {
     words: Vec<String>,
     depth: usize,
     allow_arg_rule: bool,
     check_local_assigns: bool,
+    assign_scope: u64,
     left_cwd: bool,
     saw_claude: bool,
 }
@@ -139,6 +159,11 @@ struct ScanCtx<'a> {
     /// recomputar el mismo sufijo tras múltiples lecturas (`env --u rtk rtk`).
     safe_simple: HashSet<SimpleMemoKey>,
     memo_bytes: usize,
+    /// Secuencia de ámbitos de `AssignIndex` para separar entradas de `safe_simple` entre textos
+    /// con distintas asignaciones visibles (`0` = sin asignaciones).
+    assign_scope_seq: u64,
+    #[cfg(test)]
+    memo_enabled: bool,
 }
 
 impl<'a> ScanCtx<'a> {
@@ -153,6 +178,18 @@ impl<'a> ScanCtx<'a> {
             saw_claude: false,
             safe_simple: HashSet::new(),
             memo_bytes: 0,
+            assign_scope_seq: 0,
+            #[cfg(test)]
+            memo_enabled: true,
+        }
+    }
+
+    fn next_assign_scope(&mut self, assigns: &[(&str, &str)]) -> u64 {
+        if assigns.is_empty() {
+            0
+        } else {
+            self.assign_scope_seq += 1;
+            self.assign_scope_seq
         }
     }
 
@@ -162,7 +199,12 @@ impl<'a> ScanCtx<'a> {
         depth: usize,
         allow_arg_rule: bool,
         check_local_assigns: bool,
+        assign_scope: u64,
     ) -> bool {
+        #[cfg(test)]
+        if !self.memo_enabled {
+            return false;
+        }
         if self.safe_simple.is_empty() || words_byte_len(words) > MAX_SCAN_MEMO_KEY_BYTES {
             return false;
         }
@@ -171,6 +213,7 @@ impl<'a> ScanCtx<'a> {
             depth,
             allow_arg_rule,
             check_local_assigns,
+            assign_scope,
             left_cwd: self.left_cwd,
             saw_claude: self.saw_claude,
         };
@@ -183,7 +226,12 @@ impl<'a> ScanCtx<'a> {
         depth: usize,
         allow_arg_rule: bool,
         check_local_assigns: bool,
+        assign_scope: u64,
     ) {
+        #[cfg(test)]
+        if !self.memo_enabled {
+            return;
+        }
         let key_bytes = words_byte_len(words);
         if key_bytes > MAX_SCAN_MEMO_KEY_BYTES
             || self.memo_bytes.saturating_add(key_bytes) > MAX_SCAN_MEMO_BYTES
@@ -195,6 +243,7 @@ impl<'a> ScanCtx<'a> {
             depth,
             allow_arg_rule,
             check_local_assigns,
+            assign_scope,
             left_cwd: self.left_cwd,
             saw_claude: self.saw_claude,
         };
@@ -349,6 +398,22 @@ pub fn nested_cli(tool: &str, input: &serde_json::Value, cwd: Option<&str>) -> O
     nested_cli_text(command, 0, true, &mut ctx).then(|| command.to_owned())
 }
 
+/// Igual que [`nested_cli`], pero con la caché de memoización apagada (solo tests).
+#[cfg(test)]
+pub(crate) fn nested_cli_without_cache(
+    tool: &str,
+    input: &serde_json::Value,
+    cwd: Option<&str>,
+) -> Option<String> {
+    if canonical_tool(tool) != "Bash" {
+        return None;
+    }
+    let command = input.get("command").and_then(serde_json::Value::as_str)?;
+    let mut ctx = ScanCtx::new(cwd, command.len());
+    ctx.memo_enabled = false;
+    nested_cli_text(command, 0, true, &mut ctx).then(|| command.to_owned())
+}
+
 /// Inspecciona texto de shell partido en comandos simples. `allow_arg_rule` habilita la regla
 /// amplia de lanzadores (`claude` como argumento de un programa que puede lanzar binarios), y se
 /// apaga al re-partir un argumento con espacios libre para evitar falsos positivos.
@@ -419,7 +484,8 @@ fn nested_cli_text(src: &str, depth: usize, allow_arg_rule: bool, ctx: &mut Scan
         }
     }
 
-    let mut assign_index = AssignIndex::new(&assigns);
+    let assign_scope = ctx.next_assign_scope(&assigns);
+    let mut assign_index = AssignIndex::new(&assigns, assign_scope);
     reading_words
         .iter()
         .zip(&details)
@@ -493,7 +559,14 @@ fn nested_cli_simple(
     assigns: &mut AssignIndex<'_>,
     ctx: &mut ScanCtx<'_>,
 ) -> bool {
-    if ctx.is_safe_simple(words, depth, allow_arg_rule, check_local_assigns) {
+    let assign_scope = assigns.scope_id();
+    if ctx.is_safe_simple(
+        words,
+        depth,
+        allow_arg_rule,
+        check_local_assigns,
+        assign_scope,
+    ) {
         return false;
     }
     if !ctx.consume(2usize.saturating_add(words_byte_len(words))) {
@@ -532,7 +605,13 @@ fn nested_cli_simple(
         }
     }
     if (ctx.left_cwd, ctx.saw_claude) == state_before {
-        ctx.mark_safe_simple(words, depth, allow_arg_rule, check_local_assigns);
+        ctx.mark_safe_simple(
+            words,
+            depth,
+            allow_arg_rule,
+            check_local_assigns,
+            assign_scope,
+        );
     }
     false
 }
@@ -662,13 +741,13 @@ fn nested_cli_simple_prepared(
 
     // Regla 2: shells (`-c`, `-lc`, ...), `eval`, `alias`, intérpretes, `git`, `awk`, `sed`,
     // `find`, `tar` y `make`.
-    let mut scanned_c_cmd: Option<&str> = None;
+    let mut scanned_c_cmd: Option<(Option<usize>, (bool, bool))> = None;
     if SHELLS.contains(&program) {
-        if let Some(cmd) = shell_c_command(&args) {
+        if let Some((cmd_idx, cmd)) = shell_c_command(&args) {
             if nested_cli_text_nested(cmd, depth, true, ctx) {
                 return true;
             }
-            scanned_c_cmd = Some(cmd);
+            scanned_c_cmd = Some((cmd_idx, (ctx.left_cwd, ctx.saw_claude)));
         }
     } else if program == "eval" {
         if depth >= MAX_NESTED_DEPTH {
@@ -740,24 +819,29 @@ fn nested_cli_simple_prepared(
 
     // Si el argumento es explícitamente un comando (`-c`/`--command`), mantener `allow_arg_rule`.
     if scanned_c_cmd.is_none()
-        && let Some(cmd) = shell_c_command(&args)
+        && let Some((cmd_idx, cmd)) = shell_c_command(&args)
     {
         if nested_cli_text_nested(cmd, depth, true, ctx) {
             return true;
         }
-        scanned_c_cmd = Some(cmd);
+        scanned_c_cmd = Some((cmd_idx, (ctx.left_cwd, ctx.saw_claude)));
     }
 
     let arg_is_command = matches!(program, "watch" | "trap");
-    for arg in &args {
+    for (idx, arg) in args.iter().enumerate() {
         if allow_arg_rule && is_claude_arg(arg) {
             return true;
         }
         // Con la regla del argumento suelto apagada (`allow_arg_rule == false`), no se vuelve a
-        // partir recursivamente cada argumento con espacios (alcanza un nivel, H7). Tampoco se
-        // reescanea el argumento ya inspeccionado por `-c`/`--command` (evita 3^k en `bash -c`).
+        // partir recursivamente cada argumento con espacios (alcanza un nivel, H7). Solo se
+        // saltea el argumento ya inspeccionado por `-c`/`--command` si coincide por posición y
+        // `(left_cwd, saw_claude)` no cambió desde esa revisión (evita 3^k en `bash -c` sin
+        // saltear argumentos que deben revisarse con el estado actualizado).
+        let already_scanned = scanned_c_cmd.is_some_and(|(c_idx, state)| {
+            c_idx == Some(idx) && state == (ctx.left_cwd, ctx.saw_claude)
+        });
         if (allow_arg_rule || arg_is_command)
-            && Some(*arg) != scanned_c_cmd
+            && !already_scanned
             && arg.contains(char::is_whitespace)
             && nested_cli_text_nested(arg, depth, arg_is_command, ctx)
         {
@@ -1159,19 +1243,24 @@ fn mentions_claude_npm(word: &str) -> bool {
 }
 
 /// Extrae el comando de `-c` (también en grupos como `-lc`, `-qc`, y con `--` antes del comando)
-/// o de `--command` / `--command=<cmd>`.
-fn shell_c_command<'a>(args: &[&'a str]) -> Option<&'a str> {
+/// o de `--command` / `--command=<cmd>`, junto con su índice en `args` cuando ocupa un argumento
+/// propio (no el sufijo de `--command=`).
+fn shell_c_command<'a>(args: &[&'a str]) -> Option<(Option<usize>, &'a str)> {
     for (i, &a) in args.iter().enumerate() {
         if a == "--" {
             break;
         }
         if let Some(cmd) = a.strip_prefix("--command=") {
-            return Some(cmd);
+            return Some((None, cmd));
         }
         if a == "--command"
             || (a.starts_with('-') && !a.starts_with("--") && a[1..].chars().any(|c| c == 'c'))
         {
-            return args[i + 1..].iter().find(|next| **next != "--").copied();
+            return args[i + 1..]
+                .iter()
+                .enumerate()
+                .find(|(_, next)| **next != "--")
+                .map(|(off, next)| (Some(i + 1 + off), *next));
         }
     }
     None
@@ -1375,17 +1464,23 @@ fn find_exec_hits_claude(
 /// más caché de variables ya verificadas para `git --config-env` (ronda 5 B).
 struct AssignIndex<'a> {
     assigns: &'a [(&'a str, &'a str)],
+    scope_id: u64,
     by_var: Option<HashMap<&'a str, Vec<&'a str>>>,
     checked_safe: HashSet<(&'a str, usize, bool, bool)>,
 }
 
 impl<'a> AssignIndex<'a> {
-    fn new(assigns: &'a [(&'a str, &'a str)]) -> Self {
+    fn new(assigns: &'a [(&'a str, &'a str)], scope_id: u64) -> Self {
         Self {
             assigns,
+            scope_id,
             by_var: None,
             checked_safe: HashSet::new(),
         }
+    }
+
+    fn scope_id(&self) -> u64 {
+        self.scope_id
     }
 
     fn var_hits_claude(&mut self, var: &str, depth: usize, ctx: &mut ScanCtx<'_>) -> bool {
@@ -1401,7 +1496,11 @@ impl<'a> AssignIndex<'a> {
             return false;
         };
         let cache_key = (key, state.0, state.1, state.2);
-        if self.checked_safe.contains(&cache_key) {
+        #[cfg(test)]
+        let use_cache = ctx.memo_enabled;
+        #[cfg(not(test))]
+        let use_cache = true;
+        if use_cache && self.checked_safe.contains(&cache_key) {
             return false;
         }
         let mut seen: HashSet<&str> = HashSet::new();
@@ -1412,7 +1511,9 @@ impl<'a> AssignIndex<'a> {
         {
             return true;
         }
-        self.checked_safe.insert(cache_key);
+        if use_cache {
+            self.checked_safe.insert(cache_key);
+        }
         false
     }
 }

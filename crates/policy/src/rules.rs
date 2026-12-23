@@ -467,6 +467,10 @@ pub(crate) struct ClassifyCtx {
     simple_cache: HashMap<Vec<String>, C>,
     nested_cache: HashMap<String, C>,
     memo_bytes: usize,
+    #[cfg(test)]
+    memo_enabled: bool,
+    #[cfg(test)]
+    memo_clears: usize,
 }
 
 impl ClassifyCtx {
@@ -481,7 +485,23 @@ impl ClassifyCtx {
             simple_cache: HashMap::new(),
             nested_cache: HashMap::new(),
             memo_bytes: 0,
+            #[cfg(test)]
+            memo_enabled: true,
+            #[cfg(test)]
+            memo_clears: 0,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_without_cache(input_bytes: usize) -> Self {
+        let mut ctx = Self::new(input_bytes);
+        ctx.memo_enabled = false;
+        ctx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn memo_clears(&self) -> usize {
+        self.memo_clears
     }
 
     fn charge(&mut self, units: usize) -> bool {
@@ -522,38 +542,70 @@ impl ClassifyCtx {
     }
 
     fn get_simple(&self, words: &[String]) -> Option<C> {
+        #[cfg(test)]
+        if !self.memo_enabled {
+            return None;
+        }
         self.simple_cache.get(words).cloned()
     }
 
     fn put_simple(&mut self, words: &[String], value: &C) {
-        let key_bytes = words_byte_len(words);
-        let entry_bytes = key_bytes.saturating_add(value.subject.len());
-        if key_bytes > MAX_MEMO_KEY_BYTES
-            || self.memo_bytes.saturating_add(entry_bytes) > MAX_MEMO_BYTES
-        {
+        #[cfg(test)]
+        if !self.memo_enabled {
             return;
         }
-        if !self.simple_cache.contains_key(words) {
-            self.simple_cache.insert(words.to_vec(), value.clone());
-            self.memo_bytes = self.memo_bytes.saturating_add(entry_bytes);
+        let key_bytes = words_byte_len(words);
+        let entry_bytes = key_bytes.saturating_add(value.subject.len());
+        if key_bytes > MAX_MEMO_KEY_BYTES || entry_bytes > MAX_MEMO_BYTES {
+            return;
         }
+        if self.simple_cache.contains_key(words) {
+            return;
+        }
+        if self.memo_bytes.saturating_add(entry_bytes) > MAX_MEMO_BYTES {
+            self.simple_cache.clear();
+            self.nested_cache.clear();
+            self.memo_bytes = 0;
+            #[cfg(test)]
+            {
+                self.memo_clears += 1;
+            }
+        }
+        self.simple_cache.insert(words.to_vec(), value.clone());
+        self.memo_bytes = self.memo_bytes.saturating_add(entry_bytes);
     }
 
     fn get_nested(&self, src: &str) -> Option<C> {
+        #[cfg(test)]
+        if !self.memo_enabled {
+            return None;
+        }
         self.nested_cache.get(src).cloned()
     }
 
     fn put_nested(&mut self, src: &str, value: &C) {
-        let entry_bytes = src.len().saturating_add(value.subject.len());
-        if src.len() > MAX_MEMO_KEY_BYTES
-            || self.memo_bytes.saturating_add(entry_bytes) > MAX_MEMO_BYTES
-        {
+        #[cfg(test)]
+        if !self.memo_enabled {
             return;
         }
-        if !self.nested_cache.contains_key(src) {
-            self.nested_cache.insert(src.to_owned(), value.clone());
-            self.memo_bytes = self.memo_bytes.saturating_add(entry_bytes);
+        let entry_bytes = src.len().saturating_add(value.subject.len());
+        if src.len() > MAX_MEMO_KEY_BYTES || entry_bytes > MAX_MEMO_BYTES {
+            return;
         }
+        if self.nested_cache.contains_key(src) {
+            return;
+        }
+        if self.memo_bytes.saturating_add(entry_bytes) > MAX_MEMO_BYTES {
+            self.simple_cache.clear();
+            self.nested_cache.clear();
+            self.memo_bytes = 0;
+            #[cfg(test)]
+            {
+                self.memo_clears += 1;
+            }
+        }
+        self.nested_cache.insert(src.to_owned(), value.clone());
+        self.memo_bytes = self.memo_bytes.saturating_add(entry_bytes);
     }
 
     fn with_frame<F>(&mut self, subject: impl FnOnce() -> String, f: F) -> C
