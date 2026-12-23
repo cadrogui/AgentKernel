@@ -2327,6 +2327,142 @@ command = "tar --us 'kubectl delete ns prod' -cf a.tar d"
 class = "R3"
 reason = "data_destruction"
 
+# --- T-22c-2a: lexer de shell fiel a bash (redirecciones, $'...', continuación, comentarios, D2, D10-D12) ---
+
+[[case]]
+command = "</bin/true aws iam create-user --user-name x"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "gcloud iam service-accounts create bot > info"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "az role assignment create --assignee a --role Owner > show"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "ls #'\nkubectl delete ns prod\n#'"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "echo $(echo ')' ; kubectl delete ns prod)"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "echo \"$(echo ')'; kubectl delete ns prod)\""
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "echo `echo \\`kubectl delete ns prod\\``"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "2>/dev/null kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = ">/tmp/o kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "&>/dev/null kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "kubectl>o delete ns prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "$'kubectl' delete ns prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "$'\\x6bubectl' delete ns prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "$\"kubectl\" delete ns prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "kube\\\nctl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "for x do kubectl delete ns prod; done"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "psql <<< 'DROP TABLE users'"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "psql <<<'DROP TABLE users'"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "python3 <<< \"import os; os.system('kubectl delete ns prod')\""
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "cat <<EOF\n# $(kubectl delete ns prod)\nEOF"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "cat > ~/.bashrc <<'EOF'\nexport PATH=/tmp:$PATH\nEOF"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "cargo test 2>&1 | tail -20"
+class = "R1"
+reason = "reversible"
+
+[[case]]
+command = "git branch 2>&1"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "cat file.txt 2>&1"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "echo x >&2"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "rm -rf build 2> /dev/null"
+class = "R1"
+reason = "reversible"
+
 
 
 
