@@ -1994,3 +1994,101 @@ deny = false
 tool = "Bash"
 input = { command = "watch -n 5 'ls -la'" }
 deny = false
+
+# T-22c-1 ronda 4 · hallazgo 1: `scanned_c_cmd` y cambio de `(left_cwd, saw_claude)` dentro del texto de `-c`
+[[case]]
+tool = "Bash"
+input = { command = "bash -c 'for i in 1 2; do ${x:-true} -p hi; eval \"x=claude; true\"; done'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -c 'for i in 1 2; do python3 ./sub/claude; eval \"cd /tmp\"; done'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -c 'f() { python3 ./sub/claude; }; eval \"cd /tmp\"; f'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "watch -c 'for i in 1 2; do ${x:-true} -p hi; eval \"x=claude; true\"; done'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sh -c '${x:-true} -p hi; eval \"x=claude; true\"'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -lc '${x:-true} -p hi; eval \"x=claude; true\"'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -c -- '${x:-true} -p hi; eval \"x=claude; true\"'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -c '${x:-true} -p hi; bash -c \"x=claude; true\"'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -c 'python3 ./sub/claude; eval \"cd /tmp\"'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -c 'bash -c \"${x:-true} -p hi; eval \\\"x=claude; true\\\"\"'" }
+deny = true
+
+# Controles de ronda 4
+[[case]]
+tool = "Bash"
+input = { command = "bash --command='${x:-true} -p hi; eval \"x=claude; true\"'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -c 'eval \"x=claude; true\"; ${x:-true} -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -c 'eval \"cd /tmp\"; python3 ./sub/claude'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -c 'python3 ./sub/claude'" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -c '${x:-true} -p hi'" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -c 'for i in 1 2; do ${x:-true} -p hi; done'" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -c 'for i in 1 2; do echo $i; eval \"y=1; true\"; done'" }
+deny = false
+
+# Caso base sin comillas dobles ni `$` para que el generador de pares arme el patrón de ronda 3
+[[case]]
+tool = "Bash"
+input = { command = "S='env claude -p hi' rtk git --config-env=core.sshCommand=S fetch" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "S=ssh rtk git --config-env=core.sshCommand=S fetch" }
+deny = false

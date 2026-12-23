@@ -741,13 +741,21 @@ fn nested_cli_simple_prepared(
 
     // Regla 2: shells (`-c`, `-lc`, ...), `eval`, `alias`, intérpretes, `git`, `awk`, `sed`,
     // `find`, `tar` y `make`.
+    #[cfg(test)]
+    let use_c_shortcut = ctx.memo_enabled;
+    #[cfg(not(test))]
+    let use_c_shortcut = true;
     let mut scanned_c_cmd: Option<(Option<usize>, (bool, bool))> = None;
     if SHELLS.contains(&program) {
         if let Some((cmd_idx, cmd)) = shell_c_command(&args) {
-            if nested_cli_text_nested(cmd, depth, true, ctx) {
+            if use_c_shortcut {
+                let Some(stable_state) = scan_c_command_until_stable(cmd, depth, ctx) else {
+                    return true;
+                };
+                scanned_c_cmd = Some((cmd_idx, stable_state));
+            } else if nested_cli_text_nested(cmd, depth, true, ctx) {
                 return true;
             }
-            scanned_c_cmd = Some((cmd_idx, (ctx.left_cwd, ctx.saw_claude)));
         }
     } else if program == "eval" {
         if depth >= MAX_NESTED_DEPTH {
@@ -821,10 +829,14 @@ fn nested_cli_simple_prepared(
     if scanned_c_cmd.is_none()
         && let Some((cmd_idx, cmd)) = shell_c_command(&args)
     {
-        if nested_cli_text_nested(cmd, depth, true, ctx) {
+        if use_c_shortcut {
+            let Some(stable_state) = scan_c_command_until_stable(cmd, depth, ctx) else {
+                return true;
+            };
+            scanned_c_cmd = Some((cmd_idx, stable_state));
+        } else if nested_cli_text_nested(cmd, depth, true, ctx) {
             return true;
         }
-        scanned_c_cmd = Some((cmd_idx, (ctx.left_cwd, ctx.saw_claude)));
     }
 
     let arg_is_command = matches!(program, "watch" | "trap");
@@ -850,6 +862,27 @@ fn nested_cli_simple_prepared(
     }
 
     false
+}
+
+/// Revisa el texto de `-c`/`--command` tomando `(left_cwd, saw_claude)` antes de la revisión; si
+/// devolvió `false` pero el estado cambió (un comando posterior mutó el estado que afecta a los
+/// anteriores), vuelve a revisar hasta estabilizar (a lo sumo dos repeticiones, ya que ambos
+/// indicadores son monótonos `false -> true`). Devuelve `None` si niega o `Some(estado_estable)`.
+fn scan_c_command_until_stable(
+    cmd: &str,
+    depth: usize,
+    ctx: &mut ScanCtx<'_>,
+) -> Option<(bool, bool)> {
+    loop {
+        let state_before = (ctx.left_cwd, ctx.saw_claude);
+        if nested_cli_text_nested(cmd, depth, true, ctx) {
+            return None;
+        }
+        let state_after = (ctx.left_cwd, ctx.saw_claude);
+        if state_after == state_before {
+            return Some(state_after);
+        }
+    }
 }
 
 /// `npm`/`pnpm`/`yarn`/`bun` con subcomando `exec`, `x` o `dlx` (ejecutan un binario del PATH).

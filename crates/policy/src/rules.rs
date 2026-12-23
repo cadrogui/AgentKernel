@@ -3705,7 +3705,11 @@ impl<'a> EnvAssignIndex<'a> {
     }
 
     fn eval_var(&mut self, var: &str, ctx: &mut ClassifyCtx) -> C {
-        if let Some(cached) = self.eval_cache.get(var) {
+        #[cfg(test)]
+        let use_cache = ctx.memo_enabled;
+        #[cfg(not(test))]
+        let use_cache = true;
+        if use_cache && let Some(cached) = self.eval_cache.get(var) {
             return cached.clone();
         }
         let by_var = self.by_var.get_or_insert_with(|| {
@@ -3737,7 +3741,7 @@ impl<'a> EnvAssignIndex<'a> {
         // C3.2: no retener el texto entero del valor en `subject` dentro del caché (evita copiar
         // cientos de KiB en cada consulta posterior de `git --config-env`).
         result.subject = String::new();
-        if !ctx.is_exhausted() {
+        if use_cache && !ctx.is_exhausted() {
             self.eval_cache.insert(key, result.clone());
         }
         result
