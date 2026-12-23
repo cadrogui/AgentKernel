@@ -1661,15 +1661,50 @@ tool = "Bash"
 input = { command = "make --eva 'x:; @claude -p hi' x" }
 deny = true
 
-# C3.1: `\c` y barras no previstas dentro de comillas dobles en `env -S`.
+# Hallazgo B y D (T-22c-1 ronda 2): dos lecturas de `env -S` con abreviatura previa y `tar --us`.
 [[case]]
 tool = "Bash"
-input = { command = """env -S '"claude\\c x"' -p hi""" }
+input = { command = 'env --uns -S "claude -p hi"' }
 deny = true
 
 [[case]]
 tool = "Bash"
-input = { command = """env -S '"c\\laude"' -p hi""" }
+input = { command = 'env --u -S "claude -p hi"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env --uns -S"claude -p hi"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env --uns -iS "claude -p hi"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env --uns --split-string "claude -p hi"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env --uns -S"ls -la" --s "claude -p hi"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env --uns -S "ls -la"' }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "tar --us='claude -p hi' -cf a.tar d" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "tar --us 'claude -p hi' -cf a.tar d" }
 deny = true
 
 # Controles que NO deben negarse.

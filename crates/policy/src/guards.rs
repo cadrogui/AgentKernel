@@ -17,9 +17,9 @@ use std::collections::{HashMap, HashSet};
 use crate::rules::{
     FlockCommand, GitExecEntry, INTERPRETERS, READ_ONLY, RtkCommand, Unwrapped,
     collect_env_assignments, exec_env_values, git_exec_entries, interpreter_inline_code,
-    make_eval_texts, normalize_env_split, positionals, rg_exec_commands, sed_exec_texts,
+    make_eval_texts, normalize_env_split_readings, positionals, rg_exec_commands, sed_exec_texts,
     short_group_valued_flag, sort_exec_commands, strip_make_recipe_prefixes,
-    strip_wrappers_detail_readings, tar_exec_commands, unwrap_flock, unwrap_rtk,
+    strip_wrappers_detail_readings, tar_exec_commands, unwrap_flock, unwrap_rtk, words_byte_len,
 };
 use crate::shell::simple_commands;
 use crate::tools::canonical_tool;
@@ -292,13 +292,13 @@ fn nested_cli_text(src: &str, depth: usize, allow_arg_rule: bool, ctx: &mut Scan
     let raw_cmds = simple_commands(src);
     let mut all_cmds: Vec<Cow<'_, [String]>> = Vec::with_capacity(raw_cmds.len());
     for words in &raw_cmds {
-        let norm = normalize_env_split(words, false);
+        let norm = normalize_env_split_readings(words, false);
         if norm.exhausted {
             return true;
         }
         all_cmds.push(Cow::Borrowed(words.as_slice()));
-        if norm.expanded {
-            all_cmds.push(norm.words);
+        for exp in norm.expanded {
+            all_cmds.push(Cow::Owned(exp));
         }
     }
     let mut reading_words: Vec<&[String]> = Vec::with_capacity(all_cmds.len());
@@ -379,7 +379,10 @@ fn nested_cli_simple(
     assigns: &mut AssignIndex<'_>,
     ctx: &mut ScanCtx<'_>,
 ) -> bool {
-    let norm = normalize_env_split(words, false);
+    if !ctx.consume(16usize.saturating_add(words_byte_len(words))) {
+        return true;
+    }
+    let norm = normalize_env_split_readings(words, false);
     if norm.exhausted {
         return true;
     }
@@ -405,8 +408,10 @@ fn nested_cli_simple(
     if check_pair(words) {
         return true;
     }
-    if norm.expanded {
-        return check_pair(&norm.words);
+    for exp in &norm.expanded {
+        if check_pair(exp) {
+            return true;
+        }
     }
     false
 }
@@ -472,17 +477,39 @@ fn nested_cli_simple_prepared(
 
     // `rtk`: lista blanca de subcomandos propios de solo lectura; el resto se desenvuelve.
     if program == "rtk" {
-        return match unwrap_rtk(&args).0 {
-            RtkCommand::ReadOnly | RtkCommand::Other => false,
-            RtkCommand::Exec(inner) => {
-                let owned: Vec<String> = inner.iter().map(|s| (*s).to_owned()).collect();
-                depth < MAX_NESTED_DEPTH
-                    && nested_cli_simple(&owned, depth + 1, allow_arg_rule, true, assigns, ctx)
+        let mut cur_args: &[&str] = &args;
+        let mut cur_depth = depth;
+        loop {
+            match unwrap_rtk(cur_args).0 {
+                RtkCommand::ReadOnly | RtkCommand::Other => return false,
+                RtkCommand::Exec(inner) => {
+                    if cur_depth >= MAX_NESTED_DEPTH {
+                        return false;
+                    }
+                    cur_depth += 1;
+                    if inner
+                        .first()
+                        .is_some_and(|w| w.rsplit('/').next() == Some("rtk"))
+                    {
+                        cur_args = &inner[1..];
+                        continue;
+                    }
+                    let offset = unwrapped.len() - inner.len();
+                    return nested_cli_simple(
+                        &unwrapped[offset..],
+                        cur_depth,
+                        allow_arg_rule,
+                        true,
+                        assigns,
+                        ctx,
+                    );
+                }
+                RtkCommand::Shell(cmd) => {
+                    return cur_depth < MAX_NESTED_DEPTH
+                        && nested_cli_text(cmd, cur_depth + 1, true, ctx);
+                }
             }
-            RtkCommand::Shell(cmd) => {
-                depth < MAX_NESTED_DEPTH && nested_cli_text(cmd, depth + 1, true, ctx)
-            }
-        };
+        }
     }
 
     // `flock`: comando directo o `-c`/`--command` tras el archivo de bloqueo.
@@ -490,9 +517,16 @@ fn nested_cli_simple_prepared(
         return match unwrap_flock(&args) {
             FlockCommand::None => false,
             FlockCommand::Exec(inner) => {
-                let owned: Vec<String> = inner.iter().map(|s| (*s).to_owned()).collect();
+                let offset = unwrapped.len() - inner.len();
                 depth < MAX_NESTED_DEPTH
-                    && nested_cli_simple(&owned, depth + 1, allow_arg_rule, true, assigns, ctx)
+                    && nested_cli_simple(
+                        &unwrapped[offset..],
+                        depth + 1,
+                        allow_arg_rule,
+                        true,
+                        assigns,
+                        ctx,
+                    )
             }
             FlockCommand::Shell(cmd) => {
                 depth < MAX_NESTED_DEPTH && nested_cli_text(cmd, depth + 1, true, ctx)
@@ -520,6 +554,14 @@ fn nested_cli_simple_prepared(
             return true;
         }
     } else if program == "eval" {
+        if args.len() > MAX_NESTED_DEPTH
+            && args[..=MAX_NESTED_DEPTH].iter().all(|&a| a == "eval")
+            && !args
+                .iter()
+                .any(|a| a.contains([';', '|', '&', '\n', '`', '$', '(', ')', '<', '>']))
+        {
+            return false;
+        }
         return depth < MAX_NESTED_DEPTH && nested_cli_text(&args.join(" "), depth + 1, true, ctx);
     } else if program == "alias" {
         return depth < MAX_NESTED_DEPTH

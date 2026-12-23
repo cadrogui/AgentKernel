@@ -1648,18 +1648,63 @@ main_class = "R2"
 command = "make --ev='x:; echo ok' x"
 main_class = "R2"
 
+# Hallazgos B y D (T-22c-1 ronda 2): dos lecturas de `env -S` con abreviatura previa y `tar --us`.
 [[case]]
-command = "env -S '\"kubectl\\c x\"' delete ns prod"
+command = 'env --uns -S "kubectl delete ns prod"'
+main_class = "R3"
+
+[[case]]
+command = 'env --u -S "kubectl delete ns prod"'
+main_class = "R3"
+
+[[case]]
+command = 'env --un -S "kubectl delete ns prod"'
+main_class = "R3"
+
+[[case]]
+command = 'env --unse -S "kubectl delete ns prod"'
+main_class = "R3"
+
+[[case]]
+command = 'env --ch -S "kubectl delete ns prod"'
+main_class = "R3"
+
+[[case]]
+command = 'env --a -S "kubectl delete ns prod"'
+main_class = "R3"
+
+[[case]]
+command = 'env --uns -S"kubectl delete ns prod"'
+main_class = "R3"
+
+[[case]]
+command = 'env --uns -iS "kubectl delete ns prod"'
+main_class = "R3"
+
+[[case]]
+command = 'env --uns --split-string "kubectl delete ns prod"'
+main_class = "R3"
+
+[[case]]
+command = 'env --uns -S "aws iam create-user --user-name x"'
+main_class = "R3"
+
+[[case]]
+command = 'env --uns -S"ls -la" --s "kubectl delete ns prod"'
 main_class = "R2"
 
 [[case]]
-command = "env -S '\"\\kubectl\"' delete ns prod"
+command = "env --uns ls --s 'kubectl delete ns prod'"
 main_class = "R2"
 
 [[case]]
-command = "env -S '\"claude\\c x\"' -p hi"
+command = 'env --uns -S "ls -la"'
 main_class = "R2"
 
 [[case]]
-command = "env -S '\"c\\laude\"' -p hi"
-main_class = "R2"
+command = "tar --us='kubectl delete ns prod' -cf a.tar d"
+main_class = "R1"
+
+[[case]]
+command = "tar --us 'kubectl delete ns prod' -cf a.tar d"
+main_class = "R1"

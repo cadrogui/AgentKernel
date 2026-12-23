@@ -531,3 +531,170 @@ fn many_abbreviated_long_options_stay_linear_and_within_budget() {
     assert_ne!(decision.reason, "nested_cli");
     assert_eq!(class.class, RiskClass::R2);
 }
+
+/// Familias exponenciales de hallazgo A (T-22c-1 ronda 2): combinan dos lecturas (`--abbr` y/o
+/// `env -S`/`--s=`) con reentrada por `rtk` o `eval`.
+const EXPONENTIAL_FAMILIES: &[(&str, &str)] = &[
+    ("env --uns rtk rtk", "env --uns rtk rtk "),
+    ("sudo --us rtk rtk", "sudo --us rtk rtk "),
+    ("xargs --arg rtk rtk", "xargs --arg rtk rtk "),
+    ("env --uns eval eval", "env --uns eval eval "),
+    ("env --uns rtk --s=rtk rtk", "env --uns rtk --s=rtk rtk "),
+    ("env -S rtk", "env -S rtk "),
+    ("nice --adj rtk rtk", "nice --adj rtk rtk "),
+    ("stdbuf --out rtk rtk", "stdbuf --out rtk rtk "),
+];
+
+fn assert_exponential_family_bounded(engine: &PolicyEngine, label: &str, command: &str) {
+    let input = serde_json::json!({ "command": command });
+
+    let (class, class_elapsed) = measure_bounded(|| {
+        engine
+            .classify_tool("Bash", &input, Some("/workspace"))
+            .unwrap()
+    });
+    assert!(
+        class_elapsed <= MAX_EVAL_DURATION,
+        "{label} (classify_command, {} bytes) tardó {:?} (tope {:?})",
+        command.len(),
+        class_elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert_eq!(
+        class.class,
+        RiskClass::R3,
+        "{label} debe fallar cerrado a R3"
+    );
+    assert_eq!(
+        class.reason,
+        RiskReason::Unknown,
+        "{label} debe fallar cerrado con motivo unknown"
+    );
+
+    let ((eval_class, decision), eval_elapsed) = measure_bounded(|| {
+        engine
+            .evaluate_tool("Bash", &input, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        eval_elapsed <= MAX_EVAL_DURATION,
+        "{label} (evaluate_tool, {} bytes) tardó {:?} (tope {:?})",
+        command.len(),
+        eval_elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert_eq!(
+        eval_class.class,
+        RiskClass::R3,
+        "{label} (evaluate_tool) debe fallar cerrado a R3"
+    );
+    assert_ne!(
+        decision.decision,
+        Verdict::Allow,
+        "{label} (evaluate_tool) no puede permitirse al agotarse el presupuesto"
+    );
+
+    let (host_verdict, host_elapsed) =
+        measure_bounded(|| ak_policy::host_guard::check_command(command));
+    assert!(
+        host_elapsed <= MAX_EVAL_DURATION,
+        "{label} (host_guard, {} bytes) tardó {:?} (tope {:?})",
+        command.len(),
+        host_elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert!(
+        matches!(host_verdict, ak_policy::host_guard::HostVerdict::Deny(_)),
+        "{label} (host_guard) debe bloquear al agotarse el presupuesto, resultó {host_verdict:?}"
+    );
+}
+
+/// Hallazgo A (T-22c-1 ronda 2): 64 repeticiones de cada familia exponencial deben fallar cerrado
+/// (R3 `unknown` / bloqueo en host) dentro del tope en clasificador, `evaluate_tool` y `host_guard`.
+#[test]
+fn exponential_dual_reading_families_64_reps_fail_closed_within_budget() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    for &(name, unit) in EXPONENTIAL_FAMILIES {
+        let command = format!("{}ls", unit.repeat(64));
+        assert_exponential_family_bounded(&engine, &format!("{name} x64"), &command);
+    }
+}
+
+/// Hallazgo A (T-22c-1 ronda 2): ~64 KiB de cada familia exponencial deben fallar cerrado dentro
+/// del tope en clasificador, `evaluate_tool` y `host_guard`.
+#[test]
+fn exponential_dual_reading_families_64kib_fail_closed_within_budget() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    for &(name, unit) in EXPONENTIAL_FAMILIES {
+        let reps = (65_536 / unit.len()).max(64);
+        let command = format!("{}ls", unit.repeat(reps));
+        assert_exponential_family_bounded(&engine, &format!("{name} ~64KiB"), &command);
+    }
+}
+
+/// Hallazgo A (T-22c-1 ronda 2): cadenas de 100.000 `rtk `, `eval ` y `rtk proxy ` no deben
+/// desbordar la pila ni superar el tope; al alcanzar el tope de profundidad/presupuesto fallan
+/// cerrado.
+#[test]
+fn deep_rtk_and_eval_chains_100k_do_not_overflow_stack_and_fail_closed() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    for (name, unit) in [
+        ("rtk x100k", "rtk "),
+        ("eval x100k", "eval "),
+        ("rtk proxy x100k", "rtk proxy "),
+    ] {
+        let command = format!("{}ls", unit.repeat(100_000));
+        assert_exponential_family_bounded(&engine, name, &command);
+    }
+}
+
+/// Hallazgo A (T-22c-1 ronda 2): control lineal de ~1 MiB (`rtk git status --short --branch; `
+/// repetido) debe clasificar exactamente igual que antes (`R0 read_only`, permitido) sin agotar
+/// el presupuesto.
+#[test]
+fn linear_1mib_rtk_git_status_control_keeps_class_within_budget() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let unit = "rtk git status --short --branch; ";
+    let reps = 1_048_576 / unit.len();
+    let command = unit.repeat(reps);
+    let input = serde_json::json!({ "command": command });
+
+    let (class, class_elapsed) = measure_bounded(|| {
+        engine
+            .classify_tool("Bash", &input, Some("/workspace"))
+            .unwrap()
+    });
+    assert!(
+        class_elapsed <= MAX_EVAL_DURATION,
+        "control lineal 1 MiB (classify_command) tardó {:?} (tope {:?})",
+        class_elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert_eq!(class.class, RiskClass::R0);
+    assert_eq!(class.reason, RiskReason::ReadOnly);
+
+    let ((eval_class, decision), eval_elapsed) = measure_bounded(|| {
+        engine
+            .evaluate_tool("Bash", &input, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        eval_elapsed <= MAX_EVAL_DURATION,
+        "control lineal 1 MiB (evaluate_tool) tardó {:?} (tope {:?})",
+        eval_elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert_eq!(eval_class.class, RiskClass::R0);
+    assert_eq!(eval_class.reason, RiskReason::ReadOnly);
+    assert_ne!(decision.reason, "nested_cli");
+
+    let (host_verdict, host_elapsed) =
+        measure_bounded(|| ak_policy::host_guard::check_command(&command));
+    assert!(
+        host_elapsed <= MAX_EVAL_DURATION,
+        "control lineal 1 MiB (host_guard) tardó {:?} (tope {:?})",
+        host_elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert_eq!(host_verdict, ak_policy::host_guard::HostVerdict::Allow);
+}

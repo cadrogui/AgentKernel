@@ -182,14 +182,8 @@ impl Classifier {
     /// el texto completo se revisa con los patrones R3 (SQL por pipe o heredoc, código que
     /// otro comando ejecuta): ante la duda, hacia arriba.
     pub(crate) fn classify_text(command: &str) -> Classification {
-        let cmds = simple_commands(command);
-        let result = rules::classify_commands(&cmds, command.trim());
-        if result.unknown
-            && let Some(hit) = rules::r3_pattern(command, command.trim())
-        {
-            return result.max(hit);
-        }
-        result
+        let mut ctx = rules::ClassifyCtx::new(command.len());
+        rules::classify_text_ctx(command, &mut ctx)
     }
 
     /// Un `terraform plan` en JSON (`terraform show -json plan`).
