@@ -418,13 +418,39 @@ pub(crate) fn nested_cli_without_cache(
 /// amplia de lanzadores (`claude` como argumento de un programa que puede lanzar binarios), y se
 /// apaga al re-partir un argumento con espacios libre para evitar falsos positivos.
 fn nested_cli_text(src: &str, depth: usize, allow_arg_rule: bool, ctx: &mut ScanCtx<'_>) -> bool {
+    nested_cli_text_with_redirects(src, &[], depth, allow_arg_rule, ctx)
+}
+
+/// Igual que [`nested_cli_text`], propagando redirecciones heredadas del comando exterior (p. ej.
+/// `eval bash <<< 'claude -p hi'`, `rtk run -c`, `flock -c`).
+fn nested_cli_text_with_redirects(
+    src: &str,
+    inherited_redirects: &[Redirect],
+    depth: usize,
+    allow_arg_rule: bool,
+    ctx: &mut ScanCtx<'_>,
+) -> bool {
     if !ctx.consume(src.len()) {
         return true;
     }
-    let parsed = shell::parse(src);
+    let mut parsed = shell::parse(src);
     // D11: al superar el tope de profundidad del lexer, `nested_cli` niega siempre.
     if parsed.truncated {
         return true;
+    }
+    if !inherited_redirects.is_empty() {
+        if parsed.commands.is_empty() {
+            parsed.commands.push(crate::shell::SimpleCommand {
+                words: Vec::new(),
+                redirects: inherited_redirects.to_vec(),
+                terminator: crate::shell::Terminator::End,
+                piped_to_next: false,
+            });
+        } else {
+            for cmd in &mut parsed.commands {
+                cmd.redirects.extend_from_slice(inherited_redirects);
+            }
+        }
     }
     let mut all_cmds: Vec<(Cow<'_, [String]>, &[Redirect])> =
         Vec::with_capacity(parsed.commands.len());
@@ -536,10 +562,21 @@ fn nested_cli_text_nested(
     allow_arg_rule: bool,
     ctx: &mut ScanCtx<'_>,
 ) -> bool {
+    nested_cli_text_nested_with_redirects(src, &[], depth, allow_arg_rule, ctx)
+}
+
+/// Igual que [`nested_cli_text_nested`], propagando redirecciones heredadas del comando exterior.
+fn nested_cli_text_nested_with_redirects(
+    src: &str,
+    redirects: &[Redirect],
+    depth: usize,
+    allow_arg_rule: bool,
+    ctx: &mut ScanCtx<'_>,
+) -> bool {
     if depth >= MAX_NESTED_DEPTH {
-        return contains_claude_ci(src);
+        return contains_claude_ci(src) || redirects_contain_claude_ci(redirects);
     }
-    nested_cli_text(src, depth + 1, allow_arg_rule, ctx)
+    nested_cli_text_with_redirects(src, redirects, depth + 1, allow_arg_rule, ctx)
 }
 
 fn redirects_contain_claude_ci(redirects: &[Redirect]) -> bool {
@@ -687,6 +724,28 @@ fn nested_cli_simple_prepared(
         }
     }
 
+    // Regla general (r2 punto 4): revisar here-strings de `redirects` SIEMPRE, incluso cuando
+    // no queda programa (`sudo -s <<< …`, `sudo -i <<< …`, `unshare -r <<< …`) y antes de
+    // cualquier salida temprana. (Los cuerpos de here-doc ya los emitió `shell::parse` como
+    // comandos, y los intérpretes además pasan `heredoc.body` por `opaque_hits_claude` abajo.)
+    let arg_is_command = unwrapped
+        .first()
+        .is_some_and(|f| matches!(f.rsplit('/').next().unwrap_or(f), "watch" | "trap"));
+    for r in redirects {
+        if r.op != RedirectOp::HereString {
+            continue;
+        }
+        if allow_arg_rule && is_claude_arg(&r.target) {
+            return true;
+        }
+        if (allow_arg_rule || arg_is_command)
+            && r.target.contains(char::is_whitespace)
+            && nested_cli_text_nested(&r.target, depth, arg_is_command, ctx)
+        {
+            return true;
+        }
+    }
+
     let Some(first) = unwrapped.first() else {
         return false;
     };
@@ -704,7 +763,13 @@ fn nested_cli_simple_prepared(
 
     // `env -S "claude -p x"` deja el comando entero en la primera palabra.
     if first.contains(char::is_whitespace)
-        && nested_cli_text_nested(&unwrapped.join(" "), depth, allow_arg_rule, ctx)
+        && nested_cli_text_nested_with_redirects(
+            &unwrapped.join(" "),
+            redirects,
+            depth,
+            allow_arg_rule,
+            ctx,
+        )
     {
         return true;
     }
@@ -749,7 +814,9 @@ fn nested_cli_simple_prepared(
                     );
                 }
                 RtkCommand::Shell(cmd) => {
-                    return nested_cli_text_nested(cmd, cur_depth, true, ctx);
+                    return nested_cli_text_nested_with_redirects(
+                        cmd, redirects, cur_depth, true, ctx,
+                    );
                 }
             }
         }
@@ -771,7 +838,9 @@ fn nested_cli_simple_prepared(
                     ctx,
                 )
             }
-            FlockCommand::Shell(cmd) => nested_cli_text_nested(cmd, depth, true, ctx),
+            FlockCommand::Shell(cmd) => {
+                nested_cli_text_nested_with_redirects(cmd, redirects, depth, true, ctx)
+            }
         };
     }
 
@@ -805,9 +874,10 @@ fn nested_cli_simple_prepared(
         }
     } else if program == "eval" {
         if depth >= MAX_NESTED_DEPTH {
-            return args.iter().any(|a| contains_claude_ci(a));
+            return args.iter().any(|a| contains_claude_ci(a))
+                || redirects_contain_claude_ci(redirects);
         }
-        return nested_cli_text(&args.join(" "), depth + 1, true, ctx);
+        return nested_cli_text_with_redirects(&args.join(" "), redirects, depth + 1, true, ctx);
     } else if program == "alias" {
         return args
             .iter()
@@ -895,7 +965,6 @@ fn nested_cli_simple_prepared(
         }
     }
 
-    let arg_is_command = matches!(program, "watch" | "trap");
     for (idx, arg) in args.iter().enumerate() {
         if allow_arg_rule && is_claude_arg(arg) {
             return true;
@@ -912,23 +981,6 @@ fn nested_cli_simple_prepared(
             && !already_scanned
             && arg.contains(char::is_whitespace)
             && nested_cli_text_nested(arg, depth, arg_is_command, ctx)
-        {
-            return true;
-        }
-    }
-
-    // D2.2/D2.3: el texto de un here-string se revisa como un argumento con espacios
-    // (`bash <<< 'claude -p hi'`).
-    for r in redirects {
-        if r.op != RedirectOp::HereString {
-            continue;
-        }
-        if allow_arg_rule && is_claude_arg(&r.target) {
-            return true;
-        }
-        if (allow_arg_rule || arg_is_command)
-            && r.target.contains(char::is_whitespace)
-            && nested_cli_text_nested(&r.target, depth, arg_is_command, ctx)
         {
             return true;
         }

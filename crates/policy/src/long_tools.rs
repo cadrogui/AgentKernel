@@ -170,7 +170,7 @@ fn single_simple_command(command: &str) -> Option<Vec<String>> {
         return None;
     }
     let mut parsed = shell::parse(trimmed);
-    if parsed.truncated || parsed.commands.len() != 1 {
+    if parsed.truncated || parsed.ambiguous || parsed.commands.len() != 1 {
         return None;
     }
     let cmd = parsed.commands.pop()?;

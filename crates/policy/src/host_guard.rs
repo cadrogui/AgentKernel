@@ -115,7 +115,8 @@ fn check_command_depth(
     if norms.iter().any(|n| n.exhausted) {
         return HostVerdict::Deny(ENV_SPLIT_EXHAUSTED_REASON.to_owned());
     }
-    if let [only] = parsed.commands.as_slice()
+    if !parsed.ambiguous
+        && let [only] = parsed.commands.as_slice()
         && norms[0].expanded.is_empty()
         && container(&only.words) == Some(Container::Disposable)
     {
@@ -131,6 +132,7 @@ fn check_command_depth(
             &cmd.words,
             &cmd.redirects,
             any_expanded,
+            parsed.ambiguous,
             depth,
             budget,
             classify_ctx,
@@ -143,6 +145,7 @@ fn check_command_depth(
                 exp,
                 &cmd.redirects,
                 true,
+                parsed.ambiguous,
                 depth,
                 budget,
                 classify_ctx,
@@ -165,10 +168,12 @@ fn check_command_depth(
     HostVerdict::Allow
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_single_reading(
     words: &[String],
     redirects: &[Redirect],
     force_unknown_text: bool,
+    ambiguous: bool,
     depth: usize,
     budget: &mut HostBudget,
     classify_ctx: &mut ClassifyCtx,
@@ -227,7 +232,7 @@ fn check_single_reading(
     if classify_ctx.is_exhausted() {
         return Some(BUDGET_EXHAUSTED_REASON.to_owned());
     }
-    if class.class == RiskClass::R3 && !routine_cleanup(words) {
+    if class.class == RiskClass::R3 && (ambiguous || !routine_cleanup(words)) {
         return Some(format!(
             "R3 ({}): {}",
             class.reason.as_str(),

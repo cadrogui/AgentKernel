@@ -971,10 +971,10 @@ fn classify_unwrapped(
                 ctx.exhaust();
                 return C::new(R3, crate::RiskReason::Unknown, subject);
             }
-            return nested(&args.join(" "), subject, ctx);
+            return nested_with_redirects(&args.join(" "), redirects, subject, ctx);
         }
         "alias" => return alias(&args, subject, ctx),
-        "ssh" => return ssh(&args, subject, ctx),
+        "ssh" => return ssh(&args, redirects, subject, ctx),
         "rtk" => {
             let mut cur_args: &[&str] = &args;
             let mut unknown_opt = false;
@@ -1009,7 +1009,9 @@ fn classify_unwrapped(
                         let offset = args.len() - inner.len();
                         return floor(classify_command_ctx(&rest[offset..], redirects, ctx));
                     }
-                    RtkCommand::Shell(cmd) => return floor(nested(cmd, subject, ctx)),
+                    RtkCommand::Shell(cmd) => {
+                        return floor(nested_with_redirects(cmd, redirects, subject, ctx));
+                    }
                     RtkCommand::Other => return C::unknown(subject),
                 }
             }
@@ -1020,7 +1022,10 @@ fn classify_unwrapped(
                 return classify_command_ctx(&rest[offset..], redirects, ctx)
                     .max(C::unknown(subject));
             }
-            FlockCommand::Shell(cmd) => return nested(cmd, subject, ctx).max(C::unknown(subject)),
+            FlockCommand::Shell(cmd) => {
+                return nested_with_redirects(cmd, redirects, subject, ctx)
+                    .max(C::unknown(subject));
+            }
             FlockCommand::None => None,
         },
         "tar" => {
@@ -2613,35 +2618,73 @@ const SSH_VALUED: &[&str] = &[
     "-S", "-W", "-w", "-B",
 ];
 
-/// `ssh host comando...`: se clasifica el comando remoto; sin comando, sesión interactiva.
-fn ssh(args: &[&str], subject: &str, ctx: &mut ClassifyCtx) -> C {
+/// `ssh host comando...`: se clasifica el comando remoto (también el texto de un here-string o
+/// el cuerpo de un here-doc, que ejecuta el shell remoto); sin comando, sesión interactiva.
+fn ssh(args: &[&str], redirects: &[Redirect], subject: &str, ctx: &mut ClassifyCtx) -> C {
     let mut i = 0;
     while i < args.len() && args[i].starts_with('-') {
         i += if SSH_VALUED.contains(&args[i]) { 2 } else { 1 };
     }
-    match args.get(i + 1..) {
+    let mut worst = match args.get(i + 1..) {
         Some(remote) if !remote.is_empty() => {
             nested(&remote.join(" "), subject, ctx).max(C::new(R2, ProdChange, subject))
         }
         _ => C::unknown(subject),
+    };
+    for r in redirects {
+        if r.op == RedirectOp::HereString {
+            worst = worst.max(nested(&r.target, subject, ctx).max(C::new(R2, ProdChange, subject)));
+        }
+        if let Some(hd) = &r.heredoc
+            && !hd.body.is_empty()
+        {
+            worst = worst.max(nested(&hd.body, subject, ctx).max(C::new(R2, ProdChange, subject)));
+        }
     }
+    worst
 }
 
 fn nested(src: &str, subject: &str, ctx: &mut ClassifyCtx) -> C {
+    nested_with_redirects(src, &[], subject, ctx)
+}
+
+fn nested_with_redirects(
+    src: &str,
+    inherited_redirects: &[Redirect],
+    subject: &str,
+    ctx: &mut ClassifyCtx,
+) -> C {
     if ctx.is_exhausted() || ctx.depth >= MAX_CLASSIFY_DEPTH {
         ctx.exhaust();
         return C::new(R3, crate::RiskReason::Unknown, subject);
     }
-    if let Some(cached) = ctx.get_nested(src) {
+    // L-1048: `nested_cache` tiene por clave solo `src`; con redirecciones heredadas no se usa.
+    if inherited_redirects.is_empty()
+        && let Some(cached) = ctx.get_nested(src)
+    {
         return fill_subject(cached, subject);
     }
-    let parsed = shell::parse(src);
+    let mut parsed = shell::parse(src);
     if parsed.truncated {
         ctx.exhaust();
         return C::new(R3, crate::RiskReason::Unknown, subject);
     }
+    if !inherited_redirects.is_empty() {
+        if parsed.commands.is_empty() {
+            parsed.commands.push(SimpleCommand {
+                words: Vec::new(),
+                redirects: inherited_redirects.to_vec(),
+                terminator: crate::shell::Terminator::End,
+                piped_to_next: false,
+            });
+        } else {
+            for cmd in &mut parsed.commands {
+                cmd.redirects.extend_from_slice(inherited_redirects);
+            }
+        }
+    }
     let res = classify_parsed_ctx(&parsed.commands, "", ctx);
-    if !ctx.is_exhausted() {
+    if inherited_redirects.is_empty() && !ctx.is_exhausted() {
         ctx.put_nested(src, &res);
     }
     fill_subject(res, subject)

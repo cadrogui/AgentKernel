@@ -2246,3 +2246,99 @@ deny = true
 tool = "Bash"
 input = { command = "find . -maxdepth 0 -exec bash <<< 'claude -p hi' \\;" }
 deny = true
+
+# T-22c-2a ronda 2: hallazgos 1 a 4 y controles.
+[[case]]
+tool = "Bash"
+input = { command = "echo \"$(case x in esac)\" \"; echo '\"; claude -p hi # '" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo \"$(false && \"if\" case)\" \"; echo '\"; claude -p hi # '" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo \"$(false && </dev/null case)\" \"; echo '\"; claude -p hi # '" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "cat <<EOF >/dev/null\n\"\n`echo \\\" ; claude -p hi ; echo \\\"`\n\"\nEOF" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "cat <<EOF >/dev/null\n\"\n$((echo '('); (claude -p hi; echo ')'))\n\"\nEOF" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo \"${x#'\"'}\" \\'; claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo \"${x%'\"'}\" \\'; claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo \"${x/'\"'/y}\" \\'; claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo \"${x:-'\"'}\" \\'; claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo \"${x##$'a\"'}\" \\'; claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "eval bash <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "builtin eval bash <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sudo -s <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sudo -i <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "unshare -r <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "ssh user@prod <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "ssh user@prod 'ls'" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "eval \"ls -la\"" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "sudo -s" }
+deny = false
