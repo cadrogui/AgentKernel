@@ -21,11 +21,12 @@
 //! Es una lista negra: reduce el riesgo, no lo elimina (p. ej. `x=aws; $x iam …`).
 
 use crate::rules::{
-    ClassifyCtx, EnvSplitReadings, classify_command_ctx, normalize_env_split_readings, r3_pattern,
-    strip_wrappers_detail, strip_wrappers_detail_readings, tar_exec_commands, words_byte_len,
+    ClassifyCtx, EnvSplitReadings, Unwrapped, classify_command_ctx, normalize_env_split_readings,
+    r3_pattern, strip_wrappers_detail, strip_wrappers_detail_readings, tar_exec_commands,
+    words_byte_len,
 };
 use crate::shell::{
-    self, LexMode, Parsed, Redirect, SimpleCommand, TRUNCATED_SENTINEL, Terminator,
+    self, LexMode, Parsed, Redirect, RedirectOp, SimpleCommand, TRUNCATED_SENTINEL, Terminator,
 };
 use ak_domain::RiskClass;
 
@@ -46,15 +47,29 @@ const HOST_CALL_COST: usize = 2;
 struct HostBudget {
     remaining: usize,
     lex_mode: LexMode,
+    piped_stdin: bool,
+    saw_piped_producer: bool,
 }
 
 impl HostBudget {
-    fn new(input_bytes: usize, lex_mode: LexMode) -> Self {
+    fn new(input_bytes: usize, lex_mode: LexMode, piped_stdin: bool) -> Self {
         Self {
             remaining: input_bytes
                 .saturating_mul(HOST_BUDGET_MULTIPLIER)
                 .clamp(MIN_HOST_BUDGET, MAX_HOST_BUDGET),
             lex_mode,
+            piped_stdin,
+            saw_piped_producer: false,
+        }
+    }
+
+    fn note_parsed(&mut self, parsed: &Parsed) {
+        if !self.piped_stdin
+            && self.lex_mode == LexMode::New
+            && !self.saw_piped_producer
+            && shell::has_piped_producer(&parsed.commands)
+        {
+            self.saw_piped_producer = true;
         }
     }
 
@@ -89,17 +104,27 @@ pub enum HostVerdict {
 
 /// Decide sobre un comando completo, tal como lo pidió el agente.
 ///
-/// A.4 (red de seguridad con veto): evalúa primero con el lexer nuevo (`LexMode::New`); si no
-/// bloquea y el texto puede diferir del lexer heredado (`LexMode::Legacy`), evalúa también con el
-/// heredado en su propio contexto (`HostBudget` y `ClassifyCtx` separados) y **solo si el
-/// heredado bloquea vale el heredado**. Los atajos que conceden (`Container::Disposable`,
-/// `routine_cleanup`) no conceden si la lectura heredada bloquea.
+/// A.4 (red de seguridad con veto) y T-22c-2b-1 D1 (tercera lectura con entrada por tubería):
+/// 1. evalúa con el lexer nuevo (`LexMode::New`, sin entrada por tubería); si bloquea o el texto
+///    es equivalente en el heredado (`is_legacy_equivalent`), termina;
+/// 2. evalúa con `LexMode::New` y entrada por tubería (`piped_stdin = true`) en contexto propio
+///    (`HostBudget` y `ClassifyCtx` separados); si bloquea, termina;
+/// 3. evalúa con el lexer heredado (`LexMode::Legacy`) en contexto propio y **solo si el heredado
+///    bloquea vale el heredado**. Los atajos que conceden (`Container::Disposable`,
+///    `routine_cleanup`) no conceden si alguna de las lecturas posteriores bloquea.
 pub fn check_command(command: &str) -> HostVerdict {
-    let verdict_new = check_command_with_mode(command, LexMode::New);
+    let (verdict_new, saw_piped_producer) =
+        check_command_with_options_tracked(command, LexMode::New, false);
     if matches!(verdict_new, HostVerdict::Deny(_)) || shell::is_legacy_equivalent(command) {
         return verdict_new;
     }
-    let verdict_legacy = check_command_with_mode(command, LexMode::Legacy);
+    if saw_piped_producer {
+        let verdict_piped = check_command_with_options(command, LexMode::New, true);
+        if matches!(verdict_piped, HostVerdict::Deny(_)) {
+            return verdict_piped;
+        }
+    }
+    let verdict_legacy = check_command_with_options(command, LexMode::Legacy, false);
     if matches!(verdict_legacy, HostVerdict::Deny(_)) {
         verdict_legacy
     } else {
@@ -107,10 +132,29 @@ pub fn check_command(command: &str) -> HostVerdict {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn check_command_with_mode(command: &str, mode: LexMode) -> HostVerdict {
-    let mut budget = HostBudget::new(command.len(), mode);
-    let mut classify_ctx = ClassifyCtx::new_with_mode(command.len(), mode);
-    check_command_depth(command, 0, &mut budget, &mut classify_ctx)
+    check_command_with_options(command, mode, false)
+}
+
+pub(crate) fn check_command_with_options(
+    command: &str,
+    mode: LexMode,
+    piped_stdin: bool,
+) -> HostVerdict {
+    check_command_with_options_tracked(command, mode, piped_stdin).0
+}
+
+fn check_command_with_options_tracked(
+    command: &str,
+    mode: LexMode,
+    piped_stdin: bool,
+) -> (HostVerdict, bool) {
+    let mut budget = HostBudget::new(command.len(), mode, piped_stdin);
+    let mut classify_ctx = ClassifyCtx::new_with_options(command.len(), mode, piped_stdin);
+    let verdict = check_command_depth(command, 0, &mut budget, &mut classify_ctx);
+    let saw = budget.saw_piped_producer || classify_ctx.saw_piped_producer();
+    (verdict, saw)
 }
 
 fn check_command_depth(
@@ -127,7 +171,8 @@ fn check_command_depth(
         return HostVerdict::Deny(BUDGET_EXHAUSTED_REASON.to_owned());
     }
     let mode = budget.lex_mode;
-    let parsed = shell::parse_with_mode(command, mode);
+    let parsed = shell::parse_for_eval(command, mode, budget.piped_stdin);
+    budget.note_parsed(&parsed);
     if parsed.truncated {
         return HostVerdict::Deny(LEXER_TRUNCATED_REASON.to_owned());
     }
@@ -226,6 +271,25 @@ fn check_single_reading(
         {
             return Some(reason);
         }
+        // T-22c-2b-1 D3: un here-string (real o sintético) hacia un shell o envoltorio sin comando
+        // se revisa como un comando a un nivel más de profundidad, compartiendo el presupuesto.
+        let is_shell_or_empty_wrapper = match u.words.first() {
+            Some(first) => {
+                let prog = first.rsplit('/').next().unwrap_or(first);
+                SHELLS.contains(&prog)
+            }
+            None => u.has_floor || u.stripped_wrapper,
+        };
+        if is_shell_or_empty_wrapper {
+            for r in redirects {
+                if r.op == RedirectOp::HereString
+                    && let HostVerdict::Deny(reason) =
+                        check_command_depth(&r.target, depth + 1, budget, classify_ctx)
+                {
+                    return Some(reason);
+                }
+            }
+        }
         if let Some(reason) = xargs_recursive_rm(words, u.words) {
             return Some(reason);
         }
@@ -233,17 +297,20 @@ fn check_single_reading(
     if let Some(Container::Escapes(reason)) = container(words, mode) {
         return Some(reason);
     }
-    if let Some(reason) = cloud_tool(words, depth, budget) {
-        return Some(reason);
+    for u in [Some(&u0), u1.as_ref()].into_iter().flatten() {
+        if let Some(reason) = cloud_tool_unwrapped(u, redirects, depth, budget) {
+            return Some(reason);
+        }
     }
     // Un script entre comillas (`sh -c "curl … | sh"`, también dentro de un contenedor
-    // con red, o en `--flag="curl … | sh"`) o en un destino/here-string se revisa como texto (D2.4).
+    // con red, o en `--flag="curl … | sh"`) o en un destino/here-string real se revisa como texto
+    // (D2.4; los here-strings sintéticos se ignoran aquí, T-22c-2b-1 D3).
     if let Some(reason) = words
         .iter()
         .chain(
             redirects
                 .iter()
-                .filter(|r| !r.is_fd_dup())
+                .filter(|r| !r.synthetic && !r.is_fd_dup())
                 .map(|r| &r.target),
         )
         .filter(|w| w.contains(char::is_whitespace))
@@ -271,6 +338,9 @@ fn check_single_reading(
     if class.unknown || force_unknown_text {
         unknown_text.push(words.join(" "));
         for r in redirects {
+            if r.synthetic {
+                continue;
+            }
             if !r.is_fd_dup() && !r.target.is_empty() {
                 unknown_text.push(r.target.clone());
             }
@@ -300,9 +370,15 @@ fn xargs_recursive_rm(words: &[String], unwrapped: &[String]) -> Option<String> 
     })
 }
 
-/// `aws`/`gcloud`/`az`/`kubectl` en posición de comando (también tras `sudo`, `env`, `xargs`
-/// o dentro de `bash -c '…'`), salvo `--version`/`version`/`help`/`--help`.
-fn cloud_tool(words: &[String], depth: usize, budget: &mut HostBudget) -> Option<String> {
+/// `aws`/`gcloud`/`az`/`kubectl` en posición de comando (también tras `sudo`, `env`, `xargs`,
+/// dentro de `bash -c '…'` o en here-strings reales/sintéticos hacia un shell), salvo
+/// `--version`/`version`/`help`/`--help`.
+fn cloud_tool(
+    words: &[String],
+    redirects: &[Redirect],
+    depth: usize,
+    budget: &mut HostBudget,
+) -> Option<String> {
     if depth > MAX_NESTED_DEPTH {
         return Some(NESTED_DEPTH_EXHAUSTED_REASON.to_owned());
     }
@@ -313,60 +389,108 @@ fn cloud_tool(words: &[String], depth: usize, budget: &mut HostBudget) -> Option
     if norm.exhausted {
         return Some(ENV_SPLIT_EXHAUSTED_REASON.to_owned());
     }
-    if let Some(hit) = cloud_tool_single(words, depth, budget) {
+    if let Some(hit) = cloud_tool_single(words, redirects, depth, budget) {
         return Some(hit);
     }
     for exp in &norm.expanded {
-        if let Some(hit) = cloud_tool_single(exp, depth, budget) {
+        if let Some(hit) = cloud_tool_single(exp, redirects, depth, budget) {
             return Some(hit);
         }
     }
     None
 }
 
-fn cloud_tool_single(words: &[String], depth: usize, budget: &mut HostBudget) -> Option<String> {
+fn cloud_tool_single(
+    words: &[String],
+    redirects: &[Redirect],
+    depth: usize,
+    budget: &mut HostBudget,
+) -> Option<String> {
     let (u0, u1) = strip_wrappers_detail_readings(words, budget.lex_mode);
     [Some(&u0), u1.as_ref()]
         .into_iter()
         .flatten()
-        .find_map(|u| cloud_tool_unwrapped(u.words, depth, budget))
+        .find_map(|u| cloud_tool_unwrapped(u, redirects, depth, budget))
 }
 
-fn cloud_tool_unwrapped(words: &[String], depth: usize, budget: &mut HostBudget) -> Option<String> {
-    let first = words.first()?;
-    let program = first.rsplit('/').next().unwrap_or(first);
-    let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
-    if SHELLS.contains(&program) || program == "eval" {
-        let inline = match program {
-            "eval" => Some(args.join(" ")),
-            _ => args
-                .iter()
-                .position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
-                .and_then(|i| args.get(i + 1))
-                .map(|s| (*s).to_owned()),
-        };
-        return inline.and_then(|text| {
-            let parsed = shell::parse_with_mode(&text, budget.lex_mode);
-            if parsed.truncated {
-                return Some(LEXER_TRUNCATED_REASON.to_owned());
+fn cloud_tool_in_text(
+    text: &str,
+    inherited_redirects: &[Redirect],
+    depth: usize,
+    budget: &mut HostBudget,
+) -> Option<String> {
+    let mut parsed = shell::parse_for_eval(text, budget.lex_mode, budget.piped_stdin);
+    budget.note_parsed(&parsed);
+    if parsed.truncated {
+        return Some(LEXER_TRUNCATED_REASON.to_owned());
+    }
+    if !inherited_redirects.is_empty() {
+        if parsed.commands.is_empty() {
+            parsed.commands.push(SimpleCommand {
+                words: Vec::new(),
+                redirects: inherited_redirects.to_vec(),
+                terminator: Terminator::End,
+                piped_to_next: false,
+            });
+        } else {
+            for cmd in &mut parsed.commands {
+                cmd.redirects.extend_from_slice(inherited_redirects);
             }
-            parsed
-                .commands
-                .iter()
-                .find_map(|inner| cloud_tool(&inner.words, depth + 1, budget))
-        });
+        }
+    }
+    parsed
+        .commands
+        .iter()
+        .find_map(|inner| cloud_tool(&inner.words, &inner.redirects, depth + 1, budget))
+}
+
+fn cloud_tool_unwrapped(
+    unwrapped: &Unwrapped<'_>,
+    redirects: &[Redirect],
+    depth: usize,
+    budget: &mut HostBudget,
+) -> Option<String> {
+    let Some(first) = unwrapped.words.first() else {
+        if unwrapped.has_floor || unwrapped.stripped_wrapper {
+            for r in redirects {
+                if r.op == RedirectOp::HereString
+                    && let Some(hit) = cloud_tool_in_text(&r.target, &[], depth, budget)
+                {
+                    return Some(hit);
+                }
+            }
+        }
+        return None;
+    };
+    let program = first.rsplit('/').next().unwrap_or(first);
+    let args: Vec<&str> = unwrapped.words[1..].iter().map(String::as_str).collect();
+    if SHELLS.contains(&program) || program == "eval" {
+        if program == "eval" {
+            return cloud_tool_in_text(&args.join(" "), redirects, depth, budget);
+        }
+        let inline = args
+            .iter()
+            .position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
+            .and_then(|i| args.get(i + 1))
+            .map(|s| (*s).to_owned());
+        if let Some(text) = inline
+            && let Some(hit) = cloud_tool_in_text(&text, &[], depth, budget)
+        {
+            return Some(hit);
+        }
+        for r in redirects {
+            if r.op == RedirectOp::HereString
+                && let Some(hit) = cloud_tool_in_text(&r.target, &[], depth, budget)
+            {
+                return Some(hit);
+            }
+        }
+        return None;
     }
     if program == "tar" {
-        return tar_exec_commands(&args).into_iter().find_map(|cmd| {
-            let parsed = shell::parse_with_mode(cmd, budget.lex_mode);
-            if parsed.truncated {
-                return Some(LEXER_TRUNCATED_REASON.to_owned());
-            }
-            parsed
-                .commands
-                .iter()
-                .find_map(|inner| cloud_tool(&inner.words, depth + 1, budget))
-        });
+        return tar_exec_commands(&args)
+            .into_iter()
+            .find_map(|cmd| cloud_tool_in_text(cmd, &[], depth, budget));
     }
     if !CLOUD_TOOLS.contains(&program) {
         return None;
@@ -672,7 +796,9 @@ fn download_and_execute(command: &str, parsed: &Parsed) -> Option<String> {
             if lower.contains(&needle) || lower.contains(&spaced) {
                 // Una sustitución con la descarga como argumento o redirección de algo que ejecuta.
                 let is_exec = |words: &[String], redirects: &[Redirect]| {
-                    let has_sub_redirect = redirects.iter().any(|r| r.target.contains("$(...)"));
+                    let has_sub_redirect = redirects
+                        .iter()
+                        .any(|r| !r.synthetic && r.target.contains("$(...)"));
                     let (u0, u1) = strip_wrappers_detail_readings(words, LexMode::New);
                     [Some(&u0), u1.as_ref()].into_iter().flatten().any(|u| {
                         u.words.first().is_some_and(|w| {

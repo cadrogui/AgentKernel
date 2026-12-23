@@ -2454,3 +2454,151 @@ deny = true
 tool = "Bash"
 input = { command = "grep /tmp/claude Cargo.toml" }
 deny = false
+
+# T-22c-2b-1: entrada literal por tubería o here-string hacia un shell (filas 8, 9 y controles).
+[[case]]
+tool = "Bash"
+input = { command = "echo 'claude -p hi' | sh" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo 'claude -p hi' | sudo sh" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo 'claude -p hi' | env sh" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo 'claude -p hi' | nohup sh" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo 'claude -p hi' | timeout 5 sh" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo 'claude -p hi' | rtk sh" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo 'claude -p hi' | rtk proxy sh" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo 'claude -p hi' | tee /tmp/x | sh" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "{ echo 'claude -p hi'; } | sh" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "( echo 'claude -p hi' ) | sh" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "printf '%s\\n' 'claude -p hi' | bash" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "cat <<< 'claude -p hi' | sh" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sudo -s <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sudo -i <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sh <<< 'true;claude'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sh <<< 'claude</dev/null'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sh <<< 'uvx claude'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sh <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sh <<< claude" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "rtk bash -c \"echo 'claude -p hi' | sh\"" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "mytool <<< 'claude -p hi'" }
+deny = true
+
+# T-22c-2b-1 controles: no pueden pasar a negarse por tubería hacia programas que no son shells.
+[[case]]
+tool = "Bash"
+input = { command = "echo claude | pbcopy" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "echo 'claude -p hi' | grep claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = 'echo "claude es un nombre" | wc -c' }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "echo claude | tee notas.txt" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "echo 'claude -p hi' | sed s/a/b/" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "echo 'claude code' | tr a-z A-Z" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "git log | grep claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "echo 'claude -p hi' | mytool" }
+deny = false
+

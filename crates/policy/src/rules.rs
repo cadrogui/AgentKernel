@@ -490,6 +490,8 @@ const MAX_MEMO_KEY_BYTES: usize = 64 * 1024;
 /// `R3 unknown`.
 pub(crate) struct ClassifyCtx {
     lex_mode: LexMode,
+    piped_stdin: bool,
+    saw_piped_producer: bool,
     budget: usize,
     depth: usize,
     exhausted: bool,
@@ -505,15 +507,25 @@ pub(crate) struct ClassifyCtx {
 impl ClassifyCtx {
     #[cfg(test)]
     pub(crate) fn new(input_bytes: usize) -> Self {
-        Self::new_with_mode(input_bytes, LexMode::New)
+        Self::new_with_options(input_bytes, LexMode::New, false)
     }
 
     pub(crate) fn new_with_mode(input_bytes: usize, lex_mode: LexMode) -> Self {
+        Self::new_with_options(input_bytes, lex_mode, false)
+    }
+
+    pub(crate) fn new_with_options(
+        input_bytes: usize,
+        lex_mode: LexMode,
+        piped_stdin: bool,
+    ) -> Self {
         let budget = input_bytes
             .saturating_mul(CLASSIFY_BUDGET_MULTIPLIER)
             .clamp(MIN_CLASSIFY_BUDGET, MAX_CLASSIFY_BUDGET);
         Self {
             lex_mode,
+            piped_stdin,
+            saw_piped_producer: false,
             budget,
             depth: 0,
             exhausted: false,
@@ -528,14 +540,36 @@ impl ClassifyCtx {
     }
 
     #[cfg(test)]
-    pub(crate) fn new_without_cache_with_mode(input_bytes: usize, lex_mode: LexMode) -> Self {
-        let mut ctx = Self::new_with_mode(input_bytes, lex_mode);
+    pub(crate) fn new_without_cache_with_options(
+        input_bytes: usize,
+        lex_mode: LexMode,
+        piped_stdin: bool,
+    ) -> Self {
+        let mut ctx = Self::new_with_options(input_bytes, lex_mode, piped_stdin);
         ctx.memo_enabled = false;
         ctx
     }
 
     pub(crate) fn lex_mode(&self) -> LexMode {
         self.lex_mode
+    }
+
+    pub(crate) fn piped_stdin(&self) -> bool {
+        self.piped_stdin
+    }
+
+    pub(crate) fn saw_piped_producer(&self) -> bool {
+        self.saw_piped_producer
+    }
+
+    fn note_parsed(&mut self, parsed: &shell::Parsed) {
+        if !self.piped_stdin
+            && self.lex_mode == LexMode::New
+            && !self.saw_piped_producer
+            && shell::has_piped_producer(&parsed.commands)
+        {
+            self.saw_piped_producer = true;
+        }
     }
 
     #[cfg(test)]
@@ -672,7 +706,8 @@ pub(crate) fn classify_text_ctx(command: &str, ctx: &mut ClassifyCtx) -> C {
     if ctx.is_exhausted() {
         return C::new(R3, crate::RiskReason::Unknown, command.trim());
     }
-    let parsed = shell::parse_with_mode(command, ctx.lex_mode());
+    let parsed = shell::parse_for_eval(command, ctx.lex_mode(), ctx.piped_stdin());
+    ctx.note_parsed(&parsed);
     if parsed.truncated {
         ctx.exhaust();
         return C::new(R3, crate::RiskReason::Unknown, command.trim());
@@ -939,10 +974,20 @@ fn classify_base_unwrapped(
 ) -> C {
     let Some(first) = unwrapped.words.first() else {
         // B3: si se quitó algún envoltorio o palabra clave con piso y no quedó nada, nunca es R0.
+        // T-22c-2b-1 D3: `sudo -s`, `sudo -i`, `unshare -r` y demás envoltorios sin comando
+        // evalúan sus here-strings (reales o sintéticos) igual que `shell_c`.
         // Solo palabras clave heredadas (`}`, `done`) o asignaciones puras: R0.
         let original = original_words.join(" ");
         return if unwrapped.has_floor || unwrapped.stripped_wrapper {
-            C::unknown(original)
+            let mut worst = C::unknown(original.clone());
+            for r in redirects {
+                if r.op == RedirectOp::HereString {
+                    worst = worst
+                        .max(nested(&r.target, &original, ctx))
+                        .max(opaque(&r.target, &original, ctx));
+                }
+            }
+            worst
         } else {
             C::new(R0, ReadOnly, original)
         };
@@ -2617,10 +2662,15 @@ fn inline_code(
         // Un script o un REPL: no se sabe qué corre.
         None => opaque(&args.join(" "), subject, ctx),
     };
-    // D2.2: here-string hacia un intérprete (`python3 <<< "..."`).
+    // D2.2 y T-22c-2b-1 D3: here-string (real o sintético) y cuerpo de here-doc hacia un intérprete.
     for r in redirects {
         if r.op == RedirectOp::HereString {
             worst = worst.max(opaque(&r.target, subject, ctx));
+        }
+        if let Some(hd) = &r.heredoc
+            && !hd.body.is_empty()
+        {
+            worst = worst.max(opaque(&hd.body, subject, ctx));
         }
     }
     worst
@@ -2694,7 +2744,8 @@ fn nested_with_redirects(
     {
         return fill_subject(cached, subject);
     }
-    let mut parsed = shell::parse_with_mode(src, ctx.lex_mode());
+    let mut parsed = shell::parse_for_eval(src, ctx.lex_mode(), ctx.piped_stdin());
+    ctx.note_parsed(&parsed);
     if parsed.truncated {
         ctx.exhaust();
         return C::new(R3, crate::RiskReason::Unknown, subject);
@@ -2734,10 +2785,12 @@ fn shell_c(args: &[&str], redirects: &[Redirect], subject: &str, ctx: &mut Class
         // Un script o un shell interactivo: no se sabe qué corre.
         None => opaque(&args.join(" "), subject, ctx),
     };
-    // D2.2: here-string hacia un shell (`bash <<< "..."`).
+    // D2.2 y T-22c-2b-1 D3: here-string (real o sintético) hacia un shell (`bash <<< "..."`).
     for r in redirects {
         if r.op == RedirectOp::HereString {
-            worst = worst.max(opaque(&r.target, subject, ctx));
+            worst = worst
+                .max(nested(&r.target, subject, ctx))
+                .max(opaque(&r.target, subject, ctx));
         }
     }
     worst
@@ -3513,6 +3566,35 @@ fn sql_text(args: &[&str]) -> Option<String> {
     None
 }
 
+fn classify_sql_text(raw_sql: &str) -> (ak_domain::RiskClass, crate::RiskReason) {
+    let sql = raw_sql.to_ascii_uppercase();
+    let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    let has = |needle: &str| sql.contains(needle);
+    if has("DROP ") || has("TRUNCATE") || has("DELETE FROM") || has("DELETE ") {
+        (R3, DataDestruction)
+    } else if has("GRANT ")
+        || has("REVOKE ")
+        || has("CREATE USER")
+        || has("CREATE ROLE")
+        || has("ALTER ROLE")
+        || has("ALTER USER")
+        || has("PASSWORD")
+    {
+        (R3, Iam)
+    } else if [
+        "SELECT", "SHOW", "EXPLAIN", "\\D", "\\L", "DESCRIBE", "WITH",
+    ]
+    .iter()
+    .any(|p| sql.trim_start().starts_with(p))
+        && !has("INSERT")
+        && !has("UPDATE ")
+    {
+        (R0, ReadOnly)
+    } else {
+        (R2, ProdChange)
+    }
+}
+
 fn sql_client(program: &str, args: &[&str], redirects: &[Redirect], mode: LexMode) -> Rule {
     let file = args
         .windows(2)
@@ -3525,60 +3607,55 @@ fn sql_client(program: &str, args: &[&str], redirects: &[Redirect], mode: LexMod
             .any(|w| file.contains(w))
             .then_some((R3, DataDestruction));
     }
-    let here = match mode {
-        // A.3: en modo heredado `<<<` queda como palabra en `args` y `redirects` está vacío.
-        LexMode::Legacy => args
-            .iter()
-            .position(|a| *a == "<<<")
-            .and_then(|i| args.get(i + 1))
-            .map(|s| (*s).to_owned()),
-        // D2.1: here-string hacia un cliente SQL (`psql <<< 'DROP TABLE users'`, pegado o separado).
-        LexMode::New => {
-            let here_strings: Vec<&str> = redirects
-                .iter()
-                .filter(|r| r.op == RedirectOp::HereString)
-                .map(|r| r.target.as_str())
-                .collect();
-            (!here_strings.is_empty()).then(|| here_strings.join(" "))
-        }
-    };
     let positional_sql = if program == "sqlite3" {
         let pos = positionals(args, &["-cmd", "-separator"]);
         (pos.len() > 1).then(|| pos[1..].join(" "))
     } else {
         None
     };
-    let sql = sql_text(args)
-        .or(here)
-        .or(positional_sql)?
-        .to_ascii_uppercase();
-    let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
-    let has = |needle: &str| sql.contains(needle);
-    Some(
-        if has("DROP ") || has("TRUNCATE") || has("DELETE FROM") || has("DELETE ") {
-            (R3, DataDestruction)
-        } else if has("GRANT ")
-            || has("REVOKE ")
-            || has("CREATE USER")
-            || has("CREATE ROLE")
-            || has("ALTER ROLE")
-            || has("ALTER USER")
-            || has("PASSWORD")
-        {
-            (R3, Iam)
-        } else if [
-            "SELECT", "SHOW", "EXPLAIN", "\\D", "\\L", "DESCRIBE", "WITH",
-        ]
-        .iter()
-        .any(|p| sql.trim_start().starts_with(p))
-            && !has("INSERT")
-            && !has("UPDATE ")
-        {
-            (R0, ReadOnly)
-        } else {
-            (R2, ProdChange)
-        },
-    )
+    match mode {
+        // A.3: en modo heredado `<<<` queda como palabra en `args` y `redirects` está vacío.
+        LexMode::Legacy => {
+            let here = args
+                .iter()
+                .position(|a| *a == "<<<")
+                .and_then(|i| args.get(i + 1))
+                .map(|s| (*s).to_owned());
+            let sql = sql_text(args).or(here).or(positional_sql)?;
+            Some(classify_sql_text(&sql))
+        }
+        // D2.1 y T-22c-2b-1 D3: en `New` se evalúan todas las fuentes presentes (`-c`/`-e`,
+        // here-strings reales, cuerpos de here-doc y SQL posicional) y vale la peor. Los
+        // here-strings sintéticos se ignoran para no alterar `echo 'SELECT 1' | psql`.
+        LexMode::New => {
+            let mut worst: Rule = None;
+            let mut consider = |raw: &str| {
+                let candidate = classify_sql_text(raw);
+                worst = Some(match worst {
+                    Some(prev) if candidate.0 > prev.0 => candidate,
+                    Some(prev) => prev,
+                    None => candidate,
+                });
+            };
+            if let Some(text) = sql_text(args) {
+                consider(&text);
+            }
+            for r in redirects {
+                if r.op == RedirectOp::HereString && !r.synthetic {
+                    consider(&r.target);
+                }
+                if let Some(hd) = &r.heredoc
+                    && !hd.body.is_empty()
+                {
+                    consider(&hd.body);
+                }
+            }
+            if let Some(pos_sql) = positional_sql {
+                consider(&pos_sql);
+            }
+            worst
+        }
+    }
 }
 
 fn redis(args: &[&str]) -> Rule {

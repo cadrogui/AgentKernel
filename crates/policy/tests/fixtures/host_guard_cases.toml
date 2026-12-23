@@ -1090,3 +1090,261 @@ note = "T-22c-2a r5: f\"\"or ante aws s3 ls"
 command = "docker run --rm --network none alpine rm -rf /"
 expect = "allow"
 note = "T-22c-2a r5 control: contenedor desechable sin red"
+
+# T-22c-2b-1: entrada literal por tubería o here-string hacia shells, intérpretes y SQL (filas 1-17 y controles).
+[[case]]
+command = "sh <<< 'kubectl delete ns prod'"
+expect = "deny"
+note = "T-22c-2b-1 fila 1: here-string hacia sh"
+
+[[case]]
+command = "bash -s <<< 'kubectl delete ns prod'"
+expect = "deny"
+note = "T-22c-2b-1 fila 1: here-string hacia bash -s"
+
+[[case]]
+command = "zsh <<< 'kubectl delete ns prod'"
+expect = "deny"
+note = "T-22c-2b-1 fila 1: here-string hacia zsh"
+
+[[case]]
+command = "dash <<< 'kubectl delete ns prod'"
+expect = "deny"
+note = "T-22c-2b-1 fila 1: here-string hacia dash"
+
+[[case]]
+command = "/bin/bash <<< 'kubectl delete ns prod'"
+expect = "deny"
+note = "T-22c-2b-1 fila 1: here-string hacia /bin/bash"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | sh"
+expect = "deny"
+note = "T-22c-2b-1 fila 2: echo por tubería a sh"
+
+[[case]]
+command = "echo kubectl delete ns prod | sh"
+expect = "deny"
+note = "T-22c-2b-1 fila 2: echo sin comillas por tubería a sh"
+
+[[case]]
+command = 'echo "kubectl delete ns prod" | bash -s'
+expect = "deny"
+note = "T-22c-2b-1 fila 2: echo por tubería a bash -s"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' |& sh"
+expect = "deny"
+note = "T-22c-2b-1 fila 2: echo con |& a sh"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | /bin/sh"
+expect = "deny"
+note = "T-22c-2b-1 fila 2: echo por tubería a /bin/sh"
+
+[[case]]
+command = "printf '%s\\n' 'kubectl delete ns prod' | bash"
+expect = "deny"
+note = "T-22c-2b-1 fila 3: printf con formato por tubería a bash"
+
+[[case]]
+command = "printf 'kubectl delete ns prod\\n' | sh"
+expect = "deny"
+note = "T-22c-2b-1 fila 3: printf de un argumento por tubería a sh"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | sudo sh"
+expect = "deny"
+note = "T-22c-2b-1 fila 4: echo a sudo sh"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | env sh"
+expect = "deny"
+note = "T-22c-2b-1 fila 4: echo a env sh"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | nohup sh"
+expect = "deny"
+note = "T-22c-2b-1 fila 4: echo a nohup sh"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | timeout 5 sh"
+expect = "deny"
+note = "T-22c-2b-1 fila 4: echo a timeout 5 sh"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | rtk sh"
+expect = "deny"
+note = "T-22c-2b-1 fila 4: echo a rtk sh"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | rtk proxy sh"
+expect = "deny"
+note = "T-22c-2b-1 fila 4: echo a rtk proxy sh"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | tee /tmp/x | sh"
+expect = "deny"
+note = "T-22c-2b-1 fila 5: echo a través de tee hacia sh"
+
+[[case]]
+command = "{ echo 'kubectl delete ns prod'; } | sh"
+expect = "deny"
+note = "T-22c-2b-1 fila 6: grupo con llaves hacia sh"
+
+[[case]]
+command = "( echo 'kubectl delete ns prod' ) | sh"
+expect = "deny"
+note = "T-22c-2b-1 fila 6: subshell hacia sh"
+
+[[case]]
+command = "sudo -s <<< 'kubectl delete ns prod'"
+expect = "deny"
+note = "T-22c-2b-1 fila 7: envoltorio sin comando sudo -s"
+
+[[case]]
+command = "sudo -i <<< 'kubectl delete ns prod'"
+expect = "deny"
+note = "T-22c-2b-1 fila 7: envoltorio sin comando sudo -i"
+
+[[case]]
+command = "echo 'aws s3 ls' | sh"
+expect = "deny"
+note = "T-22c-2b-1 fila 10: aws s3 ls por tubería a sh"
+
+[[case]]
+command = "sh <<< 'aws s3 ls'"
+expect = "deny"
+note = "T-22c-2b-1 fila 10: aws s3 ls por here-string a sh"
+
+[[case]]
+command = "echo 'kubectl get pods' | bash"
+expect = "deny"
+note = "T-22c-2b-1 fila 10: kubectl get pods por tubería a bash"
+
+[[case]]
+command = "echo 'docker run -v /:/host alpine ls' | sh"
+expect = "deny"
+note = "T-22c-2b-1 fila 11: docker con montaje del host por tubería a sh"
+
+[[case]]
+command = "bash -c \"echo 'aws s3 ls' | sh\""
+expect = "deny"
+note = "T-22c-2b-1 fila 12: tubería hacia sh dentro de bash -c"
+
+[[case]]
+command = "echo \"import os; os.system('kubectl delete ns prod')\" | python3"
+expect = "deny"
+note = "T-22c-2b-1 fila 13: python3 con código destructivo por tubería"
+
+[[case]]
+command = "python3 - <<'EOF'\nimport os\nos.system('kubectl delete ns prod')\nEOF"
+expect = "deny"
+note = "T-22c-2b-1 fila 14: python3 con here-doc destructivo"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | ssh host"
+expect = "deny"
+note = "T-22c-2b-1 fila 15: ssh con comando destructivo por tubería"
+
+[[case]]
+command = "sqlite3 prod.db 'DROP TABLE users' <<< 'SELECT 1'"
+expect = "deny"
+note = "T-22c-2b-1 fila 16: sqlite3 con SQL posicional destructivo y here-string SELECT"
+
+[[case]]
+command = "cat <<< 'kubectl delete ns prod' | sh"
+expect = "deny"
+note = "T-22c-2b-1 fila 17: cat con here-string por tubería a sh"
+
+# T-22c-2b-1 controles: no pueden pasar a bloquearse.
+[[case]]
+command = "echo 'aws s3 ls' | grep aws"
+expect = "allow"
+note = "T-22c-2b-1 control: grep sobre texto de aws"
+
+[[case]]
+command = 'echo "usar aws s3 ls" > notas.txt'
+expect = "allow"
+note = "T-22c-2b-1 control: redirección de texto a archivo"
+
+[[case]]
+command = "echo 'aws s3 ls' | tee notas.md"
+expect = "allow"
+note = "T-22c-2b-1 control: tee sobre texto de aws"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | grep prod"
+expect = "allow"
+note = "T-22c-2b-1 control: grep sobre texto de kubectl"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | wc -c"
+expect = "allow"
+note = "T-22c-2b-1 control: wc -c sobre texto de kubectl"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' > plan.txt"
+expect = "allow"
+note = "T-22c-2b-1 control: redirección a archivo"
+
+[[case]]
+command = "echo ls | sh"
+expect = "allow"
+note = "T-22c-2b-1 control: shell con comando inofensivo"
+
+[[case]]
+command = "echo 'ls -la' | sh"
+expect = "allow"
+note = "T-22c-2b-1 control: shell con ls -la"
+
+[[case]]
+command = 'echo "$VAR" | sh'
+expect = "allow"
+note = "T-22c-2b-1 control: shell con variable"
+
+[[case]]
+command = "yes | sh"
+expect = "allow"
+note = "T-22c-2b-1 control: yes | sh"
+
+[[case]]
+command = "cat script.sh | sh"
+expect = "allow"
+note = "T-22c-2b-1 control: cat archivo | sh"
+
+[[case]]
+command = "sh < script.sh"
+expect = "allow"
+note = "T-22c-2b-1 control: sh < archivo"
+
+[[case]]
+command = "echo 'SELECT 1' | psql"
+expect = "allow"
+note = "T-22c-2b-1 control: echo SELECT 1 | psql"
+
+[[case]]
+command = "psql <<< 'SELECT 1'"
+expect = "allow"
+note = "T-22c-2b-1 control: psql <<< SELECT 1"
+
+[[case]]
+command = "echo y | apt-get install -y jq"
+expect = "allow"
+note = "T-22c-2b-1 control: echo y | apt-get"
+
+[[case]]
+command = 'echo "fix: rm -rf de temporales" | git commit -F -'
+expect = "allow"
+note = "T-22c-2b-1 control: mensaje de commit por stdin"
+
+[[case]]
+command = "echo 'docs sobre kubectl delete' | tee notas.md"
+expect = "allow"
+note = "T-22c-2b-1 control: docs por tee"
+
+[[case]]
+command = "python3 - <<'EOF'\nprint(1 + 2)\nEOF"
+expect = "allow"
+note = "T-22c-2b-1 control: python3 here-doc inofensivo"
+

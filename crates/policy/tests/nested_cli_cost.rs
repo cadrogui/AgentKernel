@@ -1342,3 +1342,87 @@ fn t22c2a_r4_legacy_lexer_worst_cases_stay_bounded() {
     let unclosed_bt_1m = format!("`{}", "a".repeat(1024 * 1024 - 1));
     assert_bounded("1MiB unclosed backtick", &unclosed_bt_1m, DEADLINE);
 }
+
+/// T-22c-2b-1 (Tests 5): costo de la tercera lectura con entrada por tubería y here-strings.
+#[test]
+fn t22c2b1_piped_stdin_cost_and_cap_stay_bounded() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let limit = Duration::from_secs(2);
+
+    let check_case = |label: &str, cmd: &str, expect_fail_closed: bool| {
+        let input = serde_json::json!({ "command": cmd });
+
+        let (class, elapsed_cls) = measure_bounded_limit(limit, || {
+            engine
+                .classify_tool("Bash", &input, Some("/workspace"))
+                .unwrap()
+        });
+        assert!(
+            elapsed_cls <= limit,
+            "{label} (classify, {} B) tardó {:?} (tope {:?})",
+            cmd.len(),
+            elapsed_cls,
+            limit
+        );
+
+        let (guard, elapsed_guard) = measure_bounded_limit(limit, || {
+            ak_policy::guards::nested_cli("Bash", &input, Some("/workspace"))
+        });
+        assert!(
+            elapsed_guard <= limit,
+            "{label} (nested_cli, {} B) tardó {:?} (tope {:?})",
+            cmd.len(),
+            elapsed_guard,
+            limit
+        );
+
+        let (host, elapsed_host) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(cmd));
+        assert!(
+            elapsed_host <= limit,
+            "{label} (host_guard, {} B) tardó {:?} (tope {:?})",
+            cmd.len(),
+            elapsed_host,
+            limit
+        );
+
+        if expect_fail_closed {
+            assert_eq!(class.class, RiskClass::R3, "{label} debe fallar cerrado R3");
+            assert!(guard.is_some(), "{label} debe fallar cerrado en nested_cli");
+            assert!(
+                matches!(host, ak_policy::host_guard::HostVerdict::Deny(_)),
+                "{label} debe fallar cerrado en host_guard"
+            );
+        }
+    };
+
+    // 1. `echo x | ` repetido hasta ~1 MiB (debe permanecer bajo 2 s y sin abortar).
+    let mut echo_pipe = "echo x | ".repeat((1024 * 1024 - 16) / 9);
+    echo_pipe.push_str("cat");
+    check_case("echo x | repeated ~1MiB", &echo_pipe, false);
+
+    // 2. Tubería de 10 000 etapas `tee` detrás de un grupo de 1000 `echo` (corta por el tope).
+    let mut group_tee = String::from("{ ");
+    for i in 0..1000 {
+        group_tee.push_str(&format!("echo e{i}; "));
+    }
+    group_tee.push('}');
+    for _ in 0..10_000 {
+        group_tee.push_str(" | tee");
+    }
+    group_tee.push_str(" | sh");
+    check_case("group 1000 echo | 10000 tee | sh", &group_tee, true);
+
+    // 3. `printf` con 10 000 argumentos seguido de `| sh`.
+    let mut big_printf = String::from("printf '%s'");
+    for _ in 0..10_000 {
+        big_printf.push_str(" x");
+    }
+    big_printf.push_str(" | sh");
+    check_case("printf 10000 args | sh", &big_printf, false);
+
+    // 4. ~1 MiB de `sh <<< 'x'` separados por `;`.
+    let unit = "sh <<< 'x'; ";
+    let sh_here = unit.repeat((1024 * 1024 - 16) / unit.len());
+    check_case("sh <<< 'x'; repeated ~1MiB", &sh_here, false);
+}

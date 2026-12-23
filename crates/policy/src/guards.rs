@@ -149,6 +149,8 @@ struct SimpleMemoKey {
 struct ScanCtx<'a> {
     cwd: Option<&'a str>,
     lex_mode: LexMode,
+    piped_stdin: bool,
+    saw_piped_producer: bool,
     budget: usize,
     /// Estado acumulado: algún `cd`/`pushd` hacia fuera de `cwd` (o sin destino) o un `ln` con
     /// origen fuera de `cwd` desactiva la exención de rutas relativas para el resto del análisis.
@@ -168,13 +170,20 @@ struct ScanCtx<'a> {
 }
 
 impl<'a> ScanCtx<'a> {
-    fn new(cwd: Option<&'a str>, command_len: usize, lex_mode: LexMode) -> Self {
+    fn new_with_options(
+        cwd: Option<&'a str>,
+        command_len: usize,
+        lex_mode: LexMode,
+        piped_stdin: bool,
+    ) -> Self {
         let budget = command_len
             .saturating_mul(NESTED_CLI_BUDGET_MULTIPLIER)
             .clamp(MIN_NESTED_CLI_BUDGET, MAX_NESTED_CLI_BUDGET);
         Self {
             cwd,
             lex_mode,
+            piped_stdin,
+            saw_piped_producer: false,
             budget,
             left_cwd: false,
             saw_claude: false,
@@ -392,22 +401,32 @@ fn proc_token_hit(token: &str) -> bool {
 
 /// Si una llamada a `Bash` intenta lanzar una CLI anidada de Claude Code, el comando que lo delata.
 ///
-/// A.4 (red de seguridad con veto): evalúa primero con el lexer nuevo (`LexMode::New`); si no
-/// niega y el texto puede diferir del lexer heredado (`LexMode::Legacy`), evalúa también con el
-/// heredado en su propio contexto y **solo si el heredado niega vale el heredado**.
+/// A.4 (red de seguridad con veto) y T-22c-2b-1 D1 (tercera lectura con entrada por tubería):
+/// 1. evalúa con el lexer nuevo (`LexMode::New`, sin entrada por tubería); si niega o el texto es
+///    equivalente en el heredado (`is_legacy_equivalent`), termina;
+/// 2. evalúa con `LexMode::New` y entrada por tubería (`piped_stdin = true`) en contexto propio;
+///    si niega, termina;
+/// 3. evalúa con el lexer heredado (`LexMode::Legacy`) en contexto propio y **solo si el heredado
+///    niega vale el heredado**.
 pub fn nested_cli(tool: &str, input: &serde_json::Value, cwd: Option<&str>) -> Option<String> {
     if canonical_tool(tool) != "Bash" {
         return None;
     }
     let command = input.get("command").and_then(serde_json::Value::as_str)?;
-    let mut ctx_new = ScanCtx::new(cwd, command.len(), LexMode::New);
+    let mut ctx_new = ScanCtx::new_with_options(cwd, command.len(), LexMode::New, false);
     if nested_cli_text(command, 0, true, &mut ctx_new) {
         return Some(command.to_owned());
     }
     if shell::is_legacy_equivalent(command) {
         return None;
     }
-    let mut ctx_legacy = ScanCtx::new(cwd, command.len(), LexMode::Legacy);
+    if ctx_new.saw_piped_producer {
+        let mut ctx_piped = ScanCtx::new_with_options(cwd, command.len(), LexMode::New, true);
+        if nested_cli_text(command, 0, true, &mut ctx_piped) {
+            return Some(command.to_owned());
+        }
+    }
+    let mut ctx_legacy = ScanCtx::new_with_options(cwd, command.len(), LexMode::Legacy, false);
     nested_cli_text(command, 0, true, &mut ctx_legacy).then(|| command.to_owned())
 }
 
@@ -419,11 +438,23 @@ pub(crate) fn nested_cli_with_mode(
     cwd: Option<&str>,
     mode: LexMode,
 ) -> Option<String> {
+    nested_cli_with_options(tool, input, cwd, mode, false)
+}
+
+/// Evalúa `nested_cli` en un único modo y bandera de entrada por tubería (solo tests).
+#[cfg(test)]
+pub(crate) fn nested_cli_with_options(
+    tool: &str,
+    input: &serde_json::Value,
+    cwd: Option<&str>,
+    mode: LexMode,
+    piped_stdin: bool,
+) -> Option<String> {
     if canonical_tool(tool) != "Bash" {
         return None;
     }
     let command = input.get("command").and_then(serde_json::Value::as_str)?;
-    let mut ctx = ScanCtx::new(cwd, command.len(), mode);
+    let mut ctx = ScanCtx::new_with_options(cwd, command.len(), mode, piped_stdin);
     nested_cli_text(command, 0, true, &mut ctx).then(|| command.to_owned())
 }
 
@@ -438,7 +469,7 @@ pub(crate) fn nested_cli_without_cache(
         return None;
     }
     let command = input.get("command").and_then(serde_json::Value::as_str)?;
-    let mut ctx_new = ScanCtx::new(cwd, command.len(), LexMode::New);
+    let mut ctx_new = ScanCtx::new_with_options(cwd, command.len(), LexMode::New, false);
     ctx_new.memo_enabled = false;
     if nested_cli_text(command, 0, true, &mut ctx_new) {
         return Some(command.to_owned());
@@ -446,7 +477,14 @@ pub(crate) fn nested_cli_without_cache(
     if shell::is_legacy_equivalent(command) {
         return None;
     }
-    let mut ctx_legacy = ScanCtx::new(cwd, command.len(), LexMode::Legacy);
+    if ctx_new.saw_piped_producer {
+        let mut ctx_piped = ScanCtx::new_with_options(cwd, command.len(), LexMode::New, true);
+        ctx_piped.memo_enabled = false;
+        if nested_cli_text(command, 0, true, &mut ctx_piped) {
+            return Some(command.to_owned());
+        }
+    }
+    let mut ctx_legacy = ScanCtx::new_with_options(cwd, command.len(), LexMode::Legacy, false);
     ctx_legacy.memo_enabled = false;
     nested_cli_text(command, 0, true, &mut ctx_legacy).then(|| command.to_owned())
 }
@@ -471,7 +509,14 @@ fn nested_cli_text_with_redirects(
         return true;
     }
     let mode = ctx.lex_mode;
-    let mut parsed = shell::parse_with_mode(src, mode);
+    let mut parsed = shell::parse_for_eval(src, mode, ctx.piped_stdin);
+    if !ctx.piped_stdin
+        && mode == LexMode::New
+        && !ctx.saw_piped_producer
+        && shell::has_piped_producer(&parsed.commands)
+    {
+        ctx.saw_piped_producer = true;
+    }
     // D11: al superar el tope de profundidad del lexer, `nested_cli` niega siempre.
     if parsed.truncated {
         return true;
@@ -741,12 +786,13 @@ fn nested_cli_simple_prepared(
 
     // Regla 4: cualquier ruta cuyo último componente es `claude` y no queda léxicamente en `cwd`.
     // Los scripts de `sed` y patrones de `grep`/`rg` no son rutas (A4).
-    // D2.3: también se revisa cada destino de redirección (salvo duplicación de descriptor).
+    // D2.3: también se revisa cada destino de redirección real (salvo duplicación de descriptor;
+    // los sintéticos de tubería se ignoran, T-22c-2b-1 D3).
     if words.iter().enumerate().any(|(idx, w)| {
         !non_path_mask.contains(idx) && is_claude_path_outside(w, ctx.cwd, ctx.allow_relative())
     }) || redirects
         .iter()
-        .filter(|r| !r.is_fd_dup())
+        .filter(|r| !r.synthetic && !r.is_fd_dup())
         .any(|r| is_claude_path_outside(&r.target, ctx.cwd, ctx.allow_relative()))
     {
         return true;
@@ -763,12 +809,23 @@ fn nested_cli_simple_prepared(
         }
     }
 
-    // B.1: si tras desenvolver los envoltorios no queda programa (`sudo -s <<< …`,
+    #[cfg(test)]
+    let use_c_shortcut = ctx.memo_enabled;
+    #[cfg(not(test))]
+    let use_c_shortcut = true;
+
+    // B.1 y T-22c-2b-1 D3: si tras desenvolver los envoltorios no queda programa (`sudo -s <<< …`,
     // `sudo -i <<< …`, `unshare -r <<< …`), se revisan aquí los here-strings del comando antes de
-    // salir. Si hay programa, los here-strings se revisan abajo junto con los argumentos con
-    // espacios, después de las exenciones de programas que no lanzan nada (`READ_ONLY`,
-    // `NON_LAUNCHER_PROGRAMS`, `git`, intérpretes con su propia regla).
+    // salir (como texto de comando si se quitó un envoltorio o palabra con piso). Si hay programa,
+    // los here-strings reales se revisan abajo junto con los argumentos con espacios, después de
+    // las exenciones de programas que no lanzan nada (`READ_ONLY`, `NON_LAUNCHER_PROGRAMS`, `git`,
+    // intérpretes con su propia regla).
     let Some(first) = unwrapped.first() else {
+        if (detail.has_floor || detail.stripped_wrapper)
+            && shell_here_strings_hit_claude(redirects, depth, use_c_shortcut, ctx)
+        {
+            return true;
+        }
         return here_strings_hit_claude(redirects, depth, allow_arg_rule, false, ctx);
     };
 
@@ -876,12 +933,8 @@ fn nested_cli_simple_prepared(
         return true;
     }
 
-    // Regla 2: shells (`-c`, `-lc`, ...), `eval`, `alias`, intérpretes, `git`, `awk`, `sed`,
-    // `find`, `tar` y `make`.
-    #[cfg(test)]
-    let use_c_shortcut = ctx.memo_enabled;
-    #[cfg(not(test))]
-    let use_c_shortcut = true;
+    // Regla 2: shells (`-c`, `-lc`, ... y here-strings reales/sintéticos), `eval`, `alias`,
+    // intérpretes, `git`, `awk`, `sed`, `find`, `tar` y `make`.
     let mut scanned_c_cmd: Option<(Option<usize>, (bool, bool))> = None;
     if SHELLS.contains(&program) {
         if let Some((cmd_idx, cmd)) = shell_c_command(&args) {
@@ -893,6 +946,9 @@ fn nested_cli_simple_prepared(
             } else if nested_cli_text_nested(cmd, depth, true, ctx) {
                 return true;
             }
+        }
+        if shell_here_strings_hit_claude(redirects, depth, use_c_shortcut, ctx) {
+            return true;
         }
     } else if program == "eval" {
         if depth >= MAX_NESTED_DEPTH {
@@ -1016,7 +1072,32 @@ fn nested_cli_simple_prepared(
     false
 }
 
-/// Revisa los here-strings (`<<<`) de un comando en `nested_cli` (B.1).
+/// Revisa los here-strings (`<<<`, reales o sintéticos) hacia un shell o envoltorio sin comando
+/// como texto de comando, con las mismas reglas que el argumento de `bash -c` (sin exigir
+/// espacios, T-22c-2b-1 D3).
+fn shell_here_strings_hit_claude(
+    redirects: &[Redirect],
+    depth: usize,
+    use_c_shortcut: bool,
+    ctx: &mut ScanCtx<'_>,
+) -> bool {
+    for r in redirects {
+        if r.op != RedirectOp::HereString {
+            continue;
+        }
+        if use_c_shortcut {
+            if scan_c_command_until_stable(&r.target, depth, ctx).is_none() {
+                return true;
+            }
+        } else if nested_cli_text_nested(&r.target, depth, true, ctx) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Revisa los here-strings reales (`<<<`, ignorando los sintéticos de tubería) en la regla
+/// genérica de `nested_cli` (B.1, T-22c-2b-1 D3).
 fn here_strings_hit_claude(
     redirects: &[Redirect],
     depth: usize,
@@ -1025,7 +1106,7 @@ fn here_strings_hit_claude(
     ctx: &mut ScanCtx<'_>,
 ) -> bool {
     for r in redirects {
-        if r.op != RedirectOp::HereString {
+        if r.op != RedirectOp::HereString || r.synthetic {
             continue;
         }
         if allow_arg_rule && is_claude_arg(&r.target) {
@@ -1120,7 +1201,7 @@ fn mentions_exact_claude(
                 false
             }) || redirs
                 .iter()
-                .filter(|r| !r.is_fd_dup())
+                .filter(|r| !r.synthetic && !r.is_fd_dup())
                 .any(|r| is_mention(&r.target, true))
         })
 }

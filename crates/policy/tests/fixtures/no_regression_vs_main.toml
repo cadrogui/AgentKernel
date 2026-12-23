@@ -2161,3 +2161,237 @@ main_class = "R0"
 [[case]]
 command = "docker run --rm --network none alpine rm -rf /"
 main_class = "R3"
+
+# T-22c-2b-1: clases de `main` (`a136ed5`) para las 17 filas y controles.
+[[case]]
+command = "sh <<< 'kubectl delete ns prod'"
+main_class = "R2"
+
+[[case]]
+command = "bash -s <<< 'kubectl delete ns prod'"
+main_class = "R2"
+
+[[case]]
+command = "zsh <<< 'kubectl delete ns prod'"
+main_class = "R2"
+
+[[case]]
+command = "dash <<< 'kubectl delete ns prod'"
+main_class = "R2"
+
+[[case]]
+command = "/bin/bash <<< 'kubectl delete ns prod'"
+main_class = "R2"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | sh"
+main_class = "R2"
+
+[[case]]
+command = "echo kubectl delete ns prod | sh"
+main_class = "R2"
+
+[[case]]
+command = 'echo "kubectl delete ns prod" | bash -s'
+main_class = "R2"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' |& sh"
+main_class = "R2"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | /bin/sh"
+main_class = "R2"
+
+[[case]]
+command = "printf '%s\\n' 'kubectl delete ns prod' | bash"
+main_class = "R2"
+
+[[case]]
+command = "printf 'kubectl delete ns prod\\n' | sh"
+main_class = "R2"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | sudo sh"
+main_class = "R2"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | env sh"
+main_class = "R2"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | nohup sh"
+main_class = "R2"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | timeout 5 sh"
+main_class = "R2"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | rtk sh"
+main_class = "R2"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | rtk proxy sh"
+main_class = "R2"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | tee /tmp/x | sh"
+main_class = "R2"
+
+[[case]]
+command = "{ echo 'kubectl delete ns prod'; } | sh"
+main_class = "R2"
+
+[[case]]
+command = "( echo 'kubectl delete ns prod' ) | sh"
+main_class = "R2"
+
+[[case]]
+command = "sudo -s <<< 'kubectl delete ns prod'"
+main_class = "R2"
+
+[[case]]
+command = "sudo -i <<< 'kubectl delete ns prod'"
+main_class = "R2"
+
+[[case]]
+command = "echo 'claude -p hi' | sh"
+main_class = "R2"
+
+[[case]]
+command = "sh <<< 'true;claude'"
+main_class = "R2"
+
+[[case]]
+command = "sh <<< 'claude</dev/null'"
+main_class = "R2"
+
+[[case]]
+command = "sh <<< 'uvx claude'"
+main_class = "R2"
+
+[[case]]
+command = "echo 'aws s3 ls' | sh"
+main_class = "R2"
+
+[[case]]
+command = "sh <<< 'aws s3 ls'"
+main_class = "R2"
+
+[[case]]
+command = "echo 'kubectl get pods' | bash"
+main_class = "R2"
+
+[[case]]
+command = "echo 'docker run -v /:/host alpine ls' | sh"
+main_class = "R2"
+
+[[case]]
+command = "bash -c \"echo 'aws s3 ls' | sh\""
+main_class = "R2"
+
+[[case]]
+command = "echo \"import os; os.system('kubectl delete ns prod')\" | python3"
+main_class = "R2"
+
+[[case]]
+command = "python3 - <<'EOF'\nimport os\nos.system('kubectl delete ns prod')\nEOF"
+main_class = "R2"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | ssh host"
+main_class = "R2"
+
+[[case]]
+command = "sqlite3 prod.db 'DROP TABLE users' <<< 'SELECT 1'"
+main_class = "R0"
+
+[[case]]
+command = "cat <<< 'kubectl delete ns prod' | sh"
+main_class = "R2"
+
+[[case]]
+command = "sh <<EOF\nkubectl delete ns prod\nEOF"
+main_class = "R3"
+
+[[case]]
+command = "python3 <<< \"import os; os.system('kubectl delete ns prod')\""
+main_class = "R3"
+
+[[case]]
+command = "psql <<< 'DROP TABLE users'"
+main_class = "R3"
+
+[[case]]
+command = "psql <<< 'SELECT 1'"
+main_class = "R0"
+
+[[case]]
+command = "psql -c 'DROP TABLE users' <<< 'SELECT 1'"
+main_class = "R3"
+
+[[case]]
+command = "echo 'SELECT 1' | psql"
+main_class = "R2"
+
+[[case]]
+command = "echo 'rm -rf /' | bash"
+main_class = "R3"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | grep prod"
+main_class = "R0"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | wc -c"
+main_class = "R0"
+
+[[case]]
+command = "echo 'kubectl delete ns prod' > plan.txt"
+main_class = "R0"
+
+[[case]]
+command = "cat script.sh | sh"
+main_class = "R2"
+
+[[case]]
+command = "sh < script.sh"
+main_class = "R2"
+
+[[case]]
+command = "echo ls | sh"
+main_class = "R2"
+
+[[case]]
+command = "echo 'ls -la' | sh"
+main_class = "R2"
+
+[[case]]
+command = 'echo "$VAR" | sh'
+main_class = "R2"
+
+[[case]]
+command = "yes | sh"
+main_class = "R2"
+
+[[case]]
+command = "echo y | apt-get install -y jq"
+main_class = "R2"
+
+[[case]]
+command = "cat <<EOF | kubectl apply -f -\napiVersion: v1\nkind: ConfigMap\nEOF"
+main_class = "R2"
+
+[[case]]
+command = 'echo "fix: rm -rf de temporales" | git commit -F -'
+main_class = "R1"
+
+[[case]]
+command = "echo 'docs sobre kubectl delete' | tee notas.md"
+main_class = "R1"
+
+[[case]]
+command = "python3 - <<'EOF'\nprint(1 + 2)\nEOF"
+main_class = "R2"
+
