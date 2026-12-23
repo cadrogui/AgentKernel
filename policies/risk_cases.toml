@@ -2694,6 +2694,309 @@ class = "R3"
 reason = "data_destruction"
 unknown = true
 
+# T-22c-2b-1: entrada literal por tubería o here-string hacia shells, intérpretes, ssh y SQL.
+[[case]]
+command = "sh <<< 'kubectl delete ns prod'"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "bash -s <<< 'kubectl delete ns prod'"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "zsh <<< 'kubectl delete ns prod'"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "dash <<< 'kubectl delete ns prod'"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "/bin/bash <<< 'kubectl delete ns prod'"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo kubectl delete ns prod | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'echo "kubectl delete ns prod" | bash -s'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' |& sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | /bin/sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "printf '%s\\n' 'kubectl delete ns prod' | bash"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "printf 'kubectl delete ns prod\\n' | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | sudo sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | env sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | nohup sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | timeout 5 sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | rtk sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | rtk proxy sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | tee /tmp/x | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "{ echo 'kubectl delete ns prod'; } | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "( echo 'kubectl delete ns prod' ) | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "sudo -s <<< 'kubectl delete ns prod'"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "sudo -i <<< 'kubectl delete ns prod'"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'docker run -v /:/host alpine ls' | sh"
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = "echo \"import os; os.system('kubectl delete ns prod')\" | python3"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "python3 - <<'EOF'\nimport os\nos.system('kubectl delete ns prod')\nEOF"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | ssh host"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "sqlite3 prod.db 'DROP TABLE users' <<< 'SELECT 1'"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "cat <<< 'kubectl delete ns prod' | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+# T-22c-2b-1 controles: deben conservar exactamente la misma clase.
+[[case]]
+command = "sh <<EOF\nkubectl delete ns prod\nEOF"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "python3 <<< \"import os; os.system('kubectl delete ns prod')\""
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "psql <<< 'DROP TABLE users'"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "psql <<< 'SELECT 1'"
+class = "R0"
+reason = "read_only"
+unknown = false
+
+[[case]]
+command = "psql -c 'DROP TABLE users' <<< 'SELECT 1'"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "echo 'SELECT 1' | psql"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "echo 'rm -rf /' | bash"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | grep prod"
+class = "R0"
+reason = "read_only"
+unknown = false
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | wc -c"
+class = "R0"
+reason = "read_only"
+unknown = false
+
+[[case]]
+command = "echo 'kubectl delete ns prod' > plan.txt"
+class = "R0"
+reason = "read_only"
+unknown = false
+
+[[case]]
+command = "cat script.sh | sh"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "sh < script.sh"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "echo ls | sh"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "echo 'ls -la' | sh"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = 'echo "$VAR" | sh'
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "yes | sh"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "echo y | apt-get install -y jq"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "cat <<EOF | kubectl apply -f -\napiVersion: v1\nkind: ConfigMap\nEOF"
+class = "R2"
+reason = "prod_change"
+unknown = true
+
+[[case]]
+command = 'echo "fix: rm -rf de temporales" | git commit -F -'
+class = "R1"
+reason = "reversible"
+unknown = false
+
+[[case]]
+command = "echo 'docs sobre kubectl delete' | tee notas.md"
+class = "R1"
+reason = "reversible"
+unknown = false
+
+[[case]]
+command = "python3 - <<'EOF'\nprint(1 + 2)\nEOF"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+
 
 
 
