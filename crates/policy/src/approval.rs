@@ -21,8 +21,11 @@ pub fn confirmation_target(
 ) -> Option<String> {
     let destroyed: Vec<Classification> = match (tool, input.get("command")) {
         ("Bash", Some(serde_json::Value::String(command))) => {
-            let mut ctx = rules::ClassifyCtx::new(command.len());
-            let parsed = shell::parse(command);
+            // A.4: si la clase final salió del veto heredado, el texto a tipear sale de los
+            // comandos de la lectura heredada.
+            let (_, mode) = crate::Classifier::classify_text_with_origin(command);
+            let mut ctx = rules::ClassifyCtx::new_with_mode(command.len(), mode);
+            let parsed = shell::parse_with_mode(command, mode);
             if parsed.truncated {
                 return None;
             }

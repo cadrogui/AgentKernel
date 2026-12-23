@@ -8,7 +8,7 @@ use ak_domain::RiskClass::{R0, R1, R2, R3};
 
 use crate::Classification;
 use crate::RiskReason::{DataDestruction, Iam, ProdChange, ReadOnly, Reversible, Secrets};
-use crate::shell::{self, Redirect, RedirectOp, SimpleCommand, TRUNCATED_SENTINEL};
+use crate::shell::{self, LexMode, Redirect, RedirectOp, SimpleCommand, TRUNCATED_SENTINEL};
 
 type C = Classification;
 
@@ -257,7 +257,7 @@ pub(crate) fn collect_env_assignments<'a>(
 
 /// `NODE_OPTIONS` solo carga o ejecuta código con estas opciones (R6, E: `-r` pegado y `_` en
 /// opciones largas como `--experimental_loader`).
-fn node_options_executes(value: &str) -> bool {
+fn node_options_executes(value: &str, mode: LexMode) -> bool {
     const LONG_EXEC: &[&str] = &[
         "--require",
         "--import",
@@ -265,7 +265,7 @@ fn node_options_executes(value: &str) -> bool {
         "--experimental-loader",
         "--openssl-config",
     ];
-    let parsed = shell::parse(value);
+    let parsed = shell::parse_with_mode(value, mode);
     if parsed.truncated {
         return true;
     }
@@ -287,7 +287,7 @@ fn node_options_executes(value: &str) -> bool {
 
 /// `JAVA_TOOL_OPTIONS` / `JDK_JAVA_OPTIONS` / `_JAVA_OPTIONS` solo cargan o ejecutan código con
 /// agentes nativos/Java, hooks de error o archivos de argumentos `@archivo` (R6, E).
-fn java_options_executes(value: &str) -> bool {
+fn java_options_executes(value: &str, mode: LexMode) -> bool {
     const PREFIXES: &[&str] = &[
         "-javaagent:",
         "-agentpath:",
@@ -295,7 +295,7 @@ fn java_options_executes(value: &str) -> bool {
         "-XX:OnError=",
         "-XX:OnOutOfMemoryError=",
     ];
-    let parsed = shell::parse(value);
+    let parsed = shell::parse_with_mode(value, mode);
     if parsed.truncated {
         return true;
     }
@@ -307,8 +307,8 @@ fn java_options_executes(value: &str) -> bool {
 }
 
 /// `PERL5OPT` solo carga o ejecuta código con `-M`, `-m`, `-I`, `-d` (o `-e`/`-E`) (R6).
-fn perl5opt_executes(value: &str) -> bool {
-    let parsed = shell::parse(value);
+fn perl5opt_executes(value: &str, mode: LexMode) -> bool {
+    let parsed = shell::parse_with_mode(value, mode);
     if parsed.truncated {
         return true;
     }
@@ -331,8 +331,8 @@ fn perl5opt_executes(value: &str) -> bool {
 }
 
 /// `RUBYOPT` solo carga o ejecuta código con `-r`/`--require`, `-I` (o `-e`) (R6).
-fn rubyopt_executes(value: &str) -> bool {
-    let parsed = shell::parse(value);
+fn rubyopt_executes(value: &str, mode: LexMode) -> bool {
+    let parsed = shell::parse_with_mode(value, mode);
     if parsed.truncated {
         return true;
     }
@@ -365,7 +365,10 @@ fn rubyopt_executes(value: &str) -> bool {
 /// Valores de variables ejecutables presentes en `assigns` (B5, R6, R7, C, D: `EXEC_ENV_VARS`,
 /// variables de opciones cuando cargan código, `BASH_FUNC_*`, `GIT_CONFIG_PARAMETERS` y
 /// `GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>` con todos los valores asignados en el texto).
-pub(crate) fn exec_env_values<'a>(assigns: &[(&'a str, &'a str)]) -> Vec<Cow<'a, str>> {
+pub(crate) fn exec_env_values<'a>(
+    assigns: &[(&'a str, &'a str)],
+    mode: LexMode,
+) -> Vec<Cow<'a, str>> {
     let mut out: Vec<Cow<'a, str>> = Vec::new();
     let mut seen_borrowed: HashSet<&'a str> = HashSet::new();
     let mut seen_owned: HashSet<String> = HashSet::new();
@@ -385,23 +388,27 @@ pub(crate) fn exec_env_values<'a>(assigns: &[(&'a str, &'a str)]) -> Vec<Cow<'a,
             }
         } else if (name == "NODE_OPTIONS"
             && !seen_borrowed.contains(value)
-            && node_options_executes(value))
+            && node_options_executes(value, mode))
             || (matches!(
                 name,
                 "JAVA_TOOL_OPTIONS" | "JDK_JAVA_OPTIONS" | "_JAVA_OPTIONS"
             ) && !seen_borrowed.contains(value)
-                && java_options_executes(value))
+                && java_options_executes(value, mode))
             || (name == "PS4"
                 && !seen_borrowed.contains(value)
                 && (value.contains("$(") || value.contains('`')))
-            || (name == "PERL5OPT" && !seen_borrowed.contains(value) && perl5opt_executes(value))
-            || (name == "RUBYOPT" && !seen_borrowed.contains(value) && rubyopt_executes(value))
+            || (name == "PERL5OPT"
+                && !seen_borrowed.contains(value)
+                && perl5opt_executes(value, mode))
+            || (name == "RUBYOPT"
+                && !seen_borrowed.contains(value)
+                && rubyopt_executes(value, mode))
         {
             if seen_borrowed.insert(value) {
                 out.push(Cow::Borrowed(value));
             }
         } else if name == "GIT_CONFIG_PARAMETERS" {
-            let parsed = shell::parse(value);
+            let parsed = shell::parse_with_mode(value, mode);
             if parsed.truncated && seen_borrowed.insert(TRUNCATED_SENTINEL) {
                 out.push(Cow::Borrowed(TRUNCATED_SENTINEL));
             }
@@ -482,6 +489,7 @@ const MAX_MEMO_KEY_BYTES: usize = 64 * 1024;
 /// de una clasificación de nivel superior. Al agotarse presupuesto o profundidad, falla cerrado a
 /// `R3 unknown`.
 pub(crate) struct ClassifyCtx {
+    lex_mode: LexMode,
     budget: usize,
     depth: usize,
     exhausted: bool,
@@ -495,11 +503,17 @@ pub(crate) struct ClassifyCtx {
 }
 
 impl ClassifyCtx {
+    #[cfg(test)]
     pub(crate) fn new(input_bytes: usize) -> Self {
+        Self::new_with_mode(input_bytes, LexMode::New)
+    }
+
+    pub(crate) fn new_with_mode(input_bytes: usize, lex_mode: LexMode) -> Self {
         let budget = input_bytes
             .saturating_mul(CLASSIFY_BUDGET_MULTIPLIER)
             .clamp(MIN_CLASSIFY_BUDGET, MAX_CLASSIFY_BUDGET);
         Self {
+            lex_mode,
             budget,
             depth: 0,
             exhausted: false,
@@ -514,10 +528,14 @@ impl ClassifyCtx {
     }
 
     #[cfg(test)]
-    pub(crate) fn new_without_cache(input_bytes: usize) -> Self {
-        let mut ctx = Self::new(input_bytes);
+    pub(crate) fn new_without_cache_with_mode(input_bytes: usize, lex_mode: LexMode) -> Self {
+        let mut ctx = Self::new_with_mode(input_bytes, lex_mode);
         ctx.memo_enabled = false;
         ctx
+    }
+
+    pub(crate) fn lex_mode(&self) -> LexMode {
+        self.lex_mode
     }
 
     #[cfg(test)]
@@ -654,7 +672,7 @@ pub(crate) fn classify_text_ctx(command: &str, ctx: &mut ClassifyCtx) -> C {
     if ctx.is_exhausted() {
         return C::new(R3, crate::RiskReason::Unknown, command.trim());
     }
-    let parsed = shell::parse(command);
+    let parsed = shell::parse_with_mode(command, ctx.lex_mode());
     if parsed.truncated {
         ctx.exhaust();
         return C::new(R3, crate::RiskReason::Unknown, command.trim());
@@ -712,9 +730,10 @@ pub(crate) fn classify_parsed_ctx(
     ctx.with_frame(
         || fallback_subject.to_owned(),
         |ctx| {
+            let mode = ctx.lex_mode();
             let norms: Vec<EnvSplitReadings> = cmds
                 .iter()
-                .map(|cmd| normalize_env_split_readings(&cmd.words, true))
+                .map(|cmd| normalize_env_split_readings(&cmd.words, true, mode))
                 .collect();
             let mut readings: Vec<(&[String], &[Redirect], Unwrapped<'_>)> =
                 Vec::with_capacity(cmds.len());
@@ -730,7 +749,7 @@ pub(crate) fn classify_parsed_ctx(
                     continue;
                 }
                 let any_expanded = !norm.expanded.is_empty();
-                let (mut lit_u, lit_alt) = strip_wrappers_readings(raw, true);
+                let (mut lit_u, lit_alt) = strip_wrappers_readings(raw, true, mode);
                 if any_expanded || heredoc_floor {
                     lit_u.has_floor = true;
                 }
@@ -740,7 +759,8 @@ pub(crate) fn classify_parsed_ctx(
                     readings.push((raw, redirects, alt));
                 }
                 for exp in &norm.expanded {
-                    let (mut norm_u, norm_alt) = strip_wrappers_readings(exp.as_slice(), true);
+                    let (mut norm_u, norm_alt) =
+                        strip_wrappers_readings(exp.as_slice(), true, mode);
                     norm_u.has_floor = true;
                     readings.push((exp.as_slice(), redirects, norm_u));
                     if let Some(mut alt) = norm_alt {
@@ -790,7 +810,7 @@ pub(crate) fn classify_parsed_ctx(
                 return base.max(C::new(R3, crate::RiskReason::Unknown, fallback_subject));
             }
             let mut exec_env: Option<C> = None;
-            for value in exec_env_values(&all_assigns) {
+            for value in exec_env_values(&all_assigns, mode) {
                 let c = opaque_env_value(&value, "", ctx);
                 exec_env = Some(match exec_env {
                     Some(prev) => prev.max(c),
@@ -833,10 +853,11 @@ pub(crate) fn classify_command_ctx(
     let result = ctx.with_frame(
         || words.join(" "),
         |ctx| {
-            let norm = normalize_env_split_readings(words, true);
+            let mode = ctx.lex_mode();
+            let norm = normalize_env_split_readings(words, true, mode);
             let any_expanded = !norm.expanded.is_empty();
             let mut readings: Vec<(&[String], Unwrapped<'_>)> = Vec::with_capacity(6);
-            let (mut lit_u, lit_alt) = strip_wrappers_readings(words, true);
+            let (mut lit_u, lit_alt) = strip_wrappers_readings(words, true, mode);
             if any_expanded || heredoc_floor {
                 lit_u.has_floor = true;
             }
@@ -846,7 +867,7 @@ pub(crate) fn classify_command_ctx(
                 readings.push((words, alt));
             }
             for exp in &norm.expanded {
-                let (mut norm_u, norm_alt) = strip_wrappers_readings(exp.as_slice(), true);
+                let (mut norm_u, norm_alt) = strip_wrappers_readings(exp.as_slice(), true, mode);
                 norm_u.has_floor = true;
                 readings.push((exp.as_slice(), norm_u));
                 if let Some(mut alt) = norm_alt {
@@ -886,7 +907,7 @@ pub(crate) fn classify_command_ctx(
             }
             // Asignaciones que el programa va a ejecutar (`GIT_SSH_COMMAND='…'`, `export ...`, `LESSOPEN`, etc.).
             let mut exec_env: Option<C> = None;
-            for value in exec_env_values(&assigns) {
+            for value in exec_env_values(&assigns, mode) {
                 let c = opaque_env_value(&value, "", ctx);
                 exec_env = Some(match exec_env {
                     Some(prev) => prev.max(c),
@@ -1123,7 +1144,7 @@ fn classify_unwrapped(
         "helm" => helm(&args),
         "docker" | "podman" => docker(&args),
         "psql" | "mysql" | "mariadb" | "sqlite3" | "clickhouse-client" => {
-            sql_client(program, &args, redirects)
+            sql_client(program, &args, redirects, ctx.lex_mode())
         }
         "redis-cli" => redis(&args),
         "curl" => curl(&args),
@@ -1868,12 +1889,13 @@ fn normalize_env_split_one(
     words: &[String],
     unwrap_command_lookup: bool,
     abbr_valued: bool,
+    mode: LexMode,
 ) -> (EnvSplitNorm<'_>, bool) {
     let mut current: Cow<'_, [String]> = Cow::Borrowed(words);
     let mut expanded = false;
     let mut saw_abbr = false;
     for _ in 0..MAX_ENV_SPLIT_PASSES {
-        let detail = strip_wrappers_scan(&current, unwrap_command_lookup, true, abbr_valued);
+        let detail = strip_wrappers_scan(&current, unwrap_command_lookup, true, abbr_valued, mode);
         saw_abbr |= detail.saw_abbr_valued;
         let prefix_len = current.len().saturating_sub(detail.words.len());
         let (rewritten, env_abbr) = expand_leading_env_split(detail.words, abbr_valued);
@@ -1894,7 +1916,7 @@ fn normalize_env_split_one(
         current = Cow::Owned(next);
         expanded = true;
     }
-    let detail = strip_wrappers_scan(&current, unwrap_command_lookup, true, abbr_valued);
+    let detail = strip_wrappers_scan(&current, unwrap_command_lookup, true, abbr_valued, mode);
     saw_abbr |= detail.saw_abbr_valued;
     let exhausted = detail
         .words
@@ -1918,6 +1940,7 @@ fn normalize_env_split_one(
 pub(crate) fn normalize_env_split_readings(
     words: &[String],
     unwrap_command_lookup: bool,
+    mode: LexMode,
 ) -> EnvSplitReadings {
     if !words.iter().any(|w| w.rsplit('/').next() == Some("env")) {
         return EnvSplitReadings {
@@ -1925,14 +1948,14 @@ pub(crate) fn normalize_env_split_readings(
             exhausted: false,
         };
     }
-    let (base, saw_abbr) = normalize_env_split_one(words, unwrap_command_lookup, false);
+    let (base, saw_abbr) = normalize_env_split_one(words, unwrap_command_lookup, false, mode);
     let mut expanded = Vec::new();
     let mut exhausted = base.exhausted;
     if base.expanded {
         expanded.push(base.words.into_owned());
     }
     if saw_abbr {
-        let (alt, _) = normalize_env_split_one(words, unwrap_command_lookup, true);
+        let (alt, _) = normalize_env_split_one(words, unwrap_command_lookup, true, mode);
         exhausted |= alt.exhausted;
         if alt.expanded && expanded.first().map(Vec::as_slice) != Some(alt.words.as_ref()) {
             expanded.push(alt.words.into_owned());
@@ -1944,8 +1967,8 @@ pub(crate) fn normalize_env_split_readings(
     }
 }
 
-pub(crate) fn strip_wrappers_detail(words: &[String]) -> Unwrapped<'_> {
-    strip_wrappers_scan(words, false, false, false)
+pub(crate) fn strip_wrappers_detail(words: &[String], mode: LexMode) -> Unwrapped<'_> {
+    strip_wrappers_scan(words, false, false, false, mode)
 }
 
 /// Devuelve una lectura de `words` (sin abreviaturas de opciones largas) o dos lecturas (sin y
@@ -1954,18 +1977,20 @@ pub(crate) fn strip_wrappers_detail(words: &[String]) -> Unwrapped<'_> {
 fn strip_wrappers_readings(
     words: &[String],
     unwrap_command_lookup: bool,
+    mode: LexMode,
 ) -> (Unwrapped<'_>, Option<Unwrapped<'_>>) {
-    let base = strip_wrappers_scan(words, unwrap_command_lookup, false, false);
+    let base = strip_wrappers_scan(words, unwrap_command_lookup, false, false, mode);
     let alt = base
         .saw_abbr_valued
-        .then(|| strip_wrappers_scan(words, unwrap_command_lookup, false, true));
+        .then(|| strip_wrappers_scan(words, unwrap_command_lookup, false, true, mode));
     (base, alt)
 }
 
 pub(crate) fn strip_wrappers_detail_readings(
     words: &[String],
+    mode: LexMode,
 ) -> (Unwrapped<'_>, Option<Unwrapped<'_>>) {
-    strip_wrappers_readings(words, false)
+    strip_wrappers_readings(words, false, mode)
 }
 
 fn strip_wrappers_scan(
@@ -1973,6 +1998,7 @@ fn strip_wrappers_scan(
     unwrap_command_lookup: bool,
     stop_before_env_split: bool,
     abbr_valued: bool,
+    mode: LexMode,
 ) -> Unwrapped<'_> {
     let mut i = 0;
     let mut has_floor = false;
@@ -2009,7 +2035,11 @@ fn strip_wrappers_scan(
             continue;
         }
         // D12.1: `for <var> do …` y `select <var> do …` sin `in` ni `;` (válido en POSIX).
-        if matches!(w, "for" | "select") && words.get(i + 2).map(String::as_str) == Some("do") {
+        // A.3: en modo heredado (`Legacy`) no se desenvuelve, como en `main`.
+        if mode == LexMode::New
+            && matches!(w, "for" | "select")
+            && words.get(i + 2).map(String::as_str) == Some("do")
+        {
             has_floor = true;
             i += 3;
             continue;
@@ -2664,7 +2694,7 @@ fn nested_with_redirects(
     {
         return fill_subject(cached, subject);
     }
-    let mut parsed = shell::parse(src);
+    let mut parsed = shell::parse_with_mode(src, ctx.lex_mode());
     if parsed.truncated {
         ctx.exhaust();
         return C::new(R3, crate::RiskReason::Unknown, subject);
@@ -3483,7 +3513,7 @@ fn sql_text(args: &[&str]) -> Option<String> {
     None
 }
 
-fn sql_client(program: &str, args: &[&str], redirects: &[Redirect]) -> Rule {
+fn sql_client(program: &str, args: &[&str], redirects: &[Redirect], mode: LexMode) -> Rule {
     let file = args
         .windows(2)
         .find(|w| matches!(w[0], "-f" | "--file" | "-source"))
@@ -3495,13 +3525,23 @@ fn sql_client(program: &str, args: &[&str], redirects: &[Redirect]) -> Rule {
             .any(|w| file.contains(w))
             .then_some((R3, DataDestruction));
     }
-    // D2.1: here-string hacia un cliente SQL (`psql <<< 'DROP TABLE users'`, pegado o separado).
-    let here_strings: Vec<&str> = redirects
-        .iter()
-        .filter(|r| r.op == RedirectOp::HereString)
-        .map(|r| r.target.as_str())
-        .collect();
-    let here = (!here_strings.is_empty()).then(|| here_strings.join(" "));
+    let here = match mode {
+        // A.3: en modo heredado `<<<` queda como palabra en `args` y `redirects` está vacío.
+        LexMode::Legacy => args
+            .iter()
+            .position(|a| *a == "<<<")
+            .and_then(|i| args.get(i + 1))
+            .map(|s| (*s).to_owned()),
+        // D2.1: here-string hacia un cliente SQL (`psql <<< 'DROP TABLE users'`, pegado o separado).
+        LexMode::New => {
+            let here_strings: Vec<&str> = redirects
+                .iter()
+                .filter(|r| r.op == RedirectOp::HereString)
+                .map(|r| r.target.as_str())
+                .collect();
+            (!here_strings.is_empty()).then(|| here_strings.join(" "))
+        }
+    };
     let positional_sql = if program == "sqlite3" {
         let pos = positionals(args, &["-cmd", "-separator"]);
         (pos.len() > 1).then(|| pos[1..].join(" "))

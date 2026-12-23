@@ -21,7 +21,7 @@ use crate::rules::{
     short_group_valued_flag, sort_exec_commands, strip_make_recipe_prefixes,
     strip_wrappers_detail_readings, tar_exec_commands, unwrap_flock, unwrap_rtk, words_byte_len,
 };
-use crate::shell::{self, Redirect, RedirectOp, TRUNCATED_SENTINEL};
+use crate::shell::{self, LexMode, Redirect, RedirectOp, TRUNCATED_SENTINEL};
 use crate::tools::canonical_tool;
 
 /// Motivo del deny por `/proc/*/environ`, con el que queda en `policy.decided`.
@@ -148,6 +148,7 @@ struct SimpleMemoKey {
 
 struct ScanCtx<'a> {
     cwd: Option<&'a str>,
+    lex_mode: LexMode,
     budget: usize,
     /// Estado acumulado: algún `cd`/`pushd` hacia fuera de `cwd` (o sin destino) o un `ln` con
     /// origen fuera de `cwd` desactiva la exención de rutas relativas para el resto del análisis.
@@ -167,12 +168,13 @@ struct ScanCtx<'a> {
 }
 
 impl<'a> ScanCtx<'a> {
-    fn new(cwd: Option<&'a str>, command_len: usize) -> Self {
+    fn new(cwd: Option<&'a str>, command_len: usize, lex_mode: LexMode) -> Self {
         let budget = command_len
             .saturating_mul(NESTED_CLI_BUDGET_MULTIPLIER)
             .clamp(MIN_NESTED_CLI_BUDGET, MAX_NESTED_CLI_BUDGET);
         Self {
             cwd,
+            lex_mode,
             budget,
             left_cwd: false,
             saw_claude: false,
@@ -389,12 +391,39 @@ fn proc_token_hit(token: &str) -> bool {
 }
 
 /// Si una llamada a `Bash` intenta lanzar una CLI anidada de Claude Code, el comando que lo delata.
+///
+/// A.4 (red de seguridad con veto): evalúa primero con el lexer nuevo (`LexMode::New`); si no
+/// niega y el texto puede diferir del lexer heredado (`LexMode::Legacy`), evalúa también con el
+/// heredado en su propio contexto y **solo si el heredado niega vale el heredado**.
 pub fn nested_cli(tool: &str, input: &serde_json::Value, cwd: Option<&str>) -> Option<String> {
     if canonical_tool(tool) != "Bash" {
         return None;
     }
     let command = input.get("command").and_then(serde_json::Value::as_str)?;
-    let mut ctx = ScanCtx::new(cwd, command.len());
+    let mut ctx_new = ScanCtx::new(cwd, command.len(), LexMode::New);
+    if nested_cli_text(command, 0, true, &mut ctx_new) {
+        return Some(command.to_owned());
+    }
+    if shell::is_legacy_equivalent(command) {
+        return None;
+    }
+    let mut ctx_legacy = ScanCtx::new(cwd, command.len(), LexMode::Legacy);
+    nested_cli_text(command, 0, true, &mut ctx_legacy).then(|| command.to_owned())
+}
+
+/// Evalúa `nested_cli` en un único modo del lexer (solo tests).
+#[cfg(test)]
+pub(crate) fn nested_cli_with_mode(
+    tool: &str,
+    input: &serde_json::Value,
+    cwd: Option<&str>,
+    mode: LexMode,
+) -> Option<String> {
+    if canonical_tool(tool) != "Bash" {
+        return None;
+    }
+    let command = input.get("command").and_then(serde_json::Value::as_str)?;
+    let mut ctx = ScanCtx::new(cwd, command.len(), mode);
     nested_cli_text(command, 0, true, &mut ctx).then(|| command.to_owned())
 }
 
@@ -409,9 +438,17 @@ pub(crate) fn nested_cli_without_cache(
         return None;
     }
     let command = input.get("command").and_then(serde_json::Value::as_str)?;
-    let mut ctx = ScanCtx::new(cwd, command.len());
-    ctx.memo_enabled = false;
-    nested_cli_text(command, 0, true, &mut ctx).then(|| command.to_owned())
+    let mut ctx_new = ScanCtx::new(cwd, command.len(), LexMode::New);
+    ctx_new.memo_enabled = false;
+    if nested_cli_text(command, 0, true, &mut ctx_new) {
+        return Some(command.to_owned());
+    }
+    if shell::is_legacy_equivalent(command) {
+        return None;
+    }
+    let mut ctx_legacy = ScanCtx::new(cwd, command.len(), LexMode::Legacy);
+    ctx_legacy.memo_enabled = false;
+    nested_cli_text(command, 0, true, &mut ctx_legacy).then(|| command.to_owned())
 }
 
 /// Inspecciona texto de shell partido en comandos simples. `allow_arg_rule` habilita la regla
@@ -433,7 +470,8 @@ fn nested_cli_text_with_redirects(
     if !ctx.consume(src.len()) {
         return true;
     }
-    let mut parsed = shell::parse(src);
+    let mode = ctx.lex_mode;
+    let mut parsed = shell::parse_with_mode(src, mode);
     // D11: al superar el tope de profundidad del lexer, `nested_cli` niega siempre.
     if parsed.truncated {
         return true;
@@ -455,7 +493,7 @@ fn nested_cli_text_with_redirects(
     let mut all_cmds: Vec<(Cow<'_, [String]>, &[Redirect])> =
         Vec::with_capacity(parsed.commands.len());
     for cmd in &parsed.commands {
-        let norm = normalize_env_split_readings(&cmd.words, false);
+        let norm = normalize_env_split_readings(&cmd.words, false, mode);
         if norm.exhausted {
             return true;
         }
@@ -471,7 +509,7 @@ fn nested_cli_text_with_redirects(
     let mut reading_redirects: Vec<&[Redirect]> = Vec::with_capacity(all_cmds.len());
     let mut details: Vec<Unwrapped<'_>> = Vec::with_capacity(all_cmds.len());
     for (words, redirects) in &all_cmds {
-        let (base, alt) = strip_wrappers_detail_readings(words);
+        let (base, alt) = strip_wrappers_detail_readings(words, mode);
         reading_words.push(words.as_ref());
         reading_redirects.push(redirects);
         details.push(base);
@@ -516,7 +554,7 @@ fn nested_cli_text_with_redirects(
 
     // Variables de entorno ejecutables a nivel de texto (incluye pares `GIT_CONFIG_KEY_0` +
     // `GIT_CONFIG_VALUE_0` repartidos entre comandos simples del mismo script, B5).
-    for value in exec_env_values(&assigns) {
+    for value in exec_env_values(&assigns, mode) {
         if opaque_hits_claude(&value, depth, false, ctx) {
             return true;
         }
@@ -642,12 +680,13 @@ fn nested_cli_simple(
         return true;
     }
     let state_before = (ctx.left_cwd, ctx.saw_claude);
-    let norm = normalize_env_split_readings(words, false);
+    let mode = ctx.lex_mode;
+    let norm = normalize_env_split_readings(words, false, mode);
     if norm.exhausted {
         return true;
     }
     let mut check_pair = |w: &[String]| {
-        let (base, alt) = strip_wrappers_detail_readings(w);
+        let (base, alt) = strip_wrappers_detail_readings(w, mode);
         for detail in [Some(base), alt].into_iter().flatten() {
             let mask = non_path_word_mask(w, detail.words);
             if nested_cli_simple_prepared(
@@ -717,37 +756,20 @@ fn nested_cli_simple_prepared(
     // `nested_cli_text`, p. ej. tras desenvolver `rtk`, `flock` o `find -exec`).
     if check_local_assigns {
         let local_assigns = collect_env_assignments(words, detail);
-        for value in exec_env_values(&local_assigns) {
+        for value in exec_env_values(&local_assigns, ctx.lex_mode) {
             if opaque_hits_claude(&value, depth, false, ctx) {
                 return true;
             }
         }
     }
 
-    // Regla general (r2 punto 4): revisar here-strings de `redirects` SIEMPRE, incluso cuando
-    // no queda programa (`sudo -s <<< …`, `sudo -i <<< …`, `unshare -r <<< …`) y antes de
-    // cualquier salida temprana. (Los cuerpos de here-doc ya los emitió `shell::parse` como
-    // comandos, y los intérpretes además pasan `heredoc.body` por `opaque_hits_claude` abajo.)
-    let arg_is_command = unwrapped
-        .first()
-        .is_some_and(|f| matches!(f.rsplit('/').next().unwrap_or(f), "watch" | "trap"));
-    for r in redirects {
-        if r.op != RedirectOp::HereString {
-            continue;
-        }
-        if allow_arg_rule && is_claude_arg(&r.target) {
-            return true;
-        }
-        if (allow_arg_rule || arg_is_command)
-            && r.target.contains(char::is_whitespace)
-            && nested_cli_text_nested(&r.target, depth, arg_is_command, ctx)
-        {
-            return true;
-        }
-    }
-
+    // B.1: si tras desenvolver los envoltorios no queda programa (`sudo -s <<< …`,
+    // `sudo -i <<< …`, `unshare -r <<< …`), se revisan aquí los here-strings del comando antes de
+    // salir. Si hay programa, los here-strings se revisan abajo junto con los argumentos con
+    // espacios, después de las exenciones de programas que no lanzan nada (`READ_ONLY`,
+    // `NON_LAUNCHER_PROGRAMS`, `git`, intérpretes con su propia regla).
     let Some(first) = unwrapped.first() else {
-        return false;
+        return here_strings_hit_claude(redirects, depth, allow_arg_rule, false, ctx);
     };
 
     if first == TRUNCATED_SENTINEL {
@@ -965,6 +987,7 @@ fn nested_cli_simple_prepared(
         }
     }
 
+    let arg_is_command = matches!(program, "watch" | "trap");
     for (idx, arg) in args.iter().enumerate() {
         if allow_arg_rule && is_claude_arg(arg) {
             return true;
@@ -986,6 +1009,35 @@ fn nested_cli_simple_prepared(
         }
     }
 
+    if here_strings_hit_claude(redirects, depth, allow_arg_rule, arg_is_command, ctx) {
+        return true;
+    }
+
+    false
+}
+
+/// Revisa los here-strings (`<<<`) de un comando en `nested_cli` (B.1).
+fn here_strings_hit_claude(
+    redirects: &[Redirect],
+    depth: usize,
+    allow_arg_rule: bool,
+    arg_is_command: bool,
+    ctx: &mut ScanCtx<'_>,
+) -> bool {
+    for r in redirects {
+        if r.op != RedirectOp::HereString {
+            continue;
+        }
+        if allow_arg_rule && is_claude_arg(&r.target) {
+            return true;
+        }
+        if (allow_arg_rule || arg_is_command)
+            && r.target.contains(char::is_whitespace)
+            && nested_cli_text_nested(&r.target, depth, arg_is_command, ctx)
+        {
+            return true;
+        }
+    }
     false
 }
 

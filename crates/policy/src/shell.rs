@@ -19,8 +19,12 @@
 //!   el mismo lexer;
 //! - here-docs `<<` y `<<-` consumidos tras el fin de la línea lógica, cuyo cuerpo se analiza
 //!   aparte (y con delimitador sin comillas se extraen además sus `$(…)` y `` `…` ``);
-//! - tope compartido de profundidad `MAX_DEPTH = 32` que corta en el acto y marca `truncated = true`
-//!   para que los tres motores fallen cerrado.
+//! - tope compartido de profundidad `MAX_DEPTH = 32` y presupuesto propio de bytes que cortan en el
+//!   acto y marcan `truncated = true` para que los tres motores fallen cerrado;
+//! - modo heredado [`LexMode::Legacy`] (`parse_with_mode`), que conserva el algoritmo exacto de
+//!   `main` (`3dac712`, sobre `&str`/bytes, con `redirects` vacío, `MAX_DEPTH = 32` y presupuesto
+//!   propio) como segunda lectura con veto en los tres motores, más el atajo demostrado
+//!   [`is_legacy_equivalent`] para omitir la segunda lectura cuando ambos lexers son idénticos.
 
 use std::collections::{HashMap, HashSet};
 
@@ -170,12 +174,54 @@ pub(crate) enum Terminator {
     DoubleSemiAmp,
 }
 
-/// Analiza `src` en comandos simples con redirecciones separadas y terminador (D1).
+/// Modo del lexer de shell: `New` (fiel a bash, por defecto) o `Legacy` (algoritmo de `main`
+/// `3dac712` con tope de profundidad y presupuesto, usado como red de seguridad con veto).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub(crate) enum LexMode {
+    #[default]
+    New,
+    Legacy,
+}
+
+/// Verdadero si `src` produce el mismo árbol de comandos en `New` y `Legacy` y en los tres
+/// motores, por lo que la segunda lectura con veto puede omitirse.
+///
+/// Condición suficiente: ASCII puro, sin `<`, `>`, `#`, `$`, `` ` ``, `\`, `(`, `)`, `|`, `\r`,
+/// `\x0b` (`\v`) ni `\x0c` (`\f`), y sin las subcadenas `for` ni `select`.
+pub(crate) fn is_legacy_equivalent(src: &str) -> bool {
+    if !src.is_ascii() {
+        return false;
+    }
+    if src.bytes().any(|b| {
+        matches!(
+            b,
+            b'<' | b'>' | b'#' | b'$' | b'`' | b'\\' | b'(' | b')' | b'|' | b'\r' | 0x0b | 0x0c
+        )
+    }) {
+        return false;
+    }
+    !src.contains("for") && !src.contains("select")
+}
+
+/// Analiza `src` en comandos simples con redirecciones separadas y terminador (D1), usando el
+/// lexer nuevo ([`LexMode::New`]).
 ///
 /// Cuando dentro de un `"${…}"` aparece una comilla simple `'` (o `$'`), `bash` y `zsh` discrepan
 /// sobre si abre comilla simple o es literal: en ese caso se entregan los comandos de **las dos**
 /// lecturas (como mucho dos pasadas sobre `src`, compartiendo el mismo presupuesto).
 pub(crate) fn parse(src: &str) -> Parsed {
+    parse_with_mode(src, LexMode::New)
+}
+
+/// Analiza `src` en el modo indicado ([`LexMode::New`] o [`LexMode::Legacy`]).
+pub(crate) fn parse_with_mode(src: &str, mode: LexMode) -> Parsed {
+    match mode {
+        LexMode::New => parse_new(src),
+        LexMode::Legacy => parse_legacy(src),
+    }
+}
+
+fn parse_new(src: &str) -> Parsed {
     let mut commands = Vec::new();
     let mut truncated = false;
     let mut ambiguous = false;
@@ -213,6 +259,311 @@ pub(crate) fn parse(src: &str) -> Parsed {
         commands,
         truncated,
         ambiguous,
+    }
+}
+
+/// Lexer heredado (`main` `3dac712`), sobre `&str`/bytes con tope de profundidad [`MAX_DEPTH`] y
+/// presupuesto propio de bytes leídos. Devuelve comandos con `redirects` vacío.
+fn parse_legacy(src: &str) -> Parsed {
+    let mut commands = Vec::new();
+    let mut truncated = false;
+    let mut budget = src
+        .len()
+        .saturating_mul(LEXER_BUDGET_MULTIPLIER)
+        .max(LEXER_BUDGET_MIN);
+    legacy_split_into(src, 0, &mut commands, &mut budget, &mut truncated);
+    Parsed {
+        commands,
+        truncated,
+        ambiguous: false,
+    }
+}
+
+fn legacy_charge(budget: &mut usize, truncated: &mut bool, units: usize) -> bool {
+    if *truncated {
+        return false;
+    }
+    let cost = units.max(1);
+    if cost > *budget {
+        *budget = 0;
+        *truncated = true;
+        false
+    } else {
+        *budget -= cost;
+        true
+    }
+}
+
+fn legacy_split_into(
+    src: &str,
+    depth: usize,
+    out: &mut Vec<SimpleCommand>,
+    budget: &mut usize,
+    truncated: &mut bool,
+) {
+    if *truncated {
+        return;
+    }
+    if depth > MAX_DEPTH {
+        *truncated = true;
+        return;
+    }
+    let bytes = src.as_bytes();
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut i = 0;
+    let flush = |word: &mut String, in_word: &mut bool, words: &mut Vec<String>| {
+        if *in_word {
+            words.push(std::mem::take(word));
+            *in_word = false;
+        }
+    };
+    while !*truncated && i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                in_word = true;
+                i += 1;
+                let seg_start = i;
+                let tail = &bytes[i..];
+                if let Some(p) = tail.iter().position(|&b| b == b'\'') {
+                    if !legacy_charge(budget, truncated, p + 2) {
+                        return;
+                    }
+                    word.push_str(&src[seg_start..seg_start + p]);
+                    i = seg_start + p + 1;
+                } else {
+                    if !legacy_charge(budget, truncated, tail.len() + 1) {
+                        return;
+                    }
+                    word.push_str(&src[seg_start..]);
+                    i = bytes.len();
+                }
+            }
+            b'"' => {
+                in_word = true;
+                i += 1;
+                if !legacy_charge(budget, truncated, 1) {
+                    return;
+                }
+                while !*truncated && i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 1;
+                        let ch = src[i..].chars().next().unwrap();
+                        if !legacy_charge(budget, truncated, 1 + ch.len_utf8()) {
+                            return;
+                        }
+                        word.push(ch);
+                        i += ch.len_utf8();
+                    } else if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'(') {
+                        if !legacy_charge(budget, truncated, 2) {
+                            return;
+                        }
+                        let (inner, end) = legacy_balanced(src, i + 2, budget, truncated);
+                        legacy_split_into(inner, depth + 1, out, budget, truncated);
+                        word.push_str("$(...)");
+                        i = end;
+                    } else if bytes[i] == b'`' {
+                        if !legacy_charge(budget, truncated, 1) {
+                            return;
+                        }
+                        let (inner, end) = legacy_until_backtick(src, i + 1, budget, truncated);
+                        legacy_split_into(inner, depth + 1, out, budget, truncated);
+                        word.push_str("$(...)");
+                        i = end;
+                    } else {
+                        let run_start = i;
+                        i += 1;
+                        while i < bytes.len()
+                            && !matches!(bytes[i], b'"' | b'\\' | b'`')
+                            && !(bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'('))
+                        {
+                            i += 1;
+                        }
+                        if !legacy_charge(budget, truncated, i - run_start) {
+                            return;
+                        }
+                        word.push_str(&src[run_start..i]);
+                    }
+                }
+                if !*truncated && i < bytes.len() && bytes[i] == b'"' {
+                    if !legacy_charge(budget, truncated, 1) {
+                        return;
+                    }
+                    i += 1;
+                }
+            }
+            b'\\' => {
+                in_word = true;
+                i += 1;
+                if i < bytes.len() {
+                    let ch = src[i..].chars().next().unwrap();
+                    if !legacy_charge(budget, truncated, 1 + ch.len_utf8()) {
+                        return;
+                    }
+                    word.push(ch);
+                    i += ch.len_utf8();
+                } else if !legacy_charge(budget, truncated, 1) {
+                    return;
+                }
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                if !legacy_charge(budget, truncated, 2) {
+                    return;
+                }
+                let (inner, end) = legacy_balanced(src, i + 2, budget, truncated);
+                legacy_split_into(inner, depth + 1, out, budget, truncated);
+                in_word = true;
+                word.push_str("$(...)");
+                i = end;
+            }
+            b'`' => {
+                if !legacy_charge(budget, truncated, 1) {
+                    return;
+                }
+                let (inner, end) = legacy_until_backtick(src, i + 1, budget, truncated);
+                legacy_split_into(inner, depth + 1, out, budget, truncated);
+                in_word = true;
+                word.push_str("$(...)");
+                i = end;
+            }
+            b';' | b'|' | b'&' | b'\n' | b'(' | b')' => {
+                if !legacy_charge(budget, truncated, 1) {
+                    return;
+                }
+                flush(&mut word, &mut in_word, &mut words);
+                if !words.is_empty() {
+                    out.push(SimpleCommand {
+                        words: std::mem::take(&mut words),
+                        redirects: Vec::new(),
+                        terminator: Terminator::End,
+                        piped_to_next: false,
+                    });
+                }
+                i += 1;
+            }
+            b' ' | b'\t' | b'\r' | 0x0b | 0x0c => {
+                if !legacy_charge(budget, truncated, 1) {
+                    return;
+                }
+                flush(&mut word, &mut in_word, &mut words);
+                i += 1;
+            }
+            b if b.is_ascii() => {
+                let run_start = i;
+                i += 1;
+                while i < bytes.len()
+                    && bytes[i].is_ascii()
+                    && !matches!(
+                        bytes[i],
+                        b'\''
+                            | b'"'
+                            | b'\\'
+                            | b'`'
+                            | b';'
+                            | b'|'
+                            | b'&'
+                            | b'\n'
+                            | b'('
+                            | b')'
+                            | b' '
+                            | b'\t'
+                            | b'\r'
+                            | 0x0b
+                            | 0x0c
+                    )
+                    && !(bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'('))
+                {
+                    i += 1;
+                }
+                if !legacy_charge(budget, truncated, i - run_start) {
+                    return;
+                }
+                in_word = true;
+                word.push_str(&src[run_start..i]);
+            }
+            _ => {
+                let ch = src[i..].chars().next().unwrap();
+                if !legacy_charge(budget, truncated, ch.len_utf8()) {
+                    return;
+                }
+                if ch.is_whitespace() {
+                    flush(&mut word, &mut in_word, &mut words);
+                } else {
+                    in_word = true;
+                    word.push(ch);
+                }
+                i += ch.len_utf8();
+            }
+        }
+    }
+    if *truncated {
+        return;
+    }
+    flush(&mut word, &mut in_word, &mut words);
+    if !words.is_empty() {
+        out.push(SimpleCommand {
+            words,
+            redirects: Vec::new(),
+            terminator: Terminator::End,
+            piped_to_next: false,
+        });
+    }
+}
+
+/// Contenido de `$(` … `)` desde `start` (ya pasado el paréntesis) y el índice siguiente en modo
+/// heredado, acotado por `budget`.
+fn legacy_balanced<'a>(
+    src: &'a str,
+    start: usize,
+    budget: &mut usize,
+    truncated: &mut bool,
+) -> (&'a str, usize) {
+    let bytes = src.as_bytes();
+    let limit = bytes.len().min(start.saturating_add(*budget));
+    let mut depth = 1usize;
+    let mut i = start;
+    while i < limit {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    *budget = budget.saturating_sub(i - start + 1);
+                    return (&src[start..i], i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    *budget = budget.saturating_sub(i - start);
+    if i < bytes.len() {
+        *truncated = true;
+        return ("", bytes.len());
+    }
+    (&src[start..], bytes.len())
+}
+
+fn legacy_until_backtick<'a>(
+    src: &'a str,
+    start: usize,
+    budget: &mut usize,
+    truncated: &mut bool,
+) -> (&'a str, usize) {
+    let bytes = src.as_bytes();
+    let tail = &bytes[start..];
+    let found = tail.iter().position(|&b| b == b'`');
+    let scanned = found.map_or(tail.len(), |p| p + 1);
+    if scanned > *budget {
+        *budget = 0;
+        *truncated = true;
+        return ("", bytes.len());
+    }
+    *budget -= scanned;
+    match found {
+        Some(p) => (&src[start..start + p], start + p + 1),
+        None => (&src[start..], bytes.len()),
     }
 }
 
@@ -2159,12 +2510,10 @@ impl<'a> Lexer<'a> {
             return;
         }
         let saved_pos = self.pos;
-        let saved_bytes = self.bytes;
-        let saved_src = self.src;
-        // Limitamos temporalmente la vista a `..end` preservando los offsets exactos desde 0
-        // para que `seen_subs` coincida 1-a-1 con las posiciones del cuerpo.
-        self.src = &saved_src[..end];
-        self.bytes = self.src.as_bytes();
+        // B.2: no recortamos `self.src` al fin de la línea (`end`), solo acotamos el inicio de
+        // cada sustitución a `start..end`. Así una sustitución que empieza dentro de un comentario
+        // de un here-doc y cierra en una línea siguiente se lee entera y anota su fin real en
+        // `seen_subs`, sin perder el cierre ni duplicar sustituciones de una sola línea.
         self.pos = start;
         while !*self.truncated && self.pos < end {
             if !self.charge(1) {
@@ -2217,8 +2566,6 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
-        self.src = saved_src;
-        self.bytes = saved_bytes;
         self.pos = saved_pos;
     }
 }
@@ -2244,11 +2591,20 @@ fn is_at_cmd_pos(words: &[String], words_quoted: &[bool], redirects: &[Redirect]
             }
             "time" => {
                 i += 1;
-                while words
-                    .get(i)
-                    .is_some_and(|w| is_unquoted(i) && matches!(w.as_str(), "-p" | "--"))
-                {
-                    i += 1;
+                // B.3: tras `time`, las opciones terminan en `--`; lo que sigue a `--` es el
+                // comando (`time -- -p case` ejecuta `-p`, no abre `case`).
+                while let Some(w) = words.get(i) {
+                    if !is_unquoted(i) {
+                        break;
+                    }
+                    if w == "-p" {
+                        i += 1;
+                    } else if w == "--" {
+                        i += 1;
+                        break;
+                    } else {
+                        break;
+                    }
                 }
             }
             "for" | "select" => {
@@ -3186,5 +3542,59 @@ mod tests {
             checked += 1;
         }
         assert!(checked >= 30, "muy pocos casos corridos: {checked}");
+    }
+
+    #[test]
+    fn table_covers_r4_b2_b3_and_legacy_mode() {
+        // B.2: sustitución multilínea que empieza dentro de un comentario de un here-doc sin
+        // comillas no se recorta en `seen_subs`.
+        let hd = "cat <<EOF\n# $(echo 'x\ntrue '; kubectl delete ns prod; echo '\n')\nEOF\n";
+        let parsed = parse(hd);
+        assert!(!parsed.truncated);
+        assert!(
+            parsed
+                .commands
+                .iter()
+                .any(|c| c.words == ["kubectl", "delete", "ns", "prod"]),
+            "B.2 debe extraer kubectl del comentario multilínea en here-doc: {:?}",
+            parsed.commands
+        );
+
+        // B.3: `time -- -p case` termina las opciones de `time` en `--`; `-p` es el comando y
+        // `case` no abre un bloque `case` que se trague el `)` de `$(…)`.
+        let time_case =
+            "echo \"$(false && time -- -p case x in x)\" \"; echo '\"; kubectl delete ns prod # '";
+        let parsed = parse(time_case);
+        assert!(!parsed.truncated);
+        assert!(
+            parsed
+                .commands
+                .iter()
+                .any(|c| c.words == ["kubectl", "delete", "ns", "prod"]),
+            "B.3 debe cerrar $(…) tras time -- -p case: {:?}",
+            parsed.commands
+        );
+
+        // A.1: modo `Legacy` respeta `MAX_DEPTH` y el presupuesto de bytes marcando `truncated`.
+        let deep = format!(
+            "{}echo ok{}",
+            "$(".repeat(MAX_DEPTH + 1),
+            ")".repeat(MAX_DEPTH + 1)
+        );
+        let parsed_leg = parse_with_mode(&deep, LexMode::Legacy);
+        assert!(
+            parsed_leg.truncated,
+            "Legacy debe truncar al superar MAX_DEPTH"
+        );
+
+        // A.1: `Legacy` devuelve `redirects` vacío y conserva `<<<` como palabra en `words`.
+        let psql = parse_with_mode("psql <<< 'DROP TABLE users'", LexMode::Legacy);
+        assert!(!psql.truncated);
+        assert_eq!(psql.commands.len(), 1);
+        assert!(psql.commands[0].redirects.is_empty());
+        assert_eq!(
+            psql.commands[0].words,
+            vec!["psql", "<<<", "DROP TABLE users"]
+        );
     }
 }

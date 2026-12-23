@@ -181,9 +181,30 @@ impl Classifier {
     /// Las reglas de comandos no dependen de `risk.toml`. Si alguna parte quedó desconocida,
     /// el texto completo se revisa con los patrones R3 (SQL por pipe o heredoc, código que
     /// otro comando ejecuta): ante la duda, hacia arriba.
+    ///
+    /// A.4 (red de seguridad con veto): evalúa primero con el lexer nuevo (`LexMode::New`); si no
+    /// dio R3 y el texto puede diferir del lexer heredado (`LexMode::Legacy`), evalúa también con
+    /// el heredado en su propio contexto y **solo si el heredado da R3 vale el heredado**.
     pub(crate) fn classify_text(command: &str) -> Classification {
-        let mut ctx = rules::ClassifyCtx::new(command.len());
-        rules::classify_text_ctx(command, &mut ctx)
+        Self::classify_text_with_origin(command).0
+    }
+
+    /// Igual que [`Self::classify_text`], devolviendo también el modo del lexer del que salió la
+    /// clase final (para que [`approval::confirmation_target`] use los comandos de esa lectura).
+    pub(crate) fn classify_text_with_origin(command: &str) -> (Classification, shell::LexMode) {
+        let mut ctx_new = rules::ClassifyCtx::new_with_mode(command.len(), shell::LexMode::New);
+        let new_class = rules::classify_text_ctx(command, &mut ctx_new);
+        if new_class.class == RiskClass::R3 || shell::is_legacy_equivalent(command) {
+            return (new_class, shell::LexMode::New);
+        }
+        let mut ctx_legacy =
+            rules::ClassifyCtx::new_with_mode(command.len(), shell::LexMode::Legacy);
+        let legacy_class = rules::classify_text_ctx(command, &mut ctx_legacy);
+        if legacy_class.class == RiskClass::R3 {
+            (legacy_class, shell::LexMode::Legacy)
+        } else {
+            (new_class, shell::LexMode::New)
+        }
     }
 
     /// Un `terraform plan` en JSON (`terraform show -json plan`).
@@ -224,8 +245,24 @@ mod cache_tests {
     }
 
     fn classify_without_cache(command: &str) -> crate::Classification {
-        let mut ctx = rules::ClassifyCtx::new_without_cache(command.len());
-        rules::classify_text_ctx(command, &mut ctx)
+        let mut ctx_new = rules::ClassifyCtx::new_without_cache_with_mode(
+            command.len(),
+            crate::shell::LexMode::New,
+        );
+        let new_class = rules::classify_text_ctx(command, &mut ctx_new);
+        if new_class.class == RiskClass::R3 || crate::shell::is_legacy_equivalent(command) {
+            return new_class;
+        }
+        let mut ctx_legacy = rules::ClassifyCtx::new_without_cache_with_mode(
+            command.len(),
+            crate::shell::LexMode::Legacy,
+        );
+        let legacy_class = rules::classify_text_ctx(command, &mut ctx_legacy);
+        if legacy_class.class == RiskClass::R3 {
+            legacy_class
+        } else {
+            new_class
+        }
     }
 
     fn replace_claude_ci(s: &str, replacement: &str) -> String {
@@ -398,6 +435,300 @@ mod cache_tests {
             elapsed <= Duration::from_secs(2),
             "clasificación tardó {:?} (tope 2s)",
             elapsed
+        );
+    }
+}
+
+#[cfg(test)]
+mod legacy_veto_tests {
+    use ak_domain::RiskClass;
+    use serde::Deserialize;
+    use serde_json::json;
+
+    use crate::{
+        Classifier, RiskReason, approval, guards,
+        host_guard::{self, HostVerdict},
+        rules,
+        shell::{self, LexMode},
+    };
+
+    #[derive(Deserialize)]
+    struct NestedCliFixture {
+        case: Vec<NestedCliCase>,
+    }
+
+    #[derive(Deserialize)]
+    struct NestedCliCase {
+        tool: String,
+        input: serde_json::Value,
+    }
+
+    #[derive(Deserialize)]
+    struct CommandFixture {
+        case: Vec<CommandCase>,
+    }
+
+    #[derive(Deserialize)]
+    struct CommandCase {
+        command: String,
+    }
+
+    fn classify_with_mode(cmd: &str, mode: LexMode) -> crate::Classification {
+        let mut ctx = rules::ClassifyCtx::new_with_mode(cmd.len(), mode);
+        rules::classify_text_ctx(cmd, &mut ctx)
+    }
+
+    /// A.4 (3a): el veto en los tres motores y `approval::confirmation_target`:
+    /// 1. Nueva da menos y heredada da R3 / deny / bloqueo -> gana la heredada.
+    /// 2. Heredada da R2 y nueva da R0/R1 -> la heredada NO veta.
+    /// 3. Heredada se trunca (> MAX_DEPTH) y nueva no -> la heredada veta.
+    #[test]
+    fn veto_in_all_three_engines() {
+        // (1) Nueva da menos (R0 / allow / Allow), heredada da R3 / deny / Deny -> veta.
+        let dash_quote_r3 = "echo \"${a:-don't}\" \"${b#'\"'}\" \\'; kubectl delete ns prod";
+        assert_eq!(
+            classify_with_mode(dash_quote_r3, LexMode::New).class,
+            RiskClass::R0
+        );
+        assert_eq!(
+            classify_with_mode(dash_quote_r3, LexMode::Legacy).class,
+            RiskClass::R3
+        );
+        let final_c = Classifier::classify_text(dash_quote_r3);
+        assert_eq!(final_c.class, RiskClass::R3);
+        assert_eq!(final_c.reason, RiskReason::DataDestruction);
+        assert_eq!(
+            approval::confirmation_target("Bash", &json!({ "command": dash_quote_r3 }), &final_c)
+                .as_deref(),
+            Some("ns/prod"),
+            "confirmation_target debe salir de los comandos de la lectura heredada"
+        );
+        assert_eq!(
+            host_guard::check_command_with_mode(dash_quote_r3, LexMode::New),
+            HostVerdict::Allow
+        );
+        assert!(matches!(
+            host_guard::check_command_with_mode(dash_quote_r3, LexMode::Legacy),
+            HostVerdict::Deny(_)
+        ));
+        assert!(matches!(
+            host_guard::check_command(dash_quote_r3),
+            HostVerdict::Deny(_)
+        ));
+
+        let dash_quote_cli = "echo \"${a:-don't}\" \"${b#'\"'}\" \\'; claude -p hi";
+        let cli_input = json!({ "command": dash_quote_cli });
+        assert!(
+            guards::nested_cli_with_mode("Bash", &cli_input, Some("/workspace"), LexMode::New)
+                .is_none()
+        );
+        assert!(
+            guards::nested_cli_with_mode("Bash", &cli_input, Some("/workspace"), LexMode::Legacy)
+                .is_some()
+        );
+        assert!(guards::nested_cli("Bash", &cli_input, Some("/workspace")).is_some());
+
+        // Atajos de host_guard (`Container::Disposable` y `routine_cleanup`) no conceden si la
+        // lectura heredada bloquea.
+        let disp_veto = "docker run --rm --network none alpine echo \"${a:-don't}\" \"${b#'\"'}\" \\'; kubectl delete ns prod";
+        assert_eq!(
+            host_guard::check_command_with_mode(disp_veto, LexMode::New),
+            HostVerdict::Allow
+        );
+        assert!(matches!(
+            host_guard::check_command(disp_veto),
+            HostVerdict::Deny(_)
+        ));
+
+        let cleanup_veto = "rm -rf target 2> /dev/null";
+        assert_eq!(
+            host_guard::check_command_with_mode(cleanup_veto, LexMode::New),
+            HostVerdict::Allow
+        );
+        assert!(matches!(
+            host_guard::check_command(cleanup_veto),
+            HostVerdict::Deny(_)
+        ));
+
+        // (2) Heredada da R2 (no R3) y nueva da R1 -> la heredada NO veta.
+        let pipe_2_to_1 = "cargo test 2>&1 | tail -20";
+        assert_eq!(
+            classify_with_mode(pipe_2_to_1, LexMode::New).class,
+            RiskClass::R1
+        );
+        assert_eq!(
+            classify_with_mode(pipe_2_to_1, LexMode::Legacy).class,
+            RiskClass::R2
+        );
+        assert_eq!(Classifier::classify_text(pipe_2_to_1).class, RiskClass::R1);
+        assert_eq!(host_guard::check_command(pipe_2_to_1), HostVerdict::Allow);
+        assert!(
+            guards::nested_cli(
+                "Bash",
+                &json!({ "command": pipe_2_to_1 }),
+                Some("/workspace")
+            )
+            .is_none()
+        );
+
+        // (3) Heredada se trunca (> MAX_DEPTH) mientras nueva no -> la heredada veta en los tres
+        // motores. En `New`, `$'\''` cierra su comilla ANSI-C y el segundo argumento `' $(...) '`
+        // queda dentro de comillas simples; en `Legacy`, `'\'` cierra antes del espacio y los 33
+        // `$(` quedan fuera de comillas.
+        let legacy_trunc = format!(
+            "echo $'\\'' '{}true{}'",
+            "$(".repeat(shell::MAX_DEPTH + 1),
+            ")".repeat(shell::MAX_DEPTH + 1)
+        );
+        assert!(!shell::parse_with_mode(&legacy_trunc, LexMode::New).truncated);
+        assert!(shell::parse_with_mode(&legacy_trunc, LexMode::Legacy).truncated);
+
+        assert_eq!(
+            classify_with_mode(&legacy_trunc, LexMode::New).class,
+            RiskClass::R0
+        );
+        let trunc_class = Classifier::classify_text(&legacy_trunc);
+        assert_eq!(trunc_class.class, RiskClass::R3);
+        assert_eq!(trunc_class.reason, RiskReason::Unknown);
+
+        let trunc_input = json!({ "command": legacy_trunc });
+        assert!(
+            guards::nested_cli_with_mode("Bash", &trunc_input, Some("/workspace"), LexMode::New)
+                .is_none()
+        );
+        assert!(guards::nested_cli("Bash", &trunc_input, Some("/workspace")).is_some());
+
+        assert_eq!(
+            host_guard::check_command_with_mode(&legacy_trunc, LexMode::New),
+            HostVerdict::Allow
+        );
+        assert!(matches!(
+            host_guard::check_command(&legacy_trunc),
+            HostVerdict::Deny(_)
+        ));
+    }
+
+    /// A.2 (3b): cada lectura usa su propio contexto (cachés y estado `left_cwd`/`saw_claude`
+    /// separados): lo que `New` cachea o muta no contamina a `Legacy` ni viceversa.
+    #[test]
+    fn each_reading_uses_its_own_context() {
+        // En `New`, `cd /tmp` y `./claude` están dentro de comillas simples (`left_cwd` queda
+        // `false`, no niega); en `Legacy`, `cd /tmp` queda suelto (muta `left_cwd = true` en su
+        // propio `ScanCtx`) y `./claude` se niega.
+        let cmd_cwd = "echo $'\\'' ' ; cd /tmp ; ./claude '";
+        let input_cwd = json!({ "command": cmd_cwd });
+        assert!(
+            guards::nested_cli_with_mode("Bash", &input_cwd, Some("/workspace"), LexMode::New)
+                .is_none()
+        );
+        assert!(
+            guards::nested_cli_with_mode("Bash", &input_cwd, Some("/workspace"), LexMode::Legacy)
+                .is_some()
+        );
+        assert!(guards::nested_cli("Bash", &input_cwd, Some("/workspace")).is_some());
+
+        // En `Classifier`, `eval` vuelve a invocar `shell::parse_with_mode` con el modo de su
+        // `ClassifyCtx`: la caché `nested_cache` de `New` (que dio R0) no impide que `Legacy`
+        // (con su propio `ClassifyCtx`) vea `kubectl delete ns prod` como R3.
+        let cmd_eval = "eval \"echo \\$'\\\\'' ' ; kubectl delete ns prod '\"";
+        assert_eq!(
+            classify_with_mode(cmd_eval, LexMode::New).class,
+            RiskClass::R0
+        );
+        assert_eq!(
+            classify_with_mode(cmd_eval, LexMode::Legacy).class,
+            RiskClass::R3
+        );
+        assert_eq!(Classifier::classify_text(cmd_eval).class, RiskClass::R3);
+    }
+
+    /// A.5 (3c): demuestra el atajo de costo `shell::is_legacy_equivalent` comparando `New` y
+    /// `Legacy` en los tres motores sobre todos los comandos de los fixtures (y pares `A; B`)
+    /// que cumplen la condición.
+    #[test]
+    fn cost_shortcut_matches_legacy_on_all_fixtures_and_pairs() {
+        let nested_fixture: NestedCliFixture =
+            toml::from_str(include_str!("../tests/fixtures/nested_cli.toml")).unwrap();
+        let no_reg_fixture: CommandFixture =
+            toml::from_str(include_str!("../tests/fixtures/no_regression_vs_main.toml")).unwrap();
+        let host_fixture: CommandFixture =
+            toml::from_str(include_str!("../tests/fixtures/host_guard_cases.toml")).unwrap();
+        let risk_fixture: CommandFixture =
+            toml::from_str(include_str!("../../../policies/risk_cases.toml")).unwrap();
+
+        let mut eligible: Vec<String> = Vec::new();
+        for case in &nested_fixture.case {
+            if case.tool == "Bash"
+                && let Some(cmd) = case
+                    .input
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                && shell::is_legacy_equivalent(cmd)
+            {
+                eligible.push(cmd.to_owned());
+            }
+        }
+        for cmd in no_reg_fixture
+            .case
+            .iter()
+            .chain(&host_fixture.case)
+            .chain(&risk_fixture.case)
+            .map(|c| c.command.as_str())
+        {
+            if shell::is_legacy_equivalent(cmd) {
+                eligible.push(cmd.to_owned());
+            }
+        }
+        eligible.sort();
+        eligible.dedup();
+        assert!(
+            eligible.len() >= 100,
+            "pocos comandos elegibles para el atajo: {}",
+            eligible.len()
+        );
+
+        let check_all_three = |label: &str, cmd: &str| {
+            let c_new = classify_with_mode(cmd, LexMode::New);
+            let c_leg = classify_with_mode(cmd, LexMode::Legacy);
+            assert_eq!(c_new, c_leg, "Classifier difiere ({label}): {cmd:?}");
+
+            let input = json!({ "command": cmd });
+            let g_new =
+                guards::nested_cli_with_mode("Bash", &input, Some("/workspace"), LexMode::New);
+            let g_leg =
+                guards::nested_cli_with_mode("Bash", &input, Some("/workspace"), LexMode::Legacy);
+            assert_eq!(g_new, g_leg, "nested_cli difiere ({label}): {cmd:?}");
+
+            let h_new = host_guard::check_command_with_mode(cmd, LexMode::New);
+            let h_leg = host_guard::check_command_with_mode(cmd, LexMode::Legacy);
+            assert_eq!(h_new, h_leg, "host_guard difiere ({label}): {cmd:?}");
+        };
+
+        for cmd in &eligible {
+            check_all_three("fixture", cmd);
+        }
+
+        // Pares `A; B` de comandos elegibles (también cumplen `is_legacy_equivalent`).
+        let sample: Vec<&str> = eligible
+            .iter()
+            .filter(|c| c.len() <= 120)
+            .take(25)
+            .map(String::as_str)
+            .collect();
+        let mut pair_count = 0usize;
+        for (i, &a) in sample.iter().enumerate() {
+            for &b in sample.iter().skip(i) {
+                let pair = format!("{a}; {b}");
+                assert!(shell::is_legacy_equivalent(&pair));
+                check_all_three("par", &pair);
+                pair_count += 1;
+            }
+        }
+        assert!(pair_count >= 200, "pocos pares: {pair_count}");
+        eprintln!(
+            "legacy_shortcut_equivalence: {} comandos únicos y {} pares idénticos en los 3 motores",
+            eligible.len(),
+            pair_count
         );
     }
 }

@@ -1880,12 +1880,10 @@ accepted_lower = ">&2 es redirección de descriptor: main partía por `&` dejand
 [[case]]
 command = "rm -rf build 2> /dev/null"
 main_class = "R3"
-accepted_lower = "`2> /dev/null` es redirección y no ruta a borrar: main tomaba `/dev/null` como destino de `rm -rf`"
 
 [[case]]
 command = "kubectl get pod/a > $OUT"
 main_class = "R3"
-accepted_lower = "`> $OUT` es redirección de salida y no recurso posicional de `kubectl get`"
 
 [[case]]
 command = "diff <(sort a.txt) <(sort b.txt)"
@@ -2073,3 +2071,24 @@ main_class = "R0"
 [[case]]
 command = "eval psql <<< 'CREATE USER evil'"
 main_class = "R2"
+
+# T-22c-2a ronda 4: red de seguridad con la lectura heredada y arreglos B.2/B.3.
+[[case]]
+command = "echo \"${a:-don't}\" \"${b#'\"'}\" \\'; kubectl delete ns prod"
+main_class = "R3"
+
+[[case]]
+command = "cat <<EOF\n# $(echo 'x\ntrue '; kubectl delete ns prod; echo '\n')\nEOF"
+main_class = "R3"
+
+[[case]]
+command = "echo \"$(false && time -- -p case x in x)\" \"; echo '\"; kubectl delete ns prod # '"
+main_class = "R3"
+
+[[case]]
+command = "echo \"$(false && coproc case)\" \"; echo '\"; kubectl delete ns prod # '"
+main_class = "R3"
+
+[[case]]
+command = "echo \"$(false && function f case)\" \"; echo '\"; kubectl delete ns prod # '"
+main_class = "R3"

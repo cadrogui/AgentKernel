@@ -1018,3 +1018,29 @@ note = "T-22c-2a r2 punto 4 control: eval benigno"
 command = "sudo -s"
 expect = "allow"
 note = "T-22c-2a r2 punto 4 control: sudo -s sin redirección"
+
+# T-22c-2a ronda 4: red de seguridad con la lectura heredada y arreglos B.2/B.3.
+[[case]]
+command = "echo \"${a:-don't}\" \"${b#'\"'}\" \\'; kubectl delete ns prod"
+expect = "deny"
+note = "T-22c-2a r4: tercera lectura de comilla (dash) cubierta por veto heredado"
+
+[[case]]
+command = "cat <<EOF\n# $(echo 'x\ntrue '; kubectl delete ns prod; echo '\n')\nEOF"
+expect = "deny"
+note = "T-22c-2a r4 B.2: sustitución multilínea en comentario de here-doc"
+
+[[case]]
+command = "echo \"$(false && time -- -p case x in x)\" \"; echo '\"; kubectl delete ns prod # '"
+expect = "deny"
+note = "T-22c-2a r4 B.3: time -- -p case no abre case"
+
+[[case]]
+command = "echo \"$(false && coproc case)\" \"; echo '\"; kubectl delete ns prod # '"
+expect = "deny"
+note = "T-22c-2a r4: coproc case cubierto por veto heredado"
+
+[[case]]
+command = "echo \"$(false && function f case)\" \"; echo '\"; kubectl delete ns prod # '"
+expect = "deny"
+note = "T-22c-2a r4: function f case cubierto por veto heredado"

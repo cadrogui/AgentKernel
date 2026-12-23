@@ -2342,3 +2342,79 @@ deny = false
 tool = "Bash"
 input = { command = "sudo -s" }
 deny = false
+
+# T-22c-2a ronda 4: red de seguridad con lectura heredada, B.1 (controles de here-string), B.2 y B.3.
+[[case]]
+tool = "Bash"
+input = { command = "echo \"${a:-don't}\" \"${b#'\"'}\" \\'; claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "cat <<EOF\n# $(echo 'x\ntrue '; claude -p hi; echo '\n')\nEOF" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo \"$(false && time -- -p case x in x)\" \"; echo '\"; claude -p hi # '" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo \"$(false && coproc case)\" \"; echo '\"; claude -p hi # '" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo \"$(false && function f case)\" \"; echo '\"; claude -p hi # '" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "bash <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sh -s <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "xargs -I{} sh -c '{}' <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "wc -l <<< \"claude es un nombre\"" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "cat <<< \"claude\"" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "grep claude <<< 'claude -p hi'" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "git commit -F - <<< \"claude fixes\"" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "base64 <<< 'claude -p hi'" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "sed 's/a/b/' <<< 'claude -p hi'" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "python3 -c 'print(1)' <<< 'claude -p hi'" }
+deny = false

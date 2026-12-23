@@ -1267,3 +1267,78 @@ fn t22c2a_r1_heredoc_queue_and_nesting_cost() {
         HostVerdict::Allow,
     );
 }
+
+/// T-22c-2a ronda 4 (3d): los peores casos del lexer heredado (`"$((` anidado y repetido, miles
+/// de `$(`, 1 MiB de comillas invertidas) nunca desbordan la pila ni se vuelven cuadráticos en
+/// ninguno de los tres motores.
+#[test]
+fn t22c2a_r4_legacy_lexer_worst_cases_stay_bounded() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+
+    let assert_bounded = |label: &str, cmd: &str, limit: Duration| {
+        let input = serde_json::json!({ "command": cmd });
+        let (cls_res, elapsed_cls) = measure_bounded_limit(limit, || {
+            engine.classify_tool("Bash", &input, Some("/workspace"))
+        });
+        assert!(cls_res.is_ok(), "{label}: classify_tool falló: {cls_res:?}");
+        assert!(
+            elapsed_cls <= limit,
+            "{label} (classify_tool, {} B) tardó {:?} (tope {:?})",
+            cmd.len(),
+            elapsed_cls,
+            limit
+        );
+
+        let (res, elapsed_eval) = measure_bounded_limit(limit, || {
+            engine.evaluate_tool("Bash", &input, Some("/workspace"), WHO)
+        });
+        assert!(res.is_ok(), "{label}: evaluate_tool falló: {res:?}");
+        assert!(
+            elapsed_eval <= limit,
+            "{label} (evaluate_tool, {} B) tardó {:?} (tope {:?})",
+            cmd.len(),
+            elapsed_eval,
+            limit
+        );
+
+        let (_, elapsed_host) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(cmd));
+        assert!(
+            elapsed_host <= limit,
+            "{label} (host_guard, {} B) tardó {:?} (tope {:?})",
+            cmd.len(),
+            elapsed_host,
+            limit
+        );
+    };
+
+    // 1. `"$((` anidado (64 niveles + relleno) y repetido (10 000 veces).
+    let nested_arith = format!(
+        "echo {}{}{}",
+        "\"$((".repeat(64),
+        "a".repeat(64 * 1024),
+        "))\"".repeat(64)
+    );
+    assert_bounded(
+        "nested \"$(( 64 levels + 64KiB",
+        &nested_arith,
+        MAX_EVAL_DURATION,
+    );
+
+    let repeated_arith = "\"$((".repeat(10_000);
+    assert_bounded("repeated \"$(( 10k", &repeated_arith, MAX_EVAL_DURATION);
+
+    // 2. Miles de `$(` sin cerrar (10 000) y cerrados (10 000).
+    let unclosed_subs = "$(".repeat(10_000);
+    assert_bounded("10k unclosed $(", &unclosed_subs, MAX_EVAL_DURATION);
+
+    let closed_subs = "$(a) ".repeat(10_000);
+    assert_bounded("10k closed $(a)", &closed_subs, MAX_EVAL_DURATION);
+
+    // 3. 1 MiB de comillas invertidas (pares y una abierta de 1 MiB).
+    let backticks_1m = "`".repeat(1024 * 1024);
+    assert_bounded("1MiB backticks", &backticks_1m, DEADLINE);
+
+    let unclosed_bt_1m = format!("`{}", "a".repeat(1024 * 1024 - 1));
+    assert_bounded("1MiB unclosed backtick", &unclosed_bt_1m, DEADLINE);
+}
