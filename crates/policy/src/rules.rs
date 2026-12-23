@@ -1,6 +1,7 @@
 //! Reglas por programa (tabla de decisión de `ARCHITECTURE.md §10.1`). Cada regla mira las
 //! palabras de un comando simple; lo que ninguna reconoce es R2 `unknown`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use ak_domain::RiskClass::{R0, R1, R2, R3};
@@ -208,7 +209,6 @@ pub(crate) struct Unwrapped<'a> {
     pub(crate) words: &'a [String],
     pub(crate) has_floor: bool,
     pub(crate) stripped_wrapper: bool,
-    pub(crate) env_split_cmds: Vec<String>,
     pub(crate) env_assigns: Vec<(&'a str, &'a str)>,
 }
 
@@ -253,7 +253,8 @@ pub(crate) fn collect_env_assignments<'a>(
     assigns
 }
 
-/// `NODE_OPTIONS` solo carga o ejecuta código con estas opciones (R6).
+/// `NODE_OPTIONS` solo carga o ejecuta código con estas opciones (R6, E: `-r` pegado y `_` en
+/// opciones largas como `--experimental_loader`).
 fn node_options_executes(value: &str) -> bool {
     const LONG_EXEC: &[&str] = &[
         "--require",
@@ -264,19 +265,22 @@ fn node_options_executes(value: &str) -> bool {
     ];
     simple_commands(value).iter().any(|cmd| {
         cmd.iter().any(|tok| {
-            tok == "-r"
-                || LONG_EXEC.iter().any(|f| {
-                    tok == f
-                        || tok
-                            .strip_prefix(f)
-                            .is_some_and(|rest| rest.starts_with('='))
-                })
+            if tok.starts_with("-r") && !tok.starts_with("--") {
+                return true;
+            }
+            if !tok.starts_with("--") {
+                return false;
+            }
+            let flag = tok.split_once('=').map_or(tok.as_str(), |(f, _)| f);
+            LONG_EXEC
+                .iter()
+                .any(|f| flag == *f || (flag.contains('_') && flag.replace('_', "-") == *f))
         })
     })
 }
 
 /// `JAVA_TOOL_OPTIONS` / `JDK_JAVA_OPTIONS` / `_JAVA_OPTIONS` solo cargan o ejecutan código con
-/// agentes nativos/Java o hooks de error (R6).
+/// agentes nativos/Java, hooks de error o archivos de argumentos `@archivo` (R6, E).
 fn java_options_executes(value: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "-javaagent:",
@@ -286,8 +290,9 @@ fn java_options_executes(value: &str) -> bool {
         "-XX:OnOutOfMemoryError=",
     ];
     simple_commands(value).iter().any(|cmd| {
-        cmd.iter()
-            .any(|tok| PREFIXES.iter().any(|p| tok.starts_with(p)))
+        cmd.iter().any(|tok| {
+            (tok.starts_with('@') && tok.len() > 1) || PREFIXES.iter().any(|p| tok.starts_with(p))
+        })
     })
 }
 
@@ -339,57 +344,87 @@ fn rubyopt_executes(value: &str) -> bool {
     })
 }
 
-/// Valores de variables ejecutables presentes en `assigns` (B5, R6, R7: `EXEC_ENV_VARS`,
+/// Valores de variables ejecutables presentes en `assigns` (B5, R6, R7, C, D: `EXEC_ENV_VARS`,
 /// variables de opciones cuando cargan código, `BASH_FUNC_*`, `GIT_CONFIG_PARAMETERS` y
-/// `GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>` con claves ejecutables).
-pub(crate) fn exec_env_values(assigns: &[(&str, &str)]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut push_unique = |val: String| {
-        if seen.insert(val.clone()) {
-            out.push(val);
-        }
-    };
-    let mut git_config_values: Option<HashMap<&str, &str>> = None;
+/// `GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>` con todos los valores asignados en el texto).
+pub(crate) fn exec_env_values<'a>(assigns: &[(&'a str, &'a str)]) -> Vec<Cow<'a, str>> {
+    let mut out: Vec<Cow<'a, str>> = Vec::new();
+    let mut seen_borrowed: HashSet<&'a str> = HashSet::new();
+    let mut seen_owned: HashSet<String> = HashSet::new();
+    let mut seen_git_keys: HashSet<(&'a str, &'a str)> = HashSet::new();
+    let mut git_config_values: Option<HashMap<&'a str, Vec<&'a str>>> = None;
+
     for &(name, value) in assigns {
         if EXEC_ENV_VARS.contains(&name) || name.starts_with("BASH_FUNC_") {
-            if matches!(name, "LESSOPEN" | "LESSCLOSE") {
-                let trimmed = value.trim_start_matches('|');
-                let trimmed = trimmed.strip_prefix('-').unwrap_or(trimmed);
-                push_unique(trimmed.to_owned());
+            let trimmed = if matches!(name, "LESSOPEN" | "LESSCLOSE") {
+                let t = value.trim_start_matches('|');
+                t.strip_prefix('-').unwrap_or(t)
             } else {
-                push_unique(value.to_owned());
+                value
+            };
+            if seen_borrowed.insert(trimmed) {
+                out.push(Cow::Borrowed(trimmed));
             }
-        } else if (name == "NODE_OPTIONS" && node_options_executes(value))
+        } else if (name == "NODE_OPTIONS"
+            && !seen_borrowed.contains(value)
+            && node_options_executes(value))
             || (matches!(
                 name,
                 "JAVA_TOOL_OPTIONS" | "JDK_JAVA_OPTIONS" | "_JAVA_OPTIONS"
-            ) && java_options_executes(value))
-            || (name == "PS4" && (value.contains("$(") || value.contains('`')))
-            || (name == "PERL5OPT" && perl5opt_executes(value))
-            || (name == "RUBYOPT" && rubyopt_executes(value))
+            ) && !seen_borrowed.contains(value)
+                && java_options_executes(value))
+            || (name == "PS4"
+                && !seen_borrowed.contains(value)
+                && (value.contains("$(") || value.contains('`')))
+            || (name == "PERL5OPT" && !seen_borrowed.contains(value) && perl5opt_executes(value))
+            || (name == "RUBYOPT" && !seen_borrowed.contains(value) && rubyopt_executes(value))
         {
-            push_unique(value.to_owned());
+            if seen_borrowed.insert(value) {
+                out.push(Cow::Borrowed(value));
+            }
         } else if name == "GIT_CONFIG_PARAMETERS" {
             for cmd in simple_commands(value) {
                 for word in cmd {
                     if let Some((key, val)) = word.split_once('=')
                         && git_exec_key(key, Some(val))
+                        && !seen_borrowed.contains(val)
+                        && !seen_owned.contains(val)
                     {
-                        push_unique(val.to_owned());
+                        let owned = val.to_owned();
+                        seen_owned.insert(owned.clone());
+                        out.push(Cow::Owned(owned));
                     }
                 }
             }
         } else if let Some(idx) = name.strip_prefix("GIT_CONFIG_KEY_") {
+            if !seen_git_keys.insert((idx, value)) {
+                continue;
+            }
             let values = git_config_values.get_or_insert_with(|| {
-                assigns
-                    .iter()
-                    .filter_map(|&(k, v)| k.strip_prefix("GIT_CONFIG_VALUE_").map(|i| (i, v)))
-                    .collect()
+                let mut map: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+                for &(k, v) in assigns {
+                    if let Some(i) = k.strip_prefix("GIT_CONFIG_VALUE_") {
+                        let entry = map.entry(i).or_default();
+                        if !entry.contains(&v) {
+                            entry.push(v);
+                        }
+                    }
+                }
+                map
             });
-            let matching_val = values.get(idx).copied();
-            if git_exec_key(value, matching_val) {
-                push_unique(matching_val.unwrap_or("").to_owned());
+            match values.get(idx) {
+                Some(vals) if !vals.is_empty() => {
+                    for &v in vals {
+                        if git_exec_key(value, Some(v)) && seen_borrowed.insert(v) {
+                            out.push(Cow::Borrowed(v));
+                        }
+                    }
+                }
+                _ => {
+                    if git_exec_key(value, None) && seen_borrowed.insert("") {
+                        out.push(Cow::Borrowed(""));
+                    }
+                }
             }
         }
     }
@@ -418,19 +453,29 @@ pub(crate) fn classify_commands(cmds: &[Vec<String>], fallback_subject: &str) ->
     if cmds.is_empty() {
         return C::unknown(fallback_subject);
     }
-    let unwrapped_all: Vec<Unwrapped<'_>> = cmds
+    let normalized: Vec<(Cow<'_, [String]>, bool)> = cmds
         .iter()
-        .map(|words| strip_wrappers_inner(words, true))
+        .map(|words| normalize_env_split(words))
         .collect();
-    let all_assigns: Vec<(&str, &str)> = cmds
+    let unwrapped_all: Vec<Unwrapped<'_>> = normalized
+        .iter()
+        .map(|(words, had_split)| {
+            let mut u = strip_wrappers_inner(words, true);
+            if *had_split {
+                u.has_floor = true;
+            }
+            u
+        })
+        .collect();
+    let all_assigns: Vec<(&str, &str)> = normalized
         .iter()
         .zip(&unwrapped_all)
-        .flat_map(|(words, u)| collect_env_assignments(words, u))
+        .flat_map(|((words, _), u)| collect_env_assignments(words, u))
         .collect();
-    let base = cmds
+    let base = normalized
         .iter()
         .zip(&unwrapped_all)
-        .map(|(words, u)| classify_base_unwrapped(words, u, &all_assigns))
+        .map(|((words, _), u)| classify_base_unwrapped(words, u, &all_assigns))
         .reduce(C::max)
         .unwrap_or_else(|| C::unknown(fallback_subject));
     let exec_env = exec_env_values(&all_assigns)
@@ -445,9 +490,13 @@ pub(crate) fn classify_commands(cmds: &[Vec<String>], fallback_subject: &str) ->
 }
 
 pub(crate) fn classify_simple(words: &[String]) -> C {
-    let unwrapped = strip_wrappers_inner(words, true);
-    let assigns = collect_env_assignments(words, &unwrapped);
-    let base = classify_base_unwrapped(words, &unwrapped, &assigns);
+    let (norm, had_split) = normalize_env_split(words);
+    let mut unwrapped = strip_wrappers_inner(&norm, true);
+    if had_split {
+        unwrapped.has_floor = true;
+    }
+    let assigns = collect_env_assignments(&norm, &unwrapped);
+    let base = classify_base_unwrapped(&norm, &unwrapped, &assigns);
     // Asignaciones que el programa va a ejecutar (`GIT_SSH_COMMAND='…'`, `export ...`, `LESSOPEN`, etc.).
     let exec_env = exec_env_values(&assigns)
         .into_iter()
@@ -465,45 +514,24 @@ fn classify_base_unwrapped(
     unwrapped: &Unwrapped<'_>,
     env_assigns: &[(&str, &str)],
 ) -> C {
-    let original = original_words.join(" ");
-    let mut split_worst = unwrapped
-        .env_split_cmds
-        .iter()
-        .map(|cmd| nested(cmd, ""))
-        .reduce(C::max);
-    if let (Some(last), false) = (unwrapped.env_split_cmds.last(), unwrapped.words.is_empty()) {
-        let combined = format!("{last} {}", unwrapped.words.join(" "));
-        let c = nested(&combined, "");
-        split_worst = Some(match split_worst {
-            Some(w) => w.max(c),
-            None => c,
-        });
-    }
-    let split_worst = split_worst.map(|c| fill_subject(c, &original));
     let Some(first) = unwrapped.words.first() else {
         // B3: si se quitó algún envoltorio o palabra clave con piso y no quedó nada, nunca es R0.
         // Solo palabras clave heredadas (`}`, `done`) o asignaciones puras: R0.
-        let base = if unwrapped.has_floor || unwrapped.stripped_wrapper {
+        let original = original_words.join(" ");
+        return if unwrapped.has_floor || unwrapped.stripped_wrapper {
             C::unknown(original)
         } else {
             C::new(R0, ReadOnly, original)
         };
-        return match split_worst {
-            Some(s) => base.max(s),
-            None => base,
-        };
     };
-    let mut result = classify_unwrapped(
+    let result = classify_unwrapped(
         first,
         &unwrapped.words[1..],
         &unwrapped.words.join(" "),
         env_assigns,
     );
-    if let Some(s) = split_worst {
-        result = result.max(s);
-    }
     if unwrapped.has_floor {
-        result.max(C::unknown(original))
+        result.max(C::unknown(original_words.join(" ")))
     } else {
         result
     }
@@ -964,14 +992,182 @@ pub(crate) fn short_group_valued_flag(flag: &str, valued_shorts: &[char]) -> Opt
     short_group_takes_next(flag, valued_shorts, &[])
 }
 
-/// Comprueba si el texto pasado a `env -S`/`--split-string` ya contiene el nombre del comando
-/// (una palabra que no empieza con `-` ni es una asignación `VAR=val`), en cuyo caso `env` deja
-/// de interpretar opciones propias y lo que sigue pasa al comando (R2).
-fn env_split_has_command(text: &str) -> bool {
-    simple_commands(text).iter().any(|cmd| {
-        cmd.iter()
-            .any(|w| !w.starts_with('-') && parse_assignment(w).is_none())
-    })
+/// Tope de pasadas de normalización para `env -S` / `--split-string` anidados.
+const MAX_ENV_SPLIT_PASSES: usize = 8;
+
+fn split_env_string(val: &str) -> Vec<String> {
+    if val.trim().is_empty() {
+        return Vec::new();
+    }
+    simple_commands(val).into_iter().flatten().collect()
+}
+
+/// Comprueba si las opciones de un `env` incluyen `-S` o `--split-string`.
+fn env_has_split_option(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        if !flag.starts_with('-') || flag == "-" || flag == "--" {
+            return false;
+        }
+        if flag == "--split-string" || flag.starts_with("--split-string=") {
+            return true;
+        }
+        if !flag.starts_with("--") && flag.len() > 1 {
+            let shorts = &flag[1..];
+            if let Some((idx, ch)) = shorts
+                .char_indices()
+                .find(|&(_, c)| matches!(c, 'u' | 'C' | 'a' | 'P' | 'S'))
+            {
+                if ch == 'S' {
+                    return true;
+                }
+                i += if idx + ch.len_utf8() == shorts.len() {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+        }
+        i += if matches!(flag, "--unset" | "--chdir" | "--argv0") {
+            2
+        } else {
+            1
+        };
+    }
+    false
+}
+
+/// Si `words` comienza con `env` (por el último componente de la ruta) y tiene `-S` o
+/// `--split-string` (separado, pegado o dentro de un grupo corto), reescribe la lista de palabras
+/// como hace `env`: opciones previas de `env`, palabras del texto partido y el resto de las
+/// palabras intactas (sin unir ni volver a partir). Consume `-S ''` repetidos en una pasada lineal.
+fn expand_leading_env_split(words: &[String]) -> Option<Vec<String>> {
+    let first = words.first()?;
+    if first.rsplit('/').next() != Some("env") {
+        return None;
+    }
+    let mut out: Option<Vec<String>> = None;
+    let mut i = 1;
+    while i < words.len() {
+        let flag = words[i].as_str();
+        if !flag.starts_with('-') || flag == "-" {
+            break;
+        }
+        if flag == "--" {
+            if let Some(buf) = out.as_mut() {
+                buf.extend_from_slice(&words[i..]);
+            }
+            return out;
+        }
+        if flag == "--split-string" {
+            let buf = out.get_or_insert_with(|| words[..i].to_vec());
+            let split_words = words
+                .get(i + 1)
+                .map(|v| split_env_string(v))
+                .unwrap_or_default();
+            i = (i + 2).min(words.len());
+            if !split_words.is_empty() {
+                buf.extend(split_words);
+                buf.extend_from_slice(&words[i..]);
+                return out;
+            }
+            continue;
+        }
+        if let Some(val) = flag.strip_prefix("--split-string=") {
+            let buf = out.get_or_insert_with(|| words[..i].to_vec());
+            let split_words = split_env_string(val);
+            i += 1;
+            if !split_words.is_empty() {
+                buf.extend(split_words);
+                buf.extend_from_slice(&words[i..]);
+                return out;
+            }
+            continue;
+        }
+        if !flag.starts_with("--") && flag.len() > 1 {
+            let shorts = &flag[1..];
+            if let Some((idx, ch)) = shorts
+                .char_indices()
+                .find(|&(_, c)| matches!(c, 'u' | 'C' | 'a' | 'P' | 'S'))
+            {
+                if ch == 'S' {
+                    let buf = out.get_or_insert_with(|| words[..i].to_vec());
+                    if idx > 0 {
+                        buf.push(format!("-{}", &shorts[..idx]));
+                    }
+                    let rest = &shorts[idx + 1..];
+                    let split_words = if rest.is_empty() {
+                        let w = words
+                            .get(i + 1)
+                            .map(|v| split_env_string(v))
+                            .unwrap_or_default();
+                        i = (i + 2).min(words.len());
+                        w
+                    } else {
+                        i += 1;
+                        split_env_string(rest)
+                    };
+                    if !split_words.is_empty() {
+                        buf.extend(split_words);
+                        buf.extend_from_slice(&words[i..]);
+                        return out;
+                    }
+                    continue;
+                }
+                let step = if idx + ch.len_utf8() == shorts.len() {
+                    2
+                } else {
+                    1
+                };
+                let next = (i + step).min(words.len());
+                if let Some(buf) = out.as_mut() {
+                    buf.extend_from_slice(&words[i..next]);
+                }
+                i = next;
+                continue;
+            }
+        }
+        let step = if matches!(flag, "--unset" | "--chdir" | "--argv0") {
+            2
+        } else {
+            1
+        };
+        let next = (i + step).min(words.len());
+        if let Some(buf) = out.as_mut() {
+            buf.extend_from_slice(&words[i..next]);
+        }
+        i = next;
+    }
+    if let Some(buf) = out.as_mut() {
+        buf.extend_from_slice(&words[i..]);
+    }
+    out
+}
+
+/// Normaliza `env -S` / `--split-string` en posición de envoltorio (también detrás de otros
+/// envoltorios o palabras clave) hasta `MAX_ENV_SPLIT_PASSES` pasadas (A). Devuelve las palabras
+/// normalizadas y `true` si hubo al menos una expansión.
+pub(crate) fn normalize_env_split(words: &[String]) -> (Cow<'_, [String]>, bool) {
+    if !words.iter().any(|w| w.rsplit('/').next() == Some("env")) {
+        return (Cow::Borrowed(words), false);
+    }
+    let mut current: Cow<'_, [String]> = Cow::Borrowed(words);
+    let mut expanded = false;
+    for _ in 0..MAX_ENV_SPLIT_PASSES {
+        let detail = strip_wrappers_scan(&current, false, true);
+        let prefix_len = current.len().saturating_sub(detail.words.len());
+        let Some(rewritten) = expand_leading_env_split(detail.words) else {
+            break;
+        };
+        let mut next = Vec::with_capacity(prefix_len + rewritten.len());
+        next.extend_from_slice(&current[..prefix_len]);
+        next.extend(rewritten);
+        current = Cow::Owned(next);
+        expanded = true;
+    }
+    (current, expanded)
 }
 
 pub(crate) fn strip_wrappers(words: &[String]) -> &[String] {
@@ -983,14 +1179,21 @@ pub(crate) fn strip_wrappers_detail(words: &[String]) -> Unwrapped<'_> {
 }
 
 /// Quita palabras clave de shell, asignaciones y envoltorios. Devuelve el resto, si aplica piso
-/// `R2 unknown`, si se quitó algún envoltorio, los comandos de `env -S`/`--split-string` y las
-/// asignaciones encontradas. Con `unwrap_command_lookup = true` (clasificador), `command -v`/`-V`
-/// se desenvuelve como en `main` (A2); con `false` (guarda), se conserva `command`.
+/// `R2 unknown`, si se quitó algún envoltorio y las asignaciones encontradas. Con
+/// `unwrap_command_lookup = true` (clasificador), `command -v`/`-V` se desenvuelve como en `main`
+/// (A2); con `false` (guarda), se conserva `command`.
 fn strip_wrappers_inner(words: &[String], unwrap_command_lookup: bool) -> Unwrapped<'_> {
+    strip_wrappers_scan(words, unwrap_command_lookup, false)
+}
+
+fn strip_wrappers_scan(
+    words: &[String],
+    unwrap_command_lookup: bool,
+    stop_before_env_split: bool,
+) -> Unwrapped<'_> {
     let mut i = 0;
     let mut has_floor = false;
     let mut stripped_wrapper = false;
-    let mut env_split_cmds = Vec::new();
     let mut env_assigns = Vec::new();
     while i < words.len() {
         let w = words[i].as_str();
@@ -1026,7 +1229,7 @@ fn strip_wrappers_inner(words: &[String], unwrap_command_lookup: bool) -> Unwrap
         if let Some(pair) = parse_assignment(w) {
             env_assigns.push(pair);
             i += 1;
-        } else if w == "command" {
+        } else if base == "command" {
             // `command -v` / `command -V` consulta el PATH sin ejecutar el argumento.
             let mut j = i + 1;
             let mut lookup = false;
@@ -1044,16 +1247,22 @@ fn strip_wrappers_inner(words: &[String], unwrap_command_lookup: bool) -> Unwrap
             if !unwrap_command_lookup && (lookup || j >= words.len()) {
                 break;
             }
+            if has_path {
+                has_floor = true;
+            }
             stripped_wrapper = true;
             i = j;
         } else if WRAPPERS.contains(&base) || (base == "env" && i + 1 < words.len()) {
+            if stop_before_env_split && base == "env" && env_has_split_option(&words[i + 1..]) {
+                break;
+            }
             stripped_wrapper = true;
             if FLOOR_WRAPPERS.contains(&base) || (has_path && base != "env") {
                 has_floor = true;
             }
             i += 1;
             let mut has_cpu_or_pid = false;
-            // Opciones del envoltorio (`sudo -u x`, `nice -n 5`, `xargs -0`, `env -S`, etc.).
+            // Opciones del envoltorio (`sudo -u x`, `nice -n 5`, `xargs -0`, `time -o f`, etc.).
             while i < words.len() && words[i].starts_with('-') {
                 let flag = words[i].as_str();
                 if flag == "--" {
@@ -1063,25 +1272,12 @@ fn strip_wrappers_inner(words: &[String], unwrap_command_lookup: bool) -> Unwrap
                 if base == "env" {
                     if flag == "--split-string" {
                         has_floor = true;
-                        let mut stop = false;
-                        if let Some(val) = words.get(i + 1) {
-                            stop = env_split_has_command(val);
-                            env_split_cmds.push(val.clone());
-                        }
                         i += 2;
-                        if stop {
-                            break;
-                        }
                         continue;
                     }
-                    if let Some(val) = flag.strip_prefix("--split-string=") {
+                    if flag.starts_with("--split-string=") {
                         has_floor = true;
-                        let stop = env_split_has_command(val);
-                        env_split_cmds.push(val.to_owned());
                         i += 1;
-                        if stop {
-                            break;
-                        }
                         continue;
                     }
                     if flag.starts_with('-') && !flag.starts_with("--") && flag.len() > 1 {
@@ -1090,27 +1286,12 @@ fn strip_wrappers_inner(words: &[String], unwrap_command_lookup: bool) -> Unwrap
                             .char_indices()
                             .find(|&(_, c)| matches!(c, 'u' | 'C' | 'a' | 'P' | 'S'))
                         {
+                            let at_end = idx + ch.len_utf8() == shorts.len();
                             if ch == 'S' {
                                 has_floor = true;
-                                let rest = &shorts[idx + 1..];
-                                let mut stop = false;
-                                if rest.is_empty() {
-                                    if let Some(val) = words.get(i + 1) {
-                                        stop = env_split_has_command(val);
-                                        env_split_cmds.push(val.clone());
-                                    }
-                                    i += 2;
-                                } else {
-                                    stop = env_split_has_command(rest);
-                                    env_split_cmds.push(rest.to_owned());
-                                    i += 1;
-                                }
-                                if stop {
-                                    break;
-                                }
+                                i += if at_end { 2 } else { 1 };
                                 continue;
                             }
-                            let at_end = idx + ch.len_utf8() == shorts.len();
                             if at_end {
                                 if !matches!(flag, "-u" | "-P") {
                                     has_floor = true;
@@ -1193,6 +1374,12 @@ fn strip_wrappers_inner(words: &[String], unwrap_command_lookup: bool) -> Unwrap
                         false,
                     ),
                     "prlimit" => (matches!(flag, "-p" | "--pid" | "-o" | "--output"), false),
+                    "time" => {
+                        // B: opciones con valor obligatorio de GNU `time`.
+                        let tv = matches!(flag, "--output" | "--format")
+                            || short_group_valued_flag(flag, &['o', 'f']).is_some();
+                        (tv, tv != old_valued)
+                    }
                     "exec" => {
                         let tv = short_group_valued_flag(flag, &['a']).is_some();
                         (tv, tv != old_valued)
@@ -1288,7 +1475,6 @@ fn strip_wrappers_inner(words: &[String], unwrap_command_lookup: bool) -> Unwrap
         words: &words[i.min(words.len())..],
         has_floor,
         stripped_wrapper,
-        env_split_cmds,
         env_assigns,
     }
 }
@@ -2656,17 +2842,26 @@ const GIT_EXEC_KEYS: &[&str] = &[
     "receive.procreceiverefs",
 ];
 
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
 pub(crate) fn git_exec_key(key: &str, value: Option<&str>) -> bool {
-    let key = key.to_ascii_lowercase();
-    GIT_EXEC_KEYS.contains(&key.as_str())
-        || key.starts_with("filter.")
-        || key.starts_with("pager.")
-        || key.starts_with("credential.")
-        || key.ends_with(".textconv")
-        || key.ends_with(".command")
-        || key.ends_with(".driver")
-        || key.ends_with(".cmd")
-        || (key.starts_with("alias.") && value.is_none_or(|v| v.trim_start().starts_with('!')))
+    GIT_EXEC_KEYS.iter().any(|k| key.eq_ignore_ascii_case(k))
+        || starts_with_ignore_ascii_case(key, "filter.")
+        || starts_with_ignore_ascii_case(key, "pager.")
+        || starts_with_ignore_ascii_case(key, "credential.")
+        || ends_with_ignore_ascii_case(key, ".textconv")
+        || ends_with_ignore_ascii_case(key, ".command")
+        || ends_with_ignore_ascii_case(key, ".driver")
+        || ends_with_ignore_ascii_case(key, ".cmd")
+        || (starts_with_ignore_ascii_case(key, "alias.")
+            && value.is_none_or(|v| v.trim_start().starts_with('!')))
 }
 
 /// Entrada ejecutable de configuración de `git` (`-c`, `-c<clave>=<valor>`, `--config-env`, `config`).
@@ -2679,6 +2874,8 @@ pub(crate) enum GitExecEntry<'a> {
 
 pub(crate) fn git_exec_entries<'a>(args: &[&'a str]) -> Vec<GitExecEntry<'a>> {
     let mut out = Vec::new();
+    let mut seen_vals: HashSet<&'a str> = HashSet::new();
+    let mut seen_vars: HashSet<&'a str> = HashSet::new();
     let mut i = 0;
     while i < args.len() {
         let a = args[i];
@@ -2686,6 +2883,7 @@ pub(crate) fn git_exec_entries<'a>(args: &[&'a str]) -> Vec<GitExecEntry<'a>> {
             if let Some(&kv) = args.get(i + 1)
                 && let Some((key, value)) = kv.split_once('=')
                 && git_exec_key(key, Some(value))
+                && seen_vals.insert(value)
             {
                 out.push(GitExecEntry::Value(value.to_owned()));
             }
@@ -2695,21 +2893,26 @@ pub(crate) fn git_exec_entries<'a>(args: &[&'a str]) -> Vec<GitExecEntry<'a>> {
         if let Some(kv) = a.strip_prefix("-c").filter(|s| !s.is_empty())
             && let Some((key, value)) = kv.split_once('=')
             && git_exec_key(key, Some(value))
+            && seen_vals.insert(value)
         {
             out.push(GitExecEntry::Value(value.to_owned()));
         } else if a == "--config-env" {
             if let Some(&spec) = args.get(i + 1)
                 && let Some((key, envvar)) = spec.split_once('=')
+                && !seen_vars.contains(envvar)
                 && git_exec_key(key, None)
             {
+                seen_vars.insert(envvar);
                 out.push(GitExecEntry::EnvVar(envvar));
             }
             i += 2;
             continue;
         } else if let Some(spec) = a.strip_prefix("--config-env=")
             && let Some((key, envvar)) = spec.split_once('=')
+            && !seen_vars.contains(envvar)
             && git_exec_key(key, None)
         {
+            seen_vars.insert(envvar);
             out.push(GitExecEntry::EnvVar(envvar));
         }
         i += 1;
@@ -2752,17 +2955,38 @@ pub(crate) fn git_exec_entries<'a>(args: &[&'a str]) -> Vec<GitExecEntry<'a>> {
 
 /// `git config <clave> <valor>`, `git -c clave=valor` (separado o pegado) y `git --config-env`
 /// sobre claves que ejecutan comandos: el valor se clasifica como código opaco (R2 `unknown` como
-/// mínimo, R3 si lo es).
+/// mínimo, R3 si lo es). Para `--config-env`, se evalúan todos los valores asignados a la variable
+/// en el texto y vale el peor (C, D).
 fn git_exec_config(args: &[&str], env_assigns: &[(&str, &str)], subject: &str) -> Option<C> {
-    git_exec_entries(args)
+    let entries = git_exec_entries(args);
+    if entries.is_empty() {
+        return None;
+    }
+    let mut assign_map: Option<HashMap<&str, Vec<&str>>> = None;
+    entries
         .into_iter()
         .map(|entry| match entry {
-            GitExecEntry::Value(val) => opaque(&val, ""),
-            GitExecEntry::EnvVar(var) => env_assigns
-                .iter()
-                .rev()
-                .find(|(k, _)| *k == var)
-                .map_or_else(|| C::unknown(""), |(_, v)| opaque(v, "")),
+            GitExecEntry::Value(val) => opaque_env_value(&val, ""),
+            GitExecEntry::EnvVar(var) => {
+                let map = assign_map.get_or_insert_with(|| {
+                    let mut m: HashMap<&str, Vec<&str>> = HashMap::new();
+                    for &(k, v) in env_assigns {
+                        let vals = m.entry(k).or_default();
+                        if !vals.contains(&v) {
+                            vals.push(v);
+                        }
+                    }
+                    m
+                });
+                match map.get(var) {
+                    Some(vals) if !vals.is_empty() => vals
+                        .iter()
+                        .map(|v| opaque_env_value(v, ""))
+                        .reduce(C::max)
+                        .unwrap_or_else(|| C::unknown("")),
+                    _ => C::unknown(""),
+                }
+            }
         })
         .reduce(C::max)
         .map(|c| fill_subject(c, subject))
@@ -3076,7 +3300,7 @@ fn sed(args: &[&str], subject: &str) -> C {
         .into_iter()
         .flat_map(|script| sed_effects(&script))
         .map(|effect| match effect {
-            SedEffect::Executes(text) => opaque(&text, ""),
+            SedEffect::Executes(text) => opaque_env_value(&text, ""),
             SedEffect::WritesOutside => C::unknown(""),
         })
         .reduce(C::max)

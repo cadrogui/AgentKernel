@@ -20,7 +20,9 @@
 //! Decide sobre `Bash` y `Monitor` (los dos corren un comando de shell).
 //! Es una lista negra: reduce el riesgo, no lo elimina (p. ej. `x=aws; $x iam …`).
 
-use crate::rules::{classify_simple, r3_pattern, strip_wrappers, strip_wrappers_detail};
+use std::borrow::Cow;
+
+use crate::rules::{classify_simple, normalize_env_split, r3_pattern, strip_wrappers};
 use crate::shell::simple_commands;
 use ak_domain::RiskClass;
 
@@ -43,7 +45,11 @@ pub enum HostVerdict {
 
 /// Decide sobre un comando completo, tal como lo pidió el agente.
 pub fn check_command(command: &str) -> HostVerdict {
-    let commands = simple_commands(command);
+    let raw_commands = simple_commands(command);
+    let commands: Vec<Cow<'_, [String]>> = raw_commands
+        .iter()
+        .map(|w| normalize_env_split(w).0)
+        .collect();
     if let [only] = commands.as_slice()
         && container(only) == Some(Container::Disposable)
     {
@@ -54,21 +60,7 @@ pub fn check_command(command: &str) -> HostVerdict {
     }
     let mut unknown_text = Vec::new();
     for words in &commands {
-        // `env -S "…"` / `env -S'…'` / `--split-string=…`: se revisa cada comando partido y
-        // también combinado con el resto de palabras (R2).
-        let detail = strip_wrappers_detail(words);
-        let unwrapped = detail.words;
-        for split_cmd in &detail.env_split_cmds {
-            if let HostVerdict::Deny(reason) = check_command(split_cmd) {
-                return HostVerdict::Deny(reason);
-            }
-        }
-        if let (Some(last), false) = (detail.env_split_cmds.last(), unwrapped.is_empty()) {
-            let combined = format!("{last} {}", unwrapped.join(" "));
-            if let HostVerdict::Deny(reason) = check_command(&combined) {
-                return HostVerdict::Deny(reason);
-            }
-        }
+        let unwrapped = strip_wrappers(words);
         if unwrapped
             .first()
             .is_some_and(|w| w.contains(char::is_whitespace))
@@ -137,7 +129,8 @@ fn xargs_recursive_rm(words: &[String], unwrapped: &[String]) -> Option<String> 
 /// `aws`/`gcloud`/`az`/`kubectl` en posición de comando (también tras `sudo`, `env`, `xargs`
 /// o dentro de `bash -c '…'`), salvo `--version`/`version`/`help`/`--help`.
 fn cloud_tool(words: &[String]) -> Option<String> {
-    let words = strip_wrappers(words);
+    let (norm, _) = normalize_env_split(words);
+    let words = strip_wrappers(&norm);
     let first = words.first()?;
     let program = first.rsplit('/').next().unwrap_or(first);
     let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
@@ -300,7 +293,8 @@ fn download_and_execute(command: &str) -> Option<String> {
             if lower.contains(&needle) || lower.contains(&spaced) {
                 // Una sustitución con la descarga como argumento de algo que ejecuta.
                 let executes = simple_commands(command).iter().any(|words| {
-                    let words = strip_wrappers(words);
+                    let (norm, _) = normalize_env_split(words);
+                    let words = strip_wrappers(&norm);
                     words.first().is_some_and(|w| {
                         let p = w.rsplit('/').next().unwrap_or(w).to_ascii_lowercase();
                         PIPE_EXECUTORS.contains(&p.as_str())
@@ -319,7 +313,8 @@ fn download_and_execute(command: &str) -> Option<String> {
 fn first_program(stage: &str) -> Option<String> {
     let commands = simple_commands(stage);
     let words = commands.first()?;
-    let words = strip_wrappers(words);
+    let (norm, _) = normalize_env_split(words);
+    let words = strip_wrappers(&norm);
     let first = words.first()?;
     Some(first.rsplit('/').next().unwrap_or(first).to_owned())
 }

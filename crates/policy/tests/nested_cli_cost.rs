@@ -44,6 +44,7 @@ fn measure_bounded<T>(mut f: impl FnMut() -> T) -> (T, Duration) {
             break;
         }
     }
+    println!("  measured: {best:?} (limit: {MAX_EVAL_DURATION:?})");
     (last.expect("al menos una medición"), best)
 }
 
@@ -277,6 +278,55 @@ fn many_exec_env_vars_stay_linear_and_within_budget() {
     assert!(
         elapsed <= MAX_EVAL_DURATION,
         "110k ENV=1 tardó {:?} (tope {:?})",
+        elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert_ne!(decision.reason, "nested_cli");
+    assert_eq!(class.class, RiskClass::R2);
+}
+
+/// D1a (T-22b ronda 3): 180.000 `-ea` en `rg` no pueden volverse cuadráticos al comprobar
+/// índices que no son rutas en `nested_cli`.
+#[test]
+fn many_rg_short_e_flags_stay_linear_and_within_budget() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let flags = "-ea ".repeat(180_000);
+    let command = format!("rg {flags}x");
+    let input = serde_json::json!({ "command": command });
+
+    let ((class, decision), elapsed) = measure_bounded(|| {
+        engine
+            .evaluate_tool("Bash", &input, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        elapsed <= MAX_EVAL_DURATION,
+        "180k rg -ea tardó {:?} (tope {:?})",
+        elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert_ne!(decision.reason, "nested_cli");
+    assert_eq!(class.class, RiskClass::R0);
+}
+
+/// D1b (T-22b ronda 3): 50.000 `A=1;` seguidos de 15.000 `--config-env=core.sshCommand=X` no
+/// pueden volverse cuadráticos ni en el clasificador ni en `nested_cli`.
+#[test]
+fn many_assigns_with_many_git_config_env_stay_linear_and_within_budget() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let assigns = "A=1; ".repeat(50_000);
+    let flags = "--config-env=core.sshCommand=X ".repeat(15_000);
+    let command = format!("{assigns}git {flags}status");
+    let input = serde_json::json!({ "command": command });
+
+    let ((class, decision), elapsed) = measure_bounded(|| {
+        engine
+            .evaluate_tool("Bash", &input, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        elapsed <= MAX_EVAL_DURATION,
+        "50k A=1 + 15k git --config-env tardó {:?} (tope {:?})",
         elapsed,
         MAX_EVAL_DURATION
     );
