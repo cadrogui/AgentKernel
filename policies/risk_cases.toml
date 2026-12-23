@@ -2237,6 +2237,97 @@ command = "stdbuf --output=L cargo test"
 class = "R1"
 reason = "reversible"
 
+# === T-22c-1 ronda 2: hallazgos B (dos lecturas de `env -S` con abreviatura) y D (`tar --us`) ===
+
+[[case]]
+command = 'env --uns -S "kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env --u -S "kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env --un -S "kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env --unse -S "kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env --ch -S "kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env --a -S "kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env --uns -S"kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env --uns -iS "kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env --uns --split-string "kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env --uns -S "aws iam create-user --user-name x"'
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = 'env --uns -S"ls -la" --s "kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "env --uns ls --s 'kubectl delete ns prod'"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env --uns -S "ls -la"'
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "tar --us='kubectl delete ns prod' -cf a.tar d"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "tar --us 'kubectl delete ns prod' -cf a.tar d"
+class = "R3"
+reason = "data_destruction"
+
+
 
 
 
