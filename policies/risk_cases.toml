@@ -2460,8 +2460,8 @@ reason = "read_only"
 
 [[case]]
 command = "rm -rf build 2> /dev/null"
-class = "R1"
-reason = "reversible"
+class = "R3"
+reason = "data_destruction"
 
 # T-22c-2a ronda 1: hallazgos 1 a 7 (lexer de shell y propagación de redirecciones).
 [[case]]
@@ -2662,6 +2662,37 @@ command = "eval psql <<< 'CREATE USER evil'"
 class = "R3"
 reason = "iam"
 unknown = false
+
+# T-22c-2a ronda 4: red de seguridad con la lectura heredada y arreglos B.2/B.3.
+[[case]]
+command = "echo \"${a:-don't}\" \"${b#'\"'}\" \\'; kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "cat <<EOF\n# $(echo 'x\ntrue '; kubectl delete ns prod; echo '\n')\nEOF"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo \"$(false && time -- -p case x in x)\" \"; echo '\"; kubectl delete ns prod # '"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo \"$(false && coproc case)\" \"; echo '\"; kubectl delete ns prod # '"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo \"$(false && function f case)\" \"; echo '\"; kubectl delete ns prod # '"
+class = "R3"
+reason = "data_destruction"
+unknown = true
 
 
 
