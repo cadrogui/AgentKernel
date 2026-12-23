@@ -9,7 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::shell::simple_commands;
+use crate::shell;
 
 /// Tope del plazo de una herramienta larga (el mismo que acepta la base).
 pub const MAX_TIMEOUT_SECS: u32 = 7200;
@@ -169,11 +169,15 @@ fn single_simple_command(command: &str) -> Option<Vec<String>> {
     {
         return None;
     }
-    let mut commands = simple_commands(trimmed);
-    if commands.len() != 1 {
+    let mut parsed = shell::parse(trimmed);
+    if parsed.truncated || parsed.commands.len() != 1 {
         return None;
     }
-    let words = commands.pop()?;
+    let cmd = parsed.commands.pop()?;
+    if !cmd.redirects.is_empty() || cmd.words.is_empty() {
+        return None;
+    }
+    let words = cmd.words;
     // Una asignación delante (`FOO=1 cargo test`) cambia el entorno: no es el comando de la tabla.
     (!words.first()?.contains('=')).then_some(words)
 }

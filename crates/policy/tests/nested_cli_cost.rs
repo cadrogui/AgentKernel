@@ -1065,3 +1065,117 @@ fn linear_interpreters_heredocs_assigns_and_pipes_never_exhaust_budget() {
         );
     }
 }
+
+/// T-22c-2a: pruebas de costo del lexer nuevo en `classify_command`, `evaluate_tool` y
+/// `host_guard::check_command` (hasta 100 KiB bajo `DEADLINE / 5`, 1 MiB bajo `DEADLINE`).
+#[test]
+fn t22c2a_lexer_cost_and_depth_limits_stay_linear() {
+    use ak_policy::host_guard::HostVerdict;
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+
+    // 1. `$(` anidado 100.000 veces: nunca desborda la pila y falla cerrado en los tres motores.
+    let deep_sub = format!("{}echo hi{}", "$(".repeat(100_000), ")".repeat(100_000));
+    let deep_input = serde_json::json!({ "command": deep_sub });
+    let (class, class_elapsed) = measure_bounded_limit(DEADLINE, || {
+        engine
+            .classify_tool("Bash", &deep_input, Some("/workspace"))
+            .unwrap()
+    });
+    assert!(
+        class_elapsed <= DEADLINE,
+        "100k nested $( classify tardó {class_elapsed:?}"
+    );
+    assert_eq!(
+        (class.class, class.reason),
+        (RiskClass::R3, RiskReason::Unknown)
+    );
+    let ((eval_class, decision), eval_elapsed) = measure_bounded_limit(DEADLINE, || {
+        engine
+            .evaluate_tool("Bash", &deep_input, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        eval_elapsed <= DEADLINE,
+        "100k nested $( evaluate tardó {eval_elapsed:?}"
+    );
+    assert_eq!(
+        (eval_class.class, eval_class.reason, decision.decision),
+        (RiskClass::R3, RiskReason::Secrets, Verdict::Deny)
+    );
+    let (host_verdict, host_elapsed) =
+        measure_bounded_limit(DEADLINE, || ak_policy::host_guard::check_command(&deep_sub));
+    assert!(
+        host_elapsed <= DEADLINE,
+        "100k nested $( host_guard tardó {host_elapsed:?}"
+    );
+    assert!(matches!(host_verdict, HostVerdict::Deny(_)));
+
+    // 2. Comillas invertidas repetidas (100 KiB bajo DEADLINE/5).
+    let backticks = "`a` ".repeat(25_000);
+    assert_linear_matches_main(
+        &engine,
+        "backticks 100KiB",
+        &backticks,
+        MAX_EVAL_DURATION,
+        RiskClass::R2,
+        RiskReason::Unknown,
+        Verdict::Allow,
+        HostVerdict::Allow,
+    );
+
+    // 3. Here-doc de 1 MiB.
+    let hd_1m = format!("cat <<'EOF'\n{}EOF\n", "echo ok\n".repeat(131_072));
+    assert_linear_matches_main(
+        &engine,
+        "heredoc 1MiB",
+        &hd_1m,
+        DEADLINE,
+        RiskClass::R2,
+        RiskReason::Unknown,
+        Verdict::Allow,
+        HostVerdict::Allow,
+    );
+
+    // 4. 1 MiB de comentarios.
+    let comments_1m = "# comentario largo de prueba 0123456789\n".repeat(26_214);
+    assert_linear_matches_main(
+        &engine,
+        "comments 1MiB",
+        &comments_1m,
+        DEADLINE,
+        RiskClass::R2,
+        RiskReason::Unknown,
+        Verdict::Allow,
+        HostVerdict::Allow,
+    );
+
+    // 5. Una comilla sin cerrar de 1 MiB.
+    let mut unclosed_1m = String::with_capacity(1024 * 1024 + 16);
+    unclosed_1m.push_str("echo '");
+    for _ in 0..(1024 * 1024) {
+        unclosed_1m.push('a');
+    }
+    assert_linear_matches_main(
+        &engine,
+        "unclosed quote 1MiB",
+        &unclosed_1m,
+        DEADLINE,
+        RiskClass::R0,
+        RiskReason::ReadOnly,
+        Verdict::Allow,
+        HostVerdict::Allow,
+    );
+
+    // 6. Miles de redirecciones (100 KiB bajo DEADLINE/5).
+    let redirects_100k = format!("ls {}", ">/dev/null ".repeat(10_000));
+    assert_linear_matches_main(
+        &engine,
+        "10k redirects 100KiB",
+        &redirects_100k,
+        MAX_EVAL_DURATION,
+        RiskClass::R0,
+        RiskReason::ReadOnly,
+        Verdict::Allow,
+        HostVerdict::Allow,
+    );
+}

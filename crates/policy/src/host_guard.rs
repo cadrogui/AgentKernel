@@ -21,14 +21,16 @@
 //! Es una lista negra: reduce el riesgo, no lo elimina (p. ej. `x=aws; $x iam …`).
 
 use crate::rules::{
-    ClassifyCtx, EnvSplitReadings, classify_simple_ctx, normalize_env_split_readings, r3_pattern,
+    ClassifyCtx, EnvSplitReadings, classify_command_ctx, normalize_env_split_readings, r3_pattern,
     strip_wrappers_detail, strip_wrappers_detail_readings, tar_exec_commands, words_byte_len,
 };
-use crate::shell::simple_commands;
+use crate::shell::{self, Parsed, Redirect, SimpleCommand, TRUNCATED_SENTINEL, Terminator};
 use ak_domain::RiskClass;
 
 const ENV_SPLIT_EXHAUSTED_REASON: &str =
     "demasiados `env -S` anidados; la guarda falla cerrado en el host";
+const LEXER_TRUNCATED_REASON: &str =
+    "demasiadas sustituciones o anidaciones del shell; la guarda falla cerrado en el host";
 const MAX_NESTED_DEPTH: usize = 6;
 const NESTED_DEPTH_EXHAUSTED_REASON: &str =
     "demasiados comandos anidados; la guarda falla cerrado en el host";
@@ -101,28 +103,33 @@ fn check_command_depth(
     {
         return HostVerdict::Deny(BUDGET_EXHAUSTED_REASON.to_owned());
     }
-    let raw_commands = simple_commands(command);
-    let norms: Vec<EnvSplitReadings> = raw_commands
+    let parsed = shell::parse(command);
+    if parsed.truncated {
+        return HostVerdict::Deny(LEXER_TRUNCATED_REASON.to_owned());
+    }
+    let norms: Vec<EnvSplitReadings> = parsed
+        .commands
         .iter()
-        .map(|w| normalize_env_split_readings(w, false))
+        .map(|cmd| normalize_env_split_readings(&cmd.words, false))
         .collect();
     if norms.iter().any(|n| n.exhausted) {
         return HostVerdict::Deny(ENV_SPLIT_EXHAUSTED_REASON.to_owned());
     }
-    if let [only] = raw_commands.as_slice()
+    if let [only] = parsed.commands.as_slice()
         && norms[0].expanded.is_empty()
-        && container(only) == Some(Container::Disposable)
+        && container(&only.words) == Some(Container::Disposable)
     {
         return HostVerdict::Allow;
     }
-    if let Some(reason) = download_and_execute(command) {
+    if let Some(reason) = download_and_execute(command, &parsed) {
         return HostVerdict::Deny(reason);
     }
     let mut unknown_text = Vec::new();
-    for (raw, norm) in raw_commands.iter().zip(&norms) {
+    for (cmd, norm) in parsed.commands.iter().zip(&norms) {
         let any_expanded = !norm.expanded.is_empty();
         if let Some(reason) = check_single_reading(
-            raw,
+            &cmd.words,
+            &cmd.redirects,
             any_expanded,
             depth,
             budget,
@@ -132,9 +139,15 @@ fn check_command_depth(
             return HostVerdict::Deny(reason);
         }
         for exp in &norm.expanded {
-            if let Some(reason) =
-                check_single_reading(exp, true, depth, budget, classify_ctx, &mut unknown_text)
-            {
+            if let Some(reason) = check_single_reading(
+                exp,
+                &cmd.redirects,
+                true,
+                depth,
+                budget,
+                classify_ctx,
+                &mut unknown_text,
+            ) {
                 return HostVerdict::Deny(reason);
             }
         }
@@ -154,12 +167,16 @@ fn check_command_depth(
 
 fn check_single_reading(
     words: &[String],
+    redirects: &[Redirect],
     force_unknown_text: bool,
     depth: usize,
     budget: &mut HostBudget,
     classify_ctx: &mut ClassifyCtx,
     unknown_text: &mut Vec<String>,
 ) -> Option<String> {
+    if words.first().map(String::as_str) == Some(TRUNCATED_SENTINEL) {
+        return Some(LEXER_TRUNCATED_REASON.to_owned());
+    }
     if classify_ctx.is_exhausted()
         || !budget.consume(HOST_CALL_COST.saturating_add(words_byte_len(words)))
     {
@@ -186,15 +203,27 @@ fn check_single_reading(
         return Some(reason);
     }
     // Un script entre comillas (`sh -c "curl … | sh"`, también dentro de un contenedor
-    // con red) se revisa como texto.
+    // con red, o en `--flag="curl … | sh"`) o en un destino/here-string se revisa como texto (D2.4).
     if let Some(reason) = words
         .iter()
+        .chain(
+            redirects
+                .iter()
+                .filter(|r| !r.is_fd_dup())
+                .map(|r| &r.target),
+        )
         .filter(|w| w.contains(char::is_whitespace))
-        .find_map(|w| download_and_execute(w))
+        .find_map(|w| {
+            download_and_execute_text(w).or_else(|| {
+                w.split_once('=')
+                    .filter(|(lhs, rhs)| lhs.starts_with('-') && rhs.contains(char::is_whitespace))
+                    .and_then(|(_, rhs)| download_and_execute_text(rhs))
+            })
+        })
     {
         return Some(reason);
     }
-    let class = classify_simple_ctx(words, classify_ctx);
+    let class = classify_command_ctx(words, redirects, classify_ctx);
     if classify_ctx.is_exhausted() {
         return Some(BUDGET_EXHAUSTED_REASON.to_owned());
     }
@@ -207,6 +236,11 @@ fn check_single_reading(
     }
     if class.unknown || force_unknown_text {
         unknown_text.push(words.join(" "));
+        for r in redirects {
+            if !r.is_fd_dup() && !r.target.is_empty() {
+                unknown_text.push(r.target.clone());
+            }
+        }
     }
     None
 }
@@ -273,16 +307,26 @@ fn cloud_tool_unwrapped(words: &[String], depth: usize, budget: &mut HostBudget)
                 .map(|s| (*s).to_owned()),
         };
         return inline.and_then(|text| {
-            simple_commands(&text)
+            let parsed = shell::parse(&text);
+            if parsed.truncated {
+                return Some(LEXER_TRUNCATED_REASON.to_owned());
+            }
+            parsed
+                .commands
                 .iter()
-                .find_map(|inner| cloud_tool(inner, depth + 1, budget))
+                .find_map(|inner| cloud_tool(&inner.words, depth + 1, budget))
         });
     }
     if program == "tar" {
         return tar_exec_commands(&args).into_iter().find_map(|cmd| {
-            simple_commands(cmd)
+            let parsed = shell::parse(cmd);
+            if parsed.truncated {
+                return Some(LEXER_TRUNCATED_REASON.to_owned());
+            }
+            parsed
+                .commands
                 .iter()
-                .find_map(|inner| cloud_tool(inner, depth + 1, budget))
+                .find_map(|inner| cloud_tool(&inner.words, depth + 1, budget))
         });
     }
     if !CLOUD_TOOLS.contains(&program) {
@@ -404,8 +448,18 @@ fn normalized_project(name: &str) -> String {
 /// Proyecto de compose del Postgres compartido (5433): nunca se baja con `down -v`.
 const SHARED_COMPOSE_PROJECT: &str = "agentkernel";
 
+fn download_and_execute_text(command: &str) -> Option<String> {
+    let parsed = shell::parse(command);
+    if parsed.truncated {
+        return Some(LEXER_TRUNCATED_REASON.to_owned());
+    }
+    download_and_execute(command, &parsed)
+}
+
 /// Descargar y ejecutar en un paso: `curl … | sh`, `sh <(curl …)`, `bash -c "$(wget …)"`.
-fn download_and_execute(command: &str) -> Option<String> {
+/// Usa los tramos de tubería de [`shell::parse`] para respetar continuaciones de línea (D12.2)
+/// y también revisa sustituciones dentro de redirecciones/here-strings (D2.4).
+fn download_and_execute(command: &str, parsed: &Parsed) -> Option<String> {
     let reason = || {
         Some(
             "descargar y ejecutar (curl/wget hacia un shell o intérprete) está bloqueado en el \
@@ -413,55 +467,73 @@ fn download_and_execute(command: &str) -> Option<String> {
                 .to_owned(),
         )
     };
-    for line in command.lines() {
-        let stages: Vec<&str> = line.split('|').filter(|s| !s.is_empty()).collect();
-        let mut stage_progs: Vec<Vec<String>> = Vec::with_capacity(stages.len());
-        for s in &stages {
-            let (progs, exhausted) = stage_programs(s);
-            if exhausted {
-                return Some(ENV_SPLIT_EXHAUSTED_REASON.to_owned());
-            }
-            stage_progs.push(progs);
+    let mut stage_progs: Vec<Vec<String>> = Vec::new();
+    for cmd in &parsed.commands {
+        let (progs, exhausted) = stage_programs(cmd);
+        if exhausted {
+            return Some(ENV_SPLIT_EXHAUSTED_REASON.to_owned());
         }
-        if let Some(first_download) = stage_progs
-            .iter()
-            .position(|progs| progs.iter().any(|p| DOWNLOADERS.contains(&p.as_str())))
-            && stage_progs[first_download + 1..]
+        stage_progs.push(progs);
+        if !matches!(cmd.terminator, Terminator::Pipe | Terminator::PipeAnd) {
+            if let Some(first_download) = stage_progs
                 .iter()
-                .any(|progs| progs.iter().any(|p| PIPE_EXECUTORS.contains(&p.as_str())))
-        {
-            return reason();
+                .position(|progs| progs.iter().any(|p| DOWNLOADERS.contains(&p.as_str())))
+                && stage_progs[first_download + 1..]
+                    .iter()
+                    .any(|progs| progs.iter().any(|p| PIPE_EXECUTORS.contains(&p.as_str())))
+            {
+                return reason();
+            }
+            stage_progs.clear();
         }
     }
-    let lower = command.to_ascii_lowercase();
+    if !stage_progs.is_empty()
+        && let Some(first_download) = stage_progs
+            .iter()
+            .position(|progs| progs.iter().any(|p| DOWNLOADERS.contains(&p.as_str())))
+        && stage_progs[first_download + 1..]
+            .iter()
+            .any(|progs| progs.iter().any(|p| PIPE_EXECUTORS.contains(&p.as_str())))
+    {
+        return reason();
+    }
+    let normalized = command.replace("\\\n", "");
+    let lower = normalized.to_ascii_lowercase();
     for downloader in DOWNLOADERS {
         for opener in ["<(", "$(", "`"] {
             let needle = format!("{opener}{downloader}");
             let spaced = format!("{opener} {downloader}");
             if lower.contains(&needle) || lower.contains(&spaced) {
-                // Una sustitución con la descarga como argumento de algo que ejecuta.
-                let is_exec = |words: &[String]| {
+                // Una sustitución con la descarga como argumento o redirección de algo que ejecuta.
+                let is_exec = |words: &[String], redirects: &[Redirect]| {
+                    let has_sub_redirect = redirects.iter().any(|r| r.target.contains("$(...)"));
                     let (u0, u1) = strip_wrappers_detail_readings(words);
                     [Some(&u0), u1.as_ref()].into_iter().flatten().any(|u| {
                         u.words.first().is_some_and(|w| {
                             let p = w.rsplit('/').next().unwrap_or(w).to_ascii_lowercase();
                             PIPE_EXECUTORS.contains(&p.as_str())
-                        }) && u.words.iter().any(|w| w.contains("$(...)"))
+                        }) && (has_sub_redirect || u.words.iter().any(|w| w.contains("$(...)")))
                     })
                 };
                 let mut executes = false;
-                for words in &simple_commands(command) {
-                    let norm = normalize_env_split_readings(words, false);
+                for cmd in &parsed.commands {
+                    let norm = normalize_env_split_readings(&cmd.words, false);
                     if norm.exhausted {
                         return Some(ENV_SPLIT_EXHAUSTED_REASON.to_owned());
                     }
-                    if is_exec(words) || norm.expanded.iter().any(|exp| is_exec(exp)) {
+                    if is_exec(&cmd.words, &cmd.redirects)
+                        || norm.expanded.iter().any(|exp| is_exec(exp, &cmd.redirects))
+                    {
                         executes = true;
                         break;
                     }
                 }
                 if !executes {
-                    executes = simple_commands(&lower).iter().any(|w| is_exec(w));
+                    executes = parsed.commands.iter().any(|cmd| {
+                        let lower_words: Vec<String> =
+                            cmd.words.iter().map(|w| w.to_ascii_lowercase()).collect();
+                        is_exec(&lower_words, &cmd.redirects)
+                    });
                 }
                 if executes || opener == "<(" {
                     return reason();
@@ -475,11 +547,11 @@ fn download_and_execute(command: &str) -> Option<String> {
 /// Programas candidatos de un tramo de tubería (lectura literal, normalizada tras `env -S` y en
 /// minúsculas como en `main` para envoltorios en mayúsculas en macOS), más si se agotó el tope de
 /// pasadas.
-fn stage_programs(stage: &str) -> (Vec<String>, bool) {
-    let commands = simple_commands(stage);
-    let Some(words) = commands.first() else {
+fn stage_programs(cmd: &SimpleCommand) -> (Vec<String>, bool) {
+    if cmd.words.is_empty() {
         return (Vec::new(), false);
-    };
+    }
+    let words = &cmd.words;
     let norm = normalize_env_split_readings(words, false);
     if norm.exhausted {
         return (Vec::new(), true);
@@ -504,10 +576,8 @@ fn stage_programs(stage: &str) -> (Vec<String>, bool) {
     for exp in &norm.expanded {
         push_first(exp);
     }
-    let lower_stage = stage.to_ascii_lowercase();
-    if let Some(lower_words) = simple_commands(&lower_stage).first() {
-        push_first(lower_words);
-    }
+    let lower_words: Vec<String> = words.iter().map(|w| w.to_ascii_lowercase()).collect();
+    push_first(&lower_words);
     (out, false)
 }
 

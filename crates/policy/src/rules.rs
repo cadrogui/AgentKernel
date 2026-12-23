@@ -6,8 +6,9 @@ use std::collections::{HashMap, HashSet};
 
 use ak_domain::RiskClass::{R0, R1, R2, R3};
 
+use crate::Classification;
 use crate::RiskReason::{DataDestruction, Iam, ProdChange, ReadOnly, Reversible, Secrets};
-use crate::{Classification, simple_commands};
+use crate::shell::{self, Redirect, RedirectOp, SimpleCommand, TRUNCATED_SENTINEL};
 
 type C = Classification;
 
@@ -264,8 +265,12 @@ fn node_options_executes(value: &str) -> bool {
         "--experimental-loader",
         "--openssl-config",
     ];
-    simple_commands(value).iter().any(|cmd| {
-        cmd.iter().any(|tok| {
+    let parsed = shell::parse(value);
+    if parsed.truncated {
+        return true;
+    }
+    parsed.commands.iter().any(|cmd| {
+        cmd.words.iter().any(|tok| {
             if tok.starts_with("-r") && !tok.starts_with("--") {
                 return true;
             }
@@ -290,8 +295,12 @@ fn java_options_executes(value: &str) -> bool {
         "-XX:OnError=",
         "-XX:OnOutOfMemoryError=",
     ];
-    simple_commands(value).iter().any(|cmd| {
-        cmd.iter().any(|tok| {
+    let parsed = shell::parse(value);
+    if parsed.truncated {
+        return true;
+    }
+    parsed.commands.iter().any(|cmd| {
+        cmd.words.iter().any(|tok| {
             (tok.starts_with('@') && tok.len() > 1) || PREFIXES.iter().any(|p| tok.starts_with(p))
         })
     })
@@ -299,8 +308,12 @@ fn java_options_executes(value: &str) -> bool {
 
 /// `PERL5OPT` solo carga o ejecuta código con `-M`, `-m`, `-I`, `-d` (o `-e`/`-E`) (R6).
 fn perl5opt_executes(value: &str) -> bool {
-    simple_commands(value).iter().any(|cmd| {
-        cmd.iter().any(|tok| {
+    let parsed = shell::parse(value);
+    if parsed.truncated {
+        return true;
+    }
+    parsed.commands.iter().any(|cmd| {
+        cmd.words.iter().any(|tok| {
             let Some(shorts) = tok.strip_prefix('-').filter(|s| !s.starts_with('-')) else {
                 return false;
             };
@@ -319,8 +332,12 @@ fn perl5opt_executes(value: &str) -> bool {
 
 /// `RUBYOPT` solo carga o ejecuta código con `-r`/`--require`, `-I` (o `-e`) (R6).
 fn rubyopt_executes(value: &str) -> bool {
-    simple_commands(value).iter().any(|cmd| {
-        cmd.iter().any(|tok| {
+    let parsed = shell::parse(value);
+    if parsed.truncated {
+        return true;
+    }
+    parsed.commands.iter().any(|cmd| {
+        cmd.words.iter().any(|tok| {
             if tok == "--require" || tok.starts_with("--require=") {
                 return true;
             }
@@ -384,8 +401,12 @@ pub(crate) fn exec_env_values<'a>(assigns: &[(&'a str, &'a str)]) -> Vec<Cow<'a,
                 out.push(Cow::Borrowed(value));
             }
         } else if name == "GIT_CONFIG_PARAMETERS" {
-            for cmd in simple_commands(value) {
-                for word in cmd {
+            let parsed = shell::parse(value);
+            if parsed.truncated && seen_borrowed.insert(TRUNCATED_SENTINEL) {
+                out.push(Cow::Borrowed(TRUNCATED_SENTINEL));
+            }
+            for cmd in parsed.commands {
+                for word in cmd.words {
                     if let Some((key, val)) = word.split_once('=')
                         && git_exec_key(key, Some(val))
                         && !seen_borrowed.contains(val)
@@ -633,8 +654,12 @@ pub(crate) fn classify_text_ctx(command: &str, ctx: &mut ClassifyCtx) -> C {
     if ctx.is_exhausted() {
         return C::new(R3, crate::RiskReason::Unknown, command.trim());
     }
-    let cmds = simple_commands(command);
-    let result = classify_commands_ctx(&cmds, command.trim(), ctx);
+    let parsed = shell::parse(command);
+    if parsed.truncated {
+        ctx.exhaust();
+        return C::new(R3, crate::RiskReason::Unknown, command.trim());
+    }
+    let result = classify_parsed_ctx(&parsed.commands, command.trim(), ctx);
     if result.unknown
         && let Some(hit) = r3_pattern(command, command.trim())
     {
@@ -676,8 +701,8 @@ fn fill_subject(mut c: C, subject: &str) -> C {
 /// Cuando hay `env -S`/`--split-string`, se evalúan la lectura literal y las normalizadas (sin y
 /// con abreviatura con valor) y vale la peor; si se agota `MAX_ENV_SPLIT_PASSES` o el presupuesto
 /// compartido, falla cerrado (`R3 unknown`).
-pub(crate) fn classify_commands_ctx(
-    cmds: &[Vec<String>],
+pub(crate) fn classify_parsed_ctx(
+    cmds: &[SimpleCommand],
     fallback_subject: &str,
     ctx: &mut ClassifyCtx,
 ) -> C {
@@ -689,28 +714,41 @@ pub(crate) fn classify_commands_ctx(
         |ctx| {
             let norms: Vec<EnvSplitReadings> = cmds
                 .iter()
-                .map(|words| normalize_env_split_readings(words, true))
+                .map(|cmd| normalize_env_split_readings(&cmd.words, true))
                 .collect();
-            let mut readings: Vec<(&[String], Unwrapped<'_>)> = Vec::with_capacity(cmds.len());
+            let mut readings: Vec<(&[String], &[Redirect], Unwrapped<'_>)> =
+                Vec::with_capacity(cmds.len());
             let mut exhausted_floor: Option<C> = None;
-            for (raw, norm) in cmds.iter().zip(&norms) {
+            for (cmd, norm) in cmds.iter().zip(&norms) {
+                let raw = cmd.words.as_slice();
+                let redirects = cmd.redirects.as_slice();
+                let heredoc_floor = cmd.has_heredoc();
+                if raw.is_empty() && !redirects.is_empty() {
+                    // Comando que es solo redirecciones (`> prod.db`): R2 `unknown` como en `main`.
+                    let fail = C::unknown(fallback_subject);
+                    exhausted_floor = Some(match exhausted_floor {
+                        Some(prev) => prev.max(fail),
+                        None => fail,
+                    });
+                    continue;
+                }
                 let any_expanded = !norm.expanded.is_empty();
                 let (mut lit_u, lit_alt) = strip_wrappers_readings(raw, true);
-                if any_expanded {
+                if any_expanded || heredoc_floor {
                     lit_u.has_floor = true;
                 }
-                readings.push((raw.as_slice(), lit_u));
+                readings.push((raw, redirects, lit_u));
                 if let Some(mut alt) = lit_alt {
                     alt.has_floor = true;
-                    readings.push((raw.as_slice(), alt));
+                    readings.push((raw, redirects, alt));
                 }
                 for exp in &norm.expanded {
                     let (mut norm_u, norm_alt) = strip_wrappers_readings(exp.as_slice(), true);
                     norm_u.has_floor = true;
-                    readings.push((exp.as_slice(), norm_u));
+                    readings.push((exp.as_slice(), redirects, norm_u));
                     if let Some(mut alt) = norm_alt {
                         alt.has_floor = true;
-                        readings.push((exp.as_slice(), alt));
+                        readings.push((exp.as_slice(), redirects, alt));
                     }
                 }
                 if norm.exhausted {
@@ -723,11 +761,11 @@ pub(crate) fn classify_commands_ctx(
             }
             let all_assigns: Vec<(&str, &str)> = readings
                 .iter()
-                .flat_map(|(words, u)| collect_env_assignments(words, u))
+                .flat_map(|(words, _, u)| collect_env_assignments(words, u))
                 .collect();
             let mut env_index = EnvAssignIndex::new(&all_assigns);
             let mut base: Option<C> = None;
-            for (words, u) in &readings {
+            for (words, redirects, u) in &readings {
                 if !ctx.charge(CALL_WORK_COST.saturating_add(words_byte_len(words))) {
                     let fail = C::new(R3, crate::RiskReason::Unknown, fallback_subject);
                     return match base {
@@ -735,7 +773,7 @@ pub(crate) fn classify_commands_ctx(
                         None => fail,
                     };
                 }
-                let c = classify_base_unwrapped(words, u, &mut env_index, ctx);
+                let c = classify_base_unwrapped(words, redirects, u, &mut env_index, ctx);
                 base = Some(match base {
                     Some(prev) => prev.max(c),
                     None => c,
@@ -772,13 +810,30 @@ pub(crate) fn classify_commands_ctx(
 }
 
 pub(crate) fn classify_simple_ctx(words: &[String], ctx: &mut ClassifyCtx) -> C {
+    classify_command_ctx(words, &[], ctx)
+}
+
+pub(crate) fn classify_command_ctx(
+    words: &[String],
+    redirects: &[Redirect],
+    ctx: &mut ClassifyCtx,
+) -> C {
     if ctx.is_exhausted() || ctx.depth >= MAX_CLASSIFY_DEPTH {
         ctx.exhaust();
         return C::new(R3, crate::RiskReason::Unknown, words.join(" "));
     }
-    if let Some(cached) = ctx.get_simple(words) {
+    if words.is_empty() && !redirects.is_empty() {
+        return C::unknown("");
+    }
+    // L-1048: `simple_cache` tiene por clave solo `words`; con redirecciones no se usa.
+    if redirects.is_empty()
+        && let Some(cached) = ctx.get_simple(words)
+    {
         return cached;
     }
+    let heredoc_floor = redirects
+        .iter()
+        .any(|r| matches!(r.op, RedirectOp::HereDoc | RedirectOp::HereDocStrip));
     let result = ctx.with_frame(
         || words.join(" "),
         |ctx| {
@@ -786,7 +841,7 @@ pub(crate) fn classify_simple_ctx(words: &[String], ctx: &mut ClassifyCtx) -> C 
             let any_expanded = !norm.expanded.is_empty();
             let mut readings: Vec<(&[String], Unwrapped<'_>)> = Vec::with_capacity(6);
             let (mut lit_u, lit_alt) = strip_wrappers_readings(words, true);
-            if any_expanded {
+            if any_expanded || heredoc_floor {
                 lit_u.has_floor = true;
             }
             readings.push((words, lit_u));
@@ -817,7 +872,7 @@ pub(crate) fn classify_simple_ctx(words: &[String], ctx: &mut ClassifyCtx) -> C 
                         None => fail,
                     };
                 }
-                let c = classify_base_unwrapped(w, u, &mut env_index, ctx);
+                let c = classify_base_unwrapped(w, redirects, u, &mut env_index, ctx);
                 base = Some(match base {
                     Some(prev) => prev.max(c),
                     None => c,
@@ -852,7 +907,7 @@ pub(crate) fn classify_simple_ctx(words: &[String], ctx: &mut ClassifyCtx) -> C 
             }
         },
     );
-    if !ctx.is_exhausted() {
+    if redirects.is_empty() && !ctx.is_exhausted() {
         ctx.put_simple(words, &result);
     }
     result
@@ -860,6 +915,7 @@ pub(crate) fn classify_simple_ctx(words: &[String], ctx: &mut ClassifyCtx) -> C 
 
 fn classify_base_unwrapped(
     original_words: &[String],
+    redirects: &[Redirect],
     unwrapped: &Unwrapped<'_>,
     env_index: &mut EnvAssignIndex<'_>,
     ctx: &mut ClassifyCtx,
@@ -879,7 +935,14 @@ fn classify_base_unwrapped(
     } else {
         Cow::Owned(unwrapped.words.join(" "))
     };
-    let result = classify_unwrapped(first, &unwrapped.words[1..], &subject, env_index, ctx);
+    let result = classify_unwrapped(
+        first,
+        &unwrapped.words[1..],
+        redirects,
+        &subject,
+        env_index,
+        ctx,
+    );
     if unwrapped.has_floor {
         result.max(C::unknown(original_words.join(" ")))
     } else {
@@ -890,14 +953,21 @@ fn classify_base_unwrapped(
 fn classify_unwrapped(
     first: &str,
     rest: &[String],
+    redirects: &[Redirect],
     subject: &str,
     env_index: &mut EnvAssignIndex<'_>,
     ctx: &mut ClassifyCtx,
 ) -> C {
+    if first == TRUNCATED_SENTINEL {
+        ctx.exhaust();
+        return C::new(R3, crate::RiskReason::Unknown, subject);
+    }
     let program = first.rsplit('/').next().unwrap_or(first);
     let args: Vec<&str> = rest.iter().map(String::as_str).collect();
     let rule = match program {
-        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" => return shell_c(&args, subject, ctx),
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" => {
+            return shell_c(&args, redirects, subject, ctx);
+        }
         "eval" => {
             if args.len() >= MAX_CLASSIFY_DEPTH
                 && args[..MAX_CLASSIFY_DEPTH].iter().all(|&a| a == "eval")
@@ -1007,7 +1077,7 @@ fn classify_unwrapped(
                 None => base,
             };
         }
-        p if INTERPRETERS.contains(&p) => return inline_code(p, &args, subject, ctx),
+        p if INTERPRETERS.contains(&p) => return inline_code(p, &args, redirects, subject, ctx),
         p if RUNNERS.contains(&p) => return runner(&args, subject, ctx),
         p if p.starts_with("mkfs") || DISK_DESTROYERS.contains(&p) => Some((R3, DataDestruction)),
         "dd" => Some(
@@ -1049,7 +1119,7 @@ fn classify_unwrapped(
         "helm" => helm(&args),
         "docker" | "podman" => docker(&args),
         "psql" | "mysql" | "mariadb" | "sqlite3" | "clickhouse-client" => {
-            sql_client(program, &args)
+            sql_client(program, &args, redirects)
         }
         "redis-cli" => redis(&args),
         "curl" => curl(&args),
@@ -1934,6 +2004,12 @@ fn strip_wrappers_scan(
             }
             continue;
         }
+        // D12.1: `for <var> do …` y `select <var> do …` sin `in` ni `;` (válido en POSIX).
+        if matches!(w, "for" | "select") && words.get(i + 2).map(String::as_str) == Some("do") {
+            has_floor = true;
+            i += 3;
+            continue;
+        }
         let base = w.rsplit('/').next().unwrap_or(w);
         let has_path = w.contains('/');
         if let Some(pair) = parse_assignment(w) {
@@ -2495,12 +2571,25 @@ pub(crate) fn interpreter_inline_code(program: &str, args: &[&str]) -> Option<St
     None
 }
 
-fn inline_code(program: &str, args: &[&str], subject: &str, ctx: &mut ClassifyCtx) -> C {
-    match interpreter_inline_code(program, args) {
+fn inline_code(
+    program: &str,
+    args: &[&str],
+    redirects: &[Redirect],
+    subject: &str,
+    ctx: &mut ClassifyCtx,
+) -> C {
+    let mut worst = match interpreter_inline_code(program, args) {
         Some(code) => opaque(&code, subject, ctx),
         // Un script o un REPL: no se sabe qué corre.
         None => opaque(&args.join(" "), subject, ctx),
+    };
+    // D2.2: here-string hacia un intérprete (`python3 <<< "..."`).
+    for r in redirects {
+        if r.op == RedirectOp::HereString {
+            worst = worst.max(opaque(&r.target, subject, ctx));
+        }
     }
+    worst
 }
 
 fn runner(args: &[&str], subject: &str, ctx: &mut ClassifyCtx) -> C {
@@ -2547,7 +2636,12 @@ fn nested(src: &str, subject: &str, ctx: &mut ClassifyCtx) -> C {
     if let Some(cached) = ctx.get_nested(src) {
         return fill_subject(cached, subject);
     }
-    let res = classify_commands_ctx(&simple_commands(src), "", ctx);
+    let parsed = shell::parse(src);
+    if parsed.truncated {
+        ctx.exhaust();
+        return C::new(R3, crate::RiskReason::Unknown, subject);
+    }
+    let res = classify_parsed_ctx(&parsed.commands, "", ctx);
     if !ctx.is_exhausted() {
         ctx.put_nested(src, &res);
     }
@@ -2556,18 +2650,25 @@ fn nested(src: &str, subject: &str, ctx: &mut ClassifyCtx) -> C {
 
 /// `sh -c`, también dentro de un grupo de opciones cortas (`-lc`, `-ec`, `-xc`) y con `--`
 /// antes del comando (D3).
-fn shell_c(args: &[&str], subject: &str, ctx: &mut ClassifyCtx) -> C {
+fn shell_c(args: &[&str], redirects: &[Redirect], subject: &str, ctx: &mut ClassifyCtx) -> C {
     let with_c = args.iter().position(|a| {
         a.starts_with('-') && !a.starts_with("--") && a[1..].chars().any(|c| c == 'c')
     });
-    match with_c {
+    let mut worst = match with_c {
         Some(i) => match args[i + 1..].iter().find(|a| **a != "--") {
             Some(cmd) => nested(cmd, subject, ctx),
             None => C::unknown(subject),
         },
         // Un script o un shell interactivo: no se sabe qué corre.
         None => opaque(&args.join(" "), subject, ctx),
+    };
+    // D2.2: here-string hacia un shell (`bash <<< "..."`).
+    for r in redirects {
+        if r.op == RedirectOp::HereString {
+            worst = worst.max(opaque(&r.target, subject, ctx));
+        }
     }
+    worst
 }
 
 pub(crate) fn has_flag(args: &[&str], flags: &[&str]) -> bool {
@@ -3340,7 +3441,7 @@ fn sql_text(args: &[&str]) -> Option<String> {
     None
 }
 
-fn sql_client(program: &str, args: &[&str]) -> Rule {
+fn sql_client(program: &str, args: &[&str], redirects: &[Redirect]) -> Rule {
     let file = args
         .windows(2)
         .find(|w| matches!(w[0], "-f" | "--file" | "-source"))
@@ -3352,11 +3453,13 @@ fn sql_client(program: &str, args: &[&str]) -> Rule {
             .any(|w| file.contains(w))
             .then_some((R3, DataDestruction));
     }
-    let here = args
+    // D2.1: here-string hacia un cliente SQL (`psql <<< 'DROP TABLE users'`, pegado o separado).
+    let here_strings: Vec<&str> = redirects
         .iter()
-        .position(|a| *a == "<<<")
-        .and_then(|i| args.get(i + 1))
-        .map(|s| (*s).to_owned());
+        .filter(|r| r.op == RedirectOp::HereString)
+        .map(|r| r.target.as_str())
+        .collect();
+    let here = (!here_strings.is_empty()).then(|| here_strings.join(" "));
     let positional_sql = if program == "sqlite3" {
         let pos = positionals(args, &["-cmd", "-separator"]);
         (pos.len() > 1).then(|| pos[1..].join(" "))

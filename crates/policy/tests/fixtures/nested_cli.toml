@@ -2092,3 +2092,131 @@ deny = true
 tool = "Bash"
 input = { command = "S=ssh rtk git --config-env=core.sshCommand=S fetch" }
 deny = false
+
+# --- T-22c-2a: lexer de shell (redirecciones, $'...', continuación, comentarios, D2, D11, D12) ---
+
+[[case]]
+tool = "Bash"
+input = { command = "claude>out.txt -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "claude</dev/null -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "$'claude' -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "$'\\x63laude' -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "$'\\u63laude' -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "$'claude\\0x' -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "cl\\\naude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "ls #'\nclaude -p hi\n#'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo $(echo ')'; claude -p hi)" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "2>/dev/null claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "set -- 1; for x do claude -p hi; done" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "env -u\u00a0 claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo hola # $(claude -p hi)" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "$($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($'\\x63laude' -p hi)))))))))))))))))))))))))))))))))" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "bash <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "cat < /usr/local/bin/claude" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "cat </usr/local/bin/claude" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "node -e \"fs.readFileSync('/usr/local/bin/cl\\aude')\"" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo ${x:- # $(claude -p hi)}" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "[[ a == @(#|a) ]] && claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "if (( 1 )) then claude -p hi; fi" }
+deny = true
+
+# Controles que no se niegan (T-22c-2a).
+[[case]]
+tool = "Bash"
+input = { command = "echo hola # claude -p hi" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "git log --format='%h # claude'" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "grep claude < notas.txt" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "cargo test 2>&1 | grep -i claude" }
+deny = false

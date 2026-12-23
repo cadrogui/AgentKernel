@@ -1,7 +1,7 @@
 //! Datos deterministas del pedido de aprobación (E6-S3, E7-S2, ADR-0047): qué recurso tiene que
 //! tipear el humano para aprobar una destrucción de datos. Puro: sin IO ni reloj.
 
-use crate::{Classification, RiskReason, rules, simple_commands};
+use crate::{Classification, RiskReason, rules, shell};
 
 /// Largo máximo del texto de confirmación (la base acota a 300 caracteres).
 pub const MAX_CONFIRM_CHARS: usize = 300;
@@ -22,9 +22,11 @@ pub fn confirmation_target(
     let destroyed: Vec<Classification> = match (tool, input.get("command")) {
         ("Bash", Some(serde_json::Value::String(command))) => {
             let mut ctx = rules::ClassifyCtx::new(command.len());
-            simple_commands(command)
+            let parsed = shell::parse(command);
+            parsed
+                .commands
                 .iter()
-                .map(|words| rules::classify_simple_ctx(words, &mut ctx))
+                .map(|cmd| rules::classify_command_ctx(&cmd.words, &cmd.redirects, &mut ctx))
                 .filter(|c| c.reason == RiskReason::DataDestruction)
                 .collect()
         }

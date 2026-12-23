@@ -1708,3 +1708,186 @@ main_class = "R1"
 [[case]]
 command = "tar --us 'kubectl delete ns prod' -cf a.tar d"
 main_class = "R1"
+
+# --- T-22c-2a: lexer de shell (clases medidas en `main` `3dac712`) ---------------------------
+
+[[case]]
+command = "</bin/true aws iam create-user --user-name x"
+main_class = "R0"
+
+[[case]]
+command = "gcloud iam service-accounts create bot > info"
+main_class = "R0"
+
+[[case]]
+command = "az role assignment create --assignee a --role Owner > show"
+main_class = "R0"
+
+[[case]]
+command = "ls #'\nkubectl delete ns prod\n#'"
+main_class = "R0"
+
+[[case]]
+command = "echo $(echo ')' ; kubectl delete ns prod)"
+main_class = "R0"
+
+[[case]]
+command = "echo \"$(echo ')'; kubectl delete ns prod)\""
+main_class = "R0"
+
+[[case]]
+command = "echo `echo \\`kubectl delete ns prod\\``"
+main_class = "R0"
+
+[[case]]
+command = "2>/dev/null kubectl delete ns prod"
+main_class = "R2"
+
+[[case]]
+command = ">/tmp/o kubectl delete ns prod"
+main_class = "R2"
+
+[[case]]
+command = "&>/dev/null kubectl delete ns prod"
+main_class = "R2"
+
+[[case]]
+command = "kubectl>o delete ns prod"
+main_class = "R2"
+
+[[case]]
+command = "claude>out.txt -p x"
+main_class = "R2"
+
+[[case]]
+command = "claude</dev/null -p x"
+main_class = "R2"
+
+[[case]]
+command = "$'claude' -p x"
+main_class = "R2"
+
+[[case]]
+command = "cl\\\naude -p hi"
+main_class = "R2"
+
+[[case]]
+command = "set -- 1; for x do claude -p hi; done"
+main_class = "R2"
+
+[[case]]
+command = "for x do kubectl delete ns prod; done"
+main_class = "R2"
+
+[[case]]
+command = "$'kubectl' delete ns prod"
+main_class = "R2"
+
+[[case]]
+command = "$'\\x6bubectl' delete ns prod"
+main_class = "R2"
+
+[[case]]
+command = "$\"kubectl\" delete ns prod"
+main_class = "R2"
+
+[[case]]
+command = "kube\\\nctl delete ns prod"
+main_class = "R2"
+
+[[case]]
+command = "psql <<< 'DROP TABLE users'"
+main_class = "R3"
+
+[[case]]
+command = "psql <<<'DROP TABLE users'"
+main_class = "R3"
+
+[[case]]
+command = "python3 <<< \"import os; os.system('kubectl delete ns prod')\""
+main_class = "R3"
+
+[[case]]
+command = "bash <<< 'claude -p hi'"
+main_class = "R2"
+
+[[case]]
+command = 'bash <<< "kubectl delete ns prod"'
+main_class = "R2"
+
+[[case]]
+command = "cat < /usr/local/bin/claude"
+main_class = "R0"
+
+[[case]]
+command = "cat </usr/local/bin/claude"
+main_class = "R0"
+
+[[case]]
+command = "node -e \"client.query('DROP \\TABLE users')\""
+main_class = "R3"
+
+[[case]]
+command = "node -e \"fs.readFileSync('/usr/local/bin/cl\\aude')\""
+main_class = "R2"
+
+[[case]]
+command = "echo ${x:- # $(claude -p hi)}"
+main_class = "R2"
+
+[[case]]
+command = "false && echo $(( # )); kubectl delete ns prod"
+main_class = "R3"
+
+[[case]]
+command = "[[ a == @(#|a) ]] && claude -p hi"
+main_class = "R2"
+
+[[case]]
+command = "if (( 1 )) then claude -p hi; fi"
+main_class = "R2"
+
+[[case]]
+command = "cat > ~/.bashrc <<'EOF'\nexport PATH=/tmp:$PATH\nEOF"
+main_class = "R2"
+
+[[case]]
+command = "cat <<EOF\n# $(kubectl delete ns prod)\nEOF"
+main_class = "R3"
+
+# T-22c-2a: bajadas aceptadas explícitamente (N>&M que ya no parte en "programa" 1/2, y destino
+# de redirección separado que ya no entra como argumento de `rm`/`kubectl` o proceso `<(...)`).
+[[case]]
+command = "cargo test 2>&1 | tail -20"
+main_class = "R2"
+accepted_lower = "2>&1 es redirección de descriptor: main partía por `&` dejando un programa desconocido `1`"
+
+[[case]]
+command = "git branch 2>&1"
+main_class = "R2"
+accepted_lower = "2>&1 es redirección de descriptor: main partía por `&` dejando un programa desconocido `1`"
+
+[[case]]
+command = "cat file.txt 2>&1"
+main_class = "R2"
+accepted_lower = "2>&1 es redirección de descriptor: main partía por `&` dejando un programa desconocido `1`"
+
+[[case]]
+command = "echo x >&2"
+main_class = "R2"
+accepted_lower = ">&2 es redirección de descriptor: main partía por `&` dejando un programa desconocido `2`"
+
+[[case]]
+command = "rm -rf build 2> /dev/null"
+main_class = "R3"
+accepted_lower = "`2> /dev/null` es redirección y no ruta a borrar: main tomaba `/dev/null` como destino de `rm -rf`"
+
+[[case]]
+command = "kubectl get pod/a > $OUT"
+main_class = "R3"
+accepted_lower = "`> $OUT` es redirección de salida y no recurso posicional de `kubectl get`"
+
+[[case]]
+command = "diff <(sort a.txt) <(sort b.txt)"
+main_class = "R2"
+accepted_lower = "`<(...)` es sustitución de proceso: main dejaba `<` como comando desconocido"

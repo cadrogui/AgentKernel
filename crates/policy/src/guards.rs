@@ -21,7 +21,7 @@ use crate::rules::{
     short_group_valued_flag, sort_exec_commands, strip_make_recipe_prefixes,
     strip_wrappers_detail_readings, tar_exec_commands, unwrap_flock, unwrap_rtk, words_byte_len,
 };
-use crate::shell::simple_commands;
+use crate::shell::{self, Redirect, RedirectOp, TRUNCATED_SENTINEL};
 use crate::tools::canonical_tool;
 
 /// Motivo del deny por `/proc/*/environ`, con el que queda en `policy.decided`.
@@ -421,26 +421,37 @@ fn nested_cli_text(src: &str, depth: usize, allow_arg_rule: bool, ctx: &mut Scan
     if !ctx.consume(src.len()) {
         return true;
     }
-    let raw_cmds = simple_commands(src);
-    let mut all_cmds: Vec<Cow<'_, [String]>> = Vec::with_capacity(raw_cmds.len());
-    for words in &raw_cmds {
-        let norm = normalize_env_split_readings(words, false);
+    let parsed = shell::parse(src);
+    // D11: al superar el tope de profundidad del lexer, `nested_cli` niega siempre.
+    if parsed.truncated {
+        return true;
+    }
+    let mut all_cmds: Vec<(Cow<'_, [String]>, &[Redirect])> =
+        Vec::with_capacity(parsed.commands.len());
+    for cmd in &parsed.commands {
+        let norm = normalize_env_split_readings(&cmd.words, false);
         if norm.exhausted {
             return true;
         }
-        all_cmds.push(Cow::Borrowed(words.as_slice()));
+        all_cmds.push((
+            Cow::Borrowed(cmd.words.as_slice()),
+            cmd.redirects.as_slice(),
+        ));
         for exp in norm.expanded {
-            all_cmds.push(Cow::Owned(exp));
+            all_cmds.push((Cow::Owned(exp), cmd.redirects.as_slice()));
         }
     }
     let mut reading_words: Vec<&[String]> = Vec::with_capacity(all_cmds.len());
+    let mut reading_redirects: Vec<&[Redirect]> = Vec::with_capacity(all_cmds.len());
     let mut details: Vec<Unwrapped<'_>> = Vec::with_capacity(all_cmds.len());
-    for words in &all_cmds {
+    for (words, redirects) in &all_cmds {
         let (base, alt) = strip_wrappers_detail_readings(words);
         reading_words.push(words.as_ref());
+        reading_redirects.push(redirects);
         details.push(base);
         if let Some(alt_u) = alt {
             reading_words.push(words.as_ref());
+            reading_redirects.push(redirects);
             details.push(alt_u);
         }
     }
@@ -461,6 +472,7 @@ fn nested_cli_text(src: &str, depth: usize, allow_arg_rule: bool, ctx: &mut Scan
     if !ctx.saw_claude
         && mentions_exact_claude(
             &reading_words,
+            &reading_redirects,
             &non_path_masks,
             ctx.cwd,
             ctx.allow_relative(),
@@ -488,11 +500,13 @@ fn nested_cli_text(src: &str, depth: usize, allow_arg_rule: bool, ctx: &mut Scan
     let mut assign_index = AssignIndex::new(&assigns, assign_scope);
     reading_words
         .iter()
+        .zip(&reading_redirects)
         .zip(&details)
         .zip(&non_path_masks)
-        .any(|((words, detail), mask)| {
+        .any(|(((words, redirects), detail), mask)| {
             nested_cli_simple_prepared(
                 words,
+                redirects,
                 detail,
                 mask,
                 depth,
@@ -583,6 +597,7 @@ fn nested_cli_simple(
             let mask = non_path_word_mask(w, detail.words);
             if nested_cli_simple_prepared(
                 w,
+                &[],
                 &detail,
                 &mask,
                 depth,
@@ -619,6 +634,7 @@ fn nested_cli_simple(
 #[allow(clippy::too_many_arguments)]
 fn nested_cli_simple_prepared(
     words: &[String],
+    redirects: &[Redirect],
     detail: &Unwrapped<'_>,
     non_path_mask: &NonPathMask,
     depth: usize,
@@ -631,9 +647,14 @@ fn nested_cli_simple_prepared(
 
     // Regla 4: cualquier ruta cuyo último componente es `claude` y no queda léxicamente en `cwd`.
     // Los scripts de `sed` y patrones de `grep`/`rg` no son rutas (A4).
+    // D2.3: también se revisa cada destino de redirección (salvo duplicación de descriptor).
     if words.iter().enumerate().any(|(idx, w)| {
         !non_path_mask.contains(idx) && is_claude_path_outside(w, ctx.cwd, ctx.allow_relative())
-    }) {
+    }) || redirects
+        .iter()
+        .filter(|r| !r.is_fd_dup())
+        .any(|r| is_claude_path_outside(&r.target, ctx.cwd, ctx.allow_relative()))
+    {
         return true;
     }
 
@@ -651,6 +672,10 @@ fn nested_cli_simple_prepared(
     let Some(first) = unwrapped.first() else {
         return false;
     };
+
+    if first == TRUNCATED_SENTINEL {
+        return true;
+    }
 
     // Expansión en el nombre del programa (último componente, sin contar `~` inicial) junto a una
     // mención exacta de `claude` en el mismo texto o en un nivel exterior (`$(which claude) -p x`,
@@ -773,6 +798,14 @@ fn nested_cli_simple_prepared(
         {
             return true;
         }
+        // D2.2: here-string hacia un intérprete (`python3 <<< "..."`).
+        if redirects
+            .iter()
+            .filter(|r| r.op == RedirectOp::HereString)
+            .any(|r| opaque_hits_claude(&r.target, depth, true, ctx))
+        {
+            return true;
+        }
         // Los intérpretes corren un archivo o un módulo, no un binario del PATH: quedan exentos
         // de la regla del argumento suelto, salvo `bun exec`/`x`/`dlx` (H4, H8).
         if !(program == "bun" && is_js_exec_subcommand(&args)) {
@@ -861,6 +894,23 @@ fn nested_cli_simple_prepared(
         }
     }
 
+    // D2.2/D2.3: el texto de un here-string se revisa como un argumento con espacios
+    // (`bash <<< 'claude -p hi'`).
+    for r in redirects {
+        if r.op != RedirectOp::HereString {
+            continue;
+        }
+        if allow_arg_rule && is_claude_arg(&r.target) {
+            return true;
+        }
+        if (allow_arg_rule || arg_is_command)
+            && r.target.contains(char::is_whitespace)
+            && nested_cli_text_nested(&r.target, depth, arg_is_command, ctx)
+        {
+            return true;
+        }
+    }
+
     false
 }
 
@@ -916,6 +966,7 @@ fn program_has_expansion(first: &str) -> bool {
 /// `c='claude -p x'`). Sensible a mayúsculas y nunca por subcadena.
 fn mentions_exact_claude(
     cmds: &[&[String]],
+    redirects: &[&[Redirect]],
     masks: &[NonPathMask],
     cwd: Option<&str>,
     allow_relative: bool,
@@ -923,22 +974,28 @@ fn mentions_exact_claude(
     let is_mention = |s: &str, check_path: bool| {
         is_claude_arg(s) || (check_path && is_claude_path_outside(s, cwd, allow_relative))
     };
-    cmds.iter().zip(masks).any(|(words, mask)| {
-        words.iter().enumerate().any(|(idx, w)| {
-            let check_path = !mask.contains(idx);
-            if is_mention(w, check_path) {
-                return true;
-            }
-            if let Some((_, rhs)) = w.split_once('=') {
-                let rhs = rhs.trim_matches(|c| c == '\'' || c == '"');
-                if let Some(first_word) = rhs.split_whitespace().next() {
-                    let first_word = first_word.trim_matches(|c| c == '\'' || c == '"');
-                    return is_mention(first_word, check_path);
+    cmds.iter()
+        .zip(redirects)
+        .zip(masks)
+        .any(|((words, redirs), mask)| {
+            words.iter().enumerate().any(|(idx, w)| {
+                let check_path = !mask.contains(idx);
+                if is_mention(w, check_path) {
+                    return true;
                 }
-            }
-            false
+                if let Some((_, rhs)) = w.split_once('=') {
+                    let rhs = rhs.trim_matches(|c| c == '\'' || c == '"');
+                    if let Some(first_word) = rhs.split_whitespace().next() {
+                        let first_word = first_word.trim_matches(|c| c == '\'' || c == '"');
+                        return is_mention(first_word, check_path);
+                    }
+                }
+                false
+            }) || redirs
+                .iter()
+                .filter(|r| !r.is_fd_dup())
+                .any(|r| is_mention(&r.target, true))
         })
-    })
 }
 
 /// Normaliza léxicamente una ruta absoluta en segmentos (sin `.` ni vacíos). Devuelve `None` si
