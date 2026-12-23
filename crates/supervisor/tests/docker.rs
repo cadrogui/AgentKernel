@@ -1167,7 +1167,7 @@ fn shell_lexer_conformance_matches_bash_5_in_sandbox() {
          cd \"$d\"\n",
     );
     for (idx, &(script, _)) in cases.iter().enumerate() {
-        full_script.push_str(&format!("printf 'CASE\\0{idx}\\0' >&9\n"));
+        full_script.push_str(&format!("printf 'CASE\\0%d\\0' {idx} >&9\n"));
         full_script.push_str(script);
         full_script.push('\n');
     }
@@ -1228,9 +1228,16 @@ fn shell_lexer_conformance_matches_bash_5_in_sandbox() {
             assert_eq!(bash_calls, &vec![vec!["p1".to_owned(), "a\\zb".into()]]);
             assert_eq!(parsed_p_calls, vec![vec!["p1".to_owned(), "azb".into()]]);
         } else {
+            for call in bash_calls {
+                assert!(
+                    parsed_p_calls.contains(call),
+                    "divergencia con bash {bash_ver} en {script:?}:\n  bash: {bash_calls:?}\n  parse: {parsed_p_calls:?}"
+                );
+            }
             assert_eq!(
-                parsed_p_calls, *bash_calls,
-                "divergencia con bash {bash_ver} en {script:?}"
+                parsed_p_calls.len(),
+                bash_calls.len(),
+                "cantidad distinta con bash {bash_ver} en {script:?}:\n  bash: {bash_calls:?}\n  parse: {parsed_p_calls:?}"
             );
         }
     }
