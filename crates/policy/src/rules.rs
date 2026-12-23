@@ -490,9 +490,10 @@ pub(crate) fn classify_commands(cmds: &[Vec<String>], fallback_subject: &str) ->
         .iter()
         .flat_map(|(words, u)| collect_env_assignments(words, u))
         .collect();
+    let mut env_index = EnvAssignIndex::new(&all_assigns);
     let mut base = readings
         .iter()
-        .map(|(words, u)| classify_base_unwrapped(words, u, &all_assigns))
+        .map(|(words, u)| classify_base_unwrapped(words, u, &mut env_index))
         .reduce(C::max)
         .unwrap_or_else(|| C::unknown(fallback_subject));
     if let Some(fail) = exhausted_floor {
@@ -526,9 +527,14 @@ pub(crate) fn classify_simple(words: &[String]) -> C {
     if let Some(ref u) = norm_u {
         assigns.extend(collect_env_assignments(norm.words.as_ref(), u));
     }
-    let mut base = classify_base_unwrapped(words, &lit_u, &assigns);
+    let mut env_index = EnvAssignIndex::new(&assigns);
+    let mut base = classify_base_unwrapped(words, &lit_u, &mut env_index);
     if let Some(ref u) = norm_u {
-        base = base.max(classify_base_unwrapped(norm.words.as_ref(), u, &assigns));
+        base = base.max(classify_base_unwrapped(
+            norm.words.as_ref(),
+            u,
+            &mut env_index,
+        ));
     }
     if norm.exhausted {
         base = base.max(C::new(R3, crate::RiskReason::Unknown, words.join(" ")));
@@ -548,7 +554,7 @@ pub(crate) fn classify_simple(words: &[String]) -> C {
 fn classify_base_unwrapped(
     original_words: &[String],
     unwrapped: &Unwrapped<'_>,
-    env_assigns: &[(&str, &str)],
+    env_index: &mut EnvAssignIndex<'_>,
 ) -> C {
     let Some(first) = unwrapped.words.first() else {
         // B3: si se quitó algún envoltorio o palabra clave con piso y no quedó nada, nunca es R0.
@@ -564,7 +570,7 @@ fn classify_base_unwrapped(
         first,
         &unwrapped.words[1..],
         &unwrapped.words.join(" "),
-        env_assigns,
+        env_index,
     );
     if unwrapped.has_floor {
         result.max(C::unknown(original_words.join(" ")))
@@ -577,7 +583,7 @@ fn classify_unwrapped(
     first: &str,
     rest: &[String],
     subject: &str,
-    env_assigns: &[(&str, &str)],
+    env_index: &mut EnvAssignIndex<'_>,
 ) -> C {
     let program = first.rsplit('/').next().unwrap_or(first).to_owned();
     let args: Vec<&str> = rest.iter().map(String::as_str).collect();
@@ -658,7 +664,7 @@ fn classify_unwrapped(
         ),
         "git" => {
             let rule = git(&args);
-            return match git_exec_config(&args, env_assigns, subject) {
+            return match git_exec_config(&args, env_index, subject) {
                 Some(exec) => from_rule(rule, subject).max(exec),
                 None => from_rule(rule, subject),
             };
@@ -3147,47 +3153,63 @@ pub(crate) fn git_exec_entries<'a>(args: &[&'a str]) -> Vec<GitExecEntry<'a>> {
     out
 }
 
+/// Índice perezoso de asignaciones de entorno compartido por todos los comandos de un mismo texto,
+/// más caché del resultado por variable para `git --config-env` (ronda 5 B).
+struct EnvAssignIndex<'a> {
+    assigns: &'a [(&'a str, &'a str)],
+    by_var: Option<HashMap<&'a str, Vec<&'a str>>>,
+    eval_cache: HashMap<&'a str, C>,
+}
+
+impl<'a> EnvAssignIndex<'a> {
+    fn new(assigns: &'a [(&'a str, &'a str)]) -> Self {
+        Self {
+            assigns,
+            by_var: None,
+            eval_cache: HashMap::new(),
+        }
+    }
+
+    fn eval_var(&mut self, var: &str) -> C {
+        if let Some(cached) = self.eval_cache.get(var) {
+            return cached.clone();
+        }
+        let by_var = self.by_var.get_or_insert_with(|| {
+            let mut m: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+            for &(k, v) in self.assigns {
+                m.entry(k).or_default().push(v);
+            }
+            m
+        });
+        let Some((&key, vals)) = by_var.get_key_value(var) else {
+            return C::unknown("");
+        };
+        let mut seen: HashSet<&str> = HashSet::new();
+        let result = vals
+            .iter()
+            .filter(|v| seen.insert(**v))
+            .map(|v| opaque_env_value(v, ""))
+            .reduce(C::max)
+            .unwrap_or_else(|| C::unknown(""));
+        self.eval_cache.insert(key, result.clone());
+        result
+    }
+}
+
 /// `git config <clave> <valor>`, `git -c clave=valor` (separado o pegado) y `git --config-env`
 /// sobre claves que ejecutan comandos: el valor se clasifica como código opaco (R2 `unknown` como
 /// mínimo, R3 si lo es). Para `--config-env`, se evalúan todos los valores asignados a la variable
 /// en el texto y vale el peor (C, D).
-fn git_exec_config(args: &[&str], env_assigns: &[(&str, &str)], subject: &str) -> Option<C> {
+fn git_exec_config(args: &[&str], env_index: &mut EnvAssignIndex<'_>, subject: &str) -> Option<C> {
     let entries = git_exec_entries(args);
     if entries.is_empty() {
         return None;
     }
-    let needed_vars: HashSet<&str> = entries
-        .iter()
-        .filter_map(|e| match e {
-            GitExecEntry::EnvVar(v) => Some(*v),
-            GitExecEntry::Value(_) => None,
-        })
-        .collect();
-    let mut assign_map: Option<HashMap<&str, Vec<&str>>> = None;
     entries
         .into_iter()
         .map(|entry| match entry {
             GitExecEntry::Value(val) => opaque_env_value(&val, ""),
-            GitExecEntry::EnvVar(var) => {
-                let map = assign_map.get_or_insert_with(|| {
-                    let mut m: HashMap<&str, Vec<&str>> = HashMap::new();
-                    let mut seen: HashSet<(&str, &str)> = HashSet::new();
-                    for &(k, v) in env_assigns {
-                        if needed_vars.contains(k) && seen.insert((k, v)) {
-                            m.entry(k).or_default().push(v);
-                        }
-                    }
-                    m
-                });
-                match map.get(var) {
-                    Some(vals) if !vals.is_empty() => vals
-                        .iter()
-                        .map(|v| opaque_env_value(v, ""))
-                        .reduce(C::max)
-                        .unwrap_or_else(|| C::unknown("")),
-                    _ => C::unknown(""),
-                }
-            }
+            GitExecEntry::EnvVar(var) => env_index.eval_var(var),
         })
         .reduce(C::max)
         .map(|c| fill_subject(c, subject))

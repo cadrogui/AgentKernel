@@ -340,6 +340,7 @@ fn nested_cli_text(src: &str, depth: usize, allow_arg_rule: bool, ctx: &mut Scan
         }
     }
 
+    let mut assign_index = AssignIndex::new(&assigns);
     all_cmds
         .iter()
         .zip(&details)
@@ -352,7 +353,7 @@ fn nested_cli_text(src: &str, depth: usize, allow_arg_rule: bool, ctx: &mut Scan
                 depth,
                 allow_arg_rule,
                 false,
-                &assigns,
+                &mut assign_index,
                 ctx,
             )
         })
@@ -363,7 +364,7 @@ fn nested_cli_simple(
     depth: usize,
     allow_arg_rule: bool,
     check_local_assigns: bool,
-    assigns: &[(&str, &str)],
+    assigns: &mut AssignIndex<'_>,
     ctx: &mut ScanCtx<'_>,
 ) -> bool {
     let norm = normalize_env_split(words, false);
@@ -409,7 +410,7 @@ fn nested_cli_simple_prepared(
     depth: usize,
     allow_arg_rule: bool,
     check_local_assigns: bool,
-    assigns: &[(&str, &str)],
+    assigns: &mut AssignIndex<'_>,
     ctx: &mut ScanCtx<'_>,
 ) -> bool {
     let unwrapped = detail.words;
@@ -1173,7 +1174,7 @@ fn opaque_hits_claude(
 fn find_exec_hits_claude(
     args: &[&str],
     depth: usize,
-    assigns: &[(&str, &str)],
+    assigns: &mut AssignIndex<'_>,
     ctx: &mut ScanCtx<'_>,
 ) -> bool {
     let mut i = 0;
@@ -1201,24 +1202,62 @@ fn find_exec_hits_claude(
     false
 }
 
+/// Índice perezoso de asignaciones de entorno compartido por todos los comandos de un mismo texto,
+/// más caché de variables ya verificadas para `git --config-env` (ronda 5 B).
+struct AssignIndex<'a> {
+    assigns: &'a [(&'a str, &'a str)],
+    by_var: Option<HashMap<&'a str, Vec<&'a str>>>,
+    checked_safe: HashSet<(&'a str, usize, bool, bool)>,
+}
+
+impl<'a> AssignIndex<'a> {
+    fn new(assigns: &'a [(&'a str, &'a str)]) -> Self {
+        Self {
+            assigns,
+            by_var: None,
+            checked_safe: HashSet::new(),
+        }
+    }
+
+    fn var_hits_claude(&mut self, var: &str, depth: usize, ctx: &mut ScanCtx<'_>) -> bool {
+        let state = (depth, ctx.left_cwd, ctx.saw_claude);
+        let by_var = self.by_var.get_or_insert_with(|| {
+            let mut m: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+            for &(k, v) in self.assigns {
+                m.entry(k).or_default().push(v);
+            }
+            m
+        });
+        let Some((&key, vals)) = by_var.get_key_value(var) else {
+            return false;
+        };
+        let cache_key = (key, state.0, state.1, state.2);
+        if self.checked_safe.contains(&cache_key) {
+            return false;
+        }
+        let mut seen: HashSet<&str> = HashSet::new();
+        if vals
+            .iter()
+            .filter(|v| seen.insert(**v))
+            .any(|val| opaque_hits_claude(val, depth, false, ctx))
+        {
+            return true;
+        }
+        self.checked_safe.insert(cache_key);
+        false
+    }
+}
+
 fn git_exec_hits_claude(
     args: &[&str],
     depth: usize,
-    assigns: &[(&str, &str)],
+    assigns: &mut AssignIndex<'_>,
     ctx: &mut ScanCtx<'_>,
 ) -> bool {
     let entries = git_exec_entries(args);
     if entries.is_empty() {
         return false;
     }
-    let needed_vars: HashSet<&str> = entries
-        .iter()
-        .filter_map(|e| match e {
-            GitExecEntry::EnvVar(v) => Some(*v),
-            GitExecEntry::Value(_) => None,
-        })
-        .collect();
-    let mut assign_map: Option<HashMap<&str, Vec<&str>>> = None;
     for entry in entries {
         match entry {
             GitExecEntry::Value(value) => {
@@ -1227,21 +1266,7 @@ fn git_exec_hits_claude(
                 }
             }
             GitExecEntry::EnvVar(var) => {
-                let map = assign_map.get_or_insert_with(|| {
-                    let mut m: HashMap<&str, Vec<&str>> = HashMap::new();
-                    let mut seen: HashSet<(&str, &str)> = HashSet::new();
-                    for &(k, v) in assigns {
-                        if needed_vars.contains(k) && seen.insert((k, v)) {
-                            m.entry(k).or_default().push(v);
-                        }
-                    }
-                    m
-                });
-                if let Some(vals) = map.get(var)
-                    && vals
-                        .iter()
-                        .any(|val| opaque_hits_claude(val, depth, false, ctx))
-                {
+                if assigns.var_hits_claude(var, depth, ctx) {
                     return true;
                 }
             }

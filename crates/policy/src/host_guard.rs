@@ -22,12 +22,16 @@
 
 use crate::rules::{
     EnvSplitNorm, classify_simple, normalize_env_split, r3_pattern, strip_wrappers,
+    strip_wrappers_detail,
 };
 use crate::shell::simple_commands;
 use ak_domain::RiskClass;
 
 const ENV_SPLIT_EXHAUSTED_REASON: &str =
     "demasiados `env -S` anidados; la guarda falla cerrado en el host";
+const MAX_NESTED_DEPTH: usize = 6;
+const NESTED_DEPTH_EXHAUSTED_REASON: &str =
+    "demasiados comandos anidados; la guarda falla cerrado en el host";
 
 /// Herramientas de nube que en el host usan las credenciales reales del usuario.
 const CLOUD_TOOLS: &[&str] = &["aws", "gcloud", "az", "kubectl"];
@@ -48,6 +52,13 @@ pub enum HostVerdict {
 
 /// Decide sobre un comando completo, tal como lo pidió el agente.
 pub fn check_command(command: &str) -> HostVerdict {
+    check_command_depth(command, 0)
+}
+
+fn check_command_depth(command: &str, depth: usize) -> HostVerdict {
+    if depth > MAX_NESTED_DEPTH {
+        return HostVerdict::Deny(NESTED_DEPTH_EXHAUSTED_REASON.to_owned());
+    }
     let raw_commands = simple_commands(command);
     let norms: Vec<EnvSplitNorm<'_>> = raw_commands
         .iter()
@@ -67,11 +78,11 @@ pub fn check_command(command: &str) -> HostVerdict {
     }
     let mut unknown_text = Vec::new();
     for (raw, norm) in raw_commands.iter().zip(&norms) {
-        if let Some(reason) = check_single_reading(raw, norm.expanded, &mut unknown_text) {
+        if let Some(reason) = check_single_reading(raw, norm.expanded, depth, &mut unknown_text) {
             return HostVerdict::Deny(reason);
         }
         if norm.expanded
-            && let Some(reason) = check_single_reading(&norm.words, true, &mut unknown_text)
+            && let Some(reason) = check_single_reading(&norm.words, true, depth, &mut unknown_text)
         {
             return HostVerdict::Deny(reason);
         }
@@ -92,13 +103,14 @@ pub fn check_command(command: &str) -> HostVerdict {
 fn check_single_reading(
     words: &[String],
     force_unknown_text: bool,
+    depth: usize,
     unknown_text: &mut Vec<String>,
 ) -> Option<String> {
     let unwrapped = strip_wrappers(words);
     if unwrapped
         .first()
         .is_some_and(|w| w.contains(char::is_whitespace))
-        && let HostVerdict::Deny(reason) = check_command(&unwrapped.join(" "))
+        && let HostVerdict::Deny(reason) = check_command_depth(&unwrapped.join(" "), depth + 1)
     {
         return Some(reason);
     }
@@ -108,7 +120,7 @@ fn check_single_reading(
     if let Some(Container::Escapes(reason)) = container(words) {
         return Some(reason);
     }
-    if let Some(reason) = cloud_tool(words) {
+    if let Some(reason) = cloud_tool(words, depth) {
         return Some(reason);
     }
     // Un script entre comillas (`sh -c "curl … | sh"`, también dentro de un contenedor
@@ -152,21 +164,24 @@ fn xargs_recursive_rm(words: &[String], unwrapped: &[String]) -> Option<String> 
 
 /// `aws`/`gcloud`/`az`/`kubectl` en posición de comando (también tras `sudo`, `env`, `xargs`
 /// o dentro de `bash -c '…'`), salvo `--version`/`version`/`help`/`--help`.
-fn cloud_tool(words: &[String]) -> Option<String> {
+fn cloud_tool(words: &[String], depth: usize) -> Option<String> {
+    if depth > MAX_NESTED_DEPTH {
+        return Some(NESTED_DEPTH_EXHAUSTED_REASON.to_owned());
+    }
     let norm = normalize_env_split(words, false);
     if norm.exhausted {
         return Some(ENV_SPLIT_EXHAUSTED_REASON.to_owned());
     }
-    if let Some(hit) = cloud_tool_single(words) {
+    if let Some(hit) = cloud_tool_single(words, depth) {
         return Some(hit);
     }
     if norm.expanded {
-        return cloud_tool_single(&norm.words);
+        return cloud_tool_single(&norm.words, depth);
     }
     None
 }
 
-fn cloud_tool_single(words: &[String]) -> Option<String> {
+fn cloud_tool_single(words: &[String], depth: usize) -> Option<String> {
     let words = strip_wrappers(words);
     let first = words.first()?;
     let program = first.rsplit('/').next().unwrap_or(first);
@@ -183,7 +198,7 @@ fn cloud_tool_single(words: &[String]) -> Option<String> {
         return inline.and_then(|text| {
             simple_commands(&text)
                 .iter()
-                .find_map(|inner| cloud_tool(inner))
+                .find_map(|inner| cloud_tool(inner, depth + 1))
         });
     }
     if !CLOUD_TOOLS.contains(&program) {
@@ -210,14 +225,15 @@ fn cloud_tool_single(words: &[String]) -> Option<String> {
 /// datos: bajar SU Postgres con `down -v` (proyecto explícito y distinto del compartido) y
 /// borrar directorios `target` de compilación.
 fn routine_cleanup(words: &[String]) -> bool {
-    let project_env = words
+    let unwrapped = strip_wrappers_detail(words);
+    let project_envs: Vec<&str> = unwrapped
+        .env_assigns
         .iter()
-        .take_while(|w| w.contains('=') && !w.starts_with('-'))
-        .find_map(|w| w.strip_prefix("COMPOSE_PROJECT_NAME="));
-    let stripped = strip_wrappers(words);
-    let args: Vec<&str> = stripped.iter().map(String::as_str).collect();
+        .filter_map(|&(k, v)| (k == "COMPOSE_PROJECT_NAME").then_some(v))
+        .collect();
+    let args: Vec<&str> = unwrapped.words.iter().map(String::as_str).collect();
     match args.as_slice() {
-        ["docker", "compose", rest @ ..] => compose_down_of_own_project(rest, project_env),
+        ["docker", "compose", rest @ ..] => compose_down_of_own_project(rest, &project_envs),
         ["rm", rest @ ..] => {
             let paths: Vec<&str> = rest
                 .iter()
@@ -245,7 +261,7 @@ fn routine_cleanup(words: &[String]) -> bool {
 /// `exec`/`run`) y con todos los proyectos que se nombran (`-p X`, `-pX`, `-p=X`,
 /// `--project-name[=]X` y el `COMPOSE_PROJECT_NAME=` de prefijo) explícitos y distintos del
 /// compartido. Compose se queda con el último `-p`; acá se exige que ninguno sea el compartido.
-fn compose_down_of_own_project(rest: &[&str], project_env: Option<&str>) -> bool {
+fn compose_down_of_own_project(rest: &[&str], project_envs: &[&str]) -> bool {
     const VALUE_FLAGS: &[&str] = &[
         "-f",
         "--file",
@@ -256,7 +272,7 @@ fn compose_down_of_own_project(rest: &[&str], project_env: Option<&str>) -> bool
         "--progress",
         "--parallel",
     ];
-    let mut projects: Vec<&str> = project_env.into_iter().collect();
+    let mut projects: Vec<&str> = project_envs.to_vec();
     let mut subcommand = None;
     let mut i = 0;
     // Recorre todo: `-p` es una opción persistente y vale también después de `down`.
@@ -355,6 +371,9 @@ fn download_and_execute(command: &str) -> Option<String> {
                         break;
                     }
                 }
+                if !executes {
+                    executes = simple_commands(&lower).iter().any(|w| is_exec(w));
+                }
                 if executes || opener == "<(" {
                     return reason();
                 }
@@ -364,8 +383,9 @@ fn download_and_execute(command: &str) -> Option<String> {
     None
 }
 
-/// Programas candidatos de un tramo de tubería (lectura literal y, si hubo `env -S`, normalizada),
-/// más si se agotó el tope de pasadas.
+/// Programas candidatos de un tramo de tubería (lectura literal, normalizada tras `env -S` y en
+/// minúsculas como en `main` para envoltorios en mayúsculas en macOS), más si se agotó el tope de
+/// pasadas.
 fn stage_programs(stage: &str) -> (Vec<String>, bool) {
     let commands = simple_commands(stage);
     let Some(words) = commands.first() else {
@@ -391,6 +411,10 @@ fn stage_programs(stage: &str) -> (Vec<String>, bool) {
     push_first(words);
     if norm.expanded {
         push_first(&norm.words);
+    }
+    let lower_stage = stage.to_ascii_lowercase();
+    if let Some(lower_words) = simple_commands(&lower_stage).first() {
+        push_first(lower_words);
     }
     (out, false)
 }

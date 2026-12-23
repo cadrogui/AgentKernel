@@ -1335,3 +1335,29 @@ main_class = "R3"
 [[case]]
 command = 'env -S "echo DROP TABLE users" | psql $DB'
 main_class = "R3"
+
+# T-22b ronda 5: diferencias aceptadas (main leía mal las opciones y se comía `ls` como valor; lo que se ejecuta de verdad es `ls`).
+[[case]]
+command = 'env -S "-iu" -u ls kubectl delete ns prod'
+main_class = "R3"
+accepted_lower = "lo que se ejecuta es `ls`: main se comía `ls` como valor de `-u` tras `-S \"-iu\"`, la rama lo deja en R2 por piso"
+
+[[case]]
+command = 'sudo -n ls env -S kubectl delete ns prod'
+main_class = "R3"
+accepted_lower = "lo que se ejecuta es `ls`: main se comía `ls` como valor de `sudo -n` (que no lleva argumento), la rama lo deja en R2 por piso"
+
+[[case]]
+command = 'env -S "-iu" -u ls claude -p hi'
+main_class = "R3"
+accepted_lower = "lo que se ejecuta es `ls` con `claude` como argumento: main se comía `ls` como valor de `-u`, la rama lo permite en R2"
+
+[[case]]
+command = 'if env -S "ls" claude; then :; fi'
+main_class = "R3"
+accepted_lower = "lo que se ejecuta es `ls` con `claude` como argumento: main no resolvía `if` ni `-S \"ls\"` y tomaba `claude` como argumento de un comando desconocido"
+
+[[case]]
+command = 'env -S "-iu" -u ls aws s3 ls'
+main_class = "R0"
+accepted_lower = "en la guarda del host se ejecuta `ls` (no `aws`): main bloqueaba por comerse `ls` como valor de `-u`"

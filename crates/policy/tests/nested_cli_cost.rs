@@ -390,3 +390,89 @@ fn many_distinct_git_config_values_stay_linear() {
     assert_ne!(decision.reason, "nested_cli");
     assert_eq!(class.class, RiskClass::R2);
 }
+
+/// B1 (T-22b ronda 5): 60.000 asignaciones distintas seguidas de 20.000 comandos `git` separados
+/// con `--config-env` no pueden reconstruir el índice por cada comando `git`.
+#[test]
+fn many_separate_git_config_env_commands_stay_linear() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let mut command = String::with_capacity(1_050_000);
+    for i in 0..60_000 {
+        use std::fmt::Write;
+        let _ = write!(command, "A={i} ");
+    }
+    command.push_str("; ");
+    for _ in 0..20_000 {
+        command.push_str("git --config-env=a.cmd=X s;");
+    }
+    let input = serde_json::json!({ "command": command });
+
+    let ((class, decision), elapsed) = measure_bounded(|| {
+        engine
+            .evaluate_tool("Bash", &input, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        elapsed <= MAX_EVAL_DURATION,
+        "60k A=i + 20k git --config-env separados tardó {:?} (tope {:?})",
+        elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert_ne!(decision.reason, "nested_cli");
+    assert_eq!(class.class, RiskClass::R2);
+}
+
+/// B2 (T-22b ronda 5): 50.000 asignaciones distintas a `A` seguidas de 15.000 comandos `git`
+/// separados que referencian la misma variable `A` en `--config-env` deben cachear el resultado
+/// por variable.
+#[test]
+fn many_separate_git_config_env_same_var_stay_linear() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let mut command = String::with_capacity(850_000);
+    for i in 0..50_000 {
+        use std::fmt::Write;
+        let _ = write!(command, "A={i} ");
+    }
+    command.push_str("; ");
+    for _ in 0..15_000 {
+        command.push_str("git --config-env=a.cmd=A s;");
+    }
+    let input = serde_json::json!({ "command": command });
+
+    let ((class, decision), elapsed) = measure_bounded(|| {
+        engine
+            .evaluate_tool("Bash", &input, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        elapsed <= MAX_EVAL_DURATION,
+        "50k A=i + 15k git --config-env=a.cmd=A tardó {:?} (tope {:?})",
+        elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert_ne!(decision.reason, "nested_cli");
+    assert_eq!(class.class, RiskClass::R2);
+}
+
+/// B3 (T-22b ronda 5): 18 capas de `env -S` con comillas escapadas en la guarda del host no
+/// pueden disparar una recursión exponencial; al agotar el tope de profundidad falla cerrado.
+#[test]
+fn host_guard_deeply_nested_env_split_fails_closed_within_budget() {
+    let mut command = "echo ok".to_owned();
+    for _ in 0..18 {
+        let escaped = command.replace('\\', "\\\\").replace('"', "\\\"");
+        command = format!(r#"env -S "{escaped}""#);
+    }
+
+    let (verdict, elapsed) = measure_bounded(|| ak_policy::host_guard::check_command(&command));
+    assert!(
+        elapsed <= MAX_EVAL_DURATION,
+        "host_guard sobre 18 capas de env -S tardó {:?} (tope {:?})",
+        elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert!(
+        matches!(verdict, ak_policy::host_guard::HostVerdict::Deny(_)),
+        "se esperaba bloqueo al agotar el tope de profundidad, resultó {verdict:?}"
+    );
+}
