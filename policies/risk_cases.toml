@@ -2996,6 +2996,175 @@ class = "R2"
 reason = "unknown"
 unknown = true
 
+# T-22c-2b-1 ronda 2: A (bajada sql_client), B1 (intérpretes con programa), B2 (envoltorios sin comando), C (variantes de productores).
+[[case]]
+command = "psql <<< 'DROP' <<< 'TABLE users'"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "psql <<< 'DELETE' <<< 'FROM users'"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "sqlite3 db <<< 'DROP' <<< 'TABLE users'"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = """echo '{"system": "hola", "model": "claude"}' | python3 -m json.tool"""
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "echo 'ver `claude` en docs' | python3 -c 'import sys; print(len(sys.stdin.read()))'"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = """echo '{"cmd": "kubectl delete ns prod"}' | python3 -m json.tool"""
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = """echo '{"cmd": "kubectl delete ns prod"}' | python3 -c 'import json,sys; print(json.load(sys.stdin))'"""
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = """echo '{"cmd": "kubectl delete ns prod"}' | node -e 'process.stdin.pipe(process.stdout)'"""
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = """echo '{"cmd": "kubectl delete ns prod"}' | ruby script.rb"""
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = """echo "import os; os.system('kubectl delete ns prod')" | python3 -"""
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = """echo "import os; os.system('kubectl delete ns prod')" | python3 -u"""
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = """echo "import os; os.system('kubectl delete ns prod')" | python3 -i"""
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo claude | xargs -n1"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | xargs"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | nohup"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | timeout 5"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | exec"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | time"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | sudo"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "xargs <<< 'kubectl delete ns prod'"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | sudo -s"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | unshare -r"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "A=1 echo 'kubectl delete ns prod' | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "time -p echo 'kubectl delete ns prod' | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "command -p echo 'kubectl delete ns prod' | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "printf 'git push --mirror\\n' | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "printf -- '%s\\n' 'kubectl delete ns prod' | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "printf -- 'kubectl delete ns prod\\n' | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
 
 
 
