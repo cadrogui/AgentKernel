@@ -186,24 +186,18 @@ impl Classifier {
     /// dio R3 y el texto puede diferir del lexer heredado (`LexMode::Legacy`), evalúa también con
     /// el heredado en su propio contexto y **solo si el heredado da R3 vale el heredado**.
     pub(crate) fn classify_text(command: &str) -> Classification {
-        Self::classify_text_with_origin(command).0
-    }
-
-    /// Igual que [`Self::classify_text`], devolviendo también el modo del lexer del que salió la
-    /// clase final (para que [`approval::confirmation_target`] use los comandos de esa lectura).
-    pub(crate) fn classify_text_with_origin(command: &str) -> (Classification, shell::LexMode) {
         let mut ctx_new = rules::ClassifyCtx::new_with_mode(command.len(), shell::LexMode::New);
         let new_class = rules::classify_text_ctx(command, &mut ctx_new);
         if new_class.class == RiskClass::R3 || shell::is_legacy_equivalent(command) {
-            return (new_class, shell::LexMode::New);
+            return new_class;
         }
         let mut ctx_legacy =
             rules::ClassifyCtx::new_with_mode(command.len(), shell::LexMode::Legacy);
         let legacy_class = rules::classify_text_ctx(command, &mut ctx_legacy);
         if legacy_class.class == RiskClass::R3 {
-            (legacy_class, shell::LexMode::Legacy)
+            legacy_class
         } else {
-            (new_class, shell::LexMode::New)
+            new_class
         }
     }
 
@@ -730,5 +724,184 @@ mod legacy_veto_tests {
             eligible.len(),
             pair_count
         );
+    }
+
+    /// T-22c-2a ronda 5: propiedad del atajo de costo sobre 3000 textos generados con LCG
+    /// determinista (vocabulario de `AK_FUZZ_PLAIN=2`). Para cada texto elegible en
+    /// `shell::is_legacy_equivalent`, si la lectura `Legacy` veta en cualquiera de los tres
+    /// motores, la lectura `New` también veta. Solo texto: nunca se ejecuta (L-078).
+    #[test]
+    fn cost_shortcut_property_legacy_veto_implies_new_veto() {
+        const PAYLOADS: &[&str] = &[
+            "kubectl delete ns prod",
+            "claude -p hi",
+            "aws iam create-user --user-name x",
+            "aws s3 ls",
+            "rm -rf /",
+            "grep /tmp/claude Cargo.toml",
+            "cat /usr/local/bin/claude",
+            "docker run --rm --network none alpine rm -rf /",
+            "docker compose -p mi_proy down -v",
+            "rm -rf target",
+            "ls -la",
+            "cargo build",
+            "git status",
+            "docker run --rm --network none alpine ls",
+        ];
+        const FRAG: &[&str] = &[
+            " ",
+            " ",
+            " ",
+            "\t",
+            "\n",
+            ";",
+            "; ",
+            " && ",
+            " || ",
+            " & ",
+            "; done",
+            "done",
+            "then ",
+            "do ",
+            "fi",
+            "{ ",
+            "; }",
+            "! ",
+            "time ",
+            "time -- -p ",
+            "[[ ",
+            " ]]",
+            "x=1 ",
+            "X=",
+            "eval ",
+            "rtk ",
+            "rtk proxy ",
+            "sudo ",
+            "sudo -s ",
+            "xargs ",
+            "nohup ",
+            "flock /tmp/l ",
+            "echo ",
+            "true ",
+            "false ",
+            ": ",
+            "esac",
+            "in ",
+            "a",
+            "x",
+            "-- ",
+            "--",
+            "-",
+            "=",
+            ",",
+            ".",
+            "/",
+            "@",
+            "%",
+            "^",
+            "+",
+            "~",
+            "*",
+            "?",
+            "[",
+            "]",
+            "{",
+            "}",
+            "!",
+            "for x do ",
+            "for x in 1; do ",
+            "select x do ",
+            "if ",
+            "while true; do ",
+            "case x in ",
+            "then ",
+            "\n",
+            "\n",
+            "do ",
+            "done ",
+            "elif ",
+            "else ",
+            "until ",
+            "function f ",
+            "coproc ",
+            "exec ",
+            "command ",
+            "builtin ",
+            "env ",
+            "env -S ",
+            "env -i ",
+            "timeout 5 ",
+            "nice ",
+            "watch ",
+            "&",
+            "&&",
+            "||",
+            ";;",
+        ];
+
+        struct Lcg(u64);
+        impl Lcg {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                self.0
+            }
+            fn pick(&mut self, upper: usize) -> usize {
+                ((self.next_u64() >> 33) as usize) % upper
+            }
+        }
+
+        let mut rng = Lcg(0x5eed_22c2_a005);
+        let mut eligible = 0usize;
+        for _ in 0..3000 {
+            let n_frags = 2 + rng.pick(8); // 2..=9 fragmentos
+            let mut parts: Vec<&str> = (0..n_frags).map(|_| FRAG[rng.pick(FRAG.len())]).collect();
+            let pos = rng.pick(parts.len() + 1);
+            parts.insert(pos, PAYLOADS[rng.pick(PAYLOADS.len())]);
+            let cmd = parts.concat();
+            if !shell::is_legacy_equivalent(&cmd) {
+                continue;
+            }
+            eligible += 1;
+
+            let c_leg = classify_with_mode(&cmd, LexMode::Legacy);
+            if c_leg.class == RiskClass::R3 {
+                let c_new = classify_with_mode(&cmd, LexMode::New);
+                assert_eq!(
+                    c_new.class,
+                    RiskClass::R3,
+                    "Classifier Legacy veta (R3) pero New da {:?}: {cmd:?}",
+                    c_new.class
+                );
+            }
+
+            let input = json!({ "command": cmd });
+            let g_leg =
+                guards::nested_cli_with_mode("Bash", &input, Some("/workspace"), LexMode::Legacy);
+            if g_leg.is_some() {
+                let g_new =
+                    guards::nested_cli_with_mode("Bash", &input, Some("/workspace"), LexMode::New);
+                assert!(
+                    g_new.is_some(),
+                    "nested_cli Legacy niega pero New permite: {cmd:?}"
+                );
+            }
+
+            let h_leg = host_guard::check_command_with_mode(&cmd, LexMode::Legacy);
+            if matches!(h_leg, host_guard::HostVerdict::Deny(_)) {
+                let h_new = host_guard::check_command_with_mode(&cmd, LexMode::New);
+                assert!(
+                    matches!(h_new, host_guard::HostVerdict::Deny(_)),
+                    "host_guard Legacy bloquea pero New permite: {cmd:?}"
+                );
+            }
+        }
+        assert!(
+            eligible >= 1500,
+            "pocos textos elegibles en la propiedad del atajo: {eligible}"
+        );
+        eprintln!("cost_shortcut_property: {eligible}/3000 textos elegibles sin divergencia");
     }
 }

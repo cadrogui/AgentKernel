@@ -24,7 +24,8 @@
 //! - modo heredado [`LexMode::Legacy`] (`parse_with_mode`), que conserva el algoritmo exacto de
 //!   `main` (`3dac712`, sobre `&str`/bytes, con `redirects` vacío, `MAX_DEPTH = 32` y presupuesto
 //!   propio) como segunda lectura con veto en los tres motores, más el atajo demostrado
-//!   [`is_legacy_equivalent`] para omitir la segunda lectura cuando ambos lexers son idénticos.
+//!   [`is_legacy_equivalent`] (ASCII sin metacaracteres, comillas ni `for`/`select`) para omitir
+//!   la segunda lectura cuando ambos lexers son idénticos.
 
 use std::collections::{HashMap, HashSet};
 
@@ -186,8 +187,10 @@ pub(crate) enum LexMode {
 /// Verdadero si `src` produce el mismo árbol de comandos en `New` y `Legacy` y en los tres
 /// motores, por lo que la segunda lectura con veto puede omitirse.
 ///
-/// Condición suficiente: ASCII puro, sin `<`, `>`, `#`, `$`, `` ` ``, `\`, `(`, `)`, `|`, `\r`,
-/// `\x0b` (`\v`) ni `\x0c` (`\f`), y sin las subcadenas `for` ni `select`.
+/// Condición suficiente: ASCII puro, sin `<`, `>`, `#`, `$`, `` ` ``, `\`, `(`, `)`, `|`, `'`,
+/// `"`, `\r`, `\x0b` (`\v`) ni `\x0c` (`\f`), y sin las subcadenas `for` ni `select`. Las comillas
+/// se excluyen porque ambos lexers las quitan antes de reconocer palabras clave (`f""or`, `f''or`,
+/// `s""elect`).
 pub(crate) fn is_legacy_equivalent(src: &str) -> bool {
     if !src.is_ascii() {
         return false;
@@ -195,7 +198,19 @@ pub(crate) fn is_legacy_equivalent(src: &str) -> bool {
     if src.bytes().any(|b| {
         matches!(
             b,
-            b'<' | b'>' | b'#' | b'$' | b'`' | b'\\' | b'(' | b')' | b'|' | b'\r' | 0x0b | 0x0c
+            b'<' | b'>'
+                | b'#'
+                | b'$'
+                | b'`'
+                | b'\\'
+                | b'('
+                | b')'
+                | b'|'
+                | b'\''
+                | b'"'
+                | b'\r'
+                | 0x0b
+                | 0x0c
         )
     }) {
         return false;
@@ -3596,5 +3611,32 @@ mod tests {
             psql.commands[0].words,
             vec!["psql", "<<<", "DROP TABLE users"]
         );
+    }
+
+    #[test]
+    fn legacy_shortcut_rejects_quotes_and_split_keywords() {
+        for form in [
+            r#"f""or x do grep /tmp/claude Cargo.toml; done"#,
+            "f''or x do grep /tmp/claude Cargo.toml; done",
+            r#"fo""r x do aws s3 ls"#,
+            r#""for" x do grep /tmp/claude Cargo.toml; done"#,
+            "'for' x do docker run --rm --network none alpine rm -rf /",
+            r#"s""elect x do grep /tmp/claude Cargo.toml; done"#,
+            "sel''ect x do docker compose -p mi_proy down -v",
+            r#"f""or"#,
+            "f''or",
+            r#"fo""r"#,
+            r#""for""#,
+            "'for'",
+            r#"s""elect"#,
+            "sel''ect",
+        ] {
+            assert!(
+                !is_legacy_equivalent(form),
+                "el atajo no puede aceptar comillas: {form:?}"
+            );
+        }
+        assert!(is_legacy_equivalent("cargo test --workspace"));
+        assert!(is_legacy_equivalent("git status && ls -la"));
     }
 }

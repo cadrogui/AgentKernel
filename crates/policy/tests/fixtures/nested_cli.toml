@@ -2418,3 +2418,39 @@ deny = false
 tool = "Bash"
 input = { command = "python3 -c 'print(1)' <<< 'claude -p hi'" }
 deny = false
+
+# T-22c-2a ronda 5: palabras clave partidas con comillas no saltean el veto heredado.
+[[case]]
+tool = "Bash"
+input = { command = 'f""or x do grep /tmp/claude Cargo.toml; done' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "for x do grep /tmp/claude Cargo.toml; done" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "f''or x do grep /tmp/claude Cargo.toml; done" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 's""elect x do grep /tmp/claude Cargo.toml; done' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'f""or x do claude -p hi; done' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '"for" x do grep /tmp/claude Cargo.toml; done' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "grep /tmp/claude Cargo.toml" }
+deny = false

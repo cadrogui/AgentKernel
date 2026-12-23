@@ -2667,3 +2667,19 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: al escanear sustituciones dentro de un rango (`scan_raw_substitutions_range`), acotar el inicio al rango pero buscar el cierre sobre la vista completa (o no anotar en `seen_subs` nada leído sobre una vista recortada); en `is_at_cmd_pos`, `--` tras `time` siempre cierra el bucle de opciones; y en `nested_cli_simple_prepared`, el chequeo temprano de here-strings aplica solo cuando no queda programa (`sudo -s <<< …`, `unshare -r <<< …`), mientras que con programa va al final junto a los argumentos con espacios tras las exenciones.
 - Trigger: `scan_raw_substitutions_range` e `is_at_cmd_pos` en `crates/policy/src/shell.rs`, y el chequeo de here-strings en `crates/policy/src/guards.rs`.
 - Aplicaciones: 1 (T-22c-2a ronda 4, puntos B.1, B.2 y B.3)
+
+
+### L-1058 · Una condición de equivalencia se escribe sobre lo que ven los lexers tras quitar comillas, no sobre el texto crudo, y se prueba con textos generados · 2026-12-23 · estado: ACTIVA
+- Síntoma: en T-22c-2a ronda 5, `shell::is_legacy_equivalent` buscaba las subcadenas `for` y `select` en el texto crudo pero dejaba pasar `'` y `"`. Con palabras clave partidas con comillas (`f""or x do grep /tmp/claude Cargo.toml; done`, `f''or x do docker run --rm --network none alpine rm -rf /`, `s""elect …`), el atajo devolvía `true`, salteaba la lectura heredada y bajaba de `deny`/`DENY` a `allow`/`R2`. El test sobre fixtures no lo vio porque ningún fixture combinaba `f""or` con `do`.
+- Causa raíz: escribir una condición suficiente de equivalencia asumiendo que los lexers leen el texto crudo cuando ambos quitan comillas antes de reconocer palabras clave, y validar el atajo solo contra fixtures fijos en lugar de generar textos dentro de la región que el atajo acepta.
+- Regla: toda condición de equivalencia que saltea una lectura de seguridad se escribe sobre los bytes/tokens que los lexers transforman (incluyendo `'` y `"` cuando se quitan comillas antes de reconocer palabras clave) y se acompaña de un test de propiedad con generador determinista dentro de la región elegible del atajo que afirme `Legacy` veta ⇒ `New` veta en todos los motores.
+- Trigger: cualquier cambio en `shell::is_legacy_equivalent` o en otro atajo que omita una segunda lectura de seguridad.
+- Aplicaciones: 1 (T-22c-2a ronda 5: exclusión de `'` y `"` en `is_legacy_equivalent` y `cost_shortcut_property_legacy_veto_implies_new_veto` en `crates/policy/src/lib.rs`)
+
+
+### L-1059 · Un dato derivado de la clasificación tiene que unir las lecturas igual que la decisión, no elegir una sola · 2026-12-23 · estado: ACTIVA
+- Síntoma: en T-22c-2a ronda 5, `approval::confirmation_target` tomaba solo la lectura que había producido la clase final (`classify_text_with_origin`). Cuando la lectura `New` ya daba `R3` por una primera parte del comando (`kubectl delete ns staging && …` o `aws iam create-policy … && …`) y dejaba una segunda destrucción dentro de una comilla ambigua que `Legacy` sí veía (`kubectl delete ns prod`), el texto a tipear omitía el segundo recurso (o devolvía `None`), mientras que en `main` lo exigía.
+- Causa raíz: derivar un dato de seguridad secundario (el recurso a tipear en la aprobación) de una única lectura ganadora en lugar de combinar ambas lecturas como hace el veto.
+- Regla: todo dato derivado de una clasificación con doble lectura (`confirmation_target` y equivalentes) se construye uniendo las dos lecturas: las partes de `Legacy` en su orden más las de `New` no contenidas como subcadena en ninguna de `Legacy` (usando solo `New` cuando el texto es equivalente o `Legacy` se trunca, y `None` si `New` se trunca).
+- Trigger: cualquier cambio en `crates/policy/src/approval.rs` o en funciones que reanalicen un comando tras `Classifier::classify_text`.
+- Aplicaciones: 1 (T-22c-2a ronda 5: `destruction_targets` y unión de lecturas en `crates/policy/src/approval.rs`)

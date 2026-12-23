@@ -1044,3 +1044,49 @@ note = "T-22c-2a r4: coproc case cubierto por veto heredado"
 command = "echo \"$(false && function f case)\" \"; echo '\"; kubectl delete ns prod # '"
 expect = "deny"
 note = "T-22c-2a r4: function f case cubierto por veto heredado"
+
+# T-22c-2a ronda 5: palabras clave partidas con comillas no saltean el veto heredado.
+[[case]]
+command = 'f""or x do docker run --rm --network none alpine rm -rf /'
+expect = "deny"
+note = "T-22c-2a r5: f\"\"or con comillas desactiva el atajo de costo"
+
+[[case]]
+command = "for x do docker run --rm --network none alpine rm -rf /"
+expect = "deny"
+note = "T-22c-2a r5: for sin comillas cubierto por veto heredado"
+
+[[case]]
+command = "f''or x do docker run --rm --network none alpine rm -rf /"
+expect = "deny"
+note = "T-22c-2a r5: f''or con comillas desactiva el atajo de costo"
+
+[[case]]
+command = "'for' x do docker run --rm --network none alpine rm -rf /"
+expect = "deny"
+note = "T-22c-2a r5: 'for' con comillas desactiva el atajo de costo"
+
+[[case]]
+command = 'f""or x do rm -rf target'
+expect = "deny"
+note = "T-22c-2a r5: f\"\"or ante rm -rf target"
+
+[[case]]
+command = 'f""or x do kubectl delete ns prod; done'
+expect = "deny"
+note = "T-22c-2a r5: f\"\"or ante kubectl delete ns prod"
+
+[[case]]
+command = "fo''r x do aws s3 ls"
+expect = "deny"
+note = "T-22c-2a r5: fo''r ante aws s3 ls"
+
+[[case]]
+command = 'f""or x do aws s3 ls'
+expect = "deny"
+note = "T-22c-2a r5: f\"\"or ante aws s3 ls"
+
+[[case]]
+command = "docker run --rm --network none alpine rm -rf /"
+expect = "allow"
+note = "T-22c-2a r5 control: contenedor desechable sin red"

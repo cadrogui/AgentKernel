@@ -2092,3 +2092,72 @@ main_class = "R3"
 [[case]]
 command = "echo \"$(false && function f case)\" \"; echo '\"; kubectl delete ns prod # '"
 main_class = "R3"
+
+# T-22c-2a ronda 5: t22c2a-probe-r4.json (palabras clave partidas con comillas).
+[[case]]
+command = 'f""or x do grep /tmp/claude Cargo.toml; done'
+main_class = "R2"
+
+[[case]]
+command = "for x do grep /tmp/claude Cargo.toml; done"
+main_class = "R2"
+
+[[case]]
+command = "f''or x do grep /tmp/claude Cargo.toml; done"
+main_class = "R2"
+
+[[case]]
+command = 's""elect x do grep /tmp/claude Cargo.toml; done'
+main_class = "R2"
+
+[[case]]
+command = 'f""or x do docker run --rm --network none alpine rm -rf /'
+main_class = "R3"
+
+[[case]]
+command = "for x do docker run --rm --network none alpine rm -rf /"
+main_class = "R3"
+
+[[case]]
+command = "f''or x do docker run --rm --network none alpine rm -rf /"
+main_class = "R3"
+
+[[case]]
+command = 'f""or x do rm -rf target'
+main_class = "R3"
+
+[[case]]
+command = 'f""or x do kubectl delete ns prod; done'
+main_class = "R2"
+
+[[case]]
+command = 'f""or x do claude -p hi; done'
+main_class = "R2"
+
+[[case]]
+command = '"for" x do grep /tmp/claude Cargo.toml; done'
+main_class = "R2"
+
+[[case]]
+command = "'for' x do docker run --rm --network none alpine rm -rf /"
+main_class = "R3"
+
+[[case]]
+command = "fo''r x do aws s3 ls"
+main_class = "R2"
+
+[[case]]
+command = 'f""or x do aws s3 ls'
+main_class = "R2"
+
+[[case]]
+command = "sel''ect x do docker compose -p mi_proy down -v"
+main_class = "R2"
+
+[[case]]
+command = "grep /tmp/claude Cargo.toml"
+main_class = "R0"
+
+[[case]]
+command = "docker run --rm --network none alpine rm -rf /"
+main_class = "R3"
