@@ -1098,3 +1098,147 @@ fn docker_seccomp_positive_control_allows_syscalls_without_custom_profile() {
     );
     assert!(client().owned(&owner.0).unwrap().is_empty());
 }
+
+/// T-22c-2a: conformidad del lexer de shell contra `bash` 5 real dentro de la imagen de test
+/// (`--rm --network none`), cubriendo las formas que `bash` 3.2 de macOS no soporta (`\u`/`\U`,
+/// `|&`, `&>>`, `{nombre}>`, `;;&`, `;&`). Solo comandos inofensivos (`p1`, `p2`, `echo`, `true`).
+#[test]
+#[ignore = "requiere Docker y la imagen de test (just test-sandbox)"]
+fn shell_lexer_conformance_matches_bash_5_in_sandbox() {
+    let img = image();
+    let ver_out = std::process::Command::new("docker")
+        .args([
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            &img,
+            "bash",
+            "-c",
+            "printf '%s' \"$BASH_VERSION\"",
+        ])
+        .output()
+        .expect("falló al ejecutar docker");
+    assert!(
+        ver_out.status.success(),
+        "docker bash --version falló: {}",
+        String::from_utf8_lossy(&ver_out.stderr)
+    );
+    let bash_ver = String::from_utf8_lossy(&ver_out.stdout);
+    assert!(
+        bash_ver.starts_with('5'),
+        "se esperaba bash 5 en la imagen {img}, salió {bash_ver:?}"
+    );
+
+    // (script, desviación deliberada)
+    let cases: &[(&str, Option<&str>)] = &[
+        ("2>/dev/null p1>out -a", None),
+        ("</dev/null p1 -a >out 2>&1", None),
+        ("p1 &>>out -a", None),
+        ("exec {fd}>out; p1 -a", None),
+        ("$'\\u00701' -a", None),
+        ("$'\\U000000701' -a", None),
+        ("$'p1\\0ignorado' -a", None),
+        ("p\\\n1 -a \\\n -b", None),
+        ("p1 #'\np2 -a\n#'", None),
+        ("p1 a\u{00a0}b c", None),
+        ("echo $(echo ')'; p1 -a) >/dev/null", None),
+        ("echo \"$(echo ')'; p1 -a)\" >/dev/null", None),
+        ("echo `echo \\`p1 -a\\`` >/dev/null", None),
+        ("p1 -a |& p2 -b", None),
+        ("case x in x) p1 -a;& y) p2 -b;; esac", None),
+        ("case x in x) p1 -a;;& x) p2 -b;; esac", None),
+        ("p1 <<'EOF' -a\n'comilla sin cerrar\nEOF\np2 -b", None),
+        ("p1 <<-'EOF' -a\n\tlinea\n\tEOF\np2 -b", None),
+        ("p1 <<<'hola mundo'", None),
+        ("(( 1 < 2 )) && p1 -a", None),
+        ("[[ a == @(#|a) ]] && p1 -a", None),
+        // D3: desviación deliberada en comillas dobles.
+        ("p1 \"a\\zb\"", Some("D3")),
+    ];
+
+    // Ejecuta todos los casos en un único contenedor efímero sin red dentro de un directorio temporal.
+    let mut full_script = String::from(
+        "set -u\n\
+         exec 9>&1\n\
+         p1() { printf '%s\\0' CMD p1 \"$#\" \"$@\" >&9; }\n\
+         p2() { printf '%s\\0' CMD p2 \"$#\" \"$@\" >&9; }\n\
+         d=$(mktemp -d)\n\
+         cd \"$d\"\n",
+    );
+    for (idx, &(script, _)) in cases.iter().enumerate() {
+        full_script.push_str(&format!("printf 'CASE\\0%d\\0' {idx} >&9\n"));
+        full_script.push_str(script);
+        full_script.push('\n');
+    }
+
+    let out = std::process::Command::new("docker")
+        .args([
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            &img,
+            "bash",
+            "-f",
+            "-c",
+            &full_script,
+        ])
+        .output()
+        .expect("falló al ejecutar bash 5 en docker");
+    assert!(
+        out.status.success(),
+        "bash 5 falló (stderr={})",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut by_case: Vec<Vec<Vec<String>>> = vec![Vec::new(); cases.len()];
+    let mut cur_case: Option<usize> = None;
+    let mut fields = out.stdout.split(|&b| b == 0);
+    while let Some(tag) = fields.next() {
+        if tag == b"CASE" {
+            let idx: usize = std::str::from_utf8(fields.next().expect("idx"))
+                .unwrap()
+                .parse()
+                .unwrap();
+            cur_case = Some(idx);
+        } else if tag == b"CMD" {
+            let idx = cur_case.expect("CMD antes de CASE");
+            let name = String::from_utf8_lossy(fields.next().expect("name")).into_owned();
+            let argc: usize = std::str::from_utf8(fields.next().expect("argc"))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut argv = Vec::with_capacity(1 + argc);
+            argv.push(name);
+            for _ in 0..argc {
+                argv.push(String::from_utf8_lossy(fields.next().expect("arg")).into_owned());
+            }
+            by_case[idx].push(argv);
+        }
+    }
+
+    for (idx, &(script, deviation)) in cases.iter().enumerate() {
+        let bash_calls = &by_case[idx];
+        let parsed_p_calls: Vec<Vec<String>> = ak_policy::simple_commands(script)
+            .into_iter()
+            .filter(|w| matches!(w.first().map(String::as_str), Some("p1" | "p2")))
+            .collect();
+        if deviation == Some("D3") {
+            assert_eq!(bash_calls, &vec![vec!["p1".to_owned(), "a\\zb".into()]]);
+            assert_eq!(parsed_p_calls, vec![vec!["p1".to_owned(), "azb".into()]]);
+        } else {
+            for call in bash_calls {
+                assert!(
+                    parsed_p_calls.contains(call),
+                    "divergencia con bash {bash_ver} en {script:?}:\n  bash: {bash_calls:?}\n  parse: {parsed_p_calls:?}"
+                );
+            }
+            assert_eq!(
+                parsed_p_calls.len(),
+                bash_calls.len(),
+                "cantidad distinta con bash {bash_ver} en {script:?}:\n  bash: {bash_calls:?}\n  parse: {parsed_p_calls:?}"
+            );
+        }
+    }
+}

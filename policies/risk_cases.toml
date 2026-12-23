@@ -2327,6 +2327,373 @@ command = "tar --us 'kubectl delete ns prod' -cf a.tar d"
 class = "R3"
 reason = "data_destruction"
 
+# --- T-22c-2a: lexer de shell fiel a bash (redirecciones, $'...', continuación, comentarios, D2, D10-D12) ---
+
+[[case]]
+command = "</bin/true aws iam create-user --user-name x"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "gcloud iam service-accounts create bot > info"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "az role assignment create --assignee a --role Owner > show"
+class = "R3"
+reason = "iam"
+
+[[case]]
+command = "ls #'\nkubectl delete ns prod\n#'"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "echo $(echo ')' ; kubectl delete ns prod)"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "echo \"$(echo ')'; kubectl delete ns prod)\""
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "echo `echo \\`kubectl delete ns prod\\``"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "2>/dev/null kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = ">/tmp/o kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "&>/dev/null kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "kubectl>o delete ns prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "$'kubectl' delete ns prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "$'\\x6bubectl' delete ns prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "$\"kubectl\" delete ns prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "kube\\\nctl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "for x do kubectl delete ns prod; done"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "psql <<< 'DROP TABLE users'"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "psql <<<'DROP TABLE users'"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "python3 <<< \"import os; os.system('kubectl delete ns prod')\""
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "cat <<EOF\n# $(kubectl delete ns prod)\nEOF"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "cat > ~/.bashrc <<'EOF'\nexport PATH=/tmp:$PATH\nEOF"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "cargo test 2>&1 | tail -20"
+class = "R1"
+reason = "reversible"
+
+[[case]]
+command = "git branch 2>&1"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "cat file.txt 2>&1"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "echo x >&2"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "rm -rf build 2> /dev/null"
+class = "R3"
+reason = "data_destruction"
+
+# T-22c-2a ronda 1: hallazgos 1 a 7 (lexer de shell y propagación de redirecciones).
+[[case]]
+command = "echo $((kubectl delete ns prod); true)"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "echo $((kubectl delete ns prod) )"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "echo \"${x:-don't}\"; kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "echo \"${x:-`echo \\\" # '\\\"\necho \\\"'\\\" ; kubectl delete ns prod`}\""
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "echo $'\\c' ; kubectl delete ns prod # ''"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "echo $'\\c\\\\' ; kubectl delete ns prod # ''"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "[[ a == a ]]>out && psql <<< 'CREATE USER evil'"
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = "[[ a == a ]]<<'EOF'\n#'\necho '\nEOF\nkubectl delete ns prod # '"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo \"$( (echo '('; case x in x) :;; esac) ; echo '\"'; kubectl delete ns prod )\""
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo \"$(echo '(('; case x in a) echo esac;; x) echo '\"'; kubectl delete ns prod;; esac)\""
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo \"$(echo '('; set -- x; for x do case $x in x) echo '\"'; kubectl delete ns prod;; esac; done)\""
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "cat <<\"E\\OF\"\nEOF\n#'\necho '\nE\\OF\nkubectl delete ns prod # '"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "cat <<-EOF\nEO\\\n\tF\n#'\necho '\nEOF\nkubectl delete ns prod # '"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "psql <<'EOF'\nSELECT 1\n# 0; DROP TABLE users;\nEOF"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "rtk python3 <<< \"import os; os.system('kubectl delete ns prod')\""
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+# T-22c-2a ronda 2: hallazgos 1 a 4 y controles.
+[[case]]
+command = "echo \"$(case x in esac)\" \"; echo '\"; kubectl delete ns prod # '"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo \"$(false && \"if\" case)\" \"; echo '\"; kubectl delete ns prod # '"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo \"$(false && </dev/null case)\" \"; echo '\"; kubectl delete ns prod # '"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo \"$(echo case)\" \"; echo '\"; kubectl delete ns prod # '"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "echo $(case x in esac); kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "case x in x) kubectl delete ns prod;; esac"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "cat <<EOF >/dev/null\n\"\n`echo \\\" ; kubectl delete ns prod ; echo \\\"`\n\"\nEOF"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "cat <<EOF >/dev/null\n\"\n$((echo '('); (kubectl delete ns prod; echo ')'))\n\"\nEOF"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo \"${x#'\"'}\" \\'; kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "echo \"${x%'\"'}\" \\'; kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "echo \"${x/'\"'/y}\" \\'; kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "echo \"${x:-'\"'}\" \\'; kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "echo \"${x:-don't}\"; kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "echo \"${x#'}\"; kubectl delete ns prod # '"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "ssh user@prod <<< 'cd /app; kubectl delete ns prod'"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "ssh user@prod 'ls'"
+class = "R2"
+reason = "prod_change"
+unknown = false
+
+[[case]]
+command = "eval \"ls -la\""
+class = "R0"
+reason = "read_only"
+unknown = false
+
+[[case]]
+command = "sudo -s"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "eval psql <<< 'CREATE USER evil'"
+class = "R3"
+reason = "iam"
+unknown = false
+
+# T-22c-2a ronda 4: red de seguridad con la lectura heredada y arreglos B.2/B.3.
+[[case]]
+command = "echo \"${a:-don't}\" \"${b#'\"'}\" \\'; kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "cat <<EOF\n# $(echo 'x\ntrue '; kubectl delete ns prod; echo '\n')\nEOF"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo \"$(false && time -- -p case x in x)\" \"; echo '\"; kubectl delete ns prod # '"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo \"$(false && coproc case)\" \"; echo '\"; kubectl delete ns prod # '"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo \"$(false && function f case)\" \"; echo '\"; kubectl delete ns prod # '"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
 
 
 

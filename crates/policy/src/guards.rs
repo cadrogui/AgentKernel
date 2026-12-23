@@ -21,7 +21,7 @@ use crate::rules::{
     short_group_valued_flag, sort_exec_commands, strip_make_recipe_prefixes,
     strip_wrappers_detail_readings, tar_exec_commands, unwrap_flock, unwrap_rtk, words_byte_len,
 };
-use crate::shell::simple_commands;
+use crate::shell::{self, LexMode, Redirect, RedirectOp, TRUNCATED_SENTINEL};
 use crate::tools::canonical_tool;
 
 /// Motivo del deny por `/proc/*/environ`, con el que queda en `policy.decided`.
@@ -148,6 +148,7 @@ struct SimpleMemoKey {
 
 struct ScanCtx<'a> {
     cwd: Option<&'a str>,
+    lex_mode: LexMode,
     budget: usize,
     /// Estado acumulado: algún `cd`/`pushd` hacia fuera de `cwd` (o sin destino) o un `ln` con
     /// origen fuera de `cwd` desactiva la exención de rutas relativas para el resto del análisis.
@@ -167,12 +168,13 @@ struct ScanCtx<'a> {
 }
 
 impl<'a> ScanCtx<'a> {
-    fn new(cwd: Option<&'a str>, command_len: usize) -> Self {
+    fn new(cwd: Option<&'a str>, command_len: usize, lex_mode: LexMode) -> Self {
         let budget = command_len
             .saturating_mul(NESTED_CLI_BUDGET_MULTIPLIER)
             .clamp(MIN_NESTED_CLI_BUDGET, MAX_NESTED_CLI_BUDGET);
         Self {
             cwd,
+            lex_mode,
             budget,
             left_cwd: false,
             saw_claude: false,
@@ -389,12 +391,39 @@ fn proc_token_hit(token: &str) -> bool {
 }
 
 /// Si una llamada a `Bash` intenta lanzar una CLI anidada de Claude Code, el comando que lo delata.
+///
+/// A.4 (red de seguridad con veto): evalúa primero con el lexer nuevo (`LexMode::New`); si no
+/// niega y el texto puede diferir del lexer heredado (`LexMode::Legacy`), evalúa también con el
+/// heredado en su propio contexto y **solo si el heredado niega vale el heredado**.
 pub fn nested_cli(tool: &str, input: &serde_json::Value, cwd: Option<&str>) -> Option<String> {
     if canonical_tool(tool) != "Bash" {
         return None;
     }
     let command = input.get("command").and_then(serde_json::Value::as_str)?;
-    let mut ctx = ScanCtx::new(cwd, command.len());
+    let mut ctx_new = ScanCtx::new(cwd, command.len(), LexMode::New);
+    if nested_cli_text(command, 0, true, &mut ctx_new) {
+        return Some(command.to_owned());
+    }
+    if shell::is_legacy_equivalent(command) {
+        return None;
+    }
+    let mut ctx_legacy = ScanCtx::new(cwd, command.len(), LexMode::Legacy);
+    nested_cli_text(command, 0, true, &mut ctx_legacy).then(|| command.to_owned())
+}
+
+/// Evalúa `nested_cli` en un único modo del lexer (solo tests).
+#[cfg(test)]
+pub(crate) fn nested_cli_with_mode(
+    tool: &str,
+    input: &serde_json::Value,
+    cwd: Option<&str>,
+    mode: LexMode,
+) -> Option<String> {
+    if canonical_tool(tool) != "Bash" {
+        return None;
+    }
+    let command = input.get("command").and_then(serde_json::Value::as_str)?;
+    let mut ctx = ScanCtx::new(cwd, command.len(), mode);
     nested_cli_text(command, 0, true, &mut ctx).then(|| command.to_owned())
 }
 
@@ -409,38 +438,84 @@ pub(crate) fn nested_cli_without_cache(
         return None;
     }
     let command = input.get("command").and_then(serde_json::Value::as_str)?;
-    let mut ctx = ScanCtx::new(cwd, command.len());
-    ctx.memo_enabled = false;
-    nested_cli_text(command, 0, true, &mut ctx).then(|| command.to_owned())
+    let mut ctx_new = ScanCtx::new(cwd, command.len(), LexMode::New);
+    ctx_new.memo_enabled = false;
+    if nested_cli_text(command, 0, true, &mut ctx_new) {
+        return Some(command.to_owned());
+    }
+    if shell::is_legacy_equivalent(command) {
+        return None;
+    }
+    let mut ctx_legacy = ScanCtx::new(cwd, command.len(), LexMode::Legacy);
+    ctx_legacy.memo_enabled = false;
+    nested_cli_text(command, 0, true, &mut ctx_legacy).then(|| command.to_owned())
 }
 
 /// Inspecciona texto de shell partido en comandos simples. `allow_arg_rule` habilita la regla
 /// amplia de lanzadores (`claude` como argumento de un programa que puede lanzar binarios), y se
 /// apaga al re-partir un argumento con espacios libre para evitar falsos positivos.
 fn nested_cli_text(src: &str, depth: usize, allow_arg_rule: bool, ctx: &mut ScanCtx<'_>) -> bool {
+    nested_cli_text_with_redirects(src, &[], depth, allow_arg_rule, ctx)
+}
+
+/// Igual que [`nested_cli_text`], propagando redirecciones heredadas del comando exterior (p. ej.
+/// `eval bash <<< 'claude -p hi'`, `rtk run -c`, `flock -c`).
+fn nested_cli_text_with_redirects(
+    src: &str,
+    inherited_redirects: &[Redirect],
+    depth: usize,
+    allow_arg_rule: bool,
+    ctx: &mut ScanCtx<'_>,
+) -> bool {
     if !ctx.consume(src.len()) {
         return true;
     }
-    let raw_cmds = simple_commands(src);
-    let mut all_cmds: Vec<Cow<'_, [String]>> = Vec::with_capacity(raw_cmds.len());
-    for words in &raw_cmds {
-        let norm = normalize_env_split_readings(words, false);
+    let mode = ctx.lex_mode;
+    let mut parsed = shell::parse_with_mode(src, mode);
+    // D11: al superar el tope de profundidad del lexer, `nested_cli` niega siempre.
+    if parsed.truncated {
+        return true;
+    }
+    if !inherited_redirects.is_empty() {
+        if parsed.commands.is_empty() {
+            parsed.commands.push(crate::shell::SimpleCommand {
+                words: Vec::new(),
+                redirects: inherited_redirects.to_vec(),
+                terminator: crate::shell::Terminator::End,
+                piped_to_next: false,
+            });
+        } else {
+            for cmd in &mut parsed.commands {
+                cmd.redirects.extend_from_slice(inherited_redirects);
+            }
+        }
+    }
+    let mut all_cmds: Vec<(Cow<'_, [String]>, &[Redirect])> =
+        Vec::with_capacity(parsed.commands.len());
+    for cmd in &parsed.commands {
+        let norm = normalize_env_split_readings(&cmd.words, false, mode);
         if norm.exhausted {
             return true;
         }
-        all_cmds.push(Cow::Borrowed(words.as_slice()));
+        all_cmds.push((
+            Cow::Borrowed(cmd.words.as_slice()),
+            cmd.redirects.as_slice(),
+        ));
         for exp in norm.expanded {
-            all_cmds.push(Cow::Owned(exp));
+            all_cmds.push((Cow::Owned(exp), cmd.redirects.as_slice()));
         }
     }
     let mut reading_words: Vec<&[String]> = Vec::with_capacity(all_cmds.len());
+    let mut reading_redirects: Vec<&[Redirect]> = Vec::with_capacity(all_cmds.len());
     let mut details: Vec<Unwrapped<'_>> = Vec::with_capacity(all_cmds.len());
-    for words in &all_cmds {
-        let (base, alt) = strip_wrappers_detail_readings(words);
+    for (words, redirects) in &all_cmds {
+        let (base, alt) = strip_wrappers_detail_readings(words, mode);
         reading_words.push(words.as_ref());
+        reading_redirects.push(redirects);
         details.push(base);
         if let Some(alt_u) = alt {
             reading_words.push(words.as_ref());
+            reading_redirects.push(redirects);
             details.push(alt_u);
         }
     }
@@ -461,6 +536,7 @@ fn nested_cli_text(src: &str, depth: usize, allow_arg_rule: bool, ctx: &mut Scan
     if !ctx.saw_claude
         && mentions_exact_claude(
             &reading_words,
+            &reading_redirects,
             &non_path_masks,
             ctx.cwd,
             ctx.allow_relative(),
@@ -478,7 +554,7 @@ fn nested_cli_text(src: &str, depth: usize, allow_arg_rule: bool, ctx: &mut Scan
 
     // Variables de entorno ejecutables a nivel de texto (incluye pares `GIT_CONFIG_KEY_0` +
     // `GIT_CONFIG_VALUE_0` repartidos entre comandos simples del mismo script, B5).
-    for value in exec_env_values(&assigns) {
+    for value in exec_env_values(&assigns, mode) {
         if opaque_hits_claude(&value, depth, false, ctx) {
             return true;
         }
@@ -488,11 +564,13 @@ fn nested_cli_text(src: &str, depth: usize, allow_arg_rule: bool, ctx: &mut Scan
     let mut assign_index = AssignIndex::new(&assigns, assign_scope);
     reading_words
         .iter()
+        .zip(&reading_redirects)
         .zip(&details)
         .zip(&non_path_masks)
-        .any(|((words, detail), mask)| {
+        .any(|(((words, redirects), detail), mask)| {
             nested_cli_simple_prepared(
                 words,
+                redirects,
                 detail,
                 mask,
                 depth,
@@ -522,16 +600,38 @@ fn nested_cli_text_nested(
     allow_arg_rule: bool,
     ctx: &mut ScanCtx<'_>,
 ) -> bool {
+    nested_cli_text_nested_with_redirects(src, &[], depth, allow_arg_rule, ctx)
+}
+
+/// Igual que [`nested_cli_text_nested`], propagando redirecciones heredadas del comando exterior.
+fn nested_cli_text_nested_with_redirects(
+    src: &str,
+    redirects: &[Redirect],
+    depth: usize,
+    allow_arg_rule: bool,
+    ctx: &mut ScanCtx<'_>,
+) -> bool {
     if depth >= MAX_NESTED_DEPTH {
-        return contains_claude_ci(src);
+        return contains_claude_ci(src) || redirects_contain_claude_ci(redirects);
     }
-    nested_cli_text(src, depth + 1, allow_arg_rule, ctx)
+    nested_cli_text_with_redirects(src, redirects, depth + 1, allow_arg_rule, ctx)
+}
+
+fn redirects_contain_claude_ci(redirects: &[Redirect]) -> bool {
+    redirects.iter().any(|r| {
+        (!r.is_fd_dup() && contains_claude_ci(&r.target))
+            || r.heredoc
+                .as_ref()
+                .is_some_and(|hd| contains_claude_ci(&hd.body))
+    })
 }
 
 /// Desciende a `nested_cli_simple` o falla cerrado al alcanzar `MAX_NESTED_DEPTH` si las palabras
-/// restantes mencionan `claude` (sin distinguir mayúsculas).
+/// o redirecciones restantes mencionan `claude` (sin distinguir mayúsculas).
+#[allow(clippy::too_many_arguments)]
 fn nested_cli_simple_nested(
     words: &[String],
+    redirects: &[Redirect],
     depth: usize,
     allow_arg_rule: bool,
     check_local_assigns: bool,
@@ -539,10 +639,11 @@ fn nested_cli_simple_nested(
     ctx: &mut ScanCtx<'_>,
 ) -> bool {
     if depth >= MAX_NESTED_DEPTH {
-        return words_contain_claude_ci(words);
+        return words_contain_claude_ci(words) || redirects_contain_claude_ci(redirects);
     }
     nested_cli_simple(
         words,
+        redirects,
         depth + 1,
         allow_arg_rule,
         check_local_assigns,
@@ -551,8 +652,10 @@ fn nested_cli_simple_nested(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn nested_cli_simple(
     words: &[String],
+    redirects: &[Redirect],
     depth: usize,
     allow_arg_rule: bool,
     check_local_assigns: bool,
@@ -560,29 +663,35 @@ fn nested_cli_simple(
     ctx: &mut ScanCtx<'_>,
 ) -> bool {
     let assign_scope = assigns.scope_id();
-    if ctx.is_safe_simple(
-        words,
-        depth,
-        allow_arg_rule,
-        check_local_assigns,
-        assign_scope,
-    ) {
+    // L-1048: `safe_simple` no incluye `redirects` en su clave; con redirecciones no se consulta
+    // ni se llena.
+    if redirects.is_empty()
+        && ctx.is_safe_simple(
+            words,
+            depth,
+            allow_arg_rule,
+            check_local_assigns,
+            assign_scope,
+        )
+    {
         return false;
     }
     if !ctx.consume(2usize.saturating_add(words_byte_len(words))) {
         return true;
     }
     let state_before = (ctx.left_cwd, ctx.saw_claude);
-    let norm = normalize_env_split_readings(words, false);
+    let mode = ctx.lex_mode;
+    let norm = normalize_env_split_readings(words, false, mode);
     if norm.exhausted {
         return true;
     }
     let mut check_pair = |w: &[String]| {
-        let (base, alt) = strip_wrappers_detail_readings(w);
+        let (base, alt) = strip_wrappers_detail_readings(w, mode);
         for detail in [Some(base), alt].into_iter().flatten() {
             let mask = non_path_word_mask(w, detail.words);
             if nested_cli_simple_prepared(
                 w,
+                redirects,
                 &detail,
                 &mask,
                 depth,
@@ -604,7 +713,7 @@ fn nested_cli_simple(
             return true;
         }
     }
-    if (ctx.left_cwd, ctx.saw_claude) == state_before {
+    if redirects.is_empty() && (ctx.left_cwd, ctx.saw_claude) == state_before {
         ctx.mark_safe_simple(
             words,
             depth,
@@ -619,6 +728,7 @@ fn nested_cli_simple(
 #[allow(clippy::too_many_arguments)]
 fn nested_cli_simple_prepared(
     words: &[String],
+    redirects: &[Redirect],
     detail: &Unwrapped<'_>,
     non_path_mask: &NonPathMask,
     depth: usize,
@@ -631,9 +741,14 @@ fn nested_cli_simple_prepared(
 
     // Regla 4: cualquier ruta cuyo último componente es `claude` y no queda léxicamente en `cwd`.
     // Los scripts de `sed` y patrones de `grep`/`rg` no son rutas (A4).
+    // D2.3: también se revisa cada destino de redirección (salvo duplicación de descriptor).
     if words.iter().enumerate().any(|(idx, w)| {
         !non_path_mask.contains(idx) && is_claude_path_outside(w, ctx.cwd, ctx.allow_relative())
-    }) {
+    }) || redirects
+        .iter()
+        .filter(|r| !r.is_fd_dup())
+        .any(|r| is_claude_path_outside(&r.target, ctx.cwd, ctx.allow_relative()))
+    {
         return true;
     }
 
@@ -641,16 +756,25 @@ fn nested_cli_simple_prepared(
     // `nested_cli_text`, p. ej. tras desenvolver `rtk`, `flock` o `find -exec`).
     if check_local_assigns {
         let local_assigns = collect_env_assignments(words, detail);
-        for value in exec_env_values(&local_assigns) {
+        for value in exec_env_values(&local_assigns, ctx.lex_mode) {
             if opaque_hits_claude(&value, depth, false, ctx) {
                 return true;
             }
         }
     }
 
+    // B.1: si tras desenvolver los envoltorios no queda programa (`sudo -s <<< …`,
+    // `sudo -i <<< …`, `unshare -r <<< …`), se revisan aquí los here-strings del comando antes de
+    // salir. Si hay programa, los here-strings se revisan abajo junto con los argumentos con
+    // espacios, después de las exenciones de programas que no lanzan nada (`READ_ONLY`,
+    // `NON_LAUNCHER_PROGRAMS`, `git`, intérpretes con su propia regla).
     let Some(first) = unwrapped.first() else {
-        return false;
+        return here_strings_hit_claude(redirects, depth, allow_arg_rule, false, ctx);
     };
+
+    if first == TRUNCATED_SENTINEL {
+        return true;
+    }
 
     // Expansión en el nombre del programa (último componente, sin contar `~` inicial) junto a una
     // mención exacta de `claude` en el mismo texto o en un nivel exterior (`$(which claude) -p x`,
@@ -661,7 +785,13 @@ fn nested_cli_simple_prepared(
 
     // `env -S "claude -p x"` deja el comando entero en la primera palabra.
     if first.contains(char::is_whitespace)
-        && nested_cli_text_nested(&unwrapped.join(" "), depth, allow_arg_rule, ctx)
+        && nested_cli_text_nested_with_redirects(
+            &unwrapped.join(" "),
+            redirects,
+            depth,
+            allow_arg_rule,
+            ctx,
+        )
     {
         return true;
     }
@@ -683,7 +813,8 @@ fn nested_cli_simple_prepared(
                 RtkCommand::ReadOnly | RtkCommand::Other => return false,
                 RtkCommand::Exec(inner) => {
                     if cur_depth >= MAX_NESTED_DEPTH {
-                        return inner.iter().any(|w| contains_claude_ci(w));
+                        return inner.iter().any(|w| contains_claude_ci(w))
+                            || redirects_contain_claude_ci(redirects);
                     }
                     cur_depth += 1;
                     if inner
@@ -696,6 +827,7 @@ fn nested_cli_simple_prepared(
                     let offset = unwrapped.len() - inner.len();
                     return nested_cli_simple(
                         &unwrapped[offset..],
+                        redirects,
                         cur_depth,
                         allow_arg_rule,
                         true,
@@ -704,7 +836,9 @@ fn nested_cli_simple_prepared(
                     );
                 }
                 RtkCommand::Shell(cmd) => {
-                    return nested_cli_text_nested(cmd, cur_depth, true, ctx);
+                    return nested_cli_text_nested_with_redirects(
+                        cmd, redirects, cur_depth, true, ctx,
+                    );
                 }
             }
         }
@@ -718,6 +852,7 @@ fn nested_cli_simple_prepared(
                 let offset = unwrapped.len() - inner.len();
                 nested_cli_simple_nested(
                     &unwrapped[offset..],
+                    redirects,
                     depth,
                     allow_arg_rule,
                     true,
@@ -725,7 +860,9 @@ fn nested_cli_simple_prepared(
                     ctx,
                 )
             }
-            FlockCommand::Shell(cmd) => nested_cli_text_nested(cmd, depth, true, ctx),
+            FlockCommand::Shell(cmd) => {
+                nested_cli_text_nested_with_redirects(cmd, redirects, depth, true, ctx)
+            }
         };
     }
 
@@ -759,9 +896,10 @@ fn nested_cli_simple_prepared(
         }
     } else if program == "eval" {
         if depth >= MAX_NESTED_DEPTH {
-            return args.iter().any(|a| contains_claude_ci(a));
+            return args.iter().any(|a| contains_claude_ci(a))
+                || redirects_contain_claude_ci(redirects);
         }
-        return nested_cli_text(&args.join(" "), depth + 1, true, ctx);
+        return nested_cli_text_with_redirects(&args.join(" "), redirects, depth + 1, true, ctx);
     } else if program == "alias" {
         return args
             .iter()
@@ -771,6 +909,16 @@ fn nested_cli_simple_prepared(
         if let Some(code) = interpreter_inline_code(program, &args)
             && opaque_hits_claude(&code, depth, true, ctx)
         {
+            return true;
+        }
+        // D2.2 y punto 6c: here-string y cuerpo de here-doc hacia un intérprete (`python3 <<< "..."`,
+        // `lua <<'EOF' ...`).
+        if redirects.iter().any(|r| {
+            (r.op == RedirectOp::HereString && opaque_hits_claude(&r.target, depth, true, ctx))
+                || r.heredoc
+                    .as_ref()
+                    .is_some_and(|hd| opaque_hits_claude(&hd.body, depth, true, ctx))
+        }) {
             return true;
         }
         // Los intérpretes corren un archivo o un módulo, no un binario del PATH: quedan exentos
@@ -787,7 +935,7 @@ fn nested_cli_simple_prepared(
             .iter()
             .any(|text| opaque_hits_claude(text, depth, false, ctx));
     } else if program == "find" {
-        return find_exec_hits_claude(&args, depth, assigns, ctx);
+        return find_exec_hits_claude(&args, redirects, depth, assigns, ctx);
     } else if program == "tar" {
         return tar_exec_commands(&args)
             .into_iter()
@@ -861,6 +1009,35 @@ fn nested_cli_simple_prepared(
         }
     }
 
+    if here_strings_hit_claude(redirects, depth, allow_arg_rule, arg_is_command, ctx) {
+        return true;
+    }
+
+    false
+}
+
+/// Revisa los here-strings (`<<<`) de un comando en `nested_cli` (B.1).
+fn here_strings_hit_claude(
+    redirects: &[Redirect],
+    depth: usize,
+    allow_arg_rule: bool,
+    arg_is_command: bool,
+    ctx: &mut ScanCtx<'_>,
+) -> bool {
+    for r in redirects {
+        if r.op != RedirectOp::HereString {
+            continue;
+        }
+        if allow_arg_rule && is_claude_arg(&r.target) {
+            return true;
+        }
+        if (allow_arg_rule || arg_is_command)
+            && r.target.contains(char::is_whitespace)
+            && nested_cli_text_nested(&r.target, depth, arg_is_command, ctx)
+        {
+            return true;
+        }
+    }
     false
 }
 
@@ -916,6 +1093,7 @@ fn program_has_expansion(first: &str) -> bool {
 /// `c='claude -p x'`). Sensible a mayúsculas y nunca por subcadena.
 fn mentions_exact_claude(
     cmds: &[&[String]],
+    redirects: &[&[Redirect]],
     masks: &[NonPathMask],
     cwd: Option<&str>,
     allow_relative: bool,
@@ -923,22 +1101,28 @@ fn mentions_exact_claude(
     let is_mention = |s: &str, check_path: bool| {
         is_claude_arg(s) || (check_path && is_claude_path_outside(s, cwd, allow_relative))
     };
-    cmds.iter().zip(masks).any(|(words, mask)| {
-        words.iter().enumerate().any(|(idx, w)| {
-            let check_path = !mask.contains(idx);
-            if is_mention(w, check_path) {
-                return true;
-            }
-            if let Some((_, rhs)) = w.split_once('=') {
-                let rhs = rhs.trim_matches(|c| c == '\'' || c == '"');
-                if let Some(first_word) = rhs.split_whitespace().next() {
-                    let first_word = first_word.trim_matches(|c| c == '\'' || c == '"');
-                    return is_mention(first_word, check_path);
+    cmds.iter()
+        .zip(redirects)
+        .zip(masks)
+        .any(|((words, redirs), mask)| {
+            words.iter().enumerate().any(|(idx, w)| {
+                let check_path = !mask.contains(idx);
+                if is_mention(w, check_path) {
+                    return true;
                 }
-            }
-            false
+                if let Some((_, rhs)) = w.split_once('=') {
+                    let rhs = rhs.trim_matches(|c| c == '\'' || c == '"');
+                    if let Some(first_word) = rhs.split_whitespace().next() {
+                        let first_word = first_word.trim_matches(|c| c == '\'' || c == '"');
+                        return is_mention(first_word, check_path);
+                    }
+                }
+                false
+            }) || redirs
+                .iter()
+                .filter(|r| !r.is_fd_dup())
+                .any(|r| is_mention(&r.target, true))
         })
-    })
 }
 
 /// Normaliza léxicamente una ruta absoluta en segmentos (sin `.` ni vacíos). Devuelve `None` si
@@ -1465,6 +1649,7 @@ fn opaque_hits_claude(
 
 fn find_exec_hits_claude(
     args: &[&str],
+    redirects: &[Redirect],
     depth: usize,
     assigns: &mut AssignIndex<'_>,
     ctx: &mut ScanCtx<'_>,
@@ -1481,7 +1666,7 @@ fn find_exec_hits_claude(
                 j += 1;
             }
             if !inner.is_empty()
-                && nested_cli_simple_nested(&inner, depth, true, true, assigns, ctx)
+                && nested_cli_simple_nested(&inner, redirects, depth, true, true, assigns, ctx)
             {
                 return true;
             }

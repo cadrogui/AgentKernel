@@ -1,10 +1,27 @@
 //! Datos deterministas del pedido de aprobación (E6-S3, E7-S2, ADR-0047): qué recurso tiene que
 //! tipear el humano para aprobar una destrucción de datos. Puro: sin IO ni reloj.
 
-use crate::{Classification, RiskReason, rules, simple_commands};
+use crate::{Classification, RiskReason, rules, shell};
 
 /// Largo máximo del texto de confirmación (la base acota a 300 caracteres).
 pub const MAX_CONFIRM_CHARS: usize = 300;
+
+fn destruction_targets(command: &str, mode: shell::LexMode) -> Option<Vec<String>> {
+    let parsed = shell::parse_with_mode(command, mode);
+    if parsed.truncated {
+        return None;
+    }
+    let mut ctx = rules::ClassifyCtx::new_with_mode(command.len(), mode);
+    Some(
+        parsed
+            .commands
+            .iter()
+            .map(|cmd| rules::classify_command_ctx(&cmd.words, &cmd.redirects, &mut ctx))
+            .filter(|c| c.reason == RiskReason::DataDestruction)
+            .map(|c| resource_of_command(&c.subject).unwrap_or_else(|| c.subject.clone()))
+            .collect(),
+    )
+}
 
 /// El texto que hay que tipear para aprobar, solo si la acción destruye datos: el recurso
 /// (`-target` de terraform, `<tipo>/<nombre>` de `kubectl delete`, un `s3://...`, la ruta de una
@@ -13,34 +30,38 @@ pub const MAX_CONFIRM_CHARS: usize = 300;
 /// En un comando compuesto cuenta toda parte que destruya datos, aunque la clasificación del
 /// conjunto haya quedado con otro motivo R3 (QA de E6-S3: `aws iam … && kubectl delete
 /// namespace prod` es `iam` por ser la primera parte, y la destrucción no puede saltarse la
-/// confirmación tipeada).
+/// confirmación tipeada). En `Bash`, une las partes de la lectura heredada (en su orden) con las
+/// de la lectura nueva que no estén contenidas en ninguna de las heredadas.
 pub fn confirmation_target(
     tool: &str,
     input: &serde_json::Value,
     class: &Classification,
 ) -> Option<String> {
-    let destroyed: Vec<Classification> = match (tool, input.get("command")) {
+    let parts: Vec<String> = match (tool, input.get("command")) {
         ("Bash", Some(serde_json::Value::String(command))) => {
-            let mut ctx = rules::ClassifyCtx::new(command.len());
-            simple_commands(command)
-                .iter()
-                .map(|words| rules::classify_simple_ctx(words, &mut ctx))
-                .filter(|c| c.reason == RiskReason::DataDestruction)
-                .collect()
+            let new_parts = destruction_targets(command, shell::LexMode::New)?;
+            if shell::is_legacy_equivalent(command) {
+                new_parts
+            } else if let Some(mut legacy_parts) =
+                destruction_targets(command, shell::LexMode::Legacy)
+            {
+                for part in new_parts {
+                    if !legacy_parts.iter().any(|leg| leg.contains(part.as_str())) {
+                        legacy_parts.push(part);
+                    }
+                }
+                legacy_parts
+            } else {
+                new_parts
+            }
         }
         _ => Vec::new(),
     };
-    if class.reason != RiskReason::DataDestruction && destroyed.is_empty() {
+    if class.reason != RiskReason::DataDestruction && parts.is_empty() {
         return None;
     }
     let target = match tool {
-        "Bash" if !destroyed.is_empty() => {
-            let parts: Vec<String> = destroyed
-                .iter()
-                .map(|c| resource_of_command(&c.subject).unwrap_or_else(|| c.subject.clone()))
-                .collect();
-            Some(parts.join(" "))
-        }
+        "Bash" if !parts.is_empty() => Some(parts.join(" ")),
         "Bash" => resource_of_command(&class.subject),
         _ => input
             .get("file_path")
@@ -178,6 +199,64 @@ mod tests {
         assert_eq!(
             confirmation_target("Bash", &json!({}), &l).unwrap().len(),
             MAX_CONFIRM_CHARS
+        );
+    }
+
+    #[test]
+    fn truncated_lexer_returns_no_typed_confirmation() {
+        let deep = format!(
+            "{}kubectl delete namespace prod{}",
+            "$(".repeat(shell::MAX_DEPTH + 1),
+            ")".repeat(shell::MAX_DEPTH + 1)
+        );
+        let c = crate::Classifier::classify_text(&deep);
+        assert_eq!(
+            confirmation_target("Bash", &json!({ "command": deep }), &c),
+            None
+        );
+    }
+
+    /// T-22c-2a ronda 5: `confirmation_target` une las partes destructivas de la lectura heredada
+    /// (en su orden) con las nuevas que no estén contenidas en ninguna de las heredadas.
+    #[test]
+    fn r5_confirmation_target_merges_legacy_and_new_readings() {
+        let two_ns = "kubectl delete ns staging && echo \"${a:-don't}\" \"${b#'\"'}\" \\'; kubectl delete ns prod";
+        let c = crate::Classifier::classify_text(two_ns);
+        assert_eq!(
+            confirmation_target("Bash", &json!({ "command": two_ns }), &c).as_deref(),
+            Some("ns/staging ns/prod"),
+            "{two_ns}"
+        );
+
+        let iam_and_ns = "aws iam create-policy --policy-name x --policy-document file://p.json && echo \"${a:-don't}\" \"${b#'\"'}\" \\'; kubectl delete namespace prod";
+        let c = crate::Classifier::classify_text(iam_and_ns);
+        assert_eq!(
+            confirmation_target("Bash", &json!({ "command": iam_and_ns }), &c).as_deref(),
+            Some("namespace/prod"),
+            "{iam_and_ns}"
+        );
+
+        // `rm -rf /var/data > /dev/null 2>&1` es DataDestruction en las dos lecturas; el texto
+        // coincide exactamente con el de la lectura heredada (en `main`, `&` parte antes de `1`)
+        // sin repetir `rm -rf /var/data`.
+        let redirected = "rm -rf /var/data > /dev/null 2>&1";
+        let legacy_only = destruction_targets(redirected, shell::LexMode::Legacy)
+            .unwrap()
+            .join(" ");
+        assert_eq!(legacy_only, "rm -rf /var/data > /dev/null 2>");
+        let c = crate::Classifier::classify_text(redirected);
+        assert_eq!(
+            confirmation_target("Bash", &json!({ "command": redirected }), &c).as_deref(),
+            Some(legacy_only.as_str()),
+            "{redirected}"
+        );
+
+        let for_only_new = "for x do kubectl delete ns prod; done";
+        let c = crate::Classifier::classify_text(for_only_new);
+        assert_eq!(
+            confirmation_target("Bash", &json!({ "command": for_only_new }), &c).as_deref(),
+            Some("ns/prod"),
+            "{for_only_new}"
         );
     }
 }

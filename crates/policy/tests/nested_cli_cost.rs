@@ -1065,3 +1065,280 @@ fn linear_interpreters_heredocs_assigns_and_pipes_never_exhaust_budget() {
         );
     }
 }
+
+/// T-22c-2a: pruebas de costo del lexer nuevo en `classify_command`, `evaluate_tool` y
+/// `host_guard::check_command` (hasta 100 KiB bajo `DEADLINE / 5`, 1 MiB bajo `DEADLINE`).
+#[test]
+fn t22c2a_lexer_cost_and_depth_limits_stay_linear() {
+    use ak_policy::host_guard::HostVerdict;
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+
+    // 1. `$(` anidado 100.000 veces: nunca desborda la pila y falla cerrado en los tres motores.
+    let deep_sub = format!("{}echo hi{}", "$(".repeat(100_000), ")".repeat(100_000));
+    let deep_input = serde_json::json!({ "command": deep_sub });
+    let (class, class_elapsed) = measure_bounded_limit(DEADLINE, || {
+        engine
+            .classify_tool("Bash", &deep_input, Some("/workspace"))
+            .unwrap()
+    });
+    assert!(
+        class_elapsed <= DEADLINE,
+        "100k nested $( classify tardó {class_elapsed:?}"
+    );
+    assert_eq!(
+        (class.class, class.reason),
+        (RiskClass::R3, RiskReason::Unknown)
+    );
+    let ((eval_class, decision), eval_elapsed) = measure_bounded_limit(DEADLINE, || {
+        engine
+            .evaluate_tool("Bash", &deep_input, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        eval_elapsed <= DEADLINE,
+        "100k nested $( evaluate tardó {eval_elapsed:?}"
+    );
+    assert_eq!(
+        (eval_class.class, eval_class.reason, decision.decision),
+        (RiskClass::R3, RiskReason::Secrets, Verdict::Deny)
+    );
+    let (host_verdict, host_elapsed) =
+        measure_bounded_limit(DEADLINE, || ak_policy::host_guard::check_command(&deep_sub));
+    assert!(
+        host_elapsed <= DEADLINE,
+        "100k nested $( host_guard tardó {host_elapsed:?}"
+    );
+    assert!(matches!(host_verdict, HostVerdict::Deny(_)));
+
+    // 2. Comillas invertidas repetidas (100 KiB bajo DEADLINE/5).
+    let backticks = "`a` ".repeat(25_000);
+    assert_linear_matches_main(
+        &engine,
+        "backticks 100KiB",
+        &backticks,
+        MAX_EVAL_DURATION,
+        RiskClass::R2,
+        RiskReason::Unknown,
+        Verdict::Allow,
+        HostVerdict::Allow,
+    );
+
+    // 3. Here-doc de 1 MiB.
+    let hd_1m = format!("cat <<'EOF'\n{}EOF\n", "echo ok\n".repeat(131_072));
+    assert_linear_matches_main(
+        &engine,
+        "heredoc 1MiB",
+        &hd_1m,
+        DEADLINE,
+        RiskClass::R2,
+        RiskReason::Unknown,
+        Verdict::Allow,
+        HostVerdict::Allow,
+    );
+
+    // 4. 1 MiB de comentarios.
+    let comments_1m = "# comentario largo de prueba 0123456789\n".repeat(26_214);
+    assert_linear_matches_main(
+        &engine,
+        "comments 1MiB",
+        &comments_1m,
+        DEADLINE,
+        RiskClass::R2,
+        RiskReason::Unknown,
+        Verdict::Allow,
+        HostVerdict::Allow,
+    );
+
+    // 5. Una comilla sin cerrar de 1 MiB.
+    let mut unclosed_1m = String::with_capacity(1024 * 1024 + 16);
+    unclosed_1m.push_str("echo '");
+    for _ in 0..(1024 * 1024) {
+        unclosed_1m.push('a');
+    }
+    assert_linear_matches_main(
+        &engine,
+        "unclosed quote 1MiB",
+        &unclosed_1m,
+        DEADLINE,
+        RiskClass::R0,
+        RiskReason::ReadOnly,
+        Verdict::Allow,
+        HostVerdict::Allow,
+    );
+
+    // 6. Miles de redirecciones (100 KiB bajo DEADLINE/5).
+    let redirects_100k = format!("ls {}", ">/dev/null ".repeat(10_000));
+    assert_linear_matches_main(
+        &engine,
+        "10k redirects 100KiB",
+        &redirects_100k,
+        MAX_EVAL_DURATION,
+        RiskClass::R0,
+        RiskReason::ReadOnly,
+        Verdict::Allow,
+        HostVerdict::Allow,
+    );
+}
+
+/// T-22c-2a ronda 1 (punto 8): las cinco filas de costo de here-docs (cola lineal + sustituciones
+/// sin duplicación + presupuesto propio del lexer sin falsos positivos en entradas lineales).
+#[test]
+fn t22c2a_r1_heredoc_queue_and_nesting_cost() {
+    use ak_policy::host_guard::HostVerdict;
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+
+    // Fila 1: `<<a;` repetido 60 000 veces en una línea (240 KB).
+    let hd_60k = "<<a;".repeat(60_000);
+    assert_linear_matches_main(
+        &engine,
+        "<<a; x60k (240KB)",
+        &hd_60k,
+        MAX_EVAL_DURATION,
+        RiskClass::R2,
+        RiskReason::Unknown,
+        Verdict::Allow,
+        HostVerdict::Allow,
+    );
+
+    // Fila 2: `<<a;` repetido 240 000 veces en una línea (960 KB; ~1 MiB → tope DEADLINE).
+    let hd_240k = "<<a;".repeat(240_000);
+    assert_linear_matches_main(
+        &engine,
+        "<<a; x240k (960KB)",
+        &hd_240k,
+        DEADLINE,
+        RiskClass::R2,
+        RiskReason::Unknown,
+        Verdict::Allow,
+        HostVerdict::Allow,
+    );
+
+    // Fila 3: `cat <<a; ` repetido 60 000 veces (540 KB; >100 KiB → tope DEADLINE).
+    let cat_hd_60k = "cat <<a; ".repeat(60_000);
+    assert_linear_matches_main(
+        &engine,
+        "cat <<a; x60k (540KB)",
+        &cat_hd_60k,
+        DEADLINE,
+        RiskClass::R2,
+        RiskReason::Unknown,
+        Verdict::Allow,
+        HostVerdict::Allow,
+    );
+
+    // Constructor de here-docs sin comillas anidados (igual que `t22c2a-cost-probe.py`).
+    let build_nested = |levels: usize, payload_len: usize| -> String {
+        let mut text = String::from("echo ");
+        for k in 0..levels {
+            text.push_str(&format!("$(cat <<E{k}\n"));
+        }
+        text.push_str("$(echo ");
+        text.extend(std::iter::repeat_n('a', payload_len));
+        text.push_str(")\n");
+        for k in (0..levels).rev() {
+            text.push_str(&format!("E{k}\n)\n"));
+        }
+        text
+    };
+
+    // Fila 4: 12 here-docs sin comillas anidados con carga de 100 KB.
+    let nested_12_100k = build_nested(12, 100_000);
+    assert_linear_matches_main(
+        &engine,
+        "12 nested heredocs 100KB",
+        &nested_12_100k,
+        MAX_EVAL_DURATION,
+        RiskClass::R2,
+        RiskReason::Unknown,
+        Verdict::Allow,
+        HostVerdict::Allow,
+    );
+
+    // Fila 5: 8 here-docs sin comillas anidados con carga de 1 KB -> debe seguir en R2 (no R3).
+    let nested_8_1k = build_nested(8, 1_000);
+    assert_linear_matches_main(
+        &engine,
+        "8 nested heredocs 1KB",
+        &nested_8_1k,
+        MAX_EVAL_DURATION,
+        RiskClass::R2,
+        RiskReason::Unknown,
+        Verdict::Allow,
+        HostVerdict::Allow,
+    );
+}
+
+/// T-22c-2a ronda 4 (3d): los peores casos del lexer heredado (`"$((` anidado y repetido, miles
+/// de `$(`, 1 MiB de comillas invertidas) nunca desbordan la pila ni se vuelven cuadráticos en
+/// ninguno de los tres motores.
+#[test]
+fn t22c2a_r4_legacy_lexer_worst_cases_stay_bounded() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+
+    let assert_bounded = |label: &str, cmd: &str, limit: Duration| {
+        let input = serde_json::json!({ "command": cmd });
+        let (cls_res, elapsed_cls) = measure_bounded_limit(limit, || {
+            engine.classify_tool("Bash", &input, Some("/workspace"))
+        });
+        assert!(cls_res.is_ok(), "{label}: classify_tool falló: {cls_res:?}");
+        assert!(
+            elapsed_cls <= limit,
+            "{label} (classify_tool, {} B) tardó {:?} (tope {:?})",
+            cmd.len(),
+            elapsed_cls,
+            limit
+        );
+
+        let (res, elapsed_eval) = measure_bounded_limit(limit, || {
+            engine.evaluate_tool("Bash", &input, Some("/workspace"), WHO)
+        });
+        assert!(res.is_ok(), "{label}: evaluate_tool falló: {res:?}");
+        assert!(
+            elapsed_eval <= limit,
+            "{label} (evaluate_tool, {} B) tardó {:?} (tope {:?})",
+            cmd.len(),
+            elapsed_eval,
+            limit
+        );
+
+        let (_, elapsed_host) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(cmd));
+        assert!(
+            elapsed_host <= limit,
+            "{label} (host_guard, {} B) tardó {:?} (tope {:?})",
+            cmd.len(),
+            elapsed_host,
+            limit
+        );
+    };
+
+    // 1. `"$((` anidado (64 niveles + relleno) y repetido (10 000 veces).
+    let nested_arith = format!(
+        "echo {}{}{}",
+        "\"$((".repeat(64),
+        "a".repeat(64 * 1024),
+        "))\"".repeat(64)
+    );
+    assert_bounded(
+        "nested \"$(( 64 levels + 64KiB",
+        &nested_arith,
+        MAX_EVAL_DURATION,
+    );
+
+    let repeated_arith = "\"$((".repeat(10_000);
+    assert_bounded("repeated \"$(( 10k", &repeated_arith, MAX_EVAL_DURATION);
+
+    // 2. Miles de `$(` sin cerrar (10 000) y cerrados (10 000).
+    let unclosed_subs = "$(".repeat(10_000);
+    assert_bounded("10k unclosed $(", &unclosed_subs, MAX_EVAL_DURATION);
+
+    let closed_subs = "$(a) ".repeat(10_000);
+    assert_bounded("10k closed $(a)", &closed_subs, MAX_EVAL_DURATION);
+
+    // 3. 1 MiB de comillas invertidas (pares y una abierta de 1 MiB).
+    let backticks_1m = "`".repeat(1024 * 1024);
+    assert_bounded("1MiB backticks", &backticks_1m, DEADLINE);
+
+    let unclosed_bt_1m = format!("`{}", "a".repeat(1024 * 1024 - 1));
+    assert_bounded("1MiB unclosed backtick", &unclosed_bt_1m, DEADLINE);
+}

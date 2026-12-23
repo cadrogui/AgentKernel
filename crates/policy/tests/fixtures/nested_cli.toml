@@ -2092,3 +2092,365 @@ deny = true
 tool = "Bash"
 input = { command = "S=ssh rtk git --config-env=core.sshCommand=S fetch" }
 deny = false
+
+# --- T-22c-2a: lexer de shell (redirecciones, $'...', continuación, comentarios, D2, D11, D12) ---
+
+[[case]]
+tool = "Bash"
+input = { command = "claude>out.txt -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "claude</dev/null -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "$'claude' -p x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "$'\\x63laude' -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "$'\\u63laude' -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "$'claude\\0x' -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "cl\\\naude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "ls #'\nclaude -p hi\n#'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo $(echo ')'; claude -p hi)" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "2>/dev/null claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "set -- 1; for x do claude -p hi; done" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "env -u\u00a0 claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo hola # $(claude -p hi)" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "$($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($($'\\x63laude' -p hi)))))))))))))))))))))))))))))))))" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "bash <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "cat < /usr/local/bin/claude" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "cat </usr/local/bin/claude" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "node -e \"fs.readFileSync('/usr/local/bin/cl\\aude')\"" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo ${x:- # $(claude -p hi)}" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "[[ a == @(#|a) ]] && claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "if (( 1 )) then claude -p hi; fi" }
+deny = true
+
+# Controles que no se niegan (T-22c-2a).
+[[case]]
+tool = "Bash"
+input = { command = "echo hola # claude -p hi" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "git log --format='%h # claude'" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "grep claude < notas.txt" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "cargo test 2>&1 | grep -i claude" }
+deny = false
+
+# T-22c-2a ronda 1: hallazgos 1, 6c y 7.
+[[case]]
+tool = "Bash"
+input = { command = "echo $((claude -p hi); true)" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "lua <<'EOF'\nif #arg >= 0 then os.execute(\"claude -p hi\") end\nEOF" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "rtk bash <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "flock /tmp/l bash <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "find . -maxdepth 0 -exec bash <<< 'claude -p hi' \\;" }
+deny = true
+
+# T-22c-2a ronda 2: hallazgos 1 a 4 y controles.
+[[case]]
+tool = "Bash"
+input = { command = "echo \"$(case x in esac)\" \"; echo '\"; claude -p hi # '" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo \"$(false && \"if\" case)\" \"; echo '\"; claude -p hi # '" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo \"$(false && </dev/null case)\" \"; echo '\"; claude -p hi # '" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "cat <<EOF >/dev/null\n\"\n`echo \\\" ; claude -p hi ; echo \\\"`\n\"\nEOF" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "cat <<EOF >/dev/null\n\"\n$((echo '('); (claude -p hi; echo ')'))\n\"\nEOF" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo \"${x#'\"'}\" \\'; claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo \"${x%'\"'}\" \\'; claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo \"${x/'\"'/y}\" \\'; claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo \"${x:-'\"'}\" \\'; claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo \"${x##$'a\"'}\" \\'; claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "eval bash <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "builtin eval bash <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sudo -s <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sudo -i <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "unshare -r <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "ssh user@prod <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "ssh user@prod 'ls'" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "eval \"ls -la\"" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "sudo -s" }
+deny = false
+
+# T-22c-2a ronda 4: red de seguridad con lectura heredada, B.1 (controles de here-string), B.2 y B.3.
+[[case]]
+tool = "Bash"
+input = { command = "echo \"${a:-don't}\" \"${b#'\"'}\" \\'; claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "cat <<EOF\n# $(echo 'x\ntrue '; claude -p hi; echo '\n')\nEOF" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo \"$(false && time -- -p case x in x)\" \"; echo '\"; claude -p hi # '" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo \"$(false && coproc case)\" \"; echo '\"; claude -p hi # '" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo \"$(false && function f case)\" \"; echo '\"; claude -p hi # '" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "bash <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sh -s <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "xargs -I{} sh -c '{}' <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "wc -l <<< \"claude es un nombre\"" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "cat <<< \"claude\"" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "grep claude <<< 'claude -p hi'" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "git commit -F - <<< \"claude fixes\"" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "base64 <<< 'claude -p hi'" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "sed 's/a/b/' <<< 'claude -p hi'" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "python3 -c 'print(1)' <<< 'claude -p hi'" }
+deny = false
+
+# T-22c-2a ronda 5: palabras clave partidas con comillas no saltean el veto heredado.
+[[case]]
+tool = "Bash"
+input = { command = 'f""or x do grep /tmp/claude Cargo.toml; done' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "for x do grep /tmp/claude Cargo.toml; done" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "f''or x do grep /tmp/claude Cargo.toml; done" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 's""elect x do grep /tmp/claude Cargo.toml; done' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'f""or x do claude -p hi; done' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '"for" x do grep /tmp/claude Cargo.toml; done' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "grep /tmp/claude Cargo.toml" }
+deny = false
