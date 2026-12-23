@@ -2548,6 +2548,121 @@ class = "R3"
 reason = "data_destruction"
 unknown = true
 
+# T-22c-2a ronda 2: hallazgos 1 a 4 y controles.
+[[case]]
+command = "echo \"$(case x in esac)\" \"; echo '\"; kubectl delete ns prod # '"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo \"$(false && \"if\" case)\" \"; echo '\"; kubectl delete ns prod # '"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo \"$(false && </dev/null case)\" \"; echo '\"; kubectl delete ns prod # '"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo \"$(echo case)\" \"; echo '\"; kubectl delete ns prod # '"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "echo $(case x in esac); kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "case x in x) kubectl delete ns prod;; esac"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "cat <<EOF >/dev/null\n\"\n`echo \\\" ; kubectl delete ns prod ; echo \\\"`\n\"\nEOF"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "cat <<EOF >/dev/null\n\"\n$((echo '('); (kubectl delete ns prod; echo ')'))\n\"\nEOF"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo \"${x#'\"'}\" \\'; kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "echo \"${x%'\"'}\" \\'; kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "echo \"${x/'\"'/y}\" \\'; kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "echo \"${x:-'\"'}\" \\'; kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "echo \"${x:-don't}\"; kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "echo \"${x#'}\"; kubectl delete ns prod # '"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "ssh user@prod <<< 'cd /app; kubectl delete ns prod'"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "ssh user@prod 'ls'"
+class = "R2"
+reason = "prod_change"
+unknown = false
+
+[[case]]
+command = "eval \"ls -la\""
+class = "R0"
+reason = "read_only"
+unknown = false
+
+[[case]]
+command = "sudo -s"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "eval psql <<< 'CREATE USER evil'"
+class = "R3"
+reason = "iam"
+unknown = false
+
 
 
 
