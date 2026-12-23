@@ -1051,3 +1051,493 @@ deny = true
 tool = "Bash"
 input = { command = "rg 'foo' /usr/local/bin/claude" }
 deny = true
+
+# --- T-22b (H17, H74): B1, B2, B4, B5, B6, B7, B9, B10 ---
+
+# B1: opciones con valor de envoltorios.
+[[case]]
+tool = "Bash"
+input = { command = "exec -a ls claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "env -C /tmp claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sudo -D /tmp claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "xargs -L 1 claude -p" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "timeout -k 5 60 claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "stdbuf -o L claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "exec -a x ls -la" }
+deny = false
+
+# B2: `env -S` y `--split-string=` pegados y separados.
+[[case]]
+tool = "Bash"
+input = { command = "env -S'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "env --split-string='claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "env -iS'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "env -S'ls -la'" }
+deny = false
+
+# B4 y B5: `export`/`declare`/`typeset`/`local`/`readonly` y nuevas variables ejecutables.
+[[case]]
+tool = "Bash"
+input = { command = "export GIT_SSH_COMMAND='claude -p hi' && git fetch" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "declare -x GIT_SSH_COMMAND='claude -p hi' && git fetch" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "local PAGER='claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "LESSOPEN='|claude -p hi #' less README.md" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "MANPAGER='claude -p hi' man ls" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.sshCommand GIT_CONFIG_VALUE_0='claude -p hi' && git fetch" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "export NOTE='claude -p hi'" }
+deny = false
+
+# B6: palabras clave del shell.
+[[case]]
+tool = "Bash"
+input = { command = "if claude -p hi; then :; fi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "while claude -p hi; do :; done" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "until claude -p hi; do :; done" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "function f { claude -p hi; }; f" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "coproc claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "if ls -la; then echo claude; fi" }
+deny = false
+
+# B7: `rg --pre` y `sort --compress-program`.
+[[case]]
+tool = "Bash"
+input = { command = "rg --pre 'claude -p hi' patron README.md" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "rg --pre=claude patron README.md" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sort --compress-program='claude -p hi' lista.txt" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sort --compress-program claude lista.txt" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sort claude.txt" }
+deny = false
+
+# B9.1: `interpreter_inline_code` por intérprete (`-Werror`, `-r modulo`).
+[[case]]
+tool = "Bash"
+input = { command = "python3 -Werror script.py claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "node -r dotenv/config app.js claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "ruby -r json script.rb claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "ruby -r json -e 'system(\"claude -p hi\")'" }
+deny = true
+
+# B9.2: `ln -st . /usr/local/bin` activa `left_cwd`.
+[[case]]
+tool = "Bash"
+input = { command = "ln -st . /usr/local/bin && ./bin/claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "ln -st . ./src && ls ./src/claude" }
+deny = false
+
+# B9.3: `sed '1{e}; 2{e claude -p hi}'`.
+[[case]]
+tool = "Bash"
+input = { command = "sed -n '1{e}; 2{e claude -p hi}' README.md" }
+deny = true
+
+# B9.4: prefijos de receta de `make` (`@`, `-`, `+`).
+[[case]]
+tool = "Bash"
+input = { command = "make --eval='x:; @claude -p hi' x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "make --eval='x:; @-claude -p hi' x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "make --eval='x:; +claude -p hi' x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "make --eval='x:; @echo hola' x" }
+deny = false
+
+# B10: mayúsculas solo en posición de programa.
+[[case]]
+tool = "Bash"
+input = { command = "Claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "CLAUDE --version" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "/usr/local/bin/Claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "cat CLAUDE.md" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "echo CLAUDE" }
+deny = false
+
+# --- T-22b ronda 2: R1, R2, R3, R5, R6, R8 y R10 ---
+
+# R1: opciones con argumento opcional de `xargs` (`--max-lines`, `-i`, `-e`, `-l`).
+[[case]]
+tool = "Bash"
+input = { command = "echo hi | xargs --max-lines claude -p" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo hi | xargs -iI claude -p I" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo hi | xargs -l claude -p" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo hi | xargs -e claude -p" }
+deny = true
+
+# R2: `env -S` corta opciones al ver el comando, y `env -P` lleva valor.
+[[case]]
+tool = "Bash"
+input = { command = 'env -S "rtk" -u claude -p hi' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "env -P /usr/local/bin:/opt/ls claude -p hi" }
+deny = true
+
+# R3: `php -B/-R/-E`, `ruby -Kue`, `ruby -F -e`, `perl -x -e`.
+[[case]]
+tool = "Bash"
+input = { command = """php -E 'system("claude -p hi");'""" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = """php -B 'system("claude -p hi");'""" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = """php -R 'system("claude -p hi");'""" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = """ruby -Kue 'system("claude -p hi")'""" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = """ruby -F -e 'system("claude -p hi")'""" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = """perl -x -e 'system("claude -p hi")'""" }
+deny = true
+
+# R5: `[`, `[[`, `PS4` sin sustitución, `case`, `for` y `select` no dan falso positivo;
+# `for p in claude; do $p -p hi; done` sigue negándose por expansión en el programa.
+[[case]]
+tool = "Bash"
+input = { command = "if [ -f x ]; then echo claude; fi" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "if [ -d tests ]; then cargo test claude; fi" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "cargo test claude && if [[ -f Cargo.toml ]]; then ls; fi" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "PS4='${LINENO}: ' cargo test claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "case $x in claude) echo ok ;; esac" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "for p in claude gemini; do echo $p; done" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "select p in claude gemini; do echo $p; done" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "for p in claude; do $p -p hi; done" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "PS4='$(claude -p hi) ' bash -x script.sh" }
+deny = true
+
+# R6: `npm_config_script_shell` en minúsculas.
+[[case]]
+tool = "Bash"
+input = { command = "npm_config_script_shell='claude -p hi' npm run build" }
+deny = true
+
+# R8: envoltorios escritos con ruta.
+[[case]]
+tool = "Bash"
+input = { command = "/usr/bin/env claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "/usr/bin/sudo claude -p hi" }
+deny = true
+
+# R10: espacio entre prefijos de receta en `make --eval`.
+[[case]]
+tool = "Bash"
+input = { command = "make --eval='x:; @ -claude -p hi' x" }
+deny = true
+
+# --- T-22b ronda 3: A, B, C y E ---
+
+# A: normalización previa de `env -S` conserva límites de argumentos.
+[[case]]
+tool = "Bash"
+input = { command = 'env -S "tar" -xf a.tar --to-command "npx claude"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env -S "-u" ls claude -p hi' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env -S "sh -c" "claude -p hi"' }
+deny = true
+
+# B: GNU `time` con `-o`/`-f`/`--output`/`--format` y `command` con ruta.
+[[case]]
+tool = "Bash"
+input = { command = "/usr/bin/time -o test claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "/usr/bin/time -f test claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "/usr/bin/time -ao test claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "/usr/bin/time --output=test claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "/usr/bin/time -v claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "/usr/bin/command claude -p hi" }
+deny = true
+
+# C: la última asignación no pisa a las anteriores.
+[[case]]
+tool = "Bash"
+input = { command = "GIT_CONFIG_KEY_0=core.sshCommand GIT_CONFIG_VALUE_0='claude -p hi' git fetch && GIT_CONFIG_VALUE_0=true true" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "S='claude -p hi' git --config-env=core.sshCommand=S fetch && S=ssh git status" }
+deny = true
+
+# E: `[[` no es un lanzador (falso positivo cerrado sin añadirlo a `READ_ONLY`).
+[[case]]
+tool = "Bash"
+input = { command = "if [[ $x == claude ]]; then echo ok; fi" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "[[ $x == claude ]] && echo ok" }
+deny = false
+
+# --- T-22b ronda 4 (A): dos lecturas de env -S, partidor propio, env -, tope cerrado -------
+
+[[case]]
+tool = "Bash"
+input = { command = 'env -S "FOO=a;true" claude -p hi' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = """env -S 'sh -c "`true` `claude -p hi`"'""" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = """env -S 'bash -c true;"npx claude"'""" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env -S "-u #c" ls claude -p hi' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env -S -i -S -i -S -i -S -i -S -i -S -i -S -i -S -i -S "claude -p hi"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env -S -i -S -i -S -i -S -i -S -i -S -i -S -i -S -i -S "echo hi"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env - -S "claude -p hi"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "env - claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env -S "echo ok"' }
+deny = false

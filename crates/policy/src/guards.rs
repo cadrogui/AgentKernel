@@ -11,10 +11,15 @@
 //!   con `Write` y corrido después, una copia del binario con otro nombre hecha en dos pasos, un
 //!   nombre armado por partes (`c=cla; ${c}ude`) ni base64.
 
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+
 use crate::rules::{
-    EXEC_ENV_VARS, FlockCommand, GitExecEntry, INTERPRETERS, READ_ONLY, RtkCommand,
-    git_exec_entries, interpreter_inline_code, make_eval_texts, positionals, sed_exec_texts,
-    strip_wrappers, tar_exec_commands, unwrap_flock, unwrap_rtk,
+    FlockCommand, GitExecEntry, INTERPRETERS, READ_ONLY, RtkCommand, Unwrapped,
+    collect_env_assignments, exec_env_values, git_exec_entries, interpreter_inline_code,
+    make_eval_texts, normalize_env_split, positionals, rg_exec_commands, sed_exec_texts,
+    short_group_valued_flag, sort_exec_commands, strip_wrappers_detail, tar_exec_commands,
+    unwrap_flock, unwrap_rtk,
 };
 use crate::shell::simple_commands;
 use crate::tools::canonical_tool;
@@ -89,6 +94,13 @@ const NON_LAUNCHER_PROGRAMS: &[&str] = &[
     "rake",
     // Consulta de PATH (`type` no ejecuta su argumento; `command -v`/`-V` se filtra arriba).
     "type",
+    // Estructuras de control y pruebas del shell cuyos argumentos son expresiones, listas de
+    // valores o patrones, no comandos (`for p in claude; do $p -p hi; done` sigue cayendo por
+    // expansión en `$p`, R5; `[[` no es un lanzador ni se suma a `READ_ONLY`, E).
+    "for",
+    "case",
+    "select",
+    "[[",
     // Red, forja y clientes SQL.
     "gh",
     "curl",
@@ -277,62 +289,148 @@ fn nested_cli_text(src: &str, depth: usize, allow_arg_rule: bool, ctx: &mut Scan
     if !ctx.consume(src.len()) {
         return true;
     }
-    let cmds = simple_commands(src);
+    let raw_cmds = simple_commands(src);
+    let mut all_cmds: Vec<Cow<'_, [String]>> = Vec::with_capacity(raw_cmds.len());
+    for words in &raw_cmds {
+        let norm = normalize_env_split(words, false);
+        if norm.exhausted {
+            return true;
+        }
+        all_cmds.push(Cow::Borrowed(words.as_slice()));
+        if norm.expanded {
+            all_cmds.push(norm.words);
+        }
+    }
+    let details: Vec<Unwrapped<'_>> = all_cmds
+        .iter()
+        .map(|words| strip_wrappers_detail(words))
+        .collect();
+    let non_path_masks: Vec<NonPathMask> = all_cmds
+        .iter()
+        .zip(&details)
+        .map(|(words, detail)| non_path_word_mask(words, detail.words))
+        .collect();
 
     // Si algún comando sale de `cwd` (`cd`/`pushd` fuera de `cwd` o `ln` desde fuera de `cwd`),
     // el estado se acumula en `ScanCtx` para todos los niveles posteriores.
-    if !ctx.left_cwd && leaves_cwd(&cmds, ctx.cwd) {
+    if !ctx.left_cwd && leaves_cwd(&details, ctx.cwd) {
         ctx.left_cwd = true;
     }
 
     // Mención exacta de `claude` acumulada en `ScanCtx` para detectar expansiones en el nombre
     // del programa incluso en shells anidados o comandos desenvueltos (`rtk`, `find -exec`, etc.).
-    if !ctx.saw_claude && mentions_exact_claude(&cmds, ctx.cwd, ctx.allow_relative()) {
+    if !ctx.saw_claude
+        && mentions_exact_claude(&all_cmds, &non_path_masks, ctx.cwd, ctx.allow_relative())
+    {
         ctx.saw_claude = true;
     }
 
-    // Asignaciones presentes en el texto (`FOO='claude -p x'; git --config-env=...`).
-    let assigns: Vec<(&str, &str)> = cmds
+    // Asignaciones presentes en el texto (`FOO='claude -p x'; git --config-env=...`, `export ...`).
+    let assigns: Vec<(&str, &str)> = all_cmds
         .iter()
-        .flat_map(|words| {
-            words
-                .iter()
-                .take_while(|w| w.contains('=') && !w.starts_with('-'))
-                .filter_map(|w| w.split_once('='))
-        })
+        .zip(&details)
+        .flat_map(|(words, detail)| collect_env_assignments(words, detail))
         .collect();
 
-    cmds.iter()
-        .any(|words| nested_cli_simple(words, depth, allow_arg_rule, &assigns, ctx))
+    // Variables de entorno ejecutables a nivel de texto (incluye pares `GIT_CONFIG_KEY_0` +
+    // `GIT_CONFIG_VALUE_0` repartidos entre comandos simples del mismo script, B5).
+    for value in exec_env_values(&assigns) {
+        if opaque_hits_claude(&value, depth, false, ctx) {
+            return true;
+        }
+    }
+
+    let mut assign_index = AssignIndex::new(&assigns);
+    all_cmds
+        .iter()
+        .zip(&details)
+        .zip(&non_path_masks)
+        .any(|((words, detail), mask)| {
+            nested_cli_simple_prepared(
+                words,
+                detail,
+                mask,
+                depth,
+                allow_arg_rule,
+                false,
+                &mut assign_index,
+                ctx,
+            )
+        })
 }
 
 fn nested_cli_simple(
     words: &[String],
     depth: usize,
     allow_arg_rule: bool,
-    assigns: &[(&str, &str)],
+    check_local_assigns: bool,
+    assigns: &mut AssignIndex<'_>,
     ctx: &mut ScanCtx<'_>,
 ) -> bool {
-    let unwrapped = strip_wrappers(words);
-    let non_path_indices = non_path_word_indices(words, unwrapped);
+    let norm = normalize_env_split(words, false);
+    if norm.exhausted {
+        return true;
+    }
+    let lit_detail = strip_wrappers_detail(words);
+    let lit_mask = non_path_word_mask(words, lit_detail.words);
+    if nested_cli_simple_prepared(
+        words,
+        &lit_detail,
+        &lit_mask,
+        depth,
+        allow_arg_rule,
+        check_local_assigns,
+        assigns,
+        ctx,
+    ) {
+        return true;
+    }
+    if norm.expanded {
+        let norm_detail = strip_wrappers_detail(&norm.words);
+        let norm_mask = non_path_word_mask(&norm.words, norm_detail.words);
+        return nested_cli_simple_prepared(
+            &norm.words,
+            &norm_detail,
+            &norm_mask,
+            depth,
+            allow_arg_rule,
+            check_local_assigns,
+            assigns,
+            ctx,
+        );
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nested_cli_simple_prepared(
+    words: &[String],
+    detail: &Unwrapped<'_>,
+    non_path_mask: &NonPathMask,
+    depth: usize,
+    allow_arg_rule: bool,
+    check_local_assigns: bool,
+    assigns: &mut AssignIndex<'_>,
+    ctx: &mut ScanCtx<'_>,
+) -> bool {
+    let unwrapped = detail.words;
 
     // Regla 4: cualquier ruta cuyo último componente es `claude` y no queda léxicamente en `cwd`.
     // Los scripts de `sed` y patrones de `grep`/`rg` no son rutas (A4).
     if words.iter().enumerate().any(|(idx, w)| {
-        !non_path_indices.contains(&idx) && is_claude_path_outside(w, ctx.cwd, ctx.allow_relative())
+        !non_path_mask.contains(idx) && is_claude_path_outside(w, ctx.cwd, ctx.allow_relative())
     }) {
         return true;
     }
 
-    // Variables de entorno que ejecutan comandos (`GIT_SSH_COMMAND='claude -p x' git fetch`).
-    for (_, value) in words
-        .iter()
-        .take_while(|w| w.contains('=') && !w.starts_with('-'))
-        .filter_map(|w| w.split_once('='))
-        .filter(|(name, _)| EXEC_ENV_VARS.contains(name))
-    {
-        if opaque_hits_claude(value, depth, false, ctx) {
-            return true;
+    // Variables de entorno que ejecutan comandos (cuando no vienen ya evaluadas por
+    // `nested_cli_text`, p. ej. tras desenvolver `rtk`, `flock` o `find -exec`).
+    if check_local_assigns {
+        let local_assigns = collect_env_assignments(words, detail);
+        for value in exec_env_values(&local_assigns) {
+            if opaque_hits_claude(&value, depth, false, ctx) {
+                return true;
+            }
         }
     }
 
@@ -358,8 +456,8 @@ fn nested_cli_simple(
     let program = first.rsplit('/').next().unwrap_or(first);
     let args: Vec<&str> = unwrapped[1..].iter().map(String::as_str).collect();
 
-    // Regla 1: el programa es `claude`.
-    if program == "claude" {
+    // Regla 1: el programa es `claude` (sin distinguir mayúsculas por macOS case-insensitive, B10).
+    if program.eq_ignore_ascii_case("claude") {
         return true;
     }
 
@@ -370,7 +468,7 @@ fn nested_cli_simple(
             RtkCommand::Exec(inner) => {
                 let owned: Vec<String> = inner.iter().map(|s| (*s).to_owned()).collect();
                 depth < MAX_NESTED_DEPTH
-                    && nested_cli_simple(&owned, depth + 1, allow_arg_rule, assigns, ctx)
+                    && nested_cli_simple(&owned, depth + 1, allow_arg_rule, true, assigns, ctx)
             }
             RtkCommand::Shell(cmd) => {
                 depth < MAX_NESTED_DEPTH && nested_cli_text(cmd, depth + 1, true, ctx)
@@ -385,7 +483,7 @@ fn nested_cli_simple(
             FlockCommand::Exec(inner) => {
                 let owned: Vec<String> = inner.iter().map(|s| (*s).to_owned()).collect();
                 depth < MAX_NESTED_DEPTH
-                    && nested_cli_simple(&owned, depth + 1, allow_arg_rule, assigns, ctx)
+                    && nested_cli_simple(&owned, depth + 1, allow_arg_rule, true, assigns, ctx)
             }
             FlockCommand::Shell(cmd) => {
                 depth < MAX_NESTED_DEPTH && nested_cli_text(cmd, depth + 1, true, ctx)
@@ -421,7 +519,7 @@ fn nested_cli_simple(
                 .filter_map(|a| a.split_once('=').map(|(_, body)| body))
                 .any(|body| nested_cli_text(body, depth + 1, true, ctx));
     } else if INTERPRETERS.contains(&program) || program == "nodejs" {
-        if let Some(code) = interpreter_inline_code(&args)
+        if let Some(code) = interpreter_inline_code(program, &args)
             && opaque_hits_claude(&code, depth, true, ctx)
         {
             return true;
@@ -446,11 +544,28 @@ fn nested_cli_simple(
             && tar_exec_commands(&args)
                 .into_iter()
                 .any(|cmd| nested_cli_text(cmd, depth + 1, true, ctx));
+    } else if program == "rg" {
+        if depth < MAX_NESTED_DEPTH
+            && rg_exec_commands(&args)
+                .into_iter()
+                .any(|cmd| nested_cli_text(cmd, depth + 1, true, ctx))
+        {
+            return true;
+        }
+    } else if program == "sort" {
+        if depth < MAX_NESTED_DEPTH
+            && sort_exec_commands(&args)
+                .into_iter()
+                .any(|cmd| nested_cli_text(cmd, depth + 1, true, ctx))
+        {
+            return true;
+        }
     } else if program == "make" {
         return depth < MAX_NESTED_DEPTH
-            && make_eval_texts(&args)
-                .into_iter()
-                .any(|text| opaque_hits_claude(text, depth, false, ctx));
+            && make_eval_texts(&args).into_iter().any(|text| {
+                let normalized = strip_make_recipe_prefixes(text);
+                opaque_hits_claude(&normalized, depth, false, ctx)
+            });
     }
 
     // Regla 3: lanzadores desconocidos y ejecutores de binarios (`npx`, `uvx`, `npm/pnpm/yarn/bun
@@ -504,24 +619,31 @@ fn is_claude_arg(word: &str) -> bool {
 }
 
 /// El nombre del programa (último componente de ruta, sin contar `~` inicial) contiene una
-/// expansión del shell (`$`, `*`, `?`, `[`, `{`).
+/// expansión del shell (`$`, `*`, `?`, `[`, `{`). `[` y `[[` son builtins de prueba, no
+/// expansiones (R5).
 fn program_has_expansion(first: &str) -> bool {
     let program = first.rsplit('/').next().unwrap_or(first);
+    if matches!(program, "[" | "[[") {
+        return false;
+    }
     program.contains(['$', '*', '?', '[', '{'])
 }
 
 /// En los comandos del texto aparece `claude` como palabra exacta, `./claude`, ruta terminada en
 /// `/claude` fuera de `cwd`, o primera palabra del valor de una asignación (`c=claude`,
 /// `c='claude -p x'`). Sensible a mayúsculas y nunca por subcadena.
-fn mentions_exact_claude(cmds: &[Vec<String>], cwd: Option<&str>, allow_relative: bool) -> bool {
+fn mentions_exact_claude(
+    cmds: &[Cow<'_, [String]>],
+    masks: &[NonPathMask],
+    cwd: Option<&str>,
+    allow_relative: bool,
+) -> bool {
     let is_mention = |s: &str, check_path: bool| {
         is_claude_arg(s) || (check_path && is_claude_path_outside(s, cwd, allow_relative))
     };
-    cmds.iter().any(|words| {
-        let unwrapped = strip_wrappers(words);
-        let non_path_indices = non_path_word_indices(words, unwrapped);
+    cmds.iter().zip(masks).any(|(words, mask)| {
         words.iter().enumerate().any(|(idx, w)| {
-            let check_path = !non_path_indices.contains(&idx);
+            let check_path = !mask.contains(idx);
             if is_mention(w, check_path) {
                 return true;
             }
@@ -576,9 +698,9 @@ fn is_lexically_inside_cwd(path: &str, cwd: Option<&str>) -> bool {
 
 /// `cd` o `pushd` sin destino, con `-` o hacia fuera de `cwd`, o `ln` cuyo origen queda fuera de
 /// `cwd` (un enlace a un directorio externo haría parecer interna una ruta relativa).
-fn leaves_cwd(cmds: &[Vec<String>], cwd: Option<&str>) -> bool {
-    cmds.iter().any(|words| {
-        let unwrapped = strip_wrappers(words);
+fn leaves_cwd(details: &[Unwrapped<'_>], cwd: Option<&str>) -> bool {
+    details.iter().any(|detail| {
+        let unwrapped = detail.words;
         let Some(first) = unwrapped.first() else {
             return false;
         };
@@ -595,24 +717,86 @@ fn leaves_cwd(cmds: &[Vec<String>], cwd: Option<&str>) -> bool {
         }
         if program == "ln" {
             let args: Vec<&str> = unwrapped[1..].iter().map(String::as_str).collect();
-            let pos = positionals(&args, &["-t", "--target-directory", "-S", "--suffix"]);
-            return pos
-                .first()
-                .is_some_and(|src| !is_lexically_inside_cwd(src, cwd));
+            let mut pos = Vec::new();
+            let mut has_target_dir = false;
+            let mut opts_done = false;
+            let mut i = 0;
+            while i < args.len() {
+                let a = args[i];
+                if !opts_done && a == "--" {
+                    opts_done = true;
+                    i += 1;
+                    continue;
+                }
+                if !opts_done && a.starts_with('-') && a.len() > 1 {
+                    if a == "--target-directory"
+                        || a.starts_with("--target-directory=")
+                        || short_group_valued_flag(a, &['t', 'S']) == Some('t')
+                        || (!a.starts_with("--") && a[1..].contains('t'))
+                    {
+                        has_target_dir = true;
+                    }
+                    let takes_value = matches!(a, "--target-directory" | "--suffix")
+                        || short_group_valued_flag(a, &['t', 'S']).is_some();
+                    i += if takes_value { 2 } else { 1 };
+                    continue;
+                }
+                pos.push(a);
+                i += 1;
+            }
+            let sources = if has_target_dir || pos.len() <= 1 {
+                &pos[..]
+            } else {
+                &pos[..pos.len() - 1]
+            };
+            return sources.iter().any(|src| !is_lexically_inside_cwd(src, cwd));
         }
         false
     })
 }
 
-/// Índices en `words` correspondientes a scripts de `sed`/`gsed` o patrones de
+/// Máscara O(1) de índices en `words` que no son rutas (scripts de `sed`/`gsed` o patrones de
+/// `grep`/`egrep`/`fgrep`/`rg`, A4, D). Sin asignación cuando el comando no es uno de esos.
+struct NonPathMask(Vec<bool>);
+
+impl NonPathMask {
+    fn empty() -> Self {
+        Self(Vec::new())
+    }
+
+    fn contains(&self, idx: usize) -> bool {
+        self.0.get(idx).copied().unwrap_or(false)
+    }
+
+    fn from_indices(len: usize, offset: usize, indices: &[usize]) -> Self {
+        if indices.is_empty() {
+            return Self::empty();
+        }
+        let mut mask = vec![false; len];
+        for &i in indices {
+            if let Some(slot) = mask.get_mut(offset + i) {
+                *slot = true;
+            }
+        }
+        Self(mask)
+    }
+}
+
+/// Máscara de índices en `words` correspondientes a scripts de `sed`/`gsed` o patrones de
 /// `grep`/`egrep`/`fgrep`/`rg` (no son rutas del sistema de archivos y no se evalúan con la regla
 /// de rutas, A4).
-fn non_path_word_indices(words: &[String], unwrapped: &[String]) -> Vec<usize> {
+fn non_path_word_mask(words: &[String], unwrapped: &[String]) -> NonPathMask {
     let Some(first) = unwrapped.first() else {
-        return Vec::new();
+        return NonPathMask::empty();
     };
     let prefix_len = words.len().saturating_sub(unwrapped.len());
     let program = first.rsplit('/').next().unwrap_or(first);
+    if !matches!(
+        program,
+        "rtk" | "sed" | "gsed" | "grep" | "egrep" | "fgrep" | "rg"
+    ) {
+        return NonPathMask::empty();
+    }
     let args: Vec<&str> = unwrapped[1..].iter().map(String::as_str).collect();
     if program == "rtk"
         && let RtkCommand::Exec(inner) = unwrap_rtk(&args).0
@@ -620,15 +804,11 @@ fn non_path_word_indices(words: &[String], unwrapped: &[String]) -> Vec<usize> {
     {
         let inner_prog = inner_first.rsplit('/').next().unwrap_or(inner_first);
         let inner_offset = words.len().saturating_sub(inner.len());
-        return non_path_arg_indices(inner_prog, &inner[1..])
-            .into_iter()
-            .map(|i| inner_offset + 1 + i)
-            .collect();
+        let indices = non_path_arg_indices(inner_prog, &inner[1..]);
+        return NonPathMask::from_indices(words.len(), inner_offset + 1, &indices);
     }
-    non_path_arg_indices(program, &args)
-        .into_iter()
-        .map(|i| prefix_len + 1 + i)
-        .collect()
+    let indices = non_path_arg_indices(program, &args);
+    NonPathMask::from_indices(words.len(), prefix_len + 1, &indices)
 }
 
 fn non_path_arg_indices(program: &str, args: &[&str]) -> Vec<usize> {
@@ -959,6 +1139,14 @@ fn opaque_hits_claude(
     if !ctx.consume(text.len()) {
         return true;
     }
+    if !text.is_empty()
+        && !matches!(text, "cd" | "pushd")
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return !require_exec_hint && text.eq_ignore_ascii_case("claude");
+    }
     let exec_ok = !require_exec_hint || has_exec_hint(text);
     if exec_ok {
         let stripped = text.trim_start().trim_start_matches('!');
@@ -986,7 +1174,7 @@ fn opaque_hits_claude(
 fn find_exec_hits_claude(
     args: &[&str],
     depth: usize,
-    assigns: &[(&str, &str)],
+    assigns: &mut AssignIndex<'_>,
     ctx: &mut ScanCtx<'_>,
 ) -> bool {
     let mut i = 0;
@@ -1002,7 +1190,7 @@ fn find_exec_hits_claude(
             }
             if !inner.is_empty()
                 && depth < MAX_NESTED_DEPTH
-                && nested_cli_simple(&inner, depth + 1, true, assigns, ctx)
+                && nested_cli_simple(&inner, depth + 1, true, true, assigns, ctx)
             {
                 return true;
             }
@@ -1014,13 +1202,63 @@ fn find_exec_hits_claude(
     false
 }
 
+/// Índice perezoso de asignaciones de entorno compartido por todos los comandos de un mismo texto,
+/// más caché de variables ya verificadas para `git --config-env` (ronda 5 B).
+struct AssignIndex<'a> {
+    assigns: &'a [(&'a str, &'a str)],
+    by_var: Option<HashMap<&'a str, Vec<&'a str>>>,
+    checked_safe: HashSet<(&'a str, usize, bool, bool)>,
+}
+
+impl<'a> AssignIndex<'a> {
+    fn new(assigns: &'a [(&'a str, &'a str)]) -> Self {
+        Self {
+            assigns,
+            by_var: None,
+            checked_safe: HashSet::new(),
+        }
+    }
+
+    fn var_hits_claude(&mut self, var: &str, depth: usize, ctx: &mut ScanCtx<'_>) -> bool {
+        let state = (depth, ctx.left_cwd, ctx.saw_claude);
+        let by_var = self.by_var.get_or_insert_with(|| {
+            let mut m: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+            for &(k, v) in self.assigns {
+                m.entry(k).or_default().push(v);
+            }
+            m
+        });
+        let Some((&key, vals)) = by_var.get_key_value(var) else {
+            return false;
+        };
+        let cache_key = (key, state.0, state.1, state.2);
+        if self.checked_safe.contains(&cache_key) {
+            return false;
+        }
+        let mut seen: HashSet<&str> = HashSet::new();
+        if vals
+            .iter()
+            .filter(|v| seen.insert(**v))
+            .any(|val| opaque_hits_claude(val, depth, false, ctx))
+        {
+            return true;
+        }
+        self.checked_safe.insert(cache_key);
+        false
+    }
+}
+
 fn git_exec_hits_claude(
     args: &[&str],
     depth: usize,
-    assigns: &[(&str, &str)],
+    assigns: &mut AssignIndex<'_>,
     ctx: &mut ScanCtx<'_>,
 ) -> bool {
-    for entry in git_exec_entries(args) {
+    let entries = git_exec_entries(args);
+    if entries.is_empty() {
+        return false;
+    }
+    for entry in entries {
         match entry {
             GitExecEntry::Value(value) => {
                 if opaque_hits_claude(&value, depth, false, ctx) {
@@ -1028,18 +1266,31 @@ fn git_exec_hits_claude(
                 }
             }
             GitExecEntry::EnvVar(var) => {
-                if assigns
-                    .iter()
-                    .rev()
-                    .filter(|(k, _)| *k == var)
-                    .any(|(_, val)| opaque_hits_claude(val, depth, false, ctx))
-                {
+                if assigns.var_hits_claude(var, depth, ctx) {
                     return true;
                 }
             }
         }
     }
     false
+}
+
+/// Quita los prefijos de receta de `make` (`@`, `-`, `+`) y espacios intercalados al inicio de
+/// cada línea o segmento tras `;` en `--eval` (B9.4, R10: `make --eval='x:; @ -claude -p hi' x`).
+fn strip_make_recipe_prefixes(text: &str) -> String {
+    text.split('\n')
+        .map(|line| {
+            line.split(';')
+                .map(|seg| {
+                    seg.trim_start_matches(|c: char| {
+                        c.is_whitespace() || matches!(c, '@' | '-' | '+')
+                    })
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn awk_hits_claude(args: &[&str], depth: usize, ctx: &mut ScanCtx<'_>) -> bool {

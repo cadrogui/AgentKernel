@@ -20,6 +20,8 @@ struct Fixture {
 struct Case {
     command: String,
     main_class: String,
+    #[serde(default)]
+    accepted_lower: Option<String>,
 }
 
 const WHO: ToolCaller<'static> = ToolCaller {
@@ -60,13 +62,17 @@ fn no_command_classifies_below_main() {
         let raw_class = engine
             .classify_tool("Bash", &input, Some("/workspace"))
             .unwrap();
-        if eval_class.class < main_class {
+        let accepted = case
+            .accepted_lower
+            .as_deref()
+            .is_some_and(|reason| !reason.trim().is_empty());
+        if eval_class.class < main_class && !accepted {
             regressions.push(format!(
                 "evaluate_tool bajó {:?} -> {:?}: {}",
                 main_class, eval_class.class, case.command
             ));
         }
-        if raw_class.class < main_class {
+        if raw_class.class < main_class && !accepted {
             regressions.push(format!(
                 "classify_tool bajó {:?} -> {:?}: {}",
                 main_class, raw_class.class, case.command

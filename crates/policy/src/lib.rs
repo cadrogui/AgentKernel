@@ -182,11 +182,8 @@ impl Classifier {
     /// el texto completo se revisa con los patrones R3 (SQL por pipe o heredoc, código que
     /// otro comando ejecuta): ante la duda, hacia arriba.
     pub(crate) fn classify_text(command: &str) -> Classification {
-        let result = simple_commands(command)
-            .iter()
-            .map(|words| rules::classify_simple(words))
-            .reduce(Classification::max)
-            .unwrap_or_else(|| Classification::unknown(command.trim()));
+        let cmds = simple_commands(command);
+        let result = rules::classify_commands(&cmds, command.trim());
         if result.unknown
             && let Some(hit) = rules::r3_pattern(command, command.trim())
         {
