@@ -27,8 +27,8 @@ fn policies() -> std::path::PathBuf {
 }
 
 /// Calienta una vez y toma el mínimo de hasta `MAX_ATTEMPTS` mediciones, cortando en la primera
-/// por debajo de `MAX_EVAL_DURATION`.
-fn measure_bounded<T>(mut f: impl FnMut() -> T) -> (T, Duration) {
+/// por debajo de `limit`.
+fn measure_bounded_limit<T>(limit: Duration, mut f: impl FnMut() -> T) -> (T, Duration) {
     let _ = f();
     let mut best = Duration::MAX;
     let mut last = None;
@@ -40,12 +40,18 @@ fn measure_bounded<T>(mut f: impl FnMut() -> T) -> (T, Duration) {
             best = elapsed;
         }
         last = Some(out);
-        if best <= MAX_EVAL_DURATION {
+        if best <= limit {
             break;
         }
     }
-    println!("  measured: {best:?} (limit: {MAX_EVAL_DURATION:?})");
+    println!("  measured: {best:?} (limit: {limit:?})");
     (last.expect("al menos una medición"), best)
+}
+
+/// Calienta una vez y toma el mínimo de hasta `MAX_ATTEMPTS` mediciones, cortando en la primera
+/// por debajo de `MAX_EVAL_DURATION`.
+fn measure_bounded<T>(f: impl FnMut() -> T) -> (T, Duration) {
+    measure_bounded_limit(MAX_EVAL_DURATION, f)
 }
 
 #[test]
@@ -475,4 +481,587 @@ fn host_guard_deeply_nested_env_split_fails_closed_within_budget() {
         matches!(verdict, ak_policy::host_guard::HostVerdict::Deny(_)),
         "se esperaba bloqueo al agotar el tope de profundidad, resultó {verdict:?}"
     );
+}
+
+/// C3.2 (T-22c-1): una variable de 450 KiB con un espacio adentro consultada por 18.000 comandos
+/// `git --config-env=a.cmd=A s;` no puede copiar el `subject` de 450 KiB en cada consulta.
+#[test]
+fn large_var_cached_without_subject_for_many_git_config_env_commands() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let mut command = String::with_capacity(950_000);
+    command.push_str("A='x ");
+    for _ in 0..450_000 {
+        command.push('a');
+    }
+    command.push_str("'; ");
+    for _ in 0..18_000 {
+        command.push_str("git --config-env=a.cmd=A s;");
+    }
+    let input = serde_json::json!({ "command": command });
+
+    let ((class, decision), elapsed) = measure_bounded(|| {
+        engine
+            .evaluate_tool("Bash", &input, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        elapsed <= MAX_EVAL_DURATION,
+        "A (450 KiB) + 18k git --config-env tardó {:?} (tope {:?})",
+        elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert_ne!(decision.reason, "nested_cli");
+    assert_eq!(class.class, RiskClass::R2);
+}
+
+/// C1 (T-22c-1): miles de opciones largas abreviadas en un mismo comando no pueden multiplicar
+/// las lecturas (como máximo dos pasadas por comando simple).
+#[test]
+fn many_abbreviated_long_options_stay_linear_and_within_budget() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let flags = "--uns x ".repeat(25_000);
+    let command = format!("env {flags}true");
+    let input = serde_json::json!({ "command": command });
+
+    let ((class, decision), elapsed) = measure_bounded(|| {
+        engine
+            .evaluate_tool("Bash", &input, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        elapsed <= MAX_EVAL_DURATION,
+        "25k env --uns x tardó {:?} (tope {:?})",
+        elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert_ne!(decision.reason, "nested_cli");
+    assert_eq!(class.class, RiskClass::R2);
+}
+
+/// Familias exponenciales de hallazgo A (T-22c-1 ronda 2): combinan dos lecturas (`--abbr` y/o
+/// `env -S`/`--s=`) con reentrada por `rtk` o `eval`.
+const EXPONENTIAL_FAMILIES: &[(&str, &str)] = &[
+    ("env --uns rtk rtk", "env --uns rtk rtk "),
+    ("sudo --us rtk rtk", "sudo --us rtk rtk "),
+    ("xargs --arg rtk rtk", "xargs --arg rtk rtk "),
+    ("env --uns eval eval", "env --uns eval eval "),
+    ("env --uns rtk --s=rtk rtk", "env --uns rtk --s=rtk rtk "),
+    ("env -S rtk", "env -S rtk "),
+    ("nice --adj rtk rtk", "nice --adj rtk rtk "),
+    ("stdbuf --out rtk rtk", "stdbuf --out rtk rtk "),
+];
+
+fn assert_exponential_family_bounded(engine: &PolicyEngine, label: &str, command: &str) {
+    let input = serde_json::json!({ "command": command });
+
+    let (class, class_elapsed) = measure_bounded(|| {
+        engine
+            .classify_tool("Bash", &input, Some("/workspace"))
+            .unwrap()
+    });
+    assert!(
+        class_elapsed <= MAX_EVAL_DURATION,
+        "{label} (classify_command, {} bytes) tardó {:?} (tope {:?})",
+        command.len(),
+        class_elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert_eq!(
+        class.class,
+        RiskClass::R3,
+        "{label} debe fallar cerrado a R3"
+    );
+    assert_eq!(
+        class.reason,
+        RiskReason::Unknown,
+        "{label} debe fallar cerrado con motivo unknown"
+    );
+
+    let ((eval_class, decision), eval_elapsed) = measure_bounded(|| {
+        engine
+            .evaluate_tool("Bash", &input, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        eval_elapsed <= MAX_EVAL_DURATION,
+        "{label} (evaluate_tool, {} bytes) tardó {:?} (tope {:?})",
+        command.len(),
+        eval_elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert_eq!(
+        eval_class.class,
+        RiskClass::R3,
+        "{label} (evaluate_tool) debe fallar cerrado a R3"
+    );
+    assert_ne!(
+        decision.decision,
+        Verdict::Allow,
+        "{label} (evaluate_tool) no puede permitirse al agotarse el presupuesto"
+    );
+
+    let (host_verdict, host_elapsed) =
+        measure_bounded(|| ak_policy::host_guard::check_command(command));
+    assert!(
+        host_elapsed <= MAX_EVAL_DURATION,
+        "{label} (host_guard, {} bytes) tardó {:?} (tope {:?})",
+        command.len(),
+        host_elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert!(
+        matches!(host_verdict, ak_policy::host_guard::HostVerdict::Deny(_)),
+        "{label} (host_guard) debe bloquear al agotarse el presupuesto, resultó {host_verdict:?}"
+    );
+}
+
+/// Hallazgo A (T-22c-1 ronda 2): 64 repeticiones de cada familia exponencial deben fallar cerrado
+/// (R3 `unknown` / bloqueo en host) dentro del tope en clasificador, `evaluate_tool` y `host_guard`.
+#[test]
+fn exponential_dual_reading_families_64_reps_fail_closed_within_budget() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    for &(name, unit) in EXPONENTIAL_FAMILIES {
+        let command = format!("{}ls", unit.repeat(64));
+        assert_exponential_family_bounded(&engine, &format!("{name} x64"), &command);
+    }
+}
+
+/// Hallazgo A (T-22c-1 ronda 2): ~64 KiB de cada familia exponencial deben fallar cerrado dentro
+/// del tope en clasificador, `evaluate_tool` y `host_guard`.
+#[test]
+fn exponential_dual_reading_families_64kib_fail_closed_within_budget() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    for &(name, unit) in EXPONENTIAL_FAMILIES {
+        let reps = (65_536 / unit.len()).max(64);
+        let command = format!("{}ls", unit.repeat(reps));
+        assert_exponential_family_bounded(&engine, &format!("{name} ~64KiB"), &command);
+    }
+}
+
+/// Hallazgo A (T-22c-1 ronda 2): cadenas de 100.000 `rtk `, `eval ` y `rtk proxy ` no deben
+/// desbordar la pila ni superar el tope; al alcanzar el tope de profundidad/presupuesto fallan
+/// cerrado.
+#[test]
+fn deep_rtk_and_eval_chains_100k_do_not_overflow_stack_and_fail_closed() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    for (name, unit) in [
+        ("rtk x100k", "rtk "),
+        ("eval x100k", "eval "),
+        ("rtk proxy x100k", "rtk proxy "),
+    ] {
+        let command = format!("{}ls", unit.repeat(100_000));
+        assert_exponential_family_bounded(&engine, name, &command);
+    }
+}
+
+/// Hallazgo A (T-22c-1 ronda 2): control lineal de ~1 MiB (`rtk git status --short --branch; `
+/// repetido) debe clasificar exactamente igual que antes (`R0 read_only`, permitido) sin agotar
+/// el presupuesto.
+#[test]
+fn linear_1mib_rtk_git_status_control_keeps_class_within_budget() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let unit = "rtk git status --short --branch; ";
+    let reps = 1_048_576 / unit.len();
+    let command = unit.repeat(reps);
+    let input = serde_json::json!({ "command": command });
+
+    let (class, class_elapsed) = measure_bounded(|| {
+        engine
+            .classify_tool("Bash", &input, Some("/workspace"))
+            .unwrap()
+    });
+    assert!(
+        class_elapsed <= MAX_EVAL_DURATION,
+        "control lineal 1 MiB (classify_command) tardó {:?} (tope {:?})",
+        class_elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert_eq!(class.class, RiskClass::R0);
+    assert_eq!(class.reason, RiskReason::ReadOnly);
+
+    let ((eval_class, decision), eval_elapsed) = measure_bounded(|| {
+        engine
+            .evaluate_tool("Bash", &input, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        eval_elapsed <= MAX_EVAL_DURATION,
+        "control lineal 1 MiB (evaluate_tool) tardó {:?} (tope {:?})",
+        eval_elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert_eq!(eval_class.class, RiskClass::R0);
+    assert_eq!(eval_class.reason, RiskReason::ReadOnly);
+    assert_ne!(decision.reason, "nested_cli");
+
+    let (host_verdict, host_elapsed) =
+        measure_bounded(|| ak_policy::host_guard::check_command(&command));
+    assert!(
+        host_elapsed <= MAX_EVAL_DURATION,
+        "control lineal 1 MiB (host_guard) tardó {:?} (tope {:?})",
+        host_elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert_eq!(host_verdict, ak_policy::host_guard::HostVerdict::Allow);
+}
+
+/// Hallazgo 2 (T-22c-1 ronda 2): miles de comandos simples que cada uno tiene un árbol pequeño
+/// (`env --u rtk rtk` × 8 + `:;` y `sudo --us rtk rtk` × 8 + `ls;`) a ~1 MiB deben compartir un
+/// único `ClassifyCtx` y terminar dentro del tope en `host_guard`, `classify_command` y
+/// `evaluate_tool`.
+#[test]
+fn host_guard_shared_ctx_many_small_trees_1mib_within_budget() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let cases = [
+        (
+            "(env --u rtk rtk x8 :;) ~1MiB",
+            format!("{}:;", "env --u rtk rtk ".repeat(8)),
+        ),
+        (
+            "(sudo --us rtk rtk x8 ls;) ~1MiB",
+            format!("{}ls;", "sudo --us rtk rtk ".repeat(8)),
+        ),
+    ];
+    for (label, unit) in cases {
+        let reps = 1_048_576 / unit.len();
+        let command = unit.repeat(reps);
+        let input = serde_json::json!({ "command": command });
+
+        let (class, class_elapsed) = measure_bounded(|| {
+            engine
+                .classify_tool("Bash", &input, Some("/workspace"))
+                .unwrap()
+        });
+        assert!(
+            class_elapsed <= MAX_EVAL_DURATION,
+            "{label} (classify_command, {} B) tardó {:?} (tope {:?})",
+            command.len(),
+            class_elapsed,
+            MAX_EVAL_DURATION
+        );
+        assert_eq!(class.class, RiskClass::R2, "{label} (classify_command)");
+
+        let ((eval_class, decision), eval_elapsed) = measure_bounded(|| {
+            engine
+                .evaluate_tool("Bash", &input, Some("/workspace"), WHO)
+                .unwrap()
+        });
+        assert!(
+            eval_elapsed <= MAX_EVAL_DURATION,
+            "{label} (evaluate_tool, {} B) tardó {:?} (tope {:?})",
+            command.len(),
+            eval_elapsed,
+            MAX_EVAL_DURATION
+        );
+        assert_eq!(eval_class.class, RiskClass::R2, "{label} (evaluate_tool)");
+        assert_eq!(decision.decision, Verdict::Allow, "{label} (evaluate_tool)");
+
+        let (host_verdict, host_elapsed) =
+            measure_bounded(|| ak_policy::host_guard::check_command(&command));
+        assert!(
+            host_elapsed <= MAX_EVAL_DURATION,
+            "{label} (host_guard, {} B) tardó {:?} (tope {:?})",
+            command.len(),
+            host_elapsed,
+            MAX_EVAL_DURATION
+        );
+        assert_eq!(
+            host_verdict,
+            ak_policy::host_guard::HostVerdict::Allow,
+            "{label} (host_guard)"
+        );
+    }
+}
+
+/// Hallazgo 2 (T-22c-1 ronda 2): `env --uns rtk rtk` × 20 + `rm -rf target` debe bloquearse en la
+/// guarda del host (no puede pasar por `routine_cleanup`).
+#[test]
+fn host_guard_blocks_wrapped_rtk_rm_rf_target() {
+    let command = format!("{}rm -rf target", "env --uns rtk rtk ".repeat(20));
+    let verdict = ak_policy::host_guard::check_command(&command);
+    assert!(
+        matches!(verdict, ak_policy::host_guard::HostVerdict::Deny(_)),
+        "se esperaba bloqueo en host_guard, resultó {verdict:?}"
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assert_linear_matches_main(
+    engine: &PolicyEngine,
+    label: &str,
+    command: &str,
+    limit: Duration,
+    expected_class: RiskClass,
+    expected_reason: RiskReason,
+    expected_decision: Verdict,
+    expected_host: ak_policy::host_guard::HostVerdict,
+) {
+    let input = serde_json::json!({ "command": command });
+
+    let (class, class_elapsed) = measure_bounded_limit(limit, || {
+        engine
+            .classify_tool("Bash", &input, Some("/workspace"))
+            .unwrap()
+    });
+    assert!(
+        class_elapsed <= limit,
+        "{label} (classify_command, {} B) tardó {:?} (tope {:?})",
+        command.len(),
+        class_elapsed,
+        limit
+    );
+    assert_eq!(
+        (class.class, class.reason),
+        (expected_class, expected_reason),
+        "{label} (classify_command, {} B)",
+        command.len()
+    );
+
+    let ((eval_class, decision), eval_elapsed) = measure_bounded_limit(limit, || {
+        engine
+            .evaluate_tool("Bash", &input, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        eval_elapsed <= limit,
+        "{label} (evaluate_tool, {} B) tardó {:?} (tope {:?})",
+        command.len(),
+        eval_elapsed,
+        limit
+    );
+    assert_eq!(
+        (eval_class.class, eval_class.reason, decision.decision),
+        (expected_class, expected_reason, expected_decision),
+        "{label} (evaluate_tool, {} B)",
+        command.len()
+    );
+
+    let (host_verdict, host_elapsed) =
+        measure_bounded_limit(limit, || ak_policy::host_guard::check_command(command));
+    assert!(
+        host_elapsed <= limit,
+        "{label} (host_guard, {} B) tardó {:?} (tope {:?})",
+        command.len(),
+        host_elapsed,
+        limit
+    );
+    assert_eq!(
+        host_verdict,
+        expected_host,
+        "{label} (host_guard, {} B)",
+        command.len()
+    );
+}
+
+fn build_dict_pairs(target_bytes: usize) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(target_bytes + 32);
+    let mut i = 0usize;
+    while out.len() < target_bytes {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "\"k{i:04}\":\"v{i:04}\"");
+        i += 1;
+    }
+    out
+}
+
+const LINEAR_SIZES: &[(&str, usize)] = &[
+    ("10KiB", 10 * 1024),
+    ("100KiB", 100 * 1024),
+    ("1MiB", 1024 * 1024),
+];
+
+fn linear_limit(target: usize) -> Duration {
+    // En compilación de depuración sin optimizar (`cargo test`), 524.288 comandos de 2 bytes
+    // (`:;`, `x|x`, `bash -c` × 3) toman ~2 s por el costo propio de `simple_commands` en
+    // `shell.rs` (idéntico a `main`), por debajo de `DEADLINE` (5 s); 10 KiB y 100 KiB quedan
+    // bajo `MAX_EVAL_DURATION` (1 s).
+    if target >= 1024 * 1024 {
+        DEADLINE
+    } else {
+        MAX_EVAL_DURATION
+    }
+}
+
+/// Hallazgo 3 (T-22c-1 ronda 2): comandos lineales más cortos (`:;`, `ls\n`, `a=1\n`, `echo ok;`,
+/// `cd a && ls\n`, `rtk ls;`) sueltos y dentro de `bash -c "..."` a ~10 KiB, ~100 KiB y ~1 MiB
+/// nunca agotan el presupuesto y conservan la misma clase y decisión que `main`.
+#[test]
+fn linear_short_commands_and_bash_c_never_exhaust_budget_at_10k_100k_1m() {
+    use ak_policy::host_guard::HostVerdict;
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let simple_units = [
+        (":;", ":;", RiskClass::R2, RiskReason::Unknown),
+        ("ls\\n", "ls\n", RiskClass::R0, RiskReason::ReadOnly),
+        ("a=1\\n", "a=1\n", RiskClass::R0, RiskReason::ReadOnly),
+        (
+            "echo ok; ",
+            "echo ok; ",
+            RiskClass::R0,
+            RiskReason::ReadOnly,
+        ),
+        (
+            "cd a && ls\\n",
+            "cd a && ls\n",
+            RiskClass::R0,
+            RiskReason::ReadOnly,
+        ),
+        ("rtk ls; ", "rtk ls; ", RiskClass::R0, RiskReason::ReadOnly),
+    ];
+
+    for &(size_label, target) in LINEAR_SIZES {
+        let limit = linear_limit(target);
+        for &(name, unit, exp_class, exp_reason) in &simple_units {
+            let body = unit.repeat((target / unit.len()).max(1));
+            assert_linear_matches_main(
+                &engine,
+                &format!("{name} {size_label}"),
+                &body,
+                limit,
+                exp_class,
+                exp_reason,
+                Verdict::Allow,
+                HostVerdict::Allow,
+            );
+            let bash1 = format!("bash -c \"{body}\"");
+            assert_linear_matches_main(
+                &engine,
+                &format!("bash -c ({name}) {size_label}"),
+                &bash1,
+                limit,
+                exp_class,
+                exp_reason,
+                Verdict::Allow,
+                HostVerdict::Allow,
+            );
+        }
+    }
+}
+
+/// Hallazgo 3 (T-22c-1 ronda 2): 3 niveles de `bash -c` anidados envolviendo comandos cortos a
+/// ~10 KiB, ~100 KiB y ~1 MiB nunca agotan el presupuesto ni disparan `nested_cli`.
+#[test]
+fn linear_nested_bash_c_3_levels_never_exhaust_budget_at_10k_100k_1m() {
+    use ak_policy::host_guard::HostVerdict;
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+
+    for &(size_label, target) in LINEAR_SIZES {
+        let limit = linear_limit(target);
+        for &(name, unit, exp_class, exp_reason) in &[
+            (":;", ":;", RiskClass::R2, RiskReason::Unknown),
+            ("ls\\n", "ls\n", RiskClass::R0, RiskReason::ReadOnly),
+            ("a=1\\n", "a=1\n", RiskClass::R0, RiskReason::ReadOnly),
+        ] {
+            let body = unit.repeat((target / unit.len()).max(1));
+            let bash3 = format!("bash -c 'bash -c \"bash -c \\\"{body}\\\"\"'");
+            assert_linear_matches_main(
+                &engine,
+                &format!("bash -c x3 ({name}) {size_label}"),
+                &bash3,
+                limit,
+                exp_class,
+                exp_reason,
+                Verdict::Allow,
+                HostVerdict::Allow,
+            );
+        }
+    }
+}
+
+/// Hallazgo 3 (T-22c-1 ronda 2): `python3 -c` / `node -e` con miles de pares cortos, here-docs a
+/// `python3 -` y `cat > f`, miles de asignaciones delante de `cargo build` y pipelines `x|x|...`
+/// a ~10 KiB, ~100 KiB y ~1 MiB nunca agotan el presupuesto y conservan la clase de `main`.
+#[test]
+fn linear_interpreters_heredocs_assigns_and_pipes_never_exhaust_budget() {
+    use ak_policy::host_guard::HostVerdict;
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+
+    for &(size_label, target) in LINEAR_SIZES {
+        let limit = linear_limit(target);
+
+        let pairs = build_dict_pairs(target);
+        assert_linear_matches_main(
+            &engine,
+            &format!("python3 -c dict {size_label}"),
+            &format!("python3 -c 'd={{{pairs}}}'"),
+            limit,
+            RiskClass::R2,
+            RiskReason::Unknown,
+            Verdict::Allow,
+            HostVerdict::Allow,
+        );
+        assert_linear_matches_main(
+            &engine,
+            &format!("node -e dict {size_label}"),
+            &format!("node -e 'const d={{{pairs}}}'"),
+            limit,
+            RiskClass::R2,
+            RiskReason::Unknown,
+            Verdict::Allow,
+            HostVerdict::Allow,
+        );
+
+        let hd_line = "x=1\n";
+        let hd_body = hd_line.repeat((target / hd_line.len()).max(1));
+        assert_linear_matches_main(
+            &engine,
+            &format!("heredoc python3 - {size_label}"),
+            &format!("python3 - <<'EOF'\n{hd_body}EOF"),
+            limit,
+            RiskClass::R2,
+            RiskReason::Unknown,
+            Verdict::Allow,
+            HostVerdict::Allow,
+        );
+        assert_linear_matches_main(
+            &engine,
+            &format!("heredoc cat > f {size_label}"),
+            &format!("cat > f <<'EOF'\n{hd_body}EOF"),
+            limit,
+            RiskClass::R2,
+            RiskReason::Unknown,
+            Verdict::Allow,
+            HostVerdict::Allow,
+        );
+
+        let mut assigns = String::with_capacity(target + 32);
+        let mut i = 0usize;
+        while assigns.len() < target {
+            use std::fmt::Write;
+            let _ = write!(assigns, "A{i}=1 ");
+            i += 1;
+        }
+        assigns.push_str("cargo build");
+        assert_linear_matches_main(
+            &engine,
+            &format!("assigns + cargo build {size_label}"),
+            &assigns,
+            limit,
+            RiskClass::R1,
+            RiskReason::Reversible,
+            Verdict::Allow,
+            HostVerdict::Allow,
+        );
+
+        let pipe_reps = (target / 2).max(2);
+        let mut pipes = String::with_capacity(pipe_reps * 2);
+        for j in 0..pipe_reps {
+            if j > 0 {
+                pipes.push('|');
+            }
+            pipes.push('x');
+        }
+        assert_linear_matches_main(
+            &engine,
+            &format!("x|x|... {size_label}"),
+            &pipes,
+            limit,
+            RiskClass::R2,
+            RiskReason::Unknown,
+            Verdict::Allow,
+            HostVerdict::Allow,
+        );
+    }
 }

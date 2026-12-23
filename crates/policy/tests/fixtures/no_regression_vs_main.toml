@@ -1361,3 +1361,350 @@ accepted_lower = "lo que se ejecuta es `ls` con `claude` como argumento: main no
 command = 'env -S "-iu" -u ls aws s3 ls'
 main_class = "R0"
 accepted_lower = "en la guarda del host se ejecuta `ls` (no `aws`): main bloqueaba por comerse `ls` como valor de `-u`"
+
+# --- T-22c-1 (H75): 75 casos con la clase medida en `main` (`bbe4552`) ----------------------
+
+[[case]]
+command = "env --uns ls kubectl delete ns prod"
+main_class = "R0"
+
+[[case]]
+command = "env --chd /tmp kubectl delete ns prod"
+main_class = "R2"
+
+[[case]]
+command = "env --arg x gcloud sql instances delete prod-db"
+main_class = "R2"
+
+[[case]]
+command = "env --u ls kubectl delete ns prod"
+main_class = "R0"
+
+[[case]]
+command = "env --uns ls claude -p hi"
+main_class = "R0"
+
+[[case]]
+command = "env --chd /tmp claude -p hi"
+main_class = "R2"
+
+[[case]]
+command = "env --uns ls aws s3 ls"
+main_class = "R0"
+
+[[case]]
+command = "env --uns X ls"
+main_class = "R2"
+
+[[case]]
+command = "env --unset=X ls"
+main_class = "R0"
+
+[[case]]
+command = "env --debug ls"
+main_class = "R0"
+
+[[case]]
+command = "env --ignore-environment ls"
+main_class = "R0"
+
+[[case]]
+command = "xargs --arg ls kubectl delete ns prod"
+main_class = "R0"
+
+[[case]]
+command = "xargs --max-a 1 gcloud sql instances delete prod-db"
+main_class = "R2"
+
+[[case]]
+command = "xargs --max-p 4 kubectl delete ns prod"
+main_class = "R2"
+
+[[case]]
+command = "xargs --max-c 100 kubectl delete ns prod"
+main_class = "R2"
+
+[[case]]
+command = "xargs --del , kubectl delete ns prod"
+main_class = "R2"
+
+[[case]]
+command = "xargs --process-slot P kubectl delete ns prod"
+main_class = "R2"
+
+[[case]]
+command = "xargs --arg ls claude -p hi"
+main_class = "R0"
+
+[[case]]
+command = "xargs --arg f aws s3 ls"
+main_class = "R2"
+
+[[case]]
+command = "xargs --null grep foo"
+main_class = "R0"
+
+[[case]]
+command = "xargs --no-run-if-empty rm -f x"
+main_class = "R1"
+
+[[case]]
+command = "xargs --max-lines kubectl delete ns prod"
+main_class = "R3"
+
+[[case]]
+command = "timeout --sig KILL 5 kubectl delete ns prod"
+main_class = "R2"
+
+[[case]]
+command = "timeout --kill 1 5 gcloud sql instances delete prod-db"
+main_class = "R2"
+
+[[case]]
+command = "timeout --sig KILL 5 claude -p hi"
+main_class = "R2"
+
+[[case]]
+command = "timeout --kill 1 5 aws s3 ls"
+main_class = "R2"
+
+[[case]]
+command = "timeout --foreground 30 cargo test"
+main_class = "R1"
+
+[[case]]
+command = "timeout --preserve-status 5 ls"
+main_class = "R0"
+
+[[case]]
+command = "nice --adj 5 kubectl delete ns prod"
+main_class = "R2"
+
+[[case]]
+command = "nice --adj 5 claude -p hi"
+main_class = "R2"
+
+[[case]]
+command = "nice --adj 5 aws s3 ls"
+main_class = "R2"
+
+[[case]]
+command = "nice --adjustment=5 make"
+main_class = "R2"
+
+[[case]]
+command = "nice --adj 5 ls"
+main_class = "R2"
+
+[[case]]
+command = "stdbuf --out L kubectl delete ns prod"
+main_class = "R2"
+
+[[case]]
+command = "stdbuf --in 0 gcloud sql instances delete prod-db"
+main_class = "R2"
+
+[[case]]
+command = "stdbuf --err L kubectl delete ns prod"
+main_class = "R2"
+
+[[case]]
+command = "stdbuf --out L claude -p hi"
+main_class = "R2"
+
+[[case]]
+command = "stdbuf --out L aws s3 ls"
+main_class = "R2"
+
+[[case]]
+command = "stdbuf --output=L cargo test"
+main_class = "R1"
+
+[[case]]
+command = "sudo --us root kubectl delete ns prod"
+main_class = "R2"
+
+[[case]]
+command = "sudo --chd /tmp gcloud sql instances delete prod-db"
+main_class = "R2"
+
+[[case]]
+command = "sudo --gr wheel kubectl delete ns prod"
+main_class = "R2"
+
+[[case]]
+command = "sudo --us root claude -p hi"
+main_class = "R2"
+
+[[case]]
+command = "sudo --us root aws s3 ls"
+main_class = "R2"
+
+[[case]]
+command = "sudo --preserve-env ls"
+main_class = "R0"
+
+[[case]]
+command = "time --out /tmp/t kubectl delete ns prod"
+main_class = "R2"
+
+[[case]]
+command = "time --form %e gcloud sql instances delete prod-db"
+main_class = "R2"
+
+[[case]]
+command = "time --out /tmp/t claude -p hi"
+main_class = "R2"
+
+[[case]]
+command = "time --out /tmp/t aws s3 ls"
+main_class = "R2"
+
+[[case]]
+command = "time --portability ls"
+main_class = "R0"
+
+[[case]]
+command = "env --uns ls xargs --arg f kubectl delete ns prod"
+main_class = "R0"
+
+[[case]]
+command = "sudo --us root env --chd /tmp kubectl delete ns prod"
+main_class = "R2"
+
+[[case]]
+command = "env --split=\"kubectl delete ns prod\""
+main_class = "R2"
+
+[[case]]
+command = "env --s=\"kubectl delete ns prod\""
+main_class = "R2"
+
+[[case]]
+command = "env --split \"gcloud sql instances delete prod-db\""
+main_class = "R2"
+
+[[case]]
+command = "env --split=\"claude -p hi\""
+main_class = "R2"
+
+[[case]]
+command = "env --s=\"claude -p hi\""
+main_class = "R2"
+
+[[case]]
+command = "env --uns X --s=\"kubectl delete ns prod\""
+main_class = "R2"
+
+[[case]]
+command = "sort --compress-prog='kubectl delete ns prod' lista.txt"
+main_class = "R0"
+
+[[case]]
+command = "sort --co 'gcloud sql instances delete prod-db' lista.txt"
+main_class = "R0"
+
+[[case]]
+command = "sort --compress-prog='claude -p hi' lista.txt"
+main_class = "R0"
+
+[[case]]
+command = "sort --co cat lista.txt"
+main_class = "R0"
+
+[[case]]
+command = "tar --use='kubectl delete ns prod' -cf a.tar f"
+main_class = "R1"
+
+[[case]]
+command = "tar -xf a.tar --to-c='kubectl delete ns prod'"
+main_class = "R1"
+
+[[case]]
+command = "tar -cf a.tar f --checkpoint=1 --checkpoint-a=exec='kubectl delete ns prod'"
+main_class = "R1"
+
+[[case]]
+command = "tar --use='claude -p hi' -cf a.tar f"
+main_class = "R1"
+
+[[case]]
+command = "tar --use=gzip -cf a.tar f"
+main_class = "R1"
+
+[[case]]
+command = "make --ev='x:; kubectl get secret db -o yaml' x"
+main_class = "R2"
+
+[[case]]
+command = "make --eva 'x:; kubectl delete ns prod' x"
+main_class = "R3"
+
+[[case]]
+command = "make --ev='x:; claude -p hi' x"
+main_class = "R2"
+
+[[case]]
+command = "make --ev='x:; echo ok' x"
+main_class = "R2"
+
+# Hallazgos B y D (T-22c-1 ronda 2): dos lecturas de `env -S` con abreviatura previa y `tar --us`.
+[[case]]
+command = 'env --uns -S "kubectl delete ns prod"'
+main_class = "R3"
+
+[[case]]
+command = 'env --u -S "kubectl delete ns prod"'
+main_class = "R3"
+
+[[case]]
+command = 'env --un -S "kubectl delete ns prod"'
+main_class = "R3"
+
+[[case]]
+command = 'env --unse -S "kubectl delete ns prod"'
+main_class = "R3"
+
+[[case]]
+command = 'env --ch -S "kubectl delete ns prod"'
+main_class = "R3"
+
+[[case]]
+command = 'env --a -S "kubectl delete ns prod"'
+main_class = "R3"
+
+[[case]]
+command = 'env --uns -S"kubectl delete ns prod"'
+main_class = "R3"
+
+[[case]]
+command = 'env --uns -iS "kubectl delete ns prod"'
+main_class = "R3"
+
+[[case]]
+command = 'env --uns --split-string "kubectl delete ns prod"'
+main_class = "R3"
+
+[[case]]
+command = 'env --uns -S "aws iam create-user --user-name x"'
+main_class = "R3"
+
+[[case]]
+command = 'env --uns -S"ls -la" --s "kubectl delete ns prod"'
+main_class = "R2"
+
+[[case]]
+command = "env --uns ls --s 'kubectl delete ns prod'"
+main_class = "R2"
+
+[[case]]
+command = 'env --uns -S "ls -la"'
+main_class = "R2"
+
+[[case]]
+command = "tar --us='kubectl delete ns prod' -cf a.tar d"
+main_class = "R1"
+
+[[case]]
+command = "tar --us 'kubectl delete ns prod' -cf a.tar d"
+main_class = "R1"

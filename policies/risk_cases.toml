@@ -2009,5 +2009,325 @@ class = "R2"
 reason = "unknown"
 unknown = true
 
+# --- T-22c-1 (H75): opciones largas abreviadas (C1, C2) y detalles de env -S (C3) -----------
+# Escritos solo con la herramienta de archivos y nunca ejecutados (L-078).
+
+# C1: opciones largas abreviadas con valor en envoltorios `getopt_long`.
+[[case]]
+command = "env --uns ls kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "env --chd /tmp kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "env --arg x gcloud sql instances delete prod-db"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "env --u ls kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "xargs --arg ls kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "xargs --max-a 1 gcloud sql instances delete prod-db"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "xargs --max-p 4 kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "xargs --del , kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "timeout --sig KILL 5 kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "timeout --kill 1 5 gcloud sql instances delete prod-db"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "nice --adj 5 kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "stdbuf --out L kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "stdbuf --in 0 gcloud sql instances delete prod-db"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "sudo --us root kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "sudo --chd /tmp gcloud sql instances delete prod-db"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "time --out /tmp/t kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "time --form %e gcloud sql instances delete prod-db"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "env --uns ls xargs --arg f kubectl delete ns prod"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+# C2: opciones largas abreviadas que llevan un comando.
+[[case]]
+command = 'env --split="kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env --s="kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env --split "gcloud sql instances delete prod-db"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env --uns X --s="kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "sort --compress-prog='kubectl delete ns prod' lista.txt"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "sort --co 'gcloud sql instances delete prod-db' lista.txt"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "tar --use='kubectl delete ns prod' -cf a.tar f"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "tar --use 'gcloud sql instances delete prod-db' -cf a.tar f"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "tar -xf a.tar --to-c='kubectl delete ns prod'"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "tar -cf a.tar f --checkpoint=1 --checkpoint-a=exec='kubectl delete ns prod'"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "make --ev='x:; kubectl get secret db -o yaml' x"
+class = "R3"
+reason = "secrets"
+unknown = true
+
+[[case]]
+command = "make --eva 'x:; kubectl delete ns prod' x"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+# Controles: opciones completas, pegadas con `=` o sin valor que no deben cambiar de clase.
+[[case]]
+command = "env --unset=X ls"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "env --debug ls"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "xargs --null grep foo"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "xargs --no-run-if-empty rm -f x"
+class = "R1"
+reason = "reversible"
+
+[[case]]
+command = "timeout --foreground 30 cargo test"
+class = "R1"
+reason = "reversible"
+
+[[case]]
+command = "timeout --preserve-status 5 ls"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "nice --adjustment=5 make"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "sudo --preserve-env ls"
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = "stdbuf --output=L cargo test"
+class = "R1"
+reason = "reversible"
+
+# === T-22c-1 ronda 2: hallazgos B (dos lecturas de `env -S` con abreviatura) y D (`tar --us`) ===
+
+[[case]]
+command = 'env --uns -S "kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env --u -S "kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env --un -S "kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env --unse -S "kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env --ch -S "kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env --a -S "kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env --uns -S"kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env --uns -iS "kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env --uns --split-string "kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env --uns -S "aws iam create-user --user-name x"'
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = 'env --uns -S"ls -la" --s "kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "env --uns ls --s 'kubectl delete ns prod'"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env --uns -S "ls -la"'
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "tar --us='kubectl delete ns prod' -cf a.tar d"
+class = "R3"
+reason = "data_destruction"
+
+[[case]]
+command = "tar --us 'kubectl delete ns prod' -cf a.tar d"
+class = "R3"
+reason = "data_destruction"
+
+
+
 
 

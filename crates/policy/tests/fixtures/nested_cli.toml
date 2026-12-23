@@ -1541,3 +1541,554 @@ deny = true
 tool = "Bash"
 input = { command = 'env -S "echo ok"' }
 deny = false
+
+# --- T-22c-1 (H75): opciones largas abreviadas (C1, C2) y detalles de env -S (C3) -----------
+
+# C1: opciones largas abreviadas con valor delante de `claude`.
+[[case]]
+tool = "Bash"
+input = { command = "env --uns ls claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "env --chd /tmp claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "env --arg x claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "xargs --arg ls claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "xargs --max-a 1 claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "xargs --del , claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "timeout --sig KILL 5 claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "timeout --kill 1 5 claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "nice --adj 5 claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "stdbuf --out L claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sudo --us root claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "time --out /tmp/t claude -p hi" }
+deny = true
+
+# C2: opciones largas abreviadas que llevan un comando.
+[[case]]
+tool = "Bash"
+input = { command = 'env --split="claude -p hi"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env --s="claude -p hi"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env --split "claude -p hi"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env --uns X --s="claude -p hi"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sort --compress-prog='claude -p hi' lista.txt" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sort --co 'claude -p hi' lista.txt" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "tar --use='claude -p hi' -cf a.tar f" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "tar -xf a.tar --to-c='claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "tar -cf a.tar f --checkpoint=1 --checkpoint-a=exec='claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "make --ev='x:; claude -p hi' x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "make --eva 'x:; @claude -p hi' x" }
+deny = true
+
+# Hallazgo B y D (T-22c-1 ronda 2): dos lecturas de `env -S` con abreviatura previa y `tar --us`.
+[[case]]
+tool = "Bash"
+input = { command = 'env --uns -S "claude -p hi"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env --u -S "claude -p hi"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env --uns -S"claude -p hi"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env --uns -iS "claude -p hi"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env --uns --split-string "claude -p hi"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env --uns -S"ls -la" --s "claude -p hi"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env --uns -S "ls -la"' }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "tar --us='claude -p hi' -cf a.tar d" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "tar --us 'claude -p hi' -cf a.tar d" }
+deny = true
+
+# Controles que NO deben negarse.
+[[case]]
+tool = "Bash"
+input = { command = "env --unset=X ls src/claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "env --debug ls" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "xargs --null grep claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "xargs --no-run-if-empty rm -f claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "timeout --foreground 30 cargo test claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "timeout --preserve-status 5 ls" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "nice --adjustment=5 make claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "sudo --preserve-env ls" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "stdbuf --output=L cargo test claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "sort --co cat lista.txt" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "tar --use=gzip -cf claude.tar claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "make --ev='x:; echo claude' x" }
+deny = false
+
+# --- Ronda 2 (T-22c-1): hallazgo 1 (eval repetido y tope de profundidad cerrado) ---
+
+# eval × 7, 8, 12, 31, 32, 40 + 'env /usr/local/bin/claude -p hi'
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval 'env /usr/local/bin/claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval eval 'env /usr/local/bin/claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval eval eval eval eval eval 'env /usr/local/bin/claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval 'env /usr/local/bin/claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval 'env /usr/local/bin/claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval 'env /usr/local/bin/claude -p hi'" }
+deny = true
+
+# eval × 7, 8, 12, 31, 32, 40 + '"/usr/local/bin/claude"' -p hi
+[[case]]
+tool = "Bash"
+input = { command = '''eval eval eval eval eval eval eval '"/usr/local/bin/claude"' -p hi''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''eval eval eval eval eval eval eval eval '"/usr/local/bin/claude"' -p hi''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''eval eval eval eval eval eval eval eval eval eval eval eval '"/usr/local/bin/claude"' -p hi''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval '"/usr/local/bin/claude"' -p hi''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval '"/usr/local/bin/claude"' -p hi''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval '"/usr/local/bin/claude"' -p hi''' }
+deny = true
+
+# eval × 7, 8, 12, 31, 32, 40 + '"claude"'; $x -p hi
+[[case]]
+tool = "Bash"
+input = { command = '''eval eval eval eval eval eval eval '"claude"'; $x -p hi''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''eval eval eval eval eval eval eval eval '"claude"'; $x -p hi''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''eval eval eval eval eval eval eval eval eval eval eval eval '"claude"'; $x -p hi''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval '"claude"'; $x -p hi''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval '"claude"'; $x -p hi''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval '"claude"'; $x -p hi''' }
+deny = true
+
+# eval × 7, 8, 40 + 'claude -p hi' y + claude -p hi
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval eval 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval eval claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval eval claude -p hi" }
+deny = true
+
+# rtk × 8 y × 40 + claude -p hi
+[[case]]
+tool = "Bash"
+input = { command = "rtk rtk rtk rtk rtk rtk rtk rtk claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk rtk claude -p hi" }
+deny = true
+
+# bash -c anidado 8 veces con claude -p hi adentro
+[[case]]
+tool = "Bash"
+input = { command = '''bash -c "bash -c \"bash -c \\\"bash -c \\\\\\\"bash -c \\\\\\\\\\\\\\\"bash -c \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"bash -c \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"bash -c 'claude -p hi'\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\"\\\\\\\"\\\"\""''' }
+deny = true
+
+# Controles que NO deben negarse en nested_cli
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval eval 'ls -la'" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "eval eval eval eval eval eval eval eval 'kubectl get pods'" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = 'eval "$(ssh-agent)"' }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = 'eval "$(direnv hook bash)"' }
+deny = false
+
+# --- T-22c-1 ronda 3: hallazgo 1 (`safe_simple` con ámbitos de asignación) y hallazgo 2 (`scanned_c_cmd`) ---
+
+[[case]]
+tool = "Bash"
+input = { command = '''bash -c "S=x rtk git --config-env=core.sshCommand=S fetch"; bash -c "S='env claude -p hi' rtk git --config-env=core.sshCommand=S fetch"''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''bash -c "export S=x; rtk git --config-env=core.sshCommand=S fetch"; bash -c "export S='env claude -p hi'; rtk git --config-env=core.sshCommand=S fetch"''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''bash -c "S=x rtk git --config-env=alias.x=S x"; bash -c "S='!env claude -p hi' rtk git --config-env=alias.x=S x"''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''bash -c "S=x flock lock git --config-env=core.sshCommand=S fetch"; bash -c "S='env claude -p hi' flock lock git --config-env=core.sshCommand=S fetch"''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''bash -c "S=x find . -exec git --config-env=core.sshCommand=S fetch \;"; bash -c "S='env claude -p hi' find . -exec git --config-env=core.sshCommand=S fetch \;"''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sh -c 'S=x rtk git --config-env=core.sshCommand=S fetch' && sh -c 'S=\"nice claude -p hi\" rtk git --config-env=core.sshCommand=S fetch'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "watch 'x=claude; true;' -c 'true; ${x:-echo} -p hi;'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "watch -c 'true; ${x:-echo} -p hi;' 'x=claude; true;' 'true; ${x:-echo} -p hi;'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "watch 'cd /tmp; true;' -c 'python3 ./sub/claude;'" }
+deny = true
+
+# Controles de ronda 3 que NO deben negarse
+[[case]]
+tool = "Bash"
+input = { command = '''bash -c "S=x rtk git --config-env=core.sshCommand=S fetch"; bash -c "S=ssh rtk git --config-env=core.sshCommand=S fetch"''' }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "watch -c 'true; ${x:-echo} -p hi;'" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "watch -n 5 'ls -la'" }
+deny = false
+
+# T-22c-1 ronda 4 · hallazgo 1: `scanned_c_cmd` y cambio de `(left_cwd, saw_claude)` dentro del texto de `-c`
+[[case]]
+tool = "Bash"
+input = { command = "bash -c 'for i in 1 2; do ${x:-true} -p hi; eval \"x=claude; true\"; done'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -c 'for i in 1 2; do python3 ./sub/claude; eval \"cd /tmp\"; done'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -c 'f() { python3 ./sub/claude; }; eval \"cd /tmp\"; f'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "watch -c 'for i in 1 2; do ${x:-true} -p hi; eval \"x=claude; true\"; done'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sh -c '${x:-true} -p hi; eval \"x=claude; true\"'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -lc '${x:-true} -p hi; eval \"x=claude; true\"'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -c -- '${x:-true} -p hi; eval \"x=claude; true\"'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -c '${x:-true} -p hi; bash -c \"x=claude; true\"'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -c 'python3 ./sub/claude; eval \"cd /tmp\"'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -c 'bash -c \"${x:-true} -p hi; eval \\\"x=claude; true\\\"\"'" }
+deny = true
+
+# Controles de ronda 4
+[[case]]
+tool = "Bash"
+input = { command = "bash --command='${x:-true} -p hi; eval \"x=claude; true\"'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -c 'eval \"x=claude; true\"; ${x:-true} -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -c 'eval \"cd /tmp\"; python3 ./sub/claude'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -c 'python3 ./sub/claude'" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -c '${x:-true} -p hi'" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -c 'for i in 1 2; do ${x:-true} -p hi; done'" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "bash -c 'for i in 1 2; do echo $i; eval \"y=1; true\"; done'" }
+deny = false
+
+# Caso base sin comillas dobles ni `$` para que el generador de pares arme el patrón de ronda 3
+[[case]]
+tool = "Bash"
+input = { command = "S='env claude -p hi' rtk git --config-env=core.sshCommand=S fetch" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "S=ssh rtk git --config-env=core.sshCommand=S fetch" }
+deny = false

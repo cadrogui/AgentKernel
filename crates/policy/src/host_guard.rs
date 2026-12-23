@@ -21,8 +21,8 @@
 //! Es una lista negra: reduce el riesgo, no lo elimina (p. ej. `x=aws; $x iam …`).
 
 use crate::rules::{
-    EnvSplitNorm, classify_simple, normalize_env_split, r3_pattern, strip_wrappers,
-    strip_wrappers_detail,
+    ClassifyCtx, EnvSplitReadings, classify_simple_ctx, normalize_env_split_readings, r3_pattern,
+    strip_wrappers_detail, strip_wrappers_detail_readings, tar_exec_commands, words_byte_len,
 };
 use crate::shell::simple_commands;
 use ak_domain::RiskClass;
@@ -32,6 +32,37 @@ const ENV_SPLIT_EXHAUSTED_REASON: &str =
 const MAX_NESTED_DEPTH: usize = 6;
 const NESTED_DEPTH_EXHAUSTED_REASON: &str =
     "demasiados comandos anidados; la guarda falla cerrado en el host";
+const BUDGET_EXHAUSTED_REASON: &str =
+    "presupuesto de análisis agotado; la guarda falla cerrado en el host";
+const MIN_HOST_BUDGET: usize = 64 * 1024;
+const MAX_HOST_BUDGET: usize = 48 * 1024 * 1024;
+const HOST_BUDGET_MULTIPLIER: usize = 32;
+const HOST_CALL_COST: usize = 2;
+
+struct HostBudget {
+    remaining: usize,
+}
+
+impl HostBudget {
+    fn new(input_bytes: usize) -> Self {
+        Self {
+            remaining: input_bytes
+                .saturating_mul(HOST_BUDGET_MULTIPLIER)
+                .clamp(MIN_HOST_BUDGET, MAX_HOST_BUDGET),
+        }
+    }
+
+    fn consume(&mut self, units: usize) -> bool {
+        let cost = units.max(1);
+        if cost > self.remaining {
+            self.remaining = 0;
+            false
+        } else {
+            self.remaining -= cost;
+            true
+        }
+    }
+}
 
 /// Herramientas de nube que en el host usan las credenciales reales del usuario.
 const CLOUD_TOOLS: &[&str] = &["aws", "gcloud", "az", "kubectl"];
@@ -52,23 +83,34 @@ pub enum HostVerdict {
 
 /// Decide sobre un comando completo, tal como lo pidió el agente.
 pub fn check_command(command: &str) -> HostVerdict {
-    check_command_depth(command, 0)
+    let mut budget = HostBudget::new(command.len());
+    let mut classify_ctx = ClassifyCtx::new(command.len());
+    check_command_depth(command, 0, &mut budget, &mut classify_ctx)
 }
 
-fn check_command_depth(command: &str, depth: usize) -> HostVerdict {
+fn check_command_depth(
+    command: &str,
+    depth: usize,
+    budget: &mut HostBudget,
+    classify_ctx: &mut ClassifyCtx,
+) -> HostVerdict {
     if depth > MAX_NESTED_DEPTH {
         return HostVerdict::Deny(NESTED_DEPTH_EXHAUSTED_REASON.to_owned());
     }
+    if classify_ctx.is_exhausted() || !budget.consume(HOST_CALL_COST.saturating_add(command.len()))
+    {
+        return HostVerdict::Deny(BUDGET_EXHAUSTED_REASON.to_owned());
+    }
     let raw_commands = simple_commands(command);
-    let norms: Vec<EnvSplitNorm<'_>> = raw_commands
+    let norms: Vec<EnvSplitReadings> = raw_commands
         .iter()
-        .map(|w| normalize_env_split(w, false))
+        .map(|w| normalize_env_split_readings(w, false))
         .collect();
     if norms.iter().any(|n| n.exhausted) {
         return HostVerdict::Deny(ENV_SPLIT_EXHAUSTED_REASON.to_owned());
     }
     if let [only] = raw_commands.as_slice()
-        && !norms[0].expanded
+        && norms[0].expanded.is_empty()
         && container(only) == Some(Container::Disposable)
     {
         return HostVerdict::Allow;
@@ -78,13 +120,23 @@ fn check_command_depth(command: &str, depth: usize) -> HostVerdict {
     }
     let mut unknown_text = Vec::new();
     for (raw, norm) in raw_commands.iter().zip(&norms) {
-        if let Some(reason) = check_single_reading(raw, norm.expanded, depth, &mut unknown_text) {
+        let any_expanded = !norm.expanded.is_empty();
+        if let Some(reason) = check_single_reading(
+            raw,
+            any_expanded,
+            depth,
+            budget,
+            classify_ctx,
+            &mut unknown_text,
+        ) {
             return HostVerdict::Deny(reason);
         }
-        if norm.expanded
-            && let Some(reason) = check_single_reading(&norm.words, true, depth, &mut unknown_text)
-        {
-            return HostVerdict::Deny(reason);
+        for exp in &norm.expanded {
+            if let Some(reason) =
+                check_single_reading(exp, true, depth, budget, classify_ctx, &mut unknown_text)
+            {
+                return HostVerdict::Deny(reason);
+            }
         }
     }
     // Como el clasificador: lo desconocido (y todo comando que tuvo `env -S`) se revisa además
@@ -104,23 +156,33 @@ fn check_single_reading(
     words: &[String],
     force_unknown_text: bool,
     depth: usize,
+    budget: &mut HostBudget,
+    classify_ctx: &mut ClassifyCtx,
     unknown_text: &mut Vec<String>,
 ) -> Option<String> {
-    let unwrapped = strip_wrappers(words);
-    if unwrapped
-        .first()
-        .is_some_and(|w| w.contains(char::is_whitespace))
-        && let HostVerdict::Deny(reason) = check_command_depth(&unwrapped.join(" "), depth + 1)
+    if classify_ctx.is_exhausted()
+        || !budget.consume(HOST_CALL_COST.saturating_add(words_byte_len(words)))
     {
-        return Some(reason);
+        return Some(BUDGET_EXHAUSTED_REASON.to_owned());
     }
-    if let Some(reason) = xargs_recursive_rm(words, unwrapped) {
-        return Some(reason);
+    let (u0, u1) = strip_wrappers_detail_readings(words);
+    for u in [Some(&u0), u1.as_ref()].into_iter().flatten() {
+        if u.words
+            .first()
+            .is_some_and(|w| w.contains(char::is_whitespace))
+            && let HostVerdict::Deny(reason) =
+                check_command_depth(&u.words.join(" "), depth + 1, budget, classify_ctx)
+        {
+            return Some(reason);
+        }
+        if let Some(reason) = xargs_recursive_rm(words, u.words) {
+            return Some(reason);
+        }
     }
     if let Some(Container::Escapes(reason)) = container(words) {
         return Some(reason);
     }
-    if let Some(reason) = cloud_tool(words, depth) {
+    if let Some(reason) = cloud_tool(words, depth, budget) {
         return Some(reason);
     }
     // Un script entre comillas (`sh -c "curl … | sh"`, también dentro de un contenedor
@@ -132,7 +194,10 @@ fn check_single_reading(
     {
         return Some(reason);
     }
-    let class = classify_simple(words);
+    let class = classify_simple_ctx(words, classify_ctx);
+    if classify_ctx.is_exhausted() {
+        return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+    }
     if class.class == RiskClass::R3 && !routine_cleanup(words) {
         return Some(format!(
             "R3 ({}): {}",
@@ -164,25 +229,37 @@ fn xargs_recursive_rm(words: &[String], unwrapped: &[String]) -> Option<String> 
 
 /// `aws`/`gcloud`/`az`/`kubectl` en posición de comando (también tras `sudo`, `env`, `xargs`
 /// o dentro de `bash -c '…'`), salvo `--version`/`version`/`help`/`--help`.
-fn cloud_tool(words: &[String], depth: usize) -> Option<String> {
+fn cloud_tool(words: &[String], depth: usize, budget: &mut HostBudget) -> Option<String> {
     if depth > MAX_NESTED_DEPTH {
         return Some(NESTED_DEPTH_EXHAUSTED_REASON.to_owned());
     }
-    let norm = normalize_env_split(words, false);
+    if !budget.consume(HOST_CALL_COST.saturating_add(words_byte_len(words))) {
+        return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+    }
+    let norm = normalize_env_split_readings(words, false);
     if norm.exhausted {
         return Some(ENV_SPLIT_EXHAUSTED_REASON.to_owned());
     }
-    if let Some(hit) = cloud_tool_single(words, depth) {
+    if let Some(hit) = cloud_tool_single(words, depth, budget) {
         return Some(hit);
     }
-    if norm.expanded {
-        return cloud_tool_single(&norm.words, depth);
+    for exp in &norm.expanded {
+        if let Some(hit) = cloud_tool_single(exp, depth, budget) {
+            return Some(hit);
+        }
     }
     None
 }
 
-fn cloud_tool_single(words: &[String], depth: usize) -> Option<String> {
-    let words = strip_wrappers(words);
+fn cloud_tool_single(words: &[String], depth: usize, budget: &mut HostBudget) -> Option<String> {
+    let (u0, u1) = strip_wrappers_detail_readings(words);
+    [Some(&u0), u1.as_ref()]
+        .into_iter()
+        .flatten()
+        .find_map(|u| cloud_tool_unwrapped(u.words, depth, budget))
+}
+
+fn cloud_tool_unwrapped(words: &[String], depth: usize, budget: &mut HostBudget) -> Option<String> {
     let first = words.first()?;
     let program = first.rsplit('/').next().unwrap_or(first);
     let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
@@ -198,7 +275,14 @@ fn cloud_tool_single(words: &[String], depth: usize) -> Option<String> {
         return inline.and_then(|text| {
             simple_commands(&text)
                 .iter()
-                .find_map(|inner| cloud_tool(inner, depth + 1))
+                .find_map(|inner| cloud_tool(inner, depth + 1, budget))
+        });
+    }
+    if program == "tar" {
+        return tar_exec_commands(&args).into_iter().find_map(|cmd| {
+            simple_commands(cmd)
+                .iter()
+                .find_map(|inner| cloud_tool(inner, depth + 1, budget))
         });
     }
     if !CLOUD_TOOLS.contains(&program) {
@@ -226,6 +310,9 @@ fn cloud_tool_single(words: &[String], depth: usize) -> Option<String> {
 /// borrar directorios `target` de compilación.
 fn routine_cleanup(words: &[String]) -> bool {
     let unwrapped = strip_wrappers_detail(words);
+    if unwrapped.saw_abbr_valued {
+        return false;
+    }
     let project_envs: Vec<&str> = unwrapped
         .env_assigns
         .iter()
@@ -354,19 +441,21 @@ fn download_and_execute(command: &str) -> Option<String> {
             if lower.contains(&needle) || lower.contains(&spaced) {
                 // Una sustitución con la descarga como argumento de algo que ejecuta.
                 let is_exec = |words: &[String]| {
-                    let words = strip_wrappers(words);
-                    words.first().is_some_and(|w| {
-                        let p = w.rsplit('/').next().unwrap_or(w).to_ascii_lowercase();
-                        PIPE_EXECUTORS.contains(&p.as_str())
-                    }) && words.iter().any(|w| w.contains("$(...)"))
+                    let (u0, u1) = strip_wrappers_detail_readings(words);
+                    [Some(&u0), u1.as_ref()].into_iter().flatten().any(|u| {
+                        u.words.first().is_some_and(|w| {
+                            let p = w.rsplit('/').next().unwrap_or(w).to_ascii_lowercase();
+                            PIPE_EXECUTORS.contains(&p.as_str())
+                        }) && u.words.iter().any(|w| w.contains("$(...)"))
+                    })
                 };
                 let mut executes = false;
                 for words in &simple_commands(command) {
-                    let norm = normalize_env_split(words, false);
+                    let norm = normalize_env_split_readings(words, false);
                     if norm.exhausted {
                         return Some(ENV_SPLIT_EXHAUSTED_REASON.to_owned());
                     }
-                    if is_exec(words) || (norm.expanded && is_exec(&norm.words)) {
+                    if is_exec(words) || norm.expanded.iter().any(|exp| is_exec(exp)) {
                         executes = true;
                         break;
                     }
@@ -391,26 +480,29 @@ fn stage_programs(stage: &str) -> (Vec<String>, bool) {
     let Some(words) = commands.first() else {
         return (Vec::new(), false);
     };
-    let norm = normalize_env_split(words, false);
+    let norm = normalize_env_split_readings(words, false);
     if norm.exhausted {
         return (Vec::new(), true);
     }
     let mut out = Vec::new();
     let mut push_first = |w: &[String]| {
-        if let Some(first) = strip_wrappers(w).first() {
-            let prog = first
-                .rsplit('/')
-                .next()
-                .unwrap_or(first)
-                .to_ascii_lowercase();
-            if !out.contains(&prog) {
-                out.push(prog);
+        let (u0, u1) = strip_wrappers_detail_readings(w);
+        for u in [Some(&u0), u1.as_ref()].into_iter().flatten() {
+            if let Some(first) = u.words.first() {
+                let prog = first
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(first)
+                    .to_ascii_lowercase();
+                if !out.contains(&prog) {
+                    out.push(prog);
+                }
             }
         }
     };
     push_first(words);
-    if norm.expanded {
-        push_first(&norm.words);
+    for exp in &norm.expanded {
+        push_first(exp);
     }
     let lower_stage = stage.to_ascii_lowercase();
     if let Some(lower_words) = simple_commands(&lower_stage).first() {
@@ -432,7 +524,21 @@ enum Container {
 /// Clasifica un `docker run`. Revisa todas las palabras (también las del comando de adentro):
 /// un falso positivo solo lleva el comando al análisis normal o lo bloquea, nunca lo deja pasar.
 fn container(words: &[String]) -> Option<Container> {
-    let words = strip_wrappers(words);
+    let (u0, u1) = strip_wrappers_detail_readings(words);
+    if let Some(alt) = u1 {
+        if let Some(c @ Container::Escapes(_)) = container_unwrapped(alt.words) {
+            return Some(c);
+        }
+        return match container_unwrapped(u0.words) {
+            Some(c @ Container::Escapes(_)) => Some(c),
+            Some(Container::Disposable) => Some(Container::Other),
+            other => other,
+        };
+    }
+    container_unwrapped(u0.words)
+}
+
+fn container_unwrapped(words: &[String]) -> Option<Container> {
     let (docker, args) = match words {
         [docker, container, run, args @ ..] if container == "container" && run == "run" => {
             (docker, args)
