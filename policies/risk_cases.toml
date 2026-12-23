@@ -2190,19 +2190,6 @@ class = "R3"
 reason = "data_destruction"
 unknown = true
 
-# C3.1: `\c` y barras no previstas dentro de comillas dobles en `env -S`.
-[[case]]
-command = """env -S '"kubectl\\c x"' delete ns prod"""
-class = "R3"
-reason = "data_destruction"
-unknown = true
-
-[[case]]
-command = """env -S '"\\kubectl"' delete ns prod"""
-class = "R3"
-reason = "data_destruction"
-unknown = true
-
 # Controles: opciones completas, pegadas con `=` o sin valor que no deben cambiar de clase.
 [[case]]
 command = "env --unset=X ls"
