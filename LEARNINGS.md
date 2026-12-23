@@ -2691,3 +2691,20 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: por cada atajo, caché o condición que saltee una revisión, el coordinador agrega a su comparación al azar un modo cuyo vocabulario cae **dentro** de la región que esa condición acepta, y antes de dar por buena la herramienta comprueba que encuentra un defecto conocido (o uno plantado). La lectura atenta de una segunda mirada no se reemplaza por más textos al azar.
 - Trigger: una rama que agrega un atajo de costo o una condición de equivalencia en `crates/policy`; un "0 violaciones" de una herramienta que nunca encontró nada.
 - Aplicaciones: 1 (T-22c-2a ronda 5: modos `AK_FUZZ_PLAIN=1` y `=2` de `t22c2a-fuzz.py`)
+
+
+### L-1061 · Un dato que llega por la entrada estándar solo es código si el consumidor lee su programa de ahí · 2026-12-23 · estado: ACTIVA
+- Síntoma: en T-22c-2b-1 ronda 1, los here-strings sintéticos propagados por tubería se evaluaban como código en cualquier intérprete (`echo '{"model": "claude"}' | python3 -m json.tool`, `… | python3 -c '…'`, `… | node -e '…'`, `… | ruby script.rb`) y en cualquier envoltorio que quedara sin comando (`echo claude | xargs -n1`, `… | nohup`, `… | timeout 5`, `… | sudo`), disparando falsos positivos `R3`/`deny`/`DENY` sobre datos de uso diario.
+- Causa raíz: reutilizar la misma condición amplia (`INTERPRETERS.contains` o `stripped_wrapper`) para entradas sintéticas sin distinguir si el consumidor ejecuta su entrada estándar como código/shell o la lee como datos.
+- Regla: al propagar entrada estándar sintética por tubería, un intérprete solo la evalúa como código cuando lee su programa de stdin (sin código en línea, sin `-m`, sin `-f`/`--file` y sin operando posicional distinto de `-`), y un envoltorio sin comando solo la evalúa como shell cuando efectivamente arranca uno (`sudo -s|-i|--shell|--login`, `unshare`, `nsenter`).
+- Trigger: cualquier regla en `crates/policy/src/{rules,guards,host_guard}.rs` que consuma redirecciones sintéticas (`Redirect.synthetic == true`).
+- Aplicaciones: 1 (T-22c-2b-1 ronda 2: `interpreter_reads_stdin` y `Unwrapped.spawns_shell_when_empty`)
+
+
+### L-1062 · Deduplicar contra una lista a la que se está agregando es cuadrático, y un tope en bytes no acota la cantidad de elementos · 2026-12-23 · estado: ACTIVA
+- Síntoma: en T-22c-2b-1 ronda 1, `with_piped_stdin_in_place` tardaba 32,9 s en `cat` con 20 000 `<<<` `| tee` ×6 y > 60 s con 80 000 porque `.any(…)` recorría también las redirecciones sintéticas recién agregadas; además `echo a` seguido de 500 000 etapas `|x` (1 MiB) sumaba 1 byte por sintético sin alcanzar el tope de 4 MiB, pasando de 4,0 s a 6,3 s en depuración (cortando por el plazo de 5 s de la guarda del host).
+- Causa raíz: (1) verificar duplicados sobre `cmd.redirects` completo en cada `push` cuando `flowing_set` ya garantiza unicidad entre los nuevos elementos; (2) medir el presupuesto únicamente en bytes del contenido sin un costo mínimo por elemento agregado.
+- Regla: al anexar elementos ya deduplicados a un vector, deduplicar solo contra el prefijo original (`..orig_len`, pasando a `HashSet` cuando ese prefijo supera un umbral chico); y en todo tope de tamaño sobre colecciones generadas, cobrar un mínimo fijo por elemento (`max(largo, 16)`) además de sus bytes.
+- Trigger: cualquier bucle en `crates/policy` que acumule redirecciones, argumentos o entradas derivadas con deduplicación y tope de presupuesto.
+- Aplicaciones: 1 (T-22c-2b-1 ronda 2: `with_piped_stdin_in_place` y `MIN_SYNTHETIC_REDIRECT_COST = 16` en `crates/policy/src/shell.rs`)
+
