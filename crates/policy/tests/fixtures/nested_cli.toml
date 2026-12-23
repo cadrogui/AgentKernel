@@ -1541,3 +1541,194 @@ deny = true
 tool = "Bash"
 input = { command = 'env -S "echo ok"' }
 deny = false
+
+# --- T-22c-1 (H75): opciones largas abreviadas (C1, C2) y detalles de env -S (C3) -----------
+
+# C1: opciones largas abreviadas con valor delante de `claude`.
+[[case]]
+tool = "Bash"
+input = { command = "env --uns ls claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "env --chd /tmp claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "env --arg x claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "xargs --arg ls claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "xargs --max-a 1 claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "xargs --del , claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "timeout --sig KILL 5 claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "timeout --kill 1 5 claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "nice --adj 5 claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "stdbuf --out L claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sudo --us root claude -p hi" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "time --out /tmp/t claude -p hi" }
+deny = true
+
+# C2: opciones largas abreviadas que llevan un comando.
+[[case]]
+tool = "Bash"
+input = { command = 'env --split="claude -p hi"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env --s="claude -p hi"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env --split "claude -p hi"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = 'env --uns X --s="claude -p hi"' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sort --compress-prog='claude -p hi' lista.txt" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "sort --co 'claude -p hi' lista.txt" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "tar --use='claude -p hi' -cf a.tar f" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "tar -xf a.tar --to-c='claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "tar -cf a.tar f --checkpoint=1 --checkpoint-a=exec='claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "make --ev='x:; claude -p hi' x" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "make --eva 'x:; @claude -p hi' x" }
+deny = true
+
+# C3.1: `\c` y barras no previstas dentro de comillas dobles en `env -S`.
+[[case]]
+tool = "Bash"
+input = { command = """env -S '"claude\\c x"' -p hi""" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = """env -S '"c\\laude"' -p hi""" }
+deny = true
+
+# Controles que NO deben negarse.
+[[case]]
+tool = "Bash"
+input = { command = "env --unset=X ls src/claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "env --debug ls" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "xargs --null grep claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "xargs --no-run-if-empty rm -f claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "timeout --foreground 30 cargo test claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "timeout --preserve-status 5 ls" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "nice --adjustment=5 make claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "sudo --preserve-env ls" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "stdbuf --output=L cargo test claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "sort --co cat lista.txt" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "tar --use=gzip -cf claude.tar claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "make --ev='x:; echo claude' x" }
+deny = false

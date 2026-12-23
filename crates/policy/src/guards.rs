@@ -18,8 +18,8 @@ use crate::rules::{
     FlockCommand, GitExecEntry, INTERPRETERS, READ_ONLY, RtkCommand, Unwrapped,
     collect_env_assignments, exec_env_values, git_exec_entries, interpreter_inline_code,
     make_eval_texts, normalize_env_split, positionals, rg_exec_commands, sed_exec_texts,
-    short_group_valued_flag, sort_exec_commands, strip_wrappers_detail, tar_exec_commands,
-    unwrap_flock, unwrap_rtk,
+    short_group_valued_flag, sort_exec_commands, strip_make_recipe_prefixes,
+    strip_wrappers_detail_readings, tar_exec_commands, unwrap_flock, unwrap_rtk,
 };
 use crate::shell::simple_commands;
 use crate::tools::canonical_tool;
@@ -301,11 +301,18 @@ fn nested_cli_text(src: &str, depth: usize, allow_arg_rule: bool, ctx: &mut Scan
             all_cmds.push(norm.words);
         }
     }
-    let details: Vec<Unwrapped<'_>> = all_cmds
-        .iter()
-        .map(|words| strip_wrappers_detail(words))
-        .collect();
-    let non_path_masks: Vec<NonPathMask> = all_cmds
+    let mut reading_words: Vec<&[String]> = Vec::with_capacity(all_cmds.len());
+    let mut details: Vec<Unwrapped<'_>> = Vec::with_capacity(all_cmds.len());
+    for words in &all_cmds {
+        let (base, alt) = strip_wrappers_detail_readings(words);
+        reading_words.push(words.as_ref());
+        details.push(base);
+        if let Some(alt_u) = alt {
+            reading_words.push(words.as_ref());
+            details.push(alt_u);
+        }
+    }
+    let non_path_masks: Vec<NonPathMask> = reading_words
         .iter()
         .zip(&details)
         .map(|(words, detail)| non_path_word_mask(words, detail.words))
@@ -320,13 +327,18 @@ fn nested_cli_text(src: &str, depth: usize, allow_arg_rule: bool, ctx: &mut Scan
     // Mención exacta de `claude` acumulada en `ScanCtx` para detectar expansiones en el nombre
     // del programa incluso en shells anidados o comandos desenvueltos (`rtk`, `find -exec`, etc.).
     if !ctx.saw_claude
-        && mentions_exact_claude(&all_cmds, &non_path_masks, ctx.cwd, ctx.allow_relative())
+        && mentions_exact_claude(
+            &reading_words,
+            &non_path_masks,
+            ctx.cwd,
+            ctx.allow_relative(),
+        )
     {
         ctx.saw_claude = true;
     }
 
     // Asignaciones presentes en el texto (`FOO='claude -p x'; git --config-env=...`, `export ...`).
-    let assigns: Vec<(&str, &str)> = all_cmds
+    let assigns: Vec<(&str, &str)> = reading_words
         .iter()
         .zip(&details)
         .flat_map(|(words, detail)| collect_env_assignments(words, detail))
@@ -341,7 +353,7 @@ fn nested_cli_text(src: &str, depth: usize, allow_arg_rule: bool, ctx: &mut Scan
     }
 
     let mut assign_index = AssignIndex::new(&assigns);
-    all_cmds
+    reading_words
         .iter()
         .zip(&details)
         .zip(&non_path_masks)
@@ -371,33 +383,30 @@ fn nested_cli_simple(
     if norm.exhausted {
         return true;
     }
-    let lit_detail = strip_wrappers_detail(words);
-    let lit_mask = non_path_word_mask(words, lit_detail.words);
-    if nested_cli_simple_prepared(
-        words,
-        &lit_detail,
-        &lit_mask,
-        depth,
-        allow_arg_rule,
-        check_local_assigns,
-        assigns,
-        ctx,
-    ) {
+    let mut check_pair = |w: &[String]| {
+        let (base, alt) = strip_wrappers_detail_readings(w);
+        for detail in [Some(base), alt].into_iter().flatten() {
+            let mask = non_path_word_mask(w, detail.words);
+            if nested_cli_simple_prepared(
+                w,
+                &detail,
+                &mask,
+                depth,
+                allow_arg_rule,
+                check_local_assigns,
+                assigns,
+                ctx,
+            ) {
+                return true;
+            }
+        }
+        false
+    };
+    if check_pair(words) {
         return true;
     }
     if norm.expanded {
-        let norm_detail = strip_wrappers_detail(&norm.words);
-        let norm_mask = non_path_word_mask(&norm.words, norm_detail.words);
-        return nested_cli_simple_prepared(
-            &norm.words,
-            &norm_detail,
-            &norm_mask,
-            depth,
-            allow_arg_rule,
-            check_local_assigns,
-            assigns,
-            ctx,
-        );
+        return check_pair(&norm.words);
     }
     false
 }
@@ -633,7 +642,7 @@ fn program_has_expansion(first: &str) -> bool {
 /// `/claude` fuera de `cwd`, o primera palabra del valor de una asignación (`c=claude`,
 /// `c='claude -p x'`). Sensible a mayúsculas y nunca por subcadena.
 fn mentions_exact_claude(
-    cmds: &[Cow<'_, [String]>],
+    cmds: &[&[String]],
     masks: &[NonPathMask],
     cwd: Option<&str>,
     allow_relative: bool,
@@ -1273,24 +1282,6 @@ fn git_exec_hits_claude(
         }
     }
     false
-}
-
-/// Quita los prefijos de receta de `make` (`@`, `-`, `+`) y espacios intercalados al inicio de
-/// cada línea o segmento tras `;` en `--eval` (B9.4, R10: `make --eval='x:; @ -claude -p hi' x`).
-fn strip_make_recipe_prefixes(text: &str) -> String {
-    text.split('\n')
-        .map(|line| {
-            line.split(';')
-                .map(|seg| {
-                    seg.trim_start_matches(|c: char| {
-                        c.is_whitespace() || matches!(c, '@' | '-' | '+')
-                    })
-                })
-                .collect::<Vec<_>>()
-                .join("; ")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn awk_hits_claude(args: &[&str], depth: usize, ctx: &mut ScanCtx<'_>) -> bool {

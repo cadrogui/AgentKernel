@@ -476,3 +476,58 @@ fn host_guard_deeply_nested_env_split_fails_closed_within_budget() {
         "se esperaba bloqueo al agotar el tope de profundidad, resultó {verdict:?}"
     );
 }
+
+/// C3.2 (T-22c-1): una variable de 450 KiB con un espacio adentro consultada por 18.000 comandos
+/// `git --config-env=a.cmd=A s;` no puede copiar el `subject` de 450 KiB en cada consulta.
+#[test]
+fn large_var_cached_without_subject_for_many_git_config_env_commands() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let mut command = String::with_capacity(950_000);
+    command.push_str("A='x ");
+    for _ in 0..450_000 {
+        command.push('a');
+    }
+    command.push_str("'; ");
+    for _ in 0..18_000 {
+        command.push_str("git --config-env=a.cmd=A s;");
+    }
+    let input = serde_json::json!({ "command": command });
+
+    let ((class, decision), elapsed) = measure_bounded(|| {
+        engine
+            .evaluate_tool("Bash", &input, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        elapsed <= MAX_EVAL_DURATION,
+        "A (450 KiB) + 18k git --config-env tardó {:?} (tope {:?})",
+        elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert_ne!(decision.reason, "nested_cli");
+    assert_eq!(class.class, RiskClass::R2);
+}
+
+/// C1 (T-22c-1): miles de opciones largas abreviadas en un mismo comando no pueden multiplicar
+/// las lecturas (como máximo dos pasadas por comando simple).
+#[test]
+fn many_abbreviated_long_options_stay_linear_and_within_budget() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let flags = "--uns x ".repeat(25_000);
+    let command = format!("env {flags}true");
+    let input = serde_json::json!({ "command": command });
+
+    let ((class, decision), elapsed) = measure_bounded(|| {
+        engine
+            .evaluate_tool("Bash", &input, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        elapsed <= MAX_EVAL_DURATION,
+        "25k env --uns x tardó {:?} (tope {:?})",
+        elapsed,
+        MAX_EVAL_DURATION
+    );
+    assert_ne!(decision.reason, "nested_cli");
+    assert_eq!(class.class, RiskClass::R2);
+}

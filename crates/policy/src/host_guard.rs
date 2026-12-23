@@ -21,8 +21,8 @@
 //! Es una lista negra: reduce el riesgo, no lo elimina (p. ej. `x=aws; $x iam …`).
 
 use crate::rules::{
-    EnvSplitNorm, classify_simple, normalize_env_split, r3_pattern, strip_wrappers,
-    strip_wrappers_detail,
+    EnvSplitNorm, classify_simple, normalize_env_split, r3_pattern, strip_wrappers_detail,
+    strip_wrappers_detail_readings,
 };
 use crate::shell::simple_commands;
 use ak_domain::RiskClass;
@@ -106,16 +106,18 @@ fn check_single_reading(
     depth: usize,
     unknown_text: &mut Vec<String>,
 ) -> Option<String> {
-    let unwrapped = strip_wrappers(words);
-    if unwrapped
-        .first()
-        .is_some_and(|w| w.contains(char::is_whitespace))
-        && let HostVerdict::Deny(reason) = check_command_depth(&unwrapped.join(" "), depth + 1)
-    {
-        return Some(reason);
-    }
-    if let Some(reason) = xargs_recursive_rm(words, unwrapped) {
-        return Some(reason);
+    let (u0, u1) = strip_wrappers_detail_readings(words);
+    for u in [Some(&u0), u1.as_ref()].into_iter().flatten() {
+        if u.words
+            .first()
+            .is_some_and(|w| w.contains(char::is_whitespace))
+            && let HostVerdict::Deny(reason) = check_command_depth(&u.words.join(" "), depth + 1)
+        {
+            return Some(reason);
+        }
+        if let Some(reason) = xargs_recursive_rm(words, u.words) {
+            return Some(reason);
+        }
     }
     if let Some(Container::Escapes(reason)) = container(words) {
         return Some(reason);
@@ -182,7 +184,14 @@ fn cloud_tool(words: &[String], depth: usize) -> Option<String> {
 }
 
 fn cloud_tool_single(words: &[String], depth: usize) -> Option<String> {
-    let words = strip_wrappers(words);
+    let (u0, u1) = strip_wrappers_detail_readings(words);
+    [Some(&u0), u1.as_ref()]
+        .into_iter()
+        .flatten()
+        .find_map(|u| cloud_tool_unwrapped(u.words, depth))
+}
+
+fn cloud_tool_unwrapped(words: &[String], depth: usize) -> Option<String> {
     let first = words.first()?;
     let program = first.rsplit('/').next().unwrap_or(first);
     let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
@@ -226,6 +235,9 @@ fn cloud_tool_single(words: &[String], depth: usize) -> Option<String> {
 /// borrar directorios `target` de compilación.
 fn routine_cleanup(words: &[String]) -> bool {
     let unwrapped = strip_wrappers_detail(words);
+    if unwrapped.saw_abbr_valued {
+        return false;
+    }
     let project_envs: Vec<&str> = unwrapped
         .env_assigns
         .iter()
@@ -354,11 +366,13 @@ fn download_and_execute(command: &str) -> Option<String> {
             if lower.contains(&needle) || lower.contains(&spaced) {
                 // Una sustitución con la descarga como argumento de algo que ejecuta.
                 let is_exec = |words: &[String]| {
-                    let words = strip_wrappers(words);
-                    words.first().is_some_and(|w| {
-                        let p = w.rsplit('/').next().unwrap_or(w).to_ascii_lowercase();
-                        PIPE_EXECUTORS.contains(&p.as_str())
-                    }) && words.iter().any(|w| w.contains("$(...)"))
+                    let (u0, u1) = strip_wrappers_detail_readings(words);
+                    [Some(&u0), u1.as_ref()].into_iter().flatten().any(|u| {
+                        u.words.first().is_some_and(|w| {
+                            let p = w.rsplit('/').next().unwrap_or(w).to_ascii_lowercase();
+                            PIPE_EXECUTORS.contains(&p.as_str())
+                        }) && u.words.iter().any(|w| w.contains("$(...)"))
+                    })
                 };
                 let mut executes = false;
                 for words in &simple_commands(command) {
@@ -397,14 +411,17 @@ fn stage_programs(stage: &str) -> (Vec<String>, bool) {
     }
     let mut out = Vec::new();
     let mut push_first = |w: &[String]| {
-        if let Some(first) = strip_wrappers(w).first() {
-            let prog = first
-                .rsplit('/')
-                .next()
-                .unwrap_or(first)
-                .to_ascii_lowercase();
-            if !out.contains(&prog) {
-                out.push(prog);
+        let (u0, u1) = strip_wrappers_detail_readings(w);
+        for u in [Some(&u0), u1.as_ref()].into_iter().flatten() {
+            if let Some(first) = u.words.first() {
+                let prog = first
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(first)
+                    .to_ascii_lowercase();
+                if !out.contains(&prog) {
+                    out.push(prog);
+                }
             }
         }
     };
@@ -432,7 +449,21 @@ enum Container {
 /// Clasifica un `docker run`. Revisa todas las palabras (también las del comando de adentro):
 /// un falso positivo solo lleva el comando al análisis normal o lo bloquea, nunca lo deja pasar.
 fn container(words: &[String]) -> Option<Container> {
-    let words = strip_wrappers(words);
+    let (u0, u1) = strip_wrappers_detail_readings(words);
+    if let Some(alt) = u1 {
+        if let Some(c @ Container::Escapes(_)) = container_unwrapped(alt.words) {
+            return Some(c);
+        }
+        return match container_unwrapped(u0.words) {
+            Some(c @ Container::Escapes(_)) => Some(c),
+            Some(Container::Disposable) => Some(Container::Other),
+            other => other,
+        };
+    }
+    container_unwrapped(u0.words)
+}
+
+fn container_unwrapped(words: &[String]) -> Option<Container> {
     let (docker, args) = match words {
         [docker, container, run, args @ ..] if container == "container" && run == "run" => {
             (docker, args)
