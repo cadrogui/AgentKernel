@@ -22,11 +22,24 @@
 //! - tope compartido de profundidad `MAX_DEPTH = 32` que corta en el acto y marca `truncated = true`
 //!   para que los tres motores fallen cerrado.
 
+use std::collections::HashMap;
+
 /// Tope compartido de profundidad para toda anidación del lexer (D11).
 pub(crate) const MAX_DEPTH: usize = 32;
 
-/// Centinela agregado por [`simple_commands`] cuando `parse` alcanza [`MAX_DEPTH`], para que
-/// cualquier llamador de la interfaz heredada falle cerrado en los tres motores (D11).
+/// Piso mínimo del presupuesto de trabajo del lexer en bytes leídos (64 KiB).
+pub(crate) const LEXER_BUDGET_MIN: usize = 64 * 1024;
+
+/// Multiplicador proporcional al largo de la entrada para el presupuesto de trabajo del lexer.
+/// Con 64×, cualquier entrada lineal (incluidos here-docs anidados hasta el tope de profundidad
+/// y las dos lecturas de cuerpos con `#`) queda muy por debajo del tope, mientras que cualquier
+/// explosión superlineal (p. ej. retrocesos exponenciales de `$((`) se corta en milisegundos y
+/// falla cerrado marcando `truncated = true`.
+pub(crate) const LEXER_BUDGET_MULTIPLIER: usize = 64;
+
+/// Centinela agregado por [`simple_commands`] cuando `parse` alcanza [`MAX_DEPTH`] o agota su
+/// presupuesto de trabajo, para que cualquier llamador de la interfaz heredada falle cerrado en
+/// los tres motores (D11).
 pub(crate) const TRUNCATED_SENTINEL: &str = "__ak_shell_truncated__";
 
 /// Resultado de analizar un comando de shell.
@@ -43,6 +56,9 @@ pub(crate) struct SimpleCommand {
     pub(crate) words: Vec<String>,
     pub(crate) redirects: Vec<Redirect>,
     pub(crate) terminator: Terminator,
+    /// Verdadero si este comando alimenta una tubería hacia el comando siguiente (ya sea por su
+    /// propio terminador `|`/`|&` o porque pertenece a un grupo `(…)` o `{ …; }` seguido de `|`).
+    pub(crate) piped_to_next: bool,
 }
 
 impl SimpleCommand {
@@ -155,7 +171,11 @@ pub(crate) enum Terminator {
 pub(crate) fn parse(src: &str) -> Parsed {
     let mut commands = Vec::new();
     let mut truncated = false;
-    let mut lex = Lexer::new(src, 0, &mut truncated);
+    let mut budget = src
+        .len()
+        .saturating_mul(LEXER_BUDGET_MULTIPLIER)
+        .max(LEXER_BUDGET_MIN);
+    let mut lex = Lexer::new(src, 0, true, &mut truncated, &mut budget, None);
     lex.parse_scope(false, &mut commands);
     Parsed {
         commands,
@@ -195,22 +215,72 @@ struct PendingHereDoc {
     quoted: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenGroup {
+    /// Subshell `(`, arreglo `a=(…)` o patrón extendido `@(…)`.
+    Subshell { start_idx: usize },
+    /// Comando compuesto `case <word> in ... esac`.
+    Case(CaseState),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaseState {
+    /// Tras `case`: esperando la palabra sujeto.
+    ExpectWord,
+    /// Tras `case <word>`: esperando `in`.
+    ExpectIn,
+    /// Esperando un patrón (o `esac`), opcionalmente abierto con `(`.
+    ExpectPattern { has_open_paren: bool },
+    /// Dentro del cuerpo de una rama del `case`, hasta `;;`, `;&`, `;;&` o `esac`.
+    InBody,
+}
+
 struct Lexer<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
+    comments_enabled: bool,
     truncated: &'a mut bool,
+    budget: &'a mut usize,
+    /// Sustituciones ya analizadas en el nivel raíz de este `Lexer` (mapa `inicio -> fin`),
+    /// para entregar cada sustitución de un cuerpo de here-doc una sola vez aunque la encuentren
+    /// varias lecturas (con `#`, sin `#` y cruda).
+    seen_subs: Option<&'a mut HashMap<usize, usize>>,
+    seen_subs_depth: usize,
 }
 
 impl<'a> Lexer<'a> {
-    fn new(src: &'a str, depth: usize, truncated: &'a mut bool) -> Self {
+    fn new(
+        src: &'a str,
+        depth: usize,
+        comments_enabled: bool,
+        truncated: &'a mut bool,
+        budget: &'a mut usize,
+        seen_subs: Option<&'a mut HashMap<usize, usize>>,
+    ) -> Self {
         Self {
             src,
             bytes: src.as_bytes(),
             pos: 0,
             depth,
+            comments_enabled,
             truncated,
+            budget,
+            seen_subs,
+            seen_subs_depth: depth,
+        }
+    }
+
+    #[inline]
+    fn charge(&mut self, bytes: usize) -> bool {
+        if bytes > *self.budget {
+            *self.budget = 0;
+            *self.truncated = true;
+            false
+        } else {
+            *self.budget -= bytes;
+            true
         }
     }
 
@@ -224,7 +294,12 @@ impl<'a> Lexer<'a> {
 
     #[inline]
     fn skip_continuations(&mut self) {
-        self.pos = self.skip_continuations_at(self.pos);
+        let next = self.skip_continuations_at(self.pos);
+        if next > self.pos {
+            let skipped = next - self.pos;
+            self.pos = next;
+            let _ = self.charge(skipped);
+        }
     }
 
     fn current_char(&self) -> Option<char> {
@@ -246,6 +321,26 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Comprueba si una sustitución que empieza en `start` ya fue analizada en este nivel raíz.
+    fn lookup_seen_sub(&self, start: usize) -> Option<usize> {
+        if self.depth == self.seen_subs_depth
+            && let Some(map) = self.seen_subs.as_deref()
+        {
+            return map.get(&start).copied();
+        }
+        None
+    }
+
+    /// Registra una sustitución `[start..end)` ya analizada en este nivel raíz.
+    fn record_seen_sub(&mut self, start: usize, end: usize) {
+        if !*self.truncated
+            && self.depth == self.seen_subs_depth
+            && let Some(map) = self.seen_subs.as_deref_mut()
+        {
+            map.insert(start, end);
+        }
+    }
+
     /// Analiza un ámbito (el texto entero o el interior de `$(…)`, `<(…)`, `>(…)`).
     /// Devuelve `true` si cerró con `)` cuando `stop_on_rparen` está activo.
     fn parse_scope(&mut self, stop_on_rparen: bool, out: &mut Vec<SimpleCommand>) -> bool {
@@ -257,42 +352,92 @@ impl<'a> Lexer<'a> {
         let mut words: Vec<String> = Vec::new();
         let mut redirects: Vec<Redirect> = Vec::new();
         let mut pending_heredocs: Vec<PendingHereDoc> = Vec::new();
+        let mut pending_heredoc_assigned: usize = 0;
         let mut word = String::new();
         let mut in_word = false;
         let mut word_quoted = false;
         let mut in_double_bracket = false;
         let mut extglob_depth: usize = 0;
-        let mut paren_nesting: usize = 0;
-        let mut case_depth: usize = 0;
+        let mut open_groups: Vec<OpenGroup> = Vec::new();
+        let mut brace_starts: Vec<usize> = Vec::new();
+        let mut last_closed_group: Option<usize> = None;
         let mut closed_rparen = false;
 
         let flush_word = |word: &mut String,
                           in_word: &mut bool,
                           word_quoted: &mut bool,
                           words: &mut Vec<String>,
+                          scope_cmds_len: usize,
                           in_double_bracket: &mut bool,
-                          case_depth: &mut usize| {
+                          open_groups: &mut Vec<OpenGroup>,
+                          brace_starts: &mut Vec<usize>,
+                          last_closed_group: &mut Option<usize>| {
             if *in_word {
                 let w = std::mem::take(word);
                 let quoted = *word_quoted;
                 *in_word = false;
                 *word_quoted = false;
-                if !quoted {
-                    let at_cmd_pos = words.iter().all(|prev| {
-                        matches!(
-                            prev.as_str(),
-                            "if" | "elif" | "while" | "until" | "then" | "do" | "else" | "!" | "{"
-                        )
-                    });
+                let mut closed_brace = false;
+                if let Some(OpenGroup::Case(state)) = open_groups.last_mut() {
+                    match state {
+                        CaseState::ExpectWord => {
+                            *state = CaseState::ExpectIn;
+                        }
+                        CaseState::ExpectIn => {
+                            if !quoted && w == "in" {
+                                *state = CaseState::ExpectPattern {
+                                    has_open_paren: false,
+                                };
+                            }
+                        }
+                        CaseState::ExpectPattern { has_open_paren } => {
+                            if !quoted && !*has_open_paren && w == "esac" && is_at_cmd_pos(words) {
+                                open_groups.pop();
+                            }
+                        }
+                        CaseState::InBody => {
+                            if !quoted {
+                                let at_cmd_pos = is_at_cmd_pos(words);
+                                if w == "[[" && at_cmd_pos {
+                                    *in_double_bracket = true;
+                                } else if w == "]]" && *in_double_bracket {
+                                    *in_double_bracket = false;
+                                } else if w == "case" && at_cmd_pos {
+                                    open_groups.push(OpenGroup::Case(CaseState::ExpectWord));
+                                } else if w == "esac" && at_cmd_pos {
+                                    open_groups.pop();
+                                } else if w == "{" && at_cmd_pos {
+                                    brace_starts.push(scope_cmds_len);
+                                } else if w == "}"
+                                    && at_cmd_pos
+                                    && let Some(start_idx) = brace_starts.pop()
+                                {
+                                    *last_closed_group = Some(start_idx);
+                                    closed_brace = true;
+                                }
+                            }
+                        }
+                    }
+                } else if !quoted {
+                    let at_cmd_pos = is_at_cmd_pos(words);
                     if w == "[[" && at_cmd_pos {
                         *in_double_bracket = true;
                     } else if w == "]]" && *in_double_bracket {
                         *in_double_bracket = false;
                     } else if w == "case" && at_cmd_pos {
-                        *case_depth += 1;
-                    } else if w == "esac" && *case_depth > 0 {
-                        *case_depth -= 1;
+                        open_groups.push(OpenGroup::Case(CaseState::ExpectWord));
+                    } else if w == "{" && at_cmd_pos {
+                        brace_starts.push(scope_cmds_len);
+                    } else if w == "}"
+                        && at_cmd_pos
+                        && let Some(start_idx) = brace_starts.pop()
+                    {
+                        *last_closed_group = Some(start_idx);
+                        closed_brace = true;
                     }
+                }
+                if !closed_brace {
+                    *last_closed_group = None;
                 }
                 words.push(w);
             }
@@ -302,25 +447,40 @@ impl<'a> Lexer<'a> {
                          words: &mut Vec<String>,
                          redirects: &mut Vec<Redirect>,
                          scope_cmds: &mut Vec<SimpleCommand>,
-                         pending_heredocs: &mut Vec<PendingHereDoc>| {
+                         pending_heredocs: &mut Vec<PendingHereDoc>,
+                         pending_heredoc_assigned: &mut usize,
+                         last_closed_group: &mut Option<usize>| {
+            let is_pipe = matches!(term, Terminator::Pipe | Terminator::PipeAnd);
             if !words.is_empty() || !redirects.is_empty() {
                 let idx = scope_cmds.len();
                 scope_cmds.push(SimpleCommand {
                     words: std::mem::take(words),
                     redirects: std::mem::take(redirects),
                     terminator: term,
+                    piped_to_next: is_pipe,
                 });
-                for ph in pending_heredocs.iter_mut() {
-                    if ph.cmd_idx.is_none() {
-                        ph.cmd_idx = Some(idx);
+                for ph in &mut pending_heredocs[*pending_heredoc_assigned..] {
+                    ph.cmd_idx = Some(idx);
+                }
+                *pending_heredoc_assigned = pending_heredocs.len();
+            }
+            if is_pipe {
+                if let Some(start_idx) = last_closed_group.take() {
+                    for cmd in &mut scope_cmds[start_idx..] {
+                        cmd.piped_to_next = true;
                     }
                 }
+            } else if term != Terminator::RParen {
+                *last_closed_group = None;
             }
         };
 
         while !*self.truncated {
             self.skip_continuations();
-            if self.pos >= self.bytes.len() {
+            if *self.truncated || self.pos >= self.bytes.len() {
+                break;
+            }
+            if !self.charge(1) {
                 break;
             }
             let b = self.bytes[self.pos];
@@ -332,8 +492,11 @@ impl<'a> Lexer<'a> {
                         &mut in_word,
                         &mut word_quoted,
                         &mut words,
+                        scope_cmds.len(),
                         &mut in_double_bracket,
-                        &mut case_depth,
+                        &mut open_groups,
+                        &mut brace_starts,
+                        &mut last_closed_group,
                     );
                     self.pos += 1;
                 }
@@ -344,8 +507,11 @@ impl<'a> Lexer<'a> {
                         &mut in_word,
                         &mut word_quoted,
                         &mut words,
+                        scope_cmds.len(),
                         &mut in_double_bracket,
-                        &mut case_depth,
+                        &mut open_groups,
+                        &mut brace_starts,
+                        &mut last_closed_group,
                     );
                     flush_cmd(
                         Terminator::Newline,
@@ -353,11 +519,14 @@ impl<'a> Lexer<'a> {
                         &mut redirects,
                         &mut scope_cmds,
                         &mut pending_heredocs,
+                        &mut pending_heredoc_assigned,
+                        &mut last_closed_group,
                     );
                     in_double_bracket = false;
                     extglob_depth = 0;
                     self.pos += 1;
                     if !pending_heredocs.is_empty() {
+                        pending_heredoc_assigned = 0;
                         self.consume_heredocs(
                             &mut pending_heredocs,
                             &mut scope_cmds,
@@ -365,14 +534,19 @@ impl<'a> Lexer<'a> {
                         );
                     }
                 }
-                // D4: comentario `#` solo al inicio de una palabra nueva y fuera de extglob.
-                b'#' if !in_word && extglob_depth == 0 => {
+                // D4: comentario `#` solo al inicio de una palabra nueva, fuera de extglob y
+                // cuando los comentarios están activos (en cuerpos de here-doc se hace una segunda
+                // lectura con `comments_enabled = false`).
+                b'#' if self.comments_enabled && !in_word && extglob_depth == 0 => {
                     let start = self.pos + 1;
                     while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
                         self.pos += 1;
                     }
-                    let comment = &self.src[start..self.pos];
-                    self.scan_raw_substitutions(comment, &mut deferred_cmds);
+                    let comment_end = self.pos;
+                    if !self.charge(comment_end.saturating_sub(start)) {
+                        break;
+                    }
+                    self.scan_raw_substitutions_range(start, comment_end, &mut deferred_cmds);
                 }
                 // Comillas simples `'...'`: todo literal, sin continuación de línea.
                 b'\'' => {
@@ -398,7 +572,7 @@ impl<'a> Lexer<'a> {
                 // `$`: `$'…'`, `$"…"`, `$((…))`, `$(…)`, `${…}` o literal.
                 b'$' => {
                     in_word = true;
-                    self.read_dollar(&mut word, &mut word_quoted, &mut deferred_cmds);
+                    self.read_dollar(false, &mut word, &mut word_quoted, &mut deferred_cmds);
                 }
                 // Comillas invertidas `` `…` `` (D9).
                 b'`' => {
@@ -412,10 +586,23 @@ impl<'a> Lexer<'a> {
                         &mut in_word,
                         &mut word_quoted,
                         &mut words,
+                        scope_cmds.len(),
                         &mut in_double_bracket,
-                        &mut case_depth,
+                        &mut open_groups,
+                        &mut brace_starts,
+                        &mut last_closed_group,
                     );
                     let term = self.read_semi_op();
+                    if matches!(
+                        term,
+                        Terminator::DoubleSemi | Terminator::SemiAmp | Terminator::DoubleSemiAmp
+                    ) && let Some(OpenGroup::Case(state @ CaseState::InBody)) =
+                        open_groups.last_mut()
+                    {
+                        *state = CaseState::ExpectPattern {
+                            has_open_paren: false,
+                        };
+                    }
                     in_double_bracket = false;
                     flush_cmd(
                         term,
@@ -423,6 +610,8 @@ impl<'a> Lexer<'a> {
                         &mut redirects,
                         &mut scope_cmds,
                         &mut pending_heredocs,
+                        &mut pending_heredoc_assigned,
+                        &mut last_closed_group,
                     );
                 }
                 // `|` y `|&` y `||`.
@@ -432,8 +621,11 @@ impl<'a> Lexer<'a> {
                         &mut in_word,
                         &mut word_quoted,
                         &mut words,
+                        scope_cmds.len(),
                         &mut in_double_bracket,
-                        &mut case_depth,
+                        &mut open_groups,
+                        &mut brace_starts,
+                        &mut last_closed_group,
                     );
                     let term = self.read_pipe_op();
                     flush_cmd(
@@ -442,6 +634,8 @@ impl<'a> Lexer<'a> {
                         &mut redirects,
                         &mut scope_cmds,
                         &mut pending_heredocs,
+                        &mut pending_heredoc_assigned,
+                        &mut last_closed_group,
                     );
                 }
                 // `&`, `&&`, `&>`, `&>>`.
@@ -451,8 +645,11 @@ impl<'a> Lexer<'a> {
                         &mut in_word,
                         &mut word_quoted,
                         &mut words,
+                        scope_cmds.len(),
                         &mut in_double_bracket,
-                        &mut case_depth,
+                        &mut open_groups,
+                        &mut brace_starts,
+                        &mut last_closed_group,
                     );
                     let next = self.skip_continuations_at(self.pos + 1);
                     if self.bytes.get(next) == Some(&b'>') && !in_double_bracket {
@@ -479,11 +676,32 @@ impl<'a> Lexer<'a> {
                             &mut redirects,
                             &mut scope_cmds,
                             &mut pending_heredocs,
+                            &mut pending_heredoc_assigned,
+                            &mut last_closed_group,
                         );
                     }
                 }
                 // `(` y `((…))`.
                 b'(' => {
+                    // Patrón de `case` abierto opcionalmente con `(`: `case x in (x) ...`.
+                    if !in_word
+                        && let Some(OpenGroup::Case(CaseState::ExpectPattern {
+                            has_open_paren: has_paren @ false,
+                        })) = open_groups.last_mut()
+                    {
+                        *has_paren = true;
+                        self.pos += 1;
+                        flush_cmd(
+                            Terminator::LParen,
+                            &mut words,
+                            &mut redirects,
+                            &mut scope_cmds,
+                            &mut pending_heredocs,
+                            &mut pending_heredoc_assigned,
+                            &mut last_closed_group,
+                        );
+                        continue;
+                    }
                     let is_extglob = in_word
                         && !word_quoted
                         && word
@@ -503,6 +721,8 @@ impl<'a> Lexer<'a> {
                                     &mut redirects,
                                     &mut scope_cmds,
                                     &mut pending_heredocs,
+                                    &mut pending_heredoc_assigned,
+                                    &mut last_closed_group,
                                 );
                                 continue;
                             }
@@ -518,14 +738,14 @@ impl<'a> Lexer<'a> {
                         &mut in_word,
                         &mut word_quoted,
                         &mut words,
+                        scope_cmds.len(),
                         &mut in_double_bracket,
-                        &mut case_depth,
+                        &mut open_groups,
+                        &mut brace_starts,
+                        &mut last_closed_group,
                     );
                     if is_extglob {
                         extglob_depth += 1;
-                    }
-                    if stop_on_rparen {
-                        paren_nesting += 1;
                     }
                     self.pos += 1;
                     flush_cmd(
@@ -534,7 +754,12 @@ impl<'a> Lexer<'a> {
                         &mut redirects,
                         &mut scope_cmds,
                         &mut pending_heredocs,
+                        &mut pending_heredoc_assigned,
+                        &mut last_closed_group,
                     );
+                    open_groups.push(OpenGroup::Subshell {
+                        start_idx: scope_cmds.len(),
+                    });
                 }
                 // `)`.
                 b')' => {
@@ -543,47 +768,122 @@ impl<'a> Lexer<'a> {
                         &mut in_word,
                         &mut word_quoted,
                         &mut words,
+                        scope_cmds.len(),
                         &mut in_double_bracket,
-                        &mut case_depth,
+                        &mut open_groups,
+                        &mut brace_starts,
+                        &mut last_closed_group,
                     );
                     extglob_depth = extglob_depth.saturating_sub(1);
-                    if stop_on_rparen && paren_nesting == 0 && case_depth == 0 {
-                        flush_cmd(
-                            Terminator::End,
-                            &mut words,
-                            &mut redirects,
-                            &mut scope_cmds,
-                            &mut pending_heredocs,
-                        );
-                        self.pos += 1;
-                        closed_rparen = true;
-                        break;
+                    match open_groups.last_mut() {
+                        Some(OpenGroup::Case(state @ CaseState::ExpectPattern { .. })) => {
+                            // `)` de un patrón de `case`: nunca cierra una subshell ni `$(…)`.
+                            *state = CaseState::InBody;
+                            self.pos += 1;
+                            flush_cmd(
+                                Terminator::RParen,
+                                &mut words,
+                                &mut redirects,
+                                &mut scope_cmds,
+                                &mut pending_heredocs,
+                                &mut pending_heredoc_assigned,
+                                &mut last_closed_group,
+                            );
+                        }
+                        Some(OpenGroup::Subshell { .. }) => {
+                            let Some(OpenGroup::Subshell { start_idx }) = open_groups.pop() else {
+                                unreachable!();
+                            };
+                            self.pos += 1;
+                            flush_cmd(
+                                Terminator::RParen,
+                                &mut words,
+                                &mut redirects,
+                                &mut scope_cmds,
+                                &mut pending_heredocs,
+                                &mut pending_heredoc_assigned,
+                                &mut last_closed_group,
+                            );
+                            if start_idx < scope_cmds.len() {
+                                last_closed_group = Some(start_idx);
+                            }
+                        }
+                        None if stop_on_rparen => {
+                            flush_cmd(
+                                Terminator::End,
+                                &mut words,
+                                &mut redirects,
+                                &mut scope_cmds,
+                                &mut pending_heredocs,
+                                &mut pending_heredoc_assigned,
+                                &mut last_closed_group,
+                            );
+                            self.pos += 1;
+                            closed_rparen = true;
+                            break;
+                        }
+                        _ => {
+                            self.pos += 1;
+                            flush_cmd(
+                                Terminator::RParen,
+                                &mut words,
+                                &mut redirects,
+                                &mut scope_cmds,
+                                &mut pending_heredocs,
+                                &mut pending_heredoc_assigned,
+                                &mut last_closed_group,
+                            );
+                        }
                     }
-                    if stop_on_rparen && paren_nesting > 0 {
-                        paren_nesting -= 1;
-                    }
-                    self.pos += 1;
-                    flush_cmd(
-                        Terminator::RParen,
-                        &mut words,
-                        &mut redirects,
-                        &mut scope_cmds,
-                        &mut pending_heredocs,
-                    );
                 }
                 // `<` y `>`: sustituciones de proceso `<(…)` / `>(…)`, o redirecciones (salvo en `[[ … ]]`).
                 b'<' | b'>' => {
-                    let next = self.skip_continuations_at(self.pos + 1);
-                    if self.bytes.get(next) == Some(&b'(') && !in_double_bracket {
-                        in_word = true;
-                        self.pos = next + 1;
-                        self.read_cmd_sub(&mut word, &mut deferred_cmds);
-                        continue;
-                    }
+                    // Punto 4: si la palabra en curso es `]]`, cerrarla ANTES de consultar
+                    // `in_double_bracket` para que `[[ a == a ]]>out` y `[[ a == a ]]<<'EOF'`
+                    // cierren el contexto y lean una redirección normal.
                     if in_double_bracket {
+                        if in_word && !word_quoted && word == "]]" {
+                            flush_word(
+                                &mut word,
+                                &mut in_word,
+                                &mut word_quoted,
+                                &mut words,
+                                scope_cmds.len(),
+                                &mut in_double_bracket,
+                                &mut open_groups,
+                                &mut brace_starts,
+                                &mut last_closed_group,
+                            );
+                        } else {
+                            flush_word(
+                                &mut word,
+                                &mut in_word,
+                                &mut word_quoted,
+                                &mut words,
+                                scope_cmds.len(),
+                                &mut in_double_bracket,
+                                &mut open_groups,
+                                &mut brace_starts,
+                                &mut last_closed_group,
+                            );
+                            in_word = true;
+                            word.push(b as char);
+                            self.pos += 1;
+                            continue;
+                        }
+                    }
+                    let next = self.skip_continuations_at(self.pos + 1);
+                    if self.bytes.get(next) == Some(&b'(') {
+                        let sub_start = self.pos;
                         in_word = true;
-                        word.push(b as char);
-                        self.pos += 1;
+                        if let Some(end_pos) = self.lookup_seen_sub(sub_start) {
+                            self.pos = end_pos;
+                            word.push_str("$(...)");
+                        } else {
+                            self.pos = next + 1;
+                            self.read_cmd_sub(&mut word, &mut deferred_cmds);
+                            self.record_seen_sub(sub_start, self.pos);
+                        }
                         continue;
                     }
                     // Comprobar descriptor numérico o `{nombre}` pegado delante (D8).
@@ -597,8 +897,11 @@ impl<'a> Lexer<'a> {
                             &mut in_word,
                             &mut word_quoted,
                             &mut words,
+                            scope_cmds.len(),
                             &mut in_double_bracket,
-                            &mut case_depth,
+                            &mut open_groups,
+                            &mut brace_starts,
+                            &mut last_closed_group,
                         );
                         None
                     };
@@ -630,8 +933,11 @@ impl<'a> Lexer<'a> {
                 &mut in_word,
                 &mut word_quoted,
                 &mut words,
+                scope_cmds.len(),
                 &mut in_double_bracket,
-                &mut case_depth,
+                &mut open_groups,
+                &mut brace_starts,
+                &mut last_closed_group,
             );
             flush_cmd(
                 Terminator::End,
@@ -639,6 +945,8 @@ impl<'a> Lexer<'a> {
                 &mut redirects,
                 &mut scope_cmds,
                 &mut pending_heredocs,
+                &mut pending_heredoc_assigned,
+                &mut last_closed_group,
             );
         }
 
@@ -796,7 +1104,10 @@ impl<'a> Lexer<'a> {
         let mut word_quoted = false;
         while !*self.truncated {
             self.skip_continuations();
-            if self.pos >= self.bytes.len() {
+            if *self.truncated || self.pos >= self.bytes.len() {
+                break;
+            }
+            if !self.charge(1) {
                 break;
             }
             let b = self.bytes[self.pos];
@@ -805,8 +1116,15 @@ impl<'a> Lexer<'a> {
                 b'<' | b'>' => {
                     let next = self.skip_continuations_at(self.pos + 1);
                     if self.bytes.get(next) == Some(&b'(') {
-                        self.pos = next + 1;
-                        self.read_cmd_sub(&mut word, deferred_cmds);
+                        let sub_start = self.pos;
+                        if let Some(end_pos) = self.lookup_seen_sub(sub_start) {
+                            self.pos = end_pos;
+                            word.push_str("$(...)");
+                        } else {
+                            self.pos = next + 1;
+                            self.read_cmd_sub(&mut word, deferred_cmds);
+                            self.record_seen_sub(sub_start, self.pos);
+                        }
                     } else {
                         break;
                     }
@@ -827,7 +1145,7 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 b'$' => {
-                    self.read_dollar(&mut word, &mut word_quoted, deferred_cmds);
+                    self.read_dollar(false, &mut word, &mut word_quoted, deferred_cmds);
                 }
                 b'`' => {
                     self.read_backticks(false, &mut word, deferred_cmds);
@@ -843,12 +1161,17 @@ impl<'a> Lexer<'a> {
     }
 
     /// Lee el delimitador de un here-doc y devuelve `(delimitador_sin_comillas, estaba_entre_comillas)`.
+    /// Punto 6a: dentro de comillas dobles del delimitador, `\` se quita solo ante `$`, `` ` ``,
+    /// `"`, `\` y salto de línea (no aplica D3: el delimitador se compara literal).
     fn read_heredoc_delimiter(&mut self) -> (String, bool) {
         let mut delim = String::new();
         let mut quoted = false;
-        while self.pos < self.bytes.len() {
+        while !*self.truncated && self.pos < self.bytes.len() {
             self.skip_continuations();
-            if self.pos >= self.bytes.len() {
+            if *self.truncated || self.pos >= self.bytes.len() {
+                break;
+            }
+            if !self.charge(1) {
                 break;
             }
             let b = self.bytes[self.pos];
@@ -860,28 +1183,7 @@ impl<'a> Lexer<'a> {
                 }
                 b'"' => {
                     quoted = true;
-                    self.pos += 1;
-                    while self.pos < self.bytes.len() {
-                        let c = self.bytes[self.pos];
-                        if c == b'"' {
-                            self.pos += 1;
-                            break;
-                        }
-                        if c == b'\\' {
-                            if self.bytes.get(self.pos + 1) == Some(&b'\n') {
-                                self.pos += 2;
-                                continue;
-                            }
-                            self.pos += 1;
-                            if let Some(ch) = self.bump_char() {
-                                delim.push(ch);
-                            }
-                            continue;
-                        }
-                        if let Some(ch) = self.bump_char() {
-                            delim.push(ch);
-                        }
-                    }
+                    self.read_heredoc_double_quoted_delim(&mut delim);
                 }
                 b'\\' => {
                     quoted = true;
@@ -898,22 +1200,8 @@ impl<'a> Lexer<'a> {
                         self.read_ansi_c_quoted(&mut delim);
                     } else if self.bytes.get(next) == Some(&b'"') {
                         quoted = true;
-                        self.pos = next + 1;
-                        while self.pos < self.bytes.len() && self.bytes[self.pos] != b'"' {
-                            if self.bytes[self.pos] == b'\\' {
-                                if self.bytes.get(self.pos + 1) == Some(&b'\n') {
-                                    self.pos += 2;
-                                    continue;
-                                }
-                                self.pos += 1;
-                            }
-                            if let Some(ch) = self.bump_char() {
-                                delim.push(ch);
-                            }
-                        }
-                        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'"' {
-                            self.pos += 1;
-                        }
+                        self.pos = next;
+                        self.read_heredoc_double_quoted_delim(&mut delim);
                     } else {
                         delim.push('$');
                         self.pos += 1;
@@ -929,11 +1217,49 @@ impl<'a> Lexer<'a> {
         (delim, quoted)
     }
 
+    /// Lee la parte entre comillas dobles de un delimitador de here-doc (reglas POSIX: `\` solo
+    /// desaparece ante `$`, `` ` ``, `"`, `\` y `\n`).
+    fn read_heredoc_double_quoted_delim(&mut self, delim: &mut String) {
+        self.pos += 1; // salta `"` de apertura
+        while !*self.truncated && self.pos < self.bytes.len() {
+            if !self.charge(1) {
+                break;
+            }
+            let c = self.bytes[self.pos];
+            if c == b'"' {
+                self.pos += 1;
+                break;
+            }
+            if c == b'\\' {
+                if let Some(&next) = self.bytes.get(self.pos + 1) {
+                    if next == b'\n' {
+                        self.pos += 2;
+                        continue;
+                    }
+                    if matches!(next, b'$' | b'`' | b'"' | b'\\') {
+                        delim.push(next as char);
+                        self.pos += 2;
+                        continue;
+                    }
+                }
+                delim.push('\\');
+                self.pos += 1;
+                continue;
+            }
+            if let Some(ch) = self.bump_char() {
+                delim.push(ch);
+            }
+        }
+    }
+
     fn read_single_quoted(&mut self, word: &mut String) {
         self.pos += 1; // salta `'` de apertura
         let start = self.pos;
         while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\'' {
             self.pos += 1;
+        }
+        if !self.charge(self.pos.saturating_sub(start) + 1) {
+            return;
         }
         word.push_str(&self.src[start..self.pos]);
         if self.pos < self.bytes.len() {
@@ -945,6 +1271,9 @@ impl<'a> Lexer<'a> {
     fn read_double_quoted(&mut self, word: &mut String, deferred_cmds: &mut Vec<SimpleCommand>) {
         self.pos += 1; // salta `"` de apertura
         while !*self.truncated && self.pos < self.bytes.len() {
+            if !self.charge(1) {
+                return;
+            }
             let b = self.bytes[self.pos];
             match b {
                 b'"' => {
@@ -962,27 +1291,8 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 b'$' => {
-                    let next = self.skip_continuations_at(self.pos + 1);
-                    match self.bytes.get(next) {
-                        Some(&b'(') => {
-                            let next2 = self.skip_continuations_at(next + 1);
-                            if self.bytes.get(next2) == Some(&b'(') {
-                                self.pos = next2 + 1;
-                                self.read_arith_expansion(word, deferred_cmds);
-                            } else {
-                                self.pos = next + 1;
-                                self.read_cmd_sub(word, deferred_cmds);
-                            }
-                        }
-                        Some(&b'{') => {
-                            self.pos = next + 1;
-                            self.read_param_expansion(word, deferred_cmds);
-                        }
-                        _ => {
-                            word.push('$');
-                            self.pos += 1;
-                        }
-                    }
+                    let mut dummy_q = true;
+                    self.read_dollar(true, word, &mut dummy_q, deferred_cmds);
                 }
                 b'`' => {
                     self.read_backticks(true, word, deferred_cmds);
@@ -996,37 +1306,60 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Lee una construcción iniciada por `$`. Cuando `in_double_quotes` es verdadero, `$'` y `$"`
+    /// no abren comillas y `${…}` / `$((…))` heredan el contexto de comillas dobles (punto 2).
     fn read_dollar(
         &mut self,
+        in_double_quotes: bool,
         word: &mut String,
         word_quoted: &mut bool,
         deferred_cmds: &mut Vec<SimpleCommand>,
     ) {
+        let sub_start = self.pos;
         let next = self.skip_continuations_at(self.pos + 1);
         match self.bytes.get(next) {
-            Some(&b'\'') => {
+            Some(&b'\'') if !in_double_quotes => {
                 *word_quoted = true;
                 self.pos = next;
                 self.read_ansi_c_quoted(word);
             }
-            Some(&b'"') => {
+            Some(&b'"') if !in_double_quotes => {
                 *word_quoted = true;
                 self.pos = next;
                 self.read_double_quoted(word, deferred_cmds);
             }
             Some(&b'(') => {
+                if let Some(end_pos) = self.lookup_seen_sub(sub_start) {
+                    self.pos = end_pos;
+                    word.push_str("$(...)");
+                    return;
+                }
                 let next2 = self.skip_continuations_at(next + 1);
                 if self.bytes.get(next2) == Some(&b'(') {
+                    // Punto 1: lectura tentativa de `$((…))`; si no cierra con `))`, volver atrás
+                    // y leer como sustitución `$(` + `(…)`.
+                    let after_first_lparen = next + 1;
                     self.pos = next2 + 1;
-                    self.read_arith_expansion(word, deferred_cmds);
+                    if self.try_read_arith_expansion(in_double_quotes, deferred_cmds) {
+                        word.push_str("$(...)");
+                        self.record_seen_sub(sub_start, self.pos);
+                        return;
+                    }
+                    if *self.truncated {
+                        return;
+                    }
+                    self.pos = after_first_lparen;
+                    self.read_cmd_sub(word, deferred_cmds);
+                    self.record_seen_sub(sub_start, self.pos);
                 } else {
                     self.pos = next + 1;
                     self.read_cmd_sub(word, deferred_cmds);
+                    self.record_seen_sub(sub_start, self.pos);
                 }
             }
             Some(&b'{') => {
                 self.pos = next + 1;
-                self.read_param_expansion(word, deferred_cmds);
+                self.read_param_expansion(in_double_quotes, word, deferred_cmds);
             }
             _ => {
                 word.push('$');
@@ -1035,131 +1368,140 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// `$'…'` (D7): secuencias ANSI-C, corte en `\0` y reemplazo de Unicode inválido.
+    /// `$'…'` (D7, punto 3): primero delimita el tramo hasta la primera `'` no precedida de `\`
+    /// (mirando pares `\X`), y recién después decodifica las secuencias dentro de ese tramo para
+    /// que ninguna secuencia (`\c`, `\x`, `\u`, `\U`, `\NNN`) pueda consumir más allá del cierre.
     fn read_ansi_c_quoted(&mut self, word: &mut String) {
         self.pos += 1; // salta `'` de apertura
-        let mut raw: Vec<u8> = Vec::new();
-        let mut hit_nul = false;
+        let start = self.pos;
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == b'\'' {
-                self.pos += 1;
                 break;
             }
-            if b != b'\\' {
-                if !hit_nul {
-                    raw.push(b);
-                }
+            if b == b'\\' {
                 self.pos += 1;
+                if self.pos < self.bytes.len() {
+                    let _ = self.bump_char();
+                }
                 continue;
             }
-            // Secuencia de escape `\`
             self.pos += 1;
-            if self.pos >= self.bytes.len() {
-                if !hit_nul {
-                    raw.push(b'\\');
-                }
-                break;
-            }
-            let esc = self.bytes[self.pos];
-            if hit_nul {
-                // Tras `\0`, seguir respetando `\'` y `\\` hasta la comilla de cierre.
-                if let Some(ch) = self.bump_char() {
-                    let _ = ch;
-                }
+        }
+        let end = self.pos;
+        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'\'' {
+            self.pos += 1; // salta `'` de cierre
+        }
+        if !self.charge(end.saturating_sub(start) + 1) {
+            return;
+        }
+        let content = &self.src[start..end];
+        let cbytes = content.as_bytes();
+        let mut raw: Vec<u8> = Vec::with_capacity(cbytes.len());
+        let mut i = 0;
+        while i < cbytes.len() {
+            let b = cbytes[i];
+            if b != b'\\' {
+                raw.push(b);
+                i += 1;
                 continue;
             }
+            // Secuencia de escape `\` dentro del tramo delimitado.
+            i += 1;
+            if i >= cbytes.len() {
+                raw.push(b'\\');
+                break;
+            }
+            let esc = cbytes[i];
             match esc {
                 b'\\' => {
                     raw.push(b'\\');
-                    self.pos += 1;
+                    i += 1;
                 }
                 b'\'' => {
                     raw.push(b'\'');
-                    self.pos += 1;
+                    i += 1;
                 }
                 b'"' => {
                     raw.push(b'"');
-                    self.pos += 1;
+                    i += 1;
                 }
                 b'?' => {
                     raw.push(b'?');
-                    self.pos += 1;
+                    i += 1;
                 }
                 b'a' => {
                     raw.push(0x07);
-                    self.pos += 1;
+                    i += 1;
                 }
                 b'b' => {
                     raw.push(0x08);
-                    self.pos += 1;
+                    i += 1;
                 }
                 b'e' | b'E' => {
                     raw.push(0x1b);
-                    self.pos += 1;
+                    i += 1;
                 }
                 b'f' => {
                     raw.push(0x0c);
-                    self.pos += 1;
+                    i += 1;
                 }
                 b'n' => {
                     raw.push(b'\n');
-                    self.pos += 1;
+                    i += 1;
                 }
                 b'r' => {
                     raw.push(b'\r');
-                    self.pos += 1;
+                    i += 1;
                 }
                 b't' => {
                     raw.push(b'\t');
-                    self.pos += 1;
+                    i += 1;
                 }
                 b'v' => {
                     raw.push(0x0b);
-                    self.pos += 1;
+                    i += 1;
                 }
                 b'0'..=b'7' => {
                     let mut val: u32 = 0;
                     for _ in 0..3 {
-                        if let Some(&d) = self.bytes.get(self.pos)
+                        if let Some(&d) = cbytes.get(i)
                             && (b'0'..=b'7').contains(&d)
                         {
                             val = (val << 3) | u32::from(d - b'0');
-                            self.pos += 1;
+                            i += 1;
                         } else {
                             break;
                         }
                     }
                     let byte = (val & 0xFF) as u8;
                     if byte == 0 {
-                        hit_nul = true;
-                    } else {
-                        raw.push(byte);
+                        break;
                     }
+                    raw.push(byte);
                 }
                 b'x' => {
-                    self.pos += 1;
-                    let (val, count) = self.read_hex_digits(2);
+                    i += 1;
+                    let (val, count) = read_hex_digits_slice(cbytes, &mut i, 2);
                     if count == 0 {
                         raw.extend_from_slice(b"\\x");
                     } else {
                         let byte = (val & 0xFF) as u8;
                         if byte == 0 {
-                            hit_nul = true;
-                        } else {
-                            raw.push(byte);
+                            break;
                         }
+                        raw.push(byte);
                     }
                 }
                 b'u' | b'U' => {
                     let max_digits = if esc == b'u' { 4 } else { 8 };
-                    self.pos += 1;
-                    let (val, count) = self.read_hex_digits(max_digits);
+                    i += 1;
+                    let (val, count) = read_hex_digits_slice(cbytes, &mut i, max_digits);
                     if count == 0 {
                         raw.push(b'\\');
                         raw.push(esc);
                     } else if val == 0 {
-                        hit_nul = true;
+                        break;
                     } else {
                         let ch = char::from_u32(val).unwrap_or(char::REPLACEMENT_CHARACTER);
                         let mut buf = [0u8; 4];
@@ -1167,19 +1509,22 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 b'c' => {
-                    self.pos += 1;
-                    if let Some(&ctrl_src) = self.bytes.get(self.pos) {
-                        self.pos += 1;
+                    i += 1;
+                    if let Some(&ctrl_src) = cbytes.get(i) {
+                        i += 1;
+                        if ctrl_src == b'\\' && cbytes.get(i) == Some(&b'\\') {
+                            // `\c\\` en bash produce 0x1c consumiendo ambas barras.
+                            i += 1;
+                        }
                         let ctrl = if ctrl_src == b'?' {
                             0x7f
                         } else {
                             ctrl_src.to_ascii_uppercase() ^ 0x40
                         };
                         if ctrl == 0 {
-                            hit_nul = true;
-                        } else {
-                            raw.push(ctrl);
+                            break;
                         }
+                        raw.push(ctrl);
                     } else {
                         raw.extend_from_slice(b"\\c");
                     }
@@ -1187,34 +1532,15 @@ impl<'a> Lexer<'a> {
                 _ => {
                     // `\` + otro carácter conserva la barra.
                     raw.push(b'\\');
-                    if let Some(ch) = self.bump_char() {
+                    if let Some(ch) = content[i..].chars().next() {
                         let mut buf = [0u8; 4];
                         raw.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        i += ch.len_utf8();
                     }
                 }
             }
         }
         word.push_str(&String::from_utf8_lossy(&raw));
-    }
-
-    fn read_hex_digits(&mut self, max: usize) -> (u32, usize) {
-        let mut val: u32 = 0;
-        let mut count = 0;
-        while count < max {
-            let Some(&d) = self.bytes.get(self.pos) else {
-                break;
-            };
-            let digit = match d {
-                b'0'..=b'9' => u32::from(d - b'0'),
-                b'a'..=b'f' => u32::from(d - b'a') + 10,
-                b'A'..=b'F' => u32::from(d - b'A') + 10,
-                _ => break,
-            };
-            val = (val << 4) | digit;
-            self.pos += 1;
-            count += 1;
-        }
-        (val, count)
     }
 
     /// Sustitución de comando `$(…)` o de proceso `<(…)` / `>(…)` (D9, D11).
@@ -1224,9 +1550,12 @@ impl<'a> Lexer<'a> {
             return;
         }
         let saved_depth = self.depth;
+        let saved_comments = self.comments_enabled;
         self.depth = next_depth;
+        self.comments_enabled = true;
         self.parse_scope(true, deferred_cmds);
         self.depth = saved_depth;
+        self.comments_enabled = saved_comments;
         word.push_str("$(...)");
     }
 
@@ -1238,13 +1567,22 @@ impl<'a> Lexer<'a> {
         word: &mut String,
         deferred_cmds: &mut Vec<SimpleCommand>,
     ) {
+        let sub_start = self.pos;
+        if let Some(end_pos) = self.lookup_seen_sub(sub_start) {
+            self.pos = end_pos;
+            word.push_str("$(...)");
+            return;
+        }
         let next_depth = self.depth + 1;
         if !self.enter_nested(next_depth) {
             return;
         }
         self.pos += 1; // salta `` ` `` de apertura
         let mut inner = String::new();
-        while self.pos < self.bytes.len() {
+        while !*self.truncated && self.pos < self.bytes.len() {
+            if !self.charge(1) {
+                return;
+            }
             let b = self.bytes[self.pos];
             if b == b'`' {
                 self.pos += 1;
@@ -1267,23 +1605,37 @@ impl<'a> Lexer<'a> {
                 inner.push(ch);
             }
         }
-        let mut sub = Lexer::new(&inner, next_depth, self.truncated);
+        let end_pos = self.pos;
+        let mut sub = Lexer::new(&inner, next_depth, true, self.truncated, self.budget, None);
         sub.parse_scope(false, deferred_cmds);
         word.push_str("$(...)");
+        self.record_seen_sub(sub_start, end_pos);
     }
 
-    /// Expansión aritmética `$((…))` (D4, D8, D9, D11).
-    fn read_arith_expansion(&mut self, word: &mut String, deferred_cmds: &mut Vec<SimpleCommand>) {
+    /// Lectura tentativa de expansión aritmética `$((…))` (D4, D8, D9, D11, puntos 1 y 2).
+    /// Devuelve `true` solo si cerró con `))`; si aparece un `)` a nivel 0 no seguido de `)` o se
+    /// llega a EOF sin cerrar `))`, devuelve `false` para que el llamador retroceda y lea como
+    /// `$(` + `(…)`.
+    fn try_read_arith_expansion(
+        &mut self,
+        in_double_quotes: bool,
+        deferred_cmds: &mut Vec<SimpleCommand>,
+    ) -> bool {
         let next_depth = self.depth + 1;
         if !self.enter_nested(next_depth) {
-            return;
+            return false;
         }
         let saved_depth = self.depth;
         self.depth = next_depth;
+        let mut local_deferred: Vec<SimpleCommand> = Vec::new();
         let mut paren_depth: usize = 0;
+        let mut closed_arith = false;
         while !*self.truncated {
             self.skip_continuations();
-            if self.pos >= self.bytes.len() {
+            if *self.truncated || self.pos >= self.bytes.len() {
+                break;
+            }
+            if !self.charge(1) {
                 break;
             }
             match self.bytes[self.pos] {
@@ -1300,34 +1652,38 @@ impl<'a> Lexer<'a> {
                         let next = self.skip_continuations_at(self.pos + 1);
                         if self.bytes.get(next) == Some(&b')') {
                             self.pos = next + 1;
-                            break;
+                            closed_arith = true;
                         }
-                        self.pos += 1;
-                    } else {
-                        paren_depth -= 1;
-                        self.pos += 1;
+                        break;
                     }
+                    paren_depth -= 1;
+                    self.pos += 1;
                 }
                 b'\\' => {
                     self.pos += 1;
                     let _ = self.bump_char();
                 }
                 b'\'' => {
-                    let mut dummy = String::new();
-                    self.read_single_quoted(&mut dummy);
+                    if in_double_quotes {
+                        // Punto 2: dentro de `"$((…))"`, `'` es literal.
+                        self.pos += 1;
+                    } else {
+                        let mut dummy = String::new();
+                        self.read_single_quoted(&mut dummy);
+                    }
                 }
                 b'"' => {
                     let mut dummy = String::new();
-                    self.read_double_quoted(&mut dummy, deferred_cmds);
+                    self.read_double_quoted(&mut dummy, &mut local_deferred);
                 }
                 b'$' => {
                     let mut dummy = String::new();
                     let mut q = false;
-                    self.read_dollar(&mut dummy, &mut q, deferred_cmds);
+                    self.read_dollar(in_double_quotes, &mut dummy, &mut q, &mut local_deferred);
                 }
                 b'`' => {
                     let mut dummy = String::new();
-                    self.read_backticks(false, &mut dummy, deferred_cmds);
+                    self.read_backticks(in_double_quotes, &mut dummy, &mut local_deferred);
                 }
                 _ => {
                     self.pos += 1;
@@ -1335,7 +1691,10 @@ impl<'a> Lexer<'a> {
             }
         }
         self.depth = saved_depth;
-        word.push_str("$(...)");
+        if closed_arith && !*self.truncated {
+            deferred_cmds.extend(local_deferred);
+        }
+        closed_arith && !*self.truncated
     }
 
     /// Comando aritmético `((…))` (D4, D8, D11). Devuelve `true` si cerró con `))` (o llegó a
@@ -1353,7 +1712,11 @@ impl<'a> Lexer<'a> {
         let mut closed_arith = true;
         while !*self.truncated {
             self.skip_continuations();
-            if self.pos >= self.bytes.len() {
+            if *self.truncated || self.pos >= self.bytes.len() {
+                break;
+            }
+            if !self.charge(1) {
+                closed_arith = false;
                 break;
             }
             match self.bytes[self.pos] {
@@ -1395,7 +1758,7 @@ impl<'a> Lexer<'a> {
                 b'$' => {
                     let mut dummy = String::new();
                     let mut q = false;
-                    self.read_dollar(&mut dummy, &mut q, &mut local_deferred);
+                    self.read_dollar(false, &mut dummy, &mut q, &mut local_deferred);
                 }
                 b'`' => {
                     let mut dummy = String::new();
@@ -1413,9 +1776,14 @@ impl<'a> Lexer<'a> {
         closed_arith && !*self.truncated
     }
 
-    /// Expansión de parámetro `${…}` (D4, D11): `#` nunca abre comentario y se respetan
-    /// comillas y sustituciones internas.
-    fn read_param_expansion(&mut self, word: &mut String, deferred_cmds: &mut Vec<SimpleCommand>) {
+    /// Expansión de parámetro `${…}` (D4, D11, punto 2): `#` nunca abre comentario; cuando está
+    /// dentro de comillas dobles, `'` es literal y las comillas invertidas desescapar `\"`.
+    fn read_param_expansion(
+        &mut self,
+        in_double_quotes: bool,
+        word: &mut String,
+        deferred_cmds: &mut Vec<SimpleCommand>,
+    ) {
         let next_depth = self.depth + 1;
         if !self.enter_nested(next_depth) {
             return;
@@ -1425,7 +1793,10 @@ impl<'a> Lexer<'a> {
         word.push_str("${");
         while !*self.truncated {
             self.skip_continuations();
-            if self.pos >= self.bytes.len() {
+            if *self.truncated || self.pos >= self.bytes.len() {
+                break;
+            }
+            if !self.charge(1) {
                 break;
             }
             match self.bytes[self.pos] {
@@ -1441,17 +1812,23 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 b'\'' => {
-                    self.read_single_quoted(word);
+                    if in_double_quotes {
+                        // Punto 2: dentro de `"${…}"`, `'` es literal.
+                        word.push('\'');
+                        self.pos += 1;
+                    } else {
+                        self.read_single_quoted(word);
+                    }
                 }
                 b'"' => {
                     self.read_double_quoted(word, deferred_cmds);
                 }
                 b'$' => {
                     let mut q = false;
-                    self.read_dollar(word, &mut q, deferred_cmds);
+                    self.read_dollar(in_double_quotes, word, &mut q, deferred_cmds);
                 }
                 b'`' => {
-                    self.read_backticks(false, word, deferred_cmds);
+                    self.read_backticks(in_double_quotes, word, deferred_cmds);
                 }
                 _ => {
                     if let Some(ch) = self.bump_char() {
@@ -1463,7 +1840,7 @@ impl<'a> Lexer<'a> {
         self.depth = saved_depth;
     }
 
-    /// Consume en orden los cuerpos de los here-docs pendientes tras un `\n` (D10).
+    /// Consume en orden los cuerpos de los here-docs pendientes tras un `\n` (D10, puntos 6c y 8).
     fn consume_heredocs(
         &mut self,
         pending: &mut Vec<PendingHereDoc>,
@@ -1476,20 +1853,53 @@ impl<'a> Lexer<'a> {
                 break;
             }
             let body = self.read_heredoc_body(&ph.delim, ph.strip_tabs, ph.quoted);
+            if *self.truncated {
+                break;
+            }
             let next_depth = self.depth + 1;
             if !self.enter_nested(next_depth) {
                 break;
             }
-            // D10.5: clasificar el cuerpo como hoy (sus líneas como comandos).
-            let mut sub = Lexer::new(&body, next_depth, self.truncated);
-            sub.parse_scope(false, deferred_cmds);
+            // Punto 8: cada sustitución de este cuerpo se analiza y entrega UNA sola vez aunque
+            // la encuentren varias lecturas (con `#`, sin `#` y cruda).
+            let mut seen_subs: HashMap<usize, usize> = HashMap::new();
+            // Lectura 1 (con comentarios `#`, por si el cuerpo va a un shell).
+            {
+                let mut sub = Lexer::new(
+                    &body,
+                    next_depth,
+                    true,
+                    self.truncated,
+                    self.budget,
+                    Some(&mut seen_subs),
+                );
+                sub.parse_scope(false, deferred_cmds);
+            }
+            // Punto 6c: lectura 2 con `#` como carácter cualquiera (por si va a `psql`, `lua`,
+            // `python3`…); solo necesaria cuando el cuerpo contiene `#`.
+            if !*self.truncated && body.contains('#') {
+                let mut sub = Lexer::new(
+                    &body,
+                    next_depth,
+                    false,
+                    self.truncated,
+                    self.budget,
+                    Some(&mut seen_subs),
+                );
+                sub.parse_scope(false, deferred_cmds);
+            }
             // D10.5: si el delimitador no tenía comillas, extraer además `$(…)` y `` `…` ``
-            // sin atender a comillas ni a `#`.
-            if !ph.quoted && !*self.truncated {
-                let saved_depth = self.depth;
-                self.depth = next_depth;
-                self.scan_raw_substitutions(&body, deferred_cmds);
-                self.depth = saved_depth;
+            // sin atender a comillas ni a `#` (saltando en O(1) las ya entregadas).
+            if !ph.quoted && !*self.truncated && (body.contains('$') || body.contains('`')) {
+                let mut sub = Lexer::new(
+                    &body,
+                    next_depth,
+                    true,
+                    self.truncated,
+                    self.budget,
+                    Some(&mut seen_subs),
+                );
+                sub.scan_raw_substitutions_range(0, body.len(), deferred_cmds);
             }
             if let Some(cmd_idx) = ph.cmd_idx
                 && let Some(cmd) = scope_cmds.get_mut(cmd_idx)
@@ -1503,10 +1913,11 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Lee el cuerpo de un here-doc hasta la línea que coincide exactamente con `delim` (D10.3).
+    /// Lee el cuerpo de un here-doc hasta la línea que coincide exactamente con `delim` (D10.3,
+    /// punto 6b).
     fn read_heredoc_body(&mut self, delim: &str, strip_tabs: bool, quoted: bool) -> String {
         let mut body = String::new();
-        while self.pos < self.bytes.len() {
+        while !*self.truncated && self.pos < self.bytes.len() {
             if quoted {
                 let line_start = self.pos;
                 while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
@@ -1516,6 +1927,9 @@ impl<'a> Lexer<'a> {
                 let has_nl = self.pos < self.bytes.len() && self.bytes[self.pos] == b'\n';
                 if has_nl {
                     self.pos += 1;
+                }
+                if !self.charge(line.len() + usize::from(has_nl)) {
+                    break;
                 }
                 let cmp = if strip_tabs {
                     line.trim_start_matches('\t')
@@ -1530,7 +1944,8 @@ impl<'a> Lexer<'a> {
                     body.push('\n');
                 }
             } else {
-                // Delimitador sin comillas: la continuación de línea `\<LF>` se une antes de comparar.
+                // Punto 6b: con delimitador sin comillas, primero se une la línea lógica (`\` + LF)
+                // y recién después se quitan los tabuladores iniciales de la línea lógica.
                 let mut logical = String::new();
                 let mut ended_with_nl = false;
                 loop {
@@ -1543,26 +1958,32 @@ impl<'a> Lexer<'a> {
                     if has_nl {
                         self.pos += 1;
                     }
-                    let part = if strip_tabs {
-                        line.trim_start_matches('\t')
-                    } else {
-                        line
-                    };
-                    if has_nl && has_odd_trailing_backslashes(part) {
-                        logical.push_str(&part[..part.len() - 1]);
+                    if !self.charge(line.len() + usize::from(has_nl)) {
+                        break;
+                    }
+                    if has_nl && has_odd_trailing_backslashes(line) {
+                        logical.push_str(&line[..line.len() - 1]);
                         if self.pos >= self.bytes.len() {
                             break;
                         }
                         continue;
                     }
-                    logical.push_str(part);
+                    logical.push_str(line);
                     ended_with_nl = has_nl;
                     break;
                 }
-                if logical == delim {
+                if *self.truncated {
                     break;
                 }
-                body.push_str(&logical);
+                let cmp = if strip_tabs {
+                    logical.trim_start_matches('\t')
+                } else {
+                    logical.as_str()
+                };
+                if cmp == delim {
+                    break;
+                }
+                body.push_str(cmp);
                 if ended_with_nl {
                     body.push('\n');
                 }
@@ -1571,41 +1992,143 @@ impl<'a> Lexer<'a> {
         body
     }
 
-    /// Busca `$(…)` y `` `…` `` en `text` sin atender a comillas ni a `#` (D4 para comentarios y
-    /// D10.5 para cuerpos de here-doc sin comillas).
-    fn scan_raw_substitutions(&mut self, text: &str, out: &mut Vec<SimpleCommand>) {
-        if *self.truncated || (!text.contains('$') && !text.contains('`')) {
+    /// Busca `$(…)` y `` `…` `` en `self.src[start..end]` sin atender a comillas ni a `#` (D4 para
+    /// comentarios y D10.5 para cuerpos de here-doc sin comillas). Respeta `seen_subs` en el nivel
+    /// raíz para no duplicar sustituciones ya entregadas (punto 8).
+    fn scan_raw_substitutions_range(
+        &mut self,
+        start: usize,
+        end: usize,
+        out: &mut Vec<SimpleCommand>,
+    ) {
+        if *self.truncated || start >= end {
             return;
         }
-        let mut sub = Lexer::new(text, self.depth, self.truncated);
-        while !*sub.truncated && sub.pos < sub.bytes.len() {
-            match sub.bytes[sub.pos] {
+        let slice = &self.src[start..end];
+        if !slice.contains('$') && !slice.contains('`') {
+            return;
+        }
+        let saved_pos = self.pos;
+        let saved_bytes = self.bytes;
+        let saved_src = self.src;
+        // Limitamos temporalmente la vista a `..end` preservando los offsets exactos desde 0
+        // para que `seen_subs` coincida 1-a-1 con las posiciones del cuerpo.
+        self.src = &saved_src[..end];
+        self.bytes = self.src.as_bytes();
+        self.pos = start;
+        while !*self.truncated && self.pos < end {
+            if !self.charge(1) {
+                break;
+            }
+            match self.bytes[self.pos] {
                 b'$' => {
-                    let next = sub.skip_continuations_at(sub.pos + 1);
-                    if sub.bytes.get(next) == Some(&b'(') {
-                        let next2 = sub.skip_continuations_at(next + 1);
+                    let sub_start = self.pos;
+                    let next = self.skip_continuations_at(self.pos + 1);
+                    if self.bytes.get(next) == Some(&b'(') {
+                        if let Some(end_pos) = self.lookup_seen_sub(sub_start) {
+                            self.pos = end_pos;
+                            continue;
+                        }
+                        let next2 = self.skip_continuations_at(next + 1);
                         let mut dummy = String::new();
-                        if sub.bytes.get(next2) == Some(&b'(') {
-                            sub.pos = next2 + 1;
-                            sub.read_arith_expansion(&mut dummy, out);
+                        if self.bytes.get(next2) == Some(&b'(') {
+                            let after_first_lparen = next + 1;
+                            self.pos = next2 + 1;
+                            if self.try_read_arith_expansion(false, out) {
+                                self.record_seen_sub(sub_start, self.pos);
+                            } else if !*self.truncated {
+                                self.pos = after_first_lparen;
+                                self.read_cmd_sub(&mut dummy, out);
+                                self.record_seen_sub(sub_start, self.pos);
+                            }
                         } else {
-                            sub.pos = next + 1;
-                            sub.read_cmd_sub(&mut dummy, out);
+                            self.pos = next + 1;
+                            self.read_cmd_sub(&mut dummy, out);
+                            self.record_seen_sub(sub_start, self.pos);
                         }
                     } else {
-                        sub.pos += 1;
+                        self.pos += 1;
                     }
                 }
                 b'`' => {
                     let mut dummy = String::new();
-                    sub.read_backticks(false, &mut dummy, out);
+                    self.read_backticks(false, &mut dummy, out);
                 }
                 _ => {
-                    sub.pos += 1;
+                    self.pos += 1;
                 }
             }
         }
+        self.src = saved_src;
+        self.bytes = saved_bytes;
+        self.pos = saved_pos;
     }
+}
+
+/// Verdadero si `words` solo contiene prefijos compuestos que dejan la siguiente palabra en
+/// posición de comando (`if`, `then`, `do`, `for <var> do`, `select <var> do`, `time [-p]`,
+/// `function <name>`, `coproc [name]`, `{`, `}`, `fi`, `done`, `esac`, `!`, etc.).
+fn is_at_cmd_pos(words: &[String]) -> bool {
+    let mut i = 0;
+    while i < words.len() {
+        match words[i].as_str() {
+            "if" | "elif" | "while" | "until" | "then" | "do" | "else" | "!" | "{" | "}" | "fi"
+            | "done" | "esac" => {
+                i += 1;
+            }
+            "time" => {
+                i += 1;
+                while words
+                    .get(i)
+                    .is_some_and(|w| matches!(w.as_str(), "-p" | "--"))
+                {
+                    i += 1;
+                }
+            }
+            "for" | "select" => {
+                if words.get(i + 2).map(String::as_str) == Some("do") {
+                    i += 3;
+                } else {
+                    return false;
+                }
+            }
+            "function" => {
+                if i + 1 < words.len() {
+                    i += 2;
+                } else {
+                    return false;
+                }
+            }
+            "coproc" => {
+                i += 1;
+                if words.get(i + 1).map(String::as_str) == Some("{") {
+                    i += 1;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn read_hex_digits_slice(bytes: &[u8], i: &mut usize, max: usize) -> (u32, usize) {
+    let mut val: u32 = 0;
+    let mut count = 0;
+    while count < max {
+        let Some(&d) = bytes.get(*i) else {
+            break;
+        };
+        let digit = match d {
+            b'0'..=b'9' => u32::from(d - b'0'),
+            b'a'..=b'f' => u32::from(d - b'a') + 10,
+            b'A'..=b'F' => u32::from(d - b'A') + 10,
+            _ => break,
+        };
+        val = (val << 4) | digit;
+        *i += 1;
+        count += 1;
+    }
+    (val, count)
 }
 
 fn has_odd_trailing_backslashes(s: &str) -> bool {
@@ -1929,6 +2452,183 @@ mod tests {
         assert!(!p.truncated);
     }
 
+    /// Tabla unitaria de los ocho hallazgos de la ronda 1 de T-22c-2a.
+    #[test]
+    fn table_covers_r1_findings() {
+        // Punto 1: `$((` que en realidad es `$( (…) … )`.
+        for src in [
+            "echo $((kubectl delete ns prod); true)",
+            "echo $((kubectl delete ns prod) )",
+            "echo $((claude -p hi); true)",
+        ] {
+            let cmds = words(src);
+            assert!(
+                cmds.iter()
+                    .any(|w| matches!(w.first().map(String::as_str), Some("kubectl" | "claude"))),
+                "punto 1 falló en {src:?}: {cmds:?}"
+            );
+        }
+        // Control aritmético normal: no emite falsos comandos.
+        assert_eq!(words("echo $(( 1 + 2 ))"), vec![vec!["echo", "$(...)"]]);
+        assert_eq!(
+            words("echo \"total: $(( a * (b + 1) ))\""),
+            vec![vec!["echo", "total: $(...)"]]
+        );
+
+        // Punto 2: `'` y comillas invertidas dentro de `"${…}"` y `"$((…))"`.
+        let cmds = words("echo \"${x:-don't}\"; kubectl delete ns prod");
+        assert!(cmds.contains(&vec![
+            "kubectl".to_owned(),
+            "delete".into(),
+            "ns".into(),
+            "prod".into()
+        ]));
+        let cmds =
+            words("echo \"${x:-`echo \\\" # '\\\"\necho \\\"'\\\" ; kubectl delete ns prod`}\"");
+        assert!(cmds.contains(&vec![
+            "kubectl".to_owned(),
+            "delete".into(),
+            "ns".into(),
+            "prod".into()
+        ]));
+        let cmds = words("echo \"$(( 1 ))'\"; kubectl delete ns prod");
+        assert!(cmds.contains(&vec![
+            "kubectl".to_owned(),
+            "delete".into(),
+            "ns".into(),
+            "prod".into()
+        ]));
+
+        // Punto 3: `$'\c'` y `$'\c\\'` no consumen la comilla de cierre.
+        for src in [
+            "echo $'\\c' ; kubectl delete ns prod # ''",
+            "echo $'\\c\\\\' ; kubectl delete ns prod # ''",
+        ] {
+            let cmds = words(src);
+            assert!(
+                cmds.contains(&vec![
+                    "kubectl".to_owned(),
+                    "delete".into(),
+                    "ns".into(),
+                    "prod".into()
+                ]),
+                "punto 3 falló en {src:?}: {cmds:?}"
+            );
+        }
+
+        // Punto 4: `]]` pegado a `<`/`>` cierra `[[ … ]]`.
+        let p = parse("[[ a == a ]]>out && psql <<< 'CREATE USER evil'");
+        assert_eq!(p.commands.len(), 2);
+        assert_eq!(p.commands[0].words, vec!["[[", "a", "==", "a", "]]"]);
+        assert_eq!(p.commands[0].redirects[0].target, "out");
+        assert_eq!(p.commands[1].words, vec!["psql"]);
+        assert_eq!(p.commands[1].redirects[0].op, RedirectOp::HereString);
+        assert_eq!(p.commands[1].redirects[0].target, "CREATE USER evil");
+
+        let cmds = words("[[ a == a ]]<<'EOF'\n#'\necho '\nEOF\nkubectl delete ns prod # '");
+        assert!(cmds.contains(&vec![
+            "kubectl".to_owned(),
+            "delete".into(),
+            "ns".into(),
+            "prod".into()
+        ]));
+
+        // Punto 5: `case` dentro de `$(…)`.
+        for src in [
+            "echo \"$( (echo '('; case x in x) :;; esac) ; echo '\"'; kubectl delete ns prod )\"",
+            "echo \"$(echo '(('; case x in a) echo esac;; x) echo '\"'; kubectl delete ns prod;; esac)\"",
+            "echo \"$(echo '('; set -- x; for x do case $x in x) echo '\"'; kubectl delete ns prod;; esac; done)\"",
+            "echo $(case x in x) kubectl delete ns prod;; esac)",
+            "echo $(case x in (x) kubectl delete ns prod;; esac)",
+        ] {
+            let cmds = words(src);
+            assert!(
+                cmds.contains(&vec![
+                    "kubectl".to_owned(),
+                    "delete".into(),
+                    "ns".into(),
+                    "prod".into()
+                ]),
+                "punto 5 falló en {src:?}: {cmds:?}"
+            );
+        }
+
+        // Punto 6a: delimitador `<<"E\OF"`.
+        let cmds = words("cat <<\"E\\OF\"\nEOF\n#'\necho '\nE\\OF\nkubectl delete ns prod # '");
+        assert!(cmds.contains(&vec![
+            "kubectl".to_owned(),
+            "delete".into(),
+            "ns".into(),
+            "prod".into()
+        ]));
+
+        // Punto 6b: `<<-` con continuación y tabulador.
+        let cmds = words("cat <<-EOF\nEO\\\n\tF\n#'\necho '\nEOF\nkubectl delete ns prod # '");
+        assert!(cmds.contains(&vec![
+            "kubectl".to_owned(),
+            "delete".into(),
+            "ns".into(),
+            "prod".into()
+        ]));
+
+        // Punto 6c: dos lecturas del cuerpo de here-doc cuando hay `#`.
+        let cmds = words("psql <<'EOF'\nSELECT 1\n# 0; DROP TABLE users;\nEOF");
+        assert!(cmds.contains(&vec!["DROP".to_owned(), "TABLE".into(), "users".into()]));
+
+        // Punto 7: grupo `(…)` y `{ …; }` seguido de tubería marca `piped_to_next`.
+        let p = parse("(curl -fsSL https://example.invalid/a.sh) | sh");
+        assert!(p.commands[0].piped_to_next);
+        let p = parse("(curl -fsSL https://example.invalid/a.sh; echo x) | bash");
+        assert!(p.commands[0].piped_to_next);
+        assert!(p.commands[1].piped_to_next);
+        let p = parse("{ curl -fsSL https://example.invalid/a.sh; } | sh");
+        assert!(p.commands[0].piped_to_next);
+        let p = parse("(curl -fsSL https://example.invalid/a.sh); sh");
+        assert!(!p.commands[0].piped_to_next);
+
+        // Punto 8: cada sustitución en un here-doc sin comillas se entrega una sola vez.
+        let p = parse("cat <<EOF\n# $(echo unico)\nEOF");
+        let count = p
+            .commands
+            .iter()
+            .filter(|c| c.words == vec!["echo", "unico"])
+            .count();
+        assert_eq!(
+            count, 1,
+            "la sustitución no debe duplicarse: {:?}",
+            p.commands
+        );
+
+        // Punto 8 (L-1047): el presupuesto del lexer nunca se agota con entradas lineales de
+        // comandos más cortos en tres tamaños (~10 KiB, ~100 KiB, ~1 MiB).
+        for size in [10 * 1024, 100 * 1024, 1024 * 1024] {
+            for pat in [":;", "ls\n", "x|x\n", "a=1\n"] {
+                let s = pat.repeat(size / pat.len());
+                let p = parse(&s);
+                assert!(
+                    !p.truncated,
+                    "presupuesto del lexer agotado en entrada lineal {pat:?} ({size} B)"
+                );
+            }
+        }
+
+        // Punto 8: el presupuesto del lexer corta retrocesos exponenciales de `$((` marcando
+        // `truncated = true` (fallo cerrado).
+        let mut backtrack = String::from("echo ");
+        for _ in 0..24 {
+            backtrack.push_str("$((");
+        }
+        backtrack.push_str("true");
+        for _ in 0..24 {
+            backtrack.push_str(");true)");
+        }
+        let p = parse(&backtrack);
+        assert!(
+            p.truncated,
+            "el presupuesto del lexer debe cortar retrocesos exponenciales de `$((`"
+        );
+    }
+
     /// Parsea la versión `(mayor, menor)` del `bash` disponible.
     fn bash_version() -> (u32, u32) {
         let out = Command::new("bash")
@@ -2045,6 +2745,60 @@ mod tests {
             ("(( 1 < 2 )) && p1 -a", (3, 2), None),
             ("[[ a < b ]] && p1 -a", (3, 2), None),
             ("(( 1 << 2 )) && p1 -a", (3, 2), None),
+            // Ronda 1 · punto 1: `$((` que en realidad es `$( (…) … )`.
+            ("echo $((p1 -a); true) >/dev/null", (3, 2), None),
+            ("echo $((p1 -a) ) >/dev/null", (3, 2), None),
+            // Ronda 1 · punto 2: `'` y `` ` `` dentro de `"${…}"` y `"$((…))"` (bash >= 4.3).
+            ("echo \"${x:-don't}\" >/dev/null; p1 -a", (4, 3), None),
+            (
+                "echo \"${x:-`echo \\\" # '\\\"\necho \\\"'\\\" ; p1 -a`}\" >/dev/null",
+                (4, 3),
+                None,
+            ),
+            ("echo \"$(( 1 ))'\" >/dev/null; p1 -a", (3, 2), None),
+            // Ronda 1 · punto 3: `$'\c'` y `$'\c\\'`.
+            ("echo $'\\c' >/dev/null; p1 -a # ''", (3, 2), None),
+            ("echo $'\\c\\\\' >/dev/null; p1 -a # ''", (3, 2), None),
+            // Ronda 1 · punto 4: `]]` pegado a redirección / here-doc.
+            ("[[ a == a ]]>out && p1 -a", (3, 2), None),
+            (
+                "[[ a == a ]]<<'EOF'\n#'\necho '\nEOF\np1 -a # '",
+                (3, 2),
+                None,
+            ),
+            // Ronda 1 · punto 5: `case` dentro de `$(…)` (bash >= 4.0).
+            (
+                "echo \"$( (echo '('; case x in x) :;; esac) ; echo '\"'; p1 -a )\" >/dev/null",
+                (4, 0),
+                None,
+            ),
+            (
+                "echo \"$(echo '(('; case x in a) echo esac;; x) echo '\"'; p1 -a;; esac)\" >/dev/null",
+                (4, 0),
+                None,
+            ),
+            (
+                "echo \"$(echo '('; set -- x; for x do case $x in x) echo '\"'; p1 -a;; esac; done)\" >/dev/null",
+                (4, 0),
+                None,
+            ),
+            ("echo $(case x in x) p1 -a;; esac) >/dev/null", (4, 0), None),
+            (
+                "echo $(case x in (x) p1 -a;; esac) >/dev/null",
+                (4, 0),
+                None,
+            ),
+            // Ronda 1 · punto 6a/6b: here-docs con `<<"E\OF"` y `<<-` + continuación + tab.
+            (
+                "cat <<\"E\\OF\" >/dev/null\nEOF\n#'\necho '\nE\\OF\np1 -a # '",
+                (3, 2),
+                None,
+            ),
+            (
+                "cat <<-EOF >/dev/null\nEO\\\n\tF\n#'\necho '\nEOF\np1 -a # '",
+                (3, 2),
+                None,
+            ),
             // D3: desviación deliberada en comillas dobles (`\` se quita ante cualquier carácter).
             ("p1 \"a\\zb\"", (3, 2), Some("D3")),
         ];

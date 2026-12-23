@@ -23,6 +23,9 @@ pub fn confirmation_target(
         ("Bash", Some(serde_json::Value::String(command))) => {
             let mut ctx = rules::ClassifyCtx::new(command.len());
             let parsed = shell::parse(command);
+            if parsed.truncated {
+                return None;
+            }
             parsed
                 .commands
                 .iter()
@@ -180,6 +183,20 @@ mod tests {
         assert_eq!(
             confirmation_target("Bash", &json!({}), &l).unwrap().len(),
             MAX_CONFIRM_CHARS
+        );
+    }
+
+    #[test]
+    fn truncated_lexer_returns_no_typed_confirmation() {
+        let deep = format!(
+            "{}kubectl delete namespace prod{}",
+            "$(".repeat(shell::MAX_DEPTH + 1),
+            ")".repeat(shell::MAX_DEPTH + 1)
+        );
+        let c = crate::Classifier::classify_text(&deep);
+        assert_eq!(
+            confirmation_target("Bash", &json!({ "command": deep }), &c),
+            None
         );
     }
 }

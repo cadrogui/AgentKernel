@@ -240,6 +240,11 @@ fn check_single_reading(
             if !r.is_fd_dup() && !r.target.is_empty() {
                 unknown_text.push(r.target.clone());
             }
+            if let Some(hd) = &r.heredoc
+                && !hd.body.is_empty()
+            {
+                unknown_text.push(hd.body.clone());
+            }
         }
     }
     None
@@ -474,7 +479,7 @@ fn download_and_execute(command: &str, parsed: &Parsed) -> Option<String> {
             return Some(ENV_SPLIT_EXHAUSTED_REASON.to_owned());
         }
         stage_progs.push(progs);
-        if !matches!(cmd.terminator, Terminator::Pipe | Terminator::PipeAnd) {
+        if !cmd.piped_to_next && !matches!(cmd.terminator, Terminator::Pipe | Terminator::PipeAnd) {
             if let Some(first_download) = stage_progs
                 .iter()
                 .position(|progs| progs.iter().any(|p| DOWNLOADERS.contains(&p.as_str())))

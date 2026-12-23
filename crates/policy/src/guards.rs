@@ -542,10 +542,21 @@ fn nested_cli_text_nested(
     nested_cli_text(src, depth + 1, allow_arg_rule, ctx)
 }
 
+fn redirects_contain_claude_ci(redirects: &[Redirect]) -> bool {
+    redirects.iter().any(|r| {
+        (!r.is_fd_dup() && contains_claude_ci(&r.target))
+            || r.heredoc
+                .as_ref()
+                .is_some_and(|hd| contains_claude_ci(&hd.body))
+    })
+}
+
 /// Desciende a `nested_cli_simple` o falla cerrado al alcanzar `MAX_NESTED_DEPTH` si las palabras
-/// restantes mencionan `claude` (sin distinguir mayúsculas).
+/// o redirecciones restantes mencionan `claude` (sin distinguir mayúsculas).
+#[allow(clippy::too_many_arguments)]
 fn nested_cli_simple_nested(
     words: &[String],
+    redirects: &[Redirect],
     depth: usize,
     allow_arg_rule: bool,
     check_local_assigns: bool,
@@ -553,10 +564,11 @@ fn nested_cli_simple_nested(
     ctx: &mut ScanCtx<'_>,
 ) -> bool {
     if depth >= MAX_NESTED_DEPTH {
-        return words_contain_claude_ci(words);
+        return words_contain_claude_ci(words) || redirects_contain_claude_ci(redirects);
     }
     nested_cli_simple(
         words,
+        redirects,
         depth + 1,
         allow_arg_rule,
         check_local_assigns,
@@ -565,8 +577,10 @@ fn nested_cli_simple_nested(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn nested_cli_simple(
     words: &[String],
+    redirects: &[Redirect],
     depth: usize,
     allow_arg_rule: bool,
     check_local_assigns: bool,
@@ -574,13 +588,17 @@ fn nested_cli_simple(
     ctx: &mut ScanCtx<'_>,
 ) -> bool {
     let assign_scope = assigns.scope_id();
-    if ctx.is_safe_simple(
-        words,
-        depth,
-        allow_arg_rule,
-        check_local_assigns,
-        assign_scope,
-    ) {
+    // L-1048: `safe_simple` no incluye `redirects` en su clave; con redirecciones no se consulta
+    // ni se llena.
+    if redirects.is_empty()
+        && ctx.is_safe_simple(
+            words,
+            depth,
+            allow_arg_rule,
+            check_local_assigns,
+            assign_scope,
+        )
+    {
         return false;
     }
     if !ctx.consume(2usize.saturating_add(words_byte_len(words))) {
@@ -597,7 +615,7 @@ fn nested_cli_simple(
             let mask = non_path_word_mask(w, detail.words);
             if nested_cli_simple_prepared(
                 w,
-                &[],
+                redirects,
                 &detail,
                 &mask,
                 depth,
@@ -619,7 +637,7 @@ fn nested_cli_simple(
             return true;
         }
     }
-    if (ctx.left_cwd, ctx.saw_claude) == state_before {
+    if redirects.is_empty() && (ctx.left_cwd, ctx.saw_claude) == state_before {
         ctx.mark_safe_simple(
             words,
             depth,
@@ -708,7 +726,8 @@ fn nested_cli_simple_prepared(
                 RtkCommand::ReadOnly | RtkCommand::Other => return false,
                 RtkCommand::Exec(inner) => {
                     if cur_depth >= MAX_NESTED_DEPTH {
-                        return inner.iter().any(|w| contains_claude_ci(w));
+                        return inner.iter().any(|w| contains_claude_ci(w))
+                            || redirects_contain_claude_ci(redirects);
                     }
                     cur_depth += 1;
                     if inner
@@ -721,6 +740,7 @@ fn nested_cli_simple_prepared(
                     let offset = unwrapped.len() - inner.len();
                     return nested_cli_simple(
                         &unwrapped[offset..],
+                        redirects,
                         cur_depth,
                         allow_arg_rule,
                         true,
@@ -743,6 +763,7 @@ fn nested_cli_simple_prepared(
                 let offset = unwrapped.len() - inner.len();
                 nested_cli_simple_nested(
                     &unwrapped[offset..],
+                    redirects,
                     depth,
                     allow_arg_rule,
                     true,
@@ -798,12 +819,14 @@ fn nested_cli_simple_prepared(
         {
             return true;
         }
-        // D2.2: here-string hacia un intérprete (`python3 <<< "..."`).
-        if redirects
-            .iter()
-            .filter(|r| r.op == RedirectOp::HereString)
-            .any(|r| opaque_hits_claude(&r.target, depth, true, ctx))
-        {
+        // D2.2 y punto 6c: here-string y cuerpo de here-doc hacia un intérprete (`python3 <<< "..."`,
+        // `lua <<'EOF' ...`).
+        if redirects.iter().any(|r| {
+            (r.op == RedirectOp::HereString && opaque_hits_claude(&r.target, depth, true, ctx))
+                || r.heredoc
+                    .as_ref()
+                    .is_some_and(|hd| opaque_hits_claude(&hd.body, depth, true, ctx))
+        }) {
             return true;
         }
         // Los intérpretes corren un archivo o un módulo, no un binario del PATH: quedan exentos
@@ -820,7 +843,7 @@ fn nested_cli_simple_prepared(
             .iter()
             .any(|text| opaque_hits_claude(text, depth, false, ctx));
     } else if program == "find" {
-        return find_exec_hits_claude(&args, depth, assigns, ctx);
+        return find_exec_hits_claude(&args, redirects, depth, assigns, ctx);
     } else if program == "tar" {
         return tar_exec_commands(&args)
             .into_iter()
@@ -1522,6 +1545,7 @@ fn opaque_hits_claude(
 
 fn find_exec_hits_claude(
     args: &[&str],
+    redirects: &[Redirect],
     depth: usize,
     assigns: &mut AssignIndex<'_>,
     ctx: &mut ScanCtx<'_>,
@@ -1538,7 +1562,7 @@ fn find_exec_hits_claude(
                 j += 1;
             }
             if !inner.is_empty()
-                && nested_cli_simple_nested(&inner, depth, true, true, assigns, ctx)
+                && nested_cli_simple_nested(&inner, redirects, depth, true, true, assigns, ctx)
             {
                 return true;
             }

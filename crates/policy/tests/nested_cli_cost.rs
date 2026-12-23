@@ -1179,3 +1179,91 @@ fn t22c2a_lexer_cost_and_depth_limits_stay_linear() {
         HostVerdict::Allow,
     );
 }
+
+/// T-22c-2a ronda 1 (punto 8): las cinco filas de costo de here-docs (cola lineal + sustituciones
+/// sin duplicación + presupuesto propio del lexer sin falsos positivos en entradas lineales).
+#[test]
+fn t22c2a_r1_heredoc_queue_and_nesting_cost() {
+    use ak_policy::host_guard::HostVerdict;
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+
+    // Fila 1: `<<a;` repetido 60 000 veces en una línea (240 KB).
+    let hd_60k = "<<a;".repeat(60_000);
+    assert_linear_matches_main(
+        &engine,
+        "<<a; x60k (240KB)",
+        &hd_60k,
+        MAX_EVAL_DURATION,
+        RiskClass::R2,
+        RiskReason::Unknown,
+        Verdict::Allow,
+        HostVerdict::Allow,
+    );
+
+    // Fila 2: `<<a;` repetido 240 000 veces en una línea (960 KB; ~1 MiB → tope DEADLINE).
+    let hd_240k = "<<a;".repeat(240_000);
+    assert_linear_matches_main(
+        &engine,
+        "<<a; x240k (960KB)",
+        &hd_240k,
+        DEADLINE,
+        RiskClass::R2,
+        RiskReason::Unknown,
+        Verdict::Allow,
+        HostVerdict::Allow,
+    );
+
+    // Fila 3: `cat <<a; ` repetido 60 000 veces (540 KB; >100 KiB → tope DEADLINE).
+    let cat_hd_60k = "cat <<a; ".repeat(60_000);
+    assert_linear_matches_main(
+        &engine,
+        "cat <<a; x60k (540KB)",
+        &cat_hd_60k,
+        DEADLINE,
+        RiskClass::R2,
+        RiskReason::Unknown,
+        Verdict::Allow,
+        HostVerdict::Allow,
+    );
+
+    // Constructor de here-docs sin comillas anidados (igual que `t22c2a-cost-probe.py`).
+    let build_nested = |levels: usize, payload_len: usize| -> String {
+        let mut text = String::from("echo ");
+        for k in 0..levels {
+            text.push_str(&format!("$(cat <<E{k}\n"));
+        }
+        text.push_str("$(echo ");
+        text.extend(std::iter::repeat_n('a', payload_len));
+        text.push_str(")\n");
+        for k in (0..levels).rev() {
+            text.push_str(&format!("E{k}\n)\n"));
+        }
+        text
+    };
+
+    // Fila 4: 12 here-docs sin comillas anidados con carga de 100 KB.
+    let nested_12_100k = build_nested(12, 100_000);
+    assert_linear_matches_main(
+        &engine,
+        "12 nested heredocs 100KB",
+        &nested_12_100k,
+        MAX_EVAL_DURATION,
+        RiskClass::R2,
+        RiskReason::Unknown,
+        Verdict::Allow,
+        HostVerdict::Allow,
+    );
+
+    // Fila 5: 8 here-docs sin comillas anidados con carga de 1 KB -> debe seguir en R2 (no R3).
+    let nested_8_1k = build_nested(8, 1_000);
+    assert_linear_matches_main(
+        &engine,
+        "8 nested heredocs 1KB",
+        &nested_8_1k,
+        MAX_EVAL_DURATION,
+        RiskClass::R2,
+        RiskReason::Unknown,
+        Verdict::Allow,
+        HostVerdict::Allow,
+    );
+}

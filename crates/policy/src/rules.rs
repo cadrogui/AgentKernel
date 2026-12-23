@@ -719,17 +719,14 @@ pub(crate) fn classify_parsed_ctx(
             let mut readings: Vec<(&[String], &[Redirect], Unwrapped<'_>)> =
                 Vec::with_capacity(cmds.len());
             let mut exhausted_floor: Option<C> = None;
+            let mut has_redirect_only = false;
             for (cmd, norm) in cmds.iter().zip(&norms) {
                 let raw = cmd.words.as_slice();
                 let redirects = cmd.redirects.as_slice();
                 let heredoc_floor = cmd.has_heredoc();
                 if raw.is_empty() && !redirects.is_empty() {
                     // Comando que es solo redirecciones (`> prod.db`): R2 `unknown` como en `main`.
-                    let fail = C::unknown(fallback_subject);
-                    exhausted_floor = Some(match exhausted_floor {
-                        Some(prev) => prev.max(fail),
-                        None => fail,
-                    });
+                    has_redirect_only = true;
                     continue;
                 }
                 let any_expanded = !norm.expanded.is_empty();
@@ -783,6 +780,9 @@ pub(crate) fn classify_parsed_ctx(
                 }
             }
             let mut base = base.unwrap_or_else(|| C::unknown(fallback_subject));
+            if has_redirect_only {
+                base = base.max(C::unknown(fallback_subject));
+            }
             if let Some(fail) = exhausted_floor {
                 base = base.max(fail);
             }
@@ -807,10 +807,6 @@ pub(crate) fn classify_parsed_ctx(
             }
         },
     )
-}
-
-pub(crate) fn classify_simple_ctx(words: &[String], ctx: &mut ClassifyCtx) -> C {
-    classify_command_ctx(words, &[], ctx)
 }
 
 pub(crate) fn classify_command_ctx(
@@ -1011,7 +1007,7 @@ fn classify_unwrapped(
                             continue;
                         }
                         let offset = args.len() - inner.len();
-                        return floor(classify_simple_ctx(&rest[offset..], ctx));
+                        return floor(classify_command_ctx(&rest[offset..], redirects, ctx));
                     }
                     RtkCommand::Shell(cmd) => return floor(nested(cmd, subject, ctx)),
                     RtkCommand::Other => return C::unknown(subject),
@@ -1021,7 +1017,8 @@ fn classify_unwrapped(
         "flock" => match unwrap_flock(&args) {
             FlockCommand::Exec(inner) => {
                 let offset = args.len() - inner.len();
-                return classify_simple_ctx(&rest[offset..], ctx).max(C::unknown(subject));
+                return classify_command_ctx(&rest[offset..], redirects, ctx)
+                    .max(C::unknown(subject));
             }
             FlockCommand::Shell(cmd) => return nested(cmd, subject, ctx).max(C::unknown(subject)),
             FlockCommand::None => None,
@@ -1101,14 +1098,16 @@ fn classify_unwrapped(
             // `kubectl exec|run|debug ... -- comando`: se clasifica el comando (C5).
             let rule = from_rule(kubectl(&args), subject);
             return match args.iter().position(|a| *a == "--") {
-                Some(i) if i + 1 < args.len() => rule.max(classify_simple_ctx(&rest[i + 1..], ctx)),
+                Some(i) if i + 1 < args.len() => {
+                    rule.max(classify_command_ctx(&rest[i + 1..], redirects, ctx))
+                }
                 _ => rule,
             };
         }
         "docker" | "podman" | "nerdctl"
             if matches!(docker_sub(&args), Some("run" | "exec" | "create")) =>
         {
-            return container_command(&args, subject, ctx);
+            return container_command(&args, redirects, subject, ctx);
         }
         "awk" | "gawk" | "mawk" | "nawk" | "busybox-awk" => return awk(&args, subject, ctx),
         "aws" => aws(&args),
@@ -1124,7 +1123,7 @@ fn classify_unwrapped(
         "redis-cli" => redis(&args),
         "curl" => curl(&args),
         "rm" => rm(&args),
-        "find" => return find(&args, subject, ctx),
+        "find" => return find(&args, redirects, subject, ctx),
         "sed" | "gsed" => return sed(&args, subject, ctx),
         p if READ_ONLY.contains(&p) => Some((R0, ReadOnly)),
         p if LOCAL_WRITE.contains(&p) => Some((R1, Reversible)),
@@ -3613,7 +3612,7 @@ fn rm(args: &[&str]) -> Rule {
     })
 }
 
-fn find(args: &[&str], subject: &str, ctx: &mut ClassifyCtx) -> C {
+fn find(args: &[&str], redirects: &[Redirect], subject: &str, ctx: &mut ClassifyCtx) -> C {
     let roots: Vec<&str> = args
         .iter()
         .take_while(|a| !a.starts_with('-') && **a != "(" && **a != "!")
@@ -3642,16 +3641,16 @@ fn find(args: &[&str], subject: &str, ctx: &mut ClassifyCtx) -> C {
                 .filter(|a| **a != "{}")
                 .map(|a| (*a).to_owned())
                 .collect();
-            classify_simple_ctx(&inner, ctx).max(C::new(R0, ReadOnly, subject))
+            classify_command_ctx(&inner, redirects, ctx).max(C::new(R0, ReadOnly, subject))
         }
         None => C::new(R0, ReadOnly, subject),
     }
 }
 
 /// Un comando ya partido en palabras (sin volver a unir y perder las comillas).
-fn words_of(words: &[&str], ctx: &mut ClassifyCtx) -> C {
+fn words_of(words: &[&str], redirects: &[Redirect], ctx: &mut ClassifyCtx) -> C {
     let owned: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
-    classify_simple_ctx(&owned, ctx)
+    classify_command_ctx(&owned, redirects, ctx)
 }
 
 fn from_rule(rule: Rule, subject: &str) -> C {
@@ -3941,7 +3940,12 @@ fn docker_sub<'a>(args: &[&'a str]) -> Option<&'a str> {
 /// `docker|podman run|create|exec`: se clasifica el comando que corre adentro (C4). Con la
 /// imagen se adivina el entrypoint (`amazon/aws-cli` → `aws`). Sin comando, R2 `unknown`.
 /// Montar el host o correr privilegiado es escapar del contenedor: R3.
-fn container_command(args: &[&str], subject: &str, ctx: &mut ClassifyCtx) -> C {
+fn container_command(
+    args: &[&str],
+    redirects: &[Redirect],
+    subject: &str,
+    ctx: &mut ClassifyCtx,
+) -> C {
     let sub_at = args
         .iter()
         .position(|a| matches!(*a, "run" | "exec" | "create"))
@@ -3986,18 +3990,18 @@ fn container_command(args: &[&str], subject: &str, ctx: &mut ClassifyCtx) -> C {
     if let Some(entry) = &entrypoint {
         let mut words = vec![entry.as_str()];
         words.extend(&command);
-        worst = worst.max(words_of(&words, ctx));
+        worst = worst.max(words_of(&words, redirects, ctx));
     } else if command.is_empty() {
         return worst.max(C::unknown(subject));
     } else {
-        worst = worst.max(words_of(&command, ctx));
+        worst = worst.max(words_of(&command, redirects, ctx));
         if sub != "exec" {
             let image = target.rsplit('/').next().unwrap_or(target);
             let image = image.split([':', '@']).next().unwrap_or(image);
             let guess = image.strip_suffix("-cli").unwrap_or(image);
             let mut words = vec![guess];
             words.extend(&command);
-            let guessed = words_of(&words, ctx);
+            let guessed = words_of(&words, redirects, ctx);
             // Solo si la imagen nombra un programa conocido (`aws-cli` → `aws`).
             if !guessed.unknown {
                 worst = worst.max(guessed);

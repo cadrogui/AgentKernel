@@ -2220,3 +2220,29 @@ deny = false
 tool = "Bash"
 input = { command = "cargo test 2>&1 | grep -i claude" }
 deny = false
+
+# T-22c-2a ronda 1: hallazgos 1, 6c y 7.
+[[case]]
+tool = "Bash"
+input = { command = "echo $((claude -p hi); true)" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "lua <<'EOF'\nif #arg >= 0 then os.execute(\"claude -p hi\") end\nEOF" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "rtk bash <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "flock /tmp/l bash <<< 'claude -p hi'" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "find . -maxdepth 0 -exec bash <<< 'claude -p hi' \\;" }
+deny = true
