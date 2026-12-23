@@ -1947,5 +1947,67 @@ class = "R2"
 reason = "unknown"
 unknown = true
 
+# --- T-22b ronda 4 (A): dos lecturas de env -S, partidor propio, env -, tope cerrado -------
+
+[[case]]
+command = 'env -S "FOO=a;true" kubectl delete ns prod'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = """env -S 'kubectl\\_delete\\_ns\\_prod'"""
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env -S -i -S -i -S -i -S -i -S -i -S -i -S -i -S -i -S "bash" -c "kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env -S -i -S -i -S -i -S -i -S -i -S -i -S -i -S -i -S "echo hi"'
+class = "R3"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = 'env - -S "bash" -c "kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'command -v env -S "bash" -c "kubectl delete ns prod"'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env -S "FOO=a;true" rm -rf /'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env -S "echo aws iam create-user --user-name x" | sh'
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = 'env -S "echo DROP TABLE users" | psql $DB'
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'env -S "echo ok"'
+class = "R2"
+reason = "unknown"
+unknown = true
+
 
 
