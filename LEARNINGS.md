@@ -2708,3 +2708,21 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: cualquier bucle en `crates/policy` que acumule redirecciones, argumentos o entradas derivadas con deduplicación y tope de presupuesto.
 - Aplicaciones: 1 (T-22c-2b-1 ronda 2: `with_piped_stdin_in_place` y `MIN_SYNTHETIC_REDIRECT_COST = 16` en `crates/policy/src/shell.rs`)
 
+
+### L-1063 · Separar el tope de bytes del tope de cantidad en colecciones sintéticas · 2026-12-23 · estado: ACTIVA
+- Síntoma: tras L-1062 (`max(largo, 16)` contra `4 * input_bytes + 4096`), tuberías corrientes de cinco etapas con un cuerpo de 5 KB (`cat <<EOF | a | b | c | d | e` y `echo '<5 KB>' | a | b | c | d | e`) superaban el tope y fallaban cerrado (`R3`/`deny`/`DENY`).
+- Causa raíz: mezclar la cota de memoria total con la cota de cantidad de elementos bajo un único presupuesto estrecho (`4 * input_bytes + 4096`) obliga a elegir entre tolerar muchas etapas sobre un texto mediano o frenar millones de elementos de 1 byte.
+- Regla: acotar por separado los bytes reales (`16 * input_bytes + 4096`) y la cantidad de elementos (`input_bytes / 2 + 256`), sin inflar el largo con un piso mínimo; al superar cualquiera de los dos, cortar y fallar cerrado.
+- Trigger: cualquier presupuesto de colecciones sintéticas en `crates/policy` que deba acotar tanto memoria como cardinalidad.
+- Aplicaciones: 1 (T-22c-2b-1 ronda 4: `with_piped_stdin_in_place` en `crates/policy/src/shell.rs`)
+
+
+### L-1064 · Acotar multiplicaciones `K × L` antes de clonar y separar entrada de salida en etapas con grupos · 2026-12-23 · estado: ACTIVA
+- Síntoma: en T-22c-2b-1 ronda 5, (1) un grupo de 32 `echo` hacia `tee` o `sort` fallaba cerrado porque `with_piped_stdin_in_place` usaba una sola lista `flowing` y entregaba a cada hermano los textos de los anteriores (`M²/2` redirecciones sintéticas, además de contaminar `{ echo '…'; sh; } | cat`); (2) `eval '<50 000 :;>' <<< '<20 KB>'` y su versión por tubería clonaban `inherited_redirects` sobre cada uno de los `K` comandos internos, consumiendo ~1,1 GB y hasta 26 s (ya presente en `main` con here-string real).
+- Causa raíz: (1) mezclar lo que entra por tubería a una etapa con lo que producen sus comandos internos confunde el flujo entre etapas con el flujo entre hermanos separados por `;`/salto de línea; (2) propagar redirecciones heredadas con `extend_from_slice` por comando sin verificar el producto `comandos × bytes_heredados` antes de clonar convierte una entrada lineal en asignación cuadrática de memoria.
+- Regla: (1) en `with_piped_stdin_in_place`, mantener `incoming` (lo único que se adjunta) separado de `staged` (lo que producen los productores de la etapa actual) y promover `staged` solo al cruzar la tubería hacia la etapa siguiente; (2) antes de clonar redirecciones heredadas sobre los comandos internos de `nested_with_redirects`, `nested_cli_text_with_redirects` y `cloud_tool_in_text`, verificar `comandos × (bytes_heredados + 32 × cantidad) ≤ 64 × input_bytes + 1 MiB` y fallar cerrado sin clonar si se supera.
+- Trigger: cualquier propagación de redirecciones heredadas o de entrada por tubería sobre grupos o comandos anidados en `crates/policy`.
+- Aplicaciones: 1 (T-22c-2b-1 ronda 6: `with_piped_stdin_in_place` e `inherited_redirects_exceed_cap` en `crates/policy/src/{shell,rules,guards,host_guard}.rs`)
+
+
+
