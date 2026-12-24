@@ -2690,7 +2690,7 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Causa raíz: el vocabulario mezclaba todo tipo de fragmentos (`$`, `<`, `#`, `|`), así que casi ningún texto caía en la región angosta donde el atajo se activa. El resultado "0 violaciones" medía la región que el generador visitaba, no la que el cambio había agregado.
 - Regla: por cada atajo, caché o condición que saltee una revisión, el coordinador agrega a su comparación al azar un modo cuyo vocabulario cae **dentro** de la región que esa condición acepta, y antes de dar por buena la herramienta comprueba que encuentra un defecto conocido (o uno plantado). La lectura atenta de una segunda mirada no se reemplaza por más textos al azar.
 - Trigger: una rama que agrega un atajo de costo o una condición de equivalencia en `crates/policy`; un "0 violaciones" de una herramienta que nunca encontró nada.
-- Aplicaciones: 1 (T-22c-2a ronda 5: modos `AK_FUZZ_PLAIN=1` y `=2` de `t22c2a-fuzz.py`)
+- Aplicaciones: 2 (T-22c-2a ronda 5: modos `AK_FUZZ_PLAIN=1` y `=2` de `t22c2a-fuzz.py`; T-22c-2b-1 ronda 2: modo `AK_FUZZ_PLAIN=3`, plantillas productor | filtro | consumidor, porque la concatenación al azar armaba 3 tuberías válidas en 6000 textos)
 
 
 ### L-1061 · Un dato que llega por la entrada estándar solo es código si el consumidor lee su programa de ahí · 2026-12-23 · estado: ACTIVA
@@ -2724,5 +2724,23 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: cualquier propagación de redirecciones heredadas o de entrada por tubería sobre grupos o comandos anidados en `crates/policy`.
 - Aplicaciones: 1 (T-22c-2b-1 ronda 6: `with_piped_stdin_in_place` e `inherited_redirects_exceed_cap` en `crates/policy/src/{shell,rules,guards,host_guard}.rs`)
 
+### L-1065 · Un encargo que prescribe la transformación exacta de un dato hay que probarlo con dos líneas, no con una · 2026-12-24 · estado: ACTIVA
+- Síntoma: en la ronda 2 de T-22c-2b-1 el coordinador prescribió que el `\n` del formato de `printf` se reemplazara por un espacio. El implementador lo hizo tal cual y `printf 'echo ok\nkubectl delete ns prod\n' | sh` quedó en R2: los dos comandos se leían como uno solo (`echo ok kubectl delete ns prod`).
+- Causa raíz: el coordinador pensó la regla con ejemplos de una sola línea, donde espacio y salto dan lo mismo, y la escribió como instrucción en vez de como resultado esperado.
+- Regla: en un encargo, lo que se le pide a un texto se escribe como tabla de entradas y resultados, no como "reemplazá X por Y"; y la tabla lleva siempre un caso con dos comandos separados por el carácter en cuestión. Si igual hace falta prescribir la transformación, el coordinador la prueba antes a mano contra ese caso.
+- Trigger: un encargo que dice cómo normalizar, unir o partir texto (saltos de línea, comillas, separadores) antes de evaluarlo.
+- Aplicaciones: 1 (T-22c-2b-1 ronda 3)
 
+### L-1066 · Un tope que al pasarse niega tiene que medirse primero contra el uso corriente más grande, no contra el ataque · 2026-12-24 · estado: ACTIVA
+- Síntoma: en T-22c-2b-1 el coordinador aceptó dos topes que fallaban cerrado y negaban comandos corrientes: uno de bytes que rechazaba `cat <<EOF | a | b | c | d | e` con 5 KB (ronda 3) y uno de cantidad que rechazaba un grupo con 25 tuberías internas hacia `sort` (ronda 6). Los dos pasaron la suite y las sondas.
+- Causa raíz: los topes se dimensionaron mirando la entrada hostil que querían frenar. Las sondas de costo solo tenían entradas hostiles; no había filas de uso corriente grande que tuvieran que dar lo mismo que `main`.
+- Regla: todo tope nuevo entra con dos grupos de filas en la sonda de costo: las hostiles, que tienen que terminar rápido, y las corrientes grandes ("NO AGOTA", "NO TRUNCA", "NO NIEGA": here-doc largo por muchas etapas, grupos de cientos de comandos, scripts de miles de líneas), que tienen que dar exactamente lo de `main`. Y si lo que el tope protege es una lectura aproximada o adicional, al pasarlo esa lectura se descarta en vez de negar; solo los topes de memoria fallan cerrado.
+- Trigger: un encargo o una entrega que agrega un tope, un presupuesto o un "falla cerrado" en `crates/policy`.
+- Aplicaciones: 3 (T-22c-2b-1 rondas 4, 7 y 9)
 
+### L-1067 · Adjuntar datos a algo que se evalúa muchas veces crea una dimensión de costo nueva: se le pone un presupuesto único desde el diseño · 2026-12-24 · estado: ACTIVA
+- Síntoma: T-22c-2b-1 necesitó cinco rondas (de la 5 a la 9) solo por costo. Cada ronda acotó un sitio (copia de redirecciones heredadas, trabajo de generación por llamada, cobro en la guarda del host) y la segunda mirada siguiente encontró otro producto sin cobrar: hasta 20 s en release con 555 KB. Además se descubrió que `main` ya tenía el mismo defecto desde T-22c-2a (`eval` con 50 000 comandos y un `<<<` de 20 KB: 1,1 GB y 26 s), que el coordinador no vio al validar esa tarea.
+- Causa raíz: los presupuestos de T-22c-1 cobran por las palabras de cada comando evaluado. Al adjuntar redirecciones (heredadas o sintéticas) a los comandos apareció un producto nuevo, evaluaciones × tamaño de las redirecciones, que ningún presupuesto cubría, y el coordinador lo trató como una serie de casos sueltos. Sus sondas de costo no cruzaban "muchos comandos internos" con "un dato grande adjunto" ni medían memoria.
+- Regla: cuando un cambio hace que un dato viaje pegado a una unidad que se evalúa repetidamente, el encargo de diseño pide (a) un presupuesto único para ese producto, cobrado en la entrada de toda función que recibe el dato, y (b) qué pasa al agotarlo. La sonda de costo del coordinador cruza siempre N grande × dato grande y mide memoria además de tiempo (`/usr/bin/time -l`), con binarios de release para el criterio y de depuración para el corte de 5 s. A la segunda ronda seguida con un hallazgo de la misma familia, el coordinador deja de tapar sitios y pide la regla general.
+- Trigger: propagación de redirecciones, entorno o contexto a comandos anidados; una segunda mirada que trae por segunda vez "comandos × algo sin cobrar".
+- Aplicaciones: 1 (T-22c-2b-1 ronda 9: presupuesto de recorrido de redirecciones que descarta la tercera lectura)
