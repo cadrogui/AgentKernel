@@ -12,12 +12,10 @@ use ak_telemetry::Secret;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-/// Reintentos ante 429 dentro de una misma llamada, cada uno tras el `retry_after` que pide
-/// Telegram.
-pub const MAX_RATE_LIMIT_RETRIES: u32 = 5;
-/// Un `retry_after` más largo no se espera dentro de la llamada: el error es transitorio y el
-/// evento se reintenta en la vuelta siguiente del adaptador.
-pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
+/// Tope de tiempo por pedido HTTP a la Bot API (≤ 10 s, RH-12). Sin reintento inline ante 429:
+/// todo 429 vuelve enseguida como [`TelegramError::RateLimited`] para que el canal fije
+/// `not_before`, así cada llamada de [`Bot`] tarda como mucho `HTTP_TIMEOUT` (10 s).
+pub const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Tope de `text` de la Bot API, en unidades UTF-16.
 pub const MAX_TEXT: usize = 4096;
 
@@ -29,21 +27,25 @@ pub enum TelegramError {
     Transport(String),
     #[error("telegram pidió esperar {retry_after} s (429)")]
     RateLimited { retry_after: u64 },
+    #[error("envío diferido por presupuesto de tiempo; continúa en la próxima vuelta")]
+    Deferred,
     #[error("telegram: {status} {description}")]
     Api { status: u16, description: String },
     #[error("telegram: respuesta inesperada: {0}")]
     Decode(String),
+    #[error("aviso descartado tras {attempts} intentos fallidos en todos los chats")]
+    Exhausted { attempts: u32 },
 }
 
 impl TelegramError {
     /// Transitorio: el aviso se reintenta. Un 4xx (chat inexistente, bot bloqueado) es
     /// permanente para ese chat. Una respuesta 200 que no se entiende también: el mensaje pudo
-    /// haber salido y reintentarlo lo duplicaría.
+    /// haber salido y reintentarlo lo duplicaría. `Exhausted` es permanente para avanzar el cursor.
     pub fn is_transient(&self) -> bool {
         match self {
-            Self::Transport(_) | Self::RateLimited { .. } => true,
+            Self::Transport(_) | Self::RateLimited { .. } | Self::Deferred => true,
             Self::Api { status, .. } => *status >= 500,
-            Self::Decode(_) => false,
+            Self::Decode(_) | Self::Exhausted { .. } => false,
         }
     }
 
@@ -83,7 +85,7 @@ pub struct Bot {
 impl Bot {
     pub fn new(base: &str, token: Secret<String>) -> Result<Self, TelegramError> {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
+            .timeout(HTTP_TIMEOUT)
             // Una redirección mandaría la ruta con el token a otro destino.
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -136,25 +138,9 @@ impl Bot {
         }
     }
 
-    /// Una llamada, reintentada ante 429 tras el `retry_after` pedido (criterio de E7-S6).
+    /// Una sola llamada HTTP a la Bot API, sin esperas internas: cualquier 429 vuelve enseguida
+    /// como `RateLimited` para que el canal fije `not_before` sin bloquear el sondeo.
     async fn call(&self, method: &str, body: &Value) -> Result<Value, TelegramError> {
-        let mut retries = 0;
-        loop {
-            match self.call_once(method, body).await {
-                Err(TelegramError::RateLimited { retry_after })
-                    if retries < MAX_RATE_LIMIT_RETRIES
-                        && Duration::from_secs(retry_after) <= MAX_RETRY_AFTER =>
-                {
-                    retries += 1;
-                    tracing::warn!(method, retry_after, retries, "telegram pidió esperar (429)");
-                    tokio::time::sleep(Duration::from_secs(retry_after)).await;
-                }
-                other => return other,
-            }
-        }
-    }
-
-    async fn call_once(&self, method: &str, body: &Value) -> Result<Value, TelegramError> {
         let url = format!("{}/bot{}/{method}", self.base, self.token.expose());
         let response = self
             .http

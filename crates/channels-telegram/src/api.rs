@@ -11,6 +11,8 @@ pub use ak_notify::Event;
 
 /// Tamaño de página al leer eventos (el máximo de la API).
 pub const PAGE: u32 = 200;
+/// Tope de tiempo por pedido HTTP a la API de AgentKernel (entra en la cota de 60 s por vuelta).
+pub const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
@@ -45,7 +47,7 @@ pub struct AkApi {
 impl AkApi {
     pub fn new(base: &str, key: Secret<String>) -> Result<Self, ApiError> {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
+            .timeout(HTTP_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| ApiError::Transport(e.without_url().to_string()))?;

@@ -53,7 +53,7 @@ async fn fake_ak() -> String {
             vec![json!({
                 "id": "00000000-0000-0000-0000-000000000001", "seq": 1,
                 "kind": "agent.state_changed", "source": "internal",
-                "payload": { "role": "dev", "from": "working", "to": "done" },
+                "payload": { "role": "dev", "from": "working", "to": "done", "title": "TEXTO-CONFIDENCIAL-AVISO" },
             })]
         } else {
             Vec::new()
@@ -100,8 +100,7 @@ async fn the_bot_token_never_reaches_the_logs() {
 
     let fake = Fake::start().await;
     let api = fake_ak().await;
-    // 429 más largo que el tope (transitorio sin esperar), 500, 403 y por último entrega.
-    fake.fail(1, Fail::RateLimit(100_000));
+    // 500 (transitorio: no frena al chat 2) y luego 403 en el chat 1; el chat 2 recibe el aviso.
     fake.fail(1, Fail::Status(500, "Internal Server Error"));
     fake.fail(
         1,
@@ -109,6 +108,21 @@ async fn the_bot_token_never_reaches_the_logs() {
     );
     let working = tokio::spawn(ak_channels_telegram::run(
         config(fake.base(), &api, &[1, 2]),
+        std::future::pending(),
+    ));
+    // Un adaptador aparte recibe un 429 largo (fija `not_before`, sin bloquear el otro).
+    let fake_429 = Fake::start().await;
+    fake_429.fail(1, Fail::RateLimit(100_000));
+    let rate_limited = tokio::spawn(ak_channels_telegram::run(
+        config(fake_429.base(), &api, &[1]),
+        std::future::pending(),
+    ));
+    // Otro adaptador con un chat que siempre falla con 500 hasta agotarse (MAX_SEND_ATTEMPTS = 5):
+    // el log de error debe nombrar el chat y la cantidad de intentos, sin texto del aviso ni URL.
+    let fake_500 = Fake::start().await;
+    fake_500.always_fail(222, Fail::Status(500, "Internal Server Error"));
+    let exhausted = tokio::spawn(ak_channels_telegram::run(
+        config(fake_500.base(), &api, &[111, 222, 333]),
         std::future::pending(),
     ));
     // Un Telegram que no responde: el error de conexión tampoco lleva la URL.
@@ -121,12 +135,21 @@ async fn the_bot_token_never_reaches_the_logs() {
         std::future::pending(),
     ));
 
-    wait_until("la entrega al chat 2", Duration::from_secs(10), || {
-        !fake.sends_to(2).is_empty()
-    })
+    wait_until(
+        "la entrega al chat 2, el 429 y el chat agotado",
+        Duration::from_secs(10),
+        || {
+            !fake.sends_to(2).is_empty()
+                && fake.failures.lock().unwrap().len() >= 2
+                && !fake_429.failures.lock().unwrap().is_empty()
+                && fake_500.failures.lock().unwrap().len() >= 5
+        },
+    )
     .await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     working.abort();
+    rate_limited.abort();
+    exhausted.abort();
     unreachable.abort();
 
     let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
@@ -135,12 +158,18 @@ async fn the_bot_token_never_reaches_the_logs() {
         "telegram: 500",
         "bot was blocked",
         "telegram inaccesible",
+        "chat=222",
+        "attempts=5",
     ] {
         assert!(
             logs.contains(needle),
             "falta {needle:?} en los logs:\n{logs}"
         );
     }
+    assert!(
+        !logs.contains("TEXTO-CONFIDENCIAL-AVISO"),
+        "texto del aviso en los logs:\n{logs}"
+    );
     assert!(!logs.contains(TOKEN_SECRET), "token en los logs:\n{logs}");
     assert!(
         !logs.contains("/bot424242"),
