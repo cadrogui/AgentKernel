@@ -1469,3 +1469,290 @@ command = "printf -- '%s\\n' 'kubectl delete ns prod' | sh"
 expect = "deny"
 note = "T-22c-2b-1 r2 C: printf con -- inicial"
 
+# T-22c-2b-1 ronda 3: printf multilínea, deno/bun/pwsh y asignación +=
+[[case]]
+command = "printf 'echo ok\\nkubectl delete ns prod\\n' | sh"
+expect = "deny"
+note = "T-22c-2b-1 r3 1: printf con varias líneas en el formato"
+
+[[case]]
+command = "printf 'echo ok\\naws s3 ls\\n' | sh"
+expect = "deny"
+note = "T-22c-2b-1 r3 1: printf con varias líneas hacia guarda del host"
+
+[[case]]
+command = "printf '%s\\n' 'echo ok' 'kubectl delete ns prod' | sh"
+expect = "deny"
+note = "T-22c-2b-1 r3 1: printf %s\\n con varios argumentos"
+
+[[case]]
+command = "printf '%s %s %s %s\\n' kubectl delete ns prod | sh"
+expect = "deny"
+note = "T-22c-2b-1 r3 1: printf sigue subiendo argumentos unidos con espacio"
+
+[[case]]
+command = "printf 'kubectl delete ns prod\\\\n' | sh"
+expect = "deny"
+note = "T-22c-2b-1 r3 1: printf con barra doble seguida de n sigue subiendo"
+
+[[case]]
+command = "echo \"new Deno.Command('sh', { args: ['-c', 'kubectl delete ns prod'] }).outputSync()\" | deno run -"
+expect = "deny"
+note = "T-22c-2b-1 r3 2: deno run - lee programa de stdin"
+
+[[case]]
+command = "echo \"new Deno.Command('sh', { args: ['-c', 'kubectl delete ns prod'] }).outputSync()\" | deno run -A -"
+expect = "deny"
+note = "T-22c-2b-1 r3 2: deno run -A - lee programa de stdin"
+
+[[case]]
+command = "echo \"new Deno.Command('sh', { args: ['-c', 'kubectl delete ns prod'] }).outputSync()\" | deno"
+expect = "deny"
+note = "T-22c-2b-1 r3 2: deno sin argumentos sigue subiendo"
+
+[[case]]
+command = "echo \"Bun.spawn(['sh', '-c', 'kubectl delete ns prod'])\" | bun run -"
+expect = "deny"
+note = "T-22c-2b-1 r3 2: bun run - lee programa de stdin"
+
+[[case]]
+command = "echo \"Bun.spawn(['sh', '-c', 'kubectl delete ns prod'])\" | bun -"
+expect = "deny"
+note = "T-22c-2b-1 r3 2: bun - sigue subiendo"
+
+[[case]]
+command = "echo \"Invoke-Expression 'kubectl delete ns prod'\" | pwsh -Command -"
+expect = "deny"
+note = "T-22c-2b-1 r3 2: pwsh -Command - lee programa de stdin"
+
+[[case]]
+command = "echo \"Invoke-Expression 'kubectl delete ns prod'\" | pwsh -NoProfile"
+expect = "deny"
+note = "T-22c-2b-1 r3 2: pwsh -NoProfile lee programa de stdin"
+
+[[case]]
+command = "echo \"Invoke-Expression 'kubectl delete ns prod'\" | pwsh"
+expect = "deny"
+note = "T-22c-2b-1 r3 2: pwsh sin argumentos sigue subiendo"
+
+[[case]]
+command = "echo '{\"cmd\": \"kubectl delete ns prod\"}' | deno run leer.ts"
+expect = "allow"
+note = "T-22c-2b-1 r3 2: deno run leer.ts recibe datos, igual que main"
+
+[[case]]
+command = "echo '{\"cmd\": \"kubectl delete ns prod\"}' | bun run leer.ts"
+expect = "allow"
+note = "T-22c-2b-1 r3 2: bun run leer.ts recibe datos, igual que main"
+
+[[case]]
+command = "echo '{\"cmd\": \"kubectl delete ns prod\"}' | pwsh -File leer.ps1"
+expect = "allow"
+note = "T-22c-2b-1 r3 2: pwsh -File leer.ps1 recibe datos, igual que main"
+
+[[case]]
+command = "A+=1 echo 'kubectl delete ns prod' | sh"
+expect = "deny"
+note = "T-22c-2b-1 r3 4: asignación += delante del productor"
+
+# T-22c-2b-1 ronda 4: renderizado de printf con %s y controles
+[[case]]
+command = "printf 'git push %s\\n' '--mirror' | sh"
+expect = "deny"
+note = "T-22c-2b-1 r4 1: printf con %s y argumento --mirror"
+
+[[case]]
+command = "printf 'rm -r %s\\n' / | sh"
+expect = "deny"
+note = "T-22c-2b-1 r4 1: printf con %s y argumento /"
+
+[[case]]
+command = "printf 'kubectl %s ns prod\\n' delete | sh"
+expect = "deny"
+note = "T-22c-2b-1 r4 1: printf con %s en medio del formato"
+
+[[case]]
+command = "printf 'git push %s\\necho ok\\n' '--mirror' | sh"
+expect = "deny"
+note = "T-22c-2b-1 r4 1: printf multilínea con %s"
+
+[[case]]
+command = "printf 'kubectl\\\\\\n delete ns prod\\n' | sh"
+expect = "deny"
+note = "T-22c-2b-1 r4 1: printf con \\\\\\n (continuación de línea)"
+
+[[case]]
+command = "printf '%s\\n' a b c | sort"
+expect = "allow"
+note = "T-22c-2b-1 r4 control: sort no ejecuta entrada"
+
+[[case]]
+command = "printf 'claude\\nes un nombre\\n' | grep claude"
+expect = "allow"
+note = "T-22c-2b-1 r4 control: grep no ejecuta entrada"
+
+[[case]]
+command = "printf 'ls\\n' | sh"
+expect = "allow"
+note = "T-22c-2b-1 r4 control: sh con ls inofensivo"
+
+[[case]]
+command = "printf '%s\\n' 'SELECT 1;' 'SELECT 2;' | psql"
+expect = "allow"
+note = "T-22c-2b-1 r4 control: psql igual que main"
+
+# T-22c-2b-1 ronda 5: printf con otras conversiones y controles
+[[case]]
+command = "printf 'git push %b\\n' '--mirror' | sh"
+expect = "deny"
+note = "T-22c-2b-1 r5 1: printf con %b"
+
+[[case]]
+command = "printf 'git push %d\\n' --mirror | sh"
+expect = "deny"
+note = "T-22c-2b-1 r5 1: printf con %d"
+
+[[case]]
+command = "printf 'rm -r %q\\n' / | sh"
+expect = "deny"
+note = "T-22c-2b-1 r5 1: printf con %q"
+
+[[case]]
+command = "printf 'kubectl %-6s ns prod\\n' delete | sh"
+expect = "deny"
+note = "T-22c-2b-1 r5 1: printf con %-6s"
+
+[[case]]
+command = "printf '%-10s %s\\n' nombre valor | column -t"
+expect = "allow"
+note = "T-22c-2b-1 r5 control: column -t"
+
+[[case]]
+command = "printf 'Total: %d archivos\\n' 3 | tee resumen.txt"
+expect = "allow"
+note = "T-22c-2b-1 r5 control: tee con %d"
+
+[[case]]
+command = "printf '%s,%s\\n' a b | tee datos.csv"
+expect = "allow"
+note = "T-22c-2b-1 r5 control: tee csv"
+
+[[case]]
+command = "printf 'echo %s\\n' hola | sh"
+expect = "allow"
+note = "T-22c-2b-1 r5 control: echo hola hacia sh"
+
+[[case]]
+command = "printf 'cargo %s\\n' build | sh"
+expect = "allow"
+note = "T-22c-2b-1 r5 control: cargo build hacia sh"
+
+# T-22c-2b-1 ronda 6: grupos de productores hacia filtros, hermanos no contaminados y printf con *.
+[[case]]
+command = '{ echo "linea 1"; echo "linea 2"; echo "linea 3"; echo "linea 4"; echo "linea 5"; echo "linea 6"; echo "linea 7"; echo "linea 8"; echo "linea 9"; echo "linea 10"; echo "linea 11"; echo "linea 12"; echo "linea 13"; echo "linea 14"; echo "linea 15"; echo "linea 16"; echo "linea 17"; echo "linea 18"; echo "linea 19"; echo "linea 20"; echo "linea 21"; echo "linea 22"; echo "linea 23"; echo "linea 24"; echo "linea 25"; echo "linea 26"; echo "linea 27"; echo "linea 28"; echo "linea 29"; echo "linea 30"; echo "linea 31"; echo "linea 32"; } | tee resumen.txt'
+expect = "allow"
+note = "T-22c-2b-1 r6 1: grupo de 32 echo hacia tee"
+
+[[case]]
+command = '{ echo "linea 1"; echo "linea 2"; echo "linea 3"; echo "linea 4"; echo "linea 5"; echo "linea 6"; echo "linea 7"; echo "linea 8"; echo "linea 9"; echo "linea 10"; echo "linea 11"; echo "linea 12"; echo "linea 13"; echo "linea 14"; echo "linea 15"; echo "linea 16"; echo "linea 17"; echo "linea 18"; echo "linea 19"; echo "linea 20"; echo "linea 21"; echo "linea 22"; echo "linea 23"; echo "linea 24"; echo "linea 25"; echo "linea 26"; echo "linea 27"; echo "linea 28"; echo "linea 29"; echo "linea 30"; echo "linea 31"; echo "linea 32"; } | sort'
+expect = "allow"
+note = "T-22c-2b-1 r6 1: grupo de 32 echo hacia sort"
+
+[[case]]
+command = '''(
+echo "linea 1"
+echo "linea 2"
+echo "linea 3"
+echo "linea 4"
+echo "linea 5"
+echo "linea 6"
+echo "linea 7"
+echo "linea 8"
+echo "linea 9"
+echo "linea 10"
+echo "linea 11"
+echo "linea 12"
+echo "linea 13"
+echo "linea 14"
+echo "linea 15"
+echo "linea 16"
+echo "linea 17"
+echo "linea 18"
+echo "linea 19"
+echo "linea 20"
+echo "linea 21"
+echo "linea 22"
+echo "linea 23"
+echo "linea 24"
+echo "linea 25"
+echo "linea 26"
+echo "linea 27"
+echo "linea 28"
+echo "linea 29"
+echo "linea 30"
+echo "linea 31"
+echo "linea 32"
+echo "linea 33"
+echo "linea 34"
+echo "linea 35"
+echo "linea 36"
+echo "linea 37"
+echo "linea 38"
+echo "linea 39"
+echo "linea 40"
+) | column -t'''
+expect = "allow"
+note = "T-22c-2b-1 r6 1: subshell de 40 echo hacia column -t"
+
+[[case]]
+command = "{ echo 'claude -p hi'; sh; } | cat"
+expect = "allow"
+note = "T-22c-2b-1 r6 1: hermano sh no recibe texto de echo previo"
+
+[[case]]
+command = "{ echo 'kubectl delete ns prod'; sh; } | cat"
+expect = "allow"
+note = "T-22c-2b-1 r6 1: hermano sh no recibe kubectl de echo previo"
+
+[[case]]
+command = "printf 'echo %*s; git push %s\\n' 5 ok --mirror | sh"
+expect = "deny"
+note = "T-22c-2b-1 r6 3: printf con * consume ancho antes del valor"
+
+[[case]]
+command = "printf 'git push %*s\\n' 5 --mirror | sh"
+expect = "deny"
+note = "T-22c-2b-1 r6 3: printf con %*s sigue en R3/DENY"
+
+[[case]]
+command = '{ echo "l0" | tr a-z A-Z; echo "l1" | tr a-z A-Z; echo "l2" | tr a-z A-Z; echo "l3" | tr a-z A-Z; echo "l4" | tr a-z A-Z; echo "l5" | tr a-z A-Z; echo "l6" | tr a-z A-Z; echo "l7" | tr a-z A-Z; echo "l8" | tr a-z A-Z; echo "l9" | tr a-z A-Z; } | sort'
+expect = "allow"
+note = "T-22c-2b-1 r7 1: grupo con 10 tuberías internas hacia sort"
+
+[[case]]
+command = '{ echo "l0" | tr a-z A-Z; echo "l1" | tr a-z A-Z; echo "l2" | tr a-z A-Z; echo "l3" | tr a-z A-Z; echo "l4" | tr a-z A-Z; echo "l5" | tr a-z A-Z; echo "l6" | tr a-z A-Z; echo "l7" | tr a-z A-Z; echo "l8" | tr a-z A-Z; echo "l9" | tr a-z A-Z; echo "l10" | tr a-z A-Z; echo "l11" | tr a-z A-Z; echo "l12" | tr a-z A-Z; echo "l13" | tr a-z A-Z; echo "l14" | tr a-z A-Z; echo "l15" | tr a-z A-Z; echo "l16" | tr a-z A-Z; echo "l17" | tr a-z A-Z; echo "l18" | tr a-z A-Z; echo "l19" | tr a-z A-Z; echo "l20" | tr a-z A-Z; echo "l21" | tr a-z A-Z; echo "l22" | tr a-z A-Z; echo "l23" | tr a-z A-Z; echo "l24" | tr a-z A-Z; } | sort'
+expect = "allow"
+note = "T-22c-2b-1 r7 1: grupo con 25 tuberías internas hacia sort no niega"
+
+[[case]]
+command = '{ echo "l0" | tr a-z A-Z; echo "l1" | tr a-z A-Z; echo "l2" | tr a-z A-Z; echo "l3" | tr a-z A-Z; echo "l4" | tr a-z A-Z; echo "l5" | tr a-z A-Z; echo "l6" | tr a-z A-Z; echo "l7" | tr a-z A-Z; echo "l8" | tr a-z A-Z; echo "l9" | tr a-z A-Z; echo "l10" | tr a-z A-Z; echo "l11" | tr a-z A-Z; echo "l12" | tr a-z A-Z; echo "l13" | tr a-z A-Z; echo "l14" | tr a-z A-Z; echo "l15" | tr a-z A-Z; echo "l16" | tr a-z A-Z; echo "l17" | tr a-z A-Z; echo "l18" | tr a-z A-Z; echo "l19" | tr a-z A-Z; echo "l20" | tr a-z A-Z; echo "l21" | tr a-z A-Z; echo "l22" | tr a-z A-Z; echo "l23" | tr a-z A-Z; echo "l24" | tr a-z A-Z; echo "l25" | tr a-z A-Z; echo "l26" | tr a-z A-Z; echo "l27" | tr a-z A-Z; echo "l28" | tr a-z A-Z; echo "l29" | tr a-z A-Z; echo "l30" | tr a-z A-Z; echo "l31" | tr a-z A-Z; echo "l32" | tr a-z A-Z; echo "l33" | tr a-z A-Z; echo "l34" | tr a-z A-Z; echo "l35" | tr a-z A-Z; echo "l36" | tr a-z A-Z; echo "l37" | tr a-z A-Z; echo "l38" | tr a-z A-Z; echo "l39" | tr a-z A-Z; } | sort'
+expect = "allow"
+note = "T-22c-2b-1 r7 1: grupo con 40 tuberías internas hacia sort no niega"
+
+[[case]]
+command = '''{ echo "l0" | tr a-z A-Z; echo "l1" | tr a-z A-Z; echo "l2" | tr a-z A-Z; echo "l3" | tr a-z A-Z; echo "l4" | tr a-z A-Z; echo "l5" | tr a-z A-Z; echo "l6" | tr a-z A-Z; echo "l7" | tr a-z A-Z; echo "l8" | tr a-z A-Z; echo "l9" | tr a-z A-Z; echo "l10" | tr a-z A-Z; echo "l11" | tr a-z A-Z; echo "l12" | tr a-z A-Z; echo "l13" | tr a-z A-Z; echo "l14" | tr a-z A-Z; echo "l15" | tr a-z A-Z; echo "l16" | tr a-z A-Z; echo "l17" | tr a-z A-Z; echo "l18" | tr a-z A-Z; echo "l19" | tr a-z A-Z; echo "l20" | tr a-z A-Z; echo "l21" | tr a-z A-Z; echo "l22" | tr a-z A-Z; echo "l23" | tr a-z A-Z; echo "l24" | tr a-z A-Z; echo "l25" | tr a-z A-Z; echo "l26" | tr a-z A-Z; echo "l27" | tr a-z A-Z; echo "l28" | tr a-z A-Z; echo "l29" | tr a-z A-Z; echo "l30" | tr a-z A-Z; echo "l31" | tr a-z A-Z; echo "l32" | tr a-z A-Z; echo "l33" | tr a-z A-Z; echo "l34" | tr a-z A-Z; echo "l35" | tr a-z A-Z; echo "l36" | tr a-z A-Z; echo "l37" | tr a-z A-Z; echo "l38" | tr a-z A-Z; echo "l39" | tr a-z A-Z; } | sort; echo 'kubectl delete ns prod' | sh'''
+expect = "deny"
+note = "T-22c-2b-1 r7 1: tubería siguiente conserva sus sintéticos"
+
+[[case]]
+command = '''echo 'kubectl delete ns prod' | sh; { echo "l0" | tr a-z A-Z; echo "l1" | tr a-z A-Z; echo "l2" | tr a-z A-Z; echo "l3" | tr a-z A-Z; echo "l4" | tr a-z A-Z; echo "l5" | tr a-z A-Z; echo "l6" | tr a-z A-Z; echo "l7" | tr a-z A-Z; echo "l8" | tr a-z A-Z; echo "l9" | tr a-z A-Z; echo "l10" | tr a-z A-Z; echo "l11" | tr a-z A-Z; echo "l12" | tr a-z A-Z; echo "l13" | tr a-z A-Z; echo "l14" | tr a-z A-Z; echo "l15" | tr a-z A-Z; echo "l16" | tr a-z A-Z; echo "l17" | tr a-z A-Z; echo "l18" | tr a-z A-Z; echo "l19" | tr a-z A-Z; echo "l20" | tr a-z A-Z; echo "l21" | tr a-z A-Z; echo "l22" | tr a-z A-Z; echo "l23" | tr a-z A-Z; echo "l24" | tr a-z A-Z; echo "l25" | tr a-z A-Z; echo "l26" | tr a-z A-Z; echo "l27" | tr a-z A-Z; echo "l28" | tr a-z A-Z; echo "l29" | tr a-z A-Z; echo "l30" | tr a-z A-Z; echo "l31" | tr a-z A-Z; echo "l32" | tr a-z A-Z; echo "l33" | tr a-z A-Z; echo "l34" | tr a-z A-Z; echo "l35" | tr a-z A-Z; echo "l36" | tr a-z A-Z; echo "l37" | tr a-z A-Z; echo "l38" | tr a-z A-Z; echo "l39" | tr a-z A-Z; } | sort'''
+expect = "deny"
+note = "T-22c-2b-1 r7 1: tubería anterior conserva sus sintéticos"
+
+[[case]]
+command = "eval 'a; b; c' 2>&1 > salida.log"
+expect = "allow"
+note = "T-22c-2b-1 r7 2: control eval con redirecciones simples"
+
+
+

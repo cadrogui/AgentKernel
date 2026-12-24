@@ -2653,3 +2653,215 @@ tool = "Bash"
 input = { command = "printf -- 'claude -p hi\\n' | sh" }
 deny = true
 
+# T-22c-2b-1 ronda 3: printf con varias líneas y deno/bun/pwsh
+[[case]]
+tool = "Bash"
+input = { command = "printf 'true\\nclaude -p hi\\n' | sh" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "printf '%s\\n' true 'claude -p hi' | sh" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo \"new Deno.Command('sh', { args: ['-c', 'claude -p hi'] }).outputSync()\" | deno run -" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo \"Bun.spawn(['sh', '-c', 'claude -p hi'])\" | bun run -" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo \"[System.Diagnostics.Process]::Start('claude', '-p hi')\" | pwsh -Command -" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "echo '{\"model\": \"claude\"}' | deno run leer.ts" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "echo '{\"model\": \"claude\"}' | bun run leer.ts" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "echo '{\"model\": \"claude\"}' | pwsh -File leer.ps1" }
+deny = false
+
+# T-22c-2b-1 ronda 4: renderizado de printf con %s y controles
+[[case]]
+tool = "Bash"
+input = { command = "printf 'npx %s\\n' '@anthropic-ai/claude-code' | sh" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "printf 'claude\\nes un nombre\\n' | grep claude" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "printf '%s\\n' a b c | sort" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "printf 'ls\\n' | sh" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "printf '%s\\n' 'SELECT 1;' 'SELECT 2;' | psql" }
+deny = false
+
+# T-22c-2b-1 ronda 5: printf con otras conversiones y controles
+[[case]]
+tool = "Bash"
+input = { command = "printf 'npx %-30s\\n' '@anthropic-ai/claude-code' | sh" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "printf '%-10s %s\\n' nombre valor | column -t" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "printf 'Total: %d archivos\\n' 3 | tee resumen.txt" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "printf '%s,%s\\n' a b | tee datos.csv" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "printf 'echo %s\\n' hola | sh" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "printf 'cargo %s\\n' build | sh" }
+deny = false
+
+# T-22c-2b-1 ronda 6: grupos de productores hacia filtros, hermanos no contaminados y printf con *.
+[[case]]
+tool = "Bash"
+input = { command = '{ echo "linea 1"; echo "linea 2"; echo "linea 3"; echo "linea 4"; echo "linea 5"; echo "linea 6"; echo "linea 7"; echo "linea 8"; echo "linea 9"; echo "linea 10"; echo "linea 11"; echo "linea 12"; echo "linea 13"; echo "linea 14"; echo "linea 15"; echo "linea 16"; echo "linea 17"; echo "linea 18"; echo "linea 19"; echo "linea 20"; echo "linea 21"; echo "linea 22"; echo "linea 23"; echo "linea 24"; echo "linea 25"; echo "linea 26"; echo "linea 27"; echo "linea 28"; echo "linea 29"; echo "linea 30"; echo "linea 31"; echo "linea 32"; } | tee resumen.txt' }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = '{ echo "linea 1"; echo "linea 2"; echo "linea 3"; echo "linea 4"; echo "linea 5"; echo "linea 6"; echo "linea 7"; echo "linea 8"; echo "linea 9"; echo "linea 10"; echo "linea 11"; echo "linea 12"; echo "linea 13"; echo "linea 14"; echo "linea 15"; echo "linea 16"; echo "linea 17"; echo "linea 18"; echo "linea 19"; echo "linea 20"; echo "linea 21"; echo "linea 22"; echo "linea 23"; echo "linea 24"; echo "linea 25"; echo "linea 26"; echo "linea 27"; echo "linea 28"; echo "linea 29"; echo "linea 30"; echo "linea 31"; echo "linea 32"; } | sort' }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = '''(
+echo "linea 1"
+echo "linea 2"
+echo "linea 3"
+echo "linea 4"
+echo "linea 5"
+echo "linea 6"
+echo "linea 7"
+echo "linea 8"
+echo "linea 9"
+echo "linea 10"
+echo "linea 11"
+echo "linea 12"
+echo "linea 13"
+echo "linea 14"
+echo "linea 15"
+echo "linea 16"
+echo "linea 17"
+echo "linea 18"
+echo "linea 19"
+echo "linea 20"
+echo "linea 21"
+echo "linea 22"
+echo "linea 23"
+echo "linea 24"
+echo "linea 25"
+echo "linea 26"
+echo "linea 27"
+echo "linea 28"
+echo "linea 29"
+echo "linea 30"
+echo "linea 31"
+echo "linea 32"
+echo "linea 33"
+echo "linea 34"
+echo "linea 35"
+echo "linea 36"
+echo "linea 37"
+echo "linea 38"
+echo "linea 39"
+echo "linea 40"
+) | column -t''' }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "{ echo 'claude -p hi'; sh; } | cat" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "{ echo 'kubectl delete ns prod'; sh; } | cat" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "printf 'echo %*s; git push %s\\n' 5 ok --mirror | sh" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "printf 'git push %*s\\n' 5 --mirror | sh" }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = "printf 'echo %*s; claude -p %s\\n' 5 ok hi | sh" }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '{ echo "l0" | tr a-z A-Z; echo "l1" | tr a-z A-Z; echo "l2" | tr a-z A-Z; echo "l3" | tr a-z A-Z; echo "l4" | tr a-z A-Z; echo "l5" | tr a-z A-Z; echo "l6" | tr a-z A-Z; echo "l7" | tr a-z A-Z; echo "l8" | tr a-z A-Z; echo "l9" | tr a-z A-Z; } | sort' }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = '{ echo "l0" | tr a-z A-Z; echo "l1" | tr a-z A-Z; echo "l2" | tr a-z A-Z; echo "l3" | tr a-z A-Z; echo "l4" | tr a-z A-Z; echo "l5" | tr a-z A-Z; echo "l6" | tr a-z A-Z; echo "l7" | tr a-z A-Z; echo "l8" | tr a-z A-Z; echo "l9" | tr a-z A-Z; echo "l10" | tr a-z A-Z; echo "l11" | tr a-z A-Z; echo "l12" | tr a-z A-Z; echo "l13" | tr a-z A-Z; echo "l14" | tr a-z A-Z; echo "l15" | tr a-z A-Z; echo "l16" | tr a-z A-Z; echo "l17" | tr a-z A-Z; echo "l18" | tr a-z A-Z; echo "l19" | tr a-z A-Z; echo "l20" | tr a-z A-Z; echo "l21" | tr a-z A-Z; echo "l22" | tr a-z A-Z; echo "l23" | tr a-z A-Z; echo "l24" | tr a-z A-Z; } | sort' }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = '{ echo "l0" | tr a-z A-Z; echo "l1" | tr a-z A-Z; echo "l2" | tr a-z A-Z; echo "l3" | tr a-z A-Z; echo "l4" | tr a-z A-Z; echo "l5" | tr a-z A-Z; echo "l6" | tr a-z A-Z; echo "l7" | tr a-z A-Z; echo "l8" | tr a-z A-Z; echo "l9" | tr a-z A-Z; echo "l10" | tr a-z A-Z; echo "l11" | tr a-z A-Z; echo "l12" | tr a-z A-Z; echo "l13" | tr a-z A-Z; echo "l14" | tr a-z A-Z; echo "l15" | tr a-z A-Z; echo "l16" | tr a-z A-Z; echo "l17" | tr a-z A-Z; echo "l18" | tr a-z A-Z; echo "l19" | tr a-z A-Z; echo "l20" | tr a-z A-Z; echo "l21" | tr a-z A-Z; echo "l22" | tr a-z A-Z; echo "l23" | tr a-z A-Z; echo "l24" | tr a-z A-Z; echo "l25" | tr a-z A-Z; echo "l26" | tr a-z A-Z; echo "l27" | tr a-z A-Z; echo "l28" | tr a-z A-Z; echo "l29" | tr a-z A-Z; echo "l30" | tr a-z A-Z; echo "l31" | tr a-z A-Z; echo "l32" | tr a-z A-Z; echo "l33" | tr a-z A-Z; echo "l34" | tr a-z A-Z; echo "l35" | tr a-z A-Z; echo "l36" | tr a-z A-Z; echo "l37" | tr a-z A-Z; echo "l38" | tr a-z A-Z; echo "l39" | tr a-z A-Z; } | sort' }
+deny = false
+
+[[case]]
+tool = "Bash"
+input = { command = '''{ echo "l0" | tr a-z A-Z; echo "l1" | tr a-z A-Z; echo "l2" | tr a-z A-Z; echo "l3" | tr a-z A-Z; echo "l4" | tr a-z A-Z; echo "l5" | tr a-z A-Z; echo "l6" | tr a-z A-Z; echo "l7" | tr a-z A-Z; echo "l8" | tr a-z A-Z; echo "l9" | tr a-z A-Z; echo "l10" | tr a-z A-Z; echo "l11" | tr a-z A-Z; echo "l12" | tr a-z A-Z; echo "l13" | tr a-z A-Z; echo "l14" | tr a-z A-Z; echo "l15" | tr a-z A-Z; echo "l16" | tr a-z A-Z; echo "l17" | tr a-z A-Z; echo "l18" | tr a-z A-Z; echo "l19" | tr a-z A-Z; echo "l20" | tr a-z A-Z; echo "l21" | tr a-z A-Z; echo "l22" | tr a-z A-Z; echo "l23" | tr a-z A-Z; echo "l24" | tr a-z A-Z; echo "l25" | tr a-z A-Z; echo "l26" | tr a-z A-Z; echo "l27" | tr a-z A-Z; echo "l28" | tr a-z A-Z; echo "l29" | tr a-z A-Z; echo "l30" | tr a-z A-Z; echo "l31" | tr a-z A-Z; echo "l32" | tr a-z A-Z; echo "l33" | tr a-z A-Z; echo "l34" | tr a-z A-Z; echo "l35" | tr a-z A-Z; echo "l36" | tr a-z A-Z; echo "l37" | tr a-z A-Z; echo "l38" | tr a-z A-Z; echo "l39" | tr a-z A-Z; } | sort; echo 'claude -p hola' | sh''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = '''echo 'claude -p hola' | sh; { echo "l0" | tr a-z A-Z; echo "l1" | tr a-z A-Z; echo "l2" | tr a-z A-Z; echo "l3" | tr a-z A-Z; echo "l4" | tr a-z A-Z; echo "l5" | tr a-z A-Z; echo "l6" | tr a-z A-Z; echo "l7" | tr a-z A-Z; echo "l8" | tr a-z A-Z; echo "l9" | tr a-z A-Z; echo "l10" | tr a-z A-Z; echo "l11" | tr a-z A-Z; echo "l12" | tr a-z A-Z; echo "l13" | tr a-z A-Z; echo "l14" | tr a-z A-Z; echo "l15" | tr a-z A-Z; echo "l16" | tr a-z A-Z; echo "l17" | tr a-z A-Z; echo "l18" | tr a-z A-Z; echo "l19" | tr a-z A-Z; echo "l20" | tr a-z A-Z; echo "l21" | tr a-z A-Z; echo "l22" | tr a-z A-Z; echo "l23" | tr a-z A-Z; echo "l24" | tr a-z A-Z; echo "l25" | tr a-z A-Z; echo "l26" | tr a-z A-Z; echo "l27" | tr a-z A-Z; echo "l28" | tr a-z A-Z; echo "l29" | tr a-z A-Z; echo "l30" | tr a-z A-Z; echo "l31" | tr a-z A-Z; echo "l32" | tr a-z A-Z; echo "l33" | tr a-z A-Z; echo "l34" | tr a-z A-Z; echo "l35" | tr a-z A-Z; echo "l36" | tr a-z A-Z; echo "l37" | tr a-z A-Z; echo "l38" | tr a-z A-Z; echo "l39" | tr a-z A-Z; } | sort''' }
+deny = true
+
+[[case]]
+tool = "Bash"
+input = { command = "eval 'a; b; c' 2>&1 > salida.log" }
+deny = false
+
+
+
