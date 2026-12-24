@@ -218,17 +218,19 @@ fn base_commit_id() -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
-/// El primer verificador arma el repo del "agente" (el falso no escribe archivos): base en
+/// El primer verificador arma el repo del "agente" (el falso no escribe archivos) en un
+/// subdirectorio `sub` (desde T-18e los `diff` de raíz corren antes que los `command`): base en
 /// `main` y un cambio sin commit en `infra/prod/`.
 fn diff_role(base: &str) -> String {
     role(&format!(
         "[[verifiers]]\n\
          name = \"fixture\"\n\
          kind = \"command\"\n\
-         run = \"git init -q -b main && {BASE_COMMIT} && mkdir -p infra/prod && echo x > infra/prod/main.tf\"\n\
+         run = \"mkdir -p sub && cd sub && git init -q -b main && {BASE_COMMIT} && mkdir -p infra/prod && echo x > infra/prod/main.tf\"\n\
          [[verifiers]]\n\
          name = \"diff\"\n\
          kind = \"diff\"\n\
+         dir = \"sub\"\n\
          base = \"{base}\"\n\
          forbidden_paths = [\"infra/prod/\"]\n\
          max_changed_lines = 500\n"
@@ -537,10 +539,11 @@ async fn a_pushed_commit_hidden_from_head_fails_the_diff(pool: PgPool) {
             "[[verifiers]]\n\
              name = \"fixture\"\n\
              kind = \"command\"\n\
-             run = \"{build} && git checkout -q --detach HEAD~1\"\n\
+             run = \"mkdir -p sub && cd sub && {build} && git checkout -q --detach HEAD~1\"\n\
              [[verifiers]]\n\
              name = \"diff\"\n\
              kind = \"diff\"\n\
+             dir = \"sub\"\n\
              base = \"{base}\"\n\
              repo = \"acme/api\"\n\
              forbidden_paths = [\"infra/prod/\"]\n"

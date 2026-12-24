@@ -140,6 +140,9 @@ pub enum FailReason {
     /// La publicación (`git push`) de la rama del issue desde el espejo falló de forma permanente,
     /// agotó los reintentos o no obtuvo credencial (T-16b, ADR-0074 §5.3).
     PushFailed,
+    /// El árbol de trabajo medido por un `diff` de raíz no coincide con el árbol de
+    /// `runs.saved_commit` guardado en el espejo, o falta el árbol esperado (T-18e, ADR-0042).
+    SnapshotMismatch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,6 +290,65 @@ pub struct VerifyContext<'a> {
     pub base_pins: &'a BasePins,
 }
 
+/// Árbol de trabajo esperado para los verificadores `diff` de raíz (T-18e, ADR-0042).
+///
+/// En corridas con repositorio gestionado (`runs.workspace_repo`), cada `DiffCheck` cuya ruta es
+/// la raíz del directorio de trabajo tiene que producir el mismo árbol que `runs.saved_commit`
+/// en el espejo.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ExpectedWorktreeTree {
+    /// La corrida no es de un repositorio gestionado: no se compara.
+    #[default]
+    NotApplicable,
+    /// Repositorio gestionado pero falta `saved_commit` o la rama del espejo ya no apunta ahí:
+    /// todo `diff` de raíz falla cerrado con [`FailReason::SnapshotMismatch`].
+    Missing,
+    /// Identificador del árbol (`<saved_commit>^{tree}`).
+    Tree(String),
+}
+
+/// Compara el `worktree_tree` medido por un `diff` de raíz contra el esperado antes de redactar y
+/// recortar la evidencia (T-18e, ADR-0042).
+fn check_worktree_tree(mut result: CheckResult, expected: &ExpectedWorktreeTree) -> CheckResult {
+    if !result.passed {
+        return result;
+    }
+    let expected_tree = match expected {
+        ExpectedWorktreeTree::NotApplicable => return result,
+        ExpectedWorktreeTree::Missing => None,
+        ExpectedWorktreeTree::Tree(tree) => Some(tree.to_ascii_lowercase()),
+    };
+    let actual = result
+        .evidence
+        .get("worktree_tree")
+        .and_then(|v| v.as_str())
+        .map(str::to_ascii_lowercase);
+    if let (Some(exp), Some(act)) = (&expected_tree, &actual)
+        && checks::is_object_id(exp)
+        && act == exp
+    {
+        return result;
+    }
+    let expected_json = match expected_tree {
+        Some(exp) => serde_json::Value::String(exp),
+        None => serde_json::Value::Null,
+    };
+    if let Some(obj) = result.evidence.as_object_mut() {
+        obj.insert("expected".to_owned(), expected_json);
+    } else {
+        result.evidence = serde_json::json!({
+            "expected": expected_json,
+            "worktree_tree": actual,
+        });
+    }
+    CheckResult::fail(
+        &result.name,
+        &result.kind,
+        FailReason::SnapshotMismatch,
+        result.evidence,
+    )
+}
+
 /// Fase de ejecución de un verificador (T-18a, ADR-0074 §5.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerifyPhase {
@@ -304,6 +366,13 @@ pub trait Verifier: Send + Sync {
     /// Fase en la que corre el verificador: local por defecto; remota solo el CI de la forja.
     fn phase(&self) -> VerifyPhase {
         VerifyPhase::Local
+    }
+
+    /// Verdadero si el verificador es un `diff` que mide la raíz del directorio de trabajo
+    /// (`.` o `./`): corre antes que verificadores que puedan escribir en `/workspace` y compara
+    /// su árbol de trabajo contra el de `saved_commit` (T-18e, ADR-0042).
+    fn is_root_diff(&self) -> bool {
+        false
     }
 
     /// Lo que el verificador necesita fijar ANTES de que corra el agente (la base de un
@@ -362,6 +431,7 @@ pub struct Suite {
     verifiers: Vec<Box<dyn Verifier>>,
     obligations: Vec<String>,
     risk: RiskClass,
+    expected_worktree_tree: ExpectedWorktreeTree,
 }
 
 impl Suite {
@@ -482,6 +552,7 @@ impl Suite {
             verifiers,
             obligations: Vec::new(),
             risk: RiskClass::R0,
+            expected_worktree_tree: ExpectedWorktreeTree::NotApplicable,
         }
     }
 
@@ -496,6 +567,12 @@ impl Suite {
     /// coincidir con el nombre o el tipo de un verificador de la suite.
     pub fn with_obligations(mut self, obligations: Vec<String>) -> Self {
         self.obligations = obligations;
+        self
+    }
+
+    /// Árbol de trabajo esperado para cada `diff` de raíz (T-18e, ADR-0042).
+    pub fn with_expected_worktree_tree(mut self, expected: ExpectedWorktreeTree) -> Self {
+        self.expected_worktree_tree = expected;
         self
     }
 
@@ -522,6 +599,12 @@ impl Suite {
         self.verifiers
             .iter()
             .any(|v| v.phase() == VerifyPhase::Remote)
+    }
+
+    /// Indica si la suite contiene al menos un verificador `diff` que mide la raíz del
+    /// directorio de trabajo (T-18e, ADR-0042).
+    pub fn has_root_diff(&self) -> bool {
+        self.verifiers.iter().any(|v| v.is_root_diff())
     }
 
     /// Segunda mirada (E8-S8): primero el CI (¿sigue siendo ese el push?) y después los diffs
@@ -613,28 +696,40 @@ impl Suite {
             }
         }
         let first = checks.len();
-        for verifier in &self.verifiers {
-            match verifier.phase() {
-                VerifyPhase::Local => {
-                    let result = if ctx.sandbox.is_cancelled() {
-                        cancelled(verifier.name(), verifier.kind())
-                    } else if let Some(result) = verifier.check_risk(self.risk) {
-                        result
-                    } else {
-                        verifier.verify(ctx).await
-                    };
-                    checks.push(result);
+        let mut slots: Vec<Option<CheckResult>> = vec![None; self.verifiers.len()];
+        // T-18e: los `diff` de raíz corren antes que cualquier verificador que pueda escribir en
+        // `/workspace` (`command`, `verify_cmd`), conservando el orden declarado en el veredicto.
+        for run_root_diffs in [true, false] {
+            for (idx, verifier) in self.verifiers.iter().enumerate() {
+                if verifier.is_root_diff() != run_root_diffs {
+                    continue;
                 }
-                VerifyPhase::Remote => {
-                    // `check_risk` es puro: se evalúa siempre para remotos en fase local para
-                    // fallar antes de escanear o publicar si el verificador no alcanza para la
-                    // clase de riesgo.
-                    if let Some(result) = verifier.check_risk(self.risk) {
-                        checks.push(result);
+                match verifier.phase() {
+                    VerifyPhase::Local => {
+                        let mut result = if ctx.sandbox.is_cancelled() {
+                            cancelled(verifier.name(), verifier.kind())
+                        } else if let Some(result) = verifier.check_risk(self.risk) {
+                            result
+                        } else {
+                            verifier.verify(ctx).await
+                        };
+                        if run_root_diffs {
+                            result = check_worktree_tree(result, &self.expected_worktree_tree);
+                        }
+                        slots[idx] = Some(result);
+                    }
+                    VerifyPhase::Remote => {
+                        // `check_risk` es puro: se evalúa siempre para remotos en fase local para
+                        // fallar antes de escanear o publicar si el verificador no alcanza para la
+                        // clase de riesgo.
+                        if let Some(result) = verifier.check_risk(self.risk) {
+                            slots[idx] = Some(result);
+                        }
                     }
                 }
             }
         }
+        checks.extend(slots.into_iter().flatten());
         if ctx.sandbox.is_cancelled() {
             for verifier in self
                 .verifiers

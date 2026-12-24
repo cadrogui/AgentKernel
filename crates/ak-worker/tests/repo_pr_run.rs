@@ -1863,3 +1863,366 @@ async fn forbidden_403_rate_limit_retries_and_succeeds(pool: PgPool) {
     );
     assert_eq!(forge.lock().unwrap().post_count, 2);
 }
+
+/// T-18e (test 1 con `publish_credential`): corrida con `diff` de raíz y `publish_credential`
+/// (con foto nueva y sin cambios locales): pasa, publica el PR y `evidence.worktree_tree` es el
+/// árbol de `saved_commit`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn diff_worktree_tree_matches_saved_commit_with_publish_credential(pool: PgPool) {
+    let app = app_pool(&pool).await;
+    let role_toml = format!(
+        "name = \"{ROLE}\"\n\
+         tools = [\"Bash\", \"Read\", \"Edit\"]\n\
+         [[verifiers]]\n\
+         name = \"diff\"\n\
+         kind = \"diff\"\n\
+         base = \"main\"\n\
+         max_files = 10\n\
+         [[profiles]]\n\
+         name = \"dev-subscription\"\n\
+         harness = \"claude_code_cli\"\n\
+         provider = \"subscription\"\n\
+         model = \"claude-sonnet-5-5\"\n\
+         max_turns = 30\n"
+    );
+    register_publish_catalog(&pool, "gh-publish", "acme/api").await;
+    let token = "ghs_T18ePublishMatchToken0123456789abc";
+    let forge = Arc::new(Mutex::new(ForgeState::default()));
+    let forge_url = start_fake_forge(Arc::clone(&forge)).await;
+
+    for (label, scenario, with_write) in [
+        ("con foto nueva", "eval_write", true),
+        ("sin cambios locales", "success", false),
+    ] {
+        let mut s = setup(scenario, None);
+        write_role(&s.roles, &role_toml);
+        let tmp = TempDir::new().unwrap();
+        let (remote, _base_sha) = init_bare_remote(tmp.path());
+        let wrapper = write_https_git_wrapper(tmp.path(), &remote);
+        let repos_dir = tmp.path().join("repos");
+        let policies = temp_policies_granting("gh-publish");
+
+        s.config.policies_dir = policies.path().to_path_buf();
+        s.config.repos = registry_https("acme/api", "gh-publish");
+        s.config.repos_dir = Some(repos_dir.clone());
+        s.config.github_api_url = forge_url.clone();
+        s.config.static_credentials.set("AK_CRED_GH_PUBLISH", token);
+        if with_write {
+            s.config.agent_env = s
+                .config
+                .agent_env
+                .clone()
+                .with("FAKE_EVAL_PATH", "patch.txt")
+                .with("FAKE_EVAL_TEXT", "cambio publicado\n");
+            s.config
+                .allowed_env
+                .extend(["FAKE_EVAL_PATH", "FAKE_EVAL_TEXT"].map(str::to_owned));
+        }
+
+        let _issue_id = new_issue_with_repo(
+            &app,
+            &format!("T-18e publish {label}"),
+            "cuerpo",
+            "acme/api",
+        )
+        .await;
+        let mut w = worker(&app, s.config.clone()).await;
+        w.set_repo_git_bin(wrapper.clone());
+        w.set_publish_git_bin(wrapper);
+
+        let tick = w.tick().await.unwrap();
+        assert_eq!(tick.runs.len(), 1, "{label}: {tick:?}");
+        let run = &tick.runs[0];
+        assert_eq!(
+            run.issue_state,
+            Some(IssueState::AwaitingPr),
+            "{label}: {run:?}"
+        );
+        assert!(run.published_pr.is_some(), "{label}: debe publicar el PR");
+        let saved = run.saved_commit.as_deref().expect("saved_commit");
+        let mirror = repos_dir.join("acme/api.git");
+        let expected_tree = git_ok(&mirror, &["rev-parse", &format!("{saved}^{{tree}}")]);
+
+        let verdict: Value =
+            sqlx::query_scalar("SELECT verdict FROM verifications WHERE run_id = $1")
+                .bind(run.run_id.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(verdict["passed"], true, "{label}: {verdict}");
+        let diff_check = verdict["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "diff")
+            .expect("check diff");
+        assert_eq!(
+            diff_check["evidence"]["worktree_tree"], expected_tree,
+            "{label}: {diff_check}"
+        );
+    }
+}
+
+/// T-18e (tests 2 y 5b punta a punta): si `.home` se reemplaza por un archivo regular en la raíz,
+/// `repo_save` lo excluye de `saved_commit` pero `DiffCheck` sí lo cuenta e incluye en `wt_tree` →
+/// falla con `snapshot_mismatch` con ambos árboles en la evidencia y no se publica ni se abre PR.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn snapshot_mismatch_from_file_home_blocks_publish_and_records_both_trees(pool: PgPool) {
+    let app = app_pool(&pool).await;
+    let mut s = setup("success", None);
+    write_role(
+        &s.roles,
+        &format!(
+            "name = \"{ROLE}\"\n\
+             tools = [\"Bash\", \"Read\", \"Edit\"]\n\
+             [[verifiers]]\n\
+             name = \"diff\"\n\
+             kind = \"diff\"\n\
+             base = \"main\"\n\
+             max_files = 10\n\
+             [[profiles]]\n\
+             name = \"dev-subscription\"\n\
+             harness = \"claude_code_cli\"\n\
+             provider = \"subscription\"\n\
+             model = \"claude-sonnet-5-5\"\n\
+             max_turns = 30\n"
+        ),
+    );
+    let tmp = TempDir::new().unwrap();
+    let (remote, _base_sha) = init_bare_remote(tmp.path());
+    let wrapper = write_https_git_wrapper(tmp.path(), &remote);
+    let repos_dir = tmp.path().join("repos");
+    let policies = temp_policies_granting("gh-publish");
+    register_publish_catalog(&pool, "gh-publish", "acme/api").await;
+    let forge = Arc::new(Mutex::new(ForgeState::default()));
+    let forge_url = start_fake_forge(Arc::clone(&forge)).await;
+
+    // Envoltorio sobre `fake-claude` que, al salir el agente, reemplaza `.home` por un archivo
+    // regular (simulando un agente que deja `.home` como archivo en la raíz).
+    let claude_wrapper = tmp.path().join("fake-claude-file-home.sh");
+    let real_claude = s.config.claude_bin.clone();
+    std::fs::write(
+        &claude_wrapper,
+        format!(
+            "#!/bin/sh\n\
+             '{real}' \"$@\"\n\
+             rc=$?\n\
+             if [ \"$1\" != '--version' ] && [ \"$1\" != '--help' ] && [ -d .home ]; then\n\
+               rm -rf .home\n\
+               printf 'soy-un-archivo\\n' > .home\n\
+             fi\n\
+             exit $rc\n",
+            real = real_claude.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&claude_wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let token = "ghs_T18eMismatchToken0123456789abcdef";
+    s.config.claude_bin = claude_wrapper;
+    s.config.policies_dir = policies.path().to_path_buf();
+    s.config.repos = registry_https("acme/api", "gh-publish");
+    s.config.repos_dir = Some(repos_dir.clone());
+    s.config.github_api_url = forge_url;
+    s.config.static_credentials.set("AK_CRED_GH_PUBLISH", token);
+
+    let issue_id = new_issue_with_repo(&app, "T-18e .home archivo", "cuerpo", "acme/api").await;
+    let mut w = worker(&app, s.config.clone()).await;
+    w.set_repo_git_bin(wrapper.clone());
+    w.set_publish_git_bin(wrapper);
+
+    let tick = w.tick().await.unwrap();
+    assert_eq!(tick.runs.len(), 1, "{tick:?}");
+    let run = &tick.runs[0];
+    assert_eq!(
+        run.published_pr, None,
+        "no debe abrir PR tras snapshot_mismatch"
+    );
+    assert_eq!(
+        forge.lock().unwrap().post_count,
+        0,
+        "no debe tocar la forja"
+    );
+    let saved = run.saved_commit.as_deref().expect("saved_commit");
+    let mirror = repos_dir.join("acme/api.git");
+    let expected_tree = git_ok(&mirror, &["rev-parse", &format!("{saved}^{{tree}}")]);
+
+    // Nada empujado al remoto bare.
+    let remote_ref = format!("refs/heads/{}", issue_branch_name(issue_id));
+    let remote_check = git_cmd(&remote, &["rev-parse", "--verify", "--quiet", &remote_ref])
+        .output()
+        .unwrap();
+    assert!(
+        !remote_check.status.success(),
+        "la rama no debió empujarse al remoto"
+    );
+
+    let verdict: Value = sqlx::query_scalar("SELECT verdict FROM verifications WHERE run_id = $1")
+        .bind(run.run_id.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(verdict["passed"], false, "{verdict}");
+    let diff_check = verdict["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "diff")
+        .expect("check diff");
+    assert_eq!(diff_check["passed"], false, "{diff_check}");
+    assert_eq!(diff_check["reason"], "snapshot_mismatch", "{diff_check}");
+    assert_eq!(
+        diff_check["evidence"]["expected"], expected_tree,
+        "{diff_check}"
+    );
+    assert_ne!(
+        diff_check["evidence"]["worktree_tree"], expected_tree,
+        "{diff_check}"
+    );
+    assert_eq!(diff_check["evidence"]["files"], 1, "{diff_check}");
+}
+
+/// T-18e (ronda 2, punto 1 — caso "falta" punta a punta por `Worker::run_job`): repo gestionado,
+/// rol con `diff` de raíz y la rama `ak/issue-<id>` del espejo borrada entre el guardado y la
+/// verificación (interceptando `resolve_expected_worktree_tree` mediante `repo_git_bin`) → falla
+/// cerrado con `snapshot_mismatch` (`expected` nulo) y no se publica ni se abre PR.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn snapshot_mismatch_when_mirror_branch_deleted_between_save_and_verify(pool: PgPool) {
+    let app = app_pool(&pool).await;
+    let mut s = setup("success", None);
+    write_role(
+        &s.roles,
+        &format!(
+            "name = \"{ROLE}\"\n\
+             tools = [\"Bash\", \"Read\", \"Edit\"]\n\
+             [[verifiers]]\n\
+             name = \"diff\"\n\
+             kind = \"diff\"\n\
+             base = \"main\"\n\
+             max_files = 10\n\
+             [[profiles]]\n\
+             name = \"dev-subscription\"\n\
+             harness = \"claude_code_cli\"\n\
+             provider = \"subscription\"\n\
+             model = \"claude-sonnet-5-5\"\n\
+             max_turns = 30\n"
+        ),
+    );
+    let tmp = TempDir::new().unwrap();
+    let (remote, _base_sha) = init_bare_remote(tmp.path());
+    let publish_wrapper = write_https_git_wrapper(tmp.path(), &remote);
+    let repos_dir = tmp.path().join("repos");
+    let policies = temp_policies_granting("gh-publish");
+    register_publish_catalog(&pool, "gh-publish", "acme/api").await;
+    let forge = Arc::new(Mutex::new(ForgeState::default()));
+    let forge_url = start_fake_forge(Arc::clone(&forge)).await;
+
+    let token = "ghs_T18eMissingBranchToken0123456789abc";
+    s.config.policies_dir = policies.path().to_path_buf();
+    s.config.repos = registry_https("acme/api", "gh-publish");
+    s.config.repos_dir = Some(repos_dir.clone());
+    s.config.github_api_url = forge_url;
+    s.config.static_credentials.set("AK_CRED_GH_PUBLISH", token);
+
+    let issue_id = new_issue_with_repo(&app, "T-18e rama borrada", "cuerpo", "acme/api").await;
+    let branch_ref = format!("refs/heads/{}", issue_branch_name(issue_id));
+    let branch_spec = format!("{branch_ref}^{{commit}}");
+    let mirror = repos_dir.join("acme/api.git");
+    let deleted_marker = tmp.path().join("branch-deleted.marker");
+
+    // Envoltorio de `repo_git_bin`: traduce el remoto HTTPS local y, cuando
+    // `resolve_expected_worktree_tree` consulta `refs/heads/ak/issue-<id>^{commit}` en el espejo,
+    // borra esa rama justo antes de resolver (simulando borrado/movimiento entre guardado y
+    // verificación).
+    let repo_wrapper = tmp.path().join("fake-repo-git-delete-branch.sh");
+    let repo_script = format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         saw_rev_parse=0\n\
+         saw_branch_spec=0\n\
+         replaced=0\n\
+         for arg in \"$@\"; do\n\
+           if [ \"$arg\" = \"rev-parse\" ]; then saw_rev_parse=1; fi\n\
+           if [ \"$arg\" = \"{branch_spec}\" ]; then saw_branch_spec=1; fi\n\
+           if [ \"$arg\" = \"{HTTPS_ORIGIN}\" ]; then\n\
+             set -- \"$@\" \"{remote}\"\n\
+             replaced=1\n\
+           else\n\
+             set -- \"$@\" \"$arg\"\n\
+           fi\n\
+           shift\n\
+         done\n\
+         if [ \"$saw_rev_parse\" = \"1\" ] && [ \"$saw_branch_spec\" = \"1\" ]; then\n\
+           if git --git-dir=\"{mirror}\" show-ref --verify --quiet \"{branch_ref}\"; then\n\
+             git --git-dir=\"{mirror}\" update-ref -d \"{branch_ref}\"\n\
+             : > \"{marker}\"\n\
+           fi\n\
+         fi\n\
+         if [ \"$replaced\" = \"1\" ]; then\n\
+           export GIT_ALLOW_PROTOCOL=file\n\
+         fi\n\
+         exec git \"$@\"\n",
+        remote = remote.display(),
+        mirror = mirror.display(),
+        marker = deleted_marker.display(),
+    );
+    std::fs::write(&repo_wrapper, repo_script).unwrap();
+    std::fs::set_permissions(&repo_wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut w = worker(&app, s.config.clone()).await;
+    w.set_repo_git_bin(repo_wrapper);
+    w.set_publish_git_bin(publish_wrapper);
+
+    let tick = w.tick().await.unwrap();
+    assert_eq!(tick.runs.len(), 1, "{tick:?}");
+    let run = &tick.runs[0];
+    assert!(
+        deleted_marker.exists(),
+        "el envoltorio debió borrar {branch_ref} en el espejo entre guardado y verificación"
+    );
+    assert!(
+        run.saved_commit.is_some(),
+        "save_run_branch debió guardar el commit antes del borrado: {run:?}"
+    );
+    assert_eq!(
+        run.published_pr, None,
+        "no debe abrir PR cuando falta la rama en el espejo"
+    );
+    assert_eq!(
+        forge.lock().unwrap().post_count,
+        0,
+        "no debe tocar la forja"
+    );
+
+    // Nada empujado al remoto bare.
+    let remote_check = git_cmd(&remote, &["rev-parse", "--verify", "--quiet", &branch_ref])
+        .output()
+        .unwrap();
+    assert!(
+        !remote_check.status.success(),
+        "la rama no debió empujarse al remoto"
+    );
+
+    let verdict: Value = sqlx::query_scalar("SELECT verdict FROM verifications WHERE run_id = $1")
+        .bind(run.run_id.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(verdict["passed"], false, "{verdict}");
+    let diff_check = verdict["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "diff")
+        .expect("check diff");
+    assert_eq!(diff_check["passed"], false, "{diff_check}");
+    assert_eq!(diff_check["reason"], "snapshot_mismatch", "{diff_check}");
+    assert!(
+        diff_check["evidence"]["expected"].is_null(),
+        "expected debe ser null cuando falta la rama del espejo: {diff_check}"
+    );
+    assert!(
+        diff_check["evidence"]["worktree_tree"].is_string(),
+        "worktree_tree medido debe quedar en la evidencia: {diff_check}"
+    );
+}

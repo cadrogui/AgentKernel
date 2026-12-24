@@ -70,8 +70,8 @@ use ak_supervisor::{
     DockerError, DockerLauncher, Removal, pep, read_guard, rtk,
 };
 use ak_verifiers::{
-    BasePin, BasePins, CheckResult, FailReason, GithubApi, HeadRef, HeadRefSource, SandboxExec,
-    Suite, SuiteDeps, VerifierSpec, VerifyContext,
+    BasePin, BasePins, CheckResult, ExpectedWorktreeTree, FailReason, GithubApi, HeadRef,
+    HeadRefSource, SandboxExec, Suite, SuiteDeps, VerifierSpec, VerifyContext,
 };
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -3438,6 +3438,21 @@ impl Worker {
                 halt_cancel.clone(),
             )));
             let suite = self.build_suite(&lease, &issue, verify_command).await?;
+            let suite = if let Some(repo_name) = workspace_repo.as_deref()
+                && suite.has_root_diff()
+            {
+                let expected = self
+                    .resolve_expected_worktree_tree(
+                        &lease,
+                        repo_name,
+                        report.saved_commit.as_deref(),
+                        &halt_cancel,
+                    )
+                    .await;
+                suite.with_expected_worktree_tree(expected)
+            } else {
+                suite
+            };
             let exec = self
                 .verifier_exec(&lease, &paths, &redactor)
                 .with_cancel(halt_cancel.clone());
@@ -3959,6 +3974,99 @@ impl Worker {
         );
         report.issue_state = Some(state);
         Ok(report)
+    }
+
+    /// Resuelve en el host el identificador del árbol de `runs.saved_commit` para los
+    /// verificadores `diff` de raíz (T-18e, ADR-0042). Vale siempre que la corrida tenga
+    /// `workspace_repo` (también sin `publish_credential`).
+    ///
+    /// Comprueba en el espejo bare (bajo candado de repo y con git endurecido sin protocolos) que
+    /// `refs/heads/ak/issue-<id>` sigue apuntando a `saved_commit` y resuelve
+    /// `<saved_commit>^{tree}`. Si falta `saved_commit`, la rama se movió o hay error, devuelve
+    /// [`ExpectedWorktreeTree::Missing`] para que el `diff` falle cerrado con `snapshot_mismatch`.
+    async fn resolve_expected_worktree_tree(
+        &self,
+        lease: &Lease,
+        repo_name: &str,
+        saved_commit: Option<&str>,
+        cancel: &CancelFlag,
+    ) -> ExpectedWorktreeTree {
+        if cancel.is_cancelled() {
+            return ExpectedWorktreeTree::Missing;
+        }
+        let Some(saved_commit) = saved_commit.map(str::to_owned) else {
+            tracing::warn!(
+                run_id = %lease.run_id,
+                issue_id = %lease.issue_id,
+                repo = %repo_name,
+                "la corrida no tiene saved_commit al resolver el árbol esperado para diff (falla cerrado)"
+            );
+            return ExpectedWorktreeTree::Missing;
+        };
+        let (Some(entry), Some(repos_dir)) = (
+            self.config.repos.get(repo_name).cloned(),
+            self.config.repos_dir.clone(),
+        ) else {
+            tracing::warn!(
+                run_id = %lease.run_id,
+                issue_id = %lease.issue_id,
+                repo = %repo_name,
+                "repositorio no registrado o AK_REPOS_DIR ausente al resolver el árbol esperado para diff"
+            );
+            return ExpectedWorktreeTree::Missing;
+        };
+        let issue_id = lease.issue_id;
+        let timeout = self.config.repo_git_timeout;
+        let git_bin = self.repo_git_bin.clone();
+        let cancel_flag = cancel.clone();
+        let commit_for_task = saved_commit.clone();
+        match tokio::task::spawn_blocking(move || {
+            repo::resolve_saved_commit_tree_with_git(
+                &repos_dir,
+                &entry,
+                issue_id,
+                &commit_for_task,
+                timeout,
+                Some(&cancel_flag),
+                &git_bin,
+            )
+        })
+        .await
+        {
+            Ok(Ok(Some(tree))) => ExpectedWorktreeTree::Tree(tree),
+            Ok(Ok(None)) if cancel.is_cancelled() => ExpectedWorktreeTree::Missing,
+            Ok(Ok(None)) => {
+                tracing::warn!(
+                    run_id = %lease.run_id,
+                    issue_id = %lease.issue_id,
+                    repo = %repo_name,
+                    saved_commit = %saved_commit,
+                    "no se pudo confirmar refs/heads/ak/issue-<id> == saved_commit o resolver su árbol (falla cerrado)"
+                );
+                ExpectedWorktreeTree::Missing
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    run_id = %lease.run_id,
+                    issue_id = %lease.issue_id,
+                    repo = %repo_name,
+                    saved_commit = %saved_commit,
+                    error = %err,
+                    "error al resolver el árbol de saved_commit en el espejo (falla cerrado)"
+                );
+                ExpectedWorktreeTree::Missing
+            }
+            Err(err) => {
+                tracing::error!(
+                    run_id = %lease.run_id,
+                    issue_id = %lease.issue_id,
+                    repo = %repo_name,
+                    error = %err,
+                    "la tarea de resolución del árbol esperado terminó mal (falla cerrado)"
+                );
+                ExpectedWorktreeTree::Missing
+            }
+        }
     }
 
     /// Paso previo a publicar (T-14, ADR-0074 §5.2): escanea la rama `ak/issue-<id>` en el espejo

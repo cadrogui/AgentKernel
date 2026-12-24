@@ -102,6 +102,12 @@ const MAX_NESTED_REPOS: usize = 20;
 pub const MAX_PUSHED_COMMITS: usize = 50;
 /// Salida del script cuando un commit empujado por la corrida no está en el repo local.
 const EXIT_PUSHED_MISSING: i32 = 5;
+/// Salida del script cuando no existe base común entre la base fijada `P` y un objetivo `X`.
+const EXIT_NO_MERGE_BASE: i32 = 6;
+/// Salida del script cuando hay más de una base común entre `P` y `X` (historias cruzadas).
+const EXIT_MERGE_BASE_AMBIGUOUS: i32 = 7;
+/// Salida del script cuando `merge-tree` detecta conflicto entre `P` y `X` desde su base común `B`.
+const EXIT_MERGE_CONFLICT: i32 = 8;
 /// Bytes de las líneas cambiadas de cada archivo de un `diff -U0`, en el orden de `--raw`. Las
 /// líneas de contenido llevan el indicador `<`/`>` (`--output-indicator-*`): ninguna cabecera
 /// de git empieza así, y una línea de contenido nunca se confunde con `--- a/...` o con
@@ -178,12 +184,17 @@ impl DiffCheck {
     /// Lista en `$out` los gitlinks de `sha` que cubren una ruta prohibida (líneas de
     /// `ls-tree` con modo 160000). Las rutas son del árbol base, no del agente: una línea
     /// forjada con un salto de línea solo podría dar un falso positivo (falla cerrado).
-    fn gitlink_probe(&self, git: &str, sha: &str, out: &str) -> String {
+    fn gitlink_probe(&self, git: &str, sha: &str, out: &str, append: bool) -> String {
         let (paths, ancestors) = self.gitlink_pathspecs();
         if paths.is_empty() {
-            return format!(": > {out}\n");
+            return if append {
+                String::new()
+            } else {
+                format!(": > {out}\n")
+            };
         }
         let quote = |list: &[String]| list.iter().map(|p| sh_quote(p)).collect::<Vec<_>>();
+        let redir = if append { ">>" } else { ">" };
         let mut script = format!(
             "{git} ls-tree -r -z {sha} -- {} > {out}.lt\n",
             quote(&paths).join(" ")
@@ -195,7 +206,7 @@ impl DiffCheck {
             ));
         }
         script.push_str(&format!(
-            "tr '\\0' '\\n' < {out}.lt | grep '^{GITLINK_MODE} ' > {out} || true\n"
+            "tr '\\0' '\\n' < {out}.lt | grep '^{GITLINK_MODE} ' {redir} {out} || true\n"
         ));
         script
     }
@@ -219,14 +230,17 @@ impl DiffCheck {
              cat \"$d/links\"\n",
             dir = self.dir,
             base = self.base,
-            probe = self.gitlink_probe("gp", "\"$b\"", "\"$d/links\""),
+            probe = self.gitlink_probe("gp", "\"$b\"", "\"$d/links\"", false),
         )
     }
 
     /// `sha` y `pushed` son ids de objeto validados ([`is_object_id`]). La salida son partes
     /// `ak-part <nombre> <bytes>\n<bytes>`: el contenido nunca se confunde con un separador.
-    /// Cada diff (índice contra la base, `HEAD` contra la base y cada commit empujado contra la
-    /// base) emite su terna `numstat`, `raw`, `bytes`, en ese orden.
+    /// Para cada objetivo `X` (árbol de trabajo como commit temporal sobre `HEAD`, `HEAD` y cada
+    /// commit empujado), calcula la base única `B = merge-base --all P X`: si `B = P`, compara
+    /// `P` contra `X`; si `B ≠ P`, calcula `T = merge-tree --write-tree --no-messages
+    /// --merge-base=B P X` y compara `P` contra `T`. Cada diff emite su terna `numstat`, `raw`,
+    /// `bytes`, en ese orden.
     fn script(&self, sha: &str, pushed: &[String]) -> String {
         let format = if sha.len() == 64 { "sha256" } else { "sha1" };
         let diff = "--no-renames --no-ext-diff --no-textconv";
@@ -238,19 +252,42 @@ impl DiffCheck {
                  || {{ echo 'commit empujado {commit} ausente del repo local' >&2; \
                  exit {EXIT_PUSHED_MISSING}; }}\n"
             ));
-            diffs.push_str(&format!("one '{sha}' '{commit}'\n"));
+            diffs.push_str(&format!(
+                "resolve_base '{commit}'\n\
+                 b_push=\"$MB\"\n\
+                 printf '%s %s\\n' '{commit}' \"$b_push\" >> \"$d/pushed_bases\"\n\
+                 printf '%s\\n' \"$b_push\" >> \"$d/bases\"\n\
+                 merge_diff \"$b_push\" '{commit}'\n"
+            ));
         }
-        // En la raíz del directorio de trabajo excluimos `.home/` si y solo si es un directorio
-        // real sin `.git` adentro: un enlace, un archivo o un repo anidado en `.home` SÍ se
-        // incluyen en el índice para que se cuenten (H44).
+        // En la raíz del directorio de trabajo:
+        // 1. Si `HEAD` tiene `.home` como árbol (p. ej. commiteado en modo host), sacarlo del
+        //    índice temporal antes de `add -u`, igual que `repo_save` (T-18e). Si `.home` es un
+        //    archivo, enlace o gitlink, no se toca: se sigue contando y además dará
+        //    `snapshot_mismatch`.
+        // 2. Excluir `.home/` de los no rastreados si y solo si es un directorio real sin `.git`
+        //    adentro: un enlace, un archivo o un repo anidado en `.home` SÍ se incluyen en el
+        //    índice para que se cuenten (H44).
+        let drop_head_home = if is_workdir_root(&self.dir) {
+            "if [ \"$(gw cat-file -t \"$head:.home\" 2>/dev/null || true)\" = 'tree' ]; then \
+             gw rm --cached --ignore-unmatch -r -q -- .home; fi\n"
+        } else {
+            ""
+        };
         let ls_others = if is_workdir_root(&self.dir) {
             "excl_home=''\n\
              if [ -d \"$top/.home\" ] && [ ! -L \"$top/.home\" ] \
              && [ ! -e \"$top/.home/.git\" ] && [ ! -L \"$top/.home/.git\" ]; then \
              excl_home='--exclude=/.home/'; fi\n\
-             g ls-files -z --others --exclude-from=\"$d/exclude\" $excl_home > \"$d/new\""
+             gw ls-files -z --others --exclude-from=\"$d/exclude\" $excl_home > \"$d/new\""
         } else {
-            "g ls-files -z --others --exclude-from=\"$d/exclude\" > \"$d/new\""
+            "gw ls-files -z --others --exclude-from=\"$d/exclude\" > \"$d/new\""
+        };
+        let probe_body = self.gitlink_probe("g", "\"$b\"", "\"$d/links\"", true);
+        let probe_loop = if probe_body.is_empty() {
+            String::new()
+        } else {
+            format!("for b in $(sort -u \"$d/bases\"); do\n{probe_body}done\n")
         };
         format!(
             "set -e\n\
@@ -268,19 +305,46 @@ impl DiffCheck {
              export GIT_DIR=\"$d/git\" GIT_WORK_TREE=\"$top\" GIT_INDEX_FILE=\"$d/index\" \
              GIT_ALTERNATE_OBJECT_DIRECTORIES=\"$top/.git/objects\"\n\
              g() {{ git --no-replace-objects --attr-source={sha} -c safe.directory='*' \
-             -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.excludesFile=/dev/null \
-             -c core.attributesFile=/dev/null -c core.commitGraph=false \"$@\"; }}\n\
+             -c core.autocrlf=false -c core.ignorecase=false -c core.precomposeunicode=false \
+             -c core.filemode=true -c core.fsmonitor=false -c core.hooksPath=/dev/null \
+             -c core.excludesFile=/dev/null -c core.attributesFile=/dev/null \
+             -c core.commitGraph=false -c core.multiPackIndex=false \
+             -c pack.useBitmaps=false \"$@\"; }}\n\
              g cat-file -e '{sha}^{{commit}}'\n\
              g cat-file -e \"$head^{{commit}}\"\n\
              {present}\
+             resolve_base() {{ x=\"$1\"; rc=0; \
+             mb=$(g merge-base --all '{sha}' \"$x\") || rc=$?; \
+             if [ \"$rc\" -eq 1 ]; then echo \"sin base comun con $x\" >&2; \
+             exit {EXIT_NO_MERGE_BASE}; elif [ \"$rc\" -ne 0 ]; then exit \"$rc\"; fi; \
+             set -- $mb; \
+             if [ \"$#\" -eq 0 ]; then echo \"sin base comun con $x\" >&2; \
+             exit {EXIT_NO_MERGE_BASE}; elif [ \"$#\" -gt 1 ]; then \
+             echo \"base comun ambigua con $x\" >&2; exit {EXIT_MERGE_BASE_AMBIGUOUS}; fi; \
+             MB=\"$1\"; }}\n\
+             resolve_base \"$head\"\n\
+             b_head=\"$MB\"\n\
+             gw() {{ git --no-replace-objects --attr-source=\"$b_head\" -c safe.directory='*' \
+             -c core.autocrlf=false -c core.ignorecase=false -c core.precomposeunicode=false \
+             -c core.filemode=true -c core.fsmonitor=false -c core.hooksPath=/dev/null \
+             -c core.excludesFile=/dev/null -c core.attributesFile=/dev/null \
+             -c core.commitGraph=false -c core.multiPackIndex=false \
+             -c pack.useBitmaps=false \"$@\"; }}\n\
              : > \"$d/exclude\"\n\
-             if g cat-file -e '{sha}:.gitignore' 2>/dev/null; then \
-             g cat-file blob '{sha}:.gitignore' > \"$d/exclude\"; fi\n\
-             g read-tree '{sha}'\n\
-             g add -u\n\
+             if gw cat-file -e \"$b_head:.gitignore\" 2>/dev/null; then \
+             gw cat-file blob \"$b_head:.gitignore\" > \"$d/exclude\"; fi\n\
+             gw read-tree \"$head\"\n\
+             {drop_head_home}\
+             gw add -u\n\
              {ls_others}\n\
              if [ -s \"$d/new\" ]; then \
-             g add --force --pathspec-from-file=\"$d/new\" --pathspec-file-nul; fi\n\
+             gw add --force --pathspec-from-file=\"$d/new\" --pathspec-file-nul; fi\n\
+             wt_tree=$(gw write-tree)\n\
+             wt=$(GIT_AUTHOR_NAME=ak GIT_AUTHOR_EMAIL=ak@agentkernel.invalid \
+             GIT_AUTHOR_DATE='1970-01-01T00:00:00Z' \
+             GIT_COMMITTER_NAME=ak GIT_COMMITTER_EMAIL=ak@agentkernel.invalid \
+             GIT_COMMITTER_DATE='1970-01-01T00:00:00Z' \
+             g commit-tree \"$wt_tree\" -p \"$head\" -m 'ak-worktree')\n\
              emit() {{ printf 'ak-part %s %s\\n' \"$1\" \"$(wc -c < \"$2\" | tr -d ' ')\"; \
              cat \"$2\"; }}\n\
              : > \"$d/raw\"\n\
@@ -291,16 +355,29 @@ impl DiffCheck {
              LC_ALL=C tr '\\000' '@' < \"$d/p\" | LC_ALL=C awk '{BYTES_AWK}' > \"$d/b\"; \
              cat \"$d/r\" >> \"$d/raw\"; \
              emit numstat \"$d/n\"; emit raw \"$d/r\"; emit bytes \"$d/b\"; }}\n\
-             one --cached '{sha}'\n\
-             one '{sha}' \"$head\"\n\
+             merge_diff() {{ b=\"$1\"; x=\"$2\"; \
+             if [ \"$b\" = '{sha}' ]; then one '{sha}' \"$x\"; else \
+             rc=0; t=$(g merge-tree --write-tree --no-messages --merge-base=\"$b\" '{sha}' \"$x\") \
+             || rc=$?; \
+             if [ \"$rc\" -eq 1 ]; then \
+             echo \"conflicto al mergear $x sobre {sha} desde $b\" >&2; \
+             exit {EXIT_MERGE_CONFLICT}; elif [ \"$rc\" -ne 0 ]; then exit \"$rc\"; fi; \
+             one '{sha}' \"$t\"; fi; }}\n\
+             merge_diff \"$b_head\" \"$wt\"\n\
+             merge_diff \"$b_head\" \"$head\"\n\
+             : > \"$d/bases\"\n\
+             printf '%s\\n' '{sha}' \"$b_head\" >> \"$d/bases\"\n\
+             : > \"$d/pushed_bases\"\n\
              {diffs}\
              tr '\\0' '\\n' < \"$d/raw\" | grep '^:' | cut -d' ' -f3,4 | tr ' ' '\\n' | sort -u \
              | g cat-file --batch-check='%(objectname) %(objectsize)' > \"$d/sizes\"\n\
-             {probe}\
+             : > \"$d/links\"\n\
+             {probe_loop}\
              printf '%s' \"$head\" > \"$d/head\"\n\
-             for part in head sizes links; do emit \"$part\" \"$d/$part\"; done\n",
+             printf '%s' \"$b_head\" > \"$d/head_base\"\n\
+             printf '%s' \"$wt_tree\" > \"$d/worktree_tree\"\n\
+             for part in head head_base worktree_tree pushed_bases sizes links; do emit \"$part\" \"$d/$part\"; done\n",
             dir = self.dir,
-            probe = self.gitlink_probe("g", &format!("'{sha}'"), "\"$d/links\""),
         )
     }
 
@@ -383,6 +460,9 @@ impl DiffCheck {
         if !diff.base_gitlinks.is_empty() {
             return self.unavailable(serde_json::json!({
                 "base_sha": sha,
+                "head_merge_base": diff.head_merge_base,
+                "worktree_tree": diff.worktree_tree,
+                "pushed_merge_bases": diff.pushed_merge_bases,
                 "error": "forbidden_gitlink",
                 "paths": diff.base_gitlinks.iter().take(MAX_LISTED_PATHS).collect::<Vec<_>>(),
             }));
@@ -405,7 +485,10 @@ impl DiffCheck {
                 serde_json::json!({
                     "base_sha": sha,
                     "head_sha": diff.head,
+                    "head_merge_base": diff.head_merge_base,
+                    "worktree_tree": diff.worktree_tree,
                     "pushed": pushed,
+                    "pushed_merge_bases": diff.pushed_merge_bases,
                     "push_repo": self.repo,
                     "paths": forbidden.iter().take(MAX_LISTED_PATHS).collect::<Vec<_>>(),
                     "count": forbidden.len(),
@@ -433,7 +516,10 @@ impl DiffCheck {
         let evidence = serde_json::json!({
             "base_sha": sha,
             "head_sha": diff.head,
+            "head_merge_base": diff.head_merge_base,
+            "worktree_tree": diff.worktree_tree,
             "pushed": pushed,
+            "pushed_merge_bases": diff.pushed_merge_bases,
             "push_repo": self.repo,
             "files": files,
             "changed_lines": lines,
@@ -514,6 +600,10 @@ impl Verifier for DiffCheck {
 
     fn kind(&self) -> &'static str {
         "diff"
+    }
+
+    fn is_root_diff(&self) -> bool {
+        is_workdir_root(&self.dir)
     }
 
     fn pin_base<'a>(
@@ -632,6 +722,30 @@ impl Verifier for DiffCheck {
                         "stderr": exec.stderr_tail,
                     }))
                 }
+                ExecStatus::Exited(Some(EXIT_NO_MERGE_BASE)) => {
+                    self.unavailable(serde_json::json!({
+                        "base_sha": sha,
+                        "error": "no_merge_base",
+                        "pushed": pushed,
+                        "stderr": exec.stderr_tail,
+                    }))
+                }
+                ExecStatus::Exited(Some(EXIT_MERGE_BASE_AMBIGUOUS)) => {
+                    self.unavailable(serde_json::json!({
+                        "base_sha": sha,
+                        "error": "merge_base_ambiguous",
+                        "pushed": pushed,
+                        "stderr": exec.stderr_tail,
+                    }))
+                }
+                ExecStatus::Exited(Some(EXIT_MERGE_CONFLICT)) => {
+                    self.unavailable(serde_json::json!({
+                        "base_sha": sha,
+                        "error": "merge_conflict",
+                        "pushed": pushed,
+                        "stderr": exec.stderr_tail,
+                    }))
+                }
                 ExecStatus::Exited(code) => self.unavailable(serde_json::json!({
                     "base_sha": sha,
                     "exit_code": code,
@@ -683,7 +797,14 @@ impl Verifier for DiffCheck {
             if covers(&result, &now) {
                 return result;
             }
-            let again = self.verify(ctx).await;
+            let first_worktree_tree = result.evidence.get("worktree_tree").cloned();
+            let mut again = self.verify(ctx).await;
+            if let Some(tree) = first_worktree_tree
+                && let Some(obj) = again.evidence.as_object_mut()
+                && obj.contains_key("worktree_tree")
+            {
+                obj.insert("worktree_tree".to_owned(), tree);
+            }
             if !again.passed {
                 return again;
             }
@@ -720,8 +841,11 @@ struct Change {
 #[derive(Debug, Default)]
 struct DiffOutput {
     head: String,
+    head_merge_base: String,
+    worktree_tree: String,
+    pushed_merge_bases: BTreeMap<String, String>,
     changes: Vec<Change>,
-    /// Gitlinks de la base que cubren una ruta prohibida.
+    /// Gitlinks de la base (`P` y cada `B` distinto de `P`) que cubren una ruta prohibida.
     base_gitlinks: Vec<String>,
 }
 
@@ -747,6 +871,14 @@ impl DiffOutput {
                 .collect()
         };
         let head = String::from_utf8_lossy(part("head")?).into_owned();
+        let head_merge_base = String::from_utf8_lossy(part("head_base")?).into_owned();
+        let worktree_tree = String::from_utf8_lossy(part("worktree_tree")?)
+            .trim()
+            .to_ascii_lowercase();
+        if !is_object_id(&worktree_tree) {
+            return None;
+        }
+        let pushed_merge_bases = parse_pushed_bases(part("pushed_bases")?);
         let sizes = parse_sizes(part("sizes")?);
         let (numstats, raws, bytes) = (all("numstat"), all("raw"), all("bytes"));
         if numstats.is_empty() || numstats.len() != raws.len() || raws.len() != bytes.len() {
@@ -785,6 +917,9 @@ impl DiffOutput {
         }
         Some(Self {
             head,
+            head_merge_base,
+            worktree_tree,
+            pushed_merge_bases,
             changes: changes.into_values().collect(),
             base_gitlinks: parse_gitlinks(part("links")?),
         })
@@ -891,13 +1026,34 @@ fn parse_sizes(raw: &[u8]) -> BTreeMap<String, u64> {
         .collect()
 }
 
-/// Líneas `160000 commit <id>\t<ruta>` de `ls-tree`: las rutas.
-fn parse_gitlinks(raw: &[u8]) -> Vec<String> {
+/// `<commit> <base>` por línea (base común calculada para cada commit publicado).
+fn parse_pushed_bases(raw: &[u8]) -> BTreeMap<String, String> {
     String::from_utf8_lossy(raw)
         .lines()
-        .filter(|line| line.starts_with(&format!("{GITLINK_MODE} ")))
-        .filter_map(|line| line.split_once('\t').map(|(_, path)| path.to_owned()))
+        .filter_map(|line| {
+            let (commit, base) = line.split_once(' ')?;
+            let commit = commit.to_ascii_lowercase();
+            let base = base.to_ascii_lowercase();
+            (is_object_id(&commit) && is_object_id(&base)).then_some((commit, base))
+        })
         .collect()
+}
+
+/// Líneas `160000 commit <id>\t<ruta>` de `ls-tree`: las rutas (sin duplicados).
+fn parse_gitlinks(raw: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in String::from_utf8_lossy(raw).lines() {
+        if !line.starts_with(&format!("{GITLINK_MODE} ")) {
+            continue;
+        }
+        if let Some((_, path)) = line.split_once('\t') {
+            let path = path.to_owned();
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
 }
 
 /// `archivos líneas bytes` por repo anidado, en orden.
@@ -975,6 +1131,9 @@ mod tests {
 
     fn output_with(diffs: &[(&[u8], &[u8], &[u8])], sizes: &[u8], links: &[u8]) -> DiffOutput {
         let mut all = part("head", SHA.as_bytes());
+        all.extend(part("head_base", SHA.as_bytes()));
+        all.extend(part("worktree_tree", SHA.as_bytes()));
+        all.extend(part("pushed_bases", b""));
         for (numstat, raw, bytes) in diffs {
             all.extend(part("numstat", numstat));
             all.extend(part("raw", raw));
@@ -1067,12 +1226,44 @@ mod tests {
         // E8-S8: un `bytes` que no cuadra con su `raw` (o una terna incompleta) es ilegible.
         let raw = format!(":100644 100644 {SHA} {SHA} M\0a.txt\0");
         let mut bad = part("head", SHA.as_bytes());
+        bad.extend(part("head_base", SHA.as_bytes()));
+        bad.extend(part("worktree_tree", SHA.as_bytes()));
+        bad.extend(part("pushed_bases", b""));
         bad.extend(part("numstat", b"1\t0\ta.txt\x00"));
         bad.extend(part("raw", raw.as_bytes()));
         bad.extend(part("bytes", b"1\n2\n"));
         bad.extend(part("sizes", b""));
         bad.extend(part("links", b""));
         assert!(DiffOutput::parse(&bad).is_none());
+        // T-18d-2 (ronda 2) y T-18e (ronda 2): `head_base`, `worktree_tree` y `pushed_bases`
+        // son obligatorias; cada caso omite solo la parte que prueba.
+        let mut missing_head_base = part("head", SHA.as_bytes());
+        missing_head_base.extend(part("worktree_tree", SHA.as_bytes()));
+        missing_head_base.extend(part("pushed_bases", b""));
+        missing_head_base.extend(part("numstat", b""));
+        missing_head_base.extend(part("raw", b""));
+        missing_head_base.extend(part("bytes", b""));
+        missing_head_base.extend(part("sizes", b""));
+        missing_head_base.extend(part("links", b""));
+        assert!(DiffOutput::parse(&missing_head_base).is_none());
+        let mut missing_pushed_bases = part("head", SHA.as_bytes());
+        missing_pushed_bases.extend(part("head_base", SHA.as_bytes()));
+        missing_pushed_bases.extend(part("worktree_tree", SHA.as_bytes()));
+        missing_pushed_bases.extend(part("numstat", b""));
+        missing_pushed_bases.extend(part("raw", b""));
+        missing_pushed_bases.extend(part("bytes", b""));
+        missing_pushed_bases.extend(part("sizes", b""));
+        missing_pushed_bases.extend(part("links", b""));
+        assert!(DiffOutput::parse(&missing_pushed_bases).is_none());
+        let mut missing_worktree_tree = part("head", SHA.as_bytes());
+        missing_worktree_tree.extend(part("head_base", SHA.as_bytes()));
+        missing_worktree_tree.extend(part("pushed_bases", b""));
+        missing_worktree_tree.extend(part("numstat", b""));
+        missing_worktree_tree.extend(part("raw", b""));
+        missing_worktree_tree.extend(part("bytes", b""));
+        missing_worktree_tree.extend(part("sizes", b""));
+        missing_worktree_tree.extend(part("links", b""));
+        assert!(DiffOutput::parse(&missing_worktree_tree).is_none());
         let links = output(
             b"",
             b"",
@@ -1162,5 +1353,35 @@ mod tests {
         out.exclude_root_home();
         let kept: Vec<&str> = out.changes.iter().map(|c| c.path.as_str()).collect();
         assert_eq!(kept, vec![".home", ".homework", "sub/.home/b.txt"]);
+    }
+
+    #[test]
+    fn parses_merge_bases_and_deduplicates_gitlinks() {
+        let base_head = "1".repeat(40);
+        let push_a = "2".repeat(40);
+        let base_a = "3".repeat(40);
+        let mut all = part("head", SHA.as_bytes());
+        all.extend(part("head_base", base_head.as_bytes()));
+        all.extend(part("worktree_tree", SHA.as_bytes()));
+        all.extend(part(
+            "pushed_bases",
+            format!("{push_a} {base_a}\n").as_bytes(),
+        ));
+        all.extend(part("numstat", b""));
+        all.extend(part("raw", b""));
+        all.extend(part("bytes", b""));
+        all.extend(part("sizes", b""));
+        all.extend(part(
+            "links",
+            format!("160000 commit {SHA}\tvendor/lib\n160000 commit {SHA}\tvendor/lib\n")
+                .as_bytes(),
+        ));
+        let out = DiffOutput::parse(&all).unwrap();
+        assert_eq!(out.head_merge_base, base_head);
+        assert_eq!(
+            out.pushed_merge_bases.get(&push_a).map(String::as_str),
+            Some(base_a.as_str())
+        );
+        assert_eq!(out.base_gitlinks, vec!["vendor/lib"]);
     }
 }
