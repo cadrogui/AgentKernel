@@ -62,7 +62,8 @@ struct RoleFile {
 }
 
 /// Lee `[merge]` del rol. Exige exactamente un verificador `github_checks` (el CI de la forja
-/// es lo mínimo para mergear y da el repo) y una credencial con nombre de catálogo.
+/// es lo mínimo para mergear y da el repo), una credencial con nombre de catálogo y que no se
+/// combine `method = "rebase"` con un verificador `diff` (que mide un merge o un squash).
 pub fn parse_role_merge(
     src: &str,
     origin: &str,
@@ -81,6 +82,17 @@ pub fn parse_role_merge(
             "[merge] credential {:?}: nombre del catálogo [a-z0-9][a-z0-9_-]*",
             raw.credential
         )));
+    }
+    if raw.method == MergeMethod::Rebase
+        && verifiers
+            .iter()
+            .any(|v| matches!(v, VerifierSpec::Diff { .. }))
+    {
+        return Err(invalid(
+            "[merge] method = \"rebase\" es incompatible con verificadores kind = \"diff\": \
+             el verificador diff mide un merge o un squash, no un rebase"
+                .into(),
+        ));
     }
     let checks: Vec<(&str, &str)> = verifiers
         .iter()

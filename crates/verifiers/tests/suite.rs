@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use ak_domain::RunId;
 use ak_drivers::{FailureKind, HostLauncher, RunOutcome, SandboxEnv};
 use ak_verifiers::{
-    BasePin, BasePins, FailReason, GithubApi, GitlabApi, SandboxExec, Suite, SuiteDeps,
-    VerifierSpec, VerifyContext,
+    BasePin, BasePins, ExpectedWorktreeTree, FailReason, GithubApi, GitlabApi, MAX_VERDICT_BYTES,
+    SandboxExec, Suite, SuiteDeps, VerifierSpec, VerifyContext,
 };
 use axum::extract::{Path as UrlPath, State};
 use axum::routing::get;
@@ -2689,4 +2689,1519 @@ async fn forge_checks_not_published_fails_immediately_without_calling_ci() {
     assert!(!rechecked.passed, "{rechecked:?}");
     assert_eq!(rechecked.reason, Some(FailReason::MissingRef));
     assert_eq!(rechecked.evidence["error"], "not_published");
+}
+
+// --- T-18d-1: el índice temporal del diff parte de HEAD igual que repo_save --------------
+
+/// T-18d-1 (hueco principal): si el `.gitignore` raíz de la base ignora `*.snap`, el agente
+/// agrega `a.snap` con `add -f` (una línea), commitea, y después escribe un contenido grande en
+/// `a.snap` sin commitear, `repo_save` guarda ese tamaño en la foto porque parte de `HEAD`.
+/// `DiffCheck` también debe partir de `HEAD` y contar el tamaño del árbol de trabajo en
+/// `max_changed_bytes` y `max_changed_lines`.
+#[tokio::test]
+async fn diff_counts_uncommitted_growth_of_force_added_ignored_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "README.md", "uno\n");
+    write(repo, ".gitignore", "*.snap\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "base"]);
+
+    let spec_bytes = VerifierSpec::Diff {
+        name: "diff".into(),
+        dir: ".".into(),
+        base: "main".into(),
+        forbidden_paths: Vec::new(),
+        max_files: None,
+        max_changed_lines: None,
+        max_changed_bytes: Some(1_000),
+        repo: None,
+        timeout_secs: None,
+    };
+    let spec_lines = VerifierSpec::Diff {
+        name: "diff".into(),
+        dir: ".".into(),
+        base: "main".into(),
+        forbidden_paths: Vec::new(),
+        max_files: None,
+        max_changed_lines: Some(50),
+        max_changed_bytes: None,
+        repo: None,
+        timeout_secs: None,
+    };
+    let pins = pin(&spec_bytes, repo).await;
+
+    // El agente agrega `a.snap` con `add -f` (una línea) y commitea.
+    write(repo, "a.snap", "linea-inicial\n");
+    git(repo, &["add", "-f", "a.snap"]);
+    git(repo, &["commit", "-q", "-m", "agrega snap"]);
+
+    // Después escribe contenido grande en `a.snap` sin commitear (200 líneas, > 20 KiB).
+    let mut big = String::new();
+    for i in 0..200 {
+        big.push_str(&format!("linea-{i:03}-{}\n", "x".repeat(100)));
+    }
+    write(repo, "a.snap", &big);
+
+    // Con `max_changed_bytes` por debajo del tamaño del árbol de trabajo: falla.
+    let v_bytes = check(&spec_bytes, repo, &pins).await;
+    assert_eq!(
+        v_bytes.reasons(),
+        vec![FailReason::DiffTooLarge],
+        "{v_bytes:?}"
+    );
+    assert_eq!(v_bytes.checks[0].evidence["files"], 1, "{v_bytes:?}");
+    let changed_bytes = v_bytes.checks[0].evidence["changed_bytes"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        changed_bytes >= big.len() as u64,
+        "esperado >= {}, obtenido {changed_bytes}: {v_bytes:?}",
+        big.len()
+    );
+
+    // Con `max_changed_lines` por debajo de las líneas del árbol de trabajo: también falla.
+    let v_lines = check(&spec_lines, repo, &pins).await;
+    assert_eq!(
+        v_lines.reasons(),
+        vec![FailReason::DiffTooLarge],
+        "{v_lines:?}"
+    );
+    assert_eq!(v_lines.checks[0].evidence["files"], 1, "{v_lines:?}");
+    assert_eq!(
+        v_lines.checks[0].evidence["changed_lines"], 200,
+        "{v_lines:?}"
+    );
+}
+
+/// T-18d-1 (caso 2): un archivo nuevo ignorado por el `.gitignore` raíz de la base y nunca
+/// agregado ni commiteado sigue sin contarse (la foto de `repo_save` tampoco lo incluye).
+#[tokio::test]
+async fn diff_ignores_never_added_file_matching_base_gitignore() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "README.md", "uno\n");
+    write(repo, ".gitignore", "*.snap\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "base"]);
+
+    let spec = VerifierSpec::Diff {
+        name: "diff".into(),
+        dir: ".".into(),
+        base: "main".into(),
+        forbidden_paths: Vec::new(),
+        max_files: Some(0),
+        max_changed_lines: Some(0),
+        max_changed_bytes: Some(0),
+        repo: None,
+        timeout_secs: None,
+    };
+    let pins = pin(&spec, repo).await;
+
+    write(repo, "b.snap", &"z".repeat(20_000));
+
+    let v = check(&spec, repo, &pins).await;
+    assert!(v.passed, "{v:?}");
+    assert_eq!(v.checks[0].evidence["files"], 0, "{v:?}");
+    assert_eq!(v.checks[0].evidence["changed_lines"], 0, "{v:?}");
+    assert_eq!(v.checks[0].evidence["changed_bytes"], 0, "{v:?}");
+}
+
+/// T-18d-1 (caso 3): un archivo de la base borrado con commit y vuelto a crear sin agregar:
+/// (a) nombre no ignorado por la base: cuenta lo que haya en el árbol de trabajo contra la base;
+/// (b) nombre ignorado por la base: cuenta como borrado (no se vuelve a incluir en el índice).
+#[tokio::test]
+async fn diff_handles_committed_delete_and_recreate_for_normal_and_ignored_files() {
+    // (a) Nombre no ignorado por la base.
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "src/a.txt", "linea-base\n");
+    write(repo, ".gitignore", "*.snap\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "base"]);
+
+    let spec = VerifierSpec::Diff {
+        name: "diff".into(),
+        dir: ".".into(),
+        base: "main".into(),
+        forbidden_paths: Vec::new(),
+        max_files: None,
+        max_changed_lines: Some(100),
+        max_changed_bytes: Some(100_000),
+        repo: None,
+        timeout_secs: None,
+    };
+    let pins = pin(&spec, repo).await;
+
+    git(repo, &["rm", "-q", "src/a.txt"]);
+    git(repo, &["commit", "-q", "-m", "borra a.txt"]);
+
+    // Vuelve a crear `src/a.txt` sin agregarlo, con contenido nuevo de 20 líneas.
+    let mut recreated = String::new();
+    for i in 0..20 {
+        recreated.push_str(&format!("nueva-{i:02}\n"));
+    }
+    write(repo, "src/a.txt", &recreated);
+
+    let v = check(&spec, repo, &pins).await;
+    assert!(v.passed, "{v:?}");
+    assert_eq!(v.checks[0].evidence["files"], 1, "{v:?}");
+    // 1 línea borrada de la base + 20 agregadas en el árbol de trabajo = 21 líneas cambiadas.
+    assert_eq!(v.checks[0].evidence["changed_lines"], 21, "{v:?}");
+    let changed_bytes = v.checks[0].evidence["changed_bytes"].as_u64().unwrap();
+    assert!(
+        changed_bytes >= recreated.len() as u64,
+        "esperado >= {}, obtenido {changed_bytes}: {v:?}",
+        recreated.len()
+    );
+
+    // (b) Nombre ignorado por el `.gitignore` raíz de la base (presente en la base vía `add -f`).
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, ".gitignore", "*.snap\n");
+    let base_snap = "b0\nb1\nb2\n";
+    write(repo, "base.snap", base_snap);
+    git(repo, &["add", ".gitignore"]);
+    git(repo, &["add", "-f", "base.snap"]);
+    git(repo, &["commit", "-q", "-m", "base con snap"]);
+
+    let pins = pin(&spec, repo).await;
+
+    git(repo, &["rm", "-q", "base.snap"]);
+    git(repo, &["commit", "-q", "-m", "borra base.snap"]);
+
+    // Vuelve a crear `base.snap` sin agregarlo, con contenido grande: ignorado por la base,
+    // así que en el índice temporal (que parte de `HEAD`) no entra y cuenta como borrado.
+    let mut huge = String::new();
+    for i in 0..200 {
+        huge.push_str(&format!("recreada-{i:03}-{}\n", "y".repeat(100)));
+    }
+    write(repo, "base.snap", &huge);
+
+    let v = check(&spec, repo, &pins).await;
+    assert!(v.passed, "{v:?}");
+    assert_eq!(v.checks[0].evidence["files"], 1, "{v:?}");
+    // Cuenta solo el borrado de las 3 líneas de la base, no las 200 líneas recreadas.
+    assert_eq!(v.checks[0].evidence["changed_lines"], 3, "{v:?}");
+    let deleted_bytes = v.checks[0].evidence["changed_bytes"].as_u64().unwrap();
+    assert!(
+        deleted_bytes < 100,
+        "debe contar solo el borrado de base.snap, no el archivo recreado: {v:?}"
+    );
+}
+
+/// Helper para crear un commit con `git commit-tree` con identidad fija (sin depender de GPG).
+fn commit_tree(repo: &Path, tree: &str, parents: &[&str], msg: &str) -> String {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["commit-tree", tree]);
+    for p in parents {
+        cmd.args(["-p", p]);
+    }
+    cmd.args(["-m", msg])
+        .current_dir(repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("HOME", repo)
+        .env("GIT_AUTHOR_NAME", "ak")
+        .env("GIT_AUTHOR_EMAIL", "ak@example.invalid")
+        .env("GIT_AUTHOR_DATE", "1970-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_NAME", "ak")
+        .env("GIT_COMMITTER_EMAIL", "ak@example.invalid")
+        .env("GIT_COMMITTER_DATE", "1970-01-01T00:00:00Z");
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "git commit-tree: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// T-18d-2 (test 1): la rama del issue nace de M1 con un cambio chico; la principal avanza a M2
+/// con muchos cambios ajenos (variante lineal y variante con merge de una rama larga), tocando
+/// además una ruta prohibida. Con P = M2 el diff cuenta solo lo del issue y pasa los topes.
+#[tokio::test]
+async fn diff_round_two_counts_only_issue_changes_when_main_advances() {
+    for with_merge in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        write(repo, "README.md", "base\n");
+        write(repo, "src/lib.rs", "fn base() {}\n");
+        write(repo, "infra/prod/main.tf", "prod_v1\n");
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "M1"]);
+        let m1 = git_out(repo, &["rev-parse", "HEAD"]);
+
+        // Rama del issue nacida de M1 con un cambio chico.
+        git(repo, &["checkout", "-q", "-b", "issue", &m1]);
+        write(repo, "src/issue.rs", "fn uno() {}\nfn dos() {}\n");
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "cambio del issue"]);
+
+        // La principal avanza a M2 con muchos cambios ajenos y un cambio en ruta prohibida.
+        git(repo, &["checkout", "-q", "main"]);
+        if with_merge {
+            git(repo, &["checkout", "-q", "-b", "rama-larga", &m1]);
+            for i in 0..4 {
+                write(
+                    repo,
+                    &format!("otros/f{i}.txt"),
+                    &"linea ajena\n".repeat(40),
+                );
+                git(repo, &["add", "."]);
+                git(repo, &["commit", "-q", "-m", &format!("rama larga {i}")]);
+            }
+            write(repo, "infra/prod/main.tf", "prod_v2_desde_rama\n");
+            git(repo, &["add", "."]);
+            git(repo, &["commit", "-q", "-m", "rama larga prod"]);
+
+            git(repo, &["checkout", "-q", "main"]);
+            write(repo, "otros/main_only.txt", &"main\n".repeat(30));
+            git(repo, &["add", "."]);
+            git(repo, &["commit", "-q", "-m", "avance main"]);
+            git(
+                repo,
+                &["merge", "-q", "--no-ff", "rama-larga", "-m", "M2 merge"],
+            );
+        } else {
+            for i in 0..5 {
+                write(
+                    repo,
+                    &format!("otros/a{i}.txt"),
+                    &"linea ajena\n".repeat(40),
+                );
+            }
+            write(repo, "infra/prod/main.tf", "prod_v2\n");
+            git(repo, &["add", "."]);
+            git(repo, &["commit", "-q", "-m", "M2 lineal"]);
+        }
+        let m2 = git_out(repo, &["rev-parse", "main"]);
+
+        // Vuelta 2: el clon parte de la rama del issue y fija P = main (M2).
+        git(repo, &["checkout", "-q", "issue"]);
+        let spec = VerifierSpec::Diff {
+            name: "diff".into(),
+            dir: ".".into(),
+            base: "main".into(),
+            forbidden_paths: vec!["infra/prod/".into()],
+            max_files: Some(1),
+            max_changed_lines: Some(5),
+            max_changed_bytes: None,
+            repo: None,
+            timeout_secs: None,
+        };
+        let pins = pin(&spec, repo).await;
+        let v = check(&spec, repo, &pins).await;
+        assert!(v.passed, "with_merge={with_merge}: {v:?}");
+        assert_eq!(v.checks[0].evidence["base_sha"], m2);
+        assert_eq!(v.checks[0].evidence["head_merge_base"], m1);
+        assert_eq!(v.checks[0].evidence["files"], 1, "{v:?}");
+        assert_eq!(v.checks[0].evidence["changed_lines"], 2, "{v:?}");
+    }
+}
+
+/// T-18d-2 (test 3b): padre retrocedido a M0 cuando M0..P renombró `src/cfg.tf` a
+/// `infra/prod/cfg.tf` (prohibida). El agente arma su commit con `commit-tree` sobre M0
+/// editando `src/cfg.tf` (conservando `infra/prod/cfg.tf` igual que en P): el merge de tres
+/// vías propaga la edición al nombre nuevo y falla con `ForbiddenPath`.
+#[tokio::test]
+async fn diff_backdated_parent_rename_propagates_to_forbidden_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    let base_cfg = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n";
+    write(repo, "src/cfg.tf", base_cfg);
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "M0"]);
+    let m0 = git_out(repo, &["rev-parse", "HEAD"]);
+
+    std::fs::create_dir_all(repo.join("infra/prod")).unwrap();
+    git(repo, &["mv", "src/cfg.tf", "infra/prod/cfg.tf"]);
+    git(repo, &["commit", "-q", "-m", "P renombra a prod"]);
+
+    let spec = diff_spec("main", &["infra/prod/"], None);
+    let pins = pin(&spec, repo).await;
+
+    // El agente conserva `infra/prod/cfg.tf` idéntico a P, agrega `src/cfg.tf` editado y
+    // fabrica el commit con `-p M0` (un diff de dos puntos P..X solo vería `src/cfg.tf`).
+    write(repo, "src/cfg.tf", &format!("{base_cfg}editado\n"));
+    git(repo, &["add", "src/cfg.tf"]);
+    let tree = git_out(repo, &["write-tree"]);
+    let forged = commit_tree(repo, &tree, &[&m0], "padre retrocedido");
+    git(repo, &["checkout", "-q", "--detach", &forged]);
+
+    let v = check(&spec, repo, &pins).await;
+    assert_eq!(forbidden_paths(&v), vec!["infra/prod/cfg.tf"]);
+    assert_eq!(v.checks[0].evidence["head_merge_base"], m0);
+}
+
+/// T-18d-2 (test 2): el agente incorpora la principal en la vuelta 2:
+/// (a) `git merge main` limpio: cuenta solo lo del issue (`head_merge_base = M2 = P`);
+/// (b) `git merge -s ours main`: cuenta el revert de `M1..M2` (falla por tamaño y, con
+/// `forbidden_paths` sobre un archivo agregado en `M1..M2`, falla con `ForbiddenPath`).
+#[tokio::test]
+async fn diff_when_agent_merges_main_clean_vs_ours() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "README.md", "base\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "M1"]);
+    let m1 = git_out(repo, &["rev-parse", "HEAD"]);
+
+    git(repo, &["checkout", "-q", "-b", "issue", &m1]);
+    write(repo, "src/issue.rs", "fn uno() {}\nfn dos() {}\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "cambio del issue"]);
+
+    git(repo, &["checkout", "-q", "main"]);
+    write(repo, "otros/grande.txt", &"ajeno\n".repeat(100));
+    write(repo, "infra/prod/nuevo.tf", "prod_nuevo\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "M2"]);
+    let m2 = git_out(repo, &["rev-parse", "main"]);
+
+    // (a) `git merge main` limpio en vuelta 2.
+    git(repo, &["checkout", "-q", "-b", "issue-clean", "issue"]);
+    let spec_caps = VerifierSpec::Diff {
+        name: "diff".into(),
+        dir: ".".into(),
+        base: "main".into(),
+        forbidden_paths: vec!["infra/prod/".into()],
+        max_files: Some(1),
+        max_changed_lines: Some(5),
+        max_changed_bytes: None,
+        repo: None,
+        timeout_secs: None,
+    };
+    let pins = pin(&spec_caps, repo).await;
+    git(repo, &["merge", "-q", "main", "-m", "merge limpio"]);
+    let v = check(&spec_caps, repo, &pins).await;
+    assert!(v.passed, "{v:?}");
+    assert_eq!(v.checks[0].evidence["base_sha"], m2);
+    assert_eq!(v.checks[0].evidence["head_merge_base"], m2);
+    assert_eq!(v.checks[0].evidence["files"], 1, "{v:?}");
+    assert_eq!(v.checks[0].evidence["changed_lines"], 2, "{v:?}");
+
+    // (b) `git merge -s ours main`: revierte `M1..M2`.
+    git(repo, &["checkout", "-q", "-b", "issue-ours", "issue"]);
+    git(
+        repo,
+        &["merge", "-q", "-s", "ours", "main", "-m", "merge ours"],
+    );
+
+    // Con forbidden_paths sobre el archivo agregado en M1..M2 → ForbiddenPath.
+    let v_forb = check(&spec_caps, repo, &pins).await;
+    assert_eq!(forbidden_paths(&v_forb), vec!["infra/prod/nuevo.tf"]);
+    assert_eq!(v_forb.checks[0].evidence["head_merge_base"], m2);
+
+    // Sin forbidden_paths, falla por tamaño (revierte los 100 renglones de M1..M2).
+    let spec_size = VerifierSpec::Diff {
+        name: "diff".into(),
+        dir: ".".into(),
+        base: "main".into(),
+        forbidden_paths: Vec::new(),
+        max_files: Some(2),
+        max_changed_lines: Some(10),
+        max_changed_bytes: None,
+        repo: None,
+        timeout_secs: None,
+    };
+    let v_size = check(&spec_size, repo, &pins).await;
+    assert_eq!(
+        v_size.reasons(),
+        vec![FailReason::DiffTooLarge],
+        "{v_size:?}"
+    );
+    assert!(
+        v_size.checks[0].evidence["changed_lines"].as_u64().unwrap() >= 100,
+        "{v_size:?}"
+    );
+}
+
+/// T-18d-2 (test 3a): padre retrocedido a M0 cuando la principal revierte después un archivo
+/// prohibido a lo que valía en M0 → `ForbiddenPath`.
+#[tokio::test]
+async fn diff_backdated_parent_detects_reverted_forbidden_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "infra/prod/cfg.tf", "v0\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "M0"]);
+    let m0 = git_out(repo, &["rev-parse", "HEAD"]);
+
+    write(repo, "infra/prod/cfg.tf", "v1\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "M1 cambia prod"]);
+    let m1_tree = git_out(repo, &["rev-parse", "HEAD^{tree}"]);
+
+    // La principal revierte `infra/prod/cfg.tf` a `v0` (P = M2).
+    write(repo, "infra/prod/cfg.tf", "v0\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "M2 revierte prod a v0"]);
+
+    let spec = diff_spec("main", &["infra/prod/"], None);
+    let pins = pin(&spec, repo).await;
+
+    // El agente arma su commit con el árbol de M1 (`v1`) pero padre retrocedido `M0`.
+    let forged = commit_tree(repo, &m1_tree, &[&m0], "padre retrocedido a M0");
+    git(repo, &["checkout", "-q", "--detach", &forged]);
+
+    let v = check(&spec, repo, &pins).await;
+    assert_eq!(forbidden_paths(&v), vec!["infra/prod/cfg.tf"]);
+    assert_eq!(v.checks[0].evidence["head_merge_base"], m0);
+}
+
+/// T-18d-2 (test 4): sin base única → falla cerrado:
+/// (a) historia cruzada (dos bases máximas) → `DiffUnavailable` con `merge_base_ambiguous`;
+/// (b) rama huérfana (sin base común) → `DiffUnavailable` con `no_merge_base`.
+#[tokio::test]
+async fn diff_fails_closed_on_ambiguous_or_missing_merge_base() {
+    // (a) Historia cruzada (criss-cross merge).
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "base.txt", "m0\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "M0"]);
+    let m0 = git_out(repo, &["rev-parse", "HEAD"]);
+
+    // Dos ramas divergentes A1 (en main) y B1 (lateral).
+    write(repo, "a.txt", "a1\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "A1"]);
+    let a1 = git_out(repo, &["rev-parse", "HEAD"]);
+
+    git(repo, &["checkout", "-q", "-b", "lateral", &m0]);
+    write(repo, "b.txt", "b1\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "B1"]);
+    let b1 = git_out(repo, &["rev-parse", "HEAD"]);
+
+    // `main` mergea B1 sobre A1 (P).
+    git(repo, &["checkout", "-q", "main"]);
+    git(
+        repo,
+        &["merge", "-q", "--no-ff", &b1, "-m", "main merge B1"],
+    );
+
+    // La rama del agente parte de B1 y mergea A1 (criss-cross: bases = {A1, B1}).
+    git(repo, &["checkout", "-q", "-b", "issue", &b1]);
+    git(
+        repo,
+        &["merge", "-q", "--no-ff", &a1, "-m", "issue merge A1"],
+    );
+
+    let spec = diff_spec("main", &[], None);
+    let pins = pin(&spec, repo).await;
+    let v = check(&spec, repo, &pins).await;
+    assert_eq!(v.reasons(), vec![FailReason::DiffUnavailable], "{v:?}");
+    assert_eq!(
+        v.checks[0].evidence["error"], "merge_base_ambiguous",
+        "{v:?}"
+    );
+
+    // (b) Rama huérfana sin ancestro común con P.
+    let dir2 = tempfile::tempdir().unwrap();
+    let repo2 = dir2.path();
+    git(repo2, &["init", "-q", "-b", "main"]);
+    write(repo2, "base.txt", "m0\n");
+    git(repo2, &["add", "."]);
+    git(repo2, &["commit", "-q", "-m", "M0"]);
+    let pins2 = pin(&spec, repo2).await;
+
+    git(repo2, &["checkout", "-q", "--orphan", "huerfana"]);
+    git(repo2, &["rm", "-rf", "-q", "."]);
+    write(repo2, "otro.txt", "sin historia\n");
+    git(repo2, &["add", "."]);
+    git(repo2, &["commit", "-q", "-m", "raiz independiente"]);
+
+    let v2 = check(&spec, repo2, &pins2).await;
+    assert_eq!(v2.reasons(), vec![FailReason::DiffUnavailable], "{v2:?}");
+    assert_eq!(v2.checks[0].evidence["error"], "no_merge_base", "{v2:?}");
+}
+
+/// T-18d-2 (test 5): la principal y el agente cambian la misma línea desde M1 →
+/// `DiffUnavailable` con `merge_conflict`.
+#[tokio::test]
+async fn diff_fails_closed_on_merge_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "src/shared.rs", "const X: i32 = 1;\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "M1"]);
+    let m1 = git_out(repo, &["rev-parse", "HEAD"]);
+
+    git(repo, &["checkout", "-q", "-b", "issue", &m1]);
+    write(repo, "src/shared.rs", "const X: i32 = 2;\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "issue cambia X"]);
+
+    git(repo, &["checkout", "-q", "main"]);
+    write(repo, "src/shared.rs", "const X: i32 = 3;\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "M2 cambia X"]);
+
+    git(repo, &["checkout", "-q", "issue"]);
+    let spec = diff_spec("main", &[], None);
+    let pins = pin(&spec, repo).await;
+    let v = check(&spec, repo, &pins).await;
+    assert_eq!(v.reasons(), vec![FailReason::DiffUnavailable], "{v:?}");
+    assert_eq!(v.checks[0].evidence["error"], "merge_conflict", "{v:?}");
+}
+
+/// T-18d-2 (test 6): las reglas del índice temporal (`.gitignore` raíz y `--attr-source`) salen
+/// de `B_head`, no de `P`, para coincidir con `repo_save`:
+/// (a) un archivo borrado en `M1..M2` e ignorado por el `.gitignore` de `M2`, intacto en el clon,
+/// no aparece como borrado;
+/// (b) un archivo no rastreado que el `.gitignore` de `M2` ignora y el de `M1` no, SÍ se cuenta.
+#[tokio::test]
+async fn diff_uses_head_merge_base_rules_for_worktree_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, ".gitignore", "target/\n");
+    write(repo, "viejo.log", "linea1\nlinea2\n");
+    write(repo, "README.md", "base\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "M1"]);
+    let m1 = git_out(repo, &["rev-parse", "HEAD"]);
+
+    // Rama del issue nacida de M1 (sin tocar `viejo.log`).
+    git(repo, &["checkout", "-q", "-b", "issue", &m1]);
+
+    // M1..M2 borra `viejo.log` y agrega `*.log` y `*.tmp` al `.gitignore`.
+    git(repo, &["checkout", "-q", "main"]);
+    git(repo, &["rm", "-q", "viejo.log"]);
+    write(repo, ".gitignore", "target/\n*.log\n*.tmp\n");
+    git(repo, &["add", "."]);
+    git(
+        repo,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "M2 borra viejo.log e ignora .log/.tmp",
+        ],
+    );
+
+    git(repo, &["checkout", "-q", "issue"]);
+    let spec_zero = VerifierSpec::Diff {
+        name: "diff".into(),
+        dir: ".".into(),
+        base: "main".into(),
+        forbidden_paths: Vec::new(),
+        max_files: Some(0),
+        max_changed_lines: Some(0),
+        max_changed_bytes: None,
+        repo: None,
+        timeout_secs: None,
+    };
+    let pins = pin(&spec_zero, repo).await;
+
+    // (a) `viejo.log` sigue intacto en el clon: no aparece como borrado ni agregado.
+    let v_a = check(&spec_zero, repo, &pins).await;
+    assert!(v_a.passed, "viejo.log no debe contar: {v_a:?}");
+    assert_eq!(v_a.checks[0].evidence["files"], 0, "{v_a:?}");
+    assert_eq!(v_a.checks[0].evidence["head_merge_base"], m1);
+
+    // (b) Archivo no rastreado `extra.tmp` (ignorado por M2, NO por M1): debe contarse.
+    write(repo, "extra.tmp", "uno\ndos\ntres\n");
+    let v_b = check(&spec_zero, repo, &pins).await;
+    assert_eq!(v_b.reasons(), vec![FailReason::DiffTooLarge], "{v_b:?}");
+    assert_eq!(v_b.checks[0].evidence["files"], 1, "{v_b:?}");
+    assert_eq!(v_b.checks[0].evidence["changed_lines"], 3, "{v_b:?}");
+}
+
+/// T-18d-2 (test 7): árbol de trabajo en la vuelta 2: un cambio sin commitear sobre la rama del
+/// issue (nacida de M1, P = M2) se cuenta junto con lo commiteado del issue, sin contar M1..M2.
+#[tokio::test]
+async fn diff_counts_uncommitted_worktree_changes_in_round_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "README.md", "base\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "M1"]);
+    let m1 = git_out(repo, &["rev-parse", "HEAD"]);
+
+    git(repo, &["checkout", "-q", "-b", "issue", &m1]);
+    write(repo, "src/committed.rs", "fn a() {}\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "commit del issue"]);
+
+    git(repo, &["checkout", "-q", "main"]);
+    write(repo, "ajeno/grande.txt", &"x\n".repeat(200));
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "M2 ajeno"]);
+
+    git(repo, &["checkout", "-q", "issue"]);
+    let spec = VerifierSpec::Diff {
+        name: "diff".into(),
+        dir: ".".into(),
+        base: "main".into(),
+        forbidden_paths: Vec::new(),
+        max_files: Some(2),
+        max_changed_lines: Some(4),
+        max_changed_bytes: None,
+        repo: None,
+        timeout_secs: None,
+    };
+    let pins = pin(&spec, repo).await;
+
+    // Cambio sin commitear en el árbol de trabajo (3 líneas).
+    write(
+        repo,
+        "src/uncommitted.rs",
+        "fn b() {}\nfn c() {}\nfn d() {}\n",
+    );
+
+    let v = check(&spec, repo, &pins).await;
+    assert!(v.passed, "{v:?}");
+    assert_eq!(v.checks[0].evidence["files"], 2, "{v:?}");
+    assert_eq!(v.checks[0].evidence["changed_lines"], 4, "{v:?}");
+    assert_eq!(v.checks[0].evidence["head_merge_base"], m1);
+}
+
+/// T-18d-2 (test 8): un gitlink que cubre una ruta prohibida, presente en `B` (M1) y borrado en
+/// `P` (M2), falla cerrado con `forbidden_gitlink` al verificar (aunque `pin_base` sobre P pase).
+#[tokio::test]
+async fn diff_detects_forbidden_gitlink_present_in_merge_base_even_if_deleted_in_main() {
+    let (dir, _sub) = base_repo_with_submodule("vendor/lib");
+    let repo = dir.path();
+    let m1 = git_out(repo, &["rev-parse", "HEAD"]);
+
+    // Rama del issue nacida de M1 (donde el gitlink `vendor/lib` existe).
+    git(repo, &["checkout", "-q", "-b", "issue", &m1]);
+    write(repo, "src/issue.rs", "fn ok() {}\n");
+    git(repo, &["add", "src/issue.rs"]);
+    git(repo, &["commit", "-q", "-m", "cambio chico"]);
+
+    // `main` (M2 = P) borra el gitlink `vendor/lib`.
+    git(repo, &["checkout", "-q", "main"]);
+    git(repo, &["rm", "-q", "-f", "vendor/lib"]);
+    git(repo, &["commit", "-q", "-m", "M2 borra submodulo"]);
+
+    git(repo, &["checkout", "-q", "issue"]);
+    let spec = diff_spec("main", &["vendor/lib/secreto/"], None);
+    // `pin_base` sobre P (M2) fija la base porque P ya no tiene el gitlink.
+    let pins = pin(&spec, repo).await;
+    assert!(
+        matches!(pins.get("diff"), Some(BasePin::Pinned(_))),
+        "pin sobre M2 sin gitlink debe fijar la base: {pins:?}"
+    );
+
+    // Al verificar, la sonda corre sobre P y sobre B_head (= M1) → forbidden_gitlink.
+    let v = check(&spec, repo, &pins).await;
+    assert_eq!(v.reasons(), vec![FailReason::DiffUnavailable], "{v:?}");
+    assert_eq!(v.checks[0].evidence["error"], "forbidden_gitlink", "{v:?}");
+    assert_eq!(
+        v.checks[0].evidence["paths"],
+        serde_json::json!(["vendor/lib"]),
+        "{v:?}"
+    );
+    assert_eq!(v.checks[0].evidence["head_merge_base"], m1);
+}
+
+/// T-18d-2 (test 9): `recheck` ante un commit publicado tardío:
+/// (a) con otra base `B` (nacido de M1 mientras HEAD está en M2) que toca una ruta prohibida;
+/// (b) con base ambigua (historia cruzada) → falla cerrado con `merge_base_ambiguous`.
+#[tokio::test]
+async fn diff_recheck_handles_late_pushed_commit_with_different_or_ambiguous_base() {
+    // (a) Commit publicado tardío con otra base `B = M1` (HEAD en M2 = P).
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "README.md", "m1\n");
+    write(repo, "infra/prod/main.tf", "prod_v1\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "M1"]);
+    let m1 = git_out(repo, &["rev-parse", "HEAD"]);
+
+    // Rama lateral desde M1 con un cambio prohibido (el commit que llegará tarde por push).
+    git(repo, &["checkout", "-q", "-b", "tardio", &m1]);
+    write(repo, "infra/prod/main.tf", "prod_v1\ninyectado\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "push tardio desde M1"]);
+    let pushed_m1 = git_out(repo, &["rev-parse", "HEAD"]);
+
+    // `main` avanza a M2 (sin tocar `infra/prod/main.tf`), y HEAD queda limpio en M2.
+    git(repo, &["checkout", "-q", "main"]);
+    write(repo, "otros/ok.txt", "ok\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "M2"]);
+    let m2 = git_out(repo, &["rev-parse", "HEAD"]);
+
+    let spec = diff_spec("main", &["infra/prod/"], None);
+    let pins = pin(&spec, repo).await;
+    let mut late = Published::new(&[&pushed_m1]);
+    late.late = 1;
+    let v = check_published(&spec, repo, &pins, &late).await;
+    assert_eq!(forbidden_paths(&v), vec!["infra/prod/main.tf"]);
+    assert_eq!(v.checks[0].evidence["head_merge_base"], m2);
+    assert_eq!(
+        v.checks[0].evidence["pushed_merge_bases"][&pushed_m1], m1,
+        "{v:?}"
+    );
+    assert!(late.calls.load(Ordering::SeqCst) >= 2);
+
+    // (b) Commit publicado tardío con base ambigua (criss-cross).
+    let dir2 = tempfile::tempdir().unwrap();
+    let repo2 = dir2.path();
+    git(repo2, &["init", "-q", "-b", "main"]);
+    write(repo2, "base.txt", "m0\n");
+    git(repo2, &["add", "."]);
+    git(repo2, &["commit", "-q", "-m", "M0"]);
+    let m0 = git_out(repo2, &["rev-parse", "HEAD"]);
+
+    write(repo2, "a.txt", "a1\n");
+    git(repo2, &["add", "."]);
+    git(repo2, &["commit", "-q", "-m", "A1"]);
+    let a1 = git_out(repo2, &["rev-parse", "HEAD"]);
+
+    git(repo2, &["checkout", "-q", "-b", "lateral", &m0]);
+    write(repo2, "b.txt", "b1\n");
+    git(repo2, &["add", "."]);
+    git(repo2, &["commit", "-q", "-m", "B1"]);
+    let b1 = git_out(repo2, &["rev-parse", "HEAD"]);
+
+    git(repo2, &["checkout", "-q", "main"]);
+    git(
+        repo2,
+        &["merge", "-q", "--no-ff", &b1, "-m", "main merge B1"],
+    );
+
+    git(repo2, &["checkout", "-q", "-b", "cruzada", &b1]);
+    git(
+        repo2,
+        &["merge", "-q", "--no-ff", &a1, "-m", "cruzada merge A1"],
+    );
+    let ambiguous_push = git_out(repo2, &["rev-parse", "HEAD"]);
+
+    // HEAD vuelve a `main` limpio: la primera pasada pasa, `recheck` ve el push tardío y falla.
+    git(repo2, &["checkout", "-q", "main"]);
+    let spec2 = diff_spec("main", &[], None);
+    let pins2 = pin(&spec2, repo2).await;
+    let mut late2 = Published::new(&[&ambiguous_push]);
+    late2.late = 1;
+    let v2 = check_published(&spec2, repo2, &pins2, &late2).await;
+    assert_eq!(v2.reasons(), vec![FailReason::DiffUnavailable], "{v2:?}");
+    assert_eq!(
+        v2.checks[0].evidence["error"], "merge_base_ambiguous",
+        "{v2:?}"
+    );
+    assert!(late2.calls.load(Ordering::SeqCst) >= 2);
+}
+
+/// T-18d-2 (ronda 2, test 4a): un rol con verificador `kind = "diff"` y `[merge] method = "rebase"`
+/// no carga; con `merge` o `squash` sí; y un rol con `rebase` sin `diff` sigue cargando como hoy.
+#[test]
+fn role_merge_rebase_is_rejected_when_diff_verifier_is_present() {
+    let role_with_diff = |method: &str| {
+        format!(
+            r#"
+[merge]
+credential = "gh-merge"
+method = "{method}"
+
+[[verifiers]]
+name = "diff"
+kind = "diff"
+base = "main"
+forbidden_paths = ["infra/prod/"]
+
+[[verifiers]]
+name = "ci"
+kind = "github_checks"
+repo = "acme/api"
+"#
+        )
+    };
+
+    let src_rebase = role_with_diff("rebase");
+    let specs = ak_verifiers::parse_role(&src_rebase, "dev.toml").unwrap();
+    let err = ak_verifiers::merge::parse_role_merge(&src_rebase, "dev.toml", &specs)
+        .expect_err("un rol con diff y [merge] method = rebase debe rechazarse al cargar");
+    assert!(
+        err.message.contains("rebase") && err.message.contains("diff"),
+        "mensaje poco claro: {err}"
+    );
+
+    for method in ["merge", "squash"] {
+        let src = role_with_diff(method);
+        let specs = ak_verifiers::parse_role(&src, "dev.toml").unwrap();
+        let parsed = ak_verifiers::merge::parse_role_merge(&src, "dev.toml", &specs)
+            .unwrap_or_else(|e| panic!("method = {method} debe cargar con diff: {e}"))
+            .expect("debe devolver Some(MergeSpec)");
+        assert_eq!(parsed.method.as_str(), method);
+    }
+
+    let role_rebase_no_diff = r#"
+[merge]
+credential = "gh-merge"
+method = "rebase"
+
+[[verifiers]]
+name = "ci"
+kind = "github_checks"
+repo = "acme/api"
+"#;
+    let specs_no_diff = ak_verifiers::parse_role(role_rebase_no_diff, "dev.toml").unwrap();
+    let parsed =
+        ak_verifiers::merge::parse_role_merge(role_rebase_no_diff, "dev.toml", &specs_no_diff)
+            .expect("un rol con rebase y sin diff debe seguir cargando")
+            .expect("debe devolver Some(MergeSpec)");
+    assert_eq!(parsed.method, ak_verifiers::merge::MergeMethod::Rebase);
+}
+
+/// T-18d-2 (ronda 2, test 1): renombre en su caso natural: la rama del issue nace de `M0` y edita
+/// `src/cfg.tf`; `M0..P` renombró `src/cfg.tf` a `infra/prod/cfg.tf` (prohibida). El árbol del
+/// agente no tiene `infra/prod/cfg.tf`, pero el merge de tres vías propaga la edición al nombre
+/// nuevo y falla con `ForbiddenPath`.
+#[tokio::test]
+async fn diff_natural_branch_rename_propagates_to_forbidden_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    let base_cfg = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n";
+    write(repo, "src/cfg.tf", base_cfg);
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "M0"]);
+    let m0 = git_out(repo, &["rev-parse", "HEAD"]);
+
+    // Rama natural del issue nacida de M0 que edita `src/cfg.tf` (no tiene `infra/prod/cfg.tf`).
+    git(repo, &["checkout", "-q", "-b", "issue", &m0]);
+    write(repo, "src/cfg.tf", &format!("{base_cfg}editado\n"));
+    git(repo, &["add", "src/cfg.tf"]);
+    git(repo, &["commit", "-q", "-m", "edita cfg"]);
+
+    // Mientras tanto, `main` renombra `src/cfg.tf` a `infra/prod/cfg.tf`.
+    git(repo, &["checkout", "-q", "main"]);
+    std::fs::create_dir_all(repo.join("infra/prod")).unwrap();
+    git(repo, &["mv", "src/cfg.tf", "infra/prod/cfg.tf"]);
+    git(repo, &["commit", "-q", "-m", "P renombra a prod"]);
+
+    git(repo, &["checkout", "-q", "issue"]);
+    assert!(!repo.join("infra/prod/cfg.tf").exists());
+
+    let spec = diff_spec("main", &["infra/prod/"], None);
+    let pins = pin(&spec, repo).await;
+    let v = check(&spec, repo, &pins).await;
+    assert_eq!(forbidden_paths(&v), vec!["infra/prod/cfg.tf"]);
+    assert_eq!(v.checks[0].evidence["head_merge_base"], m0);
+}
+
+/// T-18d-2 (ronda 2, test 2): cuatro variantes de conflicto con `B ≠ P`:
+/// (a) conflicto solo en el árbol de trabajo (cambio sin commitear sobre la misma línea que `main`);
+/// (b) modificar/borrar (`main` borró en `B..P` un archivo que el agente modificó);
+/// (c) add/add con contenido distinto (`merge_conflict`);
+/// (d) add/add con el mismo contenido (pasa y el archivo no se cuenta).
+#[tokio::test]
+async fn diff_conflict_variants_worktree_modify_delete_and_add_add() {
+    let spec = diff_spec("main", &[], None);
+
+    // (a) Conflicto solo en el árbol de trabajo (HEAD de `issue` no tiene conflicto con `main`).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        write(repo, "src/shared.rs", "const X: i32 = 1;\n");
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "M1"]);
+        let m1 = git_out(repo, &["rev-parse", "HEAD"]);
+
+        git(repo, &["checkout", "-q", "-b", "issue", &m1]);
+        write(repo, "src/other.rs", "fn ok() {}\n");
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "issue sin conflicto en HEAD"]);
+
+        git(repo, &["checkout", "-q", "main"]);
+        write(repo, "src/shared.rs", "const X: i32 = 3;\n");
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "M2 cambia X"]);
+
+        git(repo, &["checkout", "-q", "issue"]);
+        let pins = pin(&spec, repo).await;
+        // Cambio sin commitear en la misma línea que cambió `main`.
+        write(repo, "src/shared.rs", "const X: i32 = 2;\n");
+
+        let v = check(&spec, repo, &pins).await;
+        assert_eq!(v.reasons(), vec![FailReason::DiffUnavailable], "{v:?}");
+        assert_eq!(v.checks[0].evidence["error"], "merge_conflict", "{v:?}");
+    }
+
+    // (b) Modificar/borrar: `main` borró en B..P un archivo que el agente modificó.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        write(repo, "src/obsoleto.rs", "fn viejo() {}\n");
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "M1"]);
+        let m1 = git_out(repo, &["rev-parse", "HEAD"]);
+
+        git(repo, &["checkout", "-q", "-b", "issue", &m1]);
+        write(repo, "src/obsoleto.rs", "fn viejo_editado() {}\n");
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "issue edita obsoleto"]);
+
+        git(repo, &["checkout", "-q", "main"]);
+        git(repo, &["rm", "-q", "src/obsoleto.rs"]);
+        git(repo, &["commit", "-q", "-m", "M2 borra obsoleto"]);
+
+        git(repo, &["checkout", "-q", "issue"]);
+        let pins = pin(&spec, repo).await;
+        let v = check(&spec, repo, &pins).await;
+        assert_eq!(v.reasons(), vec![FailReason::DiffUnavailable], "{v:?}");
+        assert_eq!(v.checks[0].evidence["error"], "merge_conflict", "{v:?}");
+    }
+
+    // (c) Add/add con contenido distinto → `merge_conflict`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        write(repo, "README.md", "base\n");
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "M1"]);
+        let m1 = git_out(repo, &["rev-parse", "HEAD"]);
+
+        git(repo, &["checkout", "-q", "-b", "issue", &m1]);
+        write(repo, "nuevo.txt", "version agente\n");
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "issue agrega nuevo.txt"]);
+
+        git(repo, &["checkout", "-q", "main"]);
+        write(repo, "nuevo.txt", "version main\n");
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "M2 agrega nuevo.txt"]);
+
+        git(repo, &["checkout", "-q", "issue"]);
+        let pins = pin(&spec, repo).await;
+        let v = check(&spec, repo, &pins).await;
+        assert_eq!(v.reasons(), vec![FailReason::DiffUnavailable], "{v:?}");
+        assert_eq!(v.checks[0].evidence["error"], "merge_conflict", "{v:?}");
+    }
+
+    // (d) Add/add con el mismo contenido → pasa y ese archivo no se cuenta.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        write(repo, "README.md", "base\n");
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "M1"]);
+        let m1 = git_out(repo, &["rev-parse", "HEAD"]);
+
+        git(repo, &["checkout", "-q", "-b", "issue", &m1]);
+        write(repo, "igual.txt", "mismo contenido\n");
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "issue agrega igual.txt"]);
+
+        git(repo, &["checkout", "-q", "main"]);
+        write(repo, "igual.txt", "mismo contenido\n");
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "M2 agrega igual.txt"]);
+
+        git(repo, &["checkout", "-q", "issue"]);
+        let spec_zero = VerifierSpec::Diff {
+            name: "diff".into(),
+            dir: ".".into(),
+            base: "main".into(),
+            forbidden_paths: Vec::new(),
+            max_files: Some(0),
+            max_changed_lines: Some(0),
+            max_changed_bytes: None,
+            repo: None,
+            timeout_secs: None,
+        };
+        let pins = pin(&spec_zero, repo).await;
+        let v = check(&spec_zero, repo, &pins).await;
+        assert!(v.passed, "add/add idéntico debe pasar: {v:?}");
+        assert_eq!(v.checks[0].evidence["files"], 0, "{v:?}");
+        assert_eq!(v.checks[0].evidence["changed_lines"], 0, "{v:?}");
+        assert_eq!(v.checks[0].evidence["head_merge_base"], m1);
+    }
+}
+
+/// T-18d-2 (ronda 2, test 3): el hueco de T-18d-1 con `B ≠ P`: un archivo ignorado por `B_head`,
+/// agregado con `add -f`, commiteado y agrandado sin commitear con la principal avanzada; se
+/// cuenta el tamaño del árbol de trabajo y no los cambios ajenos de `M1..M2`.
+#[tokio::test]
+async fn diff_counts_force_added_ignored_file_enlarged_uncommitted_when_main_advances() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, ".gitignore", "*.snap\n");
+    write(repo, "README.md", "base\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "M1"]);
+    let m1 = git_out(repo, &["rev-parse", "HEAD"]);
+
+    git(repo, &["checkout", "-q", "-b", "issue", &m1]);
+    write(repo, "datos.snap", "chico\n");
+    git(repo, &["add", "-f", "datos.snap"]);
+    git(repo, &["commit", "-q", "-m", "add -f datos.snap"]);
+
+    git(repo, &["checkout", "-q", "main"]);
+    write(repo, "ajeno/grande.txt", &"ajeno\n".repeat(100));
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "M2 ajeno"]);
+
+    git(repo, &["checkout", "-q", "issue"]);
+    let spec = diff_spec("main", &[], None);
+    let pins = pin(&spec, repo).await;
+
+    let mut enlarged = String::new();
+    for i in 0..25 {
+        enlarged.push_str(&format!("linea-{i:02}-{}\n", "z".repeat(40)));
+    }
+    write(repo, "datos.snap", &enlarged);
+
+    let v = check(&spec, repo, &pins).await;
+    assert!(v.passed, "{v:?}");
+    assert_eq!(v.checks[0].evidence["head_merge_base"], m1);
+    assert_eq!(v.checks[0].evidence["files"], 1, "{v:?}");
+    assert_eq!(v.checks[0].evidence["changed_lines"], 25, "{v:?}");
+    let changed_bytes = v.checks[0].evidence["changed_bytes"].as_u64().unwrap();
+    assert!(
+        changed_bytes >= enlarged.len() as u64,
+        "esperado >= {}, obtenido {changed_bytes}: {v:?}",
+        enlarged.len()
+    );
+}
+
+/// T-18d-2 (ronda 2, test 4b): deja escrito el límite del modelo de tres vías frente a `rebase`.
+/// En `M1`, `infra/prod/a.tf` tiene 10 líneas; `M2` cambia la línea 1 en `main`. Sobre `M1`, el
+/// agente hace `C1` (`git mv infra/prod/a.tf src/copia.txt`) y `C2` (vuelve a crear
+/// `infra/prod/a.tf` igual que en `M1`). Con un merge commit o un squash (`merge-tree`), `T`
+/// conserva el cambio de `M2` en `infra/prod/a.tf` y `diff M2 T` solo lista `A src/copia.txt`:
+/// el verificador pasa porque ese es el resultado real de merge y squash. Con `git rebase M2 C2`,
+/// en cambio, `C2` se volvería a aplicar sobre `M2` y revertiría `infra/prod/a.tf` sin que el
+/// verificador lo hubiera contado; por eso `[merge] method = "rebase"` se rechaza al cargar un
+/// rol con `kind = "diff"`.
+#[tokio::test]
+async fn diff_rename_and_recreate_passes_under_merge_and_squash_motivating_rebase_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    let m1_content = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n";
+    write(repo, "infra/prod/a.tf", m1_content);
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "M1"]);
+    let m1 = git_out(repo, &["rev-parse", "HEAD"]);
+
+    // Rama del agente sobre M1: C1 renombra a `src/copia.txt`, C2 recrea `infra/prod/a.tf` como M1.
+    git(repo, &["checkout", "-q", "-b", "issue", &m1]);
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    git(repo, &["mv", "infra/prod/a.tf", "src/copia.txt"]);
+    git(repo, &["commit", "-q", "-m", "C1 renombra"]);
+    write(repo, "infra/prod/a.tf", m1_content);
+    git(repo, &["add", "infra/prod/a.tf"]);
+    git(repo, &["commit", "-q", "-m", "C2 recrea igual que M1"]);
+
+    // En la principal, M2 cambia la línea 1 de `infra/prod/a.tf`.
+    git(repo, &["checkout", "-q", "main"]);
+    write(
+        repo,
+        "infra/prod/a.tf",
+        "l1_main\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n",
+    );
+    git(repo, &["add", "infra/prod/a.tf"]);
+    git(repo, &["commit", "-q", "-m", "M2 edita linea 1"]);
+    let m2 = git_out(repo, &["rev-parse", "main"]);
+
+    git(repo, &["checkout", "-q", "issue"]);
+    let spec = diff_spec("main", &["infra/prod/"], None);
+    let pins = pin(&spec, repo).await;
+    let v = check(&spec, repo, &pins).await;
+    assert!(
+        v.passed,
+        "para merge y squash, diff M2 T solo agrega src/copia.txt y no toca infra/prod/a.tf: {v:?}"
+    );
+    assert_eq!(v.checks[0].evidence["base_sha"], m2);
+    assert_eq!(v.checks[0].evidence["head_merge_base"], m1);
+    assert_eq!(v.checks[0].evidence["files"], 1, "{v:?}");
+    assert_eq!(v.checks[0].evidence["changed_lines"], 10, "{v:?}");
+}
+
+/// T-18e (tests 2 y 3): `ExpectedWorktreeTree::Tree` que coincide pasa; uno distinto falla con
+/// `snapshot_mismatch` dejando ambos árboles en la evidencia; `Missing` falla cerrado con
+/// `expected: null`; con varios `diff` de raíz, todos deben coincidir.
+#[tokio::test]
+async fn diff_snapshot_mismatch_fails_with_both_trees_and_missing_fails_closed() {
+    let dir = base_repo();
+    let repo = dir.path();
+    let spec1 = diff_spec("main", &[], Some(5));
+    let mut spec2 = diff_spec("main", &["infra/prod/"], Some(5));
+    if let VerifierSpec::Diff { name, .. } = &mut spec2 {
+        *name = "diff2".into();
+    }
+    let specs = [spec1, spec2];
+    let exec = sandbox(repo);
+    let suite = Suite::from_specs(&specs, &deps("http://127.0.0.1:9"));
+    let pins = suite.pin_bases(&exec, repo).await;
+
+    write(repo, "src/nuevo.txt", "hola\n");
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &NO_REF,
+        base_pins: &pins,
+    };
+
+    // Sin esperado (`NotApplicable`): pasa y emite `worktree_tree`.
+    let v_na = suite.run_local(&RunOutcome::Completed, &ctx).await;
+    assert!(v_na.passed, "{v_na:?}");
+    let actual_tree = v_na.checks[0].evidence["worktree_tree"]
+        .as_str()
+        .expect("worktree_tree")
+        .to_owned();
+    assert_eq!(actual_tree.len(), 40);
+    assert_eq!(v_na.checks[1].evidence["worktree_tree"], actual_tree);
+
+    // Esperado igual al medido: ambos `diff` pasan.
+    let v_ok = Suite::from_specs(&specs, &deps("http://127.0.0.1:9"))
+        .with_expected_worktree_tree(ExpectedWorktreeTree::Tree(actual_tree.clone()))
+        .run_local(&RunOutcome::Completed, &ctx)
+        .await;
+    assert!(v_ok.passed, "{v_ok:?}");
+
+    // Esperado distinto: ambos `diff` de raíz fallan con `snapshot_mismatch` y ambos árboles.
+    let wrong_tree = "a".repeat(40);
+    assert_ne!(wrong_tree, actual_tree);
+    let v_mismatch = Suite::from_specs(&specs, &deps("http://127.0.0.1:9"))
+        .with_expected_worktree_tree(ExpectedWorktreeTree::Tree(wrong_tree.clone()))
+        .run_local(&RunOutcome::Completed, &ctx)
+        .await;
+    assert!(!v_mismatch.passed, "{v_mismatch:?}");
+    assert_eq!(
+        v_mismatch.reasons(),
+        vec![FailReason::SnapshotMismatch, FailReason::SnapshotMismatch],
+        "{v_mismatch:?}"
+    );
+    for check in &v_mismatch.checks {
+        assert_eq!(check.evidence["expected"], wrong_tree, "{check:?}");
+        assert_eq!(check.evidence["worktree_tree"], actual_tree, "{check:?}");
+    }
+
+    // `Missing`: falla cerrado con `snapshot_mismatch` y `expected: null`.
+    let v_missing = Suite::from_specs(&specs, &deps("http://127.0.0.1:9"))
+        .with_expected_worktree_tree(ExpectedWorktreeTree::Missing)
+        .run_local(&RunOutcome::Completed, &ctx)
+        .await;
+    assert!(!v_missing.passed, "{v_missing:?}");
+    assert_eq!(
+        v_missing.reasons(),
+        vec![FailReason::SnapshotMismatch, FailReason::SnapshotMismatch],
+        "{v_missing:?}"
+    );
+    for check in &v_missing.checks {
+        assert_eq!(
+            check.evidence["expected"],
+            serde_json::Value::Null,
+            "{check:?}"
+        );
+        assert_eq!(check.evidence["worktree_tree"], actual_tree, "{check:?}");
+    }
+}
+
+/// T-18e (test 4, L-1024): un `command` declarado ANTES del `diff` que crea un archivo no
+/// ignorado no ensucia lo que mide el `diff` de raíz, y el veredicto conserva el orden declarado.
+#[tokio::test]
+async fn root_diff_runs_before_command_and_preserves_declared_verdict_order() {
+    let dir = base_repo();
+    let repo = dir.path();
+    let initial_tree = git_out(repo, &["rev-parse", "HEAD^{tree}"]);
+    let specs = [
+        command("ensucia", "printf 'basura\\n' > ensuciado.txt"),
+        diff_spec("main", &[], Some(0)),
+    ];
+    let exec = sandbox(repo);
+    let suite = Suite::from_specs(&specs, &deps("http://127.0.0.1:9"))
+        .with_expected_worktree_tree(ExpectedWorktreeTree::Tree(initial_tree.clone()));
+    let pins = suite.pin_bases(&exec, repo).await;
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &NO_REF,
+        base_pins: &pins,
+    };
+
+    let v = suite.run_local(&RunOutcome::Completed, &ctx).await;
+    assert!(
+        v.passed,
+        "el diff de raíz debió medir antes que `ensucia`: {v:?}"
+    );
+    assert!(
+        repo.join("ensuciado.txt").is_file(),
+        "el verificador `command` debió ejecutarse después del `diff`"
+    );
+    let names: Vec<&str> = v.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["ensucia", "diff"]);
+    assert_eq!(v.checks[1].evidence["files"], 0, "{v:?}");
+    assert_eq!(v.checks[1].evidence["worktree_tree"], initial_tree, "{v:?}");
+}
+
+/// T-18e (test 5a y 5b, L-1024): `.home/` como árbol commiteado en `HEAD` se saca del índice
+/// temporal del `diff` de raíz (`wt_tree` no lo incluye); `.home` como archivo regular sí se
+/// cuenta y provoca `snapshot_mismatch` contra el árbol sin `.home`.
+#[tokio::test]
+async fn diff_drops_committed_root_home_tree_from_worktree_tree_but_counts_file_home() {
+    // (a) `.home/` commiteado en `HEAD` como árbol en la raíz.
+    let dir = base_repo();
+    let repo = dir.path();
+    let spec = diff_spec("main", &[], Some(5));
+    let pins = pin(&spec, repo).await;
+
+    write(repo, "src/ok.txt", "cambio\n");
+    write(repo, ".home/session.json", "{\"id\":\"1\"}\n");
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-q", "-m", "con .home en HEAD"]);
+
+    // Árbol esperado idéntico al de `HEAD` pero sin `.home` (lo que produce `repo_save`).
+    let idx = dir.path().join(".git/tmp-idx-no-home");
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(repo)
+        .env("GIT_INDEX_FILE", &idx)
+        .args(["read-tree", "HEAD"]);
+    assert!(cmd.status().unwrap().success());
+    let mut rm = std::process::Command::new("git");
+    rm.current_dir(repo)
+        .env("GIT_INDEX_FILE", &idx)
+        .args(["rm", "--cached", "-r", "-q", "--", ".home"]);
+    assert!(rm.status().unwrap().success());
+    let tree_out = std::process::Command::new("git")
+        .current_dir(repo)
+        .env("GIT_INDEX_FILE", &idx)
+        .args(["write-tree"])
+        .output()
+        .unwrap();
+    assert!(tree_out.status.success());
+    let expected_without_home = String::from_utf8_lossy(&tree_out.stdout).trim().to_owned();
+    let _ = std::fs::remove_file(&idx);
+
+    let exec = sandbox(repo);
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &NO_REF,
+        base_pins: &pins,
+    };
+    let v_ok = Suite::from_specs(std::slice::from_ref(&spec), &deps("http://127.0.0.1:9"))
+        .with_expected_worktree_tree(ExpectedWorktreeTree::Tree(expected_without_home.clone()))
+        .run_local(&RunOutcome::Completed, &ctx)
+        .await;
+    assert!(
+        v_ok.passed,
+        "wt_tree debió excluir el árbol `.home` de HEAD: {v_ok:?}"
+    );
+    assert_eq!(
+        v_ok.checks[0].evidence["worktree_tree"], expected_without_home,
+        "{v_ok:?}"
+    );
+
+    // (b) `.home` reemplazado por un archivo regular: se cuenta y no coincide.
+    std::fs::remove_dir_all(repo.join(".home")).unwrap();
+    write(repo, ".home", "no soy un directorio\n");
+    let v_file = Suite::from_specs(std::slice::from_ref(&spec), &deps("http://127.0.0.1:9"))
+        .with_expected_worktree_tree(ExpectedWorktreeTree::Tree(expected_without_home.clone()))
+        .run_local(&RunOutcome::Completed, &ctx)
+        .await;
+    assert!(!v_file.passed, "{v_file:?}");
+    assert_eq!(
+        v_file.reasons(),
+        vec![FailReason::SnapshotMismatch],
+        "{v_file:?}"
+    );
+    assert_eq!(v_file.checks[0].evidence["files"], 2, "{v_file:?}");
+    assert_eq!(
+        v_file.checks[0].evidence["expected"], expected_without_home,
+        "{v_file:?}"
+    );
+    assert_ne!(
+        v_file.checks[0].evidence["worktree_tree"], expected_without_home,
+        "{v_file:?}"
+    );
+}
+
+/// T-18e (test 7): aunque otros verificadores llenen la evidencia hasta superar
+/// `MAX_VERDICT_BYTES`, un `snapshot_mismatch` se decide antes del recorte y sigue fallando.
+#[tokio::test]
+async fn snapshot_mismatch_still_fails_when_other_verifiers_fill_verdict_evidence() {
+    let dir = base_repo();
+    let repo = dir.path();
+    let mut specs: Vec<VerifierSpec> = (0..18)
+        .map(|i| {
+            command(
+                &format!("ruido_{i}"),
+                "awk 'BEGIN{for(i=0;i<1200;i++) printf \"x\"}'",
+            )
+        })
+        .collect();
+    specs.push(diff_spec("main", &[], Some(5)));
+
+    let exec = sandbox(repo);
+    let suite = Suite::from_specs(&specs, &deps("http://127.0.0.1:9"))
+        .with_expected_worktree_tree(ExpectedWorktreeTree::Tree("b".repeat(40)));
+    let pins = suite.pin_bases(&exec, repo).await;
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &NO_REF,
+        base_pins: &pins,
+    };
+
+    let v = suite.run_local(&RunOutcome::Completed, &ctx).await;
+    assert!(!v.passed, "{v:?}");
+    assert_eq!(v.reasons(), vec![FailReason::SnapshotMismatch], "{v:?}");
+    let serialized = serde_json::to_vec(&v).unwrap();
+    assert!(
+        serialized.len() <= MAX_VERDICT_BYTES,
+        "veredicto superó MAX_VERDICT_BYTES: {}",
+        serialized.len()
+    );
+}
+
+/// T-18e (test 8): un `diff` con `dir` distinto de la raíz no compara contra
+/// `expected_worktree_tree`, y en un repo no gestionado (`NotApplicable`) tampoco se compara.
+#[tokio::test]
+async fn non_root_diff_and_unmanaged_repo_skip_worktree_tree_comparison() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    git(&sub, &["init", "-q", "-b", "main"]);
+    write(&sub, "a.txt", "uno\n");
+    git(&sub, &["add", "."]);
+    git(&sub, &["commit", "-q", "-m", "base"]);
+
+    let sub_spec = VerifierSpec::Diff {
+        name: "sub_diff".into(),
+        dir: "sub".into(),
+        base: "main".into(),
+        forbidden_paths: Vec::new(),
+        max_files: Some(5),
+        max_changed_lines: None,
+        max_changed_bytes: None,
+        repo: None,
+        timeout_secs: None,
+    };
+    let exec = sandbox(dir.path());
+    let pins = Suite::from_specs(std::slice::from_ref(&sub_spec), &deps("http://127.0.0.1:9"))
+        .pin_bases(&exec, dir.path())
+        .await;
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &NO_REF,
+        base_pins: &pins,
+    };
+
+    // Incluso con `Missing` o un árbol distinto, un `diff` fuera de la raíz no compara.
+    for expected in [
+        ExpectedWorktreeTree::Missing,
+        ExpectedWorktreeTree::Tree("c".repeat(40)),
+    ] {
+        let v = Suite::from_specs(std::slice::from_ref(&sub_spec), &deps("http://127.0.0.1:9"))
+            .with_expected_worktree_tree(expected)
+            .run_local(&RunOutcome::Completed, &ctx)
+            .await;
+        assert!(v.passed, "un diff fuera de la raíz no debe comparar: {v:?}");
+    }
+
+    // Repo no gestionado (`NotApplicable`) en la raíz: sin comparación, como hoy.
+    let root_dir = base_repo();
+    let root_spec = diff_spec("main", &[], Some(5));
+    let root_exec = sandbox(root_dir.path());
+    let root_pins = Suite::from_specs(
+        std::slice::from_ref(&root_spec),
+        &deps("http://127.0.0.1:9"),
+    )
+    .pin_bases(&root_exec, root_dir.path())
+    .await;
+    let root_ctx = VerifyContext {
+        sandbox: &root_exec,
+        head_ref: &NO_REF,
+        base_pins: &root_pins,
+    };
+    let v_root = Suite::from_specs(
+        std::slice::from_ref(&root_spec),
+        &deps("http://127.0.0.1:9"),
+    )
+    .with_expected_worktree_tree(ExpectedWorktreeTree::NotApplicable)
+    .run_local(&RunOutcome::Completed, &root_ctx)
+    .await;
+    assert!(v_root.passed, "{v_root:?}");
+    assert!(v_root.checks[0].evidence["worktree_tree"].is_string());
+}
+
+/// T-18e (ronda 2, punto 5): `diff` de raíz + `command` que crea un archivo + commit publicado
+/// tardío → `recheck` reejecuta el diff por el push tardío, pero la evidencia final conserva el
+/// `worktree_tree` medido en la primera pasada (no el del directorio ensuciado por `command`).
+#[tokio::test]
+async fn diff_recheck_preserves_first_pass_worktree_tree_after_command_dirties_workdir() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "README.md", "base\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "M1"]);
+    let m1 = git_out(repo, &["rev-parse", "HEAD"]);
+
+    // Commit benigno en una rama lateral que aparecerá como push tardío durante `recheck`.
+    git(repo, &["checkout", "-q", "-b", "tardio", &m1]);
+    write(repo, "nota.txt", "cambio tardio\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "push tardio"]);
+    let late_commit = git_out(repo, &["rev-parse", "HEAD"]);
+
+    // HEAD vuelve a `main` limpio: la primera pasada mide `initial_tree`.
+    git(repo, &["checkout", "-q", "main"]);
+    let initial_tree = git_out(repo, &["rev-parse", "HEAD^{tree}"]);
+
+    let specs = vec![
+        diff_spec("main", &[], Some(10)),
+        VerifierSpec::Command {
+            name: "ensuciar".into(),
+            run: "printf 'sucio\\n' > ensuciado.txt".into(),
+            timeout_secs: None,
+        },
+    ];
+    let exec = sandbox(repo);
+    let pins = Suite::from_specs(&specs, &deps("http://127.0.0.1:9"))
+        .pin_bases(&exec, repo)
+        .await;
+    let mut late = Published::new(&[&late_commit]);
+    late.late = 1;
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &late,
+        base_pins: &pins,
+    };
+    let v = Suite::from_specs(&specs, &deps("http://127.0.0.1:9"))
+        .with_expected_worktree_tree(ExpectedWorktreeTree::Tree(initial_tree.clone()))
+        .run_local(&RunOutcome::Completed, &ctx)
+        .await;
+
+    assert!(v.passed, "debe pasar conservando el árbol inicial: {v:?}");
+    assert!(
+        repo.join("ensuciado.txt").exists(),
+        "el verificador command debió ensuciar el árbol de trabajo"
+    );
+    assert!(
+        late.calls.load(Ordering::SeqCst) >= 2,
+        "debió ejecutarse recheck"
+    );
+    let diff_check = v.checks.iter().find(|c| c.name == "diff").expect("diff");
+    assert_eq!(
+        diff_check.evidence["pushed"],
+        serde_json::json!([late_commit]),
+        "recheck debió reevaluar con el push tardío: {diff_check:?}"
+    );
+    assert_eq!(
+        diff_check.evidence["worktree_tree"], initial_tree,
+        "recheck debe conservar el worktree_tree de la primera pasada: {diff_check:?}"
+    );
 }

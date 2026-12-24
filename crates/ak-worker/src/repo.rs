@@ -768,6 +768,156 @@ pub(crate) fn resolve_commit_optional(
     }
 }
 
+fn is_object_id(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Comprueba en el espejo bare que `refs/heads/ak/issue-<id>` sigue apuntando a `saved_commit` y
+/// resuelve `<saved_commit>^{tree}` con el candado del repo y `git` endurecido sin protocolos
+/// (T-18e, ADR-0042).
+///
+/// Devuelve `Ok(None)` si `saved_commit` es inválido, el espejo o la rama faltan, la rama ya no
+/// apunta a `saved_commit`, o la operación fue cancelada.
+pub fn resolve_saved_commit_tree(
+    repos_dir: &Path,
+    entry: &RepoEntry,
+    issue_id: IssueId,
+    saved_commit: &str,
+    timeout: Duration,
+    cancel: Option<&CancelFlag>,
+) -> Result<Option<String>, RepoMirrorError> {
+    resolve_saved_commit_tree_with_git(
+        repos_dir,
+        entry,
+        issue_id,
+        saved_commit,
+        timeout,
+        cancel,
+        Path::new("git"),
+    )
+}
+
+/// Variante de [`resolve_saved_commit_tree`] con binario `git` inyectable para tests (L-056).
+pub fn resolve_saved_commit_tree_with_git(
+    repos_dir: &Path,
+    entry: &RepoEntry,
+    issue_id: IssueId,
+    saved_commit: &str,
+    timeout: Duration,
+    cancel: Option<&CancelFlag>,
+    git_bin: &Path,
+) -> Result<Option<String>, RepoMirrorError> {
+    if !is_object_id(saved_commit) {
+        return Ok(None);
+    }
+    let expected_commit = saved_commit.to_ascii_lowercase();
+    let (owner, repo) = split_validated_name(&entry.name)?;
+    let deadline = Instant::now() + timeout;
+    let owner_dir = repos_dir.join(owner);
+    match std::fs::symlink_metadata(&owner_dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(RepoMirrorError::Io {
+                operation: "stat_owner_dir",
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "el directorio de dueño no es un directorio real",
+                ),
+            });
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(RepoMirrorError::Io {
+                operation: "stat_owner_dir",
+                source,
+            });
+        }
+    }
+
+    let lock_path = owner_dir.join(format!("{repo}.lock"));
+    let _lock =
+        match acquire_repo_lock_cancellable(&lock_path, &entry.name, timeout, deadline, cancel) {
+            Ok(lock) => lock,
+            Err(StreamGitError::Cancelled) => return Ok(None),
+            Err(StreamGitError::Mirror(err)) => return Err(err),
+            Err(StreamGitError::Consumer(())) => return Ok(None),
+        };
+
+    let mirror_path = owner_dir.join(format!("{repo}.git"));
+    if !mirror_path.join("HEAD").is_file() {
+        return Ok(None);
+    }
+
+    let mut git_dir_arg = OsString::from("--git-dir=");
+    git_dir_arg.push(mirror_path.as_os_str());
+    let branch_ref = format!("refs/heads/{}", issue_branch_name(issue_id));
+    let branch_spec = format!("{branch_ref}^{{commit}}");
+    let branch_cap = match run_git_capture_cancellable(
+        git_bin,
+        "rev_parse_branch",
+        "",
+        &[],
+        &[
+            git_dir_arg.as_os_str(),
+            OsStr::new("rev-parse"),
+            OsStr::new("--verify"),
+            OsStr::new("--quiet"),
+            OsStr::new("--end-of-options"),
+            OsStr::new(&branch_spec),
+        ],
+        MAX_STDOUT_BYTES,
+        timeout,
+        deadline,
+        cancel,
+    ) {
+        Ok(cap) => cap,
+        Err(StreamGitError::Cancelled) => return Ok(None),
+        Err(StreamGitError::Mirror(err)) => return Err(err),
+        Err(StreamGitError::Consumer(())) => return Ok(None),
+    };
+    if !branch_cap.success {
+        return Ok(None);
+    }
+    let branch_tip = String::from_utf8_lossy(&branch_cap.stdout)
+        .trim()
+        .to_ascii_lowercase();
+    if branch_tip != expected_commit {
+        return Ok(None);
+    }
+
+    let tree_spec = format!("{expected_commit}^{{tree}}");
+    let tree_cap = match run_git_capture_cancellable(
+        git_bin,
+        "rev_parse_tree",
+        "",
+        &[],
+        &[
+            git_dir_arg.as_os_str(),
+            OsStr::new("rev-parse"),
+            OsStr::new("--verify"),
+            OsStr::new("--quiet"),
+            OsStr::new("--end-of-options"),
+            OsStr::new(&tree_spec),
+        ],
+        MAX_STDOUT_BYTES,
+        timeout,
+        deadline,
+        cancel,
+    ) {
+        Ok(cap) => cap,
+        Err(StreamGitError::Cancelled) => return Ok(None),
+        Err(StreamGitError::Mirror(err)) => return Err(err),
+        Err(StreamGitError::Consumer(())) => return Ok(None),
+    };
+    if !tree_cap.success {
+        return Ok(None);
+    }
+    let tree_id = String::from_utf8_lossy(&tree_cap.stdout)
+        .trim()
+        .to_ascii_lowercase();
+    Ok(is_object_id(&tree_id).then_some(tree_id))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn clone_into_workdir(
     workdir: &Path,

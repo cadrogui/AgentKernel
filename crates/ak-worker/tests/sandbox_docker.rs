@@ -207,10 +207,11 @@ async fn the_diff_verifier_sees_hidden_changes_in_the_container(pool: PgPool) {
              [[verifiers]]\n\
              name = \"fixture\"\n\
              kind = \"command\"\n\
-             run = \"git init -q -b main && {BASE_COMMIT} && mkdir -p infra/prod && echo x > infra/prod/main.tf && echo infra/prod/ >> .git/info/exclude && echo '* binary' > .gitattributes\"\n\
+             run = \"mkdir -p sub && cd sub && git init -q -b main && {BASE_COMMIT} && mkdir -p infra/prod && echo x > infra/prod/main.tf && echo infra/prod/ >> .git/info/exclude && echo '* binary' > .gitattributes\"\n\
              [[verifiers]]\n\
              name = \"diff\"\n\
              kind = \"diff\"\n\
+             dir = \"sub\"\n\
              base = \"{base}\"\n\
              forbidden_paths = [\"infra/prod/\"]\n\
              [[profiles]]\n\
@@ -281,16 +282,18 @@ async fn published_commits_and_byte_caps_in_the_container(pool: PgPool) {
              [[verifiers]]\n\
              name = \"fixture\"\n\
              kind = \"command\"\n\
-             run = \"{build} && git checkout -q --detach HEAD~1 && awk 'BEGIN {{ while (i++ < 300000) printf \\\"x\\\"; print \\\"\\\" }}' > min.js\"\n\
+             run = \"mkdir -p sub && cd sub && {build} && git checkout -q --detach HEAD~1 && awk 'BEGIN {{ while (i++ < 300000) printf \\\"x\\\"; print \\\"\\\" }}' > min.js\"\n\
              [[verifiers]]\n\
              name = \"publicado\"\n\
              kind = \"diff\"\n\
+             dir = \"sub\"\n\
              base = \"{base}\"\n\
              repo = \"acme/api\"\n\
              forbidden_paths = [\"infra/prod/\"]\n\
              [[verifiers]]\n\
              name = \"bytes\"\n\
              kind = \"diff\"\n\
+             dir = \"sub\"\n\
              base = \"{base}\"\n\
              max_changed_lines = 100\n\
              max_changed_bytes = 100000\n\
