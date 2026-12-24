@@ -66,3 +66,54 @@ cuando otros ya lo recibieron, y cómo se prueba que la key no tiene más que `r
   pérdida.
 - Comandos y aprobaciones por Telegram siguen fuera (necesitan otro ADR y una lista de
   aprobadores propia, ADR-0033).
+
+## Actualización 2026-12-24 (T-24 / RH-12 · reintentos, `not_before` y presupuesto por envío y por vuelta)
+
+Se corrigen los tres defectos de reintento detectados en QA (H11 / RH-12):
+
+1. **Sin esperas dentro de una llamada (`Bot::call`).** El cliente HTTP de Telegram usa un timeout
+   de 10 s por pedido (`bot::HTTP_TIMEOUT`) y el de la API de AgentKernel también
+   (`api::HTTP_TIMEOUT = 10 s`). Se elimina la espera inline ante 429: cualquier 429 vuelve
+   enseguida como `TelegramError::RateLimited { retry_after }` sin dormir, para que cada llamada
+   de `Bot` tarde como mucho 10 s y el canal coordine la espera vía `not_before`.
+2. **Hora "no antes de" (`not_before`) en `TelegramChannel`.** Cuando una llamada devuelve
+   `RateLimited`, el canal guarda `not_before = ahora + min(retry_after, 3600 s)` (`MAX_BACKOFF`
+   de una hora, para que un `retry_after` absurdo no silencie al adaptador indefinidamente).
+   Mientras `ahora < not_before`, `send`, `edit` y el digest devuelven enseguida `RateLimited`
+   sin llamar a Telegram ni alterar el estado pendiente; vale para todos los chats (el límite es
+   por bot). Un 429 no cuenta como intento fallido del aviso.
+3. **Chats independientes y máximo de intentos por aviso, edición y chat.** En `send` y en `edit`,
+   un error transitorio que no es 429 (5xx, red) en un chat no corta el recorrido a los chats
+   restantes: los sanos reciben el aviso o la edición en el primer intento y quedan registrados
+   para no duplicarlos en los reintentos. El canal mantiene estados pendientes separados
+   (`pending` para el envío, `pending_edit` identificado por `(Sent, texto)` para la edición, de
+   modo que no se mezclen; una edición distinta descarta la pendiente anterior) y cuenta los
+   intentos fallidos (no 429) por chat. Al llegar a `MAX_SEND_ATTEMPTS = 5`, ese chat se da por
+   perdido para ese aviso o edición (`tracing::error!` con el chat y la cantidad de intentos, sin
+   el texto ni URL). En `send`, si ningún chat recibió el aviso, el canal devuelve un error
+   permanente (`TelegramError::Exhausted` o el último error permanente) para que el cursor
+   avance; en `edit`, cuando no queda ningún chat pendiente devuelve `Ok(())` aunque alguno o
+   todos se hayan dado por perdidos (el mensaje original ya está entregado y una edición fallida
+   no puede descartar ni trabar eventos posteriores). El digest sigue sin reintentarse, respeta
+   `not_before` y recorre todos los chats aunque uno falle.
+4. **Presupuesto por envío (`MAX_SEND_ROUND = 15 s`) y por vuelta (`MAX_POLL_ROUND = 30 s`).**
+   `TelegramChannel::send` (aviso y digest) y `edit` dejan de empezar pedidos nuevos a Telegram
+   cuando el envío en curso alcanza `MAX_SEND_ROUND` (15 s):
+   - En un aviso: lo entregado y los intentos quedan en `pending` y devuelve
+     `TelegramError::Deferred` (transitorio), sin sumar intento fallido a los chats que no se
+     llegaron a intentar; la vuelta siguiente continúa con los chats restantes.
+   - En el digest: los chats que no entraron en el presupuesto se omiten (no se reintenta).
+   - En `edit`: los chats ya editados, los descartados y los intentos quedan en `pending_edit` y
+     devuelve `TelegramError::Deferred` (transitorio), sin sumar intento fallido a los chats que
+     no se llegaron a intentar; la vuelta siguiente (y tras un 429) continúa solo con los chats
+     restantes.
+   `poll_events` toma `started` antes de `api.events_after` y deja de tomar páginas o eventos
+   nuevos al alcanzar `MAX_POLL_ROUND` (30 s). Peor caso de bloqueo en `run`:
+   - `poll_events` si el último paso antes de `MAX_POLL_ROUND` es `send`/`edit`:
+     `< 30 + 15 + 10 = 55 s < 60 s`.
+   - `poll_events` si el último paso antes de `MAX_POLL_ROUND` es `api.events_after`:
+     `< 30 + 10 = 40 s < 60 s`.
+   - `flush_digest` en la otra rama del `select!`: `< 15 + 10 = 25 s < 60 s`.
+5. **Tiempo.** Todo el manejo de tiempo usa `tokio::time`, con un `Clock` inyectable en
+   `TelegramChannel` y `run_with_clock` (por defecto `TokioClock`) para tests deterministas
+   contra el Telegram falso local sin interferir con el timeout HTTP de `reqwest`.
