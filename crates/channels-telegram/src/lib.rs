@@ -11,15 +11,38 @@ pub mod channel;
 pub mod config;
 
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use ak_notify::Notifier;
 use tokio::time::{MissedTickBehavior, interval, interval_at};
 
+pub use channel::{Clock, TokioClock};
 pub use config::{Config, ConfigError, Start};
 
 use crate::api::AkApi;
 use crate::bot::Bot;
 use crate::channel::TelegramChannel;
+
+/// Tope de tiempo por vuelta de sondeo: pasada esta marca se deja de tomar eventos nuevos para
+/// atender el apagado y el digest en el `select!` principal (RH-12).
+///
+/// Cuenta del peor caso de bloqueo (criterio 3 de RH-12: ningún bloqueo supera 60 s):
+/// - Sin espera inline ante 429 (todo 429 vuelve enseguida y fija `not_before`): cada pedido a
+///   Telegram tarda como mucho `bot::HTTP_TIMEOUT` (10 s).
+/// - Un `send` (aviso o digest) o `edit` deja de empezar pedidos nuevos al llegar a
+///   `channel::MAX_SEND_ROUND` (15 s): el último pedido que alcanza a empezar justo antes del tope
+///   agota `bot::HTTP_TIMEOUT` (10 s) → como mucho `15 + 10 = 25 s`.
+/// - En `poll_events`, el reloj `started` arranca antes de `api.events_after` (timeout
+///   `api::HTTP_TIMEOUT` = 10 s), así que la primera lectura entra dentro de `MAX_POLL_ROUND`:
+///   - Si la última operación que alcanza a empezar justo antes de `MAX_POLL_ROUND` (30 s) es un
+///     `send` o `edit`: `< 30 + 15 + 10 = 55 s < 60 s`.
+///   - Si la última operación que alcanza a empezar justo antes de `MAX_POLL_ROUND` (30 s) es
+///     `api.events_after` de la página siguiente (al volver se corta antes del bucle de eventos):
+///     `< 30 + 10 = 40 s < 60 s`.
+/// - En la otra rama del `select!` (`digest.tick()`), `flush_digest` hace un solo `send`:
+///   `< 15 + 10 = 25 s < 60 s`.
+pub const MAX_POLL_ROUND: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
@@ -85,6 +108,15 @@ pub async fn run(
     config: Config,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), RunError> {
+    run_with_clock(config, shutdown, Arc::new(TokioClock)).await
+}
+
+/// Como [`run`], con un reloj inyectado para `not_before` y el tope por vuelta (tests).
+pub async fn run_with_clock(
+    config: Config,
+    shutdown: impl std::future::Future<Output = ()>,
+    clock: Arc<dyn Clock>,
+) -> Result<(), RunError> {
     let bot = Bot::new(&config.telegram_api, config.bot_token.clone())?;
     let api = AkApi::new(&config.api_url, config.api_key.clone())?;
     check_key(&api).await?;
@@ -106,7 +138,7 @@ pub async fn run(
     );
 
     let mut notifier = Notifier::new(
-        TelegramChannel::new(bot, config.chat_ids.clone()),
+        TelegramChannel::with_clock(bot, config.chat_ids.clone(), clock.clone()),
         config.realtime_prefixes.clone(),
     );
     let mut poll = interval(config.poll_interval);
@@ -123,7 +155,7 @@ pub async fn run(
             () = &mut shutdown => break,
             _ = poll.tick() => {
                 let before = cursor;
-                poll_events(&api, &mut notifier, &mut cursor).await;
+                poll_events(&api, &mut notifier, &mut cursor, clock.as_ref()).await;
                 if cursor != before
                     && let (Some(path), Some(seq)) = (&config.cursor_file, cursor)
                     && let Err(err) = write_cursor(path, seq)
@@ -142,14 +174,20 @@ pub async fn run(
     Ok(())
 }
 
-/// Lee y notifica todos los eventos nuevos. El cursor avanza evento por evento: si un aviso
-/// falla de forma transitoria, la vuelta termina y ese evento se reintenta.
+/// Lee y notifica los eventos nuevos, con tope de [`MAX_POLL_ROUND`] por vuelta. El cursor
+/// avanza evento por evento: si un aviso falla de forma transitoria, la vuelta termina y ese
+/// evento se reintenta.
 async fn poll_events(
     api: &AkApi,
     notifier: &mut Notifier<TelegramChannel>,
     cursor: &mut Option<i64>,
+    clock: &dyn Clock,
 ) {
+    let started = clock.now();
     loop {
+        if clock.now().saturating_duration_since(started) >= MAX_POLL_ROUND {
+            return;
+        }
         let (items, more) = match api.events_after(*cursor).await {
             Ok(page) => page,
             Err(err) => {
@@ -158,6 +196,9 @@ async fn poll_events(
             }
         };
         for event in &items {
+            if clock.now().saturating_duration_since(started) >= MAX_POLL_ROUND {
+                return;
+            }
             match notifier.handle(event).await {
                 Ok(()) => {}
                 Err(err) if err.is_transient() => {
