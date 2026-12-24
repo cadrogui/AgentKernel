@@ -1342,3 +1342,1214 @@ fn t22c2a_r4_legacy_lexer_worst_cases_stay_bounded() {
     let unclosed_bt_1m = format!("`{}", "a".repeat(1024 * 1024 - 1));
     assert_bounded("1MiB unclosed backtick", &unclosed_bt_1m, DEADLINE);
 }
+
+/// T-22c-2b-1 (Tests 5): costo de la tercera lectura con entrada por tubería y here-strings.
+#[test]
+fn t22c2b1_piped_stdin_cost_and_cap_stay_bounded() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let limit = Duration::from_secs(2);
+
+    let check_case = |label: &str, cmd: &str, expect_fail_closed: bool| {
+        let input = serde_json::json!({ "command": cmd });
+
+        let (class, elapsed_cls) = measure_bounded_limit(limit, || {
+            engine
+                .classify_tool("Bash", &input, Some("/workspace"))
+                .unwrap()
+        });
+        assert!(
+            elapsed_cls <= limit,
+            "{label} (classify, {} B) tardó {:?} (tope {:?})",
+            cmd.len(),
+            elapsed_cls,
+            limit
+        );
+
+        let (guard, elapsed_guard) = measure_bounded_limit(limit, || {
+            ak_policy::guards::nested_cli("Bash", &input, Some("/workspace"))
+        });
+        assert!(
+            elapsed_guard <= limit,
+            "{label} (nested_cli, {} B) tardó {:?} (tope {:?})",
+            cmd.len(),
+            elapsed_guard,
+            limit
+        );
+
+        let (host, elapsed_host) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(cmd));
+        assert!(
+            elapsed_host <= limit,
+            "{label} (host_guard, {} B) tardó {:?} (tope {:?})",
+            cmd.len(),
+            elapsed_host,
+            limit
+        );
+
+        if expect_fail_closed {
+            assert_eq!(class.class, RiskClass::R3, "{label} debe fallar cerrado R3");
+            assert!(guard.is_some(), "{label} debe fallar cerrado en nested_cli");
+            assert!(
+                matches!(host, ak_policy::host_guard::HostVerdict::Deny(_)),
+                "{label} debe fallar cerrado en host_guard"
+            );
+        }
+    };
+
+    // 1. `echo x | ` repetido hasta ~1 MiB (debe permanecer bajo 2 s y sin abortar).
+    let mut echo_pipe = "echo x | ".repeat((1024 * 1024 - 16) / 9);
+    echo_pipe.push_str("cat");
+    check_case("echo x | repeated ~1MiB", &echo_pipe, false);
+
+    // 2. Tubería de 10 000 etapas `tee` detrás de un grupo de 1000 `echo`: ronda 7 descarta los
+    //    sintéticos al superar el tope y termina como `main` dentro del límite de tiempo.
+    let mut group_tee = String::from("{ ");
+    for i in 0..1000 {
+        group_tee.push_str(&format!("echo e{i}; "));
+    }
+    group_tee.push('}');
+    for _ in 0..10_000 {
+        group_tee.push_str(" | tee");
+    }
+    group_tee.push_str(" | sh");
+    check_case("group 1000 echo | 10000 tee | sh", &group_tee, false);
+
+    // 3. `printf` con 10 000 argumentos seguido de `| sh`.
+    let mut big_printf = String::from("printf '%s'");
+    for _ in 0..10_000 {
+        big_printf.push_str(" x");
+    }
+    big_printf.push_str(" | sh");
+    check_case("printf 10000 args | sh", &big_printf, false);
+
+    // 4. ~1 MiB de `sh <<< 'x'` separados por `;`.
+    let unit = "sh <<< 'x'; ";
+    let sh_here = unit.repeat((1024 * 1024 - 16) / unit.len());
+    check_case("sh <<< 'x'; repeated ~1MiB", &sh_here, false);
+}
+
+/// T-22c-2b-1 ronda 2 (D1 y D2): sin comportamiento cuadrático en `with_piped_stdin_in_place` y
+/// cota de elementos sintéticos cortos (`max(largo, 16)`).
+#[test]
+fn t22c2b1_r2_dedup_linear_and_short_synthetic_cap() {
+    use std::fmt::Write;
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let limit = Duration::from_secs(2);
+
+    let check_case = |label: &str, cmd: &str, expect_fail_closed: bool| {
+        let input = serde_json::json!({ "command": cmd });
+
+        let (class, elapsed_cls) = measure_bounded_limit(limit, || {
+            engine
+                .classify_tool("Bash", &input, Some("/workspace"))
+                .unwrap()
+        });
+        assert!(
+            elapsed_cls <= limit,
+            "{label} (classify, {} B) tardó {:?} (tope {:?})",
+            cmd.len(),
+            elapsed_cls,
+            limit
+        );
+
+        let (guard, elapsed_guard) = measure_bounded_limit(limit, || {
+            ak_policy::guards::nested_cli("Bash", &input, Some("/workspace"))
+        });
+        assert!(
+            elapsed_guard <= limit,
+            "{label} (nested_cli, {} B) tardó {:?} (tope {:?})",
+            cmd.len(),
+            elapsed_guard,
+            limit
+        );
+
+        let (host, elapsed_host) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(cmd));
+        assert!(
+            elapsed_host <= limit,
+            "{label} (host_guard, {} B) tardó {:?} (tope {:?})",
+            cmd.len(),
+            elapsed_host,
+            limit
+        );
+
+        if expect_fail_closed {
+            assert_eq!(class.class, RiskClass::R3, "{label} debe fallar cerrado R3");
+            assert!(guard.is_some(), "{label} debe fallar cerrado en nested_cli");
+            assert!(
+                matches!(host, ak_policy::host_guard::HostVerdict::Deny(_)),
+                "{label} debe fallar cerrado en host_guard"
+            );
+        }
+    };
+
+    // D1.1: `cat` con 20 000 `<<<` cortos | tee x6 (149 KB). Ronda 7: desbordar sintéticos deja
+    // la tubería como en `main` (R1 / allow / Allow), no falla cerrado.
+    let mut cat20k = String::from("cat ");
+    for i in 0..20_000 {
+        let _ = write!(cat20k, "<<<{i}");
+    }
+    for _ in 0..6 {
+        cat20k.push_str(" | tee");
+    }
+    check_case("D1: cat 20k <<< | tee x6", &cat20k, false);
+
+    // D1.2: `cat` con 80 000 `<<<` cortos | tee x6 (629 KB). Ronda 7: como en `main` (R1 / allow / Allow).
+    let mut cat80k = String::from("cat ");
+    for i in 0..80_000 {
+        let _ = write!(cat80k, "<<<{i}");
+    }
+    for _ in 0..6 {
+        cat80k.push_str(" | tee");
+    }
+    check_case("D1: cat 80k <<< | tee x6", &cat80k, false);
+
+    // D1.3: `cat` con 40 000 `<<<` | `cat` con los mismos 40 000 `<<<` (618 KB).
+    let mut hs40k = String::new();
+    for i in 0..40_000 {
+        let _ = write!(hs40k, "<<<{i}");
+    }
+    let cat40k_dup = format!("cat {hs40k} | cat {hs40k}");
+    check_case("D1: cat 40k <<< | cat same 40k <<<", &cat40k_dup, false);
+
+    // Ronda 3 (#3): `cat` con 20 000 `<<<` cortos | `true<<<z` + 80 000 `>a`, y variante con 4 `<<<`.
+    let mut hs20k = String::new();
+    for i in 0..20_000 {
+        let _ = write!(hs20k, "<<<{i}");
+    }
+    let redir80k = ">a".repeat(80_000);
+    let cat20k_1hs_80k = format!("cat {hs20k} | true<<<z{redir80k}");
+    check_case(
+        "R3 #3: cat 20k <<< | true<<<z + 80k >a",
+        &cat20k_1hs_80k,
+        false,
+    );
+    let cat20k_4hs_80k = format!("cat {hs20k} | true<<<w<<<x<<<y<<<z{redir80k}");
+    check_case(
+        "R3 #3: cat 20k <<< | true 4x<<< + 80k >a",
+        &cat20k_4hs_80k,
+        false,
+    );
+
+    // D2: `echo a` seguido de 500 000 etapas `|x` (~1 MiB). Con el tope de cantidad
+    // `input_bytes / 2 + 256` puede cortar o no; si no corta, termina en como mucho el doble que
+    // la misma entrada sin productor (`true|x...`, equivalente a `main`).
+    let mut half_m_pipes = String::with_capacity(1_000_010);
+    half_m_pipes.push_str("echo a");
+    let mut half_m_base = String::with_capacity(1_000_010);
+    half_m_base.push_str("true  ");
+    for _ in 0..500_000 {
+        half_m_pipes.push_str("|x");
+        half_m_base.push_str("|x");
+    }
+    let input = serde_json::json!({ "command": half_m_pipes });
+    let base_input = serde_json::json!({ "command": half_m_base });
+
+    let min_of_two = |mut f: Box<dyn FnMut()>| -> Duration {
+        f();
+        let mut best = Duration::MAX;
+        for _ in 0..2 {
+            let start = Instant::now();
+            f();
+            let dt = start.elapsed();
+            if dt < best {
+                best = dt;
+            }
+        }
+        best
+    };
+
+    let t_cls_base = min_of_two(Box::new(|| {
+        let _ = engine
+            .classify_tool("Bash", &base_input, Some("/workspace"))
+            .unwrap();
+    }));
+    let t_cls_prod = min_of_two(Box::new(|| {
+        let _ = engine
+            .classify_tool("Bash", &input, Some("/workspace"))
+            .unwrap();
+    }));
+    println!("  D2 classify: base={t_cls_base:?}, prod={t_cls_prod:?}");
+    assert!(
+        t_cls_prod <= t_cls_base.saturating_mul(2),
+        "D2 classify tardó {t_cls_prod:?} (> 2x base {t_cls_base:?})"
+    );
+
+    let t_grd_base = min_of_two(Box::new(|| {
+        let _ = ak_policy::guards::nested_cli("Bash", &base_input, Some("/workspace"));
+    }));
+    let t_grd_prod = min_of_two(Box::new(|| {
+        let _ = ak_policy::guards::nested_cli("Bash", &input, Some("/workspace"));
+    }));
+    println!("  D2 nested_cli: base={t_grd_base:?}, prod={t_grd_prod:?}");
+    assert!(
+        t_grd_prod <= t_grd_base.saturating_mul(2),
+        "D2 nested_cli tardó {t_grd_prod:?} (> 2x base {t_grd_base:?})"
+    );
+
+    let t_hg_base = min_of_two(Box::new(|| {
+        let _ = ak_policy::host_guard::check_command(&half_m_base);
+    }));
+    let t_hg_prod = min_of_two(Box::new(|| {
+        let _ = ak_policy::host_guard::check_command(&half_m_pipes);
+    }));
+    println!("  D2 host_guard: base={t_hg_base:?}, prod={t_hg_prod:?}");
+    assert!(
+        t_hg_prod <= t_hg_base.saturating_mul(2),
+        "D2 host_guard tardó {t_hg_prod:?} (> 2x base {t_hg_base:?})"
+    );
+
+    // Ronda 4 / Ronda 7: grupo de 8 `echo` seguido de 8000 etapas descarta sintéticos rápido y
+    // queda como en `main` (R1 / allow / Allow).
+    let mut group8_8k = String::from("{ ");
+    for i in 0..8 {
+        let _ = write!(group8_8k, "echo e{i}; ");
+    }
+    group8_8k.push('}');
+    for _ in 0..8_000 {
+        group8_8k.push_str(" | tee");
+    }
+    check_case("R4: group 8 echo | 8000 tee", &group8_8k, false);
+
+    // Ronda 4: `printf '%s\n'` con 10 000 argumentos seguido de `| sh` y de `| sort | uniq | head`
+    // por debajo de 2 s en depuración.
+    let mut printf_10k_sh = String::from("printf '%s\\n'");
+    for _ in 0..10_000 {
+        printf_10k_sh.push_str(" x");
+    }
+    let printf_10k_pipe = format!("{printf_10k_sh} | sort | uniq | head");
+    printf_10k_sh.push_str(" | sh");
+    check_case("R4: printf '%s\\n' 10k args | sh", &printf_10k_sh, false);
+    check_case(
+        "R4: printf '%s\\n' 10k args | sort | uniq | head",
+        &printf_10k_pipe,
+        false,
+    );
+
+    // Ronda 4: tuberías corrientes con cuerpo de 5 KB en 5 etapas no deben fallar cerrado.
+    let body_5k = "x".repeat(5 * 1024);
+    let heredoc_5k = format!("cat <<EOF | a | b | c | d | e\n{body_5k}\nEOF");
+    let echo_5k = format!("echo '{body_5k}' | a | b | c | d | e");
+    for (label, cmd) in [
+        ("R4: cat <<EOF 5KB | 5 etapas", heredoc_5k.as_str()),
+        ("R4: echo 5KB | 5 etapas", echo_5k.as_str()),
+    ] {
+        let inp = serde_json::json!({ "command": cmd });
+        let class = engine
+            .classify_tool("Bash", &inp, Some("/workspace"))
+            .unwrap();
+        assert_eq!(class.class, RiskClass::R2, "{label} debe quedar en R2");
+        assert!(
+            ak_policy::guards::nested_cli("Bash", &inp, Some("/workspace")).is_none(),
+            "{label} debe ser allow en nested_cli"
+        );
+        assert!(
+            matches!(
+                ak_policy::host_guard::check_command(cmd),
+                ak_policy::host_guard::HostVerdict::Allow
+            ),
+            "{label} debe ser Allow en host_guard"
+        );
+    }
+}
+
+/// T-22c-2b-1 ronda 2 (D3): la tercera lectura en entradas grandes de 1 MiB con un productor
+/// delante (`echo x | true; `) tarda como mucho el doble que la misma entrada sin productor, en
+/// los tres motores (cota de proporción, sin optimización extra).
+#[test]
+fn t22c2b1_r2_third_reading_ratio_at_most_2x_on_1mib_nested() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let inner = ":;".repeat(500_000);
+    let base = format!("bash -c 'bash -c \"bash -c \\\"{inner}\\\"\"'");
+    let with_prod = format!("echo x | true; {base}");
+    let base_input = serde_json::json!({ "command": base });
+    let prod_input = serde_json::json!({ "command": with_prod });
+
+    fn min_of_seven(mut f: impl FnMut()) -> Duration {
+        f();
+        let mut best = Duration::MAX;
+        for _ in 0..7 {
+            let start = Instant::now();
+            f();
+            let dt = start.elapsed();
+            if dt < best {
+                best = dt;
+            }
+        }
+        best
+    }
+
+    let t_cls_base = min_of_seven(|| {
+        let _ = engine
+            .classify_tool("Bash", &base_input, Some("/workspace"))
+            .unwrap();
+    });
+    let t_cls_prod = min_of_seven(|| {
+        let _ = engine
+            .classify_tool("Bash", &prod_input, Some("/workspace"))
+            .unwrap();
+    });
+    println!("  D3 classify: base={t_cls_base:?}, prod={t_cls_prod:?}");
+    assert!(
+        t_cls_prod <= t_cls_base.saturating_mul(2),
+        "D3 classify: con productor ({t_cls_prod:?}) supera 2x sin productor ({t_cls_base:?})"
+    );
+
+    let t_grd_base = min_of_seven(|| {
+        let _ = ak_policy::guards::nested_cli("Bash", &base_input, Some("/workspace"));
+    });
+    let t_grd_prod = min_of_seven(|| {
+        let _ = ak_policy::guards::nested_cli("Bash", &prod_input, Some("/workspace"));
+    });
+    println!("  D3 nested_cli: base={t_grd_base:?}, prod={t_grd_prod:?}");
+    assert!(
+        t_grd_prod <= t_grd_base.saturating_mul(2),
+        "D3 nested_cli: con productor ({t_grd_prod:?}) supera 2x sin productor ({t_grd_base:?})"
+    );
+
+    let t_hg_base = min_of_seven(|| {
+        let _ = ak_policy::host_guard::check_command(&base);
+    });
+    let t_hg_prod = min_of_seven(|| {
+        let _ = ak_policy::host_guard::check_command(&with_prod);
+    });
+    println!("  D3 host_guard: base={t_hg_base:?}, prod={t_hg_prod:?}");
+    assert!(
+        t_hg_prod <= t_hg_base.saturating_mul(2),
+        "D3 host_guard: con productor ({t_hg_prod:?}) supera 2x sin productor ({t_hg_base:?})"
+    );
+}
+
+#[test]
+fn t22c2b1_r5_printf_cap_first_pass_escalates() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let pad = " ".repeat(1000);
+    let cmd = format!("printf '{pad}git push %s\\n' --mirror a b c d e f g h i | sh");
+    let input = serde_json::json!({ "command": cmd });
+
+    let class = engine
+        .classify_tool("Bash", &input, Some("/workspace"))
+        .unwrap();
+    assert_eq!(class.class, RiskClass::R3);
+    assert_eq!(class.reason, RiskReason::DataDestruction);
+    assert!(matches!(
+        ak_policy::host_guard::check_command(&cmd),
+        ak_policy::host_guard::HostVerdict::Deny(_)
+    ));
+}
+
+#[test]
+fn t22c2b1_r5_synthetic_eval_budget_bounds_cost_and_keeps_controls() {
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let q11 = format!(
+        "echo '{}'",
+        ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k']
+            .map(|c| format!("\"{c}\""))
+            .join(" ")
+    );
+    let stages_60k = format!("{q11}{}", "|sh".repeat(60_000));
+    let stages_290k = format!("{q11}{}", "|sh".repeat(290_000));
+    let mut cat_80k = String::from("cat ");
+    for i in 0..80_000 {
+        cat_80k.push_str(&format!("<<<x{i}"));
+    }
+    cat_80k.push_str("|sh|sh|sh");
+
+    let limit_2s = Duration::from_secs(2);
+    for (label, cmd, hg_limit) in [
+        ("60k etapas |sh", stages_60k.as_str(), limit_2s),
+        ("290k etapas |sh", stages_290k.as_str(), DEADLINE),
+        (
+            "cat 80k <<< distintos |sh|sh|sh",
+            cat_80k.as_str(),
+            DEADLINE,
+        ),
+    ] {
+        let input = serde_json::json!({ "command": cmd });
+        let (class, elapsed_cls) = measure_bounded_limit(limit_2s, || {
+            engine
+                .classify_tool("Bash", &input, Some("/workspace"))
+                .unwrap()
+        });
+        assert!(
+            elapsed_cls <= limit_2s,
+            "r5 {label} classify tardó {elapsed_cls:?} (tope {limit_2s:?})"
+        );
+        assert_eq!(
+            class.class,
+            RiskClass::R3,
+            "r5 {label} classify debe fallar cerrado (R3)"
+        );
+
+        let (_guard, elapsed_guard) = measure_bounded_limit(limit_2s, || {
+            ak_policy::guards::nested_cli("Bash", &input, Some("/workspace"))
+        });
+        assert!(
+            elapsed_guard <= limit_2s,
+            "r5 {label} nested_cli tardó {elapsed_guard:?} (tope {limit_2s:?})"
+        );
+
+        let (hg, elapsed_hg) =
+            measure_bounded_limit(hg_limit, || ak_policy::host_guard::check_command(cmd));
+        assert!(
+            elapsed_hg <= hg_limit,
+            "r5 {label} host_guard tardó {elapsed_hg:?} (tope {hg_limit:?})"
+        );
+        assert!(
+            matches!(hg, ak_policy::host_guard::HostVerdict::Deny(_)),
+            "r5 {label} host_guard debe fallar cerrado (Deny)"
+        );
+    }
+
+    // Seis controles "no se agotan": mantienen su resultado sin agotar presupuesto.
+    let lines_5k = vec!["echo x | sh"; 5_000].join("\n");
+    let lines_3k = vec!["echo x|sh"; 3_000].join("\n");
+    let printf_10k = format!(
+        "printf '%s\\n' {} | sh",
+        (0..10_000)
+            .map(|i| format!("a{i}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let tee_300 = (0..300)
+        .map(|i| format!("echo \"paso {i}\" | tee -a log.txt"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let py_50k = format!(
+        "python3 - <<'EOF'\n{}\nEOF",
+        (0..2_000)
+            .map(|i| format!("x{i} = \"valor numero {i}\""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let cat_200 = format!("cat <<EOF | sh\n{}\nEOF", vec!["echo hola"; 200].join("\n"));
+
+    for (label, cmd, expected_class) in [
+        ("5000 lineas echo x | sh", lines_5k.as_str(), RiskClass::R2),
+        ("3000 lineas echo x|sh", lines_3k.as_str(), RiskClass::R2),
+        ("printf 10000 args | sh", printf_10k.as_str(), RiskClass::R2),
+        ("300 lineas echo | tee", tee_300.as_str(), RiskClass::R1),
+        ("heredoc python 50 KB", py_50k.as_str(), RiskClass::R2),
+        ("cat <<EOF | sh 200 lineas", cat_200.as_str(), RiskClass::R2),
+    ] {
+        let input = serde_json::json!({ "command": cmd });
+        let class = engine
+            .classify_tool("Bash", &input, Some("/workspace"))
+            .unwrap();
+        assert_eq!(
+            class.class, expected_class,
+            "r5 control {label}: classify agotó presupuesto ({class:?})"
+        );
+        assert!(
+            ak_policy::guards::nested_cli("Bash", &input, Some("/workspace")).is_none(),
+            "r5 control {label}: nested_cli no debe negar"
+        );
+        assert_eq!(
+            ak_policy::host_guard::check_command(cmd),
+            ak_policy::host_guard::HostVerdict::Allow,
+            "r5 control {label}: host_guard no debe bloquear"
+        );
+    }
+}
+
+/// T-22c-2b-1 ronda 6 (punto 2): el tope de redirecciones heredadas (`64 * input_bytes + 1 MiB`)
+/// corta antes de clonar en `nested_with_redirects`, `nested_cli_text_with_redirects` y
+/// `cloud_tool_in_text`, manteniendo los controles y fallando cerrado rápido en los tres motores.
+#[test]
+fn t22c2b1_r6_inherited_redirects_cap_bounds_cost_and_keeps_controls() {
+    use ak_policy::host_guard::HostVerdict;
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let limit_2s = Duration::from_secs(2);
+
+    let body_50k = ":;".repeat(50_000);
+    let body_20k = ":;".repeat(20_000);
+    let body_200k = ":;".repeat(200_000);
+    let data_20k = "a".repeat(20_000);
+    let data_10k = "a".repeat(10_000);
+    let data_100k = "a".repeat(100_000);
+
+    let cases = [
+        (
+            "eval 50k :; <<< 20KB",
+            format!("eval '{body_50k}' <<< '{data_20k}'"),
+        ),
+        (
+            "echo 20KB | eval 50k :;",
+            format!("echo '{data_20k}' | eval '{body_50k}'"),
+        ),
+        (
+            "eval 20k :; <<< 10KB",
+            format!("eval '{body_20k}' <<< '{data_10k}'"),
+        ),
+        (
+            "echo 10KB | eval 20k :;",
+            format!("echo '{data_10k}' | eval '{body_20k}'"),
+        ),
+        (
+            "eval 200k :; <<< 100KB",
+            format!("eval '{body_200k}' <<< '{data_100k}'"),
+        ),
+        (
+            "echo 100KB | eval 200k :;",
+            format!("echo '{data_100k}' | eval '{body_200k}'"),
+        ),
+    ];
+
+    for (label, cmd) in &cases {
+        let input = serde_json::json!({ "command": cmd });
+
+        let (class, elapsed_cls) = measure_bounded_limit(limit_2s, || {
+            engine
+                .classify_tool("Bash", &input, Some("/workspace"))
+                .unwrap()
+        });
+        assert!(
+            elapsed_cls <= limit_2s,
+            "r6 {label} classify tardó {elapsed_cls:?} (tope {limit_2s:?})"
+        );
+        assert_eq!(
+            (class.class, class.reason),
+            (RiskClass::R3, RiskReason::Unknown),
+            "r6 {label} classify debe fallar cerrado (R3 unknown)"
+        );
+
+        let (guard, elapsed_guard) = measure_bounded_limit(limit_2s, || {
+            ak_policy::guards::nested_cli("Bash", &input, Some("/workspace"))
+        });
+        assert!(
+            elapsed_guard <= limit_2s,
+            "r6 {label} nested_cli tardó {elapsed_guard:?} (tope {limit_2s:?})"
+        );
+        assert!(
+            guard.is_some(),
+            "r6 {label} nested_cli debe fallar cerrado (deny)"
+        );
+
+        let (hg, elapsed_hg) =
+            measure_bounded_limit(limit_2s, || ak_policy::host_guard::check_command(cmd));
+        assert!(
+            elapsed_hg <= limit_2s,
+            "r6 {label} host_guard tardó {elapsed_hg:?} (tope {limit_2s:?})"
+        );
+        assert!(
+            matches!(hg, HostVerdict::Deny(_)),
+            "r6 {label} host_guard debe fallar cerrado (Deny)"
+        );
+    }
+
+    // Controles de la sección 2.
+    let script_500 = "echo ok; ".repeat(500);
+    let ctrl_rtk = format!("rtk bash -c '{script_500}' > log.txt 2>&1");
+    let script_300 = "echo ok; ".repeat(300);
+    let ctrl_bash = format!("bash -c '{script_300}' <<< 'un dato corto'");
+    let ctrl_eval = "eval \"echo 'kubectl delete ns prod' | sh\"";
+    let ctrl_sudo = "sudo -s <<< 'kubectl delete ns prod'";
+
+    let rtk_input = serde_json::json!({ "command": ctrl_rtk });
+    let rtk_cls = engine
+        .classify_tool("Bash", &rtk_input, Some("/workspace"))
+        .unwrap();
+    assert_eq!(rtk_cls.class, RiskClass::R0);
+    assert!(ak_policy::guards::nested_cli("Bash", &rtk_input, Some("/workspace")).is_none());
+    assert_eq!(
+        ak_policy::host_guard::check_command(&ctrl_rtk),
+        HostVerdict::Allow
+    );
+
+    let bash_input = serde_json::json!({ "command": ctrl_bash });
+    let bash_cls = engine
+        .classify_tool("Bash", &bash_input, Some("/workspace"))
+        .unwrap();
+    assert_eq!(bash_cls.class, RiskClass::R2);
+    assert!(ak_policy::guards::nested_cli("Bash", &bash_input, Some("/workspace")).is_none());
+    assert_eq!(
+        ak_policy::host_guard::check_command(&ctrl_bash),
+        HostVerdict::Allow
+    );
+
+    for (label, cmd) in [("eval", ctrl_eval), ("sudo -s", ctrl_sudo)] {
+        let input = serde_json::json!({ "command": cmd });
+        let cls = engine
+            .classify_tool("Bash", &input, Some("/workspace"))
+            .unwrap();
+        assert_eq!(cls.class, RiskClass::R3, "control {label} debe dar R3");
+        assert!(
+            matches!(
+                ak_policy::host_guard::check_command(cmd),
+                HostVerdict::Deny(_)
+            ),
+            "control {label} debe bloquear en host_guard"
+        );
+    }
+}
+
+/// T-22c-2b-1 ronda 7 (sección 1): al desbordar los topes de sintéticos se descarta solo la
+/// tubería en curso (nunca trunca) y un tope de trabajo 4× acota el resto del texto.
+#[test]
+fn t22c2b1_r7_synthetic_overflow_matches_main_and_work_cap() {
+    use ak_policy::host_guard::HostVerdict;
+    use std::fmt::Write;
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let limit_1s = Duration::from_secs(1);
+
+    let group_internal_pipes = |n: usize| -> String {
+        let mut s = String::from("{ ");
+        for i in 0..n {
+            let _ = write!(s, "echo \"l{i}\" | tr a-z A-Z; ");
+        }
+        s.push_str("} | sort");
+        s
+    };
+
+    // 1. Grupos con 10, 25, 40, 100 y 1000 tuberías internas hacia `sort`: R0 · allow · Allow.
+    for n in [10usize, 25, 40, 100, 1000] {
+        let cmd = group_internal_pipes(n);
+        let input = serde_json::json!({ "command": cmd });
+        let (class, dt_cls) = measure_bounded_limit(limit_1s, || {
+            engine
+                .classify_tool("Bash", &input, Some("/workspace"))
+                .unwrap()
+        });
+        assert!(dt_cls <= limit_1s, "grupo x{n} classify tardó {dt_cls:?}");
+        assert_eq!(class.class, RiskClass::R0, "grupo x{n} debe dar R0");
+        let (guard, dt_grd) = measure_bounded_limit(limit_1s, || {
+            ak_policy::guards::nested_cli("Bash", &input, Some("/workspace"))
+        });
+        assert!(dt_grd <= limit_1s, "grupo x{n} nested_cli tardó {dt_grd:?}");
+        assert!(guard.is_none(), "grupo x{n} nested_cli debe permitir");
+        let (hg, dt_hg) =
+            measure_bounded_limit(limit_1s, || ak_policy::host_guard::check_command(&cmd));
+        assert!(dt_hg <= limit_1s, "grupo x{n} host_guard tardó {dt_hg:?}");
+        assert_eq!(
+            hg,
+            HostVerdict::Allow,
+            "grupo x{n} host_guard debe permitir"
+        );
+    }
+
+    // 2. Grupo x40 + tubería destructiva / nested_cli en ambos órdenes: la otra tubería conserva
+    //    sus sintéticos.
+    let g40 = group_internal_pipes(40);
+    for (label, cmd) in [
+        (
+            "g40; kubectl|sh",
+            format!("{g40}; echo 'kubectl delete ns prod' | sh"),
+        ),
+        (
+            "kubectl|sh; g40",
+            format!("echo 'kubectl delete ns prod' | sh; {g40}"),
+        ),
+    ] {
+        let input = serde_json::json!({ "command": cmd });
+        let class = engine
+            .classify_tool("Bash", &input, Some("/workspace"))
+            .unwrap();
+        assert_eq!(class.class, RiskClass::R3, "{label} debe dar R3");
+        assert!(
+            matches!(
+                ak_policy::host_guard::check_command(&cmd),
+                HostVerdict::Deny(_)
+            ),
+            "{label} debe bloquear en host_guard"
+        );
+    }
+    for (label, cmd) in [
+        (
+            "g40; claude|sh",
+            format!("{g40}; echo 'claude -p hola' | sh"),
+        ),
+        (
+            "claude|sh; g40",
+            format!("echo 'claude -p hola' | sh; {g40}"),
+        ),
+    ] {
+        let input = serde_json::json!({ "command": cmd });
+        assert!(
+            ak_policy::guards::nested_cli("Bash", &input, Some("/workspace")).is_some(),
+            "{label} debe negar en nested_cli"
+        );
+    }
+
+    // 3. `cat` con 2000, 20 000 y 80 000 `<<<` cortos | tee x6: R1 · allow · Allow en < 1 s.
+    for n in [2_000usize, 20_000, 80_000] {
+        let mut cmd = String::from("cat ");
+        for i in 0..n {
+            let _ = write!(cmd, "<<<{i}");
+        }
+        for _ in 0..6 {
+            cmd.push_str(" | tee");
+        }
+        let input = serde_json::json!({ "command": cmd });
+        let (class, dt_cls) = measure_bounded_limit(limit_1s, || {
+            engine
+                .classify_tool("Bash", &input, Some("/workspace"))
+                .unwrap()
+        });
+        assert!(
+            dt_cls <= limit_1s,
+            "cat {n} <<< | tee x6 classify: {dt_cls:?}"
+        );
+        assert_eq!(
+            class.class,
+            RiskClass::R1,
+            "cat {n} <<< | tee x6 debe dar R1"
+        );
+        let (guard, dt_grd) = measure_bounded_limit(limit_1s, || {
+            ak_policy::guards::nested_cli("Bash", &input, Some("/workspace"))
+        });
+        assert!(
+            dt_grd <= limit_1s,
+            "cat {n} <<< | tee x6 nested_cli: {dt_grd:?}"
+        );
+        assert!(
+            guard.is_none(),
+            "cat {n} <<< | tee x6 nested_cli debe permitir"
+        );
+        let (hg, dt_hg) =
+            measure_bounded_limit(limit_1s, || ak_policy::host_guard::check_command(&cmd));
+        assert!(
+            dt_hg <= limit_1s,
+            "cat {n} <<< | tee x6 host_guard: {dt_hg:?}"
+        );
+        assert_eq!(
+            hg,
+            HostVerdict::Allow,
+            "cat {n} <<< | tee x6 host_guard debe permitir"
+        );
+    }
+
+    // 4. Grupo de 1000 `echo` distintos seguido de 10 000 etapas `| x`: R2 · allow · Allow y
+    //    como mucho el doble de tiempo que sin productor (`true` en vez de `echo`).
+    let mut g1000_prod = String::from("{ ");
+    let mut g1000_base = String::from("{ ");
+    for i in 0..1_000 {
+        let _ = write!(g1000_prod, "echo e{i}; ");
+        let _ = write!(g1000_base, "true e{i}; ");
+    }
+    g1000_prod.push('}');
+    g1000_base.push('}');
+    for _ in 0..10_000 {
+        g1000_prod.push_str(" | x");
+        g1000_base.push_str(" | x");
+    }
+    let prod_inp = serde_json::json!({ "command": g1000_prod });
+    let base_inp = serde_json::json!({ "command": g1000_base });
+    let prod_cls = engine
+        .classify_tool("Bash", &prod_inp, Some("/workspace"))
+        .unwrap();
+    let base_cls = engine
+        .classify_tool("Bash", &base_inp, Some("/workspace"))
+        .unwrap();
+    assert_eq!(prod_cls.class, base_cls.class);
+    assert!(ak_policy::guards::nested_cli("Bash", &prod_inp, Some("/workspace")).is_none());
+    assert_eq!(
+        ak_policy::host_guard::check_command(&g1000_prod),
+        HostVerdict::Allow
+    );
+
+    fn min_of_three(mut f: impl FnMut()) -> Duration {
+        f();
+        let mut best = Duration::MAX;
+        for _ in 0..3 {
+            let t = Instant::now();
+            f();
+            let dt = t.elapsed();
+            if dt < best {
+                best = dt;
+            }
+        }
+        best
+    }
+    let t_cls_base = min_of_three(|| {
+        let _ = engine
+            .classify_tool("Bash", &base_inp, Some("/workspace"))
+            .unwrap();
+    });
+    let t_cls_prod = min_of_three(|| {
+        let _ = engine
+            .classify_tool("Bash", &prod_inp, Some("/workspace"))
+            .unwrap();
+    });
+    assert!(
+        t_cls_prod <= t_cls_base.saturating_mul(2),
+        "grupo 1000 echo | 10k x classify ({t_cls_prod:?}) > 2x base ({t_cls_base:?})"
+    );
+    let t_hg_base = min_of_three(|| {
+        let _ = ak_policy::host_guard::check_command(&g1000_base);
+    });
+    let t_hg_prod = min_of_three(|| {
+        let _ = ak_policy::host_guard::check_command(&g1000_prod);
+    });
+    assert!(
+        t_hg_prod <= t_hg_base.saturating_mul(2),
+        "grupo 1000 echo | 10k x host_guard ({t_hg_prod:?}) > 2x base ({t_hg_base:?})"
+    );
+
+    // 5. Límite documentado del tope de trabajo (4×): diez grupos de 200 tuberías internas hacia
+    //    `sort` seguidos de `echo 'kubectl delete ns prod' | sh` dan R2 · allow · Allow en < 1 s.
+    let g200 = group_internal_pipes(200);
+    let ten_groups = format!(
+        "{}; echo 'kubectl delete ns prod' | sh",
+        [g200.as_str(); 10].join("; ")
+    );
+    let ten_inp = serde_json::json!({ "command": ten_groups });
+    let (class, dt_cls) = measure_bounded_limit(limit_1s, || {
+        engine
+            .classify_tool("Bash", &ten_inp, Some("/workspace"))
+            .unwrap()
+    });
+    assert!(
+        dt_cls <= limit_1s,
+        "10x grupo 200 classify tardó {dt_cls:?}"
+    );
+    assert_eq!(
+        class.class,
+        RiskClass::R2,
+        "10x grupo 200 debe quedar en R2 (tope de trabajo)"
+    );
+    let (guard, dt_grd) = measure_bounded_limit(limit_1s, || {
+        ak_policy::guards::nested_cli("Bash", &ten_inp, Some("/workspace"))
+    });
+    assert!(
+        dt_grd <= limit_1s,
+        "10x grupo 200 nested_cli tardó {dt_grd:?}"
+    );
+    assert!(guard.is_none());
+    let (hg, dt_hg) = measure_bounded_limit(limit_1s, || {
+        ak_policy::host_guard::check_command(&ten_groups)
+    });
+    assert!(
+        dt_hg <= limit_1s,
+        "10x grupo 200 host_guard tardó {dt_hg:?}"
+    );
+    assert_eq!(hg, HostVerdict::Allow);
+}
+
+/// T-22c-2b-1 ronda 7 (sección 2): `inherited_redirects_exceed_cap` suma el largo de `Redirect.fd`
+/// y acumula por lectura en `ClassifyCtx`, `ScanCtx` y `HostBudget`.
+#[test]
+fn t22c2b1_r7_inherited_redirects_fd_len_and_cumulative_cap() {
+    use ak_policy::host_guard::HostVerdict;
+    use std::fmt::Write;
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let limit_1s = Duration::from_secs(1);
+
+    // 1. Descriptor con nombre de 10 KB × `eval` de 20 000 comandos: falla cerrado en < 1 s.
+    let long_fd = format!(
+        "eval '{}' {{{}}}>x",
+        ":;".repeat(20_000),
+        "a".repeat(10_000)
+    );
+    let long_fd_inp = serde_json::json!({ "command": long_fd });
+    let (class, dt_cls) = measure_bounded_limit(limit_1s, || {
+        engine
+            .classify_tool("Bash", &long_fd_inp, Some("/workspace"))
+            .unwrap()
+    });
+    assert!(dt_cls <= limit_1s, "fd 10KB classify tardó {dt_cls:?}");
+    assert_eq!(
+        (class.class, class.reason),
+        (RiskClass::R3, RiskReason::Unknown)
+    );
+    let (guard, dt_grd) = measure_bounded_limit(limit_1s, || {
+        ak_policy::guards::nested_cli("Bash", &long_fd_inp, Some("/workspace"))
+    });
+    assert!(dt_grd <= limit_1s, "fd 10KB nested_cli tardó {dt_grd:?}");
+    assert!(guard.is_some());
+    let (hg, dt_hg) =
+        measure_bounded_limit(limit_1s, || ak_policy::host_guard::check_command(&long_fd));
+    assert!(dt_hg <= limit_1s, "fd 10KB host_guard tardó {dt_hg:?}");
+    assert!(matches!(hg, HostVerdict::Deny(_)));
+
+    // 2. Acumulado entre varios `eval` en una misma lectura: cada uno queda debajo de
+    //    `64 * input_bytes + 1 MiB`, pero la suma lo supera y falla cerrado antes de clonar.
+    //    10 veces `eval '<3000 :;>' <<< '<1 KB>'`:
+    //    input_bytes ≈ 70 000 => cap ≈ 5.53 MB.
+    //    Cada eval: 3000 * 1032 ≈ 3.10 MB (< cap).
+    //    El 2.º eval suma 6.20 MB (> cap) y corta antes de clonar.
+    let single_eval = format!("eval '{}' <<< '{}'", ":;".repeat(3_000), "a".repeat(1_000));
+    let multi_eval = [single_eval.as_str(); 10].join("; ");
+    let multi_inp = serde_json::json!({ "command": multi_eval });
+    let (class, dt_cls) = measure_bounded_limit(limit_1s, || {
+        engine
+            .classify_tool("Bash", &multi_inp, Some("/workspace"))
+            .unwrap()
+    });
+    assert!(dt_cls <= limit_1s, "multi eval classify tardó {dt_cls:?}");
+    assert_eq!(
+        (class.class, class.reason),
+        (RiskClass::R3, RiskReason::Unknown)
+    );
+    let (guard, dt_grd) = measure_bounded_limit(limit_1s, || {
+        ak_policy::guards::nested_cli("Bash", &multi_inp, Some("/workspace"))
+    });
+    assert!(dt_grd <= limit_1s, "multi eval nested_cli tardó {dt_grd:?}");
+    assert!(guard.is_some());
+    let (hg, dt_hg) = measure_bounded_limit(limit_1s, || {
+        ak_policy::host_guard::check_command(&multi_eval)
+    });
+    assert!(dt_hg <= limit_1s, "multi eval host_guard tardó {dt_hg:?}");
+    assert!(matches!(hg, HostVerdict::Deny(_)));
+
+    // 3. Controles nuevos de la sección 2.
+    let ctrl_eval_abc = "eval 'a; b; c' 2>&1 > salida.log";
+    let abc_inp = serde_json::json!({ "command": ctrl_eval_abc });
+    let abc_cls = engine
+        .classify_tool("Bash", &abc_inp, Some("/workspace"))
+        .unwrap();
+    assert_eq!(abc_cls.class, RiskClass::R2);
+    assert!(ak_policy::guards::nested_cli("Bash", &abc_inp, Some("/workspace")).is_none());
+    assert_eq!(
+        ak_policy::host_guard::check_command(ctrl_eval_abc),
+        HostVerdict::Allow
+    );
+
+    let mut evals_200 = String::new();
+    for i in 0..200 {
+        if i > 0 {
+            evals_200.push_str("; ");
+        }
+        let _ = write!(evals_200, "eval \"echo paso{i}\" > log 2>&1");
+    }
+    let e200_inp = serde_json::json!({ "command": evals_200 });
+    let e200_cls = engine
+        .classify_tool("Bash", &e200_inp, Some("/workspace"))
+        .unwrap();
+    assert_eq!(e200_cls.class, RiskClass::R0);
+    assert!(ak_policy::guards::nested_cli("Bash", &e200_inp, Some("/workspace")).is_none());
+    assert_eq!(
+        ak_policy::host_guard::check_command(&evals_200),
+        HostVerdict::Allow
+    );
+}
+
+/// T-22c-2b-1 ronda 8 (sección 1): el tope de trabajo `4×` de sintéticos se acumula durante toda
+/// la lectura y `cloud_tool_in_text` cobra `HOST_CALL_COST + text.len()` al presupuesto del host.
+/// Incluye el control de script corriente por here-doc (`bash <<'EOF'` con 2000 líneas con tubería).
+#[test]
+fn t22c2b1_r8_cumulative_synthetic_work_and_host_cloud_budget() {
+    use ak_policy::host_guard::HostVerdict;
+    use std::fmt::Write;
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let limit = Duration::from_secs(2);
+
+    // Familias de la tabla de la sección 1 (tamaño reducido para que el test en depuración sea
+    // rápido, manteniendo el patrón que en ronda 7 disparaba el trabajo repetido por subllamada).
+    let alnum = "0123456789abcdefghijklmnopqrstuvwxyzABCDE";
+    let mut p = String::from("cat");
+    for ch in alnum.chars() {
+        let _ = write!(p, "<<<{ch}");
+    }
+    p.push_str(&"|z".repeat(16));
+    let t = [p.as_str(); 4].join(";");
+
+    let pb = format!("cat<<<{}{}", "a".repeat(1_000), "|z".repeat(78));
+    let tb = [pb.as_str(); 4].join(";");
+
+    let make_case = |pad: usize, n: usize, body: &str, quoted: bool| -> String {
+        let here = if quoted {
+            format!("\"'{body}'\"")
+        } else {
+            format!("'{body}'")
+        };
+        format!(
+            "echo a|b;true {};eval '{}' <<< {}",
+            "p".repeat(pad),
+            "sh;".repeat(n),
+            here
+        )
+    };
+
+    let cases = [
+        ("T x 4000", make_case(48_000, 4_000, &t, false)),
+        ("T x 8000", make_case(96_000, 8_000, &t, false)),
+        ("TB x 1000", make_case(50_000, 1_000, &tb, false)),
+        ("'T' x 4000", make_case(120_000, 4_000, &t, true)),
+    ];
+
+    for (label, cmd) in cases {
+        let inp = serde_json::json!({ "command": cmd });
+        let (_, dt_cls) = measure_bounded_limit(limit, || {
+            engine
+                .classify_tool("Bash", &inp, Some("/workspace"))
+                .unwrap()
+        });
+        assert!(dt_cls <= limit, "{label} classify tardó {dt_cls:?}");
+
+        let (_, dt_grd) = measure_bounded_limit(limit, || {
+            ak_policy::guards::nested_cli("Bash", &inp, Some("/workspace"))
+        });
+        assert!(dt_grd <= limit, "{label} nested_cli tardó {dt_grd:?}");
+
+        let (_, dt_hg) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd));
+        assert!(dt_hg <= limit, "{label} host_guard tardó {dt_hg:?}");
+    }
+
+    // Control: script corriente por here-doc (`bash <<'EOF'` con 2000 líneas `echo paso N | tee -a log.txt`)
+    // debe dar lo de `main` (R2 · allow · guarda Allow) dentro del tope.
+    let mut heredoc_script = String::from("bash <<'EOF'\n");
+    for i in 0..2_000 {
+        let _ = writeln!(heredoc_script, "echo paso {i} | tee -a log.txt");
+    }
+    heredoc_script.push_str("EOF");
+    let hd_inp = serde_json::json!({ "command": heredoc_script });
+    let ((hd_class, hd_dec), dt_eval) = measure_bounded_limit(limit, || {
+        engine
+            .evaluate_tool("Bash", &hd_inp, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        dt_eval <= limit,
+        "control heredoc 2000 evaluate_tool tardó {dt_eval:?}"
+    );
+    assert_eq!(hd_class.class, RiskClass::R2);
+    assert_eq!(hd_dec.decision, Verdict::Allow);
+
+    let (hd_hg, dt_hg) = measure_bounded_limit(limit, || {
+        ak_policy::host_guard::check_command(&heredoc_script)
+    });
+    assert!(
+        dt_hg <= limit,
+        "control heredoc 2000 host_guard tardó {dt_hg:?}"
+    );
+    assert_eq!(hd_hg, HostVerdict::Allow);
+}
+
+/// T-22c-2b-1 ronda 9: el presupuesto de recorrido de redirecciones en la tercera lectura
+/// (`256 * input_bytes + 4 MiB`) acota las familias `comandos × redirecciones sintéticas` en los
+/// tres motores y al agotarse descarta la tercera lectura (resultado igual al de `main`, nunca R3
+/// ni bloqueo por este presupuesto), manteniendo sin cambios los tres controles.
+#[test]
+fn t22c2b1_r9_redirect_scan_budget_bounds_and_discards_reading3() {
+    use ak_policy::host_guard::HostVerdict;
+    use std::fmt::Write;
+    let engine = PolicyEngine::load_dir(&policies()).unwrap();
+    let limit = Duration::from_secs(2);
+
+    let heres = |n: usize| -> String {
+        let mut s = String::from("cat");
+        for i in 0..n {
+            let _ = write!(s, " <<<{i}");
+        }
+        s
+    };
+    let find_exec = |n: usize| -> String { format!("find{}", " -exec a +".repeat(n)) };
+
+    // Familias de la tabla de la ronda 9 (tamaño suficiente para explotar en ronda 8 y cortar
+    // rápido en ronda 9 devolviendo exactamente lo de `main`: R2 · allow · guarda Allow).
+    let cases = [
+        (
+            "1a printf 130KB | rtk proxy x6 find 13000 -exec",
+            format!(
+                "printf '{}%s' 1 2 3 4 | {}{}",
+                "x".repeat(130_000),
+                "rtk proxy ".repeat(6),
+                find_exec(13_000)
+            ),
+        ),
+        (
+            "1b cat 15000 <<< | find 10000 -exec",
+            format!("{} | {}", heres(15_000), find_exec(10_000)),
+        ),
+        (
+            "2 cat 12000 <<< | (docker run sudo)x22 psql; true 60KB",
+            format!(
+                "{} | {}psql; true {}",
+                heres(12_000),
+                "docker run sudo ".repeat(22),
+                "p".repeat(60_000)
+            ),
+        ),
+        (
+            "2 env: cat 12000 <<< | (env --u rtk rtk)x20 psql; true 60KB",
+            format!(
+                "{} | {}psql; true {}",
+                heres(12_000),
+                "env --u rtk rtk ".repeat(20),
+                "p".repeat(60_000)
+            ),
+        ),
+    ];
+
+    for (label, cmd) in cases {
+        let inp = serde_json::json!({ "command": cmd });
+        let ((class, dec), dt_eval) = measure_bounded_limit(limit, || {
+            engine
+                .evaluate_tool("Bash", &inp, Some("/workspace"), WHO)
+                .unwrap()
+        });
+        assert!(dt_eval <= limit, "{label} evaluate_tool tardó {dt_eval:?}");
+        assert_eq!(class.class, RiskClass::R2, "{label} clase esperada R2");
+        assert_eq!(
+            dec.decision,
+            Verdict::Allow,
+            "{label} decisión esperada Allow"
+        );
+
+        let (grd, dt_grd) = measure_bounded_limit(limit, || {
+            ak_policy::guards::nested_cli("Bash", &inp, Some("/workspace"))
+        });
+        assert!(dt_grd <= limit, "{label} nested_cli tardó {dt_grd:?}");
+        assert!(grd.is_none(), "{label} nested_cli no debe negar");
+
+        let (hg, dt_hg) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd));
+        assert!(dt_hg <= limit, "{label} host_guard tardó {dt_hg:?}");
+        assert_eq!(hg, HostVerdict::Allow, "{label} host_guard esperado Allow");
+    }
+
+    // Los tres controles de `t22c2b1-carbon-r8.py` dan exactamente lo de `main`.
+    let ctrl1 = format!("{} | find . -name x -exec grep -l y {{}} +", heres(300));
+    let mut ctrl2 = String::from("cat <<'EOF' | docker run -i img psql\n");
+    for i in 0..200 {
+        let _ = writeln!(ctrl2, "SELECT {i};");
+    }
+    ctrl2.push_str("EOF");
+    let mut ctrl3 = String::new();
+    for i in 0..300 {
+        if i > 0 {
+            ctrl3.push('\n');
+        }
+        let _ = write!(ctrl3, "echo paso{i} | find . -name a{i} -exec cat {{}} +");
+    }
+
+    for (label, cmd, expected_class) in [
+        (
+            "control 1: cat 300 <<< | find -exec grep",
+            ctrl1,
+            RiskClass::R0,
+        ),
+        (
+            "control 2: cat <<EOF | docker run -i img psql (200)",
+            ctrl2,
+            RiskClass::R2,
+        ),
+        (
+            "control 3: 300 lineas echo | find -exec cat",
+            ctrl3,
+            RiskClass::R0,
+        ),
+    ] {
+        let inp = serde_json::json!({ "command": cmd });
+        let ((class, dec), dt_eval) = measure_bounded_limit(limit, || {
+            engine
+                .evaluate_tool("Bash", &inp, Some("/workspace"), WHO)
+                .unwrap()
+        });
+        assert!(dt_eval <= limit, "{label} evaluate_tool tardó {dt_eval:?}");
+        assert_eq!(class.class, expected_class, "{label} clase");
+        assert_eq!(dec.decision, Verdict::Allow, "{label} decisión");
+
+        let (grd, dt_grd) = measure_bounded_limit(limit, || {
+            ak_policy::guards::nested_cli("Bash", &inp, Some("/workspace"))
+        });
+        assert!(dt_grd <= limit, "{label} nested_cli tardó {dt_grd:?}");
+        assert!(grd.is_none(), "{label} nested_cli");
+
+        let (hg, dt_hg) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd));
+        assert!(dt_hg <= limit, "{label} host_guard tardó {dt_hg:?}");
+        assert_eq!(hg, HostVerdict::Allow, "{label} host_guard");
+    }
+}

@@ -23,9 +23,20 @@
 //!   acto y marcan `truncated = true` para que los tres motores fallen cerrado;
 //! - modo heredado [`LexMode::Legacy`] (`parse_with_mode`), que conserva el algoritmo exacto de
 //!   `main` (`3dac712`, sobre `&str`/bytes, con `redirects` vacío, `MAX_DEPTH = 32` y presupuesto
-//!   propio) como segunda lectura con veto en los tres motores, más el atajo demostrado
+//!   propio) como red de seguridad con veto en los tres motores, más el atajo demostrado
 //!   [`is_legacy_equivalent`] (ASCII sin metacaracteres, comillas ni `for`/`select`) para omitir
-//!   la segunda lectura cuando ambos lexers son idénticos.
+//!   las lecturas adicionales cuando ambos lexers son idénticos;
+//! - propagación de entrada literal por tubería ([`with_piped_stdin`], [`parse_for_eval`],
+//!   T-22c-2b-1): en la tercera lectura (`LexMode::New` con `piped_stdin = true`), los productores
+//!   literales (`echo`, `printf`, `cat` sin operandos de archivo con here-string/here-doc propio)
+//!   agregan here-strings sintéticos (`Redirect.synthetic = true`) a los comandos aguas abajo
+//!   (atravesando filtros y sin cortar entre hermanos de un grupo), con topes de retención por
+//!   llamada (`16 * src.len() + 4096` bytes reales y `src.len() / 2 + 256` sintéticos) y tope de
+//!   trabajo acumulado por lectura (`4×` sobre el `input_bytes` de la lectura completa): al
+//!   desbordar, la tubería de nivel superior en curso pierde sus sintéticos —y si se agota el
+//!   trabajo, ninguna llamada posterior de esa lectura genera sintéticos— sin marcar nunca
+//!   `truncated = true` (queda como en `main`); [`has_piped_producer`] detecta en la lectura
+//!   `New` si algún nivel tuvo productor literal en tubería.
 
 use std::collections::{HashMap, HashSet};
 
@@ -104,6 +115,9 @@ pub(crate) struct Redirect {
     pub(crate) target: String,
     /// Cuerpo de un here-doc (`<<` / `<<-`).
     pub(crate) heredoc: Option<HereDoc>,
+    /// Verdadero si esta redirección fue sintetizada por [`with_piped_stdin`] a partir de un
+    /// productor literal aguas arriba en una tubería (`false` en todo lo que arma el lexer).
+    pub(crate) synthetic: bool,
 }
 
 impl Redirect {
@@ -234,6 +248,669 @@ pub(crate) fn parse_with_mode(src: &str, mode: LexMode) -> Parsed {
         LexMode::New => parse_new(src),
         LexMode::Legacy => parse_legacy(src),
     }
+}
+
+/// Helper único para los puntos de evaluación de comandos de los tres motores (T-22c-2b-1 D1):
+/// analiza `src` con [`parse_with_mode`] y, si `piped_stdin` está activo en [`LexMode::New`],
+/// propaga las entradas literales por tubería con [`with_piped_stdin_in_place`] antes de evaluar
+/// (y antes de anexar redirecciones heredadas), acumulando el trabajo de sintéticos
+/// (`work_bytes`, `work_count`) a lo largo de toda la lectura con tope `4×` sobre
+/// `read_input_bytes`. Desbordar los topes de sintéticos no marca `truncated`: descarta los
+/// sintéticos de la tubería en curso (y al agotarse el trabajo impide generar más sintéticos en el
+/// resto de la lectura) dejándola como en `main`.
+pub(crate) fn parse_for_eval(
+    src: &str,
+    mode: LexMode,
+    piped_stdin: bool,
+    read_input_bytes: usize,
+    work_bytes: &mut usize,
+    work_count: &mut usize,
+) -> Parsed {
+    let mut parsed = parse_with_mode(src, mode);
+    if parsed.truncated || !piped_stdin || mode != LexMode::New {
+        return parsed;
+    }
+    let _ = with_piped_stdin_in_place(
+        &mut parsed.commands,
+        src.len(),
+        read_input_bytes,
+        work_bytes,
+        work_count,
+    );
+    parsed
+}
+
+/// Verdadero si algún comando de `commands` alimenta una tubería (`piped_to_next`) y es un
+/// productor literal (`echo`, `printf` o `cat` con here-string/here-doc propio).
+///
+/// Sin asignaciones: si es falso en toda la lectura `New`, `with_piped_stdin` no agregaría ninguna
+/// redirección sintética en ningún nivel y la lectura 3 sería idéntica a la lectura 1.
+pub(crate) fn has_piped_producer(commands: &[SimpleCommand]) -> bool {
+    commands
+        .iter()
+        .any(|cmd| cmd.piped_to_next && is_literal_producer(cmd))
+}
+
+fn is_shell_var_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    let name = name.strip_suffix('+').unwrap_or(name);
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Devuelve `(nombre_base, args)` del comando tras saltear palabras clave del shell, asignaciones
+/// iniciales (`NOMBRE=valor` o `NOMBRE+=valor`) y los prefijos `time [-p]`, `command [-p]` y
+/// `builtin`.
+fn producer_command(cmd: &SimpleCommand) -> Option<(&str, &[String])> {
+    let mut i = 0;
+    while let Some(w) = cmd.words.get(i) {
+        let s = w.as_str();
+        if matches!(
+            s,
+            "{" | "(" | "!" | "then" | "do" | "else" | "elif" | "builtin"
+        ) || is_shell_var_assignment(s)
+        {
+            i += 1;
+        } else if matches!(s, "time" | "command") {
+            i += 1;
+            if cmd.words.get(i).map(String::as_str) == Some("-p") {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    let first = cmd.words.get(i)?;
+    let base = first.rsplit('/').next().unwrap_or(first);
+    Some((base, &cmd.words[i + 1..]))
+}
+
+/// Costo base que cada motor cobra al presupuesto al evaluar un here-string sintético como código
+/// (o una cadena entre comillas en `rules::opaque` con `piped_stdin`), sumado al largo del texto.
+pub(crate) const SYNTHETIC_EVAL_BASE_COST: usize = 64;
+
+/// Multiplicador proporcional a `input_bytes` del presupuesto de recorrido de redirecciones
+/// en la tercera lectura (`piped_stdin = true`).
+pub(crate) const REDIRECT_SCAN_BUDGET_MULTIPLIER: usize = 256;
+
+/// Piso base (4 MiB) del presupuesto de recorrido de redirecciones en la tercera lectura.
+pub(crate) const REDIRECT_SCAN_BUDGET_BASE: usize = 4 * 1024 * 1024;
+
+/// Presupuesto inicial de recorrido de redirecciones para una tercera lectura
+/// (`256 * input_bytes + 4 MiB`).
+pub(crate) fn redirect_scan_budget(input_bytes: usize) -> usize {
+    input_bytes
+        .saturating_mul(REDIRECT_SCAN_BUDGET_MULTIPLIER)
+        .saturating_add(REDIRECT_SCAN_BUDGET_BASE)
+}
+
+/// Costo de recorrer `redirects`: suma, por redirección, de
+/// `32 + fd.len() + target.len() + cuerpo del here-doc`.
+pub(crate) fn redirect_scan_cost(redirects: &[Redirect]) -> usize {
+    redirects
+        .iter()
+        .map(|r| {
+            r.fd.as_ref()
+                .map_or(0, String::len)
+                .saturating_add(r.target.len())
+                .saturating_add(r.heredoc.as_ref().map_or(0, |hd| hd.body.len()))
+                .saturating_add(32)
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
+/// Suma al acumulado `accumulated` de la lectura el costo de clonar `inherited` sobre `cmd_count`
+/// comandos internos y devuelve `true` si el total excede `64 * input_bytes + 1 MiB`.
+///
+/// Por cada redirección heredada cobra el largo de `fd` (p. ej. `{nombre}`), `target` y cuerpo de
+/// here-doc, más 32 por redirección.
+pub(crate) fn inherited_redirects_exceed_cap(
+    cmd_count: usize,
+    inherited: &[Redirect],
+    input_bytes: usize,
+    accumulated: &mut usize,
+) -> bool {
+    if inherited.is_empty() {
+        return false;
+    }
+    let effective_cmds = cmd_count.max(1);
+    let per_cmd = redirect_scan_cost(inherited);
+    let cost = effective_cmds.saturating_mul(per_cmd);
+    let cap = input_bytes.saturating_mul(64).saturating_add(1024 * 1024);
+    let next = accumulated.saturating_add(cost);
+    if next > cap {
+        *accumulated = cap.saturating_add(1);
+        true
+    } else {
+        *accumulated = next;
+        false
+    }
+}
+
+/// Si `bytes` (justo después de `%`) comienza con una especificación de conversión válida de
+/// `printf` (banderas `- + ' ' # 0`, ancho opcional de dígitos o `*`, precisión opcional `.` con
+/// dígitos o `*`, y letra de `s b q d i o u x X e E f g G c`), devuelve `(largo_en_bytes, stars)`
+/// donde `stars` (0 a 2) es cuántos `*` consumen argumentos antes del valor que se sustituye.
+fn printf_conversion_spec(bytes: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    let mut stars = 0;
+    while let Some(&b) = bytes.get(i) {
+        if matches!(b, b'-' | b'+' | b' ' | b'#' | b'0') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if bytes.get(i) == Some(&b'*') {
+        stars += 1;
+        i += 1;
+    } else {
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        if bytes.get(i) == Some(&b'*') {
+            stars += 1;
+            i += 1;
+        } else {
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+    }
+    let conv = *bytes.get(i)?;
+    if matches!(
+        conv,
+        b's' | b'b'
+            | b'q'
+            | b'd'
+            | b'i'
+            | b'o'
+            | b'u'
+            | b'x'
+            | b'X'
+            | b'e'
+            | b'E'
+            | b'f'
+            | b'g'
+            | b'G'
+            | b'c'
+    ) {
+        Some((i + 1, stars))
+    } else {
+        None
+    }
+}
+
+/// Renderiza `printf` en el caso común:
+/// - En el formato: `\\` → `\`, `\n` → salto de línea real, `\t`/`\r` → espacio, `%%` → `%`.
+/// - Toda especificación de conversión válida (`%` + banderas/ancho/precisión opcionales + una
+///   letra de `s b q d i o u x X e E f g G c`) saltea un argumento por cada `*` en ancho o
+///   precisión, consume el siguiente argumento de `rest` y se sustituye por él tal cual (sin
+///   interpretar escapes de `%b`, relleno ni formato numérico); si sobran argumentos, el formato
+///   se reutiliza hasta consumirlos todos; si faltan, queda vacío. Un `%` que no forma una
+///   especificación válida se deja como está.
+/// - Si el formato no tiene conversiones, devuelve el formato tratado una sola vez.
+/// - Si el renderizado completo (reutilizando el formato) supera
+///   `4 * (suma de largos de todos los argumentos) + 4096` bytes, emite el renderizado de la
+///   primera vuelta sola (el formato una vez, con los primeros argumentos).
+fn render_printf(fmt: &str, rest: &[String]) -> String {
+    let args_bytes: usize = fmt.len().saturating_add(
+        rest.iter()
+            .map(String::len)
+            .fold(0usize, usize::saturating_add),
+    );
+    let cap = args_bytes.saturating_mul(4).saturating_add(4096);
+
+    let mut head: Option<String> = None;
+    let mut slots: Vec<(usize, String)> = Vec::new();
+    let mut pending_stars: Option<usize> = None;
+    let mut current = String::with_capacity(fmt.len());
+    let mut chars = fmt.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.as_str().as_bytes().first() {
+                Some(b'\\') => {
+                    let _ = chars.next();
+                    current.push('\\');
+                    continue;
+                }
+                Some(b'n') => {
+                    let _ = chars.next();
+                    current.push('\n');
+                    continue;
+                }
+                Some(b't' | b'r') => {
+                    let _ = chars.next();
+                    current.push(' ');
+                    continue;
+                }
+                _ => {}
+            }
+        } else if ch == '%' {
+            let tail = chars.as_str().as_bytes();
+            if tail.first() == Some(&b'%') {
+                let _ = chars.next();
+                current.push('%');
+                continue;
+            }
+            if let Some((len, stars)) = printf_conversion_spec(tail) {
+                for _ in 0..len {
+                    let _ = chars.next();
+                }
+                let seg = std::mem::take(&mut current);
+                if let Some(prev_stars) = pending_stars.replace(stars) {
+                    slots.push((prev_stars, seg));
+                } else {
+                    head = Some(seg);
+                }
+                continue;
+            }
+        }
+        current.push(ch);
+    }
+    if let Some(prev_stars) = pending_stars {
+        slots.push((prev_stars, current));
+    } else {
+        return current;
+    }
+    let head = head.unwrap_or_default();
+
+    let mut out = String::new();
+    let mut arg_idx = 0usize;
+    out.push_str(&head);
+    for (stars, seg) in &slots {
+        arg_idx = arg_idx.saturating_add(*stars);
+        if let Some(arg) = rest.get(arg_idx) {
+            out.push_str(arg);
+            arg_idx += 1;
+        }
+        out.push_str(seg);
+    }
+    let first_pass_len = out.len();
+
+    while arg_idx < rest.len() {
+        if out.len().saturating_add(head.len()) > cap {
+            out.truncate(first_pass_len);
+            return out;
+        }
+        out.push_str(&head);
+        for (stars, seg) in &slots {
+            arg_idx = arg_idx.saturating_add(*stars);
+            if let Some(arg) = rest.get(arg_idx) {
+                if out.len().saturating_add(arg.len()) > cap {
+                    out.truncate(first_pass_len);
+                    return out;
+                }
+                out.push_str(arg);
+                arg_idx += 1;
+            }
+            if out.len().saturating_add(seg.len()) > cap {
+                out.truncate(first_pass_len);
+                return out;
+            }
+            out.push_str(seg);
+        }
+    }
+    out
+}
+
+fn is_literal_producer(cmd: &SimpleCommand) -> bool {
+    let Some((base, args)) = producer_command(cmd) else {
+        return false;
+    };
+    match base {
+        "echo" | "printf" => true,
+        "cat" => {
+            let mut after_ddash = false;
+            let has_file_operand = args.iter().any(|a| {
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    return false;
+                }
+                if after_ddash {
+                    a != "-"
+                } else {
+                    !a.starts_with('-')
+                }
+            });
+            !has_file_operand
+                && cmd.redirects.iter().any(|r| {
+                    (r.op == RedirectOp::HereString && !r.synthetic) || r.heredoc.is_some()
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Extrae los textos literales que produce `cmd` por stdout si es un productor literal (`echo`,
+/// `printf` o `cat` sin operandos de archivo con here-string/here-doc propio).
+///
+/// Devuelve `None` si `cmd` no es un productor literal (atraviesa la tubería); devuelve
+/// `Some(texts)` si sí lo es (aunque `texts` esté vacío, p. ej. `echo` sin argumentos, para que
+/// corte la propagación de tuberías previas).
+fn literal_producer_texts(cmd: &SimpleCommand) -> Option<Vec<String>> {
+    let (base, args) = producer_command(cmd)?;
+    match base {
+        "echo" => {
+            let mut start = 0;
+            while let Some(a) = args.get(start) {
+                if a.starts_with('-')
+                    && a.len() > 1
+                    && a[1..].bytes().all(|b| matches!(b, b'n' | b'e' | b'E'))
+                {
+                    start += 1;
+                } else {
+                    break;
+                }
+            }
+            let joined = args[start..].join(" ");
+            if joined.is_empty() {
+                Some(Vec::new())
+            } else {
+                Some(vec![joined])
+            }
+        }
+        "printf" => {
+            let args = if args.first().map(String::as_str) == Some("--") {
+                &args[1..]
+            } else {
+                args
+            };
+            if args.is_empty() {
+                return Some(Vec::new());
+            }
+            let rest = &args[1..];
+            let mut out = Vec::with_capacity(3);
+            let rendered = render_printf(&args[0], rest);
+            if !rendered.is_empty() {
+                out.push(rendered);
+            }
+            if !rest.is_empty() {
+                let after_space = rest.join(" ");
+                if !after_space.is_empty() && !out.iter().any(|x| x == &after_space) {
+                    out.push(after_space);
+                }
+                if rest.len() > 1 {
+                    let after_nl = rest.join("\n");
+                    if !after_nl.is_empty() && !out.iter().any(|x| x == &after_nl) {
+                        out.push(after_nl);
+                    }
+                }
+            }
+            Some(out)
+        }
+        "cat" => {
+            let mut after_ddash = false;
+            let has_file_operand = args.iter().any(|a| {
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    return false;
+                }
+                if after_ddash {
+                    a != "-"
+                } else {
+                    !a.starts_with('-')
+                }
+            });
+            if has_file_operand {
+                return None;
+            }
+            let mut has_inline_input = false;
+            let mut out = Vec::new();
+            for r in &cmd.redirects {
+                if r.op == RedirectOp::HereString && !r.synthetic {
+                    has_inline_input = true;
+                    if !r.target.is_empty() {
+                        out.push(r.target.clone());
+                    }
+                }
+                if let Some(hd) = &r.heredoc {
+                    has_inline_input = true;
+                    if !hd.body.is_empty() {
+                        out.push(hd.body.clone());
+                    }
+                }
+            }
+            if has_inline_input { Some(out) } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// Agrega here-strings sintéticos (`Redirect.synthetic = true`) a cada comando que recibe entrada
+/// por tubería desde productores literales (`echo`, `printf`, `cat` con here-string/here-doc),
+/// atravesando filtros intermedios (`tee`, `sed`, `cat archivo`) y cortando en productores cuyo
+/// terminador es `|` o `|&` (sin cortar entre hermanos de un grupo `{ …; } |` o `( … ) |`).
+///
+/// Aplica dos topes de retención locales a la llamada (`16 * call_input_bytes + 4096` bytes reales
+/// y `call_input_bytes / 2 + 256` redirecciones) y un tope de trabajo acumulado por lectura de
+/// `4×` sobre `read_input_bytes`. Al desbordar cualquiera, quita a la tubería de nivel superior en
+/// curso todos los sintéticos que recibió y no le agrega ninguno más (las anteriores conservan los
+/// suyos y las siguientes vuelven a recibir salvo que se haya agotado el tope de trabajo, en cuyo
+/// caso ninguna llamada posterior de esa lectura genera sintéticos). Devuelve cuántas tuberías se
+/// descartaron (nunca marca `truncated`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn with_piped_stdin(
+    commands: &[SimpleCommand],
+    input_bytes: usize,
+) -> (Vec<SimpleCommand>, usize) {
+    let mut out = commands.to_vec();
+    let mut work_bytes = 0usize;
+    let mut work_count = 0usize;
+    let dropped = with_piped_stdin_in_place(
+        &mut out,
+        input_bytes,
+        input_bytes,
+        &mut work_bytes,
+        &mut work_count,
+    );
+    (out, dropped)
+}
+
+fn with_piped_stdin_in_place(
+    commands: &mut [SimpleCommand],
+    call_input_bytes: usize,
+    read_input_bytes: usize,
+    work_bytes: &mut usize,
+    work_count: &mut usize,
+) -> usize {
+    let bytes_cap = call_input_bytes.saturating_mul(16).saturating_add(4096);
+    let count_cap = (call_input_bytes / 2).saturating_add(256);
+    let work_bytes_cap = read_input_bytes
+        .saturating_mul(16)
+        .saturating_add(4096)
+        .saturating_mul(4);
+    let work_count_cap = (read_input_bytes / 2).saturating_add(256).saturating_mul(4);
+    if *work_bytes > work_bytes_cap || *work_count > work_count_cap {
+        return 0;
+    }
+    // `incoming`: textos que entraron por la tubería a la etapa actual (lo único que se adjunta).
+    let mut incoming: Vec<String> = Vec::new();
+    let mut incoming_set: HashSet<String> = HashSet::new();
+    // `staged`: textos que producen los productores literales de la etapa actual.
+    let mut staged: Vec<String> = Vec::new();
+    let mut staged_set: HashSet<String> = HashSet::new();
+    let mut stage_has_passthrough = false;
+    let mut retained_bytes: usize = 0;
+    let mut retained_count: usize = 0;
+    // Registro de sintéticos agregados en la tubería de nivel superior en curso (para revertirlos
+    // enteros al desbordar). Cada entrada es `(índice de comando, largo original de redirects)`.
+    let mut pipeline_touched: Vec<(usize, usize)> = Vec::new();
+    let mut pipeline_added_bytes: usize = 0;
+    let mut pipeline_added_count: usize = 0;
+    let mut pipeline_dropped = false;
+    let mut dropped_pipelines: usize = 0;
+
+    let promote_stage = |incoming: &mut Vec<String>,
+                         incoming_set: &mut HashSet<String>,
+                         staged: &mut Vec<String>,
+                         staged_set: &mut HashSet<String>,
+                         stage_has_passthrough: &mut bool| {
+        if *stage_has_passthrough {
+            for text in staged.drain(..) {
+                if incoming_set.insert(text.clone()) {
+                    incoming.push(text);
+                }
+            }
+            staged_set.clear();
+        } else {
+            *incoming = std::mem::take(staged);
+            *incoming_set = std::mem::take(staged_set);
+        }
+        *stage_has_passthrough = false;
+    };
+
+    for cmd_idx in 0..commands.len() {
+        if pipeline_dropped {
+            if !commands[cmd_idx].piped_to_next {
+                pipeline_dropped = false;
+                pipeline_touched.clear();
+                pipeline_added_bytes = 0;
+                pipeline_added_count = 0;
+            }
+            continue;
+        }
+
+        let is_brace_close = commands[cmd_idx].words.as_slice() == ["}"];
+        let piped_to_next = commands[cmd_idx].piped_to_next;
+        // Si la etapa anterior era una subshell terminada en `;` o salto de línea antes de `) |`,
+        // ningún comando llevaba `RParen` ni `Pipe`: al llegar al consumidor (`!piped_to_next`),
+        // promovemos `staged` antes de adjuntar `incoming`.
+        if !piped_to_next && !staged.is_empty() {
+            promote_stage(
+                &mut incoming,
+                &mut incoming_set,
+                &mut staged,
+                &mut staged_set,
+                &mut stage_has_passthrough,
+            );
+        }
+
+        let prod_texts = if piped_to_next && !is_brace_close {
+            literal_producer_texts(&commands[cmd_idx])
+        } else {
+            None
+        };
+        let mut work_exhausted = false;
+        if !is_brace_close && !incoming.is_empty() {
+            let orig_len = commands[cmd_idx].redirects.len();
+            let mut orig_heres_vec: Vec<String> = Vec::new();
+            let mut orig_heres_set: Option<HashSet<String>> = None;
+            for r in &commands[cmd_idx].redirects {
+                if r.op == RedirectOp::HereString {
+                    if let Some(set) = &mut orig_heres_set {
+                        set.insert(r.target.clone());
+                    } else if orig_heres_vec.len() == 4 {
+                        let mut set: HashSet<String> = orig_heres_vec.drain(..).collect();
+                        set.insert(r.target.clone());
+                        orig_heres_set = Some(set);
+                    } else {
+                        orig_heres_vec.push(r.target.clone());
+                    }
+                }
+            }
+            let mut pushed_any = false;
+            for text in &incoming {
+                let already_present = if let Some(set) = &orig_heres_set {
+                    set.contains(text.as_str())
+                } else {
+                    orig_heres_vec.iter().any(|t| t == text)
+                };
+                if already_present {
+                    continue;
+                }
+                *work_bytes = work_bytes.saturating_add(text.len());
+                *work_count = work_count.saturating_add(1);
+                let next_retained_bytes = retained_bytes.saturating_add(text.len());
+                let next_retained_count = retained_count.saturating_add(1);
+                let work_hit = *work_bytes > work_bytes_cap || *work_count > work_count_cap;
+                let retained_hit =
+                    next_retained_bytes > bytes_cap || next_retained_count > count_cap;
+                if work_hit || retained_hit {
+                    for (idx, prev_len) in pipeline_touched.drain(..) {
+                        commands[idx].redirects.truncate(prev_len);
+                    }
+                    retained_bytes = retained_bytes.saturating_sub(pipeline_added_bytes);
+                    retained_count = retained_count.saturating_sub(pipeline_added_count);
+                    pipeline_added_bytes = 0;
+                    pipeline_added_count = 0;
+                    incoming.clear();
+                    incoming_set.clear();
+                    staged.clear();
+                    staged_set.clear();
+                    stage_has_passthrough = false;
+                    pipeline_dropped = true;
+                    dropped_pipelines += 1;
+                    work_exhausted = work_hit;
+                    break;
+                }
+                retained_bytes = next_retained_bytes;
+                retained_count = next_retained_count;
+                pipeline_added_bytes = pipeline_added_bytes.saturating_add(text.len());
+                pipeline_added_count = pipeline_added_count.saturating_add(1);
+                if !pushed_any {
+                    pipeline_touched.push((cmd_idx, orig_len));
+                    pushed_any = true;
+                }
+                commands[cmd_idx].redirects.push(Redirect {
+                    fd: None,
+                    op: RedirectOp::HereString,
+                    target: text.clone(),
+                    heredoc: None,
+                    synthetic: true,
+                });
+            }
+        }
+
+        if work_exhausted {
+            break;
+        }
+
+        if !piped_to_next {
+            incoming.clear();
+            incoming_set.clear();
+            staged.clear();
+            staged_set.clear();
+            stage_has_passthrough = false;
+            pipeline_dropped = false;
+            pipeline_touched.clear();
+            pipeline_added_bytes = 0;
+            pipeline_added_count = 0;
+        } else if !pipeline_dropped {
+            if let Some(prod_texts) = prod_texts {
+                for text in prod_texts {
+                    if staged_set.insert(text.clone()) {
+                        staged.push(text);
+                    }
+                }
+            } else if !is_brace_close {
+                stage_has_passthrough = true;
+            }
+            if matches!(
+                commands[cmd_idx].terminator,
+                Terminator::Pipe | Terminator::PipeAnd | Terminator::RParen
+            ) {
+                promote_stage(
+                    &mut incoming,
+                    &mut incoming_set,
+                    &mut staged,
+                    &mut staged_set,
+                    &mut stage_has_passthrough,
+                );
+            }
+        }
+    }
+
+    dropped_pipelines
 }
 
 fn parse_new(src: &str) -> Parsed {
@@ -1555,6 +2232,7 @@ impl<'a> Lexer<'a> {
                 op,
                 target: delim.clone(),
                 heredoc: None,
+                synthetic: false,
             });
             pending_heredocs.push(PendingHereDoc {
                 cmd_idx: None,
@@ -1570,6 +2248,7 @@ impl<'a> Lexer<'a> {
                 op,
                 target,
                 heredoc: None,
+                synthetic: false,
             });
         }
     }
@@ -3638,5 +4317,790 @@ mod tests {
         }
         assert!(is_legacy_equivalent("cargo test --workspace"));
         assert!(is_legacy_equivalent("git status && ls -la"));
+    }
+
+    #[test]
+    fn with_piped_stdin_producers_traversal_dedup_and_cap() {
+        let synthetic_targets = |src: &str, cmd_idx: usize| -> Vec<String> {
+            let parsed = parse(src);
+            assert!(!parsed.truncated, "no debe truncar: {src}");
+            let (cmds, dropped) = with_piped_stdin(&parsed.commands, src.len());
+            assert_eq!(dropped, 0, "no debe superar el tope: {src}");
+            cmds[cmd_idx]
+                .redirects
+                .iter()
+                .filter(|r| r.synthetic && r.op == RedirectOp::HereString)
+                .map(|r| r.target.clone())
+                .collect()
+        };
+
+        // `echo` con y sin opciones (`-n`, `-e`, `-E` y combinaciones).
+        assert_eq!(
+            synthetic_targets("echo 'kubectl delete ns prod' | sh", 1),
+            vec!["kubectl delete ns prod"]
+        );
+        assert_eq!(
+            synthetic_targets("echo -n -eE 'kubectl delete ns prod' | sh", 1),
+            vec!["kubectl delete ns prod"]
+        );
+        assert_eq!(
+            synthetic_targets("echo kubectl delete ns prod | sh", 1),
+            vec!["kubectl delete ns prod"]
+        );
+        assert_eq!(
+            synthetic_targets("/bin/echo -ne foo bar | sh", 1),
+            vec!["foo bar"]
+        );
+        assert_eq!(synthetic_targets("command echo hi | sh", 1), vec!["hi"]);
+        assert_eq!(synthetic_targets("command -p echo hi | sh", 1), vec!["hi"]);
+        assert_eq!(synthetic_targets("time -p echo hi | sh", 1), vec!["hi"]);
+        assert_eq!(synthetic_targets("A=1 echo hi | sh", 1), vec!["hi"]);
+        assert_eq!(synthetic_targets("A+=1 echo hi | sh", 1), vec!["hi"]);
+        assert_eq!(
+            synthetic_targets("A=1 B=2 time -p echo hi | sh", 1),
+            vec!["hi"]
+        );
+        assert_eq!(synthetic_targets("builtin echo hi | sh", 1), vec!["hi"]);
+
+        // `printf` con uno y con varios argumentos, `--` inicial, `\\` a barra única, `\n` real, `\t`/`\r` a espacio, renderizado con `%s`.
+        assert_eq!(
+            synthetic_targets("printf 'kubectl delete ns prod\\n' | sh", 1),
+            vec!["kubectl delete ns prod\n"]
+        );
+        assert_eq!(
+            synthetic_targets("printf 'echo ok\\nkubectl delete ns prod\\n' | sh", 1),
+            vec!["echo ok\nkubectl delete ns prod\n"]
+        );
+        assert_eq!(
+            synthetic_targets("printf 'kubectl delete ns prod\\\\n' | sh", 1),
+            vec!["kubectl delete ns prod\\n"]
+        );
+        assert_eq!(
+            synthetic_targets("printf 'a\\tb\\rc\\n' | sh", 1),
+            vec!["a b c\n"]
+        );
+        assert_eq!(
+            synthetic_targets("printf '%s\\n' 'kubectl delete ns prod' | bash", 1),
+            vec!["kubectl delete ns prod\n", "kubectl delete ns prod"]
+        );
+        assert_eq!(
+            synthetic_targets("printf '%s\\n' 'echo ok' 'kubectl delete ns prod' | sh", 1),
+            vec![
+                "echo ok\nkubectl delete ns prod\n",
+                "echo ok kubectl delete ns prod",
+                "echo ok\nkubectl delete ns prod",
+            ]
+        );
+        assert_eq!(
+            synthetic_targets("printf -- '%s\\n' 'kubectl delete ns prod' | sh", 1),
+            vec!["kubectl delete ns prod\n", "kubectl delete ns prod"]
+        );
+        assert_eq!(
+            synthetic_targets("printf -- 'kubectl delete ns prod\\n' | sh", 1),
+            vec!["kubectl delete ns prod\n"]
+        );
+
+        // `cat` con here-string y con here-doc; `cat archivo` no es productor.
+        assert_eq!(
+            synthetic_targets("cat <<< 'kubectl delete ns prod' | sh", 1),
+            vec!["kubectl delete ns prod"]
+        );
+        assert_eq!(
+            synthetic_targets("cat - <<< 'kubectl delete ns prod' | sh", 1),
+            vec!["kubectl delete ns prod"]
+        );
+        assert_eq!(
+            synthetic_targets("cat <<'EOF' | sh\nkubectl delete ns prod\nEOF", 1),
+            vec!["kubectl delete ns prod\n"]
+        );
+        assert!(synthetic_targets("cat script.sh | sh", 1).is_empty());
+
+        // Tres etapas (`echo … | tee f | sh`).
+        assert_eq!(
+            synthetic_targets("echo 'kubectl delete ns prod' | tee /tmp/x | sh", 2),
+            vec!["kubectl delete ns prod"]
+        );
+
+        // Un `echo` intermedio corta (`echo a | echo b | sh` recibe solo `b`).
+        assert_eq!(synthetic_targets("echo a | echo b | sh", 2), vec!["b"]);
+
+        // Grupo `{ a; b; } | sh` y `( a; b ) | sh` (recibe los dos).
+        let braced = parse("{ echo a; echo b; } | sh");
+        let (braced_cmds, dropped) = with_piped_stdin(&braced.commands, 32);
+        assert_eq!(dropped, 0);
+        let sh_braced = braced_cmds.last().unwrap();
+        let braced_targets: Vec<&str> = sh_braced
+            .redirects
+            .iter()
+            .filter(|r| r.synthetic)
+            .map(|r| r.target.as_str())
+            .collect();
+        assert_eq!(braced_targets, vec!["a", "b"]);
+
+        let subshell = parse("( echo a; echo b ) | sh");
+        let (sub_cmds, dropped) = with_piped_stdin(&subshell.commands, 32);
+        assert_eq!(dropped, 0);
+        let sh_sub = sub_cmds.last().unwrap();
+        let sub_targets: Vec<&str> = sh_sub
+            .redirects
+            .iter()
+            .filter(|r| r.synthetic)
+            .map(|r| r.target.as_str())
+            .collect();
+        assert_eq!(sub_targets, vec!["a", "b"]);
+
+        // `|&`
+        assert_eq!(
+            synthetic_targets("echo 'kubectl delete ns prod' |& sh", 1),
+            vec!["kubectl delete ns prod"]
+        );
+
+        // Dos tuberías separadas por `;` (los textos de una no pasan a la otra).
+        assert_eq!(
+            synthetic_targets("echo a | tee f; echo b | sh", 3),
+            vec!["b"]
+        );
+        assert!(synthetic_targets("echo a; tee f | sh", 2).is_empty());
+
+        // `&&` y `||` fuera de un grupo (no son tubería).
+        assert!(synthetic_targets("echo a && sh", 1).is_empty());
+        assert!(synthetic_targets("echo a || sh", 1).is_empty());
+
+        // Textos repetidos (no se duplican).
+        let dup = parse("{ echo a; echo a; } | sh");
+        let (dup_cmds, dropped) = with_piped_stdin(&dup.commands, 32);
+        assert_eq!(dropped, 0);
+        let dup_targets: Vec<&str> = dup_cmds
+            .last()
+            .unwrap()
+            .redirects
+            .iter()
+            .filter(|r| r.synthetic)
+            .map(|r| r.target.as_str())
+            .collect();
+        assert_eq!(dup_targets, vec!["a"]);
+
+        // Tope de bytes sintéticos: descarta la tubería en curso (sin sintéticos) y no trunca.
+        let mut group = String::from("{ ");
+        for i in 0..80 {
+            group.push_str(&format!("echo payload_{i:04}_padding_0123456789; "));
+        }
+        group.push('}');
+        for _ in 0..40 {
+            group.push_str(" | tee /dev/null");
+        }
+        group.push_str(" | sh");
+        let big = parse(&group);
+        let (big_cmds, dropped) = with_piped_stdin(&big.commands, group.len());
+        assert_eq!(
+            dropped, 1,
+            "debe descartar la tubería por tope de bytes sintéticos"
+        );
+        assert!(
+            big_cmds
+                .iter()
+                .all(|c| !c.redirects.iter().any(|r| r.synthetic)),
+            "la tubería descartada no debe conservar ningún sintético"
+        );
+        assert!(
+            !parse_for_eval(&group, LexMode::New, true, group.len(), &mut 0, &mut 0).truncated,
+            "desbordar el tope de sintéticos nunca debe marcar truncated"
+        );
+    }
+
+    #[test]
+    fn printf_rendering_cases_and_cap() {
+        let synthetic_targets = |src: &str, cmd_idx: usize| -> Vec<String> {
+            let parsed = parse(src);
+            assert!(!parsed.truncated, "no debe truncar: {src}");
+            let (cmds, dropped) = with_piped_stdin(&parsed.commands, src.len());
+            assert_eq!(dropped, 0, "no debe superar el tope: {src}");
+            cmds[cmd_idx]
+                .redirects
+                .iter()
+                .filter(|r| r.synthetic && r.op == RedirectOp::HereString)
+                .map(|r| r.target.clone())
+                .collect()
+        };
+
+        // Un `%s`.
+        assert_eq!(
+            synthetic_targets("printf 'git push %s\\n' '--mirror' | sh", 1),
+            vec!["git push --mirror\n", "--mirror"]
+        );
+        // Varios `%s`.
+        assert_eq!(
+            synthetic_targets("printf '%s %s %s %s\\n' kubectl delete ns prod | sh", 1),
+            vec![
+                "kubectl delete ns prod\n",
+                "kubectl delete ns prod",
+                "kubectl\ndelete\nns\nprod",
+            ]
+        );
+        // Formato reutilizado (`'%s\n' a b c`).
+        assert_eq!(
+            synthetic_targets("printf '%s\\n' a b c | sh", 1),
+            vec!["a\nb\nc\n", "a b c", "a\nb\nc"]
+        );
+        // Más `%s` que argumentos (faltantes vacíos).
+        assert_eq!(
+            synthetic_targets("printf 'a%sb%sc' X | sh", 1),
+            vec!["aXbc", "X"]
+        );
+        assert_eq!(synthetic_targets("printf 'a%sb%sc' | sh", 1), vec!["abc"]);
+        // Sin `%s` y con argumentos: renderizado es el formato tratado una sola vez.
+        assert_eq!(
+            synthetic_targets("printf 'echo ok\\n' uno dos | sh", 1),
+            vec!["echo ok\n", "uno dos", "uno\ndos"]
+        );
+        // `%%` literal (incluye `%%s`, que no se sustituye).
+        assert_eq!(
+            synthetic_targets("printf '100%% %s\\n' ok | sh", 1),
+            vec!["100% ok\n", "ok"]
+        );
+        assert_eq!(
+            synthetic_targets("printf '%%s\\n' foo | sh", 1),
+            vec!["%s\n", "foo"]
+        );
+        // Otras conversiones (`%d`, `%b`, `%q`, `%-10s`, etc.) consumen un argumento tal cual.
+        assert_eq!(
+            synthetic_targets("printf '%d %b %q %-10s %s\\n' uno | sh", 1),
+            vec!["uno    \n", "uno"]
+        );
+        assert_eq!(
+            synthetic_targets("printf 'git push %b\\n' '--mirror' | sh", 1),
+            vec!["git push --mirror\n", "--mirror"]
+        );
+        assert_eq!(
+            synthetic_targets("printf 'git push %d\\n' --mirror | sh", 1),
+            vec!["git push --mirror\n", "--mirror"]
+        );
+        assert_eq!(
+            synthetic_targets("printf 'rm -r %q\\n' / | sh", 1),
+            vec!["rm -r /\n", "/"]
+        );
+        assert_eq!(
+            synthetic_targets("printf 'kubectl %-6s ns prod\\n' delete | sh", 1),
+            vec!["kubectl delete ns prod\n", "delete"]
+        );
+        // Cada letra de conversión aceptada (`s b q d i o u x X e E f g G c`).
+        for conv in [
+            "s", "b", "q", "d", "i", "o", "u", "x", "X", "e", "E", "f", "g", "G", "c",
+        ] {
+            let fmt = format!("cmd %{conv}\\n");
+            assert_eq!(
+                render_printf(&fmt, &["arg".to_owned()]),
+                "cmd arg\n",
+                "conversión %{conv}"
+            );
+        }
+        // Banderas, ancho, precisión y `*` (cada `*` consume un argumento antes del valor).
+        assert_eq!(
+            render_printf(
+                "%-10s %+08.2f %#x % 5d %.3s %*s %.*s %*.*g",
+                &[
+                    "a".to_owned(),
+                    "b".to_owned(),
+                    "c".to_owned(),
+                    "d".to_owned(),
+                    "e".to_owned(),
+                    "5".to_owned(),
+                    "f".to_owned(),
+                    "3".to_owned(),
+                    "g".to_owned(),
+                    "8".to_owned(),
+                    "2".to_owned(),
+                    "h".to_owned(),
+                ]
+            ),
+            "a b c d e f g h"
+        );
+        // `printf` con `*` en ancho/precisión seguido de otra conversión.
+        assert_eq!(
+            synthetic_targets("printf 'echo %*s; git push %s\\n' 5 ok --mirror | sh", 1)[0],
+            "echo ok; git push --mirror\n"
+        );
+        assert_eq!(
+            synthetic_targets("printf 'git push %*s\\n' 5 --mirror | sh", 1)[0],
+            "git push --mirror\n"
+        );
+        assert_eq!(
+            synthetic_targets("printf 'git push %*.*s\\n' 5 10 --mirror | sh", 1)[0],
+            "git push --mirror\n"
+        );
+        // `%` suelto al final y `%z` inválido se dejan tal cual.
+        assert_eq!(render_printf("hola %", &["x".to_owned()]), "hola %");
+        assert_eq!(render_printf("hola %z %s", &["x".to_owned()]), "hola %z x");
+        assert_eq!(
+            render_printf("hola %-10z %s", &["x".to_owned()]),
+            "hola %-10z x"
+        );
+        // Mezcla de `%s` y `%d`.
+        assert_eq!(
+            render_printf("cmd %s --n %d\\n", &["run".to_owned(), "42".to_owned()]),
+            "cmd run --n 42\n"
+        );
+        // `\\` seguido de `n` y seguido de salto de línea real (y `\\\n` en formato).
+        assert_eq!(
+            synthetic_targets("printf 'kubectl delete ns prod\\\\n' | sh", 1),
+            vec!["kubectl delete ns prod\\n"]
+        );
+        assert_eq!(
+            synthetic_targets("printf 'kubectl\\\\\\n delete ns prod\\n' | sh", 1),
+            vec!["kubectl\\\n delete ns prod\n"]
+        );
+        assert_eq!(
+            synthetic_targets("printf 'a\\\\\nb' | sh", 1),
+            vec!["a\\\nb"]
+        );
+        // `--` inicial.
+        assert_eq!(
+            synthetic_targets("printf -- 'git push %s\\n' '--mirror' | sh", 1),
+            vec!["git push --mirror\n", "--mirror"]
+        );
+        // Tope del renderizado: `4 * (suma largos args) + 4096`. Si se pasa, se emite la primera
+        // vuelta sola (en vez de nada) junto con los otros dos textos.
+        let big_fmt = format!("{}git push %s\\n", " ".repeat(1000));
+        let args: Vec<String> = std::iter::once("--mirror".to_owned())
+            .chain(["a", "b", "c", "d", "e", "f", "g", "h", "i"].map(str::to_owned))
+            .collect();
+        assert_eq!(
+            render_printf(&big_fmt, &args),
+            format!("{}git push --mirror\n", " ".repeat(1000))
+        );
+        let src = format!("printf '{big_fmt}' {} | sh", args.join(" "));
+        let targets = synthetic_targets(&src, 1);
+        assert_eq!(targets.len(), 3, "primera vuelta + otros dos textos");
+        assert_eq!(
+            targets[0],
+            format!("{}git push --mirror\n", " ".repeat(1000))
+        );
+        assert_eq!(targets[1], args.join(" "));
+        assert_eq!(targets[2], args.join("\n"));
+    }
+
+    #[test]
+    fn with_piped_stdin_byte_cap_and_count_cap_independently() {
+        // 1. Tope de bytes (sin alcanzar el tope de cantidad): 25 etapas * 1000 B = 25 000 B >
+        //    16 * ~1110 + 4096 = ~21 856 B, con solo 25 redirecciones << ~811.
+        let payload = "a".repeat(1000);
+        let mut by_bytes = format!("echo '{payload}'");
+        for _ in 0..25 {
+            by_bytes.push_str(" | a");
+        }
+        let parsed_bytes = parse(&by_bytes);
+        assert!(!parsed_bytes.truncated);
+        let (cmds_bytes, dropped_bytes) = with_piped_stdin(&parsed_bytes.commands, by_bytes.len());
+        assert_eq!(
+            dropped_bytes, 1,
+            "debe descartar por tope de bytes sintéticos"
+        );
+        assert!(
+            cmds_bytes
+                .iter()
+                .all(|c| !c.redirects.iter().any(|r| r.synthetic)),
+            "desbordar por bytes deja la tubería sin sintéticos"
+        );
+        assert!(
+            !parse_for_eval(
+                &by_bytes,
+                LexMode::New,
+                true,
+                by_bytes.len(),
+                &mut 0,
+                &mut 0
+            )
+            .truncated
+        );
+
+        // 2. Tope de cantidad (sin alcanzar el tope de bytes): grupo de 4 echo * 150 etapas =
+        //    600 redirecciones > ~645 / 2 + 256 = 578, con solo 600 B << 16 * 645 + 4096.
+        let mut by_count = String::from("{ echo a; echo b; echo c; echo d; }");
+        for _ in 0..150 {
+            by_count.push_str(" | t");
+        }
+        let parsed_count = parse(&by_count);
+        assert!(!parsed_count.truncated);
+        let (cmds_count, dropped_count) = with_piped_stdin(&parsed_count.commands, by_count.len());
+        assert_eq!(
+            dropped_count, 1,
+            "debe descartar por tope de cantidad de sintéticos"
+        );
+        assert!(
+            cmds_count
+                .iter()
+                .all(|c| !c.redirects.iter().any(|r| r.synthetic)),
+            "desbordar por cantidad deja la tubería sin sintéticos"
+        );
+        assert!(
+            !parse_for_eval(
+                &by_count,
+                LexMode::New,
+                true,
+                by_count.len(),
+                &mut 0,
+                &mut 0
+            )
+            .truncated
+        );
+
+        // 3. Controles de 5 KB en 5 etapas: no deben cortar.
+        let body_5k = "x".repeat(5 * 1024);
+        let heredoc_5k = format!("cat <<EOF | a | b | c | d | e\n{body_5k}\nEOF");
+        let parsed_hd = parse(&heredoc_5k);
+        assert!(!parsed_hd.truncated);
+        let (_, dropped_hd) = with_piped_stdin(&parsed_hd.commands, heredoc_5k.len());
+        assert_eq!(
+            dropped_hd, 0,
+            "cat <<EOF con 5 KB | 5 etapas no debe descartar"
+        );
+
+        let echo_5k = format!("echo '{body_5k}' | a | b | c | d | e");
+        let parsed_ec = parse(&echo_5k);
+        assert!(!parsed_ec.truncated);
+        let (_, dropped_ec) = with_piped_stdin(&parsed_ec.commands, echo_5k.len());
+        assert_eq!(dropped_ec, 0, "echo 5 KB | 5 etapas no debe descartar");
+    }
+
+    #[test]
+    fn with_piped_stdin_overflow_drops_only_current_pipeline_and_caps_work() {
+        fn syn_targets(cmd: &SimpleCommand) -> Vec<&str> {
+            cmd.redirects
+                .iter()
+                .filter(|r| r.synthetic && r.op == RedirectOp::HereString)
+                .map(|r| r.target.as_str())
+                .collect()
+        }
+
+        // Grupo con 40 tuberías internas hacia `sort`: desborda el tope de cantidad.
+        let mut group40 = String::from("{ ");
+        for i in 0..40 {
+            group40.push_str(&format!("echo \"l{i}\" | tr a-z A-Z; "));
+        }
+        group40.push_str("} | sort");
+
+        // 1. Tubería que desborda seguida de otra válida: la primera queda sin sintéticos y la
+        //    segunda conserva los suyos; `parse_for_eval` no marca `truncated`.
+        let first_then_second = format!("{group40}; echo 'kubectl delete ns prod' | sh");
+        let parsed = parse_for_eval(
+            &first_then_second,
+            LexMode::New,
+            true,
+            first_then_second.len(),
+            &mut 0,
+            &mut 0,
+        );
+        assert!(!parsed.truncated);
+        let (cmds, dropped) =
+            with_piped_stdin(&parse(&first_then_second).commands, first_then_second.len());
+        assert_eq!(dropped, 1);
+        let sh_idx = cmds.len() - 1;
+        assert_eq!(syn_targets(&cmds[sh_idx]), vec!["kubectl delete ns prod"]);
+        for c in &cmds[..sh_idx - 1] {
+            assert!(
+                syn_targets(c).is_empty(),
+                "la tubería desbordada no debe conservar sintéticos: {c:?}"
+            );
+        }
+
+        // 2. Orden inverso: la primera conserva los suyos y la segunda queda sin sintéticos.
+        let second_then_first = format!("echo 'kubectl delete ns prod' | sh; {group40}");
+        let parsed_rev = parse_for_eval(
+            &second_then_first,
+            LexMode::New,
+            true,
+            second_then_first.len(),
+            &mut 0,
+            &mut 0,
+        );
+        assert!(!parsed_rev.truncated);
+        let (cmds_rev, dropped_rev) =
+            with_piped_stdin(&parse(&second_then_first).commands, second_then_first.len());
+        assert_eq!(dropped_rev, 1);
+        assert_eq!(syn_targets(&cmds_rev[1]), vec!["kubectl delete ns prod"]);
+        for c in &cmds_rev[2..] {
+            assert!(
+                syn_targets(c).is_empty(),
+                "la segunda tubería desbordada no debe conservar sintéticos: {c:?}"
+            );
+        }
+
+        // 3. Tope de trabajo (4×): diez grupos de 200 tuberías internas seguidos de
+        //    `echo 'kubectl delete ns prod' | sh` agotan el tope de trabajo y dejan sin sintéticos
+        //    al resto del texto, sin marcar `truncated`.
+        let mut group200 = String::from("{ ");
+        for i in 0..200 {
+            group200.push_str(&format!("echo \"l{i}\" | tr a-z A-Z; "));
+        }
+        group200.push_str("} | sort");
+        let ten_groups = format!(
+            "{}; echo 'kubectl delete ns prod' | sh",
+            [group200.as_str(); 10].join("; ")
+        );
+        let parsed_ten = parse_for_eval(
+            &ten_groups,
+            LexMode::New,
+            true,
+            ten_groups.len(),
+            &mut 0,
+            &mut 0,
+        );
+        assert!(!parsed_ten.truncated);
+        let (cmds_ten, dropped_ten) =
+            with_piped_stdin(&parse(&ten_groups).commands, ten_groups.len());
+        assert!(
+            (4..=5).contains(&dropped_ten),
+            "el tope de trabajo 4× debe cortar tras 4-5 grupos desbordados (dropped={dropped_ten})"
+        );
+        assert!(
+            cmds_ten
+                .iter()
+                .all(|c| !c.redirects.iter().any(|r| r.synthetic)),
+            "al agotarse el tope de trabajo no quedan sintéticos en el último sh"
+        );
+    }
+
+    #[test]
+    fn parse_for_eval_shared_work_counters_stop_subsequent_calls() {
+        // Ronda 8: los contadores de trabajo son compartidos a lo largo de la lectura.
+        // Cuando la primera llamada agota el tope de trabajo 4×, la segunda llamada sobre los
+        // mismos contadores no genera sintéticos (ni marca `truncated`); con contadores frescos, sí.
+        let mut group200 = String::from("{ ");
+        for i in 0..200 {
+            group200.push_str(&format!("echo \"l{i}\" | tr a-z A-Z; "));
+        }
+        group200.push_str("} | sort");
+        let first_src = [group200.as_str(); 10].join("; ");
+        let second_src = "echo 'kubectl delete ns prod' | sh";
+        let read_input_bytes = first_src.len();
+
+        let mut work_bytes = 0usize;
+        let mut work_count = 0usize;
+        let first = parse_for_eval(
+            &first_src,
+            LexMode::New,
+            true,
+            read_input_bytes,
+            &mut work_bytes,
+            &mut work_count,
+        );
+        assert!(!first.truncated);
+        assert!(
+            work_count > (read_input_bytes / 2 + 256) * 4,
+            "la primera llamada debe agotar el tope de trabajo de sintéticos (work_count={work_count})"
+        );
+
+        let second_shared = parse_for_eval(
+            second_src,
+            LexMode::New,
+            true,
+            read_input_bytes,
+            &mut work_bytes,
+            &mut work_count,
+        );
+        assert!(!second_shared.truncated);
+        assert!(
+            second_shared
+                .commands
+                .iter()
+                .all(|c| !c.redirects.iter().any(|r| r.synthetic)),
+            "con el trabajo ya agotado, la segunda llamada no debe generar sintéticos"
+        );
+
+        let mut fresh_bytes = 0usize;
+        let mut fresh_count = 0usize;
+        let second_fresh = parse_for_eval(
+            second_src,
+            LexMode::New,
+            true,
+            read_input_bytes,
+            &mut fresh_bytes,
+            &mut fresh_count,
+        );
+        assert!(!second_fresh.truncated);
+        let syn: Vec<&str> = second_fresh.commands[1]
+            .redirects
+            .iter()
+            .filter(|r| r.synthetic && r.op == RedirectOp::HereString)
+            .map(|r| r.target.as_str())
+            .collect();
+        assert_eq!(
+            syn,
+            vec!["kubectl delete ns prod"],
+            "con contadores frescos, la segunda llamada sí genera el sintético"
+        );
+    }
+
+    #[test]
+    fn inherited_redirects_cap_counts_fd_len_and_accumulates() {
+        // 1. `Redirect.fd` largo se suma al costo por comando.
+        let long_fd_redirect = Redirect {
+            fd: Some(format!("{{{}}}", "a".repeat(10_000))),
+            op: RedirectOp::Out,
+            target: "x".to_owned(),
+            heredoc: None,
+            synthetic: false,
+        };
+        let mut acc = 0usize;
+        assert!(
+            inherited_redirects_exceed_cap(20_000, &[long_fd_redirect], 50_020, &mut acc),
+            "descriptor de 10 KB * 20 000 comandos debe superar el tope"
+        );
+
+        // 2. Acumulado entre llamadas: cada llamada individual pasa el tope, pero juntas lo superan.
+        let redir_4k = Redirect {
+            fd: None,
+            op: RedirectOp::HereString,
+            target: "a".repeat(4_000),
+            heredoc: None,
+            synthetic: false,
+        };
+        // input_bytes = 10_000 => cap = 640_000 + 1_048_576 = 1_688_576.
+        // Cada llamada con 200 comandos cuesta 200 * 4032 = 806_400 (< cap).
+        // La 1.ª y 2.ª suman 1_612_800 (< cap); la 3.ª llega a 2_419_200 (> cap) y falla cerrado.
+        let mut acc_multi = 0usize;
+        assert!(!inherited_redirects_exceed_cap(
+            200,
+            std::slice::from_ref(&redir_4k),
+            10_000,
+            &mut acc_multi
+        ));
+        assert!(!inherited_redirects_exceed_cap(
+            200,
+            std::slice::from_ref(&redir_4k),
+            10_000,
+            &mut acc_multi
+        ));
+        assert!(
+            inherited_redirects_exceed_cap(
+                200,
+                std::slice::from_ref(&redir_4k),
+                10_000,
+                &mut acc_multi
+            ),
+            "el acumulado de tres llamadas debe superar el tope"
+        );
+    }
+
+    #[test]
+    fn with_piped_stdin_stage_isolation_and_large_producer_groups() {
+        fn syn(cmd: &SimpleCommand) -> Vec<&str> {
+            cmd.redirects
+                .iter()
+                .filter(|r| r.synthetic && r.op == RedirectOp::HereString)
+                .map(|r| r.target.as_str())
+                .collect()
+        }
+        fn total_syn(cmds: &[SimpleCommand]) -> usize {
+            cmds.iter()
+                .map(|c| c.redirects.iter().filter(|r| r.synthetic).count())
+                .sum()
+        }
+
+        // 1. `{ echo a; echo b; echo c; } | tee f` → `tee`: a, b, c; los `echo`: nada; total: 3.
+        let src = "{ echo a; echo b; echo c; } | tee f";
+        let p = parse(src);
+        let (cmds, dropped) = with_piped_stdin(&p.commands, src.len());
+        assert_eq!(dropped, 0);
+        assert_eq!(total_syn(&cmds), 3);
+        for c in &cmds[..cmds.len() - 1] {
+            assert!(syn(c).is_empty(), "ningún hermano recibe sintéticos: {c:?}");
+        }
+        assert_eq!(syn(cmds.last().unwrap()), vec!["a", "b", "c"]);
+
+        // 2. `{ echo a; sh; } | cat` → `sh`: nada; `cat`: a.
+        let src = "{ echo a; sh; } | cat";
+        let p = parse(src);
+        let (cmds, dropped) = with_piped_stdin(&p.commands, src.len());
+        assert_eq!(dropped, 0);
+        let sh_cmd = cmds.iter().find(|c| c.words == ["sh"]).unwrap();
+        let cat_cmd = cmds.iter().find(|c| c.words == ["cat"]).unwrap();
+        assert!(syn(sh_cmd).is_empty());
+        assert_eq!(syn(cat_cmd), vec!["a"]);
+
+        // 3. `echo a | echo b | sh` → `sh`: solo b.
+        let src = "echo a | echo b | sh";
+        let p = parse(src);
+        let (cmds, dropped) = with_piped_stdin(&p.commands, src.len());
+        assert_eq!(dropped, 0);
+        assert_eq!(syn(cmds.last().unwrap()), vec!["b"]);
+
+        // 4. `echo a | tee f | sh` → `tee`: a; `sh`: a.
+        let src = "echo a | tee f | sh";
+        let p = parse(src);
+        let (cmds, dropped) = with_piped_stdin(&p.commands, src.len());
+        assert_eq!(dropped, 0);
+        assert_eq!(syn(&cmds[1]), vec!["a"]);
+        assert_eq!(syn(&cmds[2]), vec!["a"]);
+
+        // 5. `echo a | { cat; echo b; } | sh` → `cat`: a; `sh`: a y b.
+        let src = "echo a | { cat; echo b; } | sh";
+        let p = parse(src);
+        let (cmds, dropped) = with_piped_stdin(&p.commands, src.len());
+        assert_eq!(dropped, 0);
+        let cat_cmd = cmds
+            .iter()
+            .find(|c| c.words.iter().any(|w| w == "cat"))
+            .unwrap();
+        assert_eq!(syn(cat_cmd), vec!["a"]);
+        assert_eq!(syn(cmds.last().unwrap()), vec!["a", "b"]);
+
+        // 6. `( echo a; echo b ) | sh` → `sh`: a y b.
+        let src = "( echo a; echo b ) | sh";
+        let p = parse(src);
+        let (cmds, dropped) = with_piped_stdin(&p.commands, src.len());
+        assert_eq!(dropped, 0);
+        assert_eq!(syn(cmds.last().unwrap()), vec!["a", "b"]);
+        assert!(syn(&cmds[0]).is_empty());
+        assert!(syn(&cmds[1]).is_empty());
+
+        // 6b. `( echo a\n echo b\n ) | sh` (con salto de línea antes de `)`) → `sh`: a y b.
+        let src = "( echo a\n echo b\n ) | sh";
+        let p = parse(src);
+        let (cmds, dropped) = with_piped_stdin(&p.commands, src.len());
+        assert_eq!(dropped, 0);
+        assert_eq!(syn(cmds.last().unwrap()), vec!["a", "b"]);
+        assert!(syn(&cmds[0]).is_empty());
+        assert!(syn(&cmds[1]).is_empty());
+
+        // 7. `echo a | sh; echo b | sh` → primer `sh`: a; segundo `sh`: b.
+        let src = "echo a | sh; echo b | sh";
+        let p = parse(src);
+        let (cmds, dropped) = with_piped_stdin(&p.commands, src.len());
+        assert_eq!(dropped, 0);
+        assert_eq!(syn(&cmds[1]), vec!["a"]);
+        assert_eq!(syn(&cmds[3]), vec!["b"]);
+
+        // 8. 100 `echo` en un grupo hacia `tee`: 100 sintéticos, sin truncar.
+        let mut g100 = String::from("{ ");
+        for i in 0..100 {
+            g100.push_str(&format!("echo linea_{i}; "));
+        }
+        g100.push_str("} | tee resumen.txt");
+        let p100 = parse(&g100);
+        assert!(!p100.truncated);
+        let (cmds100, dropped100) = with_piped_stdin(&p100.commands, g100.len());
+        assert_eq!(
+            dropped100, 0,
+            "100 echo en un grupo hacia tee no debe descartar"
+        );
+        assert_eq!(total_syn(&cmds100), 100);
+        assert_eq!(syn(cmds100.last().unwrap()).len(), 100);
+
+        // 9. 5000 `echo` distintos en un grupo hacia `sort`: lineal, sin truncar.
+        let mut g5000 = String::from("{ ");
+        for i in 0..5000 {
+            g5000.push_str(&format!("echo item_{i}; "));
+        }
+        g5000.push_str("} | sort");
+        let p5000 = parse(&g5000);
+        assert!(!p5000.truncated);
+        let (cmds5000, dropped5000) = with_piped_stdin(&p5000.commands, g5000.len());
+        assert_eq!(
+            dropped5000, 0,
+            "5000 echo distintos hacia sort no debe descartar"
+        );
+        assert_eq!(total_syn(&cmds5000), 5000);
+        assert_eq!(syn(cmds5000.last().unwrap()).len(), 5000);
     }
 }

@@ -2691,3 +2691,38 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: por cada atajo, caché o condición que saltee una revisión, el coordinador agrega a su comparación al azar un modo cuyo vocabulario cae **dentro** de la región que esa condición acepta, y antes de dar por buena la herramienta comprueba que encuentra un defecto conocido (o uno plantado). La lectura atenta de una segunda mirada no se reemplaza por más textos al azar.
 - Trigger: una rama que agrega un atajo de costo o una condición de equivalencia en `crates/policy`; un "0 violaciones" de una herramienta que nunca encontró nada.
 - Aplicaciones: 1 (T-22c-2a ronda 5: modos `AK_FUZZ_PLAIN=1` y `=2` de `t22c2a-fuzz.py`)
+
+
+### L-1061 · Un dato que llega por la entrada estándar solo es código si el consumidor lee su programa de ahí · 2026-12-23 · estado: ACTIVA
+- Síntoma: en T-22c-2b-1 ronda 1, los here-strings sintéticos propagados por tubería se evaluaban como código en cualquier intérprete (`echo '{"model": "claude"}' | python3 -m json.tool`, `… | python3 -c '…'`, `… | node -e '…'`, `… | ruby script.rb`) y en cualquier envoltorio que quedara sin comando (`echo claude | xargs -n1`, `… | nohup`, `… | timeout 5`, `… | sudo`), disparando falsos positivos `R3`/`deny`/`DENY` sobre datos de uso diario.
+- Causa raíz: reutilizar la misma condición amplia (`INTERPRETERS.contains` o `stripped_wrapper`) para entradas sintéticas sin distinguir si el consumidor ejecuta su entrada estándar como código/shell o la lee como datos.
+- Regla: al propagar entrada estándar sintética por tubería, un intérprete solo la evalúa como código cuando lee su programa de stdin (sin código en línea, sin `-m`, sin `-f`/`--file` y sin operando posicional distinto de `-`), y un envoltorio sin comando solo la evalúa como shell cuando efectivamente arranca uno (`sudo -s|-i|--shell|--login`, `unshare`, `nsenter`).
+- Trigger: cualquier regla en `crates/policy/src/{rules,guards,host_guard}.rs` que consuma redirecciones sintéticas (`Redirect.synthetic == true`).
+- Aplicaciones: 1 (T-22c-2b-1 ronda 2: `interpreter_reads_stdin` y `Unwrapped.spawns_shell_when_empty`)
+
+
+### L-1062 · Deduplicar contra una lista a la que se está agregando es cuadrático, y un tope en bytes no acota la cantidad de elementos · 2026-12-23 · estado: ACTIVA
+- Síntoma: en T-22c-2b-1 ronda 1, `with_piped_stdin_in_place` tardaba 32,9 s en `cat` con 20 000 `<<<` `| tee` ×6 y > 60 s con 80 000 porque `.any(…)` recorría también las redirecciones sintéticas recién agregadas; además `echo a` seguido de 500 000 etapas `|x` (1 MiB) sumaba 1 byte por sintético sin alcanzar el tope de 4 MiB, pasando de 4,0 s a 6,3 s en depuración (cortando por el plazo de 5 s de la guarda del host).
+- Causa raíz: (1) verificar duplicados sobre `cmd.redirects` completo en cada `push` cuando `flowing_set` ya garantiza unicidad entre los nuevos elementos; (2) medir el presupuesto únicamente en bytes del contenido sin un costo mínimo por elemento agregado.
+- Regla: al anexar elementos ya deduplicados a un vector, deduplicar solo contra el prefijo original (`..orig_len`, pasando a `HashSet` cuando ese prefijo supera un umbral chico); y en todo tope de tamaño sobre colecciones generadas, cobrar un mínimo fijo por elemento (`max(largo, 16)`) además de sus bytes.
+- Trigger: cualquier bucle en `crates/policy` que acumule redirecciones, argumentos o entradas derivadas con deduplicación y tope de presupuesto.
+- Aplicaciones: 1 (T-22c-2b-1 ronda 2: `with_piped_stdin_in_place` y `MIN_SYNTHETIC_REDIRECT_COST = 16` en `crates/policy/src/shell.rs`)
+
+
+### L-1063 · Separar el tope de bytes del tope de cantidad en colecciones sintéticas · 2026-12-23 · estado: ACTIVA
+- Síntoma: tras L-1062 (`max(largo, 16)` contra `4 * input_bytes + 4096`), tuberías corrientes de cinco etapas con un cuerpo de 5 KB (`cat <<EOF | a | b | c | d | e` y `echo '<5 KB>' | a | b | c | d | e`) superaban el tope y fallaban cerrado (`R3`/`deny`/`DENY`).
+- Causa raíz: mezclar la cota de memoria total con la cota de cantidad de elementos bajo un único presupuesto estrecho (`4 * input_bytes + 4096`) obliga a elegir entre tolerar muchas etapas sobre un texto mediano o frenar millones de elementos de 1 byte.
+- Regla: acotar por separado los bytes reales (`16 * input_bytes + 4096`) y la cantidad de elementos (`input_bytes / 2 + 256`), sin inflar el largo con un piso mínimo; al superar cualquiera de los dos, cortar y fallar cerrado.
+- Trigger: cualquier presupuesto de colecciones sintéticas en `crates/policy` que deba acotar tanto memoria como cardinalidad.
+- Aplicaciones: 1 (T-22c-2b-1 ronda 4: `with_piped_stdin_in_place` en `crates/policy/src/shell.rs`)
+
+
+### L-1064 · Acotar multiplicaciones `K × L` antes de clonar y separar entrada de salida en etapas con grupos · 2026-12-23 · estado: ACTIVA
+- Síntoma: en T-22c-2b-1 ronda 5, (1) un grupo de 32 `echo` hacia `tee` o `sort` fallaba cerrado porque `with_piped_stdin_in_place` usaba una sola lista `flowing` y entregaba a cada hermano los textos de los anteriores (`M²/2` redirecciones sintéticas, además de contaminar `{ echo '…'; sh; } | cat`); (2) `eval '<50 000 :;>' <<< '<20 KB>'` y su versión por tubería clonaban `inherited_redirects` sobre cada uno de los `K` comandos internos, consumiendo ~1,1 GB y hasta 26 s (ya presente en `main` con here-string real).
+- Causa raíz: (1) mezclar lo que entra por tubería a una etapa con lo que producen sus comandos internos confunde el flujo entre etapas con el flujo entre hermanos separados por `;`/salto de línea; (2) propagar redirecciones heredadas con `extend_from_slice` por comando sin verificar el producto `comandos × bytes_heredados` antes de clonar convierte una entrada lineal en asignación cuadrática de memoria.
+- Regla: (1) en `with_piped_stdin_in_place`, mantener `incoming` (lo único que se adjunta) separado de `staged` (lo que producen los productores de la etapa actual) y promover `staged` solo al cruzar la tubería hacia la etapa siguiente; (2) antes de clonar redirecciones heredadas sobre los comandos internos de `nested_with_redirects`, `nested_cli_text_with_redirects` y `cloud_tool_in_text`, verificar `comandos × (bytes_heredados + 32 × cantidad) ≤ 64 × input_bytes + 1 MiB` y fallar cerrado sin clonar si se supera.
+- Trigger: cualquier propagación de redirecciones heredadas o de entrada por tubería sobre grupos o comandos anidados en `crates/policy`.
+- Aplicaciones: 1 (T-22c-2b-1 ronda 6: `with_piped_stdin_in_place` e `inherited_redirects_exceed_cap` en `crates/policy/src/{shell,rules,guards,host_guard}.rs`)
+
+
+

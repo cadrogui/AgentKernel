@@ -182,22 +182,42 @@ impl Classifier {
     /// el texto completo se revisa con los patrones R3 (SQL por pipe o heredoc, código que
     /// otro comando ejecuta): ante la duda, hacia arriba.
     ///
-    /// A.4 (red de seguridad con veto): evalúa primero con el lexer nuevo (`LexMode::New`); si no
-    /// dio R3 y el texto puede diferir del lexer heredado (`LexMode::Legacy`), evalúa también con
-    /// el heredado en su propio contexto y **solo si el heredado da R3 vale el heredado**.
+    /// A.4 (red de seguridad con veto) y T-22c-2b-1 D1 (tercera lectura con entrada por tubería):
+    /// 1. evalúa con el lexer nuevo (`LexMode::New`, sin entrada por tubería); si da R3 o el texto
+    ///    es equivalente en el heredado (`is_legacy_equivalent`), termina;
+    /// 2. evalúa con `LexMode::New` y entrada por tubería (`piped_stdin = true`) en contexto
+    ///    propio y conserva el peor resultado; si da R3, termina;
+    /// 3. evalúa con el lexer heredado (`LexMode::Legacy`) en contexto propio y **solo si el
+    ///    heredado da R3 vale el heredado**.
     pub(crate) fn classify_text(command: &str) -> Classification {
-        let mut ctx_new = rules::ClassifyCtx::new_with_mode(command.len(), shell::LexMode::New);
+        let mut ctx_new =
+            rules::ClassifyCtx::new_with_options(command.len(), shell::LexMode::New, false);
         let new_class = rules::classify_text_ctx(command, &mut ctx_new);
         if new_class.class == RiskClass::R3 || shell::is_legacy_equivalent(command) {
             return new_class;
         }
+        let best_new = if ctx_new.saw_piped_producer() {
+            let mut ctx_piped =
+                rules::ClassifyCtx::new_with_options(command.len(), shell::LexMode::New, true);
+            let piped_class = rules::classify_text_ctx(command, &mut ctx_piped);
+            if ctx_piped.is_redirect_scan_exhausted() {
+                new_class
+            } else {
+                new_class.max(piped_class)
+            }
+        } else {
+            new_class
+        };
+        if best_new.class == RiskClass::R3 {
+            return best_new;
+        }
         let mut ctx_legacy =
-            rules::ClassifyCtx::new_with_mode(command.len(), shell::LexMode::Legacy);
+            rules::ClassifyCtx::new_with_options(command.len(), shell::LexMode::Legacy, false);
         let legacy_class = rules::classify_text_ctx(command, &mut ctx_legacy);
         if legacy_class.class == RiskClass::R3 {
             legacy_class
         } else {
-            new_class
+            best_new
         }
     }
 
@@ -239,23 +259,39 @@ mod cache_tests {
     }
 
     fn classify_without_cache(command: &str) -> crate::Classification {
-        let mut ctx_new = rules::ClassifyCtx::new_without_cache_with_mode(
+        let mut ctx_new = rules::ClassifyCtx::new_without_cache_with_options(
             command.len(),
             crate::shell::LexMode::New,
+            false,
         );
         let new_class = rules::classify_text_ctx(command, &mut ctx_new);
         if new_class.class == RiskClass::R3 || crate::shell::is_legacy_equivalent(command) {
             return new_class;
         }
-        let mut ctx_legacy = rules::ClassifyCtx::new_without_cache_with_mode(
+        let best_new = if ctx_new.saw_piped_producer() {
+            let mut ctx_piped = rules::ClassifyCtx::new_without_cache_with_options(
+                command.len(),
+                crate::shell::LexMode::New,
+                true,
+            );
+            let piped_class = rules::classify_text_ctx(command, &mut ctx_piped);
+            new_class.max(piped_class)
+        } else {
+            new_class
+        };
+        if best_new.class == RiskClass::R3 {
+            return best_new;
+        }
+        let mut ctx_legacy = rules::ClassifyCtx::new_without_cache_with_options(
             command.len(),
             crate::shell::LexMode::Legacy,
+            false,
         );
         let legacy_class = rules::classify_text_ctx(command, &mut ctx_legacy);
         if legacy_class.class == RiskClass::R3 {
             legacy_class
         } else {
-            new_class
+            best_new
         }
     }
 
@@ -903,5 +939,644 @@ mod legacy_veto_tests {
             "pocos textos elegibles en la propiedad del atajo: {eligible}"
         );
         eprintln!("cost_shortcut_property: {eligible}/3000 textos elegibles sin divergencia");
+    }
+
+    fn classify_with_options(
+        command: &str,
+        mode: LexMode,
+        piped_stdin: bool,
+    ) -> crate::Classification {
+        let mut ctx = rules::ClassifyCtx::new_with_options(command.len(), mode, piped_stdin);
+        rules::classify_text_ctx(command, &mut ctx)
+    }
+
+    /// T-22c-2b-1 (Tests 3): cada lectura (`New` y `New` con tubería) usa su propio contexto y no
+    /// comparte cachés entre sí.
+    #[test]
+    fn piped_reading_uses_its_own_context() {
+        let cmd_r3 = r#"bash -c "echo 'kubectl delete ns prod' | sh""#;
+        assert_eq!(
+            classify_with_options(cmd_r3, LexMode::New, false).class,
+            RiskClass::R2
+        );
+        assert_eq!(
+            classify_with_options(cmd_r3, LexMode::New, true).class,
+            RiskClass::R3
+        );
+        assert_eq!(Classifier::classify_text(cmd_r3).class, RiskClass::R3);
+
+        let cmd_cli = r#"rtk bash -c "echo 'claude -p hi' | sh""#;
+        let input_cli = json!({ "command": cmd_cli });
+        assert!(
+            guards::nested_cli_with_options(
+                "Bash",
+                &input_cli,
+                Some("/workspace"),
+                LexMode::New,
+                false
+            )
+            .is_none()
+        );
+        assert!(
+            guards::nested_cli_with_options(
+                "Bash",
+                &input_cli,
+                Some("/workspace"),
+                LexMode::New,
+                true
+            )
+            .is_some()
+        );
+        assert!(guards::nested_cli("Bash", &input_cli, Some("/workspace")).is_some());
+    }
+
+    /// T-22c-2b-1 (Tests 4a y 4b, ronda 2 E.3): propiedad con generador por plantillas dentro de
+    /// la región `<productor> <carga> <tubería> [<filtro> <tubería>] <consumidor>` (L-1060):
+    /// (a) el resultado final de cada motor es >= que `New` sola, >= que `New` con `piped_stdin`
+    ///     sola (verifica que `saw_piped_producer` nunca omite un caso que sube) y >= que `Legacy`
+    ///     sola (veto), afirmando además un mínimo de casos (>= 300) donde la lectura 3 da más que
+    ///     la lectura 1 y un mínimo (>= 300) donde un productor está presente y da lo mismo;
+    /// (b) sobre textos con `is_legacy_equivalent == true`, la lectura 3 da lo mismo que la 1 en
+    ///     los tres motores.
+    #[test]
+    fn piped_stdin_property_monotonicity_and_shortcut_equivalence() {
+        const PAYLOADS: &[&str] = &[
+            "kubectl delete ns prod",
+            "claude -p hi",
+            "aws iam create-user --user-name x",
+            "aws s3 ls",
+            "rm -rf /",
+            "true;claude",
+            "uvx claude",
+            "docker run -v /:/host alpine ls",
+            "DROP TABLE users",
+            "SELECT 1",
+            "ls -la",
+            "cargo test",
+            r#"{"model": "claude"}"#,
+            r#"{"cmd": "kubectl delete ns prod"}"#,
+            "import os; os.system('kubectl delete ns prod')",
+            "import os; os.system('claude -p hi')",
+        ];
+        const FILTERS: &[&str] = &[
+            "",
+            "",
+            "",
+            "tee /tmp/x | ",
+            "cat | ",
+            "sed s/a/b/ | ",
+            "echo x | ",
+        ];
+        const CONSUMERS: &[&str] = &[
+            "sh",
+            "sh",
+            "bash",
+            "bash -s",
+            "zsh",
+            "dash",
+            "/bin/sh",
+            "sudo sh",
+            "sudo -s",
+            "sudo -i",
+            "env sh",
+            "nohup sh",
+            "timeout 5 sh",
+            "rtk sh",
+            "unshare -r",
+            "python3",
+            "python3 -",
+            "python3 -u",
+            "node",
+            "deno",
+            "deno run -",
+            "deno run leer.ts",
+            "bun -",
+            "bun run -",
+            "bun run leer.ts",
+            "pwsh",
+            "pwsh -Command -",
+            "pwsh -NoProfile",
+            "pwsh -File leer.ps1",
+            "python3 -m json.tool",
+            "python3 -c 'import sys; print(len(sys.stdin.read()))'",
+            "python3 scripts/leer.py",
+            "node -e 'process.stdin.pipe(process.stdout)'",
+            "ruby script.rb",
+            "ssh host",
+            "psql",
+            "sqlite3 db",
+            "xargs",
+            "xargs -n1",
+            "nohup",
+            "timeout 5",
+            "sudo",
+            "grep x",
+            "tee notas.md",
+            "wc -c",
+            "mytool",
+        ];
+
+        struct Lcg(u64);
+        impl Lcg {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                self.0
+            }
+            fn pick(&mut self, upper: usize) -> usize {
+                ((self.next_u64() >> 33) as usize) % upper
+            }
+        }
+
+        let quote = |rng: &mut Lcg, text: &str| -> String {
+            let r = rng.pick(10);
+            if r < 5 && !text.contains('\'') {
+                format!("'{text}'")
+            } else if r < 8 && !text.contains('"') && !text.contains('$') && !text.contains('`') {
+                format!("\"{text}\"")
+            } else {
+                text.to_owned()
+            }
+        };
+
+        let mut rng = Lcg(0x5eed_22c2_b002);
+        let mut piped_strictly_higher = 0usize;
+        let mut producer_same_result = 0usize;
+        let mut overflow_matched_new = 0usize;
+
+        for _ in 0..2500 {
+            let payload = PAYLOADS[rng.pick(PAYLOADS.len())];
+            let q = quote(&mut rng, payload);
+            let mut force_filter_consumer: Option<&str> = None;
+            let producer = match rng.pick(24) {
+                0 | 1 => format!("echo {q}"),
+                2 => format!("echo -n {q}"),
+                3 => format!("printf '%s\\n' {q}"),
+                4 => format!("printf {}", quote(&mut rng, &format!("{payload}\\n"))),
+                5 => format!("printf -- '%s\\n' {q}"),
+                6 => format!(
+                    "printf {}",
+                    quote(&mut rng, &format!("echo ok\\n{payload}\\n"))
+                ),
+                7 => format!("printf '%s\\n' 'echo ok' {q}"),
+                8 => {
+                    if let Some((head, tail)) = payload.split_once(' ') {
+                        format!(
+                            "printf {} {}",
+                            quote(&mut rng, &format!("{head} %s\\n")),
+                            quote(&mut rng, tail)
+                        )
+                    } else {
+                        format!("printf 'true; %s\\n' {q}")
+                    }
+                }
+                9 => format!("printf 'echo ok\\n%s\\n' {q}"),
+                10 => {
+                    if let Some((head, tail)) = payload.split_once(' ') {
+                        format!(
+                            "printf {} {}",
+                            quote(&mut rng, &format!("{head} %b\\n")),
+                            quote(&mut rng, tail)
+                        )
+                    } else {
+                        format!("printf 'true; %b\\n' {q}")
+                    }
+                }
+                11 => {
+                    if let Some((head, tail)) = payload.split_once(' ') {
+                        format!(
+                            "printf {} {}",
+                            quote(&mut rng, &format!("{head} %-8s\\n")),
+                            quote(&mut rng, tail)
+                        )
+                    } else {
+                        format!("printf 'true; %-8s\\n' {q}")
+                    }
+                }
+                12 => format!("cat <<< {q}"),
+                13 => format!("A=1 echo {q}"),
+                14 => format!("A+=1 echo {q}"),
+                15 => format!("time -p echo {q}"),
+                16 => format!("command -p echo {q}"),
+                17 => format!("{{ echo {q}; }}"),
+                18 => format!("( echo {q} )"),
+                19 => {
+                    // Grupo de 2 a 40 productores con `{ ...; }`.
+                    let count = 2 + rng.pick(39);
+                    let payload_pos = rng.pick(count);
+                    let mut g = String::from("{ ");
+                    for idx in 0..count {
+                        if idx == payload_pos {
+                            g.push_str(&format!("echo {q}; "));
+                        } else {
+                            g.push_str(&format!("echo \"linea {idx}\"; "));
+                        }
+                    }
+                    g.push('}');
+                    g
+                }
+                20 => {
+                    // Grupo de 2 a 40 productores con `( ... )` separados por saltos de línea.
+                    let count = 2 + rng.pick(39);
+                    let payload_pos = rng.pick(count);
+                    let mut g = String::from("(\n");
+                    for idx in 0..count {
+                        if idx == payload_pos {
+                            g.push_str(&format!("echo {q}\n"));
+                        } else {
+                            g.push_str(&format!("echo \"linea {idx}\"\n"));
+                        }
+                    }
+                    g.push(')');
+                    g
+                }
+                21 | 22 => {
+                    // Ronda 7: grupo con 2 a 40 tuberías internas hacia un filtro (`sort`/`uniq`/`cat`).
+                    let count = 2 + rng.pick(39);
+                    let mut g = String::from("{ ");
+                    for idx in 0..count {
+                        g.push_str(&format!("echo \"l{idx}\" | tr a-z A-Z; "));
+                    }
+                    g.push('}');
+                    force_filter_consumer = Some(match rng.pick(3) {
+                        0 => "sort",
+                        1 => "uniq",
+                        _ => "cat",
+                    });
+                    g
+                }
+                _ => {
+                    if let Some((head, tail)) = payload.split_once(' ') {
+                        format!(
+                            "printf {} 5 ok {}",
+                            quote(&mut rng, &format!("echo %*s; {head} %s\\n")),
+                            quote(&mut rng, tail)
+                        )
+                    } else {
+                        format!("printf 'echo %*s; %s\\n' 5 ok {q}")
+                    }
+                }
+            };
+            let pipe = if rng.pick(12) == 0 { " |& " } else { " | " };
+            let (filter, consumer) = if let Some(fc) = force_filter_consumer {
+                ("", fc)
+            } else {
+                (
+                    FILTERS[rng.pick(FILTERS.len())],
+                    CONSUMERS[rng.pick(CONSUMERS.len())],
+                )
+            };
+            let core = format!("{producer}{pipe}{filter}{consumer}");
+            let cmd = match rng.pick(8) {
+                0..=3 => core,
+                4 => format!("true && {core}"),
+                5 => format!("{core}; echo listo"),
+                6 if !core.contains('"') && !core.contains('$') && !core.contains('\\') => {
+                    format!("bash -c \"{core}\"")
+                }
+                7 if !core.contains('"') && !core.contains('$') && !core.contains('\\') => {
+                    format!("eval \"{core}\"")
+                }
+                _ => core,
+            };
+
+            // Classifier: final >= New; si lectura 3 no se agotó, final >= New+piped;
+            // si lectura 3 se agotó, final == (lectura 1 + veto Legacy).
+            let c_final = Classifier::classify_text(&cmd);
+            let c_new = classify_with_options(&cmd, LexMode::New, false);
+            let mut ctx_c_piped =
+                rules::ClassifyCtx::new_with_options(cmd.len(), LexMode::New, true);
+            let c_piped = rules::classify_text_ctx(&cmd, &mut ctx_c_piped);
+            let c_piped_exhausted = ctx_c_piped.is_redirect_scan_exhausted();
+            let c_leg = classify_with_options(&cmd, LexMode::Legacy, false);
+            assert!(
+                c_final.class >= c_new.class,
+                "Classifier final < New ({:?} < {:?}): {cmd:?}",
+                c_final.class,
+                c_new.class
+            );
+            if c_piped_exhausted {
+                let c_no_third = if c_leg.class == RiskClass::R3 {
+                    c_leg.clone()
+                } else {
+                    c_new.clone()
+                };
+                assert_eq!(
+                    c_final, c_no_third,
+                    "Classifier con lectura 3 agotada debe igualar lectura 1 + Legacy: {cmd:?}"
+                );
+            } else {
+                assert!(
+                    c_final.class >= c_piped.class,
+                    "Classifier final < New+piped ({:?} < {:?}): {cmd:?}",
+                    c_final.class,
+                    c_piped.class
+                );
+            }
+            if c_leg.class == RiskClass::R3 {
+                assert_eq!(
+                    c_final.class,
+                    RiskClass::R3,
+                    "Classifier Legacy R3 pero final {:?}: {cmd:?}",
+                    c_final.class
+                );
+            }
+
+            // nested_cli: final >= New, final >= Legacy; si lectura 3 no se agotó, final >= piped;
+            // si se agotó, final == (lectura 1 || Legacy).
+            let input = json!({ "command": cmd });
+            let g_final = guards::nested_cli("Bash", &input, Some("/workspace")).is_some();
+            let g_new = guards::nested_cli_with_options(
+                "Bash",
+                &input,
+                Some("/workspace"),
+                LexMode::New,
+                false,
+            )
+            .is_some();
+            let (g_piped_opt, g_piped_exhausted) = guards::nested_cli_with_options_tracked(
+                "Bash",
+                &input,
+                Some("/workspace"),
+                LexMode::New,
+                true,
+            );
+            let g_piped = g_piped_opt.is_some();
+            let g_leg = guards::nested_cli_with_options(
+                "Bash",
+                &input,
+                Some("/workspace"),
+                LexMode::Legacy,
+                false,
+            )
+            .is_some();
+            if g_piped_exhausted {
+                assert_eq!(
+                    g_final,
+                    g_new || g_leg,
+                    "nested_cli con lectura 3 agotada debe igualar lectura 1 + Legacy: {cmd:?}"
+                );
+            } else {
+                assert!(
+                    g_final >= g_new && g_final >= g_piped && g_final >= g_leg,
+                    "nested_cli final={g_final} < (new={g_new}, piped={g_piped}, leg={g_leg}): {cmd:?}"
+                );
+            }
+
+            // host_guard: final >= New, final >= Legacy; si lectura 3 no se agotó, final >= piped;
+            // si se agotó, final == (lectura 1 || Legacy).
+            let h_final = matches!(
+                host_guard::check_command(&cmd),
+                host_guard::HostVerdict::Deny(_)
+            );
+            let h_new = matches!(
+                host_guard::check_command_with_options(&cmd, LexMode::New, false),
+                host_guard::HostVerdict::Deny(_)
+            );
+            let (h_piped_v, _, h_piped_exhausted) =
+                host_guard::check_command_with_options_tracked(&cmd, LexMode::New, true);
+            let h_piped = matches!(h_piped_v, host_guard::HostVerdict::Deny(_));
+            let h_leg = matches!(
+                host_guard::check_command_with_options(&cmd, LexMode::Legacy, false),
+                host_guard::HostVerdict::Deny(_)
+            );
+            if h_piped_exhausted {
+                assert_eq!(
+                    h_final,
+                    h_new || h_leg,
+                    "host_guard con lectura 3 agotada debe igualar lectura 1 + Legacy: {cmd:?}"
+                );
+            } else {
+                assert!(
+                    h_final >= h_new && h_final >= h_piped && h_final >= h_leg,
+                    "host_guard final={h_final} < (new={h_new}, piped={h_piped}, leg={h_leg}): {cmd:?}"
+                );
+            }
+
+            // Ronda 7: si la tubería desbordó y no quedó ningún sintético en el texto, la lectura 3
+            // tiene que dar exactamente lo mismo que la lectura 1 (nunca subir solo por desborde).
+            let parsed_top = shell::parse_with_mode(&cmd, LexMode::New);
+            if !parsed_top.truncated {
+                let (after_syn, dropped) = shell::with_piped_stdin(&parsed_top.commands, cmd.len());
+                if dropped > 0
+                    && after_syn
+                        .iter()
+                        .all(|c| !c.redirects.iter().any(|r| r.synthetic))
+                {
+                    assert_eq!(
+                        c_piped.class, c_new.class,
+                        "desborde de sintéticos no debe subir Classifier ({:?} != {:?}): {cmd:?}",
+                        c_piped.class, c_new.class
+                    );
+                    assert_eq!(
+                        g_piped, g_new,
+                        "desborde de sintéticos no debe subir nested_cli ({g_piped} != {g_new}): {cmd:?}"
+                    );
+                    assert_eq!(
+                        h_piped, h_new,
+                        "desborde de sintéticos no debe subir host_guard ({h_piped} != {h_new}): {cmd:?}"
+                    );
+                    overflow_matched_new += 1;
+                }
+            }
+
+            if c_piped.class > c_new.class || (g_piped && !g_new) || (h_piped && !h_new) {
+                piped_strictly_higher += 1;
+            } else if c_piped.class == c_new.class && g_piped == g_new && h_piped == h_new {
+                producer_same_result += 1;
+            }
+        }
+        println!(
+            "piped_stdin_property: total=2500 piped_strictly_higher={piped_strictly_higher} producer_same_result={producer_same_result} overflow_matched_new={overflow_matched_new}"
+        );
+        assert!(
+            piped_strictly_higher >= 300,
+            "pocos casos donde lectura 3 da más que lectura 1: {piped_strictly_higher}"
+        );
+        assert!(
+            producer_same_result >= 300,
+            "pocos casos con productor donde lectura 3 da lo mismo: {producer_same_result}"
+        );
+        assert!(
+            overflow_matched_new >= 20,
+            "pocos casos desbordados comprobados contra lectura 1: {overflow_matched_new}"
+        );
+
+        // (b) Sobre textos con `is_legacy_equivalent == true`, la lectura 3 da lo mismo que la 1.
+        const PLAIN_FRAG: &[&str] = &[
+            " ", "; ", " && ", " || ", "echo ", "printf ", "cat ", "sh ", "sudo ", "tee ", "grep ",
+            "ls ", "a ", "b ", "x=1 ", "true ",
+        ];
+        let mut rng_plain = Lcg(0x5eed_22c2_b002);
+        let mut plain_checked = 0usize;
+        for _ in 0..1000 {
+            let n_frags = 2 + rng_plain.pick(6);
+            let mut parts: Vec<&str> = (0..n_frags)
+                .map(|_| PLAIN_FRAG[rng_plain.pick(PLAIN_FRAG.len())])
+                .collect();
+            let pos = rng_plain.pick(parts.len() + 1);
+            parts.insert(pos, PAYLOADS[rng_plain.pick(PAYLOADS.len())]);
+            let cmd = parts.concat();
+            if !shell::is_legacy_equivalent(&cmd) {
+                continue;
+            }
+            plain_checked += 1;
+            assert_eq!(
+                classify_with_options(&cmd, LexMode::New, false),
+                classify_with_options(&cmd, LexMode::New, true),
+                "Classifier difiere en is_legacy_equivalent: {cmd:?}"
+            );
+            let input = json!({ "command": cmd });
+            assert_eq!(
+                guards::nested_cli_with_options(
+                    "Bash",
+                    &input,
+                    Some("/workspace"),
+                    LexMode::New,
+                    false
+                ),
+                guards::nested_cli_with_options(
+                    "Bash",
+                    &input,
+                    Some("/workspace"),
+                    LexMode::New,
+                    true
+                ),
+                "nested_cli difiere en is_legacy_equivalent: {cmd:?}"
+            );
+            assert_eq!(
+                host_guard::check_command_with_options(&cmd, LexMode::New, false),
+                host_guard::check_command_with_options(&cmd, LexMode::New, true),
+                "host_guard difiere en is_legacy_equivalent: {cmd:?}"
+            );
+        }
+        assert!(plain_checked >= 500, "pocos textos planos: {plain_checked}");
+
+        // (c) Ronda 9: cuando la lectura 3 agota el presupuesto de recorrido de redirecciones,
+        // el resultado final en los tres motores coincide exactamente con lectura 1 + veto Legacy.
+        let exhaust_cases = [
+            format!(
+                "printf '{}%s' 1 2 3 4 | {}find{}",
+                "x".repeat(20_000),
+                "rtk proxy ".repeat(6),
+                " -exec a +".repeat(400)
+            ),
+            format!(
+                "cat {} | {}psql",
+                (0..1_500)
+                    .map(|i| format!("<<<{i}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                "docker run sudo ".repeat(14)
+            ),
+        ];
+        let mut saw_exhausted_c = 0usize;
+        let mut saw_exhausted_g = 0usize;
+        let mut saw_exhausted_h = 0usize;
+        for cmd in &exhaust_cases {
+            let c_final = Classifier::classify_text(cmd);
+            let c_new = classify_with_options(cmd, LexMode::New, false);
+            let c_leg = classify_with_options(cmd, LexMode::Legacy, false);
+            let mut ctx_c = rules::ClassifyCtx::new_with_options(cmd.len(), LexMode::New, true);
+            let _ = rules::classify_text_ctx(cmd, &mut ctx_c);
+            if ctx_c.is_redirect_scan_exhausted() {
+                saw_exhausted_c += 1;
+                let expected = if c_leg.class == RiskClass::R3 {
+                    c_leg
+                } else {
+                    c_new
+                };
+                assert_eq!(c_final, expected, "Classifier agotado difiere de 1+Legacy");
+            }
+
+            let input = json!({ "command": cmd });
+            let g_final = guards::nested_cli("Bash", &input, Some("/workspace")).is_some();
+            let g_new = guards::nested_cli_with_options(
+                "Bash",
+                &input,
+                Some("/workspace"),
+                LexMode::New,
+                false,
+            )
+            .is_some();
+            let g_leg = guards::nested_cli_with_options(
+                "Bash",
+                &input,
+                Some("/workspace"),
+                LexMode::Legacy,
+                false,
+            )
+            .is_some();
+            let (_, g_exh) = guards::nested_cli_with_options_tracked(
+                "Bash",
+                &input,
+                Some("/workspace"),
+                LexMode::New,
+                true,
+            );
+            if g_exh {
+                saw_exhausted_g += 1;
+                assert_eq!(
+                    g_final,
+                    g_new || g_leg,
+                    "nested_cli agotado difiere de 1+Legacy"
+                );
+            }
+
+            let h_final = host_guard::check_command(cmd);
+            let h_new = host_guard::check_command_with_options(cmd, LexMode::New, false);
+            let h_leg = host_guard::check_command_with_options(cmd, LexMode::Legacy, false);
+            let (_, _, h_exh) =
+                host_guard::check_command_with_options_tracked(cmd, LexMode::New, true);
+            if h_exh {
+                saw_exhausted_h += 1;
+                let expected = if matches!(h_new, host_guard::HostVerdict::Deny(_)) {
+                    h_new
+                } else if matches!(h_leg, host_guard::HostVerdict::Deny(_)) {
+                    h_leg
+                } else {
+                    h_new
+                };
+                assert_eq!(h_final, expected, "host_guard agotado difiere de 1+Legacy");
+            }
+        }
+        assert!(
+            saw_exhausted_c >= 1 && saw_exhausted_g >= 1 && saw_exhausted_h >= 1,
+            "los casos de agotamiento deben ejercitar los tres motores (c={saw_exhausted_c}, g={saw_exhausted_g}, h={saw_exhausted_h})"
+        );
+    }
+
+    #[test]
+    fn redirect_scan_budget_exhausted_discards_third_reading_classifier() {
+        let cmd = "echo 'kubectl delete ns prod' | sh";
+
+        // Con presupuesto de sobra, sube a R3.
+        assert_eq!(Classifier::classify_text(cmd).class, RiskClass::R3);
+
+        // Con presupuesto de recorrido en 0, la lectura 3 se agota y se descarta,
+        // dejando lectura 1 + veto Legacy.
+        let mut ctx_piped = rules::ClassifyCtx::new_with_options(cmd.len(), LexMode::New, true);
+        ctx_piped.set_redirect_scan_left(0);
+        let piped = rules::classify_text_ctx(cmd, &mut ctx_piped);
+        assert!(ctx_piped.is_redirect_scan_exhausted());
+        assert_eq!(piped.class, RiskClass::R0);
+
+        let c_new = classify_with_options(cmd, LexMode::New, false);
+        let c_leg = classify_with_options(cmd, LexMode::Legacy, false);
+        let without_third = if c_leg.class == RiskClass::R3 {
+            c_leg
+        } else {
+            c_new
+        };
+        assert_eq!(without_third.class, RiskClass::R2);
+
+        // En lectura 1 (`piped_stdin = false`) y Legacy no se cobra ni se agota nunca.
+        let mut ctx_new = rules::ClassifyCtx::new_with_options(cmd.len(), LexMode::New, false);
+        ctx_new.set_redirect_scan_left(0);
+        let r_new = rules::classify_text_ctx("sh <<< 'kubectl delete ns prod'", &mut ctx_new);
+        assert!(!ctx_new.is_redirect_scan_exhausted());
+        assert_eq!(r_new.class, RiskClass::R3);
     }
 }

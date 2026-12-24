@@ -8,7 +8,10 @@ use ak_domain::RiskClass::{R0, R1, R2, R3};
 
 use crate::Classification;
 use crate::RiskReason::{DataDestruction, Iam, ProdChange, ReadOnly, Reversible, Secrets};
-use crate::shell::{self, LexMode, Redirect, RedirectOp, SimpleCommand, TRUNCATED_SENTINEL};
+use crate::shell::{
+    self, LexMode, Redirect, RedirectOp, SYNTHETIC_EVAL_BASE_COST, SimpleCommand,
+    TRUNCATED_SENTINEL,
+};
 
 type C = Classification;
 
@@ -210,6 +213,7 @@ pub(crate) struct Unwrapped<'a> {
     pub(crate) words: &'a [String],
     pub(crate) has_floor: bool,
     pub(crate) stripped_wrapper: bool,
+    pub(crate) spawns_shell_when_empty: bool,
     pub(crate) saw_abbr_valued: bool,
     pub(crate) env_assigns: Vec<(&'a str, &'a str)>,
 }
@@ -490,6 +494,14 @@ const MAX_MEMO_KEY_BYTES: usize = 64 * 1024;
 /// `R3 unknown`.
 pub(crate) struct ClassifyCtx {
     lex_mode: LexMode,
+    piped_stdin: bool,
+    saw_piped_producer: bool,
+    input_bytes: usize,
+    inherited_redirect_bytes: usize,
+    synthetic_work_bytes: usize,
+    synthetic_work_count: usize,
+    redirect_scan_left: usize,
+    redirect_scan_exhausted: bool,
     budget: usize,
     depth: usize,
     exhausted: bool,
@@ -505,15 +517,31 @@ pub(crate) struct ClassifyCtx {
 impl ClassifyCtx {
     #[cfg(test)]
     pub(crate) fn new(input_bytes: usize) -> Self {
-        Self::new_with_mode(input_bytes, LexMode::New)
+        Self::new_with_options(input_bytes, LexMode::New, false)
     }
 
     pub(crate) fn new_with_mode(input_bytes: usize, lex_mode: LexMode) -> Self {
+        Self::new_with_options(input_bytes, lex_mode, false)
+    }
+
+    pub(crate) fn new_with_options(
+        input_bytes: usize,
+        lex_mode: LexMode,
+        piped_stdin: bool,
+    ) -> Self {
         let budget = input_bytes
             .saturating_mul(CLASSIFY_BUDGET_MULTIPLIER)
             .clamp(MIN_CLASSIFY_BUDGET, MAX_CLASSIFY_BUDGET);
         Self {
             lex_mode,
+            piped_stdin,
+            saw_piped_producer: false,
+            input_bytes,
+            inherited_redirect_bytes: 0,
+            synthetic_work_bytes: 0,
+            synthetic_work_count: 0,
+            redirect_scan_left: shell::redirect_scan_budget(input_bytes),
+            redirect_scan_exhausted: false,
             budget,
             depth: 0,
             exhausted: false,
@@ -528,14 +556,72 @@ impl ClassifyCtx {
     }
 
     #[cfg(test)]
-    pub(crate) fn new_without_cache_with_mode(input_bytes: usize, lex_mode: LexMode) -> Self {
-        let mut ctx = Self::new_with_mode(input_bytes, lex_mode);
+    pub(crate) fn new_without_cache_with_options(
+        input_bytes: usize,
+        lex_mode: LexMode,
+        piped_stdin: bool,
+    ) -> Self {
+        let mut ctx = Self::new_with_options(input_bytes, lex_mode, piped_stdin);
         ctx.memo_enabled = false;
         ctx
     }
 
     pub(crate) fn lex_mode(&self) -> LexMode {
         self.lex_mode
+    }
+
+    pub(crate) fn piped_stdin(&self) -> bool {
+        self.piped_stdin
+    }
+
+    pub(crate) fn saw_piped_producer(&self) -> bool {
+        self.saw_piped_producer
+    }
+
+    pub(crate) fn is_redirect_scan_exhausted(&self) -> bool {
+        self.redirect_scan_exhausted
+    }
+
+    pub(crate) fn charge_redirect_scan(&mut self, redirects: &[Redirect]) -> bool {
+        if !self.piped_stdin {
+            return true;
+        }
+        if self.redirect_scan_exhausted {
+            return false;
+        }
+        if redirects.is_empty() {
+            return true;
+        }
+        let cost = shell::redirect_scan_cost(redirects);
+        if cost > self.redirect_scan_left {
+            self.redirect_scan_left = 0;
+            self.redirect_scan_exhausted = true;
+            false
+        } else {
+            self.redirect_scan_left -= cost;
+            true
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_redirect_scan_left(&mut self, left: usize) {
+        self.redirect_scan_left = left;
+        self.redirect_scan_exhausted = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_piped_stdin(&mut self, piped_stdin: bool) {
+        self.piped_stdin = piped_stdin;
+    }
+
+    fn note_parsed(&mut self, parsed: &shell::Parsed) {
+        if !self.piped_stdin
+            && self.lex_mode == LexMode::New
+            && !self.saw_piped_producer
+            && shell::has_piped_producer(&parsed.commands)
+        {
+            self.saw_piped_producer = true;
+        }
     }
 
     #[cfg(test)]
@@ -651,11 +737,17 @@ impl ClassifyCtx {
     where
         F: FnOnce(&mut Self) -> C,
     {
+        if self.redirect_scan_exhausted {
+            return C::new(R0, ReadOnly, "");
+        }
         if !self.enter() {
             return C::new(R3, crate::RiskReason::Unknown, subject());
         }
         let res = f(self);
         self.leave();
+        if self.redirect_scan_exhausted {
+            return C::new(R0, ReadOnly, "");
+        }
         if self.exhausted {
             res.max(C::new(R3, crate::RiskReason::Unknown, subject()))
         } else {
@@ -669,15 +761,32 @@ pub(crate) fn words_byte_len(words: &[String]) -> usize {
 }
 
 pub(crate) fn classify_text_ctx(command: &str, ctx: &mut ClassifyCtx) -> C {
+    if ctx.is_redirect_scan_exhausted() {
+        return C::new(R0, ReadOnly, "");
+    }
     if ctx.is_exhausted() {
         return C::new(R3, crate::RiskReason::Unknown, command.trim());
     }
-    let parsed = shell::parse_with_mode(command, ctx.lex_mode());
+    let mode = ctx.lex_mode();
+    let piped_stdin = ctx.piped_stdin();
+    let read_input_bytes = ctx.input_bytes;
+    let parsed = shell::parse_for_eval(
+        command,
+        mode,
+        piped_stdin,
+        read_input_bytes,
+        &mut ctx.synthetic_work_bytes,
+        &mut ctx.synthetic_work_count,
+    );
+    ctx.note_parsed(&parsed);
     if parsed.truncated {
         ctx.exhaust();
         return C::new(R3, crate::RiskReason::Unknown, command.trim());
     }
     let result = classify_parsed_ctx(&parsed.commands, command.trim(), ctx);
+    if ctx.is_redirect_scan_exhausted() {
+        return C::new(R0, ReadOnly, "");
+    }
     if result.unknown
         && let Some(hit) = r3_pattern(command, command.trim())
     {
@@ -724,6 +833,9 @@ pub(crate) fn classify_parsed_ctx(
     fallback_subject: &str,
     ctx: &mut ClassifyCtx,
 ) -> C {
+    if ctx.is_redirect_scan_exhausted() {
+        return C::new(R0, ReadOnly, "");
+    }
     if cmds.is_empty() {
         return C::unknown(fallback_subject);
     }
@@ -742,6 +854,9 @@ pub(crate) fn classify_parsed_ctx(
             for (cmd, norm) in cmds.iter().zip(&norms) {
                 let raw = cmd.words.as_slice();
                 let redirects = cmd.redirects.as_slice();
+                if !ctx.charge_redirect_scan(redirects) {
+                    return C::new(R0, ReadOnly, "");
+                }
                 let heredoc_floor = cmd.has_heredoc();
                 if raw.is_empty() && !redirects.is_empty() {
                     // Comando que es solo redirecciones (`> prod.db`): R2 `unknown` como en `main`.
@@ -791,6 +906,9 @@ pub(crate) fn classify_parsed_ctx(
                     };
                 }
                 let c = classify_base_unwrapped(words, redirects, u, &mut env_index, ctx);
+                if ctx.is_redirect_scan_exhausted() {
+                    return C::new(R0, ReadOnly, "");
+                }
                 base = Some(match base {
                     Some(prev) => prev.max(c),
                     None => c,
@@ -812,6 +930,9 @@ pub(crate) fn classify_parsed_ctx(
             let mut exec_env: Option<C> = None;
             for value in exec_env_values(&all_assigns, mode) {
                 let c = opaque_env_value(&value, "", ctx);
+                if ctx.is_redirect_scan_exhausted() {
+                    return C::new(R0, ReadOnly, "");
+                }
                 exec_env = Some(match exec_env {
                     Some(prev) => prev.max(c),
                     None => c,
@@ -834,6 +955,9 @@ pub(crate) fn classify_command_ctx(
     redirects: &[Redirect],
     ctx: &mut ClassifyCtx,
 ) -> C {
+    if !ctx.charge_redirect_scan(redirects) {
+        return C::new(R0, ReadOnly, "");
+    }
     if ctx.is_exhausted() || ctx.depth >= MAX_CLASSIFY_DEPTH {
         ctx.exhaust();
         return C::new(R3, crate::RiskReason::Unknown, words.join(" "));
@@ -890,6 +1014,9 @@ pub(crate) fn classify_command_ctx(
                     };
                 }
                 let c = classify_base_unwrapped(w, redirects, u, &mut env_index, ctx);
+                if ctx.is_redirect_scan_exhausted() {
+                    return C::new(R0, ReadOnly, "");
+                }
                 base = Some(match base {
                     Some(prev) => prev.max(c),
                     None => c,
@@ -909,6 +1036,9 @@ pub(crate) fn classify_command_ctx(
             let mut exec_env: Option<C> = None;
             for value in exec_env_values(&assigns, mode) {
                 let c = opaque_env_value(&value, "", ctx);
+                if ctx.is_redirect_scan_exhausted() {
+                    return C::new(R0, ReadOnly, "");
+                }
                 exec_env = Some(match exec_env {
                     Some(prev) => prev.max(c),
                     None => c,
@@ -924,7 +1054,7 @@ pub(crate) fn classify_command_ctx(
             }
         },
     );
-    if redirects.is_empty() && !ctx.is_exhausted() {
+    if redirects.is_empty() && !ctx.is_exhausted() && !ctx.is_redirect_scan_exhausted() {
         ctx.put_simple(words, &result);
     }
     result
@@ -937,12 +1067,36 @@ fn classify_base_unwrapped(
     env_index: &mut EnvAssignIndex<'_>,
     ctx: &mut ClassifyCtx,
 ) -> C {
+    if !ctx.charge_redirect_scan(redirects) {
+        return C::new(R0, ReadOnly, "");
+    }
     let Some(first) = unwrapped.words.first() else {
         // B3: si se quitó algún envoltorio o palabra clave con piso y no quedó nada, nunca es R0.
+        // T-22c-2b-1 D3 + B2: solo los envoltorios que sin comando arrancan un shell
+        // (`sudo -s|-i|--shell|--login`, `unshare`, `nsenter`) evalúan sus here-strings igual que
+        // `shell_c`; el resto queda como en `main`.
         // Solo palabras clave heredadas (`}`, `done`) o asignaciones puras: R0.
         let original = original_words.join(" ");
         return if unwrapped.has_floor || unwrapped.stripped_wrapper {
-            C::unknown(original)
+            let mut worst = C::unknown(original.clone());
+            if unwrapped.spawns_shell_when_empty {
+                for r in redirects {
+                    if ctx.is_redirect_scan_exhausted() {
+                        return C::new(R0, ReadOnly, "");
+                    }
+                    if r.op == RedirectOp::HereString {
+                        if r.synthetic
+                            && !ctx.charge(r.target.len().saturating_add(SYNTHETIC_EVAL_BASE_COST))
+                        {
+                            return worst.max(C::new(R3, crate::RiskReason::Unknown, original));
+                        }
+                        worst = worst
+                            .max(nested(&r.target, &original, ctx))
+                            .max(opaque(&r.target, &original, ctx));
+                    }
+                }
+            }
+            worst
         } else {
             C::new(R0, ReadOnly, original)
         };
@@ -975,6 +1129,9 @@ fn classify_unwrapped(
     env_index: &mut EnvAssignIndex<'_>,
     ctx: &mut ClassifyCtx,
 ) -> C {
+    if !ctx.charge_redirect_scan(redirects) {
+        return C::new(R0, ReadOnly, "");
+    }
     if first == TRUNCATED_SENTINEL {
         ctx.exhaust();
         return C::new(R3, crate::RiskReason::Unknown, subject);
@@ -1144,7 +1301,7 @@ fn classify_unwrapped(
         "helm" => helm(&args),
         "docker" | "podman" => docker(&args),
         "psql" | "mysql" | "mariadb" | "sqlite3" | "clickhouse-client" => {
-            sql_client(program, &args, redirects, ctx.lex_mode())
+            sql_client(program, &args, redirects, ctx)
         }
         "redis-cli" => redis(&args),
         "curl" => curl(&args),
@@ -1993,6 +2150,26 @@ pub(crate) fn strip_wrappers_detail_readings(
     strip_wrappers_readings(words, false, mode)
 }
 
+fn sudo_flag_spawns_shell(flag: &str) -> bool {
+    if matches!(flag, "--shell" | "--login") {
+        return true;
+    }
+    if flag.starts_with('-') && !flag.starts_with("--") && flag.len() > 1 {
+        for ch in flag[1..].chars() {
+            if matches!(ch, 's' | 'i') {
+                return true;
+            }
+            if matches!(
+                ch,
+                'u' | 'g' | 'C' | 'D' | 'h' | 'p' | 'r' | 't' | 'T' | 'U' | 'R'
+            ) {
+                break;
+            }
+        }
+    }
+    false
+}
+
 fn strip_wrappers_scan(
     words: &[String],
     unwrap_command_lookup: bool,
@@ -2003,6 +2180,7 @@ fn strip_wrappers_scan(
     let mut i = 0;
     let mut has_floor = false;
     let mut stripped_wrapper = false;
+    let mut spawns_shell_when_empty = false;
     let mut saw_abbr_valued = false;
     let mut env_assigns = Vec::new();
     while i < words.len() {
@@ -2071,6 +2249,7 @@ fn strip_wrappers_scan(
                 has_floor = true;
             }
             stripped_wrapper = true;
+            spawns_shell_when_empty = false;
             i = j;
         } else if WRAPPERS.contains(&base) || (base == "env" && i + 1 < words.len()) {
             if stop_before_env_split
@@ -2080,6 +2259,7 @@ fn strip_wrappers_scan(
                 break;
             }
             stripped_wrapper = true;
+            spawns_shell_when_empty = matches!(base, "unshare" | "nsenter");
             if FLOOR_WRAPPERS.contains(&base) || (has_path && base != "env") {
                 has_floor = true;
             }
@@ -2091,6 +2271,9 @@ fn strip_wrappers_scan(
                 if flag == "--" {
                     i += 1;
                     break;
+                }
+                if base == "sudo" && sudo_flag_spawns_shell(flag) {
+                    spawns_shell_when_empty = true;
                 }
                 if base == "env" {
                     // En la lectura literal (como en `main`), `-S`/`--split-string` (o prefijo) no
@@ -2259,6 +2442,7 @@ fn strip_wrappers_scan(
             }
         } else if base == "timeout" {
             stripped_wrapper = true;
+            spawns_shell_when_empty = false;
             if has_path {
                 has_floor = true;
             }
@@ -2292,6 +2476,7 @@ fn strip_wrappers_scan(
         words: &words[i.min(words.len())..],
         has_floor,
         stripped_wrapper,
+        spawns_shell_when_empty,
         saw_abbr_valued,
         env_assigns,
     }
@@ -2378,6 +2563,9 @@ fn opaque(text: &str, subject: &str, ctx: &mut ClassifyCtx) -> C {
         if !quoted.bytes().any(|b| b.is_ascii_alphanumeric()) {
             continue;
         }
+        if ctx.piped_stdin() && !ctx.charge(quoted.len().saturating_add(SYNTHETIC_EVAL_BASE_COST)) {
+            return worst.max(C::new(R3, crate::RiskReason::Unknown, subject));
+        }
         let inner = classify_text_ctx(&quoted, ctx);
         if ctx.is_exhausted() {
             return worst.max(C::new(R3, crate::RiskReason::Unknown, subject));
@@ -2427,15 +2615,8 @@ struct InterpreterFlags {
     long_valued: &'static [&'static str],
 }
 
-pub(crate) fn interpreter_inline_code(program: &str, args: &[&str]) -> Option<String> {
-    let InterpreterFlags {
-        inline_shorts,
-        valued_shorts,
-        attached_shorts,
-        single_char_shorts,
-        long_flags,
-        long_valued,
-    } = match program {
+fn interpreter_flags(program: &str) -> InterpreterFlags {
+    match program {
         "python" | "python3" | "python2" => InterpreterFlags {
             inline_shorts: &['c'],
             valued_shorts: &['W', 'X', 'm'],
@@ -2514,19 +2695,14 @@ pub(crate) fn interpreter_inline_code(program: &str, args: &[&str]) -> Option<St
             long_flags: &[],
             long_valued: &[],
         },
-        "deno" => {
-            if args.first() == Some(&"eval") {
-                return (args.len() > 1).then(|| args[1..].join(" "));
-            }
-            InterpreterFlags {
-                inline_shorts: &['e'],
-                valued_shorts: &[],
-                attached_shorts: &[],
-                single_char_shorts: &[],
-                long_flags: &["--eval"],
-                long_valued: &[],
-            }
-        }
+        "deno" => InterpreterFlags {
+            inline_shorts: &['e'],
+            valued_shorts: &[],
+            attached_shorts: &[],
+            single_char_shorts: &[],
+            long_flags: &["--eval"],
+            long_valued: &[],
+        },
         "pwsh" | "powershell" => InterpreterFlags {
             inline_shorts: &['c'],
             valued_shorts: &['f'],
@@ -2543,7 +2719,21 @@ pub(crate) fn interpreter_inline_code(program: &str, args: &[&str]) -> Option<St
             long_flags: &["--eval", "--print"],
             long_valued: &[],
         },
-    };
+    }
+}
+
+pub(crate) fn interpreter_inline_code(program: &str, args: &[&str]) -> Option<String> {
+    if program == "deno" && args.first() == Some(&"eval") {
+        return (args.len() > 1).then(|| args[1..].join(" "));
+    }
+    let InterpreterFlags {
+        inline_shorts,
+        valued_shorts,
+        attached_shorts,
+        single_char_shorts,
+        long_flags,
+        long_valued,
+    } = interpreter_flags(program);
 
     let mut i = 0;
     while i < args.len() {
@@ -2605,6 +2795,128 @@ pub(crate) fn interpreter_inline_code(program: &str, args: &[&str]) -> Option<St
     None
 }
 
+/// Verdadero si el intérprete lee su programa de la entrada estándar: sin código en línea,
+/// sin `-m` (Python), sin opción de archivo (`-f`/`--file` en PHP/PowerShell) y sin operando
+/// posicional distinto de `-` (T-22c-2b-1 ronda 2 B1 y ronda 3 #2).
+pub(crate) fn interpreter_reads_stdin(program: &str, args: &[&str]) -> bool {
+    if matches!(program, "pwsh" | "powershell") {
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i];
+            if a.eq_ignore_ascii_case("-file")
+                || a.eq_ignore_ascii_case("-f")
+                || a.eq_ignore_ascii_case("-command")
+                || a.eq_ignore_ascii_case("-c")
+                || a.eq_ignore_ascii_case("-encodedcommand")
+                || a.eq_ignore_ascii_case("-e")
+                || a.eq_ignore_ascii_case("-ec")
+            {
+                if let Some(&val) = args.get(i + 1) {
+                    if val != "-" {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if !a.starts_with('-') {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+    if interpreter_inline_code(program, args).is_some() {
+        return false;
+    }
+    if matches!(program, "deno" | "bun") {
+        if args.contains(&"-") {
+            return true;
+        }
+        let mut positionals = Vec::new();
+        let mut after_ddash = false;
+        for &a in args {
+            if !after_ddash && a == "--" {
+                after_ddash = true;
+                continue;
+            }
+            if after_ddash || !a.starts_with('-') {
+                positionals.push(a);
+            }
+        }
+        return positionals.is_empty() || positionals == ["repl"];
+    }
+    let InterpreterFlags {
+        valued_shorts,
+        attached_shorts,
+        single_char_shorts,
+        long_valued,
+        ..
+    } = interpreter_flags(program);
+    let is_python = matches!(program, "python" | "python3" | "python2");
+    let is_php = program == "php";
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a == "--" {
+            return match args.get(i + 1) {
+                None | Some(&"-") => true,
+                Some(_) => false,
+            };
+        }
+        if a == "-" {
+            return true;
+        }
+        if long_valued.contains(&a) {
+            if matches!(a, "--file" | "--process-file") {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--") {
+            if a.starts_with("--file=") || a.starts_with("--process-file=") {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') && a.len() >= 2 {
+            let flags = &a[1..];
+            let mut consumed_next = false;
+            let mut chars = flags.char_indices();
+            while let Some((idx, ch)) = chars.next() {
+                if is_python && ch == 'm' {
+                    return false;
+                }
+                if is_php && matches!(ch, 'f' | 'F') {
+                    return false;
+                }
+                if single_char_shorts.contains(&ch) {
+                    let _ = chars.next();
+                    continue;
+                }
+                if attached_shorts.contains(&ch) {
+                    break;
+                }
+                if valued_shorts.contains(&ch) {
+                    if idx + ch.len_utf8() == flags.len() {
+                        consumed_next = true;
+                    }
+                    break;
+                }
+            }
+            i += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+        // Operando posicional distinto de `-`: es un script o subcomando, la entrada son datos.
+        return false;
+    }
+    true
+}
+
 fn inline_code(
     program: &str,
     args: &[&str],
@@ -2612,15 +2924,31 @@ fn inline_code(
     subject: &str,
     ctx: &mut ClassifyCtx,
 ) -> C {
+    if !ctx.charge_redirect_scan(redirects) {
+        return C::new(R0, ReadOnly, "");
+    }
     let mut worst = match interpreter_inline_code(program, args) {
         Some(code) => opaque(&code, subject, ctx),
         // Un script o un REPL: no se sabe qué corre.
         None => opaque(&args.join(" "), subject, ctx),
     };
-    // D2.2: here-string hacia un intérprete (`python3 <<< "..."`).
+    let reads_stdin = interpreter_reads_stdin(program, args);
+    // D2.2 y T-22c-2b-1 D3 + B1: here-string (sintético solo si el intérprete lee su programa de
+    // stdin; real como en `main`) y cuerpo de here-doc hacia un intérprete.
     for r in redirects {
-        if r.op == RedirectOp::HereString {
+        if ctx.is_redirect_scan_exhausted() {
+            return C::new(R0, ReadOnly, "");
+        }
+        if r.op == RedirectOp::HereString && (!r.synthetic || reads_stdin) {
+            if r.synthetic && !ctx.charge(r.target.len().saturating_add(SYNTHETIC_EVAL_BASE_COST)) {
+                return worst.max(C::new(R3, crate::RiskReason::Unknown, subject));
+            }
             worst = worst.max(opaque(&r.target, subject, ctx));
+        }
+        if let Some(hd) = &r.heredoc
+            && !hd.body.is_empty()
+        {
+            worst = worst.max(opaque(&hd.body, subject, ctx));
         }
     }
     worst
@@ -2651,6 +2979,9 @@ const SSH_VALUED: &[&str] = &[
 /// `ssh host comando...`: se clasifica el comando remoto (también el texto de un here-string o
 /// el cuerpo de un here-doc, que ejecuta el shell remoto); sin comando, sesión interactiva.
 fn ssh(args: &[&str], redirects: &[Redirect], subject: &str, ctx: &mut ClassifyCtx) -> C {
+    if !ctx.charge_redirect_scan(redirects) {
+        return C::new(R0, ReadOnly, "");
+    }
     let mut i = 0;
     while i < args.len() && args[i].starts_with('-') {
         i += if SSH_VALUED.contains(&args[i]) { 2 } else { 1 };
@@ -2662,7 +2993,13 @@ fn ssh(args: &[&str], redirects: &[Redirect], subject: &str, ctx: &mut ClassifyC
         _ => C::unknown(subject),
     };
     for r in redirects {
+        if ctx.is_redirect_scan_exhausted() {
+            return C::new(R0, ReadOnly, "");
+        }
         if r.op == RedirectOp::HereString {
+            if r.synthetic && !ctx.charge(r.target.len().saturating_add(SYNTHETIC_EVAL_BASE_COST)) {
+                return worst.max(C::new(R3, crate::RiskReason::Unknown, subject));
+            }
             worst = worst.max(nested(&r.target, subject, ctx).max(C::new(R2, ProdChange, subject)));
         }
         if let Some(hd) = &r.heredoc
@@ -2684,6 +3021,9 @@ fn nested_with_redirects(
     subject: &str,
     ctx: &mut ClassifyCtx,
 ) -> C {
+    if !ctx.charge_redirect_scan(inherited_redirects) {
+        return C::new(R0, ReadOnly, "");
+    }
     if ctx.is_exhausted() || ctx.depth >= MAX_CLASSIFY_DEPTH {
         ctx.exhaust();
         return C::new(R3, crate::RiskReason::Unknown, subject);
@@ -2694,12 +3034,32 @@ fn nested_with_redirects(
     {
         return fill_subject(cached, subject);
     }
-    let mut parsed = shell::parse_with_mode(src, ctx.lex_mode());
+    let mode = ctx.lex_mode();
+    let piped_stdin = ctx.piped_stdin();
+    let read_input_bytes = ctx.input_bytes;
+    let mut parsed = shell::parse_for_eval(
+        src,
+        mode,
+        piped_stdin,
+        read_input_bytes,
+        &mut ctx.synthetic_work_bytes,
+        &mut ctx.synthetic_work_count,
+    );
+    ctx.note_parsed(&parsed);
     if parsed.truncated {
         ctx.exhaust();
         return C::new(R3, crate::RiskReason::Unknown, subject);
     }
     if !inherited_redirects.is_empty() {
+        if shell::inherited_redirects_exceed_cap(
+            parsed.commands.len(),
+            inherited_redirects,
+            ctx.input_bytes,
+            &mut ctx.inherited_redirect_bytes,
+        ) {
+            ctx.exhaust();
+            return C::new(R3, crate::RiskReason::Unknown, subject);
+        }
         if parsed.commands.is_empty() {
             parsed.commands.push(SimpleCommand {
                 words: Vec::new(),
@@ -2714,7 +3074,7 @@ fn nested_with_redirects(
         }
     }
     let res = classify_parsed_ctx(&parsed.commands, "", ctx);
-    if inherited_redirects.is_empty() && !ctx.is_exhausted() {
+    if inherited_redirects.is_empty() && !ctx.is_exhausted() && !ctx.is_redirect_scan_exhausted() {
         ctx.put_nested(src, &res);
     }
     fill_subject(res, subject)
@@ -2723,6 +3083,9 @@ fn nested_with_redirects(
 /// `sh -c`, también dentro de un grupo de opciones cortas (`-lc`, `-ec`, `-xc`) y con `--`
 /// antes del comando (D3).
 fn shell_c(args: &[&str], redirects: &[Redirect], subject: &str, ctx: &mut ClassifyCtx) -> C {
+    if !ctx.charge_redirect_scan(redirects) {
+        return C::new(R0, ReadOnly, "");
+    }
     let with_c = args.iter().position(|a| {
         a.starts_with('-') && !a.starts_with("--") && a[1..].chars().any(|c| c == 'c')
     });
@@ -2734,10 +3097,18 @@ fn shell_c(args: &[&str], redirects: &[Redirect], subject: &str, ctx: &mut Class
         // Un script o un shell interactivo: no se sabe qué corre.
         None => opaque(&args.join(" "), subject, ctx),
     };
-    // D2.2: here-string hacia un shell (`bash <<< "..."`).
+    // D2.2 y T-22c-2b-1 D3: here-string (real o sintético) hacia un shell (`bash <<< "..."`).
     for r in redirects {
+        if ctx.is_redirect_scan_exhausted() {
+            return C::new(R0, ReadOnly, "");
+        }
         if r.op == RedirectOp::HereString {
-            worst = worst.max(opaque(&r.target, subject, ctx));
+            if r.synthetic && !ctx.charge(r.target.len().saturating_add(SYNTHETIC_EVAL_BASE_COST)) {
+                return worst.max(C::new(R3, crate::RiskReason::Unknown, subject));
+            }
+            worst = worst
+                .max(nested(&r.target, subject, ctx))
+                .max(opaque(&r.target, subject, ctx));
         }
     }
     worst
@@ -3513,7 +3884,40 @@ fn sql_text(args: &[&str]) -> Option<String> {
     None
 }
 
-fn sql_client(program: &str, args: &[&str], redirects: &[Redirect], mode: LexMode) -> Rule {
+fn classify_sql_text(raw_sql: &str) -> (ak_domain::RiskClass, crate::RiskReason) {
+    let sql = raw_sql.to_ascii_uppercase();
+    let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    let has = |needle: &str| sql.contains(needle);
+    if has("DROP ") || has("TRUNCATE") || has("DELETE FROM") || has("DELETE ") {
+        (R3, DataDestruction)
+    } else if has("GRANT ")
+        || has("REVOKE ")
+        || has("CREATE USER")
+        || has("CREATE ROLE")
+        || has("ALTER ROLE")
+        || has("ALTER USER")
+        || has("PASSWORD")
+    {
+        (R3, Iam)
+    } else if [
+        "SELECT", "SHOW", "EXPLAIN", "\\D", "\\L", "DESCRIBE", "WITH",
+    ]
+    .iter()
+    .any(|p| sql.trim_start().starts_with(p))
+        && !has("INSERT")
+        && !has("UPDATE ")
+    {
+        (R0, ReadOnly)
+    } else {
+        (R2, ProdChange)
+    }
+}
+
+fn sql_client(program: &str, args: &[&str], redirects: &[Redirect], ctx: &mut ClassifyCtx) -> Rule {
+    if !ctx.charge_redirect_scan(redirects) {
+        return Some((R0, ReadOnly));
+    }
+    let mode = ctx.lex_mode();
     let file = args
         .windows(2)
         .find(|w| matches!(w[0], "-f" | "--file" | "-source"))
@@ -3525,60 +3929,60 @@ fn sql_client(program: &str, args: &[&str], redirects: &[Redirect], mode: LexMod
             .any(|w| file.contains(w))
             .then_some((R3, DataDestruction));
     }
-    let here = match mode {
-        // A.3: en modo heredado `<<<` queda como palabra en `args` y `redirects` está vacío.
-        LexMode::Legacy => args
-            .iter()
-            .position(|a| *a == "<<<")
-            .and_then(|i| args.get(i + 1))
-            .map(|s| (*s).to_owned()),
-        // D2.1: here-string hacia un cliente SQL (`psql <<< 'DROP TABLE users'`, pegado o separado).
-        LexMode::New => {
-            let here_strings: Vec<&str> = redirects
-                .iter()
-                .filter(|r| r.op == RedirectOp::HereString)
-                .map(|r| r.target.as_str())
-                .collect();
-            (!here_strings.is_empty()).then(|| here_strings.join(" "))
-        }
-    };
     let positional_sql = if program == "sqlite3" {
         let pos = positionals(args, &["-cmd", "-separator"]);
         (pos.len() > 1).then(|| pos[1..].join(" "))
     } else {
         None
     };
-    let sql = sql_text(args)
-        .or(here)
-        .or(positional_sql)?
-        .to_ascii_uppercase();
-    let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
-    let has = |needle: &str| sql.contains(needle);
-    Some(
-        if has("DROP ") || has("TRUNCATE") || has("DELETE FROM") || has("DELETE ") {
-            (R3, DataDestruction)
-        } else if has("GRANT ")
-            || has("REVOKE ")
-            || has("CREATE USER")
-            || has("CREATE ROLE")
-            || has("ALTER ROLE")
-            || has("ALTER USER")
-            || has("PASSWORD")
-        {
-            (R3, Iam)
-        } else if [
-            "SELECT", "SHOW", "EXPLAIN", "\\D", "\\L", "DESCRIBE", "WITH",
-        ]
-        .iter()
-        .any(|p| sql.trim_start().starts_with(p))
-            && !has("INSERT")
-            && !has("UPDATE ")
-        {
-            (R0, ReadOnly)
-        } else {
-            (R2, ProdChange)
-        },
-    )
+    match mode {
+        // A.3: en modo heredado `<<<` queda como palabra en `args` y `redirects` está vacío.
+        LexMode::Legacy => {
+            let here = args
+                .iter()
+                .position(|a| *a == "<<<")
+                .and_then(|i| args.get(i + 1))
+                .map(|s| (*s).to_owned());
+            let sql = sql_text(args).or(here).or(positional_sql)?;
+            Some(classify_sql_text(&sql))
+        }
+        // D2.1 y T-22c-2b-1 D3: en `New` se evalúan todas las fuentes presentes (`-c`/`-e`,
+        // here-strings reales, cuerpos de here-doc y SQL posicional) y vale la peor. Los
+        // here-strings sintéticos se ignoran para no alterar `echo 'SELECT 1' | psql`.
+        LexMode::New => {
+            let mut worst: Rule = None;
+            let mut consider = |raw: &str| {
+                let candidate = classify_sql_text(raw);
+                worst = Some(match worst {
+                    Some(prev) if candidate.0 > prev.0 => candidate,
+                    Some(prev) => prev,
+                    None => candidate,
+                });
+            };
+            if let Some(text) = sql_text(args) {
+                consider(&text);
+            }
+            let mut real_here_strings: Vec<&str> = Vec::new();
+            for r in redirects {
+                if r.op == RedirectOp::HereString && !r.synthetic {
+                    consider(&r.target);
+                    real_here_strings.push(&r.target);
+                }
+                if let Some(hd) = &r.heredoc
+                    && !hd.body.is_empty()
+                {
+                    consider(&hd.body);
+                }
+            }
+            if real_here_strings.len() >= 2 {
+                consider(&real_here_strings.join(" "));
+            }
+            if let Some(pos_sql) = positional_sql {
+                consider(&pos_sql);
+            }
+            worst
+        }
+    }
 }
 
 fn redis(args: &[&str]) -> Rule {
@@ -3696,6 +4100,9 @@ fn rm(args: &[&str]) -> Rule {
 }
 
 fn find(args: &[&str], redirects: &[Redirect], subject: &str, ctx: &mut ClassifyCtx) -> C {
+    if !ctx.charge_redirect_scan(redirects) {
+        return C::new(R0, ReadOnly, "");
+    }
     let roots: Vec<&str> = args
         .iter()
         .take_while(|a| !a.starts_with('-') && **a != "(" && **a != "!")
@@ -3732,6 +4139,9 @@ fn find(args: &[&str], redirects: &[Redirect], subject: &str, ctx: &mut Classify
 
 /// Un comando ya partido en palabras (sin volver a unir y perder las comillas).
 fn words_of(words: &[&str], redirects: &[Redirect], ctx: &mut ClassifyCtx) -> C {
+    if !ctx.charge_redirect_scan(redirects) {
+        return C::new(R0, ReadOnly, "");
+    }
     let owned: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
     classify_command_ctx(&owned, redirects, ctx)
 }
@@ -4029,6 +4439,9 @@ fn container_command(
     subject: &str,
     ctx: &mut ClassifyCtx,
 ) -> C {
+    if !ctx.charge_redirect_scan(redirects) {
+        return C::new(R0, ReadOnly, "");
+    }
     let sub_at = args
         .iter()
         .position(|a| matches!(*a, "run" | "exec" | "create"))
@@ -4078,6 +4491,9 @@ fn container_command(
         return worst.max(C::unknown(subject));
     } else {
         worst = worst.max(words_of(&command, redirects, ctx));
+        if ctx.is_redirect_scan_exhausted() {
+            return C::new(R0, ReadOnly, "");
+        }
         if sub != "exec" {
             let image = target.rsplit('/').next().unwrap_or(target);
             let image = image.split([':', '@']).next().unwrap_or(image);
@@ -4364,5 +4780,81 @@ mod tests {
             interpreter_inline_code("perl", &["-x", "-e", "print 1"]),
             Some("print 1".to_owned())
         );
+    }
+
+    #[test]
+    fn interpreter_reads_stdin_distinguishes_code_from_data() {
+        assert!(interpreter_reads_stdin("python3", &[]));
+        assert!(interpreter_reads_stdin("python3", &["-"]));
+        assert!(interpreter_reads_stdin("python3", &["-u"]));
+        assert!(interpreter_reads_stdin("python3", &["-i"]));
+        assert!(interpreter_reads_stdin("python3", &["-W", "ignore"]));
+        assert!(!interpreter_reads_stdin("python3", &["-m", "json.tool"]));
+        assert!(!interpreter_reads_stdin("python3", &["-um", "json.tool"]));
+        assert!(!interpreter_reads_stdin("python3", &["-c", "print(1)"]));
+        assert!(!interpreter_reads_stdin("python3", &["scripts/leer.py"]));
+        assert!(!interpreter_reads_stdin(
+            "node",
+            &["-e", "process.stdin.pipe(process.stdout)"]
+        ));
+        assert!(!interpreter_reads_stdin("node", &["scripts/leer.js"]));
+        assert!(interpreter_reads_stdin("node", &["-r", "dotenv/config"]));
+        assert!(!interpreter_reads_stdin("ruby", &["script.rb"]));
+        assert!(!interpreter_reads_stdin("perl", &["-ne", "print"]));
+        assert!(interpreter_reads_stdin("ruby", &[]));
+
+        // T-22c-2b-1 ronda 3: deno, bun, pwsh y powershell.
+        assert!(interpreter_reads_stdin("deno", &[]));
+        assert!(interpreter_reads_stdin("deno", &["repl"]));
+        assert!(interpreter_reads_stdin("deno", &["run", "-"]));
+        assert!(interpreter_reads_stdin("deno", &["run", "-A", "-"]));
+        assert!(!interpreter_reads_stdin("deno", &["run", "leer.ts"]));
+        assert!(!interpreter_reads_stdin(
+            "deno",
+            &["eval", "console.log(1)"]
+        ));
+
+        assert!(interpreter_reads_stdin("bun", &[]));
+        assert!(interpreter_reads_stdin("bun", &["-"]));
+        assert!(interpreter_reads_stdin("bun", &["repl"]));
+        assert!(interpreter_reads_stdin("bun", &["run", "-"]));
+        assert!(!interpreter_reads_stdin("bun", &["run", "leer.ts"]));
+        assert!(!interpreter_reads_stdin("bun", &["-e", "console.log(1)"]));
+
+        for ps in ["pwsh", "powershell"] {
+            assert!(interpreter_reads_stdin(ps, &[]));
+            assert!(interpreter_reads_stdin(ps, &["-NoProfile"]));
+            assert!(interpreter_reads_stdin(ps, &["-NonInteractive"]));
+            assert!(interpreter_reads_stdin(ps, &["-Command", "-"]));
+            assert!(interpreter_reads_stdin(ps, &["-c", "-"]));
+            assert!(interpreter_reads_stdin(ps, &["-File", "-"]));
+            assert!(interpreter_reads_stdin(ps, &["-f", "-"]));
+            assert!(interpreter_reads_stdin(
+                ps,
+                &["-NoProfile", "-Command", "-"]
+            ));
+            assert!(!interpreter_reads_stdin(ps, &["-File", "leer.ps1"]));
+            assert!(!interpreter_reads_stdin(ps, &["-FILE", "leer.ps1"]));
+            assert!(!interpreter_reads_stdin(ps, &["-f", "leer.ps1"]));
+            assert!(!interpreter_reads_stdin(ps, &["-Command", "Get-Date"]));
+            assert!(!interpreter_reads_stdin(ps, &["-c", "Get-Date"]));
+            assert!(!interpreter_reads_stdin(ps, &["-EncodedCommand", "SQB="]));
+            assert!(!interpreter_reads_stdin(ps, &["-e", "SQB="]));
+            assert!(!interpreter_reads_stdin(ps, &["-ec", "SQB="]));
+            assert!(!interpreter_reads_stdin(ps, &["leer.ps1"]));
+        }
+    }
+
+    #[test]
+    fn sudo_flag_spawns_shell_handles_short_and_long_flags() {
+        assert!(sudo_flag_spawns_shell("-s"));
+        assert!(sudo_flag_spawns_shell("-i"));
+        assert!(sudo_flag_spawns_shell("-Es"));
+        assert!(sudo_flag_spawns_shell("--shell"));
+        assert!(sudo_flag_spawns_shell("--login"));
+        assert!(!sudo_flag_spawns_shell("-u"));
+        assert!(!sudo_flag_spawns_shell("-us"));
+        assert!(!sudo_flag_spawns_shell("-ui"));
+        assert!(!sudo_flag_spawns_shell("-E"));
     }
 }
