@@ -176,7 +176,7 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 - **RH-09 · `AK_SANDBOX` obligatoria, sin valor por defecto.** Toca `crates/ak-worker/src/config.rs` (hoy `None | Some("host")` en la línea 440), las recetas que lanzan el worker y el README. Aceptación: el worker no arranca sin la variable (test en `config.rs`, como el de `AK_ENV`). Tamaño S. **Hecha el 2026-12-18** (T-01 del plan, merge `08f7261`): también la exigen los perfiles de evals.
 - **RH-10 · Test negativo del perfil seccomp.** Toca `crates/supervisor/tests/` (test `#[ignore]` con Docker). Aceptación: dentro de un contenedor lanzado con el perfil, `ptrace`, `process_vm_readv` y `pidfd_getfd` devuelven EPERM y `/proc/self/status` muestra `Seccomp: 2`; entra en `just test-sandbox`. Si el filtro de seguridad vuelve a impedir que un agente lo escriba, la tarea termina dejando el comando exacto para que Mikel lo corra a mano. Tamaño S.
 - **RH-11 · Lista de repos permitidos en el ingress de GitHub.** Toca `crates/ingress/src/config.rs` y el normalizador de GitHub. Aceptación: con la lista definida, un webhook firmado de un repo que no está en ella responde sin crear evento (test en `crates/ingress/tests/`); con el secreto puesto y la lista vacía, el server no arranca. Tamaño S.
-- **RH-12 · Telegram: hora "no antes de" y máximo de reintentos por evento.** Toca `crates/channels-telegram/src/`. Aceptación: un 429 con `retry_after` mayor que 300 s no se reintenta en cada vuelta del poll sino cuando vence; un 5xx persistente en un chat no traba los avisos siguientes; ningún bloqueo dentro del poll supera un minuto. Tests con el Telegram falso. Tamaño S.
+- **RH-12 · Telegram: hora "no antes de" y máximo de reintentos por evento.** Toca `crates/channels-telegram/src/`. Aceptación: un 429 con `retry_after` mayor que 300 s no se reintenta en cada vuelta del poll sino cuando vence; un 5xx persistente en un chat no traba los avisos siguientes; ningún bloqueo dentro del poll supera un minuto. Tests con el Telegram falso. Tamaño S. **Hecha el 2026-12-24 (T-24, merge `b982f6f`).**
 - **RH-13 · Versiones: actualizar, una sola versión del compilador y proxy de egress fijado (PR protegido).** Toca `infra/versions.toml`, `infra/egress/Dockerfile`, `.github/CODEOWNERS` y, si cambian precios, `policies/prices.toml`. Aceptación: versiones a la última estable con sus sha256 (Terraform se queda en 1.5.7); `rust-builder-image` usa la misma versión que CI y el host (1.92); el digest de Alpine y la versión de tinyproxy viven en `versions.toml`; `infra/egress/` queda cubierto por CODEOWNERS; `policies/prices.toml` se contrasta con la página oficial y con el estado de Haiku 4.5; `just sandbox-verify` y `just test-sandbox` pasan. Tamaño M.
 
 ### Antes del gate
@@ -1129,9 +1129,9 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 #### H11 · Umbrales de cuota y Telegram — MIKEL
 
 - **Qué era:** los umbrales de aviso y de reserva de la cuota de la suscripción, y configurar los avisos por Telegram.
-- **Verificado:** no existe `policies/quota.toml`, así que valen los umbrales del código. `ak-telegram` está en `main`; los defectos de reintentos de QA siguen abiertos (`crates/channels-telegram/src/bot.rs`: `MAX_RETRY_AFTER` de 300 s, sin hora "no antes de").
+- **Verificado:** no existe `policies/quota.toml`, así que valen los umbrales del código. `ak-telegram` está en `main`; los defectos de reintentos de QA quedaron resueltos el 2026-12-24 (T-24, merge `b982f6f`): hora "no antes de" con techo de una hora ante un 429, chats independientes con cinco intentos por aviso y chat (después ese chat se pierde ese aviso; decisión del coordinador, vetable), y ningún bloqueo del sondeo por encima del minuto.
 - **Resolución:** se arranca con los umbrales por defecto y se ajustan con la primera semana real. Crear el bot es de Mikel (punto 5 de la sección 1). Bloquea la corrida sostenida.
-- **Tarea:** RH-12.
+- **Tarea:** RH-12 (hecha: T-24). Queda M-05, de Mikel.
 
 #### H12 · Salida `needs_human` — DECIDIDO
 
