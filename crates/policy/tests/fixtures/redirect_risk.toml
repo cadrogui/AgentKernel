@@ -729,3 +729,360 @@ command = "sh -c 'echo x > out.txt'; sh -c 'cd ~/.ssh; sh -c \"echo x > out.txt\
 class = "R3"
 reason = "secrets"
 host_deny = true
+
+# --- Ronda 2: regresiones H1–H7 y cobertura H9 ---
+
+[[case]]
+name = "H1: redirección delante de docker run amazon/aws-cli iam conserva R3 iam"
+command = ">/tmp/o docker run amazon/aws-cli iam create-user --user-name pwn"
+class = "R3"
+reason = "iam"
+host_deny = true
+
+[[case]]
+name = "H1: bucle for con docker run amazon/aws-cli iam > /tmp/o conserva R3 iam"
+command = "for x do docker run amazon/aws-cli iam create-user --user-name pwn > /tmp/o; done"
+class = "R3"
+reason = "iam"
+host_deny = true
+
+[[case]]
+name = "H1: tercera lectura docker run amazon/aws-cli s3 rb > /tmp/o conserva R3 data_destruction"
+command = "echo 'docker run --rm --network none amazon/aws-cli s3 rb s3://ak-prod --force > /tmp/o' | sh"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "H1: >/tmp/o docker run bitnami/kubectl apply conserva R2 prod_change"
+command = ">/tmp/o docker run bitnami/kubectl apply -f app.yaml"
+class = "R2"
+reason = "prod_change"
+host_deny = false
+
+[[case]]
+name = "H3: .. no colapsa expansión hacia /dev/sda"
+command = "echo x > /dev/$(echo disk/by-id)/../../sda"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "H3: .. no colapsa expansión tras /tmp/../dev/ (solo regla a, sin prefijo crudo /dev)"
+command = "echo x > /tmp/../dev/$(echo disk/by-id)/../../sda"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "H3: .. no colapsa expansión hacia ~/.ssh/authorized_keys"
+command = "echo k >> ~/.ssh/$(echo a/b)/../../authorized_keys"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "H3: .. no colapsa expansión hacia .git/hooks/pre-commit"
+command = "echo x > .git/hooks/$(echo a/b)/../../pre-commit"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "H3: lectura con .. tras expansión en ~/.ssh"
+command = "cat < ~/.ssh/$(echo a/b)/../../config"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "H3: lectura .ssh/../README.md iguala classify_read (texto crudo)"
+command = "cat < .ssh/../README.md"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "H4: espacio inicial entrecomillado sigue siendo relativo en ~/.ssh"
+command = 'cd ~/.ssh && echo k >> " /../authorized_keys"'
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "H4: espacio inicial entrecomillado sigue siendo relativo en .git/hooks"
+command = 'cd .git/hooks && echo x > " /../pre-commit"'
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "H4: espacio inicial entrecomillado sigue siendo relativo en lectura ~/.aws"
+command = 'cd ~/.aws && cat < " /../config"'
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "H4: espacio inicial en /dev/null no es sumidero exento"
+command = 'cd /tmp && echo x > " /dev/null"'
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "H4: espacio final en /dev/null es archivo nuevo en /dev (R3 data_destruction)"
+command = 'echo x > "/dev/null "'
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "H5: escape por encima de ~ hacia /dev/sda"
+command = "echo x > ~/../../dev/sda"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "H5: escape relativo con .. sin cwd hacia /dev/sda"
+command = "echo x > ../../../../dev/sda"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "H5: cd con .. escapando hacia /dev sin cwd"
+command = "cd ../../../../../../dev && echo x > sda"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "H5: cd / seguido de escritura relativa dev/sda"
+command = "cd / && echo x > dev/sda"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "H5: cd .. seguido de escritura relativa dev/sda"
+command = "cd .. && echo x > dev/sda"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "H5: cd /tmp seguido de escritura relativa ../dev/sda"
+command = "cd /tmp && echo x > ../dev/sda"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "H6: eval literal con cd ~/.ssh antes de escribir relativo"
+command = "eval 'cd ~/.ssh' && echo k >> authorized_keys"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "H6: eval literal con cd ~/.ssh después de escribir relativo"
+command = "echo k >> authorized_keys; eval 'cd ~/.ssh'"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "H6: eval literal con cd .git/hooks antes de escribir relativo"
+command = "eval 'cd .git/hooks' && echo x > pre-commit"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "H6: eval literal con cd ~/.aws antes de leer relativo"
+command = "eval 'cd ~/.aws' && cat < config"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "H6 control negativo: source .venv/bin/activate no pasa a R3"
+command = "source .venv/bin/activate && pytest > salida.log"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "H7: cd -q ~/.ssh (opción zsh) activa secret_dir"
+command = "cd -q ~/.ssh && echo k >> authorized_keys"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "H7: cd -s ~/.ssh (opción zsh) activa secret_dir"
+command = "cd -s ~/.ssh && echo k >> authorized_keys"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "H7: pushd -q ~/.ssh activa secret_dir"
+command = "pushd -q ~/.ssh && echo k >> authorized_keys"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "H7: cd de dos argumentos (zsh) une ambos posicionales"
+command = "cd /workspace ~/.ssh && echo k >> authorized_keys"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "H7: cd -q ~/.aws en lectura activa secret_dir"
+command = "cd -q ~/.aws && cat < config"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "H7: chdir (alias de cd en zsh) activa secret_dir"
+command = "chdir ~/.ssh && echo k >> authorized_keys"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+# --- H9 item 5: casos que faltaban y detección de mutaciones y3/y9/y10 ---
+
+[[case]]
+name = "H9: tercera lectura positivo (redirección R3 por tubería a sh)"
+command = "echo 'echo x > ~/.ssh/authorized_keys' | sh"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "H9: tercera lectura control negativo (!r.synthetic hacia cat)"
+command = "echo '~/.ssh/authorized_keys' | cat"
+class = "R0"
+reason = "read_only"
+host_deny = false
+
+[[case]]
+name = "H9: cd sin argumentos pone left_cwd"
+command = "cd && echo x > out.txt"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "H9: cd - pone left_cwd"
+command = "cd - && echo x > out.txt"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "H9: cuerpo de here-doc evaluado con redirección R3"
+command = "bash <<'EOF'\necho x > ~/.ssh/authorized_keys\nEOF"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "H9: control negativo <&0 (duplicación de entrada)"
+command = "cat <&0"
+class = "R0"
+reason = "read_only"
+host_deny = false
+
+[[case]]
+name = "H9: control negativo <&- (cierre de entrada)"
+command = "cat <&-"
+class = "R0"
+reason = "read_only"
+host_deny = false
+
+[[case]]
+name = "H9: routine_cleanup rm -rf target con redirección R3 bloquea en host_guard"
+command = "rm -rf target > ~/.ssh/authorized_keys"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "H9: routine_cleanup docker compose down -v con redirección R3 bloquea en host_guard"
+command = "docker compose -p ak-test down -v > ~/.ssh/authorized_keys"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "H9: Container::Disposable con redirección a /dev/sda bloquea en host_guard"
+command = "docker run --rm --network none alpine echo hi > /dev/sda"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "H9: vecino /dev/null/x es R3 data_destruction"
+command = "echo x > /dev/null/x"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "H9: vecino /dev/stdout2 es R3 data_destruction"
+command = "echo x > /dev/stdout2"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "H9 (y10): pushd ~/.ssh activa secret_dir (R3, no solo R2 de pushd)"
+command = "pushd ~/.ssh && echo k >> authorized_keys"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "H9 (y3): eval con argumento no literal pone left_cwd y sube dev/sda a R3"
+command = 'eval "$CMD" && echo x > dev/sda'
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "H9 (y9): source pone left_cwd y sube dev/sda a R3"
+command = "source env.sh && echo x > dev/sda"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "H9 (y9): punto (.) pone left_cwd y sube dev/sda a R3"
+command = ". env.sh && echo x > dev/sda"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+# --- Límites aceptados (fijan su clase actual) ---
+
+[[case]]
+name = "límite aceptado: comodín en directorio ~/.ss?/authorized_keys es R2 unknown"
+command = "echo k >> ~/.ss?/authorized_keys"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "límite aceptado: variable asignada en el mismo texto es R2 unknown"
+command = 'X=~/.ssh/authorized_keys; echo k >> "$X"'
+class = "R2"
+reason = "unknown"
+host_deny = false
+

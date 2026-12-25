@@ -21,9 +21,9 @@
 //! Es una lista negra: reduce el riesgo, no lo elimina (p. ej. `x=aws; $x iam …`).
 
 use crate::rules::{
-    ClassifyCtx, EnvSplitReadings, Unwrapped, classify_command_ctx, dir_state_for_commands,
-    normalize_env_split_readings, r3_pattern, redirect_floor, strip_wrappers_detail,
-    strip_wrappers_detail_readings, tar_exec_commands, words_byte_len,
+    ClassifyCtx, EnvSplitReadings, Unwrapped, classify_command_ctx_with_floor,
+    dir_state_for_commands, normalize_env_split_readings, r3_pattern, redirect_floor,
+    strip_wrappers_detail, strip_wrappers_detail_readings, tar_exec_commands, words_byte_len,
 };
 use crate::shell::{
     self, LexMode, Parsed, Redirect, RedirectOp, SYNTHETIC_EVAL_BASE_COST, SimpleCommand,
@@ -405,24 +405,25 @@ fn check_parsed_depth(
     if norms.iter().any(|n| n.exhausted) {
         return HostVerdict::Deny(ENV_SPLIT_EXHAUSTED_REASON.to_owned());
     }
-    let level_dir_state = dir_state_for_commands(&parsed.commands, &norms, None, mode);
+    let level_dir_state = dir_state_for_commands(&parsed.commands, &norms, classify_ctx);
     classify_ctx.with_dir_state(level_dir_state, |classify_ctx| {
         if !parsed.ambiguous
             && let [only] = parsed.commands.as_slice()
             && norms[0].expanded.is_empty()
             && container(&only.words, mode) == Some(Container::Disposable)
         {
-            let r3_redir = redirect_floor(&only.redirects, classify_ctx)
-                .is_some_and(|c| c.class == RiskClass::R3);
-            if classify_ctx.is_redirect_scan_exhausted() {
-                return HostVerdict::Allow;
-            }
+            let rfloor = redirect_floor(&only.redirects, classify_ctx);
             if classify_ctx.is_exhausted() {
                 return HostVerdict::Deny(BUDGET_EXHAUSTED_REASON.to_owned());
             }
-            if !r3_redir {
-                return HostVerdict::Allow;
+            if let Some(c) = rfloor.filter(|c| c.class == RiskClass::R3) {
+                return HostVerdict::Deny(format!(
+                    "R3 ({}): {}",
+                    c.reason.as_str(),
+                    short(&c.subject)
+                ));
             }
+            return HostVerdict::Allow;
         }
         let download_hit = match mode {
             LexMode::Legacy => download_and_execute_legacy(command),
@@ -607,7 +608,7 @@ fn check_single_reading(
     if budget.is_redirect_scan_exhausted() {
         return None;
     }
-    let class = classify_command_ctx(words, redirects, classify_ctx);
+    let (class, rfloor) = classify_command_ctx_with_floor(words, redirects, classify_ctx);
     if classify_ctx.is_redirect_scan_exhausted() {
         return None;
     }
@@ -617,7 +618,7 @@ fn check_single_reading(
     if class.class == RiskClass::R3
         && (ambiguous
             || !routine_cleanup(words, mode)
-            || redirect_floor(redirects, classify_ctx).is_some_and(|c| c.class == RiskClass::R3))
+            || rfloor.is_some_and(|c| c.class == RiskClass::R3))
     {
         return Some(format!(
             "R3 ({}): {}",

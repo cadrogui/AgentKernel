@@ -556,7 +556,7 @@ impl ClassifyCtx {
             piped_base_only: false,
             in_exact_only: false,
             saw_piped_producer: false,
-            cwd: cwd.map(str::to_owned),
+            cwd: tools::normalize_cwd(cwd),
             dir_state: DirState::default(),
             input_bytes,
             inherited_redirect_bytes: 0,
@@ -958,76 +958,105 @@ fn fill_subject(mut c: C, subject: &str) -> C {
     c
 }
 
-/// Estado de directorio producido por un comando simple ya desenvuelto (T-22c-2b-3b-1 §4).
-fn dir_state_for_unwrapped(unwrapped: &[String], cwd: Option<&str>) -> DirState {
+/// Estado de directorio producido por los argumentos de `cd`/`pushd`/`chdir` (H7): antes de `--`,
+/// todo argumento `-…` de largo > 1 es opción; se unen todos los posicionales.
+fn dir_state_for_cd_args(args: &[String], cwd: Option<&str>) -> DirState {
+    let mut stop_opts = false;
+    let mut state = DirState {
+        left_cwd: true,
+        secret_dir: false,
+        hook_dir: false,
+    };
+    for arg in args {
+        let a = arg.as_str();
+        if !stop_opts {
+            if a == "--" {
+                stop_opts = true;
+                continue;
+            }
+            if a.starts_with('-') && a.len() > 1 {
+                continue;
+            }
+        }
+        state = state.union(tools::classify_dir_change(a, cwd));
+    }
+    state
+}
+
+/// Estado de directorio producido por un comando simple ya desenvuelto (T-22c-2b-3b-1 §4, H6, H7).
+fn dir_state_for_unwrapped(unwrapped: &[String], ctx: &mut ClassifyCtx, depth: usize) -> DirState {
     let Some(first) = unwrapped.first() else {
         return DirState::default();
     };
     let program = first.rsplit('/').next().unwrap_or(first.as_str());
-    match program {
+    let cwd = ctx.cwd();
+    let mut state = match program {
         "cd" | "pushd" => {
-            let mut stop_opts = false;
-            let mut target: Option<&str> = None;
-            for arg in &unwrapped[1..] {
-                let a = arg.as_str();
-                if !stop_opts {
-                    if a == "--" {
-                        stop_opts = true;
-                        continue;
-                    }
-                    if a.starts_with('-')
-                        && a.len() > 1
-                        && a[1..]
-                            .bytes()
-                            .all(|b| matches!(b, b'L' | b'P' | b'e' | b'@' | b'n'))
-                    {
-                        continue;
-                    }
-                }
-                target = Some(a);
-                break;
-            }
-            match target {
-                Some(dir) => tools::classify_dir_change(dir, cwd),
-                None => DirState {
-                    left_cwd: true,
-                    secret_dir: false,
-                    hook_dir: false,
-                },
-            }
+            let args = &unwrapped[1..];
+            dir_state_for_cd_args(args, cwd)
         }
+        "chdir" => dir_state_for_cd_args(&unwrapped[1..], cwd),
         "popd" | "eval" | "source" | "." => DirState {
             left_cwd: true,
             secret_dir: false,
             hook_dir: false,
         },
         _ => DirState::default(),
+    };
+    if program == "eval" && depth < MAX_CLASSIFY_DEPTH {
+        let eval_args = match unwrapped.get(1).map(String::as_str) {
+            Some("--") => &unwrapped[2..],
+            _ => &unwrapped[1..],
+        };
+        let repeated_eval = eval_args.len() >= MAX_CLASSIFY_DEPTH
+            && eval_args[..MAX_CLASSIFY_DEPTH].iter().all(|a| a == "eval");
+        if !eval_args.is_empty() && !repeated_eval {
+            let approx_len = words_byte_len(eval_args);
+            if ctx.charge(CALL_WORK_COST.saturating_add(approx_len)) {
+                let text = eval_args.join(" ");
+                let mode = ctx.lex_mode();
+                let parsed = shell::parse_with_mode(&text, mode);
+                if !parsed.truncated {
+                    for cmd in &parsed.commands {
+                        if state.left_cwd && state.secret_dir && state.hook_dir {
+                            break;
+                        }
+                        let (lit_u, lit_alt) = strip_wrappers_readings(&cmd.words, true, mode);
+                        state = state.union(dir_state_for_unwrapped(lit_u.words, ctx, depth + 1));
+                        if let Some(alt) = lit_alt {
+                            state = state.union(dir_state_for_unwrapped(alt.words, ctx, depth + 1));
+                        }
+                    }
+                }
+            }
+        }
     }
+    state
 }
 
 /// Estado de directorio acumulado para todos los comandos de un nivel en `LexMode::New`
-/// (independiente del orden; usado por `host_guard`).
+/// (independiente del orden; usado por `host_guard` y `approval`).
 pub(crate) fn dir_state_for_commands(
     cmds: &[SimpleCommand],
     norms: &[EnvSplitReadings],
-    cwd: Option<&str>,
-    mode: LexMode,
+    ctx: &mut ClassifyCtx,
 ) -> DirState {
+    let mode = ctx.lex_mode();
     if mode != LexMode::New {
         return DirState::default();
     }
     let mut state = DirState::default();
     for (cmd, norm) in cmds.iter().zip(norms) {
         let (lit_u, lit_alt) = strip_wrappers_readings(&cmd.words, true, mode);
-        state = state.union(dir_state_for_unwrapped(lit_u.words, cwd));
+        state = state.union(dir_state_for_unwrapped(lit_u.words, ctx, 0));
         if let Some(alt) = lit_alt {
-            state = state.union(dir_state_for_unwrapped(alt.words, cwd));
+            state = state.union(dir_state_for_unwrapped(alt.words, ctx, 0));
         }
         for exp in &norm.expanded {
             let (norm_u, norm_alt) = strip_wrappers_readings(exp.as_slice(), true, mode);
-            state = state.union(dir_state_for_unwrapped(norm_u.words, cwd));
+            state = state.union(dir_state_for_unwrapped(norm_u.words, ctx, 0));
             if let Some(alt) = norm_alt {
-                state = state.union(dir_state_for_unwrapped(alt.words, cwd));
+                state = state.union(dir_state_for_unwrapped(alt.words, ctx, 0));
             }
         }
     }
@@ -1035,13 +1064,11 @@ pub(crate) fn dir_state_for_commands(
 }
 
 /// Helper único de piso por redirecciones reales en `LexMode::New` (T-22c-2b-3b-1 §1–§3).
-/// Llamado tanto desde [`classify_parsed_ctx`] como desde [`classify_command_ctx`] (y en los
-/// atajos de `host_guard`), antes de cualquier retorno temprano o cortocircuito.
+/// Llamado tanto desde [`classify_parsed_ctx`] como desde [`classify_command_ctx_with_floor`] (y en
+/// el atajo `Container::Disposable` de `host_guard`), antes de cualquier retorno temprano o
+/// cortocircuito. No vuelve a cobrar `charge_redirect_scan` (sus llamadores ya lo cobraron, H2).
 pub(crate) fn redirect_floor(redirects: &[Redirect], ctx: &mut ClassifyCtx) -> Option<C> {
     if ctx.lex_mode() != LexMode::New || redirects.is_empty() {
-        return None;
-    }
-    if !ctx.charge_redirect_scan(redirects) {
         return None;
     }
     let dir_state = ctx.dir_state();
@@ -1073,10 +1100,10 @@ pub(crate) fn redirect_floor(redirects: &[Redirect], ctx: &mut ClassifyCtx) -> O
             continue;
         }
         if !ctx.charge(r.target.len()) {
-            let subj = if r.target.trim().is_empty() {
+            let subj = if r.target.is_empty() {
                 r.op.as_str()
             } else {
-                r.target.trim()
+                r.target.as_str()
             };
             let fail = C::new(R3, crate::RiskReason::Unknown, subj);
             return Some(match worst {
@@ -1099,6 +1126,54 @@ pub(crate) fn redirect_floor(redirects: &[Redirect], ctx: &mut ClassifyCtx) -> O
         }
     }
     worst
+}
+
+/// Destinos de redirecciones de escritura cuya clasificación léxica es `R3 DataDestruction`
+/// (usado por `approval::confirmation_target` para no perder `/dev/…` cuando otra parte del mismo
+/// comando simple tiene otro motivo R3 como `iam` o `secrets`, H8).
+pub(crate) fn redirect_destruction_targets(
+    redirects: &[Redirect],
+    ctx: &mut ClassifyCtx,
+) -> Vec<String> {
+    if ctx.lex_mode() != LexMode::New || redirects.is_empty() {
+        return Vec::new();
+    }
+    let dir_state = ctx.dir_state();
+    let cwd = ctx.cwd();
+    let mut out = Vec::new();
+    for r in redirects {
+        if r.synthetic
+            || r.heredoc.is_some()
+            || matches!(
+                r.op,
+                RedirectOp::HereDoc | RedirectOp::HereDocStrip | RedirectOp::HereString
+            )
+            || r.is_fd_dup()
+            || r.process_sub
+        {
+            continue;
+        }
+        let is_write = matches!(
+            r.op,
+            RedirectOp::Out
+                | RedirectOp::Append
+                | RedirectOp::Clobber
+                | RedirectOp::AndOut
+                | RedirectOp::AndAppend
+                | RedirectOp::DupOut
+                | RedirectOp::InOut
+        );
+        if !is_write {
+            continue;
+        }
+        if let Some(c) = tools::classify_redirect_write(&r.target, cwd, dir_state)
+            && c.reason == crate::RiskReason::DataDestruction
+            && !c.subject.is_empty()
+        {
+            out.push(c.subject);
+        }
+    }
+    out
 }
 
 /// Clasifica un conjunto de comandos simples del mismo texto compartiendo las asignaciones de
@@ -1171,9 +1246,8 @@ pub(crate) fn classify_parsed_ctx(
                 }
             }
             let level_dir_state = if mode == LexMode::New {
-                let cwd = ctx.cwd();
                 readings.iter().fold(DirState::default(), |acc, (_, _, u)| {
-                    acc.union(dir_state_for_unwrapped(u.words, cwd))
+                    acc.union(dir_state_for_unwrapped(u.words, ctx, 0))
                 })
             } else {
                 DirState::default()
@@ -1186,9 +1260,6 @@ pub(crate) fn classify_parsed_ctx(
                             Some(prev) => prev.max(rf),
                             None => rf,
                         });
-                    }
-                    if ctx.is_redirect_scan_exhausted() {
-                        return C::new(R0, ReadOnly, "");
                     }
                     if ctx.is_exhausted() {
                         break;
@@ -1265,28 +1336,37 @@ pub(crate) fn classify_command_ctx(
     redirects: &[Redirect],
     ctx: &mut ClassifyCtx,
 ) -> C {
+    classify_command_ctx_with_floor(words, redirects, ctx).0
+}
+
+pub(crate) fn classify_command_ctx_with_floor(
+    words: &[String],
+    redirects: &[Redirect],
+    ctx: &mut ClassifyCtx,
+) -> (C, Option<C>) {
     if !ctx.charge_redirect_scan(redirects) {
-        return C::new(R0, ReadOnly, "");
+        return (C::new(R0, ReadOnly, ""), None);
     }
     if ctx.is_exhausted() || ctx.depth >= MAX_CLASSIFY_DEPTH {
         ctx.exhaust();
-        return C::new(R3, crate::RiskReason::Unknown, words.join(" "));
+        return (
+            C::new(R3, crate::RiskReason::Unknown, words.join(" ")),
+            None,
+        );
     }
     let rfloor = redirect_floor(redirects, ctx);
-    if ctx.is_redirect_scan_exhausted() {
-        return C::new(R0, ReadOnly, "");
-    }
     if words.is_empty() && !redirects.is_empty() {
-        return match rfloor {
-            Some(rf) => C::unknown(rf.subject.clone()).max(rf),
+        let res = match &rfloor {
+            Some(rf) => C::unknown(rf.subject.clone()).max(rf.clone()),
             None => C::unknown(""),
         };
+        return (res, rfloor);
     }
     // L-1048: `simple_cache` tiene por clave `(dir_state, words)`; con redirecciones no se usa.
     if redirects.is_empty()
         && let Some(cached) = ctx.get_simple(words)
     {
-        return cached;
+        return (cached, None);
     }
     let heredoc_floor = redirects
         .iter()
@@ -1371,14 +1451,14 @@ pub(crate) fn classify_command_ctx(
             }
         },
     );
-    let result = match rfloor {
-        Some(rf) => result.max(rf),
+    let result = match &rfloor {
+        Some(rf) => result.max(rf.clone()),
         None => result,
     };
     if redirects.is_empty() && !ctx.is_exhausted() && !ctx.is_redirect_scan_exhausted() {
         ctx.put_simple(words, &result);
     }
-    result
+    (result, rfloor)
 }
 
 fn classify_base_unwrapped(
@@ -4829,11 +4909,27 @@ fn container_command(
             let mut words = vec![guess];
             words.extend(&command);
             // Solo si la imagen nombra un programa conocido (`aws-cli` → `aws`).
+            // Al tantear el programa adivinado no pasamos las redirecciones de archivo de afuera
+            // para que un piso `R2 unknown` (p. ej. `> /tmp/o`) no contamine `guessed.unknown` y
+            // descarte un `R3` o `R2` conocido del entrypoint (H1); el piso de las redirecciones
+            // del `docker run` ya se aplica sobre el comando contenedor externo.
+            let stdin_redirects: Vec<Redirect> = redirects
+                .iter()
+                .filter(|r| {
+                    r.synthetic
+                        || r.heredoc.is_some()
+                        || matches!(
+                            r.op,
+                            RedirectOp::HereDoc | RedirectOp::HereDocStrip | RedirectOp::HereString
+                        )
+                })
+                .cloned()
+                .collect();
             // Si hay sintéticos `exact_only`, evaluamos primero como `main` (sin ellos) y después
             // con ellos bajo `with_exact_only`, para que un `exact_only` desconocido no descarte
             // un R3 / R2 conocido que `main` ya veía (T-22c-2b-2b r5 C1).
-            if redirects.iter().any(|r| r.exact_only) {
-                let base_redirects: Vec<Redirect> = redirects
+            if stdin_redirects.iter().any(|r| r.exact_only) {
+                let base_redirects: Vec<Redirect> = stdin_redirects
                     .iter()
                     .filter(|r| !r.exact_only)
                     .cloned()
@@ -4845,13 +4941,13 @@ fn container_command(
                 }
                 if !ctx.is_redirect_scan_exhausted() {
                     let exact_guessed =
-                        ctx.with_exact_only(true, |ctx| words_of(&words, redirects, ctx));
+                        ctx.with_exact_only(true, |ctx| words_of(&words, &stdin_redirects, ctx));
                     if base_known || !exact_guessed.unknown {
                         worst = worst.max(exact_guessed);
                     }
                 }
             } else {
-                let guessed = words_of(&words, redirects, ctx);
+                let guessed = words_of(&words, &stdin_redirects, ctx);
                 if !guessed.unknown {
                     worst = worst.max(guessed);
                 }
