@@ -2301,15 +2301,31 @@ mod legacy_veto_tests {
         }
     }
 
-    /// T-22c-2b-2b ronda 5 (C2): monotonía ante la adjunción de un here-string sintético
-    /// `exact_only` (`a` y `true`) en los tres motores, sobre todos los comandos de los fixtures
-    /// (`policies/risk_cases.toml`, `nested_cli.toml`, `host_guard_cases.toml` y
-    /// `no_regression_vs_main.toml`, los de herramienta `Bash`), sus comandos simples individuales
-    /// y los controles de contenedor.
+    /// T-22c-2b-2b ronda 5 (C2) + T-22c-2b-3a: monotonía ante la adjunción de un here-string
+    /// sintético `exact_only` (`a`, `true` y `cd /; echo a | cat`) en los tres motores, sobre
+    /// todos los comandos de los fixtures (`policies/risk_cases.toml`, `nested_cli.toml`,
+    /// `host_guard_cases.toml` y `no_regression_vs_main.toml`, los de herramienta `Bash`) y los
+    /// controles de contenedor.
+    ///
+    /// Cubre:
+    /// - (a) adjunción a un solo comando simple por vez sobre el `Parsed` completo;
+    /// - (b) lo mismo partiendo del `Parsed` que deja la pasada base (`PipedEvalMode::BaseOnly`);
+    /// - (d) un texto sintético que cambia estado (`cd /; echo a | cat`) además de `a` y `true`;
+    /// - además de las comprobaciones originales de r5 (todos los comandos a la vez y cada comando
+    ///   simple aislado).
     #[test]
     fn t22c2b2b_r5_exact_only_synthetic_monotonicity_across_engines() {
         use std::collections::BTreeSet;
         use std::path::Path;
+
+        const SYN_TEXTS: [&str; 3] = ["a", "true", "cd /; echo a | cat"];
+
+        struct Baseline {
+            cls: crate::Classification,
+            nc: bool,
+            hg: host_guard::HostVerdict,
+            hg_deny: bool,
+        }
 
         fn class_rank(c: &crate::Classification) -> u8 {
             match (c.class, c.reason) {
@@ -2321,44 +2337,97 @@ mod legacy_veto_tests {
             }
         }
 
-        fn check_parsed_monotonic(label: &str, command: &str, parsed: &shell::Parsed) {
-            let base_cls = rules::classify_parsed_for_test(command, parsed);
-            let base_nc = guards::nested_cli_parsed_for_test(command, parsed, Some("/workspace"));
-            let base_hg = host_guard::check_parsed_for_test(command, parsed);
-            let base_hg_deny = matches!(base_hg, host_guard::HostVerdict::Deny(_));
+        fn eval_baseline(command: &str, parsed: &shell::Parsed) -> Baseline {
+            let cls = rules::classify_parsed_for_test(command, parsed);
+            let nc = guards::nested_cli_parsed_for_test(command, parsed, Some("/workspace"));
+            let hg = host_guard::check_parsed_for_test(command, parsed);
+            let hg_deny = matches!(hg, host_guard::HostVerdict::Deny(_));
+            Baseline {
+                cls,
+                nc,
+                hg,
+                hg_deny,
+            }
+        }
 
-            for syn_text in ["a", "true"] {
-                let mut with_syn = parsed.clone();
-                for sc in &mut with_syn.commands {
-                    sc.redirects.push(shell::Redirect {
-                        fd: None,
-                        op: shell::RedirectOp::HereString,
-                        target: syn_text.to_owned(),
-                        heredoc: None,
-                        synthetic: true,
-                        exact_only: true,
-                    });
+        fn make_exact_only_redirect(syn_text: &str) -> shell::Redirect {
+            shell::Redirect {
+                fd: None,
+                op: shell::RedirectOp::HereString,
+                target: syn_text.to_owned(),
+                heredoc: None,
+                synthetic: true,
+                exact_only: true,
+            }
+        }
+
+        fn assert_monotonic_once(
+            label: &str,
+            command: &str,
+            base: &Baseline,
+            with_syn: &shell::Parsed,
+            syn_text: &str,
+        ) -> usize {
+            let syn_cls = rules::classify_parsed_for_test(command, with_syn);
+            assert!(
+                class_rank(&syn_cls) >= class_rank(&base.cls),
+                "anti-monotonía en classifier ({label}, syn={syn_text:?}): \
+                 sin={:?} -> con={syn_cls:?} | cmd={command:?}",
+                base.cls
+            );
+            let syn_nc = guards::nested_cli_parsed_for_test(command, with_syn, Some("/workspace"));
+            assert!(
+                !base.nc || syn_nc,
+                "anti-monotonía en nested_cli ({label}, syn={syn_text:?}): \
+                 sin={} -> con={syn_nc} | cmd={command:?}",
+                base.nc
+            );
+            let syn_hg = host_guard::check_parsed_for_test(command, with_syn);
+            let syn_hg_deny = matches!(syn_hg, host_guard::HostVerdict::Deny(_));
+            assert!(
+                !base.hg_deny || syn_hg_deny,
+                "anti-monotonía en host_guard ({label}, syn={syn_text:?}): \
+                 sin={:?} -> con={syn_hg:?} | cmd={command:?}",
+                base.hg
+            );
+            3
+        }
+
+        fn check_parsed_all_and_by_position(
+            pass_label: &str,
+            command: &str,
+            parsed: &shell::Parsed,
+            positions_checked: &mut usize,
+            comparisons: &mut usize,
+        ) {
+            let base = eval_baseline(command, parsed);
+
+            // Adjuntar a un solo comando simple por vez sobre el `Parsed` completo (clase a).
+            for idx in 0..parsed.commands.len() {
+                *positions_checked += 1;
+                let label = format!("{pass_label}:pos[{idx}]");
+                for syn_text in SYN_TEXTS {
+                    let mut with_syn = parsed.clone();
+                    with_syn.commands[idx]
+                        .redirects
+                        .push(make_exact_only_redirect(syn_text));
+                    *comparisons +=
+                        assert_monotonic_once(&label, command, &base, &with_syn, syn_text);
                 }
-                let syn_cls = rules::classify_parsed_for_test(command, &with_syn);
-                assert!(
-                    class_rank(&syn_cls) >= class_rank(&base_cls),
-                    "anti-monotonía en classifier ({label}, syn={syn_text:?}): \
-                     sin={base_cls:?} -> con={syn_cls:?} | cmd={command:?}"
-                );
-                let syn_nc =
-                    guards::nested_cli_parsed_for_test(command, &with_syn, Some("/workspace"));
-                assert!(
-                    !base_nc || syn_nc,
-                    "anti-monotonía en nested_cli ({label}, syn={syn_text:?}): \
-                     sin={base_nc} -> con={syn_nc} | cmd={command:?}"
-                );
-                let syn_hg = host_guard::check_parsed_for_test(command, &with_syn);
-                let syn_hg_deny = matches!(syn_hg, host_guard::HostVerdict::Deny(_));
-                assert!(
-                    !base_hg_deny || syn_hg_deny,
-                    "anti-monotonía en host_guard ({label}, syn={syn_text:?}): \
-                     sin={base_hg:?} -> con={syn_hg:?} | cmd={command:?}"
-                );
+            }
+
+            // Cuando hay más de un comando simple, conservar también la adjunción simultánea a
+            // todos los comandos (cuando hay 1 ya coincide con `pos[0]`).
+            if parsed.commands.len() > 1 {
+                let label = format!("{pass_label}:all");
+                for syn_text in SYN_TEXTS {
+                    let mut with_syn = parsed.clone();
+                    for sc in &mut with_syn.commands {
+                        sc.redirects.push(make_exact_only_redirect(syn_text));
+                    }
+                    *comparisons +=
+                        assert_monotonic_once(&label, command, &base, &with_syn, syn_text);
+                }
             }
         }
 
@@ -2432,31 +2501,87 @@ mod legacy_veto_tests {
             commands.len()
         );
 
-        let mut simple_checked = 0usize;
+        let mut positions_raw = 0usize;
+        let mut positions_base = 0usize;
+        let mut isolated_positions = 0usize;
+        let mut commands_with_base_syn = 0usize;
+        let mut comparisons = 0usize;
+
         for cmd in &commands {
-            let parsed = shell::parse_with_mode(cmd, shell::LexMode::New);
-            check_parsed_monotonic("full", cmd, &parsed);
-            if parsed.commands.len() > 1 {
-                for (idx, sc) in parsed.commands.iter().enumerate() {
+            let parsed_raw = shell::parse_with_mode(cmd, shell::LexMode::New);
+            check_parsed_all_and_by_position(
+                "raw",
+                cmd,
+                &parsed_raw,
+                &mut positions_raw,
+                &mut comparisons,
+            );
+
+            // Pasada base (clase b): el `Parsed` que recibe la tercera lectura antes de la pasada
+            // exacta, con los sintéticos que ya adjuntó la pasada base.
+            let mut base_work = shell::SyntheticWork::default();
+            let mut exact_work = shell::SyntheticWork::default();
+            let parsed_base = shell::parse_for_eval(
+                cmd,
+                shell::LexMode::New,
+                shell::PipedEvalMode::BaseOnly,
+                cmd.len(),
+                &mut base_work,
+                &mut exact_work,
+            );
+            if parsed_base
+                .commands
+                .iter()
+                .any(|sc| sc.redirects.iter().any(|r| r.synthetic))
+            {
+                commands_with_base_syn += 1;
+            }
+            check_parsed_all_and_by_position(
+                "base",
+                cmd,
+                &parsed_base,
+                &mut positions_base,
+                &mut comparisons,
+            );
+
+            // Conservar también la comprobación de r5 sobre cada comando simple aislado.
+            if parsed_raw.commands.len() > 1 {
+                for (idx, sc) in parsed_raw.commands.iter().enumerate() {
                     let single = shell::Parsed {
                         commands: vec![sc.clone()],
                         truncated: false,
-                        ambiguous: parsed.ambiguous,
+                        ambiguous: parsed_raw.ambiguous,
                         groups: Vec::new(),
                         pipe_stages: Vec::new(),
                     };
                     let single_text = sc.words.join(" ");
-                    check_parsed_monotonic(&format!("simple[{idx}]"), &single_text, &single);
-                    simple_checked += 1;
+                    let base = eval_baseline(&single_text, &single);
+                    let label = format!("simple[{idx}]");
+                    for syn_text in SYN_TEXTS {
+                        let mut with_syn = single.clone();
+                        with_syn.commands[0]
+                            .redirects
+                            .push(make_exact_only_redirect(syn_text));
+                        comparisons +=
+                            assert_monotonic_once(&label, &single_text, &base, &with_syn, syn_text);
+                    }
+                    isolated_positions += 1;
                 }
-            } else {
-                simple_checked += parsed.commands.len();
             }
         }
-        eprintln!(
-            "t22c2b2b_r5_monotonicity: {} comandos únicos, {} comandos simples evaluados",
+
+        let total_positions = positions_raw + positions_base;
+        println!(
+            "t22c2b3a_monotonicity: {} comandos únicos ({} con sintéticos base), \
+             {} posiciones en comando completo (raw={}, base={}) + {} simples aislados, \
+             {} comparaciones de motor",
             commands.len(),
-            simple_checked
+            commands_with_base_syn,
+            total_positions,
+            positions_raw,
+            positions_base,
+            isolated_positions,
+            comparisons,
         );
     }
 
