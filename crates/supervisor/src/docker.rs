@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use ak_domain::RunId;
 use ak_drivers::{
     Invocation, Launcher, OAUTH_FD_TRAMPOLINE, OAUTH_RELAY_ENV, SandboxEnv, SandboxExit,
-    SandboxHandle, kill_group,
+    SandboxHandle, SandboxNetwork, kill_group,
 };
 
 /// `cwd` del agente dentro del contenedor: el directorio de la corrida del host, montado.
@@ -731,6 +731,7 @@ impl DockerLauncher {
             verifier: false,
             tool_job: None,
             oauth_token: None,
+            network: SandboxNetwork::Disabled,
         };
         let failed = |stderr: String| DockerError::Failed {
             command: "run (sonda del hook)".to_owned(),
@@ -803,8 +804,13 @@ impl DockerLauncher {
         // Sin core dumps en ningún contenedor (ADR-0078 §1b).
         push("--ulimit");
         push("core=0");
+        // ADR-0076 §4: solo llevan red las invocaciones con `SandboxNetwork::Sandbox`.
+        let network = match invocation.network {
+            SandboxNetwork::Disabled => "none",
+            SandboxNetwork::Sandbox => s.network.as_str(),
+        };
         push("--network");
-        push(&s.network);
+        push(network);
         push("--label");
         push(&format!("{LABEL_OWNER}={}", self.owner));
         match invocation.run_id {
@@ -840,7 +846,9 @@ impl DockerLauncher {
             args.push("--mount".into());
             args.push(spec.into());
         }
-        if let Some(proxy) = &s.proxy {
+        if invocation.network == SandboxNetwork::Sandbox
+            && let Some(proxy) = &s.proxy
+        {
             for name in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
                 args.push("-e".into());
                 args.push(format!("{name}={proxy}").into());
@@ -982,7 +990,7 @@ mod tests {
     use ak_drivers::Mount;
     use uuid::Uuid;
 
-    fn launcher(proxy: Option<&str>) -> DockerLauncher {
+    fn launcher_with_network(network: &str, proxy: Option<&str>) -> DockerLauncher {
         let client_env = SandboxEnv::new()
             .with("HOME", "/Users/worker")
             .with("PATH", "/usr/bin")
@@ -994,11 +1002,47 @@ mod tests {
                 cpus: "1.5".into(),
                 memory: "512m".into(),
                 pids_limit: 128,
-                network: "none".into(),
+                network: network.into(),
                 proxy: proxy.map(str::to_owned),
             },
             "host:/ws",
         )
+    }
+
+    fn launcher(proxy: Option<&str>) -> DockerLauncher {
+        launcher_with_network("none", proxy)
+    }
+
+    const PROXY_ENV_VARS: [&str; 5] = [
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "https_proxy",
+        "http_proxy",
+        "NO_PROXY",
+    ];
+
+    fn assert_no_proxy_vars(args: &[String]) {
+        let joined = args.join(" ");
+        for var in PROXY_ENV_VARS {
+            assert!(
+                !args
+                    .iter()
+                    .any(|a| a.starts_with(&format!("{var}=")) || a == var),
+                "no debía pasar {var}: {joined}"
+            );
+        }
+    }
+
+    fn assert_all_proxy_vars(args: &[String], proxy: &str) {
+        let joined = args.join(" ");
+        for var in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
+            let expected = format!("-e {var}={proxy}");
+            assert!(joined.contains(&expected), "faltó {expected}: {joined}");
+        }
+        assert!(
+            joined.contains("-e NO_PROXY=localhost,127.0.0.1"),
+            "faltó NO_PROXY: {joined}"
+        );
     }
 
     const TOKEN: &str = "sk-ant-oat01-secreto-de-prueba";
@@ -1039,6 +1083,7 @@ mod tests {
             verifier: false,
             tool_job: None,
             oauth_token: None,
+            network: SandboxNetwork::Sandbox,
         };
         let cmd = launcher(None).command(&inv).unwrap();
         let args = args_of(&cmd);
@@ -1095,8 +1140,39 @@ mod tests {
         );
     }
 
+    /// ADR-0076 §4: la corrida del agente recibe la red configurada del sandbox y las cinco
+    /// variables de proxy.
     #[test]
-    fn probes_are_removed_on_exit_and_the_proxy_goes_to_the_container() {
+    fn agent_run_receives_sandbox_network_and_all_proxy_vars() {
+        let env = SandboxEnv::new();
+        let run_id = RunId::from_uuid(Uuid::from_u128(6));
+        let inv = Invocation {
+            program: Path::new("/usr/local/bin/claude"),
+            args: vec!["-p".into()],
+            env: &env,
+            cwd: Some(Path::new(CONTAINER_WORKDIR)),
+            mounts: &[],
+            run_id: Some(run_id),
+            verifier: false,
+            tool_job: None,
+            oauth_token: None,
+            network: SandboxNetwork::Sandbox,
+        };
+        let proxy = "http://ak-sandbox-egress:3128";
+        let cmd = launcher_with_network("ak-sandbox", Some(proxy))
+            .command(&inv)
+            .unwrap();
+        let args = args_of(&cmd);
+        let joined = args.join(" ");
+        assert!(joined.contains("--network ak-sandbox"), "{joined}");
+        assert!(!joined.contains("--network none"), "{joined}");
+        assert_all_proxy_vars(&args, proxy);
+    }
+
+    /// ADR-0076 §4: las sondas de arranque corren con `--rm`, `--network none` y sin ninguna
+    /// variable de proxy aunque el lanzador tenga red y proxy configurados.
+    #[test]
+    fn probes_are_removed_on_exit_without_network_or_proxy() {
         let env = SandboxEnv::new();
         let inv = Invocation {
             program: Path::new("/usr/local/bin/claude"),
@@ -1108,11 +1184,13 @@ mod tests {
             verifier: false,
             tool_job: None,
             oauth_token: None,
+            network: SandboxNetwork::Disabled,
         };
-        let cmd = launcher(Some("http://ak-sandbox-egress:3128"))
+        let cmd = launcher_with_network("ak-sandbox", Some("http://ak-sandbox-egress:3128"))
             .command(&inv)
             .unwrap();
-        let joined = args_of(&cmd).join(" ");
+        let args = args_of(&cmd);
+        let joined = args.join(" ");
         assert!(joined.contains("--rm"), "{joined}");
         assert!(joined.contains("--user agent"), "{joined}");
         assert!(joined.contains("--security-opt seccomp=/"), "{joined}");
@@ -1123,10 +1201,13 @@ mod tests {
             "{joined}"
         );
         assert!(!joined.contains("--name"), "{joined}");
-        assert!(joined.contains("-e HTTPS_PROXY=http://ak-sandbox-egress:3128"));
+        assert!(joined.contains("--network none"), "{joined}");
+        assert!(!joined.contains("--network ak-sandbox"), "{joined}");
+        assert_no_proxy_vars(&args);
     }
 
-    /// E8-S1 (ADR-0042): el verificador corre en el sandbox con menos privilegios que el agente.
+    /// E8-S1 (ADR-0042) y ADR-0076 §4: el verificador corre en el sandbox con menos privilegios
+    /// que el agente, con `--network none` y sin variables de proxy.
     #[test]
     fn verifiers_run_as_agent_without_capabilities_nor_relay() {
         let env = SandboxEnv::new();
@@ -1146,10 +1227,12 @@ mod tests {
             verifier: true,
             tool_job: None,
             oauth_token: None,
+            network: SandboxNetwork::Disabled,
         };
-        let l = launcher(None);
+        let l = launcher_with_network("ak-sandbox", Some("http://ak-sandbox-egress:3128"));
         let cmd = l.command(&inv).unwrap();
-        let joined = args_of(&cmd).join(" ");
+        let args = args_of(&cmd);
+        let joined = args.join(" ");
         for expected in [
             "--user agent",
             "--cap-drop ALL",
@@ -1165,9 +1248,16 @@ mod tests {
         ] {
             assert!(joined.contains(expected), "{expected}: {joined}");
         }
-        for absent in ["--cap-add", "--user root", "--rm", "perl"] {
+        for absent in [
+            "--cap-add",
+            "--user root",
+            "--rm",
+            "perl",
+            "--network ak-sandbox",
+        ] {
             assert!(!joined.contains(absent), "{absent}: {joined}");
         }
+        assert_no_proxy_vars(&args);
         assert!(
             joined.ends_with("ak-sandbox:dev /bin/sh -c cargo test"),
             "{joined}"
@@ -1181,9 +1271,43 @@ mod tests {
         ));
     }
 
-    /// E3-S4 (ADR-0057): la herramienta larga corre con los privilegios de un verificador, en su
-    /// contenedor, etiquetada con su herramienta para que el reconciliador no la mate al ver
-    /// terminada la corrida que la pidió.
+    /// ADR-0076 §4: excepción explícita de red para un verificador (`canary`): recibe la red del
+    /// sandbox y las cinco variables de proxy, manteniendo el resto de restricciones de verificador.
+    #[test]
+    fn verifier_with_network_exception_receives_sandbox_network_and_all_proxy_vars() {
+        let env = SandboxEnv::new();
+        let run_id = RunId::from_uuid(Uuid::from_u128(11));
+        let inv = Invocation {
+            program: Path::new("/bin/sh"),
+            args: vec!["-c".into(), "kubectl rollout status".into()],
+            env: &env,
+            cwd: Some(Path::new(CONTAINER_WORKDIR)),
+            mounts: &[],
+            run_id: Some(run_id),
+            verifier: true,
+            tool_job: None,
+            oauth_token: None,
+            network: SandboxNetwork::Sandbox,
+        };
+        let proxy = "http://ak-sandbox-egress:3128";
+        let cmd = launcher_with_network("ak-sandbox", Some(proxy))
+            .command(&inv)
+            .unwrap();
+        let args = args_of(&cmd);
+        let joined = args.join(" ");
+        assert!(joined.contains("--user agent"), "{joined}");
+        assert!(joined.contains("--cap-drop ALL"), "{joined}");
+        assert!(joined.contains("--network ak-sandbox"), "{joined}");
+        assert!(!joined.contains("--network none"), "{joined}");
+        assert!(!joined.contains("--cap-add"), "{joined}");
+        assert!(!joined.contains("perl"), "{joined}");
+        assert_all_proxy_vars(&args, proxy);
+    }
+
+    /// E3-S4 (ADR-0057) y ADR-0076 §4: la herramienta larga corre con los privilegios de un
+    /// verificador, en su contenedor, con `--network none` y sin variables de proxy, etiquetada
+    /// con su herramienta para que el reconciliador no la mate al ver terminada la corrida que la
+    /// pidió.
     #[test]
     fn long_tools_run_as_agent_in_their_own_labelled_container() {
         let env = SandboxEnv::new().with("RTK_RECALL_DB", "/ak-tool/recall.db");
@@ -1204,12 +1328,15 @@ mod tests {
             verifier: false,
             tool_job: Some(tool),
             oauth_token: None,
+            network: SandboxNetwork::Disabled,
         };
-        let l = launcher(None);
-        let joined = args_of(&l.command(&inv).unwrap()).join(" ");
+        let l = launcher_with_network("ak-sandbox", Some("http://ak-sandbox-egress:3128"));
+        let args = args_of(&l.command(&inv).unwrap());
+        let joined = args.join(" ");
         for expected in [
             "--user agent",
             "--cap-drop ALL",
+            "--network none",
             &format!("--name {}", tool_container_name(tool)),
             &format!("--label ak.run_id={run_id}"),
             &format!("--label ak.tool_job={tool}"),
@@ -1221,9 +1348,16 @@ mod tests {
         ] {
             assert!(joined.contains(expected), "{expected}: {joined}");
         }
-        for absent in ["--cap-add", "--user root", "--rm", "perl"] {
+        for absent in [
+            "--cap-add",
+            "--user root",
+            "--rm",
+            "perl",
+            "--network ak-sandbox",
+        ] {
             assert!(!joined.contains(absent), "{absent}: {joined}");
         }
+        assert_no_proxy_vars(&args);
         assert!(tool_container_name(tool).starts_with("ak-tool-"));
     }
 
@@ -1255,6 +1389,7 @@ mod tests {
             verifier: false,
             tool_job: None,
             oauth_token: None,
+            network: SandboxNetwork::Disabled,
         };
         assert!(launcher(None).command(&inv).is_err());
     }
@@ -1276,6 +1411,7 @@ mod tests {
             verifier: false,
             tool_job: None,
             oauth_token: Some(OAuthToken::new(token)),
+            network: SandboxNetwork::Sandbox,
         };
         let cmd = launcher(None).command(&inv).unwrap();
         let joined = args_of(&cmd).join(" ");
@@ -1322,6 +1458,7 @@ mod tests {
             verifier: false,
             tool_job: None,
             oauth_token: Some(OAuthToken::new(token)),
+            network: SandboxNetwork::Disabled,
         };
         let cmd = launcher(None).command(&inv).unwrap();
         let joined = args_of(&cmd).join(" ");
@@ -1371,6 +1508,7 @@ mod tests {
             verifier: true,
             tool_job: None,
             oauth_token: Some(OAuthToken::new(token)),
+            network: SandboxNetwork::Disabled,
         };
         let tool_inv = Invocation {
             program: Path::new("/bin/sh"),
@@ -1382,6 +1520,7 @@ mod tests {
             verifier: false,
             tool_job: Some(tool_id),
             oauth_token: Some(OAuthToken::new(token)),
+            network: SandboxNetwork::Disabled,
         };
 
         for inv in [&verifier_inv, &tool_inv] {
@@ -1502,6 +1641,7 @@ mod tests {
                     verifier: false,
                     tool_job: None,
                     oauth_token: None,
+                    network: SandboxNetwork::Sandbox,
                 })
                 .unwrap(),
             ),
@@ -1517,6 +1657,7 @@ mod tests {
                     verifier: true,
                     tool_job: None,
                     oauth_token: None,
+                    network: SandboxNetwork::Disabled,
                 })
                 .unwrap(),
             ),
@@ -1532,6 +1673,7 @@ mod tests {
                     verifier: false,
                     tool_job: Some(tool_id),
                     oauth_token: None,
+                    network: SandboxNetwork::Disabled,
                 })
                 .unwrap(),
             ),
@@ -1547,6 +1689,7 @@ mod tests {
                     verifier: false,
                     tool_job: None,
                     oauth_token: None,
+                    network: SandboxNetwork::Disabled,
                 })
                 .unwrap(),
             ),
@@ -1562,6 +1705,7 @@ mod tests {
                     verifier: false,
                     tool_job: None,
                     oauth_token: Some(OAuthToken::new("ak-test-seccomp-probe-0123456789")),
+                    network: SandboxNetwork::Disabled,
                 })
                 .unwrap(),
             ),

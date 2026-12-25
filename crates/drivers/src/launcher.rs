@@ -139,6 +139,16 @@ pub enum SandboxHandle {
     Container { name: String, client_group: i32 },
 }
 
+/// Política de red del contenedor en el sandbox (ADR-0076 §4).
+/// Sin `Default`: cada lugar que construye un [`Invocation`] decide de forma explícita.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxNetwork {
+    /// Sin red (`--network none`) y sin variables de proxy.
+    Disabled,
+    /// Red configurada para el sandbox (`AK_SANDBOX_NETWORK`) y su proxy (`AK_SANDBOX_PROXY`).
+    Sandbox,
+}
+
 /// Qué lanzar. `program`, `cwd` y los `target` de `mounts` son rutas tal como las ve el
 /// proceso (en Docker, rutas del contenedor).
 #[derive(Debug)]
@@ -160,6 +170,8 @@ pub struct Invocation<'a> {
     /// Token OAuth para entregar por descriptor de archivo (FD 3, ADR-0078). Opaco en `Debug`.
     /// Si es `None`, los lanzadores no alteran el comando respecto del comportamiento previo.
     pub oauth_token: Option<OAuthToken>,
+    /// Política de red del contenedor (ADR-0076 §4). Sin efecto en modo host.
+    pub network: SandboxNetwork,
 }
 
 /// Lo que el sandbox sabe del final que el proceso no informa.
@@ -209,6 +221,8 @@ fn check_program_executable(program: &Path, cwd: Option<&Path>) -> io::Result<()
 
 impl Launcher for HostLauncher {
     fn command(&self, invocation: &Invocation<'_>) -> io::Result<Command> {
+        // En modo host no hay contenedor: `invocation.network` no tiene efecto (ADR-0076 §4).
+        let _ = invocation.network;
         // Verificadores y herramientas largas nunca reciben el token ni el trampolín, aunque el
         // campo viniera en `Some` por error (paridad con `DockerLauncher`, ADR-0078 §7).
         let allow_oauth = !invocation.verifier && invocation.tool_job.is_none();
@@ -300,6 +314,7 @@ mod tests {
             verifier: false,
             tool_job: None,
             oauth_token: Some(tok.clone()),
+            network: SandboxNetwork::Disabled,
         };
         let dbg_inv = format!("{inv:?}");
         let dbg_inv_pretty = format!("{inv:#?}");
@@ -338,6 +353,7 @@ mod tests {
             verifier: false,
             tool_job: None,
             oauth_token: None,
+            network: SandboxNetwork::Disabled,
         };
         let cmd = HostLauncher.command(&inv).unwrap();
         assert_eq!(cmd.get_program(), Path::new("/usr/bin/env"));
@@ -379,6 +395,7 @@ mod tests {
             verifier: true,
             tool_job: None,
             oauth_token: Some(OAuthToken::new(TEST_TOKEN)),
+            network: SandboxNetwork::Disabled,
         };
         let tool_inv = Invocation {
             program: Path::new("/usr/bin/env"),
@@ -390,6 +407,7 @@ mod tests {
             verifier: false,
             tool_job: Some(ak_domain::ToolJobId::from_uuid(uuid::Uuid::from_u128(3))),
             oauth_token: Some(OAuthToken::new(TEST_TOKEN)),
+            network: SandboxNetwork::Disabled,
         };
 
         for inv in [&verifier_inv, &tool_inv] {
@@ -464,6 +482,7 @@ print $data;
                 verifier: false,
                 tool_job: None,
                 oauth_token: Some(OAuthToken::new(expected.clone())),
+                network: SandboxNetwork::Disabled,
             };
             let out = HostLauncher
                 .command(&inv)
@@ -523,6 +542,7 @@ close($f);
                 verifier: false,
                 tool_job: None,
                 oauth_token: Some(OAuthToken::new(bad_token)),
+                network: SandboxNetwork::Disabled,
             };
             let out = HostLauncher
                 .command(&inv)
@@ -558,6 +578,7 @@ close($f);
             verifier: false,
             tool_job: None,
             oauth_token: Some(OAuthToken::new(TEST_TOKEN)),
+            network: SandboxNetwork::Disabled,
         };
         let err = HostLauncher.command(&inv_with_token).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
@@ -600,6 +621,7 @@ print "FD3_OK\n" if defined($tok) && length($tok) > 1;
             verifier: false,
             tool_job: None,
             oauth_token: Some(OAuthToken::new(TEST_TOKEN)),
+            network: SandboxNetwork::Disabled,
         };
         let mut cmd = HostLauncher.command(&inv).unwrap();
         let launcher_args: String = cmd
@@ -645,6 +667,7 @@ print "TOK=$tok\nIN=$in";
             verifier: false,
             tool_job: None,
             oauth_token: Some(OAuthToken::new(TEST_TOKEN)),
+            network: SandboxNetwork::Disabled,
         };
         let mut child = HostLauncher
             .command(&inv)
@@ -696,6 +719,7 @@ sleep 60;
             verifier: false,
             tool_job: None,
             oauth_token: Some(OAuthToken::new(TEST_TOKEN)),
+            network: SandboxNetwork::Disabled,
         };
         let mut child = HostLauncher
             .command(&inv)
@@ -768,6 +792,7 @@ print $data;
             verifier: false,
             tool_job: None,
             oauth_token: Some(OAuthToken::new(TEST_TOKEN)),
+            network: SandboxNetwork::Disabled,
         };
         let inner = HostLauncher.command(&inv).unwrap();
 
@@ -850,6 +875,7 @@ exec { $ARGV[0] } @ARGV or die "exec: $!";
                 verifier: false,
                 tool_job: None,
                 oauth_token: Some(OAuthToken::new(TEST_TOKEN)),
+                network: SandboxNetwork::Disabled,
             };
             let err_with_token = HostLauncher
                 .command(&inv_with_token)
@@ -911,6 +937,7 @@ print $data;\n"
             verifier: false,
             tool_job: None,
             oauth_token: Some(OAuthToken::new(TEST_TOKEN)),
+            network: SandboxNetwork::Disabled,
         };
         let out = HostLauncher
             .command(&ok_inv)

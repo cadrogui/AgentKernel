@@ -1030,6 +1030,7 @@ impl ak_drivers::Launcher for DroppingOAuthLauncher {
             verifier: invocation.verifier,
             tool_job: invocation.tool_job,
             oauth_token: None,
+            network: invocation.network,
         };
         ak_drivers::HostLauncher.command(&stripped)
     }

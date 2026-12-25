@@ -680,6 +680,7 @@ impl CanaryCheck {
         };
         let exec = ctx
             .sandbox
+            .with_network()
             .with_secret_env(CANARY_TOKEN_ENV, secret.value());
         let obs = self.observe(&exec, source.as_ref()).await;
         let mut e = self.base_evidence();
@@ -778,7 +779,9 @@ impl CanaryCheck {
             credentials.release(secret).await;
             return BasePin::Unpinned("credencial: token inválido".to_owned());
         }
-        let exec = sandbox.with_secret_env(CANARY_TOKEN_ENV, secret.value());
+        let exec = sandbox
+            .with_network()
+            .with_secret_env(CANARY_TOKEN_ENV, secret.value());
         let state = self.read_state(&exec).await;
         credentials.release(secret).await;
         match state {
