@@ -406,7 +406,7 @@ impl PolicyEngine {
                     .ok_or_else(|| {
                         PolicyError::InvalidInput("Bash requiere {\"command\": \"...\"}".to_owned())
                     })?;
-                self.classifier.classify_command(command)
+                self.classifier.classify_command_in(command, cwd)
             }
             "Read" | "Glob" | "Grep" | "LS" => {
                 let targets: Vec<&str> = ["file_path", "path", "pattern", "glob"]

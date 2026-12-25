@@ -1991,7 +1991,7 @@ fn t22c2b1_r6_inherited_redirects_cap_bounds_cost_and_keeps_controls() {
     let rtk_cls = engine
         .classify_tool("Bash", &rtk_input, Some("/workspace"))
         .unwrap();
-    assert_eq!(rtk_cls.class, RiskClass::R0);
+    assert_eq!(rtk_cls.class, RiskClass::R1);
     assert!(ak_policy::guards::nested_cli("Bash", &rtk_input, Some("/workspace")).is_none());
     assert_eq!(
         ak_policy::host_guard::check_command(&ctrl_rtk),
@@ -2360,7 +2360,7 @@ fn t22c2b1_r7_inherited_redirects_fd_len_and_cumulative_cap() {
     let e200_cls = engine
         .classify_tool("Bash", &e200_inp, Some("/workspace"))
         .unwrap();
-    assert_eq!(e200_cls.class, RiskClass::R0);
+    assert_eq!(e200_cls.class, RiskClass::R2);
     assert!(ak_policy::guards::nested_cli("Bash", &e200_inp, Some("/workspace")).is_none());
     assert_eq!(
         ak_policy::host_guard::check_command(&evals_200),

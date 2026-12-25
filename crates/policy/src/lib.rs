@@ -196,9 +196,15 @@ impl Classifier {
         Self { config }
     }
 
-    /// Un comando de shell, tal como lo pediría el agente.
+    /// Un comando de shell, tal como lo pediría el agente (sin `cwd` conocido).
     pub fn classify_command(&self, command: &str) -> Classification {
-        Self::classify_text(command)
+        Self::classify_text_in(command, None)
+    }
+
+    /// Un comando de shell clasificado respecto de `cwd` (resolución léxica pura para destinos de
+    /// redirección).
+    pub fn classify_command_in(&self, command: &str, cwd: Option<&str>) -> Classification {
+        Self::classify_text_in(command, cwd)
     }
 
     /// Las reglas de comandos no dependen de `risk.toml`. Si alguna parte quedó desconocida,
@@ -215,9 +221,14 @@ impl Classifier {
     ///    respaldo si se agotó el recorrido); si da R3, termina;
     /// 3. evalúa con el lexer heredado (`LexMode::Legacy`) en contexto propio y **solo si el
     ///    heredado da R3 vale el heredado**.
+    #[cfg(test)]
     pub(crate) fn classify_text(command: &str) -> Classification {
+        Self::classify_text_in(command, None)
+    }
+
+    pub(crate) fn classify_text_in(command: &str, cwd: Option<&str>) -> Classification {
         let mut ctx_new =
-            rules::ClassifyCtx::new_with_options(command.len(), shell::LexMode::New, false);
+            rules::ClassifyCtx::new_with_cwd(command.len(), shell::LexMode::New, false, cwd);
         let new_class = rules::classify_text_ctx(command, &mut ctx_new);
         if new_class.class == RiskClass::R3 || shell::is_legacy_equivalent(command) {
             return new_class;
@@ -226,7 +237,7 @@ impl Classifier {
             #[cfg(test)]
             TEST_CLASSIFY_PIPED_READ_COUNT.with(|c| c.set(c.get() + 1));
             let mut ctx_piped =
-                rules::ClassifyCtx::new_with_options(command.len(), shell::LexMode::New, true);
+                rules::ClassifyCtx::new_with_cwd(command.len(), shell::LexMode::New, true, cwd);
             let piped_class = rules::classify_text_ctx(command, &mut ctx_piped);
             let exhausted = ctx_piped.is_redirect_scan_exhausted();
             let base_limited = ctx_piped.is_base_work_limited();
@@ -242,9 +253,10 @@ impl Classifier {
                     TEST_CLASSIFY_PIPED_LAST_FALLBACK_REASON
                         .with(|c| c.set((exhausted, base_limited)));
                 }
-                let mut ctx_base = rules::ClassifyCtx::new_with_piped_base_only(
+                let mut ctx_base = rules::ClassifyCtx::new_with_piped_base_only_in(
                     command.len(),
                     shell::LexMode::New,
+                    cwd,
                 );
                 let base_class = rules::classify_text_ctx(command, &mut ctx_base);
                 if !ctx_base.is_redirect_scan_exhausted() {
@@ -2427,6 +2439,7 @@ mod legacy_veto_tests {
                 heredoc: None,
                 synthetic: true,
                 exact_only: true,
+                process_sub: false,
             }
         }
 

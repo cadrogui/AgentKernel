@@ -21,9 +21,9 @@
 //! Es una lista negra: reduce el riesgo, no lo elimina (p. ej. `x=aws; $x iam …`).
 
 use crate::rules::{
-    ClassifyCtx, EnvSplitReadings, Unwrapped, classify_command_ctx, normalize_env_split_readings,
-    r3_pattern, strip_wrappers_detail, strip_wrappers_detail_readings, tar_exec_commands,
-    words_byte_len,
+    ClassifyCtx, EnvSplitReadings, Unwrapped, classify_command_ctx, dir_state_for_commands,
+    normalize_env_split_readings, r3_pattern, redirect_floor, strip_wrappers_detail,
+    strip_wrappers_detail_readings, tar_exec_commands, words_byte_len,
 };
 use crate::shell::{
     self, LexMode, Parsed, Redirect, RedirectOp, SYNTHETIC_EVAL_BASE_COST, SimpleCommand,
@@ -405,50 +405,47 @@ fn check_parsed_depth(
     if norms.iter().any(|n| n.exhausted) {
         return HostVerdict::Deny(ENV_SPLIT_EXHAUSTED_REASON.to_owned());
     }
-    if !parsed.ambiguous
-        && let [only] = parsed.commands.as_slice()
-        && norms[0].expanded.is_empty()
-        && container(&only.words, mode) == Some(Container::Disposable)
-    {
-        return HostVerdict::Allow;
-    }
-    let download_hit = match mode {
-        LexMode::Legacy => download_and_execute_legacy(command),
-        LexMode::New => download_and_execute(command, parsed, budget),
-    };
-    if budget.is_redirect_scan_exhausted() {
-        return HostVerdict::Allow;
-    }
-    if let Some(reason) = download_hit {
-        return HostVerdict::Deny(reason);
-    }
-    let mut unknown_text = Vec::new();
-    for (cmd, norm) in parsed.commands.iter().zip(&norms) {
-        if !budget.charge_redirect_scan(&cmd.redirects) || classify_ctx.is_redirect_scan_exhausted()
+    let level_dir_state = dir_state_for_commands(&parsed.commands, &norms, None, mode);
+    classify_ctx.with_dir_state(level_dir_state, |classify_ctx| {
+        if !parsed.ambiguous
+            && let [only] = parsed.commands.as_slice()
+            && norms[0].expanded.is_empty()
+            && container(&only.words, mode) == Some(Container::Disposable)
         {
+            let r3_redir = redirect_floor(&only.redirects, classify_ctx)
+                .is_some_and(|c| c.class == RiskClass::R3);
+            if classify_ctx.is_redirect_scan_exhausted() {
+                return HostVerdict::Allow;
+            }
+            if classify_ctx.is_exhausted() {
+                return HostVerdict::Deny(BUDGET_EXHAUSTED_REASON.to_owned());
+            }
+            if !r3_redir {
+                return HostVerdict::Allow;
+            }
+        }
+        let download_hit = match mode {
+            LexMode::Legacy => download_and_execute_legacy(command),
+            LexMode::New => download_and_execute(command, parsed, budget),
+        };
+        if budget.is_redirect_scan_exhausted() {
             return HostVerdict::Allow;
         }
-        let any_expanded = !norm.expanded.is_empty();
-        if let Some(reason) = check_single_reading(
-            &cmd.words,
-            &cmd.redirects,
-            any_expanded,
-            parsed.ambiguous,
-            depth,
-            budget,
-            classify_ctx,
-            &mut unknown_text,
-        ) {
+        if let Some(reason) = download_hit {
             return HostVerdict::Deny(reason);
         }
-        if budget.is_redirect_scan_exhausted() || classify_ctx.is_redirect_scan_exhausted() {
-            return HostVerdict::Allow;
-        }
-        for exp in &norm.expanded {
+        let mut unknown_text = Vec::new();
+        for (cmd, norm) in parsed.commands.iter().zip(&norms) {
+            if !budget.charge_redirect_scan(&cmd.redirects)
+                || classify_ctx.is_redirect_scan_exhausted()
+            {
+                return HostVerdict::Allow;
+            }
+            let any_expanded = !norm.expanded.is_empty();
             if let Some(reason) = check_single_reading(
-                exp,
+                &cmd.words,
                 &cmd.redirects,
-                true,
+                any_expanded,
                 parsed.ambiguous,
                 depth,
                 budget,
@@ -460,22 +457,40 @@ fn check_parsed_depth(
             if budget.is_redirect_scan_exhausted() || classify_ctx.is_redirect_scan_exhausted() {
                 return HostVerdict::Allow;
             }
+            for exp in &norm.expanded {
+                if let Some(reason) = check_single_reading(
+                    exp,
+                    &cmd.redirects,
+                    true,
+                    parsed.ambiguous,
+                    depth,
+                    budget,
+                    classify_ctx,
+                    &mut unknown_text,
+                ) {
+                    return HostVerdict::Deny(reason);
+                }
+                if budget.is_redirect_scan_exhausted() || classify_ctx.is_redirect_scan_exhausted()
+                {
+                    return HostVerdict::Allow;
+                }
+            }
         }
-    }
-    if budget.is_redirect_scan_exhausted() || classify_ctx.is_redirect_scan_exhausted() {
-        return HostVerdict::Allow;
-    }
-    // Como el clasificador: lo desconocido (y todo comando que tuvo `env -S`) se revisa además
-    // con los patrones de texto R3.
-    let unknown_text = unknown_text.join("\n");
-    if let Some(hit) = r3_pattern(&unknown_text, unknown_text.trim()) {
-        return HostVerdict::Deny(format!(
-            "R3 ({}): {}",
-            hit.reason.as_str(),
-            short(&hit.subject)
-        ));
-    }
-    HostVerdict::Allow
+        if budget.is_redirect_scan_exhausted() || classify_ctx.is_redirect_scan_exhausted() {
+            return HostVerdict::Allow;
+        }
+        // Como el clasificador: lo desconocido (y todo comando que tuvo `env -S`) se revisa además
+        // con los patrones de texto R3.
+        let unknown_text = unknown_text.join("\n");
+        if let Some(hit) = r3_pattern(&unknown_text, unknown_text.trim()) {
+            return HostVerdict::Deny(format!(
+                "R3 ({}): {}",
+                hit.reason.as_str(),
+                short(&hit.subject)
+            ));
+        }
+        HostVerdict::Allow
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -599,7 +614,11 @@ fn check_single_reading(
     if classify_ctx.is_exhausted() {
         return Some(BUDGET_EXHAUSTED_REASON.to_owned());
     }
-    if class.class == RiskClass::R3 && (ambiguous || !routine_cleanup(words, mode)) {
+    if class.class == RiskClass::R3
+        && (ambiguous
+            || !routine_cleanup(words, mode)
+            || redirect_floor(redirects, classify_ctx).is_some_and(|c| c.class == RiskClass::R3))
+    {
         return Some(format!(
             "R3 ({}): {}",
             class.reason.as_str(),

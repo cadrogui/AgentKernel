@@ -12,6 +12,7 @@ use crate::shell::{
     self, LexMode, Redirect, RedirectOp, SYNTHETIC_EVAL_BASE_COST, SimpleCommand,
     TRUNCATED_SENTINEL,
 };
+use crate::tools::{self, DirState};
 
 type C = Classification;
 
@@ -498,6 +499,12 @@ pub(crate) struct ClassifyCtx {
     piped_base_only: bool,
     in_exact_only: bool,
     saw_piped_producer: bool,
+    /// Directorio de trabajo del llamador (`None` si no se informó). Es inmutable durante toda la
+    /// vida de este `ClassifyCtx`, por lo que las cachés quedan acotadas a este `cwd`.
+    cwd: Option<String>,
+    /// Estado de directorio acumulado del nivel actual y sus ancestros (incluido en las claves de
+    /// `simple_cache` y `nested_cache`).
+    dir_state: DirState,
     input_bytes: usize,
     inherited_redirect_bytes: usize,
     synthetic_work: shell::SyntheticWork,
@@ -507,8 +514,8 @@ pub(crate) struct ClassifyCtx {
     budget: usize,
     depth: usize,
     exhausted: bool,
-    simple_cache: HashMap<Vec<String>, C>,
-    nested_cache: HashMap<String, C>,
+    simple_cache: [HashMap<Vec<String>, C>; 8],
+    nested_cache: [HashMap<String, C>; 8],
     memo_bytes: usize,
     #[cfg(test)]
     memo_enabled: bool,
@@ -531,6 +538,15 @@ impl ClassifyCtx {
         lex_mode: LexMode,
         piped_stdin: bool,
     ) -> Self {
+        Self::new_with_cwd(input_bytes, lex_mode, piped_stdin, None)
+    }
+
+    pub(crate) fn new_with_cwd(
+        input_bytes: usize,
+        lex_mode: LexMode,
+        piped_stdin: bool,
+        cwd: Option<&str>,
+    ) -> Self {
         let budget = input_bytes
             .saturating_mul(CLASSIFY_BUDGET_MULTIPLIER)
             .clamp(MIN_CLASSIFY_BUDGET, MAX_CLASSIFY_BUDGET);
@@ -540,6 +556,8 @@ impl ClassifyCtx {
             piped_base_only: false,
             in_exact_only: false,
             saw_piped_producer: false,
+            cwd: cwd.map(str::to_owned),
+            dir_state: DirState::default(),
             input_bytes,
             inherited_redirect_bytes: 0,
             synthetic_work: shell::SyntheticWork::default(),
@@ -549,8 +567,8 @@ impl ClassifyCtx {
             budget,
             depth: 0,
             exhausted: false,
-            simple_cache: HashMap::new(),
-            nested_cache: HashMap::new(),
+            simple_cache: std::array::from_fn(|_| HashMap::new()),
+            nested_cache: std::array::from_fn(|_| HashMap::new()),
             memo_bytes: 0,
             #[cfg(test)]
             memo_enabled: true,
@@ -560,7 +578,15 @@ impl ClassifyCtx {
     }
 
     pub(crate) fn new_with_piped_base_only(input_bytes: usize, lex_mode: LexMode) -> Self {
-        let mut ctx = Self::new_with_options(input_bytes, lex_mode, true);
+        Self::new_with_piped_base_only_in(input_bytes, lex_mode, None)
+    }
+
+    pub(crate) fn new_with_piped_base_only_in(
+        input_bytes: usize,
+        lex_mode: LexMode,
+        cwd: Option<&str>,
+    ) -> Self {
+        let mut ctx = Self::new_with_cwd(input_bytes, lex_mode, true, cwd);
         ctx.piped_base_only = true;
         ctx
     }
@@ -588,6 +614,26 @@ impl ClassifyCtx {
 
     pub(crate) fn lex_mode(&self) -> LexMode {
         self.lex_mode
+    }
+
+    pub(crate) fn cwd(&self) -> Option<&str> {
+        self.cwd.as_deref()
+    }
+
+    pub(crate) fn dir_state(&self) -> DirState {
+        self.dir_state
+    }
+
+    pub(crate) fn with_dir_state<R>(
+        &mut self,
+        extra: DirState,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let prev = self.dir_state;
+        self.dir_state = prev.union(extra);
+        let res = f(self);
+        self.dir_state = prev;
+        res
     }
 
     pub(crate) fn piped_stdin(&self) -> bool {
@@ -628,11 +674,13 @@ impl ClassifyCtx {
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         let prev = self.in_exact_only;
+        let prev_dir = self.dir_state;
         if exact_only {
             self.in_exact_only = true;
         }
         let res = f(self);
         self.in_exact_only = prev;
+        self.dir_state = prev_dir;
         res
     }
 
@@ -720,12 +768,28 @@ impl ClassifyCtx {
         self.exhausted = true;
     }
 
+    fn clear_caches(&mut self) {
+        for m in &mut self.simple_cache {
+            m.clear();
+        }
+        for m in &mut self.nested_cache {
+            m.clear();
+        }
+        self.memo_bytes = 0;
+        #[cfg(test)]
+        {
+            self.memo_clears += 1;
+        }
+    }
+
     fn get_simple(&self, words: &[String]) -> Option<C> {
         #[cfg(test)]
         if !self.memo_enabled {
             return None;
         }
-        self.simple_cache.get(words).cloned()
+        self.simple_cache[self.dir_state.index()]
+            .get(words)
+            .cloned()
     }
 
     fn put_simple(&mut self, words: &[String], value: &C) {
@@ -741,19 +805,14 @@ impl ClassifyCtx {
         if key_bytes > MAX_MEMO_KEY_BYTES || entry_bytes > MAX_MEMO_BYTES {
             return;
         }
-        if self.simple_cache.contains_key(words) {
+        let bucket = self.dir_state.index();
+        if self.simple_cache[bucket].contains_key(words) {
             return;
         }
         if self.memo_bytes.saturating_add(entry_bytes) > MAX_MEMO_BYTES {
-            self.simple_cache.clear();
-            self.nested_cache.clear();
-            self.memo_bytes = 0;
-            #[cfg(test)]
-            {
-                self.memo_clears += 1;
-            }
+            self.clear_caches();
         }
-        self.simple_cache.insert(words.to_vec(), value.clone());
+        self.simple_cache[bucket].insert(words.to_vec(), value.clone());
         self.memo_bytes = self.memo_bytes.saturating_add(entry_bytes);
     }
 
@@ -762,7 +821,7 @@ impl ClassifyCtx {
         if !self.memo_enabled {
             return None;
         }
-        self.nested_cache.get(src).cloned()
+        self.nested_cache[self.dir_state.index()].get(src).cloned()
     }
 
     fn put_nested(&mut self, src: &str, value: &C) {
@@ -777,19 +836,14 @@ impl ClassifyCtx {
         if src.len() > MAX_MEMO_KEY_BYTES || entry_bytes > MAX_MEMO_BYTES {
             return;
         }
-        if self.nested_cache.contains_key(src) {
+        let bucket = self.dir_state.index();
+        if self.nested_cache[bucket].contains_key(src) {
             return;
         }
         if self.memo_bytes.saturating_add(entry_bytes) > MAX_MEMO_BYTES {
-            self.simple_cache.clear();
-            self.nested_cache.clear();
-            self.memo_bytes = 0;
-            #[cfg(test)]
-            {
-                self.memo_clears += 1;
-            }
+            self.clear_caches();
         }
-        self.nested_cache.insert(src.to_owned(), value.clone());
+        self.nested_cache[bucket].insert(src.to_owned(), value.clone());
         self.memo_bytes = self.memo_bytes.saturating_add(entry_bytes);
     }
 
@@ -904,6 +958,149 @@ fn fill_subject(mut c: C, subject: &str) -> C {
     c
 }
 
+/// Estado de directorio producido por un comando simple ya desenvuelto (T-22c-2b-3b-1 §4).
+fn dir_state_for_unwrapped(unwrapped: &[String], cwd: Option<&str>) -> DirState {
+    let Some(first) = unwrapped.first() else {
+        return DirState::default();
+    };
+    let program = first.rsplit('/').next().unwrap_or(first.as_str());
+    match program {
+        "cd" | "pushd" => {
+            let mut stop_opts = false;
+            let mut target: Option<&str> = None;
+            for arg in &unwrapped[1..] {
+                let a = arg.as_str();
+                if !stop_opts {
+                    if a == "--" {
+                        stop_opts = true;
+                        continue;
+                    }
+                    if a.starts_with('-')
+                        && a.len() > 1
+                        && a[1..]
+                            .bytes()
+                            .all(|b| matches!(b, b'L' | b'P' | b'e' | b'@' | b'n'))
+                    {
+                        continue;
+                    }
+                }
+                target = Some(a);
+                break;
+            }
+            match target {
+                Some(dir) => tools::classify_dir_change(dir, cwd),
+                None => DirState {
+                    left_cwd: true,
+                    secret_dir: false,
+                    hook_dir: false,
+                },
+            }
+        }
+        "popd" | "eval" | "source" | "." => DirState {
+            left_cwd: true,
+            secret_dir: false,
+            hook_dir: false,
+        },
+        _ => DirState::default(),
+    }
+}
+
+/// Estado de directorio acumulado para todos los comandos de un nivel en `LexMode::New`
+/// (independiente del orden; usado por `host_guard`).
+pub(crate) fn dir_state_for_commands(
+    cmds: &[SimpleCommand],
+    norms: &[EnvSplitReadings],
+    cwd: Option<&str>,
+    mode: LexMode,
+) -> DirState {
+    if mode != LexMode::New {
+        return DirState::default();
+    }
+    let mut state = DirState::default();
+    for (cmd, norm) in cmds.iter().zip(norms) {
+        let (lit_u, lit_alt) = strip_wrappers_readings(&cmd.words, true, mode);
+        state = state.union(dir_state_for_unwrapped(lit_u.words, cwd));
+        if let Some(alt) = lit_alt {
+            state = state.union(dir_state_for_unwrapped(alt.words, cwd));
+        }
+        for exp in &norm.expanded {
+            let (norm_u, norm_alt) = strip_wrappers_readings(exp.as_slice(), true, mode);
+            state = state.union(dir_state_for_unwrapped(norm_u.words, cwd));
+            if let Some(alt) = norm_alt {
+                state = state.union(dir_state_for_unwrapped(alt.words, cwd));
+            }
+        }
+    }
+    state
+}
+
+/// Helper único de piso por redirecciones reales en `LexMode::New` (T-22c-2b-3b-1 §1–§3).
+/// Llamado tanto desde [`classify_parsed_ctx`] como desde [`classify_command_ctx`] (y en los
+/// atajos de `host_guard`), antes de cualquier retorno temprano o cortocircuito.
+pub(crate) fn redirect_floor(redirects: &[Redirect], ctx: &mut ClassifyCtx) -> Option<C> {
+    if ctx.lex_mode() != LexMode::New || redirects.is_empty() {
+        return None;
+    }
+    if !ctx.charge_redirect_scan(redirects) {
+        return None;
+    }
+    let dir_state = ctx.dir_state();
+    let mut worst: Option<C> = None;
+    for r in redirects {
+        if r.synthetic
+            || r.heredoc.is_some()
+            || matches!(
+                r.op,
+                RedirectOp::HereDoc | RedirectOp::HereDocStrip | RedirectOp::HereString
+            )
+            || r.is_fd_dup()
+            || r.process_sub
+        {
+            continue;
+        }
+        let is_write = matches!(
+            r.op,
+            RedirectOp::Out
+                | RedirectOp::Append
+                | RedirectOp::Clobber
+                | RedirectOp::AndOut
+                | RedirectOp::AndAppend
+                | RedirectOp::InOut
+                | RedirectOp::DupOut
+        );
+        let is_read = matches!(r.op, RedirectOp::In | RedirectOp::InOut);
+        if !is_write && !is_read {
+            continue;
+        }
+        if !ctx.charge(r.target.len()) {
+            let subj = if r.target.trim().is_empty() {
+                r.op.as_str()
+            } else {
+                r.target.trim()
+            };
+            let fail = C::new(R3, crate::RiskReason::Unknown, subj);
+            return Some(match worst {
+                Some(prev) => prev.max(fail),
+                None => fail,
+            });
+        }
+        let cwd = ctx.cwd();
+        if is_write && let Some(c) = tools::classify_redirect_write(&r.target, cwd, dir_state) {
+            worst = Some(match worst {
+                Some(prev) => prev.max(c),
+                None => c,
+            });
+        }
+        if is_read && let Some(c) = tools::classify_redirect_read(&r.target, cwd, dir_state) {
+            worst = Some(match worst {
+                Some(prev) => prev.max(c),
+                None => c,
+            });
+        }
+    }
+    worst
+}
+
 /// Clasifica un conjunto de comandos simples del mismo texto compartiendo las asignaciones de
 /// entorno entre ellos (R10: `export GIT_CONFIG_KEY_0=... && export GIT_CONFIG_VALUE_0=...`).
 /// Cuando hay `env -S`/`--split-string`, se evalúan la lectura literal y las normalizadas (sin y
@@ -940,7 +1137,8 @@ pub(crate) fn classify_parsed_ctx(
                 }
                 let heredoc_floor = cmd.has_heredoc();
                 if raw.is_empty() && !redirects.is_empty() {
-                    // Comando que es solo redirecciones (`> prod.db`): R2 `unknown` como en `main`.
+                    // Comando que es solo redirecciones (`> prod.db`, `( echo a ) > ruta`):
+                    // conserva R2 `unknown` como piso y suma abajo el piso de `redirects`.
                     has_redirect_only = true;
                     continue;
                 }
@@ -972,61 +1170,92 @@ pub(crate) fn classify_parsed_ctx(
                     });
                 }
             }
-            let all_assigns: Vec<(&str, &str)> = readings
-                .iter()
-                .flat_map(|(words, _, u)| collect_env_assignments(words, u))
-                .collect();
-            let mut env_index = EnvAssignIndex::new(&all_assigns);
-            let mut base: Option<C> = None;
-            for (words, redirects, u) in &readings {
-                if !ctx.charge(CALL_WORK_COST.saturating_add(words_byte_len(words))) {
-                    let fail = C::new(R3, crate::RiskReason::Unknown, fallback_subject);
-                    return match base {
-                        Some(prev) => prev.max(fail),
-                        None => fail,
-                    };
+            let level_dir_state = if mode == LexMode::New {
+                let cwd = ctx.cwd();
+                readings.iter().fold(DirState::default(), |acc, (_, _, u)| {
+                    acc.union(dir_state_for_unwrapped(u.words, cwd))
+                })
+            } else {
+                DirState::default()
+            };
+            ctx.with_dir_state(level_dir_state, |ctx| {
+                let mut redirect_best: Option<C> = None;
+                for cmd in cmds {
+                    if let Some(rf) = redirect_floor(&cmd.redirects, ctx) {
+                        redirect_best = Some(match redirect_best {
+                            Some(prev) => prev.max(rf),
+                            None => rf,
+                        });
+                    }
+                    if ctx.is_redirect_scan_exhausted() {
+                        return C::new(R0, ReadOnly, "");
+                    }
+                    if ctx.is_exhausted() {
+                        break;
+                    }
                 }
-                let c = classify_base_unwrapped(words, redirects, u, &mut env_index, ctx);
-                if ctx.is_redirect_scan_exhausted() {
-                    return C::new(R0, ReadOnly, "");
+                let all_assigns: Vec<(&str, &str)> = readings
+                    .iter()
+                    .flat_map(|(words, _, u)| collect_env_assignments(words, u))
+                    .collect();
+                let mut env_index = EnvAssignIndex::new(&all_assigns);
+                let mut base: Option<C> = None;
+                for (words, redirects, u) in &readings {
+                    if ctx.is_exhausted() {
+                        break;
+                    }
+                    if !ctx.charge(CALL_WORK_COST.saturating_add(words_byte_len(words))) {
+                        let fail = C::new(R3, crate::RiskReason::Unknown, fallback_subject);
+                        return match base {
+                            Some(prev) => prev.max(fail),
+                            None => fail,
+                        };
+                    }
+                    let c = classify_base_unwrapped(words, redirects, u, &mut env_index, ctx);
+                    if ctx.is_redirect_scan_exhausted() {
+                        return C::new(R0, ReadOnly, "");
+                    }
+                    base = Some(match base {
+                        Some(prev) => prev.max(c),
+                        None => c,
+                    });
+                    if ctx.is_exhausted() {
+                        break;
+                    }
                 }
-                base = Some(match base {
-                    Some(prev) => prev.max(c),
-                    None => c,
-                });
+                let mut base = base.unwrap_or_else(|| C::unknown(fallback_subject));
+                if has_redirect_only {
+                    base = base.max(C::unknown(fallback_subject));
+                }
+                if let Some(rf) = redirect_best {
+                    base = base.max(rf);
+                }
+                if let Some(fail) = exhausted_floor {
+                    base = base.max(fail);
+                }
                 if ctx.is_exhausted() {
-                    break;
+                    return base.max(C::new(R3, crate::RiskReason::Unknown, fallback_subject));
                 }
-            }
-            let mut base = base.unwrap_or_else(|| C::unknown(fallback_subject));
-            if has_redirect_only {
-                base = base.max(C::unknown(fallback_subject));
-            }
-            if let Some(fail) = exhausted_floor {
-                base = base.max(fail);
-            }
-            if ctx.is_exhausted() {
-                return base.max(C::new(R3, crate::RiskReason::Unknown, fallback_subject));
-            }
-            let mut exec_env: Option<C> = None;
-            for value in exec_env_values(&all_assigns, mode) {
-                let c = opaque_env_value(&value, "", ctx);
-                if ctx.is_redirect_scan_exhausted() {
-                    return C::new(R0, ReadOnly, "");
+                let mut exec_env: Option<C> = None;
+                for value in exec_env_values(&all_assigns, mode) {
+                    let c = opaque_env_value(&value, "", ctx);
+                    if ctx.is_redirect_scan_exhausted() {
+                        return C::new(R0, ReadOnly, "");
+                    }
+                    exec_env = Some(match exec_env {
+                        Some(prev) => prev.max(c),
+                        None => c,
+                    });
+                    if ctx.is_exhausted() {
+                        break;
+                    }
                 }
-                exec_env = Some(match exec_env {
-                    Some(prev) => prev.max(c),
-                    None => c,
-                });
-                if ctx.is_exhausted() {
-                    break;
+                let exec_env = exec_env.map(|c| fill_subject(c, &base.subject));
+                match exec_env {
+                    Some(env) => base.max(env),
+                    None => base,
                 }
-            }
-            let exec_env = exec_env.map(|c| fill_subject(c, &base.subject));
-            match exec_env {
-                Some(env) => base.max(env),
-                None => base,
-            }
+            })
         },
     )
 }
@@ -1043,10 +1272,17 @@ pub(crate) fn classify_command_ctx(
         ctx.exhaust();
         return C::new(R3, crate::RiskReason::Unknown, words.join(" "));
     }
-    if words.is_empty() && !redirects.is_empty() {
-        return C::unknown("");
+    let rfloor = redirect_floor(redirects, ctx);
+    if ctx.is_redirect_scan_exhausted() {
+        return C::new(R0, ReadOnly, "");
     }
-    // L-1048: `simple_cache` tiene por clave solo `words`; con redirecciones no se usa.
+    if words.is_empty() && !redirects.is_empty() {
+        return match rfloor {
+            Some(rf) => C::unknown(rf.subject.clone()).max(rf),
+            None => C::unknown(""),
+        };
+    }
+    // L-1048: `simple_cache` tiene por clave `(dir_state, words)`; con redirecciones no se usa.
     if redirects.is_empty()
         && let Some(cached) = ctx.get_simple(words)
     {
@@ -1135,6 +1371,10 @@ pub(crate) fn classify_command_ctx(
             }
         },
     );
+    let result = match rfloor {
+        Some(rf) => result.max(rf),
+        None => result,
+    };
     if redirects.is_empty() && !ctx.is_exhausted() && !ctx.is_redirect_scan_exhausted() {
         ctx.put_simple(words, &result);
     }

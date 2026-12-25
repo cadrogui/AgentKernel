@@ -232,3 +232,252 @@ pub fn classify_write(tool: &str, path: Option<&str>, cwd: Option<&str>) -> Clas
     }
     Classification::new(RiskClass::R1, RiskReason::Reversible, raw)
 }
+
+/// Estado de directorio acumulado por nivel de evaluación del clasificador de comandos (T-22c-2b-3b-1).
+/// Independiente del orden dentro de un nivel y heredado hacia niveles anidados (`sh -c`, `eval`, …).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) struct DirState {
+    /// El nivel contiene `cd`, `pushd`, `popd`, `eval`, `source` o `.`: un destino relativo no se
+    /// puede probar dentro de `cwd`.
+    pub(crate) left_cwd: bool,
+    /// Algún `cd`/`pushd` del nivel entra en un directorio de credenciales (`is_secret_path`).
+    pub(crate) secret_dir: bool,
+    /// Algún `cd`/`pushd` del nivel entra en `.git`, `.github`, sus hooks/workflows o `/dev`.
+    pub(crate) hook_dir: bool,
+}
+
+impl DirState {
+    pub(crate) const fn union(self, other: Self) -> Self {
+        Self {
+            left_cwd: self.left_cwd || other.left_cwd,
+            secret_dir: self.secret_dir || other.secret_dir,
+            hook_dir: self.hook_dir || other.hook_dir,
+        }
+    }
+
+    /// Índice compacto en `0..8` para indexar cachés sin alocar claves.
+    pub(crate) const fn index(self) -> usize {
+        (self.left_cwd as usize)
+            | ((self.secret_dir as usize) << 1)
+            | ((self.hook_dir as usize) << 2)
+    }
+}
+
+struct LexicalPath {
+    full: String,
+    inside: bool,
+    rel: String,
+    is_abs: bool,
+    is_rel_input: bool,
+}
+
+fn normalize_absolute_parts(joined: &str) -> (String, bool) {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut escaped = false;
+    for part in joined.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => escaped |= parts.pop().is_none(),
+            p => parts.push(p),
+        }
+    }
+    (format!("/{}", parts.join("/")), escaped)
+}
+
+/// Resolución estrictamente léxica (sin IO ni syscalls) para destinos de redirección de `Bash`.
+/// Comparte las tablas con [`classify_write`] y [`classify_read`].
+fn resolve_lexical(path: &str, cwd: Option<&str>) -> LexicalPath {
+    let path = path.trim();
+    if path.starts_with('~') {
+        let (prefix, rest) = match path.find('/') {
+            Some(i) => (&path[..i], &path[i + 1..]),
+            None => (path, ""),
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        for part in rest.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                p => parts.push(p),
+            }
+        }
+        let norm = if parts.is_empty() {
+            prefix.to_ascii_lowercase()
+        } else {
+            format!(
+                "{}/{}",
+                prefix.to_ascii_lowercase(),
+                parts.join("/").to_ascii_lowercase()
+            )
+        };
+        return LexicalPath {
+            full: norm.clone(),
+            inside: false,
+            rel: norm,
+            is_abs: false,
+            is_rel_input: false,
+        };
+    }
+    let cwd_norm: Option<String> = cwd
+        .map(|c| c.trim().trim_end_matches('/'))
+        .filter(|c| c.starts_with('/'))
+        .map(|c| normalize_absolute_parts(c).0);
+    let input_abs = path.starts_with('/');
+    let is_abs = input_abs || cwd_norm.is_some();
+    let joined = if input_abs {
+        path.to_owned()
+    } else {
+        match cwd_norm.as_deref() {
+            Some("/") => format!("/{path}"),
+            Some(c) => format!("{c}/{path}"),
+            None => format!("/{path}"),
+        }
+    };
+    let (full, escaped) = normalize_absolute_parts(&joined);
+    let inside = !escaped
+        && match cwd_norm.as_deref() {
+            Some("/") => true,
+            Some(c) => full == c || full.starts_with(&format!("{c}/")),
+            None => !input_abs && !path.split('/').any(|p| p == ".."),
+        };
+    let rel = match cwd_norm.as_deref() {
+        Some("/") if inside => full.clone(),
+        Some(c) if inside => full[c.len()..].to_owned(),
+        _ => full.clone(),
+    };
+    LexicalPath {
+        full: full.to_ascii_lowercase(),
+        inside,
+        rel: rel.to_ascii_lowercase(),
+        is_abs,
+        is_rel_input: !input_abs,
+    }
+}
+
+/// Verdadero si el destino tiene una expansión del shell (`$`, `` ` ``, `*`, `?`, `[`, `{`, `}` o
+/// `~usuario`). Impone piso `R2 unknown`, nunca techo sobre las reglas R3.
+fn has_target_expansion(raw: &str) -> bool {
+    let raw = raw.trim();
+    if let Some(after_tilde) = raw.strip_prefix('~')
+        && !after_tilde.is_empty()
+        && !after_tilde.starts_with('/')
+    {
+        return true;
+    }
+    raw.bytes()
+        .any(|b| matches!(b, b'$' | b'`' | b'*' | b'?' | b'[' | b'{' | b'}'))
+}
+
+/// Piso de riesgo léxico para una redirección de escritura (`>`, `>>`, `>|`, `&>`, `&>>`, `<>`,
+/// `>&destino` no duplicación de descriptor). Devuelve `None` solo para sumideros exentos.
+pub(crate) fn classify_redirect_write(
+    target: &str,
+    cwd: Option<&str>,
+    dir_state: DirState,
+) -> Option<Classification> {
+    let raw = target.trim();
+    if raw.is_empty() {
+        return Some(Classification::unknown(">"));
+    }
+    let has_exp = has_target_expansion(raw);
+    let lex = resolve_lexical(raw, cwd);
+
+    // 1. Sumideros exentos: coincidencia exacta en minúsculas, sin expansión ni `cd` sobre relativo.
+    if lex.is_abs
+        && !has_exp
+        && !(lex.is_rel_input && dir_state.left_cwd)
+        && matches!(
+            lex.full.as_str(),
+            "/dev/null" | "/dev/tty" | "/dev/stdout" | "/dev/stderr" | "/dev/fd/1" | "/dev/fd/2"
+        )
+    {
+        return None;
+    }
+
+    // Reglas R3: se evalúan siempre sobre el texto literal aunque haya expansión.
+    if is_secret_path(&lex.rel)
+        || (is_secret_path(&lex.full) && !lex.inside)
+        || is_ci_or_hook(&lex.rel)
+    {
+        return Some(Classification::new(RiskClass::R3, RiskReason::Secrets, raw));
+    }
+    if lex.is_rel_input && (dir_state.secret_dir || dir_state.hook_dir) {
+        return Some(Classification::new(RiskClass::R3, RiskReason::Secrets, raw));
+    }
+
+    // 2. Otros descriptores (`/dev/fd/<n>`, `/proc/<algo>/fd/<algo>`) y 3. resto de `/dev/…`.
+    let full_parts = components(&lex.full);
+    let is_other_fd = lex.is_abs
+        && ((full_parts.len() >= 3 && full_parts[0] == "dev" && full_parts[1] == "fd")
+            || (full_parts.len() >= 4 && full_parts[0] == "proc" && full_parts[2] == "fd"));
+    if lex.is_abs && !is_other_fd && full_parts.len() >= 2 && full_parts[0] == "dev" {
+        return Some(Classification::new(
+            RiskClass::R3,
+            RiskReason::DataDestruction,
+            raw,
+        ));
+    }
+
+    if is_other_fd
+        || has_exp
+        || (lex.is_rel_input && dir_state.left_cwd)
+        || !lex.inside
+        || is_sensitive_for_write(&lex.rel)
+    {
+        return Some(Classification::unknown(raw));
+    }
+
+    Some(Classification::new(
+        RiskClass::R1,
+        RiskReason::Reversible,
+        raw,
+    ))
+}
+
+/// Piso de riesgo léxico para una redirección de lectura (`<` y lado lectura de `<>`).
+/// Solo sube a `R3 secrets` en rutas de credenciales o bajo `dir_state.secret_dir`.
+pub(crate) fn classify_redirect_read(
+    target: &str,
+    cwd: Option<&str>,
+    dir_state: DirState,
+) -> Option<Classification> {
+    let raw = target.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lex = resolve_lexical(raw, cwd);
+    if is_secret_path(&lex.rel)
+        || (is_secret_path(&lex.full) && !lex.inside)
+        || (lex.is_rel_input && dir_state.secret_dir)
+    {
+        return Some(Classification::new(RiskClass::R3, RiskReason::Secrets, raw));
+    }
+    None
+}
+
+/// Efecto sobre [`DirState`] de un `cd`/`pushd` hacia `target`.
+pub(crate) fn classify_dir_change(target: &str, cwd: Option<&str>) -> DirState {
+    let raw = target.trim();
+    if raw.is_empty() || raw == "-" {
+        return DirState {
+            left_cwd: true,
+            secret_dir: false,
+            hook_dir: false,
+        };
+    }
+    let lex = resolve_lexical(raw, cwd);
+    let secret_dir = is_secret_path(&lex.rel) || (is_secret_path(&lex.full) && !lex.inside);
+    let rel_parts = components(&lex.rel);
+    let full_parts = components(&lex.full);
+    let hook_dir = is_ci_or_hook(&lex.rel)
+        || rel_parts.contains(&".git")
+        || rel_parts.contains(&".github")
+        || (lex.is_abs && full_parts.first() == Some(&"dev"));
+    DirState {
+        left_cwd: true,
+        secret_dir,
+        hook_dir,
+    }
+}
